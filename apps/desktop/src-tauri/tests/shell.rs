@@ -232,6 +232,7 @@ fn private_operations() {
         "launch",
         "shell",
         "openCodexLoginUrl",
+        "hardware",
     ] {
         assert!(!forwarded(name), "{name}");
     }
@@ -572,4 +573,617 @@ fn validate_codex_login_url_allows_only_official_https_auth_endpoints() {
             "expected rejection for {invalid:?}"
         );
     }
+}
+
+#[test]
+fn hardware_params_only_accept_empty_or_boolean_refresh() {
+    assert_eq!(hardware::parse_hardware_params(&json!({})), Ok(false));
+    assert_eq!(
+        hardware::parse_hardware_params(&json!({ "refresh": false })),
+        Ok(false)
+    );
+    assert_eq!(
+        hardware::parse_hardware_params(&json!({ "refresh": true })),
+        Ok(true)
+    );
+    for bad in [
+        json!(null),
+        json!([]),
+        json!({ "refresh": "true" }),
+        json!({ "refresh": 1 }),
+        json!({ "extra": true }),
+        json!({ "refresh": true, "extra": 1 }),
+    ] {
+        assert_eq!(
+            hardware::parse_hardware_params(&bad),
+            Err("invalid_request"),
+            "expected rejection for {bad}"
+        );
+    }
+}
+
+#[test]
+fn hardware_dxgi_classification_filters_software_and_classifies_vendors() {
+    let gib = 1024u64 * 1024 * 1024;
+    // Microsoft Basic Render Driver (0x1414 or software flag) must be excluded.
+    assert!(
+        hardware::classify_dxgi_adapter(
+            0x1414,
+            "Microsoft Basic Render Driver",
+            0,
+            8 * gib,
+            None,
+            0,
+            None,
+            Some((1, 0))
+        )
+        .is_none()
+    );
+    assert!(
+        hardware::classify_dxgi_adapter(
+            0x10de,
+            "Software Fake",
+            4 * gib,
+            8 * gib,
+            None,
+            2,
+            None,
+            Some((2, 0))
+        )
+        .is_none()
+    );
+
+    // Intel iGPU + NVIDIA dGPU
+    let igpu = hardware::classify_dxgi_adapter(
+        0x8086,
+        "Intel(R) UHD Graphics 770",
+        128 * 1024 * 1024,
+        8 * gib,
+        Some(128 * 1024 * 1024),
+        0,
+        Some("31.0.101.5186".into()),
+        Some((10, 0)),
+    )
+    .unwrap();
+    assert_eq!(igpu.adapter.vendor, hardware::Vendor::Intel);
+    assert_eq!(igpu.adapter.kind, hardware::AdapterKind::Integrated);
+    assert!(!igpu.needs_nvidia_enrichment);
+
+    let dgpu = hardware::classify_dxgi_adapter(
+        0x10de,
+        "NVIDIA GeForce RTX 4070",
+        12 * gib,
+        16 * gib,
+        Some(11 * gib),
+        0,
+        Some("32.0.15.7012".into()),
+        Some((20, 1)),
+    )
+    .unwrap();
+    assert_eq!(dgpu.adapter.vendor, hardware::Vendor::Nvidia);
+    assert_eq!(dgpu.adapter.kind, hardware::AdapterKind::Discrete);
+    assert!(dgpu.needs_nvidia_enrichment);
+
+    // AMD Radeon 16 GB
+    let amd = hardware::classify_dxgi_adapter(
+        0x1002,
+        "AMD Radeon RX 7800 XT",
+        16 * gib,
+        16 * gib,
+        Some(15 * gib),
+        0,
+        None,
+        Some((30, 0)),
+    )
+    .unwrap();
+    assert_eq!(amd.adapter.vendor, hardware::Vendor::Amd);
+    assert_eq!(amd.adapter.kind, hardware::AdapterKind::Discrete);
+    assert!(!amd.needs_nvidia_enrichment);
+
+    // Intel Arc discrete
+    let arc = hardware::classify_dxgi_adapter(
+        0x8086,
+        "Intel(R) Arc(TM) A770 Graphics",
+        16 * gib,
+        16 * gib,
+        Some(15 * gib),
+        0,
+        None,
+        Some((40, 0)),
+    )
+    .unwrap();
+    assert_eq!(arc.adapter.vendor, hardware::Vendor::Intel);
+    assert_eq!(arc.adapter.kind, hardware::AdapterKind::Discrete);
+}
+
+#[test]
+fn hardware_nvidia_merge_matches_by_luid_strips_keys_and_handles_missing_and_partial() {
+    let gib = 1024u64 * 1024 * 1024;
+    let base_adapters = vec![
+        hardware::classify_dxgi_adapter(
+            0x10de,
+            "NVIDIA GTX 1060 6GB",
+            6 * gib,
+            8 * gib,
+            Some(5 * gib),
+            0,
+            None,
+            Some((100, 0)),
+        )
+        .unwrap(),
+        hardware::classify_dxgi_adapter(
+            0x10de,
+            "NVIDIA RTX 4070",
+            12 * gib,
+            8 * gib,
+            Some(11 * gib),
+            0,
+            None,
+            Some((200, 0)),
+        )
+        .unwrap(),
+    ];
+
+    let nv = hardware::NvidiaProbeOutput {
+        driver_state: hardware::DriverState::Available,
+        driver_api_version: Some(13000),
+        devices: vec![
+            hardware::NvidiaDeviceRecord {
+                name: "NVIDIA RTX 4070".into(),
+                total_bytes: Some(12 * gib),
+                compute_major: Some(8),
+                compute_minor: Some(9),
+                match_key: Some(hardware::MatchKey::Luid { low: 200, high: 0 }),
+            },
+            hardware::NvidiaDeviceRecord {
+                name: "NVIDIA GTX 1060 6GB".into(),
+                total_bytes: Some(6 * gib),
+                compute_major: Some(6),
+                compute_minor: Some(1),
+                match_key: Some(hardware::MatchKey::Luid { low: 100, high: 0 }),
+            },
+        ],
+    };
+
+    let report = hardware::finalize_report(
+        1,
+        hardware::Platform::Windows,
+        hardware::Arch::X86_64,
+        hardware::BaseProbeOutput {
+            memory_bytes: Some(32 * gib),
+            unified: false,
+            virtualized: Some(false),
+            adapters: base_adapters.clone(),
+            issues: Vec::new(),
+        },
+        Some(Ok(nv)),
+    );
+    assert_eq!(report.status, hardware::ProbeStatus::Ok);
+    assert_eq!(report.adapters.len(), 2);
+    assert_eq!(report.adapters[0].cuda.as_ref().unwrap().compute_major, Some(6));
+    assert_eq!(report.adapters[0].cuda.as_ref().unwrap().compute_minor, Some(1));
+    assert_eq!(report.adapters[1].cuda.as_ref().unwrap().compute_major, Some(8));
+    assert_eq!(report.adapters[1].cuda.as_ref().unwrap().compute_minor, Some(9));
+
+    // Serialized JSON must never contain LUID, PCI, UUID, or serial fields.
+    let serialized = serde_json::to_string(&report).unwrap();
+    for forbidden in ["luid", "match_key", "matchKey", "pci", "uuid", "serial"] {
+        assert!(
+            !serialized.to_ascii_lowercase().contains(forbidden),
+            "forbidden field {forbidden} in {serialized}"
+        );
+    }
+
+    // NVIDIA probe timeout preserves DXGI base inventory with status=partial.
+    let partial = hardware::finalize_report(
+        2,
+        hardware::Platform::Windows,
+        hardware::Arch::X86_64,
+        hardware::BaseProbeOutput {
+            memory_bytes: Some(32 * gib),
+            unified: false,
+            virtualized: Some(false),
+            adapters: base_adapters.clone(),
+            issues: Vec::new(),
+        },
+        Some(Err(hardware::HardwareIssue::NvidiaProbeTimeout)),
+    );
+    assert_eq!(partial.status, hardware::ProbeStatus::Partial);
+    assert_eq!(partial.adapters.len(), 2);
+    assert!(partial.issues.contains(&hardware::HardwareIssue::NvidiaProbeTimeout));
+
+    // Missing nvcuda.dll marks driverState=missing.
+    let missing = hardware::finalize_report(
+        3,
+        hardware::Platform::Windows,
+        hardware::Arch::X86_64,
+        hardware::BaseProbeOutput {
+            memory_bytes: Some(16 * gib),
+            unified: false,
+            virtualized: Some(false),
+            adapters: base_adapters,
+            issues: Vec::new(),
+        },
+        Some(Ok(hardware::NvidiaProbeOutput {
+            driver_state: hardware::DriverState::Missing,
+            driver_api_version: None,
+            devices: Vec::new(),
+        })),
+    );
+    assert_eq!(
+        missing.adapters[0].cuda.as_ref().unwrap().driver_state,
+        hardware::DriverState::Missing
+    );
+    assert!(missing.issues.contains(&hardware::HardwareIssue::NvidiaDriverMissing));
+}
+
+#[test]
+fn hardware_linux_sysfs_scanner_handles_amd_nvidia_nouveau_virtio_and_wsl() {
+    let dir = tempdir().unwrap();
+    let sys = dir.path().join("sys");
+    let dev = dir.path().join("dev");
+    let proc = dir.path().join("proc");
+    let pci = sys.join("bus/pci/devices");
+    fs::create_dir_all(&pci).unwrap();
+    fs::create_dir_all(&dev).unwrap();
+    fs::create_dir_all(proc.join("driver/nvidia")).unwrap();
+
+    fs::write(proc.join("meminfo"), "MemTotal:       33554432 kB\nMemFree: 1000 kB\n").unwrap();
+    fs::write(
+        proc.join("driver/nvidia/version"),
+        "NVRM version: NVIDIA UNIX x86_64 Kernel Module  570.124.04  Tue Jan 1 2026\n",
+    )
+    .unwrap();
+    fs::write(dev.join("kfd"), "available").unwrap();
+
+    // Non-display PCI device (network controller 0x020000) should be ignored.
+    let nic = pci.join("dev0_nic");
+    fs::create_dir(&nic).unwrap();
+    fs::write(nic.join("pci_slot"), "0000:00:1f.6\n").unwrap();
+    fs::write(nic.join("class"), "0x020000\n").unwrap();
+    fs::write(nic.join("vendor"), "0x8086\n").unwrap();
+
+    // AMD Radeon 16 GiB with amdgpu
+    let amd = pci.join("dev1_amd");
+    fs::create_dir(&amd).unwrap();
+    fs::write(amd.join("pci_slot"), "0000:01:00.0\n").unwrap();
+    fs::write(amd.join("class"), "0x030000\n").unwrap();
+    fs::write(amd.join("vendor"), "0x1002\n").unwrap();
+    fs::write(amd.join("device"), "0x747e\n").unwrap();
+    fs::write(amd.join("driver_name"), "amdgpu\n").unwrap();
+    fs::write(amd.join("mem_info_vram_total"), "17179869184\n").unwrap();
+    fs::write(amd.join("mem_info_vram_used"), "1073741824\n").unwrap();
+
+    // NVIDIA on nouveau
+    let nouv = pci.join("dev2_nouveau");
+    fs::create_dir(&nouv).unwrap();
+    fs::write(nouv.join("pci_slot"), "0000:02:00.0\n").unwrap();
+    fs::write(nouv.join("class"), "0x030000\n").unwrap();
+    fs::write(nouv.join("vendor"), "0x10de\n").unwrap();
+    fs::write(nouv.join("driver_name"), "nouveau\n").unwrap();
+
+    // Virtio paravirtual adapter
+    let virt = pci.join("dev3_virtio");
+    fs::create_dir(&virt).unwrap();
+    fs::write(virt.join("pci_slot"), "0000:03:00.0\n").unwrap();
+    fs::write(virt.join("class"), "0x030000\n").unwrap();
+    fs::write(virt.join("vendor"), "0x1af4\n").unwrap();
+    fs::write(virt.join("driver_name"), "virtio-gpu\n").unwrap();
+
+    let out = hardware::linux::scan_sysfs(&sys, &dev, &proc);
+    assert_eq!(out.memory_bytes, Some(33554432u64 * 1024));
+    assert_eq!(out.adapters.len(), 3);
+
+    assert_eq!(out.adapters[0].adapter.vendor, hardware::Vendor::Amd);
+    assert_eq!(out.adapters[0].adapter.dedicated_bytes, Some(17179869184));
+    assert_eq!(
+        out.adapters[0].adapter.budget_remaining_bytes,
+        Some(17179869184 - 1073741824)
+    );
+    assert_eq!(
+        out.adapters[0].adapter.rocm.as_ref().unwrap().kfd_accessible,
+        hardware::KfdAccessibility::Available
+    );
+    assert!(!out.adapters[0].needs_nvidia_enrichment);
+
+    assert_eq!(out.adapters[1].adapter.vendor, hardware::Vendor::Nvidia);
+    assert!(!out.adapters[1].needs_nvidia_enrichment);
+    assert_eq!(
+        out.adapters[1].adapter.cuda.as_ref().unwrap().driver_state,
+        hardware::DriverState::Missing
+    );
+    assert!(out.issues.contains(&hardware::HardwareIssue::NvidiaNouveauDriver));
+
+    assert_eq!(out.adapters[2].adapter.vendor, hardware::Vendor::Virtual);
+    assert_eq!(out.adapters[2].adapter.kind, hardware::AdapterKind::Virtual);
+}
+
+#[test]
+fn hardware_macos_apple_silicon_sanitization_and_adapter_cap() {
+    let gib = 1024u64 * 1024 * 1024;
+    for total in [8 * gib, 16 * gib, 24 * gib] {
+        let base = hardware::macos::build_macos_base(Some(total), Some("Apple M3 Pro"), true);
+        assert!(base.unified);
+        assert_eq!(base.memory_bytes, Some(total));
+        assert_eq!(base.adapters.len(), 1);
+        assert_eq!(base.adapters[0].adapter.vendor, hardware::Vendor::Apple);
+        assert_eq!(base.adapters[0].adapter.kind, hardware::AdapterKind::Unified);
+        assert_eq!(base.adapters[0].adapter.dedicated_bytes, None);
+    }
+
+    // Sanitization strips control chars and truncates to 128 chars.
+    let dirty = format!("RTX\x00\x07\n\t {}", "A".repeat(500));
+    let clean = hardware::sanitize_name(&dirty);
+    assert_eq!(clean.chars().count(), hardware::MAX_NAME_CHARS);
+    assert!(!clean.chars().any(|c| c.is_control()));
+
+    // Adapter cap at MAX_ADAPTERS (8) emits AdapterLimitReached.
+    let mut many = Vec::new();
+    for i in 0..12 {
+        many.push(
+            hardware::classify_dxgi_adapter(
+                0x1002,
+                &format!("Radeon #{i}"),
+                8 * gib,
+                8 * gib,
+                None,
+                0,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+    }
+    let capped = hardware::finalize_report(
+        1,
+        hardware::Platform::Windows,
+        hardware::Arch::X86_64,
+        hardware::BaseProbeOutput {
+            memory_bytes: Some(32 * gib),
+            unified: false,
+            virtualized: Some(false),
+            adapters: many,
+            issues: Vec::new(),
+        },
+        None,
+    );
+    assert_eq!(capped.adapters.len(), hardware::MAX_ADAPTERS);
+    assert!(capped.issues.contains(&hardware::HardwareIssue::AdapterLimitReached));
+}
+
+#[test]
+fn hardware_helper_timeout_and_cache_rate_limit_and_coarse_summary() {
+    // Timeout kills & reaps sleeping helper and returns HelperError::Timeout.
+    let mut sleeper = Command::new("node");
+    sleeper
+        .arg("-e")
+        .arg("setTimeout(() => process.stdout.write('{}'), 10000)")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let start = Instant::now();
+    let res = hardware::run_command_with_timeout(
+        sleeper,
+        Duration::from_millis(150),
+        hardware::MAX_STDOUT_BYTES,
+    );
+    assert_eq!(res, Err(hardware::HelperError::Timeout));
+    assert!(start.elapsed() < Duration::from_secs(2));
+
+    // Cache starts empty (summary line is None without triggering a probe),
+    // deduplicates concurrent requests, and rate-limits refresh.
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_ref = std::sync::Arc::clone(&calls);
+    let cache = hardware::HardwareCache::with_probe(
+        Duration::from_secs(60),
+        std::sync::Arc::new(move |generation| {
+            calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            hardware::finalize_report(
+                generation,
+                hardware::Platform::Windows,
+                hardware::Arch::X86_64,
+                hardware::BaseProbeOutput {
+                    memory_bytes: Some(32 * 1024 * 1024 * 1024),
+                    unified: false,
+                    virtualized: Some(false),
+                    adapters: vec![
+                        hardware::classify_dxgi_adapter(
+                            0x10de,
+                            "NVIDIA RTX 4070",
+                            12 * 1024 * 1024 * 1024,
+                            16 * 1024 * 1024 * 1024,
+                            None,
+                            0,
+                            None,
+                            None,
+                        )
+                        .unwrap(),
+                    ],
+                    issues: Vec::new(),
+                },
+                None,
+            )
+        }),
+    );
+
+    assert_eq!(cache.cached_summary_line(), None);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let r1 = tauri::async_runtime::block_on(cache.get(false));
+    assert_eq!(r1.generation, 1);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        cache.cached_summary_line().as_deref(),
+        Some("GPU nvidia, 12 GiB")
+    );
+
+    // Rate-limited refresh returns cached generation 1 without re-probing.
+    let r2 = tauri::async_runtime::block_on(cache.get(true));
+    assert_eq!(r2.generation, 1);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // True concurrent single-flight deduplication and failed-cache summary suppression.
+    let conc_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let conc_ref = std::sync::Arc::clone(&conc_calls);
+    let conc_cache = std::sync::Arc::new(hardware::HardwareCache::with_probe(
+        Duration::from_secs(60),
+        std::sync::Arc::new(move |generation| {
+            conc_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(80));
+            hardware::fallback_report(
+                generation,
+                hardware::ProbeStatus::Timeout,
+                hardware::HardwareIssue::ProbeTimeout,
+            )
+        }),
+    ));
+    let (a, b, c) = tauri::async_runtime::block_on(async {
+        let c1 = std::sync::Arc::clone(&conc_cache);
+        let c2 = std::sync::Arc::clone(&conc_cache);
+        let c3 = std::sync::Arc::clone(&conc_cache);
+        let h1 = tokio::spawn(async move { c1.get(false).await });
+        let h2 = tokio::spawn(async move { c2.get(false).await });
+        let h3 = tokio::spawn(async move { c3.get(false).await });
+        (h1.await.unwrap(), h2.await.unwrap(), h3.await.unwrap())
+    });
+    assert_eq!(conc_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!((a.generation, b.generation, c.generation), (1, 1, 1));
+    assert_eq!(a.status, hardware::ProbeStatus::Timeout);
+    assert_eq!(conc_cache.cached_summary_line(), None);
+}
+
+#[test]
+fn hardware_edge_cases_multigpu_luid_wsl_dxg_base_failure_and_amd_apu() {
+    let gib = 1024u64 * 1024 * 1024;
+    // 1. Multi-GPU: Adapter A (LUID 100) must NOT steal Adapter B (LUID 200) when CUDA exposes only B.
+    let adapters = vec![
+        hardware::classify_dxgi_adapter(
+            0x10de,
+            "NVIDIA GPU A",
+            6 * gib,
+            8 * gib,
+            None,
+            0,
+            None,
+            Some((100, 0)),
+        )
+        .unwrap(),
+        hardware::classify_dxgi_adapter(
+            0x10de,
+            "NVIDIA GPU B",
+            12 * gib,
+            8 * gib,
+            None,
+            0,
+            None,
+            Some((200, 0)),
+        )
+        .unwrap(),
+    ];
+    let only_b = hardware::NvidiaProbeOutput {
+        driver_state: hardware::DriverState::Available,
+        driver_api_version: Some(13000),
+        devices: vec![hardware::NvidiaDeviceRecord {
+            name: "NVIDIA GeForce RTX 4070".into(),
+            total_bytes: Some(12 * gib),
+            compute_major: Some(8),
+            compute_minor: Some(9),
+            match_key: Some(hardware::MatchKey::Luid { low: 200, high: 0 }),
+        }],
+    };
+    let report = hardware::finalize_report(
+        1,
+        hardware::Platform::Windows,
+        hardware::Arch::X86_64,
+        hardware::BaseProbeOutput {
+            memory_bytes: Some(32 * gib),
+            unified: false,
+            virtualized: Some(false),
+            adapters,
+            issues: Vec::new(),
+        },
+        Some(Ok(only_b)),
+    );
+    assert_eq!(report.adapters[0].cuda.as_ref().unwrap().compute_major, None);
+    assert_eq!(report.adapters[1].cuda.as_ref().unwrap().compute_major, Some(8));
+    assert_eq!(report.adapters[1].name, "NVIDIA GeForce RTX 4070");
+
+    // 2. WSL2 /dev/dxg: stays Virtual without NVIDIA driver, promotes to Nvidia when CUDA responds.
+    let wsl_dir = tempdir().unwrap();
+    let wsl_sys = wsl_dir.path().join("sys");
+    let wsl_dev = wsl_dir.path().join("dev");
+    let wsl_proc = wsl_dir.path().join("proc");
+    fs::create_dir_all(&wsl_sys).unwrap();
+    fs::create_dir_all(&wsl_dev).unwrap();
+    fs::create_dir_all(&wsl_proc).unwrap();
+    fs::write(wsl_proc.join("meminfo"), "MemTotal: 16777216 kB\n").unwrap();
+    fs::write(wsl_dev.join("dxg"), "").unwrap();
+
+    let wsl_base = hardware::linux::scan_sysfs(&wsl_sys, &wsl_dev, &wsl_proc);
+    assert!(wsl_base.issues.contains(&hardware::HardwareIssue::WslDxgDetected));
+    assert_eq!(wsl_base.adapters.len(), 1);
+    assert_eq!(wsl_base.adapters[0].adapter.vendor, hardware::Vendor::Virtual);
+
+    let wsl_non_nv = hardware::finalize_report(
+        2,
+        hardware::Platform::Linux,
+        hardware::Arch::X86_64,
+        wsl_base.clone(),
+        Some(Ok(hardware::NvidiaProbeOutput {
+            driver_state: hardware::DriverState::Missing,
+            driver_api_version: None,
+            devices: Vec::new(),
+        })),
+    );
+    assert_eq!(wsl_non_nv.adapters[0].vendor, hardware::Vendor::Virtual);
+    assert_eq!(wsl_non_nv.adapters[0].cuda, None);
+    assert!(!wsl_non_nv.issues.contains(&hardware::HardwareIssue::NvidiaDriverMissing));
+
+    let wsl_nv = hardware::finalize_report(
+        3,
+        hardware::Platform::Linux,
+        hardware::Arch::X86_64,
+        wsl_base,
+        Some(Ok(hardware::NvidiaProbeOutput {
+            driver_state: hardware::DriverState::Available,
+            driver_api_version: Some(13000),
+            devices: vec![hardware::NvidiaDeviceRecord {
+                name: "NVIDIA GeForce RTX 4080".into(),
+                total_bytes: Some(16 * gib),
+                compute_major: Some(8),
+                compute_minor: Some(9),
+                match_key: None,
+            }],
+        })),
+    );
+    assert_eq!(wsl_nv.adapters[0].vendor, hardware::Vendor::Nvidia);
+    assert_eq!(wsl_nv.adapters[0].name, "NVIDIA GeForce RTX 4080");
+    assert_eq!(wsl_nv.adapters[0].dedicated_bytes, Some(16 * gib));
+
+    // 3. BaseProbeFailed produces ProbeStatus::Unavailable (never Ok).
+    let missing_sys = wsl_dir.path().join("no_sys");
+    let missing_dev = wsl_dir.path().join("no_dev");
+    fs::create_dir_all(&missing_dev).unwrap();
+    let failed_base = hardware::linux::scan_sysfs(&missing_sys, &missing_dev, &wsl_proc);
+    let failed_report = hardware::finalize_report(
+        4,
+        hardware::Platform::Linux,
+        hardware::Arch::X86_64,
+        failed_base,
+        None,
+    );
+    assert_eq!(failed_report.status, hardware::ProbeStatus::Unavailable);
+    assert!(failed_report.issues.contains(&hardware::HardwareIssue::BaseProbeFailed));
+
+    // 4. Linux AMD APU (< 1 GiB carved UMA) classifies as Integrated, not Discrete.
+    let apu_pci = wsl_sys.join("bus/pci/devices/apu0");
+    fs::create_dir_all(&apu_pci).unwrap();
+    fs::write(apu_pci.join("class"), "0x030000\n").unwrap();
+    fs::write(apu_pci.join("vendor"), "0x1002\n").unwrap();
+    fs::write(apu_pci.join("driver_name"), "amdgpu\n").unwrap();
+    fs::write(apu_pci.join("mem_info_vram_total"), "536870912\n").unwrap();
+    let apu_base = hardware::linux::scan_sysfs(&wsl_sys, &missing_dev, &wsl_proc);
+    assert_eq!(apu_base.adapters.len(), 1);
+    assert_eq!(apu_base.adapters[0].adapter.vendor, hardware::Vendor::Amd);
+    assert_eq!(apu_base.adapters[0].adapter.kind, hardware::AdapterKind::Integrated);
 }

@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod bridge;
+mod hardware;
 #[cfg(target_os = "linux")]
 mod linux;
 mod panel;
@@ -262,6 +263,7 @@ async fn api(
     app: AppHandle,
     archive: State<'_, Archive>,
     bridge: State<'_, Bridge>,
+    hardware: State<'_, hardware::HardwareCache>,
     method: String,
     params: Value,
 ) -> Result<Value, String> {
@@ -280,13 +282,22 @@ async fn api(
     }
     match method.as_str() {
         "exit" if empty => Ok(Value::Bool(window::exit(&app).await)),
+        "hardware" => {
+            let refresh =
+                hardware::parse_hardware_params(&params).map_err(|_| INVALID.to_owned())?;
+            let report = hardware.get(refresh).await;
+            serde_json::to_value(report).map_err(|_| "operation_failed".to_owned())
+        }
         "report" if empty => {
             let text = bridge.call("report", params).await?;
-            Ok(Value::String(format!(
-                "FREE {}\n{}",
-                app.package_info().version,
-                text.as_str().ok_or("invalid_status")?
-            )))
+            let body = text.as_str().ok_or("invalid_status")?;
+            let out = match hardware.cached_summary_line() {
+                Some(gpu_line) => {
+                    format!("FREE {}\n{}\n{}", app.package_info().version, body, gpu_line)
+                }
+                None => format!("FREE {}\n{}", app.package_info().version, body),
+            };
+            Ok(Value::String(out))
         }
         "checkUpdate" if empty => update::offer(&app).await,
         "installUpdate" if fields.len() == 1 => {
@@ -578,6 +589,9 @@ fn local(url: &tauri::Url) -> bool {
 }
 
 fn main() {
+    if let Some(code) = hardware::maybe_run_internal_probe() {
+        std::process::exit(code);
+    }
     // Construct the one local webview ourselves so navigation is guarded from its very first load.
     let mut context = tauri::generate_context!();
     let config = std::mem::take(&mut context.config_mut().app.windows)
@@ -622,6 +636,7 @@ fn main() {
             let bridge = Bridge::spawn(command)?;
             app.manage(archive);
             app.manage(bridge);
+            app.manage(hardware::HardwareCache::new());
             window::install(app.handle());
             WebviewWindowBuilder::from_config(app, &config)?
                 .on_navigation(local)
