@@ -1571,6 +1571,10 @@ test('classifyHttp4xxError distinguishes schema-keyword refusals (quotes, backti
     "json_schema does not support 'enum'",
     'json_schema does not support "pattern"',
     'json_schema does not support `format`',
+    'json_schema does not support the `enum` keyword',
+    'json_schema does not support the `$ref` keyword',
+    "json_schema doesn't support the `$defs` keyword",
+    "'format' is not supported",
     '$ref is not supported in strict schema',
     '`$defs` is not allowed',
     'Unsupported format: date-time',
@@ -1583,6 +1587,7 @@ test('classifyHttp4xxError distinguishes schema-keyword refusals (quotes, backti
     'Unsupported format: json_schema',
     "Unsupported format: 'json_schema'",
     'Unsupported format: `json_schema`',
+    'Unsupported `format`: `json_schema`',
     'Unsupported format: json_object',
     'json_schema format is not supported',
     'This endpoint does not support format json_schema',
@@ -1591,14 +1596,14 @@ test('classifyHttp4xxError distinguishes schema-keyword refusals (quotes, backti
     assert.equal(classifyHttp4xxError(mkErr(message)), 'structured_output', `expected structured_output for: ${message}`)
   }
 
-  // End-to-end HTTP complete() confirms "Unsupported format: json_schema" falls back cleanly to prompt-only.
+  // End-to-end HTTP complete() confirms "Unsupported `format`: `json_schema`" falls back cleanly to prompt-only.
   resetTransportCapabilityCaches()
   const bodies: Record<string, unknown>[] = []
   t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
     const body = JSON.parse(options.body)
     bodies.push(body)
     if (body.response_format) {
-      return new Response(mkErr('Unsupported format: json_schema'), { status: 400 })
+      return new Response(mkErr('Unsupported `format`: `json_schema`'), { status: 400 })
     }
     return Response.json({
       model: body.model,

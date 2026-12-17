@@ -1586,3 +1586,184 @@ for await (const line of createInterface({ input: process.stdin })) {
   const logged = readFileSync(logFile, 'utf8').trim().split(/\r?\n/).filter(Boolean)
   assert.equal(logged.includes('turn/start'), false, 'reassigned Codex MUST NOT receive document contents via turn/start')
 })
+
+test('SchemaAssistant screens source Markdown excerpts and schema allowedValues across all four assistant operations, and drops secret-bearing proposed corrections', async () => {
+  const otherSecret = 'sk-other-connection-secret-999'
+  const authUrl = 'https://auth.openai.com/codex/device?user_code=ABCD-EFGH'
+  const target = makeTarget('chat-model')
+  let sends = 0
+
+  const makeAssistant = (docText: string, replies: string[] = []) =>
+    new SchemaAssistant({
+      documentMarkdown: () => ({ markdown: docText }),
+      loadExtraction: () => ({
+        extractionId: EXTRACTION_ID,
+        snapshotVersion: 1,
+        markdown: docText,
+        values: [
+          {
+            id: 'v-status',
+            path: ['records', 0, 'status'],
+            node: { id: 'n-status', name: 'status', type: 'string', allowedValues: ['open', 'closed'] },
+            processing: 'saved',
+            modelValue: 'open',
+            evidence: [],
+            editedCells: [],
+            reviewRevision: 0,
+            correction: null,
+            historicalCorrection: null,
+          },
+          {
+            id: 'v-title',
+            path: ['records', 0, 'title'],
+            node: { id: 'n-title', name: 'title', type: 'string' },
+            processing: 'saved',
+            modelValue: 'Original',
+            evidence: [],
+            editedCells: [],
+            reviewRevision: 0,
+            correction: null,
+            historicalCorrection: null,
+          },
+        ],
+      }),
+      resolveTarget: () => target,
+      loadConnection: async (t) => makeConfig(t, 'sk-primary-key-111'),
+      containsAnySecretIn: async (texts) => texts.some((t) => t.includes(otherSecret)),
+      complete: async () => {
+        sends++
+        const next = replies.shift()
+        if (next === undefined) throw Error('should_not_send')
+        return { text: next, inputTokens: 10, outputTokens: 10 }
+      },
+    })
+
+  // 1. Source Markdown containing another connection's API key is blocked in generateSchema, schemaChat Q&A, editSchema, and proposeCorrections.
+  const secretDocAssistant = makeAssistant(`# Confidential\nLeaked: ${otherSecret}`, ['{"intent":"question","focus":null}'])
+  await assert.rejects(
+    secretDocAssistant.generateSchema({ projectId: PROJECT_ID, sourceRevisionIds: [SOURCE_A], operationId: randomUUID() }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  assert.equal(sends, 0)
+
+  await assert.rejects(
+    secretDocAssistant.editSchema({
+      projectId: PROJECT_ID,
+      instruction: 'Add date field',
+      currentSchema: { recordDescription: 'Entry', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }] },
+      activeSourceRevisionId: SOURCE_A,
+      direct: true,
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  assert.equal(sends, 0)
+
+  await assert.rejects(
+    secretDocAssistant.proposeCorrections({
+      projectId: PROJECT_ID,
+      extractionId: EXTRACTION_ID,
+      instruction: 'Fix status',
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  assert.equal(sends, 0)
+
+  // schemaChat runs classify (no source), then blocks BEFORE sending source Markdown to answerQuestion.
+  await assert.rejects(
+    secretDocAssistant.schemaChat({
+      projectId: PROJECT_ID,
+      message: 'What is in the document?',
+      activeSourceRevisionId: SOURCE_A,
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  assert.equal(sends, 1, 'classify ran without source, but answerQuestion MUST NOT transmit secret-bearing source Markdown')
+
+  // 2. Schema allowedValues containing another connection's API key is blocked before any send.
+  sends = 0
+  const enumSchema: SavedSchemaDefinition = {
+    recordDescription: 'Entry',
+    recordScope: 'document',
+    schemaNodes: [{ id: 'f1', name: 'tag', type: 'string', allowedValues: ['safe', `leak-${otherSecret}`] }],
+  }
+  const cleanDocAssistant = makeAssistant('# Clean document')
+  await assert.rejects(
+    cleanDocAssistant.generateSchema({ projectId: PROJECT_ID, sourceRevisionIds: [SOURCE_A], baseDefinition: enumSchema, operationId: randomUUID() }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  await assert.rejects(
+    cleanDocAssistant.schemaChat({ projectId: PROJECT_ID, message: 'Explain tags', currentSchema: enumSchema, operationId: randomUUID() }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  await assert.rejects(
+    cleanDocAssistant.editSchema({ projectId: PROJECT_ID, instruction: 'Refine tags', currentSchema: enumSchema, direct: true, operationId: randomUUID() }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  const enumCorrAssistant = new SchemaAssistant({
+    documentMarkdown: () => ({ markdown: '# Clean' }),
+    loadExtraction: () => ({
+      extractionId: EXTRACTION_ID,
+      snapshotVersion: 1,
+      markdown: '# Clean',
+      values: [{
+        id: 'v1',
+        path: ['records', 0, 'tag'],
+        node: { id: 'f1', name: 'tag', type: 'string', allowedValues: ['safe', `leak-${otherSecret}`] },
+        processing: 'saved',
+        modelValue: 'safe',
+        evidence: [],
+        editedCells: [],
+        reviewRevision: 0,
+        correction: null,
+        historicalCorrection: null,
+      }],
+    }),
+    resolveTarget: () => target,
+    loadConnection: async (t) => makeConfig(t, 'sk-primary-key-111'),
+    containsAnySecretIn: async (texts) => texts.some((t) => t.includes(otherSecret)),
+    complete: async () => { sends++; throw Error('should_not_send') },
+  })
+  await assert.rejects(
+    enumCorrAssistant.proposeCorrections({ projectId: PROJECT_ID, extractionId: EXTRACTION_ID, instruction: 'Check tag', operationId: randomUUID() }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  assert.equal(sends, 0)
+
+  // 3. Model-proposed EDITED values containing a credential or auth URL are dropped while clean proposals remain.
+  const proposalAssistant = makeAssistant('# Clean document', [
+    JSON.stringify({
+      items: [
+        { about: 'Bad edit', value: 'v2', field: 'title', scope: 'value', remove: false, desired: `Use ${otherSecret}`, from: 'message', quote: null, template: null },
+        { about: 'Good edit', value: 'v1', field: 'status', scope: 'value', remove: false, desired: 'closed', from: 'message', quote: null, template: null },
+      ],
+      reply: 'Proposed changes.',
+    }),
+    JSON.stringify({
+      items: [
+        { about: 'Auth url edit', value: 'v2', field: 'title', scope: 'value', remove: false, desired: `Visit ${authUrl}`, from: 'message', quote: null, template: null },
+      ],
+      reply: 'Proposed link.',
+    }),
+  ])
+  const p1 = await proposalAssistant.proposeCorrections({
+    projectId: PROJECT_ID,
+    extractionId: EXTRACTION_ID,
+    instruction: 'Update status and title',
+    operationId: randomUUID(),
+  })
+  assert.equal(p1.corrections.length, 1)
+  assert.equal(p1.corrections[0]!.valueId, 'v-status')
+  assert.ok(p1.dropped.some((d) => d.includes('proposed value cannot contain credentials.')))
+
+  const p2 = await proposalAssistant.proposeCorrections({
+    projectId: PROJECT_ID,
+    extractionId: EXTRACTION_ID,
+    instruction: 'Update title',
+    operationId: randomUUID(),
+  })
+  assert.equal(p2.corrections.length, 0)
+  assert.ok(p2.dropped.some((d) => d.includes('proposed value cannot contain credentials.')))
+})

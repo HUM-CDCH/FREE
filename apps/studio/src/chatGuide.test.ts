@@ -185,8 +185,15 @@ describe('nextStep', () => {
 
   it('offers Stop while the template is generated again, the saved one staying in view', () => {
     expect(nextStep({ ...base, generating: true })).toMatchObject({ title: 'Template Suggestion', busy: true,
-      options: [{ action: 'stop-generation', label: 'Stop generating', tone: 'danger' }] })
-    expect(nextStep({ ...base, view: 'generating', generating: true })?.options).toEqual([expect.objectContaining({ action: 'stop-generation' })])
+      options: [{ action: 'stop-generation', label: 'Stop generating', tone: 'danger', disabled: false }] })
+    expect(nextStep({ ...base, view: 'generating', generating: true })?.options).toEqual([expect.objectContaining({ action: 'stop-generation', disabled: false })])
+    // Once commit starts (committingGeneration: true), Stop generating is disabled (Round 9 MEDIUM #3 & #4).
+    expect(nextStep({ ...base, generating: true, committingGeneration: true })?.options).toEqual([
+      expect.objectContaining({ action: 'stop-generation', disabled: true }),
+    ])
+    expect(nextStep({ ...base, view: 'generating', generating: true, committingGeneration: true })?.options).toEqual([
+      expect.objectContaining({ action: 'stop-generation', disabled: true }),
+    ])
   })
 
   it('says the template changed only once the last run\'s revision is compared and found to define another one', () => {

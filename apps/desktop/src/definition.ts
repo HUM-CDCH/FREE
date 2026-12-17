@@ -22,7 +22,7 @@ export type { SchemaOrigin, SourceCoverage }
 
 export type ExecutableSchemaDefinition = SavedSchemaDefinition & { recordScope: RecordScope }
 
-export type DesktopSchemaRevision = {
+export type DesktopSchemaRevisionSummary = {
   id: string
   schemaRevisionId: string
   projectId: string
@@ -34,8 +34,11 @@ export type DesktopSchemaRevision = {
   stabilisedAt: string | null
   approved: boolean
   sourceCoverage: SourceCoverage | null
-  recordDescription: string
   recordScope: RecordScope | null
+}
+
+export type DesktopSchemaRevision = DesktopSchemaRevisionSummary & {
+  recordDescription: string
   schemaNodes: SchemaNode[]
   definition: SavedSchemaDefinition
 }
@@ -199,6 +202,30 @@ function rowToRevision(row: Record<string, unknown>): DesktopSchemaRevision {
   }
 }
 
+function rowToRevisionSummary(row: Record<string, unknown>): DesktopSchemaRevisionSummary {
+  const id = String(row.id)
+  const sourceCoverage = row.sourceCoverage == null
+    ? null
+    : sourceCoverageSchema.parse(JSON.parse(String(row.sourceCoverage)))
+  const rawScope = row.recordScope
+  const recordScope: RecordScope | null =
+    rawScope === 'document' || rawScope === 'records' ? rawScope : null
+  return {
+    id,
+    schemaRevisionId: id,
+    projectId: String(row.projectId),
+    extractionSchemaId: String(row.extractionSchemaId),
+    revisionNumber: Number(row.revisionNumber),
+    origin: originSchema.parse(String(row.origin)),
+    summary: String(row.summary),
+    createdAt: String(row.createdAt),
+    stabilisedAt: row.stabilisedAt == null ? null : String(row.stabilisedAt),
+    approved: row.approved === 1,
+    sourceCoverage,
+    recordScope,
+  }
+}
+
 export class DefinitionStore {
   private readonly q: Queue
 
@@ -249,16 +276,18 @@ export class DefinitionStore {
     return rows.map(row => this.summaryFor(row))
   }
 
-  listSchemaRevisions(extractionSchemaId: string, limit?: number): DesktopSchemaRevision[] {
+  listSchemaRevisions(extractionSchemaId: string, limit?: number): DesktopSchemaRevisionSummary[] {
     const sid = parseUuid(extractionSchemaId)
     if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 500))
       throw Error('invalid_request')
     if (!this.q.db.prepare('SELECT 1 FROM extraction_schema WHERE id=?').get(sid))
       throw Error('unknown_schema')
+    const sql =
+      "SELECT id,projectId,extractionSchemaId,revisionNumber,origin,summary,createdAt,stabilisedAt,approved,sourceCoverage,json_extract(definition,'$.recordScope') AS recordScope FROM schema_revision WHERE extractionSchemaId=? ORDER BY revisionNumber DESC"
     const rows = limit === undefined
-      ? this.q.db.prepare('SELECT * FROM schema_revision WHERE extractionSchemaId=? ORDER BY revisionNumber DESC').all(sid)
-      : this.q.db.prepare('SELECT * FROM schema_revision WHERE extractionSchemaId=? ORDER BY revisionNumber DESC LIMIT ?').all(sid, limit)
-    return rows.map(row => rowToRevision(row))
+      ? this.q.db.prepare(sql).all(sid)
+      : this.q.db.prepare(`${sql} LIMIT ?`).all(sid, limit)
+    return rows.map(row => rowToRevisionSummary(row))
   }
 
   getSchemaRevision(schemaRevisionId: string): DesktopSchemaRevision {

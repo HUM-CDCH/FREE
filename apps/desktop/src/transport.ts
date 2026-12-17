@@ -75,15 +75,47 @@ const UNAMBIGUOUS_SCHEMA_KEYWORD_ALT =
   '(?:enum|const|required|properties|items|prefixItems|additionalProperties|patternProperties|unevaluatedProperties|unevaluatedItems|nullable|default|pattern|title|description|minimum|maximum|exclusiveMinimum|exclusiveMaximum|multipleOf|minLength|maxLength|minItems|maxItems|minProperties|maxProperties|uniqueItems|oneOf|anyOf|allOf|dependentRequired|dependentSchemas|\\$defs|definitions|\\$ref|\\$schema|\\$id|readOnly|writeOnly|contentEncoding|contentMediaType|required\\s+array)'
 const SCHEMA_TOKEN_START = '(?<![A-Za-z0-9_$-])'
 const SCHEMA_TOKEN_END = '(?![A-Za-z0-9_$-])'
-const SCHEMA_QUOTE = '[\'"`]'
 const SCHEMA_REFUSAL_AFTER_RE =
   '(?:is\\s+|are\\s+)?(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|disallowed|forbidden|must\\s+be)'
 const SCHEMA_REFUSAL_BEFORE_RE =
-  '(?:does\\s+not\\s+support|doesn\'t\\s+support|not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|cannot\\s+use|disallows?|rejects?|invalid|unknown|unrecognized)'
-const SCHEMA_VALIDATION_ERROR_RE = new RegExp(
-  `(?:invalid_json_schema|invalid\\s+(?:json\\s+)?schema|\\bin\\s+context\\s*=\\s*\\(|(?:unsupported|unknown|unrecognized|disallowed|forbidden|invalid)\\s+(?:schema\\s+)?keyword|keyword\\s+${SCHEMA_QUOTE}?${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}${SCHEMA_QUOTE}?\\s+${SCHEMA_REFUSAL_AFTER_RE}|${SCHEMA_QUOTE}${SCHEMA_KEYWORD_ALT}${SCHEMA_QUOTE}\\s+${SCHEMA_REFUSAL_AFTER_RE}|${SCHEMA_TOKEN_START}${UNAMBIGUOUS_SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}\\s+${SCHEMA_REFUSAL_AFTER_RE}|${SCHEMA_REFUSAL_BEFORE_RE}\\s*[:\\-]?\\s*(?:(?:the\\s+)?(?:schema\\s+)?keyword\\s+${SCHEMA_QUOTE}?${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}${SCHEMA_QUOTE}?|${SCHEMA_QUOTE}${SCHEMA_KEYWORD_ALT}${SCHEMA_QUOTE}|(?:the\\s+)?(?:schema\\s+)?${SCHEMA_TOKEN_START}${UNAMBIGUOUS_SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}|(?:the\\s+)?(?:schema\\s+)?${SCHEMA_TOKEN_START}format${SCHEMA_TOKEN_END}(?!\\s*[:=\\-]?\\s*${SCHEMA_QUOTE}?(?:json_schema|json_object|structured\\s+outputs?|response_format|text)\\b))|additionalProperties|required\\s+array|grammar\\s+compil|schema\\s+(?:validation|is\\s+invalid|too\\s+(?:complex|large|deep)|error|rejected|contains\\s+unsupported)|nesting\\s+depth|property\\s+count|must\\s+have\\s+${SCHEMA_QUOTE}?(?:type|properties|required|additionalProperties)${SCHEMA_QUOTE}?)`,
+  '(?:does\\s+not\\s+support|doesnt\\s+support|not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|cannot\\s+use|cant\\s+use|disallows?|rejects?|invalid|unknown|unrecognized)'
+const SCHEMA_FILLER_BEFORE =
+  '(?:(?:the|a|an)\\s+)?(?:(?:json\\s+)?schema\\s+)?(?:(?:keyword|property|constraint|attribute)\\s+)?'
+const SCHEMA_FILLER_AFTER = '(?:\\s+(?:keyword|property|constraint|attribute))?'
+const FORMAT_TOP_LEVEL_LOOKAHEAD =
+  '(?!\\s*[:=\\-]?\\s*(?:json_schema|json_object|structured\\s+outputs?|response_format|text)\\b)'
+const SCHEMA_VALIDATION_NORMALIZED_RE = new RegExp(
+  [
+    'invalid_json_schema',
+    'invalid\\s+(?:json\\s+)?schema',
+    '\\bin\\s+context\\s*=\\s*\\(',
+    '(?:unsupported|unknown|unrecognized|disallowed|forbidden|invalid)\\s+(?:(?:json\\s+)?schema\\s+)?keyword',
+    `(?:keyword|property|constraint|attribute)\\s+${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}\\s+${SCHEMA_REFUSAL_AFTER_RE}`,
+    `${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}\\s+(?:keyword|property|constraint|attribute)\\s+${SCHEMA_REFUSAL_AFTER_RE}`,
+    `${SCHEMA_REFUSAL_BEFORE_RE}\\s*[:\\-]?\\s*(?:(?:the|a|an)\\s+)?(?:(?:json\\s+)?schema\\s+)?(?:(?:keyword|property|constraint|attribute)\\s+${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}|${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}\\s+(?:keyword|property|constraint|attribute))`,
+    `${SCHEMA_TOKEN_START}${UNAMBIGUOUS_SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}${SCHEMA_FILLER_AFTER}\\s+${SCHEMA_REFUSAL_AFTER_RE}`,
+    `${SCHEMA_REFUSAL_BEFORE_RE}\\s*[:\\-]?\\s*${SCHEMA_FILLER_BEFORE}${SCHEMA_TOKEN_START}${UNAMBIGUOUS_SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}${SCHEMA_FILLER_AFTER}`,
+    `${SCHEMA_REFUSAL_BEFORE_RE}\\s*[:\\-]?\\s*${SCHEMA_FILLER_BEFORE}${SCHEMA_TOKEN_START}format${SCHEMA_TOKEN_END}${FORMAT_TOP_LEVEL_LOOKAHEAD}`,
+    'additionalProperties',
+    'required\\s+array',
+    'grammar\\s+compil',
+    'schema\\s+(?:validation|is\\s+invalid|too\\s+(?:complex|large|deep)|error|rejected|contains\\s+unsupported)',
+    'nesting\\s+depth',
+    'property\\s+count',
+    'must\\s+have\\s+(?:type|properties|required|additionalProperties)',
+  ].join('|'),
   'i',
 )
+const QUOTED_FORMAT_AFTER_REFUSAL_RE = new RegExp(
+  `['"\`]format['"\`]\\s+${SCHEMA_REFUSAL_AFTER_RE}`,
+  'i',
+)
+
+function isSchemaValidationError(text: string): boolean {
+  if (QUOTED_FORMAT_AFTER_REFUSAL_RE.test(text)) return true
+  const normalized = text.replace(/['"`]/g, '')
+  return SCHEMA_VALIDATION_NORMALIZED_RE.test(normalized)
+}
 const TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE =
   /^(?:body\.)?(?:response_format(?:\.(?:type|json_schema))?|guided_json|grammar)$/i
 const NESTED_SCHEMA_PATH_RE =
@@ -129,7 +161,7 @@ export function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'ext
       }
       if (items.some(i => {
         const meta = `${i.type} ${stripEchoedRequestPayload(i.msg)}`
-        if (NESTED_SCHEMA_PATH_RE.test(i.loc) || NESTED_SCHEMA_PATH_RE.test(meta) || SCHEMA_VALIDATION_ERROR_RE.test(meta)) {
+        if (NESTED_SCHEMA_PATH_RE.test(i.loc) || NESTED_SCHEMA_PATH_RE.test(meta) || isSchemaValidationError(meta)) {
           return false
         }
         const targetsTopLevel = i.loc
@@ -175,7 +207,7 @@ export function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'ext
     if (
       !NESTED_SCHEMA_PATH_RE.test(param) &&
       !NESTED_SCHEMA_PATH_RE.test(sanitized) &&
-      !SCHEMA_VALIDATION_ERROR_RE.test(sanitized) &&
+      !isSchemaValidationError(sanitized) &&
       (param ? TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(param) : STRUCTURED_OUTPUT_PARAM_RE.test(sanitized)) &&
       STRUCTURED_OUTPUT_REFUSAL_RE.test(sanitized)
     ) {
@@ -193,7 +225,7 @@ export function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'ext
   }
   if (
     !NESTED_SCHEMA_PATH_RE.test(sanitized) &&
-    !SCHEMA_VALIDATION_ERROR_RE.test(sanitized) &&
+    !isSchemaValidationError(sanitized) &&
     STRUCTURED_OUTPUT_PARAM_RE.test(sanitized) &&
     STRUCTURED_OUTPUT_REFUSAL_RE.test(sanitized)
   ) {

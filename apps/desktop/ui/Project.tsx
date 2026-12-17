@@ -40,6 +40,29 @@ export type ProjectNavLocation = {
   navGen: number
 }
 
+/**
+ * Only apply/open a newly created or imported template if the Project overview stayed mounted,
+ * remained on the originating project overview, and the researcher did not cancel creation,
+ * switch project tabs, or select another template while creation IPC was running.
+ */
+export function shouldApplyCreatedTemplate(options: {
+  mounted: boolean
+  origin: ProjectNavLocation | undefined
+  current: ProjectNavLocation | undefined
+  startActionGen: number
+  currentActionGen: number
+}): boolean {
+  if (!options.mounted) return false
+  if (options.currentActionGen !== options.startActionGen) return false
+  if (!options.origin || !options.current) return true
+  return (
+    !options.origin.documentId
+    && !options.current.documentId
+    && options.current.projectId === options.origin.projectId
+    && options.current.navGen === options.origin.navGen
+  )
+}
+
 type Props = {
   data: DesktopWorkspaceState
   projectId: string
@@ -140,11 +163,16 @@ export function projectSummaryForTemplate(
     )
     if (!upToDate) pendingCount += 1
 
-    const templateDone = templateJobs.find(
-      job =>
-        job.documentId === source.documentId
-        && (job.state === 'complete' || (job.state === 'stopped' && job.version > 0 && Boolean(job.reviewed))),
+    // Inspect only the document's newest extraction for this template (matching chatGuide's review queue):
+    // a completed extraction superseded by a newer stopped/open rerun is no longer reviewable as a trial
+    // result and must not suppress the pilot picker.
+    const latestTemplateJob = templateJobs.find(job => job.documentId === source.documentId)
+    const templateDone = latestTemplateJob && (
+      (latestTemplateJob.state === 'complete' && latestTemplateJob.version > 0)
+      || (latestTemplateJob.state === 'stopped' && latestTemplateJob.version > 0 && Boolean(latestTemplateJob.reviewed))
     )
+      ? latestTemplateJob
+      : undefined
     if (templateDone) {
       // Match chatGuide's review queue: an unreviewed single extraction from a superseded revision of
       // the template must be re-run rather than counted as a pending trial review (which would suppress
@@ -336,22 +364,25 @@ export default function Project({
 }: Props) {
   const { work, refresh, connect } = useSession()
   const mountedRef = useRef(true)
+  const templateActionGenRef = useRef(0)
   useEffect(() => {
     mountedRef.current = true
     return () => { mountedRef.current = false }
   }, [])
-  const isStillOnProjectOverview = (origin: ProjectNavLocation | undefined): boolean => {
-    if (!mountedRef.current) return false
-    if (!origin || !getNavLocation) return true
-    const current = getNavLocation()
-    return !origin.documentId && !current.documentId && current.projectId === origin.projectId && current.navGen === origin.navGen
-  }
   const [tab, setTab] = useState<ProjectResource['tab']>('sources')
+  const handleTabChange = (nextTab: ProjectResource['tab']) => {
+    templateActionGenRef.current += 1
+    setTab(nextTab)
+  }
   const [uncontrolledSchemaId, setUncontrolledSchemaId] = useState<string | null>(null)
   const effectiveSelectedSchemaId = selectedSchemaId !== undefined ? selectedSchemaId : uncontrolledSchemaId
   const selectSchema = (id: string | null) => {
     if (selectedSchemaId === undefined) setUncontrolledSchemaId(id)
     onSelectSchema?.(id)
+  }
+  const selectSchemaByUser = (id: string | null) => {
+    templateActionGenRef.current += 1
+    selectSchema(id)
   }
   const runsTrigger = useRef<HTMLButtonElement>(null)
   const schemaActionReturnFocus = useRef<HTMLElement>(null)
@@ -435,7 +466,7 @@ export default function Project({
   }
 
   function showRuns() {
-    setTab('extractions')
+    handleTabChange('extractions')
     runsTrigger.current?.focus()
     requestAnimationFrame(() => runsTrigger.current?.scrollIntoView({ block: 'start' }))
   }
@@ -450,7 +481,7 @@ export default function Project({
     const loaded = schemaHistory[extractionSchemaId]
     if (loaded && loaded.status !== 'error') return
     setSchemaHistory(current => ({ ...current, [extractionSchemaId]: { status: 'loading' } }))
-    listDesktopSchemaRevisions(extractionSchemaId).then(
+    listDesktopSchemaRevisions(extractionSchemaId, call, 50).then(
       revisions => {
         setSchemaHistory(current => ({ ...current, [extractionSchemaId]: { status: 'ready', revisions } }))
       },
@@ -468,6 +499,7 @@ export default function Project({
     snapshot: () => ({ draftVersion: 0, extractionSchemaId: null }),
     async confirmDefinition(definition, workbookName) {
       const origin = getNavLocation?.()
+      const startActionGen = templateActionGenRef.current
       const created = await createDesktopExtractionSchema({
         projectId,
         name: desktopImportedSchemaName(workbookName),
@@ -476,7 +508,13 @@ export default function Project({
         definition: { ...definition, recordScope: null },
       })
       refresh?.()
-      if (!isStillOnProjectOverview(origin)) return
+      if (!shouldApplyCreatedTemplate({
+        mounted: mountedRef.current,
+        origin,
+        current: getNavLocation?.(),
+        startActionGen,
+        currentActionGen: templateActionGenRef.current,
+      })) return
       setFetchedSchemas(null)
       selectSchema(created.extractionSchemaId)
       setSchemaVersion(v => v + 1)
@@ -489,6 +527,7 @@ export default function Project({
     const trimmedDescription = newDescription.trim() || 'One extracted record.'
     if (!trimmedName || creatingBusy) return
     const origin = getNavLocation?.()
+    const startActionGen = templateActionGenRef.current
     setCreatingBusy(true)
     setCreateError(null)
     try {
@@ -500,7 +539,13 @@ export default function Project({
         definition: { recordDescription: trimmedDescription, schemaNodes: [], recordScope: null },
       })
       refresh?.()
-      if (!isStillOnProjectOverview(origin)) return
+      if (!shouldApplyCreatedTemplate({
+        mounted: mountedRef.current,
+        origin,
+        current: getNavLocation?.(),
+        startActionGen,
+        currentActionGen: templateActionGenRef.current,
+      })) return
       setCreatingTemplate(false)
       setNewName('')
       setNewDescription('')
@@ -525,6 +570,7 @@ export default function Project({
             size="sm"
             variant="secondary"
             onClick={() => {
+              templateActionGenRef.current += 1
               setCreateError(null)
               setCreatingTemplate(open => !open)
             }}
@@ -560,7 +606,10 @@ export default function Project({
             </label>
             {createError && <p role="alert" className="text-danger">{createError}</p>}
             <div className="flex justify-end gap-2">
-              <Button type="button" size="sm" disabled={creatingBusy} onClick={() => setCreatingTemplate(false)}>
+              <Button type="button" size="sm" disabled={creatingBusy} onClick={() => {
+                templateActionGenRef.current += 1
+                setCreatingTemplate(false)
+              }}>
                 Cancel
               </Button>
               <Button type="submit" size="sm" variant="positive" disabled={creatingBusy || !newName.trim()}>
@@ -662,7 +711,7 @@ export default function Project({
                     {schemas.length > 1 && !isSelected && (
                       <button
                         type="button"
-                        onClick={() => selectSchema(schema.id)}
+                        onClick={() => selectSchemaByUser(schema.id)}
                         className="cursor-pointer text-[11px] font-semibold text-accent hover:underline"
                       >
                         Select
@@ -672,7 +721,7 @@ export default function Project({
                       <button
                         type="button"
                         onClick={() => {
-                          selectSchema(schema.id)
+                          selectSchemaByUser(schema.id)
                           onOpenTemplate(schema.id)
                         }}
                         className="cursor-pointer text-[11px] font-semibold text-accent hover:underline"
@@ -831,7 +880,7 @@ export default function Project({
       onDelete={() => write()}
       onHome={onHome}
       tab={tab}
-      onTab={setTab}
+      onTab={handleTabChange}
       runsTrigger={runsTrigger}
       status={
         <ProjectStatusView
@@ -857,7 +906,7 @@ export default function Project({
                   aria-label="Active template"
                   className="min-w-0 max-w-full rounded-control border border-line-strong bg-canvas px-2 py-1 text-compact text-ink outline-none focus-visible:border-accent"
                   value={activeSchema?.id ?? ''}
-                  onChange={event => selectSchema(event.target.value || null)}
+                  onChange={event => selectSchemaByUser(event.target.value || null)}
                 >
                   {schemas.map(schema => (
                     <option key={schema.id} value={schema.id}>
@@ -911,7 +960,7 @@ export default function Project({
           onConfirm={async () => {
             try {
               await deleteDesktopExtractionSchema(deletingSchema.id)
-              if (deletingSchema.id === effectiveSelectedSchemaId) selectSchema(null)
+              if (deletingSchema.id === effectiveSelectedSchemaId) selectSchemaByUser(null)
               setFetchedSchemas(curr =>
                 curr?.projectId === projectId
                   ? { ...curr, list: curr.list.filter(item => item.id !== deletingSchema.id) }

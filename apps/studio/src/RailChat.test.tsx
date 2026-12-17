@@ -1449,4 +1449,41 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(postInput.value).toBe(oversizedWeb)
     postView.unmount()
   })
+
+  it('shows length alert and disables Send/Enter in SchemaConversation (Web BatchPreparation) when exceeding PROJECT_CHAT_TEXT_LIMIT (Round 9 LOW #8)', () => {
+    const readySchema = schemaWithFields()
+    const sent: string[] = []
+    const chatTransport: import('./useSchemaChat').SchemaChatTransport = {
+      chat: vi.fn(async (_ctx, text) => {
+        sent.push(text)
+        return { kind: 'instruction' as const }
+      }),
+      edit: vi.fn(async (_ctx, text) => {
+        sent.push(text)
+        return { status: 'answered' as const, answer: 'OK' }
+      }),
+      cancelOperation: vi.fn(async () => {}),
+    }
+
+    function BatchConversationHarness() {
+      const chat = useSchemaChat({
+        schema: readySchema,
+        sourceRepresentationId: 'src-rev-1',
+        transport: chatTransport,
+      })
+      return <SchemaConversation chat={chat} />
+    }
+
+    const view = render(<BatchConversationHarness />)
+    const input = screen.getByRole('textbox') as HTMLTextAreaElement
+    expect(input.getAttribute('maxlength')).toBeNull()
+    const oversized = 'z'.repeat(PROJECT_CHAT_TEXT_LIMIT + 1)
+    fireEvent.change(input, { target: { value: oversized } })
+    expect(screen.getByRole('alert')).toHaveTextContent(/20,000 characters/)
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(sent).toEqual([])
+    expect(input.value).toBe(oversized)
+    view.unmount()
+  })
 })

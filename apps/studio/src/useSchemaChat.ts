@@ -247,8 +247,30 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     onRejected: handleRejectedEntries,
   })
   const { keep: keepEntries, remove: removeEntry, clear: clearLog } = log
+  // Tracks the last document marker actually persisted to projectChat so a deferred turn (e.g. a question
+  // sent on PDF A whose answer arrives after switching to PDF B and persisting a step on B) always prepends
+  // a fresh PDF A document marker before persisting A's question and answer (ADR 0028:24-30).
+  const lastPersistedDocumentRef = useRef<string | null>(null)
   const keep = useCallback(
-    (shown: readonly ChatMsg[]) => keepEntries(shown.map((message) => ({ id: crypto.randomUUID(), entry: chatEntry(message) }))),
+    (shown: readonly ChatMsg[], originDocument?: { sourceDocumentId: string; name: string } | null) => {
+      if (shown.length === 0) return
+      let toPersist = shown
+      const first = toPersist[0]
+      if (first?.role === 'document') {
+        if (first.sourceDocumentId === lastPersistedDocumentRef.current) {
+          toPersist = toPersist.slice(1)
+        }
+      } else if (originDocument && lastPersistedDocumentRef.current !== originDocument.sourceDocumentId) {
+        toPersist = [{ role: 'document', ...originDocument }, ...toPersist]
+      }
+      if (toPersist.length === 0) return
+      for (const message of toPersist) {
+        if (message.role === 'document') {
+          lastPersistedDocumentRef.current = message.sourceDocumentId
+        }
+      }
+      keepEntries(toPersist.map((message) => ({ id: crypto.randomUUID(), entry: chatEntry(message) })))
+    },
     [keepEntries],
   )
   // An instruction (or answered question) is shown where it is said, in the conversation's order (a turn to this
@@ -294,7 +316,12 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
       const targetDoc = pendingInstructionDocumentRef.current !== undefined
         ? pendingInstructionDocumentRef.current
         : documentRef.current
-      keep(show([{ role: 'instruction', id }], targetDoc).filter((message) => message.role !== 'instruction'))
+      const shownTurns = show([{ role: 'instruction', id }], targetDoc).filter((message) => message.role !== 'instruction')
+      if (shownTurns.length > 0) {
+        keep(shownTurns, targetDoc)
+      } else if (targetDoc && lastPersistedDocumentRef.current !== targetDoc.sourceDocumentId) {
+        keep([{ role: 'document', ...targetDoc }])
+      }
     }
   })
   // The stored conversation, once read, goes ahead of anything said meanwhile.
@@ -317,6 +344,9 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     })
     const lastTurn = earlier.findLast((message) => message.role === 'document')
     if (shownDocument.current === null && lastTurn?.role === 'document') shownDocument.current = lastTurn.sourceDocumentId
+    if (lastPersistedDocumentRef.current === null && lastTurn?.role === 'document') {
+      lastPersistedDocumentRef.current = lastTurn.sourceDocumentId
+    }
     setMessages((current) => [...earlier, ...current])
   }, [log.loaded, restoreInstructions])
   const [drawerOpen, setDrawerOpen] = useState<boolean | null>(null)
@@ -412,6 +442,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     // A stored chat still on its way is not brought back; what is said next names its document again.
     restored.current = true
     shownDocument.current = null
+    lastPersistedDocumentRef.current = null
   }, [clearLog, reset])
   // A wholesale replacement of the draft ends any request and proposal made on the one it replaced.
   const replacementVersion = useSyncExternalStore(schema.subscribe, () => schema.snapshot().replacementVersion)
@@ -453,8 +484,8 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     const history = direct ? direct.history : boundedHistory(buildChatHistory([...messages, ...shown.slice(0, -1)], instructions.items))
     // Kept once it is answered, ahead of its answer; a stopped or rejected message is never kept.
     let kept = false
-    const keepSent = () => { if (!kept) { kept = true; keep(shown) } }
-    const say = (message: string) => { keepSent(); keep(show([{ role: 'assistant', text: message }], originalDocument)) }
+    const keepSent = () => { if (!kept) { kept = true; keep(shown, originalDocument) } }
+    const say = (message: string) => { keepSent(); keep(show([{ role: 'assistant', text: message }], originalDocument), originalDocument) }
     if (!direct) setInput('')
     setLoading(true)
     const controller = new AbortController()

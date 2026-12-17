@@ -352,7 +352,15 @@ function RightRail({
   const [nextReview, setNextReview] = useState<NextReview | null>(null)
   const generateAction: WorkflowAction | null = !onGenerateInstructions || readOnly ? null
     : schemaSnap.generating
-      ? { label: 'Stop generating', icon: <StopGlyph />, name: 'Stop the template generation', tone: 'danger', disabled: false, reason: null, run: () => schema.cancelGeneration() }
+      ? {
+          label: 'Stop generating',
+          icon: <StopGlyph />,
+          name: 'Stop the template generation',
+          tone: 'danger',
+          disabled: Boolean(schemaSnap.committingGeneration),
+          reason: schemaSnap.committingGeneration ? 'Saving generated template…' : null,
+          run: () => schema.cancelGeneration(),
+        }
       : (() => {
           const reason = schemaSnap.useBlockedReason ?? (chat.asking !== null || chat.loading ? 'wait for the reply' : null)
           return schemaReady

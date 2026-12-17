@@ -364,7 +364,7 @@ function preserveFromBase(generated: SchemaDefinition, base: SchemaDefinition): 
   }
 }
 
-function collectStrings(value: unknown, out: string[], seen = new Set<object>()): void {
+function collectValueStrings(value: unknown, out: string[], seen = new Set<object>()): void {
   if (typeof value === 'string') {
     if (value) out.push(value)
     return
@@ -373,23 +373,46 @@ function collectStrings(value: unknown, out: string[], seen = new Set<object>())
   if (seen.has(value)) return
   seen.add(value)
   if (Array.isArray(value)) {
-    for (const item of value) collectStrings(item, out, seen)
+    for (const item of value) collectValueStrings(item, out, seen)
     return
   }
-  for (const [k, v] of Object.entries(value)) {
-    if (k) out.push(k)
-    collectStrings(v, out, seen)
+  for (const v of Object.values(value)) {
+    collectValueStrings(v, out, seen)
   }
 }
 
 function assertNoInlineKeyLeak(value: unknown, apiKey?: string): void {
   const strings: string[] = []
-  collectStrings(value, strings)
+  collectValueStrings(value, strings)
   for (const text of strings) {
     if (containsAuthUrl(text) || (apiKey && text.includes(apiKey))) {
       throw Error('secret_in_message')
     }
   }
+}
+
+async function hasKeyLeakInStrings(
+  texts: readonly string[],
+  apiKey?: string,
+  containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
+  containsAnySecretIn?: (texts: readonly string[]) => boolean | Promise<boolean>,
+): Promise<boolean> {
+  const nonEmpty = texts.filter(Boolean)
+  if (!nonEmpty.length) return false
+  for (const text of nonEmpty) {
+    if (containsAuthUrl(text) || (apiKey && text.includes(apiKey))) {
+      return true
+    }
+  }
+  if (containsAnySecretIn) {
+    return Boolean(await containsAnySecretIn(nonEmpty))
+  }
+  if (containsActiveSecret) {
+    for (const text of nonEmpty) {
+      if (await containsActiveSecret(text)) return true
+    }
+  }
+  return false
 }
 
 async function checkStringsNoKeyLeak(
@@ -398,27 +421,19 @@ async function checkStringsNoKeyLeak(
   containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
   containsAnySecretIn?: (texts: readonly string[]) => boolean | Promise<boolean>,
 ) {
-  const nonEmpty = texts.filter(Boolean)
-  if (!nonEmpty.length) return
-  for (const text of nonEmpty) {
-    if (containsAuthUrl(text) || (apiKey && text.includes(apiKey))) {
-      throw Error('secret_in_message')
-    }
-  }
-  if (containsAnySecretIn) {
-    if (await containsAnySecretIn(nonEmpty)) throw Error('secret_in_message')
-    return
-  }
-  if (containsActiveSecret) {
-    for (const text of nonEmpty) {
-      if (await containsActiveSecret(text)) throw Error('secret_in_message')
-    }
+  if (await hasKeyLeakInStrings(texts, apiKey, containsActiveSecret, containsAnySecretIn)) {
+    throw Error('secret_in_message')
   }
 }
 
 function collectNodeUserStrings(node: SchemaNode, out: string[]): void {
   if (node.name) out.push(node.name)
   if (node.description) out.push(node.description)
+  if (node.allowedValues) {
+    for (const v of node.allowedValues) {
+      if (typeof v === 'string' && v) out.push(v)
+    }
+  }
   if (node.children) {
     for (const child of node.children) collectNodeUserStrings(child, out)
   }
@@ -458,15 +473,15 @@ function collectCorrectionUserStrings(
   }
   for (const value of loaded.values) {
     collectNodeUserStrings(value.node, out)
-    collectStrings(value.modelValue, out)
+    collectValueStrings(value.modelValue, out)
     if (value.editedCells) {
-      for (const cell of value.editedCells) collectStrings(cell.value, out)
+      for (const cell of value.editedCells) collectValueStrings(cell.value, out)
     }
     if (value.correction?.decision && 'value' in value.correction.decision) {
-      collectStrings(value.correction.decision.value, out)
+      collectValueStrings(value.correction.decision.value, out)
     }
     if (value.historicalCorrection?.decision && 'value' in value.historicalCorrection.decision) {
-      collectStrings(value.historicalCorrection.decision.value, out)
+      collectValueStrings(value.historicalCorrection.decision.value, out)
     }
     for (const ev of value.evidence) {
       const raw = ev.producer?.raw ?? ev.producer?.location?.raw
@@ -612,6 +627,7 @@ export class SchemaAssistant {
     verifyAssigned?: () => void,
   ): Promise<SuggestedSchema> {
     const config = await resolveConfig()
+    assertNoInlineKeyLeak(windowText, config.apiKey)
     const guidance = schemaPrompt(instruction, recordScope)
     const raw = await this.callJson(
       config,
@@ -683,7 +699,9 @@ export class SchemaAssistant {
     }
 
     if (source.markdown.length <= EXCERPT_THRESHOLD) {
+      await checkStringsNoKeyLeak([source.markdown], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
       const config = await resolveConfig()
+      assertNoInlineKeyLeak(source.markdown, config.apiKey)
       const raw = await this.callJson(
         config,
         'chat',
@@ -699,10 +717,12 @@ export class SchemaAssistant {
 
     // Long source: answer each consecutive window and combine in order.
     const windows = schemaSourceWindows(source.markdown)
+    await checkStringsNoKeyLeak(windows, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
     const partials: string[] = []
     for (let i = 0; i < windows.length; i++) {
       checkAborted(signal)
       const config = await resolveConfig()
+      assertNoInlineKeyLeak(windows[i]!, config.apiKey)
       const prompt = windowAnswerPrompt(question, { index: i + 1, count: windows.length })
       const raw = await this.callJson(
         config,
@@ -791,6 +811,7 @@ export class SchemaAssistant {
           throw Error('invalid_source')
         }
         const windows = schemaSourceWindows(doc.markdown)
+        await checkStringsNoKeyLeak(windows, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
         const windowSuggestions: SuggestedSchema[] = []
         for (const windowText of windows) {
           windowSuggestions.push(
@@ -1011,12 +1032,15 @@ export class SchemaAssistant {
         throw Error('connection_changed')
       }
       const editSource = await loadSource()
-      const verifiedSchemaId = expectedSchemaTargetId ?? preEditSchemaTarget.id
-      const { config: schemaConfig } = await this.loadVerifiedConfig('schema', verifiedSchemaId, signal)
-      assertNoInlineKeyLeak(editUserStrings, schemaConfig.apiKey)
       const sourceText = editSource
         ? schemaSourceExcerpts(editSource.markdown, editSource.pageSpans).text
         : NO_EDIT_SOURCE
+      if (editSource) {
+        await checkStringsNoKeyLeak([sourceText], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
+      }
+      const verifiedSchemaId = expectedSchemaTargetId ?? preEditSchemaTarget.id
+      const { config: schemaConfig } = await this.loadVerifiedConfig('schema', verifiedSchemaId, signal)
+      assertNoInlineKeyLeak(editSource ? [...editUserStrings, sourceText] : editUserStrings, schemaConfig.apiKey)
       const guidance = schemaEditPrompt(schemaRevisionInstruction(definition, instruction, history))
       let raw: string
       try {
@@ -1080,10 +1104,10 @@ export class SchemaAssistant {
       const guidance = resultCorrectionPrompt(table, { message: instruction, history, view })
       const sourceText = schemaSourceExcerpts(loaded.markdown).text
 
-      // Screen ONLY user/extracted inputs (never static prompt boilerplate) BEFORE verifying/loading
-      // the final Chat connection so dummy local API keys like "test" never false-positive on prompt
-      // prose and no async keychain scan ever runs between loadVerifiedConfig and sending.
-      const correctionUserStrings = collectCorrectionUserStrings(instruction, history, loaded)
+      // Screen ONLY user/extracted inputs + source excerpt (never static prompt boilerplate) BEFORE
+      // verifying/loading the final Chat connection so dummy local API keys like "test" never
+      // false-positive on prompt prose and no async keychain scan runs between loadVerifiedConfig and sending.
+      const correctionUserStrings = [...collectCorrectionUserStrings(instruction, history, loaded), sourceText]
       await checkStringsNoKeyLeak(correctionUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
       const { config } = await this.loadVerifiedConfig('chat', target.id, signal)
       assertNoInlineKeyLeak(correctionUserStrings, config.apiKey)
@@ -1103,15 +1127,45 @@ export class SchemaAssistant {
           .filter((value) => Boolean(value.hasCellDecisions || value.editedCells?.length))
           .map((value) => value.id),
       )
-      if (!cellLockedIds.size || !proposal.corrections.length) return proposal
+      if (!proposal.corrections.length) return proposal
+
+      // Screen model-proposed EDITED values so credentials or auth URLs cannot enter SQLite via Save.
+      const allProposedValueStrings: string[] = []
+      const proposedStringsByIndex = new Map<number, string[]>()
+      for (let i = 0; i < proposal.corrections.length; i++) {
+        const c = proposal.corrections[i]!
+        if (c.action === 'EDITED') {
+          const vals: string[] = []
+          collectValueStrings(c.value, vals)
+          if (vals.length) {
+            proposedStringsByIndex.set(i, vals)
+            allProposedValueStrings.push(...vals)
+          }
+        }
+      }
+      const anyProposedSecret = allProposedValueStrings.length > 0 && await hasKeyLeakInStrings(
+        allProposedValueStrings,
+        config.apiKey,
+        this.deps.containsActiveSecret,
+        this.deps.containsAnySecretIn,
+      )
+
       const kept = []
       const extraDropped: string[] = []
-      for (const correction of proposal.corrections) {
+      for (let i = 0; i < proposal.corrections.length; i++) {
+        const correction = proposal.corrections[i]!
         if (cellLockedIds.has(correction.valueId)) {
           extraDropped.push(`${correction.label}: undo its cell decisions first.`)
-        } else {
-          kept.push(correction)
+          continue
         }
+        if (anyProposedSecret) {
+          const vals = proposedStringsByIndex.get(i)
+          if (vals && await hasKeyLeakInStrings(vals, config.apiKey, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)) {
+            extraDropped.push(`${correction.label}: proposed value cannot contain credentials.`)
+            continue
+          }
+        }
+        kept.push(correction)
       }
       if (!extraDropped.length) return proposal
       return {

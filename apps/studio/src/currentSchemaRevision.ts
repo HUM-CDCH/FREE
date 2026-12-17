@@ -466,6 +466,8 @@ export type SchemaEditorSnapshot = {
   view: 'empty' | 'generating' | 'failed' | 'editing'
   /** Generation can run while the acknowledged current draft stays mounted. */
   generating: boolean
+  /** True once model generation has finished and the generated revision is committing to persistence (Stop disabled). */
+  committingGeneration?: boolean
   generationError: string | null
   /** A Stop whose server-side cancel failed: the generation may still be running and shows after a reload. */
   cancellationError: string | null
@@ -660,6 +662,7 @@ export function createSchemaEditorController(
     ? normalizeSchemaDefinition(options.initialDraft)
     : null
   let generating = false
+  let committingGeneration = false
   let generationError: string | null = null
   let cancellationError: string | null = null
   let generationAbort: AbortController | null = null
@@ -735,6 +738,7 @@ export function createSchemaEditorController(
               ? 'failed'
               : 'empty',
       generating,
+      committingGeneration,
       generationError,
       cancellationError,
       draft,
@@ -877,7 +881,6 @@ export function createSchemaEditorController(
       // existing template preserves its saved record scope.
       const prevSave = persistence.saveState()
       const prevDraft = draft
-      const prevSourceCoverage = sourceCoverage
       const prevPendingCoverage = persistence.pendingSourceCoverage?.() ?? null
       const nextScope = fromClearedDraft && pendingRecordScope !== null && pendingRecordScope !== prevSave?.recordScope
         ? pendingRecordScope
@@ -915,25 +918,8 @@ export function createSchemaEditorController(
         throw error
       }
       if (pendingAdoption === adoptionToken) pendingAdoption = null
-      if (signal?.aborted) {
-        // Stop generating fired while the replacement append was in flight: never adopt the canceled
-        // replacement into the editor, and if the server already committed it while no newer local edit
-        // superseded the visible draft, restore the pre-generation draft onto the new head.
-        if (
-          !disposed &&
-          revision &&
-          epoch === replacementVersion &&
-          draftVersion === draftVersionAtStart &&
-          prevDraft !== null &&
-          !sameSchemaDefinition(prevDraft, revision)
-        ) {
-          const restoreCoverage = prevPendingCoverage !== null ? prevPendingCoverage.sourceCoverage : prevSourceCoverage
-          persistence.edit(prevDraft, restoreCoverage, prevSave?.recordScope)
-          void flushPersistence().catch(() => {})
-        }
-        return false
-      }
-      if (disposed || epoch !== replacementVersion) throw new Error('The template changed while saving.')
+      if (signal?.aborted || disposed) return false
+      if (epoch !== replacementVersion) throw new Error('The template changed while saving.')
       if (!revision) throw new Error('A durable Extraction Template is required.')
       pendingRecordScope = null
       if (draft === null || !sameSchemaDefinition(draft, revision)) {
@@ -944,6 +930,7 @@ export function createSchemaEditorController(
       sourceCoverage = coverage
       return true
     }
+    if (signal?.aborted || disposed) return false
     const revision = await persistence.initialize(definition, signal, coverage, pendingRecordScope ?? undefined)
     if (signal?.aborted || disposed || epoch !== replacementVersion) return false
     pendingRecordScope = null
@@ -1295,7 +1282,7 @@ export function createSchemaEditorController(
     },
 
     async generate(request, options = {}) {
-      if (disposed) return
+      if (disposed || committingGeneration) return
       writable()
       const base = draft ? structuredClone(draft) : null
       const baseScope = currentScope()
@@ -1305,9 +1292,13 @@ export function createSchemaEditorController(
       generationAbort = abort
       generationCancel = options.cancel ?? null
       const settle = () => {
-        if (generationAbort === abort) generationCancel = null
+        if (generationAbort === abort) {
+          committingGeneration = false
+          generationCancel = null
+        }
       }
       generating = true
+      committingGeneration = false
       generationError = null
       cancellationError = null
       historicalPreview = null
@@ -1323,11 +1314,25 @@ export function createSchemaEditorController(
         if (abort.signal.aborted || disposed) return
         if (input || proposal || baseScope !== currentScope() || epoch !== replacementVersion || (base === null ? draft !== null : !draft || !sameSchemaDefinition(base, draft))) throw new Error('The template changed during generation. Generate again from the current template.')
         const definition = generatedDefinition(generatedSchema, notes, base)
+        if (abort.signal.aborted || disposed) return
+        // Generation has finished and is entering durable commit: disable Stop so neither an orphaned
+        // first template nor a spurious re-appended revision invalidating an approved template can occur.
+        committingGeneration = true
+        generationCancel = null
+        publish()
         const adopted = await adoptGenerated(definition, declared, abort.signal)
-        if (abort.signal.aborted || disposed || !adopted) return
+        if (generationAbort === abort) committingGeneration = false
+        if (abort.signal.aborted || disposed || !adopted) {
+          if (generationAbort === abort && !disposed) {
+            generating = false
+            publish()
+          }
+          return
+        }
         generating = false
         publish()
       } catch (error) {
+        if (generationAbort === abort) committingGeneration = false
         if (abort.signal.aborted || disposed) return
         generating = false
         generationError =
@@ -1381,6 +1386,9 @@ export function createSchemaEditorController(
       }
     },
     cancelGeneration() {
+      // Once model generation has finished and the revision is committing to persistence, Stop is disabled
+      // so neither an orphaned first template nor a spurious re-appended revision can be created.
+      if (committingGeneration) return
       // A user's Stop: tell Studio, then stop waiting. dispose() only stops waiting — the workflow runs on and a
       // reloaded page finds it (spec, *A client abort only detaches*).
       const cancel = generationCancel

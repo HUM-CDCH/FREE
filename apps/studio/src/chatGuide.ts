@@ -114,6 +114,8 @@ export type GuideInput = {
   view: SchemaEditorSnapshot['view']
   /** A generation runs: the first (`view` is generating) or a regeneration while the saved template stays shown. */
   generating?: boolean
+  /** The model finished generating and the revision is committing to persistence (Stop is disabled). */
+  committingGeneration?: boolean
   generationError: string | null
   /** A historical preview or a read-only inspection: the chat offers no schema step; runs follow `run` and `control`. */
   readOnly: boolean
@@ -666,12 +668,18 @@ function reviewStep(input: GuideInput, project: ProjectGuideInput, counts: (run:
 /** Generating, generating again, a proposal, or the Record Scope: the schema's own next step, if it has one. */
 function schemaStep(input: GuideInput): StepCard | null {
   if (input.view === 'generating')
-    return { key: 'generating', title: 'Template Suggestion', notice: 'Producing template from the document…', busy: true,
-      options: [{ action: 'stop-generation', label: 'Stop generating', tone: 'danger' }] }
+    return { key: 'generating', title: 'Template Suggestion',
+      notice: input.committingGeneration ? 'Saving the generated template…' : 'Producing template from the document…',
+      busy: true,
+      options: [{ action: 'stop-generation', label: 'Stop generating', tone: 'danger', disabled: Boolean(input.committingGeneration) }] }
   // A regeneration keeps the saved template in view while it runs: the chat offers its Stop all the same.
   if (input.view === 'editing' && input.generating)
-    return { key: 'generating', title: 'Template Suggestion', notice: 'Producing a new template from the document; the current one stays until it is ready…',
-      busy: true, options: [{ action: 'stop-generation', label: 'Stop generating', tone: 'danger' }] }
+    return { key: 'generating', title: 'Template Suggestion',
+      notice: input.committingGeneration
+        ? 'Saving the generated template…'
+        : 'Producing a new template from the document; the current one stays until it is ready…',
+      busy: true,
+      options: [{ action: 'stop-generation', label: 'Stop generating', tone: 'danger', disabled: Boolean(input.committingGeneration) }] }
   if (input.view === 'empty' || input.view === 'failed') {
     if (!input.canGenerate) return null
     // Article or Catalog first: it says what one record of the template is, so the suggestion is made for it.

@@ -21,6 +21,7 @@ registerHooks({
 
 const {
   createDesktopSchemaPersistence,
+  listDesktopSchemaRevisions,
   normalizeSchemaRevision,
   normalizeSchemaRevisionSummary,
   useDesktopSchemaRevision,
@@ -74,6 +75,7 @@ const {
   projectSummaryForTemplate,
   resolveProjectSchemaList,
   resolveSelectedProjectTemplate,
+  shouldApplyCreatedTemplate,
 } = await import('../ui/Project.tsx')
 const { default: ApproveSchemaDialog } = await import('../../studio/src/projectContexts/ApproveSchemaDialog')
 const { explain, explainDesktopError, Session } = await import('../ui/session.ts')
@@ -3025,4 +3027,314 @@ test('Round 8 HIGH #2, MEDIUM #6, MEDIUM #10, and LOW #15: exit flush waits for 
   assert.equal(projectedCurrent.extractedSourceDocumentCount, 1)
   assert.equal(projectedCurrent.reviewedSourceDocumentCount, 0)
   assert.equal(guidedWorkflow(projectedCurrent, false).next?.action, 'review')
+})
+
+test('Round 9 MEDIUM #3 & #4, LOW #9, #10, and #11: committingGeneration disables Stop, Project Cancel/tab/template actions suppress late blank-template open, stopped rerun clears superseded review count, and listSchemaRevisions forwards limit & handles compact payloads', async () => {
+  // MEDIUM #3 & #4: Stopping during model generation prevents initializeSchemaRevision from ever being invoked.
+  const modelDeferred = Promise.withResolvers<unknown>()
+  const ipcCalls: Array<{ method: string; params?: Record<string, unknown> }> = []
+  const invoke = async <T,>(method: string, params?: object): Promise<T> => {
+    ipcCalls.push({ method, params: params as Record<string, unknown> | undefined })
+    if (method === 'generateSchema') return (await modelDeferred.promise) as T
+    if (method === 'listSchemaRevisions') return [] as T
+    return null as T
+  }
+  const persistence = createDesktopSchemaPersistence({
+    projectId: PROJECT_ID,
+    initial: null,
+    debounceMs: 0,
+    invoke,
+  })
+  const controller = createSchemaEditorController(persistence, { initialDraft: null })
+  controller.setRecordScope('records')
+  const genPromise = runDesktopSchemaGeneration({
+    schema: controller,
+    projectId: PROJECT_ID,
+    sourceRevisionId: SRC_REV_1,
+    instruction: 'Extract letters',
+    operationId: 'op-cancel-gen',
+    invoke,
+  })
+  await Promise.resolve()
+  assert.equal(controller.snapshot().generating, true)
+  assert.equal(controller.snapshot().committingGeneration, false)
+  controller.cancelGeneration()
+  modelDeferred.resolve({
+    template: { _description: 'Late', sender: 'string' },
+    sourceCoverage: null,
+    fieldDescriptions: [],
+  })
+  const result = await genPromise
+  assert.equal(result.createdSchemaId, null)
+  assert.equal(ipcCalls.some(call => call.method === 'initializeSchemaRevision'), false)
+  assert.equal(controller.snapshot().extractionSchemaId, null)
+  controller.dispose()
+
+  // LOW #9: Canceling blank-template creation, switching project tabs, or selecting another template
+  // increments actionGen and suppresses late onOpenTemplate even when navGen stays unchanged!
+  const overviewOrigin = { projectId: PROJECT_ID, documentId: '', navGen: 4 }
+  assert.equal(
+    shouldApplyCreatedTemplate({
+      mounted: true,
+      origin: overviewOrigin,
+      current: { ...overviewOrigin },
+      startActionGen: 1,
+      currentActionGen: 1,
+    }),
+    true,
+  )
+  assert.equal(
+    shouldApplyCreatedTemplate({
+      mounted: true,
+      origin: overviewOrigin,
+      current: { ...overviewOrigin },
+      startActionGen: 1,
+      currentActionGen: 2, // e.g. clicked header Cancel, selected another template, or switched project tabs
+    }),
+    false,
+  )
+
+  // LOW #10: Completing an unreviewed single extraction, then rerunning on the SAME revision and stopping
+  // the rerun with version 0 MUST NOT leave the superseded extraction suppressing the pilot picker!
+  const SCHEMA_10 = '44444444-4444-4444-8444-444444444410'
+  const REV_10 = '55555555-5555-4555-8555-555555555510'
+  const TARGET_10 = {
+    id: 'conn-10',
+    provider: 'openai' as const,
+    model: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'session' as const,
+    contextTokens: 32000,
+    maxTokens: 4096,
+  }
+  const summary10 = {
+    id: SCHEMA_10,
+    projectContextId: PROJECT_ID,
+    name: 'Letters',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    latestRevisionId: REV_10,
+    latestRevisionNumber: 1,
+    latestOrigin: 'researcher-edit' as const,
+    latestSummary: 'Initial',
+    latestCreatedAt: '2026-12-01T00:00:00.000Z',
+    latestStabilisedAt: null,
+    latestFieldCount: 1,
+    hasStabilisedRevision: false,
+    extractionCount: 2,
+  }
+  const sources10: DesktopWorkspaceState['sources'] = [
+    { id: 'src-10a', documentId: 'doc-10a', name: 'a.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' },
+    { id: 'src-10b', documentId: 'doc-10b', name: 'b.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' },
+  ]
+  const schemas10: DesktopWorkspaceState['schemas'] = [
+    { id: REV_10, extractionSchemaId: SCHEMA_10, revisionNumber: 1, approved: false, definition: {} },
+  ]
+  // Ordered newest-first: stopped rerun (version 0) supersedes earlier completed unreviewed single extraction.
+  const jobs10: DesktopWorkspaceState['jobs'] = [
+    {
+      id: 'job-stopped-rerun',
+      documentId: 'doc-10a',
+      state: 'stopped',
+      intent: 'STOP',
+      version: 0,
+      epoch: 1,
+      unknown: 0,
+      error: null,
+      reviewed: false,
+      inputs: {
+        projectId: PROJECT_ID,
+        sourceRevisionId: 'src-10a',
+        sourceName: 'a.pdf',
+        schemaRevisionId: REV_10,
+        strategy: 'CATALOG',
+        mode: 'single',
+        target: TARGET_10,
+      },
+    },
+    {
+      id: 'job-earlier-complete',
+      documentId: 'doc-10a',
+      state: 'complete',
+      intent: 'RUN',
+      version: 1,
+      epoch: 1,
+      unknown: 0,
+      error: null,
+      reviewed: false,
+      inputs: {
+        projectId: PROJECT_ID,
+        sourceRevisionId: 'src-10a',
+        sourceName: 'a.pdf',
+        schemaRevisionId: REV_10,
+        strategy: 'CATALOG',
+        mode: 'single',
+        target: TARGET_10,
+      },
+    },
+  ]
+  const baseSummary10: DesktopWorkspaceState['projects'][number]['summary'] = {
+    sourceDocumentCount: 2,
+    extractedSourceDocumentCount: 1,
+    reviewedSourceDocumentCount: 0,
+    staleSourceDocumentCount: 0,
+    extractionCount: 2,
+    pendingExtractionSourceDocumentCount: 2,
+    currentSchemaRevisionId: REV_10,
+    schemaStabilised: false,
+    currentSchemaRevisionReviewed: false,
+    runningBatch: null,
+    phase: 'pilot',
+  }
+  const projected10 = projectSummaryForTemplate(baseSummary10, { sources: sources10, schemas: schemas10, jobs: jobs10 }, summary10)
+  assert.equal(projected10.phase, 'pilot')
+  assert.equal(projected10.extractedSourceDocumentCount, 0)
+  assert.equal(projected10.reviewedSourceDocumentCount, 0)
+  assert.equal(guidedWorkflow(projected10, false).next?.action, 'pilot')
+
+  const guide10 = buildDesktopProjectGuide({
+    projectId: PROJECT_ID,
+    sources: sources10,
+    jobs: jobs10,
+    schemas: schemas10,
+    extractionSchemas: [summary10],
+    selectedSchemaId: SCHEMA_10,
+    currentDocumentId: 'doc-10a',
+  })
+  const step10 = nextStep({
+    view: 'editing',
+    generationError: null,
+    readOnly: false,
+    canGenerate: true,
+    asking: false,
+    instructionCount: 0,
+    sourceDocumentName: 'a.pdf',
+    proposal: null,
+    recordScope: 'records',
+    revision: { id: REV_10, number: 1, fieldCount: 1 },
+    run: { available: true, unavailableReason: null, restartUnavailableReason: null },
+    control: null,
+    latest: null,
+    resultsShown: false,
+    dismissed: new Set(),
+    project: {
+      summary: projected10,
+      sourcesInFlight: false,
+      documents: sources10.map(s => ({ id: s.documentId, name: s.name })),
+      pilotDocuments: sources10.map(s => ({ id: s.documentId, name: s.name })),
+      currentDocumentId: 'doc-10a',
+      latest: guide10.latest,
+      batches: guide10.batches,
+      busy: false,
+      error: null,
+    },
+  })
+  assert.equal(step10?.title, 'Try template on a few documents')
+  assert.ok(step10?.picker)
+
+  // LOW #11: listDesktopSchemaRevisions and persistence.listRevisions forward `limit` in IPC params,
+  // handle strictly summary-only `DesktopSchemaRevisionSummary[]` rows (omitting schemaNodes & definition),
+  // and fetch full definitions strictly via `getSchemaRevision` (including useDesktopSchemaRevision fallback).
+  const listCalls: Array<{ method: string; params?: Record<string, unknown> }> = []
+  const compactRevPayload = {
+    schemaRevisionId: REV_10,
+    extractionSchemaId: SCHEMA_10,
+    revisionNumber: 3,
+    origin: 'researcher-edit',
+    summary: 'Compact revision',
+    createdAt: '2026-12-03T00:00:00.000Z',
+    stabilisedAt: null,
+    definition: {
+      recordDescription: 'One letter',
+      recordScope: 'records',
+      schemaNodes: [{ id: 'n1', name: 'sender', type: 'string' }],
+    },
+  }
+  const summaryOnlyRows = [
+    {
+      id: REV_10,
+      schemaRevisionId: REV_10,
+      projectId: PROJECT_ID,
+      extractionSchemaId: SCHEMA_10,
+      revisionNumber: 3,
+      origin: 'researcher-edit',
+      summary: 'Latest summary-only row',
+      createdAt: '2026-12-03T00:00:00.000Z',
+      stabilisedAt: null,
+      approved: false,
+      sourceCoverage: null,
+      recordScope: 'records',
+    },
+    {
+      id: '55555555-5555-4555-8555-555555555509',
+      schemaRevisionId: '55555555-5555-4555-8555-555555555509',
+      projectId: PROJECT_ID,
+      extractionSchemaId: SCHEMA_10,
+      revisionNumber: 2,
+      origin: 'suggestion',
+      summary: 'Earlier summary-only row',
+      createdAt: '2026-12-02T00:00:00.000Z',
+      stabilisedAt: null,
+      approved: false,
+      sourceCoverage: null,
+      recordScope: 'document',
+    },
+  ]
+  const listInvoke = async <T,>(method: string, params?: object): Promise<T> => {
+    listCalls.push({ method, params: params as Record<string, unknown> | undefined })
+    if (method === 'listSchemaRevisions') return summaryOnlyRows as T
+    if (method === 'getSchemaRevision') return compactRevPayload as T
+    if (method === 'listExtractionSchemas') {
+      return [{
+        id: SCHEMA_10,
+        projectContextId: PROJECT_ID,
+        name: 'Hydrated Template',
+        createdAt: '2026-12-01T00:00:00.000Z',
+        latestRevisionId: REV_10,
+        latestRevisionNumber: 3,
+        latestOrigin: 'researcher-edit',
+        latestSummary: 'Latest summary-only row',
+        latestCreatedAt: '2026-12-03T00:00:00.000Z',
+        latestStabilisedAt: null,
+        latestFieldCount: 1,
+        hasStabilisedRevision: false,
+        extractionCount: 0,
+      }] as T
+    }
+    return null as T
+  }
+  const directList = await listDesktopSchemaRevisions(SCHEMA_10, listInvoke, 20)
+  assert.deepEqual(listCalls[0], { method: 'listSchemaRevisions', params: { extractionSchemaId: SCHEMA_10, limit: 20 } })
+  assert.equal(directList.length, 2)
+  assert.equal(directList[0]?.recordScope, 'records')
+  assert.equal(directList[0]?.summary, 'Latest summary-only row')
+  assert.equal(directList[1]?.recordScope, 'document')
+  assert.equal(directList[1]?.summary, 'Earlier summary-only row')
+
+  const normalizedCompact = normalizeSchemaRevision(compactRevPayload)
+  assert.equal(normalizedCompact.recordDescription, 'One letter')
+  assert.equal(normalizedCompact.recordScope, 'records')
+  assert.deepEqual(normalizedCompact.schemaNodes, [{ id: 'n1', name: 'sender', type: 'string' }])
+
+  const persistForLimit = createDesktopSchemaPersistence({
+    projectId: PROJECT_ID,
+    initial: {
+      schemaRevisionId: REV_10,
+      extractionSchemaId: SCHEMA_10,
+      revisionNumber: 3,
+      recordDescription: 'One letter',
+      recordScope: 'records',
+      schemaNodes: [{ id: 'n1', name: 'sender', type: 'string' }],
+      stabilisedAt: null,
+    },
+    invoke: listInvoke,
+  })
+  const listed = await persistForLimit.listRevisions(15, new AbortController().signal)
+  assert.deepEqual(listCalls[1], { method: 'listSchemaRevisions', params: { extractionSchemaId: SCHEMA_10, limit: 15 } })
+  assert.equal(listed.length, 2)
+  const fullRev = await persistForLimit.getRevision(REV_10, new AbortController().signal)
+  assert.deepEqual(listCalls[2], { method: 'getSchemaRevision', params: { schemaRevisionId: REV_10 } })
+  assert.deepEqual(fullRev.schemaNodes, [{ id: 'n1', name: 'sender', type: 'string' }])
+  const fetchedHead = await persistForLimit.fetchCurrent?.(new AbortController().signal)
+  assert.equal(fetchedHead?.revision.schemaRevisionId, REV_10)
+  assert.deepEqual(fetchedHead?.revision.schemaNodes, [{ id: 'n1', name: 'sender', type: 'string' }])
 })

@@ -247,4 +247,15 @@ test('ProjectChatStore rejects active secrets and Codex login URLs with secret_i
     )
   }
   assert.deepEqual(chat.list(p.id), [])
+
+  // Structural JSON property names ("text", "name", "role", "kind") MUST NOT false-positive when a local dummy key matches them.
+  const dummyChat = new ProjectChatStore(q, (s) => s.includes('text') || s.includes('name') || s.includes('user'))
+  const msg = dummyChat.append(p.id, { kind: 'message', role: 'user', text: 'Hello world' })
+  assert.equal(msg.entry.kind, 'message')
+  const doc = dummyChat.append(p.id, { kind: 'document', sourceDocumentId: randomUUID(), name: 'register.pdf' })
+  assert.equal(doc.entry.kind, 'document')
+  assert.throws(
+    () => dummyChat.append(p.id, { kind: 'message', role: 'user', text: 'contains text in value' }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
 })

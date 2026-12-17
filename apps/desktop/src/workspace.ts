@@ -13,7 +13,12 @@ import type { Engine, Request } from './engine.ts'
 import { displayName, type Library, type Source } from './library.ts'
 import { OCR_MODELS, type OcrModel } from './models.ts'
 import type { ComponentInventory, Preparation } from './preparation.ts'
-import { PROJECT_CHAT_READ_LIMIT, ProjectChatStore, proposalStatusSchema } from './project-chat.ts'
+import {
+  PROJECT_CHAT_READ_LIMIT,
+  ProjectChatStore,
+  collectProjectChatEntryStrings,
+  proposalStatusSchema,
+} from './project-chat.ts'
 import type { Job, Queue } from './queue.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
 import { SchemaAssistant, type CorrectableValue, type LoadedCorrectableValue } from './schema-assistant.ts'
@@ -267,7 +272,7 @@ export class Workspace {
     return this.connections.containsAnySecretIn(nonEmpty)
   }
 
-  private collectStrings(value: unknown, out: string[], seen = new Set<object>()): void {
+  private collectValueStrings(value: unknown, out: string[], seen = new Set<object>()): void {
     if (typeof value === 'string') {
       if (value) out.push(value)
       return
@@ -276,18 +281,102 @@ export class Workspace {
     if (seen.has(value)) return
     seen.add(value)
     if (Array.isArray(value)) {
-      for (const item of value) this.collectStrings(item, out, seen)
+      for (const item of value) this.collectValueStrings(item, out, seen)
       return
     }
-    for (const [k, v] of Object.entries(value)) {
-      if (k) out.push(k)
-      this.collectStrings(v, out, seen)
+    for (const v of Object.values(value)) {
+      this.collectValueStrings(v, out, seen)
     }
   }
 
-  private async containsSecretInUnknown(value: unknown): Promise<boolean> {
+  private collectSchemaNodeStrings(nodes: unknown, out: string[]): void {
+    if (!Array.isArray(nodes)) return
+    for (const node of nodes) {
+      if (!isRecord(node)) {
+        this.collectValueStrings(node, out)
+        continue
+      }
+      if (typeof node.name === 'string' && node.name) out.push(node.name)
+      if (typeof node.description === 'string' && node.description) out.push(node.description)
+      if (Array.isArray(node.allowedValues)) {
+        for (const v of node.allowedValues) {
+          if (typeof v === 'string' && v) out.push(v)
+        }
+      }
+      if (node.children !== undefined) this.collectSchemaNodeStrings(node.children, out)
+    }
+  }
+
+  private collectSchemaDefinitionStrings(definition: unknown, out: string[]): void {
+    if (!isRecord(definition)) {
+      this.collectValueStrings(definition, out)
+      return
+    }
+    if (typeof definition.recordDescription === 'string' && definition.recordDescription) {
+      out.push(definition.recordDescription)
+    }
+    if ('schemaNodes' in definition) {
+      this.collectSchemaNodeStrings(definition.schemaNodes, out)
+    } else {
+      this.collectValueStrings(definition, out)
+    }
+  }
+
+  private collectDecisionValueStrings(decision: unknown, out: string[]): void {
+    if (!isRecord(decision)) {
+      this.collectValueStrings(decision, out)
+      return
+    }
+    if ('value' in decision) this.collectValueStrings(decision.value, out)
+    if (Array.isArray(decision.choices)) {
+      for (const choice of decision.choices) {
+        if (isRecord(choice) && 'value' in choice) this.collectValueStrings(choice.value, out)
+        else this.collectValueStrings(choice, out)
+      }
+    }
+  }
+
+  private async containsSecretInSchemaPayload(parts: { name?: string; summary?: string; definition?: unknown }): Promise<boolean> {
     const strings: string[] = []
-    this.collectStrings(value, strings)
+    if (parts.name) strings.push(parts.name)
+    if (parts.summary) strings.push(parts.summary)
+    if (parts.definition !== undefined) this.collectSchemaDefinitionStrings(parts.definition, strings)
+    return this.containsSensitiveInAsync(strings)
+  }
+
+  private async containsSecretInChatEntry(entry: unknown): Promise<boolean> {
+    const strings: string[] = []
+    collectProjectChatEntryStrings(entry, strings)
+    return this.containsSensitiveInAsync(strings)
+  }
+
+  private async containsSecretInDecision(decision: unknown): Promise<boolean> {
+    const strings: string[] = []
+    this.collectDecisionValueStrings(decision, strings)
+    return this.containsSensitiveInAsync(strings)
+  }
+
+  private async containsSecretInAssistantPayload(parts: {
+    text?: string | null
+    instructions?: string | readonly string[] | null
+    history?: readonly { text: string }[] | null
+    offer?: string | null
+    definition?: unknown
+  }): Promise<boolean> {
+    const strings: string[] = []
+    if (parts.text) strings.push(parts.text)
+    if (typeof parts.instructions === 'string' && parts.instructions) {
+      strings.push(parts.instructions)
+    } else if (Array.isArray(parts.instructions)) {
+      for (const s of parts.instructions) if (s) strings.push(s)
+    }
+    if (parts.history) {
+      for (const entry of parts.history) if (entry.text) strings.push(entry.text)
+    }
+    if (parts.offer) strings.push(parts.offer)
+    if (parts.definition !== undefined && parts.definition !== null) {
+      this.collectSchemaDefinitionStrings(parts.definition, strings)
+    }
     return this.containsSensitiveInAsync(strings)
   }
 
@@ -497,7 +586,7 @@ export class Workspace {
       case 'initializeSchemaRevision': {
         const p = initializeSchemaRevisionParams.parse(params)
         return (async () => {
-          if (await this.containsSecretInUnknown([p.name, p.summary, p.definition])) {
+          if (await this.containsSecretInSchemaPayload({ name: p.name, summary: p.summary, definition: p.definition })) {
             throw Error('secret_in_message')
           }
           return this.definitions.initializeSchemaRevision(p)
@@ -506,7 +595,7 @@ export class Workspace {
       case 'appendSchemaRevision': {
         const p = appendSchemaRevisionParams.parse(params)
         return (async () => {
-          if (await this.containsSecretInUnknown([p.summary, p.definition])) {
+          if (await this.containsSecretInSchemaPayload({ summary: p.summary, definition: p.definition })) {
             throw Error('secret_in_message')
           }
           return this.definitions.appendSchemaRevision(p)
@@ -515,7 +604,7 @@ export class Workspace {
       case 'renameExtractionSchema': {
         const p = z.strictObject({ extractionSchemaId: uuid, name: schemaNameSchema }).parse(params)
         return (async () => {
-          if (await this.containsSecretInUnknown(p.name)) {
+          if (await this.containsSecretInSchemaPayload({ name: p.name })) {
             throw Error('secret_in_message')
           }
           return this.definitions.renameExtractionSchema(p.extractionSchemaId, p.name)
@@ -532,7 +621,7 @@ export class Workspace {
       case 'appendProjectChat': {
         const p = z.strictObject({ projectId: uuid, id: uuid.optional(), entry: z.unknown() }).parse(params)
         return (async () => {
-          if (await this.containsSecretInUnknown(p.entry)) throw Error('secret_in_message')
+          if (await this.containsSecretInChatEntry(p.entry)) throw Error('secret_in_message')
           return this.chat.append(p.projectId, p.entry, p.id)
         })()
       }
@@ -557,7 +646,9 @@ export class Workspace {
           baseRevDefinition = rev.definition
         }
         return this.runOperation(p.operationId, async signal => {
-          if (await this.containsSecretInUnknown([p.instructions, baseRevDefinition])) throw Error('secret_in_message')
+          if (await this.containsSecretInAssistantPayload({ instructions: p.instructions, definition: baseRevDefinition })) {
+            throw Error('secret_in_message')
+          }
           if (signal.aborted) throw Error('cancelled')
           return this.assistant.generateSchema(p, signal)
         })
@@ -568,7 +659,9 @@ export class Workspace {
         if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
         const currentSchema = p.currentSchema == null ? null : parseDraft(p.currentSchema)
         return this.runOperation(p.operationId, async signal => {
-          if (await this.containsSecretInUnknown([p.message, p.history, p.offer, currentSchema])) throw Error('secret_in_message')
+          if (await this.containsSecretInAssistantPayload({ text: p.message, history: p.history, offer: p.offer, definition: currentSchema })) {
+            throw Error('secret_in_message')
+          }
           if (signal.aborted) throw Error('cancelled')
           return this.assistant.schemaChat({ ...p, currentSchema }, signal)
         })
@@ -579,7 +672,9 @@ export class Workspace {
         if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
         const currentSchema = parseDraft(p.currentSchema)
         return this.runOperation(p.operationId, async signal => {
-          if (await this.containsSecretInUnknown([p.instruction, p.history, p.offer, currentSchema])) throw Error('secret_in_message')
+          if (await this.containsSecretInAssistantPayload({ text: p.instruction, history: p.history, offer: p.offer, definition: currentSchema })) {
+            throw Error('secret_in_message')
+          }
           if (signal.aborted) throw Error('cancelled')
           return this.assistant.editSchema({ ...p, currentSchema }, signal)
         })
@@ -596,7 +691,9 @@ export class Workspace {
         try { reviews.read(p.extractionId, snapVersion) }
         catch { throw Error('unknown_extraction') }
         return this.runOperation(p.operationId, async signal => {
-          if (await this.containsSecretInUnknown([p.instruction, p.history])) throw Error('secret_in_message')
+          if (await this.containsSecretInAssistantPayload({ text: p.instruction, history: p.history })) {
+            throw Error('secret_in_message')
+          }
           if (signal.aborted) throw Error('cancelled')
           return this.assistant.proposeCorrections(p, signal)
         })
@@ -772,7 +869,10 @@ export class Workspace {
       }
       case 'decide': {
         const p = pair.extend({ valueId: z.string().min(1), decision: z.unknown() }).parse(params)
-        return this.display(p.id, reviews.decide(p.id, p.version, p.revision, p.valueId, p.decision as Decision))
+        return (async () => {
+          if (await this.containsSecretInDecision(p.decision)) throw Error('secret_in_message')
+          return this.display(p.id, reviews.decide(p.id, p.version, p.revision, p.valueId, p.decision as Decision))
+        })()
       }
       case 'finalize': {
         const p = pair.parse(params)

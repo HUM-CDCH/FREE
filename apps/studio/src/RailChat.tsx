@@ -146,6 +146,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   const guide: GuideInput = {
     view: snap.view,
     generating: snap.generating,
+    committingGeneration: Boolean(snap.committingGeneration),
     generationError: snap.generationError,
     readOnly: readOnly || snap.historicalPreview !== null,
     canGenerate: !!onGenerate,

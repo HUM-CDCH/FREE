@@ -125,20 +125,65 @@ function rowToStored(row: Record<string, unknown>): StoredProjectChatEntry {
   }
 }
 
-function containsSecretInValue(
+function collectValueStrings(
   value: unknown,
-  check: (text: string) => boolean,
+  out: string[],
   seen = new Set<object>(),
-): boolean {
-  if (typeof value === 'string') return check(value)
-  if (!value || typeof value !== 'object') return false
-  if (seen.has(value)) return false
-  seen.add(value)
-  if (Array.isArray(value)) return value.some(item => containsSecretInValue(item, check, seen))
-  for (const [k, v] of Object.entries(value)) {
-    if (check(k) || containsSecretInValue(v, check, seen)) return true
+): void {
+  if (typeof value === 'string') {
+    if (value) out.push(value)
+    return
   }
-  return false
+  if (!value || typeof value !== 'object') return
+  if (seen.has(value)) return
+  seen.add(value)
+  if (Array.isArray(value)) {
+    for (const item of value) collectValueStrings(item, out, seen)
+    return
+  }
+  for (const v of Object.values(value)) {
+    collectValueStrings(v, out, seen)
+  }
+}
+
+export function collectProjectChatEntryStrings(entry: unknown, out: string[]): void {
+  const parsed = projectChatEntrySchema.safeParse(entry)
+  if (!parsed.success) {
+    collectValueStrings(entry, out)
+    return
+  }
+  const e = parsed.data
+  switch (e.kind) {
+    case 'message':
+      out.push(e.text)
+      return
+    case 'instruction':
+      out.push(e.text)
+      if (e.answer) out.push(e.answer)
+      return
+    case 'step':
+      out.push(e.title, e.choice)
+      return
+    case 'document':
+      out.push(e.name)
+      return
+    case 'proposal':
+      if (e.text) out.push(e.text)
+      if (e.summary) out.push(e.summary)
+      collectValueStrings(e.payload, out)
+      return
+    case 'extraction-summary':
+      out.push(e.text)
+      collectValueStrings(e.details, out)
+      return
+    case 'edit-result':
+      out.push(e.text)
+      return
+    case 'error':
+      out.push(e.text)
+      if (e.code) out.push(e.code)
+      return
+  }
 }
 
 export class ProjectChatStore {
@@ -157,7 +202,9 @@ export class ProjectChatStore {
   }
 
   private hasSensitiveText(value: unknown): boolean {
-    return containsSecretInValue(value, (s) => containsAuthUrl(s) || Boolean(this.containsSecret?.(s)))
+    const strings: string[] = []
+    collectProjectChatEntryStrings(value, strings)
+    return strings.some(s => containsAuthUrl(s) || Boolean(this.containsSecret?.(s)))
   }
 
   list(projectId: string, limit = PROJECT_CHAT_READ_LIMIT): StoredProjectChatEntry[] {

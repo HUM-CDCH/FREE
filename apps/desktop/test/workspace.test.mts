@@ -2146,3 +2146,142 @@ test('Workspace direct resume rejects with connection_changed when extract assig
   assert.equal(q.get(id2).inputs.target.id, targetB.id)
   await engine.idle()
 })
+
+test('Workspace screens decide values against credentials, allows placeholder local keys "text"/"name", and returns compact bounded listSchemaRevisions', async (t) => {
+  const { call, q, projectId, id: sourceId, target } = await project(t)
+  // Add local connections with commonly used dummy placeholder API keys matching JSON property names & enum discriminants.
+  await call('addConnection', {
+    provider: 'openai-compatible',
+    baseUrl: 'http://127.0.0.1:19801/v1',
+    model: 'local-m1',
+    apiKey: 'text',
+  })
+  await call('addConnection', {
+    provider: 'openai-compatible',
+    baseUrl: 'http://127.0.0.1:19802/v1',
+    model: 'local-m2',
+    apiKey: 'name',
+  })
+  await call('addConnection', {
+    provider: 'openai-compatible',
+    baseUrl: 'http://127.0.0.1:19803/v1',
+    model: 'local-m3',
+    apiKey: 'user',
+  })
+
+  // 1. Ordinary chat messages and templates MUST NOT false-positive on structural keys "text"/"name" or discriminant "user".
+  const savedMsg = await call('appendProjectChat', {
+    projectId,
+    entry: { kind: 'message', role: 'user', text: 'Ordinary question about the register.' },
+  })
+  assert.equal(savedMsg.entry.kind, 'message')
+
+  const r1 = await call('initializeSchemaRevision', {
+    projectId,
+    name: 'Parish Register',
+    definition: {
+      recordDescription: 'One parish record',
+      recordScope: 'document',
+      schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }],
+    },
+  })
+  const r2 = await call('appendSchemaRevision', {
+    projectId,
+    extractionSchemaId: r1.extractionSchemaId,
+    baseRevisionId: r1.id,
+    definition: {
+      recordDescription: 'One parish record v2',
+      recordScope: 'document',
+      schemaNodes: [
+        { id: 'f1', name: 'title', type: 'string' },
+        { id: 'f2', name: 'year', type: 'number' },
+      ],
+    },
+  })
+  const r3 = await call('appendSchemaRevision', {
+    projectId,
+    extractionSchemaId: r1.extractionSchemaId,
+    baseRevisionId: r2.id,
+    definition: {
+      recordDescription: 'One parish record v3',
+      recordScope: 'records',
+      schemaNodes: [
+        { id: 'f1', name: 'title', type: 'string' },
+        { id: 'f2', name: 'year', type: 'number' },
+        { id: 'f3', name: 'parish', type: 'string' },
+      ],
+    },
+  })
+
+  // 2. listSchemaRevisions honors `limit` and returns compact summaries without duplicating schemaNodes or definition.
+  const limited = await call('listSchemaRevisions', {
+    extractionSchemaId: r1.extractionSchemaId,
+    limit: 2,
+  })
+  assert.deepEqual(
+    limited.map((rev: any) => rev.revisionNumber),
+    [3, 2],
+  )
+  assert.equal(limited[0].recordScope, 'records')
+  assert.equal('schemaNodes' in limited[0], false, 'listSchemaRevisions summary must omit schemaNodes')
+  assert.equal('definition' in limited[0], false, 'listSchemaRevisions summary must omit definition')
+  const fullR3 = await call('getSchemaRevision', { schemaRevisionId: r3.id })
+  assert.equal(fullR3.schemaNodes.length, 3)
+
+  // 3. decide rejects EDITED values containing an active credential or Codex auth URL BEFORE writing to SQLite.
+  const run = reading()
+  run.inputs.projectId = projectId
+  run.inputs.sourceRevisionId = sourceId
+  run.inputs.mode = 'single'
+  run.inputs.target = target
+  run.inputs.model = target.model
+  const titleVal = {
+    ...run.snapshot.values[0],
+    id: randomUUID(),
+    selectionId: run.inputs.selectionId,
+    fieldId: 'title',
+    node: { id: 'title', name: 'title', type: 'string' },
+    modelValue: 'Original title',
+    path: ['records', 0, 'title'],
+    processing: 'saved',
+    evidence: [],
+  }
+  run.snapshot.records = [{ title: 'Original title' }]
+  run.snapshot.values = [titleVal]
+  run.snapshot.coverage.processingComplete = true
+  const { id: jobId } = q.admit('decide-secret-guard', run.inputs)
+  q.publish(q.claim()!, 1, { snapshot: run.snapshot, answers: {} }, true)
+
+  const page = await call('review', { id: jobId })
+  await assert.rejects(
+    call('decide', {
+      id: jobId,
+      version: page.version,
+      revision: page.revision,
+      valueId: titleVal.id,
+      decision: { action: 'EDITED', value: `Leaked ${key}` },
+    }),
+    /secret_in_message/,
+  )
+  await assert.rejects(
+    call('decide', {
+      id: jobId,
+      version: page.version,
+      revision: page.revision,
+      valueId: titleVal.id,
+      decision: { action: 'EDITED', value: 'https://auth.openai.com/oauth/authorize?code=123' },
+    }),
+    /secret_in_message/,
+  )
+  const afterRejected = await call('review', { id: jobId })
+  assert.equal(afterRejected.values[0].correction, null, 'rejected secret decision must not persist to SQLite')
+
+  const savedDecision = await call('decide', {
+    id: jobId,
+    version: page.version,
+    revision: page.revision,
+    valueId: titleVal.id,
+    decision: { action: 'EDITED', value: 'Clean revised title' },
+  })
+  assert.equal(savedDecision.values[0].correction.decision.value, 'Clean revised title')
+})

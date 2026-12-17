@@ -671,3 +671,92 @@ it('suppresses proposalReruns when switching to a different PDF after a correcti
   hook.rerender({ repId: 'rep-A', docId: 'doc-A', name: 'a.pdf' })
   expect(hook.result.current.proposalReruns).toBe(true)
 })
+
+it('prepends PDF A document marker before persisting A question when researcher switched to PDF B and persisted a step mid-flight (Round 9 MEDIUM #7)', async () => {
+  const initial: SchemaRevision = {
+    schemaRevisionId: 'rev-1',
+    extractionSchemaId: 'schema-1',
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-11-10T00:00:00.000Z',
+    recordDescription: 'Letters',
+    recordScope: 'records',
+    schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' }],
+    stabilisedAt: null,
+  }
+  const persistedEntries: import('../shared/projectChat.contract').ProjectChatEntry[] = []
+  const answerGate = Promise.withResolvers<{ status: 'answered'; answer: string }>()
+  const transport: SchemaChatTransport = {
+    chat: vi.fn(async () => ({ kind: 'answer' as const, answer: 'ok' })),
+    edit: vi.fn(async () => answerGate.promise),
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: {
+      list: vi.fn(async () => [
+        { id: '00000000-0000-4000-8000-000000000001', entry: { kind: 'document' as const, sourceDocumentId: 'doc-A', name: 'a.pdf' } },
+        { id: '00000000-0000-4000-8000-000000000002', entry: { kind: 'message' as const, role: 'user' as const, text: 'Earlier A turn' } },
+      ]),
+      append: vi.fn(async (_projectId: string, entries: readonly { id: string; entry: import('../shared/projectChat.contract').ProjectChatEntry }[]) => {
+        persistedEntries.push(...entries.map(item => item.entry))
+      }),
+      clear: vi.fn(async () => {}),
+    },
+  }
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1',
+    initial,
+    debounceMs: 0,
+    append: async (_schema, expected, def) => ({
+      ...initial,
+      ...def,
+      schemaRevisionId: `rev-${expected + 1}`,
+      revisionNumber: expected + 1,
+    }),
+    initialize: async def => ({ ...initial, ...def }),
+    listRevisions: async () => [],
+    getRevision: async () => initial,
+  }), { initialDraft: initial, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+
+  const hook = renderHook(
+    (props: { repId: string; docId: string; name: string }) =>
+      useSchemaChat({
+        schema,
+        sourceRepresentationId: props.repId,
+        scope: { projectContextId: 'project-1', sourceDocumentId: props.docId, name: props.name },
+        transport,
+      }),
+    { initialProps: { repId: 'rep-A', docId: 'doc-A', name: 'a.pdf' } },
+  )
+  await waitFor(() => expect(hook.result.current.messages).toHaveLength(2))
+
+  // 1. Send a question while continuing conversation on PDF A (no redundant A marker emitted at send time).
+  let sending!: Promise<void>
+  act(() => { sending = hook.result.current.send('Question about A') })
+  await waitFor(() => expect(transport.edit).toHaveBeenCalledOnce())
+
+  // 2. Switch to PDF B before the answer arrives and persist a workflow step on B.
+  hook.rerender({ repId: 'rep-B', docId: 'doc-B', name: 'b.pdf' })
+  act(() => { hook.result.current.appendStep('Extraction', 'Pause') })
+  await waitFor(() => expect(persistedEntries).toHaveLength(2))
+  expect(persistedEntries).toEqual([
+    { kind: 'document', sourceDocumentId: 'doc-B', name: 'b.pdf' },
+    { kind: 'step', title: 'Extraction', choice: 'Pause' },
+  ])
+
+  // 3. Answer for PDF A arrives -> MUST prepend a fresh doc-A marker BEFORE A's question
+  //    (with no duplicate doc-A marker before A's answer) so reopening attributes BOTH Q & A to PDF A!
+  await act(async () => {
+    answerGate.resolve({ status: 'answered', answer: 'Answer about A' })
+    await sending
+    await hook.result.current.flush?.()
+  })
+
+  expect(persistedEntries).toEqual([
+    { kind: 'document', sourceDocumentId: 'doc-B', name: 'b.pdf' },
+    { kind: 'step', title: 'Extraction', choice: 'Pause' },
+    { kind: 'document', sourceDocumentId: 'doc-A', name: 'a.pdf' },
+    { kind: 'message', role: 'user', text: 'Question about A' },
+    { kind: 'message', role: 'assistant', text: 'Answer about A' },
+  ])
+})

@@ -81,8 +81,12 @@ export async function listDesktopExtractionSchemas(
 export async function listDesktopSchemaRevisions(
   extractionSchemaId: string,
   invoke: DesktopInvoke = call,
+  limit?: number,
 ): Promise<SchemaRevisionSummary[]> {
-  const list = await invoke<unknown[]>('listSchemaRevisions', { extractionSchemaId })
+  const list = await invoke<unknown[]>('listSchemaRevisions', {
+    extractionSchemaId,
+    ...(limit != null ? { limit } : {}),
+  })
   return list.map(normalizeSchemaRevisionSummary)
 }
 
@@ -292,7 +296,7 @@ export function createDesktopSchemaPersistence(
     },
     async listRevisions(extractionSchemaId: string, limit: number, signal?: AbortSignal) {
       if (signal?.aborted) throw abortError()
-      const revisions = await listDesktopSchemaRevisions(extractionSchemaId, invoke)
+      const revisions = await listDesktopSchemaRevisions(extractionSchemaId, invoke, limit)
       if (signal?.aborted) throw abortError()
       for (const rev of revisions) {
         const key = revKey(rev.extractionSchemaId, rev.revisionNumber)

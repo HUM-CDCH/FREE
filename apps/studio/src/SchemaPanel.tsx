@@ -63,13 +63,13 @@ export type SchemaPanelProps = {
   previewWorkbook?: PreviewWorkbook
 }
 
-function WorkingIndicator({ onStop }: { onStop: () => void }) {
+function WorkingIndicator({ onStop, committing = false }: { onStop: () => void; committing?: boolean }) {
   return (
     <div className="flex flex-col items-center gap-3 rounded-md border border-line bg-canvas px-4 py-8 text-center" aria-live="polite">
       <span aria-hidden="true" className="animate-spin-slow size-7 rounded-full border-[3px] border-line border-t-accent" />
-      <p className="text-content font-semibold text-ink">Producing template…</p>
+      <p className="text-content font-semibold text-ink">{committing ? 'Saving template…' : 'Producing template…'}</p>
       <p className="max-w-[34ch] text-secondary leading-snug text-ink-muted">This can take a while on large documents.</p>
-      <Button variant="danger" size="sm" className="mt-1" onClick={onStop}>Stop</Button>
+      <Button variant="danger" size="sm" className="mt-1" disabled={committing} onClick={onStop}>Stop</Button>
     </div>
   )
 }
@@ -414,8 +414,12 @@ function SchemaPanel({
           )}
           {ready && snap.generating && (
             <div className="mb-3 flex items-center justify-between gap-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2" role="status">
-              <p className="text-compact text-ink">Regenerating. The current saved template remains available.</p>
-              <Button variant="danger" onClick={() => schema.cancelGeneration()}>Stop</Button>
+              <p className="text-compact text-ink">
+                {snap.committingGeneration
+                  ? 'Saving the generated template…'
+                  : 'Regenerating. The current saved template remains available.'}
+              </p>
+              <Button variant="danger" disabled={Boolean(snap.committingGeneration)} onClick={() => schema.cancelGeneration()}>Stop</Button>
             </div>
           )}
           {ready && snap.sourceCoverage && snap.sourceCoverage.sourceRepresentationRevisionId === sourceRepresentationId && (
@@ -490,7 +494,7 @@ function SchemaPanel({
             <p className="mt-2 text-compact font-semibold text-danger [overflow-wrap:anywhere]" role="alert">{mutationError}</p>
           )}
 
-          {snap.view === 'generating' && <WorkingIndicator onStop={() => schema.cancelGeneration()} />}
+          {snap.view === 'generating' && <WorkingIndicator committing={Boolean(snap.committingGeneration)} onStop={() => schema.cancelGeneration()} />}
 
           {ready && !snap.historicalPreview && view === 'code' && <div><pre className="overflow-x-auto whitespace-pre rounded border border-line p-2 font-mono text-compact">{templateCode(snap.draft!)}</pre>{!editorReadOnly && <Button className="mt-2" disabled={snap.editingBlockedReason !== null} onClick={startCodeEdit}>Edit</Button>}</div>}
           {jsonEditMode && <ModalDialog className="m-auto w-[90vw] max-w-5xl rounded-card border border-line bg-surface p-4 text-ink" ariaLabel="Edit template code" dismissDisabled onDismiss={cancelEdit}>

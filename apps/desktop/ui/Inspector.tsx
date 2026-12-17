@@ -1133,8 +1133,8 @@ export default function Inspector({
           icon: <StopGlyph />,
           name: 'Stop the template generation',
           tone: 'danger',
-          disabled: false,
-          reason: null,
+          disabled: Boolean(schemaSnap.committingGeneration),
+          reason: schemaSnap.committingGeneration ? 'Saving generated template…' : null,
           run: () => schema.cancelGeneration(),
         }
       : (() => {

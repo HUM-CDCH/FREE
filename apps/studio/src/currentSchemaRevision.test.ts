@@ -908,20 +908,20 @@ describe('generation lifecycle', () => {
     await Promise.resolve()
     await Promise.resolve()
     expect(initialize).toHaveBeenCalledTimes(1)
+    expect(controller.snapshot().committingGeneration).toBe(true)
 
+    // Once initialize commit has begun, cancelGeneration() is a no-op so no orphaned invisible
+    // template is left in SQLite while the editor stays empty (Round 9 MEDIUM #3).
     controller.cancelGeneration()
+    expect(controller.snapshot().generating).toBe(true)
+    expect(controller.snapshot().committingGeneration).toBe(true)
     resolveInitialize(revision(1, 'generated'))
     await generation
 
-    expect(controller.snapshot().view).toBe('empty')
-    expect(controller.snapshot().extractionSchemaId).toBe('schema-1')
-
-    await controller.generate(async () => ({
-      _description: 'One retried record.',
-      place: 'string',
-    }))
-    expect(initialize).toHaveBeenCalledTimes(1)
     expect(controller.snapshot().view).toBe('editing')
+    expect(controller.snapshot().committingGeneration).toBe(false)
+    expect(controller.snapshot().extractionSchemaId).toBe('schema-1')
+    expect(initialize).toHaveBeenCalledTimes(1)
     controller.dispose()
   })
 
@@ -1984,24 +1984,51 @@ describe('Issue #491 sync, pre-init conflict, and templateRunBlocker', () => {
     controller.dispose()
   })
 
-  it('prevents Stop generating during persistence commit from adopting a canceled replacement into the editor (Round 8 MEDIUM #9)', async () => {
+  it('aborts cleanly before persistence during model generation and disables Stop once commit starts so approved A1 is never invalidated and no orphaned template is created (Round 9 MEDIUM #3 & #4)', async () => {
+    // 1. First-time generation: Stop during model generation aborts BEFORE initialize() ever runs.
+    const modelGate = Promise.withResolvers<{ _description: string; place: string }>()
+    const initializeSpy = vi.fn(async () => revision(1, 'orphaned'))
+    const freshController = createSchemaEditorController(durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: null,
+      debounceMs: 0,
+      initialize: initializeSpy,
+      append: async () => revision(2, 'x'),
+      listRevisions: async () => [],
+      getRevision: async () => revision(1, 'x'),
+    }))
+    const freshGen = freshController.generate(async () => modelGate.promise)
+    expect(freshController.snapshot().generating).toBe(true)
+    expect(freshController.snapshot().committingGeneration).toBe(false)
+    freshController.cancelGeneration()
+    expect(freshController.snapshot().generating).toBe(false)
+    modelGate.resolve({ _description: 'Late model output', place: 'string' })
+    await freshGen
+    expect(initializeSpy).not.toHaveBeenCalled()
+    expect(freshController.snapshot().extractionSchemaId).toBeNull()
+    expect(freshController.snapshot().view).toBe('empty')
+    freshController.dispose()
+
+    // 2. Regeneration of approved A1:
+    //    (a) Stop during model generation prevents append from ever running and keeps approved A1 untouched.
+    //    (b) Once commit starts (`committingGeneration === true`), Stop is a no-op so no spurious unapproved A3
+    //        re-append invalidates the chain.
+    const approvedA1 = { ...revision(1, 'keep_me'), stabilisedAt: '2026-12-01T00:00:00.000Z' }
+    const regenModelGate = Promise.withResolvers<{ _description: string; field_b: string }>()
     const firstAppendGate = Promise.withResolvers<void>()
-    const appended: Array<{ expected: number; fieldNames: string[]; coverage: unknown }> = []
-    const rev1 = revision(1, 'keep_me')
-    let appendIndex = 0
+    const appended: Array<{ expected: number; fieldNames: string[] }> = []
     const persistence = durableSchemaPersistence({
       projectContextId: 'project-1',
-      initial: rev1,
+      initial: approvedA1,
       debounceMs: 0,
-      initialize: async () => rev1,
-      append: async (_schema, expected, def, coverage) => {
-        appendIndex += 1
-        if (appendIndex === 1) await firstAppendGate.promise
-        appended.push({ expected, fieldNames: def.schemaNodes.map(n => n.name), coverage })
+      initialize: async () => approvedA1,
+      append: async (_schema, expected, def) => {
+        await firstAppendGate.promise
+        appended.push({ expected, fieldNames: def.schemaNodes.map(n => n.name) })
         return { ...revision(expected + 1, 'saved'), ...def }
       },
       listRevisions: async () => [],
-      getRevision: async () => rev1,
+      getRevision: async () => approvedA1,
     })
     const controller = createSchemaEditorController(persistence, {
       initialDraft: definition('keep_me'),
@@ -2009,32 +2036,34 @@ describe('Issue #491 sync, pre-init conflict, and templateRunBlocker', () => {
       initialSourceCoverage: EXCERPTED,
     })
 
-    // Start regeneration: model completes quickly, then revision append blocks on slow persistence (e.g. keychain).
-    const generatingPromise = controller.generate(async (_signal, setCoverage) => {
-      setCoverage(null)
-      return { _description: 'Canceled replacement', canceled_field: 'string' }
-    })
-    // Wait until persistence append #1 is in flight while UI is still in `generating` state.
+    // (a) Cancel while model is still running -> zero appends, approved A1 completely intact.
+    const canceledRegen = controller.generate(async () => regenModelGate.promise)
+    expect(controller.snapshot().committingGeneration).toBe(false)
+    controller.cancelGeneration()
+    regenModelGate.resolve({ _description: 'Canceled', field_b: 'string' })
+    await canceledRegen
+    expect(appended).toEqual([])
+    expect(controller.snapshot().save?.acknowledged.stabilisedAt).toBe('2026-12-01T00:00:00.000Z')
+    expect(controller.snapshot().draft?.schemaNodes.map(n => n.name)).toEqual(['keep_me'])
+
+    // (b) Model finishes and enters commit -> committingGeneration flips true, cancelGeneration is a no-op,
+    //     so exactly ONE revision (B2) commits without creating a spurious unapproved A3!
+    const committingRegen = controller.generate(async () => ({ _description: 'Committed regen', field_b: 'string' }))
     await Promise.resolve()
     await Promise.resolve()
     expect(controller.snapshot().generating).toBe(true)
+    expect(controller.snapshot().committingGeneration).toBe(true)
 
-    // Researcher clicks Stop generating while append #1 is in flight!
     controller.cancelGeneration()
-    expect(controller.snapshot().generating).toBe(false)
-    expect(controller.snapshot().draft?.schemaNodes.map(n => n.name)).toEqual(['keep_me'])
+    expect(controller.snapshot().generating).toBe(true)
+    expect(controller.snapshot().committingGeneration).toBe(true)
 
-    // Now the in-flight append #1 resolves on the server -> canceled replacement MUST NOT take over editor,
-    // and pre-generation draft MUST be restored onto the head!
     firstAppendGate.resolve()
-    await generatingPromise
-    await controller.flush()
-
+    await committingRegen
     expect(controller.snapshot().generating).toBe(false)
-    expect(controller.snapshot().draft?.schemaNodes.map(n => n.name)).toEqual(['keep_me'])
-    expect(controller.snapshot().sourceCoverage).toEqual(EXCERPTED)
-    expect(appended.map(item => item.fieldNames)).toEqual([['canceled_field'], ['keep_me']])
-    expect(appended[1]?.coverage).toEqual(EXCERPTED)
+    expect(controller.snapshot().committingGeneration).toBe(false)
+    expect(appended).toEqual([{ expected: 1, fieldNames: ['field_b'] }])
+    expect(controller.snapshot().draft?.schemaNodes.map(n => n.name)).toEqual(['field_b'])
     controller.dispose()
   })
 })
