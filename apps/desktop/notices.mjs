@@ -42,6 +42,10 @@ export const NODE_LICENSE_PINS = Object.freeze({
     'nodejs/node/v24.22.1/LICENSE',
     '5888dbb9a1d2b18f2c3e6c5f6af1b39de658372b402a0577b002777f14c62ace',
   ]),
+  'v26.13.0': Object.freeze([
+    'nodejs/node/v26.13.0/LICENSE',
+    '8e603aa87c70d36e497004f0dec63111511cb61b7d65ace12e10ea791599286c',
+  ]),
 })
 
 export const CODEX_THIRD_PARTY_LICENSES = Object.freeze([
@@ -108,7 +112,8 @@ if (import.meta.main) {
   for (const [component, [path, sha]] of supplemental) {
     await fetchPinned('.scratch/third-party/' + component + '.txt', path, sha, component)
   }
-  const nodeVersion = NODE_LICENSE_PINS[process.version] ? process.version : 'v24.22.1'
+  const defaultNodePin = process.versions.node.split('.')[0] === '24' ? 'v24.22.1' : 'v26.13.0'
+  const nodeVersion = NODE_LICENSE_PINS[process.version] ? process.version : defaultNodePin
   const [nodePath, nodeSha] = NODE_LICENSE_PINS[nodeVersion]
   await fetchPinned('.scratch/node-' + nodeVersion + '-LICENSE', nodePath, nodeSha, 'node-' + nodeVersion)
 }

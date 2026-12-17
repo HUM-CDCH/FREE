@@ -1,6 +1,6 @@
 # FREE Desktop
 
-This local application uses Tauri 2, Node.js 24 and Python 3.13. Its archive
+This local application uses Tauri 2, Node.js 24 or 26 and Python 3.13. Its archive
 belongs to the current OS profile. No FREE login, container, web service,
 PostgreSQL or DBOS is required. The web deployment keeps its own authentication
 and storage. See the [product contract](../../docs/product-contract.md).
@@ -263,18 +263,17 @@ fail the test.
 ## Packaging
 
 On the target OS, install the locked environments above and fetch the native
-Rust dependencies for the host. `build.mjs` requires **Node.js 24** (`v24.x`,
-tested with `v24.22.1`) with its matching `LICENSE` file.
+Rust dependencies for the host. `build.mjs` requires **Node.js 24 or 26**
+(tested with `v24.22.1` and `v26.13.0`) with its matching `LICENSE` file.
 
-- **Host Node.js 24 on `PATH`**: If another Node version (for example, Node 26
-  via `nvm`) is active on your default `PATH`, prepend the Node 24 `bin` folder
-  in your shell before running `licenses` or `bundle` (in PowerShell:
-  `$env:PATH = "<path-to-node-24-bin>;$env:PATH"` and verify `node -v`).
+- **Host Node.js on `PATH`**: Use Node.js 24 or 26 (if another major version is
+  active via `nvm`, prepend a supported Node 24/26 `bin` folder in your shell
+  before running `licenses` or `bundle` and verify `node -v`).
 - **Missing Node `LICENSE` file**: If the Node executable was installed without
   an adjacent `LICENSE` text, `pnpm --filter free-desktop run licenses` fetches
-  and SHA-256-verifies the official `v24.22.1` license into
-  `apps/desktop/.scratch/node-v24.22.1-LICENSE` automatically (or you can place
-  the matching official file there).
+  and SHA-256-verifies the official pinned license (`v24.22.1` or `v26.13.0`)
+  into `apps/desktop/.scratch/node-<version>-LICENSE` automatically (or you can
+  place the matching official file there).
 - **Windows MSVC CRT (`FREE_DESKTOP_CRT`)**: For a Windows release, set
   `FREE_DESKTOP_CRT` to the directory containing the complete x64 MSVC 14
   redistributable DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`,
@@ -293,9 +292,9 @@ pnpm --filter free-desktop bundle
 
 `pnpm --filter free-desktop run licenses` downloads and SHA-256-verifies
 supplemental third-party notices missing from upstream archives (Node
-`v24.22.1`, Codex `rust-v0.178.0` `LICENSE`/`NOTICE`, Ripgrep `16.0.0`
-`LICENSE-MIT`/`UNLICENSE`/`COPYING`, plus pinned Rust and Python notices) into
-`apps/desktop/.scratch/`. It does **not** download Codex binaries.
+`v24.22.1` / `v26.13.0`, Codex `rust-v0.178.0` `LICENSE`/`NOTICE`, Ripgrep
+`16.0.0` `LICENSE-MIT`/`UNLICENSE`/`COPYING`, plus pinned Rust and Python
+notices) into `apps/desktop/.scratch/`. It does **not** download Codex binaries.
 
 `pnpm --filter free-desktop bundle` runs `node build.mjs --bundle` and
 `node bundle.mjs` (Tauri release build with `src-tauri/tauri.release.conf.json`):

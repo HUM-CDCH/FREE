@@ -136,7 +136,7 @@ function buildTarGz(entries: Array<{ name: string; type?: string; mode?: number;
   return gzipSync(Buffer.concat(chunks))
 }
 
-test('Clean PATH: bundled Node.js 24 runs with node:sqlite and adjacent MSVC CRT DLLs', async (t) => {
+test('Clean PATH: bundled Node.js 24/26 runs with node:sqlite and adjacent MSVC CRT DLLs', async (t) => {
   if (!hasStagedRuntime) {
     t.skip(`Staged runtime not present at ${runtimeDir}`)
     return
@@ -170,7 +170,7 @@ test('Clean PATH: bundled Node.js 24 runs with node:sqlite and adjacent MSVC CRT
     env: buildCleanEnv(),
   })
   const parsed = JSON.parse(stdout.trim()) as { version: string; sqlite: string; execPath: string; ok: number }
-  assert.match(parsed.version, /^v24\./)
+  assert.match(parsed.version, /^v(?:24|26)\./)
   assert.ok(typeof parsed.sqlite === 'string' && parsed.sqlite.length > 0)
   assert.equal(parsed.ok, 1)
   assert.equal(realpathSync.native(parsed.execPath), realpathSync.native(nodeExe))
@@ -591,7 +591,7 @@ test('THIRD-PARTY.txt has zero GAP and license/manifest validation rejects GAP o
     assert.equal(hasLicenseGap(report), false)
     assert.match(report, /Optional \| codex-app-server \| 0\.178\.0 \| Apache-2\.0 \| licenses\/codex\/LICENSE, licenses\/codex\/NOTICE/)
     assert.match(report, /Optional \| ripgrep \| 16\.0\.0 \| MIT OR Unlicense \| licenses\/ripgrep\/COPYING, licenses\/ripgrep\/LICENSE-MIT, licenses\/ripgrep\/UNLICENSE/)
-    assert.match(report, /Runtime \| Node\.js \| v24\./)
+    assert.match(report, /Runtime \| Node\.js \| v(?:24|26)\./)
     assert.match(report, /Runtime \| CPython \| 3\.13\./)
 
     for (const rel of [

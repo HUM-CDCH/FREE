@@ -12,7 +12,7 @@ evidence-grounded extraction results and review them.
 ## FREE Desktop
 
 The installed desktop application serves one researcher in a local OS profile.
-Release desktop builds bundle pinned Node.js 24 (with required MSVC 14 CRT
+Release desktop builds bundle Node.js 24 or 26 (with required MSVC 14 CRT
 libraries on Windows) and Python 3.13 with locked PyTorch/Docling/`transformers`
 dependencies (CPU wheels on Windows/Linux x64 and built-in Metal/MPS GPU
 acceleration on macOS arm64; Surya 2 and Granite Docling v2 2B run locally via

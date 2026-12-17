@@ -7,8 +7,8 @@ import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { gzipSync } from 'node:zlib'
 import { buildEnv } from '../bundle.mjs'
-import { notices } from '../notices.mjs'
-import { assertNoBundledCodex, hasLicenseGap, manifest, portable, readOptionalCodexCatalog, stageCrt } from '../build.mjs'
+import { NODE_LICENSE_PINS, notices } from '../notices.mjs'
+import { SUPPORTED_DESKTOP_NODE_MAJORS, assertNoBundledCodex, hasLicenseGap, manifest, portable, readOptionalCodexCatalog, stageCrt } from '../build.mjs'
 import {
   extractCodexArchive,
   parseTarGz,
@@ -519,6 +519,12 @@ test('readOptionalCodexCatalog validates all 6 targets strictly and assertNoBund
 
   mkdirSync(join(cleanDir, 'codex'), { recursive: true })
   assert.throws(() => assertNoBundledCodex(cleanDir), /runtime\/codex must not be bundled/)
+
+  assert.equal(SUPPORTED_DESKTOP_NODE_MAJORS.has('24'), true)
+  assert.equal(SUPPORTED_DESKTOP_NODE_MAJORS.has('26'), true)
+  assert.equal(SUPPORTED_DESKTOP_NODE_MAJORS.has('22'), false)
+  assert.ok(NODE_LICENSE_PINS['v24.22.1'])
+  assert.ok(NODE_LICENSE_PINS['v26.13.0'])
 })
 
 test('hasLicenseGap inspects only the inventory index block', () => {

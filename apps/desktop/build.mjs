@@ -416,12 +416,17 @@ export function hasLicenseGap(report) {
   return false
 }
 
+export const SUPPORTED_DESKTOP_NODE_MAJORS = new Set(['24', '26'])
+
 if (import.meta.main) {
   const args = process.argv.slice(2)
   const bundle = args.at(-1) === '--bundle'
   if (bundle) args.pop()
   if (args.length) throw Error('Usage: node build.mjs [--bundle]')
-  if (process.versions.node.split('.')[0] !== '24') throw Error('Use Node.js 24 to prepare the desktop runtime.')
+  const nodeMajor = process.versions.node.split('.')[0]
+  if (!SUPPORTED_DESKTOP_NODE_MAJORS.has(nodeMajor)) {
+    throw Error('Use Node.js 24 or 26 to prepare the desktop runtime.')
+  }
   await publish(async (root, target) => {
     copy('../../LICENSE',join(root,'LICENSE'))
     const optionalCodex = readOptionalCodexCatalog()
