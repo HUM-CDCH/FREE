@@ -21,6 +21,8 @@ import { hasLicenseGap } from '../build.mjs'
 import { stageCodexPackage, validateCodexManifest } from '../codex-package.mjs'
 import { notices } from '../notices.mjs'
 import { restore } from '../src/archive.ts'
+import { CodexRuntimeManager } from '../src/codex-runtime.ts'
+import { codexOfferId, type CodexTargetRelease } from '../src/codex-release.ts'
 import { Connections } from '../src/connections.ts'
 import { Engine } from '../src/engine.ts'
 import { render } from '../src/export.ts'
@@ -30,6 +32,7 @@ import { Queue } from '../src/queue.ts'
 import { Reviews } from '../src/reviews.ts'
 import {
   createCodexAuthController,
+  listCodexModels,
   type CodexAuthController,
 } from '../src/transport.ts'
 import { access } from '../src/vault.ts'
@@ -271,8 +274,11 @@ test('Clean PATH: bundled Python 3.13 imports pdf, reader, docling, torch, and t
   assert.equal(parsed.doclingOrigin.includes('.venv'), false)
 })
 
-test('Clean PATH: staged runtime omits bundled runtime/codex and records optional Codex catalog metadata', () => {
-  if (!hasStagedRuntime) return
+test('Clean PATH: staged runtime omits bundled runtime/codex and records optional Codex catalog metadata', (t) => {
+  if (!hasStagedRuntime) {
+    t.skip(`Staged runtime not present at ${runtimeDir}`)
+    return
+  }
   assert.equal(existsSync(join(runtimeDir, 'codex')), false, 'runtime/codex must not be bundled in staged runtime')
   const versions = JSON.parse(readFileSync(join(runtimeDir, 'versions.json'), 'utf8')) as {
     codex?: unknown
@@ -283,6 +289,144 @@ test('Clean PATH: staged runtime omits bundled runtime/codex and records optiona
   assert.equal(versions.codex, undefined)
   assert.equal(versions.optionalComponents?.codex?.version, '0.178.0')
   assert.equal(versions.optionalComponents?.codex?.targets.length, 6)
+})
+
+test('Clean PATH: on-demand CodexRuntimeManager verifies files, enforces keyring store, and isolates CODEX_HOME from ~/.codex', async (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), 'free-ondemand-codex-'))
+  const archiveSibling = join(workDir, 'archive')
+  const codexHome = join(workDir, 'codex-home')
+  const runtimeRoot = join(workDir, 'codex-runtime')
+  const fakeUserProfile = join(workDir, 'user-profile')
+  const dotCodex = join(fakeUserProfile, '.codex')
+  mkdirSync(archiveSibling, { recursive: true })
+  mkdirSync(codexHome, { recursive: true })
+  mkdirSync(dotCodex, { recursive: true })
+  writeFileSync(join(dotCodex, 'sentinel.txt'), 'untouched')
+
+  const isWin = process.platform === 'win32'
+  const entrypointRel = isWin ? 'bin/codex-app-server.cmd' : 'bin/codex-app-server'
+  const execServerRel = isWin ? 'bin/codex-exec-server.cmd' : 'bin/codex-exec-server'
+  const rgRel = isWin ? 'codex-path/rg.cmd' : 'codex-path/rg'
+  const wrapperBody = isWin
+    ? `@echo off\r\n"${process.execPath}" "${transportFixture}" login-pending %*\r\n`
+    : `#!/bin/sh\nexec "${process.execPath}" "${transportFixture}" login-pending "$@"\n`
+  const manifestJson = JSON.stringify({
+    layoutVersion: 1,
+    version: '0.178.0',
+    target: isWin ? 'x86_64-pc-windows-msvc' : 'x86_64-unknown-linux-musl',
+    variant: 'codex-app-server',
+    entrypoint: entrypointRel,
+    execServer: execServerRel,
+    pathDir: 'codex-path',
+    resourcesDir: 'codex-resources',
+  })
+  const entries = [
+    { name: 'codex-package.json', mode: 0o644, data: Buffer.from(manifestJson, 'utf8') },
+    { name: entrypointRel, mode: 0o755, data: Buffer.from(wrapperBody, 'utf8') },
+    { name: execServerRel, mode: 0o755, data: Buffer.from('exec', 'utf8') },
+    { name: rgRel, mode: 0o755, data: Buffer.from('rg', 'utf8') },
+    { name: 'codex-resources/', type: '5', mode: 0o755, data: Buffer.alloc(0) },
+  ]
+  const gz = buildTarGz(entries)
+  const release: CodexTargetRelease = {
+    format: 'free-codex-runtime-1',
+    version: '0.178.0',
+    tag: 'rust-v0.178.0',
+    variant: 'codex-app-server',
+    licenses: { codex: 'Apache-2.0', ripgrep: 'MIT OR Unlicense', ripgrepVersion: '16.0.0' },
+    platformKey: isWin ? 'win32:x64' : 'linux:x64',
+    target: isWin ? 'x86_64-pc-windows-msvc' : 'x86_64-unknown-linux-musl',
+    archive: {
+      name: `codex-app-server-package-${isWin ? 'x86_64-pc-windows-msvc' : 'x86_64-unknown-linux-musl'}.tar.gz`,
+      size: gz.length,
+      sha256: sha256(gz),
+      expandedSize: entries.filter(e => e.type !== '5').reduce((s, e) => s + e.data.length, 0),
+    },
+    manifest: {
+      layoutVersion: 1,
+      entrypoint: entrypointRel,
+      execServer: execServerRel,
+      pathDir: 'codex-path',
+      resourcesDir: 'codex-resources',
+    },
+    files: entries
+      .filter(e => e.type !== '5')
+      .map(e => ({
+        path: e.name,
+        size: e.data.length,
+        sha256: sha256(e.data),
+        executable: e.mode === 0o755,
+      })),
+  }
+
+  const prev = {
+    CODEX_HOME: process.env.CODEX_HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    HOME: process.env.HOME,
+    FREE_CODEX_RUNTIME_ROOT: process.env.FREE_CODEX_RUNTIME_ROOT,
+    FREE_CODEX_REQUIRED: process.env.FREE_CODEX_REQUIRED,
+    FREE_CODEX_DEV_FALLBACK: process.env.FREE_CODEX_DEV_FALLBACK,
+  }
+  let authCtrl: CodexAuthController | undefined
+  const manager = new CodexRuntimeManager({
+    runtimeRoot,
+    release,
+    required: true,
+    downloadImpl: async (opts) => {
+      mkdirSync(dirname(opts.destinationPath), { recursive: true })
+      writeFileSync(opts.destinationPath, gz)
+      opts.progress?.(gz.length)
+    },
+    statfsImpl: async () => ({ bavail: 1024 * 1024, bsize: 4096 }),
+  })
+  t.after(async () => {
+    await authCtrl?.dispose()
+    await manager.drain()
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    rmSync(workDir, { recursive: true, force: true, maxRetries: 3 })
+  })
+
+  process.env.CODEX_HOME = codexHome
+  process.env.USERPROFILE = fakeUserProfile
+  process.env.HOME = fakeUserProfile
+  process.env.FREE_CODEX_RUNTIME_ROOT = runtimeRoot
+  process.env.FREE_CODEX_REQUIRED = '1'
+  delete process.env.FREE_CODEX_DEV_FALLBACK
+
+  assert.equal(manager.snapshot().state, 'not_installed')
+  manager.install({ offerId: codexOfferId(release), confirmed: true })
+  await manager.finish()
+  assert.equal(manager.snapshot().state, 'ready')
+
+  const acquired = await manager.acquireExecutable()
+  assert.equal(acquired.ok, true)
+  if (acquired.ok) {
+    assert.ok(realpathSync.native(acquired.lease.executable.command[0]!).startsWith(realpathSync.native(runtimeRoot)))
+    acquired.lease.release()
+  }
+
+  // On POSIX, execute the verified wrapper through createCodexAuthController and listCodexModels.
+  // (On Windows, spawn(..., { shell: false }) cannot directly exec a .cmd script without cmd.exe,
+  //  so the lease-root + config/read isolation is verified directly on POSIX and via transport-fixture on Windows.)
+  const authExec = isWin
+    ? () => [process.execPath, transportFixture, 'login-pending']
+    : () => manager.acquireExecutable()
+  const listExec = isWin
+    ? [process.execPath, transportFixture, 'login-pending']
+    : () => manager.acquireExecutable()
+  authCtrl = createCodexAuthController(authExec)
+  assert.deepEqual(await authCtrl.status(), { state: 'unauthenticated' })
+  assert.deepEqual(await listCodexModels(AbortSignal.timeout(15_000), listExec), {
+    status: 'unauthenticated',
+    models: [],
+  })
+
+  assert.deepEqual(readdirSync(dotCodex), ['sentinel.txt'])
+  assert.equal(readFileSync(join(dotCodex, 'sentinel.txt'), 'utf8'), 'untouched')
+  assert.deepEqual(readdirSync(archiveSibling), [])
 })
 
 test('CODEX_HOME and fake tokens are excluded from backup(), restore(), archive.sqlite, and report()', async (t) => {

@@ -47,7 +47,21 @@ export type CodexRuntimeErrorCode =
   | 'codex_platform_blocked'
   | 'codex_remove_failed'
 
-export type CodexRuntimePhase = 'download' | 'verify_archive' | 'extract' | 'publish' | 'remove'
+export type CodexRuntimePhase = 'download' | 'verify_archive' | 'extract' | 'publish' | 'verify' | 'remove'
+
+export type CodexVerifyResult = {
+  valid: boolean
+  state: CodexRuntimeState
+  errorCode?: CodexRuntimeErrorCode
+}
+
+export type CodexRemoveResult = {
+  removed: boolean
+}
+
+export type CodexCancelResult = {
+  cancelled: boolean
+}
 
 export type CodexRuntimeOffer = {
   id: string
@@ -69,9 +83,11 @@ export type CodexRuntimeSnapshot = {
     phase: CodexRuntimePhase
     bytes: number
     total: number
+    canCancel: boolean
   }
   partialBytes: number
   inUse: boolean
+  devFallbackAvailable?: boolean
   errorCode?: CodexRuntimeErrorCode
 }
 
@@ -229,7 +245,7 @@ export class CodexRuntimeManager {
   #state: CodexRuntimeState = 'not_installed'
   #installedVersion?: string
   #errorCode?: CodexRuntimeErrorCode
-  #operation?: { phase: CodexRuntimePhase; bytes: number; total: number }
+  #operation?: { phase: CodexRuntimePhase; bytes: number; total: number; canCancel: boolean }
   #verified: VerifiedCodexPackage | null = null
 
   // Concurrency guards:
@@ -479,6 +495,7 @@ export class CodexRuntimeManager {
       ...(this.#operation ? { operation: { ...this.#operation } } : {}),
       partialBytes,
       inUse: this.isInUse(),
+      ...(this.#devFallback && !this.#required ? { devFallbackAvailable: true } : {}),
       ...(this.#errorCode ? { errorCode: this.#errorCode } : {}),
     }
   }
@@ -642,7 +659,7 @@ export class CodexRuntimeManager {
     this.#verified = null
     this.#errorCode = undefined
     this.#state = 'downloading'
-    this.#operation = { phase: 'download', bytes: this.readPartialBytes(), total: release.archive.size }
+    this.#operation = { phase: 'download', bytes: this.readPartialBytes(), total: release.archive.size, canCancel: true }
 
     const task = (async () => {
       const downloadsDir = this.downloadsDir(root)
@@ -688,7 +705,7 @@ export class CodexRuntimeManager {
           signal,
           progress: (bytes) => {
             if (this.#activeController === controller) {
-              this.#operation = { phase: 'download', bytes, total: release.archive.size }
+              this.#operation = { phase: 'download', bytes, total: release.archive.size, canCancel: true }
             }
           },
           send: this.#send,
@@ -700,7 +717,7 @@ export class CodexRuntimeManager {
 
         // 2. Streaming catalog-driven TAR extraction into isolated empty staging directory.
         this.#state = 'verifying'
-        this.#operation = { phase: 'extract', bytes: 0, total: release.archive.expandedSize }
+        this.#operation = { phase: 'extract', bytes: 0, total: release.archive.expandedSize, canCancel: true }
         stageCreated = true
         try {
           await extractCodexTarGzStream(archivePath, stageDir, {
@@ -708,7 +725,7 @@ export class CodexRuntimeManager {
             signal,
             onProgress: (bytes, total) => {
               if (this.#activeController === controller) {
-                this.#operation = { phase: 'extract', bytes, total }
+                this.#operation = { phase: 'extract', bytes, total, canCancel: true }
               }
             },
           })
@@ -723,7 +740,7 @@ export class CodexRuntimeManager {
         if (signal.aborted) throw Error('cancelled')
 
         // 3. Full verification of staged tree before atomic publish.
-        this.#operation = { phase: 'verify_archive', bytes: release.archive.expandedSize, total: release.archive.expandedSize }
+        this.#operation = { phase: 'verify_archive', bytes: release.archive.expandedSize, total: release.archive.expandedSize, canCancel: true }
         const stagedVerify = await verifyCodexPackageFull(stageDir, release, signal, root)
         if (!stagedVerify.ok) {
           throw Error(mapVerifyReasonToError(stagedVerify.reason))
@@ -732,7 +749,10 @@ export class CodexRuntimeManager {
         if (signal.aborted) throw Error('cancelled')
 
         // 4. Atomic publication window (commit-point: non-cancellable once swap starts, with retry rollback).
-        this.#operation = { phase: 'publish', bytes: release.archive.expandedSize, total: release.archive.expandedSize }
+        if (this.#activeController === controller) {
+          this.#activeController = undefined
+        }
+        this.#operation = { phase: 'publish', bytes: release.archive.expandedSize, total: release.archive.expandedSize, canCancel: false }
         const finalDir = this.installDir(root)
         const existingFinal = lstatSync(finalDir, { throwIfNoEntry: false })
         if (existingFinal) {
@@ -812,13 +832,13 @@ export class CodexRuntimeManager {
     return this.snapshot()
   }
 
-  cancel(): { cancelled: boolean } {
+  cancel(): CodexCancelResult {
     if (!this.#activeController) return { cancelled: false }
     this.#activeController.abort()
     return { cancelled: true }
   }
 
-  async verify(signal?: AbortSignal): Promise<{ valid: boolean; state: CodexRuntimeState; errorCode?: CodexRuntimeErrorCode }> {
+  async verify(signal?: AbortSignal): Promise<CodexVerifyResult> {
     if (!this.#release) throw Error('codex_unsupported_target')
     if (this.#mutating || this.#activeController) throw Error('codex_runtime_busy')
 
@@ -830,7 +850,7 @@ export class CodexRuntimeManager {
     const prevState = this.#state
     const prevError = this.#errorCode
     this.#state = 'verifying'
-    this.#operation = { phase: 'verify_archive', bytes: 0, total: this.#release.archive.expandedSize }
+    this.#operation = { phase: 'verify', bytes: 0, total: this.#release.archive.expandedSize, canCancel: false }
 
     const run = (async () => {
       try {
@@ -870,7 +890,7 @@ export class CodexRuntimeManager {
     return run
   }
 
-  async remove(params: { confirmed: boolean }): Promise<{ removed: boolean }> {
+  async remove(params: { confirmed: boolean }): Promise<CodexRemoveResult> {
     if (params.confirmed !== true) throw Error('invalid_request')
     if (this.#mutating || this.#activeController || this.isInUse()) {
       throw Error('codex_runtime_busy')
@@ -888,7 +908,7 @@ export class CodexRuntimeManager {
     // Lock out acquireExecutable() and invalidate cached verification BEFORE first await.
     this.#mutating = true
     this.#verified = null
-    this.#operation = { phase: 'remove', bytes: 0, total: 1 }
+    this.#operation = { phase: 'remove', bytes: 0, total: 1, canCancel: false }
 
     const run = (async () => {
       let removedAny = false

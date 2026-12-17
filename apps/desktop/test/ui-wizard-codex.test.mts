@@ -21,7 +21,7 @@ registerHooks({
   },
 })
 
-const { explain, Session } = await import('../ui/session.ts')
+const { destination, explain, isCodexRuntimeUsable, isCodexTargetUnavailable, Session } = await import('../ui/session.ts')
 const {
   default: Connections,
   CodexAuthSection,
@@ -32,6 +32,7 @@ const {
   SavedConnectionsSection,
   canSubmitConnection,
   cancelCodexLoginFlow,
+  cancelCodexRuntimeFlow,
   codexCatalogMessage,
   codexInstallActionLabel,
   codexOperationLabel,
@@ -39,13 +40,16 @@ const {
   deriveInitialCodexAuth,
   fetchCodexAuthStatus,
   fetchCodexModels,
+  installCodexRuntimeFlow,
   isCodexRuntimeBusy,
   logoutCodexFlow,
   pollCodexAuthStatus,
+  removeCodexRuntimeFlow,
   resolveCodexSelection,
   saveAndAssignConnection,
   savedCodexRuntimeBadge,
   startCodexLoginFlow,
+  verifyCodexRuntimeFlow,
 } = await import('../ui/Connections.tsx')
 const {
   default: SetupWizard,
@@ -1258,7 +1262,7 @@ test('Codex on-demand UI: error messages, all 7 runtime states, explicit install
   assert.match(confirmInstallHtml, /793 MB/)
   assert.match(confirmInstallHtml, /Apache-2\.0/)
   assert.match(confirmInstallHtml, /MIT OR Unlicense/)
-  assert.match(confirmInstallHtml, /does not sign you in or send any documents/)
+  assert.match(confirmInstallHtml, /does not open a sign-in flow or send any documents/)
   assert.match(confirmInstallHtml, /Confirm download/)
 
   // 2. Downloading (determinate) vs extracting/publishing (indeterminate).
@@ -1266,7 +1270,7 @@ test('Codex on-demand UI: error messages, all 7 runtime states, explicit install
     React.createElement(CodexRuntimeCard, {
       runtime: makeCodexRuntime({
         state: 'downloading',
-        operation: { phase: 'download', bytes: 79_000_000, total: 158_000_000 },
+        operation: { phase: 'download', bytes: 79_000_000, total: 158_000_000, canCancel: true },
       }),
     }),
   )
@@ -1277,8 +1281,8 @@ test('Codex on-demand UI: error messages, all 7 runtime states, explicit install
   const publishHtml = renderWithSession(
     React.createElement(CodexRuntimeCard, {
       runtime: makeCodexRuntime({
-        state: 'downloading',
-        operation: { phase: 'publish', bytes: 0, total: 0 },
+        state: 'verifying',
+        operation: { phase: 'publish', bytes: 477_000_000, total: 477_000_000, canCancel: false },
       }),
     }),
   )
@@ -1287,16 +1291,17 @@ test('Codex on-demand UI: error messages, all 7 runtime states, explicit install
   assert.doesNotMatch(publishHtml, /<progress[^>]*value=/)
   assert.match(publishHtml, /<button[^>]*disabled=""[^>]*>Cancel download<\/button>/)
 
-  // 3. Verifying state.
+  // 3. Verifying state (cancellable verify_archive vs non-cancellable standalone verify).
   const verifyingHtml = renderWithSession(
     React.createElement(CodexRuntimeCard, {
       runtime: makeCodexRuntime({
         state: 'verifying',
-        operation: { phase: 'verify_archive', bytes: 0, total: 0 },
+        operation: { phase: 'verify_archive', bytes: 477_000_000, total: 477_000_000, canCancel: true },
       }),
     }),
   )
   assert.match(verifyingHtml, /Verifying archive SHA-256…/)
+  assert.match(verifyingHtml, /<button[^>]*type="button"[^>]*>Cancel download<\/button>/)
 
   // 4. Ready state: Verify, Remove, inUse lock, and Remove confirmation panel.
   const readyRuntime = makeCodexRuntime({ state: 'ready', installedVersion: '0.178.0' })
@@ -1429,22 +1434,178 @@ test('Codex on-demand UI: error messages, all 7 runtime states, explicit install
   assert.match(savedMissingCodexHtml, /Runtime not installed/)
   assert.match(savedMissingCodexHtml, /<button[^>]*disabled=""[^>]*>Test connection<\/button>/)
 
-  // 9. SetupWizard disables Close / Skip for now while Codex runtime is downloading or verifying.
+  // 9. SetupWizard disables Close / Skip for now while Codex runtime is downloading or verifying,
+  //    and keeps CodexRuntimeCard + Cancel download visible even if Provider is switched to OpenAI.
   assert.equal(isWizardDismissDisabled(false, false, '', true), true)
+  const downloadingCodexRuntime = makeCodexRuntime({
+    state: 'downloading',
+    operation: { phase: 'download', bytes: 10_000_000, total: 158_000_000, canCancel: true },
+  })
   const wizardDownloadingCodexHtml = renderWithSession(
     React.createElement(SetupWizard, { onClose: () => {}, initialStep: 'account' }),
-    makeWorkspace({
-      codexRuntime: makeCodexRuntime({
-        state: 'downloading',
-        operation: { phase: 'download', bytes: 10_000_000, total: 158_000_000 },
-      }),
-    }),
+    makeWorkspace({ codexRuntime: downloadingCodexRuntime }),
   )
   assert.match(wizardDownloadingCodexHtml, /<button[^>]*disabled=""[^>]*>Close<\/button>/)
   assert.match(wizardDownloadingCodexHtml, /<button[^>]*disabled=""[^>]*>Skip for now<\/button>/)
+
+  const wizardOpenAiWhileCodexDownloading = renderWithSession(
+    React.createElement(SetupWizard, { onClose: () => {}, initialStep: 'account', initialProvider: 'openai' }),
+    makeWorkspace({ codexRuntime: downloadingCodexRuntime }),
+  )
+  assert.match(wizardOpenAiWhileCodexDownloading, /Codex CLI runtime/)
+  assert.match(wizardOpenAiWhileCodexDownloading, /Cancel download/)
+  assert.match(wizardOpenAiWhileCodexDownloading, /Finish or cancel the Codex CLI operation/)
 
   // 10. Models panel links to Configure models for optional Codex CLI management.
   const modelsNoteHtml = renderWithSession(React.createElement(Models), makeWorkspace())
   assert.match(modelsNoteHtml, /Optional Codex CLI runtime is managed separately in Configure models\./)
   assert.match(modelsNoteHtml, /<button[^>]*type="button"[^>]*>Configure models<\/button>/)
+})
+
+test('Codex runtime flows, auth-generation submit guard, destination() availability, and standalone verify preservation', async () => {
+  // installCodexRuntimeFlow sends confirmed offerId and synchronously passes snapshot to applySnapshot.
+  const calls: Array<{ method: string; params: unknown }> = []
+  let applied: CodexRuntimeSnapshot | undefined
+  const downloadingSnap = makeCodexRuntime({
+    state: 'downloading',
+    operation: { phase: 'download', bytes: 0, total: 158_000_000, canCancel: true },
+  })
+  const flowInvoke = async <T>(method: string, params: object = {}) => {
+    calls.push({ method, params })
+    if (method === 'codexRuntimeInstall') return downloadingSnap as T
+    if (method === 'codexRuntimeCancel') return { cancelled: true } as T
+    if (method === 'codexRuntimeVerify') return { valid: true, state: 'ready' } as T
+    if (method === 'codexLogout') return { state: 'unauthenticated' } as T
+    if (method === 'codexRuntimeRemove') return { removed: true } as T
+    return null as T
+  }
+
+  const snap = await installCodexRuntimeFlow(flowInvoke, 'offer-1', s => { applied = s })
+  assert.deepEqual(calls[0], { method: 'codexRuntimeInstall', params: { offerId: 'offer-1', confirmed: true } })
+  assert.equal(snap.state, 'downloading')
+  assert.equal(applied?.state, 'downloading')
+
+  // cancelCodexRuntimeFlow distinguishes cancelled: true vs cancelled: false.
+  const cancelOk = await cancelCodexRuntimeFlow(flowInvoke)
+  assert.equal(cancelOk.cancelled, true)
+  assert.match(cancelOk.notice, /Cancelling/)
+  const cancelLate = await cancelCodexRuntimeFlow(async <T>() => ({ cancelled: false }) as T)
+  assert.equal(cancelLate.cancelled, false)
+  assert.match(cancelLate.notice, /could not be cancelled/)
+
+  // verifyCodexRuntimeFlow maps valid, corrupted, and codex_platform_blocked accurately.
+  const verifyOk = await verifyCodexRuntimeFlow(flowInvoke)
+  assert.equal(verifyOk.result.valid, true)
+  assert.equal(verifyOk.feedback.tone, 'status')
+  const verifyBlocked = await verifyCodexRuntimeFlow(
+    async <T>() => ({ valid: false, state: 'error', errorCode: 'codex_platform_blocked' }) as T,
+  )
+  assert.equal(verifyBlocked.result.valid, false)
+  assert.equal(verifyBlocked.feedback.tone, 'alert')
+  assert.match(verifyBlocked.feedback.text, /operating system blocked Codex CLI/)
+
+  // removeCodexRuntimeFlow: signOut succeeds + remove succeeds.
+  const events: string[] = []
+  const rmSigned = await removeCodexRuntimeFlow(flowInvoke, {
+    signOut: true,
+    onSignedOut: () => events.push('signedOut'),
+    onRemoved: () => events.push('removed'),
+  })
+  assert.equal(rmSigned.signedOut, true)
+  assert.equal(rmSigned.removed, true)
+  assert.deepEqual(events, ['signedOut', 'removed'])
+
+  // removeCodexRuntimeFlow: signOut succeeds, then remove fails -> onSignedOut MUST still have fired.
+  const partialEvents: string[] = []
+  await assert.rejects(
+    removeCodexRuntimeFlow(
+      async <T>(method: string) => {
+        if (method === 'codexLogout') return { state: 'unauthenticated' } as T
+        throw Error('codex_runtime_busy')
+      },
+      {
+        signOut: true,
+        onSignedOut: () => partialEvents.push('signedOut'),
+        onRemoved: () => partialEvents.push('removed'),
+      },
+    ),
+    /codex_runtime_busy/,
+  )
+  assert.deepEqual(partialEvents, ['signedOut'])
+
+  // removeCodexRuntimeFlow handles { removed: false } honestly.
+  const rmNoop = await removeCodexRuntimeFlow(async <T>() => ({ removed: false }) as T, { signOut: false })
+  assert.equal(rmNoop.removed, false)
+  assert.match(rmNoop.notice, /No local Codex CLI files/)
+
+  // Submit guard blocks stale catalog while auth is pending or busy.
+  const readyCatalog: CodexCatalogResult = {
+    status: 'ready',
+    models: [{ id: 'gpt-5.2-codex', label: 'GPT-5.2 Codex', isDefault: true }],
+  }
+  assert.equal(canSubmitConnection('codex-cli', { phase: 'done', result: readyCatalog }, 'gpt-5.2-codex', true, 'pending', false), false)
+  assert.equal(canSubmitConnection('codex-cli', { phase: 'done', result: readyCatalog }, 'gpt-5.2-codex', true, 'authenticated', true), false)
+  assert.equal(canSubmitConnection('codex-cli', { phase: 'done', result: readyCatalog }, 'gpt-5.2-codex', true, 'authenticated', false), true)
+
+  // Standalone verify & devFallbackAvailable preserve usability; missing runtime blocks destination() and Template admission.
+  assert.equal(
+    isCodexRuntimeUsable(makeCodexRuntime({
+      state: 'verifying',
+      installedVersion: '0.178.0',
+      operation: { phase: 'verify', bytes: 0, total: 477_000_000, canCancel: false },
+    })),
+    true,
+  )
+  assert.equal(isCodexRuntimeUsable(makeCodexRuntime({ state: 'not_installed', devFallbackAvailable: true })), true)
+  assert.equal(isCodexRuntimeUsable(makeCodexRuntime({ state: 'not_installed' })), false)
+
+  const codexTarget = {
+    id: '11111111-1111-4111-8111-111111111111',
+    provider: 'codex-cli' as const,
+    model: 'gpt-5.2-codex',
+    baseUrl: 'codex://local',
+    credential: 'none' as const,
+    contextTokens: 128000,
+    maxTokens: 8192,
+  }
+  const wsMissingCodex = makeWorkspace({
+    codexRuntime: makeCodexRuntime({ state: 'not_installed' }),
+    connections: [codexTarget],
+    roles: { chat: undefined, schema: undefined, extract: codexTarget },
+  })
+  assert.equal(isCodexTargetUnavailable(wsMissingCodex, codexTarget), true)
+  assert.equal(destination(wsMissingCodex, 'extract'), undefined)
+
+  const wsReadyCodex = makeWorkspace({
+    codexRuntime: makeCodexRuntime({ state: 'ready', installedVersion: '0.178.0' }),
+    connections: [codexTarget],
+    roles: { chat: undefined, schema: undefined, extract: codexTarget },
+  })
+  assert.equal(isCodexTargetUnavailable(wsReadyCodex, codexTarget), false)
+  assert.deepEqual(destination(wsReadyCodex, 'extract'), codexTarget)
+
+  const tplMissingCodexHtml = renderWithSession(
+    React.createElement(Template, {
+      source: {
+        id: 'src-1',
+        documentId: 'doc-1',
+        projectId: 'proj-1',
+        name: 'paper.pdf',
+        generation: 1,
+        sha256: 'a'.repeat(64),
+        digest: 'b'.repeat(64),
+        info: { incompletePages: [], ocr: null },
+      },
+      select: () => {},
+      create: () => {},
+      edit: () => {},
+      chat: () => {},
+      approve: () => null,
+      admit: () => {},
+      reprocess: () => {},
+      unavailable: () => false,
+    }),
+    wsMissingCodex,
+  )
+  assert.match(tplMissingCodexHtml, /Install or repair Codex CLI in Configure models\./)
 })

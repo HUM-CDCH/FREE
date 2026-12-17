@@ -7,6 +7,7 @@ import Models, { ocrEngineOptions } from './Models.tsx'
 import SetupWizard from './SetupWizard.tsx'
 import Editor from './Editor.tsx'
 import Template from './Template.tsx'
+import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
 import type { OcrModel } from '../src/models.ts'
 import { parseHardwareReport, type HardwareReport } from '../src/hardware.ts'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
@@ -506,7 +507,7 @@ export default function App() {
         if (!alive) return
         if (projectId && !next.projects.some(p => p.id === projectId)) { setProject(''); setDocument(''); setJob('') }
         setData(next)
-        active = next.active
+        active = next.active || !!next.codexRuntime?.inUse
       } catch (reason) { if (alive) setError(explain(reason)) }
       if (alive && (busy || active)) timer = setTimeout(read, 1000)
     }
@@ -537,7 +538,14 @@ export default function App() {
       <Button onClick={() => void call('exit').catch(e => setError(explain(e)))}>Quit FREE</Button>
     </ProfileMenu>
   )
-  return <Session.Provider value={{ data, busy, error, notice, work, connect, hardware, hardwareLoading, refreshHardware }}>
+  const applyCodexRuntime = useCallback((snapshot: CodexRuntimeSnapshot) => {
+    setData(prev => {
+      if (!prev) return prev
+      const busyNow = snapshot.state === 'downloading' || snapshot.state === 'verifying' || !!snapshot.operation
+      return { ...prev, codexRuntime: snapshot, active: prev.active || busyNow }
+    })
+  }, [])
+  return <Session.Provider value={{ data, busy, error, notice, work, connect, applyCodexRuntime, hardware, hardwareLoading, refreshHardware }}>
     <div className="contents" inert={!!busy}>
     <Shell panels={<div ref={setColumn} data-project-chat className="relative flex min-h-0 shrink-0" />}
       data={data} projectId={projectId} sourceId={documentId} onProject={choose} onConfigure={connect}

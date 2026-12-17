@@ -56,9 +56,11 @@ file SHA-256 against the compiled release catalog (`src/codex-release-catalog.js
 and installs it into a dedicated local-only runtime directory
 (`%LOCALAPPDATA%\org.free.desktop\codex` on Windows; `app_local_data_dir/codex`
 on macOS/Linux, separate from backups and `archive/`). Installing Codex CLI
-does **not** sign you in or send any documents. You can **Verify Codex CLI**,
-**Update** / **Repair**, or **Remove Codex CLI** (optionally with **Sign out
-and remove**) at any time in **Configure models**.
+does **not** open a sign-in flow or send any documents. When Codex CLI is
+installed and idle, you can **Verify Codex CLI** or **Remove Codex CLI**
+(optionally with **Sign out and remove**), and when an update or repair is
+needed you can **Update Codex CLI** or **Repair Codex CLI** in **Configure
+models**.
 
 Once Codex CLI is installed and verified, clicking **Sign in with Codex**
 starts the local `codex-app-server` OAuth flow and opens the official
@@ -316,9 +318,11 @@ supplemental third-party notices missing from upstream archives (Node
   `apps/desktop/src-tauri/target/release/bundle/nsis/FREE_<version>_x64-setup.exe`
   (for example `FREE_1.0.0_x64-setup.exe`), keeping Tauri 2's default online
   WebView2 bootstrapper (`downloadBootstrapper`) when WebView2 is absent.
-  Upgrading over an earlier bundled Windows install removes the previous
-  bundled `runtime/codex` directory during the NSIS upgrade step; existing
-  saved `codex://local` connections prompt you to download Codex CLI on demand.
+  When moving from an earlier pre-on-demand bundled build with the same package
+  version, uninstall the previous bundled installation first so legacy
+  `runtime\codex` files are not left behind on disk; existing saved
+  `codex://local` connections remain preserved and prompt you to download Codex
+  CLI on demand in **Configure models** before testing or running extractions.
 
 The release build stages Node, the SQLite writer, the CPU Python environment,
 and required libraries separately from optional Codex CLI and model weights.
@@ -354,17 +358,19 @@ Hugging Face PDF model downloads):
      sizes, licenses), confirm, verify SHA-256 completion, and confirm no
      OAuth browser window opens automatically.
    - Test **Sign in with Codex** (OS browser launch, copyable **Sign-in link**,
-     **Cancel**, **Sign out**, and automatic **Model** dropdown refresh) plus
-     **Verify Codex CLI** and **Remove Codex CLI**.
-5. Advance to **Easy setup** Step 2 (**PDF parsing models**): confirm and
+     **Cancel**, **Sign out**, and automatic **Model** dropdown refresh) and
+     **Verify Codex CLI**.
+5. Verify path isolation while Codex CLI is installed: confirm
+   `%USERPROFILE%\.codex` remains absent/untouched,
+   `%APPDATA%\org.free.desktop\codex-home` is created as a sibling of
+   `%APPDATA%\org.free.desktop\archive` (never inside `archive/`), and installed
+   Codex binaries live under
+   `%LOCALAPPDATA%\org.free.desktop\codex\<version>-<sha12>` (local-only, never
+   inside `archive/` or backups). Then test **Remove Codex CLI** (or **Sign out
+   and remove**) in **Configure models** and verify the binaries are deleted.
+6. Advance to **Easy setup** Step 2 (**PDF parsing models**): confirm and
    download **Layout · Heron-101** and **OCR · Surya 2**, and verify SHA-256
    completion.
-6. Verify path isolation: confirm `%USERPROFILE%\.codex` remains
-   absent/untouched, `%APPDATA%\org.free.desktop\codex-home` is created as a
-   sibling of `%APPDATA%\org.free.desktop\archive` (never inside `archive/`),
-   and installed Codex binaries live under
-   `%LOCALAPPDATA%\org.free.desktop\codex\<version>-<sha12>` (local-only, never
-   inside `archive/` or backups).
 7. Create a project, import a PDF with **Local OCR** enabled (exercising Surya 2),
    verify page rendering/reading, and quit cleanly via **Local archive → Quit FREE**
    (or the tray menu).

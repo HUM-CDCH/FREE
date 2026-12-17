@@ -269,7 +269,7 @@ export class Workspace {
       case 'codexRuntimeRemove': {
         if (!this.codexRuntime) throw Error('codex_unsupported_target')
         const p = z.strictObject({ confirmed: z.literal(true) }).parse(params)
-        if (this.hasActiveCodexJob() || this.codexAuth?.hasActiveLogin()) {
+        if (this.hasActiveCodexJob() || this.codexAuth?.hasActiveLogin?.()) {
           throw Error('codex_runtime_busy')
         }
         return this.codexRuntime.remove(p)

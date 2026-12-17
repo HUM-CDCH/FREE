@@ -1,4 +1,5 @@
 import { createContext, useContext } from 'react'
+import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
 import type { Target } from '../src/connections.ts'
 import type { HardwareReport } from '../src/hardware.ts'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
@@ -23,9 +24,9 @@ const errors: Record<string, string> = {
   credential_missing: 'The API key is missing. Configure this model again.',
   credential_rejected: 'Access denied. Check the API key or sign in to Codex again.',
   codex_login_failed: 'Could not complete Codex sign-in. Try signing in again.',
-  codex_not_installed: 'Codex CLI is not installed. Download Codex CLI in Configure models or choose another provider.',
-  codex_update_required: 'Your installed Codex CLI version needs an update. Open Configure models to update it.',
-  codex_corrupted: 'The local Codex CLI files failed integrity verification. Open Configure models to repair or reinstall Codex CLI.',
+  codex_not_installed: 'Codex CLI is not installed. Download Codex CLI or choose another provider.',
+  codex_update_required: 'Your installed Codex CLI version needs an update before it can be used.',
+  codex_corrupted: 'The local Codex CLI files failed integrity verification. Repair or reinstall Codex CLI.',
   codex_unsupported_target: 'Codex CLI is not available for this operating system or architecture. Use an OpenAI or OpenAI-compatible connection instead.',
   codex_runtime_busy: 'Wait for active Codex tasks, sign-in, or runtime operations to finish and try again.',
   codex_offer_changed: 'The Codex CLI download offer changed. Review the updated details and confirm again.',
@@ -70,6 +71,7 @@ export const Session = createContext<{
   error: string
   notice: string
   connect: () => void
+  applyCodexRuntime?: (snapshot: CodexRuntimeSnapshot) => void
   hardware?: HardwareReport | null
   hardwareLoading?: boolean
   refreshHardware?: () => Promise<void>
@@ -104,9 +106,24 @@ export function jobControls(job: Pick<JobSummary, 'state' | 'intent'>) {
 export const hasOpenJob = (jobs: readonly JobSummary[], sourceId: string) =>
   jobs.some(j => j.inputs.sourceRevisionId === sourceId && !jobControls(j).terminal)
 
+export function isCodexRuntimeUsable(runtime: CodexRuntimeSnapshot | null | undefined): boolean {
+  if (runtime == null) return true
+  if (runtime.state === 'ready' || runtime.devFallbackAvailable === true) return true
+  return runtime.state === 'verifying' && runtime.operation?.phase === 'verify' && !!runtime.installedVersion
+}
+
+export function isCodexTargetUnavailable(data: WorkspaceState, target: Target | undefined): boolean {
+  return !!target && target.provider === 'codex-cli' && !isCodexRuntimeUsable(data.codexRuntime)
+}
+
 export function destination(data: WorkspaceState, role: keyof WorkspaceState['roles']) {
   const target = data.roles[role]
-  if (target && target.credential !== 'forgotten' && !data.sessionMissing.includes(target.id)) return target
+  if (
+    target &&
+    target.credential !== 'forgotten' &&
+    !data.sessionMissing.includes(target.id) &&
+    !isCodexTargetUnavailable(data, target)
+  ) return target
 }
 
 export function formatBytes(bytes: number): string {

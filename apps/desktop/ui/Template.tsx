@@ -6,7 +6,7 @@ import { Button, EmptyState, Pill } from '../../studio/src/ui'
 import { explainFallback } from '../src/hardware.ts'
 import { OCR_MODEL_LABELS, type OcrModel } from '../src/models.ts'
 import type { WorkspaceState } from '../src/workspace.ts'
-import { destination, providers, useSession } from './session.ts'
+import { destination, isCodexTargetUnavailable, providers, useSession } from './session.ts'
 
 type Props = {
   schema?: WorkspaceState['schemas'][number]
@@ -27,6 +27,7 @@ export default function Template({ schema, source, select, create, edit, chat, a
   const definition = schema?.definition as SavedSchemaDefinition | undefined
   const target = roles.extract
   const connection = !target ? 'Choose an extraction model.'
+    : isCodexTargetUnavailable(data, target) ? 'Install or repair Codex CLI in Configure models.'
     : !destination(data, 'extract') ? 'Reconnect the extraction model.' : undefined
   const blocked = source && unavailable(source.id) ? 'Resume or stop the open extraction for this PDF first.'
     : !definition ? 'Create a template first.'

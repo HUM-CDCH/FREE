@@ -8,10 +8,13 @@ import {
   CODEX_LICENSE,
   CODEX_RELEASE_TAG,
   CODEX_TARGETS,
+  CODEX_VARIANT,
   CODEX_VERSION,
   RIPGREP_LICENSE,
   RIPGREP_VERSION,
+  assertNoSymlinkChain,
   sha256Hex,
+  validateRelPath,
 } from './codex-package.mjs'
 import { CODEX_THIRD_PARTY_LICENSES, NODE_LICENSE_PINS, notices } from './notices.mjs'
 
@@ -242,16 +245,44 @@ async function service(root) {
   return {node:process.version, source:process.release.sourceUrl, npm}
 }
 
-export function readOptionalCodexCatalog(catalogPath = resolve('src/codex-release-catalog.json')) {
-  const info = stat(catalogPath)
-  if (!info || info.isSymbolicLink() || !info.isFile()) {
-    throw Error(`Missing or invalid Codex release catalog: ${catalogPath}`)
+const SHA256_RE = /^[a-f0-9]{64}$/
+const BUNDLED_CODEX_FILE_RE = /^(?:codex-app-server|codex-exec-server|codex-code-mode-host|codex-command-runner)(?:\.exe)?$|^codex-package\.json$/i
+
+export function assertNoBundledCodex(root) {
+  if (stat(join(root, 'codex'))) {
+    throw Error('runtime/codex must not be bundled in the desktop installer.')
   }
-  const catalog = JSON.parse(readFileSync(catalogPath, 'utf8'))
+  function walk(dir) {
+    for (const name of readdirSync(dir)) {
+      const full = join(dir, name)
+      const info = stat(full)
+      if (!info || info.isSymbolicLink()) continue
+      if (BUNDLED_CODEX_FILE_RE.test(name)) {
+        throw Error(`Unexpected bundled Codex artifact in runtime: ${relative(root, full)}`)
+      }
+      if (info.isDirectory()) walk(full)
+    }
+  }
+  if (stat(root)?.isDirectory()) walk(root)
+}
+
+export function readOptionalCodexCatalog(catalogPath = resolve(import.meta.dirname, 'src/codex-release-catalog.json')) {
+  const resolvedPath = resolve(catalogPath)
+  assertNoSymlinkChain(resolvedPath)
+  const info = stat(resolvedPath)
+  if (!info || info.isSymbolicLink() || !info.isFile()) {
+    throw Error(`Missing or invalid Codex release catalog: ${resolvedPath}`)
+  }
+  let catalog
+  try {
+    catalog = JSON.parse(readFileSync(resolvedPath, 'utf8'))
+  } catch (err) {
+    throw Error(`Invalid JSON in Codex release catalog ${resolvedPath}: ${err instanceof Error ? err.message : String(err)}`)
+  }
   if (catalog?.format !== 'free-codex-runtime-1') throw Error('Unsupported Codex release catalog format.')
   if (catalog.version !== CODEX_VERSION) throw Error(`Codex catalog version mismatch: expected ${CODEX_VERSION}`)
   if (catalog.tag !== CODEX_RELEASE_TAG) throw Error(`Codex catalog tag mismatch: expected ${CODEX_RELEASE_TAG}`)
-  if (catalog.variant !== 'codex-app-server') throw Error('Codex catalog variant mismatch.')
+  if (catalog.variant !== CODEX_VARIANT) throw Error(`Codex catalog variant mismatch: expected ${CODEX_VARIANT}`)
   if (catalog.licenses?.codex !== CODEX_LICENSE) {
     throw Error(`Codex catalog license mismatch: expected ${CODEX_LICENSE}`)
   }
@@ -262,13 +293,24 @@ export function readOptionalCodexCatalog(catalogPath = resolve('src/codex-releas
     throw Error(`Codex catalog ripgrep license mismatch: expected ${RIPGREP_LICENSE}`)
   }
   const targets = catalog.targets
-  if (!targets || typeof targets !== 'object') throw Error('Codex catalog targets missing.')
+  if (!targets || typeof targets !== 'object' || Array.isArray(targets)) {
+    throw Error('Codex catalog targets missing.')
+  }
+  const actualKeys = Object.keys(targets).sort()
+  const expectedKeys = Object.keys(CODEX_TARGETS).sort()
+  if (actualKeys.length !== expectedKeys.length || actualKeys.some((k, i) => k !== expectedKeys[i])) {
+    throw Error(`Codex catalog target keys mismatch: expected [${expectedKeys.join(', ')}], got [${actualKeys.join(', ')}]`)
+  }
   for (const [key, expected] of Object.entries(CODEX_TARGETS)) {
     const entry = targets[key]
     if (!entry || entry.target !== expected.target) {
       throw Error(`Codex catalog missing or mismatched target for ${key}`)
     }
-    if (entry.archive?.sha256 !== expected.sha256) {
+    const expectedArchiveName = `codex-app-server-package-${expected.target}.tar.gz`
+    if (entry.archive?.name !== expectedArchiveName) {
+      throw Error(`Codex catalog archive name mismatch for ${key}: expected ${expectedArchiveName}`)
+    }
+    if (typeof entry.archive?.sha256 !== 'string' || !SHA256_RE.test(entry.archive.sha256) || entry.archive.sha256 !== expected.sha256) {
       throw Error(`Codex catalog archive SHA-256 mismatch for ${key}`)
     }
     if (!Number.isSafeInteger(entry.archive?.size) || entry.archive.size <= 0) {
@@ -277,11 +319,46 @@ export function readOptionalCodexCatalog(catalogPath = resolve('src/codex-releas
     if (!Number.isSafeInteger(entry.archive?.expandedSize) || entry.archive.expandedSize <= 0) {
       throw Error(`Codex catalog invalid archive expandedSize for ${key}`)
     }
-    if (entry.manifest?.layoutVersion !== 1 || typeof entry.manifest?.entrypoint !== 'string' || !entry.manifest.entrypoint) {
-      throw Error(`Codex catalog manifest metadata invalid for ${key}`)
+    const manifest = entry.manifest
+    if (!manifest || manifest.layoutVersion !== 1) {
+      throw Error(`Codex catalog manifest layoutVersion invalid for ${key}`)
     }
+    const entrypoint = validateRelPath(manifest.entrypoint)
+    const execServer = validateRelPath(manifest.execServer)
+    validateRelPath(manifest.pathDir)
+    validateRelPath(manifest.resourcesDir)
+
     if (!Array.isArray(entry.files) || entry.files.length < 4) {
       throw Error(`Codex catalog file digest list incomplete for ${key}`)
+    }
+    const seenLower = new Set()
+    const fileSet = new Set()
+    let totalSize = 0
+    for (const file of entry.files) {
+      if (!file || typeof file !== 'object') throw Error(`Codex catalog invalid file entry for ${key}`)
+      const rel = validateRelPath(file.path)
+      const lower = rel.toLowerCase()
+      if (seenLower.has(lower)) throw Error(`Codex catalog duplicate or case-colliding file path for ${key}: ${rel}`)
+      seenLower.add(lower)
+      fileSet.add(rel)
+      if (!Number.isSafeInteger(file.size) || file.size < 0) {
+        throw Error(`Codex catalog invalid file size for ${key}: ${rel}`)
+      }
+      if (typeof file.sha256 !== 'string' || !SHA256_RE.test(file.sha256)) {
+        throw Error(`Codex catalog invalid file SHA-256 for ${key}: ${rel}`)
+      }
+      if (typeof file.executable !== 'boolean') {
+        throw Error(`Codex catalog invalid executable flag for ${key}: ${rel}`)
+      }
+      totalSize += file.size
+    }
+    for (const requiredFile of [entrypoint, execServer, 'codex-package.json']) {
+      if (!fileSet.has(requiredFile)) {
+        throw Error(`Codex catalog missing required file ${requiredFile} for ${key}`)
+      }
+    }
+    if (totalSize !== entry.archive.expandedSize) {
+      throw Error(`Codex catalog expandedSize mismatch for ${key}: expected ${totalSize}, got ${entry.archive.expandedSize}`)
     }
   }
   return {
@@ -290,7 +367,7 @@ export function readOptionalCodexCatalog(catalogPath = resolve('src/codex-releas
     license: catalog.licenses.codex,
     ripgrepVersion: catalog.licenses.ripgrepVersion,
     ripgrepLicense: catalog.licenses.ripgrep,
-    targets: Object.keys(targets).sort(),
+    targets: actualKeys,
   }
 }
 
@@ -354,9 +431,6 @@ if (import.meta.main) {
       ...python(root,bundle,target),
       optionalComponents: { codex: optionalCodex },
     }
-    if (stat(join(root, 'codex'))) {
-      throw Error('runtime/codex must not be bundled in the desktop installer.')
-    }
     if (windows) stageCrt(root, bundle)
     writeFileSync(join(root,'versions.json'), JSON.stringify(versions,null,2))
     if (bundle) {
@@ -368,5 +442,6 @@ if (import.meta.main) {
         throw Error('Missing or invalid license data in runtime/licenses/THIRD-PARTY.txt (GAP detected).')
       }
     }
+    assertNoBundledCodex(root)
   })
 }

@@ -199,26 +199,32 @@ export function notices(root) {
     ],
   ]
   const optionalCodex = optionalComponents?.codex
-  if (optionalCodex !== undefined || codex !== undefined) {
-    const codexKind = optionalCodex !== undefined ? 'Optional' : 'Runtime'
-    const codexMeta = optionalCodex ?? codex
-    const codexRefs = packaged(root, 'licenses/codex')
-    if (!codexRefs.includes('licenses/codex/LICENSE') || !codexRefs.includes('licenses/codex/NOTICE')) {
-      codexRefs.push('GAP missing codex license')
-    }
-    const ripgrepRefs = packaged(root, 'licenses/ripgrep')
-    if (
-      !ripgrepRefs.includes('licenses/ripgrep/LICENSE-MIT') ||
-      !ripgrepRefs.includes('licenses/ripgrep/UNLICENSE') ||
-      !ripgrepRefs.includes('licenses/ripgrep/COPYING')
-    ) {
-      ripgrepRefs.push('GAP missing ripgrep license')
-    }
-    rows.push(
-      [codexKind, 'codex-app-server', codexMeta?.version, codexMeta?.license ?? CODEX_LICENSE, codexRefs],
-      [codexKind, 'ripgrep', codexMeta?.ripgrepVersion ?? RIPGREP_VERSION, codexMeta?.ripgrepLicense ?? RIPGREP_LICENSE, ripgrepRefs],
-    )
+  const legacyCodex = optionalCodex === undefined && codex !== undefined
+  const codexKind = legacyCodex ? 'Runtime' : 'Optional'
+  const codexMeta = legacyCodex ? codex : optionalCodex
+  const codexRefs = packaged(root, 'licenses/codex')
+  if (!codexRefs.includes('licenses/codex/LICENSE') || !codexRefs.includes('licenses/codex/NOTICE')) {
+    codexRefs.push('GAP missing codex license')
   }
+  const ripgrepRefs = packaged(root, 'licenses/ripgrep')
+  if (
+    !ripgrepRefs.includes('licenses/ripgrep/LICENSE-MIT') ||
+    !ripgrepRefs.includes('licenses/ripgrep/UNLICENSE') ||
+    !ripgrepRefs.includes('licenses/ripgrep/COPYING')
+  ) {
+    ripgrepRefs.push('GAP missing ripgrep license')
+  }
+  const codexLicense = typeof codexMeta?.license === 'string' && codexMeta.license.trim() ? codexMeta.license : CODEX_LICENSE
+  const ripgrepVersion = legacyCodex
+    ? RIPGREP_VERSION
+    : (typeof codexMeta?.ripgrepVersion === 'string' && codexMeta.ripgrepVersion.trim() ? codexMeta.ripgrepVersion : undefined)
+  const ripgrepLicense = typeof codexMeta?.ripgrepLicense === 'string' && codexMeta.ripgrepLicense.trim()
+    ? codexMeta.ripgrepLicense
+    : RIPGREP_LICENSE
+  rows.push(
+    [codexKind, 'codex-app-server', codexMeta?.version, codexLicense, codexRefs],
+    [codexKind, 'ripgrep', ripgrepVersion, ripgrepLicense, ripgrepRefs],
+  )
   if (!Object.keys(npm ?? {}).length) rows.push(['Server', 'empty-inventory'])
   for (const [name, p] of Object.entries(npm ?? {})) {
     const refs = packaged(root, 'licenses/' + name)

@@ -6,6 +6,7 @@ import { OCR_MODEL_LABELS, OCR_MODELS, models, type OcrModel } from '../src/mode
 import type { ComponentInventory, ComponentKind, QueueItemStatus, Status } from '../src/preparation.ts'
 import type { WorkspaceState } from '../src/workspace.ts'
 import {
+  CodexRuntimeCard,
   NewConnection,
   RoleAssignmentsSection,
   SavedConnectionsSection,
@@ -248,6 +249,8 @@ export default function SetupWizard({
   const [step, setStep] = useState<WizardStep>(
     initialStep ?? (preparation?.state === 'downloading' ? 'progress' : 'account'),
   )
+  const [accountProvider, setAccountProvider] = useState<Spec['provider']>(initialProvider ?? 'codex-cli')
+  const codexBusyReasonId = `${idPrefix}-codex-busy`
   const stepHeadingRef = useRef<HTMLHeadingElement>(null)
   const prevStepRef = useRef<WizardStep>(step)
   useEffect(() => {
@@ -404,6 +407,15 @@ export default function SetupWizard({
             </h3>
           </nav>
 
+          {codexBusy && data.codexRuntime && (step !== 'account' || accountProvider !== 'codex-cli') && (
+            <CodexRuntimeCard runtime={data.codexRuntime} />
+          )}
+          {codexBusy && (
+            <p id={codexBusyReasonId} role="status" className="text-ink-muted">
+              Finish or cancel the Codex CLI operation before closing or leaving this step.
+            </p>
+          )}
+
           {step === 'account' ? (
             <div className="space-y-4">
               <p>
@@ -412,7 +424,8 @@ export default function SetupWizard({
               </p>
 
               <NewConnection
-                initialProvider={initialProvider}
+                controlledProvider={accountProvider}
+                onProviderChange={setAccountProvider}
                 initialCatalog={initialCatalog}
                 initialModel={initialModel}
                 initialAuth={initialAuth}
@@ -433,13 +446,19 @@ export default function SetupWizard({
               )}
 
               <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-3">
-                <Button type="button" disabled={!!busy || codexBusy} onClick={() => setStep('select')}>
+                <Button
+                  type="button"
+                  disabled={!!busy || codexBusy}
+                  aria-describedby={codexBusy ? codexBusyReasonId : undefined}
+                  onClick={() => setStep('select')}
+                >
                   Skip for now
                 </Button>
                 <Button
                   type="button"
                   variant="positive"
                   disabled={!!busy || codexBusy || connections.length === 0}
+                  aria-describedby={codexBusy ? codexBusyReasonId : undefined}
                   onClick={() => setStep('select')}
                 >
                   Continue
@@ -575,14 +594,30 @@ export default function SetupWizard({
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <Button type="button" disabled={!!busy} onClick={() => setStep('account')}>
+                <Button
+                  type="button"
+                  disabled={!!busy || codexBusy}
+                  aria-describedby={codexBusy ? codexBusyReasonId : undefined}
+                  onClick={() => setStep('account')}
+                >
                   Back
                 </Button>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button type="button" disabled={!!busy} onClick={() => void skipWizard()}>
+                  <Button
+                    type="button"
+                    disabled={!!busy || codexBusy}
+                    aria-describedby={codexBusy ? codexBusyReasonId : undefined}
+                    onClick={() => void skipWizard()}
+                  >
                     Skip for now
                   </Button>
-                  <Button type="button" variant="positive" disabled={!!busy} onClick={() => void startDownload()}>
+                  <Button
+                    type="button"
+                    variant="positive"
+                    disabled={!!busy || codexBusy}
+                    aria-describedby={codexBusy ? codexBusyReasonId : undefined}
+                    onClick={() => void startDownload()}
+                  >
                     Download selected
                   </Button>
                 </div>
@@ -655,15 +690,15 @@ export default function SetupWizard({
                     Cancel
                   </Button>
                 ) : preparation?.state === 'ready' ? (
-                  <Button type="button" variant="positive" disabled={!!busy} onClick={() => void finishWizard()}>
+                  <Button type="button" variant="positive" disabled={!!busy || codexBusy} onClick={() => void finishWizard()}>
                     Done
                   </Button>
                 ) : (
                   <>
-                    <Button type="button" disabled={!!busy} onClick={() => void skipWizard()}>
+                    <Button type="button" disabled={!!busy || codexBusy} onClick={() => void skipWizard()}>
                       Skip for now
                     </Button>
-                    <Button type="button" variant="positive" disabled={!!busy} onClick={() => void retryRemaining()}>
+                    <Button type="button" variant="positive" disabled={!!busy || codexBusy} onClick={() => void retryRemaining()}>
                       Retry remaining
                     </Button>
                   </>

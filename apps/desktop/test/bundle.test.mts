@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { gzipSync } from 'node:zlib'
 import { buildEnv } from '../bundle.mjs'
 import { notices } from '../notices.mjs'
-import { hasLicenseGap, manifest, portable, readOptionalCodexCatalog, stageCrt } from '../build.mjs'
+import { assertNoBundledCodex, hasLicenseGap, manifest, portable, readOptionalCodexCatalog, stageCrt } from '../build.mjs'
 import {
   extractCodexArchive,
   parseTarGz,
@@ -453,9 +453,24 @@ test('notices includes Optional Codex and Ripgrep rows and detects missing licen
   const gapReport = notices(root)
   assert.equal(hasLicenseGap(gapReport), true)
   assert.match(gapReport, /codex-app-server .*GAP/)
+
+  // Omitting optionalComponents.codex entirely MUST also produce a GAP (never silently skip).
+  file('licenses/codex/NOTICE', 'Ratatui MIT notice')
+  file(
+    'versions.json',
+    JSON.stringify({
+      node: process.version,
+      python: '3.13.18',
+      packages: { dummy: '1' },
+      npm: { app: { version: '1', license: 'MIT' } },
+    }),
+  )
+  const missingMetaReport = notices(root)
+  assert.equal(hasLicenseGap(missingMetaReport), true)
+  assert.match(missingMetaReport, /Optional \| GAP missing or invalid package metadata for codex-app-server/)
 })
 
-test('readOptionalCodexCatalog validates all 6 pinned targets and build.mjs excludes runtime/codex', (t) => {
+test('readOptionalCodexCatalog validates all 6 targets strictly and assertNoBundledCodex rejects bundled binaries', (t) => {
   const catalogPath = join(import.meta.dirname, '../src/codex-release-catalog.json')
   const meta = readOptionalCodexCatalog(catalogPath)
   assert.equal(meta.version, '0.178.0')
@@ -466,17 +481,44 @@ test('readOptionalCodexCatalog validates all 6 pinned targets and build.mjs excl
   assert.equal(meta.targets.length, 6)
 
   const { base } = tree(t)
-  const badCatalogPath = join(base, 'bad-catalog.json')
-  const raw = JSON.parse(readFileSync(catalogPath, 'utf8'))
-  raw.targets['win32:x64'].archive.sha256 = '0'.repeat(64)
-  writeFileSync(badCatalogPath, JSON.stringify(raw))
-  assert.throws(() => readOptionalCodexCatalog(badCatalogPath), /SHA-256 mismatch/)
+  const rawBase = JSON.parse(readFileSync(catalogPath, 'utf8'))
+  const checkBadCatalog = (mutate: (c: any) => void, expected: RegExp) => {
+    const clone = structuredClone(rawBase)
+    mutate(clone)
+    const p = join(base, `bad-${Math.random().toString(16).slice(2)}.json`)
+    writeFileSync(p, JSON.stringify(clone))
+    assert.throws(() => readOptionalCodexCatalog(p), expected)
+  }
 
-  const buildSrc = readFileSync(join(import.meta.dirname, '../build.mjs'), 'utf8')
-  assert.doesNotMatch(buildSrc, /stageCodexPackage\(/)
-  assert.match(buildSrc, /runtime\/codex must not be bundled/)
-  const noticesSrc = readFileSync(join(import.meta.dirname, '../notices.mjs'), 'utf8')
-  assert.doesNotMatch(noticesSrc, /ensureCodexPackage/)
+  checkBadCatalog(c => { c.targets['win32:x64'].archive.sha256 = '0'.repeat(64) }, /SHA-256 mismatch/)
+  checkBadCatalog(c => { c.targets['darwin:arm64'].archive.expandedSize += 1 }, /expandedSize mismatch/)
+  checkBadCatalog(c => { c.targets['freebsd:x64'] = structuredClone(c.targets['linux:x64']) }, /target keys mismatch/)
+  checkBadCatalog(c => { delete c.targets['linux:arm64'] }, /target keys mismatch/)
+  checkBadCatalog(c => { c.targets['win32:x64'].archive.name = 'wrong.tar.gz' }, /archive name mismatch/)
+  checkBadCatalog(c => { c.targets['win32:x64'].files[0].sha256 = 'not-a-sha' }, /invalid file SHA-256/)
+  checkBadCatalog(c => {
+    const first = structuredClone(c.targets['win32:x64'].files[0])
+    first.path = first.path.toUpperCase()
+    c.targets['win32:x64'].files.push(first)
+  }, /duplicate or case-colliding/)
+  checkBadCatalog(c => {
+    c.targets['win32:x64'].files = c.targets['win32:x64'].files.filter((f: any) => f.path !== 'codex-package.json')
+    c.targets['win32:x64'].archive.expandedSize = c.targets['win32:x64'].files.reduce((s: number, f: any) => s + f.size, 0)
+  }, /missing required file codex-package\.json/)
+
+  // assertNoBundledCodex passes on clean runtime and fails on runtime/codex or nested codex binaries.
+  const cleanDir = join(base, 'clean-runtime')
+  mkdirSync(join(cleanDir, 'service'), { recursive: true })
+  writeFileSync(join(cleanDir, 'service/server.cjs'), 'ok')
+  assert.doesNotThrow(() => assertNoBundledCodex(cleanDir))
+
+  const nestedBin = join(cleanDir, 'service/codex-app-server.exe')
+  writeFileSync(nestedBin, 'bad')
+  assert.throws(() => assertNoBundledCodex(cleanDir), /Unexpected bundled Codex artifact/)
+  rmSync(nestedBin)
+
+  mkdirSync(join(cleanDir, 'codex'), { recursive: true })
+  assert.throws(() => assertNoBundledCodex(cleanDir), /runtime\/codex must not be bundled/)
 })
 
 test('hasLicenseGap inspects only the inventory index block', () => {

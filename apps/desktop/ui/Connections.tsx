@@ -1,7 +1,13 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { ConnectionField, FIELD_CLASS } from '../../studio/src/providerConfig/ConnectionField'
 import { Button, Pill } from '../../studio/src/ui'
-import type { CodexRuntimePhase, CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
+import type {
+  CodexCancelResult,
+  CodexRemoveResult,
+  CodexRuntimePhase,
+  CodexRuntimeSnapshot,
+  CodexVerifyResult,
+} from '../src/codex-runtime.ts'
 import type { Role, Spec, Target } from '../src/connections.ts'
 import type {
   CodexAuthErrorCode,
@@ -10,7 +16,7 @@ import type {
   CodexLoginStartResult,
 } from '../src/transport.ts'
 import { call } from './native.ts'
-import { explain, formatBytes, providers, useSession } from './session.ts'
+import { explain, formatBytes, isCodexRuntimeUsable, providers, useSession } from './session.ts'
 
 const roles = { chat: 'Chat', schema: 'Template suggestions', extract: 'Extraction' }
 const credentials = { none: 'No API key', session: 'Session only', remembered: 'System keychain', forgotten: 'Removal pending' }
@@ -82,7 +88,7 @@ export function codexCatalogMessage(state: CodexCatalogState): { tone: 'status' 
 }
 
 export function isCodexRuntimeBusy(runtime: CodexRuntimeSnapshot | null | undefined): boolean {
-  return runtime?.state === 'downloading' || runtime?.state === 'verifying'
+  return runtime?.state === 'downloading' || runtime?.state === 'verifying' || !!runtime?.operation
 }
 
 export function codexOperationLabel(phase?: CodexRuntimePhase): string {
@@ -92,6 +98,7 @@ export function codexOperationLabel(phase?: CodexRuntimePhase): string {
     case 'extract': return 'Extracting and verifying files…'
     case 'publish': return 'Finalizing installation…'
     case 'remove': return 'Removing Codex CLI…'
+    case 'verify': return 'Verifying Codex CLI…'
     default: return 'Verifying Codex CLI…'
   }
 }
@@ -100,6 +107,7 @@ export function codexRuntimeStatusMeta(
   runtime: CodexRuntimeSnapshot,
 ): { label: string; tone: 'neutral' | 'accent' | 'success' | 'stale' | 'danger' } {
   if (!runtime.supported) return { label: 'Unsupported', tone: 'danger' }
+  if (runtime.operation?.phase === 'remove') return { label: 'Removing', tone: 'accent' }
   switch (runtime.state) {
     case 'ready':
       return { label: 'Installed', tone: 'success' }
@@ -110,8 +118,12 @@ export function codexRuntimeStatusMeta(
       if (phase === 'publish') return { label: 'Finalizing', tone: 'accent' }
       return { label: 'Downloading', tone: 'accent' }
     }
-    case 'verifying':
-      return { label: runtime.operation?.phase === 'remove' ? 'Removing' : 'Verifying', tone: 'accent' }
+    case 'verifying': {
+      const phase = runtime.operation?.phase
+      if (phase === 'extract') return { label: 'Installing', tone: 'accent' }
+      if (phase === 'publish') return { label: 'Finalizing', tone: 'accent' }
+      return { label: 'Verifying', tone: 'accent' }
+    }
     case 'update_required':
       return { label: 'Update required', tone: 'stale' }
     case 'corrupted':
@@ -122,6 +134,8 @@ export function codexRuntimeStatusMeta(
       return runtime.partialBytes > 0
         ? { label: `Partial (${formatBytes(runtime.partialBytes)})`, tone: 'stale' }
         : { label: 'Not installed', tone: 'neutral' }
+    default:
+      return { label: 'Unavailable', tone: 'danger' }
   }
 }
 
@@ -129,7 +143,11 @@ export function codexInstallActionLabel(runtime: CodexRuntimeSnapshot): string {
   switch (runtime.state) {
     case 'update_required': return 'Update Codex CLI'
     case 'corrupted': return 'Repair Codex CLI'
-    case 'error': return 'Retry Codex CLI download'
+    case 'error':
+      if (runtime.errorCode === 'codex_unsafe_path' || runtime.errorCode === 'codex_platform_blocked') {
+        return 'Reinstall Codex CLI'
+      }
+      return runtime.partialBytes > 0 ? 'Resume Codex CLI download' : 'Retry Codex CLI download'
     default: return runtime.partialBytes > 0 ? 'Resume Codex CLI download' : 'Download Codex CLI'
   }
 }
@@ -137,7 +155,7 @@ export function codexInstallActionLabel(runtime: CodexRuntimeSnapshot): string {
 export function savedCodexRuntimeBadge(
   runtime: CodexRuntimeSnapshot | null | undefined,
 ): { label: string; tone: 'stale' | 'danger' | 'accent' } | null {
-  if (!runtime || runtime.state === 'ready') return null
+  if (!runtime || isCodexRuntimeUsable(runtime)) return null
   if (!runtime.supported) return { label: 'Unsupported platform', tone: 'danger' }
   switch (runtime.state) {
     case 'not_installed': return { label: 'Runtime not installed', tone: 'stale' }
@@ -146,6 +164,7 @@ export function savedCodexRuntimeBadge(
     case 'downloading':
     case 'verifying': return { label: 'Runtime busy', tone: 'accent' }
     case 'error': return { label: 'Runtime unavailable', tone: 'danger' }
+    default: return { label: 'Runtime unavailable', tone: 'danger' }
   }
 }
 
@@ -154,12 +173,92 @@ export function canSubmitConnection(
   codexState: CodexCatalogState,
   codexModel: string,
   codexRuntimeReady = true,
+  codexAuthState: CodexAuthState = 'authenticated',
+  authBusy = false,
 ): boolean {
   if (provider !== 'codex-cli') return true
-  if (!codexRuntimeReady) return false
+  if (!codexRuntimeReady || codexAuthState !== 'authenticated' || authBusy) return false
   return codexState.phase === 'done' &&
     codexState.result.status === 'ready' &&
     codexState.result.models.some(m => m.id === codexModel)
+}
+
+export async function installCodexRuntimeFlow(
+  invoke: Invoke,
+  offerId: string,
+  applySnapshot?: (snapshot: CodexRuntimeSnapshot) => void,
+): Promise<CodexRuntimeSnapshot> {
+  const snapshot = await invoke<CodexRuntimeSnapshot>('codexRuntimeInstall', { offerId, confirmed: true })
+  if (snapshot) applySnapshot?.(snapshot)
+  return snapshot
+}
+
+export async function cancelCodexRuntimeFlow(
+  invoke: Invoke,
+): Promise<{ cancelled: boolean; notice: string }> {
+  const res = await invoke<CodexCancelResult>('codexRuntimeCancel', {})
+  const cancelled = !!res?.cancelled
+  return {
+    cancelled,
+    notice: cancelled
+      ? 'Cancelling Codex CLI download…'
+      : 'Codex CLI installation is finalizing and could not be cancelled.',
+  }
+}
+
+export async function verifyCodexRuntimeFlow(
+  invoke: Invoke,
+): Promise<{ result: CodexVerifyResult; feedback: { tone: 'status' | 'alert'; text: string } }> {
+  const result = await invoke<CodexVerifyResult>('codexRuntimeVerify', {})
+  if (result?.valid) {
+    return {
+      result,
+      feedback: { tone: 'status', text: 'Codex CLI integrity verified (SHA-256 matched).' },
+    }
+  }
+  const reason = result?.errorCode ?? (result?.state === 'not_installed' ? 'codex_not_installed' : 'codex_corrupted')
+  return {
+    result: result ?? { valid: false, state: 'corrupted', errorCode: 'codex_corrupted' },
+    feedback: { tone: 'alert', text: explain(reason) },
+  }
+}
+
+export async function removeCodexRuntimeFlow(
+  invoke: Invoke,
+  options: {
+    signOut?: boolean
+    onSignedOut?: () => void
+    onRemoved?: () => void
+  } = {},
+): Promise<{ removed: boolean; signedOut: boolean; notice: string }> {
+  let signedOut = false
+  if (options.signOut) {
+    await invoke<{ state: 'unauthenticated' }>('codexLogout', {})
+    signedOut = true
+    options.onSignedOut?.()
+  }
+  try {
+    const res = await invoke<CodexRemoveResult>('codexRuntimeRemove', { confirmed: true })
+    const removed = !!res?.removed
+    options.onRemoved?.()
+    if (signedOut) {
+      return {
+        removed,
+        signedOut: true,
+        notice: removed ? 'Signed out and removed Codex CLI.' : 'Signed out of Codex. No local binaries were present.',
+      }
+    }
+    return {
+      removed,
+      signedOut: false,
+      notice: removed ? 'Codex CLI removed.' : 'No local Codex CLI files were present.',
+    }
+  } catch (reason) {
+    if (signedOut) {
+      throw Error(reason instanceof Error ? reason.message : String(reason))
+    }
+    throw reason
+  }
 }
 
 export async function fetchCodexModels(
@@ -308,35 +407,50 @@ async function copyText(text: string): Promise<boolean> {
 export type CodexRuntimeCardProps = {
   runtime: CodexRuntimeSnapshot
   headingLevel?: 'h3' | 'h4'
+  authInUse?: boolean
   initialConfirmInstall?: boolean
   initialConfirmRemove?: boolean
   initialVerifyResult?: 'valid' | 'invalid' | null
+  onSignedOut?: () => void
   onRemoved?: () => void
 }
 
 export function CodexRuntimeCard({
   runtime,
   headingLevel = 'h4',
+  authInUse = false,
   initialConfirmInstall = false,
   initialConfirmRemove = false,
   initialVerifyResult = null,
+  onSignedOut,
   onRemoved,
 }: CodexRuntimeCardProps) {
-  const { busy, work } = useSession()
+  const { busy, work, applyCodexRuntime } = useSession()
   const [confirmOfferId, setConfirmOfferId] = useState<string | null>(
     initialConfirmInstall ? (runtime.offer?.id ?? null) : null,
   )
   const [confirmRemove, setConfirmRemove] = useState(initialConfirmRemove)
-  const [verifyResult, setVerifyResult] = useState<'valid' | 'invalid' | null>(initialVerifyResult)
+  const [verifyFeedback, setVerifyFeedback] = useState<{ tone: 'status' | 'alert'; text: string } | null>(
+    initialVerifyResult === 'valid'
+      ? { tone: 'status', text: 'Codex CLI integrity verified (SHA-256 matched).' }
+      : initialVerifyResult === 'invalid'
+        ? { tone: 'alert', text: explain('codex_corrupted') }
+        : null,
+  )
+
+  const installTriggerRef = useRef<HTMLButtonElement>(null)
+  const removeTriggerRef = useRef<HTMLButtonElement>(null)
+  const installCancelRef = useRef<HTMLButtonElement>(null)
+  const removeCancelRef = useRef<HTMLButtonElement>(null)
+  const restoreFocusRef = useRef<'install' | 'remove' | null>(null)
 
   const runtimeBusy = isCodexRuntimeBusy(runtime)
+  const effectiveInUse = runtime.inUse || authInUse
   useEffect(() => {
     if (runtimeBusy) {
       setConfirmOfferId(null)
       setConfirmRemove(false)
-      setVerifyResult(null)
-    } else if (runtime.state !== 'ready') {
-      setVerifyResult(null)
+      if (runtime.state === 'downloading') setVerifyFeedback(null)
     }
   }, [runtimeBusy, runtime.state])
 
@@ -349,25 +463,43 @@ export function CodexRuntimeCard({
   const status = codexRuntimeStatusMeta(runtime)
   const offer = runtime.offer
   const confirmingInstall = !!confirmOfferId && !!offer && offer.id === confirmOfferId && !runtimeBusy
+  const hasPartialOnly = runtime.state === 'not_installed' && runtime.partialBytes > 0
   const canRemove = runtime.supported && !runtimeBusy && (
     runtime.state === 'ready' ||
     runtime.state === 'update_required' ||
     runtime.state === 'corrupted' ||
-    (runtime.state === 'error' && !!runtime.installedVersion)
+    hasPartialOnly ||
+    (runtime.state === 'error' && (!!runtime.installedVersion || runtime.partialBytes > 0 || runtime.errorCode === 'codex_remove_failed'))
   )
   const confirmingRemove = confirmRemove && canRemove
   const canVerify = runtime.supported && !runtimeBusy && (
     runtime.state === 'ready' ||
     runtime.state === 'corrupted' ||
-    (runtime.state === 'error' && !!runtime.installedVersion)
+    (runtime.state === 'error' && (!!runtime.installedVersion || runtime.errorCode === 'codex_unsafe_path' || runtime.errorCode === 'codex_platform_blocked'))
   )
-  const showInstallOffer = runtime.supported && !!offer && !runtimeBusy && runtime.state !== 'ready'
+  const showInstallOffer = runtime.supported && !!offer && !runtimeBusy && runtime.state !== 'ready' && runtime.errorCode !== 'codex_remove_failed'
   const phase = runtime.operation?.phase
   const opBytes = runtime.operation?.bytes ?? 0
   const opTotal = runtime.operation?.total ?? 0
   const determinateDownload = runtime.state === 'downloading' && phase === 'download' && opTotal > 0
   const percent = determinateDownload ? Math.min(100, Math.round((opBytes / opTotal) * 100)) : null
+  const canCancelOp = runtime.operation?.canCancel ?? (runtime.state === 'downloading' && phase !== 'publish')
+  const showCancelButton = runtimeBusy && (phase === 'download' || phase === 'extract' || phase === 'verify_archive' || phase === 'publish')
   const Heading = headingLevel
+
+  useEffect(() => {
+    if (confirmingInstall) {
+      installCancelRef.current?.focus()
+    } else if (confirmingRemove) {
+      removeCancelRef.current?.focus()
+    } else if (restoreFocusRef.current === 'install') {
+      restoreFocusRef.current = null
+      installTriggerRef.current?.focus()
+    } else if (restoreFocusRef.current === 'remove') {
+      restoreFocusRef.current = null
+      removeTriggerRef.current?.focus()
+    }
+  }, [confirmingInstall, confirmingRemove])
 
   return (
     <div className="space-y-2 rounded-xl border border-line bg-surface p-3">
@@ -377,6 +509,9 @@ export function CodexRuntimeCard({
         {runtime.requiredVersion && <Pill>v{runtime.requiredVersion}</Pill>}
         {runtime.state === 'update_required' && runtime.installedVersion && (
           <Pill tone="stale">Installed v{runtime.installedVersion}</Pill>
+        )}
+        {runtime.devFallbackAvailable && runtime.state !== 'ready' && (
+          <Pill tone="accent">Dev fallback active</Pill>
         )}
       </div>
 
@@ -411,25 +546,23 @@ export function CodexRuntimeCard({
       )}
 
       {runtime.supported && runtime.state === 'ready' && (
-        <p className="text-ink-muted">
+        <p role="status" className="text-ink-muted">
           Codex CLI v{runtime.installedVersion ?? runtime.requiredVersion} is installed and verified locally.
         </p>
       )}
 
-      {runtime.inUse && (
+      {effectiveInUse && (
         <p className="text-ink-muted">
           Codex CLI is currently in use by an active task or sign-in flow and cannot be modified until it finishes.
         </p>
       )}
 
-      {verifyResult === 'valid' && (
-        <p role="status" className="font-semibold text-ink">
-          Codex CLI integrity verified (SHA-256 matched).
-        </p>
-      )}
-      {verifyResult === 'invalid' && (
-        <p role="alert" className="text-danger">
-          Codex CLI integrity verification failed. Repair or reinstall Codex CLI.
+      {verifyFeedback && (
+        <p
+          role={verifyFeedback.tone}
+          className={verifyFeedback.tone === 'alert' ? 'text-danger' : 'font-semibold text-ink'}
+        >
+          {verifyFeedback.text}
         </p>
       )}
 
@@ -457,15 +590,15 @@ export function CodexRuntimeCard({
                 aria-label={codexOperationLabel(phase)}
               />
             )}
-            {runtime.state === 'downloading' && (
+            {showCancelButton && (
               <Button
                 type="button"
                 size="sm"
                 variant="outline-danger"
-                disabled={!!busy || phase === 'publish'}
+                disabled={!!busy || !canCancelOp}
                 onClick={() => void work('Cancelling Codex download…', async () => {
-                  await call('codexRuntimeCancel', {})
-                  return 'Codex CLI download cancelled.'
+                  const res = await cancelCodexRuntimeFlow(call)
+                  return res.notice
                 })}
               >
                 Cancel download
@@ -479,13 +612,14 @@ export function CodexRuntimeCard({
         <div className="flex flex-wrap items-center gap-2">
           {showInstallOffer && (
             <Button
+              ref={installTriggerRef}
               type="button"
               size="sm"
               variant="primary"
-              disabled={!!busy || runtime.inUse}
+              disabled={!!busy || effectiveInUse}
               onClick={() => {
                 setConfirmRemove(false)
-                setVerifyResult(null)
+                setVerifyFeedback(null)
                 setConfirmOfferId(offer.id)
               }}
             >
@@ -496,12 +630,14 @@ export function CodexRuntimeCard({
             <Button
               type="button"
               size="sm"
-              disabled={!!busy || runtime.inUse}
+              disabled={!!busy || effectiveInUse}
               onClick={() => void work('Verifying Codex CLI…', async () => {
-                const next = await call<CodexRuntimeSnapshot>('codexRuntimeVerify', {})
-                const ok = next?.state === 'ready'
-                setVerifyResult(ok ? 'valid' : 'invalid')
-                return ok ? 'Codex CLI verified.' : 'Codex CLI integrity verification failed.'
+                const { result, feedback } = await verifyCodexRuntimeFlow(call)
+                setVerifyFeedback(feedback)
+                if (!result.valid) {
+                  throw Error(result.errorCode ?? 'codex_corrupted')
+                }
+                return 'Codex CLI verified.'
               })}
             >
               Verify Codex CLI
@@ -509,23 +645,24 @@ export function CodexRuntimeCard({
           )}
           {canRemove && (
             <Button
+              ref={removeTriggerRef}
               type="button"
               size="sm"
               variant="outline-danger"
-              disabled={!!busy || runtime.inUse}
+              disabled={!!busy || effectiveInUse}
               onClick={() => {
                 setConfirmOfferId(null)
                 setConfirmRemove(true)
               }}
             >
-              Remove Codex CLI
+              {hasPartialOnly ? 'Discard partial download' : 'Remove Codex CLI'}
             </Button>
           )}
         </div>
       )}
 
       {confirmingInstall && offer && (
-        <div className="space-y-2 border-t border-line pt-2">
+        <div role="group" aria-label="Confirm optional Codex CLI download" className="space-y-2 border-t border-line pt-2">
           <p className="font-semibold text-ink">Confirm optional Codex CLI download</p>
           <dl className="grid gap-x-4 gap-y-1 sm:grid-cols-2 text-compact">
             <div>
@@ -554,7 +691,7 @@ export function CodexRuntimeCard({
             </div>
           </dl>
           <p>
-            Files are downloaded from official GitHub Releases and verified locally with SHA-256 before use. Installing Codex CLI does not sign you in or send any documents.
+            Files are downloaded from official GitHub Releases and verified locally with SHA-256 before use. Installing Codex CLI does not open a sign-in flow or send any documents (any previously saved system keychain session remains separate unless you sign out).
           </p>
           {runtime.partialBytes > 0 && (
             <p>
@@ -562,18 +699,27 @@ export function CodexRuntimeCard({
             </p>
           )}
           <div className="flex flex-wrap justify-end gap-2">
-            <Button type="button" size="sm" disabled={!!busy} onClick={() => setConfirmOfferId(null)}>
+            <Button
+              ref={installCancelRef}
+              type="button"
+              size="sm"
+              disabled={!!busy}
+              onClick={() => {
+                restoreFocusRef.current = 'install'
+                setConfirmOfferId(null)
+              }}
+            >
               Cancel
             </Button>
             <Button
               type="button"
               size="sm"
               variant="positive"
-              disabled={!!busy || runtime.inUse}
+              disabled={!!busy || effectiveInUse}
               onClick={() => void work('Starting Codex CLI download…', async () => {
                 const offerId = offer.id
                 setConfirmOfferId(null)
-                await call('codexRuntimeInstall', { offerId, confirmed: true })
+                await installCodexRuntimeFlow(call, offerId, applyCodexRuntime)
               })}
             >
               Confirm download
@@ -583,12 +729,23 @@ export function CodexRuntimeCard({
       )}
 
       {confirmingRemove && (
-        <div className="space-y-2 border-t border-line pt-2">
+        <div role="group" aria-label="Confirm Codex CLI removal" className="space-y-2 border-t border-line pt-2">
           <p className="text-ink">
-            Remove the local Codex CLI binaries from this device? Saved Codex connections and your system keychain sign-in remain separate unless you also sign out.
+            {hasPartialOnly
+              ? 'Discard the partial Codex CLI download from this device?'
+              : 'Remove the local Codex CLI binaries from this device? Saved Codex connections and your system keychain sign-in remain separate unless you also sign out.'}
           </p>
           <div className="flex flex-wrap justify-end gap-2">
-            <Button type="button" size="sm" disabled={!!busy} onClick={() => setConfirmRemove(false)}>
+            <Button
+              ref={removeCancelRef}
+              type="button"
+              size="sm"
+              disabled={!!busy}
+              onClick={() => {
+                restoreFocusRef.current = 'remove'
+                setConfirmRemove(false)
+              }}
+            >
               Cancel
             </Button>
             {runtime.state === 'ready' && (
@@ -596,14 +753,12 @@ export function CodexRuntimeCard({
                 type="button"
                 size="sm"
                 variant="outline-danger"
-                disabled={!!busy || runtime.inUse}
+                disabled={!!busy || effectiveInUse}
                 onClick={() => void work('Signing out and removing Codex CLI…', async () => {
-                  await call('codexLogout', {})
-                  await call('codexRuntimeRemove', { confirmed: true })
+                  const res = await removeCodexRuntimeFlow(call, { signOut: true, onSignedOut, onRemoved })
                   setConfirmRemove(false)
-                  setVerifyResult(null)
-                  onRemoved?.()
-                  return 'Signed out and removed Codex CLI.'
+                  setVerifyFeedback(null)
+                  return res.notice
                 })}
               >
                 Sign out and remove
@@ -613,16 +768,15 @@ export function CodexRuntimeCard({
               type="button"
               size="sm"
               variant="danger"
-              disabled={!!busy || runtime.inUse}
-              onClick={() => void work('Removing Codex CLI…', async () => {
-                await call('codexRuntimeRemove', { confirmed: true })
+              disabled={!!busy || effectiveInUse}
+              onClick={() => void work(hasPartialOnly ? 'Discarding partial download…' : 'Removing Codex CLI…', async () => {
+                const res = await removeCodexRuntimeFlow(call, { signOut: false, onRemoved })
                 setConfirmRemove(false)
-                setVerifyResult(null)
-                onRemoved?.()
-                return 'Codex CLI removed.'
+                setVerifyFeedback(null)
+                return res.notice
               })}
             >
-              Remove binaries
+              {hasPartialOnly ? 'Discard download' : 'Remove binaries'}
             </Button>
           </div>
         </div>
@@ -774,6 +928,7 @@ export function CodexAuthSection({
 
 export type NewConnectionProps = {
   initialProvider?: Spec['provider']
+  controlledProvider?: Spec['provider']
   initialCatalog?: CodexCatalogState
   initialModel?: string
   initialAuth?: CodexAuthStatus
@@ -785,6 +940,7 @@ export type NewConnectionProps = {
 
 export function NewConnection({
   initialProvider = 'codex-cli',
+  controlledProvider,
   initialCatalog = { phase: 'loading' },
   initialModel = '',
   initialAuth,
@@ -794,9 +950,11 @@ export function NewConnection({
   onProviderChange,
 }: NewConnectionProps = {}) {
   const { data, busy, work } = useSession()
+  const formId = useId()
   const codexRuntime = data.codexRuntime
-  const codexRuntimeReady = codexRuntime == null || codexRuntime.state === 'ready'
-  const [provider, setProvider] = useState<Spec['provider']>(initialProvider)
+  const codexRuntimeReady = isCodexRuntimeUsable(codexRuntime)
+  const [uncontrolledProvider, setUncontrolledProvider] = useState<Spec['provider']>(initialProvider)
+  const provider = controlledProvider ?? uncontrolledProvider
   const [ring, setRing] = useState('checking'), [attempt, retry] = useState(0)
   const [codexState, setCodexState] = useState<CodexCatalogState>(initialCatalog)
   const [codexModel, setCodexModel] = useState(initialModel)
@@ -814,6 +972,7 @@ export function NewConnection({
   const pendingLoginRef = useRef(codexAuth.state === 'pending')
   pendingLoginRef.current = provider === 'codex-cli' && (codexAuth.state === 'pending' || loginInFlightRef.current)
   const authGenerationRef = useRef(0)
+  const catalogGenerationRef = useRef(0)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
   const password = useRef<HTMLInputElement>(null), remember = useRef<HTMLInputElement>(null)
@@ -822,11 +981,25 @@ export function NewConnection({
     if (remember.current) remember.current.checked = false
   }
 
+  function invalidateCodexSession(nextAuth: CodexAuthStatus, catalogStatus: 'unauthenticated' | 'not_installed') {
+    authGenerationRef.current += 1
+    catalogGenerationRef.current += 1
+    loginInFlightRef.current = false
+    pendingLoginRef.current = false
+    setAuthBusy(false)
+    setBrowserLaunchFailed(false)
+    setCopiedState('idle')
+    setCodexAuth(nextAuth)
+    setCodexState({ phase: 'done', result: { status: catalogStatus, models: [] } })
+    setCodexModel('')
+  }
+
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
       authGenerationRef.current += 1
+      catalogGenerationRef.current += 1
       clearTimeout(copyTimerRef.current)
       if (pendingLoginRef.current) {
         loginInFlightRef.current = false
@@ -847,6 +1020,7 @@ export function NewConnection({
     if (provider !== 'codex-cli') return
     if (!codexRuntimeReady) {
       const generation = ++authGenerationRef.current
+      catalogGenerationRef.current += 1
       const hadPending = pendingLoginRef.current
       loginInFlightRef.current = false
       pendingLoginRef.current = false
@@ -875,14 +1049,22 @@ export function NewConnection({
   useEffect(() => {
     if (provider !== 'codex-cli') return
     if (!codexRuntimeReady) {
+      catalogGenerationRef.current += 1
       setCodexState({ phase: 'done', result: { status: 'not_installed', models: [] } })
       setCodexModel('')
       return
     }
     let current = true
+    const catalogGen = ++catalogGenerationRef.current
+    const authGen = authGenerationRef.current
     setCodexState({ phase: 'loading' })
     void fetchCodexModels(call, codexModelRef.current).then(({ state, model }) => {
-      if (!current) return
+      if (
+        !current ||
+        !mountedRef.current ||
+        catalogGenerationRef.current !== catalogGen ||
+        authGenerationRef.current !== authGen
+      ) return
       setCodexState(state)
       setCodexModel(model)
     })
@@ -913,16 +1095,19 @@ export function NewConnection({
       active = false
       clearTimeout(timer)
     }
-  }, [provider, codexAuth.state, codexAuth.loginId])
+  }, [provider, codexRuntimeReady, codexAuth.state, codexAuth.loginId])
 
   async function beginCodexLogin() {
     const generation = ++authGenerationRef.current
+    catalogGenerationRef.current += 1
     const isStale = () => !mountedRef.current || authGenerationRef.current !== generation
     loginInFlightRef.current = true
     pendingLoginRef.current = true
     setAuthBusy(true)
     setBrowserLaunchFailed(false)
     setCopiedState('idle')
+    setCodexState({ phase: 'done', result: { status: 'unauthenticated', models: [] } })
+    setCodexModel('')
     try {
       const { status, browserOpened } = await startCodexLoginFlow(call, isStale)
       if (isStale()) return
@@ -965,6 +1150,7 @@ export function NewConnection({
 
   async function cancelCodexLogin() {
     const generation = ++authGenerationRef.current
+    catalogGenerationRef.current += 1
     loginInFlightRef.current = false
     pendingLoginRef.current = false
     setAuthBusy(false)
@@ -978,12 +1164,15 @@ export function NewConnection({
 
   async function logoutCodex() {
     const generation = ++authGenerationRef.current
+    catalogGenerationRef.current += 1
     loginInFlightRef.current = false
     setAuthBusy(true)
     setBrowserLaunchFailed(false)
     setCopiedState('idle')
+    setCodexState({ phase: 'done', result: { status: 'unauthenticated', models: [] } })
+    setCodexModel('')
     try {
-      const { auth, catalog, model } = await logoutCodexFlow(call, codexModelRef.current)
+      const { auth, catalog, model } = await logoutCodexFlow(call, '')
       if (!mountedRef.current || authGenerationRef.current !== generation) return
       setCodexAuth(auth)
       setCodexState(catalog)
@@ -995,14 +1184,18 @@ export function NewConnection({
 
   async function switchCodexAccount() {
     const generation = ++authGenerationRef.current
+    catalogGenerationRef.current += 1
     const isStale = () => !mountedRef.current || authGenerationRef.current !== generation
     loginInFlightRef.current = true
     pendingLoginRef.current = true
     setAuthBusy(true)
     setBrowserLaunchFailed(false)
     setCopiedState('idle')
+    setCodexAuth({ state: 'unauthenticated' })
+    setCodexState({ phase: 'done', result: { status: 'unauthenticated', models: [] } })
+    setCodexModel('')
     try {
-      const { auth, catalog, model } = await logoutCodexFlow(call, codexModelRef.current)
+      const { auth, catalog, model } = await logoutCodexFlow(call, '')
       if (isStale()) return
       setCodexState(catalog)
       setCodexModel(model)
@@ -1027,106 +1220,140 @@ export function NewConnection({
   const codexLoading = codexRuntimeReady && codexState.phase === 'loading'
   const codexModels = codexRuntimeReady && codexState.phase === 'done' && codexState.result.status === 'ready' ? codexState.result.models : []
   const codexMessage = provider === 'codex-cli' && codexRuntimeReady ? codexCatalogMessage(codexState) : null
-  const submitEnabled = canSubmitConnection(provider, codexState, codexModel, codexRuntimeReady)
+  const submitEnabled = canSubmitConnection(provider, codexState, codexModel, codexRuntimeReady, codexAuth.state, authBusy)
   const codexSelectPlaceholder = !codexRuntimeReady
-    ? (isCodexRuntimeBusy(codexRuntime)
-      ? 'Preparing Codex CLI…'
-      : codexRuntime?.state === 'update_required'
-        ? 'Update Codex CLI first'
-        : codexRuntime?.state === 'corrupted'
-          ? 'Repair Codex CLI first'
-          : 'Install Codex CLI first')
+    ? (!codexRuntime?.supported
+      ? 'Codex CLI unavailable on this platform'
+      : isCodexRuntimeBusy(codexRuntime)
+        ? 'Preparing Codex CLI…'
+        : codexRuntime?.state === 'update_required'
+          ? 'Update Codex CLI first'
+          : codexRuntime?.state === 'corrupted'
+            ? 'Repair Codex CLI first'
+            : 'Install Codex CLI first')
     : (codexLoading ? 'Loading Codex models…' : 'No models available')
 
-  return <form className="space-y-2.5" autoComplete="off" onInvalid={clear} onSubmit={event => {
-    event.preventDefault()
-    if (!canSubmitConnection(provider, codexState, codexModel, codexRuntimeReady)) return
-    const form = event.currentTarget
-    const apiKey = password.current?.value || undefined
-    const persist = ring === 'available' && !!remember.current?.checked
-    clear()
-    const fields = new FormData(form)
-    const model = provider === 'codex-cli' ? codexModel : String(fields.get('model') ?? '').trim()
-    const baseUrl = fields.get('url') ? String(fields.get('url')) : undefined
-    void work('Saving connection…', async () => {
-      const saved = await saveAndAssignConnection(call, { provider, model, baseUrl, apiKey, remember: persist })
-      // form.reset() also reverts the controlled provider to the first option.
-      for (const input of form.querySelectorAll<HTMLInputElement>('input[name=model], input[name=url]')) input.value = ''
-      onSaved?.(saved)
-      return 'Connection saved for new extractions.'
-    })
-  }}>
+  return <div className="space-y-2.5">
     <h3 className="text-content font-bold text-ink">{title}</h3>
-    <div className="grid gap-2.5 sm:grid-cols-2">
-      <ConnectionField label="Provider">
-        <select className={FIELD_CLASS} name="provider" value={provider} onChange={event => {
-          const next = event.target.value as Spec['provider']
-          if (next !== provider) {
-            const generation = ++authGenerationRef.current
-            if (provider === 'codex-cli') {
-              const hadPending = pendingLoginRef.current
-              loginInFlightRef.current = false
-              pendingLoginRef.current = false
-              setAuthBusy(false)
-              setBrowserLaunchFailed(false)
-              setCopiedState('idle')
-              setCodexAuth({ state: 'unauthenticated' })
-              if (hadPending) {
-                void cancelCodexLoginFlow(call).then(status => {
-                  if (mountedRef.current && authGenerationRef.current === generation) setCodexAuth(status)
-                })
+    <form id={formId} className="space-y-2.5" autoComplete="off" onInvalid={clear} onSubmit={event => {
+      event.preventDefault()
+      if (!canSubmitConnection(provider, codexState, codexModel, codexRuntimeReady, codexAuth.state, authBusy)) return
+      const form = event.currentTarget
+      const apiKey = password.current?.value || undefined
+      const persist = ring === 'available' && !!remember.current?.checked
+      clear()
+      const fields = new FormData(form)
+      const model = provider === 'codex-cli' ? codexModel : String(fields.get('model') ?? '').trim()
+      const baseUrl = fields.get('url') ? String(fields.get('url')) : undefined
+      void work('Saving connection…', async () => {
+        const saved = await saveAndAssignConnection(call, { provider, model, baseUrl, apiKey, remember: persist })
+        // form.reset() also reverts the controlled provider to the first option.
+        for (const input of form.querySelectorAll<HTMLInputElement>('input[name=model], input[name=url]')) input.value = ''
+        onSaved?.(saved)
+        return 'Connection saved for new extractions.'
+      })
+    }}>
+      <div className="grid gap-2.5 sm:grid-cols-2">
+        <ConnectionField label="Provider">
+          <select className={FIELD_CLASS} name="provider" value={provider} onChange={event => {
+            const next = event.target.value as Spec['provider']
+            if (next !== provider) {
+              const generation = ++authGenerationRef.current
+              catalogGenerationRef.current += 1
+              if (provider === 'codex-cli') {
+                const hadPending = pendingLoginRef.current
+                loginInFlightRef.current = false
+                pendingLoginRef.current = false
+                setAuthBusy(false)
+                setBrowserLaunchFailed(false)
+                setCopiedState('idle')
+                setCodexAuth({ state: 'unauthenticated' })
+                if (hadPending) {
+                  void cancelCodexLoginFlow(call).then(status => {
+                    if (mountedRef.current && authGenerationRef.current === generation) setCodexAuth(status)
+                  })
+                }
               }
             }
-          }
-          clear()
-          setRing('checking')
-          setProvider(next)
-          onProviderChange?.(next)
-        }}>
-          {Object.entries(providers).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-        </select>
-      </ConnectionField>
-      {provider === 'codex-cli' ? (
-        <div className="flex items-end gap-2">
-          <div className="min-w-0 flex-1">
-            <ConnectionField label="Model">
-              <select
-                className={FIELD_CLASS}
-                name="model"
-                aria-label="Model"
-                value={codexModel}
-                onChange={event => setCodexModel(event.target.value)}
-                required
-                disabled={!codexRuntimeReady || codexLoading || codexModels.length === 0}
-              >
-                {codexModels.length === 0 ? (
-                  <option value="">{codexSelectPlaceholder}</option>
-                ) : codexModels.map(m => (
-                  <option key={m.id} value={m.id}>{m.label === m.id ? m.id : `${m.label} (${m.id})`}</option>
-                ))}
-              </select>
-            </ConnectionField>
-          </div>
-          <Button
-            type="button"
-            size="sm"
-            disabled={!codexRuntimeReady || codexLoading}
-            onClick={() => {
-              setCodexState({ phase: 'loading' })
-              setCodexAttempt(n => n + 1)
-            }}
-          >
-            Refresh models
-          </Button>
-        </div>
-      ) : (
-        <ConnectionField label="Model">
-          <input key={provider} className={FIELD_CLASS} name="model" placeholder="Model ID" required spellCheck={false} maxLength={256} onChange={clear} />
+            clear()
+            setRing('checking')
+            if (controlledProvider === undefined) setUncontrolledProvider(next)
+            onProviderChange?.(next)
+          }}>
+            {Object.entries(providers).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select>
         </ConnectionField>
+        {provider === 'codex-cli' ? (
+          <div className="flex items-end gap-2">
+            <div className="min-w-0 flex-1">
+              <ConnectionField label="Model">
+                <select
+                  className={FIELD_CLASS}
+                  name="model"
+                  aria-label="Model"
+                  value={codexModel}
+                  onChange={event => setCodexModel(event.target.value)}
+                  required
+                  disabled={!codexRuntimeReady || codexLoading || codexModels.length === 0}
+                >
+                  {codexModels.length === 0 ? (
+                    <option value="">{codexSelectPlaceholder}</option>
+                  ) : codexModels.map(m => (
+                    <option key={m.id} value={m.id}>{m.label === m.id ? m.id : `${m.label} (${m.id})`}</option>
+                  ))}
+                </select>
+              </ConnectionField>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              disabled={!codexRuntimeReady || codexLoading}
+              onClick={() => {
+                setCodexState({ phase: 'loading' })
+                setCodexAttempt(n => n + 1)
+              }}
+            >
+              Refresh models
+            </Button>
+          </div>
+        ) : (
+          <ConnectionField label="Model">
+            <input key={provider} className={FIELD_CLASS} name="model" placeholder="Model ID" required spellCheck={false} maxLength={256} onChange={clear} />
+          </ConnectionField>
+        )}
+      </div>
+      {provider !== 'codex-cli' && (
+        <div key={provider} className="space-y-2.5">
+          {provider === 'openai-compatible' ?
+            <ConnectionField label="Base URL">
+              <input name="url" type="url" className={FIELD_CLASS} placeholder="https://…/v1" spellCheck={false} maxLength={2048} required onChange={clear} />
+            </ConnectionField> :
+            <p>OpenAI · <code>https://api.openai.com/v1/chat/completions</code></p>}
+          <ConnectionField label={provider === 'openai' ? 'API key' : 'API key (optional)'}>
+            <input {...keyProps} ref={password} name="key" required={provider === 'openai'} data-1p-ignore />
+          </ConnectionField>
+          <label className="flex items-center gap-2 font-semibold text-ink">
+            <input ref={remember} name="remember" type="checkbox" className="accent-accent" disabled={ring !== 'available'} />
+            Remember in system keychain
+          </label>
+          <p>By default, the key stays in memory for this session only.</p>
+          {ring === 'checking' && <p role="status">Checking the system keychain…</p>}
+          {(ring === 'locked' || ring === 'missing') && <div role="status" className="flex flex-wrap items-center gap-2 text-stale-ink">
+            {ring === 'locked' ? 'Unlock your system keychain and try again.' : 'The system keychain is unavailable.'}
+            <Button type="button" onClick={() => { setRing('checking'); retry(n => n + 1) }}>Retry</Button>
+          </div>}
+        </div>
       )}
-    </div>
-    {provider === 'codex-cli' ? <>
-      {codexRuntime && <CodexRuntimeCard runtime={codexRuntime} />}
+    </form>
+    {provider === 'codex-cli' && <>
+      {codexRuntime && (
+        <CodexRuntimeCard
+          runtime={codexRuntime}
+          authInUse={authBusy || codexAuth.state === 'pending'}
+          onSignedOut={() => invalidateCodexSession({ state: 'unauthenticated' }, 'unauthenticated')}
+          onRemoved={() => invalidateCodexSession({ state: 'not_installed' }, 'not_installed')}
+        />
+      )}
       {codexRuntimeReady && codexMessage && <p role={codexMessage.tone} className={codexMessage.tone === 'alert' ? 'text-danger' : 'text-ink-muted'}>{codexMessage.text}</p>}
       {codexRuntimeReady && (
         <CodexAuthSection
@@ -1143,32 +1370,12 @@ export function NewConnection({
           onSwitchAccount={() => void switchCodexAccount()}
         />
       )}
-    </> :
-      <div key={provider} className="space-y-2.5">
-        {provider === 'openai-compatible' ?
-          <ConnectionField label="Base URL">
-            <input name="url" type="url" className={FIELD_CLASS} placeholder="https://…/v1" spellCheck={false} maxLength={2048} required onChange={clear} />
-          </ConnectionField> :
-          <p>OpenAI · <code>https://api.openai.com/v1/chat/completions</code></p>}
-        <ConnectionField label={provider === 'openai' ? 'API key' : 'API key (optional)'}>
-          <input {...keyProps} ref={password} name="key" required={provider === 'openai'} data-1p-ignore />
-        </ConnectionField>
-        <label className="flex items-center gap-2 font-semibold text-ink">
-          <input ref={remember} name="remember" type="checkbox" className="accent-accent" disabled={ring !== 'available'} />
-          Remember in system keychain
-        </label>
-        <p>By default, the key stays in memory for this session only.</p>
-        {ring === 'checking' && <p role="status">Checking the system keychain…</p>}
-        {(ring === 'locked' || ring === 'missing') && <div role="status" className="flex flex-wrap items-center gap-2 text-stale-ink">
-          {ring === 'locked' ? 'Unlock your system keychain and try again.' : 'The system keychain is unavailable.'}
-          <Button type="button" onClick={() => { setRing('checking'); retry(n => n + 1) }}>Retry</Button>
-        </div>}
-      </div>}
+    </>}
     <div className="flex flex-wrap items-center gap-2">
-      <Button type="submit" variant="positive" disabled={!submitEnabled || !!busy}>{submitLabel}</Button>
+      <Button type="submit" form={formId} variant="positive" disabled={!submitEnabled || !!busy}>{submitLabel}</Button>
       <p>Saving sets this model for new extractions.</p>
     </div>
-  </form>
+  </div>
 }
 
 export function RoleAssignmentsSection() {
@@ -1223,7 +1430,11 @@ export function SavedConnectionsSection() {
           <p className="font-mono">{baseUrl}{provider === 'codex-cli' ? ' · ChatGPT account' : '/chat/completions'}</p>
           {codexBadge && (
             <p className="text-ink-muted">
-              Install, update, or repair Codex CLI in Configure models to test or run extractions with this connection.
+              {!codexRuntime?.supported
+                ? explain('codex_unsupported_target')
+                : isCodexRuntimeBusy(codexRuntime)
+                  ? 'Wait for the Codex CLI operation to finish before testing or running extractions with this connection.'
+                  : 'Install, update, or repair Codex CLI to test or run extractions with this connection.'}
             </p>
           )}
           {missing && removing !== identity && <form className="flex flex-wrap items-end gap-2" autoComplete="off" onSubmit={event => {
@@ -1265,7 +1476,7 @@ export function SavedConnectionsSection() {
 export default function Connections({ initialProvider = 'codex-cli' }: { initialProvider?: Spec['provider'] } = {}) {
   const [provider, setProvider] = useState<Spec['provider']>(initialProvider)
   return <div className="space-y-4 text-compact text-ink-muted [overflow-wrap:anywhere]">
-    <NewConnection initialProvider={provider} onProviderChange={setProvider} />
+    <NewConnection controlledProvider={provider} onProviderChange={setProvider} />
     <RoleAssignmentsSection />
     <SavedConnectionsSection />
     {provider !== 'codex-cli' && <CodexRuntimeSection />}
