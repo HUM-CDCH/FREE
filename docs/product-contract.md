@@ -13,47 +13,63 @@ evidence-grounded extraction results and review them.
 
 The installed desktop application serves one researcher in a local OS profile.
 Release desktop builds bundle pinned Node.js 24 (with required MSVC 14 CRT
-libraries on Windows), Python 3.13 with locked PyTorch/Docling/`transformers`
+libraries on Windows) and Python 3.13 with locked PyTorch/Docling/`transformers`
 dependencies (CPU wheels on Windows/Linux x64 and built-in Metal/MPS GPU
 acceleration on macOS arm64; Surya 2 and Granite Docling v2 2B run locally via
-`transformers` using pinned weights downloaded only on explicit confirmation),
-and the pinned Codex runtime (`codex-app-server`) inside `runtime/`,
-requiring no manual CLI or toolchain prerequisites. The Windows installer keeps
-Tauri 2's online WebView2 bootstrapper when WebView2 is absent. Tauri locks its
-private archive and starts one TypeScript writer over inherited pipes. There is
-no HTTP listener for project data. The local writer uses SQLite with WAL and
-full synchronization. A committed turn binds the attempt, input selection,
-result version, values, evidence and coverage. Following an unclean exit the
-researcher must request resumption. A request with an unknown outcome requires
-confirmation before retry. A stopped extraction cannot be resumed.
+`transformers` using pinned weights downloaded only on explicit confirmation).
+The Windows installer keeps Tauri 2's online WebView2 bootstrapper when WebView2
+is absent. Tauri locks its private archive and starts one TypeScript writer over
+inherited pipes. There is no HTTP listener for project data. The local writer
+uses SQLite with WAL and full synchronization. A committed turn binds the
+attempt, input selection, result version, values, evidence and coverage.
+Following an unclean exit the researcher must request resumption. A request
+with an unknown outcome requires confirmation before retry. A stopped extraction
+cannot be resumed.
 
 The desktop uses the same Article and Unified Catalog readers, schema and
 durable value contracts as the web service. Source files are copied locally.
-Layout and optional OCR run locally; local PDF model weights and optional CUDA
-downloads require explicit user confirmation and SHA-256 verification. Local
-GPU and memory detection runs strictly on-device inside an isolated native host
-helper (`free-hardware-1`, zero external CLIs, zero network or telemetry),
-stays in host memory only, never enters SQLite, `preference`, `source_revision.info`,
+Layout and optional OCR run locally; local PDF model weights, optional CUDA,
+and the optional Codex runtime (`codex-app-server`) require explicit user
+confirmation and SHA-256 verification before installation or use. Local GPU and
+memory detection runs strictly on-device inside an isolated native host helper
+(`free-hardware-1`, zero external CLIs, zero network or telemetry), stays in
+host memory only, never enters SQLite, `preference`, `source_revision.info`,
 backups, archives, exports, logs, or AI provider requests, and never starts a
 download without explicit user confirmation (user-initiated local diagnostic
 reports may append one coarse summary line such as `GPU nvidia, 12 GiB` or
 `GPU none` only from an already-ready cache entry, without serials, UUIDs,
-LUIDs, PCI bus addresses, or paths). Release
-builds fail closed if the bundled Codex package, manifest, or staged file
-checksums are missing or invalid, and never fall back to a global `codex`
-binary on `PATH`. Explicit consent precedes every remote send, and only the
-selected provider may receive the approved inputs.
+LUIDs, PCI bus addresses, or paths).
+
+Codex (`codex-cli`) is optional: its absence, version mismatch, or integrity
+failure disables only the Codex provider and never prevents launching FREE,
+reading the archive, running local PDF/OCR, or using other configured providers.
+Each desktop release compiles its pinned Codex release catalog (version, tag,
+variant, target, archive size and SHA-256, expanded size, manifest fields, and
+the exact allowed file inventory with per-file sizes, SHA-256 digests, and
+execute flags). Codex downloads use only official HTTPS GitHub Releases
+(`github.com` redirecting solely to `release-assets.githubusercontent.com` or
+`objects.githubusercontent.com`), verify the downloaded archive SHA-256 from
+disk, extract strictly catalog-listed files via streaming TAR verification into
+a private local directory (`<app_local_data_dir>/codex/<version>-<sha12>/`)
+outside `archive/`, and publish atomically. Release builds verify installed
+Codex integrity against the compiled catalog (rejecting missing, altered, or
+extra files and symlinked paths), fail closed on any mismatch, and never fall
+back to a global `codex` binary on `PATH`. Installing Codex, signing in, saving
+a connection, and sending content to a remote provider are separate consents;
+explicit consent precedes every remote send, and only the selected provider may
+receive the approved inputs.
 
 For Codex (`codex-cli`), researchers sign in from the app via a restricted OS
 browser launch (`openCodexLoginUrl`), strictly limited to official
-`https://auth.openai.com` OAuth and device endpoints (`/oauth/authorize` and
-`/codex/device`) while keeping the Tauri webview confined to the app origin
-(`http://tauri.localhost` on Windows, `tauri://localhost` on macOS/Linux) with
-new windows and downloads denied. FREE runs Codex with a private `CODEX_HOME`
-(`codex-home`, a canonical non-symlink sibling directory of `archive/` in
-release builds), separate from `~/.codex` and excluded from backups, archives,
-exports, SQLite, and logs. Persistent Codex session credentials use the OS
-system keychain via Codex's native keychain store
+`https://auth.openai.com` OAuth and device endpoints (`/oauth/authorize`,
+`/oauth/authorize/`, and `/codex/device`) while keeping the Tauri webview
+confined to the app origin (`http://tauri.localhost` on Windows,
+`tauri://localhost` on macOS/Linux) with new windows and downloads denied. FREE
+runs Codex with a private `CODEX_HOME` (`codex-home`, a canonical non-symlink
+sibling directory of `archive/` in release builds), separate from `~/.codex`,
+and keeps both `codex-home` and the managed `codex` runtime directory excluded
+from backups, archives, exports, SQLite, and logs. Persistent Codex session
+credentials use the OS system keychain via Codex's native keychain store
 (`cli_auth_credentials_store="keyring"`, keyed per canonical `CODEX_HOME` under
 `"Codex Auth"`), cleared on in-app sign-out, with zero plaintext `auth.json`
 fallback; if the OS keychain is locked or unavailable, sign-in surfaces

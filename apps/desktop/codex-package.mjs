@@ -597,7 +597,146 @@ export function stageCodexPackage(
   }
 }
 
+const CODEX_ALLOWED_HOSTS = new Set([
+  'github.com',
+  'release-assets.githubusercontent.com',
+  'objects.githubusercontent.com',
+])
+
+async function fetchGitHubReleaseStream(initialUrl, fetchImpl = fetch) {
+  let current = new URL(initialUrl)
+  for (let hop = 0; hop <= 5; hop++) {
+    if (
+      current.protocol !== 'https:' ||
+      current.username ||
+      current.password ||
+      current.port ||
+      current.hash ||
+      (hop === 0 ? current.hostname !== 'github.com' : !CODEX_ALLOWED_HOSTS.has(current.hostname))
+    ) {
+      throw Error(`Disallowed Codex download URL: ${current.origin}`)
+    }
+    const response = await fetchImpl(current.href, {
+      redirect: 'manual',
+      credentials: 'omit',
+      headers: { 'Accept-Encoding': 'identity' },
+      signal: AbortSignal.timeout(300_000),
+    })
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      await response.body?.cancel()
+      const loc = response.headers.get('location')
+      if (!loc) throw Error('Redirect without Location header')
+      current = new URL(loc, current)
+      continue
+    }
+    if (!response.ok || !response.body) {
+      throw Error(`Cannot download Codex package (${response.status}): ${initialUrl}`)
+    }
+    return response.body
+  }
+  throw Error(`Too many redirects downloading ${initialUrl}`)
+}
+
+export async function refreshCodexReleaseCatalog({
+  outputPath = resolve('src/codex-release-catalog.json'),
+  cacheDir = resolve('.scratch/codex'),
+  fetchImpl = fetch,
+} = {}) {
+  const { inspectTarGzStream } = await import('./src/codex-archive.ts')
+  const { Readable } = await import('node:stream')
+  const targets = {}
+
+  for (const [platformKey, entry] of Object.entries(CODEX_TARGETS)) {
+    const [platform, arch] = platformKey.split(':')
+    const targetInfo = resolveCodexTarget(platform, arch)
+    const cachedArchive = join(cacheDir, CODEX_VERSION, targetInfo.target, targetInfo.archiveName)
+    let inspected
+
+    const cachedStat = stat(cachedArchive)
+    if (cachedStat?.isFile() && !cachedStat.isSymbolicLink() && cachedStat.nlink === 1) {
+      console.log(`Inspecting cached ${platformKey} (${targetInfo.archiveName})...`)
+      inspected = await inspectTarGzStream(cachedArchive, {
+        expectedArchiveSha256: targetInfo.sha256,
+        capturePaths: ['codex-package.json'],
+      })
+    } else {
+      console.log(`Streaming ${platformKey} (${targetInfo.archiveName}) from GitHub Releases...`)
+      const webStream = await fetchGitHubReleaseStream(targetInfo.url, fetchImpl)
+      const nodeStream = Readable.fromWeb(webStream)
+      inspected = await inspectTarGzStream(nodeStream, {
+        expectedArchiveSha256: targetInfo.sha256,
+        capturePaths: ['codex-package.json'],
+      })
+    }
+
+    const manifestEntry = inspected.entries.find((e) => e.type === 'file' && e.path === 'codex-package.json')
+    if (!manifestEntry || manifestEntry.type !== 'file' || !manifestEntry.text) {
+      throw Error(`Missing codex-package.json in ${targetInfo.archiveName}`)
+    }
+    const manifest = JSON.parse(manifestEntry.text)
+    if (
+      manifest.layoutVersion !== 1 ||
+      manifest.version !== CODEX_VERSION ||
+      manifest.target !== targetInfo.target ||
+      manifest.variant !== CODEX_VARIANT
+    ) {
+      throw Error(`Invalid codex-package.json metadata in ${targetInfo.archiveName}`)
+    }
+
+    const files = inspected.entries
+      .filter((e) => e.type === 'file')
+      .map((e) => ({
+        path: e.path,
+        size: e.size,
+        sha256: e.sha256,
+        executable: e.executable,
+      }))
+      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+
+    targets[platformKey] = {
+      target: entry.target,
+      archive: {
+        name: targetInfo.archiveName,
+        size: inspected.archiveSize,
+        sha256: inspected.archiveSha256,
+        expandedSize: inspected.expandedSize,
+      },
+      manifest: {
+        layoutVersion: 1,
+        entrypoint: manifest.entrypoint,
+        execServer: manifest.execServer,
+        pathDir: manifest.pathDir,
+        ...(manifest.resourcesDir ? { resourcesDir: manifest.resourcesDir } : {}),
+      },
+      files,
+    }
+    console.log(
+      `  OK ${platformKey}: archive=${inspected.archiveSize}B expanded=${inspected.expandedSize}B files=${files.length}`,
+    )
+  }
+
+  const catalog = {
+    format: 'free-codex-runtime-1',
+    version: CODEX_VERSION,
+    tag: CODEX_RELEASE_TAG,
+    variant: CODEX_VARIANT,
+    licenses: {
+      codex: CODEX_LICENSE,
+      ripgrep: RIPGREP_LICENSE,
+      ripgrepVersion: RIPGREP_VERSION,
+    },
+    targets,
+  }
+  writeFileSync(outputPath, JSON.stringify(catalog, null, 2) + '\n', 'utf8')
+  return catalog
+}
+
 if (import.meta.main) {
-  const pkg = await ensureCodexPackage()
-  console.log(`Staged ${pkg.archiveName} (${pkg.target}) at ${relative(process.cwd(), pkg.packageDir)}`)
+  if (process.argv.includes('--refresh-manifest')) {
+    await refreshCodexReleaseCatalog()
+    console.log('Updated src/codex-release-catalog.json for all 6 Codex targets.')
+  } else {
+    const pkg = await ensureCodexPackage()
+    console.log(`Staged ${pkg.archiveName} (${pkg.target}) at ${relative(process.cwd(), pkg.packageDir)}`)
+  }
 }

@@ -1,0 +1,337 @@
+{
+  "format": "free-codex-runtime-1",
+  "version": "0.178.0",
+  "tag": "rust-v0.178.0",
+  "variant": "codex-app-server",
+  "licenses": {
+    "codex": "Apache-2.0",
+    "ripgrep": "MIT OR Unlicense",
+    "ripgrepVersion": "16.0.0"
+  },
+  "targets": {
+    "win32:x64": {
+      "target": "x86_64-pc-windows-msvc",
+      "archive": {
+        "name": "codex-app-server-package-x86_64-pc-windows-msvc.tar.gz",
+        "size": 165306211,
+        "sha256": "340f10be484b461023ebec5a315b27a4de4a770f109efe997c1e301939911b4a",
+        "expandedSize": 477448971
+      },
+      "manifest": {
+        "layoutVersion": 1,
+        "entrypoint": "bin/codex-app-server.exe",
+        "execServer": "bin/codex-exec-server.exe",
+        "pathDir": "codex-path",
+        "resourcesDir": "codex-resources"
+      },
+      "files": [
+        {
+          "path": "bin/codex-app-server.exe",
+          "size": 307407664,
+          "sha256": "688b4328e649dd6885f31b16161bde27a26e0a58f4a992d0a696962c2b526c99",
+          "executable": true
+        },
+        {
+          "path": "bin/codex-code-mode-host.exe",
+          "size": 67985712,
+          "sha256": "47b2245aaa9355e89bd28c80d26b0039b5b34a5631385fecff5aba0cb6100af2",
+          "executable": true
+        },
+        {
+          "path": "bin/codex-exec-server.exe",
+          "size": 86947120,
+          "sha256": "d36f20d52ebd6ae96e0debc071f78912e717b85085581ab9ce0306562c84ac01",
+          "executable": true
+        },
+        {
+          "path": "codex-package.json",
+          "size": 283,
+          "sha256": "b0b001bc5cfd524443e6b2e35b9e229cfa9ee545320398864a50e8ad111c2809",
+          "executable": false
+        },
+        {
+          "path": "codex-path/rg.exe",
+          "size": 4074496,
+          "sha256": "a140ac0ec5346e6aa59e13bdb09f001237632bafcede54c13b885e08efcecf64",
+          "executable": true
+        },
+        {
+          "path": "codex-resources/codex-command-runner.exe",
+          "size": 2282288,
+          "sha256": "6737be4d7789155ae6dd896710558a5e64c58c7fafd899c88a40fcaa299f5045",
+          "executable": true
+        },
+        {
+          "path": "codex-resources/codex-windows-sandbox-setup.exe",
+          "size": 8751408,
+          "sha256": "d422c370bdf0a7d61a33f0c9c4285a1ec5878b41fd8baa3dd34c8fbae1b2bd2e",
+          "executable": true
+        }
+      ]
+    },
+    "win32:arm64": {
+      "target": "aarch64-pc-windows-msvc",
+      "archive": {
+        "name": "codex-app-server-package-aarch64-pc-windows-msvc.tar.gz",
+        "size": 152457353,
+        "sha256": "c70ff0acf3ddfd51cda6aa0c7c9bc46f488041e8cf67f545be775b0e19354dcb",
+        "expandedSize": 409918220
+      },
+      "manifest": {
+        "layoutVersion": 1,
+        "entrypoint": "bin/codex-app-server.exe",
+        "execServer": "bin/codex-exec-server.exe",
+        "pathDir": "codex-path",
+        "resourcesDir": "codex-resources"
+      },
+      "files": [
+        {
+          "path": "bin/codex-app-server.exe",
+          "size": 258860336,
+          "sha256": "0074c474cd4f0089c49a86be732a98a8d508acc8ad93cabffcdc5caf514745a3",
+          "executable": true
+        },
+        {
+          "path": "bin/codex-code-mode-host.exe",
+          "size": 63567152,
+          "sha256": "b85ee6fc487ca20af41b7094114717aeb654530c8d59d7f847f99470bb58d81e",
+          "executable": true
+        },
+        {
+          "path": "bin/codex-exec-server.exe",
+          "size": 73981744,
+          "sha256": "756f12dd8f02ad6f68185d3c11003afbb8f5b0a1299dd374699e0c917d553e69",
+          "executable": true
+        },
+        {
+          "path": "codex-package.json",
+          "size": 284,
+          "sha256": "44570da3999d402268787191ab83b946238dafde36eeeeb3454b6cff0ff1eff3",
+          "executable": false
+        },
+        {
+          "path": "codex-path/rg.exe",
+          "size": 3816448,
+          "sha256": "ce4647f65e8b7470eff4915df928d4a1760b5f6ed0a35e24d3b1e28b5db61eb9",
+          "executable": true
+        },
+        {
+          "path": "codex-resources/codex-command-runner.exe",
+          "size": 1999664,
+          "sha256": "1d719ae98695f63c01ba74aa8472e1cd53db815f9c7a40d8e28b18fc4b493639",
+          "executable": true
+        },
+        {
+          "path": "codex-resources/codex-windows-sandbox-setup.exe",
+          "size": 7692592,
+          "sha256": "a18a5a33548c1ad57f4985e816b7a8b996ed00f7fbe047ca69450544b67a0eee",
+          "executable": true
+        }
+      ]
+    },
+    "darwin:arm64": {
+      "target": "aarch64-apple-darwin",
+      "archive": {
+        "name": "codex-app-server-package-aarch64-apple-darwin.tar.gz",
+        "size": 137340718,
+        "sha256": "e29c972c91061059a441274febf42e372c4082f9a2e744de0dce2d31b3dcc675",
+        "expandedSize": 357525111
+      },
+      "manifest": {
+        "layoutVersion": 1,
+        "entrypoint": "bin/codex-app-server",
+        "execServer": "bin/codex-exec-server",
+        "pathDir": "codex-path",
+        "resourcesDir": "codex-resources"
+      },
+      "files": [
+        {
+          "path": "bin/codex-app-server",
+          "size": 226610016,
+          "sha256": "ae0027678cf4826db96acec59acb31ecb2cb17aa20c574480cef985aa02a4c4d",
+          "executable": true
+        },
+        {
+          "path": "bin/codex-code-mode-host",
+          "size": 59679360,
+          "sha256": "8d525431da073568bf1ff5cbc74f8cd2d6d126d005d0a4b5eb6749d9f128e8c4",
+          "executable": true
+        },
+        {
+          "path": "bin/codex-exec-server",
+          "size": 67385712,
+          "sha256": "e9537541a1b818c5f8687940a6a9b1bcbba818cc0cb3d42595d395c41bb3841a",
+          "executable": true
+        },
+        {
+          "path": "codex-package.json",
+          "size": 263,
+          "sha256": "3364094e66673a9f2fc4cb4c4af2fabf3d68a9f161802c187a4ff16074a864ca",
+          "executable": false
+        },
+        {
+          "path": "codex-path/rg",
+          "size": 3849760,
+          "sha256": "b2fb872f33ff9327b44f6df237cbc77c507903925c58b2f46f39c16eb0486f5c",
+          "executable": true
+        }
+      ]
+    },
+    "darwin:x64": {
+      "target": "x86_64-apple-darwin",
+      "archive": {
+        "name": "codex-app-server-package-x86_64-apple-darwin.tar.gz",
+        "size": 148867975,
+        "sha256": "cbdca6ac3c1512861e9137cf02fc4406e97f5fd208ba5e926ca7664582dc776c",
+        "expandedSize": 380416278
+      },
+      "manifest": {
+        "layoutVersion": 1,
+        "entrypoint": "bin/codex-app-server",
+        "execServer": "bin/codex-exec-server",
+        "pathDir": "codex-path",
+        "resourcesDir": "codex-resources"
+      },
+      "files": [
+        {
+          "path": "bin/codex-app-server",
+          "size": 241499024,
+          "sha256": "89f6b0c09bf637f6ddc2f1a64f2ac62d28eed55dd3b0c67ebc7aa859738197c8",
+          "executable": true
+        },
+        {
+          "path": "bin/codex-code-mode-host",
+          "size": 62409872,
+          "sha256": "2025721a97d80811e87d04ad9c659241396433f406d9ce0b6d1236a00c310117",
+          "executable": true
+        },
+        {
+          "path": "bin/codex-exec-server",
+          "size": 72234048,
+          "sha256": "096e42b786a6b36d3ea8ff3de7ca9f02b84d6ac92a6acf5d08e6e09f5cfc24d7",
+          "executable": true
+        },
+        {
+          "path": "codex-package.json",
+          "size": 262,
+          "sha256": "9298303ac6a68cf7b3eb3cfb3c4bf5def229c3c461c2489eae001524032632b0",
+          "executable": false
+        },
+        {
+          "path": "codex-path/rg",
+          "size": 4273072,
+          "sha256": "518386652435ec8bca60d7788d4e908d7b84751190539512875d60c3f7dc91cc",
+          "executable": true
+        }
+      ]
+    },
+    "linux:x64": {
+      "target": "x86_64-unknown-linux-musl",
+      "archive": {
+        "name": "codex-app-server-package-x86_64-unknown-linux-musl.tar.gz",
+        "size": 149174814,
+        "sha256": "967f7be97e200ea48919747ffec0cc588083748bc1146d5d0fe388ce9a3dc586",
+        "expandedSize": 381434996
+      },
+      "manifest": {
+        "layoutVersion": 1,
+        "entrypoint": "bin/codex-app-server",
+        "execServer": "bin/codex-exec-server",
+        "pathDir": "codex-path",
+        "resourcesDir": "codex-resources"
+      },
+      "files": [
+        {
+          "path": "bin/codex-app-server",
+          "size": 237851328,
+          "sha256": "e2f4b89238a89ef6ee6f9bf2ee2c03e3b60ed3a03d0c8e0144db9c40c3171503",
+          "executable": true
+        },
+        {
+          "path": "bin/codex-code-mode-host",
+          "size": 58931736,
+          "sha256": "3bf1169cce62db89bd26643f6a2ac8372583e3157e2a52178d48f113c0fb76ed",
+          "executable": true
+        },
+        {
+          "path": "bin/codex-exec-server",
+          "size": 78938032,
+          "sha256": "0c736e76c3c0fe786e6e1753aa00184af989a5a9b0db9e3af448c2316897f114",
+          "executable": true
+        },
+        {
+          "path": "codex-package.json",
+          "size": 268,
+          "sha256": "8c178c06c8cf7545b8741da4ada2254b05f7b6456fcfdd2fc97f9a8784f90b96",
+          "executable": false
+        },
+        {
+          "path": "codex-path/rg",
+          "size": 5220648,
+          "sha256": "a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613",
+          "executable": true
+        },
+        {
+          "path": "codex-resources/bwrap",
+          "size": 492984,
+          "sha256": "512b7d47b27de10e13e86525a03d43c1a85422021b013bb15dc6384ae51f6425",
+          "executable": true
+        }
+      ]
+    },
+    "linux:arm64": {
+      "target": "aarch64-unknown-linux-musl",
+      "archive": {
+        "name": "codex-app-server-package-aarch64-unknown-linux-musl.tar.gz",
+        "size": 150524310,
+        "sha256": "d64bf2af48f002647043cd2bf416d5ddb2c70f48eb9a6471585bea2cd58601d9",
+        "expandedSize": 377741861
+      },
+      "manifest": {
+        "layoutVersion": 1,
+        "entrypoint": "bin/codex-app-server",
+        "execServer": "bin/codex-exec-server",
+        "pathDir": "codex-path",
+        "resourcesDir": "codex-resources"
+      },
+      "files": [
+        {
+          "path": "bin/codex-app-server",
+          "size": 234095552,
+          "sha256": "1b67890c7141e7d976f355c9fcf7900a573a7d1c97669098c98e150a810e40aa",
+          "executable": true
+        },
+        {
+          "path": "bin/codex-code-mode-host",
+          "size": 61925720,
+          "sha256": "99df0cc0ad4a08ad3610e44aeaa481b24395f1f9670734da650a599d04b79f85",
+          "executable": true
+        },
+        {
+          "path": "bin/codex-exec-server",
+          "size": 76790368,
+          "sha256": "fe466c1608fb8ecb6af0420c47d3caf5003ef585dc2836140850bcdc3667cab4",
+          "executable": true
+        },
+        {
+          "path": "codex-package.json",
+          "size": 269,
+          "sha256": "1ac689c1769ddc14d8621c79e063bf01dde33deee9e2de74fe7a0f119c5d25a0",
+          "executable": false
+        },
+        {
+          "path": "codex-path/rg",
+          "size": 4400648,
+          "sha256": "f27e3e91d65cb9c31bbc607444a9d315ad5657ac4f2794991832d5d1f9e8b2f7",
+          "executable": true
+        },
+        {
+          "path": "codex-resources/bwrap",
+          "size": 529304,
+          "sha256": "0d784834f1674ff02aee25b42f2cbcfd27c5305863806cd6475d0eac8e33c378",
+          "executable": true
+        }
+      ]
+    }
+  }
+}
