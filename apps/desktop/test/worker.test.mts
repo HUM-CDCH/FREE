@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { Queue } from '../src/queue.ts'
 import { durableValueSchema } from 'extraction/durable-contract'
-import { start } from '../src/worker.ts'
+import { EXTRACT_INFERENCE_TIMEOUT_MS, start, type StartOptions } from '../src/worker.ts'
 const reply = { text: '{}', inputTokens: 40, outputTokens: 20 }
 function setup(t, mode = 'one', hook?) {
   const db = new DatabaseSync(':memory:')
@@ -23,7 +23,7 @@ function setup(t, mode = 'one', hook?) {
   }
   const { id } = q.admit('req', inputs)
   const asks = []
-  function startJob(ask = () => reply) {
+  function startJob(ask = () => reply, options?: StartOptions) {
     const job = q.claim()
     const source = { runDir: 'none', pdf: 'fake' }
     const child = spawn(process.execPath, ['test/work-child.mjs', mode])
@@ -38,6 +38,7 @@ function setup(t, mode = 'one', hook?) {
       },
       child,
       (_job, p) => durableValueSchema.array().parse(p.snapshot.values),
+      options,
     )
     return { worker, job, child }
   }
@@ -141,4 +142,26 @@ test('stale attempt lost its lease', async (t) => {
   assert.equal(q.get(id).version, 0)
   assert.equal(q.get(id).state, 'running')
   assert.equal(q.get(id).epoch, 2)
+})
+
+test('per-call extraction inference timeout maps to provider_unavailable, not cancelled', async (t) => {
+  assert.equal(EXTRACT_INFERENCE_TIMEOUT_MS, 300_000)
+  const { id, q, db, startJob } = setup(t)
+  let signalAborted = false
+  const { worker } = startJob(
+    (_r, s) =>
+      new Promise((_, reject) => {
+        s.addEventListener('abort', () => {
+          signalAborted = true
+          reject(Error('cancelled'))
+        })
+      }),
+    { inferenceTimeoutMs: 40 },
+  )
+  await worker.finished
+  assert.equal(signalAborted, true)
+  const finished = q.get(id)
+  assert.equal(finished.state, 'failed')
+  assert.equal(db.prepare('SELECT error FROM job WHERE id=?').get(id)!.error, 'provider_unavailable')
+  assert.equal(q.unknown(id).length, 1)
 })

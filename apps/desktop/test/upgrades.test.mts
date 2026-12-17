@@ -5,27 +5,44 @@ import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { Queue } from '../src/queue.ts'
-import { Connections } from '../src/connections.ts'
-import { Advice, tables as adviceTables } from '../src/advice.ts'
+import { Connections, ddl as connectionsDdl } from '../src/connections.ts'
+import { DefinitionStore } from '../src/definition.ts'
 import { Library } from '../src/library.ts'
-import { Reviews } from '../src/reviews.ts'
-import { fixture } from './archive.mts'
-import { migrate, backup } from '../src/archive.ts'
+import { PROJECT_CHAT_TEXT_LIMIT, ProjectChatStore } from '../src/project-chat.ts'
+import { Reviews, tables as reviewsDdl } from '../src/reviews.ts'
+import { definition, fixture, legacyFixture } from './archive.mts'
+import { CURRENT_VERSION, migrate, backup } from '../src/archive.ts'
 import { access } from '../src/vault.ts'
+
 const ver = (db) => db.prepare('PRAGMA user_version').get().user_version
-const count = (db) =>
+const adviceObjects = (db) =>
   db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name IN ('advice','project_advice')").get().n
+const v4Objects = (db) =>
+  db
+    .prepare(
+      "SELECT count(*) n FROM sqlite_schema WHERE name IN ('extraction_schema','project_extraction_schema','schema_revision_chain','project_chat','project_chat_order','preference')",
+    )
+    .get().n
 const hasPref = (db) =>
   db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='preference'").get().n
+const schemaSnapshot = (db) =>
+  db
+    .prepare(
+      "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE type<>'table' OR name NOT IN ('sqlite_stat1','sqlite_stat4') ORDER BY type,name",
+    )
+    .all()
 
-for (const old of [0, 1, 2])
-  test('archive v' + old + ' pause, verify before opening, upgrade, chat, restore and rollback', async (t) => {
+for (const old of [0, 1, 2, 3] as const) {
+  test('archive v' + old + ' pause, verify before opening, upgrade to v4, chat, schemas, restore and rollback', async (t) => {
     let live
     t.after(() => live?.close())
-    const { db, q, lib, file, root, parse } = fixture(t),
-      parent = dirname(root)
-    const p = lib.create('Keep'),
-      s = await lib.importPDF(p.id, file)
+    const legacy = legacyFixture(t, old)
+    const { db, q, file, root, parse } = legacy
+    const parent = dirname(root)
+    const p = legacy.createProject('Keep')
+    const s = await legacy.importPDF(p.id, file)
+    const rev1 = legacy.saveLegacySchema(p.id, definition, 0)
+    const rev2 = legacy.saveLegacySchema(p.id, { ...definition, recordDescription: 'Approved Article' }, 1)
     const keys = new Connections(q, root)
     new Reviews(q)
     const target = await keys.add({ provider: 'codex-cli', model: 'test' })
@@ -33,7 +50,7 @@ for (const old of [0, 1, 2])
     const job = q.admit(randomUUID(), {
       projectId: p.id,
       sourceRevisionId: s.id,
-      schemaRevisionId: randomUUID(),
+      schemaRevisionId: rev2.id,
       selectionId: randomUUID(),
       generation: s.generation,
       strategy: 'ARTICLE',
@@ -44,15 +61,34 @@ for (const old of [0, 1, 2])
       answers: {},
       snapshot: { records: [{ a: 1 }], values: [], coverage: { processingComplete: false } },
     })
-    if (old === 2) db.exec(adviceTables)
-    db.exec('PRAGMA user_version=' + old)
+    if (old >= 2) {
+      legacy.insertLegacyAdvice(p.id, {
+        role: 'chat',
+        scope: 'records',
+        question: 'First question',
+        answer: 'A'.repeat(PROJECT_CHAT_TEXT_LIMIT + 500),
+        target,
+      })
+    }
+    if (old === 3) {
+      legacy.setLegacyPreference('ocrModel', 'surya')
+    }
     db.close()
-    let current, history, retrieved
+
+    // Reference fresh v4 schema (with connections + reviews) for verbatim sqlite_schema comparison.
+    const refDb = new DatabaseSync(':memory:')
+    migrate(refDb)
+    refDb.exec(connectionsDdl + reviewsDdl)
+    const expectedSchema = schemaSnapshot(refDb)
+    refDb.close()
+
+    let current, chatStore, defStore, retrieved, migratedPref
     const boot = () => {
       const app = access(root, (db, profile) => {
-        assert.equal(ver(db), 3)
-        assert.equal(count(db), 2)
-        assert.equal(hasPref(db), 1)
+        assert.equal(ver(db), CURRENT_VERSION)
+        assert.equal(adviceObjects(db), 0)
+        assert.equal(v4Objects(db), 6)
+        assert.deepEqual(schemaSnapshot(db), expectedSchema)
         assert.equal(db.isTransaction, false)
         current = new Queue(db)
         current.recover()
@@ -60,13 +96,16 @@ for (const old of [0, 1, 2])
         assets.reconcile()
         const connections = new Connections(current, profile)
         retrieved = connections.current('chat')
-        history = new Advice(current, connections, async () => ({ text: JSON.stringify({ answer: 'yes' }) }))
+        chatStore = new ProjectChatStore(current)
+        defStore = new DefinitionStore(current)
+        migratedPref = db.prepare("SELECT value FROM preference WHERE key='ocrModel'").get()?.value
         assert.equal(assets.source(s.id).digest, s.digest)
         return async (method) => (method === 'prepareExit' ? false : null)
       })
       live = app
       return app
     }
+
     const copies = () => readdirSync(parent).filter((n) => n.startsWith('FREE-'))
     let app = boot()
     assert.equal((await app.call('archive', {})).recovery, false)
@@ -75,94 +114,152 @@ for (const old of [0, 1, 2])
     assert.equal(current.get(job.id).version, 1)
     assert.equal(current.claim(), undefined)
     assert.equal(copies().length, 1)
+
+    // Pre-upgrade backup retains exact legacy version and tables.
     const safe = join(parent, copies()[0])
     assert(existsSync(join(safe, 'archive.sha256')))
     const original = new DatabaseSync(join(safe, 'archive.sqlite'), { readOnly: true })
     try {
       assert.equal(ver(original), old)
-      assert.equal(count(original), old === 2 ? 2 : 0)
-      assert.equal(hasPref(original), 0)
+      assert.equal(adviceObjects(original), old >= 2 ? 2 : 0)
+      assert.equal(hasPref(original), old === 3 ? 1 : 0)
     } finally {
       original.close()
     }
-    const turn = await history.ask({ projectId: p.id, role: 'chat', scope: 'records', target, question: 'Hello' })
+
+    // Verify migrated extraction_schema + schema_revision preserved UUIDs, ordering, and approval state.
+    const templates = defStore.listExtractionSchemas(p.id)
+    assert.equal(templates.length, 1)
+    assert.equal(templates[0].name, 'Extraction Template')
+    assert.equal(templates[0].latestRevisionId, rev2.id)
+    assert.equal(templates[0].latestRevisionNumber, 2)
+    assert.equal(templates[0].hasStabilisedRevision, true)
+    assert.equal(templates[0].extractionCount, 1)
+
+    const migratedRevs = defStore.listSchemaRevisions(templates[0].id)
+    assert.deepEqual(migratedRevs.map((r) => [r.id, r.revisionNumber, r.approved, r.origin, r.summary]), [
+      [rev2.id, 2, true, 'researcher-edit', 'Migrated template revision'],
+      [rev1.id, 1, false, 'researcher-edit', 'Migrated template revision'],
+    ])
+    assert.equal(migratedRevs[0].stabilisedAt, migratedRevs[0].createdAt)
+    assert.equal(migratedRevs[1].stabilisedAt, null)
+    assert.deepEqual(defStore.getSchemaRevision(rev2.id).definition, {
+      ...definition,
+      recordDescription: 'Approved Article',
+    })
+
+    // Verify migrated legacy advice rows became project_chat rows with 20k clamp.
+    const migratedChat = chatStore.list(p.id)
+    if (old >= 2) {
+      assert.equal(migratedChat.length, 2)
+      assert.deepEqual(migratedChat[0].entry, { kind: 'message', role: 'user', text: 'First question' })
+      assert.deepEqual(migratedChat[1].entry, {
+        kind: 'message',
+        role: 'assistant',
+        text: 'A'.repeat(PROJECT_CHAT_TEXT_LIMIT),
+      })
+    } else {
+      assert.deepEqual(migratedChat, [])
+    }
+
+    if (old === 3) {
+      assert.equal(JSON.parse(String(migratedPref)), 'surya')
+    }
+
+    const added = chatStore.append(p.id, { kind: 'message', role: 'user', text: 'After upgrade' })
     app.close()
     app = boot()
-    assert.deepEqual(history.list(p.id), [turn])
+    assert.equal(chatStore.list(p.id).at(-1).id, added.id)
     assert.equal(copies().length, 1)
-    const v3 = join(parent, 'v3')
-    await app.call('backup', { destination: v3 })
+
+    // Backup v4, restore pre-upgrade legacy backup (auto-upgrades without second FREE-* copy), rollback, restore v4.
+    const v4Backup = join(parent, 'v4')
+    await app.call('backup', { destination: v4Backup })
     await app.call('restore', { source: safe })
     app.close()
     app = boot()
     assert.equal(copies().length, 1)
-    assert.deepEqual(history.list(p.id), old === 2 ? [] : [])
+    assert.equal(chatStore.list(p.id).length, old >= 2 ? 2 : 0)
     assert.equal(retrieved, undefined)
+
     await app.call('rollback', {})
     app.close()
     app = boot()
-    assert.deepEqual(history.list(p.id), [turn])
-    await app.call('restore', { source: v3 })
+    assert.equal(chatStore.list(p.id).at(-1).id, added.id)
+
+    await app.call('restore', { source: v4Backup })
     app.close()
     app = boot()
-    assert.deepEqual(history.list(p.id), [turn])
+    assert.equal(chatStore.list(p.id).at(-1).id, added.id)
     assert.equal(copies().length, 1)
     assert.equal(retrieved, undefined)
     app.close()
   })
-for (const old of [0, 1, 2])
-  test('disk full at v' + old + ' rolls back DDL and header', async (t) => {
-    const { db, lib } = fixture(t)
-    lib.create('Keep')
-    if (old === 2) db.exec(adviceTables)
-    db.exec('PRAGMA user_version=' + old)
+}
+
+for (const old of [0, 1, 2, 3] as const) {
+  test('disk full at v' + old + ' rolls back DDL, migrated rows, and header', (t) => {
+    const legacy = legacyFixture(t, old)
+    const { db } = legacy
+    const p = legacy.createProject('Keep')
+    const rev = legacy.saveLegacySchema(p.id, definition, 1)
+    if (old >= 2) legacy.insertLegacyAdvice(p.id, { question: 'Q', answer: 'A' })
     const pages = db.prepare('PRAGMA page_count').get().page_count
     db.exec('PRAGMA max_page_count=' + pages)
     assert.throws(() => migrate(db))
     assert.equal(ver(db), old)
-    assert.equal(count(db), old === 2 ? 2 : 0)
-    assert.equal(hasPref(db), 0)
+    assert.equal(adviceObjects(db), old >= 2 ? 2 : 0)
+    assert.equal(hasPref(db), old === 3 ? 1 : 0)
     assert.equal(db.isTransaction, false)
-    assert.equal(lib.projects()[0].name, 'Keep')
+    assert.equal(db.prepare('SELECT name FROM project').get().name, 'Keep')
+    assert.equal(db.prepare('SELECT id FROM schema_revision').get().id, rev.id)
+
     db.exec('PRAGMA max_page_count=100000')
     migrate(db)
-    assert.equal(ver(db), 3)
-    assert.equal(count(db), 2)
-    assert.equal(hasPref(db), 1)
+    assert.equal(ver(db), CURRENT_VERSION)
+    assert.equal(adviceObjects(db), 0)
+    assert.equal(v4Objects(db), 6)
+    assert.equal(db.prepare('SELECT id FROM schema_revision').get().id, rev.id)
   })
-for (const old of [0, 1, 2])
+}
+
+for (const old of [0, 1, 2, 3] as const) {
   test('tampered source at v' + old + ' cannot bypass verification', async (t) => {
-    const { db, lib, root, file } = fixture(t)
-    const s = await lib.importPDF(lib.create('Keep').id, file)
-    if (old === 2) db.exec(adviceTables)
-    db.exec('PRAGMA user_version=' + old)
+    const legacy = legacyFixture(t, old)
+    const { db, root, file } = legacy
+    const s = await legacy.importPDF(legacy.createProject('Keep').id, file)
     writeFileSync(s.pdf, 'tampered')
     assert.throws(() => migrate(db))
     assert.equal(ver(db), old)
-    assert.equal(count(db), old === 2 ? 2 : 0)
-    assert.equal(hasPref(db), 0)
+    assert.equal(adviceObjects(db), old >= 2 ? 2 : 0)
+    assert.equal(hasPref(db), old === 3 ? 1 : 0)
     db.close()
     let opened = false
     const app = access(root, () => {
       opened = true
+      return async () => null
     })
     assert.equal((await app.call('archive', {})).recovery, true)
     assert(!opened)
     app.close()
   })
-for (const n of [1, 2, 3])
-  test('missing DDL in v' + n + ' is incompatible', (t) => {
+}
+
+for (const n of [1, 2, 3, 4]) {
+  test('missing DDL in v' + n + ' is incompatible', () => {
     const db = new DatabaseSync(':memory:')
     try {
       db.exec('PRAGMA user_version=' + n)
       assert.throws(() => migrate(db))
       assert.equal(ver(db), n)
-      assert.equal(count(db), 0)
-      assert.equal(hasPref(db), 0)
+      assert.equal(adviceObjects(db), 0)
+      assert.equal(v4Objects(db), 0)
     } finally {
       db.close()
     }
   })
+}
+
 test('unclaimed files prevent startup on fresh database', (t) => {
   const { root } = fixture(t)
   const path = join(dirname(root), 'old')
@@ -178,6 +275,7 @@ test('unclaimed files prevent startup on fresh database', (t) => {
     db.close()
   }
 })
+
 test('new profile is coherent after process loss immediately after migrate()', (t) => {
   const { root } = fixture(t)
   const path = join(dirname(root), 'fresh')
@@ -186,33 +284,37 @@ test('new profile is coherent after process loss immediately after migrate()', (
   const db = new DatabaseSync(file)
   try {
     migrate(db)
-    assert.equal(ver(db), 3)
-    assert.equal(count(db), 2)
-    assert.equal(hasPref(db), 1)
+    assert.equal(ver(db), CURRENT_VERSION)
+    assert.equal(adviceObjects(db), 0)
+    assert.equal(v4Objects(db), 6)
   } finally {
     db.close()
   }
   const db2 = new DatabaseSync(file)
   try {
     migrate(db2)
-    new Library(new Queue(db2), path, async () => {}).create('ok')
-    db2.exec('DROP TABLE preference')
+    new Library(new Queue(db2), path, async () => {
+      throw Error('unused')
+    }).create('ok')
+    db2.exec('DROP TABLE project_chat')
     assert.throws(() => migrate(db2))
     assert.throws(() => backup(db2, path, join(dirname(root), 'copy')))
   } finally {
     db2.close()
   }
 })
+
 test('migrating a live source checks unexpected page files before publication', async (t) => {
-  const { db, lib, root, file } = fixture(t)
-  const s = await lib.importPDF(lib.create('Keep').id, file)
-  db.exec('PRAGMA user_version=1')
+  const legacy = legacyFixture(t, 3)
+  const { db, root, file } = legacy
+  const s = await legacy.importPDF(legacy.createProject('Keep').id, file)
   writeFileSync(join(s.runDir, 'result', 'pages', '13.json'), 'unexpected')
   assert.throws(() => backup(db, root, join(dirname(root), 'copy')))
   db.close()
   let opened = false
   const app = access(root, () => {
     opened = true
+    return async () => null
   })
   try {
     assert.equal((await app.call('archive', {})).recovery, true)
@@ -221,39 +323,43 @@ test('migrating a live source checks unexpected page files before publication', 
     app.close()
   }
 })
-test('interruption before publishing the version leaves all old tables intact', async (t) => {
-  const { db, lib } = fixture(t)
-  lib.create('Keep')
-  db.exec(adviceTables)
-  db.exec('PRAGMA user_version=2')
+
+test('interruption before publishing version 4 leaves all old v3 tables intact', async (t) => {
+  const legacy = legacyFixture(t, 3)
+  const { db } = legacy
+  const p = legacy.createProject('Keep')
+  legacy.insertLegacyAdvice(p.id, { question: 'Q', answer: 'A' })
   const { constants } = await import('node:sqlite')
   db.setAuthorizer((op, name, value) =>
-    op === constants.SQLITE_PRAGMA && name === 'user_version' && value === '3'
+    op === constants.SQLITE_PRAGMA && name === 'user_version' && value === String(CURRENT_VERSION)
       ? constants.SQLITE_DENY
       : constants.SQLITE_OK,
   )
   assert.throws(() => migrate(db))
   db.setAuthorizer(null)
-  assert.equal(ver(db), 2)
-  assert.equal(hasPref(db), 0)
-  assert.equal(db.isTransaction, false)
-  assert.equal(lib.projects()[0].name, 'Keep')
-  migrate(db)
   assert.equal(ver(db), 3)
+  assert.equal(adviceObjects(db), 2)
   assert.equal(hasPref(db), 1)
+  assert.equal(db.isTransaction, false)
+  assert.equal(db.prepare('SELECT name FROM project').get().name, 'Keep')
+  migrate(db)
+  assert.equal(ver(db), CURRENT_VERSION)
+  assert.equal(adviceObjects(db), 0)
+  assert.equal(v4Objects(db), 6)
 })
-for (const action of ['begin', 'commit', 'ddl', 'version'])
+
+for (const action of ['begin', 'commit', 'ddl', 'version']) {
   test('skipped schema operation ' + action + ' cannot publish an inconsistent upgrade', async (t) => {
-    const { db, lib } = fixture(t)
-    lib.create('Keep')
-    db.exec('PRAGMA user_version=1')
+    const legacy = legacyFixture(t, 3)
+    const { db } = legacy
+    legacy.createProject('Keep')
     const { constants: c } = await import('node:sqlite')
     db.setAuthorizer((op, name, value) => {
       const ignore =
         action === 'ddl'
-          ? op === c.SQLITE_CREATE_TABLE && name === 'preference'
+          ? op === c.SQLITE_CREATE_TABLE && name === 'project_chat'
           : action === 'version'
-            ? op === c.SQLITE_PRAGMA && name === 'user_version' && value === '3'
+            ? op === c.SQLITE_PRAGMA && name === 'user_version' && value === String(CURRENT_VERSION)
             : op === c.SQLITE_TRANSACTION && name.toLowerCase() === action
       return ignore ? c.SQLITE_IGNORE : c.SQLITE_OK
     })
@@ -264,6 +370,7 @@ for (const action of ['begin', 'commit', 'ddl', 'version'])
       db.setAuthorizer(null)
     }
     assert.equal(db.isTransaction, false)
-    assert.deepEqual([ver(db), count(db), hasPref(db)], [1, 0, 0])
-    assert.equal(lib.projects()[0].name, 'Keep')
+    assert.deepEqual([ver(db), adviceObjects(db), hasPref(db)], [3, 2, 1])
+    assert.equal(db.prepare('SELECT name FROM project').get().name, 'Keep')
   })
+}

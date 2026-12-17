@@ -27,7 +27,10 @@ export function useSameTemplateAsRun(schema: SchemaEditorController, runRevision
     const projectContextId = schema.operationScope()?.projectContextId
     if (!key || !projectContextId || !runRevisionId || !extractionSchemaId) return
     const controller = new AbortController()
-    getSchemaRevision(projectContextId, extractionSchemaId, runRevisionId, controller.signal)
+    const read = schema.readRevision
+      ? schema.readRevision(runRevisionId, controller.signal)
+      : getSchemaRevision(projectContextId, extractionSchemaId, runRevisionId, controller.signal)
+    read
       .then((revision) => {
         if (!controller.signal.aborted) setCompared({ key, same: definesSavedTemplate(revision, schema.snapshot()) })
       })

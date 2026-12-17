@@ -1,31 +1,38 @@
 import { useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import Inspector from './Inspector.tsx'
 import type { SavedSchemaDefinition } from 'extraction/schema'
-import Advice from './Advice.tsx'
-import Models, { ocrEngineOptions } from './Models.tsx'
-import SetupWizard from './SetupWizard.tsx'
-import Editor from './Editor.tsx'
-import Template from './Template.tsx'
-import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
-import type { OcrModel } from '../src/models.ts'
-import { parseHardwareReport, type HardwareReport } from '../src/hardware.ts'
-import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
-import type { Target } from '../src/connections.ts'
-import { call, onDrop, type Ticket } from './native.ts'
-import Connections from './Connections.tsx'
-import Archive, { type Status } from './Archive.tsx'
-import Pdf from './Pdf.tsx'
-import Review, { type Mark } from './Review.tsx'
-import { Session, useSession, destination, hasOpenJob, jobControls, jobStatus, providers, explain, sameTarget, type Work } from './session.ts'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords'
-import ProfileMenu from '../../studio/src/ui/ProfileMenu'
 import { ChatStep } from '../../studio/src/ChatStep'
 import { createSelectionChannel } from '../../studio/src/selectionChannel'
 import { Button, ModalDialog, Panel, Toast } from '../../studio/src/ui'
-import { PlayGlyph, RerunExtractionGlyph } from '../../studio/src/ui/icons'
-import Shell from './Shell.tsx'
+import ProfileMenu from '../../studio/src/ui/ProfileMenu'
+import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
+import type { Target } from '../src/connections.ts'
+import { parseHardwareReport, type HardwareReport } from '../src/hardware.ts'
+import type { OcrModel } from '../src/models.ts'
+import type { JobSummary } from '../src/workspace.ts'
+import Archive, { type Status } from './Archive.tsx'
+import Connections from './Connections.tsx'
+import Inspector, { type InspectorView } from './Inspector.tsx'
+import Models, { ocrEngineOptions } from './Models.tsx'
+import { call, onDrop, type Ticket } from './native.ts'
+import Pdf from './Pdf.tsx'
 import Project from './Project.tsx'
+import type { Mark } from './Review.tsx'
+import {
+  Session,
+  destination,
+  explain,
+  hasOpenJob,
+  jobStatus,
+  providers,
+  sameTarget,
+  useSession,
+  type DesktopWorkspaceState,
+  type Work,
+} from './session.ts'
+import SetupWizard from './SetupWizard.tsx'
+import Shell from './Shell.tsx'
 
 type DialogProps = {
   title: string
@@ -69,33 +76,38 @@ export type Send = {
   | { kind: 'resume'; id: string; unknown: number }
 )
 
-type BoardDialog = Send
+type BoardDialog =
+  | Extract<Send, { kind: 'resume' }>
   | { kind: 'stop' | 'reprocess'; id: string }
-  | { kind: 'chat' }
   | { kind: 'models' }
-  | { kind: 'template'; initial?: SavedSchemaDefinition }
 
 export { sameTarget } from './session.ts'
+
+/**
+ * Resume requires explicit confirmation ONLY when unknown provider outcomes risk a double charge
+ * (`unknown > 0`), or when the current extraction target changed or is missing relative to the job's target.
+ */
+export function needsResumeConsent(
+  job: Pick<JobSummary, 'unknown' | 'inputs'>,
+  current: Target | undefined,
+): boolean {
+  return job.unknown > 0 || !sameTarget(current, job.inputs.target)
+}
 
 export function workflowActionsState({
   schema, sourceId, jobs,
 }: {
-  schema?: WorkspaceState['schemas'][number]
+  schema?: DesktopWorkspaceState['schemas'][number]
   sourceId: string
   jobs: readonly JobSummary[]
 }) {
-  const hasTrial = (id: string, sourceRevisionId?: string) => jobs.some(j => j.inputs.schemaRevisionId === id &&
-    (sourceRevisionId === undefined || j.inputs.sourceRevisionId === sourceRevisionId) &&
-    j.inputs.mode === 'sample' && j.state === 'complete' && j.version > 0)
   const open = hasOpenJob(jobs, sourceId)
-  const canRun = !!schema?.approved && !open
-  // Ignore trial samples after approval so primary Run extraction is offered before the compact Re-run icon.
+  // P1 Web parity: single-doc and pilot runs are allowed before template approval.
+  const canRun = !!schema && !open
   const rerun = canRun && jobs.some(j => j.inputs.sourceRevisionId === sourceId &&
-    j.inputs.schemaRevisionId === schema?.id && j.inputs.mode !== 'sample' && j.state === 'complete')
+    j.inputs.schemaRevisionId === schema?.id && j.state === 'complete')
   return {
-    hasTrial,
     showCreate: !schema,
-    showTry: !!schema && !schema.approved && !open && !hasTrial(schema.id, sourceId),
     showRun: canRun && !rerun,
     showRerun: rerun,
   }
@@ -122,7 +134,7 @@ export function consentState(
 }
 
 export function shouldAutoOpenWizard(
-  data: WorkspaceState | undefined,
+  data: DesktopWorkspaceState | undefined,
   archive: Status | undefined,
   wizardDismissed: boolean,
 ): boolean {
@@ -150,63 +162,72 @@ export function bindDrop(
   return () => { active = false }
 }
 
-function Consent({ send, close }: { send: Send; close: () => void }) {
-  const { data, work } = useSession()
+function Consent({ send, close }: { send: Extract<Send, { kind: 'resume' }>; close: () => void }) {
+  const { data, refresh } = useSession()
   const [replacement, setReplacement] = useState<Target>()
   const [confirmedUnknown, setConfirmedUnknown] = useState(false)
+  const [resuming, setResuming] = useState(false)
+  const [resumeError, setResumeError] = useState('')
   const current = destination(data, 'extract')
   const { target, changed, unknown, canSwitch, canConfirm, resumeTarget } = consentState(send, current, replacement, confirmedUnknown)
-  // Two revisions can share a description: the number and the records per document tell them apart.
   const template = [send.revision && `Revision ${send.revision}`, send.scope && RECORD_SCOPE_WORDS[send.scope].perDocument]
     .filter(Boolean).join(' · ')
-  return <Dialog title="Confirm extraction" close={close} confirm={{
-    label: 'Confirm send', disabled: !canConfirm,
-    run: () => work(send.kind === 'admit' ? 'Starting extraction…' : 'Resuming extraction…', async () => {
-      if (send.kind === 'admit') await send.perform(target)
-      else await call('resume', { id: send.id, confirmedUnknown: !!unknown, target: resumeTarget })
-      close()
-    }),
+  return <Dialog title="Confirm resume" close={close} confirm={{
+    label: resuming ? 'Resuming…' : 'Resume extraction',
+    disabled: !canConfirm || resuming,
+    run: () => {
+      setResuming(true)
+      setResumeError('')
+      void call('resume', { id: send.id, confirmedUnknown: !!unknown, target: resumeTarget })
+        .then(() => {
+          refresh?.()
+          close()
+        })
+        .catch(reason => {
+          setResumeError(explain(reason))
+          setResuming(false)
+        })
+    },
   }}>
     {canSwitch &&
       <label className="flex cursor-pointer items-center gap-2">
         <input type="checkbox" className="accent-accent" checked={!!replacement}
-          onChange={event => setReplacement(event.target.checked && current ? { ...current } : undefined)}/>
+          onChange={event => setReplacement(event.target.checked && current ? { ...current } : undefined)} />
         Switch to the current connection and restart extraction
       </label>}
     <ChatStep title="Extraction model"
       detail={[...template ? [['Template', template] as const] : [],
         ['Provider', providers[target.provider]], ['Model', target.model], ['Destination', target.baseUrl]]}
-      error={changed ? explain('connection_changed') : undefined}>
+      error={changed ? explain('connection_changed') : resumeError || undefined}>
       <strong>{send.description}</strong>
       <ul className="list-disc pl-5">{send.names.map((name, i) => <li key={i}>{name}</li>)}</ul>
     </ChatStep>
-    <p className="text-ink-muted">For each PDF, FREE first tests the connection with “Title: Atlante” and a JSON schema containing a random code.
-      If the test succeeds, FREE sends the template and extracted text, including passages to verify. Your PDFs stay on this device.</p>
     {unknown > 0 && <label className="flex cursor-pointer items-center gap-2 text-danger">
       <input type="checkbox" className="accent-accent" required checked={confirmedUnknown}
-        onChange={event => setConfirmedUnknown(event.target.checked)}/>
+        onChange={event => setConfirmedUnknown(event.target.checked)} />
       I accept the risk of a double charge for {unknown} {unknown === 1 ? 'request' : 'requests'} with an unknown outcome.
     </label>}
   </Dialog>
 }
 
-function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, onOpenWizard, column }: {
+function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome, onOpenWizard, column }: {
   column: HTMLElement | null
   projectId: string
   activeDocumentId: string | null
-  sourceId: string
+  /** Stable `document.id` of the open PDF, or empty on the Project overview. */
+  documentId: string
   jobId: string
-  select: (source: string, job?: string) => void
+  select: (documentId?: string, jobId?: string) => void
   onHome: () => void
   onOpenWizard?: () => void
 }) {
-  const { data, busy, error, work } = useSession()
+  const { data, work, refresh } = useSession()
   const { jobs, schemas, sources, preparation } = data
-  const [panel, setPanel] = useState<'chat' | 'schema' | 'results' | 'history'>('chat')
-  const view = jobId ? 'results' : panel
+  const [panel, setPanel] = useState<InspectorView>('chat')
+  const view: InspectorView = jobId ? 'results' : panel
   const [railOpen, setRailOpen] = useState(true)
   const [selection] = useState(createSelectionChannel)
-  const [schemaId, setSchema] = useState('')
+  const [selectedSchemaId, setSelectedSchemaId] = useState<string | null>(null)
   const [ocr, setOcr] = useState(false)
   const [ocrModel, setOcrModel] = useState<OcrModel>(data.preferences.ocrModel)
   const prevPrefOcr = useRef<OcrModel>(data.preferences.ocrModel)
@@ -218,97 +239,123 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, o
   const [dialog, open] = useState<BoardDialog>()
   const [evidence, setEvidence] = useState<{ jobId: string; mark: Mark }>()
   const close = () => open(undefined)
-  const schema = schemas.find(s => s.id === schemaId) ?? schemas.at(-1)
-  const definition = schema?.definition as SavedSchemaDefinition | undefined
-  const source = sources.find(s => s.id === sourceId)
-  const latest = jobs.find(j => j.documentId === source?.documentId)
+
+  const source = sources.find(s => s.documentId === documentId)
+  const latest = source ? jobs.find(j => j.documentId === source.documentId) : undefined
   const job = jobId ? jobs.find(j => j.id === jobId) : latest
   const shownId = job?.id
   const mark = view === 'results' && evidence?.jobId === shownId ? evidence?.mark : undefined
-  const reveal = useCallback((mark?: Mark) => {
-    setEvidence(shownId && mark ? { jobId: shownId, mark } : undefined)
+  const reveal = useCallback((nextMark?: Mark) => {
+    setEvidence(shownId && nextMark ? { jobId: shownId, mark: nextMark } : undefined)
   }, [shownId])
-  function show(next: typeof panel) {
+
+  function show(next: InspectorView) {
     setPanel(next === 'results' && latest ? 'chat' : next)
-    select(sourceId, next === 'results' ? latest?.id : undefined)
+    if (source) select(source.documentId, next === 'results' ? latest?.id : undefined)
   }
-  const jobSchema = schemas.find(s => s.id === job?.inputs.schemaRevisionId)
+
   const pdfId = view === 'results' && job ? job.inputs.sourceRevisionId : source?.id
-  const target = destination(data, 'extract')
+
   function selectJob(j: JobSummary) {
+    if (!j.documentId) return
     const current = sources.find(s => s.documentId === j.documentId)
     if (!current) return
-    select(current.id, j.id)
-    setSchema(j.inputs.schemaRevisionId)
+    select(current.documentId, j.id)
+    const revRow = schemas.find(s => s.id === j.inputs.schemaRevisionId)
+    if (revRow?.extractionSchemaId) setSelectedSchemaId(revRow.extractionSchemaId)
   }
+
   function importFiles(files?: Ticket[]) {
     work('Importing PDFs…', async () => {
       const picked = files ?? await call<Ticket[]>('choosePDF')
       if (!picked.length) return
       await call('weights', { ocr, ocrModel })
       const failures = []
-      let first = ''
+      let firstDocId = ''
       for (const { ticket, name } of picked) {
         try {
-          const saved = await call<{ id: string }>('importPDF', { projectId, ticket, ocr, ocrModel })
-          first ||= saved.id
+          const saved = await call<{ id: string; documentId?: string }>('importPDF', { projectId, ticket, ocr, ocrModel })
+          firstDocId ||= saved.documentId ?? saved.id
         } catch (reason) { failures.push(name + ' · ' + explain(reason)) }
       }
-      if (first && sourceId) select(first)
+      if (firstDocId && documentId) select(firstDocId)
       if (failures.length) return failures.join(' · ')
       return picked.length === 1 ? 'PDF imported.' : picked.length + ' PDFs imported.'
     })
   }
+
   const receive = useEffectEvent((files: Ticket[]) => importFiles(files))
   useEffect(() => bindDrop(onDrop, receive, () => !!document.querySelector('dialog[open]')), [])
-  function admit(mode: 'sample' | 'batch' | 'single') {
-    if (!source || !schema || !definition?.recordScope || !target) return
-    const list = mode === 'batch' ? sources : [source]
+
+  // Direct extraction admission with zero per-send modal friction (P1 Web parity).
+  async function admitExtraction(
+    mode: 'single' | 'sample' | 'batch',
+    schemaRevisionId: string,
+    sourceRevisionIds: readonly string[],
+  ) {
+    const target = destination(data, 'extract')
+    if (!target) throw Error('connection_missing')
     const request = crypto.randomUUID()
-    const sourceIds = list.map(s => s.id)
-    open({
-      kind: 'admit', target: { ...target }, names: list.map(s => s.name), description: definition.recordDescription,
-      revision: schemas.indexOf(schema) + 1, scope: definition.recordScope,
-      perform: async target => {
-        const ids = await call<string[]>('admit', { request, mode, projectId, schemaId: schema.id, sourceIds, target })
-        select(source.id, batchJobForSource(sourceIds, ids, source.id))
-      },
+    const ids = await call<string[]>('admit', {
+      request,
+      mode,
+      projectId,
+      schemaId: schemaRevisionId,
+      sourceIds: [...sourceRevisionIds],
+      target,
     })
+    refresh?.()
+    if (source) {
+      const matched = batchJobForSource(sourceRevisionIds, ids, source.id)
+      if (matched) select(source.documentId, matched)
+    }
   }
-  function resume(job: JobSummary) {
-    const sent = jobSchema?.definition as SavedSchemaDefinition | undefined
-    open({
-      kind: 'resume', id: job.id, target: { ...job.inputs.target }, unknown: job.unknown, names: [job.inputs.sourceName],
-      description: sent?.recordDescription ?? '',
-      revision: jobSchema && schemas.indexOf(jobSchema) + 1, scope: sent?.recordScope,
-    })
+
+  async function controlExtraction(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop') {
+    if (action === 'pause') {
+      await call('control', { id: targetJob.id, intent: 'PAUSE' })
+      refresh?.()
+      return
+    }
+    if (action === 'stop') {
+      open({ kind: 'stop', id: targetJob.id })
+      return
+    }
+    // Resume / Retry: run directly when unknown === 0 and target unchanged; gate ONLY when unknown > 0 or target changed/missing.
+    const currentTarget = destination(data, 'extract')
+    if (needsResumeConsent(targetJob, currentTarget)) {
+      const jobSchema = schemas.find(s => s.id === targetJob.inputs.schemaRevisionId)
+      const sent = jobSchema?.definition as SavedSchemaDefinition | undefined
+      open({
+        kind: 'resume',
+        id: targetJob.id,
+        target: { ...targetJob.inputs.target },
+        unknown: targetJob.unknown,
+        names: [targetJob.inputs.sourceName],
+        description: sent?.recordDescription ?? '',
+        revision: jobSchema ? (jobSchema.revisionNumber ?? schemas.indexOf(jobSchema) + 1) : undefined,
+        scope: sent?.recordScope,
+      })
+      return
+    }
+    await call('resume', { id: targetJob.id, confirmedUnknown: false })
+    refresh?.()
   }
-  const workflow = workflowActionsState({ schema, sourceId, jobs })
-  const approve = (id: string) => workflow.hasTrial(id) ?
-    <Button size="sm" onClick={() => work('Approving…', () => call('approveSchema', { id }))}>Approve template</Button> :
-    <small>Try this draft on a PDF before approving it.</small>
-  const unavailable = (id: string) => hasOpenJob(jobs, id)
-  const controls = job ? jobControls(job) : undefined
-  const blocked = !source || !definition?.recordScope || unavailable(source.id)
-  const admitDisabled = !!busy || !target || blocked
-  function reprocess(id: string, useOcr: boolean, selectedOcr: OcrModel = ocrModel) {
+
+  function reprocess(sourceRevisionId: string, useOcr: boolean, selectedOcr: OcrModel = ocrModel) {
     work('Reading PDF…', async () => {
       await call('weights', { ocr: useOcr, ocrModel: selectedOcr })
-      const saved = await call<{ id: string }>('reprocess', { id, ocr: useOcr, ocrModel: selectedOcr })
+      await call<{ id: string; documentId?: string }>('reprocess', { id: sourceRevisionId, ocr: useOcr, ocrModel: selectedOcr })
       close()
-      if (sourceId) select(saved.id)
+      // Tab and selection stay keyed by stable documentId, so the open tab never drops on reprocess.
     })
   }
-  const edit = (initial?: SavedSchemaDefinition) => open({ kind: 'template', initial })
-  const advice = <Advice projectId={projectId} scope={definition?.recordScope ?? null} edit={edit}/>
-  const template = <Template schema={schema} source={source} select={setSchema} create={() => edit()}
-    edit={edit} chat={() => sourceId ? show('chat') : open({ kind: 'chat' })} approve={approve}
-    admit={admit} reprocess={reprocess} unavailable={unavailable}/>
+
   const ocrOptions = ocrEngineOptions(data.modelInventory)
   const localOcr = (
     <div className="flex flex-wrap items-center gap-2">
       <label className="flex cursor-pointer items-center gap-1.5">
-        <input type="checkbox" className="accent-accent" checked={ocr} onChange={e => setOcr(e.target.checked)}/>Local OCR
+        <input type="checkbox" className="accent-accent" checked={ocr} onChange={e => setOcr(e.target.checked)} />Local OCR
       </label>
       {ocr && (
         <select
@@ -324,113 +371,111 @@ function Board({ projectId, sourceId, activeDocumentId, jobId, select, onHome, o
       )}
     </div>
   )
+
   function runs(entries: JobSummary[]) {
     return (
-        <nav aria-label="Extractions" className="mt-3 divide-y divide-line">
-          {entries.map((j, i) => <button key={j.id}
-            className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 rounded-control px-2 py-3 text-left text-compact text-ink hover:bg-surface-muted"
-            disabled={!!busy} onClick={() => selectJob(j)}>
-            <span className="min-w-0 flex-1 truncate font-semibold" title={j.inputs.sourceName}>{j.inputs.sourceName}</span>
-            <span className="text-ink-muted">{j.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} {entries.length - i} · {j.inputs.mode === 'sample' && 'Trial · '}<span className="capitalize">{jobStatus(j).toLowerCase()}</span></span>
-          </button>)}
-          {!entries.length && <p className="py-4 text-center text-compact text-ink-muted">No extractions yet.</p>}
-        </nav>
+      <nav aria-label="Extractions" className="mt-3 divide-y divide-line">
+        {entries.map((j, i) => <button key={j.id}
+          className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 rounded-control px-2 py-3 text-left text-compact text-ink hover:bg-surface-muted"
+          onClick={() => selectJob(j)}>
+          <span className="min-w-0 flex-1 truncate font-semibold" title={j.inputs.sourceName}>{j.inputs.sourceName}</span>
+          <span className="text-ink-muted">{j.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} {entries.length - i} · {j.inputs.mode === 'sample' && 'Trial · '}<span className="capitalize">{jobStatus(j).toLowerCase()}</span></span>
+        </button>)}
+        {!entries.length && <p className="py-4 text-center text-compact text-ink-muted">No extractions yet.</p>}
+      </nav>
     )
   }
+
+  const projectName = data.projects.find(p => p.id === projectId)!.name
+
   return <>
-    {!sourceId ? <Project
-      data={data} projectId={projectId} activeDocumentId={activeDocumentId} openDocument={select} onHome={onHome}
-      onExtract={id => { setSchema(''); setPanel('schema'); setRailOpen(true); select(id) }}
-      onImport={() => importFiles()} onReprocess={id => open({ kind: 'reprocess', id })}
+    {!source ? <Project
+      data={data}
+      projectId={projectId}
+      activeDocumentId={activeDocumentId}
+      openDocument={docId => { setPanel('chat'); setRailOpen(true); select(docId) }}
+      onOpenTemplate={extractionSchemaId => {
+        setSelectedSchemaId(extractionSchemaId)
+        const targetDoc = sources.find(s => s.documentId === activeDocumentId) ?? sources[0]
+        if (targetDoc) {
+          setPanel('schema')
+          setRailOpen(true)
+          select(targetDoc.documentId)
+        }
+      }}
+      onRunBatch={(schemaRevisionId, sourceRevisionIds) => admitExtraction('batch', schemaRevisionId, sourceRevisionIds)}
+      onHome={onHome}
+      onImport={() => importFiles()}
+      onReprocess={sourceRevId => open({ kind: 'reprocess', id: sourceRevId })}
       modelControls={
         <div className="mt-2 flex flex-wrap items-center justify-end gap-3 text-compact text-ink-muted">
           {localOcr}
-          <Button size="sm" onClick={() => open({ kind: 'models' })}>PDF models{preparation?.state === 'downloading' && ' · ' + Math.floor(100 * preparation.bytes / preparation.total) + '%'}</Button>
+          <Button size="sm" onClick={() => open({ kind: 'models' })}>
+            PDF models{preparation?.state === 'downloading' && ' · ' + Math.floor(100 * preparation.bytes / preparation.total) + '%'}
+          </Button>
         </div>
       }
-      templates={template}
       runs={runs(jobs)}
     /> : <div className="flex h-full min-h-0 min-w-0 bg-canvas">
-      {pdfId && <Pdf key={pdfId} id={pdfId} mark={mark} selection={selection} railOpen={railOpen}/>}
+      {pdfId && <Pdf key={pdfId} id={pdfId} mark={mark} selection={selection} railOpen={railOpen} />}
       {column && createPortal(
         <Inspector
-          open={railOpen} onToggle={() => setRailOpen(current => !current)}
-          projectName={data.projects.find(p => p.id === projectId)!.name}
-          view={view} onView={show} schema={schema} job={job}
-          chat={<div className="flex h-full min-h-0 flex-col">{advice}</div>}
-          template={template}
-          results={job && controls ? <div className="flex h-full min-h-0 flex-col">
-            <section aria-label="Extraction" className="max-h-[36%] shrink-0 overflow-y-auto border-b border-line px-3.5 py-2 text-compact text-ink-muted">
-              <div className="flex items-center justify-between gap-2">
-                <strong className="capitalize text-ink">{controls.status.toLowerCase()}</strong>
-                <span>{job.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} · v{job.version}</span>
-              </div>
-              <p className="truncate" title={job.inputs.target.baseUrl}>{job.inputs.target.model} · {job.inputs.target.baseUrl}</p>
-              {job.error && <p className="text-danger">{explain(job.error)}</p>}
-              <div className="mt-1 flex flex-wrap items-center gap-1 empty:hidden">
-                {controls.canPause &&
-                  <Button size="sm" onClick={() => work('Pausing…', () => call('control', { id: job.id, intent: 'PAUSE' }))}>Pause</Button>}
-                {controls.canResume &&
-                  <Button size="sm" onClick={() => resume(job)}>Resume</Button>}
-                {controls.canStop &&
-                  <Button size="sm" variant="outline-danger" onClick={() => open({ kind: 'stop', id: job.id })}>Stop</Button>}
-                {jobSchema && !jobSchema.approved && job.state === 'complete' && approve(jobSchema.id)}
-              </div>
-            </section>
-            <div className="flex min-h-0 flex-1 flex-col"><Review key={job.id} job={job} mark={reveal} selection={selection}/></div>
-          </div> : <p className="p-4 text-secondary text-ink-muted">No results yet.</p>}
-          history={runs(jobs.filter(j => j.documentId === source?.documentId))}
-          actions={<>
-            {workflow.showCreate && <Button variant="positive" disabled={!!busy} onClick={() => edit()}>Create template</Button>}
-            {workflow.showTry &&
-              <Button variant="positive" disabled={admitDisabled} onClick={() => admit('sample')}>Try template</Button>}
-            {workflow.showRun &&
-              <Button variant="positive" disabled={admitDisabled} onClick={() => admit('single')}><PlayGlyph />Run extraction</Button>}
-          </>}
-          repeat={workflow.showRerun && (
-            <Button className="size-9 !p-0 [&>svg]:size-5" aria-label="Re-run extraction" title="Re-run extraction"
-              disabled={admitDisabled} onClick={() => admit('single')}><RerunExtractionGlyph /></Button>
-          )}
+          open={railOpen}
+          onToggle={() => setRailOpen(current => !current)}
+          projectId={projectId}
+          projectName={projectName}
+          source={source}
+          view={view}
+          onView={show}
+          selectedSchemaId={selectedSchemaId}
+          onSelectSchema={setSelectedSchemaId}
+          job={job}
+          latestJob={latest}
+          selection={selection}
+          mark={reveal}
+          onAdmit={admitExtraction}
+          onControl={controlExtraction}
+          onOpenDocument={(docId, nextJobId) => {
+            setPanel(nextJobId ? 'results' : 'chat')
+            select(docId, nextJobId)
+          }}
+          onOpenProject={() => select('')}
+          history={runs(jobs.filter(j => j.documentId === source.documentId))}
         />,
         column,
       )}
     </div>}
-    {(dialog?.kind === 'chat' || dialog?.kind === 'template') && (
-      <ModalDialog ariaLabel={dialog.kind === 'chat' ? 'Project chat' : 'Template'} onDismiss={close} dismissDisabled={!!busy}
-        className="m-auto h-[min(90dvh,48rem)] w-full max-w-xl rounded-card border border-line bg-surface text-ink backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]">
-        <Panel bodyClassName="flex min-h-0 flex-1 flex-col"
-          header={<>
-            <h2 className="text-content font-semibold">{dialog.kind === 'chat' ? 'Project chat' : dialog.initial ? 'Edit template' : 'Create template'}</h2>
-            <Button disabled={!!busy} onClick={close}>{dialog.kind === 'chat' ? 'Close' : 'Cancel'}</Button>
-          </>}
-          footer={error && <p className="text-compact text-danger" role="alert">{error}</p>}>
-          {dialog.kind === 'chat' ? advice : <Editor projectId={projectId} initial={dialog.initial}
-            select={id => { setSchema(id); if (sourceId) show('schema'); close() }}/>}
-        </Panel>
-      </ModalDialog>
+    {dialog?.kind === 'models' && (
+      <Dialog title="PDF models" close={close}>
+        <Models onOpenWizard={onOpenWizard ? () => { close(); onOpenWizard() } : undefined} />
+      </Dialog>
     )}
-    {dialog?.kind === 'models' && <Dialog title="PDF models" close={close}><Models onOpenWizard={onOpenWizard ? () => { close(); onOpenWizard() } : undefined}/></Dialog>}
-    {dialog?.kind === 'reprocess' && <Dialog title="Reprocess PDF" close={close}
-      confirm={{ label: 'Reprocess', run: () => reprocess(dialog.id, ocr) }}>
-      <p>Read the local copy of {sources.find(s => s.id === dialog.id)?.name} again. Previous extractions will keep their original sources.</p>
-      {localOcr}
-    </Dialog>}
-    {(dialog?.kind === 'admit' || dialog?.kind === 'resume') &&
-      <Consent key={dialog.kind === 'resume' ? dialog.id : dialog.kind} send={dialog} close={close}/>}
-    {dialog?.kind === 'stop' && <Dialog title="Stop extraction?" close={close} confirm={{
-      label: 'Confirm stop', danger: true,
-      run: () => work('Stopping extraction…', async () => {
-        await call('control', { id: dialog.id, intent: 'STOP' })
-        close()
-      }),
-    }}>
-      <p>Stopping is permanent. You cannot resume this extraction. Saved results and corrections will be kept.</p>
-    </Dialog>}
+    {dialog?.kind === 'reprocess' && (
+      <Dialog title="Reprocess PDF" close={close} confirm={{ label: 'Reprocess', run: () => reprocess(dialog.id, ocr) }}>
+        <p>Read the local copy of {sources.find(s => s.id === dialog.id)?.name} again. Previous extractions will keep their original sources.</p>
+        {localOcr}
+      </Dialog>
+    )}
+    {dialog?.kind === 'resume' && <Consent key={dialog.id} send={dialog} close={close} />}
+    {dialog?.kind === 'stop' && (
+      <Dialog title="Stop extraction?" close={close} confirm={{
+        label: 'Confirm stop',
+        danger: true,
+        run: () => {
+          void call('control', { id: dialog.id, intent: 'STOP' }).then(() => {
+            refresh?.()
+            close()
+          })
+        },
+      }}>
+        <p>Stopping is permanent. You cannot resume this extraction. Saved results and corrections will be kept.</p>
+      </Dialog>
+    )}
   </>
 }
 
 export default function App() {
-  const [data, setData] = useState<WorkspaceState>()
+  const [data, setData] = useState<DesktopWorkspaceState>()
   const [projectId, setProject] = useState('')
   const [documentId, setDocument] = useState('')
   const [jobId, setJob] = useState('')
@@ -447,15 +492,17 @@ export default function App() {
   const [busy, setBusy] = useState(''), [error, setError] = useState(''), [notice, setNotice] = useState('')
   const [revision, update] = useState(0)
   const lock = useRef(false)
+  const refresh = useCallback(() => update(v => v + 1), [])
+
   useEffect(() => {
     hardwareMounted.current = true
     return () => { hardwareMounted.current = false }
   }, [])
-  const loadHardware = useCallback(async (refresh: boolean) => {
+  const loadHardware = useCallback(async (refreshProbe: boolean) => {
     const seq = ++hardwareSeq.current
     setHardwareLoading(true)
     try {
-      const raw = await call<unknown>('hardware', refresh ? { refresh: true } : {})
+      const raw = await call<unknown>('hardware', refreshProbe ? { refresh: true } : {})
       if (!hardwareMounted.current || hardwareSeq.current !== seq) return
       const parsed = parseHardwareReport(raw)
       if (parsed) {
@@ -503,7 +550,7 @@ export default function App() {
           setArchive(status)
           if (status.recovery || status.restart) return
         }
-        const next = await call<WorkspaceState>('state', projectId ? { projectId } : {})
+        const next = await call<DesktopWorkspaceState>('state', projectId ? { projectId } : {})
         if (!alive) return
         if (projectId && !next.projects.some(p => p.id === projectId)) { setProject(''); setDocument(''); setJob('') }
         setData(next)
@@ -515,16 +562,16 @@ export default function App() {
     return () => { alive = false; clearTimeout(timer) }
   }, [projectId, revision, busy])
   const panel = archive && <Archive status={archive} active={!!data?.active} close={() => open(undefined)}
-    refresh={() => { open(undefined); setArchive(undefined); setData(undefined); update(v => v + 1) }}/>
+    refresh={() => { open(undefined); setArchive(undefined); setData(undefined); update(v => v + 1) }} />
   if (archive?.recovery || archive?.restart) return panel
   if (!data) return <main className="grid h-dvh place-content-center gap-2 text-secondary"><p>{error || 'Opening archive…'}</p>{error && <Button onClick={() => update(v => v + 1)}>Retry</Button>}</main>
   const project = data.projects.find(p => p.id === projectId)
-  const select = (source = '', job = '') => {
-    setDocument(source); setJob(job)
+  const select = (nextDocumentId = '', nextJobId = '') => {
+    setDocument(nextDocumentId); setJob(nextJobId)
   }
-  const choose = (id: string, documentId = '') => {
+  const choose = (id: string, nextDocumentId = '') => {
     setProject(id)
-    select(documentId)
+    select(nextDocumentId)
     open(undefined); setError(''); setNotice('')
   }
   const connect = () => { setError(''); setNotice(''); open('connections') }
@@ -545,27 +592,25 @@ export default function App() {
       return { ...prev, codexRuntime: snapshot, active: prev.active || busyNow }
     })
   }, [])
-  return <Session.Provider value={{ data, busy, error, notice, work, connect, applyCodexRuntime, hardware, hardwareLoading, refreshHardware }}>
-    <div className="contents" inert={!!busy}>
+  return <Session.Provider value={{ data, busy, error, notice, work, refresh, connect, applyCodexRuntime, hardware, hardwareLoading, refreshHardware }}>
     <Shell panels={<div ref={setColumn} data-project-chat className="relative flex min-h-0 shrink-0" />}
-      data={data} projectId={projectId} sourceId={documentId} onProject={choose} onConfigure={connect}
+      data={data} projectId={projectId} documentId={documentId} onProject={choose} onConfigure={connect}
       session={!data.connections.length ? <div className="min-w-0 flex-1">
         {!data.projects.length && <button className="mb-3 cursor-pointer text-secondary font-semibold text-accent"
           onClick={connect} title="Sign in with Codex or configure an API key connection.">Configure Codex</button>}
         {settings}
       </div> : settings}>
       {active => project && data.projectId === projectId ? <Board key={project.id} activeDocumentId={active} column={column}
-        projectId={project.id} sourceId={documentId} jobId={jobId} select={select} onHome={() => choose('')}
+        projectId={project.id} documentId={documentId} jobId={jobId} select={select} onHome={() => choose('')}
         onOpenWizard={openWizard}
       /> : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
     </Shell>
-    </div>
     {!dialog && !showWizard && (busy || error || notice) && <div className="fixed bottom-4 left-1/2 z-40 max-w-lg -translate-x-1/2">
       <Toast message={busy || (error ? <span role="alert" className="text-danger">{error}</span> : notice)}
-        action={busy ? undefined : { label: 'Dismiss', onAction: () => { setError(''); setNotice('') } }}/>
+        action={busy ? undefined : { label: 'Dismiss', onAction: () => { setError(''); setNotice('') } }} />
     </div>}
     {dialog === 'archive' && panel}
-    {dialog === 'connections' && <Dialog title="Configure models" close={() => open(undefined)}><Connections/></Dialog>}
-    {showWizard && <SetupWizard onClose={() => { setWizardOpen(false); setWizardDismissed(true) }}/>}
+    {dialog === 'connections' && <Dialog title="Configure models" close={() => open(undefined)}><Connections /></Dialog>}
+    {showWizard && <SetupWizard onClose={() => { setWizardOpen(false); setWizardDismissed(true) }} />}
   </Session.Provider>
 }

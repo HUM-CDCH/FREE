@@ -2,7 +2,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { fixture, definition } from './archive.mts'
-import { approveSample, parseDraft } from '../src/definition.ts'
+import { DefinitionStore, parseDraft, validateExecutableDefinition } from '../src/definition.ts'
+import { directory } from '../src/directory.ts'
+import { Reviews } from '../src/reviews.ts'
+
 const first = {
   id: 'a',
   name: 'id',
@@ -10,91 +13,370 @@ const first = {
   recordIdentity: true,
   description: 'Unique',
   descriptionSource: 'suggested',
-}
+} as const
+
 const nested = {
-  recordScope: 'records',
+  recordScope: 'records' as const,
   recordDescription: '  Book ',
   schemaNodes: [
     first,
-    { id: 'b', name: 'chapter', type: 'object', children: [{ id: 'b1', name: 'id', type: 'integer' }] },
-    { id: 'c', name: 'pages', type: 'array', children: [{ id: 'c1', name: 'id', type: 'string' }] },
-    { id: 'd', name: 'tags', type: 'array', itemType: 'integer' },
+    { id: 'b', name: 'chapter', type: 'object' as const, children: [{ id: 'b1', name: 'id', type: 'integer' as const }] },
+    { id: 'c', name: 'pages', type: 'array' as const, children: [{ id: 'c1', name: 'id', type: 'string' as const }] },
+    { id: 'd', name: 'tags', type: 'array' as const, itemType: 'integer' as const },
+    { id: 'e', name: 'status', type: 'string' as const, allowedValues: ['open', 'closed'] },
+    { id: 'f', name: 'source_file', type: 'string' as const, valueSource: 'source-filename' as const },
+    { id: 'g', name: 'total', type: 'number' as const, evidencePolicy: 'derived' as const, calculation: 'sum' as const },
   ],
 }
-test('Manual, suggested and nested drafts keep metadata, are immutable and trim names', () => {
+
+test('parseDraft preserves rich metadata, allows WIP drafts, is immutable, and trims names', () => {
   const orig = structuredClone(nested)
   assert.deepEqual(parseDraft(definition), definition)
   assert.deepEqual(parseDraft(nested), { ...nested, recordDescription: 'Book' })
   assert.deepEqual(nested, orig)
+
   const normalized = parseDraft({ ...nested, schemaNodes: [{ ...first, name: '  id  ' }] })
   assert.deepEqual(normalized.schemaNodes, [first])
+
+  // WIP drafts are accepted: null or omitted recordScope, empty schemaNodes, empty container children, duplicate siblings
+  assert.deepEqual(parseDraft({ recordDescription: 'Draft', schemaNodes: [] }), {
+    recordDescription: 'Draft',
+    schemaNodes: [],
+    recordScope: null,
+  })
+  assert.deepEqual(
+    parseDraft({ recordScope: null, recordDescription: 'Draft', schemaNodes: [{ id: 'g', name: 'group', type: 'object', children: [] }] }),
+    { recordScope: null, recordDescription: 'Draft', schemaNodes: [{ id: 'g', name: 'group', type: 'object', children: [] }] },
+  )
+  assert.equal(
+    parseDraft({
+      recordScope: 'document',
+      recordDescription: 'Draft',
+      schemaNodes: [
+        { id: 'f1', name: 'title', type: 'string' },
+        { id: 'f2', name: 'title', type: 'string' },
+      ],
+    }).schemaNodes.length,
+    2,
+  )
 })
+
 for (const [i, raw] of [
   null,
   {},
   [],
-  { ...definition, recordScope: null },
   { ...definition, recordDescription: ' ' },
   { ...definition, x: 1 },
-  ...[
-    [],
-    [{ ...first, id: ' ' }],
-    [{ ...first, name: ' ' }],
-    [{ id: 'a', type: 'object', name: 'a', children: [] }],
-    [{ id: 'a', type: 'array', name: 'a', children: [] }],
-    [first, { id: 'x', name: ' id ', type: 'number' }],
-    [first, { id: 'a', name: 'year', type: 'string' }],
-    [first, { id: 'r', name: 'nest', type: 'object', children: [{ id: 'a', name: 'ok', type: 'number' }] }],
-    ...['constructor', 'prototype', '__proto__'].map((name) => [
-      { id: 'r', name: 'nest', type: 'object', children: [{ id: 'f', name, type: 'string' }] },
-    ]),
-  ].map((schemaNodes) => ({ ...definition, schemaNodes })),
-].entries())
-  test('Rejects bad schema ' + i, () => assert.throws(() => parseDraft(raw), /invalid_schema|duplicate/))
-const catalog = { ...definition, recordScope: 'records' }
-function sample(t, options = {}) {
-  const { lib, q, db } = fixture(t),
-    project = lib.create('Keep'),
-    schema = lib.saveSchema(project.id, catalog)
-  const inputs = {
-    projectId: project.id,
-    sourceRevisionId: randomUUID(),
-    generation: 'g',
-    selectionId: randomUUID(),
-    schemaRevisionId: schema.id,
-    strategy: 'CATALOG',
-    model: 'test',
-    mode: 'sample',
-    schema: catalog,
-    ...options,
+  { ...definition, schemaNodes: [{ ...first, id: ' ' }] },
+  { ...definition, schemaNodes: [{ ...first, name: ' ' }] },
+  { ...definition, schemaNodes: [first, { id: 'a', name: 'year', type: 'string' }] },
+  { ...definition, schemaNodes: [first, { id: 'r', name: 'nest', type: 'object', children: [{ id: 'a', name: 'ok', type: 'number' }] }] },
+].entries()) {
+  test('parseDraft rejects structurally invalid draft ' + i, () =>
+    assert.throws(() => parseDraft(raw), /invalid_schema/),
+  )
+}
+
+test('validateExecutableDefinition enforces recordScope, leaf fields, non-empty groups, unique names, and forbidden keys', () => {
+  assert.deepEqual(validateExecutableDefinition(definition), definition)
+  assert.deepEqual(validateExecutableDefinition(nested), { ...nested, recordDescription: 'Book' })
+
+  assert.throws(() => validateExecutableDefinition({ ...definition, recordScope: null }), /missing_scope/)
+  assert.throws(() => validateExecutableDefinition({ ...definition, schemaNodes: [] }), /invalid_schema/)
+  assert.throws(
+    () => validateExecutableDefinition({ ...definition, schemaNodes: [{ id: 'g', name: 'group', type: 'object', children: [] }] }),
+    /invalid_schema/,
+  )
+  assert.throws(
+    () => validateExecutableDefinition({ ...definition, schemaNodes: [{ id: 'g', name: 'items', type: 'array', children: [] }] }),
+    /invalid_schema/,
+  )
+  assert.throws(
+    () =>
+      validateExecutableDefinition({
+        ...definition,
+        schemaNodes: [first, { id: 'x', name: ' id ', type: 'number' }],
+      }),
+    /duplicate/,
+  )
+  for (const forbidden of ['constructor', 'prototype', '__proto__', '_description']) {
+    assert.throws(
+      () =>
+        validateExecutableDefinition({
+          ...definition,
+          schemaNodes: [{ id: 'r', name: 'nest', type: 'object', children: [{ id: 'f', name: forbidden, type: 'string' }] }],
+        }),
+      /invalid_schema/,
+    )
   }
-  const run = (final = true) => {
+})
+
+const catalog = { ...definition, recordScope: 'records' as const }
+
+function setupTemplate(t, options: { mode?: 'sample' | 'single' | 'batch'; schemaOverride?: unknown; withValue?: boolean } = {}) {
+  const { lib, q, db, file } = fixture(t)
+  const store = new DefinitionStore(q)
+  const reviews = new Reviews(q)
+  const project = lib.create('Keep')
+  const rev = store.initializeSchemaRevision({
+    projectId: project.id,
+    name: 'Catalog Template',
+    origin: 'suggestion',
+    summary: 'Initial suggestion',
+    definition: catalog,
+  })
+
+  const runExtraction = (
+    opts: {
+      schemaRevisionId?: string
+      projectId?: string
+      sourceRevisionId?: string
+      mode?: 'sample' | 'single' | 'batch'
+      final?: boolean
+      schema?: unknown
+      withValue?: boolean
+    } = {},
+  ) => {
+    const selectionId = randomUUID()
+    const targetRevId = opts.schemaRevisionId ?? rev.id
+    const inputs = {
+      projectId: opts.projectId ?? project.id,
+      sourceRevisionId: opts.sourceRevisionId ?? randomUUID(),
+      generation: 'g',
+      selectionId,
+      schemaRevisionId: targetRevId,
+      strategy: 'CATALOG',
+      model: 'test',
+      mode: opts.mode ?? options.mode ?? 'single',
+      schema: opts.schema !== undefined ? opts.schema : (options.schemaOverride ?? catalog),
+    }
     q.admit(randomUUID(), inputs)
-    const job = q.claim()
+    const job = q.claim()!
+    const values = (opts.withValue ?? options.withValue)
+      ? [
+          {
+            id: 'val-1',
+            recordId: 'rec-1',
+            fieldId: 'one',
+            path: ['records', 0, 'title'],
+            modelValue: 'Atlante',
+            selectionId,
+            schemaRevisionId: targetRevId,
+            processing: 'saved',
+            grounding: 'ungrounded',
+            node: { id: 'one', type: 'string', name: 'title' },
+            evidence: [],
+            lineage: [],
+          },
+        ]
+      : []
+    const final = opts.final ?? true
     q.publish(
       job,
       1,
-      { answers: {}, snapshot: { records: [], values: [], coverage: { processingComplete: final } } },
+      {
+        answers: {},
+        snapshot: {
+          records: values.length ? [{ title: 'Atlante' }] : [],
+          values,
+          coverage: { processingComplete: final },
+        },
+      },
       final,
     )
     return job
   }
-  return { lib, q, db, project, schema, inputs, run, approve: () => approveSample(q, lib, schema.id) }
+
+  return { lib, q, db, file, store, reviews, project, rev, runExtraction }
 }
-test('Empty Catalog on same revision accepted after recovery and repeated approval', (t) => {
-  const { lib, q, schema, run, approve } = sample(t)
-  assert.throws(approve, /sample_required/)
-  run()
-  q.recover()
-  approve()
-  approve()
-  assert.equal(lib.schema(schema.id).approved, true)
-  assert.throws(() => approveSample(q, lib, randomUUID()))
+
+test('DefinitionStore CRUD: multi-template list, revisions, idempotent init, optimistic concurrency, rename, delete guard', (t) => {
+  const { q, lib } = fixture(t)
+  const store = new DefinitionStore(q)
+  const p = lib.create('Research')
+
+  const fixedSchemaId = randomUUID()
+  const rev1 = store.initializeSchemaRevision({
+    projectId: p.id,
+    extractionSchemaId: fixedSchemaId,
+    name: '  Initial Name  ',
+    origin: 'suggestion',
+    summary: 'Suggested from PDF',
+    sourceCoverage: { complete: true },
+    definition: { recordDescription: 'WIP', schemaNodes: [], recordScope: null },
+  })
+  assert.equal(rev1.extractionSchemaId, fixedSchemaId)
+  assert.equal(rev1.revisionNumber, 1)
+  assert.equal(rev1.origin, 'suggestion')
+  assert.equal(rev1.summary, 'Suggested from PDF')
+  assert.deepEqual(rev1.sourceCoverage, { complete: true })
+  assert.equal(rev1.recordScope, null)
+  assert.equal(rev1.approved, false)
+  assert.equal(rev1.stabilisedAt, null)
+
+  // Idempotent initialize for same extractionSchemaId returns existing latest.
+  const idempotent = store.initializeSchemaRevision({
+    projectId: p.id,
+    extractionSchemaId: fixedSchemaId,
+    origin: 'researcher-edit',
+    definition: catalog,
+  })
+  assert.deepEqual(idempotent, rev1)
+
+  // Append revision 2, inheriting sourceCoverage and setting recordScope.
+  const rev2 = store.appendSchemaRevision({
+    projectId: p.id,
+    extractionSchemaId: fixedSchemaId,
+    baseRevisionId: rev1.id,
+    origin: 'researcher-edit',
+    definition: catalog,
+  })
+  assert.equal(rev2.revisionNumber, 2)
+  assert.equal(rev2.recordScope, 'records')
+  assert.deepEqual(rev2.sourceCoverage, { complete: true })
+  assert.match(rev2.summary, /added|many records/i)
+
+  // Append revision 3 without recordScope key inherits head's recordScope and clears sourceCoverage when null.
+  const rev3 = store.appendSchemaRevision({
+    projectId: p.id,
+    extractionSchemaId: fixedSchemaId,
+    baseRevisionId: rev2.id,
+    origin: 'model-edit',
+    summary: 'Model added author',
+    sourceCoverage: null,
+    definition: {
+      recordDescription: 'Article',
+      schemaNodes: [
+        { id: 'one', type: 'string', name: 'title' },
+        { id: 'two', type: 'string', name: 'author' },
+      ],
+    },
+  })
+  assert.equal(rev3.revisionNumber, 3)
+  assert.equal(rev3.recordScope, 'records')
+  assert.equal(rev3.sourceCoverage, null)
+  assert.equal(rev3.origin, 'model-edit')
+
+  // Stale baseRevisionId throws revision_conflict.
+  assert.throws(
+    () =>
+      store.appendSchemaRevision({
+        projectId: p.id,
+        extractionSchemaId: fixedSchemaId,
+        baseRevisionId: rev1.id,
+        definition: catalog,
+      }),
+    /revision_conflict/,
+  )
+
+  // List revisions descending & get single revision.
+  const revisions = store.listSchemaRevisions(fixedSchemaId)
+  assert.deepEqual(revisions.map((r) => r.revisionNumber), [3, 2, 1])
+  assert.deepEqual(store.listSchemaRevisions(fixedSchemaId, 2).map((r) => r.revisionNumber), [3, 2])
+  assert.deepEqual(store.getSchemaRevision(rev2.id), rev2)
+
+  // Second template in the same project.
+  const otherRev = store.initializeSchemaRevision({
+    projectId: p.id,
+    name: 'Secondary',
+    definition: definition,
+  })
+  const summaries = store.listExtractionSchemas(p.id)
+  assert.equal(summaries.length, 2)
+  const firstSummary = summaries.find((s) => s.id === fixedSchemaId)!
+  assert.equal(firstSummary.name, 'Initial Name')
+  assert.equal(firstSummary.latestRevisionId, rev3.id)
+  assert.equal(firstSummary.latestRevisionNumber, 3)
+  assert.equal(firstSummary.latestFieldCount, 2)
+  assert.equal(firstSummary.hasStabilisedRevision, false)
+  assert.equal(firstSummary.extractionCount, 0)
+
+  // Rename validation and update.
+  assert.throws(() => store.renameExtractionSchema(fixedSchemaId, '   '), /invalid_request/)
+  assert.throws(() => store.renameExtractionSchema(fixedSchemaId, 'a'.repeat(121)), /invalid_request/)
+  const renamed = store.renameExtractionSchema(fixedSchemaId, '  Primary Codebook  ')
+  assert.equal(renamed.name, 'Primary Codebook')
+
+  // Delete succeeds when template has zero extractions.
+  store.deleteExtractionSchema(otherRev.extractionSchemaId)
+  assert.equal(store.listExtractionSchemas(p.id).length, 1)
+
+  // Admit a job referencing rev2 (an older revision of fixedSchemaId) -> delete must reject!
+  q.admit(randomUUID(), {
+    projectId: p.id,
+    sourceRevisionId: randomUUID(),
+    schemaRevisionId: rev2.id,
+    selectionId: randomUUID(),
+    strategy: 'CATALOG',
+    generation: 'g',
+    model: 'm',
+  })
+  assert.equal(store.listExtractionSchemas(p.id)[0].extractionCount, 1)
+  assert.throws(() => store.deleteExtractionSchema(fixedSchemaId), /extraction_schema_has_extractions/)
 })
+
+for (const mode of ['single', 'sample', 'batch'] as const) {
+  test(`first approval requires finalized review (${mode} mode) and allows immediate sibling re-approval`, (t) => {
+    const { store, reviews, project, rev, runExtraction } = setupTemplate(t, { mode, withValue: true })
+
+    // No extractions yet -> rejected.
+    assert.throws(() => store.stabiliseSchemaRevision(rev.id), /schema_not_ready_to_stabilise/)
+
+    // Completed extraction WITHOUT finalized review -> still rejected!
+    const job = runExtraction()
+    assert.throws(() => store.stabiliseSchemaRevision(rev.id), /schema_not_ready_to_stabilise/)
+
+    // Decide the value and finalize review -> first approval succeeds!
+    reviews.decide(job.id, 1, 0, 'val-1', { action: 'APPROVED' })
+    reviews.finalize(job.id, 1, 1)
+
+    const stabilised = store.stabiliseSchemaRevision(rev.id)
+    assert.equal(stabilised.approved, true)
+    assert.ok(stabilised.stabilisedAt?.endsWith('Z'))
+
+    // Idempotent repeat preserves original stabilisedAt.
+    const repeated = store.stabiliseSchemaRevision(rev.id)
+    assert.equal(repeated.stabilisedAt, stabilised.stabilisedAt)
+
+    // Appending a sibling revision allows immediate re-approval without a new extraction or review!
+    const rev2 = store.appendSchemaRevision({
+      projectId: project.id,
+      extractionSchemaId: rev.extractionSchemaId,
+      baseRevisionId: rev.id,
+      definition: { ...catalog, recordDescription: 'Updated Catalog' },
+    })
+    assert.equal(rev2.approved, false)
+    const reapproved = store.stabiliseSchemaRevision(rev2.id)
+    assert.equal(reapproved.approved, true)
+    assert.ok(reapproved.stabilisedAt?.endsWith('Z'))
+
+    // A different template in the same project still requires its own finalized review!
+    const separate = store.initializeSchemaRevision({
+      projectId: project.id,
+      name: 'Second Template',
+      definition: catalog,
+    })
+    assert.throws(() => store.stabiliseSchemaRevision(separate.id), /schema_not_ready_to_stabilise/)
+  })
+}
+
+test('first approval rejects review invalidated by subsequent correction after finalization', (t) => {
+  const { store, reviews, rev, runExtraction } = setupTemplate(t, { mode: 'single', withValue: true })
+  const job = runExtraction()
+  reviews.decide(job.id, 1, 0, 'val-1', { action: 'APPROVED' })
+  reviews.finalize(job.id, 1, 1)
+  // Subsequent edit invalidates the finalized review until re-finalized.
+  reviews.decide(job.id, 1, 1, 'val-1', { action: 'PENDING' })
+  assert.throws(() => store.stabiliseSchemaRevision(rev.id), /schema_not_ready_to_stabilise/)
+
+  reviews.decide(job.id, 1, 2, 'val-1', { action: 'EDITED', value: 'Corrected' })
+  reviews.finalize(job.id, 1, 3)
+  assert.equal(store.stabiliseSchemaRevision(rev.id).approved, true)
+})
+
 for (const kind of [
   'wrong revision',
   'wrong project',
-  'wrong mode',
   'partial',
   'without head',
   'different selection',
@@ -102,13 +384,16 @@ for (const kind of [
   'bad schema',
   'broken snapshot',
 ]) {
-  test('Cannot approve ' + kind, (t) => {
-    const { lib, q, db, project, schema, inputs, run, approve } = sample(t)
-    if (kind === 'wrong revision') inputs.schemaRevisionId = lib.saveSchema(project.id, catalog).id
-    if (kind === 'wrong project') inputs.projectId = lib.create('Other').id
-    if (kind === 'wrong mode') inputs.mode = 'batch'
-    if (kind === 'bad schema') inputs.schema = { ...catalog, recordDescription: 'Changed' }
-    const j = run(kind !== 'partial')
+  test('stabiliseSchemaRevision rejects tampered/incomplete extraction: ' + kind, (t) => {
+    const { lib, db, store, reviews, project, rev, runExtraction } = setupTemplate(t, { mode: 'single' })
+    const otherRev = store.initializeSchemaRevision({ projectId: project.id, definition: catalog })
+    const j = runExtraction({
+      schemaRevisionId: kind === 'wrong revision' ? otherRev.id : rev.id,
+      projectId: kind === 'wrong project' ? lib.create('Other').id : project.id,
+      schema: kind === 'bad schema' ? { ...catalog, recordDescription: 'Changed' } : catalog,
+      final: kind !== 'partial',
+    })
+    if (kind !== 'partial') reviews.finalize(j.id, 1, 0)
     if (kind === 'without head') db.prepare('UPDATE job SET version=0 WHERE id=?').run(j.id)
     if (kind === 'different selection')
       db.prepare("UPDATE selection SET inputs=json_set(inputs,'$.selectionId','other') WHERE job=?").run(j.id)
@@ -118,7 +403,60 @@ for (const kind of [
       db.prepare(
         "UPDATE checkpoint SET header=json_set(header,'$.snapshot.coverage.processingComplete',json('false')) WHERE job=?",
       ).run(j.id)
-    assert.throws(approve)
-    assert.equal(!!lib.schema(schema.id).approved, false)
+
+    assert.throws(
+      () => store.stabiliseSchemaRevision(rev.id),
+      kind === 'broken snapshot' ? /Checkpoint digest mismatch|schema_not_ready_to_stabilise/ : /schema_not_ready_to_stabilise/,
+    )
+    assert.equal(store.getSchemaRevision(rev.id).approved, false)
   })
 }
+
+test('directory returns stable documentId across reprocess and reflects finalized review & sibling stabilisation', async (t) => {
+  const { lib, db, file, store, reviews, project, rev, runExtraction } = setupTemplate(t, { mode: 'single', withValue: true })
+  const source1 = await lib.importPDF(project.id, file)
+
+  let dir = directory(db)
+  assert.deepEqual(dir.projectSources, [
+    { projectId: project.id, documentId: source1.documentId, id: source1.id, name: source1.name },
+  ])
+  assert.equal(dir.projects[0].summary.phase, 'pilot')
+  assert.equal(dir.projects[0].summary.currentSchemaRevisionReviewed, false)
+
+  // Completed unreviewed single extraction does NOT flip currentSchemaRevisionReviewed.
+  const job = runExtraction({ sourceRevisionId: source1.id })
+  dir = directory(db)
+  assert.equal(dir.projects[0].summary.currentSchemaRevisionReviewed, false)
+  assert.equal(dir.projects[0].summary.phase, 'pilot')
+
+  // Finalizing review flips currentSchemaRevisionReviewed -> true and phase -> 'approve'.
+  reviews.decide(job.id, 1, 0, 'val-1', { action: 'APPROVED' })
+  reviews.finalize(job.id, 1, 1)
+  dir = directory(db)
+  assert.equal(dir.projects[0].summary.currentSchemaRevisionReviewed, true)
+  assert.equal(dir.projects[0].summary.phase, 'approve')
+
+  // Approving moves phase -> 'review'; appending a sibling revision moves directly to 'approve' (no re-pilot required).
+  store.stabiliseSchemaRevision(rev.id)
+  dir = directory(db)
+  assert.equal(dir.projects[0].summary.schemaStabilised, true)
+  assert.equal(dir.projects[0].summary.phase, 'review')
+
+  store.appendSchemaRevision({
+    projectId: project.id,
+    extractionSchemaId: rev.extractionSchemaId,
+    baseRevisionId: rev.id,
+    definition: { ...catalog, recordDescription: 'Revised' },
+  })
+  dir = directory(db)
+  assert.equal(dir.projects[0].summary.schemaStabilised, false)
+  assert.equal(dir.projects[0].summary.currentSchemaRevisionReviewed, true)
+  assert.equal(dir.projects[0].summary.phase, 'approve')
+
+  // Reprocessing updates source_revision.id while preserving stable documentId.
+  const source2 = await lib.reprocess(source1.id, true)
+  dir = directory(db)
+  assert.equal(dir.projectSources[0].documentId, source1.documentId)
+  assert.equal(dir.projectSources[0].id, source2.id)
+  assert.notEqual(source2.id, source1.id)
+})

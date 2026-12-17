@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { strToU8, zipSync } from 'fflate'
 import { reading } from './reading.mts'
 import { fixture, definition } from './archive.mts'
 import { Connections } from '../src/connections.ts'
@@ -14,9 +15,20 @@ import { render } from '../src/export.ts'
 import { Workspace } from '../src/workspace.ts'
 import { Preparation } from '../src/preparation.ts'
 import { models } from '../src/models.ts'
-import type { CodexAuthController } from '../src/transport.ts'
+import type { CodexAuthController, complete, listHttpModels } from '../src/transport.ts'
 const key = 'private-secret-0101'
-function start(t, action?, preparation?, options?: { weights?; codexModels?; codexAuth?: CodexAuthController }) {
+function start(
+  t,
+  action?,
+  preparation?,
+  options?: {
+    weights?
+    codexModels?
+    codexAuth?: CodexAuthController
+    send?: typeof complete
+    httpModels?: typeof listHttpModels
+  },
+) {
   const { q, lib, root, file } = fixture(t, action)
   const probes = [],
     starts = [],
@@ -60,20 +72,31 @@ function start(t, action?, preparation?, options?: { weights?; codexModels?; cod
     preparation,
     options?.codexModels,
     options?.codexAuth,
+    undefined,
+    options?.send,
+    options?.httpModels,
   )
   const call = (m, p = {}) => app.call(m, p)
   return { call, q, lib, file, root, c, engine, probes, starts, reviews, weightCalls }
 }
-async function project(t) {
-  const service = start(t),
+async function project(t, options?: Parameters<typeof start>[3]) {
+  const service = start(t, undefined, undefined, options),
     { file, call } = service
   const { id: projectId } = await call('createProject', { name: 'Book' })
   const { id } = await call('importPDF', { projectId, path: file, ocr: false })
   const target = await call('addConnection', { provider: 'openai', model: 'test', apiKey: key })
   await call('assign', { extract: target.id, chat: target.id })
-  const { id: schemaId } = await call('saveSchema', { projectId, definition })
+  const rev = await call('initializeSchemaRevision', {
+    projectId,
+    name: 'Book Template',
+    origin: 'researcher-edit',
+    summary: 'Initial template',
+    definition,
+  })
+  const schemaId = rev.id
+  const extractionSchemaId = rev.extractionSchemaId
   const request = { request: randomUUID(), sourceIds: [id], projectId, schemaId, mode: 'sample', target }
-  return { ...service, projectId, id, target, schemaId, request }
+  return { ...service, projectId, id, target, schemaId, extractionSchemaId, request }
 }
 test('RPC strict method boundary', async (t) => {
   const { call } = start(t)
@@ -88,8 +111,14 @@ test('RPC strict method boundary', async (t) => {
     'then',
     'load',
     'reset',
+    'conversation',
+    'ask',
+    'saveSchema',
+    'approveSchema',
+    'saveDefinition',
+    'approveDefinition',
   ])
-    await assert.rejects(call(fn, {}))
+    await assert.rejects(call(fn, {}), /invalid_request/)
   await assert.rejects(call('createProject', { name: 123 }))
   assert.deepEqual((await call('state')).projects, [])
 })
@@ -125,23 +154,27 @@ test('home lists the current source for each project without exposing its conten
   const { call, id, projectId, schemaId, request, engine } = await project(t)
   const { id: empty } = await call('createProject', { name: 'Empty' })
   async function summary() {
-    const { projects, sources, jobs, schemas } = await call('state')
-    assert.deepEqual([sources, jobs, schemas], [[], [], []])
+    const { projects, sources, jobs, schemas, extractionSchemas } = await call('state')
+    assert.deepEqual([sources, jobs, schemas, extractionSchemas], [[], [], [], []])
     assert.equal(projects[1].id, empty)
     assert.equal(projects[1].summary.phase, 'upload')
     assert.equal(projects[0].sourceDocumentCount, 1)
     return projects[0].summary
   }
   assert.equal((await summary()).phase, 'pilot')
-  await call('admit', request)
+  const [jobId] = await call('admit', request)
   await engine.idle()
+  assert.equal((await summary()).phase, 'pilot')
+  await call('finalize', { id: jobId, version: 1, revision: 0 })
   assert.equal((await summary()).phase, 'approve')
-  await call('approveSchema', { id: schemaId })
+  await call('stabiliseSchemaRevision', { schemaRevisionId: schemaId })
   assert.equal((await summary()).phase, 'review')
   const latest = await call('reprocess', { id, ocr: true })
   const data = await call('state', { projectId })
   assert.equal(data.projectId, projectId)
-  assert.deepEqual(data.projectSources, [{ id: latest.id, projectId, name: latest.name }])
+  assert.deepEqual(data.projectSources, [{ id: latest.id, documentId: latest.documentId, projectId, name: latest.name }])
+  assert.equal(data.extractionSchemas.length, 1)
+  assert.equal(data.extractionSchemas[0].name, 'Book Template')
   assert.equal(data.jobs[0].inputs.sourceRevisionId, id)
   assert.equal(data.jobs[0].documentId, latest.documentId)
   const current = await summary()
@@ -149,15 +182,33 @@ test('home lists the current source for each project without exposing its conten
   assert.equal(current.extractionCount, 1)
   assert.equal(current.staleSourceDocumentCount, 1)
   assert.equal(current.pendingExtractionSourceDocumentCount, 1)
-  assert.equal(current.currentSchemaRevisionReviewed, false)
+  assert.equal(current.currentSchemaRevisionReviewed, true)
   await call('deleteProject', { id: projectId })
   assert.deepEqual((await call('state')).projectSources, [])
 })
-test('manual draft requires scope and real field', async (t) => {
-  const { call, projectId } = await project(t)
-  for (const invalid of [{ ...definition, recordScope: undefined }, { ...definition, schemaNodes: [] }, {}, null])
-    await assert.rejects(call('saveSchema', { projectId, definition: invalid }))
-  assert.equal((await call('state', { projectId })).schemas.length, 1)
+test('WIP draft allows null scope and empty fields while admit enforces executable schema', async (t) => {
+  const { call, projectId, id, target } = await project(t)
+  for (const invalid of [{}, null])
+    await assert.rejects(call('initializeSchemaRevision', { projectId, definition: invalid }), /invalid_schema/)
+  const noScope = await call('initializeSchemaRevision', {
+    projectId,
+    name: 'WIP No Scope',
+    definition: { ...definition, recordScope: null },
+  })
+  const emptyFields = await call('initializeSchemaRevision', {
+    projectId,
+    name: 'WIP Empty Fields',
+    definition: { ...definition, schemaNodes: [] },
+  })
+  await assert.rejects(
+    call('admit', { request: randomUUID(), sourceIds: [id], projectId, schemaId: noScope.id, mode: 'single', target }),
+    /missing_scope/,
+  )
+  await assert.rejects(
+    call('admit', { request: randomUUID(), sourceIds: [id], projectId, schemaId: emptyFields.id, mode: 'single', target }),
+    /invalid_schema/,
+  )
+  assert.equal((await call('state', { projectId })).schemas.length, 3)
 })
 test('only explicit probe loads secrets', async (t) => {
   const { call, probes, projectId, target } = await project(t)
@@ -189,16 +240,40 @@ test('target must match full consent and assignment', async (t) => {
   await assert.rejects(call('admit', request))
   assert.equal(starts.length, 0)
 })
-test('sample vs approved and state summaries', async (t) => {
-  const { call, projectId, target, schemaId, request, engine, starts, q } = await project(t)
-  await assert.rejects(call('approveSchema', { id: schemaId }), /sample_required/)
-  await assert.rejects(call('admit', { ...request, mode: 'single' }))
-  const ids = await call('admit', request)
+test('single/pilot before approval, finalised-review first approval, sibling re-approval, and batch gate', async (t) => {
+  const { call, projectId, target, schemaId, extractionSchemaId, request, engine, starts, q } = await project(t)
+  await assert.rejects(call('stabiliseSchemaRevision', { schemaRevisionId: schemaId }), /schema_not_ready_to_stabilise/)
+  await assert.rejects(call('admit', { ...request, mode: 'batch' }), /schema_unapproved/)
+  // Single-document extraction is allowed before approval
+  const ids = await call('admit', { ...request, mode: 'single' })
   await engine.idle()
   assert.deepEqual(ids, [starts[0].id])
-  await call('approveSchema', { id: schemaId })
-  await call('admit', { ...request, request: randomUUID(), mode: 'single' })
+  // Unfinalized completion still blocks first approval and reports reviewed: false
+  assert.equal((await call('state', { projectId })).jobs[0].reviewed, false)
+  await assert.rejects(call('stabiliseSchemaRevision', { schemaRevisionId: schemaId }), /schema_not_ready_to_stabilise/)
+  await call('finalize', { id: ids[0], version: 1, revision: 0 })
+  assert.equal((await call('state', { projectId })).jobs[0].reviewed, true)
+  const approved = await call('stabiliseSchemaRevision', { schemaRevisionId: schemaId })
+  assert.equal(approved.approved, true)
+  assert.ok(approved.stabilisedAt)
+  // Full batch extraction is allowed once approved
+  await call('admit', { ...request, request: randomUUID(), mode: 'batch' })
   await engine.idle()
+  // Sibling revision on the same template re-approves immediately without a new finalized review
+  const rev2 = await call('appendSchemaRevision', {
+    projectId,
+    extractionSchemaId,
+    baseRevisionId: schemaId,
+    origin: 'researcher-edit',
+    summary: 'Add subtitle',
+    definition: {
+      ...definition,
+      schemaNodes: [...definition.schemaNodes, { id: 'two', type: 'string', name: 'subtitle' }],
+    },
+  })
+  const reapproved = await call('stabiliseSchemaRevision', { schemaRevisionId: rev2.id })
+  assert.equal(reapproved.approved, true)
+  assert.ok(reapproved.stabilisedAt)
   q.latest = () => {
     throw Error('snapshot read during poll')
   }
@@ -206,6 +281,8 @@ test('sample vs approved and state summaries', async (t) => {
   assert.equal(data.jobs.length, 2)
   const job = data.jobs[0]
   assert.equal(job.id, starts[1].id)
+  assert.equal(job.reviewed, false)
+  assert.equal(data.jobs[1].reviewed, true)
   assert.equal(job.inputs.target.id, target.id)
   assert.equal(job.unknown, 0)
   assert.equal(job.version, 1)
@@ -576,4 +653,476 @@ test('codexAuthStatus, codexLoginStart, codexLoginCancel, codexLogout RPCs valid
   await call('prepareExit')
   await call('drain')
   assert.equal(disposed, true)
+})
+
+function makeMinimalXlsx(sheetName = 'Sheet1', headers: string[] = ['Title', 'Year']): string {
+  const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>`
+  const workbook = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="${sheetName}" sheetId="1" r:id="rId1"/></sheets>
+</workbook>`
+  const rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>`
+  const cells = headers
+    .map((h, i) => `<c r="${String.fromCharCode(65 + i)}1" t="inlineStr"><is><t>${h}</t></is></c>`)
+    .join('')
+  const sheet = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData><row r="1">${cells}</row></sheetData>
+</worksheet>`
+  const bytes = zipSync({
+    '[Content_Types].xml': strToU8(contentTypes),
+    'xl/workbook.xml': strToU8(workbook),
+    'xl/_rels/workbook.xml.rels': strToU8(rels),
+    'xl/worksheets/sheet1.xml': strToU8(sheet),
+  })
+  return Buffer.from(bytes).toString('base64')
+}
+
+test('multi-template CRUD, revision conflict, rename, and delete extraction guard', async (t) => {
+  const { call, projectId, schemaId, extractionSchemaId, request, engine } = await project(t)
+  const second = await call('initializeSchemaRevision', {
+    projectId,
+    name: 'Secondary Template',
+    origin: 'suggestion',
+    summary: 'Suggested template',
+    sourceCoverage: { complete: true },
+    definition: { ...definition, recordScope: 'records' },
+  })
+  assert.notEqual(second.extractionSchemaId, extractionSchemaId)
+  // Idempotent initialize for existing extractionSchemaId returns latest
+  const idem = await call('initializeSchemaRevision', {
+    projectId,
+    extractionSchemaId: second.extractionSchemaId,
+    definition,
+  })
+  assert.equal(idem.id, second.id)
+
+  const list = await call('listExtractionSchemas', { projectId })
+  assert.equal(list.length, 2)
+  const renamed = await call('renameExtractionSchema', {
+    extractionSchemaId: second.extractionSchemaId,
+    name: 'Renamed Secondary',
+  })
+  assert.equal(renamed.name, 'Renamed Secondary')
+
+  const rev2 = await call('appendSchemaRevision', {
+    projectId,
+    extractionSchemaId: second.extractionSchemaId,
+    baseRevisionId: second.id,
+    origin: 'researcher-edit',
+    summary: 'Edited fields',
+    definition: {
+      recordScope: 'records',
+      recordDescription: 'Entries',
+      schemaNodes: [
+        { id: 'f1', type: 'string', name: 'code' },
+        { id: 'f2', type: 'integer', name: 'year' },
+      ],
+    },
+  })
+  assert.equal(rev2.revisionNumber, 2)
+  // Stale baseRevisionId rejects with revision_conflict
+  await assert.rejects(
+    call('appendSchemaRevision', {
+      projectId,
+      extractionSchemaId: second.extractionSchemaId,
+      baseRevisionId: second.id,
+      definition,
+    }),
+    /revision_conflict/,
+  )
+
+  const revisions = await call('listSchemaRevisions', { extractionSchemaId: second.extractionSchemaId })
+  assert.deepEqual(
+    revisions.map((r) => r.revisionNumber),
+    [2, 1],
+  )
+  const fetched = await call('getSchemaRevision', { schemaRevisionId: rev2.id })
+  assert.equal(fetched.id, rev2.id)
+  assert.equal(fetched.schemaNodes.length, 2)
+
+  // Unreferenced template can be deleted
+  await call('deleteExtractionSchema', { extractionSchemaId: second.extractionSchemaId })
+  assert.equal((await call('listExtractionSchemas', { projectId })).length, 1)
+
+  // Template with an extraction cannot be deleted
+  await call('admit', { ...request, schemaId, mode: 'single' })
+  await engine.idle()
+  await assert.rejects(
+    call('deleteExtractionSchema', { extractionSchemaId }),
+    /extraction_schema_has_extractions/,
+  )
+})
+
+test('project chat CRUD IPCs (list, idempotent append, updateProposalStatus, remove, clear)', async (t) => {
+  const { call, projectId } = await project(t)
+  assert.deepEqual(await call('listProjectChat', { projectId }), [])
+
+  const msgId = randomUUID()
+  const first = await call('appendProjectChat', {
+    projectId,
+    id: msgId,
+    entry: { kind: 'message', role: 'user', text: 'Hello' },
+  })
+  const dup = await call('appendProjectChat', {
+    projectId,
+    id: msgId,
+    entry: { kind: 'message', role: 'user', text: 'Hello' },
+  })
+  assert.equal(dup.id, first.id)
+
+  const proposal = await call('appendProjectChat', {
+    projectId,
+    entry: { kind: 'proposal', status: 'pending', summary: 'Add date field' },
+  })
+  const updated = await call('updateProjectChatProposal', {
+    projectId,
+    entryId: proposal.id,
+    status: 'accepted',
+  })
+  assert.equal(updated.entry.kind, 'proposal')
+  assert.equal(updated.entry.status, 'accepted')
+
+  const entries = await call('listProjectChat', { projectId })
+  assert.equal(entries.length, 2)
+  assert.equal(entries[0].id, msgId)
+  assert.equal(entries[1].entry.status, 'accepted')
+
+  // removeProjectChatEntry persists removal, is idempotent, and rejects unknown project or extra keys
+  assert.equal(await call('removeProjectChatEntry', { projectId, entryId: msgId }), true)
+  assert.equal(await call('removeProjectChatEntry', { projectId, entryId: msgId }), false)
+  assert.deepEqual(
+    (await call('listProjectChat', { projectId })).map((e) => e.id),
+    [proposal.id],
+  )
+  await assert.rejects(
+    call('removeProjectChatEntry', { projectId: randomUUID(), entryId: proposal.id }),
+    /unknown_project/,
+  )
+  await assert.rejects(
+    call('removeProjectChatEntry', { projectId, entryId: proposal.id, extra: true }),
+  )
+
+  await call('clearProjectChat', { projectId })
+  assert.deepEqual(await call('listProjectChat', { projectId }), [])
+  await assert.rejects(call('clearProjectChat', { projectId: randomUUID() }), /unknown_project/)
+})
+
+test('JobSummary.reviewed tracks finalization, post-finalization edits, and re-finalization', async (t) => {
+  const { q, call, projectId, target } = await project(t)
+  const { inputs, snapshot, answers } = reading()
+  inputs.projectId = projectId
+  inputs.mode = 'single'
+  inputs.target = target
+  const { id } = q.admit('review-state', inputs)
+  q.publish(q.claim(), 1, { snapshot, answers }, true)
+  assert.equal((await call('state', { projectId })).jobs.find((j) => j.id === id)?.reviewed, false)
+
+  let page = await call('review', { id })
+  for (const val of page.values) {
+    page = await call('decide', {
+      id,
+      version: page.version,
+      revision: page.revision,
+      valueId: val.id,
+      decision: { action: 'APPROVED' },
+    })
+  }
+  assert.equal((await call('state', { projectId })).jobs.find((j) => j.id === id)?.reviewed, false)
+  await call('finalize', { id, version: page.version, revision: page.revision })
+  assert.equal((await call('state', { projectId })).jobs.find((j) => j.id === id)?.reviewed, true)
+
+  // A newer correction supersedes the earlier finalization until re-finalized
+  page = await call('decide', {
+    id,
+    version: page.version,
+    revision: page.revision,
+    valueId: page.values.at(-1).id,
+    decision: { action: 'EDITED', value: 1892 },
+  })
+  assert.equal((await call('state', { projectId })).jobs.find((j) => j.id === id)?.reviewed, false)
+  await call('finalize', { id, version: page.version, revision: page.revision })
+  assert.equal((await call('state', { projectId })).jobs.find((j) => j.id === id)?.reviewed, true)
+})
+
+test('PDF-grounded generateSchema (0 instructions + role fallback), schemaChat, editSchema, and proposeCorrections', async (t) => {
+  const seenStages: Array<{ stage: string; model: string; user: string }> = []
+  const replies: string[] = []
+  const fakeSend: typeof complete = async (config, req) => {
+    seenStages.push({ stage: req.stage, model: config.id, user: req.user })
+    const next = replies.shift()
+    if (!next) throw Error('provider_unavailable')
+    return { text: next, inputTokens: 10, outputTokens: 10 }
+  }
+  const { call, q, projectId, id: sourceId, file, target } = await project(t, { send: fakeSend })
+  // Assign ONLY extract so chat/schema verify role fallback (schema -> chat -> extract)
+  await call('assign', { chat: null, schema: null, extract: target.id })
+  const st = await call('state', { projectId })
+  assert.deepEqual(st.effectiveRoles, { chat: target.id, schema: target.id, extract: target.id })
+  assert.equal(st.roles.chat, undefined)
+  assert.equal(st.roles.schema, undefined)
+
+  // 1. generateSchema with 0 instructions reads PDF markdown and returns SavedSchemaDefinition
+  replies.push(
+    JSON.stringify({
+      template: { _description: 'Catalog entries', title: 'string', year: 'integer' },
+      fieldDescriptions: [{ path: ['title'], description: 'Main heading' }],
+    }),
+  )
+  const generated = await call('generateSchema', {
+    projectId,
+    sourceRevisionIds: [sourceId],
+    operationId: randomUUID(),
+  })
+  assert.equal(generated.target.id, target.id)
+  assert.equal(generated.sourceCoverage.complete, true)
+  assert.deepEqual(
+    generated.definition.schemaNodes.map((n) => n.name),
+    ['title', 'year'],
+  )
+  assert.match(seenStages[0].user, /Text · 1/)
+  // Cross-project source rejected with invalid_source
+  const { id: otherProj } = await call('createProject', { name: 'Other' })
+  const { id: otherSource } = await call('importPDF', { projectId: otherProj, path: file, ocr: false })
+  await assert.rejects(
+    call('generateSchema', { projectId, sourceRevisionIds: [otherSource], operationId: randomUUID() }),
+    /invalid_source/,
+  )
+
+  // 2. schemaChat with offer/where/currentSchema/hasExtraction routes question grounded in PDF
+  replies.push(
+    JSON.stringify({ intent: 'question', focus: null }),
+    JSON.stringify({ answer: 'Page 1 shows Text · 1.' }),
+  )
+  const chatReply = await call('schemaChat', {
+    projectId,
+    message: 'What is on page 1?',
+    history: [],
+    activeSourceRevisionId: sourceId,
+    currentSchema: generated.definition,
+    hasExtraction: false,
+    offer: 'Run extraction',
+    where: { view: 'chat', results: false },
+    operationId: randomUUID(),
+  })
+  assert.deepEqual(chatReply, { kind: 'answer', answer: 'Page 1 shows Text · 1.' })
+
+  // 3. editSchema with direct: true, offer, where returns diffable edit proposal
+  replies.push(
+    JSON.stringify({
+      template: { _description: 'Catalog entries', title: 'string', year: 'integer', author: 'string' },
+      fieldDescriptions: [{ path: ['author'], description: 'Author name' }],
+    }),
+  )
+  const editReply = await call('editSchema', {
+    projectId,
+    instruction: 'Add author field',
+    currentSchema: generated.definition,
+    history: [],
+    activeSourceRevisionId: sourceId,
+    offer: 'Add a field',
+    where: { view: 'template', results: false },
+    direct: true,
+    operationId: randomUUID(),
+  })
+  assert.equal(editReply.status, 'proposed')
+  assert.ok(editReply.additions.some((c) => c.path.includes('author')))
+
+  // 4. proposeCorrections loads Reviews + Library markdown and proposes typed correction
+  const { inputs, snapshot, answers } = reading()
+  inputs.projectId = projectId
+  inputs.sourceRevisionId = sourceId
+  const { id: extractionId } = q.admit('corr-test', inputs)
+  q.publish(q.claim(), 1, { snapshot, answers }, true)
+  replies.push(
+    JSON.stringify({
+      items: [
+        {
+          about: 'Fix year to 1892',
+          value: 'v4',
+          field: 'year',
+          scope: 'value',
+          remove: false,
+          desired: 1892,
+          from: 'message',
+          quote: null,
+          template: null,
+        },
+      ],
+      reply: 'Updated the year to 1892.',
+    }),
+  )
+  const proposal = await call('proposeCorrections', {
+    projectId,
+    extractionId,
+    snapshotVersion: 1,
+    instruction: 'Change the second entry year to 1892',
+    history: [],
+    view: 'results',
+    operationId: randomUUID(),
+  })
+  assert.equal(proposal.extractionId, extractionId)
+  assert.equal(proposal.snapshotVersion, 1)
+  assert.equal(proposal.corrections.length, 1)
+  assert.equal(proposal.corrections[0].action, 'EDITED')
+  assert.equal(proposal.corrections[0].value, 1892)
+  // Cross-project or unknown extraction rejected with unknown_extraction
+  await assert.rejects(
+    call('proposeCorrections', {
+      projectId: otherProj,
+      extractionId,
+      instruction: 'Fix year',
+      operationId: randomUUID(),
+    }),
+    /unknown_extraction/,
+  )
+  await assert.rejects(
+    call('proposeCorrections', {
+      projectId,
+      extractionId: randomUUID(),
+      instruction: 'Fix year',
+      operationId: randomUUID(),
+    }),
+    /unknown_extraction/,
+  )
+})
+
+test('previewSchemaImport reads valid xlsx workbooks and surfaces schema_import_failed on invalid input', async (t) => {
+  const { call } = start(t)
+  const base64 = makeMinimalXlsx('Codebook', ['Record ID', 'Publication Year'])
+  const sheets = await call('previewSchemaImport', {
+    filename: 'codebook.xlsx',
+    base64,
+    worksheet: null,
+    headerRow: 1,
+  })
+  assert.deepEqual(sheets, { worksheets: ['Codebook'], columns: [] })
+
+  const preview = await call('previewSchemaImport', {
+    filename: 'codebook.xlsx',
+    base64,
+    worksheet: 'Codebook',
+    headerRow: 1,
+  })
+  assert.deepEqual(preview.worksheets, ['Codebook'])
+  assert.deepEqual(
+    preview.columns.map((c) => c.name),
+    ['Record ID', 'Publication Year'],
+  )
+
+  await assert.rejects(
+    call('previewSchemaImport', {
+      filename: 'codebook.xls',
+      base64,
+      worksheet: null,
+      headerRow: 1,
+    }),
+    /schema_import_failed/,
+  )
+  await assert.rejects(
+    call('previewSchemaImport', {
+      filename: 'bad.xlsx',
+      base64: Buffer.from('not-a-zip').toString('base64'),
+      worksheet: null,
+      headerRow: 1,
+    }),
+    /schema_import_failed/,
+  )
+})
+
+test('cancelOperation aborts in-flight assistant op and drain aborts activeOps without save_failed', async (t) => {
+  let entered = Promise.withResolvers<void>()
+  const fakeSend: typeof complete = async (_config, _req, signal) => {
+    entered.resolve()
+    return await new Promise((_resolve, reject) => {
+      if (signal?.aborted) return reject(Error('cancelled'))
+      signal?.addEventListener('abort', () => reject(Error('cancelled')), { once: true })
+    })
+  }
+  const { call, projectId, id: sourceId } = await project(t, { send: fakeSend })
+
+  // 1. Explicit cancelOperation aborts active op
+  const op1 = randomUUID()
+  const genPromise = call('generateSchema', {
+    projectId,
+    sourceRevisionIds: [sourceId],
+    operationId: op1,
+  })
+  await entered.promise
+  assert.equal((await call('state', { projectId })).active, true)
+  await call('cancelOperation', { operationId: op1 })
+  await assert.rejects(genPromise, /cancelled/)
+  // Idempotent on already-finished operationId
+  assert.equal(await call('cancelOperation', { operationId: op1 }), null)
+  assert.equal((await call('state', { projectId })).active, false)
+
+  // 2. drain aborts in-flight op cleanly without throwing save_failed
+  entered = Promise.withResolvers<void>()
+  const op2 = randomUUID()
+  const chatPromise = call('schemaChat', {
+    projectId,
+    message: 'Check this PDF',
+    history: [],
+    operationId: op2,
+  })
+  await entered.promise
+  assert.equal(await call('prepareExit'), true)
+  assert.equal(await call('drain'), null)
+  await assert.rejects(chatPromise, /cancelled/)
+})
+
+test('listModels supports HTTP discovery, saved connectionId with baseUrl guard, and Codex models', async (t) => {
+  const seenHttp: Array<{ providerId: string; baseUrl?: string; apiKey?: string }> = []
+  const { call } = start(t, undefined, undefined, {
+    httpModels: async (input) => {
+      seenHttp.push(input)
+      return [{ id: 'gpt-4o' }, { id: 'gpt-4o-mini' }]
+    },
+    codexModels: async () => ({
+      status: 'ready',
+      models: [{ id: 'gpt-5.4', label: 'GPT-5.4', isDefault: true }],
+    }),
+  })
+
+  const direct = await call('listModels', {
+    providerId: 'openai-compatible',
+    baseUrl: 'http://127.0.0.1:8080/v1',
+  })
+  assert.deepEqual(direct, [{ id: 'gpt-4o' }, { id: 'gpt-4o-mini' }])
+  assert.deepEqual(seenHttp[0], { providerId: 'openai-compatible', baseUrl: 'http://127.0.0.1:8080/v1', apiKey: undefined })
+
+  const saved = await call('addConnection', {
+    provider: 'openai-compatible',
+    model: 'gpt-4o',
+    baseUrl: 'http://127.0.0.1:8080/v1',
+    apiKey: key,
+  })
+  const fromSaved = await call('listModels', {
+    providerId: 'openai-compatible',
+    connectionId: saved.id,
+  })
+  assert.deepEqual(fromSaved, [{ id: 'gpt-4o' }, { id: 'gpt-4o-mini' }])
+  assert.deepEqual(seenHttp[1], { providerId: 'openai-compatible', baseUrl: 'http://127.0.0.1:8080/v1', apiKey: key })
+
+  // Never send a saved connection's API key to a different baseUrl
+  await assert.rejects(
+    call('listModels', {
+      providerId: 'openai-compatible',
+      connectionId: saved.id,
+      baseUrl: 'http://127.0.0.1:9999/v1',
+    }),
+    /connection_changed/,
+  )
+
+  const codex = await call('listModels', { providerId: 'codex-cli' })
+  assert.deepEqual(codex, [{ id: 'gpt-5.4' }])
 })

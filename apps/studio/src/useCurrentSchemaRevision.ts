@@ -195,6 +195,7 @@ export function useDurableCurrentSchemaRevision(
       initialSchemaName: initial?.name ?? null,
       initialSourceCoverage: initial?.sourceCoverage ?? null,
       onCommitMessage: scope.onCommitMessage,
+      readRevision: (schemaRevisionId, signal) => persistence.getRevision(schemaRevisionId, signal),
       onServerHeadApplied: (head, previousSchemaId) => {
         if (head === null) {
           if (previousSchemaId !== null) {

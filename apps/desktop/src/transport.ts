@@ -6,11 +6,21 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { format } from './format.ts'
-import { validateConfig, type ModelConfig } from './connections.ts'
+import { httpBaseUrl, validateConfig, type ModelConfig } from './connections.ts'
 import type { CodexAcquireResult, CodexExecutableLease } from './codex-runtime.ts'
 
-export type Request = { stage: string; system: string; user: string; schema: Record<string, unknown>; max_tokens: number }
-type Reply = { text: string; inputTokens: number; outputTokens: number; finish?: 'length' }
+export type ResponseFormat = 'json_schema' | 'json_object' | 'text'
+export type Request = {
+  stage: string
+  system: string
+  user: string
+  schema?: Record<string, unknown>
+  responseFormat?: ResponseFormat
+  max_tokens: number
+}
+export type Reply = { text: string; inputTokens: number; outputTokens: number; finish?: 'length' }
+export type HttpModelInfo = { id: string }
+export type ListHttpModelsInput = { providerId: 'openai' | 'openai-compatible'; baseUrl?: string; apiKey?: string }
 
 class Failure extends Error {
   readonly unbilled: boolean
@@ -52,37 +62,209 @@ function object(text: string) {
   return value
 }
 
-async function http(config: ModelConfig, request: Request, signal?: AbortSignal): Promise<Reply> {
-  const { id, apiKey, baseUrl } = config
-  const { system, user, schema, max_tokens } = request
-  const response = await fetch(baseUrl + '/chat/completions', {
-    method: 'POST', redirect: 'error', signal,
-    headers: { 'Content-Type': 'application/json', ...(apiKey && { Authorization: 'Bearer ' + apiKey }) },
-    body: JSON.stringify({
-      model: id, messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-      ...(config.providerId === 'openai' ? { max_completion_tokens: max_tokens, store: false } : { max_tokens, temperature: 0 }),
-      response_format: { type: 'json_schema', json_schema: { name: 'reply', strict: true, schema } },
-    }),
-  })
-  if (!response.ok) {
-    const body = await response.text()
-    if ([401, 403].includes(response.status)) reject('credential_rejected', true)
-    if (response.status === 429) reject('provider_unavailable', true)
-    if (response.status >= 500) reject('provider_unavailable')
-    if (response.status === 404) reject('model_not_found', true)
-    if (/model.{0,64}(not[_ ]found|does not exist)/i.test(body)) reject('model_not_found')
-    reject()
+const CAPABILITY_CACHE_MAX = 256
+const noExtraKwargsCache = new Set<string>()
+const promptOnlyCache = new Set<string>()
+
+const UNKNOWN_EXTRA_KWARGS_RE =
+  /(?:truncate|chat_template_kwargs|enable_thinking|extra_forbidden|unrecognized|unknown\s+(?:field|parameter|property|argument)|not\s+permitted)/i
+const UNSUPPORTED_STRUCTURED_OUTPUT_RE =
+  /(?:response_format|json_schema|json_object|structured\s+output|grammar|guided_json)/i
+
+const HTTP_MODELS_TIMEOUT_MS = 15_000
+const HTTP_MODELS_MAX_BYTES = 1024 * 1024
+const HTTP_MODEL_ID_RE = /^[\w][\w.:/+\-]{0,255}$/
+
+const LEADING_REASONING_RE = /^\s*<think>[\s\S]*?<\/think>\s*/
+const OUTER_JSON_FENCE_RE = /^```(?:json)?\s*([\s\S]*?)\s*```$/
+
+function cacheCapability(cache: Set<string>, entryKey: string) {
+  if (cache.has(entryKey)) {
+    cache.delete(entryKey)
+  } else if (cache.size >= CAPABILITY_CACHE_MAX) {
+    const oldest = cache.values().next().value
+    if (oldest !== undefined) cache.delete(oldest)
   }
-  const body = object(await response.text())
-  if (body.model && body.model !== id) reject('model_not_found')
-  const choice = body.choices?.[0]
-  const finish = choice?.finish_reason
-  if (body.choices?.length !== 1 || (finish !== 'stop' && finish !== 'length') || choice.message?.refusal ||
-      choice.message?.tool_calls?.length || choice.message?.function_call) reject()
-  const inputTokens = body.usage?.prompt_tokens, outputTokens = body.usage?.completion_tokens
-  if (finish === 'length')
-    return { text: typeof choice.message?.content === 'string' ? choice.message.content : '', inputTokens, outputTokens, finish: 'length' }
-  return { text: choice.message?.content, inputTokens, outputTokens }
+  cache.add(entryKey)
+}
+
+export function resetTransportCapabilityCaches() {
+  noExtraKwargsCache.clear()
+  promptOnlyCache.clear()
+}
+
+function stripOuterJsonFraming(text: string): string {
+  const withoutThink = text.replace(LEADING_REASONING_RE, '').trim()
+  return OUTER_JSON_FENCE_RE.exec(withoutThink)?.[1]?.trim() ?? withoutThink
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  const headerLength = response.headers.get('content-length')
+  if (headerLength !== null) {
+    const declared = Number(headerLength)
+    if (Number.isFinite(declared) && declared > maxBytes) reject('provider_unavailable', true)
+  }
+  if (!response.body) {
+    const buf = new Uint8Array(await response.arrayBuffer())
+    if (buf.byteLength > maxBytes) reject('provider_unavailable', true)
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf)
+  }
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        reject('provider_unavailable', true)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return new TextDecoder('utf-8', { fatal: true }).decode(merged)
+}
+
+export async function listHttpModels(
+  input: ListHttpModelsInput,
+  signal?: AbortSignal,
+): Promise<HttpModelInfo[]> {
+  if (!input || typeof input !== 'object') throw Error('invalid_connection')
+  const baseUrl = httpBaseUrl(input)
+  const apiKey = input.apiKey
+  if (signal?.aborted) reject('cancelled', true)
+  const timeout = AbortSignal.timeout(HTTP_MODELS_TIMEOUT_MS)
+  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
+  try {
+    const response = await fetch(baseUrl + '/models', {
+      method: 'GET',
+      redirect: 'error',
+      signal: combined,
+      headers: {
+        Accept: 'application/json',
+        ...(apiKey && { Authorization: 'Bearer ' + apiKey }),
+      },
+    })
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) reject('credential_rejected', true)
+      reject('provider_unavailable', true)
+    }
+    const raw = await readBoundedText(response, HTTP_MODELS_MAX_BYTES)
+    rejectEcho(raw, apiKey)
+    let parsed: Record<string, unknown>
+    try { parsed = object(raw) } catch { reject('provider_unavailable', true) }
+    if (!Array.isArray(parsed.data)) reject('provider_unavailable', true)
+    const seen = new Set<string>()
+    for (const item of parsed.data) {
+      const id = item && typeof item === 'object' ? (item as Record<string, unknown>).id : undefined
+      if (typeof id !== 'string') continue
+      if (!HTTP_MODEL_ID_RE.test(id) || id.includes('://') || (apiKey && id.includes(apiKey))) continue
+      seen.add(id)
+    }
+    return [...seen].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).map(id => ({ id }))
+  } catch (error) {
+    if (signal?.aborted) reject('cancelled', true)
+    if (error instanceof Failure) throw error
+    reject('provider_unavailable', true)
+  }
+}
+
+type HttpReply = Reply & { promptOnly?: boolean }
+
+async function http(
+  config: ModelConfig,
+  request: Request & { responseFormat: ResponseFormat },
+  hiddenSchema: boolean,
+  signal?: AbortSignal,
+): Promise<HttpReply> {
+  const { id, apiKey, baseUrl, providerId } = config
+  const { system, user, schema, max_tokens, responseFormat } = request
+  const extraKey = `${providerId}\0${baseUrl}\0${id}`
+  const promptKey = `${providerId}\0${baseUrl}\0${id}\0${responseFormat}`
+
+  let sendExtraKwargs = providerId === 'openai-compatible' && !noExtraKwargsCache.has(extraKey)
+  let useStructuredFormat =
+    responseFormat !== 'text' && (hiddenSchema || !promptOnlyCache.has(promptKey))
+
+  for (;;) {
+    const promptOnly = responseFormat !== 'text' && !useStructuredFormat
+    const effectiveSystem = promptOnly
+      ? system +
+        (responseFormat === 'json_schema'
+          ? '\nReturn ONLY a single valid JSON object matching the schema above, with no Markdown fences or commentary.'
+          : '\nReturn ONLY a single valid JSON object, with no Markdown fences or commentary.')
+      : system
+
+    const payload: Record<string, unknown> = {
+      model: id,
+      messages: [{ role: 'system', content: effectiveSystem }, { role: 'user', content: user }],
+      ...(providerId === 'openai'
+        ? { max_completion_tokens: max_tokens, store: false }
+        : {
+            max_tokens,
+            temperature: 0,
+            ...(sendExtraKwargs
+              ? { truncate: false, chat_template_kwargs: { enable_thinking: false } }
+              : {}),
+          }),
+    }
+    if (useStructuredFormat) {
+      if (responseFormat === 'json_schema') {
+        payload.response_format = { type: 'json_schema', json_schema: { name: 'reply', strict: true, schema } }
+      } else if (responseFormat === 'json_object') {
+        payload.response_format = { type: 'json_object' }
+      }
+    }
+
+    const response = await fetch(baseUrl + '/chat/completions', {
+      method: 'POST', redirect: 'error', signal,
+      headers: { 'Content-Type': 'application/json', ...(apiKey && { Authorization: 'Bearer ' + apiKey }) },
+      body: JSON.stringify(payload),
+    })
+    if (!response.ok) {
+      const errBody = await response.text()
+      if ([401, 403].includes(response.status)) reject('credential_rejected', true)
+      if (response.status === 429) reject('provider_unavailable', true)
+      if (response.status >= 500) reject('provider_unavailable')
+      if (response.status === 404) reject('model_not_found', true)
+      if (/model.{0,64}(not[_ ]found|does not exist)/i.test(errBody)) reject('model_not_found')
+
+      if (response.status === 400 || response.status === 422) {
+        let retry = false
+        if (sendExtraKwargs && UNKNOWN_EXTRA_KWARGS_RE.test(errBody)) {
+          cacheCapability(noExtraKwargsCache, extraKey)
+          sendExtraKwargs = false
+          retry = true
+        }
+        if (useStructuredFormat && !hiddenSchema && UNSUPPORTED_STRUCTURED_OUTPUT_RE.test(errBody)) {
+          cacheCapability(promptOnlyCache, promptKey)
+          useStructuredFormat = false
+          retry = true
+        }
+        if (retry) continue
+      }
+      reject()
+    }
+    const body = object(await response.text())
+    const choice = body.choices?.[0]
+    const finish = choice?.finish_reason
+    if (body.choices?.length !== 1 || (finish !== 'stop' && finish !== 'length') || choice.message?.refusal ||
+        choice.message?.tool_calls?.length || choice.message?.function_call) reject()
+    const inputTokens = body.usage?.prompt_tokens, outputTokens = body.usage?.completion_tokens
+    if (finish === 'length')
+      return { text: typeof choice.message?.content === 'string' ? choice.message.content : '', inputTokens, outputTokens, finish: 'length', promptOnly }
+    return { text: choice.message?.content, inputTokens, outputTokens, promptOnly }
+  }
 }
 
 const disabled = [
@@ -311,7 +493,13 @@ function isPlatformBlockedError(error?: NodeJS.ErrnoException): boolean {
   return error?.code === 'EACCES' || error?.code === 'ENOEXEC' || error?.code === 'EPERM'
 }
 
-async function codex(model: string, request: Request, cwd: string, executable?: CodexExecutableInput, signal?: AbortSignal): Promise<Reply> {
+async function codex(
+  model: string,
+  request: Request & { responseFormat: ResponseFormat },
+  cwd: string,
+  executable?: CodexExecutableInput,
+  signal?: AbortSignal,
+): Promise<Reply> {
   if (signal?.aborted) reject('cancelled', true)
   let acquired: Awaited<ReturnType<typeof acquireCodexLaunch>>
   try {
@@ -388,7 +576,10 @@ async function codex(model: string, request: Request, cwd: string, executable?: 
           send('thread/start', 4, {
             model, modelProvider: 'openai', allowProviderModelFallback: false, cwd, ephemeral: true, config: { ...restrictions, mcp_servers },
             approvalPolicy: 'never', sandbox: 'read-only', environments: [], selectedCapabilityRoots: [], dynamicTools: [],
-            baseInstructions: request.system, developerInstructions: 'Return only the requested JSON. Do not use tools or compact the source.',
+            baseInstructions: request.system,
+            developerInstructions: request.responseFormat === 'text'
+              ? 'Do not use tools or compact the source.'
+              : 'Return only the requested JSON. Do not use tools or compact the source.',
           })
         } else if (id === 4) {
           if (result?.model !== model || result.modelProvider !== 'openai' || result.thread?.modelProvider !== 'openai')
@@ -397,8 +588,14 @@ async function codex(model: string, request: Request, cwd: string, executable?: 
               result.approvalPolicy !== 'never' || result.sandbox?.type !== 'readOnly' || result.sandbox.networkAccess !== false) reject()
           thread = result.thread.id
           submitted = true
-          send('turn/start', 5, { threadId: thread, model, effort: 'low', environments: [], outputSchema: request.schema,
-            input: [{ type: 'text', text: request.user, text_elements: [] }] })
+          send('turn/start', 5, {
+            threadId: thread,
+            model,
+            effort: 'low',
+            environments: [],
+            ...(request.responseFormat === 'json_schema' && request.schema ? { outputSchema: request.schema } : {}),
+            input: [{ type: 'text', text: request.user, text_elements: [] }],
+          })
         } else if (id === 5 && result?.turn?.id) turn = result.turn.id
         else reject()
         continue
@@ -517,6 +714,21 @@ function mapCodexAuthError(issue: unknown, fallback: CodexAuthErrorCode): CodexA
   }
   if (info === 'cancelled' || /\bcancel(?:led|ed)?\b/i.test(msg)) return 'cancelled'
   return fallback
+}
+
+const CODEX_AUTH_ERROR_CODES: ReadonlySet<CodexAuthErrorCode> = new Set([
+  'codex_login_failed',
+  'keyring_unavailable',
+  'provider_unavailable',
+  'credential_rejected',
+  'codex_platform_blocked',
+  'cancelled',
+])
+
+function asCodexAuthErrorCode(code: string): CodexAuthErrorCode {
+  return CODEX_AUTH_ERROR_CODES.has(code as CodexAuthErrorCode)
+    ? (code as CodexAuthErrorCode)
+    : 'provider_unavailable'
 }
 
 const AUTH_HANDSHAKE_TIMEOUT_MS = 15_000
@@ -695,7 +907,7 @@ export function createCodexAuthController(
       if (awaitedCancel) return { state: 'unauthenticated' }
       const session = await spawnSession()
       if (session.kind === 'not_installed') return { state: 'not_installed' }
-      if (session.kind === 'env_error') return { state: 'error', errorCode: 'provider_unavailable' }
+      if (session.kind === 'env_error') return { state: 'error', errorCode: asCodexAuthErrorCode(session.code) }
       const { cwd, lines, kill, send, cleanup, getSpawnError } = session
       const timeout = AbortSignal.timeout(AUTH_HANDSHAKE_TIMEOUT_MS)
       const combined = shutdown ? AbortSignal.any([shutdown, timeout]) : timeout
@@ -740,9 +952,11 @@ export function createCodexAuthController(
           }
         }
         if (getSpawnError()?.code === 'ENOENT') return { state: 'not_installed' }
+        if (isPlatformBlockedError(getSpawnError())) return { state: 'error', errorCode: 'codex_platform_blocked' }
         return { state: 'error', errorCode: 'provider_unavailable' }
       } catch {
         if (getSpawnError()?.code === 'ENOENT') return { state: 'not_installed' }
+        if (isPlatformBlockedError(getSpawnError())) return { state: 'error', errorCode: 'codex_platform_blocked' }
         return { state: 'error', errorCode: 'provider_unavailable' }
       } finally {
         combined.removeEventListener('abort', onAbort)
@@ -760,6 +974,7 @@ export function createCodexAuthController(
       inMemoryStatus = null
 
       const session = await spawnSession()
+      if (session.kind === 'env_error') reject(asCodexAuthErrorCode(session.code))
       if (session.kind !== 'ok') reject('provider_unavailable')
       const { cwd, child, lines, closed, kill, send, cleanup, getSpawnError } = session
 
@@ -828,6 +1043,7 @@ export function createCodexAuthController(
         }
         if (!startupClean || !loginResult) {
           if (localAbort.signal.aborted || shutdown?.aborted || disposed) reject('cancelled')
+          if (isPlatformBlockedError(getSpawnError())) reject('codex_platform_blocked')
           if (getSpawnError()?.code === 'ENOENT') reject('provider_unavailable')
           reject('codex_login_failed')
         }
@@ -986,8 +1202,9 @@ export function createCodexAuthController(
       inMemoryStatus = null
 
       const session = await spawnSession()
+      if (session.kind === 'env_error') reject(asCodexAuthErrorCode(session.code))
       if (session.kind !== 'ok') reject('provider_unavailable')
-      const { cwd, lines, kill, send, cleanup } = session
+      const { cwd, lines, kill, send, cleanup, getSpawnError } = session
       const timeout = AbortSignal.timeout(AUTH_HANDSHAKE_TIMEOUT_MS)
       const combined = shutdown ? AbortSignal.any([shutdown, timeout]) : timeout
       const onAbort = () => {
@@ -1039,6 +1256,7 @@ export function createCodexAuthController(
           }
         }
         if (shutdown?.aborted || disposed) reject('cancelled')
+        if (isPlatformBlockedError(getSpawnError())) reject('codex_platform_blocked')
         reject('provider_unavailable')
       } finally {
         combined.removeEventListener('abort', onAbort)
@@ -1214,34 +1432,63 @@ export async function listCodexModels(signal?: AbortSignal, executable?: CodexEx
 export async function complete(config: ModelConfig, request: Request, signal?: AbortSignal, executable?: CodexExecutableInput): Promise<Reply> {
   config = { ...config }
   validateConfig(config)
-  // Keep the exact native constraints in the prompt and the Python validator.
-  const schema = format(request.schema)
-  const decoding = format(schema, true)
+  const responseFormat: ResponseFormat = request.responseFormat ?? (request.schema ? 'json_schema' : 'json_object')
+  const hiddenSchema = Boolean(request.schema?.['x-free-hidden'])
+  let schema: Record<string, unknown> | undefined
+  let decoding: Record<string, unknown> | undefined
+  if (responseFormat === 'json_schema') {
+    if (!request.schema) reject()
+    // Keep the exact native constraints in the prompt and the Python validator.
+    schema = format(request.schema)
+    decoding = format(schema, true)
+  }
   try {
     signal?.throwIfAborted()
     const { max_tokens } = request
     if (!Number.isSafeInteger(max_tokens) || max_tokens < 1 || max_tokens > config.maxTokens || max_tokens >= config.contextTokens) reject()
-    const system = request.system + (request.schema['x-free-hidden'] ? '' : '\nReply JSON schema:\n' + JSON.stringify(schema))
-    const body = { ...request, schema: decoding, system }
-    let reply: Reply
+    const system = responseFormat === 'json_schema' && schema && !hiddenSchema
+      ? request.system + '\nReply JSON schema:\n' + JSON.stringify(schema)
+      : request.system
+    const body: Request & { responseFormat: ResponseFormat } = {
+      ...request,
+      responseFormat,
+      schema: decoding,
+      system,
+    }
+    let reply: HttpReply
     if (config.providerId === 'codex-cli') {
       const cwd = await mkdtemp(join(tmpdir(), 'free-codex-'))
       try { reply = await codex(config.id, body, cwd, executable, signal) }
       finally { await rm(cwd, { force: true, recursive: true, maxRetries: 3 }) }
-    } else reply = await http(config, body, signal)
+    } else reply = await http(config, body, hiddenSchema, signal)
     signal?.throwIfAborted()
     if (!Number.isSafeInteger(reply.inputTokens) || reply.inputTokens < 1 || reply.inputTokens + max_tokens > config.contextTokens ||
         !Number.isSafeInteger(reply.outputTokens) || reply.outputTokens < 0 || reply.outputTokens > max_tokens) reject()
     if (reply.finish === 'length') {
       rejectEcho(reply.text, config.apiKey)
-      if (request.stage === 'probe' || request.stage === 'chat' || request.stage === 'schema') reject()
+      if (request.stage === 'probe') reject()
+      if (request.stage === 'chat' || request.stage === 'schema' || request.stage === 'schema-edit' || request.stage === 'result-correction') {
+        reject('model_output_truncated')
+      }
       return { text: '', inputTokens: reply.inputTokens, outputTokens: reply.outputTokens, finish: 'length' }
     }
-    const result = object(reply.text)
+    if (typeof reply.text !== 'string') reject()
     rejectEcho(reply.text, config.apiKey)
-    if (Array.isArray(schema.required) && schema.required.some(k => !Object.hasOwn(result, k))) reject()
-    if (schema.additionalProperties === false && Object.keys(result).some(k => !Object.hasOwn(schema.properties ?? {}, k))) reject()
-    return reply
+    if (responseFormat === 'json_schema' && schema) {
+      let text = reply.text
+      let result: Record<string, unknown>
+      try {
+        result = object(text)
+      } catch (err) {
+        if (!reply.promptOnly) throw err
+        text = stripOuterJsonFraming(text)
+        result = object(text)
+      }
+      if (Array.isArray(schema.required) && schema.required.some(k => !Object.hasOwn(result, k))) reject()
+      if (schema.additionalProperties === false && Object.keys(result).some(k => !Object.hasOwn((schema.properties ?? {}) as Record<string, unknown>, k))) reject()
+      return { text, inputTokens: reply.inputTokens, outputTokens: reply.outputTokens }
+    }
+    return { text: reply.text, inputTokens: reply.inputTokens, outputTokens: reply.outputTokens }
   } catch (error) {
     if (signal?.aborted) reject('cancelled')
     if (error instanceof Failure) throw error

@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { Queue } from '../src/queue.ts'
-import { Connections } from '../src/connections.ts'
+import { Connections, effectiveRolesOf } from '../src/connections.ts'
 const key = 'opaque-' + randomUUID()
 const spec = { provider: 'openai', model: 'gpt-test', apiKey: key }
 const local = { provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:19000/v1/', model: 'manual/org-model:9b' }
@@ -262,4 +262,53 @@ test('only strip an endpoint suffix from the URL path, preserving its host', asy
     await second.reauthorize(target, key)
     assert.equal((await second.load(target)).baseUrl, canonical)
   }
+})
+
+test('effective role fallback follows schema -> chat -> extract while explicit roles stay intact', async (t) => {
+  const { c } = store(t)
+  const ext = await c.add(local)
+  const chat = await c.add(codex)
+  const schema = await c.add(spec)
+
+  assert.equal(c.effective('extract'), undefined)
+  assert.equal(c.effective('chat'), undefined)
+  assert.equal(c.effective('schema'), undefined)
+  assert.deepEqual(c.effectiveRoles(), { chat: null, schema: null, extract: null })
+
+  // Only extract assigned: chat and schema inherit extract
+  c.assign({ extract: ext.id })
+  assert.equal(c.current('chat'), undefined)
+  assert.equal(c.current('schema'), undefined)
+  assert.deepEqual(c.effective('extract'), ext)
+  assert.deepEqual(c.effective('chat'), ext)
+  assert.deepEqual(c.effective('schema'), ext)
+  assert.deepEqual(c.effectiveRoles(), { chat: ext.id, schema: ext.id, extract: ext.id })
+
+  // Assign chat explicitly: schema inherits chat, extract stays ext
+  c.assign({ chat: chat.id })
+  assert.equal(c.current('schema'), undefined)
+  assert.deepEqual(c.effective('chat'), chat)
+  assert.deepEqual(c.effective('schema'), chat)
+  assert.deepEqual(c.effective('extract'), ext)
+  assert.deepEqual(c.effectiveRoles(), { chat: chat.id, schema: chat.id, extract: ext.id })
+
+  // Assign schema explicitly: all three distinct
+  c.assign({ schema: schema.id })
+  assert.deepEqual(c.effective('schema'), schema)
+  assert.deepEqual(c.effective('chat'), chat)
+  assert.deepEqual(c.effective('extract'), ext)
+  assert.deepEqual(c.effectiveRoles(), { chat: chat.id, schema: schema.id, extract: ext.id })
+
+  // Clear extract: chat and schema keep their explicit values, extract is undefined
+  c.assign({ extract: null, schema: null })
+  assert.equal(c.effective('extract'), undefined)
+  assert.deepEqual(c.effective('chat'), chat)
+  assert.deepEqual(c.effective('schema'), chat)
+  assert.deepEqual(c.effectiveRoles(), { chat: chat.id, schema: chat.id, extract: null })
+  assert.deepEqual(effectiveRolesOf({ chat, schema: undefined, extract: undefined }), {
+    chat: chat.id,
+    schema: chat.id,
+    extract: null,
+  })
+  assert.throws(() => c.effective('bogus' as any), /invalid_connection/)
 })

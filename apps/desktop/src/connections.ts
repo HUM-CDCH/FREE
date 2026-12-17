@@ -47,12 +47,7 @@ function storage<T>(fn: () => T) {
   catch { throw Error('invalid_connection') }
 }
 
-function destination({ provider, baseUrl, model, apiKey, remember }: Spec, withKey = !!apiKey) {
-  if (model.includes('://') || (remember && !apiKey) || (apiKey && model.includes(apiKey))) throw Error('invalid_connection')
-  if (provider === 'codex-cli') {
-    if (withKey || (baseUrl !== undefined && baseUrl !== 'codex://local') || !/^[\w.:-]{1,122}$/.test(model)) throw Error('invalid_connection')
-    return 'codex://local'
-  }
+function httpDestination(provider: 'openai' | 'openai-compatible', baseUrl: string | undefined, apiKey: string | undefined, withKey: boolean) {
   if (provider === 'openai') {
     if (!withKey) throw Error('credential_missing')
     const url = 'https://api.openai.com/v1'
@@ -65,6 +60,34 @@ function destination({ provider, baseUrl, model, apiKey, remember }: Spec, withK
   const loopback = /^(localhost|127(?:\.\d+){3}|\[::1\])$/.test(url.hostname)
   if ((withKey && !loopback && url.protocol === 'http:') || (apiKey && (baseUrl.includes(apiKey) || url.href.includes(apiKey)))) throw Error('invalid_connection')
   return url.origin + url.pathname.replace(/\/+$/, '').replace(/(?:\/+chat\/completions)+$/i, '')
+}
+
+export function destination({ provider, baseUrl, model, apiKey, remember }: Spec, withKey = !!apiKey) {
+  if (model.includes('://') || (remember && !apiKey) || (apiKey && model.includes(apiKey))) throw Error('invalid_connection')
+  if (provider === 'codex-cli') {
+    if (withKey || (baseUrl !== undefined && baseUrl !== 'codex://local') || !/^[\w.:-]{1,122}$/.test(model)) throw Error('invalid_connection')
+    return 'codex://local'
+  }
+  return httpDestination(provider, baseUrl, apiKey, withKey)
+}
+
+export function httpBaseUrl(input: { providerId: string; baseUrl?: string; apiKey?: string }): string {
+  const { providerId, baseUrl, apiKey } = input
+  if (providerId !== 'openai' && providerId !== 'openai-compatible') throw Error('invalid_connection')
+  if (baseUrl !== undefined && (typeof baseUrl !== 'string' || baseUrl.length > 2048)) throw Error('invalid_connection')
+  if (apiKey !== undefined && !key.safeParse(apiKey).success) throw Error('invalid_connection')
+  return httpDestination(providerId, baseUrl, apiKey, !!apiKey)
+}
+
+export function effectiveRolesOf(roles: Partial<Record<Role, Target | undefined>>): Record<Role, string | null> {
+  const extract = roles.extract
+  const chat = roles.chat ?? extract
+  const schema = roles.schema ?? chat
+  return {
+    chat: chat?.id ?? null,
+    schema: schema?.id ?? null,
+    extract: extract?.id ?? null,
+  }
 }
 
 // Apply the same restrictions at admission and immediately before the transport uses a key.
@@ -234,6 +257,21 @@ export class Connections {
     if (!row) return
     const { target, state } = this.stored(String(row.id))
     if (state === 'active') return target
+  }
+
+  effective(name: Role): Target | undefined {
+    if (!role.safeParse(name).success) throw Error('invalid_connection')
+    if (name === 'extract') return this.current('extract')
+    if (name === 'chat') return this.current('chat') ?? this.current('extract')
+    return this.current('schema') ?? this.current('chat') ?? this.current('extract')
+  }
+
+  effectiveRoles(): Record<Role, string | null> {
+    return effectiveRolesOf({
+      chat: this.current('chat'),
+      schema: this.current('schema'),
+      extract: this.current('extract'),
+    })
   }
 
   async load(pinned: Target): Promise<ModelConfig> {

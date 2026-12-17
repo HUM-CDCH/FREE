@@ -50,7 +50,7 @@ const makeJob = (overrides: Partial<JobSummary> = {}): JobSummary => ({
   ...overrides,
 })
 
-test('hasOpenJob and workflowActionsState share one non-terminal admission guard', () => {
+test('hasOpenJob and workflowActionsState share one non-terminal admission guard and allow single-doc runs before approval', () => {
   for (const state of ['queued', 'running', 'paused', 'failed', 'interrupted'] as const) {
     const open = [makeJob({ state, intent: state === 'paused' ? 'PAUSE' : 'RUN' })]
     assert.equal(hasOpenJob(open, 'src-1'), true, state)
@@ -61,7 +61,7 @@ test('hasOpenJob and workflowActionsState share one non-terminal admission guard
       sourceId: 'src-1',
       jobs: open,
     })
-    assert.equal(draft.showTry, false, `draft blocked when ${state}`)
+    assert.equal(draft.showRun, false, `draft blocked when ${state}`)
 
     const approved = workflowActionsState({
       schema: { id: 'schema-1', approved: true, definition: {} } as WorkspaceState['schemas'][number],
@@ -70,6 +70,24 @@ test('hasOpenJob and workflowActionsState share one non-terminal admission guard
     })
     assert.equal(approved.showRun, false, `approved blocked when ${state}`)
   }
+
+  // Draft schema with no open job can run extraction directly (P1 single-doc extraction before approval).
+  const draftReady = workflowActionsState({
+    schema: { id: 'schema-1', approved: false, definition: {} } as WorkspaceState['schemas'][number],
+    sourceId: 'src-1',
+    jobs: [],
+  })
+  assert.equal(draftReady.showRun, true)
+  assert.equal(draftReady.showRerun, false)
+
+  // Completed job on same revision transitions to re-run.
+  const draftRerun = workflowActionsState({
+    schema: { id: 'schema-1', approved: false, definition: {} } as WorkspaceState['schemas'][number],
+    sourceId: 'src-1',
+    jobs: [makeJob({ state: 'complete' })],
+  })
+  assert.equal(draftRerun.showRun, false)
+  assert.equal(draftRerun.showRerun, true)
 
   for (const state of ['complete', 'stopped'] as const) {
     const ended = [makeJob({ state, intent: state === 'stopped' ? 'STOP' : 'RUN' })]
@@ -113,7 +131,7 @@ test('pendingExtractSource targets the first unextracted, stale-source, or stale
   }, 'src-1')
   assert.equal(skipsBlocked?.id, 'src-2')
 
-  // When every source is up to date, falls back to activeDocumentId.
+  // When every source is up to date, falls back to activeDocumentId (by stable documentId or source revision id).
   const allDone = pendingExtractSource({
     sources,
     schemas,
@@ -121,7 +139,7 @@ test('pendingExtractSource targets the first unextracted, stale-source, or stale
       makeJob({ id: 'j1', documentId: 'doc-1', state: 'complete', inputs: { ...makeJob().inputs, sourceRevisionId: 'src-1', schemaRevisionId: 'schema-2' } }),
       makeJob({ id: 'j2', documentId: 'doc-2', state: 'complete', inputs: { ...makeJob().inputs, sourceRevisionId: 'src-2', schemaRevisionId: 'schema-2' } }),
     ],
-  }, 'src-2')
+  }, 'doc-2')
   assert.equal(allDone?.id, 'src-2')
 
   // When every source (including activeDocumentId) has an open job, returns undefined.

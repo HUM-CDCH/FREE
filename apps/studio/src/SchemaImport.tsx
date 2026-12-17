@@ -21,15 +21,23 @@ export type SchemaImportTarget = Pick<SchemaEditorController, 'operationScope'> 
   snapshot(): Pick<ReturnType<SchemaEditorController['snapshot']>, 'draftVersion' | 'extractionSchemaId'>
 }
 
+export type PreviewWorkbook = (
+  file: File,
+  worksheet: string | null,
+  headerRow: number,
+  signal: AbortSignal,
+) => Promise<{ worksheets: string[]; columns: ImportColumn[] }>
+
 /** The Excel codebook import, as a dialog: renders nothing while closed. `onImported` runs
  *  once a confirmed import is the schema's definition; the dialog then closes through `onClose`. A preview in flight never blocks dismissal (its
  *  response is dropped and its request aborted); only the confirmation keeps the dialog open while it saves. */
-export function SchemaImport({ schema, disabled, open, onClose, onImported }: {
+export function SchemaImport({ schema, disabled, open, onClose, onImported, previewWorkbook }: {
   schema: SchemaImportTarget
   disabled: boolean
   open: boolean
   onClose: () => void
   onImported?: () => void
+  previewWorkbook?: PreviewWorkbook
 }) {
   const [file, setFile] = useState<File | null>(null), [worksheets, setWorksheets] = useState<string[]>([])
   const [worksheet, setWorksheet] = useState(''), [header, setHeader] = useState(1), [separator, setSeparator] = useState('')
@@ -56,11 +64,16 @@ export function SchemaImport({ schema, disabled, open, onClose, onImported }: {
     setBusy(true); setError(null)
     try {
       if (upload.size > IMPORT_LIMITS.compressed || !/\.xlsx$/i.test(upload.name)) throw new Error('Choose an .xlsx workbook of at most 5 MiB.')
-      const query = new URLSearchParams({ projectContextId: project!, filename: upload.name, headerRow: String(header) })
-      if (sheet !== null) query.set('worksheet', sheet)
-      const response = await authenticatedFetch(`/api/schema_import_preview?${query}`, { method: 'POST', body: upload, signal: abort.signal })
-      const data = await response.json() as { worksheets: string[]; columns: ImportColumn[]; error?: { message?: string } }
-      if (!response.ok) throw new Error(data.error?.message ?? 'Workbook could not be read.')
+      let data: { worksheets: string[]; columns: ImportColumn[]; error?: { message?: string } }
+      if (previewWorkbook) {
+        data = await previewWorkbook(upload, sheet, header, abort.signal)
+      } else {
+        const query = new URLSearchParams({ projectContextId: project!, filename: upload.name, headerRow: String(header) })
+        if (sheet !== null) query.set('worksheet', sheet)
+        const response = await authenticatedFetch(`/api/schema_import_preview?${query}`, { method: 'POST', body: upload, signal: abort.signal })
+        data = await response.json() as { worksheets: string[]; columns: ImportColumn[]; error?: { message?: string } }
+        if (!response.ok) throw new Error(data.error?.message ?? 'Workbook could not be read.')
+      }
       if (request.current !== id) return
       setWorksheets(data.worksheets); setColumns(data.columns)
       if (sheet !== null) groups.clear()

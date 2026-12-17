@@ -1,33 +1,56 @@
-import { useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import ProjectPageView from '../../studio/src/projectContexts/ProjectPageView'
 import ProjectSources from '../../studio/src/projectContexts/ProjectSources'
 import ProjectStatusView from '../../studio/src/projectContexts/ProjectStatusView'
-import { Button } from '../../studio/src/ui'
+import { SchemaImport, type SchemaImportTarget } from '../../studio/src/SchemaImport'
+import SchemaNameEditor from '../../studio/src/SchemaNameEditor'
+import SchemaRevisionDiffView from '../../studio/src/SchemaRevisionDiffView'
+import SchemaView from '../../studio/src/SchemaView'
+import { defaultSchemaName } from '../../studio/src/schemaNames'
+import { Button, DeleteDialog, ModalDialog } from '../../studio/src/ui'
 import type { ProjectResource } from '../../studio/src/projectNavigation'
-import type { WorkspaceState } from '../src/workspace.ts'
+import type { SchemaRevision, SchemaRevisionSummary } from '../../studio/shared/schemaRevision.contract'
+import { desktopPreviewWorkbook } from './desktopChat.ts'
+import {
+  createDesktopExtractionSchema,
+  deleteDesktopExtractionSchema,
+  getDesktopSchemaRevision,
+  listDesktopExtractionSchemas,
+  listDesktopSchemaRevisions,
+  renameDesktopExtractionSchema,
+} from './desktopSchema.ts'
 import { call } from './native.ts'
-import { hasOpenJob, useSession } from './session.ts'
+import {
+  destination,
+  explainDesktopError,
+  hasOpenJob,
+  useSession,
+  type DesktopExtractionSchemaSummary,
+  type DesktopWorkspaceState,
+} from './session.ts'
 
 type Props = {
-  data: WorkspaceState
+  data: DesktopWorkspaceState
   projectId: string
+  /** Stable `document.id` of the most recently active tab in this project. */
   activeDocumentId: string | null
-  openDocument: (id: string) => void
-  /** Opens a document on its template, where an extraction is run. */
-  onExtract: (id: string) => void
+  openDocument: (documentId: string) => void
+  /** Opens a template in a document's Template editor. */
+  onOpenTemplate: (extractionSchemaId: string) => void
+  /** Admits a post-approval batch extraction over the pending project PDFs. */
+  onRunBatch: (schemaRevisionId: string, sourceRevisionIds: readonly string[]) => Promise<void>
   onHome: () => void
   onImport: () => void
-  onReprocess: (id: string) => void
+  onReprocess: (sourceRevisionId: string) => void
   modelControls: ReactNode
-  templates: ReactNode
   runs: ReactNode
 }
 
 export function pendingExtractSource(
-  data: Pick<WorkspaceState, 'sources' | 'schemas' | 'jobs'>,
+  data: Pick<DesktopWorkspaceState, 'sources' | 'schemas' | 'jobs'>,
   activeDocumentId: string | null,
 ) {
-  const current = data.sources.find(s => s.id === activeDocumentId) ?? data.sources[0]
+  const current = data.sources.find(s => s.documentId === activeDocumentId || s.id === activeDocumentId) ?? data.sources[0]
   // The first document the current template has not extracted yet (its newest extraction decides), else the current one.
   const template = data.schemas.at(-1)?.id
   return data.sources.find(s => {
@@ -37,16 +60,195 @@ export function pendingExtractSource(
   }) ?? (current && !hasOpenJob(data.jobs, current.id) ? current : undefined)
 }
 
+/**
+ * Returns every project PDF that still needs batch extraction on the approved `schemaRevisionId`
+ * (excluding PDFs that already have a non-terminal extraction open).
+ */
+export function pendingBatchSources(
+  data: Pick<DesktopWorkspaceState, 'sources' | 'jobs'>,
+  schemaRevisionId: string | null,
+) {
+  if (!schemaRevisionId) return []
+  return data.sources.filter(source => {
+    if (hasOpenJob(data.jobs, source.id)) return false
+    const newest = data.jobs.find(job => job.documentId === source.documentId)
+    return (
+      newest?.state !== 'complete'
+      || newest.inputs.sourceRevisionId !== source.id
+      || newest.inputs.schemaRevisionId !== schemaRevisionId
+    )
+  })
+}
+
+type SchemaHistoryState =
+  | { status: 'loading' }
+  | { status: 'ready'; revisions: SchemaRevisionSummary[] }
+  | { status: 'error'; message: string }
+
+function SchemaFieldsPreviewDialog({
+  schemaRevisionId,
+  schemaName,
+  onDismiss,
+  returnFocusRef,
+}: {
+  schemaRevisionId: string
+  schemaName: string
+  onDismiss: () => void
+  returnFocusRef: RefObject<HTMLElement | null>
+}) {
+  const titleId = useId()
+  const closeRef = useRef<HTMLButtonElement>(null)
+  const [state, setState] = useState<
+    | { status: 'loading' }
+    | { status: 'ready'; revision: SchemaRevision }
+    | { status: 'error'; message: string }
+  >({ status: 'loading' })
+
+  useEffect(() => {
+    let active = true
+    getDesktopSchemaRevision(schemaRevisionId).then(
+      revision => { if (active) setState({ status: 'ready', revision }) },
+      error => {
+        if (active) setState({ status: 'error', message: explainDesktopError(error) })
+      },
+    )
+    return () => { active = false }
+  }, [schemaRevisionId])
+
+  return (
+    <ModalDialog
+      className="m-auto flex h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-card border border-line bg-surface p-5 text-ink backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]"
+      labelledBy={titleId}
+      initialFocusRef={closeRef}
+      returnFocusRef={returnFocusRef}
+      onDismiss={onDismiss}
+    >
+      <div className="flex shrink-0 items-center justify-between gap-2">
+        <h2 id={titleId} className="min-w-0 text-sm font-bold text-ink [overflow-wrap:anywhere]">
+          {schemaName} — fields
+        </h2>
+        <Button ref={closeRef} size="sm" className="shrink-0" onClick={onDismiss}>
+          Close
+        </Button>
+      </div>
+      <div className="mt-3 min-h-0 flex-1 overflow-hidden rounded-md border border-line bg-surface">
+        {state.status === 'loading' && (
+          <p className="p-4 text-xs text-ink-muted" aria-busy="true">
+            Loading fields…
+          </p>
+        )}
+        {state.status === 'error' && (
+          <p className="p-4 text-xs text-danger [overflow-wrap:anywhere]" role="alert">
+            {state.message}
+          </p>
+        )}
+        {state.status === 'ready' && (
+          <SchemaView definition={state.revision} recordScope={state.revision.recordScope} />
+        )}
+      </div>
+    </ModalDialog>
+  )
+}
+
+function fallbackSchemaSummaries(
+  data: DesktopWorkspaceState,
+  projectId: string,
+): DesktopExtractionSchemaSummary[] {
+  if (data.extractionSchemas) return data.extractionSchemas
+  const latest = data.schemas.at(-1)
+  if (!latest) return []
+  const def = latest.definition as { schemaNodes?: unknown[] } | undefined
+  const createdAt = latest.createdAt ?? new Date(0).toISOString()
+  return [{
+    id: latest.extractionSchemaId ?? latest.id,
+    projectContextId: projectId,
+    name: 'Extraction Template',
+    createdAt,
+    latestRevisionId: latest.id,
+    latestRevisionNumber: latest.revisionNumber ?? data.schemas.length,
+    latestOrigin: latest.origin ?? 'researcher-edit',
+    latestSummary: latest.summary ?? 'Template revision',
+    latestCreatedAt: createdAt,
+    latestStabilisedAt: latest.stabilisedAt ?? (latest.approved ? createdAt : null),
+    latestFieldCount: Array.isArray(def?.schemaNodes) ? def.schemaNodes.length : 0,
+    hasStabilisedRevision: data.schemas.some(s => s.approved || !!s.stabilisedAt),
+    extractionCount: data.jobs.length,
+  }]
+}
+
 export default function Project({
-  data, projectId, activeDocumentId, openDocument, onExtract, onHome, onImport, onReprocess, modelControls, templates, runs,
+  data, projectId, activeDocumentId, openDocument, onOpenTemplate, onRunBatch, onHome, onImport, onReprocess, modelControls, runs,
 }: Props) {
-  const { work } = useSession()
+  const { work, refresh, connect } = useSession()
   const [tab, setTab] = useState<ProjectResource['tab']>('sources')
   const runsTrigger = useRef<HTMLButtonElement>(null)
+  const schemaActionReturnFocus = useRef<HTMLElement>(null)
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [batchError, setBatchError] = useState<string | null>(null)
+
+  const [fetchedSchemas, setFetchedSchemas] = useState<{ projectId: string; list: DesktopExtractionSchemaSummary[] } | null>(null)
+  const [schemaLoadError, setSchemaLoadError] = useState<string | null>(null)
+  const [schemaVersion, setSchemaVersion] = useState(0)
+  const [expandedHistory, setExpandedHistory] = useState<ReadonlySet<string>>(() => new Set())
+  const [schemaHistory, setSchemaHistory] = useState<Record<string, SchemaHistoryState>>({})
+  const [previewingSchema, setPreviewingSchema] = useState<{ schemaRevisionId: string; name: string } | null>(null)
+  const [comparingSchema, setComparingSchema] = useState<{
+    extractionSchemaId: string
+    revisions: readonly SchemaRevisionSummary[]
+    fromRevisionId: string
+    toRevisionId: string
+  } | null>(null)
+  const [deletingSchema, setDeletingSchema] = useState<{ id: string; name: string } | null>(null)
+  const [codebookOpen, setCodebookOpen] = useState(false)
+  const [creatingTemplate, setCreatingTemplate] = useState(false)
+  const [newName, setNewName] = useState('')
+  const [newDescription, setNewDescription] = useState('')
+  const [createError, setCreateError] = useState<string | null>(null)
+  const [creatingBusy, setCreatingBusy] = useState(false)
+
+  const previewWorkbook = useMemo(() => desktopPreviewWorkbook(), [])
+
+  useEffect(() => {
+    if (tab !== 'schemas') return
+    let active = true
+    setSchemaLoadError(null)
+    listDesktopExtractionSchemas(projectId).then(
+      list => {
+        if (active) setFetchedSchemas({ projectId, list })
+      },
+      error => {
+        if (!active) return
+        // Pre-Wave-2 backends may not register listExtractionSchemas yet: keep fallback summaries quietly.
+        if (error instanceof Error && error.message === 'invalid_request') return
+        setSchemaLoadError(explainDesktopError(error))
+      },
+    )
+    return () => { active = false }
+  }, [projectId, tab, schemaVersion, data.extractionSchemas, data.schemas.length])
+
   const project = data.projects.find(p => p.id === projectId)
   if (!project) return null
-  const current = data.sources.find(s => s.id === activeDocumentId) ?? data.sources[0]
-  const pending = pendingExtractSource(data, activeDocumentId)
+  const current = data.sources.find(s => s.documentId === activeDocumentId || s.id === activeDocumentId) ?? data.sources[0]
+  const approvedRevisionId = project.summary.schemaStabilised ? project.summary.currentSchemaRevisionId : null
+  const batchSources = pendingBatchSources(data, approvedRevisionId)
+  const extractTarget = destination(data, 'extract')
+  const schemas = fetchedSchemas?.projectId === projectId
+    ? fetchedSchemas.list
+    : fallbackSchemaSummaries(data, projectId)
+
+  async function startBatch() {
+    if (batchBusy || !approvedRevisionId || !batchSources.length) return
+    setBatchBusy(true)
+    setBatchError(null)
+    try {
+      await onRunBatch(approvedRevisionId, batchSources.map(s => s.id))
+      showRuns()
+    } catch (reason) {
+      setBatchError(explainDesktopError(reason))
+    } finally {
+      setBatchBusy(false)
+    }
+  }
 
   async function write(name?: string) {
     const saved = name === undefined
@@ -61,6 +263,361 @@ export default function Project({
     requestAnimationFrame(() => runsTrigger.current?.scrollIntoView({ block: 'start' }))
   }
 
+  function toggleSchemaHistory(extractionSchemaId: string) {
+    setExpandedHistory(current => {
+      const next = new Set(current)
+      if (next.has(extractionSchemaId)) next.delete(extractionSchemaId)
+      else next.add(extractionSchemaId)
+      return next
+    })
+    const loaded = schemaHistory[extractionSchemaId]
+    if (loaded && loaded.status !== 'error') return
+    setSchemaHistory(current => ({ ...current, [extractionSchemaId]: { status: 'loading' } }))
+    listDesktopSchemaRevisions(extractionSchemaId).then(
+      revisions => {
+        setSchemaHistory(current => ({ ...current, [extractionSchemaId]: { status: 'ready', revisions } }))
+      },
+      error => {
+        setSchemaHistory(current => ({
+          ...current,
+          [extractionSchemaId]: { status: 'error', message: explainDesktopError(error) },
+        }))
+      },
+    )
+  }
+
+  const codebookTarget: SchemaImportTarget = {
+    operationScope: () => ({ projectContextId: projectId, extractionSchemaId: null }),
+    snapshot: () => ({ draftVersion: 0, extractionSchemaId: null }),
+    async confirmDefinition(definition, workbookName) {
+      await createDesktopExtractionSchema({
+        projectId,
+        name: defaultSchemaName(workbookName),
+        origin: 'researcher-edit',
+        summary: 'Imported from Excel codebook',
+        definition: { ...definition, recordScope: null },
+      })
+      setSchemaVersion(v => v + 1)
+      refresh?.()
+    },
+  }
+
+  async function handleCreateTemplate(event: React.FormEvent) {
+    event.preventDefault()
+    const trimmedName = newName.trim()
+    const trimmedDescription = newDescription.trim() || 'One extracted record.'
+    if (!trimmedName || creatingBusy) return
+    setCreatingBusy(true)
+    setCreateError(null)
+    try {
+      const created = await createDesktopExtractionSchema({
+        projectId,
+        name: trimmedName,
+        origin: 'researcher-edit',
+        summary: 'Created blank template',
+        definition: { recordDescription: trimmedDescription, schemaNodes: [], recordScope: null },
+      })
+      setCreatingTemplate(false)
+      setNewName('')
+      setNewDescription('')
+      setSchemaVersion(v => v + 1)
+      refresh?.()
+      if (data.sources.length > 0) onOpenTemplate(created.extractionSchemaId)
+    } catch (error) {
+      setCreateError(explainDesktopError(error))
+    } finally {
+      setCreatingBusy(false)
+    }
+  }
+
+  const templatesContent = (
+    <>
+      <section className="-mx-3 -mt-3 mb-6 space-y-2 rounded-md border-b border-line px-3 pb-6 pt-3" aria-label="Your templates">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-xs font-bold text-ink">Your templates</h2>
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              setCreateError(null)
+              setCreatingTemplate(open => !open)
+            }}
+          >
+            {creatingTemplate ? 'Cancel' : 'New template'}
+          </Button>
+        </div>
+
+        {creatingTemplate && (
+          <form onSubmit={handleCreateTemplate} className="space-y-2 rounded-md border border-line bg-surface p-3 text-compact">
+            <label className="block space-y-1">
+              <span className="font-semibold text-ink">Template name</span>
+              <input
+                type="text"
+                required
+                maxLength={120}
+                value={newName}
+                onChange={event => setNewName(event.target.value)}
+                placeholder="e.g. Correspondence records"
+                className="w-full rounded-control border border-line bg-canvas px-2 py-1 text-secondary text-ink outline-none focus-visible:border-accent"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="font-semibold text-ink">What one record is</span>
+              <input
+                type="text"
+                maxLength={1000}
+                value={newDescription}
+                onChange={event => setNewDescription(event.target.value)}
+                placeholder="Describe one extracted record…"
+                className="w-full rounded-control border border-line bg-canvas px-2 py-1 text-secondary text-ink outline-none focus-visible:border-accent"
+              />
+            </label>
+            {createError && <p role="alert" className="text-danger">{createError}</p>}
+            <div className="flex justify-end gap-2">
+              <Button type="button" size="sm" disabled={creatingBusy} onClick={() => setCreatingTemplate(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" size="sm" variant="positive" disabled={creatingBusy || !newName.trim()}>
+                {creatingBusy ? 'Creating…' : 'Create template'}
+              </Button>
+            </div>
+          </form>
+        )}
+
+        {schemaLoadError && (
+          <div className="flex items-center justify-between gap-2 rounded-md border border-danger/30 bg-danger-soft px-3 py-2 text-compact text-danger" role="alert">
+            <span>{schemaLoadError}</span>
+            <Button size="sm" onClick={() => setSchemaVersion(v => v + 1)}>Retry</Button>
+          </div>
+        )}
+
+        {schemas.length === 0 ? (
+          <p className="text-[11px] text-ink-faint">
+            No templates yet. Open any document above: its chat suggests one from it, or import an Excel codebook below.
+          </p>
+        ) : (
+          <ul className="divide-y divide-line">
+            {schemas.map(schema => {
+              const updatedAt = schema.latestCreatedAt ?? schema.createdAt
+              const expanded = expandedHistory.has(schema.id)
+              const history = schemaHistory[schema.id]
+              const orderedRevisions = history?.status === 'ready'
+                ? [...history.revisions].sort((a, b) => b.revisionNumber - a.revisionNumber)
+                : []
+              const latestRevision = orderedRevisions[0]
+              const previousRevision = orderedRevisions[1]
+              return (
+                <li className="px-1 py-3" key={schema.id}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <SchemaNameEditor
+                        name={schema.name}
+                        className="text-xs font-semibold text-ink"
+                        onSubmit={async name => {
+                          try {
+                            const renamed = await renameDesktopExtractionSchema(schema.id, name)
+                            setFetchedSchemas(curr =>
+                              curr?.projectId === projectId
+                                ? {
+                                    ...curr,
+                                    list: curr.list.map(item => item.id === renamed.id ? { ...item, name: renamed.name } : item),
+                                  }
+                                : curr,
+                            )
+                            refresh?.()
+                            return null
+                          } catch (error) {
+                            return explainDesktopError(error)
+                          }
+                        }}
+                      />
+                    </div>
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                        schema.latestStabilisedAt
+                          ? 'bg-green/10 text-green'
+                          : 'bg-accent-soft text-accent'
+                      }`}
+                    >
+                      {schema.latestStabilisedAt ? 'Approved' : 'Not approved yet'}
+                    </span>
+                  </div>
+                  <dl className="mt-1 flex flex-wrap gap-3 text-[11px] text-ink-faint">
+                    <div>
+                      <dt className="sr-only">Current version</dt>
+                      <dd>
+                        {schema.latestRevisionNumber
+                          ? `Current version ${schema.latestRevisionNumber}`
+                          : 'No current version'}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="sr-only">Fields</dt>
+                      <dd>{schema.latestFieldCount} {schema.latestFieldCount === 1 ? 'field' : 'fields'}</dd>
+                    </div>
+                    <div>
+                      <dt className="sr-only">Updated</dt>
+                      <dd>
+                        <time dateTime={updatedAt}>
+                          Updated {new Date(updatedAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}
+                        </time>
+                      </dd>
+                    </div>
+                  </dl>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-3">
+                    {data.sources.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenTemplate(schema.id)}
+                        className="cursor-pointer text-[11px] font-semibold text-accent hover:underline"
+                      >
+                        Open
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => toggleSchemaHistory(schema.id)}
+                      aria-expanded={expanded}
+                      className="cursor-pointer text-[11px] font-semibold text-accent hover:underline"
+                    >
+                      {expanded ? 'Hide version history' : 'Show version history'}
+                    </button>
+                    {schema.latestRevisionId && (
+                      <button
+                        type="button"
+                        onClick={event => {
+                          schemaActionReturnFocus.current = event.currentTarget
+                          setPreviewingSchema({
+                            schemaRevisionId: schema.latestRevisionId!,
+                            name: schema.name,
+                          })
+                        }}
+                        className="cursor-pointer text-[11px] font-semibold text-accent hover:underline"
+                      >
+                        View fields
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={event => {
+                        schemaActionReturnFocus.current = event.currentTarget
+                        setDeletingSchema({ id: schema.id, name: schema.name })
+                      }}
+                      className="cursor-pointer text-[11px] font-semibold text-danger hover:underline"
+                    >
+                      Delete
+                    </button>
+                  </div>
+                  {expanded && (
+                    <div className="mt-2 rounded-md border border-line bg-ink/[0.02] p-2">
+                      {!history || history.status === 'loading' ? (
+                        <p className="text-[11px] text-ink-muted" aria-busy="true">
+                          Loading versions…
+                        </p>
+                      ) : history.status === 'error' ? (
+                        <p className="text-[11px] text-danger [overflow-wrap:anywhere]" role="alert">
+                          {history.message}
+                        </p>
+                      ) : (
+                        <div className="space-y-2">
+                          {latestRevision && previousRevision && (
+                            <div className="flex items-center justify-end">
+                              <button
+                                type="button"
+                                onClick={event => {
+                                  schemaActionReturnFocus.current = event.currentTarget
+                                  setComparingSchema({
+                                    extractionSchemaId: schema.id,
+                                    revisions: history.revisions,
+                                    fromRevisionId: previousRevision.schemaRevisionId,
+                                    toRevisionId: latestRevision.schemaRevisionId,
+                                  })
+                                }}
+                                className="cursor-pointer rounded-sm text-[11px] font-medium text-accent outline-none hover:underline focus-visible:ring-2 focus-visible:ring-accent/40"
+                              >
+                                Compare revisions
+                              </button>
+                            </div>
+                          )}
+                          <ul className="space-y-1.5">
+                            {orderedRevisions.map(revision => (
+                              <li key={revision.schemaRevisionId} className="flex items-center justify-between gap-2 text-[11px]">
+                                <span>
+                                  <span className="font-semibold text-ink">v{revision.revisionNumber}</span>{' '}
+                                  <span className="text-ink-muted">
+                                    {new Date(revision.createdAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}
+                                  </span>
+                                  {revision.summary && <span className="text-ink-faint"> · {revision.summary}</span>}
+                                </span>
+                                <div className="flex items-center gap-2">
+                                  {latestRevision && revision.schemaRevisionId !== latestRevision.schemaRevisionId && (
+                                    <button
+                                      type="button"
+                                      aria-label={`Compare v${revision.revisionNumber} with v${latestRevision.revisionNumber}`}
+                                      onClick={event => {
+                                        schemaActionReturnFocus.current = event.currentTarget
+                                        setComparingSchema({
+                                          extractionSchemaId: schema.id,
+                                          revisions: history.revisions,
+                                          fromRevisionId: revision.schemaRevisionId,
+                                          toRevisionId: latestRevision.schemaRevisionId,
+                                        })
+                                      }}
+                                      className="cursor-pointer rounded-sm text-[11px] font-medium text-ink-muted outline-none hover:text-ink hover:underline"
+                                    >
+                                      Compare
+                                    </button>
+                                  )}
+                                  <span
+                                    className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                                      revision.stabilisedAt
+                                        ? 'bg-green/10 text-green'
+                                        : 'bg-accent-soft text-accent'
+                                    }`}
+                                  >
+                                    {revision.stabilisedAt ? 'Approved' : 'Not approved yet'}
+                                  </span>
+                                </div>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </section>
+
+      <section className="mb-6 space-y-1 border-b border-line pb-6" aria-label="From a codebook">
+        <h2 className="text-xs font-bold text-ink-muted">
+          <button
+            type="button"
+            onClick={() => setCodebookOpen(true)}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent/40"
+          >
+            <span aria-hidden="true" className="inline-block text-[10px]">＋</span>
+            Or import an Excel codebook…
+          </button>
+        </h2>
+        <p className="text-[11px] text-ink-faint">
+          Each codebook column becomes a template field.
+        </p>
+        <SchemaImport
+          schema={codebookTarget}
+          disabled={false}
+          open={codebookOpen}
+          onClose={() => setCodebookOpen(false)}
+          previewWorkbook={previewWorkbook}
+        />
+      </section>
+    </>
+  )
+
   return (
     <ProjectPageView
       key={projectId}
@@ -74,36 +631,100 @@ export default function Project({
       status={
         <ProjectStatusView
           summary={project.summary}
-          onContinue={current ? () => openDocument(current.id) : null}
+          onContinue={current ? () => openDocument(current.documentId) : null}
           batch={{
             upload: onImport,
-            // Extraction starts on a document's template, where it is confirmed; the runs lead once there is nothing left to extract.
-            controls: (_, lead) => lead === 'extract' && pending ? <>
-              <Button variant="positive" size="md" onClick={() => onExtract(pending.id)}>Run extraction</Button>
+            controls: (workflow, lead) => lead === 'extract' && approvedRevisionId && batchSources.length > 0 ? <>
+              <Button variant="positive" size="md" disabled={batchBusy || Boolean(workflow.waiting)} onClick={() => void startBatch()}>
+                {batchBusy ? 'Starting batch…' : 'Run extraction'}
+              </Button>
               {project.summary.extractionCount > 0 && <Button variant="secondary" size="md" onClick={showRuns}>View runs</Button>}
             </> : (
               <Button variant="positive" size="md" onClick={showRuns}>View runs</Button>
             ),
           }}
-        />
+        >
+          {batchError && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-danger/30 bg-danger-soft px-3 py-2 text-compact text-danger" role="alert">
+              <span className="[overflow-wrap:anywhere]">{batchError}</span>
+              <div className="flex items-center gap-1.5">
+                {!extractTarget && <Button size="sm" onClick={connect}>Configure models</Button>}
+                <Button size="sm" onClick={() => setBatchError(null)}>Dismiss</Button>
+              </div>
+            </div>
+          )}
+        </ProjectStatusView>
       }
       sources={
         <ProjectSources
-          documents={data.sources.map(({ id, name, info }) => ({
-            sourceDocumentId: id,
+          documents={data.sources.map(({ documentId, name, info }) => ({
+            sourceDocumentId: documentId,
             name,
             note: info?.incompletePages.length ? `Incomplete pages: ${info.incompletePages.join(', ')}` : undefined,
           }))}
           picker={{ open: onImport }}
           controls={modelControls}
           onOpen={({ sourceDocumentId }) => openDocument(sourceDocumentId)}
-          onReprocess={({ sourceDocumentId }) => onReprocess(sourceDocumentId)}
+          onReprocess={({ sourceDocumentId }) => {
+            const matched = data.sources.find(s => s.documentId === sourceDocumentId)
+            if (matched) onReprocess(matched.id)
+          }}
         />
       }
       templateDescription="Your templates and their revisions"
       runsDescription="Trials, extractions and their results"
-      templates={templates}
+      templates={templatesContent}
       runs={runs}
-    />
+    >
+      {deletingSchema && (
+        <DeleteDialog
+          title="Delete template"
+          description={
+            <span className="[overflow-wrap:anywhere]">
+              Deleting “{deletingSchema.name}” permanently removes it and its version history. This cannot be undone.
+            </span>
+          }
+          onConfirm={async () => {
+            try {
+              await deleteDesktopExtractionSchema(deletingSchema.id)
+              setFetchedSchemas(curr =>
+                curr?.projectId === projectId
+                  ? { ...curr, list: curr.list.filter(item => item.id !== deletingSchema.id) }
+                  : curr,
+              )
+              refresh?.()
+              return null
+            } catch (error) {
+              return { message: explainDesktopError(error) }
+            }
+          }}
+          onCancel={() => setDeletingSchema(null)}
+          returnFocusRef={schemaActionReturnFocus}
+        />
+      )}
+      {previewingSchema && (
+        <SchemaFieldsPreviewDialog
+          schemaRevisionId={previewingSchema.schemaRevisionId}
+          schemaName={previewingSchema.name}
+          onDismiss={() => setPreviewingSchema(null)}
+          returnFocusRef={schemaActionReturnFocus}
+        />
+      )}
+      {comparingSchema && (
+        <SchemaRevisionDiffView
+          layout="wide"
+          projectContextId={projectId}
+          extractionSchemaId={comparingSchema.extractionSchemaId}
+          revisions={comparingSchema.revisions}
+          initialFromRevisionId={comparingSchema.fromRevisionId}
+          initialToRevisionId={comparingSchema.toRevisionId}
+          loadRevision={(id) => getDesktopSchemaRevision(id)}
+          onClose={() => {
+            setComparingSchema(null)
+            queueMicrotask(() => schemaActionReturnFocus.current?.focus())
+          }}
+        />
+      )}
+    </ProjectPageView>
   )
 }

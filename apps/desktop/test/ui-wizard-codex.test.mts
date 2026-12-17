@@ -21,7 +21,7 @@ registerHooks({
   },
 })
 
-const { destination, explain, isCodexRuntimeUsable, isCodexTargetUnavailable, Session } = await import('../ui/session.ts')
+const { destination, effectiveRoleSource, effectiveRoleTarget, explain, isCodexRuntimeUsable, isCodexTargetUnavailable, Session } = await import('../ui/session.ts')
 const {
   default: Connections,
   CodexAuthSection,
@@ -40,6 +40,7 @@ const {
   deriveInitialCodexAuth,
   fetchCodexAuthStatus,
   fetchCodexModels,
+  fetchHttpModels,
   installCodexRuntimeFlow,
   isCodexRuntimeBusy,
   logoutCodexFlow,
@@ -72,7 +73,9 @@ const {
   shouldSuggestSuryaFallback,
 } = await import('../ui/Models.tsx')
 const { shouldAutoOpenWizard, syncOcrPreference } = await import('../ui/App.tsx')
-const { default: Template } = await import('../ui/Template.tsx')
+const { explainFallback } = await import('../src/hardware.ts')
+const { default: Project } = await import('../ui/Project.tsx')
+const { computeRunAvailability } = await import('../ui/Inspector.tsx')
 
 function makeInventory(overrides: Partial<Record<'layout' | 'surya' | 'ocr' | 'cuda', Partial<ComponentInventory>>> = {}): ComponentInventory[] {
   const cuda = overrides.cuda
@@ -195,8 +198,32 @@ test('Connections: Codex dropdown renders select without input, handles states, 
     )
     assert.match(htmlManual, /<input[^>]*name="model"/)
     assert.doesNotMatch(htmlManual, /<select[^>]*name="model"/)
+    assert.match(htmlManual, /Fetch models/)
     assert.doesNotMatch(htmlManual, /Refresh models/)
     assert.doesNotMatch(htmlManual, /<button[^>]*type="submit"[^>]*disabled=""/)
+
+    // Discovered /models dropdown renders <select name="model"> and Enter manually toggle.
+    const htmlDiscovered = renderWithSession(
+      React.createElement(NewConnection, {
+        initialProvider: provider,
+        initialHttpModels: { phase: 'done', models: [{ id: 'gpt-4o' }, { id: 'gpt-4o-mini' }] },
+        initialModel: 'gpt-4o',
+      }),
+    )
+    assert.match(htmlDiscovered, /<select[^>]*name="model"/)
+    assert.match(htmlDiscovered, /<option[^>]*value="gpt-4o"/)
+    assert.match(htmlDiscovered, /<option[^>]*value="gpt-4o-mini"/)
+    assert.match(htmlDiscovered, /Enter manually/)
+
+    // Failed /models discovery falls back cleanly to manual input with error hint.
+    const htmlError = renderWithSession(
+      React.createElement(NewConnection, {
+        initialProvider: provider,
+        initialHttpModels: { phase: 'error', message: explain('provider_unavailable') },
+      }),
+    )
+    assert.match(htmlError, /<input[^>]*name="model"/)
+    assert.match(htmlError, /Enter the model ID manually\./)
   }
 })
 
@@ -243,8 +270,57 @@ test('Connections: controller helpers preserve selection on refresh, pick defaul
   assert.equal(target.id, 'conn-123')
   assert.deepEqual(calls.slice(1), [
     { method: 'addConnection', params: { provider: 'codex-cli', model: 'm1' } },
-    { method: 'assign', params: { extract: 'conn-123' } },
+    { method: 'assign', params: { extract: 'conn-123', chat: 'conn-123', schema: 'conn-123' } },
   ])
+
+  // When chat is already assigned, saveAndAssignConnection preserves chat and assigns extract + unset schema.
+  const partialCalls: Array<{ method: string; params: unknown }> = []
+  await saveAndAssignConnection(
+    async <T>(method: string, params: object = {}) => {
+      partialCalls.push({ method, params })
+      if (method === 'addConnection') {
+        return {
+          id: 'conn-456',
+          provider: 'openai',
+          model: 'gpt-4o',
+          baseUrl: 'https://api.openai.com/v1',
+          credential: 'session',
+          contextTokens: 128000,
+          maxTokens: 8192,
+        } as T
+      }
+      return null as T
+    },
+    { provider: 'openai', model: 'gpt-4o', apiKey: 'sk-test' },
+    { chat: target, schema: undefined, extract: undefined },
+  )
+  assert.deepEqual(partialCalls[1], {
+    method: 'assign',
+    params: { extract: 'conn-456', schema: 'conn-456' },
+  })
+
+  // fetchHttpModels discovers models from listModels IPC and falls back cleanly on error.
+  const httpOk = await fetchHttpModels(
+    async <T>(method: string, params: object = {}) => {
+      assert.equal(method, 'listModels')
+      assert.deepEqual(params, { providerId: 'openai', apiKey: 'sk-test' })
+      return [{ id: 'gpt-4o' }, { id: 'gpt-4o-mini' }] as T
+    },
+    { providerId: 'openai', apiKey: 'sk-test' },
+    '',
+  )
+  assert.deepEqual(httpOk, {
+    state: { phase: 'done', models: [{ id: 'gpt-4o' }, { id: 'gpt-4o-mini' }] },
+    model: 'gpt-4o',
+  })
+
+  const httpFailed = await fetchHttpModels(
+    async () => { throw Error('provider_unavailable') },
+    { providerId: 'openai-compatible', baseUrl: 'http://127.0.0.1:8080/v1' },
+    'manual-model',
+  )
+  assert.equal(httpFailed.state.phase, 'error')
+  assert.equal(httpFailed.model, 'manual-model')
 
   const failed = await fetchCodexModels(async () => { throw Error('ipc_down') }, 'm1')
   assert.deepEqual(failed, { state: { phase: 'error' }, model: '' })
@@ -428,6 +504,15 @@ test('Connections: guided Codex auth states, copy/browser fallback, controllers,
   const authStatusFailed = await fetchCodexAuthStatus(async () => { throw Error('keyring_unavailable') })
   assert.deepEqual(authStatusFailed, { state: 'error', errorCode: 'keyring_unavailable' })
 
+  // codex_platform_blocked is preserved unmasked by fetchCodexAuthStatus and startCodexLoginFlow.
+  const authBlocked = await fetchCodexAuthStatus(async () => { throw Error('codex_platform_blocked') })
+  assert.deepEqual(authBlocked, { state: 'error', errorCode: 'codex_platform_blocked' })
+  const loginBlocked = await startCodexLoginFlow(async () => { throw Error('codex_platform_blocked') })
+  assert.deepEqual(loginBlocked, {
+    status: { state: 'error', errorCode: 'codex_platform_blocked' },
+    browserOpened: false,
+  })
+
   // Coexistence of codex-cli, openai, and openai-compatible in Connections.
   const mixedState = makeWorkspace({
     connections: [
@@ -484,6 +569,24 @@ test('Connections: guided Codex auth states, copy/browser fallback, controllers,
   assert.match(mixedHtml, /System keychain/)
   assert.match(mixedHtml, /Session key missing/)
   assert.match(mixedHtml, /Restore session/)
+  // RoleAssignmentsSection displays effective fallback hints (Follows Extraction / Follows Chat) for unset roles.
+  assert.match(mixedHtml, /Follows Extraction/)
+  assert.equal(effectiveRoleSource(mixedState, 'chat').kind, 'extract')
+  assert.equal(effectiveRoleSource(mixedState, 'schema').kind, 'extract')
+  assert.equal(effectiveRoleTarget(mixedState, 'schema')?.id, '11111111-1111-4111-8111-111111111111')
+
+  const chatAssignedState = makeWorkspace({
+    connections: mixedState.connections,
+    roles: {
+      chat: mixedState.connections[1],
+      schema: undefined,
+      extract: mixedState.connections[0],
+    },
+  })
+  const chatFallbackHtml = renderWithSession(React.createElement(RoleAssignmentsSection), chatAssignedState)
+  assert.match(chatFallbackHtml, /Follows Chat/)
+  assert.equal(effectiveRoleSource(chatAssignedState, 'schema').kind, 'chat')
+  assert.equal(effectiveRoleTarget(chatAssignedState, 'schema')?.id, '22222222-2222-4222-8222-222222222222')
 })
 
 test('SetupWizard: defaults, download queue planning, retry filtering, and Step 1 / Step 2 rendering', () => {
@@ -943,39 +1046,71 @@ test('App, Template, and session helpers handle wizard auto-open, OCR preference
     prefOcr: 'granite_docling_v2_2b',
   })
 
-  // Template passes active ocrModel on Read with OCR.
-  let reprocessArgs: unknown[] = []
-  const templateHtml = renderWithSession(
-    React.createElement(Template, {
-      source: {
-        id: 'src-1',
-        documentId: 'doc-1',
-        projectId: 'proj-1',
-        name: 'scan.pdf',
-        generation: 1,
-        sha256: 'a'.repeat(64),
-        digest: 'b'.repeat(64),
-        info: { incompletePages: [2], ocr: null },
+  // Project sources surface incomplete pages for local OCR reprocessing (aligned with Web).
+  const projectIncompleteWs = makeWorkspace({
+    projects: [{
+      id: 'proj-1',
+      name: 'Scans',
+      sourceDocumentCount: 1,
+      summary: {
+        phase: 'schema',
+        extractionCount: 0,
+        extractedSourceDocumentCount: 0,
+        reviewedSourceDocumentCount: 0,
+        staleSourceDocumentCount: 0,
+        pendingExtractionSourceDocumentCount: 1,
+        currentSchemaRevisionId: null,
+        schemaStabilised: false,
+        currentSchemaRevisionReviewed: false,
+        runningBatch: null,
       },
-      select: () => {},
-      create: () => {},
-      edit: () => {},
-      chat: () => {},
-      approve: () => null,
-      admit: () => {},
-      reprocess: (...args: unknown[]) => { reprocessArgs = args },
-      unavailable: () => false,
+    }],
+    projectId: 'proj-1',
+    sources: [{
+      id: 'src-1',
+      documentId: 'doc-1',
+      projectId: 'proj-1',
+      name: 'scan.pdf',
+      generation: 'g1',
+      sha256: 'a'.repeat(64),
+      digest: 'b'.repeat(64),
+      info: { incompletePages: [2], ocr: null },
+    }],
+    preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya', ocrModelChosen: true, wizardNeeded: false },
+  })
+  const projectIncompleteHtml = renderWithSession(
+    React.createElement(Project, {
+      data: projectIncompleteWs,
+      projectId: 'proj-1',
+      activeDocumentId: 'doc-1',
+      openDocument: () => {},
+      onOpenTemplate: () => {},
+      onRunBatch: async () => {},
+      onHome: () => {},
+      onImport: () => {},
+      onReprocess: () => {},
+      modelControls: null,
+      runs: null,
     }),
-    makeWorkspace({
-      preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya', ocrModelChosen: true, wizardNeeded: false },
-    }),
+    projectIncompleteWs,
   )
-  assert.match(templateHtml, /Incomplete pages: 2/)
-  assert.match(templateHtml, /Surya 2/)
-  assert.match(templateHtml, /Read with OCR/)
-  assert.equal(reprocessArgs.length, 0)
+  assert.match(projectIncompleteHtml, /Incomplete pages: 2/)
+  assert.match(projectIncompleteHtml, /scan\.pdf/)
 
   assert.equal(explain(Error('ocr_missing')), 'Download the selected OCR model in PDF models or turn off local OCR.')
+  // All P1 error codes have dedicated human-readable explain() messages.
+  for (const code of [
+    'schema_not_ready_to_stabilise',
+    'revision_conflict',
+    'extraction_schema_has_extractions',
+    'merge_input_too_large',
+    'model_output_truncated',
+    'invalid_model_output',
+    'schema_import_failed',
+    'unknown_operation',
+  ] as const) {
+    assert.notEqual(explain(code), 'Check the inputs and try again.', `Missing explain() for ${code}`)
+  }
 })
 
 test('Hardware UI integration: wizard CUDA pre-selection, touched guard, disclosures, AMD/Apple Silicon notices, Models suggestion, and Template fallbacks', () => {
@@ -1151,37 +1286,12 @@ test('Hardware UI integration: wizard CUDA pre-selection, touched guard, disclos
   assert.match(modelsHtml, /Switch to Surya 2/)
   assert.match(modelsHtml, /Fits this GPU/)
 
-  // Template displays updated cpu_only wording and gpu_low_memory explanation.
-  const templateFallbacks = renderWithSession(
-    React.createElement(Template, {
-      source: {
-        id: 'src-2',
-        documentId: 'doc-2',
-        projectId: 'proj-1',
-        name: 'scan.pdf',
-        generation: 'g2',
-        sha256: 'a'.repeat(64),
-        digest: 'b'.repeat(64),
-        info: {
-          layout: { model: 'heron', device: 'cpu', fallback: 'cpu_only' },
-          ocr: { model: models.ocr.repo, device: 'cpu', fallback: 'gpu_low_memory' },
-          incompletePages: [],
-        },
-      },
-      select: () => {},
-      create: () => {},
-      edit: () => {},
-      chat: () => {},
-      approve: () => null,
-      admit: () => {},
-      reprocess: () => {},
-      unavailable: () => false,
-    }),
-    makeWorkspace(),
-  )
-  assert.match(templateFallbacks, /This step ran on the CPU\./)
-  assert.doesNotMatch(templateFallbacks, /No compatible GPU was available/)
-  assert.match(templateFallbacks, /Not enough free GPU memory was available\. This step ran on the CPU\./)
+  // Hardware fallback explanations keep updated cpu_only wording and gpu_low_memory explanation.
+  const cpuFallback = explainFallback('cpu_only')
+  const oomFallback = explainFallback('gpu_low_memory')
+  assert.match(cpuFallback, /This step ran on the CPU\./)
+  assert.doesNotMatch(cpuFallback, /No compatible GPU was available/)
+  assert.match(oomFallback, /Not enough free GPU memory was available\. This step ran on the CPU\./)
 })
 
 function makeCodexRuntime(overrides: Partial<CodexRuntimeSnapshot> = {}): CodexRuntimeSnapshot {
@@ -1584,28 +1694,37 @@ test('Codex runtime flows, auth-generation submit guard, destination() availabil
   assert.equal(isCodexTargetUnavailable(wsReadyCodex, codexTarget), false)
   assert.deepEqual(destination(wsReadyCodex, 'extract'), codexTarget)
 
-  const tplMissingCodexHtml = renderWithSession(
-    React.createElement(Template, {
-      source: {
-        id: 'src-1',
-        documentId: 'doc-1',
-        projectId: 'proj-1',
-        name: 'paper.pdf',
-        generation: 1,
-        sha256: 'a'.repeat(64),
-        digest: 'b'.repeat(64),
-        info: { incompletePages: [], ocr: null },
-      },
-      select: () => {},
-      create: () => {},
-      edit: () => {},
-      chat: () => {},
-      approve: () => null,
-      admit: () => {},
-      reprocess: () => {},
-      unavailable: () => false,
-    }),
-    wsMissingCodex,
-  )
-  assert.match(tplMissingCodexHtml, /Install or repair Codex CLI in Configure models\./)
+  const runBlockedByCodex = computeRunAvailability({
+    schemaSnap: {
+      view: 'editing',
+      draft: { recordDescription: 'Entry', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }] },
+      draftVersion: 1,
+      replacementVersion: 0,
+      save: null,
+      history: { status: 'idle', revisions: [], error: null },
+      extractionSchemaId: null,
+      currentRevisionNumber: 1,
+      extractableSchemaRevisionId: 'rev-1',
+      creatingFromRevisionId: null,
+      previewingRevisionId: null,
+      historicalPreview: null,
+      sourceCoverage: null,
+      recordScope: 'records',
+      input: null,
+      editingBlockedReason: null,
+      useBlockedReason: null,
+      generating: false,
+      generationError: null,
+      cancellationError: null,
+    },
+    hasPendingProposal: false,
+    hasExtractTarget: false,
+    codexUnavailable: true,
+    openSourceJob: false,
+    savingForRun: false,
+    readOnly: false,
+    latestActive: false,
+  })
+  assert.equal(runBlockedByCodex.canRunFromChat, false)
+  assert.match(runBlockedByCodex.extractUnavailableReason ?? '', /Install or repair Codex CLI in Configure models\./)
 })

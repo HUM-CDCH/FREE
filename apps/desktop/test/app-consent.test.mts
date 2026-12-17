@@ -18,7 +18,7 @@ registerHooks({
   },
 })
 
-const { batchJobForSource, bindDrop, consentState, sameTarget } = await import('../ui/App.tsx')
+const { batchJobForSource, bindDrop, consentState, needsResumeConsent, sameTarget } = await import('../ui/App.tsx')
 const { jobControls } = await import('../ui/session.ts')
 
 const makeTarget = (overrides: Partial<Target> = {}): Target => ({
@@ -135,6 +135,23 @@ test('resume consent enforces preview/call destination identity, missing-session
   assert.equal(consentState(interrupted, alt1, { ...alt1 }, false).canConfirm, false)
   assert.equal(consentState(interrupted, alt1, undefined, true).canConfirm, true)
   assert.equal(consentState(interrupted, alt2, { ...alt1 }, true).canConfirm, false)
+})
+
+test('needsResumeConsent gates ONLY when unknown > 0 or target changed/missing', () => {
+  const orig = makeTarget({ id: 'conn-orig', model: 'Model-Original' })
+  const other = makeTarget({ id: 'conn-other', model: 'Model-Other' })
+  const makeJob = (unknown: number) => ({ unknown, inputs: { target: orig } }) as Parameters<typeof needsResumeConsent>[0]
+
+  // Normal resume (unknown === 0, identical target): NO confirmation modal.
+  assert.equal(needsResumeConsent(makeJob(0), { ...orig }), false)
+
+  // Unknown provider outcome (unknown > 0): MUST confirm double-charge risk even when target matches.
+  assert.equal(needsResumeConsent(makeJob(1), { ...orig }), true)
+  assert.equal(needsResumeConsent(makeJob(3), other), true)
+
+  // Changed or missing current target: MUST confirm or switch target even when unknown === 0.
+  assert.equal(needsResumeConsent(makeJob(0), other), true)
+  assert.equal(needsResumeConsent(makeJob(0), undefined), true)
 })
 
 test('bindDrop ignores drops while a dialog is open and stops receiving after unmount cleanup', async () => {

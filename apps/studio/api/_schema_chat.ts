@@ -1,4 +1,3 @@
-import type { SourcePageSpan } from 'db'
 import { ApiError } from './_http.js'
 import {
   executeSchemaSuggestion,
@@ -7,29 +6,38 @@ import {
   type ModelDependencies,
 } from './_model_execution.js'
 import type { ExecutionTarget, GeneralExecutionTarget } from './_provider.js'
-import { chatHistoryText, schemaSourceExcerpts } from './_schema.js'
-import { answerOf, suggestOnRoute, type SchemaModelInput } from './_schema_suggestion.js'
+import { schemaSourceExcerpts } from './_schema.js'
+import { suggestOnRoute, type SchemaModelInput } from './_schema_suggestion.js'
 import { classifyChatMessage } from './_chat_intent.js'
 import { traceModelCall } from '../server/tracing.js'
-import type { ChatHistory, ChatRequestAction, ChatWhere } from '../shared/schemaChat.contract.js'
+import {
+  ANSWER_INSTRUCTIONS,
+  answerOf,
+  answerPrompt,
+  combineWindowAnswersPrompt,
+  formatWindowAnswers,
+  NO_SOURCE,
+  windowAnswerPrompt,
+  type ChatRequest,
+  type ChatSource,
+  type SchemaChatCall,
+  type SchemaChatQuestion,
+} from './_schema_chat_core.js'
 
-/** A schema chat message: the researcher's text, the chat before it, after the first schema that schema as the model
- *  reads it, what the chat offers beside the message (its step's title and question), and where it was said (ADR 0040). */
-export type SchemaChatQuestion = Readonly<{ message: string; context: string | null; history: ChatHistory; offer?: string | null; where?: ChatWhere | null }>
-/** What a chat message asks Studio to do instead of an answer or a change: nothing (`none`), or a request with what a
- *  template asked for should hold (ADR 0034). */
-export type ChatRequest = { readonly action: 'none' } | { readonly action: ChatRequestAction; readonly focus: string | null }
-export type SchemaChatCall = Readonly<{ temperature?: number; signal?: AbortSignal }>
-type ChatSource = Readonly<{ markdown: string; pageSpans?: readonly SourcePageSpan[] }>
-
-const ANSWER_INSTRUCTIONS =
-  'Answer the researcher from the supplied source document. Return only one JSON object, with no Markdown fences or commentary.'
-const NO_SOURCE = 'No source document accompanies this message.'
-
-function questionText({ message, context, history }: SchemaChatQuestion): string {
-  const conversation = chatHistoryText(history)
-  return `${context ? `${context}\n\n` : ''}${conversation ? `${conversation}\n\n` : ''}The researcher's latest chat message:\n${message.trim()}`
-}
+export {
+  ANSWER_INSTRUCTIONS,
+  NO_SOURCE,
+  answerOf,
+  answerPrompt,
+  combineWindowAnswersPrompt,
+  formatWindowAnswers,
+  questionText,
+  windowAnswerPrompt,
+  type ChatRequest,
+  type ChatSource,
+  type SchemaChatCall,
+  type SchemaChatQuestion,
+} from './_schema_chat_core.js'
 
 /**
  * The routes of a schema chat: the Schema Suggestion Route, and the general route that answers questions — the same
@@ -83,9 +91,7 @@ export async function readChatMessage(
   if (intent === 'none') return { action: 'none' }
   if (intent !== 'question') return { action: intent, focus }
   const text = source ? schemaSourceExcerpts(source.markdown, source.pageSpans).text : NO_SOURCE
-  const response = await ask(target, `${questionText(question)}
-
-Answer that message from the source document and return only {"answer":"<your answer>"}. Answer in the language of the message, concisely, and say so when the document does not contain the answer.`, text, call)
+  const response = await ask(target, answerPrompt(question), text, call)
   // A question with no answer is read as it was before it was classified: a change, or an instruction.
   return answerOf(response)
 }
@@ -98,9 +104,7 @@ export async function answerFromWindow(
   call: SchemaChatCall = {},
   dependencies: ModelDependencies = {},
 ): Promise<string> {
-  const response = await ask(await answerRoute(caller, call, dependencies), `${questionText(question)}
-
-The supplied text is part ${window.index} of ${window.count} of the source document. Answer the message from this part only: give every fact, item or count in it that the answer needs, so the answers of all parts can be combined into one. Answer in the language of the question and return only {"answer":"<your answer>"}; return {"answer":""} when this part has nothing relevant.`, window.text, call)
+  const response = await ask(await answerRoute(caller, call, dependencies), windowAnswerPrompt(question, window), window.text, call)
   return (await answerOf(response)) ?? ''
 }
 
@@ -112,10 +116,8 @@ export async function combineWindowAnswers(
   call: SchemaChatCall = {},
   dependencies: ModelDependencies = {},
 ): Promise<string> {
-  const text = answers.map((answer, index) => `PART ${index + 1}:\n${answer || '(nothing relevant)'}`).join('\n\n')
-  const response = await ask(await answerRoute(caller, call, dependencies), `${questionText(question)}
-
-The supplied text holds the answers to that message from each consecutive part of one source document, in order. Combine them into one answer for the whole document: add up counts, keep every item once, and say so when no part answers it. Answer in the language of the question, concisely, and return only {"answer":"<your answer>"}.`, text, call)
+  const text = formatWindowAnswers(answers)
+  const response = await ask(await answerRoute(caller, call, dependencies), combineWindowAnswersPrompt(question), text, call)
   const answer = await answerOf(response)
   if (answer === null) throw new ApiError(502, 'invalid_model_output', 'The model returned no answer.')
   return answer

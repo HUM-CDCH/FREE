@@ -2,7 +2,7 @@ import RecordScopeSelect from './RecordScopeSelect'
 import { useSchemaFields } from './useSchemaFields'
 import { withEditedDescription } from './schemaEditorTree'
 import { SchemaDefinitionBody } from './SchemaView'
-import { SchemaImport } from './SchemaImport'
+import { SchemaImport, type PreviewWorkbook } from './SchemaImport'
 import {
   useCallback,
   useEffect,
@@ -60,6 +60,7 @@ export type SchemaPanelProps = {
   revealed: { seq: number; ids: Iterable<string> }
   onRegenerate?: () => void
   onCompareRevisions?: (fromRevisionId: string, toRevisionId: string) => void
+  previewWorkbook?: PreviewWorkbook
 }
 
 function WorkingIndicator({ onStop }: { onStop: () => void }) {
@@ -105,6 +106,7 @@ function SchemaPanel({
   revealed,
   onRegenerate,
   onCompareRevisions,
+  previewWorkbook,
 }: SchemaPanelProps) {
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const inputHandle = schema.inputHandle()
@@ -543,6 +545,7 @@ function SchemaPanel({
         disabled={importDisabled}
         open={importOpen}
         onClose={() => setImportOpen(false)}
+        previewWorkbook={previewWorkbook}
         onImported={() => {
           if (!schemaName) void renameNewSchema(defaultSchemaName(sourceDocumentName))
         }}
@@ -620,6 +623,7 @@ function SchemaPanel({
               : null
           }
           layout="wide"
+          loadRevision={schema.readRevision}
           onClose={() => setComparingRevisions(null)}
         />
       )}

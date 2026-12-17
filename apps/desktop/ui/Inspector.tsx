@@ -1,53 +1,1043 @@
-import type { ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react'
 import type { SavedSchemaDefinition } from 'extraction/schema'
-import { RailLayout, RailPanel, WorkflowCard } from '../../studio/src/RailLayout'
-import { jobStatus } from './session.ts'
-import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
+import type { BatchExtraction, BatchExtractionMember, LatestExtraction } from '../../studio/shared/batchExtraction.contract'
+import type { ExtractionExecutionStatus } from '../../studio/shared/extraction.contract'
+import type { ChatHistory } from '../../studio/shared/schemaChat.contract'
+import { RailLayout, RailPanel, WorkflowCard, type RailView } from '../../studio/src/RailLayout'
+import RailChat, { type RailChatProps } from '../../studio/src/RailChat'
+import RegenerateDialog from '../../studio/src/RegenerateDialog'
+import SchemaPanel from '../../studio/src/SchemaPanel'
+import { templateRunBlocker, type SchemaEditorSnapshot } from '../../studio/src/currentSchemaRevision'
+import ApproveSchemaDialog from '../../studio/src/projectContexts/ApproveSchemaDialog'
+import { defaultSchemaName } from '../../studio/src/schemaNames'
+import type { SelectionChannel } from '../../studio/src/selectionChannel'
+import { Button } from '../../studio/src/ui'
+import { PlayGlyph, RegenerateTemplateGlyph, RerunExtractionGlyph, StopGlyph } from '../../studio/src/ui/icons'
+import { useResultCorrections } from '../../studio/src/useResultCorrections'
+import { useSchemaChat } from '../../studio/src/useSchemaChat'
+import type { Page } from '../src/reviews.ts'
+import type { JobSummary } from '../src/workspace.ts'
+import {
+  desktopGenerateSchema,
+  desktopPreviewWorkbook,
+  desktopResultCorrectionsTransport,
+  desktopSchemaChatTransport,
+} from './desktopChat.ts'
+import {
+  renameDesktopExtractionSchema,
+  stabiliseDesktopSchemaRevision,
+  useDesktopSchemaRevision,
+} from './desktopSchema.ts'
+import { call } from './native.ts'
+import Review, { type Mark } from './Review.tsx'
+import {
+  destination,
+  explainDesktopError,
+  hasOpenJob,
+  isCodexTargetUnavailable,
+  jobControls,
+  jobStatus,
+  useSession,
+  type DesktopExtractionSchemaSummary,
+  type DesktopJobSummary,
+  type DesktopSchemaRecord,
+  type DesktopWorkspaceState,
+} from './session.ts'
 
-type View = 'chat' | 'schema' | 'results' | 'history'
+export type InspectorView = 'chat' | 'schema' | 'results' | 'history'
 
-export default function Inspector({
-  open, onToggle, projectName, view, onView, schema, job, chat, template, results, history, actions, repeat,
-}: {
+type WorkflowAction = {
+  label: string
+  icon?: ReactNode
+  again?: boolean
+  name: string
+  tone: 'positive' | 'secondary' | 'danger'
+  disabled: boolean
+  reason: string | null
+  run: () => void
+}
+
+const actionVariant = { positive: 'positive', secondary: 'secondary', danger: 'outline-danger' } as const
+const ACTIVE_STATUSES: ReadonlySet<string> = new Set(['QUEUED', 'RUNNING', 'PAUSING', 'STOPPING'])
+
+function toExecutionStatus(job: JobSummary): ExtractionExecutionStatus {
+  const status = jobStatus(job)
+  return status === 'INTERRUPTED' ? 'PAUSED' : status
+}
+
+/**
+ * Computes extraction run availability for both WorkflowCard and RailChat.
+ * While a chat edit proposal is pending, RailChat's `apply-run` ("Apply and extract again")
+ * must stay enabled because `RailChat` calls `chat.apply()` synchronously before `run.start()`.
+ */
+export function computeRunAvailability(options: {
+  schemaSnap: SchemaEditorSnapshot
+  hasPendingProposal: boolean
+  hasExtractTarget: boolean
+  codexUnavailable: boolean
+  openSourceJob: boolean
+  savingForRun: boolean
+  readOnly: boolean
+  latestActive: boolean
+}): {
+  extractUnavailableReason: string | null
+  railRunUnavailableReason: string | null
+  canRunFromChat: boolean
+} {
+  const {
+    schemaSnap,
+    hasPendingProposal,
+    hasExtractTarget,
+    codexUnavailable,
+    openSourceJob,
+    savingForRun,
+    readOnly,
+    latestActive,
+  } = options
+  const schemaReady = schemaSnap.view === 'editing'
+  const schemaBlocker = templateRunBlocker(schemaSnap)
+  const proposalOnlyBlocker = hasPendingProposal
+    && schemaBlocker?.kind === 'busy'
+    && schemaSnap.input === null
+    && schemaSnap.historicalPreview === null
+    && schemaSnap.previewingRevisionId === null
+    && !schemaSnap.generating
+    && schemaSnap.creatingFromRevisionId === null
+
+  const baseReason = (blocker: ReturnType<typeof templateRunBlocker>): string | null => !hasExtractTarget
+    ? (codexUnavailable
+      ? 'Install or repair Codex CLI in Configure models.'
+      : 'Configure an extraction model first.')
+    : blocker?.message
+      ?? (openSourceJob ? 'Pause, resume, or stop the open extraction for this document first.' : null)
+      ?? (!schemaReady ? 'Create a template first.' : null)
+      ?? (savingForRun ? 'Saving template…' : null)
+
+  const extractUnavailableReason = baseReason(schemaBlocker)
+  const railRunUnavailableReason = baseReason(proposalOnlyBlocker ? null : schemaBlocker)
+  const canRunFromChat = !readOnly && !latestActive && railRunUnavailableReason === null
+  return { extractUnavailableReason, railRunUnavailableReason, canRunFromChat }
+}
+
+/**
+ * Projects Desktop workspace jobs into Studio's `ProjectGuideInput['latest']` and `batches`,
+ * using persisted `job.reviewed` across all project documents and active page finalization for the open run.
+ */
+export function buildDesktopProjectGuide(options: {
+  projectId: string
+  sources: readonly DesktopWorkspaceState['sources'][number][]
+  jobs: readonly DesktopJobSummary[]
+  schemas: readonly DesktopSchemaRecord[]
+  extractionSchemas?: readonly DesktopExtractionSchemaSummary[]
+  currentDocumentId: string
+  shownJobId?: string
+  activePage?: Pick<Page, 'finalized' | 'revision'>
+}): {
+  latest: { extractions: LatestExtraction[]; reviewed: LatestExtraction[]; newest: string[] }
+  batches: BatchExtraction[]
+} {
+  const {
+    projectId,
+    sources,
+    jobs,
+    schemas,
+    extractionSchemas = [],
+    currentDocumentId,
+    shownJobId,
+    activePage,
+  } = options
+
+  const isJobFinalized = (job: DesktopJobSummary): boolean =>
+    Boolean(job.reviewed)
+    || (job.documentId === currentDocumentId && shownJobId === job.id && Boolean(activePage?.finalized))
+
+  const feedbackVersionFor = (job: DesktopJobSummary): number =>
+    job.documentId === currentDocumentId && shownJobId === job.id ? (activePage?.revision ?? 0) : 0
+
+  const newestIds: string[] = []
+  const extractions: LatestExtraction[] = []
+  const reviewed: LatestExtraction[] = []
+
+  for (const doc of sources) {
+    const newest = jobs.find(j => j.documentId === doc.documentId)
+    if (newest) newestIds.push(newest.id)
+    const completed = jobs.find(j => j.documentId === doc.documentId && j.state === 'complete' && j.version > 0)
+    if (!completed) continue
+    const finalized = isJobFinalized(completed)
+    const entry: LatestExtraction = {
+      sourceDocumentId: doc.documentId,
+      extractionId: completed.id,
+      schemaRevisionId: completed.inputs.schemaRevisionId,
+      sourceRepresentationRevisionId: completed.inputs.sourceRevisionId,
+      batchExtractionId: null,
+      createdAt: '1970-01-01T00:00:00.000Z',
+      completed: true,
+      review: finalized ? { snapshotVersion: completed.version, feedbackVersion: feedbackVersionFor(completed) } : null,
+    }
+    extractions.push(entry)
+    if (entry.review) reviewed.push(entry)
+  }
+
+  // Group pilot (`sample`) and `batch` jobs into synthetic BatchExtraction rounds so RailChat
+  // tracks trial progress and offers Stop batch extraction while a batch or pilot is running.
+  const grouped = new Map<string, Array<DesktopJobSummary & { documentId: string }>>()
+  for (const job of jobs) {
+    if ((job.inputs.mode !== 'sample' && job.inputs.mode !== 'batch') || !job.documentId) continue
+    const key = `${job.inputs.mode}:${job.inputs.schemaRevisionId}`
+    let bucket = grouped.get(key)
+    if (!bucket) {
+      bucket = []
+      grouped.set(key, bucket)
+    }
+    if (!bucket.some(existing => existing.documentId === job.documentId)) {
+      bucket.push(job as DesktopJobSummary & { documentId: string })
+    }
+  }
+
+  const batches: BatchExtraction[] = []
+  for (const group of grouped.values()) {
+    const head = group[0]!
+    const revRow = schemas.find(s => s.id === head.inputs.schemaRevisionId)
+    const extractionSchemaId = revRow?.extractionSchemaId ?? head.inputs.schemaRevisionId
+    const summary = extractionSchemas.find(s => s.id === extractionSchemaId)
+    const members: BatchExtractionMember[] = group.map(job => {
+      const finalized = job.version > 0 && isJobFinalized(job)
+      return {
+        extractionId: job.id,
+        sourceDocumentId: job.documentId,
+        sourceRepresentationRevisionId: job.inputs.sourceRevisionId,
+        executionStatus: toExecutionStatus(job),
+        completed: job.state === 'complete',
+        reviewable: job.version > 0,
+        missingCount: 0,
+        currentReview: finalized
+          ? {
+              snapshotVersion: job.version,
+              feedbackVersion: feedbackVersionFor(job),
+              createdAt: '1970-01-01T00:00:00.000Z',
+              schemaRevisionId: job.inputs.schemaRevisionId,
+            }
+          : null,
+      }
+    })
+    const hasRunning = members.some(m =>
+      m.executionStatus === 'RUNNING' || m.executionStatus === 'PAUSING' || m.executionStatus === 'STOPPING',
+    )
+    const hasQueued = members.some(m => m.executionStatus === 'QUEUED')
+    batches.push({
+      batchExtractionId: head.id,
+      projectContextId: projectId,
+      schemaRevisionId: head.inputs.schemaRevisionId,
+      extractionSchemaId,
+      extractionSchemaName: summary?.name ?? 'Extraction Template',
+      schemaRevisionNumber: revRow?.revisionNumber ?? 1,
+      strategy: head.inputs.strategy,
+      executionStatus: hasRunning ? 'RUNNING' : hasQueued ? 'QUEUED' : 'COMPLETED',
+      createdAt: revRow?.createdAt ?? '1970-01-01T00:00:00.000Z',
+      trial: head.inputs.mode === 'sample',
+      members,
+    })
+  }
+
+  return { latest: { extractions, reviewed, newest: newestIds }, batches }
+}
+
+export function resolveOpenRevision(
+  data: DesktopWorkspaceState,
+  selectedExtractionSchemaId: string | null,
+): {
+  summary: DesktopExtractionSchemaSummary | null
+  row: DesktopSchemaRecord | null
+  initialRevision: Parameters<typeof useDesktopSchemaRevision>[0]['initialRevision']
+} {
+  const summaries = data.extractionSchemas ?? []
+  const summary = (selectedExtractionSchemaId
+    ? summaries.find(item => item.id === selectedExtractionSchemaId)
+    : summaries[0]) ?? null
+
+  let row: DesktopSchemaRecord | null = null
+  if (summary?.latestRevisionId) {
+    row = data.schemas.find(s => s.id === summary.latestRevisionId) ?? null
+  }
+  if (!row && selectedExtractionSchemaId) {
+    const matching = data.schemas.filter(s => (s.extractionSchemaId ?? s.id) === selectedExtractionSchemaId)
+    row = matching.at(-1) ?? null
+  }
+  if (!row) {
+    row = data.schemas.at(-1) ?? null
+  }
+  if (!row) return { summary, row: null, initialRevision: null }
+
+  const def = row.definition as Partial<SavedSchemaDefinition> | undefined
+  const extractionSchemaId = summary?.id ?? row.extractionSchemaId ?? row.id
+  const revisionNumber = row.revisionNumber ?? summary?.latestRevisionNumber ?? (data.schemas.indexOf(row) + 1)
+  const stabilisedAt = row.stabilisedAt
+    ?? (row.approved ? (row.createdAt ?? '1970-01-01T00:00:00.000Z') : null)
+    ?? summary?.latestStabilisedAt
+    ?? null
+
+  return {
+    summary,
+    row,
+    initialRevision: {
+      schemaRevisionId: row.id,
+      extractionSchemaId,
+      revisionNumber,
+      recordDescription: typeof def?.recordDescription === 'string' ? def.recordDescription : '',
+      recordScope: def?.recordScope === 'document' || def?.recordScope === 'records' ? def.recordScope : null,
+      schemaNodes: Array.isArray(def?.schemaNodes) ? def.schemaNodes : [],
+      stabilisedAt,
+      sourceCoverage: row.sourceCoverage ?? null,
+      name: summary?.name ?? null,
+    },
+  }
+}
+
+export type InspectorProps = {
   open: boolean
   onToggle: () => void
+  projectId: string
   projectName: string
-  view: View
-  onView: (view: View) => void
-  schema?: WorkspaceState['schemas'][number]
-  job?: JobSummary
-  chat: ReactNode
-  template: ReactNode
-  results: ReactNode
+  source: DesktopWorkspaceState['sources'][number]
+  view: InspectorView
+  onView: (view: InspectorView) => void
+  selectedSchemaId: string | null
+  onSelectSchema: (extractionSchemaId: string | null) => void
+  job?: DesktopJobSummary
+  latestJob?: DesktopJobSummary
+  selection: SelectionChannel
+  mark: (m?: Mark) => void
+  onAdmit: (mode: 'single' | 'sample' | 'batch', schemaRevisionId: string, sourceIds: readonly string[]) => Promise<void>
+  onControl: (job: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop') => Promise<void>
+  onOpenDocument: (documentId: string, jobId?: string) => void
+  onOpenProject: () => void
   history: ReactNode
-  actions: ReactNode
-  repeat?: ReactNode
-}) {
-  const definition = schema?.definition as SavedSchemaDefinition | undefined
+}
+
+export default function Inspector({
+  open,
+  onToggle,
+  projectId,
+  projectName,
+  source,
+  view,
+  onView,
+  selectedSchemaId,
+  onSelectSchema,
+  job,
+  latestJob,
+  selection,
+  mark,
+  onAdmit,
+  onControl,
+  onOpenDocument,
+  onOpenProject,
+  history,
+}: InspectorProps) {
+  const { data, connect, refresh } = useSession()
+  const { summary: schemaSummary, row: schemaRow, initialRevision } = useMemo(
+    () => resolveOpenRevision(data, selectedSchemaId),
+    [data, selectedSchemaId],
+  )
+  const activeExtractionSchemaId = initialRevision?.extractionSchemaId ?? selectedSchemaId
+
+  const schema = useDesktopSchemaRevision({
+    projectId,
+    extractionSchemaId: activeExtractionSchemaId,
+    initialRevision,
+    sourceRepresentationId: source.id,
+    onMutated: () => refresh?.(),
+  })
+  const schemaSnap = useSyncExternalStore(schema.subscribe, schema.snapshot, schema.snapshot)
+  const schemaReady = schemaSnap.view === 'editing'
+
+  const shown = job ?? latestJob
+  const readOnly = Boolean(shown && latestJob && shown.id !== latestJob.id)
+
+  const latestJobRef = useRef(latestJob)
+  useEffect(() => { latestJobRef.current = latestJob })
+
+  const chatScope = useMemo(
+    () => ({ projectContextId: projectId, sourceDocumentId: source.documentId, name: source.name }),
+    [projectId, source.documentId, source.name],
+  )
+
+  const chatTransport = useMemo(
+    () => desktopSchemaChatTransport({
+      projectId,
+      getCurrentSchema: () => {
+        const snap = schema.snapshot()
+        if (!snap.draft) return null
+        return {
+          recordDescription: snap.draft.recordDescription,
+          schemaNodes: snap.draft.schemaNodes,
+          recordScope: snap.recordScope,
+        }
+      },
+      hasExtraction: () => !!latestJobRef.current,
+    }),
+    [projectId, schema],
+  )
+
+  const chat = useSchemaChat({
+    schema,
+    sourceRepresentationId: source.id,
+    scope: chatScope,
+    transport: chatTransport,
+  })
+
+  const [reviewRefreshKey, setReviewRefreshKey] = useState(0)
+  const [activePage, setActivePage] = useState<Page | undefined>()
+  const correctionTarget = useMemo(
+    () => (shown && shown.version > 0 && !readOnly
+      ? { extractionId: shown.id, snapshotVersion: shown.version }
+      : null),
+    [shown, readOnly],
+  )
+  const correctionsTransport = useMemo(() => desktopResultCorrectionsTransport({ projectId }), [projectId])
+  const proposeTemplateChangeRef = useRef(chat.proposeTemplateChange)
+  useEffect(() => { proposeTemplateChangeRef.current = chat.proposeTemplateChange })
+  const onCorrectionsSaved = useCallback(() => {
+    setReviewRefreshKey(k => k + 1)
+    refresh?.()
+  }, [refresh])
+  const onCorrectionTemplateChange = useCallback((instruction: string, historyLog: ChatHistory) => {
+    void proposeTemplateChangeRef.current(instruction, historyLog)
+  }, [])
+  const corrections = useResultCorrections({
+    target: correctionTarget,
+    say: chat.appendMessage,
+    onSaved: onCorrectionsSaved,
+    onTemplateChange: onCorrectionTemplateChange,
+    transport: correctionsTransport,
+  })
+
+  const pendingCorrections = corrections.pending
+  const proposed = useMemo(
+    () => pendingCorrections && {
+      key: pendingCorrections.request,
+      extractionId: pendingCorrections.proposal.extractionId,
+      changes: new Map(pendingCorrections.proposal.corrections.map(c => [c.valueId, c] as const)),
+    },
+    [pendingCorrections],
+  )
+
+  const handleViewChange = useCallback((nextView: RailView) => {
+    if (nextView !== 'schema') {
+      const current = schema.snapshot()
+      if (current.historicalPreview !== null || current.previewingRevisionId !== null) {
+        schema.closeHistoricalPreview()
+      }
+    }
+    if (nextView === 'chat' || nextView === 'schema' || nextView === 'results' || nextView === 'history') {
+      onView(nextView)
+    }
+  }, [onView, schema])
+
+  const handleToggle = useCallback(() => {
+    if (open) {
+      const current = schema.snapshot()
+      if (current.historicalPreview !== null || current.previewingRevisionId !== null) {
+        schema.closeHistoricalPreview()
+      }
+    }
+    onToggle()
+  }, [open, onToggle, schema])
+
+  useEffect(() => {
+    if (
+      (!open || view !== 'schema') &&
+      (schemaSnap.historicalPreview !== null || schemaSnap.previewingRevisionId !== null)
+    ) {
+      schema.closeHistoricalPreview()
+    }
+  }, [open, view, schemaSnap.historicalPreview, schemaSnap.previewingRevisionId, schema])
+
+  const proposalRequest = pendingCorrections?.request ?? null
+  const showProposal = useEffectEvent(() => {
+    if (view !== 'results') handleViewChange('results')
+  })
+  useEffect(() => {
+    if (proposalRequest !== null) showProposal()
+  }, [proposalRequest])
+
+  const [chatActionsSlot, setChatActionsSlot] = useState<HTMLDivElement | null>(null)
+  const [headerSlot, setHeaderSlot] = useState<HTMLDivElement | null>(null)
+  const [regenerating, setRegenerating] = useState<number | null>(null)
+  const [approvingSchema, setApprovingSchema] = useState(false)
+  const [savingForRun, setSavingForRun] = useState(false)
+  const savingForRunRef = useRef(false)
+  const [controlling, setControlling] = useState(false)
+  const [projectBusy, setProjectBusy] = useState(false)
+  const [projectError, setProjectError] = useState<string | null>(null)
+  const [reloadingConflict, setReloadingConflict] = useState(false)
+  const [conflictReloadError, setConflictReloadError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+
+  const previewWorkbook = useMemo(() => desktopPreviewWorkbook(), [])
+  const schemaTarget = destination(data, 'schema')
+  const extractTarget = destination(data, 'extract')
+  const latestControls = latestJob ? jobControls(latestJob) : null
+  const latestActive = latestControls ? ACTIVE_STATUSES.has(latestControls.status) : false
+
+  const openSourceJob = hasOpenJob(data.jobs, source.id)
+  const { extractUnavailableReason, railRunUnavailableReason, canRunFromChat } = computeRunAvailability({
+    schemaSnap,
+    hasPendingProposal: chat.proposalReview.pending !== null,
+    hasExtractTarget: Boolean(extractTarget),
+    codexUnavailable: isCodexTargetUnavailable(data, data.roles.extract),
+    openSourceJob,
+    savingForRun,
+    readOnly,
+    latestActive,
+  })
+
+  async function handleGenerate(instruction: string) {
+    if (!schemaTarget) {
+      chat.appendMessage('Configure a model connection first to generate a template.')
+      return
+    }
+    setActionError(null)
+    const snap = schema.snapshot()
+    const hadSchema = snap.extractionSchemaId !== null
+    const acknowledged = snap.save?.acknowledged ?? null
+    const operationId = crypto.randomUUID()
+    await schema.generate(
+      async (signal, declareSourceCoverage, declareFieldDescriptions) => {
+        const generated = await desktopGenerateSchema({
+          projectId,
+          sourceRevisionIds: [source.id],
+          instructions: instruction,
+          extractionSchemaId: acknowledged?.extractionSchemaId,
+          baseRevisionId: acknowledged?.schemaRevisionId,
+          recordScope: schema.snapshot().recordScope,
+          operationId,
+          signal,
+        })
+        declareSourceCoverage(generated.sourceCoverage)
+        declareFieldDescriptions(generated.fieldDescriptions)
+        return generated.template
+      },
+      { cancel: () => call<void>('cancelOperation', { operationId }).catch(() => {}) },
+    )
+    if (!hadSchema) {
+      const createdId = schema.snapshot().extractionSchemaId
+      if (createdId) {
+        onSelectSchema(createdId)
+        await renameDesktopExtractionSchema(createdId, defaultSchemaName(source.name)).catch(() => {})
+      }
+    }
+    refresh?.()
+  }
+
+  async function runSingleExtraction() {
+    if (readOnly || latestActive || savingForRunRef.current) return
+    if (!extractTarget) {
+      setActionError(
+        isCodexTargetUnavailable(data, data.roles.extract)
+          ? 'Install or repair Codex CLI in Configure models.'
+          : 'Configure an extraction model first.',
+      )
+      return
+    }
+    if (hasOpenJob(data.jobs, source.id)) {
+      setActionError('Pause, resume, or stop the open extraction for this document first.')
+      return
+    }
+    savingForRunRef.current = true
+    setSavingForRun(true)
+    setActionError(null)
+    try {
+      const prepared = await schema.prepareUse()
+      if (prepared.recordScope === null) {
+        throw new Error('Choose one record or many in the template header before running.')
+      }
+      await onAdmit('single', prepared.schemaRevisionId, [source.id])
+      handleViewChange('results')
+    } catch (reason) {
+      setActionError(explainDesktopError(reason))
+    } finally {
+      savingForRunRef.current = false
+      setSavingForRun(false)
+    }
+  }
+
+  async function startProjectExtractions(kind: 'pilot' | 'batch', documentIds: readonly string[]) {
+    if (projectBusy) return
+    if (!extractTarget) {
+      setProjectError('Configure an extraction model first.')
+      return
+    }
+    setProjectBusy(true)
+    setProjectError(null)
+    try {
+      const prepared = await schema.prepareUse()
+      if (prepared.recordScope === null) {
+        throw new Error('Choose one record or many before starting extraction.')
+      }
+      const sourceRevisionIds = documentIds
+        .map(docId => data.sources.find(s => s.documentId === docId)?.id)
+        .filter((id): id is string => Boolean(id))
+      if (!sourceRevisionIds.length) throw new Error('Select at least one document.')
+      await onAdmit(kind === 'pilot' ? 'sample' : 'batch', prepared.schemaRevisionId, sourceRevisionIds)
+      refresh?.()
+    } catch (reason) {
+      setProjectError(explainDesktopError(reason))
+    } finally {
+      setProjectBusy(false)
+    }
+  }
+
+  async function stopProjectBatch() {
+    if (projectBusy) return
+    setProjectBusy(true)
+    setProjectError(null)
+    try {
+      const runningBatchJobs = data.jobs.filter(
+        j => (j.inputs.mode === 'batch' || j.inputs.mode === 'sample') && !jobControls(j).terminal,
+      )
+      for (const batchJob of runningBatchJobs) {
+        await call('control', { id: batchJob.id, intent: 'STOP' })
+      }
+      refresh?.()
+    } catch (reason) {
+      setProjectError(explainDesktopError(reason))
+    } finally {
+      setProjectBusy(false)
+    }
+  }
+
+  async function handleControl(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop') {
+    if (controlling) return
+    setControlling(true)
+    setActionError(null)
+    try {
+      await onControl(targetJob, action)
+    } catch (reason) {
+      setActionError(explainDesktopError(reason))
+    } finally {
+      setControlling(false)
+    }
+  }
+
+  async function handleClearDraft() {
+    await schema.reset()
+  }
+
+  async function handleRenameSchema(name: string): Promise<string | null> {
+    const id = schema.snapshot().extractionSchemaId
+    if (!id) return 'No durable template is open.'
+    try {
+      await renameDesktopExtractionSchema(id, name)
+      refresh?.()
+      return null
+    } catch (reason) {
+      return explainDesktopError(reason)
+    }
+  }
+
+  async function reloadConflict() {
+    if (reloadingConflict) return
+    setReloadingConflict(true)
+    setConflictReloadError(null)
+    try {
+      await schema.reloadFromServer()
+      refresh?.()
+    } catch (reason) {
+      setConflictReloadError(explainDesktopError(reason))
+    } finally {
+      setReloadingConflict(false)
+    }
+  }
+
+  const generateAction: WorkflowAction | null = readOnly ? null
+    : schemaSnap.generating
+      ? {
+          label: 'Stop generating',
+          icon: <StopGlyph />,
+          name: 'Stop the template generation',
+          tone: 'danger',
+          disabled: false,
+          reason: null,
+          run: () => schema.cancelGeneration(),
+        }
+      : (() => {
+          const reason = !schemaTarget
+            ? 'configure a model first'
+            : schemaSnap.useBlockedReason ?? (chat.asking !== null || chat.loading ? 'wait for the reply' : null)
+          return schemaReady
+            ? {
+                label: 'Regenerate template',
+                icon: <RegenerateTemplateGlyph />,
+                again: true,
+                name: 'Generate the template again from the document',
+                tone: 'secondary',
+                disabled: reason !== null,
+                reason,
+                run: () => setRegenerating(schemaSnap.replacementVersion),
+              }
+            : {
+                label: 'Generate template',
+                name: 'Generate the template from the document',
+                tone: 'positive',
+                disabled: reason !== null,
+                reason,
+                run: () => void handleGenerate(chat.instructions.text),
+              }
+        })()
+
+  const runAction: WorkflowAction | null = readOnly || latestActive ? null : (() => {
+    const reason = !schemaReady ? 'create the template first' : extractUnavailableReason
+    return latestJob
+      ? {
+          label: 'Re-run extraction',
+          icon: <RerunExtractionGlyph />,
+          again: true,
+          name: 'Extract this document again',
+          tone: 'secondary',
+          disabled: reason !== null,
+          reason,
+          run: () => void runSingleExtraction(),
+        }
+      : {
+          label: 'Run extraction',
+          icon: <PlayGlyph />,
+          name: 'Extract this document',
+          tone: schemaReady ? 'positive' : 'secondary',
+          disabled: reason !== null,
+          reason,
+          run: () => void runSingleExtraction(),
+        }
+  })()
+
+  const actions = [generateAction, runAction].filter((a): a is WorkflowAction => a !== null)
+
+  const projectRecord = data.projects.find(p => p.id === projectId)
+  const isApproved = Boolean(schemaSnap.save?.acknowledged.stabilisedAt ?? schemaRow?.approved ?? schemaSummary?.latestStabilisedAt)
+  const reapproval = Boolean(schemaSummary?.hasStabilisedRevision)
+
+  const projectGuide: RailChatProps['project'] = useMemo(() => {
+    if (!projectRecord) return null
+    const { latest, batches } = buildDesktopProjectGuide({
+      projectId,
+      sources: data.sources,
+      jobs: data.jobs,
+      schemas: data.schemas,
+      extractionSchemas: data.extractionSchemas,
+      currentDocumentId: source.documentId,
+      shownJobId: shown?.id,
+      activePage,
+    })
+    return {
+      guide: {
+        summary: { ...projectRecord.summary, lastActivityAt: '' },
+        documents: data.sources.map(s => ({ id: s.documentId, name: s.name })),
+        currentDocumentId: source.documentId,
+        batches,
+        latest,
+        roundId: null,
+        busy: projectBusy || approvingSchema,
+        error: projectError,
+      },
+      start: (kind, ids) => void startProjectExtractions(kind, ids),
+      approve: () => setApprovingSchema(true),
+      stopBatch: () => void stopProjectBatch(),
+      open: target => onOpenDocument(target.sourceDocumentId, target.extractionId),
+      openProject: onOpenProject,
+      id: projectId,
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectRecord, data.sources, data.jobs, data.schemas, data.extractionSchemas, source.documentId, shown?.id, activePage?.finalized, activePage?.revision, projectBusy, approvingSchema, projectError, projectId, onOpenDocument, onOpenProject])
+
+  const shownControls = shown ? jobControls(shown) : null
+  const approveRevisionId = schemaSnap.extractableSchemaRevisionId
+    ?? projectRecord?.summary.currentSchemaRevisionId
+    ?? schemaRow?.id
+    ?? null
+  const effectiveSchemaName = schemaSnap.schemaName ?? schemaSummary?.name ?? null
+  const latestProgress = latestJob
+    ? `${latestJob.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} · v${latestJob.version}`
+    : null
+  const canApproveInResults = Boolean(
+    shown
+    && !isApproved
+    && approveRevisionId
+    && (reapproval || (shown.state === 'complete' && (Boolean(shown.reviewed) || Boolean(activePage?.finalized)))),
+  )
+  const resultsControls = shown && shownControls && (
+    shownControls.canPause || shownControls.canResume || shownControls.canStop || canApproveInResults
+  ) ? (
+    <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line bg-surface-muted/50 px-3 py-1.5">
+      {shownControls.canPause && (
+        <Button size="sm" disabled={controlling} onClick={() => void handleControl(shown, 'pause')}>
+          Pause
+        </Button>
+      )}
+      {shownControls.canResume && (
+        <Button size="sm" disabled={controlling} onClick={() => void handleControl(shown, 'resume')}>
+          Resume
+        </Button>
+      )}
+      {shownControls.canStop && (
+        <Button size="sm" variant="outline-danger" disabled={controlling} onClick={() => void handleControl(shown, 'stop')}>
+          Stop
+        </Button>
+      )}
+      {canApproveInResults && (
+        <Button size="sm" variant="positive" onClick={() => setApprovingSchema(true)}>
+          {reapproval ? 'Re-approve template' : 'Approve template'}
+        </Button>
+      )}
+    </div>
+  ) : null
 
   return (
-    <RailLayout
-      open={open}
-      onToggle={onToggle}
-      projectName={projectName}
-      view={view}
-      onBack={() => onView('chat')}
-      onHistory={() => onView('history')}
-    >
-      {view === 'chat' && (
-        <WorkflowCard
-          template={schema && { nodes: definition?.schemaNodes, scope: definition?.recordScope, approved: schema.approved }}
-          shown={job && { executionStatus: jobStatus(job) }}
-          sourceDocumentName={job?.inputs.sourceName}
-          onView={onView}
-          repeat={repeat}
-          actions={actions}
+    <>
+      <RailLayout
+        open={open}
+        onToggle={handleToggle}
+        projectName={projectName}
+        view={view}
+        onBack={() => handleViewChange('chat')}
+        onHistory={() => handleViewChange('history')}
+        headerActions={() => view === 'chat'
+          ? <div ref={setChatActionsSlot} className="flex shrink-0 items-center" />
+          : <div ref={setHeaderSlot} role="group" aria-label="Results status" hidden={view !== 'results'} className="flex min-w-0 flex-1 items-center gap-1" />}
+      >
+        {view === 'chat' && (
+          <WorkflowCard
+            template={schemaReady ? { nodes: schemaSnap.draft!.schemaNodes, scope: schemaSnap.recordScope, approved: isApproved } : undefined}
+            generating={schemaSnap.generating}
+            shown={shown ? { executionStatus: jobStatus(shown), strategy: shown.inputs.strategy } : null}
+            sourceDocumentName={source.name}
+            resultCount={shown && activePage ? activePage.values.length : undefined}
+            onView={handleViewChange}
+            repeat={actions.some(a => a.again) && (
+              <div role="group" aria-label="Do again" className="flex shrink-0 gap-1.5">
+                {actions.filter(a => a.again).map(action => (
+                  <span key={action.name} className="group relative">
+                    <button
+                      type="button"
+                      aria-label={action.name}
+                      aria-description={action.reason ?? undefined}
+                      disabled={action.disabled}
+                      onClick={action.run}
+                      className="grid size-9 cursor-pointer place-items-center rounded-control border border-line-strong bg-surface text-ink shadow-control outline-none transition-colors hover:bg-surface-muted focus-visible:border-accent disabled:cursor-default disabled:opacity-60 [&>svg]:size-5"
+                    >
+                      {action.icon}
+                    </button>
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute top-full right-0 z-20 mt-1.5 hidden w-max max-w-56 rounded-control bg-ink px-2 py-1 text-compact font-semibold text-white shadow-control group-hover:block group-has-focus-visible:block"
+                    >
+                      {action.label}
+                      {action.reason && <span className="block font-normal opacity-80">Not now: {action.reason}</span>}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            )}
+            actions={actions.filter(a => !a.again).map(action => (
+              <Button
+                key={action.name}
+                variant={actionVariant[action.tone]}
+                aria-label={action.name}
+                title={action.reason ? `${action.name}: ${action.reason}` : action.name}
+                disabled={action.disabled}
+                onClick={action.run}
+              >
+                {action.icon}{action.label}
+              </Button>
+            ))}
+          />
+        )}
+
+        {open && (!schemaTarget || !extractTarget) && (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-accent-ghost px-3 py-2" role="status">
+            <p className="m-0 min-w-0 text-compact text-ink [overflow-wrap:anywhere]">
+              {!extractTarget && !schemaTarget
+                ? 'Configure a model connection to generate templates, chat, and extract.'
+                : !schemaTarget
+                  ? 'Configure a model for chat and template suggestions.'
+                  : 'Configure an extraction model to run extractions.'}
+            </p>
+            <Button size="sm" onClick={connect}>Configure models</Button>
+          </div>
+        )}
+
+        {open && actionError && (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-danger-soft px-3 py-2" role="alert">
+            <p className="m-0 min-w-0 text-compact text-danger [overflow-wrap:anywhere]">{actionError}</p>
+            <Button size="sm" onClick={() => setActionError(null)}>Dismiss</Button>
+          </div>
+        )}
+
+        {open && view !== 'schema' && (
+          schemaSnap.save?.status === 'conflict' ? (
+            <div className="flex shrink-0 flex-col items-start gap-2 border-b border-line bg-danger-soft px-3 py-2.5" role="alert">
+              <p className="m-0 max-w-full text-compact text-danger [overflow-wrap:anywhere]">
+                The template changed elsewhere.
+              </p>
+              {conflictReloadError && (
+                <p className="m-0 max-w-full text-compact text-danger [overflow-wrap:anywhere]">{conflictReloadError}</p>
+              )}
+              <Button variant="outline-danger" disabled={reloadingConflict} onClick={() => void reloadConflict()}>
+                {reloadingConflict ? 'Reloading…' : 'Reload latest template'}
+              </Button>
+            </div>
+          ) : schemaSnap.input !== null ? (
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-accent-ghost px-3 py-2" role="alert">
+              <p className="m-0 min-w-0 text-compact text-ink [overflow-wrap:anywhere]">
+                You have an unfinished template edit.
+              </p>
+              <Button onClick={() => handleViewChange('schema')}>Open edit</Button>
+            </div>
+          ) : (schemaSnap.historicalPreview !== null || schemaSnap.previewingRevisionId !== null) ? (
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-accent-ghost px-3 py-2" role="status">
+              <p className="m-0 min-w-0 text-compact text-ink [overflow-wrap:anywhere]">
+                Viewing an older template revision.
+              </p>
+              <Button onClick={() => schema.closeHistoricalPreview()}>Close preview</Button>
+            </div>
+          ) : null
+        )}
+
+        <RailPanel view="schema" active={view}>
+          <SchemaPanel
+            schema={schema}
+            onGenerateInstructions={schemaTarget ? (instruction => void handleGenerate(instruction)) : undefined}
+            onClearDraft={handleClearDraft}
+            sourceDocumentName={source.name}
+            sourceRepresentationId={source.id}
+            schemaName={effectiveSchemaName}
+            onRenameSchema={handleRenameSchema}
+            recordScope={{
+              value: schemaSnap.recordScope,
+              onChange: scope => schema.setRecordScope(scope),
+              disabled: latestActive || savingForRun || schemaSnap.editingBlockedReason !== null,
+            }}
+            proposalReview={chat.proposalReview}
+            revealed={chat.revealed}
+            onRegenerate={schemaTarget ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
+            previewWorkbook={previewWorkbook}
+          />
+        </RailPanel>
+
+        <RailPanel view="results" active={view}>
+          {shown ? (
+            <Review
+              key={shown.id}
+              job={shown}
+              mark={mark}
+              selection={selection}
+              headerSlot={headerSlot}
+              controls={resultsControls}
+              proposed={proposed}
+              refreshKey={reviewRefreshKey}
+              onPageChange={setActivePage}
+              onFinalize={() => refresh?.()}
+            />
+          ) : (
+            <div className="flex h-full min-h-0 flex-col items-center justify-center px-6 text-center">
+              <p className="m-0 text-content font-semibold text-ink">No results yet</p>
+              <p className="mt-1.5 mb-0 max-w-[34ch] text-compact leading-snug text-ink-muted">
+                {schemaReady
+                  ? 'Run extraction to apply the template across the source document.'
+                  : 'Create a template in the chat first, then run extraction.'}
+              </p>
+              {!readOnly && schemaReady && (
+                <p className="mt-1.5 mb-0 max-w-full text-compact font-semibold text-ink [overflow-wrap:anywhere]">
+                  {extractUnavailableReason ?? 'The chat offers Run extraction as its next step.'}
+                </p>
+              )}
+            </div>
+          )}
+        </RailPanel>
+
+        <RailPanel view="history" active={view}>
+          {history}
+        </RailPanel>
+
+        <RailChat
+          actionsSlot={chatActionsSlot}
+          chat={chat}
+          schema={schema}
+          sourceDocumentName={source.name}
+          onGenerate={schemaTarget ? (instruction => void handleGenerate(instruction)) : undefined}
+          onRegenerate={schemaTarget && schemaReady && !readOnly ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
+          recordScope={{
+            value: schemaSnap.recordScope,
+            onChange: scope => schema.setRecordScope(scope),
+            disabled: latestActive || savingForRun || schemaSnap.editingBlockedReason !== null,
+          }}
+          run={readOnly ? null : {
+            start: () => void runSingleExtraction(),
+            available: canRunFromChat,
+            unavailableReason: railRunUnavailableReason,
+          }}
+          corrections={corrections}
+          control={latestJob && !readOnly ? {
+            busy: controlling,
+            continueBlocked: null,
+            continueDescription: 'Continue this extraction from its last checkpoint.',
+            pauseDescription: 'Pause after the current request finishes.',
+            command: action => void handleControl(latestJob, action),
+          } : null}
+          latest={latestJob ? {
+            extractionId: latestJob.id,
+            schemaRevisionId: latestJob.inputs.schemaRevisionId,
+            status: toExecutionStatus(latestJob),
+            progress: latestProgress,
+            toCheck: activePage && shown?.id === latestJob.id ? activePage.remaining : null,
+          } : null}
+          readOnly={readOnly}
+          project={projectGuide}
+          resultsShown={open && view === 'results'}
+          templateShown={open && view === 'schema'}
+          onShowView={handleViewChange}
+          mode={view === 'chat' ? 'full' : 'step'}
+        />
+
+        {regenerating === schemaSnap.replacementVersion && schemaTarget && schemaReady && (
+          <RegenerateDialog
+            instructions={chat.instructions}
+            nodes={schemaSnap.draft!.schemaNodes}
+            generating={schemaSnap.generating}
+            onCancel={() => setRegenerating(null)}
+            onRegenerate={instruction => void handleGenerate(instruction)}
+          />
+        )}
+      </RailLayout>
+
+      {approvingSchema && projectRecord && approveRevisionId && (
+        <ApproveSchemaDialog
+          projectContextId={projectId}
+          schemaRevisionId={approveRevisionId}
+          reapproval={reapproval}
+          pendingExtractionCount={projectRecord.summary.pendingExtractionSourceDocumentCount}
+          onStabilise={async () => {
+            try {
+              await stabiliseDesktopSchemaRevision(approveRevisionId)
+            } catch (reason) {
+              throw new Error(explainDesktopError(reason))
+            }
+          }}
+          onApproved={() => {
+            setApprovingSchema(false)
+            refresh?.()
+          }}
+          onDismiss={() => setApprovingSchema(false)}
         />
       )}
-      <RailPanel view="chat" active={view} scroll>{chat}</RailPanel>
-      <RailPanel view="schema" active={view} scroll>{template}</RailPanel>
-      <RailPanel view="results" active={view} scroll>{results}</RailPanel>
-      <RailPanel view="history" active={view}>{history}</RailPanel>
-    </RailLayout>
+    </>
   )
 }

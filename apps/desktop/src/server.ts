@@ -235,10 +235,12 @@ const errors = new Set([
   'codex_offer_changed', 'codex_download_failed', 'codex_download_timeout', 'codex_source_rejected',
   'codex_integrity_failed', 'codex_archive_invalid', 'codex_disk_full', 'codex_unsafe_path',
   'codex_platform_blocked', 'codex_remove_failed',
-  'download_busy', 'layout_missing', 'ocr_missing', 'conversion_failed', 'invalid_schema', 'duplicate', 'sample_required', 'schema_unapproved', 'source_missing',
+  'download_busy', 'layout_missing', 'ocr_missing', 'conversion_failed', 'invalid_schema', 'missing_scope', 'duplicate', 'sample_required', 'schema_unapproved', 'source_missing',
+  'schema_not_ready_to_stabilise', 'revision_conflict', 'extraction_schema_has_extractions',
+  'merge_input_too_large', 'model_output_truncated', 'invalid_model_output', 'schema_import_failed', 'unknown_operation',
   'unknown_call', 'request_conflict', 'draining', 'save_failed', 'xlsx_cell_too_long',
   'project_busy', 'unknown_project', 'invalid_pdf', 'invalid_pdf_size', 'unknown_schema', 'invalid_source',
-  'review_changed', 'unknown_extraction', 'unreviewed_values', 'extraction_not_drained', 'terminal_extraction',
+  'review_changed', 'unknown_extraction', 'unreviewed_values', 'extraction_not_drained', 'terminal_extraction', 'invalid_edit',
 ])
 
 async function reply(call: ReturnType<typeof open>, id: number, method: unknown, params: unknown) {

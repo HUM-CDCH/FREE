@@ -1,0 +1,771 @@
+import { z } from 'zod'
+import {
+  duplicateFieldKeys,
+  enumerateFieldPaths,
+  mkId,
+  parseSchemaDefinition,
+  recordScopeSchema,
+  templateToSchemaDefinition,
+  type FieldNote,
+  type RecordScope,
+  type SavedSchemaDefinition,
+  type SchemaDefinition,
+  type SchemaNode,
+} from 'extraction/schema'
+import { ApiError } from '../../studio/api/_http.ts'
+import {
+  EXCERPT_THRESHOLD,
+  schemaPrompt,
+  schemaSourceExcerpts,
+  schemaSourceWindows,
+  type SourcePageSpan,
+} from '../../studio/api/_schema.ts'
+import { reduceSchemas } from '../../studio/api/_schema_reduction.ts'
+import {
+  parseSchemaEditOutput,
+  schemaEditPrompt,
+  suggestedFieldNotes,
+} from '../../studio/api/_schema_edit_output.ts'
+import {
+  CHAT_INTENT_FALLBACK,
+  CHAT_INTENT_INSTRUCTIONS,
+  chatIntentOf,
+  chatIntentPrompt,
+} from '../../studio/api/_chat_intent_core.ts'
+import {
+  buildSchemaEditProposal,
+  NO_EDIT_SOURCE,
+  SCHEMA_EDIT_FAILED,
+  schemaChatContext,
+  schemaRevisionInstruction,
+} from '../../studio/api/_schema_edit_core.ts'
+import {
+  ANSWER_INSTRUCTIONS,
+  NO_SOURCE,
+  answerOf,
+  answerPrompt,
+  combineWindowAnswersPrompt,
+  formatWindowAnswers,
+  windowAnswerPrompt,
+  type SchemaChatQuestion,
+} from '../../studio/api/_schema_chat_core.ts'
+import {
+  RESULT_CORRECTION_INSTRUCTIONS,
+  correctionProposalOf,
+  resultCorrectionPrompt,
+  valueTable,
+  type CorrectableValue,
+} from '../../studio/api/_result_correction_core.ts'
+import {
+  CHAT_OFFER_LIMIT,
+  chatHistorySchema,
+  chatViewSchema,
+  type ChatHistory,
+  type ChatView,
+  type ChatWhere,
+  type SchemaChatReply,
+} from '../../studio/shared/schemaChat.contract.ts'
+import type { SchemaEditResponse } from '../../studio/shared/schemaEdit.contract.ts'
+import type { ResultCorrectionProposal } from '../../studio/shared/resultCorrection.contract.ts'
+import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract.ts'
+import { preserveNodeIdsFromBase, summarizeSchemaRevision } from '../../studio/shared/schemaChanges.ts'
+import type { ModelConfig, Role, Target } from './connections.ts'
+import { complete, type Reply, type Request } from './transport.ts'
+
+export type SchemaSourceCoverage = SourceCoverage
+export type SchemaChatResponse = SchemaChatReply
+export type ResultCorrectionResponse = ResultCorrectionProposal
+export type { SchemaEditResponse, CorrectableValue, SourcePageSpan }
+
+export type DocumentMarkdown = {
+  readonly markdown: string
+  readonly pageSpans?: readonly SourcePageSpan[]
+  readonly pageCount?: number | null
+}
+
+export type LoadedExtraction = {
+  readonly extractionId: string
+  readonly snapshotVersion: number
+  readonly values: readonly CorrectableValue[]
+  readonly markdown: string
+}
+
+export type CompleteFn = (config: ModelConfig, request: Request, signal?: AbortSignal) => Promise<Reply>
+
+export type SchemaAssistantDeps = {
+  documentMarkdown(sourceRevisionId: string): Promise<DocumentMarkdown> | DocumentMarkdown
+  loadExtraction(extractionId: string, snapshotVersion?: number | null): Promise<LoadedExtraction> | LoadedExtraction
+  loadSchemaRevision?: (schemaRevisionId: string) => Promise<SavedSchemaDefinition | SchemaDefinition | null> | SavedSchemaDefinition | SchemaDefinition | null
+  resolveTarget(role: Role): Target | undefined
+  loadConnection(target: Target): Promise<ModelConfig>
+  complete?: CompleteFn
+}
+
+export type GenerateSchemaInput = {
+  projectId: string
+  sourceRevisionIds: readonly string[]
+  instructions?: string | readonly string[] | null
+  extractionSchemaId?: string | null
+  baseRevisionId?: string | null
+  baseDefinition?: SavedSchemaDefinition | SchemaDefinition | null
+  recordScope?: RecordScope | null
+  operationId: string
+}
+
+export type GenerateSchemaResult = {
+  definition: SavedSchemaDefinition
+  summary: string
+  sourceCoverage: SchemaSourceCoverage
+  target: Target
+}
+
+export type SchemaChatInput = {
+  projectId: string
+  message: string
+  history?: ChatHistory
+  activeSourceRevisionId?: string | null
+  currentSchema?: SchemaDefinition | SavedSchemaDefinition | null
+  hasExtraction?: boolean
+  offer?: string | null
+  where?: ChatWhere | null
+  operationId: string
+}
+
+export type EditSchemaInput = {
+  projectId: string
+  instruction: string
+  currentSchema: SchemaDefinition | SavedSchemaDefinition
+  history?: ChatHistory
+  activeSourceRevisionId?: string | null
+  offer?: string | null
+  where?: ChatWhere | null
+  direct?: boolean
+  operationId: string
+}
+
+export type ProposeCorrectionsInput = {
+  projectId: string
+  extractionId: string
+  snapshotVersion?: number | null
+  instruction: string
+  history?: ChatHistory
+  view?: ChatView | null
+  operationId: string
+}
+
+const MAX_SUGGESTION_SOURCES = 5
+const MAX_INSTRUCTION_CHARS = 12_000
+const MAX_CHAT_HISTORY_CHARS = 12_000
+const MAX_CHAT_HISTORY_MESSAGES = 20 // 10 user/assistant turns
+const OMITTED_HISTORY_NOTE: ChatHistory[number] = { role: 'note', text: 'Earlier messages are left out.' }
+
+const uuidSchema = z.uuid()
+const whereSchema = z.strictObject({ view: chatViewSchema, results: z.boolean() })
+
+const SUGGEST_SYSTEM_INSTRUCTIONS =
+  'Propose a compact extraction schema grounded in the supplied source document. ' +
+  'Return only one JSON object containing schema fields and type tokens, with no extracted values, Markdown, or commentary.'
+
+const EDIT_SYSTEM_INSTRUCTIONS =
+  'Revise the researcher\'s extraction schema. Return only one JSON object, with no Markdown or commentary: ' +
+  'the complete compact schema in "template" and field note edits in "fieldDescriptions", with no extracted values.'
+
+const DEFINITIONS_GUIDANCE =
+  ' Give every kept field one definition, taken or combined from the supplied ones, in its group\'s "_description" or in "fieldDescriptions".'
+
+function unionInstruction(recordScope: RecordScope | null | undefined, multiSource: boolean): string {
+  const scopeDesc = recordScope === 'records'
+    ? 'one of the many records the document holds, and how to tell where each begins'
+    : 'a complete root record of the whole document'
+  const origin = multiSource
+    ? 'each suggested from one source document'
+    : 'each suggested from one part of it'
+  return (
+    `Return one compact Extraction Schema from the supplied schemas, ${origin}: keep every field found in any of them, ` +
+    `folding fields that name the same thing into one field of one supported shape, and write one _description that defines ${scopeDesc}. ` +
+    'Do not include extracted values, alternatives or merge notes; FREE records Evidence and its locations itself, so keep only fields that describe the content of the researcher\'s records.' +
+    DEFINITIONS_GUIDANCE
+  )
+}
+
+type SuggestedSchema = {
+  readonly template: Record<string, unknown>
+  readonly fieldDescriptions: readonly FieldNote[]
+}
+
+const KNOWN_ERROR_CODES = new Set([
+  'connection_changed', 'connection_missing', 'credential_missing', 'keyring_unavailable',
+  'credential_rejected', 'model_not_found', 'incompatible_schema', 'provider_unavailable',
+  'invalid_request', 'invalid_source', 'unknown_project', 'cancelled',
+  'codex_not_installed', 'codex_update_required', 'codex_corrupted',
+  'codex_unsupported_target', 'codex_unsafe_path', 'codex_platform_blocked',
+  'merge_input_too_large', 'model_output_truncated', 'invalid_model_output',
+])
+
+function checkAborted(signal?: AbortSignal) {
+  if (signal?.aborted) throw Error('cancelled')
+}
+
+function mapError(error: unknown, signal?: AbortSignal): never {
+  if (signal?.aborted) throw Error('cancelled')
+  if (error instanceof ApiError) {
+    if (KNOWN_ERROR_CODES.has(error.code)) throw Error(error.code)
+    throw Error('invalid_model_output')
+  }
+  if (error instanceof Error && KNOWN_ERROR_CODES.has(error.message)) throw error
+  throw Error('provider_unavailable')
+}
+
+function assertUuid(value: unknown): string {
+  if (typeof value !== 'string' || !uuidSchema.safeParse(value).success) throw Error('invalid_request')
+  return value
+}
+
+function normalizeOptionalInstruction(raw: string | readonly string[] | null | undefined): string {
+  if (raw == null) return ''
+  let text: string
+  if (typeof raw === 'string') {
+    text = raw.trim()
+  } else if (Array.isArray(raw) && raw.every((part) => typeof part === 'string')) {
+    text = raw.map((part) => part.trim()).filter(Boolean).join('\n')
+  } else {
+    throw Error('invalid_request')
+  }
+  if (text.length > MAX_INSTRUCTION_CHARS) throw Error('invalid_request')
+  return text
+}
+
+function normalizeRequiredMessage(raw: unknown): string {
+  if (typeof raw !== 'string') throw Error('invalid_request')
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > MAX_INSTRUCTION_CHARS) throw Error('invalid_request')
+  return trimmed
+}
+
+function normalizeOffer(raw: unknown): string | null {
+  if (raw == null) return null
+  if (typeof raw !== 'string' || raw.length > CHAT_OFFER_LIMIT) throw Error('invalid_request')
+  return raw.trim() || null
+}
+
+function normalizeWhere(raw: unknown): ChatWhere | null {
+  if (raw == null) return null
+  const parsed = whereSchema.safeParse(raw)
+  if (!parsed.success) throw Error('invalid_request')
+  return parsed.data
+}
+
+function normalizeHistory(raw: unknown): ChatHistory {
+  if (raw == null) return []
+  const parsed = chatHistorySchema.safeParse(raw)
+  if (!parsed.success) throw Error('invalid_request')
+  return boundChatHistory(parsed.data)
+}
+
+export function boundChatHistory(
+  history: ChatHistory,
+  maxChars = MAX_CHAT_HISTORY_CHARS,
+  maxMessages = MAX_CHAT_HISTORY_MESSAGES,
+): ChatHistory {
+  let used = 0
+  let start = history.length
+  while (start > 0 && history.length - start < maxMessages) {
+    const size = history[start - 1]!.text.length
+    if (used + size > maxChars) break
+    used += size
+    start -= 1
+  }
+  if (start === 0) return history
+  const kept = history.slice(start)
+  const docNote = kept[0]?.role === 'note'
+    ? undefined
+    : history.slice(0, start).findLast(({ role, text }) => role === 'note' && text !== OMITTED_HISTORY_NOTE.text)
+  return [OMITTED_HISTORY_NOTE, ...(docNote ? [docNote] : []), ...kept]
+}
+
+function withUniqueNodeIds(nodes: readonly SchemaNode[]): SchemaNode[] {
+  const seen = new Set<string>()
+  const visit = (node: SchemaNode): SchemaNode => {
+    const id = seen.has(node.id) ? mkId() : node.id
+    seen.add(id)
+    return node.children === undefined ? { ...node, id } : { ...node, id, children: node.children.map(visit) }
+  }
+  return nodes.map(visit)
+}
+
+function preserveFromBase(generated: SchemaDefinition, base: SchemaDefinition): SchemaDefinition {
+  const withIds = withUniqueNodeIds(preserveNodeIdsFromBase(generated.schemaNodes, base.schemaNodes))
+  const researcherNoteById = new Map<string, string>()
+  const researcherNoteByPath = new Map<string, string>()
+  for (const { id, path, node } of enumerateFieldPaths(base.schemaNodes)) {
+    if (node.description && !node.descriptionSource) {
+      researcherNoteById.set(id, node.description)
+      researcherNoteByPath.set(JSON.stringify(path), node.description)
+    }
+  }
+  const applyNotes = (nodes: readonly SchemaNode[], parentPath: readonly string[]): SchemaNode[] =>
+    nodes.map((node) => {
+      const path = [...parentPath, node.name]
+      const researcherNote = researcherNoteById.get(node.id) ?? researcherNoteByPath.get(JSON.stringify(path))
+      const next: SchemaNode = node.children
+        ? { ...node, children: applyNotes(node.children, path) }
+        : { ...node }
+      if (researcherNote) {
+        next.description = researcherNote
+        delete next.descriptionSource
+      }
+      return next
+    })
+  return {
+    recordDescription: generated.recordDescription,
+    schemaNodes: applyNotes(withIds, []),
+  }
+}
+
+function checkNoKeyLeak(text: string, apiKey?: string) {
+  if (apiKey && text.includes(apiKey)) throw Error('invalid_request')
+}
+
+function checkHistoryNoKeyLeak(history: ChatHistory, apiKey?: string) {
+  if (!apiKey) return
+  for (const entry of history) {
+    if (entry.text.includes(apiKey)) throw Error('invalid_request')
+  }
+}
+
+function maxOutputTokens(config: ModelConfig, cap: number): number {
+  return Math.max(1, Math.min(config.maxTokens, config.contextTokens - 1, cap))
+}
+
+export class SchemaAssistant {
+  private readonly send: CompleteFn
+
+  constructor(private readonly deps: SchemaAssistantDeps) {
+    this.send = deps.complete ?? complete
+  }
+
+  private resolveEffectiveTarget(role: 'schema' | 'chat'): Target {
+    const chain: readonly Role[] = role === 'schema' ? ['schema', 'chat', 'extract'] : ['chat', 'extract']
+    for (const candidate of chain) {
+      const target = this.deps.resolveTarget(candidate)
+      if (target) return target
+    }
+    throw Error('connection_missing')
+  }
+
+  private async callJson(
+    config: ModelConfig,
+    stage: string,
+    system: string,
+    user: string,
+    maxTokensCap: number,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    checkAborted(signal)
+    const reply = await this.send(
+      config,
+      {
+        stage,
+        system,
+        user,
+        responseFormat: 'json_object',
+        max_tokens: maxOutputTokens(config, maxTokensCap),
+      },
+      signal,
+    )
+    checkAborted(signal)
+    return reply.text
+  }
+
+  private async suggestWindow(
+    config: ModelConfig,
+    windowText: string,
+    instruction: string,
+    recordScope: RecordScope | null,
+    signal?: AbortSignal,
+  ): Promise<SuggestedSchema> {
+    const guidance = schemaPrompt(instruction, recordScope)
+    const raw = await this.callJson(
+      config,
+      'schema',
+      SUGGEST_SYSTEM_INSTRUCTIONS,
+      `${guidance}\n\nSource document:\n${windowText}`,
+      4096,
+      signal,
+    )
+    const output = await parseSchemaEditOutput(raw)
+    if (typeof output.template._description !== 'string' || output.template._description.trim().length === 0) {
+      throw Error('invalid_model_output')
+    }
+    return {
+      template: output.template,
+      fieldDescriptions: suggestedFieldNotes(output.fieldDescriptions),
+    }
+  }
+
+  private async classify(
+    config: ModelConfig,
+    question: { message: string; history: ChatHistory; offer?: string | null; where?: ChatWhere | null },
+    signal?: AbortSignal,
+  ) {
+    const raw = await this.callJson(
+      config,
+      'chat',
+      CHAT_INTENT_INSTRUCTIONS,
+      `${chatIntentPrompt(question)}\n\n(Not needed to classify the message.)`,
+      512,
+      signal,
+    )
+    return (await chatIntentOf(raw)) ?? CHAT_INTENT_FALLBACK
+  }
+
+  private async answerQuestion(
+    config: ModelConfig,
+    source: DocumentMarkdown | null,
+    question: SchemaChatQuestion,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    if (!source) {
+      const raw = await this.callJson(
+        config,
+        'chat',
+        ANSWER_INSTRUCTIONS,
+        `${answerPrompt(question)}\n\nSource document:\n${NO_SOURCE}`,
+        4096,
+        signal,
+      )
+      return answerOf(raw)
+    }
+
+    if (source.markdown.length <= EXCERPT_THRESHOLD) {
+      const raw = await this.callJson(
+        config,
+        'chat',
+        ANSWER_INSTRUCTIONS,
+        `${answerPrompt(question)}\n\nSource document:\n${source.markdown}`,
+        4096,
+        signal,
+      )
+      return answerOf(raw)
+    }
+
+    // Long source: answer each consecutive window and combine in order.
+    const windows = schemaSourceWindows(source.markdown)
+    const partials: string[] = []
+    for (let i = 0; i < windows.length; i++) {
+      checkAborted(signal)
+      const prompt = windowAnswerPrompt(question, { index: i + 1, count: windows.length })
+      const raw = await this.callJson(
+        config,
+        'chat',
+        ANSWER_INSTRUCTIONS,
+        `${prompt}\n\nSource document:\n${windows[i]!}`,
+        2048,
+        signal,
+      )
+      partials.push((await answerOf(raw)) ?? '')
+    }
+    checkAborted(signal)
+    const combinedRaw = await this.callJson(
+      config,
+      'chat',
+      ANSWER_INSTRUCTIONS,
+      `${combineWindowAnswersPrompt(question)}\n\nWindow answers:\n${formatWindowAnswers(partials)}`,
+      4096,
+      signal,
+    )
+    const combined = await answerOf(combinedRaw)
+    if (combined === null) throw Error('invalid_model_output')
+    return combined
+  }
+
+  async generateSchema(input: GenerateSchemaInput, signal?: AbortSignal): Promise<GenerateSchemaResult> {
+    try {
+      checkAborted(signal)
+      assertUuid(input.projectId)
+      assertUuid(input.operationId)
+      if (input.extractionSchemaId != null) assertUuid(input.extractionSchemaId)
+      if (input.baseRevisionId != null) assertUuid(input.baseRevisionId)
+
+      if (!Array.isArray(input.sourceRevisionIds) || input.sourceRevisionIds.length === 0) {
+        throw Error('invalid_request')
+      }
+      const uniqueSources = [...new Set(input.sourceRevisionIds.map(assertUuid))]
+      if (uniqueSources.length > MAX_SUGGESTION_SOURCES) throw Error('invalid_request')
+
+      const instruction = normalizeOptionalInstruction(input.instructions)
+      let requestedScope: RecordScope | null | undefined = undefined
+      if (input.recordScope !== undefined) {
+        if (input.recordScope === null) requestedScope = null
+        else {
+          const parsed = recordScopeSchema.safeParse(input.recordScope)
+          if (!parsed.success) throw Error('invalid_request')
+          requestedScope = parsed.data
+        }
+      }
+
+      const target = this.resolveEffectiveTarget('schema')
+      const config = await this.deps.loadConnection(target)
+      checkNoKeyLeak(instruction, config.apiKey)
+
+      let baseRaw: SavedSchemaDefinition | SchemaDefinition | null = input.baseDefinition ?? null
+      if (!baseRaw && input.baseRevisionId && this.deps.loadSchemaRevision) {
+        baseRaw = await this.deps.loadSchemaRevision(input.baseRevisionId)
+      }
+      const baseDefinition = baseRaw
+        ? parseSchemaDefinition({ recordDescription: baseRaw.recordDescription, schemaNodes: baseRaw.schemaNodes })
+        : null
+      const baseRecordScope: RecordScope | null =
+        baseRaw && 'recordScope' in baseRaw ? baseRaw.recordScope : null
+      const effectiveRecordScope: RecordScope | null =
+        requestedScope !== undefined ? requestedScope : baseRecordScope
+
+      const perDocument: SuggestedSchema[] = []
+      for (const sourceId of uniqueSources) {
+        checkAborted(signal)
+        const doc = await this.deps.documentMarkdown(sourceId)
+        if (!doc || typeof doc.markdown !== 'string' || doc.markdown.trim().length === 0) {
+          throw Error('invalid_source')
+        }
+        const windows = schemaSourceWindows(doc.markdown)
+        const windowSuggestions: SuggestedSchema[] = []
+        for (const windowText of windows) {
+          windowSuggestions.push(
+            await this.suggestWindow(config, windowText, instruction, effectiveRecordScope, signal),
+          )
+        }
+        const docSchema = await reduceSchemas(
+          windowSuggestions.map((schema, idx) => ({ label: `WINDOW ${idx + 1}`, schema })),
+          (text) => this.suggestWindow(config, text, unionInstruction(effectiveRecordScope, false), effectiveRecordScope, signal),
+        )
+        perDocument.push(docSchema)
+      }
+
+      const combined = await reduceSchemas(
+        perDocument.map((schema, idx) => ({ label: `DOCUMENT ${idx + 1}`, schema })),
+        (text) => this.suggestWindow(config, text, unionInstruction(effectiveRecordScope, true), effectiveRecordScope, signal),
+      )
+
+      let definition: SchemaDefinition
+      try {
+        definition = templateToSchemaDefinition(combined.template, combined.fieldDescriptions)
+      } catch {
+        throw Error('invalid_model_output')
+      }
+
+      const finalDefinition = baseDefinition
+        ? preserveFromBase(definition, baseDefinition)
+        : { ...definition, schemaNodes: withUniqueNodeIds(definition.schemaNodes) }
+
+      const saved: SavedSchemaDefinition = {
+        ...finalDefinition,
+        recordScope: effectiveRecordScope,
+      }
+      const summary = summarizeSchemaRevision(
+        baseDefinition ? { ...baseDefinition, recordScope: baseRecordScope } : null,
+        saved,
+      )
+      return {
+        definition: saved,
+        summary,
+        sourceCoverage: { complete: true },
+        target,
+      }
+    } catch (error) {
+      mapError(error, signal)
+    }
+  }
+
+  async schemaChat(input: SchemaChatInput, signal?: AbortSignal): Promise<SchemaChatResponse> {
+    try {
+      checkAborted(signal)
+      assertUuid(input.projectId)
+      assertUuid(input.operationId)
+      if (input.activeSourceRevisionId != null) assertUuid(input.activeSourceRevisionId)
+      const message = normalizeRequiredMessage(input.message)
+      const history = normalizeHistory(input.history)
+      const offer = normalizeOffer(input.offer)
+      const where = input.where !== undefined
+        ? normalizeWhere(input.where)
+        : input.hasExtraction !== undefined
+          ? { view: input.hasExtraction ? 'results' as const : (input.currentSchema ? 'template' as const : 'chat' as const), results: Boolean(input.hasExtraction) }
+          : null
+
+      const currentSchema = input.currentSchema
+        ? parseSchemaDefinition({
+            recordDescription: input.currentSchema.recordDescription,
+            schemaNodes: input.currentSchema.schemaNodes,
+          })
+        : null
+
+      const target = this.resolveEffectiveTarget('chat')
+      const config = await this.deps.loadConnection(target)
+      checkNoKeyLeak(message, config.apiKey)
+      checkHistoryNoKeyLeak(history, config.apiKey)
+
+      const { intent, focus } = await this.classify(config, { message, history, offer, where }, signal)
+      if (intent === 'edit' || (intent === 'correct' && !where?.results)) {
+        return { kind: 'instruction' }
+      }
+      if (intent === 'none') {
+        return { kind: 'none' }
+      }
+      if (intent !== 'question') {
+        return { kind: 'requested', action: intent, focus }
+      }
+
+      let source: DocumentMarkdown | null = null
+      if (input.activeSourceRevisionId) {
+        checkAborted(signal)
+        source = await this.deps.documentMarkdown(input.activeSourceRevisionId)
+      }
+      const question: SchemaChatQuestion = {
+        message,
+        context: currentSchema ? schemaChatContext(currentSchema) : null,
+        history,
+        offer,
+        where,
+      }
+      const answer = await this.answerQuestion(config, source, question, signal)
+      return answer === null ? { kind: 'instruction' } : { kind: 'answer', answer }
+    } catch (error) {
+      mapError(error, signal)
+    }
+  }
+
+  async editSchema(input: EditSchemaInput, signal?: AbortSignal): Promise<SchemaEditResponse> {
+    try {
+      checkAborted(signal)
+      assertUuid(input.projectId)
+      assertUuid(input.operationId)
+      if (input.activeSourceRevisionId != null) assertUuid(input.activeSourceRevisionId)
+      const instruction = normalizeRequiredMessage(input.instruction)
+      const history = normalizeHistory(input.history)
+      const offer = normalizeOffer(input.offer)
+      const where = normalizeWhere(input.where)
+
+      let definition: SchemaDefinition
+      try {
+        definition = parseSchemaDefinition({
+          recordDescription: input.currentSchema.recordDescription,
+          schemaNodes: input.currentSchema.schemaNodes,
+        })
+      } catch {
+        throw Error('invalid_request')
+      }
+
+      const duplicates = duplicateFieldKeys(enumerateFieldPaths(definition.schemaNodes))
+      if (duplicates.length) {
+        return { status: 'refused', message: `Duplicate field paths: ${duplicates.join(', ')}` }
+      }
+
+      const target = this.resolveEffectiveTarget('schema')
+      const config = await this.deps.loadConnection(target)
+      checkNoKeyLeak(instruction, config.apiKey)
+      checkHistoryNoKeyLeak(history, config.apiKey)
+
+      let source: DocumentMarkdown | null = null
+      if (input.activeSourceRevisionId) {
+        checkAborted(signal)
+        source = await this.deps.documentMarkdown(input.activeSourceRevisionId)
+      }
+
+      if (!input.direct) {
+        const question: SchemaChatQuestion = {
+          message: instruction,
+          context: schemaChatContext(definition),
+          history,
+          offer,
+          where,
+        }
+        const { intent, focus } = await this.classify(config, question, signal)
+        if (intent === 'none') return { status: 'declined' }
+        if (intent === 'generate' || intent === 'extract' || intent === 'confirm') {
+          return { status: 'requested', action: intent, focus }
+        }
+        if (intent === 'correct' && where?.results) {
+          return { status: 'requested', action: 'correct', focus: null }
+        }
+        if (intent === 'question') {
+          const answer = await this.answerQuestion(config, source, question, signal)
+          if (answer !== null) return { status: 'answered', answer }
+        }
+      }
+
+      const sourceText = source
+        ? schemaSourceExcerpts(source.markdown, source.pageSpans).text
+        : NO_EDIT_SOURCE
+      const guidance = schemaEditPrompt(schemaRevisionInstruction(definition, instruction, history))
+      let raw: string
+      try {
+        raw = await this.callJson(
+          config,
+          'schema-edit',
+          EDIT_SYSTEM_INSTRUCTIONS,
+          `${guidance}\n\nSource document:\n${sourceText}`,
+          4096,
+          signal,
+        )
+      } catch (error) {
+        if (!signal?.aborted && error instanceof Error && error.message === 'incompatible_schema') {
+          return SCHEMA_EDIT_FAILED
+        }
+        throw error
+      }
+
+      let output: { template: Record<string, unknown>; fieldDescriptions?: unknown }
+      try {
+        output = await parseSchemaEditOutput(raw)
+        if (typeof output.template._description !== 'string' || output.template._description.trim().length === 0) {
+          return SCHEMA_EDIT_FAILED
+        }
+      } catch {
+        return SCHEMA_EDIT_FAILED
+      }
+
+      return buildSchemaEditProposal(definition, output.template, output.fieldDescriptions)
+    } catch (error) {
+      mapError(error, signal)
+    }
+  }
+
+  async proposeCorrections(input: ProposeCorrectionsInput, signal?: AbortSignal): Promise<ResultCorrectionResponse> {
+    try {
+      checkAborted(signal)
+      assertUuid(input.projectId)
+      assertUuid(input.operationId)
+      if (typeof input.extractionId !== 'string' || !input.extractionId.trim()) throw Error('invalid_request')
+      const instruction = normalizeRequiredMessage(input.instruction)
+      const history = normalizeHistory(input.history)
+      let view: ChatView | null = null
+      if (input.view != null) {
+        const parsed = chatViewSchema.safeParse(input.view)
+        if (!parsed.success) throw Error('invalid_request')
+        view = parsed.data
+      }
+
+      const target = this.resolveEffectiveTarget('chat')
+      const config = await this.deps.loadConnection(target)
+      checkNoKeyLeak(instruction, config.apiKey)
+      checkHistoryNoKeyLeak(history, config.apiKey)
+
+      checkAborted(signal)
+      const loaded = await this.deps.loadExtraction(input.extractionId, input.snapshotVersion)
+      const table = valueTable(loaded.values)
+      const guidance = resultCorrectionPrompt(table, { message: instruction, history, view })
+      const sourceText = schemaSourceExcerpts(loaded.markdown).text
+
+      const raw = await this.callJson(
+        config,
+        'result-correction',
+        RESULT_CORRECTION_INSTRUCTIONS,
+        `${guidance}\n\nSource document:\n${sourceText}`,
+        4096,
+        signal,
+      )
+      return await correctionProposalOf(raw, loaded, table, instruction)
+    } catch (error) {
+      mapError(error, signal)
+    }
+  }
+}

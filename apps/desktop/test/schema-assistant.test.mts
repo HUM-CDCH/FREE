@@ -1,0 +1,600 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import type { SavedSchemaDefinition, SchemaNode } from 'extraction/schema'
+import { schemaChatReplySchema } from '../../studio/shared/schemaChat.contract.ts'
+import { schemaEditResponseSchema } from '../../studio/shared/schemaEdit.contract.ts'
+import { resultCorrectionProposalSchema } from '../../studio/shared/resultCorrection.contract.ts'
+import { sourceCoverageSchema } from '../../studio/shared/schemaSuggestionSource.contract.ts'
+import { deriveSchemaProposal } from '../../studio/shared/schemaChanges.ts'
+import type { ModelConfig, Role, Target } from '../src/connections.ts'
+import type { Reply, Request } from '../src/transport.ts'
+import {
+  SchemaAssistant,
+  boundChatHistory,
+  type CorrectableValue,
+  type DocumentMarkdown,
+  type LoadedExtraction,
+} from '../src/schema-assistant.ts'
+
+const PROJECT_ID = randomUUID()
+const SOURCE_A = randomUUID()
+const SOURCE_B = randomUUID()
+const SCHEMA_ID = randomUUID()
+const BASE_REV_ID = randomUUID()
+const EXTRACTION_ID = randomUUID()
+
+const makeTarget = (model: string): Target => ({
+  id: randomUUID(),
+  provider: 'openai',
+  model,
+  baseUrl: 'https://api.openai.com/v1',
+  contextTokens: 128_000,
+  maxTokens: 8_192,
+  credential: 'session',
+})
+
+const makeConfig = (target: Target, apiKey = 'sk-test-secret-key'): ModelConfig => ({
+  providerId: target.provider,
+  id: target.model,
+  baseUrl: target.baseUrl,
+  contextTokens: target.contextTokens,
+  maxTokens: target.maxTokens,
+  apiKey,
+})
+
+function harness(options: {
+  roles?: Partial<Record<Role, Target>>
+  docs?: Record<string, DocumentMarkdown>
+  revisions?: Record<string, SavedSchemaDefinition>
+  extractions?: Record<string, LoadedExtraction>
+  replies: (string | ((req: Request, signal?: AbortSignal) => Promise<string> | string))[]
+}) {
+  const extractTarget = makeTarget('extract-model')
+  const roles: Partial<Record<Role, Target>> = options.roles ?? { extract: extractTarget }
+  const seen: { config: ModelConfig; request: Request }[] = []
+  let idx = 0
+  const assistant = new SchemaAssistant({
+    documentMarkdown: (id) => {
+      const doc = options.docs?.[id]
+      if (!doc) throw Error('invalid_source')
+      return doc
+    },
+    loadExtraction: (id) => {
+      const ext = options.extractions?.[id]
+      if (!ext) throw Error('invalid_request')
+      return ext
+    },
+    loadSchemaRevision: (id) => options.revisions?.[id] ?? null,
+    resolveTarget: (role) => roles[role],
+    loadConnection: async (target) => makeConfig(target),
+    complete: async (config, request, signal): Promise<Reply> => {
+      if (signal?.aborted) throw Error('cancelled')
+      seen.push({ config, request })
+      const next = options.replies[idx++]
+      if (next === undefined) throw Error('unexpected_model_call')
+      const text = typeof next === 'function' ? await next(request, signal) : next
+      return { text, inputTokens: 100, outputTokens: 50 }
+    },
+  })
+  return { assistant, seen, roles, extractTarget }
+}
+
+test('generateSchema builds rich PDF-grounded nested schema with 0 instructions and strict sourceCoverage', async () => {
+  const modelReply = JSON.stringify({
+    template: {
+      _description: 'One numbered burial entry in the register.',
+      entry_no: 'integer',
+      status: ['confirmed', 'uncertain'],
+      tags: ['string'],
+      location: {
+        _description: 'Where the grave sits in the churchyard.',
+        section: 'string',
+        plot: 'integer',
+      },
+      mourners: [
+        {
+          _description: 'One person named at the burial.',
+          name: 'verbatim-string',
+        },
+      ],
+    },
+    fieldDescriptions: [
+      { path: ['entry_no'], description: 'Entry number printed at the left margin.' },
+      { path: ['status'], description: 'Whether the record is confirmed or uncertain.' },
+      { path: ['tags'], description: 'Keywords listed for the entry.' },
+      { path: ['location', 'section'], description: 'Churchyard section letter.' },
+      { path: ['mourners', 'name'], description: 'Full name as printed.' },
+    ],
+  })
+
+  const { assistant, seen, extractTarget } = harness({
+    docs: { [SOURCE_A]: { markdown: '# Register\n\n1. Anna Hansen, section B, plot 12.' } },
+    replies: [modelReply],
+  })
+
+  const result = await assistant.generateSchema({
+    projectId: PROJECT_ID,
+    sourceRevisionIds: [SOURCE_A],
+    recordScope: 'records',
+    operationId: randomUUID(),
+  })
+
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0]!.request.responseFormat, 'json_object')
+  assert.equal(seen[0]!.request.schema, undefined)
+  assert.equal(seen[0]!.config.id, extractTarget.model)
+  assert.ok(seen[0]!.request.user.includes('Anna Hansen'))
+  assert.ok(seen[0]!.request.user.includes('MANY records'))
+
+  assert.equal(result.definition.recordScope, 'records')
+  assert.equal(result.definition.recordDescription, 'One numbered burial entry in the register.')
+  assert.deepEqual(sourceCoverageSchema.parse(result.sourceCoverage), { complete: true })
+  assert.equal(result.target.id, extractTarget.id)
+  assert.equal(result.summary, 'Initial schema')
+
+  const nodes = result.definition.schemaNodes
+  assert.deepEqual(nodes.map((n) => [n.name, n.type]), [
+    ['entry_no', 'integer'],
+    ['status', 'string'],
+    ['tags', 'array'],
+    ['location', 'object'],
+    ['mourners', 'array'],
+  ])
+  assert.equal(nodes[0]!.description, 'Entry number printed at the left margin.')
+  assert.equal(nodes[0]!.descriptionSource, 'suggested')
+  assert.deepEqual(nodes[1]!.type === 'string' && nodes[1]!.allowedValues, ['confirmed', 'uncertain'])
+  assert.equal(nodes[2]!.type === 'array' && nodes[2]!.itemType, 'string')
+  assert.equal(nodes[3]!.description, 'Where the grave sits in the churchyard.')
+  assert.equal(nodes[3]!.descriptionSource, 'suggested')
+  assert.equal(nodes[4]!.children?.[0]!.name, 'name')
+  assert.equal(nodes[4]!.children?.[0]!.description, 'Full name as printed.')
+})
+
+test('generateSchema windows >48k documents, merges level-by-level, and guards merge_input_too_large', async () => {
+  const paragraphs = Array.from({ length: 24 }, (_, i) => `Paragraph ${i}: ${'x'.repeat(2500)}`)
+  const longMarkdown = paragraphs.join('\n\n')
+  assert.ok(longMarkdown.length > 48_000)
+
+  const win1 = JSON.stringify({
+    template: { _description: 'One entry.', title: 'string' },
+    fieldDescriptions: [{ path: ['title'], description: 'Entry title.' }],
+  })
+  const win2 = JSON.stringify({
+    template: { _description: 'One entry.', year: 'integer' },
+    fieldDescriptions: [{ path: ['year'], description: 'Entry year.' }],
+  })
+  const merged = JSON.stringify({
+    template: { _description: 'One entry across the register.', title: 'string', year: 'integer' },
+    fieldDescriptions: [
+      { path: ['title'], description: 'Entry title.' },
+      { path: ['year'], description: 'Entry year.' },
+    ],
+  })
+
+  const { assistant, seen } = harness({
+    docs: { [SOURCE_A]: { markdown: longMarkdown } },
+    replies: [win1, win2, merged],
+  })
+
+  const result = await assistant.generateSchema({
+    projectId: PROJECT_ID,
+    sourceRevisionIds: [SOURCE_A],
+    recordScope: 'document',
+    operationId: randomUUID(),
+  })
+
+  assert.equal(seen.length, 3)
+  assert.ok(seen[2]!.request.user.includes('WINDOW 1 SCHEMA:'))
+  assert.ok(seen[2]!.request.user.includes('WINDOW 2 SCHEMA:'))
+  assert.deepEqual(result.definition.schemaNodes.map((n) => n.name), ['title', 'year'])
+
+  // Oversized single-window schema triggers merge_input_too_large
+  const hugeSchema = JSON.stringify({
+    template: { _description: 'Huge', big: 'string' },
+    fieldDescriptions: [{ path: ['big'], description: 'd'.repeat(50_000) }],
+  })
+  const tooLargeHarness = harness({
+    docs: { [SOURCE_A]: { markdown: longMarkdown } },
+    replies: [hugeSchema, win2],
+  })
+  await assert.rejects(
+    tooLargeHarness.assistant.generateSchema({
+      projectId: PROJECT_ID,
+      sourceRevisionIds: [SOURCE_A],
+      operationId: randomUUID(),
+    }),
+    /merge_input_too_large/,
+  )
+})
+
+test('generateSchema supports up to 5 sources, rejects >5, and preserves IDs and researcher notes on regenerate', async () => {
+  const baseDef: SavedSchemaDefinition = {
+    recordScope: 'records',
+    recordDescription: 'One burial entry.',
+    schemaNodes: [
+      { id: 'keep-title-id', name: 'title', type: 'string', description: 'Researcher custom title note.' },
+      { id: 'keep-year-id', name: 'year', type: 'integer', description: 'Old suggested note.', descriptionSource: 'suggested' },
+      {
+        id: 'keep-group-id',
+        name: 'grave',
+        type: 'object',
+        description: 'Researcher custom group note.',
+        children: [{ id: 'keep-plot-id', name: 'plot', type: 'string', description: 'Researcher custom plot note.' }],
+      },
+    ],
+  }
+
+  const regenReply = JSON.stringify({
+    template: {
+      _description: 'One burial entry.',
+      title: 'string',
+      year: 'integer',
+      grave: { _description: 'Model suggested group note.', plot: 'string' },
+      parish: 'string',
+    },
+    fieldDescriptions: [
+      { path: ['title'], description: 'Model suggested title note.' },
+      { path: ['year'], description: 'Fresh suggested year note.' },
+      { path: ['grave', 'plot'], description: 'Model suggested plot note.' },
+      { path: ['parish'], description: 'Parish name.' },
+    ],
+  })
+
+  const schemaTarget = makeTarget('schema-specialist')
+  const chatTarget = makeTarget('chat-model')
+  const { assistant, seen } = harness({
+    roles: { schema: schemaTarget, chat: chatTarget },
+    docs: {
+      [SOURCE_A]: { markdown: 'Doc A content' },
+      [SOURCE_B]: { markdown: 'Doc B content' },
+    },
+    revisions: { [BASE_REV_ID]: baseDef },
+    replies: [regenReply, regenReply, regenReply],
+  })
+
+  const res = await assistant.generateSchema({
+    projectId: PROJECT_ID,
+    sourceRevisionIds: [SOURCE_A, SOURCE_B],
+    extractionSchemaId: SCHEMA_ID,
+    baseRevisionId: BASE_REV_ID,
+    operationId: randomUUID(),
+  })
+
+  assert.equal(seen.length, 3)
+  assert.equal(seen[0]!.config.id, 'schema-specialist')
+  assert.equal(res.definition.recordScope, 'records')
+  const byName = new Map(res.definition.schemaNodes.map((n) => [n.name, n]))
+  // Preserved IDs + researcher note kept (without descriptionSource)
+  assert.equal(byName.get('title')!.id, 'keep-title-id')
+  assert.equal(byName.get('title')!.description, 'Researcher custom title note.')
+  assert.equal(byName.get('title')!.descriptionSource, undefined)
+  // Preserved ID + suggested note updated
+  assert.equal(byName.get('year')!.id, 'keep-year-id')
+  assert.equal(byName.get('year')!.description, 'Fresh suggested year note.')
+  assert.equal(byName.get('year')!.descriptionSource, 'suggested')
+  // Nested group & child preserved IDs + researcher notes
+  assert.equal(byName.get('grave')!.id, 'keep-group-id')
+  assert.equal(byName.get('grave')!.description, 'Researcher custom group note.')
+  assert.equal(byName.get('grave')!.descriptionSource, undefined)
+  assert.equal(byName.get('grave')!.children?.[0]!.id, 'keep-plot-id')
+  assert.equal(byName.get('grave')!.children?.[0]!.description, 'Researcher custom plot note.')
+  assert.equal(byName.get('grave')!.children?.[0]!.descriptionSource, undefined)
+  // New field gets suggested note
+  assert.equal(byName.get('parish')!.description, 'Parish name.')
+  assert.equal(byName.get('parish')!.descriptionSource, 'suggested')
+
+  // Rejects >5 sources and 0 sources
+  await assert.rejects(
+    assistant.generateSchema({
+      projectId: PROJECT_ID,
+      sourceRevisionIds: [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()],
+      operationId: randomUUID(),
+    }),
+    /invalid_request/,
+  )
+  await assert.rejects(
+    assistant.generateSchema({
+      projectId: PROJECT_ID,
+      sourceRevisionIds: [],
+      operationId: randomUUID(),
+    }),
+    /invalid_request/,
+  )
+})
+
+test('schemaChat routes all 7 intents, bounds history, and runs multi-window document Q&A', async () => {
+  const chatTarget = makeTarget('chat-model')
+  const extractTarget = makeTarget('extract-model')
+
+  // Verify bounded history keeps latest messages within 12k chars / 20 entries and retains prior document note
+  const longHistory = [
+    { role: 'note' as const, text: 'The researcher turned to the Source Document "register.pdf".' },
+    ...Array.from({ length: 25 }, (_, i) => ({ role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant', text: `msg ${i}` })),
+  ]
+  const bounded = boundChatHistory(longHistory)
+  assert.equal(bounded[0]!.role, 'note')
+  assert.match(bounded[0]!.text, /Earlier messages are left out/)
+  assert.equal(bounded[1]!.text, 'The researcher turned to the Source Document "register.pdf".')
+  assert.equal(bounded.length, 22) // omission note + doc note + 20 kept messages
+
+  // 7 intents check
+  const cases = [
+    { reply: '{"intent":"edit","focus":null}', hasExtraction: false, expected: { kind: 'instruction' } },
+    { reply: '{"intent":"none","focus":null}', hasExtraction: false, expected: { kind: 'none' } },
+    { reply: '{"intent":"generate","focus":"dates and places"}', hasExtraction: false, expected: { kind: 'requested', action: 'generate', focus: 'dates and places' } },
+    { reply: '{"intent":"extract","focus":null}', hasExtraction: false, expected: { kind: 'requested', action: 'extract', focus: null } },
+    { reply: '{"intent":"confirm","focus":null}', hasExtraction: false, expected: { kind: 'requested', action: 'confirm', focus: null } },
+    { reply: '{"intent":"correct","focus":null}', hasExtraction: false, expected: { kind: 'instruction' } },
+    { reply: '{"intent":"correct","focus":null}', hasExtraction: true, expected: { kind: 'requested', action: 'correct', focus: null } },
+  ] as const
+
+  for (const c of cases) {
+    const { assistant, seen } = harness({
+      roles: { chat: chatTarget, extract: extractTarget },
+      replies: [c.reply],
+    })
+    const out = await assistant.schemaChat({
+      projectId: PROJECT_ID,
+      message: 'test message',
+      hasExtraction: c.hasExtraction,
+      operationId: randomUUID(),
+    })
+    assert.deepEqual(schemaChatReplySchema.parse(out), c.expected)
+    assert.equal(seen[0]!.config.id, 'chat-model')
+  }
+
+  // Multi-window Q&A over a >48k PDF
+  const longDoc = Array.from({ length: 24 }, (_, i) => `Section ${i}: ${'a'.repeat(2500)}`).join('\n\n')
+  const qa = harness({
+    roles: { extract: extractTarget }, // chat falls back to extract!
+    docs: { [SOURCE_A]: { markdown: longDoc } },
+    replies: [
+      '{"intent":"question","focus":null}',
+      '{"answer":"Part 1 has 12 burials."}',
+      '{"answer":"Part 2 has 30 burials."}',
+      '{"answer":"42 burials in total."}',
+    ],
+  })
+  const answer = await qa.assistant.schemaChat({
+    projectId: PROJECT_ID,
+    message: 'How many burials are listed?',
+    activeSourceRevisionId: SOURCE_A,
+    operationId: randomUUID(),
+  })
+  assert.deepEqual(schemaChatReplySchema.parse(answer), { kind: 'answer', answer: '42 burials in total.' })
+  assert.equal(qa.seen.length, 4)
+  assert.equal(qa.seen[0]!.config.id, 'extract-model')
+  assert.ok(qa.seen[3]!.request.user.includes('PART 1:\nPart 1 has 12 burials.'))
+  assert.ok(qa.seen[3]!.request.user.includes('PART 2:\nPart 2 has 30 burials.'))
+})
+
+test('editSchema returns diffable proposals, respects direct mode, refuses duplicates, and answers questions', async () => {
+  const currentSchema: SavedSchemaDefinition = {
+    recordScope: 'records',
+    recordDescription: 'One burial entry.',
+    schemaNodes: [
+      { id: 'f-title', name: 'title', type: 'string', description: 'Entry heading.' },
+      { id: 'f-count', name: 'count', type: 'string' },
+    ],
+  }
+
+  // Conversational edit: intent -> edit -> diffable proposal
+  const editHarness = harness({
+    docs: { [SOURCE_A]: { markdown: '# Register\n\nCount: 4' } },
+    replies: [
+      '{"intent":"edit","focus":null}',
+      JSON.stringify({
+        template: { _description: 'One burial entry.', heading: 'string', count: 'integer', year: 'integer' },
+        fieldDescriptions: [{ path: ['year'], description: 'Burial year.' }],
+      }),
+    ],
+  })
+  const proposed = await editHarness.assistant.editSchema({
+    projectId: PROJECT_ID,
+    instruction: 'Rename title to heading, make count integer, add year',
+    currentSchema,
+    activeSourceRevisionId: SOURCE_A,
+    operationId: randomUUID(),
+  })
+  assert.equal(schemaEditResponseSchema.parse(proposed).status, 'proposed')
+  if (proposed.status !== 'proposed') throw Error('expected proposed')
+  const applied = deriveSchemaProposal(currentSchema.schemaNodes, proposed).nodes
+  assert.deepEqual(
+    applied.map((n) => [n.id, n.name, n.type, n.description]),
+    [
+      ['f-title', 'heading', 'string', 'Entry heading.'],
+      ['f-count', 'count', 'integer', undefined],
+      [applied[2]!.id, 'year', 'integer', 'Burial year.'],
+    ],
+  )
+
+  // Direct mode skips intent classification (1 call only)
+  const directHarness = harness({
+    replies: [JSON.stringify({ template: { _description: 'One burial entry.', title: 'string', count: 'integer' }, fieldDescriptions: [] })],
+  })
+  const directRes = await directHarness.assistant.editSchema({
+    projectId: PROJECT_ID,
+    instruction: 'Make count an integer',
+    currentSchema,
+    direct: true,
+    operationId: randomUUID(),
+  })
+  assert.equal(directHarness.seen.length, 1)
+  assert.equal(directRes.status, 'proposed')
+
+  // Duplicate keys refused before any model call
+  const dupHarness = harness({ replies: [] })
+  const refused = await dupHarness.assistant.editSchema({
+    projectId: PROJECT_ID,
+    instruction: 'change',
+    currentSchema: {
+      recordDescription: 'One.',
+      schemaNodes: [
+        { id: 'a', name: 'same', type: 'string' },
+        { id: 'b', name: 'same', type: 'integer' },
+      ],
+    },
+    operationId: randomUUID(),
+  })
+  assert.equal(refused.status, 'refused')
+  assert.equal(dupHarness.seen.length, 0)
+})
+
+test('proposeCorrections routes value edits, rejections, source-quoted reads, reruns, and template changes', async () => {
+  const yearNode: SchemaNode = { id: 'f-year', name: 'year', type: 'integer', description: 'Burial year' }
+  const nameNode: SchemaNode = { id: 'f-name', name: 'name', type: 'string' }
+  const values: CorrectableValue[] = [
+    {
+      id: 'v-year-1',
+      path: ['records', 0, 'year'],
+      node: yearNode,
+      processing: 'saved',
+      modelValue: 1845,
+      evidence: [],
+      correction: null,
+      historicalCorrection: null,
+    },
+    {
+      id: 'v-name-1',
+      path: ['records', 0, 'name'],
+      node: nameNode,
+      processing: 'saved',
+      modelValue: 'Ane Hansen',
+      evidence: [],
+      correction: { revision: 2, decision: { action: 'EDITED', value: 'Anne Hansen' } },
+      historicalCorrection: null,
+    },
+  ]
+
+  const { assistant } = harness({
+    extractions: {
+      [EXTRACTION_ID]: {
+        extractionId: EXTRACTION_ID,
+        snapshotVersion: 3,
+        values,
+        markdown: '# Register\n\nRecord 1: Anne Hansen, buried 1854.',
+      },
+    },
+    replies: [
+      JSON.stringify({
+        items: [
+          {
+            about: 'year of record 1',
+            value: 'v1',
+            field: 'year',
+            scope: 'value',
+            remove: false,
+            desired: 1854,
+            from: 'source',
+            quote: 'buried 1854',
+            template: null,
+          },
+          {
+            about: 'remove wrong name',
+            value: 'v2',
+            field: 'name',
+            scope: 'value',
+            remove: true,
+            desired: null,
+            from: null,
+            quote: null,
+            template: null,
+          },
+        ],
+        reply: 'Updated record 1 year to 1854 and rejected the name.',
+      }),
+    ],
+  })
+
+  const proposal = await assistant.proposeCorrections({
+    projectId: PROJECT_ID,
+    extractionId: EXTRACTION_ID,
+    instruction: 'Fix record 1 year from source and remove the name',
+    operationId: randomUUID(),
+  })
+
+  const validated = resultCorrectionProposalSchema.parse(proposal)
+  assert.equal(validated.extractionId, EXTRACTION_ID)
+  assert.equal(validated.snapshotVersion, 3)
+  assert.deepEqual(validated.corrections, [
+    {
+      valueId: 'v-year-1',
+      label: 'Record 1 · year',
+      action: 'EDITED',
+      current: 1845,
+      value: 1854,
+      expectedRevision: 0,
+      reason: 'year of record 1',
+    },
+    {
+      valueId: 'v-name-1',
+      label: 'Record 1 · name',
+      action: 'REJECTED',
+      current: 'Anne Hansen',
+      expectedRevision: 2,
+      reason: 'remove wrong name',
+    },
+  ])
+  assert.equal(validated.templateChange, null)
+  assert.equal(validated.rerun, null)
+})
+
+test('all SchemaAssistant methods honor AbortSignal cancellation immediately and mid-flight', async () => {
+  const controller = new AbortController()
+  const { assistant } = harness({
+    docs: { [SOURCE_A]: { markdown: '# Register\n\nContent.' } },
+    extractions: {
+      [EXTRACTION_ID]: {
+        extractionId: EXTRACTION_ID,
+        snapshotVersion: 1,
+        values: [],
+        markdown: '# Register',
+      },
+    },
+    replies: [
+      (_req, signal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(Error('cancelled')))
+          controller.abort()
+        }),
+    ],
+  })
+
+  await assert.rejects(
+    assistant.generateSchema(
+      { projectId: PROJECT_ID, sourceRevisionIds: [SOURCE_A], operationId: randomUUID() },
+      controller.signal,
+    ),
+    /cancelled/,
+  )
+
+  await assert.rejects(
+    assistant.schemaChat(
+      { projectId: PROJECT_ID, message: 'hi', operationId: randomUUID() },
+      AbortSignal.abort(),
+    ),
+    /cancelled/,
+  )
+
+  await assert.rejects(
+    assistant.editSchema(
+      {
+        projectId: PROJECT_ID,
+        instruction: 'add field',
+        currentSchema: { recordDescription: 'One.', schemaNodes: [] },
+        operationId: randomUUID(),
+      },
+      AbortSignal.abort(),
+    ),
+    /cancelled/,
+  )
+
+  await assert.rejects(
+    assistant.proposeCorrections(
+      { projectId: PROJECT_ID, extractionId: EXTRACTION_ID, instruction: 'fix', operationId: randomUUID() },
+      AbortSignal.abort(),
+    ),
+    /cancelled/,
+  )
+})

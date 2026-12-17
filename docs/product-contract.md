@@ -19,12 +19,7 @@ acceleration on macOS arm64; Surya 2 and Granite Docling v2 2B run locally via
 `transformers` using pinned weights downloaded only on explicit confirmation).
 The Windows installer keeps Tauri 2's online WebView2 bootstrapper when WebView2
 is absent. Tauri locks its private archive and starts one TypeScript writer over
-inherited pipes. There is no HTTP listener for project data. The local writer
-uses SQLite with WAL and full synchronization. A committed turn binds the
-attempt, input selection, result version, values, evidence and coverage.
-Following an unclean exit the researcher must request resumption. A request
-with an unknown outcome requires confirmation before retry. A stopped extraction
-cannot be resumed.
+inherited pipes. There is no HTTP listener for project data. The local writer uses SQLite with WAL and full synchronization, persisting projects, source revisions, multi-template revisions (`extraction_schema` and `schema_revision`), project chat (`project_chat`), extractions, and review decisions locally. A committed turn binds the attempt, input selection, result version, values, evidence and coverage. Following an unclean exit the researcher must request resumption. A request with an unknown outcome requires confirmation before retry. A stopped extraction cannot be resumed.
 
 The desktop uses the same Article and Unified Catalog readers, schema and
 durable value contracts as the web service. Source files are copied locally.
@@ -54,10 +49,15 @@ a private local directory (`<app_local_data_dir>/codex/<version>-<sha12>/`)
 outside `archive/`, and publish atomically. Release builds verify installed
 Codex integrity against the compiled catalog (rejecting missing, altered, or
 extra files and symlinked paths), fail closed on any mismatch, and never fall
-back to a global `codex` binary on `PATH`. Installing Codex, signing in, saving
-a connection, and sending content to a remote provider are separate consents;
-explicit consent precedes every remote send, and only the selected provider may
-receive the approved inputs.
+fallback to a global `codex` binary on `PATH`. Explicit confirmation is
+required for binary and weight downloads (local PDF/OCR weights, optional CUDA,
+optional Codex CLI), Codex sign-in, saving and assigning a provider connection,
+and resuming an interrupted extraction with an unknown provider outcome
+(`unknown > 0`) or a changed/missing target. Once a provider connection is
+configured and assigned, explicit researcher-triggered chat, template
+generation/edit, result-correction, and extraction actions send directly to the
+assigned provider (matching the web UX), and only the assigned provider may
+receive those inputs.
 
 For Codex (`codex-cli`), researchers sign in from the app via a restricted OS
 browser launch (`openCodexLoginUrl`), strictly limited to official

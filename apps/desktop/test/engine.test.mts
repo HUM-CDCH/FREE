@@ -80,14 +80,41 @@ const wait = async (ready) => {
   }
   assert.fail('Timeout')
 }
-test('unapproved sample only, fixed source and schema', async (t) => {
-  const { q, lib, req, a, engine } = await setup(t)
-  assert.throws(() => engine.admit(req))
-  req.sourceIds = [a.id]
-  req.mode = 'single'
-  assert.throws(() => engine.admit(req))
-  req.mode = 'sample'
-  const [job] = engine.admit(req)
+test('unapproved single and pilot (up to 5 docs) allowed; batch gated on approval; executable schema enforced', async (t) => {
+  const { q, lib, req, a, b, engine } = await setup(t)
+  // Full batch is gated on approval.
+  assert.throws(() => engine.admit(req), /schema_unapproved/)
+
+  // Single-doc extraction is allowed before approval (only 1 doc).
+  assert.throws(() => engine.admit({ ...req, mode: 'single', sourceIds: [a.id, b.id] }), /invalid_request/)
+  const [singleJob] = engine.admit({ ...req, request: randomUUID(), mode: 'single', sourceIds: [a.id] })
+  assert.equal(singleJob.inputs.mode, 'single')
+  await engine.idle()
+  assert.equal(q.get(singleJob.id).state, 'complete')
+
+  // Pilot (mode: 'sample') allows up to 5 documents before approval, with shared batchId when >1.
+  const extraIds = [a.id, b.id]
+  const { dirname, join } = await import('node:path')
+  const { writeFileSync } = await import('node:fs')
+  const scratchDir = dirname(dirname(dirname(a.pdf)))
+  for (let i = 0; i < 4; i++) {
+    const extraPath = join(scratchDir, `extra-${i}.pdf`)
+    writeFileSync(extraPath, `%PDF-1.6\nextra-${i}\n%%EOF`)
+    extraIds.push((await lib.importPDF(req.projectId, extraPath)).id)
+  }
+  assert.throws(
+    () => engine.admit({ ...req, request: randomUUID(), mode: 'sample', sourceIds: extraIds.slice(0, 6) }),
+    /invalid_request/,
+  )
+  const pilotJobs = engine.admit({ ...req, request: randomUUID(), mode: 'sample', sourceIds: extraIds.slice(0, 5) })
+  assert.equal(pilotJobs.length, 5)
+  assert.ok(pilotJobs[0].inputs.batchId)
+  for (const job of pilotJobs) assert.equal(job.inputs.batchId, pilotJobs[0].inputs.batchId)
+  await engine.idle()
+  for (const job of pilotJobs) assert.equal(q.get(job.id).state, 'complete')
+
+  // Single-doc sample preserves pinned inputs & Article v2 options.
+  const [job] = engine.admit({ ...req, request: randomUUID(), mode: 'sample', sourceIds: [a.id] })
   const inputs = job.inputs
   assert.equal(inputs.sourceRevisionId, a.id)
   assert.equal(inputs.generation, a.generation)
@@ -113,6 +140,50 @@ test('unapproved sample only, fixed source and schema', async (t) => {
   assert.ok(inputs.selectionId)
   await engine.idle()
   assert.equal(q.get(job.id).state, 'complete')
+
+  // Non-executable WIP drafts are rejected on all modes.
+  const nullScope = lib.saveSchema(req.projectId, { ...definition, recordScope: null }).id
+  const emptyFields = lib.saveSchema(req.projectId, { ...definition, schemaNodes: [] }).id
+  const emptyGroup = lib.saveSchema(req.projectId, {
+    ...definition,
+    schemaNodes: [{ id: 'g', name: 'group', type: 'object', children: [] }],
+  }).id
+  const duplicateNames = lib.saveSchema(req.projectId, {
+    ...definition,
+    schemaNodes: [
+      { id: 'f1', name: 'title', type: 'string' },
+      { id: 'f2', name: 'title', type: 'string' },
+    ],
+  }).id
+  const forbiddenKey = lib.saveSchema(req.projectId, {
+    ...definition,
+    schemaNodes: [{ id: 'f1', name: 'constructor', type: 'string' }],
+  }).id
+  for (const mode of ['single', 'sample', 'batch'] as const) {
+    if (mode === 'batch') {
+      for (const sid of [nullScope, emptyFields, emptyGroup, duplicateNames, forbiddenKey]) lib.approve(sid)
+    }
+    assert.throws(
+      () => engine.admit({ ...req, request: randomUUID(), mode, sourceIds: [a.id], schemaId: nullScope }),
+      /missing_scope/,
+    )
+    assert.throws(
+      () => engine.admit({ ...req, request: randomUUID(), mode, sourceIds: [a.id], schemaId: emptyFields }),
+      /invalid_schema/,
+    )
+    assert.throws(
+      () => engine.admit({ ...req, request: randomUUID(), mode, sourceIds: [a.id], schemaId: emptyGroup }),
+      /invalid_schema/,
+    )
+    assert.throws(
+      () => engine.admit({ ...req, request: randomUUID(), mode, sourceIds: [a.id], schemaId: duplicateNames }),
+      /duplicate/,
+    )
+    assert.throws(
+      () => engine.admit({ ...req, request: randomUUID(), mode, sourceIds: [a.id], schemaId: forbiddenKey }),
+      /invalid_schema/,
+    )
+  }
 })
 test('atomic batch, no cross-project sources, pin parameters and replay', async (t) => {
   const { q, lib, req, a, b, c, engine, db, starts } = await setup(t)
@@ -120,7 +191,7 @@ test('atomic batch, no cross-project sources, pin parameters and replay', async 
   const refs = [a.id, b.id]
   for (const sourceIds of [[], [a.id, c.id], [a.id, a.id], [a.id, randomUUID()]])
     assert.throws(() => engine.admit({ ...req, sourceIds }))
-  assert.throws(() => engine.admit({ ...req, mode: 'sample' }))
+  assert.throws(() => engine.admit({ ...req, mode: 'single' }))
   assert.equal(db.prepare('select count(*) n from job').get().n, 0)
   const jobs = engine.admit(req)
   assert.equal(jobs.length, 2)

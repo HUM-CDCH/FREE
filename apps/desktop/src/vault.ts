@@ -71,7 +71,7 @@ export function access(root: string, open: (db: DatabaseSync, profile: string) =
         const populated = handle.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()
         if (!populated && !first) throw Error('invalid_archive')
         // A newly restored copy already has a verified backup at its source.
-        if (mode === 'active' && populated && (version === 0 || version === 1 || version === 2))
+        if (mode === 'active' && populated && (version === 0 || version === 1 || version === 2 || version === 3))
           backup(handle, profile, join(dirname(root), 'FREE-' + randomUUID()))
         migrate(handle)
       }

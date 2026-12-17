@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { tableCellReview } from 'extraction/table-cell-review'
 import { durableRailModel, durableRailRow, partKey, valueParts, type ValuePart } from '../../studio/src/durableRailModel'
 import { nextToCheck, oneByOneQueue, previousInQueue } from '../../studio/src/reviewQueue'
@@ -10,6 +10,7 @@ import { scrollWithinPane } from '../../studio/src/scrollWithinPane'
 import ReviewList from '../../studio/src/ReviewList'
 import ReviewRow from '../../studio/src/ReviewRow'
 import ReviewFocus from '../../studio/src/ReviewFocus'
+import type { ProposedChange } from '../../studio/src/ProposedValueChange'
 import ResultsHeader, { type StatusLine } from '../../studio/src/ResultsHeader'
 import ReviewedValueDisplay, { type PartPick } from '../../studio/src/ui/ReviewedValueDisplay'
 import { Button } from '../../studio/src/ui'
@@ -17,7 +18,7 @@ import type { JobSummary } from '../src/workspace.ts'
 import type { Decision, Page } from '../src/reviews.ts'
 import { evidence } from '../src/citations.ts'
 import { call } from './native.ts'
-import { jobControls, useSession } from './session.ts'
+import { explain, jobControls, useSession } from './session.ts'
 
 export type Hit = ReturnType<typeof evidence>[number] & {
   key: string
@@ -26,7 +27,22 @@ export type Hit = ReturnType<typeof evidence>[number] & {
   occurrence: number
 }
 export type Mark = { extractionId: string; all: Hit[]; focus: boolean; target?: { hit?: Hit; navigate: boolean } }
-type Props = { job: JobSummary; mark: (m?: Mark) => void; selection: SelectionChannel }
+export type ProposedCorrections = {
+  key: number
+  extractionId: string
+  changes: ReadonlyMap<string, ProposedChange>
+}
+type Props = {
+  job: JobSummary
+  mark: (m?: Mark) => void
+  selection: SelectionChannel
+  headerSlot?: HTMLElement | null
+  controls?: ReactNode
+  proposed?: ProposedCorrections | null
+  refreshKey?: number
+  onPageChange?: (page: Page | undefined) => void
+  onFinalize?: () => void
+}
 type Query = { version?: number; revision?: number }
 export type Editing = { key: string; draft?: string } | undefined
 
@@ -103,12 +119,14 @@ function Citations({ hits, reveal }: { hits: Hit[]; reveal: (hit: Hit) => void }
   </div> : <p key={i} className="text-compact text-ink-muted">{source[c.kind]}</p>)
 }
 
-export default function Review({ job, mark, selection }: Props) {
+export default function Review({ job, mark, selection, headerSlot = null, controls = null, proposed = null, refreshKey = 0, onPageChange, onFinalize }: Props) {
   const [query, open] = useState<Query>({})
   const [attempt, retry] = useState(0)
   const [shown, show] = useState<{ query: Query; id: string; page?: Page; failed?: boolean }>()
   const [format, setFormat] = useState('csv')
-  const { work, busy } = useSession()
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const { work, busy, refresh } = useSession()
   const { id, version } = job
   const wanted = query.version ?? version
   useEffect(() => {
@@ -121,47 +139,87 @@ export default function Review({ job, mark, selection }: Props) {
       call<Page>('review', { id, ...query }).then(loaded, () => loaded())
     }
     return () => { current = false }
-  }, [id, wanted, query, attempt])
+  }, [id, wanted, query, attempt, refreshKey])
   // The last page stays open while a running extraction publishes the next version: the review under it keeps its state.
   const loaded = shown?.id === id && shown.query === query
   const page = loaded ? shown.page : undefined
   useLayoutEffect(() => { if (!page) mark() }, [page, mark])
+  useEffect(() => {
+    onPageChange?.(page)
+  }, [page, onPageChange])
+  useEffect(() => () => { onPageChange?.(undefined) }, [onPageChange])
 
-  if (!version) return <p className="p-3 text-secondary">{job.state === 'running' ? 'Waiting for the first results…' : 'No results saved.'}</p>
-  if (!loaded) return <p role="status" className="p-3 text-secondary">Opening results…</p>
-  if (!page) return <div className="space-y-2 p-3">
-    <p className="text-secondary text-danger" role="alert">Could not open this version of the results.</p>
-    <Button onClick={() => open({})}>Open latest</Button>
-  </div>
+  if (!version) return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      {controls}
+      <div className="space-y-2 p-3 text-secondary">
+        <p>{job.state === 'running' || job.state === 'queued' ? 'Waiting for the first results…' : 'No results saved.'}</p>
+        {job.error && <p className="text-danger" role="alert">{explain(job.error)}</p>}
+      </div>
+    </div>
+  )
+  if (!loaded) return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      {controls}
+      <p role="status" className="p-3 text-secondary">Opening results…</p>
+    </div>
+  )
+  if (!page) return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      {controls}
+      <div className="space-y-2 p-3">
+        <p className="text-secondary text-danger" role="alert">Could not open this version of the results.</p>
+        <Button onClick={() => open({})}>Open latest</Button>
+      </div>
+    </div>
+  )
   const pair = { id, version: page.version, revision: page.revision }
+  const saveDecision = async (decision?: { valueId: string; decision: Decision }) => {
+    if (saving) return false
+    setSaving(true)
+    setSaveError(null)
+    try {
+      const next = await call<Page>(decision ? 'decide' : 'finalize', { ...pair, ...decision })
+      show(current => current === shown ? { ...shown, page: next, failed: false } : current)
+      refresh?.()
+      if (!decision) onFinalize?.()
+      return true
+    } catch (reason) {
+      setSaveError(explain(reason))
+      return false
+    } finally {
+      setSaving(false)
+    }
+  }
   return <>
     {shown.failed && <div role="alert" className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-3 py-2 text-compact text-danger">
       <span>Could not refresh the latest results.</span>
-      <Button size="sm" disabled={!!busy} onClick={() => retry(n => n + 1)}>Retry</Button>
+      <Button size="sm" disabled={saving} onClick={() => retry(n => n + 1)}>Retry</Button>
+    </div>}
+    {saveError && <div role="alert" className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-danger-soft px-3 py-2 text-compact text-danger">
+      <span className="[overflow-wrap:anywhere]">{saveError}</span>
+      <Button size="sm" onClick={() => setSaveError(null)}>Dismiss</Button>
     </div>}
     <Results job={job} mark={mark} selection={selection} page={page} open={open} history={query.version !== undefined}
-      save={(decision) => work(decision ? 'Saving decision…' : 'Finalizing review…', async () => {
-        const next = await call<Page>(decision ? 'decide' : 'finalize', { ...pair, ...decision })
-        show(current => current === shown ? { ...shown, page: next, failed: false } : current)
-      })} />
+      headerSlot={headerSlot} controls={controls} proposed={proposed} saving={saving} save={saveDecision} />
     <div className="flex shrink-0 gap-2 border-t border-line bg-surface px-3 py-2">
       <select aria-label="Format" className={field} value={format} onChange={event => setFormat(event.target.value)}>
         {['csv','xlsx','json'].map(f => <option value={f} key={f}>{f.toUpperCase()}</option>)}
       </select>
-      <Button disabled={!!busy} variant="positive" onClick={() => work('Exporting…', async () => {
+      <Button disabled={!!busy || saving} variant="positive" onClick={() => work('Exporting…', async () => {
         if (await call<boolean>('export', { ...pair, format })) return 'File exported.'
       })}>Export</Button>
     </div>
   </>
 }
 
-function Results({ job, page, mark, selection, history, open, save }: Props & {
+function Results({ job, page, mark, selection, headerSlot = null, controls = null, history, open, save, proposed = null, saving = false }: Props & {
   page: Page
   history: boolean
+  saving?: boolean
   open: (query: Query) => void
   save: (change?: { valueId: string; decision: Decision }) => Promise<boolean>
 }) {
-  const { busy } = useSession()
   const [details, setDetails] = useState(false)
   const [filter, setFilter] = useState<ValueFilter>('all')
   const [closed, collapse] = useState<Set<string>>(none)
@@ -226,7 +284,7 @@ function Results({ job, page, mark, selection, history, open, save }: Props & {
   }, [selected])
   useEffect(() => { if (focus) heading.current?.focus() }, [focus, selected])
 
-  const blocked = history || !!busy || page.version !== job.version
+  const blocked = history || saving || page.version !== job.version
   const decideWhole = !blocked && !cells && !part && (active?.processing === 'saved' || active?.processing === 'absent')
   // A save in flight locks the page (`inert`) but leaves the cells open, so a refused correction is still in its editor.
   const openCells = !history && page.version === job.version && (!action || cells)
@@ -293,8 +351,9 @@ function Results({ job, page, mark, selection, history, open, save }: Props & {
     const value = byId.get(base.key)!
     const chosen = value === active
     const row = chosen && part ? durableRailRow(value, null, part) : base
+    const proposedChange = proposed && proposed.extractionId === job.id ? proposed.changes.get(base.key) ?? null : null
     const common = {
-      node: value.node, pick: chosen && !original ? pickPart : undefined, locked: !!busy,
+      node: value.node, pick: chosen && !original ? pickPart : undefined, locked: saving,
       editing: chosen && editing && !part, canDecide: chosen && decideWhole,
       canUndoWhole: decideWhole, onUndo: () => void decide({ action: 'PENDING' }),
       onDecide: (action: ReviewAction, value?: unknown) => void decide(action === 'EDITED' ? { action, value } : { action }),
@@ -323,7 +382,7 @@ function Results({ job, page, mark, selection, history, open, save }: Props & {
         onNext={next} onPrevious={previous} onGo={go}>{detail}</ReviewFocus>
     ) : (
       <ReviewRow {...common} {...labels} row={row} pinned={pinned} selected={chosen} saved={history}
-        onSelect={() => pick(row.key)}>{detail}</ReviewRow>
+        proposed={proposedChange} onSelect={() => pick(row.key)}>{detail}</ReviewRow>
     )
   }
   const { running, terminal } = jobControls(job)
@@ -331,6 +390,7 @@ function Results({ job, page, mark, selection, history, open, save }: Props & {
     mark: history ? 'saved' : job.state === 'complete' ? 'completed' : running ? 'spinner' : job.state === 'failed' ? 'failed' : 'incomplete',
     word: 'Results ' + page.version, rest: 'Decisions ' + page.revision,
     onLatest: history ? () => open({}) : undefined,
+    failure: job.error ? explain(job.error) : undefined,
   }
   const finalize = !blocked && !page.finalized && !page.remaining && terminal
   const focused = focus && item && [...model.document, ...model.records.flatMap(record => record.rows)].find(row => row.key === active?.id)
@@ -339,24 +399,33 @@ function Results({ job, page, mark, selection, history, open, save }: Props & {
       <ResultsHeader status={status} counts={model.counts} running={running && !history} reviewSaved={page.finalized}
         hasParts={queue.some(item => item.ownerKey !== item.key)}
         readOnlyNote={history ? 'Read-only' : undefined} chips={!focused && !!values.length} filter={filter} onFilter={setFilter}
+        slot={headerSlot}
         detailsOpen={details} onDetails={() => setDetails(!details)} onShowDetails={() => setDetails(true)}
         actions={{
           list: !!focused,
-          oneByOne: !focused && !history && queue.length ? { disabled: busy || (editing ? 'Finish editing first.' : null) } : null,
+          oneByOne: !focused && !history && queue.length ? { disabled: saving ? 'Saving decision…' : editing ? 'Finish editing first.' : null } : null,
           saveReview: finalize && !editing ? 'Finalize review' : null,
         }}
         onList={() => setFocus(false)} onSaveReview={() => void save()}
         onOneByOne={() => { go(item?.key ?? nextToCheck(queue, null) ?? queue[0].key); setFocus(true) }} />
+      {controls}
       <div ref={list} aria-label="Review values" role="region" className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto p-2 text-secondary text-ink">
-        {details && <form className="mb-2 flex flex-wrap items-end gap-2 rounded-md border border-line bg-surface p-3" onSubmit={event => {
-          event.preventDefault()
-          const fields = new FormData(event.currentTarget)
-          open({ version: Number(fields.get('version')), revision: fields.get('revision') ? Number(fields.get('revision')) : undefined })
-        }}>
-          <label className="flex min-w-0 flex-1 flex-col gap-1">Results<input className={field} name="version" type="number" defaultValue={page.version} min={1} max={job.version} required /></label>
-          <label className="flex min-w-0 flex-1 flex-col gap-1">Decisions<input className={field} name="revision" type="number" min={0} placeholder="Latest" /></label>
-          <Button type="submit" disabled={!!busy}>Open read-only</Button>
-        </form>}
+        {details && <div className="mb-2 space-y-2 rounded-md border border-line bg-surface p-3 text-compact text-ink-muted">
+          <div className="flex items-center justify-between gap-2 text-ink">
+            <strong className="font-semibold">{job.inputs.target.model}</strong>
+            <span>{job.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} · v{job.version}</span>
+          </div>
+          <p className="m-0 truncate" title={job.inputs.target.baseUrl}>{job.inputs.target.baseUrl}</p>
+          <form className="flex flex-wrap items-end gap-2 pt-1" onSubmit={event => {
+            event.preventDefault()
+            const fields = new FormData(event.currentTarget)
+            open({ version: Number(fields.get('version')), revision: fields.get('revision') ? Number(fields.get('revision')) : undefined })
+          }}>
+            <label className="flex min-w-0 flex-1 flex-col gap-1">Results<input className={field} name="version" type="number" defaultValue={page.version} min={1} max={job.version} required /></label>
+            <label className="flex min-w-0 flex-1 flex-col gap-1">Decisions<input className={field} name="revision" type="number" min={0} placeholder="Latest" /></label>
+            <Button type="submit" disabled={saving}>Open read-only</Button>
+          </form>
+        </div>}
         {focused ? render(focused, false) : !values.length && job.state !== 'complete' ?
           <p>No values saved yet.</p> :
           <ReviewList article={article} model={model} finding={false} filter={filter}

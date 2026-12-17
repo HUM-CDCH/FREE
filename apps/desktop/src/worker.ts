@@ -37,8 +37,12 @@ function frame(line: Buffer, answers: Packet['answers'], generation: string): Fr
   return { snapshot, pending, done, rejected, truncated }
 }
 
+export const EXTRACT_INFERENCE_TIMEOUT_MS = 300_000
+export type StartOptions = { inferenceTimeoutMs?: number }
+
 export function start(q: Queue, job: Job, source: Source, authorize: () => Promise<Ask>, child: ChildProcessWithoutNullStreams,
-  validate: (job: Job, packet: Packet) => void) {
+  validate: (job: Job, packet: Packet) => void, options?: StartOptions) {
+  const inferenceTimeoutMs = options?.inferenceTimeoutMs ?? EXTRACT_INFERENCE_TIMEOUT_MS
   const abort = new AbortController()
   const closed = new Promise<void>(resolve => child.once('close', () => { abort.abort(); resolve() }))
   const output = child.stdout[Symbol.asyncIterator]()
@@ -140,13 +144,26 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
       await Promise.all(pending.slice(0, concurrency).map(async request => {
         const call = randomUUID()
         let called = false
+        let timedOut = false
         try {
           if (unsaved || abort.signal.aborted || intent() !== 'RUN') return
           const ask = await authorize()
           if (unsaved || abort.signal.aborted || intent() !== 'RUN') return
           save(() => q.calling(cursor, call))
           called = true
-          const { text, inputTokens, outputTokens, finish } = await ask(request, abort.signal)
+          const timeout = new AbortController()
+          const timer = setTimeout(() => timeout.abort(), inferenceTimeoutMs)
+          timer.unref()
+          let response: Packet['answers'][string]
+          try {
+            response = await ask(request, AbortSignal.any([abort.signal, timeout.signal]))
+          } catch (error) {
+            timedOut = timeout.signal.aborted && !abort.signal.aborted
+            throw error
+          } finally {
+            clearTimeout(timer)
+          }
+          const { text, inputTokens, outputTokens, finish } = response
           if (!Number.isSafeInteger(inputTokens) || inputTokens < 0 ||
               !Number.isSafeInteger(outputTokens) || outputTokens < 0 || outputTokens > request.max_tokens)
             throw Error('invalid_answer')
@@ -163,13 +180,14 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
           }
           answered.set(request.key, call)
         } catch (error) {
-          if (called && isUnbilledFailure(error) && !unsaved) {
+          if (called && !timedOut && isUnbilledFailure(error) && !unsaved) {
             try {
               const active = intent()
               if (active && active !== 'STOP') q.answered(cursor, call)
             } catch { /* Attempt lost its lease or became inactive. */ }
           }
-          failure ??= error instanceof SyntaxError ? 'invalid_answer' :
+          failure ??= timedOut ? 'provider_unavailable' :
+            error instanceof SyntaxError ? 'invalid_answer' :
             error instanceof Error && failures.has(error.message) ? error.message : 'provider_unavailable'
         }
       }))

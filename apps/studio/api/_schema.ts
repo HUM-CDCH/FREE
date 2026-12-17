@@ -1,4 +1,4 @@
-import type { SourcePageSpan } from 'db'
+export type SourcePageSpan = { readonly pageNumber: number; readonly start: number }
 import type { RecordScope } from 'extraction/schema'
 import type { SourceCoverage, SourceOmission } from '../shared/schemaSuggestionSource.contract.js'
 import type { ChatHistory } from '../shared/schemaChat.contract.js'

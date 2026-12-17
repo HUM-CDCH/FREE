@@ -11,6 +11,22 @@ export type CorrectionTarget = { extractionId: string; snapshotVersion: number |
 export const NO_RESULTS_REPLY = 'This document has no results to change yet: extract it first, then say which values to change.'
 const NOTHING_PROPOSED_REPLY = 'I could not tell which values to change: name the record and field, and the value they should hold.'
 
+export type ResultCorrectionsTransport = {
+  propose(
+    target: CorrectionTarget,
+    message: string,
+    signal: AbortSignal,
+    operationId: string,
+    history: ChatHistory,
+    view: ChatView | null,
+  ): Promise<ResultCorrectionProposal>
+  saveValue(
+    proposal: ResultCorrectionProposal,
+    correction: ResultCorrectionProposal['corrections'][number],
+  ): Promise<void>
+  cancel(operationId: string): Promise<void>
+}
+
 export type ResultCorrections = {
   /** The proposal waiting for the researcher, with the request it answers (each its own number). */
   readonly pending: { request: number; proposal: ResultCorrectionProposal } | null
@@ -38,7 +54,7 @@ export type ResultCorrections = {
  * A saved edit guides later Extractions in the project as an edit made in Results does: only the value the researcher
  * saved, never the conversation or the model's reasons.
  */
-export function useResultCorrections({ target, say, onSaved, onTemplateChange }: {
+export function useResultCorrections({ target, say, onSaved, onTemplateChange, transport }: {
   target: CorrectionTarget | null
   /** Says something in the conversation, as the assistant. */
   say: (message: string) => void
@@ -47,7 +63,12 @@ export function useResultCorrections({ target, say, onSaved, onTemplateChange }:
   /** Proposes the template change a request needs beyond the values it changes (ADR 0037), with the conversation
    *  through the request. */
   onTemplateChange?: (instruction: string, history: ChatHistory) => void
+  transport?: ResultCorrectionsTransport
 }): ResultCorrections {
+  const transportRef = useRef(transport)
+  useEffect(() => {
+    transportRef.current = transport
+  })
   const [pending, setPending] = useState<ResultCorrections['pending']>(null)
   const [busy, setBusy] = useState<ResultCorrections['busy']>(null)
   const [rerun, setRerun] = useState<ResultCorrections['rerun']>(null)
@@ -73,7 +94,10 @@ export function useResultCorrections({ target, say, onSaved, onTemplateChange }:
     setRerun(null)
     setBusy('proposing')
     try {
-      const proposal = await requestResultCorrections(target, message, controller.signal, operationId, history, view)
+      const activeTransport = transportRef.current
+      const proposal = activeTransport
+        ? await activeTransport.propose(target, message, controller.signal, operationId, history, view)
+        : await requestResultCorrections(target, message, controller.signal, operationId, history, view)
       if (abortRef.current?.controller !== controller) return
       const notes = proposal.dropped.length ? `\n\nLeft out: ${proposal.dropped.join(' ')}` : ''
       const templateChange = onTemplateChange ? proposal.templateChange ?? null : null
@@ -106,14 +130,19 @@ export function useResultCorrections({ target, say, onSaved, onTemplateChange }:
     const failed: string[] = []
     for (const correction of proposal.corrections) {
       try {
-        await durableRequest(`${durableRoot(proposal.extractionId)}/values/${encodeURIComponent(correction.valueId)}`, {
-          expectedRevision: correction.expectedRevision,
-          snapshotVersion: proposal.snapshotVersion,
-          action: correction.action,
-          ...(correction.action === 'EDITED' ? { value: correction.value } : {}),
-          evidence: [],
-          included: true,
-        })
+        const activeTransport = transportRef.current
+        if (activeTransport) {
+          await activeTransport.saveValue(proposal, correction)
+        } else {
+          await durableRequest(`${durableRoot(proposal.extractionId)}/values/${encodeURIComponent(correction.valueId)}`, {
+            expectedRevision: correction.expectedRevision,
+            snapshotVersion: proposal.snapshotVersion,
+            action: correction.action,
+            ...(correction.action === 'EDITED' ? { value: correction.value } : {}),
+            evidence: [],
+            included: true,
+          })
+        }
       } catch (err) {
         failed.push(`${correction.label}: ${err instanceof Error ? err.message : 'not saved'}`)
       }
@@ -134,7 +163,11 @@ export function useResultCorrections({ target, say, onSaved, onTemplateChange }:
     if (!running) return
     abortRef.current = null
     setBusy(null)
-    void deleteModelOperation(`correct:${running.operationId}`).catch(() => {})
+    const activeTransport = transportRef.current
+    const cancelRequest = activeTransport
+      ? activeTransport.cancel(running.operationId)
+      : deleteModelOperation(`correct:${running.operationId}`)
+    void cancelRequest.catch(() => {})
     running.controller.abort()
   }, [])
 

@@ -9,7 +9,15 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { Queue } from '../src/queue.ts'
 import { probe } from '../src/probe.ts'
-import { complete, createCodexAuthController, isAllowedCodexLoginUrl, listCodexModels, resolveCodexExecutable } from '../src/transport.ts'
+import {
+  complete,
+  createCodexAuthController,
+  isAllowedCodexLoginUrl,
+  listCodexModels,
+  listHttpModels,
+  resetTransportCapabilityCaches,
+  resolveCodexExecutable,
+} from '../src/transport.ts'
 const key = randomUUID()
 const request = {
   stage: 'record',
@@ -121,7 +129,6 @@ for (const [act, msg] of [
   [500, 'provider_unavailable'],
   ['static', 'incompatible_schema'],
   ['duplicate', 'incompatible_schema'],
-  ['wrong', 'model_not_found'],
   ['action', 'incompatible_schema'],
   ['budget', 'incompatible_schema'],
   ['cut', 'incompatible_schema'],
@@ -757,4 +764,226 @@ test('createCodexAuthController transitions pending login to error on early EOF 
   const pid = Number(readFileSync(pidFile, 'utf8').trim())
   assert.throws(() => process.kill(pid, 0))
   await cancelCtrl.dispose()
+})
+
+test('HTTP model alias returned by provider succeeds while explicit 404 still rejects model_not_found', async () => {
+  action = 'wrong'
+  seen = []
+  try {
+    const out = await complete({ ...config, id: 'gpt-4o' }, request)
+    assert.deepEqual(out, reply)
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0][2].model, 'gpt-4o')
+  } finally {
+    action = undefined
+    seen = []
+  }
+})
+
+test('openai-compatible sends truncate:false and enable_thinking:false with bounded retry cache; openai stays strictly OpenAI-safe', async (t) => {
+  resetTransportCapabilityCaches()
+  const bodies: Record<string, unknown>[] = []
+  let rejectExtra = true
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    bodies.push(body)
+    if (rejectExtra && ('truncate' in body || 'chat_template_kwargs' in body)) {
+      return new Response(JSON.stringify({ error: { message: 'Extra inputs are not permitted: chat_template_kwargs' } }), { status: 422 })
+    }
+    return Response.json({
+      model: body.model + '-2025-01-01',
+      choices: [{ message: { content: text }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 100, completion_tokens: 20 },
+    })
+  })
+
+  // OpenAI strictly omits truncate & chat_template_kwargs
+  const openaiCfg = { ...config, providerId: 'openai' as const, id: 'gpt-4o', baseUrl: 'https://api.openai.com/v1' }
+  assert.deepEqual(await complete(openaiCfg, request), { text, inputTokens: 100, outputTokens: 20 })
+  assert.equal(bodies.length, 1)
+  assert.equal('truncate' in bodies[0]!, false)
+  assert.equal('chat_template_kwargs' in bodies[0]!, false)
+  assert.equal(bodies[0]!.store, false)
+  assert.equal(bodies[0]!.max_completion_tokens, 256)
+
+  // openai-compatible sends extra kwargs first, retries without on 422, and caches for subsequent calls
+  bodies.length = 0
+  const compatCfg = { ...config, id: 'compat-alias-test' }
+  assert.deepEqual(await complete(compatCfg, request), { text, inputTokens: 100, outputTokens: 20 })
+  assert.equal(bodies.length, 2)
+  assert.equal(bodies[0]!.truncate, false)
+  assert.deepEqual(bodies[0]!.chat_template_kwargs, { enable_thinking: false })
+  assert.equal('truncate' in bodies[1]!, false)
+  assert.equal('chat_template_kwargs' in bodies[1]!, false)
+
+  // Cached: next call omits extra kwargs on attempt 1
+  bodies.length = 0
+  assert.deepEqual(await complete(compatCfg, request), { text, inputTokens: 100, outputTokens: 20 })
+  assert.equal(bodies.length, 1)
+  assert.equal('truncate' in bodies[0]!, false)
+  assert.equal('chat_template_kwargs' in bodies[0]!, false)
+
+  // Different model still sends extra kwargs when server accepts them
+  rejectExtra = false
+  bodies.length = 0
+  assert.deepEqual(await complete({ ...config, id: 'compat-supports-extra' }, request), { text, inputTokens: 100, outputTokens: 20 })
+  assert.equal(bodies.length, 1)
+  assert.equal(bodies[0]!.truncate, false)
+  assert.deepEqual(bodies[0]!.chat_template_kwargs, { enable_thinking: false })
+})
+
+test('prompt-only fallback retries on 400/422 structured-output error, caches, and retains client-side validation', async (t) => {
+  resetTransportCapabilityCaches()
+  const bodies: Record<string, unknown>[] = []
+  let content = '```json\n' + text + '\n```'
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    bodies.push(body)
+    if (body.response_format) {
+      return new Response(JSON.stringify({ error: { message: 'Unsupported parameter: response_format json_schema' } }), { status: 400 })
+    }
+    return Response.json({
+      model: body.model,
+      choices: [{ message: { content }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 90, completion_tokens: 15 },
+    })
+  })
+
+  const cfg = { ...config, providerId: 'openai' as const, id: 'legacy-model', baseUrl: 'https://api.openai.com/v1' }
+  const out = await complete(cfg, request)
+  assert.equal(out.text, text)
+  assert.equal(bodies.length, 2)
+  assert.ok(bodies[0]!.response_format)
+  assert.equal(bodies[1]!.response_format, undefined)
+  assert.match((bodies[1]!.messages as any[])[0].content, /Return ONLY a single valid JSON object/)
+
+  // Cached: second call goes directly to prompt-only
+  bodies.length = 0
+  await complete(cfg, request)
+  assert.equal(bodies.length, 1)
+  assert.equal(bodies[0]!.response_format, undefined)
+
+  // Client-side validation still rejects missing required fields / extra properties in prompt-only mode
+  content = JSON.stringify({ wrong: 1 })
+  await assert.rejects(complete(cfg, request), /incompatible_schema/)
+  content = 'not json at all'
+  await assert.rejects(complete(cfg, request), /incompatible_schema/)
+})
+
+test('responseFormat supports json_object and text without schema, and maps length finish for assistant stages', async (t) => {
+  resetTransportCapabilityCaches()
+  const bodies: Record<string, unknown>[] = []
+  let finish = 'stop'
+  let content = '{"answer":"42"}'
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    bodies.push(body)
+    return Response.json({
+      model: body.model,
+      choices: [{ message: { content }, finish_reason: finish }],
+      usage: { prompt_tokens: 50, completion_tokens: 10 },
+    })
+  })
+
+  const openaiCfg = { ...config, providerId: 'openai' as const, id: 'gpt-4o', baseUrl: 'https://api.openai.com/v1' }
+  const jsonReply = await complete(openaiCfg, { stage: 'chat', system: 'Sys', user: 'Hi', responseFormat: 'json_object', max_tokens: 256 })
+  assert.equal(jsonReply.text, '{"answer":"42"}')
+  assert.deepEqual(bodies[0]!.response_format, { type: 'json_object' })
+
+  content = 'plain text'
+  const textReply = await complete(openaiCfg, { stage: 'chat', system: 'Sys', user: 'Hi', responseFormat: 'text', max_tokens: 256 })
+  assert.equal(textReply.text, 'plain text')
+  assert.equal(bodies[1]!.response_format, undefined)
+
+  finish = 'length'
+  await assert.rejects(
+    complete(openaiCfg, { stage: 'schema', system: 'Sys', user: 'Hi', responseFormat: 'json_object', max_tokens: 256 }),
+    /model_output_truncated/,
+  )
+})
+
+test('listHttpModels fetches sorted deduplicated models with destination, auth, redirect, size, and abort guards', async (t) => {
+  const modelsServer = createServer((req, res) => {
+    if (req.url === '/v1/models') {
+      if (req.headers.authorization === 'Bearer bad-key') {
+        res.writeHead(401, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'unauthorized' }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        object: 'list',
+        data: [
+          { id: 'zeta-1' },
+          { id: 'alpha-1' },
+          { id: 'alpha-1' },
+          { id: 'bad space' },
+          { id: 'http://smuggled' },
+          { id: 'beta:latest' },
+        ],
+      }))
+      return
+    }
+    if (req.url === '/redirect/models') {
+      res.writeHead(302, { location: '/v1/models' })
+      res.end()
+      return
+    }
+    if (req.url === '/huge/models') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ data: [{ id: 'x'.repeat(1024 * 1024 + 64) }] }))
+      return
+    }
+    res.writeHead(500)
+    res.end()
+  })
+  await new Promise<void>((r) => modelsServer.listen(0, '127.0.0.1', r))
+  t.after(() => {
+    modelsServer.closeAllConnections()
+    modelsServer.close()
+  })
+  const port = (modelsServer.address() as any).port
+
+  const list = await listHttpModels({
+    providerId: 'openai-compatible',
+    baseUrl: `http://127.0.0.1:${port}/v1/chat/completions/`,
+    apiKey: 'good-key',
+  })
+  assert.deepEqual(list, [{ id: 'alpha-1' }, { id: 'beta:latest' }, { id: 'zeta-1' }])
+
+  await assert.rejects(
+    listHttpModels({ providerId: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'bad-key' }),
+    /credential_rejected/,
+  )
+  await assert.rejects(
+    listHttpModels({ providerId: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/redirect` }),
+    /provider_unavailable/,
+  )
+  await assert.rejects(
+    listHttpModels({ providerId: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/huge` }),
+    /provider_unavailable/,
+  )
+  await assert.rejects(
+    listHttpModels({ providerId: 'openai' }),
+    /credential_missing/,
+  )
+  await assert.rejects(
+    listHttpModels({ providerId: 'openai-compatible', baseUrl: 'http://remote.invalid/v1', apiKey: 'secret' }),
+    /invalid_connection/,
+  )
+  await assert.rejects(
+    listHttpModels({ providerId: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/v1` }, AbortSignal.abort()),
+    /cancelled/,
+  )
+})
+
+test('createCodexAuthController preserves codex_platform_blocked across status, startLogin, and logout', async () => {
+  const blockedCtrl = createCodexAuthController(async () => ({
+    ok: false as const,
+    code: 'codex_platform_blocked' as any,
+  }))
+  assert.deepEqual(await blockedCtrl.status(), { state: 'error', errorCode: 'codex_platform_blocked' })
+  await assert.rejects(blockedCtrl.startLogin(), (err: Error) => err.message === 'codex_platform_blocked')
+  await assert.rejects(blockedCtrl.logout(), (err: Error) => err.message === 'codex_platform_blocked')
+  await blockedCtrl.dispose()
 })

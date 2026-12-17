@@ -1,20 +1,23 @@
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
-import { isRecord } from 'extraction/schema'
-import { approveSample, parseDraft } from './definition.ts'
+import { isRecord, recordScopeSchema } from 'extraction/schema'
+import { CHAT_OFFER_LIMIT, chatHistorySchema, chatViewSchema } from '../../studio/shared/schemaChat.contract.ts'
+import { DefinitionStore, parseDraft, sourceCoverageSchema } from './definition.ts'
 import { reviewExcerpts } from './evidence.ts'
 import { directory } from './directory.ts'
-import { Advice } from './advice.ts'
 import { preferencesDdl } from './archive.ts'
 import type { CodexRuntimeManager } from './codex-runtime.ts'
-import { pinnedTarget, type Connections, type ModelConfig, type Spec } from './connections.ts'
+import { httpBaseUrl, pinnedTarget, type Connections, type ModelConfig, type Spec } from './connections.ts'
 import type { Engine, Request } from './engine.ts'
 import { displayName, type Library, type Source } from './library.ts'
 import { OCR_MODELS, type OcrModel } from './models.ts'
 import type { ComponentInventory, Preparation } from './preparation.ts'
+import { PROJECT_CHAT_READ_LIMIT, ProjectChatStore, proposalStatusSchema } from './project-chat.ts'
 import type { Job, Queue } from './queue.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
-import type { CodexAuthController, CodexCatalogResult, complete } from './transport.ts'
+import { SchemaAssistant, type CorrectableValue } from './schema-assistant.ts'
+import { SchemaImportError, previewWorkbookBase64 } from './schema-import.ts'
+import { listHttpModels, type CodexAuthController, type CodexCatalogResult, type complete } from './transport.ts'
 
 const uuid = z.uuid(), version = z.int().positive(), revision = z.int().nonnegative()
 const empty = z.strictObject({}), byId = z.strictObject({ id: uuid })
@@ -29,6 +32,7 @@ function visible({ id, documentId, projectId, name, generation, sha256, digest, 
 const summary = z.object({
   id: uuid, documentId: uuid.nullable(), state: z.enum(['queued', 'running', 'interrupted', 'paused', 'stopped', 'complete', 'failed']),
   version: revision, epoch: revision, intent: z.enum(['RUN', 'STOP', 'PAUSE']), unknown: revision,
+  reviewed: z.boolean(),
   error: z.string().regex(/^[a-z_]{1,48}$/).nullable().catch('unexpected_exit'),
   inputs: z.object({
     sourceName: z.string().transform(displayName), sourceRevisionId: uuid, schemaRevisionId: uuid,
@@ -49,11 +53,103 @@ export const ocrModelSchema = z.enum(OCR_MODELS)
 const componentKindSchema = z.enum(['layout', 'ocr', 'surya', 'cuda'])
 const setupWizardPatch = z.strictObject({ completed: z.boolean().optional(), skipped: z.boolean().optional() })
 const setPreferencesSchema = z.strictObject({ setupWizard: setupWizardPatch.optional(), ocrModel: ocrModelSchema.nullish() })
+const schemaOriginSchema = z.enum(['suggestion', 'researcher-edit', 'model-edit'])
+const schemaNameSchema = z.string().trim().min(1).max(120)
+const schemaSummarySchema = z.string().trim().min(1).max(500)
+const chatWhereSchema = z.strictObject({ view: chatViewSchema, results: z.boolean() })
+const initializeSchemaRevisionParams = z.strictObject({
+  projectId: uuid,
+  extractionSchemaId: uuid.optional(),
+  name: schemaNameSchema.optional(),
+  origin: schemaOriginSchema.optional(),
+  summary: schemaSummarySchema.optional(),
+  sourceCoverage: sourceCoverageSchema.nullish(),
+  definition: z.unknown(),
+})
+const appendSchemaRevisionParams = z.strictObject({
+  projectId: uuid,
+  extractionSchemaId: uuid,
+  baseRevisionId: uuid.optional(),
+  expectedRevisionNumber: revision.optional(),
+  origin: schemaOriginSchema.optional(),
+  summary: schemaSummarySchema.optional(),
+  sourceCoverage: sourceCoverageSchema.nullish(),
+  definition: z.unknown(),
+}).refine(p => p.baseRevisionId !== undefined || p.expectedRevisionNumber !== undefined)
+const generateSchemaParams = z.strictObject({
+  projectId: uuid,
+  sourceRevisionIds: z.array(uuid).min(1).max(5),
+  instructions: z.union([z.string().max(12_000), z.array(z.string().max(12_000))]).nullish(),
+  extractionSchemaId: uuid.nullish(),
+  baseRevisionId: uuid.nullish(),
+  recordScope: recordScopeSchema.nullish(),
+  operationId: uuid,
+})
+const schemaChatParams = z.strictObject({
+  projectId: uuid,
+  message: z.string().trim().min(1).max(12_000),
+  history: chatHistorySchema.optional(),
+  activeSourceRevisionId: uuid.nullish(),
+  currentSchema: z.unknown().nullish(),
+  hasExtraction: z.boolean().optional(),
+  offer: z.string().max(CHAT_OFFER_LIMIT).nullish(),
+  where: chatWhereSchema.nullish(),
+  operationId: uuid,
+})
+const editSchemaParams = z.strictObject({
+  projectId: uuid,
+  instruction: z.string().trim().min(1).max(12_000),
+  currentSchema: z.unknown(),
+  history: chatHistorySchema.optional(),
+  activeSourceRevisionId: uuid.nullish(),
+  offer: z.string().max(CHAT_OFFER_LIMIT).nullish(),
+  where: chatWhereSchema.nullish(),
+  direct: z.boolean().optional(),
+  operationId: uuid,
+})
+const proposeCorrectionsParams = z.strictObject({
+  projectId: uuid,
+  extractionId: uuid,
+  snapshotVersion: version.nullish(),
+  instruction: z.string().trim().min(1).max(12_000),
+  history: chatHistorySchema.optional(),
+  view: chatViewSchema.nullish(),
+  operationId: uuid,
+})
+const previewSchemaImportParams = z.strictObject({
+  filename: z.string().min(1).max(500).optional(),
+  base64: z.string(),
+  worksheet: z.string().max(500).nullable(),
+  headerRow: z.number().int(),
+})
+const listModelsParams = z.strictObject({
+  providerId: z.enum(['openai', 'openai-compatible', 'codex-cli']),
+  baseUrl: z.string().max(2048).optional(),
+  connectionId: uuid.optional(),
+  apiKey: z.string().max(4096).optional(),
+})
+const OPERATION_TIMEOUT_MS = 600_000
 type Probe = (config: ModelConfig) => Promise<void>
 type Render = (job: Job, page: Page, format: 'csv' | 'xlsx' | 'json') => Promise<Uint8Array>
 
+function asSavedCorrection(value: unknown): CorrectableValue['correction'] {
+  if (!isRecord(value) || !isRecord(value.decision) || typeof value.decision.action !== 'string') return null
+  return {
+    ...(typeof value.revision === 'number' ? { revision: value.revision } : {}),
+    decision: {
+      action: value.decision.action,
+      ...('value' in value.decision ? { value: value.decision.value } : {}),
+      ...('choices' in value.decision ? { choices: value.decision.choices } : {}),
+    },
+  }
+}
+
 export class Workspace {
-  private readonly advice: Advice
+  private readonly definitions: DefinitionStore
+  private readonly chat: ProjectChatStore
+  private readonly assistant: SchemaAssistant
+  private readonly activeOps = new Map<string, AbortController>()
+  private readonly cancellable = new Set<Promise<unknown>>()
   private readonly pending = new Set<Promise<unknown>>()
   private closing = false
   private drain?: Promise<null>
@@ -73,9 +169,80 @@ export class Workspace {
     private readonly codexAuth?: CodexAuthController,
     private readonly codexRuntime?: CodexRuntimeManager,
     send?: typeof complete,
+    private readonly httpModels: typeof listHttpModels = listHttpModels,
   ) {
-    this.advice = new Advice(q, connections, send)
+    this.definitions = new DefinitionStore(q)
+    this.chat = new ProjectChatStore(q)
+    this.assistant = new SchemaAssistant({
+      documentMarkdown: (sourceRevisionId) => {
+        try { return this.library.documentMarkdown(sourceRevisionId) }
+        catch { throw Error('invalid_source') }
+      },
+      loadExtraction: (extractionId, snapshotVersion) => {
+        const head = this.q.get(extractionId)
+        const snapVersion = snapshotVersion ?? head.version
+        const page = this.reviews.read(extractionId, snapVersion)
+        let markdown: string
+        try { markdown = this.library.documentMarkdown(head.inputs.sourceRevisionId).markdown }
+        catch { throw Error('invalid_source') }
+        return {
+          extractionId: head.id,
+          snapshotVersion: page.version,
+          values: page.values.map<CorrectableValue>(value => ({
+            id: value.id,
+            path: value.path,
+            node: value.node,
+            processing: value.processing,
+            modelValue: value.modelValue,
+            evidence: value.evidence,
+            editedCells: value.editedCells,
+            correction: asSavedCorrection(value.correction),
+            historicalCorrection: asSavedCorrection(value.historicalCorrection),
+          })),
+          markdown,
+        }
+      },
+      loadSchemaRevision: (schemaRevisionId) => {
+        try { return this.definitions.getSchemaRevision(schemaRevisionId).definition }
+        catch { return null }
+      },
+      resolveTarget: (role) => this.connections.effective(role),
+      loadConnection: (target) => this.connections.load(target),
+      complete: send,
+    })
+    this.shutdown?.addEventListener('abort', () => this.abortActiveOps(), { once: true })
     q.write(() => q.db.exec(preferencesDdl))
+  }
+
+  private abortActiveOps() {
+    for (const controller of this.activeOps.values()) controller.abort()
+  }
+
+  private async runOperation<T>(operationId: string, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    if (this.activeOps.has(operationId)) throw Error('invalid_request')
+    const controller = new AbortController()
+    const timeout = AbortSignal.timeout(OPERATION_TIMEOUT_MS)
+    const signals = [controller.signal, timeout, ...(this.shutdown ? [this.shutdown] : [])]
+    const signal = AbortSignal.any(signals)
+    this.activeOps.set(operationId, controller)
+    try {
+      return await fn(signal)
+    } finally {
+      this.activeOps.delete(operationId)
+    }
+  }
+
+  private assertProject(projectId: string) {
+    if (!this.q.db.prepare('SELECT 1 FROM project WHERE id=?').get(projectId)) {
+      throw Error('unknown_project')
+    }
+  }
+
+  private assertProjectSource(projectId: string, sourceRevisionId: string) {
+    const owned = this.q.db.prepare(
+      'SELECT 1 FROM source_revision s JOIN document d ON d.id=s.documentId WHERE s.id=? AND d.projectId=?'
+    ).get(sourceRevisionId, projectId)
+    if (!owned) throw Error('invalid_source')
   }
 
   private readPreferences(inventory: ComponentInventory[]): WorkspacePreferences {
@@ -126,6 +293,7 @@ export class Workspace {
 
   private active() {
     return this.pending.size > 0 ||
+      this.activeOps.size > 0 ||
       this.preparation?.read()?.state === 'downloading' ||
       this.codexRuntime?.isBusy() === true ||
       !!this.q.db.prepare("SELECT 1 FROM job WHERE state IN ('running','queued') LIMIT 1").get()
@@ -142,14 +310,22 @@ export class Workspace {
 
   private state(projectId?: string) {
     const { library, connections, q } = this
+    const hasReviews = !!q.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='finalization'").get()
+    const reviewedExpr = hasReviews
+      ? `CASE WHEN j.state='complete' AND j.version>0 THEN coalesce(
+          (SELECT max(revision) FROM finalization WHERE job=j.id AND version=j.version)
+          >= coalesce((SELECT max(revision) FROM correction WHERE job=j.id AND version<=j.version), 0),
+          0) ELSE 0 END AS reviewed`
+      : '0 AS reviewed'
     const jobs = projectId ? q.db.prepare(`
       SELECT j.id,r.documentId,j.state,j.version,j.epoch,j.intent,j.error,
         (SELECT count(*) FROM call c WHERE c.job=j.id AND c.answered=0) AS unknown,
+        ${reviewedExpr},
         json_remove(s.inputs,'$.schema','$.options') AS inputs
       FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection
       LEFT JOIN source_revision r ON r.id=j.source
       WHERE j.project=? ORDER BY j.rowid DESC`).all(projectId)
-      .map(row => summary.parse({ ...row, inputs: JSON.parse(String(row.inputs)) })) : []
+      .map(row => summary.parse({ ...row, reviewed: Boolean(row.reviewed), inputs: JSON.parse(String(row.inputs)) })) : []
     const targets = connections.list()
     const modelInventory = this.preparation?.inventory() ?? []
     const preferences = this.readPreferences(modelInventory)
@@ -161,8 +337,10 @@ export class Workspace {
       modelInventory,
       preferences,
       roles: { chat: connections.current('chat'), schema: connections.current('schema'), extract: connections.current('extract') },
+      effectiveRoles: connections.effectiveRoles(),
       sources: projectId ? library.sources(projectId).map(visible) : [],
       schemas: projectId ? library.schemas(projectId) : [],
+      extractionSchemas: projectId ? this.definitions.listExtractionSchemas(projectId) : [],
     }
   }
 
@@ -184,21 +362,31 @@ export class Workspace {
         empty.parse(params)
         this.closing = true
         return this.active()
-      case 'drain':
+      case 'drain': {
         empty.parse(params)
         this.closing = true
         this.preparation?.cancel()
         this.codexRuntime?.cancel()
+        this.abortActiveOps()
+        const nonOpPending = [...this.pending].filter(p => !this.cancellable.has(p))
+        const opsDone = Promise.allSettled([...this.cancellable])
         return this.drain ??= Promise.allSettled([
           this.engine.drain(),
           this.preparation?.finish(),
           this.codexAuth?.dispose(),
           this.codexRuntime?.drain(),
-          ...this.pending,
-        ]).then(results => {
+          ...nonOpPending,
+        ]).then(async results => {
+          await opsDone
           if (results.some(r => r.status === 'rejected')) throw Error('save_failed')
           return null
         })
+      }
+      case 'cancelOperation': {
+        const { operationId } = z.strictObject({ operationId: uuid }).parse(params)
+        this.activeOps.get(operationId)?.abort()
+        return null
+      }
       case 'cancelExit':
         empty.parse(params)
         if (this.drain) {
@@ -220,20 +408,136 @@ export class Workspace {
       }
     }
     if (this.closing) throw Error('draining')
+    const cancellableOp =
+      method === 'generateSchema' ||
+      method === 'schemaChat' ||
+      method === 'editSchema' ||
+      method === 'proposeCorrections'
     const result = this.execute(method, params)
     if (!(result instanceof Promise)) return result ?? null
     this.pending.add(result)
+    if (cancellableOp) this.cancellable.add(result)
     try { return (await result) ?? null }
-    finally { this.pending.delete(result) }
+    finally {
+      this.pending.delete(result)
+      if (cancellableOp) this.cancellable.delete(result)
+    }
   }
 
   private execute(method: string, params: Record<string, unknown>) {
     const { library, connections, engine, reviews } = this
     switch (method) {
-      case 'conversation': return this.advice.list(z.strictObject({ projectId: uuid }).parse(params).projectId)
-      case 'ask': {
-        const timeout = AbortSignal.timeout(180_000)
-        return this.advice.ask(params, this.shutdown ? AbortSignal.any([timeout, this.shutdown]) : timeout)
+      case 'listExtractionSchemas':
+        return this.definitions.listExtractionSchemas(z.strictObject({ projectId: uuid }).parse(params).projectId)
+      case 'listSchemaRevisions': {
+        const p = z.strictObject({ extractionSchemaId: uuid, limit: z.int().min(1).max(500).optional() }).parse(params)
+        return this.definitions.listSchemaRevisions(p.extractionSchemaId, p.limit)
+      }
+      case 'getSchemaRevision':
+        return this.definitions.getSchemaRevision(z.strictObject({ schemaRevisionId: uuid }).parse(params).schemaRevisionId)
+      case 'initializeSchemaRevision':
+        return this.definitions.initializeSchemaRevision(initializeSchemaRevisionParams.parse(params))
+      case 'appendSchemaRevision':
+        return this.definitions.appendSchemaRevision(appendSchemaRevisionParams.parse(params))
+      case 'renameExtractionSchema': {
+        const p = z.strictObject({ extractionSchemaId: uuid, name: schemaNameSchema }).parse(params)
+        return this.definitions.renameExtractionSchema(p.extractionSchemaId, p.name)
+      }
+      case 'deleteExtractionSchema':
+        return this.definitions.deleteExtractionSchema(z.strictObject({ extractionSchemaId: uuid }).parse(params).extractionSchemaId)
+      case 'stabiliseSchemaRevision':
+        return this.definitions.stabiliseSchemaRevision(z.strictObject({ schemaRevisionId: uuid }).parse(params).schemaRevisionId)
+      case 'listProjectChat': {
+        const p = z.strictObject({ projectId: uuid, limit: z.int().min(1).max(PROJECT_CHAT_READ_LIMIT).optional() }).parse(params)
+        return this.chat.list(p.projectId, p.limit)
+      }
+      case 'appendProjectChat': {
+        const p = z.strictObject({ projectId: uuid, id: uuid.optional(), entry: z.unknown() }).parse(params)
+        return this.chat.append(p.projectId, p.entry, p.id)
+      }
+      case 'updateProjectChatProposal': {
+        const p = z.strictObject({ projectId: uuid, entryId: uuid, status: proposalStatusSchema }).parse(params)
+        return this.chat.updateProposalStatus(p.projectId, p.entryId, p.status)
+      }
+      case 'removeProjectChatEntry': {
+        const p = z.strictObject({ projectId: uuid, entryId: uuid }).parse(params)
+        return this.chat.remove(p.projectId, p.entryId)
+      }
+      case 'clearProjectChat':
+        return this.chat.clear(z.strictObject({ projectId: uuid }).parse(params).projectId)
+      case 'generateSchema': {
+        const p = generateSchemaParams.parse(params)
+        this.assertProject(p.projectId)
+        for (const sourceId of p.sourceRevisionIds) this.assertProjectSource(p.projectId, sourceId)
+        if (p.baseRevisionId) {
+          const rev = this.definitions.getSchemaRevision(p.baseRevisionId)
+          if (rev.projectId !== p.projectId) throw Error('unknown_schema')
+        }
+        return this.runOperation(p.operationId, signal => this.assistant.generateSchema(p, signal))
+      }
+      case 'schemaChat': {
+        const p = schemaChatParams.parse(params)
+        this.assertProject(p.projectId)
+        if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
+        const currentSchema = p.currentSchema == null ? null : parseDraft(p.currentSchema)
+        return this.runOperation(p.operationId, signal =>
+          this.assistant.schemaChat({ ...p, currentSchema }, signal))
+      }
+      case 'editSchema': {
+        const p = editSchemaParams.parse(params)
+        this.assertProject(p.projectId)
+        if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
+        const currentSchema = parseDraft(p.currentSchema)
+        return this.runOperation(p.operationId, signal =>
+          this.assistant.editSchema({ ...p, currentSchema }, signal))
+      }
+      case 'proposeCorrections': {
+        const p = proposeCorrectionsParams.parse(params)
+        this.assertProject(p.projectId)
+        let job: Job
+        try { job = this.q.get(p.extractionId) }
+        catch { throw Error('unknown_extraction') }
+        if (job.inputs.projectId !== p.projectId) throw Error('unknown_extraction')
+        const snapVersion = p.snapshotVersion ?? job.version
+        if (snapVersion <= 0 || snapVersion > job.version) throw Error('unknown_extraction')
+        try { reviews.read(p.extractionId, snapVersion) }
+        catch { throw Error('unknown_extraction') }
+        return this.runOperation(p.operationId, signal => this.assistant.proposeCorrections(p, signal))
+      }
+      case 'previewSchemaImport': {
+        const p = previewSchemaImportParams.parse(params)
+        return previewWorkbookBase64(p).catch(error => {
+          if (error instanceof SchemaImportError) throw Error(error.code)
+          throw error
+        })
+      }
+      case 'listModels': {
+        const p = listModelsParams.parse(params)
+        if (p.providerId === 'codex-cli') {
+          const timeout = AbortSignal.timeout(20_000)
+          const signal = this.shutdown ? AbortSignal.any([timeout, this.shutdown]) : timeout
+          return (async () => {
+            const catalog = this.codexModels ? await this.codexModels(signal) : { status: 'not_installed' as const, models: [] }
+            if (catalog.status === 'ready') return catalog.models.map(m => ({ id: m.id }))
+            if (catalog.status === 'not_installed') throw Error('codex_not_installed')
+            if (catalog.status === 'unauthenticated') throw Error('credential_rejected')
+            throw Error('provider_unavailable')
+          })()
+        }
+        const providerId = p.providerId
+        return (async () => {
+          if (p.connectionId) {
+            const target = connections.list().find(t => t.id === p.connectionId)
+            if (!target) throw Error('connection_missing')
+            if (target.provider !== providerId) throw Error('invalid_connection')
+            const loaded = await connections.load(target)
+            if (p.baseUrl !== undefined && httpBaseUrl({ providerId, baseUrl: p.baseUrl, apiKey: p.apiKey ?? loaded.apiKey }) !== loaded.baseUrl) {
+              throw Error('connection_changed')
+            }
+            return this.httpModels({ providerId, baseUrl: loaded.baseUrl, apiKey: p.apiKey ?? loaded.apiKey }, this.shutdown)
+          }
+          return this.httpModels({ providerId, baseUrl: p.baseUrl, apiKey: p.apiKey }, this.shutdown)
+        })()
       }
       case 'codexModels': {
         empty.parse(params)
@@ -335,11 +639,6 @@ export class Workspace {
         const ocrModel = p.ocrModel ?? this.readPreferences(this.preparation?.inventory() ?? []).ocrModel
         return library.reprocess(p.id, p.ocr, ocrModel).then(visible)
       }
-      case 'saveSchema': {
-        const p = z.strictObject({ projectId: uuid, definition: z.unknown() }).parse(params)
-        return library.saveSchema(p.projectId, parseDraft(p.definition))
-      }
-      case 'approveSchema': return approveSample(this.q, library, byId.parse(params).id)
       case 'admit':
         this.consent(params.target)
         return engine.admit(params as Request).map(job => job.id)

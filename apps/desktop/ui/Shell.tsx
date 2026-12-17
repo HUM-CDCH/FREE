@@ -11,13 +11,14 @@ import type { NavigableRoute } from '../../studio/src/projectNavigation'
 import { useShiftWheelHorizontalScroll } from '../../studio/src/useShiftWheelHorizontalScroll'
 import logo from '../../studio/public/free-logo.png'
 import icon from '../../studio/public/favicon.png'
-import type { WorkspaceState } from '../src/workspace.ts'
 import { call } from './native.ts'
+import { projectSourceDocumentId, type DesktopWorkspaceState } from './session.ts'
 
 type Props = {
-  data: WorkspaceState
+  data: DesktopWorkspaceState
   projectId: string
-  sourceId: string
+  /** Stable `document.id` of the currently open PDF, or empty string on Project/Home view. */
+  documentId: string
   onProject: (id: string, documentId?: string) => void
   onConfigure: () => void
   session: ReactNode
@@ -34,12 +35,16 @@ const createProject: ProjectList['createProject'] = async (name) => {
   }
 }
 
-function directory({ projects, projectSources }: WorkspaceState) {
+export function buildShellDirectory({ projects, projectSources, sources }: Pick<DesktopWorkspaceState, 'projects' | 'projectSources' | 'sources'>) {
   const names = new Map(projects.map(({ id, name }) => [id, name]))
+  const revisionToDocumentId = new Map(sources.map(source => [source.id, source.documentId]))
   const grouped = Map.groupBy(projectSources, source => source.projectId)
   const branches = Object.fromEntries(projects.map(({ id }) => [
     id, { status: 'ready' as const, detail: {
-      sourceDocuments: (grouped.get(id) ?? []).map(({ id, name }) => ({ sourceDocumentId: id, name })),
+      sourceDocuments: (grouped.get(id) ?? []).map(source => ({
+        sourceDocumentId: projectSourceDocumentId(source, revisionToDocumentId),
+        name: source.name,
+      })),
     } },
   ]))
   const rows = projects.map(({ id, ...project }) => ({ projectContextId: id, ...project })).reverse()
@@ -49,20 +54,23 @@ function directory({ projects, projectSources }: WorkspaceState) {
     const offset = page * documentSearchPageSize
     return {
       total: matches.length,
-      documents: matches.slice(offset, offset + documentSearchPageSize).map(({ projectId, name, id }) => ({
-        projectContextId: projectId, projectName: names.get(projectId)!, sourceDocumentId: id, name,
+      documents: matches.slice(offset, offset + documentSearchPageSize).map(source => ({
+        projectContextId: source.projectId,
+        projectName: names.get(source.projectId)!,
+        sourceDocumentId: projectSourceDocumentId(source, revisionToDocumentId),
+        name: source.name,
       })),
     }
   }
   return { rows, branches, search }
 }
 
-export default function Shell({ data, onProject, onConfigure, session, panels, children, projectId, sourceId }: Props) {
+export default function Shell({ data, onProject, onConfigure, session, panels, children, projectId, documentId }: Props) {
   useShiftWheelHorizontalScroll()
-  const { rows, branches, search } = useMemo(() => directory(data), [data])
+  const { rows, branches, search } = useMemo(() => buildShellDirectory(data), [data])
   const list = { ...useProjectPins(rows), branches, listState: { status: 'ready' as const }, createProject }
-  const route: NavigableRoute = sourceId
-    ? { kind: 'document', projectContextId: projectId, sourceDocumentId: sourceId }
+  const route: NavigableRoute = documentId
+    ? { kind: 'document', projectContextId: projectId, sourceDocumentId: documentId }
     : projectId ? { kind: 'project', projectContextId: projectId, tab: 'sources' }
     : { kind: 'root' }
   function navigate(next: NavigableRoute) {
@@ -71,7 +79,7 @@ export default function Shell({ data, onProject, onConfigure, session, panels, c
   }
   const sources = branches[projectId]?.detail.sourceDocuments
   const { openSourceDocument, tabBar } = useDocumentNavigation(
-    route, navigate, sources?.find(source => source.sourceDocumentId === sourceId)?.name, sources,
+    route, navigate, sources?.find(source => source.sourceDocumentId === documentId)?.name, sources,
   )
   return (
     <StudioFrame

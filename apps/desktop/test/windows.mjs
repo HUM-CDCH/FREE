@@ -13,7 +13,7 @@ const run = promisify(execFile),
 const exe = resolve('src-tauri/target/debug/free-desktop.exe')
 const mode = process.argv[2]
 const model = process.env.FREE_TEST_MODEL
-assert(process.platform === 'win32' && ['m1', 'quit', 'notray', 'advice'].includes(mode))
+assert(process.platform === 'win32' && ['m1', 'quit', 'notray', 'chat'].includes(mode))
 if (mode === 'notray' && process.argv[3] !== '--isolated') {
   execFileSync(
     resolve('python/.venv/Scripts/python.exe'),
@@ -234,22 +234,25 @@ async function importFile(name, projectName = 'Collezione cartografica') {
   log('imported', name)
 }
 async function schema(article) {
-  const viewTemplate = right().getByRole('button', { name: /^Open template:/ })
-  if (await viewTemplate.isVisible()) await viewTemplate.click()
-  await right().getByRole('button', { name: 'Create template', exact: true }).click()
-  const editor = page.getByRole('dialog', { name: 'Template', exact: true })
-  await editor.waitFor()
-  await editor.getByRole('combobox', { name: 'Record scope' }).selectOption(article ? 'document' : 'records')
-  await editor.getByRole('textbox', { name: 'Description', exact: true }).fill(article ? 'Article' : 'Catalog entry')
+  await openProjectPage('Collezione cartografica')
+  const projectPanel = page.getByRole('region', { name: 'Project', exact: true })
+  await projectPanel.getByRole('button', { name: 'Templates', exact: true }).click()
+  await projectPanel.getByRole('button', { name: 'New template', exact: true }).click()
+  await projectPanel.getByLabel('Template name', { exact: true }).fill(article ? 'Article template' : 'Catalog template')
+  await projectPanel.getByLabel('What one record is', { exact: true }).fill(article ? 'Article' : 'Catalog entry')
+  await projectPanel.getByRole('button', { name: 'Create template', exact: true }).click()
+  const scopeSelect = right().getByRole('combobox', { name: /Record scope|Records per document/i })
+  await scopeSelect.waitFor()
+  await scopeSelect.selectOption(article ? 'document' : 'records')
   const addField = async (name, type, notes) => {
-    await editor.getByRole('button', { name: '+ Add field', exact: true }).click()
-    await editor.getByRole('textbox', { name: 'Field name', exact: true }).fill(name)
-    await editor.getByRole('combobox', { name: 'Field type', exact: true }).selectOption(type)
-    await editor.getByRole('button', { name: 'Save', exact: true }).click()
+    await right().getByRole('button', { name: '+ Add field', exact: true }).click()
+    await right().getByRole('textbox', { name: 'Field name', exact: true }).fill(name)
+    await right().getByRole('combobox', { name: 'Field type', exact: true }).selectOption(type)
+    await right().getByRole('button', { name: 'Save', exact: true }).click()
     if (notes) {
-      await editor.getByRole('button', { name: 'Add note to ' + name, exact: true }).click()
-      await editor.getByRole('textbox', { name: 'Field notes', exact: true }).fill(notes)
-      await editor.getByRole('button', { name: 'Save', exact: true }).click()
+      await right().getByRole('button', { name: 'Add note to ' + name, exact: true }).click()
+      await right().getByRole('textbox', { name: 'Field notes', exact: true }).fill(notes)
+      await right().getByRole('button', { name: 'Save', exact: true }).click()
     }
   }
   if (article) {
@@ -258,17 +261,10 @@ async function schema(article) {
     await addField('id', 'string')
     await addField('year', 'integer')
   }
-  await editor.getByRole('button', { name: 'Save template', exact: true }).click()
-  await editor.waitFor({ state: 'hidden' })
-  await right().getByRole('button', { name: 'Try template', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: 'Confirm extraction', exact: true })
-  await dialog.waitFor()
-  const confirm = await dialog.innerText()
-  assert(confirm.includes(model) && confirm.includes(article ? 'article.pdf' : 'catalog.pdf'))
-  await shot('consent-' + (article ? 'article' : 'catalog'))
-  await dialog.getByRole('button', { name: 'Confirm send', exact: true }).click()
+  await right().getByRole('button', { name: /Back to chat/i }).click()
+  await right().getByRole('button', { name: /Run extraction|Extract this document/i }).click()
   await right().getByRole('button', { name: 'Pause', exact: true }).waitFor({ timeout: 20000 })
-  log('send approved', latest())
+  log('extraction started', latest())
 }
 async function restoreWindow() {
   const second = spawn(exe, [], { env, cwd: root, windowsHide: true, stdio: 'ignore' })
@@ -310,7 +306,7 @@ async function verifyBackup() {
   mkdirSync(picked, { recursive: true })
   const original = 'Collezione cartografica'
   const originalJob = latest()
-  assert.equal(query('pragma user_version')[0].user_version, 3)
+  assert.equal(query('pragma user_version')[0].user_version, 4)
   await openDesktopAction('Backup & updates')
   const archiveDialog = page.getByRole('dialog', { name: 'Backup & updates', exact: true })
   await archiveDialog.getByRole('button', { name: 'Create backup', exact: true }).click()
@@ -405,57 +401,18 @@ async function suggestion() {
   await shot('roles')
   await click('Close')
   await page.evaluate(() => (document.documentElement.style.zoom = '136%'))
-  const manyRecords = right().getByRole('button', { name: /Many records per document/i })
-  if (await manyRecords.isVisible()) await manyRecords.click()
-  else await right().getByRole('combobox', { name: 'Record scope' }).selectOption('records')
-  for (const [i, [buttonName, target, question]] of [
-    [
-      'Ask',
-      chat,
-      'I want to extract the code and year of each catalog entry. Which field types do you recommend? Answer in one sentence.',
-    ],
-    [
-      'Suggest template',
-      schemaModel,
-      'Propose exactly two fields for each catalog entry, in this order: id of type string for the entry code, year of type integer for the entry year.',
-    ],
-  ].entries()) {
-    await right().getByRole('textbox', { name: 'Message', exact: true }).fill(question)
-    await right().getByRole('button', { name: buttonName, exact: true }).click()
-    await right().getByRole('button', { name: 'Confirm send', exact: true }).waitFor()
-    const consent = await right().innerText()
-    assert(consent.includes(target) && consent.includes('codex://local') && consent.includes(question))
-    await right().getByRole('button', { name: 'Confirm send', exact: true }).click()
-    await right().getByRole('log').locator('article').nth(i).waitFor({ timeout: 180000 })
-    const rows = query('SELECT body FROM advice ORDER BY ordinal')
-    assert.equal(rows.length, i + 1)
-    assert.equal(JSON.parse(rows[i].body).target.model, target)
-    assert.equal(query('SELECT * FROM schema_revision').length, 0)
-    log('T5a', buttonName)
-  }
+  await right().getByRole('textbox').first().fill('What catalog entries appear in this PDF?')
+  await right().getByRole('button', { name: /Send/i }).click()
+  await until(() => query('SELECT count(*) n FROM project_chat')[0].n >= 2, 180000)
+  log('T5a project chat persisted')
+  await right().getByRole('button', { name: /Generate template/i }).click()
+  await until(() => query('SELECT count(*) n FROM schema_revision')[0].n >= 1, 180000)
   await shot('proposal')
-  await right().getByRole('button', { name: 'Open draft', exact: true }).click()
-  const editor = page.getByRole('dialog', { name: 'Template', exact: true })
-  await editor.waitFor()
-  await editor.getByRole('textbox', { name: 'Description', exact: true }).fill('A single catalogue entry')
-  await editor.getByRole('listitem', { name: 'id', exact: true }).waitFor()
-  await editor.getByRole('listitem', { name: 'year', exact: true }).waitFor()
-  await shot('draft')
-  await editor.getByRole('button', { name: 'Save template', exact: true }).click()
-  await editor.waitFor({ state: 'hidden' })
-  await right().getByText('Draft', { exact: true }).waitFor()
-  assert.equal(await right().getByRole('button', { name: 'Approve template', exact: true }).count(), 0)
-  assert(await right().getByRole('button', { name: 'Run extraction', exact: true }).isDisabled())
-  await right().getByRole('button', { name: 'Try template', exact: true }).click()
-  const confirmDialog = page.getByRole('dialog', { name: 'Confirm extraction', exact: true })
-  await confirmDialog.waitFor()
-  assert((await confirmDialog.innerText()).includes(model))
-  await confirmDialog.getByRole('button', { name: 'Confirm send', exact: true }).click()
-  await right().getByRole('button', { name: 'Approve template', exact: true }).waitFor({ timeout: 200000 })
-  assert.equal(latest().state, 'complete')
-  await right().getByRole('button', { name: 'Approve template', exact: true }).click()
-  await until(() => query('SELECT approved FROM schema_revision')[0].approved === 1)
-  log('T5a approved sample', latest().version)
+  const scopeSelect = right().getByRole('combobox', { name: /Record scope|Records per document/i })
+  if (await scopeSelect.isVisible().catch(() => false)) await scopeSelect.selectOption('records')
+  await right().getByRole('button', { name: /Run extraction|Extract this document/i }).click()
+  await until(() => latest()?.state === 'complete', 200000)
+  log('T5a single extraction complete', latest().version)
   await clickEvidence()
   await exit()
   renameSync(join(root, 'catalog.pdf'), join(root, 'catalog.pdf.moved'))
@@ -484,9 +441,7 @@ async function suggestion() {
   const book = unzipSync(readFileSync(join(root, 'FREE.xlsx')))
   assert.match(strFromU8(book['xl/worksheets/sheet1.xml']), /<v>1892<\/v>/)
   assert.match(strFromU8(book['xl/worksheets/sheet3.xml']), /<v>1891<\/v>/)
-  await right().getByRole('button', { name: 'Back to chat', exact: true }).click()
-  await right().getByRole('button', { name: 'Open draft', exact: true }).waitFor()
-  assert.equal(await right().getByRole('log').locator('article').count(), 2)
+  assert(query('SELECT count(*) n FROM project_chat')[0].n >= 2)
   await exit()
   log('T5a corrected and exported', report.version, report.revision)
 }
@@ -494,7 +449,7 @@ async function suggestion() {
 async function main() {
   await boot()
   await shot('start')
-  if (mode === 'advice') return suggestion()
+  if (mode === 'chat') return suggestion()
   if (mode === 'notray') {
     const configure = button('Configure Codex')
     await configure.focus()
@@ -512,7 +467,7 @@ async function main() {
     await archiveDialog.getByRole('button', { name: 'Generate report', exact: true }).click()
     const report = await archiveDialog.getByRole('textbox', { name: 'Local report', exact: true }).inputValue()
     assert.match(report, /^FREE [0-9.]+\nSystem win32 x64\n/)
-    assert.match(report, /Archive ready\nSchema 3\n/)
+    assert.match(report, /Archive ready\nSchema 4\n/)
     assert(!report.includes(root))
     await archiveDialog.locator('summary').filter({ hasText: 'Updates' }).click()
     await archiveDialog.getByRole('button', { name: 'Check for updates', exact: true }).click()
@@ -585,12 +540,12 @@ async function main() {
     .waitFor({ state: 'attached' })
   await click('Close')
   await right().getByRole('button', { name: 'Resume', exact: true }).click()
-  const confirmDialog = page.getByRole('dialog', { name: 'Confirm extraction', exact: true })
+  const confirmDialog = page.getByRole('dialog', { name: 'Confirm resume', exact: true })
   await confirmDialog.waitFor()
   await shot('resume')
   assert((await confirmDialog.innerText()).includes(model))
   const accept = confirmDialog.locator('input[type="checkbox"][required]')
-  const sendBtn = confirmDialog.getByRole('button', { name: 'Confirm send', exact: true })
+  const sendBtn = confirmDialog.getByRole('button', { name: 'Resume extraction', exact: true })
   const unknownBefore = query('SELECT count(*) n FROM call WHERE job=? AND answered=0', catalog)[0].n
   assert.equal(await accept.count(), unknownBefore > 0 ? 1 : 0)
   if (unknownBefore > 0) {
@@ -611,13 +566,13 @@ async function main() {
   await boot()
   await openLatestRun('Collezione cartografica')
   await right().getByRole('button', { name: 'Resume', exact: true }).click()
-  const resumeDialog = page.getByRole('dialog', { name: 'Confirm extraction', exact: true })
+  const resumeDialog = page.getByRole('dialog', { name: 'Confirm resume', exact: true })
   await resumeDialog.waitFor()
   const pending = resumeDialog.locator('input[type="checkbox"][required]')
   const unknownAfter = query('SELECT count(*) n FROM call WHERE job=? AND answered=0', catalog)[0].n
   assert.equal(await pending.count(), unknownAfter > 0 ? 1 : 0)
   if (unknownAfter > 0) await pending.check()
-  await resumeDialog.getByRole('button', { name: 'Confirm send', exact: true }).click()
+  await resumeDialog.getByRole('button', { name: 'Resume extraction', exact: true }).click()
   await right().getByText('1891', { exact: true }).first().waitFor({ timeout: 140000 })
   log('T1 Catalog', latest())
   assert.equal(latest().id, catalog)

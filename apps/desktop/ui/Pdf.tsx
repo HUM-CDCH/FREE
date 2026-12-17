@@ -123,6 +123,7 @@ export default function Pdf({ id, mark, selection, railOpen }: {
   const source = useMemo(() => ({
     read: async () => ({ data: await readPdf(id), useWorkerFetch: false, useWasm: false, useSystemFonts: true }),
     failure: () => 'Unable to open the local PDF.',
+    annotations: true,
   }), [id])
   const reader = usePdfViewer(source)
   const { pdfViewer, loadState, goToPage, currentPage } = reader

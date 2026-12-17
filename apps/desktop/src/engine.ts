@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { PILOT_BATCH_SELECTION_LIMIT } from 'extraction/batch'
 import { parseSavedSchemaDefinition, strategyOf } from 'extraction/schema'
 import { activeSettings } from 'extraction/extraction-method'
+import { validateExecutableDefinition } from './definition.ts'
 import { fingerprint } from './queue.ts'
 import { z } from 'zod'
 import type { Job, Queue } from './queue.ts'
@@ -72,10 +74,10 @@ export class Engine {
 
     const revision = this.library.schema(schemaId)
     if (revision.projectId !== projectId || new Set(sourceIds).size !== sourceIds.length ||
-        mode !== 'batch' && sourceIds.length !== 1) throw Error('invalid_request')
-    if (mode !== 'sample' && !revision.approved) throw Error('schema_unapproved')
-    const schema = parseSavedSchemaDefinition(revision.definition)
-    if (!schema.recordScope) throw Error('missing_scope')
+        (mode === 'single' && sourceIds.length !== 1) ||
+        (mode === 'sample' && sourceIds.length > PILOT_BATCH_SELECTION_LIMIT)) throw Error('invalid_request')
+    if (mode === 'batch' && !revision.approved) throw Error('schema_unapproved')
+    const schema = validateExecutableDefinition(revision.definition)
     const strategy = strategyOf(schema.recordScope)
     const current = new Map(this.library.sources(projectId).map(source => [source.id, source]))
     const inputs = sourceIds.map(sourceRevisionId => {
@@ -119,10 +121,11 @@ export class Engine {
       const { inputs } = job
       const source = this.library.source(inputs.sourceRevisionId)
       const schema = this.library.schema(inputs.schemaRevisionId)
+      const currentSchema = parseSavedSchemaDefinition(schema.definition)
       if (source.generation !== inputs.generation || source.sha256 !== inputs.sourceSha256 ||
           source.digest !== inputs.sourceDigest || source.projectId !== inputs.projectId ||
-          schema.projectId !== inputs.projectId || !isDeepStrictEqual(schema.definition, inputs.schema) ||
-          !supportedOptions(strategyOf(parseSavedSchemaDefinition(schema.definition).recordScope!), inputs.options)) return
+          schema.projectId !== inputs.projectId || !isDeepStrictEqual(currentSchema, inputs.schema) ||
+          !currentSchema.recordScope || !supportedOptions(strategyOf(currentSchema.recordScope), inputs.options)) return
       error = 'provider_unavailable'
       const probe = new AbortController()
       this.active = { id: job.id, control: intent => worker ? worker.control(intent) : probe.abort() }

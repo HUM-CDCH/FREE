@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { SchemaNode } from 'extraction/schema'
-import { deleteModelOperation, requestSchemaChat, requestSchemaEdit } from './api'
-import type { ChatHistory, ChatWhere } from '../shared/schemaChat.contract'
+import { deleteModelOperation, requestSchemaChat, requestSchemaEdit, type SchemaModelContext, type SourceModelContext } from './api'
+import type { ChatHistory, ChatWhere, SchemaChatReply } from '../shared/schemaChat.contract'
+import type { SchemaEditResponse } from '../shared/schemaEdit.contract'
 import { offerText, type ChatOffer } from './chatGuide'
 import type { SchemaEditorController } from './currentSchemaRevision'
 import { deriveSchemaProposal } from '../shared/schemaChanges'
@@ -9,8 +10,32 @@ import { useSchemaInstructions, type SchemaInstructions } from './useSchemaInstr
 import { useSchemaProposalReview, type SchemaProposalReview } from './useSchemaProposalReview'
 import { useModelOperationRecovery } from './useModelOperationRecovery'
 import { schemaAncestorIds } from './schemaEditorTree'
-import { boundedHistory, useProjectChatLog } from './projectChat'
+import { boundedHistory, useProjectChatLog, type ProjectChatTransport } from './projectChat'
 import { PROJECT_CHAT_TEXT_LIMIT, type ProjectChatEntry } from '../shared/projectChat.contract'
+
+export type SchemaChatTransport = {
+  chat: (
+    context: SourceModelContext,
+    message: string,
+    signal: AbortSignal,
+    operationId: string,
+    history: ChatHistory,
+    offer: string | null,
+  ) => Promise<SchemaChatReply>
+  edit: (
+    context: SchemaModelContext,
+    instruction: string,
+    signal: AbortSignal,
+    operationId: string,
+    history: ChatHistory,
+    offer: string | null,
+    direct: boolean,
+    where: ChatWhere | null,
+  ) => Promise<SchemaEditResponse>
+  cancelOperation: (operationId: string) => Promise<void>
+  projectChat?: ProjectChatTransport
+  disableRecovery?: boolean
+}
 
 const EMPTY_NODES: SchemaNode[] = []
 /** The reply when the researcher turns down what was offered and asks for nothing else (no action). */
@@ -120,13 +145,18 @@ export type SchemaChat = {
  * instructions conversation before the first schema, the edit chat after it, its proposal review, and the recovery of
  * requests a reload left running.
  */
-export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: {
+export function useSchemaChat({ schema, sourceRepresentationId, scope = null, transport }: {
   schema: SchemaEditorController
   sourceRepresentationId?: string
   /** Kept with this Project Context, read back when the chat opens again; without it the chat lasts as long as the page. */
   scope?: ChatScope | null
+  transport?: SchemaChatTransport
 }): SchemaChat {
-  const log = useProjectChatLog(scope?.projectContextId ?? null)
+  const transportRef = useRef(transport)
+  useEffect(() => {
+    transportRef.current = transport
+  })
+  const log = useProjectChatLog(scope?.projectContextId ?? null, transport?.projectChat)
   const { keep: keepEntries, remove: removeEntry, clear: clearLog } = log
   const keep = useCallback(
     (shown: readonly ChatMsg[]) => keepEntries(shown.map((message) => ({ id: crypto.randomUUID(), entry: chatEntry(message) }))),
@@ -219,8 +249,15 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
   }, [])
   // What a reloaded page found (spec, *What the schema panel does on load*): running operations to show and poll, a
   // finished generation to save onto its base, an unreviewed proposal to reopen.
+  const disableRecovery = Boolean(transport?.disableRecovery)
+  const recoverySchema = useMemo<SchemaEditorController>(
+    () => (disableRecovery
+      ? { ...schema, operationScope: () => null as unknown as ReturnType<SchemaEditorController['operationScope']> }
+      : schema),
+    [disableRecovery, schema],
+  )
   const recovery = useModelOperationRecovery({
-    schema,
+    schema: recoverySchema,
     proposalReview,
     busy: loading || pending !== null,
     appendMessage,
@@ -231,12 +268,17 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
     },
   })
 
+  const [rerunWorkflow, setRerunWorkflow] = useState<string | null>(null)
+  const [rerunDirect, setRerunDirect] = useState(false)
+
   const reset = useCallback(
     (clearConversation = false) => {
       abortRef.current?.abort()
       abortRef.current = null
       setLoading(false)
       resetProposal()
+      setRerunWorkflow(null)
+      setRerunDirect(false)
       setExtractRequest(null)
       setHeard(null)
       setInput('')
@@ -270,7 +312,6 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
 
   // A template change the chat decided on for a request to change results (ADR 0037): its proposal's workflow, whose
   // step offers to run the extraction once it is applied.
-  const [rerunWorkflow, setRerunWorkflow] = useState<string | null>(null)
 
   /** `direct`: a template change the chat decided on, said as the assistant's and proposed as it is, with the
    *  conversation the request to change results was sent with. */
@@ -306,16 +347,28 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
       const originalSchemaRevisionId = modelContext.schemaRevisionId
       // The conversation goes with the message (the instructions before the first schema, then this chat), its latest
       // part where it is long.
-      const response = await requestSchemaEdit(
-        modelContext,
-        userMsg,
-        controller.signal,
-        operationId,
-        history,
-        offer ? offerText(offer.card) : null,
-        !!direct,
-        where ?? null,
-      )
+      const activeTransport = transportRef.current
+      const response = activeTransport
+        ? await activeTransport.edit(
+            modelContext,
+            userMsg,
+            controller.signal,
+            operationId,
+            history,
+            offer ? offerText(offer.card) : null,
+            !!direct,
+            where ?? null,
+          )
+        : await requestSchemaEdit(
+            modelContext,
+            userMsg,
+            controller.signal,
+            operationId,
+            history,
+            offer ? offerText(offer.card) : null,
+            !!direct,
+            where ?? null,
+          )
       const currentAfterResponse = schema.snapshot()
       if (
         currentAfterResponse.draftVersion !== originalDraftVersion ||
@@ -352,14 +405,16 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
           say(direct ? TEMPLATE_CHANGE_NONE_REPLY : 'That leaves the template as it is: every field already fits it. To extract values, say so, or choose the step below.')
         } else {
           keepSent()
+          const workflowId = activeTransport ? null : `edit:${operationId}`
           proposalReview.start(
             proposal,
             original,
             originalDraftVersion,
             originalSchemaRevisionId,
-            `edit:${operationId}`,
+            workflowId,
           )
-          setRerunWorkflow(direct ? `edit:${operationId}` : null)
+          setRerunWorkflow(direct ? workflowId : null)
+          setRerunDirect(Boolean(direct && workflowId === null))
           // A pending proposal keeps the drawer open with its Apply / Discard bar, even if it was collapsed meanwhile.
           setDrawerOpen(true)
           reveal(schemaAncestorIds(proposal.reviewNodes, new Set(proposal.changes.map(({ id }) => id))))
@@ -394,10 +449,14 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
   function cancel() {
     // A user's Stop: cancel the proposal on the server, then stop waiting. The unmount cleanup only aborts.
     const operationId = editOperationRef.current
-    if (operationId)
-      void deleteModelOperation(`edit:${operationId}`).catch(() =>
+    if (operationId) {
+      const stopRequest = transportRef.current
+        ? transportRef.current.cancelOperation(operationId)
+        : deleteModelOperation(`edit:${operationId}`)
+      void stopRequest.catch(() =>
         appendMessage('The request could not be stopped on the server; it may still be running and will show as an earlier request after a reload.'),
       )
+    }
     abortRef.current?.abort()
   }
 
@@ -407,7 +466,12 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
     const operationId = askOperationRef.current
     askOperationRef.current = null
     // Already answered, or gone: there is nothing left to stop.
-    if (operationId) void deleteModelOperation(`chat:${operationId}`).catch(() => {})
+    if (operationId) {
+      const stopRequest = transportRef.current
+        ? transportRef.current.cancelOperation(operationId)
+        : deleteModelOperation(`chat:${operationId}`)
+      void stopRequest.catch(() => {})
+    }
     askAbortRef.current?.abort()
     askAbortRef.current = null
     setAsking(null)
@@ -436,14 +500,24 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
     const operationId = crypto.randomUUID()
     askOperationRef.current = operationId
     try {
-      const reply = await requestSchemaChat(
-        { projectContextId, sourceRepresentationRevisionId: sourceRepresentationId },
-        text,
-        controller.signal,
-        operationId,
-        boundedHistory(instructions.history),
-        offer ? offerText(offer.card) : null,
-      )
+      const activeTransport = transportRef.current
+      const reply = activeTransport
+        ? await activeTransport.chat(
+            { projectContextId, sourceRepresentationRevisionId: sourceRepresentationId },
+            text,
+            controller.signal,
+            operationId,
+            boundedHistory(instructions.history),
+            offer ? offerText(offer.card) : null,
+          )
+        : await requestSchemaChat(
+            { projectContextId, sourceRepresentationRevisionId: sourceRepresentationId },
+            text,
+            controller.signal,
+            operationId,
+            boundedHistory(instructions.history),
+            offer ? offerText(offer.card) : null,
+          )
       if (askAbortRef.current !== controller) return
       // Only a no: shown with the reply, never kept for generation.
       if (reply.kind === 'none') keep(show([{ role: 'user', text }, { role: 'assistant', text: NO_ACTION_REPLY }]))
@@ -488,17 +562,17 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
     revealed,
     send: (text: string, offer?: ChatOffer | null, where?: ChatWhere | null) => send(text, offer, undefined, where),
     proposeTemplateChange: (instruction, history) => send(instruction, null, { history }),
-    proposalReruns: pending !== null && pending.workflowId !== null && pending.workflowId === rerunWorkflow,
+    proposalReruns: pending !== null && ((pending.workflowId !== null && pending.workflowId === rerunWorkflow) || (pending.workflowId === null && rerunDirect)),
     ask,
     stopAsking,
     cancel,
     // A refused or stale Apply keeps the drawer open: its explanation, and a refused proposal's review, stay in view.
     apply: () => {
       const applied = proposalReview.apply()
-      if (applied) setDrawerOpen(false)
+      if (applied) { setDrawerOpen(false); setRerunDirect(false) }
       return applied
     },
-    discard: () => { proposalReview.discard(); setDrawerOpen(false) },
+    discard: () => { proposalReview.discard(); setDrawerOpen(false); setRerunDirect(false) },
     appendMessage,
     appendStep,
     extractRequest,

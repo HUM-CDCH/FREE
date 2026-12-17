@@ -4,6 +4,7 @@ import {
   readdirSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs'
 import { basename, join, resolve, win32 } from 'node:path'
+import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract.ts'
 import type { Inputs, Queue } from './queue.ts'
 import type { OcrModel } from './models.ts'
 
@@ -12,9 +13,53 @@ export type Source = {
   id: string; documentId: string; projectId: string; sha256: string; name: string
   generation: string; digest: string; info: Record<string, unknown>; runDir: string; pdf: string
 }
-export type Schema = { id: string; projectId: string; definition: unknown; approved: boolean }
+export type SchemaOrigin = 'suggestion' | 'researcher-edit' | 'model-edit'
+export type Schema = {
+  id: string
+  projectId: string
+  extractionSchemaId: string
+  revisionNumber: number
+  origin: SchemaOrigin
+  summary: string
+  createdAt: string
+  sourceCoverage: SourceCoverage | null
+  definition: unknown
+  approved: boolean
+  stabilisedAt: string | null
+}
+export type SourcePageSpan = { readonly pageNumber: number; readonly start: number }
+export type DocumentMarkdown = { markdown: string; pageSpans: SourcePageSpan[]; pageCount: number }
 export type Parse = (pdf: string, runDir: string, ocr: boolean, ocrModel?: OcrModel) =>
   Promise<{ generation: string; digest: string; [key: string]: unknown }>
+
+export const extractionSchemaDdl = `
+CREATE TABLE IF NOT EXISTS extraction_schema(
+  ordinal INTEGER PRIMARY KEY,
+  id TEXT UNIQUE NOT NULL,
+  projectId TEXT NOT NULL REFERENCES project ON DELETE CASCADE,
+  name TEXT NOT NULL CHECK(length(trim(name))>0),
+  createdAt TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS project_extraction_schema ON extraction_schema(projectId,ordinal);`
+
+export const schemaRevisionDdl = `
+CREATE TABLE IF NOT EXISTS schema_revision(
+  ordinal INTEGER PRIMARY KEY,
+  id TEXT UNIQUE NOT NULL,
+  projectId TEXT NOT NULL REFERENCES project ON DELETE CASCADE,
+  extractionSchemaId TEXT NOT NULL REFERENCES extraction_schema(id) ON DELETE CASCADE,
+  revisionNumber INTEGER NOT NULL CHECK(revisionNumber>0),
+  origin TEXT NOT NULL CHECK(origin IN ('suggestion','researcher-edit','model-edit')),
+  summary TEXT NOT NULL CHECK(length(trim(summary))>0),
+  createdAt TEXT NOT NULL,
+  sourceCoverage TEXT CHECK(sourceCoverage IS NULL OR json_valid(sourceCoverage)),
+  definition TEXT NOT NULL CHECK(json_valid(definition)),
+  approved INTEGER NOT NULL DEFAULT 0 CHECK(approved IN (0,1)),
+  stabilisedAt TEXT,
+  UNIQUE(extractionSchemaId,revisionNumber)
+) STRICT;
+CREATE INDEX IF NOT EXISTS project_schema ON schema_revision(projectId,ordinal);
+CREATE INDEX IF NOT EXISTS schema_revision_chain ON schema_revision(extractionSchemaId,revisionNumber);`
 
 export const tables = `
 CREATE TABLE IF NOT EXISTS project(
@@ -29,13 +74,8 @@ CREATE TABLE IF NOT EXISTS source_revision(
   generation TEXT NOT NULL, digest TEXT NOT NULL CHECK(length(digest)=64), manifest TEXT NOT NULL CHECK(length(manifest)=64),
   info TEXT NOT NULL CHECK(json_valid(info)),
   UNIQUE(documentId,generation)
-) STRICT;
-CREATE TABLE IF NOT EXISTS schema_revision(
-  ordinal INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, projectId TEXT NOT NULL REFERENCES project ON DELETE CASCADE,
-  definition TEXT NOT NULL CHECK(json_valid(definition)), approved INTEGER NOT NULL DEFAULT 0 CHECK(approved IN (0,1))
-) STRICT;
+) STRICT;` + extractionSchemaDdl + schemaRevisionDdl + `
 CREATE INDEX IF NOT EXISTS project_jobs ON job(project);
-CREATE INDEX IF NOT EXISTS project_schema ON schema_revision(projectId,ordinal);
 `
 const sourceQuery = `SELECT s.id,s.documentId,d.projectId,d.sha256,d.name,s.generation,s.digest,s.info,s.manifest
   FROM source_revision s JOIN document d ON d.id=s.documentId`
@@ -271,6 +311,22 @@ export class Library {
     if (typeof markdown !== 'string' || !markdown.isWellFormed()) throw Error('Invalid page')
     return { page, pageCount: files.manifest.page_count, markdown, complete }
   }
+  documentMarkdown(sourceRevisionId: string): DocumentMarkdown {
+    const { files } = this.published(sourceRevisionId)
+    const pageCount = Number(files.manifest.page_count)
+    const parts: string[] = []
+    const pageSpans: SourcePageSpan[] = []
+    let byteOffset = 0
+    for (let pageNumber = 1; pageNumber <= pageCount; pageNumber++) {
+      const { markdown } = files.checkedPage(pageNumber)
+      if (typeof markdown !== 'string' || !markdown.isWellFormed()) throw Error('Invalid page')
+      pageSpans.push({ pageNumber, start: byteOffset })
+      parts.push(markdown)
+      byteOffset += Buffer.byteLength(markdown, 'utf8')
+      if (pageNumber < pageCount) byteOffset += 2 // '\n\n' separator in UTF-8
+    }
+    return { markdown: parts.join('\n\n'), pageSpans, pageCount }
+  }
   source(id: string): Source {
     return this.sourceRow(this.q.db.prepare(sourceQuery + ' WHERE s.id=?').get(id), true)
   }
@@ -332,14 +388,46 @@ export class Library {
 
   saveSchema(projectId: string, definition: unknown): Schema {
     const id = randomUUID()
-    this.q.write(() => this.q.db.prepare('INSERT INTO schema_revision(id,projectId,definition) VALUES(?,?,?)')
-      .run(id, projectId, JSON.stringify(definition)))
+    const now = new Date().toISOString()
+    this.q.write(() => {
+      if (!this.q.db.prepare('SELECT 1 FROM project WHERE id=?').get(projectId))
+        throw Error('Unknown project')
+      const existing = this.q.db.prepare(
+        'SELECT id FROM extraction_schema WHERE projectId=? ORDER BY ordinal DESC LIMIT 1'
+      ).get(projectId)
+      const extractionSchemaId = existing ? String(existing.id) : randomUUID()
+      if (!existing) {
+        this.q.db.prepare('INSERT INTO extraction_schema(id,projectId,name,createdAt) VALUES(?,?,?,?)')
+          .run(extractionSchemaId, projectId, 'Extraction Template', now)
+      }
+      const next = this.q.db.prepare(
+        'SELECT coalesce(max(revisionNumber),0)+1 AS n FROM schema_revision WHERE extractionSchemaId=?'
+      ).get(extractionSchemaId)
+      const revisionNumber = Number(next!.n)
+      const summary = revisionNumber === 1 ? 'Initial schema' : 'Saved template revision'
+      this.q.db.prepare(`
+        INSERT INTO schema_revision(
+          id,projectId,extractionSchemaId,revisionNumber,origin,summary,createdAt,sourceCoverage,definition,approved,stabilisedAt
+        ) VALUES(?,?,?,?,?,?,?,?,?,0,NULL)
+      `).run(id, projectId, extractionSchemaId, revisionNumber, 'researcher-edit', summary, now, null, JSON.stringify(definition))
+    })
     return this.schema(id)
   }
   private schemaRow(row: Record<string, unknown> | undefined): Schema {
     if (!row) throw Error('Unknown schema')
-    return { id: String(row.id), projectId: String(row.projectId), definition: JSON.parse(String(row.definition)),
-      approved: row.approved === 1 }
+    return {
+      id: String(row.id),
+      projectId: String(row.projectId),
+      extractionSchemaId: String(row.extractionSchemaId),
+      revisionNumber: Number(row.revisionNumber),
+      origin: String(row.origin) as SchemaOrigin,
+      summary: String(row.summary),
+      createdAt: String(row.createdAt),
+      sourceCoverage: row.sourceCoverage == null ? null : (JSON.parse(String(row.sourceCoverage)) as SourceCoverage),
+      definition: JSON.parse(String(row.definition)),
+      approved: row.approved === 1,
+      stabilisedAt: row.stabilisedAt == null ? null : String(row.stabilisedAt),
+    }
   }
   schemas(projectId: string): Schema[] {
     return this.q.db.prepare('SELECT * FROM schema_revision WHERE projectId=? ORDER BY ordinal')
@@ -349,7 +437,10 @@ export class Library {
     return this.schemaRow(this.q.db.prepare('SELECT * FROM schema_revision WHERE id=?').get(id))
   }
   approve(id: string) {
-    if (!this.q.write(() => this.q.db.prepare('UPDATE schema_revision SET approved=1 WHERE id=?').run(id)).changes)
+    const now = new Date().toISOString()
+    if (!this.q.write(() =>
+      this.q.db.prepare('UPDATE schema_revision SET approved=1, stabilisedAt=coalesce(stabilisedAt,?) WHERE id=?').run(now, id)
+    ).changes)
       throw Error('Unknown schema')
   }
 }

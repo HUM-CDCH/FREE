@@ -166,3 +166,84 @@ test('review opens only the cited pages and verifies them against the pinned sou
   appendFileSync(join(result, 'result.json'), ' ')
   assert.throws(() => lib.reviewSource(inputs))
 })
+
+test('documentMarkdown verifies every page and computes exact UTF-8 byte-offset pageSpans', async (t) => {
+  const pageTexts = [
+    'Page 1 · café naïve',
+    'Page 2 — Ωmega €100',
+    'Page 3 😀 surrogate pair',
+  ]
+  const { q, root, file } = fixture(t)
+  const customLib = new Library(q, root, async (input, run) => {
+    const bytes = readFileSync(input)
+    const result = join(run, 'result')
+    const generation = randomUUID()
+    const pages: Record<number, { sha256: string; complete: boolean }> = {}
+    const hashes: Record<number, string> = {}
+    const { mkdirSync } = await import('node:fs')
+    mkdirSync(join(result, 'pages'), { recursive: true })
+    for (let page = 1; page <= pageTexts.length; page++) {
+      const body = JSON.stringify({
+        generation,
+        page,
+        complete: true,
+        markdown: pageTexts[page - 1],
+        segments: [],
+        size_pt: [300, 500],
+        units: [],
+      })
+      writeFileSync(join(result, 'pages', page + '.json'), body)
+      hashes[page] = hash(body)
+      pages[page] = { sha256: hashes[page], complete: true }
+    }
+    const digest = hash(
+      '{"pages":{' +
+        Object.keys(hashes)
+          .sort()
+          .map((k) => JSON.stringify(k) + ':' + JSON.stringify(hashes[k]))
+          .join(',') +
+        '}}',
+    )
+    const manifest = {
+      result_version: 5,
+      generation,
+      digest,
+      source_name: 'test.pdf',
+      status: 'success',
+      incomplete: null,
+      page_count: pageTexts.length,
+      pages,
+      recipe: { source_sha256: hash(bytes), transcriber: 'native' },
+    }
+    writeFileSync(join(result, 'result.json'), JSON.stringify(manifest))
+    return {
+      generation,
+      digest,
+      incompletePages: [],
+      layout: { model: 'layout', device: 'cpu' },
+      ocr: null,
+    }
+  })
+  const project = customLib.create('Markdown')
+  const source = await customLib.importPDF(project.id, file)
+  const doc = customLib.documentMarkdown(source.id)
+
+  assert.equal(doc.pageCount, 3)
+  assert.equal(doc.markdown, pageTexts.join('\n\n'))
+  assert.equal(doc.pageSpans.length, 3)
+  assert.equal(doc.pageSpans[0].pageNumber, 1)
+  assert.equal(doc.pageSpans[0].start, 0)
+
+  // Verify every pageSpan byte offset slices back to the exact page markdown in UTF-8.
+  const utf8 = Buffer.from(doc.markdown, 'utf8')
+  for (let i = 0; i < doc.pageSpans.length; i++) {
+    const start = doc.pageSpans[i].start
+    const end = i + 1 < doc.pageSpans.length ? doc.pageSpans[i + 1].start - 2 : utf8.length
+    assert.equal(utf8.subarray(start, end).toString('utf8'), pageTexts[i])
+  }
+
+  // Tampering with any page or manifest fails closed.
+  appendFileSync(join(source.runDir, 'result', 'pages', '2.json'), ' ')
+  assert.throws(() => customLib.documentMarkdown(source.id))
+})
+

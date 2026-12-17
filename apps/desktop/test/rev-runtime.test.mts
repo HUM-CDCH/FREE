@@ -204,7 +204,7 @@ const sampleRequest = {
   max_tokens: 256,
 }
 
-test('transport returns finish:length on extraction, keeps probe rejecting cut, and enforces echo/model checks on truncated replies', async () => {
+test('transport returns finish:length on extraction, keeps probe rejecting cut, accepts model aliases, and enforces echo checks on truncated replies', async () => {
   httpMode = 'stop'
   const ok = await complete(httpConfig, sampleRequest)
   assert.deepEqual(ok, { text: JSON.stringify({ title: 'Atlante' }), inputTokens: 107, outputTokens: 24 })
@@ -221,8 +221,10 @@ test('transport returns finish:length on extraction, keeps probe rejecting cut, 
   // Escaped secret inside an unclosed truncated JSON string must also be rejected.
   assert.throws(() => rejectEcho('{"title":"prefix \\u0073ecret-key-val truncated', 'secret-key-val'), /incompatible_schema/)
 
+  // Model aliases / versioned snapshot IDs in body.model are accepted (P1 parity), including on truncated extraction replies.
   httpMode = 'cut-wrong-model'
-  await assert.rejects(complete(httpConfig, sampleRequest), /model_not_found/)
+  const aliasedCut = await complete(httpConfig, sampleRequest)
+  assert.deepEqual(aliasedCut, { text: '', inputTokens: 107, outputTokens: 256, finish: 'length' })
 })
 
 test('worker persists finish:length without JSON.parse and completes halved child call cleanly', async (t) => {

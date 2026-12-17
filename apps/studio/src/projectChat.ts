@@ -62,6 +62,14 @@ async function deleteProjectChatEntry(projectContextId: string, entryId: string)
   if (!response.ok && response.status !== 404) throw new Error(`The chat entry could not be removed (HTTP ${response.status}).`)
 }
 
+export type ProjectChatTransport = {
+  list(projectContextId: string, signal: AbortSignal): Promise<readonly { id: string; entry: ProjectChatEntry }[]>
+  append(projectContextId: string, entries: readonly { id: string; entry: ProjectChatEntry }[]): Promise<void>
+  remove?(projectContextId: string, entryId: string): Promise<void>
+  updateProposal?(projectContextId: string, entryId: string, status: 'pending' | 'accepted' | 'discarded'): Promise<void>
+  clear(projectContextId: string): Promise<void>
+}
+
 export type ProjectChatLog = {
   /** The stored chat when it was read, oldest first; null while it is read, or where there is no project to keep it. */
   readonly loaded: readonly { id: string; entry: ProjectChatEntry }[] | null
@@ -80,17 +88,25 @@ export type ProjectChatLog = {
  * another, so the stored order is the order kept here; one that fails stays queued and goes again with the next, its
  * IDs making a repeat harmless.
  */
-export function useProjectChatLog(projectContextId: string | null): ProjectChatLog {
+export function useProjectChatLog(projectContextId: string | null, transport?: ProjectChatTransport): ProjectChatLog {
   const [loaded, setLoaded] = useState<ProjectChatLog['loaded']>(null)
   const [unsaved, setUnsaved] = useState(false)
   const queue = useRef<{ id: string; entry: ProjectChatEntry }[]>([])
   const writing = useRef<Promise<void>>(Promise.resolve())
+  const transportRef = useRef(transport)
+  useEffect(() => {
+    transportRef.current = transport
+  })
 
   useEffect(() => {
     if (!projectContextId) return
     const controller = new AbortController()
-    readProjectChat(projectContextId, controller.signal)
-      .then((records) => setLoaded(records.map(({ projectChatEntryId, entry }) => ({ id: projectChatEntryId, entry }))))
+    const load = transportRef.current
+      ? transportRef.current.list(projectContextId, controller.signal)
+      : readProjectChat(projectContextId, controller.signal)
+          .then((records) => records.map(({ projectChatEntryId, entry }) => ({ id: projectChatEntryId, entry })))
+    load
+      .then((entries) => { if (!controller.signal.aborted) setLoaded(entries) })
       // An unreadable chat starts empty here; what is said now is still kept.
       .catch(() => { if (!controller.signal.aborted) setLoaded([]) })
     return () => controller.abort()
@@ -103,7 +119,12 @@ export function useProjectChatLog(projectContextId: string | null): ProjectChatL
         // Out of the queue while it is sent: a removal meanwhile waits for it, then deletes what it stored.
         const batch = queue.current.splice(0, PROJECT_CHAT_APPEND_LIMIT)
         try {
-          await appendProjectChat(projectContextId, batch.map(({ id, entry }) => ({ projectChatEntryId: id, entry })))
+          const activeTransport = transportRef.current
+          if (activeTransport) {
+            await activeTransport.append(projectContextId, batch)
+          } else {
+            await appendProjectChat(projectContextId, batch.map(({ id, entry }) => ({ projectChatEntryId: id, entry })))
+          }
         } catch {
           queue.current.unshift(...batch)
           setUnsaved(true)
@@ -126,14 +147,23 @@ export function useProjectChatLog(projectContextId: string | null): ProjectChatL
     const queued = queue.current.length
     queue.current = queue.current.filter((item) => item.id !== id)
     if (queue.current.length !== queued) return
-    writing.current = writing.current.then(() => deleteProjectChatEntry(projectContextId, id).catch(() => setUnsaved(true)))
+    writing.current = writing.current.then(() => {
+      const activeTransport = transportRef.current
+      const pending = activeTransport
+        ? (activeTransport.remove ? activeTransport.remove(projectContextId, id) : Promise.resolve())
+        : deleteProjectChatEntry(projectContextId, id)
+      return pending.catch(() => setUnsaved(true))
+    })
   }, [projectContextId])
 
   const clear = useCallback(async () => {
     if (!projectContextId) return
     // Drops what was never sent; a write on its way finishes first, so nothing lands after the clear.
     const dropped = queue.current.splice(0)
-    const cleared = writing.current.then(() => clearProjectChat(projectContextId))
+    const cleared = writing.current.then(() => {
+      const activeTransport = transportRef.current
+      return activeTransport ? activeTransport.clear(projectContextId) : clearProjectChat(projectContextId)
+    })
     writing.current = cleared.catch(() => {})
     try {
       await cleared

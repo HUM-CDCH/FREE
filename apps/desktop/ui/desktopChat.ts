@@ -1,0 +1,386 @@
+import {
+  enumerateFieldPaths,
+  isRecord,
+  schemaDefinitionToTemplate,
+  type FieldNote,
+  type RecordScope,
+  type SavedSchemaDefinition,
+} from 'extraction/schema'
+import { projectChatEntrySchema, type ProjectChatEntry } from '../../studio/shared/projectChat.contract'
+import {
+  proposedCorrectionSchema,
+  resultCorrectionProposalSchema,
+  type ResultCorrectionProposal,
+} from '../../studio/shared/resultCorrection.contract'
+import { schemaChatReplySchema, type SchemaChatReply } from '../../studio/shared/schemaChat.contract'
+import { schemaEditResponseSchema, type SchemaEditResponse } from '../../studio/shared/schemaEdit.contract'
+import { IMPORT_LIMITS, type ImportColumn } from '../../studio/shared/schemaImport'
+import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract'
+import type { PreviewWorkbook } from '../../studio/src/SchemaImport'
+import type { ProjectChatTransport } from '../../studio/src/projectChat'
+import type { ResultCorrectionsTransport } from '../../studio/src/useResultCorrections'
+import type { SchemaChatTransport } from '../../studio/src/useSchemaChat'
+import type { Target } from '../src/connections.ts'
+import type { Decision, Page } from '../src/reviews.ts'
+import type { DesktopInvoke } from './desktopSchema.ts'
+import { call } from './native.ts'
+import { explainDesktopError } from './session.ts'
+
+export function makeAbortError(): Error {
+  return typeof DOMException !== 'undefined'
+    ? new DOMException('Aborted', 'AbortError')
+    : Object.assign(new Error('Aborted'), { name: 'AbortError' })
+}
+
+export function isCancelledError(reason: unknown): boolean {
+  if (reason instanceof Error) {
+    return reason.name === 'AbortError' || reason.message === 'cancelled'
+  }
+  return String(reason) === 'cancelled'
+}
+
+/**
+ * Runs a Desktop IPC model operation identified by `operationId` and links `signal` abort
+ * to `cancelOperation`, mapping both local abort and backend `'cancelled'` rejections to `AbortError`
+ * so Studio's Stop controls recover messages cleanly without surfacing spurious error banners.
+ */
+export async function runCancellableOperation<T>(
+  invoke: DesktopInvoke,
+  operationId: string,
+  signal: AbortSignal | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (signal?.aborted) throw makeAbortError()
+  let onAbort: (() => void) | undefined
+  const abortPromise = signal
+    ? new Promise<never>((_resolve, reject) => {
+        onAbort = () => {
+          void invoke<void>('cancelOperation', { operationId }).catch(() => {})
+          reject(makeAbortError())
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+    : null
+  const work = run().catch((reason) => {
+    if (isCancelledError(reason)) throw makeAbortError()
+    throw new Error(explainDesktopError(reason))
+  })
+  try {
+    return abortPromise ? await Promise.race([work, abortPromise]) : await work
+  } finally {
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+  }
+}
+
+/** Normalizes entries returned by `listProjectChat` (accepting `{ id, entry }`, `{ projectChatEntryId, entry }`, or bare `ProjectChatEntry`). */
+export function normalizeProjectChatList(raw: unknown): { id: string; entry: ProjectChatEntry }[] {
+  if (!Array.isArray(raw)) return []
+  const items: { id: string; entry: ProjectChatEntry }[] = []
+  for (let index = 0; index < raw.length; index++) {
+    const item = raw[index]
+    if (!isRecord(item)) continue
+    const candidate = 'entry' in item && isRecord(item.entry) ? item.entry : item
+    const parsed = projectChatEntrySchema.safeParse(candidate)
+    if (!parsed.success) continue
+    const id = typeof item.projectChatEntryId === 'string'
+      ? item.projectChatEntryId
+      : typeof item.id === 'string'
+        ? item.id
+        : `stored-${index}`
+    items.push({ id, entry: parsed.data })
+  }
+  return items
+}
+
+export function desktopProjectChatTransport(invoke: DesktopInvoke = call): ProjectChatTransport {
+  return {
+    async list(projectId, signal) {
+      if (signal.aborted) throw makeAbortError()
+      const raw = await invoke<unknown[]>('listProjectChat', { projectId })
+      if (signal.aborted) throw makeAbortError()
+      return normalizeProjectChatList(raw)
+    },
+    async append(projectId, entries) {
+      for (const { id, entry } of entries) {
+        await invoke<unknown>('appendProjectChat', { projectId, id, entry })
+      }
+    },
+    async remove(projectId, entryId) {
+      await invoke<void>('removeProjectChatEntry', { projectId, entryId })
+    },
+    async updateProposal(projectId, entryId, status) {
+      await invoke<unknown>('updateProjectChatProposal', { projectId, entryId, status })
+    },
+    async clear(projectId) {
+      await invoke<void>('clearProjectChat', { projectId })
+    },
+  }
+}
+
+export function desktopSchemaChatTransport(options: {
+  projectId: string
+  getCurrentSchema: () => SavedSchemaDefinition | null
+  hasExtraction: () => boolean
+  projectChat?: ProjectChatTransport
+  invoke?: DesktopInvoke
+}): SchemaChatTransport {
+  const invoke = options.invoke ?? call
+  return {
+    disableRecovery: true,
+    projectChat: options.projectChat ?? desktopProjectChatTransport(invoke),
+    async chat(context, message, signal, operationId, history, offer) {
+      const currentSchema = options.getCurrentSchema()
+      const raw = await runCancellableOperation(invoke, operationId, signal, () =>
+        invoke<unknown>('schemaChat', {
+          projectId: context.projectContextId || options.projectId,
+          message,
+          history,
+          activeSourceRevisionId: context.sourceRepresentationRevisionId,
+          ...(currentSchema ? { currentSchema } : {}),
+          hasExtraction: options.hasExtraction(),
+          ...(offer ? { offer } : {}),
+          operationId,
+        }),
+      )
+      return schemaChatReplySchema.parse(raw) as SchemaChatReply
+    },
+    async edit(context, instruction, signal, operationId, history, offer, direct, where) {
+      const currentSchema = options.getCurrentSchema()
+      if (!currentSchema) throw new Error('No template is open to edit.')
+      const raw = await runCancellableOperation(invoke, operationId, signal, () =>
+        invoke<unknown>('editSchema', {
+          projectId: context.projectContextId || options.projectId,
+          instruction,
+          currentSchema,
+          history,
+          ...(context.sourceRepresentationRevisionId
+            ? { activeSourceRevisionId: context.sourceRepresentationRevisionId }
+            : {}),
+          ...(offer ? { offer } : {}),
+          ...(direct ? { direct } : {}),
+          ...(where ? { where } : {}),
+          operationId,
+        }),
+      )
+      return schemaEditResponseSchema.parse(raw) as SchemaEditResponse
+    },
+    async cancelOperation(operationId) {
+      await invoke<void>('cancelOperation', { operationId })
+    },
+  }
+}
+
+/** Normalizes either Studio's `ResultCorrectionProposal` or a `{ changes, answer, misfitTemplateChange }` shape. */
+export function normalizeResultCorrectionProposal(
+  raw: unknown,
+  fallbackTarget: { extractionId: string; snapshotVersion: number | null },
+): ResultCorrectionProposal {
+  const direct = resultCorrectionProposalSchema.safeParse(raw)
+  if (direct.success) return direct.data
+  if (!isRecord(raw)) throw new Error('The model returned an unexpected response format.')
+  const rawList = Array.isArray(raw.corrections)
+    ? raw.corrections
+    : Array.isArray(raw.changes)
+      ? raw.changes
+      : []
+  const corrections = rawList.flatMap(item => {
+    const parsed = proposedCorrectionSchema.safeParse(item)
+    return parsed.success ? [parsed.data] : []
+  })
+  const reply = typeof raw.reply === 'string'
+    ? raw.reply
+    : typeof raw.answer === 'string'
+      ? raw.answer
+      : null
+  const dropped = Array.isArray(raw.dropped) ? raw.dropped.filter((x): x is string => typeof x === 'string') : []
+  const templateChange = typeof raw.templateChange === 'string'
+    ? raw.templateChange
+    : typeof raw.misfitTemplateChange === 'string'
+      ? raw.misfitTemplateChange
+      : null
+  const rerun = typeof raw.rerun === 'string' ? raw.rerun : null
+  const extractionId = typeof raw.extractionId === 'string' && raw.extractionId ? raw.extractionId : fallbackTarget.extractionId
+  const snapshotVersion = typeof raw.snapshotVersion === 'number' && raw.snapshotVersion > 0
+    ? raw.snapshotVersion
+    : (fallbackTarget.snapshotVersion ?? 1)
+  return {
+    extractionId,
+    snapshotVersion,
+    corrections,
+    reply,
+    dropped,
+    templateChange,
+    rerun,
+  }
+}
+
+export function desktopResultCorrectionsTransport(options: {
+  projectId: string
+  invoke?: DesktopInvoke
+}): ResultCorrectionsTransport {
+  const invoke = options.invoke ?? call
+  return {
+    async propose(target, message, signal, operationId, history, view) {
+      const raw = await runCancellableOperation(invoke, operationId, signal, () =>
+        invoke<unknown>('proposeCorrections', {
+          projectId: options.projectId,
+          extractionId: target.extractionId,
+          ...(target.snapshotVersion != null ? { snapshotVersion: target.snapshotVersion } : {}),
+          instruction: message,
+          history,
+          ...(view ? { view } : {}),
+          operationId,
+        }),
+      )
+      return normalizeResultCorrectionProposal(raw, target)
+    },
+    async saveValue(proposal, correction) {
+      // Desktop Reviews.decide checks monotonic project-wide revision; read current page and verify
+      // the target value's own revision before committing so multi-correction batches succeed cleanly.
+      const page = await invoke<Page>('review', {
+        id: proposal.extractionId,
+        version: proposal.snapshotVersion,
+      })
+      const targetValue = page.values.find(value => value.id === correction.valueId)
+      if (!targetValue) throw new Error('Value is no longer present in this snapshot.')
+      const lastCorrection = targetValue.correction ?? targetValue.historicalCorrection
+      const currentValueRevision =
+        lastCorrection && typeof lastCorrection === 'object' && 'revision' in lastCorrection && typeof lastCorrection.revision === 'number'
+          ? lastCorrection.revision
+          : 0
+      if (currentValueRevision > correction.expectedRevision) {
+        throw new Error('Another view saved a newer correction.')
+      }
+      const decision: Decision = correction.action === 'EDITED'
+        ? { action: 'EDITED', value: correction.value }
+        : { action: 'REJECTED' }
+      try {
+        await invoke<Page>('decide', {
+          id: proposal.extractionId,
+          version: page.version,
+          revision: page.revision,
+          valueId: correction.valueId,
+          decision,
+        })
+      } catch (reason) {
+        throw new Error(explainDesktopError(reason))
+      }
+    },
+    async cancel(operationId) {
+      await invoke<void>('cancelOperation', { operationId })
+    },
+  }
+}
+
+/** Encodes binary workbook bytes to base64 in safe chunks (up to 5 MiB without stack overflow). */
+export function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000
+  let binary = ''
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const slice = bytes.subarray(offset, offset + chunkSize)
+    binary += String.fromCharCode(...slice)
+  }
+  return btoa(binary)
+}
+
+export function desktopPreviewWorkbook(invoke: DesktopInvoke = call): PreviewWorkbook {
+  return async (file, worksheet, headerRow, signal) => {
+    if (signal.aborted) throw makeAbortError()
+    if (file.size > IMPORT_LIMITS.compressed || !/\.xlsx$/i.test(file.name)) {
+      throw new Error('Choose an .xlsx workbook of at most 5 MiB.')
+    }
+    const buffer = await file.arrayBuffer()
+    if (signal.aborted) throw makeAbortError()
+    const base64 = bytesToBase64(new Uint8Array(buffer))
+    try {
+      const result = await invoke<{ worksheets: string[]; columns: ImportColumn[] }>('previewSchemaImport', {
+        filename: file.name,
+        base64,
+        worksheet,
+        headerRow,
+      })
+      if (signal.aborted) throw makeAbortError()
+      return result
+    } catch (reason) {
+      if (isCancelledError(reason)) throw makeAbortError()
+      throw new Error(explainDesktopError(reason))
+    }
+  }
+}
+
+export type DesktopGenerateSchemaResult = {
+  template: Record<string, unknown>
+  fieldDescriptions: FieldNote[]
+  sourceCoverage: SourceCoverage | null
+  summary: string
+  target?: Target
+}
+
+/**
+ * Calls Desktop's PDF-grounded `generateSchema` IPC with `operationId` + `AbortSignal` cancellation
+ * and converts the returned `SavedSchemaDefinition` into Studio's `{ template, fieldDescriptions, sourceCoverage }`.
+ */
+export async function desktopGenerateSchema(
+  params: {
+    projectId: string
+    sourceRevisionIds: readonly string[]
+    instructions?: string
+    extractionSchemaId?: string
+    baseRevisionId?: string
+    recordScope?: RecordScope | null
+    operationId: string
+    signal?: AbortSignal
+  },
+  invoke: DesktopInvoke = call,
+): Promise<DesktopGenerateSchemaResult> {
+  const raw = await runCancellableOperation(invoke, params.operationId, params.signal, () =>
+    invoke<{
+      definition?: SavedSchemaDefinition
+      template?: Record<string, unknown>
+      fieldDescriptions?: FieldNote[]
+      summary?: string
+      sourceCoverage?: SourceCoverage | null
+      target?: Target
+    }>('generateSchema', {
+      projectId: params.projectId,
+      sourceRevisionIds: [...params.sourceRevisionIds],
+      ...(params.instructions?.trim() ? { instructions: params.instructions.trim() } : {}),
+      ...(params.extractionSchemaId ? { extractionSchemaId: params.extractionSchemaId } : {}),
+      ...(params.baseRevisionId ? { baseRevisionId: params.baseRevisionId } : {}),
+      ...(params.recordScope ? { recordScope: params.recordScope } : {}),
+      operationId: params.operationId,
+    }),
+  )
+
+  let template: Record<string, unknown>
+  let fieldDescriptions: FieldNote[]
+  if (raw.definition) {
+    template = schemaDefinitionToTemplate(raw.definition)
+    fieldDescriptions = enumerateFieldPaths(raw.definition.schemaNodes)
+      .filter(({ node }) => !node.children && typeof node.description === 'string' && node.description.trim().length > 0)
+      .map(({ path, node }) => ({ path: [...path], description: node.description!.trim() }))
+  } else if (raw.template && isRecord(raw.template)) {
+    template = raw.template
+    fieldDescriptions = Array.isArray(raw.fieldDescriptions) ? raw.fieldDescriptions : []
+  } else {
+    throw new Error(explainDesktopError('invalid_model_output'))
+  }
+
+  let sourceCoverage = raw.sourceCoverage ?? null
+  if (
+    sourceCoverage &&
+    sourceCoverage.complete === false &&
+    !sourceCoverage.sourceRepresentationRevisionId &&
+    params.sourceRevisionIds.length === 1
+  ) {
+    sourceCoverage = { ...sourceCoverage, sourceRepresentationRevisionId: params.sourceRevisionIds[0] }
+  }
+
+  return {
+    template,
+    fieldDescriptions,
+    sourceCoverage,
+    summary: raw.summary ?? 'Generated template',
+    target: raw.target,
+  }
+}

@@ -534,6 +534,9 @@ export type SchemaEditorController = {
     schemaRevisionId: string,
   ): Promise<AcknowledgedSchemaRevision>
 
+  /** Reads one Schema Revision through this controller's persistence adapter. */
+  readRevision?: (schemaRevisionId: string, signal?: AbortSignal) => Promise<SchemaRevision>
+
   requestModelEdit(): Promise<SchemaModelContext>
   reloadCurrent(): AcknowledgedSchemaRevision | null
   reconcileServerState(
@@ -631,6 +634,8 @@ export function createSchemaEditorController(
       head: { revision: ReconcilableServerRevision; name?: string | null } | null,
       previousSchemaId: string | null,
     ) => void
+    /** Optional revision reader exposed on the controller for diffing and run-template checks. */
+    readRevision?: (schemaRevisionId: string, signal?: AbortSignal) => Promise<SchemaRevision>
   } = {},
 ): SchemaEditorController {
   const historyLimit = options.historyLimit ?? 20
@@ -1416,6 +1421,8 @@ export function createSchemaEditorController(
         if (!disposed) publish()
       }
     },
+
+    ...(options.readRevision ? { readRevision: options.readRevision } : {}),
 
     async requestModelEdit() {
       const revision = await this.prepareUse()

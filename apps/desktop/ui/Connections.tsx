@@ -16,7 +16,7 @@ import type {
   CodexLoginStartResult,
 } from '../src/transport.ts'
 import { call } from './native.ts'
-import { explain, formatBytes, isCodexRuntimeUsable, providers, useSession } from './session.ts'
+import { effectiveRoleSource, explain, formatBytes, isCodexRuntimeUsable, providers, useSession } from './session.ts'
 
 const roles = { chat: 'Chat', schema: 'Template suggestions', extract: 'Extraction' }
 const credentials = { none: 'No API key', session: 'Session only', remembered: 'System keychain', forgotten: 'Removal pending' }
@@ -30,10 +30,17 @@ export type CodexCatalogState =
   | { phase: 'done'; result: CodexCatalogResult }
   | { phase: 'error' }
 
+export type HttpModelsState =
+  | { phase: 'idle' }
+  | { phase: 'loading' }
+  | { phase: 'done'; models: { id: string }[] }
+  | { phase: 'error'; message: string }
+
 type Invoke = <T>(method: string, params?: object) => Promise<T>
 
 const AUTH_ERROR_CODES = new Set<CodexAuthErrorCode>([
   'codex_login_failed',
+  'codex_platform_blocked',
   'keyring_unavailable',
   'provider_unavailable',
   'credential_rejected',
@@ -363,12 +370,44 @@ export async function pollCodexAuthStatus(
   return { auth }
 }
 
+export async function fetchHttpModels(
+  invoke: Invoke,
+  params: { providerId: 'openai' | 'openai-compatible'; baseUrl?: string; apiKey?: string },
+  currentModel: string,
+): Promise<{ state: HttpModelsState; model: string }> {
+  try {
+    const models = await invoke<{ id: string }[]>('listModels', {
+      providerId: params.providerId,
+      ...(params.baseUrl?.trim() ? { baseUrl: params.baseUrl.trim() } : {}),
+      ...(params.apiKey?.trim() ? { apiKey: params.apiKey.trim() } : {}),
+    })
+    if (!Array.isArray(models) || models.length === 0) {
+      return { state: { phase: 'done', models: [] }, model: currentModel }
+    }
+    const selected = currentModel && models.some(m => m.id === currentModel)
+      ? currentModel
+      : models[0]!.id
+    return { state: { phase: 'done', models }, model: selected }
+  } catch (reason) {
+    return {
+      state: { phase: 'error', message: explain(reason) },
+      model: currentModel,
+    }
+  }
+}
+
 export async function saveAndAssignConnection(
   invoke: Invoke,
   spec: Spec,
+  existingRoles?: Partial<Record<Role, Target | undefined>>,
 ): Promise<Target> {
   const target = await invoke<Target>('addConnection', spec)
-  await invoke('assign', { extract: target.id })
+  const assignment: Partial<Record<Role, string>> = {
+    extract: target.id,
+    ...(!existingRoles?.chat ? { chat: target.id } : {}),
+    ...(!existingRoles?.schema ? { schema: target.id } : {}),
+  }
+  await invoke('assign', assignment)
   return target
 }
 
@@ -930,6 +969,7 @@ export type NewConnectionProps = {
   initialProvider?: Spec['provider']
   controlledProvider?: Spec['provider']
   initialCatalog?: CodexCatalogState
+  initialHttpModels?: HttpModelsState
   initialModel?: string
   initialAuth?: CodexAuthStatus
   title?: string
@@ -942,6 +982,7 @@ export function NewConnection({
   initialProvider = 'codex-cli',
   controlledProvider,
   initialCatalog = { phase: 'loading' },
+  initialHttpModels = { phase: 'idle' },
   initialModel = '',
   initialAuth,
   title = 'New connection',
@@ -958,6 +999,9 @@ export function NewConnection({
   const [ring, setRing] = useState('checking'), [attempt, retry] = useState(0)
   const [codexState, setCodexState] = useState<CodexCatalogState>(initialCatalog)
   const [codexModel, setCodexModel] = useState(initialModel)
+  const [httpModels, setHttpModels] = useState<HttpModelsState>(initialHttpModels)
+  const [httpModel, setHttpModel] = useState(initialModel)
+  const [manualModelMode, setManualModelMode] = useState(false)
   const [codexAttempt, setCodexAttempt] = useState(0)
   const [codexAuth, setCodexAuth] = useState<CodexAuthStatus>(() => deriveInitialCodexAuth(initialCatalog, initialAuth))
   const [authBusy, setAuthBusy] = useState(false)
@@ -967,14 +1011,18 @@ export function NewConnection({
 
   const codexModelRef = useRef(codexModel)
   codexModelRef.current = codexModel
+  const httpModelRef = useRef(httpModel)
+  httpModelRef.current = httpModel
   const mountedRef = useRef(true)
   const loginInFlightRef = useRef(false)
   const pendingLoginRef = useRef(codexAuth.state === 'pending')
   pendingLoginRef.current = provider === 'codex-cli' && (codexAuth.state === 'pending' || loginInFlightRef.current)
   const authGenerationRef = useRef(0)
   const catalogGenerationRef = useRef(0)
+  const httpModelsGenRef = useRef(0)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
+  const baseUrlInput = useRef<HTMLInputElement>(null)
   const password = useRef<HTMLInputElement>(null), remember = useRef<HTMLInputElement>(null)
   function clear() {
     if (password.current) password.current.value = ''
@@ -1221,6 +1269,25 @@ export function NewConnection({
   const codexModels = codexRuntimeReady && codexState.phase === 'done' && codexState.result.status === 'ready' ? codexState.result.models : []
   const codexMessage = provider === 'codex-cli' && codexRuntimeReady ? codexCatalogMessage(codexState) : null
   const submitEnabled = canSubmitConnection(provider, codexState, codexModel, codexRuntimeReady, codexAuth.state, authBusy)
+  const httpDiscovered = httpModels.phase === 'done' ? httpModels.models : []
+  const useHttpDropdown = provider !== 'codex-cli' && !manualModelMode && httpDiscovered.length > 0
+
+  async function loadHttpModels() {
+    if (provider === 'codex-cli') return
+    const generation = ++httpModelsGenRef.current
+    const baseUrl = provider === 'openai-compatible' ? baseUrlInput.current?.value.trim() : undefined
+    const apiKey = password.current?.value.trim() || undefined
+    setHttpModels({ phase: 'loading' })
+    const { state, model } = await fetchHttpModels(
+      call,
+      { providerId: provider, baseUrl, apiKey },
+      httpModelRef.current,
+    )
+    if (!mountedRef.current || httpModelsGenRef.current !== generation) return
+    setHttpModels(state)
+    setManualModelMode(state.phase !== 'done' || state.models.length === 0)
+    if (model) setHttpModel(model)
+  }
   const codexSelectPlaceholder = !codexRuntimeReady
     ? (!codexRuntime?.supported
       ? 'Codex CLI unavailable on this platform'
@@ -1243,14 +1310,15 @@ export function NewConnection({
       const persist = ring === 'available' && !!remember.current?.checked
       clear()
       const fields = new FormData(form)
-      const model = provider === 'codex-cli' ? codexModel : String(fields.get('model') ?? '').trim()
+      const model = provider === 'codex-cli' ? codexModel : (httpModel.trim() || String(fields.get('model') ?? '').trim())
       const baseUrl = fields.get('url') ? String(fields.get('url')) : undefined
       void work('Saving connection…', async () => {
-        const saved = await saveAndAssignConnection(call, { provider, model, baseUrl, apiKey, remember: persist })
+        const saved = await saveAndAssignConnection(call, { provider, model, baseUrl, apiKey, remember: persist }, data.roles)
         // form.reset() also reverts the controlled provider to the first option.
+        setHttpModel('')
         for (const input of form.querySelectorAll<HTMLInputElement>('input[name=model], input[name=url]')) input.value = ''
         onSaved?.(saved)
-        return 'Connection saved for new extractions.'
+        return 'Connection saved.'
       })
     }}>
       <div className="grid gap-2.5 sm:grid-cols-2">
@@ -1276,6 +1344,10 @@ export function NewConnection({
               }
             }
             clear()
+            httpModelsGenRef.current += 1
+            setHttpModels({ phase: 'idle' })
+            setHttpModel('')
+            setManualModelMode(false)
             setRing('checking')
             if (controlledProvider === undefined) setUncontrolledProvider(next)
             onProviderChange?.(next)
@@ -1317,16 +1389,71 @@ export function NewConnection({
             </Button>
           </div>
         ) : (
-          <ConnectionField label="Model">
-            <input key={provider} className={FIELD_CLASS} name="model" placeholder="Model ID" required spellCheck={false} maxLength={256} onChange={clear} />
-          </ConnectionField>
+          <div className="flex items-end gap-2">
+            <div className="min-w-0 flex-1">
+              <ConnectionField label="Model">
+                {useHttpDropdown ? (
+                  <select
+                    className={FIELD_CLASS}
+                    name="model"
+                    aria-label="Model"
+                    value={httpModel}
+                    onChange={event => setHttpModel(event.target.value)}
+                    required
+                  >
+                    {httpDiscovered.map(m => (
+                      <option key={m.id} value={m.id}>{m.id}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    key={provider}
+                    className={FIELD_CLASS}
+                    name="model"
+                    placeholder="Model ID"
+                    value={httpModel}
+                    onChange={event => setHttpModel(event.target.value)}
+                    required
+                    spellCheck={false}
+                    maxLength={256}
+                  />
+                )}
+              </ConnectionField>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              disabled={httpModels.phase === 'loading'}
+              onClick={() => void loadHttpModels()}
+            >
+              {httpModels.phase === 'loading' ? 'Loading…' : 'Fetch models'}
+            </Button>
+            {httpDiscovered.length > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setManualModelMode(mode => !mode)}
+              >
+                {manualModelMode ? 'Choose from list' : 'Enter manually'}
+              </Button>
+            )}
+          </div>
         )}
       </div>
+      {provider !== 'codex-cli' && httpModels.phase === 'loading' && (
+        <p role="status" className="text-ink-muted">Checking available models from /models…</p>
+      )}
+      {provider !== 'codex-cli' && httpModels.phase === 'error' && (
+        <p role="alert" className="text-danger">{httpModels.message} Enter the model ID manually.</p>
+      )}
+      {provider !== 'codex-cli' && httpModels.phase === 'done' && httpDiscovered.length === 0 && (
+        <p role="status" className="text-ink-muted">No models returned by /models. Enter the model ID manually.</p>
+      )}
       {provider !== 'codex-cli' && (
         <div key={provider} className="space-y-2.5">
           {provider === 'openai-compatible' ?
             <ConnectionField label="Base URL">
-              <input name="url" type="url" className={FIELD_CLASS} placeholder="https://…/v1" spellCheck={false} maxLength={2048} required onChange={clear} />
+              <input ref={baseUrlInput} name="url" type="url" className={FIELD_CLASS} placeholder="https://…/v1" spellCheck={false} maxLength={2048} required />
             </ConnectionField> :
             <p>OpenAI · <code>https://api.openai.com/v1/chat/completions</code></p>}
           <ConnectionField label={provider === 'openai' ? 'API key' : 'API key (optional)'}>
@@ -1373,13 +1500,14 @@ export function NewConnection({
     </>}
     <div className="flex flex-wrap items-center gap-2">
       <Button type="submit" form={formId} variant="positive" disabled={!submitEnabled || !!busy}>{submitLabel}</Button>
-      <p>Saving sets this model for new extractions.</p>
+      <p>Saving sets this model for extraction, and for chat and template suggestions if unset.</p>
     </div>
   </div>
 }
 
 export function RoleAssignmentsSection() {
-  const { data: { connections, roles: assigned }, busy, work } = useSession()
+  const { data, busy, work } = useSession()
+  const { connections, roles: assigned } = data
   if (!connections.length) return null
   const assign = (changes: Partial<Record<Role, string | null>>) =>
     work('Updating models…', () => call('assign', changes))
@@ -1387,17 +1515,34 @@ export function RoleAssignmentsSection() {
     <section className="space-y-2 border-t border-line pt-3">
       <h3 className="text-content font-bold text-ink">Models for new work</h3>
       <div className="grid gap-2.5 sm:grid-cols-3">
-        {(Object.keys(roles) as Role[]).map(role => <ConnectionField key={role} label={roles[role]}>
-          <select className={FIELD_CLASS} aria-label={roles[role]} value={assigned[role]?.id ?? ''}
-            disabled={!!busy}
-            onChange={event => assign({ [role]: event.target.value || null })}>
-            <option value="">None</option>
-            {connections.map((t, i) => t.credential !== 'forgotten' &&
-              <option value={t.id} key={t.id}>{i + 1} · {t.model} · {t.baseUrl}</option>)}
-          </select>
-        </ConnectionField>)}
+        {(Object.keys(roles) as Role[]).map(role => {
+          const source = effectiveRoleSource(data, role)
+          const emptyLabel = source.kind === 'chat'
+            ? 'Follows Chat'
+            : source.kind === 'extract'
+              ? 'Follows Extraction'
+              : 'None'
+          return (
+            <div key={role} className="min-w-0">
+              <ConnectionField label={roles[role]}>
+                <select className={FIELD_CLASS} aria-label={roles[role]} value={assigned[role]?.id ?? ''}
+                  disabled={!!busy}
+                  onChange={event => assign({ [role]: event.target.value || null })}>
+                  <option value="">{emptyLabel}</option>
+                  {connections.map((t, i) => t.credential !== 'forgotten' &&
+                    <option value={t.id} key={t.id}>{i + 1} · {t.model} · {t.baseUrl}</option>)}
+                </select>
+              </ConnectionField>
+              {!assigned[role] && source.kind !== 'none' && source.target && (
+                <p className="mt-1 truncate text-[11px] text-ink-muted" title={`${emptyLabel} (${source.target.model})`}>
+                  {emptyLabel} · {source.target.model}
+                </p>
+              )}
+            </div>
+          )
+        })}
       </div>
-      <p>Existing runs keep their original settings.</p>
+      <p>Unset roles fall back automatically: Template suggestions → Chat → Extraction. Existing runs keep their original settings.</p>
     </section>
   )
 }

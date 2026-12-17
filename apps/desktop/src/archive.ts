@@ -1,18 +1,51 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   closeSync, constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   readdirSync, readSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs'
 import { basename, dirname, isAbsolute, join, parse, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { tables as advice } from './advice.ts'
 import { ddl as connections } from './connections.ts'
-import { tables as library, flush, isDocumentName, verify } from './library.ts'
+import {
+  extractionSchemaDdl, flush, isDocumentName, schemaRevisionDdl, tables as library, verify,
+} from './library.ts'
+import { PROJECT_CHAT_TEXT_LIMIT, tables as projectChat } from './project-chat.ts'
 import { schema as queue, verifyCheckpoints } from './queue.ts'
 import { tables as reviews } from './reviews.ts'
 
 class ArchiveError extends Error {}
 function invalid(): never { throw new ArchiveError('invalid_archive') }
+
+export const CURRENT_VERSION = 4
+
+export const legacyLibraryV1 = `
+CREATE TABLE IF NOT EXISTS project(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL CHECK(length(trim(name))>0)
+) STRICT;
+CREATE TABLE IF NOT EXISTS document(
+  id TEXT PRIMARY KEY, projectId TEXT NOT NULL REFERENCES project ON DELETE CASCADE,
+  name TEXT NOT NULL, sha256 TEXT NOT NULL CHECK(length(sha256)=64), UNIQUE(projectId,sha256)
+) STRICT;
+CREATE TABLE IF NOT EXISTS source_revision(
+  ordinal INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, documentId TEXT NOT NULL REFERENCES document ON DELETE CASCADE,
+  generation TEXT NOT NULL, digest TEXT NOT NULL CHECK(length(digest)=64), manifest TEXT NOT NULL CHECK(length(manifest)=64),
+  info TEXT NOT NULL CHECK(json_valid(info)),
+  UNIQUE(documentId,generation)
+) STRICT;
+CREATE TABLE IF NOT EXISTS schema_revision(
+  ordinal INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, projectId TEXT NOT NULL REFERENCES project ON DELETE CASCADE,
+  definition TEXT NOT NULL CHECK(json_valid(definition)), approved INTEGER NOT NULL DEFAULT 0 CHECK(approved IN (0,1))
+) STRICT;
+CREATE INDEX IF NOT EXISTS project_jobs ON job(project);
+CREATE INDEX IF NOT EXISTS project_schema ON schema_revision(projectId,ordinal);
+`
+
+export const legacyAdviceV2 = `
+CREATE TABLE IF NOT EXISTS advice(
+  ordinal INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, projectId TEXT NOT NULL REFERENCES project ON DELETE CASCADE,
+  body TEXT NOT NULL CHECK(json_valid(body))
+) STRICT;
+CREATE INDEX IF NOT EXISTS project_advice ON advice(projectId,ordinal);`
 
 export const preferencesDdl = `
 CREATE TABLE IF NOT EXISTS preference(
@@ -23,7 +56,8 @@ CREATE TABLE IF NOT EXISTS preference(
 // Compare the declared version against its complete schema, including indexes and triggers.
 function catalog(db: DatabaseSync, opening = false) {
   const version = db.prepare('PRAGMA user_version').get()?.user_version
-  if (version !== 0 && version !== 1 && version !== 2 && version !== 3) throw new ArchiveError('unsupported_version')
+  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4)
+    throw new ArchiveError('unsupported_version')
   if (db.prepare('PRAGMA application_id').get()?.application_id !== 0) invalid()
   const schema = (db: DatabaseSync) => db.prepare(
     "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE type<>'table' OR name NOT IN ('sqlite_stat1','sqlite_stat4') ORDER BY type,name"
@@ -33,9 +67,13 @@ function catalog(db: DatabaseSync, opening = false) {
   const expected = new DatabaseSync(':memory:')
   try {
     if (!opening || initialized || version !== 0) {
-      expected.exec(queue + library)
-      if (version === 2 || version === 3) expected.exec(advice)
-      if (version === 3) expected.exec(preferencesDdl)
+      if (version === CURRENT_VERSION) {
+        expected.exec(queue + library + projectChat + preferencesDdl)
+      } else {
+        expected.exec(queue + legacyLibraryV1)
+        if (version === 2 || version === 3) expected.exec(legacyAdviceV2)
+        if (version === 3) expected.exec(preferencesDdl)
+      }
       if (hasConnections) expected.exec(connections)
       if (actual.some(row => row.name === 'correction')) expected.exec(reviews)
     }
@@ -57,7 +95,7 @@ function check(db: DatabaseSync, mode: 'open' | 'copy' | 'deep' = 'deep') {
         !/^[a-f0-9]{64}$/.test(String(row.sha256))) invalid()
   }
   // Only moves and upgrades scan history. A unique (job,version) and these bounds prove contiguity.
-  if (!opening || version !== 3) {
+  if (!opening || version !== CURRENT_VERSION) {
     if (db.prepare('PRAGMA integrity_check(1)').get()?.integrity_check !== 'ok' ||
         db.prepare('PRAGMA foreign_key_check').get()) invalid()
     if (initialized && db.prepare(`SELECT 1 FROM job j LEFT JOIN checkpoint c ON c.job=j.id GROUP BY j.id
@@ -154,18 +192,92 @@ export function migrate(db: DatabaseSync) {
         const dir = join(root, name), stat = lstatSync(dir, { throwIfNoEntry: false })
         if (stat && (!stat.isDirectory() || !initialized && readdirSync(dir).length)) invalid()
       }
-      if (version !== 3) assets(rows, root)
+      if (version !== CURRENT_VERSION) assets(rows, root)
     }
-    if (version === 3) return
+    if (version === CURRENT_VERSION) return
     // Queue does not own the writer yet. Publish the entire schema and version together.
     try {
       db.exec('BEGIN IMMEDIATE')
       if (!db.isTransaction) invalid()
-      if (!initialized) db.exec(queue + library)
-      db.exec(advice + preferencesDdl)
-      db.exec('PRAGMA user_version=3')
+      if (!initialized) {
+        db.exec(queue + library + projectChat + preferencesDdl)
+      } else {
+        const now = new Date().toISOString()
+        db.exec(preferencesDdl)
+        db.exec(extractionSchemaDdl)
+        db.exec(projectChat)
+
+        // Rebuild schema_revision via rename-old + create-fresh-v4 so sqlite_schema matches fresh v4 verbatim
+        // while preserving every existing schema_revision.id UUID and ordinal.
+        const legacyRevisions = db.prepare(
+          'SELECT ordinal,id,projectId,definition,approved FROM schema_revision ORDER BY ordinal ASC'
+        ).all()
+        db.exec('ALTER TABLE schema_revision RENAME TO _legacy_schema_revision')
+        db.exec('DROP INDEX IF EXISTS project_schema')
+        db.exec(schemaRevisionDdl)
+
+        const insertTemplate = db.prepare(
+          'INSERT INTO extraction_schema(id,projectId,name,createdAt) VALUES(?,?,?,?)'
+        )
+        const insertRevision = db.prepare(`
+          INSERT INTO schema_revision(
+            ordinal,id,projectId,extractionSchemaId,revisionNumber,origin,summary,createdAt,sourceCoverage,definition,approved,stabilisedAt
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+        `)
+        const templateByProject = new Map<string, { id: string; nextNumber: number }>()
+        for (const row of legacyRevisions) {
+          const projectId = String(row.projectId)
+          let template = templateByProject.get(projectId)
+          if (!template) {
+            template = { id: randomUUID(), nextNumber: 1 }
+            if (insertTemplate.run(template.id, projectId, 'Extraction Template', now).changes !== 1) invalid()
+            templateByProject.set(projectId, template)
+          }
+          const approved = Number(row.approved) === 1 ? 1 : 0
+          const stabilisedAt = approved === 1 ? now : null
+          const res = insertRevision.run(
+            Number(row.ordinal),
+            String(row.id),
+            projectId,
+            template.id,
+            template.nextNumber++,
+            'researcher-edit',
+            'Migrated template revision',
+            now,
+            null,
+            String(row.definition),
+            approved,
+            stabilisedAt,
+          )
+          if (res.changes !== 1) invalid()
+        }
+        const migratedCount = Number(db.prepare('SELECT count(*) AS n FROM schema_revision').get()?.n ?? -1)
+        if (migratedCount !== legacyRevisions.length) invalid()
+        db.exec('DROP TABLE _legacy_schema_revision')
+
+        if (version === 2 || version === 3) {
+          const legacyAdvice = db.prepare('SELECT ordinal,id,projectId,body FROM advice ORDER BY ordinal ASC').all()
+          const insertChat = db.prepare('INSERT INTO project_chat(id,projectId,entry,createdAt) VALUES(?,?,?,?)')
+          for (const row of legacyAdvice) {
+            const projectId = String(row.projectId)
+            const body = JSON.parse(String(row.body)) as { question?: unknown; answer?: unknown }
+            const question = typeof body?.question === 'string' ? body.question.trim().slice(0, PROJECT_CHAT_TEXT_LIMIT) : ''
+            const answer = typeof body?.answer === 'string' ? body.answer.trim().slice(0, PROJECT_CHAT_TEXT_LIMIT) : ''
+            if (question) {
+              const entry = JSON.stringify({ kind: 'message', role: 'user', text: question })
+              if (insertChat.run(randomUUID(), projectId, entry, now).changes !== 1) invalid()
+            }
+            if (answer) {
+              const entry = JSON.stringify({ kind: 'message', role: 'assistant', text: answer })
+              if (insertChat.run(randomUUID(), projectId, entry, now).changes !== 1) invalid()
+            }
+          }
+          db.exec('DROP TABLE advice')
+        }
+      }
+      db.exec('PRAGMA user_version=' + CURRENT_VERSION)
       // Check the actual result even if SQLite ignored a statement without reporting an error.
-      if (catalog(db).version !== 3) invalid()
+      if (catalog(db).version !== CURRENT_VERSION || db.prepare('PRAGMA foreign_key_check').get()) invalid()
       db.exec('COMMIT')
       if (db.isTransaction) invalid()
     } finally { if (db.isTransaction) db.exec('ROLLBACK') }

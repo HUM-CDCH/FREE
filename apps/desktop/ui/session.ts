@@ -1,10 +1,58 @@
 import { createContext, useContext } from 'react'
+import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract'
 import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
-import type { Target } from '../src/connections.ts'
+import type { Role, Target } from '../src/connections.ts'
 import type { HardwareReport } from '../src/hardware.ts'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 
 export const providers = { 'codex-cli': 'Codex CLI', openai: 'OpenAI', 'openai-compatible': 'OpenAI compatible' }
+
+export type DesktopProjectSource = WorkspaceState['projectSources'][number] & {
+  documentId?: string
+}
+
+export type DesktopJobSummary = JobSummary & {
+  reviewed?: boolean
+}
+
+export type DesktopExtractionSchemaSummary = {
+  id: string
+  projectContextId: string
+  name: string
+  createdAt: string
+  latestRevisionId: string | null
+  latestRevisionNumber: number | null
+  latestOrigin: 'suggestion' | 'researcher-edit' | 'model-edit' | null
+  latestSummary: string | null
+  latestCreatedAt: string | null
+  latestStabilisedAt: string | null
+  latestFieldCount: number
+  hasStabilisedRevision: boolean
+  extractionCount: number
+}
+
+export type DesktopSchemaRecord = WorkspaceState['schemas'][number] & {
+  extractionSchemaId?: string
+  revisionNumber?: number
+  origin?: 'suggestion' | 'researcher-edit' | 'model-edit'
+  summary?: string
+  createdAt?: string
+  stabilisedAt?: string | null
+  sourceCoverage?: SourceCoverage | null
+}
+
+/**
+ * Additive view of WorkspaceState carrying Wave 2 P1 fields (`projectSources[].documentId`,
+ * `extractionSchemas`, `effectiveRoles`, and v4 `schemas` metadata) while remaining 100%
+ * compatible with the base `WorkspaceState` type.
+ */
+export type DesktopWorkspaceState = Omit<WorkspaceState, 'projectSources' | 'schemas' | 'jobs'> & {
+  projectSources: DesktopProjectSource[]
+  schemas: DesktopSchemaRecord[]
+  jobs: DesktopJobSummary[]
+  extractionSchemas?: DesktopExtractionSchemaSummary[]
+  effectiveRoles?: Partial<Record<Role, string | null>>
+}
 
 const errors: Record<string, string> = {
   download_busy: 'A download is in progress. Check PDF models.',
@@ -50,23 +98,46 @@ const errors: Record<string, string> = {
   unknown_call: 'The last request may have been billed. Check before resuming.',
   review_changed: 'There are more recent decisions. Open the latest results.',
   invalid_schema: 'Check the field types, descriptions and names in the template.',
+  missing_scope: 'Choose whether this template extracts one record per document or many records per document.',
   sample_required: 'Complete a trial with this template revision before approving it.',
   schema_unapproved: 'Review the trial results and approve this template first.',
+  schema_not_ready_to_stabilise: 'Complete and finalize a review on this template revision before approving it.',
+  revision_conflict: 'The template changed elsewhere. Reload the latest template and try again.',
+  extraction_schema_has_extractions: 'This template has extractions and cannot be deleted while those extractions exist.',
+  merge_input_too_large: 'The document is too large to combine into one template suggestion. Try a shorter document or fewer documents.',
+  model_output_truncated: 'The model response was cut off before finishing. Try a model with a larger output limit or simpler instructions.',
+  invalid_model_output: 'The model returned an unexpected response format. Try again or choose another model.',
+  schema_import_failed: 'Could not read this Excel workbook. Check that it is a valid .xlsx file without macros or encryption.',
+  unknown_operation: 'This operation is no longer running.',
   invalid_edit: 'This value does not match the field type.',
   unreviewed_values: 'Check the remaining values before finalizing.',
   extraction_not_drained: 'Wait for the extraction to finish saving.',
   terminal_extraction: 'This extraction has ended.',
   xlsx_cell_too_long: 'A value exceeds the XLSX cell limit. Export as CSV or JSON.',
-  export_failed: 'Choose a writable folder and the correct file extension.',
   service_unavailable: 'The local service is unavailable. Reopen FREE.',
   context_exceeded: 'The request exceeds the context size for this model.',
   reader_failed: 'Reading stopped. Check the PDF and resume from the last checkpoint.',
 }
-export const explain = (reason: unknown) => errors[reason instanceof Error ? reason.message : String(reason)] ?? 'Check the inputs and try again.'
+
+export const explain = (reason: unknown) =>
+  errors[reason instanceof Error ? reason.message : String(reason)] ?? 'Check the inputs and try again.'
+
+/** Explains known Desktop error codes while preserving already human-readable validation messages. */
+export function explainDesktopError(reason: unknown): string {
+  const code = reason instanceof Error ? reason.message : String(reason)
+  if (Object.hasOwn(errors, code)) return errors[code]!
+  if (reason instanceof Error && reason.message && !/^[a-z0-9_]+$/.test(reason.message)) {
+    return reason.message
+  }
+  return 'Check the inputs and try again.'
+}
+
 export type Work = (label: string, operation: () => Promise<void | string>) => Promise<boolean>
+
 export const Session = createContext<{
-  data: WorkspaceState
+  data: DesktopWorkspaceState
   work: Work
+  refresh?: () => void
   busy: string
   error: string
   notice: string
@@ -76,6 +147,7 @@ export const Session = createContext<{
   hardwareLoading?: boolean
   refreshHardware?: () => Promise<void>
 }>(null!)
+
 export const useSession = () => useContext(Session)
 
 const states = {
@@ -112,18 +184,64 @@ export function isCodexRuntimeUsable(runtime: CodexRuntimeSnapshot | null | unde
   return runtime.state === 'verifying' && runtime.operation?.phase === 'verify' && !!runtime.installedVersion
 }
 
-export function isCodexTargetUnavailable(data: WorkspaceState, target: Target | undefined): boolean {
+export function isCodexTargetUnavailable(data: DesktopWorkspaceState, target: Target | undefined): boolean {
   return !!target && target.provider === 'codex-cli' && !isCodexRuntimeUsable(data.codexRuntime)
 }
 
-export function destination(data: WorkspaceState, role: keyof WorkspaceState['roles']) {
-  const target = data.roles[role]
+/**
+ * Resolves the effective target for a role following P1 fallback rules:
+ * `schema → chat → extract`, `chat → extract`, `extract → undefined`.
+ * Prefers server-computed `effectiveRoles` when present, falling back to `roles`.
+ */
+export function effectiveRoleTarget(data: DesktopWorkspaceState, role: Role): Target | undefined {
+  const effectiveId = data.effectiveRoles?.[role]
+  if (effectiveId) {
+    const matched = data.connections.find(t => t.id === effectiveId)
+    if (matched) return matched
+  }
+  if (data.roles[role]) return data.roles[role]
+  if (role === 'schema') return data.roles.chat ?? data.roles.extract
+  if (role === 'chat') return data.roles.extract
+  return undefined
+}
+
+/** Describes whether a role is explicitly assigned or inheriting from Chat / Extraction. */
+export function effectiveRoleSource(
+  data: DesktopWorkspaceState,
+  role: Role,
+): { kind: 'explicit' | 'chat' | 'extract' | 'none'; target?: Target } {
+  const explicit = data.roles[role]
+  if (explicit) return { kind: 'explicit', target: explicit }
+  if (role === 'schema') {
+    if (data.roles.chat) return { kind: 'chat', target: data.roles.chat }
+    if (data.roles.extract) return { kind: 'extract', target: data.roles.extract }
+    const effective = effectiveRoleTarget(data, 'schema')
+    return effective ? { kind: 'extract', target: effective } : { kind: 'none' }
+  }
+  if (role === 'chat') {
+    if (data.roles.extract) return { kind: 'extract', target: data.roles.extract }
+    const effective = effectiveRoleTarget(data, 'chat')
+    return effective ? { kind: 'extract', target: effective } : { kind: 'none' }
+  }
+  return { kind: 'none' }
+}
+
+export function destination(data: DesktopWorkspaceState, role: Role) {
+  const target = effectiveRoleTarget(data, role)
   if (
     target &&
     target.credential !== 'forgotten' &&
     !data.sessionMissing.includes(target.id) &&
     !isCodexTargetUnavailable(data, target)
   ) return target
+}
+
+/** Stable `document.id` for a project source entry (falls back gracefully before Wave 2 adds `documentId`). */
+export function projectSourceDocumentId(
+  source: DesktopProjectSource,
+  revisionToDocumentId?: ReadonlyMap<string, string>,
+): string {
+  return source.documentId ?? revisionToDocumentId?.get(source.id) ?? source.id
 }
 
 export function formatBytes(bytes: number): string {

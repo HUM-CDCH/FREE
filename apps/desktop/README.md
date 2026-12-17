@@ -41,9 +41,9 @@ Open setup wizard**):
    confirmation), or click **Back** / **Skip for now**.
 
 Choose **Create your first project** to begin locally, or **Configure Codex**
-(or **Local archive → Configure models**) to manage connections. Import a PDF
-and create an Article or Unified Catalog template. Select a connection before
-testing a sample.
+(or **Local archive → Configure models**) to manage connections. Import a PDF,
+generate or build an Article or Unified Catalog template, and run single-document
+or pilot extractions directly before approving the template for full batch runs.
 
 For **Codex CLI**, the runtime binaries are **not** bundled in the installer.
 When you choose **Download Codex CLI** (in **Easy setup** Step 1 or **Configure
@@ -78,12 +78,18 @@ stores Codex session credentials in the OS system keychain
 fallback).
 
 **Configure models** also accepts **OpenAI** and **OpenAI compatible** Chat
-Completions endpoints with a manual model ID, alongside or instead of Codex.
-Use HTTPS for a remote key (loopback HTTP is permitted for local servers). The
-server must support structured JSON, token usage and the requested model ID;
-OpenAI-compatible endpoints have no model discovery or tokenizer endpoint
-requirement. Set the three role selectors (**Chat**, **Template suggestions**,
-**Extraction**) separately or select **Use for all**.
+Completions endpoints alongside or instead of Codex. Use HTTPS for a remote key
+(loopback HTTP is permitted for local servers). **Fetch models** discovers
+available models via `GET /models` and populates a dropdown while always falling
+back cleanly to manual model ID entry when discovery is unavailable or
+unsupported. Model aliases (such as `gpt-4o` returning a dated snapshot ID) are
+accepted, and OpenAI-compatible endpoints without structured-output support fall
+back cleanly to prompt-only JSON with client-side validation. Saving a
+connection assigns **Extraction** and fills any unassigned **Chat** or
+**Template suggestions** role automatically. Set the three role selectors
+(**Chat**, **Template suggestions**, **Extraction**) separately or select **Use
+for all**; unassigned roles inherit automatically (**Template suggestions → Chat
+→ Extraction**, and **Chat → Extraction**).
 
 API keys are session-only in memory by default. **Remember in system keychain**
 uses the OS keychain (`@napi-rs/keyring`) bound to the profile, connection,
@@ -93,22 +99,42 @@ restart. **Forget** revokes the connection and deletes any remembered key.
 The connection test sends “Title: Atlante” and a random challenge in the output
 schema. It verifies a real save and readback using an isolated in-memory SQLite
 database. This test precedes every extraction, including a resumed one.
-Check the model, endpoint, document names and schema before confirming.
-A remote model receives extracted text and source excerpts. Provider fees can
-apply. FREE will ask before repeating an unanswered extraction call after a crash.
+Once a connection is configured and assigned, explicit researcher-triggered chat,
+template generation/edit, result-correction, and extraction actions send directly
+to the assigned provider (matching the web UX). A remote model receives extracted
+text and source excerpts and provider fees can apply. FREE asks for explicit
+confirmation before resuming an interrupted extraction with an unanswered call
+(`unknown > 0`) or a changed/missing target.
 
 ## Templates and review
 
-Use **Create template** for a manual definition or **Project chat** to
-request advice. Each message has a separate preview. The selected provider
-receives only the approved message and instructions. **Reuse message**
-copies the chosen exchange into the draft. The local history belongs to the
-project. Delete the project to remove the history from the active archive.
+Each project supports multiple named templates with versioned revisions
+(`extraction_schema` and `schema_revision`) and a persistent **Project chat**
+(`project_chat`) stored in the local SQLite archive. Delete the project to remove
+its templates and chat history from the active archive.
 
-**Open draft** loads a proposal into the editor. Edits to a saved template create
-a new revision. Run **Try template** on one PDF. Check the sample and choose
-**Approve template** to enable the full extraction or a batch. A completed
-Catalog sample can contain zero entries.
+Open any PDF to work in the same docked right rail as the web Studio:
+
+- **Generate template** reads the parsed Markdown of the active PDF (with zero
+  or more optional instructions) to propose a nested schema with field notes,
+  supporting in-flight cancellation (**Stop generating**) and regeneration that
+  preserves field IDs and researcher-authored notes.
+- **Template (`SchemaPanel`)** supports inline auto-saved editing in **Fields**
+  and **Edit as code** views, inline **Record scope** selection, **Excel (.xlsx)
+  codebook import**, and **Template history** with historical revision preview
+  and revision diffs. You can also create, rename, inspect, compare, import, or
+  delete unreferenced templates from the project's **Templates** tab.
+- **Docked chat (`RailChat`)** stays accessible across Chat, Template, and
+  Results views for document Q&A, guided workflow steps, conversational template
+  edits with diff review, and chat-proposed result corrections applied directly
+  to the active review snapshot (all cancellable mid-flight).
+- **Single-document and pilot extraction before approval**: run single-document
+  or pilot (up to 5 documents) extractions before template approval. Complete
+  and **Finalize review** on an extraction using that template revision to
+  enable **Approve template** (first approval); later revisions of an already
+  approved template can be re-approved immediately. Full batch runs require an
+  approved template revision. A completed Catalog extraction can contain zero
+  entries.
 
 Select a value or a cell to inspect the supporting passage. Only a literal
 match on the selected path is shown as an exact citation. A highlighted
@@ -179,11 +205,10 @@ apps/desktop/python/.venv/Scripts/python.exe apps/desktop/test/measure_vram.py -
 
 Select **Local OCR** for scans and choose the **OCR model** if you want to override
 the active default for that import or reprocess. If **Local OCR** is off, FREE
-identifies unread pages. Choose **Read with OCR** to create a new source revision
-using the active OCR engine. Earlier jobs keep their own PDF and evidence.
-**PDF reading details** shows the recorded model, version, device and reason for
-CPU fallback. A compatible accelerator is used only if the installed runtime
-supports it.
+identifies unread pages on the project page. Choose **Reprocess** with **Local
+OCR** enabled to create a new source revision using the active OCR engine;
+earlier jobs keep their own PDF and evidence. A compatible accelerator is used
+only if the installed runtime supports it.
 
 Optional **CUDA** acceleration (**Download CUDA** in **PDF models**, or selectable
 in the **Setup wizard**) appears only on Windows and Linux x64 builds that include
@@ -196,10 +221,11 @@ the verified ZIP and the partial files left by a crash.
 FREE stores an independent PDF copy. Reading, reviewing and exporting existing
 results need no weights or network. For offline extraction, supply a local
 OpenAI-compatible model and select its loopback endpoint. No extraction model
-is bundled. Choose **Run all PDFs** after approving the template. Each
-document has independent pause, stop and resume controls. Pause waits for
-pending answers. Stop is permanent. Open **Local archive** and choose **Quit FREE** to suspend active work and
-close the application.
+is bundled. Open the project page and choose **Run extraction** after approving
+the template to run a batch over the remaining PDFs. Each document has
+independent pause, stop and resume controls. Pause waits for pending answers.
+Stop is permanent. Open **Local archive** and choose **Quit FREE** to suspend
+active work and close the application.
 
 ## Backups and recovery
 
@@ -228,11 +254,11 @@ pnpm --filter free-desktop checkpoints
 
 The optional native tests run in an interactive Windows session with the
 development build closed. The tests create separate directories under
-`apps/desktop/.scratch`. The model tests (`m1`, `advice`, `quit`) send only
+`apps/desktop/.scratch`. The model tests (`m1`, `chat`, `quit`) send only
 generated examples to Codex; they require a signed-in Codex session in the
 active `CODEX_HOME` and cached Docling weights (`notray` needs no Codex session
 or `FREE_TEST_MODEL`). In PowerShell, set `FREE_TEST_MODEL` to an accessible
-model ID before running them. For `advice` also set `FREE_TEST_CHAT_MODEL` and
+model ID before running them. For `chat` also set `FREE_TEST_CHAT_MODEL` and
 `FREE_TEST_SCHEMA_MODEL`. Choose three different Codex model IDs for this test.
 The `notray` test starts FREE on a private Windows desktop without Explorer,
 checks that closing minimizes it and reopens it with a second launch.
@@ -243,7 +269,7 @@ Set-Location apps/desktop
 cargo build --manifest-path src-tauri/Cargo.toml --locked --features custom-protocol
 python/.venv/Scripts/python.exe test/fixtures.py .scratch/fixtures
 node test/windows.mjs m1
-node test/windows.mjs advice
+node test/windows.mjs chat
 node test/windows.mjs quit
 node test/windows.mjs notray
 node --import tsx test/native-keyring.mts

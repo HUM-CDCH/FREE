@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { RecordScope, SchemaDefinition } from 'extraction/schema'
 import { diffSchemaRevisions, type SchemaRevisionDiff } from '../shared/schemaChanges'
 import type { SchemaRevision } from '../shared/schemaRevision.contract'
@@ -52,6 +52,7 @@ export function useSchemaRevisionDiff(options: {
   toRevisionId: string | null | undefined
   currentRevision?: InlineCurrentSchema | null
   preloadedRevisions?: ReadonlyMap<string, SchemaRevision> | null
+  loadRevision?: (schemaRevisionId: string, signal?: AbortSignal) => Promise<SchemaRevision>
 }): {
   loading: boolean
   error: string | null
@@ -66,7 +67,12 @@ export function useSchemaRevisionDiff(options: {
     toRevisionId,
     currentRevision,
     preloadedRevisions,
+    loadRevision,
   } = options
+  const loadRevisionRef = useRef(loadRevision)
+  useEffect(() => {
+    loadRevisionRef.current = loadRevision
+  })
 
   const lookup = (revisionId: string | null | undefined): SchemaRevision | null => {
     if (!revisionId) return null
@@ -108,7 +114,10 @@ export function useSchemaRevisionDiff(options: {
     const loadOne = async (revisionId: string): Promise<SchemaRevision> => {
       const existing = lookup(revisionId)
       if (existing) return existing
-      const rev = await getSchemaRevision(projectContextId, extractionSchemaId, revisionId, controller.signal)
+      const reader = loadRevisionRef.current
+      const rev = reader
+        ? await reader(revisionId, controller.signal)
+        : await getSchemaRevision(projectContextId, extractionSchemaId, revisionId, controller.signal)
       cacheSchemaRevision(projectContextId, rev)
       return rev
     }
