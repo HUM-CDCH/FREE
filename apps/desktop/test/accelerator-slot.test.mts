@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import { AcceleratorSlot } from '../src/accelerator-slot.ts'
-import { projectSourceInfo } from '../src/library.ts'
+import { backup, migrate } from '../src/archive.ts'
+import { Library, projectSourceInfo } from '../src/library.ts'
 import { Preparation } from '../src/preparation.ts'
+import { fixture } from './archive.mts'
 
 test('AcceleratorSlot serializes in strict FIFO order and ignores double release', async () => {
   const slot = new AcceleratorSlot()
@@ -163,4 +166,73 @@ test('projectSourceInfo strips hardware metadata and keeps only approved provena
     ocr: { model: 'surya', version: 'v2', device: 'cpu', fallback: 'gpu_low_memory' },
     incompletePages: [2],
   })
+})
+
+test('hardware metadata never enters SQLite source_revision.info or backups', async (t) => {
+  const base = fixture(t)
+  migrate(base.db)
+  const smuggledLib = new Library(base.q, base.root, async (pdfPath, runDir, ocr, ocrModel) => {
+    const parsed = await base.parse(pdfPath, runDir, ocr, ocrModel)
+    return {
+      ...parsed,
+      layout: {
+        model: 'heron',
+        version: 'v1',
+        device: 'cuda:0',
+        gpuUuid: 'GPU-SECRET-UUID-1234',
+        pciBus: '0000:01:00.0',
+      },
+      ocr: {
+        model: 'datalab-to/surya-ocr-2',
+        version: 'v2',
+        device: 'cpu',
+        fallback: 'gpu_low_memory',
+        serialNumber: 'SN-999999',
+      },
+      hardware: { adapters: [{ name: 'NVIDIA RTX 4090', luid: 'deadbeef' }] },
+      hostname: 'private-researcher-host',
+    }
+  })
+
+  const project = smuggledLib.create('Privacy check')
+  const source = await smuggledLib.importPDF(project.id, base.file, true, 'surya')
+
+  const rawRow = base.db.prepare('SELECT info FROM source_revision WHERE id=?').get(source.id) as { info: string }
+  for (const forbidden of [
+    'GPU-SECRET-UUID',
+    '0000:01:00.0',
+    'SN-999999',
+    'RTX 4090',
+    'deadbeef',
+    'private-researcher-host',
+    '"hardware"',
+  ]) {
+    assert.ok(!rawRow.info.includes(forbidden), `SQLite source_revision.info leaked ${forbidden}`)
+  }
+
+  const backupDir = join(base.root, '..', 'privacy-backup')
+  backup(base.db, base.root, backupDir)
+  const backupDb = new DatabaseSync(join(backupDir, 'archive.sqlite'))
+  try {
+    const backedRow = backupDb.prepare('SELECT info FROM source_revision WHERE id=?').get(source.id) as { info: string }
+    const parsedInfo = JSON.parse(backedRow.info)
+    assert.deepEqual(Object.keys(parsedInfo).sort(), ['digest', 'generation', 'incompletePages', 'layout', 'ocr'])
+    assert.deepEqual(parsedInfo.layout, { model: 'heron', version: 'v1', device: 'cuda:0' })
+    assert.deepEqual(parsedInfo.ocr, {
+      model: 'datalab-to/surya-ocr-2',
+      version: 'v2',
+      device: 'cpu',
+      fallback: 'gpu_low_memory',
+    })
+    const prefRows = backupDb.prepare('SELECT key, value FROM preference').all()
+    assert.equal(
+      prefRows.some(r => JSON.stringify(r).toLowerCase().includes('hardware')),
+      false,
+    )
+    const resultText = readFileSync(join(backupDir, 'runs', source.id, 'result', 'result.json'), 'utf8')
+    assert.equal(resultText.includes('GPU-SECRET-UUID'), false)
+    assert.equal(resultText.includes('RTX 4090'), false)
+  } finally {
+    backupDb.close()
+  }
 })

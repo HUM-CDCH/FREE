@@ -13,8 +13,11 @@ evidence-grounded extraction results and review them.
 
 The installed desktop application serves one researcher in a local OS profile.
 Release desktop builds bundle pinned Node.js 24 (with required MSVC 14 CRT
-libraries on Windows), Python 3.13 with locked CPU dependencies (Docling and
-Surya 2), and the pinned Codex runtime (`codex-app-server`) inside `runtime/`,
+libraries on Windows), Python 3.13 with locked PyTorch/Docling/`transformers`
+dependencies (CPU wheels on Windows/Linux x64 and built-in Metal/MPS GPU
+acceleration on macOS arm64; Surya 2 and Granite Docling v2 2B run locally via
+`transformers` using pinned weights downloaded only on explicit confirmation),
+and the pinned Codex runtime (`codex-app-server`) inside `runtime/`,
 requiring no manual CLI or toolchain prerequisites. The Windows installer keeps
 Tauri 2's online WebView2 bootstrapper when WebView2 is absent. Tauri locks its
 private archive and starts one TypeScript writer over inherited pipes. There is
@@ -27,7 +30,15 @@ confirmation before retry. A stopped extraction cannot be resumed.
 The desktop uses the same Article and Unified Catalog readers, schema and
 durable value contracts as the web service. Source files are copied locally.
 Layout and optional OCR run locally; local PDF model weights and optional CUDA
-downloads require explicit user confirmation and SHA-256 verification. Release
+downloads require explicit user confirmation and SHA-256 verification. Local
+GPU and memory detection runs strictly on-device inside an isolated native host
+helper (`free-hardware-1`, zero external CLIs, zero network or telemetry),
+stays in host memory only, never enters SQLite, `preference`, `source_revision.info`,
+backups, archives, exports, logs, or AI provider requests, and never starts a
+download without explicit user confirmation (user-initiated local diagnostic
+reports may append one coarse summary line such as `GPU nvidia, 12 GiB` or
+`GPU none` only from an already-ready cache entry, without serials, UUIDs,
+LUIDs, PCI bus addresses, or paths). Release
 builds fail closed if the bundled Codex package, manifest, or staged file
 checksums are missing or invalid, and never fall back to a global `codex`
 binary on `PATH`. Explicit consent precedes every remote send, and only the

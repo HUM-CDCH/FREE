@@ -30,11 +30,14 @@ Open setup wizard**):
    them to **Chat**, **Template suggestions**, and **Extraction** (or click
    **Use for all**), and click **Continue**—or click **Skip for now** to
    proceed to Step 2 and configure AI models later.
-2. **Step 2 of 2 · PDF parsing models**: select and download **Layout ·
-   Heron-101** (required for local PDF reading), **OCR · Surya 2** (default
-   local OCR engine), **OCR · Granite Docling v2 2B** (alternative local OCR
-   engine), and optional **CUDA** (when a signed runtime offer is present), or
-   click **Back** / **Skip for now**.
+2. **Step 2 of 2 · PDF parsing models**: review the local **This computer**
+   hardware summary, inspect source/revision/size details, and select and
+   download **Layout · Heron-101** (required for local PDF reading), **OCR ·
+   Surya 2** (default local OCR engine), **OCR · Granite Docling v2 2B**
+   (alternative local OCR engine), and optional **CUDA** (when a signed runtime
+   offer is present; pre-selected only on compatible NVIDIA GPUs with at least
+   5.5 GiB dedicated VRAM and still requiring explicit **Download selected**
+   confirmation), or click **Back** / **Skip for now**.
 
 Choose **Create your first project** to begin locally, or **Configure Codex**
 (or **Local archive → Configure models**) to manage connections. Import a PDF
@@ -108,18 +111,52 @@ wizard**) to select and download local PDF parsing models in one batch, or open
 - **Layout · Heron-101**: [Heron](https://huggingface.co/docling-project/docling-layout-heron-101)
   (307 MB), required for local PDF reading.
 - **OCR · Surya 2**: [Surya 2](https://huggingface.co/datalab-to/surya-ocr-2)
-  (1.37 GB), the default local OCR engine for scanned pages and missing text.
+  (1.37 GB), the default local OCR engine for scanned pages and missing text
+  (executed locally via `transformers` using pinned weights downloaded on
+  explicit confirmation).
 - **OCR · Granite Docling v2 2B**: [Granite Docling v2 2B](https://huggingface.co/ibm-granite/granite-docling-v2-2b)
-  (5.38 GB), an alternative local OCR engine.
+  (5.38 GB), an alternative local OCR engine (also executed via `transformers`
+  using pinned weights downloaded on explicit confirmation).
 
-Check the source, revision and size, then confirm each download. Repeat a download
+Check the source, revision and size (expand **Source & version details** in the
+wizard or inspect each card in **PDF models**), then confirm each download. Repeat a download
 (or use **Resume** / **Retry remaining**) to resume an interrupted transfer. In
 **PDF models**, installed components can be checked on demand with **Verify** or
 deleted with **Remove**, and **Active OCR engine** sets the default OCR model
 (**Surya 2** or **Granite Docling v2 2B**). FREE verifies SHA-256 against the
-bundled list before using these files. Weights live beside the archive, outside
-backups. A compatible existing Docling or Hugging Face cache also works. The
-reader itself runs offline.
+bundled list before using these files (including full SHA-256 tree verification
+for installed CUDA runtimes even when no GPU is attached). Weights live beside
+the archive, outside backups. A compatible existing Docling or Hugging Face
+cache also works. The reader itself runs offline.
+
+### Local hardware detection, VRAM guidance & AMD support
+
+FREE checks GPU and memory locally in an isolated native helper process (no
+external CLIs, no network, no telemetry; hardware facts stay in memory and never
+enter SQLite, backups, archives, exports, or AI requests). Both **Easy setup**
+and **PDF models** display a **This computer** summary (with **Check again** in
+**PDF models**) and provisional fit badges. **Surya 2** always remains the
+default OCR engine:
+
+- **NVIDIA GPUs (CUDA 13.0, compute capability ≥ 7.5, driver API ≥ 13000)**:
+  - `< 3.5 GiB` VRAM (or pre-Turing / `nouveau`): CUDA not advised; Surya 2 on CPU.
+  - `3.5–5.5 GiB` (4 GB class): CUDA optional (unchecked); Surya 2 fits tightly, Granite runs on CPU.
+  - `5.5–7.5 GiB` (6 GB class): CUDA recommended (pre-selected on fresh setup when offered, requiring explicit confirmation); Surya 2 on GPU, Granite runs on CPU.
+  - `7.5–11.5 GiB` (8–10 GB class): CUDA recommended; Granite tight on GPU (dense pages may fall back to CPU).
+  - `>= 11.5 GiB` (12+ GB class): CUDA recommended; both Surya 2 and Granite fit on GPU.
+- **Apple Silicon (macOS arm64)**: Metal/MPS GPU acceleration is built into the bundled PyTorch wheels (no accelerator download needed). Unified memory tiers: `8 GiB` (Surya 2 tight, Granite not recommended), `16–23 GiB` (Surya 2 recommended, Granite tight), `>= 24 GiB` (both fit on GPU).
+- **AMD & Intel GPUs (Phase 1)**: detected and shown honestly; FREE uses CPU processing on AMD and Intel GPUs in this release and recommends Surya 2. Optional Linux ROCm support is deferred to a future Phase 2 gated on locked PyTorch 2.14 ROCm wheels, `/dev/kfd` validation, MIOpen cache isolation, and 0-`GAP` license audits; Windows ROCm, DirectML, ONNX Runtime, Vulkan, and ZLUDA are out of scope.
+- **CPU-only / RAM tiers**: `< 8 GiB` RAM (Surya 2 recommended, Granite not recommended), `8–16 GiB` and `>= 16 GiB` (Surya 2 recommended, Granite runs slower on CPU).
+
+During PDF conversion, FREE releases GPU/MPS memory after layout before starting
+OCR, checks free CUDA memory (`gpu_low_memory` fast fallback to CPU), caps
+per-process CUDA memory on Windows to prevent silent WDDM shared-memory spill
+(`gpu_oom` fallback to CPU), and serializes accelerated conversions through a
+1-slot FIFO queue. Calibrate the provisional thresholds on real hardware with:
+
+```sh
+apps/desktop/python/.venv/Scripts/python.exe apps/desktop/test/measure_vram.py --dense
+```
 
 Select **Local OCR** for scans and choose the **OCR model** if you want to override
 the active default for that import or reprocess. If **Local OCR** is off, FREE
@@ -197,8 +234,9 @@ The keyring command writes a temporary synthetic key in the system keychain,
 checks access after restart and removes the entry. No test needs an existing
 API key. Never point a test at a researcher’s archive.
 
-Run `python/.venv/Scripts/python.exe test/test_cuda.py` and
-`python/.venv/Scripts/python.exe test/test_pdf.py` from `apps/desktop`
+Run `python/.venv/Scripts/python.exe test/test_cuda.py`,
+`python/.venv/Scripts/python.exe test/test_pdf.py`, and
+`python/.venv/Scripts/python.exe test/test_accelerator_device.py` from `apps/desktop`
 (or `python/.venv/bin/python` on Unix). Set `FREE_TEST_WEIGHTS=1` to include
 the actual synthetic PDFs with pre-cached external models. Network attempts
 fail the test.
@@ -244,8 +282,11 @@ pnpm --filter free-desktop bundle
 
 `pnpm --filter free-desktop bundle` runs `node build.mjs --bundle` and
 `node bundle.mjs` (Tauri release build with `src-tauri/tauri.release.conf.json`):
-- Stages `runtime/node`, `runtime/python` (Python 3.13 + locked CPU wheels
-  from `uv.lock`, including Docling and Surya 2), `runtime/codex`
+- Stages `runtime/node`, `runtime/python` (Python 3.13 + locked PyTorch,
+  Docling, and `transformers` wheels from `uv.lock`: CPU wheels on
+  Windows/Linux x64 and built-in MPS support on macOS arm64; Surya 2 and
+  Granite Docling v2 2B weights are downloaded separately on confirmation),
+  `runtime/codex`
   (`codex-app-server`, `codex-exec-server`, `rg`, Windows helpers,
   `codex-package.json`, and per-file SHA-256 digests in `runtime/versions.json`),
   `runtime/service`, and `runtime/licenses/`.
