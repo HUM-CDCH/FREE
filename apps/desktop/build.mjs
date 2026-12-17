@@ -161,7 +161,7 @@ function python(root, bundle, target) {
   } catch { throw Error('Python 3.13, the frozen desktop environment and the parsing_service sources are required.') }
   const { prefix, modules, wheels, packages } = info
   const base = realpathSync(prefix)
-  for (const file of ['pdf.py', 'reader.py', 'free_cuda.py']) copy(join('python',file), join(root,'service/python',file))
+  for (const file of ['pdf.py', 'reader.py', 'free_cuda.py', 'accelerator_device.py']) copy(join('python',file), join(root,'service/python',file))
   for (const name of modules) {
     if (name.startsWith('kei_exp/workflows/') || name === 'kei_exp/api.py') throw Error('Unexpected web dependency.')
     copy(join('../parsing_service/src',name), join(root,'service/src',name))

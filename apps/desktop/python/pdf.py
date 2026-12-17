@@ -43,6 +43,22 @@ def _load_windows_docling():
 if os.name == "nt":
     _load_windows_docling()
 
+def _load_accelerator_device():
+    existing = sys.modules.get("accelerator_device")
+    if existing is not None:
+        return existing
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    spec = spec_from_file_location("accelerator_device", Path(__file__).resolve().with_name("accelerator_device.py"))
+    if spec is None or spec.loader is None:
+        raise ImportError("accelerator_device")
+    module = module_from_spec(spec)
+    sys.modules["accelerator_device"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+accelerator_device = _load_accelerator_device()
 import torch
 from docling.datamodel.accelerator_options import AcceleratorOptions
 from docling.datamodel.base_models import ConversionStatus, InputFormat
@@ -74,7 +90,15 @@ from kei_exp.transcription.vlm import DocLangPage
 OCR = "granite_docling_v2_2b"
 REPO = MODELS[OCR].repo
 DPI = 144
-OCR_FILES = ("config.json", "model.safetensors", "processor_config.json", "tokenizer.json", "chat_template.jinja")
+OCR_FILES = (
+    "chat_template.jinja",
+    "config.json",
+    "generation_config.json",
+    "model.safetensors",
+    "processor_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+)
 
 SURYA_OCR = "surya"
 SURYA_REPO = MODELS[SURYA_OCR].repo
@@ -165,12 +189,73 @@ def _failure(error):
         return _failure(error.__cause__)
 
 
-def _phase(operation, *args):
+_MIB = 1024 * 1024
+_GIB = 1024 * _MIB
+_WDDM_HEADROOM_BYTES = 256 * _MIB
+_OCR_MIN_FREE_VRAM = {
+    SURYA_OCR: int(2.5 * _GIB),
+    OCR: int(6.0 * _GIB),
+}
+
+
+def _release_accelerator(device):
+    gc.collect()
+    if not device or device == "cpu":
+        return
+    backend = device.split(":")[0]
+    if backend in ("cuda", "mps", "xpu"):
+        # A driver failure can make even cache cleanup unavailable.
+        with suppress(AttributeError, RuntimeError, AssertionError, OSError):
+            getattr(torch, backend).empty_cache()
+
+
+def _select_device():
+    device = decide_device("auto")
+    if device.startswith("cuda"):
+        chosen = accelerator_device.select_cuda_device(torch)
+        if chosen is not None:
+            return chosen
+        if torch.cuda.is_available():
+            raise RuntimeError("CUDA device compute capability below 7.5 is unsupported")
+    return device
+
+
+def _cuda_memory_info(device):
+    with suppress(AttributeError, RuntimeError, AssertionError, OSError, TypeError, ValueError):
+        free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+        if total_bytes > 0 and free_bytes >= 0:
+            return int(free_bytes), int(total_bytes)
+    return None
+
+
+def _apply_cuda_memory_fraction(device, mem=None):
+    info = mem if mem is not None else _cuda_memory_info(device)
+    if info is None:
+        return
+    free_bytes, total_bytes = info
+    fraction = max(0.1, min(1.0, (free_bytes - _WDDM_HEADROOM_BYTES) / total_bytes))
+    with suppress(AttributeError, RuntimeError, AssertionError, OSError, TypeError, ValueError):
+        dev_index = int(device.split(":")[1]) if ":" in device else None
+        if dev_index is not None:
+            torch.cuda.set_per_process_memory_fraction(fraction, dev_index)
+        else:
+            torch.cuda.set_per_process_memory_fraction(fraction)
+
+
+def _phase(operation, *args, min_cuda_free_bytes=None):
     device = None
     try:
-        device = decide_device("auto")
-        reason = "unsupported_device" if os.environ.get("FREE_CUDA_FAILED") else "cpu_only"
-        return operation(device, *args), device, reason if device == "cpu" else None
+        device = _select_device()
+        if device == "cpu":
+            reason = "unsupported_device" if os.environ.get("FREE_CUDA_FAILED") else "cpu_only"
+            return operation("cpu", *args), "cpu", reason
+        if device.startswith("cuda"):
+            mem = _cuda_memory_info(device)
+            if min_cuda_free_bytes is not None and mem is not None and mem[0] < min_cuda_free_bytes:
+                device = "cpu"
+                return operation("cpu", *args), "cpu", "gpu_low_memory"
+            _apply_cuda_memory_fraction(device, mem)
+        return operation(device, *args), device, None
     except Exception as error:
         if device == "cpu":
             raise
@@ -178,11 +263,7 @@ def _phase(operation, *args):
         if not reason:
             raise
     # Release the failed pipeline and its traceback before allocating a CPU copy.
-    gc.collect()
-    if device:
-        # A driver failure can make even cache cleanup unavailable.
-        with suppress(AttributeError, RuntimeError, AssertionError, OSError):
-            getattr(torch, device.split(":")[0]).empty_cache()
+    _release_accelerator(device)
     return operation("cpu", *args), "cpu", reason
 
 
@@ -232,35 +313,42 @@ def _layout(device, pdf, source):
     options = PdfPipelineOptions(do_ocr=False, force_backend_text=True, do_table_structure=tables,
         accelerator_options=AcceleratorOptions(device=device),
         layout_options=layout, artifacts_path=_layout_dir(layout).parent)
+    converter = None
+    result = None
     try:
-        converter = DocumentConverter(format_options={InputFormat.PDF:
-            PdfFormatOption(pipeline_cls=PageBoundPipeline, pipeline_options=options)})
-        result = converter.convert(visible_text_source(pdf), raises_on_error=False)
-    except (OSError, FileNotFoundError) as error:
-        raise RuntimeError(f"Local Docling weights required: {DEFAULT_LAYOUT_MODEL}") from error
-    if result.status != ConversionStatus.SUCCESS:
-        reason = " ".join(error.error_message for error in result.errors)
-        raise RuntimeError("Docling layout failed: " + reason)
+        try:
+            converter = DocumentConverter(format_options={InputFormat.PDF:
+                PdfFormatOption(pipeline_cls=PageBoundPipeline, pipeline_options=options)})
+            result = converter.convert(visible_text_source(pdf), raises_on_error=False)
+        except (OSError, FileNotFoundError) as error:
+            raise RuntimeError(f"Local Docling weights required: {DEFAULT_LAYOUT_MODEL}") from error
+        finally:
+            del converter
+        if result.status != ConversionStatus.SUCCESS:
+            reason = " ".join(error.error_message for error in result.errors)
+            raise RuntimeError("Docling layout failed: " + reason)
 
-    scans, artwork, pages = set(), [], []
-    with PdfPages(pdf) as images:
-        for n in source.sizes:
-            regions = native_regions(pdf, (n, n), allow_large_raster_artwork=True)
-            if regions is None:
-                # Do not publish a scan's invisible search layer as native evidence.
-                with images.page(n).render(72) as image:
-                    if image.getextrema()[0] < 250:
+        scans, artwork, pages = set(), [], []
+        with PdfPages(pdf) as images:
+            for n in source.sizes:
+                regions = native_regions(pdf, (n, n), allow_large_raster_artwork=True)
+                if regions is None:
+                    # Do not publish a scan's invisible search layer as native evidence.
+                    with images.page(n).render(72) as image:
+                        if image.getextrema()[0] < 250:
+                            scans.add(n)
+                    blocks = []
+                else:
+                    artwork.extend(regions)
+                    blocks = blocks_of(result.document, n, omit=tuple(r.bbox for r in regions))
+                    if not blocks and not regions:
                         scans.add(n)
-                blocks = []
-            else:
-                artwork.extend(regions)
-                blocks = blocks_of(result.document, n, omit=tuple(r.bbox for r in regions))
-                if not blocks and not regions:
-                    scans.add(n)
-            text = "\n".join(html_to_text(b["html"]) for b in blocks)
-            pages.append(PageRecord(page=n, region=None, image=None, seconds=None,
-                input_tokens=0, output_tokens=0, stop=None, capped=False, payload={"blocks": blocks},
-                stats={}, markdown=text, text=text, incomplete=None, source_page=n))
+                text = "\n".join(html_to_text(b["html"]) for b in blocks)
+                pages.append(PageRecord(page=n, region=None, image=None, seconds=None,
+                    input_tokens=0, output_tokens=0, stop=None, capped=False, payload={"blocks": blocks},
+                    stats={}, markdown=text, text=text, incomplete=None, source_page=n))
+    finally:
+        del result
     native, repairs, _, kinds = unreadable_blocks(Transcription({}, pages), True, artwork)
     regions = [(r, "figure", False) for r in artwork]
     regions.extend((r, kind, kind == "figure") for r, kind in zip(repairs, kinds, strict=True))
@@ -570,9 +658,7 @@ def _is_empty_figure_loop(blocks: list[dict], raw: str, image_size: tuple[int, i
 def _recognize(device, pdf, native, regions, path):
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
-    dtype = torch.bfloat16
-    if device.startswith("cuda") and not torch.cuda.is_bf16_supported():
-        dtype = torch.float16
+    dtype = accelerator_device.select_dtype(device, torch)
     processor = AutoProcessor.from_pretrained(path, local_files_only=True, trust_remote_code=False)
     model = AutoModelForImageTextToText.from_pretrained(
         path, local_files_only=True, trust_remote_code=False, dtype=dtype, use_safetensors=True).to(device).eval()
@@ -583,42 +669,52 @@ def _recognize(device, pdf, native, regions, path):
                             include_picture_classification=False)
     # Native blocks stay untouched. Each crop owns only its pixels and is spliced at its reading position.
     scans, records, plans, anchors, tables = {}, [], [], [], set()
-    with PdfPages(pdf) as pages, torch.inference_mode():
-        for region, kind, table in regions:
-            number = region.page
-            blocks = native.pages[number - 1].payload["blocks"]
-            at = anchor([b["bbox"] for b in blocks], region.bbox,
-                        {i for i, b in enumerate(blocks) if b["label"] in hybrid.FURNITURE})
-            plan, = artwork_crops(pages, [(number, region.bbox, at, kind)], DPI)
-            with render_region(pages.page(number), plan[1], DPI) as crop:
-                batch = processor(text=[prompt], images=[crop.convert("RGB")], return_tensors="pt").to(device, dtype)
-                tokens = model.generate(**batch, do_sample=False, max_new_tokens=spec.max_new_tokens,
-                                        stop_strings=["</doclang>"], tokenizer=processor.tokenizer)
-                count = batch.input_ids.shape[1]
-                raw = processor.batch_decode(tokens[:, count:], skip_special_tokens=False)[0]
-            if raw.count("<doclang") != 1 or raw.count("</doclang>") != 1 or "<page_break" in raw:
-                raise ValueError(f"Incomplete OCR on page {number}")
-            doc = DocLangDocDeserializer().deserialize_str(raw[raw.index("<doclang"):raw.index("</doclang>") + 10])
-            if set(doc.pages) != {1}:
-                raise ValueError(f"Unexpected OCR page count on page {number}")
-            output = DocLangPage(blocks=blocks_of(doc, 1, ocr=True),
-                markdown=doc.export_to_markdown(traverse_pictures=True, allowed_meta_names=set(),
-                                                 include_picture_classification=False),
-                text=PlainTextDocSerializer(doc=doc, params=plain).serialize().text,
-                page_size=doc.pages[1].size.as_tuple(), image_size=plan[2])
-            ordinal = len(records) + 1
-            record = PageRecord(page=ordinal, region=None, image=None, seconds=None, input_tokens=count,
-                output_tokens=tokens.shape[1] - count, stop="stop", capped=False, stats={}, source_page=None,
-                payload={"prediction": None, **output.evidence(plan[2])}, markdown=output.markdown,
-                text=output.text, incomplete=None if output.text.strip() else f"No OCR text on page {number}")
-            if kind == "page":
-                scans[number] = plan, record
-            else:
-                records.append(record)
-                plans.append(plan)
-                anchors.append(at)
-                if table:
-                    tables.add(ordinal)
+    try:
+        with PdfPages(pdf) as pages, torch.inference_mode():
+            for region, kind, table in regions:
+                number = region.page
+                blocks = native.pages[number - 1].payload["blocks"]
+                at = anchor([b["bbox"] for b in blocks], region.bbox,
+                            {i for i, b in enumerate(blocks) if b["label"] in hybrid.FURNITURE})
+                plan, = artwork_crops(pages, [(number, region.bbox, at, kind)], DPI)
+                with render_region(pages.page(number), plan[1], DPI) as crop:
+                    batch = processor(text=[prompt], images=[crop.convert("RGB")], return_tensors="pt").to(device, dtype)
+                    try:
+                        tokens = model.generate(**batch, do_sample=False, max_new_tokens=spec.max_new_tokens,
+                                                stop_strings=["</doclang>"], tokenizer=processor.tokenizer)
+                        try:
+                            count = int(batch.input_ids.shape[1])
+                            output_tokens = int(tokens.shape[1] - count)
+                            raw = processor.batch_decode(tokens[:, count:], skip_special_tokens=False)[0]
+                        finally:
+                            del tokens
+                    finally:
+                        del batch
+                if raw.count("<doclang") != 1 or raw.count("</doclang>") != 1 or "<page_break" in raw:
+                    raise ValueError(f"Incomplete OCR on page {number}")
+                doc = DocLangDocDeserializer().deserialize_str(raw[raw.index("<doclang"):raw.index("</doclang>") + 10])
+                if set(doc.pages) != {1}:
+                    raise ValueError(f"Unexpected OCR page count on page {number}")
+                output = DocLangPage(blocks=blocks_of(doc, 1, ocr=True),
+                    markdown=doc.export_to_markdown(traverse_pictures=True, allowed_meta_names=set(),
+                                                     include_picture_classification=False),
+                    text=PlainTextDocSerializer(doc=doc, params=plain).serialize().text,
+                    page_size=doc.pages[1].size.as_tuple(), image_size=plan[2])
+                ordinal = len(records) + 1
+                record = PageRecord(page=ordinal, region=None, image=None, seconds=None, input_tokens=count,
+                    output_tokens=output_tokens, stop="stop", capped=False, stats={}, source_page=None,
+                    payload={"prediction": None, **output.evidence(plan[2])}, markdown=output.markdown,
+                    text=output.text, incomplete=None if output.text.strip() else f"No OCR text on page {number}")
+                if kind == "page":
+                    scans[number] = plan, record
+                else:
+                    records.append(record)
+                    plans.append(plan)
+                    anchors.append(at)
+                    if table:
+                        tables.add(ordinal)
+    finally:
+        del model, processor
     if plans:
         with _no_artifacts_path():
             native = hybrid.supplement(native, Transcription({}, records), plans, anchors, frozenset(tables))
@@ -631,9 +727,7 @@ def _recognize(device, pdf, native, regions, path):
 def _recognize_surya(device, pdf, native, regions, path, dpi=SURYA_DPI):
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
-    dtype = torch.bfloat16
-    if device.startswith("cuda") and not torch.cuda.is_bf16_supported():
-        dtype = torch.float16
+    dtype = accelerator_device.select_dtype(device, torch)
     processor = AutoProcessor.from_pretrained(path, local_files_only=True, trust_remote_code=False)
     model = AutoModelForImageTextToText.from_pretrained(
         path, local_files_only=True, trust_remote_code=False, dtype=dtype, use_safetensors=True).to(device).eval()
@@ -641,6 +735,8 @@ def _recognize_surya(device, pdf, native, regions, path, dpi=SURYA_DPI):
 
     def _generate(image, prompt_text, max_new_tokens):
         scaled = _scale_to_fit(image)
+        batch = None
+        tokens = None
         try:
             prompt = processor.apply_chat_template(
                 [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]}],
@@ -648,12 +744,13 @@ def _recognize_surya(device, pdf, native, regions, path, dpi=SURYA_DPI):
             )
             batch = processor(text=[prompt], images=[scaled], return_tensors="pt").to(device, dtype)
             ids = batch.input_ids if hasattr(batch, "input_ids") else batch["input_ids"]
-            count = ids.shape[1]
+            count = int(ids.shape[1])
             tokens = model.generate(**batch, do_sample=False, max_new_tokens=max_new_tokens)
-            out_tokens = tokens.shape[1] - count
+            out_tokens = int(tokens.shape[1] - count)
             raw = processor.batch_decode(tokens[:, count:], skip_special_tokens=True)[0]
             return raw, count, out_tokens, out_tokens >= max_new_tokens
         finally:
+            del tokens, batch
             if scaled is not image:
                 scaled.close()
 
@@ -800,6 +897,8 @@ def convert(pdf: Path, run: Path, ocr: bool = False, *, local=None, ocr_model: s
     finally:
         settings.artifacts_path = previous
     summary = {"layout": _info(DEFAULT_LAYOUT_MODEL, layout_version, device, reason), "ocr": None}
+    if device != "cpu":
+        _release_accelerator(device)
     revision = None
     if regions and path:
         # Recognition replaces entries in the page list. A failed attempt must not change its retry input.
@@ -812,7 +911,7 @@ def convert(pdf: Path, run: Path, ocr: bool = False, *, local=None, ocr_model: s
         ocr_repo = SURYA_REPO if resolved_ocr == SURYA_OCR else REPO
         ocr_files = SURYA_FILES if resolved_ocr == SURYA_OCR else OCR_FILES
         revision = ocr_revision or _version(path, ocr_files)
-        native, device, reason = _phase(recognize)
+        native, device, reason = _phase(recognize, min_cuda_free_bytes=_OCR_MIN_FREE_VRAM[resolved_ocr])
         summary["ocr"] = _info(ocr_repo, revision, device, reason)
         execution = replace(execution, transcriber="hybrid", model=resolved_ocr, repo=ocr_repo, crop_dpi=ocr_dpi,
                             ocr_regions=tuple(region for region, _, _ in regions))

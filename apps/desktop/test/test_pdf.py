@@ -521,6 +521,7 @@ class SuryaConvert(unittest.TestCase):
 
         with patch.object(pdf, "_layout", side_effect=fake_layout), \
              patch.object(pdf, "decide_device", return_value="cuda:0"), \
+             patch.object(torch.cuda, "is_available", return_value=False), \
              patch.object(torch.cuda, "is_bf16_supported", return_value=False), \
              patch.object(_AutoProcessor, "from_pretrained", FakeProcessor.from_pretrained), \
              patch.object(_AutoModelForImageTextToText, "from_pretrained", FakeModel.from_pretrained):
@@ -613,6 +614,128 @@ class SuryaConvert(unittest.TestCase):
     def test_network_offline_for_surya(self):
         self.assertEqual(connections, [])
 
+    def test_release_accelerator_order_between_layout_and_ocr(self):
+        mixed = self.base / "order.pdf"
+        self._make_mixed_pdf(mixed)
+
+        def fake_layout(_device, _pdf, source):
+            p1 = PageRecord(
+                page=1, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0,
+                stop=None, capped=False,
+                payload={"blocks": [{"label": "Text", "bbox": [72.0, 61.0, 220.0, 90.0], "html": "<p>A01</p>"}]},
+                stats={}, markdown="A01", text="A01", incomplete=None, source_page=1,
+            )
+            p2 = PageRecord(
+                page=2, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0,
+                stop=None, capped=False, payload={"blocks": []}, stats={}, markdown="", text="",
+                incomplete=None, source_page=2,
+            )
+            return Transcription({}, [p1, p2]), [(OcrRegion(2, (0.0, 0.0, *source.sizes[2])), "page", False)], False
+
+        # On GPU/MPS layout success: _release_accelerator runs BEFORE OCR preflight/fraction.
+        for dev in ("cuda:0", "mps"):
+            events = []
+            run = self.base / f"run_{dev.replace(':', '_')}"
+
+            def fake_release(d):
+                events.append(("release", d))
+
+            def fake_mem(_d):
+                events.append(("mem_get_info", _d))
+                return (int(4 * 1024**3), int(8 * 1024**3))
+
+            def fake_fraction(frac, d=None):
+                events.append(("set_fraction", d, round(frac, 2)))
+
+            def fake_surya(d, *_a, **_kw):
+                events.append(("surya", d))
+                return _a[1]
+
+            with patch.object(pdf, "_layout", side_effect=fake_layout), \
+                 patch.object(pdf, "decide_device", return_value=dev), \
+                 patch.object(torch.cuda, "is_available", return_value=False), \
+                 patch.object(pdf, "_release_accelerator", side_effect=fake_release), \
+                 patch.object(torch.cuda, "mem_get_info", side_effect=fake_mem), \
+                 patch.object(torch.cuda, "set_per_process_memory_fraction", side_effect=fake_fraction), \
+                 patch.object(pdf, "_recognize_surya", side_effect=fake_surya):
+                summary = pdf.convert(mixed, run, ocr=True, local=self.local, ocr_model="surya")
+
+            self.assertIn(("release", dev), events)
+            rel_idx = events.index(("release", dev))
+            self.assertLess(rel_idx, events.index(("surya", dev)))
+            if dev.startswith("cuda"):
+                post_release = events[rel_idx + 1:]
+                self.assertIn(("mem_get_info", dev), post_release)
+                self.assertTrue(any(ev[0] == "set_fraction" for ev in post_release))
+                self.assertLess(post_release.index(("mem_get_info", dev)), post_release.index(("surya", dev)))
+                self.assertEqual(summary["ocr"]["device"], dev)
+
+        # Low-memory preflight after release skips GPU OCR load.
+        low_events = []
+        with patch.object(pdf, "_layout", side_effect=fake_layout), \
+             patch.object(pdf, "decide_device", return_value="cuda:0"), \
+             patch.object(torch.cuda, "is_available", return_value=False), \
+             patch.object(pdf, "_release_accelerator", side_effect=lambda d: low_events.append(("release", d))), \
+             patch.object(torch.cuda, "mem_get_info", side_effect=lambda d: (low_events.append(("mem_get_info", d)), (int(1 * 1024**3), int(4 * 1024**3)))[1]), \
+             patch.object(pdf, "_recognize_surya", side_effect=lambda d, _p, t, *_a: (low_events.append(("surya", d)), t)[1]):
+            low_summary = pdf.convert(mixed, self.base / "run_cuda_low", ocr=True, local=self.local, ocr_model="surya")
+        self.assertEqual(low_summary["ocr"]["fallback"], "gpu_low_memory")
+        rel_idx = low_events.index(("release", "cuda:0"))
+        self.assertIn(("mem_get_info", "cuda:0"), low_events[rel_idx + 1:])
+        self.assertLess(rel_idx, low_events.index(("surya", "cpu")))
+
+        # On CPU layout success: _release_accelerator is NOT called.
+        cpu_releases = []
+        with patch.object(pdf, "_layout", side_effect=fake_layout), \
+             patch.object(pdf, "decide_device", return_value="cpu"), \
+             patch.object(pdf, "_release_accelerator", side_effect=cpu_releases.append), \
+             patch.object(pdf, "_recognize_surya", side_effect=lambda _d, _p, t, *_a: t):
+            pdf.convert(mixed, self.base / "run_cpu_only", ocr=True, local=self.local, ocr_model="surya")
+        self.assertEqual(cpu_releases, [])
+
+    def test_granite_fallback_preserves_selected_model(self):
+        # Add managed granite weights to self.local.
+        granite_folder = self.root / ("c" * 40) / pdf.REPO.replace("/", "--")
+        granite_folder.mkdir(parents=True)
+        checks = []
+        for name in pdf.OCR_FILES:
+            p = granite_folder / name
+            p.write_bytes(b"synthetic")
+            checks.append({"name": name, "size": 9, "sha256": sha256_file(p)})
+        self.local["models"]["ocr"] = {"repo": pdf.REPO, "revision": "c" * 40, "files": checks}
+
+        mixed = self.base / "granite_fb.pdf"
+        self._make_mixed_pdf(mixed)
+        run = self.base / "run_granite_fb"
+
+        def fake_layout(_device, _pdf, source):
+            p1 = PageRecord(
+                page=1, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0,
+                stop=None, capped=False,
+                payload={"blocks": [{"label": "Text", "bbox": [72.0, 61.0, 220.0, 90.0], "html": "<p>A01</p>"}]},
+                stats={}, markdown="A01", text="A01", incomplete=None, source_page=1,
+            )
+            p2 = PageRecord(
+                page=2, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0,
+                stop=None, capped=False, payload={"blocks": []}, stats={}, markdown="", text="",
+                incomplete=None, source_page=2,
+            )
+            return Transcription({}, [p1, p2]), [(OcrRegion(2, (0.0, 0.0, *source.sizes[2])), "page", False)], False
+
+        granite_devices = []
+        with patch.object(pdf, "_layout", side_effect=fake_layout), \
+             patch.object(pdf, "decide_device", return_value="cuda:0"), \
+             patch.object(torch.cuda, "is_available", return_value=False), \
+             patch.object(torch.cuda, "mem_get_info", return_value=(int(4 * 1024**3), int(6 * 1024**3))), \
+             patch.object(pdf, "_recognize", side_effect=lambda d, _p, t, *_a: (granite_devices.append(d), t)[1]), \
+             patch.object(pdf, "_recognize_surya", side_effect=AssertionError("must not switch to surya")):
+            summary = pdf.convert(mixed, run, ocr=True, local=self.local, ocr_model="granite_docling_v2_2b")
+
+        self.assertEqual(granite_devices, ["cpu"])
+        self.assertEqual(summary["ocr"]["model"], pdf.REPO)
+        self.assertEqual(summary["ocr"]["device"], "cpu")
+        self.assertEqual(summary["ocr"]["fallback"], "gpu_low_memory")
+
 
 class Phases(unittest.TestCase):
     def exercise(self, device, failure=None, expected=None):
@@ -624,7 +747,8 @@ class Phases(unittest.TestCase):
             if failure and len(calls) == 1:
                 raise failure
             return value
-        with patch.object(pdf, "decide_device", return_value=device):
+        with patch.object(pdf, "decide_device", return_value=device), \
+             patch.object(torch.cuda, "is_available", return_value=False):
             if expected == "raise":
                 with self.assertRaises(type(failure)):
                     pdf._phase(operation, args)
@@ -677,7 +801,8 @@ class Phases(unittest.TestCase):
             if device == "cuda":
                 raise torch.OutOfMemoryError()
             raise ValueError("bad PDF")
-        with patch.object(pdf, "decide_device", return_value="cuda"):
+        with patch.object(pdf, "decide_device", return_value="cuda"), \
+             patch.object(torch.cuda, "is_available", return_value=False):
             with self.assertRaisesRegex(ValueError, "bad PDF"):
                 pdf._phase(operation)
 
@@ -689,7 +814,8 @@ class Phases(unittest.TestCase):
             calls.append(("ocr",dev))
             if dev=="cuda":
                 raise torch.OutOfMemoryError("unused secret")
-        with patch.object(pdf, "decide_device", return_value="cuda"):
+        with patch.object(pdf, "decide_device", return_value="cuda"), \
+             patch.object(torch.cuda, "is_available", return_value=False):
             self.assertEqual(pdf._phase(layout)[1:],("cuda",None))
             self.assertEqual(pdf._phase(ocr)[1:],("cpu","gpu_oom"))
         self.assertEqual(calls,[("layout","cuda"),("ocr","cuda"),("ocr","cpu")])
@@ -709,7 +835,8 @@ class Phases(unittest.TestCase):
                 except Exception as error:
                     raise RuntimeError("Page conversion failed") from error
             return 5
-        with patch.object(pdf, "decide_device", return_value="cuda"):
+        with patch.object(pdf, "decide_device", return_value="cuda"), \
+             patch.object(torch.cuda, "is_available", return_value=False):
             self.assertEqual(pdf._phase(read), (5, "cpu", "gpu_oom"))
 
     def test_intel_xpu(self):
@@ -727,6 +854,77 @@ class Phases(unittest.TestCase):
 
     def test_misleading_error(self):
         self.exercise("cuda", ValueError("crop not implemented for this PDF"), "raise")
+
+    def test_preflight_low_memory_skips_gpu_load_and_returns_gpu_low_memory(self):
+        calls = []
+        fractions = []
+
+        def operation(device):
+            calls.append(device)
+            return "ok"
+
+        gib = 1024**3
+        with patch.object(pdf, "decide_device", return_value="cuda:0"), \
+             patch.object(torch.cuda, "is_available", return_value=False), \
+             patch.object(torch.cuda, "mem_get_info", return_value=(int(1.5 * gib), int(4 * gib))), \
+             patch.object(torch.cuda, "set_per_process_memory_fraction", side_effect=lambda f, d=None: fractions.append((f, d))):
+            result, actual, fallback = pdf._phase(operation, min_cuda_free_bytes=int(2.5 * gib))
+        self.assertEqual((result, actual, fallback), ("ok", "cpu", "gpu_low_memory"))
+        self.assertEqual(calls, ["cpu"])
+        self.assertEqual(fractions, [])
+
+    def test_select_device_multi_gpu_and_pre_turing_fallback(self):
+        with patch.object(pdf, "decide_device", return_value="cuda:0"), \
+             patch.object(torch.cuda, "is_available", return_value=True), \
+             patch.object(pdf.accelerator_device, "select_cuda_device", return_value="cuda:1"):
+            self.assertEqual(pdf._phase(lambda d: d), ("cuda:1", "cuda:1", None))
+
+        with patch.object(pdf, "decide_device", return_value="cuda:0"), \
+             patch.object(torch.cuda, "is_available", return_value=True), \
+             patch.object(pdf.accelerator_device, "select_cuda_device", return_value=None):
+            self.assertEqual(pdf._phase(lambda d: d), ("cpu", "cpu", "unsupported_device"))
+
+    def test_wddm_memory_fraction_applied_only_on_cuda(self):
+        fractions = []
+        gib = 1024**3
+        with patch.object(pdf, "decide_device", return_value="cuda:1"), \
+             patch.object(torch.cuda, "is_available", return_value=False), \
+             patch.object(torch.cuda, "mem_get_info", return_value=(int(6 * gib), int(8 * gib))), \
+             patch.object(torch.cuda, "set_per_process_memory_fraction", side_effect=lambda f, d=None: fractions.append((f, d))):
+            res, dev, reason = pdf._phase(lambda d: d)
+        self.assertEqual((res, dev, reason), ("cuda:1", "cuda:1", None))
+        self.assertEqual(len(fractions), 1)
+        expected = (6 * gib - 256 * 1024 * 1024) / (8 * gib)
+        self.assertAlmostEqual(fractions[0][0], expected, places=5)
+        self.assertEqual(fractions[0][1], 1)
+
+        fractions.clear()
+        with patch.object(pdf, "decide_device", return_value="mps"), \
+             patch.object(torch.cuda, "set_per_process_memory_fraction", side_effect=lambda f, d=None: fractions.append((f, d))):
+            res, dev, reason = pdf._phase(lambda d: d)
+        self.assertEqual((res, dev, reason), ("mps", "mps", None))
+        self.assertEqual(fractions, [])
+
+    def test_release_accelerator_tolerates_empty_cache_errors(self):
+        with patch.object(torch.cuda, "empty_cache", side_effect=RuntimeError("driver reset")):
+            pdf._release_accelerator("cuda:0")
+        with patch.object(torch.mps, "empty_cache", side_effect=RuntimeError("mps error"), create=True):
+            pdf._release_accelerator("mps")
+        pdf._release_accelerator("cpu")
+
+    def test_ocr_files_aligned_with_models_manifest(self):
+        self.assertEqual(
+            set(pdf.OCR_FILES),
+            {
+                "chat_template.jinja",
+                "config.json",
+                "generation_config.json",
+                "model.safetensors",
+                "processor_config.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+            },
+        )
 
     def test_network(self):
         self.assertEqual(connections, [])
@@ -750,7 +948,7 @@ class Live(unittest.TestCase):
                     continue
                 metadata = summary[phase]
                 if metadata["device"] == "cpu":
-                    self.assertIn(metadata["fallback"], {"cpu_only", "gpu_oom", "unsupported_device"})
+                    self.assertIn(metadata["fallback"], {"cpu_only", "gpu_oom", "gpu_low_memory", "unsupported_device"})
                 else:
                     self.assertNotIn("fallback", metadata)
                 self.assertEqual(data.manifest.effective[phase], metadata)

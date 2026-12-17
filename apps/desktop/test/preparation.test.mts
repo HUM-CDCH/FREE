@@ -358,6 +358,10 @@ test('Preparation.verify detects missing/corrupt snapshots and CUDA verification
     assert.deepEqual(await p.verify('cuda'), { kind: 'cuda', valid: true })
     cudaValid = false
     assert.deepEqual(await p.verify('cuda'), { kind: 'cuda', valid: false })
+
+    // Fail-closed when no verifyCuda callback is wired.
+    const noVerifier = new Preparation(dir, async () => {}, descriptor, async () => {})
+    assert.deepEqual(await noVerifier.verify('cuda'), { kind: 'cuda', valid: false })
   }
 })
 

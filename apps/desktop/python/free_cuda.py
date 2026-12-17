@@ -214,15 +214,15 @@ def prepare(root, spec, probe):
 
 def _kernel(site):
     sys.path[:0] = [str(Path(__file__).parent), str(site)]
+    import accelerator_device
     import torch
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable")
     import torchvision
-    from docling.utils.accelerator_utils import decide_device
 
-    device = decide_device("auto")
-    if not device.startswith("cuda") or torch.ones(1, device=device).sum().item() != 1:
+    device = accelerator_device.select_cuda_device(torch)
+    if not device or not device.startswith("cuda") or torch.ones(1, device=device).sum().item() != 1:
         raise RuntimeError("unsupported device")
     torchvision.ops.nms(torch.zeros((1, 4), device=device), torch.ones(1, device=device), 0.5)
 
@@ -251,6 +251,10 @@ if __name__ == "__main__":
             if os.environ.pop("FREE_CUDA_WATCH", None) == "1":
                 threading.Thread(target=_watch, daemon=True).start()
             prepare(Path(root), spec, _probe)
+        elif action == "verify":
+            if os.environ.pop("FREE_CUDA_WATCH", None) == "1":
+                threading.Thread(target=_watch, daemon=True).start()
+            verify(Path(root), spec)
         elif action == "run":
             _kernel(verify(Path(root), spec))
             from pdf import main

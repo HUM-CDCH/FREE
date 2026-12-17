@@ -42,6 +42,44 @@ const sourceQuery = `SELECT s.id,s.documentId,d.projectId,d.sha256,d.name,s.gene
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
 const sha = (data: string | Buffer) => createHash('sha256').update(data).digest('hex')
 
+function projectPhaseInfo(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const src = value as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  if (typeof src.model === 'string') out.model = src.model
+  if (typeof src.version === 'string') out.version = src.version
+  if (typeof src.device === 'string') out.device = src.device
+  if (typeof src.fallback === 'string') out.fallback = src.fallback
+  return out
+}
+
+export function projectSourceInfo(info: { generation: string; digest: string; [key: string]: unknown }): {
+  generation: string
+  digest: string
+  layout?: Record<string, unknown>
+  ocr?: Record<string, unknown> | null
+  incompletePages?: number[]
+} {
+  const projected: {
+    generation: string
+    digest: string
+    layout?: Record<string, unknown>
+    ocr?: Record<string, unknown> | null
+    incompletePages?: number[]
+  } = { generation: info.generation, digest: info.digest }
+  const layout = projectPhaseInfo(info.layout)
+  if (layout !== undefined) projected.layout = layout
+  if (info.ocr === null) projected.ocr = null
+  else {
+    const ocr = projectPhaseInfo(info.ocr)
+    if (ocr !== undefined) projected.ocr = ocr
+  }
+  if (Array.isArray(info.incompletePages) && info.incompletePages.every(n => Number.isInteger(n) && n > 0)) {
+    projected.incompletePages = [...info.incompletePages]
+  }
+  return projected
+}
+
 // Stored names are labels, never paths. POSIX labels can contain a colon or a backslash.
 export function isDocumentName(name: string) {
   return !!name && !/[\0/]|^\\|^[a-z]:[^\\]*\\|(?:^|\\)\.{1,2}(?:\\|$)/i.test(name)
@@ -266,7 +304,8 @@ export class Library {
       const existing = current()
       if (existing) return this.sourceRow(existing, true)
       mkdirSync(run)
-      const info = await this.parse(copy, run, ocr, ocrModel)
+      const rawInfo = await this.parse(copy, run, ocr, ocrModel)
+      const info = projectSourceInfo(rawInfo)
       const concurrent = current()
       if (concurrent) return this.sourceRow(concurrent, true)
       const { generation, digest } = info

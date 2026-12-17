@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
+import { AcceleratorSlot } from './accelerator-slot.ts'
 import { Connections, pinnedTarget, type ModelConfig } from './connections.ts'
 import { Engine } from './engine.ts'
 import { validator } from './evidence.ts'
@@ -32,9 +33,49 @@ const isolated = {
   },
 }
 
-const manifest = z.looseObject({ generation: z.string().min(1), digest: z.string().regex(/^[a-f0-9]{64}$/) })
+const phaseInfo = z.object({
+  model: z.string(),
+  version: z.string().optional(),
+  device: z.string(),
+  fallback: z.string().optional(),
+})
+const manifest = z.object({
+  generation: z.string().min(1),
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+  layout: phaseInfo.optional(),
+  ocr: phaseInfo.nullish(),
+  incompletePages: z.array(z.int().positive()).optional(),
+})
 const ready = z.strictObject({ ready: z.literal(true) })
 const cudaScript = ['-B', '-u', '-S', resolve(scripts, 'free_cuda.py')]
+const acceleratorSlot = new AcceleratorSlot()
+
+function verifyCudaRuntime(folder: string, spec: string, signal: AbortSignal): Promise<boolean> {
+  return new Promise<boolean>((accept, reject) => {
+    const stop = AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(600_000)])
+    if (stop.aborted) {
+      if (signal.aborted || shutdown.signal.aborted) return reject(Error('cancelled'))
+      return accept(false)
+    }
+    const child = execFile(python, [...cudaScript, 'verify', folder], {
+      ...isolated, env: { ...isolated.env, FREE_CUDA: spec, FREE_CUDA_WATCH: '1' },
+    }, error => {
+      stop.removeEventListener('abort', cancel)
+      if (signal.aborted || shutdown.signal.aborted) return reject(Error('cancelled'))
+      if (stop.aborted || error) return accept(false)
+      accept(true)
+    })
+    const cancel = () => {
+      child.stdin?.destroy()
+      const timer = setTimeout(() => child.kill('SIGKILL'), 2000)
+      timer.unref()
+      child.once('exit', () => clearTimeout(timer))
+    }
+    stop.addEventListener('abort', cancel, { once: true })
+    child.stdin?.on('error', () => child.stdin?.destroy())
+  })
+}
+
 const preparation = new Preparation(profile + '-models', undefined, process.env.FREE_CUDA, (folder, spec, signal) =>
   new Promise<void>((accept, reject) => {
     const stop = AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(1_800_000)])
@@ -50,9 +91,9 @@ const preparation = new Preparation(profile + '-models', undefined, process.env.
     const cancel = () => child.stdin!.destroy()
     stop.addEventListener('abort', cancel, { once: true })
     child.stdin!.on('error', cancel)
-  }))
+  }), verifyCudaRuntime, acceleratorSlot)
 
-function pdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; run?: string }, shape: z.ZodType<T>, retry = false): Promise<T> {
+function runPdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; run?: string }, shape: z.ZodType<T>, retry = false): Promise<T> {
   const gpu = request.pdf && !retry ? preparation.runtime : null
   const args = gpu ? [...cudaScript, 'run', gpu.folder] : ['-u', resolve(scripts, 'pdf.py')]
   const env = gpu ? { ...isolated.env, FREE_CUDA: gpu.spec }
@@ -67,7 +108,7 @@ function pdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; run?
       // execFile can report an error before all of the child's pipes have closed.
       await closed
       if (shutdown.signal.aborted) return reject(Error('conversion_failed'))
-      if (gpu && !sent && !marker && !bytes.length && !error?.killed) return accept(pdf(request, shape, true))
+      if (gpu && !sent && !marker && !bytes.length && !error?.killed) return accept(runPdf(request, shape, true))
       try {
         if (!sent || bytes.length - marker.length > limit) throw Error()
         const output = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(marker.length))
@@ -92,6 +133,15 @@ function pdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; run?
       if (marker === 'READY\n' || marker === 'READY\r\n') send()
       else if (!'READY\n'.startsWith(marker) && !'READY\r\n'.startsWith(marker)) child.kill('SIGKILL')
     })
+  })
+}
+
+function pdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; run?: string }, shape: z.ZodType<T>): Promise<T> {
+  const accelerated = !!request.pdf && (!!preparation.runtime || (process.platform === 'darwin' && process.arch === 'arm64'))
+  if (!accelerated) return runPdf(request, shape)
+  return acceleratorSlot.run(() => runPdf(request, shape), shutdown.signal).catch(error => {
+    if (error instanceof Error && error.message === 'cancelled') throw Error('conversion_failed')
+    throw error
   })
 }
 

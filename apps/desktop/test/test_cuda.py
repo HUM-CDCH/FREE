@@ -125,6 +125,42 @@ free_cuda.prepare(Path(sys.argv[2]),json.loads(sys.argv[3]),lambda site:os._exit
             self.assertEqual((result.returncode, result.stdout), (72, b""))
             self.assertFalse(self.site.exists())
 
+    def test_verify_cli_validates_tree_without_gpu_or_importing_site(self):
+        # Put a trap module inside the site that would crash if imported.
+        (self.seed / "torch.py").write_bytes(b"raise SystemExit('site was imported!')\n")
+        archive = self.root / "verify.zip"
+        spec = dict(free_cuda.pack(self.seed, self.lock, archive), name=archive.name)
+        site = self.root / spec["tree"]
+        free_cuda.prepare(self.root, spec, lambda _: None)
+        self.assertTrue(site.is_dir())
+
+        env = {**os.environ, "FREE_CUDA": json.dumps(spec)}
+        ok = subprocess.run(
+            [sys.executable, "-BIS", free_cuda.__file__, "verify", self.root],
+            capture_output=True, input=b"", timeout=15, env=env,
+        )
+        self.assertEqual((ok.returncode, ok.stdout), (0, b""))
+
+        # Same-size byte modification must fail SHA-256 verification.
+        target = site / "file.py"
+        self.assertEqual(target.read_bytes(), b"pass")
+        target.write_bytes(b"fail")
+        bad = subprocess.run(
+            [sys.executable, "-BIS", free_cuda.__file__, "verify", self.root],
+            capture_output=True, input=b"", timeout=15, env=env,
+        )
+        self.assertEqual((bad.returncode, bad.stdout), (72, b""))
+
+        # Missing site directory also fails closed.
+        target.unlink()
+        (site / "torch.py").unlink()
+        site.rmdir()
+        missing = subprocess.run(
+            [sys.executable, "-BIS", free_cuda.__file__, "verify", self.root],
+            capture_output=True, input=b"", timeout=15, env=env,
+        )
+        self.assertEqual((missing.returncode, missing.stdout), (72, b""))
+
 
 if __name__ == "__main__":
     unittest.main()

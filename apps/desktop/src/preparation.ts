@@ -4,6 +4,7 @@ import { open } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
+import type { AcceleratorSlot } from './accelerator-slot.ts'
 import { destination, download } from './download.ts'
 import { models } from './models.ts'
 
@@ -74,6 +75,7 @@ export class Preparation {
   readonly #transfer: typeof download
   readonly #cuda: ReturnType<typeof component>
   readonly #verifyCuda?: VerifyCuda
+  readonly #acceleratorSlot?: AcceleratorSlot
   #last: Status | null = null
   #active?: AbortController
   #pending = Promise.resolve()
@@ -84,11 +86,13 @@ export class Preparation {
     descriptor?: string,
     install?: Install,
     verifyCuda?: VerifyCuda,
+    acceleratorSlot?: AcceleratorSlot,
   ) {
     this.#root = root
     this.#transfer = transfer
     this.#cuda = component(root, descriptor, install)
     this.#verifyCuda = verifyCuda
+    this.#acceleratorSlot = acceleratorSlot
   }
 
   get runtime() {
@@ -179,6 +183,8 @@ export class Preparation {
     const choices = { ...models, cuda: this.#cuda }
     if (!allKinds.includes(kind) || !choices[kind]) throw Error('invalid_request')
     if (this.#active) throw Error('download_busy')
+    const slotRelease = kind === 'cuda' && this.#acceleratorSlot ? this.#acceleratorSlot.tryAcquire() : undefined
+    if (kind === 'cuda' && this.#acceleratorSlot && !slotRelease) throw Error('download_busy')
 
     const controller = new AbortController()
     const combined = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal
@@ -191,12 +197,10 @@ export class Preparation {
           const cuda = this.#cuda!
           const { folder, installed } = cuda.locate()
           if (!installed) return { kind, valid: false }
-          if (this.#verifyCuda) {
-            const valid = await this.#verifyCuda(folder, cuda.spec, combined)
-            combined.throwIfAborted()
-            return { kind, valid }
-          }
-          return { kind, valid: true }
+          if (!this.#verifyCuda) return { kind, valid: false }
+          const valid = await this.#verifyCuda(folder, cuda.spec, combined)
+          combined.throwIfAborted()
+          return { kind, valid }
         }
         const { repo, revision, files } = models[kind]
         const folder = dirname(destination(this.#root, { ...files[0], repo, revision }, false))
@@ -231,6 +235,7 @@ export class Preparation {
         if (combined.aborted) throw Error('cancelled')
         return { kind, valid: false }
       } finally {
+        slotRelease?.()
         if (this.#active === controller) this.#active = undefined
       }
     })()
@@ -243,27 +248,33 @@ export class Preparation {
     const choices = { ...models, cuda: this.#cuda }
     if (!allKinds.includes(kind) || !choices[kind]) throw Error('invalid_request')
     if (this.#active) throw Error('download_busy')
-    const choice = choices[kind]!
-    let folder: string
+    const slotRelease = kind === 'cuda' && this.#acceleratorSlot ? this.#acceleratorSlot.tryAcquire() : undefined
+    if (kind === 'cuda' && this.#acceleratorSlot && !slotRelease) throw Error('download_busy')
     try {
-      folder = dirname(destination(this.#root, { ...choice.files[0], repo: choice.repo, revision: choice.revision }, false))
-    } catch {
-      throw Error('save_failed')
-    }
-    const stat = lstatSync(folder, { throwIfNoEntry: false })
-    if (stat && !stat.isDirectory()) throw Error('save_failed')
-    if (stat) {
+      const choice = choices[kind]!
+      let folder: string
       try {
-        rmSync(folder, { recursive: true, force: true, maxRetries: 3 })
-        const revDir = dirname(folder)
-        const revStat = lstatSync(revDir, { throwIfNoEntry: false })
-        if (revStat?.isDirectory() && readdirSync(revDir).length === 0) rmdirSync(revDir)
+        folder = dirname(destination(this.#root, { ...choice.files[0], repo: choice.repo, revision: choice.revision }, false))
       } catch {
         throw Error('save_failed')
       }
-    }
-    if (this.#last && (this.#last.kind === kind || this.#last.queue?.some(item => item.kind === kind))) {
-      this.#last = null
+      const stat = lstatSync(folder, { throwIfNoEntry: false })
+      if (stat && !stat.isDirectory()) throw Error('save_failed')
+      if (stat) {
+        try {
+          rmSync(folder, { recursive: true, force: true, maxRetries: 3 })
+          const revDir = dirname(folder)
+          const revStat = lstatSync(revDir, { throwIfNoEntry: false })
+          if (revStat?.isDirectory() && readdirSync(revDir).length === 0) rmdirSync(revDir)
+        } catch {
+          throw Error('save_failed')
+        }
+      }
+      if (this.#last && (this.#last.kind === kind || this.#last.queue?.some(item => item.kind === kind))) {
+        this.#last = null
+      }
+    } finally {
+      slotRelease?.()
     }
   }
 
@@ -294,7 +305,8 @@ export class Preparation {
         signal.throwIfAborted()
         status.bytes = total
         if (gpu) {
-          await gpu.install(gpu.locate().folder, gpu.spec, signal)
+          const runInstall = () => gpu.install(gpu.locate().folder, gpu.spec, signal)
+          await (this.#acceleratorSlot ? this.#acceleratorSlot.run(runInstall, signal) : runInstall())
           signal.throwIfAborted()
           if (!gpu.locate().installed) throw Error()
         }
@@ -373,7 +385,8 @@ export class Preparation {
           completed += step.total
           status.overallBytes = completed
           if (step.gpu) {
-            await step.gpu.install(step.gpu.locate().folder, step.gpu.spec, signal)
+            const runInstall = () => step.gpu!.install(step.gpu!.locate().folder, step.gpu!.spec, signal)
+            await (this.#acceleratorSlot ? this.#acceleratorSlot.run(runInstall, signal) : runInstall())
             signal.throwIfAborted()
             if (!step.gpu.locate().installed) throw Error()
           }
