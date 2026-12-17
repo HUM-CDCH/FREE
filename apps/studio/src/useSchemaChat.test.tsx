@@ -255,3 +255,96 @@ it('never persists rejected API keys into projectChat or transcript history when
   expect(hook.result.current.askError).toContain('Remove the API key from your message before sending.')
   expect(JSON.stringify(appended)).not.toContain(secretKey)
 })
+
+it('preserves ordinary failed messages in the conversation and projectChat for retry (ADR 0028)', async () => {
+  const appended: Array<{ id: string; entry: unknown }> = []
+  const editMock = vi.fn<SchemaChatTransport['edit']>()
+    .mockRejectedValueOnce(new Error('Provider temporarily unavailable'))
+  const transport: SchemaChatTransport = {
+    chat: vi.fn(),
+    edit: editMock,
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: {
+      list: vi.fn(async () => []),
+      append: vi.fn(async (_projectId, entries) => { appended.push(...entries) }),
+      clear: vi.fn(async () => {}),
+    },
+  }
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1', initial, debounceMs: 60_000,
+    append: async (_schema, expected, definition) => ({ ...initial, ...definition, schemaRevisionId: `revision-${expected + 1}`, revisionNumber: expected + 1 }),
+    initialize: async definition => ({ ...initial, ...definition }),
+    listRevisions: async () => [], getRevision: async () => initial,
+  }), { initialDraft: initial, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+
+  const hook = renderHook(() => useSchemaChat({
+    schema,
+    sourceRepresentationId: 'representation-1',
+    scope: { projectContextId: 'project-1', sourceDocumentId: 'doc-1', name: 'a.pdf' },
+    transport,
+  }))
+  await waitFor(() => expect(transport.projectChat!.list).toHaveBeenCalledOnce())
+
+  await act(() => hook.result.current.send('Add a nested provenance field with date and archive reference'))
+  expect(hook.result.current.messages.slice(-2)).toEqual([
+    { role: 'user', text: 'Add a nested provenance field with date and archive reference' },
+    { role: 'assistant', text: 'Error: Provider temporarily unavailable' },
+  ])
+  await waitFor(() => expect(appended.length).toBeGreaterThanOrEqual(3))
+  expect(appended.map(item => item.entry)).toEqual([
+    { kind: 'document', sourceDocumentId: 'doc-1', name: 'a.pdf' },
+    { kind: 'message', role: 'user', text: 'Add a nested provenance field with date and archive reference' },
+    { kind: 'message', role: 'assistant', text: 'Error: Provider temporarily unavailable' },
+  ])
+})
+
+it('does not route a correction or extract request onto PDF B when switching documents during intent classification', async () => {
+  const deferredCorrect = Promise.withResolvers<SchemaEditResponse>()
+  const deferredExtract = Promise.withResolvers<SchemaEditResponse>()
+  requestSchemaEdit
+    .mockReturnValueOnce(deferredCorrect.promise)
+    .mockReturnValueOnce(deferredExtract.promise)
+
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1', initial, debounceMs: 60_000,
+    append: async (_schema, expected, definition) => ({ ...initial, ...definition, schemaRevisionId: `revision-${expected + 1}`, revisionNumber: expected + 1 }),
+    initialize: async definition => ({ ...initial, ...definition }),
+    listRevisions: async () => [], getRevision: async () => initial,
+  }), { initialDraft: initial, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+
+  const hook = renderHook(
+    (props: { repId: string; docId: string; name: string }) =>
+      useSchemaChat({
+        schema,
+        sourceRepresentationId: props.repId,
+        scope: { projectContextId: 'project-1', sourceDocumentId: props.docId, name: props.name },
+      }),
+    { initialProps: { repId: 'rep-A', docId: 'doc-A', name: 'a.pdf' } },
+  )
+
+  // 1. Send correction request on PDF A, switch to PDF B before classification returns.
+  let sendingCorrect!: Promise<void>
+  await act(async () => { sendingCorrect = hook.result.current.send('The year of record 1 is 1854') })
+  await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledTimes(1))
+  hook.rerender({ repId: 'rep-B', docId: 'doc-B', name: 'b.pdf' })
+  await act(async () => {
+    deferredCorrect.resolve({ status: 'requested', action: 'correct', focus: null })
+    await sendingCorrect
+  })
+  expect(hook.result.current.heard).toBeNull()
+  expect(hook.result.current.messages.at(-1)?.role).toBe('assistant')
+
+  // 2. Send extract request on PDF B, switch back to PDF A before classification returns.
+  let sendingExtract!: Promise<void>
+  await act(async () => { sendingExtract = hook.result.current.send('Extract this document') })
+  await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledTimes(2))
+  hook.rerender({ repId: 'rep-A', docId: 'doc-A', name: 'a.pdf' })
+  await act(async () => {
+    deferredExtract.resolve({ status: 'requested', action: 'extract', focus: null })
+    await sendingExtract
+  })
+  expect(hook.result.current.extractRequest).toBeNull()
+})

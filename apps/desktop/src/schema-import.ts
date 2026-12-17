@@ -418,7 +418,9 @@ function readStyles(files: Map<string, Uint8Array>): CellStyleInfo[] {
 }
 
 function excelSerialToIso(serial: number, date1904: boolean): string {
-  const epochDays = date1904 ? 24107 : 25569
+  // Excel's 1900 date system inherits Lotus 1-2-3's fictitious 1900-02-29 (serial 60):
+  // serials 1..59 (Jan 1–Feb 28, 1900) are offset by 25568 days from 1970-01-01, while >= 60 use 25569.
+  const epochDays = date1904 ? 24107 : serial < 60 ? 25568 : 25569
   const utcMs = Math.round((serial - epochDays) * 86_400_000)
   return new Date(utcMs).toISOString()
 }

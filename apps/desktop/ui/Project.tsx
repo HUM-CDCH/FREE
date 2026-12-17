@@ -6,7 +6,7 @@ import { SchemaImport, type SchemaImportTarget } from '../../studio/src/SchemaIm
 import SchemaNameEditor from '../../studio/src/SchemaNameEditor'
 import SchemaRevisionDiffView from '../../studio/src/SchemaRevisionDiffView'
 import SchemaView from '../../studio/src/SchemaView'
-import { defaultSchemaName } from '../../studio/src/schemaNames'
+import { defaultSchemaName, UNTITLED_SCHEMA_NAME } from '../../studio/src/schemaNames'
 import { Button, DeleteDialog, ModalDialog } from '../../studio/src/ui'
 import type { ProjectResource } from '../../studio/src/projectNavigation'
 import {
@@ -54,12 +54,14 @@ type Props = {
   runs: ReactNode
 }
 
-/** Clamps a workbook/source default template name safely to Desktop's 512-character schema name limit. */
+/** Derives a workbook/source default template name without double-stripping extensions, clamping safely at 512 chars. */
 export function desktopImportedSchemaName(workbookName: string): string {
   const stem = workbookName.replace(/\.[^./\\]+$/, '').trim()
-  if (!stem) return defaultSchemaName(workbookName)
+  if (stem.length <= extractionSchemaNameLimit) {
+    return defaultSchemaName(workbookName)
+  }
   const clamped = stem.slice(0, extractionSchemaNameLimit).trim()
-  return defaultSchemaName(clamped || workbookName)
+  return clamped || UNTITLED_SCHEMA_NAME
 }
 
 /**

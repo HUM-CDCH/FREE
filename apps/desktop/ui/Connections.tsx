@@ -401,6 +401,14 @@ export function resolveEndpointApiKey(
   return rawApiKey
 }
 
+export function resolveHttpDropdownModel(
+  discovered: readonly { id: string }[],
+  currentModel: string,
+): string {
+  if (discovered.length === 0) return currentModel
+  return discovered.some(m => m.id === currentModel) ? currentModel : discovered[0]!.id
+}
+
 export async function fetchHttpModels(
   invoke: Invoke,
   params: { providerId: 'openai' | 'openai-compatible'; baseUrl?: string; apiKey?: string },
@@ -1329,6 +1337,9 @@ export function NewConnection({
   const submitEnabled = canSubmitConnection(provider, codexState, codexModel, codexRuntimeReady, codexAuth.state, authBusy)
   const httpDiscovered = httpModels.phase === 'done' ? httpModels.models : []
   const useHttpDropdown = provider !== 'codex-cli' && !manualModelMode && httpDiscovered.length > 0
+  const selectedHttpDropdownModel = useHttpDropdown
+    ? resolveHttpDropdownModel(httpDiscovered, httpModel)
+    : httpModel
 
   async function loadHttpModels() {
     if (provider === 'codex-cli') return
@@ -1370,7 +1381,9 @@ export function NewConnection({
       const apiKey = resolveEndpointApiKey(provider, baseUrl, keyTargetUrlRef.current, password.current?.value)
       const persist = ring === 'available' && !!remember.current?.checked
       clear()
-      const model = provider === 'codex-cli' ? codexModel : (httpModel.trim() || String(fields.get('model') ?? '').trim())
+      const model = provider === 'codex-cli'
+        ? codexModel
+        : (useHttpDropdown ? selectedHttpDropdownModel : (httpModel.trim() || String(fields.get('model') ?? '').trim()))
       void work('Saving connection…', async () => {
         const saved = await saveAndAssignConnection(call, { provider, model, baseUrl, apiKey, remember: persist }, data.roles)
         // form.reset() also reverts the controlled provider to the first option.
@@ -1456,7 +1469,7 @@ export function NewConnection({
                     className={FIELD_CLASS}
                     name="model"
                     aria-label="Model"
-                    value={httpModel}
+                    value={selectedHttpDropdownModel}
                     onChange={event => setHttpModel(event.target.value)}
                     required
                   >
@@ -1491,7 +1504,12 @@ export function NewConnection({
               <Button
                 type="button"
                 size="sm"
-                onClick={() => setManualModelMode(mode => !mode)}
+                onClick={() => {
+                  if (manualModelMode) {
+                    setHttpModel(current => resolveHttpDropdownModel(httpDiscovered, current))
+                  }
+                  setManualModelMode(mode => !mode)
+                }}
               >
                 {manualModelMode ? 'Choose from list' : 'Enter manually'}
               </Button>

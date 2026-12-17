@@ -38,14 +38,19 @@ const {
 const { buildShellDirectory } = await import('../ui/Shell.tsx')
 const { default: ErrorBoundary } = await import('../ui/ErrorBoundary.tsx')
 const {
+  approvalBlocker,
   buildDesktopProjectGuide,
+  computeGenerateAvailability,
   computeResultsReadOnly,
   computeRunAvailability,
+  flushDirtySchemaBeforeQuit,
   resolveCorrectionTarget,
   resolveOpenRevision,
+  resultsApprovalState,
   runDesktopSchemaGeneration,
   stoppableActiveBatchJobs,
 } = await import('../ui/Inspector.tsx')
+const { quitWithFlush, pinSelectedTemplateId } = await import('../ui/App.tsx')
 const {
   default: Project,
   desktopImportedSchemaName,
@@ -605,7 +610,7 @@ test('Inspector run availability keeps apply-run enabled during pending proposal
         version: 1,
         unknown: 0,
         reviewed: true,
-        inputs: { mode: 'sample', strategy: 'CATALOG', schemaRevisionId: REV_1, sourceRevisionId: SRC_REV_1, sourceName: 'a.pdf', target },
+        inputs: { mode: 'sample', strategy: 'CATALOG', schemaRevisionId: REV_1, sourceRevisionId: SRC_REV_1, sourceName: 'a.pdf', batchId: 'pilot-batch-1', target },
       },
       {
         id: '77777777-7777-4777-8777-777777777772',
@@ -615,7 +620,7 @@ test('Inspector run availability keeps apply-run enabled during pending proposal
         version: 0,
         unknown: 0,
         reviewed: false,
-        inputs: { mode: 'sample', strategy: 'CATALOG', schemaRevisionId: REV_1, sourceRevisionId: SRC_2, sourceName: 'b.pdf', target },
+        inputs: { mode: 'sample', strategy: 'CATALOG', schemaRevisionId: REV_1, sourceRevisionId: SRC_2, sourceName: 'b.pdf', batchId: 'pilot-batch-1', target },
       },
     ],
     schemas: [{ id: REV_1, extractionSchemaId: SCHEMA_ID, revisionNumber: 1, approved: false, definition: rev1 }],
@@ -1068,6 +1073,11 @@ test('HIGH #6: stoppableActiveBatchJobs scopes Stop batch extraction strictly to
   // When no batch/pilot is actively running or queued (only paused/interrupted pilots exist), stops nothing.
   const onlyPaused = jobs.filter(j => j.inputs.batchId !== 'batch-2')
   assert.deepEqual(stoppableActiveBatchJobs(onlyPaused), [])
+
+  // Round 2 HIGH #3: Two independent legacy 1-doc batches lacking batchId (same mode + schemaRevisionId) MUST NOT be lumped together!
+  const legacySoloA = mkJob('solo-batch-new', 'doc-a', 'running', 'RUN', 'batch')
+  const legacySoloB = mkJob('solo-batch-resumed', 'doc-b', 'queued', 'RUN', 'batch')
+  assert.deepEqual(stoppableActiveBatchJobs([legacySoloA, legacySoloB]).map(j => j.id), ['solo-batch-new'])
 })
 
 test('HIGH #7: multi-template selection honors explicit template A over higher-ordinal template B (approved or draft)', () => {
@@ -1332,8 +1342,11 @@ test('MEDIUM #13: runDesktopSchemaGeneration flushes pending debounced field-not
   controller.dispose()
 })
 
-test('LOW #14: desktopImportedSchemaName aligns with Desktop 512-character template name limit', () => {
+test('LOW #14 & #17: desktopImportedSchemaName preserves multi-dot filename suffixes and clamps safely at 512 chars', () => {
   assert.equal(desktopImportedSchemaName('correspondence.xlsx'), 'correspondence')
+  assert.equal(desktopImportedSchemaName('group.A.xlsx'), 'group.A')
+  assert.equal(desktopImportedSchemaName('group.B.xlsx'), 'group.B')
+  assert.equal(desktopImportedSchemaName('archive.v2.pdf'), 'archive.v2')
   const len121 = 'a'.repeat(121)
   assert.equal(desktopImportedSchemaName(`${len121}.xlsx`), len121)
   const len512 = 'b'.repeat(512)
@@ -1341,4 +1354,269 @@ test('LOW #14: desktopImportedSchemaName aligns with Desktop 512-character templ
   const len600 = 'c'.repeat(600)
   assert.equal(desktopImportedSchemaName(`${len600}.xlsx`), 'c'.repeat(512))
   assert.equal(desktopImportedSchemaName('.xlsx'), 'Untitled template')
+})
+
+test('Round 2 HIGH #4: pinSelectedTemplateId keeps implicitly opened template A pinned after autosaving an unapproved revision', () => {
+  const SCHEMA_A = '44444444-4444-4444-8444-4444444444a1'
+  const SCHEMA_B = '44444444-4444-4444-8444-4444444444b2'
+  const approvedA = {
+    id: SCHEMA_A,
+    projectContextId: PROJECT_ID,
+    name: 'Template A',
+    createdAt: '2026-12-17T10:00:00.000Z',
+    latestRevisionId: REV_1,
+    latestRevisionNumber: 1,
+    latestOrigin: 'researcher-edit' as const,
+    latestSummary: 'v1',
+    latestCreatedAt: '2026-12-17T10:05:00.000Z',
+    latestStabilisedAt: '2026-12-17T10:20:00.000Z',
+    latestFieldCount: 1,
+    hasStabilisedRevision: true,
+    extractionCount: 1,
+  }
+  const approvedB = {
+    ...approvedA,
+    id: SCHEMA_B,
+    name: 'Template B',
+    latestRevisionId: REV_2,
+    latestStabilisedAt: '2026-12-17T10:10:00.000Z',
+  }
+
+  // Initial project open (selectedSchemaId === null) pins latest approved template A.
+  const pinned = pinSelectedTemplateId(null, [approvedB, approvedA])
+  assert.equal(pinned, SCHEMA_A)
+
+  // Editing A produces an unapproved head revision while B remains approved: pinned selection stays on A!
+  const unapprovedA = { ...approvedA, latestRevisionNumber: 2, latestStabilisedAt: null }
+  assert.equal(pinSelectedTemplateId(pinned, [approvedB, unapprovedA]), SCHEMA_A)
+  assert.equal(resolveSelectedProjectTemplate([approvedB, unapprovedA], pinned)?.id, SCHEMA_A)
+
+  // Deleting A falls back cleanly to B.
+  assert.equal(pinSelectedTemplateId(pinned, [approvedB]), SCHEMA_B)
+})
+
+test('Round 2 MEDIUM #8: Clear template followed by Generate template succeeds cleanly without calling prepareUse on empty draft', async () => {
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = []
+  const rev1: SchemaRevision = {
+    schemaRevisionId: REV_1,
+    extractionSchemaId: SCHEMA_ID,
+    revisionNumber: 1,
+    origin: 'suggestion',
+    createdAt: '2026-12-17T10:00:00.000Z',
+    stabilisedAt: null,
+    recordDescription: 'Initial record',
+    recordScope: 'records',
+    schemaNodes: [{ id: 'f-old', name: 'old_field', type: 'string' }],
+  }
+  const invoke = async <T>(method: string, params: object = {}): Promise<T> => {
+    const p = params as Record<string, unknown>
+    calls.push({ method, params: p })
+    if (method === 'generateSchema') {
+      return {
+        definition: {
+          recordDescription: 'Freshly generated record',
+          recordScope: 'records',
+          schemaNodes: [{ id: 'f-new', name: 'author', type: 'string' }],
+        },
+        summary: 'Generated fresh',
+        sourceCoverage: { complete: true },
+      } as T
+    }
+    if (method === 'appendSchemaRevision') {
+      const def = p.definition as SavedSchemaDefinition
+      return {
+        ...rev1,
+        schemaRevisionId: REV_2,
+        revisionNumber: 2,
+        origin: 'suggestion',
+        recordDescription: def.recordDescription,
+        recordScope: def.recordScope,
+        schemaNodes: def.schemaNodes,
+      } as T
+    }
+    if (method === 'listSchemaRevisions') return [] as T
+    throw Error(`unexpected_${method}`)
+  }
+
+  const persistence = createDesktopSchemaPersistence({
+    projectId: PROJECT_ID,
+    initial: rev1,
+    debounceMs: 60_000,
+    invoke,
+  })
+  const controller = createSchemaEditorController(persistence, {
+    initialDraft: { recordDescription: rev1.recordDescription, schemaNodes: rev1.schemaNodes },
+    initialRevisionNumber: 1,
+    initialExtractableRevisionId: REV_1,
+  })
+
+  // Clear template removes draft while keeping extractionSchemaId.
+  await controller.reset()
+  assert.equal(controller.snapshot().view, 'empty')
+  assert.equal(controller.snapshot().draft, null)
+  assert.equal(controller.snapshot().extractionSchemaId, SCHEMA_ID)
+
+  // Generate template immediately afterwards MUST succeed with baseRevisionId omitted.
+  await runDesktopSchemaGeneration({
+    schema: controller,
+    projectId: PROJECT_ID,
+    sourceRevisionId: SRC_REV_1,
+    instruction: '',
+    operationId: '99999999-9999-4999-8999-999999999988',
+    invoke,
+  })
+  const genCall = calls.find(c => c.method === 'generateSchema')
+  assert.ok(genCall)
+  assert.equal(genCall.params.baseRevisionId, undefined)
+  assert.equal(controller.snapshot().view, 'editing')
+  assert.equal(controller.snapshot().draft?.schemaNodes[0]?.name, 'author')
+
+  controller.dispose()
+})
+
+test('Round 2 MEDIUM #10: Quit FREE flushes dirty debounced template autosave before invoking exit IPC', async () => {
+  const order: string[] = []
+  const rev1: SchemaRevision = {
+    schemaRevisionId: REV_1,
+    extractionSchemaId: SCHEMA_ID,
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-12-17T10:00:00.000Z',
+    stabilisedAt: null,
+    recordDescription: 'Record',
+    recordScope: 'document',
+    schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }],
+  }
+  const invoke = async <T>(method: string, params: object = {}): Promise<T> => {
+    order.push(method)
+    if (method === 'appendSchemaRevision') {
+      const def = (params as { definition: SavedSchemaDefinition }).definition
+      return { ...rev1, schemaRevisionId: REV_2, revisionNumber: 2, schemaNodes: def.schemaNodes } as T
+    }
+    if (method === 'listSchemaRevisions') return [] as T
+    if (method === 'exit') return null as T
+    throw Error(`unexpected_${method}`)
+  }
+
+  const persistence = createDesktopSchemaPersistence({
+    projectId: PROJECT_ID,
+    initial: rev1,
+    debounceMs: 60_000,
+    invoke,
+  })
+  const controller = createSchemaEditorController(persistence, {
+    initialDraft: { recordDescription: rev1.recordDescription, schemaNodes: rev1.schemaNodes },
+    initialRevisionNumber: 1,
+    initialExtractableRevisionId: REV_1,
+  })
+
+  // Commit a field edit within the debounce window, then Quit FREE.
+  controller.commit(nodes => [...nodes, { id: 'f2', name: 'date', type: 'string' }], 'Added date')
+  assert.equal(controller.snapshot().save?.status, 'dirty')
+
+  await quitWithFlush(
+    () => flushDirtySchemaBeforeQuit(controller),
+    () => invoke('exit'),
+  )
+  assert.equal(order.indexOf('appendSchemaRevision') >= 0, true)
+  assert.equal(order.indexOf('exit') > order.indexOf('appendSchemaRevision'), true)
+  assert.equal(controller.snapshot().save?.status, 'saved')
+
+  controller.dispose()
+})
+
+test('Round 2 MEDIUM #11, #12, #13: approval blocker, Results approval scoping to shown job template, and ADR 0038 Generate scope gate', () => {
+  const baseSnap = {
+    view: 'editing' as const,
+    draft: { recordDescription: 'Entry', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' as const }] },
+    draftVersion: 1,
+    replacementVersion: 0,
+    save: null,
+    history: [],
+    extractionSchemaId: SCHEMA_ID,
+    currentRevisionNumber: 1,
+    extractableSchemaRevisionId: REV_1,
+    creatingFromRevisionId: null,
+    previewingRevisionId: null,
+    historicalPreview: null,
+    sourceCoverage: null,
+    recordScope: 'records' as const,
+    input: null,
+    editingBlockedReason: null,
+    useBlockedReason: null,
+    generating: false,
+    generationError: null,
+    cancellationError: null,
+  }
+
+  // MEDIUM #11: empty 0-field draft and missing recordScope block template approval.
+  assert.equal(approvalBlocker(baseSnap), null)
+  assert.match(approvalBlocker({ ...baseSnap, draft: { recordDescription: 'Entry', schemaNodes: [] } }) ?? '', /at least one field/i)
+  assert.match(approvalBlocker({ ...baseSnap, recordScope: null }) ?? '', /one record or many/i)
+
+  // MEDIUM #12: Results approval refuses to authorize Template A (REV_1) from Template B's (REV_2) finalized extraction.
+  const jobForB = {
+    state: 'complete' as const,
+    reviewed: true,
+    inputs: { schemaRevisionId: REV_2 } as DesktopWorkspaceState['jobs'][number]['inputs'],
+  }
+  assert.deepEqual(
+    resultsApprovalState({
+      shown: jobForB,
+      activePage: { finalized: true },
+      schemaSnap: baseSnap,
+      isApproved: false,
+      reapproval: true,
+      approveRevisionId: REV_1,
+      readOnly: false,
+    }),
+    { canShow: false, disabledReason: null },
+  )
+
+  // When shown extraction matches REV_1: enabled for valid template, disabled with blocker reason for 0-field template.
+  const jobForA = {
+    state: 'complete' as const,
+    reviewed: true,
+    inputs: { schemaRevisionId: REV_1 } as DesktopWorkspaceState['jobs'][number]['inputs'],
+  }
+  assert.deepEqual(
+    resultsApprovalState({
+      shown: jobForA,
+      activePage: { finalized: true },
+      schemaSnap: baseSnap,
+      isApproved: false,
+      reapproval: false,
+      approveRevisionId: REV_1,
+      readOnly: false,
+    }),
+    { canShow: true, disabledReason: null },
+  )
+  const emptyDraftApproval = resultsApprovalState({
+    shown: jobForA,
+    activePage: { finalized: true },
+    schemaSnap: { ...baseSnap, draft: { recordDescription: 'Entry', schemaNodes: [] } },
+    isApproved: false,
+    reapproval: true,
+    approveRevisionId: REV_1,
+    readOnly: false,
+  })
+  assert.equal(emptyDraftApproval.canShow, true)
+  assert.match(emptyDraftApproval.disabledReason ?? '', /at least one field/i)
+
+  // MEDIUM #13 (ADR 0038): WorkflowCard Generate template is disabled before first template until recordScope is chosen.
+  const preScope = computeGenerateAvailability({
+    schemaSnap: { ...baseSnap, view: 'empty', draft: null, recordScope: null },
+    hasSchemaTarget: true,
+    chatBusy: false,
+  })
+  assert.equal(preScope.disabled, true)
+  assert.equal(preScope.reason, 'choose one record or many in the chat first')
+
+  const withScope = computeGenerateAvailability({
+    schemaSnap: { ...baseSnap, view: 'empty', draft: null, recordScope: 'document' },
+    hasSchemaTarget: true,
+    chatBusy: false,
+  })
+  assert.equal(withScope.disabled, false)
+  assert.equal(withScope.reason, null)
 })

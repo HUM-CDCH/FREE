@@ -469,6 +469,7 @@ export class DefinitionStore {
       if (!row) throw Error('unknown_schema')
       const revision = rowToRevision(row)
       if (revision.approved) return revision
+      validateExecutableDefinition(revision.definition)
 
       const hasStabilisedSibling = !!this.q.db.prepare(
         'SELECT 1 FROM schema_revision WHERE extractionSchemaId=? AND approved=1 LIMIT 1'

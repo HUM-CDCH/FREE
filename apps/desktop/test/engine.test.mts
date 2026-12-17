@@ -85,10 +85,11 @@ test('unapproved single and pilot (up to 5 docs) allowed; batch gated on approva
   // Full batch is gated on approval.
   assert.throws(() => engine.admit(req), /schema_unapproved/)
 
-  // Single-doc extraction is allowed before approval (only 1 doc).
+  // Single-doc extraction is allowed before approval (only 1 doc, no batchId).
   assert.throws(() => engine.admit({ ...req, mode: 'single', sourceIds: [a.id, b.id] }), /invalid_request/)
   const [singleJob] = engine.admit({ ...req, request: randomUUID(), mode: 'single', sourceIds: [a.id] })
   assert.equal(singleJob.inputs.mode, 'single')
+  assert.equal(singleJob.inputs.batchId, undefined)
   await engine.idle()
   assert.equal(q.get(singleJob.id).state, 'complete')
 
@@ -113,9 +114,11 @@ test('unapproved single and pilot (up to 5 docs) allowed; batch gated on approva
   await engine.idle()
   for (const job of pilotJobs) assert.equal(q.get(job.id).state, 'complete')
 
-  // Single-doc sample preserves pinned inputs & Article v2 options.
+  // Single-doc sample gets a fresh batchId and preserves pinned inputs & Article v2 options.
   const [job] = engine.admit({ ...req, request: randomUUID(), mode: 'sample', sourceIds: [a.id] })
   const inputs = job.inputs
+  assert.ok(inputs.batchId)
+  assert.notEqual(inputs.batchId, pilotJobs[0].inputs.batchId)
   assert.equal(inputs.sourceRevisionId, a.id)
   assert.equal(inputs.generation, a.generation)
   assert.equal(inputs.sourceName, a.name)
@@ -219,6 +222,18 @@ test('atomic batch, no cross-project sources, pin parameters and replay', async 
     ids,
   )
   assert.equal(db.prepare('select count(*) n from job').get().n, 2)
+})
+test('1-document batches always get distinct fresh batchIds so independent batches never collide', async (t) => {
+  const { q, lib, req, a, b, engine } = await setup(t)
+  lib.approve(req.schemaId)
+  const [batch1] = engine.admit({ ...req, request: randomUUID(), mode: 'batch', sourceIds: [a.id] })
+  const [batch2] = engine.admit({ ...req, request: randomUUID(), mode: 'batch', sourceIds: [b.id] })
+  assert.ok(batch1.inputs.batchId)
+  assert.ok(batch2.inputs.batchId)
+  assert.notEqual(batch1.inputs.batchId, batch2.inputs.batchId)
+  await engine.idle()
+  assert.equal(q.get(batch1.id).state, 'complete')
+  assert.equal(q.get(batch2.id).state, 'complete')
 })
 test('queued while active and independent pause/stop, no terminal replay', async (t) => {
   const { q, lib, req, engine, controls, starts } = await setup(t)

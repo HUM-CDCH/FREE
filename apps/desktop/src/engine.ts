@@ -80,6 +80,7 @@ export class Engine {
     const schema = validateExecutableDefinition(revision.definition)
     const strategy = strategyOf(schema.recordScope)
     const current = new Map(this.library.sources(projectId).map(source => [source.id, source]))
+    const batchId = mode === 'batch' || mode === 'sample' ? randomUUID() : undefined
     const inputs = sourceIds.map(sourceRevisionId => {
       const source = current.get(sourceRevisionId)
       if (!source) throw Error('source_missing')
@@ -89,7 +90,7 @@ export class Engine {
         incompletePages: source.info.incompletePages ?? [], schemaRevisionId: schemaId, schema,
         selectionId: randomUUID(), target, model: target.model, options: options(strategy), strategy,
         catalogConcurrency: strategy === 'CATALOG' ? checked.data.catalogConcurrency : 1, mode, requestDigest: digest,
-        ...(sourceIds.length > 1 && { batchId: id }),
+        ...(batchId && { batchId }),
       }
     })
     const jobs = this.q.write(() => inputs.map((selection, i) => this.q.admit(keys[i]!, selection)))

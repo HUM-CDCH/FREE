@@ -841,4 +841,137 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(screen.getByRole('region', { name: 'Results ready' })).toBeVisible()
     expect(screen.queryByText(/Results ready · Compare/)).not.toBeInTheDocument()
   })
+
+  it('clears restartFor when stop confirmation is canceled so a later ordinary Stop never starts an extraction', async () => {
+    const def = { recordDescription: 'Letters', schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' as const }] }
+    const acknowledged = {
+      schemaRevisionId: 'current-rev',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 2,
+      recordScope: 'records' as const,
+      origin: 'suggestion' as const,
+      createdAt: '2026-11-11T00:00:00.000Z',
+      stabilisedAt: null,
+      ...def,
+    }
+    const saved: import('./schemaSaveCoordinator').SchemaSaveState = {
+      status: 'saved',
+      acknowledged: acknowledged as never,
+      draft: def,
+      recordScope: 'records',
+    }
+    const schema = createSchemaEditorController(
+      {
+        ...testSchemaPersistence(),
+        saveState: () => saved,
+      },
+      { initialDraft: def },
+    )
+    const start = vi.fn()
+    const stopConfirmation = Promise.withResolvers<boolean>()
+    const command = vi.fn((action: 'pause' | 'resume' | 'retry' | 'stop') =>
+      action === 'stop' ? stopConfirmation.promise : undefined,
+    )
+    let latest: RailChatProps['latest'] = {
+      extractionId: 'ext-old',
+      schemaRevisionId: 'earlier-rev',
+      status: 'PAUSED',
+      progress: 'Paused',
+      toCheck: null,
+    }
+
+    function Harness() {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={chat}
+          sourceDocumentName="letters.pdf"
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          run={{ start, available: true, unavailableReason: null }}
+          control={{
+            busy: false,
+            continueBlocked: null,
+            continueDescription: 'Continue',
+            pauseDescription: 'Pause',
+            command,
+          }}
+          latest={latest}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<Harness />)
+    // Choose "Run again with the current template", then cancel the stop confirmation (resolves false).
+    fireEvent.click(within(screen.getByRole('region', { name: 'Extraction' })).getByRole('button', { name: /Run again with the current template/ }))
+    expect(command).toHaveBeenCalledExactlyOnceWith('stop')
+    await act(async () => {
+      stopConfirmation.resolve(false)
+      await stopConfirmation.promise
+    })
+
+    // Later ordinary Stop transitions extraction to STOPPED: MUST NOT auto-start a new extraction.
+    command.mockImplementationOnce(() => Promise.resolve(true))
+    fireEvent.click(within(screen.getByRole('region', { name: 'Extraction' })).getByRole('button', { name: /Stop/ }))
+    latest = { ...latest, status: 'STOPPED' }
+    view.rerender(<Harness />)
+    expect(start).not.toHaveBeenCalled()
+  })
+
+  it('disables Clear conversation while a result-correction is active and cancels lingering corrections on confirm (ADR 0029)', async () => {
+    const schema = schemaWithFields()
+    const stop = vi.fn()
+    const discard = vi.fn()
+    const dismissRerun = vi.fn()
+    let currentCorrections: ResultCorrections = {
+      pending: null,
+      busy: 'proposing',
+      propose: vi.fn(async () => {}),
+      save: vi.fn(async () => {}),
+      discard,
+      stop,
+      available: true,
+      rerun: { request: 1, reason: 'Missed record' },
+      dismissRerun,
+    }
+    const clearConversation = vi.fn(async () => {})
+
+    function ClearHarness() {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{
+            ...chat,
+            messages: [{ role: 'user', text: 'Fix record 1' }],
+            clearConversation,
+          }}
+          sourceDocumentName="letters.pdf"
+          corrections={currentCorrections}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<ClearHarness />)
+    // While proposing, Clear conversation is disabled (ADR 0029).
+    expect(screen.getByRole('button', { name: 'Clear conversation' })).toBeDisabled()
+
+    // Once idle (with a lingering rerun offer), Clear conversation opens and confirming cancels/clears corrections.
+    currentCorrections = { ...currentCorrections, busy: null }
+    view.rerender(<ClearHarness />)
+    const clearBtn = screen.getByRole('button', { name: 'Clear conversation' })
+    expect(clearBtn).not.toBeDisabled()
+    fireEvent.click(clearBtn)
+    const dialog = screen.getByRole('dialog', { name: 'Clear the conversation?' })
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Clear conversation' }))
+    })
+    expect(clearConversation).toHaveBeenCalledOnce()
+    expect(stop).toHaveBeenCalled()
+    expect(discard).toHaveBeenCalledOnce()
+    expect(dismissRerun).toHaveBeenCalledOnce()
+  })
 })

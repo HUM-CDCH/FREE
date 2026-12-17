@@ -1048,3 +1048,63 @@ test('probe succeeds via prompt-only fallback after explicit 400/422 response_fo
   await assert.rejects(probe(promptOnlyCfg), /incompatible_schema/)
   resetTransportCapabilityCaches()
 })
+
+test('probe 422 rejecting chat_template_kwargs while echoing response_format retries WITH response_format and keeps hidden challenge secret', async (t) => {
+  resetTransportCapabilityCaches()
+  const bodies: Record<string, unknown>[] = []
+
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    bodies.push(body)
+    if ('truncate' in body || 'chat_template_kwargs' in body) {
+      // Echo the full request payload (including "response_format") inside a Pydantic-style 422 extra_forbidden error.
+      return new Response(
+        JSON.stringify({
+          detail: [
+            {
+              type: 'extra_forbidden',
+              loc: ['body', 'chat_template_kwargs'],
+              msg: 'Extra inputs are not permitted',
+              input: body,
+            },
+          ],
+        }),
+        { status: 422 },
+      )
+    }
+    assert.ok(body.response_format, 'retry after extra_forbidden MUST keep response_format intact')
+    const check = body.response_format.json_schema.schema.properties.check.enum[0]
+    assert.equal(
+      JSON.stringify(body.messages).includes(check),
+      false,
+      'retry MUST NOT expose the hidden challenge in messages',
+    )
+    return Response.json({
+      model: body.model,
+      choices: [{ message: { content: JSON.stringify({ title: 'Atlante', check }) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 90, completion_tokens: 20 },
+    })
+  })
+
+  const cfg = {
+    ...config,
+    providerId: 'openai-compatible' as const,
+    id: 'strict-pydantic-echo-model',
+    baseUrl: 'http://127.0.0.1:18081/v1',
+  }
+
+  await probe(cfg)
+  assert.equal(bodies.length, 2)
+  assert.ok('chat_template_kwargs' in bodies[0]!)
+  assert.equal('chat_template_kwargs' in bodies[1]!, false)
+  assert.ok(bodies[1]!.response_format)
+
+  // Subsequent probe MUST stay in structured-output mode (not cached as prompt-only) in 1 request.
+  bodies.length = 0
+  await probe(cfg)
+  assert.equal(bodies.length, 1)
+  assert.ok(bodies[0]!.response_format)
+  const secondCheck = (bodies[0]!.response_format as any).json_schema.schema.properties.check.enum[0]
+  assert.equal(JSON.stringify(bodies[0]!.messages).includes(secondCheck), false)
+  resetTransportCapabilityCaches()
+})

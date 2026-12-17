@@ -1204,6 +1204,113 @@ test('secret_in_message defense-in-depth blocks persisting session and loaded re
   assert.equal(saved.entry.text, 'Normal message after forget')
 })
 
+test('post-restart remembered API key cannot leak to separate local Chat provider or SQLite project_chat', async (t) => {
+  const rememberedSecret = 'sk-post-restart-remembered-template-99'
+  const keyringStore = new Map<string, string>()
+  let keyringLocked = false
+  const keyringFactory = async (service: string, account: string) => ({
+    async getPassword() {
+      if (keyringLocked) throw Error('keychain locked')
+      return keyringStore.get(service + ':' + account) ?? null
+    },
+    async setPassword(value: string) {
+      keyringStore.set(service + ':' + account, value)
+    },
+    async deleteCredential() {
+      return keyringStore.delete(service + ':' + account)
+    },
+  })
+
+  const { q, lib, file } = fixture(t)
+  // Process 1: save a local unkeyed Chat connection and a remembered remote Template connection.
+  const conn1 = new Connections(q, 'profile', keyringFactory)
+  const localChat = await conn1.add({
+    provider: 'openai-compatible',
+    model: 'local-llama',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+  })
+  const remoteTemplate = await conn1.add({
+    provider: 'openai',
+    model: 'gpt-4o',
+    apiKey: rememberedSecret,
+    remember: true,
+  })
+  conn1.assign({ chat: localChat.id, schema: remoteTemplate.id, extract: remoteTemplate.id })
+  const proj = lib.create('Restart Secret Guard')
+  const src = await lib.importPDF(proj.id, file)
+
+  // Process 2 (simulated restart): brand-new Connections + Workspace with empty in-memory caches.
+  const sentCalls: Array<{ model: string; stage: string }> = []
+  const conn2 = new Connections(q, 'profile', keyringFactory)
+  const app2 = new Workspace(
+    q,
+    lib,
+    conn2,
+    new Engine(q, lib, async () => {
+      throw Error('unused')
+    }),
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (cfg, req) => {
+      sentCalls.push({ model: cfg.id, stage: req.stage })
+      return { text: '{"intent":"question","focus":null}', inputTokens: 10, outputTokens: 10 }
+    },
+  )
+  const call2 = (m: string, p: Record<string, unknown> = {}) => app2.call(m, p)
+
+  // Accidentally pasting the remembered Template key into Chat, editSchema, generateSchema, or appendProjectChat
+  // right after restart MUST be rejected with secret_in_message before any model call or SQLite write!
+  await assert.rejects(
+    call2('schemaChat', {
+      projectId: proj.id,
+      message: `Oops pasted ${rememberedSecret}`,
+      activeSourceRevisionId: src.id,
+      operationId: randomUUID(),
+    }),
+    /secret_in_message/,
+  )
+  await assert.rejects(
+    call2('editSchema', {
+      projectId: proj.id,
+      instruction: `Look at ${rememberedSecret}`,
+      currentSchema: definition,
+      activeSourceRevisionId: src.id,
+      operationId: randomUUID(),
+    }),
+    /secret_in_message/,
+  )
+  await assert.rejects(
+    call2('generateSchema', {
+      projectId: proj.id,
+      sourceRevisionIds: [src.id],
+      instructions: `Use ${rememberedSecret}`,
+      operationId: randomUUID(),
+    }),
+    /secret_in_message/,
+  )
+  await assert.rejects(
+    call2('appendProjectChat', {
+      projectId: proj.id,
+      entry: { kind: 'message', role: 'user', text: `Persisted ${rememberedSecret}` },
+    }),
+    /secret_in_message/,
+  )
+  assert.equal(sentCalls.length, 0)
+  assert.deepEqual(await call2('listProjectChat', { projectId: proj.id }), [])
+
+  // If keychain is locked on a fresh restart, ordinary local Chat still works without crashing.
+  keyringLocked = true
+  const conn3 = new Connections(q, 'profile', keyringFactory)
+  assert.equal(await conn3.containsAnySecret('ordinary question'), false)
+})
+
 test('Workspace allows 200-char and 512-char template names and rejects 513-char names', async (t) => {
   const { call, projectId } = await project(t)
   const name200 = 'W'.repeat(200)

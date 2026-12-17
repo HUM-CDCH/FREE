@@ -341,6 +341,8 @@ export function createDesktopSchemaPersistence(
 export type DesktopSchemaScope = {
   projectId: string
   extractionSchemaId: string | null
+  /** Permit switching to a different extractionSchemaId during server reconciliation (true only for explicit selection). */
+  allowSchemaSwitch?: boolean
   initialRevision: (AcknowledgedSchemaRevision & {
     sourceCoverage?: SourceCoverage | null
     name?: string | null
@@ -417,9 +419,9 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
       prev.stabilisedAt !== next.stabilisedAt ||
       prev.name !== next.name
     ) {
-      controller.reconcileServerState(next, { allowSchemaSwitch: true })
+      controller.reconcileServerState(next, { allowSchemaSwitch: scope.allowSchemaSwitch ?? true })
     }
-  }, [controller, scope.initialRevision])
+  }, [controller, scope.allowSchemaSwitch, scope.initialRevision])
 
   return controller
 }

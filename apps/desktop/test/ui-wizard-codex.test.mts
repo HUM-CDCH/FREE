@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
+import { createRequire, registerHooks } from 'node:module'
 import * as React from 'react'
+import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
 import { GIB, recommend, type HardwareReport } from '../src/hardware.ts'
@@ -49,6 +50,7 @@ const {
   resetEndpointCredentialsAndModels,
   resolveCodexSelection,
   resolveEndpointApiKey,
+  resolveHttpDropdownModel,
   saveAndAssignConnection,
   savedCodexRuntimeBadge,
   startCodexLoginFlow,
@@ -1795,4 +1797,157 @@ test('Connections: changing Base URL clears entered API key and discovered model
     resolveEndpointApiKey('openai', undefined, '', 'sk-openai-key'),
     'sk-openai-key',
   )
+})
+
+test('Round 2 MEDIUM #9: Choose from list syncs httpModel to the displayed dropdown option so save never submits a stale manual ID', async () => {
+  assert.equal(resolveHttpDropdownModel([{ id: 'model-a' }, { id: 'model-b' }], 'manual-c'), 'model-a')
+  assert.equal(resolveHttpDropdownModel([{ id: 'model-a' }, { id: 'model-b' }], 'model-b'), 'model-b')
+  assert.equal(resolveHttpDropdownModel([], 'manual-c'), 'manual-c')
+
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const win = dom.window
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLSelectElement: globalThis.HTMLSelectElement,
+    FormData: globalThis.FormData,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+
+  const submittedSpecs: Array<Record<string, unknown>> = []
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string, args: { method?: string; params?: Record<string, unknown> } = {}) => {
+      if (cmd !== 'api') return null
+      if (args.method === 'keyring') return 'missing'
+      if (args.method === 'addConnection') {
+        submittedSpecs.push(args.params ?? {})
+        return {
+          id: '11111111-1111-4111-8111-111111111111',
+          provider: 'openai',
+          model: String(args.params?.model ?? ''),
+          baseUrl: 'https://api.openai.com/v1',
+          credential: 'session',
+          contextTokens: 128000,
+          maxTokens: 8192,
+        }
+      }
+      if (args.method === 'assign') return null
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLSelectElement: win.HTMLSelectElement,
+    FormData: win.FormData,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const setInputValue = (el: HTMLInputElement, value: string) => {
+    const descriptor = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')
+    descriptor?.set?.call(el, value)
+    el.dispatchEvent(new win.Event('input', { bubbles: true }))
+    el.dispatchEvent(new win.Event('change', { bubbles: true }))
+  }
+
+  try {
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: makeWorkspace(),
+              busy: '',
+              error: '',
+              notice: '',
+              work: async (_label, op) => {
+                await op()
+                return true
+              },
+              connect: () => {},
+            },
+          },
+          React.createElement(NewConnection, {
+            initialProvider: 'openai',
+            initialHttpModels: { phase: 'done', models: [{ id: 'model-a' }, { id: 'model-b' }] },
+            initialModel: 'model-a',
+          }),
+        ),
+      )
+    })
+
+    // 1. Switch to manual input and type model C.
+    const findButton = (text: string) =>
+      [...container.querySelectorAll('button')].find(btn => btn.textContent?.trim() === text)
+    const manualBtn = findButton('Enter manually')
+    assert.ok(manualBtn)
+    await React.act(async () => { manualBtn.click() })
+
+    const modelInput = container.querySelector('input[name="model"]') as HTMLInputElement | null
+    assert.ok(modelInput)
+    await React.act(async () => { setInputValue(modelInput, 'manual-c') })
+
+    const keyInput = container.querySelector('input[name="key"]') as HTMLInputElement | null
+    assert.ok(keyInput)
+    await React.act(async () => { setInputValue(keyInput, 'sk-test-key') })
+
+    // 2. Click "Choose from list" and immediately submit without changing the dropdown.
+    const listBtn = findButton('Choose from list')
+    assert.ok(listBtn)
+    await React.act(async () => { listBtn.click() })
+
+    const selectEl = container.querySelector('select[name="model"]') as HTMLSelectElement | null
+    assert.ok(selectEl)
+    assert.equal(selectEl.value, 'model-a')
+
+    const form = container.querySelector('form')!
+    await React.act(async () => {
+      form.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }))
+      await Promise.resolve()
+    })
+
+    // 3. Saved connection MUST use displayed dropdown option 'model-a', NEVER stale 'manual-c'.
+    assert.equal(submittedSpecs.length, 1)
+    assert.equal(submittedSpecs[0]!.model, 'model-a')
+  } finally {
+    await React.act(async () => {
+      root.unmount()
+    })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      HTMLInputElement: savedGlobals.HTMLInputElement,
+      HTMLSelectElement: savedGlobals.HTMLSelectElement,
+      FormData: savedGlobals.FormData,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+  }
 })

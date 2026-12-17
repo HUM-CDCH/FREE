@@ -222,6 +222,41 @@ export class Connections {
     return false
   }
 
+  /**
+   * Checks `text` against all active session keys AND lazily loads/caches remembered keychain secrets
+   * so post-restart remembered keys can never leak into chat or SQLite. Ignores unavailable/missing
+   * keychain entries and never caches keys for forgotten/revoked connections.
+   */
+  async containsAnySecret(text: string): Promise<boolean> {
+    if (!text) return false
+    if (this.containsActiveSecret(text)) return true
+    const missing = this.list().filter(
+      t => t.credential === 'remembered' && !this.#loadedSecrets.has(t.id),
+    )
+    if (!missing.length) return false
+    return this.serial(async () => {
+      if (this.containsActiveSecret(text)) return true
+      for (const target of missing) {
+        if (this.#loadedSecrets.has(target.id)) continue
+        let current: Target
+        try { current = this.active(target) }
+        catch { continue }
+        if (current.credential !== 'remembered') continue
+        try {
+          const apiKey = await this.keyring(current, e => e.getPassword())
+          if (!apiKey || !key.safeParse(apiKey).success) continue
+          try { this.active(current) }
+          catch { continue }
+          this.#loadedSecrets.set(current.id, apiKey)
+          if (text.includes(apiKey)) return true
+        } catch {
+          // Ignore keyring_unavailable / credential_missing so other providers keep working.
+        }
+      }
+      return this.containsActiveSecret(text)
+    })
+  }
+
   async reauthorize(expected: Target, apiKey: string): Promise<void> {
     if (!key.safeParse(apiKey).success) throw Error('invalid_connection')
     const pinned = { ...expected }

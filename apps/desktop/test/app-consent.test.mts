@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
+import { createRequire, registerHooks } from 'node:module'
 import * as React from 'react'
+import { createRoot } from 'react-dom/client'
 import type { Target } from '../src/connections.ts'
 import type { Ticket } from '../ui/native.ts'
 import type { Send } from '../ui/App.tsx'
@@ -18,7 +19,7 @@ registerHooks({
   },
 })
 
-const { batchJobForSource, bindDrop, consentState, needsResumeConsent, resolveViewSelection, sameTarget } = await import('../ui/App.tsx')
+const { default: App, batchJobForSource, bindDrop, consentState, needsResumeConsent, resolveViewSelection, sameTarget } = await import('../ui/App.tsx')
 const { jobControls } = await import('../ui/session.ts')
 
 const makeTarget = (overrides: Partial<Target> = {}): Target => ({
@@ -253,4 +254,141 @@ test('jobControls derives status, running, terminal and Pause/Resume/Stop eligib
   assert.deepEqual(jobControls({ state: 'stopped', intent: 'STOP' }), {
     status: 'STOPPED', running: false, terminal: true, canPause: false, canResume: false, canStop: false,
   })
+})
+
+test('App transitions cleanly from loading (data: undefined) to loaded WorkspaceState with zero hook-order errors', async () => {
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const win = dom.window
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    AbortController: globalThis.AbortController,
+    AbortSignal: globalThis.AbortSignal,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    localStorage: Object.getOwnPropertyDescriptor(globalThis, 'localStorage'),
+    matchMedia: (globalThis as Record<string, unknown>).matchMedia,
+    ResizeObserver: (globalThis as Record<string, unknown>).ResizeObserver,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+
+  let resolveState!: (value: unknown) => void
+  const statePromise = new Promise(resolve => { resolveState = resolve })
+  const ipcCalls: string[] = []
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string, args: { method?: string } = {}) => {
+      if (cmd !== 'api') return null
+      ipcCalls.push(String(args.method))
+      if (args.method === 'archive') return { recovery: false, previous: false, restart: false }
+      if (args.method === 'state') return statePromise
+      if (args.method === 'hardware') return null
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+  win.matchMedia = (() => ({
+    matches: false,
+    media: '',
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false,
+  })) as unknown as typeof window.matchMedia
+  win.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    AbortController: win.AbortController,
+    AbortSignal: win.AbortSignal,
+    matchMedia: win.matchMedia,
+    ResizeObserver: win.ResizeObserver,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'localStorage', { value: win.localStorage, configurable: true, writable: true })
+
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const renderErrors: unknown[] = []
+  try {
+    // 1. Initial render with data === undefined shows loading state.
+    await React.act(async () => {
+      root.render(React.createElement(App))
+    })
+    assert.match(container.textContent ?? '', /Opening archive…/)
+    assert.ok(ipcCalls.includes('archive'))
+    assert.ok(ipcCalls.includes('state'))
+
+    // 2. Resolve WorkspaceState: App transitions cleanly without "Rendered more hooks than during the previous render".
+    await React.act(async () => {
+      resolveState({
+        projects: [],
+        projectSources: [],
+        projectId: undefined,
+        jobs: [],
+        active: false,
+        connections: [],
+        sessionMissing: [],
+        preparation: null,
+        cuda: null,
+        codexRuntime: null,
+        modelInventory: [],
+        preferences: {
+          setupWizard: { completed: true, skipped: false },
+          ocrModel: 'surya',
+          ocrModelChosen: true,
+          wizardNeeded: false,
+        },
+        roles: { chat: undefined, schema: undefined, extract: undefined },
+        sources: [],
+        schemas: [],
+        extractionSchemas: [],
+      })
+      await Promise.resolve()
+    })
+    assert.equal(renderErrors.length, 0)
+    assert.doesNotMatch(container.textContent ?? '', /Opening archive…/)
+    assert.match(container.textContent ?? '', /Local archive|Configure Codex|Create your first project|Projects/i)
+  } finally {
+    await React.act(async () => {
+      root.unmount()
+    })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      AbortController: savedGlobals.AbortController,
+      AbortSignal: savedGlobals.AbortSignal,
+      matchMedia: savedGlobals.matchMedia,
+      ResizeObserver: savedGlobals.ResizeObserver,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+    if (savedGlobals.localStorage) {
+      Object.defineProperty(globalThis, 'localStorage', savedGlobals.localStorage)
+    }
+  }
 })

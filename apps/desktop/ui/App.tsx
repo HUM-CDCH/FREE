@@ -17,7 +17,7 @@ import Inspector, { type InspectorView } from './Inspector.tsx'
 import Models, { ocrEngineOptions } from './Models.tsx'
 import { call, onDrop, type Ticket } from './native.ts'
 import Pdf from './Pdf.tsx'
-import Project from './Project.tsx'
+import Project, { resolveSelectedProjectTemplate } from './Project.tsx'
 import type { Mark } from './Review.tsx'
 import {
   Session,
@@ -78,7 +78,8 @@ export type Send = {
 
 type BoardDialog =
   | Extract<Send, { kind: 'resume' }>
-  | { kind: 'stop' | 'reprocess'; id: string }
+  | { kind: 'stop'; id: string; resolve?: (confirmed: boolean) => void }
+  | { kind: 'reprocess'; id: string }
   | { kind: 'models' }
 
 export { sameTarget } from './session.ts'
@@ -139,6 +140,39 @@ export function resolveViewSelection(
     }
   }
   return { panel: next, jobId: undefined }
+}
+
+/**
+ * Pins the active template ID once a project opens with templates so autosaving an edit
+ * on an implicitly opened approved template never silently switches to another template.
+ */
+export function pinSelectedTemplateId(
+  currentSelectedSchemaId: string | null,
+  extractionSchemas: DesktopWorkspaceState['extractionSchemas'],
+): string | null {
+  const summaries = extractionSchemas ?? []
+  if (summaries.length === 0) return currentSelectedSchemaId
+  if (currentSelectedSchemaId !== null) {
+    if (summaries.some(item => item.id === currentSelectedSchemaId)) {
+      return currentSelectedSchemaId
+    }
+    return resolveSelectedProjectTemplate(summaries, null)?.id ?? null
+  }
+  return resolveSelectedProjectTemplate(summaries, null)?.id ?? null
+}
+
+/**
+ * Flushes any pending debounced template autosave before invoking the native `exit` IPC
+ * so edits committed within the debounce window persist to SQLite before the writer drains.
+ */
+export async function quitWithFlush(
+  flushBeforeExit: (() => Promise<void>) | null | undefined,
+  exitCall: () => Promise<unknown>,
+): Promise<void> {
+  if (flushBeforeExit) {
+    await flushBeforeExit()
+  }
+  await exitCall()
 }
 
 export function consentState(
@@ -233,7 +267,7 @@ function Consent({ send, close }: { send: Extract<Send, { kind: 'resume' }>; clo
   </Dialog>
 }
 
-function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome, onOpenWizard, column }: {
+function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome, onOpenWizard, registerBeforeExit, column }: {
   column: HTMLElement | null
   projectId: string
   activeDocumentId: string | null
@@ -243,6 +277,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
   select: (documentId?: string, jobId?: string) => void
   onHome: () => void
   onOpenWizard?: () => void
+  registerBeforeExit?: (flush: (() => Promise<void>) | null) => void
 }) {
   const { data, work, refresh } = useSession()
   const { jobs, schemas, sources, preparation } = data
@@ -250,7 +285,13 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
   const view: InspectorView = jobId ? 'results' : panel
   const [railOpen, setRailOpen] = useState(true)
   const [selection] = useState(createSelectionChannel)
-  const [selectedSchemaId, setSelectedSchemaId] = useState<string | null>(null)
+  const [selectedSchemaId, setSelectedSchemaId] = useState<string | null>(
+    () => pinSelectedTemplateId(null, data.extractionSchemas),
+  )
+  useEffect(() => {
+    const pinned = pinSelectedTemplateId(selectedSchemaId, data.extractionSchemas)
+    if (pinned !== selectedSchemaId) setSelectedSchemaId(pinned)
+  }, [selectedSchemaId, data.extractionSchemas])
   const pendingAdmittedJobRef = useRef<{ documentId: string; jobId: string } | null>(null)
   const [ocr, setOcr] = useState(false)
   const [ocrModel, setOcrModel] = useState<OcrModel>(data.preferences.ocrModel)
@@ -261,8 +302,16 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
     if (synced.ocrModel !== ocrModel) setOcrModel(synced.ocrModel)
   }, [data.preferences.ocrModel, ocrModel])
   const [dialog, open] = useState<BoardDialog>()
+  const stopDialogResolveRef = useRef<((confirmed: boolean) => void) | null>(null)
+  stopDialogResolveRef.current = dialog?.kind === 'stop' ? (dialog.resolve ?? null) : null
+  useEffect(() => () => { stopDialogResolveRef.current?.(false) }, [])
   const [evidence, setEvidence] = useState<{ jobId: string; mark: Mark }>()
-  const close = () => open(undefined)
+  const close = () => {
+    open(current => {
+      if (current?.kind === 'stop') current.resolve?.(false)
+      return undefined
+    })
+  }
 
   const source = sources.find(s => s.documentId === documentId)
   const latest = source ? jobs.find(j => j.documentId === source.documentId) : undefined
@@ -352,15 +401,25 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
     return matched
   }
 
-  async function controlExtraction(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop') {
+  async function controlExtraction(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop'): Promise<boolean | void> {
     if (action === 'pause') {
       await call('control', { id: targetJob.id, intent: 'PAUSE' })
       refresh?.()
-      return
+      return true
     }
     if (action === 'stop') {
-      open({ kind: 'stop', id: targetJob.id })
-      return
+      return new Promise<boolean>(resolve => {
+        let settled = false
+        const settle = (confirmed: boolean) => {
+          if (settled) return
+          settled = true
+          resolve(confirmed)
+        }
+        open(current => {
+          if (current?.kind === 'stop') current.resolve?.(false)
+          return { kind: 'stop', id: targetJob.id, resolve: settle }
+        })
+      })
     }
     // Resume / Retry: run directly when unknown === 0 and target unchanged; gate ONLY when unknown > 0 or target changed/missing.
     const currentTarget = destination(data, 'extract')
@@ -381,6 +440,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
     }
     await call('resume', { id: targetJob.id, confirmedUnknown: false })
     refresh?.()
+    return true
   }
 
   function reprocess(sourceRevisionId: string, useOcr: boolean, selectedOcr: OcrModel = ocrModel) {
@@ -485,6 +545,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
             select(docId, nextJobId)
           }}
           onOpenProject={() => select('')}
+          registerBeforeExit={registerBeforeExit}
           history={runs(jobs.filter(j => j.documentId === source.documentId))}
         />,
         column,
@@ -507,10 +568,18 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
         label: 'Confirm stop',
         danger: true,
         run: () => {
-          void call('control', { id: dialog.id, intent: 'STOP' }).then(() => {
-            refresh?.()
-            close()
-          })
+          const stopDialog = dialog
+          void call('control', { id: stopDialog.id, intent: 'STOP' }).then(
+            () => {
+              stopDialog.resolve?.(true)
+              refresh?.()
+              open(undefined)
+            },
+            () => {
+              stopDialog.resolve?.(false)
+              open(undefined)
+            },
+          )
         },
       }}>
         <p>Stopping is permanent. You cannot resume this extraction. Saved results and corrections will be kept.</p>
@@ -537,7 +606,18 @@ export default function App() {
   const [busy, setBusy] = useState(''), [error, setError] = useState(''), [notice, setNotice] = useState('')
   const [revision, update] = useState(0)
   const lock = useRef(false)
+  const beforeExitRef = useRef<(() => Promise<void>) | null>(null)
   const refresh = useCallback(() => update(v => v + 1), [])
+  const registerBeforeExit = useCallback((flush: (() => Promise<void>) | null) => {
+    beforeExitRef.current = flush
+  }, [])
+  const applyCodexRuntime = useCallback((snapshot: CodexRuntimeSnapshot) => {
+    setData(prev => {
+      if (!prev) return prev
+      const busyNow = snapshot.state === 'downloading' || snapshot.state === 'verifying' || !!snapshot.operation
+      return { ...prev, codexRuntime: snapshot, active: prev.active || busyNow }
+    })
+  }, [])
 
   useEffect(() => {
     hardwareMounted.current = true
@@ -627,16 +707,9 @@ export default function App() {
       <Button onClick={connect}>Configure models</Button>
       <Button disabled={!!busy} onClick={openWizard}>Setup wizard</Button>
       <Button disabled={!!busy} onClick={() => open('archive')}>Backup &amp; updates</Button>
-      <Button onClick={() => void call('exit').catch(e => setError(explain(e)))}>Quit FREE</Button>
+      <Button onClick={() => void quitWithFlush(beforeExitRef.current, () => call('exit')).catch(e => setError(explain(e)))}>Quit FREE</Button>
     </ProfileMenu>
   )
-  const applyCodexRuntime = useCallback((snapshot: CodexRuntimeSnapshot) => {
-    setData(prev => {
-      if (!prev) return prev
-      const busyNow = snapshot.state === 'downloading' || snapshot.state === 'verifying' || !!snapshot.operation
-      return { ...prev, codexRuntime: snapshot, active: prev.active || busyNow }
-    })
-  }, [])
   return <Session.Provider value={{ data, busy, error, notice, work, refresh, connect, applyCodexRuntime, hardware, hardwareLoading, refreshHardware }}>
     <Shell panels={<div ref={setColumn} data-project-chat className="relative flex min-h-0 shrink-0" />}
       data={data} projectId={projectId} documentId={documentId} onProject={choose} onConfigure={connect}
@@ -647,7 +720,7 @@ export default function App() {
       </div> : settings}>
       {active => project && data.projectId === projectId ? <Board key={project.id} activeDocumentId={active} column={column}
         projectId={project.id} documentId={documentId} jobId={jobId} select={select} onHome={() => choose('')}
-        onOpenWizard={openWizard}
+        onOpenWizard={openWizard} registerBeforeExit={registerBeforeExit}
       /> : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
     </Shell>
     {!dialog && !showWizard && (busy || error || notice) && <div className="fixed bottom-4 left-1/2 z-40 max-w-lg -translate-x-1/2">

@@ -8,7 +8,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react'
-import type { SavedSchemaDefinition } from 'extraction/schema'
+import { duplicateFieldKeys, enumerateFieldPaths, type SavedSchemaDefinition } from 'extraction/schema'
 import type { BatchExtraction, BatchExtractionMember, LatestExtraction } from '../../studio/shared/batchExtraction.contract'
 import type { ExtractionExecutionStatus } from '../../studio/shared/extraction.contract'
 import type { ChatHistory } from '../../studio/shared/schemaChat.contract'
@@ -95,8 +95,9 @@ export function resolveCorrectionTarget(
 
 /**
  * Selects strictly the active batch/pilot jobs (`RUNNING`/`QUEUED`/`PAUSING`) that
- * "Stop batch extraction" should stop, scoped to the active `batchId` when present so
- * unrelated earlier paused, interrupted, or failed pilot/batch jobs keep their resumability.
+ * "Stop batch extraction" should stop: scoped to the active `batchId` when present, or
+ * strictly the single leading active job for legacy rows lacking `batchId` — never grouping
+ * unrelated jobs by mode/schema or touching earlier paused, interrupted, or failed extractions.
  */
 export function stoppableActiveBatchJobs(jobs: readonly DesktopJobSummary[]): DesktopJobSummary[] {
   const active = jobs.filter(
@@ -110,18 +111,14 @@ export function stoppableActiveBatchJobs(jobs: readonly DesktopJobSummary[]): De
   if (lead.inputs.batchId) {
     return active.filter(j => j.inputs.batchId === lead.inputs.batchId)
   }
-  return active.filter(
-    j =>
-      !j.inputs.batchId
-      && j.inputs.mode === lead.inputs.mode
-      && j.inputs.schemaRevisionId === lead.inputs.schemaRevisionId,
-  )
+  return [lead]
 }
 
 /**
- * Generates or regenerates a Desktop template. Before regenerating an existing template,
- * flushes any pending debounced autosave (`schema.prepareUse()`) so recently edited
- * researcher-authored field notes are saved before the backend reads `baseRevisionId`.
+ * Generates or regenerates a Desktop template. Before regenerating an active draft
+ * (`view === 'editing'`), flushes any pending debounced autosave (`schema.prepareUse()`) so
+ * recently edited researcher-authored field notes are saved before the backend reads `baseRevisionId`.
+ * After Clear template (`view === 'empty'`), skips `prepareUse()` and generates without a base revision.
  */
 export async function runDesktopSchemaGeneration(options: {
   schema: SchemaEditorController
@@ -134,11 +131,12 @@ export async function runDesktopSchemaGeneration(options: {
   const { schema, projectId, sourceRevisionId, instruction, invoke = call } = options
   const snap = schema.snapshot()
   const hadSchema = snap.extractionSchemaId !== null
-  let baseExtractionSchemaId: string | undefined
+  const hasActiveDraft = snap.view === 'editing' && snap.draft !== null
+  let baseExtractionSchemaId: string | undefined = snap.extractionSchemaId ?? undefined
   let baseRevisionId: string | undefined
   let baseRecordScope = snap.recordScope
 
-  if (hadSchema) {
+  if (hadSchema && hasActiveDraft) {
     const prepared = await schema.prepareUse()
     baseExtractionSchemaId = prepared.extractionSchemaId
     baseRevisionId = prepared.schemaRevisionId
@@ -171,6 +169,92 @@ export async function runDesktopSchemaGeneration(options: {
   return {
     hadSchema,
     createdSchemaId: !hadSchema ? schema.snapshot().extractionSchemaId : null,
+  }
+}
+
+/** Flushes a dirty or in-flight template autosave before Quit FREE drains the writer. */
+export async function flushDirtySchemaBeforeQuit(
+  schema: Pick<SchemaEditorController, 'snapshot' | 'prepareUse' | 'flush'>,
+): Promise<void> {
+  const snap = schema.snapshot()
+  if (snap.view !== 'editing' || snap.draft === null) return
+  const status = snap.save?.status
+  if (status !== 'dirty' && status !== 'saving') return
+  if (snap.useBlockedReason === null) {
+    await schema.prepareUse()
+  } else {
+    await schema.flush()
+  }
+}
+
+/** Returns why the active template cannot be generated/regenerated right now (enforces ADR 0038 scope choice). */
+export function computeGenerateAvailability(options: {
+  schemaSnap: SchemaEditorSnapshot
+  hasSchemaTarget: boolean
+  chatBusy: boolean
+}): {
+  disabled: boolean
+  reason: string | null
+} {
+  const { schemaSnap, hasSchemaTarget, chatBusy } = options
+  const schemaReady = schemaSnap.view === 'editing'
+  const reason = !hasSchemaTarget
+    ? 'configure a model first'
+    : !schemaReady && schemaSnap.recordScope === null
+      ? 'choose one record or many in the chat first'
+      : schemaSnap.useBlockedReason ?? (chatBusy ? 'wait for the reply' : null)
+  return { disabled: reason !== null, reason }
+}
+
+/** Returns why the active template draft cannot be approved (mirrors backend executable-schema validation). */
+export function approvalBlocker(schemaSnap: SchemaEditorSnapshot): string | null {
+  const runBlocker = templateRunBlocker(schemaSnap)
+  if (runBlocker) return runBlocker.message
+  if (!schemaSnap.draft) return 'Create a template first.'
+  const fields = enumerateFieldPaths(schemaSnap.draft.schemaNodes)
+  if (!fields.some(({ node }) => node.children === undefined)) {
+    return 'Add at least one field before approving the template.'
+  }
+  if (fields.some(({ node }) => node.children !== undefined && node.children.length === 0)) {
+    return 'Add at least one field to each group before approving the template.'
+  }
+  if (duplicateFieldKeys(fields).length > 0) {
+    return 'Give each field a different name before approving the template.'
+  }
+  return null
+}
+
+/**
+ * Computes Results-toolbar approval eligibility strictly scoped to the template revision
+ * that produced the shown extraction, disabling approval when the template has an executable blocker.
+ */
+export function resultsApprovalState(options: {
+  shown: Pick<DesktopJobSummary, 'state' | 'reviewed' | 'inputs'> | undefined
+  activePage: Pick<Page, 'finalized'> | undefined
+  schemaSnap: SchemaEditorSnapshot
+  isApproved: boolean
+  reapproval: boolean
+  approveRevisionId: string | null
+  readOnly: boolean
+}): {
+  canShow: boolean
+  disabledReason: string | null
+} {
+  const { shown, activePage, schemaSnap, isApproved, reapproval, approveRevisionId, readOnly } = options
+  if (!shown || readOnly || isApproved || !approveRevisionId) {
+    return { canShow: false, disabledReason: null }
+  }
+  if (shown.inputs.schemaRevisionId !== approveRevisionId) {
+    return { canShow: false, disabledReason: null }
+  }
+  const reviewedOnThisRevision =
+    shown.state === 'complete' && (Boolean(shown.reviewed) || Boolean(activePage?.finalized))
+  if (!reapproval && !reviewedOnThisRevision) {
+    return { canShow: false, disabledReason: null }
+  }
+  return {
+    canShow: true,
+    disabledReason: approvalBlocker(schemaSnap),
   }
 }
 
@@ -299,7 +383,7 @@ export function buildDesktopProjectGuide(options: {
     if ((job.inputs.mode !== 'sample' && job.inputs.mode !== 'batch') || !job.documentId) continue
     const key = job.inputs.batchId
       ? `batch:${job.inputs.batchId}`
-      : `${job.inputs.mode}:${job.inputs.schemaRevisionId}`
+      : `job:${job.id}`
     let bucket = grouped.get(key)
     if (!bucket) {
       bucket = []
@@ -422,9 +506,10 @@ export type InspectorProps = {
   selection: SelectionChannel
   mark: (m?: Mark) => void
   onAdmit: (mode: 'single' | 'sample' | 'batch', schemaRevisionId: string, sourceIds: readonly string[]) => Promise<string | undefined>
-  onControl: (job: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop') => Promise<void>
+  onControl: (job: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop') => Promise<boolean | void>
   onOpenDocument: (documentId: string, jobId?: string) => void
   onOpenProject: () => void
+  registerBeforeExit?: (flush: (() => Promise<void>) | null) => void
   history: ReactNode
 }
 
@@ -446,6 +531,7 @@ export default function Inspector({
   onControl,
   onOpenDocument,
   onOpenProject,
+  registerBeforeExit,
   history,
 }: InspectorProps) {
   const { data, connect, refresh } = useSession()
@@ -455,13 +541,29 @@ export default function Inspector({
   )
   const activeExtractionSchemaId = initialRevision?.extractionSchemaId ?? selectedSchemaId
 
+  // Pin implicitly opened template immediately so autosave never silently jumps to another template.
+  useEffect(() => {
+    if (selectedSchemaId === null && activeExtractionSchemaId) {
+      onSelectSchema(activeExtractionSchemaId)
+    }
+  }, [selectedSchemaId, activeExtractionSchemaId, onSelectSchema])
+
   const schema = useDesktopSchemaRevision({
     projectId,
     extractionSchemaId: activeExtractionSchemaId,
+    allowSchemaSwitch: selectedSchemaId !== null,
     initialRevision,
     sourceRepresentationId: source.id,
-    onMutated: () => refresh?.(),
+    onMutated: (rev) => {
+      if (rev?.extractionSchemaId) onSelectSchema(rev.extractionSchemaId)
+      refresh?.()
+    },
   })
+  useEffect(() => {
+    if (!registerBeforeExit) return
+    registerBeforeExit(() => flushDirtySchemaBeforeQuit(schema))
+    return () => registerBeforeExit(null)
+  }, [registerBeforeExit, schema])
   const schemaSnap = useSyncExternalStore(schema.subscribe, schema.snapshot, schema.snapshot)
   const schemaReady = schemaSnap.view === 'editing'
 
@@ -626,6 +728,11 @@ export default function Inspector({
       chat.appendMessage('Configure a model connection first to generate a template.')
       return
     }
+    const snap = schema.snapshot()
+    if (snap.view !== 'editing' && snap.recordScope === null) {
+      setActionError('Choose whether each document is one record or many in the chat before generating a template.')
+      return
+    }
     setActionError(null)
     try {
       const { hadSchema, createdSchemaId } = await runDesktopSchemaGeneration({
@@ -719,14 +826,15 @@ export default function Inspector({
     }
   }
 
-  async function handleControl(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop') {
-    if (controlling) return
+  async function handleControl(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop'): Promise<boolean | void> {
+    if (controlling) return false
     setControlling(true)
     setActionError(null)
     try {
-      await onControl(targetJob, action)
+      return await onControl(targetJob, action)
     } catch (reason) {
       setActionError(explainDesktopError(reason))
+      return false
     } finally {
       setControlling(false)
     }
@@ -774,9 +882,11 @@ export default function Inspector({
           run: () => schema.cancelGeneration(),
         }
       : (() => {
-          const reason = !schemaTarget
-            ? 'configure a model first'
-            : schemaSnap.useBlockedReason ?? (chat.asking !== null || chat.loading ? 'wait for the reply' : null)
+          const { disabled, reason } = computeGenerateAvailability({
+            schemaSnap,
+            hasSchemaTarget: Boolean(schemaTarget),
+            chatBusy: chat.asking !== null || chat.loading,
+          })
           return schemaReady
             ? {
                 label: 'Regenerate template',
@@ -784,7 +894,7 @@ export default function Inspector({
                 again: true,
                 name: 'Generate the template again from the document',
                 tone: 'secondary',
-                disabled: reason !== null,
+                disabled,
                 reason,
                 run: () => setRegenerating(schemaSnap.replacementVersion),
               }
@@ -792,7 +902,7 @@ export default function Inspector({
                 label: 'Generate template',
                 name: 'Generate the template from the document',
                 tone: 'positive',
-                disabled: reason !== null,
+                disabled,
                 reason,
                 run: () => void handleGenerate(chat.instructions.text),
               }
@@ -856,7 +966,14 @@ export default function Inspector({
         error: projectError,
       },
       start: (kind, ids) => void startProjectExtractions(kind, ids),
-      approve: () => setApprovingSchema(true),
+      approve: () => {
+        const blocker = approvalBlocker(schema.snapshot())
+        if (blocker) {
+          setActionError(blocker)
+          return
+        }
+        setApprovingSchema(true)
+      },
       stopBatch: () => void stopProjectBatch(),
       open: target => onOpenDocument(target.sourceDocumentId, target.extractionId),
       openProject: onOpenProject,
@@ -874,14 +991,17 @@ export default function Inspector({
   const latestProgress = latestJob
     ? `${latestJob.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} · v${latestJob.version}`
     : null
-  const canApproveInResults = Boolean(
-    shown
-    && !isApproved
-    && approveRevisionId
-    && (reapproval || (shown.state === 'complete' && (Boolean(shown.reviewed) || Boolean(activePage?.finalized)))),
-  )
+  const resultsApproval = resultsApprovalState({
+    shown,
+    activePage,
+    schemaSnap,
+    isApproved,
+    reapproval,
+    approveRevisionId,
+    readOnly,
+  })
   const resultsControls = shown && shownControls && (
-    shownControls.canPause || shownControls.canResume || shownControls.canStop || canApproveInResults
+    shownControls.canPause || shownControls.canResume || shownControls.canStop || resultsApproval.canShow
   ) ? (
     <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line bg-surface-muted/50 px-3 py-1.5">
       {shownControls.canPause && (
@@ -899,8 +1019,14 @@ export default function Inspector({
           Stop
         </Button>
       )}
-      {canApproveInResults && (
-        <Button size="sm" variant="positive" onClick={() => setApprovingSchema(true)}>
+      {resultsApproval.canShow && (
+        <Button
+          size="sm"
+          variant="positive"
+          disabled={resultsApproval.disabledReason !== null}
+          title={resultsApproval.disabledReason ?? undefined}
+          onClick={() => setApprovingSchema(true)}
+        >
           {reapproval ? 'Re-approve template' : 'Approve template'}
         </Button>
       )}
@@ -1100,7 +1226,7 @@ export default function Inspector({
             continueBlocked: null,
             continueDescription: 'Continue this extraction from its last checkpoint.',
             pauseDescription: 'Pause after the current request finishes.',
-            command: action => void handleControl(latestJob, action),
+            command: action => handleControl(latestJob, action),
           } : null}
           latest={latestJob ? {
             extractionId: latestJob.id,

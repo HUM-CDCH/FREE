@@ -10,7 +10,7 @@ import { scrollWithinPane } from '../../studio/src/scrollWithinPane'
 import ReviewList from '../../studio/src/ReviewList'
 import ReviewRow from '../../studio/src/ReviewRow'
 import ReviewFocus from '../../studio/src/ReviewFocus'
-import type { ProposedChange } from '../../studio/src/ProposedValueChange'
+import ProposedValueChange, { type ProposedChange } from '../../studio/src/ProposedValueChange'
 import ResultsHeader, { type StatusLine } from '../../studio/src/ResultsHeader'
 import ReviewedValueDisplay, { type PartPick } from '../../studio/src/ui/ReviewedValueDisplay'
 import { Button } from '../../studio/src/ui'
@@ -59,6 +59,59 @@ export function visibleProposedChange(
   if (context.history || context.pageVersion !== context.jobVersion) return null
   if (!proposed || proposed.extractionId !== context.jobId) return null
   return proposed.changes.get(valueKey) ?? null
+}
+
+/**
+ * Computes the display updates needed when a new non-empty set of chat-proposed corrections
+ * arrives (ADR 0035): exits one-by-one focus mode, resets filters to `'all'`, and expands
+ * any collapsed records containing proposed values so every proposed change is visible before Save.
+ */
+export function revealProposalDisplayState(options: {
+  proposed: ProposedCorrections | null | undefined
+  revealedProposalKey: number | null
+  jobId: string
+  pageVersion: number
+  jobVersion: number
+  history: boolean
+  records: ReadonlyArray<{ key?: string | null; rows: ReadonlyArray<{ key: string }> }>
+  closed: ReadonlySet<string>
+}): {
+  shouldReveal: boolean
+  nextRevealedKey: number | null
+  nextFocus: boolean | null
+  nextFilter: ValueFilter | null
+  nextClosed: Set<string> | null
+} {
+  const { proposed, revealedProposalKey, jobId, pageVersion, jobVersion, history, records, closed } = options
+  if (
+    history
+    || pageVersion !== jobVersion
+    || !proposed
+    || proposed.extractionId !== jobId
+    || proposed.changes.size === 0
+    || revealedProposalKey === proposed.key
+  ) {
+    return {
+      shouldReveal: false,
+      nextRevealedKey: revealedProposalKey,
+      nextFocus: null,
+      nextFilter: null,
+      nextClosed: null,
+    }
+  }
+  const nextClosed = new Set(closed)
+  for (const record of records) {
+    if (record.key && record.rows.some(row => proposed.changes.has(row.key))) {
+      nextClosed.delete(record.key)
+    }
+  }
+  return {
+    shouldReveal: true,
+    nextRevealedKey: proposed.key,
+    nextFocus: false,
+    nextFilter: 'all',
+    nextClosed,
+  }
 }
 
 export function reduceEditor(state: Editing, next: { key?: string; open?: boolean; draft?: string }): Editing {
@@ -248,9 +301,44 @@ function Results({ job, page, mark, selection, headerSlot = null, controls = nul
   const [editor, dispatchEdit] = useReducer(reduceEditor, undefined)
   const [priority, prioritize] = useState(true)
   const [selected, select] = useState<{ id: string; part?: string; occurrence?: number; fromPdf?: boolean }>()
+  const [revealedProposal, setRevealedProposal] = useState<number | null>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   const list = useRef<HTMLDivElement>(null)
   const { values, byId, model, all, citations } = useMemo(() => project(page), [page])
+  // ADR 0035: once per newly arrived proposal, exit focus mode, clear restrictive filters,
+  // expand collapsed records with proposed values, and scroll the first change into view.
+  const proposalReveal = revealProposalDisplayState({
+    proposed,
+    revealedProposalKey: revealedProposal,
+    jobId: job.id,
+    pageVersion: page.version,
+    jobVersion: job.version,
+    history,
+    records: model.records,
+    closed,
+  })
+  if (proposalReveal.shouldReveal) {
+    setRevealedProposal(proposalReveal.nextRevealedKey)
+    setFocus(false)
+    setFilter('all')
+    if (proposalReveal.nextClosed) collapse(proposalReveal.nextClosed)
+  }
+  useEffect(() => {
+    const container = list.current
+    if (
+      revealedProposal === null
+      || !container
+      || !proposed
+      || history
+      || page.version !== job.version
+      || proposed.extractionId !== job.id
+    ) return
+    const first = [...container.querySelectorAll<HTMLElement>('[data-result-key]')]
+      .find(element => proposed.changes.has(element.dataset.resultKey!))
+    if (first) scrollWithinPane(container, first)
+    // Once per proposal: later refreshes preserve the researcher's scroll position.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [revealedProposal])
   const queue = useMemo(() => oneByOneQueue(model, priority), [model, priority])
   const active = byId.get(selected?.id ?? '') ?? values[0]
   const action = active?.correction?.decision.action
@@ -384,6 +472,12 @@ function Results({ job, page, mark, selection, headerSlot = null, controls = nul
       onEdit: () => edit(true), onCancelEdit: () => edit(false), onTypedEdit: (value: unknown) => void decide({ action: 'EDITED', value }),
     }
     const detail = chosen && <>
+      {focus && proposedChange && (
+        <div className="rounded-md border border-line bg-surface-muted/60 px-2.5 py-2 text-secondary">
+          <p className="m-0 mb-1 text-compact font-semibold text-ink">Proposed change</p>
+          <ProposedValueChange node={value.node} change={proposedChange} />
+        </div>
+      )}
       {original && pickPart && <>
         <strong className="text-secondary">Original values</strong>
         <ReviewedValueDisplay node={value.node} value={value.modelValue} path={value.path} pick={pickPart} />

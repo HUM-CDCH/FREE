@@ -19,7 +19,7 @@ registerHooks({
 const { hasOpenJob } = await import('../ui/session.ts')
 const { workflowActionsState } = await import('../ui/App.tsx')
 const { pendingExtractSource } = await import('../ui/Project.tsx')
-const { activeEdit, isHistoricalCut, keepLoadedPage, reduceEditor, visibleProposedChange } = await import('../ui/Review.tsx')
+const { activeEdit, isHistoricalCut, keepLoadedPage, reduceEditor, revealProposalDisplayState, visibleProposedChange } = await import('../ui/Review.tsx')
 
 const makeJob = (overrides: Partial<JobSummary> = {}): JobSummary => ({
   id: 'job-1',
@@ -242,4 +242,70 @@ test('Review historical cut detection hides live proposed chat correction overla
     visibleProposedChange(proposed, { jobId: 'job-2', pageVersion: 2, jobVersion: 2, history: false }, 'v1'),
     null,
   )
+})
+
+test('MEDIUM #14: revealProposalDisplayState exits focus mode, clears filters, and expands collapsed records with proposed changes (ADR 0035)', () => {
+  const change = {
+    valueId: 'v-r2',
+    label: 'Record 2 · year',
+    action: 'EDITED' as const,
+    current: 1840,
+    value: 1854,
+    expectedRevision: 0,
+    reason: 'typo',
+  }
+  const proposed = {
+    key: 7,
+    extractionId: 'job-1',
+    changes: new Map([['v-r2', change]]),
+  }
+  const records = [
+    { key: 'rec-1', rows: [{ key: 'v-r1' }] },
+    { key: 'rec-2', rows: [{ key: 'v-r2' }] },
+    { key: 'rec-3', rows: [{ key: 'v-r3' }] },
+  ]
+  const closed = new Set(['rec-1', 'rec-2', 'rec-3'])
+
+  // First arrival on live snapshot: exits focus mode, resets filter to 'all', expands rec-2 while leaving unrelated rec-1/rec-3 collapsed.
+  const revealed = revealProposalDisplayState({
+    proposed,
+    revealedProposalKey: null,
+    jobId: 'job-1',
+    pageVersion: 2,
+    jobVersion: 2,
+    history: false,
+    records,
+    closed,
+  })
+  assert.equal(revealed.shouldReveal, true)
+  assert.equal(revealed.nextRevealedKey, 7)
+  assert.equal(revealed.nextFocus, false)
+  assert.equal(revealed.nextFilter, 'all')
+  assert.deepEqual([...(revealed.nextClosed ?? [])].sort(), ['rec-1', 'rec-3'])
+
+  // Same proposal key does not re-trigger once revealed (researcher can re-filter or re-enter focus freely).
+  const alreadyRevealed = revealProposalDisplayState({
+    proposed,
+    revealedProposalKey: 7,
+    jobId: 'job-1',
+    pageVersion: 2,
+    jobVersion: 2,
+    history: false,
+    records,
+    closed,
+  })
+  assert.equal(alreadyRevealed.shouldReveal, false)
+
+  // Historical read-only cut NEVER reveals live proposed changes.
+  const historical = revealProposalDisplayState({
+    proposed,
+    revealedProposalKey: null,
+    jobId: 'job-1',
+    pageVersion: 2,
+    jobVersion: 2,
+    history: true,
+    records,
+    closed,
+  })
+  assert.equal(historical.shouldReveal, false)
 })

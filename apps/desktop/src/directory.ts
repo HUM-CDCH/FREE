@@ -139,7 +139,7 @@ export function directory(db: DatabaseSync) {
     summary.extractionCount++
     const complete = job.state === 'complete'
     if (job.mode === 'batch' || job.batchId != null) {
-      const id = String(job.batchId ?? job.id)
+      const id = typeof job.batchId === 'string' && job.batchId ? job.batchId : String(job.id)
       const batch = batches.get(id) ?? { active: false, progress: { completedMemberCount: 0, memberCount: 0 } }
       batch.progress.memberCount++
       if (complete) batch.progress.completedMemberCount++

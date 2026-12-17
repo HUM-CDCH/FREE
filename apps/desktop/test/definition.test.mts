@@ -536,3 +536,91 @@ test('directory does not let an unrelated unapproved draft mask an approved temp
   assert.equal(dir.projects[0].summary.currentSchemaRevisionId, revA2.id)
   assert.equal(dir.projects[0].summary.schemaStabilised, true)
 })
+
+test('stabiliseSchemaRevision validates executable schema on both first approval and sibling re-approval', (t) => {
+  const { store, reviews, project, rev, runExtraction } = setupTemplate(t, { mode: 'single', withValue: true })
+  const job = runExtraction()
+  reviews.decide(job.id, 1, 0, 'val-1', { action: 'APPROVED' })
+  reviews.finalize(job.id, 1, 1)
+  store.stabiliseSchemaRevision(rev.id)
+
+  // Appending non-executable sibling revisions (empty fields, null scope, empty group, duplicate sibling names)
+  // MUST be rejected on sibling re-approval and remain unapproved!
+  const emptyFields = store.appendSchemaRevision({
+    projectId: project.id,
+    extractionSchemaId: rev.extractionSchemaId,
+    baseRevisionId: rev.id,
+    definition: { recordScope: 'records', recordDescription: 'Empty', schemaNodes: [] },
+  })
+  assert.throws(() => store.stabiliseSchemaRevision(emptyFields.id), /invalid_schema/)
+  assert.equal(store.getSchemaRevision(emptyFields.id).approved, false)
+
+  const nullScope = store.appendSchemaRevision({
+    projectId: project.id,
+    extractionSchemaId: rev.extractionSchemaId,
+    baseRevisionId: emptyFields.id,
+    definition: { ...catalog, recordScope: null },
+  })
+  assert.throws(() => store.stabiliseSchemaRevision(nullScope.id), /missing_scope/)
+  assert.equal(store.getSchemaRevision(nullScope.id).approved, false)
+
+  const dupNames = store.appendSchemaRevision({
+    projectId: project.id,
+    extractionSchemaId: rev.extractionSchemaId,
+    baseRevisionId: nullScope.id,
+    definition: {
+      recordScope: 'records',
+      recordDescription: 'Dup',
+      schemaNodes: [
+        { id: 'f1', name: 'title', type: 'string' },
+        { id: 'f2', name: 'title', type: 'integer' },
+      ],
+    },
+  })
+  assert.throws(() => store.stabiliseSchemaRevision(dupNames.id), /duplicate/)
+  assert.equal(store.getSchemaRevision(dupNames.id).approved, false)
+
+  // First approval on a non-executable draft also fails executable validation immediately.
+  const blankDraft = store.initializeSchemaRevision({
+    projectId: project.id,
+    name: 'Blank Draft',
+    definition: { recordScope: 'records', recordDescription: 'Blank', schemaNodes: [] },
+  })
+  assert.throws(() => store.stabiliseSchemaRevision(blankDraft.id), /invalid_schema/)
+  assert.equal(store.getSchemaRevision(blankDraft.id).approved, false)
+})
+
+test('directory keeps independent 1-doc batches separate (both distinct batchIds and legacy null batchId)', async (t) => {
+  const { q, db, lib, file, store, project, rev } = setupTemplate(t)
+  const s1 = await lib.importPDF(project.id, file)
+  const { writeFileSync } = await import('node:fs')
+  const { dirname, join } = await import('node:path')
+  const file2 = join(dirname(file), 'second.pdf')
+  writeFileSync(file2, '%PDF-1.6\nsecond pdf\n%%EOF')
+  const s2 = await lib.importPDF(project.id, file2)
+
+  // Two legacy 1-doc mode='batch' jobs without batchId (batchId omitted) must stay separate (memberCount === 1).
+  q.admit(randomUUID(), {
+    projectId: project.id,
+    sourceRevisionId: s1.id,
+    schemaRevisionId: rev.id,
+    selectionId: randomUUID(),
+    generation: s1.generation,
+    strategy: 'CATALOG',
+    model: 'test',
+    mode: 'batch',
+  })
+  q.admit(randomUUID(), {
+    projectId: project.id,
+    sourceRevisionId: s2.id,
+    schemaRevisionId: rev.id,
+    selectionId: randomUUID(),
+    generation: s2.generation,
+    strategy: 'CATALOG',
+    model: 'test',
+    mode: 'batch',
+  })
+  const dir = directory(db)
+  assert.deepEqual(dir.projects[0].summary.runningBatch, { completedMemberCount: 0, memberCount: 1 })
+  assert.ok(store.getSchemaRevision(rev.id))
+})

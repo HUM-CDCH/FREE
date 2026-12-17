@@ -242,18 +242,18 @@ async function http(
       if (/model.{0,64}(not[_ ]found|does not exist)/i.test(errBody)) reject('model_not_found')
 
       if (response.status === 400 || response.status === 422) {
-        let retry = false
+        // Strictly retry extra-kwargs rejection before structured-output fallback so an error body
+        // echoing the request's `response_format` never drops structured output or leaks hidden probes.
         if (sendExtraKwargs && UNKNOWN_EXTRA_KWARGS_RE.test(errBody)) {
           cacheCapability(noExtraKwargsCache, extraKey)
           sendExtraKwargs = false
-          retry = true
+          continue
         }
         if (useStructuredFormat && UNSUPPORTED_STRUCTURED_OUTPUT_RE.test(errBody)) {
           cacheCapability(promptOnlyCache, promptKey)
           useStructuredFormat = false
-          retry = true
+          continue
         }
-        if (retry) continue
       }
       reject()
     }

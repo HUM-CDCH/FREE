@@ -391,3 +391,47 @@ test('recognizes fractional-second custom date/time header formats matching Web 
     ],
   )
 })
+
+test('converts Excel 1900 date serials accurately before and after the Lotus 1-2-3 leap-year offset (serials 1..59 vs >=61)', async () => {
+  const stylesXml = `<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="1">
+    <numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm:ss.000"/>
+  </numFmts>
+  <cellXfs count="2">
+    <xf numFmtId="0"/>
+    <xf numFmtId="164"/>
+  </cellXfs>
+</styleSheet>`
+
+  const xlsx = buildXlsx({
+    stylesXml,
+    sheets: [
+      {
+        name: 'EarlyDates',
+        rows: [
+          {
+            r: 1,
+            cells: [
+              { c: 1, v: { num: 1, style: 1 } }, // Jan 1, 1900
+              { c: 2, v: { num: 59, style: 1 } }, // Feb 28, 1900
+              { c: 3, v: { num: 61, style: 1 } }, // Mar 1, 1900
+              { c: 4, v: { num: 46295, style: 1 } }, // Sep 30, 2026
+            ],
+          },
+        ],
+      },
+    ],
+  })
+
+  const preview = await previewWorkbook(xlsx, 'EarlyDates', 1)
+  assert.deepEqual(
+    preview.columns.map((c) => c.name),
+    [
+      '1900-01-01T00:00:00.000Z',
+      '1900-02-28T00:00:00.000Z',
+      '1900-03-01T00:00:00.000Z',
+      '2026-09-30T00:00:00.000Z',
+    ],
+  )
+})

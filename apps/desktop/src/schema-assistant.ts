@@ -98,7 +98,7 @@ export type SchemaAssistantDeps = {
   loadSchemaRevision?: (schemaRevisionId: string) => Promise<SavedSchemaDefinition | SchemaDefinition | null> | SavedSchemaDefinition | SchemaDefinition | null
   resolveTarget(role: Role): Target | undefined
   loadConnection(target: Target): Promise<ModelConfig>
-  containsActiveSecret?: (text: string) => boolean
+  containsActiveSecret?: (text: string) => boolean | Promise<boolean>
   complete?: CompleteFn
 }
 
@@ -323,14 +323,22 @@ function preserveFromBase(generated: SchemaDefinition, base: SchemaDefinition): 
   }
 }
 
-function checkNoKeyLeak(text: string, apiKey?: string, containsActiveSecret?: (text: string) => boolean) {
+async function checkNoKeyLeak(
+  text: string,
+  apiKey?: string,
+  containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
+) {
   if (!text) return
-  if ((apiKey && text.includes(apiKey)) || containsActiveSecret?.(text)) throw Error('secret_in_message')
+  if ((apiKey && text.includes(apiKey)) || (await containsActiveSecret?.(text))) throw Error('secret_in_message')
 }
 
-function checkHistoryNoKeyLeak(history: ChatHistory, apiKey?: string, containsActiveSecret?: (text: string) => boolean) {
+async function checkHistoryNoKeyLeak(
+  history: ChatHistory,
+  apiKey?: string,
+  containsActiveSecret?: (text: string) => boolean | Promise<boolean>,
+) {
   for (const entry of history) {
-    if ((apiKey && entry.text.includes(apiKey)) || containsActiveSecret?.(entry.text)) {
+    if ((apiKey && entry.text.includes(apiKey)) || (await containsActiveSecret?.(entry.text))) {
       throw Error('secret_in_message')
     }
   }
@@ -507,10 +515,10 @@ export class SchemaAssistant {
         }
       }
 
-      checkNoKeyLeak(instruction, undefined, this.deps.containsActiveSecret)
+      await checkNoKeyLeak(instruction, undefined, this.deps.containsActiveSecret)
       const target = this.resolveEffectiveTarget('schema')
       const config = await this.deps.loadConnection(target)
-      checkNoKeyLeak(instruction, config.apiKey, this.deps.containsActiveSecret)
+      await checkNoKeyLeak(instruction, config.apiKey, this.deps.containsActiveSecret)
 
       let baseRaw: SavedSchemaDefinition | SchemaDefinition | null = input.baseDefinition ?? null
       if (!baseRaw && input.baseRevisionId && this.deps.loadSchemaRevision) {
@@ -602,15 +610,15 @@ export class SchemaAssistant {
           })
         : null
 
-      checkNoKeyLeak(message, undefined, this.deps.containsActiveSecret)
-      checkHistoryNoKeyLeak(history, undefined, this.deps.containsActiveSecret)
-      if (offer) checkNoKeyLeak(offer, undefined, this.deps.containsActiveSecret)
+      await checkNoKeyLeak(message, undefined, this.deps.containsActiveSecret)
+      await checkHistoryNoKeyLeak(history, undefined, this.deps.containsActiveSecret)
+      if (offer) await checkNoKeyLeak(offer, undefined, this.deps.containsActiveSecret)
 
       const target = this.resolveEffectiveTarget('chat')
       const config = await this.deps.loadConnection(target)
-      checkNoKeyLeak(message, config.apiKey, this.deps.containsActiveSecret)
-      checkHistoryNoKeyLeak(history, config.apiKey, this.deps.containsActiveSecret)
-      if (offer) checkNoKeyLeak(offer, config.apiKey, this.deps.containsActiveSecret)
+      await checkNoKeyLeak(message, config.apiKey, this.deps.containsActiveSecret)
+      await checkHistoryNoKeyLeak(history, config.apiKey, this.deps.containsActiveSecret)
+      if (offer) await checkNoKeyLeak(offer, config.apiKey, this.deps.containsActiveSecret)
 
       const { intent, focus } = await this.classify(config, { message, history, offer, where }, signal)
       if (intent === 'edit' || (intent === 'correct' && !where?.results)) {
@@ -668,9 +676,9 @@ export class SchemaAssistant {
         return { status: 'refused', message: `Duplicate field paths: ${duplicates.join(', ')}` }
       }
 
-      checkNoKeyLeak(instruction, undefined, this.deps.containsActiveSecret)
-      checkHistoryNoKeyLeak(history, undefined, this.deps.containsActiveSecret)
-      if (offer) checkNoKeyLeak(offer, undefined, this.deps.containsActiveSecret)
+      await checkNoKeyLeak(instruction, undefined, this.deps.containsActiveSecret)
+      await checkHistoryNoKeyLeak(history, undefined, this.deps.containsActiveSecret)
+      if (offer) await checkNoKeyLeak(offer, undefined, this.deps.containsActiveSecret)
 
       let sourceLoaded = false
       let source: DocumentMarkdown | null = null
@@ -690,9 +698,9 @@ export class SchemaAssistant {
       if (!input.direct) {
         chatTarget = this.resolveEffectiveTarget('chat')
         chatConfig = await this.deps.loadConnection(chatTarget)
-        checkNoKeyLeak(instruction, chatConfig.apiKey, this.deps.containsActiveSecret)
-        checkHistoryNoKeyLeak(history, chatConfig.apiKey, this.deps.containsActiveSecret)
-        if (offer) checkNoKeyLeak(offer, chatConfig.apiKey, this.deps.containsActiveSecret)
+        await checkNoKeyLeak(instruction, chatConfig.apiKey, this.deps.containsActiveSecret)
+        await checkHistoryNoKeyLeak(history, chatConfig.apiKey, this.deps.containsActiveSecret)
+        if (offer) await checkNoKeyLeak(offer, chatConfig.apiKey, this.deps.containsActiveSecret)
 
         const question: SchemaChatQuestion = {
           message: instruction,
@@ -711,7 +719,11 @@ export class SchemaAssistant {
         }
         if (intent === 'question') {
           const answer = await this.answerQuestion(chatConfig, await loadSource(), question, signal)
-          if (answer !== null) return { status: 'answered', answer }
+          if (answer === null) throw Error('invalid_model_output')
+          return { status: 'answered', answer }
+        }
+        if (intent !== 'edit' && intent !== 'correct') {
+          throw Error('invalid_model_output')
         }
       }
 
@@ -720,9 +732,9 @@ export class SchemaAssistant {
         chatTarget && chatConfig && schemaTarget.id === chatTarget.id
           ? chatConfig
           : await this.deps.loadConnection(schemaTarget)
-      checkNoKeyLeak(instruction, schemaConfig.apiKey, this.deps.containsActiveSecret)
-      checkHistoryNoKeyLeak(history, schemaConfig.apiKey, this.deps.containsActiveSecret)
-      if (offer) checkNoKeyLeak(offer, schemaConfig.apiKey, this.deps.containsActiveSecret)
+      await checkNoKeyLeak(instruction, schemaConfig.apiKey, this.deps.containsActiveSecret)
+      await checkHistoryNoKeyLeak(history, schemaConfig.apiKey, this.deps.containsActiveSecret)
+      if (offer) await checkNoKeyLeak(offer, schemaConfig.apiKey, this.deps.containsActiveSecret)
 
       const editSource = await loadSource()
       const sourceText = editSource
@@ -777,13 +789,13 @@ export class SchemaAssistant {
         view = parsed.data
       }
 
-      checkNoKeyLeak(instruction, undefined, this.deps.containsActiveSecret)
-      checkHistoryNoKeyLeak(history, undefined, this.deps.containsActiveSecret)
+      await checkNoKeyLeak(instruction, undefined, this.deps.containsActiveSecret)
+      await checkHistoryNoKeyLeak(history, undefined, this.deps.containsActiveSecret)
 
       const target = this.resolveEffectiveTarget('chat')
       const config = await this.deps.loadConnection(target)
-      checkNoKeyLeak(instruction, config.apiKey, this.deps.containsActiveSecret)
-      checkHistoryNoKeyLeak(history, config.apiKey, this.deps.containsActiveSecret)
+      await checkNoKeyLeak(instruction, config.apiKey, this.deps.containsActiveSecret)
+      await checkHistoryNoKeyLeak(history, config.apiKey, this.deps.containsActiveSecret)
 
       checkAborted(signal)
       const loaded = await this.deps.loadExtraction(input.extractionId, input.snapshotVersion)

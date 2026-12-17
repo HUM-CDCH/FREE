@@ -53,8 +53,9 @@ export type RailChatProps = {
   } | null
   /** The chat's corrections of the result Results shows (ADR 0035), where the workspace has one to correct. */
   corrections?: ResultCorrections | null
-  /** Pause, Resume, Retry and Stop for the latest Extraction, where the workspace offers them. */
-  control?: (Exclude<GuideInput['control'], null> & { command: (action: 'pause' | 'resume' | 'retry' | 'stop') => void }) | null
+  /** Pause, Resume, Retry and Stop for the latest Extraction, where the workspace offers them.
+   *  May return `false` (or a Promise resolving to `false`) when a confirmation dialog was canceled. */
+  control?: (Exclude<GuideInput['control'], null> & { command: (action: 'pause' | 'resume' | 'retry' | 'stop') => boolean | void | Promise<boolean | void> }) | null
   latest: GuideInput['latest']
   /** A read-only inspection: the chat offers no step. */
   readOnly?: boolean
@@ -251,8 +252,21 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       'review-schema': () => onShowView('schema'),
       continue: () => {},
       restart: () => {
-        setRestartFor(latest?.extractionId ?? null)
-        control?.command('stop')
+        const targetId = latest?.extractionId ?? null
+        setRestartFor(targetId)
+        const outcome = control?.command('stop')
+        if (outcome === false) {
+          setRestartFor((current) => (current === targetId ? null : current))
+        } else if (outcome && typeof (outcome as PromiseLike<boolean | void>).then === 'function') {
+          void Promise.resolve(outcome).then(
+            (confirmed) => {
+              if (confirmed === false) setRestartFor((current) => (current === targetId ? null : current))
+            },
+            () => {
+              setRestartFor((current) => (current === targetId ? null : current))
+            },
+          )
+        }
       },
       discard: chat.discard,
       'scope:records': () => recordScope?.onChange('records'),
@@ -262,10 +276,13 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       compare: () => {
         if (latest?.previousExtractionId) onCompareWithPrevious?.(latest.previousExtractionId, latest.extractionId)
       },
-      pause: () => control?.command('pause'),
-      resume: () => control?.command('resume'),
-      retry: () => control?.command('retry'),
-      stop: () => control?.command('stop'),
+      pause: () => { void control?.command('pause') },
+      resume: () => { void control?.command('resume') },
+      retry: () => { void control?.command('retry') },
+      stop: () => {
+        setRestartFor(null)
+        void control?.command('stop')
+      },
       'stop-batch': () => project?.stopBatch(),
       pilot: () => {
         // The trial on more documents starts: after its review the chat asks for the approval again.
@@ -411,10 +428,10 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       actions={[{ label: 'Generate', name: `Generate template${instructions.countLabel}`, disabled: chat.asking !== null,
         run: () => onGenerate?.(instructions.text) }]} />
   )
-  // The whole conversation cleared, once confirmed: not while a reply or a proposal is on its way.
+  // The whole conversation cleared, once confirmed: not while a reply, edit, or proposal is on its way (ADR 0029).
   const [confirmingClear, setConfirmingClear] = useState(false)
   const clearRef = useRef<HTMLButtonElement>(null)
-  const clearBusy = chat.asking !== null || chat.loading || !!pending
+  const clearBusy = chat.asking !== null || chat.loading || !!pending || !!corrections?.busy || !!corrections?.pending
   const clear = !readOnly && (chat.messages.length > 0 || instructions.items.length > 0) && (
     <button ref={clearRef} type="button" disabled={clearBusy} onClick={() => setConfirmingClear(true)}
       title={clearBusy ? 'Clear the conversation once the reply or proposal is settled' : 'Clear the conversation'}
@@ -487,7 +504,13 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
           onCancel={() => setConfirmingClear(false)}
           onConfirm={async () => {
             try {
+              // Stop any in-flight result-correction request before awaiting clear so a late reply
+              // cannot race with the clear and repopulate the transcript or trigger a template change.
+              corrections?.stop()
               await chat.clearConversation()
+              corrections?.stop()
+              corrections?.discard()
+              corrections?.dismissRerun?.()
               // Steps set aside before are asked afresh.
               setDismissed(new Set())
               return null

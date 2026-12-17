@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { SchemaNode } from 'extraction/schema'
 import { deleteModelOperation, requestSchemaChat, requestSchemaEdit, type SchemaModelContext, type SourceModelContext } from './api'
 import type { ChatHistory, ChatWhere, SchemaChatReply } from '../shared/schemaChat.contract'
@@ -38,6 +38,7 @@ export type SchemaChatTransport = {
 }
 
 const EMPTY_NODES: SchemaNode[] = []
+const useIsomorphicLayoutEffect = typeof document !== 'undefined' ? useLayoutEffect : useEffect
 function isRejectedSecretError(err: unknown): boolean {
   if (typeof err === 'string') return err === 'secret_in_message'
   if (typeof err === 'object' && err !== null && 'code' in err && (err as { code?: unknown }).code === 'secret_in_message') {
@@ -186,7 +187,11 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
   const [messages, setMessages] = useState<ChatMsg[]>([])
   // The document what is said next is about: a turn to another one is shown, and kept, before it.
   const documentRef = useRef(scope && { sourceDocumentId: scope.sourceDocumentId, name: scope.name })
-  useEffect(() => { documentRef.current = scope && { sourceDocumentId: scope.sourceDocumentId, name: scope.name } })
+  const sourceRepresentationRef = useRef(sourceRepresentationId ?? null)
+  useIsomorphicLayoutEffect(() => {
+    documentRef.current = scope && { sourceDocumentId: scope.sourceDocumentId, name: scope.name }
+    sourceRepresentationRef.current = sourceRepresentationId ?? null
+  })
   const shownDocument = useRef<string | null>(null)
   const show = useCallback((said: readonly ChatMsg[]): ChatMsg[] => {
     const document = documentRef.current
@@ -348,6 +353,11 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     editOperationRef.current = operationId
 
     const versionBeforeFlush = schema.snapshot().draftVersion
+    const originalSourceRepresentationId = sourceRepresentationRef.current
+    const originalSourceDocumentId = documentRef.current?.sourceDocumentId ?? null
+    const documentChanged = () =>
+      (originalSourceRepresentationId !== null && sourceRepresentationRef.current !== originalSourceRepresentationId)
+      || (originalSourceDocumentId !== null && documentRef.current?.sourceDocumentId !== originalSourceDocumentId)
     try {
       const modelContext = await schema.requestModelEdit()
       if (schema.snapshot().draftVersion !== versionBeforeFlush) {
@@ -395,7 +405,9 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
       } else if (response.status === 'declined') {
         say(NO_ACTION_REPLY)
       } else if (response.status === 'requested') {
-        if (response.action === 'extract') {
+        if (documentChanged()) {
+          say('Switched to another document while the request was running. Send the request again on that document.')
+        } else if (response.action === 'extract') {
           // Studio, not the model, offers what may run: the step below asks which documents.
           say('Choose what to extract below.')
           setExtractRequest(extractRequests.current += 1)
@@ -445,9 +457,8 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
         setMessages((current) => current.filter((message) => message !== sent))
         keep(shown.filter((message) => message !== sent))
         if (!direct) setInput(userMsg)
-      } else {
-        // Never persist a rejected or failed user message into projectChat or retain it in transcript history
-        // (for example, when the backend rejects a message containing an API key).
+      } else if (isRejectedSecretError(err)) {
+        // Never persist a rejected secret into projectChat or retain it in transcript history.
         const shownSet = new Set<ChatMsg>(shown)
         if (shown.some((message) => message.role === 'document')) {
           shownDocument.current = prevShownDocument
@@ -461,6 +472,14 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
           ...current.filter((message) => !shownSet.has(message)),
           { role: 'assistant', text: `Error: ${errorMessage}` },
         ])
+      } else {
+        // ADR 0028: ordinary failed messages stay in the conversation above the error for retry.
+        const errorMessage = err instanceof Error
+          ? err.message
+          : typeof err === 'string' && err
+            ? err
+            : 'Request failed'
+        say(`Error: ${errorMessage}`)
       }
     } finally {
       if (abortRef.current === controller) {
@@ -520,6 +539,8 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     }
     const controller = new AbortController()
     askAbortRef.current = controller
+    const originalSourceRepresentationId = sourceRepresentationRef.current
+    const originalSourceDocumentId = documentRef.current?.sourceDocumentId ?? null
     setAskError(null)
     setAsking(text)
     const operationId = crypto.randomUUID()
@@ -544,6 +565,9 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
             offer ? offerText(offer.card) : null,
           )
       if (askAbortRef.current !== controller) return
+      const askDocumentChanged =
+        (originalSourceRepresentationId !== null && sourceRepresentationRef.current !== originalSourceRepresentationId)
+        || (originalSourceDocumentId !== null && documentRef.current?.sourceDocumentId !== originalSourceDocumentId)
       // Only a no: shown with the reply, never kept for generation.
       if (reply.kind === 'none') keep(show([{ role: 'user', text }, { role: 'assistant', text: NO_ACTION_REPLY }]))
       // Before the first template there are no results to change: said, and nothing else.
@@ -551,9 +575,13 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
         keep(show([{ role: 'user', text }, { role: 'assistant', text: NO_TEMPLATE_RESULTS_REPLY }]))
       // A request is the page's: there is nothing to extract with yet, so that one leads to generating the template.
       else if (reply.kind === 'requested') {
-        keep(show(reply.action === 'extract' ? [{ role: 'user', text }, { role: 'assistant', text: NO_TEMPLATE_REPLY }] : [{ role: 'user', text }]))
-        if (reply.focus) instructions.add(reply.focus)
-        hear(reply.action === 'extract' ? 'generate' : reply.action, offer)
+        if (askDocumentChanged) {
+          keep(show([{ role: 'user', text }, { role: 'assistant', text: 'Switched to another document while the request was running. Send the request again on that document.' }]))
+        } else {
+          keep(show(reply.action === 'extract' ? [{ role: 'user', text }, { role: 'assistant', text: NO_TEMPLATE_REPLY }] : [{ role: 'user', text }]))
+          if (reply.focus) instructions.add(reply.focus)
+          hear(reply.action === 'extract' ? 'generate' : reply.action, offer)
+        }
       }
       else instructions.add(text, reply.kind === 'answer' ? reply.answer : undefined)
     } catch (err) {

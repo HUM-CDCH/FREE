@@ -210,7 +210,7 @@ export class Workspace {
       },
       resolveTarget: (role) => this.connections.effective(role),
       loadConnection: (target) => this.connections.load(target),
-      containsActiveSecret: (text) => this.connections.containsActiveSecret(text),
+      containsActiveSecret: (text) => this.connections.containsAnySecret(text),
       complete: send,
     })
     this.shutdown?.addEventListener('abort', () => this.abortActiveOps(), { once: true })
@@ -233,6 +233,24 @@ export class Workspace {
     } finally {
       this.activeOps.delete(operationId)
     }
+  }
+
+  private async containsSecretInUnknown(value: unknown, seen = new Set<object>()): Promise<boolean> {
+    if (typeof value === 'string') return this.connections.containsAnySecret(value)
+    if (!value || typeof value !== 'object') return false
+    if (seen.has(value)) return false
+    seen.add(value)
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (await this.containsSecretInUnknown(item, seen)) return true
+      }
+      return false
+    }
+    for (const [k, v] of Object.entries(value)) {
+      if (await this.connections.containsAnySecret(k)) return true
+      if (await this.containsSecretInUnknown(v, seen)) return true
+    }
+    return false
   }
 
   private assertProject(projectId: string) {
@@ -456,7 +474,10 @@ export class Workspace {
       }
       case 'appendProjectChat': {
         const p = z.strictObject({ projectId: uuid, id: uuid.optional(), entry: z.unknown() }).parse(params)
-        return this.chat.append(p.projectId, p.entry, p.id)
+        return (async () => {
+          if (await this.containsSecretInUnknown(p.entry)) throw Error('secret_in_message')
+          return this.chat.append(p.projectId, p.entry, p.id)
+        })()
       }
       case 'updateProjectChatProposal': {
         const p = z.strictObject({ projectId: uuid, entryId: uuid, status: proposalStatusSchema }).parse(params)
@@ -476,23 +497,33 @@ export class Workspace {
           const rev = this.definitions.getSchemaRevision(p.baseRevisionId)
           if (rev.projectId !== p.projectId) throw Error('unknown_schema')
         }
-        return this.runOperation(p.operationId, signal => this.assistant.generateSchema(p, signal))
+        return this.runOperation(p.operationId, async signal => {
+          if (await this.containsSecretInUnknown(p.instructions)) throw Error('secret_in_message')
+          if (signal.aborted) throw Error('cancelled')
+          return this.assistant.generateSchema(p, signal)
+        })
       }
       case 'schemaChat': {
         const p = schemaChatParams.parse(params)
         this.assertProject(p.projectId)
         if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
         const currentSchema = p.currentSchema == null ? null : parseDraft(p.currentSchema)
-        return this.runOperation(p.operationId, signal =>
-          this.assistant.schemaChat({ ...p, currentSchema }, signal))
+        return this.runOperation(p.operationId, async signal => {
+          if (await this.containsSecretInUnknown([p.message, p.history, p.offer])) throw Error('secret_in_message')
+          if (signal.aborted) throw Error('cancelled')
+          return this.assistant.schemaChat({ ...p, currentSchema }, signal)
+        })
       }
       case 'editSchema': {
         const p = editSchemaParams.parse(params)
         this.assertProject(p.projectId)
         if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
         const currentSchema = parseDraft(p.currentSchema)
-        return this.runOperation(p.operationId, signal =>
-          this.assistant.editSchema({ ...p, currentSchema }, signal))
+        return this.runOperation(p.operationId, async signal => {
+          if (await this.containsSecretInUnknown([p.instruction, p.history, p.offer])) throw Error('secret_in_message')
+          if (signal.aborted) throw Error('cancelled')
+          return this.assistant.editSchema({ ...p, currentSchema }, signal)
+        })
       }
       case 'proposeCorrections': {
         const p = proposeCorrectionsParams.parse(params)
@@ -505,7 +536,11 @@ export class Workspace {
         if (snapVersion <= 0 || snapVersion > job.version) throw Error('unknown_extraction')
         try { reviews.read(p.extractionId, snapVersion) }
         catch { throw Error('unknown_extraction') }
-        return this.runOperation(p.operationId, signal => this.assistant.proposeCorrections(p, signal))
+        return this.runOperation(p.operationId, async signal => {
+          if (await this.containsSecretInUnknown([p.instruction, p.history])) throw Error('secret_in_message')
+          if (signal.aborted) throw Error('cancelled')
+          return this.assistant.proposeCorrections(p, signal)
+        })
       }
       case 'previewSchemaImport': {
         const p = previewSchemaImportParams.parse(params)

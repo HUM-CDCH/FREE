@@ -751,6 +751,65 @@ test('ordinary document Q&A and non-edit turns route strictly to chat provider e
   ])
 })
 
+test('editSchema never falls through to schema provider when a classified question returns empty or malformed answer', async () => {
+  const localChatTarget: Target = {
+    id: randomUUID(),
+    provider: 'openai-compatible',
+    model: 'local-chat',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    contextTokens: 32_768,
+    maxTokens: 8_192,
+    credential: 'none',
+  }
+  const remoteSchemaTarget = makeTarget('remote-schema')
+  const currentSchema: SavedSchemaDefinition = {
+    recordScope: 'records',
+    recordDescription: 'One burial entry.',
+    schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }],
+  }
+
+  for (const badAnswer of ['{"answer":""}', '{"answer":"ok","unexpected":true}']) {
+    const loadedTargets: string[] = []
+    const calledModels: string[] = []
+    const replies = ['{"intent":"question","focus":null}', badAnswer]
+    const roles: Partial<Record<Role, Target>> = {
+      chat: localChatTarget,
+      schema: remoteSchemaTarget,
+      extract: remoteSchemaTarget,
+    }
+    const assistant = new SchemaAssistant({
+      documentMarkdown: () => ({ markdown: '# Confidential Source\n\nPrivate archival text.' }),
+      loadExtraction: () => {
+        throw Error('unused')
+      },
+      resolveTarget: (role) => roles[role],
+      loadConnection: async (target) => {
+        loadedTargets.push(target.model)
+        return makeConfig(target, target.credential === 'none' ? undefined : 'sk-remote')
+      },
+      complete: async (config) => {
+        calledModels.push(config.id)
+        const next = replies.shift()
+        if (next === undefined) throw Error('unexpected_model_call')
+        return { text: next, inputTokens: 10, outputTokens: 10 }
+      },
+    })
+
+    await assert.rejects(
+      assistant.editSchema({
+        projectId: PROJECT_ID,
+        instruction: 'What dates are mentioned?',
+        currentSchema,
+        activeSourceRevisionId: SOURCE_A,
+        operationId: randomUUID(),
+      }),
+      (err: Error) => err.message === 'invalid_model_output',
+    )
+    assert.deepEqual(loadedTargets, ['local-chat'])
+    assert.deepEqual(calledModels, ['local-chat', 'local-chat'])
+  }
+})
+
 test('SchemaAssistant rejects active API keys in messages, history, and instructions with secret_in_message before any model call', async () => {
   const secret = 'sk-test-secret-key'
   const otherActiveSecret = 'sk-other-session-secret-999'
