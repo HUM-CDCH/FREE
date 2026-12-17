@@ -37,6 +37,27 @@ export type DisplayedSnapshot = {
   version: number
   failed: boolean
 }
+export type PageProvenance = {
+  model: string
+  provider?: string
+  baseUrl: string
+  strategy: 'ARTICLE' | 'CATALOG'
+  schemaRevisionId?: string
+}
+
+/** Resolves model/strategy/version provenance for the displayed snapshot (historical cut or live head). */
+export function resolveDisplayProvenance(
+  job: Pick<JobSummary, 'version' | 'inputs'>,
+  page: Pick<Page, 'version'> & { provenance?: PageProvenance | null },
+): { model: string; baseUrl: string; strategy: 'ARTICLE' | 'CATALOG'; version: number } {
+  const provenance = page.provenance
+  return {
+    model: provenance?.model ?? job.inputs.target.model,
+    baseUrl: provenance?.baseUrl ?? job.inputs.target.baseUrl,
+    strategy: provenance?.strategy ?? job.inputs.strategy,
+    version: page.version,
+  }
+}
 type Props = {
   job: JobSummary
   mark: (m?: Mark) => void
@@ -528,6 +549,7 @@ function Results({ job, page, mark, selection, headerSlot = null, controls = nul
     onLatest: history ? () => open({}) : undefined,
     failure: job.error ? explain(job.error) : undefined,
   }
+  const displayProvenance = resolveDisplayProvenance(job, page as Page & { provenance?: PageProvenance | null })
   const finalize = !blocked && !page.finalized && !page.remaining && terminal
   const focused = focus && item && [...model.document, ...model.records.flatMap(record => record.rows)].find(row => row.key === active?.id)
   return (
@@ -548,10 +570,10 @@ function Results({ job, page, mark, selection, headerSlot = null, controls = nul
       <div ref={list} aria-label="Review values" role="region" className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto p-2 text-secondary text-ink">
         {details && <div className="mb-2 space-y-2 rounded-md border border-line bg-surface p-3 text-compact text-ink-muted">
           <div className="flex items-center justify-between gap-2 text-ink">
-            <strong className="font-semibold">{job.inputs.target.model}</strong>
-            <span>{job.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} · v{job.version}</span>
+            <strong className="font-semibold">{displayProvenance.model}</strong>
+            <span>{displayProvenance.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} · v{displayProvenance.version}</span>
           </div>
-          <p className="m-0 truncate" title={job.inputs.target.baseUrl}>{job.inputs.target.baseUrl}</p>
+          <p className="m-0 truncate" title={displayProvenance.baseUrl}>{displayProvenance.baseUrl}</p>
           <form className="flex flex-wrap items-end gap-2 pt-1" onSubmit={event => {
             event.preventDefault()
             const fields = new FormData(event.currentTarget)

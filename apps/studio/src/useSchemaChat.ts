@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { SchemaNode } from 'extraction/schema'
 import { deleteModelOperation, requestSchemaChat, requestSchemaEdit, type SchemaModelContext, type SourceModelContext } from './api'
-import type { ChatHistory, ChatWhere, SchemaChatReply } from '../shared/schemaChat.contract'
+import type { ChatHistory, ChatView, ChatWhere, SchemaChatReply } from '../shared/schemaChat.contract'
 import type { SchemaEditResponse } from '../shared/schemaEdit.contract'
 import { offerText, type ChatOffer } from './chatGuide'
 import type { SchemaEditorController } from './currentSchemaRevision'
 import { deriveSchemaProposal } from '../shared/schemaChanges'
-import { useSchemaInstructions, type SchemaInstructions } from './useSchemaInstructions'
+import { useSchemaInstructions, type SchemaInstruction, type SchemaInstructions } from './useSchemaInstructions'
+import type { CorrectionDocument, CorrectionTarget } from './useResultCorrections'
 import { useSchemaProposalReview, type SchemaProposalReview } from './useSchemaProposalReview'
 import { useModelOperationRecovery } from './useModelOperationRecovery'
 import { schemaAncestorIds } from './schemaEditorTree'
@@ -67,7 +68,12 @@ export const TEMPLATE_CHANGE_NONE_REPLY = 'The template already covers this. To 
 export type HeardRequest = {
   action: 'generate' | 'confirm' | 'correct'
   offer: ChatOffer | null
-  said?: { message: string; history: ChatHistory }
+  said?: {
+    message: string
+    history: ChatHistory
+    target?: CorrectionTarget | null
+    view?: ChatView | null
+  }
 }
 
 /** A conversation entry: a message, a guided step the researcher answered (its title and the choice made), or the
@@ -91,13 +97,39 @@ function chatEntry(message: ChatMsg): ProjectChatEntry {
     default: return { kind: 'message', role: message.role, text: clamp(message.text) }
   }
 }
-/** What the model reads of the conversation: messages, and a note for each step answered and each document turned to,
- *  so a message can follow on from a choice made in a step. */
-const historyOf = (messages: readonly ChatMsg[]): ChatHistory => messages.flatMap((message): ChatHistory =>
-  message.role === 'instruction' ? []
-    : message.role === 'step' ? [{ role: 'note', text: `The researcher chose “${message.choice}” at the step “${message.title}”.` }]
-      : message.role === 'document' ? [{ role: 'note', text: `The researcher turned to the Source Document “${message.name}”.` }]
-        : [message])
+/**
+ * Builds chronological model chat history from the conversation transcript and kept instructions,
+ * preserving every document-turn note in place beside the pre- and post-template messages (ADR 0028).
+ */
+function buildChatHistory(messages: readonly ChatMsg[], instructionItems: readonly SchemaInstruction[]): ChatHistory {
+  const byId = new Map(instructionItems.map((item) => [item.id, item]))
+  const seen = new Set<string>()
+  const timeline: ChatHistory = messages.flatMap((message): ChatHistory => {
+    if (message.role === 'instruction') {
+      const item = byId.get(message.id)
+      if (!item) return []
+      seen.add(item.id)
+      return [
+        { role: 'user', text: item.text },
+        { role: 'assistant', text: item.answer ?? 'Recorded as an instruction for template generation.' },
+      ]
+    }
+    if (message.role === 'step') {
+      return [{ role: 'note', text: `The researcher chose “${message.choice}” at the step “${message.title}”.` }]
+    }
+    if (message.role === 'document') {
+      return [{ role: 'note', text: `The researcher turned to the Source Document “${message.name}”.` }]
+    }
+    return [message]
+  })
+  const unplaced: ChatHistory = instructionItems
+    .filter((item) => !seen.has(item.id))
+    .flatMap((item): ChatHistory => [
+      { role: 'user', text: item.text },
+      { role: 'assistant', text: item.answer ?? 'Recorded as an instruction for template generation.' },
+    ])
+  return unplaced.length > 0 ? [...unplaced, ...timeline] : timeline
+}
 
 export type SchemaChat = {
   readonly instructions: SchemaInstructions
@@ -119,8 +151,9 @@ export type SchemaChat = {
   /** Groups to expand so a proposal's changes show; `seq` changes with every request. */
   readonly revealed: { seq: number; ids: ReadonlySet<string> }
   /** Sends an edit request after the first schema: answered, a proposal to review, or a request for the page. `offer`
-   *  is the step the chat shows beside it, which a "yes" agrees to; `where` is where it was said (ADR 0040). */
-  send(text: string, offer?: ChatOffer | null, where?: ChatWhere | null): Promise<void>
+   *  is the step the chat shows beside it, which a "yes" agrees to; `where` is where it was said (ADR 0040);
+   *  `correctionTarget` pins the displayed Results snapshot when sent (ADRs 0035, 0040). */
+  send(text: string, offer?: ChatOffer | null, where?: ChatWhere | null, correctionTarget?: CorrectionTarget | null): Promise<void>
   /** Proposes a template change the chat decided a request to change results needs (ADR 0037): said as the
    *  assistant's, sent with the conversation before it, and proposed as it is. Its proposal offers a run with it. */
   proposeTemplateChange(instruction: string, history: ChatHistory): Promise<void>
@@ -136,7 +169,7 @@ export type SchemaChat = {
   /** True when the proposal was applied. */
   apply(): boolean
   discard(): void
-  appendMessage(message: string): void
+  appendMessage(message: string, targetDocument?: CorrectionDocument | null): void
   appendStep(title: string, choice: string): void
   /** A message asked for the extraction to run: its request, until the researcher chooses what to extract. */
   readonly extractRequest: number | null
@@ -291,7 +324,8 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     setHeard({ action, offer: offer ?? null, ...(said ? { said } : {}) }), [])
   const clearHeard = useCallback(() => setHeard(null), [])
   const appendMessage = useCallback(
-    (message: string) => keep(show([{ role: 'assistant', text: message }])),
+    (message: string, targetDocument?: CorrectionDocument | null) =>
+      keep(show([{ role: 'assistant', text: message }], targetDocument === undefined ? documentRef.current : targetDocument)),
     [keep, show],
   )
   const appendStep = useCallback(
@@ -384,21 +418,29 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
 
   /** `direct`: a template change the chat decided on, said as the assistant's and proposed as it is, with the
    *  conversation the request to change results was sent with. */
-  async function send(text: string, offer?: ChatOffer | null, direct?: { history: ChatHistory }, where?: ChatWhere | null) {
+  async function send(
+    text: string,
+    offer?: ChatOffer | null,
+    direct?: { history: ChatHistory },
+    where?: ChatWhere | null,
+    correctionTarget?: CorrectionTarget | null,
+  ) {
     if (!text.trim() || loading || pending) return
     setDrawerOpen(true)
     const userMsg = text.trim()
     const originalDocument = documentRef.current
     const originalSourceRepresentationId = sourceRepresentationRef.current
     const originalSourceDocumentId = originalDocument?.sourceDocumentId ?? null
+    const originalCorrectionTarget = correctionTarget
+    const originalView = where?.view ?? null
     const documentChanged = () =>
       (originalSourceRepresentationId !== null && sourceRepresentationRef.current !== originalSourceRepresentationId)
       || (originalSourceDocumentId !== null && documentRef.current?.sourceDocumentId !== originalSourceDocumentId)
     const sent: ChatMsg = direct ? { role: 'assistant', text: `${TEMPLATE_CHANGE_INTRO}${userMsg}` } : { role: 'user', text: userMsg }
     const prevShownDocument = shownDocument.current
     const shown = show([sent], originalDocument)
-    // The conversation before the message as the model reads it, a turn to this document last.
-    const history = direct ? direct.history : boundedHistory([...instructions.history, ...historyOf([...messages, ...shown.slice(0, -1)])])
+    // The conversation before the message as the model reads it, in chronological order with document turns (ADR 0028).
+    const history = direct ? direct.history : boundedHistory(buildChatHistory([...messages, ...shown.slice(0, -1)], instructions.items))
     // Kept once it is answered, ahead of its answer; a stopped or rejected message is never kept.
     let kept = false
     const keepSent = () => { if (!kept) { kept = true; keep(shown) } }
@@ -414,6 +456,10 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     const versionBeforeFlush = schema.snapshot().draftVersion
     try {
       const modelContext = await schema.requestModelEdit()
+      // Pressing Stop while awaiting autosave MUST withdraw the message without persisting it (ADR 0028).
+      if (controller.signal.aborted || abortRef.current !== controller) {
+        throw new DOMException('Aborted', 'AbortError')
+      }
       if (documentChanged()) {
         say('Switched to another document while the request was running. Send the request again on that document.')
         return
@@ -470,9 +516,14 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
           say('Choose what to extract below.')
           setExtractRequest(extractRequests.current += 1)
         } else if (response.action === 'correct') {
-          // The page proposes the changes to the result it shows; the message goes with the conversation before it.
+          // The page proposes the changes to the result it shows; pin the snapshot and view from when it was said (ADRs 0035, 0040).
           keepSent()
-          hear('correct', offer, { message: userMsg, history })
+          hear('correct', offer, {
+            message: userMsg,
+            history,
+            ...(originalCorrectionTarget !== undefined ? { target: originalCorrectionTarget } : {}),
+            view: originalView,
+          })
         } else {
           // What the template made again should hold joins the instructions it is generated with.
           keepSent()
@@ -505,10 +556,11 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     } catch (err) {
       if (abortRef.current !== controller) return
       if (
-        typeof err === 'object' &&
-        err !== null &&
-        'name' in err &&
-        err.name === 'AbortError'
+        controller.signal.aborted ||
+        (typeof err === 'object' &&
+          err !== null &&
+          'name' in err &&
+          err.name === 'AbortError')
       ) {
         // Stopped by the researcher: the message is taken back to edit and send again (a template change the chat
         // proposed is dropped). A turn to this document stays.
@@ -600,6 +652,11 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     const originalDocument = documentRef.current
     const originalSourceRepresentationId = sourceRepresentationRef.current
     const originalSourceDocumentId = originalDocument?.sourceDocumentId ?? null
+    const askTurn: ChatMsg[] =
+      originalDocument && shownDocument.current !== originalDocument.sourceDocumentId
+        ? [{ role: 'document', ...originalDocument }]
+        : []
+    const askHistory = boundedHistory(buildChatHistory([...messages, ...askTurn], instructions.items))
     setAskError(null)
     setAsking(text)
     const operationId = crypto.randomUUID()
@@ -612,7 +669,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
             text,
             controller.signal,
             operationId,
-            boundedHistory(instructions.history),
+            askHistory,
             offer ? offerText(offer.card) : null,
           )
         : await requestSchemaChat(
@@ -620,7 +677,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
             text,
             controller.signal,
             operationId,
-            boundedHistory(instructions.history),
+            askHistory,
             offer ? offerText(offer.card) : null,
           )
       if (askAbortRef.current !== controller) return
@@ -655,14 +712,28 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
       }
     } catch (err) {
       if (askAbortRef.current !== controller) return
-      // Nothing was recorded: return the message to the composer unless it was rejected for containing a secret.
-      if (!isRejectedSecretError(err)) instructions.setDraft(text)
+      if (
+        controller.signal.aborted ||
+        (typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError')
+      ) {
+        // Stopped by the researcher: prepend back to draft without losing newer input, and persist nothing.
+        const typed = instructions.draft.trim()
+        instructions.setDraft(typed ? `${text}\n${typed}` : text)
+        return
+      }
       const errorMessage = err instanceof Error
         ? err.message
         : typeof err === 'string' && err
           ? err
           : 'Request failed'
-      setAskError(`Could not send the message: ${errorMessage}`)
+      if (isRejectedSecretError(err)) {
+        // Never persist or restore a message rejected for containing a secret.
+        setAskError(`Could not send the message: ${errorMessage}`)
+      } else {
+        // ADR 0028: retain ordinary failed pre-template messages in transcript & projectChat without overwriting newer composer input.
+        keep(show([{ role: 'user', text }, { role: 'assistant', text: `Error: ${errorMessage}` }], originalDocument))
+        setAskError(null)
+      }
     } finally {
       if (askAbortRef.current === controller) {
         askAbortRef.current = null
@@ -687,7 +758,8 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     drawerOpen,
     setDrawerOpen,
     revealed,
-    send: (text: string, offer?: ChatOffer | null, where?: ChatWhere | null) => send(text, offer, undefined, where),
+    send: (text: string, offer?: ChatOffer | null, where?: ChatWhere | null, correctionTarget?: CorrectionTarget | null) =>
+      send(text, offer, undefined, where, correctionTarget),
     proposeTemplateChange: (instruction, history) => send(instruction, null, { history }),
     proposalReruns: pending !== null && ((pending.workflowId !== null && pending.workflowId === rerunWorkflow) || (pending.workflowId === null && rerunDirect)),
     ask,

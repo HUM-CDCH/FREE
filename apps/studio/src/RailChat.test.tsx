@@ -996,4 +996,129 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(discard).toHaveBeenCalledOnce()
     expect(dismissRerun).toHaveBeenCalledOnce()
   })
+
+  it('refuses to stop a halted extraction on Run again when run.restartUnavailableReason is set (MEDIUM #7)', () => {
+    const def = { recordDescription: 'Letters', schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' as const }] }
+    const acknowledged = {
+      schemaRevisionId: 'current-rev',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 2,
+      recordScope: 'records' as const,
+      origin: 'suggestion' as const,
+      createdAt: '2026-11-11T00:00:00.000Z',
+      stabilisedAt: null,
+      ...def,
+    }
+    const saved: import('./schemaSaveCoordinator').SchemaSaveState = {
+      status: 'saved',
+      acknowledged: acknowledged as never,
+      draft: def,
+      recordScope: 'records',
+    }
+    const schema = createSchemaEditorController(
+      { ...testSchemaPersistence(), saveState: () => saved },
+      { initialDraft: def },
+    )
+    const command = vi.fn()
+    const start = vi.fn()
+    function BlockedRestartHarness() {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={chat}
+          sourceDocumentName="letters.pdf"
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          run={{
+            start,
+            available: false,
+            unavailableReason: 'Configure an extraction model first.',
+            restartUnavailableReason: 'Configure an extraction model first.',
+          }}
+          control={{
+            busy: false,
+            continueBlocked: null,
+            continueDescription: 'Continue',
+            pauseDescription: 'Pause',
+            command,
+          }}
+          latest={{ extractionId: 'ext-old', schemaRevisionId: 'earlier-rev', status: 'PAUSED', progress: 'Paused', toCheck: null }}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    render(<BlockedRestartHarness />)
+    const restartBtn = within(screen.getByRole('region', { name: 'Extraction' })).getByRole('button', { name: /Run again with the current template/ })
+    expect(restartBtn).toBeDisabled()
+    fireEvent.click(restartBtn)
+    expect(command).not.toHaveBeenCalled()
+    expect(start).not.toHaveBeenCalled()
+  })
+
+  it('does not invoke corrections.propose when the displayed Results snapshot advances during classification (MEDIUM #8)', () => {
+    const schema = schemaWithFields()
+    const propose = vi.fn(async () => {})
+    const clearHeard = vi.fn()
+    const appendMessage = vi.fn()
+    let currentTarget: { extractionId: string; snapshotVersion: number | null } | null = { extractionId: 'ext-1', snapshotVersion: 2 }
+    let heard: HeardRequest | null = null
+
+    function SnapshotHarness() {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{ ...chat, heard, clearHeard, appendMessage }}
+          sourceDocumentName="letters.pdf"
+          corrections={{
+            pending: null,
+            busy: null,
+            propose,
+            save: vi.fn(async () => {}),
+            discard: vi.fn(),
+            stop: vi.fn(),
+            available: currentTarget !== null,
+            target: currentTarget,
+          }}
+          latest={null}
+          resultsShown
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<SnapshotHarness />)
+    // Classification started while Results showed v1, but live Results has already advanced to v2.
+    heard = {
+      action: 'correct',
+      offer: null,
+      said: {
+        message: 'Change record 3 to 1854',
+        history: [],
+        target: { extractionId: 'ext-1', snapshotVersion: 1 },
+        view: 'results',
+      },
+    }
+    view.rerender(<SnapshotHarness />)
+    expect(propose).not.toHaveBeenCalled()
+    expect(appendMessage).toHaveBeenCalledWith(expect.stringMatching(/results changed/i))
+
+    // When target still matches v2, propose runs cleanly with the captured view.
+    propose.mockClear()
+    heard = {
+      action: 'correct',
+      offer: null,
+      said: {
+        message: 'Change record 3 to 1854',
+        history: [],
+        target: { extractionId: 'ext-1', snapshotVersion: 2 },
+        view: 'results',
+      },
+    }
+    view.rerender(<SnapshotHarness />)
+    expect(propose).toHaveBeenCalledExactlyOnceWith('Change record 3 to 1854', [], 'results')
+    currentTarget = null
+    expect(currentTarget).toBeNull()
+  })
 })

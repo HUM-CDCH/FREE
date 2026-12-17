@@ -115,6 +115,7 @@ export function useProjectChatLog(
   const [unsaved, setUnsaved] = useState(false)
   const queue = useRef<{ id: string; entry: ProjectChatEntry }[]>([])
   const writing = useRef<Promise<void>>(Promise.resolve())
+  const clearGenRef = useRef(0)
   const transportRef = useRef(transport)
   const onRejectedRef = useRef(options?.onRejected)
   useEffect(() => {
@@ -139,7 +140,10 @@ export function useProjectChatLog(
   const flush = useCallback(() => {
     if (!projectContextId) return
     writing.current = writing.current.then(async () => {
+      let lastClearGen = clearGenRef.current
       while (queue.current.length > 0) {
+        const flushClearGen = clearGenRef.current
+        lastClearGen = flushClearGen
         // Out of the queue while it is sent: a removal meanwhile waits for it, then deletes what it stored.
         const batch = queue.current.splice(0, PROJECT_CHAT_APPEND_LIMIT)
         try {
@@ -150,6 +154,8 @@ export function useProjectChatLog(
             await appendProjectChat(projectContextId, batch.map(({ id, entry }) => ({ projectChatEntryId: id, entry })))
           }
         } catch (error) {
+          // If Clear conversation ran while this write was in flight, discard its entries permanently (ADR 0029).
+          if (flushClearGen !== clearGenRef.current) return
           if (isNonRetryableProjectChatError(error)) {
             const rejectedId = typeof error === 'object' && error !== null && 'rejectedId' in error
               ? (error as { rejectedId?: unknown }).rejectedId
@@ -172,7 +178,7 @@ export function useProjectChatLog(
           return
         }
       }
-      setUnsaved(false)
+      if (lastClearGen === clearGenRef.current) setUnsaved(false)
     })
   }, [projectContextId])
 
@@ -199,6 +205,8 @@ export function useProjectChatLog(
 
   const clear = useCallback(async () => {
     if (!projectContextId) return
+    // Invalidate any in-flight flush catch handler so failed writes from before Clear cannot resurrect entries.
+    const clearGen = ++clearGenRef.current
     // Drops what was never sent; a write on its way finishes first, so nothing lands after the clear.
     const dropped = queue.current.splice(0)
     const cleared = writing.current.then(() => {
@@ -209,11 +217,11 @@ export function useProjectChatLog(
     try {
       await cleared
     } catch (error) {
-      // Still stored: what was dropped goes with the next write.
-      queue.current.unshift(...dropped)
+      // Still stored: what was dropped goes with the next write (unless superseded by a newer clear).
+      if (clearGen === clearGenRef.current) queue.current.unshift(...dropped)
       throw error
     }
-    setUnsaved(false)
+    if (clearGen === clearGenRef.current) setUnsaved(false)
   }, [projectContextId])
 
   return { loaded: projectContextId ? loaded : null, unsaved, keep, remove, clear }

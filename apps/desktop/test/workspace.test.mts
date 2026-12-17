@@ -780,6 +780,13 @@ test('project chat CRUD IPCs (list, idempotent append, updateProposalStatus, rem
   })
   assert.equal(dup.id, first.id)
 
+  const instrId = randomUUID()
+  await call('appendProjectChat', {
+    projectId,
+    id: instrId,
+    entry: { kind: 'instruction', text: 'Capture dates as ISO' },
+  })
+
   const proposal = await call('appendProjectChat', {
     projectId,
     entry: { kind: 'proposal', status: 'pending', summary: 'Add date field' },
@@ -793,23 +800,32 @@ test('project chat CRUD IPCs (list, idempotent append, updateProposalStatus, rem
   assert.equal(updated.entry.status, 'accepted')
 
   const entries = await call('listProjectChat', { projectId })
-  assert.equal(entries.length, 2)
+  assert.equal(entries.length, 3)
   assert.equal(entries[0].id, msgId)
-  assert.equal(entries[1].entry.status, 'accepted')
+  assert.equal(entries[1].id, instrId)
+  assert.equal(entries[2].entry.status, 'accepted')
 
-  // removeProjectChatEntry persists removal, is idempotent, and rejects unknown project or extra keys
-  assert.equal(await call('removeProjectChatEntry', { projectId, entryId: msgId }), true)
-  assert.equal(await call('removeProjectChatEntry', { projectId, entryId: msgId }), false)
-  assert.deepEqual(
-    (await call('listProjectChat', { projectId })).map((e) => e.id),
-    [proposal.id],
+  // removeProjectChatEntry deletes only instructions (ADR 0028), is idempotent, and rejects non-instructions or extra keys
+  assert.equal(await call('removeProjectChatEntry', { projectId, entryId: instrId }), true)
+  assert.equal(await call('removeProjectChatEntry', { projectId, entryId: instrId }), false)
+  await assert.rejects(
+    call('removeProjectChatEntry', { projectId, entryId: msgId }),
+    /invalid_request/,
   )
   await assert.rejects(
-    call('removeProjectChatEntry', { projectId: randomUUID(), entryId: proposal.id }),
+    call('removeProjectChatEntry', { projectId, entryId: proposal.id }),
+    /invalid_request/,
+  )
+  assert.deepEqual(
+    (await call('listProjectChat', { projectId })).map((e) => e.id),
+    [msgId, proposal.id],
+  )
+  await assert.rejects(
+    call('removeProjectChatEntry', { projectId: randomUUID(), entryId: instrId }),
     /unknown_project/,
   )
   await assert.rejects(
-    call('removeProjectChatEntry', { projectId, entryId: proposal.id, extra: true }),
+    call('removeProjectChatEntry', { projectId, entryId: instrId, extra: true }),
   )
 
   await call('clearProjectChat', { projectId })
@@ -1736,4 +1752,86 @@ test('Workspace operation deadline timeout rejects with provider_unavailable whi
   await entered.promise
   await app2.call('cancelOperation', { operationId: opId })
   await assert.rejects(pending, (err: Error) => err.message === 'cancelled')
+})
+
+test('Workspace reports reviewed=true for finalized stopped extractions and returns historical provenance on review', async (t) => {
+  const { q, call, projectId, target } = await project(t)
+  const targetB = await call('addConnection', {
+    provider: 'openai-compatible',
+    model: 'model-b-resume',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+  })
+
+  // 1. Finalized stopped pilot extraction with saved values MUST report reviewed=true in workspace state
+  // (while NOT marking the schema ready for first approval, which requires complete).
+  const stoppedRun = reading()
+  stoppedRun.inputs.projectId = projectId
+  stoppedRun.inputs.mode = 'sample'
+  stoppedRun.inputs.batchId = randomUUID()
+  stoppedRun.inputs.target = target
+  const { id: stoppedId } = q.admit('stopped-pilot', stoppedRun.inputs)
+  const claimed = q.claim()!
+  stoppedRun.snapshot.coverage.processingComplete = false
+  q.publish(claimed, 1, { snapshot: stoppedRun.snapshot, answers: stoppedRun.answers }, false)
+  q.command(stoppedId, 'STOP')
+  q.finish(claimed)
+  assert.equal((await call('state', { projectId })).jobs.find((j) => j.id === stoppedId)?.state, 'stopped')
+  assert.equal((await call('state', { projectId })).jobs.find((j) => j.id === stoppedId)?.reviewed, false)
+
+  let stoppedPage = await call('review', { id: stoppedId })
+  for (const val of stoppedPage.values) {
+    stoppedPage = await call('decide', {
+      id: stoppedId,
+      version: stoppedPage.version,
+      revision: stoppedPage.revision,
+      valueId: val.id,
+      decision: { action: 'APPROVED' },
+    })
+  }
+  await call('finalize', { id: stoppedId, version: stoppedPage.version, revision: stoppedPage.revision })
+  const stAfter = await call('state', { projectId })
+  assert.equal(stAfter.jobs.find((j) => j.id === stoppedId)?.reviewed, true)
+  assert.equal(stAfter.projects[0].summary.currentSchemaRevisionReviewed, false)
+
+  // A subsequent edit on the stopped job flips reviewed back to false until re-finalized.
+  stoppedPage = await call('decide', {
+    id: stoppedId,
+    version: stoppedPage.version,
+    revision: stoppedPage.revision,
+    valueId: stoppedPage.values.at(-1).id,
+    decision: { action: 'EDITED', value: 1899 },
+  })
+  assert.equal((await call('state', { projectId })).jobs.find((j) => j.id === stoppedId)?.reviewed, false)
+  await call('finalize', { id: stoppedId, version: stoppedPage.version, revision: stoppedPage.revision })
+  assert.equal((await call('state', { projectId })).jobs.find((j) => j.id === stoppedId)?.reviewed, true)
+
+  // 2. Historical review cut returns version 1's original model provenance after resuming on model B for version 2.
+  const histRun = reading()
+  histRun.inputs.projectId = projectId
+  histRun.inputs.mode = 'single'
+  histRun.inputs.target = target
+  histRun.inputs.model = target.model
+  const { id: histId } = q.admit('hist-prov', histRun.inputs)
+  const h1 = q.claim()!
+  const snap1 = structuredClone(histRun.snapshot)
+  snap1.coverage.processingComplete = false
+  q.publish(h1, 1, { snapshot: snap1, answers: histRun.answers }, false)
+  q.finish(h1, 'provider_unavailable')
+
+  const sel2 = randomUUID()
+  q.resume(histId, { ...histRun.inputs, selectionId: sel2, target: targetB, model: targetB.model })
+  const h2 = q.claim()!
+  const snap2 = structuredClone(histRun.snapshot)
+  snap2.coverage.processingComplete = true
+  for (const v of snap2.values) v.selectionId = sel2
+  q.publish(h2, 1, { snapshot: snap2, answers: histRun.answers }, true)
+
+  const v1 = await call('review', { id: histId, version: 1 })
+  assert.equal(v1.version, 1)
+  assert.equal(v1.provenance.model, target.model)
+  assert.equal(v1.provenance.baseUrl, target.baseUrl)
+  const v2 = await call('review', { id: histId })
+  assert.equal(v2.version, 2)
+  assert.equal(v2.provenance.model, targetB.model)
+  assert.equal(v2.provenance.baseUrl, targetB.baseUrl)
 })

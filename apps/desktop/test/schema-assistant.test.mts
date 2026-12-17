@@ -1099,3 +1099,100 @@ test('SchemaAssistant screens template contents (field notes, recordDescription)
     (err: Error) => err.message === 'provider_unavailable',
   )
 })
+
+test('multi-window Q&A throws invalid_model_output on malformed window reply while allowing valid empty answer', async () => {
+  const longDoc = Array.from({ length: 24 }, (_, i) => `Section ${i}: ${'m'.repeat(2500)}`).join('\n\n')
+
+  // 1. Malformed JSON, wrong shape, or extra properties on any window MUST reject with invalid_model_output (no silent drop).
+  for (const badWindow of ['not-json', '{"wrong":1}', '{"answer":"ok","extra":1}', '{"answer":42}']) {
+    const { assistant, seen } = harness({
+      docs: { [SOURCE_A]: { markdown: longDoc } },
+      replies: [
+        '{"intent":"question","focus":null}',
+        badWindow,
+        '{"answer":"Part 2 has 5 entries."}',
+        '{"answer":"5 entries."}',
+      ],
+    })
+    await assert.rejects(
+      assistant.schemaChat({
+        projectId: PROJECT_ID,
+        message: 'How many entries are listed?',
+        activeSourceRevisionId: SOURCE_A,
+        operationId: randomUUID(),
+      }),
+      (err: Error) => err.message === 'invalid_model_output',
+    )
+    assert.equal(seen.length, 2, `bad window reply ${badWindow} must abort before window 2 and synthesis`)
+  }
+
+  // 2. Explicit {"answer":""} ("nothing relevant" per windowAnswerPrompt) remains valid and formats as (nothing relevant).
+  const okHarness = harness({
+    docs: { [SOURCE_A]: { markdown: longDoc } },
+    replies: [
+      '{"intent":"question","focus":null}',
+      '{"answer":""}',
+      '{"answer":"Part 2 has 5 entries."}',
+      '{"answer":"5 entries in total."}',
+    ],
+  })
+  const okRes = await okHarness.assistant.schemaChat({
+    projectId: PROJECT_ID,
+    message: 'How many entries are listed?',
+    activeSourceRevisionId: SOURCE_A,
+    operationId: randomUUID(),
+  })
+  assert.deepEqual(okRes, { kind: 'answer', answer: '5 entries in total.' })
+  assert.ok(okHarness.seen[3]!.request.user.includes('PART 1:\n(nothing relevant)'))
+})
+
+test('SchemaAssistant aborts HTTP 400/422 fallback retry immediately if connection is forgotten or reassigned mid-request', async (t) => {
+  const { resetTransportCapabilityCaches } = await import('../src/transport.ts')
+  resetTransportCapabilityCaches()
+
+  const chatTarget: Target = {
+    id: randomUUID(),
+    provider: 'openai-compatible',
+    model: 'mid-retry-revoke-model',
+    baseUrl: 'http://127.0.0.1:18084/v1',
+    contextTokens: 32_768,
+    maxTokens: 8_192,
+    credential: 'none',
+  }
+  const activeIds = new Set([chatTarget.id])
+  let roles: Partial<Record<Role, Target>> = { chat: chatTarget }
+  let fetchCount = 0
+
+  t.mock.method(globalThis, 'fetch', async () => {
+    fetchCount++
+    // Forget the connection while the first HTTP request is in flight.
+    activeIds.delete(chatTarget.id)
+    roles = {}
+    return new Response(
+      JSON.stringify({ error: { message: 'Unknown parameter: chat_template_kwargs' } }),
+      { status: 422 },
+    )
+  })
+
+  const assistant = new SchemaAssistant({
+    documentMarkdown: () => ({ markdown: '# Confidential' }),
+    loadExtraction: () => { throw Error('unused') },
+    resolveTarget: (role) => roles[role],
+    loadConnection: async (target) => {
+      if (!activeIds.has(target.id)) throw Error('connection_changed')
+      return makeConfig(target, undefined)
+    },
+    // Uses real transport.complete() by default!
+  })
+
+  await assert.rejects(
+    assistant.schemaChat({
+      projectId: PROJECT_ID,
+      message: 'Hello?',
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'connection_missing' || err.message === 'connection_changed',
+  )
+  assert.equal(fetchCount, 1, 'transport MUST NOT send a fallback retry after connection is forgotten')
+  resetTransportCapabilityCaches()
+})

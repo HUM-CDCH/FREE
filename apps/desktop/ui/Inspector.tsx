@@ -83,6 +83,20 @@ export type PinnedApprovalTarget = {
   sourceJobRevisionId: string | null
 }
 
+/**
+ * Guards `onMutated` callbacks from late save acknowledgements after unmount or after
+ * the researcher already switched to another template.
+ */
+export function shouldSelectMutatedSchema(options: {
+  mounted: boolean
+  currentSelectedSchemaId: string | null
+  mutatedSchemaId: string | null | undefined
+}): boolean {
+  const { mounted, currentSelectedSchemaId, mutatedSchemaId } = options
+  if (!mounted || !mutatedSchemaId) return false
+  return currentSelectedSchemaId === null || currentSelectedSchemaId === mutatedSchemaId
+}
+
 export function createPinnedApprovalTarget(options: {
   extractionSchemaId: string | null
   revisionId: string | null
@@ -355,6 +369,7 @@ export function computeRunAvailability(options: {
 }): {
   extractUnavailableReason: string | null
   railRunUnavailableReason: string | null
+  restartUnavailableReason: string | null
   canRunFromChat: boolean
 } {
   const {
@@ -377,19 +392,22 @@ export function computeRunAvailability(options: {
     && !schemaSnap.generating
     && schemaSnap.creatingFromRevisionId === null
 
-  const baseReason = (blocker: ReturnType<typeof templateRunBlocker>): string | null => !hasExtractTarget
+  const baseReason = (blocker: ReturnType<typeof templateRunBlocker>, checkOpenJob: boolean): string | null => !hasExtractTarget
     ? (codexUnavailable
       ? 'Install or repair Codex CLI in Configure models.'
       : 'Configure an extraction model first.')
     : blocker?.message
-      ?? (openSourceJob ? 'Pause, resume, or stop the open extraction for this document first.' : null)
+      ?? (checkOpenJob && openSourceJob ? 'Pause, resume, or stop the open extraction for this document first.' : null)
       ?? (!schemaReady ? 'Create a template first.' : null)
       ?? (savingForRun ? 'Saving template…' : null)
 
-  const extractUnavailableReason = baseReason(schemaBlocker)
-  const railRunUnavailableReason = baseReason(proposalOnlyBlocker ? null : schemaBlocker)
+  const extractUnavailableReason = baseReason(schemaBlocker, true)
+  const railRunUnavailableReason = baseReason(proposalOnlyBlocker ? null : schemaBlocker, true)
+  // Restart stops the halted extraction first, so an open job on this document does not block it —
+  // but a missing/unavailable provider, read-only state, or template blocker MUST disable restart.
+  const restartUnavailableReason = readOnly ? 'Read-only view.' : baseReason(schemaBlocker, false)
   const canRunFromChat = !readOnly && !latestActive && railRunUnavailableReason === null
-  return { extractUnavailableReason, railRunUnavailableReason, canRunFromChat }
+  return { extractUnavailableReason, railRunUnavailableReason, restartUnavailableReason, canRunFromChat }
 }
 
 /**
@@ -631,6 +649,14 @@ export default function Inspector({
     }
   }, [selectedSchemaId, activeExtractionSchemaId, onSelectSchema])
 
+  const inspectorMountedRef = useRef(true)
+  useEffect(() => {
+    inspectorMountedRef.current = true
+    return () => { inspectorMountedRef.current = false }
+  }, [])
+  const selectedSchemaIdRef = useRef(selectedSchemaId)
+  selectedSchemaIdRef.current = selectedSchemaId
+
   const schema = useDesktopSchemaRevision({
     projectId,
     extractionSchemaId: activeExtractionSchemaId,
@@ -638,7 +664,15 @@ export default function Inspector({
     initialRevision,
     sourceRepresentationId: source.id,
     onMutated: (rev) => {
-      if (rev?.extractionSchemaId) onSelectSchema(rev.extractionSchemaId)
+      if (
+        shouldSelectMutatedSchema({
+          mounted: inspectorMountedRef.current,
+          currentSelectedSchemaId: selectedSchemaIdRef.current,
+          mutatedSchemaId: rev?.extractionSchemaId,
+        })
+      ) {
+        onSelectSchema(rev!.extractionSchemaId)
+      }
       refresh?.()
     },
   })
@@ -721,6 +755,7 @@ export default function Inspector({
   }, [])
   const corrections = useResultCorrections({
     target: correctionTarget,
+    document: { sourceDocumentId: chatScope.sourceDocumentId, name: chatScope.name },
     say: chat.appendMessage,
     onSaved: onCorrectionsSaved,
     onTemplateChange: onCorrectionTemplateChange,
@@ -797,7 +832,7 @@ export default function Inspector({
   const latestActive = latestControls ? ACTIVE_STATUSES.has(latestControls.status) : false
 
   const openSourceJob = hasOpenJob(data.jobs, source.id)
-  const { extractUnavailableReason, railRunUnavailableReason, canRunFromChat } = computeRunAvailability({
+  const { extractUnavailableReason, railRunUnavailableReason, restartUnavailableReason, canRunFromChat } = computeRunAvailability({
     schemaSnap,
     hasPendingProposal: chat.proposalReview.pending !== null,
     hasExtractTarget: Boolean(extractTarget),
@@ -1324,6 +1359,7 @@ export default function Inspector({
             start: () => void runSingleExtraction(),
             available: canRunFromChat,
             unavailableReason: railRunUnavailableReason,
+            restartUnavailableReason,
           }}
           corrections={corrections}
           control={latestJob && !readOnly ? {

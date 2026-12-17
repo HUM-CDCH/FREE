@@ -190,6 +190,7 @@ function RightRail({
   useEffect(() => { proposeTemplateChange.current = chat.proposeTemplateChange })
   const corrections = useResultCorrections({
     target: correctionTarget,
+    document: chatScope ? { sourceDocumentId: chatScope.sourceDocumentId, name: chatScope.name } : null,
     say: chat.appendMessage,
     onSaved: useCallback(() => { void shownReader?.refresh() }, [shownReader]),
     onTemplateChange: useCallback((instruction: string, history: ChatHistory) => { void proposeTemplateChange.current(instruction, history) }, []),

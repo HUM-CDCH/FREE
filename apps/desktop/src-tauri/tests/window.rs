@@ -577,4 +577,55 @@ fn quit_flush_coordinator_resolves_on_ack_times_out_cleanly_and_ignores_stale_id
         !coord.ack(&id3, true),
         "timed-out waiter must be cleaned up"
     );
+
+    // 4. Fail-safe resolution: first TimedOut or EmitFailed aborts & shows window; second within 15s forces proceed;
+    // explicit Acked(false) always aborts & clears the force window.
+    let t0 = Instant::now();
+    assert_eq!(coord.wait_limit_at(t0), super::FLUSH_BEFORE_QUIT_TIMEOUT);
+    assert_eq!(
+        coord.resolve_outcome(super::QuitFlushOutcome::TimedOut, t0),
+        super::QuitFlushDecision::AbortAndShow
+    );
+    let t5 = t0 + Duration::from_secs(5);
+    assert_eq!(
+        coord.wait_limit_at(t5),
+        super::FLUSH_BEFORE_QUIT_RETRY_TIMEOUT
+    );
+    // Live webview reporting Acked(false) during the force window MUST still abort and clear force state.
+    assert_eq!(
+        coord.resolve_outcome(super::QuitFlushOutcome::Acked(false), t5),
+        super::QuitFlushDecision::AbortAndShow
+    );
+    assert_eq!(coord.wait_limit_at(t5), super::FLUSH_BEFORE_QUIT_TIMEOUT);
+
+    // First EmitFailed aborts; second EmitFailed within 15s force-proceeds so a hung webview never traps the user.
+    assert_eq!(
+        coord.resolve_outcome(super::QuitFlushOutcome::EmitFailed, t5),
+        super::QuitFlushDecision::AbortAndShow
+    );
+    let t10 = t5 + Duration::from_secs(5);
+    assert_eq!(
+        coord.resolve_outcome(super::QuitFlushOutcome::EmitFailed, t10),
+        super::QuitFlushDecision::Proceed
+    );
+
+    // After >15s, a subsequent timeout is treated as a fresh first attempt (fail-safe abort again).
+    assert_eq!(
+        coord.resolve_outcome(super::QuitFlushOutcome::TimedOut, t10),
+        super::QuitFlushDecision::AbortAndShow
+    );
+    let t_expired = t10 + super::FLUSH_FORCE_WINDOW + Duration::from_secs(1);
+    assert_eq!(
+        coord.wait_limit_at(t_expired),
+        super::FLUSH_BEFORE_QUIT_TIMEOUT
+    );
+    assert_eq!(
+        coord.resolve_outcome(super::QuitFlushOutcome::TimedOut, t_expired),
+        super::QuitFlushDecision::AbortAndShow
+    );
+    // Acked(true) proceeds and clears any failure timestamp.
+    assert_eq!(
+        coord.resolve_outcome(super::QuitFlushOutcome::Acked(true), t_expired),
+        super::QuitFlushDecision::Proceed
+    );
 }

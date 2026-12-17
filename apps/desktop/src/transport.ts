@@ -19,6 +19,7 @@ export type Request = {
   max_tokens: number
 }
 export type Reply = { text: string; inputTokens: number; outputTokens: number; finish?: 'length' }
+export type BeforeRetry = () => Promise<void> | void
 export type HttpModelInfo = { id: string }
 export type ListHttpModelsInput = { providerId: 'openai' | 'openai-compatible'; baseUrl?: string; apiKey?: string }
 
@@ -68,6 +69,8 @@ const promptOnlyCache = new Set<string>()
 
 const CONTEXT_LENGTH_RE =
   /(?:context[_ ]length(?:_exceeded)?|maximum\s+context|max(?:imum)?\s+(?:context|input|prompt|sequence)\s+(?:length|size|tokens?)|too\s+many\s+(?:input\s+|prompt\s+)?tokens|exceeds?\s+(?:the\s+)?(?:model'?s\s+)?(?:max(?:imum)?\s+)?(?:context|token)|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|token\s+limit\s+exceeded)/i
+const SCHEMA_VALIDATION_ERROR_RE =
+  /(?:invalid_json_schema|invalid\s+(?:json\s+)?schema|additionalProperties|required\s+array|grammar\s+compil|schema\s+(?:validation|is\s+invalid|too\s+(?:complex|large|deep))|nesting\s+depth|property\s+count|must\s+have\s+['"]?(?:type|properties|required|additionalProperties)['"]?)/i
 const EXTRA_KWARGS_NAME_RE = /\b(?:truncate|chat_template_kwargs|enable_thinking)\b/i
 const EXTRA_KWARGS_PARAM_RE = /\b(?:truncate|chat_template_kwargs|enable_thinking)\b(?!["']?\s*:)/i
 const EXTRA_KWARGS_REFUSAL_RE =
@@ -77,7 +80,7 @@ const STRUCTURED_OUTPUT_NAME_RE =
 const STRUCTURED_OUTPUT_PARAM_RE =
   /\b(?:response_format|json_schema|json_object|structured\s+outputs?|grammar|guided_json)\b(?!["']?\s*:)/i
 const STRUCTURED_OUTPUT_REFUSAL_RE =
-  /(?:unsupported|not\s+supported|does\s+not\s+support|doesn't\s+support|cannot\s+use|not\s+(?:allowed|permitted|available|implemented|enabled)|unrecognized|unknown\s+(?:field|parameter|property|argument|type|format)|invalid\s+(?:field|parameter|property|argument|value|type|response_format)|must\s+be|only\s+supports?|extra_forbidden)/i
+  /(?:unsupported|not\s+supported|does\s+not\s+support|doesn't\s+support|cannot\s+use|not\s+(?:allowed|permitted|available|implemented|enabled)|unrecognized|unknown\s+(?:field|parameter|property|argument|type|format)|only\s+supports?|extra_forbidden)/i
 
 function stripEchoedRequestPayload(text: string): string {
   // Remove embedded JSON chat-completion request blobs echoed inside error messages.
@@ -109,10 +112,14 @@ function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'extra_kwar
       )) {
         return 'extra_kwargs'
       }
-      if (items.some(i =>
-        STRUCTURED_OUTPUT_NAME_RE.test(i.loc) ||
-        (STRUCTURED_OUTPUT_PARAM_RE.test(stripEchoedRequestPayload(i.msg)) && STRUCTURED_OUTPUT_REFUSAL_RE.test(`${i.type} ${i.msg}`)),
-      )) {
+      if (items.some(i => {
+        const meta = `${i.type} ${stripEchoedRequestPayload(i.msg)}`
+        if (SCHEMA_VALIDATION_ERROR_RE.test(meta)) return false
+        return (
+          (STRUCTURED_OUTPUT_NAME_RE.test(i.loc) || STRUCTURED_OUTPUT_PARAM_RE.test(meta)) &&
+          STRUCTURED_OUTPUT_REFUSAL_RE.test(meta)
+        )
+      })) {
         return 'structured_output'
       }
       return null
@@ -143,14 +150,15 @@ function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'extra_kwar
     if (CONTEXT_LENGTH_RE.test(rawText)) return 'context_exceeded'
     const sanitized = stripEchoedRequestPayload(rawText)
     if (
-      (param && EXTRA_KWARGS_NAME_RE.test(param)) ||
-      (EXTRA_KWARGS_PARAM_RE.test(sanitized) && EXTRA_KWARGS_REFUSAL_RE.test(sanitized))
+      ((param && EXTRA_KWARGS_NAME_RE.test(param)) || EXTRA_KWARGS_PARAM_RE.test(sanitized)) &&
+      EXTRA_KWARGS_REFUSAL_RE.test(sanitized)
     ) {
       return 'extra_kwargs'
     }
     if (
-      (param && STRUCTURED_OUTPUT_NAME_RE.test(param)) ||
-      (STRUCTURED_OUTPUT_PARAM_RE.test(sanitized) && STRUCTURED_OUTPUT_REFUSAL_RE.test(sanitized))
+      !SCHEMA_VALIDATION_ERROR_RE.test(sanitized) &&
+      ((param && STRUCTURED_OUTPUT_NAME_RE.test(param)) || STRUCTURED_OUTPUT_PARAM_RE.test(sanitized)) &&
+      STRUCTURED_OUTPUT_REFUSAL_RE.test(sanitized)
     ) {
       return 'structured_output'
     }
@@ -164,7 +172,11 @@ function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'extra_kwar
   if (EXTRA_KWARGS_PARAM_RE.test(sanitized) && EXTRA_KWARGS_REFUSAL_RE.test(sanitized)) {
     return 'extra_kwargs'
   }
-  if (STRUCTURED_OUTPUT_PARAM_RE.test(sanitized) && STRUCTURED_OUTPUT_REFUSAL_RE.test(sanitized)) {
+  if (
+    !SCHEMA_VALIDATION_ERROR_RE.test(sanitized) &&
+    STRUCTURED_OUTPUT_PARAM_RE.test(sanitized) &&
+    STRUCTURED_OUTPUT_REFUSAL_RE.test(sanitized)
+  ) {
     return 'structured_output'
   }
   return null
@@ -285,11 +297,24 @@ async function http(
   request: Request & { responseFormat: ResponseFormat },
   hiddenPromptSchema?: Record<string, unknown>,
   signal?: AbortSignal,
+  beforeRetry?: BeforeRetry,
 ): Promise<HttpReply> {
   const { id, apiKey, baseUrl, providerId } = config
   const { system, user, schema, max_tokens, responseFormat } = request
   const extraKey = `${providerId}\0${baseUrl}\0${id}`
   const promptKey = `${providerId}\0${baseUrl}\0${id}\0${responseFormat}`
+
+  const verifyRetry = async () => {
+    if (!beforeRetry) return
+    try {
+      await beforeRetry()
+    } catch (error) {
+      if (error instanceof Failure) throw error
+      if (error instanceof Error && error.message) throw new Failure(error.message, true)
+      throw new Failure('connection_changed', true)
+    }
+    signal?.throwIfAborted()
+  }
 
   let sendExtraKwargs = providerId === 'openai-compatible' && !noExtraKwargsCache.has(extraKey)
   let useStructuredFormat = responseFormat !== 'text' && !promptOnlyCache.has(promptKey)
@@ -346,11 +371,13 @@ async function http(
         // Strictly retry extra-kwargs rejection before structured-output fallback so an error body
         // echoing the request's `response_format` never drops structured output or leaks hidden probes.
         if (kind === 'extra_kwargs' && sendExtraKwargs) {
+          await verifyRetry()
           cacheCapability(noExtraKwargsCache, extraKey)
           sendExtraKwargs = false
           continue
         }
         if (kind === 'structured_output' && useStructuredFormat) {
+          await verifyRetry()
           cacheCapability(promptOnlyCache, promptKey)
           useStructuredFormat = false
           continue
@@ -1548,7 +1575,13 @@ export async function listCodexModels(signal?: AbortSignal, executable?: CodexEx
   }
 }
 
-export async function complete(config: ModelConfig, request: Request, signal?: AbortSignal, executable?: CodexExecutableInput): Promise<Reply> {
+export async function complete(
+  config: ModelConfig,
+  request: Request,
+  signal?: AbortSignal,
+  executable?: CodexExecutableInput,
+  beforeRetry?: BeforeRetry,
+): Promise<Reply> {
   config = { ...config }
   validateConfig(config)
   const responseFormat: ResponseFormat = request.responseFormat ?? (request.schema ? 'json_schema' : 'json_object')
@@ -1579,7 +1612,7 @@ export async function complete(config: ModelConfig, request: Request, signal?: A
       const cwd = await mkdtemp(join(tmpdir(), 'free-codex-'))
       try { reply = await codex(config.id, body, cwd, executable, signal) }
       finally { await rm(cwd, { force: true, recursive: true, maxRetries: 3 }) }
-    } else reply = await http(config, body, hiddenSchema ? schema : undefined, signal)
+    } else reply = await http(config, body, hiddenSchema ? schema : undefined, signal, beforeRetry)
     signal?.throwIfAborted()
     if (!Number.isSafeInteger(reply.inputTokens) || reply.inputTokens < 1 || reply.inputTokens + max_tokens > config.contextTokens ||
         !Number.isSafeInteger(reply.outputTokens) || reply.outputTokens < 0 || reply.outputTokens > max_tokens) reject()

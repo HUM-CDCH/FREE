@@ -173,14 +173,15 @@ export function createSchemaSaveCoordinator(
     get state() {
       return state
     },
-    edit(definition: SchemaDefinition) {
+    edit(definition: SchemaDefinition, recordScope?: RecordScope | null) {
       if (state.status === 'conflict')
-        publish({ ...state, draft: definition })
+        publish({ ...state, draft: definition, ...(recordScope !== undefined ? { recordScope } : {}) })
       else {
         publish({
           ...state,
           status: inFlight ? 'saving' : 'dirty',
           draft: definition,
+          ...(recordScope !== undefined ? { recordScope } : {}),
         })
         schedule()
       }

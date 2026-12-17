@@ -183,6 +183,22 @@ export async function quitWithFlush(
 }
 
 /**
+ * Flushes unsaved template edits before leaving an open document (back to project page,
+ * switching tabs, or switching projects). If flushing fails or hits a conflict, aborts
+ * navigation so the researcher's draft stays mounted and the error can be surfaced.
+ */
+export async function navigateWithFlush(
+  flushBeforeLeave: (() => Promise<void>) | null | undefined,
+  navigate: () => void,
+): Promise<boolean> {
+  if (flushBeforeLeave) {
+    await flushBeforeLeave()
+  }
+  navigate()
+  return true
+}
+
+/**
  * Subscribes to Rust Tray Quit's `free://flush-before-quit` event, flushes any pending
  * template edits, and acknowledges with `quit_flush_ack({ id, ok })` — returning `ok: false`
  * on conflict or save failure so Rust aborts tray exit and re-shows the window.
@@ -210,7 +226,9 @@ export function bindTrayQuitFlush(
   }).then(stop => {
     if (active) unlisten = stop
     else stop()
-  }).catch(() => {})
+  }, reason => {
+    if (active) onError?.(reason)
+  })
   return () => {
     active = false
     unlisten?.()
@@ -666,6 +684,11 @@ export default function App() {
   const registerBeforeExit = useCallback((flush: (() => Promise<void>) | null) => {
     beforeExitRef.current = flush
   }, [])
+  const guardNavigation = useCallback((navigate: () => void) => {
+    void navigateWithFlush(beforeExitRef.current, navigate).catch(reason => {
+      setError(explainDesktopError(reason))
+    })
+  }, [])
   const applyCodexRuntime = useCallback((snapshot: CodexRuntimeSnapshot) => {
     setData(prev => {
       if (!prev) return prev
@@ -770,12 +793,25 @@ export default function App() {
   if (!data) return <main className="grid h-dvh place-content-center gap-2 text-secondary"><p>{error || 'Opening archive…'}</p>{error && <Button onClick={() => update(v => v + 1)}>Retry</Button>}</main>
   const project = data.projects.find(p => p.id === projectId)
   const select = (nextDocumentId = '', nextJobId = '') => {
-    setDocument(nextDocumentId); setJob(nextJobId)
+    const commit = () => { setDocument(nextDocumentId); setJob(nextJobId) }
+    if (documentId && nextDocumentId !== documentId) {
+      guardNavigation(commit)
+      return
+    }
+    commit()
   }
   const choose = (id: string, nextDocumentId = '') => {
-    setProject(id)
-    select(nextDocumentId)
-    open(undefined); setError(''); setNotice('')
+    const commit = () => {
+      setProject(id)
+      setDocument(nextDocumentId)
+      setJob('')
+      open(undefined); setError(''); setNotice('')
+    }
+    if (documentId && (id !== projectId || nextDocumentId !== documentId)) {
+      guardNavigation(commit)
+      return
+    }
+    commit()
   }
   const connect = () => { setError(''); setNotice(''); open('connections') }
   const openWizard = () => { setError(''); setNotice(''); setWizardOpen(true) }

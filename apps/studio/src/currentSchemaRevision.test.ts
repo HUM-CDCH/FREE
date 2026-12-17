@@ -1726,4 +1726,49 @@ describe('Issue #491 sync, pre-init conflict, and templateRunBlocker', () => {
     expect(onServerHeadApplied).not.toHaveBeenCalled()
     controller.dispose()
   })
+
+  it('after reset() (Clear template), changing recordScope holds pending scope without persisting cleared fields and carries it into a later generation (MEDIUM #6)', async () => {
+    const rev1: SchemaRevision = { ...revision(1, 'old_field'), recordScope: 'document' }
+    const appended: Array<{ definition: SchemaDefinition; recordScope: string | null | undefined }> = []
+    const persistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: rev1,
+      debounceMs: 0,
+      initialize: async () => rev1,
+      append: async (_schema, expected, def, _coverage, recordScope) => {
+        appended.push({ definition: def, recordScope })
+        return {
+          ...revision(expected + 1, 'new_field'),
+          ...def,
+          recordScope: recordScope ?? null,
+        }
+      },
+      listRevisions: async () => [],
+      getRevision: async () => rev1,
+    })
+    const controller = createSchemaEditorController(persistence, {
+      initialDraft: definition('old_field'),
+      initialRevisionNumber: 1,
+    })
+
+    // 1. Clear template -> view becomes 'empty', draft becomes null.
+    await controller.reset()
+    expect(controller.snapshot().view).toBe('empty')
+    expect(controller.snapshot().draft).toBeNull()
+    expect(controller.snapshot().recordScope).toBe('document')
+
+    // 2. Switch to Catalog while cleared -> MUST NOT persist the old cleared fields!
+    controller.setRecordScope('records')
+    await Promise.resolve()
+    expect(controller.snapshot().recordScope).toBe('records')
+    expect(appended).toHaveLength(0)
+
+    // 3. When a new template is generated afterwards, it saves the NEW fields together with the newly chosen 'records' scope.
+    await controller.generate(async () => ({ _description: 'Catalog entries', entry_title: 'string' }))
+    expect(appended).toHaveLength(1)
+    expect(appended[0]!.recordScope).toBe('records')
+    expect(appended[0]!.definition.schemaNodes.map((n) => n.name)).toEqual(['entry_title'])
+    expect(controller.snapshot().recordScope).toBe('records')
+    controller.dispose()
+  })
 })

@@ -92,17 +92,25 @@ type ProjectSummary = DesktopWorkspaceState['projects'][number]['summary']
 /** Projects the project-level status summary for the chosen/active template in multi-template projects. */
 export function projectSummaryForTemplate(
   baseSummary: ProjectSummary,
-  data: Pick<DesktopWorkspaceState, 'sources' | 'jobs'>,
+  data: Pick<DesktopWorkspaceState, 'sources' | 'jobs'> & { schemas?: DesktopWorkspaceState['schemas'] },
   selectedSchema: DesktopExtractionSchemaSummary | null,
 ): ProjectSummary {
   if (!selectedSchema) return baseSummary
   const currentSchemaRevisionId = selectedSchema.latestRevisionId
   const schemaStabilised = Boolean(selectedSchema.latestStabilisedAt)
+  const templateRevisionIds = new Set<string>()
+  if (currentSchemaRevisionId) templateRevisionIds.add(currentSchemaRevisionId)
+  for (const rev of data.schemas ?? []) {
+    if ((rev.extractionSchemaId ?? rev.id) === selectedSchema.id) {
+      templateRevisionIds.add(rev.id)
+    }
+  }
+  const templateJobs = data.jobs.filter(job => templateRevisionIds.has(job.inputs.schemaRevisionId))
   const currentSchemaRevisionReviewed = Boolean(
     (!schemaStabilised && selectedSchema.hasStabilisedRevision)
     || (
       currentSchemaRevisionId
-      && data.jobs.some(
+      && templateJobs.some(
         job =>
           job.state === 'complete'
           && job.version > 0
@@ -112,6 +120,8 @@ export function projectSummaryForTemplate(
     ),
   )
   let pendingCount = 0
+  let extractedSourceDocumentCount = 0
+  let reviewedSourceDocumentCount = 0
   for (const source of data.sources) {
     const newest = data.jobs.find(job => job.documentId === source.documentId)
     const upToDate = Boolean(
@@ -121,6 +131,16 @@ export function projectSummaryForTemplate(
       && newest.inputs.schemaRevisionId === currentSchemaRevisionId,
     )
     if (!upToDate) pendingCount += 1
+
+    const templateDone = templateJobs.find(
+      job =>
+        job.documentId === source.documentId
+        && (job.state === 'complete' || (job.state === 'stopped' && job.version > 0 && Boolean(job.reviewed))),
+    )
+    if (templateDone) {
+      extractedSourceDocumentCount += 1
+      if (templateDone.reviewed) reviewedSourceDocumentCount += 1
+    }
   }
   let phase: ProjectSummary['phase'] = baseSummary.phase
   if (data.sources.length === 0) {
@@ -135,11 +155,33 @@ export function projectSummaryForTemplate(
   return {
     ...baseSummary,
     phase,
+    extractionCount: templateJobs.length,
+    extractedSourceDocumentCount,
+    reviewedSourceDocumentCount,
     currentSchemaRevisionId,
     schemaStabilised,
     currentSchemaRevisionReviewed,
     pendingExtractionSourceDocumentCount: pendingCount,
   }
+}
+
+/**
+ * Resolves the template list for the Project view without letting a stale tab-scoped
+ * `fetchedSchemas` cache shadow fresher `data.extractionSchemas` after import/creation.
+ */
+export function resolveProjectSchemaList(
+  data: DesktopWorkspaceState,
+  projectId: string,
+  fetchedSchemas: {
+    projectId: string
+    sourceRef: DesktopWorkspaceState['extractionSchemas']
+    list: DesktopExtractionSchemaSummary[]
+  } | null,
+): DesktopExtractionSchemaSummary[] {
+  if (fetchedSchemas && fetchedSchemas.projectId === projectId && fetchedSchemas.sourceRef === data.extractionSchemas) {
+    return fetchedSchemas.list
+  }
+  return fallbackSchemaSummaries(data, projectId)
 }
 
 export function pendingExtractSource(
@@ -288,7 +330,11 @@ export default function Project({
   const [batchBusy, setBatchBusy] = useState(false)
   const [batchError, setBatchError] = useState<string | null>(null)
 
-  const [fetchedSchemas, setFetchedSchemas] = useState<{ projectId: string; list: DesktopExtractionSchemaSummary[] } | null>(null)
+  const [fetchedSchemas, setFetchedSchemas] = useState<{
+    projectId: string
+    sourceRef: DesktopWorkspaceState['extractionSchemas']
+    list: DesktopExtractionSchemaSummary[]
+  } | null>(null)
   const [schemaLoadError, setSchemaLoadError] = useState<string | null>(null)
   const [schemaVersion, setSchemaVersion] = useState(0)
   const [expandedHistory, setExpandedHistory] = useState<ReadonlySet<string>>(() => new Set())
@@ -313,10 +359,11 @@ export default function Project({
   useEffect(() => {
     if (tab !== 'schemas') return
     let active = true
+    const sourceRef = data.extractionSchemas
     setSchemaLoadError(null)
     listDesktopExtractionSchemas(projectId).then(
       list => {
-        if (active) setFetchedSchemas({ projectId, list })
+        if (active) setFetchedSchemas({ projectId, sourceRef, list })
       },
       error => {
         if (!active) return
@@ -332,9 +379,7 @@ export default function Project({
   if (!project) return null
   const current = data.sources.find(s => s.documentId === activeDocumentId || s.id === activeDocumentId) ?? data.sources[0]
   const extractTarget = destination(data, 'extract')
-  const schemas = fetchedSchemas?.projectId === projectId
-    ? fetchedSchemas.list
-    : fallbackSchemaSummaries(data, projectId)
+  const schemas = resolveProjectSchemaList(data, projectId, fetchedSchemas)
   const activeSchema = resolveSelectedProjectTemplate(schemas, effectiveSelectedSchemaId)
   const effectiveSummary = projectSummaryForTemplate(project.summary, data, activeSchema)
   const approvedRevisionId = effectiveSummary.schemaStabilised ? effectiveSummary.currentSchemaRevisionId : null
@@ -401,6 +446,7 @@ export default function Project({
         summary: 'Imported from Excel codebook',
         definition: { ...definition, recordScope: null },
       })
+      setFetchedSchemas(null)
       selectSchema(created.extractionSchemaId)
       setSchemaVersion(v => v + 1)
       refresh?.()
@@ -425,6 +471,7 @@ export default function Project({
       setCreatingTemplate(false)
       setNewName('')
       setNewDescription('')
+      setFetchedSchemas(null)
       selectSchema(created.extractionSchemaId)
       setSchemaVersion(v => v + 1)
       refresh?.()

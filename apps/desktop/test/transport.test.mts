@@ -1206,3 +1206,138 @@ test('422 context-length and unrelated errors echoing chat_template_kwargs and r
   assert.ok(bodies[0]!.response_format)
   resetTransportCapabilityCaches()
 })
+
+test('HTTP 400/422 schema-validation errors on response_format never trigger prompt-only fallback or poison capability cache', async (t) => {
+  resetTransportCapabilityCaches()
+  const bodies: Record<string, unknown>[] = []
+  let mode: 'invalid-json-schema' | 'grammar-fail' | 'pydantic-schema-error' | 'ok' = 'invalid-json-schema'
+
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    bodies.push(body)
+    if (mode === 'invalid-json-schema') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "Invalid schema for response_format 'reply': additionalProperties must be false.",
+            type: 'invalid_request_error',
+            param: 'response_format',
+            code: 'invalid_json_schema',
+          },
+        }),
+        { status: 400 },
+      )
+    }
+    if (mode === 'grammar-fail') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: 'Grammar compilation failed for response_format json_schema',
+            param: 'response_format',
+          },
+        }),
+        { status: 400 },
+      )
+    }
+    if (mode === 'pydantic-schema-error') {
+      return new Response(
+        JSON.stringify({
+          detail: [
+            {
+              type: 'value_error',
+              loc: ['body', 'response_format', 'json_schema'],
+              msg: 'Invalid JSON schema: required array is missing field',
+            },
+          ],
+        }),
+        { status: 422 },
+      )
+    }
+    return Response.json({
+      model: body.model,
+      choices: [{ message: { content: text }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 90, completion_tokens: 15 },
+    })
+  })
+
+  const cfg = {
+    ...config,
+    providerId: 'openai' as const,
+    id: 'strict-schema-validation-model',
+    baseUrl: 'https://api.openai.com/v1',
+  }
+
+  for (const nextMode of ['invalid-json-schema', 'grammar-fail', 'pydantic-schema-error'] as const) {
+    bodies.length = 0
+    mode = nextMode
+    await assert.rejects(complete(cfg, request), (err: Error) => err.message === 'incompatible_schema')
+    assert.equal(bodies.length, 1, `${nextMode} MUST NOT retry in prompt-only mode`)
+    assert.ok(bodies[0]!.response_format)
+  }
+
+  // Subsequent normal request MUST still use structured output (promptOnlyCache was NOT poisoned).
+  bodies.length = 0
+  mode = 'ok'
+  const out = await complete(cfg, request)
+  assert.equal(out.text, text)
+  assert.equal(bodies.length, 1)
+  assert.ok(bodies[0]!.response_format)
+  resetTransportCapabilityCaches()
+})
+
+test('complete invokes beforeRetry before any 400/422 fallback retry and aborts without sending a second HTTP request when revoked', async (t) => {
+  resetTransportCapabilityCaches()
+  const bodies: Record<string, unknown>[] = []
+  let revoked = false
+  let errorMode: 'extra_kwargs' | 'structured_output' = 'extra_kwargs'
+
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    bodies.push(body)
+    // Connection is forgotten while attempt 1 is in flight.
+    revoked = true
+    if (errorMode === 'extra_kwargs') {
+      return new Response(
+        JSON.stringify({ error: { message: 'Unknown parameter: chat_template_kwargs' } }),
+        { status: 422 },
+      )
+    }
+    return new Response(
+      JSON.stringify({ error: { message: 'response_format json_schema is not supported by this server' } }),
+      { status: 400 },
+    )
+  })
+
+  const beforeRetry = async () => {
+    if (revoked) throw Error('connection_changed')
+  }
+
+  const compatCfg = {
+    ...config,
+    providerId: 'openai-compatible' as const,
+    id: 'before-retry-compat',
+    baseUrl: 'http://127.0.0.1:18083/v1',
+  }
+  await assert.rejects(
+    complete(compatCfg, request, undefined, undefined, beforeRetry),
+    (err: Error) => err.message === 'connection_changed',
+  )
+  assert.equal(bodies.length, 1, 'revoked connection MUST NOT receive extra-kwargs fallback retry')
+
+  // Also test structured-output fallback retry path on OpenAI provider.
+  bodies.length = 0
+  revoked = false
+  errorMode = 'structured_output'
+  const openaiCfg = {
+    ...config,
+    providerId: 'openai' as const,
+    id: 'before-retry-openai',
+    baseUrl: 'https://api.openai.com/v1',
+  }
+  await assert.rejects(
+    complete(openaiCfg, request, undefined, undefined, beforeRetry),
+    (err: Error) => err.message === 'connection_changed',
+  )
+  assert.equal(bodies.length, 1, 'revoked connection MUST NOT receive prompt-only fallback retry')
+  resetTransportCapabilityCaches()
+})

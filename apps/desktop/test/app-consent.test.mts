@@ -25,6 +25,7 @@ const {
   bindDrop,
   bindTrayQuitFlush,
   consentState,
+  navigateWithFlush,
   needsResumeConsent,
   pinSelectedTemplateId,
   quitWithFlush,
@@ -476,4 +477,38 @@ test('Round 3 MEDIUM #9: bindTrayQuitFlush flushes dirty edits and acknowledges 
     /template conflict/i,
   )
   assert.equal(exitCalled, false)
+})
+
+test('Round 4 HIGH #1 & #2: bindTrayQuitFlush surfaces listener registration failures and navigateWithFlush aborts leaving document on save error/conflict', async () => {
+  // HIGH #1: Tauri listen registration error MUST reach onError rather than being silently swallowed.
+  const registrationErrors: unknown[] = []
+  const unbindFailed = bindTrayQuitFlush(
+    async () => { throw new Error('event.listen not allowed') },
+    () => null,
+    async () => {},
+    reason => registrationErrors.push(reason),
+  )
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(registrationErrors.length, 1)
+  assert.match(String(registrationErrors[0]), /event\.listen not allowed/)
+  unbindFailed()
+
+  // HIGH #2: navigateWithFlush flushes before navigating and aborts navigation if flush fails or hits conflict.
+  const events: string[] = []
+  await navigateWithFlush(
+    async () => { events.push('flushed') },
+    () => { events.push('navigated') },
+  )
+  assert.deepEqual(events, ['flushed', 'navigated'])
+
+  let leftDocument = false
+  await assert.rejects(
+    () => navigateWithFlush(
+      async () => { throw new Error('Could not save your template edits before quitting: Keychain locked') },
+      () => { leftDocument = true },
+    ),
+    /Keychain locked/i,
+  )
+  assert.equal(leftDocument, false)
 })

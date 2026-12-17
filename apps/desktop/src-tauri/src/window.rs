@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{
     AppHandle, Emitter, Manager, Wry, async_runtime,
     menu::{Menu, MenuItem},
@@ -20,18 +20,28 @@ const PREPARING: u8 = 4;
 const TRAY_NAME: &str = "FREE";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const FLUSH_BEFORE_QUIT_EVENT: &str = "free://flush-before-quit";
-const FLUSH_BEFORE_QUIT_TIMEOUT: Duration = Duration::from_secs(2);
+const FLUSH_BEFORE_QUIT_TIMEOUT: Duration = Duration::from_secs(10);
+const FLUSH_BEFORE_QUIT_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+const FLUSH_FORCE_WINDOW: Duration = Duration::from_secs(15);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum QuitFlushOutcome {
     Acked(bool),
     TimedOut,
+    EmitFailed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum QuitFlushDecision {
+    Proceed,
+    AbortAndShow,
 }
 
 #[derive(Default)]
 pub(crate) struct QuitFlushCoordinator {
     next_id: AtomicU64,
     waiters: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    last_unacked_failure: Mutex<Option<Instant>>,
 }
 
 impl QuitFlushCoordinator {
@@ -63,6 +73,48 @@ impl QuitFlushCoordinator {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+    }
+
+    pub(crate) fn wait_limit_at(&self, now: Instant) -> Duration {
+        let recent = self
+            .last_unacked_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= FLUSH_FORCE_WINDOW);
+        if recent {
+            FLUSH_BEFORE_QUIT_RETRY_TIMEOUT
+        } else {
+            FLUSH_BEFORE_QUIT_TIMEOUT
+        }
+    }
+
+    pub(crate) fn resolve_outcome(&self, outcome: QuitFlushOutcome, now: Instant) -> QuitFlushDecision {
+        let mut last_failure = self
+            .last_unacked_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match outcome {
+            QuitFlushOutcome::Acked(true) => {
+                *last_failure = None;
+                QuitFlushDecision::Proceed
+            }
+            QuitFlushOutcome::Acked(false) => {
+                // The webview explicitly reported an unresolved save error or conflict.
+                *last_failure = None;
+                QuitFlushDecision::AbortAndShow
+            }
+            QuitFlushOutcome::TimedOut | QuitFlushOutcome::EmitFailed => {
+                let within_force = last_failure
+                    .is_some_and(|prev| now.saturating_duration_since(prev) <= FLUSH_FORCE_WINDOW);
+                if within_force {
+                    *last_failure = None;
+                    QuitFlushDecision::Proceed
+                } else {
+                    *last_failure = Some(now);
+                    QuitFlushDecision::AbortAndShow
+                }
+            }
+        }
     }
 
     pub(crate) async fn wait_with_timeout(
@@ -425,24 +477,23 @@ async fn flush_before_quit(app: &AppHandle) -> bool {
     let Some(window) = app.get_webview_window("main") else {
         return true;
     };
+    let limit = state.quit_flush.wait_limit_at(Instant::now());
     let (id, rx) = state.quit_flush.begin();
-    if window
+    let outcome = if window
         .emit(FLUSH_BEFORE_QUIT_EVENT, serde_json::json!({ "id": id }))
         .is_err()
     {
         state.quit_flush.cancel(&id);
-        return true;
-    }
-    match state
-        .quit_flush
-        .wait_with_timeout(&id, rx, FLUSH_BEFORE_QUIT_TIMEOUT)
-        .await
-    {
-        QuitFlushOutcome::Acked(false) => {
+        QuitFlushOutcome::EmitFailed
+    } else {
+        state.quit_flush.wait_with_timeout(&id, rx, limit).await
+    };
+    match state.quit_flush.resolve_outcome(outcome, Instant::now()) {
+        QuitFlushDecision::Proceed => true,
+        QuitFlushDecision::AbortAndShow => {
             show(app);
             false
         }
-        QuitFlushOutcome::Acked(true) | QuitFlushOutcome::TimedOut => true,
     }
 }
 

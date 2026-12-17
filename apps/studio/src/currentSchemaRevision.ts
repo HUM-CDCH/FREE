@@ -34,7 +34,7 @@ import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
 /** Durable capabilities supplied by the application's revision adapter. A new schema has no first revision yet. */
 export type SchemaEditorPersistence = {
   /** Omitted coverage inherits the saved revision's declaration; replacements declare their own. */
-  edit(definition: SchemaDefinition, sourceCoverage?: SourceCoverage | null): void
+  edit(definition: SchemaDefinition, sourceCoverage?: SourceCoverage | null, recordScope?: RecordScope | null): void
   setRecordScope(recordScope: RecordScope): void
   extractionSchemaId(): string | null
   projectContextId(): string
@@ -248,11 +248,11 @@ export function durableSchemaPersistence(options: {
         resolveInitDone()
       }
     },
-    edit(definition, sourceCoverage) {
+    edit(definition, sourceCoverage, recordScope) {
       if (!coordinator) return
       deletedError = null
       if (sourceCoverage !== undefined) replacement = { sourceCoverage }
-      coordinator.edit(definition)
+      coordinator.edit(definition, recordScope)
     },
     setRecordScope(recordScope) {
       if (!coordinator) return
@@ -736,7 +736,7 @@ export function createSchemaEditorController(
         sourceCoverage?.complete === false
           ? sourceCoverage
           : null,
-      recordScope: save ? save.recordScope : pendingRecordScope,
+      recordScope: draft !== null && save ? save.recordScope : pendingRecordScope,
     }
   }
   function publish() {
@@ -847,7 +847,10 @@ export function createSchemaEditorController(
     if ((persistence.extractionSchemaId() ?? null) !== null) {
       // Keep the acknowledged current draft mounted and extractable while the generated candidate joins the revision
       // chain. The save acknowledgement is the only event allowed to replace it.
-      persistence.edit(definition, coverage)
+      const nextScope = pendingRecordScope !== null && pendingRecordScope !== persistence.saveState()?.recordScope
+        ? pendingRecordScope
+        : undefined
+      persistence.edit(definition, coverage, nextScope)
       const revision = await flushPersistence()
       if (disposed || epoch !== replacementVersion) throw new Error('The template changed while saving.')
       if (!revision) throw new Error('A durable Extraction Template is required.')
@@ -1340,8 +1343,8 @@ export function createSchemaEditorController(
     setRecordScope(recordScope) {
       writable()
       const save = persistence.saveState() ?? null
-      if (!save) {
-        // No revision yet: the first one declares the choice.
+      if (!save || draft === null) {
+        // No revision yet, or the draft was cleared: hold the choice locally until a generated template lands.
         if (recordScope === pendingRecordScope) return
         pendingRecordScope = recordScope
         publish()
@@ -1452,6 +1455,7 @@ export function createSchemaEditorController(
         generationAbort?.abort()
         generating = false
         generationError = null
+        pendingRecordScope = persistence.saveState()?.recordScope ?? pendingRecordScope
         draft = null
         sourceCoverage = null
         draftVersion += 1

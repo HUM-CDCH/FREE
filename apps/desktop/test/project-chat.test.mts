@@ -122,7 +122,7 @@ test('updateProposalStatus transitions status and rejects non-proposal entries',
   assert.throws(() => chat.updateProposalStatus(p.id, proposal.id, 'bad' as never), /invalid_request/)
 })
 
-test('remove and clear mutate only the targeted project entries', (t) => {
+test('remove deletes only instruction entries (ADR 0028) and clear mutates only the targeted project', (t) => {
   const { q, lib } = fixture(t)
   const chat = new ProjectChatStore(q)
   const p1 = lib.create('P1')
@@ -130,11 +130,22 @@ test('remove and clear mutate only the targeted project entries', (t) => {
 
   const a = chat.append(p1.id, { kind: 'instruction', text: 'Instruction A' })
   const b = chat.append(p1.id, { kind: 'instruction', text: 'Instruction B' })
+  const msg = chat.append(p1.id, { kind: 'message', role: 'user', text: 'Ordinary message' })
+  const step = chat.append(p1.id, { kind: 'step', title: 'Scope', choice: 'Article' })
+  const doc = chat.append(p1.id, { kind: 'document', sourceDocumentId: randomUUID(), name: 'Source.pdf' })
+  const proposal = chat.append(p1.id, { kind: 'proposal', status: 'pending', summary: 'Add field' })
   const c = chat.append(p2.id, { kind: 'message', role: 'user', text: 'Stay' })
 
   assert.equal(chat.remove(p1.id, a.id), true)
   assert.equal(chat.remove(p1.id, a.id), false)
-  assert.deepEqual(chat.list(p1.id).map((r) => r.id), [b.id])
+  // Non-instruction entries MUST be rejected with invalid_request and remain intact in SQLite.
+  for (const protectedEntry of [msg, step, doc, proposal]) {
+    assert.throws(() => chat.remove(p1.id, protectedEntry.id), /invalid_request/)
+  }
+  assert.deepEqual(
+    chat.list(p1.id).map((r) => r.id),
+    [b.id, msg.id, step.id, doc.id, proposal.id],
+  )
 
   chat.clear(p1.id)
   assert.deepEqual(chat.list(p1.id), [])

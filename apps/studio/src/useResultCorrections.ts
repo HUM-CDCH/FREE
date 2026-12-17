@@ -6,6 +6,7 @@ import type { ResultCorrectionProposal } from '../shared/resultCorrection.contra
 
 /** The result a chat message corrects: the Extraction Results shows, at the snapshot it shows (null: its latest). */
 export type CorrectionTarget = { extractionId: string; snapshotVersion: number | null }
+export type CorrectionDocument = { sourceDocumentId: string; name: string }
 
 /** The reply to a request to change results where there are none to change. */
 export const NO_RESULTS_REPLY = 'This document has no results to change yet: extract it first, then say which values to change.'
@@ -41,6 +42,8 @@ export type ResultCorrections = {
   stop(): void
   /** Results shows a result a message can change (ADR 0035). */
   readonly available?: boolean
+  /** The exact Extraction and snapshot currently targeted by Results (null when none/read-only). */
+  readonly target?: CorrectionTarget | null
   /** What the values could not meet but the template already holds, offered as a new run (ADR 0042): why, with the
    *  request it answers. Held until the researcher chooses, another proposal is asked for, or another result shows. */
   readonly rerun?: { request: number; reason: string } | null
@@ -60,10 +63,12 @@ function targetKeyOf(target: CorrectionTarget | null): string | null {
  * A saved edit guides later Extractions in the project as an edit made in Results does: only the value the researcher
  * saved, never the conversation or the model's reasons.
  */
-export function useResultCorrections({ target, say, onSaved, onTemplateChange, transport }: {
+export function useResultCorrections({ target, document: activeDocument, say, onSaved, onTemplateChange, transport }: {
   target: CorrectionTarget | null
-  /** Says something in the conversation, as the assistant. */
-  say: (message: string) => void
+  /** Document currently shown in Results so async save/propose messages stay attributed to their origin document. */
+  document?: CorrectionDocument | null
+  /** Says something in the conversation, as the assistant (optionally pinned to an origin document). */
+  say: (message: string, targetDocument?: CorrectionDocument | null) => void
   /** Reads the result again once corrections are saved. */
   onSaved: () => void
   /** Proposes the template change a request needs beyond the values it changes (ADR 0037), with the conversation
@@ -72,8 +77,10 @@ export function useResultCorrections({ target, say, onSaved, onTemplateChange, t
   transport?: ResultCorrectionsTransport
 }): ResultCorrections {
   const transportRef = useRef(transport)
+  const documentRef = useRef(activeDocument)
   useEffect(() => {
     transportRef.current = transport
+    documentRef.current = activeDocument
   })
   const [pending, setPending] = useState<ResultCorrections['pending']>(null)
   const [busy, setBusy] = useState<ResultCorrections['busy']>(null)
@@ -111,7 +118,9 @@ export function useResultCorrections({ target, say, onSaved, onTemplateChange, t
   }, [targetKey])
 
   const propose = useCallback(async (message: string, history: ChatHistory, view: ChatView | null = null) => {
-    if (!target) { say(NO_RESULTS_REPLY); return }
+    const originDocument = documentRef.current
+    const sayOrigin = (text: string) => (originDocument === undefined ? say(text) : say(text, originDocument))
+    if (!target) { sayOrigin(NO_RESULTS_REPLY); return }
     const expectedTargetKey = targetKeyOf(target)!
     abortRef.current?.controller.abort()
     const controller = new AbortController()
@@ -141,9 +150,9 @@ export function useResultCorrections({ target, say, onSaved, onTemplateChange, t
       const notes = proposal.dropped.length ? `\n\nLeft out: ${proposal.dropped.join(' ')}` : ''
       const templateChange = onTemplateChange ? proposal.templateChange ?? null : null
       const again = templateChange ? null : proposal.rerun ?? null
-      if (proposal.corrections.length === 0 && !templateChange && !again) say(`${proposal.reply ?? NOTHING_PROPOSED_REPLY}${notes}`)
+      if (proposal.corrections.length === 0 && !templateChange && !again) sayOrigin(`${proposal.reply ?? NOTHING_PROPOSED_REPLY}${notes}`)
       else {
-        if (proposal.reply || notes) say(`${proposal.reply ?? ''}${notes}`.trim())
+        if (proposal.reply || notes) sayOrigin(`${proposal.reply ?? ''}${notes}`.trim())
         if (proposal.corrections.length > 0) setPending({ request: requests.current += 1, proposal })
       }
       // What the values cannot meet but the template already holds is offered as a new run, after the changes.
@@ -153,7 +162,7 @@ export function useResultCorrections({ target, say, onSaved, onTemplateChange, t
     } catch (err) {
       if (!isCurrent()) return
       if (!(typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError'))
-        say(`Request failed: ${err instanceof Error ? err.message : 'the changes could not be proposed.'}`)
+        sayOrigin(`Request failed: ${err instanceof Error ? err.message : 'the changes could not be proposed.'}`)
     } finally {
       if (abortRef.current?.controller === controller && requestSeqRef.current === seq) {
         abortRef.current = null
@@ -172,6 +181,8 @@ export function useResultCorrections({ target, say, onSaved, onTemplateChange, t
       setPending(null)
       return
     }
+    const originDocument = documentRef.current
+    const sayOrigin = (text: string) => (originDocument === undefined ? say(text) : say(text, originDocument))
     setBusy('saving')
     const failed: string[] = []
     for (const correction of proposal.corrections) {
@@ -197,7 +208,7 @@ export function useResultCorrections({ target, say, onSaved, onTemplateChange, t
     setBusy(null)
     setPending(null)
     if (saved > 0) onSaved()
-    say(failed.length === 0
+    sayOrigin(failed.length === 0
       ? `Saved ${saved === 1 ? 'the change' : `${saved} changes`} to the results.`
       : `Saved ${saved} of ${proposal.corrections.length} changes. Not saved: ${failed.join(' ')}`)
   }, [busy, onSaved, pending, say, target])
@@ -218,5 +229,5 @@ export function useResultCorrections({ target, say, onSaved, onTemplateChange, t
     running.controller.abort()
   }, [])
 
-  return { pending, busy, propose, save, discard, stop, available: target !== null, rerun, dismissRerun }
+  return { pending, busy, propose, save, discard, stop, available: target !== null, target, rerun, dismissRerun }
 }

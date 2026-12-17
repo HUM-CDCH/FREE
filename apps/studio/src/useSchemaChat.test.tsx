@@ -503,3 +503,105 @@ it('aborts edit if document switches during awaited autosave and attributes mid-
   expect(lastTwo[0]).toEqual({ role: 'document', sourceDocumentId: 'doc-A', name: 'a.pdf' })
   expect(lastTwo[1]?.role).toBe('instruction')
 })
+
+it('preserves chronological document turns in pre- and post-template history, retains failed ask() without clobbering newer draft, and respects Stop during autosave (MEDIUM #11, #12, #13)', async () => {
+  const appended: Array<{ id: string; entry: unknown }> = []
+  const chatMock = vi.fn<SchemaChatTransport['chat']>()
+    .mockResolvedValueOnce({ kind: 'answer', answer: 'Document A lists 4 letters.' })
+    .mockResolvedValueOnce({ kind: 'answer', answer: 'Document B lists 2 deeds.' })
+    .mockRejectedValueOnce(new Error('Provider timed out'))
+  const editMock = vi.fn<SchemaChatTransport['edit']>()
+    .mockResolvedValueOnce({ status: 'answered', answer: 'Summary across A and B.' })
+  const transport: SchemaChatTransport = {
+    chat: chatMock,
+    edit: editMock,
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: {
+      list: vi.fn(async () => []),
+      append: vi.fn(async (_projectId, entries) => { appended.push(...entries) }),
+      clear: vi.fn(async () => {}),
+    },
+  }
+
+  const autosaveDeferred = Promise.withResolvers<typeof initial>()
+  let appendCount = 0
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1', initial, debounceMs: 60_000,
+    append: async (_schema, expected, definition) => {
+      appendCount += 1
+      if (appendCount === 1) return autosaveDeferred.promise
+      return { ...initial, ...definition, schemaRevisionId: `revision-${expected + 1}`, revisionNumber: expected + 1 }
+    },
+    initialize: async definition => ({ ...initial, ...definition }),
+    listRevisions: async () => [], getRevision: async () => initial,
+  }), { initialDraft: initial, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+
+  const hook = renderHook(
+    (props: { repId: string; docId: string; name: string }) =>
+      useSchemaChat({
+        schema,
+        sourceRepresentationId: props.repId,
+        scope: { projectContextId: 'project-1', sourceDocumentId: props.docId, name: props.name },
+        transport,
+      }),
+    { initialProps: { repId: 'rep-A', docId: 'doc-A', name: 'a.pdf' } },
+  )
+  await waitFor(() => expect(transport.projectChat!.list).toHaveBeenCalledOnce())
+
+  // MEDIUM #11: Ask on doc A, switch to doc B, ask follow-up -> model receives doc A note -> Q1/A1 -> doc B note chronologically.
+  await act(() => hook.result.current.ask('How many letters in A?'))
+  hook.rerender({ repId: 'rep-B', docId: 'doc-B', name: 'b.pdf' })
+  await act(() => hook.result.current.ask('How many deeds in B?'))
+  expect(chatMock.mock.calls[1]![4]).toEqual([
+    { role: 'note', text: 'The researcher turned to the Source Document “a.pdf”.' },
+    { role: 'user', text: 'How many letters in A?' },
+    { role: 'assistant', text: 'Document A lists 4 letters.' },
+    { role: 'note', text: 'The researcher turned to the Source Document “b.pdf”.' },
+  ])
+
+  // Post-template send() preserves exact chronological placement of doc turns + instructions.
+  await act(() => hook.result.current.send('Compare both documents'))
+  expect(editMock.mock.calls[0]![4]).toEqual([
+    { role: 'note', text: 'The researcher turned to the Source Document “a.pdf”.' },
+    { role: 'user', text: 'How many letters in A?' },
+    { role: 'assistant', text: 'Document A lists 4 letters.' },
+    { role: 'note', text: 'The researcher turned to the Source Document “b.pdf”.' },
+    { role: 'user', text: 'How many deeds in B?' },
+    { role: 'assistant', text: 'Document B lists 2 deeds.' },
+  ])
+
+  // MEDIUM #12: Failed pre-template ask() retains message + error in transcript & projectChat without clobbering newer composer input.
+  const pendingAskDeferred = Promise.withResolvers<never>()
+  chatMock.mockImplementationOnce(() => pendingAskDeferred.promise)
+  // Consume the 3rd mock (timeout) via a controlled deferred so we can type newer text while it is in flight.
+  let failingAsk!: Promise<void>
+  act(() => { failingAsk = hook.result.current.ask('Original failing question') })
+  act(() => { hook.result.current.instructions.setDraft('Newer draft typed while waiting') })
+  await act(async () => {
+    await failingAsk
+  })
+  expect(hook.result.current.instructions.draft).toBe('Newer draft typed while waiting')
+  expect(hook.result.current.messages.slice(-2)).toEqual([
+    { role: 'user', text: 'Original failing question' },
+    { role: 'assistant', text: 'Error: Provider timed out' },
+  ])
+  await waitFor(() => expect(appended.some(item => JSON.stringify(item.entry).includes('Original failing question'))).toBe(true))
+
+  // MEDIUM #13: Pressing Stop while requestModelEdit() is awaiting autosave withdraws message even when autosave subsequently fails.
+  act(() => {
+    schema.commit(nodes => [...nodes, { id: 'extra', name: 'extra', type: 'string' }], 'Edit during stop test')
+  })
+  const appendedCountBefore = appended.length
+  let stoppedSend!: Promise<void>
+  act(() => { stoppedSend = hook.result.current.send('Withdrawn during autosave') })
+  act(() => { hook.result.current.cancel() })
+  await act(async () => {
+    autosaveDeferred.reject(new Error('Autosave failed after Stop'))
+    await stoppedSend
+  })
+  expect(hook.result.current.input).toBe('Withdrawn during autosave')
+  expect(hook.result.current.messages.some(m => m.role === 'user' && m.text === 'Withdrawn during autosave')).toBe(false)
+  expect(JSON.stringify(appended.slice(appendedCountBefore))).not.toContain('Withdrawn during autosave')
+})

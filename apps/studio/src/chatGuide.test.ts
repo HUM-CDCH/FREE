@@ -722,5 +722,39 @@ describe('template blocker handling in chatGuide', () => {
       project: project({ summary: summary({ phase: 'review', schemaStabilised: true, currentSchemaRevisionReviewed: true, pendingExtractionSourceDocumentCount: 0, extractedSourceDocumentCount: 4, reviewedSourceDocumentCount: 4 }) }),
     })
     expect(desktopDone?.question).toContain('Export each document from its Results view')
+
+    // LOW #21: extractStep project option hint reflects Desktop per-document review while Web stays unchanged.
+    const webExtract = extractStep({
+      ...base,
+      project: project({ summary: summary({ phase: 'batch', schemaStabilised: true, currentSchemaRevisionReviewed: true }) }),
+    }, 1)
+    expect(webExtract.options.find(o => o.action === 'open-project')?.hint).toBe('Extracted and reviewed on the project page')
+    const desktopExtract = extractStep({
+      ...base,
+      capabilities: desktopCaps,
+      project: project({ summary: summary({ phase: 'batch', schemaStabilised: true, currentSchemaRevisionReviewed: true }) }),
+    }, 1)
+    expect(desktopExtract.options.find(o => o.action === 'open-project')?.hint).toBe('Run on the project page; review each document in Results')
+  })
+
+  it('disables Run again with the current template when provider/template blocks running (MEDIUM #7)', () => {
+    const halted = { ...latest('PAUSED', 'revision-1'), sameTemplate: false }
+    // Provider unavailable: restartUnavailableReason disables restart and explains why.
+    const blocked = nextStep({
+      ...base,
+      latest: halted,
+      run: { available: false, unavailableReason: 'Configure an extraction model first.', restartUnavailableReason: 'Configure an extraction model first.' },
+    })
+    const restartOpt = blocked?.options.find(o => o.action === 'restart')
+    expect(restartOpt?.disabled).toBe(true)
+    expect(restartOpt?.description).toBe('Configure an extraction model first.')
+
+    // Provider ready (only the halted job itself is open -> restartUnavailableReason === null): restart stays enabled.
+    const ready = nextStep({
+      ...base,
+      latest: halted,
+      run: { available: false, unavailableReason: 'Pause, resume, or stop the open extraction first.', restartUnavailableReason: null },
+    })
+    expect(ready?.options.find(o => o.action === 'restart')?.disabled).toBe(false)
   })
 })

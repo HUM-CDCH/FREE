@@ -121,9 +121,9 @@ export function directory(db: DatabaseSync) {
 
   const hasReviews = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='finalization'").get()
   const reviewedExpr = hasReviews
-    ? `CASE WHEN j.state='complete' THEN
+    ? `CASE WHEN j.state IN ('complete','stopped') AND j.version>0 THEN
         (SELECT max(revision) FROM finalization WHERE job=j.id AND version=j.version)
-        >= coalesce((SELECT max(revision) FROM correction WHERE job=j.id),0) END AS reviewed`
+        >= coalesce((SELECT max(revision) FROM correction WHERE job=j.id AND version<=j.version),0) END AS reviewed`
     : '0 AS reviewed'
 
   // The newest request determines what is pending. The newest completed request can be older.

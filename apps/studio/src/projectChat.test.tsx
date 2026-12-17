@@ -277,4 +277,44 @@ describe('useSchemaChat kept with its project', () => {
     await waitFor(() => expect(persisted).toHaveLength(2))
     expect(JSON.stringify(persisted)).not.toContain('sk-live-secret')
   })
+
+  it('never resurrects entries from an in-flight append that fails transiently after Clear conversation (MEDIUM #10)', async () => {
+    const firstAppend = Promise.withResolvers<void>()
+    const persisted: { id: string; entry: ProjectChatEntry }[] = []
+    let appendCalls = 0
+    const transport: import('./projectChat').ProjectChatTransport = {
+      list: vi.fn(async () => []),
+      append: vi.fn(async (_projectId, entries) => {
+        appendCalls += 1
+        if (appendCalls === 1) return firstAppend.promise
+        persisted.push(...entries)
+      }),
+      clear: vi.fn(async () => {}),
+    }
+
+    const { result } = renderHook(() => useProjectChatLog(projectContextId, transport))
+    await waitFor(() => expect(result.current.loaded).toEqual([]))
+
+    // Start an append that is still in-flight when Clear conversation is confirmed.
+    act(() => {
+      result.current.keep([{ id: id(20), entry: { kind: 'instruction', text: 'Old cleared instruction' } }])
+    })
+    await waitFor(() => expect(appendCalls).toBe(1))
+
+    let clearing!: Promise<void>
+    act(() => { clearing = result.current.clear() })
+    // The pre-Clear append fails transiently: Clear MUST NOT allow those entries back into the queue.
+    await act(async () => {
+      firstAppend.reject(new Error('Transient network error'))
+      await clearing
+    })
+    expect(result.current.unsaved).toBe(false)
+
+    // Subsequent benign write succeeds without resurrecting the old cleared instruction.
+    act(() => {
+      result.current.keep([{ id: id(21), entry: { kind: 'instruction', text: 'Fresh instruction' } }])
+    })
+    await waitFor(() => expect(persisted).toHaveLength(1))
+    expect(persisted).toEqual([{ id: id(21), entry: { kind: 'instruction', text: 'Fresh instruction' } }])
+  })
 })

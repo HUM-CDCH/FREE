@@ -210,6 +210,23 @@ export function effectiveRoleTarget(data: DesktopWorkspaceState, role: Role): Ta
   return undefined
 }
 
+/** Describes the fallback target a role inherits when its own explicit assignment is cleared. */
+export function roleFallbackSource(
+  data: DesktopWorkspaceState,
+  role: Role,
+): { kind: 'chat' | 'extract' | 'none'; target?: Target } {
+  if (role === 'schema') {
+    if (data.roles.chat) return { kind: 'chat', target: data.roles.chat }
+    if (data.roles.extract) return { kind: 'extract', target: data.roles.extract }
+    return { kind: 'none' }
+  }
+  if (role === 'chat') {
+    if (data.roles.extract) return { kind: 'extract', target: data.roles.extract }
+    return { kind: 'none' }
+  }
+  return { kind: 'none' }
+}
+
 /** Describes whether a role is explicitly assigned or inheriting from Chat / Extraction. */
 export function effectiveRoleSource(
   data: DesktopWorkspaceState,
@@ -217,15 +234,10 @@ export function effectiveRoleSource(
 ): { kind: 'explicit' | 'chat' | 'extract' | 'none'; target?: Target } {
   const explicit = data.roles[role]
   if (explicit) return { kind: 'explicit', target: explicit }
-  if (role === 'schema') {
-    if (data.roles.chat) return { kind: 'chat', target: data.roles.chat }
-    if (data.roles.extract) return { kind: 'extract', target: data.roles.extract }
-    const effective = effectiveRoleTarget(data, 'schema')
-    return effective ? { kind: 'extract', target: effective } : { kind: 'none' }
-  }
-  if (role === 'chat') {
-    if (data.roles.extract) return { kind: 'extract', target: data.roles.extract }
-    const effective = effectiveRoleTarget(data, 'chat')
+  const fallback = roleFallbackSource(data, role)
+  if (fallback.kind !== 'none') return fallback
+  if (role === 'schema' || role === 'chat') {
+    const effective = effectiveRoleTarget(data, role)
     return effective ? { kind: 'extract', target: effective } : { kind: 'none' }
   }
   return { kind: 'none' }

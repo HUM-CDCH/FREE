@@ -260,6 +260,37 @@ fn private_operations() {
         assert!(!forwarded(name), "{name}");
     }
 }
+
+#[test]
+fn tauri_main_window_capability_allows_event_listen_and_unlisten() {
+    let raw = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tauri.conf.json")).unwrap();
+    let cfg: Value = serde_json::from_str(&raw).unwrap();
+    let caps = cfg["app"]["security"]["capabilities"]
+        .as_array()
+        .expect("capabilities array");
+    let main_cap = caps
+        .iter()
+        .find(|cap| {
+            cap["windows"]
+                .as_array()
+                .is_some_and(|w| w.iter().any(|v| v == "main"))
+        })
+        .expect("main window capability");
+    let perms: Vec<&str> = main_cap["permissions"]
+        .as_array()
+        .expect("permissions array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        perms.contains(&"core:event:allow-listen"),
+        "missing core:event:allow-listen in {perms:?}"
+    );
+    assert!(
+        perms.contains(&"core:event:allow-unlisten"),
+        "missing core:event:allow-unlisten in {perms:?}"
+    );
+}
 #[test]
 fn exporter() {
     assert_eq!(

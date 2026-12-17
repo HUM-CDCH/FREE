@@ -17,6 +17,13 @@ const command = z.strictObject({
 export type Decision = { action: 'APPROVED' | 'EDITED' | 'REJECTED' | 'PENDING'; value?: unknown; path?: ResultPath; choices?: unknown[] }
 type Saved = { version: number; revision: number; decision: Decision; digest: string }
 type Reviewed = DurableValue & DurableExportValue
+export type PageProvenance = {
+  model: string
+  provider: string
+  baseUrl: string
+  strategy: 'ARTICLE' | 'CATALOG'
+  schemaRevisionId: string
+}
 export type Page = {
   version: number
   revision: number
@@ -24,6 +31,7 @@ export type Page = {
   remaining: number
   values: Reviewed[]
   decisionRevisions?: Record<string, number>
+  provenance?: PageProvenance
 }
 
 // Each edit adds one row, even on large tables. The path is relative to the stable value.
@@ -179,7 +187,19 @@ export class Reviews {
         AND revision <= ?`)
       .get(job, version, job, version, revision, revision)
     const decisionRevisions: Record<string, number> = Object.fromEntries(maxRevisions)
-    return { version, revision, values, remaining, finalized, decisionRevisions }
+    const selRow = version > 0
+      ? db.prepare('SELECT inputs FROM selection WHERE job=? AND id=?').get(job, this.q.selectionAt(job, version))
+      : undefined
+    const selInputs: Record<string, unknown> = selRow ? JSON.parse(String(selRow.inputs)) : head.inputs
+    const target = isRecord(selInputs.target) ? selInputs.target : undefined
+    const provenance: PageProvenance = {
+      model: typeof target?.model === 'string' ? target.model : typeof selInputs.model === 'string' ? selInputs.model : '',
+      provider: typeof target?.provider === 'string' ? target.provider : '',
+      baseUrl: typeof target?.baseUrl === 'string' ? target.baseUrl : '',
+      strategy: selInputs.strategy === 'ARTICLE' ? 'ARTICLE' : 'CATALOG',
+      schemaRevisionId: typeof selInputs.schemaRevisionId === 'string' ? selInputs.schemaRevisionId : '',
+    }
+    return { version, revision, values, remaining, finalized, decisionRevisions, provenance }
   }
 
   private current(job: string, version: number, revision: number) {

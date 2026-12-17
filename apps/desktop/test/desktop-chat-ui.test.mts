@@ -49,6 +49,7 @@ const {
   resolveOpenRevision,
   resultsApprovalState,
   runDesktopSchemaGeneration,
+  shouldSelectMutatedSchema,
   stoppableActiveBatchJobs,
 } = await import('../ui/Inspector.tsx')
 const { quitWithFlush, pinSelectedTemplateId } = await import('../ui/App.tsx')
@@ -57,6 +58,7 @@ const {
   desktopImportedSchemaName,
   pendingBatchSources,
   projectSummaryForTemplate,
+  resolveProjectSchemaList,
   resolveSelectedProjectTemplate,
 } = await import('../ui/Project.tsx')
 const { default: ApproveSchemaDialog } = await import('../../studio/src/projectContexts/ApproveSchemaDialog')
@@ -1860,4 +1862,178 @@ test('Round 3 HIGH #1, #2, #3 + MEDIUM #9, #15, #16, #18 + LOW #20: template iso
     save: { status: 'dirty', acknowledged: {} as never, draft: { recordDescription: 'Valid', schemaNodes: [{ id: 'f-ok', name: 'title', type: 'string' }] }, recordScope: 'records' },
   })
   assert.match(dirtyBlocked ?? '', /finish saving/i)
+})
+
+test('Round 4 MEDIUM #4, #5, #7, #18: stale fetchedSchemas invalidation, late save ack guard, restartUnavailableReason, and template-scoped project summary counts', () => {
+  const SCHEMA_A = '11111111-1111-4111-8111-111111111111'
+  const SCHEMA_B = '22222222-2222-4222-8222-222222222222'
+  const REV_A1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1'
+  const REV_B1 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1'
+
+  const summaryA = {
+    id: SCHEMA_A,
+    projectContextId: PROJECT_ID,
+    name: 'Template A',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    latestRevisionId: REV_A1,
+    latestRevisionNumber: 1,
+    latestOrigin: 'suggestion' as const,
+    latestSummary: 'Initial A',
+    latestCreatedAt: '2026-12-01T00:00:00.000Z',
+    latestStabilisedAt: '2026-12-01T00:01:00.000Z',
+    latestFieldCount: 2,
+    hasStabilisedRevision: true,
+    extractionCount: 1,
+  }
+  const summaryB = {
+    ...summaryA,
+    id: SCHEMA_B,
+    name: 'Template B',
+    latestRevisionId: REV_B1,
+    latestStabilisedAt: null,
+    hasStabilisedRevision: false,
+    extractionCount: 0,
+  }
+
+  // MEDIUM #4: Stale fetchedSchemas from earlier data.extractionSchemas reference NEVER overrides fresher workspace data.
+  const oldExtractionSchemas = [summaryA]
+  const freshExtractionSchemas = [summaryA, summaryB]
+  const staleCache = { projectId: PROJECT_ID, sourceRef: oldExtractionSchemas, list: [summaryA] }
+  const wsFresh = {
+    projects: [],
+    projectSources: [],
+    projectId: PROJECT_ID,
+    jobs: [],
+    active: false,
+    connections: [],
+    sessionMissing: [],
+    preparation: null,
+    cuda: null,
+    codexRuntime: null,
+    modelInventory: [],
+    preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya' as const, ocrModelChosen: true, wizardNeeded: false },
+    roles: { chat: undefined, schema: undefined, extract: undefined },
+    sources: [],
+    schemas: [],
+    extractionSchemas: freshExtractionSchemas,
+  }
+  const resolvedList = resolveProjectSchemaList(wsFresh, PROJECT_ID, staleCache)
+  assert.deepEqual(resolvedList.map(s => s.id), [SCHEMA_A, SCHEMA_B])
+  assert.equal(resolveSelectedProjectTemplate(resolvedList, SCHEMA_B)?.id, SCHEMA_B)
+
+  // MEDIUM #5: Late save acknowledgement for template A NEVER switches selectedSchemaId back after unmount or after switching to B.
+  assert.equal(shouldSelectMutatedSchema({ mounted: false, currentSelectedSchemaId: SCHEMA_A, mutatedSchemaId: SCHEMA_A }), false)
+  assert.equal(shouldSelectMutatedSchema({ mounted: true, currentSelectedSchemaId: SCHEMA_B, mutatedSchemaId: SCHEMA_A }), false)
+  assert.equal(shouldSelectMutatedSchema({ mounted: true, currentSelectedSchemaId: null, mutatedSchemaId: SCHEMA_A }), true)
+  assert.equal(shouldSelectMutatedSchema({ mounted: true, currentSelectedSchemaId: SCHEMA_A, mutatedSchemaId: SCHEMA_A }), true)
+
+  // MEDIUM #7: computeRunAvailability exposes restartUnavailableReason when provider is missing, while allowing restart when only openSourceJob is active.
+  const validSnap = {
+    view: 'editing' as const,
+    draft: { recordDescription: 'Entry', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' as const }] },
+    draftVersion: 1,
+    replacementVersion: 0,
+    save: null,
+    history: [],
+    extractionSchemaId: SCHEMA_A,
+    schemaName: 'A',
+    currentRevisionNumber: 2,
+    extractableSchemaRevisionId: REV_A1,
+    creatingFromRevisionId: null,
+    previewingRevisionId: null,
+    historicalPreview: null,
+    sourceCoverage: null,
+    recordScope: 'records' as const,
+    input: null,
+    editingBlockedReason: null,
+    useBlockedReason: null,
+    generating: false,
+    generationError: null,
+    cancellationError: null,
+  }
+  const noProviderRestart = computeRunAvailability({
+    schemaSnap: validSnap,
+    hasPendingProposal: false,
+    hasExtractTarget: false,
+    codexUnavailable: false,
+    openSourceJob: true,
+    savingForRun: false,
+    readOnly: false,
+    latestActive: false,
+  })
+  assert.match(noProviderRestart.restartUnavailableReason ?? '', /Configure an extraction model/i)
+
+  const openJobOnlyRestart = computeRunAvailability({
+    schemaSnap: validSnap,
+    hasPendingProposal: false,
+    hasExtractTarget: true,
+    codexUnavailable: false,
+    openSourceJob: true,
+    savingForRun: false,
+    readOnly: false,
+    latestActive: false,
+  })
+  assert.equal(openJobOnlyRestart.restartUnavailableReason, null)
+  assert.match(openJobOnlyRestart.railRunUnavailableReason ?? '', /open extraction/i)
+
+  // MEDIUM #18: Unreviewed extraction on template A MUST NOT leak into template B's extracted/reviewed counts and suppress B's pilot picker.
+  const baseSummary: DesktopWorkspaceState['projects'][number]['summary'] = {
+    sourceDocumentCount: 2,
+    extractedSourceDocumentCount: 1,
+    reviewedSourceDocumentCount: 0,
+    staleSourceDocumentCount: 0,
+    extractionCount: 1,
+    pendingExtractionSourceDocumentCount: 1,
+    currentSchemaRevisionId: REV_A1,
+    schemaStabilised: true,
+    currentSchemaRevisionReviewed: false,
+    runningBatch: null,
+    phase: 'review',
+  }
+  const projectedB = projectSummaryForTemplate(
+    baseSummary,
+    {
+      sources: [
+        { id: 'src-1', documentId: 'doc-1', name: 'a.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' },
+        { id: 'src-2', documentId: 'doc-2', name: 'b.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' },
+      ],
+      schemas: [
+        { id: REV_A1, extractionSchemaId: SCHEMA_A, revisionNumber: 1, approved: true, definition: {} },
+        { id: REV_B1, extractionSchemaId: SCHEMA_B, revisionNumber: 1, approved: false, definition: {} },
+      ],
+      jobs: [{
+        id: 'job-A1',
+        documentId: 'doc-1',
+        state: 'complete',
+        intent: 'RUN',
+        version: 1,
+        epoch: 1,
+        unknown: 0,
+        error: null,
+        reviewed: false,
+        inputs: {
+          projectId: PROJECT_ID,
+          sourceRevisionId: 'src-1',
+          sourceName: 'a.pdf',
+          schemaRevisionId: REV_A1,
+          strategy: 'CATALOG',
+          mode: 'single',
+          target: {
+            id: 'conn-1',
+            provider: 'openai',
+            model: 'gpt-4o',
+            baseUrl: 'https://api.openai.com/v1',
+            credential: 'session',
+            contextTokens: 32000,
+            maxTokens: 4096,
+          },
+        },
+      }],
+    },
+    summaryB,
+  )
+  assert.equal(projectedB.phase, 'pilot')
+  assert.equal(projectedB.extractionCount, 0)
+  assert.equal(projectedB.extractedSourceDocumentCount, 0)
+  assert.equal(projectedB.reviewedSourceDocumentCount, 0)
 })

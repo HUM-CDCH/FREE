@@ -13,6 +13,7 @@ import {
   type SchemaNode,
 } from 'extraction/schema'
 import { ApiError } from '../../studio/api/_http.ts'
+import { parseJsonObject } from '../../studio/api/_model_output.ts'
 import {
   EXCERPT_THRESHOLD,
   schemaPrompt,
@@ -70,7 +71,7 @@ import type { ResultCorrectionProposal } from '../../studio/shared/resultCorrect
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract.ts'
 import { preserveNodeIdsFromBase, summarizeSchemaRevision } from '../../studio/shared/schemaChanges.ts'
 import { containsAuthUrl, type ModelConfig, type Role, type Target } from './connections.ts'
-import { complete, type Reply, type Request } from './transport.ts'
+import { complete, type BeforeRetry, type Reply, type Request } from './transport.ts'
 
 export type SchemaSourceCoverage = SourceCoverage
 export type SchemaChatResponse = SchemaChatReply
@@ -90,7 +91,12 @@ export type LoadedExtraction = {
   readonly markdown: string
 }
 
-export type CompleteFn = (config: ModelConfig, request: Request, signal?: AbortSignal) => Promise<Reply>
+export type CompleteFn = (
+  config: ModelConfig,
+  request: Request,
+  signal?: AbortSignal,
+  beforeRetry?: BeforeRetry,
+) => Promise<Reply>
 
 export type SchemaAssistantDeps = {
   documentMarkdown(sourceRevisionId: string): Promise<DocumentMarkdown> | DocumentMarkdown
@@ -385,11 +391,24 @@ function maxOutputTokens(config: ModelConfig, cap: number): number {
   return Math.max(1, Math.min(config.maxTokens, config.contextTokens - 1, cap))
 }
 
+/**
+ * Parses a single-window Q&A reply: requires strictly `{"answer":"<text>"}` (ignoring null members).
+ * Returns `""` for an explicit `{"answer":""}` ("nothing relevant" per `windowAnswerPrompt`), and
+ * returns `null` for malformed JSON or any wrong shape so callers fail with `invalid_model_output`.
+ */
+async function windowAnswerOf(response: string): Promise<string | null> {
+  const parsed = await parseJsonObject(response, 'Model returned invalid JSON.').catch(() => null)
+  if (!parsed) return null
+  const reply = Object.fromEntries(Object.entries(parsed).filter(([, value]) => value !== null))
+  if (Object.keys(reply).length !== 1 || typeof reply.answer !== 'string') return null
+  return reply.answer.trim()
+}
+
 export class SchemaAssistant {
   private readonly send: CompleteFn
 
   constructor(private readonly deps: SchemaAssistantDeps) {
-    this.send = deps.complete ?? complete
+    this.send = deps.complete ?? ((cfg, req, sig, beforeRetry) => complete(cfg, req, sig, undefined, beforeRetry))
   }
 
   private resolveEffectiveTarget(role: 'schema' | 'chat'): Target {
@@ -427,6 +446,7 @@ export class SchemaAssistant {
     user: string,
     maxTokensCap: number,
     signal?: AbortSignal,
+    beforeRetry?: BeforeRetry,
   ): Promise<string> {
     checkAborted(signal)
     const reply = await this.send(
@@ -439,6 +459,7 @@ export class SchemaAssistant {
         max_tokens: maxOutputTokens(config, maxTokensCap),
       },
       signal,
+      beforeRetry,
     )
     checkAborted(signal)
     return reply.text
@@ -460,6 +481,7 @@ export class SchemaAssistant {
       `${guidance}\n\nSource document:\n${windowText}`,
       4096,
       signal,
+      async () => { await resolveConfig() },
     )
     const output = await parseSchemaEditOutput(raw)
     if (typeof output.template._description !== 'string' || output.template._description.trim().length === 0) {
@@ -475,6 +497,7 @@ export class SchemaAssistant {
     config: ModelConfig,
     question: { message: string; history: ChatHistory; offer?: string | null; where?: ChatWhere | null },
     signal?: AbortSignal,
+    beforeRetry?: BeforeRetry,
   ) {
     const raw = await this.callJson(
       config,
@@ -483,6 +506,7 @@ export class SchemaAssistant {
       `${chatIntentPrompt(question)}\n\n(Not needed to classify the message.)`,
       512,
       signal,
+      beforeRetry,
     )
     return (await chatIntentOf(raw)) ?? CHAT_INTENT_FALLBACK
   }
@@ -493,6 +517,7 @@ export class SchemaAssistant {
     question: SchemaChatQuestion,
     signal?: AbortSignal,
   ): Promise<string | null> {
+    const verifyRetry: BeforeRetry = async () => { await resolveConfig() }
     if (!source) {
       const config = await resolveConfig()
       const raw = await this.callJson(
@@ -502,6 +527,7 @@ export class SchemaAssistant {
         `${answerPrompt(question)}\n\nSource document:\n${NO_SOURCE}`,
         4096,
         signal,
+        verifyRetry,
       )
       return answerOf(raw)
     }
@@ -515,6 +541,7 @@ export class SchemaAssistant {
         `${answerPrompt(question)}\n\nSource document:\n${source.markdown}`,
         4096,
         signal,
+        verifyRetry,
       )
       return answerOf(raw)
     }
@@ -533,8 +560,11 @@ export class SchemaAssistant {
         `${prompt}\n\nSource document:\n${windows[i]!}`,
         2048,
         signal,
+        verifyRetry,
       )
-      partials.push((await answerOf(raw)) ?? '')
+      const partial = await windowAnswerOf(raw)
+      if (partial === null) throw Error('invalid_model_output')
+      partials.push(partial)
     }
     checkAborted(signal)
     const combineConfig = await resolveConfig()
@@ -545,6 +575,7 @@ export class SchemaAssistant {
       `${combineWindowAnswersPrompt(question)}\n\nWindow answers:\n${formatWindowAnswers(partials)}`,
       4096,
       signal,
+      verifyRetry,
     )
     const combined = await answerOf(combinedRaw)
     if (combined === null) throw Error('invalid_model_output')
@@ -689,7 +720,12 @@ export class SchemaAssistant {
       if (offer) await checkNoKeyLeak(offer, config.apiKey)
       await checkValueNoKeyLeak(currentSchema, config.apiKey)
 
-      const { intent, focus } = await this.classify(config, { message, history, offer, where }, signal)
+      const { intent, focus } = await this.classify(
+        config,
+        { message, history, offer, where },
+        signal,
+        async () => { await this.loadVerifiedConfig('chat', target.id, signal) },
+      )
       if (intent === 'edit' || (intent === 'correct' && !where?.results)) {
         return { kind: 'instruction' }
       }
@@ -785,7 +821,12 @@ export class SchemaAssistant {
           offer,
           where,
         }
-        const { intent, focus } = await this.classify(chatConfig, question, signal)
+        const { intent, focus } = await this.classify(
+          chatConfig,
+          question,
+          signal,
+          async () => { await this.loadVerifiedConfig('chat', chatTarget.id, signal) },
+        )
         if (intent === 'none') return { status: 'declined' }
         if (intent === 'generate' || intent === 'extract' || intent === 'confirm') {
           return { status: 'requested', action: intent, focus }
@@ -814,7 +855,8 @@ export class SchemaAssistant {
         throw Error('connection_changed')
       }
       const editSource = await loadSource()
-      const { config: schemaConfig } = await this.loadVerifiedConfig('schema', expectedSchemaTargetId ?? preEditSchemaTarget.id, signal)
+      const verifiedSchemaId = expectedSchemaTargetId ?? preEditSchemaTarget.id
+      const { config: schemaConfig } = await this.loadVerifiedConfig('schema', verifiedSchemaId, signal)
       await checkNoKeyLeak(instruction, schemaConfig.apiKey)
       await checkHistoryNoKeyLeak(history, schemaConfig.apiKey)
       if (offer) await checkNoKeyLeak(offer, schemaConfig.apiKey)
@@ -832,6 +874,7 @@ export class SchemaAssistant {
           `${guidance}\n\nSource document:\n${sourceText}`,
           4096,
           signal,
+          async () => { await this.loadVerifiedConfig('schema', verifiedSchemaId, signal) },
         )
       } catch (error) {
         if (!signal?.aborted && error instanceof Error && error.message === 'incompatible_schema') {
@@ -893,6 +936,7 @@ export class SchemaAssistant {
         `${guidance}\n\nSource document:\n${sourceText}`,
         4096,
         signal,
+        async () => { await this.loadVerifiedConfig('chat', target.id, signal) },
       )
       return await correctionProposalOf(raw, loaded, table, instruction)
     } catch (error) {

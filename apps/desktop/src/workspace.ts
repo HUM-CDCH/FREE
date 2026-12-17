@@ -18,7 +18,7 @@ import type { Job, Queue } from './queue.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
 import { SchemaAssistant, type CorrectableValue } from './schema-assistant.ts'
 import { SchemaImportError, previewWorkbookBase64 } from './schema-import.ts'
-import { listHttpModels, type CodexAuthController, type CodexCatalogResult, type complete } from './transport.ts'
+import { listHttpModels, type BeforeRetry, type CodexAuthController, type CodexCatalogResult, type complete } from './transport.ts'
 
 const uuid = z.uuid(), version = z.int().positive(), revision = z.int().nonnegative()
 const empty = z.strictObject({}), byId = z.strictObject({ id: uuid })
@@ -130,7 +130,7 @@ const listModelsParams = z.strictObject({
   apiKey: z.string().max(4096).optional(),
 })
 const OPERATION_TIMEOUT_MS = 600_000
-type Probe = (config: ModelConfig) => Promise<void>
+type Probe = (config: ModelConfig, beforeRetry?: BeforeRetry) => Promise<void>
 type Render = (job: Job, page: Page, format: 'csv' | 'xlsx' | 'json') => Promise<Uint8Array>
 
 function asSavedCorrection(value: unknown): CorrectableValue['correction'] {
@@ -212,7 +212,7 @@ export class Workspace {
       resolveTarget: (role) => this.connections.effective(role),
       loadConnection: (target) => this.connections.load(target),
       containsActiveSecret: (text) => this.containsSensitiveAsync(text),
-      complete: send,
+      complete: send ? (cfg, req, sig, beforeRetry) => send(cfg, req, sig, undefined, beforeRetry) : undefined,
     })
     this.shutdown?.addEventListener('abort', () => this.abortActiveOps(), { once: true })
     q.write(() => q.db.exec(preferencesDdl))
@@ -356,7 +356,7 @@ export class Workspace {
     const { library, connections, q } = this
     const hasReviews = !!q.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='finalization'").get()
     const reviewedExpr = hasReviews
-      ? `CASE WHEN j.state='complete' AND j.version>0 THEN coalesce(
+      ? `CASE WHEN j.state IN ('complete','stopped') AND j.version>0 THEN coalesce(
           (SELECT max(revision) FROM finalization WHERE job=j.id AND version=j.version)
           >= coalesce((SELECT max(revision) FROM correction WHERE job=j.id AND version<=j.version), 0),
           0) ELSE 0 END AS reviewed`
@@ -703,7 +703,10 @@ export class Workspace {
         const { id } = byId.parse(params)
         const target = connections.list().find(t => t.id === id)
         if (!target) throw Error('connection_missing')
-        return connections.load(target).then(this.probe).then(() => null)
+        return connections
+          .load(target)
+          .then(cfg => this.probe(cfg, async () => { await connections.load(target) }))
+          .then(() => null)
       }
       case 'createProject': return library.create(z.strictObject({ name }).parse(params).name)
       case 'renameProject': {

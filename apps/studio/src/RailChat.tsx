@@ -35,7 +35,7 @@ export type RailChatProps = {
   onRegenerate?: () => void
   recordScope?: { value: RecordScope | null; onChange: (scope: RecordScope) => void; disabled?: boolean }
   /** Run extraction, where the workspace offers it. */
-  run?: { start: () => void; available: boolean; unavailableReason: string | null } | null
+  run?: { start: () => void; available: boolean; unavailableReason: string | null; restartUnavailableReason?: string | null } | null
   /** The project's workflow, where the workspace knows its project: the guide's view of it, and what its steps do. */
   project?: {
     guide: ProjectGuideInput
@@ -161,7 +161,11 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       number: snap.currentRevisionNumber ?? null,
       fieldCount: ready ? countTemplateFields(nodesToTemplate(snap.draft!.schemaNodes)) : 0,
     },
-    run: run && { unavailableReason: run.unavailableReason, available: run.available },
+    run: run && {
+      unavailableReason: run.unavailableReason,
+      available: run.available,
+      restartUnavailableReason: run.restartUnavailableReason,
+    },
     control: control && { busy: control.busy, continueBlocked: control.continueBlocked,
       continueDescription: control.continueDescription, pauseDescription: control.pauseDescription },
     latest: latest && { ...latest, sameTemplate },
@@ -207,9 +211,21 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
 
   // Run again with the current template: the halted Extraction is stopped first, and once it has stopped (and a run may
   // start) the current template runs. Anything else becoming of it drops the request.
+  const restartBlockedReason = run?.restartUnavailableReason !== undefined
+    ? run.restartUnavailableReason
+    : (!run?.available && run?.unavailableReason ? run.unavailableReason : null)
+  const restartBlocked = Boolean(restartBlockedReason || blocker !== null)
   const [restartFor, setRestartFor] = useState<string | null>(null)
-  if (restartFor !== null && (latest?.extractionId !== restartFor || !['PAUSED', 'FAILED', 'STOPPING', 'STOPPED'].includes(latest.status)))
+  if (
+    restartFor !== null
+    && (
+      latest?.extractionId !== restartFor
+      || !['PAUSED', 'FAILED', 'STOPPING', 'STOPPED'].includes(latest.status)
+      || restartBlocked
+    )
+  ) {
     setRestartFor(null)
+  }
   const restarted = useRef<string | null>(null)
   const restartReady = restartFor !== null && latest?.extractionId === restartFor && latest.status === 'STOPPED' && !!run?.available
   useEffect(() => {
@@ -231,7 +247,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     if (said) {
       if (!canSay) return
       sentHere()
-      void (preSchema ? chat.ask(said, offer(card)) : chat.send(said, offer(card), where))
+      void (preSchema ? chat.ask(said, offer(card)) : chat.send(said, offer(card), where, corrections?.target))
     } else {
       // Only a choice that does something is noted in the conversation.
       if (!UNNOTED.has(option.action)) chat.appendStep(card.title, option.picks ? pickedLabel(option, ids.length) : option.label)
@@ -260,6 +276,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       'review-schema': () => onShowView('schema'),
       continue: () => {},
       restart: () => {
+        if (!run || restartBlocked) return
         const targetId = latest?.extractionId ?? null
         setRestartFor(targetId)
         const outcome = control?.command('stop')
@@ -369,7 +386,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   }
   // The step goes with the message, as it was before sending set it aside.
   const ask = () => { if (!instructions.draft.trim()) return; const offered = offer(step); sentHere(); setAside(); void chat.ask(undefined, offered) }
-  const send = () => { if (!chat.input.trim()) return; const offered = offer(step); sentHere(); setAside(); void chat.send(chat.input, offered, where) }
+  const send = () => { if (!chat.input.trim()) return; const offered = offer(step); sentHere(); setAside(); void chat.send(chat.input, offered, where, corrections?.target) }
 
   const blocked = !!pending || chat.loading || !!corrections?.busy
   // What is typed in place of a step goes where the composer's message would.
@@ -390,11 +407,25 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       else appendMessage(NO_REGENERATE_REPLY)
       return
     }
-    // A change to particular results is proposed for the result Results shows, where there is one (ADR 0035); the
-    // proposal itself says when there is none.
+    // A change to particular results is proposed for the result Results shows, where there is one (ADR 0035);
+    // verify the displayed snapshot did not advance while classification ran (ADRs 0035, 0040).
     if (request.action === 'correct') {
-      if (corrections && request.said) void corrections.propose(request.said.message, request.said.history, where.view)
-      else appendMessage(NO_RESULTS_REPLY)
+      if (corrections && request.said) {
+        const captured = request.said.target
+        const live = corrections.target
+        const snapshotChanged = captured !== undefined && (
+          (captured === null) !== (live === null || live === undefined)
+          || (captured !== null && live != null && (
+            captured.extractionId !== live.extractionId
+            || captured.snapshotVersion !== live.snapshotVersion
+          ))
+        )
+        if (snapshotChanged) {
+          appendMessage('The results changed while the request was running. Send the correction again against the updated results.')
+        } else {
+          void corrections.propose(request.said.message, request.said.history, request.said.view ?? where.view)
+        }
+      } else appendMessage(NO_RESULTS_REPLY)
       return
     }
     // A "yes" beside proposed changes saves them, while they are still the ones it was said beside; beside the offered

@@ -4,9 +4,14 @@ import { isDeepStrictEqual } from 'node:util'
 import { durableValueSchema } from 'extraction/durable-contract'
 import type { ModelConfig } from './connections.ts'
 import { fingerprint, Queue } from './queue.ts'
-import { complete } from './transport.ts'
+import { complete, type BeforeRetry } from './transport.ts'
 
-export async function probe(config: ModelConfig, signal?: AbortSignal, send: typeof complete = complete): Promise<void> {
+export async function probe(
+  config: ModelConfig,
+  signal?: AbortSignal,
+  send: typeof complete = complete,
+  beforeRetry?: BeforeRetry,
+): Promise<void> {
   const model = config.id
   const check = randomBytes(16).toString('hex')
   const { text } = await send(config, {
@@ -19,7 +24,7 @@ export async function probe(config: ModelConfig, signal?: AbortSignal, send: typ
       'x-free-hidden': true, type: 'object', additionalProperties: false, required: ['title', 'check'],
       properties: { title: { type: 'string' }, check: { type: 'string', enum: [check] } },
     },
-  }, signal)
+  }, signal, undefined, beforeRetry)
 
   // complete already rejects invalid JSON. Neither key nor expected string contains a colon,
   // so a third colon also rules out duplicate properties silently discarded by JSON.parse.

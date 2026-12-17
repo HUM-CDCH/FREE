@@ -14,7 +14,7 @@ import type { OcrModel } from './models.ts'
 import { Preparation } from './preparation.ts'
 import { Queue } from './queue.ts'
 import { Reviews } from './reviews.ts'
-import { complete, createCodexAuthController, listCodexModels, resolveCodexExecutable } from './transport.ts'
+import { complete, createCodexAuthController, listCodexModels, resolveCodexExecutable, type BeforeRetry } from './transport.ts'
 import { probe } from './probe.ts'
 import { start } from './worker.ts'
 import { access } from './vault.ts'
@@ -182,18 +182,18 @@ function open(db: DatabaseSync, profile: string) {
     return { ok: true as const, lease: { executable: legacy, release: () => {} } }
   }
 
-  const boundComplete: typeof complete = (config, request, signal) =>
-    complete(config, request, signal ? AbortSignal.any([signal, shutdown.signal]) : shutdown.signal, resolveCodexLease)
+  const boundComplete: typeof complete = (config, request, signal, _executable, beforeRetry) =>
+    complete(config, request, signal ? AbortSignal.any([signal, shutdown.signal]) : shutdown.signal, resolveCodexLease, beforeRetry)
 
-  const check = (config: ModelConfig, signal = shutdown.signal) =>
-    probe(config, AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(120_000)]), boundComplete)
+  const check = (config: ModelConfig, signal = shutdown.signal, beforeRetry?: BeforeRetry) =>
+    probe(config, AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(120_000)]), boundComplete, beforeRetry)
 
   const engine = new Engine(q, library, async (job, document, signal) => {
     const target = pinnedTarget.parse(job.inputs.target)
     if (target.model !== job.inputs.model) throw Error('connection_changed')
     const config = await connections.load(target)
     signal.throwIfAborted()
-    await check(config, signal)
+    await check(config, signal, async () => { await connections.load(target) })
     signal.throwIfAborted()
     const child = spawn(python, ['-u', resolve(scripts, 'reader.py')], isolated)
     return start(q, job, document, async () => {
@@ -202,7 +202,12 @@ function open(db: DatabaseSync, profile: string) {
       if (current.providerId === 'codex-cli' && runtimeRoot) {
         await codexRuntime.ensureReady(signal)
       }
-      return (request, abort) => boundComplete(current, request, abort)
+      return (request, abort) => boundComplete(current, request, abort, undefined, async () => {
+        const fresh = await connections.load(target)
+        if (fresh.providerId !== current.providerId || fresh.baseUrl !== current.baseUrl || fresh.id !== current.id || fresh.apiKey !== current.apiKey) {
+          throw Error('connection_changed')
+        }
+      })
     }, child, validator(document))
   })
   const codexAuth = createCodexAuthController(() => resolveCodexLease(shutdown.signal), shutdown.signal)
@@ -213,7 +218,7 @@ function open(db: DatabaseSync, profile: string) {
     connections,
     engine,
     new Reviews(q),
-    check,
+    (config, beforeRetry) => check(config, shutdown.signal, beforeRetry),
     render,
     (ocr, ocrModel) => pdf({ ocr, ocrModel }, ready),
     shutdown.signal,

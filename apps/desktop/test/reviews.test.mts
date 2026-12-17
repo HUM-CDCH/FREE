@@ -221,3 +221,82 @@ test('decisionRevisions tracks max revision per valueId including PENDING Undo r
   assert.deepEqual(cellUndone.values[0].editedCells, [])
   assert.deepEqual(cellUndone.decisionRevisions, { v: 2 })
 })
+
+test('Reviews.read returns historical selection provenance for earlier snapshot versions after model switch', () => {
+  const db = new DatabaseSync(':memory:')
+  const q = new Queue(db)
+  const r = new Reviews(q)
+  const targetA = {
+    id: '11111111-1111-4111-8111-111111111111',
+    provider: 'openai',
+    model: 'model-a',
+    baseUrl: 'https://api.openai.com/v1',
+    contextTokens: 128_000,
+    maxTokens: 8_192,
+    credential: 'session',
+  }
+  const targetB = {
+    id: '22222222-2222-4222-8222-222222222222',
+    provider: 'openai-compatible',
+    model: 'model-b',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    contextTokens: 32_768,
+    maxTokens: 8_192,
+    credential: 'none',
+  }
+  const selA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  const selB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+  const { id } = q.admit('req-prov', { ...inputs, selectionId: selA, model: targetA.model, target: targetA })
+  const job1 = q.claim()!
+  q.publish(
+    job1,
+    1,
+    {
+      snapshot: {
+        values: [{ ...val, selectionId: selA }],
+        records: [{ id: 'r' }],
+        coverage: { processingComplete: false },
+      },
+      answers: {},
+    },
+    false,
+  )
+  q.finish(job1, 'provider_unavailable')
+
+  // Resume on model B with a new selection row and publish version 2.
+  q.resume(id, { ...inputs, selectionId: selB, model: targetB.model, target: targetB })
+  const job2 = q.claim()!
+  q.publish(
+    job2,
+    1,
+    {
+      snapshot: {
+        values: [{ ...val, selectionId: selB, modelValue: 1899 }],
+        records: [{ id: 'r' }],
+        coverage: { processingComplete: true },
+      },
+      answers: {},
+    },
+    true,
+  )
+
+  const pageV1 = r.read(id, 1)
+  assert.equal(pageV1.version, 1)
+  assert.deepEqual(pageV1.provenance, {
+    model: 'model-a',
+    provider: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    strategy: 'CATALOG',
+    schemaRevisionId: inputs.schemaRevisionId,
+  })
+
+  const pageV2 = r.read(id, 2)
+  assert.equal(pageV2.version, 2)
+  assert.deepEqual(pageV2.provenance, {
+    model: 'model-b',
+    provider: 'openai-compatible',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    strategy: 'CATALOG',
+    schemaRevisionId: inputs.schemaRevisionId,
+  })
+})

@@ -16,7 +16,7 @@ import type {
   CodexLoginStartResult,
 } from '../src/transport.ts'
 import { call } from './native.ts'
-import { effectiveRoleSource, explain, formatBytes, isCodexRuntimeUsable, providers, useSession } from './session.ts'
+import { effectiveRoleSource, explain, formatBytes, isCodexRuntimeUsable, providers, roleFallbackSource, useSession } from './session.ts'
 
 const roles = { chat: 'Chat', schema: 'Template suggestions', extract: 'Extraction' }
 const credentials = { none: 'No API key', session: 'Session only', remembered: 'System keychain', forgotten: 'Removal pending' }
@@ -1579,6 +1579,8 @@ export function NewConnection({
           <ConnectionField label={provider === 'openai' ? 'API key' : 'API key (optional)'}>
             <input {...keyProps} ref={password} name="key" required={provider === 'openai'} data-1p-ignore onChange={() => {
               keyTargetUrlRef.current = baseUrlInput.current?.value.trim() ?? ''
+              httpModelsGenRef.current += 1
+              setHttpModels(current => (current.phase === 'idle' ? current : { phase: 'idle' }))
             }} />
           </ConnectionField>
           <label className="flex items-center gap-2 font-semibold text-ink">
@@ -1639,9 +1641,10 @@ export function RoleAssignmentsSection() {
       <div className="grid gap-2.5 sm:grid-cols-3">
         {(Object.keys(roles) as Role[]).map(role => {
           const source = effectiveRoleSource(data, role)
-          const emptyLabel = source.kind === 'chat'
+          const fallback = roleFallbackSource(data, role)
+          const emptyLabel = fallback.kind === 'chat'
             ? 'Follows Chat'
-            : source.kind === 'extract'
+            : fallback.kind === 'extract'
               ? 'Follows Extraction'
               : 'None'
           return (

@@ -214,3 +214,36 @@ it('aborts and discards an in-flight proposal when switching to another document
   expect(hook.result.current.pending).toBeNull()
   expect(say).not.toHaveBeenCalled()
 })
+
+it('attributes correction save() completion message to the origin document when switching documents mid-save (MEDIUM #9)', async () => {
+  const saveDeferred = Promise.withResolvers<void>()
+  const say = vi.fn()
+  const onSaved = vi.fn()
+  const docA = { sourceDocumentId: 'doc-A', name: 'a.pdf' }
+  const docB = { sourceDocumentId: 'doc-B', name: 'b.pdf' }
+  const transport: import('./useResultCorrections').ResultCorrectionsTransport = {
+    propose: vi.fn(async () => ({ ...PROPOSAL, extractionId: 'ext-A', snapshotVersion: 1 })),
+    saveValue: vi.fn(() => saveDeferred.promise),
+    cancel: vi.fn(async () => {}),
+  }
+
+  const hook = renderHook(
+    (props: { target: CorrectionTarget | null; document: { sourceDocumentId: string; name: string } }) =>
+      useResultCorrections({ target: props.target, document: props.document, say, onSaved, transport }),
+    { initialProps: { target: { extractionId: 'ext-A', snapshotVersion: 1 } as CorrectionTarget | null, document: docA } },
+  )
+
+  await act(() => hook.result.current.propose('Fix record 1 on A', []))
+  expect(hook.result.current.pending).not.toBeNull()
+
+  // Start saving on doc A, then switch active document to doc B while saveValue is still in-flight.
+  let saving!: Promise<void>
+  act(() => { saving = hook.result.current.save() })
+  hook.rerender({ target: { extractionId: 'ext-B', snapshotVersion: 1 }, document: docB })
+  await act(async () => {
+    saveDeferred.resolve()
+    await saving
+  })
+
+  expect(say).toHaveBeenCalledWith('Saved 2 changes to the results.', docA)
+})

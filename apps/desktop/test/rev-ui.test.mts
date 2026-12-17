@@ -21,7 +21,16 @@ registerHooks({
 const { hasOpenJob, Session } = await import('../ui/session.ts')
 const { workflowActionsState } = await import('../ui/App.tsx')
 const { pendingExtractSource } = await import('../ui/Project.tsx')
-const { default: Review, activeEdit, isHistoricalCut, keepLoadedPage, reduceEditor, revealProposalDisplayState, visibleProposedChange } = await import('../ui/Review.tsx')
+const {
+  default: Review,
+  activeEdit,
+  isHistoricalCut,
+  keepLoadedPage,
+  reduceEditor,
+  resolveDisplayProvenance,
+  revealProposalDisplayState,
+  visibleProposedChange,
+} = await import('../ui/Review.tsx')
 
 const makeJob = (overrides: Partial<JobSummary> = {}): JobSummary => ({
   id: 'job-1',
@@ -480,4 +489,42 @@ test('Round 3 HIGH #4 + MEDIUM #16 + LOW #19: Review enforces bounded flex scrol
       Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
     }
   }
+})
+
+test('Round 4 MEDIUM #16: resolveDisplayProvenance uses historical page.provenance and page.version instead of live job head', () => {
+  const resumedJob = makeJob({
+    version: 2,
+    inputs: {
+      ...makeJob().inputs,
+      strategy: 'ARTICLE',
+      target: {
+        ...makeJob().inputs.target,
+        model: 'model-B',
+        baseUrl: 'https://provider-b.example/v1',
+      },
+    },
+  })
+  const historicalPageV1 = {
+    version: 1,
+    provenance: {
+      model: 'model-A',
+      provider: 'openai',
+      baseUrl: 'https://provider-a.example/v1',
+      strategy: 'CATALOG' as const,
+      schemaRevisionId: 'schema-1',
+    },
+  }
+  assert.deepEqual(resolveDisplayProvenance(resumedJob, historicalPageV1), {
+    model: 'model-A',
+    baseUrl: 'https://provider-a.example/v1',
+    strategy: 'CATALOG',
+    version: 1,
+  })
+  // Falls back cleanly to job inputs when provenance is absent, still using page.version.
+  assert.deepEqual(resolveDisplayProvenance(resumedJob, { version: 1 }), {
+    model: 'model-B',
+    baseUrl: 'https://provider-b.example/v1',
+    strategy: 'ARTICLE',
+    version: 1,
+  })
 })

@@ -267,6 +267,11 @@ export class ProjectChatStore {
     const eid = parseUuid(entryId)
     return this.q.write(() => {
       this.assertProject(pid)
+      const row = this.q.db.prepare(
+        "SELECT json_extract(entry, '$.kind') AS kind FROM project_chat WHERE projectId=? AND id=?"
+      ).get(pid, eid)
+      if (!row) return false
+      if (row.kind !== 'instruction') throw Error('invalid_request')
       return this.q.db.prepare('DELETE FROM project_chat WHERE projectId=? AND id=?').run(pid, eid).changes > 0
     })
   }

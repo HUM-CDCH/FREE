@@ -130,7 +130,7 @@ export type GuideInput = {
   recordScope: RecordScope | null | undefined
   revision: { id: string | null; number: number | null; fieldCount: number }
   /** Run extraction, where the host offers it: why it cannot start now, and whether it can. */
-  run: { unavailableReason: string | null; available: boolean } | null
+  run: { unavailableReason: string | null; available: boolean; restartUnavailableReason?: string | null } | null
   /** Pause, Resume, Retry and Stop for the latest Extraction, where the host offers them: whether a command is under
    *  way, and why continuing waits (pending inputs) with what it continues with. */
   control: { busy: boolean; continueBlocked: string | null; continueDescription: string; pauseDescription: string } | null
@@ -220,8 +220,19 @@ function controlStep(input: GuideInput): StepCard | null {
   const halted = latest.status === 'PAUSED' || latest.status === 'FAILED'
   const earlierTemplate = halted && !!input.run && input.revision.id !== null
     && latest.schemaRevisionId !== input.revision.id && latest.sameTemplate !== true
-  const restart: StepOption = { action: 'restart', label: 'Run again with the current template', tone: 'positive', disabled: control.busy,
-    description: `Stops this extraction (its saved values and decisions stay), then runs ${input.revision.number !== null ? `template revision ${input.revision.number}` : 'the current template'}` }
+  const restartBlockedReason = (
+    input.run?.restartUnavailableReason !== undefined
+      ? input.run.restartUnavailableReason
+      : (!input.run?.available && input.run?.unavailableReason ? input.run.unavailableReason : null)
+  ) ?? (input.blocker?.message ?? null)
+  const restart: StepOption = {
+    action: 'restart',
+    label: 'Run again with the current template',
+    tone: 'positive',
+    disabled: control.busy || restartBlockedReason !== null,
+    description: restartBlockedReason
+      ?? `Stops this extraction (its saved values and decisions stay), then runs ${input.revision.number !== null ? `template revision ${input.revision.number}` : 'the current template'}`,
+  }
   const lead = (option: StepOption): StepOption[] => earlierTemplate ? [restart, { ...option, tone: 'secondary' }] : [option]
   const options: StepOption[] = latest.status === 'PAUSED' ? [...lead(continuing('resume', 'Resume extraction')), stop]
     : latest.status === 'FAILED' ? [...lead(continuing('retry', 'Retry extraction')), stop]
@@ -327,10 +338,18 @@ export function extractStep(input: GuideInput, request: number): StepCard {
   let picker: StepCard['picker']
   if (project && schemaReady) {
     const { summary, documents, currentDocumentId } = project
+    const projectWideExport = input.capabilities?.projectWideExport ?? true
     // Approved, the project's documents are extracted on the project page (ADR 0041); before, a pilot from this
     // document on.
     if (summary.schemaStabilised)
-      options.push({ action: 'open-project', label: 'Documents in this project', hint: 'Extracted and reviewed on the project page', tone: 'positive' })
+      options.push({
+        action: 'open-project',
+        label: 'Documents in this project',
+        hint: projectWideExport
+          ? 'Extracted and reviewed on the project page'
+          : 'Run on the project page; review each document in Results',
+        tone: 'positive',
+      })
     else {
       picker = { documents, initial: [currentDocumentId, ...documents.map(({ id }) => id).filter((id) => id !== currentDocumentId)].slice(0, 3),
         limit: PILOT_BATCH_SELECTION_LIMIT }
