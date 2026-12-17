@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type { SchemaRevision } from '../shared/schemaRevision.contract'
 import type { SchemaEditResponse } from '../shared/schemaEdit.contract'
 import { createSchemaEditorController, durableSchemaPersistence, type SchemaEditorController } from './currentSchemaRevision'
-import { NO_ACTION_REPLY, NO_TEMPLATE_REPLY, NO_TEMPLATE_RESULTS_REPLY, useSchemaChat } from './useSchemaChat'
+import { NO_ACTION_REPLY, NO_TEMPLATE_REPLY, NO_TEMPLATE_RESULTS_REPLY, useSchemaChat, type SchemaChatTransport } from './useSchemaChat'
 import type { ChatOffer } from './chatGuide'
 
 const { requestSchemaEdit, requestSchemaChat, deleteModelOperation, listModelOperations } = vi.hoisted(() => ({
@@ -188,4 +188,70 @@ it('before the first schema, a message that only declines is answered and never 
   expect(requestSchemaChat).toHaveBeenCalledOnce()
   expect(hook.result.current.instructions.items).toEqual([])
   expect(hook.result.current.messages.slice(-2)).toEqual([{ role: 'user', text: 'not now' }, { role: 'assistant', text: NO_ACTION_REPLY }])
+})
+
+it('never persists rejected API keys into projectChat or transcript history when send or ask fails', async () => {
+  const secretKey = 'sk-live-super-secret-key-987654'
+  const appended: Array<{ id: string; entry: unknown }> = []
+  const editMock = vi.fn<SchemaChatTransport['edit']>()
+    .mockRejectedValueOnce(Object.assign(new Error('Remove the API key from your message before sending.'), { code: 'secret_in_message' }))
+    .mockResolvedValueOnce({ status: 'answered', answer: 'It has two pages.' })
+  const chatMock = vi.fn<SchemaChatTransport['chat']>()
+    .mockRejectedValueOnce(Object.assign(new Error('Remove the API key from your message before sending.'), { code: 'secret_in_message' }))
+
+  const transport: SchemaChatTransport = {
+    chat: chatMock,
+    edit: editMock,
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: {
+      list: vi.fn(async () => []),
+      append: vi.fn(async (_projectId, entries) => { appended.push(...entries) }),
+      clear: vi.fn(async () => {}),
+    },
+  }
+
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1', initial, debounceMs: 60_000,
+    append: async (_schema, expected, definition) => ({ ...initial, ...definition, schemaRevisionId: `revision-${expected + 1}`, revisionNumber: expected + 1 }),
+    initialize: async definition => ({ ...initial, ...definition }),
+    listRevisions: async () => [], getRevision: async () => initial,
+  }), { initialDraft: initial, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+
+  const hook = renderHook(() => useSchemaChat({
+    schema,
+    sourceRepresentationId: 'representation-1',
+    scope: { projectContextId: 'project-1', sourceDocumentId: 'doc-1', name: 'a.pdf' },
+    transport,
+  }))
+  await waitFor(() => expect(transport.projectChat!.list).toHaveBeenCalledOnce())
+
+  // 1. Post-schema send() containing an API key is rejected: MUST NOT enter projectChat or messages.
+  await act(() => hook.result.current.send(`My key is ${secretKey}`))
+  expect(appended).toEqual([])
+  expect(JSON.stringify(hook.result.current.messages)).not.toContain(secretKey)
+  expect(hook.result.current.input).toBe('')
+  expect(hook.result.current.messages.at(-1)).toEqual({
+    role: 'assistant',
+    text: 'Error: Remove the API key from your message before sending.',
+  })
+
+  // 2. Subsequent valid send() MUST NOT include the rejected secret in history and MUST still persist its document turn.
+  await act(() => hook.result.current.send('How many pages?'))
+  expect(JSON.stringify(editMock.mock.calls[1]![4])).not.toContain(secretKey)
+  await waitFor(() => expect(appended.length).toBeGreaterThanOrEqual(3))
+  expect(JSON.stringify(appended)).not.toContain(secretKey)
+  expect(appended.map(item => item.entry)).toEqual([
+    { kind: 'document', sourceDocumentId: 'doc-1', name: 'a.pdf' },
+    { kind: 'message', role: 'user', text: 'How many pages?' },
+    { kind: 'message', role: 'assistant', text: 'It has two pages.' },
+  ])
+
+  // 3. Pre-schema ask() rejected for secret_in_message MUST NOT persist or retain the key in draft/instructions.
+  await act(() => hook.result.current.ask(`Use ${secretKey} please`))
+  expect(hook.result.current.instructions.items).toEqual([])
+  expect(hook.result.current.instructions.draft).toBe('')
+  expect(hook.result.current.askError).toContain('Remove the API key from your message before sending.')
+  expect(JSON.stringify(appended)).not.toContain(secretKey)
 })

@@ -97,8 +97,10 @@ provider, model, and endpoint, and is disabled when persistent storage is
 unavailable. Re-enter a session key for the same saved destination after
 restart. **Forget** revokes the connection and deletes any remembered key.
 The connection test sends “Title: Atlante” and a random challenge in the output
-schema. It verifies a real save and readback using an isolated in-memory SQLite
-database. This test precedes every extraction, including a resumed one.
+schema (falling back to prompt-only JSON with the challenge schema only after an
+explicit unsupported-format refusal). It verifies a real save and readback using
+an isolated in-memory SQLite database. This test precedes every extraction,
+including a resumed one.
 Once a connection is configured and assigned, explicit researcher-triggered chat,
 template generation/edit, result-correction, and extraction actions send directly
 to the assigned provider (matching the web UX). A remote model receives extracted

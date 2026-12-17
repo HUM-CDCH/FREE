@@ -6,6 +6,7 @@ import {
 import { basename, dirname, isAbsolute, join, parse, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { ddl as connections } from './connections.ts'
+import { parseDraft } from './definition.ts'
 import {
   extractionSchemaDdl, flush, isDocumentName, schemaRevisionDdl, tables as library, verify,
 } from './library.ts'
@@ -258,9 +259,15 @@ export function migrate(db: DatabaseSync) {
         if (version === 2 || version === 3) {
           const legacyAdvice = db.prepare('SELECT ordinal,id,projectId,body FROM advice ORDER BY ordinal ASC').all()
           const insertChat = db.prepare('INSERT INTO project_chat(id,projectId,entry,createdAt) VALUES(?,?,?,?)')
+          const insertSuggestedRevision = db.prepare(`
+            INSERT INTO schema_revision(
+              id,projectId,extractionSchemaId,revisionNumber,origin,summary,createdAt,sourceCoverage,definition,approved,stabilisedAt
+            ) VALUES(?,?,?,?,?,?,?,?,?,0,NULL)
+          `)
+          const suggestionCountByProject = new Map<string, number>()
           for (const row of legacyAdvice) {
             const projectId = String(row.projectId)
-            const body = JSON.parse(String(row.body)) as { question?: unknown; answer?: unknown }
+            const body = JSON.parse(String(row.body)) as { question?: unknown; answer?: unknown; definition?: unknown }
             const question = typeof body?.question === 'string' ? body.question.trim().slice(0, PROJECT_CHAT_TEXT_LIMIT) : ''
             const answer = typeof body?.answer === 'string' ? body.answer.trim().slice(0, PROJECT_CHAT_TEXT_LIMIT) : ''
             if (question) {
@@ -270,6 +277,31 @@ export function migrate(db: DatabaseSync) {
             if (answer) {
               const entry = JSON.stringify({ kind: 'message', role: 'assistant', text: answer })
               if (insertChat.run(randomUUID(), projectId, entry, now).changes !== 1) invalid()
+            }
+            if (body?.definition !== undefined) {
+              let parsedDefinition: ReturnType<typeof parseDraft> | null = null
+              try { parsedDefinition = parseDraft(body.definition) } catch { parsedDefinition = null }
+              if (parsedDefinition) {
+                const count = (suggestionCountByProject.get(projectId) ?? 0) + 1
+                suggestionCountByProject.set(projectId, count)
+                const schemaId = randomUUID()
+                const schemaName = count === 1
+                  ? 'Migrated Template Suggestion'
+                  : `Migrated Template Suggestion ${count}`
+                if (insertTemplate.run(schemaId, projectId, schemaName, now).changes !== 1) invalid()
+                const revRes = insertSuggestedRevision.run(
+                  randomUUID(),
+                  projectId,
+                  schemaId,
+                  1,
+                  'suggestion',
+                  'Migrated legacy template suggestion',
+                  now,
+                  null,
+                  JSON.stringify(parsedDefinition),
+                )
+                if (revRes.changes !== 1) invalid()
+              }
             }
           }
           db.exec('DROP TABLE advice')

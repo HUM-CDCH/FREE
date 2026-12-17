@@ -367,12 +367,17 @@ function readSharedStrings(files: Map<string, Uint8Array>): string[] {
 const BUILTIN_DATE_NUM_FMTS = new Set([14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47])
 
 function isDateFormatCode(formatCode: string): boolean {
-  // Strip quoted literal runs and bracketed locale/color tokens before checking date tokens.
+  // Strip quoted literal runs, escaped chars, spacing/fill markers, unwrap elapsed time tokens,
+  // drop remaining locale/color brackets, inspect the positive section, and allow fractional seconds (.0+).
   const cleaned = formatCode
     .replace(/"[^"]*"/g, '')
-    .replace(/\[[^\]]*\]/g, '')
     .replace(/\\./g, '')
-  return /[ymdhs]/i.test(cleaned) && !/[#0?]/.test(cleaned.replace(/[ymdhs:./\-\s]/gi, ''))
+    .replace(/[_*]./g, '')
+    .replace(/\[(h+|m+|s+)\]/gi, '$1')
+    .replace(/\[[^\]]*\]/g, '')
+    .split(';')[0]!
+    .replace(/(s+)\.0+/gi, '$1')
+  return /[ymdhs]/i.test(cleaned) && !/[#0?]/.test(cleaned)
 }
 
 type CellStyleInfo = {

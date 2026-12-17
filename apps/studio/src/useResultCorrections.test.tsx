@@ -147,3 +147,70 @@ it('stops a proposal being asked for, on the server too', async () => {
   expect(hook.result.current.busy).toBeNull()
   expect(say).not.toHaveBeenCalled()
 })
+
+it('aborts and discards an in-flight proposal when switching to another document, snapshot, or read-only target', async () => {
+  // 1. Switch PDF A -> PDF B while A's request is in flight: abort signal fires and late resolution is discarded.
+  let signalA!: AbortSignal
+  const deferredA = Promise.withResolvers<ResultCorrectionProposal>()
+  requestResultCorrections.mockImplementationOnce((_target, _message, signal: AbortSignal) => {
+    signalA = signal
+    return deferredA.promise
+  })
+  const say = vi.fn()
+  const onSaved = vi.fn()
+  const onTemplateChange = vi.fn()
+  const hook = renderHook(
+    (props: { target: CorrectionTarget | null }) =>
+      useResultCorrections({ target: props.target, say, onSaved, onTemplateChange }),
+    { initialProps: { target: { extractionId: 'extraction-A', snapshotVersion: 1 } as CorrectionTarget | null } },
+  )
+
+  let proposingA!: Promise<void>
+  act(() => { proposingA = hook.result.current.propose('Fix record 1 on A', []) })
+  expect(hook.result.current.busy).toBe('proposing')
+  expect(signalA.aborted).toBe(false)
+
+  // Switch to PDF B before A's response resolves.
+  hook.rerender({ target: { extractionId: 'extraction-B', snapshotVersion: 1 } })
+  expect(signalA.aborted).toBe(true)
+  expect(hook.result.current.busy).toBeNull()
+
+  // Even if the transport ignores abort and resolves A's response late, it MUST NOT attach to B.
+  await act(async () => {
+    deferredA.resolve({
+      ...PROPOSAL,
+      extractionId: 'extraction-A',
+      snapshotVersion: 1,
+      rerun: 'Missed record on A',
+      templateChange: 'Add field on A',
+    })
+    await proposingA
+  })
+  expect(hook.result.current.pending).toBeNull()
+  expect(hook.result.current.rerun).toBeNull()
+  expect(say).not.toHaveBeenCalled()
+  expect(onTemplateChange).not.toHaveBeenCalled()
+  await act(() => hook.result.current.save())
+  expect(durableRequest).not.toHaveBeenCalled()
+
+  // 2. Switch snapshotVersion on the same extraction (e.g. snapshot 2 -> snapshot 1) or to null (read-only): also aborts & discards.
+  let signalSnap!: AbortSignal
+  const deferredSnap = Promise.withResolvers<ResultCorrectionProposal>()
+  requestResultCorrections.mockImplementationOnce((_target, _message, signal: AbortSignal) => {
+    signalSnap = signal
+    return deferredSnap.promise
+  })
+  hook.rerender({ target: { extractionId: 'extraction-B', snapshotVersion: 2 } })
+  let proposingSnap!: Promise<void>
+  act(() => { proposingSnap = hook.result.current.propose('Fix B v2', []) })
+  expect(signalSnap.aborted).toBe(false)
+
+  hook.rerender({ target: null })
+  expect(signalSnap.aborted).toBe(true)
+  await act(async () => {
+    deferredSnap.resolve({ ...PROPOSAL, extractionId: 'extraction-B', snapshotVersion: 2 })
+    await proposingSnap
+  })
+  expect(hook.result.current.pending).toBeNull()
+  expect(say).not.toHaveBeenCalled()
+})

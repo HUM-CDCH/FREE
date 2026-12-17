@@ -125,11 +125,29 @@ function rowToStored(row: Record<string, unknown>): StoredProjectChatEntry {
   }
 }
 
+function containsSecretInValue(
+  value: unknown,
+  check: (text: string) => boolean,
+  seen = new Set<object>(),
+): boolean {
+  if (typeof value === 'string') return check(value)
+  if (!value || typeof value !== 'object') return false
+  if (seen.has(value)) return false
+  seen.add(value)
+  if (Array.isArray(value)) return value.some(item => containsSecretInValue(item, check, seen))
+  for (const [k, v] of Object.entries(value)) {
+    if (check(k) || containsSecretInValue(v, check, seen)) return true
+  }
+  return false
+}
+
 export class ProjectChatStore {
   private readonly q: Queue
+  private readonly containsSecret?: (text: string) => boolean
 
-  constructor(q: Queue) {
+  constructor(q: Queue, containsSecret?: (text: string) => boolean) {
     this.q = q
+    this.containsSecret = containsSecret
     q.write(() => q.db.exec(tables))
   }
 
@@ -168,6 +186,9 @@ export class ProjectChatStore {
     const pid = parseUuid(projectId)
     const entryId = id === undefined ? randomUUID() : parseUuid(id)
     const valid = parseEntry(entry)
+    if (this.containsSecret && containsSecretInValue(valid, this.containsSecret)) {
+      throw Error('secret_in_message')
+    }
     return this.q.write(() => {
       this.assertProject(pid)
       const existing = this.q.db.prepare(
@@ -193,9 +214,13 @@ export class ProjectChatStore {
       throw Error('invalid_request')
     const prepared = items.map(item => {
       const rawId = item.id ?? item.projectChatEntryId
+      const valid = parseEntry(item.entry)
+      if (this.containsSecret && containsSecretInValue(valid, this.containsSecret)) {
+        throw Error('secret_in_message')
+      }
       return {
         id: rawId === undefined ? randomUUID() : parseUuid(rawId),
-        entry: parseEntry(item.entry),
+        entry: valid,
       }
     })
     return this.q.write(() => {

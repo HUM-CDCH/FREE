@@ -184,7 +184,7 @@ type HttpReply = Reply & { promptOnly?: boolean }
 async function http(
   config: ModelConfig,
   request: Request & { responseFormat: ResponseFormat },
-  hiddenSchema: boolean,
+  hiddenPromptSchema?: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<HttpReply> {
   const { id, apiKey, baseUrl, providerId } = config
@@ -193,13 +193,15 @@ async function http(
   const promptKey = `${providerId}\0${baseUrl}\0${id}\0${responseFormat}`
 
   let sendExtraKwargs = providerId === 'openai-compatible' && !noExtraKwargsCache.has(extraKey)
-  let useStructuredFormat =
-    responseFormat !== 'text' && (hiddenSchema || !promptOnlyCache.has(promptKey))
+  let useStructuredFormat = responseFormat !== 'text' && !promptOnlyCache.has(promptKey)
 
   for (;;) {
     const promptOnly = responseFormat !== 'text' && !useStructuredFormat
     const effectiveSystem = promptOnly
       ? system +
+        (responseFormat === 'json_schema' && hiddenPromptSchema
+          ? '\nReply JSON schema:\n' + JSON.stringify(hiddenPromptSchema)
+          : '') +
         (responseFormat === 'json_schema'
           ? '\nReturn ONLY a single valid JSON object matching the schema above, with no Markdown fences or commentary.'
           : '\nReturn ONLY a single valid JSON object, with no Markdown fences or commentary.')
@@ -246,7 +248,7 @@ async function http(
           sendExtraKwargs = false
           retry = true
         }
-        if (useStructuredFormat && !hiddenSchema && UNSUPPORTED_STRUCTURED_OUTPUT_RE.test(errBody)) {
+        if (useStructuredFormat && UNSUPPORTED_STRUCTURED_OUTPUT_RE.test(errBody)) {
           cacheCapability(promptOnlyCache, promptKey)
           useStructuredFormat = false
           retry = true
@@ -1460,7 +1462,7 @@ export async function complete(config: ModelConfig, request: Request, signal?: A
       const cwd = await mkdtemp(join(tmpdir(), 'free-codex-'))
       try { reply = await codex(config.id, body, cwd, executable, signal) }
       finally { await rm(cwd, { force: true, recursive: true, maxRetries: 3 }) }
-    } else reply = await http(config, body, hiddenSchema, signal)
+    } else reply = await http(config, body, hiddenSchema ? schema : undefined, signal)
     signal?.throwIfAborted()
     if (!Number.isSafeInteger(reply.inputTokens) || reply.inputTokens < 1 || reply.inputTokens + max_tokens > config.contextTokens ||
         !Number.isSafeInteger(reply.outputTokens) || reply.outputTokens < 0 || reply.outputTokens > max_tokens) reject()

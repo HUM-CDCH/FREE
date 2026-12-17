@@ -291,9 +291,20 @@ test('DefinitionStore CRUD: multi-template list, revisions, idempotent init, opt
   assert.equal(firstSummary.hasStabilisedRevision, false)
   assert.equal(firstSummary.extractionCount, 0)
 
-  // Rename validation and update.
+  // Rename validation and update (512-char limit matching Studio defaultSchemaName).
   assert.throws(() => store.renameExtractionSchema(fixedSchemaId, '   '), /invalid_request/)
-  assert.throws(() => store.renameExtractionSchema(fixedSchemaId, 'a'.repeat(121)), /invalid_request/)
+  assert.throws(() => store.renameExtractionSchema(fixedSchemaId, 'a'.repeat(513)), /invalid_request/)
+  const name200 = 'n'.repeat(200)
+  assert.equal(store.renameExtractionSchema(fixedSchemaId, name200).name, name200)
+  const name512 = 'm'.repeat(512)
+  assert.equal(store.renameExtractionSchema(fixedSchemaId, name512).name, name512)
+  const longInit = store.initializeSchemaRevision({
+    projectId: p.id,
+    name: name200,
+    definition,
+  })
+  assert.equal(store.listExtractionSchemas(p.id).find((s) => s.id === longInit.extractionSchemaId)?.name, name200)
+  store.deleteExtractionSchema(longInit.extractionSchemaId)
   const renamed = store.renameExtractionSchema(fixedSchemaId, '  Primary Codebook  ')
   assert.equal(renamed.name, 'Primary Codebook')
 
@@ -459,4 +470,69 @@ test('directory returns stable documentId across reprocess and reflects finalize
   assert.equal(dir.projectSources[0].documentId, source1.documentId)
   assert.equal(dir.projectSources[0].id, source2.id)
   assert.notEqual(source2.id, source1.id)
+})
+
+test('directory does not let an unrelated unapproved draft mask an approved template and returns per-schema summaries', async (t) => {
+  const { lib, db, file, store, reviews, project, rev: revA, runExtraction } = setupTemplate(t, { mode: 'single', withValue: true })
+  const source1 = await lib.importPDF(project.id, file)
+  // Create second template B AFTER A so B has a higher revision ordinal, and leave B unapproved.
+  const revB = store.initializeSchemaRevision({
+    projectId: project.id,
+    name: 'Unapproved Draft B',
+    definition: { ...catalog, recordDescription: 'Draft B' },
+  })
+
+  // Open, pilot, finalize, and approve template A.
+  const jobA = runExtraction({ schemaRevisionId: revA.id, sourceRevisionId: source1.id })
+  reviews.decide(jobA.id, 1, 0, 'val-1', { action: 'APPROVED' })
+  reviews.finalize(jobA.id, 1, 1)
+  store.stabiliseSchemaRevision(revA.id)
+
+  // Template A's approved status MUST NOT be masked by unapproved draft B with higher ordinal.
+  let dir = directory(db)
+  assert.equal(dir.projects[0].summary.currentSchemaRevisionId, revA.id)
+  assert.equal(dir.projects[0].summary.schemaStabilised, true)
+  assert.equal(dir.projects[0].summary.phase, 'review')
+  assert.equal(dir.projects[0].schemaSummaries?.length, 2)
+  const summaryA = dir.projects[0].schemaSummaries!.find((s) => s.extractionSchemaId === revA.extractionSchemaId)!
+  const summaryB = dir.projects[0].schemaSummaries!.find((s) => s.extractionSchemaId === revB.extractionSchemaId)!
+  assert.equal(summaryA.approved, true)
+  assert.equal(summaryA.latestRevisionId, revA.id)
+  assert.equal(summaryA.pendingExtractionSourceDocumentCount, 0)
+  assert.equal(summaryA.phase, 'review')
+  assert.equal(summaryB.approved, false)
+  assert.equal(summaryB.latestRevisionId, revB.id)
+  assert.equal(summaryB.pendingExtractionSourceDocumentCount, 1)
+  assert.equal(summaryB.phase, 'pilot')
+
+  // Creating a third unapproved draft C after approving A still keeps A as the approved project status.
+  store.initializeSchemaRevision({
+    projectId: project.id,
+    name: 'Unapproved Draft C',
+    definition: { ...catalog, recordDescription: 'Draft C' },
+  })
+  dir = directory(db)
+  assert.equal(dir.projects[0].summary.currentSchemaRevisionId, revA.id)
+  assert.equal(dir.projects[0].summary.schemaStabilised, true)
+
+  // Now approve B later than A -> B becomes most recently approved.
+  const jobB = runExtraction({ schemaRevisionId: revB.id, sourceRevisionId: source1.id, schema: revB.definition })
+  reviews.decide(jobB.id, 1, 1, 'val-1', { action: 'APPROVED' })
+  reviews.finalize(jobB.id, 1, 2)
+  store.stabiliseSchemaRevision(revB.id)
+  dir = directory(db)
+  assert.equal(dir.projects[0].summary.currentSchemaRevisionId, revB.id)
+  assert.equal(dir.projects[0].summary.schemaStabilised, true)
+
+  // Re-approving a new revision of A later than B selects A's new approved revision.
+  const revA2 = store.appendSchemaRevision({
+    projectId: project.id,
+    extractionSchemaId: revA.extractionSchemaId,
+    baseRevisionId: revA.id,
+    definition: { ...catalog, recordDescription: 'Catalog A v2' },
+  })
+  store.stabiliseSchemaRevision(revA2.id)
+  dir = directory(db)
+  assert.equal(dir.projects[0].summary.currentSchemaRevisionId, revA2.id)
+  assert.equal(dir.projects[0].summary.schemaStabilised, true)
 })

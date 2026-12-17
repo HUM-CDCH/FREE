@@ -39,12 +39,22 @@ const { buildShellDirectory } = await import('../ui/Shell.tsx')
 const { default: ErrorBoundary } = await import('../ui/ErrorBoundary.tsx')
 const {
   buildDesktopProjectGuide,
+  computeResultsReadOnly,
   computeRunAvailability,
+  resolveCorrectionTarget,
   resolveOpenRevision,
+  runDesktopSchemaGeneration,
+  stoppableActiveBatchJobs,
 } = await import('../ui/Inspector.tsx')
-const { default: Project, pendingBatchSources } = await import('../ui/Project.tsx')
+const {
+  default: Project,
+  desktopImportedSchemaName,
+  pendingBatchSources,
+  projectSummaryForTemplate,
+  resolveSelectedProjectTemplate,
+} = await import('../ui/Project.tsx')
 const { default: ApproveSchemaDialog } = await import('../../studio/src/projectContexts/ApproveSchemaDialog')
-const { explain, Session } = await import('../ui/session.ts')
+const { explain, explainDesktopError, Session } = await import('../ui/session.ts')
 
 const PROJECT_ID = '11111111-1111-4111-8111-111111111111'
 const DOC_ID = '22222222-2222-4222-8222-222222222222'
@@ -84,7 +94,7 @@ test('desktopSchema persistence wires initialize, append with baseRevisionId, co
     calls.push({ method, params })
     if (method === 'initializeSchemaRevision') return rev1 as T
     if (method === 'appendSchemaRevision') {
-      if (failConflict) throw Error('revision_conflict')
+      if (failConflict) throw 'revision_conflict'
       return rev2 as T
     }
     if (method === 'listSchemaRevisions') {
@@ -149,7 +159,7 @@ test('desktopSchema persistence wires initialize, append with baseRevisionId, co
   const loadedRev1 = await controller.readRevision!(REV_1)
   assert.equal(loadedRev1.schemaRevisionId, REV_1)
 
-  // revision_conflict maps to SchemaRevisionConflictError -> conflict save state.
+  // revision_conflict (raw string rejection from Tauri IPC!) maps to SchemaRevisionConflictError -> conflict save state.
   failConflict = true
   controller.commit(
     nodes => [...nodes, { id: 'f-place', name: 'place', type: 'string' }],
@@ -157,6 +167,24 @@ test('desktopSchema persistence wires initialize, append with baseRevisionId, co
   )
   await assert.rejects(() => controller.flush())
   assert.equal(controller.snapshot().save?.status, 'conflict')
+
+  // Raw string 'revision_conflict' during initializeSchemaRevision also recovers to conflict state.
+  const initConflictPersistence = createDesktopSchemaPersistence({
+    projectId: PROJECT_ID,
+    initial: null,
+    debounceMs: 1,
+    invoke: async <T>(method: string, params: object = {}): Promise<T> => {
+      if (method === 'initializeSchemaRevision') throw 'revision_conflict'
+      return invoke<T>(method, params)
+    },
+  })
+  const initConflictController = createSchemaEditorController(initConflictPersistence)
+  await assert.rejects(() => initConflictController.confirmDefinition({
+    recordDescription: 'Initial',
+    schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }],
+  }))
+  assert.equal(initConflictController.snapshot().save?.status, 'conflict')
+  initConflictController.dispose()
 
   controller.dispose()
 })
@@ -793,4 +821,524 @@ test('Inspector revision resolution, post-approval Project batch action, and App
   assert.match(approveHtml, />Approve<\/button>/)
 
   assert.match(explain('missing_scope'), /one record per document/i)
+  assert.equal(explain('secret_in_message'), 'Remove the API key from your message before sending.')
+  assert.equal(explainDesktopError('secret_in_message'), 'Remove the API key from your message before sending.')
+})
+
+test('HIGH #1 & #2: desktopSchemaChatTransport passes explicit direct=false for conversational Q&A and preserves secret_in_message code', async () => {
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = []
+  let rejectSecret = false
+  const invoke = async <T>(method: string, params: object = {}): Promise<T> => {
+    calls.push({ method, params: params as Record<string, unknown> })
+    if (rejectSecret) throw 'secret_in_message'
+    if (method === 'schemaChat') return { kind: 'answer', answer: 'Local chat answer.' } as T
+    if (method === 'editSchema') return { status: 'answered', answer: 'Local Q&A answer with template open.' } as T
+    throw Error(`unexpected_${method}`)
+  }
+
+  const transport = desktopSchemaChatTransport({
+    projectId: PROJECT_ID,
+    getCurrentSchema: () => ({ recordDescription: 'Entry', recordScope: 'records', schemaNodes: [] }),
+    hasExtraction: () => false,
+    invoke,
+  })
+
+  // Pre-schema Q&A routes to schemaChat.
+  await transport.chat(
+    { projectContextId: PROJECT_ID, sourceRepresentationRevisionId: SRC_REV_1 },
+    'What date is on page 1?',
+    new AbortController().signal,
+    'op-q-1',
+    [],
+    null,
+  )
+  assert.equal(calls[0]!.method, 'schemaChat')
+
+  // Post-schema ordinary Q&A passes explicit direct: false so backend classifies/answers on 'chat' (never forcing 'schema').
+  await transport.edit(
+    { projectContextId: PROJECT_ID, extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1, sourceRepresentationRevisionId: SRC_REV_1 },
+    'What date is on page 1?',
+    new AbortController().signal,
+    'op-q-2',
+    [],
+    null,
+    false,
+    { view: 'chat', results: false },
+  )
+  assert.equal(calls[1]!.method, 'editSchema')
+  assert.equal(calls[1]!.params.direct, false)
+
+  // Direct template change passes explicit direct: true.
+  await transport.edit(
+    { projectContextId: PROJECT_ID, extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1, sourceRepresentationRevisionId: SRC_REV_1 },
+    'Add parish field',
+    new AbortController().signal,
+    'op-e-3',
+    [],
+    null,
+    true,
+    null,
+  )
+  assert.equal(calls[2]!.params.direct, true)
+
+  // Raw Tauri string 'secret_in_message' maps to user-facing message AND retains error.code === 'secret_in_message'.
+  rejectSecret = true
+  await assert.rejects(
+    transport.edit(
+      { projectContextId: PROJECT_ID, extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1, sourceRepresentationRevisionId: SRC_REV_1 },
+      'sk-secret',
+      new AbortController().signal,
+      'op-s-4',
+      [],
+      null,
+      false,
+      null,
+    ),
+    (err: unknown) =>
+      err instanceof Error
+      && err.message === 'Remove the API key from your message before sending.'
+      && (err as { code?: string }).code === 'secret_in_message',
+  )
+})
+
+test('MEDIUM #11: desktopResultCorrectionsTransport rejects stale proposals overtaken by a newer Undo (PENDING) decision', async () => {
+  const decideCalls: unknown[] = []
+  let mockPage: {
+    version: number
+    revision: number
+    finalized: boolean
+    remaining: number
+    values: Array<{ id: string; correction: { revision?: number; decision: { action: string } } | null; historicalCorrection?: null }>
+    decisionRevisions?: Record<string, number>
+  } = {
+    version: 1,
+    revision: 4,
+    finalized: false,
+    remaining: 1,
+    // Manual edit at rev 3 was undone at rev 4 (PENDING is hidden in projection -> correction: null, decisionRevisions: { v1: 4 }).
+    values: [{ id: 'v1', correction: null, historicalCorrection: null }],
+    decisionRevisions: { v1: 4 },
+  }
+
+  const invoke = async <T>(method: string, params: object = {}): Promise<T> => {
+    if (method === 'review') return mockPage as unknown as T
+    if (method === 'decide') {
+      decideCalls.push(params)
+      mockPage = { ...mockPage, revision: mockPage.revision + 1 }
+      return mockPage as unknown as T
+    }
+    throw Error(`unexpected_${method}`)
+  }
+
+  const corr = desktopResultCorrectionsTransport({ projectId: PROJECT_ID, invoke })
+  const proposal = {
+    extractionId: 'job-1',
+    snapshotVersion: 1,
+    reply: null,
+    dropped: [],
+    templateChange: null,
+    rerun: null,
+    corrections: [
+      { valueId: 'v1', label: 'Record 1 · year', action: 'EDITED' as const, current: 1840, value: 1850, expectedRevision: 3, reason: null },
+    ],
+  }
+
+  // Case 1: Edited value (expectedRevision: 3) was undone at rev 4 -> MUST reject and NEVER call decide.
+  await assert.rejects(
+    corr.saveValue(proposal, proposal.corrections[0]!),
+    /Another view saved a newer correction\./,
+  )
+  assert.equal(decideCalls.length, 0)
+
+  // Case 2: Unedited value (expectedRevision: 0) was edited at rev 1 and then undone at rev 2 -> decisionRevisions catches it!
+  mockPage = {
+    version: 1,
+    revision: 2,
+    finalized: false,
+    remaining: 1,
+    values: [{ id: 'v1', correction: null, historicalCorrection: null }],
+    decisionRevisions: { v1: 2 },
+  }
+  await assert.rejects(
+    corr.saveValue(proposal, { ...proposal.corrections[0]!, expectedRevision: 0 }),
+    /Another view saved a newer correction\./,
+  )
+  assert.equal(decideCalls.length, 0)
+
+  // Case 3: Fresh proposal generated AFTER the Undo (expectedRevision: 4 matching decisionRevisions.v1 === 4) saves cleanly!
+  mockPage = {
+    version: 1,
+    revision: 4,
+    finalized: false,
+    remaining: 1,
+    values: [
+      { id: 'v1', correction: null, historicalCorrection: null },
+      { id: 'v2', correction: null, historicalCorrection: null },
+    ],
+    decisionRevisions: { v1: 4 },
+  }
+  await corr.saveValue(proposal, { ...proposal.corrections[0]!, expectedRevision: 4 })
+  assert.equal(decideCalls.length, 1)
+
+  // Case 4: Untouched sibling value v2 still saves cleanly even when v1 has a newer decisionRevision.
+  await corr.saveValue(proposal, {
+    valueId: 'v2',
+    label: 'Record 1 · title',
+    action: 'REJECTED',
+    current: 'Bad',
+    expectedRevision: 0,
+    reason: null,
+  })
+  assert.equal(decideCalls.length, 2)
+})
+
+test('HIGH #5: Inspector disables chat corrections and enters readOnly when viewing a historical Review cut on the latest job', () => {
+  const latest = { id: 'job-1', version: 3 }
+  const older = { id: 'job-0', version: 2 }
+
+  // Live latest snapshot allows chat corrections.
+  assert.equal(computeResultsReadOnly(latest, latest, false), false)
+  assert.deepEqual(resolveCorrectionTarget(latest, latest, false), { extractionId: 'job-1', snapshotVersion: 3 })
+
+  // Opening an earlier checkpoint/decision revision with Open read-only on the SAME job disables chat corrections.
+  assert.equal(computeResultsReadOnly(latest, latest, true), true)
+  assert.equal(resolveCorrectionTarget(latest, latest, true), null)
+
+  // Viewing an older extraction job also keeps readOnly and null correction target.
+  assert.equal(computeResultsReadOnly(older, latest, false), true)
+  assert.equal(resolveCorrectionTarget(older, latest, false), null)
+})
+
+test('HIGH #6: stoppableActiveBatchJobs scopes Stop batch extraction strictly to the active batch and preserves unrelated paused/interrupted pilots', () => {
+  const target = {
+    id: '66666666-6666-4666-8666-666666666666',
+    provider: 'openai' as const,
+    model: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'remembered' as const,
+    contextTokens: 128000,
+    maxTokens: 8192,
+  }
+  const mkJob = (
+    id: string,
+    documentId: string,
+    state: DesktopWorkspaceState['jobs'][number]['state'],
+    intent: DesktopWorkspaceState['jobs'][number]['intent'],
+    mode: 'single' | 'sample' | 'batch',
+    batchId?: string,
+  ): DesktopWorkspaceState['jobs'][number] => ({
+    id,
+    documentId,
+    state,
+    intent,
+    version: 0,
+    epoch: 1,
+    unknown: 0,
+    error: null,
+    reviewed: false,
+    inputs: {
+      sourceName: `${id}.pdf`,
+      sourceRevisionId: SRC_REV_1,
+      schemaRevisionId: REV_1,
+      selectionId: '88888888-8888-4888-8888-888888888881',
+      strategy: 'CATALOG',
+      mode,
+      target,
+      incompletePages: [],
+      ...(batchId ? { batchId } : {}),
+    },
+  })
+
+  const jobs = [
+    // Newest active batch (batch-2): running + queued
+    mkJob('batch2-running', 'doc-3', 'running', 'RUN', 'batch', 'batch-2'),
+    mkJob('batch2-queued', 'doc-4', 'queued', 'RUN', 'batch', 'batch-2'),
+    // Standalone single extraction running concurrently
+    mkJob('single-running', 'doc-5', 'running', 'RUN', 'single'),
+    // Earlier unrelated pilot jobs in paused/interrupted/failed states (MUST remain resumable!)
+    mkJob('pilot1-paused', 'doc-1', 'paused', 'PAUSE', 'sample', 'pilot-1'),
+    mkJob('pilot1-interrupted', 'doc-2', 'interrupted', 'RUN', 'sample', 'pilot-1'),
+    mkJob('pilot-solo-paused', 'doc-6', 'paused', 'PAUSE', 'sample'),
+    mkJob('old-batch-failed', 'doc-7', 'failed', 'RUN', 'batch', 'batch-0'),
+  ]
+
+  const toStop = stoppableActiveBatchJobs(jobs)
+  assert.deepEqual(toStop.map(j => j.id), ['batch2-running', 'batch2-queued'])
+
+  // When no batch/pilot is actively running or queued (only paused/interrupted pilots exist), stops nothing.
+  const onlyPaused = jobs.filter(j => j.inputs.batchId !== 'batch-2')
+  assert.deepEqual(stoppableActiveBatchJobs(onlyPaused), [])
+})
+
+test('HIGH #7: multi-template selection honors explicit template A over higher-ordinal template B (approved or draft)', () => {
+  const SCHEMA_A = '44444444-4444-4444-8444-4444444444a1'
+  const SCHEMA_B = '44444444-4444-4444-8444-4444444444b2'
+  const REV_A = '55555555-5555-4555-8555-5555555555a1'
+  const REV_B = '55555555-5555-4555-8555-5555555555b2'
+  const DOC_2 = '22222222-2222-4222-8222-222222222223'
+  const SRC_2 = '33333333-3333-4333-8333-333333333339'
+
+  const target = {
+    id: '66666666-6666-4666-8666-666666666666',
+    provider: 'openai' as const,
+    model: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'remembered' as const,
+    contextTokens: 128000,
+    maxTokens: 8192,
+  }
+
+  // listExtractionSchemas returns newest ordinal first (Template B before Template A).
+  const schemaAApproved = {
+    id: SCHEMA_A,
+    projectContextId: PROJECT_ID,
+    name: 'Template A',
+    createdAt: '2026-12-17T10:00:00.000Z',
+    latestRevisionId: REV_A,
+    latestRevisionNumber: 1,
+    latestOrigin: 'researcher-edit' as const,
+    latestSummary: 'Approved A',
+    latestCreatedAt: '2026-12-17T10:05:00.000Z',
+    latestStabilisedAt: '2026-12-17T10:10:00.000Z',
+    latestFieldCount: 1,
+    hasStabilisedRevision: true,
+    extractionCount: 1,
+  }
+  const schemaBDraft = {
+    id: SCHEMA_B,
+    projectContextId: PROJECT_ID,
+    name: 'Template B',
+    createdAt: '2026-12-17T10:01:00.000Z',
+    latestRevisionId: REV_B,
+    latestRevisionNumber: 1,
+    latestOrigin: 'researcher-edit' as const,
+    latestSummary: 'Draft B',
+    latestCreatedAt: '2026-12-17T10:12:00.000Z',
+    latestStabilisedAt: null,
+    latestFieldCount: 1,
+    hasStabilisedRevision: false,
+    extractionCount: 0,
+  }
+  const schemaBApproved = {
+    ...schemaBDraft,
+    latestStabilisedAt: '2026-12-17T10:15:00.000Z',
+    hasStabilisedRevision: true,
+  }
+
+  const baseSummary: DesktopWorkspaceState['projects'][number]['summary'] = {
+    phase: 'pilot',
+    extractionCount: 1,
+    extractedSourceDocumentCount: 1,
+    reviewedSourceDocumentCount: 1,
+    staleSourceDocumentCount: 0,
+    pendingExtractionSourceDocumentCount: 2,
+    // Directory's fallback points at higher-ordinal unapproved Template B.
+    currentSchemaRevisionId: REV_B,
+    schemaStabilised: false,
+    currentSchemaRevisionReviewed: false,
+    runningBatch: null,
+  }
+  const sources = [
+    { id: SRC_REV_1, documentId: DOC_ID, projectId: PROJECT_ID, name: 'a.pdf', generation: 'g1', sha256: 'a'.repeat(64), digest: 'b'.repeat(64), info: { incompletePages: [], ocr: null } },
+    { id: SRC_2, documentId: DOC_2, projectId: PROJECT_ID, name: 'b.pdf', generation: 'g1', sha256: 'c'.repeat(64), digest: 'd'.repeat(64), info: { incompletePages: [], ocr: null } },
+  ]
+  const jobs: DesktopWorkspaceState['jobs'] = [{
+    id: '77777777-7777-4777-8777-777777777791',
+    documentId: DOC_ID,
+    state: 'complete',
+    intent: 'RUN',
+    version: 1,
+    epoch: 1,
+    unknown: 0,
+    error: null,
+    reviewed: true,
+    inputs: {
+      mode: 'single',
+      strategy: 'CATALOG',
+      schemaRevisionId: REV_A,
+      sourceRevisionId: SRC_REV_1,
+      selectionId: '88888888-8888-4888-8888-888888888891',
+      sourceName: 'a.pdf',
+      target,
+      incompletePages: [],
+    },
+  }]
+
+  // 1. With A approved and higher-ordinal B unapproved: default selection prefers approved A so batch action stays available.
+  const defaultWithDraftB = resolveSelectedProjectTemplate([schemaBDraft, schemaAApproved], null)
+  assert.equal(defaultWithDraftB?.id, SCHEMA_A)
+  const summaryA = projectSummaryForTemplate(baseSummary, { sources, jobs }, defaultWithDraftB)
+  assert.equal(summaryA.schemaStabilised, true)
+  assert.equal(summaryA.currentSchemaRevisionId, REV_A)
+  assert.equal(summaryA.phase, 'batch')
+  assert.equal(summaryA.pendingExtractionSourceDocumentCount, 1)
+
+  // 2. With BOTH A and B approved (B later/higher ordinal): explicit selection of A MUST win over B!
+  const explicitA = resolveSelectedProjectTemplate([schemaBApproved, schemaAApproved], SCHEMA_A)
+  assert.equal(explicitA?.id, SCHEMA_A)
+  const explicitSummaryA = projectSummaryForTemplate(baseSummary, { sources, jobs }, explicitA)
+  assert.equal(explicitSummaryA.currentSchemaRevisionId, REV_A)
+  assert.equal(explicitSummaryA.schemaStabilised, true)
+
+  // Rendering Project with selectedSchemaId = SCHEMA_A renders Run extraction and Active template selector with A selected.
+  const wsMulti: DesktopWorkspaceState = {
+    projects: [{ id: PROJECT_ID, name: 'Multi-Template Project', sourceDocumentCount: 2, summary: baseSummary }],
+    projectSources: [
+      { projectId: PROJECT_ID, documentId: DOC_ID, id: SRC_REV_1, name: 'a.pdf' },
+      { projectId: PROJECT_ID, documentId: DOC_2, id: SRC_2, name: 'b.pdf' },
+    ],
+    projectId: PROJECT_ID,
+    jobs,
+    active: false,
+    connections: [target],
+    sessionMissing: [],
+    preparation: null,
+    cuda: null,
+    codexRuntime: null,
+    modelInventory: [],
+    preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya', ocrModelChosen: true, wizardNeeded: false },
+    roles: { chat: undefined, schema: undefined, extract: target },
+    sources,
+    schemas: [
+      { id: REV_A, extractionSchemaId: SCHEMA_A, revisionNumber: 1, approved: true, definition: { recordDescription: 'A', recordScope: 'records', schemaNodes: [] } },
+      { id: REV_B, extractionSchemaId: SCHEMA_B, revisionNumber: 1, approved: false, definition: { recordDescription: 'B', recordScope: 'records', schemaNodes: [] } },
+    ],
+    extractionSchemas: [schemaBDraft, schemaAApproved],
+  }
+  const multiHtml = renderToStaticMarkup(
+    React.createElement(
+      Session.Provider,
+      { value: { data: wsMulti, busy: '', error: '', notice: '', work: async () => true, connect: () => {} } },
+      React.createElement(Project, {
+        data: wsMulti,
+        projectId: PROJECT_ID,
+        activeDocumentId: DOC_ID,
+        selectedSchemaId: SCHEMA_A,
+        onSelectSchema: () => {},
+        openDocument: () => {},
+        onOpenTemplate: () => {},
+        onRunBatch: async () => {},
+        onHome: () => {},
+        onImport: () => {},
+        onReprocess: () => {},
+        modelControls: null,
+        runs: null,
+      }),
+    ),
+  )
+  assert.match(multiHtml, />Run extraction<\/button>/)
+  assert.match(multiHtml, /aria-label="Active template"/)
+  assert.match(multiHtml, /Template A \(Approved\)/)
+})
+
+test('MEDIUM #13: runDesktopSchemaGeneration flushes pending debounced field-note edits before backend regeneration reads baseRevisionId', async () => {
+  const REV_3 = '55555555-5555-4555-8555-555555555553'
+  const callOrder: Array<{ method: string; params: Record<string, unknown> }> = []
+  const savedRevisions = new Map<string, SchemaRevision>()
+
+  const rev1: SchemaRevision = {
+    schemaRevisionId: REV_1,
+    extractionSchemaId: SCHEMA_ID,
+    revisionNumber: 1,
+    origin: 'suggestion',
+    createdAt: '2026-12-17T10:00:00.000Z',
+    stabilisedAt: null,
+    recordDescription: 'One archival record.',
+    recordScope: 'records',
+    schemaNodes: [{ id: 'f-title', name: 'title', type: 'string', description: 'Original researcher note' }],
+  }
+  savedRevisions.set(REV_1, rev1)
+
+  const invoke = async <T>(method: string, params: object = {}): Promise<T> => {
+    const p = params as Record<string, unknown>
+    callOrder.push({ method, params: p })
+    if (method === 'appendSchemaRevision') {
+      const def = p.definition as SavedSchemaDefinition
+      const nextId = p.baseRevisionId === REV_1 ? REV_2 : REV_3
+      const nextNum = p.baseRevisionId === REV_1 ? 2 : 3
+      const created: SchemaRevision = {
+        schemaRevisionId: nextId,
+        extractionSchemaId: SCHEMA_ID,
+        revisionNumber: nextNum,
+        origin: (p.origin as SchemaRevision['origin']) ?? 'researcher-edit',
+        createdAt: '2026-12-17T10:01:00.000Z',
+        stabilisedAt: null,
+        recordDescription: def.recordDescription,
+        recordScope: def.recordScope,
+        schemaNodes: def.schemaNodes,
+      }
+      savedRevisions.set(nextId, created)
+      return created as T
+    }
+    if (method === 'generateSchema') {
+      // Simulate backend loading baseRevisionId and preserving its researcher-authored note.
+      const baseRev = savedRevisions.get(String(p.baseRevisionId))
+      assert.ok(baseRev, 'backend must receive a saved baseRevisionId')
+      const baseNote = baseRev.schemaNodes[0]?.description
+      return {
+        definition: {
+          recordDescription: 'Regenerated record',
+          recordScope: 'records',
+          schemaNodes: [
+            { id: 'f-title', name: 'title', type: 'string', description: baseNote },
+            { id: 'f-date', name: 'date', type: 'string', description: 'Suggested date note', descriptionSource: 'suggestion' },
+          ],
+        },
+        summary: 'Regenerated',
+        sourceCoverage: { complete: true },
+      } as T
+    }
+    if (method === 'listSchemaRevisions') return [] as T
+    throw Error(`unexpected_${method}`)
+  }
+
+  // Long debounce (60s) ensures autosave has NOT fired on its own before Regenerate runs.
+  const persistence = createDesktopSchemaPersistence({
+    projectId: PROJECT_ID,
+    initial: rev1,
+    debounceMs: 60_000,
+    invoke,
+  })
+  const controller = createSchemaEditorController(persistence, {
+    initialDraft: { recordDescription: rev1.recordDescription, schemaNodes: rev1.schemaNodes },
+    initialRevisionNumber: 1,
+    initialExtractableRevisionId: REV_1,
+  })
+
+  // Researcher updates field note and immediately clicks Regenerate before autosave debounce expires.
+  controller.commit(
+    nodes => nodes.map(node => ({ ...node, description: 'Fresh researcher note' })),
+    'Updated note',
+  )
+  assert.equal(controller.snapshot().save?.status, 'dirty')
+
+  await runDesktopSchemaGeneration({
+    schema: controller,
+    projectId: PROJECT_ID,
+    sourceRevisionId: SRC_REV_1,
+    instruction: 'Include dates',
+    operationId: '99999999-9999-4999-8999-999999999991',
+    invoke,
+  })
+
+  const methods = callOrder.map(c => c.method)
+  const firstAppendIdx = methods.indexOf('appendSchemaRevision')
+  const generateIdx = methods.indexOf('generateSchema')
+  assert.ok(firstAppendIdx >= 0 && generateIdx > firstAppendIdx, 'dirty autosave MUST flush before generateSchema')
+  assert.equal(callOrder[generateIdx]!.params.baseRevisionId, REV_2, 'generateSchema MUST read the freshly flushed revision')
+  assert.equal(controller.snapshot().draft?.schemaNodes[0]?.description, 'Fresh researcher note')
+  assert.equal(controller.snapshot().draft?.schemaNodes[0]?.descriptionSource, undefined)
+
+  controller.dispose()
+})
+
+test('LOW #14: desktopImportedSchemaName aligns with Desktop 512-character template name limit', () => {
+  assert.equal(desktopImportedSchemaName('correspondence.xlsx'), 'correspondence')
+  const len121 = 'a'.repeat(121)
+  assert.equal(desktopImportedSchemaName(`${len121}.xlsx`), len121)
+  const len512 = 'b'.repeat(512)
+  assert.equal(desktopImportedSchemaName(`${len512}.xlsx`), len512)
+  const len600 = 'c'.repeat(600)
+  assert.equal(desktopImportedSchemaName(`${len600}.xlsx`), 'c'.repeat(512))
+  assert.equal(desktopImportedSchemaName('.xlsx'), 'Untitled template')
 })

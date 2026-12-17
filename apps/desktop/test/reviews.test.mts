@@ -188,3 +188,36 @@ test('job deletion cascades decisions and finalized pairs', () => {
   for (const row of db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all())
     assert.equal(db.prepare('SELECT * FROM ' + row.name).all().length, 0, String(row.name))
 })
+
+test('decisionRevisions tracks max revision per valueId including PENDING Undo rows, historical cuts, cells, and version limits', () => {
+  const { id, r, publish } = setup(val, false)
+  assert.deepEqual(r.read(id).decisionRevisions, {})
+
+  const edited = r.decide(id, 1, 0, 'v', edit)
+  assert.deepEqual(edited.decisionRevisions, { v: 1 })
+  assert.equal(edited.values[0].correction?.revision, 1)
+
+  // Undo (PENDING) hides values[0].correction, yet decisionRevisions preserves revision 2!
+  const undone = r.decide(id, 1, 1, 'v', undo)
+  assert.equal(undone.values[0].correction, null)
+  assert.deepEqual(undone.decisionRevisions, { v: 2 })
+
+  // Historical decision cuts reflect only decisions up to the requested revision.
+  assert.deepEqual(r.read(id, 1, 0).decisionRevisions, {})
+  assert.deepEqual(r.read(id, 1, 1).decisionRevisions, { v: 1 })
+  assert.deepEqual(r.read(id, 1, 2).decisionRevisions, { v: 2 })
+
+  // Publishing version 2 seals version 1 at review_limit = 2; newer version-2 edits do not bleed into version 1.
+  publish({ ...val, path: ['records', 1, 'year'] }, true)
+  const v2Approved = r.decide(id, 2, 2, 'v', approve)
+  assert.deepEqual(v2Approved.decisionRevisions, { v: 3 })
+  assert.deepEqual(r.read(id, 1).decisionRevisions, { v: 2 })
+
+  // Cell-level Undo also advances decisionRevisions for the owning table valueId.
+  const cellSetup = setup(table, true)
+  cellSetup.r.decide(cellSetup.id, 1, 0, 'v', { ...edit, path: first })
+  const cellUndone = cellSetup.r.decide(cellSetup.id, 1, 1, 'v', { ...undo, path: first })
+  assert.equal(cellUndone.values[0].correction, null)
+  assert.deepEqual(cellUndone.values[0].editedCells, [])
+  assert.deepEqual(cellUndone.decisionRevisions, { v: 2 })
+})

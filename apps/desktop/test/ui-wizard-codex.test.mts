@@ -46,7 +46,9 @@ const {
   logoutCodexFlow,
   pollCodexAuthStatus,
   removeCodexRuntimeFlow,
+  resetEndpointCredentialsAndModels,
   resolveCodexSelection,
+  resolveEndpointApiKey,
   saveAndAssignConnection,
   savedCodexRuntimeBadge,
   startCodexLoginFlow,
@@ -1727,4 +1729,70 @@ test('Codex runtime flows, auth-generation submit guard, destination() availabil
   })
   assert.equal(runBlockedByCodex.canRunFromChat, false)
   assert.match(runBlockedByCodex.extractUnavailableReason ?? '', /Install or repair Codex CLI in Configure models\./)
+})
+
+test('Connections: changing Base URL clears entered API key and discovered models so endpoint A key is never sent to endpoint B', async () => {
+  // Simulate entering endpoint A + API key A + discovering models for A.
+  const password = { value: 'sk-endpoint-A-secret' }
+  const remember = { checked: true }
+  const keyTargetUrl = { current: 'https://endpoint-a.example/v1' }
+  const httpModelsGen = { current: 1 }
+  let httpModels: { phase: string; models?: { id: string }[]; message?: string } = {
+    phase: 'done',
+    models: [{ id: 'model-from-a' }],
+  }
+  let httpModel = 'model-from-a'
+  let manualModelMode = true
+
+  // Key matches endpoint A before URL change.
+  assert.equal(
+    resolveEndpointApiKey('openai-compatible', 'https://endpoint-a.example/v1', keyTargetUrl.current, password.value),
+    'sk-endpoint-A-secret',
+  )
+  // Even before onChange clears password, resolveEndpointApiKey refuses to send A's key to endpoint B!
+  assert.equal(
+    resolveEndpointApiKey('openai-compatible', 'https://endpoint-b.example/v1', keyTargetUrl.current, password.value),
+    undefined,
+  )
+
+  // Changing Base URL from A to B invokes resetEndpointCredentialsAndModels: clears key, remember, models, and bumps generation.
+  resetEndpointCredentialsAndModels({
+    password,
+    remember,
+    keyTargetUrl,
+    httpModelsGen,
+    setHttpModels: next => { httpModels = next },
+    setHttpModel: next => { httpModel = next },
+    setManualModelMode: next => { manualModelMode = next },
+  })
+
+  assert.equal(password.value, '')
+  assert.equal(remember.checked, false)
+  assert.equal(keyTargetUrl.current, '')
+  assert.equal(httpModelsGen.current, 2)
+  assert.deepEqual(httpModels, { phase: 'idle' })
+  assert.equal(httpModel, '')
+  assert.equal(manualModelMode, false)
+
+  // Clicking Fetch models on endpoint B sends NO apiKey (never endpoint A's key).
+  const fetchCalls: Array<{ method: string; params: Record<string, unknown> }> = []
+  const bKey = resolveEndpointApiKey('openai-compatible', 'https://endpoint-b.example/v1', keyTargetUrl.current, password.value)
+  await fetchHttpModels(
+    async <T>(method: string, params: object = {}) => {
+      fetchCalls.push({ method, params: params as Record<string, unknown> })
+      return [{ id: 'model-from-b' }] as T
+    },
+    { providerId: 'openai-compatible', baseUrl: 'https://endpoint-b.example/v1', apiKey: bKey },
+    httpModel,
+  )
+  assert.equal(fetchCalls.length, 1)
+  assert.equal(fetchCalls[0]!.method, 'listModels')
+  assert.equal(fetchCalls[0]!.params.baseUrl, 'https://endpoint-b.example/v1')
+  assert.equal('apiKey' in fetchCalls[0]!.params, false)
+
+  // OpenAI provider (fixed endpoint) keeps its entered key normally.
+  assert.equal(
+    resolveEndpointApiKey('openai', undefined, '', 'sk-openai-key'),
+    'sk-openai-key',
+  )
 })

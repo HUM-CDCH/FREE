@@ -13,6 +13,7 @@ import {
 } from 'extraction/schema'
 import { z } from 'zod'
 import { summarizeSchemaRevision } from '../../studio/shared/schemaChanges.ts'
+import { extractionSchemaNameLimit } from '../../studio/shared/schemaRevision.contract.ts'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract.ts'
 import type { SchemaOrigin } from './library.ts'
 import type { Queue } from './queue.ts'
@@ -79,7 +80,7 @@ export type AppendSchemaRevisionInput = {
 
 const canonicalUuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
 const originSchema = z.enum(['suggestion', 'researcher-edit', 'model-edit'])
-const schemaNameSchema = z.string().trim().min(1).max(120)
+const schemaNameSchema = z.string().trim().min(1).max(extractionSchemaNameLimit)
 const summarySchema = z.string().trim().min(1).max(500)
 const FORBIDDEN_FIELD_KEYS = new Set(['__proto__', 'constructor', 'prototype', '_description'])
 
@@ -508,7 +509,12 @@ export class DefinitionStore {
         if (!ready) throw Error('schema_not_ready_to_stabilise')
       }
 
-      const now = new Date().toISOString()
+      const prevMax = this.q.db.prepare(
+        'SELECT max(stabilisedAt) AS latest FROM schema_revision WHERE projectId=? AND stabilisedAt IS NOT NULL'
+      ).get(revision.projectId)?.latest
+      const nowMs = Date.now()
+      const prevMs = typeof prevMax === 'string' ? Date.parse(prevMax) : Number.NaN
+      const now = new Date(Number.isFinite(prevMs) && prevMs >= nowMs ? prevMs + 1 : nowMs).toISOString()
       this.q.db.prepare(
         'UPDATE schema_revision SET approved=1, stabilisedAt=coalesce(stabilisedAt,?) WHERE id=?'
       ).run(now, rid)

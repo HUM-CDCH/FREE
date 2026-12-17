@@ -41,10 +41,25 @@ type Props = {
   proposed?: ProposedCorrections | null
   refreshKey?: number
   onPageChange?: (page: Page | undefined) => void
+  onReadOnlyChange?: (readOnly: boolean) => void
   onFinalize?: () => void
 }
-type Query = { version?: number; revision?: number }
+export type Query = { version?: number; revision?: number }
 export type Editing = { key: string; draft?: string } | undefined
+
+export function isHistoricalCut(query: Query): boolean {
+  return query.version !== undefined || query.revision !== undefined
+}
+
+export function visibleProposedChange(
+  proposed: ProposedCorrections | null | undefined,
+  context: { jobId: string; pageVersion: number; jobVersion: number; history: boolean },
+  valueKey: string,
+): ProposedChange | null {
+  if (context.history || context.pageVersion !== context.jobVersion) return null
+  if (!proposed || proposed.extractionId !== context.jobId) return null
+  return proposed.changes.get(valueKey) ?? null
+}
 
 export function reduceEditor(state: Editing, next: { key?: string; open?: boolean; draft?: string }): Editing {
   if (next.draft !== undefined) return next.key ? { key: next.key, draft: next.draft } : undefined
@@ -119,8 +134,9 @@ function Citations({ hits, reveal }: { hits: Hit[]; reveal: (hit: Hit) => void }
   </div> : <p key={i} className="text-compact text-ink-muted">{source[c.kind]}</p>)
 }
 
-export default function Review({ job, mark, selection, headerSlot = null, controls = null, proposed = null, refreshKey = 0, onPageChange, onFinalize }: Props) {
+export default function Review({ job, mark, selection, headerSlot = null, controls = null, proposed = null, refreshKey = 0, onPageChange, onReadOnlyChange, onFinalize }: Props) {
   const [query, open] = useState<Query>({})
+  const historicalCut = isHistoricalCut(query)
   const [attempt, retry] = useState(0)
   const [shown, show] = useState<{ query: Query; id: string; page?: Page; failed?: boolean }>()
   const [format, setFormat] = useState('csv')
@@ -148,6 +164,10 @@ export default function Review({ job, mark, selection, headerSlot = null, contro
     onPageChange?.(page)
   }, [page, onPageChange])
   useEffect(() => () => { onPageChange?.(undefined) }, [onPageChange])
+  useEffect(() => {
+    onReadOnlyChange?.(historicalCut)
+  }, [historicalCut, onReadOnlyChange])
+  useEffect(() => () => { onReadOnlyChange?.(false) }, [onReadOnlyChange])
 
   if (!version) return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -200,8 +220,8 @@ export default function Review({ job, mark, selection, headerSlot = null, contro
       <span className="[overflow-wrap:anywhere]">{saveError}</span>
       <Button size="sm" onClick={() => setSaveError(null)}>Dismiss</Button>
     </div>}
-    <Results job={job} mark={mark} selection={selection} page={page} open={open} history={query.version !== undefined}
-      headerSlot={headerSlot} controls={controls} proposed={proposed} saving={saving} save={saveDecision} />
+    <Results job={job} mark={mark} selection={selection} page={page} open={open} history={historicalCut}
+      headerSlot={headerSlot} controls={controls} proposed={historicalCut ? null : proposed} saving={saving} save={saveDecision} />
     <div className="flex shrink-0 gap-2 border-t border-line bg-surface px-3 py-2">
       <select aria-label="Format" className={field} value={format} onChange={event => setFormat(event.target.value)}>
         {['csv','xlsx','json'].map(f => <option value={f} key={f}>{f.toUpperCase()}</option>)}
@@ -351,7 +371,11 @@ function Results({ job, page, mark, selection, headerSlot = null, controls = nul
     const value = byId.get(base.key)!
     const chosen = value === active
     const row = chosen && part ? durableRailRow(value, null, part) : base
-    const proposedChange = proposed && proposed.extractionId === job.id ? proposed.changes.get(base.key) ?? null : null
+    const proposedChange = visibleProposedChange(
+      proposed,
+      { jobId: job.id, pageVersion: page.version, jobVersion: job.version, history },
+      base.key,
+    )
     const common = {
       node: value.node, pick: chosen && !original ? pickPart : undefined, locked: saving,
       editing: chosen && editing && !part, canDecide: chosen && decideWhole,

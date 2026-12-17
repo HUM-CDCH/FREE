@@ -38,6 +38,17 @@ export type SchemaChatTransport = {
 }
 
 const EMPTY_NODES: SchemaNode[] = []
+function isRejectedSecretError(err: unknown): boolean {
+  if (typeof err === 'string') return err === 'secret_in_message'
+  if (typeof err === 'object' && err !== null && 'code' in err && (err as { code?: unknown }).code === 'secret_in_message') {
+    return true
+  }
+  if (err instanceof Error) {
+    return err.message === 'secret_in_message' || /remove the api key/i.test(err.message)
+  }
+  return false
+}
+
 /** The reply when the researcher turns down what was offered and asks for nothing else (no action). */
 export const NO_ACTION_REPLY = 'If you need help, please use the chat box below.'
 /** The reply to a request to extract before there is a template to extract with. */
@@ -320,10 +331,11 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     setDrawerOpen(true)
     const userMsg = text.trim()
     const sent: ChatMsg = direct ? { role: 'assistant', text: `${TEMPLATE_CHANGE_INTRO}${userMsg}` } : { role: 'user', text: userMsg }
+    const prevShownDocument = shownDocument.current
     const shown = show([sent])
     // The conversation before the message as the model reads it, a turn to this document last.
     const history = direct ? direct.history : boundedHistory([...instructions.history, ...historyOf([...messages, ...shown.slice(0, -1)])])
-    // Kept once it is answered (or fails), ahead of its answer; a message taken back with Stop is never kept.
+    // Kept once it is answered, ahead of its answer; a stopped or failed/rejected message is never kept.
     let kept = false
     const keepSent = () => { if (!kept) { kept = true; keep(shown) } }
     const say = (message: string) => { keepSent(); appendMessage(message) }
@@ -434,8 +446,21 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
         keep(shown.filter((message) => message !== sent))
         if (!direct) setInput(userMsg)
       } else {
-        // The sent message stays in the conversation above the error; the composer stays empty for the next one.
-        say(`Error: ${err instanceof Error ? err.message : 'Request failed'}`)
+        // Never persist a rejected or failed user message into projectChat or retain it in transcript history
+        // (for example, when the backend rejects a message containing an API key).
+        const shownSet = new Set<ChatMsg>(shown)
+        if (shown.some((message) => message.role === 'document')) {
+          shownDocument.current = prevShownDocument
+        }
+        const errorMessage = err instanceof Error
+          ? err.message
+          : typeof err === 'string' && err
+            ? err
+            : 'Request failed'
+        setMessages((current) => [
+          ...current.filter((message) => !shownSet.has(message)),
+          { role: 'assistant', text: `Error: ${errorMessage}` },
+        ])
       }
     } finally {
       if (abortRef.current === controller) {
@@ -533,9 +558,14 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
       else instructions.add(text, reply.kind === 'answer' ? reply.answer : undefined)
     } catch (err) {
       if (askAbortRef.current !== controller) return
-      // Nothing was recorded: the message goes back to the composer to send again.
-      instructions.setDraft(text)
-      setAskError(`Could not send the message: ${err instanceof Error ? err.message : 'Request failed'}`)
+      // Nothing was recorded: return the message to the composer unless it was rejected for containing a secret.
+      if (!isRejectedSecretError(err)) instructions.setDraft(text)
+      const errorMessage = err instanceof Error
+        ? err.message
+        : typeof err === 'string' && err
+          ? err
+          : 'Request failed'
+      setAskError(`Could not send the message: ${errorMessage}`)
     } finally {
       if (askAbortRef.current === controller) {
         askAbortRef.current = null

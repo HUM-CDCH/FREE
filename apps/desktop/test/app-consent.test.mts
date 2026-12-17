@@ -18,7 +18,7 @@ registerHooks({
   },
 })
 
-const { batchJobForSource, bindDrop, consentState, needsResumeConsent, sameTarget } = await import('../ui/App.tsx')
+const { batchJobForSource, bindDrop, consentState, needsResumeConsent, resolveViewSelection, sameTarget } = await import('../ui/App.tsx')
 const { jobControls } = await import('../ui/session.ts')
 
 const makeTarget = (overrides: Partial<Target> = {}): Target => ({
@@ -37,6 +37,40 @@ test('batchJobForSource selects the active PDF job by index and never falls back
   assert.equal(batchJobForSource(['src-1', 'src-2'], ['job-1', 'job-2'], 'src-1'), 'job-1')
   assert.equal(batchJobForSource(['src-2'], ['job-2'], 'src-2'), 'job-2')
   assert.equal(batchJobForSource(['src-1', 'src-2'], ['job-1', 'job-2'], 'src-missing'), undefined)
+})
+
+test('resolveViewSelection preserves newly admitted jobId on re-run instead of overwriting with stale latestJobId', () => {
+  // Re-run extraction: admit returns job-new while previous render still holds latestJobId = job-old.
+  assert.deepEqual(
+    resolveViewSelection('results', { latestJobId: 'job-old', targetJobId: 'job-new' }),
+    { panel: 'chat', jobId: 'job-new' },
+  )
+
+  // Even a plain show('results') before refresh lands honors pendingAdmittedJobId over stale latestJobId.
+  assert.deepEqual(
+    resolveViewSelection('results', { latestJobId: 'job-old', pendingAdmittedJobId: 'job-new' }),
+    { panel: 'chat', jobId: 'job-new' },
+  )
+
+  // Normal navigation to results without a fresh admission uses latestJobId (or stays on results panel when none).
+  assert.deepEqual(
+    resolveViewSelection('results', { latestJobId: 'job-old' }),
+    { panel: 'chat', jobId: 'job-old' },
+  )
+  assert.deepEqual(
+    resolveViewSelection('results', {}),
+    { panel: 'results', jobId: undefined },
+  )
+
+  // Leaving results clears jobId and selects the requested panel.
+  assert.deepEqual(
+    resolveViewSelection('chat', { latestJobId: 'job-old', targetJobId: 'job-new' }),
+    { panel: 'chat', jobId: undefined },
+  )
+  assert.deepEqual(
+    resolveViewSelection('schema', { latestJobId: 'job-old' }),
+    { panel: 'schema', jobId: undefined },
+  )
 })
 
 test('sameTarget checks every pinned connection field', () => {

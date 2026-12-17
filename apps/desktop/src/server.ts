@@ -229,7 +229,7 @@ function open(db: DatabaseSync, profile: string) {
 const errors = new Set([
   'invalid_archive', 'migration_failed', 'unsupported_version', 'backup_failed', 'restore_failed',
   'archive_busy', 'restart_required', 'recovery_required',
-  'cancelled', 'invalid_request', 'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing',
+  'cancelled', 'invalid_request', 'secret_in_message', 'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing',
   'credential_rejected', 'keyring_unavailable', 'provider_unavailable', 'codex_login_failed', 'model_not_found', 'incompatible_schema',
   'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target', 'codex_runtime_busy',
   'codex_offer_changed', 'codex_download_failed', 'codex_download_timeout', 'codex_source_rejected',

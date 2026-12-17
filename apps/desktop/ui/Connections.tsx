@@ -370,6 +370,37 @@ export async function pollCodexAuthStatus(
   return { auth }
 }
 
+export function resetEndpointCredentialsAndModels(handles: {
+  password: { value: string } | null
+  remember: { checked: boolean } | null
+  keyTargetUrl: { current: string }
+  httpModelsGen: { current: number }
+  setHttpModels: (next: HttpModelsState) => void
+  setHttpModel: (next: string) => void
+  setManualModelMode: (next: boolean) => void
+}) {
+  if (handles.password) handles.password.value = ''
+  if (handles.remember) handles.remember.checked = false
+  handles.keyTargetUrl.current = ''
+  handles.httpModelsGen.current += 1
+  handles.setHttpModels({ phase: 'idle' })
+  handles.setHttpModel('')
+  handles.setManualModelMode(false)
+}
+
+export function resolveEndpointApiKey(
+  provider: Spec['provider'],
+  baseUrl: string | undefined,
+  keyTargetUrl: string,
+  rawApiKey: string | undefined,
+): string | undefined {
+  if (!rawApiKey || !rawApiKey.trim()) return undefined
+  if (provider === 'openai-compatible' && (baseUrl?.trim() ?? '') !== keyTargetUrl.trim()) {
+    return undefined
+  }
+  return rawApiKey
+}
+
 export async function fetchHttpModels(
   invoke: Invoke,
   params: { providerId: 'openai' | 'openai-compatible'; baseUrl?: string; apiKey?: string },
@@ -1024,10 +1055,37 @@ export function NewConnection({
 
   const baseUrlInput = useRef<HTMLInputElement>(null)
   const password = useRef<HTMLInputElement>(null), remember = useRef<HTMLInputElement>(null)
+  const keyTargetUrlRef = useRef('')
+  const prevProviderRef = useRef(provider)
   function clear() {
     if (password.current) password.current.value = ''
     if (remember.current) remember.current.checked = false
+    keyTargetUrlRef.current = ''
   }
+  function handleBaseUrlChange() {
+    resetEndpointCredentialsAndModels({
+      password: password.current,
+      remember: remember.current,
+      keyTargetUrl: keyTargetUrlRef,
+      httpModelsGen: httpModelsGenRef,
+      setHttpModels,
+      setHttpModel,
+      setManualModelMode,
+    })
+  }
+  useEffect(() => {
+    if (prevProviderRef.current === provider) return
+    prevProviderRef.current = provider
+    resetEndpointCredentialsAndModels({
+      password: password.current,
+      remember: remember.current,
+      keyTargetUrl: keyTargetUrlRef,
+      httpModelsGen: httpModelsGenRef,
+      setHttpModels,
+      setHttpModel,
+      setManualModelMode,
+    })
+  }, [provider])
 
   function invalidateCodexSession(nextAuth: CodexAuthStatus, catalogStatus: 'unauthenticated' | 'not_installed') {
     authGenerationRef.current += 1
@@ -1276,7 +1334,8 @@ export function NewConnection({
     if (provider === 'codex-cli') return
     const generation = ++httpModelsGenRef.current
     const baseUrl = provider === 'openai-compatible' ? baseUrlInput.current?.value.trim() : undefined
-    const apiKey = password.current?.value.trim() || undefined
+    const apiKey = resolveEndpointApiKey(provider, baseUrl, keyTargetUrlRef.current, password.current?.value)?.trim() || undefined
+    if (!apiKey && password.current?.value) clear()
     setHttpModels({ phase: 'loading' })
     const { state, model } = await fetchHttpModels(
       call,
@@ -1306,12 +1365,12 @@ export function NewConnection({
       event.preventDefault()
       if (!canSubmitConnection(provider, codexState, codexModel, codexRuntimeReady, codexAuth.state, authBusy)) return
       const form = event.currentTarget
-      const apiKey = password.current?.value || undefined
+      const fields = new FormData(form)
+      const baseUrl = fields.get('url') ? String(fields.get('url')) : undefined
+      const apiKey = resolveEndpointApiKey(provider, baseUrl, keyTargetUrlRef.current, password.current?.value)
       const persist = ring === 'available' && !!remember.current?.checked
       clear()
-      const fields = new FormData(form)
       const model = provider === 'codex-cli' ? codexModel : (httpModel.trim() || String(fields.get('model') ?? '').trim())
-      const baseUrl = fields.get('url') ? String(fields.get('url')) : undefined
       void work('Saving connection…', async () => {
         const saved = await saveAndAssignConnection(call, { provider, model, baseUrl, apiKey, remember: persist }, data.roles)
         // form.reset() also reverts the controlled provider to the first option.
@@ -1453,11 +1512,13 @@ export function NewConnection({
         <div key={provider} className="space-y-2.5">
           {provider === 'openai-compatible' ?
             <ConnectionField label="Base URL">
-              <input ref={baseUrlInput} name="url" type="url" className={FIELD_CLASS} placeholder="https://…/v1" spellCheck={false} maxLength={2048} required />
+              <input ref={baseUrlInput} name="url" type="url" className={FIELD_CLASS} placeholder="https://…/v1" spellCheck={false} maxLength={2048} required onChange={handleBaseUrlChange} />
             </ConnectionField> :
             <p>OpenAI · <code>https://api.openai.com/v1/chat/completions</code></p>}
           <ConnectionField label={provider === 'openai' ? 'API key' : 'API key (optional)'}>
-            <input {...keyProps} ref={password} name="key" required={provider === 'openai'} data-1p-ignore />
+            <input {...keyProps} ref={password} name="key" required={provider === 'openai'} data-1p-ignore onChange={() => {
+              keyTargetUrlRef.current = baseUrlInput.current?.value.trim() ?? ''
+            }} />
           </ConnectionField>
           <label className="flex items-center gap-2 font-semibold text-ink">
             <input ref={remember} name="remember" type="checkbox" className="accent-accent" disabled={ring !== 'available'} />

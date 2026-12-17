@@ -9,7 +9,11 @@ import SchemaView from '../../studio/src/SchemaView'
 import { defaultSchemaName } from '../../studio/src/schemaNames'
 import { Button, DeleteDialog, ModalDialog } from '../../studio/src/ui'
 import type { ProjectResource } from '../../studio/src/projectNavigation'
-import type { SchemaRevision, SchemaRevisionSummary } from '../../studio/shared/schemaRevision.contract'
+import {
+  extractionSchemaNameLimit,
+  type SchemaRevision,
+  type SchemaRevisionSummary,
+} from '../../studio/shared/schemaRevision.contract'
 import { desktopPreviewWorkbook } from './desktopChat.ts'
 import {
   createDesktopExtractionSchema,
@@ -22,6 +26,7 @@ import {
 import { call } from './native.ts'
 import {
   destination,
+  errorCodeOf,
   explainDesktopError,
   hasOpenJob,
   useSession,
@@ -34,6 +39,9 @@ type Props = {
   projectId: string
   /** Stable `document.id` of the most recently active tab in this project. */
   activeDocumentId: string | null
+  /** Currently selected extraction schema ID across Project and Inspector views. */
+  selectedSchemaId?: string | null
+  onSelectSchema?: (extractionSchemaId: string | null) => void
   openDocument: (documentId: string) => void
   /** Opens a template in a document's Template editor. */
   onOpenTemplate: (extractionSchemaId: string) => void
@@ -44,6 +52,92 @@ type Props = {
   onReprocess: (sourceRevisionId: string) => void
   modelControls: ReactNode
   runs: ReactNode
+}
+
+/** Clamps a workbook/source default template name safely to Desktop's 512-character schema name limit. */
+export function desktopImportedSchemaName(workbookName: string): string {
+  const stem = workbookName.replace(/\.[^./\\]+$/, '').trim()
+  if (!stem) return defaultSchemaName(workbookName)
+  const clamped = stem.slice(0, extractionSchemaNameLimit).trim()
+  return defaultSchemaName(clamped || workbookName)
+}
+
+/**
+ * Resolves the active template for project-level status and batch extraction.
+ * Honors explicit researcher selection first; otherwise prefers the latest approved template
+ * so an unrelated newer draft never hides or hijacks batch extraction.
+ */
+export function resolveSelectedProjectTemplate(
+  schemas: readonly DesktopExtractionSchemaSummary[],
+  selectedSchemaId: string | null | undefined,
+): DesktopExtractionSchemaSummary | null {
+  if (selectedSchemaId) {
+    const matched = schemas.find(item => item.id === selectedSchemaId)
+    if (matched) return matched
+  }
+  let latestApproved: DesktopExtractionSchemaSummary | null = null
+  for (const schema of schemas) {
+    if (!schema.latestStabilisedAt) continue
+    if (!latestApproved || schema.latestStabilisedAt > latestApproved.latestStabilisedAt!) {
+      latestApproved = schema
+    }
+  }
+  return latestApproved ?? schemas[0] ?? null
+}
+
+type ProjectSummary = DesktopWorkspaceState['projects'][number]['summary']
+
+/** Projects the project-level status summary for the chosen/active template in multi-template projects. */
+export function projectSummaryForTemplate(
+  baseSummary: ProjectSummary,
+  data: Pick<DesktopWorkspaceState, 'sources' | 'jobs'>,
+  selectedSchema: DesktopExtractionSchemaSummary | null,
+): ProjectSummary {
+  if (!selectedSchema) return baseSummary
+  const currentSchemaRevisionId = selectedSchema.latestRevisionId
+  const schemaStabilised = Boolean(selectedSchema.latestStabilisedAt)
+  const currentSchemaRevisionReviewed = Boolean(
+    (!schemaStabilised && selectedSchema.hasStabilisedRevision)
+    || (
+      currentSchemaRevisionId
+      && data.jobs.some(
+        job =>
+          job.state === 'complete'
+          && job.version > 0
+          && Boolean(job.reviewed)
+          && job.inputs.schemaRevisionId === currentSchemaRevisionId,
+      )
+    ),
+  )
+  let pendingCount = 0
+  for (const source of data.sources) {
+    const newest = data.jobs.find(job => job.documentId === source.documentId)
+    const upToDate = Boolean(
+      currentSchemaRevisionId
+      && newest?.state === 'complete'
+      && newest.inputs.sourceRevisionId === source.id
+      && newest.inputs.schemaRevisionId === currentSchemaRevisionId,
+    )
+    if (!upToDate) pendingCount += 1
+  }
+  let phase: ProjectSummary['phase'] = baseSummary.phase
+  if (data.sources.length === 0) {
+    phase = 'upload'
+  } else if (!currentSchemaRevisionId) {
+    phase = 'schema'
+  } else if (!schemaStabilised) {
+    phase = currentSchemaRevisionReviewed ? 'approve' : 'pilot'
+  } else {
+    phase = pendingCount > 0 ? 'batch' : 'review'
+  }
+  return {
+    ...baseSummary,
+    phase,
+    currentSchemaRevisionId,
+    schemaStabilised,
+    currentSchemaRevisionReviewed,
+    pendingExtractionSourceDocumentCount: pendingCount,
+  }
 }
 
 export function pendingExtractSource(
@@ -177,10 +271,16 @@ function fallbackSchemaSummaries(
 }
 
 export default function Project({
-  data, projectId, activeDocumentId, openDocument, onOpenTemplate, onRunBatch, onHome, onImport, onReprocess, modelControls, runs,
+  data, projectId, activeDocumentId, selectedSchemaId, onSelectSchema, openDocument, onOpenTemplate, onRunBatch, onHome, onImport, onReprocess, modelControls, runs,
 }: Props) {
   const { work, refresh, connect } = useSession()
   const [tab, setTab] = useState<ProjectResource['tab']>('sources')
+  const [uncontrolledSchemaId, setUncontrolledSchemaId] = useState<string | null>(null)
+  const effectiveSelectedSchemaId = selectedSchemaId !== undefined ? selectedSchemaId : uncontrolledSchemaId
+  const selectSchema = (id: string | null) => {
+    if (selectedSchemaId === undefined) setUncontrolledSchemaId(id)
+    onSelectSchema?.(id)
+  }
   const runsTrigger = useRef<HTMLButtonElement>(null)
   const schemaActionReturnFocus = useRef<HTMLElement>(null)
   const [batchBusy, setBatchBusy] = useState(false)
@@ -219,7 +319,7 @@ export default function Project({
       error => {
         if (!active) return
         // Pre-Wave-2 backends may not register listExtractionSchemas yet: keep fallback summaries quietly.
-        if (error instanceof Error && error.message === 'invalid_request') return
+        if (errorCodeOf(error) === 'invalid_request') return
         setSchemaLoadError(explainDesktopError(error))
       },
     )
@@ -229,12 +329,14 @@ export default function Project({
   const project = data.projects.find(p => p.id === projectId)
   if (!project) return null
   const current = data.sources.find(s => s.documentId === activeDocumentId || s.id === activeDocumentId) ?? data.sources[0]
-  const approvedRevisionId = project.summary.schemaStabilised ? project.summary.currentSchemaRevisionId : null
-  const batchSources = pendingBatchSources(data, approvedRevisionId)
   const extractTarget = destination(data, 'extract')
   const schemas = fetchedSchemas?.projectId === projectId
     ? fetchedSchemas.list
     : fallbackSchemaSummaries(data, projectId)
+  const activeSchema = resolveSelectedProjectTemplate(schemas, effectiveSelectedSchemaId)
+  const effectiveSummary = projectSummaryForTemplate(project.summary, data, activeSchema)
+  const approvedRevisionId = effectiveSummary.schemaStabilised ? effectiveSummary.currentSchemaRevisionId : null
+  const batchSources = pendingBatchSources(data, approvedRevisionId)
 
   async function startBatch() {
     if (batchBusy || !approvedRevisionId || !batchSources.length) return
@@ -290,13 +392,14 @@ export default function Project({
     operationScope: () => ({ projectContextId: projectId, extractionSchemaId: null }),
     snapshot: () => ({ draftVersion: 0, extractionSchemaId: null }),
     async confirmDefinition(definition, workbookName) {
-      await createDesktopExtractionSchema({
+      const created = await createDesktopExtractionSchema({
         projectId,
-        name: defaultSchemaName(workbookName),
+        name: desktopImportedSchemaName(workbookName),
         origin: 'researcher-edit',
         summary: 'Imported from Excel codebook',
         definition: { ...definition, recordScope: null },
       })
+      selectSchema(created.extractionSchemaId)
       setSchemaVersion(v => v + 1)
       refresh?.()
     },
@@ -320,6 +423,7 @@ export default function Project({
       setCreatingTemplate(false)
       setNewName('')
       setNewDescription('')
+      selectSchema(created.extractionSchemaId)
       setSchemaVersion(v => v + 1)
       refresh?.()
       if (data.sources.length > 0) onOpenTemplate(created.extractionSchemaId)
@@ -355,7 +459,7 @@ export default function Project({
               <input
                 type="text"
                 required
-                maxLength={120}
+                maxLength={extractionSchemaNameLimit}
                 value={newName}
                 onChange={event => setNewName(event.target.value)}
                 placeholder="e.g. Correspondence records"
@@ -407,6 +511,7 @@ export default function Project({
                 : []
               const latestRevision = orderedRevisions[0]
               const previousRevision = orderedRevisions[1]
+              const isSelected = activeSchema?.id === schema.id
               return (
                 <li className="px-1 py-3" key={schema.id}>
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -433,15 +538,22 @@ export default function Project({
                         }}
                       />
                     </div>
-                    <span
-                      className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${
-                        schema.latestStabilisedAt
-                          ? 'bg-green/10 text-green'
-                          : 'bg-accent-soft text-accent'
-                      }`}
-                    >
-                      {schema.latestStabilisedAt ? 'Approved' : 'Not approved yet'}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {isSelected && schemas.length > 1 && (
+                        <span className="rounded-full bg-surface-muted px-1.5 py-0.5 text-[9.5px] font-semibold text-ink">
+                          Active
+                        </span>
+                      )}
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                          schema.latestStabilisedAt
+                            ? 'bg-green/10 text-green'
+                            : 'bg-accent-soft text-accent'
+                        }`}
+                      >
+                        {schema.latestStabilisedAt ? 'Approved' : 'Not approved yet'}
+                      </span>
+                    </div>
                   </div>
                   <dl className="mt-1 flex flex-wrap gap-3 text-[11px] text-ink-faint">
                     <div>
@@ -466,10 +578,22 @@ export default function Project({
                     </div>
                   </dl>
                   <div className="mt-1.5 flex flex-wrap items-center gap-3">
+                    {schemas.length > 1 && !isSelected && (
+                      <button
+                        type="button"
+                        onClick={() => selectSchema(schema.id)}
+                        className="cursor-pointer text-[11px] font-semibold text-accent hover:underline"
+                      >
+                        Select
+                      </button>
+                    )}
                     {data.sources.length > 0 && (
                       <button
                         type="button"
-                        onClick={() => onOpenTemplate(schema.id)}
+                        onClick={() => {
+                          selectSchema(schema.id)
+                          onOpenTemplate(schema.id)
+                        }}
                         className="cursor-pointer text-[11px] font-semibold text-accent hover:underline"
                       >
                         Open
@@ -630,7 +754,7 @@ export default function Project({
       runsTrigger={runsTrigger}
       status={
         <ProjectStatusView
-          summary={project.summary}
+          summary={effectiveSummary}
           onContinue={current ? () => openDocument(current.documentId) : null}
           batch={{
             upload: onImport,
@@ -638,12 +762,31 @@ export default function Project({
               <Button variant="positive" size="md" disabled={batchBusy || Boolean(workflow.waiting)} onClick={() => void startBatch()}>
                 {batchBusy ? 'Starting batch…' : 'Run extraction'}
               </Button>
-              {project.summary.extractionCount > 0 && <Button variant="secondary" size="md" onClick={showRuns}>View runs</Button>}
+              {effectiveSummary.extractionCount > 0 && <Button variant="secondary" size="md" onClick={showRuns}>View runs</Button>}
             </> : (
               <Button variant="positive" size="md" onClick={showRuns}>View runs</Button>
             ),
           }}
         >
+          {schemas.length > 1 && (
+            <div className="flex flex-wrap items-center gap-2 text-compact text-ink-muted">
+              <label className="flex min-w-0 items-center gap-2">
+                <span className="shrink-0 font-semibold text-ink">Active template</span>
+                <select
+                  aria-label="Active template"
+                  className="min-w-0 max-w-full rounded-control border border-line-strong bg-canvas px-2 py-1 text-compact text-ink outline-none focus-visible:border-accent"
+                  value={activeSchema?.id ?? ''}
+                  onChange={event => selectSchema(event.target.value || null)}
+                >
+                  {schemas.map(schema => (
+                    <option key={schema.id} value={schema.id}>
+                      {schema.name}{schema.latestStabilisedAt ? ' (Approved)' : ' (Draft)'}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          )}
           {batchError && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-danger/30 bg-danger-soft px-3 py-2 text-compact text-danger" role="alert">
               <span className="[overflow-wrap:anywhere]">{batchError}</span>
@@ -687,6 +830,7 @@ export default function Project({
           onConfirm={async () => {
             try {
               await deleteDesktopExtractionSchema(deletingSchema.id)
+              if (deletingSchema.id === effectiveSelectedSchemaId) selectSchema(null)
               setFetchedSchemas(curr =>
                 curr?.projectId === projectId
                   ? { ...curr, list: curr.list.filter(item => item.id !== deletingSchema.id) }

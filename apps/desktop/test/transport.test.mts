@@ -987,3 +987,64 @@ test('createCodexAuthController preserves codex_platform_blocked across status, 
   await assert.rejects(blockedCtrl.logout(), (err: Error) => err.message === 'codex_platform_blocked')
   await blockedCtrl.dispose()
 })
+
+test('probe succeeds via prompt-only fallback after explicit 400/422 response_format refusal while keeping hidden check strict when accepted', async (t) => {
+  resetTransportCapabilityCaches()
+  const bodies: Record<string, unknown>[] = []
+  let mode: 'ok' | 'bad-check' = 'ok'
+
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    bodies.push(body)
+    if ('truncate' in body || 'chat_template_kwargs' in body) {
+      return new Response(
+        JSON.stringify({ error: { message: 'Unknown parameter: chat_template_kwargs' } }),
+        { status: 422 },
+      )
+    }
+    if (body.response_format) {
+      return new Response(
+        JSON.stringify({ error: { message: 'response_format json_schema is not supported by this server' } }),
+        { status: 400 },
+      )
+    }
+    const sys = String(body.messages[0].content)
+    const match = /"enum":\["([a-f0-9]{32})"\]/.exec(sys)
+    assert.ok(match, 'prompt-only probe retry must include the challenge schema in system prompt')
+    const check = mode === 'ok' ? match[1] : '0'.repeat(32)
+    return Response.json({
+      model: body.model,
+      choices: [{ message: { content: '```json\n' + JSON.stringify({ title: 'Atlante', check }) + '\n```' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 95, completion_tokens: 20 },
+    })
+  })
+
+  const promptOnlyCfg = {
+    ...config,
+    providerId: 'openai-compatible' as const,
+    id: 'prompt-only-probe-model',
+    baseUrl: 'http://127.0.0.1:18080/v1',
+  }
+
+  // First probe: drops extra kwargs (422), then drops response_format (400), then succeeds in prompt-only mode.
+  await probe(promptOnlyCfg)
+  assert.equal(bodies.length, 3)
+  // Attempt 1 & 2 (with response_format) NEVER leak the hidden challenge token into messages.
+  const firstCheck = (bodies[0]!.response_format as any).json_schema.schema.properties.check.enum[0]
+  assert.equal(JSON.stringify(bodies[0]!.messages).includes(firstCheck), false)
+  assert.equal(JSON.stringify(bodies[1]!.messages).includes(firstCheck), false)
+  // Attempt 3 omits response_format and embeds the challenge schema for prompt-only fallback.
+  assert.equal(bodies[2]!.response_format, undefined)
+  assert.ok(JSON.stringify(bodies[2]!.messages).includes(firstCheck))
+
+  // Cached: second probe uses prompt-only directly in 1 request.
+  bodies.length = 0
+  await probe(promptOnlyCfg)
+  assert.equal(bodies.length, 1)
+  assert.equal(bodies[0]!.response_format, undefined)
+
+  // Prompt-only probe still rejects a wrong challenge token.
+  mode = 'bad-check'
+  await assert.rejects(probe(promptOnlyCfg), /incompatible_schema/)
+  resetTransportCapabilityCaches()
+})

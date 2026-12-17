@@ -16,9 +16,8 @@ import { RailLayout, RailPanel, WorkflowCard, type RailView } from '../../studio
 import RailChat, { type RailChatProps } from '../../studio/src/RailChat'
 import RegenerateDialog from '../../studio/src/RegenerateDialog'
 import SchemaPanel from '../../studio/src/SchemaPanel'
-import { templateRunBlocker, type SchemaEditorSnapshot } from '../../studio/src/currentSchemaRevision'
+import { templateRunBlocker, type SchemaEditorController, type SchemaEditorSnapshot } from '../../studio/src/currentSchemaRevision'
 import ApproveSchemaDialog from '../../studio/src/projectContexts/ApproveSchemaDialog'
-import { defaultSchemaName } from '../../studio/src/schemaNames'
 import type { SelectionChannel } from '../../studio/src/selectionChannel'
 import { Button } from '../../studio/src/ui'
 import { PlayGlyph, RegenerateTemplateGlyph, RerunExtractionGlyph, StopGlyph } from '../../studio/src/ui/icons'
@@ -36,8 +35,14 @@ import {
   renameDesktopExtractionSchema,
   stabiliseDesktopSchemaRevision,
   useDesktopSchemaRevision,
+  type DesktopInvoke,
 } from './desktopSchema.ts'
 import { call } from './native.ts'
+import {
+  desktopImportedSchemaName,
+  projectSummaryForTemplate,
+  resolveSelectedProjectTemplate,
+} from './Project.tsx'
 import Review, { type Mark } from './Review.tsx'
 import {
   destination,
@@ -68,6 +73,106 @@ type WorkflowAction = {
 
 const actionVariant = { positive: 'positive', secondary: 'secondary', danger: 'outline-danger' } as const
 const ACTIVE_STATUSES: ReadonlySet<string> = new Set(['QUEUED', 'RUNNING', 'PAUSING', 'STOPPING'])
+const ACTIVE_BATCH_STOPPABLE_STATUSES: ReadonlySet<string> = new Set(['RUNNING', 'QUEUED', 'PAUSING'])
+
+export function computeResultsReadOnly(
+  shown: Pick<DesktopJobSummary, 'id'> | undefined,
+  latestJob: Pick<DesktopJobSummary, 'id'> | undefined,
+  historicalResultsReadOnly: boolean,
+): boolean {
+  return Boolean((shown && latestJob && shown.id !== latestJob.id) || historicalResultsReadOnly)
+}
+
+export function resolveCorrectionTarget(
+  shown: Pick<DesktopJobSummary, 'id' | 'version'> | undefined,
+  latestJob: Pick<DesktopJobSummary, 'id'> | undefined,
+  historicalResultsReadOnly: boolean,
+): { extractionId: string; snapshotVersion: number } | null {
+  if (!shown || shown.version <= 0) return null
+  if (computeResultsReadOnly(shown, latestJob, historicalResultsReadOnly)) return null
+  return { extractionId: shown.id, snapshotVersion: shown.version }
+}
+
+/**
+ * Selects strictly the active batch/pilot jobs (`RUNNING`/`QUEUED`/`PAUSING`) that
+ * "Stop batch extraction" should stop, scoped to the active `batchId` when present so
+ * unrelated earlier paused, interrupted, or failed pilot/batch jobs keep their resumability.
+ */
+export function stoppableActiveBatchJobs(jobs: readonly DesktopJobSummary[]): DesktopJobSummary[] {
+  const active = jobs.filter(
+    j =>
+      (j.inputs.mode === 'batch' || j.inputs.mode === 'sample')
+      && jobControls(j).canStop
+      && ACTIVE_BATCH_STOPPABLE_STATUSES.has(jobStatus(j)),
+  )
+  if (active.length === 0) return []
+  const lead = active[0]!
+  if (lead.inputs.batchId) {
+    return active.filter(j => j.inputs.batchId === lead.inputs.batchId)
+  }
+  return active.filter(
+    j =>
+      !j.inputs.batchId
+      && j.inputs.mode === lead.inputs.mode
+      && j.inputs.schemaRevisionId === lead.inputs.schemaRevisionId,
+  )
+}
+
+/**
+ * Generates or regenerates a Desktop template. Before regenerating an existing template,
+ * flushes any pending debounced autosave (`schema.prepareUse()`) so recently edited
+ * researcher-authored field notes are saved before the backend reads `baseRevisionId`.
+ */
+export async function runDesktopSchemaGeneration(options: {
+  schema: SchemaEditorController
+  projectId: string
+  sourceRevisionId: string
+  instruction: string
+  operationId?: string
+  invoke?: DesktopInvoke
+}): Promise<{ hadSchema: boolean; createdSchemaId: string | null }> {
+  const { schema, projectId, sourceRevisionId, instruction, invoke = call } = options
+  const snap = schema.snapshot()
+  const hadSchema = snap.extractionSchemaId !== null
+  let baseExtractionSchemaId: string | undefined
+  let baseRevisionId: string | undefined
+  let baseRecordScope = snap.recordScope
+
+  if (hadSchema) {
+    const prepared = await schema.prepareUse()
+    baseExtractionSchemaId = prepared.extractionSchemaId
+    baseRevisionId = prepared.schemaRevisionId
+    baseRecordScope = prepared.recordScope
+  }
+
+  const operationId = options.operationId ?? crypto.randomUUID()
+  await schema.generate(
+    async (signal, declareSourceCoverage, declareFieldDescriptions) => {
+      const generated = await desktopGenerateSchema(
+        {
+          projectId,
+          sourceRevisionIds: [sourceRevisionId],
+          instructions: instruction,
+          extractionSchemaId: baseExtractionSchemaId,
+          baseRevisionId,
+          recordScope: baseRecordScope ?? schema.snapshot().recordScope,
+          operationId,
+          signal,
+        },
+        invoke,
+      )
+      declareSourceCoverage(generated.sourceCoverage)
+      declareFieldDescriptions(generated.fieldDescriptions)
+      return generated.template
+    },
+    { cancel: () => invoke<void>('cancelOperation', { operationId }).catch(() => {}) },
+  )
+
+  return {
+    hadSchema,
+    createdSchemaId: !hadSchema ? schema.snapshot().extractionSchemaId : null,
+  }
+}
 
 function toExecutionStatus(job: JobSummary): ExtractionExecutionStatus {
   const status = jobStatus(job)
@@ -192,7 +297,9 @@ export function buildDesktopProjectGuide(options: {
   const grouped = new Map<string, Array<DesktopJobSummary & { documentId: string }>>()
   for (const job of jobs) {
     if ((job.inputs.mode !== 'sample' && job.inputs.mode !== 'batch') || !job.documentId) continue
-    const key = `${job.inputs.mode}:${job.inputs.schemaRevisionId}`
+    const key = job.inputs.batchId
+      ? `batch:${job.inputs.batchId}`
+      : `${job.inputs.mode}:${job.inputs.schemaRevisionId}`
     let bucket = grouped.get(key)
     if (!bucket) {
       bucket = []
@@ -260,9 +367,7 @@ export function resolveOpenRevision(
   initialRevision: Parameters<typeof useDesktopSchemaRevision>[0]['initialRevision']
 } {
   const summaries = data.extractionSchemas ?? []
-  const summary = (selectedExtractionSchemaId
-    ? summaries.find(item => item.id === selectedExtractionSchemaId)
-    : summaries[0]) ?? null
+  const summary = resolveSelectedProjectTemplate(summaries, selectedExtractionSchemaId)
 
   let row: DesktopSchemaRecord | null = null
   if (summary?.latestRevisionId) {
@@ -309,14 +414,14 @@ export type InspectorProps = {
   projectName: string
   source: DesktopWorkspaceState['sources'][number]
   view: InspectorView
-  onView: (view: InspectorView) => void
+  onView: (view: InspectorView, jobId?: string) => void
   selectedSchemaId: string | null
   onSelectSchema: (extractionSchemaId: string | null) => void
   job?: DesktopJobSummary
   latestJob?: DesktopJobSummary
   selection: SelectionChannel
   mark: (m?: Mark) => void
-  onAdmit: (mode: 'single' | 'sample' | 'batch', schemaRevisionId: string, sourceIds: readonly string[]) => Promise<void>
+  onAdmit: (mode: 'single' | 'sample' | 'batch', schemaRevisionId: string, sourceIds: readonly string[]) => Promise<string | undefined>
   onControl: (job: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop') => Promise<void>
   onOpenDocument: (documentId: string, jobId?: string) => void
   onOpenProject: () => void
@@ -361,7 +466,17 @@ export default function Inspector({
   const schemaReady = schemaSnap.view === 'editing'
 
   const shown = job ?? latestJob
-  const readOnly = Boolean(shown && latestJob && shown.id !== latestJob.id)
+  const [readOnlyCutJobId, setReadOnlyCutJobId] = useState<string | null>(null)
+  const historicalResultsReadOnly = Boolean(shown && readOnlyCutJobId === shown.id)
+  const readOnly = computeResultsReadOnly(shown, latestJob, historicalResultsReadOnly)
+  const shownJobId = shown?.id
+  const handleReviewReadOnlyChange = useCallback(
+    (nextReadOnly: boolean) => {
+      const currentId = shownJobId ?? null
+      setReadOnlyCutJobId(current => (nextReadOnly ? currentId : current === currentId ? null : current))
+    },
+    [shownJobId],
+  )
 
   const latestJobRef = useRef(latestJob)
   useEffect(() => { latestJobRef.current = latestJob })
@@ -397,11 +512,15 @@ export default function Inspector({
 
   const [reviewRefreshKey, setReviewRefreshKey] = useState(0)
   const [activePage, setActivePage] = useState<Page | undefined>()
+  const shownVersion = shown?.version
+  const latestJobId = latestJob?.id
   const correctionTarget = useMemo(
-    () => (shown && shown.version > 0 && !readOnly
-      ? { extractionId: shown.id, snapshotVersion: shown.version }
-      : null),
-    [shown, readOnly],
+    () => resolveCorrectionTarget(
+      shownJobId !== undefined && shownVersion !== undefined ? { id: shownJobId, version: shownVersion } : undefined,
+      latestJobId !== undefined ? { id: latestJobId } : undefined,
+      historicalResultsReadOnly,
+    ),
+    [shownJobId, shownVersion, latestJobId, historicalResultsReadOnly],
   )
   const correctionsTransport = useMemo(() => desktopResultCorrectionsTransport({ projectId }), [projectId])
   const proposeTemplateChangeRef = useRef(chat.proposeTemplateChange)
@@ -431,7 +550,7 @@ export default function Inspector({
     [pendingCorrections],
   )
 
-  const handleViewChange = useCallback((nextView: RailView) => {
+  const handleViewChange = useCallback((nextView: RailView, targetJobId?: string) => {
     if (nextView !== 'schema') {
       const current = schema.snapshot()
       if (current.historicalPreview !== null || current.previewingRevisionId !== null) {
@@ -439,7 +558,7 @@ export default function Inspector({
       }
     }
     if (nextView === 'chat' || nextView === 'schema' || nextView === 'results' || nextView === 'history') {
-      onView(nextView)
+      onView(nextView, targetJobId)
     }
   }, [onView, schema])
 
@@ -484,6 +603,7 @@ export default function Inspector({
   const [actionError, setActionError] = useState<string | null>(null)
 
   const previewWorkbook = useMemo(() => desktopPreviewWorkbook(), [])
+  const chatTarget = destination(data, 'chat')
   const schemaTarget = destination(data, 'schema')
   const extractTarget = destination(data, 'extract')
   const latestControls = latestJob ? jobControls(latestJob) : null
@@ -507,36 +627,21 @@ export default function Inspector({
       return
     }
     setActionError(null)
-    const snap = schema.snapshot()
-    const hadSchema = snap.extractionSchemaId !== null
-    const acknowledged = snap.save?.acknowledged ?? null
-    const operationId = crypto.randomUUID()
-    await schema.generate(
-      async (signal, declareSourceCoverage, declareFieldDescriptions) => {
-        const generated = await desktopGenerateSchema({
-          projectId,
-          sourceRevisionIds: [source.id],
-          instructions: instruction,
-          extractionSchemaId: acknowledged?.extractionSchemaId,
-          baseRevisionId: acknowledged?.schemaRevisionId,
-          recordScope: schema.snapshot().recordScope,
-          operationId,
-          signal,
-        })
-        declareSourceCoverage(generated.sourceCoverage)
-        declareFieldDescriptions(generated.fieldDescriptions)
-        return generated.template
-      },
-      { cancel: () => call<void>('cancelOperation', { operationId }).catch(() => {}) },
-    )
-    if (!hadSchema) {
-      const createdId = schema.snapshot().extractionSchemaId
-      if (createdId) {
-        onSelectSchema(createdId)
-        await renameDesktopExtractionSchema(createdId, defaultSchemaName(source.name)).catch(() => {})
+    try {
+      const { hadSchema, createdSchemaId } = await runDesktopSchemaGeneration({
+        schema,
+        projectId,
+        sourceRevisionId: source.id,
+        instruction,
+      })
+      if (!hadSchema && createdSchemaId) {
+        onSelectSchema(createdSchemaId)
+        await renameDesktopExtractionSchema(createdSchemaId, desktopImportedSchemaName(source.name)).catch(() => {})
       }
+      refresh?.()
+    } catch (reason) {
+      setActionError(explainDesktopError(reason))
     }
-    refresh?.()
   }
 
   async function runSingleExtraction() {
@@ -561,8 +666,8 @@ export default function Inspector({
       if (prepared.recordScope === null) {
         throw new Error('Choose one record or many in the template header before running.')
       }
-      await onAdmit('single', prepared.schemaRevisionId, [source.id])
-      handleViewChange('results')
+      const admittedJobId = await onAdmit('single', prepared.schemaRevisionId, [source.id])
+      handleViewChange('results', admittedJobId)
     } catch (reason) {
       setActionError(explainDesktopError(reason))
     } finally {
@@ -602,9 +707,7 @@ export default function Inspector({
     setProjectBusy(true)
     setProjectError(null)
     try {
-      const runningBatchJobs = data.jobs.filter(
-        j => (j.inputs.mode === 'batch' || j.inputs.mode === 'sample') && !jobControls(j).terminal,
-      )
+      const runningBatchJobs = stoppableActiveBatchJobs(data.jobs)
       for (const batchJob of runningBatchJobs) {
         await call('control', { id: batchJob.id, intent: 'STOP' })
       }
@@ -722,11 +825,15 @@ export default function Inspector({
   const actions = [generateAction, runAction].filter((a): a is WorkflowAction => a !== null)
 
   const projectRecord = data.projects.find(p => p.id === projectId)
+  const effectiveProjectSummary = useMemo(
+    () => (projectRecord ? projectSummaryForTemplate(projectRecord.summary, data, schemaSummary) : null),
+    [projectRecord, data, schemaSummary],
+  )
   const isApproved = Boolean(schemaSnap.save?.acknowledged.stabilisedAt ?? schemaRow?.approved ?? schemaSummary?.latestStabilisedAt)
   const reapproval = Boolean(schemaSummary?.hasStabilisedRevision)
 
   const projectGuide: RailChatProps['project'] = useMemo(() => {
-    if (!projectRecord) return null
+    if (!projectRecord || !effectiveProjectSummary) return null
     const { latest, batches } = buildDesktopProjectGuide({
       projectId,
       sources: data.sources,
@@ -739,7 +846,7 @@ export default function Inspector({
     })
     return {
       guide: {
-        summary: { ...projectRecord.summary, lastActivityAt: '' },
+        summary: { ...effectiveProjectSummary, lastActivityAt: '' },
         documents: data.sources.map(s => ({ id: s.documentId, name: s.name })),
         currentDocumentId: source.documentId,
         batches,
@@ -756,12 +863,12 @@ export default function Inspector({
       id: projectId,
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectRecord, data.sources, data.jobs, data.schemas, data.extractionSchemas, source.documentId, shown?.id, activePage?.finalized, activePage?.revision, projectBusy, approvingSchema, projectError, projectId, onOpenDocument, onOpenProject])
+  }, [projectRecord, effectiveProjectSummary, data.sources, data.jobs, data.schemas, data.extractionSchemas, source.documentId, shown?.id, activePage?.finalized, activePage?.revision, projectBusy, approvingSchema, projectError, projectId, onOpenDocument, onOpenProject])
 
   const shownControls = shown ? jobControls(shown) : null
   const approveRevisionId = schemaSnap.extractableSchemaRevisionId
-    ?? projectRecord?.summary.currentSchemaRevisionId
     ?? schemaRow?.id
+    ?? schemaSummary?.latestRevisionId
     ?? null
   const effectiveSchemaName = schemaSnap.schemaName ?? schemaSummary?.name ?? null
   const latestProgress = latestJob
@@ -864,11 +971,13 @@ export default function Inspector({
         {open && (!schemaTarget || !extractTarget) && (
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-accent-ghost px-3 py-2" role="status">
             <p className="m-0 min-w-0 text-compact text-ink [overflow-wrap:anywhere]">
-              {!extractTarget && !schemaTarget
+              {!extractTarget && !schemaTarget && !chatTarget
                 ? 'Configure a model connection to generate templates, chat, and extract.'
-                : !schemaTarget
-                  ? 'Configure a model for chat and template suggestions.'
-                  : 'Configure an extraction model to run extractions.'}
+                : !schemaTarget && chatTarget
+                  ? 'Configure a model for template suggestions.'
+                  : !schemaTarget
+                    ? 'Configure a model for chat and template suggestions.'
+                    : 'Configure an extraction model to run extractions.'}
             </p>
             <Button size="sm" onClick={connect}>Configure models</Button>
           </div>
@@ -941,9 +1050,10 @@ export default function Inspector({
               selection={selection}
               headerSlot={headerSlot}
               controls={resultsControls}
-              proposed={proposed}
+              proposed={readOnly ? null : proposed}
               refreshKey={reviewRefreshKey}
               onPageChange={setActivePage}
+              onReadOnlyChange={handleReviewReadOnlyChange}
               onFinalize={() => refresh?.()}
             />
           ) : (
@@ -1018,12 +1128,12 @@ export default function Inspector({
         )}
       </RailLayout>
 
-      {approvingSchema && projectRecord && approveRevisionId && (
+      {approvingSchema && projectRecord && effectiveProjectSummary && approveRevisionId && (
         <ApproveSchemaDialog
           projectContextId={projectId}
           schemaRevisionId={approveRevisionId}
           reapproval={reapproval}
-          pendingExtractionCount={projectRecord.summary.pendingExtractionSourceDocumentCount}
+          pendingExtractionCount={effectiveProjectSummary.pendingExtractionSourceDocumentCount}
           onStabilise={async () => {
             try {
               await stabiliseDesktopSchemaRevision(approveRevisionId)
@@ -1033,6 +1143,7 @@ export default function Inspector({
           }}
           onApproved={() => {
             setApprovingSchema(false)
+            if (activeExtractionSchemaId) onSelectSchema(activeExtractionSchemaId)
             refresh?.()
           }}
           onDismiss={() => setApprovingSchema(false)}

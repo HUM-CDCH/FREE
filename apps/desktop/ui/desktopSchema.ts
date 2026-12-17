@@ -12,7 +12,7 @@ import type { AcknowledgedSchemaRevision } from '../../studio/src/schemaSaveCoor
 import { SchemaRevisionConflictError } from '../../studio/src/schemaRevisions'
 import { useSchemaEditorController } from '../../studio/src/useCurrentSchemaRevision'
 import { call } from './native.ts'
-import { explainDesktopError, type DesktopExtractionSchemaSummary } from './session.ts'
+import { errorCodeOf, explainDesktopError, type DesktopExtractionSchemaSummary } from './session.ts'
 
 export type DesktopInvoke = <T>(method: string, params?: object) => Promise<T>
 
@@ -228,7 +228,7 @@ export function createDesktopSchemaPersistence(
         options.onMutated?.(revision)
         return revision
       } catch (reason) {
-        if (reason instanceof Error && reason.message === 'revision_conflict') {
+        if (errorCodeOf(reason) === 'revision_conflict') {
           const head = await fetchLatestHead(latestSchemaId, signal)
           if (head) throw new SchemaRevisionConflictError(head.revision)
         }
@@ -277,7 +277,7 @@ export function createDesktopSchemaPersistence(
         options.onMutated?.(revision)
         return revision
       } catch (reason) {
-        if (reason instanceof Error && reason.message === 'revision_conflict') {
+        if (errorCodeOf(reason) === 'revision_conflict') {
           const head = await fetchLatestHead(extractionSchemaId)
           if (head) throw new SchemaRevisionConflictError(head.revision)
         }

@@ -24,7 +24,7 @@ import type { Target } from '../src/connections.ts'
 import type { Decision, Page } from '../src/reviews.ts'
 import type { DesktopInvoke } from './desktopSchema.ts'
 import { call } from './native.ts'
-import { explainDesktopError } from './session.ts'
+import { errorCodeOf, explainDesktopError } from './session.ts'
 
 export function makeAbortError(): Error {
   return typeof DOMException !== 'undefined'
@@ -33,10 +33,8 @@ export function makeAbortError(): Error {
 }
 
 export function isCancelledError(reason: unknown): boolean {
-  if (reason instanceof Error) {
-    return reason.name === 'AbortError' || reason.message === 'cancelled'
-  }
-  return String(reason) === 'cancelled'
+  if (reason instanceof Error && reason.name === 'AbortError') return true
+  return errorCodeOf(reason) === 'cancelled'
 }
 
 /**
@@ -63,7 +61,8 @@ export async function runCancellableOperation<T>(
     : null
   const work = run().catch((reason) => {
     if (isCancelledError(reason)) throw makeAbortError()
-    throw new Error(explainDesktopError(reason))
+    const code = errorCodeOf(reason)
+    throw Object.assign(new Error(explainDesktopError(reason)), { code })
   })
   try {
     return abortPromise ? await Promise.race([work, abortPromise]) : await work
@@ -157,7 +156,7 @@ export function desktopSchemaChatTransport(options: {
             ? { activeSourceRevisionId: context.sourceRepresentationRevisionId }
             : {}),
           ...(offer ? { offer } : {}),
-          ...(direct ? { direct } : {}),
+          direct: Boolean(direct),
           ...(where ? { where } : {}),
           operationId,
         }),
@@ -236,19 +235,31 @@ export function desktopResultCorrectionsTransport(options: {
     },
     async saveValue(proposal, correction) {
       // Desktop Reviews.decide checks monotonic project-wide revision; read current page and verify
-      // the target value's own revision before committing so multi-correction batches succeed cleanly.
-      const page = await invoke<Page>('review', {
+      // the target value's own revision (including PENDING Undo rows in `decisionRevisions`) before
+      // committing so multi-correction batches succeed cleanly without overwriting newer decisions.
+      const page = await invoke<Page & { decisionRevisions?: Record<string, number> }>('review', {
         id: proposal.extractionId,
         version: proposal.snapshotVersion,
       })
       const targetValue = page.values.find(value => value.id === correction.valueId)
       if (!targetValue) throw new Error('Value is no longer present in this snapshot.')
-      const lastCorrection = targetValue.correction ?? targetValue.historicalCorrection
-      const currentValueRevision =
-        lastCorrection && typeof lastCorrection === 'object' && 'revision' in lastCorrection && typeof lastCorrection.revision === 'number'
-          ? lastCorrection.revision
+      const projectedRevision =
+        targetValue.correction && typeof targetValue.correction === 'object' && 'revision' in targetValue.correction && typeof targetValue.correction.revision === 'number'
+          ? targetValue.correction.revision
           : 0
-      if (currentValueRevision > correction.expectedRevision) {
+      const historicalRevision =
+        targetValue.historicalCorrection && typeof targetValue.historicalCorrection === 'object' && 'revision' in targetValue.historicalCorrection && typeof targetValue.historicalCorrection.revision === 'number'
+          ? targetValue.historicalCorrection.revision
+          : 0
+      const hasDecisionRevisions = page.decisionRevisions !== undefined
+      const recordedDecisionRevision =
+        hasDecisionRevisions && typeof page.decisionRevisions![correction.valueId] === 'number'
+          ? page.decisionRevisions![correction.valueId]!
+          : 0
+      const currentValueRevision = Math.max(projectedRevision, historicalRevision, recordedDecisionRevision)
+      const wasUndoneWithoutMap =
+        !hasDecisionRevisions && correction.expectedRevision > 0 && projectedRevision === 0 && historicalRevision === 0
+      if (currentValueRevision > correction.expectedRevision || wasUndoneWithoutMap) {
         throw new Error('Another view saved a newer correction.')
       }
       const decision: Decision = correction.action === 'EDITED'

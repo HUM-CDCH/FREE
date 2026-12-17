@@ -5,38 +5,115 @@ import { displayName } from './library.ts'
 type Summary = Omit<ProjectContextActivitySummary, 'lastActivityAt'>
 type Batch = NonNullable<Summary['runningBatch']>
 
+export type SchemaStatusSummary = {
+  extractionSchemaId: string
+  latestRevisionId: string
+  latestRevisionNumber: number
+  approved: boolean
+  stabilisedAt: string | null
+  reviewed: boolean
+  hasStabilisedSibling: boolean
+  pendingExtractionSourceDocumentCount: number
+  phase: Summary['phase']
+}
+
+export type DirectoryProject = {
+  id: string
+  name: string
+  sourceDocumentCount: number
+  summary: Summary
+  schemaSummaries?: SchemaStatusSummary[]
+}
+
+type SchemaHead = {
+  extractionSchemaId: string
+  schemaId: string
+  revisionNumber: number
+  ordinal: number
+  approved: boolean
+  stabilisedAt: string | null
+  hasStabilisedSibling: boolean
+}
+
+function phaseOf(
+  sourceDocumentCount: number,
+  hasSchema: boolean,
+  approved: boolean,
+  reviewed: boolean,
+  pendingCount: number,
+): Summary['phase'] {
+  if (!sourceDocumentCount) return 'upload'
+  if (!hasSchema) return 'schema'
+  if (!approved) return reviewed ? 'approve' : 'pilot'
+  return pendingCount ? 'batch' : 'review'
+}
+
 export function directory(db: DatabaseSync) {
-  const projects = db.prepare(`
-    SELECT p.id, p.name, r.id AS schemaId, r.approved,
-      CASE WHEN r.extractionSchemaId IS NOT NULL THEN EXISTS(
-        SELECT 1 FROM schema_revision s2
-        WHERE s2.extractionSchemaId = r.extractionSchemaId AND s2.approved = 1
-      ) ELSE 0 END AS hasStabilisedSibling
-    FROM project p LEFT JOIN schema_revision r ON r.ordinal=(
-      SELECT max(ordinal) FROM schema_revision WHERE projectId=p.id)
-    ORDER BY p.rowid`).all().map(row => ({
+  const projects: DirectoryProject[] = db.prepare('SELECT id, name FROM project ORDER BY rowid').all().map(row => ({
     id: String(row.id), name: String(row.name), sourceDocumentCount: 0,
     summary: {
       phase: 'upload', extractionCount: 0, extractedSourceDocumentCount: 0,
       reviewedSourceDocumentCount: 0, staleSourceDocumentCount: 0, pendingExtractionSourceDocumentCount: 0,
-      currentSchemaRevisionId: row.schemaId as string | null, schemaStabilised: !!row.approved,
-      currentSchemaRevisionReviewed: !row.approved && !!row.hasStabilisedSibling, runningBatch: null,
-    } as Summary,
+      currentSchemaRevisionId: null, schemaStabilised: false,
+      currentSchemaRevisionReviewed: false, runningBatch: null,
+    },
+    schemaSummaries: [],
   }))
   const index = new Map(projects.map(project => [project.id, {
-    project, batches: new Map<string, { active: boolean; progress: Batch }>(),
+    project,
+    batches: new Map<string, { active: boolean; progress: Batch }>(),
+    heads: [] as SchemaHead[],
+    reviewedSchemaIds: new Set<string>(),
+    docIds: [] as string[],
   }]))
-  const documents = new Map<string, { current: string; seen: boolean; extracted: boolean }>()
+
+  const headRows = db.prepare(`
+    SELECT r.projectId, r.extractionSchemaId, r.id AS schemaId, r.revisionNumber, r.ordinal, r.approved, r.stabilisedAt,
+      EXISTS(
+        SELECT 1 FROM schema_revision s2
+        WHERE s2.extractionSchemaId = r.extractionSchemaId AND s2.approved = 1
+      ) AS hasStabilisedSibling
+    FROM schema_revision r
+    WHERE r.revisionNumber = (
+      SELECT max(r2.revisionNumber) FROM schema_revision r2
+      WHERE r2.extractionSchemaId = r.extractionSchemaId
+    )
+    ORDER BY r.ordinal DESC
+  `).all()
+  for (const row of headRows) {
+    const entry = index.get(String(row.projectId))
+    if (!entry) continue
+    entry.heads.push({
+      extractionSchemaId: String(row.extractionSchemaId),
+      schemaId: String(row.schemaId),
+      revisionNumber: Number(row.revisionNumber),
+      ordinal: Number(row.ordinal),
+      approved: Boolean(row.approved),
+      stabilisedAt: row.stabilisedAt == null ? null : String(row.stabilisedAt),
+      hasStabilisedSibling: Boolean(row.hasStabilisedSibling),
+    })
+  }
+
+  const documents = new Map<string, {
+    current: string
+    seen: boolean
+    extracted: boolean
+    newestCompleteSource: string | null
+    newestCompleteSchemaId: string | null
+  }>()
   const projectSources = db.prepare(`
     SELECT d.projectId,d.name,d.id AS documentId,s.id
     FROM document d JOIN source_revision s ON s.ordinal=(
       SELECT max(ordinal) FROM source_revision WHERE documentId=d.id)
     ORDER BY d.rowid`).all().map(row => {
     const projectId = String(row.projectId), documentId = String(row.documentId), id = String(row.id)
-    const { project } = index.get(projectId)!
-    project.sourceDocumentCount++
-    project.summary.pendingExtractionSourceDocumentCount++
-    documents.set(documentId, { current: id, seen: false, extracted: false })
+    const entry = index.get(projectId)!
+    entry.project.sourceDocumentCount++
+    entry.docIds.push(documentId)
+    documents.set(documentId, {
+      current: id, seen: false, extracted: false,
+      newestCompleteSource: null, newestCompleteSchemaId: null,
+    })
     return { projectId, documentId, id, name: displayName(String(row.name)) }
   })
 
@@ -57,7 +134,7 @@ export function directory(db: DatabaseSync) {
   for (const job of jobs.iterate()) {
     const entry = index.get(String(job.project))
     if (!entry) continue
-    const { project, batches } = entry
+    const { project, batches, reviewedSchemaIds } = entry
     const { summary } = project
     summary.extractionCount++
     const complete = job.state === 'complete'
@@ -70,18 +147,19 @@ export function directory(db: DatabaseSync) {
       batches.set(id, batch)
     }
 
-    if (complete && job.schemaId !== null && job.schemaId === summary.currentSchemaRevisionId &&
-        Number(job.version) > 0 && job.reviewed) {
-      summary.currentSchemaRevisionReviewed = true
+    if (complete && job.schemaId !== null && Number(job.version) > 0 && job.reviewed) {
+      reviewedSchemaIds.add(String(job.schemaId))
     }
 
     const doc = documents.get(String(job.documentId))
     if (!doc) continue
-    const current = job.source === doc.current && job.schemaId !== null && job.schemaId === summary.currentSchemaRevisionId
     if (!doc.seen) {
       doc.seen = true
       if (job.source !== doc.current) summary.staleSourceDocumentCount++
-      if (complete && current) summary.pendingExtractionSourceDocumentCount--
+      if (complete && job.schemaId !== null) {
+        doc.newestCompleteSource = String(job.source)
+        doc.newestCompleteSchemaId = String(job.schemaId)
+      }
     }
     if (!complete) continue
     if (!doc.extracted) {
@@ -90,13 +168,81 @@ export function directory(db: DatabaseSync) {
       if (job.reviewed) summary.reviewedSourceDocumentCount++
     }
   }
-  for (const { project, batches } of index.values()) {
+
+  const pendingFor = (docIds: readonly string[], schemaId: string | null) => {
+    let pending = 0
+    for (const documentId of docIds) {
+      const doc = documents.get(documentId)!
+      const doneForSchema = schemaId !== null
+        && doc.newestCompleteSource === doc.current
+        && doc.newestCompleteSchemaId === schemaId
+      if (!doneForSchema) pending++
+    }
+    return pending
+  }
+
+  for (const { project, batches, heads, reviewedSchemaIds, docIds } of index.values()) {
     const { summary } = project
     for (const batch of batches.values()) if (batch.active) summary.runningBatch ??= batch.progress
-    if (!project.sourceDocumentCount) continue
-    if (!summary.currentSchemaRevisionId) summary.phase = 'schema'
-    else if (!summary.schemaStabilised) summary.phase = summary.currentSchemaRevisionReviewed ? 'approve' : 'pilot'
-    else summary.phase = summary.pendingExtractionSourceDocumentCount ? 'batch' : 'review'
+
+    const schemaSummaries: SchemaStatusSummary[] = heads.map(head => {
+      const reviewed = reviewedSchemaIds.has(head.schemaId) || (!head.approved && head.hasStabilisedSibling)
+      const pending = pendingFor(docIds, head.schemaId)
+      return {
+        extractionSchemaId: head.extractionSchemaId,
+        latestRevisionId: head.schemaId,
+        latestRevisionNumber: head.revisionNumber,
+        approved: head.approved,
+        stabilisedAt: head.stabilisedAt,
+        reviewed,
+        hasStabilisedSibling: head.hasStabilisedSibling,
+        pendingExtractionSourceDocumentCount: pending,
+        phase: phaseOf(project.sourceDocumentCount, true, head.approved, reviewed, pending),
+      }
+    })
+    project.schemaSummaries = schemaSummaries
+
+    // Prefer an approved template (most recently stabilised, then highest ordinal) so an unrelated
+    // unapproved draft with a higher revision ordinal never masks an approved template's status;
+    // among unapproved templates, prefer one ready to approve over an untouched draft.
+    const rank = (s: SchemaStatusSummary) => (s.approved ? 2 : s.reviewed ? 1 : 0)
+    let chosen: { head: SchemaHead; status: SchemaStatusSummary } | undefined
+    for (let i = 0; i < heads.length; i++) {
+      const head = heads[i]!
+      const status = schemaSummaries[i]!
+      if (!chosen) {
+        chosen = { head, status }
+        continue
+      }
+      const rNew = rank(status)
+      const rCur = rank(chosen.status)
+      if (rNew !== rCur) {
+        if (rNew > rCur) chosen = { head, status }
+        continue
+      }
+      if (status.approved && chosen.status.approved) {
+        const tNew = status.stabilisedAt ?? ''
+        const tCur = chosen.status.stabilisedAt ?? ''
+        if (tNew !== tCur) {
+          if (tNew > tCur) chosen = { head, status }
+          continue
+        }
+      }
+      if (head.ordinal > chosen.head.ordinal) {
+        chosen = { head, status }
+      }
+    }
+
+    if (chosen) {
+      summary.currentSchemaRevisionId = chosen.status.latestRevisionId
+      summary.schemaStabilised = chosen.status.approved
+      summary.currentSchemaRevisionReviewed = chosen.status.reviewed
+      summary.pendingExtractionSourceDocumentCount = chosen.status.pendingExtractionSourceDocumentCount
+      summary.phase = chosen.status.phase
+    } else {
+      summary.pendingExtractionSourceDocumentCount = project.sourceDocumentCount
+      summary.phase = phaseOf(project.sourceDocumentCount, false, false, false, project.sourceDocumentCount)
+    }
   }
   return { projects, projectSources }
 }

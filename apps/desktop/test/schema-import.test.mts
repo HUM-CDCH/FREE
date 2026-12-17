@@ -329,3 +329,65 @@ test('previewWorkbookBase64 validates filename, base64 bounds, and decodes clean
     /5 MiB/,
   )
 })
+
+test('recognizes fractional-second custom date/time header formats matching Web while keeping numeric formats raw', async () => {
+  const stylesXml = `<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="7">
+    <numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm:ss.000"/>
+    <numFmt numFmtId="165" formatCode="[$-409]yyyy-mm-dd hh:mm:ss.000;@"/>
+    <numFmt numFmtId="166" formatCode="hh:mm:ss.0"/>
+    <numFmt numFmtId="167" formatCode="[ss].000"/>
+    <numFmt numFmtId="168" formatCode="0000"/>
+    <numFmt numFmtId="169" formatCode="#,##0.00"/>
+    <numFmt numFmtId="170" formatCode="0.00s"/>
+  </numFmts>
+  <cellXfs count="8">
+    <xf numFmtId="0"/>
+    <xf numFmtId="164"/>
+    <xf numFmtId="165"/>
+    <xf numFmtId="166"/>
+    <xf numFmtId="167"/>
+    <xf numFmtId="168"/>
+    <xf numFmtId="169"/>
+    <xf numFmtId="170"/>
+  </cellXfs>
+</styleSheet>`
+
+  const xlsx = buildXlsx({
+    stylesXml,
+    sheets: [
+      {
+        name: 'Dates',
+        rows: [
+          {
+            r: 1,
+            cells: [
+              { c: 1, v: { num: 46295, style: 1 } }, // yyyy-mm-dd hh:mm:ss.000 -> 2026-09-30T00:00:00.000Z
+              { c: 2, v: { num: 46295, style: 2 } }, // [$-409]yyyy-mm-dd hh:mm:ss.000;@ -> 2026-09-30T00:00:00.000Z
+              { c: 3, v: { num: 46295.5, style: 3 } }, // hh:mm:ss.0 -> 2026-09-30T12:00:00.000Z
+              { c: 4, v: { num: 46295, style: 4 } }, // [ss].000 -> 2026-09-30T00:00:00.000Z
+              { c: 5, v: { num: 12, style: 5 } }, // 0000 -> 0012
+              { c: 6, v: { num: 46295, style: 6 } }, // #,##0.00 -> 46295
+              { c: 7, v: { num: 46295, style: 7 } }, // 0.00s -> 46295
+            ],
+          },
+        ],
+      },
+    ],
+  })
+
+  const preview = await previewWorkbook(xlsx, 'Dates', 1)
+  assert.deepEqual(
+    preview.columns.map((c) => c.name),
+    [
+      '2026-09-30T00:00:00.000Z',
+      '2026-09-30T00:00:00.000Z',
+      '2026-09-30T12:00:00.000Z',
+      '2026-09-30T00:00:00.000Z',
+      '0012',
+      '46295',
+      '46295',
+    ],
+  )
+})

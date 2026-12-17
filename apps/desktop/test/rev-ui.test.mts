@@ -19,7 +19,7 @@ registerHooks({
 const { hasOpenJob } = await import('../ui/session.ts')
 const { workflowActionsState } = await import('../ui/App.tsx')
 const { pendingExtractSource } = await import('../ui/Project.tsx')
-const { activeEdit, keepLoadedPage, reduceEditor } = await import('../ui/Review.tsx')
+const { activeEdit, isHistoricalCut, keepLoadedPage, reduceEditor, visibleProposedChange } = await import('../ui/Review.tsx')
 
 const makeJob = (overrides: Partial<JobSummary> = {}): JobSummary => ({
   id: 'job-1',
@@ -200,4 +200,46 @@ test('keepLoadedPage retains the current results page during version polling and
   assert.equal(switched?.page, undefined)
   assert.equal(switched?.failed, true)
   assert.equal(switched?.query, otherQuery)
+})
+
+test('Review historical cut detection hides live proposed chat correction overlays on read-only snapshots', () => {
+  assert.equal(isHistoricalCut({}), false)
+  assert.equal(isHistoricalCut({ version: 1 }), true)
+  assert.equal(isHistoricalCut({ version: 2, revision: 1 }), true)
+  assert.equal(isHistoricalCut({ revision: 0 }), true)
+
+  const change = {
+    valueId: 'v1',
+    label: 'Record 1 · title',
+    action: 'EDITED' as const,
+    current: 'Old',
+    value: 'New',
+    expectedRevision: 0,
+    reason: 'fix typo',
+  }
+  const proposed = {
+    key: 1,
+    extractionId: 'job-1',
+    changes: new Map([['v1', change]]),
+  }
+
+  // Live latest snapshot shows the proposed change overlay.
+  assert.deepEqual(
+    visibleProposedChange(proposed, { jobId: 'job-1', pageVersion: 2, jobVersion: 2, history: false }, 'v1'),
+    change,
+  )
+  // Opening an earlier checkpoint or decision revision read-only MUST suppress live overlays.
+  assert.equal(
+    visibleProposedChange(proposed, { jobId: 'job-1', pageVersion: 2, jobVersion: 2, history: true }, 'v1'),
+    null,
+  )
+  assert.equal(
+    visibleProposedChange(proposed, { jobId: 'job-1', pageVersion: 1, jobVersion: 2, history: false }, 'v1'),
+    null,
+  )
+  // Proposals for a different extraction never overlay this job.
+  assert.equal(
+    visibleProposedChange(proposed, { jobId: 'job-2', pageVersion: 2, jobVersion: 2, history: false }, 'v1'),
+    null,
+  )
 })

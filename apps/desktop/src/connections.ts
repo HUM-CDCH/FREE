@@ -121,6 +121,7 @@ export class Connections {
   private readonly profile: string
   private readonly entry: Factory
   readonly #session = new Map<string, { account: string; apiKey: string }>()
+  readonly #loadedSecrets = new Map<string, string>()
   private tail = Promise.resolve()
 
   constructor(q: Queue, profile: string, entry: Factory = nativeEntry) {
@@ -199,6 +200,7 @@ export class Connections {
         await this.keyring(t, e => e.setPassword(apiKey))
         if (!this.write(() => this.q.db.prepare("UPDATE connection SET state='active' WHERE profile=? AND id=? AND state='pending'")
           .run(this.profile, t.id)).changes) throw Error('connection_changed')
+        this.#loadedSecrets.set(t.id, apiKey)
       } else if (apiKey) this.#session.set(t.id, { account: this.account(t), apiKey })
       return t
     })
@@ -206,6 +208,18 @@ export class Connections {
 
   missingSessions(targets = this.list()) {
     return targets.filter(t => t.credential === 'session' && !this.#session.has(t.id)).map(t => t.id)
+  }
+
+  /** Read-only in-memory check against active session keys and already-loaded secrets (never queries OS keychain). */
+  containsActiveSecret(text: string): boolean {
+    if (!text) return false
+    for (const { apiKey } of this.#session.values()) {
+      if (apiKey && text.includes(apiKey)) return true
+    }
+    for (const apiKey of this.#loadedSecrets.values()) {
+      if (apiKey && text.includes(apiKey)) return true
+    }
+    return false
   }
 
   async reauthorize(expected: Target, apiKey: string): Promise<void> {
@@ -230,6 +244,7 @@ export class Connections {
           .run(remembered ? 'revoked' : 'forgotten', this.profile, id)
       })
       this.#session.delete(target.id)
+      this.#loadedSecrets.delete(target.id)
       if (remembered) {
         await this.keyring(target, e => e.deleteCredential())
         this.write(() => this.q.db.prepare("UPDATE connection SET state='forgotten' WHERE profile=? AND id=?").run(this.profile, id))
@@ -284,6 +299,7 @@ export class Connections {
       const apiKey = credential === 'remembered' ? await this.keyring(target, e => e.getPassword()) : this.#session.get(target.id)?.apiKey
       if (!apiKey || !key.safeParse(apiKey).success) throw Error('credential_missing')
       this.active(target)
+      if (credential === 'remembered') this.#loadedSecrets.set(target.id, apiKey)
       return { ...config, apiKey }
     })
   }

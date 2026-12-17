@@ -17,7 +17,14 @@ const command = z.strictObject({
 export type Decision = { action: 'APPROVED' | 'EDITED' | 'REJECTED' | 'PENDING'; value?: unknown; path?: ResultPath; choices?: unknown[] }
 type Saved = { version: number; revision: number; decision: Decision; digest: string }
 type Reviewed = DurableValue & DurableExportValue
-export type Page = { version: number; revision: number; finalized: boolean; remaining: number; values: Reviewed[] }
+export type Page = {
+  version: number
+  revision: number
+  finalized: boolean
+  remaining: number
+  values: Reviewed[]
+  decisionRevisions?: Record<string, number>
+}
 
 // Each edit adds one row, even on large tables. The path is relative to the stable value.
 export const tables = `
@@ -150,14 +157,17 @@ export class Reviews {
     revision ??= latest
     if (!Number.isSafeInteger(revision) || revision < 0 || revision > latest) throw Error('Unknown decision version')
     const changes = new Map<string, Map<string, Saved>>()
+    const maxRevisions = new Map<string, number>()
     // SQLite returns the row owning the unique maximum revision within each value and cell.
     const selected = db.prepare(`SELECT valueId,slot,version,max(revision) AS revision,digest,decision
       FROM correction WHERE job=? AND version<=? AND revision<=? GROUP BY valueId,slot ORDER BY revision`)
     for (const row of selected.iterate(job, version, revision)) {
       const id = String(row.valueId)
+      const rev = Number(row.revision)
+      if (rev > (maxRevisions.get(id) ?? 0)) maxRevisions.set(id, rev)
       let cells = changes.get(id)
       if (!cells) changes.set(id, cells = new Map())
-      cells.set(String(row.slot), { version: Number(row.version), revision: Number(row.revision),
+      cells.set(String(row.slot), { version: Number(row.version), revision: rev,
         digest: String(row.digest), decision: JSON.parse(String(row.decision)) })
     }
     const raw = this.q.latest(job, version)?.snapshot.values ?? []
@@ -168,7 +178,8 @@ export class Reviews {
         AND revision >= coalesce((SELECT max(revision) FROM correction WHERE job=? AND version<=? AND revision<=?), 0)
         AND revision <= ?`)
       .get(job, version, job, version, revision, revision)
-    return { version, revision, values, remaining, finalized }
+    const decisionRevisions: Record<string, number> = Object.fromEntries(maxRevisions)
+    return { version, revision, values, remaining, finalized, decisionRevisions }
   }
 
   private current(job: string, version: number, revision: number) {

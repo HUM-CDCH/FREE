@@ -7,6 +7,7 @@ import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync } from 
 import { Queue } from '../src/queue.ts'
 import { Connections, ddl as connectionsDdl } from '../src/connections.ts'
 import { DefinitionStore } from '../src/definition.ts'
+import { directory } from '../src/directory.ts'
 import { Library } from '../src/library.ts'
 import { PROJECT_CHAT_TEXT_LIMIT, ProjectChatStore } from '../src/project-chat.ts'
 import { Reviews, tables as reviewsDdl } from '../src/reviews.ts'
@@ -372,5 +373,103 @@ for (const action of ['begin', 'commit', 'ddl', 'version']) {
     assert.equal(db.isTransaction, false)
     assert.deepEqual([ver(db), adviceObjects(db), hasPref(db)], [3, 2, 1])
     assert.equal(db.prepare('SELECT name FROM project').get().name, 'Keep')
+  })
+}
+
+for (const old of [2, 3] as const) {
+  test(`v${old}→v4 migration preserves legacy advice body.definition as draft extraction_schema and keeps Q&A in project_chat`, async (t) => {
+    const legacy = legacyFixture(t, old)
+    const { db } = legacy
+    const p = legacy.createProject('Legacy Suggestions')
+    const savedApproved = legacy.saveLegacySchema(p.id, definition, 1)
+
+    const suggestedRecordsDef = {
+      recordScope: 'records' as const,
+      recordDescription: 'One burial record from the register.',
+      schemaNodes: [
+        { id: 'f-name', name: 'name', type: 'string' as const, description: 'Full name as printed.' },
+        { id: 'f-year', name: 'year', type: 'integer' as const },
+      ],
+    }
+    const suggestedDocDef = {
+      recordScope: 'document' as const,
+      recordDescription: 'One letter summary.',
+      schemaNodes: [{ id: 'f-sender', name: 'sender', type: 'string' as const }],
+    }
+
+    legacy.insertLegacyAdvice(p.id, {
+      role: 'schema',
+      scope: 'records',
+      question: 'Propose a burial register template',
+      answer: 'Here is a draft burial register template.',
+      definition: suggestedRecordsDef,
+    })
+    legacy.insertLegacyAdvice(p.id, {
+      role: 'schema',
+      scope: 'document',
+      question: 'Also suggest a document template',
+      answer: 'Here is a document-level template.',
+      definition: suggestedDocDef,
+    })
+
+    migrate(db)
+    assert.equal(ver(db), CURRENT_VERSION)
+    assert.equal(adviceObjects(db), 0)
+
+    const q = new Queue(db)
+    const defStore = new DefinitionStore(q)
+    const chatStore = new ProjectChatStore(q)
+
+    const templates = defStore.listExtractionSchemas(p.id)
+    assert.equal(templates.length, 3)
+
+    const existing = templates.find((tpl) => tpl.latestRevisionId === savedApproved.id)!
+    assert.equal(existing.hasStabilisedRevision, true)
+
+    // Migrated unapproved draft suggestions must NOT mask the pre-existing approved template in directory().
+    const dir = directory(db)
+    assert.equal(dir.projects[0].summary.currentSchemaRevisionId, savedApproved.id)
+    assert.equal(dir.projects[0].summary.schemaStabilised, true)
+
+    const migratedDrafts = templates
+      .filter((tpl) => tpl.id !== existing.id)
+      .map((tpl) => ({
+        name: tpl.name,
+        hasStabilisedRevision: tpl.hasStabilisedRevision,
+        rev: defStore.getSchemaRevision(tpl.latestRevisionId!),
+      }))
+    assert.equal(migratedDrafts.length, 2)
+    assert.deepEqual(
+      migratedDrafts.map((d) => d.name).sort(),
+      ['Migrated Template Suggestion', 'Migrated Template Suggestion 2'],
+    )
+    for (const draft of migratedDrafts) {
+      assert.equal(draft.hasStabilisedRevision, false)
+      assert.equal(draft.rev.approved, false)
+      assert.equal(draft.rev.stabilisedAt, null)
+      assert.equal(draft.rev.origin, 'suggestion')
+      assert.equal(draft.rev.summary, 'Migrated legacy template suggestion')
+      assert.equal(draft.rev.revisionNumber, 1)
+    }
+    assert.deepEqual(
+      migratedDrafts.find((d) => d.rev.recordScope === 'records')!.rev.definition,
+      suggestedRecordsDef,
+    )
+    assert.deepEqual(
+      migratedDrafts.find((d) => d.rev.recordScope === 'document')!.rev.definition,
+      suggestedDocDef,
+    )
+
+    // Both Q&A exchanges are still preserved in project_chat.
+    const chatEntries = chatStore.list(p.id)
+    assert.deepEqual(
+      chatEntries.map((c) => c.entry),
+      [
+        { kind: 'message', role: 'user', text: 'Propose a burial register template' },
+        { kind: 'message', role: 'assistant', text: 'Here is a draft burial register template.' },
+        { kind: 'message', role: 'user', text: 'Also suggest a document template' },
+        { kind: 'message', role: 'assistant', text: 'Here is a document-level template.' },
+      ],
+    )
   })
 }

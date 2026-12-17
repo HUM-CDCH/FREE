@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { isRecord, recordScopeSchema } from 'extraction/schema'
 import { CHAT_OFFER_LIMIT, chatHistorySchema, chatViewSchema } from '../../studio/shared/schemaChat.contract.ts'
+import { extractionSchemaNameLimit } from '../../studio/shared/schemaRevision.contract.ts'
 import { DefinitionStore, parseDraft, sourceCoverageSchema } from './definition.ts'
 import { reviewExcerpts } from './evidence.ts'
 import { directory } from './directory.ts'
@@ -54,7 +55,7 @@ const componentKindSchema = z.enum(['layout', 'ocr', 'surya', 'cuda'])
 const setupWizardPatch = z.strictObject({ completed: z.boolean().optional(), skipped: z.boolean().optional() })
 const setPreferencesSchema = z.strictObject({ setupWizard: setupWizardPatch.optional(), ocrModel: ocrModelSchema.nullish() })
 const schemaOriginSchema = z.enum(['suggestion', 'researcher-edit', 'model-edit'])
-const schemaNameSchema = z.string().trim().min(1).max(120)
+const schemaNameSchema = z.string().trim().min(1).max(extractionSchemaNameLimit)
 const schemaSummarySchema = z.string().trim().min(1).max(500)
 const chatWhereSchema = z.strictObject({ view: chatViewSchema, results: z.boolean() })
 const initializeSchemaRevisionParams = z.strictObject({
@@ -172,7 +173,7 @@ export class Workspace {
     private readonly httpModels: typeof listHttpModels = listHttpModels,
   ) {
     this.definitions = new DefinitionStore(q)
-    this.chat = new ProjectChatStore(q)
+    this.chat = new ProjectChatStore(q, (text) => this.connections.containsActiveSecret(text))
     this.assistant = new SchemaAssistant({
       documentMarkdown: (sourceRevisionId) => {
         try { return this.library.documentMarkdown(sourceRevisionId) }
@@ -196,6 +197,7 @@ export class Workspace {
             modelValue: value.modelValue,
             evidence: value.evidence,
             editedCells: value.editedCells,
+            reviewRevision: page.decisionRevisions?.[value.id] ?? 0,
             correction: asSavedCorrection(value.correction),
             historicalCorrection: asSavedCorrection(value.historicalCorrection),
           })),
@@ -208,6 +210,7 @@ export class Workspace {
       },
       resolveTarget: (role) => this.connections.effective(role),
       loadConnection: (target) => this.connections.load(target),
+      containsActiveSecret: (text) => this.connections.containsActiveSecret(text),
       complete: send,
     })
     this.shutdown?.addEventListener('abort', () => this.abortActiveOps(), { once: true })

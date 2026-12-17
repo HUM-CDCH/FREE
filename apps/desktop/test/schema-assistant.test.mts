@@ -598,3 +598,215 @@ test('all SchemaAssistant methods honor AbortSignal cancellation immediately and
     /cancelled/,
   )
 })
+
+test('ordinary document Q&A and non-edit turns route strictly to chat provider even when a template is open and schema uses a remote provider', async () => {
+  const localChatTarget: Target = {
+    id: randomUUID(),
+    provider: 'openai-compatible',
+    model: 'local-llama',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    contextTokens: 32_768,
+    maxTokens: 8_192,
+    credential: 'none',
+  }
+  const remoteSchemaTarget = makeTarget('remote-schema-model')
+  const currentSchema: SavedSchemaDefinition = {
+    recordScope: 'records',
+    recordDescription: 'One burial entry.',
+    schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }],
+  }
+
+  const loadedTargets: string[] = []
+  const seen: { model: string; stage: string; user: string }[] = []
+  const replies: string[] = [
+    // 1. editSchema(direct: false) question -> classify + answer on local-llama ONLY
+    '{"intent":"question","focus":null}',
+    '{"answer":"The register covers 1840–1890."}',
+    // 2. editSchema(direct: false) declined -> classify on local-llama ONLY
+    '{"intent":"none","focus":null}',
+    // 3. editSchema(direct: false) edit -> classify on local-llama, schema-edit on remote-schema-model
+    '{"intent":"edit","focus":null}',
+    JSON.stringify({
+      template: { _description: 'One burial entry.', title: 'string', parish: 'string' },
+      fieldDescriptions: [{ path: ['parish'], description: 'Parish name.' }],
+    }),
+    // 4. editSchema(direct: true) -> remote-schema-model directly
+    JSON.stringify({
+      template: { _description: 'One burial entry.', title: 'string', year: 'integer' },
+      fieldDescriptions: [],
+    }),
+    // 5. schemaChat -> local-llama ONLY
+    '{"intent":"question","focus":null}',
+    '{"answer":"Two pages."}',
+    // 6. proposeCorrections -> local-llama ONLY
+    JSON.stringify({ items: [], reply: 'Nothing to change.' }),
+  ]
+
+  const roles: Partial<Record<Role, Target>> = {
+    chat: localChatTarget,
+    schema: remoteSchemaTarget,
+    extract: remoteSchemaTarget,
+  }
+  const assistant = new SchemaAssistant({
+    documentMarkdown: () => ({ markdown: '# Confidential Parish Register\n\n1840–1890 entries.' }),
+    loadExtraction: () => ({
+      extractionId: EXTRACTION_ID,
+      snapshotVersion: 1,
+      values: [],
+      markdown: '# Confidential Parish Register',
+    }),
+    resolveTarget: (role) => roles[role],
+    loadConnection: async (target) => {
+      loadedTargets.push(target.model)
+      return makeConfig(target, target.credential === 'none' ? undefined : 'sk-remote-secret-key')
+    },
+    complete: async (config, request): Promise<Reply> => {
+      seen.push({ model: config.id, stage: request.stage, user: request.user })
+      const next = replies.shift()
+      if (next === undefined) throw Error('unexpected_model_call')
+      return { text: next, inputTokens: 100, outputTokens: 50 }
+    },
+  })
+
+  // 1. Conversational Q&A with a template open MUST stay on local-llama; remote-schema-model is never loaded or called.
+  const qaRes = await assistant.editSchema({
+    projectId: PROJECT_ID,
+    instruction: 'What years does this register cover?',
+    currentSchema,
+    activeSourceRevisionId: SOURCE_A,
+    operationId: randomUUID(),
+  })
+  assert.deepEqual(qaRes, { status: 'answered', answer: 'The register covers 1840–1890.' })
+  assert.deepEqual(loadedTargets, ['local-llama'])
+  assert.deepEqual(seen.map((s) => [s.model, s.stage]), [
+    ['local-llama', 'chat'],
+    ['local-llama', 'chat'],
+  ])
+
+  // 2. Non-edit declined turn stays on local-llama.
+  const declined = await assistant.editSchema({
+    projectId: PROJECT_ID,
+    instruction: 'Never mind',
+    currentSchema,
+    activeSourceRevisionId: SOURCE_A,
+    operationId: randomUUID(),
+  })
+  assert.deepEqual(declined, { status: 'declined' })
+  assert.equal(loadedTargets.includes('remote-schema-model'), false)
+
+  // 3. Conversational edit classifies on local-llama and generates template edit on remote-schema-model.
+  const editIdx = seen.length
+  const editRes = await assistant.editSchema({
+    projectId: PROJECT_ID,
+    instruction: 'Add a parish field',
+    currentSchema,
+    activeSourceRevisionId: SOURCE_A,
+    operationId: randomUUID(),
+  })
+  assert.equal(editRes.status, 'proposed')
+  assert.deepEqual(seen.slice(editIdx).map((s) => [s.model, s.stage]), [
+    ['local-llama', 'chat'],
+    ['remote-schema-model', 'schema-edit'],
+  ])
+
+  // 4. Direct edit goes straight to remote-schema-model without calling local-llama.
+  const directIdx = seen.length
+  const directRes = await assistant.editSchema({
+    projectId: PROJECT_ID,
+    instruction: 'Add year',
+    currentSchema,
+    direct: true,
+    operationId: randomUUID(),
+  })
+  assert.equal(directRes.status, 'proposed')
+  assert.deepEqual(seen.slice(directIdx).map((s) => [s.model, s.stage]), [
+    ['remote-schema-model', 'schema-edit'],
+  ])
+
+  // 5. schemaChat always uses chat role (never schema).
+  const chatIdx = seen.length
+  const chatRes = await assistant.schemaChat({
+    projectId: PROJECT_ID,
+    message: 'How many pages?',
+    activeSourceRevisionId: SOURCE_A,
+    currentSchema,
+    operationId: randomUUID(),
+  })
+  assert.deepEqual(chatRes, { kind: 'answer', answer: 'Two pages.' })
+  assert.deepEqual(seen.slice(chatIdx).map((s) => [s.model, s.stage]), [
+    ['local-llama', 'chat'],
+    ['local-llama', 'chat'],
+  ])
+
+  // 6. proposeCorrections uses chat role (never schema).
+  const corrIdx = seen.length
+  await assistant.proposeCorrections({
+    projectId: PROJECT_ID,
+    extractionId: EXTRACTION_ID,
+    instruction: 'Check values',
+    operationId: randomUUID(),
+  })
+  assert.deepEqual(seen.slice(corrIdx).map((s) => [s.model, s.stage]), [
+    ['local-llama', 'result-correction'],
+  ])
+})
+
+test('SchemaAssistant rejects active API keys in messages, history, and instructions with secret_in_message before any model call', async () => {
+  const secret = 'sk-test-secret-key'
+  const otherActiveSecret = 'sk-other-session-secret-999'
+  const seenCalls: Request[] = []
+  const target = makeTarget('chat-model')
+  const assistant = new SchemaAssistant({
+    documentMarkdown: () => ({ markdown: '# Doc' }),
+    loadExtraction: () => ({ extractionId: EXTRACTION_ID, snapshotVersion: 1, values: [], markdown: '# Doc' }),
+    resolveTarget: () => target,
+    loadConnection: async (t) => makeConfig(t, secret),
+    containsActiveSecret: (text) => text.includes(otherActiveSecret),
+    complete: async (_config, req) => {
+      seenCalls.push(req)
+      return { text: '{}', inputTokens: 1, outputTokens: 1 }
+    },
+  })
+
+  await assert.rejects(
+    assistant.schemaChat({ projectId: PROJECT_ID, message: `Here is ${secret}`, operationId: randomUUID() }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  await assert.rejects(
+    assistant.schemaChat({
+      projectId: PROJECT_ID,
+      message: 'normal message',
+      history: [{ role: 'user', text: `leaked ${otherActiveSecret}` }],
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  await assert.rejects(
+    assistant.editSchema({
+      projectId: PROJECT_ID,
+      instruction: `Add field using ${secret}`,
+      currentSchema: { recordDescription: 'One.', schemaNodes: [] },
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  await assert.rejects(
+    assistant.generateSchema({
+      projectId: PROJECT_ID,
+      sourceRevisionIds: [SOURCE_A],
+      instructions: `Use ${otherActiveSecret}`,
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  await assert.rejects(
+    assistant.proposeCorrections({
+      projectId: PROJECT_ID,
+      extractionId: EXTRACTION_ID,
+      instruction: `Fix with ${secret}`,
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  assert.equal(seenCalls.length, 0)
+})

@@ -118,6 +118,29 @@ export function batchJobForSource(sourceIds: readonly string[], jobIds: readonly
   return index >= 0 ? jobIds[index] : undefined
 }
 
+/**
+ * Resolves the rail panel and selected job ID when switching Inspector views.
+ * Preserves a freshly admitted `targetJobId` (or pending newly admitted job before refresh lands)
+ * so re-running an extraction never snaps back to the previous render's stale `latestJobId`.
+ */
+export function resolveViewSelection(
+  next: InspectorView,
+  context: {
+    latestJobId?: string
+    pendingAdmittedJobId?: string
+    targetJobId?: string
+  },
+): { panel: InspectorView; jobId: string | undefined } {
+  if (next === 'results') {
+    const resolvedJobId = context.targetJobId ?? context.pendingAdmittedJobId ?? context.latestJobId
+    return {
+      panel: resolvedJobId ? 'chat' : 'results',
+      jobId: resolvedJobId,
+    }
+  }
+  return { panel: next, jobId: undefined }
+}
+
 export function consentState(
   send: Send,
   current: Target | undefined,
@@ -228,6 +251,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
   const [railOpen, setRailOpen] = useState(true)
   const [selection] = useState(createSelectionChannel)
   const [selectedSchemaId, setSelectedSchemaId] = useState<string | null>(null)
+  const pendingAdmittedJobRef = useRef<{ documentId: string; jobId: string } | null>(null)
   const [ocr, setOcr] = useState(false)
   const [ocrModel, setOcrModel] = useState<OcrModel>(data.preferences.ocrModel)
   const prevPrefOcr = useRef<OcrModel>(data.preferences.ocrModel)
@@ -243,15 +267,30 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
   const source = sources.find(s => s.documentId === documentId)
   const latest = source ? jobs.find(j => j.documentId === source.documentId) : undefined
   const job = jobId ? jobs.find(j => j.id === jobId) : latest
+  useEffect(() => {
+    const pending = pendingAdmittedJobRef.current
+    if (!pending) return
+    if (pending.documentId !== documentId || jobs.some(j => j.id === pending.jobId)) {
+      pendingAdmittedJobRef.current = null
+    }
+  }, [documentId, jobs])
   const shownId = job?.id
   const mark = view === 'results' && evidence?.jobId === shownId ? evidence?.mark : undefined
   const reveal = useCallback((nextMark?: Mark) => {
     setEvidence(shownId && nextMark ? { jobId: shownId, mark: nextMark } : undefined)
   }, [shownId])
 
-  function show(next: InspectorView) {
-    setPanel(next === 'results' && latest ? 'chat' : next)
-    if (source) select(source.documentId, next === 'results' ? latest?.id : undefined)
+  function show(next: InspectorView, targetJobId?: string) {
+    const pendingAdmittedJobId = source && pendingAdmittedJobRef.current?.documentId === source.documentId
+      ? pendingAdmittedJobRef.current.jobId
+      : undefined
+    const resolved = resolveViewSelection(next, {
+      latestJobId: latest?.id,
+      pendingAdmittedJobId,
+      targetJobId,
+    })
+    setPanel(resolved.panel)
+    if (source) select(source.documentId, resolved.jobId)
   }
 
   const pdfId = view === 'results' && job ? job.inputs.sourceRevisionId : source?.id
@@ -292,7 +331,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
     mode: 'single' | 'sample' | 'batch',
     schemaRevisionId: string,
     sourceRevisionIds: readonly string[],
-  ) {
+  ): Promise<string | undefined> {
     const target = destination(data, 'extract')
     if (!target) throw Error('connection_missing')
     const request = crypto.randomUUID()
@@ -304,11 +343,13 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
       sourceIds: [...sourceRevisionIds],
       target,
     })
-    refresh?.()
-    if (source) {
-      const matched = batchJobForSource(sourceRevisionIds, ids, source.id)
-      if (matched) select(source.documentId, matched)
+    const matched = source ? batchJobForSource(sourceRevisionIds, ids, source.id) : undefined
+    if (source && matched) {
+      pendingAdmittedJobRef.current = { documentId: source.documentId, jobId: matched }
+      select(source.documentId, matched)
     }
+    refresh?.()
+    return matched
   }
 
   async function controlExtraction(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop') {
@@ -393,6 +434,8 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
       data={data}
       projectId={projectId}
       activeDocumentId={activeDocumentId}
+      selectedSchemaId={selectedSchemaId}
+      onSelectSchema={setSelectedSchemaId}
       openDocument={docId => { setPanel('chat'); setRailOpen(true); select(docId) }}
       onOpenTemplate={extractionSchemaId => {
         setSelectedSchemaId(extractionSchemaId)
@@ -403,7 +446,9 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, onHome,
           select(targetDoc.documentId)
         }
       }}
-      onRunBatch={(schemaRevisionId, sourceRevisionIds) => admitExtraction('batch', schemaRevisionId, sourceRevisionIds)}
+      onRunBatch={async (schemaRevisionId, sourceRevisionIds) => {
+        await admitExtraction('batch', schemaRevisionId, sourceRevisionIds)
+      }}
       onHome={onHome}
       onImport={() => importFiles()}
       onReprocess={sourceRevId => open({ kind: 'reprocess', id: sourceRevId })}

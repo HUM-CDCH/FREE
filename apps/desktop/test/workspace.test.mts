@@ -1126,3 +1126,197 @@ test('listModels supports HTTP discovery, saved connectionId with baseUrl guard,
   const codex = await call('listModels', { providerId: 'codex-cli' })
   assert.deepEqual(codex, [{ id: 'gpt-5.4' }])
 })
+
+test('secret_in_message defense-in-depth blocks persisting session and loaded remembered secrets in project_chat without extra keychain reads', async (t) => {
+  const secretKey = 'sk-remembered-keychain-secret-42'
+  let keyringGets = 0
+  const store = new Map<string, string>()
+  const { q, lib, file } = fixture(t)
+  const c = new Connections(q, 'profile', async (service, account) => ({
+    async getPassword() {
+      keyringGets++
+      return store.get(service + ':' + account) ?? null
+    },
+    async setPassword(value) {
+      store.set(service + ':' + account, value)
+    },
+    async deleteCredential() {
+      return store.delete(service + ':' + account)
+    },
+  }))
+  const engine = new Engine(q, lib, async () => {
+    throw Error('unused')
+  })
+  const reviews = new Reviews(q)
+  const app = new Workspace(
+    q,
+    lib,
+    c,
+    engine,
+    reviews,
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async () => ({ text: '{"intent":"question","focus":null}', inputTokens: 1, outputTokens: 1 }),
+  )
+  const call = (m: string, p: Record<string, unknown> = {}) => app.call(m, p)
+
+  const { id: projectId } = await call('createProject', { name: 'Secret Defense' })
+  await call('importPDF', { projectId, path: file, ocr: false })
+  const sessionTarget = await call('addConnection', { provider: 'openai', model: 'gpt-4o', apiKey: key })
+  const rememberedTarget = await call('addConnection', {
+    provider: 'openai',
+    model: 'gpt-4o-mini',
+    apiKey: secretKey,
+    remember: true,
+  })
+  await call('assign', { chat: sessionTarget.id, schema: rememberedTarget.id, extract: sessionTarget.id })
+
+  const getsBefore = keyringGets
+  // Session key rejected by both schemaChat and appendProjectChat with secret_in_message (zero keychain reads).
+  await assert.rejects(
+    call('schemaChat', { projectId, message: `accidental ${key}`, operationId: randomUUID() }),
+    /secret_in_message/,
+  )
+  await assert.rejects(
+    call('appendProjectChat', { projectId, entry: { kind: 'message', role: 'user', text: `accidental ${key}` } }),
+    /secret_in_message/,
+  )
+  // Remembered key observed at add() is also rejected in appendProjectChat without touching keychain.
+  await assert.rejects(
+    call('appendProjectChat', { projectId, entry: { kind: 'message', role: 'user', text: `leaked ${secretKey}` } }),
+    /secret_in_message/,
+  )
+  assert.equal(keyringGets, getsBefore)
+  assert.deepEqual(await call('listProjectChat', { projectId }), [])
+
+  // After forgetting the session connection, its old secret is no longer held in memory.
+  await call('forget', { id: sessionTarget.id })
+  const saved = await call('appendProjectChat', {
+    projectId,
+    entry: { kind: 'message', role: 'user', text: 'Normal message after forget' },
+  })
+  assert.equal(saved.entry.text, 'Normal message after forget')
+})
+
+test('Workspace allows 200-char and 512-char template names and rejects 513-char names', async (t) => {
+  const { call, projectId } = await project(t)
+  const name200 = 'W'.repeat(200)
+  const name512 = 'X'.repeat(512)
+  const created = await call('initializeSchemaRevision', {
+    projectId,
+    name: name200,
+    definition,
+  })
+  assert.equal(
+    (await call('listExtractionSchemas', { projectId })).find((s: any) => s.id === created.extractionSchemaId)?.name,
+    name200,
+  )
+  const renamed = await call('renameExtractionSchema', {
+    extractionSchemaId: created.extractionSchemaId,
+    name: name512,
+  })
+  assert.equal(renamed.name, name512)
+  await assert.rejects(
+    call('initializeSchemaRevision', { projectId, name: 'Y'.repeat(513), definition }),
+  )
+  await assert.rejects(
+    call('renameExtractionSchema', { extractionSchemaId: created.extractionSchemaId, name: 'Y'.repeat(513) }),
+  )
+})
+
+test('Workspace review decisionRevisions and proposeCorrections expectedRevision track PENDING Undo decisions', async (t) => {
+  const replies = [
+    JSON.stringify({
+      items: [
+        {
+          about: 'Fix year',
+          value: 'v4',
+          field: 'year',
+          scope: 'value',
+          remove: false,
+          desired: 1895,
+          from: 'message',
+          quote: null,
+          template: null,
+        },
+      ],
+      reply: 'Updated year to 1895.',
+    }),
+    JSON.stringify({
+      items: [
+        {
+          about: 'Fix year again',
+          value: 'v4',
+          field: 'year',
+          scope: 'value',
+          remove: false,
+          desired: 1896,
+          from: 'message',
+          quote: null,
+          template: null,
+        },
+      ],
+      reply: 'Updated year to 1896.',
+    }),
+  ]
+  const fakeSend: typeof complete = async () => ({
+    text: replies.shift()!,
+    inputTokens: 10,
+    outputTokens: 10,
+  })
+  const { q, call, projectId, id: sourceId } = await project(t, { send: fakeSend })
+  const { inputs, snapshot, answers } = reading()
+  inputs.projectId = projectId
+  inputs.sourceRevisionId = sourceId
+  const { id: extractionId } = q.admit('undo-check', inputs)
+  q.publish(q.claim(), 1, { snapshot, answers }, true)
+
+  let page = await call('review', { id: extractionId })
+  const valueId = page.values.at(-1).id
+  // Edit at rev 1
+  page = await call('decide', {
+    id: extractionId,
+    version: page.version,
+    revision: page.revision,
+    valueId,
+    decision: { action: 'EDITED', value: 1892 },
+  })
+  assert.equal(page.decisionRevisions[valueId], 1)
+
+  // Proposal 1 created while rev 1 is active captures expectedRevision = 1
+  const propBeforeUndo = await call('proposeCorrections', {
+    projectId,
+    extractionId,
+    snapshotVersion: 1,
+    instruction: 'Change year to 1895',
+    operationId: randomUUID(),
+  })
+  assert.equal(propBeforeUndo.corrections[0].expectedRevision, 1)
+
+  // Researcher Undoes (PENDING) at rev 2 -> correction is null, but decisionRevisions[valueId] === 2 (> 1!)
+  page = await call('decide', {
+    id: extractionId,
+    version: page.version,
+    revision: page.revision,
+    valueId,
+    decision: { action: 'PENDING' },
+  })
+  assert.equal(page.values.at(-1).correction, null)
+  assert.equal(page.decisionRevisions[valueId], 2)
+
+  // A new proposal created AFTER the Undo captures expectedRevision = 2 so saving it succeeds without false conflict.
+  const propAfterUndo = await call('proposeCorrections', {
+    projectId,
+    extractionId,
+    snapshotVersion: 1,
+    instruction: 'Change year to 1896',
+    operationId: randomUUID(),
+  })
+  assert.equal(propAfterUndo.corrections[0].expectedRevision, 2)
+})

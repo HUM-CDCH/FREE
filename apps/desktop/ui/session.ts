@@ -93,6 +93,7 @@ const errors: Record<string, string> = {
   provider_unavailable: 'The provider did not respond. Check the connection and try again.',
   incompatible_schema: 'The model could not return the required response format.',
   invalid_request: 'Check the entries and try again.',
+  secret_in_message: 'Remove the API key from your message before sending.',
   duplicate: 'Give each field a different name.',
   save_failed: 'Could not save your changes. Check the available disk space.',
   unknown_call: 'The last request may have been billed. Check before resuming.',
@@ -119,12 +120,16 @@ const errors: Record<string, string> = {
   reader_failed: 'Reading stopped. Check the PDF and resume from the last checkpoint.',
 }
 
+export function errorCodeOf(error: unknown): string {
+  return typeof error === 'string' ? error : error instanceof Error ? error.message : String(error)
+}
+
 export const explain = (reason: unknown) =>
-  errors[reason instanceof Error ? reason.message : String(reason)] ?? 'Check the inputs and try again.'
+  errors[errorCodeOf(reason)] ?? 'Check the inputs and try again.'
 
 /** Explains known Desktop error codes while preserving already human-readable validation messages. */
 export function explainDesktopError(reason: unknown): string {
-  const code = reason instanceof Error ? reason.message : String(reason)
+  const code = errorCodeOf(reason)
   if (Object.hasOwn(errors, code)) return errors[code]!
   if (reason instanceof Error && reason.message && !/^[a-z0-9_]+$/.test(reason.message)) {
     return reason.message

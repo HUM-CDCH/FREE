@@ -177,3 +177,32 @@ test('enforces 20,000-char text cap, 500-entry project cap, and rejects forbidde
   assert.equal(kept[0].entry.kind === 'message' && kept[0].entry.text, 'msg-13')
   assert.equal(kept.at(-1)!.entry.kind === 'message' && kept.at(-1)!.entry.text, `msg-${PROJECT_CHAT_MAX_ENTRIES + 12}`)
 })
+
+test('ProjectChatStore rejects entries containing active secrets with secret_in_message without writing to SQLite', (t) => {
+  const { q, lib } = fixture(t)
+  const secret = 'sk-never-persist-987654'
+  const chat = new ProjectChatStore(q, (text) => text.includes(secret))
+  const p = lib.create('Secret Guard')
+
+  assert.throws(
+    () => chat.append(p.id, { kind: 'message', role: 'user', text: `oops ${secret}` }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  assert.throws(
+    () => chat.append(p.id, { kind: 'instruction', text: 'safe', answer: `leaked ${secret}` }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  assert.throws(
+    () => chat.append(p.id, { kind: 'proposal', status: 'pending', summary: 'safe', payload: { nested: [secret] } }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  assert.throws(
+    () =>
+      chat.appendMany(p.id, [
+        { entry: { kind: 'message', role: 'user', text: 'clean first' } },
+        { entry: { kind: 'error', text: `failed with ${secret}` } },
+      ]),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  assert.deepEqual(chat.list(p.id), [])
+})
