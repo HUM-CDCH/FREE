@@ -51,8 +51,10 @@ export function shouldApplyCreatedTemplate(options: {
   current: ProjectNavLocation | undefined
   startActionGen: number
   currentActionGen: number
+  importingSchema?: boolean
 }): boolean {
   if (!options.mounted) return false
+  if (options.importingSchema) return false
   if (options.currentActionGen !== options.startActionGen) return false
   if (!options.origin || !options.current) return true
   return (
@@ -136,7 +138,11 @@ export function projectSummaryForTemplate(
       templateRevisionIds.add(rev.id)
     }
   }
-  const templateJobs = data.jobs.filter(job => templateRevisionIds.has(job.inputs.schemaRevisionId))
+  const templateJobs = data.jobs.filter(job =>
+    job.extractionSchemaId != null
+      ? job.extractionSchemaId === selectedSchema.id
+      : templateRevisionIds.has(job.inputs.schemaRevisionId),
+  )
   const currentSchemaRevisionReviewed = Boolean(
     (!schemaStabilised && selectedSchema.hasStabilisedRevision)
     || (
@@ -407,6 +413,8 @@ export default function Project({
   } | null>(null)
   const [deletingSchema, setDeletingSchema] = useState<{ id: string; name: string } | null>(null)
   const [codebookOpen, setCodebookOpen] = useState(false)
+  const codebookOpenRef = useRef(false)
+  codebookOpenRef.current = codebookOpen
   const [creatingTemplate, setCreatingTemplate] = useState(false)
   const [newName, setNewName] = useState('')
   const [newDescription, setNewDescription] = useState('')
@@ -545,6 +553,7 @@ export default function Project({
         current: getNavLocation?.(),
         startActionGen,
         currentActionGen: templateActionGenRef.current,
+        importingSchema: codebookOpenRef.current,
       })) return
       setCreatingTemplate(false)
       setNewName('')
@@ -851,8 +860,13 @@ export default function Project({
         <h2 className="text-xs font-bold text-ink-muted">
           <button
             type="button"
-            onClick={() => setCodebookOpen(true)}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent/40"
+            disabled={creatingTemplate || creatingBusy}
+            onClick={() => {
+              templateActionGenRef.current += 1
+              codebookOpenRef.current = true
+              setCodebookOpen(true)
+            }}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-default disabled:opacity-40 disabled:hover:text-ink-muted"
           >
             <span aria-hidden="true" className="inline-block text-[10px]">＋</span>
             Or import an Excel codebook…
@@ -863,9 +877,12 @@ export default function Project({
         </p>
         <SchemaImport
           schema={codebookTarget}
-          disabled={false}
+          disabled={creatingTemplate || creatingBusy}
           open={codebookOpen}
-          onClose={() => setCodebookOpen(false)}
+          onClose={() => {
+            codebookOpenRef.current = false
+            setCodebookOpen(false)
+          }}
           previewWorkbook={previewWorkbook}
         />
       </section>

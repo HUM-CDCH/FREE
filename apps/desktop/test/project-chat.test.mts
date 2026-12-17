@@ -258,4 +258,40 @@ test('ProjectChatStore rejects active secrets and Codex login URLs with secret_i
     () => dummyChat.append(p.id, { kind: 'message', role: 'user', text: 'contains text in value' }),
     (err: Error) => err.message === 'secret_in_message',
   )
+
+  // Dynamic property keys inside proposal.payload and extraction-summary.details MUST be screened for secrets and auth URLs.
+  const authUrl = 'https://auth.openai.com/oauth/authorize?response_type=code&state=key-leak'
+  assert.throws(
+    () => chat.append(p.id, { kind: 'proposal', status: 'pending', summary: 'safe', payload: { [secret]: 'harmless' } }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  assert.throws(
+    () =>
+      chat.append(p.id, {
+        kind: 'proposal',
+        status: 'pending',
+        summary: 'safe',
+        payload: { nested: [{ [authUrl]: 1 }] },
+      }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  assert.throws(
+    () =>
+      chat.append(p.id, {
+        kind: 'extraction-summary',
+        text: 'safe summary',
+        details: { [secret]: true },
+      }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  assert.throws(
+    () =>
+      standaloneChat.append(p.id, {
+        kind: 'extraction-summary',
+        text: 'safe summary',
+        details: { deep: { [authUrl]: 'ok' } },
+      }),
+    (err: Error) => err.message === 'secret_in_message',
+  )
+  assert.equal(chat.list(p.id).length, 2, 'rejected dynamic-key payloads must not write to SQLite')
 })

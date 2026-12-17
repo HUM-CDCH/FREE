@@ -1767,3 +1767,161 @@ test('SchemaAssistant screens source Markdown excerpts and schema allowedValues 
   assert.equal(p2.corrections.length, 0)
   assert.ok(p2.dropped.some((d) => d.includes('proposed value cannot contain credentials.')))
 })
+
+test('SchemaAssistant screens editable top-level and nested node.id and rejects credentials crossing 48,000-character source window boundaries', async () => {
+  const activeSecret = 'sk-active-key-48k-boundary-111'
+  const otherSecret = 'sk-other-key-48k-boundary-999'
+  const authUrl = 'https://auth.openai.com/codex/device?user_code=STRAD-DLE1'
+  const target = makeTarget('chat-model')
+
+  // 1. Top-level and nested editable node.id containing API key or auth URL are blocked across all assistant ops.
+  for (const leak of [activeSecret, otherSecret, authUrl]) {
+    let sends = 0
+    const makeIdAssistant = (valuesNodeId?: string) =>
+      new SchemaAssistant({
+        documentMarkdown: () => ({ markdown: '# Clean source' }),
+        loadExtraction: () => ({
+          extractionId: EXTRACTION_ID,
+          snapshotVersion: 1,
+          markdown: '# Clean source',
+          values: [
+            {
+              id: 'v1',
+              path: ['records', 0, 'title'],
+              node: { id: valuesNodeId ?? 'safe-id', name: 'title', type: 'string' },
+              processing: 'saved',
+              modelValue: 'Clean value',
+              evidence: [],
+              editedCells: [],
+              reviewRevision: 0,
+              correction: null,
+              historicalCorrection: null,
+            },
+          ],
+        }),
+        resolveTarget: () => target,
+        loadConnection: async (t) => makeConfig(t, activeSecret),
+        containsAnySecretIn: async (texts) => texts.some((t) => t.includes(otherSecret)),
+        complete: async () => {
+          sends++
+          throw Error('should_not_send')
+        },
+      })
+
+    const topLevelSchema = {
+      recordDescription: 'Clean record',
+      schemaNodes: [{ id: `fld-${leak}`, name: 'title', type: 'string' as const }],
+    }
+    const nestedSchema = {
+      recordDescription: 'Clean record',
+      schemaNodes: [
+        {
+          id: 'group-1',
+          name: 'details',
+          type: 'object' as const,
+          children: [{ id: `nested-${leak}`, name: 'year', type: 'integer' as const }],
+        },
+      ],
+    }
+
+    const assistant = makeIdAssistant()
+    for (const schema of [topLevelSchema, nestedSchema]) {
+      await assert.rejects(
+        assistant.generateSchema({
+          projectId: PROJECT_ID,
+          sourceRevisionIds: [SOURCE_A],
+          baseDefinition: schema,
+          operationId: randomUUID(),
+        }),
+        (err: Error) => err.message === 'secret_in_message',
+      )
+      await assert.rejects(
+        assistant.schemaChat({
+          projectId: PROJECT_ID,
+          message: 'Explain this schema',
+          currentSchema: schema,
+          operationId: randomUUID(),
+        }),
+        (err: Error) => err.message === 'secret_in_message',
+      )
+      await assert.rejects(
+        assistant.editSchema({
+          projectId: PROJECT_ID,
+          instruction: 'Add a date field',
+          currentSchema: schema,
+          direct: true,
+          operationId: randomUUID(),
+        }),
+        (err: Error) => err.message === 'secret_in_message',
+      )
+    }
+    const corrAssistant = makeIdAssistant(`val-${leak}`)
+    await assert.rejects(
+      corrAssistant.proposeCorrections({
+        projectId: PROJECT_ID,
+        extractionId: EXTRACTION_ID,
+        instruction: 'Check title',
+        operationId: randomUUID(),
+      }),
+      (err: Error) => err.message === 'secret_in_message',
+    )
+    assert.equal(sends, 0, `no provider request may be sent when node.id contains ${leak}`)
+  }
+
+  // 2. Credential straddling character 48,000 inside a single long paragraph (no \n\n) splits into two clean windows,
+  //    yet MUST be rejected BEFORE any window is sent in generateSchema and schemaChat.
+  for (const leak of [activeSecret, otherSecret, authUrl]) {
+    const half = Math.floor(leak.length / 2)
+    const straddlingParagraph = 'A'.repeat(48_000 - half) + leak + 'B'.repeat(2_000)
+    assert.equal(straddlingParagraph.slice(0, 48_000).includes(leak), false, 'first window half must be individually clean')
+    assert.equal(straddlingParagraph.slice(48_000).includes(leak), false, 'second window half must be individually clean')
+
+    let genSends = 0
+    const genAssistant = new SchemaAssistant({
+      documentMarkdown: () => ({ markdown: straddlingParagraph }),
+      loadExtraction: () => { throw Error('unused') },
+      resolveTarget: () => target,
+      loadConnection: async (t) => makeConfig(t, activeSecret),
+      containsAnySecretIn: async (texts) => texts.some((t) => t.includes(otherSecret)),
+      complete: async () => {
+        genSends++
+        throw Error('should_not_send')
+      },
+    })
+    await assert.rejects(
+      genAssistant.generateSchema({
+        projectId: PROJECT_ID,
+        sourceRevisionIds: [SOURCE_A],
+        operationId: randomUUID(),
+      }),
+      (err: Error) => err.message === 'secret_in_message',
+    )
+    assert.equal(genSends, 0, 'generateSchema MUST NOT send window 1 when a credential straddles char 48,000')
+
+    let chatAnswerSends = 0
+    const chatAssistant = new SchemaAssistant({
+      documentMarkdown: () => ({ markdown: straddlingParagraph }),
+      loadExtraction: () => { throw Error('unused') },
+      resolveTarget: () => target,
+      loadConnection: async (t) => makeConfig(t, activeSecret),
+      containsAnySecretIn: async (texts) => texts.some((t) => t.includes(otherSecret)),
+      complete: async (_cfg, req) => {
+        if (req.user.includes('Source document:')) {
+          chatAnswerSends++
+          throw Error('should_not_send_window')
+        }
+        return { text: '{"intent":"question","focus":null}', inputTokens: 10, outputTokens: 10 }
+      },
+    })
+    await assert.rejects(
+      chatAssistant.schemaChat({
+        projectId: PROJECT_ID,
+        message: 'What does the document say?',
+        activeSourceRevisionId: SOURCE_A,
+        operationId: randomUUID(),
+      }),
+      (err: Error) => err.message === 'secret_in_message',
+    )
+    assert.equal(chatAnswerSends, 0, 'schemaChat MUST NOT send window 1 when a credential straddles char 48,000')
+  }
+})

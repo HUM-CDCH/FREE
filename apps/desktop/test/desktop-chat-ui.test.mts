@@ -20,6 +20,9 @@ registerHooks({
 })
 
 const {
+  MAX_SCHEMA_DEFINITION_BYTES,
+  assertSchemaDefinitionSize,
+  createDesktopExtractionSchema,
   createDesktopSchemaPersistence,
   listDesktopSchemaRevisions,
   normalizeSchemaRevision,
@@ -3337,4 +3340,478 @@ test('Round 9 MEDIUM #3 & #4, LOW #9, #10, and #11: committingGeneration disable
   const fetchedHead = await persistForLimit.fetchCurrent?.(new AbortController().signal)
   assert.equal(fetchedHead?.revision.schemaRevisionId, REV_10)
   assert.deepEqual(fetchedHead?.revision.schemaNodes, [{ id: 'n1', name: 'sender', type: 'string' }])
+})
+
+test('Round 10 HIGH #3, MEDIUM #4, MEDIUM #8, and LOW #10: compact state.schemas & job.extractionSchemaId, 4 MiB client pre-check, Review read-only reset on hide, and Excel import guard', async () => {
+  // HIGH #3 (UI side): Historical jobs carry `extractionSchemaId` when `state.schemas` holds only head revisions.
+  const SCHEMA_A = '44444444-4444-4444-8444-444444444101'
+  const SCHEMA_B = '44444444-4444-4444-8444-444444444102'
+  const REV_A1 = '55555555-5555-4555-8555-555555555101'
+  const REV_A2 = '55555555-5555-4555-8555-555555555102'
+  const REV_B1 = '55555555-5555-4555-8555-555555555103'
+  const TARGET = {
+    id: 'conn-r10',
+    provider: 'openai' as const,
+    model: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'session' as const,
+    contextTokens: 32000,
+    maxTokens: 4096,
+  }
+  const summaryA = {
+    id: SCHEMA_A,
+    projectContextId: PROJECT_ID,
+    name: 'Template A',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    latestRevisionId: REV_A2,
+    latestRevisionNumber: 2,
+    latestOrigin: 'researcher-edit' as const,
+    latestSummary: 'Head rev 2',
+    latestCreatedAt: '2026-12-02T00:00:00.000Z',
+    latestStabilisedAt: null,
+    latestFieldCount: 1,
+    hasStabilisedRevision: false,
+    extractionCount: 1,
+  }
+  const summaryB = {
+    ...summaryA,
+    id: SCHEMA_B,
+    name: 'Template B',
+    latestRevisionId: REV_B1,
+    latestRevisionNumber: 1,
+    extractionCount: 0,
+  }
+  const sources: DesktopWorkspaceState['sources'] = [
+    { id: 'src-r10', documentId: 'doc-r10', name: 'letter.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' },
+  ]
+  // Notice: `state.schemas` contains ONLY the head revisions (REV_A2 and REV_B1) — REV_A1 is omitted!
+  const headOnlySchemas: DesktopWorkspaceState['schemas'] = [
+    { id: REV_A2, extractionSchemaId: SCHEMA_A, revisionNumber: 2, approved: false, definition: undefined },
+    { id: REV_B1, extractionSchemaId: SCHEMA_B, revisionNumber: 1, approved: false, definition: { recordDescription: 'B', recordScope: 'document', schemaNodes: [{ id: 'b1', name: 'b', type: 'string' }] } },
+  ]
+  const pilotJobOnRevA1: DesktopWorkspaceState['jobs'][number] = {
+    id: 'job-pilot-a1',
+    documentId: 'doc-r10',
+    extractionSchemaId: SCHEMA_A,
+    state: 'complete',
+    intent: 'RUN',
+    version: 1,
+    epoch: 1,
+    unknown: 0,
+    error: null,
+    reviewed: false,
+    inputs: {
+      projectId: PROJECT_ID,
+      sourceRevisionId: 'src-r10',
+      sourceName: 'letter.pdf',
+      schemaRevisionId: REV_A1,
+      strategy: 'CATALOG',
+      mode: 'sample',
+      batchId: 'batch-r10',
+      target: TARGET,
+    },
+  }
+  const baseSummary: DesktopWorkspaceState['projects'][number]['summary'] = {
+    sourceDocumentCount: 1,
+    extractedSourceDocumentCount: 0,
+    reviewedSourceDocumentCount: 0,
+    staleSourceDocumentCount: 0,
+    extractionCount: 1,
+    pendingExtractionSourceDocumentCount: 1,
+    currentSchemaRevisionId: REV_A2,
+    schemaStabilised: false,
+    currentSchemaRevisionReviewed: false,
+    runningBatch: null,
+    phase: 'pilot',
+  }
+
+  // projectSummaryForTemplate matches pilotJobOnRevA1 to A via job.extractionSchemaId and excludes it from B.
+  const projectedA = projectSummaryForTemplate(baseSummary, { sources, schemas: headOnlySchemas, jobs: [pilotJobOnRevA1] }, summaryA)
+  assert.equal(projectedA.extractionCount, 1)
+  assert.equal(projectedA.extractedSourceDocumentCount, 1)
+  const projectedB = projectSummaryForTemplate(baseSummary, { sources, schemas: headOnlySchemas, jobs: [pilotJobOnRevA1] }, summaryB)
+  assert.equal(projectedB.extractionCount, 0)
+  assert.equal(projectedB.extractedSourceDocumentCount, 0)
+
+  // buildDesktopProjectGuide matches pilotJobOnRevA1 to A and excludes it from B.
+  const guideA = buildDesktopProjectGuide({
+    projectId: PROJECT_ID,
+    sources,
+    jobs: [pilotJobOnRevA1],
+    schemas: headOnlySchemas,
+    extractionSchemas: [summaryA, summaryB],
+    selectedSchemaId: SCHEMA_A,
+    currentDocumentId: 'doc-r10',
+  })
+  assert.equal(guideA.batches.length, 1)
+  assert.equal(guideA.batches[0]?.extractionSchemaId, SCHEMA_A)
+  const guideB = buildDesktopProjectGuide({
+    projectId: PROJECT_ID,
+    sources,
+    jobs: [pilotJobOnRevA1],
+    schemas: headOnlySchemas,
+    extractionSchemas: [summaryA, summaryB],
+    selectedSchemaId: SCHEMA_B,
+    currentDocumentId: 'doc-r10',
+  })
+  assert.equal(guideB.batches.length, 0)
+
+  // selectHistoricalJob resolves SCHEMA_A from job.extractionSchemaId even when REV_A1 is absent from headOnlySchemas.
+  let switchedSchema: string | null = null
+  selectHistoricalJob({
+    job: pilotJobOnRevA1,
+    currentDocumentId: 'doc-r10',
+    currentSelectedSchemaId: SCHEMA_B,
+    sources,
+    schemas: headOnlySchemas,
+    guardNavigation: fn => fn(),
+    commitSelect: () => {},
+    onSelectSchema: id => { switchedSchema = id },
+  })
+  assert.equal(switchedSchema, SCHEMA_A)
+
+  // resolveOpenRevision: when row.definition is omitted (over byte budget), MUST return initialRevision: null
+  // instead of fabricating an empty schemaNodes: [] draft!
+  const omittedDefResult = resolveOpenRevision(
+    {
+      projects: [],
+      projectSources: [],
+      sources,
+      schemas: headOnlySchemas,
+      extractionSchemas: [summaryA, summaryB],
+      jobs: [],
+      connections: [],
+      roles: {},
+      preferences: { ocrModel: 'tesseract', wizardNeeded: false },
+      active: false,
+      modelInventory: [],
+    } as unknown as DesktopWorkspaceState,
+    SCHEMA_A,
+  )
+  assert.equal(omittedDefResult.summary?.id, SCHEMA_A)
+  assert.equal(omittedDefResult.row?.id, REV_A2)
+  assert.equal(omittedDefResult.initialRevision, null)
+
+  // MEDIUM #4 (UI side): Client-side 4 MiB schema pre-check rejects locally BEFORE invoking IPC!
+  assert.equal(MAX_SCHEMA_DEFINITION_BYTES, 4 * 1024 * 1024)
+  assert.match(explainDesktopError('schema_too_large'), /4 MB/i)
+  assert.match(explainDesktopError('request_too_large'), /16 MB/i)
+
+  const hugeDefinition: SavedSchemaDefinition = {
+    recordDescription: 'Huge template',
+    recordScope: 'records',
+    schemaNodes: [{ id: 'huge', name: 'huge', type: 'string', description: 'x'.repeat(MAX_SCHEMA_DEFINITION_BYTES + 1024) }],
+  }
+  assert.throws(() => assertSchemaDefinitionSize(hugeDefinition), /4 MB/i)
+
+  let invokeCalled = 0
+  const spyInvoke = async <T,>(): Promise<T> => {
+    invokeCalled += 1
+    return null as T
+  }
+  await assert.rejects(
+    () => createDesktopExtractionSchema({ projectId: PROJECT_ID, name: 'Huge', definition: hugeDefinition }, spyInvoke),
+    /4 MB/i,
+  )
+  const sizePersistence = createDesktopSchemaPersistence({
+    projectId: PROJECT_ID,
+    initial: null,
+    debounceMs: 0,
+    invoke: spyInvoke,
+  })
+  await assert.rejects(() => sizePersistence.initialize(hugeDefinition, undefined, null, 'records'), /4 MB/i)
+  const existingSizePersistence = createDesktopSchemaPersistence({
+    projectId: PROJECT_ID,
+    initial: {
+      schemaRevisionId: REV_B1,
+      extractionSchemaId: SCHEMA_B,
+      revisionNumber: 1,
+      recordDescription: 'B',
+      recordScope: 'document',
+      schemaNodes: [{ id: 'b1', name: 'b', type: 'string' }],
+      stabilisedAt: null,
+    },
+    debounceMs: 0,
+    invoke: spyInvoke,
+  })
+  existingSizePersistence.edit(hugeDefinition, null, 'records')
+  await assert.rejects(() => existingSizePersistence.flush(), /4 MB/i)
+  assert.equal(invokeCalled, 0, 'oversized > 4 MiB schema MUST be rejected locally without calling IPC')
+
+  // LOW #10: Opening Excel codebook import blocks late blank-template creation from navigating away.
+  const origin = { projectId: PROJECT_ID, documentId: '', navGen: 1 }
+  assert.equal(
+    shouldApplyCreatedTemplate({
+      mounted: true,
+      origin,
+      current: origin,
+      startActionGen: 1,
+      currentActionGen: 1,
+      importingSchema: true,
+    }),
+    false,
+  )
+})
+
+test('Round 10 HIGH #3 (hydration): useDesktopSchemaRevision hydrates omitted state.schemas definitions on-demand without dropping to empty', async () => {
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & typeof globalThis } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' })
+  const win = dom.window as unknown as Window & typeof globalThis
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Event: win.Event,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+
+  const SCHEMA_A = '44444444-4444-4444-8444-444444444201'
+  const SCHEMA_B = '44444444-4444-4444-8444-444444444202'
+  const SCHEMA_C = '44444444-4444-4444-8444-444444444203'
+  const SCHEMA_D = '44444444-4444-4444-8444-444444444204'
+  const SCHEMA_E = '44444444-4444-4444-8444-444444444205'
+  const REV_A1 = '55555555-5555-4555-8555-555555555201'
+  const REV_B1 = '55555555-5555-4555-8555-555555555202'
+  const REV_C1 = '55555555-5555-4555-8555-555555555203'
+  const REV_D1 = '55555555-5555-4555-8555-555555555204'
+  const REV_D2 = '55555555-5555-4555-8555-555555555214'
+  const REV_E1 = '55555555-5555-4555-8555-555555555205'
+
+  const revAInline = {
+    schemaRevisionId: REV_A1,
+    extractionSchemaId: SCHEMA_A,
+    revisionNumber: 1,
+    recordDescription: 'Template A',
+    recordScope: 'document' as const,
+    schemaNodes: [{ id: 'a1', name: 'alpha', type: 'string' as const }],
+    stabilisedAt: null,
+    name: 'Template A',
+  }
+  const serverRevisions: Record<string, unknown> = {
+    [REV_A1]: {
+      id: REV_A1,
+      extractionSchemaId: SCHEMA_A,
+      revisionNumber: 1,
+      stabilisedAt: null,
+      definition: { recordDescription: 'Template A', recordScope: 'document', schemaNodes: [{ id: 'a1', name: 'alpha', type: 'string' }] },
+    },
+    [REV_B1]: {
+      id: REV_B1,
+      extractionSchemaId: SCHEMA_B,
+      revisionNumber: 1,
+      stabilisedAt: null,
+      definition: { recordDescription: 'Template B', recordScope: 'records', schemaNodes: [{ id: 'b1', name: 'beta_field', type: 'string' }] },
+    },
+    [REV_C1]: {
+      id: REV_C1,
+      extractionSchemaId: SCHEMA_C,
+      revisionNumber: 1,
+      stabilisedAt: null,
+      definition: { recordDescription: 'Template C', recordScope: 'records', schemaNodes: [{ id: 'c1', name: 'gamma_field', type: 'string' }] },
+    },
+    [REV_D1]: {
+      id: REV_D1,
+      extractionSchemaId: SCHEMA_D,
+      revisionNumber: 1,
+      stabilisedAt: null,
+      definition: { recordDescription: 'Template D', recordScope: 'document', schemaNodes: [{ id: 'd1', name: 'delta_field', type: 'string' }] },
+    },
+    [REV_E1]: {
+      id: REV_E1,
+      extractionSchemaId: SCHEMA_E,
+      revisionNumber: 1,
+      stabilisedAt: null,
+      definition: { recordDescription: 'Template E', recordScope: 'records', schemaNodes: [{ id: 'e1', name: 'epsilon_field', type: 'string' }] },
+    },
+  }
+
+  const gates = new Map<string, ReturnType<typeof Promise.withResolvers<unknown>>>()
+  const fetchedIds: string[] = []
+  let listCalls = 0
+  const invoke = async <T,>(method: string, params?: object): Promise<T> => {
+    const p = (params ?? {}) as Record<string, unknown>
+    if (method === 'listExtractionSchemas') {
+      listCalls += 1
+      return [] as T
+    }
+    if (method === 'listSchemaRevisions') return [] as T
+    if (method === 'getSchemaRevision') {
+      const id = String(p.schemaRevisionId)
+      fetchedIds.push(id)
+      const gate = gates.get(id)
+      if (gate) return (await gate.promise) as T
+      return serverRevisions[id] as T
+    }
+    if (method === 'appendSchemaRevision') {
+      return {
+        id: REV_D2,
+        extractionSchemaId: SCHEMA_D,
+        revisionNumber: 2,
+        stabilisedAt: null,
+        definition: p.definition,
+      } as T
+    }
+    return null as T
+  }
+
+  let controllerRef: ReturnType<typeof useDesktopSchemaRevision> | null = null
+  type HarnessProps = {
+    extractionSchemaId: string | null
+    targetRevisionId: string | null
+    targetSchemaName: string | null
+    initialRevision: Parameters<typeof useDesktopSchemaRevision>[0]['initialRevision']
+  }
+  function Harness(props: HarnessProps) {
+    controllerRef = useDesktopSchemaRevision({
+      projectId: PROJECT_ID,
+      extractionSchemaId: props.extractionSchemaId,
+      targetRevisionId: props.targetRevisionId,
+      targetSchemaName: props.targetSchemaName,
+      allowSchemaSwitch: true,
+      initialRevision: props.initialRevision,
+      invoke,
+    })
+    return null
+  }
+
+  try {
+    // 1. Mount directly on a template whose state.schemas definition was omitted: fetches getSchemaRevision(REV_A1)
+    //    directly without listExtractionSchemas and enters view: 'editing' with A's real fields.
+    await React.act(async () => {
+      root.render(React.createElement(Harness, {
+        extractionSchemaId: SCHEMA_A,
+        targetRevisionId: REV_A1,
+        targetSchemaName: 'Template A',
+        initialRevision: null,
+      }))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(listCalls, 0)
+    assert.deepEqual(fetchedIds, [REV_A1])
+    assert.equal(controllerRef!.snapshot().view, 'editing')
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_A)
+    assert.equal(controllerRef!.snapshot().schemaName, 'Template A')
+    assert.equal(controllerRef!.snapshot().draft?.schemaNodes[0]?.name, 'alpha')
+
+    // 2. Switch from A (inline definition) -> B (omitted definition, gated in-flight): MUST NOT drop to 'empty'
+    //    while B is fetching, then transitions cleanly to B's real fields once getSchemaRevision(REV_B1) resolves.
+    await React.act(async () => {
+      root.render(React.createElement(Harness, {
+        extractionSchemaId: SCHEMA_A,
+        targetRevisionId: REV_A1,
+        targetSchemaName: 'Template A',
+        initialRevision: revAInline,
+      }))
+    })
+    const gateB = Promise.withResolvers<unknown>()
+    gates.set(REV_B1, gateB)
+    await React.act(async () => {
+      root.render(React.createElement(Harness, {
+        extractionSchemaId: SCHEMA_B,
+        targetRevisionId: REV_B1,
+        targetSchemaName: 'Template B',
+        initialRevision: null,
+      }))
+    })
+    assert.equal(controllerRef!.snapshot().view, 'editing', 'must not drop to empty while hydrating B')
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_A)
+    await React.act(async () => {
+      gateB.resolve(serverRevisions[REV_B1])
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    gates.delete(REV_B1)
+    assert.equal(controllerRef!.snapshot().view, 'editing')
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_B)
+    assert.equal(controllerRef!.snapshot().schemaName, 'Template B')
+    assert.equal(controllerRef!.snapshot().draft?.schemaNodes[0]?.name, 'beta_field')
+
+    // 3. Stale request cancellation: switch B -> C (slow) -> D (fast); late C response MUST be discarded.
+    const gateC = Promise.withResolvers<unknown>()
+    gates.set(REV_C1, gateC)
+    await React.act(async () => {
+      root.render(React.createElement(Harness, {
+        extractionSchemaId: SCHEMA_C,
+        targetRevisionId: REV_C1,
+        targetSchemaName: 'Template C',
+        initialRevision: null,
+      }))
+    })
+    await React.act(async () => {
+      root.render(React.createElement(Harness, {
+        extractionSchemaId: SCHEMA_D,
+        targetRevisionId: REV_D1,
+        targetSchemaName: 'Template D',
+        initialRevision: null,
+      }))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_D)
+    assert.equal(controllerRef!.snapshot().draft?.schemaNodes[0]?.name, 'delta_field')
+    await React.act(async () => {
+      gateC.resolve(serverRevisions[REV_C1])
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    gates.delete(REV_C1)
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_D)
+    assert.equal(controllerRef!.snapshot().draft?.schemaNodes[0]?.name, 'delta_field')
+
+    // 4. Dirty edit deferral: edit D -> switch to E (omitted definition); E defers until D flushes, then adopts cleanly.
+    await React.act(async () => {
+      controllerRef!.commit(nodes => [...nodes, { id: 'd2', name: 'extra_d', type: 'string' }], 'edit D')
+    })
+    assert.equal(controllerRef!.snapshot().save?.status, 'dirty')
+    await React.act(async () => {
+      root.render(React.createElement(Harness, {
+        extractionSchemaId: SCHEMA_E,
+        targetRevisionId: REV_E1,
+        targetSchemaName: 'Template E',
+        initialRevision: null,
+      }))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_D, 'must keep dirty D until saved')
+    await React.act(async () => {
+      await controllerRef!.flush()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(controllerRef!.snapshot().view, 'editing')
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_E)
+    assert.equal(controllerRef!.snapshot().schemaName, 'Template E')
+    assert.equal(controllerRef!.snapshot().draft?.schemaNodes[0]?.name, 'epsilon_field')
+
+    // 5. True empty reset when both initialRevision and targetRevisionId are null.
+    await React.act(async () => {
+      root.render(React.createElement(Harness, {
+        extractionSchemaId: null,
+        targetRevisionId: null,
+        targetSchemaName: null,
+        initialRevision: null,
+      }))
+    })
+    assert.equal(controllerRef!.snapshot().view, 'empty')
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, null)
+  } finally {
+    await React.act(async () => { root.unmount() })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, saved)
+  }
 })

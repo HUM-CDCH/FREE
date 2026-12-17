@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { isRecord, recordScopeSchema } from 'extraction/schema'
 import { CHAT_OFFER_LIMIT, chatHistorySchema, chatViewSchema } from '../../studio/shared/schemaChat.contract.ts'
 import { extractionSchemaNameLimit } from '../../studio/shared/schemaRevision.contract.ts'
-import { DefinitionStore, parseDraft, sourceCoverageSchema } from './definition.ts'
+import { DefinitionStore, assertSchemaDefinitionSize, parseDraft, sourceCoverageSchema } from './definition.ts'
 import { reviewExcerpts } from './evidence.ts'
 import { directory } from './directory.ts'
 import { preferencesDdl } from './archive.ts'
@@ -36,7 +36,7 @@ function visible({ id, documentId, projectId, name, generation, sha256, digest, 
 }
 
 const summary = z.object({
-  id: uuid, documentId: uuid.nullable(), state: z.enum(['queued', 'running', 'interrupted', 'paused', 'stopped', 'complete', 'failed']),
+  id: uuid, documentId: uuid.nullable(), extractionSchemaId: uuid.nullable(), state: z.enum(['queued', 'running', 'interrupted', 'paused', 'stopped', 'complete', 'failed']),
   version: revision, epoch: revision, intent: z.enum(['RUN', 'STOP', 'PAUSE']), unknown: revision,
   reviewed: z.boolean(),
   error: z.string().regex(/^[a-z_]{1,48}$/).nullable().catch('unexpected_exit'),
@@ -296,6 +296,7 @@ export class Workspace {
         this.collectValueStrings(node, out)
         continue
       }
+      if (typeof node.id === 'string' && node.id) out.push(node.id)
       if (typeof node.name === 'string' && node.name) out.push(node.name)
       if (typeof node.description === 'string' && node.description) out.push(node.description)
       if (Array.isArray(node.allowedValues)) {
@@ -466,12 +467,13 @@ export class Workspace {
           0) ELSE 0 END AS reviewed`
       : '0 AS reviewed'
     const jobs = projectId ? q.db.prepare(`
-      SELECT j.id,r.documentId,j.state,j.version,j.epoch,j.intent,j.error,
+      SELECT j.id,r.documentId,sr.extractionSchemaId,j.state,j.version,j.epoch,j.intent,j.error,
         (SELECT count(*) FROM call c WHERE c.job=j.id AND c.answered=0) AS unknown,
         ${reviewedExpr},
         json_remove(s.inputs,'$.schema','$.options') AS inputs
       FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection
       LEFT JOIN source_revision r ON r.id=j.source
+      LEFT JOIN schema_revision sr ON sr.id=json_extract(s.inputs,'$.schemaRevisionId')
       WHERE j.project=? ORDER BY j.rowid DESC`).all(projectId)
       .map(row => summary.parse({ ...row, reviewed: Boolean(row.reviewed), inputs: JSON.parse(String(row.inputs)) })) : []
     const targets = connections.list()
@@ -487,7 +489,7 @@ export class Workspace {
       roles: { chat: connections.current('chat'), schema: connections.current('schema'), extract: connections.current('extract') },
       effectiveRoles: connections.effectiveRoles(),
       sources: projectId ? library.sources(projectId).map(visible) : [],
-      schemas: projectId ? library.schemas(projectId) : [],
+      schemas: projectId ? library.latestSchemas(projectId) : [],
       extractionSchemas: projectId ? this.definitions.listExtractionSchemas(projectId) : [],
     }
   }
@@ -586,6 +588,7 @@ export class Workspace {
       case 'initializeSchemaRevision': {
         const p = initializeSchemaRevisionParams.parse(params)
         return (async () => {
+          assertSchemaDefinitionSize(p.definition)
           if (await this.containsSecretInSchemaPayload({ name: p.name, summary: p.summary, definition: p.definition })) {
             throw Error('secret_in_message')
           }
@@ -595,6 +598,7 @@ export class Workspace {
       case 'appendSchemaRevision': {
         const p = appendSchemaRevisionParams.parse(params)
         return (async () => {
+          assertSchemaDefinitionSize(p.definition)
           if (await this.containsSecretInSchemaPayload({ summary: p.summary, definition: p.definition })) {
             throw Error('secret_in_message')
           }

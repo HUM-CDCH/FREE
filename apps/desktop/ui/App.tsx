@@ -333,7 +333,7 @@ export async function resumeExtractionFlow(options: {
  * edit on template A cannot be left desynchronized from selected template B.
  */
 export function selectHistoricalJob(options: {
-  job: Pick<JobSummary, 'id' | 'documentId' | 'inputs'>
+  job: Pick<JobSummary, 'id' | 'documentId' | 'inputs'> & { extractionSchemaId?: string | null }
   currentDocumentId: string
   currentSelectedSchemaId: string | null
   sources: readonly DesktopWorkspaceState['sources'][number][]
@@ -356,7 +356,7 @@ export function selectHistoricalJob(options: {
   const current = sources.find(s => s.documentId === job.documentId)
   if (!current) return false
   const revRow = schemas.find(s => s.id === job.inputs.schemaRevisionId)
-  const nextSchemaId = revRow?.extractionSchemaId ?? null
+  const nextSchemaId = job.extractionSchemaId ?? revRow?.extractionSchemaId ?? null
   const commit = () => {
     commitSelect(current.documentId, job.id)
     if (nextSchemaId) onSelectSchema(nextSchemaId)

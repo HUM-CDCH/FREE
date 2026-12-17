@@ -1486,4 +1486,90 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(input.value).toBe(oversized)
     view.unmount()
   })
+
+  it('disables chat composer and blocks template/correction actions when viewing read-only Results (Round 10 MEDIUM #8)', () => {
+    const readySchema = schemaWithFields()
+    const mockSend = vi.fn(async () => {})
+    const mockAsk = vi.fn(async () => {})
+    const onRegenerate = vi.fn()
+    const proposeCorrection = vi.fn(async () => {})
+    const clearHeard = vi.fn()
+    const appendMessage = vi.fn()
+    let heard: HeardRequest | null = null
+
+    function ReadOnlyReadyHarness() {
+      const chat = useSchemaChat({ schema: readySchema })
+      return (
+        <RailChat
+          schema={readySchema}
+          chat={{
+            ...chat,
+            input: 'Add field date',
+            send: mockSend,
+            ask: mockAsk,
+            heard,
+            clearHeard,
+            appendMessage,
+          }}
+          sourceDocumentName="letters.pdf"
+          readOnly
+          onRegenerate={onRegenerate}
+          corrections={{
+            pending: null,
+            busy: null,
+            propose: proposeCorrection,
+            save: vi.fn(async () => {}),
+            discard: vi.fn(),
+            stop: vi.fn(),
+            available: false,
+            target: null,
+          }}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const readyView = render(<ReadOnlyReadyHarness />)
+    const readyComposer = screen.getByRole('textbox') as HTMLTextAreaElement
+    expect(readyComposer).toBeDisabled()
+    expect(readyComposer.placeholder).toMatch(/Return to the latest results to edit in chat/i)
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+    fireEvent.keyDown(readyComposer, { key: 'Enter' })
+    expect(mockSend).not.toHaveBeenCalled()
+
+    // Even if a late `heard` request arrives while readOnly, it MUST NOT open Regenerate or propose corrections.
+    heard = { action: 'generate', offer: null }
+    readyView.rerender(<ReadOnlyReadyHarness />)
+    expect(onRegenerate).not.toHaveBeenCalled()
+    expect(clearHeard).toHaveBeenCalled()
+
+    heard = { action: 'correct', offer: null, said: { message: 'Fix record 1', history: [], view: 'results', target: null } }
+    readyView.rerender(<ReadOnlyReadyHarness />)
+    expect(proposeCorrection).not.toHaveBeenCalled()
+    readyView.unmount()
+
+    // Pre-schema mode ALSO disables composer and suppresses the Generate set-aside card when readOnly.
+    const emptySchema = createSchemaEditorController(testSchemaPersistence(), { initialDraft: null })
+    function ReadOnlyPreSchemaHarness() {
+      const chat = useSchemaChat({ schema: emptySchema })
+      return (
+        <RailChat
+          schema={emptySchema}
+          chat={{ ...chat, ask: mockAsk }}
+          sourceDocumentName="letters.pdf"
+          onGenerate={vi.fn()}
+          readOnly
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+    const preView = render(<ReadOnlyPreSchemaHarness />)
+    const preComposer = screen.getByRole('textbox') as HTMLTextAreaElement
+    expect(preComposer).toBeDisabled()
+    expect(preComposer.placeholder).toMatch(/Return to the latest results to edit in chat/i)
+    expect(screen.queryByRole('button', { name: /Generate template/i })).not.toBeInTheDocument()
+    preView.unmount()
+  })
 })

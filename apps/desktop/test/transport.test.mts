@@ -1564,6 +1564,19 @@ test('classifyHttp4xxError distinguishes schema-keyword refusals (quotes, backti
 
   // Schema-keyword refusals MUST return null (never prompt-only fallback or cache).
   for (const message of [
+    'json_schema does not support the following keywords: enum, const',
+    'response_format does not support the following keywords: enum, const',
+    'Unsupported JSON Schema keywords: enum, const',
+    'The following schema keywords are not supported: enum, const',
+    'json_schema does not support the following properties: patternProperties',
+    'json_schema does not support these constraints: minLength, maxLength',
+    'json_schema does not support certain attributes: examples',
+    'json_schema does not support these features: recursion',
+    'json_schema does not support union types',
+    'Unsupported schema constructs: oneOf, anyOf',
+    'The following clauses are not supported: if, then, else',
+    'Invalid schema directives: $defs',
+    'Schema combinators are not supported',
     'json_schema does not support required',
     'json_schema does not support $ref',
     'json_schema does not support $defs',
@@ -1589,12 +1602,48 @@ test('classifyHttp4xxError distinguishes schema-keyword refusals (quotes, backti
     'Unsupported format: `json_schema`',
     'Unsupported `format`: `json_schema`',
     'Unsupported format: json_object',
+    "response_format does not support type 'json_schema'",
+    "Unknown property 'response_format'",
+    "create() got an unexpected keyword argument 'response_format'",
     'json_schema format is not supported',
     'This endpoint does not support format json_schema',
     'Unsupported parameter: response_format json_schema',
   ]) {
     assert.equal(classifyHttp4xxError(mkErr(message)), 'structured_output', `expected structured_output for: ${message}`)
   }
+
+  // End-to-end HTTP probe + complete() confirms "json_schema does not support the following keywords: enum, const"
+  // with param "response_format" NEVER retries prompt-only, NEVER exposes hidden challenge, and NEVER poisons cache.
+  resetTransportCapabilityCaches()
+  const keywordRefusalBodies: Record<string, unknown>[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    keywordRefusalBodies.push(body)
+    return new Response(
+      JSON.stringify({
+        error: {
+          message: 'json_schema does not support the following keywords: enum, const',
+          type: 'invalid_request_error',
+          param: 'response_format',
+        },
+      }),
+      { status: 400 },
+    )
+  })
+  const keywordCfg = {
+    ...config,
+    providerId: 'openai-compatible' as const,
+    id: 'keyword-refusal-model',
+    baseUrl: 'http://127.0.0.1:19899/v1',
+  }
+  await assert.rejects(probe(keywordCfg), (err: Error) => err.message === 'incompatible_schema')
+  assert.equal(keywordRefusalBodies.length, 1, 'probe must NOT retry prompt-only on schema keyword refusal')
+  assert.ok(keywordRefusalBodies[0]!.response_format, 'first probe request uses response_format')
+  // Subsequent json_schema request must still send response_format (downgrade cache NOT poisoned).
+  await assert.rejects(complete(keywordCfg, request), (err: Error) => err.message === 'incompatible_schema')
+  assert.equal(keywordRefusalBodies.length, 2)
+  assert.ok(keywordRefusalBodies[1]!.response_format, 'subsequent request must NOT be downgraded to prompt-only')
+  t.mock.restoreAll()
 
   // End-to-end HTTP complete() confirms "Unsupported `format`: `json_schema`" falls back cleanly to prompt-only.
   resetTransportCapabilityCaches()

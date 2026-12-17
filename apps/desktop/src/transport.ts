@@ -76,12 +76,21 @@ const UNAMBIGUOUS_SCHEMA_KEYWORD_ALT =
 const SCHEMA_TOKEN_START = '(?<![A-Za-z0-9_$-])'
 const SCHEMA_TOKEN_END = '(?![A-Za-z0-9_$-])'
 const SCHEMA_REFUSAL_AFTER_RE =
-  '(?:is\\s+|are\\s+)?(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|disallowed|forbidden|must\\s+be)'
+  '(?:is\\s+|are\\s+)?(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|cannot\\s+be\\s+used|disallowed|forbidden|must\\s+be)'
 const SCHEMA_REFUSAL_BEFORE_RE =
-  '(?:does\\s+not\\s+support|doesnt\\s+support|not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|cannot\\s+use|cant\\s+use|disallows?|rejects?|invalid|unknown|unrecognized)'
+  '(?:does\\s+not\\s+support|doesnt\\s+support|not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|cannot\\s+use|cant\\s+use|disallows?|rejects?|invalid|unknown|unrecognized)'
+const SCHEMA_DETERMINER_BEFORE =
+  '(?:(?:the\\s+following|the|these|those|some|certain|all|any|such|a|an)\\s+)?'
+const SCHEMA_UNAMBIGUOUS_NOUN =
+  '(?:keywords?(?!\\s+arguments?\\b)|constraints?|constructs?|clauses?|directives?|combinators?)'
+const SCHEMA_ANY_NOUN =
+  '(?:keywords?(?!\\s+arguments?\\b)|propert(?:y|ies)|constraints?|attributes?|features?|constructs?|types?|clauses?|directives?|combinators?)'
+const TOP_LEVEL_MODE_ALT =
+  '(?:json_schema|json_object|structured\\s+outputs?|response_format|guided_json|grammar|text)'
+const NOT_TOP_LEVEL_MODE_AFTER = `(?!\\s*[:=\\-]?\\s*(?:(?:the|a|an)\\s+)?${TOP_LEVEL_MODE_ALT}\\b)`
 const SCHEMA_FILLER_BEFORE =
-  '(?:(?:the|a|an)\\s+)?(?:(?:json\\s+)?schema\\s+)?(?:(?:keyword|property|constraint|attribute)\\s+)?'
-const SCHEMA_FILLER_AFTER = '(?:\\s+(?:keyword|property|constraint|attribute))?'
+  `${SCHEMA_DETERMINER_BEFORE}(?:(?:json\\s+)?schema\\s+)?(?:${SCHEMA_ANY_NOUN}\\s*[:\\-]?\\s*)?`
+const SCHEMA_FILLER_AFTER = `(?:\\s+${SCHEMA_ANY_NOUN})?`
 const FORMAT_TOP_LEVEL_LOOKAHEAD =
   '(?!\\s*[:=\\-]?\\s*(?:json_schema|json_object|structured\\s+outputs?|response_format|text)\\b)'
 const SCHEMA_VALIDATION_NORMALIZED_RE = new RegExp(
@@ -89,10 +98,14 @@ const SCHEMA_VALIDATION_NORMALIZED_RE = new RegExp(
     'invalid_json_schema',
     'invalid\\s+(?:json\\s+)?schema',
     '\\bin\\s+context\\s*=\\s*\\(',
-    '(?:unsupported|unknown|unrecognized|disallowed|forbidden|invalid)\\s+(?:(?:json\\s+)?schema\\s+)?keyword',
-    `(?:keyword|property|constraint|attribute)\\s+${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}\\s+${SCHEMA_REFUSAL_AFTER_RE}`,
-    `${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}\\s+(?:keyword|property|constraint|attribute)\\s+${SCHEMA_REFUSAL_AFTER_RE}`,
-    `${SCHEMA_REFUSAL_BEFORE_RE}\\s*[:\\-]?\\s*(?:(?:the|a|an)\\s+)?(?:(?:json\\s+)?schema\\s+)?(?:(?:keyword|property|constraint|attribute)\\s+${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}|${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}\\s+(?:keyword|property|constraint|attribute))`,
+    `${SCHEMA_REFUSAL_BEFORE_RE}\\s*[:\\-]?\\s*${SCHEMA_DETERMINER_BEFORE}(?:(?:json\\s+)?schema\\s+)?${SCHEMA_UNAMBIGUOUS_NOUN}\\b${NOT_TOP_LEVEL_MODE_AFTER}`,
+    `${SCHEMA_DETERMINER_BEFORE}(?:(?:json\\s+)?schema\\s+)?${SCHEMA_UNAMBIGUOUS_NOUN}(?:\\s*[:\\-]?\\s*(?:${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}(?:\\s*(?:,|and|or)\\s*${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END})*))?\\s+${SCHEMA_REFUSAL_AFTER_RE}`,
+    `${SCHEMA_REFUSAL_BEFORE_RE}\\s*[:\\-]?\\s*${SCHEMA_DETERMINER_BEFORE}(?:json\\s+)?schema\\s+${SCHEMA_ANY_NOUN}\\b${NOT_TOP_LEVEL_MODE_AFTER}`,
+    `(?:json\\s+)?schema\\s+${SCHEMA_ANY_NOUN}\\s+${SCHEMA_REFUSAL_AFTER_RE}`,
+    `\\bjson_schema\\s+(?:does\\s+not\\s+support|doesnt\\s+support|cannot\\s+use|cant\\s+use|disallows?|rejects?)\\s*[:\\-]?\\s*${SCHEMA_DETERMINER_BEFORE}(?:(?:json\\s+)?schema\\s+)?(?:(?:union|nullable|recursive|nested|tuple|numeric|string|array|object|additional)\\s+)?${SCHEMA_ANY_NOUN}\\b${NOT_TOP_LEVEL_MODE_AFTER}`,
+    `${SCHEMA_ANY_NOUN}\\s*[:\\-]?\\s*${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}${NOT_TOP_LEVEL_MODE_AFTER}\\s+${SCHEMA_REFUSAL_AFTER_RE}`,
+    `${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}\\s+${SCHEMA_ANY_NOUN}\\s+${SCHEMA_REFUSAL_AFTER_RE}`,
+    `${SCHEMA_REFUSAL_BEFORE_RE}\\s*[:\\-]?\\s*${SCHEMA_DETERMINER_BEFORE}(?:(?:json\\s+)?schema\\s+)?(?:${SCHEMA_ANY_NOUN}\\s*[:\\-]?\\s*${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}${NOT_TOP_LEVEL_MODE_AFTER}|${SCHEMA_TOKEN_START}${SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}\\s+${SCHEMA_ANY_NOUN})`,
     `${SCHEMA_TOKEN_START}${UNAMBIGUOUS_SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}${SCHEMA_FILLER_AFTER}\\s+${SCHEMA_REFUSAL_AFTER_RE}`,
     `${SCHEMA_REFUSAL_BEFORE_RE}\\s*[:\\-]?\\s*${SCHEMA_FILLER_BEFORE}${SCHEMA_TOKEN_START}${UNAMBIGUOUS_SCHEMA_KEYWORD_ALT}${SCHEMA_TOKEN_END}${SCHEMA_FILLER_AFTER}`,
     `${SCHEMA_REFUSAL_BEFORE_RE}\\s*[:\\-]?\\s*${SCHEMA_FILLER_BEFORE}${SCHEMA_TOKEN_START}format${SCHEMA_TOKEN_END}${FORMAT_TOP_LEVEL_LOOKAHEAD}`,
@@ -127,7 +140,7 @@ const EXTRA_KWARGS_REFUSAL_RE =
 const STRUCTURED_OUTPUT_PARAM_RE =
   /\b(?:response_format|json_schema|json_object|structured\s+outputs?|grammar|guided_json)\b(?!["']?\s*:)/i
 const STRUCTURED_OUTPUT_REFUSAL_RE =
-  /(?:unsupported|not\s+supported|does\s+not\s+support|doesn't\s+support|cannot\s+use|not\s+(?:allowed|permitted|available|implemented|enabled)|unrecognized|unknown\s+(?:field|parameter|property|argument|type|format)|only\s+supports?|extra_forbidden)/i
+  /(?:unsupported|not\s+supported|does\s+not\s+support|doesn't\s+support|cannot\s+use|not\s+(?:allowed|permitted|available|implemented|enabled)|unrecognized|unknown\s+(?:field|parameter|property|argument|type|format)|unexpected\s+(?:field|parameter|keyword|argument)|only\s+supports?|extra_forbidden)/i
 
 function stripEchoedRequestPayload(text: string): string {
   // Remove embedded JSON chat-completion request blobs echoed inside error messages.

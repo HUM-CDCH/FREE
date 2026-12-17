@@ -5,7 +5,8 @@ import {
 } from 'node:fs'
 import { basename, dirname, isAbsolute, join, parse, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { ddl as connections } from './connections.ts'
+import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords.ts'
+import { containsAuthUrl, ddl as connections } from './connections.ts'
 import { parseDraft } from './definition.ts'
 import {
   extractionSchemaDdl, flush, isDocumentName, schemaRevisionDdl, tables as library, verify,
@@ -18,6 +19,12 @@ class ArchiveError extends Error {}
 function invalid(): never { throw new ArchiveError('invalid_archive') }
 
 export const CURRENT_VERSION = 4
+const LEGACY_PROVIDER_LABELS: Record<string, string> = {
+  'codex-cli': 'Codex CLI',
+  openai: 'OpenAI',
+  'openai-compatible': 'OpenAI compatible',
+}
+const STEP_LABEL_LIMIT = 500
 
 export const legacyLibraryV1 = `
 CREATE TABLE IF NOT EXISTS project(
@@ -267,7 +274,37 @@ export function migrate(db: DatabaseSync) {
           const suggestionCountByProject = new Map<string, number>()
           for (const row of legacyAdvice) {
             const projectId = String(row.projectId)
-            const body = JSON.parse(String(row.body)) as { question?: unknown; answer?: unknown; definition?: unknown }
+            const body = JSON.parse(String(row.body)) as {
+              role?: unknown
+              scope?: unknown
+              target?: unknown
+              question?: unknown
+              answer?: unknown
+              definition?: unknown
+            }
+            const legacyRole = body?.role === 'schema' || body?.role === 'chat' ? body.role : null
+            const legacyScope = body?.scope === 'document' || body?.scope === 'records' ? body.scope : null
+            const rawTarget = body?.target && typeof body.target === 'object' && !Array.isArray(body.target)
+              ? body.target as { provider?: unknown; model?: unknown }
+              : null
+            const providerLabel = typeof rawTarget?.provider === 'string'
+              ? (LEGACY_PROVIDER_LABELS[rawTarget.provider] ?? (!containsAuthUrl(rawTarget.provider) ? rawTarget.provider.trim() : ''))
+              : ''
+            const modelLabel = typeof rawTarget?.model === 'string' && !containsAuthUrl(rawTarget.model)
+              ? rawTarget.model.trim()
+              : ''
+            const scopeLabel = legacyScope ? RECORD_SCOPE_WORDS[legacyScope].long : ''
+            const modelAttribution = [providerLabel, modelLabel].filter(Boolean).join(' · ')
+            const provenanceParts = [modelAttribution, scopeLabel].filter(Boolean)
+            if (legacyRole !== null || provenanceParts.length > 0) {
+              const title = legacyRole === 'schema' ? 'Legacy template suggestion' : 'Legacy conversation'
+              const fallbackChoice = legacyRole === 'schema' ? 'Template suggestion' : 'Conversation'
+              const choice = (provenanceParts.join(' · ') || fallbackChoice).slice(0, STEP_LABEL_LIMIT).trim()
+              if (choice) {
+                const stepEntry = JSON.stringify({ kind: 'step', title, choice })
+                if (insertChat.run(randomUUID(), projectId, stepEntry, now).changes !== 1) invalid()
+              }
+            }
             const question = typeof body?.question === 'string' ? body.question.trim().slice(0, PROJECT_CHAT_TEXT_LIMIT) : ''
             const answer = typeof body?.answer === 'string' ? body.answer.trim().slice(0, PROJECT_CHAT_TEXT_LIMIT) : ''
             if (question) {
@@ -282,12 +319,20 @@ export function migrate(db: DatabaseSync) {
               let parsedDefinition: ReturnType<typeof parseDraft> | null = null
               try { parsedDefinition = parseDraft(body.definition) } catch { parsedDefinition = null }
               if (parsedDefinition) {
+                const migratedDefinition = parsedDefinition.recordScope === null && legacyScope !== null
+                  ? { ...parsedDefinition, recordScope: legacyScope }
+                  : parsedDefinition
                 const count = (suggestionCountByProject.get(projectId) ?? 0) + 1
                 suggestionCountByProject.set(projectId, count)
                 const schemaId = randomUUID()
                 const schemaName = count === 1
                   ? 'Migrated Template Suggestion'
                   : `Migrated Template Suggestion ${count}`
+                const summaryPrefix = 'Migrated legacy template suggestion'
+                const trimmedAttr = modelAttribution.slice(0, STEP_LABEL_LIMIT - summaryPrefix.length - 3).trim()
+                const revisionSummary = trimmedAttr
+                  ? `${summaryPrefix} (${trimmedAttr})`
+                  : summaryPrefix
                 if (insertTemplate.run(schemaId, projectId, schemaName, now).changes !== 1) invalid()
                 const revRes = insertSuggestedRevision.run(
                   randomUUID(),
@@ -295,10 +340,10 @@ export function migrate(db: DatabaseSync) {
                   schemaId,
                   1,
                   'suggestion',
-                  'Migrated legacy template suggestion',
+                  revisionSummary,
                   now,
                   null,
-                  JSON.stringify(parsedDefinition),
+                  JSON.stringify(migratedDefinition),
                 )
                 if (revRes.changes !== 1) invalid()
               }

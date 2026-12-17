@@ -5,6 +5,7 @@ import {
 } from 'node:fs'
 import { basename, join, resolve, win32 } from 'node:path'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract.ts'
+import { assertSchemaDefinitionSize } from './definition.ts'
 import type { Inputs, Queue } from './queue.ts'
 import type { OcrModel } from './models.ts'
 
@@ -27,6 +28,8 @@ export type Schema = {
   approved: boolean
   stabilisedAt: string | null
 }
+export type StateSchema = Omit<Schema, 'definition'> & { definition?: unknown }
+export const STATE_SCHEMAS_DEFINITION_BUDGET_BYTES = 16 * 1024 * 1024
 export type SourcePageSpan = { readonly pageNumber: number; readonly start: number }
 export type DocumentMarkdown = { markdown: string; pageSpans: SourcePageSpan[]; pageCount: number }
 export type Parse = (pdf: string, runDir: string, ocr: boolean, ocrModel?: OcrModel) =>
@@ -387,6 +390,7 @@ export class Library {
   }
 
   saveSchema(projectId: string, definition: unknown): Schema {
+    assertSchemaDefinitionSize(definition)
     const id = randomUUID()
     const now = new Date().toISOString()
     this.q.write(() => {
@@ -432,6 +436,59 @@ export class Library {
   schemas(projectId: string): Schema[] {
     return this.q.db.prepare('SELECT * FROM schema_revision WHERE projectId=? ORDER BY ordinal')
       .all(projectId).map(row => this.schemaRow(row))
+  }
+  latestSchemas(
+    projectId: string,
+    maxDefinitionBytes = STATE_SCHEMAS_DEFINITION_BUDGET_BYTES,
+  ): StateSchema[] {
+    const rows = this.q.db.prepare(`
+      SELECT sr.id,sr.projectId,sr.extractionSchemaId,sr.revisionNumber,sr.origin,sr.summary,
+             sr.createdAt,sr.sourceCoverage,sr.approved,sr.stabilisedAt,
+             length(CAST(sr.definition AS BLOB)) AS defBytes
+      FROM schema_revision sr
+      WHERE sr.projectId=?
+        AND sr.revisionNumber=(
+          SELECT max(sr2.revisionNumber)
+          FROM schema_revision sr2
+          WHERE sr2.extractionSchemaId=sr.extractionSchemaId
+        )
+      ORDER BY sr.ordinal ASC
+    `).all(projectId)
+    const includedIds = new Set<string>()
+    let usedBytes = 0
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i]!
+      const defBytes = Number(row.defBytes)
+      if (Number.isFinite(defBytes) && usedBytes + defBytes <= maxDefinitionBytes) {
+        usedBytes += defBytes
+        includedIds.add(String(row.id))
+      }
+    }
+    const readDef = includedIds.size > 0
+      ? this.q.db.prepare('SELECT definition FROM schema_revision WHERE id=?')
+      : null
+    return rows.map(row => {
+      const id = String(row.id)
+      const base: StateSchema = {
+        id,
+        projectId: String(row.projectId),
+        extractionSchemaId: String(row.extractionSchemaId),
+        revisionNumber: Number(row.revisionNumber),
+        origin: String(row.origin) as SchemaOrigin,
+        summary: String(row.summary),
+        createdAt: String(row.createdAt),
+        sourceCoverage: row.sourceCoverage == null ? null : (JSON.parse(String(row.sourceCoverage)) as SourceCoverage),
+        approved: row.approved === 1,
+        stabilisedAt: row.stabilisedAt == null ? null : String(row.stabilisedAt),
+      }
+      if (readDef && includedIds.has(id)) {
+        const defRow = readDef.get(id)
+        if (defRow && typeof defRow.definition === 'string') {
+          base.definition = JSON.parse(defRow.definition)
+        }
+      }
+      return base
+    })
   }
   schema(id: string): Schema {
     return this.schemaRow(this.q.db.prepare('SELECT * FROM schema_revision WHERE id=?').get(id))

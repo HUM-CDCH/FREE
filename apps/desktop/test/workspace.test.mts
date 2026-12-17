@@ -2285,3 +2285,204 @@ test('Workspace screens decide values against credentials, allows placeholder lo
   })
   assert.equal(savedDecision.values[0].correction.decision.value, 'Clean revised title')
 })
+
+test('Workspace screens editable node.id and dynamic chat payload keys, enforces 4 MiB schema cap, and compacts state.schemas with job extractionSchemaId', async (t) => {
+  const { call, q, projectId, id: sourceId, target } = await project(t)
+  const authUrl = 'https://auth.openai.com/oauth/authorize?response_type=code&state=nodeid'
+
+  // 1. HIGH #1: Editable top-level and nested node.id containing API key or auth URL are rejected without persisting.
+  for (const leak of [key, authUrl]) {
+    const topIdDef = {
+      recordScope: 'records' as const,
+      recordDescription: 'Clean record',
+      schemaNodes: [{ id: `fld-${leak}`, name: 'title', type: 'string' as const }],
+    }
+    const nestedIdDef = {
+      recordScope: 'records' as const,
+      recordDescription: 'Clean record',
+      schemaNodes: [
+        {
+          id: 'grp-1',
+          name: 'group',
+          type: 'object' as const,
+          children: [{ id: `nested-${leak}`, name: 'item', type: 'string' as const }],
+        },
+      ],
+    }
+    for (const badDef of [topIdDef, nestedIdDef]) {
+      await assert.rejects(
+        call('initializeSchemaRevision', { projectId, name: 'Bad ID', definition: badDef }),
+        /secret_in_message/,
+      )
+      await assert.rejects(
+        call('schemaChat', {
+          projectId,
+          message: 'Describe fields',
+          currentSchema: badDef,
+          operationId: randomUUID(),
+        }),
+        /secret_in_message/,
+      )
+      await assert.rejects(
+        call('editSchema', {
+          projectId,
+          instruction: 'Add year field',
+          currentSchema: badDef,
+          direct: true,
+          operationId: randomUUID(),
+        }),
+        /secret_in_message/,
+      )
+    }
+  }
+  const cleanTemplate = await call('initializeSchemaRevision', {
+    projectId,
+    name: 'Clean Template',
+    definition: {
+      recordScope: 'records',
+      recordDescription: 'Clean record',
+      schemaNodes: [{ id: 'f-clean', name: 'title', type: 'string' }],
+    },
+  })
+  await assert.rejects(
+    call('appendSchemaRevision', {
+      projectId,
+      extractionSchemaId: cleanTemplate.extractionSchemaId,
+      baseRevisionId: cleanTemplate.id,
+      definition: {
+        recordScope: 'records',
+        recordDescription: 'Clean record',
+        schemaNodes: [{ id: `leaked-${key}`, name: 'title', type: 'string' }],
+      },
+    }),
+    /secret_in_message/,
+  )
+  assert.equal((await call('listSchemaRevisions', { extractionSchemaId: cleanTemplate.extractionSchemaId })).length, 1)
+
+  // 2. MEDIUM #5: Dynamic JSON keys in proposal.payload and extraction-summary.details are rejected with secret_in_message.
+  for (const leak of [key, authUrl]) {
+    await assert.rejects(
+      call('appendProjectChat', {
+        projectId,
+        entry: { kind: 'proposal', status: 'pending', summary: 'Safe summary', payload: { [leak]: 'ok' } },
+      }),
+      /secret_in_message/,
+    )
+    await assert.rejects(
+      call('appendProjectChat', {
+        projectId,
+        entry: { kind: 'extraction-summary', text: 'Safe summary', details: { nested: { [leak]: 1 } } },
+      }),
+      /secret_in_message/,
+    )
+  }
+  assert.deepEqual(await call('listProjectChat', { projectId }), [])
+
+  // 3. MEDIUM #4: >4 MiB schema definition fails with schema_too_large before writing.
+  const over4MiB = {
+    recordScope: 'records' as const,
+    recordDescription: 'Oversized template',
+    schemaNodes: [{ id: 'f-huge', name: 'notes', type: 'string' as const, description: 'Z'.repeat(4 * 1024 * 1024 + 256) }],
+  }
+  await assert.rejects(
+    call('initializeSchemaRevision', { projectId, name: 'Too Large', definition: over4MiB }),
+    /schema_too_large/,
+  )
+  await assert.rejects(
+    call('appendSchemaRevision', {
+      projectId,
+      extractionSchemaId: cleanTemplate.extractionSchemaId,
+      baseRevisionId: cleanTemplate.id,
+      definition: over4MiB,
+    }),
+    /schema_too_large/,
+  )
+
+  // 4. HIGH #3: 160 autosaves of a ~1 MiB template stay compact in state(), return only the head revision per
+  //    extraction_schema, and historical jobs run on revision 1 still expose extractionSchemaId.
+  const oneMiBDesc = 'D'.repeat(1024 * 1024)
+  const bigRev1 = await call('initializeSchemaRevision', {
+    projectId,
+    name: 'Autosaved Register',
+    definition: {
+      recordScope: 'records',
+      recordDescription: 'One large record v1',
+      schemaNodes: [{ id: 'f-big', name: 'notes', type: 'string', description: oneMiBDesc }],
+    },
+  })
+  // Record a historical job on revision 1 before appending 159 more autosaves.
+  const run = await reading()
+  run.inputs.projectId = projectId
+  run.inputs.sourceRevisionId = sourceId
+  run.inputs.schemaRevisionId = bigRev1.id
+  run.inputs.mode = 'single'
+  run.inputs.target = target
+  run.inputs.model = target.model
+  run.snapshot.values = run.snapshot.values.map(v => ({ ...v, schemaRevisionId: bigRev1.id }))
+  const { id: oldJobId } = q.admit('historical-rev1-job', run.inputs)
+  q.publish(q.claim()!, 1, { snapshot: run.snapshot, answers: {} }, true)
+
+  let headRev = bigRev1
+  const nowIso = new Date().toISOString()
+  // Insert 159 additional autosave revisions directly in a single transaction (simulating 160 total autosaves of ~1 MiB).
+  q.write(() => {
+    const insertRev = q.db.prepare(`
+      INSERT INTO schema_revision(
+        id,projectId,extractionSchemaId,revisionNumber,origin,summary,createdAt,sourceCoverage,definition,approved,stabilisedAt
+      ) VALUES(?,?,?,?,?,?,?,?,?,0,NULL)
+    `)
+    const serialized = JSON.stringify({
+      recordScope: 'records',
+      recordDescription: 'One large record autosaved',
+      schemaNodes: [{ id: 'f-big', name: 'notes', type: 'string', description: oneMiBDesc }],
+    })
+    for (let revNum = 2; revNum <= 160; revNum++) {
+      const revId = randomUUID()
+      insertRev.run(revId, projectId, bigRev1.extractionSchemaId, revNum, 'researcher-edit', `Autosave ${revNum}`, nowIso, null, serialized)
+      if (revNum === 160) headRev = { ...bigRev1, id: revId, revisionNumber: 160 }
+    }
+  })
+
+  const compactState = await call('state', { projectId })
+  const stateBytes = Buffer.byteLength(JSON.stringify(compactState), 'utf8')
+  assert.ok(stateBytes < 10 * 1024 * 1024, `state() must stay compact after 160x 1 MiB autosaves, got ${stateBytes} bytes`)
+  const templateSchemas = compactState.schemas.filter(s => s.extractionSchemaId === bigRev1.extractionSchemaId)
+  assert.equal(templateSchemas.length, 1, 'state.schemas must return only the head revision per extraction_schema')
+  assert.equal(templateSchemas[0].id, headRev.id)
+  assert.equal(templateSchemas[0].revisionNumber, 160)
+  assert.ok(templateSchemas[0].definition, 'head revision within budget includes definition')
+
+  const historicalJob = compactState.jobs.find(j => j.id === oldJobId)
+  assert.ok(historicalJob, 'historical job must be present in state.jobs')
+  assert.equal(historicalJob.inputs.schemaRevisionId, bigRev1.id)
+  assert.equal(historicalJob.extractionSchemaId, bigRev1.extractionSchemaId)
+
+  // 5. HIGH #3 byte budget: when distinct templates exceed 16 MiB total definitions, newest templates keep definition
+  //    while over-budget older templates omit definition (undefined) yet preserve metadata and getSchemaRevision works.
+  const largeDef38MiB = {
+    recordScope: 'records' as const,
+    recordDescription: '3.8 MiB distinct template',
+    schemaNodes: [{ id: 'f-38', name: 'notes', type: 'string' as const, description: 'B'.repeat(Math.floor(3.8 * 1024 * 1024)) }],
+  }
+  const extraIds: string[] = []
+  for (let i = 0; i < 5; i++) {
+    const created = await call('initializeSchemaRevision', {
+      projectId,
+      name: `Large Distinct ${i + 1}`,
+      definition: largeDef38MiB,
+    })
+    extraIds.push(created.id)
+  }
+  const budgetedState = await call('state', { projectId })
+  const budgetedBytes = Buffer.byteLength(JSON.stringify(budgetedState), 'utf8')
+  assert.ok(budgetedBytes < 20 * 1024 * 1024, `budgeted state must stay bounded under 20 MiB, got ${budgetedBytes}`)
+  // Newest distinct template keeps its definition; the oldest 3.8 MiB distinct template (5th from end -> >16 MiB) omits definition.
+  const newestRow = budgetedState.schemas.find(s => s.id === extraIds[4])!
+  const oldestExtraRow = budgetedState.schemas.find(s => s.id === extraIds[0])!
+  assert.ok(newestRow.definition !== undefined, 'newest template within 16 MiB budget keeps definition')
+  assert.equal(oldestExtraRow.definition, undefined, 'over-budget template omits definition while keeping metadata')
+  assert.equal(oldestExtraRow.revisionNumber, 1)
+  // On-demand fetch via getSchemaRevision still returns full definition for the omitted entry.
+  const fetched = await call('getSchemaRevision', { schemaRevisionId: oldestExtraRow.id })
+  assert.equal(fetched.definition.schemaNodes[0].id, 'f-38')
+})

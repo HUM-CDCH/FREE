@@ -20,6 +20,21 @@ import type { Queue } from './queue.ts'
 
 export type { SchemaOrigin, SourceCoverage }
 
+export const MAX_SCHEMA_DEFINITION_BYTES = 4 * 1024 * 1024
+
+export function assertSchemaDefinitionSize(raw: unknown): void {
+  let serialized: string
+  try {
+    serialized = JSON.stringify(raw)
+  } catch {
+    throw Error('invalid_schema')
+  }
+  if (typeof serialized !== 'string') throw Error('invalid_schema')
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_SCHEMA_DEFINITION_BYTES) {
+    throw Error('schema_too_large')
+  }
+}
+
 export type ExecutableSchemaDefinition = SavedSchemaDefinition & { recordScope: RecordScope }
 
 export type DesktopSchemaRevisionSummary = {
@@ -127,6 +142,7 @@ function parseUuid(value: unknown): string {
  */
 export function parseDraft(raw: unknown): SavedSchemaDefinition {
   if (!isRecord(raw) || hasOwnProto(raw)) throw Error('invalid_schema')
+  assertSchemaDefinitionSize(raw)
   let definition: SavedSchemaDefinition
   if ('recordScope' in raw) {
     const parsed = savedSchemaDefinitionSchema.safeParse(raw)
@@ -142,6 +158,7 @@ export function parseDraft(raw: unknown): SavedSchemaDefinition {
       fields.some(({ node }) => !node.id.trim())) {
     throw Error('invalid_schema')
   }
+  assertSchemaDefinitionSize(definition)
   return definition
 }
 
@@ -152,6 +169,7 @@ export function parseDraft(raw: unknown): SavedSchemaDefinition {
  */
 export function validateExecutableDefinition(raw: unknown): ExecutableSchemaDefinition {
   if (!isRecord(raw) || hasOwnProto(raw)) throw Error('invalid_schema')
+  assertSchemaDefinitionSize(raw)
   const parsed = savedSchemaDefinitionSchema.safeParse(raw)
   if (!parsed.success) throw Error('invalid_schema')
   const def = parsed.data

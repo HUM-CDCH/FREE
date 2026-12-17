@@ -12,7 +12,7 @@ import { Library } from '../src/library.ts'
 import { PROJECT_CHAT_TEXT_LIMIT, ProjectChatStore } from '../src/project-chat.ts'
 import { Reviews, tables as reviewsDdl } from '../src/reviews.ts'
 import { definition, fixture, legacyFixture } from './archive.mts'
-import { CURRENT_VERSION, migrate, backup } from '../src/archive.ts'
+import { CURRENT_VERSION, migrate, backup, restore } from '../src/archive.ts'
 import { access } from '../src/vault.ts'
 
 const ver = (db) => db.prepare('PRAGMA user_version').get().user_version
@@ -149,12 +149,17 @@ for (const old of [0, 1, 2, 3] as const) {
       recordDescription: 'Approved Article',
     })
 
-    // Verify migrated legacy advice rows became project_chat rows with 20k clamp.
+    // Verify migrated legacy advice rows became project_chat rows with provenance step and 20k clamp.
     const migratedChat = chatStore.list(p.id)
     if (old >= 2) {
-      assert.equal(migratedChat.length, 2)
-      assert.deepEqual(migratedChat[0].entry, { kind: 'message', role: 'user', text: 'First question' })
-      assert.deepEqual(migratedChat[1].entry, {
+      assert.equal(migratedChat.length, 3)
+      assert.deepEqual(migratedChat[0].entry, {
+        kind: 'step',
+        title: 'Legacy conversation',
+        choice: 'Codex CLI · test · Many records per document',
+      })
+      assert.deepEqual(migratedChat[1].entry, { kind: 'message', role: 'user', text: 'First question' })
+      assert.deepEqual(migratedChat[2].entry, {
         kind: 'message',
         role: 'assistant',
         text: 'A'.repeat(PROJECT_CHAT_TEXT_LIMIT),
@@ -180,7 +185,7 @@ for (const old of [0, 1, 2, 3] as const) {
     app.close()
     app = boot()
     assert.equal(copies().length, 1)
-    assert.equal(chatStore.list(p.id).length, old >= 2 ? 2 : 0)
+    assert.equal(chatStore.list(p.id).length, old >= 2 ? 3 : 0)
     assert.equal(retrieved, undefined)
 
     await app.call('rollback', {})
@@ -460,16 +465,130 @@ for (const old of [2, 3] as const) {
       suggestedDocDef,
     )
 
-    // Both Q&A exchanges are still preserved in project_chat.
+    // Both Q&A exchanges are preserved in project_chat with provenance steps.
     const chatEntries = chatStore.list(p.id)
     assert.deepEqual(
       chatEntries.map((c) => c.entry),
       [
+        { kind: 'step', title: 'Legacy template suggestion', choice: 'Many records per document' },
         { kind: 'message', role: 'user', text: 'Propose a burial register template' },
         { kind: 'message', role: 'assistant', text: 'Here is a draft burial register template.' },
+        { kind: 'step', title: 'Legacy template suggestion', choice: 'One record per document' },
         { kind: 'message', role: 'user', text: 'Also suggest a document template' },
         { kind: 'message', role: 'assistant', text: 'Here is a document-level template.' },
       ],
     )
+  })
+}
+
+for (const old of [2, 3] as const) {
+  test(`v${old}→v4 migration preserves legacy advice provenance (provider, model, role, scope) and survives backup/restore round-trip`, (t) => {
+    const legacy = legacyFixture(t, old)
+    const { db, root, parse } = legacy
+    const p = legacy.createProject('Provenance Archive')
+    const draftWithoutScope = {
+      recordScope: null,
+      recordDescription: 'One letter summary.',
+      schemaNodes: [{ id: 'f-sender', name: 'sender', type: 'string' as const }],
+    }
+
+    legacy.insertLegacyAdvice(p.id, {
+      role: 'chat',
+      scope: 'records',
+      target: {
+        id: randomUUID(),
+        provider: 'openai',
+        model: 'gpt-4o-mini',
+        baseUrl: 'https://api.openai.com/v1',
+      },
+      question: 'How should I split entries?',
+      answer: 'Each numbered line is one record.',
+    })
+    legacy.insertLegacyAdvice(p.id, {
+      role: 'schema',
+      scope: 'document',
+      target: {
+        id: randomUUID(),
+        provider: 'openai-compatible',
+        model: 'qwen2.5:14b',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+      },
+      question: 'Suggest a letter template',
+      answer: 'Draft letter template below.',
+      definition: draftWithoutScope,
+    })
+    // Tampered target.model containing an auth URL must never be copied into migrated provenance.
+    legacy.insertLegacyAdvice(p.id, {
+      role: 'chat',
+      scope: 'document',
+      target: {
+        id: randomUUID(),
+        provider: 'codex-cli',
+        model: 'https://auth.openai.com/oauth/authorize?code=secret',
+      },
+      question: 'Clean question',
+      answer: 'Clean answer',
+    })
+
+    migrate(db)
+    const verifyState = (targetDb: DatabaseSync) => {
+      const q = new Queue(targetDb)
+      const chatStore = new ProjectChatStore(q)
+      const defStore = new DefinitionStore(q)
+      const entries = chatStore.list(p.id).map((c) => c.entry)
+      assert.deepEqual(entries, [
+        {
+          kind: 'step',
+          title: 'Legacy conversation',
+          choice: 'OpenAI · gpt-4o-mini · Many records per document',
+        },
+        { kind: 'message', role: 'user', text: 'How should I split entries?' },
+        { kind: 'message', role: 'assistant', text: 'Each numbered line is one record.' },
+        {
+          kind: 'step',
+          title: 'Legacy template suggestion',
+          choice: 'OpenAI compatible · qwen2.5:14b · One record per document',
+        },
+        { kind: 'message', role: 'user', text: 'Suggest a letter template' },
+        { kind: 'message', role: 'assistant', text: 'Draft letter template below.' },
+        {
+          kind: 'step',
+          title: 'Legacy conversation',
+          choice: 'Codex CLI · One record per document',
+        },
+        { kind: 'message', role: 'user', text: 'Clean question' },
+        { kind: 'message', role: 'assistant', text: 'Clean answer' },
+      ])
+      // Verify no baseUrl or auth URL leaked into step entries.
+      assert.equal(JSON.stringify(entries).includes('127.0.0.1'), false)
+      assert.equal(JSON.stringify(entries).includes('auth.openai.com'), false)
+
+      const templates = defStore.listExtractionSchemas(p.id)
+      assert.equal(templates.length, 1)
+      const rev = defStore.getSchemaRevision(templates[0].latestRevisionId!)
+      assert.equal(rev.origin, 'suggestion')
+      assert.equal(rev.recordScope, 'document', 'migrated draft restores recordScope from legacy body.scope when null')
+      assert.equal(rev.summary, 'Migrated legacy template suggestion (OpenAI compatible · qwen2.5:14b)')
+      assert.deepEqual(rev.definition, { ...draftWithoutScope, recordScope: 'document' })
+    }
+
+    verifyState(db)
+
+    // Backup the migrated v4 archive, restore into a fresh folder, reopen, and verify provenance survived intact.
+    const parent = dirname(root)
+    const copy = join(parent, `backup-provenance-v${old}`)
+    const recovered = join(parent, `restored-provenance-v${old}`)
+    backup(db, root, copy)
+    restore(copy, recovered)
+    const db2 = new DatabaseSync(join(recovered, 'archive.sqlite'))
+    try {
+      assert.equal(ver(db2), CURRENT_VERSION)
+      migrate(db2)
+      verifyState(db2)
+      // Library also opens cleanly against the restored archive.
+      assert.equal(new Library(new Queue(db2), recovered, parse).projects().length, 1)
+    } finally {
+      db2.close()
+    }
   })
 }

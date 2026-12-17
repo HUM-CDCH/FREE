@@ -251,6 +251,9 @@ export default function Review({ job, mark, selection, headerSlot = null, contro
   }, [id, page, refreshFailed, onDisplayedSnapshot])
   useEffect(() => () => { onDisplayedSnapshot?.(null) }, [onDisplayedSnapshot])
   useEffect(() => {
+    if (!visible && historicalCut) open({})
+  }, [visible, historicalCut])
+  useEffect(() => {
     onReadOnlyChange?.(historicalCut)
   }, [historicalCut, onReadOnlyChange])
   useEffect(() => () => { onReadOnlyChange?.(false) }, [onReadOnlyChange])

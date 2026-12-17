@@ -9,6 +9,7 @@ import { Connections, pinnedTarget, sameModelConfig, type ModelConfig } from './
 import { Engine } from './engine.ts'
 import { validator } from './evidence.ts'
 import { render } from './export.ts'
+import { serveRpc } from './rpc-frame.ts'
 import { Library } from './library.ts'
 import type { OcrModel } from './models.ts'
 import { Preparation } from './preparation.ts'
@@ -234,79 +235,11 @@ function open(db: DatabaseSync, profile: string) {
   return app.call.bind(app)
 }
 
-const errors = new Set([
-  'invalid_archive', 'migration_failed', 'unsupported_version', 'backup_failed', 'restore_failed',
-  'archive_busy', 'restart_required', 'recovery_required',
-  'cancelled', 'invalid_request', 'secret_in_message', 'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing',
-  'credential_rejected', 'keyring_unavailable', 'provider_unavailable', 'context_exceeded', 'codex_login_failed', 'model_not_found', 'incompatible_schema',
-  'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target', 'codex_runtime_busy',
-  'codex_offer_changed', 'codex_download_failed', 'codex_download_timeout', 'codex_source_rejected',
-  'codex_integrity_failed', 'codex_archive_invalid', 'codex_disk_full', 'codex_unsafe_path',
-  'codex_platform_blocked', 'codex_remove_failed',
-  'download_busy', 'layout_missing', 'ocr_missing', 'conversion_failed', 'invalid_schema', 'missing_scope', 'duplicate', 'sample_required', 'schema_unapproved', 'source_missing',
-  'schema_not_ready_to_stabilise', 'revision_conflict', 'extraction_schema_has_extractions',
-  'merge_input_too_large', 'model_output_truncated', 'invalid_model_output', 'schema_import_failed', 'unknown_operation',
-  'unknown_call', 'request_conflict', 'draining', 'save_failed', 'xlsx_cell_too_long',
-  'project_busy', 'unknown_project', 'invalid_pdf', 'invalid_pdf_size', 'unknown_schema', 'invalid_source',
-  'review_changed', 'unknown_extraction', 'unreviewed_values', 'extraction_not_drained', 'terminal_extraction', 'invalid_edit',
-])
-
-async function reply(call: ReturnType<typeof open>, id: number, method: unknown, params: unknown) {
-  let line: string
-  try {
-    if (typeof method !== 'string') throw Error('invalid_request')
-    const result = await call(method, params)
-    line = JSON.stringify({ id, result: result ?? null })
-    if (Buffer.byteLength(line) >= 150 * 1024 * 1024) line = JSON.stringify({ id, error: 'result_too_large' })
-  } catch (reason) {
-    const code = reason instanceof Error ? reason.message.toLowerCase().replaceAll(' ', '_') : ''
-    const error = reason instanceof z.ZodError ? 'invalid_request' : errors.has(code) ? code : 'operation_failed'
-    line = JSON.stringify({ id, error })
-  }
-  await new Promise<void>(resolve => process.stdout.write(line + '\n', () => resolve()))
-}
-
-async function serve(call: ReturnType<typeof open>) {
-  const pending = new Map<number, Promise<void>>()
-  const decoder = new TextDecoder('utf-8', { fatal: true })
-  let pieces: Buffer[] = [], size = 0
-  process.stdout.on('error', () => process.stdin.destroy())
-  try {
-    for await (const chunk of process.stdin) {
-      let start = 0
-      while (start < chunk.length) {
-        const end = chunk.indexOf(10, start)
-        const piece = chunk.subarray(start, end === -1 ? undefined : end)
-        if ((size += piece.length) > 16 * 1024 * 1024) throw Error()
-        pieces.push(piece)
-        if (end === -1) break
-        const frame = JSON.parse(decoder.decode(Buffer.concat(pieces, size)))
-        const { id, method, params } = frame
-        if (!Number.isSafeInteger(id) || id < 1 || pending.has(id)) throw Error()
-        const valid = Object.keys(frame).every(k => k === 'id' || k === 'method' || k === 'params')
-        pending.set(id, reply(call, id, valid ? method : null, params).finally(() => pending.delete(id)))
-        if (pending.size >= 64) await Promise.race(pending.values())
-        pieces = []
-        size = 0
-        start = end + 1
-      }
-    }
-    if (size) throw Error()
-  } finally {
-    // The Rust host normally drains before EOF. A broken pipe must not keep Python or a provider alive.
-    const cutoff = setTimeout(() => shutdown.abort(), 2000)
-    try {
-      const [drained] = await Promise.allSettled([call('drain', {}), ...pending.values()])
-      if (drained.status === 'rejected') throw Error()
-    } finally { clearTimeout(cutoff) }
-  }
-}
-
 async function main() {
   if (![profile, python, scripts, source].every(path => path && isAbsolute(path))) throw Error()
   mkdirSync(profile, { recursive: true, mode: 0o700 })
   const vault = access(profile, open)
-  try { await serve(vault.call) }
+  try { await serveRpc(process.stdin, process.stdout, vault.call, { onAbortDrain: () => shutdown.abort() }) }
   finally { vault.close() }
 }
 

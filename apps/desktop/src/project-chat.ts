@@ -125,7 +125,7 @@ function rowToStored(row: Record<string, unknown>): StoredProjectChatEntry {
   }
 }
 
-function collectValueStrings(
+function collectDynamicJsonStrings(
   value: unknown,
   out: string[],
   seen = new Set<object>(),
@@ -138,18 +138,19 @@ function collectValueStrings(
   if (seen.has(value)) return
   seen.add(value)
   if (Array.isArray(value)) {
-    for (const item of value) collectValueStrings(item, out, seen)
+    for (const item of value) collectDynamicJsonStrings(item, out, seen)
     return
   }
-  for (const v of Object.values(value)) {
-    collectValueStrings(v, out, seen)
+  for (const [k, v] of Object.entries(value)) {
+    if (k) out.push(k)
+    collectDynamicJsonStrings(v, out, seen)
   }
 }
 
 export function collectProjectChatEntryStrings(entry: unknown, out: string[]): void {
   const parsed = projectChatEntrySchema.safeParse(entry)
   if (!parsed.success) {
-    collectValueStrings(entry, out)
+    collectDynamicJsonStrings(entry, out)
     return
   }
   const e = parsed.data
@@ -170,11 +171,11 @@ export function collectProjectChatEntryStrings(entry: unknown, out: string[]): v
     case 'proposal':
       if (e.text) out.push(e.text)
       if (e.summary) out.push(e.summary)
-      collectValueStrings(e.payload, out)
+      collectDynamicJsonStrings(e.payload, out)
       return
     case 'extraction-summary':
       out.push(e.text)
-      collectValueStrings(e.details, out)
+      collectDynamicJsonStrings(e.details, out)
       return
     case 'edit-result':
       out.push(e.text)

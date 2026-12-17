@@ -360,12 +360,17 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     setHeard({ action, offer: offer ?? null, ...(said ? { said } : {}) }), [])
   const clearHeard = useCallback(() => setHeard(null), [])
   const appendMessage = useCallback(
-    (message: string, targetDocument?: CorrectionDocument | null) =>
-      keep(show([{ role: 'assistant', text: message }], targetDocument === undefined ? documentRef.current : targetDocument)),
+    (message: string, targetDocument?: CorrectionDocument | null) => {
+      const resolvedDocument = targetDocument === undefined ? documentRef.current : targetDocument
+      keep(show([{ role: 'assistant', text: message }], resolvedDocument), resolvedDocument)
+    },
     [keep, show],
   )
   const appendStep = useCallback(
-    (title: string, choice: string) => keep(show([{ role: 'step', title, choice }])),
+    (title: string, choice: string) => {
+      const resolvedDocument = documentRef.current
+      keep(show([{ role: 'step', title, choice }], resolvedDocument), resolvedDocument)
+    },
     [keep, show],
   )
   const proposalReview = useSchemaProposalReview(schema, appendMessage)
@@ -734,16 +739,16 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
         (originalSourceRepresentationId !== null && sourceRepresentationRef.current !== originalSourceRepresentationId)
         || (originalSourceDocumentId !== null && documentRef.current?.sourceDocumentId !== originalSourceDocumentId)
       // Only a no: shown with the reply, never kept for generation.
-      if (reply.kind === 'none') keep(show([{ role: 'user', text }, { role: 'assistant', text: NO_ACTION_REPLY }], originalDocument))
+      if (reply.kind === 'none') keep(show([{ role: 'user', text }, { role: 'assistant', text: NO_ACTION_REPLY }], originalDocument), originalDocument)
       // Before the first template there are no results to change: said, and nothing else.
       else if (reply.kind === 'requested' && reply.action === 'correct')
-        keep(show([{ role: 'user', text }, { role: 'assistant', text: NO_TEMPLATE_RESULTS_REPLY }], originalDocument))
+        keep(show([{ role: 'user', text }, { role: 'assistant', text: NO_TEMPLATE_RESULTS_REPLY }], originalDocument), originalDocument)
       // A request is the page's: there is nothing to extract with yet, so that one leads to generating the template.
       else if (reply.kind === 'requested') {
         if (askDocumentChanged) {
-          keep(show([{ role: 'user', text }, { role: 'assistant', text: 'Switched to another document while the request was running. Send the request again on that document.' }], originalDocument))
+          keep(show([{ role: 'user', text }, { role: 'assistant', text: 'Switched to another document while the request was running. Send the request again on that document.' }], originalDocument), originalDocument)
         } else {
-          keep(show(reply.action === 'extract' ? [{ role: 'user', text }, { role: 'assistant', text: NO_TEMPLATE_REPLY }] : [{ role: 'user', text }], originalDocument))
+          keep(show(reply.action === 'extract' ? [{ role: 'user', text }, { role: 'assistant', text: NO_TEMPLATE_REPLY }] : [{ role: 'user', text }], originalDocument), originalDocument)
           if (reply.focus) {
             pendingInstructionDocumentRef.current = originalDocument
             try { instructions.add(reply.focus) } finally { pendingInstructionDocumentRef.current = undefined }
@@ -780,7 +785,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
         setAskError(`Could not send the message: ${errorMessage}`)
       } else {
         // ADR 0028: retain ordinary failed pre-template messages in transcript & projectChat without overwriting newer composer input.
-        keep(show([{ role: 'user', text }, { role: 'assistant', text: `Error: ${errorMessage}` }], originalDocument))
+        keep(show([{ role: 'user', text }, { role: 'assistant', text: `Error: ${errorMessage}` }], originalDocument), originalDocument)
         setAskError(null)
       }
     } finally {

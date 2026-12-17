@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import { isRecord, type RecordScope, type SavedSchemaDefinition, type SchemaDefinition } from 'extraction/schema'
 import type { SchemaRevision, SchemaRevisionSummary } from '../../studio/shared/schemaRevision.contract'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract'
@@ -15,6 +15,17 @@ import { call } from './native.ts'
 import { errorCodeOf, explainDesktopError, type DesktopExtractionSchemaSummary } from './session.ts'
 
 export type DesktopInvoke = <T>(method: string, params?: object) => Promise<T>
+
+/** Client-side cap matching Desktop backend `MAX_SCHEMA_DEFINITION_BYTES` (4 MiB UTF-8 JSON). */
+export const MAX_SCHEMA_DEFINITION_BYTES = 4 * 1024 * 1024
+
+/** Rejects oversized template definitions locally before sending over IPC so the sidecar frame limit is never hit. */
+export function assertSchemaDefinitionSize(definition: SavedSchemaDefinition): void {
+  const bytes = new TextEncoder().encode(JSON.stringify(definition)).byteLength
+  if (bytes > MAX_SCHEMA_DEFINITION_BYTES) {
+    throw new Error(explainDesktopError('schema_too_large'))
+  }
+}
 
 function abortError(): Error {
   return typeof DOMException !== 'undefined'
@@ -97,6 +108,19 @@ export async function getDesktopSchemaRevision(
   return normalizeSchemaRevision(await invoke<unknown>('getSchemaRevision', { schemaRevisionId }))
 }
 
+async function fetchDesktopInitialRevision(
+  schemaRevisionId: string,
+  name: string | null,
+  invoke: DesktopInvoke,
+): Promise<DesktopInitialSchemaRevision> {
+  const raw = await invoke<unknown>('getSchemaRevision', { schemaRevisionId })
+  const revision = normalizeSchemaRevision(raw)
+  const sourceCoverage = isRecord(raw) && raw.sourceCoverage !== undefined
+    ? (raw.sourceCoverage as SourceCoverage | null)
+    : null
+  return { ...revision, sourceCoverage, name }
+}
+
 export async function createDesktopExtractionSchema(
   params: {
     projectId: string
@@ -108,6 +132,7 @@ export async function createDesktopExtractionSchema(
   },
   invoke: DesktopInvoke = call,
 ): Promise<SchemaRevision> {
+  assertSchemaDefinitionSize(params.definition)
   const raw = await invoke<unknown>('initializeSchemaRevision', {
     projectId: params.projectId,
     ...(params.name ? { name: params.name } : {}),
@@ -216,6 +241,7 @@ export function createDesktopSchemaPersistence(
         schemaNodes: definition.schemaNodes,
         recordScope: recordScope ?? null,
       }
+      assertSchemaDefinitionSize(savedDefinition)
       const origin: SchemaRevision['origin'] = sourceCoverage != null ? 'suggestion' : 'researcher-edit'
       const summary = origin === 'suggestion' ? 'Generated template' : 'Created template'
       try {
@@ -258,6 +284,7 @@ export function createDesktopSchemaPersistence(
         schemaNodes: definition.schemaNodes,
         recordScope: effectiveScope,
       }
+      assertSchemaDefinitionSize(savedDefinition)
       const origin: SchemaRevision['origin'] = sourceCoverage !== undefined && sourceCoverage !== null
         ? 'suggestion'
         : 'researcher-edit'
@@ -342,15 +369,23 @@ export function createDesktopSchemaPersistence(
   return persistence
 }
 
+export type DesktopInitialSchemaRevision = AcknowledgedSchemaRevision & {
+  sourceCoverage?: SourceCoverage | null
+  name?: string | null
+}
+
 export type DesktopSchemaScope = {
   projectId: string
   extractionSchemaId: string | null
+  /** Latest revision ID to hydrate on-demand via `getSchemaRevision` when `initialRevision` is omitted (e.g. over the state byte budget). */
+  targetRevisionId?: string | null
+  /** Display name to attach when hydrating `targetRevisionId` on-demand. */
+  targetSchemaName?: string | null
+  /** Optional stabilisedAt metadata from workspace state so approval refreshes re-hydrate omitted-definition revisions. */
+  targetStabilisedAt?: string | null
   /** Permit switching to a different extractionSchemaId during server reconciliation (true only for explicit selection). */
   allowSchemaSwitch?: boolean
-  initialRevision: (AcknowledgedSchemaRevision & {
-    sourceCoverage?: SourceCoverage | null
-    name?: string | null
-  }) | null
+  initialRevision: DesktopInitialSchemaRevision | null
   sourceRepresentationId?: string
   onCommitMessage?: (message: string) => void
   onMutated?: (revision: SchemaRevision | null) => void
@@ -371,6 +406,9 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
   useEffect(() => {
     onMutatedRef.current = scope.onMutated
   }, [scope.onMutated])
+
+  const invokeRef = useRef<DesktopInvoke>(scope.invoke ?? call)
+  invokeRef.current = scope.invoke ?? call
 
   const controller = useSchemaEditorController(() => {
     const initial = scope.initialRevision
@@ -406,18 +444,77 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
     })
   })
 
-  const prevRevisionRef = useRef(scope.initialRevision)
-  const desiredRevisionRef = useRef<DesktopSchemaScope['initialRevision']>(scope.initialRevision)
-  desiredRevisionRef.current = scope.initialRevision
-  const deferredRevisionRef = useRef<DesktopSchemaScope['initialRevision']>(null)
+  const targetRevisionId = scope.targetRevisionId ?? null
+  const targetSchemaName = scope.targetSchemaName ?? null
+  const targetStabilisedAt = scope.targetStabilisedAt
+
+  const prevRevisionRef = useRef<DesktopInitialSchemaRevision | null>(scope.initialRevision)
+  const desiredTargetRef = useRef<{ extractionSchemaId: string | null; schemaRevisionId: string | null }>({
+    extractionSchemaId: scope.initialRevision?.extractionSchemaId ?? scope.extractionSchemaId,
+    schemaRevisionId: scope.initialRevision?.schemaRevisionId ?? targetRevisionId,
+  })
+  desiredTargetRef.current = {
+    extractionSchemaId: scope.initialRevision?.extractionSchemaId ?? scope.extractionSchemaId,
+    schemaRevisionId: scope.initialRevision?.schemaRevisionId ?? targetRevisionId,
+  }
+  const deferredRevisionRef = useRef<DesktopInitialSchemaRevision | null>(null)
   const allowSchemaSwitchRef = useRef(scope.allowSchemaSwitch ?? true)
   allowSchemaSwitchRef.current = scope.allowSchemaSwitch ?? true
+
+  const reconcileRevision = useCallback(
+    (next: DesktopInitialSchemaRevision, allowSwitch: boolean) => {
+      const prev = prevRevisionRef.current
+      // If selection changed away from a previously deferred target (e.g. returned to the active schema A
+      // before discarding a pending proposal), cancel the superseded deferred switch immediately.
+      if (
+        deferredRevisionRef.current !== null &&
+        (deferredRevisionRef.current.extractionSchemaId !== next.extractionSchemaId
+          || deferredRevisionRef.current.schemaRevisionId !== next.schemaRevisionId)
+      ) {
+        deferredRevisionRef.current = null
+      }
+      const alreadyDeferred = deferredRevisionRef.current?.schemaRevisionId === next.schemaRevisionId
+        && deferredRevisionRef.current?.extractionSchemaId === next.extractionSchemaId
+      if (
+        prev === null ||
+        alreadyDeferred ||
+        prev.extractionSchemaId !== next.extractionSchemaId ||
+        prev.schemaRevisionId !== next.schemaRevisionId ||
+        prev.revisionNumber !== next.revisionNumber ||
+        prev.stabilisedAt !== next.stabilisedAt ||
+        prev.name !== next.name
+      ) {
+        const outcome = controller.reconcileServerState(next, { allowSchemaSwitch: allowSwitch })
+        const snap = controller.snapshot()
+        // Never mark a refused/deferred template switch as observed; retry once the active editor finishes saving.
+        if (allowSwitch && outcome === 'noop' && snap.extractionSchemaId !== next.extractionSchemaId) {
+          deferredRevisionRef.current = next
+          return
+        }
+        deferredRevisionRef.current = null
+        prevRevisionRef.current = next
+      }
+    },
+    [controller],
+  )
 
   useEffect(() => {
     const prev = prevRevisionRef.current
     const next = scope.initialRevision
     const allowSwitch = scope.allowSchemaSwitch ?? true
     if (next === null) {
+      // When `targetRevisionId` is present (e.g. `state.schemas` omitted `definition` over the byte budget),
+      // do NOT call `reconcileServerState(null)` or falsely drop to 'empty': the hydration effect below
+      // fetches the revision on-demand via `getSchemaRevision` and reconciles it through `reconcileRevision`.
+      if (targetRevisionId !== null) {
+        if (
+          deferredRevisionRef.current !== null &&
+          deferredRevisionRef.current.schemaRevisionId !== targetRevisionId
+        ) {
+          deferredRevisionRef.current = null
+        }
+        return
+      }
       deferredRevisionRef.current = null
       if (prev !== null) {
         const outcome = controller.reconcileServerState(null)
@@ -427,36 +524,8 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
       }
       return
     }
-    // If selection changed away from a previously deferred target (e.g. returned to the active schema A
-    // before discarding a pending proposal), cancel the superseded deferred switch immediately.
-    if (
-      deferredRevisionRef.current !== null &&
-      deferredRevisionRef.current.extractionSchemaId !== next.extractionSchemaId
-    ) {
-      deferredRevisionRef.current = null
-    }
-    const alreadyDeferred = deferredRevisionRef.current?.schemaRevisionId === next.schemaRevisionId
-      && deferredRevisionRef.current?.extractionSchemaId === next.extractionSchemaId
-    if (
-      prev === null ||
-      alreadyDeferred ||
-      prev.extractionSchemaId !== next.extractionSchemaId ||
-      prev.schemaRevisionId !== next.schemaRevisionId ||
-      prev.revisionNumber !== next.revisionNumber ||
-      prev.stabilisedAt !== next.stabilisedAt ||
-      prev.name !== next.name
-    ) {
-      const outcome = controller.reconcileServerState(next, { allowSchemaSwitch: allowSwitch })
-      const snap = controller.snapshot()
-      // Never mark a refused/deferred template switch as observed; retry once the active editor finishes saving.
-      if (allowSwitch && outcome === 'noop' && snap.extractionSchemaId !== next.extractionSchemaId) {
-        deferredRevisionRef.current = next
-        return
-      }
-      deferredRevisionRef.current = null
-      prevRevisionRef.current = next
-    }
-  }, [controller, scope.allowSchemaSwitch, scope.initialRevision])
+    reconcileRevision(next, allowSwitch)
+  }, [controller, reconcileRevision, scope.allowSchemaSwitch, scope.initialRevision, targetRevisionId])
 
   useEffect(() => {
     let alive = true
@@ -465,12 +534,14 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
       if (!alive) return
       const deferred = deferredRevisionRef.current
       if (!deferred || !allowSchemaSwitchRef.current) return
-      const desired = desiredRevisionRef.current
-      if (
-        !desired
-        || desired.extractionSchemaId !== deferred.extractionSchemaId
-        || desired.schemaRevisionId !== deferred.schemaRevisionId
-      ) {
+      const desired = desiredTargetRef.current
+      const schemaMatches = desired.extractionSchemaId === null
+        ? desired.schemaRevisionId !== null
+        : desired.extractionSchemaId === deferred.extractionSchemaId
+      const revisionMatches = desired.schemaRevisionId === null
+        ? desired.extractionSchemaId === deferred.extractionSchemaId
+        : desired.schemaRevisionId === deferred.schemaRevisionId
+      if (!schemaMatches || !revisionMatches) {
         deferredRevisionRef.current = null
         return
       }
@@ -507,25 +578,55 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
   }, [controller])
 
   useEffect(() => {
-    if (!scope.extractionSchemaId || scope.initialRevision !== null) return
+    if (scope.initialRevision !== null) return
+    if (targetRevisionId !== null) {
+      const prev = prevRevisionRef.current
+      const snap = controller.snapshot()
+      if (
+        prev?.schemaRevisionId === targetRevisionId
+        && prev.name === targetSchemaName
+        && (targetStabilisedAt === undefined || prev.stabilisedAt === targetStabilisedAt)
+        && snap.save?.acknowledged.schemaRevisionId === targetRevisionId
+      ) {
+        return
+      }
+      const abort = new AbortController()
+      const revId = targetRevisionId
+      const name = targetSchemaName
+      void fetchDesktopInitialRevision(revId, name, invokeRef.current)
+        .then(hydrated => {
+          if (abort.signal.aborted) return
+          if (desiredTargetRef.current.schemaRevisionId !== revId) return
+          reconcileRevision(hydrated, allowSchemaSwitchRef.current)
+        })
+        .catch(() => {})
+      return () => abort.abort()
+    }
+    if (!scope.extractionSchemaId) return
     const abort = new AbortController()
     const targetId = scope.extractionSchemaId
-    const invokeFn = scope.invoke ?? call
-    void listDesktopExtractionSchemas(scope.projectId, invokeFn)
+    void listDesktopExtractionSchemas(scope.projectId, invokeRef.current)
       .then(async schemas => {
         if (abort.signal.aborted) return
         const summary = schemas.find(item => item.id === targetId)
         if (!summary?.latestRevisionId) return
-        const revision = await getDesktopSchemaRevision(summary.latestRevisionId, invokeFn)
+        const hydrated = await fetchDesktopInitialRevision(summary.latestRevisionId, summary.name, invokeRef.current)
         if (abort.signal.aborted) return
-        controller.reconcileServerState(
-          { ...revision, name: summary.name },
-          { allowSchemaSwitch: true },
-        )
+        if (desiredTargetRef.current.extractionSchemaId !== targetId) return
+        reconcileRevision(hydrated, allowSchemaSwitchRef.current)
       })
       .catch(() => {})
     return () => abort.abort()
-  }, [controller, scope.projectId, scope.extractionSchemaId, scope.initialRevision, scope.invoke])
+  }, [
+    controller,
+    reconcileRevision,
+    scope.projectId,
+    scope.extractionSchemaId,
+    scope.initialRevision,
+    targetRevisionId,
+    targetSchemaName,
+    targetStabilisedAt,
+  ])
 
   return controller
 }

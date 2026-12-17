@@ -760,3 +760,109 @@ it('prepends PDF A document marker before persisting A question when researcher 
     { kind: 'message', role: 'assistant', text: 'Answer about A' },
   ])
 })
+
+it('prepends PDF B document marker before discarding a deferred PDF A proposal while viewing PDF B (Round 10 MEDIUM #7)', async () => {
+  const initial: SchemaRevision = {
+    schemaRevisionId: 'rev-1',
+    extractionSchemaId: 'schema-1',
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-11-10T00:00:00.000Z',
+    recordDescription: 'Letters',
+    recordScope: 'records',
+    schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' }],
+    stabilisedAt: null,
+  }
+  const persistedEntries: import('../shared/projectChat.contract').ProjectChatEntry[] = []
+  const proposalGate = Promise.withResolvers<Awaited<ReturnType<SchemaChatTransport['edit']>>>()
+  const transport: SchemaChatTransport = {
+    chat: vi.fn(async () => ({ kind: 'answer' as const, answer: 'ok' })),
+    edit: vi.fn(async () => proposalGate.promise),
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: {
+      list: vi.fn(async () => [
+        { id: '00000000-0000-4000-8000-000000000011', entry: { kind: 'document' as const, sourceDocumentId: 'doc-A', name: 'a.pdf' } },
+        { id: '00000000-0000-4000-8000-000000000012', entry: { kind: 'message' as const, role: 'user' as const, text: 'Earlier on A' } },
+      ]),
+      append: vi.fn(async (_projectId: string, entries: readonly { id: string; entry: import('../shared/projectChat.contract').ProjectChatEntry }[]) => {
+        persistedEntries.push(...entries.map(item => item.entry))
+      }),
+      clear: vi.fn(async () => {}),
+    },
+  }
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1',
+    initial,
+    debounceMs: 0,
+    append: async (_schema, expected, def) => ({
+      ...initial,
+      ...def,
+      schemaRevisionId: `rev-${expected + 1}`,
+      revisionNumber: expected + 1,
+    }),
+    initialize: async def => ({ ...initial, ...def }),
+    listRevisions: async () => [],
+    getRevision: async () => initial,
+  }), { initialDraft: initial, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+
+  const hook = renderHook(
+    (props: { repId: string; docId: string; name: string }) =>
+      useSchemaChat({
+        schema,
+        sourceRepresentationId: props.repId,
+        scope: { projectContextId: 'project-1', sourceDocumentId: props.docId, name: props.name },
+        transport,
+      }),
+    { initialProps: { repId: 'rep-A', docId: 'doc-A', name: 'a.pdf' } },
+  )
+  await waitFor(() => expect(hook.result.current.messages).toHaveLength(2))
+
+  // 1. Submit an edit on PDF A.
+  let sending!: Promise<void>
+  act(() => { sending = hook.result.current.send('Add field date') })
+  await waitFor(() => expect(transport.edit).toHaveBeenCalledOnce())
+
+  // 2. Switch to PDF B while edit runs and record a workflow step on B.
+  hook.rerender({ repId: 'rep-B', docId: 'doc-B', name: 'b.pdf' })
+  act(() => { hook.result.current.appendStep('Extraction', 'Pause') })
+  await waitFor(() => expect(persistedEntries).toHaveLength(2))
+
+  // 3. A's proposal arrives -> persists [doc-A, user: 'Add field date'] while visible document stays B.
+  await act(async () => {
+    proposalGate.resolve({
+      status: 'proposed',
+      fields: { sender: { name: 'author', type: 'string', removed: false } },
+      additions: [],
+      issues: [],
+    })
+    await sending
+    await hook.result.current.flush?.()
+  })
+  expect(hook.result.current.proposalReview.pending).not.toBeNull()
+  expect(persistedEntries).toEqual([
+    { kind: 'document', sourceDocumentId: 'doc-B', name: 'b.pdf' },
+    { kind: 'step', title: 'Extraction', choice: 'Pause' },
+    { kind: 'document', sourceDocumentId: 'doc-A', name: 'a.pdf' },
+    { kind: 'message', role: 'user', text: 'Add field date' },
+  ])
+
+  // 4. Discard the proposal while still viewing PDF B -> MUST prepend a fresh doc-B marker
+  //    before B's discard step and confirmation (with no duplicate doc-B marker)!
+  await act(async () => {
+    hook.result.current.appendStep('Template change', 'Discard')
+    hook.result.current.discard()
+    await hook.result.current.flush?.()
+  })
+
+  expect(persistedEntries).toEqual([
+    { kind: 'document', sourceDocumentId: 'doc-B', name: 'b.pdf' },
+    { kind: 'step', title: 'Extraction', choice: 'Pause' },
+    { kind: 'document', sourceDocumentId: 'doc-A', name: 'a.pdf' },
+    { kind: 'message', role: 'user', text: 'Add field date' },
+    { kind: 'document', sourceDocumentId: 'doc-B', name: 'b.pdf' },
+    { kind: 'step', title: 'Template change', choice: 'Discard' },
+    { kind: 'message', role: 'assistant', text: 'Okay — discarded, no changes made.' },
+  ])
+})

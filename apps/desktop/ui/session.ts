@@ -13,6 +13,7 @@ export type DesktopProjectSource = WorkspaceState['projectSources'][number] & {
 
 export type DesktopJobSummary = JobSummary & {
   reviewed?: boolean
+  extractionSchemaId?: string | null
 }
 
 export type DesktopExtractionSchemaSummary = {
@@ -31,7 +32,8 @@ export type DesktopExtractionSchemaSummary = {
   extractionCount: number
 }
 
-export type DesktopSchemaRecord = WorkspaceState['schemas'][number] & {
+export type DesktopSchemaRecord = Omit<WorkspaceState['schemas'][number], 'definition'> & {
+  definition?: unknown
   extractionSchemaId?: string
   revisionNumber?: number
   origin?: 'suggestion' | 'researcher-edit' | 'model-edit'
@@ -99,6 +101,8 @@ const errors: Record<string, string> = {
   unknown_call: 'The last request may have been billed. Check before resuming.',
   review_changed: 'There are more recent decisions. Open the latest results.',
   invalid_schema: 'Check the field types, descriptions and names in the template.',
+  schema_too_large: 'This template exceeds the 4 MB size limit. Shorten long field descriptions or reduce the number of fields.',
+  request_too_large: 'This request exceeds the 16 MB size limit. Shorten the text and try again.',
   missing_scope: 'Choose whether this template extracts one record per document or many records per document.',
   sample_required: 'Complete a trial with this template revision before approving it.',
   schema_unapproved: 'Review the trial results and approve this template first.',

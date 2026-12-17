@@ -536,8 +536,11 @@ export function buildDesktopProjectGuide(options: {
       ])
     : null
   const matchesSelectedSchema = (job: DesktopJobSummary): boolean =>
-    selectedRevisionIds === null || selectedRevisionIds.has(job.inputs.schemaRevisionId)
-  const scopedJobs = selectedRevisionIds ? jobs.filter(matchesSelectedSchema) : jobs
+    selectedSchemaId === null
+    || (job.extractionSchemaId != null
+      ? job.extractionSchemaId === selectedSchemaId
+      : selectedRevisionIds !== null && selectedRevisionIds.has(job.inputs.schemaRevisionId))
+  const scopedJobs = selectedSchemaId !== null ? jobs.filter(matchesSelectedSchema) : jobs
 
   const isJobFinalized = (job: DesktopJobSummary): boolean =>
     Boolean(job.reviewed)
@@ -596,7 +599,7 @@ export function buildDesktopProjectGuide(options: {
   for (const group of grouped.values()) {
     const head = group[0]!
     const revRow = schemas.find(s => s.id === head.inputs.schemaRevisionId)
-    const extractionSchemaId = revRow?.extractionSchemaId ?? head.inputs.schemaRevisionId
+    const extractionSchemaId = head.extractionSchemaId ?? revRow?.extractionSchemaId ?? head.inputs.schemaRevisionId
     const summary = extractionSchemas.find(s => s.id === extractionSchemaId)
     const members: BatchExtractionMember[] = group.map(job => {
       const finalized = job.version > 0 && isJobFinalized(job)
@@ -672,7 +675,13 @@ export function resolveOpenRevision(
     if (!row) return { summary, row: null, initialRevision: null }
   }
 
-  const def = row.definition as Partial<SavedSchemaDefinition> | undefined
+  // When `state.schemas` omits `definition` (over byte budget), do NOT fabricate an empty
+  // `schemaNodes: []` draft; return `initialRevision: null` so `useDesktopSchemaRevision`
+  // fetches the full definition on-demand via `getSchemaRevision`.
+  if (row.definition === undefined) {
+    return { summary, row, initialRevision: null }
+  }
+  const def = row.definition as Partial<SavedSchemaDefinition>
   const extractionSchemaId = summary?.id ?? row.extractionSchemaId ?? row.id
   const revisionNumber = row.revisionNumber ?? summary?.latestRevisionNumber ?? (data.schemas.indexOf(row) + 1)
   const stabilisedAt = row.stabilisedAt
@@ -755,7 +764,10 @@ export default function Inspector({
     () => resolveOpenRevision(data, selectedSchemaId),
     [data, selectedSchemaId],
   )
-  const activeExtractionSchemaId = initialRevision?.extractionSchemaId ?? selectedSchemaId
+  const activeExtractionSchemaId = initialRevision?.extractionSchemaId
+    ?? schemaSummary?.id
+    ?? schemaRow?.extractionSchemaId
+    ?? selectedSchemaId
 
   // Pin implicitly opened template immediately so autosave never silently jumps to another template.
   useEffect(() => {
@@ -776,9 +788,19 @@ export default function Inspector({
 
   const effectiveSourceRevisionId = activeSourceRevisionId ?? source.id
 
+  const targetRevisionId = schemaRow?.id ?? schemaSummary?.latestRevisionId ?? null
+  const targetSchemaName = schemaSummary?.name ?? null
+  const targetStabilisedAt = schemaRow?.stabilisedAt
+    ?? (schemaRow?.approved ? (schemaRow.createdAt ?? '1970-01-01T00:00:00.000Z') : null)
+    ?? schemaSummary?.latestStabilisedAt
+    ?? null
+
   const schema = useDesktopSchemaRevision({
     projectId,
     extractionSchemaId: activeExtractionSchemaId,
+    targetRevisionId,
+    targetSchemaName,
+    targetStabilisedAt,
     allowSchemaSwitch: selectedSchemaId !== null,
     initialRevision,
     sourceRepresentationId: effectiveSourceRevisionId,
@@ -800,7 +822,7 @@ export default function Inspector({
 
   const shown = job ?? latestJob
   const [readOnlyCutJobId, setReadOnlyCutJobId] = useState<string | null>(null)
-  const historicalResultsReadOnly = Boolean(shown && readOnlyCutJobId === shown.id)
+  const historicalResultsReadOnly = Boolean(view === 'results' && shown && readOnlyCutJobId === shown.id)
   const readOnly = computeResultsReadOnly(shown, latestJob, historicalResultsReadOnly)
   const shownJobId = shown?.id
   const handleReviewReadOnlyChange = useCallback(

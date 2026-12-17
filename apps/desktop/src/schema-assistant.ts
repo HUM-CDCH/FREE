@@ -427,6 +427,7 @@ async function checkStringsNoKeyLeak(
 }
 
 function collectNodeUserStrings(node: SchemaNode, out: string[]): void {
+  if (node.id) out.push(node.id)
   if (node.name) out.push(node.name)
   if (node.description) out.push(node.description)
   if (node.allowedValues) {
@@ -716,13 +717,15 @@ export class SchemaAssistant {
     }
 
     // Long source: answer each consecutive window and combine in order.
+    // Screen the full un-windowed source together with every window so credentials
+    // straddling a 48,000-character cut cannot slip past per-window screening.
     const windows = schemaSourceWindows(source.markdown)
-    await checkStringsNoKeyLeak(windows, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
+    await checkStringsNoKeyLeak([source.markdown, ...windows], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
     const partials: string[] = []
     for (let i = 0; i < windows.length; i++) {
       checkAborted(signal)
       const config = await resolveConfig()
-      assertNoInlineKeyLeak(windows[i]!, config.apiKey)
+      assertNoInlineKeyLeak([source.markdown, windows[i]!], config.apiKey)
       const prompt = windowAnswerPrompt(question, { index: i + 1, count: windows.length })
       const raw = await this.callJson(
         config,
@@ -803,7 +806,8 @@ export class SchemaAssistant {
         return config
       }
 
-      const perDocument: SuggestedSchema[] = []
+      const loadedDocs: Array<{ markdown: string; windows: string[] }> = []
+      const allSourceTexts: string[] = []
       for (const sourceId of uniqueSources) {
         checkAborted(signal)
         const doc = await this.deps.documentMarkdown(sourceId)
@@ -811,16 +815,31 @@ export class SchemaAssistant {
           throw Error('invalid_source')
         }
         const windows = schemaSourceWindows(doc.markdown)
-        await checkStringsNoKeyLeak(windows, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
+        loadedDocs.push({ markdown: doc.markdown, windows })
+        allSourceTexts.push(doc.markdown, ...windows)
+      }
+      // Screen every full un-windowed document and every window before sending any window to the provider
+      // so credentials straddling a 48,000-character boundary cannot escape per-window screening.
+      await checkStringsNoKeyLeak(allSourceTexts, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
+      assertNoInlineKeyLeak(allSourceTexts, initialConfig.apiKey)
+
+      const perDocument: SuggestedSchema[] = []
+      for (const { markdown, windows } of loadedDocs) {
+        checkAborted(signal)
+        const resolveDocConfig = async () => {
+          const config = await resolveSchemaConfig()
+          assertNoInlineKeyLeak(markdown, config.apiKey)
+          return config
+        }
         const windowSuggestions: SuggestedSchema[] = []
         for (const windowText of windows) {
           windowSuggestions.push(
-            await this.suggestWindow(resolveSchemaConfig, windowText, instruction, effectiveRecordScope, signal, verifySchemaAssigned),
+            await this.suggestWindow(resolveDocConfig, windowText, instruction, effectiveRecordScope, signal, verifySchemaAssigned),
           )
         }
         const docSchema = await reduceSchemas(
           windowSuggestions.map((schema, idx) => ({ label: `WINDOW ${idx + 1}`, schema })),
-          (text) => this.suggestWindow(resolveSchemaConfig, text, unionInstruction(effectiveRecordScope, false), effectiveRecordScope, signal, verifySchemaAssigned),
+          (text) => this.suggestWindow(resolveDocConfig, text, unionInstruction(effectiveRecordScope, false), effectiveRecordScope, signal, verifySchemaAssigned),
         )
         perDocument.push(docSchema)
       }
@@ -1036,11 +1055,11 @@ export class SchemaAssistant {
         ? schemaSourceExcerpts(editSource.markdown, editSource.pageSpans).text
         : NO_EDIT_SOURCE
       if (editSource) {
-        await checkStringsNoKeyLeak([sourceText], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
+        await checkStringsNoKeyLeak([editSource.markdown, sourceText], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
       }
       const verifiedSchemaId = expectedSchemaTargetId ?? preEditSchemaTarget.id
       const { config: schemaConfig } = await this.loadVerifiedConfig('schema', verifiedSchemaId, signal)
-      assertNoInlineKeyLeak(editSource ? [...editUserStrings, sourceText] : editUserStrings, schemaConfig.apiKey)
+      assertNoInlineKeyLeak(editSource ? [...editUserStrings, editSource.markdown, sourceText] : editUserStrings, schemaConfig.apiKey)
       const guidance = schemaEditPrompt(schemaRevisionInstruction(definition, instruction, history))
       let raw: string
       try {
@@ -1104,10 +1123,10 @@ export class SchemaAssistant {
       const guidance = resultCorrectionPrompt(table, { message: instruction, history, view })
       const sourceText = schemaSourceExcerpts(loaded.markdown).text
 
-      // Screen ONLY user/extracted inputs + source excerpt (never static prompt boilerplate) BEFORE
+      // Screen ONLY user/extracted inputs + full source & excerpt (never static prompt boilerplate) BEFORE
       // verifying/loading the final Chat connection so dummy local API keys like "test" never
       // false-positive on prompt prose and no async keychain scan runs between loadVerifiedConfig and sending.
-      const correctionUserStrings = [...collectCorrectionUserStrings(instruction, history, loaded), sourceText]
+      const correctionUserStrings = [...collectCorrectionUserStrings(instruction, history, loaded), loaded.markdown, sourceText]
       await checkStringsNoKeyLeak(correctionUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
       const { config } = await this.loadVerifiedConfig('chat', target.id, signal)
       assertNoInlineKeyLeak(correctionUserStrings, config.apiKey)

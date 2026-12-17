@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { fixture, definition } from './archive.mts'
-import { DefinitionStore, parseDraft, validateExecutableDefinition } from '../src/definition.ts'
+import { DefinitionStore, MAX_SCHEMA_DEFINITION_BYTES, parseDraft, validateExecutableDefinition } from '../src/definition.ts'
 import { directory } from '../src/directory.ts'
 import { Reviews } from '../src/reviews.ts'
 
@@ -692,4 +692,50 @@ test('directory selects active RUN batch and exposes batchId while ignoring newe
     memberCount: 1,
     batchId: batchB,
   })
+})
+
+test('schema definition size cap rejects definitions over 4 MiB with schema_too_large across parseDraft, DefinitionStore, and Library.saveSchema', (t) => {
+  assert.equal(MAX_SCHEMA_DEFINITION_BYTES, 4 * 1024 * 1024)
+  const { q, lib } = fixture(t)
+  const store = new DefinitionStore(q)
+  const p = lib.create('Large Template Cap')
+
+  const oversized = {
+    recordScope: 'records' as const,
+    recordDescription: 'Valid record',
+    schemaNodes: [
+      { id: 'big-field', name: 'notes', type: 'string' as const, description: 'X'.repeat(MAX_SCHEMA_DEFINITION_BYTES + 1024) },
+    ],
+  }
+  assert.throws(() => parseDraft(oversized), (err: Error) => err.message === 'schema_too_large')
+  assert.throws(() => validateExecutableDefinition(oversized), (err: Error) => err.message === 'schema_too_large')
+  assert.throws(
+    () => store.initializeSchemaRevision({ projectId: p.id, name: 'Huge', definition: oversized }),
+    (err: Error) => err.message === 'schema_too_large',
+  )
+  assert.throws(
+    () => lib.saveSchema(p.id, oversized),
+    (err: Error) => err.message === 'schema_too_large',
+  )
+
+  const initial = store.initializeSchemaRevision({
+    projectId: p.id,
+    name: 'Normal',
+    definition: {
+      recordScope: 'records',
+      recordDescription: 'Valid record',
+      schemaNodes: [{ id: 'f1', name: 'title', type: 'string', description: 'A'.repeat(1024) }],
+    },
+  })
+  assert.throws(
+    () =>
+      store.appendSchemaRevision({
+        projectId: p.id,
+        extractionSchemaId: initial.extractionSchemaId,
+        baseRevisionId: initial.id,
+        definition: oversized,
+      }),
+    (err: Error) => err.message === 'schema_too_large',
+  )
+  assert.equal(store.listSchemaRevisions(initial.extractionSchemaId).length, 1)
 })

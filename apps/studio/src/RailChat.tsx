@@ -97,6 +97,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   const preSchema = (snap.view === 'empty' || snap.view === 'failed') && !!onGenerate
   const ready = snap.view === 'editing'
   const editable =
+    !readOnly &&
     ready &&
     snap.historicalPreview === null &&
     snap.previewingRevisionId === null &&
@@ -420,6 +421,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     </p>
   ) : undefined
   const ask = () => {
+    if (readOnly) return
     const trimmed = instructions.draft.trim()
     if (!trimmed || trimmed.length > maxMessageLength) return
     const offered = offer(step)
@@ -429,6 +431,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     void chat.ask(undefined, offered)
   }
   const send = () => {
+    if (readOnly) return
     const trimmed = chat.input.trim()
     if (!trimmed || trimmed.length > maxMessageLength) return
     const offered = offer(step)
@@ -440,7 +443,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
 
   const blocked = !!pending || chat.loading || !!corrections?.busy
   // What is typed in place of a step goes where the composer's message would.
-  const canSay = preSchema ? chat.asking === null : editable && !blocked
+  const canSay = !readOnly && (preSchema ? chat.asking === null : editable && !blocked)
 
   // A message that asked to make the template, or agreed to the step it was sent beside, is carried out as the workspace
   // stands now (ADR 0034): before the first template, Generate template comes back here; after it, the Regenerate
@@ -452,7 +455,8 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   const carryOut = useEffectEvent((request: NonNullable<typeof heard>) => {
     clearHeard()
     if (request.action === 'generate') {
-      if (preSchema) showGenerate()
+      if (readOnly) appendMessage('Return to the latest results to change or regenerate the template.')
+      else if (preSchema) showGenerate()
       else if (onRegenerate) onRegenerate()
       else appendMessage(NO_REGENERATE_REPLY)
       return
@@ -460,6 +464,10 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     // A change to particular results is proposed for the result Results shows, where there is one (ADR 0035);
     // verify the displayed snapshot did not advance while classification ran (ADRs 0035, 0040).
     if (request.action === 'correct') {
+      if (readOnly) {
+        appendMessage('Return to the latest results to change values or the template.')
+        return
+      }
       if (corrections && request.said) {
         const captured = request.said.target
         const live = corrections.target
@@ -510,7 +518,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   )
   // The Generate template step set aside: folded to its title line, generating stays one click away and the title
   // brings the whole step back.
-  const generate = !step && preSchema && (
+  const generate = !readOnly && !step && preSchema && (
     <SetAsideStepView title="Generate template" summary={instructions.count > 0 ? plural(instructions.count, 'instruction') : 'no instructions'}
       expandLabel="Show the Generate template step"
       onExpand={showGenerate}
@@ -531,22 +539,26 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   )
   // In a card the composer is its way past the step, and says so; else what the conversation takes now.
   const blockedComposerHint =
-    snap.historicalPreview !== null || snap.previewingRevisionId !== null
-      ? 'Close the historical preview in Template to continue editing in chat.'
-      : snap.save?.status === 'conflict'
-        ? 'Reload the latest template to continue editing in chat.'
-        : snap.input !== null
-          ? 'Save or cancel the open template edit to continue.'
-          : 'The chat continues once the template is ready.'
-  const composerHint = sayInCard && (preSchema || editable) ? sayOption!.label
-    : preSchema ? 'Add a generation instruction (e.g. "Focus on names, dates, and locations"), or ask about the document…'
-      // With a result shown, a message may change its values as well as the template (ADR 0035).
-      : editable ? corrections?.available ? RESULTS_HINT : 'Describe a change to the template…' : blockedComposerHint
+    readOnly
+      ? 'Return to the latest results to edit in chat.'
+      : snap.historicalPreview !== null || snap.previewingRevisionId !== null
+        ? 'Close the historical preview in Template to continue editing in chat.'
+        : snap.save?.status === 'conflict'
+          ? 'Reload the latest template to continue editing in chat.'
+          : snap.input !== null
+            ? 'Save or cancel the open template edit to continue.'
+            : 'The chat continues once the template is ready.'
+  const composerHint = readOnly
+    ? blockedComposerHint
+    : sayInCard && (preSchema || editable) ? sayOption!.label
+      : preSchema ? 'Add a generation instruction (e.g. "Focus on names, dates, and locations"), or ask about the document…'
+        // With a result shown, a message may change its values as well as the template (ADR 0035).
+        : editable ? corrections?.available ? RESULTS_HINT : 'Describe a change to the template…' : blockedComposerHint
   const maxLines = sayInCard ? 4 : mode === 'step' ? 5 : 6
   const composer = (
     <MessageComposer ref={composerRef} maxLines={maxLines} density={sayInCard ? 'compact' : 'default'}
       className={sayInCard ? 'scroll-my-2' : ''} aria-label={composerHint} placeholder={composerHint}
-      value={composerValue} disabled={!preSchema && (!editable || blocked)}
+      value={composerValue} disabled={readOnly || (!preSchema && (!editable || blocked))}
       sendDisabled={composerTooLong}
       onChange={preSchema ? instructions.setDraft : chat.setInput}
       onSend={preSchema ? ask : send} sendLabel={preSchema ? 'Send message' : 'Send'}
