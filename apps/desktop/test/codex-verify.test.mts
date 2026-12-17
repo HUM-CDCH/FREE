@@ -141,6 +141,8 @@ test('isAllowedCodexDownloadUrl enforces strict official GitHub Releases HTTPS a
 
   for (const [raw, initial] of [
     ['https://release-assets.githubusercontent.com/asset.tar.gz', true],
+    ['https://github.com/other/repo/releases/download/v1/a.tar.gz', true],
+    ['https://github.com/openai/codex/releases/download/rust-v0.178.0/a.tar.gz', false],
     ['http://github.com/openai/codex/releases/download/rust-v0.178.0/a.tar.gz', true],
     ['https://github.com:443/openai/codex/releases/download/rust-v0.178.0/a.tar.gz', true],
     ['https://github.com:8443/openai/codex/releases/download/rust-v0.178.0/a.tar.gz', true],
@@ -199,10 +201,28 @@ test('verifyCodexPackageFull and verifyCodexFingerprints enforce compiled invent
 
   // 5. Same-size content tamper + simultaneous manifest rewrite STILL fails against compiled catalog
   const entrypointFull = join(pkgDir, ...release.manifest.entrypoint.split('/'))
+  const manifestFull = join(pkgDir, 'codex-package.json')
+  const originalManifest = JSON.stringify(
+    {
+      layoutVersion: 1,
+      version: release.version,
+      target: release.target,
+      variant: release.variant,
+      entrypoint: release.manifest.entrypoint,
+      execServer: release.manifest.execServer,
+      pathDir: release.manifest.pathDir,
+      ...(release.manifest.resourcesDir ? { resourcesDir: release.manifest.resourcesDir } : {}),
+    },
+    null,
+    2,
+  )
   const originalBin = 'app-server-bytes-v1'
   const tamperedBin = 'APP-SERVER-BYTES-V1' // identical byte length!
   assert.equal(originalBin.length, tamperedBin.length)
   writeFileSync(entrypointFull, tamperedBin)
+  // Also rewrite manifest with same length (whitespace tweak) to prove local manifest is not trust root
+  const tweakedManifest = originalManifest.replace('"layoutVersion": 1', '"layoutVersion": 1')
+  writeFileSync(manifestFull, tweakedManifest)
   // Even touching mtime forward triggers fingerprint_changed, and full verify catches hash_mismatch!
   const nowPlus = new Date(Date.now() + 5000)
   utimesSync(entrypointFull, nowPlus, nowPlus)
@@ -216,9 +236,74 @@ test('verifyCodexPackageFull and verifyCodexFingerprints enforce compiled invent
 
   // Restore original bytes
   writeFileSync(entrypointFull, originalBin)
+  writeFileSync(manifestFull, originalManifest)
   if (process.platform !== 'win32') chmodSync(entrypointFull, 0o700)
   const restored = await verifyCodexPackageFull(pkgDir, release)
   assert.equal(restored.ok, true)
+
+  // 5b. Empty declared resourcesDir (like macOS): deleting it is caught by BOTH full and fast fingerprint verify
+  const emptyResBase = join(dir, 'macos-empty-res')
+  const emptyResPkg = join(emptyResBase, '0.178.0-112233445566')
+  const macManifest = JSON.stringify({
+    layoutVersion: 1,
+    version: '0.178.0',
+    target: 'aarch64-apple-darwin',
+    variant: 'codex-app-server',
+    entrypoint: 'bin/codex-app-server',
+    execServer: 'bin/codex-exec-server',
+    pathDir: 'codex-path',
+    resourcesDir: 'codex-resources',
+  })
+  const macFiles = [
+    { path: 'codex-package.json', body: macManifest, executable: false },
+    { path: 'bin/codex-app-server', body: 'mac-server', executable: true },
+    { path: 'bin/codex-exec-server', body: 'mac-exec', executable: true },
+    { path: 'codex-path/rg', body: 'mac-rg', executable: true },
+  ]
+  for (const f of macFiles) {
+    const out = join(emptyResPkg, ...f.path.split('/'))
+    mkdirSync(dirname(out), { recursive: true })
+    writeFileSync(out, f.body)
+    if (process.platform !== 'win32') chmodSync(out, f.executable ? 0o700 : 0o600)
+  }
+  mkdirSync(join(emptyResPkg, 'codex-resources'), { recursive: true })
+  const macRelease: CodexTargetRelease = {
+    format: 'free-codex-runtime-1',
+    version: '0.178.0',
+    tag: 'rust-v0.178.0',
+    variant: 'codex-app-server',
+    platformKey: 'darwin:arm64',
+    target: 'aarch64-apple-darwin',
+    licenses: { codex: 'Apache-2.0', ripgrep: 'MIT OR Unlicense', ripgrepVersion: '16.0.0' },
+    archive: {
+      name: 'codex-app-server-package-aarch64-apple-darwin.tar.gz',
+      size: 512,
+      sha256: 'b'.repeat(64),
+      expandedSize: macFiles.reduce((s, f) => s + Buffer.byteLength(f.body), 0),
+    },
+    manifest: {
+      layoutVersion: 1,
+      entrypoint: 'bin/codex-app-server',
+      execServer: 'bin/codex-exec-server',
+      pathDir: 'codex-path',
+      resourcesDir: 'codex-resources',
+    },
+    files: macFiles.map((f) => ({
+      path: f.path,
+      size: Buffer.byteLength(f.body),
+      sha256: sha256(f.body),
+      executable: f.executable,
+    })),
+  }
+  const macFull = await verifyCodexPackageFull(emptyResPkg, macRelease, undefined, emptyResBase)
+  assert.equal(macFull.ok, true)
+  if (macFull.ok) {
+    assert.deepEqual(verifyCodexFingerprints(macFull.verified, macRelease, emptyResBase), { ok: true })
+    rmSync(join(emptyResPkg, 'codex-resources'), { recursive: true })
+    const afterDelete = verifyCodexFingerprints(macFull.verified, macRelease, emptyResBase)
+    assert.equal(afterDelete.ok, false)
+    if (!afterDelete.ok) assert.equal(afterDelete.reason, 'manifest_invalid')
+  }
 
   // 6. Symlinked package root is rejected
   const linked = join(dir, 'linked-codex')

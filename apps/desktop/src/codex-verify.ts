@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { accessSync, constants as fsConstants, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { open } from 'node:fs/promises'
+import { open, type FileHandle } from 'node:fs/promises'
 import { dirname, isAbsolute, join, sep } from 'node:path'
 import { assertNoSymlinkChain, validateSegment } from './codex-archive.ts'
 import type { CodexTargetRelease } from './codex-release.ts'
@@ -9,10 +9,12 @@ const NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0
 const HASH_CHUNK_BYTES = 1024 * 1024 // 1 MiB streaming chunks
 
 export type FileFingerprint = {
-  readonly size: number
-  readonly mtimeMs: number
-  readonly ino: number
-  readonly nlink: number
+  readonly size: bigint
+  readonly mtimeNs: bigint
+  readonly ctimeNs: bigint
+  readonly ino: bigint
+  readonly dev: bigint
+  readonly nlink: bigint
 }
 
 export type VerifiedCodexPackage = {
@@ -37,23 +39,39 @@ export type CodexVerifyFailureReason =
   | 'hash_mismatch'
   | 'permission_denied'
   | 'fingerprint_changed'
+  | 'io_error'
 
 export type CodexVerifyResult =
   | { ok: true; verified: VerifiedCodexPackage }
   | { ok: false; reason: CodexVerifyFailureReason; detail?: string }
 
+function errnoCode(error: unknown): string | undefined {
+  return typeof error === 'object' && error !== null && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+    ? (error as { code: string }).code
+    : undefined
+}
+
+function classifyFsError(error: unknown): 'file_missing' | 'io_error' {
+  const code = errnoCode(error)
+  if (code === 'ENOENT' || code === 'ENOTDIR') return 'file_missing'
+  return 'io_error'
+}
+
 function collectExactPackageFiles(
   pkgReal: string,
-): { ok: true; files: Map<string, { fullPath: string; fingerprint: FileFingerprint; mode: number }> }
-  | { ok: false; reason: 'unsafe_path'; detail: string } {
-  const files = new Map<string, { fullPath: string; fingerprint: FileFingerprint; mode: number }>()
+): { ok: true; files: Map<string, { fullPath: string; fingerprint: FileFingerprint }> }
+  | { ok: false; reason: 'unsafe_path' | 'file_missing' | 'io_error'; detail: string } {
+  const files = new Map<string, { fullPath: string; fingerprint: FileFingerprint }>()
 
-  function walk(dirPath: string, relPrefix: string): { ok: true } | { ok: false; reason: 'unsafe_path'; detail: string } {
+  function walk(
+    dirPath: string,
+    relPrefix: string,
+  ): { ok: true } | { ok: false; reason: 'unsafe_path' | 'file_missing' | 'io_error'; detail: string } {
     let names: string[]
     try {
       names = readdirSync(dirPath)
-    } catch {
-      return { ok: false, reason: 'unsafe_path', detail: relPrefix || '.' }
+    } catch (error) {
+      return { ok: false, reason: classifyFsError(error), detail: relPrefix || '.' }
     }
     for (const name of names) {
       try {
@@ -62,27 +80,33 @@ function collectExactPackageFiles(
         return { ok: false, reason: 'unsafe_path', detail: name }
       }
       const fullPath = join(dirPath, name)
-      const st = lstatSync(fullPath, { throwIfNoEntry: false })
-      if (!st || st.isSymbolicLink()) {
-        return { ok: false, reason: 'unsafe_path', detail: relPrefix ? `${relPrefix}/${name}` : name }
-      }
       const rel = relPrefix ? `${relPrefix}/${name}` : name
+      let st
+      try {
+        st = lstatSync(fullPath, { bigint: true })
+      } catch (error) {
+        return { ok: false, reason: classifyFsError(error), detail: rel }
+      }
+      if (st.isSymbolicLink()) {
+        return { ok: false, reason: 'unsafe_path', detail: rel }
+      }
       if (st.isDirectory()) {
         const sub = walk(fullPath, rel)
         if (!sub.ok) return sub
       } else if (st.isFile()) {
-        if (st.nlink !== 1) {
+        if (st.nlink !== 1n) {
           return { ok: false, reason: 'unsafe_path', detail: rel }
         }
         files.set(rel, {
           fullPath,
           fingerprint: {
             size: st.size,
-            mtimeMs: st.mtimeMs,
+            mtimeNs: st.mtimeNs,
+            ctimeNs: st.ctimeNs,
             ino: st.ino,
+            dev: st.dev,
             nlink: st.nlink,
           },
-          mode: st.mode,
         })
       } else {
         return { ok: false, reason: 'unsafe_path', detail: rel }
@@ -96,27 +120,50 @@ function collectExactPackageFiles(
   return { ok: true, files }
 }
 
-function resolveSafeRoot(pkgDir: string): { ok: true; pkgReal: string } | { ok: false; reason: 'missing' | 'unsafe_path' } {
+function resolveSafeRoot(
+  pkgDir: string,
+  trustedRoot?: string,
+): { ok: true; pkgReal: string } | { ok: false; reason: 'missing' | 'unsafe_path' | 'io_error' } {
   if (!pkgDir || !isAbsolute(pkgDir)) return { ok: false, reason: 'unsafe_path' }
-  const st = lstatSync(pkgDir, { throwIfNoEntry: false })
-  if (!st) return { ok: false, reason: 'missing' }
+  let st
+  try {
+    st = lstatSync(pkgDir)
+  } catch (error) {
+    return { ok: false, reason: errnoCode(error) === 'ENOENT' ? 'missing' : 'io_error' }
+  }
   if (st.isSymbolicLink() || !st.isDirectory()) return { ok: false, reason: 'unsafe_path' }
   try {
-    assertNoSymlinkChain(pkgDir)
+    if (trustedRoot) {
+      assertNoSymlinkChain(pkgDir, trustedRoot)
+    }
     const pkgReal = realpathSync.native(pkgDir)
     const realStat = lstatSync(pkgReal)
     if (realStat.isSymbolicLink() || !realStat.isDirectory()) return { ok: false, reason: 'unsafe_path' }
+    if (trustedRoot) {
+      const trustedReal = realpathSync.native(trustedRoot)
+      if (pkgReal !== trustedReal && !pkgReal.startsWith(trustedReal + sep)) {
+        return { ok: false, reason: 'unsafe_path' }
+      }
+    }
     return { ok: true, pkgReal }
-  } catch {
-    return { ok: false, reason: 'unsafe_path' }
+  } catch (error) {
+    const code = errnoCode(error)
+    if (code === 'ENOENT') return { ok: false, reason: 'missing' }
+    return { ok: false, reason: code ? 'io_error' : 'unsafe_path' }
   }
 }
 
 function resolveContainedDir(pkgReal: string, relDir: string): string | null {
   const full = join(pkgReal, ...relDir.split('/'))
-  const st = lstatSync(full, { throwIfNoEntry: false })
-  if (!st || st.isSymbolicLink() || !st.isDirectory()) return null
+  let st
   try {
+    st = lstatSync(full)
+  } catch {
+    return null
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) return null
+  try {
+    assertNoSymlinkChain(full, pkgReal)
     const resolved = realpathSync.native(full)
     return resolved.startsWith(pkgReal + sep) ? resolved : null
   } catch {
@@ -152,9 +199,9 @@ function validateManifestJson(manifestPath: string, release: CodexTargetRelease)
 
 function checkExactInventoryAndPermissions(
   pkgReal: string,
-  actualFiles: Map<string, { fullPath: string; fingerprint: FileFingerprint; mode: number }>,
+  actualFiles: Map<string, { fullPath: string; fingerprint: FileFingerprint }>,
   release: CodexTargetRelease,
-): { ok: true } | { ok: false; reason: CodexVerifyFailureReason; detail: string } {
+): { ok: true; pathDirPath: string; resourcesDirPath?: string } | { ok: false; reason: CodexVerifyFailureReason; detail: string } {
   const expectedByPath = new Map(release.files.map((f) => [f.path, f]))
 
   for (const actualPath of actualFiles.keys()) {
@@ -168,7 +215,7 @@ function checkExactInventoryAndPermissions(
     if (!found) {
       return { ok: false, reason: 'file_missing', detail: spec.path }
     }
-    if (found.fingerprint.size !== spec.size) {
+    if (found.fingerprint.size !== BigInt(spec.size)) {
       return { ok: false, reason: 'size_mismatch', detail: spec.path }
     }
     try {
@@ -176,8 +223,8 @@ function checkExactInventoryAndPermissions(
       if (!resolved.startsWith(pkgReal + sep)) {
         return { ok: false, reason: 'unsafe_path', detail: spec.path }
       }
-    } catch {
-      return { ok: false, reason: 'unsafe_path', detail: spec.path }
+    } catch (error) {
+      return { ok: false, reason: classifyFsError(error), detail: spec.path }
     }
     if (spec.executable && process.platform !== 'win32') {
       try {
@@ -186,6 +233,18 @@ function checkExactInventoryAndPermissions(
         return { ok: false, reason: 'permission_denied', detail: spec.path }
       }
     }
+  }
+
+  // Verify declared manifest directories exist (including empty macOS codex-resources/).
+  const pathDirPath = resolveContainedDir(pkgReal, release.manifest.pathDir)
+  const resourcesDirPath = release.manifest.resourcesDir
+    ? resolveContainedDir(pkgReal, release.manifest.resourcesDir)
+    : undefined
+  if (!pathDirPath) {
+    return { ok: false, reason: 'manifest_invalid', detail: release.manifest.pathDir }
+  }
+  if (release.manifest.resourcesDir && !resourcesDirPath) {
+    return { ok: false, reason: 'manifest_invalid', detail: release.manifest.resourcesDir }
   }
 
   // Reject stray empty directories not expected as parents of catalog files or manifest dirs.
@@ -199,28 +258,44 @@ function checkExactInventoryAndPermissions(
   }
   for (const spec of release.files) addAncestors(spec.path)
   allowedDirs.add(release.manifest.pathDir)
-  if (release.manifest.resourcesDir) allowedDirs.add(release.manifest.resourcesDir)
+  addAncestors(release.manifest.pathDir)
+  if (release.manifest.resourcesDir) {
+    allowedDirs.add(release.manifest.resourcesDir)
+    addAncestors(release.manifest.resourcesDir)
+  }
 
-  function checkNoExtraDirs(dirPath: string, relPrefix: string): string | null {
-    for (const name of readdirSync(dirPath)) {
+  function checkNoExtraDirs(
+    dirPath: string,
+    relPrefix: string,
+  ): { ok: true } | { ok: false; reason: 'extra_file' | 'file_missing' | 'io_error'; detail: string } {
+    let names: string[]
+    try {
+      names = readdirSync(dirPath)
+    } catch (error) {
+      return { ok: false, reason: classifyFsError(error), detail: relPrefix || '.' }
+    }
+    for (const name of names) {
       const fullPath = join(dirPath, name)
-      const st = lstatSync(fullPath, { throwIfNoEntry: false })
-      if (!st) return relPrefix ? `${relPrefix}/${name}` : name
+      const rel = relPrefix ? `${relPrefix}/${name}` : name
+      let st
+      try {
+        st = lstatSync(fullPath)
+      } catch (error) {
+        return { ok: false, reason: classifyFsError(error), detail: rel }
+      }
       if (st.isDirectory()) {
-        const rel = relPrefix ? `${relPrefix}/${name}` : name
-        if (!allowedDirs.has(rel)) return rel
+        if (!allowedDirs.has(rel)) return { ok: false, reason: 'extra_file', detail: rel }
         const sub = checkNoExtraDirs(fullPath, rel)
-        if (sub) return sub
+        if (!sub.ok) return sub
       }
     }
-    return null
-  }
-  const strayDir = checkNoExtraDirs(pkgReal, '')
-  if (strayDir) {
-    return { ok: false, reason: 'extra_file', detail: strayDir }
+    return { ok: true }
   }
 
-  return { ok: true }
+  const dirCheck = checkNoExtraDirs(pkgReal, '')
+  if (!dirCheck.ok) return dirCheck
+
+  return { ok: true, pathDirPath, ...(resourcesDirPath ? { resourcesDirPath } : {}) }
 }
 
 async function hashFileStreaming(
@@ -228,42 +303,56 @@ async function hashFileStreaming(
   expectedSize: number,
   signal?: AbortSignal,
 ): Promise<{ ok: true; sha256: string; fingerprint: FileFingerprint } | { ok: false; reason: CodexVerifyFailureReason }> {
-  signal?.throwIfAborted()
-  let handle
+  if (signal?.aborted) throw Error('cancelled')
+  let handle: FileHandle
   try {
     handle = await open(filePath, fsConstants.O_RDONLY | NOFOLLOW)
-  } catch {
-    return { ok: false, reason: 'file_missing' }
+  } catch (error) {
+    return { ok: false, reason: classifyFsError(error) }
   }
   try {
-    const st = await handle.stat()
-    if (!st.isFile() || st.nlink !== 1) return { ok: false, reason: 'unsafe_path' }
-    if (st.size !== expectedSize) return { ok: false, reason: 'size_mismatch' }
+    const pre = await handle.stat({ bigint: true })
+    if (!pre.isFile() || pre.nlink !== 1n) return { ok: false, reason: 'unsafe_path' }
+    if (pre.size !== BigInt(expectedSize)) return { ok: false, reason: 'size_mismatch' }
 
     const hash = createHash('sha256')
     const chunk = Buffer.allocUnsafe(Math.min(Math.max(expectedSize, 1), HASH_CHUNK_BYTES))
     let at = 0
     while (at < expectedSize) {
-      signal?.throwIfAborted()
+      if (signal?.aborted) throw Error('cancelled')
       const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, expectedSize - at), at)
       if (!bytesRead) return { ok: false, reason: 'size_mismatch' }
       hash.update(chunk.subarray(0, bytesRead))
       at += bytesRead
     }
-    const postStat = await handle.stat()
-    if (postStat.size !== expectedSize || postStat.nlink !== 1 || postStat.ino !== st.ino) {
+    const post = await handle.stat({ bigint: true })
+    if (
+      post.size !== pre.size ||
+      post.nlink !== 1n ||
+      post.ino !== pre.ino ||
+      post.dev !== pre.dev ||
+      post.mtimeNs !== pre.mtimeNs ||
+      post.ctimeNs !== pre.ctimeNs
+    ) {
       return { ok: false, reason: 'fingerprint_changed' }
     }
     return {
       ok: true,
       sha256: hash.digest('hex'),
       fingerprint: {
-        size: postStat.size,
-        mtimeMs: postStat.mtimeMs,
-        ino: postStat.ino,
-        nlink: postStat.nlink,
+        size: post.size,
+        mtimeNs: post.mtimeNs,
+        ctimeNs: post.ctimeNs,
+        ino: post.ino,
+        dev: post.dev,
+        nlink: post.nlink,
       },
     }
+  } catch (error) {
+    if (signal?.aborted || (error instanceof Error && error.message === 'cancelled')) {
+      throw Error('cancelled')
+    }
+    return { ok: false, reason: classifyFsError(error) }
   } finally {
     await handle.close().catch(() => {})
   }
@@ -272,15 +361,17 @@ async function hashFileStreaming(
 /**
  * Full async streaming verification of an installed Codex package against the
  * compiled release catalog (exact file set + per-file SHA-256 + manifest match).
+ * Total function: never throws except `Error('cancelled')` on abort.
  */
 export async function verifyCodexPackageFull(
   pkgDir: string,
   release: CodexTargetRelease,
   signal?: AbortSignal,
+  trustedRoot?: string,
 ): Promise<CodexVerifyResult> {
-  signal?.throwIfAborted()
+  if (signal?.aborted) throw Error('cancelled')
 
-  const root = resolveSafeRoot(pkgDir)
+  const root = resolveSafeRoot(pkgDir, trustedRoot)
   if (!root.ok) return root
   const { pkgReal } = root
 
@@ -290,14 +381,6 @@ export async function verifyCodexPackageFull(
   const invCheck = checkExactInventoryAndPermissions(pkgReal, collected.files, release)
   if (!invCheck.ok) return invCheck
 
-  const pathDirPath = resolveContainedDir(pkgReal, release.manifest.pathDir)
-  const resourcesDirPath = release.manifest.resourcesDir
-    ? resolveContainedDir(pkgReal, release.manifest.resourcesDir)
-    : undefined
-  if (!pathDirPath || (release.manifest.resourcesDir && !resourcesDirPath)) {
-    return { ok: false, reason: 'manifest_invalid', detail: 'directory' }
-  }
-
   const manifestEntry = collected.files.get('codex-package.json')
   if (!manifestEntry || !validateManifestJson(manifestEntry.fullPath, release)) {
     return { ok: false, reason: 'manifest_invalid', detail: 'codex-package.json' }
@@ -305,7 +388,7 @@ export async function verifyCodexPackageFull(
 
   const fingerprints = new Map<string, FileFingerprint>()
   for (const spec of release.files) {
-    signal?.throwIfAborted()
+    if (signal?.aborted) throw Error('cancelled')
     const entry = collected.files.get(spec.path)!
     const hashed = await hashFileStreaming(entry.fullPath, spec.size, signal)
     if (!hashed.ok) return { ok: false, reason: hashed.reason, detail: spec.path }
@@ -315,8 +398,14 @@ export async function verifyCodexPackageFull(
     fingerprints.set(spec.path, hashed.fingerprint)
   }
 
-  const entrypointPath = realpathSync.native(collected.files.get(release.manifest.entrypoint)!.fullPath)
-  const execServerPath = realpathSync.native(collected.files.get(release.manifest.execServer)!.fullPath)
+  let entrypointPath: string
+  let execServerPath: string
+  try {
+    entrypointPath = realpathSync.native(collected.files.get(release.manifest.entrypoint)!.fullPath)
+    execServerPath = realpathSync.native(collected.files.get(release.manifest.execServer)!.fullPath)
+  } catch (error) {
+    return { ok: false, reason: classifyFsError(error), detail: 'entrypoint' }
+  }
 
   return {
     ok: true,
@@ -327,23 +416,26 @@ export async function verifyCodexPackageFull(
       archiveSha256: release.archive.sha256,
       entrypointPath,
       execServerPath,
-      pathDirPath,
-      ...(resourcesDirPath ? { resourcesDirPath } : {}),
+      pathDirPath: invCheck.pathDirPath,
+      ...(invCheck.resourcesDirPath ? { resourcesDirPath: invCheck.resourcesDirPath } : {}),
       fingerprints,
     },
   }
 }
 
 /**
- * Fast per-spawn integrity check: verifies no symlinked ancestors, exact file
- * set (blocking DLL planting), execute bits on Unix, and identical lstat
- * fingerprints against the in-memory verified snapshot.
+ * Fast per-spawn integrity check: verifies safe root, exact file set (blocking
+ * DLL planting), required manifest directories (including empty macOS
+ * codex-resources/), execute bits on Unix, and identical bigint lstat
+ * fingerprints (`size`, `mtimeNs`, `ctimeNs`, `ino`, `dev`, `nlink`).
+ * Total function: never throws.
  */
 export function verifyCodexFingerprints(
   verified: VerifiedCodexPackage,
   release: CodexTargetRelease,
+  trustedRoot?: string,
 ): { ok: true } | { ok: false; reason: CodexVerifyFailureReason; detail?: string } {
-  const root = resolveSafeRoot(verified.pkgReal)
+  const root = resolveSafeRoot(verified.pkgReal, trustedRoot)
   if (!root.ok) return root
   if (root.pkgReal !== verified.pkgReal) {
     return { ok: false, reason: 'unsafe_path', detail: 'root_changed' }
@@ -363,9 +455,11 @@ export function verifyCodexFingerprints(
     }
     if (
       cur.fingerprint.size !== prev.size ||
-      cur.fingerprint.mtimeMs !== prev.mtimeMs ||
+      cur.fingerprint.mtimeNs !== prev.mtimeNs ||
+      cur.fingerprint.ctimeNs !== prev.ctimeNs ||
       cur.fingerprint.ino !== prev.ino ||
-      cur.fingerprint.nlink !== 1
+      cur.fingerprint.dev !== prev.dev ||
+      cur.fingerprint.nlink !== 1n
     ) {
       return { ok: false, reason: 'fingerprint_changed', detail: spec.path }
     }

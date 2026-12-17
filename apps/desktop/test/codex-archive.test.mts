@@ -1,9 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { gzipSync } from 'node:zlib'
 import {
   extractCodexTarGzStream,
@@ -167,6 +168,17 @@ test('inspectTarGzStream rejects hostile tar entries, traversal, links, collisio
       ]),
     },
     {
+      label: 'implicit parent dir before file conflict',
+      gz: buildTarGz([
+        { name: 'bin/sub.txt', data: 'sub' },
+        { name: 'BIN', data: 'file' },
+      ]),
+    },
+    {
+      label: 'missing EOF zero marker',
+      gz: buildTarGz([{ name: 'codex-package.json', data: '{}' }], Buffer.alloc(0)),
+    },
+    {
       label: 'PAX linkpath',
       gz: buildTarGz([
         { name: '././@PaxHeader', type: 'x', data: paxRecord('linkpath', '/etc/passwd') },
@@ -316,11 +328,74 @@ test('extractCodexTarGzStream enforces exact catalog inventory, SHA-256, size, p
     /archive SHA-256 mismatch/,
   )
 
-  // 6. Pre-aborted signal cancels cleanly
+  // 6. Pre-aborted signal cancels cleanly without creating destDir
   const controller = new AbortController()
   controller.abort()
+  const abortedDir = join(dir, 'aborted')
   await assert.rejects(
-    () => extractCodexTarGzStream(gz, join(dir, 'aborted'), { catalog, signal: controller.signal }),
+    () => extractCodexTarGzStream(gz, abortedDir, { catalog, signal: controller.signal }),
     /cancelled/,
   )
+  assert.equal(existsSync(abortedDir), false)
+
+  // 7. Non-empty destDir is rejected
+  const populated = join(dir, 'populated')
+  mkdirSync(populated)
+  writeFileSync(join(populated, 'preexisting.dll'), 'evil')
+  await assert.rejects(
+    () => extractCodexTarGzStream(gz, populated, { catalog }),
+    /non-empty directory/,
+  )
+
+  // 8. Premature Readable close without error rejects instead of hanging
+  const closedSource = new Readable({
+    read() {
+      this.push(gz.subarray(0, 16))
+      this.destroy()
+    },
+  })
+  await assert.rejects(
+    () => inspectTarGzStream(closedSource),
+    /closed prematurely|unexpected end/i,
+  )
+
+  // 9. Abort while idle Readable never pushes rejects immediately with cancelled
+  const idleAbort = new AbortController()
+  const idleSource = new Readable({ read() {} })
+  setTimeout(() => idleAbort.abort(), 15)
+  await assert.rejects(
+    () => inspectTarGzStream(idleSource, { signal: idleAbort.signal }),
+    /cancelled/,
+  )
+
+  // 10. Multi-chunk streaming (>100 KiB payload), PAX path, and 0-byte file extraction
+  const bigPayload = Buffer.alloc(110 * 1024, 0x5a)
+  const paxLongPath = 'codex-resources/sub/nested-helper-name.bin'
+  const multiGz = buildTarGz([
+    { name: 'codex-package.json', mode: 0o644, data: manifestData },
+    { name: 'bin/codex-app-server', mode: 0o755, data: bigPayload },
+    { name: 'codex-path/empty.marker', mode: 0o644, data: '' },
+    { name: '././@PaxHeader', type: 'x', data: paxRecord('path', paxLongPath) },
+    { name: 'placeholder', mode: 0o755, data: 'pax-payload' },
+  ])
+  const multiCatalog = makeSyntheticCatalog(multiGz, [
+    { path: 'codex-package.json', data: manifestData, executable: false },
+    { path: 'bin/codex-app-server', data: bigPayload, executable: true },
+    { path: 'codex-path/empty.marker', data: '', executable: false },
+    { path: paxLongPath, data: 'pax-payload', executable: true },
+  ])
+  const tinyChunks = new Readable({
+    read() {
+      for (let i = 0; i < multiGz.length; i += 97) {
+        this.push(multiGz.subarray(i, i + 97))
+      }
+      this.push(null)
+    },
+  })
+  const multiDest = join(dir, 'multi')
+  const multiRes = await extractCodexTarGzStream(tinyChunks, multiDest, { catalog: multiCatalog })
+  assert.equal(multiRes.files.length, 4)
+  assert.equal(readFileSync(join(multiDest, 'bin/codex-app-server')).equals(bigPayload), true)
+  assert.equal(readFileSync(join(multiDest, 'codex-path/empty.marker')).length, 0)
+  assert.equal(readFileSync(join(multiDest, ...paxLongPath.split('/')), 'utf8'), 'pax-payload')
 })

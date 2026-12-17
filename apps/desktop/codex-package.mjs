@@ -585,6 +585,9 @@ export function stageCodexPackage(
     checksums[rel] = stagedSha
   }
 
+  if (manifest.resourcesDir) {
+    mkdirSync(join(destRoot, ...manifest.resourcesDir.split('/')), { recursive: true, mode: 0o755 })
+  }
   // Re-validate staged runtime/codex directory after copy.
   validateCodexManifest(destRoot, targetInfo.target)
 
@@ -597,26 +600,13 @@ export function stageCodexPackage(
   }
 }
 
-const CODEX_ALLOWED_HOSTS = new Set([
-  'github.com',
-  'release-assets.githubusercontent.com',
-  'objects.githubusercontent.com',
-])
-
-async function fetchGitHubReleaseStream(initialUrl, fetchImpl = fetch) {
-  let current = new URL(initialUrl)
+async function fetchGitHubReleaseStream(initialUrl, isAllowedUrl, fetchImpl = fetch) {
+  let current = initialUrl
   for (let hop = 0; hop <= 5; hop++) {
-    if (
-      current.protocol !== 'https:' ||
-      current.username ||
-      current.password ||
-      current.port ||
-      current.hash ||
-      (hop === 0 ? current.hostname !== 'github.com' : !CODEX_ALLOWED_HOSTS.has(current.hostname))
-    ) {
-      throw Error(`Disallowed Codex download URL: ${current.origin}`)
+    if (!isAllowedUrl(current, hop === 0)) {
+      throw Error(`Disallowed Codex download URL: ${new URL(current).origin}`)
     }
-    const response = await fetchImpl(current.href, {
+    const response = await fetchImpl(current, {
       redirect: 'manual',
       credentials: 'omit',
       headers: { 'Accept-Encoding': 'identity' },
@@ -626,7 +616,7 @@ async function fetchGitHubReleaseStream(initialUrl, fetchImpl = fetch) {
       await response.body?.cancel()
       const loc = response.headers.get('location')
       if (!loc) throw Error('Redirect without Location header')
-      current = new URL(loc, current)
+      current = new URL(loc, current).href
       continue
     }
     if (!response.ok || !response.body) {
@@ -638,11 +628,12 @@ async function fetchGitHubReleaseStream(initialUrl, fetchImpl = fetch) {
 }
 
 export async function refreshCodexReleaseCatalog({
-  outputPath = resolve('src/codex-release-catalog.json'),
-  cacheDir = resolve('.scratch/codex'),
+  outputPath = join(import.meta.dirname, 'src/codex-release-catalog.json'),
+  cacheDir = join(import.meta.dirname, '.scratch/codex'),
   fetchImpl = fetch,
 } = {}) {
   const { inspectTarGzStream } = await import('./src/codex-archive.ts')
+  const { isAllowedCodexDownloadUrl, parseCodexReleaseCatalog } = await import('./src/codex-release.ts')
   const { Readable } = await import('node:stream')
   const targets = {}
 
@@ -661,7 +652,7 @@ export async function refreshCodexReleaseCatalog({
       })
     } else {
       console.log(`Streaming ${platformKey} (${targetInfo.archiveName}) from GitHub Releases...`)
-      const webStream = await fetchGitHubReleaseStream(targetInfo.url, fetchImpl)
+      const webStream = await fetchGitHubReleaseStream(targetInfo.url, isAllowedCodexDownloadUrl, fetchImpl)
       const nodeStream = Readable.fromWeb(webStream)
       inspected = await inspectTarGzStream(nodeStream, {
         expectedArchiveSha256: targetInfo.sha256,
@@ -715,7 +706,7 @@ export async function refreshCodexReleaseCatalog({
     )
   }
 
-  const catalog = {
+  const catalog = parseCodexReleaseCatalog({
     format: 'free-codex-runtime-1',
     version: CODEX_VERSION,
     tag: CODEX_RELEASE_TAG,
@@ -726,7 +717,7 @@ export async function refreshCodexReleaseCatalog({
       ripgrepVersion: RIPGREP_VERSION,
     },
     targets,
-  }
+  })
   writeFileSync(outputPath, JSON.stringify(catalog, null, 2) + '\n', 'utf8')
   return catalog
 }

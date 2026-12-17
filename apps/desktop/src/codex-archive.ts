@@ -1,11 +1,11 @@
 import { createHash, type Hash } from 'node:crypto'
-import { constants as fsConstants, lstatSync, mkdirSync } from 'node:fs'
-import { chmod, open, type FileHandle } from 'node:fs/promises'
+import { constants as fsConstants, lstatSync, mkdirSync, readdirSync } from 'node:fs'
+import { open, type FileHandle } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { createGunzip } from 'node:zlib'
 
-const RESERVED_WIN_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i
+const RESERVED_WIN_NAME = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i
 const UNSAFE_CHARS = /[:\\\x00-\x1f\x7f]/
 const DEFAULT_MAX_ENTRIES = 256
 const DEFAULT_MAX_DEPTH = 12
@@ -58,9 +58,7 @@ export type InspectTarGzResult = {
 }
 
 export type ExtractTarGzOptions = {
-  expectedArchiveSha256?: string
-  expectedArchiveSize?: number
-  catalog?: CodexArchiveCatalog
+  catalog: CodexArchiveCatalog
   maxBytes?: number
   maxEntries?: number
   signal?: AbortSignal
@@ -107,13 +105,22 @@ export function validateRelPath(
   return parts.join('/')
 }
 
-export function assertNoSymlinkChain(targetPath: string): void {
-  const resolved = resolve(targetPath)
-  for (let dir = resolved; dir !== dirname(dir); dir = dirname(dir)) {
+/**
+ * Verifies that no path component from `stopAt` (exclusive, if provided and an
+ * ancestor of `targetPath`) down to `targetPath` (inclusive) is a symlink or
+ * junction. When `stopAt` is omitted, walks to filesystem root.
+ */
+export function assertNoSymlinkChain(targetPath: string, stopAt?: string): void {
+  const resolvedTarget = resolve(targetPath)
+  const resolvedStop = stopAt ? resolve(stopAt) : undefined
+  for (let dir = resolvedTarget; ; dir = dirname(dir)) {
     const info = lstatSync(dir, { throwIfNoEntry: false })
     if (info?.isSymbolicLink()) {
       throw Error(`Refusing symbolic link or junction in path: ${dir}`)
     }
+    if (resolvedStop && dir === resolvedStop) break
+    const parent = dirname(dir)
+    if (parent === dir) break
   }
 }
 
@@ -228,7 +235,6 @@ type ActiveFileSink = {
   hash: Hash
   handle?: FileHandle
   capture?: Buffer[]
-  captureLimit?: number
 }
 
 type TarStreamHandlers = {
@@ -283,11 +289,17 @@ function parseTarHeaderBlock(hdr: Buffer, pax: Record<string, string> | null) {
 async function openRegularSourceStream(
   source: string | Uint8Array | Readable,
   expectedSize?: number,
+  signal?: AbortSignal,
 ): Promise<{ stream: Readable; closeHandle?: () => Promise<void> }> {
+  if (signal?.aborted) throw Error('cancelled')
   if (typeof source === 'string') {
-    assertNoSymlinkChain(source)
+    const infoLink = lstatSync(source, { throwIfNoEntry: false })
+    if (infoLink?.isSymbolicLink()) {
+      throw Error(`Refusing symbolic link archive source: ${source}`)
+    }
     const handle = await open(source, fsConstants.O_RDONLY | NOFOLLOW)
     try {
+      if (signal?.aborted) throw Error('cancelled')
       const info = await handle.stat()
       if (!info.isFile() || info.nlink !== 1) {
         throw Error(`Invalid archive source file: ${source}`)
@@ -322,12 +334,13 @@ async function runTarGzPipeline(
 ): Promise<InspectTarGzResult> {
   if (handlers.signal?.aborted) throw Error('cancelled')
 
-  const { stream: input, closeHandle } = await openRegularSourceStream(source, expectedArchiveSize)
+  const { stream: input, closeHandle } = await openRegularSourceStream(source, expectedArchiveSize, handlers.signal)
   const gunzip = createGunzip({ maxOutputLength: handlers.maxBytes })
   const archiveHash = createHash('sha256')
   let archiveSize = 0
   let decompressedBytes = 0
   let expandedSize = 0
+  let inputEnded = false
 
   const entries: InspectedTarEntry[] = []
   const seen = new Set<string>()
@@ -363,25 +376,31 @@ async function runTarGzPipeline(
   const finishActiveFile = async () => {
     const file = state.activeFile
     if (!file) return
-    state.activeFile = null
-
-    if (file.handle) {
-      await file.handle.sync()
-      await file.handle.close()
-      file.handle = undefined
-      if (process.platform !== 'win32') {
-        const outPath = join(handlers.destDir!, ...file.path.split('/'))
-        await chmod(outPath, file.mode)
-      }
-    }
 
     const digest = file.hash.digest('hex')
-    if (handlers.allowedFiles) {
-      const spec = handlers.allowedFiles.get(file.path)
-      if (!spec || spec.sha256 !== digest) {
-        throw Error(`Codex extracted file SHA-256 mismatch for ${file.path}`)
+    try {
+      // Verify per-file SHA-256 BEFORE syncing or granting execute permission.
+      if (handlers.allowedFiles) {
+        const spec = handlers.allowedFiles.get(file.path)
+        if (!spec || spec.sha256 !== digest) {
+          throw Error(`Codex extracted file SHA-256 mismatch for ${file.path}`)
+        }
       }
+      if (file.handle) {
+        if (process.platform !== 'win32') {
+          await file.handle.chmod(file.mode)
+        }
+        await file.handle.sync()
+      }
+    } finally {
+      if (file.handle) {
+        const handle = file.handle
+        file.handle = undefined
+        await handle.close().catch(() => {})
+      }
+      state.activeFile = null
     }
+
     const text = file.capture ? Buffer.concat(file.capture).toString('utf8') : undefined
     entries.push({
       type: 'file',
@@ -396,7 +415,7 @@ async function runTarGzPipeline(
 
   const processQueue = async () => {
     while (true) {
-      handlers.signal?.throwIfAborted()
+      if (handlers.signal?.aborted) throw Error('cancelled')
 
       if (state.phase === 'eof') {
         const block = queue.readExact(512)
@@ -516,16 +535,13 @@ async function runTarGzPipeline(
       for (let i = 1; i < parts.length; i++) {
         const parent = parts.slice(0, i).join('/')
         if (files.has(parent)) throw Error(`Tar entry parent conflicts with file: ${parent}`)
+        dirs.add(parent)
       }
 
       if (typeflag === '5') {
         if (size !== 0) throw Error(`Directory tar entry must have zero size: ${relPath}`)
         if (files.has(foldedKey)) throw Error(`Tar directory conflicts with file: ${relPath}`)
         dirs.add(foldedKey)
-        if (handlers.destDir && !handlers.allowedFiles) {
-          const outPath = join(handlers.destDir, ...relPath.split('/'))
-          mkdirSync(outPath, { recursive: true, mode: handlers.dirMode })
-        }
         entries.push({ type: 'dir', path: relPath, mode: handlers.dirMode })
         continue
       }
@@ -550,11 +566,12 @@ async function runTarGzPipeline(
       if (handlers.destDir) {
         const outPath = join(handlers.destDir, ...relPath.split('/'))
         mkdirSync(dirname(outPath), { recursive: true, mode: handlers.dirMode })
-        assertNoSymlinkChain(dirname(outPath))
+        assertNoSymlinkChain(dirname(outPath), handlers.destDir)
+        // Create initially non-executable (0o600); grant execute bit only after SHA-256 verification.
         handle = await open(
           outPath,
           fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | NOFOLLOW,
-          mode,
+          0o600,
         )
       }
 
@@ -569,7 +586,6 @@ async function runTarGzPipeline(
         hash: createHash('sha256'),
         handle,
         capture,
-        captureLimit: MAX_MANIFEST_BYTES,
       }
       state.remaining = size
       state.paddingAfterData = pad
@@ -585,6 +601,10 @@ async function runTarGzPipeline(
   handlers.signal?.addEventListener('abort', onAbort, { once: true })
 
   try {
+    if (handlers.signal?.aborted) {
+      onAbort()
+      throw Error('cancelled')
+    }
     input.on('data', (chunk: Buffer) => {
       archiveSize += chunk.length
       if (expectedArchiveSize !== undefined && archiveSize > expectedArchiveSize) {
@@ -595,13 +615,21 @@ async function runTarGzPipeline(
       }
       archiveHash.update(chunk)
     })
+    input.once('end', () => {
+      inputEnded = true
+    })
+    input.once('close', () => {
+      if (!inputEnded && !gunzip.destroyed) {
+        gunzip.destroy(Error(handlers.signal?.aborted ? 'cancelled' : 'Archive source closed prematurely'))
+      }
+    })
     input.on('error', (err) => {
       gunzip.destroy(err)
     })
     input.pipe(gunzip)
 
     for await (const rawChunk of gunzip) {
-      handlers.signal?.throwIfAborted()
+      if (handlers.signal?.aborted) throw Error('cancelled')
       const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
       decompressedBytes += chunk.length
       if (decompressedBytes > handlers.maxBytes) {
@@ -614,15 +642,14 @@ async function runTarGzPipeline(
     if (state.phase === 'pax' || state.phase === 'file' || state.phase === 'pad') {
       throw Error('Truncated tar entry payload')
     }
-    if (queue.length > 0) {
-      if (state.phase === 'eof') {
-        const rem = queue.takeUpTo(queue.length)
-        if (!isAllZero(rem)) throw Error('Unexpected trailing non-zero data after tar end-of-archive marker')
-      } else {
-        throw Error('Truncated tar header block')
-      }
-    }
     if (state.pax) throw Error('Dangling PAX extended header at end of archive')
+    if (state.phase !== 'eof') {
+      throw Error('Truncated tar archive: missing end-of-archive marker')
+    }
+    if (queue.length > 0) {
+      const rem = queue.takeUpTo(queue.length)
+      if (!isAllZero(rem)) throw Error('Unexpected trailing non-zero data after tar end-of-archive marker')
+    }
 
     const archiveSha256 = archiveHash.digest('hex')
     if (expectedArchiveSize !== undefined && archiveSize !== expectedArchiveSize) {
@@ -684,31 +711,33 @@ export async function inspectTarGzStream(
 export async function extractCodexTarGzStream(
   source: string | Uint8Array | Readable,
   destDir: string,
-  options: ExtractTarGzOptions = {},
+  options: ExtractTarGzOptions,
 ): Promise<ExtractTarGzResult> {
-  assertNoSymlinkChain(destDir)
-  const dirMode = options.catalog ? 0o700 : 0o755
-  mkdirSync(destDir, { recursive: true, mode: dirMode })
-  assertNoSymlinkChain(destDir)
+  if (options.signal?.aborted) throw Error('cancelled')
 
-  let allowedFiles: Map<string, CodexCatalogFileSpec> | undefined
-  let expectedSha = options.expectedArchiveSha256
-  let expectedSize = options.expectedArchiveSize
-  let maxBytes = options.maxBytes ?? DEFAULT_MAX_DECOMPRESSED_BYTES
-  let totalExpectedBytes: number | undefined
-
-  if (options.catalog) {
-    allowedFiles = new Map()
-    for (const file of options.catalog.files) {
-      allowedFiles.set(file.path, file)
+  const { catalog } = options
+  const existing = lstatSync(destDir, { throwIfNoEntry: false })
+  if (existing) {
+    if (existing.isSymbolicLink() || !existing.isDirectory()) {
+      throw Error(`Invalid Codex extraction destination: ${destDir}`)
     }
-    expectedSha = expectedSha ?? options.catalog.archive.sha256
-    expectedSize = expectedSize ?? options.catalog.archive.size
-    totalExpectedBytes = options.catalog.archive.expandedSize
-    // Bound decompressed tar stream tightly: expanded files + generous 512B/entry headers & trailer.
-    const overhead = (options.catalog.files.length + 64) * 2048 + 64 * 1024
-    maxBytes = Math.min(maxBytes, options.catalog.archive.expandedSize + overhead)
+    if (readdirSync(destDir).length > 0) {
+      throw Error(`Refusing to extract Codex into non-empty directory: ${destDir}`)
+    }
+  } else {
+    mkdirSync(destDir, { recursive: true, mode: 0o700 })
   }
+  const destStat = lstatSync(destDir, { throwIfNoEntry: false })
+  if (!destStat || destStat.isSymbolicLink() || !destStat.isDirectory()) {
+    throw Error(`Invalid Codex extraction destination: ${destDir}`)
+  }
+
+  const allowedFiles = new Map<string, CodexCatalogFileSpec>()
+  for (const file of catalog.files) {
+    allowedFiles.set(file.path, file)
+  }
+  const overhead = (catalog.files.length + 64) * 2048 + 64 * 1024
+  const maxBytes = Math.min(options.maxBytes ?? DEFAULT_MAX_DECOMPRESSED_BYTES, catalog.archive.expandedSize + overhead)
 
   const result = await runTarGzPipeline(
     source,
@@ -717,26 +746,26 @@ export async function extractCodexTarGzStream(
       maxEntries: options.maxEntries ?? DEFAULT_MAX_ENTRIES,
       allowedFiles,
       destDir,
-      dirMode,
-      fileExecMode: options.catalog ? 0o700 : 0o755,
-      fileDataMode: options.catalog ? 0o600 : 0o644,
+      dirMode: 0o700,
+      fileExecMode: 0o700,
+      fileDataMode: 0o600,
       signal: options.signal,
       onProgress: options.onProgress,
-      totalExpectedBytes,
+      totalExpectedBytes: catalog.archive.expandedSize,
     },
-    expectedSha,
-    expectedSize,
+    catalog.archive.sha256,
+    catalog.archive.size,
   )
 
   // Materialize declared empty manifest directories (e.g. macOS empty codex-resources/).
-  if (options.catalog?.manifest) {
-    for (const relDir of [options.catalog.manifest.pathDir, options.catalog.manifest.resourcesDir]) {
+  if (catalog.manifest) {
+    for (const relDir of [catalog.manifest.pathDir, catalog.manifest.resourcesDir]) {
       if (!relDir) continue
       const safeDir = validateRelPath(relDir)
       const outDir = join(destDir, ...safeDir.split('/'))
-      assertNoSymlinkChain(dirname(outDir))
-      mkdirSync(outDir, { recursive: true, mode: dirMode })
-      assertNoSymlinkChain(outDir)
+      assertNoSymlinkChain(dirname(outDir), destDir)
+      mkdirSync(outDir, { recursive: true, mode: 0o700 })
+      assertNoSymlinkChain(outDir, destDir)
     }
   }
 

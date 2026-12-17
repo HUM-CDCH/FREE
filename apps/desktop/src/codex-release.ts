@@ -178,6 +178,8 @@ export function isAllowedCodexDownloadUrl(input: string | URL, isInitialHop: boo
     return false
   }
   const host = url.hostname.toLowerCase()
-  if (isInitialHop) return host === 'github.com'
-  return CODEX_ALLOWED_HOSTS.has(host)
+  if (isInitialHop) {
+    return host === 'github.com' && url.pathname.startsWith('/openai/codex/releases/download/')
+  }
+  return host === 'release-assets.githubusercontent.com' || host === 'objects.githubusercontent.com'
 }
