@@ -21,6 +21,7 @@ const request = z.strictObject({
 })
 const preflightErrors = new Set([
   'credential_rejected', 'model_not_found', 'incompatible_schema', 'credential_missing', 'keyring_unavailable', 'provider_unavailable', 'connection_changed', 'connection_missing',
+  'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target', 'codex_unsafe_path', 'codex_platform_blocked',
 ])
 function options(strategy: 'ARTICLE' | 'CATALOG') {
   return { strategy: strategy.toLowerCase(), ...activeSettings({}, strategy) }

@@ -92,6 +92,7 @@ export type CodexAcquireFailureCode =
   | 'codex_corrupted'
   | 'codex_unsupported_target'
   | 'codex_unsafe_path'
+  | 'codex_platform_blocked'
   | 'provider_unavailable'
 
 export type CodexAcquireResult =
@@ -122,6 +123,22 @@ function errnoCode(error: unknown): string | undefined {
     : undefined
 }
 
+function compareSemverDesc(a: string, b: string): number {
+  const parse = (v: string) => {
+    const [core, pre = ''] = v.split('-', 2)
+    const parts = core.split('.').map((n) => Number.parseInt(n, 10) || 0)
+    return { major: parts[0] ?? 0, minor: parts[1] ?? 0, patch: parts[2] ?? 0, pre }
+  }
+  const pa = parse(a)
+  const pb = parse(b)
+  if (pa.major !== pb.major) return pb.major - pa.major
+  if (pa.minor !== pb.minor) return pb.minor - pa.minor
+  if (pa.patch !== pb.patch) return pb.patch - pa.patch
+  if (!pa.pre && pb.pre) return -1
+  if (pa.pre && !pb.pre) return 1
+  return pb.pre.localeCompare(pa.pre)
+}
+
 async function retryFsOp<T>(op: () => T, signal?: AbortSignal): Promise<T> {
   const delays = [50, 150, 400, 900, 1800]
   for (let i = 0; ; i++) {
@@ -144,6 +161,25 @@ async function retryFsOp<T>(op: () => T, signal?: AbortSignal): Promise<T> {
       })
     }
   }
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(Error('cancelled'))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(Error('cancelled'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
 }
 
 function mapVerifyReasonToError(reason: CodexVerifyFailureReason): CodexRuntimeErrorCode {
@@ -170,6 +206,10 @@ function resolveDefaultRelease(): CodexTargetRelease | null {
   }
 }
 
+type CodexVerifyResultInternal =
+  | { ok: true; verified: VerifiedCodexPackage }
+  | { ok: false; code: CodexAcquireFailureCode }
+
 export class CodexRuntimeManager {
   readonly #rawRoot?: string
   readonly #release: CodexTargetRelease | null
@@ -191,11 +231,21 @@ export class CodexRuntimeManager {
   #errorCode?: CodexRuntimeErrorCode
   #operation?: { phase: CodexRuntimePhase; bytes: number; total: number }
   #verified: VerifiedCodexPackage | null = null
+
+  // Concurrency guards:
+  // - `#mutating` blocks concurrent install/remove/verify AND prevents acquireExecutable()
+  //   from granting leases while the runtime tree is being replaced or deleted.
+  // - `#activeController` is set only for cancellable ops (install, explicit verify).
+  // - `#verifyAbort` is owned internally by `#verifyFlight` so one caller's abort never
+  //   cancels another caller's verification; mutating ops cancel `#verifyAbort` cleanly.
+  #mutating = false
   #activeController?: AbortController
   #activeOp: Promise<void> = Promise.resolve()
   #verifyFlight: Promise<CodexVerifyResultInternal> | null = null
+  #verifyAbort: AbortController | null = null
   #activeSpawns = 0
-  #spawnIdleWaiters: Array<() => void> = []
+  #pendingAcquires = 0
+  #idleWaiters: Array<() => void> = []
 
   constructor(options: CodexRuntimeManagerOptions = {}) {
     this.#rawRoot = options.runtimeRoot?.trim() || undefined
@@ -235,11 +285,18 @@ export class CodexRuntimeManager {
   }
 
   isBusy(): boolean {
-    return !!this.#activeController || this.#state === 'downloading' || this.#state === 'verifying'
+    return this.#mutating || !!this.#activeController || this.#state === 'downloading' || this.#state === 'verifying'
   }
 
   isInUse(): boolean {
-    return this.#activeSpawns > 0 || this.#hasActiveCodexJob() || this.#hasActiveLogin()
+    return this.#activeSpawns > 0 || this.#pendingAcquires > 0 || this.#hasActiveCodexJob() || this.#hasActiveLogin()
+  }
+
+  #notifyIfIdle(): void {
+    if (this.#activeSpawns === 0 && this.#pendingAcquires === 0 && this.#idleWaiters.length > 0) {
+      const waiters = this.#idleWaiters.splice(0)
+      for (const w of waiters) w()
+    }
   }
 
   private ensureCanonicalRoot(create: boolean): string | null {
@@ -324,41 +381,48 @@ export class CodexRuntimeManager {
     } catch {
       // ignore
     }
-    return found.sort((a, b) => (a.version < b.version ? 1 : a.version > b.version ? -1 : 0))
+    return found.sort((a, b) => compareSemverDesc(a.version, b.version))
   }
 
   #initStateFromDiskQuick(): void {
-    const root = this.ensureCanonicalRoot(false)
-    if (!root) {
-      if (this.#rootUnsafe) {
-        this.#state = 'error'
-        this.#errorCode = 'codex_unsafe_path'
-      } else {
-        this.#state = 'not_installed'
-        this.#errorCode = undefined
+    try {
+      const root = this.ensureCanonicalRoot(false)
+      if (!root) {
+        if (this.#rootUnsafe) {
+          this.#state = 'error'
+          this.#errorCode = 'codex_unsafe_path'
+        } else {
+          this.#state = 'not_installed'
+          this.#errorCode = undefined
+        }
+        return
       }
-      return
+      const targetDir = this.installDir(root)
+      const st = lstatSync(targetDir, { throwIfNoEntry: false })
+      if (st && !st.isSymbolicLink() && st.isDirectory()) {
+        this.#state = 'verifying'
+        this.#installedVersion = this.#release!.version
+        return
+      }
+      const others = this.findOtherInstalledVersions(root)
+      if (others.length > 0) {
+        this.#state = 'update_required'
+        this.#installedVersion = others[0].version
+        this.#errorCode = 'codex_update_required'
+        return
+      }
+      this.#state = 'not_installed'
+      this.#installedVersion = undefined
+      this.#errorCode = undefined
+    } catch {
+      // Never allow constructor or quick disk inspect to throw and abort FREE startup.
+      this.#state = 'error'
+      this.#errorCode = 'codex_download_failed'
     }
-    const targetDir = this.installDir(root)
-    const st = lstatSync(targetDir, { throwIfNoEntry: false })
-    if (st && !st.isSymbolicLink() && st.isDirectory()) {
-      this.#state = 'verifying'
-      this.#installedVersion = this.#release!.version
-      return
-    }
-    const others = this.findOtherInstalledVersions(root)
-    if (others.length > 0) {
-      this.#state = 'update_required'
-      this.#installedVersion = others[0].version
-      this.#errorCode = 'codex_update_required'
-      return
-    }
-    this.#state = 'not_installed'
-    this.#installedVersion = undefined
-    this.#errorCode = undefined
   }
 
   private cleanupStagingAndOldVersions(root: string, removeOldVersions: boolean): void {
+    if (this.#mutating) return
     // 1. Clean orphaned staging directories safely.
     try {
       const stagingRoot = this.stagingDirRoot(root)
@@ -419,81 +483,136 @@ export class CodexRuntimeManager {
     }
   }
 
-  private async runFullVerification(signal?: AbortSignal): Promise<CodexVerifyResultInternal> {
-    if (this.#verifyFlight) return this.#verifyFlight
-    const promise = (async (): Promise<CodexVerifyResultInternal> => {
-      if (!this.#release) {
-        this.#state = 'error'
-        this.#errorCode = 'codex_unsupported_target'
-        return { ok: false, code: 'codex_unsupported_target' }
-      }
-      const root = this.ensureCanonicalRoot(false)
-      if (!root) {
-        if (this.#rootUnsafe) {
-          this.#state = 'error'
-          this.#errorCode = 'codex_unsafe_path'
-          return { ok: false, code: 'codex_unsafe_path' }
+  private async cancelAndAwaitVerifyFlight(): Promise<void> {
+    if (!this.#verifyFlight) return
+    this.#verifyAbort?.abort()
+    await this.#verifyFlight.catch(() => {})
+  }
+
+  private async runFullVerification(
+    callerSignal?: AbortSignal,
+    options: { allowStateUpdate?: boolean } = {},
+  ): Promise<CodexVerifyResultInternal> {
+    const allowStateUpdate = options.allowStateUpdate ?? true
+    if (callerSignal?.aborted) throw Error('cancelled')
+
+    if (!this.#verifyFlight) {
+      const internalAbort = new AbortController()
+      const verifySignal = this.#shutdown
+        ? AbortSignal.any([internalAbort.signal, this.#shutdown])
+        : internalAbort.signal
+      this.#verifyAbort = internalAbort
+
+      const flight = (async (): Promise<CodexVerifyResultInternal> => {
+        if (!this.#release) {
+          if (allowStateUpdate && !this.#mutating) {
+            this.#state = 'error'
+            this.#errorCode = 'codex_unsupported_target'
+          }
+          return { ok: false, code: 'codex_unsupported_target' }
         }
+        const root = this.ensureCanonicalRoot(false)
+        if (!root) {
+          if (this.#rootUnsafe) {
+            if (allowStateUpdate && !this.#mutating) {
+              this.#state = 'error'
+              this.#errorCode = 'codex_unsafe_path'
+            }
+            return { ok: false, code: 'codex_unsafe_path' }
+          }
+          if (allowStateUpdate && !this.#mutating) {
+            this.#verified = null
+            this.#installedVersion = undefined
+            this.#state = 'not_installed'
+            this.#errorCode = undefined
+          }
+          return { ok: false, code: 'codex_not_installed' }
+        }
+
+        const targetDir = this.installDir(root)
+        const res = await verifyCodexPackageFull(targetDir, this.#release, verifySignal, root)
+
+        // Never overwrite state or clean staging if a mutating op started concurrently.
+        if (this.#mutating || verifySignal.aborted) {
+          return res.ok ? { ok: true, verified: res.verified } : { ok: false, code: 'provider_unavailable' }
+        }
+
+        if (res.ok) {
+          this.#verified = res.verified
+          this.#installedVersion = this.#release.version
+          if (allowStateUpdate) {
+            this.#state = 'ready'
+            this.#errorCode = undefined
+          }
+          this.cleanupStagingAndOldVersions(root, true)
+          return { ok: true, verified: res.verified }
+        }
+
         this.#verified = null
-        this.#installedVersion = undefined
-        this.#state = 'not_installed'
-        this.#errorCode = undefined
-        return { ok: false, code: 'codex_not_installed' }
-      }
-
-      const targetDir = this.installDir(root)
-      const res = await verifyCodexPackageFull(targetDir, this.#release, signal, root)
-      if (res.ok) {
-        this.#verified = res.verified
-        this.#installedVersion = this.#release.version
-        this.#state = 'ready'
-        this.#errorCode = undefined
-        this.cleanupStagingAndOldVersions(root, true)
-        return { ok: true, verified: res.verified }
-      }
-
-      this.#verified = null
-      if (res.reason === 'missing') {
-        const others = this.findOtherInstalledVersions(root)
-        if (others.length > 0) {
-          this.#installedVersion = others[0].version
-          this.#state = 'update_required'
-          this.#errorCode = 'codex_update_required'
-          return { ok: false, code: 'codex_update_required' }
+        if (res.reason === 'missing') {
+          const others = this.findOtherInstalledVersions(root)
+          if (others.length > 0) {
+            if (allowStateUpdate) {
+              this.#installedVersion = others[0].version
+              this.#state = 'update_required'
+              this.#errorCode = 'codex_update_required'
+            }
+            return { ok: false, code: 'codex_update_required' }
+          }
+          if (allowStateUpdate) {
+            this.#installedVersion = undefined
+            this.#state = 'not_installed'
+            this.#errorCode = undefined
+          }
+          return { ok: false, code: 'codex_not_installed' }
         }
-        this.#installedVersion = undefined
-        this.#state = 'not_installed'
-        this.#errorCode = undefined
-        return { ok: false, code: 'codex_not_installed' }
-      }
 
-      if (res.reason === 'io_error') {
-        this.#state = 'error'
-        this.#errorCode = 'codex_download_failed'
-        return { ok: false, code: 'provider_unavailable' }
-      }
+        if (res.reason === 'io_error') {
+          if (allowStateUpdate) {
+            this.#state = 'error'
+            this.#errorCode = 'codex_download_failed'
+          }
+          return { ok: false, code: 'provider_unavailable' }
+        }
 
-      const mapped = mapVerifyReasonToError(res.reason)
-      this.#installedVersion = this.#release.version
-      this.#state = mapped === 'codex_unsafe_path' ? 'error' : 'corrupted'
-      this.#errorCode = mapped
-      return { ok: false, code: mapped === 'codex_unsafe_path' ? 'codex_unsafe_path' : 'codex_corrupted' }
-    })()
+        if (res.reason === 'permission_denied') {
+          if (allowStateUpdate) {
+            this.#installedVersion = this.#release.version
+            this.#state = 'error'
+            this.#errorCode = 'codex_platform_blocked'
+          }
+          return { ok: false, code: 'codex_platform_blocked' }
+        }
 
-    this.#verifyFlight = promise
-    try {
-      return await promise
-    } finally {
-      if (this.#verifyFlight === promise) this.#verifyFlight = null
+        const mapped = mapVerifyReasonToError(res.reason)
+        if (allowStateUpdate) {
+          this.#installedVersion = this.#release.version
+          this.#state = mapped === 'codex_unsafe_path' ? 'error' : 'corrupted'
+          this.#errorCode = mapped
+        }
+        return { ok: false, code: mapped === 'codex_unsafe_path' ? 'codex_unsafe_path' : 'codex_corrupted' }
+      })()
+
+      this.#verifyFlight = flight
+      void flight.finally(() => {
+        if (this.#verifyFlight === flight) {
+          this.#verifyFlight = null
+          this.#verifyAbort = null
+        }
+      })
     }
+
+    return raceWithSignal(this.#verifyFlight, callerSignal)
   }
 
   async startupInspect(): Promise<void> {
-    if (!this.#release) return
+    if (!this.#release || this.#mutating || this.#activeController) return
     const root = this.ensureCanonicalRoot(false)
-    if (root) this.cleanupStagingAndOldVersions(root, false)
-    if (this.#activeController) return
-    await this.runFullVerification(this.#shutdown).catch(() => {})
+    if (root && !this.#mutating && !this.#activeController) {
+      this.cleanupStagingAndOldVersions(root, false)
+    }
+    if (this.#mutating || this.#activeController) return
+    await this.runFullVerification(this.#shutdown, { allowStateUpdate: true }).catch(() => {})
   }
 
   install(params: { offerId: string; confirmed: boolean }): CodexRuntimeSnapshot {
@@ -501,8 +620,12 @@ export class CodexRuntimeManager {
     if (params.confirmed !== true) throw Error('invalid_request')
     const expectedOfferId = codexOfferId(this.#release)
     if (params.offerId !== expectedOfferId) throw Error('codex_offer_changed')
-    if (this.#activeController) throw Error('codex_runtime_busy')
-    if (this.isInUse() && this.#state !== 'not_installed') throw Error('codex_runtime_busy')
+    if (this.#mutating || this.#activeController) throw Error('codex_runtime_busy')
+    // Only block install if Codex processes or an active login are currently using the binary;
+    // queued jobs when Codex is missing/update_required/corrupted cannot run anyway.
+    if (this.#activeSpawns > 0 || this.#pendingAcquires > 0 || this.#hasActiveLogin()) {
+      throw Error('codex_runtime_busy')
+    }
 
     const root = this.ensureCanonicalRoot(true)
     if (!root) {
@@ -514,7 +637,9 @@ export class CodexRuntimeManager {
     const release = this.#release
     const controller = new AbortController()
     const signal = this.#shutdown ? AbortSignal.any([controller.signal, this.#shutdown]) : controller.signal
+    this.#mutating = true
     this.#activeController = controller
+    this.#verified = null
     this.#errorCode = undefined
     this.#state = 'downloading'
     this.#operation = { phase: 'download', bytes: this.readPartialBytes(), total: release.archive.size }
@@ -524,27 +649,29 @@ export class CodexRuntimeManager {
       const stagingRoot = this.stagingDirRoot(root)
       const stageDir = join(stagingRoot, randomUUID())
       let stageCreated = false
-      let backupCorruptDir: string | undefined
+      let backupDir: string | undefined
 
       try {
+        // Ensure no background startup/implicit verification is touching staging/ or root.
+        await this.cancelAndAwaitVerifyFlight()
         if (signal.aborted) throw Error('cancelled')
+
         mkdirSync(downloadsDir, { recursive: true, mode: 0o700 })
         mkdirSync(stagingRoot, { recursive: true, mode: 0o700 })
         assertNoSymlinkChain(downloadsDir, root)
         assertNoSymlinkChain(stagingRoot, root)
 
-        // Preflight disk space check.
+        // Preflight disk space check (including available === 0).
         const partialBytes = this.readPartialBytes()
         const requiredFree = codexRequiredFreeBytes(release, partialBytes)
         try {
           const fsStats = await this.#statfsImpl(root)
           const available = fsStats.bavail * fsStats.bsize
-          if (Number.isFinite(available) && available > 0 && available < requiredFree) {
+          if (Number.isFinite(available) && available >= 0 && available < requiredFree) {
             throw Error('codex_disk_full')
           }
         } catch (err) {
           if (err instanceof Error && err.message === 'codex_disk_full') throw err
-          // Ignore statfs unsupported errors on synthetic/virtual filesystems.
         }
 
         const archivePath = join(downloadsDir, this.archiveBaseName())
@@ -602,28 +729,41 @@ export class CodexRuntimeManager {
           throw Error(mapVerifyReasonToError(stagedVerify.reason))
         }
 
-        // 4. Atomic publication into <root>/<version>-<sha12>/ with Windows AV retry/backoff.
+        if (signal.aborted) throw Error('cancelled')
+
+        // 4. Atomic publication window (commit-point: non-cancellable once swap starts, with retry rollback).
         this.#operation = { phase: 'publish', bytes: release.archive.expandedSize, total: release.archive.expandedSize }
         const finalDir = this.installDir(root)
         const existingFinal = lstatSync(finalDir, { throwIfNoEntry: false })
         if (existingFinal) {
-          if (this.isInUse()) throw Error('codex_runtime_busy')
-          backupCorruptDir = join(stagingRoot, `old-${randomUUID()}`)
-          await retryFsOp(() => renameSync(finalDir, backupCorruptDir!), signal)
+          if (this.#activeSpawns > 0 || this.#pendingAcquires > 0) throw Error('codex_runtime_busy')
+          backupDir = join(stagingRoot, `old-${randomUUID()}`)
+          await retryFsOp(() => renameSync(finalDir, backupDir!))
+        }
+        const restoreBackup = async () => {
+          if (!backupDir || !lstatSync(backupDir, { throwIfNoEntry: false })) return
+          try {
+            if (lstatSync(finalDir, { throwIfNoEntry: false })) {
+              await retryFsOp(() => rmSync(finalDir, { recursive: true, force: true }))
+            }
+            await retryFsOp(() => renameSync(backupDir!, finalDir))
+            backupDir = undefined
+          } catch {
+            // Best-effort restore; failure leaves error state for caller to repair.
+          }
         }
         try {
-          await retryFsOp(() => renameSync(stageDir, finalDir), signal)
+          await retryFsOp(() => renameSync(stageDir, finalDir))
           stageCreated = false
         } catch (err) {
-          if (backupCorruptDir && !lstatSync(finalDir, { throwIfNoEntry: false })) {
-            try { renameSync(backupCorruptDir, finalDir) } catch { /* best-effort */ }
-          }
+          await restoreBackup()
           throw err
         }
 
-        // 5. Post-publish full verification & cleanup of compressed archive + old versions.
-        const postVerify = await verifyCodexPackageFull(finalDir, release, signal, root)
+        // 5. Post-publish full verification; rollback backup if verification fails!
+        const postVerify = await verifyCodexPackageFull(finalDir, release, undefined, root)
         if (!postVerify.ok) {
+          await restoreBackup()
           throw Error(mapVerifyReasonToError(postVerify.reason))
         }
 
@@ -635,19 +775,21 @@ export class CodexRuntimeManager {
 
         try { rmSync(archivePath, { force: true, maxRetries: 2 }) } catch { /* best-effort */ }
         try { rmSync(partialPath, { force: true, maxRetries: 2 }) } catch { /* best-effort */ }
-        if (backupCorruptDir) {
-          try { rmSync(backupCorruptDir, { recursive: true, force: true, maxRetries: 2 }) } catch { /* best-effort */ }
+        if (backupDir) {
+          try { rmSync(backupDir, { recursive: true, force: true, maxRetries: 2 }) } catch { /* best-effort */ }
         }
+        this.#mutating = false
         this.cleanupStagingAndOldVersions(root, true)
       } catch (error) {
         if (stageCreated) {
           try { rmSync(stageDir, { recursive: true, force: true, maxRetries: 2 }) } catch { /* best-effort */ }
         }
         this.#operation = undefined
+        this.#mutating = false
         if (signal.aborted || (error instanceof Error && error.message === 'cancelled')) {
           this.#initStateFromDiskQuick()
-          if (this.#state === 'verifying') {
-            await this.runFullVerification().catch(() => {})
+          if (this.#state === 'verifying' && !this.#shutdown?.aborted) {
+            await this.runFullVerification(this.#shutdown, { allowStateUpdate: true }).catch(() => {})
           }
           return
         }
@@ -659,13 +801,14 @@ export class CodexRuntimeManager {
           this.#state = 'error'
         }
       } finally {
+        this.#mutating = false
         if (this.#activeController === controller) {
           this.#activeController = undefined
         }
       }
     })()
 
-    this.#activeOp = task
+    this.#activeOp = task.catch(() => {})
     return this.snapshot()
   }
 
@@ -677,7 +820,7 @@ export class CodexRuntimeManager {
 
   async verify(signal?: AbortSignal): Promise<{ valid: boolean; state: CodexRuntimeState; errorCode?: CodexRuntimeErrorCode }> {
     if (!this.#release) throw Error('codex_unsupported_target')
-    if (this.#activeController) throw Error('codex_runtime_busy')
+    if (this.#mutating || this.#activeController) throw Error('codex_runtime_busy')
 
     const controller = new AbortController()
     const combined = signal
@@ -685,21 +828,36 @@ export class CodexRuntimeManager {
       : (this.#shutdown ? AbortSignal.any([controller.signal, this.#shutdown]) : controller.signal)
     this.#activeController = controller
     const prevState = this.#state
+    const prevError = this.#errorCode
     this.#state = 'verifying'
     this.#operation = { phase: 'verify_archive', bytes: 0, total: this.#release.archive.expandedSize }
 
     const run = (async () => {
       try {
-        const res = await this.runFullVerification(combined)
-        return {
-          valid: res.ok,
-          state: this.#state,
-          ...(this.#errorCode ? { errorCode: this.#errorCode } : {}),
+        // Explicit verify invalidates any stale flight if cancelled by controller.
+        const onCancel = () => this.#verifyAbort?.abort()
+        controller.signal.addEventListener('abort', onCancel, { once: true })
+        try {
+          const res = await this.runFullVerification(combined, { allowStateUpdate: true })
+          return {
+            valid: res.ok,
+            state: this.#state,
+            ...(this.#errorCode ? { errorCode: this.#errorCode } : {}),
+          }
+        } finally {
+          controller.signal.removeEventListener('abort', onCancel)
         }
       } catch (err) {
         if (combined.aborted || (err instanceof Error && err.message === 'cancelled')) {
-          this.#state = prevState
+          if (!this.#mutating) {
+            this.#state = prevState
+            this.#errorCode = prevError
+          }
           throw Error('cancelled')
+        }
+        if (!this.#mutating) {
+          this.#state = 'error'
+          this.#errorCode = 'codex_download_failed'
         }
         throw err
       } finally {
@@ -714,7 +872,7 @@ export class CodexRuntimeManager {
 
   async remove(params: { confirmed: boolean }): Promise<{ removed: boolean }> {
     if (params.confirmed !== true) throw Error('invalid_request')
-    if (this.#activeController || this.isInUse()) {
+    if (this.#mutating || this.#activeController || this.isInUse()) {
       throw Error('codex_runtime_busy')
     }
     const root = this.ensureCanonicalRoot(false)
@@ -727,13 +885,17 @@ export class CodexRuntimeManager {
       return { removed: false }
     }
 
-    const controller = new AbortController()
-    this.#activeController = controller
+    // Lock out acquireExecutable() and invalidate cached verification BEFORE first await.
+    this.#mutating = true
+    this.#verified = null
     this.#operation = { phase: 'remove', bytes: 0, total: 1 }
 
     const run = (async () => {
       let removedAny = false
       try {
+        await this.cancelAndAwaitVerifyFlight()
+        if (this.isInUse()) throw Error('codex_runtime_busy')
+
         const names = readdirSync(root)
         for (const name of names) {
           const isManaged =
@@ -752,13 +914,14 @@ export class CodexRuntimeManager {
         this.#state = 'not_installed'
         this.#errorCode = undefined
         return { removed: removedAny }
-      } catch {
+      } catch (error) {
+        if (error instanceof Error && error.message === 'codex_runtime_busy') throw error
         this.#errorCode = 'codex_remove_failed'
         this.#state = 'error'
         throw Error('codex_remove_failed')
       } finally {
         this.#operation = undefined
-        if (this.#activeController === controller) this.#activeController = undefined
+        this.#mutating = false
       }
     })()
 
@@ -772,30 +935,41 @@ export class CodexRuntimeManager {
    */
   async acquireExecutable(signal?: AbortSignal): Promise<CodexAcquireResult> {
     if (signal?.aborted) throw Error('cancelled')
+    if (this.#mutating) return { ok: false, code: 'provider_unavailable' }
     if (!this.#release) {
       if (this.#devFallback) return { ok: true, lease: this.#makeLease({ command: ['codex'], direct: false }) }
       return { ok: false, code: 'codex_unsupported_target' }
     }
 
-    const root = this.ensureCanonicalRoot(false)
-    if (root && this.#verified) {
-      const fast = verifyCodexFingerprints(this.#verified, this.#release, root)
-      if (fast.ok) {
-        return { ok: true, lease: this.#makeLease(this.#buildDescriptor(this.#verified)) }
+    this.#pendingAcquires += 1
+    try {
+      const root = this.ensureCanonicalRoot(false)
+      if (root && this.#verified) {
+        const fast = verifyCodexFingerprints(this.#verified, this.#release, root)
+        if (fast.ok) {
+          if (this.#mutating) return { ok: false, code: 'provider_unavailable' }
+          return { ok: true, lease: this.#makeLease(this.#buildDescriptor(this.#verified)) }
+        }
+        // Fingerprint changed or missing dir -> invalidate and fall through to full async verify.
+        this.#verified = null
       }
-      // Fingerprint changed or missing dir -> invalidate and fall through to full async verify.
-      this.#verified = null
-    }
 
-    const full = await this.runFullVerification(signal)
-    if (full.ok) {
-      return { ok: true, lease: this.#makeLease(this.#buildDescriptor(full.verified)) }
-    }
+      const full = await this.runFullVerification(signal, { allowStateUpdate: !this.#mutating && !this.#activeController })
+      if (signal?.aborted) throw Error('cancelled')
+      if (this.#mutating) return { ok: false, code: 'provider_unavailable' }
 
-    if (full.code === 'codex_not_installed' && this.#devFallback) {
-      return { ok: true, lease: this.#makeLease({ command: ['codex'], direct: false }) }
+      if (full.ok) {
+        return { ok: true, lease: this.#makeLease(this.#buildDescriptor(full.verified)) }
+      }
+
+      if (full.code === 'codex_not_installed' && this.#devFallback) {
+        return { ok: true, lease: this.#makeLease({ command: ['codex'], direct: false }) }
+      }
+      return { ok: false, code: full.code }
+    } finally {
+      this.#pendingAcquires = Math.max(0, this.#pendingAcquires - 1)
+      this.#notifyIfIdle()
     }
-    return { ok: false, code: full.code }
   }
 
   /**
@@ -811,10 +985,12 @@ export class CodexRuntimeManager {
 
   async drain(): Promise<void> {
     this.#activeController?.abort()
+    this.#verifyAbort?.abort()
     await this.#activeOp.catch(() => {})
-    if (this.#activeSpawns > 0) {
+    await this.#verifyFlight?.catch(() => {})
+    if (this.#activeSpawns > 0 || this.#pendingAcquires > 0) {
       await new Promise<void>((resolve) => {
-        this.#spawnIdleWaiters.push(resolve)
+        this.#idleWaiters.push(resolve)
       })
     }
   }
@@ -841,10 +1017,7 @@ export class CodexRuntimeManager {
         if (released) return
         released = true
         this.#activeSpawns = Math.max(0, this.#activeSpawns - 1)
-        if (this.#activeSpawns === 0 && this.#spawnIdleWaiters.length > 0) {
-          const waiters = this.#spawnIdleWaiters.splice(0)
-          for (const w of waiters) w()
-        }
+        this.#notifyIfIdle()
       },
     }
   }
@@ -878,7 +1051,3 @@ export class CodexRuntimeManager {
     return 'codex_download_failed'
   }
 }
-
-type CodexVerifyResultInternal =
-  | { ok: true; verified: VerifiedCodexPackage }
-  | { ok: false; code: CodexAcquireFailureCode }

@@ -266,7 +266,7 @@ function buildCodexEnv(envOverrides?: Record<string, string>): Record<string, st
   if (codexHome && process.platform === 'win32' && /^\\\\\?\\[a-z]:[\\/]/i.test(codexHome)) {
     codexHome = codexHome.slice(4)
   }
-  if (process.env.FREE_CODEX_REQUIRED === '1' && !codexHome) return null
+  if ((process.env.FREE_CODEX_REQUIRED === '1' || process.env.FREE_CODEX_RUNTIME_ROOT?.trim()) && !codexHome) return null
   const env: Record<string, string> = {}
   for (const k of inherited) {
     if (k === 'CODEX_HOME') {
@@ -312,17 +312,36 @@ function isPlatformBlockedError(error?: NodeJS.ErrnoException): boolean {
 }
 
 async function codex(model: string, request: Request, cwd: string, executable?: CodexExecutableInput, signal?: AbortSignal): Promise<Reply> {
-  signal?.throwIfAborted()
-  const acquired = await acquireCodexLaunch(executable, signal)
+  if (signal?.aborted) reject('cancelled', true)
+  let acquired: Awaited<ReturnType<typeof acquireCodexLaunch>>
+  try {
+    acquired = await acquireCodexLaunch(executable, signal)
+  } catch {
+    if (signal?.aborted) reject('cancelled', true)
+    reject('provider_unavailable', true)
+  }
   if (!acquired.ok) reject(acquired.code, true)
   const { launch, lease } = acquired
+  if (signal?.aborted) {
+    lease?.release()
+    reject('cancelled', true)
+  }
   const env = buildCodexEnv(launch.envOverrides)
   if (!env) {
     lease?.release()
     reject('provider_unavailable', true)
   }
-  const child = spawn(launch.bin, launch.args, { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+  let child: ChildProcess
+  try {
+    child = spawn(launch.bin, launch.args, { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
+  } catch (error) {
+    lease?.release()
+    const err = error as NodeJS.ErrnoException
+    if (isPlatformBlockedError(err)) reject('codex_platform_blocked', true)
+    if (err?.code === 'ENOENT') reject('codex_not_installed', true)
+    reject('provider_unavailable', true)
+  }
+  const lines = createInterface({ input: child.stdout!, crlfDelay: Infinity })
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
   let spawnError: NodeJS.ErrnoException | undefined
   const kill = () => { if (child.exitCode === null && !child.killed) child.kill('SIGKILL') }
@@ -331,9 +350,9 @@ async function codex(model: string, request: Request, cwd: string, executable?: 
     spawnError = error as NodeJS.ErrnoException
     lines.close()
   })
-  child.stdin.on('error', kill)
+  child.stdin!.on('error', kill)
   const send = (method: string, id?: number, params?: unknown) =>
-    child.stdin.write(JSON.stringify({ method, id, params }) + '\n')
+    child.stdin!.write(JSON.stringify({ method, id, params }) + '\n')
   let mcp_servers = {}
   let waiting = 1, thread = '', turn = '', text = '', inputTokens = -1, outputTokens = -1
   let submitted = false
@@ -399,11 +418,12 @@ async function codex(model: string, request: Request, cwd: string, executable?: 
       }
     }
     if (isPlatformBlockedError(spawnError)) reject('codex_platform_blocked', true)
+    if (spawnError?.code === 'ENOENT') reject('codex_not_installed', true)
     return child.pid ? reject('provider_unavailable') : reject('credential_rejected', true)
   } finally {
     signal?.removeEventListener('abort', kill)
     lines.close()
-    child.stdin.destroy()
+    child.stdin!.destroy()
     kill()
     await closed
     lease?.release()
@@ -614,13 +634,23 @@ export function createCodexAuthController(
       lease?.release()
       throw error
     }
-    const child = spawn(launch.bin, launch.args, {
-      cwd,
-      env,
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'ignore'],
-    })
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+    let child: ChildProcess
+    try {
+      child = spawn(launch.bin, launch.args, {
+        cwd,
+        env,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      })
+    } catch (error) {
+      await rm(cwd, { force: true, recursive: true, maxRetries: 3 }).catch(() => {})
+      lease?.release()
+      const err = error as NodeJS.ErrnoException
+      if (isPlatformBlockedError(err)) return { kind: 'env_error' as const, code: 'codex_platform_blocked' as const }
+      if (err?.code === 'ENOENT') return { kind: 'not_installed' as const }
+      return { kind: 'env_error' as const, code: 'provider_unavailable' as const }
+    }
+    const lines = createInterface({ input: child.stdout!, crlfDelay: Infinity })
     const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
     let spawnError: NodeJS.ErrnoException | undefined
     const kill = () => { if (child.exitCode === null && !child.killed) child.kill('SIGKILL') }
@@ -628,16 +658,16 @@ export function createCodexAuthController(
       spawnError = error as NodeJS.ErrnoException
       lines.close()
     })
-    child.stdin.on('error', kill)
+    child.stdin!.on('error', kill)
     const send = (method: string, id?: number, params?: unknown) =>
-      child.stdin.write(JSON.stringify({ method, id, params }) + '\n')
+      child.stdin!.write(JSON.stringify({ method, id, params }) + '\n')
     const cleanup = async () => {
       try {
         lines.close()
-        child.stdin.destroy()
+        child.stdin!.destroy()
         kill()
         await closed
-        await rm(cwd, { force: true, recursive: true, maxRetries: 3 })
+        await rm(cwd, { force: true, recursive: true, maxRetries: 3 }).catch(() => {})
       } finally {
         lease?.release()
       }
@@ -1045,13 +1075,20 @@ export async function listCodexModels(signal?: AbortSignal, executable?: CodexEx
     if (signal?.aborted) reject('cancelled')
     const timeout = AbortSignal.timeout(15_000)
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
-    const child = spawn(launch.bin, launch.args, {
-      cwd,
-      env,
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'ignore'],
-    })
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+    let child: ChildProcess
+    try {
+      child = spawn(launch.bin, launch.args, {
+        cwd,
+        env,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      })
+    } catch (error) {
+      const err = error as NodeJS.ErrnoException
+      if (err?.code === 'ENOENT') return { status: 'not_installed', models: [] }
+      return { status: 'error', models: [] }
+    }
+    const lines = createInterface({ input: child.stdout!, crlfDelay: Infinity })
     const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
     let spawnError: NodeJS.ErrnoException | undefined
     const kill = () => { if (child.exitCode === null && !child.killed) child.kill('SIGKILL') }
@@ -1064,9 +1101,9 @@ export async function listCodexModels(signal?: AbortSignal, executable?: CodexEx
       spawnError = error as NodeJS.ErrnoException
       lines.close()
     })
-    child.stdin.on('error', kill)
+    child.stdin!.on('error', kill)
     const send = (method: string, id?: number, params?: unknown) =>
-      child.stdin.write(JSON.stringify({ method, id, params }) + '\n')
+      child.stdin!.write(JSON.stringify({ method, id, params }) + '\n')
     let waiting = 1
     let pages = 0
     const models: CodexModelInfo[] = []
@@ -1143,7 +1180,7 @@ export async function listCodexModels(signal?: AbortSignal, executable?: CodexEx
           send('model/list', waiting, { includeHidden: false, limit: 100, cursor })
         }
       }
-      child.stdin.destroy()
+      child.stdin!.destroy()
       kill()
       await closed
       if (signal?.aborted) reject('cancelled')
@@ -1153,7 +1190,7 @@ export async function listCodexModels(signal?: AbortSignal, executable?: CodexEx
     } catch (error) {
       if (signal?.aborted) reject('cancelled')
       if (error instanceof Failure && error.message === 'cancelled') throw error
-      child.stdin.destroy()
+      child.stdin!.destroy()
       kill()
       await closed
       if (spawnError?.code === 'ENOENT') return { status: 'not_installed', models: [] }
@@ -1161,13 +1198,16 @@ export async function listCodexModels(signal?: AbortSignal, executable?: CodexEx
     } finally {
       combined.removeEventListener('abort', onAbort)
       lines.close()
-      child.stdin.destroy()
+      child.stdin!.destroy()
       kill()
       await closed
     }
   } finally {
-    await rm(cwd, { force: true, recursive: true, maxRetries: 3 })
-    lease?.release()
+    try {
+      await rm(cwd, { force: true, recursive: true, maxRetries: 3 }).catch(() => {})
+    } finally {
+      lease?.release()
+    }
   }
 }
 

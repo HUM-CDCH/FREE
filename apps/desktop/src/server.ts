@@ -173,7 +173,10 @@ function open(db: DatabaseSync, profile: string) {
 
   const resolveCodexLease = async (signal?: AbortSignal) => {
     if (runtimeRoot) return codexRuntime.acquireExecutable(signal)
-    // Transitional dev/bundled fallback when FREE_CODEX_RUNTIME_ROOT is not provided.
+    if (process.env.FREE_CODEX_REQUIRED === '1') {
+      return { ok: false as const, code: 'codex_unsafe_path' as const }
+    }
+    // Debug-only fallback when FREE_CODEX_RUNTIME_ROOT is not provided.
     const legacy = resolveCodexExecutable()
     if (!legacy) return { ok: false as const, code: 'codex_not_installed' as const }
     return { ok: true as const, lease: { executable: legacy, release: () => {} } }

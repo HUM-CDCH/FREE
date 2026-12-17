@@ -157,6 +157,7 @@ export type VerifiedFileDownloadError =
   | 'codex_source_rejected'
   | 'codex_download_timeout'
   | 'codex_integrity_failed'
+  | 'codex_disk_full'
   | 'codex_download_failed'
 
 export type VerifiedFileDownloadOptions = {
@@ -215,15 +216,26 @@ async function fetchWithPolicy(
     if (!isAllowedUrl(current, hops === 0)) {
       throw new TransferError('codex_source_rejected')
     }
-    const timeout = AbortSignal.timeout(headerTimeoutMs)
-    const combined = AbortSignal.any([signal, timeout])
+    // Use a dedicated AbortController cleared as soon as response headers arrive
+    // so the header timeout never aborts an active streaming body transfer.
+    const headerAbort = new AbortController()
+    let headerTimedOut = false
+    const onParentAbort = () => headerAbort.abort()
+    signal.addEventListener('abort', onParentAbort, { once: true })
+    const headerTimer = setTimeout(() => {
+      headerTimedOut = true
+      headerAbort.abort()
+    }, headerTimeoutMs)
     let response: Response
     try {
-      response = await send(current, { signal: combined, redirect: 'manual', credentials: 'omit', headers })
+      response = await send(current, { signal: headerAbort.signal, redirect: 'manual', credentials: 'omit', headers })
     } catch {
       if (signal.aborted) throw new TransferError('cancelled')
-      if (timeout.aborted) throw new TransferError('codex_download_timeout')
+      if (headerTimedOut) throw new TransferError('codex_download_timeout')
       throw new TransferError('codex_download_failed')
+    } finally {
+      clearTimeout(headerTimer)
+      signal.removeEventListener('abort', onParentAbort)
     }
     if (![301, 302, 303, 307, 308].includes(response.status)) return response
     await response.body?.cancel().catch(() => {})
@@ -270,6 +282,7 @@ async function receiveVerifiedStream(
     if ((await file.stat()).nlink !== 1) throw new TransferError('codex_integrity_failed')
     if (status === 416 && offset > 0) {
       await file.truncate(0)
+      report(0)
       return 'retry_from_zero'
     }
     const range = headers.get('content-range')
@@ -312,6 +325,9 @@ async function receiveVerifiedStream(
     if (signal.aborted) throw new TransferError('cancelled')
     if (stalled) throw new TransferError('codex_download_timeout')
     if (error instanceof TransferError) throw error
+    if (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOSPC') {
+      throw new TransferError('codex_disk_full')
+    }
     throw new TransferError('codex_download_failed')
   } finally {
     if (stallTimer) clearTimeout(stallTimer)
@@ -412,6 +428,9 @@ export async function downloadVerifiedFile(options: VerifiedFileDownloadOptions)
   } catch (error) {
     if (signal.aborted) throw Error('cancelled')
     if (error instanceof TransferError) throw Error(error.code)
+    if (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOSPC') {
+      throw Error('codex_disk_full')
+    }
     throw Error('codex_download_failed')
   }
 }

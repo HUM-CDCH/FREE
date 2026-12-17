@@ -127,6 +127,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       continue
     }
     process.stdout.write(JSON.stringify({ id, result: { userAgent: 'x' } }) + '\\n')
+  } else if (method === 'config/read') {
+    process.stdout.write(JSON.stringify({ id, result: { config: { model_provider: 'openai', cli_auth_credentials_store: 'keyring' } } }) + '\\n')
   } else if (method === 'account/read') {
     process.stdout.write(JSON.stringify({ id, result: { account: { type: 'chatgpt' } } }) + '\\n')
   } else if (method === 'model/list') {
@@ -207,6 +209,7 @@ import { createInterface } from 'node:readline'
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method } = JSON.parse(line)
   if (method === 'initialize') process.stdout.write(JSON.stringify({ id, result: {} }) + '\\n')
+  else if (method === 'config/read') process.stdout.write(JSON.stringify({ id, result: { config: { model_provider: 'openai', cli_auth_credentials_store: 'keyring' } } }) + '\\n')
   else if (method === 'account/read') process.stdout.write(JSON.stringify({ id, result: { account: { type: 'chatgpt' } } }) + '\\n')
   else if (method === 'model/list') {
     process.stdout.write(JSON.stringify({

@@ -439,3 +439,99 @@ test('Workspace exposes 4 Codex runtime IPCs, enforces in-use blocking, and inje
   assert.deepEqual(await ws.call('codexRuntimeCancel', {}), { cancelled: false })
   await ws.call('drain', {})
 })
+
+test('CodexRuntimeManager header timeout does not kill active body transfer, stall timeout fires, semver sorts numerically, and bavail=0 reports codex_disk_full', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-codex-reg-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }))
+  const runtimeRoot = join(dir, 'codex')
+  const { gz, release } = buildSyntheticCodexBundle('0.178.0')
+
+  // 1. Semver sorting: 0.170.0 must be reported over 0.99.0
+  mkdirSync(join(runtimeRoot, '0.99.0-aaaaaaaaaaaa'), { recursive: true })
+  mkdirSync(join(runtimeRoot, '0.170.0-bbbbbbbbbbbb'), { recursive: true })
+  const semverMgr = new CodexRuntimeManager({ runtimeRoot, release, required: true })
+  assert.equal(semverMgr.snapshot().state, 'update_required')
+  assert.equal(semverMgr.snapshot().installedVersion, '0.170.0')
+
+  // 2. bavail=0 triggers codex_disk_full before network
+  const zeroDiskMgr = new CodexRuntimeManager({
+    runtimeRoot,
+    release,
+    required: true,
+    statfsImpl: async () => ({ bavail: 0, bsize: 4096 }),
+    send: async () => { throw Error('should_not_fetch') },
+  })
+  zeroDiskMgr.install({ offerId: codexOfferId(release), confirmed: true })
+  assert.equal((await waitDone(zeroDiskMgr)).errorCode, 'codex_disk_full')
+
+  // 3. Header timeout (40ms) must NOT abort a slow body stream (>90ms) that keeps making progress;
+  // also verify acquireExecutable() during install never corrupts state='downloading'
+  const slowMgr = new CodexRuntimeManager({
+    runtimeRoot: join(dir, 'slow-rt'),
+    release,
+    required: true,
+    headerTimeoutMs: 40,
+    stallTimeoutMs: 500,
+    statfsImpl: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+    send: async (input, init) => {
+      const u = String(input)
+      if (u.startsWith('https://github.com/')) {
+        return new Response(null, { status: 302, headers: { location: 'https://objects.githubusercontent.com/slow' } })
+      }
+      let offset = 0
+      const step = Math.max(1, Math.ceil(gz.length / 4))
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (init?.signal?.aborted) {
+            controller.error(Error('aborted_by_header_signal'))
+            return
+          }
+          await new Promise((r) => setTimeout(r, 25))
+          if (init?.signal?.aborted) {
+            controller.error(Error('aborted_by_header_signal'))
+            return
+          }
+          if (offset >= gz.length) {
+            controller.close()
+            return
+          }
+          controller.enqueue(gz.subarray(offset, Math.min(gz.length, offset + step)))
+          offset += step
+        },
+      })
+      return new Response(stream, { status: 200, headers: { 'content-length': String(gz.length) } })
+    },
+  })
+  slowMgr.install({ offerId: codexOfferId(release), confirmed: true })
+  const duringInstall = await slowMgr.acquireExecutable()
+  assert.deepEqual(duringInstall, { ok: false, code: 'provider_unavailable' })
+  assert.equal(slowMgr.snapshot().state, 'downloading')
+  const slowDone = await waitDone(slowMgr)
+  assert.equal(slowDone.state, 'ready')
+
+  // 4. Stall timeout fires codex_download_timeout when body stalls
+  const stallMgr = new CodexRuntimeManager({
+    runtimeRoot: join(dir, 'stall-rt'),
+    release,
+    required: true,
+    headerTimeoutMs: 500,
+    stallTimeoutMs: 45,
+    statfsImpl: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+    send: async (input) => {
+      const u = String(input)
+      if (u.startsWith('https://github.com/')) {
+        return new Response(null, { status: 302, headers: { location: 'https://objects.githubusercontent.com/stall' } })
+      }
+      const stalledStream = new ReadableStream<Uint8Array>({
+        pull() {
+          return new Promise(() => {})
+        },
+      })
+      return new Response(stalledStream, { status: 200, headers: { 'content-length': String(gz.length) } })
+    },
+  })
+  stallMgr.install({ offerId: codexOfferId(release), confirmed: true })
+  const stallSnap = await waitDone(stallMgr)
+  assert.equal(stallSnap.state, 'error')
+  assert.equal(stallSnap.errorCode, 'codex_download_timeout')
+})

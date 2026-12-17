@@ -364,6 +364,18 @@ fn codex_runtime_dir_is_isolated_local_and_rejects_overlap_and_symlinks() {
     assert!(prepare_private_codex_dir(&archive.root.join("codex"), &archive.root, Some(&home)).is_err());
     assert!(prepare_private_codex_dir(&home.join("runtime"), &archive.root, Some(&home)).is_err());
     assert!(prepare_private_codex_dir(&home, &archive.root, Some(&home)).is_err());
+
+    // Must reject symlinked runtime directory.
+    let target_dir = dir.path().join("real-runtime");
+    fs::create_dir(&target_dir).unwrap();
+    let link_dir = dir.path().join("linked-runtime");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_dir(&target_dir, &link_dir).is_err() {
+        return;
+    }
+    assert!(prepare_private_codex_dir(&link_dir, &archive.root, Some(&home)).is_err());
 }
 
 #[test]
