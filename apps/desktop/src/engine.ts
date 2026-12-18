@@ -28,6 +28,7 @@ import {
   type ModelConfig,
   type Target,
 } from './connections.ts'
+import { canonicalizeStoredBaseUrlForCompat } from './provider-url.ts'
 
 export type AdmissionPin = {
   initialConfig?: ModelConfig
@@ -143,11 +144,13 @@ export type BatchTargetDigestIdentity = {
 }
 
 function batchTargetDigestPart(t: BatchTargetDigestIdentity) {
+  const provider = t.provider === 'codex' ? 'codex-cli' : t.provider
+  const baseUrl = canonicalizeStoredBaseUrlForCompat(provider, t.baseUrl) ?? t.baseUrl
   return {
     id: t.id,
-    provider: t.provider === 'codex' ? 'codex-cli' : t.provider,
+    provider,
     model: t.model,
-    baseUrl: t.baseUrl,
+    baseUrl,
     credential: t.credential,
     ...(typeof t.contextTokens === 'number' ? { contextTokens: t.contextTokens } : {}),
     ...(typeof t.maxTokens === 'number' ? { maxTokens: t.maxTokens } : {}),
@@ -930,7 +933,8 @@ export class Engine {
       baseInputs.cleanRestartAfterVersion > 0
         ? baseInputs.cleanRestartAfterVersion
         : 0
-    const preservedFloor = Math.max(existingFloor, baseFloor)
+    const restoredFloor = this.q.restoredCleanFloor(id)
+    const preservedFloor = Math.max(existingFloor, baseFloor, restoredFloor)
     if (preservedFloor > 0) nextInputs.cleanRestartAfterVersion = preservedFloor
     const res = this.q.stageSelection(id, input.expectedVersion, nextInputs)
     if (res.signalWorker && this.active?.id === id) {

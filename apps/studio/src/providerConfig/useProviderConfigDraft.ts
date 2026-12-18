@@ -161,7 +161,11 @@ export function useProviderConfigDraft({
     return storedProbeCredential(connection)
   }
 
-  function initialize(config: ModelConfig, initialExtractionRoutes?: ProviderConfigExtractionRoutes): void {
+  function initialize(
+    config: ModelConfig,
+    initialExtractionRoutes?: ProviderConfigExtractionRoutes,
+    initialPendingKeyRemovals?: Iterable<string>,
+  ): void {
     const resolvedRoutes: ProviderConfigExtractionRoutes = initialExtractionRoutes ?? {
       fields: decodeExtractionRouteKey(config.extractionModels.fields),
       reasoning: decodeExtractionRouteKey(config.extractionModels.reasoning),
@@ -171,7 +175,7 @@ export function useProviderConfigDraft({
     setSavedExtractionRoutes(resolvedRoutes)
     setExtractionRoutes(resolvedRoutes)
     setKeyEdits({})
-    setPendingKeyRemovals(new Set())
+    setPendingKeyRemovals(new Set(initialPendingKeyRemovals ?? []))
     setKeyRememberMap({})
     setNumberEdits({})
   }
@@ -409,6 +413,21 @@ export function useProviderConfigDraft({
             (state.baseUrl !== undefined && !sameBaseUrl(connection.provider, state.baseUrl, connection.baseUrl)))
         if (!connection || !connection.hasKey || addressChanged) {
           if (!keys.some((entry) => entry.connectionId === id)) removed.add(id)
+        }
+      }
+    }
+    // P4R6-9: Also derive implicit removals from `saved` vs submitted `config` so blocked browser
+    // storage during editor initialization (yielding empty `keyStates`) never silently drops deletions.
+    if (saved) {
+      for (const prev of saved.connections) {
+        if (!prev.hasKey) continue
+        const next = config.connections.find((item) => item.id === prev.id)
+        const addressChanged =
+          !serverManagesAddressKeyRemoval &&
+          next !== undefined &&
+          (prev.provider !== next.provider || !sameBaseUrl(next.provider, prev.baseUrl, next.baseUrl))
+        if (!next || !next.hasKey || addressChanged) {
+          if (!keys.some((entry) => entry.connectionId === prev.id)) removed.add(prev.id)
         }
       }
     }

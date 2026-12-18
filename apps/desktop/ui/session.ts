@@ -5,6 +5,7 @@ import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.
 import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
 import type { Role, Target } from '../src/connections.ts'
 import type { HardwareReport } from '../src/hardware.ts'
+import { sameCompatBaseUrl } from '../src/provider-url.ts'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 
 export const providers: Record<ProviderKind, string> = {
@@ -405,7 +406,7 @@ export function formatBytes(bytes: number): string {
 
 export function sameTarget(current: Target | undefined, target: Target) {
   return !!current && current.id === target.id && current.provider === target.provider && current.model === target.model &&
-    current.baseUrl === target.baseUrl && current.credential === target.credential &&
+    sameCompatBaseUrl(target.provider, current.baseUrl, target.baseUrl) && current.credential === target.credential &&
     current.contextTokens === target.contextTokens && current.maxTokens === target.maxTokens
 }
 

@@ -154,6 +154,7 @@ export type SchemaAssistantDeps = {
   resolveTarget(role: Role): Target | undefined
   loadConnection(target: Target): Promise<ModelConfig>
   snapshotConnection?: (target: Target) => ModelConfig | undefined
+  getCredentialGeneration?: (connectionId: string) => number
   getCodexAuthEpoch?: () => number
   getClaudeAuthEpoch?: () => number
   resolveClaudeAccountFingerprint?: (signal?: AbortSignal) => Promise<string>
@@ -182,6 +183,7 @@ export type GenerateSchemaInput = {
   baseDefinition?: SavedSchemaDefinition | SchemaDefinition | null
   recordScope?: RecordScope | null
   expectedTargets?: ExpectedAssistantTargets
+  expectedCredentialGenerations?: Readonly<Record<string, number>>
   expectedSchemaConfig?: ModelConfig
   expectedCodexAuthEpoch?: number
   expectedCodexAccountFingerprint?: string
@@ -207,6 +209,8 @@ export type SchemaChatInput = {
   offer?: string | null
   where?: ChatWhere | null
   expectedTargets?: ExpectedAssistantTargets
+  expectedCredentialGenerations?: Readonly<Record<string, number>>
+  expectedChatConfig?: ModelConfig
   expectedSchemaConfig?: ModelConfig
   expectedExtractConfig?: ModelConfig
   expectedReasoningConfig?: ModelConfig
@@ -228,6 +232,8 @@ export type EditSchemaInput = {
   where?: ChatWhere | null
   direct?: boolean
   expectedTargets?: ExpectedAssistantTargets
+  expectedCredentialGenerations?: Readonly<Record<string, number>>
+  expectedChatConfig?: ModelConfig
   expectedSchemaConfig?: ModelConfig
   expectedExtractConfig?: ModelConfig
   expectedReasoningConfig?: ModelConfig
@@ -248,6 +254,7 @@ export type ProposeCorrectionsInput = {
   history?: ChatHistory
   view?: ChatView | null
   expectedTargets?: ExpectedAssistantTargets
+  expectedCredentialGenerations?: Readonly<Record<string, number>>
   expectedChatConfig?: ModelConfig
   expectedSchemaConfig?: ModelConfig
   expectedCodexAuthEpoch?: number
@@ -683,19 +690,31 @@ export class SchemaAssistant {
     }
   }
 
+  private assertCredentialGenerations(expected?: Readonly<Record<string, number>>): void {
+    if (!expected || !this.deps.getCredentialGeneration) return
+    for (const [id, gen] of Object.entries(expected)) {
+      if (this.deps.getCredentialGeneration(id) !== gen) {
+        throw Error('connection_changed')
+      }
+    }
+  }
+
   private async loadVerifiedConfig(
     role: 'schema' | 'chat',
     expectedTarget: Target | undefined,
     signal?: AbortSignal,
     expectedCodexAuthEpoch?: number,
     expectedClaudeAuthEpoch?: number,
+    expectedCredentialGenerations?: Readonly<Record<string, number>>,
   ): Promise<{ target: Target; config: ModelConfig }> {
     checkAborted(signal)
+    this.assertCredentialGenerations(expectedCredentialGenerations)
     const target = this.assertExpectedTarget(role, expectedTarget)
     const claudeEpoch = expectedClaudeAuthEpoch ?? (target.provider === 'claude-code' ? this.deps.getClaudeAuthEpoch?.() : undefined)
     this.assertProviderEpochs(target.provider, expectedCodexAuthEpoch, claudeEpoch)
     const config = await this.deps.loadConnection(target)
     checkAborted(signal)
+    this.assertCredentialGenerations(expectedCredentialGenerations)
     this.assertExpectedTarget(role, expectedTarget)
     this.assertProviderEpochs(config.providerId, expectedCodexAuthEpoch, claudeEpoch)
     if (
@@ -724,6 +743,7 @@ export class SchemaAssistant {
     signal?: AbortSignal,
     expectedCodexAuthEpoch?: number,
     expectedClaudeAuthEpoch?: number,
+    expectedCredentialGenerations?: Readonly<Record<string, number>>,
   ): BeforeRetry {
     return async () => {
       const { config: fresh } = await this.loadVerifiedConfig(
@@ -732,6 +752,7 @@ export class SchemaAssistant {
         signal,
         expectedCodexAuthEpoch,
         expectedClaudeAuthEpoch,
+        expectedCredentialGenerations,
       )
       if (!sameModelConfig(fresh, original)) {
         throw Error('connection_changed')
@@ -745,7 +766,9 @@ export class SchemaAssistant {
     expectedCodexAuthEpoch?: number,
     expectedClaudeAuthEpoch?: number,
     expectedConfig?: ModelConfig,
+    expectedCredentialGenerations?: Readonly<Record<string, number>>,
   ): void {
+    this.assertCredentialGenerations(expectedCredentialGenerations)
     const live = this.assertExpectedTarget(role, expectedTarget)
     this.assertProviderEpochs(live.provider, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
     if (expectedConfig && this.deps.snapshotConnection) {
@@ -1054,6 +1077,7 @@ export class SchemaAssistant {
         signal,
         expectedCodexAuthEpoch,
         expectedClaudeAuthEpoch,
+        input.expectedCredentialGenerations,
       )
       if (input.expectedSchemaConfig && !sameModelConfig(initialConfig, input.expectedSchemaConfig)) {
         throw Error('connection_changed')
@@ -1067,9 +1091,17 @@ export class SchemaAssistant {
         input.expectedClaudeAccountFingerprint,
         signal,
       )
+      this.assertCredentialGenerations(input.expectedCredentialGenerations)
       this.assertProviderEpochs(initialConfig.providerId, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
       const verifySchemaAssigned = () =>
-        this.assertTargetAssigned('schema', expectedSchemaTarget, expectedCodexAuthEpoch, expectedClaudeAuthEpoch, initialConfig)
+        this.assertTargetAssigned(
+          'schema',
+          expectedSchemaTarget,
+          expectedCodexAuthEpoch,
+          expectedClaudeAuthEpoch,
+          initialConfig,
+          input.expectedCredentialGenerations,
+        )
       const resolveSchemaConfig = async (): Promise<ModelConfig> => {
         const { config } = await this.loadVerifiedConfig(
           'schema',
@@ -1077,6 +1109,7 @@ export class SchemaAssistant {
           signal,
           expectedCodexAuthEpoch,
           expectedClaudeAuthEpoch,
+          input.expectedCredentialGenerations,
         )
         if (!sameModelConfig(config, initialConfig)) throw Error('connection_changed')
         assertNoInlineKeyLeak(genUserStrings, config.apiKey)
@@ -1201,7 +1234,11 @@ export class SchemaAssistant {
         signal,
         expectedCodexAuthEpoch,
         expectedClaudeAuthEpoch,
+        input.expectedCredentialGenerations,
       )
+      if (input.expectedChatConfig && !sameModelConfig(config, input.expectedChatConfig)) {
+        throw Error('connection_changed')
+      }
       assertNoInlineKeyLeak(chatUserStrings, config.apiKey)
       const initialSchemaConfig = input.expectedSchemaConfig
         ?? (expectedSchemaTarget ? this.deps.snapshotConnection?.(expectedSchemaTarget) : undefined)
@@ -1230,10 +1267,18 @@ export class SchemaAssistant {
         claudeAccountPin = preClaude.pin
         preClaudeAuthError = preClaude.error
       }
+      this.assertCredentialGenerations(input.expectedCredentialGenerations)
       this.assertProviderEpochs(config.providerId, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
       const pinnedChatConfig = this.withAccountPins(config, codexAccountPin, claudeAccountPin)
       const verifyChatAssigned = () =>
-        this.assertTargetAssigned('chat', expectedChatTarget, expectedCodexAuthEpoch, expectedClaudeAuthEpoch, config)
+        this.assertTargetAssigned(
+          'chat',
+          expectedChatTarget,
+          expectedCodexAuthEpoch,
+          expectedClaudeAuthEpoch,
+          config,
+          input.expectedCredentialGenerations,
+        )
 
       const { intent, focus } = await this.classify(
         pinnedChatConfig,
@@ -1246,6 +1291,7 @@ export class SchemaAssistant {
           signal,
           expectedCodexAuthEpoch,
           expectedClaudeAuthEpoch,
+          input.expectedCredentialGenerations,
         ),
         verifyChatAssigned,
       )
@@ -1256,6 +1302,7 @@ export class SchemaAssistant {
         return { kind: 'none' }
       }
       if (intent !== 'question') {
+        this.assertCredentialGenerations(input.expectedCredentialGenerations)
         const mintsExtract = (intent === 'confirm' || intent === 'extract') && Boolean(this.deps.mintExtractToken)
         const mintsGenerate = (intent === 'confirm' || intent === 'generate') && Boolean(this.deps.mintGenerateToken)
         const mintsCorrect = intent === 'correct' && Boolean(this.deps.mintCorrectionToken)
@@ -1335,6 +1382,7 @@ export class SchemaAssistant {
             signal,
             expectedCodexAuthEpoch,
             expectedClaudeAuthEpoch,
+            input.expectedCredentialGenerations,
           )
           if (!sameModelConfig(fresh, config)) throw Error('connection_changed')
           assertNoInlineKeyLeak(chatUserStrings, fresh.apiKey)
@@ -1434,7 +1482,11 @@ export class SchemaAssistant {
           signal,
           expectedCodexAuthEpoch,
           expectedClaudeAuthEpoch,
+          input.expectedCredentialGenerations,
         )
+        if (input.expectedChatConfig && !sameModelConfig(chatConfig, input.expectedChatConfig)) {
+          throw Error('connection_changed')
+        }
         const chatCodexPin: { fingerprint?: string } | undefined = chatConfig.providerId === 'codex-cli'
           ? (sharedCodexPin ?? {})
           : undefined
@@ -1455,6 +1507,7 @@ export class SchemaAssistant {
           preClaudeAuthError = preClaude.error
         }
         if (chatClaudePin) sharedClaudePin = chatClaudePin
+        this.assertCredentialGenerations(input.expectedCredentialGenerations)
         this.assertProviderEpochs(chatConfig.providerId, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
         // Pin pre-classification Schema & Extract configs (including distinct-provider keychain snapshots and CLI
         // account pins) so rotation or account switches during classification abort before dispatching edit/extract.
@@ -1472,7 +1525,14 @@ export class SchemaAssistant {
         }
         assertNoInlineKeyLeak(editUserStrings, chatConfig.apiKey)
         const verifyChatAssigned = () =>
-          this.assertTargetAssigned('chat', expectedChatTarget, expectedCodexAuthEpoch, expectedClaudeAuthEpoch, chatConfig)
+          this.assertTargetAssigned(
+            'chat',
+            expectedChatTarget,
+            expectedCodexAuthEpoch,
+            expectedClaudeAuthEpoch,
+            chatConfig,
+            input.expectedCredentialGenerations,
+          )
 
         const question: SchemaChatQuestion = {
           message: instruction,
@@ -1492,11 +1552,13 @@ export class SchemaAssistant {
             signal,
             expectedCodexAuthEpoch,
             expectedClaudeAuthEpoch,
+            input.expectedCredentialGenerations,
           ),
           verifyChatAssigned,
         )
         if (intent === 'none') return { status: 'declined' }
         if (intent === 'generate' || intent === 'extract' || intent === 'confirm') {
+          this.assertCredentialGenerations(input.expectedCredentialGenerations)
           const mintsGenerate = (intent === 'confirm' || intent === 'generate') && Boolean(this.deps.mintGenerateToken)
           const mintsExtract = (intent === 'confirm' || intent === 'extract') && Boolean(this.deps.mintExtractToken)
           const tokenNeedsClaude =
@@ -1539,6 +1601,7 @@ export class SchemaAssistant {
           }
         }
         if (intent === 'correct' && where?.results) {
+          this.assertCredentialGenerations(input.expectedCredentialGenerations)
           if (
             this.deps.mintCorrectionToken &&
             (chatTarget.provider === 'claude-code' || expectedSchemaTarget?.provider === 'claude-code') &&
@@ -1577,6 +1640,7 @@ export class SchemaAssistant {
                 signal,
                 expectedCodexAuthEpoch,
                 expectedClaudeAuthEpoch,
+                input.expectedCredentialGenerations,
               )
               if (!sameModelConfig(fresh, chatConfig)) throw Error('connection_changed')
               assertNoInlineKeyLeak(editUserStrings, fresh.apiKey)
@@ -1596,6 +1660,7 @@ export class SchemaAssistant {
       }
 
       // Always verify that the schema target and CLI auth epochs pinned at invocation are still current before schema-edit.
+      this.assertCredentialGenerations(input.expectedCredentialGenerations)
       this.assertExpectedTarget('schema', expectedSchemaTarget)
       this.assertProviderEpochs(expectedSchemaTarget?.provider, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
       const editSource = await loadSource()
@@ -1611,6 +1676,7 @@ export class SchemaAssistant {
         signal,
         expectedCodexAuthEpoch,
         expectedClaudeAuthEpoch,
+        input.expectedCredentialGenerations,
       )
       if (initialSchemaConfig && !sameModelConfig(schemaConfig, initialSchemaConfig)) {
         throw Error('connection_changed')
@@ -1633,6 +1699,7 @@ export class SchemaAssistant {
         sharedClaudePin?.fingerprint ?? input.expectedClaudeAccountFingerprint,
         signal,
       )
+      this.assertCredentialGenerations(input.expectedCredentialGenerations)
       this.assertProviderEpochs(schemaConfig.providerId, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
       const guidance = schemaEditPrompt(schemaRevisionInstruction(definition, instruction, history))
       let raw: string
@@ -1651,8 +1718,17 @@ export class SchemaAssistant {
             signal,
             expectedCodexAuthEpoch,
             expectedClaudeAuthEpoch,
+            input.expectedCredentialGenerations,
           ),
-          () => this.assertTargetAssigned('schema', expectedSchemaTarget, expectedCodexAuthEpoch, expectedClaudeAuthEpoch, schemaConfig),
+          () =>
+            this.assertTargetAssigned(
+              'schema',
+              expectedSchemaTarget,
+              expectedCodexAuthEpoch,
+              expectedClaudeAuthEpoch,
+              schemaConfig,
+              input.expectedCredentialGenerations,
+            ),
         )
       } catch (error) {
         if (!signal?.aborted && error instanceof Error && error.message === 'incompatible_schema') {
@@ -1709,6 +1785,7 @@ export class SchemaAssistant {
         signal,
         expectedCodexAuthEpoch,
         expectedClaudeAuthEpoch,
+        input.expectedCredentialGenerations,
       )
       if (input.expectedChatConfig && !sameModelConfig(initialConfig, input.expectedChatConfig)) {
         throw Error('connection_changed')
@@ -1734,6 +1811,7 @@ export class SchemaAssistant {
         claudeAccountPin = preClaude.pin
         preClaudeAuthError = preClaude.error
       }
+      this.assertCredentialGenerations(input.expectedCredentialGenerations)
       this.assertProviderEpochs(initialConfig.providerId, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
       assertNoInlineKeyLeak(initialUserStrings, initialConfig.apiKey)
 
@@ -1754,6 +1832,7 @@ export class SchemaAssistant {
         signal,
         expectedCodexAuthEpoch,
         expectedClaudeAuthEpoch,
+        input.expectedCredentialGenerations,
       )
       if (!sameModelConfig(config, initialConfig)) throw Error('connection_changed')
       assertNoInlineKeyLeak(correctionUserStrings, config.apiKey)
@@ -1771,8 +1850,17 @@ export class SchemaAssistant {
           signal,
           expectedCodexAuthEpoch,
           expectedClaudeAuthEpoch,
+          input.expectedCredentialGenerations,
         ),
-        () => this.assertTargetAssigned('chat', expectedChatTarget, expectedCodexAuthEpoch, expectedClaudeAuthEpoch, initialConfig),
+        () =>
+          this.assertTargetAssigned(
+            'chat',
+            expectedChatTarget,
+            expectedCodexAuthEpoch,
+            expectedClaudeAuthEpoch,
+            initialConfig,
+            input.expectedCredentialGenerations,
+          ),
       )
       const proposal = await correctionProposalOf(raw, loaded, table, instruction)
       const effectiveAccountFp = codexAccountPin?.fingerprint ?? input.expectedCodexAccountFingerprint
@@ -1786,6 +1874,7 @@ export class SchemaAssistant {
         }
         const hasTemplateChange = typeof sanitized.templateChange === 'string' && sanitized.templateChange.trim().length > 0
         if (!hasTemplateChange || !this.deps.mintEditToken) return sanitized
+        this.assertCredentialGenerations(input.expectedCredentialGenerations)
         if (
           expectedSchemaTarget?.provider === 'claude-code' &&
           this.deps.resolveClaudeAccountFingerprint &&

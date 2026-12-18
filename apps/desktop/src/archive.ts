@@ -1625,6 +1625,51 @@ function scrubArchiveAuthUrls(
   return modified
 }
 
+/**
+ * P4R6-3: Durably records suspended non-terminal jobs that have committed checkpoints (`version > 0`)
+ * in `preference['restoredCleanFloor']` when connections/routes are scrubbed for backup or restore.
+ * Enforces a clean-restart boundary on their first replacement selection (including via Change inputs)
+ * without affecting non-restored jobs.
+ */
+function markRestoredSuspendedJobs(db: DatabaseSync): boolean {
+  const hasJob = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='job'").get()
+  const hasPref = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get()
+  if (!hasJob || !hasPref) return false
+  const rows = db
+    .prepare("SELECT id, version FROM job WHERE state NOT IN ('complete', 'stopped') AND version > 0")
+    .all() as Array<{ id: string; version: number }>
+  if (rows.length === 0) return false
+  let existing: Record<string, number> = {}
+  const prevRow = db.prepare("SELECT value FROM preference WHERE key='restoredCleanFloor'").get() as
+    | { value?: string }
+    | undefined
+  if (prevRow && typeof prevRow.value === 'string') {
+    try {
+      const parsed = JSON.parse(prevRow.value) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0) existing[k] = v
+        }
+      }
+    } catch { /* replace malformed value cleanly */ }
+  }
+  let changed = false
+  for (const row of rows) {
+    const id = String(row.id)
+    const ver = Number(row.version)
+    if (!Number.isSafeInteger(ver) || ver <= 0) continue
+    if ((existing[id] ?? 0) < ver) {
+      existing[id] = ver
+      changed = true
+    }
+  }
+  if (!changed) return false
+  db.prepare(
+    "INSERT INTO preference(key, value) VALUES('restoredCleanFloor', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+  ).run(JSON.stringify(existing))
+  return true
+}
+
 function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
   db.exec('PRAGMA secure_delete=ON')
   let modified = false
@@ -1638,6 +1683,7 @@ function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
     if (db.prepare('SELECT 1 FROM connection').get()) invalid()
     if (hasRoute && db.prepare('SELECT 1 FROM route').get()) invalid()
     if (hasAssign && db.prepare('SELECT 1 FROM assignment').get()) invalid()
+    markRestoredSuspendedJobs(db)
     modified = true
   }
   if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_ingestion'").get()) {
@@ -2829,6 +2875,17 @@ function install(source: string, destination: string, live?: DatabaseSync) {
       }
       assets(rows, source, stage)
     } finally { db.close() }
+    if (!live) {
+      // P4R6-3: Also mark suspended jobs on restore of pre-existing backups created before
+      // `scrubBackupSnapshot` started recording `restoredCleanFloor`.
+      const rw = new DatabaseSync(snapshot, { defensive: true })
+      try {
+        rw.exec('PRAGMA trusted_schema=OFF')
+        markRestoredSuspendedJobs(rw)
+      } finally {
+        rw.close()
+      }
+    }
     flush(snapshot)
     for (const dir of ['pdfs', 'runs']) flush(join(stage, dir), true)
     if (live) writeFileSync(join(stage, 'archive.sha256'), digest(snapshot), { flag: 'wx', mode: 0o600, flush: true })

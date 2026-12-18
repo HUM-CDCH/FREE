@@ -23,6 +23,7 @@ import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
 import type { Target } from '../src/connections.ts'
 import { parseHardwareReport, type HardwareReport } from '../src/hardware.ts'
 import type { OcrModel } from '../src/models.ts'
+import { sameCompatBaseUrl } from '../src/provider-url.ts'
 import type { JobSummary } from '../src/workspace.ts'
 import Archive, { type Status } from './Archive.tsx'
 import Connections, { CodexProviderRuntimePanel } from './Connections.tsx'
@@ -144,7 +145,7 @@ function distinctReasoningTarget(fields: Target | undefined, reasoning: Target |
   return reasoning && (!fields || !sameTarget(fields, reasoning)) ? reasoning : undefined
 }
 
-function isTargetRecoverable(workspace: DesktopWorkspaceState, jobTarget: Target): boolean {
+export function isTargetRecoverable(workspace: DesktopWorkspaceState, jobTarget: Target): boolean {
   const { fields, reasoning } = extractDestinations(workspace)
   if (sameTarget(fields, jobTarget) || sameTarget(reasoning, jobTarget)) return true
   if (workspace.sessionMissing.includes(jobTarget.id)) return false
@@ -154,7 +155,7 @@ function isTargetRecoverable(workspace: DesktopWorkspaceState, jobTarget: Target
         c.state === 'active'
         && c.id === jobTarget.id
         && c.provider === jobTarget.provider
-        && c.baseUrl === jobTarget.baseUrl
+        && sameCompatBaseUrl(jobTarget.provider, c.baseUrl, jobTarget.baseUrl)
         && c.credential === jobTarget.credential,
     )
   }

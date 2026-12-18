@@ -191,6 +191,71 @@ describe('sendModelKeys', () => {
       [ID]: { provider: 'openai-compatible', baseUrl: 'https://a.example/v1', key: 'sk-replaced-after-offline' },
     })
   })
+
+  it('P4R6-10: an older failed removal in Tab A never erases a newer verified replacement saved in Tab B', async () => {
+    // Tab A uses this test's fresh module pair (`saveModelKey`, `removeModelKey`, `sendModelKeys`, `ensureModelKeysSent`).
+    expect(saveModelKey(ACCOUNT, connection, 'sk-original-A')).toBe(true)
+
+    // 1. Tab A removes X and its PUT /api/model-keys { X: null } fails (remains queued in Tab A).
+    expect(removeModelKey(ACCOUNT, ID)).toBe(true)
+    request.mockResolvedValueOnce(Response.json({ error: { code: 'unexpected_failure' } }, { status: 500 }))
+    await sendModelKeys(ACCOUNT, [ID])
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(sentBody(0).keys).toEqual({ [ID]: null })
+
+    // 2. Tab B (separate module instance sharing window.localStorage) saves a verified replacement for X and hands it off.
+    vi.resetModules()
+    const tabBStore = await import('./modelKeyStore')
+    const tabBHandoff = await import('./modelKeyHandoff')
+    expect(tabBStore.saveModelKey(ACCOUNT, connection, 'sk-tab-b-replacement')).toBe(true)
+    await tabBHandoff.sendModelKeys(ACCOUNT)
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(sentBody(1).keys).toEqual({
+      [ID]: { provider: 'openai-compatible', baseUrl: 'https://a.example/v1', key: 'sk-tab-b-replacement' },
+    })
+
+    // 3. Tab A starts Chat -> Tab A MUST discard its obsolete removal and hand off Tab B's replacement (NEVER null!).
+    setModelKeyAccount(ACCOUNT)
+    await ensureModelKeysSent()
+    expect(request).toHaveBeenCalledTimes(3)
+    expect(sentBody(2).keys).toEqual({
+      [ID]: { provider: 'openai-compatible', baseUrl: 'https://a.example/v1', key: 'sk-tab-b-replacement' },
+    })
+  })
+
+  it('P4R6-10: failed local removal + failed handoff in Tab A yields to Tab B re-saving even the identical key string', async () => {
+    expect(saveModelKey(ACCOUNT, connection, 'sk-same-key')).toBe(true)
+
+    // 1. Tab A fails local removal (read-only storage) AND fails handoff.
+    const noopSet = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    const noopRemove = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {})
+    try {
+      expect(removeModelKey(ACCOUNT, ID)).toBe(false)
+      request.mockRejectedValueOnce(new TypeError('Offline'))
+      await sendModelKeys(ACCOUNT, [ID])
+      expect(sentBody(0).keys).toEqual({ [ID]: null })
+    } finally {
+      noopSet.mockRestore()
+      noopRemove.mockRestore()
+    }
+
+    // 2. Tab B saves a verified replacement (same key string, new cross-tab meta token!) and hands it off.
+    vi.resetModules()
+    const tabBStore = await import('./modelKeyStore')
+    const tabBHandoff = await import('./modelKeyHandoff')
+    expect(tabBStore.saveModelKey(ACCOUNT, connection, 'sk-same-key')).toBe(true)
+    await tabBHandoff.sendModelKeys(ACCOUNT)
+    expect(sentBody(1).keys).toEqual({
+      [ID]: { provider: 'openai-compatible', baseUrl: 'https://a.example/v1', key: 'sk-same-key' },
+    })
+
+    // 3. Tab A starts Chat -> sees Tab B's newer verified token, clears suppression & pending removal, sends key (NOT null)!
+    setModelKeyAccount(ACCOUNT)
+    await ensureModelKeysSent()
+    expect(sentBody(2).keys).toEqual({
+      [ID]: { provider: 'openai-compatible', baseUrl: 'https://a.example/v1', key: 'sk-same-key' },
+    })
+  })
 })
 
 describe('ensureModelKeysSent', () => {

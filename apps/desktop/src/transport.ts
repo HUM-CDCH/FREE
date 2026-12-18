@@ -214,9 +214,11 @@ const SCHEMA_VALIDATION_COMPLAINT_RE = new RegExp(
     '\\btoo\\s+(?:long|short|deep|large|small|many|few)\\b',
     '\\bduplicate\\s+(?:names?|keys?|properties|fields|tools?|items?|values?)\\b',
     '\\b(?:top[-\\s]?level|nested|deeply\\s+nested|recursive|cyclic|circular)\\s+(?:arrays?|objects?|schemas?|properties|fields|names?|keys?|tools?|types?|unions?|refs?)\\b',
-    '\\b(?:expected\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|schema|list|map|dict)|must\\s+be\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|valid)|(?:must|should)\\s+(?:have|contain|include|specify|provide|define))\\b',
+    '\\b(?:expected\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|schema|list|map|dict)|must\\s+be\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|valid)|(?:must|should)\\s+(?:have|contain|include|specify|provide|define|match|follow|conform|comply|satisfy|start\\s+with|end\\s+with|consist\\s+of|only\\s+contain))\\b',
+    '\\b(?:does\\s+not|doesn\'t|doesnt|failed\\s+to)\\s+(?:match|conform|comply|satisfy|validate)\\b',
+    '\\b(?:invalid|malformed|illegal|disallowed)\\s+(?:name|regex|pattern|identifier|characters?|syntax|schema)\\b',
     '\\b(?:failed\\s+to\\s+parse|cannot\\s+parse|malformed|syntax\\s+error)\\b',
-    '\\b(?:json[\\s_]schema|responseJsonSchema|responseSchema|response_schema|response_json_schema|response_format|tools|tool_choice)\\s+(?:type\\s*[:=]|type\\s+(?!is\\b|are\\b|not\\b|unsupported\\b|json_schema\\b|json_object\\b|for\\b|on\\b|with\\b|in\\b|by\\b)[A-Za-z_]|format\\s*[:=]|format\\s+(?!is\\b|are\\b|not\\b|unsupported\\b|for\\b|on\\b|with\\b|in\\b|by\\b)[A-Za-z_]|syntax|definition|validation|schema\\s+error)\\b',
+    '\\b(?:json[\\s_]schema|responseJsonSchema|responseSchema|response_schema|response_json_schema|response_format|tools|tool_choice)\\s+(?:type\\s*[:=]|type\\s+(?!is\\b|are\\b|not\\b|unsupported\\b|json_schema\\b|json_object\\b|for\\b|on\\b|with\\b|in\\b|by\\b)[A-Za-z_]|format\\s*[:=]|format\\s+(?!is\\b|are\\b|not\\b|unsupported\\b|for\\b|on\\b|with\\b|in\\b|by\\b)[A-Za-z_]|name\\s+(?:must|should|cannot|is|are|too|invalid|cannot)\\b|syntax|definition|validation|schema\\s+error)\\b',
   ].join('|'),
   'i',
 )
@@ -227,8 +229,13 @@ function hasDisallowedExtraSentences(
   normalized: string,
   matchesRefusalClause: (sentence: string) => boolean,
 ): boolean {
-  const sentences = normalized
-    .split(/[.!?;]+/)
+  // P4R6-12: Split strictly on real sentence/clause boundaries (`;`, newlines, or `[.!?]` followed by
+  // whitespace + next word), NEVER splitting on periods embedded inside model IDs (`gemini-2.0-flash`,
+  // `gpt-4.1`) or parameter paths (`generationConfig.responseJsonSchema`).
+  const trimmed = normalized.trim().replace(/[.!?]+$/, '')
+  if (!trimmed) return false
+  const sentences = trimmed
+    .split(/\s*(?:;+|\r?\n+|[.!?]+(?=\s+\S))\s*/)
     .map((s) => s.trim())
     .filter(Boolean)
   if (sentences.length <= 1) return false
@@ -249,10 +256,14 @@ const SCHEMA_SHAPE_RESTRICTION_RE = new RegExp(
 )
 const DEPLOYMENT_SCOPE_NOUN_ALT =
   '(?:models?(?:\\/[A-Za-z0-9._:-]+)?|endpoints?|servers?|providers?|backends?|apis?|routes?|deployments?|engines?|versions?|tiers?|plans?|accounts?|regions?|clients?|runtimes?|gateways?|proxies|hosts?|services?|instances?|chat(?:\\s+completions?)?|completions?|generateContent|response_format|json_schema|json_object|structured[_\\s]outputs?|formats?|modes?|ollama|vllm|openai|anthropic|gemini|claude|llama|mistral|qwen|deepseek|gemma|phi|gpt|o\\d)'
-const REFUSAL_SCOPE_TAIL =
-  `\\s+(?:for|by|on|with|in|inside|under|at|to)\\s+(?:(?:this|the|your|selected|current|that|all|any|our|local)\\s+)?${DEPLOYMENT_SCOPE_NOUN_ALT}\\b`
+const SCOPE_TARGET = `(?:(?:this|the|your|selected|current|that|all|any|our|local)\\s+)?${DEPLOYMENT_SCOPE_NOUN_ALT}(?:\\s+[A-Za-z0-9_.:/@-]{1,80})?`
+const REFUSAL_SCOPE_TAIL = `(?:\\s+(?:for|by|on|with|in|inside|under|at|to)\\s+${SCOPE_TARGET}){1,3}(?=$|[.;!?,)])`
+// P4R6-11: Every colon-delimited refusal tail MUST terminate cleanly at a boundary or explicit
+// deployment scope — never matching `: json_schema <arbitrary schema validation constraint>`.
+const COLON_REFUSAL_TAIL =
+  `\\s*:\\s*(?:(?:json_schema|json_object|structured[_\\s]outputs?)(?:\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted))?(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL})|(?:(?:allowed|supported|valid)\\s+values?\\s*:?\\s*(?:text|json_object|json)(?:\\s*(?:,|or|and)\\s*(?:text|json_object|json))*(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL}))|(?:only\\s+(?:supports?\\s+)?(?:text|json_object|json)(?:\\s*(?:,|or|and)\\s*(?:text|json_object|json))*(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL}))|(?:(?:expected|must\\s+be)\\s+(?:text|json_object|json)(?:\\s*(?:,|or)\\s*(?:text|json_object|json))*(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL}))|(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted)(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL}))`
 const REFUSAL_TAIL =
-  `(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL}|\\s*:\\s*(?:json_schema|json_object|structured[_\\s]outputs?|(?:allowed|supported|valid)\\s+values?|only\\s+(?:supports?|text|json_object)|expected\\s+(?:text|json_object)|must\\s+be\\s+(?:text|json_object)|not\\s+supported|unsupported)\\b|\\s*\\(\\s*(?:allowed|supported|valid)?\\s*(?:values?|formats?|modes?|types?)\\s*:)`
+  `(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL}|${COLON_REFUSAL_TAIL}|\\s*\\(\\s*(?:allowed|supported|valid)?\\s*(?:values?|formats?|modes?|types?)\\s*:\\s*(?:text|json_object|json)(?:\\s*(?:,|or|and)\\s*(?:text|json_object|json))*\\s*\\)(?=$|[.;!?)]))`
 const EXPLICIT_MECHANISM_REFUSAL_RE = new RegExp(
   [
     // Explicit refusal verb with the structured-output mechanism itself as the object, terminated by a clause boundary or deployment scope (P4R3-17, P4R4-16).
@@ -678,6 +689,7 @@ function discoveryHeaders(providerId: HttpProviderKind, apiKey?: string): Record
 export async function listHttpModels(
   input: ListHttpModelsInput,
   signal?: AbortSignal,
+  beforePage?: () => void | Promise<void>,
 ): Promise<HttpModelInfo[]> {
   if (!input || typeof input !== 'object') throw Error('invalid_connection')
   const providerId = input.providerId
@@ -694,6 +706,15 @@ export async function listHttpModels(
   try {
     for (let page = 0; page === 0 || nextParams; page++) {
       if (page >= HTTP_MODELS_MAX_PAGES) reject('provider_unavailable', true)
+      if (beforePage) {
+        try {
+          await beforePage()
+        } catch (err) {
+          if (signal?.aborted) reject('cancelled', true)
+          if (err instanceof Failure) throw err
+          reject(err instanceof Error && err.message === 'connection_changed' ? 'connection_changed' : 'connection_changed', true)
+        }
+      }
       let url = appendUrlPath(baseUrl, resource)
       if (nextParams) {
         const u = new URL(url)
@@ -818,6 +839,8 @@ export async function probeProviderConnection(
     apiKey?: string
     codexModels?: (signal?: AbortSignal) => Promise<CodexCatalogResult>
     claudeExecutable?: ClaudeExecutableInput
+    /** Optional revalidation hook invoked before every HTTP pagination request (P4R6-7). */
+    beforePage?: () => void | Promise<void>
   },
   signal?: AbortSignal,
 ): Promise<ProbeResult> {
@@ -877,6 +900,7 @@ export async function probeProviderConnection(
     const models = await listHttpModels(
       { providerId: input.provider, baseUrl: input.baseUrl, apiKey: input.apiKey },
       signal,
+      input.beforePage,
     )
     const catalog = models.map(m => ({ id: m.id, label: m.label || m.id }))
     return {
@@ -888,6 +912,9 @@ export async function probeProviderConnection(
   } catch (error) {
     if (signal?.aborted) reject('cancelled', true)
     const code = error instanceof Error ? error.message : ''
+    if (code === 'connection_changed') {
+      throw Error('connection_changed')
+    }
     if (code === 'credential_rejected' || code === 'credential_missing') {
       return fail('authentication_failed', 'The provider rejected authentication.')
     }

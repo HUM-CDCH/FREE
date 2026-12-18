@@ -15,7 +15,9 @@ import {
   canonicalizeProviderBaseUrl,
   canonicalizeStoredBaseUrlForCompat,
   isLoopbackHttpUrl,
+  sameCompatBaseUrl,
 } from './provider-url.ts'
+export { sameCompatBaseUrl }
 
 export { PROVIDER_KINDS, providerKindSchema, type ProviderDescriptor, type ProviderKind, type Route }
 
@@ -264,13 +266,6 @@ export function normalizeLegacyTarget(raw: unknown): Target | undefined {
       : rec
   const parsed = pinnedTarget.strip().safeParse(normalized)
   return parsed.success ? parsed.data : undefined
-}
-
-export function sameCompatBaseUrl(provider: ProviderKind, a: string, b: string): boolean {
-  if (a === b) return true
-  const ca = canonicalizeStoredBaseUrlForCompat(provider, a)
-  const cb = canonicalizeStoredBaseUrlForCompat(provider, b)
-  return ca !== null && cb !== null && ca === cb
 }
 
 export function sameCompatTarget(a: Target | undefined, b: Target | undefined): boolean {
@@ -648,6 +643,17 @@ export class Connections {
   private codexAuthEpoch = 0
   private claudeAuthEpoch = 0
   private fallbackConfigRevision = 0
+  private readonly credGens = new Map<string, number>()
+
+  credentialGeneration(connectionId: string): number {
+    return this.credGens.get(connectionId) ?? 0
+  }
+
+  private bumpCredentialGeneration(connectionId: string): number {
+    const next = (this.credGens.get(connectionId) ?? 0) + 1
+    this.credGens.set(connectionId, next)
+    return next
+  }
 
   getCodexAuthEpoch(): number {
     return this.codexAuthEpoch
@@ -1147,6 +1153,7 @@ export class Connections {
           })
           if (!updated.changes) throw Error('connection_changed')
           this.#loadedSecrets.set(conn.id, apiKey)
+          this.bumpCredentialGeneration(conn.id)
         } catch (err) {
           let deleted = false
           try {
@@ -1169,6 +1176,9 @@ export class Connections {
         }
       } else if (apiKey) {
         this.#session.set(conn.id, { account: this.accountV2(conn), apiKey })
+        this.bumpCredentialGeneration(conn.id)
+      } else {
+        this.bumpCredentialGeneration(conn.id)
       }
       return t
     })
@@ -1460,6 +1470,7 @@ export class Connections {
       if (conn.credential !== 'session' || this.#session.has(conn.id)) throw Error('connection_changed')
       destination({ ...target, baseUrl: conn.baseUrl, apiKey })
       this.#session.set(conn.id, { account: this.accountV2(conn), apiKey })
+      this.bumpCredentialGeneration(conn.id)
     })
   }
 
@@ -1493,6 +1504,7 @@ export class Connections {
       }
       connectionDestination({ provider: conn.provider, baseUrl: conn.baseUrl, apiKey }, true)
       this.#session.set(conn.id, { account: this.accountV2(conn), apiKey })
+      this.bumpCredentialGeneration(conn.id)
     })
   }
 
@@ -1510,6 +1522,7 @@ export class Connections {
       })
       this.#session.delete(conn.id)
       this.#loadedSecrets.delete(conn.id)
+      this.bumpCredentialGeneration(conn.id)
       if (remembered) {
         const gens = this.readKeychainGens()
         await this.deleteStoredKeychainCredentials(conn, gens)
@@ -2174,11 +2187,15 @@ export class Connections {
           this.#session.delete(p.id)
           this.#loadedSecrets.delete(p.id)
         }
+        if (!p.existing || p.baseUrlChanged || Boolean(p.newKey) || p.dropExistingKey || p.credential !== p.existing.credential) {
+          this.bumpCredentialGeneration(p.id)
+        }
       }
 
       for (const removed of removedConns) {
         this.#session.delete(removed.id)
         this.#loadedSecrets.delete(removed.id)
+        this.bumpCredentialGeneration(removed.id)
       }
 
       // Post-commit cleanup of obsolete, pending-delete, and abandoned staged keychain entries is strictly

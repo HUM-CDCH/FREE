@@ -14,8 +14,10 @@ import type {
 import { readExtractionModels, readIngestionModels } from './api'
 import { sendModelKeys } from './modelKeys/modelKeyHandoff'
 import {
+  getPendingKeyRemovals,
   isModelKeySuppressed,
   modelKeyFor,
+  reconcilePendingKeyRemovals,
   removeModelKey,
   retainModelKeys,
   saveModelKey,
@@ -154,6 +156,8 @@ export type ProviderConfigLoadResult = {
   extractionRoutes?: ProviderConfigExtractionRoutes
   /** Monotonic host configuration revision used to fence Apply against stale editors. */
   configRevision?: number
+  /** Connection IDs whose local browser credential deletion previously failed and still requires retry (P4R6-4). */
+  pendingKeyRemovals?: readonly string[]
 }
 
 export type ProviderConfigProbeInput = {
@@ -237,6 +241,7 @@ function browserKeyStates(accountId: string): Record<string, ProviderConfigKeySt
  */
 export function createDefaultHttpProviderConfigApi(accountId: string): ProviderConfigApi {
   assertDefaultProviderConfigApiAllowed()
+  let lastKnownConfig: ModelConfig | null = null
   return {
     scopeId() {
       assertDefaultProviderConfigApiAllowed()
@@ -247,11 +252,15 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
     },
     async load(signal) {
       assertDefaultProviderConfigApiAllowed()
+      // P4R6-4: Reconcile any earlier failed local key deletions now if browser storage has recovered.
+      reconcilePendingKeyRemovals(accountId)
       const [modelConfig, extractionListing, ingestionListing] = await Promise.all([
         getModelConfig(signal),
         readExtractionModels(signal).catch(() => null),
         readIngestionModels(signal).catch(() => null),
       ])
+      lastKnownConfig = modelConfig.config
+      const pendingKeyRemovals = getPendingKeyRemovals(accountId)
       return {
         config: modelConfig.config,
         providers: modelConfig.providers,
@@ -259,6 +268,7 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
         extractionListing,
         ingestionListing,
         keyStates: browserKeyStates(accountId),
+        ...(pendingKeyRemovals.length > 0 ? { pendingKeyRemovals } : {}),
       }
     },
     async probe({ connection, typedKey, useStoredKey }, signal) {
@@ -281,6 +291,20 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
     async apply({ config, keys, removedKeys }, signal) {
       assertDefaultProviderConfigApiAllowed()
       const state = await putModelConfig(config, signal)
+      // P4R6-9: Derive implicit key removals from last loaded server config vs committed config as well
+      // as explicit `removedKeys`, so inaccessible storage during editor init never silently drops deletions.
+      const explicitAndDerivedRemovals = new Set<string>(removedKeys)
+      if (lastKnownConfig) {
+        for (const prev of lastKnownConfig.connections) {
+          if (!prev.hasKey) continue
+          const next = state.config.connections.find((item) => item.id === prev.id)
+          const addressChanged =
+            next !== undefined && (prev.provider !== next.provider || prev.baseUrl !== next.baseUrl)
+          if (!next || !next.hasKey || addressChanged) {
+            explicitAndDerivedRemovals.add(prev.id)
+          }
+        }
+      }
       const dropped = new Set<string>()
       const savedOk = new Set<string>()
       const failedSaves: string[] = []
@@ -296,12 +320,25 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
           }
         }
       }
-      for (const id of removedKeys) {
+      for (const id of explicitAndDerivedRemovals) {
         if (savedOk.has(id)) continue
         if (!removeModelKey(accountId, id)) {
           failedRemoves.push(id)
         }
         dropped.add(id)
+      }
+      // P4R6-4: Reconcile any surviving failed local removals from an earlier closed editor session.
+      // Never report clean persistence while an unverified stale removal still remains pending.
+      const { reconciled, remaining } = reconcilePendingKeyRemovals(accountId)
+      for (const id of reconciled) {
+        if (!savedOk.has(id)) dropped.add(id)
+      }
+      for (const id of remaining) {
+        if (savedOk.has(id)) continue
+        dropped.add(id)
+        if (!failedRemoves.includes(id) && !failedSaves.includes(id)) {
+          failedRemoves.push(id)
+        }
       }
       for (const id of retainModelKeys(accountId, state.config.connections)) {
         if (savedOk.has(id)) continue
@@ -310,6 +347,7 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
           failedRemoves.push(id)
         }
       }
+      lastKnownConfig = state.config
       void sendModelKeys(accountId, [...dropped])
       if (failedSaves.length > 0 || failedRemoves.length > 0) {
         const message =

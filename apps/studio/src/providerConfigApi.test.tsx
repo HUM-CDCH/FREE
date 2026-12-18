@@ -993,4 +993,209 @@ describe('ProviderConfigApi fail-closed seam', () => {
     await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
     expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toBeNull()
   })
+
+  it('P4R6-4: closing Configure models after failed key removal reconciles deletion on reopen/apply and prevents resurrection after reload', async () => {
+    setDefaultProviderConfigApiForbidden(false)
+    localStorage.clear()
+    const ACCOUNT = '10000000-0000-4000-8000-000000000303'
+    saveModelKey(ACCOUNT, { id: OPENAI_ID, provider: 'openai', baseUrl: OPENAI_BASE }, 'sk-managed-r6-close')
+    saveModelKey(ACCOUNT, { id: COMPAT_ID, provider: 'openai-compatible', baseUrl: COMPAT_BASE }, 'sk-compat-r6-keep')
+
+    let serverConfig: ModelConfig = {
+      connections: [OPENAI_CONN, COMPAT_CONN],
+      routes: { interaction: null, schemaSuggestion: null },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    }
+    const handoffBodies: Array<{ account: string; keys: Record<string, unknown> }> = []
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url.endsWith('/api/model_config') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            config: serverConfig,
+            providers: PROVIDERS,
+            deployment: { connections: [], defaultRoute: null },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/api/model_config') && method === 'PUT') {
+        const parsed = (JSON.parse(String(init?.body ?? '{}')) as { config: ModelConfig }).config
+        serverConfig = parsed
+        return new Response(JSON.stringify({ config: parsed }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/api/model-keys') && method === 'PUT') {
+        handoffBodies.push(JSON.parse(String(init?.body ?? '{}')))
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/api/model_probe')) {
+        return new Response(
+          JSON.stringify({ checkedAt: '2026-12-18T12:00:00Z', status: 'connected', message: 'Connected.', catalog: [] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    // 1. Remove managed OpenAI key while browser storage rejects writes -> fails locally & shows retry alert.
+    const firstRender = render(
+      <ProviderConfigApiProvider api={createDefaultHttpProviderConfigApi(ACCOUNT)}>
+        <ProviderConfigPage onClose={() => {}} />
+      </ProviderConfigApiProvider>,
+    )
+    await screen.findByText('Reading documents')
+    fireEvent.click(screen.getByRole('tab', { name: /Connections/ }))
+    const noopSet1 = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Remove' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(/could not remove an API key/i)
+      // 2. Close (unmount) Configure models while storage is STILL blocked!
+      firstRender.unmount()
+
+      // 3. Reopen Configure models while storage is STILL blocked -> MUST restore pending removal retry & alert!
+      const secondRender = render(
+        <ProviderConfigApiProvider api={createDefaultHttpProviderConfigApi(ACCOUNT)}>
+          <ProviderConfigPage onClose={() => {}} />
+        </ProviderConfigApiProvider>,
+      )
+      await screen.findByText('Reading documents')
+      expect(screen.getByRole('alert')).toHaveTextContent(/could not remove an API key/i)
+      expect(screen.getByText('Unsaved changes')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled()
+
+      // Applying an unrelated rename while storage is STILL blocked MUST NOT report clean persistence!
+      fireEvent.click(screen.getByRole('tab', { name: /Connections/ }))
+      fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Lab OpenAI Renamed' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(/could not remove an API key/i)
+      expect(screen.queryByText('Everything saved')).not.toBeInTheDocument()
+      secondRender.unmount()
+    } finally {
+      noopSet1.mockRestore()
+    }
+
+    // 4. Restore storage access, reopen Configure models, apply an unrelated change -> stale key is physically reconciled!
+    const thirdRender = render(
+      <ProviderConfigApiProvider api={createDefaultHttpProviderConfigApi(ACCOUNT)}>
+        <ProviderConfigPage onClose={() => {}} />
+      </ProviderConfigApiProvider>,
+    )
+    await screen.findByText('Reading documents')
+    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).not.toContain('sk-managed-r6-close')
+    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-compat-r6-keep')
+    expect(screen.getByText('Everything saved')).toBeInTheDocument()
+    thirdRender.unmount()
+
+    // 5. Simulate full Studio reload (fresh module instances, cleared in-memory suppression) -> AuthApplication bootstrap handoff!
+    handoffBodies.length = 0
+    vi.resetModules()
+    const reloadedHandoff = await import('./modelKeys/modelKeyHandoff')
+    await reloadedHandoff.sendModelKeys(ACCOUNT)
+    expect(handoffBodies).toHaveLength(1)
+    expect(handoffBodies[0]!.keys[OPENAI_ID]).toBeUndefined()
+    expect((handoffBodies[0]!.keys[COMPAT_ID] as { key: string }).key).toBe('sk-compat-r6-keep')
+    localStorage.clear()
+  })
+
+  it('P4R6-9: blocked browser storage before opening Configure models still catches implicit address-change & deletion removals and reconciles on recovery', async () => {
+    setDefaultProviderConfigApiForbidden(false)
+    localStorage.clear()
+    const ACCOUNT = '10000000-0000-4000-8000-000000000404'
+    saveModelKey(ACCOUNT, { id: OPENAI_ID, provider: 'openai', baseUrl: OPENAI_BASE }, 'sk-openai-r6-delete')
+    saveModelKey(ACCOUNT, { id: COMPAT_ID, provider: 'openai-compatible', baseUrl: COMPAT_BASE }, 'sk-compat-r6-readdr')
+
+    let serverConfig: ModelConfig = {
+      connections: [OPENAI_CONN, COMPAT_CONN],
+      routes: { interaction: null, schemaSuggestion: null },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    }
+    const handoffBodies: Array<{ account: string; keys: Record<string, unknown> }> = []
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url.endsWith('/api/model_config') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            config: serverConfig,
+            providers: PROVIDERS,
+            deployment: { connections: [], defaultRoute: null },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/api/model_config') && method === 'PUT') {
+        const parsed = (JSON.parse(String(init?.body ?? '{}')) as { config: ModelConfig }).config
+        serverConfig = parsed
+        return new Response(JSON.stringify({ config: parsed }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/api/model-keys') && method === 'PUT') {
+        handoffBodies.push(JSON.parse(String(init?.body ?? '{}')))
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/api/model_probe')) {
+        return new Response(
+          JSON.stringify({ checkedAt: '2026-12-18T12:00:00Z', status: 'connected', message: 'Connected.', catalog: [] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    // Block window.localStorage BEFORE mounting Configure models (so keyStates initializes empty)!
+    const storageSpy = vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
+      throw new DOMException('Storage is blocked.', 'SecurityError')
+    })
+    let view: ReturnType<typeof render> | undefined
+    try {
+      view = render(
+        <ProviderConfigApiProvider api={createDefaultHttpProviderConfigApi(ACCOUNT)}>
+          <ProviderConfigPage onClose={() => {}} />
+        </ProviderConfigApiProvider>,
+      )
+      await screen.findByText('Reading documents')
+      fireEvent.click(screen.getByRole('tab', { name: /Connections/ }))
+
+      // 1. Delete OpenAI AND change Custom Gateway's Base URL while storage is completely inaccessible!
+      fireEvent.click(screen.getByRole('button', { name: 'Delete connection' }))
+      fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://readdressed.example.test/v1' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+
+      // MUST surface local deletion failure and keep Apply enabled (NEVER silently succeed)!
+      expect(await screen.findByRole('alert')).toHaveTextContent(/could not remove an API key/i)
+      expect(screen.queryByText('Everything saved')).not.toBeInTheDocument()
+      expect(screen.getByText('Unsaved changes')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled()
+      await waitFor(() => expect(handoffBodies.length).toBeGreaterThanOrEqual(1))
+      expect(handoffBodies.at(-1)!.keys[OPENAI_ID]).toBeNull()
+      expect(handoffBodies.at(-1)!.keys[COMPAT_ID]).toBeNull()
+    } finally {
+      storageSpy.mockRestore()
+    }
+
+    // 2. Restore storage access: BEFORE retrying Apply, neither old key may resurface via storedModelKeys!
+    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-openai-r6-delete')
+    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-compat-r6-readdr')
+    expect(storedModelKeys(ACCOUNT)).toEqual({})
+
+    // 3. Retry Apply once storage is restored -> physically deletes BOTH keys from localStorage and settles!
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
+    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toBeNull()
+    view?.unmount()
+    localStorage.clear()
+  })
 })

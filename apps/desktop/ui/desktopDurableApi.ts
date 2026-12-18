@@ -12,6 +12,7 @@ import type { ExtractionModelListing } from '../../studio/shared/extraction.cont
 import type { DurableApi, DurableValuesQuery } from '../../studio/src/durableApi'
 import type { DurableState, PinnedExtractionSource } from '../../studio/src/durableExtractionApi'
 import type { Target } from '../src/connections.ts'
+import { sameCompatBaseUrl } from '../src/provider-url.ts'
 import { bytesToBase64, makeAbortError } from './desktopChat.ts'
 import {
   getDesktopSchemaRevision,
@@ -218,7 +219,17 @@ export function resolveDesktopTarget(
   if (exactFull) return exactFull
   const decoded = decodeDesktopTargetKey(key)
   if (decoded?.fullDescriptor) {
-    return undefined
+    const fd = decoded.fullDescriptor
+    return candidates.find(
+      t =>
+        t.id === decoded.connectionId &&
+        t.model === decoded.modelId &&
+        t.provider === fd.provider &&
+        sameCompatBaseUrl(fd.provider, t.baseUrl, fd.baseUrl) &&
+        t.credential === fd.credential &&
+        t.contextTokens === fd.contextTokens &&
+        t.maxTokens === fd.maxTokens,
+    )
   }
   if (decoded) {
     return candidates.find(t => t.id === decoded.connectionId && t.model === decoded.modelId)

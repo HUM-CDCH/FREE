@@ -4,8 +4,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ModelConnection } from '../../shared/modelConfig.contract'
 import {
   clearModelKeys,
+  getPendingKeyRemovals,
   isModelKeySuppressed,
   modelKeyFor,
+  reconcilePendingKeyRemovals,
   removeModelKey,
   retainModelKeys,
   saveModelKey,
@@ -242,5 +244,47 @@ describe('model key store', () => {
     expect(saveModelKey(ACCOUNT, connection, 'sk-fresh-after-clear')).toBe(true)
     expect(modelKeyFor(ACCOUNT, connection)).toBe('sk-fresh-after-clear')
     expect(modelKeyFor(ACCOUNT, secondConn)).toBeNull()
+  })
+
+  it('P4R6-5: saving an unrelated key in Tab A never erases Tab B replacement for a locally suppressed connection', async () => {
+    const ID_X = ID
+    const ID_Y = '22222222-2222-4222-8222-222222222222'
+    const connX = { id: ID_X, provider: 'openai-compatible' as const, baseUrl: BASE_A }
+    const connY = { id: ID_Y, provider: 'vllm' as const, baseUrl: BASE_B }
+
+    // 1. Tab A saves X, then fails to remove X (storage write silently drops), suppressing X in Tab A memory.
+    expect(saveModelKey(ACCOUNT, connX, 'sk-old-X')).toBe(true)
+    const noopSet = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    const noopRemove = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {})
+    try {
+      expect(removeModelKey(ACCOUNT, ID_X)).toBe(false)
+      expect(isModelKeySuppressed(ACCOUNT, ID_X)).toBe(true)
+      expect(getPendingKeyRemovals(ACCOUNT)).toEqual([ID_X])
+    } finally {
+      noopSet.mockRestore()
+      noopRemove.mockRestore()
+    }
+
+    // 2. Tab B (distinct module instance sharing window.localStorage) saves a verified replacement for X!
+    vi.resetModules()
+    const tabB = await import('./modelKeyStore')
+    expect(tabB.saveModelKey(ACCOUNT, connX, 'sk-replacement-X')).toBe(true)
+    expect(JSON.parse(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)!)).toEqual({
+      [ID_X]: { provider: 'openai-compatible', baseUrl: BASE_A, key: 'sk-replacement-X' },
+    })
+
+    // 3. Tab A saves an unrelated credential Y -> MUST build write from unfiltered storage and preserve X: replacement!
+    expect(saveModelKey(ACCOUNT, connY, 'sk-new-Y')).toBe(true)
+    expect(JSON.parse(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)!)).toEqual({
+      [ID_X]: { provider: 'openai-compatible', baseUrl: BASE_A, key: 'sk-replacement-X' },
+      [ID_Y]: { provider: 'vllm', baseUrl: BASE_B, key: 'sk-new-Y' },
+    })
+
+    // 4. Tab A's stale suppression and pending removal for X auto-clear because Tab B wrote a newer verified revision.
+    expect(reconcilePendingKeyRemovals(ACCOUNT)).toEqual({ reconciled: [], remaining: [] })
+    expect(getPendingKeyRemovals(ACCOUNT)).toEqual([])
+    expect(isModelKeySuppressed(ACCOUNT, ID_X)).toBe(false)
+    expect(modelKeyFor(ACCOUNT, connX)).toBe('sk-replacement-X')
+    expect(modelKeyFor(ACCOUNT, connY)).toBe('sk-new-Y')
   })
 })

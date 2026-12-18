@@ -213,12 +213,15 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
   async function run() {
     if (intent() !== 'RUN') return
     const isCleanRestart = inputs.cleanRestart === true
-    const cleanFloor =
+    const inputsCleanFloor =
       typeof inputs.cleanRestartAfterVersion === 'number' &&
       Number.isSafeInteger(inputs.cleanRestartAfterVersion) &&
       inputs.cleanRestartAfterVersion > 0
         ? inputs.cleanRestartAfterVersion
-        : undefined
+        : 0
+    const restoredFloor = q.restoredCleanFloor(id)
+    const maxFloor = Math.max(inputsCleanFloor, restoredFloor)
+    const cleanFloor = maxFloor > 0 ? maxFloor : undefined
     let answers =
       job.version > (cleanFloor ?? 0) && q.selectionAt(id, job.version) === inputs.selectionId
         ? q.latest(id, job.version)!.answers

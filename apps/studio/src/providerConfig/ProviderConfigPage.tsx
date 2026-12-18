@@ -172,7 +172,10 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
     setKeyStates(state.keyStates)
     setKeychainAvailable(state.keychainAvailable !== false)
     setConfigRevision(state.configRevision)
-    editor.initialize(normalizedConfig, state.extractionRoutes)
+    editor.initialize(normalizedConfig, state.extractionRoutes, state.pendingKeyRemovals)
+    if (state.pendingKeyRemovals && state.pendingKeyRemovals.length > 0) {
+      setError('This browser still could not remove an API key from browser storage. Clear site storage or click Apply again to retry.')
+    }
     setProviders(filteredProviders)
     setDeployment(state.deployment)
     setExtractionListing(state.extractionListing)

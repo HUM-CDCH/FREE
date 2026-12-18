@@ -28,7 +28,7 @@ import {
 } from '../../studio/shared/batchExtraction.contract.ts'
 import { canCompareBatchMember, diffBatchExtractions } from '../../studio/shared/batchComparison.ts'
 import { schemaRevisionSchema, type SchemaRevision } from '../../studio/shared/schemaRevision.contract.ts'
-import { normalizeLegacyTarget, type ModelConfig, type Target } from './connections.ts'
+import { normalizeLegacyTarget, sameCompatBaseUrl, type ModelConfig, type Target } from './connections.ts'
 import { validateExecutableDefinition, type DefinitionStore } from './definition.ts'
 import type { DurableStore } from './durable.ts'
 import { buildValidatedOptions, computeBatchSelectionDigest, type Engine } from './engine.ts'
@@ -589,7 +589,7 @@ export class BatchStore {
       : null
 
     // Replay check BEFORE busy check so repeating an equal running selection replays cleanly.
-    // Always verify EVERY member's current effective selection against all requested inputs (P4-10, P4R2-14, P4R2-15).
+    // Always verify EVERY member's current effective selection against all requested inputs (P4-10, P4R2-14, P4R2-15, P4R6-6).
     const sameBatchTarget = (a: Target | undefined, b: Target | undefined): boolean => {
       if (!a && !b) return true
       if (!a || !b) return false
@@ -597,7 +597,7 @@ export class BatchStore {
         a.id === b.id &&
         a.provider === b.provider &&
         a.model === b.model &&
-        a.baseUrl === b.baseUrl &&
+        sameCompatBaseUrl(a.provider, a.baseUrl, b.baseUrl) &&
         a.credential === b.credential &&
         a.contextTokens === b.contextTokens &&
         a.maxTokens === b.maxTokens
@@ -605,9 +605,55 @@ export class BatchStore {
     }
     const expectedSourceRevByDoc = new Map(resolvedMembers.map(m => [m.sourceDocumentId, m.sourceRevisionId]))
     if (!input.force) {
-      // P4R3-13: Page through ALL matching digest candidates (both v7 and legacy v6) until a
-      // member-verified match is found or every matching row is exhausted — never stop at LIMIT 20.
+      // P4R3-13 + P4R6-6: First page through exact v7/legacy-v6 digest candidates (fast indexed path),
+      // then fall back to compatibility scanning within the same (projectId, schemaRevisionId, strategy)
+      // so legacy v7 batches hashed with unnormalized escaped URLs (e.g. `%3b` vs `%3B`) replay cleanly
+      // after strict member-level verification without triggering duplicate paid extractions.
       const PAGE_SIZE = 50
+      const expectedDocs = new Set(input.sourceDocumentIds)
+      const checkedIds = new Set<string>()
+      const verifyCandidate = (batchId: string): OpenBatchResult | null => {
+        if (checkedIds.has(batchId)) return null
+        checkedIds.add(batchId)
+        const replayed = this.readBatch(batchId, input.projectId)
+        if (
+          replayed.members.length !== expectedDocs.size ||
+          !replayed.members.every(m => expectedDocs.has(m.sourceDocumentId))
+        ) {
+          return null
+        }
+        const membersMatch = replayed.members.every(m => {
+          try {
+            const j = this.q.get(m.extractionId)
+            const expectedSrcRev = expectedSourceRevByDoc.get(m.sourceDocumentId)
+            if (!expectedSrcRev || j.inputs.sourceRevisionId !== expectedSrcRev) return false
+            if (j.inputs.schemaRevisionId !== input.schemaRevisionId) return false
+            if (j.inputs.strategy !== input.strategy) return false
+            const storedStartPage =
+              typeof j.inputs.startPage === 'number' && Number.isInteger(j.inputs.startPage) ? j.inputs.startPage : null
+            if (storedStartPage !== startPage) return false
+            const storedConcurrency =
+              j.inputs.strategy === 'CATALOG' ? (Number(j.inputs.catalogConcurrency) || 1) : 1
+            if (storedConcurrency !== effectiveConcurrency) return false
+            if (!isDeepStrictEqual(j.inputs.options ?? {}, validatedOptions)) return false
+            const storedFields = normalizeLegacyTarget(j.inputs.target)
+            const storedReasoningRaw = normalizeLegacyTarget(j.inputs.reasoningTarget)
+            const storedReasoning =
+              storedReasoningRaw && storedFields && !sameBatchTarget(storedReasoningRaw, storedFields)
+                ? storedReasoningRaw
+                : undefined
+            return sameBatchTarget(storedFields, input.target) && sameBatchTarget(storedReasoning, distinctReasoning)
+          } catch {
+            return false
+          }
+        })
+        if (!membersMatch) return null
+        return batchExtractionOpenResponseSchema.parse({
+          batchExtraction: replayed,
+          disposition: 'replayed',
+        })
+      }
+
       const stmt = legacyV6Digest
         ? this.q.db.prepare(
             `SELECT id FROM batch_extraction
@@ -619,51 +665,29 @@ export class BatchStore {
             WHERE projectId=? AND selectionDigest=?
             ORDER BY createdAt DESC, rowid DESC LIMIT ? OFFSET ?`,
           )
-      const expectedDocs = new Set(input.sourceDocumentIds)
       for (let offset = 0; ; offset += PAGE_SIZE) {
         const candidateRows = legacyV6Digest
           ? stmt.all(input.projectId, selectionDigest, legacyV6Digest, PAGE_SIZE, offset)
           : stmt.all(input.projectId, selectionDigest, PAGE_SIZE, offset)
         if (candidateRows.length === 0) break
         for (const candidate of candidateRows) {
-          const replayed = this.readBatch(String(candidate.id), input.projectId)
-          if (
-            replayed.members.length !== expectedDocs.size ||
-            !replayed.members.every(m => expectedDocs.has(m.sourceDocumentId))
-          ) {
-            continue
-          }
-          const membersMatch = replayed.members.every(m => {
-            try {
-              const j = this.q.get(m.extractionId)
-              const expectedSrcRev = expectedSourceRevByDoc.get(m.sourceDocumentId)
-              if (!expectedSrcRev || j.inputs.sourceRevisionId !== expectedSrcRev) return false
-              if (j.inputs.schemaRevisionId !== input.schemaRevisionId) return false
-              if (j.inputs.strategy !== input.strategy) return false
-              const storedStartPage =
-                typeof j.inputs.startPage === 'number' && Number.isInteger(j.inputs.startPage) ? j.inputs.startPage : null
-              if (storedStartPage !== startPage) return false
-              const storedConcurrency =
-                j.inputs.strategy === 'CATALOG' ? (Number(j.inputs.catalogConcurrency) || 1) : 1
-              if (storedConcurrency !== effectiveConcurrency) return false
-              if (!isDeepStrictEqual(j.inputs.options ?? {}, validatedOptions)) return false
-              const storedFields = normalizeLegacyTarget(j.inputs.target)
-              const storedReasoningRaw = normalizeLegacyTarget(j.inputs.reasoningTarget)
-              const storedReasoning =
-                storedReasoningRaw && storedFields && !sameBatchTarget(storedReasoningRaw, storedFields)
-                  ? storedReasoningRaw
-                  : undefined
-              return sameBatchTarget(storedFields, input.target) && sameBatchTarget(storedReasoning, distinctReasoning)
-            } catch {
-              return false
-            }
-          })
-          if (membersMatch) {
-            return batchExtractionOpenResponseSchema.parse({
-              batchExtraction: replayed,
-              disposition: 'replayed',
-            })
-          }
+          const matched = verifyCandidate(String(candidate.id))
+          if (matched) return matched
+        }
+        if (candidateRows.length < PAGE_SIZE) break
+      }
+
+      const compatStmt = this.q.db.prepare(
+        `SELECT id FROM batch_extraction
+        WHERE projectId=? AND schemaRevisionId=? AND strategy=?
+        ORDER BY createdAt DESC, rowid DESC LIMIT ? OFFSET ?`,
+      )
+      for (let offset = 0; ; offset += PAGE_SIZE) {
+        const candidateRows = compatStmt.all(input.projectId, input.schemaRevisionId, input.strategy, PAGE_SIZE, offset)
+        if (candidateRows.length === 0) break
+        for (const candidate of candidateRows) {
+          const matched = verifyCandidate(String(candidate.id))
+          if (matched) return matched
         }
         if (candidateRows.length < PAGE_SIZE) break
       }

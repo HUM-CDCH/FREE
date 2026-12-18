@@ -6,6 +6,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { backup, migrate, restore } from '../src/archive.ts'
 import {
   Connections,
   connectionKeyringAccount,
@@ -15,8 +17,10 @@ import {
   type ProviderKind,
   type Target,
 } from '../src/connections.ts'
+import { Library } from '../src/library.ts'
 import { probe } from '../src/probe.ts'
-import { canonicalizeProviderBaseUrl } from '../src/provider-url.ts'
+import { canonicalizeProviderBaseUrl, sameCompatBaseUrl } from '../src/provider-url.ts'
+import { Queue } from '../src/queue.ts'
 import { Engine, computeBatchSelectionDigest } from '../src/engine.ts'
 import { render } from '../src/export.ts'
 import { Reviews } from '../src/reviews.ts'
@@ -6244,4 +6248,833 @@ rl.on('line', (line) => {
     (err: Error) => err.message === 'connection_changed',
     'P4R5-9: literal semicolon path MUST NOT match percent-encoded %3B connection',
   )
+})
+
+test('P4R6-1, P4R6-2, P4R6-7: remembered credential generation pinning on extraction, Chat/assistant credential pinning across delayed Claude auth, and paginated model discovery revocation', async (t) => {
+  const httpServerUrl = await startHttpServer(t, (_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ data: [{ id: 'gpt-4o-mini' }] }))
+  })
+  const gateDir = mkdtempSync(join(tmpdir(), 'free-p4r6-gate-'))
+  t.after(() => rmSync(gateDir, { recursive: true, force: true }))
+  const waitMarker = join(gateDir, 'wait.txt')
+  const startedMarker = join(gateDir, 'started.txt')
+  let gateSeq = 0
+  const fakeClaude = makeFakeClaudeCli(
+    t,
+    `
+import fs from 'node:fs'
+const args = process.argv.slice(2)
+if (args[0] === 'auth' && args[1] === 'status') {
+  if (fs.existsSync(${JSON.stringify(waitMarker)})) {
+    fs.writeFileSync(${JSON.stringify(startedMarker)}, String(Date.now()))
+    const deadline = Date.now() + 5000
+    while (fs.existsSync(${JSON.stringify(waitMarker)}) && Date.now() < deadline) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15)
+    }
+  }
+  process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: 'oauth', accountUuid: 'acct-p4r6' }))
+  process.exit(0)
+}
+process.stdout.write(JSON.stringify({ is_error: false, subtype: 'success', num_turns: 1, result: '{}', usage: { input_tokens: 10, output_tokens: 5 } }))
+`,
+  )
+
+  const { q, lib, file } = fixture(t)
+  const store = new Map<string, string>()
+  let onNextGetPassword: ((account: string) => Promise<void> | void) | null = null
+  const conns = new Connections(q, 'p4r6-profile', async (_svc, account) => ({
+    async getPassword() {
+      if (onNextGetPassword) {
+        const hook = onNextGetPassword
+        await hook(account)
+      }
+      return store.get(account) ?? null
+    },
+    async setPassword(v: string) {
+      store.set(account, v)
+    },
+    async deleteCredential() {
+      return store.delete(account)
+    },
+  }))
+  const admittedPins: Array<{ jobId: string; fieldsKey?: string; reasoningKey?: string }> = []
+  const engine = new Engine(
+    q,
+    lib,
+    async (job, _doc, _sig, pin) => {
+      admittedPins.push({
+        jobId: job.id,
+        fieldsKey: pin?.initialConfig?.apiKey,
+        reasoningKey: pin?.reasoningConfig?.apiKey,
+      })
+      return { finished: Promise.resolve() }
+    },
+    () => conns.getCodexAuthEpoch(),
+    (tgt) => conns.snapshotConfig(tgt, { allowHistoricalTarget: true }),
+    () => conns.getClaudeAuthEpoch(),
+  )
+  const sentChatKeys: string[] = []
+  const recordingSend: typeof complete = async (cfg) => {
+    sentChatKeys.push(cfg.apiKey ?? '(none)')
+    return { text: JSON.stringify({ intent: 'none', focus: null }), inputTokens: 10, outputTokens: 5 }
+  }
+  const ws = new Workspace(
+    q,
+    lib,
+    conns,
+    engine,
+    new Reviews(q),
+    async () => {},
+    () => {},
+    () => {},
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    recordingSend,
+    listHttpModels,
+    undefined,
+    undefined,
+    fakeClaude,
+  )
+
+  const proj = lib.create('P4R6 Project')
+  const src = await lib.importPDF(proj.id, file)
+  const catRev = (await ws.call('initializeSchemaRevision', {
+    projectId: proj.id,
+    name: 'Catalog',
+    definition: {
+      recordScope: 'records' as const,
+      recordDescription: 'Entries',
+      schemaNodes: [{ id: 'f-title', name: 'title', type: 'string', description: 'Title' }],
+    },
+  })) as { id: string }
+  q.write(() => {
+    q.db.prepare('UPDATE schema_revision SET approved=1 WHERE id=?').run(catRev.id)
+  })
+
+  // --- P4R6-1: Separate Fields + Reasoning remembered connections: Apply replacing Reasoning key commits between Fields load and Reasoning load -> MUST reject with connection_changed (never pin fake-new-account)! ---
+  const idFields = randomUUID()
+  const idReason = randomUUID()
+  const cfgDualRem = {
+    connections: [
+      { id: idFields, name: 'Rem Fields', provider: 'openai-compatible' as const, baseUrl: `${httpServerUrl}/v1`, hasKey: true },
+      { id: idReason, name: 'Rem Reasoning', provider: 'openai' as const, baseUrl: 'https://api.openai.com/v1', hasKey: true },
+    ],
+    routes: {
+      interaction: { connectionId: idFields, modelId: 'gpt-4o-mini' },
+      schemaSuggestion: null,
+    },
+    extractionModels: {},
+    ingestionModels: {},
+    extractionSettings: {},
+  }
+  await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
+    config: cfgDualRem,
+    extractionRoutes: {
+      fields: { connectionId: idFields, modelId: 'gpt-4o-mini' },
+      reasoning: { connectionId: idReason, modelId: 'gpt-4.1' },
+    },
+    keys: [
+      { connectionId: idFields, key: 'sk-fields-original', remember: true },
+      { connectionId: idReason, key: 'sk-reason-fake-original', remember: true },
+    ],
+    removedKeys: [],
+  })
+  const fieldsRemTarget = conns.effectiveRouteTarget('fields')!
+  const reasonRemTarget = conns.effectiveRouteTarget('reasoning')!
+
+  // Helper that intercepts Fields's keychain getPassword, queues a replacement Apply for Reasoning right behind
+  // Fields's load inside Connections.serial, then releases Fields's getPassword so Apply commits BEFORE Reasoning loads!
+  const raceRememberedReasoningReplacement = async <T,>(startOp: () => Promise<T>, nextKey: string) => {
+    let applyPromise: Promise<unknown> | null = null
+    let tripped = false
+    onNextGetPassword = async (account) => {
+      if (tripped || !account.includes(idFields)) return
+      tripped = true
+      onNextGetPassword = null
+      // Queue replacement Apply for Reasoning while Fields's serialized load is still in progress!
+      applyPromise = conns.applyProviderConfig({
+        expectedConfigRevision: conns.getConfigRevision(),
+        connections: cfgDualRem.connections,
+        routes: {
+          interaction: { connectionId: idFields, modelId: 'gpt-4o-mini' },
+          schemaSuggestion: null,
+          fields: { connectionId: idFields, modelId: 'gpt-4o-mini' },
+          reasoning: { connectionId: idReason, modelId: 'gpt-4.1' },
+        },
+        keys: [{ connectionId: idReason, key: nextKey, remember: true }],
+        removedKeys: [],
+      })
+    }
+    const opPromise = startOp()
+    await assert.rejects(
+      () => opPromise,
+      (err: Error) => err.message === 'connection_changed',
+      'P4R6-1: replacing Reasoning remembered key between Fields load and Reasoning load MUST reject with connection_changed',
+    )
+    assert.ok(applyPromise, 'interleaved replacement Apply should have been queued')
+    await applyPromise
+  }
+
+  const jobsBeforeP4R6_1 = (q.db.prepare('SELECT count(*) AS n FROM job').get() as { n: number }).n
+  await raceRememberedReasoningReplacement(
+    () =>
+      ws.call('admit', {
+        request: randomUUID(),
+        projectId: proj.id,
+        sourceIds: [src.id],
+        schemaId: catRev.id,
+        mode: 'single',
+        target: fieldsRemTarget,
+        reasoningTarget: reasonRemTarget,
+      }),
+    'sk-reason-fake-new-1',
+  )
+  await raceRememberedReasoningReplacement(
+    () =>
+      ws.call('openBatchExtraction', {
+        projectId: proj.id,
+        schemaRevisionId: catRev.id,
+        strategy: 'CATALOG',
+        sourceDocumentIds: [src.documentId],
+        target: fieldsRemTarget,
+        reasoningTarget: reasonRemTarget,
+      }),
+    'sk-reason-fake-new-2',
+  )
+  assert.equal(
+    (q.db.prepare('SELECT count(*) AS n FROM job').get() as { n: number }).n,
+    jobsBeforeP4R6_1,
+    'P4R6-1: rejected admit/openBatchExtraction must NOT admit any job with replacement remembered credential',
+  )
+  assert.equal(
+    admittedPins.some((p) => p.reasoningKey?.includes('fake-new')),
+    false,
+    'P4R6-1: admission pins must NEVER contain the replacement remembered credential',
+  )
+
+  // Seed a paused dual-remembered job to verify resume & durableCommand too!
+  const pausedDualRem = q.admit('p4r6-1-paused', {
+    projectId: proj.id,
+    sourceRevisionId: src.id,
+    documentId: src.documentId,
+    schemaRevisionId: catRev.id,
+    selectionId: randomUUID(),
+    strategy: 'CATALOG',
+    mode: 'single',
+    generation: src.generation,
+    sourceName: 'doc.pdf',
+    incompletePages: [],
+    model: fieldsRemTarget.model,
+    target: fieldsRemTarget,
+    reasoningTarget: reasonRemTarget,
+    replayKeyVersion: 3,
+    catalogConcurrency: 1,
+    schema: { recordScope: 'records', recordDescription: 'Entries', schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }] },
+    options: { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } },
+  })
+  q.command(pausedDualRem.id, 'PAUSE')
+  await raceRememberedReasoningReplacement(
+    () => ws.call('resume', { id: pausedDualRem.id, confirmedUnknown: false }),
+    'sk-reason-fake-new-3',
+  )
+  await raceRememberedReasoningReplacement(
+    () =>
+      ws.call('durableCommand', {
+        id: pausedDualRem.id,
+        commandId: randomUUID(),
+        expectedVersion: q.get(pausedDualRem.id).controlVersion,
+        action: 'resume',
+        confirmedUnknown: false,
+      }),
+    'sk-reason-fake-new-4',
+  )
+  assert.equal(q.get(pausedDualRem.id).state, 'paused', 'P4R6-1: paused job must remain paused when remembered key changes mid-resume')
+  q.command(pausedDualRem.id, 'STOP')
+
+  // --- P4R6-2: Chat (and editSchema / generateSchema) with HTTP session A + delayed Claude Code Reasoning -> replacing A with B during Claude verification MUST reject with connection_changed and dispatch 0 calls under B! ---
+  const idChatSess = randomUUID()
+  const idClaude = randomUUID()
+  const cfgChatClaude = {
+    connections: [
+      { id: idChatSess, name: 'Chat Session', provider: 'openai-compatible' as const, baseUrl: `${httpServerUrl}/v1`, hasKey: true },
+      { id: idClaude, name: 'Claude Code', provider: 'claude-code' as const, baseUrl: null, hasKey: false },
+    ],
+    routes: {
+      interaction: { connectionId: idChatSess, modelId: 'gpt-4o-mini' },
+      schemaSuggestion: { connectionId: idChatSess, modelId: 'gpt-4o-mini' },
+    },
+    extractionModels: {},
+    ingestionModels: {},
+    extractionSettings: {},
+  }
+  await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
+    config: cfgChatClaude,
+    extractionRoutes: {
+      fields: { connectionId: idChatSess, modelId: 'gpt-4o-mini' },
+      reasoning: { connectionId: idClaude, modelId: 'sonnet' },
+    },
+    keys: [{ connectionId: idChatSess, key: 'sk-chat-original-A', remember: false }],
+    removedKeys: [],
+  })
+
+  const raceChatReplacementDuringClaudeAuth = async <T,>(startOp: () => Promise<T>, nextKey: string) => {
+    rmSync(startedMarker, { force: true })
+    writeFileSync(waitMarker, String(++gateSeq))
+    const opPromise = startOp()
+    const deadline = Date.now() + 4000
+    while (!existsSync(startedMarker) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    assert.equal(existsSync(startedMarker), true, 'delayed Claude auth check should be in flight')
+    await ws.call('providerConfigApply', {
+      expectedConfigRevision: conns.getConfigRevision(),
+      config: cfgChatClaude,
+      extractionRoutes: {
+        fields: { connectionId: idChatSess, modelId: 'gpt-4o-mini' },
+        reasoning: { connectionId: idClaude, modelId: 'sonnet' },
+      },
+      keys: [{ connectionId: idChatSess, key: nextKey, remember: false }],
+      removedKeys: [],
+    })
+    rmSync(waitMarker, { force: true })
+    await assert.rejects(
+      () => opPromise,
+      (err: Error) => err.message === 'connection_changed',
+      'P4R6-2: replacing Chat session key while Claude verification is pending MUST reject with connection_changed',
+    )
+  }
+
+  sentChatKeys.length = 0
+  await raceChatReplacementDuringClaudeAuth(
+    () =>
+      ws.call('schemaChat', {
+        projectId: proj.id,
+        message: 'Summarize what this document is about.',
+        activeSourceRevisionId: src.id,
+        operationId: randomUUID(),
+      }),
+    'sk-chat-replacement-B1',
+  )
+  await raceChatReplacementDuringClaudeAuth(
+    () =>
+      ws.call('editSchema', {
+        projectId: proj.id,
+        instruction: 'Add an author field.',
+        currentSchema: { recordDescription: 'Entries', schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }] },
+        activeSourceRevisionId: src.id,
+        operationId: randomUUID(),
+      }),
+    'sk-chat-replacement-B2',
+  )
+  assert.deepEqual(
+    sentChatKeys,
+    [],
+    `P4R6-2: ZERO assistant calls may be dispatched through replacement Chat credentials (got ${JSON.stringify(sentChatKeys)})`,
+  )
+
+  // --- P4R6-7: Paginated Google & Anthropic model discovery aborts BEFORE page 2 when stored connection is forgotten while page 1 is in flight ---
+  const origFetch = globalThis.fetch
+  let googlePageCalls = 0
+  let anthropicPageCalls = 0
+  let holdPage1: (() => Promise<void>) | null = null
+  globalThis.fetch = (async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models')) {
+      googlePageCalls += 1
+      const isPage2 = url.includes('pageToken=')
+      if (!isPage2 && holdPage1) {
+        const fn = holdPage1
+        holdPage1 = null
+        await fn()
+      }
+      return new Response(
+        JSON.stringify(
+          isPage2
+            ? { models: [{ name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro' }] }
+            : { models: [{ name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash' }], nextPageToken: 'tok-p2' },
+        ),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (url.startsWith('https://api.anthropic.com/v1/models')) {
+      anthropicPageCalls += 1
+      const isPage2 = url.includes('after_id=')
+      if (!isPage2 && holdPage1) {
+        const fn = holdPage1
+        holdPage1 = null
+        await fn()
+      }
+      return new Response(
+        JSON.stringify(
+          isPage2
+            ? { data: [{ id: 'claude-haiku-4-5' }], has_more: false }
+            : { data: [{ id: 'claude-sonnet-4-5' }], has_more: true, last_id: 'claude-sonnet-4-5' },
+        ),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    return origFetch(input, init)
+  }) as typeof fetch
+  t.after(() => {
+    globalThis.fetch = origFetch
+  })
+
+  // (a) Google listModels + forget mid-page-1 -> 0 page-2 requests!
+  const gConn = await conns.add({ provider: 'google', model: 'gemini-2.5-flash', apiKey: 'AIzaSy-p4r6-7-forget-1', remember: false })
+  googlePageCalls = 0
+  let releaseG1!: () => void
+  const g1Entered = new Promise<void>((r) => {
+    holdPage1 = () => {
+      r()
+      return new Promise<void>((done) => { releaseG1 = done })
+    }
+  })
+  const listGooglePromise = ws.call('listModels', { providerId: 'google', connectionId: gConn.id })
+  await g1Entered
+  await ws.call('forget', { id: gConn.id })
+  releaseG1()
+  await assert.rejects(
+    () => listGooglePromise,
+    (err: Error) => err.message === 'connection_changed',
+    'P4R6-7: Google listModels must abort with connection_changed when forgotten during page 1',
+  )
+  assert.equal(googlePageCalls, 1, 'P4R6-7: Google listModels MUST NOT send page 2 after connection is forgotten')
+
+  // (b) Google providerConfigProbe + forget mid-page-1 -> 0 page-2 requests!
+  const gConn2 = await conns.add({ provider: 'google', model: 'gemini-2.5-flash', apiKey: 'AIzaSy-p4r6-7-forget-2', remember: false })
+  googlePageCalls = 0
+  let releaseG2!: () => void
+  const g2Entered = new Promise<void>((r) => {
+    holdPage1 = () => {
+      r()
+      return new Promise<void>((done) => { releaseG2 = done })
+    }
+  })
+  const probeGooglePromise = ws.call('providerConfigProbe', {
+    connection: { id: gConn2.id, name: 'Google', provider: 'google', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', hasKey: true },
+    useStoredKey: true,
+  })
+  await g2Entered
+  await ws.call('forget', { id: gConn2.id })
+  releaseG2()
+  await assert.rejects(
+    () => probeGooglePromise,
+    (err: Error) => err.message === 'connection_changed',
+    'P4R6-7: Google providerConfigProbe must abort with connection_changed when forgotten during page 1',
+  )
+  assert.equal(googlePageCalls, 1, 'P4R6-7: Google providerConfigProbe MUST NOT send page 2 after connection is forgotten')
+
+  // (c) Anthropic providerConfigProbe + key replacement mid-page-1 -> 0 page-2 requests!
+  const aConn = await conns.add({ provider: 'anthropic', model: 'claude-sonnet-4-5', apiKey: 'sk-ant-p4r6-7-old', remember: false })
+  anthropicPageCalls = 0
+  let releaseA1!: () => void
+  const a1Entered = new Promise<void>((r) => {
+    holdPage1 = () => {
+      r()
+      return new Promise<void>((done) => { releaseA1 = done })
+    }
+  })
+  const probeAnthropicPromise = ws.call('providerConfigProbe', {
+    connection: { id: aConn.id, name: 'Anthropic', provider: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', hasKey: true },
+    useStoredKey: true,
+  })
+  await a1Entered
+  await ws.call('forget', { id: aConn.id })
+  releaseA1()
+  await assert.rejects(
+    () => probeAnthropicPromise,
+    (err: Error) => err.message === 'connection_changed',
+    'P4R6-7: Anthropic providerConfigProbe must abort with connection_changed when forgotten during page 1',
+  )
+  assert.equal(anthropicPageCalls, 1, 'P4R6-7: Anthropic providerConfigProbe MUST NOT send page 2 after connection is forgotten')
+})
+
+test('P4R6-3, P4R6-6, P4R6-11, P4R6-12: restored job Change-inputs clean-restart floor, legacy %3b/%3B batch replay dedup, strict schema-validation refusal rejection, and dotted model ID refusal acceptance', async (t) => {
+  // --- P4R6-3: Backup + restore of paused Catalog extraction with completed records from Provider A -> Change inputs before first resume enforces clean-restart boundary! ---
+  const { db, q, lib, root, file } = fixture(t)
+  migrate(db)
+  const storeA = new Map<string, string>()
+  const connsA = new Connections(q, root, async (_svc, acct) => ({
+    async getPassword() { return storeA.get(acct) ?? null },
+    async setPassword(v: string) { storeA.set(acct, v) },
+    async deleteCredential() { return storeA.delete(acct) },
+  }))
+  const engineA = new Engine(q, lib, async () => ({ finished: Promise.resolve() }))
+  const wsA = new Workspace(q, lib, connsA, engineA, new Reviews(q), async () => {}, () => {}, () => {})
+  const projA = lib.create('P4R6-3 Restored')
+  const srcA = await lib.importPDF(projA.id, file)
+  const revA = (await wsA.call('initializeSchemaRevision', {
+    projectId: projA.id,
+    name: 'Catalog',
+    definition: {
+      recordScope: 'records' as const,
+      recordDescription: 'Entries',
+      schemaNodes: [{ id: 'f-title', name: 'title', type: 'string', description: 'Title' }],
+    },
+  })) as { id: string }
+  q.write(() => { q.db.prepare('UPDATE schema_revision SET approved=1 WHERE id=?').run(revA.id) })
+  const targetA = await connsA.add({ provider: 'openai', model: 'gpt-4o-mini', apiKey: 'sk-p4r6-3-prov-a', remember: false })
+
+  const jobA = q.admit('p4r6-3-cat-a', {
+    projectId: projA.id,
+    sourceRevisionId: srcA.id,
+    documentId: srcA.documentId,
+    schemaRevisionId: revA.id,
+    selectionId: randomUUID(),
+    strategy: 'CATALOG',
+    mode: 'single',
+    generation: srcA.generation,
+    sourceName: 'doc.pdf',
+    incompletePages: [],
+    model: targetA.model,
+    target: targetA,
+    replayKeyVersion: 3,
+    catalogConcurrency: 1,
+    schema: { recordScope: 'records', recordDescription: 'Entries', schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }] },
+    options: { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } },
+  })
+  const claimedA = q.claim()!
+  const valIdFromA = 'val-a-completed-record'
+  q.publish(
+    claimedA,
+    1,
+    {
+      answers: { 'k-a': { text: '{"title":"From Provider A"}' } },
+      snapshot: {
+        records: [{ title: 'From Provider A' }],
+        recordScopes: { 0: 'record' },
+        values: [
+          {
+            id: valIdFromA,
+            recordId: 'rec-a',
+            fieldId: 'f-title',
+            node: { id: 'f-title', name: 'title', type: 'string' },
+            path: ['records', 0, 'title'],
+            selectionId: jobA.inputs.selectionId,
+            schemaRevisionId: revA.id,
+            modelValue: 'From Provider A',
+            processing: 'saved',
+            grounding: 'ungrounded',
+            evidence: [],
+            lineage: [],
+          },
+        ],
+        coverage: { recordScope: 'records', sourceGeneration: srcA.generation, incompletePages: [], processingComplete: false },
+      },
+    },
+    false,
+  )
+  q.command(jobA.id, 'PAUSE')
+  q.finish(claimedA)
+  assert.equal(q.get(jobA.id).state, 'paused')
+  assert.equal(q.get(jobA.id).version, 1)
+
+  // Verify non-restored job STILL preserves ordinary selective reuse (historicalSnapshot = 1)!
+  const file2 = join(mkdtempSync(join(tmpdir(), 'free-p4r6-3-pdf2-')), 'doc2.pdf')
+  t.after(() => rmSync(join(file2, '..'), { recursive: true, force: true }))
+  writeFileSync(file2, Buffer.from('%PDF-1.6\nsecond document bytes\n%%EOF'))
+  const srcA2 = await lib.importPDF(projA.id, file2)
+  const targetA2 = await connsA.add({ provider: 'openai', model: 'gpt-4.1', apiKey: 'sk-p4r6-3-prov-a2', remember: false })
+  const nonRestoredJob = q.admit('p4r6-3-non-restored', {
+    projectId: projA.id,
+    sourceRevisionId: srcA2.id,
+    documentId: srcA2.documentId,
+    schemaRevisionId: revA.id,
+    selectionId: randomUUID(),
+    strategy: 'CATALOG',
+    mode: 'single',
+    generation: srcA2.generation,
+    sourceName: 'doc2.pdf',
+    incompletePages: [],
+    model: targetA.model,
+    target: targetA,
+    replayKeyVersion: 3,
+    catalogConcurrency: 1,
+    schema: { recordScope: 'records', recordDescription: 'Entries', schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }] },
+    options: { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } },
+  })
+  const claimedNR = q.claim()!
+  const nrPacket = structuredClone(q.latest(jobA.id)!)
+  nrPacket.snapshot.coverage.sourceGeneration = srcA2.generation
+  nrPacket.snapshot.values[0]!.selectionId = nonRestoredJob.inputs.selectionId
+  q.publish(claimedNR, 1, nrPacket, false)
+  q.command(nonRestoredJob.id, 'PAUSE')
+  q.finish(claimedNR)
+  const stagedNR = engineA.saveSelection(nonRestoredJob.id, {
+    expectedVersion: q.get(nonRestoredJob.id).controlVersion,
+    schemaRevisionId: revA.id,
+    target: targetA2,
+  })
+  const adoptedNR = q.adoptSelection(nonRestoredJob.id, stagedNR.controlVersion, stagedNR.selectionId, [valIdFromA])
+  assert.equal(
+    q.selection(nonRestoredJob.id, adoptedNR.selectionId)!.historicalSnapshot,
+    1,
+    'P4R6-3: non-restored paused job MUST preserve ordinary selective reuse (historicalSnapshot = 1)',
+  )
+  q.command(nonRestoredJob.id, 'STOP')
+
+  // Backup and restore into a brand-new archive directory!
+  const backupBase = mkdtempSync(join(tmpdir(), 'free-p4r6-3-bak-'))
+  let dbRestored: DatabaseSync | undefined
+  t.after(() => {
+    try { if (dbRestored?.isOpen) dbRestored.close() } catch { /* ignore */ }
+    rmSync(backupBase, { recursive: true, force: true })
+  })
+  const copyDir = join(backupBase, 'copy')
+  const restoredDir = join(backupBase, 'restored')
+  backup(db, root, copyDir)
+  restore(copyDir, restoredDir)
+  q.command(jobA.id, 'STOP')
+
+  dbRestored = new DatabaseSync(join(restoredDir, 'archive.sqlite'))
+  migrate(dbRestored)
+  const qRestored = new Queue(dbRestored)
+  const libRestored = new Library(qRestored, restoredDir, async () => { throw Error('unexpected parse') })
+  const connsRestored = new Connections(qRestored, restoredDir, async () => ({
+    async getPassword() { return null },
+    async setPassword() {},
+    async deleteCredential() { return true },
+  }))
+  const engineRestored = new Engine(qRestored, libRestored, async () => ({ finished: Promise.resolve() }))
+  new Workspace(qRestored, libRestored, connsRestored, engineRestored, new Reviews(qRestored), async () => {}, () => {}, () => {})
+
+  assert.equal(qRestored.restoredCleanFloor(jobA.id), 1, 'P4R6-3: restored suspended job must record restoredCleanFloor=1')
+  const targetB = await connsRestored.add({ provider: 'openai', model: 'gpt-4.1', apiKey: 'sk-p4r6-3-prov-b', remember: false })
+
+  // Before resuming, use Change inputs to select Provider B and adopt!
+  const stagedRestored = engineRestored.saveSelection(jobA.id, {
+    expectedVersion: qRestored.get(jobA.id).controlVersion,
+    schemaRevisionId: revA.id,
+    target: targetB,
+  })
+  assert.equal(
+    qRestored.selection(jobA.id, stagedRestored.selectionId)!.inputs.cleanRestartAfterVersion,
+    1,
+    'P4R6-3: Change inputs on restored suspended job MUST stamp cleanRestartAfterVersion=1',
+  )
+  assert.throws(
+    () => qRestored.adoptSelection(jobA.id, stagedRestored.controlVersion, stagedRestored.selectionId, [valIdFromA]),
+    (err: Error) => err.message === 'selection_invalid',
+    'P4R6-3: Change inputs adoption on restored job MUST reject pre-restore reprocessValueIds',
+  )
+  const adoptedRestored = qRestored.adoptSelection(jobA.id, stagedRestored.controlVersion, stagedRestored.selectionId, [])
+  const adoptedRestoredRow = qRestored.selection(jobA.id, adoptedRestored.selectionId)!
+  assert.equal(
+    adoptedRestoredRow.historicalSnapshot,
+    null,
+    'P4R6-3: Change inputs adoption on restored job MUST store historicalSnapshot=null (never resurrect Provider A)',
+  )
+  assert.equal(adoptedRestoredRow.inputs.cleanRestartAfterVersion, 1)
+  assert.equal(qRestored.restoredCleanFloor(jobA.id), 0, 'restoredCleanFloor cleared once durably stamped onto adopted selection')
+
+  // --- P4R6-6: Legacy %3b batch (both v6 connection-ID-only digest AND legacy v7 unnormalized-%3b digest) replays cleanly when reopened with canonical %3B (zero duplicate paid extractions!) ---
+  assert.equal(sameCompatBaseUrl('openai-compatible', 'https://example.test/tenant%3bblue/v1', 'https://example.test/tenant%3Bblue/v1'), true)
+  assert.equal(sameCompatBaseUrl('openai-compatible', 'https://example.test/tenant;blue/v1', 'https://example.test/tenant%3Bblue/v1'), false)
+
+  const idEscBatch = randomUUID()
+  const lowerUrl = 'https://example.test/tenant%3bblue/v1'
+  const upperUrl = 'https://example.test/tenant%3Bblue/v1'
+  const profHash = createHash('sha256').update(root).digest('hex')
+  const keyEsc = 'sk-p4r6-6-esc-batch'
+  storeA.set(connectionKeyringAccountV2(profHash, { id: idEscBatch, provider: 'openai-compatible', baseUrl: lowerUrl }), keyEsc)
+  q.write(() => {
+    q.db
+      .prepare(
+        "INSERT INTO connection(profile,id,name,provider,baseUrl,credential,keyBinding,legacyModel,state) VALUES(?,?,?,?,?,?,?,'','active')",
+      )
+      .run(profHash, idEscBatch, 'Escaped Batch', 'openai-compatible', lowerUrl, 'remembered', 'v2')
+    q.db
+      .prepare('INSERT OR REPLACE INTO route(profile,role,connectionId,modelId,contextTokens,maxTokens) VALUES(?,?,?,?,?,?)')
+      .run(profHash, 'fields', idEscBatch, 'batch-model', 32_768, 4096)
+    q.db
+      .prepare('INSERT OR REPLACE INTO route(profile,role,connectionId,modelId,contextTokens,maxTokens) VALUES(?,?,?,?,?,?)')
+      .run(profHash, 'reasoning', idEscBatch, 'batch-model', 32_768, 4096)
+  })
+  const liveCanonBatchTarget = connsA.effectiveRouteTarget('fields')!
+  assert.equal(liveCanonBatchTarget.baseUrl, upperUrl)
+  const legacyLowerTarget: Target = { ...liveCanonBatchTarget, baseUrl: lowerUrl }
+  const batchOpts = {
+    strategy: 'catalog',
+    unified: { defaults: 12, entry_version: 13 },
+  }
+
+  // Case (a): Legacy v6 connection-ID-only digest batch whose member stores `%3b`
+  const v6BatchId = randomUUID()
+  const v6Job = q.admit('p4r6-6-v6-job', {
+    projectId: projA.id,
+    sourceRevisionId: srcA.id,
+    documentId: srcA.documentId,
+    schemaRevisionId: revA.id,
+    selectionId: randomUUID(),
+    strategy: 'CATALOG',
+    mode: 'batch',
+    batchId: v6BatchId,
+    generation: srcA.generation,
+    sourceName: 'doc.pdf',
+    incompletePages: [],
+    model: legacyLowerTarget.model,
+    target: legacyLowerTarget,
+    replayKeyVersion: 2,
+    catalogConcurrency: 1,
+    schema: { recordScope: 'records', recordDescription: 'Entries', schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }] },
+    options: batchOpts,
+  })
+  q.command(v6Job.id, 'STOP')
+  const v6Digest = computeBatchSelectionDigest({
+    projectId: projA.id,
+    schemaRevisionId: revA.id,
+    strategy: 'CATALOG',
+    sourceRevisionIds: [srcA.id],
+    options: batchOpts,
+    targetId: idEscBatch,
+    startPage: null,
+    catalogConcurrency: 1,
+  })
+  q.write(() => {
+    q.db
+      .prepare('INSERT INTO batch_extraction(id,projectId,schemaRevisionId,strategy,trial,selectionDigest,createdAt) VALUES(?,?,?,?,0,?,?)')
+      .run(v6BatchId, projA.id, revA.id, 'CATALOG', v6Digest, '2026-12-17T00:00:00Z')
+    q.db
+      .prepare('INSERT INTO batch_extraction_member(batchId,ordinal,extractionId,sourceDocumentId,sourceRevisionId) VALUES(?,0,?,?,?)')
+      .run(v6BatchId, v6Job.id, srcA.documentId, srcA.id)
+  })
+  const replayV6 = (await wsA.call('openBatchExtraction', {
+    projectId: projA.id,
+    schemaRevisionId: revA.id,
+    strategy: 'CATALOG',
+    sourceDocumentIds: [srcA.documentId],
+    target: liveCanonBatchTarget,
+  })) as { disposition: string; batchExtraction: { batchExtractionId: string } }
+  assert.equal(replayV6.disposition, 'replayed', 'P4R6-6: legacy v6 %3b batch MUST replay cleanly when opened with canonical %3B')
+  assert.equal(replayV6.batchExtraction.batchExtractionId, v6BatchId)
+
+  // Case (b): Legacy v7 full-target digest hashed with unnormalized `%3b` (distinct from canonical `%3B` digest!)
+  q.write(() => {
+    q.db.prepare('DELETE FROM batch_extraction_member WHERE batchId=?').run(v6BatchId)
+    q.db.prepare('DELETE FROM batch_extraction WHERE id=?').run(v6BatchId)
+  })
+  const v7UnnormBatchId = randomUUID()
+  const v7UnnormDigest = 'legacy-unnormalized-v7-digest-' + randomUUID()
+  q.write(() => {
+    q.db
+      .prepare('INSERT INTO batch_extraction(id,projectId,schemaRevisionId,strategy,trial,selectionDigest,createdAt) VALUES(?,?,?,?,0,?,?)')
+      .run(v7UnnormBatchId, projA.id, revA.id, 'CATALOG', v7UnnormDigest, '2026-12-17T01:00:00Z')
+    q.db
+      .prepare('INSERT INTO batch_extraction_member(batchId,ordinal,extractionId,sourceDocumentId,sourceRevisionId) VALUES(?,0,?,?,?)')
+      .run(v7UnnormBatchId, v6Job.id, srcA.documentId, srcA.id)
+  })
+  const replayV7 = (await wsA.call('openBatchExtraction', {
+    projectId: projA.id,
+    schemaRevisionId: revA.id,
+    strategy: 'CATALOG',
+    sourceDocumentIds: [srcA.documentId],
+    target: liveCanonBatchTarget,
+  })) as { disposition: string; batchExtraction: { batchExtractionId: string } }
+  assert.equal(
+    replayV7.disposition,
+    'replayed',
+    'P4R6-6: legacy v7 batch hashed with unnormalized %3b digest MUST replay via compatibility lookup without new paid admission',
+  )
+  assert.equal(replayV7.batchExtraction.batchExtractionId, v7UnnormBatchId)
+
+  // --- P4R6-11: `Invalid parameter response_format: json_schema name must match ^[A-Z]+$` MUST NOT trigger prompt-only fallback or poison capability cache ---
+  resetTransportCapabilityCaches()
+  assert.equal(
+    classifyHttp4xxError(JSON.stringify({ error: { message: 'Invalid parameter response_format: json_schema name must match ^[A-Z]+$' } })),
+    null,
+    'P4R6-11: schema validation constraint after ": json_schema" MUST NOT classify as structured_output',
+  )
+  assert.equal(
+    classifyHttp4xxError(JSON.stringify({ error: { message: 'Invalid parameter response_format for model gpt-4.1: name must match ^[A-Z]+$' } })),
+    null,
+    'P4R6-11: validation constraint after "for model ..." MUST NOT classify as structured_output',
+  )
+  assert.equal(
+    classifyHttp4xxError(JSON.stringify({ error: { message: 'Invalid parameter response_format: json_schema' } })),
+    'structured_output',
+    'P4R6-11: genuine bare ": json_schema" refusal must still classify as structured_output',
+  )
+  assert.equal(
+    classifyHttp4xxError(JSON.stringify({ error: { message: 'Invalid parameter response_format: json_schema is not supported' } })),
+    'structured_output',
+    'P4R6-11: genuine ": json_schema is not supported" refusal must still classify as structured_output',
+  )
+
+  let regexValHits = 0
+  const regexValUrl = await startHttpServer(t, (_req, res) => {
+    regexValHits += 1
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: { message: 'Invalid parameter response_format: json_schema name must match ^[A-Z]+$' } }))
+  })
+  await assert.rejects(
+    () =>
+      probe({
+        providerId: 'openai-compatible',
+        id: 'regex-val-model',
+        baseUrl: `${regexValUrl}/v1`,
+        contextTokens: 32_768,
+        maxTokens: 4096,
+      }),
+    /incompatible_schema|provider_unavailable/,
+  )
+  assert.equal(regexValHits, 1, 'P4R6-11: schema-validation 400 MUST NOT retry in prompt-only mode or cache prompt-only')
+
+  // --- P4R6-12: Explicit refusal messages containing dotted model identifiers (gemini-2.0-flash, gpt-4.1) MUST trigger fallback cleanly! ---
+  assert.equal(
+    isExplicitGoogleStructuredUnsupported(JSON.stringify({ error: { message: 'Unsupported responseJsonSchema for model gemini-2.0-flash.' } })),
+    true,
+    'P4R6-12: Google refusal with dotted model ID gemini-2.0-flash. MUST be accepted',
+  )
+  assert.equal(
+    isExplicitGoogleStructuredUnsupported(JSON.stringify({ error: { message: 'Unsupported responseJsonSchema for model gemini-2-flash.' } })),
+    true,
+    'P4R6-12: Google refusal with gemini-2-flash. MUST be accepted',
+  )
+  assert.equal(
+    classifyHttp4xxError(JSON.stringify({ error: { message: 'response_format is not supported with model gpt-4.1.' } })),
+    'structured_output',
+    'P4R6-12: OpenAI-compat refusal with dotted model ID gpt-4.1. MUST classify as structured_output',
+  )
+  assert.equal(
+    classifyHttp4xxError(JSON.stringify({ error: { message: 'response_format is not supported with model gpt-4.' } })),
+    'structured_output',
+    'P4R6-12: OpenAI-compat refusal with gpt-4. MUST classify as structured_output',
+  )
+
+  // End-to-end mocked probe with dotted model ID refusal falls back cleanly in 2 requests!
+  let dottedProbeHits = 0
+  const dottedProbeUrl = await startHttpServer(t, (_req, res, bodyText) => {
+    dottedProbeHits += 1
+    const parsed = JSON.parse(bodyText) as {
+      response_format?: unknown
+      messages?: Array<{ role: string; content: string }>
+    }
+    if (parsed.response_format) {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'response_format is not supported with model gpt-4.1.' } }))
+      return
+    }
+    const sys = parsed.messages?.find((m) => m.role === 'system')?.content ?? ''
+    const checkVal = sys.match(/"enum":\["([0-9a-f]+)"\]/)?.[1] ?? ''
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      model: 'gpt-4.1',
+      choices: [{ message: { role: 'assistant', content: JSON.stringify({ title: 'Atlante', check: checkVal }) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 25, completion_tokens: 12 },
+    }))
+  })
+  await probe({
+    providerId: 'openai-compatible',
+    id: 'gpt-4.1',
+    baseUrl: `${dottedProbeUrl}/v1`,
+    contextTokens: 32_768,
+    maxTokens: 4096,
+  })
+  assert.equal(dottedProbeHits, 2, 'P4R6-12: probe receiving "response_format is not supported with model gpt-4.1." MUST succeed via prompt-only fallback')
 })

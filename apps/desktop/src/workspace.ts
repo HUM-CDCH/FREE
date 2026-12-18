@@ -651,6 +651,7 @@ export class Workspace {
       resolveTarget: (role) => this.connections.effective(role),
       loadConnection: (target) => this.connections.load(target),
       snapshotConnection: (target) => this.connections.snapshotConfig(target),
+      getCredentialGeneration: (connectionId) => this.connections.credentialGeneration(connectionId),
       getCodexAuthEpoch: () => this.connections.getCodexAuthEpoch(),
       getClaudeAuthEpoch: () => this.connections.getClaudeAuthEpoch(),
       resolveClaudeAccountFingerprint: (signal) => this.resolveClaudeAccountFingerprint(signal),
@@ -687,6 +688,22 @@ export class Workspace {
   private pruneExtractPins(now = Date.now()) {
     for (const [token, entry] of this.extractPins) {
       if (entry.expiresAt <= now) this.extractPins.delete(token)
+    }
+  }
+
+  private captureCredentialGenerations(targets: ReadonlyArray<Target | undefined>): Record<string, number> {
+    const out: Record<string, number> = {}
+    for (const t of targets) {
+      if (t) out[t.id] = this.connections.credentialGeneration(t.id)
+    }
+    return out
+  }
+
+  private assertCredentialGenerations(expected: Readonly<Record<string, number>>): void {
+    for (const [id, gen] of Object.entries(expected)) {
+      if (this.connections.credentialGeneration(id) !== gen) {
+        throw Error('connection_changed')
+      }
     }
   }
 
@@ -1762,6 +1779,11 @@ export class Workspace {
           expectedSchemaTarget = liveSchemaTarget
         }
         const expectedTargets = { schema: expectedSchemaTarget }
+        // P4R6-2: Capture participating connection credential generations & session snapshots synchronously BEFORE any async screening/auth.
+        const expectedCredentialGenerations = this.captureCredentialGenerations([expectedSchemaTarget])
+        if (!expectedSchemaConfig && expectedSchemaTarget?.credential === 'session') {
+          expectedSchemaConfig = connections.snapshotConfig(expectedSchemaTarget)
+        }
         let baseRevDefinition: unknown
         if (p.baseRevisionId) {
           const rev = this.definitions.getSchemaRevision(p.baseRevisionId)
@@ -1777,11 +1799,13 @@ export class Workspace {
           if (p.generateToken === undefined && expectedSchemaTarget?.provider === 'claude-code') {
             claudeFp = await this.resolveClaudeAccountFingerprint(signal)
           }
+          this.assertCredentialGenerations(expectedCredentialGenerations)
           const claudeEpoch = expectedClaudeAuthEpoch ?? connections.getClaudeAuthEpoch()
           return this.assistant.generateSchema(
             {
               ...p,
               expectedTargets,
+              expectedCredentialGenerations,
               ...(expectedSchemaConfig ? { expectedSchemaConfig } : {}),
               ...(expectedCodexAccountFingerprint ? { expectedCodexAccountFingerprint } : {}),
               expectedCodexAuthEpoch,
@@ -1818,6 +1842,17 @@ export class Workspace {
           extract: liveExtractTarget,
           reasoning: liveReasoningTarget,
         }
+        // P4R6-2: Capture participating connection credential generations & session snapshots synchronously BEFORE any async screening/auth.
+        const expectedCredentialGenerations = this.captureCredentialGenerations([
+          liveChatTarget,
+          liveSchemaTarget,
+          liveExtractTarget,
+          liveReasoningTarget,
+        ])
+        const preChatConfig = liveChatTarget?.credential === 'session' ? connections.snapshotConfig(liveChatTarget) : undefined
+        const preSchemaConfig = liveSchemaTarget?.credential === 'session' ? connections.snapshotConfig(liveSchemaTarget) : undefined
+        const preExtractConfig = liveExtractTarget?.credential === 'session' ? connections.snapshotConfig(liveExtractTarget) : undefined
+        const preReasoningConfig = liveReasoningTarget?.credential === 'session' ? connections.snapshotConfig(liveReasoningTarget) : undefined
         const expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
         const currentSchema = p.currentSchema == null ? null : parseDraft(p.currentSchema)
         return this.runOperation(p.operationId, async signal => {
@@ -1840,19 +1875,23 @@ export class Workspace {
             claudePreAuthFailed = pre.failed
             claudePreAuthError = pre.error
           }
-          // P4R3-4: Re-verify reasoning target did not drift during async secret screening / Claude auth check.
+          // P4R3-4 + P4R6-2: Re-verify reasoning target & ALL participating credential generations did not drift during async screening / Claude auth.
+          this.assertCredentialGenerations(expectedCredentialGenerations)
           if (!isDeepStrictEqual(connections.effectiveRouteTarget('reasoning') ?? null, liveReasoningTarget ?? null)) {
             throw Error('connection_changed')
           }
           const expectedClaudeAuthEpoch = connections.getClaudeAuthEpoch()
-          const expectedSchemaConfig = expectedTargets.schema ? connections.snapshotConfig(expectedTargets.schema) : undefined
-          const expectedExtractConfig = expectedTargets.extract ? connections.snapshotConfig(expectedTargets.extract) : undefined
-          const expectedReasoningConfig = expectedTargets.reasoning ? connections.snapshotConfig(expectedTargets.reasoning) : undefined
+          const expectedChatConfig = preChatConfig ?? (liveChatTarget ? connections.snapshotConfig(liveChatTarget) : undefined)
+          const expectedSchemaConfig = preSchemaConfig ?? (expectedTargets.schema ? connections.snapshotConfig(expectedTargets.schema) : undefined)
+          const expectedExtractConfig = preExtractConfig ?? (expectedTargets.extract ? connections.snapshotConfig(expectedTargets.extract) : undefined)
+          const expectedReasoningConfig = preReasoningConfig ?? (expectedTargets.reasoning ? connections.snapshotConfig(expectedTargets.reasoning) : undefined)
           return this.assistant.schemaChat(
             {
               ...p,
               currentSchema,
               expectedTargets,
+              expectedCredentialGenerations,
+              ...(expectedChatConfig ? { expectedChatConfig } : {}),
               ...(expectedSchemaConfig ? { expectedSchemaConfig } : {}),
               ...(expectedExtractConfig ? { expectedExtractConfig } : {}),
               ...(expectedReasoningConfig ? { expectedReasoningConfig } : {}),
@@ -1926,6 +1965,18 @@ export class Workspace {
         const expectedTargets = p.direct
           ? { schema: expectedSchemaTarget }
           : { chat: liveChatTarget, schema: expectedSchemaTarget, extract: liveExtractTarget, reasoning: liveReasoningTarget }
+        // P4R6-2: Capture participating connection credential generations & session snapshots synchronously BEFORE any async screening/auth.
+        const expectedCredentialGenerations = this.captureCredentialGenerations(
+          p.direct
+            ? [expectedSchemaTarget]
+            : [liveChatTarget, expectedSchemaTarget, liveExtractTarget, liveReasoningTarget],
+        )
+        const preChatConfig = !p.direct && liveChatTarget?.credential === 'session' ? connections.snapshotConfig(liveChatTarget) : undefined
+        const preSchemaConfig =
+          expectedSchemaConfig ??
+          (p.editToken === undefined && expectedSchemaTarget?.credential === 'session' ? connections.snapshotConfig(expectedSchemaTarget) : undefined)
+        const preExtractConfig = !p.direct && liveExtractTarget?.credential === 'session' ? connections.snapshotConfig(liveExtractTarget) : undefined
+        const preReasoningConfig = !p.direct && liveReasoningTarget?.credential === 'session' ? connections.snapshotConfig(liveReasoningTarget) : undefined
         const currentSchema = parseDraft(p.currentSchema)
         return this.runOperation(p.operationId, async signal => {
           if (await this.containsSecretInAssistantPayload({ text: p.instruction, history: p.history, offer: p.offer, definition: currentSchema })) {
@@ -1949,19 +2000,23 @@ export class Workspace {
               claudePreAuthError = pre.error
             }
           }
+          this.assertCredentialGenerations(expectedCredentialGenerations)
           if (!p.direct && !isDeepStrictEqual(connections.effectiveRouteTarget('reasoning') ?? null, liveReasoningTarget ?? null)) {
             throw Error('connection_changed')
           }
           const claudeEpoch = expectedClaudeAuthEpoch ?? connections.getClaudeAuthEpoch()
-          const pinnedSchemaConfig = expectedSchemaConfig
+          const pinnedChatConfig = preChatConfig ?? (!p.direct && liveChatTarget ? connections.snapshotConfig(liveChatTarget) : undefined)
+          const pinnedSchemaConfig = preSchemaConfig
             ?? (p.editToken === undefined && expectedSchemaTarget ? connections.snapshotConfig(expectedSchemaTarget) : undefined)
-          const expectedExtractConfig = !p.direct && liveExtractTarget ? connections.snapshotConfig(liveExtractTarget) : undefined
-          const expectedReasoningConfig = !p.direct && liveReasoningTarget ? connections.snapshotConfig(liveReasoningTarget) : undefined
+          const expectedExtractConfig = preExtractConfig ?? (!p.direct && liveExtractTarget ? connections.snapshotConfig(liveExtractTarget) : undefined)
+          const expectedReasoningConfig = preReasoningConfig ?? (!p.direct && liveReasoningTarget ? connections.snapshotConfig(liveReasoningTarget) : undefined)
           return this.assistant.editSchema(
             {
               ...p,
               currentSchema,
               expectedTargets,
+              expectedCredentialGenerations,
+              ...(pinnedChatConfig ? { expectedChatConfig: pinnedChatConfig } : {}),
               ...(pinnedSchemaConfig ? { expectedSchemaConfig: pinnedSchemaConfig } : {}),
               ...(expectedExtractConfig ? { expectedExtractConfig } : {}),
               ...(expectedReasoningConfig ? { expectedReasoningConfig } : {}),
@@ -2031,6 +2086,14 @@ export class Workspace {
           expectedSchemaTarget = liveSchemaTarget
         }
         const expectedTargets = { chat: expectedChatTarget, schema: expectedSchemaTarget }
+        // P4R6-2: Capture participating connection credential generations & session snapshots synchronously BEFORE any async screening/auth.
+        const expectedCredentialGenerations = this.captureCredentialGenerations([expectedChatTarget, expectedSchemaTarget])
+        if (!expectedChatConfig && expectedChatTarget?.credential === 'session') {
+          expectedChatConfig = connections.snapshotConfig(expectedChatTarget)
+        }
+        const preSchemaConfig =
+          expectedSchemaConfig ??
+          (p.correctionToken === undefined && expectedSchemaTarget?.credential === 'session' ? connections.snapshotConfig(expectedSchemaTarget) : undefined)
         let job: Job
         try { job = this.q.get(p.extractionId) }
         catch { throw Error('unknown_extraction') }
@@ -2057,13 +2120,15 @@ export class Workspace {
               claudePreAuthError = pre.error
             }
           }
+          this.assertCredentialGenerations(expectedCredentialGenerations)
           const claudeEpoch = expectedClaudeAuthEpoch ?? connections.getClaudeAuthEpoch()
-          const pinnedSchemaConfig = expectedSchemaConfig
+          const pinnedSchemaConfig = preSchemaConfig
             ?? (p.correctionToken === undefined && expectedSchemaTarget ? connections.snapshotConfig(expectedSchemaTarget) : undefined)
           return this.assistant.proposeCorrections(
             {
               ...p,
               expectedTargets,
+              expectedCredentialGenerations,
               ...(expectedChatConfig ? { expectedChatConfig } : {}),
               ...(pinnedSchemaConfig ? { expectedSchemaConfig: pinnedSchemaConfig } : {}),
               ...(expectedCodexAccountFingerprint ? { expectedCodexAccountFingerprint } : {}),
@@ -2110,17 +2175,33 @@ export class Workspace {
         const providerId = p.providerId
         return (async () => {
           if (p.connectionId) {
-            const { connection: stored, apiKey: storedKey } = await connections.loadConnectionSecret(p.connectionId)
+            const connId = p.connectionId
+            const preCredGen = connections.credentialGeneration(connId)
+            const { connection: stored, apiKey: storedKey } = await connections.loadConnectionSecret(connId)
+            if (connections.credentialGeneration(connId) !== preCredGen) throw Error('connection_changed')
             if (stored.provider !== providerId) throw Error('invalid_connection')
             const effectiveKey = p.apiKey ?? storedKey
             if (
               p.baseUrl !== undefined &&
               p.baseUrl !== null &&
-              httpBaseUrl({ providerId, baseUrl: p.baseUrl, apiKey: effectiveKey }) !== stored.baseUrl
+              !sameCompatBaseUrl(providerId, httpBaseUrl({ providerId, baseUrl: p.baseUrl, apiKey: effectiveKey }), stored.baseUrl)
             ) {
               throw Error('connection_changed')
             }
-            return this.httpModels({ providerId, baseUrl: stored.baseUrl, apiKey: effectiveKey }, this.shutdown)
+            // P4R6-7: Revalidate active connection, endpoint, and credential generation before every paginated discovery request.
+            const beforePage = () => {
+              if (connections.credentialGeneration(connId) !== preCredGen) throw Error('connection_changed')
+              const liveConn = connections.listConnections().find(c => c.id === connId)
+              if (
+                !liveConn ||
+                liveConn.state !== 'active' ||
+                liveConn.provider !== providerId ||
+                !sameCompatBaseUrl(providerId, liveConn.baseUrl, stored.baseUrl)
+              ) {
+                throw Error('connection_changed')
+              }
+            }
+            return this.httpModels({ providerId, baseUrl: stored.baseUrl, apiKey: effectiveKey }, this.shutdown, beforePage)
           }
           return this.httpModels({ providerId, baseUrl: p.baseUrl ?? undefined, apiKey: p.apiKey }, this.shutdown)
         })()
@@ -2173,20 +2254,39 @@ export class Workspace {
         const p = providerConfigProbeParams.parse(params)
         return (async () => {
           let apiKey: string | undefined
+          let beforePage: (() => void) | undefined
           if (p.typedKey !== undefined && p.typedKey !== '') {
             if (!modelKeySchema.safeParse(p.typedKey).success) throw Error('invalid_connection')
             apiKey = p.typedKey
           } else if (p.useStoredKey === true) {
-            const loaded = await connections.loadConnectionSecret(p.connection.id)
+            const connId = p.connection.id
+            const preCredGen = connections.credentialGeneration(connId)
+            const loaded = await connections.loadConnectionSecret(connId)
+            if (connections.credentialGeneration(connId) !== preCredGen) throw Error('connection_changed')
             if (loaded.connection.provider !== p.connection.provider) throw Error('connection_changed')
             if (!isCliProvider(p.connection.provider)) {
               const submittedCanonical = connectionDestination(
                 { provider: p.connection.provider, baseUrl: p.connection.baseUrl, apiKey: loaded.apiKey },
                 Boolean(loaded.apiKey),
               )
-              if (submittedCanonical !== loaded.connection.baseUrl) throw Error('connection_changed')
+              if (!sameCompatBaseUrl(p.connection.provider, submittedCanonical, loaded.connection.baseUrl)) {
+                throw Error('connection_changed')
+              }
             }
             apiKey = loaded.apiKey
+            // P4R6-7: Revalidate active connection, endpoint, and credential generation before every paginated discovery request.
+            beforePage = () => {
+              if (connections.credentialGeneration(connId) !== preCredGen) throw Error('connection_changed')
+              const liveConn = connections.listConnections().find(c => c.id === connId)
+              if (
+                !liveConn ||
+                liveConn.state !== 'active' ||
+                liveConn.provider !== p.connection.provider ||
+                !sameCompatBaseUrl(p.connection.provider, liveConn.baseUrl, loaded.connection.baseUrl)
+              ) {
+                throw Error('connection_changed')
+              }
+            }
           }
           const result = await probeProviderConnection(
             {
@@ -2195,6 +2295,7 @@ export class Workspace {
               apiKey,
               codexModels: this.codexModels ? (sig => this.codexModels!(sig ?? AbortSignal.timeout(15_000))) : undefined,
               claudeExecutable: this.claudeExecutable,
+              beforePage,
             },
             this.shutdown,
           )
@@ -2622,9 +2723,11 @@ export class Workspace {
           target: p.target,
           ...(distinctReasoning ? { reasoningTarget: distinctReasoning } : {}),
         }
-        // P4R5-2: Synchronously capture session configs & auth epochs BEFORE the first await
-        // so replacing a session key while Claude verification or keychain load is pending
-        // can never silently admit the batch under the replacement credential!
+        // P4R5-2 + P4R6-1: Synchronously capture credential generations (for BOTH session & remembered
+        // connections), session configs, & auth epochs BEFORE the first await so replacing ANY
+        // participating credential while keychain load or Claude verification is pending can NEVER
+        // silently admit the batch under the replacement credential!
+        const preCredGens = this.captureCredentialGenerations([p.target, distinctReasoning])
         const preCodexEpoch = connections.getCodexAuthEpoch()
         const preClaudeEpoch = connections.getClaudeAuthEpoch()
         const preSessionFields = p.target.credential === 'session' ? connections.snapshotConfig(p.target) : undefined
@@ -2649,6 +2752,7 @@ export class Workspace {
             if (needsClaude && connections.getClaudeAuthEpoch() !== preClaudeEpoch) throw Error('connection_changed')
             const claudeFp = needsClaude ? await this.resolveClaudeAccountFingerprint() : undefined
             const effectiveClaudeEpoch = needsClaude ? connections.getClaudeAuthEpoch() : preClaudeEpoch
+            this.assertCredentialGenerations(preCredGens)
             this.consent(p.target, p.reasoningTarget)
             if (needsCodex && connections.getCodexAuthEpoch() !== preCodexEpoch) throw Error('connection_changed')
             if (preSessionFields) {
@@ -2750,9 +2854,11 @@ export class Workspace {
             } catch { /* Engine.admit validates schemaId */ }
           }
         }
-        // P4R5-2: Synchronously capture session configs & auth epochs BEFORE the first await
-        // so replacing a session key while Claude verification or keychain load is pending
-        // can never silently admit the job under the replacement credential!
+        // P4R5-2 + P4R6-1: Synchronously capture credential generations (for BOTH session & remembered
+        // connections), session configs, & auth epochs BEFORE the first await so replacing ANY
+        // participating credential while keychain load or Claude verification is pending can NEVER
+        // silently admit the job under the replacement credential!
+        const preCredGens = this.captureCredentialGenerations([target, distinctReasoning])
         const preCodexEpoch = connections.getCodexAuthEpoch()
         const preClaudeEpoch = connections.getClaudeAuthEpoch()
         const preSessionFields = target.credential === 'session' ? connections.snapshotConfig(target) : undefined
@@ -2779,6 +2885,7 @@ export class Workspace {
             if (needsClaude && connections.getClaudeAuthEpoch() !== preClaudeEpoch) throw Error('connection_changed')
             const claudeFp = needsClaude ? await this.resolveClaudeAccountFingerprint() : undefined
             const effectiveClaudeEpoch = needsClaude ? connections.getClaudeAuthEpoch() : preClaudeEpoch
+            this.assertCredentialGenerations(preCredGens)
             this.consent(admitInput.target, admitInput.reasoningTarget)
             if (needsCodex && connections.getCodexAuthEpoch() !== preCodexEpoch) throw Error('connection_changed')
             if (preSessionFields) {
@@ -2909,6 +3016,7 @@ export class Workspace {
           }
         }
         const effective = checkResumeTargets()
+        const preCredGens = this.captureCredentialGenerations([effective.fields, effective.reasoning])
         const preCodexEpoch = connections.getCodexAuthEpoch()
         const preClaudeEpoch = connections.getClaudeAuthEpoch()
         const loadOpts = { allowHistoricalTarget: effective.historical }
@@ -2954,6 +3062,7 @@ export class Workspace {
             if (needsClaude && connections.getClaudeAuthEpoch() !== preClaudeEpoch) throw Error('connection_changed')
             const claudeFp = needsClaude ? await this.resolveClaudeAccountFingerprint() : undefined
             const effectiveClaudeEpoch = needsClaude ? connections.getClaudeAuthEpoch() : preClaudeEpoch
+            this.assertCredentialGenerations(preCredGens)
             checkResumeTargets(effective.selectionId, effective.controlVersion)
             if (needsCodex && connections.getCodexAuthEpoch() !== preCodexEpoch) throw Error('connection_changed')
             if (preSessionFields) {
@@ -3206,8 +3315,18 @@ export class Workspace {
           }
           const batchCodexEpoch = connections.getCodexAuthEpoch()
           const preBatchClaudeEpoch = connections.getClaudeAuthEpoch()
+          // P4R6-1: Synchronously capture per-connection credential generations across ALL participating
+          // members (both session & remembered) BEFORE the first async load so mid-flight replacements abort!
+          const batchCredGens = new Map<string, number>()
           for (const entry of prepared) {
             if (entry.kind !== 'ready') continue
+            batchCredGens.set(entry.effective.fields.id, connections.credentialGeneration(entry.effective.fields.id))
+            if (entry.effective.reasoning) {
+              batchCredGens.set(
+                entry.effective.reasoning.id,
+                connections.credentialGeneration(entry.effective.reasoning.id),
+              )
+            }
             captureSyncConnCredential(entry.effective.fields, entry.effective.historical)
             if (entry.effective.reasoning) {
               captureSyncConnCredential(entry.effective.reasoning, entry.effective.historical)
@@ -3250,6 +3369,10 @@ export class Workspace {
             allowHistorical: boolean,
           ): Promise<ModelConfig | undefined> => {
             if (batchConnError.has(t.id)) throw batchConnError.get(t.id)
+            const expectedGen = batchCredGens.get(t.id)
+            if (expectedGen === undefined || connections.credentialGeneration(t.id) !== expectedGen) {
+              throw Error('connection_changed')
+            }
             const pinned = batchCredByConnId.get(t.id)
             if (!pinned) throw Error('connection_changed')
             const loadOpts = { allowHistoricalTarget: allowHistorical }
@@ -3447,6 +3570,7 @@ export class Workspace {
           }
         }
         const effective = checkResumeTargets()
+        const preCredGens = this.captureCredentialGenerations([effective.fields, effective.reasoning])
         const preCodexEpoch = connections.getCodexAuthEpoch()
         const preClaudeEpoch = connections.getClaudeAuthEpoch()
         const loadOpts = { allowHistoricalTarget: effective.historical }
@@ -3485,6 +3609,7 @@ export class Workspace {
             if (needsClaude && connections.getClaudeAuthEpoch() !== preClaudeEpoch) throw Error('connection_changed')
             const claudeFp = needsClaude ? await this.resolveClaudeAccountFingerprint() : undefined
             const effectiveClaudeEpoch = needsClaude ? connections.getClaudeAuthEpoch() : preClaudeEpoch
+            this.assertCredentialGenerations(preCredGens)
             checkResumeTargets(effective.selectionId)
             if (needsCodex && connections.getCodexAuthEpoch() !== preCodexEpoch) throw Error('connection_changed')
             if (preSessionFields) {

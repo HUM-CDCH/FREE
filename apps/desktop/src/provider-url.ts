@@ -240,3 +240,21 @@ export function canonicalizeStoredBaseUrlForCompat(provider: string, storedUrl: 
   const strippedPath = stripProviderApiSuffix(provider, pathRes.pathname)
   return `${rawParsed.origin}${strippedPath}` === canonRes.baseUrl ? canonRes.baseUrl : null
 }
+
+/**
+ * Compatibility-aware provider endpoint equality shared by Desktop backend (`connections.ts`,
+ * `batch.ts`, `engine.ts`, `workspace.ts`, `server.ts`) and UI (`ui/session.ts`, `ui/App.tsx`).
+ * Matches exact strings or approved RFC 3986 percent-encoding legacy variants (e.g. `%3b` vs `%3B`)
+ * while strictly distinguishing semantically different endpoints (e.g. literal `;` vs `%3B`).
+ */
+export function sameCompatBaseUrl(
+  provider: string,
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  if (a === b) return true
+  if (typeof a !== 'string' || typeof b !== 'string') return false
+  const ca = canonicalizeStoredBaseUrlForCompat(provider, a)
+  const cb = canonicalizeStoredBaseUrlForCompat(provider, b)
+  return ca !== null && cb !== null && ca === cb
+}

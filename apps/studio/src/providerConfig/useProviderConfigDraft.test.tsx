@@ -275,4 +275,44 @@ describe('failed browser credential removal retries (P4R5-12 & P4R5-13)', () => 
     expect(result.current.pendingKeyRemovals.has(COMPAT_ID)).toBe(true)
     expect(result.current.buildApplyKeys(result.current.draft!).removedKeys).toEqual([COMPAT_ID])
   })
+
+  it('P4R6-4 & P4R6-9: initializes with persisted pendingKeyRemovals and derives implicit deletions from saved config even when keyStates is empty', () => {
+    const initial: ModelConfig = {
+      connections: [
+        { id: OPENAI_ID, name: 'OpenAI', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
+        { id: COMPAT_ID, name: 'Gateway A', provider: 'openai-compatible', baseUrl: 'https://a.example/v1', hasKey: true },
+      ],
+      routes: { schemaSuggestion: null, interaction: null },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    }
+    // Simulate blocked storage during editor init: keyStates is completely empty!
+    const { result } = renderHook(() =>
+      useProviderConfigDraft({
+        accountId: 'acct',
+        providers: PROVIDERS,
+        scheduleProbe: vi.fn(),
+        cancelProbe: vi.fn(),
+        disposeProbe: vi.fn(),
+        keyStates: {},
+      }),
+    )
+
+    // P4R6-4: Hydrating pendingKeyRemovals on reopen restores dirty + Apply retry immediately.
+    act(() => result.current.initialize(initial, undefined, [OPENAI_ID]))
+    expect(result.current.dirty).toBe(true)
+    expect(result.current.hasDraftChanges).toBe(false)
+    expect(result.current.pendingKeyRemovals.has(OPENAI_ID)).toBe(true)
+    expect(result.current.buildApplyKeys(result.current.draft!).removedKeys).toEqual([OPENAI_ID])
+
+    // P4R6-9: With empty keyStates, deleting OR re-addressing a connection with saved hasKey: true STILL emits removedKeys!
+    act(() => result.current.initialize(initial))
+    act(() => result.current.updateConnection(COMPAT_ID, { baseUrl: 'https://b.example/v1' }))
+    expect(result.current.buildApplyKeys(result.current.draft!).removedKeys).toEqual([COMPAT_ID])
+
+    act(() => result.current.initialize(initial))
+    act(() => result.current.removeConnection(COMPAT_ID))
+    expect(result.current.buildApplyKeys(result.current.draft!).removedKeys).toEqual([COMPAT_ID])
+  })
 })

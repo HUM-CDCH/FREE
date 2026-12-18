@@ -66,6 +66,7 @@ const {
   buildResumeConsentParams,
   buildResumeConsentSend,
   executeBatchResume,
+  isTargetRecoverable,
   jobTargetsMatchLive,
   needsResumeConsent,
   resolveAdmitTargets,
@@ -77,6 +78,7 @@ const {
   destination,
   effectiveRoleTarget,
   extractDestinations,
+  sameTarget,
 } = await import('../ui/session.ts')
 
 const CONN_OPENAI = '11111111-1111-4111-8111-111111111101'
@@ -1912,6 +1914,208 @@ test('P4R5-4 & P4R5-8: SavedConnectionsSection Use for all passes replaceSeparat
     method: 'assign',
     params: { extract: CONN_OLLAMA },
   })
+})
+
+test('P4R6-8: sameTarget, isTargetRecoverable, BatchConsentDialog, executeBatchResume, and resolveDesktopTarget treat historical %3b and canonical %3B endpoints as unchanged while rejecting literal ;', async () => {
+  const CONN_TENANT = '11111111-1111-4111-8111-111111111199'
+  const legacyTarget: Target = {
+    id: CONN_TENANT,
+    provider: 'openai-compatible',
+    model: 'tenant-model',
+    baseUrl: 'https://example.test/tenant%3bblue/v1',
+    credential: 'remembered',
+    contextTokens: 64_000,
+    maxTokens: 8_192,
+  }
+  const canonicalTarget: Target = {
+    ...legacyTarget,
+    baseUrl: 'https://example.test/tenant%3Bblue/v1',
+  }
+  const literalSemicolonTarget: Target = {
+    ...legacyTarget,
+    baseUrl: 'https://example.test/tenant;blue/v1',
+  }
+
+  // 1. sameTarget & resolveDesktopTarget accept %3b <-> %3B and reject literal ;
+  assert.equal(sameTarget(canonicalTarget, legacyTarget), true)
+  assert.equal(sameTarget(canonicalTarget, literalSemicolonTarget), false)
+
+  const wsCanonicalLive = makeWorkspace({
+    connections: [canonicalTarget],
+    connectionRecords: [
+      { id: CONN_TENANT, name: 'Tenant GW', provider: 'openai-compatible', baseUrl: canonicalTarget.baseUrl, credential: 'remembered', state: 'active' },
+    ],
+    roles: { extract: canonicalTarget, fields: canonicalTarget, chat: canonicalTarget, schema: canonicalTarget },
+  })
+  assert.equal(
+    resolveDesktopTarget(wsCanonicalLive, encodeDesktopTargetDescriptorKey(legacyTarget))?.baseUrl,
+    canonicalTarget.baseUrl,
+  )
+  assert.equal(
+    resolveDesktopTarget(wsCanonicalLive, encodeDesktopTargetDescriptorKey(literalSemicolonTarget)),
+    undefined,
+  )
+
+  // 2. Live route switched to Ollama while canonical %3B connection remains active:
+  //    historical %3b batch job MUST stay recoverable (NOT marked removed / NOT forced into cleanRestart: true)!
+  const pausedLegacyJob: DesktopJobSummary = {
+    id: JOB_1,
+    documentId: DOC_1,
+    extractionSchemaId: SCHEMA_ID,
+    schemaRevisionNumber: 1,
+    schemaRecordScope: 'records',
+    schemaRecordDescription: 'Archival ledger',
+    schemaName: 'Ledger Template',
+    state: 'paused',
+    intent: 'PAUSE',
+    version: 1,
+    controlVersion: 2,
+    createdAt: '2026-12-16T09:00:00.000Z',
+    error: null,
+    unknown: 0,
+    total: 4,
+    saved: 2,
+    reviewed: false,
+    inputs: {
+      mode: 'batch',
+      batchId: BATCH_1,
+      projectId: PROJECT_ID,
+      schemaRevisionId: REV_1,
+      sourceRevisionId: SRC_REV_1,
+      sourceName: 'folio-01.pdf',
+      target: legacyTarget,
+    },
+  }
+  const wsSwitchedLive = makeWorkspace({
+    jobs: [pausedLegacyJob],
+    connections: [TARGET_ALT, canonicalTarget],
+    connectionRecords: [
+      { id: CONN_OLLAMA, name: 'Local Ollama', provider: 'ollama', baseUrl: TARGET_ALT.baseUrl, credential: 'none', state: 'active' },
+      { id: CONN_TENANT, name: 'Tenant GW', provider: 'openai-compatible', baseUrl: canonicalTarget.baseUrl, credential: 'remembered', state: 'active' },
+    ],
+    roles: { extract: TARGET_ALT, fields: TARGET_ALT, chat: TARGET_ALT, schema: TARGET_ALT },
+  })
+
+  assert.equal(isTargetRecoverable(wsSwitchedLive, legacyTarget), true)
+  assert.equal(isTargetRecoverable(wsSwitchedLive, literalSemicolonTarget), false)
+
+  const summary = buildBatchConsentSummary(
+    {
+      kind: 'resume',
+      schemaRevisionId: REV_1,
+      strategy: 'CATALOG',
+      sourceDocumentIds: [DOC_1],
+      batch: {
+        batchExtractionId: BATCH_1,
+        projectContextId: PROJECT_ID,
+        schemaRevisionId: REV_1,
+        extractionSchemaId: SCHEMA_ID,
+        extractionSchemaName: 'Ledger Template',
+        schemaRevisionNumber: 1,
+        strategy: 'CATALOG',
+        createdAt: '2026-12-16T09:00:00.000Z',
+        members: [
+          {
+            extractionId: JOB_1,
+            sourceDocumentId: DOC_1,
+            sourceRepresentationRevisionId: SRC_REV_1,
+            sourceDocumentName: 'folio-01.pdf',
+            executionStatus: 'PAUSED',
+            reviewed: false,
+            extractedValueCount: 2,
+          },
+        ],
+      } as never,
+    },
+    wsSwitchedLive,
+  )
+  assert.equal(summary.mismatchedCount, 1)
+  assert.equal(summary.unrecoverableOriginalCount, 0, 'Historical %3b job must remain recoverable against canonical %3B connection')
+  assert.equal(summary.destinations[0]!.recoverable, true)
+
+  // BatchConsentDialog enables Confirm using the original destination without forcing switchToCurrentTarget / cleanRestart.
+  const dom = await setupJsdom()
+  const root = dom.createRoot(dom.container)
+  let resolved: { confirmed: boolean; switchToCurrentTarget: boolean } | null = null
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: wsSwitchedLive,
+              work: async () => true,
+              busy: '',
+              error: '',
+              notice: '',
+              connect: () => {},
+            },
+          },
+          React.createElement(BatchConsentDialog, {
+            summary,
+            currentTarget: TARGET_ALT,
+            onResolve: res => { resolved = res },
+          }),
+        ),
+      )
+    })
+    await flushTicks(3)
+    assert.doesNotMatch(dom.container.textContent ?? '', /\(removed\)/)
+    const confirmBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('Resume 1 document')) as HTMLButtonElement
+    assert.ok(confirmBtn && !confirmBtn.disabled, 'Confirm button must remain enabled for recoverable %3b original destination')
+    await act(async () => { confirmBtn.click() })
+    assert.equal(resolved?.confirmed, true)
+    assert.equal(resolved?.switchToCurrentTarget, false)
+  } finally {
+    await act(async () => { root.unmount() })
+    dom.cleanup()
+  }
+
+  // executeBatchResume submits confirmedOriginalTarget: true without cleanRestart: true.
+  const resumePayloads: Array<{ items: Array<Record<string, unknown>> }> = []
+  const execRes = await executeBatchResume({
+    workspace: wsSwitchedLive,
+    decision: {
+      batchId: BATCH_1,
+      confirmedUnknown: false,
+      switchToCurrentTarget: false,
+      consentedJobs: summary.resumableJobs,
+    },
+    callResumeBatch: async params => {
+      resumePayloads.push(params as unknown as { items: Array<Record<string, unknown>> })
+      return { results: [{ id: JOB_1, documentId: DOC_1, ok: true }] }
+    },
+  })
+  assert.deepEqual(execRes.resumed, [JOB_1])
+  assert.deepEqual(execRes.skippedChanged, [])
+  assert.equal(resumePayloads[0]!.items[0]!.confirmedOriginalTarget, true)
+  assert.equal(resumePayloads[0]!.items[0]!.cleanRestart, undefined)
+
+  // 3. When canonical %3B IS the current live route, summary reports 0 mismatches (no forced switch).
+  const wsSameLive = { ...wsCanonicalLive, jobs: [pausedLegacyJob] }
+  const sameSummary = buildBatchConsentSummary(
+    {
+      kind: 'resume',
+      schemaRevisionId: REV_1,
+      strategy: 'CATALOG',
+      sourceDocumentIds: [DOC_1],
+      batch: {
+        batchExtractionId: BATCH_1,
+        projectContextId: PROJECT_ID,
+        schemaRevisionId: REV_1,
+        extractionSchemaId: SCHEMA_ID,
+        extractionSchemaName: 'Ledger Template',
+        schemaRevisionNumber: 1,
+        strategy: 'CATALOG',
+        createdAt: '2026-12-16T09:00:00.000Z',
+        members: [{ extractionId: JOB_1, sourceDocumentId: DOC_1, sourceRepresentationRevisionId: SRC_REV_1, sourceDocumentName: 'folio-01.pdf', executionStatus: 'PAUSED', reviewed: false, extractedValueCount: 2 }],
+      } as never,
+    },
+    wsSameLive,
+  )
+  assert.equal(sameSummary.mismatchedCount, 0)
+  assert.equal(sameSummary.unrecoverableOriginalCount, 0)
 })
 
 test('P4R3-16: editor-scope Codex monitor refreshes ALL Codex connections across tab switches and shared-account sign-out', async () => {

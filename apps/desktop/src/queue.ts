@@ -584,6 +584,50 @@ export class Queue {
     })
   }
 
+  /**
+   * P4R6-3: Returns the pre-restore checkpoint version floor recorded by backup/restore for a
+   * suspended restored job (`0` for ordinary non-restored jobs).
+   */
+  restoredCleanFloor(jobId: string): number {
+    try {
+      const hasPref = !!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get()
+      if (!hasPref) return 0
+      const row = this.db.prepare("SELECT value FROM preference WHERE key='restoredCleanFloor'").get() as
+        | { value?: string }
+        | undefined
+      if (!row || typeof row.value !== 'string') return 0
+      const parsed = JSON.parse(row.value) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 0
+      const val = (parsed as Record<string, unknown>)[jobId]
+      return typeof val === 'number' && Number.isSafeInteger(val) && val > 0 ? val : 0
+    } catch {
+      return 0
+    }
+  }
+
+  private clearRestoredCleanFloorInTx(jobId: string): void {
+    try {
+      const hasPref = !!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get()
+      if (!hasPref) return
+      const row = this.db.prepare("SELECT value FROM preference WHERE key='restoredCleanFloor'").get() as
+        | { value?: string }
+        | undefined
+      if (!row || typeof row.value !== 'string') return
+      const parsed = JSON.parse(row.value) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      const map = parsed as Record<string, unknown>
+      if (!(jobId in map)) return
+      delete map[jobId]
+      if (Object.keys(map).length === 0) {
+        this.db.prepare("DELETE FROM preference WHERE key='restoredCleanFloor'").run()
+      } else {
+        this.db
+          .prepare("UPDATE preference SET value=? WHERE key='restoredCleanFloor'")
+          .run(JSON.stringify(map))
+      }
+    } catch { /* ignore malformed preference */ }
+  }
+
   adoptSelection(
     id: string,
     expectedVersion: number,
@@ -618,7 +662,8 @@ export class Queue {
         stagedRow.inputs.cleanRestartAfterVersion > 0
           ? stagedRow.inputs.cleanRestartAfterVersion
           : 0
-      const cleanFloor = Math.max(headFloor, stagedFloor)
+      const restoredFloor = this.restoredCleanFloor(id)
+      const cleanFloor = Math.max(headFloor, stagedFloor, restoredFloor)
       const hasPostRestartSnapshot = head.version > cleanFloor
       if (!hasPostRestartSnapshot && reprocessValueIds.length > 0) {
         throw Error('selection_invalid')
@@ -635,6 +680,16 @@ export class Queue {
           "SELECT 1 FROM job WHERE source=? AND id<>? AND state NOT IN ('complete','stopped') LIMIT 1",
         ).get(head.inputs.sourceRevisionId, id)
         if (conflict) throw Error('control_conflict')
+      }
+      if (stagedRow && cleanFloor > stagedFloor) {
+        const nextInputs = { ...stagedRow.inputs, cleanRestartAfterVersion: cleanFloor } as typeof stagedRow.inputs
+        delete nextInputs.cleanRestart
+        this.db
+          .prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?')
+          .run(json(nextInputs), id, selectionId)
+      }
+      if (restoredFloor > 0) {
+        this.clearRestoredCleanFloorInTx(id)
       }
       this.db.prepare('UPDATE selection SET historicalSnapshot=?,reprocessValueIds=? WHERE job=? AND id=?')
         .run(hasPostRestartSnapshot ? head.version : null, JSON.stringify([...reprocessValueIds]), id, selectionId)
@@ -680,7 +735,7 @@ export class Queue {
     },
   ) {
     this.write(() => {
-      const { state, inputs, pendingSelection, controlVersion } = this.get(id)
+      const { state, version, inputs, pendingSelection, controlVersion } = this.get(id)
       if (opts?.expectedControlVersion !== undefined && controlVersion !== opts.expectedControlVersion) {
         throw Error('control_conflict')
       }
@@ -698,23 +753,39 @@ export class Queue {
         const nextOrd = Number(
           this.db.prepare('SELECT coalesce(max(ordinal),0)+1 AS n FROM selection WHERE job=?').get(id)!.n,
         )
-        // P4R2-10 + P4R4-13: Preserve pending adoption metadata (historicalSnapshot & reprocessValueIds)
+        const restoredFloor = this.restoredCleanFloor(id)
+        const changedFloor =
+          typeof changed.cleanRestartAfterVersion === 'number' &&
+          Number.isSafeInteger(changed.cleanRestartAfterVersion) &&
+          changed.cleanRestartAfterVersion > 0
+            ? changed.cleanRestartAfterVersion
+            : 0
+        const effectiveFloor = Math.max(changedFloor, restoredFloor)
+        const persistedChanged =
+          effectiveFloor > changedFloor
+            ? ({ ...changed, cleanRestartAfterVersion: effectiveFloor } as typeof changed)
+            : changed
+        // P4R2-10 + P4R4-13 + P4R6-3: Preserve pending adoption metadata (historicalSnapshot & reprocessValueIds)
         // across single-role target changes, EXCEPT when the researcher chose a clean replacement restart
-        // (`cleanRestart: true`), which clears historical adoption metadata and prior checkpoint reuse.
-        const prevSel = opts?.cleanRestart === true ? null : this.selection(id, inputs.selectionId)
+        // (`cleanRestart: true`) or when replacing a restored suspended job's destination.
+        const isCleanBoundary = opts?.cleanRestart === true || (restoredFloor > 0 && version <= restoredFloor)
+        const prevSel = isCleanBoundary ? null : this.selection(id, inputs.selectionId)
         const carryHistorical = prevSel && prevSel.historicalSnapshot !== null ? prevSel.historicalSnapshot : null
         const carryReprocess = prevSel && prevSel.reprocessValueIds.length > 0 ? prevSel.reprocessValueIds : []
         const now = new Date().toISOString()
         this.db.prepare(`INSERT INTO selection(job,id,ordinal,createdAt,historicalSnapshot,reprocessValueIds,inputs)
           VALUES(?,?,?,?,?,?,?)`).run(
           id,
-          changed.selectionId,
+          persistedChanged.selectionId,
           nextOrd,
           now,
           carryHistorical,
           JSON.stringify(carryReprocess),
-          json(changed),
+          json(persistedChanged),
         )
+        if (restoredFloor > 0) {
+          this.clearRestoredCleanFloorInTx(id)
+        }
       }
       if (clearUnknown === true)
         this.db.prepare('UPDATE call SET answered=1 WHERE job=? AND answered=0').run(id)
