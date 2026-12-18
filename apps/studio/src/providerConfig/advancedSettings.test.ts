@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { METHOD_MESSAGES, REFERENCE_ARTICLE } from 'extraction/extraction-method'
+import { METHOD_MESSAGES, REFERENCE_ARTICLE, type ArticleSettings } from 'extraction/extraction-method'
 import {
   ARTICLE_SECTIONS, effectiveSummary, orderedArticle, orderedCatalog, resolvedExtractionMethod, settingsDelta,
   STARTING_POINTS, unavailableReason, withStartingPoint,
@@ -19,9 +19,10 @@ describe('current Article controls', () => {
   })
 
   it('omits unset factors and keeps a stable key order', () => {
-    const { document_overflow, batches_version, ...preferences } = REFERENCE_ARTICLE
+    const { document_overflow, batches_version, row_blocks, ...preferences } = REFERENCE_ARTICLE
     expect(document_overflow).toBe('batches')
     expect(batches_version).toBe(2)
+    expect(row_blocks).toBe('auto')
     const on = orderedArticle({ ...preferences, context: 'bounded', grouping: 'structural' })
     expect(Object.keys(orderedArticle({ ...on, grouping: undefined }))).toEqual(Object.keys(preferences).filter(key => key !== 'reading'))
     expect(orderedArticle(Object.fromEntries(Object.entries(REFERENCE_ARTICLE).reverse()))).toEqual(preferences)
@@ -69,6 +70,7 @@ it('preserves admitted Article batches_version=2 pins on unchanged saves across 
     { article: { ...REFERENCE_ARTICLE } },
   )
   expect('article' in fullToBounded.settings && fullToBounded.settings.article.batches_version).toBeUndefined()
+  expect('article' in fullToBounded.settings && fullToBounded.settings.article.row_blocks).toBeUndefined()
   const boundedToFull = resolvedExtractionMethod(
     models,
     { article: fullBase },
@@ -76,6 +78,49 @@ it('preserves admitted Article batches_version=2 pins on unchanged saves across 
     { article: { ...fullBase, context: 'bounded' as const, document_overflow: 'batches' as const, batches_version: 2 as const } },
   )
   expect('article' in boundedToFull.settings && boundedToFull.settings.article.batches_version).toBe(2)
+  expect('article' in boundedToFull.settings && boundedToFull.settings.article.row_blocks).toBe('auto')
+})
+
+it('preserves prior.row_blocks (auto or omitted) on Change inputs / Adopt in the same reader regime', () => {
+  const models = { fields: 'default', reasoning: 'default' }
+  const fullBase = {
+    context: REFERENCE_ARTICLE.context,
+    context_tokens: REFERENCE_ARTICLE.context_tokens,
+    overlap_passages: REFERENCE_ARTICLE.overlap_passages,
+    grounding: REFERENCE_ARTICLE.grounding,
+    grounding_overflow: REFERENCE_ARTICLE.grounding_overflow,
+  }
+  // 1) Historical source_spans admission without row_blocks (v2 or v1): unchanged save & unrelated edit omit row_blocks.
+  const histV2 = { article: { ...fullBase, reading: 'source_spans' as const, document_overflow: 'batches' as const, batches_version: 2 as const } }
+  const histV1 = { article: { ...fullBase, reading: 'source_spans' as const, document_overflow: 'batches' as const } }
+  const historicalCases: { article: ArticleSettings }[] = [histV2, histV1]
+  for (const previous of historicalCases) {
+    const unchanged = resolvedExtractionMethod(models, { article: fullBase }, 'ARTICLE', previous)
+    expect('article' in unchanged.settings && unchanged.settings.article).toEqual(previous.article)
+    expect('article' in unchanged.settings && 'row_blocks' in unchanged.settings.article).toBe(false)
+    const edited = resolvedExtractionMethod(models, { article: { ...fullBase, grounding_overflow: undefined } }, 'ARTICLE', previous)
+    expect('article' in edited.settings && 'row_blocks' in edited.settings.article).toBe(false)
+    expect('article' in edited.settings && edited.settings.article.batches_version).toBe(previous.article.batches_version)
+  }
+  // 2) Current REFERENCE_ARTICLE with row_blocks='auto': unchanged save & unrelated edit preserve row_blocks='auto'.
+  const currentSaved = resolvedExtractionMethod(models, { article: fullBase }, 'ARTICLE', { article: REFERENCE_ARTICLE })
+  expect('article' in currentSaved.settings && currentSaved.settings.article).toEqual(REFERENCE_ARTICLE)
+  const currentEdited = resolvedExtractionMethod(models, { article: { ...fullBase, grounding_overflow: undefined } }, 'ARTICLE', { article: REFERENCE_ARTICLE })
+  expect('article' in currentEdited.settings && currentEdited.settings.article.row_blocks).toBe('auto')
+  // 3) NuExtract admission without reading/row_blocks: keeps both omitted.
+  const nuPrev = { article: { ...fullBase, document_overflow: 'batches' as const, batches_version: 2 as const } }
+  const nuResolved = resolvedExtractionMethod(models, { article: fullBase }, 'ARTICLE', nuPrev)
+  expect('article' in nuResolved.settings && nuResolved.settings.article.reading).toBeUndefined()
+  expect('article' in nuResolved.settings && nuResolved.settings.article.row_blocks).toBeUndefined()
+  // 4) Switching from full source_spans with row_blocks='auto' to grounding='spans' clears row_blocks and batches_version.
+  const toSpans = resolvedExtractionMethod(
+    models,
+    { article: { ...fullBase, grounding: 'spans' as const } },
+    'ARTICLE',
+    { article: REFERENCE_ARTICLE },
+  )
+  expect('article' in toSpans.settings && toSpans.settings.article.batches_version).toBeUndefined()
+  expect('article' in toSpans.settings && toSpans.settings.article.row_blocks).toBeUndefined()
 })
 
 it('preserves admitted Article batches_version=2 across unrelated control edits within the same reader regime (R8-12)', () => {

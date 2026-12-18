@@ -5,6 +5,7 @@ The types below and their docstrings state it. The backends beside this module
 decision, and this module never imports them, so an adapter can be read without the stage that registers it.
 """
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -34,6 +35,7 @@ DEFAULT_URL = os.environ.get("KEI_VLLM_URL", "http://localhost:8000/v1/chat/comp
 # hybrid 4: repeated empty artwork can retry once with real page context; only text owned by the original
 # artwork is accepted. Surya full-page scans retain their previous policy.
 # hybrid 5: reject a table crop whose picture appears only in the Markdown export.
+# hybrid 6: per-page selective OCR routing for mixed native/scan PDFs and post-Docling table/page escalation.
 # surya 1: OCR HTML exported as UTF-8; a guessed encoding could read superscripts (cm⁻¹) as Shift JIS.
 # surya 2: an input whose full-page generation produced looping or token-capped text and whose final recognition
 # holds no text (before artwork ownership filtering) is incomplete, not an empty success. Hybrid recipes record it.
@@ -41,7 +43,8 @@ DEFAULT_URL = os.environ.get("KEI_VLLM_URL", "http://localhost:8000/v1/chat/comp
 # native 6: retain native cells absorbed by pictures; exclude text wholly outside a PDF object's clip.
 # native 7: preserve text-clipping documents and visible glyphs even when their Unicode is space-like.
 # native 8: exclude a rejected table's rich fallback paragraphs before OCR, preserving its caption.
-TEXT_RULES: dict[str, int] = {"native": 8, "hybrid": 5, "surya": 2}
+# native 9: per-page clipped-form filtering, missing-page failure placeholders, and in-memory /Pages cycle repair.
+TEXT_RULES: dict[str, int] = {"native": 9, "hybrid": 6, "surya": 2}
 # The RunParams fields each transcriber kind honours beyond pdf, model, url, cut, layout_model, crop_dpi, pages and
 # debug_dir: every adapter's `knobs`, and what the API lists per model without constructing an adapter.
 TRANSCRIBER_KNOBS: dict[str, frozenset[str]] = {
@@ -108,10 +111,23 @@ class Execution:
     ingest: dict | None = None               # the requested IngestConfig settings; None for defaults and native runs
     ocr_regions: tuple[OcrRegion, ...] = ()   # hybrid only: native text plus these image/form crops
     ocr_text: bool = False                    # hybrid only: also OCR native blocks with undecodable glyphs
+    ocr_pages: tuple[int, ...] = ()           # hybrid only: PDF pages routed whole-page to OCR
     # The run's input ordinals (first, last) one transcriber call is given: the OCR stage transcribes a run batch by
     # batch (`kei_exp.kie.stages.ocr.transcribe`). Its crops are exactly those inputs; whole pages, the pages at
     # those positions of `pages`. Records, events and messages number every input by its run ordinal. None: all.
     batch: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class OcrFallback:
+    """OCR server config for lazy post-Docling escalation from a native execution."""
+    model: str
+    url: str
+    crop_dpi: int = 250
+    max_image_size: int | None = None
+    max_output_tokens: int | None = None
+    stream: bool = False
+    probe: Callable[[Execution], None] | None = None
 
 
 class ConversionError(RuntimeError):

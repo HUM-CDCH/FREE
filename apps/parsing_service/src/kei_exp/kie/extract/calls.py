@@ -104,12 +104,29 @@ def complete(chat: Chat | Router, *, stage: str, record: int | None, system: str
     its number, for a durable run's capture identity, and `page` the page it reads, for the call's priority
     (`durable.CapturePlanner.complete`); nothing else reads them."""
     runtime = chat.runtime if isinstance(chat, Router) else None
+    scheduler = chat.scheduler if isinstance(chat, Router) else None
+    if runtime is None and scheduler is None:
+        from kei_exp.kie.extract.scheduler import active_scheduler
+        scheduler = active_scheduler(chat)
     if isinstance(chat, Router):
         chat = chat.for_stage(stage)
     if runtime is not None:
         return runtime.complete(chat, stage=stage, record=record, system=system, user=user,
                                 schema=schema, max_tokens=max_tokens, counter=counter,
                                 minimum_reply_tokens=minimum_reply_tokens, unit=unit, page=page, source_only=source_only)
+    if scheduler is not None:
+        return scheduler.complete(chat, stage=stage, record=record, system=system, user=user,
+                                  schema=schema, max_tokens=max_tokens, counter=counter,
+                                  minimum_reply_tokens=minimum_reply_tokens, unit=unit, page=page,
+                                  require_object=require_object, source_only=source_only)
+    return execute_local(chat, stage=stage, record=record, system=system, user=user, schema=schema,
+                         max_tokens=max_tokens, counter=counter, require_object=require_object)
+
+
+def execute_local(chat: Chat, *, stage: str, record: int | None, system: str, user: str, schema: dict,
+                  max_tokens: int | None = None, counter: TokenCounter | None = None,
+                  require_object: bool = False) -> tuple[Any, list[Call]]:
+    """Execute one non-durable model call with its OTel span."""
     # Errors can quote source text or a provider's credentials. Capture only their type, including exceptions the
     # OTel context manager would otherwise record automatically; raw model replies have their own capture below.
     with _TRACER.start_as_current_span(stage, attributes={"openinference.span.kind": "LLM",

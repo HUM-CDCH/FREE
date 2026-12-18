@@ -20,15 +20,15 @@ from pathlib import Path
 from kei_exp.kie.extract.assembly import (ARTICLE_VERSION, GroundingResult, artifact, document_values, field_batches, ground_records,
                                           grounding_accounting, link_json)
 from kei_exp.kie.extract.calls import TRUNCATED_REPLY, Call
-from kei_exp.kie.extract.contexts import (GROUPING_VERSION, Context, assemble_document, halves, partition,
-                                          sharing, value_disagreements)
+from kei_exp.kie.extract.contexts import (GROUPING_VERSION, Context, assemble_document, halves, localize_node_contexts,
+                                          partition, sharing, value_disagreements)
 from kei_exp.kie.extract.durable import Boundary, NeedsCall
 from kei_exp.kie.extract.derived import derived_fields, without_derived
 from kei_exp.kie.extract.grounding import record_scalars
 from kei_exp.kie.extract.llm import Chat
-from kei_exp.kie.extract.method import REFERENCE, ArticleOptions, LimitedCounter
+from kei_exp.kie.extract.method import REFERENCE, ArticleOptions, LimitedCounter, stop_requested
 from kei_exp.kie.extract.models import Router, supports_source_batch
-from kei_exp.kie.extract.rendering import RENDERING_VERSION, structured_source
+from kei_exp.kie.extract.rendering import RENDERING_VERSION, SPATIAL_RENDERING_VERSION, spatial_source, structured_source
 from kei_exp.kie.extract.resolution import resolve
 from kei_exp.kie.extract.routing import OVERFLOW_VERSION, value_origins
 from kei_exp.kie.extract.spans import VERSION as SPAN_GROUNDING_VERSION
@@ -51,6 +51,26 @@ class RootUnanswered(ValueError):
     """No value context returned a usable JSON object. Publishing an all-null root would read as a document that
     states nothing. The message starts `article_root_unanswered:`. A partial root can be published when at least
     one context answered, with a `call_failed` issue for each failed context."""
+
+
+class _DeadlineStop(TimeoutError):
+    """Raised internally when cooperative budget expires between grounding calls."""
+
+
+class _DeadlineChat:
+    """Wrap a Chat client to stop admitting new LLM calls once `should_stop` fires."""
+
+    def __init__(self, inner: Chat, should_stop: Callable[[], bool]):
+        self._inner = inner
+        self._should_stop = should_stop
+
+    def complete(self, *args, **kwargs):
+        if stop_requested(self._should_stop):
+            raise _DeadlineStop("deadline_partial")
+        return self._inner.complete(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
 
 
 @dataclass
@@ -102,15 +122,30 @@ def _combine_fields(readings):
     if len(readings) == 1:
         return readings[0][1]
     parts = [part for _, part in readings]
-    # The groups start with identical windows and may only refine them via contexts.halves.
-    # A reading of an unsplit parent owns every one of its terminal windows.
-    finest = {}
-    for part in parts:
-        for unit in part.value_contexts[0]:
-            key = (unit.primary[0].page, unit.primary[0].index) if unit.primary else (0, 0)
-            if key not in finest or len(unit.primary) < len(finest[key].primary):
-                finest[key] = unit
-    units = [finest[key] for key in sorted(finest)]
+    # Keep finest units while never dropping a coarser unit unless its entire primary passage set
+    # is already covered by strictly finer units (prevents KeyError on partial/interrupted halves).
+    raw_units = [unit for part in parts for unit in part.value_contexts[0]]
+    by_ids: dict[tuple[str, ...], Context] = {}
+    for unit in raw_units:
+        ids = tuple(p.id for p in unit.primary)
+        if ids not in by_ids:
+            by_ids[ids] = unit
+    ordered_candidates = sorted(
+        by_ids.values(),
+        key=lambda u: (len(u.primary), (u.primary[0].page, u.primary[0].index) if u.primary else (0, 0)),
+    )
+    kept_units: list[Context] = []
+    covered_ids: set[str] = set()
+    for unit in ordered_candidates:
+        unit_ids = {p.id for p in unit.primary}
+        if not unit_ids:
+            if not kept_units:
+                kept_units.append(unit)
+            continue
+        if not unit_ids <= covered_ids:
+            kept_units.append(unit)
+            covered_ids.update(unit_ids)
+    units = sorted(kept_units, key=lambda u: (u.primary[0].page, u.primary[0].index) if u.primary else (0, 0))
     owner = {p.id: i for i, unit in enumerate(units) for p in unit.primary}
     fields, sources, origins = {}, {}, []
     for part in parts:
@@ -118,9 +153,17 @@ def _combine_fields(readings):
         fields.update(row)
         if isinstance(row, Reading):
             sources.update(row.sources)
-        positions = [list(dict.fromkeys(owner[p.id] for p in unit.primary)) or [0] for unit in part.value_contexts[0]]
+        positions = [
+            list(dict.fromkeys(owner[p.id] for p in unit.primary if p.id in owner)) or [0]
+            for unit in part.value_contexts[0]
+        ]
         for origin in part.origins[0]:
-            locations = [{**s, "unit": i} for s in origin["sources"] for i in positions[s["unit"]]]
+            locations = [
+                {**s, "unit": i}
+                for s in origin["sources"]
+                if s["unit"] < len(positions)
+                for i in positions[s["unit"]]
+            ]
             origins.append({**origin, "sources": locations})
     lineage = any(isinstance(part.slices[0][1], Reading) for part in parts)
     root = Reading(fields, sources) if lineage else fields
@@ -139,8 +182,11 @@ def _typed_reading(answer: dict, nodes) -> tuple[dict, list[Issue]]:
 def _record_projection(passages, schema, windows, method):
     if windows:
         return windows.request(passages)
-    source = structured_source(passages) if method.rendering == "structured" else text_of(passages)
-    return record_request(source, schema)
+    spatial = method.form_layout == "spatial"
+    source = structured_source(passages) if method.rendering == "structured" else (
+        spatial_source(passages) if spatial else text_of(passages)
+    )
+    return record_request(source, schema, spatial_forms=spatial)
 
 
 def _record_batches(evidence, schema, windows, counter, method, contexts=None):
@@ -230,12 +276,15 @@ def _plan_document_contexts(
     partitions whole passages against `doc_counter` and refuses indivisible oversized passages before capture.
     """
     served = doc_counter.context_tokens
+    spatial_forms = method.form_layout == "spatial"
 
     def doc_count(passages_seq: Sequence[Passage]) -> int:
         group_source = (
-            structured_source(passages_seq) if method.rendering == "structured" else text_of(passages_seq)
+            structured_source(passages_seq) if method.rendering == "structured" else (
+                spatial_source(passages_seq) if spatial_forms else text_of(passages_seq)
+            )
         )
-        return doc_counter.request_tokens(*document_request(group_source, outstanding_schema))
+        return doc_counter.request_tokens(*document_request(group_source, outstanding_schema, spatial_forms=spatial_forms))
 
     if base_contexts and all(doc_count(ctx.passages) + DOCUMENT_REPLY_TOKENS <= served for ctx in base_contexts):
         return list(base_contexts), [], None
@@ -272,14 +321,15 @@ def _plan_document_contexts(
 
 
 def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, counter: dict | None = None,
-            chunks: int = 1) -> dict:
+            chunks: int = 1, should_stop: Callable[[], bool] | None = None) -> dict:
     """The Article artifact for `request` (the validated `run.ExtractRequest`) over `evidence`.
 
     The result is exactly one record, the document's root (`run.dispatch` holds it to that); when no value context
     answered the root, `RootUnanswered` is raised before grounding instead. Both roles need a served context size:
-    `counter` is one counter per role, by default the counter of each role's endpoint. `chunks` is not used: Article
-    runs unsplit and publishes nothing itself; each answered value context is handed to the durable retained-result
-    producer (`retained.saved_record`), its links with value marks placed from `run_dir`'s PDF (ADR 0031).
+    `counter` is one counter per role, by default the counter of each role's endpoint. `chunks` sets intra-document
+    concurrency (`LocalCallScheduler` when `chunks > 1` in `run.dispatch`, plus parallel context/batch planning in
+    `document_values` and `document_root`), while Article still produces a single document record (`retained.saved_record`),
+    its links with value marks placed from `run_dir`'s PDF (ADR 0031).
     `options.start_page` orders bounded value contexts, nearest first."""
     started = datetime.now(UTC).isoformat()
     clock = time.monotonic()
@@ -314,8 +364,9 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
 
     batch_root = None
     batch_links, batch_calls, batch_issues = [], [], []
+    # Preserve `source_spans` v2 (`read_source_batch`, `archive`, `derived`) even under `form_layout="spatial"`.
     batch = bool(schema.record_nodes) and supports_source_batch(method, chat.fields, chat.reasoning)
-    from kei_exp.kie.extract.source_batch import ArchiveWindows, archive_fields, list_shapes, repeated_rows
+    from kei_exp.kie.extract.source_batch import ArchiveWindows, archive_fields, list_shapes, repeated_rows, table_list_shapes
     from kei_exp.kie.extract.source_tools import SourceTools
     generated = derived_fields(schema.record_nodes) if supports_source_batch(method) else {}
     archive = archive_fields(schema.record_nodes) if batch and method.reading == "source_spans" else {}
@@ -335,11 +386,41 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     full_premises = {} if generated and method.reading == "source_spans" else None
     scalar_derived = {path: node for path, node in generated.items() if len(path) == 1 and node.type not in ("object", "array")}
     nonblank_pages = len({p.page for p in evidence.passages if p.text.strip()})
+    from kei_exp.kie.extract.scheduler import active_scheduler
+    scheduler = active_scheduler(chat)
+    def _has_compatible_row_block_tables() -> bool:
+        if method.row_blocks != "auto":
+            return False
+        t_shapes = table_list_shapes(schema.record_nodes)
+        if not t_shapes:
+            return False
+        from kei_exp.kie.extract import discovery
+        table_schema_nodes = (
+            next(iter(t_shapes.values())).children
+            if len(t_shapes) == 1
+            else [c for n in t_shapes.values() for c in (n.children or ())]
+        )
+        if scheduler is not None:
+            groups = scheduler.memo(
+                ("regular_table_groups", id(evidence), tuple(c.id for c in (table_schema_nodes or ()))),
+                lambda: discovery.extract_regular_table_groups(evidence, schema_nodes=table_schema_nodes),
+            )
+            return bool(groups)
+        return discovery.extract_regular_tables(evidence, schema_nodes=table_schema_nodes) is not None
+
+    def _has_repeated_rows() -> bool:
+        if scheduler is not None:
+            tools = scheduler.memo(("source_tools", id(evidence)), lambda: SourceTools(evidence))
+            return bool(scheduler.memo(("repeated_rows", id(evidence)), lambda: repeated_rows(evidence, tools)))
+        return bool(repeated_rows(evidence, SourceTools(evidence)))
+
     has_bulk_list = (
-        batch and not generated and bool(list_shapes(schema.record_nodes))
-        and bool(evidence.passages) and not evidence.order_issues
+        batch and not generated and bool(evidence.passages) and not evidence.order_issues
         and not any(p.text.strip() for p in evidence.withheld)
-        and bool(repeated_rows(evidence, SourceTools(evidence)))
+        and (
+            (bool(list_shapes(schema.record_nodes)) and _has_repeated_rows())
+            or _has_compatible_row_block_tables()
+        )
     )
     windows = None
     recall_bounded = False
@@ -374,15 +455,30 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                 recall_context_cap = context_cap
                 windows = probe
     if batch and not recall_bounded:
+        import inspect
         from kei_exp.kie.extract.source_batch import read_source_batch
+        sb_params = inspect.signature(read_source_batch).parameters
+        sb_kwargs: dict[str, Any] = {"row_blocks": True} if method.row_blocks == "auto" else {}
+        if method.form_layout == "spatial" and "spatial_forms" in sb_params:
+            sb_kwargs["spatial_forms"] = True
+        if method.reply_budget == "context" and "expand_reply" in sb_params:
+            sb_kwargs["expand_reply"] = True
+        if should_stop is not None and "should_stop" in sb_params:
+            sb_kwargs["should_stop"] = should_stop
         batch_root, batch_links, batch_segments, batch_calls, batch_issues = read_source_batch(
             evidence, schema, chat, counter, archive=archive, premise_audit=full_premises,
-            value_only_prompt=v2_spans, allow_long_literal=v2_spans)
+            value_only_prompt=v2_spans, allow_long_literal=v2_spans, **sb_kwargs)
         if batch_root is not None:
             # Literal array items in the body retain their full reading context. Bulk items have narrower sources.
             batch_segments = _item_segments(batch_root, contexts, {}) | batch_segments
+            batch_partial = any(
+                issue.code in ("deadline_partial", "localized_source_coverage", "source_unread")
+                for issue in batch_issues
+            )
             if durable:
-                retain(batch_root, [], batch_segments, batch_links, _primary_ranges(evidence.passages))
+                retain(batch_root, [], batch_segments, batch_links,
+                       () if batch_partial else _primary_ranges(evidence.passages),
+                       partial=batch_partial)
 
     premise_windows = None
     if (batch and method.reading == "source_spans" and scalar_derived and batch_root is None and not batch_calls
@@ -489,6 +585,8 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         method=doc_method_effective,
         preflight_refused=refused_doc_calls,
         completed_fields=completed_doc_fields,
+        chunks=chunks,
+        should_stop=should_stop,
     )
     if fallback is not None:
         issues.append(fallback)
@@ -533,6 +631,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         return early.links if first is not None and early_scalars(root) == first[0] else []
 
     readings = []
+    deadline_stopped = any(issue.code == "deadline_partial" for issue in issues)
     if all_source_masked:
         extracted = Records([_document_identity(evidence.canonical_passages)], [([], {})],
                             [], [], [], [[Context(())]], [{}])
@@ -543,17 +642,31 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         try:
             waiting = False
             progress = len(batches) == 1 and (durable or method.grounding == "semantic")
-            for group, view in batches:
+            localize_batches = (
+                method.field_localization == "sections"
+                and len(batches) > 1
+                and len(contexts) > 1
+            )
+            for batch_index, (group, view) in enumerate(batches):
+                if readings and stop_requested(should_stop):
+                    deadline_stopped = True
+                    issues.append(Issue("deadline_partial", f"Stopped after {batch_index}/{len(batches)} field batches before budget exhaustion.", 0))
+                    break
                 try:
                     part = document_root(evidence.passages, group, chat, counters=counter,
                         method=method, contexts=contexts, start_page=options.start_page, without_generated=generated,
                         windows=view, structural_boundaries=bounded_recall_structural,
-                        on_context=retained_context if progress else None)
+                        on_context=retained_context if progress else None,
+                        localize=localize_batches, chunks=chunks, should_stop=should_stop)
                     readings.append((view, part))
+                    if any(issue.code == "deadline_partial" for issue in part.issues):
+                        deadline_stopped = True
                 except NeedsCall:
                     waiting = True
             if waiting:
                 raise NeedsCall()
+            if not readings:
+                raise RootUnanswered("article_root_unanswered: cooperative deadline reached before any record call completed")
             extracted = _combine_fields(readings)
         except (NeedsCall, Boundary):
             if durable and any(call.ok for _, part in readings for call in part.calls):
@@ -569,16 +682,22 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                     # A pause can refuse the next call after a previous read already committed.
                     retain(*latest, matching(latest[0], early), primary, partial=True)
             raise
-    try:
-        early = first_support()
-    except (NeedsCall, Boundary):
-        if latest is not None:
-            retain(*latest, ranges=primary)
-        raise
+    if stop_requested(should_stop):
+        deadline_stopped = True
+        early = GroundingResult()
+    else:
+        try:
+            early = first_support()
+        except (NeedsCall, Boundary):
+            if latest is not None:
+                retain(*latest, ranges=primary)
+            raise
     if extracted.calls and not any(call.ok for call in extracted.calls):
         raise RootUnanswered(f"article_root_unanswered: none of the {len(extracted.value_contexts[0])} value "
                              f"context(s) answered the document's root; the last call failed: "
                              f"{extracted.calls[-1].error}")
+    if schema.record_nodes and not all_source_masked and not extracted.calls and batch_root is None:
+        raise RootUnanswered("article_root_unanswered: cooperative deadline reached before any record call completed")
     if not schema.record_nodes and schema.document_nodes:
         doc_calls = [call for call in calls if call.stage == "document"]
         has_populated_carried = any(_has_populated_scalar(value) for value in carried_doc_fields.values())
@@ -597,13 +716,26 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     if windows:
         from kei_exp.kie.extract.premise_windows import PremiseWindows
         reports = []
+        expected_primary_ids = {p.id for c in contexts for p in c.primary}
         for view, part in readings:
             if view is None:
                 continue
             units = part.value_contexts[0]
             batch_links.extend(view.links(part.origins[0], units))
             if isinstance(view, PremiseWindows):
-                batch_links.extend(view.finish(root, units, chat, counter, calls, issues))
+                covered_primary_ids = {p.id for u in units for p in u.primary}
+                if deadline_stopped or stop_requested(should_stop) or not (expected_primary_ids <= covered_primary_ids):
+                    deadline_stopped = True
+                    for d_path in view.derived:
+                        root[d_path[0]] = None
+                        issues.append(Issue(
+                            "derived_unavailable",
+                            "cooperative deadline interrupted premise collection before all windows answered",
+                            0,
+                            ("records", 0, *d_path),
+                        ))
+                else:
+                    batch_links.extend(view.finish(root, units, chat, counter, calls, issues))
                 reports.extend(view.audit(units)["fields"])
     accepted = [*batch_links, *matching(root, early)]
     grounded = list(accepted)
@@ -615,27 +747,58 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
             if not route["supported"] and route["attempted"] == [0] and not route["refused"]
             and tuple(route["path"]) not in incomplete)
     value_contexts = extracted.value_contexts[0]
+    all_contexts_read = (
+        not deadline_stopped
+        and not any(issue.code in ("localized_source_coverage", "deadline_partial") for issue in extracted.issues)
+        and all(c.ok or c.recovered for c in extracted.calls)
+    )
     if len(batches) > 1:
-        primary = _primary_ranges(evidence.passages) if all(c.ok or c.recovered for c in extracted.calls) else []
-    if len(value_contexts) > 1 or len(batches) > 1:
-        retain(root, extracted.disagreements, extracted.item_segments, grounded, primary)
-    try:
-        support = ground_records(extracted.slices, schema, chat,
-            counter=counter["reasoning"], method=method, identities=extracted.identities, contexts=value_contexts,
-            value_contexts=extracted.value_contexts, origins=extracted.origins, withheld=evidence.withheld,
-            resume=reused, checked_first=checked_first, on_batch=grounded.extend)
-    except NeedsCall:
-        if len(grounded) > len(batch_links):
-            retain(root, extracted.disagreements, extracted.item_segments, grounded)
-        raise
+        primary = _primary_ranges(evidence.passages) if all_contexts_read else []
+    if len(value_contexts) > 1 or len(batches) > 1 or not all_contexts_read:
+        retain(root, extracted.disagreements, extracted.item_segments, grounded, primary, partial=not all_contexts_read)
+    grounding_skipped = False
+    if stop_requested(should_stop):
+        deadline_stopped = True
+        grounding_skipped = True
+        if not any(issue.code == "deadline_partial" for issue in issues):
+            issues.append(Issue("deadline_partial", "Stopped before grounding due to cooperative budget deadline.", 0))
+        support = GroundingResult()
+    else:
+        grounding_chat = (
+            Router(
+                fields=_DeadlineChat(chat.fields, should_stop) if hasattr(chat.fields, "complete") else chat.fields,
+                reasoning=_DeadlineChat(chat.reasoning, should_stop),
+                runtime=chat.runtime,
+                scheduler=active_scheduler(chat),
+            )
+            if should_stop is not None
+            else chat
+        )
+        try:
+            support = ground_records(extracted.slices, schema, grounding_chat,
+                counter=counter["reasoning"], method=method, identities=extracted.identities, contexts=value_contexts,
+                value_contexts=extracted.value_contexts, origins=extracted.origins, withheld=evidence.withheld,
+                resume=reused, checked_first=checked_first, on_batch=grounded.extend)
+        except _DeadlineStop:
+            deadline_stopped = True
+            grounding_skipped = True
+            if not any(issue.code == "deadline_partial" for issue in issues):
+                issues.append(Issue("deadline_partial", "Stopped during grounding due to cooperative budget deadline.", 0))
+            support = GroundingResult(links=list(grounded[len(accepted):]))
+        except NeedsCall:
+            if len(grounded) > len(batch_links):
+                retain(root, extracted.disagreements, extracted.item_segments, grounded)
+            raise
     if len(grounded) > len(batch_links):
-        retain(root, extracted.disagreements, extracted.item_segments, grounded)
+        retain(root, extracted.disagreements, extracted.item_segments, grounded, primary,
+               partial=not all_contexts_read or grounding_skipped)
     links = [*accepted, *support.links]
     calls += support.calls
     issues += support.issues
+    include_booleans = method.form_layout == "spatial"
     result = artifact(evidence, request, chat, started=started, clock=clock,
                       fields=[fields for _, fields in extracted.slices], document=document, links=links,
-                      calls=calls, issues=issues)
+                      calls=calls, issues=issues, include_booleans=include_booleans)
     from kei_exp.kie.extract.token_lineage import reading_rows
     token_rows = reading_rows(extracted.slices[0][1], 0) + reading_rows(document, 0)
     if token_rows:
@@ -647,13 +810,23 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         result["disagreements"] = extracted.disagreements
     result["article_version"] = ARTICLE_VERSION
     # Every claim once, apart from the issues each routed check raised (a claim refused in five contexts is one claim).
-    all_paths = {("records", number, *path) for number, (_, fields) in enumerate(extracted.slices) for path, _ in leaves(fields)}
+    all_paths = {
+        ("records", number, *path)
+        for number, (_, fields) in enumerate(extracted.slices)
+        for path, _ in leaves(fields, include_booleans=include_booleans)
+    }
     all_paths.update(link.path for link in batch_links)  # independently supported derived booleans are claims too
     disagreeing = {("records", 0, *entry["names"]) for entry in extracted.disagreements}
+    unattempted_claims = (
+        (all_paths - {link.path for link in links})
+        if (grounding_skipped and method.grounding != "off")
+        else frozenset()
+    )
     result["grounding"] = grounding_accounting(
         all_paths,
         {link.path for link in links}, support.issues, excluded={tuple(item["path"]): item["policy"] for item in support.skipped},
-        disabled=method.grounding == "off", disagreeing=disagreeing)
+        disabled=method.grounding == "off", disagreeing=disagreeing,
+        unattempted=unattempted_claims, unattempted_reason="deadline_partial")
     result["method_version"] = 1
     if premise_windows:
         result["premise_collection"] = {**premise_windows.audit([]), "fields": reports}
@@ -675,12 +848,24 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         result["grouping_version"] = GROUPING_VERSION
     if method.grounding_overflow is not None:
         result["grounding_overflow_version"] = OVERFLOW_VERSION
+    if method.form_layout is not None:
+        result["form_layout_version"] = SPATIAL_RENDERING_VERSION
+    if method.field_localization is not None:
+        result["field_localization_version"] = 1
+    if method.reply_budget is not None:
+        result["reply_budget_version"] = 1
     result["conflicts"] = {"document": document_conflicts, "records": extracted.conflicts}
     coverage_stages = ("record",) if (schema.record_nodes and not all_records_masked) else ("document",)
+    incomplete_coverage = (
+        deadline_stopped
+        or any(issue["code"] in ("source_unread", "localized_source_coverage", "deadline_partial")
+               for issue in result["issues"])
+    )
+    has_skipped_contexts = any(issue["code"] == "localized_source_coverage" for issue in result["issues"])
     result["completion"] = {
-        "processing": all(call.ok or call.recovered for call in calls),
+        "processing": all(call.ok or call.recovered for call in calls) and not deadline_stopped and not has_skipped_contexts,
         "source_coverage": "attempted" if all(call.ok or call.recovered for call in calls if call.stage in coverage_stages)
-        and not any(issue["code"] == "source_unread" for issue in result["issues"]) else "partial",
+        and not incomplete_coverage else "partial",
         "grounding": "disabled" if method.grounding == "off" else (
             "complete" if not result["ungrounded"] and not disagreeing else "partial"),
         "record_recall": "unmeasured", "document_fields": "unverified" if schema.document_nodes else "not_applicable"}
@@ -740,7 +925,9 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
                   method: ArticleOptions = REFERENCE,
                   contexts: list[Context] | None = None, start_page: int | None = None,
                   on_context: Callable[..., None] | None = None, without_generated=None, windows=None,
-                  structural_boundaries: bool = False) -> Records:
+                  structural_boundaries: bool = False, localize: bool = False,
+                  chunks: int = 1,
+                  should_stop: Callable[[], bool] | None = None) -> Records:
     """The document's one root, from each of its value contexts, assembled; grounding belongs to the shared path.
 
     The document has one root. Each value context reads every record field in the supplied group
@@ -754,7 +941,11 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
     `on_context`, after each value context's call, the root assembled by `assemble_document` and conformed over the
     contexts answered so far is reported with its scalar conflicts and the number of those contexts whose call failed:
     the partial view's reading of the document before the last context answers."""
+    from kei_exp.kie.extract.scheduler import active_scheduler
     structured = method.rendering == "structured"
+    parallel_contexts = chunks > 1 or active_scheduler(chat) is not None
+    spatial_forms = method.form_layout == "spatial"
+    expand_reply = method.reply_budget == "context"
     item = _document_identity(passages)
     issues: list[Issue] = []
     calls = []
@@ -766,13 +957,38 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
     readings = {}
     calls_by_key = {}
     total = len(groups)
+    deadline_stopped = False
 
     def literal_fields(answer, nodes):
         fields, issues = _typed_reading(answer, nodes)
         return without_derived(fields, without_generated), issues
 
+    def _flush_on_context() -> None:
+        if on_context is None or not readings:
+            return
+        done_places = sorted(readings)
+        done = [readings[place] for place in done_places]
+        done_groups = [entry[0] for entry in done]
+        candidates = [entry[1] for entry in done]
+        done_sources: dict = {}
+        so_far, conflicts, _, _ = (
+            assemble_document(candidates, sharing(done_groups), item_sources=done_sources)
+            if len(done) != 1
+            else (candidates[0], [], [], [])
+        )
+        so_far = conform(so_far, schema.record_nodes)
+        failed_count = sum(not _answered(entry[2]) for entry in done)
+        disagreements = _read_in(value_disagreements(candidates, conflicts, schema.record_nodes), done_groups)
+        segs = _item_segments(so_far, done_groups, done_sources)
+        for place in done_places:
+            g, f, att, _ = readings[place]
+            on_context(
+                place[0], total, len(done), failed_count, g, f, so_far,
+                disagreements, _answered(att), att, segs,
+            )
+
     def read(key, group):
-        nonlocal total
+        nonlocal total, deadline_stopped
         page = None if start_page is None else min((passage.page for passage in group.passages),
                                                    key=lambda page: abs(page - start_page), default=None)
         reader = literal_fields if without_generated else _typed_reading
@@ -784,37 +1000,123 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
             counter=counters["fields"], structured=structured,
             bounded_document=method.context == "bounded", page=page, read_fields=reader,
             request=windows.request(group.passages) if windows else None,
-            allow_partial_reply=bool(method.document_overflow))
+            allow_partial_reply=bool(method.document_overflow),
+            spatial_forms=spatial_forms, expand_reply=expand_reply)
+        if (attempts and len(attempts) == 1 and not attempts[0].ok
+                and attempts[0].error == "cooperative deadline reached"):
+            deadline_stopped = True
+            return False
         calls_by_key[key] = attempts
         failures = [call for call in attempts if not call.ok and not call.recovered]
-        if failures and not _answered(attempts) and all(
-                call.stage == "record" and call.finish == "length" and call.error == TRUNCATED_REPLY for call in failures):
+        has_m3_flags = any(
+            v is not None for v in (method.form_layout, method.field_localization, method.reply_budget, method.row_blocks)
+        )
+        can_halve_truncated = (
+            bool(attempts) and attempts[-1].stage == "record" and attempts[-1].finish == "length"
+            and attempts[-1].error == TRUNCATED_REPLY
+            if has_m3_flags
+            else all(call.stage == "record" and call.finish == "length" and call.error == TRUNCATED_REPLY for call in failures)
+        )
+        if failures and not _answered(attempts) and can_halve_truncated:
             children = halves(group, method.overlap_passages,
                               method.grouping == "structural" or structural_boundaries,
                               carry_heading=method.grouping == "structural")
             if children:
                 total += 1
-                answered = [read((*key, side), children[side]) for side in context_order(children, start_page)]
-                complete = all(answered)
+                answered = []
+                halves_waiting = False
+                for side in context_order(children, start_page):
+                    if not halves_waiting and answered and stop_requested(should_stop):
+                        deadline_stopped = True
+                        break
+                    try:
+                        answered.append(read((*key, side), children[side]))
+                    except NeedsCall:
+                        if not parallel_contexts:
+                            raise
+                        halves_waiting = True
+                if halves_waiting:
+                    raise NeedsCall()
+                complete = len(answered) == len(children) and all(answered)
                 if complete:
                     calls_by_key[key] = [replace(call, recovered=True) if call in failures else call for call in attempts]
                 return complete
         readings[key] = group, fields, attempts, problems
-        if on_context is not None:
-            done = [readings[place] for place in sorted(readings)]
-            done_groups = [entry[0] for entry in done]
-            candidates = [entry[1] for entry in done]
-            done_sources = {}
-            so_far, conflicts, _, _ = (assemble_document(candidates, sharing(done_groups), item_sources=done_sources)
-                                       if len(done) != 1 else (fields, [], [], []))
-            so_far = conform(so_far, schema.record_nodes)
-            on_context(key[0], total, len(done), sum(not _answered(entry[2]) for entry in done), group, fields, so_far,
-                       _read_in(value_disagreements(candidates, conflicts, schema.record_nodes), done_groups),
-                       _answered(attempts), attempts, _item_segments(so_far, done_groups, done_sources))
         return _answered(attempts)
 
-    for index in context_order(groups, start_page):
-        read((index,), groups[index])
+    def _run_indices(indices: Sequence[int]) -> None:
+        nonlocal deadline_stopped
+        subset = [groups[i] for i in indices]
+        waiting = False
+        try:
+            for pos in context_order(subset, start_page):
+                idx = indices[pos]
+                if not waiting and stop_requested(should_stop):
+                    deadline_stopped = True
+                    break
+                try:
+                    read((idx,), groups[idx])
+                except NeedsCall:
+                    waiting = True
+                    if not parallel_contexts:
+                        break
+        finally:
+            _flush_on_context()
+        if waiting:
+            raise NeedsCall()
+
+    def _field_settled(node, value) -> bool:
+        if node.type == "array":
+            return False
+        if node.type == "object":
+            return isinstance(value, dict) and all(
+                _field_settled(child, value.get(child.name)) for child in (node.children or ())
+            )
+        return _has_populated_scalar(value)
+
+    if localize and len(groups) > 1:
+        strong_indices, _, any_hits = localize_node_contexts(schema.record_nodes, groups, passages)
+        hit_indices = {idx for hits in any_hits.values() for idx in hits}
+        if 0 < len(strong_indices) < len(groups):
+            total = len(strong_indices)
+            _run_indices(strong_indices)
+            if not deadline_stopped:
+                strong_set = set(strong_indices)
+                if not method.allow_partial_localization:
+                    # Default full-coverage contract mode: prioritize localized contexts first, then read remaining contexts
+                    # so all source groups contribute to one root (product-contract.md:121-122).
+                    rem_hits = sorted(hit_indices - strong_set)
+                    rem_cold = [i for i in range(len(groups)) if i not in strong_set and i not in hit_indices]
+                    extra_indices = [*rem_hits, *rem_cold]
+                else:
+                    phase1 = [readings[key] for key in sorted(readings)]
+                    phase1_groups = [entry[0] for entry in phase1]
+                    phase1_candidates = [entry[1] for entry in phase1]
+                    phase1_root, phase1_conflicts, _, _ = (
+                        assemble_document(phase1_candidates, sharing(phase1_groups))
+                        if len(phase1_candidates) != 1
+                        else (phase1_candidates[0], [], [], [])
+                    )
+                    phase1_ok = bool(phase1) and all(_answered(entry[2]) for entry in phase1)
+                    phase1_uncertain = any(bool(entry[3]) for entry in phase1)
+                    all_settled = all(_field_settled(node, phase1_root.get(node.name)) for node in schema.record_nodes)
+                    if not phase1_ok or phase1_conflicts or phase1_uncertain or not all_settled:
+                        extra_indices = [i for i in range(len(groups)) if i not in strong_set]
+                    else:
+                        extra_indices = sorted(hit_indices - strong_set)
+                if extra_indices:
+                    total += len(extra_indices)
+                    _run_indices(extra_indices)
+        else:
+            _run_indices(list(range(len(groups))))
+    else:
+        _run_indices(list(range(len(groups))))
+
+    if deadline_stopped:
+        issues.append(Issue("deadline_partial", f"Stopped after {len(readings)}/{len(groups)} context(s) before budget exhaustion.", 0))
+    read_top_indices = {key[0] for key in readings}
+    if localize and len(groups) > 1 and len(read_top_indices) < len(groups):
+        issues.append(Issue("localized_source_coverage", f"Localized field batch to {len(read_top_indices)}/{len(groups)} source context(s).", 0))
     for key in sorted(calls_by_key):
         calls += calls_by_key[key]
     done = [readings[key] for key in sorted(readings)]
@@ -824,9 +1126,9 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
         issues += problems
     item_sources: dict[tuple, list[dict]] = {}
     root, contested, repeats, joined = (assemble_document(candidates, sharing(groups), item_sources=item_sources)
-                                        if len(candidates) != 1
-                                        else (candidates[0], [], [], []))
-    if len(groups) > 1 and any(_answered(entry[2]) for entry in done):
+                                        if len(candidates) > 1
+                                        else (candidates[0] if candidates else {}, [], [], []))
+    if len(groups) > 1 and any(_answered(entry[2]) for entry in done) and not stop_requested(should_stop):
         resolve_kwargs = {"item_sources": item_sources}
         if method.batches_version == 2 and method.reading == "source_spans":
             resolve_kwargs["repeated_entries_prompt"] = True

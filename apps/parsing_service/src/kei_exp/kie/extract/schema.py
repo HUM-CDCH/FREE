@@ -210,20 +210,22 @@ def notes(nodes: Sequence[Node], prefix: str = "", *, include_undescribed: bool 
     return lines
 
 
-def describe(nodes: Sequence[Node], path: Sequence[str | int]) -> str:
-    """The dotted field name a result path names, with its description when it has one; indices are skipped."""
-    names: list[str] = []
+def describe(nodes: Sequence[Node], path: Sequence[str | int], *, include_indices: bool = False) -> str:
+    """The dotted field name a result path names, with its description when it has one; skips indices unless `include_indices`."""
+    parts: list[str] = []
     current: Sequence[Node] = nodes
     found: Node | None = None
     for step in path:
         if isinstance(step, int):
+            if include_indices and parts:
+                parts[-1] = f"{parts[-1]}[{step}]"
             continue
         found = next((node for node in current if node.name == step), None)
         if found is None:
             break
-        names.append(found.name)
+        parts.append(found.name)
         current = found.children or []
-    dotted = ".".join(names) or ".".join(str(step) for step in path)
+    dotted = ".".join(parts) or ".".join(str(step) for step in path)
     description = found.instruction_description if found is not None else None
     return f"{dotted}: {description}" if description else dotted
 

@@ -3,7 +3,11 @@
 The runner supplies accepted book pages when needed. This stage owns cutting, transcription, progress identity,
 result publication and acceptance; adapters only return their records.
 """
+import concurrent.futures
 import math
+import os
+import re
+import threading
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -22,19 +26,31 @@ from kei_exp.regions import CropPlan, anchor
 from kei_exp.report import Debug
 from kei_exp.result import Input, Inventory, Source, assemble_pages, fingerprint, page_markdown, recipe, write_result
 from kei_exp.transcription import hybrid
-from kei_exp.transcription.native import NativeText, native_regions, undecodable, undecodable_glyphs
+from kei_exp.transcription.native import (
+    NativeText,
+    classify_pages,
+    is_nonblank_page,
+    native_regions,
+    undecodable,
+    undecodable_glyphs,
+)
 from kei_exp.transcription.surya import SuryaOcr
 from kei_exp.transcription.types import (
     ArtworkNeedsContext,
     ConversionError,
     Execution,
     IncompleteConversionError,
+    OcrFallback,
     OcrRegion,
+    PageRecord,
     RunParams,
     Transcriber,
     Transcription,
 )
 from kei_exp.transcription.vlm import DoclingVlm, whole_page_renders
+
+_DEFAULT_NATIVE_REGIONS = native_regions
+_TABLE_OCR_REQUIRED = "table has no readable cells; OCR is required"
 
 TRANSCRIBERS: dict[str, Transcriber] = {transcriber.kind: transcriber for transcriber in (DoclingVlm(), SuryaOcr(), NativeText())}
 _unregistered = {key: record.kind for key, record in MODELS.items() if record.kind not in TRANSCRIBERS}
@@ -86,9 +102,25 @@ def resolve(params: RunParams) -> Execution:
         raise ValueError(f"page_source must be pdf or ingest, not {params.page_source!r}")
     check_ingest(params.page_source, params.ingest)
     # Large book rasters retain their scan route so the split and gutter settings still apply.
-    regions = native_regions(params.pdf, params.pages, allow_large_raster_artwork=params.page_source == "pdf")
-    glyphs = regions is not None and undecodable_glyphs(params.pdf, params.pages)
-    if regions == () and not glyphs:
+    ocr_pages: tuple[int, ...] = ()
+    native_pages: tuple[int, ...] = ()
+    if native_regions is _DEFAULT_NATIVE_REGIONS and params.page_source == "pdf":
+        classified = classify_pages(params.pdf, params.pages, allow_large_raster_artwork=True)
+        if not classified.native_pages:
+            regions = None
+        elif classified.ocr_pages:
+            regions = classified.ocr_regions
+            ocr_pages = classified.ocr_pages
+            native_pages = classified.native_pages
+        else:
+            regions = classified.ocr_regions
+    else:
+        regions = native_regions(params.pdf, params.pages, allow_large_raster_artwork=params.page_source == "pdf")
+    glyphs = regions is not None and (
+        undecodable_glyphs(params.pdf, params.pages, only_pages=native_pages)
+        if native_pages else undecodable_glyphs(params.pdf, params.pages)
+    )
+    if regions == () and not glyphs and not ocr_pages:
         return Execution(pdf=params.pdf, source_name=params.source_name, transcriber=NativeText.kind,
                          model=None, repo=None, url=None, cut="none",
                          layout_model=None, crop_dpi=None, max_image_size=None, max_output_tokens=None,
@@ -102,7 +134,7 @@ def resolve(params: RunParams) -> Execution:
                          crop_dpi=params.crop_dpi, max_image_size=params.max_image_size,
                          max_output_tokens=params.max_output_tokens, stream=params.stream, pages=params.pages,
                          debug_dir=params.debug_dir, result_dir=params.result_dir, page_source="pdf", ingest_dir=None,
-                         ocr_regions=regions, ocr_text=glyphs)
+                         ocr_regions=regions, ocr_text=glyphs, ocr_pages=ocr_pages)
     return Execution(pdf=params.pdf, source_name=params.source_name, transcriber=record.kind,
                      model=params.model, repo=record.repo, url=params.url,
                      cut=params.cut, layout_model=params.layout_model if params.cut == "auto" else None,
@@ -169,12 +201,13 @@ def crop_costs(plans: list[CropPlan]) -> list[int]:
     return [width * height * CROP_BYTES for _, _, (width, height) in plans]
 
 
-def batches(costs: list[int]) -> list[range]:
-    """The inputs, by index, in consecutive batches of at most BATCH_INPUTS and BATCH_BYTES of `costs` together; an
-    input over BATCH_BYTES is a batch of its own."""
+def batches(costs: list[int], *, max_bytes: int | None = None) -> list[range]:
+    """The inputs, by index, in consecutive batches of at most BATCH_INPUTS and `max_bytes` (default BATCH_BYTES) of
+    `costs` together; an input over the byte cap is a batch of its own."""
+    cap = BATCH_BYTES if max_bytes is None else max(1, int(max_bytes))
     found, start, total = [], 0, 0
     for index, cost in enumerate(costs):
-        if index > start and (index - start == BATCH_INPUTS or total + cost > BATCH_BYTES):
+        if index > start and (index - start == BATCH_INPUTS or total + cost > cap):
             found.append(range(start, index))
             start, total = index, 0
         total += cost
@@ -183,13 +216,26 @@ def batches(costs: list[int]) -> list[range]:
     return found
 
 
+def _ocr_prefetch_enabled(prefetch: bool | None) -> bool:
+    if prefetch is not None:
+        return bool(prefetch)
+    return os.environ.get("KEI_OCR_PREFETCH", "").strip().lower() in ("1", "true", "yes")
+
+
 def transcribe(execution: Execution, kind: str, inputs: Inventory, plans: list[CropPlan] | None, costs: list[int],
                pages: PageSource | None, emit: Emit, debug: Debug | None,
-               recover: Callable[[int], CropPlan] | None = None) -> Transcription:
+               recover: Callable[[int], CropPlan] | None = None,
+               prefetch: bool | None = None) -> Transcription:
     """The `kind` transcriber over every input, one batch (`batches` of `costs`) at a time: the batch's planned crops
     are rendered (none for whole PDF pages, which the transcriber reads itself), transcribed, the images the debug
     report keeps saved, and every raster of the batch closed, whatever happened, before the next batch renders.
     The records returned keep no image.
+
+    When `prefetch` (or `KEI_OCR_PREFETCH=1`) is enabled for cut/crop plans, rendering of batch `k+1` runs on a single
+    background worker concurrently with transcription of batch `k` while budgeting `active + prefetched` working bytes
+    within `BATCH_BYTES`, synchronizing crop renders and `ArtworkNeedsContext` recovery under a local `render_lock`
+    (while `PdfPages` acquires `pdfium_lock` internally per PDFium call), and closing all active and prefetched
+    images cleanly on cancellation or failure.
 
     With `recover` (a hybrid run's artwork), the inputs the transcriber found looping on an empty figure are planned
     again with page context, once per batch: each old crop is closed before its new one renders, and the batch is
@@ -199,49 +245,96 @@ def transcribe(execution: Execution, kind: str, inputs: Inventory, plans: list[C
     transcriber = TRANSCRIBERS[kind]
     sink = page_events(emit, inputs)
     parts: list[Transcription] = []
-    for batch in batches(costs):
-        first = batch.start + 1  # the batch's inputs are the run's ordinals first..batch.stop
-        emit({"type": "cancel_point"})  # a cancelled run renders no further batch
-        call = replace(execution, batch=(first, batch.stop))
-        images: list[Image.Image] = []  # every raster this batch makes, its records' included: closed below
+    use_prefetch = _ocr_prefetch_enabled(prefetch) and plans is not None and len(costs) > 1
+    render_lock = threading.Lock()
+
+    def _batch_cost(batch_range: range) -> int:
+        return sum(costs[batch_range.start:batch_range.stop])
+
+    def _render_batch(batch_range: range) -> tuple[list[tuple[int, object, Image.Image]], list[Image.Image]]:
+        assert plans is not None and pages is not None and execution.crop_dpi is not None
+        rendered_images: list[Image.Image] = []
+        rendered_crops: list[tuple[int, object, Image.Image]] = []
         try:
-            crops = None
-            if plans is not None:
-                assert pages is not None and execution.crop_dpi is not None
-                crops = []
-                for number, region, size in plans[batch.start:batch.stop]:
-                    images.append(render_region(pages.page(number), region, execution.crop_dpi))
-                    assert images[-1].size == size, f"crop of page {number} rendered off its planned {size}"
-                    crops.append((number, region, images[-1]))
-            for attempt in range(2):
+            with render_lock:
+                for number, region, size in plans[batch_range.start:batch_range.stop]:
+                    img = render_region(pages.page(number), region, execution.crop_dpi)
+                    assert img.size == size, f"crop of page {number} rendered off its planned {size}"
+                    rendered_images.append(img)
+                    rendered_crops.append((number, region, img))
+            return rendered_crops, rendered_images
+        except BaseException:
+            for img in rendered_images:
+                img.close()
+            raise
+
+    batch_list = batches(costs, max_bytes=max(1, BATCH_BYTES // 2)) if use_prefetch else batches(costs)
+    prefetched: concurrent.futures.Future | None = None
+    pool_ctx = (
+        concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        if use_prefetch
+        else nullcontext(None)
+    )
+    with pool_ctx as prefetch_pool:
+        try:
+            for idx, batch in enumerate(batch_list):
+                first = batch.start + 1  # the batch's inputs are the run's ordinals first..batch.stop
+                emit({"type": "cancel_point"})  # a cancelled run renders no further batch
+                call = replace(execution, batch=(first, batch.stop))
+                images: list[Image.Image] = []  # every raster this batch makes, its records' included: closed below
                 try:
-                    outcome = transcriber.transcribe(call, crops, sink)
-                    break
-                except ArtworkNeedsContext as error:
-                    if recover is None or crops is None or pages is None:
-                        raise
-                    if attempt:
-                        raise IncompleteConversionError(
-                            "Bounded artwork recovery exhausted; output not written") from error
-                    emit({"type": "log", "text": f"Retrying artwork inputs {error.ordinals} with page context."})
-                    for ordinal in error.ordinals:
-                        plans[ordinal - 1] = number, region, _ = recover(ordinal)  # planned, not rendered
-                        assert crop_costs([plans[ordinal - 1]])[0] <= costs[ordinal - 1], "recovery over its budget"
-                        crops[ordinal - first][2].close()
-                        images.append(render_region(pages.page(number), region, execution.crop_dpi))
-                        crops[ordinal - first] = (number, region, images[-1])
-                        announce(emit, plans[ordinal - 1], ordinal, None)
-            else:
-                raise AssertionError("The bounded artwork recovery must return or raise")
-            images += [record.image for record in outcome.pages if record.image is not None]
-            if debug is not None and crops is not None and execution.transcriber == hybrid.KIND:
-                debug.save(crops=((first + index, image) for index, (_, _, image) in enumerate(crops)))
-            elif debug is not None:
-                debug.save(outcome.pages)
-            parts.append(replace(outcome, pages=[replace(record, image=None) for record in outcome.pages]))
+                    crops = None
+                    if plans is not None:
+                        assert pages is not None and execution.crop_dpi is not None
+                        if prefetched is not None:
+                            crops, images = prefetched.result()
+                            prefetched = None
+                        else:
+                            crops, images = _render_batch(batch)
+                        if (
+                            prefetch_pool is not None
+                            and idx + 1 < len(batch_list)
+                            and _batch_cost(batch) + _batch_cost(batch_list[idx + 1]) <= BATCH_BYTES
+                        ):
+                            prefetched = prefetch_pool.submit(_render_batch, batch_list[idx + 1])
+                    for attempt in range(2):
+                        try:
+                            outcome = transcriber.transcribe(call, crops, sink)
+                            break
+                        except ArtworkNeedsContext as error:
+                            if recover is None or crops is None or pages is None:
+                                raise
+                            if attempt:
+                                raise IncompleteConversionError(
+                                    "Bounded artwork recovery exhausted; output not written") from error
+                            emit({"type": "log", "text": f"Retrying artwork inputs {error.ordinals} with page context."})
+                            for ordinal in error.ordinals:
+                                with render_lock:
+                                    plans[ordinal - 1] = number, region, _ = recover(ordinal)  # planned, not rendered
+                                    assert crop_costs([plans[ordinal - 1]])[0] <= costs[ordinal - 1], "recovery over its budget"
+                                    crops[ordinal - first][2].close()
+                                    images.append(render_region(pages.page(number), region, execution.crop_dpi))
+                                    crops[ordinal - first] = (number, region, images[-1])
+                                announce(emit, plans[ordinal - 1], ordinal, None)
+                    else:
+                        raise AssertionError("The bounded artwork recovery must return or raise")
+                    images += [record.image for record in outcome.pages if record.image is not None]
+                    if debug is not None and crops is not None and execution.transcriber == hybrid.KIND:
+                        debug.save(crops=((first + index, image) for index, (_, _, image) in enumerate(crops)))
+                    elif debug is not None:
+                        debug.save(outcome.pages)
+                    parts.append(replace(outcome, pages=[replace(record, image=None) for record in outcome.pages]))
+                finally:
+                    for image in images:
+                        image.close()
         finally:
-            for image in images:
-                image.close()
+            if prefetched is not None:
+                try:
+                    _, leftover = prefetched.result()
+                except BaseException:
+                    leftover = []
+                for image in leftover:
+                    image.close()
     return joined(parts)
 
 
@@ -317,19 +410,133 @@ def unreadable_blocks(native: Transcription, glyphs: bool, artwork: list[OcrRegi
     return replace(native, pages=records), regions, places, kinds
 
 
-def supplement(execution: Execution, inputs: Inventory, emit: Emit, debug: Debug | None) -> Transcription:
-    """A hybrid execution: the native transcriber on the selected pages, then the record's transcriber on one
-    crop per region of textless artwork, per native table with no readable cells (read just after its block) and,
-    with `ocr_text`, per native block with an undecodable glyph (which leaves the native blocks and reads at its
-    place), merged by `kei_exp.transcription.hybrid`.
+def _strip_table_error(incomplete: str | None, page_no: int | None) -> tuple[str | None, bool]:
+    """Remove native-only unreadable-table errors; return (remaining_incomplete, had_other_errors)."""
+    if not incomplete:
+        return None, False
+    prefix = f"page {page_no}: "
+    body = incomplete[len(prefix):] if page_no is not None and incomplete.startswith(prefix) else incomplete
+    cleaned = re.sub(r"(?:^|;\s*)" + re.escape(_TABLE_OCR_REQUIRED) + r"(?=$|;)", "", body)
+    cleaned = re.sub(r"^\s*;\s*|\s*;\s*$", "", cleaned).strip()
+    if not cleaned:
+        return None, False
+    return (f"{prefix}{cleaned}" if page_no is not None else cleaned), True
 
-    Each region reads at one anchor among its page's native blocks (`kei_exp.regions.anchor`, running heads and
-    feet kept in place but never placing it), computed here once for both the Markdown and the page file; its
-    crop's order is its rank among its page's regions in that reading order, so a page file's crops read in their
-    cut order. Crop n is `execution.ocr_regions[n - 1]`, then the unreadable blocks' in page and reading order.
-    """
-    assert (execution.ocr_regions or execution.ocr_text) and execution.model is not None and execution.crop_dpi is not None
-    native = TRANSCRIBERS[NativeText.kind].transcribe(execution, None, page_events(emit, inputs))
+
+def _clean_unattributed(native: Transcription, escalated_pages: frozenset[int]) -> str | None:
+    """Clear only status-only unattributed wrappers or when all pages were escalated; keep stray global errors."""
+    if not native.unattributed:
+        return None
+    if escalated_pages and escalated_pages >= {r.source_page for r in native.pages if r.source_page is not None}:
+        return None
+    has_stray = any(not err.get("page_no") for err in native.header.get("errors", []))
+    if not has_stray and native.unattributed.startswith("native PDF extraction:"):
+        return None
+    return native.unattributed
+
+
+def _empty_native_placeholder(record: PageRecord) -> PageRecord:
+    return PageRecord(
+        page=record.page, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0,
+        stop=None, capped=False, payload={"blocks": []}, stats={}, markdown="", text="",
+        incomplete=None, source_page=record.source_page,
+    )
+
+
+def _escalation_plan(execution: Execution, native: Transcription) -> tuple[list[int], bool]:
+    """Identify failed/empty nonblank pages and unreadable tables from a native transcription."""
+    repair = native.header.get("pages_tree_repair")
+    if repair and repair.get("applied") is False and repair.get("pages_tree_defect"):
+        return [], False
+    failed_pages: list[int] = []
+    has_unreadable_table = False
+    for record in native.pages:
+        page_no = record.source_page
+        if page_no is None or page_no in execution.ocr_pages:
+            continue
+        blocks = record.payload.get("blocks", [])
+        remaining_err, has_other_error = _strip_table_error(record.incomplete, page_no)
+        if has_other_error:
+            clip_only = (
+                remaining_err is not None
+                and re.fullmatch(
+                    rf"page {page_no}: native clipping filter failed \([^)]+\); original PDF used",
+                    remaining_err,
+                ) is not None
+            )
+            if not (clip_only and blocks):
+                failed_pages.append(page_no)
+                continue
+        if not blocks and not record.text.strip() and is_nonblank_page(execution.pdf, page_no):
+            failed_pages.append(page_no)
+            continue
+        if any(block.get("error") for block in blocks):
+            has_unreadable_table = True
+    return failed_pages, has_unreadable_table
+
+
+class _AdoptedResult(Exception):
+    def __init__(self, loaded: LoadedResult) -> None:
+        self.loaded = loaded
+
+
+def _native_failure_transcription(pages: list[int], error: Exception, repair_info: dict) -> Transcription:
+    msg = f"{type(error).__name__}: {error}"
+    records = [
+        PageRecord(
+            page=idx, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0,
+            stop=None, capped=False, payload={}, stats={}, markdown="", text="",
+            incomplete=f"page {pno}: {msg}", source_page=pno,
+        )
+        for idx, pno in enumerate(pages, 1)
+    ]
+    return Transcription({"pages_tree_repair": repair_info}, records, unattributed=msg)
+
+
+def _page_has_ink(page) -> bool:
+    with page.render(72) as preview:
+        return sum(preview.histogram()[:245]) > 0
+
+
+def _supplement(execution: Execution, inputs: Inventory, emit: Emit, debug: Debug | None,
+                *, native_outcome: Transcription | None = None,
+                adopt_check: Callable[[Execution], LoadedResult | None] | None = None,
+                before_ocr: Callable[[], None] | None = None) -> tuple[Transcription, Execution]:
+    """Core hybrid orchestration returning `(outcome, effective_execution)` so published recipes stay exact."""
+    assert (execution.ocr_regions or execution.ocr_text or execution.ocr_pages or native_outcome is not None) \
+        and execution.model is not None and execution.crop_dpi is not None
+    if native_outcome is not None:
+        native = native_outcome
+    else:
+        try:
+            native = TRANSCRIBERS[NativeText.kind].transcribe(execution, None, page_events(emit, inputs))
+        except Exception as native_err:
+            repair_info = getattr(native_err, "pages_tree_repair", None)
+            if repair_info is None or (
+                isinstance(native_err, ConversionError) and "cancelled or deadline exceeded" in str(native_err)
+            ):
+                raise
+            native = _native_failure_transcription(inputs.pages, native_err, repair_info)
+            if repair_info.get("applied") is False and repair_info.get("pages_tree_defect"):
+                return native, execution
+    if native_outcome is None:
+        extra_failed, _ = _escalation_plan(execution, native)
+        if extra_failed:
+            extra_set = frozenset(extra_failed)
+            execution = replace(
+                execution,
+                ocr_regions=tuple(r for r in execution.ocr_regions if r.page not in extra_set),
+                ocr_pages=tuple(sorted({*execution.ocr_pages, *extra_failed})),
+            )
+            if adopt_check is not None:
+                adopted = adopt_check(execution)
+                if adopted is not None:
+                    raise _AdoptedResult(adopted)
+            native = replace(
+                native,
+                pages=[_empty_native_placeholder(r) if r.source_page in extra_set else r for r in native.pages],
+                unattributed=_clean_unattributed(native, frozenset(execution.ocr_pages)),
+            )
     blocks = {record.source_page: record.payload.get("blocks", []) for record in native.pages}
     native, text_regions, positions, text_kinds = unreadable_blocks(native, execution.ocr_text, execution.ocr_regions)
     regions = [*execution.ocr_regions, *text_regions]
@@ -347,9 +554,11 @@ def supplement(execution: Execution, inputs: Inventory, emit: Emit, debug: Debug
             removed.setdefault(region.page, set()).add(position)
     anchors = [sum(1 for i in range(len(blocks.get(region.page, []))) if i < place and i not in removed.get(region.page, ()))
                for region, place in zip(regions, places)]
-    if not regions:  # the screen saw an undecodable glyph that Docling's text does not keep
-        return native
-    emit({"type": "log", "text": f"Preserving native PDF text; OCR only on {len(regions)} regions."})
+    if not regions and not execution.ocr_pages:  # the screen saw an undecodable glyph that Docling's text does not keep
+        return native, execution
+    if before_ocr is not None:
+        before_ocr()
+    emit({"type": "log", "text": f"Preserving native PDF text; OCR only on {len(regions) + len(execution.ocr_pages)} regions."})
     orders: dict[int, int] = {}
     counts: dict[int, int] = {}
     for n in sorted(range(len(regions)), key=lambda n: (regions[n].page, places[n], n)):
@@ -361,6 +570,12 @@ def supplement(execution: Execution, inputs: Inventory, emit: Emit, debug: Debug
             for plan in artwork_crops(pages, ((region.page, region.bbox, orders[n], kinds[n])
                                               for n, region in enumerate(regions)), execution.crop_dpi):
                 plans.append(plan)
+                announce(emit, plan, len(plans), None)
+            for plan in whole_pages(pages, list(execution.ocr_pages), execution.crop_dpi):
+                if not _page_has_ink(pages.page(plan[0])):
+                    plan = (plan[0], replace(plan[1], ink=0.0), plan[2])
+                plans.append(plan)
+                anchors.append(0)
                 announce(emit, plan, len(plans), None)
 
             def recover(ordinal: int) -> CropPlan:
@@ -376,17 +591,31 @@ def supplement(execution: Execution, inputs: Inventory, emit: Emit, debug: Debug
                 page = pages.page(region.page)
                 width, height = page.render_size(execution.crop_dpi, context_box(page, region.bbox, ARTWORK_CONTEXT))
                 costs[index] = max(costs[index], min(width * height, MAX_RENDER_PIXELS) * CROP_BYTES)
-            ocr_inputs = inventory(sorted({region.page for region in regions}), plans, None)
+            ocr_inputs = inventory(sorted({plan[0] for plan in plans}), plans, None)
             recognized = transcribe(execution, MODELS[execution.model].kind, ocr_inputs, plans, costs, pages, emit,
                                     debug, recover)
     except CutError as error:
         raise ConversionError(f"Artwork crop failed: {error}") from error
-    return hybrid.supplement(native, recognized, plans, anchors, tables)
+    return hybrid.supplement(native, recognized, plans, anchors, tables), execution
+
+
+def supplement(execution: Execution, inputs: Inventory, emit: Emit, debug: Debug | None,
+               *, native_outcome: Transcription | None = None) -> Transcription:
+    """A hybrid execution: the native transcriber on the selected pages, then the record's transcriber on one
+    crop per region of textless artwork, per native table with no readable cells (read just after its block),
+    with `ocr_text`, per native block with an undecodable glyph (which leaves the native blocks and reads at its
+    place), and per whole-page OCR page in `ocr_pages`, merged by `kei_exp.transcription.hybrid`.
+    """
+    outcome, _ = _supplement(execution, inputs, emit, debug, native_outcome=native_outcome)
+    return outcome
 
 
 def run(execution: Execution, emit: Emit = print_event, *, book: BookPages | None = None,
         adopt: Callable[[str, list[int]], LoadedResult | None] | None = None,
-        before_ocr: Callable[[], None] | None = None) -> str:
+        before_ocr: Callable[[], None] | None = None,
+        ocr_fallback: OcrFallback | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        deadline: float | None = None) -> str:
     """Cut the supplied pages, transcribe them, write the result, and return its Markdown.
 
     The source is hashed before cutting and transcription. The API uses its private input.pdf; the CLI
@@ -405,15 +634,25 @@ def run(execution: Execution, emit: Emit = print_event, *, book: BookPages | Non
         raise ConversionError(f"page range {first}-{last} outside 1-{source.page_count}")
     assert (book is not None) == (execution.page_source == "ingest"), "ingest execution needs book pages"
     ingest_digest = book.digest if book is not None else None
+    fallback = ocr_fallback if ocr_fallback is not None else getattr(before_ocr, "ocr_fallback", None)
+    adopt_pages: list[int] | None = None
     if adopt is not None:
-        pages = (sorted({book.page(n).ingest.spread for n in book.numbers_in(execution.pages)}) if book is not None
-                 else list(range(first, last + 1)))  # as `inventory` lists them
-        adopted = adopt(fingerprint(recipe(execution, source.sha256, ingest_digest)), pages)
+        adopt_pages = (sorted({book.page(n).ingest.spread for n in book.numbers_in(execution.pages)})
+                       if book is not None else list(range(first, last + 1)))  # as `inventory` lists them
+        adopted = adopt(fingerprint(recipe(execution, source.sha256, ingest_digest)), adopt_pages)
         if adopted is not None:
             emit({"type": "log", "text": "OCR skipped: adopted an earlier run's result of this source and recipe"})
             return page_markdown(page.markdown for page in adopted.pages.values())
-    if before_ocr is not None:
+    if before_ocr is not None and execution.transcriber not in (hybrid.KIND, NativeText.kind):
         before_ocr()
+    base_emit = emit
+
+    def _guarded_emit(event: Event) -> None:
+        if (deadline is not None and time.monotonic() >= deadline) or (should_stop is not None and should_stop()):
+            raise ConversionError("OCR run cancelled or deadline exceeded")
+        base_emit(event)
+
+    emit = _guarded_emit
     try:
         # Book pages, or the PDF's when it is cut, stay open while the batches render; whole PDF pages are the
         # transcriber's to read.
@@ -446,9 +685,71 @@ def run(execution: Execution, emit: Emit = print_event, *, book: BookPages | Non
                 # "the whole PDF"; the run is judged below with the refusal it always had.
                 outcome = Transcription({}, [], unattributed="the layout cut found no content")
             elif execution.transcriber == hybrid.KIND:
-                outcome = supplement(execution, inputs, emit, debug)
+                def _adopt_updated(updated: Execution) -> LoadedResult | None:
+                    if adopt is None or adopt_pages is None:
+                        return None
+                    return adopt(fingerprint(recipe(updated, source.sha256, ingest_digest)), adopt_pages)
+
+                try:
+                    outcome, execution = _supplement(
+                        execution, inputs, emit, debug,
+                        adopt_check=_adopt_updated, before_ocr=before_ocr,
+                    )
+                except _AdoptedResult as hit:
+                    emit({"type": "log", "text": "OCR skipped: adopted an earlier run's result of this source and recipe"})
+                    return page_markdown(page.markdown for page in hit.loaded.pages.values())
             elif execution.transcriber == NativeText.kind:  # text, no raster: nothing to batch
-                outcome = TRANSCRIBERS[NativeText.kind].transcribe(execution, None, sink)
+                native_transcriber = TRANSCRIBERS[NativeText.kind]
+                try:
+                    if should_stop is not None or deadline is not None:
+                        outcome = native_transcriber.transcribe(
+                            execution, None, sink, should_stop=should_stop, deadline=deadline)
+                    else:
+                        outcome = native_transcriber.transcribe(execution, None, sink)
+                except Exception as native_err:
+                    repair_info = getattr(native_err, "pages_tree_repair", None)
+                    if repair_info is None or (
+                        isinstance(native_err, ConversionError) and "cancelled or deadline exceeded" in str(native_err)
+                    ):
+                        raise
+                    outcome = _native_failure_transcription(inputs.pages, native_err, repair_info)
+                if fallback is not None:
+                    failed_pages, has_unreadable_table = _escalation_plan(execution, outcome)
+                    if failed_pages or has_unreadable_table:
+                        model_record = MODELS[fallback.model]
+                        escalated = replace(
+                            execution,
+                            transcriber=hybrid.KIND,
+                            model=fallback.model,
+                            repo=model_record.repo,
+                            url=fallback.url,
+                            cut="none",
+                            layout_model=None,
+                            crop_dpi=fallback.crop_dpi,
+                            max_image_size=fallback.max_image_size,
+                            max_output_tokens=fallback.max_output_tokens,
+                            stream=fallback.stream,
+                            ocr_pages=tuple(sorted(set(failed_pages))),
+                        )
+                        if adopt is not None and adopt_pages is not None:
+                            adopted = adopt(fingerprint(recipe(escalated, source.sha256, ingest_digest)), adopt_pages)
+                            if adopted is not None:
+                                emit({"type": "log",
+                                      "text": "OCR skipped: adopted an earlier run's result of this source and recipe"})
+                                return page_markdown(page.markdown for page in adopted.pages.values())
+                        if fallback.probe is not None:
+                            fallback.probe(escalated)
+                        failed_set = frozenset(escalated.ocr_pages)
+                        cleaned_pages = [
+                            _empty_native_placeholder(rec) if rec.source_page in failed_set
+                            else replace(rec, incomplete=_strip_table_error(rec.incomplete, rec.source_page)[0])
+                            for rec in outcome.pages
+                        ]
+                        cleaned_unattributed = _clean_unattributed(outcome, failed_set)
+                        outcome, execution = _supplement(
+                            escalated, inputs, emit, debug,
+                            native_outcome=replace(outcome, pages=cleaned_pages, unattributed=cleaned_unattributed),
+                        )
             elif plans is not None:
                 outcome = transcribe(execution, execution.transcriber, inputs, plans, crop_costs(plans), pages, emit,
                                      debug)
@@ -497,5 +798,8 @@ def run(execution: Execution, emit: Emit = print_event, *, book: BookPages | Non
     # looking like a transient network failure and earning two pointless GPU retries. The message text itself
     # is not load-bearing any more and can be reworded freely.
     if outcome.incomplete:
-        raise IncompleteConversionError(f"Conversion incomplete; output not written: {outcome.incomplete}")
+        err = IncompleteConversionError(f"Conversion incomplete; output not written: {outcome.incomplete}")
+        if "pages_tree_repair" in outcome.header:
+            setattr(err, "pages_tree_repair", outcome.header["pages_tree_repair"])
+        raise err
     return markdown

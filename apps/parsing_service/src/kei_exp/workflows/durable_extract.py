@@ -23,6 +23,7 @@ from kei_exp.kie.extract.method import ArticleOptions
 from kei_exp.kie.extract.unified import UnifiedOptions
 from kei_exp.kie.extract.models import Router, resolve, routes
 from kei_exp.kie.extract.run import ExtractRequest, dispatch, Options
+from kei_exp.kie.extract.scheduler import SHARED_BACKPRESSURE, estimate_inflight_tokens
 from kei_exp.kie.passages import load
 from kei_exp.workflows import config
 from kei_exp.workflows.coordination import CoordinationPool, Lease
@@ -262,19 +263,37 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
         if not lease.call("begin_call", capture):
             return {"ok": True, "boundary": True}
         started = monotonic()
+        endpoint_url = request["provider"].get("url") or ""
+        endpoint_cap = (
+            0
+            if not endpoint_url
+            else (config.MAX_ENDPOINT_INFLIGHT or max(1, config.CATALOG_CHUNKS))
+        )
+        est_tokens = estimate_inflight_tokens(
+            request["budget"].get("counted"),
+            body.get("max_tokens"),
+            system=body.get("system", ""),
+            user=body.get("user", ""),
+        )
         try:
-            if native:
-                parsed,call=calls.structure(client,**body)
-                attempts=[call]
-            else:
-                counter = PinnedCounter(request["budget"],
-                    upper_bound=request.get("tokenizer", {}).get("input_counting") == "upper_bound")
-                require_object = (body["stage"] in ("document", "record")
-                                  and lease.state["selection"]["resolved"]["options"].get("strategy") == "article")
-                parsed, attempts = calls.complete(client, **body, counter=counter, require_object=require_object)
-                drop_stale_counts(extraction, attempt, attempts, upper_bound=counter.upper_bound)
-                if shown:
-                    shown.done()
+            with SHARED_BACKPRESSURE.slot(
+                endpoint_url,
+                est_tokens,
+                max_inflight=endpoint_cap,
+                max_tokens=config.MAX_INFLIGHT_TOKENS,
+            ):
+                if native:
+                    parsed,call=calls.structure(client,**body)
+                    attempts=[call]
+                else:
+                    counter = PinnedCounter(request["budget"],
+                        upper_bound=request.get("tokenizer", {}).get("input_counting") == "upper_bound")
+                    require_object = (body["stage"] in ("document", "record")
+                                      and lease.state["selection"]["resolved"]["options"].get("strategy") == "article")
+                    parsed, attempts = calls.complete(client, **body, counter=counter, require_object=require_object)
+                    drop_stale_counts(extraction, attempt, attempts, upper_bound=counter.upper_bound)
+                    if shown:
+                        shown.done()
             output = {"parsed": parsed, "calls": [asdict(call) for call in attempts]}
             if not native and attempts[-1].ok and client.token_scores is not None:
                 output["tokenLogprobs"] = client.token_scores

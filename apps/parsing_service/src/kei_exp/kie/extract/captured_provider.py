@@ -3,10 +3,24 @@ stream and usage options."""
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
+import threading
 import time
 import unicodedata
 
 import requests
+
+_ORIG_REQUESTS_POST = requests.post
+_THREAD_LOCAL = threading.local()
+
+
+def _http_post(url: str, *, json: dict, timeout: float, stream: bool = False):
+    if requests.post is not _ORIG_REQUESTS_POST:
+        return requests.post(url, json=json, timeout=timeout, **({"stream": True} if stream else {}))
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _THREAD_LOCAL.session = session
+    return session.post(url, json=json, timeout=timeout, **({"stream": True} if stream else {}))
 
 from kei_exp.kie.extract.calls import WHITESPACE_LOOP
 from kei_exp.kie.extract.llm import UNSUPPORTED, ModelOutputError, Reply, _reply
@@ -163,14 +177,14 @@ class CapturedChat:
                  and self.on_text is not None else None)
         if self.on_text is not None or guard is not None:
             return self._streamed(started, guard)
-        response=requests.post(self.provider["url"],json=self.payload,timeout=self.provider["timeout"])
+        response=_http_post(self.provider["url"],json=self.payload,timeout=self.provider["timeout"])
         if "response_format" in self.payload and response.status_code==400 and UNSUPPORTED.search(response.text):
             raise FormatRefused()
         return _reply(response,started,(), on_content=self.capture_scores if self.payload.get("logprobs") else None)
 
     def _streamed(self, started, guard):
         body={**self.payload,"stream":True,"stream_options":{"include_usage":True}}
-        with requests.post(self.provider["url"],json=body,timeout=self.provider["timeout"],stream=True) as response:
+        with _http_post(self.provider["url"],json=body,timeout=self.provider["timeout"],stream=True) as response:
             if "response_format" in self.payload and response.status_code==400 and UNSUPPORTED.search(response.text):
                 raise FormatRefused()
             if not response.headers.get("content-type","").startswith("text/event-stream"):

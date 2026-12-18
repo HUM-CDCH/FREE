@@ -34,8 +34,10 @@ export const METHOD_MESSAGES = {
 const wholeNumber = (message: string, minimum: number) => z.number({ error: message }).int(message).min(minimum, message)
 const optionalFactor = <T extends string>(value: T) => z.literal(value).nullable().optional()
 
-/** Article's method: the Parsing Service's `ArticleOptions` (`kie/extract/method.py`) field for field, with its
- *  defaults. Its cross-field rules are `articleSettingsIssues`, so every refusal names the field it concerns. */
+/** Article's method: the Parsing Service's Studio-admitted `ArticleOptions` (`kie/extract/method.py`) fields, with
+ *  their defaults (experimental flags `form_layout`, `field_localization`, `allow_partial_localization`, and
+ *  `reply_budget` stay excluded from Studio). Its cross-field rules are `articleSettingsIssues`, so every refusal
+ *  names the field it concerns. */
 export const articleSettingsSchema = z.object({
   context: z.enum(['full', 'bounded']).default('full'),
   context_tokens: wholeNumber(METHOD_MESSAGES.contextTokens, ARTICLE_MIN_CONTEXT_TOKENS).default(ARTICLE_REFERENCE_CONTEXT_TOKENS),
@@ -48,6 +50,7 @@ export const articleSettingsSchema = z.object({
   reading: z.enum(['source_batch', 'source_spans']).nullable().optional(),
   document_overflow: optionalFactor('batches'),
   batches_version: z.union([z.literal(1), z.literal(2)]).optional(),
+  row_blocks: optionalFactor('auto'),
 }).strict()
 export type ArticleSettings = z.output<typeof articleSettingsSchema>
 
@@ -57,11 +60,12 @@ export const ARTICLE_KEYS = [
   'evidence_policy', 'rendering', 'grouping', 'grounding_overflow',
 ] as const satisfies readonly (keyof ArticleSettings)[]
 
-/** Execution pins preserve the source reader and document-field budget policy across resumed selections. */
-export const ARTICLE_PIN_KEYS = [...ARTICLE_KEYS, 'reading', 'document_overflow', 'batches_version'] as const
+/** Execution pins preserve the source reader, table row-blocks mode, and document-field budget policy across resumed selections. */
+export const ARTICLE_PIN_KEYS = [...ARTICLE_KEYS, 'reading', 'document_overflow', 'batches_version', 'row_blocks'] as const
 /** Article's shared default: batched source selections on instruction models, with oversized checks read in windows. */
 export const REFERENCE_ARTICLE: ArticleSettings = Object.freeze(articleSettingsSchema.parse({
   grounding_overflow: 'windows', reading: 'source_spans', document_overflow: 'batches', batches_version: 2,
+  row_blocks: 'auto',
 }))
 
 export const UNIFIED_CATALOG_DEFAULTS_VERSION = 12 as const
@@ -210,6 +214,7 @@ export function activeSettings(settings: ExtractionSettings, strategy: Extractio
       reading,
       document_overflow: 'batches',
       batches_version: reading === 'source_spans' ? 2 : undefined,
+      row_blocks: reading === 'source_spans' ? 'auto' : undefined,
     }),
   }
 }

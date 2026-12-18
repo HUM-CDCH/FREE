@@ -19,6 +19,8 @@ import argparse
 import json
 import logging
 import sys
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 
@@ -27,7 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from kei_exp.kie.extract import article, unified
 from kei_exp.kie.extract import models as extraction_models
 from kei_exp.kie.extract.llm import Chat
-from kei_exp.kie.extract.method import REFERENCE, ArticleOptions
+from kei_exp.kie.extract.method import REFERENCE, ArticleOptions, cooperative_stop, stop_requested
 from kei_exp.kie.extract.models import Router, as_router, chats_for
 from kei_exp.kie.extract.schema import RecordScope, Schema
 from kei_exp.kie.extract.unified import DEFAULT_ENTRY_VERSION, DEFAULTS_VERSION, ITEM, UnifiedOptions
@@ -98,7 +100,9 @@ class ExtractRequest(BaseModel):
     @model_validator(mode="after")
     def _strategy_serves_the_scope(self):
         if any(n.calculation for top in self.schema_.nodes for n in _nodes(top)) and (
-                self.options.strategy != "article" or not extraction_models.supports_source_batch(self.options.article)):
+                self.options.strategy != "article"
+                or not extraction_models.supports_source_batch(self.options.article)
+                or (self.options.article is not None and self.options.article.form_layout is not None)):
             raise ValueError("declared calculations require full-source Article with plain rendering and semantic verification")
         declared = self.schema_.record_scope
         if declared is not None and SERVICE_STRATEGIES[self.options.strategy] != declared:
@@ -157,7 +161,7 @@ def extract(run_dir: Path, request: ExtractRequest, chat: Chat | Router, *, gene
 
 
 def dispatch(run_dir: Path | None, evidence: Evidence, request: ExtractRequest, chat: Chat | Router, *, counter=None,
-             chunks: int = 1) -> dict:
+             chunks: int = 1, should_stop: Callable[[], bool] | None = None) -> dict:
     """The implementation the request's scope and options choose, over `evidence` already read, and its result held
     to the scope's cardinality: a document-scope result that is not exactly one record is a `RecordScopeViolation`,
     never an artifact; a records-scope result may hold any number, none included. Durable execution and the research
@@ -166,13 +170,50 @@ def dispatch(run_dir: Path | None, evidence: Evidence, request: ExtractRequest, 
     fingerprint, which the marks never change."""
     chat = as_router(chat)
     scope = request.record_scope
-    if scope == "document":
-        result = article.extract(run_dir, evidence, request, chat, counter=counter, chunks=chunks)
-    else:
-        result = unified.extract(run_dir, evidence, request, chat, counter=counter, chunks=chunks)
+    scheduler = None
+    if scope == "document" and chat.runtime is None and (chunks > 1 or chat.scheduler is not None):
+        if chat.scheduler is not None:
+            scheduler = chat.scheduler
+        else:
+            from kei_exp.kie.extract.scheduler import LocalCallScheduler
+            scheduler = LocalCallScheduler(
+                chunks=chunks,
+                start_page=request.options.start_page,
+                counters=counter if isinstance(counter, dict) else None,
+                should_stop=should_stop,
+            )
+    effective_stop = scheduler.wrap_should_stop(should_stop) if scheduler is not None else should_stop
+    kwargs = {"should_stop": effective_stop} if effective_stop is not None else {}
+    with cooperative_stop(effective_stop):
+        if scope == "document":
+            if scheduler is not None:
+                result = scheduler.run(
+                    lambda: article.extract(run_dir, evidence, request, chat, counter=counter, chunks=chunks, **kwargs)
+                )
+            else:
+                result = article.extract(run_dir, evidence, request, chat, counter=counter, chunks=chunks, **kwargs)
+        else:
+            result = unified.extract(run_dir, evidence, request, chat, counter=counter, chunks=chunks, **kwargs)
     if scope == "document" and len(result["records"]) != 1:
         raise RecordScopeViolation(f"record_scope_violation: a document-scope extraction is exactly one record, "
                                    f"and the {request.options.strategy!r} strategy returned {len(result['records'])}")
+    deadline_hit = stop_requested(should_stop) or any(
+        isinstance(i, dict) and i.get("code") == "deadline_partial" for i in result.get("issues", [])
+    )
+    if deadline_hit:
+        if not any(isinstance(i, dict) and i.get("code") == "deadline_partial" for i in result.get("issues", [])):
+            result.setdefault("issues", []).append(
+                {"code": "deadline_partial", "detail": "Stopped before value mark placement due to cooperative deadline."}
+            )
+        if isinstance(result.get("completion"), dict):
+            result["completion"]["processing"] = False
+        if isinstance(result.get("completeness"), dict):
+            result["completeness"]["processing"] = False
+            result["completeness"]["complete"] = False
+        if scope != "document":
+            result["complete"] = False
+        logger.info("value marks: skipped due to cooperative stop")
+        return result
     # pdfium's lock is Docling's: imported when linking, never by a module the worker loads before its slot
     from kei_exp.kie.extract.value_mark import place_links
     counts = place_links(result.get("evidence", []), evidence.passages,

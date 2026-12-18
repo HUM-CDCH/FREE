@@ -1,11 +1,35 @@
 """Explicit experimental choices. Omitted options retain the captured production reference."""
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 GroundingChoice = Literal["semantic", "quoted", "spans", "off"]
+
+_STOP_CALLBACK: ContextVar[Callable[[], bool] | None] = ContextVar("extract_stop_callback", default=None)
+
+
+@contextmanager
+def cooperative_stop(callback: Callable[[], bool] | None) -> Iterator[None]:
+    """Bind a cooperative wall-clock stop predicate for the current extraction dispatch."""
+    if callback is None:
+        yield
+        return
+    token = _STOP_CALLBACK.set(callback)
+    try:
+        yield
+    finally:
+        _STOP_CALLBACK.reset(token)
+
+
+def stop_requested(callback: Callable[[], bool] | None = None) -> bool:
+    """Whether the caller's cooperative deadline predicate requests stopping before admitting new work."""
+    fn = callback if callback is not None else _STOP_CALLBACK.get()
+    return bool(fn is not None and fn())
 
 
 class ArticleOptions(BaseModel):
@@ -21,6 +45,11 @@ class ArticleOptions(BaseModel):
     reading: Literal["source_batch", "source_spans"] | None = None
     document_overflow: Literal["batches"] | None = None
     batches_version: Literal[1, 2] | None = None
+    form_layout: Literal["spatial"] | None = None
+    field_localization: Literal["sections"] | None = None
+    allow_partial_localization: bool | None = None
+    reply_budget: Literal["context"] | None = None
+    row_blocks: Literal["auto"] | None = None
 
     @field_validator("batches_version", mode="before")
     @classmethod
@@ -34,7 +63,8 @@ class ArticleOptions(BaseModel):
     def serialized(self, handler):
         result = handler(self)
         for key in ("evidence_policy", "rendering", "grouping", "grounding_overflow", "reading",
-                    "document_overflow", "batches_version"):
+                    "document_overflow", "batches_version", "form_layout", "field_localization",
+                    "allow_partial_localization", "reply_budget", "row_blocks"):
             if result.get(key) is None:
                 result.pop(key, None)
         return result
@@ -49,12 +79,15 @@ class ArticleOptions(BaseModel):
             raise ValueError("overlap applies to bounded contexts only")
         if self.grouping is not None and self.context != "bounded":
             raise ValueError("structural grouping requires bounded contexts")
+        if self.allow_partial_localization is not None and self.field_localization is None:
+            raise ValueError("allow_partial_localization requires field_localization")
         return self
 
 
 # Article uses the same explicit defaults in Studio and the Parsing Service.
 REFERENCE = ArticleOptions(grounding_overflow="windows", reading="source_spans",
-                           document_overflow="batches", batches_version=2)
+                           document_overflow="batches", batches_version=2,
+                           row_blocks="auto")
 
 
 class LimitedCounter:

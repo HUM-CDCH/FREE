@@ -46,14 +46,17 @@ def supplement(native: Transcription, recognized: Transcription, crops: list[Cro
             continue
         markdown, text, unreadable = _export(converter, page, supplements)
         reasons = [p.incomplete for p in [page, *(s.record for s in supplements)] if p.incomplete]
-        if not page.payload.get("blocks") and all(s.crop[1].kind != "text" for s in supplements):
+        if not page.payload.get("blocks") and all(s.crop[1].kind not in ("text", "page") for s in supplements):
             reasons.append(f"page {page.source_page}: native evidence has no located blocks")
         if unreadable:
             reasons.append(f"page {page.source_page}: hybrid HTML export failed: {unreadable}")
-        # Artwork may hold no text; a native block read by OCR always did. So must a table Docling found no readable
-        # cells in: an empty read cannot tell a blank grid from a table OCR missed.
+        # Artwork may hold no text; a native block read by OCR always did. So must a whole-page OCR supplement on an
+        # ink-bearing page or a table Docling found no readable cells in: an empty read cannot tell a blank grid or a
+        # lost page from a textless one. An inkless whole-page raster (ink <= 0) is genuinely blank.
         reasons += [f"page {page.source_page}: OCR of native text crop {s.ordinal} returned no text"
                     for s in supplements if s.crop[1].kind == "text" and not _has_text(s.record)]
+        reasons += [f"page {page.source_page}: whole-page OCR crop {s.ordinal} returned no text"
+                    for s in supplements if s.crop[1].kind == "page" and s.crop[1].ink > 0 and not _has_text(s.record)]
         reasons += [
             f"page {page.source_page}: OCR of crop {s.ordinal}, a table with no readable cells, returned no table text"
             for s in supplements if s.ordinal in tables and not _reads_table(s.record)]

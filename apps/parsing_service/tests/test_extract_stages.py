@@ -338,3 +338,60 @@ def test_a_refused_attempt_is_recorded_as_its_own_failed_call():
     _, calls, _ = extract_record(passages(), SCHEMA, chat, record=0, counter=FixedCounter())
     assert [(call.ok, call.error) for call in calls] == [
         (False, "HTTP 400: response_format is not supported"), (True, None)]
+
+
+def test_expanded_reply_budget_raises_document_and_record_max_tokens_without_changing_llm_default():
+    from kei_exp.kie.extract.llm import OpenAIChat
+
+    assert OpenAIChat.max_tokens == 8192
+    seen_max_tokens = []
+
+    class RecordingChat(FakeChat):
+        def complete(self, *, system, user, schema, max_tokens=None):
+            seen_max_tokens.append(max_tokens)
+            return super().complete(system=system, user=user, schema=schema, max_tokens=max_tokens)
+
+    chat_default = RecordingChat(lambda *_: {"title": "Doc"})
+    extract_document(evidence(), SCHEMA, chat_default, counter=FixedCounter())
+    assert seen_max_tokens[-1] == 2048
+
+    chat_expanded = RecordingChat(lambda *_: {"title": "Doc"})
+    extract_document(evidence(), SCHEMA, chat_expanded, counter=FixedCounter(), expand_reply=True)
+    assert seen_max_tokens[-1] == 16384
+
+    chat_rec_expanded = RecordingChat(lambda *_: {"entry_no": "31"})
+    extract_record(passages()[1:3], SCHEMA, chat_rec_expanded, counter=FixedCounter(), expand_reply=True)
+    assert seen_max_tokens[-1] == 32768 - 10  # never shrinks extract_record below remaining
+
+    # Clamp check (#16): bounded_document with expand_reply=True clamps minimum_reply_tokens <= max_tokens
+    # and refuses cleanly when remaining < REPLY_TOKENS.
+    class TightCounter:
+        context_tokens = 9000
+
+        def request_tokens(self, *args):
+            return 4500  # remaining = 4500 (>= 4096), bounded_document counted=4500
+
+    bounded_seen = []
+
+    class SpyChat(FakeChat):
+        def complete(self, *, system, user, schema, max_tokens=None):
+            bounded_seen.append(max_tokens)
+            return super().complete(system=system, user=user, schema=schema, max_tokens=max_tokens)
+
+    _, calls_ok, _ = extract_record(
+        passages()[1:3], SCHEMA, SpyChat(lambda *_: Reply('{"entry_no":"31"}', 4500, 5, "stop", 0)),
+        counter=TightCounter(), bounded_document=True, expand_reply=True,
+    )
+    assert calls_ok[-1].ok and bounded_seen[-1] == 4500
+
+    class TooFullCounter:
+        context_tokens = 5000
+
+        def request_tokens(self, *args):
+            return 4000  # remaining = 1000 < REPLY_TOKENS (4096)
+
+    refused_chat = SpyChat(lambda *_: {"entry_no": "31"})
+    _, calls_refused, _ = extract_record(
+        passages()[1:3], SCHEMA, refused_chat, counter=TooFullCounter(), expand_reply=True,
+    )
+    assert not refused_chat.calls and not calls_refused[0].ok

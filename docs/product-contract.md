@@ -172,7 +172,7 @@ FREE's normative product and safety contract is:
    spellings in `location.alternatives`) and preserves its raw text and offsets.
    Unsupported dates remain ungrounded. Selections with `document_overflow: "batches"` split oversized
    document-metadata and record schemas separately at top-level field boundaries; new admissions pin
-   `document_overflow: "batches"` and, on `source_spans`, `batches_version: 2`. All record groups read the same source and contribute to one root, keeping their evidence,
+   `document_overflow: "batches"` and, on `source_spans`, `batches_version: 2` and `row_blocks: "auto"` (cleared alongside `reading` on routes that do not support `source_batch`, while historical admissions without `row_blocks` retain their original pins and replay unchanged). All record groups read the same source and contribute to one root, keeping their evidence,
    reconciliation and verification rules. When an eligible non-derived `source_spans` Article has at least
    three nonblank pages, no bulk `@rows` list, an exact token counter (not an upper-bound framing budget), both role
    contexts at least 8,192 tokens (`2 * REPLY_TOKENS`), prompt/schema overhead at most half of the window's usable

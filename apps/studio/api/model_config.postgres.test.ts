@@ -23,11 +23,13 @@ describe('advanced settings in PostgreSQL', () => {
     const expected = structuredClone(saved)
     delete expected.extractionSettings.article.document_overflow // Pinned at admission.
     delete expected.extractionSettings.article.batches_version // Pinned at admission.
+    delete expected.extractionSettings.article.row_blocks // Pinned at admission.
     await applyAccountModelConfig({ config: saved }, { researcherAccountId: account.id, store, keys })
     const loaded = await readAccountModelConfig(account.id, store)
     expect(loaded).toEqual(expected)
     expect(loaded.extractionSettings.article?.document_overflow).toBeUndefined()
     expect(loaded.extractionSettings.article?.batches_version).toBeUndefined()
+    expect(loaded.extractionSettings.article?.row_blocks).toBeUndefined()
     const refused = { ...saved, extractionSettings: { article: { ...REFERENCE_ARTICLE, context: 'full' as const, overlap_passages: 1 } } }
     await expect(applyAccountModelConfig({ config: refused }, { researcherAccountId: account.id, store, keys }))
       .rejects.toMatchObject({ status: 409, code: 'invalid_model_config' })

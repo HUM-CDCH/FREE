@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from kei_exp.kie.extract.calls import complete, refused_call
 from kei_exp.kie.extract.llm import Chat
-from kei_exp.kie.extract.rendering import structured_source
+from kei_exp.kie.extract.rendering import spatial_source, structured_source
 from kei_exp.kie.extract.schema import Node, Schema, conform, json_schema, notes, typed_reading
 from kei_exp.kie.extract.tokens import TokenCounter
 from kei_exp.kie.passages import Evidence, Passage, text_of
@@ -37,6 +37,15 @@ DOCUMENT = ("The document is the one object to extract: the source below is all 
 # The least reply allowance Article's document root is given (`extract_record`).
 REPLY_TOKENS = 4096
 DOCUMENT_REPLY_TOKENS = 2048
+EXPANDED_REPLY_CAP = 16384
+SPATIAL_FORM_GUIDANCE = (
+    "Form layout rules: Pipe-separated segments (` | `) and table rows preserve visual column alignment; "
+    "match each label only to its own adjacent value or column cell, and never borrow a neighbor's value into an empty cell (`|  |`). "
+    "An explicit printed zero (`0`, `0.00`) is a populated number: return 0 (never null). "
+    "A blank box, underline (`___`), or absent field is null (never return empty string \"\" or 0). "
+    "For checkboxes/markers: checked (`[x]`, `[X]`, `☑`, `☒`, `✓`, `✔`) means true/selected; unchecked (`[ ]`, `☐`) means false/unselected. "
+    "Follow any format, pattern, range, length, constant, or enum constraints given in field notes."
+)
 
 
 @dataclass(frozen=True)
@@ -62,8 +71,10 @@ class Issue:
     path: tuple[str | int, ...] | None = None
 
 
-def _instruction(schema: Schema, nodes: Sequence) -> str:
+def _instruction(schema: Schema, nodes: Sequence, *, spatial_forms: bool = False) -> str:
     lines = [GUARDRAIL, f"A record is: {schema.record_description}", *notes(nodes)]
+    if spatial_forms:
+        lines.append(SPATIAL_FORM_GUIDANCE)
     return "\n".join(lines)
 
 
@@ -88,21 +99,30 @@ def _value_reply(answer, attempts, nodes, *, read_fields=None):
     return fields, attempts, issues
 
 
-def document_request(source: str, schema: Schema):
+def document_request(source: str, schema: Schema, *, spatial_forms: bool = False):
     nodes = schema.document_nodes
-    return _instruction(schema, nodes), f"### Source document\n{source}\n\nReturn the JSON object now.", json_schema(nodes)
+    return _instruction(schema, nodes, spatial_forms=spatial_forms), f"### Source document\n{source}\n\nReturn the JSON object now.", json_schema(nodes)
 
 
 def extract_document(evidence: Evidence, schema: Schema, chat: Chat, *, counter: TokenCounter,
-                     structured: bool = False) -> tuple[dict, list[Call], list[Issue]]:
+                     structured: bool = False, spatial_forms: bool = False,
+                     expand_reply: bool = False) -> tuple[dict, list[Call], list[Issue]]:
     """The fields that belong to the document as a whole, from one counted call over its text."""
     nodes = schema.document_nodes
     if not nodes:
         return {}, [], []
-    source = structured_source(evidence.passages) if structured else text_of(evidence.passages)
-    system, user, output = document_request(source, schema)
+    source = structured_source(evidence.passages) if structured else (
+        spatial_source(evidence.passages) if spatial_forms else text_of(evidence.passages)
+    )
+    system, user, output = document_request(source, schema, spatial_forms=spatial_forms)
+    max_tokens = DOCUMENT_REPLY_TOKENS
+    if expand_reply:
+        counted = counter.request_tokens(system, user, output)
+        remaining = (counter.context_tokens or 0) - counted
+        if remaining >= DOCUMENT_REPLY_TOKENS:
+            max_tokens = min(remaining, EXPANDED_REPLY_CAP)
     answer, attempts = complete(chat, stage="document", record=None, system=system, user=user, schema=output,
-                                counter=counter, max_tokens=DOCUMENT_REPLY_TOKENS, require_object=True)
+                                counter=counter, max_tokens=max_tokens, require_object=True)
     return _value_reply(answer, attempts, nodes)
 
 
@@ -110,7 +130,8 @@ def extract_record(passages: Sequence[Passage], schema: Schema, chat: Chat, *, c
                    record: int | None = None, structured: bool = False,
                    bounded_document: bool = False, page: int | None = None,
                    read_fields: Callable[[dict, Sequence[Node]], tuple[dict, list[Issue]]] | None = None, request=None,
-                   allow_partial_reply: bool = False
+                   allow_partial_reply: bool = False, spatial_forms: bool = False,
+                   expand_reply: bool = False
                    ) -> tuple[dict, list[Call], list[Issue]]:
     """The document's own root (Article) from one structured-output call over one of its value contexts. The root
     restates every item its context gives, so its reply may use the served context its counted input leaves, and a
@@ -121,12 +142,20 @@ def extract_record(passages: Sequence[Passage], schema: Schema, chat: Chat, *, c
     if not nodes:
         return {}, [], []
     if request is None:
-        source = structured_source(passages) if structured else text_of(passages)
-        request = record_request(source, schema)
+        source = structured_source(passages) if structured else (
+            spatial_source(passages) if spatial_forms else text_of(passages)
+        )
+        request = record_request(source, schema, spatial_forms=spatial_forms)
     system, user, reply_schema = request
     counted = counter.request_tokens(system, user, reply_schema)
-    if allow_partial_reply:
-        remaining = (counter.context_tokens or 0) - counted
+    remaining = (counter.context_tokens or 0) - counted
+    if expand_reply and allow_partial_reply:
+        if remaining < REPLY_TOKENS:
+            return _value_reply(None, [refused_call("record", record, counted, counter.context_tokens, REPLY_TOKENS)], nodes)
+        # Never shrink extract_record below `remaining`; keep full served context available.
+        max_tokens = remaining
+        minimum_reply_tokens = min(max_tokens, max(REPLY_TOKENS, counted)) if bounded_document else REPLY_TOKENS
+    elif allow_partial_reply:
         if remaining < REPLY_TOKENS:
             # Refuse before durable capture, so the sibling groups can still be saved.
             return _value_reply(None, [refused_call("record", record, counted, counter.context_tokens, REPLY_TOKENS)], nodes)
@@ -134,30 +163,31 @@ def extract_record(passages: Sequence[Passage], schema: Schema, chat: Chat, *, c
         max_tokens = remaining
     else:
         minimum_reply_tokens = max(REPLY_TOKENS, counted) if bounded_document else REPLY_TOKENS
-        max_tokens = max(REPLY_TOKENS, (counter.context_tokens or 0) - counted)
+        max_tokens = max(REPLY_TOKENS, remaining)
     answer, attempts = complete(chat, stage="record", record=record, system=system, user=user,
                                 schema=reply_schema, counter=counter, max_tokens=max_tokens,
                                 minimum_reply_tokens=minimum_reply_tokens, page=page, require_object=True)
     return _value_reply(answer, attempts, nodes, read_fields=read_fields)
 
 
-def record_request(source: str, schema: Schema):
+def record_request(source: str, schema: Schema, *, spatial_forms: bool = False):
     """Article's document-scope root request; the same prompt builder serves token admission and execution. Every
     record field is asked of the whole document under `DOCUMENT`, with no identity, record name or exclusion."""
     nodes = schema.record_nodes
     user = f"### Source document\n{source}\n\nReturn the JSON object now."
-    return DOCUMENT + "\n" + _instruction(schema, nodes), user, json_schema(nodes)
+    return DOCUMENT + "\n" + _instruction(schema, nodes, spatial_forms=spatial_forms), user, json_schema(nodes)
 
 
-def leaves(value: Any, path: tuple[str | int, ...] = ()) -> Iterator[tuple[tuple[str | int, ...], Any]]:
-    """Every populated leaf: a non-blank string or a number. Booleans and nulls are not claims to ground."""
+def leaves(value: Any, path: tuple[str | int, ...] = (), *,
+           include_booleans: bool = False) -> Iterator[tuple[tuple[str | int, ...], Any]]:
+    """Every populated leaf: a non-blank string or a number (plus booleans when `include_booleans=True`)."""
     if isinstance(value, dict):
         for key, item in value.items():
-            yield from leaves(item, (*path, key))
+            yield from leaves(item, (*path, key), include_booleans=include_booleans)
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            yield from leaves(item, (*path, index))
-    elif isinstance(value, bool) or value is None:
+            yield from leaves(item, (*path, index), include_booleans=include_booleans)
+    elif value is None or (isinstance(value, bool) and not include_booleans):
         return
     elif isinstance(value, str):
         if value.strip():

@@ -31,23 +31,25 @@ stay unverified. Source accounting, processing and evidence are reported apart; 
 """
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import re
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, date as _cal_date, datetime
+from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 from functools import partial
 from itertools import pairwise
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import requests
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from kei_exp.canonical import canonical_json
 from kei_exp.failures import TransientBackendError, classify
@@ -62,8 +64,9 @@ from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.grounding import running_footer_copies
 from kei_exp.kie.extract.locate import GAP, BlockText, _spans, forms, locate, nearly, normalise, printed, raw_range, unspaced
 from kei_exp.kie.extract.llm import bounded
+from kei_exp.kie.extract.method import stop_requested
 from kei_exp.kie.extract.models import ROLE, Router, instruction_chat
-from kei_exp.kie.extract.schema import Node, Schema, conform, evidence_policy, json_schema, notes
+from kei_exp.kie.extract.schema import Node, Schema, conform, evidence_policy, json_schema, notes, typed_reading
 from kei_exp.kie.extract.source_tools import SourceTools, repeated_header_parts
 from kei_exp.kie.extract.stages import Issue, merge
 from kei_exp.kie.extract.tokens import counters_for
@@ -202,6 +205,7 @@ class UnifiedOptions(BaseModel):
     candidates: int | None = Field(default=None, ge=1, le=1024)
     headings: bool | None = None
     entry_version: Literal[10, 11, 12, 13] | None = Field(default=None, exclude_if=lambda value: value is None)
+    row_blocks: Literal["auto"] | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("entry_version")
     @classmethod
@@ -209,6 +213,12 @@ class UnifiedOptions(BaseModel):
         if version is None:
             raise ValueError("omit entry_version to use Catalog entry version 9")
         return version
+
+    @model_validator(mode="after")
+    def _reject_explicit_null_row_blocks(self) -> Self:
+        if "row_blocks" in self.model_fields_set and self.row_blocks is None:
+            raise ValueError("omit row_blocks instead of passing null")
+        return self
 
     def dumped(self) -> dict:
         return self.model_dump(exclude_none=True)
@@ -310,6 +320,7 @@ def _execution(evidence: Evidence, schema: Schema, options: UnifiedOptions, chat
             | {"entry_reply": DEFAULTS[options.defaults]["entry_reply"]}
             | {"candidates": options.setting("candidates")}
             | ({"entry_version": options.entry_version} if options.entry_version else {})
+            | ({"row_blocks": options.row_blocks} if options.row_blocks is not None else {})
             | {"stages": stages} | ({"headings": False} if native else {})
             | ({"entry_reply": "reserve"} if native or options.output_tokens else {}),
             "models": chat.models,
@@ -349,7 +360,8 @@ def work_order(entries: list[dict], pages: dict[str, int], start_page: int | Non
 
 # --- extraction ----------------------------------------------------------------------------------------------------
 
-def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, counter=None, chunks: int = 1) -> dict:
+def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, counter=None, chunks: int = 1,
+            should_stop: Callable[[], bool] | None = None) -> dict:
     """The version 3 artifact for `request` (the validated `run.ExtractRequest`) over `evidence`; the execution,
     discovery and entry records live only in the artifact (`run_dir` is read only for the PDF the retained links'
     value marks are placed from, ADR 0031). Entries run `chunks` at a time, nearest `options.start_page` first
@@ -363,6 +375,14 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         gliformer.native_schema(schema)
         if options.headings is True:
             raise ValueError("GLiFormer pure extraction cannot use heading context")
+    durable = getattr(chat, "runtime", None) is not None
+    if options.row_blocks == "auto":
+        if durable:
+            raise ValueError("row_blocks='auto' is not supported for durable catalog runs")
+        if isinstance(chat.fields, gliformer.GLiFormerFields):
+            raise ValueError("row_blocks='auto' is not supported for GLiFormer extraction")
+        if schema.identity_node is not None:
+            raise ValueError("row_blocks='auto' is not supported when schema.identity_node is declared")
     counters = counter if isinstance(counter, dict) else (counters_for(chat) if counter is None
                                                            else dict.fromkeys(("fields", "reasoning"), counter))
     execution = _execution(evidence, schema, options, chat, counters)
@@ -379,7 +399,6 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     plan_execution(chat, f"unified-execution:{execution_sha256[:16]}", execution)
     # Durable planning never waits on a model: an `ask` replays a saved reply or captures the call and raises
     # `NeedsCall`, so it reads in turn, without threads; the calls run in their own workflows (durable_extract).
-    durable = getattr(chat, "runtime", None) is not None
     stopped: list[Boundary] = []
 
     def ask(*args) -> dict | None:
@@ -394,6 +413,34 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     entry_version = effective.get("entry_version", ENTRY_VERSION_WITHOUT_PIN)
     is_v13 = entry_version >= 13
     repeated_headers = repeated_section_headers(evidence.canonical_passages or evidence.passages) if is_v13 else frozenset()
+    deadline_stopped = False
+    extra_issues: list[Issue] = []
+    if should_stop is not None:
+        effective_stop: Callable[[], bool] | None = should_stop
+    else:
+        _stop_ctx = contextvars.copy_context()
+        effective_stop = (lambda: _stop_ctx.run(stop_requested)) if not durable else None
+
+    if options.row_blocks == "auto" and schema.record_nodes:
+        row_block_result = _extract_row_blocks(
+            run_dir=run_dir,
+            evidence=evidence,
+            request=request,
+            chat=chat,
+            counters=counters,
+            execution=execution,
+            execution_sha256=execution_sha256,
+            effective=effective,
+            budget=budget,
+            chunks=chunks,
+            started=started,
+            clock=clock,
+            repeated_headers=repeated_headers,
+            is_v13=is_v13,
+            should_stop=effective_stop,
+        )
+        if row_block_result is not None:
+            return row_block_result
 
     def discover() -> tuple[dict, bool]:
         identity = schema.identity_node
@@ -416,7 +463,8 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                                   exclude_repeated_headers=is_v13,
                                   continuation_prompt=is_v13,
                                   repeated_headers=repeated_headers,
-                                  respect_masks=is_v13)
+                                  respect_masks=is_v13,
+                                  should_stop=effective_stop if not durable else None)
         if body is None:
             raise BudgetRefused("not even one character of source fits a discovery request beside its instructions")
         complete, early = body.get("complete", True), durable
@@ -483,7 +531,8 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                break_index=break_index,
                masked_ranges=evidence.masked_ranges if is_v13 else (),
                source_tools=SourceTools(evidence) if selectable else None,
-               passages=evidence.passages, withheld=evidence.withheld, inferred_furniture=inferred_furniture)
+               passages=evidence.passages, withheld=evidence.withheld, inferred_furniture=inferred_furniture,
+               should_stop=effective_stop)
     passages = {passage.id: passage for passage in evidence.passages}
     pages = {passage.id: passage.page for passage in (*evidence.passages, *evidence.withheld)}
     native_fields = isinstance(chat.fields, gliformer.GLiFormerFields)
@@ -548,13 +597,16 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
             halt = threading.Event()
 
             def guarded(number: int) -> _Work | None:
-                if halt.is_set():
+                if halt.is_set() or (effective_stop is not None and effective_stop()):
                     return None
                 try:
-                    return one(number)
+                    res = one(number)
                 except BaseException:
                     halt.set()
                     raise
+                if res.windows == 0 and not res.calls and any(i.code == "deadline_partial" for i in res.issues):
+                    return None
+                return res
             with ThreadPoolExecutor(max_workers=max(1, chunks), thread_name_prefix="catalog-entry") as pool:
                 futures = {number: pool.submit(guarded, number) for number in order}
             for number, future in futures.items():
@@ -623,69 +675,96 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
             raise raised[min(raised)]
         return works
     if not complete:
-        # Each entry of the windows read so far is final, so its number is: it is read and listed now.
-        try:
-            read(found["entries"])
-        finally:
-            if found["entries"]:
-                plan_records(chat, "unified-prefix", [entry["ranges"] for entry in found["entries"]], partial=True)
-        raise stopped[0] if stopped else NeedsCall()
-    discovering(chat, None, None)
-    from kei_exp.kie.extract.retained import catalog_display_units
-    hist_snapshot = chat.runtime.historical.get("snapshot") if durable else None
-    source_rev = chat.runtime.lease.state["source"]["sourceRevisionId"] if durable else None
-    if not native_v13:
-        entry_scopes = [entry["ranges"] for entry in found["entries"]]
-        # Keep historical entry pins' (omitted/9..12) immutable `unified-records` manifests byte-identical on replay;
-        # Studio's repository reconciles retained display records downstream. Only v13 records reconciled display units
-        # (including `entryOrdinal` for active discovery entries) in the plan manifest itself.
-        display_units = (
-            catalog_display_units(source_rev, entry_scopes, hist_snapshot, include_entry_ordinal=True)
-            if is_v13 and durable and hist_snapshot
-            else None
-        )
-        plan_records(chat, "unified-records", entry_scopes, display_units=display_units)
-        entries = read(found["entries"])
-        if native_fields and durable:
-            # Keep historical native `unified-records` manifests immutable while deriving per-row canonical
-            # scopes from actual returned native windows (and normalizing persisted pre-upgrade planner outputs
-            # from `native_fields.windows` at `publish_final()`) so 0-row, multi-row, or multi-window outputs
-            # never shift attribution.
-            hist_native_scopes = [
+        if not durable and effective_stop is not None and effective_stop():
+            deadline_stopped = True
+            extra_issues.append(Issue("deadline_partial", "Cooperative deadline reached during discovery."))
+            entries = read(found["entries"]) if found["entries"] else []
+        else:
+            # Each entry of the windows read so far is final, so its number is: it is read and listed now.
+            try:
+                read(found["entries"])
+            finally:
+                if found["entries"]:
+                    plan_records(chat, "unified-prefix", [entry["ranges"] for entry in found["entries"]], partial=True)
+            raise stopped[0] if stopped else NeedsCall()
+    else:
+        discovering(chat, None, None)
+        from kei_exp.kie.extract.retained import catalog_display_units
+        hist_snapshot = chat.runtime.historical.get("snapshot") if durable else None
+        source_rev = chat.runtime.lease.state["source"]["sourceRevisionId"] if durable else None
+        if not native_v13:
+            entry_scopes = [entry["ranges"] for entry in found["entries"]]
+            # Keep historical entry pins' (omitted/9..12) immutable `unified-records` manifests byte-identical on replay;
+            # Studio's repository reconciles retained display records downstream. Only v13 records reconciled display units
+            # (including `entryOrdinal` for active discovery entries) in the plan manifest itself.
+            display_units = (
+                catalog_display_units(source_rev, entry_scopes, hist_snapshot, include_entry_ordinal=True)
+                if is_v13 and durable and hist_snapshot
+                else None
+            )
+            plan_records(chat, "unified-records", entry_scopes, display_units=display_units)
+            entries = read(found["entries"])
+            if native_fields and durable:
+                # Keep historical native `unified-records` manifests immutable while deriving per-row canonical
+                # scopes from actual returned native windows (and normalizing persisted pre-upgrade planner outputs
+                # from `native_fields.windows` at `publish_final()`) so 0-row, multi-row, or multi-window outputs
+                # never shift attribution.
+                hist_native_scopes = [
+                    _native_row_scope(
+                        window.get("primary_ranges") or window["ranges"],
+                        row_idx,
+                    )
+                    for work in entries if work is not None
+                    for window in work.native or ()
+                    for row_idx, _ in enumerate(window["output"]["record"])
+                ]
+                chat.runtime.scopes.clear()
+                chat.runtime.scopes.update({idx: scope for idx, scope in enumerate(hist_native_scopes)})
+        else:
+            try:
+                entries = read(found["entries"])
+            except NeedsCall:
+                if found["entries"]:
+                    plan_records(chat, "unified-prefix", [entry["ranges"] for entry in found["entries"]], partial=True)
+                raise
+            native_scopes = [
                 _native_row_scope(
                     window.get("primary_ranges") or window["ranges"],
                     row_idx,
                 )
-                for work in entries
+                for work in entries if work is not None
                 for window in work.native or ()
                 for row_idx, _ in enumerate(window["output"]["record"])
             ]
-            chat.runtime.scopes.clear()
-            chat.runtime.scopes.update({idx: scope for idx, scope in enumerate(hist_native_scopes)})
-    else:
-        try:
-            entries = read(found["entries"])
-        except NeedsCall:
-            if found["entries"]:
-                plan_records(chat, "unified-prefix", [entry["ranges"] for entry in found["entries"]], partial=True)
-            raise
-        native_scopes = [
-            _native_row_scope(
-                window.get("primary_ranges") or window["ranges"],
-                row_idx,
-            )
-            for work in entries
-            for window in work.native or ()
-            for row_idx, _ in enumerate(window["output"]["record"])
-        ]
-        display_units = catalog_display_units(source_rev, native_scopes, hist_snapshot) if durable and hist_snapshot else None
-        plan_records(chat, "unified-records", native_scopes, display_units=display_units)
+            display_units = catalog_display_units(source_rev, native_scopes, hist_snapshot) if durable and hist_snapshot else None
+            plan_records(chat, "unified-records", native_scopes, display_units=display_units)
+    completed_pairs = [
+        (orig_idx, meta, work)
+        for orig_idx, (meta, work) in enumerate(zip(found["entries"], entries, strict=True))
+        if work is not None
+    ]
+    if len(completed_pairs) < len(entries) or any(
+        any(i.code == "deadline_partial" for i in work.issues) for _, _, work in completed_pairs
+    ):
+        deadline_stopped = True
+        if len(completed_pairs) < len(entries):
+            extra_issues.append(Issue(
+                "deadline_partial",
+                f"Cooperative deadline reached after {len(completed_pairs)}/{len(entries)} entries.",
+            ))
+    entry_index_map = (
+        {orig_idx: new_idx for new_idx, (orig_idx, _, _) in enumerate(completed_pairs)}
+        if len(completed_pairs) < len(entries)
+        else None
+    )
+    completed_metas = [meta for _, meta, _ in completed_pairs]
+    entries = [work for _, _, work in completed_pairs]
     doc_evidence = (
         replace(evidence, passages=evidence.canonical_passages)
         if evidence.canonical_passages and (is_v13 or not evidence.passages)
         else evidence
     )
-    if schema.document_nodes:
+    if schema.document_nodes and not (not durable and effective_stop is not None and effective_stop()):
         if doc_evidence is evidence:
             doc_run = run
         else:
@@ -702,12 +781,24 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                 source_tools=SourceTools(doc_evidence) if doc_selectable else None,
                 passages=doc_evidence.passages,
                 withheld=doc_evidence.withheld,
+                should_stop=effective_stop,
             )
         document = doc_run.document(doc_evidence)
+        if any(i.code == "deadline_partial" for i in document.issues):
+            deadline_stopped = True
     else:
+        if schema.document_nodes and not durable and effective_stop is not None and effective_stop():
+            deadline_stopped = True
+            extra_issues.append(Issue("deadline_partial", "Cooperative deadline reached before document metadata."))
         document = None
+    if deadline_stopped:
+        has_doc_values = document is not None and any(_has_populated_scalar(v) for v in document.values.values())
+        if not entries and not has_doc_values:
+            raise TimeoutError("catalog_deadline_exceeded: cooperative deadline reached before any entry or document value completed")
     result = _artifact(evidence, request, chat, started, clock, execution, found, entries, document,
-                       doc_evidence=doc_evidence)
+                       doc_evidence=doc_evidence, entry_metas=completed_metas,
+                       deadline_stopped=deadline_stopped, discovery_complete=complete,
+                       extra_issues=extra_issues, entry_index_map=entry_index_map)
     if native_fields and durable:
         result["nativeScopesNormalized"] = True
         empty_native_scopes = [
@@ -2188,9 +2279,11 @@ class _Run:
                  masked_ranges: Sequence[tuple[str, int, int, int, int]] = (),
                  source_tools=None,
                  passages: Sequence[Passage] = (), withheld: Sequence[Passage] = (),
-                 inferred_furniture: frozenset[str] = frozenset()):
+                 inferred_furniture: frozenset[str] = frozenset(),
+                 should_stop: Callable[[], bool] | None = None):
         self.schema, self.budget, self.texts, self.effective = schema, budget, texts, effective
         self.tables = tables or {}
+        self.should_stop = should_stop
         self.nodes = schema.record_nodes
         self.scalars = dict(_scalar_nodes(self.nodes))
         self.order = {segment: index for index, segment in enumerate(texts)}  # each segment's place in source order
@@ -2222,6 +2315,11 @@ class _Run:
             for heading, members in under.items():
                 group = (Unit(*heading), tuple(members))
                 self.groups.update((number, group) for number in members)
+
+    def _stopped(self) -> bool:
+        return not getattr(self.budget.chat, "runtime", None) and (
+            self.should_stop() if self.should_stop is not None else stop_requested()
+        )
 
     def _read(self, stage: str, number: int | None, units: list[Unit], system: str, schema: dict, marker: str,
               heading: tuple[Unit, ...], out: _Work, *, parent: bool = False,
@@ -2270,6 +2368,12 @@ class _Run:
         replies = []
         queue = [(window, 0) for window in windows]
         while queue:
+            if not getattr(self.budget.chat, "runtime", None) and (
+                self.should_stop() if self.should_stop is not None else stop_requested()
+            ):
+                out.issues.append(Issue("deadline_partial", f"Cooperative deadline reached during {stage}.", number))
+                out.failed += 1
+                break
             window, depth = queue.pop(0)
             wb = window_breaks(window.primary)
             cb = ctx_breaks(window.heading)
@@ -2633,6 +2737,15 @@ class _Run:
                 fits = True
                 if id(group[0]) in shared:
                     answer = {labels[0]: shared[id(group[0])]}
+                elif self._stopped():
+                    out.issues.append(Issue("deadline_partial", "Cooperative deadline reached before verification.", number))
+                    out.failed += 1
+                    for f_item in group:
+                        f_item.kind, f_item.reason = "proposed", "verification_pending"
+                    for rem_group in pending:
+                        for f_item in rem_group:
+                            f_item.kind, f_item.reason = "proposed", "verification_pending"
+                    break
                 else:
                     user = _user(
                         window, self.texts, "RECORD", self.tables,
@@ -2692,6 +2805,15 @@ class _Run:
             if len(values) == 1:
                 continue
             candidates = [same[0] for same in values.values()]
+            if self._stopped():
+                out.issues.append(Issue("deadline_partial", "Cooperative deadline reached before arbitration.", number))
+                out.failed += 1
+                for found in candidates:
+                    found.kind, found.reason = "proposed", "competing_value"
+                contest.append({"path": ["records", number, *path], "outcome": "unresolved", "chosen": None,
+                                "candidates": [{"value": found.value, "spans": spans_json(found.spans),
+                                                "window": found.window} for found in candidates]})
+                continue
             labels = [f"C{n}" for n in range(1, len(candidates) + 1)]
             user = f"### Field\n{'.'.join(path)}\n\n### Candidates\n" + "\n".join(
                 f"{label}: {json.dumps(found.value, ensure_ascii=False)} — …{_snippet(view, found.spans)}…"
@@ -2950,7 +3072,8 @@ def _links(work: _Work, number: int, passages: dict, ranges: Sequence[dict]) -> 
                 and each.path not in settled \
                 and (kept(each) if each.item is not None else _holds(work.record, each)):
             settled.add(each.path)  # equal proposals of several windows are one published value: one quote links it
-            links.append({**_link(each, number, passages, ranges), "support": "supporting"})
+            links.append({**_link(each, number, passages, ranges),
+                          "support": "supporting", "kind": "proposal", "reason": "value_not_in_quote"})
     return links
 
 
@@ -2999,9 +3122,26 @@ def _token_rows(work, record, *, document_fields=False):
         yield signal_row(("records", record, *path), value, sources)
 
 
+def _has_populated_scalar(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, dict):
+        return any(_has_populated_scalar(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_populated_scalar(item) for item in value)
+    return True
+
+
 def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: float, execution: dict,
               found: dict, entries: list[_Work], document: _Work | None, *,
-              doc_evidence: Evidence | None = None) -> dict:
+              doc_evidence: Evidence | None = None, entry_metas: Sequence[dict] | None = None,
+              deadline_stopped: bool = False, discovery_complete: bool = True,
+              extra_issues: Sequence[Issue] = (), entry_index_map: Mapping[int, int] | None = None,
+              extra_failed_entries: int = 0, extra_discovery_failed: int = 0,
+              extra_calls: Sequence[Call] = ()) -> dict:
+    metas = list(entry_metas) if entry_metas is not None else found["entries"]
     schema = request.schema_
     texts = {passage.id: passage.text for passage in evidence.passages}
     doc_texts = {passage.id: passage.text for passage in (doc_evidence or evidence).passages}
@@ -3016,7 +3156,7 @@ def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: fl
             for window in entry.native or []:
                 rows = window["output"]["record"]
                 exported = {key: value for key, value in window.items() if key != "primary_ranges"}
-                native_windows.append({**exported, "entry": found["entries"][index]["id"],
+                native_windows.append({**exported, "entry": metas[index]["id"],
                                        "record_start": len(records), "record_count": len(rows)})
                 records.extend(rows)
             entry_record_span.append((start, len(records) - start))
@@ -3029,8 +3169,9 @@ def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: fl
         artifact_discovery_issues = []
         for issue in found["issues"]:
             if issue.get("code") == "possible_duplicate_record_label" and isinstance(issue.get("record"), int):
-                entry_idx = issue["record"]
-                if 0 <= entry_idx < len(entry_record_span):
+                orig_idx = issue["record"]
+                entry_idx = entry_index_map.get(orig_idx) if entry_index_map is not None else orig_idx
+                if entry_idx is not None and 0 <= entry_idx < len(entry_record_span):
                     record_start, record_count = entry_record_span[entry_idx]
                     mapped = record_start if record_count > 0 else None
                 else:
@@ -3038,32 +3179,42 @@ def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: fl
                 artifact_discovery_issues.append({**issue, "record": mapped})
             else:
                 artifact_discovery_issues.append(issue)
+    elif entry_index_map is not None:
+        artifact_discovery_issues = [
+            ({**issue, "record": entry_index_map.get(issue["record"])}
+             if issue.get("code") == "possible_duplicate_record_label" and isinstance(issue.get("record"), int)
+             else issue)
+            for issue in found["issues"]
+        ]
     else:
         artifact_discovery_issues = list(found["issues"])
     # A shared reading is every sharing entry's, whichever round or thread asked it: its calls and issues count once.
     shared = {key: each for work in entries for key, each in work.shared.items()}
     calls = [_call_of(call) for call in found["calls"]] + \
         [call for work in (*entries, *([document] if document else [])) for call in work.calls] + \
-        [call for each, _ in shared.values() for call in each]
+        [call for each, _ in shared.values() for call in each] + \
+        list(extra_calls)
     unresolved = [row for row in found["ledger"] if row["disposition"] == "unresolved"]
     unread = [row for row in found["ledger"] if row["disposition"] == "withheld"]
     processing = {
         "discovery": {"windows": len(found["windows"]), "failed": sum(not window["ok"] for window in found["windows"])
-                      + found.get("children", {}).get("failed", 0),
+                      + found.get("children", {}).get("failed", 0) + extra_discovery_failed,
                       **({"children_windows": found["children"]["windows"]} if "children" in found else {})},
         "entries": {"entries": len(entries), "windows": sum(each.windows for each in entries),
-                    "failed": sum(each.failed for each in entries)},
+                    "failed": sum(each.failed for each in entries) + extra_failed_entries},
         "verification": {"undecided": sum(each.undecided for each in entries)},
         "document": {"applicable": document is not None, "windows": document.windows if document else 0,
                      "failed": document.failed if document else 0},
         "source": {"unread": len(unread)}}
     completeness = {
         "accounting": True,  # every nonblank canonical range has one disposition in the ledger
-        "boundaries": not unresolved and all(entry["end"] in ("validated", "source_end") for entry in found["entries"]),
+        "boundaries": discovery_complete and not unresolved and all(
+            entry["end"] in ("validated", "source_end") for entry in found["entries"]
+        ),
         # Withheld text the engine never read was extracted from by no stage, wherever in the source it lies: a run
         # over it is as incomplete as a failed call. Unread is `_unread_after`'s rule, any nonblank withheld line:
         # there is no recipe here whose figure labels could excuse a skipped segment that carries text.
-        "processing": not any(processing[stage]["failed"] for stage in ("discovery", "entries", "document"))
+        "processing": not deadline_stopped and not any(processing[stage]["failed"] for stage in ("discovery", "entries", "document"))
         and not processing["verification"]["undecided"] and not unread,
         "evidence": not ungrounded and not any(each.kind == "proposed" for entry in entries for each in entry.found)
         and not any(contest["outcome"] == "unresolved" for entry in entries for contest in entry.contest),
@@ -3078,7 +3229,7 @@ def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: fl
         "discovery": found, "discovery_sha256": digest(found),
         "records": records,
         "evidence": [link for number, entry in enumerate(entries)
-                     for link in _links(entry, number, passages, found["entries"][number]["ranges"])],
+                     for link in _links(entry, number, passages, metas[number]["ranges"])],
         "proposed": [_review(each, number, texts) for number, entry in enumerate(entries) for each in entry.found
                      if each.kind == "proposed"],
         "rejected": [_review(each, number, texts) for number, entry in enumerate(entries) for each in entry.found
@@ -3094,7 +3245,8 @@ def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: fl
         "complete": completeness["boundaries"] and completeness["processing"] and completeness["evidence"],
         "issues": [*artifact_discovery_issues, *(_issue_json(issue) for work in (*entries, *([document] if document else []))
                                                  for issue in work.issues),
-                   *(_issue_json(issue) for _, each in shared.values() for issue in each)],
+                   *(_issue_json(issue) for _, each in shared.values() for issue in each),
+                   *(_issue_json(issue) for issue in extra_issues)],
         "calls": [asdict(call) for call in calls],
         "tokens": {"input": _total(call.input_tokens for call in calls),
                    "output": _total(call.output_tokens for call in calls)},
@@ -3116,3 +3268,1175 @@ def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: fl
         "document_version": DOCUMENT_VERSION,
         "execution_sha256": result["execution_sha256"], "discovery_sha256": result["discovery_sha256"]})).hexdigest()
     return result
+
+
+# --- generalized row-block table reading (gated by UnifiedOptions.row_blocks="auto") -------------------------------
+
+_NUM_TOKEN_RE = re.compile(
+    r"\(\s*[$€£¥]?\s*(?:\d{1,3}(?:[,\s]\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)\s*\)"
+    r"|(?:[+\-\u2212]\s*(?:[$€£¥]\s*)?)?(?:\d{1,3}(?:[,\s]\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)"
+)
+_MONTH_MAP = {
+    "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
+    "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
+    "august": 8, "aug": 8, "september": 9, "sep": 9, "sept": 9,
+    "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
+}
+_SPELLED_DATE_RE = re.compile(
+    r"\b([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})\b|\b(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})\b"
+)
+
+
+def _row_schema_leaves(nodes: Sequence[Node], prefix: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], Node]]:
+    """Scalar and scalar-array leaves of `nodes` in schema order."""
+    out: list[tuple[tuple[str, ...], Node]] = []
+    for node in nodes:
+        path = (*prefix, node.name)
+        if node.type == "object":
+            out.extend(_row_schema_leaves(node.children or (), path))
+        elif node.type == "array" and node.children:
+            out.extend(_row_schema_leaves(node.children, path))
+        else:
+            out.append((path, node))
+    return out
+
+
+def _norm_header_tokens(text: str) -> list[str]:
+    return [t for t in re.sub(r"[^a-z0-9]+", " ", text.casefold()).split() if t]
+
+
+def _deterministic_column_map(
+    leaves: Sequence[tuple[tuple[str, ...], Node]],
+    headers: Sequence[str],
+) -> tuple[dict[tuple[str, ...], list[int]], bool]:
+    """Match column headers to schema leaf paths deterministically. Returns (mapping, exact_1to1)."""
+    hdr_norms = [" ".join(_norm_header_tokens(h)) for h in headers]
+    hdr_token_sets = [set(_norm_header_tokens(h)) for h in headers]
+    mapping: dict[tuple[str, ...], list[int]] = {}
+    used_cols: set[int] = set()
+    exact_all = bool(leaves)
+    for path, node in leaves:
+        name_norm = " ".join(_norm_header_tokens(path[-1]))
+        desc_norm = " ".join(_norm_header_tokens(node.instruction_description or ""))
+        exact_hits = [
+            col for col, h in enumerate(hdr_norms)
+            if h and (h == name_norm or (desc_norm and h == desc_norm))
+        ]
+        if len(exact_hits) == 1 and exact_hits[0] not in used_cols:
+            mapping[path] = [exact_hits[0]]
+            used_cols.add(exact_hits[0])
+            continue
+        exact_all = False
+        name_tokens = set(_norm_header_tokens(path[-1]))
+        desc_tokens = set(_norm_header_tokens(node.instruction_description or ""))
+        # Strip short schema prefix token like "wh_" or "rc_" when comparing tokens
+        stripped_tokens = set(name_tokens)
+        if "_" in path[-1]:
+            parts = path[-1].split("_", 1)
+            if len(parts[0]) <= 6:
+                stripped_tokens |= set(_norm_header_tokens(parts[1]))
+        best_col, best_score = None, 0.0
+        for col, htoks in enumerate(hdr_token_sets):
+            if not htoks:
+                continue
+            overlap = len(htoks & (stripped_tokens | desc_tokens))
+            if overlap:
+                score = overlap / max(1, len(htoks))
+                if col not in used_cols:
+                    score += 0.1
+                if score > best_score:
+                    best_score = score
+                    best_col = col
+        if best_col is not None:
+            mapping[path] = [best_col]
+            used_cols.add(best_col)
+        else:
+            mapping[path] = []
+    return mapping, exact_all
+
+
+def _format_row_line(row: discovery.LogicalTableRow, columns: int) -> str:
+    parts: list[str] = []
+    for col in range(columns):
+        cells = [c.text.strip() for c in row.cells_by_col.get(col, ()) if c.text.strip()]
+        if not cells:
+            continue
+        text = " ".join(" ".join(cells).split())
+        rendered = json.dumps(text, ensure_ascii=False) if any(ch in text for ch in ("|", "\n", "=", '"')) else text
+        parts.append(f"C{col}={rendered}")
+    return f"[R{row.index}] " + (" | ".join(parts) if parts else "(empty)")
+
+
+def _column_map_keys(leaves: Sequence[tuple[tuple[str, ...], Node]]) -> list[str]:
+    """Use flat dotted labels when unambiguous, falling back to collision-free JSON path strings if any segment has '.'."""
+    has_dot = any("." in step for path, _ in leaves for step in path)
+    dotted = [".".join(path) for path, _ in leaves]
+    if not has_dot and len(set(dotted)) == len(dotted):
+        return dotted
+    return [json.dumps(list(path), ensure_ascii=False) for path, _ in leaves]
+
+
+def _map_table_columns(
+    analysis: discovery.RegularTableAnalysis,
+    schema: Schema,
+    budget: _Budget,
+    calls: list,
+    issues: list,
+    should_stop: Callable[[], bool] | None,
+) -> tuple[discovery.RegularTableAnalysis, dict[tuple[str, ...], list[int]], list[int], int]:
+    """Map table columns to schema fields and detect leading header / key columns."""
+    leaves = _row_schema_leaves(schema.record_nodes)
+    fallback_map, exact_1to1 = _deterministic_column_map(leaves, analysis.headers)
+    if exact_1to1 and analysis.has_explicit_headers:
+        return analysis, fallback_map, [0], 0
+    if should_stop is not None and should_stop():
+        return analysis, fallback_map, [0], 1
+
+    col_labels = [f"C{c}" for c in range(analysis.columns)]
+    path_strs = _column_map_keys(leaves)
+    field_lines = [
+        f"- {p_str} ({node.type}): {node.instruction_description or 'no description'}"
+        for (path, node), p_str in zip(leaves, path_strs, strict=True)
+    ]
+    header_line = " | ".join(f"C{c}: {hdr}" for c, hdr in enumerate(analysis.headers))
+    sample_lines = [_format_row_line(row, analysis.columns) for row in analysis.raw_rows[:3]]
+    system = (
+        "Map the columns of a regular table to the extraction schema fields.\n"
+        "For each schema field return the list of source column IDs (e.g. [\"C0\"]), or [] if not present as a column.\n"
+        "In \"key_columns\", list the column ID(s) that hold each record's primary identifier/label "
+        "(whose blank cell on a subsequent line indicates a wrapped continuation row)."
+    )
+    if not analysis.has_explicit_headers:
+        system += "\nAlso answer \"first_row_is_header\": true if row [R0] is a column-header row, else false."
+    user = "\n".join([
+        f"Record: {schema.record_description}",
+        "Schema fields:",
+        *field_lines,
+        f"\nTable headers: {header_line}",
+        *(["Sample rows:", *sample_lines] if sample_lines else ["(No data rows in table)"]),
+        "\nReturn the JSON object now.",
+    ])
+    col_array = {"type": "array", "items": {"type": "string", "enum": col_labels}}
+    props: dict[str, Any] = {
+        "columns": {
+            "type": "object",
+            "properties": {p_str: col_array for p_str in path_strs},
+            "required": path_strs,
+            "additionalProperties": False,
+        },
+        "key_columns": col_array,
+    }
+    required = ["columns", "key_columns"]
+    if not analysis.has_explicit_headers:
+        props["first_row_is_header"] = {"type": "boolean"}
+        required.append("first_row_is_header")
+    map_schema = {"type": "object", "properties": props, "required": required, "additionalProperties": False}
+    if not budget.fits("entry", system, user, map_schema):
+        issues.append(Issue("table_mapping_failed", "Table column mapping request exceeded budget.", None))
+        return analysis, fallback_map, [0], 1
+    answer = budget.ask("entry", None, system, user, map_schema, calls, issues)
+    if not isinstance(answer, dict):
+        issues.append(Issue("table_mapping_failed", "Table column mapping call failed or returned invalid JSON.", None))
+        return analysis, fallback_map, [0], 1
+    raw_cols = answer.get("columns")
+    raw_keys = answer.get("key_columns")
+    if not isinstance(raw_cols, dict) or not isinstance(raw_keys, list):
+        issues.append(Issue("table_mapping_failed", "Table column mapping returned null/invalid columns or key_columns.", None))
+        return analysis, fallback_map, [0], 1
+    key_cols = [int(lbl[1:]) for lbl in raw_keys if isinstance(lbl, str) and lbl in col_labels]
+    if not key_cols or len(key_cols) != len(raw_keys):
+        issues.append(Issue("table_mapping_failed", "Table column mapping returned invalid/empty key_columns.", None))
+        return analysis, fallback_map, [0], 1
+    col_map: dict[tuple[str, ...], list[int]] = {}
+    for (path, _), p_str in zip(leaves, path_strs, strict=True):
+        picked = raw_cols.get(p_str)
+        if not isinstance(picked, list) or any(not isinstance(lbl, str) or lbl not in col_labels for lbl in picked):
+            issues.append(Issue("table_mapping_failed", f"Table column mapping returned invalid column list for {p_str}.", None))
+            return analysis, fallback_map, [0], 1
+        col_map[path] = [int(lbl[1:]) for lbl in picked]
+    if not analysis.has_explicit_headers and answer.get("first_row_is_header") is True:
+        analysis = discovery.promote_row0_as_header(analysis)
+    return analysis, col_map, key_cols, 0
+
+
+def _is_valid_calendar_date(val: Any) -> bool:
+    if not isinstance(val, str):
+        return False
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", val):
+        return True
+    try:
+        _cal_date.fromisoformat(val)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_row_fields(raw_row: dict, nodes: Sequence[Node], record_idx: int | None = None) -> tuple[dict, list[Issue]]:
+    """Conform and strictly validate scalar types, enums, and calendar dates in an extracted row."""
+    cleaned, invalid = typed_reading(raw_row, nodes)
+    issues = [Issue("invalid_value", json.dumps(detail, ensure_ascii=False), record_idx) for detail in invalid]
+
+    def _prune_dates(obj: Any, schema_nodes: Sequence[Node], path: tuple = ()) -> None:
+        if not isinstance(obj, dict):
+            return
+        for node in schema_nodes:
+            val = obj.get(node.name)
+            if val is None:
+                continue
+            subpath = (*path, node.name)
+            if node.type == "object":
+                _prune_dates(val, node.children or (), subpath)
+            elif node.type == "array" and isinstance(val, list):
+                if node.item_type == "date":
+                    for i, elem in enumerate(val):
+                        if elem is not None and not _is_valid_calendar_date(elem):
+                            val[i] = None
+                            issues.append(Issue("invalid_value", json.dumps({"path": [*subpath, i], "reason": "invalid_calendar_date", "value": elem}), record_idx))
+                    obj[node.name] = [e for e in val if e is not None] or None
+                elif node.item_type is None:
+                    for i, elem in enumerate(val):
+                        _prune_dates(elem, node.children or (), (*subpath, i))
+            elif node.type == "date" and not _is_valid_calendar_date(val):
+                obj[node.name] = None
+                issues.append(Issue("invalid_value", json.dumps({"path": list(subpath), "reason": "invalid_calendar_date", "value": val}), record_idx))
+
+    _prune_dates(cleaned, nodes)
+    return cleaned, issues
+
+
+def _node_at_path(nodes: Sequence[Node], field_path: tuple[str, ...]) -> Node | None:
+    curr = nodes
+    found_node: Node | None = None
+    for idx, step in enumerate(field_path):
+        found_node = next((n for n in curr if n.name == step), None)
+        if found_node is None:
+            return None
+        if idx < len(field_path) - 1:
+            curr = found_node.children or ()
+    if found_node is not None and found_node.type == "array" and found_node.item_type is not None:
+        kwargs: dict[str, Any] = {"id": found_node.id, "name": found_node.name, "type": found_node.item_type}
+        if found_node.evidence_policy is not None:
+            kwargs["evidence_policy"] = found_node.evidence_policy
+        if found_node.allowed_values is not None:
+            kwargs["allowed_values"] = found_node.allowed_values
+        return Node(**kwargs)
+    return found_node
+
+
+def _clear_record_path(record: Any, path: tuple) -> None:
+    if not path or not isinstance(record, dict):
+        return
+    if len(path) == 1:
+        if path[0] in record:
+            record[path[0]] = None
+        return
+    child = record.get(path[0])
+    if isinstance(path[1], int) and isinstance(child, list) and 0 <= path[1] < len(child):
+        if len(path) == 2:
+            child[path[1]] = None
+        else:
+            _clear_record_path(child[path[1]], path[2:])
+    elif isinstance(child, dict):
+        _clear_record_path(child, path[1:])
+
+
+def _verify_table_continuations(
+    analysis: discovery.RegularTableAnalysis,
+    key_columns: Sequence[int],
+    schema: Schema,
+    budget: _Budget,
+    calls: list,
+    issues: list,
+    should_stop: Callable[[], bool] | None,
+) -> tuple[list[discovery.LogicalTableRow], set[int]]:
+    """Verify ONLY candidate blank-key split/wrapped boundary rows; merge confirmed and flag unverified."""
+    raw_rows = analysis.raw_rows
+    if len(raw_rows) < 2:
+        return list(raw_rows), set()
+    candidates: list[int] = []
+    key_set = set(key_columns)
+    for i in range(1, len(raw_rows)):
+        prev_row, curr_row = raw_rows[i - 1], raw_rows[i]
+        keys_blank = not any(
+            c.text.strip() for col in key_set for c in curr_row.cells_by_col.get(col, ())
+        )
+        if not keys_blank:
+            continue
+        non_key_nonempty = any(
+            c.text.strip() for col, cells in curr_row.cells_by_col.items()
+            if col not in key_set for c in cells
+        )
+        if not non_key_nonempty:
+            continue
+        cross_page = curr_row.parts[0].passage.id != prev_row.parts[-1].passage.id
+        nonempty_cols = {
+            col for col, cells in curr_row.cells_by_col.items() if any(c.text.strip() for c in cells)
+        }
+        if cross_page or len(nonempty_cols) <= max(1, analysis.columns // 2):
+            candidates.append(i)
+    if not candidates:
+        return list(raw_rows), set()
+    if should_stop is not None and should_stop():
+        unverified_raw = {i for idx in candidates for i in (idx - 1, idx)}
+        return list(raw_rows), unverified_raw
+
+    confirmed: set[int] = set()
+    verified_candidates: set[int] = set()
+    header_line = " | ".join(f"C{c}: {hdr}" for c, hdr in enumerate(analysis.headers))
+    system = (
+        "Decide whether Row 2 in each boundary pair is a 'continuation' (wrapped/split cell text belonging to Row 1 "
+        "across a page or line break) or a 'new_row' (a separate record whose key column is blank)."
+    )
+    for start in range(0, len(candidates), 20):
+        if should_stop is not None and should_stop():
+            break
+        batch = candidates[start:start + 20]
+        labels = [f"B{k}" for k in range(len(batch))]
+        blocks = []
+        for lbl, idx in zip(labels, batch, strict=True):
+            blocks.append(
+                f"{lbl}:\n"
+                f"  Row 1: {_format_row_line(raw_rows[idx - 1], analysis.columns)}\n"
+                f"  Row 2: {_format_row_line(raw_rows[idx], analysis.columns)}"
+            )
+        user = "\n".join([
+            f"Record: {schema.record_description}",
+            f"Headers: {header_line}",
+            *blocks,
+            "\nReturn the JSON object now.",
+        ])
+        verdict_schema = {
+            "type": "object",
+            "properties": {lbl: {"type": "string", "enum": ["continuation", "new_row"]} for lbl in labels},
+            "required": labels,
+            "additionalProperties": False,
+        }
+        if not budget.fits("verification", system, user, verdict_schema):
+            continue
+        answer = budget.ask("verification", None, system, user, verdict_schema, calls, issues)
+        if isinstance(answer, dict):
+            for lbl, idx in zip(labels, batch, strict=True):
+                verdict = answer.get(lbl)
+                if verdict in ("continuation", "new_row"):
+                    verified_candidates.add(idx)
+                if verdict == "continuation":
+                    confirmed.add(idx)
+    unverified_raw = {i for idx in candidates if idx not in verified_candidates for i in (idx - 1, idx)}
+    merged = discovery.merge_table_continuations(raw_rows, confirmed)
+    unverified_logical: set[int] = set()
+    for lrow in merged:
+        if any(
+            raw_i in unverified_raw
+            for raw_i, r_row in enumerate(raw_rows)
+            if r_row.parts[0] in lrow.parts
+        ):
+            unverified_logical.add(lrow.index)
+    return merged, unverified_logical
+
+
+_BOOL_TRUE_TOKENS = frozenset({"true", "yes", "y", "1", "[x]", "x", "☑", "✓", "✔"})
+_BOOL_FALSE_TOKENS = frozenset({"false", "no", "n", "0", "[ ]", "☐"})
+
+
+def _match_numeric_in_cell(val: int | float, view: BlockText) -> tuple[list[Span], str] | None:
+    try:
+        target = Decimal(str(val))
+    except InvalidOperation:
+        return None
+    exact_forms = set(forms(val))
+    if isinstance(val, float) and not val.is_integer():
+        exact_forms.add(str(val))
+    elif isinstance(val, float) and val.is_integer():
+        exact_forms.add(str(val))
+    matches: list[tuple[int, int, str]] = []
+    distinct_values: set[Decimal] = set()
+    for match in _NUM_TOKEN_RE.finditer(view.text):
+        start, end = match.start(), match.end()
+        # Never split a decimal/comma/slash/hyphen/colon-separated number ("12,50", "12.50", "12/50", "0. 5",
+        # "12-03-2026", "12/03/2026", "12:30"), an en/em-dash prefixed number ("–12", "—12"),
+        # an alphanumeric identifier ("A12", "12A"), or space-separated digit groups ("1 001").
+        if start > 0 and (view.text[start - 1] in "0123456789.,+-\u2212\u2013\u2014/_:" or view.text[start - 1].isalpha()):
+            continue
+        if re.search(
+            r"(?:\d\s*[-/\u2212\u2013\u2014:]\s*|\d,\s+|(?:^|[\d\s])\.\s+|[\u2013\u2014]\s*(?:[$€£¥]\s*)?)$",
+            view.text[:start],
+        ):
+            continue
+        if end < len(view.text) and (view.text[end] in "0123456789.,-/\u2212\u2013\u2014_:" or view.text[end].isalpha()):
+            continue
+        if end < len(view.text) and re.match(r"^\s*(?:\d|[-+\u2212\u2013\u2014/:]\s*\d)", view.text[end:]):
+            continue
+        raw_tok_orig = match.group(0)
+        is_paren = raw_tok_orig.startswith("(") and raw_tok_orig.endswith(")")
+        cleaned = re.sub(r"[\s()$€£¥]+", "", raw_tok_orig).replace("\u2212", "-")
+        if is_paren and not cleaned.startswith("-"):
+            cleaned = "-" + cleaned.lstrip("+")
+        if "," in cleaned and "." not in cleaned and re.fullmatch(r"[+-]?\d+,\d{1,2}", cleaned):
+            raw_tok = cleaned.replace(",", ".")
+        else:
+            raw_tok = cleaned.replace(",", "")
+        try:
+            parsed = Decimal(raw_tok)
+        except InvalidOperation:
+            continue
+        distinct_values.add(parsed)
+        if parsed == target:
+            matches.append((start, end, raw_tok_orig))
+    if not matches or len(distinct_values) > 1:
+        return None
+    start, end, matched_raw = matches[0]
+    spans = _spans(view, start, end)
+    if not spans:
+        return None
+    # Normalized/formatted currency, spaced signs ("- 12", "-$12", "($12.50)"), or trailing-zero numbers are supporting.
+    is_exact = (
+        not re.search(r"[\s()$€£¥]", matched_raw)
+        and matched_raw in exact_forms
+        and not any(ch in "$€£¥" for ch in view.text[:start])
+    )
+    return spans, ("literal" if is_exact else "supporting")
+
+
+def _match_date_in_cell(val: str, view: BlockText) -> tuple[list[Span], str, list[list[Span]]] | None:
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", val):
+        return None
+    try:
+        parsed_target = _cal_date.fromisoformat(val)
+    except ValueError:
+        return None
+    y, m, d = parsed_target.year, parsed_target.month, parsed_target.day
+    literal_hits = located(view, val, numeric=False)
+    spelled_hits: list[list[Span]] = []
+    for match in _SPELLED_DATE_RE.finditer(view.text):
+        if match.group(1) is not None:
+            mon = _MONTH_MAP.get(match.group(1).casefold())
+            day, year = int(match.group(2)), int(match.group(3))
+        else:
+            mon = _MONTH_MAP.get(match.group(5).casefold())
+            day, year = int(match.group(4)), int(match.group(6))
+        if mon is None:
+            continue
+        try:
+            if _cal_date(year, mon, day) != parsed_target:
+                continue
+        except ValueError:
+            continue
+        spans = _spans(view, match.start(), match.end())
+        if spans:
+            spelled_hits.append(spans)
+    seen_keys: set[tuple] = set()
+    ordered_alts: list[list[Span]] = []
+    for hit_list in (literal_hits, spelled_hits):
+        for s_list in hit_list:
+            key = tuple((s.segment_id, s.start, s.end) for s in s_list)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                ordered_alts.append(s_list)
+    if literal_hits:
+        primary = literal_hits[0]
+        primary_key = tuple((s.segment_id, s.start, s.end) for s in primary)
+        alts = [s for s in ordered_alts if tuple((x.segment_id, x.start, x.end) for x in s) != primary_key]
+        return primary, "literal", alts
+    if spelled_hits:
+        primary = spelled_hits[0]
+        primary_key = tuple((s.segment_id, s.start, s.end) for s in primary)
+        alts = [s for s in ordered_alts if tuple((x.segment_id, x.start, x.end) for x in s) != primary_key]
+        return primary, "supporting", alts
+    return None
+
+
+_NEGATION_PREFIX_RE = re.compile(r"(?:\b(?:not|non|no|neither)\s+|non-)$", re.IGNORECASE)
+_VERBATIM_NUM_RE = re.compile(r"^[+-]?\d+(?:[.,]\d+)?$")
+
+
+def _match_boolean_in_cell(val: bool, view: BlockText, all_spans: list[Span]) -> tuple[list[Span], str] | None:
+    norm = " ".join(view.text.split()).casefold()
+    words = set(re.findall(r"[a-z]+", norm))
+    has_pos_marker = norm in _BOOL_TRUE_TOKENS or "[x]" in norm or any(ch in view.text for ch in ("☑", "✓", "✔"))
+    has_neg_marker = norm in _BOOL_FALSE_TOKENS or "[ ]" in norm or "☐" in view.text
+    has_neg_word = bool(words & {"no", "false", "off", "unchecked"})
+    has_pos_word = bool(words & {"yes", "true", "on"})
+    if has_pos_marker and (has_neg_marker or has_neg_word):
+        return None
+    if has_neg_marker and (has_pos_marker or has_pos_word):
+        return None
+    if val is True:
+        return (all_spans, "supporting") if has_pos_marker else None
+    return (all_spans, "supporting") if has_neg_marker else None
+
+
+def _match_leaf_in_row(
+    val: Any,
+    node: Node,
+    field_path: tuple[str, ...],
+    logical_row: discovery.LogicalTableRow,
+    cell_segment: dict[int, str],
+    col_map: dict[tuple[str, ...], list[int]],
+    texts: dict[str, str],
+    *,
+    policy: str | None = None,
+    alternatives_out: list[list[Span]] | None = None,
+) -> tuple[list[Span], str] | None:
+    """Locate `val` strictly inside `logical_row`'s mapped column `TableCell`s (never unmapped columns)."""
+    mapped_cols = col_map.get(field_path, [])
+    if not mapped_cols:
+        return None
+    numeric = isinstance(val, (int, float)) and not isinstance(val, bool)
+    effective_policy = policy or evidence_policy_for_leaf(node)
+    for col in mapped_cols:
+        col_cells = [c for c in logical_row.cells_by_col.get(col, ()) if c.text.strip()]
+        if not col_cells:
+            continue
+        parts = [(cell_segment[id(c)], texts[cell_segment[id(c)]], Span(segment_id=cell_segment[id(c)], start=c.start, end=c.end))
+                 for c in col_cells]
+        cell_view = BlockText.of(parts)
+        all_spans = [Span(segment_id=cell_segment[id(c)], start=c.start, end=c.end) for c in col_cells]
+
+        if isinstance(val, bool):
+            matched_bool = _match_boolean_in_cell(val, cell_view, all_spans)
+            if matched_bool is not None:
+                return matched_bool
+            continue
+
+        if node.allowed_values is not None:
+            hits = located(cell_view, str(val), numeric=False)
+            filtered_hits = []
+            for hit in hits:
+                first_sp = hit[0]
+                owning = next(
+                    (c for c in col_cells if cell_segment[id(c)] == first_sp.segment_id and c.start <= first_sp.start < c.end),
+                    None,
+                )
+                prefix = owning.text[:first_sp.start - owning.start] if owning is not None else ""
+                if not _NEGATION_PREFIX_RE.search(prefix):
+                    filtered_hits.append(hit)
+            if filtered_hits:
+                return filtered_hits[0], "literal"
+            if normalise(str(val)).text == normalise(cell_view.text).text:
+                return all_spans, "literal"
+            continue
+
+        if node.type == "date" and isinstance(val, str):
+            if not _is_valid_calendar_date(val):
+                return None
+            date_match = _match_date_in_cell(val, cell_view)
+            if date_match is not None:
+                spans, support, alts = date_match
+                if alternatives_out is not None:
+                    alternatives_out.extend(alts)
+                return spans, support
+            hits = located(cell_view, val, numeric=False)
+            if hits:
+                if alternatives_out is not None:
+                    alternatives_out.extend(hits[1:])
+                return hits[0], "literal"
+            continue
+
+        if numeric:
+            num_match = _match_numeric_in_cell(val, cell_view)
+            if num_match is not None:
+                return num_match
+            continue
+
+        if node.type == "verbatim-string" and node.allowed_values is None and isinstance(val, str):
+            if val:
+                is_num_lit = bool(_VERBATIM_NUM_RE.fullmatch(val))
+                signed_lit = val[0] in "+-"
+                exact_hits: list[tuple[TableCell, int]] = []
+                boundary_hits: list[tuple[TableCell, int]] = []
+                for c in col_cells:
+                    if c.text == val:
+                        exact_hits.append((c, 0))
+                    search_from = 0
+                    while (pos := c.text.find(val, search_from)) >= 0:
+                        search_from = pos + 1
+                        left_ok = not (val[0].isalnum() and pos > 0 and c.text[pos - 1].isalnum())
+                        right_ok = not (val[-1].isalnum() and pos + len(val) < len(c.text) and c.text[pos + len(val)].isalnum())
+                        if is_num_lit:
+                            if pos > 0 and c.text[pos - 1] in ".,0123456789":
+                                left_ok = False
+                            if not signed_lit and (
+                                (pos > 0 and c.text[pos - 1] in "+-\u2212\u2013\u2014")
+                                or re.search(r"[+\-\u2212\u2013\u2014]\s+$", c.text[:pos])
+                            ):
+                                left_ok = False
+                            if re.search(r"\d\s*[-/\u2212\u2013\u2014:]\s*$", c.text[:pos]):
+                                left_ok = False
+                            if pos + len(val) < len(c.text) and c.text[pos + len(val)] in ".,0123456789":
+                                right_ok = False
+                            if re.match(r"^\s*[-/\u2212\u2013\u2014:]\s*\d", c.text[pos + len(val):]):
+                                right_ok = False
+                        if left_ok and right_ok:
+                            boundary_hits.append((c, pos))
+                if len(exact_hits) == 1 and len(boundary_hits) <= 1:
+                    c, pos = exact_hits[0]
+                    return [Span(segment_id=cell_segment[id(c)], start=c.start + pos, end=c.start + pos + len(val))], "literal"
+                if len(boundary_hits) == 1:
+                    c, pos = boundary_hits[0]
+                    return [Span(segment_id=cell_segment[id(c)], start=c.start + pos, end=c.start + pos + len(val))], "literal"
+            continue
+
+        for form in forms(val):
+            hits = located(cell_view, form, numeric=False)
+            if hits:
+                in_one_cell = any(
+                    all(s.segment_id == cell_segment[id(c)] and c.start <= s.start and s.end <= c.end for s in hits[0])
+                    for c in col_cells
+                )
+                return hits[0], ("literal" if in_one_cell else "supporting")
+        if isinstance(val, str) and len(col_cells) >= 2:
+            norm_val = normalise(val).text
+            joined_space = normalise(" ".join(c.text for c in col_cells)).text
+            joined_tight = normalise("".join(c.text for c in col_cells)).text
+            if norm_val and (norm_val == joined_space or norm_val == joined_tight):
+                return all_spans, "supporting"
+        if effective_policy == "derived":
+            return all_spans, "supporting"
+    return None
+
+
+def evidence_policy_for_leaf(node: Node) -> str:
+    return node.evidence_policy or "quoted"
+
+
+def _walk_conformed_leaves(
+    value: Any,
+    nodes: Sequence[Node],
+    path: tuple = (),
+    item: tuple | None = None,
+) -> Iterator[tuple[tuple, Node, Any, tuple | None]]:
+    if not isinstance(value, dict):
+        return
+    for node in nodes:
+        child = value.get(node.name)
+        if child is None:
+            continue
+        subpath = (*path, node.name)
+        if node.type == "object":
+            yield from _walk_conformed_leaves(child, node.children or (), subpath, item)
+        elif node.type == "array":
+            if not isinstance(child, list):
+                continue
+            if node.item_type is not None:
+                elem_kwargs: dict[str, Any] = {"id": node.id, "name": node.name, "type": node.item_type}
+                if node.evidence_policy is not None:
+                    elem_kwargs["evidence_policy"] = node.evidence_policy
+                if node.allowed_values is not None:
+                    elem_kwargs["allowed_values"] = node.allowed_values
+                elem_node = Node(**elem_kwargs)
+                for idx, elem in enumerate(child):
+                    if elem is not None:
+                        yield (*subpath, idx), elem_node, elem, item or (subpath, 0, idx)
+            else:
+                for idx, elem in enumerate(child):
+                    if isinstance(elem, dict):
+                        yield from _walk_conformed_leaves(elem, node.children or (), (*subpath, idx), item or (subpath, 0, idx))
+        else:
+            yield subpath, node, child, item
+
+
+def _validate_targeted_row_against_columns(
+    targeted: _Work,
+    logical_row: discovery.LogicalTableRow,
+    nodes: Sequence[Node],
+    col_map: dict[tuple[str, ...], list[int]],
+    cell_segment: dict[int, str],
+    texts: dict[str, str],
+) -> None:
+    """Enforce `col_map` cell ownership on targeted `run.entry` re-reads."""
+    row_passage_ids = {part.passage.id for part in logical_row.parts}
+    for leaf in targeted.found:
+        if leaf.value is None or leaf.kind == "rejected":
+            continue
+        field_path = _field_path(leaf.path)
+        if field_path not in col_map:
+            continue
+        mapped_cols = col_map[field_path]
+        allowed_ranges = [
+            (cell_segment[id(c)], c.start, c.end)
+            for col in mapped_cols
+            for c in logical_row.cells_by_col.get(col, ())
+        ]
+        # Filter alternative spans to enforce col_map ownership on every alternative span too.
+        if leaf.alternatives:
+            kept_alts = tuple(
+                alt for alt in leaf.alternatives
+                if all(
+                    s.segment_id not in row_passage_ids
+                    or any(s.segment_id == seg and cs <= s.start and s.end <= ce for seg, cs, ce in allowed_ranges)
+                    for s in alt
+                )
+            )
+            leaf.alternatives = kept_alts
+        in_row_spans = [s for s in leaf.spans if s.segment_id in row_passage_ids]
+        if not in_row_spans:
+            continue
+        spans_in_allowed_cols = all(
+            any(s.segment_id == seg and cs <= s.start and s.end <= ce for seg, cs, ce in allowed_ranges)
+            for s in in_row_spans
+        )
+        leaf_node = _node_at_path(nodes, field_path)
+        policy = evidence_policy(nodes, field_path)
+        strict_match = (
+            _match_leaf_in_row(
+                leaf.value, leaf_node, field_path, logical_row, cell_segment, col_map, texts, policy=policy,
+            )
+            if leaf_node is not None and spans_in_allowed_cols
+            else None
+        )
+        if not spans_in_allowed_cols or (leaf.kind == "accepted" and strict_match is None):
+            leaf.kind = "rejected"
+            leaf.reason = "wrong_table_column"
+            leaf.spans = []
+            leaf.alternatives = ()
+            _clear_record_path(targeted.record, leaf.path)
+
+
+def _extract_row_blocks(
+    *,
+    run_dir: Path | None,
+    evidence: Evidence,
+    request,
+    chat: Router,
+    counters: dict,
+    execution: dict,
+    execution_sha256: str,
+    effective: dict,
+    budget: _Budget,
+    chunks: int,
+    started: str,
+    clock: float,
+    repeated_headers: frozenset[str],
+    is_v13: bool,
+    should_stop: Callable[[], bool] | None,
+) -> dict | None:
+    """Generalized row-block extraction for regular multi-column tables when `row_blocks='auto'`."""
+    analyses = discovery.extract_regular_table_groups(
+        evidence, repeated_headers=repeated_headers, schema_nodes=request.schema_.record_nodes,
+    )
+    if not analyses:
+        return None
+    if discovery.has_interrupted_regular_tables(
+        evidence, analyses, repeated_headers=repeated_headers, schema_nodes=request.schema_.record_nodes,
+    ):
+        return None
+    if should_stop is not None and should_stop():
+        raise TimeoutError("catalog_deadline_exceeded: cooperative deadline reached before row-block mapping")
+
+    from kei_exp.kie.extract.retained import _reviewable_scalars, discovering
+
+    map_calls: list[Call] = []
+    map_issues: list[Issue] = []
+    map_failed = 0
+    group_analyses: list[discovery.RegularTableAnalysis] = []
+    group_col_maps: list[dict[tuple[str, ...], list[int]]] = []
+    row_group: dict[int, int] = {}
+    logical_rows: list[discovery.LogicalTableRow] = []
+    unverified_boundaries: set[int] = set()
+    for grp_idx, analysis in enumerate(analyses):
+        mapped_analysis, grp_col_map, key_columns, grp_map_failed = _map_table_columns(
+            analysis, request.schema_, budget, map_calls, map_issues, should_stop,
+        )
+        map_failed += grp_map_failed
+        grp_rows, grp_unverified = _verify_table_continuations(
+            mapped_analysis, key_columns, request.schema_, budget, map_calls, map_issues, should_stop,
+        )
+        offset = len(logical_rows)
+        local_to_global: dict[int, int] = {}
+        for lrow in grp_rows:
+            gidx = len(logical_rows)
+            local_to_global[lrow.index] = gidx
+            row_group[gidx] = grp_idx
+            logical_rows.append(replace(lrow, index=gidx))
+        for local_u in grp_unverified:
+            if local_u in local_to_global:
+                unverified_boundaries.add(local_to_global[local_u])
+        group_analyses.append(mapped_analysis)
+        group_col_maps.append(grp_col_map)
+    body = discovery.build_table_discovery(
+        evidence, logical_rows, calls=map_calls, issues=map_issues,
+        unverified_entries=unverified_boundaries,
+    )
+    if is_v13 and request.schema_.identity_node is None:
+        body["issues"].extend(discovery.duplicate_label_issues(body["entries"]))
+    found = {
+        "version": execution["discovery_version"],
+        "execution_sha256": execution_sha256,
+        "entries": body["entries"],
+        "ledger": body["ledger"],
+        "windows": [],
+        "issues": [_issue_json(issue) for issue in body["issues"]],
+        "calls": [_call_json(call) for call in body["calls"]],
+    }
+    discovering(chat, None, None)
+
+    schema = request.schema_
+    texts = {p.id: p.text for p in evidence.passages}
+    tables = {p.id: p.table for p in evidence.passages if p.table is not None}
+    inferred_furniture = (running_footer_copies(evidence.passages) | repeated_header_parts(evidence.passages)
+                          | repeated_headers)
+    selectable = (request.options.unified.entry_version == 11 and instruction_chat(chat.fields)
+                  and (catalog_selections.fields(schema.record_nodes) or catalog_selections.fields(schema.document_nodes)))
+    run = _Run(
+        schema, budget, texts, effective, tables, found["entries"],
+        source_tools=SourceTools(evidence) if selectable else None,
+        passages=evidence.passages, withheld=evidence.withheld, inferred_furniture=inferred_furniture,
+        should_stop=should_stop,
+    )
+
+    # Batch logical rows and read them via row-block LLM calls.
+    leaves = _row_schema_leaves(schema.record_nodes)
+    base_row_schema = json_schema(schema.record_nodes)
+    index_key = "__row_idx__"
+    while index_key in base_row_schema["properties"]:
+        index_key = f"_{index_key}_"
+    row_obj_schema = {
+        "type": "object",
+        "properties": {index_key: {"type": "integer"}, **base_row_schema["properties"]},
+        "required": [index_key, *base_row_schema["required"]],
+        "additionalProperties": False,
+    }
+    batch_schema = {
+        "type": "object",
+        "properties": {"rows": {"type": "array", "items": row_obj_schema}},
+        "required": ["rows"],
+        "additionalProperties": False,
+    }
+    system = (
+        "You extract structured records from consecutive rows of a table.\n"
+        f"Record definition: {schema.record_description}\n"
+        f"{_notes(schema.record_nodes)}"
+        "Each input row is labelled [R<index>] with its column values (a row split across a page break shows its "
+        "merged cell text). Return one object in \"rows\" for EVERY input row in exact order, preserving its exact "
+        f"\"{index_key}\". Never skip, merge, or deduplicate identical rows. Return null for any blank or unsupported field."
+    )
+    fields_counter = counters["fields"]
+    est_per_row = max(48, 18 * max(1, len(leaves)))
+    target_output = min(8192, max(2048, fields_counter.context_tokens // 4))
+    max_rows_cap = max(1, min(40, target_output // est_per_row))
+
+    def render_batch(batch_rows: Sequence[discovery.LogicalTableRow]) -> str:
+        grp_analysis = group_analyses[row_group[batch_rows[0].index]]
+        grp_header_line = " | ".join(f"C{c}: {hdr}" for c, hdr in enumerate(grp_analysis.headers))
+        ctx_units = tuple(
+            Unit(c["segment"], c["start"], c["end"])
+            for r in batch_rows for c in r.heading
+        )
+        seen_ctx: list[Unit] = []
+        for u in ctx_units:
+            if u not in seen_ctx:
+                seen_ctx.append(u)
+        ctx_block = (
+            f"### CONTEXT (not part of the rows)\n{text_of(seen_ctx, texts)}\n\n"
+            if effective["headings"] and seen_ctx
+            else ""
+        )
+        row_lines = "\n".join(_format_row_line(r, grp_analysis.columns) for r in batch_rows)
+        return f"{ctx_block}### TABLE HEADERS\n{grp_header_line}\n\n### ROWS\n{row_lines}\n\nReturn the JSON object now."
+
+    def batch_fits(batch_rows: Sequence[discovery.LogicalTableRow]) -> bool:
+        user = render_batch(batch_rows)
+        counted = fields_counter.request_tokens(system, user, batch_schema)
+        if counted > effective["stages"]["entry"]["input_tokens"]:
+            return False
+        return counted + len(batch_rows) * est_per_row <= fields_counter.context_tokens
+
+    schema_prop_names = set(base_row_schema["properties"])
+    schema_req_names = tuple(base_row_schema.get("required") or ())
+    batches: list[list[discovery.LogicalTableRow]] = []
+    oversized_results: list[tuple[list[discovery.LogicalTableRow], list[dict] | None, list[Call], list[Issue], bool]] = []
+    pos = 0
+    while pos < len(logical_rows):
+        curr_grp = row_group[logical_rows[pos].index]
+        grp_end = pos + 1
+        while grp_end < len(logical_rows) and row_group[logical_rows[grp_end].index] == curr_grp and (grp_end - pos) < max_rows_cap:
+            grp_end += 1
+        end = discovery._longest(pos, grp_end, lambda hi, start=pos: batch_fits(logical_rows[start:hi]))
+        if end == pos:
+            oversized_row = logical_rows[pos]
+            oversized_results.append((
+                [oversized_row],
+                None,
+                [],
+                [Issue("over_budget", f"Row {oversized_row.index} exceeds entry input token budget.", oversized_row.index)],
+                True,
+            ))
+            pos += 1
+            continue
+        batches.append(list(logical_rows[pos:end]))
+        pos = end
+
+    def _validate_batch_rows(batch_rows: Sequence[discovery.LogicalTableRow], rows_out: Any) -> tuple[bool, list[dict] | None, list[Issue]]:
+        if not isinstance(rows_out, list) or len(rows_out) != len(batch_rows):
+            return False, None, []
+        cleaned_rows: list[dict] = []
+        val_issues: list[Issue] = []
+        all_ok = True
+        for row_obj, item in zip(batch_rows, rows_out, strict=True):
+            if not isinstance(item, dict) or item.get(index_key) != row_obj.index:
+                return False, None, []
+            if any(k not in item for k in schema_req_names):
+                return False, None, []
+            if schema_prop_names and not any(k in item for k in schema_prop_names):
+                return False, None, []
+            cleaned, row_issues = _validate_row_fields(item, schema.record_nodes, row_obj.index)
+            cleaned_rows.append(cleaned)
+            if row_issues:
+                all_ok = False
+                val_issues.extend(row_issues)
+        return all_ok, cleaned_rows, val_issues
+
+    def run_batch(batch_rows: list[discovery.LogicalTableRow], depth: int = 0) -> list[tuple[list[discovery.LogicalTableRow], list[dict] | None, list[Call], list[Issue], bool]]:
+        if should_stop is not None and should_stop():
+            return []
+        user = render_batch(batch_rows)
+        b_calls: list[Call] = []
+        b_issues: list[Issue] = []
+        first_page = batch_rows[0].parts[0].passage.page
+        answer = budget.ask("entry", batch_rows[0].index, system, user, batch_schema, b_calls, b_issues, page=first_page)
+        rows_out = answer.get("rows") if isinstance(answer, dict) else None
+        valid, cleaned_rows, val_issues = _validate_batch_rows(batch_rows, rows_out)
+        if not valid and len(batch_rows) > 1 and depth < effective["splits"] and not (should_stop is not None and should_stop()):
+            mid = len(batch_rows) // 2
+            left = run_batch(batch_rows[:mid], depth + 1)
+            right = run_batch(batch_rows[mid:], depth + 1)
+            combined = [*left, *right]
+            if len(left) + len(right) >= 2 and all(parsed is not None for _, parsed, _, _, _ in combined):
+                b_calls = [replace(c, recovered=True) if not c.ok else c for c in b_calls]
+            if combined:
+                r0, p0, c0, i0, o0 = combined[0]
+                combined[0] = (r0, p0, [*b_calls, *c0], [*b_issues, *i0], o0)
+            return combined
+        if not valid:
+            # At batch size 1: repair individually typed/enum-invalid leaves if some valid schema fields survived;
+            # reject stub rows cleanly to targeted fallback.
+            if cleaned_rows is not None and len(batch_rows) == 1 and any(v is not None for v in cleaned_rows[0].values()):
+                return [(batch_rows, cleaned_rows, b_calls, [*b_issues, *val_issues], False)]
+            return [(batch_rows, None, b_calls, [*b_issues, *val_issues], False)]
+        return [(batch_rows, cleaned_rows, b_calls, b_issues, False)]
+
+    extra_issues: list[Issue] = []
+    extra_calls: list[Call] = []
+    batch_results: list[tuple[list[discovery.LogicalTableRow], list[dict] | None, list[Call], list[Issue], bool]] = list(oversized_results)
+    if batches:
+        halt = threading.Event()
+        max_workers = max(1, chunks)
+
+        def exec_batch(b: list[discovery.LogicalTableRow]):
+            if halt.is_set() or (should_stop is not None and should_stop()):
+                return None
+            return run_batch(b, 0)
+
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="row-block") as pool:
+            pending = {}
+            next_idx = 0
+            while (next_idx < len(batches) or pending) and not (should_stop is not None and should_stop()):
+                while next_idx < len(batches) and len(pending) < max_workers and not (should_stop is not None and should_stop()):
+                    fut = pool.submit(exec_batch, batches[next_idx])
+                    pending[fut] = next_idx
+                    next_idx += 1
+                if not pending:
+                    break
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for fut in sorted(done, key=lambda f: pending[f]):
+                    pending.pop(fut)
+                    res = fut.result()
+                    if res is None:
+                        halt.set()
+                    else:
+                        batch_results.extend(res)
+                if halt.is_set():
+                    break
+            if should_stop is not None and should_stop():
+                halt.set()
+            still_running = [fut for fut in list(pending) if not fut.cancel()]
+            if still_running:
+                wait(still_running)
+            for fut in sorted(still_running, key=lambda f: pending[f]):
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    extra_issues.append(Issue(
+                        "row_block_worker_error",
+                        f"Row-block worker failed during drain: {type(exc).__name__}: {exc}",
+                    ))
+                    res = None
+                if res is not None:
+                    batch_results.extend(res)
+        batch_results.sort(key=lambda item: item[0][0].index if item[0] else 0)
+
+    stopped_now = should_stop is not None and should_stop()
+    completed_row_count = sum(len(r) for r, _, _, _, _ in batch_results)
+    deadline_stopped = bool(batches) and stopped_now and completed_row_count < len(logical_rows)
+
+    entries: list[_Work] = []
+    completed_metas: list[dict] = []
+    completed_orig_indices: list[int] = []
+    excluded_tables = tuple(dict.fromkeys(pid for a in analyses for pid in getattr(a, "excluded_tables", ())))
+    if excluded_tables:
+        extra_issues.append(Issue(
+            "excluded_table_groups",
+            f"Excluded {len(excluded_tables)} non-empty candidate table passage(s) outside selected row-block groups: "
+            + ", ".join(excluded_tables),
+        ))
+    row_blocks_discovery_complete = (not excluded_tables) and (map_failed == 0)
+    over_budget_failed = 0
+
+    for batch_idx, (sub_rows, parsed_rows, b_calls, b_issues, is_oversized) in enumerate(batch_results):
+        for local_i, logical_row in enumerate(sub_rows):
+            meta = found["entries"][logical_row.index]
+            raw_row = parsed_rows[local_i] if parsed_rows is not None else None
+            cell_segment = {id(c): part.passage.id for part in logical_row.parts for c in part.cells}
+
+            if is_oversized:
+                over_budget_failed += 1
+                if local_i == 0 and b_issues:
+                    extra_issues.extend(b_issues)
+                continue
+
+            row_col_map = group_col_maps[row_group[logical_row.index]]
+            if raw_row is None:
+                # Batch failed even after halving to size 1: try targeted single-row read unless stopped.
+                if not (should_stop is not None and should_stop()):
+                    work = run.entry(logical_row.index, meta, verify=True, page=logical_row.parts[0].passage.page)
+                    _validate_targeted_row_against_columns(
+                        work, logical_row, schema.record_nodes, row_col_map, cell_segment, texts,
+                    )
+                    work.shared[("row_block", batch_idx, local_i)] = (b_calls, b_issues)
+                    entries.append(work)
+                    completed_metas.append(meta)
+                    completed_orig_indices.append(logical_row.index)
+                else:
+                    deadline_stopped = True
+                    if local_i == 0:
+                        if b_calls:
+                            extra_calls.extend(b_calls)
+                        if b_issues:
+                            extra_issues.extend(b_issues)
+                continue
+
+            conformed = raw_row
+            found_leaves: list[_Found] = []
+            needs_targeted = False
+            heading_units = [Unit(c["segment"], c["start"], c["end"]) for c in meta["context"]]
+            heading_view = _view(heading_units, texts) if heading_units and effective["headings"] else None
+
+            for path, node, val, item_id in _walk_conformed_leaves(conformed, schema.record_nodes):
+                field_path = _field_path(path)
+                policy = evidence_policy(schema.record_nodes, field_path)
+                alts: list[list[Span]] = []
+                match = _match_leaf_in_row(
+                    val, node, field_path, logical_row, cell_segment, row_col_map, texts,
+                    policy=policy, alternatives_out=alts,
+                )
+                if match is not None:
+                    spans, support = match
+                    leaf = _Found(path, val, None, 0, spans=spans, support=support,
+                                  alternatives=tuple(alts),
+                                  kind="accepted" if policy == "quoted" else "proposed",
+                                  reason=None if policy == "quoted" else f"evidence_policy_{policy}",
+                                  item=item_id)
+                    found_leaves.append(leaf)
+                    continue
+                # Not found in row's own cells: check preceding heading context if enabled.
+                if heading_view is not None and item_id is None:
+                    numeric = isinstance(val, (int, float)) and not isinstance(val, bool)
+                    ctx_hits = [hits[0] for form in forms(val) if (hits := located(heading_view, form, numeric=numeric))]
+                    if ctx_hits:
+                        found_leaves.append(_Found(
+                            path, val, None, 0, spans=ctx_hits[0],
+                            support="supporting" if isinstance(val, bool) or node.allowed_values is not None else "literal",
+                            kind="proposed", reason="document_unverified", item=None,
+                        ))
+                        continue
+                if policy == "quoted":
+                    needs_targeted = True
+                found_leaves.append(_Found(
+                    path, val, None, 0, spans=[], support=None,
+                    kind="proposed",
+                    reason="quote_not_in_source" if policy == "quoted" else f"evidence_policy_{policy}",
+                    item=item_id,
+                ))
+
+            extra_row_calls: list[Call] = []
+            extra_row_issues: list[Issue] = []
+            if needs_targeted and not (should_stop is not None and should_stop()):
+                # Only verify the affected ambiguous row via single-row entry check, and enforce col_map grounding.
+                targeted = run.entry(logical_row.index, meta, verify=True, page=logical_row.parts[0].passage.page)
+                if not targeted.failed and not targeted.undecided:
+                    _validate_targeted_row_against_columns(
+                        targeted, logical_row, schema.record_nodes, row_col_map, cell_segment, texts,
+                    )
+                    if local_i == 0 and (b_calls or b_issues):
+                        targeted.shared[("row_block", batch_idx)] = (b_calls, b_issues)
+                        targeted.windows += 1
+                    entries.append(targeted)
+                    completed_metas.append(meta)
+                    completed_orig_indices.append(logical_row.index)
+                    continue
+                extra_row_calls = list(targeted.calls)
+                extra_row_issues = list(targeted.issues)
+
+            work = _Work(found=found_leaves, calls=extra_row_calls, issues=extra_row_issues,
+                         windows=1 if local_i == 0 else 0, page=logical_row.parts[0].passage.page)
+            if local_i == 0 and (b_calls or b_issues):
+                work.shared[("row_block", batch_idx)] = (b_calls, b_issues)
+            work.record = _reviewable_scalars(
+                conformed,
+                schema.record_nodes,
+                [{"path": ["records", logical_row.index, *each.path], "value": each.value}
+                 for each in work.found if each.kind == "proposed" and each.item is None],
+                logical_row.index,
+            )
+            entries.append(work)
+            completed_metas.append(meta)
+            completed_orig_indices.append(logical_row.index)
+
+    if deadline_stopped:
+        extra_issues.append(Issue(
+            "deadline_partial",
+            f"Cooperative deadline reached after {len(entries)}/{len(logical_rows)} table rows.",
+        ))
+
+    doc_evidence = (
+        replace(evidence, passages=evidence.canonical_passages)
+        if evidence.canonical_passages and (is_v13 or not evidence.passages)
+        else evidence
+    )
+    if schema.document_nodes and not (should_stop is not None and should_stop()):
+        if doc_evidence is evidence:
+            doc_run = run
+        else:
+            doc_run = _Run(
+                schema, budget, {p.id: p.text for p in doc_evidence.passages}, effective,
+                {p.id: p.table for p in doc_evidence.passages if p.table is not None}, (),
+                passages=doc_evidence.passages, withheld=doc_evidence.withheld,
+                should_stop=should_stop,
+            )
+        document = doc_run.document(doc_evidence)
+        if any(i.code == "deadline_partial" for i in document.issues):
+            deadline_stopped = True
+    else:
+        if schema.document_nodes and should_stop is not None and should_stop():
+            deadline_stopped = True
+            extra_issues.append(Issue("deadline_partial", "Cooperative deadline reached before document metadata."))
+        document = None
+
+    if deadline_stopped:
+        has_doc_values = document is not None and any(_has_populated_scalar(v) for v in document.values.values())
+        if not entries and not has_doc_values:
+            raise TimeoutError("catalog_deadline_exceeded: cooperative deadline reached before any row or document value completed")
+
+    entry_index_map = (
+        {orig_idx: new_idx for new_idx, orig_idx in enumerate(completed_orig_indices)}
+        if len(completed_orig_indices) < len(logical_rows)
+        else None
+    )
+    return _artifact(
+        evidence, request, chat, started, clock, execution, found, entries, document,
+        doc_evidence=doc_evidence, entry_metas=completed_metas,
+        deadline_stopped=deadline_stopped, discovery_complete=row_blocks_discovery_complete,
+        extra_issues=extra_issues, entry_index_map=entry_index_map,
+        extra_failed_entries=over_budget_failed, extra_discovery_failed=map_failed,
+        extra_calls=extra_calls,
+    )

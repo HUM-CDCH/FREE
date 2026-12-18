@@ -74,6 +74,89 @@ class Boundary(BaseException):
     """The control won admission; no further native work may start."""
 
 
+def call_priority(start: int | None, page: int | None) -> int:
+    """Queue priority for a call (lower runs first): distance from `start` in steps of 8 pages up to 3."""
+    return 3 if start is None else 0 if page is None else min(abs(page - start) // 8, 3)
+
+
+def call_identity_key(
+    ordinals: dict[str, int],
+    lock: threading.Lock,
+    *,
+    stage: str,
+    record: int | None,
+    system: str,
+    user: str,
+    schema: dict | None,
+    model: str,
+    max_tokens: int | None,
+    max_whitespace: int | None = None,
+    unit: str | None = None,
+    source_only: bool = False,
+) -> tuple[str, str, int]:
+    """Deterministic call identity `(key, scope, ordinal)` before any feedback amendment."""
+    scope = digest({"source": user, "stage": stage, "record": record if unit is None else unit})
+    identity = {
+        "scope": scope,
+        "system": system,
+        "schema": schema,
+        "model": model,
+        "max_tokens": max_tokens,
+        "bounded": max_whitespace,
+    }
+    if source_only:
+        identity["sourceOnly"] = True
+    base = digest(identity)
+    with lock:
+        ordinal = ordinals.get(base, 0)
+        ordinals[base] = ordinal + 1
+    return digest([base, ordinal]), scope, ordinal
+
+
+def validate_call_budget(
+    counter,
+    system: str,
+    user: str,
+    schema: dict | None,
+    max_tokens: int | None,
+    minimum_reply_tokens: int | None,
+    chat,
+) -> tuple[int, int, int]:
+    """Validate reply reserve against served context; return `(counted, context_tokens, reserve)`."""
+    reserve = max_tokens if max_tokens is not None else getattr(chat, "max_tokens", 8192)
+    minimum = reserve if minimum_reply_tokens is None else minimum_reply_tokens
+    if type(minimum) is not int or not 0 < minimum <= reserve:
+        raise ValueError("invalid required reply reserve")
+    count = counter.request_tokens(system, user, schema)
+    context = counter.context_tokens
+    if type(context) is not int or count + minimum > context:
+        raise ValueError("required source and reply budget exceed the served context")
+    return count, context, reserve
+
+
+@contextmanager
+def planner_ahead(target):
+    """Prepend calls captured inside `with` before earlier pending calls in the same round."""
+    if isinstance(target, dict):
+        earlier = dict(target)
+        target.clear()
+        try:
+            yield
+        finally:
+            target.update(earlier)
+        return
+    planner = target if hasattr(target, "ahead") else getattr(target, "runtime", None) or getattr(target, "scheduler", None)
+    if planner is None:
+        from kei_exp.kie.extract.scheduler import active_scheduler
+        planner = active_scheduler(target) or target
+    ahead_fn = getattr(planner, "ahead", None)
+    if ahead_fn is None:
+        yield
+        return
+    with ahead_fn():
+        yield
+
+
 class CapturePlanner:
     def __init__(self, lease, counters=None):
         self.lease = lease
@@ -100,12 +183,8 @@ class CapturePlanner:
         """The calls captured inside go before the ones this round captured earlier: the workflow admits pending
         calls in order (durable_extract), so a reading that settles records already found (the unified Catalog's
         children pass) is not held behind the windows that look for more. Never part of a call's identity."""
-        earlier = dict(self.pending)
-        self.pending.clear()
-        try:
+        with planner_ahead(self.pending):
             yield
-        finally:
-            self.pending.update(earlier)
 
     def plan_records(self, stage, scopes, *, partial=False, display_units=None):
         """The records the run reads, as Studio lists them. A `partial` list (the unified Catalog's entries found so far,
@@ -274,22 +353,18 @@ class CapturePlanner:
         # `page`'s distance from the page the researcher read at start, in steps of 8 pages up to 3. A call that
         # reads no one page (discovery, the document's root) goes first; a run without a start page (a batch member)
         # goes last, behind every researcher who is reading.
-        start = self.lease.state["effective"]["options"].get("start_page")
-        priority = 3 if start is None else 0 if page is None else min(abs(page - start) // 8, 3)
+        priority = call_priority(self.lease.state["effective"]["options"].get("start_page"), page)
         # The required request identifies the unit BEFORE adding feedback. A
         # replay never reads today's corrections to reconstruct an old input.
         # A named unit (the unified Catalog's entry from version 3) stands for
         # the record number, which a changed discovery may move.
-        scope = digest({"source": user, "stage": stage, "record": record if unit is None else unit})
-        identity = {"scope": scope, "system": system, "schema": schema, "model": chat.model,
-                    "max_tokens": max_tokens, "bounded": getattr(chat, "max_whitespace", None)}
-        if source_only:
-            identity["sourceOnly"] = True
-        base = digest(identity)
-        with self._lock:
-            ordinal = self._ordinals.get(base, 0)
-            self._ordinals[base] = ordinal + 1
-        key = digest([base, ordinal])
+        key, scope, ordinal = call_identity_key(
+            self._ordinals, self._lock,
+            stage=stage, record=record, system=system, user=user, schema=schema,
+            model=chat.model, max_tokens=max_tokens,
+            max_whitespace=getattr(chat, "max_whitespace", None),
+            unit=unit, source_only=source_only,
+        )
         source = self.lease.state["source"]
         manifest = {"plannerVersion": 1, "selectionId": self.selection["id"], "sourceGeneration": source["generation"],
                     "units": [{"key": key, "scope": scope, "ordinal": ordinal}],
@@ -314,14 +389,10 @@ class CapturePlanner:
             return (token_lineage.checkpoint_answer(capture) if attempts[-1].ok else None), attempts
         if capture["input"] is None:
             counter = counter or self.counters.get(ROLE[stage]) or counter_for(chat)
-            reserve = max_tokens if max_tokens is not None else getattr(chat, "max_tokens", 8192)
+            count, context, reserve = validate_call_budget(
+                counter, system, user, schema, max_tokens, minimum_reply_tokens, chat
+            )
             minimum = reserve if minimum_reply_tokens is None else minimum_reply_tokens
-            if type(minimum) is not int or not 0 < minimum <= reserve:
-                raise ValueError("invalid required reply reserve")
-            count = counter.request_tokens(system, user, schema)
-            context = counter.context_tokens
-            if type(context) is not int or count + minimum > context:
-                raise ValueError("required source and reply budget exceed the served context")
             # Boundary discovery and independent Article verification use only the source supplied to them.
             if stage == "discovery" or source_only:
                 examples = []

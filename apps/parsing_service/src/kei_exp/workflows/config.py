@@ -47,6 +47,32 @@ def catalog_chunks(environ: Mapping[str, str]) -> int:
 CATALOG_CHUNKS = catalog_chunks(os.environ)
 
 
+def max_inflight_tokens(environ: Mapping[str, str]) -> int:
+    value = environ.get("KEI_MAX_INFLIGHT_TOKENS", "0")
+    try:
+        limit = int(value)
+    except ValueError:
+        limit = -1
+    if limit < 0:
+        raise ValueError(f"KEI_MAX_INFLIGHT_TOKENS must be an integer >= 0, not {value!r}")
+    return limit
+
+
+def max_endpoint_inflight(environ: Mapping[str, str]) -> int:
+    value = environ.get("KEI_MAX_ENDPOINT_INFLIGHT", "0")
+    try:
+        limit = int(value)
+    except ValueError:
+        limit = -1
+    if not 0 <= limit <= MAX_CATALOG_CHUNKS:
+        raise ValueError(f"KEI_MAX_ENDPOINT_INFLIGHT must be an integer from 0 to {MAX_CATALOG_CHUNKS}, not {value!r}")
+    return limit
+
+
+MAX_INFLIGHT_TOKENS = max_inflight_tokens(os.environ)
+MAX_ENDPOINT_INFLIGHT = max_endpoint_inflight(os.environ)
+
+
 def executor_id(slot: str) -> str:
     return f"kei-{slot}"
 

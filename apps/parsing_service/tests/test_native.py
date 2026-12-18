@@ -152,16 +152,17 @@ def test_a_page_sized_raster_with_some_embedded_text_still_takes_the_scan_path(d
     (.50, "pdf", False, 0, None, "hybrid"),
     (.53, "pdf", False, 0, None, "hybrid"),
     (.53, "ingest", False, 0, None, "surya"),
-    (.53, "pdf", True, 0, None, "surya"),
-    (1., "pdf", True, 0, None, "surya"),
-    (.53, "pdf", False, 90, None, "surya"),
+    (.53, "pdf", True, 0, None, "hybrid"),
+    (1., "pdf", True, 0, None, "hybrid"),
+    (.53, "pdf", False, 90, None, "hybrid"),
     (.53, "pdf", False, 0, (1, 1), "native"),
     (.53, "pdf", False, 0, (2, 2), "hybrid"),
 ])
 def test_large_artwork_preserves_native_prose_without_changing_scan_or_book_routes(
         tmp_path, share, page_source, overlay, rotation, pages, route):
     # A textless raster beside native prose is artwork even above half a page; overlapping native text
-    # remains a possible scan overlay. Book processing retains its original split/gutter route.
+    # remains a possible scan overlay, routing mixed native+overlay/rotated PDFs as hybrid with whole-page OCR
+    # for the overlay/rotated page. Book processing retains its original split/gutter route.
     path = tmp_path / "native.pdf"
     text_pdf(path, [["Native cover title."], ["Native second-page heading."]])
     output = tmp_path / "artwork.pdf"
@@ -186,21 +187,25 @@ def test_large_artwork_preserves_native_prose_without_changing_scan_or_book_rout
     execution = resolve(RunParams(pdf=output, model="surya", page_source=page_source, pages=pages))
     assert execution.transcriber == route
     if route == "hybrid":
-        region, = execution.ocr_regions
-        assert region.page == 2
-        assert region.bbox == pytest.approx((left, height - bottom - image_height,
-                                            left + image_width, height - bottom))
+        if overlay or rotation:
+            assert execution.ocr_pages == (2,) and execution.ocr_regions == ()
+        else:
+            region, = execution.ocr_regions
+            assert region.page == 2
+            assert region.bbox == pytest.approx((left, height - bottom - image_height,
+                                                left + image_width, height - bottom))
     if page_source == "ingest":
         assert execution.page_source == "ingest" and execution.cut == "auto"
 
 
 def test_resolve_makes_the_execution_choice_once_following_the_selected_range(digital_pdf, scan_pdf, mixed_pdf):
     # resolve() makes the execution choice once: native text for the digital PDF, the record's transcriber for the
-    # scan and for a mixed selection, following the selected page range; a native execution carries no model,
-    # server, cut or image knob, whatever the request asked for.
+    # scan, and hybrid with whole-page OCR for a mixed native+scan selection, following the selected page range;
+    # a native execution carries no model, server, cut or image knob, whatever the request asked for.
     assert resolve(RunParams(pdf=digital_pdf, model="surya")).transcriber == "native"
     assert resolve(RunParams(pdf=scan_pdf, model="surya")).transcriber == "surya"
-    assert resolve(RunParams(pdf=mixed_pdf, model="surya")).transcriber == "surya"
+    mixed = resolve(RunParams(pdf=mixed_pdf, model="surya"))
+    assert mixed.transcriber == "hybrid" and mixed.ocr_pages == (2,)
     assert resolve(RunParams(pdf=mixed_pdf, model="surya", pages=(1, 1))).transcriber == "native"
     assert resolve(RunParams(pdf=mixed_pdf, model="surya", pages=(2, 2))).transcriber == "surya"
     native = resolve(RunParams(pdf=digital_pdf, model="surya", pages=(2, 3), max_image_size=800, crop_dpi=300))
@@ -304,9 +309,11 @@ def test_an_unpainted_note_never_changes_how_a_page_with_a_printed_raster_is_rea
         path = objects_pdf(tmp_path / f"hidden-{hidden}.pdf", pages, font if embedded else None)
         execution = resolve(RunParams(pdf=path, model="surya", page_source=page_source))
         routes[hidden] = execution.transcriber, execution.ocr_regions
-    # The existing rules: a page printing no text is a scan; small artwork beside prose stays native, larger artwork
-    # is OCR'd in place, and a book's large raster keeps its scan route.
-    expected = ("surya" if not body or page_source == "ingest" else "native" if share < .05 else "hybrid")
+    # The existing rules: a page printing no text is a scan (whole-page OCR in hybrid when paired with a native page
+    # on pdf); small artwork beside prose stays native, larger artwork is OCR'd in place, and a book's large raster
+    # keeps its scan route.
+    expected = ("hybrid" if before and not body and page_source == "pdf"
+                else "surya" if not body or page_source == "ingest" else "native" if share < .05 else "hybrid")
     assert routes[False][0] == expected
     assert routes[True] == routes[False]
 
@@ -320,7 +327,7 @@ FIGURE_LAYER = ("text", "Words the figure prints", 100, 400, INVISIBLE)  # an OC
     pytest.param([[]], "surya", id="a blank page"),
     pytest.param([[PROSE], [NOTE]], "native", id="an unpainted page among native pages is skipped like a blank one"),
     pytest.param([[PROSE], []], "native", id="a blank page among native pages"),
-    pytest.param([[PROSE], [("image", 0, 0, 595, 842), ("text", "Scanned words", 72, 400, INVISIBLE)]], "surya",
+    pytest.param([[PROSE], [("image", 0, 0, 595, 842), ("text", "Scanned words", 72, 400, INVISIBLE)]], "hybrid",
                  id="an OCR-layered scan after a native page"),
     pytest.param([[PROSE, FIGURE, FIGURE_LAYER]], "native", id="an OCR-layered figure beside prose keeps its layer"),
     pytest.param([[FIGURE, FIGURE_LAYER]], "surya", id="an OCR-layered figure that is all the page prints"),

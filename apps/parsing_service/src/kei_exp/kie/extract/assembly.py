@@ -22,15 +22,25 @@ from functools import partial
 
 from kei_exp.canonical import canonical_json
 from kei_exp.kie.extract import grounding
-from kei_exp.kie.extract.calls import Call
+from kei_exp.kie.extract.calls import Call, complete
 from kei_exp.kie.extract.contexts import GROUPING_VERSION, Context, assemble_document, partition, sharing
 from kei_exp.kie.extract.models import Router
-from kei_exp.kie.extract.method import ArticleOptions
+from kei_exp.kie.extract.method import ArticleOptions, stop_requested
 from kei_exp.kie.extract.routing import OVERFLOW_VERSION, verify_routed
 from kei_exp.kie.extract.spans import VERSION as SPAN_GROUNDING_VERSION
-from kei_exp.kie.extract.rendering import RENDERING_VERSION, structured_source
-from kei_exp.kie.extract.schema import Schema, evidence_policy
-from kei_exp.kie.extract.stages import DOCUMENT_REPLY_TOKENS, Issue, Link, document_request, extract_document, leaves, merge
+from kei_exp.kie.extract.rendering import RENDERING_VERSION, SPATIAL_RENDERING_VERSION, spatial_source, structured_source
+from kei_exp.kie.extract.schema import Schema, describe, evidence_policy
+from kei_exp.kie.extract.stages import (
+    DOCUMENT_REPLY_TOKENS,
+    EXPANDED_REPLY_CAP,
+    Issue,
+    Link,
+    contains,
+    document_request,
+    extract_document,
+    leaves,
+    merge,
+)
 from kei_exp.kie.extract.tokens import TokenCounter
 from kei_exp.kie.passages import Evidence, Passage, text_of
 
@@ -101,6 +111,14 @@ def fingerprint(result: dict, request, model: dict) -> str:
            if request.options.article is not None and request.options.article.grounding == "spans" else {}),
         **({"grounding_overflow_version": OVERFLOW_VERSION}
            if request.options.article is not None and request.options.article.grounding_overflow is not None else {}),
+        **({"form_layout_version": SPATIAL_RENDERING_VERSION}
+           if request.options.article is not None and request.options.article.form_layout is not None else {}),
+        **({"field_localization_version": 1}
+           if request.options.article is not None and request.options.article.field_localization is not None else {}),
+        **({"reply_budget_version": 1}
+           if request.options.article is not None and request.options.article.reply_budget is not None else {}),
+        **({"row_blocks_version": 1}
+           if request.options.article is not None and request.options.article.row_blocks is not None else {}),
     })).hexdigest()
 
 
@@ -118,9 +136,13 @@ def field_batches(schema, nodes, fits):
 
 def _document_batches(evidence, contexts, schema, counter, method):
     """Plan document-field work and report indivisible source windows that no field batch can read."""
+    spatial_forms = method.form_layout == "spatial"
+
     def count(passages, group):
-        source = structured_source(passages) if method.rendering == "structured" else text_of(passages)
-        return counter.request_tokens(*document_request(source, group))
+        source = structured_source(passages) if method.rendering == "structured" else (
+            spatial_source(passages) if spatial_forms else text_of(passages)
+        )
+        return counter.request_tokens(*document_request(source, group, spatial_forms=spatial_forms))
 
     def fits(passages, group):
         return count(passages, group) + DOCUMENT_REPLY_TOKENS <= counter.context_tokens
@@ -176,7 +198,9 @@ def _document_batches(evidence, contexts, schema, counter, method):
 def document_values(evidence: Evidence, contexts: Sequence[Context], schema: Schema, chat: Router, *,
                     counter: TokenCounter, structured: bool = False, method: ArticleOptions | None = None,
                     preflight_refused: Sequence[Call] = (),
-                    completed_fields: set[str] | None = None
+                    completed_fields: set[str] | None = None,
+                    chunks: int = 1,
+                    should_stop: Callable[[], bool] | None = None,
                     ) -> tuple[dict, list[dict], list[Call], list[Issue]]:
     from kei_exp.kie.extract.durable import NeedsCall
     from kei_exp.kie.extract.retained import document_inputs, saved_document
@@ -199,7 +223,14 @@ def document_values(evidence: Evidence, contexts: Sequence[Context], schema: Sch
     waiting = False
     count, window_count = 0, 0
     withheld_nonblank = any(passage.text.strip() for passage in evidence.withheld)
+    spatial_forms = bool(method and method.form_layout == "spatial")
+    expand_reply = bool(method and method.reply_budget == "context")
+    deadline_stopped = False
     for group, windows, refused in batches:
+        if (count > 0 or carried) and stop_requested(should_stop):
+            deadline_stopped = True
+            values.update(dict.fromkeys(node.name for node in group.document_nodes))
+            continue
         count += 1
         window_count += len(windows)
         calls.extend(refused)
@@ -208,13 +239,18 @@ def document_values(evidence: Evidence, contexts: Sequence[Context], schema: Sch
             values.update(dict.fromkeys(node.name for node in group.document_nodes))
             continue
         try:
+            from kei_exp.kie.extract.scheduler import active_scheduler
             fields, disputes, attempts, problems = _read_document_fields(evidence, windows, group, chat, counter,
-                structured=structured if method is None else method.rendering == "structured", partial=bool(unread or refused))
+                structured=structured if method is None else method.rendering == "structured",
+                partial=bool(unread or refused), spatial_forms=spatial_forms, expand_reply=expand_reply,
+                parallel=chunks > 1 or active_scheduler(chat) is not None,
+                should_stop=should_stop)
         except NeedsCall:
             waiting = True
             continue
         if (completed_fields is not None and not unread and not refused and not withheld_nonblank
-                and attempts and all(call.ok or call.recovered for call in attempts)):
+                and attempts and all(call.ok or call.recovered for call in attempts)
+                and not any(p.code == "deadline_partial" for p in problems)):
             completed_fields.update(node.id for node in group.document_nodes)
         values.update(fields)
         if isinstance(fields, Reading):
@@ -222,6 +258,8 @@ def document_values(evidence: Evidence, contexts: Sequence[Context], schema: Sch
         conflicts.extend(disputes)
         calls.extend(attempts)
         issues.extend(problems)
+    if deadline_stopped and not any(issue.code == "deadline_partial" for issue in issues):
+        issues.append(Issue("deadline_partial", "Stopped document metadata batches before budget exhaustion."))
     if waiting:
         raise NeedsCall()
     if count > 1 or window_count != len(contexts):
@@ -230,37 +268,84 @@ def document_values(evidence: Evidence, contexts: Sequence[Context], schema: Sch
     return Reading(values, sources) if sources else values, conflicts, calls, issues
 
 
-def _read_document_fields(evidence, contexts, schema, chat, counter, *, structured, partial):
+def _read_document_fields(evidence, contexts, schema, chat, counter, *, structured, partial,
+                          spatial_forms: bool = False, expand_reply: bool = False,
+                          parallel: bool = False,
+                          should_stop: Callable[[], bool] | None = None):
     """The document-level fields read in each context and reconciled across them, the conflicts, calls and issues.
 
     Several contexts' answers are assembled by `contexts.assemble_document`, as Article's root is: every list
     occurrence kept, an equal item that contexts sharing an overlap passage both returned joined once
     (`overlap_items_joined`), equal items from other contexts named (`possible_repeated_items`). A scalar the contexts
     disagree on is null, with its conflict and a `conflicting_document_values` issue."""
+    from kei_exp.kie.extract.durable import Boundary, NeedsCall
     from kei_exp.kie.extract.retained import saved_document
     source_read = not partial and not any(passage.text.strip() for passage in evidence.withheld)
-    documents: list[dict] = []
-    calls: list[Call] = []
-    issues: list[Issue] = []
-    for index, context in enumerate(contexts, start=1):
-        document, document_calls, document_issues = extract_document(replace(evidence, passages=context.passages),
-            schema, chat, counter=counter, structured=structured)
-        documents.append(document)
-        calls += document_calls
-        issues += document_issues
-        if document_calls and document_calls[-1].ok:
-            if index > 1:
-                interim, interim_conflicts, _, _ = assemble_document(documents, sharing(contexts[:index]))
-            else:
-                interim, interim_conflicts = document, []
-            complete = index == len(contexts) and source_read and all(call.ok or call.recovered for call in calls)
-            if interim_conflicts:
-                saved_document(chat, interim, complete=complete, conflicts=interim_conflicts)
-            else:
-                saved_document(chat, interim, complete=complete)
+    completed_docs: dict[int, tuple[dict, list[Call], list[Issue]]] = {}
+    waiting = False
+    boundary_hit = False
+    deadline_stopped = False
+    for idx, context in enumerate(contexts):
+        if not waiting and idx > 0 and stop_requested(should_stop):
+            deadline_stopped = True
+            break
+        try:
+            document, document_calls, document_issues = extract_document(
+                replace(evidence, passages=context.passages),
+                schema, chat, counter=counter, structured=structured, spatial_forms=spatial_forms,
+                expand_reply=expand_reply,
+            )
+        except NeedsCall:
+            waiting = True
+            if not parallel:
+                break
+            continue
+        except Boundary:
+            boundary_hit = True
+            break
+        if (document_calls and len(document_calls) == 1 and not document_calls[0].ok
+                and document_calls[0].error == "cooperative deadline reached"):
+            deadline_stopped = True
+            if not parallel:
+                break
+            continue
+        completed_docs[idx] = (document, document_calls, document_issues)
+    sorted_indices = sorted(completed_docs)
+    documents = [completed_docs[i][0] for i in sorted_indices]
+    calls = [c for i in sorted_indices for c in completed_docs[i][1]]
+    issues = [iss for i in sorted_indices for iss in completed_docs[i][2]]
+    if deadline_stopped:
+        issues.append(Issue(
+            "deadline_partial",
+            f"Stopped after {len(documents)}/{len(contexts)} document context(s) before budget exhaustion.",
+        ))
     item_sources = {}
-    document, conflicts, repeats, joined = (assemble_document(documents, sharing(contexts), item_sources=item_sources) if len(documents) > 1
-                                            else (documents[0], [], [], []))
+    used_contexts = [contexts[i] for i in sorted_indices]
+    if documents:
+        document, conflicts, repeats, joined = (
+            assemble_document(documents, sharing(used_contexts), item_sources=item_sources)
+            if len(documents) > 1
+            else (documents[0], [], [], [])
+        )
+        if any(call.ok for call in calls):
+            complete = (
+                len(sorted_indices) == len(contexts)
+                and source_read
+                and not deadline_stopped
+                and not waiting
+                and not boundary_hit
+                and all(call.ok or call.recovered for call in calls)
+            )
+            if conflicts:
+                saved_document(chat, document, complete=complete, conflicts=conflicts)
+            else:
+                saved_document(chat, document, complete=complete)
+    else:
+        document, conflicts, repeats, joined = {}, [], [], []
+    if boundary_hit:
+        raise Boundary()
+    if waiting:
+        raise NeedsCall()
     issues += [Issue("conflicting_document_values", json.dumps(conflict, ensure_ascii=False))
                for conflict in conflicts]
     issues += [Issue("possible_repeated_items", json.dumps(repeat, ensure_ascii=False), None, tuple(repeat["path"]))
@@ -308,6 +393,8 @@ def ground_records(slices: Sequence[tuple[Sequence[Passage], dict]], schema: Sch
         dates = frozenset(grounding.date_field_paths(schema.record_nodes))
         if dates:
             verifier = partial(verifier, date_fields=dates)
+    if method.reply_budget == "context":
+        verifier = partial(verifier, expand_reply=True)
     for number, (passages, fields) in enumerate(slices):
         source = sorted((*passages, *withheld), key=lambda p: (p.page, p.index)) if withheld else passages
         refine = partial(grounding.locate_continued_links,
@@ -320,9 +407,10 @@ def ground_records(slices: Sequence[tuple[Sequence[Passage], dict]], schema: Sch
             if on_batch is not None:
                 on_batch(refine(links))
 
+        include_booleans = method.form_layout == "spatial"
         skipped_paths = set()
         if method.evidence_policy == "schema":
-            for path, _ in leaves(fields):
+            for path, _ in leaves(fields, include_booleans=include_booleans):
                 policy = evidence_policy(schema.record_nodes, path)
                 if policy != "quoted":
                     full_path = ("records", number, *path)
@@ -342,7 +430,258 @@ def ground_records(slices: Sequence[tuple[Sequence[Passage], dict]], schema: Sch
         result.calls += calls
         result.issues += issues
         result.routes += routes
+        if include_booleans and method.grounding != "off":
+            bool_claims = [
+                (("records", number, *path), value)
+                for path, value in leaves(fields, include_booleans=True)
+                if isinstance(value, bool) and ("records", number, *path) not in (skipped_paths | resume)
+            ]
+            if bool_claims:
+                b_links, b_calls, b_issues = _ground_boolean_claims(
+                    source, bool_claims, fields, schema, chat, record=number, counter=counter,
+                    contexts=contexts, value_contexts=value_contexts[number], origins=origins[number],
+                    on_batch=on_batch, expand_reply=(method.reply_budget == "context"),
+                    windows=(method.grounding_overflow == "windows"),
+                )
+                result.links += b_links
+                result.calls += b_calls
+                result.issues += b_issues
     return result
+
+
+def _ground_boolean_claims(
+    source_passages: Sequence[Passage],
+    bool_claims: Sequence[tuple[tuple[str | int, ...], bool]],
+    fields: dict,
+    schema: Schema,
+    chat,
+    *,
+    record: int,
+    counter: TokenCounter,
+    contexts: Sequence[Context],
+    value_contexts: Sequence[Context] = (),
+    origins: Sequence[dict] = (),
+    on_batch: Callable[[Sequence[Link]], None] | None,
+    expand_reply: bool = False,
+    windows: bool = False,
+) -> tuple[list[Link], list[Call], list[Issue]]:
+    """Verify checkbox/boolean claims under `form_layout='spatial'` with enclosing item/row attribution and windowing."""
+    units: list[Context] = list(contexts) if contexts else []
+    if not units:
+        seen_p: dict[str, Passage] = {p.id: p for p in source_passages}
+        ordered = sorted(seen_p.values(), key=lambda p: (p.page, p.index))
+        if ordered:
+            units = [Context(tuple(ordered))]
+    if not units or not any(u.passages for u in units):
+        return [], [], [Issue("no_evidence", "the record has no passages to verify against", record)]
+
+    unit_texts = ["\n".join(p.text for p in u.passages) for u in units]
+    origins_by_prefix: dict[tuple[str | int, ...], set[str]] = {}
+    for entry in origins:
+        ep = tuple(entry.get("path") or ())
+        if not ep:
+            continue
+        p_ids = {
+            p.id
+            for src in entry.get("sources") or ()
+            if 0 <= src.get("unit", -1) < len(value_contexts)
+            for p in value_contexts[src["unit"]].primary
+        }
+        if p_ids:
+            origins_by_prefix.setdefault(ep[:-1], set()).update(p_ids)
+
+    remaining_units: dict[tuple[str | int, ...], list[int]] = {}
+    for path, _ in bool_claims:
+        rel_path = path[2:]
+        pref_ids = origins_by_prefix.get(rel_path[:-1], set())
+        preferred = {i for i, u in enumerate(units) if pref_ids & {p.id for p in u.primary}}
+        item = grounding._enclosing_item(fields, rel_path)
+        siblings = [
+            v for k, v in (item or {}).items()
+            if k != rel_path[-1] and isinstance(v, (str, int, float)) and not isinstance(v, bool)
+        ]
+        order = sorted(
+            range(len(units)),
+            key=lambda i: (
+                i not in preferred,
+                -sum(1 for s in siblings if contains(unit_texts[i], s)),
+                i,
+            ),
+        )
+        remaining_units[path] = order
+
+    record_fields = f"Record fields (lists are shown per claim): {json.dumps(grounding.record_scalars(fields), ensure_ascii=False)}\n\n"
+    instruction = (
+        'Ground every boolean/checkbox claim under "### Claims" in the offered passages or table cells under "### Evidence". '
+        'For list items or tables, use the item path, enclosing sibling fields, and row/header context to select that specific '
+        "item's passage or cell. Return a JSON object mapping each claim key to the evidence label (E1, E2, ...) that supports "
+        'its checked/unchecked or true/false state, or "NONE" if unsupported.'
+    )
+    claim_by_path = dict(bool_claims)
+    supported: set[tuple[str | int, ...]] = set()
+    links: list[Link] = []
+    calls: list[Call] = []
+    issues: list[Issue] = []
+
+    work_units: list[tuple[tuple[Passage, ...], list[tuple[str | int, ...]]]] = []
+
+    def _enqueue_for_next_units() -> None:
+        by_unit: dict[int, list[tuple[str | int, ...]]] = {}
+        for path, _ in bool_claims:
+            if path not in supported and remaining_units[path]:
+                u_idx = remaining_units[path].pop(0)
+                by_unit.setdefault(u_idx, []).append(path)
+        for u_idx in sorted(by_unit):
+            work_units.append((units[u_idx].passages, by_unit[u_idx]))
+
+    from kei_exp.kie.extract.durable import NeedsCall
+    _enqueue_for_next_units()
+    waiting = False
+    while work_units:
+        unit_passages, unit_paths = work_units.pop(0)
+        candidates = grounding._candidates(unit_passages)
+        if not candidates:
+            if not work_units:
+                if waiting:
+                    raise NeedsCall()
+                _enqueue_for_next_units()
+            continue
+        labelled_pairs = [(f"E{i}", cand) for i, cand in enumerate(candidates, 1)]
+        labelled_by_id = dict(labelled_pairs)
+        rows_of: dict[str, set[tuple[str, int]]] = {}
+        row_text: dict[tuple[str, int], str] = {}
+        for lbl, cand in labelled_pairs:
+            if cand.cell is not None and cand.passage.table is not None:
+                rows_of[lbl] = {(cand.passage.id, r) for r in range(cand.cell.row, cand.cell.row + cand.cell.rowspan)}
+        for cand in candidates:
+            if cand.cell is None and cand.passage.table is not None:
+                for cell in cand.passage.table.cells:
+                    for r in range(cell.row, cell.row + cell.rowspan):
+                        row_text[(cand.passage.id, r)] = row_text.get((cand.passage.id, r), "") + " " + cell.text
+
+        claim_candidates: dict[tuple[str | int, ...], list[str]] = {}
+        context_rows: dict[tuple[str | int, ...], set[tuple[str, int]]] = {}
+        for path in unit_paths:
+            rel_path = path[2:]
+            item = grounding._enclosing_item(fields, rel_path)
+            all_lbls = [lbl for lbl, _ in labelled_pairs]
+            if item and row_text:
+                others = [
+                    v for k, v in item.items()
+                    if k != rel_path[-1] and isinstance(v, (str, int, float)) and not isinstance(v, bool)
+                ]
+                printing = [
+                    rows for rows in ({r for r, txt in row_text.items() if contains(txt, other)} for other in others)
+                    if rows
+                ]
+                if printing:
+                    best = min(printing, key=len)
+                    own_cells = [lbl for lbl in all_lbls if lbl in rows_of and rows_of[lbl] & best]
+                    if own_cells:
+                        all_lbls = [lbl for lbl in all_lbls if lbl not in rows_of] + own_cells
+                    elif len(best) == 1:
+                        context_rows[path] = best
+            cell_parents = {labelled_by_id[lbl].passage.id for lbl in all_lbls if labelled_by_id[lbl].cell is not None}
+            filtered = [
+                lbl for lbl in all_lbls
+                if labelled_by_id[lbl].cell is not None or labelled_by_id[lbl].passage.id not in cell_parents
+            ]
+            claim_candidates[path] = filtered or all_lbls
+
+        pending_batches = [list(unit_paths)]
+        while pending_batches:
+            batch = pending_batches.pop(0)
+            claim_map = {f"B{i}": (p, claim_by_path[p]) for i, p in enumerate(batch, 1)}
+            lines: list[str] = []
+            prev_parent = None
+            for cid, (path, val) in claim_map.items():
+                if path[:-1] != prev_parent:
+                    lines.extend(grounding._enclosing(fields, path[2:]))
+                    prev_parent = path[:-1]
+                desc = describe(schema.record_nodes, path[2:], include_indices=True)
+                lines.append(f"{cid} ({desc}): {val}")
+            shown_lbls = sorted({lbl for p in batch for lbl in claim_candidates[p]}, key=lambda l: int(l[1:]))
+            ev_block = grounding._grounding_evidence(
+                [(lbl, labelled_by_id[lbl]) for lbl in shown_lbls],
+                context_rows={row for p in batch for row in context_rows.get(p, ())},
+                passages={c.passage.id: c.passage for c in candidates},
+            )
+            user = f"{record_fields}### Claims\n" + "\n".join(lines) + f"\n\n### Evidence\n{ev_block}"
+            reply_schema = {
+                "type": "object",
+                "properties": {
+                    cid: {"type": "string", "enum": [*claim_candidates[p], "NONE"]}
+                    for cid, (p, _) in claim_map.items()
+                },
+                "required": list(claim_map),
+                "additionalProperties": False,
+                "x-free-hidden": True,
+            }
+            reserve = max(
+                2048,
+                len(json.dumps({
+                    cid: max([*claim_candidates[p], "NONE"], key=len)
+                    for cid, (p, _) in claim_map.items()
+                }).encode("utf-8")),
+            )
+            count = counter.request_tokens(instruction, user, reply_schema)
+            if count + reserve > (counter.context_tokens or 0):
+                if len(batch) > 1:
+                    mid = len(batch) // 2
+                    pending_batches[0:0] = [batch[:mid], batch[mid:]]
+                elif (windows or len(unit_passages) > 1) and len(unit_passages) > 1:
+                    mid_p = len(unit_passages) // 2
+                    work_units[0:0] = [(unit_passages[:mid_p], list(batch)), (unit_passages[mid_p:], list(batch))]
+                else:
+                    issues.append(Issue(
+                        "grounding_exceeds_budget",
+                        f"{count} input + {reserve} output tokens exceed {counter.context_tokens}; complete evidence was not sent",
+                        record, batch[0],
+                    ))
+                continue
+            remaining = max(reserve, (counter.context_tokens or 0) - count)
+            budget = min(remaining, max(reserve, EXPANDED_REPLY_CAP)) if expand_reply else reserve
+            try:
+                answer, attempts = complete(
+                    chat, stage="grounding", record=record, system=instruction, user=user,
+                    schema=reply_schema, counter=counter, max_tokens=budget,
+                )
+            except NeedsCall:
+                waiting = True
+                continue
+            calls.extend(attempts)
+            if not attempts[-1].ok or not isinstance(answer, dict):
+                for path in batch:
+                    issues.append(Issue("call_failed", attempts[-1].error or "boolean grounding failed", record, path))
+                continue
+            batch_links: list[Link] = []
+            for cid, (path, _) in claim_map.items():
+                chosen = answer.get(cid)
+                allowed_set = set(claim_candidates[path])
+                if isinstance(chosen, str) and chosen in allowed_set and chosen in labelled_by_id:
+                    cand = labelled_by_id[chosen]
+                    p = cand.passage
+                    if cand.cell is not None:
+                        cell_box = cand.cell.bbox_pt if cand.cell.bbox_pt is not None else p.bbox_pt
+                        link = Link(path, p.id, p.page, cell_box, False, "model", cell=cand.cell.cell_id,
+                                    precision="cell" if cand.cell.bbox_pt is not None else p.precision)
+                    else:
+                        link = Link(path, p.id, p.page, p.bbox_pt, False, "model", precision=p.precision)
+                    batch_links.append(link)
+                    supported.add(path)
+                elif chosen != "NONE":
+                    issues.append(Issue("unknown_label", f"unknown label {chosen!r}", record, path))
+            if batch_links:
+                links.extend(batch_links)
+                if on_batch is not None:
+                    on_batch(batch_links)
+        if not work_units:
+            if waiting:
+                raise NeedsCall()
+            _enqueue_for_next_units()
+    if waiting:
+        raise NeedsCall()
+    return links, calls, issues
 
 
 # A claim not supported, whose check did not complete in some context it was routed to.
@@ -350,7 +689,10 @@ _UNFINISHED = {"grounding_exceeds_budget", "call_failed", "missing_claim", "unkn
 
 
 def grounding_accounting(claims: set[tuple], linked: set[tuple], issues: Sequence[Issue], *,
-                         excluded: dict[tuple, str] | None = None, disabled: bool = False, disagreeing: frozenset | set = frozenset()) -> dict:
+                         excluded: dict[tuple, str] | None = None, disabled: bool = False,
+                         disagreeing: frozenset | set = frozenset(),
+                         unattempted: frozenset | set = frozenset(),
+                         unattempted_reason: str = "deadline_partial") -> dict:
     """Every claim (populated leaf) once: excluded by an evidence policy (counted apart, by policy), or eligible and
     then supported (linked), not completed (some routed check never finished: its distinct reasons, one count per
     claim) or unsupported (every check finished and none supported it). A disabled grounding completes nothing."""
@@ -364,6 +706,8 @@ def grounding_accounting(claims: set[tuple], linked: set[tuple], issues: Sequenc
     for issue in issues:
         if issue.path in eligible - supported and issue.code in _UNFINISHED:
             reasons.setdefault(issue.path, set()).add(issue.code)
+    for path in (eligible - supported) & set(unattempted):
+        reasons.setdefault(path, set()).add(unattempted_reason)
     if disabled:
         reasons = {path: {"grounding_disabled"} for path in eligible}
     counted: dict[str, int] = {}
@@ -379,7 +723,8 @@ def grounding_accounting(claims: set[tuple], linked: set[tuple], issues: Sequenc
 
 
 def artifact(evidence: Evidence, request, chat: Router, *, started: str, clock: float, fields: Sequence[dict],
-             document: dict, links: Sequence[Link], calls: Sequence[Call], issues: Sequence[Issue]) -> dict:
+             document: dict, links: Sequence[Link], calls: Sequence[Call], issues: Sequence[Issue],
+             include_booleans: bool = False) -> dict:
     """The artifact's common fields and its fingerprint.
 
     `fields` is each record's values: merged with the document and filename values in schema order, they are the
@@ -390,7 +735,8 @@ def artifact(evidence: Evidence, request, chat: Router, *, started: str, clock: 
     records = [merge(values, document, evidence.source_name, schema) for values in fields]
     grounded = {link.path for link in links}
     ungrounded = [["records", number, *path] for number, values in enumerate(fields)
-                  for path, _ in leaves(values) if ("records", number, *path) not in grounded]
+                  for path, _ in leaves(values, include_booleans=include_booleans)
+                  if ("records", number, *path) not in grounded]
     # Nonblank text the engine never read was extracted from by no context, so the run is as incomplete as a failed
     # call: without this, a source whose middle pages failed to parse reads as a complete extraction.
     unread = [passage.id for passage in evidence.withheld if passage.text.strip()]
@@ -412,6 +758,7 @@ def artifact(evidence: Evidence, request, chat: Router, *, started: str, clock: 
         "calls": [asdict(call) for call in calls],
         "tokens": {"input": _total(call.input_tokens for call in calls),
                    "output": _total(call.output_tokens for call in calls)},
+        **({"row_blocks_version": 1} if options.article is not None and options.article.row_blocks is not None else {}),
     }
     result["fingerprint"] = fingerprint(result, request, chat.models)
     return result
