@@ -1,0 +1,1514 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire, registerHooks } from 'node:module'
+import * as React from 'react'
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import type { DurablePage } from 'extraction/durable-types'
+import type { SchemaNode } from 'extraction/schema'
+import type { BatchCompareProjectionsResponse } from '../../studio/shared/batchCompare.contract'
+import type { SchemaRevision } from '../../studio/shared/schemaRevision.contract'
+import type { SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
+import {
+  DESKTOP_HTTP_FORBIDDEN_ERROR,
+  getDefaultDurableApi,
+  setDefaultDurableApiForbidden,
+} from '../../studio/src/durableApi'
+import { DurableApiProvider } from '../../studio/src/DurableApiProvider'
+import type { DurableState } from '../../studio/src/durableExtractionApi'
+import {
+  getDefaultBatchApi,
+  setDefaultBatchApiForbidden,
+  type BatchExtraction,
+  type OpenBatchExtractionResponse,
+  type ProjectExtractionsResponse,
+} from '../../studio/src/batchApi'
+import { BatchApiProvider } from '../../studio/src/BatchApiProvider'
+import {
+  getDefaultProjectApi,
+  setDefaultProjectApiForbidden,
+} from '../../studio/src/projectApi'
+import { ProjectApiProvider } from '../../studio/src/ProjectApiProvider'
+import type { NavigableRoute } from '../../studio/src/projectNavigation'
+import type { Target } from '../src/connections.ts'
+import type { BatchConsentResolution } from '../ui/App.tsx'
+import type { DesktopJobSummary, DesktopWorkspaceState } from '../ui/session.ts'
+
+// tsx uses classic JSX when transpiling Studio primitives outside Vite's react-jsx pipeline.
+;(globalThis as { React?: typeof React }).React = React
+
+registerHooks({
+  load(url, context, nextLoad) {
+    if (/\.(css|png|svg)$|\?url$/.test(url)) return { shortCircuit: true, format: 'module', source: 'export default ""' }
+    if (url.endsWith('/ui/Pdf.tsx')) return { shortCircuit: true, format: 'module', source: 'export default function Pdf() { return null }' }
+    return nextLoad(url, context)
+  },
+})
+
+const { default: BatchExtractionsPanel } = await import('../../studio/src/projectContexts/BatchExtractionsPanel')
+const { BatchPreparation } = await import('../../studio/src/projectContexts/BatchPreparation')
+const { default: ProjectExportDialog } = await import('../../studio/src/projectContexts/ProjectExportDialog')
+const { useSavedMethod } = await import('../../studio/src/savedMethod')
+const {
+  buildDesktopSavedMethodConfig,
+  createDesktopBatchApi,
+  mapDesktopExtractionSchemaToListItem,
+} = await import('../ui/desktopBatchApi.ts')
+const { createDesktopDurableApi } = await import('../ui/desktopDurableApi.ts')
+const { createDesktopProjectApi } = await import('../ui/desktopProjectApi.ts')
+const {
+  canGoBack,
+  canGoForward,
+  createRouteHistory,
+  currentRouteEntry,
+  goBack,
+  goForward,
+  isLeavingDocumentRoute,
+  pruneDeletedDocument,
+  pruneDeletedProject,
+  pushRoute,
+  routeProjectResource,
+} = await import('../ui/navigation.ts')
+const {
+  BatchConsentDialog,
+  buildBatchConsentSummary,
+} = await import('../ui/App.tsx')
+const { buildDesktopProjectGuide } = await import('../ui/Inspector.tsx')
+const { default: Project } = await import('../ui/Project.tsx')
+const { default: Shell } = await import('../ui/Shell.tsx')
+const { Session, explainDesktopError } = await import('../ui/session.ts')
+
+const PROJECT_ID = '11111111-1111-4111-8111-111111111111'
+const PROJECT_2_ID = '11111111-1111-4111-8111-111111111112'
+const DOC_1 = '22222222-2222-4222-8222-222222222221'
+const DOC_2 = '22222222-2222-4222-8222-222222222222'
+const SRC_REV_1 = '33333333-3333-4333-8333-333333333331'
+const SRC_REV_2 = '33333333-3333-4333-8333-333333333332'
+const SCHEMA_ID = '44444444-4444-4444-8444-444444444441'
+const SCHEMA_2_ID = '44444444-4444-4444-8444-444444444442'
+const REV_1 = '55555555-5555-4555-8555-555555555551'
+const REV_2 = '55555555-5555-4555-8555-555555555552'
+const BATCH_1 = '66666666-6666-4666-8666-666666666661'
+const BATCH_2 = '66666666-6666-4666-8666-666666666662'
+const JOB_1 = '77777777-7777-4777-8777-777777777771'
+const JOB_2 = '77777777-7777-4777-8777-777777777772'
+const JOB_3 = '77777777-7777-4777-8777-777777777773'
+const SEL_1 = '88888888-8888-4888-8888-888888888881'
+const TARGET_A: Target = {
+  id: '99999999-9999-4999-8999-999999999991',
+  provider: 'openai',
+  model: 'gpt-5-mini',
+  baseUrl: 'https://api.openai.com/v1',
+  credential: 'remembered',
+  contextTokens: 128000,
+  maxTokens: 16000,
+}
+const TARGET_B: Target = {
+  id: '99999999-9999-4999-8999-999999999992',
+  provider: 'openai-compatible',
+  model: 'llama-3.3-70b',
+  baseUrl: 'https://alt.example.test/v1',
+  credential: 'remembered',
+  contextTokens: 128000,
+  maxTokens: 16000,
+}
+
+const titleNode: SchemaNode = { id: 'f-title', name: 'title', type: 'string' }
+
+const makeSchemaRevision = (overrides: Partial<SchemaRevision> = {}): SchemaRevision => ({
+  schemaRevisionId: REV_1,
+  extractionSchemaId: SCHEMA_ID,
+  revisionNumber: 1,
+  origin: 'researcher-edit',
+  createdAt: '2026-12-15T10:00:00.000Z',
+  stabilisedAt: '2026-12-15T10:05:00.000Z',
+  recordDescription: 'Archival ledger row',
+  recordScope: 'records',
+  schemaNodes: [titleNode],
+  ...overrides,
+})
+
+const makeJob = (overrides: Partial<DesktopJobSummary> = {}): DesktopJobSummary => ({
+  id: JOB_1,
+  documentId: DOC_1,
+  extractionSchemaId: SCHEMA_ID,
+  schemaRevisionNumber: 1,
+  schemaRecordScope: 'records',
+  schemaRecordDescription: 'Archival ledger row',
+  schemaName: 'Ledger Template',
+  state: 'complete',
+  intent: 'RUN',
+  version: 2,
+  createdAt: '2026-12-16T09:00:00.000Z',
+  error: null,
+  unknown: 0,
+  total: 1,
+  saved: 1,
+  reviewed: true,
+  inputs: {
+    mode: 'batch',
+    batchId: BATCH_1,
+    projectId: PROJECT_ID,
+    schemaRevisionId: REV_1,
+    sourceRevisionId: SRC_REV_1,
+    sourceName: 'folio-01.pdf',
+    target: TARGET_A,
+  },
+  ...overrides,
+})
+
+const makeWorkspace = (overrides: Partial<DesktopWorkspaceState> = {}): DesktopWorkspaceState => ({
+  projectId: PROJECT_ID,
+  active: false,
+  projects: [
+    {
+      id: PROJECT_ID,
+      name: 'Florence Ledgers',
+      createdAt: '2026-12-10T08:00:00.000Z',
+      sourceDocumentCount: 2,
+      pinned: false,
+      pinnedAt: null,
+      summary: {
+        sourceDocumentCount: 2,
+        schemaRevisionCount: 1,
+        schemaStabilised: true,
+        currentSchemaRevisionId: REV_1,
+        extractedSourceDocumentCount: 2,
+        reviewedSourceDocumentCount: 1,
+        runningBatchCount: 0,
+        lastActivityAt: '2026-12-16T09:00:00.000Z',
+      },
+    },
+    {
+      id: PROJECT_2_ID,
+      name: 'Venice Registers',
+      createdAt: '2026-12-11T08:00:00.000Z',
+      sourceDocumentCount: 0,
+      pinned: false,
+      pinnedAt: null,
+      summary: {
+        sourceDocumentCount: 0,
+        schemaRevisionCount: 0,
+        schemaStabilised: false,
+        currentSchemaRevisionId: null,
+        extractedSourceDocumentCount: 0,
+        reviewedSourceDocumentCount: 0,
+        runningBatchCount: 0,
+        lastActivityAt: '2026-12-11T08:00:00.000Z',
+      },
+    },
+  ],
+  projectSources: [
+    {
+      id: SRC_REV_1,
+      documentId: DOC_1,
+      projectId: PROJECT_ID,
+      name: 'folio-01.pdf',
+      createdAt: '2026-12-14T08:00:00.000Z',
+      pageCount: 4,
+    },
+    {
+      id: SRC_REV_2,
+      documentId: DOC_2,
+      projectId: PROJECT_ID,
+      name: 'folio-02.pdf',
+      createdAt: '2026-12-14T09:00:00.000Z',
+      pageCount: 6,
+    },
+  ],
+  sources: [
+    {
+      id: SRC_REV_1,
+      documentId: DOC_1,
+      name: 'folio-01.pdf',
+      createdAt: '2026-12-14T08:00:00.000Z',
+      pageCount: 4,
+      info: { pages: 4, ocr: null, incompletePages: [], layout: 'single' },
+    },
+    {
+      id: SRC_REV_2,
+      documentId: DOC_2,
+      name: 'folio-02.pdf',
+      createdAt: '2026-12-14T09:00:00.000Z',
+      pageCount: 6,
+      info: { pages: 6, ocr: null, incompletePages: [], layout: 'single' },
+    },
+  ],
+  schemas: [
+    {
+      id: REV_1,
+      extractionSchemaId: SCHEMA_ID,
+      revisionNumber: 1,
+      origin: 'researcher-edit',
+      summary: 'Initial ledger template',
+      createdAt: '2026-12-15T10:00:00.000Z',
+      stabilisedAt: '2026-12-15T10:05:00.000Z',
+      definition: { recordDescription: 'Archival ledger row', recordScope: 'records', schemaNodes: [titleNode] },
+    },
+  ],
+  extractionSchemas: [
+    {
+      id: SCHEMA_ID,
+      projectContextId: PROJECT_ID,
+      name: 'Ledger Template',
+      createdAt: '2026-12-15T10:00:00.000Z',
+      latestRevisionId: REV_1,
+      latestRevisionNumber: 1,
+      latestOrigin: 'researcher-edit',
+      latestSummary: 'Initial ledger template',
+      latestCreatedAt: '2026-12-15T10:00:00.000Z',
+      latestStabilisedAt: '2026-12-15T10:05:00.000Z',
+      latestFieldCount: 1,
+      hasStabilisedRevision: true,
+      extractionCount: 2,
+    },
+  ],
+  jobs: [makeJob()],
+  connections: [TARGET_A],
+  roles: { extract: TARGET_A, chat: TARGET_A, schema: TARGET_A },
+  sessionMissing: [],
+  preparation: null,
+  cuda: false,
+  modelInventory: [],
+  preferences: { ocrModel: 'surya', wizardNeeded: false },
+  codexRuntime: null,
+  ...overrides,
+} as unknown as DesktopWorkspaceState)
+
+const makeBatchExtraction = (overrides: Partial<BatchExtraction> = {}): BatchExtraction => ({
+  batchExtractionId: BATCH_1,
+  projectContextId: PROJECT_ID,
+  schemaRevisionId: REV_1,
+  extractionSchemaId: SCHEMA_ID,
+  extractionSchemaName: 'Ledger Template',
+  schemaRevisionNumber: 1,
+  strategy: 'CATALOG',
+  executionStatus: 'COMPLETED',
+  createdAt: '2026-12-16T09:00:00.000Z',
+  trial: false,
+  members: [
+    {
+      extractionId: JOB_1,
+      sourceDocumentId: DOC_1,
+      sourceRepresentationRevisionId: SRC_REV_1,
+      executionStatus: 'COMPLETED',
+      completed: true,
+      reviewable: true,
+      missingCount: 0,
+      currentReview: {
+        snapshotVersion: 1,
+        feedbackVersion: 1,
+        createdAt: '2026-12-16T09:30:00.000Z',
+        schemaRevisionId: REV_1,
+      },
+    },
+    {
+      extractionId: JOB_2,
+      sourceDocumentId: DOC_2,
+      sourceRepresentationRevisionId: SRC_REV_2,
+      executionStatus: 'COMPLETED',
+      completed: true,
+      reviewable: true,
+      missingCount: 2,
+      currentReview: null,
+    },
+  ],
+  ...overrides,
+})
+
+const makeProjectExtractions = (batches: BatchExtraction[]): ProjectExtractionsResponse => ({
+  batchExtractions: batches,
+  latestExtractions: [
+    {
+      sourceDocumentId: DOC_1,
+      extractionId: JOB_1,
+      schemaRevisionId: REV_1,
+      sourceRepresentationRevisionId: SRC_REV_1,
+      batchExtractionId: BATCH_1,
+      createdAt: '2026-12-16T09:00:00.000Z',
+      completed: true,
+      review: { snapshotVersion: 1, feedbackVersion: 1 },
+    },
+    {
+      sourceDocumentId: DOC_2,
+      extractionId: JOB_2,
+      schemaRevisionId: REV_1,
+      sourceRepresentationRevisionId: SRC_REV_2,
+      batchExtractionId: BATCH_1,
+      createdAt: '2026-12-16T09:00:00.000Z',
+      completed: true,
+      review: null,
+    },
+  ],
+  reviewedExtractions: [
+    {
+      sourceDocumentId: DOC_1,
+      extractionId: JOB_1,
+      schemaRevisionId: REV_1,
+      sourceRepresentationRevisionId: SRC_REV_1,
+      batchExtractionId: BATCH_1,
+      createdAt: '2026-12-16T09:00:00.000Z',
+      completed: true,
+      review: { snapshotVersion: 1, feedbackVersion: 1 },
+    },
+  ],
+  newestExtractionIds: [JOB_1, JOB_2],
+})
+
+const makeDurableHead = (extractionId: string, sourceName: string): DurableState => ({
+  projectId: PROJECT_ID,
+  extractionId,
+  strategy: 'CATALOG',
+  status: 'COMPLETED',
+  controlVersion: 2,
+  pendingResume: false,
+  selection: {
+    id: SEL_1,
+    extractionId,
+    ordinal: 1,
+    schemaRevisionId: REV_1,
+    schemaHash: 'hash',
+    schemaTree: { recordDescription: 'Archival ledger row', schemaNodes: [titleNode] },
+    method: { models: null, settings: {} },
+    resolved: { protocol: 1, plannerVersion: 1, promptVersion: 1, fieldPreviewVersion: 1, options: {}, startPage: null },
+    digest: 'digest',
+    createdAt: '2026-12-16T09:00:00.000Z',
+  },
+  pendingSelection: null,
+  schemaRevisions: [
+    { schemaRevisionId: REV_1, extractionSchemaId: SCHEMA_ID, name: 'Ledger Template', revisionNumber: 1, recordScope: 'records' },
+  ],
+  source: {
+    sourceRevisionId: SRC_REV_1,
+    generation: 'g1',
+    digest: 'd1',
+    sha256: 's1',
+    name: sourceName,
+  },
+  sourceRevisionId: SRC_REV_1,
+  snapshotVersion: 1,
+  assessmentVersion: 0,
+  assessmentAwaited: false,
+  feedbackVersion: 1,
+  latestFinalization: null,
+  counts: { inFlight: 0, saved: 1, pending: 0 },
+  failure: null,
+  records: [{ ordinal: 0, page: 1 }],
+  recordsFinal: true,
+  reading: [],
+  attempt: null,
+} as unknown as DurableState)
+
+const makeDurablePage = (extractionId: string, modelValue: string): DurablePage => ({
+  extractionId,
+  snapshotVersion: 1,
+  assessmentVersion: 0,
+  feedbackVersion: 1,
+  finalization: null,
+  review: null,
+  reviewCounts: {
+    required: 1,
+    approved: 1,
+    edited: 0,
+    rejected: 0,
+    toCheck: 0,
+  },
+  status: 'COMPLETED',
+  coverage: null,
+  schemaRevisionId: REV_1,
+  schemaRevisions: [
+    { schemaRevisionId: REV_1, extractionSchemaId: SCHEMA_ID, name: 'Ledger Template', revisionNumber: 1, recordScope: 'records' },
+  ],
+  total: 1,
+  values: [
+    {
+      id: `val-${extractionId}`,
+      recordId: `rec-${extractionId}`,
+      fieldId: 'f-title',
+      path: ['records', 0, 'title'],
+      selectionId: SEL_1,
+      schemaRevisionId: REV_1,
+      node: titleNode,
+      modelValue,
+      evidence: [],
+      links: [],
+      grounding: 'ungrounded',
+      processing: 'saved',
+      lineage: [],
+      correction: {
+        revision: 1,
+        decision: { action: 'APPROVED' },
+        createdAt: '2026-12-16T10:00:00.000Z',
+      },
+      historicalCorrection: null,
+    },
+  ],
+  next: null,
+} as unknown as DurablePage)
+
+const makeCompareProjections = (): BatchCompareProjectionsResponse => {
+  const rev1 = makeSchemaRevision({ schemaRevisionId: REV_1, revisionNumber: 1 })
+  const rev2 = makeSchemaRevision({ schemaRevisionId: REV_2, revisionNumber: 2 })
+  const projection = (basis: 'model' | 'reviewed') => ({
+    baselineBatchId: BATCH_1,
+    targetBatchId: BATCH_2,
+    basis,
+    baselineSchema: rev1,
+    targetSchema: rev2,
+    columns: [
+      {
+        fieldId: 'f-title',
+        name: 'title',
+        displayName: 'title',
+        document: false,
+        schemaChangeKind: null,
+      },
+    ],
+    rows: [
+      {
+        sourceDocumentId: DOC_1,
+        name: 'folio-01.pdf',
+        alignment: 'shared' as const,
+        baselineExtractionId: JOB_1,
+        targetExtractionId: JOB_3,
+        baselineSnapshotVersion: 1,
+        baselineFeedbackVersion: 1,
+        targetSnapshotVersion: 1,
+        targetFeedbackVersion: 0,
+        cells: {
+          'f-title': {
+            fieldId: 'f-title',
+            status: 'changed' as const,
+            baselineSummary: 'Old Medici Entry',
+            targetSummary: 'Updated Medici Entry',
+            changedRecords: 1,
+            totalRecords: 1,
+            compositeEntries: null,
+          },
+        },
+        changedCount: 1,
+        missingBaseline: 0,
+        missingTarget: 0,
+        recordsBaseline: 1,
+        recordsTarget: 1,
+      },
+    ],
+    stats: {
+      sharedDocs: 1,
+      unavailableDocs: 0,
+      onlyBaselineDocs: 0,
+      onlyTargetDocs: 0,
+      changedDocs: 1,
+      changedValues: 1,
+      missingBaseline: 0,
+      missingTarget: 0,
+      recordsBaseline: 1,
+      recordsTarget: 1,
+    },
+    generatedAt: '2026-12-16T11:00:00.000Z',
+  })
+  return { model: projection('model'), reviewed: projection('reviewed') }
+}
+
+function setupJsdom() {
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as {
+    JSDOM: new (html: string, opts?: { url?: string; pretendToBeVisual?: boolean }) => {
+      window: Window & Record<string, unknown>
+    }
+  }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://tauri.localhost/',
+    pretendToBeVisual: true,
+  })
+  const win = dom.window
+  const dialogProto = (
+    win.HTMLDialogElement as unknown as { prototype?: { showModal?: () => void; close?: () => void } } | undefined
+  )?.prototype
+  if (dialogProto) {
+    dialogProto.showModal ??= function (this: HTMLElement) { this.setAttribute('open', '') }
+    dialogProto.close ??= function (this: HTMLElement) { this.removeAttribute('open') }
+  }
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Element: globalThis.Element,
+    Event: globalThis.Event,
+    KeyboardEvent: globalThis.KeyboardEvent,
+    CustomEvent: globalThis.CustomEvent,
+    AbortController: globalThis.AbortController,
+    AbortSignal: globalThis.AbortSignal,
+    getComputedStyle: globalThis.getComputedStyle,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    fetch: globalThis.fetch,
+    localStorage: Object.getOwnPropertyDescriptor(globalThis, 'localStorage'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Element: win.Element,
+    Event: win.Event,
+    KeyboardEvent: win.KeyboardEvent,
+    CustomEvent: win.CustomEvent,
+    AbortController: win.AbortController,
+    AbortSignal: win.AbortSignal,
+    getComputedStyle: win.getComputedStyle.bind(win),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  return {
+    win,
+    container: win.document.getElementById('root')!,
+    cleanup() {
+      ;(dom.window as unknown as { close?: () => void }).close?.()
+      Object.assign(globalThis, {
+        window: saved.window,
+        document: saved.document,
+        HTMLElement: saved.HTMLElement,
+        Node: saved.Node,
+        Element: saved.Element,
+        Event: saved.Event,
+        KeyboardEvent: saved.KeyboardEvent,
+        CustomEvent: saved.CustomEvent,
+        AbortController: saved.AbortController,
+        AbortSignal: saved.AbortSignal,
+        getComputedStyle: saved.getComputedStyle,
+        fetch: saved.fetch,
+        IS_REACT_ACT_ENVIRONMENT: saved.IS_REACT_ACT_ENVIRONMENT,
+      })
+      if (saved.navigator) {
+        Object.defineProperty(globalThis, 'navigator', saved.navigator)
+      }
+      if (saved.localStorage) {
+        Object.defineProperty(globalThis, 'localStorage', saved.localStorage)
+      }
+    },
+  }
+}
+
+async function flushTicks(count = 4) {
+  for (let i = 0; i < count; i += 1) {
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+  }
+}
+
+function BatchPreparationHarness(props: {
+  onOpened: (opened: OpenBatchExtractionResponse) => void
+}) {
+  const saved = useSavedMethod()
+  return React.createElement(BatchPreparation, {
+    projectContextId: PROJECT_ID,
+    sourceDocuments: [
+      { sourceDocumentId: DOC_1, name: 'folio-01.pdf', pageCount: 4 },
+      { sourceDocumentId: DOC_2, name: 'folio-02.pdf', pageCount: 6 },
+    ],
+    batches: [],
+    kind: 'batch',
+    initialSchemaRevisionId: REV_1,
+    initialSelection: [DOC_1, DOC_2],
+    saved,
+    onCancel: () => {},
+    onOpened: props.onOpened,
+  })
+}
+
+test('main.tsx seals all three Studio default HTTP APIs (DurableApi, BatchApi, ProjectApi)', () => {
+  const source = readFileSync(new URL('../ui/main.tsx', import.meta.url), 'utf8')
+  assert.match(source, /setDefaultDurableApiForbidden\(true\)/)
+  assert.match(source, /setDefaultBatchApiForbidden\(true\)/)
+  assert.match(source, /setDefaultProjectApiForbidden\(true\)/)
+
+  setDefaultDurableApiForbidden(true)
+  setDefaultBatchApiForbidden(true)
+  setDefaultProjectApiForbidden(true)
+  try {
+    assert.throws(() => getDefaultDurableApi(), err => err instanceof Error && err.message === DESKTOP_HTTP_FORBIDDEN_ERROR)
+    assert.throws(() => getDefaultBatchApi(), err => err instanceof Error && err.message === DESKTOP_HTTP_FORBIDDEN_ERROR)
+    assert.throws(() => getDefaultProjectApi(), err => err instanceof Error && err.message === DESKTOP_HTTP_FORBIDDEN_ERROR)
+  } finally {
+    setDefaultDurableApiForbidden(false)
+    setDefaultBatchApiForbidden(false)
+    setDefaultProjectApiForbidden(false)
+  }
+})
+
+test('desktopBatchApi mounts BatchExtractionsPanel, BatchReviewGrid, BatchCompareScreen, and ProjectExportDialog with zero fetch calls', async () => {
+  const dom = setupJsdom()
+  let fetchCalls = 0
+  globalThis.fetch = (async () => {
+    fetchCalls += 1
+    throw new Error('unexpected_fetch')
+  }) as unknown as typeof fetch
+
+  setDefaultDurableApiForbidden(true)
+  setDefaultBatchApiForbidden(true)
+  setDefaultProjectApiForbidden(true)
+
+  const ipcCalls: Array<{ method: string; params: Record<string, unknown> }> = []
+  const ws = makeWorkspace()
+  const batch1 = makeBatchExtraction()
+  const batch2 = makeBatchExtraction({
+    batchExtractionId: BATCH_2,
+    schemaRevisionId: REV_2,
+    schemaRevisionNumber: 2,
+    createdAt: '2026-12-16T10:30:00.000Z',
+    members: [
+      {
+        ...batch1.members[0]!,
+        extractionId: JOB_3,
+      },
+    ],
+  })
+  const batchesResponse = makeProjectExtractions([batch2, batch1])
+  const compareResponse = makeCompareProjections()
+
+  const invoke = async <T,>(method: string, params: object = {}): Promise<T> => {
+    ipcCalls.push({ method, params: params as Record<string, unknown> })
+    if (method === 'listProjectExtractions') return batchesResponse as T
+    if (method === 'listExtractionSchemas') return (ws.extractionSchemas ?? []) as T
+    if (method === 'getSchemaRevision') return makeSchemaRevision({ schemaRevisionId: (params as { id: string }).id }) as T
+    if (method === 'durableRead') {
+      const id = (params as { id: string }).id
+      return makeDurableHead(id, id === JOB_2 ? 'folio-02.pdf' : 'folio-01.pdf') as T
+    }
+    if (method === 'durablePage') {
+      const id = (params as { id: string }).id
+      return makeDurablePage(id, id === JOB_2 ? 'Florentine Charter 2' : 'Florentine Charter 1') as T
+    }
+    if (method === 'compareBatchExtractions') return compareResponse as T
+    if (method === 'exportBatch') return true as T
+    if (method === 'saveExport') return true as T
+    throw new Error(`unexpected_ipc:${method}`)
+  }
+
+  const durableApi = createDesktopDurableApi(invoke, { getWorkspace: () => ws })
+  const batchApi = createDesktopBatchApi(invoke, { getWorkspace: () => ws, getDurableApi: () => durableApi })
+  const projectApi = createDesktopProjectApi(invoke, { getWorkspace: () => ws })
+
+  const navigations: NavigableRoute[] = []
+  const root = createRoot(dom.container)
+  try {
+    // 1. Mount BatchExtractionsPanel directly on BatchReviewGrid view
+    await act(async () => {
+      root.render(
+        React.createElement(
+          DurableApiProvider,
+          { api: durableApi },
+          React.createElement(
+            BatchApiProvider,
+            { api: batchApi },
+            React.createElement(
+              ProjectApiProvider,
+              { api: projectApi },
+              React.createElement(BatchExtractionsPanel, {
+                projectContextId: PROJECT_ID,
+                sourceDocuments: [
+                  { sourceDocumentId: DOC_1, name: 'folio-01.pdf', pageCount: 4 },
+                  { sourceDocumentId: DOC_2, name: 'folio-02.pdf', pageCount: 6 },
+                ],
+                openBatchExtractionId: BATCH_1,
+                openBatchExtractionView: 'grid',
+                onNavigate: (next: NavigableRoute) => navigations.push(next),
+              }),
+            ),
+          ),
+        ),
+      )
+    })
+    await flushTicks(8)
+    assert.equal(fetchCalls, 0)
+    assert.ok(ipcCalls.some(c => c.method === 'listProjectExtractions'))
+    assert.ok(ipcCalls.some(c => c.method === 'durableRead'))
+    assert.ok(ipcCalls.some(c => c.method === 'durablePage'))
+    assert.match(dom.container.textContent ?? '', /Florentine Charter 1/)
+
+    // 2. Mount BatchCompareScreen through BatchExtractionsPanel
+    await act(async () => {
+      root.render(
+        React.createElement(
+          DurableApiProvider,
+          { api: durableApi },
+          React.createElement(
+            BatchApiProvider,
+            { api: batchApi },
+            React.createElement(
+              ProjectApiProvider,
+              { api: projectApi },
+              React.createElement(BatchExtractionsPanel, {
+                projectContextId: PROJECT_ID,
+                sourceDocuments: [
+                  { sourceDocumentId: DOC_1, name: 'folio-01.pdf', pageCount: 4 },
+                  { sourceDocumentId: DOC_2, name: 'folio-02.pdf', pageCount: 6 },
+                ],
+                openBatchCompare: { baselineBatchId: BATCH_1, targetBatchId: BATCH_2 },
+                onNavigate: (next: NavigableRoute) => navigations.push(next),
+              }),
+            ),
+          ),
+        ),
+      )
+    })
+    await flushTicks(8)
+    assert.equal(fetchCalls, 0)
+    assert.ok(ipcCalls.some(c => c.method === 'compareBatchExtractions'))
+    assert.match(dom.container.textContent ?? '', /folio-01\.pdf/)
+
+    // Trigger Batch Compare export directly from the mounted BatchCompareScreen -> Rust saveExport
+    const openCompareExport = Array.from(dom.container.querySelectorAll('button')).find(
+      b => /^Export$/i.test((b.textContent ?? '').trim()),
+    )
+    assert.ok(openCompareExport, 'BatchCompareScreen should render Export button')
+    await act(async () => {
+      openCompareExport.click()
+    })
+    await flushTicks(4)
+    const confirmCompareExport = dom.win.document.querySelector<HTMLButtonElement>('button[aria-label="CSV file"]')
+    assert.ok(confirmCompareExport, 'Compare export dialog should render CSV file button')
+    await act(async () => {
+      confirmCompareExport.click()
+    })
+    await flushTicks(6)
+    assert.ok(ipcCalls.some(c => c.method === 'saveExport' && c.params.format === 'csv'))
+
+    // 3. Test Batch UUID export (Rust exportBatch) + ProjectExportDialog (Rust saveExport)
+    const batchExported = await batchApi.exportBatch(
+      { batchExtractionId: BATCH_1, name: 'Ledger Template' },
+      batch1.members.map(m => ({
+        extractionId: m.extractionId,
+        name: m.sourceDocumentId === DOC_1 ? 'folio-01.pdf' : 'folio-02.pdf',
+        review: m.currentReview
+          ? { snapshotVersion: m.currentReview.snapshotVersion, feedbackVersion: m.currentReview.feedbackVersion }
+          : undefined,
+      })),
+      'csv',
+      undefined,
+      undefined,
+      durableApi,
+    )
+    assert.equal(batchExported, true)
+    const rustBatchExport = ipcCalls.find(c => c.method === 'exportBatch')
+    assert.ok(rustBatchExport)
+    assert.equal(rustBatchExport.params.batchExtractionId, BATCH_1)
+    assert.equal(rustBatchExport.params.format, 'csv')
+
+    // Mount ProjectExportDialog and trigger CSV export over desktopBatchApi + desktopDurableApi
+    ipcCalls.length = 0
+    await act(async () => {
+      root.render(
+        React.createElement(
+          DurableApiProvider,
+          { api: durableApi },
+          React.createElement(
+            BatchApiProvider,
+            { api: batchApi },
+            React.createElement(ProjectExportDialog, {
+              projectContextId: PROJECT_ID,
+              currentSchemaRevisionId: REV_1,
+              documents: [
+                { id: DOC_1, name: 'folio-01.pdf' },
+                { id: DOC_2, name: 'folio-02.pdf' },
+              ],
+              name: 'Florence Ledgers',
+              onDismiss: () => {},
+            }),
+          ),
+        ),
+      )
+    })
+    await flushTicks(6)
+    const buttons = Array.from(dom.win.document.querySelectorAll('button'))
+    const exportBtn = buttons.find(b => /CSV|Export|Download/i.test(b.textContent ?? '') && !/Cancel|Close|Dismiss/i.test(b.textContent ?? ''))
+    assert.ok(exportBtn, 'ProjectExportDialog should render an export trigger button')
+    await act(async () => {
+      exportBtn.click()
+    })
+    await flushTicks(8)
+    assert.equal(fetchCalls, 0)
+    const projectSave = ipcCalls.find(c => c.method === 'saveExport')
+    assert.ok(projectSave, 'Project-wide export should save via native Rust saveExport IPC')
+    assert.equal(typeof projectSave.params.data, 'string')
+    assert.ok((projectSave.params.data as string).length > 0)
+  } finally {
+    await act(async () => { root.unmount() })
+    setDefaultDurableApiForbidden(false)
+    setDefaultBatchApiForbidden(false)
+    setDefaultProjectApiForbidden(false)
+    dom.cleanup()
+  }
+})
+
+test('desktopBatchApi wires BatchPreparation openBatchExtraction with single consent gate and live extract target', async () => {
+  const dom = setupJsdom()
+  let fetchCalls = 0
+  globalThis.fetch = (async () => {
+    fetchCalls += 1
+    throw new Error('unexpected_fetch')
+  }) as unknown as typeof fetch
+
+  setDefaultDurableApiForbidden(true)
+  setDefaultBatchApiForbidden(true)
+  setDefaultProjectApiForbidden(true)
+
+  const ws = makeWorkspace()
+  const savedConfig = buildDesktopSavedMethodConfig(ws)
+  assert.equal(savedConfig.extractionModels.fields, TARGET_A.id)
+  assert.equal(savedConfig.extractionModels.reasoning, TARGET_A.id)
+
+  const mapped = mapDesktopExtractionSchemaToListItem(ws.extractionSchemas![0]!)
+  assert.equal(mapped.extractionSchemaId, SCHEMA_ID)
+  assert.equal(mapped.currentRevision?.schemaRevisionId, REV_1)
+
+  let allowOpen = false
+  let consentCalls = 0
+  const openCalls: Record<string, unknown>[] = []
+  const openedBatch = makeBatchExtraction()
+  const invoke = async <T,>(method: string, params: object = {}): Promise<T> => {
+    if (method === 'listExtractionSchemas') return (ws.extractionSchemas ?? []) as T
+    if (method === 'getSchemaRevision') return makeSchemaRevision() as T
+    if (method === 'openBatchExtraction') {
+      openCalls.push(params as Record<string, unknown>)
+      return { batchExtraction: openedBatch, disposition: 'created' } satisfies OpenBatchExtractionResponse as T
+    }
+    throw new Error(`unexpected_ipc:${method}`)
+  }
+
+  const durableApi = createDesktopDurableApi(invoke, { getWorkspace: () => ws })
+  const batchApi = createDesktopBatchApi(invoke, {
+    getWorkspace: () => ws,
+    confirmBatchAction: async action => {
+      consentCalls += 1
+      assert.equal(action.kind, 'open')
+      assert.equal(action.schemaRevisionId, REV_1)
+      return allowOpen
+    },
+  })
+
+  const opened: OpenBatchExtractionResponse[] = []
+  const root = createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          DurableApiProvider,
+          { api: durableApi },
+          React.createElement(
+            BatchApiProvider,
+            { api: batchApi },
+            React.createElement(BatchPreparationHarness, {
+              onOpened: result => opened.push(result),
+            }),
+          ),
+        ),
+      )
+    })
+    await flushTicks(8)
+    assert.equal(fetchCalls, 0)
+
+    const findRunBtn = () =>
+      Array.from(dom.container.querySelectorAll('button')).find(
+        b => /Extract|Run/i.test(b.textContent ?? '') && !b.disabled,
+      )
+    const runBtn = findRunBtn()
+    assert.ok(runBtn, 'BatchPreparation should render an enabled launch button')
+
+    // 1. Declining batch consent must abort openBatchExtraction
+    allowOpen = false
+    await act(async () => {
+      runBtn.click()
+    })
+    await flushTicks(4)
+    assert.equal(consentCalls, 1)
+    assert.equal(openCalls.length, 0)
+
+    // 2. Confirming batch consent invokes openBatchExtraction with live extract target
+    allowOpen = true
+    const runBtn2 = findRunBtn()
+    assert.ok(runBtn2)
+    await act(async () => {
+      runBtn2.click()
+    })
+    await flushTicks(8)
+    assert.equal(consentCalls, 2)
+    assert.equal(openCalls.length, 1)
+    assert.equal(openCalls[0]!.projectId, PROJECT_ID)
+    assert.equal(openCalls[0]!.schemaRevisionId, REV_1)
+    assert.deepEqual(openCalls[0]!.target, TARGET_A)
+    assert.equal(opened.length, 1)
+    assert.equal(opened[0]!.batchExtraction.batchExtractionId, BATCH_1)
+    assert.equal(fetchCalls, 0)
+  } finally {
+    await act(async () => { root.unmount() })
+    setDefaultDurableApiForbidden(false)
+    setDefaultBatchApiForbidden(false)
+    setDefaultProjectApiForbidden(false)
+    dom.cleanup()
+  }
+})
+
+test('BatchConsentDialog aggregates unknown calls, reflects original vs switched target, and blocks unrecoverable original targets', async () => {
+  const dom = setupJsdom()
+  const pausedBatch = makeBatchExtraction({ executionStatus: 'RUNNING' })
+  const job1 = makeJob({
+    id: JOB_1,
+    state: 'paused',
+    unknown: 2,
+    inputs: {
+      mode: 'batch',
+      batchId: BATCH_1,
+      projectId: PROJECT_ID,
+      schemaRevisionId: REV_1,
+      sourceRevisionId: SRC_REV_1,
+      sourceName: 'folio-01.pdf',
+      target: TARGET_B,
+    },
+  })
+  const job2 = makeJob({
+    id: JOB_2,
+    documentId: DOC_2,
+    state: 'interrupted',
+    unknown: 1,
+    inputs: {
+      mode: 'batch',
+      batchId: BATCH_1,
+      projectId: PROJECT_ID,
+      schemaRevisionId: REV_1,
+      sourceRevisionId: SRC_REV_2,
+      sourceName: 'folio-02.pdf',
+      target: TARGET_A,
+    },
+  })
+
+  // Case A: TARGET_B was removed/forgotten, so original target is unrecoverable until switched to TARGET_A
+  const wsUnrecoverable = makeWorkspace({
+    connections: [TARGET_A],
+    roles: { extract: TARGET_A, chat: TARGET_A, schema: TARGET_A },
+    jobs: [job1, job2],
+  })
+  const summary = buildBatchConsentSummary(
+    {
+      kind: 'resume',
+      projectContextId: PROJECT_ID,
+      schemaRevisionId: REV_1,
+      strategy: 'CATALOG',
+      sourceDocumentIds: [DOC_1, DOC_2],
+      batch: pausedBatch,
+    },
+    wsUnrecoverable,
+  )
+  assert.equal(summary.totalUnknown, 3)
+  assert.equal(summary.mismatchedCount, 1)
+  assert.equal(summary.unrecoverableOriginalCount, 1)
+  assert.deepEqual(summary.resumableJobIds, [JOB_1, JOB_2])
+  assert.equal(summary.target?.id, TARGET_B.id)
+
+  const resolutions: BatchConsentResolution[] = []
+  const root = createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: wsUnrecoverable,
+              busy: '',
+              work: async () => true,
+              connect: () => {},
+              refresh: () => {},
+            },
+          },
+          React.createElement(BatchConsentDialog, {
+            summary,
+            currentTarget: TARGET_A,
+            onResolve: res => resolutions.push(res),
+          }),
+        ),
+      )
+    })
+    await flushTicks(2)
+    const getConfirmBtn = () =>
+      Array.from(dom.container.querySelectorAll('button')).find(b => /Resume 2 documents/.test(b.textContent ?? ''))
+    const checkboxes = Array.from(dom.container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
+    assert.equal(checkboxes.length, 2, 'Should show both target-switch and double-charge checkboxes')
+    // Initially shows paused original target (TARGET_B) and disables confirm
+    assert.match(dom.container.textContent ?? '', /llama-3\.3-70b/)
+    assert.equal(getConfirmBtn()?.disabled, true)
+
+    // Checking only unknown-outcome checkbox is STILL blocked because original TARGET_B is unrecoverable
+    await act(async () => {
+      checkboxes[1]!.click()
+    })
+    assert.equal(getConfirmBtn()?.disabled, true)
+
+    // Checking switch-to-current-connection updates displayed destination to TARGET_A and enables confirm!
+    await act(async () => {
+      checkboxes[0]!.click()
+    })
+    assert.match(dom.container.textContent ?? '', /gpt-5-mini/)
+    assert.equal(getConfirmBtn()?.disabled, false)
+
+    await act(async () => {
+      getConfirmBtn()!.click()
+    })
+    assert.deepEqual(resolutions, [{ confirmed: true, confirmedUnknown: true, switchToCurrentTarget: true }])
+
+    // Case B: Open batch with no configured extract connection disables confirm
+    const wsNoExtract = makeWorkspace({ connections: [], roles: {} })
+    const openSummary = buildBatchConsentSummary(
+      {
+        kind: 'open',
+        projectContextId: PROJECT_ID,
+        schemaRevisionId: REV_1,
+        strategy: 'CATALOG',
+        sourceDocumentIds: [DOC_1],
+      },
+      wsNoExtract,
+    )
+    assert.equal(openSummary.target, undefined)
+    assert.deepEqual(openSummary.names, ['folio-01.pdf'])
+  } finally {
+    await act(async () => { root.unmount() })
+    dom.cleanup()
+  }
+})
+
+test('in-memory NavigableRoute history stack and Shell Back/Forward buttons + Alt+Arrow shortcuts', async () => {
+  // 1. Pure history reducer tests across all Desktop routes
+  let history = createRouteHistory()
+  assert.equal(canGoBack(history), false)
+  assert.equal(canGoForward(history), false)
+
+  const projectSources: NavigableRoute = { kind: 'project', projectContextId: PROJECT_ID, tab: 'sources' }
+  const batchGrid: NavigableRoute = {
+    kind: 'project',
+    projectContextId: PROJECT_ID,
+    tab: 'extractions',
+    batchExtractionId: BATCH_1,
+    view: 'grid',
+  }
+  const batchCompare: NavigableRoute = {
+    kind: 'project',
+    projectContextId: PROJECT_ID,
+    tab: 'extractions',
+    compare: { baselineBatchId: BATCH_1, targetBatchId: BATCH_2 },
+  }
+  const docFromBatch: NavigableRoute = {
+    kind: 'document',
+    projectContextId: PROJECT_ID,
+    sourceDocumentId: DOC_1,
+    extractionId: JOB_1,
+    fromBatchExtractionId: BATCH_1,
+  }
+
+  history = pushRoute(history, { route: projectSources })
+  history = pushRoute(history, { route: projectSources }) // dedup consecutive identical entry
+  assert.equal(history.entries.length, 2)
+  history = pushRoute(history, { route: batchGrid })
+  history = pushRoute(history, { route: batchCompare })
+  history = pushRoute(history, { route: docFromBatch, panel: 'results' })
+  assert.equal(history.entries.length, 5)
+  assert.equal(canGoBack(history), true)
+  assert.equal(canGoForward(history), false)
+  assert.equal(isLeavingDocumentRoute(docFromBatch, batchCompare), true)
+  assert.equal(isLeavingDocumentRoute(batchGrid, batchCompare), false)
+
+  const resource = routeProjectResource(batchCompare)
+  assert.equal(resource.tab, 'extractions')
+  assert.deepEqual(resource.tab === 'extractions' ? resource.compare : null, {
+    baselineBatchId: BATCH_1,
+    targetBatchId: BATCH_2,
+  })
+
+  history = goBack(history)
+  assert.deepEqual(currentRouteEntry(history).route, batchCompare)
+  assert.equal(canGoForward(history), true)
+
+  history = goBack(history)
+  assert.deepEqual(currentRouteEntry(history).route, batchGrid)
+
+  history = goForward(history)
+  assert.deepEqual(currentRouteEntry(history).route, batchCompare)
+
+  // Pruning a deleted document removes document entries and redirects away cleanly
+  const withDeletedDoc = pushRoute(history, { route: docFromBatch, panel: 'results' })
+  const prunedDoc = pruneDeletedDocument(withDeletedDoc, PROJECT_ID, DOC_1)
+  assert.deepEqual(currentRouteEntry(prunedDoc).route, {
+    kind: 'project',
+    projectContextId: PROJECT_ID,
+    tab: 'sources',
+  })
+
+  // Pruning a deleted project drops its history entries and falls back to root
+  const prunedProject = pruneDeletedProject(withDeletedDoc, new Set([PROJECT_2_ID]))
+  assert.deepEqual(currentRouteEntry(prunedProject).route, { kind: 'root' })
+
+  // 2. Mount Shell to test Back/Forward buttons, Alt+Left/Alt+Right shortcuts, and SQLite project pins (zero localStorage)
+  const dom = setupJsdom()
+  let fetchCalls = 0
+  globalThis.fetch = (async () => {
+    fetchCalls += 1
+    throw new Error('unexpected_fetch')
+  }) as unknown as typeof fetch
+
+  let localStorageTouched = false
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    get() {
+      localStorageTouched = true
+      throw new Error('unexpected_localStorage')
+    },
+  })
+
+  setDefaultProjectApiForbidden(true)
+  const pinnedIds = new Set<string>([PROJECT_ID])
+  const pinCalls: Array<{ method: string; params: unknown }> = []
+  const ws = makeWorkspace()
+  const projectApi = createDesktopProjectApi(
+    async <T,>(method: string, params: object = {}): Promise<T> => {
+      pinCalls.push({ method, params })
+      if (method === 'listProjectPins') return { projectIds: [...pinnedIds] } as T
+      if (method === 'toggleProjectPin') {
+        const id = (params as { projectId: string }).projectId
+        if (pinnedIds.has(id)) pinnedIds.delete(id)
+        else pinnedIds.add(id)
+        return { projectIds: [...pinnedIds] } as T
+      }
+      throw new Error(`unexpected_ipc:${method}`)
+    },
+    { getWorkspace: () => ws },
+  )
+
+  let backClicks = 0
+  let forwardClicks = 0
+  const root = createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ProjectApiProvider,
+          { api: projectApi },
+          React.createElement(
+            Session.Provider,
+            {
+              value: {
+                data: ws,
+                busy: '',
+                work: async () => true,
+                connect: () => {},
+                refresh: () => {},
+              },
+            },
+            React.createElement(
+              Shell,
+              {
+                data: ws,
+                projectId: PROJECT_ID,
+                documentId: '',
+                route: projectSources,
+                choose: () => {},
+                canBack: true,
+                canForward: true,
+                onBack: () => { backClicks += 1 },
+                onForward: () => { forwardClicks += 1 },
+                settings: React.createElement('div', null, 'settings'),
+                children: () => React.createElement('div', null, 'content'),
+              },
+            ),
+          ),
+        ),
+      )
+    })
+    await flushTicks(4)
+    assert.equal(fetchCalls, 0)
+    assert.equal(localStorageTouched, false)
+    assert.ok(pinCalls.some(c => c.method === 'listProjectPins'), 'Shell pins should load from SQLite listProjectPins')
+
+    const backBtn = dom.container.querySelector<HTMLButtonElement>('button[aria-label="Go back"]')
+    const forwardBtn = dom.container.querySelector<HTMLButtonElement>('button[aria-label="Go forward"]')
+    assert.ok(backBtn && !backBtn.disabled)
+    assert.ok(forwardBtn && !forwardBtn.disabled)
+
+    await act(async () => {
+      backBtn.click()
+      forwardBtn.click()
+    })
+    assert.equal(backClicks, 1)
+    assert.equal(forwardClicks, 1)
+
+    // Keyboard Alt+ArrowLeft / Alt+ArrowRight
+    await act(async () => {
+      dom.win.dispatchEvent(new dom.win.KeyboardEvent('keydown', { key: 'ArrowLeft', altKey: true, bubbles: true }))
+      dom.win.dispatchEvent(new dom.win.KeyboardEvent('keydown', { key: 'ArrowRight', altKey: true, bubbles: true }))
+    })
+    assert.equal(backClicks, 2)
+    assert.equal(forwardClicks, 2)
+
+    // Keyboard shortcuts must be ignored when a modal dialog is open
+    const modal = dom.win.document.createElement('dialog')
+    modal.setAttribute('open', '')
+    dom.win.document.body.appendChild(modal)
+    await act(async () => {
+      dom.win.dispatchEvent(new dom.win.KeyboardEvent('keydown', { key: 'ArrowLeft', altKey: true, bubbles: true }))
+    })
+    modal.remove()
+    assert.equal(backClicks, 2, 'Alt+ArrowLeft must not fire while a modal dialog is open')
+  } finally {
+    await act(async () => { root.unmount() })
+    setDefaultProjectApiForbidden(false)
+    dom.cleanup()
+  }
+})
+
+test('Project renders async ingestion queue (Retry/Dismiss), spread layout controls, per-PDF Download and Delete with document_busy handling', async () => {
+  const dom = setupJsdom()
+  let fetchCalls = 0
+  globalThis.fetch = (async () => {
+    fetchCalls += 1
+    throw new Error('unexpected_fetch')
+  }) as unknown as typeof fetch
+
+  setDefaultProjectApiForbidden(true)
+  const ws = makeWorkspace()
+  const ipcCalls: Array<{ method: string; params: Record<string, unknown> }> = []
+  let busyOnDelete = true
+
+  const projectApi = createDesktopProjectApi(
+    async <T,>(method: string, params: object = {}): Promise<T> => {
+      ipcCalls.push({ method, params: params as Record<string, unknown> })
+      if (method === 'saveSourcePdf') return true as T
+      if (method === 'deleteSourceDocument') {
+        if (busyOnDelete) throw 'document_busy'
+        return undefined as T
+      }
+      if (method === 'retrySourceIngestion') return { kind: 'admitted', workflowId: 'wf-retry-1' } as T
+      if (method === 'dismissSourceIngestion') return undefined as T
+      throw new Error(`unexpected_ipc:${method}`)
+    },
+    { getWorkspace: () => ws },
+  )
+
+  const ingestions: SourceIngestion[] = [
+    {
+      workflowId: 'wf-queued',
+      projectContextId: PROJECT_ID,
+      name: 'queued-scan.pdf',
+      layout: 'spreads',
+      status: 'queued',
+      createdAt: '2026-12-16T12:00:00.000Z',
+    },
+    {
+      workflowId: 'wf-failed',
+      projectContextId: PROJECT_ID,
+      name: 'broken-scan.pdf',
+      layout: 'pages',
+      status: 'failed',
+      createdAt: '2026-12-16T12:01:00.000Z',
+      retryable: true,
+      failure: {
+        kind: 'conversion',
+        code: 'conversion_failed',
+        message: 'Could not read scan pages.',
+      },
+    },
+  ]
+
+  const retried: string[] = []
+  const dismissed: string[] = []
+  const root = createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ProjectApiProvider,
+          { api: projectApi },
+          React.createElement(
+            Session.Provider,
+            {
+              value: {
+                data: ws,
+                busy: '',
+                work: async () => true,
+                connect: () => {},
+                refresh: () => {},
+              },
+            },
+            React.createElement(Project, {
+              data: ws,
+              projectId: PROJECT_ID,
+              activeDocumentId: null,
+              openDocument: () => {},
+              onRunBatch: async () => {},
+              onHome: () => {},
+              onImport: () => {},
+              onReprocess: () => {},
+              runs: null,
+              resource: { tab: 'sources' },
+              ingestions,
+              onRetryIngestion: async id => { retried.push(id) },
+              onDismissIngestion: async id => { dismissed.push(id) },
+              modelControls: React.createElement(
+                'select',
+                { 'aria-label': 'PDF page layout', defaultValue: 'single' },
+                React.createElement('option', { value: 'single' }, 'Single page'),
+                React.createElement('option', { value: 'spread' }, 'Two-page spread'),
+              ),
+            }),
+          ),
+        ),
+      )
+    })
+    await flushTicks(4)
+    assert.equal(fetchCalls, 0)
+
+    const text = dom.container.textContent ?? ''
+    assert.match(text, /queued-scan\.pdf/)
+    assert.match(text, /Queued…/)
+    assert.match(text, /broken-scan\.pdf/)
+    assert.match(text, /Could not read scan pages\./)
+    assert.match(text, /Two-page spread/)
+
+    // Retry and Dismiss buttons on failed ingestion row
+    const retryBtn = dom.container.querySelector<HTMLButtonElement>('button[aria-label="Retry broken-scan.pdf"]')
+    const dismissBtn = dom.container.querySelector<HTMLButtonElement>('button[aria-label="Dismiss broken-scan.pdf"]')
+    assert.ok(retryBtn)
+    assert.ok(dismissBtn)
+    await act(async () => {
+      retryBtn.click()
+      dismissBtn.click()
+    })
+    assert.deepEqual(retried, ['wf-failed'])
+    assert.deepEqual(dismissed, ['wf-failed'])
+
+    // Per-PDF Download button -> native Rust saveSourcePdf
+    const downloadBtn = dom.container.querySelector<HTMLButtonElement>('button[aria-label="Download folio-01.pdf"]')
+    assert.ok(downloadBtn, 'Sources row should expose per-PDF Download button')
+    await act(async () => {
+      downloadBtn.click()
+    })
+    await flushTicks(2)
+    assert.ok(
+      ipcCalls.some(
+        c => c.method === 'saveSourcePdf' && c.params.projectId === PROJECT_ID && c.params.sourceDocumentId === DOC_1,
+      ),
+    )
+
+    // Per-PDF Delete button -> confirmation dialog -> document_busy shows friendly refusal, then succeeds once idle
+    const deleteBtn = dom.container.querySelector<HTMLButtonElement>('button[aria-label="Delete Source Document folio-01.pdf"]')
+    assert.ok(deleteBtn, 'Sources row should expose per-PDF Delete button')
+    await act(async () => {
+      deleteBtn.click()
+    })
+    await flushTicks(2)
+    const confirmDelete = Array.from(dom.container.querySelectorAll('button')).find(
+      b => /Delete permanently/i.test((b.textContent ?? '').trim()),
+    )
+    assert.ok(confirmDelete, 'DeleteDialog should render confirm button')
+
+    await act(async () => {
+      confirmDelete.click()
+    })
+    await flushTicks(4)
+    assert.match(
+      dom.container.textContent ?? '',
+      new RegExp(explainDesktopError('document_busy').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+    )
+
+    busyOnDelete = false
+    await act(async () => {
+      confirmDelete.click()
+    })
+    await flushTicks(4)
+    assert.ok(
+      ipcCalls.some(
+        c => c.method === 'deleteSourceDocument' && c.params.projectId === PROJECT_ID && c.params.sourceDocumentId === DOC_1,
+      ),
+    )
+    assert.equal(fetchCalls, 0)
+  } finally {
+    await act(async () => { root.unmount() })
+    setDefaultProjectApiForbidden(false)
+    dom.cleanup()
+  }
+})
+
+test('buildDesktopProjectGuide uses real SQLite batch summaries (createdAt, missingCount, batchExtractionId) over synthetic fallback', () => {
+  const ws = makeWorkspace({
+    jobs: [
+      makeJob({ id: JOB_1, documentId: DOC_1, state: 'complete' }),
+      makeJob({
+        id: JOB_2,
+        documentId: DOC_2,
+        state: 'running',
+        inputs: { ...makeJob().inputs, sourceRevisionId: SRC_REV_2, sourceName: 'folio-02.pdf', batchId: BATCH_2 },
+      }),
+    ],
+  })
+  const b1Input = makeBatchExtraction({
+    batchExtractionId: BATCH_1,
+    extractionSchemaId: SCHEMA_ID,
+    createdAt: '2026-12-16T09:12:34.000Z',
+    executionStatus: 'COMPLETED',
+    members: [
+      {
+        extractionId: JOB_1,
+        sourceDocumentId: DOC_1,
+        sourceRepresentationRevisionId: SRC_REV_1,
+        executionStatus: 'COMPLETED',
+        completed: true,
+        reviewable: true,
+        missingCount: 3,
+        currentReview: null,
+      },
+    ],
+  })
+  const b2Input = makeBatchExtraction({
+    batchExtractionId: BATCH_2,
+    extractionSchemaId: SCHEMA_2_ID,
+    schemaRevisionId: REV_2,
+    createdAt: '2026-12-16T11:45:00.000Z',
+    executionStatus: 'RUNNING',
+    members: [
+      {
+        extractionId: JOB_2,
+        sourceDocumentId: DOC_2,
+        sourceRepresentationRevisionId: SRC_REV_2,
+        executionStatus: 'RUNNING',
+        completed: false,
+        reviewable: false,
+        missingCount: 2,
+        currentReview: null,
+      },
+    ],
+  })
+  const persisted = makeProjectExtractions([b1Input, b2Input])
+
+  const guide = buildDesktopProjectGuide({
+    projectId: PROJECT_ID,
+    sources: ws.sources,
+    jobs: ws.jobs,
+    schemas: ws.schemas,
+    extractionSchemas: ws.extractionSchemas,
+    selectedSchemaId: SCHEMA_ID,
+    currentDocumentId: DOC_1,
+    persisted,
+  })
+  // Includes SCHEMA_ID batch AND keeps cross-template active RUNNING batch visible
+  assert.equal(guide.batches.length, 2)
+  const b1 = guide.batches.find(b => b.batchExtractionId === BATCH_1)
+  const b2 = guide.batches.find(b => b.batchExtractionId === BATCH_2)
+  assert.ok(b1 && b2)
+  assert.equal(b1.createdAt, '2026-12-16T09:12:34.000Z')
+  assert.equal(b1.members[0]!.missingCount, 3)
+  assert.equal(b2.createdAt, '2026-12-16T11:45:00.000Z')
+  assert.equal(b2.members[0]!.missingCount, 2)
+  assert.equal(b2.executionStatus, 'RUNNING')
+})

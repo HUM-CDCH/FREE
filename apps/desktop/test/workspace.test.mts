@@ -172,7 +172,14 @@ test('home lists the current source for each project without exposing its conten
   const latest = await call('reprocess', { id, ocr: true })
   const data = await call('state', { projectId })
   assert.equal(data.projectId, projectId)
-  assert.deepEqual(data.projectSources, [{ id: latest.id, documentId: latest.documentId, projectId, name: latest.name }])
+  assert.deepEqual(data.projectSources, [{
+    id: latest.id,
+    documentId: latest.documentId,
+    projectId,
+    name: latest.name,
+    createdAt: latest.createdAt,
+    pageCount: 12,
+  }])
   assert.equal(data.extractionSchemas.length, 1)
   assert.equal(data.extractionSchemas[0].name, 'Book Template')
   assert.equal(data.jobs[0].inputs.sourceRevisionId, id)

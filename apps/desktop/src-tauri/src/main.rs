@@ -125,6 +125,26 @@ impl Archive {
         Ok(path)
     }
 
+    fn consume_many(&self, ticket_ids: &[u64]) -> Result<Vec<PathBuf>, String> {
+        let mut guard = self.tickets.lock().unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut resolved = Vec::with_capacity(ticket_ids.len());
+        for &ticket in ticket_ids {
+            if !seen.insert(ticket) {
+                return Err("invalid_ticket".into());
+            }
+            let (born, path) = guard.files.get(&ticket).ok_or("invalid_ticket")?;
+            if born.elapsed() >= TTL || self.external_pdf(path).as_ref() != Some(path) {
+                return Err("invalid_ticket".into());
+            }
+            resolved.push(path.clone());
+        }
+        for &ticket in ticket_ids {
+            guard.files.remove(&ticket);
+        }
+        Ok(resolved)
+    }
+
     fn read_pdf(&self, path: &Path) -> io::Result<Vec<u8>> {
         const MAX: u64 = 100 * 1024 * 1024;
         if !fs::symlink_metadata(path)?.is_file()
@@ -209,6 +229,16 @@ fn forwarded(method: &str) -> bool {
             | "durableFeedback"
             | "durableSetFeedbackIncluded"
             | "comparePages"
+            | "listProjectExtractions"
+            | "openBatchExtraction"
+            | "estimateBatchExtraction"
+            | "compareBatchExtractions"
+            | "listProjectPins"
+            | "toggleProjectPin"
+            | "deleteSourceDocument"
+            | "listSourceIngestions"
+            | "retrySourceIngestion"
+            | "dismissSourceIngestion"
             | "keyring"
             | "addConnection"
             | "reauthorize"
@@ -318,6 +348,8 @@ struct Import {
     ticket: u64,
     #[serde(default)]
     ocr_model: Option<String>,
+    #[serde(default)]
+    layout: Option<String>,
 }
 
 impl Import {
@@ -330,8 +362,64 @@ impl Import {
         if let Some(model) = &self.ocr_model {
             payload["ocrModel"] = json!(model);
         }
+        if let Some(layout) = &self.layout {
+            payload["layout"] = json!(layout);
+        }
         payload
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct QueueIngestionFile {
+    ticket: u64,
+    #[serde(default)]
+    layout: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct QueueSourceIngestions {
+    project_id: String,
+    ocr: bool,
+    #[serde(default)]
+    ocr_model: Option<String>,
+    files: Vec<QueueIngestionFile>,
+}
+
+impl QueueSourceIngestions {
+    fn payload(&self, paths: &[PathBuf]) -> Value {
+        let items: Vec<Value> = self
+            .files
+            .iter()
+            .zip(paths.iter())
+            .map(|(file, path)| {
+                let mut item = json!({ "path": path });
+                if let Some(layout) = &file.layout {
+                    item["layout"] = json!(layout);
+                }
+                item
+            })
+            .collect();
+        let mut payload = json!({
+            "projectId": self.project_id,
+            "ocr": self.ocr,
+            "files": items,
+        });
+        if let Some(model) = &self.ocr_model {
+            payload["ocrModel"] = json!(model);
+        }
+        payload
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SaveSourcePdf {
+    project_id: String,
+    source_document_id: String,
+    #[serde(default)]
+    filename: Option<String>,
 }
 
 #[tauri::command]
@@ -410,7 +498,7 @@ async fn api(
         }
         "archive" if empty => bridge.call("archive", params).await,
         "backup" | "restore" | "rollback" if empty => panel::manage(&app, &bridge, &method).await,
-        "choosePDF" if empty => {
+        "choosePDF" | "pickPdfs" if empty => {
             let paths = app
                 .dialog()
                 .file()
@@ -427,7 +515,52 @@ async fn api(
             let path = archive.consume(import.ticket)?;
             bridge.call("importPDF", import.payload(&path)).await
         }
-        "export" => {
+        "queueSourceIngestions" => {
+            let req: QueueSourceIngestions = serde_json::from_value(params).map_err(|_| INVALID)?;
+            if req.files.is_empty() || req.files.len() > 50 {
+                return Err(INVALID.into());
+            }
+            let tickets: Vec<u64> = req.files.iter().map(|f| f.ticket).collect();
+            let paths = archive.consume_many(&tickets)?;
+            bridge
+                .call("queueSourceIngestions", req.payload(&paths))
+                .await
+        }
+        "saveSourcePdf" => {
+            let req: SaveSourcePdf = serde_json::from_value(params).map_err(|_| INVALID)?;
+            let info = bridge
+                .call(
+                    "sourcePdfInfo",
+                    json!({
+                        "projectId": req.project_id,
+                        "sourceDocumentId": req.source_document_id,
+                    }),
+                )
+                .await?;
+            let source_path = info["path"].as_str().ok_or("invalid_source")?;
+            let bytes = archive
+                .read_pdf(Path::new(source_path))
+                .map_err(|_| "invalid_source")?;
+            let hint = export_filename_hint(
+                req.filename.as_deref().or_else(|| info["name"].as_str()),
+                "pdf",
+            );
+            let Some(file) = app
+                .dialog()
+                .file()
+                .add_filter("PDF", &["pdf"])
+                .set_file_name(hint)
+                .blocking_save_file()
+            else {
+                return Ok(json!(false));
+            };
+            let dest = file.into_path().map_err(|_| "save_failed")?;
+            archive
+                .save(&dest, "pdf", &bytes)
+                .map_err(|_| "save_failed")?;
+            Ok(json!(true))
+        }
+        "export" | "exportBatch" => {
             let format = export_format(params["format"].as_str().ok_or(INVALID)?)?;
             let filename =
                 export_filename_hint(params.get("filename").and_then(Value::as_str), format);
@@ -441,7 +574,7 @@ async fn api(
                 return Ok(json!(false));
             };
             let path = file.into_path().map_err(|_| "save_failed")?;
-            let data = bridge.call("export", params).await?;
+            let data = bridge.call(&method, params).await?;
             let bytes = export_bytes(data.as_str().ok_or("invalid_export")?)?;
             archive
                 .save(&path, format, &bytes)

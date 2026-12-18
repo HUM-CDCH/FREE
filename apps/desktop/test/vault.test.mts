@@ -221,7 +221,7 @@ test('do not interleave writes or lose a pending operation', async (t) => {
   await copy
   await x.call('add', 'saved')
 })
-for (const legacyVersion of [0, 3] as const)
+for (const legacyVersion of [0, 3, 5] as const)
   test(`valid v${legacyVersion} before migration creates one recoverable copy`, async (t) => {
     const x = testApp(t),
       old = legacyFixture(t, legacyVersion)

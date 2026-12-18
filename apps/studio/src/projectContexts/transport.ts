@@ -77,7 +77,15 @@ export class ProjectContextRequestError extends Error {
   }
 }
 
+let projectHttpForbidden = false
+
+/** Prevents uninjected HTTP project context calls in Desktop builds (fail-closed guard). */
+export function setProjectHttpForbidden(forbidden: boolean): void {
+  projectHttpForbidden = forbidden
+}
+
 async function readResponse(url: string, init?: RequestInit): Promise<{ status: number; body: unknown }> {
+  if (projectHttpForbidden) throw new Error('desktop_http_forbidden')
   const response = await authenticatedFetch(url, init)
   const body: unknown =
     response.status === 204 ? null : await response.json().catch(() => null)

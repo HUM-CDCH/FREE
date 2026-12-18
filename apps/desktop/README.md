@@ -142,7 +142,7 @@ Open any PDF to work in the same docked right rail as the web Studio:
   entries.
 - **Durable results, review, history & comparison**: Desktop shares the Studio
   `DurableResults`, `DocumentMarkdown`, `DocumentHistory`, `ValueHistory`, and
-  `ExtractionCompareView` workspace components backed by the local SQLite v5
+  `ExtractionCompareView` workspace components backed by the local SQLite v6
   archive and `parsed_document.v2` projection (including incomplete-page
   `completed_with_warnings` diagnostics).
   - **Mid-run input changes (`Change inputs`)**: pause an extraction to edit its
@@ -154,6 +154,19 @@ Open any PDF to work in the same docked right rail as the web Studio:
     parsed document, stripped of display marks, and screened against active and
     remembered secrets/auth URLs before dispatch) to subsequent calls without
     invalidating already-answered units.
+  - **First-class Batch Extractions, Compare & Export**: open pilot (up to 5
+    documents on an unapproved template) or full batches (up to 50 documents on
+    an approved template) persisted in `batch_extraction` and
+    `batch_extraction_member` with digest-based replay, explicit re-runs
+    (`force`), all-or-nothing busy checks, side-by-side **Batch Compare** (both
+    `model` and `reviewed` projections), and multi-document CSV/XLSX/JSON
+    **Batch Export** sharing `packages/extraction-result-export`.
+  - **Project pins, per-document management & async multi-PDF ingestion**: pin
+    projects locally in `project_pin`, save copies of stored PDFs through the
+    native save dialog (`saveSourcePdf`), delete individual PDFs when idle
+    (cleaning up orphaned runs and unreferenced PDF blobs), and queue multiple
+    PDF imports asynchronously in `source_ingestion` with per-file page layout
+    (`single` / `spread`, splitting 1-bit scanned two-page spreads).
   - **Value & document history**: inspect all extractions of a document across
     source revisions (**Document history**), compare extractions side by side,
     and trace whole-value decisions across runs (**Value history**, per ADR 0049).
@@ -262,13 +275,22 @@ independent pause, stop and resume controls. Pause waits for pending answers.
 Stop is permanent. Open **Local archive** and choose **Quit FREE** to suspend
 active work and close the application.
 
+> **Documented PDF & OCR differences vs. Web**: Desktop executes **Surya 2**
+> and **Granite Docling v2 2B** locally via `transformers` rather than Web's
+> server-hosted vLLM OCR model catalogue, keeps Docling **TableFormer** gated on
+> locally downloaded table-structure weights in the offline artifacts directory,
+> and applies spread splitting (`layout: "spread"`) to 1-bit scanned spreads
+> (matching Web's 1-bit-only spread-split contract).
+
 ## Backups and recovery
 
 Open **Local archive** and choose **Backup & updates** when work is idle. Save a backup to a protected folder
-outside the live archive. A backup includes the PDFs, source revisions, jobs
-and decisions, plus local conversations, in plain text. Saved jobs retain their model
-and destination for provenance. Credentials and reusable connections are excluded.
-SHA-256 checks detect damage. Only open backups from a trusted source.
+outside the live archive. A backup includes the PDFs, source revisions, jobs,
+batches, project pins, and decisions, plus local conversations, in plain text.
+Saved jobs retain their model and destination for provenance. Credentials,
+reusable connections, and host filesystem paths in `source_ingestion` are
+excluded and scrubbed before the backup snapshot is compacted. SHA-256 checks
+detect damage. Only open backups from a trusted source.
 
 Restoring makes a new copy. Exit and restart to open it. **Open previous archive** switches back after another restart. Changes to the two copies
 remain separate. Suspended work requires explicit resumption. After a restore,

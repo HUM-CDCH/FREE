@@ -7,11 +7,13 @@ import { basename, join } from 'node:path'
 import { durableValueSchema } from 'extraction/durable-contract'
 import { isRecord, schemaPathNames } from 'extraction/schema'
 import { Queue, canonicalJson, partition, place } from '../src/queue.ts'
-import { Library, projectSourceInfo, tables as libraryV4, verify } from '../src/library.ts'
+import { Library, projectSourceInfo, verify } from '../src/library.ts'
+import { Reviews } from '../src/reviews.ts'
 import { tables as projectChatV4 } from '../src/project-chat.ts'
 import {
   legacyAdviceV2,
   legacyLibraryV1,
+  legacyLibraryV5,
   legacyQueueV4,
   legacyReviewsV4,
   migrate,
@@ -278,10 +280,10 @@ export function legacyFixture(t, version = 0, action) {
     root = join(dir, 'private')
   for (const sub of ['', 'pdfs', 'runs', 'staging']) mkdirSync(join(root, sub), { recursive: true })
   const db = new DatabaseSync(join(root, 'archive.sqlite'))
-  const q = new LegacyV4Queue(db)
+  const q = version === 5 ? new Queue(db) : new LegacyV4Queue(db)
   q.write(() => {
-    if (version === 4) {
-      db.exec(libraryV4 + projectChatV4 + preferencesDdl)
+    if (version === 4 || version === 5) {
+      db.exec(legacyLibraryV5 + projectChatV4 + preferencesDdl)
     } else {
       db.exec(legacyLibraryV1)
       if (version >= 2) db.exec(legacyAdviceV2)
@@ -329,7 +331,7 @@ export function legacyFixture(t, version = 0, action) {
 
   const saveLegacySchema = (projectId, def, approved = 0) => {
     const id = randomUUID()
-    if (version === 4) {
+    if (version === 4 || version === 5) {
       const now = new Date().toISOString()
       q.write(() => {
         const existing = db.prepare('SELECT id FROM extraction_schema WHERE projectId=? ORDER BY ordinal DESC LIMIT 1').get(projectId)
@@ -344,7 +346,7 @@ export function legacyFixture(t, version = 0, action) {
         db.prepare(
           `INSERT INTO schema_revision(id,projectId,extractionSchemaId,revisionNumber,origin,summary,createdAt,sourceCoverage,definition,approved,stabilisedAt)
            VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-        ).run(id, projectId, schemaId, nextNum, 'researcher-edit', 'v4 template revision', now, null, JSON.stringify(def), approved ? 1 : 0, approved ? now : null)
+        ).run(id, projectId, schemaId, nextNum, 'researcher-edit', `v${version} template revision`, now, null, JSON.stringify(def), approved ? 1 : 0, approved ? now : null)
       })
     } else {
       q.write(() =>
@@ -371,7 +373,7 @@ export function legacyFixture(t, version = 0, action) {
     )
   }
 
-  const reviews = () => new LegacyV4Reviews(q)
+  const reviews = () => (version === 5 ? new Reviews(q as Queue) : new LegacyV4Reviews(q as LegacyV4Queue))
 
   t.after(() => {
     if (db.isOpen) db.close()

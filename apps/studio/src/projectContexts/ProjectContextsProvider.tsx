@@ -1,20 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { useMachine } from '@xstate/react'
 import { sourceIngestionMachine } from '../sourceIngestionMachine'
 import { isLiveIngestion, MAX_NAMED_INGESTIONS } from '../../shared/sourceDocumentIngestion.contract'
 import { startIngestionPolling, type IngestionPoller, type IngestionReading } from './ingestionPolling'
 import {
-  createProjectContext,
-  deleteProjectContext,
-  deleteSourceDocument,
-  dismissSourceIngestion,
-  retrySourceIngestion,
-  getProjectContextWithDocuments,
-  ingestSourceDocument,
-  listSourceIngestions,
-  reprocessSourceDocument,
-  listProjectContexts,
-  renameProjectContext,
   provisionalSummary,
   toProjectContextFailure as failure,
   uncertainFailure,
@@ -30,7 +19,7 @@ import {
 } from './useProjectContexts'
 import type { SourceDocumentReprocessResponse } from '../../shared/sourceDocumentReprocess.contract'
 import { sourceDocumentFilenameFailure } from '../../shared/sourceDocumentFilename'
-import { subscribeProjectSchemaSync } from '../schemaRevisions'
+import { useProjectApi } from '../projectApi'
 import { useProjectPins } from './useProjectPins'
 
 function withSourceDocumentCount(
@@ -59,6 +48,11 @@ function withSourceDocumentCount(
  * them honest.
  */
 export function ProjectContextsProvider({ children }: { children: ReactNode }) {
+  const projectApi = useProjectApi()
+  const projectApiRef = useRef(projectApi)
+  useLayoutEffect(() => {
+    projectApiRef.current = projectApi
+  }, [projectApi])
   const [sourceRevisions, setSourceRevisions] = useState<
     Record<string, string>
   >({})
@@ -115,7 +109,7 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
       }
       setBranches(branchesRef.current)
     }
-    void getProjectContextWithDocuments(projectContextId).then(
+    void projectApi.getProjectContextWithDocuments(projectContextId).then(
       (detail) => {
         if (superseded()) return
         settleBranch(projectContextId, true)
@@ -161,7 +155,7 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
         setBranches(branchesRef.current)
       },
     )
-  }, [])
+  }, [projectApi])
   // Held in a ref so a superseded read can re-issue itself without making
   // `loadBranch` depend on its own identity.
   useEffect(() => {
@@ -173,7 +167,7 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
     const startedAt = generation.current
     const requestSeq = ++listRequestSeq.current
     inFlightListReads.current += 1
-    void listProjectContexts(controller.signal).then(
+    void projectApi.listProjectContexts(controller.signal).then(
       ({ projectContexts: recent, recentActivity: activity }) => {
         if (controller.signal.aborted || requestSeq !== listRequestSeq.current) return
         // Re-read after an acknowledged write: merging this older snapshot
@@ -200,7 +194,7 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
     ).finally(() => {
       inFlightListReads.current = Math.max(0, inFlightListReads.current - 1)
     })
-  }, [])
+  }, [projectApi])
 
   useEffect(() => {
     reloadList.current = () => readProjects(new AbortController())
@@ -222,7 +216,8 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
   }, [readProjects])
 
   useEffect(() => {
-    return subscribeProjectSchemaSync(null, (event) => {
+    if (!projectApi.subscribeSchemaSync) return
+    return projectApi.subscribeSchemaSync(null, (event) => {
       if (event.kind === 'focus') {
         if (inFlightListReads.current > 0) return
         refreshProjects()
@@ -278,7 +273,7 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
         refreshProjects()
       }
     })
-  }, [refreshProjects])
+  }, [projectApi, refreshProjects])
 
   const setBranch = useCallback(
     (projectContextId: string, branch: ProjectBranch | null) => {
@@ -296,7 +291,7 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
   const createProject = useCallback(
     async (name: string): ReturnType<ProjectContextsValue['createProject']> => {
       try {
-        const acknowledged = await createProjectContext(name)
+        const acknowledged = await projectApi.createProjectContext(name)
         const created = {
           ...acknowledged,
           sourceDocumentCount: 0,
@@ -309,13 +304,13 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
         return { failure: failure(error) }
       }
     },
-    [],
+    [projectApi],
   )
 
   const renameProject = useCallback(
     async (projectContextId: string, name: string): WriteResult => {
       try {
-        const renamed = await renameProjectContext(projectContextId, name)
+        const renamed = await projectApi.renameProjectContext(projectContextId, name)
         generation.current += 1
         setProjects((current) =>
           current.map((project) =>
@@ -335,7 +330,7 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
         return failure(error)
       }
     },
-    [setBranch],
+    [projectApi, setBranch],
   )
 
   // An acknowledged ingestion is durable truth the rail may not have read yet.
@@ -398,16 +393,24 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
     input: {
       ingest: (source) => {
         if (source.kind === 'reprocess') throw new Error('A reprocess is not an upload.')
-        return ingestSourceDocument(source.projectContextId, source.file, source.layout)
+        return projectApiRef.current.ingestSourceDocument(
+          source.projectContextId,
+          source.file,
+          source.layout,
+        )
       },
       reprocess: (source) => {
         if (source.kind !== 'reprocess') throw new Error('An upload is not a reprocess.')
         // The server owns reprocessing once POSTed; actor shutdown only ignores its result.
-        return reprocessSourceDocument(source.projectContextId, source.sourceDocumentId, {
-          requestKey: source.requestKey,
-          expectedRepresentationId: source.expectedRepresentationId,
-          layout: source.layout,
-        })
+        return projectApiRef.current.reprocessSourceDocument(
+          source.projectContextId,
+          source.sourceDocumentId,
+          {
+            requestKey: source.requestKey,
+            expectedRepresentationId: source.expectedRepresentationId,
+            layout: source.layout,
+          },
+        )
       },
       toFailureMessage: (error) => failure(error).message,
       isUncertain: uncertainFailure,
@@ -521,7 +524,12 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
     ensurePolling.current = (projectContextId) => {
       if (pollers.current.has(projectContextId)) return
       pollers.current.set(projectContextId, startIngestionPolling({
-        list: (signal) => listSourceIngestions(projectContextId, named(projectContextId), signal),
+        list: (signal) =>
+          projectApiRef.current.listSourceIngestions(
+            projectContextId,
+            named(projectContextId),
+            signal,
+          ),
         busy: () => busy(projectContextId),
         onReading: (reading) => onReading(projectContextId, reading),
       }))
@@ -551,7 +559,7 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
   const dismissIngestion = useCallback(
     async (projectContextId: string, workflowId: string): WriteResult => {
       try {
-        await dismissSourceIngestion(projectContextId, workflowId)
+        await projectApi.dismissSourceIngestion(projectContextId, workflowId)
         const current = ingestionsRef.current[projectContextId]
         if (current)
           setProjectIngestions(projectContextId, {
@@ -563,14 +571,14 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
         return failure(error)
       }
     },
-    [setProjectIngestions],
+    [projectApi, setProjectIngestions],
   )
 
   const retryIngestion = useCallback(
     async (projectContextId: string, workflowId: string): WriteResult => {
       const poller = () => pollers.current.get(projectContextId)
       try {
-        const admitted = await retrySourceIngestion(projectContextId, workflowId)
+        const admitted = await projectApi.retrySourceIngestion(projectContextId, workflowId)
         // The new attempt supersedes this failure in the listing; the next read shows it.
         const current = ingestionsRef.current[projectContextId]
         if (current)
@@ -586,7 +594,7 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
         return failure(error)
       }
     },
-    [setProjectIngestions],
+    [projectApi, setProjectIngestions],
   )
 
   const addSources = useCallback<ProjectContextsValue['addSources']>(
@@ -629,7 +637,7 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
   const deleteProject = useCallback(
     async (projectContextId: string): WriteResult => {
       try {
-        await deleteProjectContext(projectContextId)
+        await projectApi.deleteProjectContext(projectContextId)
         generation.current += 1
         setProjects((current) =>
           current.filter(
@@ -648,13 +656,13 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
         return failure(error)
       }
     },
-    [sendIngestion, setBranch, setProjectIngestions, stopPolling],
+    [projectApi, sendIngestion, setBranch, setProjectIngestions, stopPolling],
   )
 
   const deleteSource = useCallback(
     async (projectContextId: string, sourceDocumentId: string): WriteResult => {
       try {
-        await deleteSourceDocument(projectContextId, sourceDocumentId)
+        await projectApi.deleteSourceDocument(projectContextId, sourceDocumentId)
         generation.current += 1
         const branch = branchesRef.current[projectContextId]
         if (branch?.status === 'loading')
@@ -686,7 +694,7 @@ export function ProjectContextsProvider({ children }: { children: ReactNode }) {
         return failure(error)
       }
     },
-    [setBranch],
+    [projectApi, setBranch],
   )
 
   return (

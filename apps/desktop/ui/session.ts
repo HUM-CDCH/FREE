@@ -7,8 +7,21 @@ import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 
 export const providers = { 'codex-cli': 'Codex CLI', openai: 'OpenAI', 'openai-compatible': 'OpenAI compatible' }
 
-export type DesktopProjectSource = WorkspaceState['projectSources'][number] & {
+export type DesktopProject = Omit<WorkspaceState['projects'][number], 'createdAt' | 'pinned' | 'pinnedAt'> & {
+  createdAt?: string
+  pinned?: boolean
+  pinnedAt?: string | null
+}
+
+export type DesktopProjectSource = Omit<WorkspaceState['projectSources'][number], 'createdAt' | 'pageCount'> & {
   documentId?: string
+  createdAt?: string
+  pageCount?: number | null
+}
+
+export type DesktopSource = Omit<WorkspaceState['sources'][number], 'createdAt' | 'pageCount'> & {
+  createdAt?: string
+  pageCount?: number | null
 }
 
 export type DesktopJobSummary = JobSummary & {
@@ -54,8 +67,10 @@ export type DesktopSchemaRecord = Omit<WorkspaceState['schemas'][number], 'defin
  * `extractionSchemas`, `effectiveRoles`, and v4 `schemas` metadata) while remaining 100%
  * compatible with the base `WorkspaceState` type.
  */
-export type DesktopWorkspaceState = Omit<WorkspaceState, 'projectSources' | 'schemas' | 'jobs'> & {
+export type DesktopWorkspaceState = Omit<WorkspaceState, 'projects' | 'projectSources' | 'sources' | 'schemas' | 'jobs'> & {
+  projects: DesktopProject[]
   projectSources: DesktopProjectSource[]
+  sources: DesktopSource[]
   schemas: DesktopSchemaRecord[]
   jobs: DesktopJobSummary[]
   extractionSchemas?: DesktopExtractionSchemaSummary[]
@@ -133,6 +148,10 @@ const errors: Record<string, string> = {
   service_unavailable: 'The local service is unavailable. Reopen FREE.',
   context_exceeded: 'The request exceeds the context size for this model.',
   reader_failed: 'Reading stopped. Check the PDF and resume from the last checkpoint.',
+  invalid_batch_selection: 'One or more selected documents or template revisions are no longer valid. Review the selection and try again.',
+  document_busy: 'This PDF has an active extraction or import in progress. Wait for it to finish or stop it first.',
+  unknown_batch: 'That batch extraction is no longer available.',
+  unknown_ingestion: 'That document import entry is no longer available.',
 }
 
 export function errorCodeOf(error: unknown): string {

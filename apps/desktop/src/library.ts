@@ -11,10 +11,17 @@ import { assertSchemaDefinitionSize } from './definition.ts'
 import type { Inputs, Queue } from './queue.ts'
 import type { OcrModel } from './models.ts'
 
-export type Project = { id: string; name: string }
+export type Project = { id: string; name: string; createdAt: string }
+export type SourceLayout = 'single' | 'spread'
 export type Source = {
   id: string; documentId: string; projectId: string; sha256: string; name: string
+  createdAt: string; pageCount: number
   generation: string; digest: string; info: Record<string, unknown>; runDir: string; pdf: string
+}
+export function normalizeSourceLayout(layout?: string | null): SourceLayout {
+  if (layout == null || layout === 'single' || layout === 'pages') return 'single'
+  if (layout === 'spread' || layout === 'spreads') return 'spread'
+  throw Error('invalid_request')
 }
 export type SchemaOrigin = 'suggestion' | 'researcher-edit' | 'model-edit'
 export type Schema = {
@@ -34,7 +41,7 @@ export type StateSchema = Omit<Schema, 'definition'> & { definition?: unknown }
 export const STATE_SCHEMAS_DEFINITION_BUDGET_BYTES = 16 * 1024 * 1024
 export type SourcePageSpan = { readonly pageNumber: number; readonly start: number }
 export type DocumentMarkdown = { markdown: string; pageSpans: SourcePageSpan[]; pageCount: number }
-export type Parse = (pdf: string, runDir: string, ocr: boolean, ocrModel?: OcrModel) =>
+export type Parse = (pdf: string, runDir: string, ocr: boolean, ocrModel?: OcrModel, layout?: SourceLayout) =>
   Promise<{ generation: string; digest: string; [key: string]: unknown }>
 
 export const extractionSchemaDdl = `
@@ -66,14 +73,22 @@ CREATE TABLE IF NOT EXISTS schema_revision(
 CREATE INDEX IF NOT EXISTS project_schema ON schema_revision(projectId,ordinal);
 CREATE INDEX IF NOT EXISTS schema_revision_chain ON schema_revision(extractionSchemaId,revisionNumber);`
 
-export const tables = `
+export const projectDdl = `
 CREATE TABLE IF NOT EXISTS project(
-  id TEXT PRIMARY KEY, name TEXT NOT NULL CHECK(length(trim(name))>0)
-) STRICT;
+  id TEXT PRIMARY KEY, name TEXT NOT NULL CHECK(length(trim(name))>0),
+  createdAt TEXT NOT NULL
+) STRICT;`
+
+export const documentDdl = `
 CREATE TABLE IF NOT EXISTS document(
   id TEXT PRIMARY KEY, projectId TEXT NOT NULL REFERENCES project ON DELETE CASCADE,
-  name TEXT NOT NULL, sha256 TEXT NOT NULL CHECK(length(sha256)=64), UNIQUE(projectId,sha256)
-) STRICT;
+  name TEXT NOT NULL, sha256 TEXT NOT NULL CHECK(length(sha256)=64),
+  createdAt TEXT NOT NULL,
+  pageCount INTEGER NOT NULL DEFAULT 0 CHECK(pageCount>=0),
+  UNIQUE(projectId,sha256)
+) STRICT;`
+
+export const tables = projectDdl + documentDdl + `
 CREATE TABLE IF NOT EXISTS source_revision(
   ordinal INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, documentId TEXT NOT NULL REFERENCES document ON DELETE CASCADE,
   generation TEXT NOT NULL, digest TEXT NOT NULL CHECK(length(digest)=64), manifest TEXT NOT NULL CHECK(length(manifest)=64),
@@ -82,7 +97,7 @@ CREATE TABLE IF NOT EXISTS source_revision(
 ) STRICT;` + extractionSchemaDdl + schemaRevisionDdl + `
 CREATE INDEX IF NOT EXISTS project_jobs ON job(project);
 `
-const sourceQuery = `SELECT s.id,s.documentId,d.projectId,d.sha256,d.name,s.generation,s.digest,s.info,s.manifest
+const sourceQuery = `SELECT s.id,s.documentId,d.projectId,d.sha256,d.name,d.createdAt,d.pageCount,s.generation,s.digest,s.info,s.manifest
   FROM source_revision s JOIN document d ON d.id=s.documentId`
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
 const sha = (data: string | Buffer) => createHash('sha256').update(data).digest('hex')
@@ -201,7 +216,7 @@ function resultFiles({ runDir, generation, digest, sha256 }: ResultSource, publi
   return { result, pages, manifest, hash: sha(raw), readPage, checkedPage }
 }
 
-export function verify(source: ResultSource & Pick<Source, 'pdf' | 'info'>, publishing = false) {
+function verifyWithMeta(source: ResultSource & Pick<Source, 'pdf' | 'info'>, publishing = false) {
   const { runDir, digest, sha256, pdf } = source
   if (pdfHash(pdf) !== sha256) throw Error('Source changed')
   const { result, pages, manifest, hash, checkedPage } = resultFiles(source, publishing)
@@ -219,14 +234,18 @@ export function verify(source: ResultSource & Pick<Source, 'pdf' | 'info'>, publ
   // Match pagefile.result_digest: Python sorts decimal keys as strings, including "10" before "2".
   if (sha(JSON.stringify({ pages: hashes }, ['pages', ...keys])) !== digest) throw Error('Invalid digest')
   if (publishing) for (const dir of [pages, result, runDir]) flush(dir, true)
-  return hash
+  return { hash, pageCount: keys.length }
+}
+
+export function verify(source: ResultSource & Pick<Source, 'pdf' | 'info'>, publishing = false) {
+  return verifyWithMeta(source, publishing).hash
 }
 
 export class Library {
   private readonly q: Queue
   private readonly root: string
   private readonly parse: Parse
-  private readonly parsing = new Map<string, string>()
+  private readonly parsing = new Map<string, { projectId: string; documentId?: string }>()
 
   constructor(q: Queue, root: string, parse: Parse) {
     this.q = q
@@ -243,25 +262,78 @@ export class Library {
 
   create(name: string): Project {
     const id = randomUUID()
+    const createdAt = new Date().toISOString()
     name = name.trim()
-    this.q.write(() => this.q.db.prepare('INSERT INTO project VALUES(?,?)').run(id, name))
-    return { id, name }
+    this.q.write(() => this.q.db.prepare('INSERT INTO project(id,name,createdAt) VALUES(?,?,?)').run(id, name, createdAt))
+    return { id, name, createdAt }
   }
   rename(id: string, name: string) {
     if (!this.q.write(() => this.q.db.prepare('UPDATE project SET name=? WHERE id=?').run(name.trim(), id)).changes)
       throw Error('Unknown project')
   }
   projects(): Project[] {
-    return this.q.db.prepare('SELECT * FROM project ORDER BY rowid').all().map(row => ({ ...row } as Project))
+    return this.q.db.prepare('SELECT id,name,createdAt FROM project ORDER BY rowid').all().map(row => ({
+      id: String(row.id),
+      name: String(row.name),
+      createdAt: String(row.createdAt),
+    }))
   }
 
   delete(id: string) {
     const { db } = this.q
-    if (db.isTransaction || [...this.parsing.values()].includes(id)) throw Error('Project busy')
+    if (db.isTransaction || [...this.parsing.values()].some(entry => entry.projectId === id)) throw Error('Project busy')
     this.q.write(() => {
       if (db.prepare("SELECT 1 FROM job WHERE project=? AND state='running'").get(id)) throw Error('Project busy')
+      if (
+        db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_ingestion'").get() &&
+        db.prepare("SELECT 1 FROM source_ingestion WHERE projectId=? AND status IN ('queued','parsing') LIMIT 1").get(id)
+      ) {
+        throw Error('Project busy')
+      }
       db.prepare('DELETE FROM job WHERE project=?').run(id)
       if (!db.prepare('DELETE FROM project WHERE id=?').run(id).changes) throw Error('Unknown project')
+    })
+    this.collect(false)
+  }
+
+  deleteSourceDocument(projectId: string, sourceDocumentId: string) {
+    const { db } = this.q
+    if (db.isTransaction || [...this.parsing.values()].some(entry => entry.documentId === sourceDocumentId)) {
+      throw Error('document_busy')
+    }
+    this.q.write(() => {
+      if (!db.prepare('SELECT 1 FROM project WHERE id=?').get(projectId)) throw Error('Unknown project')
+      const doc = db.prepare('SELECT id FROM document WHERE id=? AND projectId=?').get(sourceDocumentId, projectId)
+      if (!doc) throw Error('Invalid source')
+      const busyJob = db.prepare(`
+        SELECT 1 FROM job j
+        JOIN source_revision sr ON sr.id=j.source
+        WHERE sr.documentId=? AND j.state IN ('queued','running')
+        LIMIT 1
+      `).get(sourceDocumentId)
+      if (busyJob) throw Error('document_busy')
+      if (
+        db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_ingestion'").get() &&
+        db.prepare("SELECT 1 FROM source_ingestion WHERE projectId=? AND sourceDocumentId=? AND status IN ('queued','parsing') LIMIT 1")
+          .get(projectId, sourceDocumentId)
+      ) {
+        throw Error('document_busy')
+      }
+      db.prepare(`
+        DELETE FROM job
+        WHERE project=? AND source IN (SELECT id FROM source_revision WHERE documentId=?)
+      `).run(projectId, sourceDocumentId)
+      if (!db.prepare('DELETE FROM document WHERE id=? AND projectId=?').run(sourceDocumentId, projectId).changes) {
+        throw Error('Invalid source')
+      }
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='batch_extraction'").get()) {
+        db.prepare(`
+          DELETE FROM batch_extraction
+          WHERE projectId=? AND NOT EXISTS (
+            SELECT 1 FROM batch_extraction_member m WHERE m.batchId=batch_extraction.id
+          )
+        `).run(projectId)
+      }
     })
     this.collect(false)
   }
@@ -290,8 +362,14 @@ export class Library {
   private sourceRow(row: Record<string, unknown> | undefined, check = false): Source {
     if (!row || !uuid.test(String(row.id)) || !/^[a-f0-9]{64}$/.test(String(row.sha256))) throw Error('Invalid source')
     const { manifest, ...fields } = row
-    const source = { ...fields, info: JSON.parse(String(row.info)), runDir: join(this.root, 'runs', String(row.id)),
-      pdf: join(this.root, 'pdfs', row.sha256 + '.pdf') } as Source
+    const source = {
+      ...fields,
+      createdAt: String(row.createdAt ?? ''),
+      pageCount: Number(row.pageCount ?? 0),
+      info: JSON.parse(String(row.info)),
+      runDir: join(this.root, 'runs', String(row.id)),
+      pdf: join(this.root, 'pdfs', row.sha256 + '.pdf'),
+    } as Source
     if (check && verify(source) !== manifest) throw Error('Manifest changed')
     return source
   }
@@ -378,20 +456,33 @@ export class Library {
   source(id: string): Source {
     return this.sourceRow(this.q.db.prepare(sourceQuery + ' WHERE s.id=?').get(id), true)
   }
+  sourceByDocument(projectId: string, documentId: string, check = true): Source {
+    const row = this.q.db.prepare(
+      sourceQuery + ' WHERE d.projectId=? AND d.id=? ORDER BY s.ordinal DESC LIMIT 1'
+    ).get(projectId, documentId)
+    return this.sourceRow(row, check)
+  }
   sources(projectId: string): Source[] {
     return this.q.db.prepare(sourceQuery + ` WHERE d.projectId=? AND s.ordinal=(
       SELECT max(ordinal) FROM source_revision WHERE documentId=d.id) ORDER BY d.rowid`)
       .all(projectId).map(row => this.sourceRow(row))
   }
-  importPDF(projectId: string, path: string, ocr = false, ocrModel?: OcrModel): Promise<Source> {
-    return this.ingest(projectId, path, ocr, undefined, ocrModel)
+  importPDF(projectId: string, path: string, ocr = false, ocrModel?: OcrModel, layout?: SourceLayout): Promise<Source> {
+    return this.ingest(projectId, path, ocr, undefined, ocrModel, layout)
   }
-  reprocess(sourceRevisionId: string, ocr: boolean, ocrModel?: OcrModel): Promise<Source> {
+  reprocess(sourceRevisionId: string, ocr: boolean, ocrModel?: OcrModel, layout?: SourceLayout): Promise<Source> {
     const prior = this.source(sourceRevisionId)
-    return this.ingest(prior.projectId, prior.pdf, ocr, prior, ocrModel)
+    return this.ingest(prior.projectId, prior.pdf, ocr, prior, ocrModel, layout)
   }
 
-  private async ingest(projectId: string, path: string, ocr: boolean, prior?: Source, ocrModel?: OcrModel): Promise<Source> {
+  private async ingest(
+    projectId: string,
+    path: string,
+    ocr: boolean,
+    prior?: Source,
+    ocrModel?: OcrModel,
+    layout?: SourceLayout,
+  ): Promise<Source> {
     const { db } = this.q
     if (!db.prepare('SELECT 1 FROM project WHERE id=?').get(projectId)) throw Error('Unknown project')
     const name = prior?.name ?? basename(path)
@@ -399,7 +490,7 @@ export class Library {
     const id = randomUUID(), stage = join(this.root, 'staging', id)
     const copy = join(stage, 'source.pdf'), run = join(stage, 'run')
     mkdirSync(stage, { mode: 0o700 })
-    this.parsing.set(id, projectId)
+    this.parsing.set(id, { projectId, ...(prior ? { documentId: prior.documentId } : {}) })
     try {
       const sha256 = pdfHash(path, copy)
       if (prior && prior.sha256 !== sha256) throw Error('PDF changed')
@@ -408,13 +499,14 @@ export class Library {
       const existing = current()
       if (existing) return this.sourceRow(existing, true)
       mkdirSync(run)
-      const rawInfo = await this.parse(copy, run, ocr, ocrModel)
+      const rawInfo = await this.parse(copy, run, ocr, ocrModel, layout)
       const info = projectSourceInfo(rawInfo)
       const concurrent = current()
       if (concurrent) return this.sourceRow(concurrent, true)
       const { generation, digest } = info
-      const manifest = verify({ pdf: copy, runDir: run, generation, digest, sha256, info }, true)
+      const { hash: manifest, pageCount } = verifyWithMeta({ pdf: copy, runDir: run, generation, digest, sha256, info }, true)
       const documentId = prior?.documentId ?? randomUUID()
+      const createdAt = prior?.createdAt ?? new Date().toISOString()
       const pdf = join(this.root, 'pdfs', sha256 + '.pdf'), runDir = join(this.root, 'runs', id)
       if (existsSync(pdf)) {
         if (pdfHash(pdf) !== sha256) throw Error('Stored PDF changed')
@@ -423,11 +515,16 @@ export class Library {
       flush(join(this.root, 'pdfs'), true)
       flush(join(this.root, 'runs'), true)
       this.q.write(() => {
-        if (!prior) db.prepare('INSERT INTO document VALUES(?,?,?,?)').run(documentId, projectId, name, sha256)
+        if (!prior) {
+          db.prepare('INSERT INTO document(id,projectId,name,sha256,createdAt,pageCount) VALUES(?,?,?,?,?,?)')
+            .run(documentId, projectId, name, sha256, createdAt, pageCount)
+        } else {
+          db.prepare('UPDATE document SET pageCount=? WHERE id=?').run(pageCount, documentId)
+        }
         db.prepare('INSERT INTO source_revision(id,documentId,generation,digest,manifest,info) VALUES(?,?,?,?,?,?)')
           .run(id, documentId, generation, digest, manifest, JSON.stringify(info))
       })
-      return { id, documentId, projectId, sha256, name, generation, digest, info, pdf, runDir }
+      return { id, documentId, projectId, sha256, name, createdAt, pageCount, generation, digest, info, pdf, runDir }
     } finally {
       this.parsing.delete(id)
       rmSync(stage, { recursive: true, force: true, maxRetries: 3 })

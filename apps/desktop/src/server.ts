@@ -11,7 +11,7 @@ import { Engine } from './engine.ts'
 import { validator } from './evidence.ts'
 import { render } from './export.ts'
 import { serveRpc } from './rpc-frame.ts'
-import { Library } from './library.ts'
+import { Library, type SourceLayout } from './library.ts'
 import type { OcrModel } from './models.ts'
 import { Preparation } from './preparation.ts'
 import { Queue } from './queue.ts'
@@ -96,7 +96,11 @@ const preparation = new Preparation(profile + '-models', undefined, process.env.
     child.stdin!.on('error', cancel)
   }), verifyCudaRuntime, acceleratorSlot)
 
-function runPdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; run?: string }, shape: z.ZodType<T>, retry = false): Promise<T> {
+function runPdf<T>(
+  request: { ocr: boolean; ocrModel?: OcrModel; layout?: SourceLayout; pdf?: string; run?: string },
+  shape: z.ZodType<T>,
+  retry = false,
+): Promise<T> {
   const gpu = request.pdf && !retry ? preparation.runtime : null
   const args = gpu ? [...cudaScript, 'run', gpu.folder] : ['-u', resolve(scripts, 'pdf.py')]
   const env = gpu ? { ...isolated.env, FREE_CUDA: gpu.spec }
@@ -139,7 +143,10 @@ function runPdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; r
   })
 }
 
-function pdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; run?: string }, shape: z.ZodType<T>): Promise<T> {
+function pdf<T>(
+  request: { ocr: boolean; ocrModel?: OcrModel; layout?: SourceLayout; pdf?: string; run?: string },
+  shape: z.ZodType<T>,
+): Promise<T> {
   const accelerated = !!request.pdf && (!!preparation.runtime || (process.platform === 'darwin' && process.arch === 'arm64'))
   if (!accelerated) return runPdf(request, shape)
   return acceleratorSlot.run(() => runPdf(request, shape), shutdown.signal).catch(error => {
@@ -151,7 +158,9 @@ function pdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; run?
 function open(db: DatabaseSync, profile: string) {
   const q = new Queue(db)
   q.recover()
-  const library = new Library(q, profile, (pdfPath, run, ocr, ocrModel) => pdf({ pdf: pdfPath, run, ocr, ocrModel }, manifest))
+  const library = new Library(q, profile, (pdfPath, run, ocr, ocrModel, layout) =>
+    pdf({ pdf: pdfPath, run, ocr, ocrModel, ...(layout ? { layout } : {}) }, manifest),
+  )
   library.reconcile()
   const connections = new Connections(q, profile)
 

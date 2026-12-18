@@ -1,14 +1,22 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
+import type { BatchExtraction } from '../../studio/shared/batchExtraction.contract'
+import type { SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
+import { BatchApiContext, type BatchActionConfirmation } from '../../studio/src/batchApi'
+import { DurableApiContext } from '../../studio/src/durableApi'
+import { ProjectApiContext } from '../../studio/src/projectApi'
+import BatchExtractionsPanel from '../../studio/src/projectContexts/BatchExtractionsPanel'
+import ProjectExportDialog from '../../studio/src/projectContexts/ProjectExportDialog'
 import ProjectPageView from '../../studio/src/projectContexts/ProjectPageView'
 import ProjectSources from '../../studio/src/projectContexts/ProjectSources'
 import ProjectStatusView from '../../studio/src/projectContexts/ProjectStatusView'
+import { PdfIcon } from '../../studio/src/projectContexts/projectIcons'
 import { SchemaImport, type SchemaImportTarget } from '../../studio/src/SchemaImport'
 import SchemaNameEditor from '../../studio/src/SchemaNameEditor'
 import SchemaRevisionDiffView from '../../studio/src/SchemaRevisionDiffView'
 import SchemaView from '../../studio/src/SchemaView'
 import { defaultSchemaName, UNTITLED_SCHEMA_NAME } from '../../studio/src/schemaNames'
 import { Button, DeleteDialog, ModalDialog } from '../../studio/src/ui'
-import type { ProjectResource } from '../../studio/src/projectNavigation'
+import type { NavigableRoute, ProjectResource } from '../../studio/src/projectNavigation'
 import {
   extractionSchemaNameLimit,
   type SchemaRevision,
@@ -90,7 +98,19 @@ type Props = {
   onImport: () => void
   onReprocess: (sourceRevisionId: string) => void
   modelControls: ReactNode
-  runs: ReactNode
+  /** Optional custom Runs tab override (omitted in Desktop to mount Studio's real `BatchExtractionsPanel`). */
+  runs?: ReactNode
+  /** Routed Project tab & batch subview (sources / schemas / extractions / members / grid / compare). */
+  resource?: ProjectResource
+  onNavigate?: (next: NavigableRoute, replace?: boolean) => void
+  onConfirmBatchAction?: (action: BatchActionConfirmation) => Promise<boolean>
+  onResumeBatch?: (batch: BatchExtraction) => Promise<void>
+  canResumeBatch?: (batch: BatchExtraction) => boolean
+  ingestions?: readonly SourceIngestion[]
+  onRetryIngestion?: (workflowId: string) => Promise<void>
+  onDismissIngestion?: (workflowId: string) => Promise<void>
+  onDeleteSource?: (sourceDocumentId: string) => Promise<void>
+  onDownloadSource?: (sourceDocumentId: string, name: string) => Promise<void>
 }
 
 /** Derives a workbook/source default template name without double-stripping extensions, clamping safely at 512 chars. */
@@ -485,20 +505,62 @@ function fallbackSchemaSummaries(
 }
 
 export default function Project({
-  data, projectId, activeDocumentId, selectedSchemaId, onSelectSchema, onSchemaDeleted, openDocument, getNavLocation, onOpenTemplate, onRunBatch, onStopJob, onHome, onImport, onReprocess, modelControls, runs,
+  data,
+  projectId,
+  activeDocumentId,
+  selectedSchemaId,
+  onSelectSchema,
+  onSchemaDeleted,
+  openDocument,
+  getNavLocation,
+  onOpenTemplate,
+  onRunBatch,
+  onStopJob,
+  onHome,
+  onImport,
+  onReprocess,
+  modelControls,
+  runs,
+  resource,
+  onNavigate,
+  onConfirmBatchAction,
+  onResumeBatch,
+  canResumeBatch,
+  ingestions = [],
+  onRetryIngestion,
+  onDismissIngestion,
+  onDeleteSource,
+  onDownloadSource,
 }: Props) {
   const { work, refresh, connect } = useSession()
+  const projectApi = useContext(ProjectApiContext)
+  const batchApi = useContext(BatchApiContext)
+  const durableApi = useContext(DurableApiContext)
   const mountedRef = useRef(true)
   const templateActionGenRef = useRef(0)
   useEffect(() => {
     mountedRef.current = true
     return () => { mountedRef.current = false }
   }, [])
-  const [tab, setTab] = useState<ProjectResource['tab']>('sources')
+  const [internalTab, setInternalTab] = useState<ProjectResource['tab']>('sources')
+  const activeResource: ProjectResource = resource ?? { tab: internalTab }
+  const tab = activeResource.tab
   const handleTabChange = (nextTab: ProjectResource['tab']) => {
     templateActionGenRef.current += 1
-    setTab(nextTab)
+    if (onNavigate) {
+      onNavigate({ kind: 'project', projectContextId: projectId, tab: nextTab })
+    } else {
+      setInternalTab(nextTab)
+    }
   }
+  const [guidedRequest, setGuidedRequest] = useState<'pilot' | 'batch' | 'review' | null>(null)
+  const [exportingProject, setExportingProject] = useState(false)
+  const exportButtonRef = useRef<HTMLButtonElement>(null)
+  const [deletingSource, setDeletingSource] = useState<{ sourceDocumentId: string; name: string } | null>(null)
+  const deleteSourceReturnFocus = useRef<HTMLElement | null>(null)
+  const [downloadFailure, setDownloadFailure] = useState<string | null>(null)
+  const [retryingIngestions, setRetryingIngestions] = useState<ReadonlySet<string>>(() => new Set())
+  const [ingestionActionError, setIngestionActionError] = useState<string | null>(null)
   const [uncontrolledSchemaId, setUncontrolledSchemaId] = useState<string | null>(null)
   const effectiveSelectedSchemaId = selectedSchemaId !== undefined ? selectedSchemaId : uncontrolledSchemaId
   const selectSchema = (id: string | null) => {
@@ -612,10 +674,54 @@ export default function Project({
     return saved ? null : { message: 'Could not save your changes. Try again.' }
   }
 
-  function showRuns() {
+  function showRuns(nextGuided: 'pilot' | 'batch' | 'review' | null = null) {
+    if (nextGuided) setGuidedRequest(nextGuided)
     handleTabChange('extractions')
     runsTrigger.current?.focus()
     requestAnimationFrame(() => runsTrigger.current?.scrollIntoView({ block: 'start' }))
+  }
+
+  async function handleDownloadSource(sourceDocumentId: string, name: string) {
+    setDownloadFailure(null)
+    try {
+      if (onDownloadSource) {
+        await onDownloadSource(sourceDocumentId, name)
+      } else if (projectApi) {
+        await projectApi.downloadSource(projectId, sourceDocumentId, name)
+      }
+    } catch (reason) {
+      if (mountedRef.current) setDownloadFailure(explainDesktopError(reason))
+    }
+  }
+
+  async function handleRetryIngestionRow(workflowId: string) {
+    if (retryingIngestions.has(workflowId)) return
+    setIngestionActionError(null)
+    setRetryingIngestions(current => new Set(current).add(workflowId))
+    try {
+      if (onRetryIngestion) await onRetryIngestion(workflowId)
+      else if (projectApi) await projectApi.retrySourceIngestion(projectId, workflowId)
+    } catch (reason) {
+      if (mountedRef.current) setIngestionActionError(explainDesktopError(reason))
+    } finally {
+      if (mountedRef.current) {
+        setRetryingIngestions(current => {
+          const next = new Set(current)
+          next.delete(workflowId)
+          return next
+        })
+      }
+    }
+  }
+
+  async function handleDismissIngestionRow(workflowId: string) {
+    setIngestionActionError(null)
+    try {
+      if (onDismissIngestion) await onDismissIngestion(workflowId)
+      else if (projectApi) await projectApi.dismissSourceIngestion(projectId, workflowId)
+    } catch (reason) {
+      if (mountedRef.current) setIngestionActionError(explainDesktopError(reason))
+    }
   }
 
   function toggleSchemaHistory(extractionSchemaId: string) {
@@ -1028,6 +1134,108 @@ export default function Project({
     </>
   )
 
+  const handleBatchNavigate = (next: NavigableRoute, replace?: boolean) => {
+    if (onNavigate) {
+      onNavigate(next, replace)
+      return
+    }
+    if (next.kind === 'document') {
+      openDocument(next.sourceDocumentId)
+    } else if (next.kind === 'project') {
+      setInternalTab(next.tab)
+    } else {
+      onHome()
+    }
+  }
+
+  const canProjectExport = Boolean(
+    batchApi
+    && durableApi
+    && effectiveSummary.currentSchemaRevisionId
+    && effectiveSummary.reviewedSourceDocumentCount > 0,
+  )
+
+  const visibleIngestions = ingestions.filter(row => row.status !== 'succeeded')
+  const pendingIngestionRows = visibleIngestions.length > 0 ? (
+    <>
+      {visibleIngestions.map(ingestion => (
+        <li className="flex items-center gap-3 px-1 py-3" key={ingestion.workflowId}>
+          <PdfIcon />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-xs font-semibold text-ink" title={ingestion.name}>
+              {ingestion.name}
+            </span>
+            {ingestion.status === 'failed' ? (
+              <span className="block text-[11px] leading-snug text-danger [overflow-wrap:anywhere]">
+                {ingestion.failure.message}
+              </span>
+            ) : (
+              <span className="block text-[11px] text-ink-faint">
+                {ingestion.status === 'parsing' ? 'Parsing PDF…' : 'Queued…'}
+              </span>
+            )}
+          </span>
+          {ingestion.status === 'failed' && (
+            <span className="flex shrink-0 gap-2">
+              {ingestion.retryable && (
+                <Button
+                  size="sm"
+                  disabled={retryingIngestions.has(ingestion.workflowId)}
+                  aria-label={`Retry ${ingestion.name}`}
+                  onClick={() => void handleRetryIngestionRow(ingestion.workflowId)}
+                >
+                  Retry
+                </Button>
+              )}
+              <Button
+                size="sm"
+                aria-label={`Dismiss ${ingestion.name}`}
+                onClick={() => void handleDismissIngestionRow(ingestion.workflowId)}
+              >
+                Dismiss
+              </Button>
+            </span>
+          )}
+        </li>
+      ))}
+    </>
+  ) : undefined
+
+  const resolvedRuns = runs !== undefined ? runs : (
+    <BatchExtractionsPanel
+      key={projectId}
+      projectContextId={projectId}
+      sourceDocuments={data.sources.map(source => ({
+        sourceDocumentId: source.documentId,
+        name: source.name,
+        pageCount: source.pageCount ?? null,
+      }))}
+      openBatchExtractionId={
+        activeResource.tab === 'extractions' ? (activeResource.batchExtractionId ?? null) : null
+      }
+      openBatchExtractionView={
+        activeResource.tab === 'extractions' ? (activeResource.view ?? null) : null
+      }
+      openBatchCompare={
+        activeResource.tab === 'extractions' ? (activeResource.compare ?? null) : null
+      }
+      pilotSchemaRevisionId={
+        activeResource.tab === 'extractions' ? (activeResource.pilotSchemaRevisionId ?? null) : null
+      }
+      summary={{
+        ...effectiveSummary,
+        lastActivityAt: project.createdAt ?? new Date(0).toISOString(),
+      }}
+      guidedRequest={guidedRequest}
+      onGuidedRequestHandled={() => setGuidedRequest(null)}
+      onNavigate={handleBatchNavigate}
+      onProgressChange={() => refresh?.()}
+      onConfirmBatchAction={onConfirmBatchAction}
+      onResumeBatch={onResumeBatch}
+      canResumeBatch={canResumeBatch}
+    />
+  )
+
   return (
     <ProjectPageView
       key={projectId}
@@ -1041,19 +1249,59 @@ export default function Project({
       status={
         <ProjectStatusView
           summary={effectiveSummary}
+          sourcesInFlight={visibleIngestions.some(row => row.status === 'queued' || row.status === 'parsing')}
           onContinue={current ? () => openDocument(current.documentId) : null}
           batch={{
             upload: onImport,
-            controls: (workflow, lead) => lead === 'extract' && approvedRevisionId && batchSources.length > 0 ? <>
-              <Button variant="positive" size="md" disabled={batchBusy || Boolean(workflow.waiting)} onClick={() => void startBatch()}>
-                {batchBusy ? 'Starting batch…' : 'Run extraction'}
-              </Button>
-              {effectiveSummary.extractionCount > 0 && <Button variant="secondary" size="md" onClick={showRuns}>View runs</Button>}
-            </> : (
-              <Button variant="positive" size="md" onClick={showRuns}>View runs</Button>
+            controls: (workflow, lead) => (
+              <>
+                {lead === 'extract' && approvedRevisionId && batchSources.length > 0 ? (
+                  <Button variant="positive" size="md" disabled={batchBusy || Boolean(workflow.waiting)} onClick={() => void startBatch()}>
+                    {batchBusy ? 'Starting batch…' : 'Run extraction'}
+                  </Button>
+                ) : null}
+                {(workflow.next?.step === 'review' || effectiveSummary.reviewedSourceDocumentCount < effectiveSummary.extractedSourceDocumentCount) && (
+                  <Button
+                    variant={lead === 'review' ? 'positive' : 'secondary'}
+                    size="md"
+                    onClick={() => showRuns('review')}
+                  >
+                    Review in grid
+                  </Button>
+                )}
+                {batchApi && durableApi && (
+                  <Button
+                    ref={exportButtonRef}
+                    variant={lead === 'export' ? 'positive' : 'secondary'}
+                    size="md"
+                    disabled={!canProjectExport}
+                    onClick={() => setExportingProject(true)}
+                    title={canProjectExport ? 'Every reviewed document, in one file' : 'Export once a document is reviewed'}
+                  >
+                    Export results…
+                  </Button>
+                )}
+                <Button
+                  variant={lead === 'extract' && approvedRevisionId && batchSources.length > 0 ? 'secondary' : lead === 'review' || lead === 'export' ? 'secondary' : 'positive'}
+                  size="md"
+                  onClick={() => showRuns()}
+                >
+                  View runs
+                </Button>
+              </>
             ),
           }}
         >
+          {exportingProject && batchApi && durableApi && effectiveSummary.currentSchemaRevisionId && (
+            <ProjectExportDialog
+              projectContextId={projectId}
+              currentSchemaRevisionId={effectiveSummary.currentSchemaRevisionId}
+              documents={data.sources.map(source => ({ id: source.documentId, name: source.name }))}
+              name={project.name}
+              returnFocusRef={exportButtonRef}
+              onDismiss={() => setExportingProject(false)}
+            />
+          )}
           {activeBatchJobs.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-line bg-canvas px-3 py-2 text-compact text-ink-muted">
               <span>
@@ -1101,25 +1349,72 @@ export default function Project({
       }
       sources={
         <ProjectSources
-          documents={data.sources.map(({ documentId, name, info }) => ({
+          documents={data.sources.map(({ documentId, name, createdAt, pageCount, info }) => ({
             sourceDocumentId: documentId,
             name,
+            ...(createdAt ? { createdAt } : {}),
+            ...(pageCount != null ? { pageCount } : {}),
             note: info?.incompletePages.length ? `Incomplete pages: ${info.incompletePages.join(', ')}` : undefined,
           }))}
           picker={{ open: onImport }}
           controls={modelControls}
+          notices={(downloadFailure || ingestionActionError) ? (
+            <div className="mt-2 space-y-1">
+              {downloadFailure && (
+                <p className="text-xs text-danger [overflow-wrap:anywhere]" role="alert">
+                  {downloadFailure}
+                </p>
+              )}
+              {ingestionActionError && (
+                <p className="text-xs text-danger [overflow-wrap:anywhere]" role="alert">
+                  {ingestionActionError}
+                </p>
+              )}
+            </div>
+          ) : undefined}
+          pending={pendingIngestionRows}
           onOpen={({ sourceDocumentId }) => openDocument(sourceDocumentId)}
           onReprocess={({ sourceDocumentId }) => {
             const matched = data.sources.find(s => s.documentId === sourceDocumentId)
             if (matched) onReprocess(matched.id)
           }}
+          onDownload={(onDownloadSource || projectApi) ? (id, name) => void handleDownloadSource(id, name) : undefined}
+          onDelete={(onDeleteSource || projectApi) ? (source, trigger) => {
+            deleteSourceReturnFocus.current = trigger
+            setDeletingSource({ sourceDocumentId: source.sourceDocumentId, name: source.name })
+          } : undefined}
         />
       }
       templateDescription="Your templates and their revisions"
       runsDescription="Trials, extractions and their results"
       templates={templatesContent}
-      runs={runs}
+      runs={resolvedRuns}
     >
+      {deletingSource && (
+        <DeleteDialog
+          title="Delete Source Document"
+          description={
+            <span className="[overflow-wrap:anywhere]">
+              Deleting “{deletingSource.name}” permanently removes its local copy, extractions, and reviews. This cannot be undone.
+            </span>
+          }
+          onConfirm={async () => {
+            try {
+              if (onDeleteSource) {
+                await onDeleteSource(deletingSource.sourceDocumentId)
+              } else if (projectApi) {
+                await projectApi.deleteSourceDocument(projectId, deletingSource.sourceDocumentId)
+              }
+              refresh?.()
+              return null
+            } catch (error) {
+              return { message: explainDesktopError(error) }
+            }
+          }}
+          onCancel={() => setDeletingSource(null)}
+          returnFocusRef={deleteSourceReturnFocus}
+        />
+      )}
       {deletingSchema && (
         <DeleteDialog
           title="Delete template"

@@ -24,6 +24,27 @@ fn ticket_excludes_internal_files_and_paths_and_is_consumed_once() {
     assert_eq!(tickets, json!([{"name":"Atlante à.PDF","ticket":1}]));
     assert_eq!(archive.consume(1).unwrap(), source.canonicalize().unwrap());
     assert!(archive.consume(1).is_err());
+
+    // Atomic batch ticket consumption rejects duplicate/invalid tickets without consuming valid ones.
+    let multi_a = dir.path().join("batch-a.pdf");
+    let multi_b = dir.path().join("batch-b.pdf");
+    fs::write(&multi_a, b"%PDF-1.6").unwrap();
+    fs::write(&multi_b, b"%PDF-1.6").unwrap();
+    let offered_multi = archive.offer(&[multi_a.clone(), multi_b.clone()]);
+    let ta = offered_multi[0]["ticket"].as_u64().unwrap();
+    let tb = offered_multi[1]["ticket"].as_u64().unwrap();
+    assert!(archive.consume_many(&[ta, ta]).is_err());
+    assert!(archive.consume_many(&[ta, 999_999]).is_err());
+    let consumed = archive.consume_many(&[ta, tb]).unwrap();
+    assert_eq!(
+        consumed,
+        vec![
+            multi_a.canonicalize().unwrap(),
+            multi_b.canonicalize().unwrap()
+        ]
+    );
+    assert!(archive.consume(ta).is_err());
+    assert!(archive.consume(tb).is_err());
     let latest = archive.offer(&vec![source; LIMIT]);
     let first = latest[0]["ticket"].as_u64().unwrap();
     let extra = dir.path().join("another.pdf");
@@ -168,6 +189,16 @@ fn operations() {
         "durableFeedback",
         "durableSetFeedbackIncluded",
         "comparePages",
+        "listProjectExtractions",
+        "openBatchExtraction",
+        "estimateBatchExtraction",
+        "compareBatchExtractions",
+        "listProjectPins",
+        "toggleProjectPin",
+        "deleteSourceDocument",
+        "listSourceIngestions",
+        "retrySourceIngestion",
+        "dismissSourceIngestion",
         "keyring",
         "addConnection",
         "reauthorize",
@@ -226,12 +257,64 @@ fn operations() {
     assert!(null_model.payload(path).get("ocrModel").is_none());
 
     let with_model: Import = serde_json::from_value(
-        json!({"projectId": "p1", "ocr": true, "ticket": 9, "ocrModel": "surya"}),
+        json!({"projectId": "p1", "ocr": true, "ticket": 9, "ocrModel": "surya", "layout": "spread"}),
     )
     .unwrap();
     assert_eq!(
         with_model.payload(path),
-        json!({"path": "sample.pdf", "projectId": "p1", "ocr": true, "ocrModel": "surya"})
+        json!({"path": "sample.pdf", "projectId": "p1", "ocr": true, "ocrModel": "surya", "layout": "spread"})
+    );
+
+    let queue_req: QueueSourceIngestions = serde_json::from_value(json!({
+        "projectId": "p1",
+        "ocr": true,
+        "ocrModel": "surya",
+        "files": [
+            {"ticket": 1, "layout": "spread"},
+            {"ticket": 2}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        queue_req.payload(&[PathBuf::from("a.pdf"), PathBuf::from("b.pdf")]),
+        json!({
+            "projectId": "p1",
+            "ocr": true,
+            "ocrModel": "surya",
+            "files": [
+                {"path": "a.pdf", "layout": "spread"},
+                {"path": "b.pdf"}
+            ]
+        })
+    );
+    assert!(
+        serde_json::from_value::<QueueSourceIngestions>(json!({
+            "projectId": "p1",
+            "ocr": false,
+            "files": [{"ticket": 1, "path": "/etc/passwd"}]
+        }))
+        .is_err()
+    );
+
+    let save_pdf: SaveSourcePdf = serde_json::from_value(json!({
+        "projectId": "p1",
+        "sourceDocumentId": "d1",
+        "filename": "report.pdf"
+    }))
+    .unwrap();
+    assert_eq!(save_pdf.project_id, "p1");
+    assert_eq!(save_pdf.source_document_id, "d1");
+    assert_eq!(
+        export_filename_hint(save_pdf.filename.as_deref(), "pdf"),
+        "report.pdf"
+    );
+    assert!(
+        serde_json::from_value::<SaveSourcePdf>(json!({
+            "projectId": "p1",
+            "sourceDocumentId": "d1",
+            "path": "/tmp/raw.pdf"
+        }))
+        .is_err()
     );
 
     assert!(
@@ -285,10 +368,15 @@ fn private_operations() {
         "drain",
         "cancelExit",
         "pdf",
+        "sourcePdfInfo",
+        "saveSourcePdf",
         "importPDF",
         "choosePDF",
+        "pickPdfs",
+        "queueSourceIngestions",
         "exit",
         "export",
+        "exportBatch",
         "saveExport",
         "load",
         "set",

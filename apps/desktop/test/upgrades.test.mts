@@ -14,7 +14,7 @@ import { PROJECT_CHAT_TEXT_LIMIT, ProjectChatStore } from '../src/project-chat.t
 import { Reviews, tables as reviewsDdl } from '../src/reviews.ts'
 import { Workspace } from '../src/workspace.ts'
 import { render } from '../src/export.ts'
-import { definition, fixture, legacyFixture } from './archive.mts'
+import { definition, fixture, hash, legacyFixture } from './archive.mts'
 import { reading } from './reading.mts'
 import { CURRENT_VERSION, legacyReviewsV4, migrate, backup, restore } from '../src/archive.ts'
 import { access } from '../src/vault.ts'
@@ -2389,7 +2389,7 @@ test('v4→v5 migration creates pre-upgrade v4 backup, matches fresh v5 DDL verb
   let ws!: Workspace
   const app = access(root, (handle, profile) => {
     openedDb = handle
-    assert.equal(ver(handle), 5)
+    assert.equal(ver(handle), CURRENT_VERSION)
     assert.deepEqual(schemaSnapshot(handle), expectedSchema)
     verifyCheckpoints(handle)
     const mq = new Queue(handle)
@@ -2645,5 +2645,230 @@ test('Round 2 #4: v4 -> v5 migration preserves cumulative cell edits across unch
   const rows1 = page1.values.find((v: any) => v.id === 'v-rows')
   assert.deepEqual(rows1.editedCells, [{ path: ['records', 0, 'rows', 0, 'year'], value: 1999 }])
   assert.deepEqual(rows1.approvedCells, [])
+  app.close()
+})
+
+test('v5→v6 migration creates pre-upgrade v5 backup, matches fresh v6 DDL verbatim, backfills document.pageCount and batch_extraction, rolls back on disk full, and scrubs source_ingestion.sourcePath in backups', async (t) => {
+  let live: ReturnType<typeof access> | undefined
+  t.after(() => live?.close())
+  const v5 = legacyFixture(t, 5)
+  const { db, q, root, file, parse } = v5
+  const parent = dirname(root)
+  db.exec(connectionsDdl + reviewsDdl)
+
+  const p = v5.createProject('V5 Archive')
+  const file2 = join(dirname(file), 'Second.pdf')
+  writeFileSync(file2, '%PDF-1.6\nsecond document bytes\n%%EOF')
+  const s1 = await v5.importPDF(p.id, file)
+  const s2 = await v5.importPDF(p.id, file2)
+  const rev = v5.saveLegacySchema(p.id, definition, 1)
+  const keys = new Connections(q as Queue, root)
+  const target = await keys.add({ provider: 'codex-cli', model: 'test-model' })
+
+  // 1) Explicit batchId shared across two documents
+  const explicitBatchId = randomUUID()
+  const j1 = (q as Queue).admit(randomUUID(), {
+    projectId: p.id,
+    sourceRevisionId: s1.id,
+    documentId: s1.documentId,
+    sourceName: s1.name,
+    sourceSha256: s1.sha256,
+    sourceDigest: s1.digest,
+    generation: s1.generation,
+    incompletePages: [],
+    schemaRevisionId: rev.id,
+    schema: definition,
+    selectionId: randomUUID(),
+    target,
+    model: target.model,
+    strategy: 'ARTICLE',
+    mode: 'batch',
+    batchId: explicitBatchId,
+    options: { strategy: 'article', article: { context: 'full', reading: 'source_spans', document_overflow: 'batches', batches_version: 2 } },
+  })
+  const c1 = (q as Queue).claim()!
+  ;(q as Queue).publish(c1, 1, { answers: {}, snapshot: { records: [{ title: 'A' }], values: [], coverage: { processingComplete: true } } }, true)
+
+  const j2 = (q as Queue).admit(randomUUID(), {
+    projectId: p.id,
+    sourceRevisionId: s2.id,
+    documentId: s2.documentId,
+    sourceName: s2.name,
+    sourceSha256: s2.sha256,
+    sourceDigest: s2.digest,
+    generation: s2.generation,
+    incompletePages: [],
+    schemaRevisionId: rev.id,
+    schema: definition,
+    selectionId: randomUUID(),
+    target,
+    model: target.model,
+    strategy: 'ARTICLE',
+    mode: 'batch',
+    batchId: explicitBatchId,
+    options: { strategy: 'article', article: { context: 'full', reading: 'source_spans', document_overflow: 'batches', batches_version: 2 } },
+  })
+  const c2 = (q as Queue).claim()!
+  ;(q as Queue).publish(c2, 1, { answers: {}, snapshot: { records: [{ title: 'B' }], values: [], coverage: { processingComplete: true } } }, true)
+
+  // 2) Legacy sample job without explicit batchId -> single-member trial batch with batchId = job.id
+  const jSample = (q as Queue).admit(randomUUID(), {
+    projectId: p.id,
+    sourceRevisionId: s1.id,
+    documentId: s1.documentId,
+    sourceName: s1.name,
+    sourceSha256: s1.sha256,
+    sourceDigest: s1.digest,
+    generation: s1.generation,
+    incompletePages: [],
+    schemaRevisionId: rev.id,
+    schema: definition,
+    selectionId: randomUUID(),
+    target,
+    model: target.model,
+    strategy: 'ARTICLE',
+    mode: 'sample',
+    options: { strategy: 'article', article: { context: 'full', reading: 'source_spans', document_overflow: 'batches', batches_version: 2 } },
+  })
+  const c3 = (q as Queue).claim()!
+  ;(q as Queue).publish(c3, 1, { answers: {}, snapshot: { records: [{ title: 'Pilot' }], values: [], coverage: { processingComplete: true } } }, true)
+
+  // 3) Single-document extraction without batchId -> must NOT create a batch_extraction row
+  const jSingle = (q as Queue).admit(randomUUID(), {
+    projectId: p.id,
+    sourceRevisionId: s2.id,
+    documentId: s2.documentId,
+    sourceName: s2.name,
+    sourceSha256: s2.sha256,
+    sourceDigest: s2.digest,
+    generation: s2.generation,
+    incompletePages: [],
+    schemaRevisionId: rev.id,
+    schema: definition,
+    selectionId: randomUUID(),
+    target,
+    model: target.model,
+    strategy: 'ARTICLE',
+    mode: 'single',
+    options: { strategy: 'article', article: { context: 'full', reading: 'source_spans', document_overflow: 'batches', batches_version: 2 } },
+  })
+  const c4 = (q as Queue).claim()!
+  ;(q as Queue).publish(c4, 1, { answers: {}, snapshot: { records: [{ title: 'Single' }], values: [], coverage: { processingComplete: true } } }, true)
+
+  // Verify disk-full rollback on v5 leaves v5 untouched.
+  const pages = Number(db.prepare('PRAGMA page_count').get()?.page_count)
+  db.exec('PRAGMA max_page_count=' + pages)
+  assert.throws(() => migrate(db))
+  assert.equal(ver(db), 5)
+  assert.equal(db.isTransaction, false)
+  db.exec('PRAGMA max_page_count=100000')
+  db.close()
+
+  // Fresh v6 reference schema for verbatim sqlite_schema comparison.
+  const refDb = new DatabaseSync(':memory:')
+  migrate(refDb)
+  refDb.exec(connectionsDdl + reviewsDdl)
+  const expectedSchema = schemaSnapshot(refDb)
+  refDb.close()
+
+  let openedDb!: DatabaseSync
+  let ws!: Workspace
+  const app = access(root, (handle, profile) => {
+    openedDb = handle
+    assert.equal(ver(handle), CURRENT_VERSION)
+    assert.deepEqual(schemaSnapshot(handle), expectedSchema)
+    verifyCheckpoints(handle)
+    const mq = new Queue(handle)
+    const lib = new Library(mq, profile, parse)
+    const conns = new Connections(mq, profile)
+    const eng = new Engine(mq, lib, async () => { throw Error('unused') })
+    const revStore = new Reviews(mq)
+    ws = new Workspace(mq, lib, conns, eng, revStore, async () => {}, render, async () => ({ ready: true }))
+    return (method, params) => (method === 'prepareExit' ? Promise.resolve(false) : ws.call(method, params))
+  })
+  live = app
+  assert.equal((await app.call('archive', {}) as any).recovery, false)
+
+  // Pre-upgrade automatic v5 backup exists and preserves user_version=5.
+  const backups = readdirSync(parent).filter((n) => n.startsWith('FREE-'))
+  assert.equal(backups.length, 1)
+  const bakDb = new DatabaseSync(join(parent, backups[0]!, 'archive.sqlite'), { readOnly: true })
+  try {
+    assert.equal(ver(bakDb), 5)
+  } finally {
+    bakDb.close()
+  }
+
+  // Verify document.pageCount was backfilled from runs/<latestRevId>/result/result.json (12 pages each).
+  const docRows = openedDb.prepare('SELECT id, createdAt, pageCount FROM document ORDER BY rowid ASC').all() as Array<{
+    id: string
+    createdAt: string
+    pageCount: number
+  }>
+  assert.equal(docRows.length, 2)
+  for (const row of docRows) {
+    assert.equal(row.pageCount, 12)
+    assert.match(row.createdAt, /^\d{4}-\d{2}-\d{2}T.*Z$/)
+  }
+
+  // Verify backfilled batches via listProjectExtractions IPC!
+  const listing = (await ws.call('listProjectExtractions', { projectId: p.id })) as any
+  assert.equal(listing.batchExtractions.length, 2, 'must backfill explicit batch + legacy sample job, skipping single job')
+  const explicitBatch = listing.batchExtractions.find((b: any) => b.batchExtractionId === explicitBatchId)
+  assert.ok(explicitBatch)
+  assert.equal(explicitBatch.trial, false)
+  assert.deepEqual(
+    explicitBatch.members.map((m: any) => m.extractionId),
+    [j1.id, j2.id],
+  )
+  const sampleBatch = listing.batchExtractions.find((b: any) => b.batchExtractionId === jSample.id)
+  assert.ok(sampleBatch)
+  assert.equal(sampleBatch.trial, true)
+  assert.deepEqual(
+    sampleBatch.members.map((m: any) => m.extractionId),
+    [jSample.id],
+  )
+  assert.ok(listing.newestExtractionIds.includes(jSample.id))
+  assert.ok(listing.newestExtractionIds.includes(jSingle.id))
+
+  // Verify backup scrubs source_ingestion.sourcePath AND auth URLs from source_ingestion!
+  const leakedHostPath = 'C:\\Users\\researcher\\private\\secret-host-path.pdf'
+  const leakedAuthUrl = 'https://bob:topsecret@proxy.example.org/file.pdf'
+  openedDb
+    .prepare(
+      `INSERT INTO source_ingestion(id,projectId,name,sourcePath,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt)
+       VALUES(?,?,?,?,'single',0,NULL,'failed',NULL,'conversion_failed',?,?,?)`,
+    )
+    .run(randomUUID(), p.id, `paper ${leakedAuthUrl}`, leakedHostPath, `err ${leakedAuthUrl}`, new Date().toISOString(), new Date().toISOString())
+
+  const v6BackupDir = join(parent, 'v6-scrub-backup-' + randomUUID())
+  backup(openedDb, root, v6BackupDir)
+  const bakBytes = readFileSync(join(v6BackupDir, 'archive.sqlite'))
+  assert.equal(bakBytes.includes('secret-host-path'), false, 'backup MUST scrub source_ingestion.sourcePath')
+  assert.equal(bakBytes.includes('bob:topsecret'), false, 'backup MUST scrub auth URLs from source_ingestion')
+  const v6BakDb = new DatabaseSync(join(v6BackupDir, 'archive.sqlite'), { readOnly: true })
+  try {
+    const ingRow = v6BakDb.prepare('SELECT sourcePath, name, errorMessage FROM source_ingestion').get() as {
+      sourcePath: string
+      name: string
+      errorMessage: string
+    }
+    assert.equal(ingRow.sourcePath, '')
+    assert.equal(ingRow.name.includes('bob:topsecret'), false)
+    assert.equal(ingRow.errorMessage.includes('bob:topsecret'), false)
+  } finally {
+    v6BakDb.close()
+  }
+
+  // Tampering a backup to reintroduce a non-empty sourcePath MUST be rejected by restore().
+  const badBackupDir = join(parent, 'v6-tampered-backup-' + randomUUID())
+  backup(openedDb, root, badBackupDir)
+  const badDb = new DatabaseSync(join(badBackupDir, 'archive.sqlite'))
+  badDb.prepare("UPDATE source_ingestion SET sourcePath='/Users/leak/doc.pdf'").run()
+  badDb.close()
+  writeFileSync(join(badBackupDir, 'archive.sha256'), hash(readFileSync(join(badBackupDir, 'archive.sqlite'))))
+  const restoreDest = join(parent, 'v6-restore-reject-' + randomUUID())
+  assert.throws(() => restore(badBackupDir, restoreDest), /invalid_archive/)
+
   app.close()
 })

@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useContext,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
@@ -15,6 +16,7 @@ import { duplicateFieldKeys, enumerateFieldPaths, schemaDefinitionToTemplate, ty
 import type { BatchExtraction, BatchExtractionMember, LatestExtraction } from '../../studio/shared/batchExtraction.contract'
 import type { ExtractionExecutionStatus } from '../../studio/shared/extraction.contract'
 import type { ChatHistory } from '../../studio/shared/schemaChat.contract'
+import { BatchApiContext, type ProjectExtractionsResponse } from '../../studio/src/batchApi'
 import { createCellDrafts } from '../../studio/src/cellDrafts'
 import DocumentHistory from '../../studio/src/DocumentHistory'
 import { useDurableApi } from '../../studio/src/durableApi'
@@ -521,6 +523,8 @@ export function buildDesktopProjectGuide(options: {
   currentDocumentId: string
   shownJobId?: string
   activePage?: Pick<Page, 'finalized' | 'revision'>
+  /** Real SQLite project extractions read via `listProjectExtractions` (preferred over synthetic fallback). */
+  persisted?: ProjectExtractionsResponse | null
 }): {
   latest: { extractions: LatestExtraction[]; reviewed: LatestExtraction[]; newest: string[] }
   batches: BatchExtraction[]
@@ -535,6 +539,7 @@ export function buildDesktopProjectGuide(options: {
     currentDocumentId,
     shownJobId,
     activePage,
+    persisted = null,
   } = options
 
   const selectedRevisionIds = selectedSchemaId
@@ -548,6 +553,45 @@ export function buildDesktopProjectGuide(options: {
           .filter((id): id is string => Boolean(id)),
       ])
     : null
+
+  if (persisted) {
+    const matchesRevision = (schemaRevisionId: string, extractionSchemaId?: string): boolean =>
+      selectedSchemaId === null
+      || (extractionSchemaId !== undefined
+        ? extractionSchemaId === selectedSchemaId
+        : selectedRevisionIds !== null && selectedRevisionIds.has(schemaRevisionId))
+    const batches = persisted.batchExtractions.filter(batch => {
+      const running = batch.executionStatus === 'QUEUED' || batch.executionStatus === 'RUNNING'
+      return running || matchesRevision(batch.schemaRevisionId, batch.extractionSchemaId)
+    })
+    const scopedExtractions = persisted.latestExtractions.filter(entry =>
+      matchesRevision(entry.schemaRevisionId),
+    )
+    const scopedReviewed = persisted.reviewedExtractions.filter(entry =>
+      matchesRevision(entry.schemaRevisionId),
+    )
+    // Reflect an in-memory finalization on the open document immediately before the next IPC read lands.
+    const liveFinalizedId = activePage?.finalized && shownJobId ? shownJobId : null
+    const finalReviewed = liveFinalizedId && !scopedReviewed.some(r => r.extractionId === liveFinalizedId)
+      ? [
+          ...scopedReviewed,
+          ...scopedExtractions
+            .filter(e => e.extractionId === liveFinalizedId)
+            .map(e => ({
+              ...e,
+              review: e.review ?? { snapshotVersion: 1, feedbackVersion: activePage?.revision ?? 0 },
+            })),
+        ]
+      : scopedReviewed
+    return {
+      latest: {
+        extractions: scopedExtractions,
+        reviewed: finalReviewed,
+        newest: [...persisted.newestExtractionIds],
+      },
+      batches,
+    }
+  }
   const matchesSelectedSchema = (job: DesktopJobSummary): boolean =>
     selectedSchemaId === null
     || (job.extractionSchemaId != null
@@ -787,6 +831,8 @@ export type InspectorProps = {
   onPinRestartJob?: (jobId: string | null) => void
   onOpenDocument: (documentId: string, jobId?: string) => void
   onOpenProject: () => void
+  /** Optional Compare request supplied by route navigation (e.g. drilling down from Batch Compare). */
+  initialCompare?: CompareOpenRequest | null
   getNavLocation?: () => InspectorNavLocation
   registerBeforeExit?: (flush: (() => Promise<void>) | null) => void
   admitting?: boolean
@@ -819,6 +865,7 @@ export default function Inspector({
   onPinRestartJob,
   onOpenDocument,
   onOpenProject,
+  initialCompare = null,
   getNavLocation,
   registerBeforeExit,
   admitting = false,
@@ -826,6 +873,7 @@ export default function Inspector({
 }: InspectorProps) {
   const { data, connect, refresh } = useSession()
   const durableApi = useDurableApi()
+  const batchApi = useContext(BatchApiContext)
   const [cellDrafts] = useState(createCellDrafts)
   const { summary: schemaSummary, row: schemaRow, initialRevision } = useMemo(
     () => resolveOpenRevision(data, selectedSchemaId, projectId),
@@ -1103,6 +1151,19 @@ export default function Inspector({
     setCompareRequest(request)
     handleViewChange('compare')
   }, [view, shownJobId, handleViewChange])
+
+  const initialCompareKey = initialCompare ? JSON.stringify(initialCompare) : null
+  const appliedInitialCompareRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!initialCompare || !initialCompareKey) {
+      appliedInitialCompareRef.current = null
+      return
+    }
+    if (appliedInitialCompareRef.current === initialCompareKey) return
+    appliedInitialCompareRef.current = initialCompareKey
+    setCompareMounted(true)
+    setCompareRequest(initialCompare)
+  }, [initialCompare, initialCompareKey])
 
   const closeCompare = useCallback((returnTo?: Exclude<InspectorView, 'compare'>) => {
     const dest = returnTo ?? compareReturnView
@@ -1508,6 +1569,49 @@ export default function Inspector({
   const isApproved = Boolean(schemaSnap.save?.acknowledged.stabilisedAt ?? schemaRow?.approved ?? schemaSummary?.latestStabilisedAt)
   const reapproval = Boolean(schemaSummary?.hasStabilisedRevision)
 
+  // Real SQLite batch extractions & latest reviews via `BatchApi.listProjectExtractions`.
+  const [persistedProjectBatches, setPersistedProjectBatches] = useState<{
+    projectId: string
+    response: ProjectExtractionsResponse
+  } | null>(null)
+  const persistedBatchKey = useMemo(
+    () => data.jobs.map(j => `${j.id}:${j.state}:${j.intent}:${j.version}:${j.reviewed ? 1 : 0}`).join('|'),
+    [data.jobs],
+  )
+  const hasRunningProjectBatch = Boolean(
+    effectiveProjectSummary?.runningBatch
+    || persistedProjectBatches?.response.batchExtractions.some(
+      b => b.executionStatus === 'QUEUED' || b.executionStatus === 'RUNNING',
+    ),
+  )
+  useEffect(() => {
+    if (!batchApi) return
+    let alive = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const controller = new AbortController()
+    const read = async () => {
+      try {
+        const response = await batchApi.listProjectExtractions(projectId, controller.signal)
+        if (!alive || controller.signal.aborted) return
+        setPersistedProjectBatches({ projectId, response })
+        if (response.batchExtractions.some(b => b.executionStatus === 'QUEUED' || b.executionStatus === 'RUNNING')) {
+          timer = setTimeout(() => { void read() }, 4000)
+        }
+      } catch {
+        // Keep last persisted read on transient failure; fallback remains available.
+      }
+    }
+    void read()
+    return () => {
+      alive = false
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [batchApi, projectId, persistedBatchKey, reviewRefreshKey, hasRunningProjectBatch])
+  const activePersistedBatches = persistedProjectBatches?.projectId === projectId
+    ? persistedProjectBatches.response
+    : null
+
   const projectGuide: RailChatProps['project'] = useMemo(() => {
     if (!projectRecord || !effectiveProjectSummary) return null
     const { latest, batches } = buildDesktopProjectGuide({
@@ -1520,10 +1624,11 @@ export default function Inspector({
       currentDocumentId: source.documentId,
       shownJobId: shown?.id,
       activePage: activePageSummary,
+      persisted: activePersistedBatches,
     })
     return {
       guide: {
-        summary: { ...effectiveProjectSummary, lastActivityAt: '' },
+        summary: { ...effectiveProjectSummary, lastActivityAt: projectRecord.createdAt ?? '' },
         documents: eligiblePilotDocuments(data.sources, data.jobs),
         currentDocumentId: source.documentId,
         batches,
@@ -1555,7 +1660,7 @@ export default function Inspector({
       id: projectId,
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectRecord, effectiveProjectSummary, data.sources, data.jobs, data.schemas, data.extractionSchemas, source.documentId, shown?.id, activePageSummary?.finalized, activePageSummary?.revision, projectBusy, approvingTarget, projectError, projectId, onOpenDocument, onOpenProject, activeExtractionSchemaId, schemaRow?.id, schemaSummary?.latestRevisionId, reapproval])
+  }, [projectRecord, effectiveProjectSummary, data.sources, data.jobs, data.schemas, data.extractionSchemas, source.documentId, shown?.id, activePageSummary?.finalized, activePageSummary?.revision, projectBusy, approvingTarget, projectError, projectId, onOpenDocument, onOpenProject, activeExtractionSchemaId, schemaRow?.id, schemaSummary?.latestRevisionId, reapproval, activePersistedBatches])
 
   const shownControls = shown ? jobControls(shown) : null
   const approveRevisionId = schemaSnap.extractableSchemaRevisionId
@@ -1991,7 +2096,7 @@ export default function Inspector({
           }
           readOnly={readOnly}
           project={schemaHydrationIdle && !readOnly ? projectGuide : null}
-          capabilities={{ correctionsGuideFutureRuns: true, projectWideExport: false }}
+          capabilities={{ correctionsGuideFutureRuns: true, projectWideExport: true }}
           executableBlocker={templateExecBlocker}
           resultsShown={open && view === 'results'}
           templateShown={open && view === 'schema'}

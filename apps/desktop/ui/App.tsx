@@ -4,11 +4,16 @@ import type { EvidenceLink } from 'extraction/durable-types'
 import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-document'
 import type { SavedSchemaDefinition } from 'extraction/schema'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords'
+import type { BatchExtraction } from '../../studio/shared/batchExtraction.contract'
+import type { SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
+import type { BatchActionConfirmation } from '../../studio/src/batchApi'
+import { BatchApiProvider } from '../../studio/src/BatchApiProvider'
 import { ChatStep } from '../../studio/src/ChatStep'
 import { DurableApiProvider } from '../../studio/src/DurableApiProvider'
 import type { PinnedExtractionSource } from '../../studio/src/durableExtractionApi'
 import type { ReviewEvidenceLink } from '../../studio/src/durableRailModel'
 import type { CompareEvidenceContext } from '../../studio/src/ExtractionCompareView'
+import { ProjectApiProvider } from '../../studio/src/ProjectApiProvider'
 import type { NavigableRoute } from '../../studio/src/projectNavigation'
 import { createSelectionChannel } from '../../studio/src/selectionChannel'
 import { Button, ModalDialog, Panel, Toast } from '../../studio/src/ui'
@@ -20,10 +25,38 @@ import type { OcrModel } from '../src/models.ts'
 import type { JobSummary } from '../src/workspace.ts'
 import Archive, { type Status } from './Archive.tsx'
 import Connections from './Connections.tsx'
+import { createDesktopBatchApi } from './desktopBatchApi.ts'
 import { createDesktopDurableApi, readDesktopParsedDocument } from './desktopDurableApi.ts'
+import { createDesktopProjectApi } from './desktopProjectApi.ts'
 import Inspector, { type InspectorView } from './Inspector.tsx'
 import Models, { ocrEngineOptions } from './Models.tsx'
-import { ackQuitFlush, call, onDrop, onFlushBeforeQuit, type Ticket } from './native.ts'
+import {
+  ackQuitFlush,
+  call,
+  onDrop,
+  onFlushBeforeQuit,
+  pickPdfs,
+  queueSourceIngestions,
+  type SourceLayoutOption,
+  type Ticket,
+} from './native.ts'
+import {
+  canGoBack,
+  canGoForward,
+  createRouteHistory,
+  currentRouteEntry,
+  goBack,
+  goForward,
+  isLeavingDocumentRoute,
+  pruneDeletedDocument,
+  pruneDeletedProject,
+  pushRoute,
+  routeDocumentId,
+  routeExtractionId,
+  routeProjectId,
+  routeProjectResource,
+  type RouteHistoryState,
+} from './navigation.ts'
 import Pdf, { type EvidenceJumpRequest } from './Pdf.tsx'
 import Project, {
   defaultTemplateHintsForProject,
@@ -37,7 +70,6 @@ import {
   explainDesktopError,
   hasOpenJob,
   jobControls,
-  jobStatus,
   providers,
   sameTarget,
   useSession,
@@ -711,6 +743,200 @@ export function bindDrop(
   return () => { active = false }
 }
 
+export type BatchConsentResolution = {
+  confirmed: boolean
+  confirmedUnknown: boolean
+  switchToCurrentTarget: boolean
+}
+
+export type BatchConsentSummary = {
+  kind: BatchActionConfirmation['kind']
+  title: string
+  confirmLabel: string
+  target: Target | undefined
+  templateLabel: string
+  names: string[]
+  totalUnknown: number
+  mismatchedCount: number
+  unrecoverableOriginalCount: number
+  resumableJobIds: string[]
+  batchId: string | null
+}
+
+/**
+ * Builds the single batch-level consent summary for opening, re-running, or resuming a batch,
+ * aggregating unknown-outcome call counts and target-mismatch checks across every affected member.
+ */
+export function buildBatchConsentSummary(
+  action: BatchActionConfirmation,
+  workspace: DesktopWorkspaceState,
+): BatchConsentSummary {
+  const currentTarget = destination(workspace, 'extract')
+  const sourceNameById = new Map<string, string>()
+  for (const source of workspace.sources) {
+    sourceNameById.set(source.documentId, source.name)
+    sourceNameById.set(source.id, source.name)
+  }
+  for (const source of workspace.projectSources) {
+    if (source.documentId && !sourceNameById.has(source.documentId)) {
+      sourceNameById.set(source.documentId, source.name)
+    }
+    if (!sourceNameById.has(source.id)) sourceNameById.set(source.id, source.name)
+  }
+
+  const schemaRow = workspace.schemas.find(s => s.id === action.schemaRevisionId)
+  const schemaSummary = workspace.extractionSchemas?.find(
+    s => s.latestRevisionId === action.schemaRevisionId || s.id === schemaRow?.extractionSchemaId,
+  )
+  const schemaName = action.batch?.extractionSchemaName ?? schemaSummary?.name ?? 'Extraction Template'
+  const revisionNumber = action.batch?.schemaRevisionNumber ?? schemaRow?.revisionNumber ?? schemaSummary?.latestRevisionNumber
+  const scopeWord = RECORD_SCOPE_WORDS[action.strategy === 'CATALOG' ? 'records' : 'document'].perDocument
+  const templateLabel = [
+    schemaName,
+    revisionNumber ? `Revision ${revisionNumber}` : null,
+    scopeWord,
+  ].filter(Boolean).join(' · ')
+
+  if (action.kind === 'resume' && action.batch) {
+    const memberIds = new Set(action.batch.members.map(m => m.extractionId))
+    const resumable = workspace.jobs.filter(j => memberIds.has(j.id) && jobControls(j).canResume)
+    const totalUnknown = resumable.reduce((sum, j) => sum + j.unknown, 0)
+    const mismatched = resumable.filter(j => !sameTarget(currentTarget, j.inputs.target))
+    const unrecoverableOriginalCount = mismatched.filter(j =>
+      !workspace.connections.some(
+        t => t.credential !== 'forgotten' && !workspace.sessionMissing.includes(t.id) && sameTarget(t, j.inputs.target),
+      ),
+    ).length
+    const names = resumable.map(j => j.inputs.sourceName)
+    return {
+      kind: 'resume',
+      title: 'Confirm batch resume',
+      confirmLabel: `Resume ${resumable.length} ${resumable.length === 1 ? 'document' : 'documents'}`,
+      target: resumable[0]?.inputs.target ?? currentTarget,
+      templateLabel,
+      names,
+      totalUnknown,
+      mismatchedCount: mismatched.length,
+      unrecoverableOriginalCount,
+      resumableJobIds: resumable.map(j => j.id),
+      batchId: action.batch.batchExtractionId,
+    }
+  }
+
+  const names = action.sourceDocumentIds.map(id => sourceNameById.get(id) ?? id)
+  return {
+    kind: action.kind,
+    title: action.kind === 'rerun' ? 'Confirm run again' : 'Confirm batch extraction',
+    confirmLabel: action.kind === 'rerun'
+      ? `Run ${names.length} ${names.length === 1 ? 'document' : 'documents'} again`
+      : `Extract ${names.length} ${names.length === 1 ? 'document' : 'documents'}`,
+    target: currentTarget,
+    templateLabel,
+    names,
+    totalUnknown: 0,
+    mismatchedCount: 0,
+    unrecoverableOriginalCount: 0,
+    resumableJobIds: [],
+    batchId: action.batch?.batchExtractionId ?? null,
+  }
+}
+
+export function BatchConsentDialog({
+  summary,
+  currentTarget,
+  onResolve,
+}: {
+  summary: BatchConsentSummary
+  currentTarget: Target | undefined
+  onResolve: (result: BatchConsentResolution) => void
+}) {
+  const [confirmedUnknown, setConfirmedUnknown] = useState(false)
+  const [switchToCurrentTarget, setSwitchToCurrentTarget] = useState(false)
+  const target = switchToCurrentTarget && currentTarget ? currentTarget : summary.target
+  const targetMissing = !target
+  const resumeTargetBlocked =
+    summary.kind === 'resume'
+    && ((summary.unrecoverableOriginalCount > 0 && !switchToCurrentTarget) || (switchToCurrentTarget && !currentTarget))
+  const canConfirm = !targetMissing
+    && !resumeTargetBlocked
+    && (summary.totalUnknown === 0 || confirmedUnknown)
+    && (summary.kind !== 'resume' || summary.resumableJobIds.length > 0)
+  const shownNames = summary.names.slice(0, 8)
+  const remainingCount = summary.names.length - shownNames.length
+
+  return (
+    <Dialog
+      title={summary.title}
+      close={() => onResolve({ confirmed: false, confirmedUnknown: false, switchToCurrentTarget: false })}
+      confirm={{
+        label: summary.confirmLabel,
+        disabled: !canConfirm,
+        run: () => onResolve({ confirmed: true, confirmedUnknown, switchToCurrentTarget }),
+      }}
+    >
+      {summary.kind === 'resume' && summary.mismatchedCount > 0 && currentTarget && (
+        <label className="flex cursor-pointer items-center gap-2">
+          <input
+            type="checkbox"
+            className="accent-accent"
+            checked={switchToCurrentTarget}
+            onChange={event => setSwitchToCurrentTarget(event.target.checked)}
+          />
+          Switch {summary.mismatchedCount} mismatched {summary.mismatchedCount === 1 ? 'extraction' : 'extractions'} to the current connection and restart
+        </label>
+      )}
+      <ChatStep
+        title="Extraction model"
+        detail={[
+          ['Template', summary.templateLabel],
+          ...(target
+            ? [
+                ['Provider', providers[target.provider]] as const,
+                ['Model', target.model] as const,
+                ['Destination', target.baseUrl] as const,
+              ]
+            : []),
+        ]}
+        error={
+          targetMissing
+            ? explain('connection_missing')
+            : summary.kind === 'resume' && summary.unrecoverableOriginalCount > 0 && !switchToCurrentTarget
+              ? 'One or more paused documents used a removed or forgotten connection. Switch to the current connection to resume.'
+              : summary.kind === 'resume' && summary.mismatchedCount > 0 && !switchToCurrentTarget
+                ? 'One or more paused documents used a different connection. Confirm original targets or switch to the current connection.'
+                : undefined
+        }
+      >
+        <p className="m-0">
+          {summary.kind === 'rerun'
+            ? 'This starts a new batch extraction over the same documents while keeping the previous batch unchanged.'
+            : summary.kind === 'resume'
+              ? `Resume ${summary.names.length} paused or interrupted ${summary.names.length === 1 ? 'document' : 'documents'} in this batch.`
+              : `Send ${summary.names.length} ${summary.names.length === 1 ? 'document' : 'documents'} to the selected model.`}
+        </p>
+        {shownNames.length > 0 && (
+          <ul className="mt-1 list-disc pl-5">
+            {shownNames.map((name, index) => <li key={index}>{name}</li>)}
+            {remainingCount > 0 && <li className="text-ink-muted">+{remainingCount} more</li>}
+          </ul>
+        )}
+      </ChatStep>
+      {summary.totalUnknown > 0 && (
+        <label className="flex cursor-pointer items-center gap-2 text-danger">
+          <input
+            type="checkbox"
+            className="accent-accent"
+            required
+            checked={confirmedUnknown}
+            onChange={event => setConfirmedUnknown(event.target.checked)}
+          />
+          I accept the risk of a double charge for {summary.totalUnknown} {summary.totalUnknown === 1 ? 'request' : 'requests'} with an unknown outcome across this batch.
+        </label>
+      )}
+    </Dialog>
+  )
+}
+
 export function Consent({
   send,
   close,
@@ -973,25 +1199,63 @@ export async function commitAdmittedJobSelection(options: {
   return matchedJobId
 }
 
-function Board({ projectId, documentId, activeDocumentId, jobId, select, commitSelect, guardNavigation, ensureBeforeExit, getNavLocation, onHome, onOpenWizard, registerBeforeExit, column }: {
+function Board({
+  projectId,
+  route,
+  preferredPanel,
+  documentId,
+  activeDocumentId,
+  jobId,
+  select,
+  commitSelect,
+  onNavigate,
+  onDeleteSourceDocument,
+  onDownloadSourceDocument,
+  onResumeBatch,
+  guardNavigation,
+  ensureBeforeExit,
+  getNavLocation,
+  onHome,
+  onOpenWizard,
+  registerBeforeExit,
+  onReprocessDefaultsChange,
+  column,
+}: {
   column: HTMLElement | null
   projectId: string
+  route: NavigableRoute
+  preferredPanel?: InspectorView
   activeDocumentId: string | null
   /** Stable `document.id` of the open PDF, or empty on the Project overview. */
   documentId: string
   jobId: string
   select: (documentId?: string, jobId?: string) => void
   commitSelect?: (documentId?: string, jobId?: string) => void
+  onNavigate: (next: NavigableRoute, replace?: boolean, panel?: InspectorView) => void
+  onDeleteSourceDocument: (sourceDocumentId: string) => Promise<void>
+  onDownloadSourceDocument: (sourceDocumentId: string, name: string) => Promise<void>
+  onResumeBatch: (batch: BatchExtraction) => Promise<void>
   guardNavigation?: (navigate: () => void) => void
   ensureBeforeExit?: () => Promise<void>
   getNavLocation?: () => NavLocationSnapshot
   onHome: () => void
   onOpenWizard?: () => void
   registerBeforeExit?: (flush: (() => Promise<void>) | null) => void
+  onReprocessDefaultsChange?: (defaults: { ocr: boolean; ocrModel: OcrModel }) => void
 }) {
   const { data, work, refresh } = useSession()
   const { jobs, schemas, sources, preparation } = data
-  const [panel, setPanel] = useState<InspectorView>('chat')
+  const [panel, setPanel] = useState<InspectorView>(
+    () => (route.kind === 'document' && route.compare ? 'compare' : (preferredPanel ?? 'chat')),
+  )
+  const routeCompareKey = route.kind === 'document' && route.compare ? JSON.stringify(route.compare) : null
+  useEffect(() => {
+    if (routeCompareKey) {
+      setPanel('compare')
+    } else if (preferredPanel) {
+      setPanel(preferredPanel)
+    }
+  }, [routeCompareKey, preferredPanel, documentId])
   const view: InspectorView = resolveInspectorView(panel, jobId)
   const currentViewRef = useRef<InspectorView>(view)
   currentViewRef.current = view
@@ -1092,12 +1356,65 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   }
   const [ocr, setOcr] = useState(false)
   const [ocrModel, setOcrModel] = useState<OcrModel>(data.preferences.ocrModel)
+  const [layout, setLayout] = useState<SourceLayoutOption>('single')
+  const [reprocessLayout, setReprocessLayout] = useState<SourceLayoutOption>('single')
   const prevPrefOcr = useRef<OcrModel>(data.preferences.ocrModel)
   useEffect(() => {
     const synced = syncOcrPreference(ocrModel, prevPrefOcr.current, data.preferences.ocrModel)
     prevPrefOcr.current = synced.prefOcr
     if (synced.ocrModel !== ocrModel) setOcrModel(synced.ocrModel)
   }, [data.preferences.ocrModel, ocrModel])
+  useEffect(() => {
+    onReprocessDefaultsChange?.({ ocr, ocrModel })
+  }, [ocr, ocrModel, onReprocessDefaultsChange])
+
+  // Async background PDF ingestion queue tracking (listSourceIngestions + Retry/Dismiss).
+  const [ingestions, setIngestions] = useState<SourceIngestion[]>([])
+  const [ingestionPollTick, setIngestionPollTick] = useState(0)
+  const trackedWorkflowIdsRef = useRef<Set<string>>(new Set())
+  const reconciledIngestionIdsRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    trackedWorkflowIdsRef.current = new Set()
+    reconciledIngestionIdsRef.current = new Set()
+    setIngestions([])
+  }, [projectId])
+  useEffect(() => {
+    let alive = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const poll = async () => {
+      try {
+        const workflowIds = [...trackedWorkflowIdsRef.current]
+        const listing = await call<{ ingestions: SourceIngestion[]; absent: string[] }>('listSourceIngestions', {
+          projectId,
+          ...(workflowIds.length > 0 ? { workflowIds } : {}),
+        })
+        if (!alive) return
+        setIngestions(listing.ingestions)
+        let sawNewSuccess = false
+        const stillLive = new Set<string>()
+        for (const row of listing.ingestions) {
+          if (row.status === 'queued' || row.status === 'parsing') {
+            stillLive.add(row.workflowId)
+          } else if (row.status === 'succeeded' && !reconciledIngestionIdsRef.current.has(row.workflowId)) {
+            reconciledIngestionIdsRef.current.add(row.workflowId)
+            sawNewSuccess = true
+          }
+        }
+        trackedWorkflowIdsRef.current = stillLive
+        if (sawNewSuccess) refresh?.()
+        if (stillLive.size > 0) {
+          timer = setTimeout(() => { void poll() }, 1500)
+        }
+      } catch {
+        // Ignore transient read errors while the sidecar restarts or drains.
+      }
+    }
+    void poll()
+    return () => {
+      alive = false
+      clearTimeout(timer)
+    }
+  }, [projectId, ingestionPollTick, refresh])
   const [dialog, open] = useState<BoardDialog>()
   const [stoppingDialogId, setStoppingDialogId] = useState<string | null>(null)
   const stoppingDialogRef = useRef<string | null>(null)
@@ -1298,26 +1615,46 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   }
 
   function importFiles(files?: Ticket[]) {
-    const readLocation = getNavLocation ?? (() => ({ projectId, documentId, navGen: 0 }))
-    const origin = readLocation()
-    work('Importing PDFs…', async () => {
-      const picked = files ?? await call<Ticket[]>('choosePDF')
+    work('Queueing PDFs…', async () => {
+      const picked = files ?? await pickPdfs()
       if (!picked.length) return
       await call('weights', { ocr, ocrModel })
-      const failures = []
-      let firstDocId = ''
-      for (const { ticket, name } of picked) {
-        try {
-          const saved = await call<{ id: string; documentId?: string }>('importPDF', { projectId, ticket, ocr, ocrModel })
-          firstDocId ||= saved.documentId ?? saved.id
-        } catch (reason) { failures.push(name + ' · ' + explain(reason)) }
+      const queued = await queueSourceIngestions({
+        projectId,
+        ocr,
+        ocrModel,
+        files: picked.map(({ ticket }) => ({ ticket, layout })),
+      })
+      for (const workflowId of queued.workflowIds) {
+        trackedWorkflowIdsRef.current.add(workflowId)
       }
-      if (shouldAutoSelectImportedDocument(origin, readLocation(), firstDocId)) {
-        select(firstDocId)
-      }
-      if (failures.length) return failures.join(' · ')
-      return picked.length === 1 ? 'PDF imported.' : picked.length + ' PDFs imported.'
+      setIngestions(current => {
+        const incoming = new Set(queued.ingestions.map(item => item.workflowId))
+        return [...queued.ingestions, ...current.filter(item => !incoming.has(item.workflowId))]
+      })
+      setIngestionPollTick(tick => tick + 1)
+      return picked.length === 1 ? 'PDF queued for import.' : `${picked.length} PDFs queued for import.`
     })
+  }
+
+  async function handleRetryIngestion(workflowId: string) {
+    const admitted = await call<{ kind: 'admitted'; workflowId: string } | { kind: 'replayed'; document: unknown }>(
+      'retrySourceIngestion',
+      { projectId, id: workflowId },
+    )
+    if (admitted.kind === 'admitted') {
+      trackedWorkflowIdsRef.current.add(admitted.workflowId)
+    } else {
+      refresh?.()
+    }
+    setIngestionPollTick(tick => tick + 1)
+  }
+
+  async function handleDismissIngestion(workflowId: string) {
+    await call('dismissSourceIngestion', { projectId, id: workflowId })
+    trackedWorkflowIdsRef.current.delete(workflowId)
+    setIngestions(current => current.filter(item => item.workflowId !== workflowId))
+    setIngestionPollTick(tick => tick + 1)
   }
 
   const receive = useEffectEvent((files: Ticket[]) => importFiles(files))
@@ -1418,10 +1755,20 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     })
   }
 
-  function reprocess(sourceRevisionId: string, useOcr: boolean, selectedOcr: OcrModel = ocrModel) {
+  function reprocess(
+    sourceRevisionId: string,
+    useOcr: boolean,
+    selectedOcr: OcrModel = ocrModel,
+    selectedLayout: SourceLayoutOption = reprocessLayout,
+  ) {
     work('Reading PDF…', async () => {
       await call('weights', { ocr: useOcr, ocrModel: selectedOcr })
-      await call<{ id: string; documentId?: string }>('reprocess', { id: sourceRevisionId, ocr: useOcr, ocrModel: selectedOcr })
+      await call<{ id: string; documentId?: string }>('reprocess', {
+        id: sourceRevisionId,
+        ocr: useOcr,
+        ocrModel: selectedOcr,
+        layout: selectedLayout,
+      })
       close()
       // Tab and selection stay keyed by stable documentId, so the open tab never drops on reprocess.
     })
@@ -1448,19 +1795,33 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     </div>
   )
 
-  function runs(entries: JobSummary[]) {
-    return (
-      <nav aria-label="Extractions" className="mt-3 divide-y divide-line">
-        {entries.map((j, i) => <button key={j.id}
-          className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 rounded-control px-2 py-3 text-left text-compact text-ink hover:bg-surface-muted"
-          onClick={() => selectJob(j)}>
-          <span className="min-w-0 flex-1 truncate font-semibold" title={j.inputs.sourceName}>{j.inputs.sourceName}</span>
-          <span className="text-ink-muted">{j.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} {entries.length - i} · {j.inputs.mode === 'sample' && 'Trial · '}<span className="capitalize">{jobStatus(j).toLowerCase()}</span></span>
-        </button>)}
-        {!entries.length && <p className="py-4 text-center text-compact text-ink-muted">No extractions yet.</p>}
-      </nav>
-    )
-  }
+  const layoutPicker = (
+    currentLayout: SourceLayoutOption,
+    onChangeLayout: (next: SourceLayoutOption) => void,
+    ariaLabel = 'Page layout',
+  ) => (
+    <label className="flex items-center gap-1.5 text-compact text-ink-muted">
+      <span>Page layout</span>
+      <select
+        aria-label={ariaLabel}
+        className="h-8 rounded-control border border-line-strong bg-surface px-2 text-compact text-ink"
+        value={currentLayout}
+        onChange={event => onChangeLayout(event.target.value as SourceLayoutOption)}
+      >
+        <option value="single">Single page</option>
+        <option value="spread">Two-page spread</option>
+      </select>
+    </label>
+  )
+
+  const canResumeBatch = useCallback(
+    (batch: BatchExtraction) =>
+      batch.members.some(member => {
+        const matched = jobs.find(j => j.id === member.extractionId)
+        return Boolean(matched && jobControls(matched).canResume)
+      }),
+    [jobs],
+  )
 
   const projectName = data.projects.find(p => p.id === projectId)!.name
 
@@ -1472,6 +1833,24 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       selectedSchemaId={selectedSchemaId}
       onSelectSchema={selectSchema}
       onSchemaDeleted={handleSchemaDeleted}
+      resource={routeProjectResource(route)}
+      onNavigate={(next, replace) => {
+        if (next.kind === 'document') {
+          const nextPanel: InspectorView = next.compare ? 'compare' : next.extractionId ? 'results' : 'chat'
+          setPanel(nextPanel)
+          setRailOpen(true)
+          onNavigate(next, replace, nextPanel)
+          return
+        }
+        onNavigate(next, replace)
+      }}
+      onResumeBatch={onResumeBatch}
+      canResumeBatch={canResumeBatch}
+      ingestions={ingestions}
+      onRetryIngestion={handleRetryIngestion}
+      onDismissIngestion={handleDismissIngestion}
+      onDeleteSource={onDeleteSourceDocument}
+      onDownloadSource={onDownloadSourceDocument}
       openDocument={docId => { setPanel('chat'); setRailOpen(true); select(docId) }}
       getNavLocation={readBoardLocation}
       onOpenTemplate={(extractionSchemaId, origin) => {
@@ -1481,7 +1860,11 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
         if (targetDoc) {
           setPanel('schema')
           setRailOpen(true)
-          select(targetDoc.documentId)
+          onNavigate(
+            { kind: 'document', projectContextId: projectId, sourceDocumentId: targetDoc.documentId },
+            false,
+            'schema',
+          )
         }
       }}
       onRunBatch={async (schemaRevisionId, sourceRevisionIds) => {
@@ -1489,16 +1872,19 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       }}
       onHome={onHome}
       onImport={() => importFiles()}
-      onReprocess={sourceRevId => open({ kind: 'reprocess', id: sourceRevId })}
+      onReprocess={sourceRevId => {
+        setReprocessLayout(layout)
+        open({ kind: 'reprocess', id: sourceRevId })
+      }}
       modelControls={
         <div className="mt-2 flex flex-wrap items-center justify-end gap-3 text-compact text-ink-muted">
+          {layoutPicker(layout, setLayout)}
           {localOcr}
           <Button size="sm" onClick={() => open({ kind: 'models' })}>
             PDF models{preparation?.state === 'downloading' && ' · ' + Math.floor(100 * preparation.bytes / preparation.total) + '%'}
           </Button>
         </div>
       }
-      runs={runs(jobs)}
     /> : <div className="flex h-full min-h-0 min-w-0 bg-canvas">
       {viewerSource.pdfId && (
         <Pdf
@@ -1553,7 +1939,8 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
             setPanel(nextJobId ? 'results' : 'chat')
             select(docId, nextJobId)
           }}
-          onOpenProject={() => select('')}
+          onOpenProject={() => onNavigate({ kind: 'project', projectContextId: projectId, tab: 'sources' })}
+          initialCompare={route.kind === 'document' ? (route.compare ?? null) : null}
           getNavLocation={readBoardLocation}
           registerBeforeExit={registerBeforeExit}
           admitting={isReviewLockedForAdmission({
@@ -1573,9 +1960,12 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       </Dialog>
     )}
     {dialog?.kind === 'reprocess' && (
-      <Dialog title="Reprocess PDF" close={close} confirm={{ label: 'Reprocess', run: () => reprocess(dialog.id, ocr) }}>
+      <Dialog title="Reprocess PDF" close={close} confirm={{ label: 'Reprocess', run: () => reprocess(dialog.id, ocr, ocrModel, reprocessLayout) }}>
         <p>Read the local copy of {sources.find(s => s.id === dialog.id)?.name} again. Previous extractions will keep their original sources.</p>
-        {localOcr}
+        <div className="flex flex-wrap items-center gap-3">
+          {layoutPicker(reprocessLayout, setReprocessLayout, 'Reprocess page layout')}
+          {localOcr}
+        </div>
       </Dialog>
     )}
     {dialog?.kind === 'resume' && (
@@ -1619,9 +2009,14 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
 
 export default function App() {
   const [data, setData] = useState<DesktopWorkspaceState>()
-  const [projectId, setProject] = useState('')
-  const [documentId, setDocument] = useState('')
-  const [jobId, setJob] = useState('')
+  const [history, setHistory] = useState<RouteHistoryState>(() => createRouteHistory())
+  const historyRef = useRef(history)
+  historyRef.current = history
+  const activeEntry = currentRouteEntry(history)
+  const route = activeEntry.route
+  const projectId = routeProjectId(route)
+  const documentId = routeDocumentId(route)
+  const jobId = routeExtractionId(route)
   const navGenRef = useRef(0)
   const currentLocationRef = useRef({ projectId, documentId })
   currentLocationRef.current = { projectId, documentId }
@@ -1631,6 +2026,21 @@ export default function App() {
     navGen: navGenRef.current,
   }), [])
   const [dialog, open] = useState<'connections' | 'archive'>()
+  const [batchConsent, setBatchConsent] = useState<{
+    summary: BatchConsentSummary
+    resolve: (result: BatchConsentResolution) => void
+  } | null>(null)
+  const batchConsentResolveRef = useRef<((result: BatchConsentResolution) => void) | null>(null)
+  batchConsentResolveRef.current = batchConsent?.resolve ?? null
+  useEffect(() => () => {
+    batchConsentResolveRef.current?.({ confirmed: false, confirmedUnknown: false, switchToCurrentTarget: false })
+  }, [])
+  const lastBatchResumeDecisionRef = useRef<{
+    batchId: string
+    confirmedUnknown: boolean
+    switchToCurrentTarget: boolean
+  } | null>(null)
+  const reprocessDefaultsRef = useRef<{ ocr: boolean; ocrModel?: OcrModel }>({ ocr: false })
   const [wizardOpen, setWizardOpen] = useState(false)
   const [wizardDismissed, setWizardDismissed] = useState(false)
   const [column, setColumn] = useState<HTMLDivElement | null>(null)
@@ -1758,9 +2168,10 @@ export default function App() {
         }
         const next = await call<DesktopWorkspaceState>('state', projectId ? { projectId } : {})
         if (!alive) return
-        if (projectId && !next.projects.some(p => p.id === projectId)) {
+        const liveIds = new Set(next.projects.map(p => p.id))
+        if (projectId && !liveIds.has(projectId)) {
           navGenRef.current += 1
-          setProject(''); setDocument(''); setJob('')
+          setHistory(current => pruneDeletedProject(current, liveIds))
         }
         setData(next)
         active = next.active || !!next.codexRuntime?.inUse
@@ -1772,10 +2183,47 @@ export default function App() {
   }, [projectId, revision, busy])
   const dataRef = useRef(data)
   useLayoutEffect(() => { dataRef.current = data }, [data])
+  const confirmBatchAction = useCallback(async (action: BatchActionConfirmation): Promise<boolean> => {
+    const ws = dataRef.current
+    if (!ws) return false
+    const summary = buildBatchConsentSummary(action, ws)
+    const resolution = await new Promise<BatchConsentResolution>(resolve => {
+      setBatchConsent(current => {
+        current?.resolve({ confirmed: false, confirmedUnknown: false, switchToCurrentTarget: false })
+        return { summary, resolve }
+      })
+    })
+    setBatchConsent(null)
+    if (action.kind === 'resume' && summary.batchId && resolution.confirmed) {
+      lastBatchResumeDecisionRef.current = {
+        batchId: summary.batchId,
+        confirmedUnknown: resolution.confirmedUnknown,
+        switchToCurrentTarget: resolution.switchToCurrentTarget,
+      }
+    }
+    return resolution.confirmed
+  }, [])
   const durableApi = useMemo(
     () => createDesktopDurableApi(call, {
       onMutate: () => update(v => v + 1),
       getWorkspace: () => dataRef.current,
+    }),
+    [],
+  )
+  const batchApi = useMemo(
+    () => createDesktopBatchApi(call, {
+      onMutate: () => update(v => v + 1),
+      getWorkspace: () => dataRef.current,
+      confirmBatchAction,
+      getDurableApi: () => durableApi,
+    }),
+    [confirmBatchAction, durableApi],
+  )
+  const projectApi = useMemo(
+    () => createDesktopProjectApi(call, {
+      onMutate: () => update(v => v + 1),
+      getWorkspace: () => dataRef.current,
+      getReprocessDefaults: () => reprocessDefaultsRef.current,
     }),
     [],
   )
@@ -1785,54 +2233,141 @@ export default function App() {
   if (archive?.recovery || archive?.restart) return panel
   if (!data) return <main className="grid h-dvh place-content-center gap-2 text-secondary"><p>{error || 'Opening archive…'}</p>{error && <Button onClick={() => update(v => v + 1)}>Retry</Button>}</main>
   const project = data.projects.find(p => p.id === projectId)
-  const commitSelect = (nextDocumentId = '', nextJobId = '') => {
+
+  const applyRouteEntry = (next: NavigableRoute, replace = false, panelPref?: InspectorView) => {
+    const prevProjectId = routeProjectId(currentRouteEntry(historyRef.current).route)
     appNavSeqRef.current += 1
     navGenRef.current += 1
-    currentLocationRef.current = { projectId: currentLocationRef.current.projectId, documentId: nextDocumentId }
-    setDocument(nextDocumentId)
-    setJob(nextJobId)
+    currentLocationRef.current = {
+      projectId: routeProjectId(next),
+      documentId: routeDocumentId(next),
+    }
+    setHistory(current => pushRoute(current, { route: next, ...(panelPref ? { panel: panelPref } : {}) }, replace))
+    if (routeProjectId(next) !== prevProjectId) {
+      open(undefined); setError(''); setNotice('')
+    }
+  }
+  const navigateTo = (next: NavigableRoute, replace = false, panelPref?: InspectorView) => {
+    const current = currentRouteEntry(historyRef.current).route
+    if (isLeavingDocumentRoute(current, next)) {
+      guardNavigation(() => applyRouteEntry(next, replace, panelPref))
+      return
+    }
+    applyRouteEntry(next, replace, panelPref)
+  }
+  const commitSelect = (nextDocumentId = '', nextJobId = '') => {
+    const activeProjectId = currentLocationRef.current.projectId
+    if (!activeProjectId) return
+    const next: NavigableRoute = nextDocumentId
+      ? {
+          kind: 'document',
+          projectContextId: activeProjectId,
+          sourceDocumentId: nextDocumentId,
+          ...(nextJobId ? { extractionId: nextJobId } : {}),
+        }
+      : { kind: 'project', projectContextId: activeProjectId, tab: 'sources' }
+    applyRouteEntry(next)
   }
   const select = (nextDocumentId = '', nextJobId = '') => {
-    const activeDocumentId = currentLocationRef.current.documentId
-    const switchingDocument = Boolean(activeDocumentId && nextDocumentId !== activeDocumentId)
-    const switchingSelectedJob = Boolean(activeDocumentId && jobId && nextJobId !== jobId)
-    if (switchingDocument || switchingSelectedJob) {
-      guardNavigation(() => commitSelect(nextDocumentId, nextJobId))
-      return
-    }
-    commitSelect(nextDocumentId, nextJobId)
+    const activeProjectId = currentLocationRef.current.projectId
+    if (!activeProjectId) return
+    const next: NavigableRoute = nextDocumentId
+      ? {
+          kind: 'document',
+          projectContextId: activeProjectId,
+          sourceDocumentId: nextDocumentId,
+          ...(nextJobId ? { extractionId: nextJobId } : {}),
+        }
+      : { kind: 'project', projectContextId: activeProjectId, tab: 'sources' }
+    navigateTo(next)
   }
   const commitChoose = (id: string, nextDocumentId = '') => {
-    appNavSeqRef.current += 1
-    navGenRef.current += 1
-    currentLocationRef.current = { projectId: id, documentId: nextDocumentId }
-    setProject(id)
-    setDocument(nextDocumentId)
-    setJob('')
-    open(undefined); setError(''); setNotice('')
+    const next: NavigableRoute = !id
+      ? { kind: 'root' }
+      : nextDocumentId
+        ? { kind: 'document', projectContextId: id, sourceDocumentId: nextDocumentId }
+        : { kind: 'project', projectContextId: id, tab: 'sources' }
+    applyRouteEntry(next)
   }
   const choose = (id: string, nextDocumentId = '') => {
-    const { projectId: activeProjectId, documentId: activeDocumentId } = currentLocationRef.current
-    if (activeDocumentId && (id !== activeProjectId || nextDocumentId !== activeDocumentId)) {
-      guardNavigation(() => commitChoose(id, nextDocumentId))
+    const next: NavigableRoute = !id
+      ? { kind: 'root' }
+      : nextDocumentId
+        ? { kind: 'document', projectContextId: id, sourceDocumentId: nextDocumentId }
+        : { kind: 'project', projectContextId: id, tab: 'sources' }
+    navigateTo(next)
+  }
+  const stepHistory = (direction: 'back' | 'forward') => {
+    const snapshot = historyRef.current
+    const preview = direction === 'back' ? goBack(snapshot) : goForward(snapshot)
+    if (preview === snapshot) return
+    const current = currentRouteEntry(snapshot).route
+    const previewTarget = currentRouteEntry(preview).route
+    const commit = () => {
+      const latest = historyRef.current
+      const nextHistory = direction === 'back' ? goBack(latest) : goForward(latest)
+      if (nextHistory === latest) return
+      const nextTarget = currentRouteEntry(nextHistory).route
+      appNavSeqRef.current += 1
+      navGenRef.current += 1
+      currentLocationRef.current = {
+        projectId: routeProjectId(nextTarget),
+        documentId: routeDocumentId(nextTarget),
+      }
+      setHistory(nextHistory)
+    }
+    if (isLeavingDocumentRoute(current, previewTarget)) {
+      guardNavigation(commit)
       return
     }
-    commitChoose(id, nextDocumentId)
+    commit()
   }
   const confirmShellNavigation = async (next: NavigableRoute): Promise<boolean> => {
-    const leavingDocument = Boolean(
-      documentId
-      && (next.kind !== 'document'
-        || next.projectContextId !== projectId
-        || next.sourceDocumentId !== documentId),
-    )
-    if (!leavingDocument) return true
+    const current = currentRouteEntry(historyRef.current).route
+    if (!isLeavingDocumentRoute(current, next)) return true
     try {
       await navigateWithFlush(beforeExitRef.current, () => {})
       return true
     } catch (reason) {
       setError(explainDesktopError(reason))
       return false
+    }
+  }
+  const handleDeleteSourceDocument = async (sourceDocumentId: string) => {
+    if (!projectId) return
+    await projectApi.deleteSourceDocument(projectId, sourceDocumentId)
+    setHistory(current => pruneDeletedDocument(current, projectId, sourceDocumentId))
+    refresh()
+  }
+  const handleDownloadSourceDocument = async (sourceDocumentId: string, name: string) => {
+    if (!projectId) return
+    await projectApi.downloadSource(projectId, sourceDocumentId, name)
+  }
+  const handleResumeBatch = async (batch: BatchExtraction) => {
+    const ws = dataRef.current
+    if (!ws) return
+    const currentTarget = destination(ws, 'extract')
+    const decision =
+      lastBatchResumeDecisionRef.current?.batchId === batch.batchExtractionId
+        ? lastBatchResumeDecisionRef.current
+        : { confirmedUnknown: false, switchToCurrentTarget: false }
+    lastBatchResumeDecisionRef.current = null
+    const memberIds = new Set(batch.members.map(m => m.extractionId))
+    const resumable = ws.jobs.filter(j => memberIds.has(j.id) && jobControls(j).canResume)
+    try {
+      for (const memberJob of resumable) {
+        const targetMismatch = !sameTarget(currentTarget, memberJob.inputs.target)
+        const replacementTarget = decision.switchToCurrentTarget && targetMismatch && currentTarget
+          ? currentTarget
+          : undefined
+        await call('resume', buildResumeConsentParams(
+          memberJob.id,
+          decision.confirmedUnknown ? memberJob.unknown : 0,
+          replacementTarget,
+        ))
+      }
+    } finally {
+      refresh()
     }
   }
   const connect = () => { setError(''); setNotice(''); open('connections') }
@@ -1846,28 +2381,80 @@ export default function App() {
       <Button onClick={() => void quitWithFlush(beforeExitRef.current, () => call('exit')).catch(e => setError(explainDesktopError(e)))}>Quit FREE</Button>
     </ProfileMenu>
   )
-  return <DurableApiProvider api={durableApi}>
-    <Session.Provider value={{ data, busy, error, notice, work, refresh, connect, applyCodexRuntime, hardware, hardwareLoading, refreshHardware }}>
-      <Shell panels={<div ref={setColumn} data-project-chat className="relative flex min-h-0 shrink-0" />}
-        data={data} projectId={projectId} documentId={documentId} onProject={commitChoose} onBeforeNavigate={confirmShellNavigation}
-        onSupersedeNavigation={cancelPendingAppNavigation} onRegisterCancelNavigation={registerCancelShellNavigation} onConfigure={connect}
-        session={!data.connections.length ? <div className="min-w-0 flex-1">
-          {!data.projects.length && <button className="mb-3 cursor-pointer text-secondary font-semibold text-accent"
-            onClick={connect} title="Sign in with Codex or configure an API key connection.">Configure Codex</button>}
-          {settings}
-        </div> : settings}>
-        {active => project && data.projectId === projectId ? <Board key={project.id} activeDocumentId={active} column={column}
-          projectId={project.id} documentId={documentId} jobId={jobId} select={select} commitSelect={commitSelect} guardNavigation={guardNavigation} ensureBeforeExit={ensureBeforeExit} getNavLocation={getNavLocation} onHome={() => choose('')}
-          onOpenWizard={openWizard} registerBeforeExit={registerBeforeExit}
-        /> : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
-      </Shell>
-      {!dialog && !showWizard && (busy || error || notice) && <div className="fixed bottom-4 left-1/2 z-40 max-w-lg -translate-x-1/2">
-        <Toast message={busy || (error ? <span role="alert" className="text-danger">{error}</span> : notice)}
-          action={busy ? undefined : { label: 'Dismiss', onAction: () => { setError(''); setNotice('') } }} />
-      </div>}
-      {dialog === 'archive' && panel}
-      {dialog === 'connections' && <Dialog title="Configure models" close={() => open(undefined)}><Connections /></Dialog>}
-      {showWizard && <SetupWizard onClose={() => { setWizardOpen(false); setWizardDismissed(true) }} />}
-    </Session.Provider>
-  </DurableApiProvider>
+  return (
+    <DurableApiProvider api={durableApi}>
+      <BatchApiProvider api={batchApi}>
+        <ProjectApiProvider api={projectApi}>
+          <Session.Provider value={{ data, busy, error, notice, work, refresh, connect, applyCodexRuntime, hardware, hardwareLoading, refreshHardware }}>
+            <Shell
+              panels={<div ref={setColumn} data-project-chat className="relative flex min-h-0 shrink-0" />}
+              data={data}
+              projectId={projectId}
+              documentId={documentId}
+              route={route}
+              onProject={commitChoose}
+              onNavigate={applyRouteEntry}
+              canBack={canGoBack(history)}
+              canForward={canGoForward(history)}
+              onBack={() => stepHistory('back')}
+              onForward={() => stepHistory('forward')}
+              onBeforeNavigate={confirmShellNavigation}
+              onSupersedeNavigation={cancelPendingAppNavigation}
+              onRegisterCancelNavigation={registerCancelShellNavigation}
+              onConfigure={connect}
+              session={!data.connections.length ? <div className="min-w-0 flex-1">
+                {!data.projects.length && <button className="mb-3 cursor-pointer text-secondary font-semibold text-accent"
+                  onClick={connect} title="Sign in with Codex or configure an API key connection.">Configure Codex</button>}
+                {settings}
+              </div> : settings}
+            >
+              {active => project && data.projectId === projectId ? (
+                <Board
+                  key={project.id}
+                  activeDocumentId={active}
+                  column={column}
+                  projectId={project.id}
+                  route={route}
+                  preferredPanel={activeEntry.panel}
+                  documentId={documentId}
+                  jobId={jobId}
+                  select={select}
+                  commitSelect={commitSelect}
+                  onNavigate={navigateTo}
+                  onDeleteSourceDocument={handleDeleteSourceDocument}
+                  onDownloadSourceDocument={handleDownloadSourceDocument}
+                  onResumeBatch={handleResumeBatch}
+                  guardNavigation={guardNavigation}
+                  ensureBeforeExit={ensureBeforeExit}
+                  getNavLocation={getNavLocation}
+                  onHome={() => choose('')}
+                  onOpenWizard={openWizard}
+                  registerBeforeExit={registerBeforeExit}
+                  onReprocessDefaultsChange={defaults => { reprocessDefaultsRef.current = defaults }}
+                />
+              ) : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
+            </Shell>
+            {!dialog && !batchConsent && !showWizard && (busy || error || notice) && (
+              <div className="fixed bottom-4 left-1/2 z-40 max-w-lg -translate-x-1/2">
+                <Toast
+                  message={busy || (error ? <span role="alert" className="text-danger">{error}</span> : notice)}
+                  action={busy ? undefined : { label: 'Dismiss', onAction: () => { setError(''); setNotice('') } }}
+                />
+              </div>
+            )}
+            {dialog === 'archive' && panel}
+            {dialog === 'connections' && <Dialog title="Configure models" close={() => open(undefined)}><Connections /></Dialog>}
+            {batchConsent && (
+              <BatchConsentDialog
+                summary={batchConsent.summary}
+                currentTarget={destination(data, 'extract')}
+                onResolve={batchConsent.resolve}
+              />
+            )}
+            {showWizard && <SetupWizard onClose={() => { setWizardOpen(false); setWizardDismissed(true) }} />}
+          </Session.Provider>
+        </ProjectApiProvider>
+      </BatchApiProvider>
+    </DurableApiProvider>
+  )
 }

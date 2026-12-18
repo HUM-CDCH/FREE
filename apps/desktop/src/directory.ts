@@ -27,6 +27,9 @@ export type SchemaStatusSummary = {
 export type DirectoryProject = {
   id: string
   name: string
+  createdAt: string
+  pinned: boolean
+  pinnedAt: string | null
   sourceDocumentCount: number
   summary: Summary
   schemaSummaries?: SchemaStatusSummary[]
@@ -56,16 +59,32 @@ function phaseOf(
 }
 
 export function directory(db: DatabaseSync) {
-  const projects: DirectoryProject[] = db.prepare('SELECT id, name FROM project ORDER BY rowid').all().map(row => ({
-    id: String(row.id), name: String(row.name), sourceDocumentCount: 0,
-    summary: {
-      phase: 'upload', extractionCount: 0, extractedSourceDocumentCount: 0,
-      reviewedSourceDocumentCount: 0, staleSourceDocumentCount: 0, pendingExtractionSourceDocumentCount: 0,
-      defaultExtractionSchemaId: null, currentSchemaRevisionId: null, schemaStabilised: false,
-      currentSchemaRevisionReviewed: false, runningBatch: null,
-    },
-    schemaSummaries: [],
-  }))
+  const hasPins = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_pin'").get()
+  const pinMap = new Map<string, string>()
+  if (hasPins) {
+    for (const row of db.prepare('SELECT projectId, pinnedAt FROM project_pin').all()) {
+      pinMap.set(String(row.projectId), String(row.pinnedAt))
+    }
+  }
+  const projects: DirectoryProject[] = db.prepare('SELECT id, name, createdAt FROM project ORDER BY rowid').all().map(row => {
+    const id = String(row.id)
+    const pinnedAt = pinMap.get(id) ?? null
+    return {
+      id,
+      name: String(row.name),
+      createdAt: String(row.createdAt ?? ''),
+      pinned: pinnedAt !== null,
+      pinnedAt,
+      sourceDocumentCount: 0,
+      summary: {
+        phase: 'upload', extractionCount: 0, extractedSourceDocumentCount: 0,
+        reviewedSourceDocumentCount: 0, staleSourceDocumentCount: 0, pendingExtractionSourceDocumentCount: 0,
+        defaultExtractionSchemaId: null, currentSchemaRevisionId: null, schemaStabilised: false,
+        currentSchemaRevisionReviewed: false, runningBatch: null,
+      },
+      schemaSummaries: [],
+    }
+  })
   const index = new Map(projects.map(project => [project.id, {
     project,
     batches: new Map<string, { active: boolean; progress: Batch }>(),
@@ -115,7 +134,7 @@ export function directory(db: DatabaseSync) {
     }>
   }>()
   const projectSources = db.prepare(`
-    SELECT d.projectId,d.name,d.id AS documentId,s.id
+    SELECT d.projectId,d.name,d.id AS documentId,d.createdAt,d.pageCount,s.id
     FROM document d JOIN source_revision s ON s.ordinal=(
       SELECT max(ordinal) FROM source_revision WHERE documentId=d.id)
     ORDER BY d.rowid`).all().map(row => {
@@ -127,7 +146,14 @@ export function directory(db: DatabaseSync) {
       current: id,
       newestByTemplate: new Map(),
     })
-    return { projectId, documentId, id, name: displayName(String(row.name)) }
+    return {
+      projectId,
+      documentId,
+      id,
+      name: displayName(String(row.name)),
+      createdAt: String(row.createdAt ?? ''),
+      pageCount: Number(row.pageCount ?? 0),
+    }
   })
 
   const hasReviews = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='finalization'").get()

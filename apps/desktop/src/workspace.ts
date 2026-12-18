@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
+import { BATCH_EXTRACTION_SELECTION_LIMIT } from 'extraction/batch'
 import { isRecord, recordScopeSchema } from 'extraction/schema'
 import type { ParsedDocument } from 'extraction/parsed-document'
 import { CHAT_OFFER_LIMIT, chatHistorySchema, chatViewSchema } from '../../studio/shared/schemaChat.contract.ts'
 import { extractionSchemaNameLimit } from '../../studio/shared/schemaRevision.contract.ts'
+import { MAX_NAMED_INGESTIONS } from '../../studio/shared/sourceDocumentIngestion.contract.ts'
+import { BatchStore } from './batch.ts'
 import { DefinitionStore, assertSchemaDefinitionSize, parseDraft, sourceCoverageSchema } from './definition.ts'
 import { COMPARE_PAGES_LIMIT, DurableStore } from './durable.ts'
 import { correctionSourceContext } from './durable-helpers.ts'
@@ -15,7 +18,8 @@ import { preferencesDdl } from './archive.ts'
 import type { CodexRuntimeManager } from './codex-runtime.ts'
 import { containsAuthUrl, httpBaseUrl, pinnedTarget, sameModelConfig, type Connections, type ModelConfig, type Spec, type Target } from './connections.ts'
 import type { Engine, Request } from './engine.ts'
-import { displayName, type Library, type Source } from './library.ts'
+import { IngestionQueue, MAX_QUEUED_INGESTIONS_PER_CALL } from './ingestion.ts'
+import { displayName, normalizeSourceLayout, type Library, type Source } from './library.ts'
 import { OCR_MODELS, type OcrModel } from './models.ts'
 import type { ComponentInventory, Preparation } from './preparation.ts'
 import {
@@ -37,8 +41,19 @@ const name = z.string().trim().min(1).max(1000)
 const pair = byId.extend({ version, revision })
 const device = z.object({ model: z.string(), device: z.string(), version: z.string().optional(), fallback: z.string().optional() })
 const info = z.object({ layout: device.optional(), ocr: device.nullish(), incompletePages: z.array(version).default([]) })
-function visible({ id, documentId, projectId, name, generation, sha256, digest, info: data }: Source) {
-  return { id, documentId, projectId, name: displayName(name), generation, sha256, digest, info: info.parse(data) }
+function visible({ id, documentId, projectId, name, createdAt, pageCount, generation, sha256, digest, info: data }: Source) {
+  return {
+    id,
+    documentId,
+    projectId,
+    name: displayName(name),
+    createdAt,
+    pageCount,
+    generation,
+    sha256,
+    digest,
+    info: info.parse(data),
+  }
 }
 
 const summary = z.object({
@@ -69,6 +84,7 @@ export type WorkspacePreferences = {
   wizardNeeded: boolean
 }
 export const ocrModelSchema = z.enum(OCR_MODELS)
+const sourceLayoutSchema = z.enum(['single', 'spread', 'pages', 'spreads'])
 const componentKindSchema = z.enum(['layout', 'ocr', 'surya', 'cuda'])
 const setupWizardPatch = z.strictObject({ completed: z.boolean().optional(), skipped: z.boolean().optional() })
 const setPreferencesSchema = z.strictObject({ setupWizard: setupWizardPatch.optional(), ocrModel: ocrModelSchema.nullish() })
@@ -286,6 +302,89 @@ const exportParams = z.union([
     choices: exportChoicesSchema.optional(),
   }),
 ])
+const listProjectExtractionsParams = z.strictObject({
+  projectId: uuid,
+  limit: z.int().min(1).max(200).optional(),
+})
+const openBatchExtractionParams = z.strictObject({
+  projectId: uuid,
+  schemaRevisionId: uuid,
+  strategy: z.enum(['ARTICLE', 'CATALOG']),
+  sourceDocumentIds: z.array(uuid).max(500),
+  force: z.boolean().optional(),
+  trial: z.boolean().optional(),
+  method: z.unknown().optional(),
+  startPage: version.nullish(),
+  catalogConcurrency: z.int().min(1).max(4).optional(),
+  target: pinnedTarget,
+  extractToken: uuid.optional(),
+})
+const estimateBatchExtractionParams = z.strictObject({
+  projectId: uuid,
+  schemaRevisionId: uuid,
+  sourceDocumentIds: z.array(uuid).max(500),
+  strategy: z.enum(['ARTICLE', 'CATALOG']).optional(),
+  force: z.boolean().optional(),
+})
+const compareBatchExtractionsParams = z.union([
+  z.strictObject({
+    projectId: uuid,
+    baselineBatchId: uuid,
+    targetBatchId: uuid,
+  }),
+  z.strictObject({
+    projectId: uuid,
+    leftBatchId: uuid,
+    rightBatchId: uuid,
+  }),
+])
+const exportBatchParams = z.strictObject({
+  batchExtractionId: uuid,
+  projectId: uuid.optional(),
+  format: exportFormatSchema,
+  filename: z.string().min(1).max(255).optional(),
+  choices: exportChoicesSchema.optional(),
+  members: z
+    .array(
+      z.strictObject({
+        extractionId: uuid,
+        snapshotVersion: version.optional(),
+        feedbackVersion: revision.optional(),
+      }),
+    )
+    .max(BATCH_EXTRACTION_SELECTION_LIMIT)
+    .optional(),
+})
+const toggleProjectPinParams = z.strictObject({
+  projectId: uuid,
+  pinned: z.boolean().optional(),
+})
+const sourceDocumentRefParams = z.strictObject({
+  projectId: uuid,
+  sourceDocumentId: uuid,
+})
+const queueSourceIngestionsParams = z.strictObject({
+  projectId: uuid,
+  ocr: z.boolean(),
+  ocrModel: ocrModelSchema.nullish(),
+  files: z
+    .array(
+      z.strictObject({
+        path: z.string().min(1),
+        layout: sourceLayoutSchema.nullish(),
+      }),
+    )
+    .min(1)
+    .max(MAX_QUEUED_INGESTIONS_PER_CALL),
+})
+const listSourceIngestionsParams = z.strictObject({
+  projectId: uuid,
+  workflowIds: z.array(z.string().min(1)).max(MAX_NAMED_INGESTIONS).optional(),
+})
+const sourceIngestionIdParams = z.union([
+  z.strictObject({ projectId: uuid, id: uuid }),
+  z.strictObject({ projectId: uuid, workflowId: uuid }),
+])
 const OPERATION_TIMEOUT_MS = 600_000
 const CORRECTION_PIN_TTL_MS = 60_000
 const CORRECTION_PIN_MAX_ENTRIES = 64
@@ -308,6 +407,8 @@ export class Workspace {
   private readonly definitions: DefinitionStore
   private readonly chat: ProjectChatStore
   private readonly durable: DurableStore
+  private readonly batches: BatchStore
+  private readonly ingestions: IngestionQueue
   private readonly assistant: SchemaAssistant
   private readonly activeOps = new Map<string, AbortController>()
   private readonly correctionPins = new Map<
@@ -380,6 +481,9 @@ export class Workspace {
     this.definitions = new DefinitionStore(q)
     this.chat = new ProjectChatStore(q, (text) => this.containsSensitiveSync(text))
     this.durable = new DurableStore(q)
+    this.batches = new BatchStore(q, library, this.definitions, this.durable, engine)
+    this.ingestions = new IngestionQueue(q, library, texts => this.containsSensitiveInAsync(texts))
+    this.ingestions.recover()
     this.assistant = new SchemaAssistant({
       documentMarkdown: (sourceRevisionId) => {
         try { return this.library.documentMarkdown(sourceRevisionId) }
@@ -821,6 +925,7 @@ export class Workspace {
   private active() {
     return this.pending.size > 0 ||
       this.activeOps.size > 0 ||
+      this.ingestions.isBusy() ||
       this.preparation?.read()?.state === 'downloading' ||
       this.codexRuntime?.isBusy() === true ||
       !!this.q.db.prepare("SELECT 1 FROM job WHERE state IN ('running','queued') LIMIT 1").get()
@@ -908,6 +1013,7 @@ export class Workspace {
         const opsDone = Promise.allSettled([...this.cancellable])
         return this.drain ??= Promise.allSettled([
           this.engine.drain(),
+          this.ingestions.drain(),
           this.preparation?.finish(),
           this.codexAuth?.dispose(),
           this.codexRuntime?.drain(),
@@ -928,11 +1034,22 @@ export class Workspace {
         if (this.drain) {
           await this.drain.catch(() => {})
           this.engine.reopen()
+          this.ingestions.reopen()
         }
         this.drain = undefined
         this.closing = false
         return null
       case 'pdf': return this.library.source(byId.parse(params).id).pdf
+      case 'sourcePdfInfo': {
+        const { projectId, sourceDocumentId } = sourceDocumentRefParams.parse(params)
+        this.assertProject(projectId)
+        try {
+          const source = this.library.sourceByDocument(projectId, sourceDocumentId, true)
+          return { path: source.pdf, name: displayName(source.name) }
+        } catch {
+          throw Error('invalid_source')
+        }
+      }
       case 'markdown': {
         const { id, page } = byId.extend({ page: version.max(2000) }).parse(params)
         try { return this.library.markdown(id, page) }
@@ -983,6 +1100,29 @@ export class Workspace {
       case 'comparePages': {
         const { extractionIds } = comparePagesParams.parse(params)
         return this.durable.comparePages(extractionIds)
+      }
+      case 'listProjectExtractions': {
+        const p = listProjectExtractionsParams.parse(params)
+        return this.batches.listProjectExtractions(p.projectId, p.limit)
+      }
+      case 'estimateBatchExtraction': {
+        const p = estimateBatchExtractionParams.parse(params)
+        return this.batches.estimateBatchExtraction(p)
+      }
+      case 'compareBatchExtractions': {
+        const p = compareBatchExtractionsParams.parse(params)
+        return this.batches.compareBatchExtractions(
+          'baselineBatchId' in p
+            ? p
+            : { projectId: p.projectId, baselineBatchId: p.leftBatchId, targetBatchId: p.rightBatchId },
+        )
+      }
+      case 'listProjectPins':
+        empty.parse(params)
+        return this.batches.listProjectPins()
+      case 'listSourceIngestions': {
+        const p = listSourceIngestionsParams.parse(params)
+        return this.ingestions.list(p.projectId, p.workflowIds)
       }
       case 'review': {
         const p = pair.partial({ version: true, revision: true }).parse(params)
@@ -1508,15 +1648,122 @@ export class Workspace {
         engine.pruneAdmissionPins()
         return deleted
       }
-      case 'importPDF': {
-        const p = z.strictObject({ projectId: uuid, path: z.string().min(1), ocr: z.boolean(), ocrModel: ocrModelSchema.nullish() }).parse(params)
+      case 'deleteSourceDocument': {
+        const p = sourceDocumentRefParams.parse(params)
+        library.deleteSourceDocument(p.projectId, p.sourceDocumentId)
+        engine.pruneAdmissionPins()
+        return null
+      }
+      case 'toggleProjectPin': {
+        const p = toggleProjectPinParams.parse(params)
+        return this.batches.toggleProjectPin(p.projectId, p.pinned)
+      }
+      case 'queueSourceIngestions': {
+        const p = queueSourceIngestionsParams.parse(params)
         const ocrModel = p.ocrModel ?? this.readPreferences(this.preparation?.inventory() ?? []).ocrModel
-        return library.importPDF(p.projectId, p.path, p.ocr, ocrModel).then(visible)
+        return this.ingestions.queue(p.projectId, p.files, p.ocr, ocrModel)
+      }
+      case 'retrySourceIngestion': {
+        const p = sourceIngestionIdParams.parse(params)
+        return this.ingestions.retry(p.projectId, 'id' in p ? p.id : p.workflowId)
+      }
+      case 'dismissSourceIngestion': {
+        const p = sourceIngestionIdParams.parse(params)
+        return this.ingestions.dismiss(p.projectId, 'id' in p ? p.id : p.workflowId)
+      }
+      case 'openBatchExtraction': {
+        const p = openBatchExtractionParams.parse(params)
+        this.consent(p.target)
+        let pin: ReturnType<Workspace['consumeExtractPin']> | undefined
+        if (p.extractToken !== undefined) {
+          pin = this.consumeExtractPin(p.extractToken)
+          if (
+            !isDeepStrictEqual(connections.effective('extract'), pin.extractTarget) ||
+            !isDeepStrictEqual(p.target, pin.extractTarget)
+          ) {
+            throw Error('connection_changed')
+          }
+          if (
+            pin.extractTarget?.provider === 'codex-cli' &&
+            pin.codexAuthEpoch !== undefined &&
+            pin.codexAuthEpoch !== connections.getCodexAuthEpoch()
+          ) {
+            throw Error('connection_changed')
+          }
+        }
+        const batchInput = {
+          projectId: p.projectId,
+          schemaRevisionId: p.schemaRevisionId,
+          strategy: p.strategy,
+          sourceDocumentIds: p.sourceDocumentIds,
+          force: p.force,
+          trial: p.trial,
+          method: p.method,
+          startPage: p.startPage,
+          catalogConcurrency: p.catalogConcurrency,
+          target: p.target,
+        }
+        if (p.target.credential === 'remembered') {
+          return (async () => {
+            const initialConfig = await connections.load(p.target)
+            this.consent(p.target)
+            if (pin) {
+              if (!isDeepStrictEqual(connections.effective('extract'), pin.extractTarget)) {
+                throw Error('connection_changed')
+              }
+              if (pin.extractConfig && !sameModelConfig(initialConfig, pin.extractConfig)) {
+                throw Error('connection_changed')
+              }
+            }
+            return this.batches.openBatchExtraction(batchInput, initialConfig, pin?.codexAccountFingerprint)
+          })()
+        }
+        if (pin?.extractConfig) {
+          const liveSnap = connections.snapshotConfig(p.target)
+          if (!liveSnap || !sameModelConfig(liveSnap, pin.extractConfig)) {
+            throw Error('connection_changed')
+          }
+        }
+        return this.batches.openBatchExtraction(batchInput, undefined, pin?.codexAccountFingerprint)
+      }
+      case 'exportBatch': {
+        const p = exportBatchParams.parse(params)
+        return this.batches
+          .exportBatch({
+            batchExtractionId: p.batchExtractionId,
+            projectId: p.projectId,
+            format: p.format,
+            choices: p.choices,
+            members: p.members,
+            name: p.filename,
+          })
+          .then(payload => Buffer.from(payload.bytes).toString('base64'))
+      }
+      case 'importPDF': {
+        const p = z
+          .strictObject({
+            projectId: uuid,
+            path: z.string().min(1),
+            ocr: z.boolean(),
+            ocrModel: ocrModelSchema.nullish(),
+            layout: sourceLayoutSchema.nullish(),
+          })
+          .parse(params)
+        const ocrModel = p.ocrModel ?? this.readPreferences(this.preparation?.inventory() ?? []).ocrModel
+        const layout = p.layout != null ? normalizeSourceLayout(p.layout) : undefined
+        return library.importPDF(p.projectId, p.path, p.ocr, ocrModel, layout).then(visible)
       }
       case 'reprocess': {
-        const p = byId.extend({ ocr: z.boolean(), ocrModel: ocrModelSchema.nullish() }).parse(params)
+        const p = byId
+          .extend({
+            ocr: z.boolean(),
+            ocrModel: ocrModelSchema.nullish(),
+            layout: sourceLayoutSchema.nullish(),
+          })
+          .parse(params)
         const ocrModel = p.ocrModel ?? this.readPreferences(this.preparation?.inventory() ?? []).ocrModel
-        return library.reprocess(p.id, p.ocr, ocrModel).then(visible)
+        const layout = p.layout != null ? normalizeSourceLayout(p.layout) : undefined
+        return library.reprocess(p.id, p.ocr, ocrModel, layout).then(visible)
       }
       case 'admit': {
         const { extractToken: rawExtractToken, ...admitInput } = params

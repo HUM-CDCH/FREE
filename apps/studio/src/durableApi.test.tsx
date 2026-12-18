@@ -11,6 +11,7 @@ import type { ExtractionAttempt } from '../shared/extraction.contract'
 import type { DocumentHistory as DocumentHistoryPayload, ValueHistory as ValueHistoryPayload } from '../shared/documentHistory.contract'
 import type { SchemaRevision, SchemaRevisionSummary } from '../shared/schemaRevision.contract'
 import {
+  defaultHttpDurableApi,
   DESKTOP_HTTP_FORBIDDEN_ERROR,
   getDefaultDurableApi,
   isDefaultDurableApiForbidden,
@@ -277,6 +278,9 @@ describe('DurableApi fail-closed Desktop guard', () => {
     expect(isDefaultDurableApiForbidden()).toBe(true)
 
     expect(() => getDefaultDurableApi()).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+    expect(() => defaultHttpDurableApi.subscribeSchemaSync?.('proj-1', () => {})).toThrow(
+      DESKTOP_HTTP_FORBIDDEN_ERROR,
+    )
     await expect(durableRequest('/api/extractions/ext-1/durable')).rejects.toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
     await expect(beginDurableInputEdit('ext-1')).rejects.toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
 

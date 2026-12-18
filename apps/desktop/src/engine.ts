@@ -103,7 +103,29 @@ export function supportedOptions(
   )
 }
 
-function buildValidatedOptions(
+export function computeBatchSelectionDigest(params: {
+  projectId: string
+  schemaRevisionId: string
+  strategy: 'ARTICLE' | 'CATALOG'
+  sourceRevisionIds: readonly string[]
+  options: unknown
+  targetId: string
+  startPage: number | null
+  catalogConcurrency: number
+}): string {
+  return fingerprint({
+    projectId: params.projectId,
+    schemaRevisionId: params.schemaRevisionId,
+    strategy: params.strategy,
+    sourceRevisionIds: [...params.sourceRevisionIds].sort(),
+    options: params.options,
+    targetId: params.targetId,
+    startPage: params.startPage,
+    catalogConcurrency: params.catalogConcurrency,
+  })
+}
+
+export function buildValidatedOptions(
   strategy: 'ARTICLE' | 'CATALOG',
   existingOptions: unknown,
   methodSettings: unknown,
@@ -266,6 +288,8 @@ export class Engine {
     const current = new Map(this.library.sources(projectId).map(source => [source.id, source]))
     const batchId = mode === 'batch' || mode === 'sample' ? randomUUID() : undefined
     const startPage = checked.data.startPage ?? null
+    const batchOptions = options(strategy, startPage)
+    const batchConcurrency = strategy === 'CATALOG' ? checked.data.catalogConcurrency : 1
     const inputs = sourceIds.map(sourceRevisionId => {
       const source = current.get(sourceRevisionId)
       if (!source) throw Error('source_missing')
@@ -273,16 +297,139 @@ export class Engine {
         projectId, sourceRevisionId, documentId: source.documentId, sourceName: source.name,
         sourceSha256: source.sha256, sourceDigest: source.digest, generation: source.generation,
         incompletePages: source.info.incompletePages ?? [], schemaRevisionId: schemaId, schema,
-        selectionId: randomUUID(), target, model: target.model, options: options(strategy, startPage), strategy,
-        catalogConcurrency: strategy === 'CATALOG' ? checked.data.catalogConcurrency : 1, mode, requestDigest: digest,
+        selectionId: randomUUID(), target, model: target.model, options: batchOptions, strategy,
+        catalogConcurrency: batchConcurrency, mode, requestDigest: digest,
         replayKeyVersion: 2,
         ...(startPage !== null ? { startPage } : {}),
         ...(batchId && { batchId }),
       }
     })
-    const jobs = this.q.write(() => inputs.map((selection, i) => this.q.admit(keys[i]!, selection)))
+    const jobs = this.q.write(() => {
+      const created = inputs.map((selection, i) => this.q.admit(keys[i]!, selection))
+      if (
+        batchId &&
+        this.q.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='batch_extraction'").get()
+      ) {
+        const selectionDigest = computeBatchSelectionDigest({
+          projectId,
+          schemaRevisionId: schemaId,
+          strategy,
+          sourceRevisionIds: sourceIds,
+          options: batchOptions,
+          targetId: target.id,
+          startPage,
+          catalogConcurrency: batchConcurrency,
+        })
+        const createdAt = created[0]?.createdAt ?? new Date().toISOString()
+        this.q.db.prepare(`
+          INSERT INTO batch_extraction(id,projectId,schemaRevisionId,strategy,trial,selectionDigest,createdAt)
+          VALUES(?,?,?,?,?,?,?)
+        `).run(batchId, projectId, schemaId, strategy, mode === 'sample' || !revision.approved ? 1 : 0, selectionDigest, createdAt)
+        const insertMember = this.q.db.prepare(`
+          INSERT INTO batch_extraction_member(batchId,ordinal,extractionId,sourceDocumentId,sourceRevisionId)
+          VALUES(?,?,?,?,?)
+        `)
+        for (let i = 0; i < created.length; i++) {
+          const inp = inputs[i]!
+          insertMember.run(batchId, i, created[i]!.id, inp.documentId, inp.sourceRevisionId)
+        }
+      }
+      return created
+    })
     this.pruneAdmissionPins()
     const pin = this.buildAdmissionPin(target, initialConfig, codexAccountFingerprint)
+    for (const job of jobs) this.admissionPins.set(job.id, pin)
+    this.schedule()
+    return jobs
+  }
+
+  admitBatch(
+    input: {
+      batchId: string
+      projectId: string
+      schemaRevisionId: string
+      strategy: 'ARTICLE' | 'CATALOG'
+      trial: boolean
+      selectionDigest: string
+      createdAt: string
+      target: Target
+      options: Record<string, unknown>
+      startPage: number | null
+      catalogConcurrency: number
+      schema: ReturnType<typeof validateExecutableDefinition>
+      members: ReadonlyArray<{
+        sourceDocumentId: string
+        sourceRevisionId: string
+        sourceName: string
+        sourceSha256: string
+        sourceDigest: string
+        generation: string
+        incompletePages: number[]
+      }>
+    },
+    initialConfig?: ModelConfig,
+    codexAccountFingerprint?: string,
+  ): Job[] {
+    if (this.closing) throw Error('draining')
+    const mode = input.trial ? 'sample' : 'batch'
+    const jobs = this.q.write(() => {
+      const placeholders = input.members.map(() => '?').join(',')
+      const busy = this.q.db
+        .prepare(
+          `SELECT 1 FROM job WHERE source IN (${placeholders}) AND state NOT IN ('complete','stopped') LIMIT 1`,
+        )
+        .get(...input.members.map(m => m.sourceRevisionId))
+      if (busy) throw Error('document_busy')
+      const created = input.members.map((member, i) => {
+        const key = i ? `${input.batchId}/${i}` : input.batchId
+        return this.q.admit(key, {
+          projectId: input.projectId,
+          sourceRevisionId: member.sourceRevisionId,
+          documentId: member.sourceDocumentId,
+          sourceName: member.sourceName,
+          sourceSha256: member.sourceSha256,
+          sourceDigest: member.sourceDigest,
+          generation: member.generation,
+          incompletePages: member.incompletePages,
+          schemaRevisionId: input.schemaRevisionId,
+          schema: input.schema,
+          selectionId: randomUUID(),
+          target: input.target,
+          model: input.target.model,
+          options: input.options,
+          strategy: input.strategy,
+          catalogConcurrency: input.catalogConcurrency,
+          mode,
+          requestDigest: input.selectionDigest,
+          replayKeyVersion: 2,
+          batchId: input.batchId,
+          ...(input.startPage !== null ? { startPage: input.startPage } : {}),
+        })
+      })
+      this.q.db.prepare(`
+        INSERT INTO batch_extraction(id,projectId,schemaRevisionId,strategy,trial,selectionDigest,createdAt)
+        VALUES(?,?,?,?,?,?,?)
+      `).run(
+        input.batchId,
+        input.projectId,
+        input.schemaRevisionId,
+        input.strategy,
+        input.trial ? 1 : 0,
+        input.selectionDigest,
+        input.createdAt,
+      )
+      const insertMember = this.q.db.prepare(`
+        INSERT INTO batch_extraction_member(batchId,ordinal,extractionId,sourceDocumentId,sourceRevisionId)
+        VALUES(?,?,?,?,?)
+      `)
+      for (let i = 0; i < created.length; i++) {
+        const member = input.members[i]!
+        insertMember.run(input.batchId, i, created[i]!.id, member.sourceDocumentId, member.sourceRevisionId)
+      }
+      return created
+    })
+    this.pruneAdmissionPins()
+    const pin = this.buildAdmissionPin(input.target, initialConfig, codexAccountFingerprint)
     for (const job of jobs) this.admissionPins.set(job.id, pin)
     this.schedule()
     return jobs

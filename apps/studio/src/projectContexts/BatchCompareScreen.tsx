@@ -1,7 +1,8 @@
 import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { BatchExtraction } from '../../shared/batchExtraction.contract'
+import { useBatchApi } from '../batchApi'
 import { defaultBatchComparePair } from '../batchComparison'
-import { downloadBatchCompareExport } from '../compareExport'
+import { useDurableApi } from '../durableApi'
 import { BatchCompareCoordinator } from './BatchCompareCoordinator'
 import BatchCompareView from './BatchCompareView'
 import { loadBatchComparison, type BatchComparePair } from './loadBatchComparison'
@@ -21,9 +22,21 @@ export type BatchCompareScreenProps = {
 /** Connect the router's ordered pair and the single compare operation to the view. */
 export default function BatchCompareScreen({
   projectContextId, batches, initialBaselineId, initialTargetId, documentName,
-  onBack, onCompareChange, onCompareDocument, load = loadBatchComparison,
+  onBack, onCompareChange, onCompareDocument, load,
 }: BatchCompareScreenProps) {
-  const [coordinator] = useState(() => new BatchCompareCoordinator(load))
+  const batchApi = useBatchApi()
+  const durableApi = useDurableApi()
+  const [coordinator] = useState(
+    () =>
+      new BatchCompareCoordinator(
+        load ??
+          ((pair, signal) =>
+            loadBatchComparison(pair, signal, {
+              batchApi,
+              durableApi,
+            })),
+      ),
+  )
   const state = useSyncExternalStore(coordinator.subscribe, coordinator.getSnapshot)
   const defaults = useMemo(() => defaultBatchComparePair(batches, initialTargetId), [batches, initialTargetId])
   const baseline = batches.find((batch) => batch.batchExtractionId === initialBaselineId) ?? defaults.baseline
@@ -78,7 +91,7 @@ export default function BatchCompareScreen({
       }}
       onExport={async (selection) => {
         if (!ready || !coordinator.isCurrent(ready)) return
-        await downloadBatchCompareExport({
+        await batchApi.exportBatchCompare({
           ...selection,
           baseline: ready.pair.baseline,
           target: ready.pair.target,

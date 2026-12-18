@@ -3,12 +3,16 @@ import type { BatchCompareProjectionResponse } from '../../shared/batchCompare.c
 import type { BatchExtraction } from '../../shared/batchExtraction.contract'
 import { diffSchemaRevisions } from '../../shared/schemaChanges'
 import type { SchemaRevision } from '../../shared/schemaRevision.contract'
+import {
+  extractBatchErrorCode,
+  getDefaultBatchApi,
+  type BatchApi,
+} from '../batchApi'
 import { canCompareBatchMember, diffBatchExtractions } from '../batchComparison'
 import { cacheImmutableCut, getCachedImmutableCut } from '../comparePageCache'
-import { readDurableHead, readValues } from '../durableExtractionApi'
-import { getSchemaRevision } from '../schemaRevisions'
+import { getDefaultDurableApi, type DurableApi } from '../durableApi'
 import { cacheSchemaRevision, getCachedSchemaRevision } from '../useSchemaRevisionDiff'
-import { BatchRequestError, compareBatchExtractions } from './batchExtractions'
+import { BatchRequestError } from './batchExtractions'
 import type { BatchComparison } from './BatchCompareCoordinator'
 import type { BatchCompareResult } from './batchCompareRows'
 
@@ -17,6 +21,26 @@ export type BatchComparePair = {
   baseline: BatchExtraction
   target: BatchExtraction
   documentName: (id: string) => string
+}
+
+export type LoadBatchComparisonDeps = {
+  batchApi?: Pick<BatchApi, 'compareBatchExtractions' | 'capabilities'>
+  durableApi?: Pick<DurableApi, 'getSchemaRevision' | 'readHead' | 'readValues'>
+}
+
+const PROJECTION_UNSUPPORTED_CODES: ReadonlySet<string> = new Set([
+  'unsupported_operation',
+  'not_implemented',
+  'batch_compare_projection_unsupported',
+])
+
+function isProjectionUnsupportedError(error: unknown): boolean {
+  const code = extractBatchErrorCode(error)
+  if (code !== null && PROJECTION_UNSUPPORTED_CODES.has(code)) return true
+  return (
+    error instanceof BatchRequestError &&
+    (error.status === 405 || (error.status === 404 && error.message === 'API route not found.'))
+  )
 }
 
 function hydrate(projection: BatchCompareProjectionResponse, pair: BatchComparePair): BatchCompareResult {
@@ -59,16 +83,27 @@ function hydrate(projection: BatchCompareProjectionResponse, pair: BatchCompareP
   return { schemaDiff, columns, rows, stats: projection.stats }
 }
 
-async function revision(pair: BatchComparePair, batch: BatchExtraction, signal: AbortSignal): Promise<SchemaRevision | null> {
+async function revision(
+  pair: BatchComparePair,
+  batch: BatchExtraction,
+  signal: AbortSignal,
+  durableApi: Pick<DurableApi, 'getSchemaRevision'>,
+): Promise<SchemaRevision | null> {
   const { projectContextId } = pair
   const saved = getCachedSchemaRevision(projectContextId, batch.extractionSchemaId, batch.schemaRevisionId)
   if (saved) return saved
-  const loaded = await getSchemaRevision(projectContextId, batch.extractionSchemaId, batch.schemaRevisionId, signal).catch(() => null)
+  const loaded = await durableApi
+    .getSchemaRevision(projectContextId, batch.extractionSchemaId, batch.schemaRevisionId, signal)
+    .catch(() => null)
   if (loaded && !signal.aborted) cacheSchemaRevision(projectContextId, loaded)
   return loaded
 }
 
-async function legacyComparison(pair: BatchComparePair, signal: AbortSignal): Promise<BatchComparison> {
+async function legacyComparison(
+  pair: BatchComparePair,
+  signal: AbortSignal,
+  durableApi: Pick<DurableApi, 'getSchemaRevision' | 'readHead' | 'readValues'>,
+): Promise<BatchComparison> {
   const { baseline, target, documentName } = pair
   const baselineByDoc = new Map(baseline.members.map((member) => [member.sourceDocumentId, member]))
   const ids = new Set<string>()
@@ -81,10 +116,10 @@ async function legacyComparison(pair: BatchComparePair, signal: AbortSignal): Pr
   const queue = [...ids].values()
   const pages = new Map<string, DurablePage>()
   const errors = new Map<string, string>()
-  const earlierRevision = revision(pair, baseline, signal)
+  const earlierRevision = revision(pair, baseline, signal, durableApi)
   const laterRevision = target.schemaRevisionId === baseline.schemaRevisionId
     ? earlierRevision
-    : revision(pair, target, signal)
+    : revision(pair, target, signal, durableApi)
   const [baselineSchema, targetSchema] = await Promise.all([
     earlierRevision,
     laterRevision,
@@ -92,12 +127,12 @@ async function legacyComparison(pair: BatchComparePair, signal: AbortSignal): Pr
       for (const id of queue) {
         signal.throwIfAborted()
         try {
-          const head = await readDurableHead(id, signal)
+          const head = await durableApi.readHead(id, signal)
           if (head.status === 'FAILED') throw new Error('The extraction failed.')
           if (!head.snapshotVersion) continue
           const { snapshotVersion, feedbackVersion } = head
           const page = getCachedImmutableCut(id, snapshotVersion, feedbackVersion) ??
-            await readValues(id, { snapshotVersion, feedbackVersion }, signal)
+            await durableApi.readValues(id, { snapshotVersion, feedbackVersion }, signal)
           signal.throwIfAborted()
           cacheImmutableCut(page)
           pages.set(id, page)
@@ -125,10 +160,19 @@ async function legacyComparison(pair: BatchComparePair, signal: AbortSignal): Pr
   return { model: project('model'), reviewed: project('reviewed') }
 }
 
-export async function loadBatchComparison(pair: BatchComparePair, signal: AbortSignal): Promise<BatchComparison> {
+export async function loadBatchComparison(
+  pair: BatchComparePair,
+  signal: AbortSignal,
+  deps?: LoadBatchComparisonDeps,
+): Promise<BatchComparison> {
+  const batchApi = deps?.batchApi ?? getDefaultBatchApi()
+  const resolveDurableApi = () => deps?.durableApi ?? getDefaultDurableApi()
+  if (batchApi.capabilities?.batchCompareProjection === false) {
+    return legacyComparison(pair, signal, resolveDurableApi())
+  }
   const { projectContextId, baseline, target } = pair
   try {
-    const result = await compareBatchExtractions({
+    const result = await batchApi.compareBatchExtractions({
       projectContextId,
       baselineBatchId: baseline.batchExtractionId,
       targetBatchId: target.batchExtractionId,
@@ -136,8 +180,7 @@ export async function loadBatchComparison(pair: BatchComparePair, signal: AbortS
     return { model: hydrate(result.model, pair), reviewed: hydrate(result.reviewed, pair) }
   } catch (error) {
     signal.throwIfAborted()
-    if (!(error instanceof BatchRequestError &&
-      (error.status === 405 || (error.status === 404 && error.message === 'API route not found.')))) throw error
+    if (!isProjectionUnsupportedError(error)) throw error
   }
-  return legacyComparison(pair, signal)
+  return legacyComparison(pair, signal, resolveDurableApi())
 }

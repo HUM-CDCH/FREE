@@ -1,6 +1,5 @@
-import { authenticatedFetch } from '../auth/authenticatedFetch.ts'
 import { useEffect, useRef, useState } from 'react'
-import { getDocumentReopenSnapshot } from './transport'
+import { useProjectApi } from '../projectApi'
 
 type DownloadFailure = {
   projectContextId: string
@@ -8,11 +7,12 @@ type DownloadFailure = {
 }
 
 /**
- * Owns the complete browser download lifecycle for one Project Context.
+ * Owns the complete Source Document download lifecycle for one Project Context.
  * Starting another download or leaving the Project Context invalidates every
  * completion still in flight, so callers only render the current failure.
  */
 export function useSourceDocumentDownload(projectContextId: string) {
+  const projectApi = useProjectApi()
   const [settledFailure, setSettledFailure] =
     useState<DownloadFailure | null>(null)
   const generation = useRef(0)
@@ -26,27 +26,12 @@ export function useSourceDocumentDownload(projectContextId: string) {
     setSettledFailure(null)
 
     try {
-      const snapshot = await getDocumentReopenSnapshot(
+      await projectApi.downloadSource(
         projectContextId,
         sourceDocumentId,
+        name,
         requestController.signal,
       )
-      const response = await authenticatedFetch(snapshot.sourceRepresentation.resources.sourcePdfUrl,
-      { signal: requestController.signal },)
-      if (!response.ok) throw new Error('Could not download the source PDF.')
-      const blob = await response.blob()
-      if (
-        requestController.signal.aborted ||
-        requestGeneration !== generation.current
-      )
-        return
-
-      const href = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = href
-      link.download = name
-      link.click()
-      URL.revokeObjectURL(href)
     } catch {
       if (
         !requestController.signal.aborted &&

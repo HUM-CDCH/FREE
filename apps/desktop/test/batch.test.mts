@@ -1,0 +1,697 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { existsSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { test } from 'node:test'
+import { batchCompareProjectionsResponseSchema } from '../../studio/shared/batchCompare.contract.ts'
+import {
+  batchExtractionEstimateResponseSchema,
+  batchExtractionOpenResponseSchema,
+  projectExtractionsResponseSchema,
+} from '../../studio/shared/batchExtraction.contract.ts'
+import { sourceIngestionListingSchema } from '../../studio/shared/sourceDocumentIngestion.contract.ts'
+import { Connections } from '../src/connections.ts'
+import { Engine } from '../src/engine.ts'
+import { render } from '../src/export.ts'
+import { Library, type SourceLayout } from '../src/library.ts'
+import { Reviews } from '../src/reviews.ts'
+import { Workspace } from '../src/workspace.ts'
+import { definition, fixture } from './archive.mts'
+
+function makeValue(
+  id: string,
+  selectionId: string,
+  schemaRevisionId: string,
+  titleValue: string | null,
+  processing: 'saved' | 'absent' = 'saved',
+) {
+  return {
+    id,
+    recordId: 'r-doc',
+    fieldId: 'one',
+    selectionId,
+    schemaRevisionId,
+    node: { id: 'one', name: 'title', type: 'string' as const },
+    path: ['records', 0, 'title'],
+    modelValue: titleValue,
+    processing,
+    grounding: 'ungrounded' as const,
+    lineage: [],
+    evidence: [],
+  }
+}
+
+async function setupWorkspace(
+  t: Parameters<Parameters<typeof test>[1]>[0],
+  opts?: {
+    runJob?: (
+      job: Parameters<ConstructorParameters<typeof Engine>[2]>[0],
+      q: ReturnType<typeof fixture>['q'],
+    ) => Promise<void> | void
+    parseHook?: (
+      pdfPath: string,
+      runDir: string,
+      ocr: boolean,
+      ocrModel?: string,
+      layout?: SourceLayout,
+    ) => Promise<void> | void
+  },
+) {
+  const f = fixture(t)
+  const parseCalls: Array<{ ocr: boolean; ocrModel?: string; layout?: SourceLayout }> = []
+  const lib = new Library(f.q, f.root, async (pdfPath, runDir, ocr, ocrModel, layout) => {
+    parseCalls.push({ ocr, ocrModel, layout })
+    await opts?.parseHook?.(pdfPath, runDir, ocr, ocrModel, layout)
+    return f.parse(pdfPath, runDir, ocr)
+  })
+  const conns = new Connections(f.q, f.root, async () => ({
+    async getPassword() { return null },
+    async setPassword() {},
+    async deleteCredential() { return false },
+  }))
+  const reviews = new Reviews(f.q)
+  const engine = new Engine(f.q, lib, async (job) => {
+    const finished = Promise.resolve().then(() => opts?.runJob?.(job, f.q))
+    return { finished, control() {} }
+  })
+  const ws = new Workspace(
+    f.q,
+    lib,
+    conns,
+    engine,
+    reviews,
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+  )
+  const target = await conns.add({ provider: 'codex-cli', model: 'test-model' })
+  conns.assign({ extract: target.id })
+  const call = <T = any>(method: string, params: Record<string, unknown> = {}) =>
+    ws.call(method, params) as Promise<T>
+  return { ...f, lib, conns, reviews, engine, ws, target, call, parseCalls }
+}
+
+test('openBatchExtraction enforces trial/selection/consent/busy limits, replays before busy check, and listProjectExtractions + estimateBatchExtraction match Studio contracts', async (t) => {
+  let releaseWorker: (() => void) | undefined
+  let workerRunning = false
+  let blockWorker = true
+  let nextTitle = 'Atlante'
+
+  const ctx = await setupWorkspace(t, {
+    runJob: async (job, q) => {
+      workerRunning = true
+      if (blockWorker) {
+        await new Promise<void>(resolve => {
+          releaseWorker = resolve
+        })
+      }
+      const isSecond = job.inputs.sourceName === 'Doc2.pdf'
+      const vals = isSecond
+        ? [makeValue('v-absent', job.inputs.selectionId, job.inputs.schemaRevisionId, null, 'absent')]
+        : [makeValue('v-title', job.inputs.selectionId, job.inputs.schemaRevisionId, nextTitle, 'saved')]
+      q.publish(
+        job,
+        1,
+        {
+          answers: {},
+          snapshot: {
+            records: [{ title: isSecond ? null : nextTitle }],
+            values: vals,
+            coverage: { processingComplete: true },
+          },
+        },
+        true,
+      )
+      workerRunning = false
+    },
+  })
+
+  const proj = await ctx.call<{ id: string }>('createProject', { name: 'Batch Study' })
+  const dir = dirname(ctx.file)
+  const pdf1 = join(dir, 'Doc1.pdf')
+  const pdf2 = join(dir, 'Doc2.pdf')
+  const pdf3 = join(dir, 'Doc3.pdf')
+  writeFileSync(pdf1, '%PDF-1.6\ndoc1\n%%EOF')
+  writeFileSync(pdf2, '%PDF-1.6\ndoc2\n%%EOF')
+  writeFileSync(pdf3, '%PDF-1.6\ndoc3\n%%EOF')
+  const s1 = await ctx.call<{ id: string; documentId: string; pageCount: number }>('importPDF', {
+    projectId: proj.id,
+    path: pdf1,
+    ocr: false,
+  })
+  const s2 = await ctx.call<{ id: string; documentId: string; pageCount: number }>('importPDF', {
+    projectId: proj.id,
+    path: pdf2,
+    ocr: false,
+  })
+  const s3 = await ctx.call<{ id: string; documentId: string; pageCount: number }>('importPDF', {
+    projectId: proj.id,
+    path: pdf3,
+    ocr: false,
+  })
+  assert.equal(s1.pageCount, 12)
+  assert.equal(s2.pageCount, 12)
+
+  const rev = await ctx.call<{ schemaRevisionId: string }>('initializeSchemaRevision', {
+    projectId: proj.id,
+    name: 'Batch Template',
+    definition,
+  })
+
+  // Estimate reports honest unavailable fallback with exact documentCount and totalPages.
+  const est = batchExtractionEstimateResponseSchema.parse(
+    await ctx.call('estimateBatchExtraction', {
+      projectId: proj.id,
+      schemaRevisionId: rev.schemaRevisionId,
+      sourceDocumentIds: [s1.documentId, s2.documentId],
+      strategy: 'ARTICLE',
+    }),
+  )
+  assert.equal(est.available, false)
+  assert.equal(est.estimatedMs, null)
+  assert.equal(est.calibrationSource, 'fallback')
+  assert.equal(est.documentCount, 2)
+  assert.equal(est.totalPages, 24)
+
+  // Validation: 51 docs -> invalid_batch_selection; duplicate -> invalid_batch_selection; missing doc -> invalid_batch_selection
+  await assert.rejects(
+    ctx.call('openBatchExtraction', {
+      projectId: proj.id,
+      schemaRevisionId: rev.schemaRevisionId,
+      strategy: 'ARTICLE',
+      sourceDocumentIds: Array.from({ length: 51 }, () => randomUUID()),
+      target: ctx.target,
+    }),
+    /invalid_batch_selection/,
+  )
+  await assert.rejects(
+    ctx.call('openBatchExtraction', {
+      projectId: proj.id,
+      schemaRevisionId: rev.schemaRevisionId,
+      strategy: 'ARTICLE',
+      sourceDocumentIds: [s1.documentId, s1.documentId],
+      target: ctx.target,
+    }),
+    /invalid_batch_selection/,
+  )
+  await assert.rejects(
+    ctx.call('openBatchExtraction', {
+      projectId: proj.id,
+      schemaRevisionId: rev.schemaRevisionId,
+      strategy: 'ARTICLE',
+      sourceDocumentIds: [randomUUID()],
+      target: ctx.target,
+    }),
+    /invalid_batch_selection/,
+  )
+
+  // Validation: unapproved template with >5 docs or trial:false -> schema_unapproved
+  const extraDocIds: string[] = [s1.documentId, s2.documentId, s3.documentId]
+  for (let i = 4; i <= 6; i++) {
+    const p = join(dir, `Doc${i}.pdf`)
+    writeFileSync(p, `%PDF-1.6\ndoc${i}\n%%EOF`)
+    const s = await ctx.call<{ documentId: string }>('importPDF', { projectId: proj.id, path: p, ocr: false })
+    extraDocIds.push(s.documentId)
+  }
+  await assert.rejects(
+    ctx.call('openBatchExtraction', {
+      projectId: proj.id,
+      schemaRevisionId: rev.schemaRevisionId,
+      strategy: 'ARTICLE',
+      sourceDocumentIds: extraDocIds,
+      target: ctx.target,
+    }),
+    /schema_unapproved/,
+  )
+  await assert.rejects(
+    ctx.call('openBatchExtraction', {
+      projectId: proj.id,
+      schemaRevisionId: rev.schemaRevisionId,
+      strategy: 'ARTICLE',
+      sourceDocumentIds: [s1.documentId],
+      trial: false,
+      target: ctx.target,
+    }),
+    /schema_unapproved/,
+  )
+
+  // Validation: wrong extract target -> connection_changed
+  await assert.rejects(
+    ctx.call('openBatchExtraction', {
+      projectId: proj.id,
+      schemaRevisionId: rev.schemaRevisionId,
+      strategy: 'ARTICLE',
+      sourceDocumentIds: [s1.documentId],
+      target: { ...ctx.target, model: 'different-model' },
+    }),
+    /connection_changed/,
+  )
+
+  // Open a 2-doc trial batch while worker blocks on doc 1!
+  const opened = batchExtractionOpenResponseSchema.parse(
+    await ctx.call('openBatchExtraction', {
+      projectId: proj.id,
+      schemaRevisionId: rev.schemaRevisionId,
+      strategy: 'ARTICLE',
+      sourceDocumentIds: [s1.documentId, s2.documentId],
+      target: ctx.target,
+    }),
+  )
+  assert.equal(opened.disposition, 'created')
+  assert.equal(opened.batchExtraction.trial, true)
+  assert.equal(opened.batchExtraction.members.length, 2)
+
+  // Wait a microtask so worker starts running doc 1
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(workerRunning, true)
+
+  // Replay BEFORE busy check: repeating the exact same selection while running MUST replay cleanly!
+  const replayed = batchExtractionOpenResponseSchema.parse(
+    await ctx.call('openBatchExtraction', {
+      projectId: proj.id,
+      schemaRevisionId: rev.schemaRevisionId,
+      strategy: 'ARTICLE',
+      sourceDocumentIds: [s2.documentId, s1.documentId], // order-independent digest!
+      target: ctx.target,
+    }),
+  )
+  assert.equal(replayed.disposition, 'replayed')
+  assert.equal(replayed.batchExtraction.batchExtractionId, opened.batchExtraction.batchExtractionId)
+
+  // All-or-nothing busy check: overlapping batch with busy doc 1 + idle doc 3 MUST throw document_busy with ZERO partial rows!
+  const jobsBefore = Number(ctx.db.prepare('SELECT count(*) AS n FROM job').get()?.n)
+  const batchesBefore = Number(ctx.db.prepare('SELECT count(*) AS n FROM batch_extraction').get()?.n)
+  await assert.rejects(
+    ctx.call('openBatchExtraction', {
+      projectId: proj.id,
+      schemaRevisionId: rev.schemaRevisionId,
+      strategy: 'ARTICLE',
+      sourceDocumentIds: [s3.documentId, s1.documentId],
+      force: true,
+      target: ctx.target,
+    }),
+    /document_busy/,
+  )
+  assert.equal(Number(ctx.db.prepare('SELECT count(*) AS n FROM job').get()?.n), jobsBefore)
+  assert.equal(Number(ctx.db.prepare('SELECT count(*) AS n FROM batch_extraction').get()?.n), batchesBefore)
+
+  // Release worker and let both members finish!
+  blockWorker = false
+  releaseWorker?.()
+  await ctx.engine.idle()
+
+  // Finalize member 1 so review counts & currentReview are populated.
+  const member1Id = opened.batchExtraction.members[0]!.extractionId
+  await ctx.call('durableSaveCorrection', {
+    id: member1Id,
+    valueId: 'v-title',
+    snapshotVersion: 1,
+    expectedRevision: 0,
+    action: 'APPROVED',
+    included: true,
+    evidence: [],
+  })
+  await ctx.call('durableFinalize', { id: member1Id, snapshotVersion: 1, feedbackVersion: 1 })
+
+  const listed = projectExtractionsResponseSchema.parse(
+    await ctx.call('listProjectExtractions', { projectId: proj.id }),
+  )
+  assert.equal(listed.batchExtractions.length, 1)
+  const b = listed.batchExtractions[0]!
+  assert.equal(b.executionStatus, 'COMPLETED')
+  assert.equal(b.members[0]!.reviewable, true)
+  assert.equal(b.members[0]!.missingCount, 0)
+  assert.ok(b.members[0]!.currentReview)
+  assert.equal(b.members[0]!.currentReview!.snapshotVersion, 1)
+  assert.equal(b.members[0]!.currentReview!.feedbackVersion, 1)
+  assert.equal(b.members[1]!.reviewable, false)
+  assert.equal(b.members[1]!.missingCount, 1)
+  assert.equal(b.members[1]!.currentReview, null)
+  assert.equal(listed.latestExtractions.length, 2)
+  assert.equal(listed.reviewedExtractions.length, 1)
+  assert.equal(listed.reviewedExtractions[0]!.extractionId, member1Id)
+  assert.equal(listed.newestExtractionIds.length, 2)
+
+  // Stabilise template and open a forced second batch (full non-trial batch) -> creates new batch!
+  await ctx.call('stabiliseSchemaRevision', { schemaRevisionId: rev.schemaRevisionId })
+  nextTitle = 'Atlante II'
+  const second = batchExtractionOpenResponseSchema.parse(
+    await ctx.call('openBatchExtraction', {
+      projectId: proj.id,
+      schemaRevisionId: rev.schemaRevisionId,
+      strategy: 'ARTICLE',
+      sourceDocumentIds: [s1.documentId, s2.documentId],
+      force: true,
+      target: ctx.target,
+    }),
+  )
+  assert.equal(second.disposition, 'created')
+  assert.equal(second.batchExtraction.trial, false)
+  assert.notEqual(second.batchExtraction.batchExtractionId, opened.batchExtraction.batchExtractionId)
+  await ctx.engine.idle()
+})
+
+test('compareBatchExtractions produces model + reviewed projections and exportBatch renders CSV, JSON, and XLSX', async (t) => {
+  let modelTitle = 'Atlante Originale'
+  const ctx = await setupWorkspace(t, {
+    runJob: (job, q) => {
+      q.publish(
+        job,
+        1,
+        {
+          answers: {},
+          snapshot: {
+            records: [{ title: modelTitle }],
+            values: [makeValue('v-title', job.inputs.selectionId, job.inputs.schemaRevisionId, modelTitle, 'saved')],
+            coverage: { processingComplete: true },
+          },
+        },
+        true,
+      )
+    },
+  })
+
+  const proj = await ctx.call<{ id: string }>('createProject', { name: 'Compare Project' })
+  const s1 = await ctx.call<{ id: string; documentId: string }>('importPDF', {
+    projectId: proj.id,
+    path: ctx.file,
+    ocr: false,
+  })
+  const rev = await ctx.call<{ schemaRevisionId: string }>('initializeSchemaRevision', {
+    projectId: proj.id,
+    name: 'Compare Template',
+    definition,
+  })
+
+  const b1 = await ctx.call<any>('openBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: rev.schemaRevisionId,
+    strategy: 'ARTICLE',
+    sourceDocumentIds: [s1.documentId],
+    target: ctx.target,
+  })
+  await ctx.engine.idle()
+
+  modelTitle = 'Atlante Nuovo'
+  const b2 = await ctx.call<any>('openBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: rev.schemaRevisionId,
+    strategy: 'ARTICLE',
+    sourceDocumentIds: [s1.documentId],
+    force: true,
+    target: ctx.target,
+  })
+  await ctx.engine.idle()
+
+  // Researcher edits batch 2's value so `model` vs `reviewed` projections visibly diverge!
+  const b2JobId = b2.batchExtraction.members[0].extractionId
+  await ctx.call('durableSaveCorrection', {
+    id: b2JobId,
+    valueId: 'v-title',
+    snapshotVersion: 1,
+    expectedRevision: 0,
+    action: 'EDITED',
+    value: 'Atlante Corretto',
+    included: true,
+    evidence: [],
+  })
+
+  const compared = batchCompareProjectionsResponseSchema.parse(
+    await ctx.call('compareBatchExtractions', {
+      projectId: proj.id,
+      baselineBatchId: b1.batchExtraction.batchExtractionId,
+      targetBatchId: b2.batchExtraction.batchExtractionId,
+    }),
+  )
+  assert.equal(compared.model.stats.sharedDocs, 1)
+  assert.equal(compared.model.stats.changedValues, 1)
+  assert.equal(compared.model.rows[0]!.cells.one!.baselineSummary, 'Atlante Originale')
+  assert.equal(compared.model.rows[0]!.cells.one!.targetSummary, 'Atlante Nuovo')
+  assert.equal(compared.reviewed.rows[0]!.cells.one!.targetSummary, 'Atlante Corretto')
+
+  // Aliases leftBatchId / rightBatchId also work identically.
+  const aliased = batchCompareProjectionsResponseSchema.parse(
+    await ctx.call('compareBatchExtractions', {
+      projectId: proj.id,
+      leftBatchId: b1.batchExtraction.batchExtractionId,
+      rightBatchId: b2.batchExtraction.batchExtractionId,
+    }),
+  )
+  assert.equal(aliased.reviewed.rows[0]!.cells.one!.targetSummary, 'Atlante Corretto')
+
+  // exportBatch renders CSV, JSON, and XLSX (valid ZIP signature).
+  const csvBase64 = await ctx.call<string>('exportBatch', {
+    projectId: proj.id,
+    batchExtractionId: b2.batchExtraction.batchExtractionId,
+    format: 'csv',
+  })
+  const csvText = Buffer.from(csvBase64, 'base64').toString('utf8')
+  assert.ok(csvText.includes('Atlante Corretto'))
+
+  const jsonBase64 = await ctx.call<string>('exportBatch', {
+    projectId: proj.id,
+    batchExtractionId: b2.batchExtraction.batchExtractionId,
+    format: 'json',
+  })
+  const jsonDoc = JSON.parse(Buffer.from(jsonBase64, 'base64').toString('utf8'))
+  assert.equal(jsonDoc.documents.length, 1)
+  assert.equal(jsonDoc.documents[0].records[0].title, 'Atlante Corretto')
+
+  const xlsxBase64 = await ctx.call<string>('exportBatch', {
+    projectId: proj.id,
+    batchExtractionId: b2.batchExtraction.batchExtractionId,
+    format: 'xlsx',
+  })
+  const xlsxBytes = Buffer.from(xlsxBase64, 'base64')
+  assert.equal(xlsxBytes[0], 0x50) // 'P'
+  assert.equal(xlsxBytes[1], 0x4b) // 'K'
+})
+
+test('project pins persist in SQLite and directory, sourcePdfInfo verifies archive path, and deleteSourceDocument respects busy guards and shared PDF GC', async (t) => {
+  let releaseWorker: (() => void) | undefined
+  let blockWorker = true
+  const ctx = await setupWorkspace(t, {
+    runJob: async (job, q) => {
+      if (blockWorker) {
+        await new Promise<void>(resolve => {
+          releaseWorker = resolve
+        })
+      }
+      q.publish(
+        job,
+        1,
+        {
+          answers: {},
+          snapshot: { records: [{ title: 'Done' }], values: [], coverage: { processingComplete: true } },
+        },
+        true,
+      )
+    },
+  })
+
+  const p1 = await ctx.call<{ id: string; createdAt: string }>('createProject', { name: 'Alpha' })
+  const p2 = await ctx.call<{ id: string; createdAt: string }>('createProject', { name: 'Beta' })
+  assert.match(p1.createdAt, /^\d{4}-\d{2}-\d{2}T.*Z$/)
+
+  // Project pins
+  assert.deepEqual((await ctx.call<any>('listProjectPins')).projectIds, [])
+  const pinned1 = await ctx.call<any>('toggleProjectPin', { projectId: p2.id })
+  assert.equal(pinned1.pinned, true)
+  assert.deepEqual(pinned1.projectIds, [p2.id])
+  const stPinned = await ctx.call<any>('state')
+  const stP2 = stPinned.projects.find((p: any) => p.id === p2.id)
+  const stP1 = stPinned.projects.find((p: any) => p.id === p1.id)
+  assert.equal(stP2.pinned, true)
+  assert.ok(stP2.pinnedAt)
+  assert.equal(stP1.pinned, false)
+  assert.equal(stP1.pinnedAt, null)
+  const unpinned = await ctx.call<any>('toggleProjectPin', { projectId: p2.id, pinned: false })
+  assert.equal(unpinned.pinned, false)
+  assert.deepEqual(unpinned.projectIds, [])
+
+  // Import same PDF into both projects -> shared content-addressed blob!
+  const s1 = await ctx.call<any>('importPDF', { projectId: p1.id, path: ctx.file, ocr: false })
+  const s2 = await ctx.call<any>('importPDF', { projectId: p2.id, path: ctx.file, ocr: false })
+  const sharedPdfPath = join(ctx.root, 'pdfs', s1.sha256 + '.pdf')
+  assert.equal(existsSync(sharedPdfPath), true)
+
+  // sourcePdfInfo verifies archive path and rejects cross-project lookup
+  const pdfInfo = await ctx.call<{ path: string; name: string }>('sourcePdfInfo', {
+    projectId: p1.id,
+    sourceDocumentId: s1.documentId,
+  })
+  assert.equal(pdfInfo.path, sharedPdfPath)
+  assert.equal(pdfInfo.name, s1.name)
+  await assert.rejects(
+    ctx.call('sourcePdfInfo', { projectId: p2.id, sourceDocumentId: s1.documentId }),
+    /invalid_source/,
+  )
+
+  // Start a batch on p1's doc -> deleteSourceDocument MUST refuse document_busy while running!
+  const rev = await ctx.call<{ schemaRevisionId: string }>('initializeSchemaRevision', {
+    projectId: p1.id,
+    definition,
+  })
+  await ctx.call('openBatchExtraction', {
+    projectId: p1.id,
+    schemaRevisionId: rev.schemaRevisionId,
+    strategy: 'ARTICLE',
+    sourceDocumentIds: [s1.documentId],
+    target: ctx.target,
+  })
+  await new Promise(r => setTimeout(r, 20))
+  await assert.rejects(
+    ctx.call('deleteSourceDocument', { projectId: p1.id, sourceDocumentId: s1.documentId }),
+    /document_busy/,
+  )
+
+  // Finish extraction -> deleteSourceDocument removes job, document, orphan batch, and runDir,
+  // while keeping sharedPdfPath because p2 still references it!
+  blockWorker = false
+  releaseWorker?.()
+  await ctx.engine.idle()
+  await ctx.call('deleteSourceDocument', { projectId: p1.id, sourceDocumentId: s1.documentId })
+  assert.equal((await ctx.call<any>('state', { projectId: p1.id })).sources.length, 0)
+  assert.equal((await ctx.call<any>('listProjectExtractions', { projectId: p1.id })).batchExtractions.length, 0)
+  assert.equal(existsSync(join(ctx.root, 'runs', s1.id)), false)
+  assert.equal(existsSync(sharedPdfPath), true, 'PDF blob referenced by p2 MUST survive deleting p1 doc')
+
+  // Deleting p2's doc collects the now-unreferenced PDF blob too!
+  await ctx.call('deleteSourceDocument', { projectId: p2.id, sourceDocumentId: s2.documentId })
+  assert.equal(existsSync(sharedPdfPath), false, 'unreferenced PDF blob MUST be garbage-collected')
+})
+
+test('IngestionQueue processes multi-file PDFs sequentially with layout threading, retries failures, dismisses settled rows, rejects secrets, and recovers after crash', async (t) => {
+  let failOnce = false
+  const ctx = await setupWorkspace(t, {
+    parseHook: async () => {
+      if (failOnce) {
+        failOnce = false
+        throw Error('conversion_failed')
+      }
+    },
+  })
+
+  // Register a session API key to verify secret screening in filenames/paths
+  await ctx.conns.add({
+    provider: 'openai',
+    model: 'gpt-4o',
+    apiKey: 'sk-ingestion-secret-9876543210',
+  })
+
+  const proj = await ctx.call<{ id: string }>('createProject', { name: 'Ingestion Project' })
+  const dir = dirname(ctx.file)
+  const pdfA = join(dir, 'SpreadBook.pdf')
+  const pdfB = join(dir, 'SinglePaper.pdf')
+  const secretPdf = join(dir, 'leak-sk-ingestion-secret-9876543210.pdf')
+  writeFileSync(pdfA, '%PDF-1.6\nspread book bytes\n%%EOF')
+  writeFileSync(pdfB, '%PDF-1.6\nsingle paper bytes\n%%EOF')
+  writeFileSync(secretPdf, '%PDF-1.6\nsecret\n%%EOF')
+
+  // Secret in filename MUST be rejected BEFORE SQLite insert!
+  await assert.rejects(
+    ctx.call('queueSourceIngestions', {
+      projectId: proj.id,
+      ocr: false,
+      files: [{ path: secretPdf, layout: 'single' }],
+    }),
+    /secret_in_message/,
+  )
+  assert.equal(Number(ctx.db.prepare('SELECT count(*) AS n FROM source_ingestion').get()?.n), 0)
+
+  // Queue two files: first fails once, second succeeds; thread layout='spread' and layout='pages'->'single'
+  failOnce = true
+  const queued = await ctx.call<{ ingestions: any[]; workflowIds: string[] }>('queueSourceIngestions', {
+    projectId: proj.id,
+    ocr: true,
+    ocrModel: 'surya',
+    files: [
+      { path: pdfA, layout: 'spreads' },
+      { path: pdfB, layout: 'pages' },
+    ],
+  })
+  assert.equal(queued.workflowIds.length, 2)
+
+  // Poll until queue finishes processing both items
+  for (let i = 0; i < 60; i++) {
+    const st = await ctx.call<any>('state', { projectId: proj.id })
+    if (!st.active) break
+    await new Promise(r => setTimeout(r, 25))
+  }
+
+  assert.deepEqual(ctx.parseCalls, [
+    { ocr: true, ocrModel: 'surya', layout: 'spread' },
+    { ocr: true, ocrModel: 'surya', layout: 'single' },
+  ])
+
+  const missingId = randomUUID()
+  const listed = sourceIngestionListingSchema.parse(
+    await ctx.call('listSourceIngestions', {
+      projectId: proj.id,
+      workflowIds: [...queued.workflowIds, missingId],
+    }),
+  )
+  assert.deepEqual(listed.absent, [missingId])
+  const failedItem = listed.ingestions.find(i => i.workflowId === queued.workflowIds[0])!
+  const okItem = listed.ingestions.find(i => i.workflowId === queued.workflowIds[1])!
+  assert.equal(failedItem.status, 'failed')
+  assert.equal(failedItem.retryable, true)
+  assert.equal(okItem.status, 'succeeded')
+  // Succeeded row cleared sourcePath from SQLite immediately!
+  const okRow = ctx.db.prepare('SELECT sourcePath FROM source_ingestion WHERE id=?').get(okItem.workflowId) as {
+    sourcePath: string
+  }
+  assert.equal(okRow.sourcePath, '')
+
+  // Retry failed item -> succeeds!
+  const retried = await ctx.call<{ kind: string; workflowId: string }>('retrySourceIngestion', {
+    projectId: proj.id,
+    workflowId: failedItem.workflowId,
+  })
+  assert.deepEqual(retried, { kind: 'admitted', workflowId: failedItem.workflowId })
+  for (let i = 0; i < 60; i++) {
+    const st = await ctx.call<any>('state', { projectId: proj.id })
+    if (!st.active) break
+    await new Promise(r => setTimeout(r, 25))
+  }
+  const listedAfterRetry = sourceIngestionListingSchema.parse(
+    await ctx.call('listSourceIngestions', { projectId: proj.id }),
+  )
+  const recoveredItem = listedAfterRetry.ingestions.find(i => i.workflowId === failedItem.workflowId)!
+  assert.equal(recoveredItem.status, 'succeeded')
+
+  // Dismiss settled item
+  await ctx.call('dismissSourceIngestion', { projectId: proj.id, id: recoveredItem.workflowId })
+  const listedAfterDismiss = sourceIngestionListingSchema.parse(
+    await ctx.call('listSourceIngestions', { projectId: proj.id, workflowIds: [recoveredItem.workflowId] }),
+  )
+  assert.deepEqual(listedAfterDismiss.absent, [recoveredItem.workflowId])
+
+  // Crash recovery: simulate lingering 'parsing' row across Workspace restart
+  const crashedId = randomUUID()
+  const now = new Date().toISOString()
+  ctx.db
+    .prepare(
+      `INSERT INTO source_ingestion(id,projectId,name,sourcePath,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt)
+       VALUES(?,?,?,?,'single',0,NULL,'parsing',NULL,NULL,NULL,?,?)`,
+    )
+    .run(crashedId, proj.id, 'SpreadBook.pdf', pdfA, now, now)
+
+  const restarted = new Workspace(
+    ctx.q,
+    ctx.lib,
+    ctx.conns,
+    ctx.engine,
+    ctx.reviews,
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+  )
+  const recoveredListing = sourceIngestionListingSchema.parse(
+    await restarted.call('listSourceIngestions', { projectId: proj.id }),
+  )
+  const crashedItem = recoveredListing.ingestions.find(i => i.workflowId === crashedId)!
+  assert.equal(crashedItem.status, 'failed')
+  assert.equal(crashedItem.failure.code, 'interrupted')
+  assert.equal(crashedItem.retryable, true)
+})

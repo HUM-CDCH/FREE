@@ -430,7 +430,14 @@ test('directory returns stable documentId across reprocess and reflects finalize
 
   let dir = directory(db)
   assert.deepEqual(dir.projectSources, [
-    { projectId: project.id, documentId: source1.documentId, id: source1.id, name: source1.name },
+    {
+      projectId: project.id,
+      documentId: source1.documentId,
+      id: source1.id,
+      name: source1.name,
+      createdAt: source1.createdAt,
+      pageCount: 12,
+    },
   ])
   assert.equal(dir.projects[0].summary.phase, 'pilot')
   assert.equal(dir.projects[0].summary.currentSchemaRevisionReviewed, false)

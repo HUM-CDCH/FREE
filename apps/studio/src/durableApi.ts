@@ -338,6 +338,7 @@ export const defaultHttpDurableApi: DurableApi = {
     await mod.downloadDocumentCompareExport(options)
   },
   subscribeSchemaSync(projectContextId, listener) {
+    assertDefaultDurableApiAllowed()
     return schemaRevisionsHttp.subscribeProjectSchemaSync(projectContextId, listener)
   },
 }

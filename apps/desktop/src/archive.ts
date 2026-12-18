@@ -9,11 +9,13 @@ import { durableValueSchema, type DurableValue, type ResultPath } from 'extracti
 import { schemaPathNames, type SavedSchemaDefinition, type SchemaNode } from 'extraction/schema'
 import { tableCellReview, type CellEdit } from 'extraction/table-cell-review'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords.ts'
+import { batchTables } from './batch.ts'
 import { connectionKeyringAccount, containsAuthUrl, ddl as connections, decodeAsciiEscapesForAuthCheck } from './connections.ts'
 import { parseDraft } from './definition.ts'
 import { CELLS_SLOT, computeCutDigestFromDb, legacyValueDigest } from './durable-helpers.ts'
+import { computeBatchSelectionDigest } from './engine.ts'
 import {
-  extractionSchemaDdl, flush, isDocumentName, schemaRevisionDdl, tables as library, verify,
+  documentDdl, extractionSchemaDdl, flush, isDocumentName, projectDdl, schemaRevisionDdl, tables as library, verify,
 } from './library.ts'
 import { PROJECT_CHAT_TEXT_LIMIT, tables as projectChat } from './project-chat.ts'
 import { canonicalJson, partition, place, schema as queue, verifyCheckpoints, type Packet, type Part } from './queue.ts'
@@ -23,7 +25,7 @@ import { sliceUtf16Safe } from './rpc-frame.ts'
 class ArchiveError extends Error {}
 function invalid(): never { throw new ArchiveError('invalid_archive') }
 
-export const CURRENT_VERSION = 5
+export const CURRENT_VERSION = 6
 const LEGACY_PROVIDER_LABELS: Record<string, string> = {
   'codex-cli': 'Codex CLI',
   openai: 'OpenAI',
@@ -950,6 +952,14 @@ function currentArchiveNeedsAuthScrub(db: DatabaseSync): boolean {
       if (hasCandidate && row.candidate != null && rawJsonContainsAuthUrl(String(row.candidate))) return true
     }
   }
+  if (tableNames.has('source_ingestion')) {
+    for (const row of db.prepare(
+      `SELECT name,sourcePath,errorMessage FROM source_ingestion WHERE ${authCandidateSql('name')} OR ${authCandidateSql('sourcePath')} OR (errorMessage IS NOT NULL AND ${authCandidateSql('errorMessage')})`,
+    ).iterate()) {
+      if (containsAuthUrl(String(row.name)) || containsAuthUrl(String(row.sourcePath))) return true
+      if (row.errorMessage != null && containsAuthUrl(String(row.errorMessage))) return true
+    }
+  }
   return false
 }
 
@@ -1378,6 +1388,28 @@ function scrubArchiveAuthUrls(
       modified = true
     }
   }
+  if (tableNames.has('source_ingestion')) {
+    const rows = db.prepare('SELECT id,name,sourcePath,errorMessage FROM source_ingestion').all()
+    const updateIng = db.prepare('UPDATE source_ingestion SET name=?, sourcePath=?, errorMessage=? WHERE id=?')
+    for (const row of rows) {
+      const rawName = String(row.name)
+      const rawPath = String(row.sourcePath)
+      const rawErr = row.errorMessage == null ? null : String(row.errorMessage)
+      const badName = containsAuthUrl(rawName)
+      const badPath = containsAuthUrl(rawPath)
+      const badErr = rawErr !== null && containsAuthUrl(rawErr)
+      if (!badName && !badPath && !badErr) continue
+      const nextName = badName
+        ? (sliceUtf16Safe(redactAuthUrls(rawName).trim(), 255).trim() || 'redacted.pdf')
+        : rawName
+      const nextPath = badPath ? '' : rawPath
+      const nextErr = badErr
+        ? (sliceUtf16Safe(redactAuthUrls(rawErr!).trim(), 512).trim() || 'Document conversion failed.')
+        : rawErr
+      updateIng.run(nextName, nextPath, nextErr, row.id)
+      modified = true
+    }
+  }
   // Stop any non-terminal job whose selection inputs or checkpoints were rewritten by auth-URL scrubbing:
   // redacted schema IDs/descriptions change Python's replay hash and derived valueIds, so leaving
   // such a job resumable could detach existing review decisions or re-issue paid calls.
@@ -1404,6 +1436,12 @@ function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
     db.exec('DELETE FROM assignment; DELETE FROM connection')
     if (db.prepare('SELECT 1 FROM connection UNION ALL SELECT 1 FROM assignment').get()) invalid()
     modified = true
+  }
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_ingestion'").get()) {
+    // Host filesystem paths must never leave the machine inside a portable backup archive.
+    if (db.prepare("UPDATE source_ingestion SET sourcePath='' WHERE sourcePath<>''").run().changes > 0) {
+      modified = true
+    }
   }
   if (scrubArchiveAuthUrls(db)) {
     modified = true
@@ -1512,6 +1550,23 @@ CREATE TRIGGER IF NOT EXISTS seal_review AFTER INSERT ON checkpoint WHEN new.ver
 END;
 `
 
+export const legacyLibraryV5 = `
+CREATE TABLE IF NOT EXISTS project(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL CHECK(length(trim(name))>0)
+) STRICT;
+CREATE TABLE IF NOT EXISTS document(
+  id TEXT PRIMARY KEY, projectId TEXT NOT NULL REFERENCES project ON DELETE CASCADE,
+  name TEXT NOT NULL, sha256 TEXT NOT NULL CHECK(length(sha256)=64), UNIQUE(projectId,sha256)
+) STRICT;
+CREATE TABLE IF NOT EXISTS source_revision(
+  ordinal INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, documentId TEXT NOT NULL REFERENCES document ON DELETE CASCADE,
+  generation TEXT NOT NULL, digest TEXT NOT NULL CHECK(length(digest)=64), manifest TEXT NOT NULL CHECK(length(manifest)=64),
+  info TEXT NOT NULL CHECK(json_valid(info)),
+  UNIQUE(documentId,generation)
+) STRICT;` + extractionSchemaDdl + schemaRevisionDdl + `
+CREATE INDEX IF NOT EXISTS project_jobs ON job(project);
+`
+
 export const preferencesDdl = `
 CREATE TABLE IF NOT EXISTS preference(
   key TEXT PRIMARY KEY,
@@ -1521,7 +1576,7 @@ CREATE TABLE IF NOT EXISTS preference(
 // Compare the declared version against its complete schema, including indexes and triggers.
 function catalog(db: DatabaseSync, opening = false) {
   const version = db.prepare('PRAGMA user_version').get()?.user_version
-  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5)
+  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== 6)
     throw new ArchiveError('unsupported_version')
   if (db.prepare('PRAGMA application_id').get()?.application_id !== 0) invalid()
   const schema = (db: DatabaseSync) => db.prepare(
@@ -1533,9 +1588,11 @@ function catalog(db: DatabaseSync, opening = false) {
   try {
     if (!opening || initialized || version !== 0) {
       if (version === CURRENT_VERSION) {
-        expected.exec(queue + library + projectChat + preferencesDdl)
+        expected.exec(queue + library + projectChat + preferencesDdl + batchTables)
+      } else if (version === 5) {
+        expected.exec(queue + legacyLibraryV5 + projectChat + preferencesDdl)
       } else if (version === 4) {
-        expected.exec(legacyQueueV4 + library + projectChat + preferencesDdl)
+        expected.exec(legacyQueueV4 + legacyLibraryV5 + projectChat + preferencesDdl)
       } else {
         expected.exec(legacyQueueV4 + legacyLibraryV1)
         if (version === 2 || version === 3) expected.exec(legacyAdviceV2)
@@ -1543,7 +1600,7 @@ function catalog(db: DatabaseSync, opening = false) {
       }
       if (hasConnections) expected.exec(connections)
       if (actual.some(row => row.name === 'correction')) {
-        expected.exec(version === CURRENT_VERSION ? reviews : legacyReviewsV4)
+        expected.exec(version >= 5 ? reviews : legacyReviewsV4)
       }
     }
     if (JSON.stringify(actual) !== JSON.stringify(schema(expected))) invalid()
@@ -1919,6 +1976,178 @@ function upgradeQueueAndReviewsToV5(db: DatabaseSync, now: string): void {
   }
 }
 
+function upgradeToV6(db: DatabaseSync, now: string): void {
+  const baseMs = Date.parse(now)
+  const ts = (offset: number) => new Date(baseMs + offset).toISOString()
+  const dbPath = db.location()
+  const profileRoot = dbPath ? dirname(dbPath) : null
+  const uuidRe = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
+  const dropTemps = () => {
+    for (const t of ['_mig_project', '_mig_document']) {
+      try { db.exec(`DROP TABLE IF EXISTS temp.${t}`) } catch { /* ignore cleanup error */ }
+    }
+  }
+  dropTemps()
+  try {
+    db.exec('CREATE TEMP TABLE _mig_project AS SELECT rowid AS _rowid, id, name FROM project ORDER BY rowid ASC')
+    db.exec('CREATE TEMP TABLE _mig_document AS SELECT rowid AS _rowid, id, projectId, name, sha256 FROM document ORDER BY rowid ASC')
+    db.exec('DROP TABLE document; DROP TABLE project;')
+    db.exec(projectDdl + documentDdl)
+
+    const insertProject = db.prepare('INSERT INTO project(id,name,createdAt) VALUES(?,?,?)')
+    const projects = db.prepare('SELECT id,name FROM temp._mig_project ORDER BY _rowid ASC').all()
+    for (let i = 0; i < projects.length; i++) {
+      const r = projects[i]!
+      insertProject.run(r.id, r.name, ts(i))
+    }
+
+    const latestRevStmt = db.prepare('SELECT id FROM source_revision WHERE documentId=? ORDER BY ordinal DESC LIMIT 1')
+    const insertDoc = db.prepare('INSERT INTO document(id,projectId,name,sha256,createdAt,pageCount) VALUES(?,?,?,?,?,?)')
+    const documents = db.prepare('SELECT id,projectId,name,sha256 FROM temp._mig_document ORDER BY _rowid ASC').all()
+    for (let i = 0; i < documents.length; i++) {
+      const r = documents[i]!
+      let pageCount = 0
+      if (profileRoot) {
+        const rev = latestRevStmt.get(r.id)
+        if (rev && typeof rev.id === 'string') {
+          try {
+            const raw = readFileSync(join(profileRoot, 'runs', rev.id, 'result', 'result.json'), 'utf8')
+            const manifest = JSON.parse(raw) as { page_count?: unknown }
+            if (typeof manifest.page_count === 'number' && Number.isInteger(manifest.page_count) && manifest.page_count > 0) {
+              pageCount = manifest.page_count
+            }
+          } catch { /* fallback to 0 when run manifest is absent */ }
+        }
+      }
+      insertDoc.run(r.id, r.projectId, r.name, r.sha256, ts(i), pageCount)
+    }
+
+    db.exec(batchTables)
+
+    // Backfill first-class batch_extraction & batch_extraction_member rows from existing batch/sample jobs.
+    const validProjects = new Set(db.prepare('SELECT id FROM project').all().map(r => String(r.id)))
+    const validSchemas = new Set(db.prepare('SELECT id FROM schema_revision').all().map(r => String(r.id)))
+    const validDocs = new Set(db.prepare('SELECT id FROM document').all().map(r => String(r.id)))
+    const validRevs = new Set(db.prepare('SELECT id FROM source_revision').all().map(r => String(r.id)))
+
+    type Group = {
+      batchId: string
+      projectId: string
+      schemaRevisionId: string
+      strategy: 'ARTICLE' | 'CATALOG'
+      trial: number
+      createdAt: string
+      targetId: string
+      options: unknown
+      startPage: number | null
+      catalogConcurrency: number
+      members: Array<{ extractionId: string; sourceDocumentId: string; sourceRevisionId: string }>
+      docIndex: Map<string, number>
+    }
+    const groups = new Map<string, Group>()
+    const jobRows = db.prepare(`
+      SELECT j.id AS extractionId, j.project AS projectId, j.source AS sourceRevisionId,
+             j.createdAt AS createdAt, r.documentId AS sourceDocumentId, s.inputs AS rawInputs
+      FROM job j
+      JOIN selection s ON s.job=j.id AND s.id=j.selection
+      LEFT JOIN source_revision r ON r.id=j.source
+      ORDER BY j.rowid ASC
+    `).all()
+
+    for (const row of jobRows) {
+      const extractionId = String(row.extractionId)
+      const projectId = String(row.projectId)
+      const sourceRevisionId = String(row.sourceRevisionId)
+      const sourceDocumentId = row.sourceDocumentId == null ? '' : String(row.sourceDocumentId)
+      if (!validProjects.has(projectId) || !validRevs.has(sourceRevisionId) || !validDocs.has(sourceDocumentId)) {
+        continue
+      }
+      let inputs: Record<string, unknown>
+      try { inputs = JSON.parse(String(row.rawInputs)) as Record<string, unknown> } catch { continue }
+      const rawBatchId = typeof inputs.batchId === 'string' && uuidRe.test(inputs.batchId) ? inputs.batchId : null
+      const mode = typeof inputs.mode === 'string' ? inputs.mode : null
+      if (!rawBatchId && mode !== 'batch' && mode !== 'sample') continue
+      const schemaRevisionId = typeof inputs.schemaRevisionId === 'string' ? inputs.schemaRevisionId : ''
+      const strategy = inputs.strategy === 'ARTICLE' || inputs.strategy === 'CATALOG' ? inputs.strategy : null
+      if (!validSchemas.has(schemaRevisionId) || !strategy) continue
+      const batchId = rawBatchId ?? extractionId
+      let group = groups.get(batchId)
+      if (!group) {
+        const targetObj = inputs.target && typeof inputs.target === 'object' && !Array.isArray(inputs.target)
+          ? (inputs.target as Record<string, unknown>)
+          : null
+        const targetId = typeof targetObj?.id === 'string' ? targetObj.id : ''
+        const startPage = typeof inputs.startPage === 'number' && Number.isInteger(inputs.startPage) && inputs.startPage >= 1
+          ? inputs.startPage
+          : null
+        const catalogConcurrency = typeof inputs.catalogConcurrency === 'number' && Number.isInteger(inputs.catalogConcurrency)
+          ? inputs.catalogConcurrency
+          : 1
+        group = {
+          batchId,
+          projectId,
+          schemaRevisionId,
+          strategy,
+          trial: mode === 'sample' ? 1 : 0,
+          createdAt: String(row.createdAt || now),
+          targetId,
+          options: inputs.options ?? {},
+          startPage,
+          catalogConcurrency,
+          members: [],
+          docIndex: new Map(),
+        }
+        groups.set(batchId, group)
+      }
+      if (group.projectId !== projectId) continue
+      const existingIdx = group.docIndex.get(sourceDocumentId)
+      if (existingIdx !== undefined) {
+        group.members[existingIdx] = { extractionId, sourceDocumentId, sourceRevisionId }
+      } else {
+        group.docIndex.set(sourceDocumentId, group.members.length)
+        group.members.push({ extractionId, sourceDocumentId, sourceRevisionId })
+      }
+    }
+
+    const insertBatch = db.prepare(`
+      INSERT INTO batch_extraction(id,projectId,schemaRevisionId,strategy,trial,selectionDigest,createdAt)
+      VALUES(?,?,?,?,?,?,?)
+    `)
+    const insertMember = db.prepare(`
+      INSERT INTO batch_extraction_member(batchId,ordinal,extractionId,sourceDocumentId,sourceRevisionId)
+      VALUES(?,?,?,?,?)
+    `)
+    for (const group of groups.values()) {
+      if (group.members.length === 0) continue
+      const selectionDigest = computeBatchSelectionDigest({
+        projectId: group.projectId,
+        schemaRevisionId: group.schemaRevisionId,
+        strategy: group.strategy,
+        sourceRevisionIds: group.members.map(m => m.sourceRevisionId),
+        options: group.options,
+        targetId: group.targetId,
+        startPage: group.startPage,
+        catalogConcurrency: group.catalogConcurrency,
+      })
+      insertBatch.run(
+        group.batchId,
+        group.projectId,
+        group.schemaRevisionId,
+        group.strategy,
+        group.trial,
+        selectionDigest,
+        group.createdAt,
+      )
+      for (let i = 0; i < group.members.length; i++) {
+        const m = group.members[i]!
+        insertMember.run(group.batchId, i, m.extractionId, m.sourceDocumentId, m.sourceRevisionId)
+      }
+    }
+  } finally {
+    dropTemps()
+  }
+}
+
 export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedKeyringAccounts: string[] } {
   try {
     const { version, initialized } = preflightMigrate(db)
@@ -1971,7 +2200,7 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
       db.exec('BEGIN IMMEDIATE')
       if (!db.isTransaction) invalid()
       if (!initialized) {
-        db.exec(queue + library + projectChat + preferencesDdl)
+        db.exec(queue + library + projectChat + preferencesDdl + batchTables)
       } else {
         const now = new Date().toISOString()
         if (version < 4) {
@@ -2131,7 +2360,14 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
         }
 
         // Upgrade v0/v1/v2/v3/v4 queue + review tables to v5 DDL verbatim.
-        upgradeQueueAndReviewsToV5(db, now)
+        if (version < 5) {
+          upgradeQueueAndReviewsToV5(db, now)
+        }
+
+        // Upgrade v0..v5 library tables to v6 DDL verbatim and backfill batch_extraction & document.pageCount.
+        if (version < 6) {
+          upgradeToV6(db, now)
+        }
 
         // Scrub legacy auth URLs deterministically across every remaining table
         // (project, extraction_schema, connection, selection, part/checkpoint, command, correction, project_chat).
@@ -2183,8 +2419,14 @@ function install(source: string, destination: string, live?: DatabaseSync) {
       const { hasConnections, rows } = check(db)
       if (live) {
         scrubBackupSnapshot(db, hasConnections)
-      } else if (hasConnections) {
-        if (db.prepare('SELECT 1 FROM connection UNION ALL SELECT 1 FROM assignment').get()) invalid()
+      } else {
+        if (hasConnections && db.prepare('SELECT 1 FROM connection UNION ALL SELECT 1 FROM assignment').get()) invalid()
+        if (
+          db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_ingestion'").get() &&
+          db.prepare("SELECT 1 FROM source_ingestion WHERE sourcePath<>'' LIMIT 1").get()
+        ) {
+          invalid()
+        }
       }
       assets(rows, source, stage)
     } finally { db.close() }

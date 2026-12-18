@@ -100,7 +100,7 @@ export function access(
         const version = handle.prepare('PRAGMA user_version').get()?.user_version
         const populated = handle.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()
         // A newly restored copy already has a verified backup at its source.
-        if (mode === 'active' && populated && (version === 0 || version === 1 || version === 2 || version === 3 || version === 4))
+        if (mode === 'active' && populated && (version === 0 || version === 1 || version === 2 || version === 3 || version === 4 || version === 5))
           createBackup(handle, profile, join(dirname(root), 'FREE-' + randomUUID()))
         migrate(handle, deletedKeyringAccounts ? { deletedKeyringAccounts } : undefined)
       }
@@ -191,7 +191,7 @@ export function access(
       throw Error(restart ? 'restart_required' : 'recovery_required')
     }
     if (method !== 'restore' && method !== 'backup' && method !== 'rollback') {
-      if ((method === 'pdf' || method === 'markdown' || method === 'parsedDocument') && readSelector() !== original) throw Error('invalid_archive')
+      if ((method === 'pdf' || method === 'sourcePdfInfo' || method === 'markdown' || method === 'parsedDocument') && readSelector() !== original) throw Error('invalid_archive')
       pending++
       try {
         const value = await workspace!(method, params)

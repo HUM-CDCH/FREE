@@ -294,6 +294,8 @@ export function BatchExtractionMembers({
   onOpenMember,
   onStop,
   stopping = false,
+  onResume,
+  resuming = false,
   newest = null,
 }: {
   batch: BatchExtraction
@@ -323,6 +325,9 @@ export function BatchExtractionMembers({
   /** Stops every member still at work; offered while one is. */
   onStop?(): void
   stopping?: boolean
+  /** Resumes paused or interrupted batch members (Desktop host batch-level resume with consent). */
+  onResume?(): void
+  resuming?: boolean
 }) {
   const status = batchStatus(batch)
   const outcome = batchOutcome(batch, newest)
@@ -339,6 +344,12 @@ export function BatchExtractionMembers({
             label={status.label}
             estimate={status.running ? liveBatchEstimateFragment(batch, now) : null}
           />
+          {onResume && (
+            <Button size="sm" variant="positive" disabled={resuming || stopping} onClick={onResume}
+              title="Resume paused or interrupted documents in this batch">
+              {resuming ? 'Resuming…' : 'Resume batch'}
+            </Button>
+          )}
           {onStop && batchStoppable(batch) && (
             <Button size="sm" variant="danger" disabled={stopping} onClick={onStop}
               title="Stop every document still being extracted; finished ones keep their results">
