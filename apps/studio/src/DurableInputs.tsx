@@ -27,13 +27,30 @@ type SelectionTargetMeta = {
   model?: string
   provider?: string
   baseUrl?: string
+  credential?: string
   contextTokens?: number
   maxTokens?: number
 }
 
 function keyOfSelectionTarget(target: SelectionTargetMeta | null | undefined): string {
   if (!target?.id) return ''
-  return target.model ? `${target.id}::${target.model}` : target.id
+  const base = target.model ? `${target.id}::${target.model}` : target.id
+  if (
+    typeof target.provider === 'string' &&
+    typeof target.baseUrl === 'string' &&
+    typeof target.credential === 'string' &&
+    typeof target.contextTokens === 'number' &&
+    typeof target.maxTokens === 'number'
+  ) {
+    return `${base}::${target.provider}::${target.baseUrl}::${target.credential}::${target.contextTokens}::${target.maxTokens}`
+  }
+  return base
+}
+
+function labelOfHistoricalTarget(target: SelectionTargetMeta | null | undefined, fallbackKey: string): string {
+  if (!target) return fallbackKey
+  const parts = [target.model || target.id, target.baseUrl].filter(Boolean)
+  return parts.length > 0 ? `${parts.join(' · ')} (current run)` : fallbackKey
 }
 
 function limitsFromTargetMeta(target: SelectionTargetMeta | null | undefined): { contextTokens: number; maxTokens: number } | null {
@@ -139,18 +156,17 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
     ? (reasoningTargetId && reasoningTargetId !== effectiveTargetForLimits ? reasoningTargetId : null)
     : null
   const fieldsLimits = localSelectionControls
-    ? (api.getTargetLimits?.(effectiveTargetForLimits)
-      ?? (effectiveTargetForLimits === initialTargetId ? limitsFromTargetMeta(selectionTarget) : null))
+    ? (effectiveTargetForLimits === initialTargetId && limitsFromTargetMeta(selectionTarget)
+        ? limitsFromTargetMeta(selectionTarget)
+        : (api.getTargetLimits?.(effectiveTargetForLimits) ?? limitsFromTargetMeta(selectionTarget)))
     : null
   const reasoningLimits = localSelectionControls && effectiveReasoningForLimits
-    ? (api.getTargetLimits?.(effectiveReasoningForLimits)
-      ?? (effectiveReasoningForLimits === initialReasoningTargetId ? limitsFromTargetMeta(selectionReasoningTarget) : null))
+    ? (effectiveReasoningForLimits === initialReasoningTargetId && limitsFromTargetMeta(selectionReasoningTarget)
+        ? limitsFromTargetMeta(selectionReasoningTarget)
+        : (api.getTargetLimits?.(effectiveReasoningForLimits) ?? null))
     : null
   const activeTargetLimits = localSelectionControls
-    ? combineTargetLimits(
-        fieldsLimits ?? limitsFromTargetMeta(selectionTarget),
-        reasoningLimits,
-      )
+    ? combineTargetLimits(fieldsLimits, reasoningLimits)
     : null
   const catalogBudgetIssues: string[] = []
   if (localSelectionControls && attempt.strategy === 'CATALOG' && editor.draft && activeTargetLimits) {
@@ -203,6 +219,7 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
       const reasoningChanged = localSelectionControls && reasoningTargetId !== initialReasoningTargetId
       await api.saveSelection(attempt.extractionId,{
         expectedVersion:baseline.controlVersion,
+        ...(localSelectionControls ? { expectedControlVersion: baseline.controlVersion } : {}),
         schemaRevisionId:schemaId,
         method,
         ...(targetChanged ? { targetId: effectiveTargetId } : {}),
@@ -236,7 +253,7 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
                 choices={[
                   ...listing.models.map(model=>({key:model.key,name:model.repo,serving:model.serving})),
                   ...(initialTargetId && !listing.models.some(model=>model.key===initialTargetId)
-                    ? [{key:initialTargetId,name:selectionTarget?.model?`${selectionTarget.model} (current run)`:initialTargetId,serving:true}]
+                    ? [{key:initialTargetId,name:labelOfHistoricalTarget(selectionTarget,initialTargetId),serving:true}]
                     : []),
                 ]}
                 unserved="Unavailable" onChange={(key:string)=>setTargetId(key)}/>
@@ -248,7 +265,7 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
                 choices={[
                   ...listing.models.map(model=>({key:model.key,name:model.repo,serving:model.serving})),
                   ...(initialReasoningTargetId && !listing.models.some(model=>model.key===initialReasoningTargetId)
-                    ? [{key:initialReasoningTargetId,name:selectionReasoningTarget?.model?`${selectionReasoningTarget.model} (current run)`:initialReasoningTargetId,serving:true}]
+                    ? [{key:initialReasoningTargetId,name:labelOfHistoricalTarget(selectionReasoningTarget,initialReasoningTargetId),serving:true}]
                     : []),
                 ]}
                 unserved="Unavailable" onChange={(key:string)=>setReasoningTargetId(key)}/>

@@ -51,6 +51,7 @@ const { pendingExtractSource } = await import('../ui/Project.tsx')
 const {
   buildDesktopExtractionModelListing,
   createDesktopDurableApi,
+  encodeDesktopTargetDescriptorKey,
   isDesktopTransientReadError,
   readDesktopParsedDocument,
 } = await import('../ui/desktopDurableApi.ts')
@@ -926,9 +927,11 @@ test('P2 Round 1 regressions (#3, #5, #14, #15, #16): pendingSelection resume gu
   }
   const listing = buildDesktopExtractionModelListing(workspace as never)
   assert.ok(listing)
-  assert.equal(listing.defaults.fields, 'conn-1::gpt-6.3-astra')
-  assert.equal(listing.models.find(m => m.key === 'conn-1::gpt-6.3-astra')?.serving, true)
-  assert.equal(listing.models.find(m => m.key === 'conn-2::gpt-5')?.serving, false)
+  const conn1Key = encodeDesktopTargetDescriptorKey(conn1)
+  const conn2Key = encodeDesktopTargetDescriptorKey(conn2)
+  assert.equal(listing.defaults.fields, conn1Key)
+  assert.equal(listing.models.find(m => m.key === conn1Key)?.serving, true)
+  assert.equal(listing.models.find(m => m.key === conn2Key)?.serving, false)
 
   const saveCalls: Array<{ method: string; params: Record<string, unknown> }> = []
   const api = createDesktopDurableApi(
@@ -940,7 +943,7 @@ test('P2 Round 1 regressions (#3, #5, #14, #15, #16): pendingSelection resume gu
   )
   const listedViaApi = await api.readExtractionModels()
   assert.equal(listedViaApi?.models.length, 2)
-  assert.equal(listedViaApi?.models.find(m => m.key === 'conn-2::gpt-5')?.serving, true)
+  assert.equal(listedViaApi?.models.find(m => m.key === conn2Key)?.serving, true)
 
   const advancedMethod = { models: null, settings: { unified: { overlap: 300, input_tokens: 16000 } } }
   await api.saveSelection(JOB_1, {

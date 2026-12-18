@@ -69,7 +69,7 @@ type ProbeInputs = {
   providers: readonly ProviderDescriptor[]
   probe?: ProviderConfigApi['probe']
   baseUrlIssue?: (provider: ProviderKind, baseUrl: string) => string | null
-  shouldAutoProbe?: (connection: ModelConnection) => boolean
+  shouldAutoProbe?: (connection: ModelConnection, context?: { hasTypedKey?: boolean }) => boolean
 }
 
 /**
@@ -170,7 +170,8 @@ export function useProbeLifecycle({ providers, probe, baseUrlIssue, shouldAutoPr
       idle(connection.id)
       return
     }
-    if (shouldAutoProbe && !shouldAutoProbe(connection)) {
+    const hasTypedKey = typeof credential === 'string' && credential !== ''
+    if (shouldAutoProbe && !shouldAutoProbe(connection, { hasTypedKey })) {
       idle(connection.id)
       return
     }
@@ -191,7 +192,8 @@ export function useProbeLifecycle({ providers, probe, baseUrlIssue, shouldAutoPr
    *  lacking a credential (`undefined`) wait for an explicit check (`refresh`). */
   function refreshAll(entries: readonly { connection: ModelConnection; credential: ProbeCredential }[]): void {
     for (const { connection, credential } of entries) {
-      if (shouldAutoProbe && !shouldAutoProbe(connection)) {
+      const hasTypedKey = typeof credential === 'string' && credential !== ''
+      if (shouldAutoProbe && !shouldAutoProbe(connection, { hasTypedKey })) {
         idle(connection.id)
         continue
       }

@@ -99,21 +99,85 @@ export type DesktopWorkspaceModelSource = Pick<
 
 export const DESKTOP_TARGET_KEY_SEP = '::'
 
-/** Encodes a model-specific Desktop target key (`<connectionId>::<modelId>`) so multiple models sharing one connection never collide. */
+/**
+ * Encodes a complete non-secret Desktop target descriptor key so historical destinations
+ * differing in endpoint, credential mode, or token limits never collide with modified live connections.
+ */
+export function encodeDesktopTargetDescriptorKey(target: {
+  id: string
+  provider?: string
+  model?: string
+  baseUrl?: string
+  credential?: string
+  contextTokens?: number
+  maxTokens?: number
+}): string {
+  const base = target.model ? `${target.id}${DESKTOP_TARGET_KEY_SEP}${target.model}` : target.id
+  if (
+    typeof target.provider === 'string' &&
+    typeof target.baseUrl === 'string' &&
+    typeof target.credential === 'string' &&
+    typeof target.contextTokens === 'number' &&
+    typeof target.maxTokens === 'number'
+  ) {
+    return [
+      target.id,
+      target.model ?? '',
+      target.provider,
+      target.baseUrl,
+      target.credential,
+      String(target.contextTokens),
+      String(target.maxTokens),
+    ].join(DESKTOP_TARGET_KEY_SEP)
+  }
+  return base
+}
+
+/** Encodes a model-specific Desktop target key (`<connectionId>::<modelId>`). */
 export function encodeDesktopTargetKey(connectionId: string, modelId: string): string {
   return modelId ? `${connectionId}${DESKTOP_TARGET_KEY_SEP}${modelId}` : connectionId
 }
 
-/** Decodes `<connectionId>::<modelId>` (or `<uuid>:<modelId>`), returning `null` for legacy bare connection IDs. */
+/** Decodes a full 7-part descriptor key, `<connectionId>::<modelId>`, or `<uuid>:<modelId>`. */
 export function decodeDesktopTargetKey(
   key: string | null | undefined,
-): { connectionId: string; modelId: string } | null {
+): {
+  connectionId: string
+  modelId: string
+  fullDescriptor?: {
+    provider: string
+    baseUrl: string
+    credential: string
+    contextTokens: number
+    maxTokens: number
+  }
+} | null {
   if (!key) return null
-  const sep = key.indexOf(DESKTOP_TARGET_KEY_SEP)
-  if (sep > 0 && sep + DESKTOP_TARGET_KEY_SEP.length < key.length) {
-    return {
-      connectionId: key.slice(0, sep),
-      modelId: key.slice(sep + DESKTOP_TARGET_KEY_SEP.length),
+  if (key.includes(DESKTOP_TARGET_KEY_SEP)) {
+    const parts = key.split(DESKTOP_TARGET_KEY_SEP)
+    if (parts.length === 7 && parts[0] && parts[1]) {
+      const contextTokens = Number(parts[5])
+      const maxTokens = Number(parts[6])
+      if (Number.isFinite(contextTokens) && Number.isFinite(maxTokens)) {
+        return {
+          connectionId: parts[0],
+          modelId: parts[1],
+          fullDescriptor: {
+            provider: parts[2]!,
+            baseUrl: parts[3]!,
+            credential: parts[4]!,
+            contextTokens,
+            maxTokens,
+          },
+        }
+      }
+    }
+    const sep = key.indexOf(DESKTOP_TARGET_KEY_SEP)
+    if (sep > 0 && sep + DESKTOP_TARGET_KEY_SEP.length < key.length) {
+      return {
+        connectionId: key.slice(0, sep),
+        modelId: key.slice(sep + DESKTOP_TARGET_KEY_SEP.length),
+      }
     }
   }
   const colon = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i.exec(key)
@@ -127,7 +191,7 @@ function collectWorkspaceTargets(workspace: DesktopWorkspaceModelSource): Target
   const byKey = new Map<string, Target>()
   const add = (target: Target | null | undefined) => {
     if (!target || target.credential === 'forgotten' || !target.model) return
-    const key = encodeDesktopTargetKey(target.id, target.model)
+    const key = encodeDesktopTargetDescriptorKey(target)
     if (!byKey.has(key)) byKey.set(key, target)
   }
   add(workspace.roles.fields)
@@ -139,14 +203,23 @@ function collectWorkspaceTargets(workspace: DesktopWorkspaceModelSource): Target
   return [...byKey.values()]
 }
 
-/** Resolves a model-specific target key (`<id>::<model>`) or legacy bare connection ID against workspace targets. */
+/**
+ * Resolves a full descriptor key, `<id>::<model>` key, or legacy bare connection ID against workspace targets.
+ * A full descriptor key NEVER silently falls back to a modified live connection with a different endpoint,
+ * credential mode, or token limit.
+ */
 export function resolveDesktopTarget(
   workspace: DesktopWorkspaceModelSource | null | undefined,
   key: string | null | undefined,
 ): Target | undefined {
   if (!workspace || !key) return undefined
   const candidates = collectWorkspaceTargets(workspace)
+  const exactFull = candidates.find(t => encodeDesktopTargetDescriptorKey(t) === key)
+  if (exactFull) return exactFull
   const decoded = decodeDesktopTargetKey(key)
+  if (decoded?.fullDescriptor) {
+    return undefined
+  }
   if (decoded) {
     return candidates.find(t => t.id === decoded.connectionId && t.model === decoded.modelId)
   }
@@ -154,8 +227,8 @@ export function resolveDesktopTarget(
 }
 
 /**
- * Builds Studio's `ExtractionModelListing` from Desktop's active configured targets so
- * `DurableInputs` ("Change inputs") lets researchers pick distinct models even when sharing a connection.
+ * Builds Studio's `ExtractionModelListing` from Desktop's active configured targets using full
+ * non-secret destination descriptor keys so `DurableInputs` distinguishes historical vs modified endpoints/limits.
  */
 export function buildDesktopExtractionModelListing(
   workspace: DesktopWorkspaceModelSource | null | undefined,
@@ -168,7 +241,7 @@ export function buildDesktopExtractionModelListing(
   const models: ExtractionModelListing['models'] = targets.map((conn: Target) => {
     const serving = !missing.has(conn.id) && (conn.provider !== 'codex-cli' || codexUsable)
     return {
-      key: encodeDesktopTargetKey(conn.id, conn.model),
+      key: encodeDesktopTargetDescriptorKey(conn),
       repo: `${conn.model} · ${providers[conn.provider]} (${conn.baseUrl})`,
       roles: ['fields', 'reasoning'],
       reachable: serving,
@@ -181,8 +254,8 @@ export function buildDesktopExtractionModelListing(
   const defaultReasoning = workspace.roles.reasoning ?? defaultFields
   return {
     defaults: {
-      fields: encodeDesktopTargetKey(defaultFields.id, defaultFields.model),
-      reasoning: encodeDesktopTargetKey(defaultReasoning.id, defaultReasoning.model),
+      fields: encodeDesktopTargetDescriptorKey(defaultFields),
+      reasoning: encodeDesktopTargetDescriptorKey(defaultReasoning),
     },
     models,
   }
@@ -360,6 +433,9 @@ export function createDesktopDurableApi(
         await invoke('durableSaveSelection', {
           id: extractionId,
           expectedVersion: body.expectedVersion,
+          ...(body.expectedControlVersion !== undefined
+            ? { expectedControlVersion: body.expectedControlVersion }
+            : {}),
           schemaRevisionId: body.schemaRevisionId,
           ...(sanitizedMethod !== undefined ? { method: sanitizedMethod } : {}),
           ...(target !== undefined ? { target } : {}),
@@ -459,22 +535,38 @@ export function createDesktopDurableApi(
       if (!workspace) return null
       const targets = collectWorkspaceTargets(workspace)
       if (targets.length === 0 && workspace.connections.length === 0) return null
-      const fieldsTarget = targetId
-        ? resolveDesktopTarget(workspace, targetId)
-        : (workspace.roles.fields ?? effectiveRoleTarget(workspace as DesktopWorkspaceState, 'extract') ?? targets[0] ?? workspace.connections[0])
-      const reasoningTarget =
+      const limitsFor = (key: string | null | undefined): { contextTokens: number; maxTokens: number } | null => {
+        if (!key) return null
+        const resolved = resolveDesktopTarget(workspace, key)
+        if (resolved) return { contextTokens: resolved.contextTokens, maxTokens: resolved.maxTokens }
+        // Preserve historical limits encoded inside a full descriptor key when live connection changed!
+        const decoded = decodeDesktopTargetKey(key)
+        if (decoded?.fullDescriptor) {
+          return {
+            contextTokens: decoded.fullDescriptor.contextTokens,
+            maxTokens: decoded.fullDescriptor.maxTokens,
+          }
+        }
+        return null
+      }
+      const defaultFields = workspace.roles.fields ?? effectiveRoleTarget(workspace as DesktopWorkspaceState, 'extract') ?? targets[0] ?? workspace.connections[0]
+      const fieldsLimits = targetId
+        ? limitsFor(targetId)
+        : (defaultFields ? { contextTokens: defaultFields.contextTokens, maxTokens: defaultFields.maxTokens } : null)
+      const reasoningLimits =
         reasoningTargetId !== undefined
-          ? (reasoningTargetId ? resolveDesktopTarget(workspace, reasoningTargetId) : undefined)
-          : (!targetId ? workspace.roles.reasoning : undefined)
-      if (!fieldsTarget && !reasoningTarget) return null
-      if (fieldsTarget && reasoningTarget) {
+          ? limitsFor(reasoningTargetId)
+          : (!targetId && workspace.roles.reasoning
+              ? { contextTokens: workspace.roles.reasoning.contextTokens, maxTokens: workspace.roles.reasoning.maxTokens }
+              : null)
+      if (!fieldsLimits && !reasoningLimits) return null
+      if (fieldsLimits && reasoningLimits) {
         return {
-          contextTokens: Math.min(fieldsTarget.contextTokens, reasoningTarget.contextTokens),
-          maxTokens: Math.min(fieldsTarget.maxTokens, reasoningTarget.maxTokens),
+          contextTokens: Math.min(fieldsLimits.contextTokens, reasoningLimits.contextTokens),
+          maxTokens: Math.min(fieldsLimits.maxTokens, reasoningLimits.maxTokens),
         }
       }
-      const single = fieldsTarget ?? reasoningTarget!
-      return { contextTokens: single.contextTokens, maxTokens: single.maxTokens }
+      return fieldsLimits ?? reasoningLimits
     },
 
     async listSchemaRevisions(_projectContextId, extractionSchemaId, limit, signal) {

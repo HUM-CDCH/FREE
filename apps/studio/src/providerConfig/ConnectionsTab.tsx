@@ -22,9 +22,14 @@ type Props = {
   onSelect: (id: string) => void
   keyPersistence?: 'browser' | 'keychain'
   keychainAvailable?: boolean
-  renderProviderRuntime?: (provider: ProviderKind, connection?: ModelConnection) => ReactNode
+  renderProviderRuntime?: (
+    provider: ProviderKind,
+    connection?: ModelConnection,
+    context?: { onRefreshModels?: () => void },
+  ) => ReactNode
   allowCliConnections?: boolean
   onCheckConnection?: (connection: ModelConnection) => void
+  onRefreshModels?: (connection: ModelConnection) => void
 }
 
 /** Every connection a route may name, the deployment's first, and the selected one's details. */
@@ -43,6 +48,7 @@ export function ConnectionsTab({
   renderProviderRuntime,
   allowCliConnections = false,
   onCheckConnection,
+  onRefreshModels,
 }: Props) {
   const deployed = (connection: ModelConnection) => deployment.connections.some(({ id }) => id === connection.id)
   const aside = useRef<HTMLElement>(null)
@@ -126,6 +132,7 @@ export function ConnectionsTab({
             probe={probes[selected.id]}
             headingRef={detailHeading}
             renderProviderRuntime={renderProviderRuntime}
+            onRefreshModels={onRefreshModels}
           />
         ) : (
           <ConnectionForm
@@ -142,6 +149,7 @@ export function ConnectionsTab({
             keychainAvailable={keychainAvailable}
             renderProviderRuntime={renderProviderRuntime}
             onCheckConnection={onCheckConnection}
+            onRefreshModels={onRefreshModels}
           />
         )}
       </section>
@@ -164,14 +172,22 @@ function DeploymentConnection({
   probe,
   headingRef,
   renderProviderRuntime,
+  onRefreshModels,
 }: {
   connection: ModelConnection
   probe: ProbeView | undefined
   headingRef: RefObject<HTMLHeadingElement | null>
-  renderProviderRuntime?: (provider: ProviderKind, connection?: ModelConnection) => ReactNode
+  renderProviderRuntime?: (
+    provider: ProviderKind,
+    connection?: ModelConnection,
+    context?: { onRefreshModels?: () => void },
+  ) => ReactNode
+  onRefreshModels?: (connection: ModelConnection) => void
 }) {
   const models = probeCatalog(probe)
-  const runtimeSlot = renderProviderRuntime?.(connection.provider, connection)
+  const runtimeSlot = renderProviderRuntime?.(connection.provider, connection, {
+    onRefreshModels: onRefreshModels ? () => onRefreshModels(connection) : undefined,
+  })
   return (
     <div className="flex flex-col gap-2">
       <h3 ref={headingRef} tabIndex={-1} className="text-[14px] font-bold text-ink [overflow-wrap:anywhere]">{connection.name}</h3>
@@ -206,6 +222,7 @@ function ConnectionForm({
   keychainAvailable,
   renderProviderRuntime,
   onCheckConnection,
+  onRefreshModels,
 }: {
   connection: ModelConnection
   provider: ProviderDescriptor | undefined
@@ -217,12 +234,20 @@ function ConnectionForm({
   onDelete: () => void
   keyPersistence: 'browser' | 'keychain'
   keychainAvailable: boolean
-  renderProviderRuntime?: (provider: ProviderKind, connection?: ModelConnection) => ReactNode
+  renderProviderRuntime?: (
+    provider: ProviderKind,
+    connection?: ModelConnection,
+    context?: { onRefreshModels?: () => void },
+  ) => ReactNode
   onCheckConnection?: (connection: ModelConnection) => void
+  onRefreshModels?: (connection: ModelConnection) => void
 }) {
   const baseUrlIssueId = useId()
   const baseUrlIssue = editor.baseUrlIssues[connection.id]
-  const runtimeSlot = renderProviderRuntime?.(connection.provider, connection)
+  const refreshModels = onRefreshModels ?? onCheckConnection
+  const runtimeSlot = renderProviderRuntime?.(connection.provider, connection, {
+    onRefreshModels: refreshModels ? () => refreshModels(connection) : undefined,
+  })
   const isCli = provider?.transport === 'cli'
   const canCheckNow =
     Boolean(onCheckConnection) &&

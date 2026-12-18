@@ -227,7 +227,11 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
           ...histPacket.snapshot,
         }
         reprocessValueIds = selectionRow.reprocessValueIds
-        priorAnswers = q.allPriorAnswers(id, selectionRow.historicalSnapshot)
+        priorAnswers = q.allPriorAnswers(
+          id,
+          Math.max(selectionRow.historicalSnapshot, job.version),
+          inputs.selectionId,
+        )
       }
     } else if (selectionRow && selectionRow.ordinal > 1 && job.version > 0 && inputs.replayKeyVersion === 3) {
       // Preserve committed answers from prior selections on replayKeyVersion 3 role switches

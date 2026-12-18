@@ -986,6 +986,15 @@ export class DurableStore {
         decisionDigest: String(row.decisionDigest),
         createdAt: String(row.createdAt),
       }))
+    const projectModelMeta = (t: Record<string, unknown>) => ({
+      ...(typeof t.id === 'string' ? { id: t.id } : {}),
+      provider: t.provider,
+      model: t.model,
+      baseUrl: t.baseUrl,
+      ...(typeof t.credential === 'string' ? { credential: t.credential } : {}),
+      ...(typeof t.contextTokens === 'number' ? { contextTokens: t.contextTokens } : {}),
+      ...(typeof t.maxTokens === 'number' ? { maxTokens: t.maxTokens } : {}),
+    })
     const effective = selections.map(sel => {
       const effectiveReasoning = sel.reasoningTarget ?? sel.target
       return {
@@ -993,22 +1002,8 @@ export class DurableStore {
         configuration: {
           models: sel.target
             ? {
-                fields: {
-                  provider: sel.target.provider,
-                  model: sel.target.model,
-                  baseUrl: sel.target.baseUrl,
-                },
-                reasoning: effectiveReasoning
-                  ? {
-                      provider: effectiveReasoning.provider,
-                      model: effectiveReasoning.model,
-                      baseUrl: effectiveReasoning.baseUrl,
-                    }
-                  : {
-                      provider: sel.target.provider,
-                      model: sel.target.model,
-                      baseUrl: sel.target.baseUrl,
-                    },
+                fields: projectModelMeta(sel.target),
+                reasoning: projectModelMeta(effectiveReasoning ?? sel.target),
               }
             : {},
           options: sel.resolved.options,

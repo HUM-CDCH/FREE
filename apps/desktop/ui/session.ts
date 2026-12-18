@@ -36,6 +36,7 @@ export type DesktopSource = Omit<WorkspaceState['sources'][number], 'createdAt' 
 }
 
 export type DesktopJobSummary = JobSummary & {
+  controlVersion?: number
   reviewed?: boolean
   extractionSchemaId?: string | null
   schemaRevisionNumber?: number | null
@@ -158,6 +159,7 @@ const errors: Record<string, string> = {
   invalid_edit: 'This value does not match the field type.',
   control_conflict: 'Another action changed this extraction. Reload and try again.',
   selection_pending: 'Apply or discard staged input changes before resuming.',
+  selection_stale: 'The extraction inputs changed while confirming. Reload and try again.',
   selection_invalid: 'Check the revised inputs and try again.',
   parsed_document_unavailable: 'Structured source text is not available for this PDF yet.',
   unreviewed_values: 'Check the remaining values before finalizing.',

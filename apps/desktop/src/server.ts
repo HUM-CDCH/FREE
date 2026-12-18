@@ -171,6 +171,7 @@ function open(db: DatabaseSync, profile: string) {
   )
   library.reconcile()
   const connections = new Connections(q, profile)
+  void connections.recoverPendingKeychainCleanup().catch(() => {})
 
   const hasActiveCodexJob = () => {
     const rows = q.db.prepare(`

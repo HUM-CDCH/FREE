@@ -108,9 +108,11 @@ invalidates active pins; changing a base URL drops any prior stored key and
 requires a fresh destination check. **Forget** revokes the connection and
 deletes any remembered key.
 The connection test sends “Title: Atlante” and a random challenge in the output
-schema (falling back to prompt-only JSON with the challenge schema only after an
-explicit capability-unsupported refusal, never on schema/property validation
-errors). It verifies a real save and readback using
+schema: HTTP providers send the challenge through their native structured-output
+mechanism first (falling back to prompt-only JSON with the challenge schema only
+after an explicit mechanism-unsupported refusal, never on schema/property
+validation errors), while Claude Code CLI runs its inherently stdin prompt-only
+JSON probe with the same random challenge. It verifies a real save and readback using
 an isolated in-memory SQLite database. This test precedes every extraction,
 including a resumed one (testing both `fields` and `reasoning` destinations when
 configured separately).

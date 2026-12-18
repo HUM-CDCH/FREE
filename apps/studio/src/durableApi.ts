@@ -65,9 +65,11 @@ export type DurableFinalizeCut = {
 
 export type DurableSelectionSaveBody = {
   expectedVersion: number
+  /** Optional explicit control version fence (Desktop mirrors `expectedVersion`). */
+  expectedControlVersion?: number
   schemaRevisionId: string
   method: unknown
-  /** Desktop saved model target key (`<connectionId>::<modelId>` or legacy `<connectionId>`) for Field values. */
+  /** Desktop saved model target key (full descriptor or legacy `<connectionId>::<modelId>` / `<connectionId>`) for Field values. */
   targetId?: string
   /** Desktop saved model target key for Reasoning (`undefined` = keep unchanged, `null` = follow Field values). */
   reasoningTargetId?: string | null

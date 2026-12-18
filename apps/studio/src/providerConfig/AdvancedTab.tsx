@@ -9,6 +9,7 @@ import type { ModelConfig } from '../../shared/modelConfig.contract'
 import {
   ProviderConfigApiContext,
   type ProviderConfigExtractionModelCopy,
+  type ProviderConfigExtractionRoutes,
 } from '../providerConfigApi'
 import { ExplainButton, GuideProvider, HowThisWorksButton } from './AdvancedGuide'
 import { SECTION_TOPIC, type GuideTopicId } from './advancedGuide.data'
@@ -42,6 +43,8 @@ type Props = {
   extractionModelCopy?: ProviderConfigExtractionModelCopy
   /** Optional extraction model listing for resolving friendly model labels in Effective settings. */
   extractionListing?: ExtractionModelListing | null
+  /** Optional connection-based extraction routes (Desktop) for unambiguous Effective settings labels. */
+  extractionRoutes?: ProviderConfigExtractionRoutes
 }
 
 /** The starting point last used, and the Article draft (with its number text) that Undo restores. `shown` is the
@@ -84,6 +87,7 @@ export function AdvancedTab({
   articleIssue: articleIssueProp,
   extractionModelCopy: extractionModelCopyProp,
   extractionListing = null,
+  extractionRoutes,
 }: Props) {
   const providerConfigApi = useContext(ProviderConfigApiContext)
   const articleIssue = articleIssueProp ?? providerConfigApi?.capabilities?.articleIssue
@@ -189,6 +193,7 @@ export function AdvancedTab({
               articleIssue={articleIssue}
               extractionModelCopy={extractionModelCopy}
               extractionListing={extractionListing}
+              extractionRoutes={extractionRoutes}
             />
           )
           : <UnifiedCatalogView draft={draft} saved={saved} editor={editor} focusIssue={focusIssue} previousSettings={previousSettings} />}
@@ -206,7 +211,8 @@ function ArticleSettingsView({
   articleIssue,
   extractionModelCopy,
   extractionListing,
-}: Pick<Props, 'draft' | 'saved' | 'editor' | 'focusIssue' | 'previousSettings' | 'articleIssue' | 'extractionModelCopy' | 'extractionListing'>) {
+  extractionRoutes,
+}: Pick<Props, 'draft' | 'saved' | 'editor' | 'focusIssue' | 'previousSettings' | 'articleIssue' | 'extractionModelCopy' | 'extractionListing' | 'extractionRoutes'>) {
   const explicit = draft.extractionSettings.article
   const custom = explicit !== undefined
   const article = explicit ?? REFERENCE_ARTICLE
@@ -251,17 +257,23 @@ function ArticleSettingsView({
     })()
   const entries = options ? requestEntries(options) : []
   const defaultModelLabel = extractionModelCopy?.defaultLabel ?? 'deployment default'
-  const formatExtractionModel = (key: string | undefined) =>
+  const formatExtractionModel = (key: string | undefined, role: 'fields' | 'reasoning') =>
     extractionModelCopy?.labelForKey
-      ? extractionModelCopy.labelForKey(key, extractionListing ?? null, { connections: draft.connections })
+      ? extractionModelCopy.labelForKey(key, extractionListing ?? null, {
+          connections: draft.connections,
+          extractionRoutes,
+          role,
+        })
       : (key ?? defaultModelLabel)
-  const fieldsModelLabel = formatExtractionModel(draft.extractionModels.fields)
+  const fieldsModelLabel = formatExtractionModel(draft.extractionModels.fields, 'fields')
+  const hasFields = Boolean(draft.extractionModels.fields) || Boolean(extractionRoutes?.fields)
+  const hasReasoning = Boolean(draft.extractionModels.reasoning) || Boolean(extractionRoutes?.reasoning)
   const reasoningModelLabel =
-    draft.extractionModels.reasoning
-      ? formatExtractionModel(draft.extractionModels.reasoning)
-      : extractionModelCopy?.reasoningFollowsFields && draft.extractionModels.fields
+    hasReasoning
+      ? formatExtractionModel(draft.extractionModels.reasoning, 'reasoning')
+      : extractionModelCopy?.reasoningFollowsFields && hasFields
         ? `follows field values (${fieldsModelLabel})`
-        : formatExtractionModel(undefined)
+        : formatExtractionModel(undefined, 'reasoning')
   return <>
     <SettingsViews label="One-record setting" titles={[...pages.map((page) => page.title), 'Effective settings', 'Technical details']}
       selected={pages.find((page) => page.key === issueKey)?.title}>

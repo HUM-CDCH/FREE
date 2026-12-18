@@ -131,6 +131,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
     articleIssue: capabilities?.articleIssue,
     baseUrlIssue: capabilities?.baseUrlIssue,
     normalizeBaseUrl: capabilities?.normalizeBaseUrl,
+    serverManagesAddressKeyRemoval: capabilities?.serverManagesAddressKeyRemoval,
   })
   const { draft, saved, keyEdits, keyIssues, baseUrlIssues, dirty, credentialFor } = editor
 
@@ -217,6 +218,28 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
         ...(useRouteMode ? { extractionRoutes: editor.extractionRoutes } : {}),
       })
       setReplacing(new Set())
+      if (capabilities?.shouldAutoProbe) {
+        const previousById = new Map((saved?.connections ?? []).map((connection) => [connection.id, connection]))
+        const keyedIds = new Set(keys.map(({ connectionId }) => connectionId))
+        const removedSet = new Set(removedKeys)
+        const refreshIds = committed.connections
+          .filter((connection) => {
+            const before = previousById.get(connection.id)
+            const currentProbe = probes[connection.id]
+            return (
+              !before ||
+              probesDiffer(before, connection) ||
+              keyedIds.has(connection.id) ||
+              removedSet.has(connection.id) ||
+              !currentProbe ||
+              currentProbe.phase === 'idle'
+            )
+          })
+          .map(({ id }) => id)
+        if (refreshIds.length > 0) {
+          setProbeRequest({ ids: new Set(refreshIds) })
+        }
+      }
     } catch (cause) {
       setError(apiErrorText(cause))
     } finally {
@@ -344,6 +367,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
             articleIssue={capabilities?.articleIssue}
             extractionModelCopy={capabilities?.extractionModelCopy}
             extractionListing={extractionListing}
+            extractionRoutes={capabilities?.extractionRouteMode === 'connections' ? editor.extractionRoutes : undefined}
           />
         ) : (
           <ConnectionsTab
@@ -373,6 +397,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
                 ? (connection) => refreshProbe(connection, credentialFor(connection))
                 : undefined
             }
+            onRefreshModels={(connection) => refreshProbe(connection, credentialFor(connection))}
           />
         )}
       </div>

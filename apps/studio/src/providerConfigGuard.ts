@@ -1,4 +1,9 @@
-import { DESKTOP_HTTP_FORBIDDEN_ERROR } from './durableApi'
+/**
+ * Dependency-free error token shared with `durableApi.ts` so `modelKeyStore.ts`
+ * can stay inside Studio's signed-out Vite development allowlist without pulling
+ * authenticated API modules into the signed-out module graph.
+ */
+export const DESKTOP_HTTP_FORBIDDEN_ERROR = 'desktop_http_forbidden'
 
 let defaultProviderConfigHttpForbidden = false
 

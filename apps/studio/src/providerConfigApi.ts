@@ -65,7 +65,11 @@ export type ProviderConfigExtractionModelCopy = {
   labelForKey?: (
     key: string | undefined,
     listing: ExtractionModelListing | null,
-    context?: { connections?: readonly ModelConnection[] },
+    context?: {
+      connections?: readonly ModelConnection[]
+      extractionRoutes?: ProviderConfigExtractionRoutes
+      role?: 'fields' | 'reasoning'
+    },
   ) => string
   /** When true (Desktop), an unset `reasoning` extraction model inherits the `fields` model. */
   reasoningFollowsFields?: boolean
@@ -96,7 +100,11 @@ export type ProviderConfigCapabilities = {
   /** Optional wording customization for Step 1 (Reading documents). */
   ingestionSourceCopy?: string
   /** Optional render slot for host-managed provider runtimes (e.g. Codex CLI / Claude Code CLI status). */
-  renderProviderRuntime?: (provider: ProviderKind, connection?: ModelConnection) => ReactNode
+  renderProviderRuntime?: (
+    provider: ProviderKind,
+    connection?: ModelConnection,
+    context?: { onRefreshModels?: () => void },
+  ) => ReactNode
   /** When true (Desktop), CLI providers (Codex CLI, Claude Code) can be added/managed as user connections. */
   allowCliConnections?: boolean
   /**
@@ -107,10 +115,16 @@ export type ProviderConfigCapabilities = {
   extractionRouteMode?: 'listing' | 'connections'
   /**
    * Optional predicate controlling whether a connection may be probed automatically on load/edit.
-   * When returning `false` (e.g. new or re-addressed remote HTTP endpoints on Desktop), probing waits
-   * for the researcher's explicit "Check connection" click so credentials are never transmitted without consent.
+   * When returning `false` (e.g. new/re-addressed remote HTTP endpoints OR newly typed replacement
+   * API keys on Desktop), probing waits for the researcher's explicit "Check connection" click so
+   * credentials are never transmitted without confirmation.
    */
-  shouldAutoProbe?: (connection: ModelConnection) => boolean
+  shouldAutoProbe?: (connection: ModelConnection, context?: { hasTypedKey?: boolean }) => boolean
+  /**
+   * When true (Desktop), `buildApplyKeys` only places explicitly user-removed keys into `removedKeys`
+   * and delegates automatic address-change key removal to the backend's canonical URL comparison.
+   */
+  serverManagesAddressKeyRemoval?: boolean
 }
 
 export type ProviderConfigExtractionRoutes = {

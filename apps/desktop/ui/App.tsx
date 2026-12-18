@@ -137,7 +137,7 @@ export type Send = {
   revision?: number; scope?: SavedSchemaDefinition['recordScope']
 } & (
   | { kind: 'admit'; perform: (target: Target) => Promise<void> }
-  | { kind: 'resume'; id: string; unknown: number }
+  | { kind: 'resume'; id: string; unknown: number; selectionId?: string; controlVersion?: number }
 )
 
 function distinctReasoningTarget(fields: Target | undefined, reasoning: Target | undefined): Target | undefined {
@@ -232,6 +232,8 @@ export function buildResumeConsentSend(
     id: job.id,
     target: { ...job.inputs.target },
     ...(reasoningTarget ? { reasoningTarget: { ...reasoningTarget } } : {}),
+    ...(job.inputs.selectionId ? { selectionId: job.inputs.selectionId } : {}),
+    ...(typeof job.controlVersion === 'number' ? { controlVersion: job.controlVersion } : {}),
     unknown: job.unknown,
     names: [job.inputs.sourceName],
     schemaName,
@@ -644,13 +646,22 @@ export function buildResumeConsentParams(
   unknown: number,
   resumeTarget: Target | undefined,
   resumeReasoningTarget?: Target | undefined,
+  originalBinding?: { selectionId?: string; controlVersion?: number },
 ): {
   id: string
   confirmedUnknown: boolean
   target?: Target
   reasoningTarget?: Target
   confirmedOriginalTarget?: true
+  expectedSelectionId?: string
+  expectedControlVersion?: number
 } {
+  const binding = {
+    ...(originalBinding?.selectionId ? { expectedSelectionId: originalBinding.selectionId } : {}),
+    ...(typeof originalBinding?.controlVersion === 'number'
+      ? { expectedControlVersion: originalBinding.controlVersion }
+      : {}),
+  }
   if (resumeTarget) {
     const distinctReasoning = distinctReasoningTarget(resumeTarget, resumeReasoningTarget)
     return {
@@ -658,9 +669,15 @@ export function buildResumeConsentParams(
       confirmedUnknown: !!unknown,
       target: resumeTarget,
       ...(distinctReasoning ? { reasoningTarget: distinctReasoning } : {}),
+      ...binding,
     }
   }
-  return { id, confirmedUnknown: !!unknown, confirmedOriginalTarget: true }
+  return {
+    id,
+    confirmedUnknown: !!unknown,
+    confirmedOriginalTarget: true,
+    ...binding,
+  }
 }
 
 /**
@@ -859,11 +876,30 @@ export type BatchConsentResolution = {
 
 export type ConsentedResumeJob = {
   jobId: string
+  documentId?: string
+  selectionId?: string
+  controlVersion?: number
   unknownCount: number
   target: Target
   reasoningTarget?: Target
   sourceName: string
 }
+
+export type BatchResumeItem = {
+  id: string
+  documentId?: string
+  target?: Target
+  reasoningTarget?: Target | null
+  expectedSelectionId?: string
+  expectedControlVersion?: number
+  confirmedOriginalTarget?: true
+  confirmedUnknown: boolean
+  confirmUnknownCalls: boolean
+}
+
+export type BatchResumeResultItem =
+  | { id?: string; documentId: string; ok: true }
+  | { id?: string; documentId: string; ok: false; code: string; message: string }
 
 export type BatchConsentDestination = {
   target: Target
@@ -1005,12 +1041,21 @@ export async function listSourceIngestionsChunked(options: {
 export async function executeBatchResume(options: {
   workspace: DesktopWorkspaceState
   decision: BatchResumeDecision
-  callResume: (params: ReturnType<typeof buildResumeConsentParams>) => Promise<unknown>
-}): Promise<{ resumed: string[]; skippedChanged: string[] }> {
-  const { workspace, decision, callResume } = options
+  callResumeBatch?: (params: { items: BatchResumeItem[] }) => Promise<{ results: BatchResumeResultItem[] }>
+  callResume?: (params: ReturnType<typeof buildResumeConsentParams>) => Promise<unknown>
+}): Promise<{ resumed: string[]; skippedChanged: string[]; failed: Array<{ sourceName: string; code: string; message: string }> }> {
+  const { workspace, decision, callResumeBatch, callResume } = options
   const { fields: currentTarget, reasoning: currentReasoning } = extractDestinations(workspace)
   const resumed: string[] = []
   const skippedChanged: string[] = []
+  const failed: Array<{ sourceName: string; code: string; message: string }> = []
+  const prepared: Array<{
+    spec: ConsentedResumeJob
+    replacementTarget?: Target
+    replacementReasoningTarget?: Target
+    clearReasoningOnSwitch: boolean
+    item: BatchResumeItem
+  }> = []
   for (const spec of decision.consentedJobs) {
     const liveJob = workspace.jobs.find(j => j.id === spec.jobId)
     if (!liveJob || !jobControls(liveJob).canResume) continue
@@ -1019,10 +1064,17 @@ export async function executeBatchResume(options: {
     const reasoningUnchanged = specReasoning
       ? sameTarget(liveReasoning, specReasoning)
       : !liveReasoning
+    const selectionUnchanged = !spec.selectionId || !liveJob.inputs.selectionId || liveJob.inputs.selectionId === spec.selectionId
+    const controlVersionUnchanged =
+      typeof spec.controlVersion !== 'number'
+      || typeof liveJob.controlVersion !== 'number'
+      || liveJob.controlVersion === spec.controlVersion
     if (
       liveJob.unknown > spec.unknownCount
       || !sameTarget(liveJob.inputs.target, spec.target)
       || !reasoningUnchanged
+      || !selectionUnchanged
+      || !controlVersionUnchanged
     ) {
       skippedChanged.push(spec.sourceName)
       continue
@@ -1034,13 +1086,15 @@ export async function executeBatchResume(options: {
     )
     let replacementTarget: Target | undefined
     let replacementReasoningTarget: Target | undefined
+    let clearReasoningOnSwitch = false
     if (decision.switchToCurrentTarget && targetMismatch) {
       if (!currentTarget) {
         skippedChanged.push(spec.sourceName)
         continue
       }
       replacementTarget = currentTarget
-      replacementReasoningTarget = currentReasoning
+      replacementReasoningTarget = distinctReasoningTarget(currentTarget, currentReasoning)
+      clearReasoningOnSwitch = Boolean(specReasoning && !replacementReasoningTarget)
     } else if (!decision.switchToCurrentTarget && targetMismatch) {
       const originalActive =
         isTargetRecoverable(workspace, spec.target)
@@ -1050,13 +1104,75 @@ export async function executeBatchResume(options: {
         continue
       }
     }
-    const confirmedUnknownCount = decision.confirmedUnknown ? spec.unknownCount : 0
-    await callResume(
-      buildResumeConsentParams(spec.jobId, confirmedUnknownCount, replacementTarget, replacementReasoningTarget),
-    )
-    resumed.push(spec.jobId)
+    const confirmedUnknown = decision.confirmedUnknown && spec.unknownCount > 0
+    const selectionId = spec.selectionId ?? liveJob.inputs.selectionId
+    const controlVersion = typeof spec.controlVersion === 'number' ? spec.controlVersion : liveJob.controlVersion
+    const resolvedDocId =
+      spec.documentId
+      ?? liveJob.documentId
+      ?? workspace.sources.find(s => s.id === liveJob.inputs.sourceRevisionId)?.documentId
+      ?? workspace.projectSources.find(ps => ps.id === liveJob.inputs.sourceRevisionId)?.documentId
+    const item: BatchResumeItem = {
+      id: spec.jobId,
+      ...(resolvedDocId ? { documentId: resolvedDocId } : {}),
+      ...(replacementTarget
+        ? {
+            target: replacementTarget,
+            ...(replacementReasoningTarget
+              ? { reasoningTarget: replacementReasoningTarget }
+              : clearReasoningOnSwitch
+                ? { reasoningTarget: null }
+                : {}),
+          }
+        : { confirmedOriginalTarget: true }),
+      ...(selectionId ? { expectedSelectionId: selectionId } : {}),
+      ...(typeof controlVersion === 'number' ? { expectedControlVersion: controlVersion } : {}),
+      confirmedUnknown,
+      confirmUnknownCalls: confirmedUnknown,
+    }
+    prepared.push({ spec, replacementTarget, replacementReasoningTarget, clearReasoningOnSwitch, item })
   }
-  return { resumed, skippedChanged }
+  if (prepared.length === 0) return { resumed, skippedChanged, failed }
+  if (callResumeBatch) {
+    const response = await callResumeBatch({ items: prepared.map(entry => entry.item) })
+    const results = response?.results ?? []
+    for (let i = 0; i < prepared.length; i += 1) {
+      const entry = prepared[i]!
+      const outcome =
+        results.find(r => (r.id && r.id === entry.spec.jobId) || (entry.spec.documentId && r.documentId === entry.spec.documentId))
+        ?? results[i]
+      if (!outcome || outcome.ok) {
+        resumed.push(entry.spec.jobId)
+        continue
+      }
+      if (
+        outcome.code === 'connection_changed'
+        || outcome.code === 'control_conflict'
+        || outcome.code === 'selection_stale'
+      ) {
+        skippedChanged.push(entry.spec.sourceName)
+      } else {
+        failed.push({ sourceName: entry.spec.sourceName, code: outcome.code, message: outcome.message })
+      }
+    }
+    return { resumed, skippedChanged, failed }
+  }
+  if (callResume) {
+    for (const entry of prepared) {
+      const confirmedUnknownCount = decision.confirmedUnknown ? entry.spec.unknownCount : 0
+      await callResume(
+        buildResumeConsentParams(
+          entry.spec.jobId,
+          confirmedUnknownCount,
+          entry.replacementTarget,
+          entry.replacementReasoningTarget,
+          { selectionId: entry.item.expectedSelectionId, controlVersion: entry.item.expectedControlVersion },
+        ),
+      )
+      resumed.push(entry.spec.jobId)
+    }
+  }
+  return { resumed, skippedChanged, failed }
 }
 
 /**
@@ -1123,10 +1239,20 @@ export function buildBatchConsentSummary(
         })
       }
     }
+    const memberDocByJobId = new Map(action.batch.members.map(m => [m.extractionId, m.sourceDocumentId]))
+    const sourceDocByRevId = new Map<string, string>()
+    for (const source of workspace.sources) sourceDocByRevId.set(source.id, source.documentId)
+    for (const ps of workspace.projectSources) {
+      if (ps.documentId && !sourceDocByRevId.has(ps.id)) sourceDocByRevId.set(ps.id, ps.documentId)
+    }
     const resumableJobs: ConsentedResumeJob[] = resumable.map(j => {
       const jobReasoning = distinctReasoningTarget(j.inputs.target, j.inputs.reasoningTarget)
+      const resolvedDocId = j.documentId ?? memberDocByJobId.get(j.id) ?? sourceDocByRevId.get(j.inputs.sourceRevisionId)
       return {
         jobId: j.id,
+        ...(resolvedDocId ? { documentId: resolvedDocId } : {}),
+        ...(j.inputs.selectionId ? { selectionId: j.inputs.selectionId } : {}),
+        ...(typeof j.controlVersion === 'number' ? { controlVersion: j.controlVersion } : {}),
         unknownCount: j.unknown,
         target: { ...j.inputs.target },
         ...(jobReasoning ? { reasoningTarget: { ...jobReasoning } } : {}),
@@ -1398,7 +1524,12 @@ export function Consent({
       resumingRef.current = true
       setResuming(true)
       setResumeError('')
-      void invokeResume(buildResumeConsentParams(send.id, unknown, resumeTarget, resumeReasoningTarget))
+      void invokeResume(
+        buildResumeConsentParams(send.id, unknown, resumeTarget, resumeReasoningTarget, {
+          selectionId: send.selectionId,
+          controlVersion: send.controlVersion,
+        }),
+      )
         .then(() => {
           resumingRef.current = false
           refresh?.()
@@ -2706,8 +2837,11 @@ export default function App() {
     () => createDesktopProviderConfigApi(call, {
       onMutate: () => update(v => v + 1),
       confirmDestinationChanges,
-      renderCodexRuntime: (_connection, initialRuntime) => (
-        <CodexProviderRuntimePanel initialRuntime={initialRuntime} />
+      renderCodexRuntime: (_connection, initialRuntime, context) => (
+        <CodexProviderRuntimePanel
+          initialRuntime={initialRuntime}
+          onRefreshModels={context?.onRefreshModels}
+        />
       ),
     }),
     [confirmDestinationChanges],
@@ -2863,16 +2997,22 @@ export default function App() {
     lastBatchResumeDecisionRef.current = null
     if (!decision) return
     try {
-      const { skippedChanged } = await executeBatchResume({
+      const { skippedChanged, failed } = await executeBatchResume({
         workspace: ws,
         decision,
-        callResume: params => call('resume', params),
+        callResumeBatch: params => call<{ results: BatchResumeResultItem[] }>('resumeBatch', params),
       })
       if (skippedChanged.length > 0) {
         setError(
           `Skipped ${skippedChanged.join(', ')} because its status or connection changed while confirming. Review and resume explicitly.`,
         )
+      } else if (failed.length > 0) {
+        setError(
+          `Could not resume ${failed.map(f => f.sourceName).join(', ')}: ${explain(failed[0]!.code)}`,
+        )
       }
+    } catch (reason) {
+      setError(explainDesktopError(reason))
     } finally {
       refresh()
     }

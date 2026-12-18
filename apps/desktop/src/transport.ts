@@ -349,22 +349,27 @@ function stripOuterJsonFraming(text: string): string {
   return OUTER_JSON_FENCE_RE.exec(withoutThink)?.[1]?.trim() ?? withoutThink
 }
 
+const SCHEMA_TYPE_OR_FIELD_ERROR_RE =
+  /\b(?:invalid\s+value\s+at|unsupported\s+type|invalid\s+type|invalid\s+format\s+(?:at|in|for|on)|unsupported\s+format\s+(?:at|in|for|on)|properties|items|prefixItems|\$defs|definitions|additionalProperties|patternProperties|oneOf|anyOf|allOf|format\s+validation)\b/i
+
 export function isExplicitAnthropicToolUnsupported(errBody: string): boolean {
   if (!errBody) return false
   if (
-    /\b(?:input_schema|tools\s*(?:\[\d+\]|\.\d+))\.|\b(?:properties|items|prefixItems|\$defs|definitions)\./i.test(errBody) ||
+    /\binput_schema\b|\btools\s*(?:\[\d+\]|\.\d+)/i.test(errBody) ||
     NESTED_SCHEMA_PATH_RE.test(errBody) ||
-    SCHEMA_CONTENT_COMPLAINT_RE.test(errBody)
+    SCHEMA_CONTENT_COMPLAINT_RE.test(errBody) ||
+    SCHEMA_TYPE_OR_FIELD_ERROR_RE.test(errBody)
   ) {
     return false
   }
   if (classifyHttp4xxError(errBody) === 'structured_output') return true
+  const normalized = errBody.replace(/['"`]/g, '')
   return (
-    /\b(?:tool_choice|tools|tool\s+use|function\s+calling)\b.{0,48}\b(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|not\s+available|not\s+enabled|disallowed|unrecognized|unknown\s+(?:field|parameter))\b/i.test(
-      errBody,
+    /\b(?:tool_choice|tools|tool\s+use|function\s+calling)\s+(?:(?:parameter|field|feature|mode)\s+)?(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|not\s+available|not\s+enabled|disallowed|unrecognized|unknown\s+(?:field|parameter))\b/i.test(
+      normalized,
     ) ||
-    /\b(?:does\s+not\s+support|doesn't\s+support|unsupported|unrecognized|unknown)\s+(?:the\s+)?(?:tool_choice|tools|tool\s+use|function\s+calling)\b/i.test(
-      errBody,
+    /\b(?:does\s+not\s+support|doesn't\s+support|unsupported|unrecognized|unknown(?:\s+(?:field|parameter))?)\s+(?:the\s+)?(?:tool_choice|tools|tool\s+use|function\s+calling)\b/i.test(
+      normalized,
     )
   )
 }
@@ -374,30 +379,68 @@ export function isExplicitGoogleStructuredUnsupported(errBody: string): boolean 
   if (
     /\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema)\s*(?:\.|\[)/i.test(errBody) ||
     NESTED_SCHEMA_PATH_RE.test(errBody) ||
-    SCHEMA_CONTENT_COMPLAINT_RE.test(errBody)
+    SCHEMA_CONTENT_COMPLAINT_RE.test(errBody) ||
+    SCHEMA_TYPE_OR_FIELD_ERROR_RE.test(errBody)
   ) {
     return false
   }
   if (classifyHttp4xxError(errBody) === 'structured_output') return true
+  const normalized = errBody.replace(/['"`]/g, '')
   return (
-    /\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\s+mode|controlled\s+generation)\b.{0,48}\b(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|not\s+enabled|not\s+available|unknown\s+name|unrecognized)\b/i.test(
-      errBody,
+    /\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\s+mode|controlled\s+generation)\s+(?:(?:parameter|field|feature|mode)\s+)?(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|not\s+enabled|not\s+available|unrecognized)\b/i.test(
+      normalized,
     ) ||
-    /\b(?:unknown\s+name|cannot\s+find\s+field|does\s+not\s+support|doesn't\s+support|unsupported|unrecognized)\b.{0,32}\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\s+mode)\b/i.test(
-      errBody,
+    /\b(?:unknown\s+name|cannot\s+find\s+field|does\s+not\s+support|doesn't\s+support|unsupported|unrecognized)\s+(?:the\s+)?(?:responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\s+mode|controlled\s+generation)\b/i.test(
+      normalized,
     )
   )
 }
 
-async function readBoundedText(response: Response, maxBytes: number, unbilled = false): Promise<string> {
+export function isExplicitOllamaStructuredUnsupported(errBody: string): boolean {
+  if (!errBody) return false
+  if (
+    NESTED_SCHEMA_PATH_RE.test(errBody) ||
+    SCHEMA_CONTENT_COMPLAINT_RE.test(errBody) ||
+    SCHEMA_TYPE_OR_FIELD_ERROR_RE.test(errBody)
+  ) {
+    return false
+  }
+  if (classifyHttp4xxError(errBody) === 'structured_output') return true
+  const normalized = errBody.replace(/['"`]/g, '').trim()
+  return (
+    /\b(?:format\s+(?:parameter|field|option|schema)|structured\s+outputs?|json\s+schema)\s+(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|not\s+available|not\s+enabled|unrecognized|unknown)\b/i.test(
+      normalized,
+    ) ||
+    /\b(?:does\s+not\s+support|doesn't\s+support|unsupported|unrecognized|unknown\s+(?:field|parameter))\s+(?:the\s+)?(?:format\s+(?:parameter|field|option|schema)|structured\s+outputs?|json\s+schema)\b/i.test(
+      normalized,
+    ) ||
+    /^(?:\{\s*error\s*:\s*)?(?:invalid|unsupported)\s+format(?:\s+parameter|\s+option|\s+field)?(?:\s*[:.]?\s*(?:must\s+be\s+json|expected\s+json))?\s*\}?$/i.test(
+      normalized,
+    )
+  )
+}
+
+export async function readBoundedText(
+  response: Response,
+  maxBytes: number,
+  unbilled = false,
+  onOversized?: () => void,
+): Promise<string> {
   const headerLength = response.headers.get('content-length')
   if (headerLength !== null) {
     const declared = Number(headerLength)
-    if (Number.isFinite(declared) && declared > maxBytes) reject('provider_unavailable', unbilled)
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      onOversized?.()
+      await response.body?.cancel().catch(() => {})
+      reject('provider_unavailable', unbilled)
+    }
   }
   if (!response.body) {
     const buf = new Uint8Array(await response.arrayBuffer())
-    if (buf.byteLength > maxBytes) reject('provider_unavailable', unbilled)
+    if (buf.byteLength > maxBytes) {
+      onOversized?.()
+      reject('provider_unavailable', unbilled)
+    }
     return new TextDecoder('utf-8', { fatal: true }).decode(buf)
   }
   const reader = response.body.getReader()
@@ -409,6 +452,7 @@ async function readBoundedText(response: Response, maxBytes: number, unbilled = 
       if (done) break
       total += value.byteLength
       if (total > maxBytes) {
+        onOversized?.()
         await reader.cancel().catch(() => {})
         reject('provider_unavailable', unbilled)
       }
@@ -490,7 +534,10 @@ export async function listHttpModels(
         reject('provider_unavailable', true)
       }
       const remaining = HTTP_MODELS_MAX_BYTES - bytesRead
-      if (remaining <= 0) reject('provider_unavailable', true)
+      if (remaining <= 0) {
+        await response.body?.cancel().catch(() => {})
+        reject('provider_unavailable', true)
+      }
       const raw = await readBoundedText(response, remaining, true)
       bytesRead += Buffer.byteLength(raw, 'utf8')
       rejectEcho(raw, apiKey)
@@ -680,16 +727,24 @@ async function fetchWithCallTimeout(
   init: Omit<RequestInit, 'signal'>,
   signal: AbortSignal | undefined,
   timeoutMs: number,
-): Promise<{ response: Response; clear: () => void; wasTimeout: () => boolean }> {
+): Promise<{ response: Response; clear: () => void; abort: () => void; wasTimeout: () => boolean }> {
   const timeoutController = new AbortController()
-  const timer = setTimeout(() => timeoutController.abort(), timeoutMs)
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    timeoutController.abort()
+  }, timeoutMs)
   timer.unref()
   const combined = signal ? AbortSignal.any([signal, timeoutController.signal]) : timeoutController.signal
   const clear = () => clearTimeout(timer)
-  const wasTimeout = () => timeoutController.signal.aborted && !signal?.aborted
+  const abort = () => {
+    clearTimeout(timer)
+    timeoutController.abort()
+  }
+  const wasTimeout = () => timedOut && !signal?.aborted
   try {
     const response = await fetch(url, { ...init, redirect: 'error', signal: combined })
-    return { response, clear, wasTimeout }
+    return { response, clear, abort, wasTimeout }
   } catch (error) {
     clear()
     if (signal?.aborted) reject('cancelled')
@@ -750,7 +805,7 @@ async function http(
       temperature: 0.2,
       max_tokens,
     }
-    const { response, clear, wasTimeout } = await fetchWithCallTimeout(
+    const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
       appendUrlPath(baseUrl, 'chat/completions'),
       {
         method: 'POST',
@@ -762,7 +817,7 @@ async function http(
     )
     try {
       if (!response.ok) {
-        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES).catch(() => '')
+        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES, false, abort).catch(() => '')
         if ([401, 403].includes(response.status)) reject('credential_rejected', true)
         if (response.status === 429) reject('provider_unavailable', true)
         if (response.status >= 500) reject('provider_unavailable')
@@ -773,7 +828,7 @@ async function http(
         }
         reject()
       }
-      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES)
+      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES, false, abort)
       rejectEcho(raw, apiKey)
       const body = object(raw)
       const choice = body.choices?.[0]
@@ -843,7 +898,7 @@ async function http(
       }
     }
 
-    const { response, clear, wasTimeout } = await fetchWithCallTimeout(
+    const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
       appendUrlPath(baseUrl, 'chat/completions'),
       {
         method: 'POST',
@@ -855,7 +910,7 @@ async function http(
     )
     try {
       if (!response.ok) {
-        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES).catch(() => '')
+        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES, false, abort).catch(() => '')
         if ([401, 403].includes(response.status)) reject('credential_rejected', true)
         if (response.status === 429) reject('provider_unavailable', true)
         if (response.status >= 500) reject('provider_unavailable')
@@ -882,7 +937,7 @@ async function http(
         }
         reject()
       }
-      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES)
+      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES, false, abort)
       rejectEcho(raw, apiKey)
       const body = object(raw)
       const choice = body.choices?.[0]
@@ -949,7 +1004,7 @@ async function httpOllama(
     }
 
     // Never read OLLAMA_API_KEY from env; keyless connections remain strictly anonymous.
-    const { response, clear, wasTimeout } = await fetchWithCallTimeout(
+    const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
       appendUrlPath(baseUrl, 'api/chat'),
       {
         method: 'POST',
@@ -961,7 +1016,7 @@ async function httpOllama(
     )
     try {
       if (!response.ok) {
-        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES).catch(() => '')
+        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES, false, abort).catch(() => '')
         if ([401, 403].includes(response.status)) reject('credential_rejected', true)
         if (response.status === 429) reject('provider_unavailable', true)
         if (response.status >= 500) reject('provider_unavailable')
@@ -970,10 +1025,7 @@ async function httpOllama(
         if (response.status === 400 || response.status === 422) {
           const kind = classifyHttp4xxError(errBody)
           if (kind === 'context_exceeded') reject('context_exceeded', true)
-          if (
-            useStructuredFormat &&
-            (kind === 'structured_output' || /\b(?:invalid|unsupported)\s+format\b/i.test(errBody))
-          ) {
+          if (useStructuredFormat && isExplicitOllamaStructuredUnsupported(errBody)) {
             await runVerifyRetry(beforeRetry, signal)
             cacheCapability(promptOnlyCache, promptKey)
             useStructuredFormat = false
@@ -982,7 +1034,7 @@ async function httpOllama(
         }
         reject()
       }
-      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES)
+      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES, false, abort)
       rejectEcho(raw, apiKey)
       const body = object(raw)
       if (body.done !== true || !body.message || typeof body.message !== 'object') reject()
@@ -1053,7 +1105,7 @@ async function httpAnthropic(
         : {}),
     }
 
-    const { response, clear, wasTimeout } = await fetchWithCallTimeout(
+    const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
       appendUrlPath(baseUrl, 'messages'),
       {
         method: 'POST',
@@ -1069,7 +1121,7 @@ async function httpAnthropic(
     )
     try {
       if (!response.ok) {
-        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES).catch(() => '')
+        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES, false, abort).catch(() => '')
         if ([401, 403].includes(response.status)) reject('credential_rejected', true)
         if (response.status === 429) reject('provider_unavailable', true)
         if (response.status >= 500) reject('provider_unavailable')
@@ -1087,7 +1139,7 @@ async function httpAnthropic(
         }
         reject()
       }
-      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES)
+      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES, false, abort)
       rejectEcho(raw, apiKey)
       const body = object(raw)
       if (!Array.isArray(body.content)) reject()
@@ -1164,7 +1216,7 @@ async function httpGoogle(
       generationConfig,
     }
     const endpoint = appendUrlPath(baseUrl, `models/${encodeURIComponent(id)}:generateContent`)
-    const { response, clear, wasTimeout } = await fetchWithCallTimeout(
+    const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
       endpoint,
       {
         method: 'POST',
@@ -1179,7 +1231,7 @@ async function httpGoogle(
     )
     try {
       if (!response.ok) {
-        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES).catch(() => '')
+        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES, false, abort).catch(() => '')
         if ([401, 403].includes(response.status)) reject('credential_rejected', true)
         if (response.status === 400 && /api[_ ]key.*(?:invalid|not valid|expired)|API_KEY_INVALID/i.test(errBody)) {
           reject('credential_rejected', true)
@@ -1200,7 +1252,7 @@ async function httpGoogle(
         }
         reject()
       }
-      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES)
+      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES, false, abort)
       rejectEcho(raw, apiKey)
       const body = object(raw)
       if (!Array.isArray(body.candidates) || body.candidates.length !== 1) reject()
@@ -2615,14 +2667,35 @@ async function runBoundedProcess(
   }
 }
 
-function claudeAccountFingerprint(parsed: Record<string, unknown>): string {
-  const parts = [
-    'claude-code',
-    typeof parsed.authMethod === 'string' ? parsed.authMethod : '',
-    typeof parsed.email === 'string' ? parsed.email : '',
-    typeof parsed.orgId === 'string' ? parsed.orgId : '',
-    typeof parsed.storedLoginOrganizationUuid === 'string' ? parsed.storedLoginOrganizationUuid : '',
-  ]
+function nonEmptyIdentityField(obj: Record<string, unknown>, field: string): string {
+  const value = obj[field]
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function claudeAccountFingerprint(parsed: Record<string, unknown>): string | null {
+  const nestedAccount =
+    parsed.account && typeof parsed.account === 'object' && !Array.isArray(parsed.account)
+      ? (parsed.account as Record<string, unknown>)
+      : null
+  const pick = (...keys: string[]): string => {
+    for (const k of keys) {
+      const top = nonEmptyIdentityField(parsed, k)
+      if (top) return top
+      if (nestedAccount) {
+        const sub = nonEmptyIdentityField(nestedAccount, k)
+        if (sub) return sub
+      }
+    }
+    return ''
+  }
+  const accountId = pick('accountId', 'account_id', 'userId', 'user_id', 'uuid', 'sub')
+  const email = pick('email')
+  const orgId = pick('orgId', 'org_id', 'organizationId', 'organization_id')
+  const storedOrgUuid = pick('storedLoginOrganizationUuid')
+  // Require at least one stable, account-specific identity field (never authMethod alone — P4R2-5).
+  if (!accountId && !email && !orgId && !storedOrgUuid) return null
+  const authMethod = nonEmptyIdentityField(parsed, 'authMethod')
+  const parts = ['claude-code', authMethod, accountId, email, orgId, storedOrgUuid]
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex')
 }
 
@@ -2658,7 +2731,9 @@ export async function checkClaudeAuthStatus(
       }
     } catch { /* non-JSON output */ }
     if (parsed && parsed.loggedIn === true && res.exitCode === 0) {
-      return { state: 'authenticated', accountFingerprint: claudeAccountFingerprint(parsed) }
+      const fp = claudeAccountFingerprint(parsed)
+      if (!fp) return { state: 'error' }
+      return { state: 'authenticated', accountFingerprint: fp }
     }
     if (
       (parsed && parsed.loggedIn === false) ||

@@ -1690,9 +1690,17 @@ export function NewConnection({
 }
 
 export function RoleAssignmentsSection() {
-  const { data, busy, work } = useSession()
+  const { data, busy, work, connect } = useSession()
   const { connections, roles: assigned } = data
   if (!connections.length) return null
+  const fieldsTarget = assigned.fields ?? assigned.extract
+  const reasoningTarget = assigned.reasoning
+  const hasSeparateReasoning = Boolean(
+    reasoningTarget &&
+      (!fieldsTarget ||
+        reasoningTarget.id !== fieldsTarget.id ||
+        reasoningTarget.model !== fieldsTarget.model),
+  )
   const assign = (changes: Partial<Record<Role, string | null>>) =>
     work('Updating models…', () => call('assign', changes))
   return (
@@ -1700,6 +1708,7 @@ export function RoleAssignmentsSection() {
       <h3 className="text-content font-bold text-ink">Models for new work</h3>
       <div className="grid gap-2.5 sm:grid-cols-3">
         {(Object.keys(roles) as Role[]).map(role => {
+          const assignedTarget = role === 'extract' ? fieldsTarget : assigned[role]
           const source = effectiveRoleSource(data, role)
           const fallback = roleFallbackSource(data, role)
           const emptyLabel = fallback.kind === 'chat'
@@ -1707,18 +1716,39 @@ export function RoleAssignmentsSection() {
             : fallback.kind === 'extract'
               ? 'Follows Extraction'
               : 'None'
+          const matchedIndex = assignedTarget ? connections.findIndex(t => t.id === assignedTarget.id) : -1
+          const matchedConn = matchedIndex >= 0 ? connections[matchedIndex] : undefined
+          const isCustomRoleModel = Boolean(
+            assignedTarget &&
+              (!matchedConn ||
+                matchedConn.credential === 'forgotten' ||
+                matchedConn.model.trim().length === 0 ||
+                (assignedTarget.model.trim().length > 0 && assignedTarget.model !== matchedConn.model)),
+          )
+          const customValue = isCustomRoleModel && assignedTarget ? `__role__:${role}:${assignedTarget.id}` : ''
+          const selectValue = isCustomRoleModel ? customValue : (assignedTarget?.id ?? '')
+          const lockedBySeparateReasoning = role === 'extract' && hasSeparateReasoning
           return (
             <div key={role} className="min-w-0">
               <ConnectionField label={roles[role]}>
-                <select className={FIELD_CLASS} aria-label={roles[role]} value={assigned[role]?.id ?? ''}
-                  disabled={!!busy}
-                  onChange={event => assign({ [role]: event.target.value || null })}>
+                <select className={FIELD_CLASS} aria-label={roles[role]} value={selectValue}
+                  disabled={!!busy || lockedBySeparateReasoning}
+                  onChange={event => {
+                    const next = event.target.value
+                    if (customValue && next === customValue) return
+                    void assign({ [role]: next || null })
+                  }}>
                   <option value="">{emptyLabel}</option>
+                  {isCustomRoleModel && assignedTarget && (
+                    <option value={customValue}>
+                      {matchedIndex >= 0 ? `${matchedIndex + 1} · ` : ''}{assignedTarget.model} · {assignedTarget.baseUrl}
+                    </option>
+                  )}
                   {connections.map((t, i) => t.credential !== 'forgotten' && t.model.trim().length > 0 &&
                     <option value={t.id} key={t.id}>{i + 1} · {t.model} · {t.baseUrl}</option>)}
                 </select>
               </ConnectionField>
-              {!assigned[role] && source.kind !== 'none' && source.target && (
+              {!assignedTarget && source.kind !== 'none' && source.target && (
                 <p className="mt-1 truncate text-[11px] text-ink-muted" title={`${emptyLabel} (${source.target.model})`}>
                   {emptyLabel} · {source.target.model}
                 </p>
@@ -1727,6 +1757,18 @@ export function RoleAssignmentsSection() {
           )
         })}
       </div>
+      {hasSeparateReasoning && reasoningTarget && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-surface-muted/60 px-3 py-2 text-[11.5px] text-ink-muted">
+          <span>
+            Separate Reasoning model active: <strong className="text-ink">{reasoningTarget.model}</strong> ({reasoningTarget.baseUrl}). Edit Extraction and Reasoning routes in Configure models so Reasoning is not overwritten.
+          </span>
+          {typeof connect === 'function' && (
+            <Button type="button" size="sm" variant="secondary" disabled={!!busy} onClick={connect}>
+              Configure models
+            </Button>
+          )}
+        </div>
+      )}
       <p>Unset roles fall back automatically: Template suggestions → Chat → Extraction. Existing runs keep their original settings.</p>
     </section>
   )
@@ -1785,11 +1827,12 @@ export function SavedConnectionsSection() {
           )}
           {missing && removing !== identity && <form className="flex flex-wrap items-end gap-2" autoComplete="off" onSubmit={event => {
             event.preventDefault()
-            const rawSessionKey = new FormData(event.currentTarget).get('sessionKey')
+            const form = event.currentTarget
+            const rawSessionKey = new FormData(form).get('sessionKey')
             const apiKey = typeof rawSessionKey === 'string' ? rawSessionKey.trim() : ''
-            event.currentTarget.reset()
             void work('Restoring session…', async () => {
-              await call('reauthorize', { target, apiKey })
+              await call('reauthorize', hasModel ? { target, apiKey } : { connectionId: id, apiKey })
+              form.reset()
               return 'The key is available for this session.'
             })
           }}>
@@ -1827,9 +1870,11 @@ export function SavedConnectionsSection() {
 export function CodexProviderRuntimePanel({
   initialRuntime = null,
   invoke = call,
+  onRefreshModels,
 }: {
   initialRuntime?: CodexRuntimeSnapshot | null
   invoke?: Invoke
+  onRefreshModels?: () => void
 } = {}) {
   const session = useSession()
   const codexRuntime = session?.data?.codexRuntime ?? initialRuntime
@@ -1844,6 +1889,9 @@ export function CodexProviderRuntimePanel({
   const mountedRef = useRef(true)
   const authGenRef = useRef(0)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const onRefreshModelsRef = useRef(onRefreshModels)
+  onRefreshModelsRef.current = onRefreshModels
+  const prevRuntimeReadyRef = useRef(codexRuntimeReady)
 
   useEffect(() => {
     mountedRef.current = true
@@ -1854,10 +1902,13 @@ export function CodexProviderRuntimePanel({
   }, [])
 
   useEffect(() => {
+    const wasReady = prevRuntimeReadyRef.current
+    prevRuntimeReadyRef.current = codexRuntimeReady
     if (!codexRuntimeReady) {
       authGenRef.current += 1
       setCodexAuth({ state: 'not_installed' })
       setAuthBusy(false)
+      if (wasReady) onRefreshModelsRef.current?.()
       return
     }
     let active = true
@@ -1865,6 +1916,7 @@ export function CodexProviderRuntimePanel({
     void fetchCodexAuthStatus(invoke).then(status => {
       if (active && mountedRef.current && authGenRef.current === gen) {
         setCodexAuth(status)
+        if (!wasReady) onRefreshModelsRef.current?.()
       }
     })
     return () => { active = false }
@@ -1881,6 +1933,7 @@ export function CodexProviderRuntimePanel({
       setCodexAuth(next)
       if (next.state === 'authenticated') {
         setBrowserLaunchFailed(false)
+        onRefreshModelsRef.current?.()
         return
       }
       if (next.state === 'pending') {
@@ -1905,6 +1958,7 @@ export function CodexProviderRuntimePanel({
       if (isStale()) return
       setCodexAuth(status)
       if (status.state === 'pending') setBrowserLaunchFailed(!browserOpened)
+      if (status.state === 'authenticated') onRefreshModelsRef.current?.()
     } finally {
       if (authGenRef.current === gen && mountedRef.current) setAuthBusy(false)
     }
@@ -1950,7 +2004,10 @@ export function CodexProviderRuntimePanel({
     setCopiedState('idle')
     try {
       const { auth } = await logoutCodexFlow(invoke, '')
-      if (mountedRef.current && authGenRef.current === gen) setCodexAuth(auth)
+      if (mountedRef.current && authGenRef.current === gen) {
+        setCodexAuth(auth)
+        onRefreshModelsRef.current?.()
+      }
     } finally {
       if (mountedRef.current && authGenRef.current === gen) setAuthBusy(false)
     }
@@ -1968,12 +2025,14 @@ export function CodexProviderRuntimePanel({
       if (isStale()) return
       if (auth.state === 'error') {
         setCodexAuth(auth)
+        onRefreshModelsRef.current?.()
         return
       }
       const { status, browserOpened } = await startCodexLoginFlow(invoke, isStale)
       if (isStale()) return
       setCodexAuth(status)
       if (status.state === 'pending') setBrowserLaunchFailed(!browserOpened)
+      onRefreshModelsRef.current?.()
     } finally {
       if (mountedRef.current && authGenRef.current === gen) setAuthBusy(false)
     }
@@ -1989,11 +2048,13 @@ export function CodexProviderRuntimePanel({
             authGenRef.current += 1
             setAuthBusy(false)
             setCodexAuth({ state: 'unauthenticated' })
+            onRefreshModelsRef.current?.()
           }}
           onRemoved={() => {
             authGenRef.current += 1
             setAuthBusy(false)
             setCodexAuth({ state: 'not_installed' })
+            onRefreshModelsRef.current?.()
           }}
         />
       )}

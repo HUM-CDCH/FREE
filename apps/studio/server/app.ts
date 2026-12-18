@@ -93,6 +93,7 @@ export const VITE_DEVELOPMENT_ASSETS: Readonly<Record<string, true>> = {
   // The model key handoff: AuthApplication hands the keys over, and sign-out clears this browser's copy.
   '/src/modelKeys/modelKeyHandoff.ts': true,
   '/src/modelKeys/modelKeyStore.ts': true,
+  '/src/providerConfigGuard.ts': true,
   '/shared/modelKeys.contract.ts': true,
   '/shared/modelConnection.contract.ts': true,
   '/src/ui/Button.tsx': true,

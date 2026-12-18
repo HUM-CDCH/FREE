@@ -70,6 +70,7 @@ export type DesktopProviderConfigApiOptions = {
   renderCodexRuntime?: (
     connection?: ModelConnection,
     codexRuntime?: CodexRuntimeSnapshot | null,
+    context?: { onRefreshModels?: () => void },
   ) => React.ReactNode
 }
 
@@ -88,22 +89,54 @@ function toProviderConfigError(reason: unknown): Error {
   return new ModelConfigApiError(400, code || 'provider_config_error', explainDesktopError(reason))
 }
 
-function normalizeHttpBase(url: string): string {
+function normalizeHttpBase(url: string, provider?: ProviderKind): string {
   const trimmed = url.trim()
   if (!trimmed) return ''
   try {
     const parsed = new URL(trimmed)
-    const pathname = parsed.pathname.replace(/\/+$/, '')
-    return `${parsed.origin}${pathname}`
+    const strippedPath =
+      provider === 'ollama'
+        ? parsed.pathname.replace(/\/+$/, '').replace(/(?:\/+api\/(?:chat|tags))+$/i, '')
+        : provider === 'openai-compatible' || provider === 'vllm'
+          ? parsed.pathname.replace(/\/+$/, '').replace(/(?:\/+chat\/completions)+$/i, '')
+          : parsed.pathname.replace(/\/+$/, '')
+    return `${parsed.origin}${strippedPath}`
   } catch {
     return trimmed.replace(/\/+$/, '')
   }
 }
 
+function hasDisallowedPercentEncoding(raw: string): boolean {
+  if (!raw.includes('%')) return false
+  if (/%(?![0-9A-Fa-f]{2})/.test(raw)) return true
+  const matches = raw.match(/%[0-9A-Fa-f]{2}/g) ?? []
+  for (const m of matches) {
+    const byte = Number.parseInt(m.slice(1), 16)
+    if (
+      byte <= 0x20 ||
+      byte === 0x23 ||
+      byte === 0x2f ||
+      byte === 0x3f ||
+      byte === 0x40 ||
+      byte === 0x5c ||
+      byte === 0x7f
+    ) {
+      return true
+    }
+  }
+  try {
+    const decoded = decodeURIComponent(raw)
+    if (/[\s\p{Cc}\\?#@]/u.test(decoded)) return true
+  } catch {
+    return true
+  }
+  return false
+}
+
 /**
  * Canonicalizes a Desktop connection Base URL matching `apps/desktop/src/connections.ts`
- * so canonically equivalent edits (trailing slash, default port, case in scheme/host) never
- * drop or delete stored credentials.
+ * so canonically equivalent edits (trailing slash, default port, case in scheme/host,
+ * `/chat/completions`, or Ollama `/api/chat`/`/api/tags`) never drop or delete stored credentials.
  */
 export function normalizeDesktopBaseUrl(provider: ProviderKind, baseUrl: string | null): string | null {
   if (provider === 'codex-cli' || provider === 'claude-code') return null
@@ -111,12 +144,12 @@ export function normalizeDesktopBaseUrl(provider: ProviderKind, baseUrl: string 
   const fixed = DESKTOP_FIXED_BASE_URLS[provider]
   if (fixed) {
     if (!trimmed) return fixed
-    return normalizeHttpBase(trimmed) === fixed ? fixed : normalizeHttpBase(trimmed)
+    return normalizeHttpBase(trimmed, provider) === fixed ? fixed : normalizeHttpBase(trimmed, provider)
   }
   if (provider === 'ollama' && !trimmed) {
     return DESKTOP_OLLAMA_DEFAULT_BASE_URL
   }
-  return trimmed ? normalizeHttpBase(trimmed) : ''
+  return trimmed ? normalizeHttpBase(trimmed, provider) : ''
 }
 
 /** True when `url` points strictly to local loopback (`localhost`, `127.0.0.0/8`, `[::1]`). */
@@ -150,7 +183,7 @@ export function desktopBaseUrlIssue(provider: ProviderKind, baseUrl: string): st
   if (!effective.trim()) return 'Enter a Base URL.'
   const baseErr = apiBaseIssue(effective)
   if (baseErr) return baseErr
-  if (/[\s\p{Cc}\\?#@%]/u.test(effective)) {
+  if (/[\s\p{Cc}\\?#@]/u.test(effective) || hasDisallowedPercentEncoding(effective)) {
     return 'Base URL must not contain spaces, control characters, query strings, fragments, or embedded credentials.'
   }
   try {
@@ -182,30 +215,33 @@ export function desktopArticleIssue(settings: ExtractionSettings): string | null
 
 /**
  * Controls automatic probing on Desktop (`docs/product-contract.md`):
- * - CLI providers (`codex-cli`, `claude-code`), local loopback HTTP (`ollama` / localhost),
- *   and already-saved connections at their saved `baseUrl` may probe automatically;
- * - New or re-addressed remote HTTP endpoints wait for the researcher's explicit "Check connection" click.
+ * - CLI providers (`codex-cli`, `claude-code`) and local loopback HTTP (`ollama` / localhost)
+ *   may probe automatically;
+ * - Newly typed replacement keys (`options.hasTypedKey`) on any remote (non-loopback) HTTP host
+ *   wait for explicit "Check connection" or Apply so unconfirmed keys are never transmitted automatically;
+ * - Already-saved remote connections at their canonical saved `baseUrl` using their stored key may probe automatically.
  */
 export function shouldAutoProbeDesktopConnection(
   connection: Pick<ModelConnection, 'id' | 'provider' | 'baseUrl'>,
   savedBaseUrls: ReadonlyMap<string, { provider: ProviderKind; baseUrl: string | null }>,
+  options?: { hasTypedKey?: boolean },
 ): boolean {
   if (connection.provider === 'codex-cli' || connection.provider === 'claude-code') return true
-  const effectiveBase =
-    connection.provider === 'ollama' && (!connection.baseUrl || !connection.baseUrl.trim())
-      ? DESKTOP_OLLAMA_DEFAULT_BASE_URL
-      : (connection.baseUrl ?? '')
-  if (isLoopbackHttpUrl(effectiveBase)) return true
+  const canonicalBase = normalizeDesktopBaseUrl(connection.provider, connection.baseUrl) ?? ''
+  if (isLoopbackHttpUrl(canonicalBase)) return true
+  if (options?.hasTypedKey) return false
   const saved = savedBaseUrls.get(connection.id)
   if (!saved || saved.provider !== connection.provider) return false
-  if (!saved.baseUrl) return false
-  return normalizeHttpBase(saved.baseUrl) === normalizeHttpBase(effectiveBase)
+  const canonicalSaved = normalizeDesktopBaseUrl(saved.provider, saved.baseUrl)
+  if (!canonicalSaved) return false
+  return canonicalSaved === canonicalBase
 }
 
 /**
  * Computes any new or re-addressed remote (non-loopback) HTTP destinations in an Apply payload
  * so Desktop presents explicit destination consent before activating or transmitting credentials
- * to a new remote host. Renames, local loopback Ollama, and non-destination changes return `[]`.
+ * to a new remote host. Renames, local loopback Ollama, canonically equivalent suffixes, and
+ * non-destination changes return `[]`.
  */
 export function computeProviderDestinationDiff(
   previous: ModelConfig | null,
@@ -217,32 +253,26 @@ export function computeProviderDestinationDiff(
   const changes: ProviderDestinationChange[] = []
   for (const conn of next.connections) {
     if (conn.provider === 'codex-cli' || conn.provider === 'claude-code') continue
-    const effectiveBase =
-      conn.provider === 'ollama' && (!conn.baseUrl || !conn.baseUrl.trim())
-        ? DESKTOP_OLLAMA_DEFAULT_BASE_URL
-        : (conn.baseUrl ?? DESKTOP_FIXED_BASE_URLS[conn.provider] ?? '')
-    if (!effectiveBase || isLoopbackHttpUrl(effectiveBase)) continue
+    const canonicalBase = normalizeDesktopBaseUrl(conn.provider, conn.baseUrl) ?? ''
+    if (!canonicalBase || isLoopbackHttpUrl(canonicalBase)) continue
     const before = prevById.get(conn.id)
     if (!before) {
       changes.push({
         connectionId: conn.id,
         name: conn.name.trim() || PROVIDER_LABELS[conn.provider],
         provider: conn.provider,
-        baseUrl: normalizeHttpBase(effectiveBase),
+        baseUrl: canonicalBase,
         reason: 'new_destination',
       })
       continue
     }
-    const prevBase =
-      before.provider === 'ollama' && (!before.baseUrl || !before.baseUrl.trim())
-        ? DESKTOP_OLLAMA_DEFAULT_BASE_URL
-        : (before.baseUrl ?? DESKTOP_FIXED_BASE_URLS[before.provider] ?? '')
-    if (normalizeHttpBase(prevBase) !== normalizeHttpBase(effectiveBase) || before.provider !== conn.provider) {
+    const canonicalPrev = normalizeDesktopBaseUrl(before.provider, before.baseUrl) ?? ''
+    if (canonicalPrev !== canonicalBase || before.provider !== conn.provider) {
       changes.push({
         connectionId: conn.id,
         name: conn.name.trim() || PROVIDER_LABELS[conn.provider],
         provider: conn.provider,
-        baseUrl: normalizeHttpBase(effectiveBase),
+        baseUrl: canonicalBase,
         reason: 'changed_base_url',
       })
       continue
@@ -252,7 +282,7 @@ export function computeProviderDestinationDiff(
         connectionId: conn.id,
         name: conn.name.trim() || PROVIDER_LABELS[conn.provider],
         provider: conn.provider,
-        baseUrl: normalizeHttpBase(effectiveBase),
+        baseUrl: canonicalBase,
         reason: 'new_credential',
       })
     }
@@ -266,7 +296,17 @@ export function formatDesktopExtractionModelKey(
   listing: ExtractionModelListing | null,
   connections: readonly ModelConnection[] = [],
   extractionRoutes?: ProviderConfigExtractionRoutes | null,
+  role?: 'fields' | 'reasoning',
 ): string {
+  const formatRoute = (route: { connectionId: string; modelId: string }) => {
+    const conn = connections.find(item => item.id.toLowerCase() === route.connectionId.toLowerCase())
+    return conn ? `${conn.name.trim() || PROVIDER_LABELS[conn.provider]} · ${route.modelId}` : route.modelId
+  }
+  if (role && extractionRoutes) {
+    const route = extractionRoutes[role]
+    if (route) return formatRoute(route)
+    if (!key) return 'Not configured'
+  }
   if (!key) return 'Not configured'
   const listed = listing?.models.find(model => model.key === key)
   if (listed) return listed.repo
@@ -277,12 +317,13 @@ export function formatDesktopExtractionModelKey(
     const conn = connections.find(item => item.id.toLowerCase() === connId)
     return conn ? `${conn.name.trim() || PROVIDER_LABELS[conn.provider]} · ${modelId}` : modelId
   }
-  for (const route of [extractionRoutes?.fields, extractionRoutes?.reasoning]) {
-    if (!route) continue
-    if (key.startsWith(`${route.connectionId}#`) || key.startsWith(`${route.connectionId}:`)) {
-      const conn = connections.find(item => item.id === route.connectionId)
-      return conn ? `${conn.name.trim() || PROVIDER_LABELS[conn.provider]} · ${route.modelId}` : route.modelId
-    }
+  const matchingRoutes = [extractionRoutes?.fields, extractionRoutes?.reasoning].filter(
+    (route): route is NonNullable<typeof route> =>
+      Boolean(route && (key.startsWith(`${route.connectionId}#`) || key.startsWith(`${route.connectionId}:`))),
+  )
+  const uniqueLabels = new Set(matchingRoutes.map(formatRoute))
+  if (uniqueLabels.size === 1) {
+    return [...uniqueLabels][0]!
   }
   return key
 }
@@ -294,9 +335,11 @@ export function formatDesktopExtractionModelKey(
 export function ClaudeCodeRuntimePanel({
   initialState = 'not_installed',
   invoke = call,
+  onRefreshModels,
 }: {
   initialState?: ClaudeCodeStatusState
   invoke?: DesktopInvoke
+  onRefreshModels?: () => void
 }) {
   const [status, setStatus] = React.useState<ClaudeCodeStatusState>(initialState)
   const [checking, setChecking] = React.useState(false)
@@ -306,12 +349,13 @@ export function ClaudeCodeRuntimePanel({
     try {
       const res = await invoke<{ state: ClaudeCodeStatusState }>('claudeAuthStatus', {})
       setStatus(res?.state ?? 'error')
+      onRefreshModels?.()
     } catch {
       setStatus('error')
     } finally {
       setChecking(false)
     }
-  }, [invoke])
+  }, [invoke, onRefreshModels])
 
   const badge =
     status === 'authenticated'
@@ -405,8 +449,10 @@ export function createDesktopProviderConfigApi(
       extractionRouteMode: 'connections',
       baseUrlIssue: desktopBaseUrlIssue,
       normalizeBaseUrl: normalizeDesktopBaseUrl,
+      serverManagesAddressKeyRemoval: true,
       articleIssue: desktopArticleIssue,
-      shouldAutoProbe: connection => shouldAutoProbeDesktopConnection(connection, savedBaseUrls),
+      shouldAutoProbe: (connection, context) =>
+        shouldAutoProbeDesktopConnection(connection, savedBaseUrls, context),
       ingestionSourceCopy:
         'Choose the local OCR engine and layout detector on this device. Applies to new imports and reprocessing.',
       extractionModelCopy: {
@@ -421,18 +467,20 @@ export function createDesktopProviderConfigApi(
             key,
             listing,
             context?.connections ?? cachedConfig?.connections ?? [],
-            cachedExtractionRoutes,
+            context?.extractionRoutes ?? cachedExtractionRoutes,
+            context?.role,
           ),
       },
-      renderProviderRuntime: (provider, connection) => {
+      renderProviderRuntime: (provider, connection, context) => {
         if (provider === 'codex-cli') {
-          return options?.renderCodexRuntime?.(connection, cachedCodexRuntime) ?? null
+          return options?.renderCodexRuntime?.(connection, cachedCodexRuntime, context) ?? null
         }
         if (provider === 'claude-code') {
           return React.createElement(ClaudeCodeRuntimePanel, {
             key: `claude-${cachedClaudeStatus}`,
             initialState: cachedClaudeStatus,
             invoke,
+            onRefreshModels: context?.onRefreshModels,
           })
         }
         return null

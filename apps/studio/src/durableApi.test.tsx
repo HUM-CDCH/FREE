@@ -1260,4 +1260,121 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
     expect(screen.getByRole('button', { name: 'Save pending inputs' })).toBeEnabled()
     expect(fetchSpy).not.toHaveBeenCalled()
   })
+
+  it('P4R2-12 & P4R2-13: forwards expectedControlVersion, keeps omitted pending targets on concurrency edits, and isolates historical endpoint/limit descriptors', async () => {
+    setDefaultDurableApiForbidden(true)
+    const saveSelection = vi.fn<(id: string, body: Record<string, unknown>) => Promise<void>>(async () => undefined)
+    const oldTarget = {
+      id: 'conn-1',
+      model: 'gpt-5-mini',
+      provider: 'openai-compatible',
+      baseUrl: 'https://old.example/v1',
+      credential: 'session',
+      contextTokens: 32_768,
+      maxTokens: 8_192,
+    }
+    const newTargetKey = 'conn-1::gpt-5-mini::openai-compatible::https://new.example/v1::session::128000::32768'
+    const oldTargetKey = 'conn-1::gpt-5-mini::openai-compatible::https://old.example/v1::session::32768::8192'
+
+    const api = makeMockApi({
+      capabilities: { localSelectionControls: true },
+      readExtractionModels: vi.fn(async () => ({
+        defaults: { fields: newTargetKey, reasoning: newTargetKey },
+        models: [
+          {
+            key: newTargetKey,
+            repo: 'gpt-5-mini · OpenAI compatible (https://new.example/v1)',
+            roles: ['fields', 'reasoning'] as ('fields' | 'reasoning')[],
+            reachable: true,
+            serving: true,
+          },
+        ],
+      })),
+      getTargetLimits: (fieldsKey) =>
+        fieldsKey === oldTargetKey
+          ? { contextTokens: 32_768, maxTokens: 8_192 }
+          : { contextTokens: 128_000, maxTokens: 32_768 },
+      saveSelection,
+    })
+
+    // 1. P4R2-13: Historical selection pinned to old.example (32k/8k) while live conn-1 moved to new.example (128k/32k).
+    // While unchanged, DurableInputs must still validate against 32k/8k (blocking 16,384 output_tokens!) and show old.example!
+    const historicalView = render(
+      <DurableApiProvider api={api}>
+        <DurableInputs
+          attempt={makeAttempt({ strategy: 'CATALOG' })}
+          state={makeState({
+            controlVersion: 7,
+            selection: {
+              ...makeState().selection,
+              target: oldTarget,
+              reasoningTarget: null,
+              method: { models: null, settings: { unified: { input_tokens: 20_000, output_tokens: 16_384, overlap: 2, candidates: 4, headings: true, entry_version: 13 } } },
+            } as never,
+          } as never)}
+          acknowledged={7}
+          currentSchema="schema-rev-1"
+          onSaved={() => {}}
+          onEdited={async () => {}}
+          onCancel={() => {}}
+        />
+      </DurableApiProvider>,
+    )
+    expect(await screen.findByText(/8,192 reply tokens/i)).toBeVisible()
+    expect(screen.getByText(/https:\/\/old\.example\/v1/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save pending inputs' })).toBeDisabled()
+
+    // Switching explicitly to the live new.example destination clears the 8k error and emits targetId = newTargetKey + expectedControlVersion = 7!
+    fireEvent.click(screen.getByRole('button', { name: 'Field values model' }))
+    fireEvent.click(await screen.findByRole('option', { name: /^gpt-5-mini · OpenAI compatible \(https:\/\/new\.example\/v1\)$/ }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save pending inputs' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: 'Save pending inputs' }))
+    await waitFor(() => expect(saveSelection).toHaveBeenCalledTimes(1))
+    expect(saveSelection).toHaveBeenLastCalledWith(
+      'ext-1',
+      expect.objectContaining({
+        expectedVersion: 7,
+        expectedControlVersion: 7,
+        targetId: newTargetKey,
+      }),
+    )
+    historicalView.unmount()
+
+    // 2. P4R2-12: Reopening on a pending selection and changing ONLY concurrency omits both targetId & reasoningTargetId and sends expectedControlVersion.
+    saveSelection.mockClear()
+    const pendingState = makeState({
+      controlVersion: 9,
+      pendingSelection: {
+        ...makeState().selection,
+        id: 'sel-pending',
+        ordinal: 2,
+        target: oldTarget,
+        reasoningTarget: oldTarget,
+        method: { models: null, settings: { unified: { input_tokens: 16_000, output_tokens: 4_096, overlap: 2, candidates: 4, headings: true, entry_version: 13 } } },
+      },
+    } as never)
+    render(
+      <DurableApiProvider api={api}>
+        <DurableInputs
+          attempt={makeAttempt({ strategy: 'CATALOG' })}
+          state={pendingState}
+          acknowledged={9}
+          currentSchema="schema-rev-1"
+          onSaved={() => {}}
+          onEdited={async () => {}}
+          onCancel={() => {}}
+        />
+      </DurableApiProvider>,
+    )
+    const concurrencyInput = await screen.findByLabelText(/Concurrent requests/i)
+    fireEvent.change(concurrencyInput, { target: { value: '2' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save pending inputs' }))
+    await waitFor(() => expect(saveSelection).toHaveBeenCalledTimes(1))
+    const body = saveSelection.mock.calls[0]![1]
+    expect(body.expectedControlVersion).toBe(9)
+    expect(body.targetId).toBeUndefined()
+    expect(body.reasoningTargetId).toBeUndefined()
+    expect(body.catalogConcurrency).toBe(2)
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
 })

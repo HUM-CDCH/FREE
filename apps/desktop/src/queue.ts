@@ -647,9 +647,23 @@ export class Queue {
     `))
   }
 
-  resume(id: string, changed?: Inputs, clearUnknown = false) {
+  resume(
+    id: string,
+    changed?: Inputs,
+    clearUnknown = false,
+    opts?: {
+      expectedSelectionId?: string
+      expectedControlVersion?: number
+    },
+  ) {
     this.write(() => {
-      const { state, inputs, pendingSelection } = this.get(id)
+      const { state, inputs, pendingSelection, controlVersion } = this.get(id)
+      if (opts?.expectedControlVersion !== undefined && controlVersion !== opts.expectedControlVersion) {
+        throw Error('control_conflict')
+      }
+      if (opts?.expectedSelectionId !== undefined && inputs.selectionId !== opts.expectedSelectionId) {
+        throw Error('control_conflict')
+      }
       if (!['interrupted', 'paused', 'failed'].includes(state))
         throw Error('Cannot resume extraction')
       if (pendingSelection)
@@ -661,9 +675,22 @@ export class Queue {
         const nextOrd = Number(
           this.db.prepare('SELECT coalesce(max(ordinal),0)+1 AS n FROM selection WHERE job=?').get(id)!.n,
         )
+        // P4R2-10: Preserve pending adoption metadata (historicalSnapshot & reprocessValueIds) across
+        // replacement selections so explicit selective reprocessing is NEVER silently bypassed by v3 replay!
+        const prevSel = this.selection(id, inputs.selectionId)
+        const carryHistorical = prevSel && prevSel.historicalSnapshot !== null ? prevSel.historicalSnapshot : null
+        const carryReprocess = prevSel && prevSel.reprocessValueIds.length > 0 ? prevSel.reprocessValueIds : []
         const now = new Date().toISOString()
         this.db.prepare(`INSERT INTO selection(job,id,ordinal,createdAt,historicalSnapshot,reprocessValueIds,inputs)
-          VALUES(?,?,?,?,NULL,'[]',?)`).run(id, changed.selectionId, nextOrd, now, json(changed))
+          VALUES(?,?,?,?,?,?,?)`).run(
+          id,
+          changed.selectionId,
+          nextOrd,
+          now,
+          carryHistorical,
+          JSON.stringify(carryReprocess),
+          json(changed),
+        )
       }
       if (clearUnknown === true)
         this.db.prepare('UPDATE call SET answered=1 WHERE job=? AND answered=0').run(id)

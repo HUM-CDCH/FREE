@@ -59,6 +59,8 @@ type DraftInputs = {
   baseUrlIssue?: (provider: ProviderKind, baseUrl: string) => string | null
   /** Optional Base URL canonicalizer so canonically equivalent URL edits never drop stored keys. */
   normalizeBaseUrl?: (provider: ProviderKind, baseUrl: string | null) => string | null
+  /** When true (Desktop), backend decides automatic key removal on canonical endpoint change. */
+  serverManagesAddressKeyRemoval?: boolean
 }
 
 /** The document as Apply would store it, for the unsaved-changes check: under full source the inactive context ceiling
@@ -94,6 +96,7 @@ export function useProviderConfigDraft({
   articleIssue,
   baseUrlIssue,
   normalizeBaseUrl,
+  serverManagesAddressKeyRemoval = false,
 }: DraftInputs) {
   const [saved, setSaved] = useState<ModelConfig | null>(null)
   const [draft, setDraft] = useState<ModelConfig | null>(null)
@@ -397,6 +400,7 @@ export function useProviderConfigDraft({
         if (!state.hasKey) continue
         const connection = config.connections.find((item) => item.id === id)
         const addressChanged =
+          !serverManagesAddressKeyRemoval &&
           connection !== undefined &&
           ((state.provider !== undefined && state.provider !== connection.provider) ||
             (state.baseUrl !== undefined && !sameBaseUrl(connection.provider, state.baseUrl, connection.baseUrl)))

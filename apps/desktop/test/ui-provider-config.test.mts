@@ -50,6 +50,7 @@ const { createDesktopBatchApi } = await import('../ui/desktopBatchApi.ts')
 const {
   buildDesktopExtractionModelListing,
   createDesktopDurableApi,
+  encodeDesktopTargetDescriptorKey,
   encodeDesktopTargetKey,
   resolveDesktopTarget,
 } = await import('../ui/desktopDurableApi.ts')
@@ -161,6 +162,7 @@ async function setupJsdom() {
     CustomEvent: globalThis.CustomEvent,
     AbortController: globalThis.AbortController,
     AbortSignal: globalThis.AbortSignal,
+    FormData: globalThis.FormData,
     getComputedStyle: globalThis.getComputedStyle,
     navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
     fetch: globalThis.fetch,
@@ -180,6 +182,7 @@ async function setupJsdom() {
     CustomEvent: win.CustomEvent,
     AbortController: win.AbortController,
     AbortSignal: win.AbortSignal,
+    FormData: win.FormData,
     getComputedStyle: win.getComputedStyle.bind(win),
     IS_REACT_ACT_ENVIRONMENT: true,
   })
@@ -217,6 +220,7 @@ async function setupJsdom() {
         CustomEvent: saved.CustomEvent,
         AbortController: saved.AbortController,
         AbortSignal: saved.AbortSignal,
+        FormData: saved.FormData,
         getComputedStyle: saved.getComputedStyle,
         fetch: saved.fetch,
         IS_REACT_ACT_ENVIRONMENT: saved.IS_REACT_ACT_ENVIRONMENT,
@@ -1060,14 +1064,15 @@ test('P4-9 & P4-18: desktopDurableApi uses model-specific keys, preserves reason
 
   const listing = buildDesktopExtractionModelListing(ws)
   assert.ok(listing)
-  const fieldsKey = encodeDesktopTargetKey(CONN_OPENAI, 'gpt-5-fields')
-  const chatKey = encodeDesktopTargetKey(CONN_OPENAI, 'gpt-5-mini')
-  const reasoningKey = encodeDesktopTargetKey(CONN_OLLAMA, 'qwen3:8b')
+  const fieldsKey = encodeDesktopTargetDescriptorKey(fieldsBig)
+  const chatKey = encodeDesktopTargetDescriptorKey(chatSameConn)
+  const reasoningKey = encodeDesktopTargetDescriptorKey(reasoningSmall)
   assert.equal(listing.defaults.fields, fieldsKey)
   assert.equal(listing.defaults.reasoning, reasoningKey)
   assert.ok(listing.models.some(m => m.key === fieldsKey), 'Expected fields model key')
   assert.ok(listing.models.some(m => m.key === chatKey), 'Expected distinct model sharing the same connection ID')
   assert.equal(resolveDesktopTarget(ws, chatKey)?.model, 'gpt-5-mini')
+  assert.equal(encodeDesktopTargetKey(CONN_OPENAI, 'gpt-5-fields'), `${CONN_OPENAI}::gpt-5-fields`)
 
   const calls: Array<{ method: string; params: Record<string, unknown> }> = []
   const durableApi = createDesktopDurableApi(
@@ -1291,6 +1296,428 @@ test('P4-21: SetupWizard/NewConnection fetches Claude Code models via listModels
     assert.ok(validCard)
     const validUseAllBtn = [...validCard.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Use for all') as HTMLButtonElement
     assert.equal(validUseAllBtn.disabled, false)
+  } finally {
+    await act(async () => { root.unmount() })
+    dom.cleanup()
+  }
+})
+
+test('P4R2-1 & P4R2-4: original-target resume binds selectionId + controlVersion and executeBatchResume uses single resumeBatch RPC', async () => {
+  const SEL_1 = '99999999-9999-4999-8999-999999999901'
+  const job: DesktopJobSummary = {
+    id: JOB_1,
+    state: 'paused',
+    intent: 'PAUSE',
+    unknown: 1,
+    controlVersion: 5,
+    inputs: {
+      sourceRevisionId: SRC_REV_1,
+      sourceName: 'Study.pdf',
+      schemaRevisionId: REV_1,
+      selectionId: SEL_1,
+      target: TARGET_FIELDS,
+      reasoningTarget: TARGET_ALT,
+    },
+    counts: { total: 10, settled: 4, failed: 0 },
+  }
+  const send = buildResumeConsentSend(job, [], [])
+  assert.equal(send.selectionId, SEL_1)
+  assert.equal(send.controlVersion, 5)
+
+  const originalParams = buildResumeConsentParams(
+    JOB_1,
+    1,
+    undefined,
+    undefined,
+    { selectionId: SEL_1, controlVersion: 5 },
+  )
+  assert.equal(originalParams.confirmedOriginalTarget, true)
+  assert.equal(originalParams.expectedSelectionId, SEL_1)
+  assert.equal(originalParams.expectedControlVersion, 5)
+  assert.equal(originalParams.confirmedUnknown, true)
+
+  // executeBatchResume invokes a single resumeBatch call and skips jobs whose selectionId or controlVersion drifted.
+  const JOB_2 = '88888888-8888-4888-8888-888888888802'
+  const DOC_2 = '33333333-3333-4333-8333-333333333302'
+  const SRC_REV_2 = '44444444-4444-4444-8444-444444444402'
+  const SEL_2 = '99999999-9999-4999-8999-999999999902'
+  const job2: DesktopJobSummary = {
+    ...job,
+    id: JOB_2,
+    controlVersion: 2,
+    unknown: 0,
+    inputs: {
+      ...job.inputs,
+      sourceRevisionId: SRC_REV_2,
+      sourceName: 'Study2.pdf',
+      selectionId: SEL_2,
+    },
+  }
+  const ws = makeWorkspace({
+    projectSources: [
+      { projectId: PROJECT_ID, id: SRC_REV_1, documentId: DOC_1, name: 'Study.pdf' },
+      { projectId: PROJECT_ID, id: SRC_REV_2, documentId: DOC_2, name: 'Study2.pdf' },
+    ],
+    jobs: [job, job2],
+    roles: { extract: TARGET_FIELDS, fields: TARGET_FIELDS, reasoning: TARGET_ALT },
+  })
+  const summary = buildBatchConsentSummary(
+    {
+      kind: 'resume',
+      projectContextId: PROJECT_ID,
+      schemaRevisionId: REV_1,
+      strategy: 'CATALOG',
+      sourceDocumentIds: [DOC_1, DOC_2],
+      batch: {
+        batchExtractionId: BATCH_1,
+        projectContextId: PROJECT_ID,
+        schemaRevisionId: REV_1,
+        extractionSchemaId: SCHEMA_ID,
+        extractionSchemaName: 'Ledger Template',
+        schemaRevisionNumber: 1,
+        strategy: 'CATALOG',
+        executionStatus: 'PAUSED',
+        createdAt: '2026-12-18T10:00:00.000Z',
+        trial: false,
+        members: [
+          { extractionId: JOB_1, sourceDocumentId: DOC_1, sourceRepresentationRevisionId: SRC_REV_1, executionStatus: 'PAUSED', completed: false, reviewable: false, missingCount: 0, currentReview: null },
+          { extractionId: JOB_2, sourceDocumentId: DOC_2, sourceRepresentationRevisionId: SRC_REV_2, executionStatus: 'PAUSED', completed: false, reviewable: false, missingCount: 0, currentReview: null },
+        ],
+      },
+    },
+    ws,
+  )
+  assert.equal(summary.resumableJobs.length, 2)
+  assert.equal(summary.resumableJobs[0]!.selectionId, SEL_1)
+  assert.equal(summary.resumableJobs[0]!.controlVersion, 5)
+  assert.equal(summary.resumableJobs[0]!.documentId, DOC_1)
+
+  // Mutate job2's controlVersion before execution to verify drift skipping!
+  const driftedWs: DesktopWorkspaceState = {
+    ...ws,
+    jobs: [job, { ...job2, controlVersion: 99 }],
+  }
+  const batchCalls: Array<{ items: Array<Record<string, unknown>> }> = []
+  const execResult = await executeBatchResume({
+    workspace: driftedWs,
+    decision: {
+      batchId: BATCH_1,
+      confirmedUnknown: true,
+      switchToCurrentTarget: false,
+      consentedJobs: summary.resumableJobs,
+    },
+    callResumeBatch: async params => {
+      batchCalls.push(params as unknown as { items: Array<Record<string, unknown>> })
+      return { results: [{ id: JOB_1, documentId: DOC_1, ok: true }] }
+    },
+  })
+  assert.equal(batchCalls.length, 1, 'Expected single resumeBatch RPC')
+  assert.equal(batchCalls[0]!.items.length, 1, 'Drifted job2 must be skipped')
+  assert.equal(batchCalls[0]!.items[0]!.id, JOB_1)
+  assert.equal(batchCalls[0]!.items[0]!.documentId, DOC_1)
+  assert.equal(batchCalls[0]!.items[0]!.expectedSelectionId, SEL_1)
+  assert.equal(batchCalls[0]!.items[0]!.expectedControlVersion, 5)
+  assert.equal(batchCalls[0]!.items[0]!.confirmedOriginalTarget, true)
+  assert.equal(batchCalls[0]!.items[0]!.confirmedUnknown, true)
+  assert.equal(batchCalls[0]!.items[0]!.confirmUnknownCalls, true)
+  assert.deepEqual(execResult.resumed, [JOB_1])
+  assert.deepEqual(execResult.skippedChanged, ['Study2.pdf'])
+})
+
+test('P4R2-6, P4R2-13, P4R2-19 & P4R2-21: Desktop URL canonicalization, percent-encoding, typed-key probe suppression, full descriptor isolation, and unambiguous route labels', async () => {
+  // P4R2-19: Suffix canonicalization matches apps/desktop/src/connections.ts
+  assert.equal(
+    normalizeDesktopBaseUrl('openai-compatible', 'https://gw.example/v1/chat/completions/'),
+    'https://gw.example/v1',
+  )
+  assert.equal(
+    normalizeDesktopBaseUrl('vllm', 'https://gw.example/v1/chat/completions'),
+    'https://gw.example/v1',
+  )
+  assert.equal(
+    normalizeDesktopBaseUrl('ollama', 'http://127.0.0.1:11434/api/tags/'),
+    'http://127.0.0.1:11434',
+  )
+  assert.equal(
+    normalizeDesktopBaseUrl('ollama', 'http://127.0.0.1:11434/api/chat'),
+    'http://127.0.0.1:11434',
+  )
+  // Valid UTF-8 percent-encoded path is accepted; encoded delimiters/control/malformed % are rejected.
+  assert.equal(desktopBaseUrlIssue('openai-compatible', 'https://gw.example/caf%C3%A9/v1'), null)
+  assert.notEqual(desktopBaseUrlIssue('openai-compatible', 'https://gw.example/v1%2fadmin'), null)
+  assert.notEqual(desktopBaseUrlIssue('openai-compatible', 'https://gw.example/v1%00'), null)
+  assert.notEqual(desktopBaseUrlIssue('openai-compatible', 'https://gw.example/v1%20bad'), null)
+  assert.notEqual(desktopBaseUrlIssue('openai-compatible', 'https://gw.example/v1%ZZ'), null)
+
+  // P4R2-6: Typed replacement key on saved remote HTTP endpoint must NOT auto-probe; loopback may.
+  const savedMap = new Map<string, { provider: 'openai' | 'ollama'; baseUrl: string | null }>([
+    [CONN_OPENAI, { provider: 'openai', baseUrl: 'https://api.openai.com/v1' }],
+    [CONN_OLLAMA, { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434' }],
+  ])
+  assert.equal(
+    shouldAutoProbeDesktopConnection(
+      { id: CONN_OPENAI, provider: 'openai', baseUrl: 'https://api.openai.com/v1' },
+      savedMap,
+      { hasTypedKey: false },
+    ),
+    true,
+  )
+  assert.equal(
+    shouldAutoProbeDesktopConnection(
+      { id: CONN_OPENAI, provider: 'openai', baseUrl: 'https://api.openai.com/v1' },
+      savedMap,
+      { hasTypedKey: true },
+    ),
+    false,
+  )
+  assert.equal(
+    shouldAutoProbeDesktopConnection(
+      { id: CONN_OLLAMA, provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/api/tags' },
+      savedMap,
+      { hasTypedKey: true },
+    ),
+    true,
+  )
+
+  // P4R2-13: Full descriptor key NEVER resolves to a modified live connection, and getTargetLimits preserves historical limits.
+  const liveConn: Target = {
+    id: CONN_OPENAI,
+    provider: 'openai-compatible',
+    model: 'shared-model',
+    baseUrl: 'https://new.example/v1',
+    credential: 'remembered',
+    contextTokens: 128_000,
+    maxTokens: 32_768,
+  }
+  const historicalConn: Target = {
+    ...liveConn,
+    baseUrl: 'https://old.example/v1',
+    contextTokens: 32_768,
+    maxTokens: 8_192,
+  }
+  const liveKey = encodeDesktopTargetDescriptorKey(liveConn)
+  const histKey = encodeDesktopTargetDescriptorKey(historicalConn)
+  assert.notEqual(liveKey, histKey)
+  const wsLive = makeWorkspace({
+    connections: [liveConn],
+    roles: { extract: liveConn, fields: liveConn },
+  })
+  assert.equal(resolveDesktopTarget(wsLive, liveKey)?.baseUrl, 'https://new.example/v1')
+  assert.equal(resolveDesktopTarget(wsLive, histKey), undefined, 'Modified live connection must never silently satisfy historical descriptor key')
+
+  const saveCalls: Array<Record<string, unknown>> = []
+  const durableApi = createDesktopDurableApi(
+    async <T,>(_method: string, params: object = {}): Promise<T> => {
+      saveCalls.push(params as Record<string, unknown>)
+      return null as T
+    },
+    { getWorkspace: () => wsLive },
+  )
+  assert.deepEqual(durableApi.getTargetLimits?.(histKey, null), {
+    contextTokens: 32_768,
+    maxTokens: 8_192,
+  })
+  await durableApi.saveSelection(JOB_1, {
+    expectedVersion: 4,
+    expectedControlVersion: 4,
+    schemaRevisionId: REV_1,
+    method: { models: null, settings: { unified: {} } },
+  })
+  assert.equal(saveCalls[0]!.expectedControlVersion, 4)
+
+  // P4R2-21: formatDesktopExtractionModelKey disambiguates shared-connection hashed keys using explicit role + extractionRoutes.
+  const conns: ModelConnection[] = [
+    { id: CONN_OPENAI, name: 'Primary OpenAI', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
+  ]
+  const routes = {
+    fields: { connectionId: CONN_OPENAI, modelId: 'very-long-model-a' },
+    reasoning: { connectionId: CONN_OPENAI, modelId: 'very-long-model-b' },
+  }
+  assert.equal(
+    formatDesktopExtractionModelKey(`${CONN_OPENAI}#aaa`, null, conns, routes, 'fields'),
+    'Primary OpenAI · very-long-model-a',
+  )
+  assert.equal(
+    formatDesktopExtractionModelKey(`${CONN_OPENAI}#bbb`, null, conns, routes, 'reasoning'),
+    'Primary OpenAI · very-long-model-b',
+  )
+})
+
+test('P4R2-20 & P4R2-21: model-less Restore session uses connectionId and retains key on failure; RoleAssignmentsSection displays true role model & protects separate Reasoning; CLI panels trigger onRefreshModels', async () => {
+  const dom = await setupJsdom()
+  const ipcCalls: Array<{ method: string; params: Record<string, unknown> }> = []
+  let failReauth = true
+  ;(dom.win as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
+    invoke: async (_cmd: string, args: { method: string; params?: Record<string, unknown> }) => {
+      ipcCalls.push({ method: args.method, params: args.params ?? {} })
+      if (args.method === 'reauthorize') {
+        if (failReauth) throw new Error('credential_rejected')
+        return null
+      }
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+
+  const fieldsConn: Target = {
+    id: CONN_OPENAI,
+    provider: 'openai',
+    model: 'gpt-5-fields',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'remembered',
+    contextTokens: 128_000,
+    maxTokens: 16_000,
+  }
+  const chatSameConn: Target = { ...fieldsConn, model: 'gpt-5-chat-special' }
+  const reasoningDiff: Target = { ...TARGET_ALT, model: 'o3-reasoning' }
+  const modellessSessionConn: Target = {
+    id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    provider: 'openai',
+    model: '',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'session',
+    contextTokens: 128_000,
+    maxTokens: 16_000,
+  }
+  const ws = makeWorkspace({
+    connections: [fieldsConn, reasoningDiff, modellessSessionConn],
+    sessionMissing: [modellessSessionConn.id],
+    roles: {
+      extract: fieldsConn,
+      fields: fieldsConn,
+      reasoning: reasoningDiff,
+      chat: chatSameConn,
+    },
+  })
+
+  let openedConfigureModels = 0
+  let claudeRefreshes = 0
+  let codexRefreshes = 0
+  let codexSignedIn = false
+  const root = dom.createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: ws,
+              work: async (_label, op) => {
+                try {
+                  await op()
+                  return true
+                } catch {
+                  return false
+                }
+              },
+              busy: '',
+              error: '',
+              notice: '',
+              connect: () => { openedConfigureModels += 1 },
+            },
+          },
+          React.createElement(
+            'div',
+            null,
+            React.createElement(RoleAssignmentsSection),
+            React.createElement(SavedConnectionsSection),
+            React.createElement(ClaudeCodeRuntimePanel, {
+              initialState: 'unauthenticated',
+              invoke: async <T,>(method: string) => {
+                if (method === 'claudeAuthStatus') return { state: 'authenticated' } as unknown as T
+                return null as T
+              },
+              onRefreshModels: () => { claudeRefreshes += 1 },
+            }),
+            React.createElement(CodexProviderRuntimePanel, {
+              initialRuntime: {
+                supported: true,
+                state: 'ready',
+                installedVersion: '0.1.0',
+                latestVersion: '0.1.0',
+                partialBytes: 0,
+                offer: null,
+                operation: null,
+              } as never,
+              invoke: async <T,>(method: string) => {
+                if (method === 'codexAuthStatus') {
+                  return { state: codexSignedIn ? 'authenticated' : 'unauthenticated' } as unknown as T
+                }
+                if (method === 'codexLoginStart') {
+                  codexSignedIn = true
+                  return { loginId: 'login-1', authUrl: 'https://auth.openai.com/device' } as unknown as T
+                }
+                if (method === 'openCodexLoginUrl') return null as T
+                return null as T
+              },
+              onRefreshModels: () => { codexRefreshes += 1 },
+            }),
+          ),
+        ),
+      )
+    })
+    await flushTicks(6)
+
+    // 1. RoleAssignmentsSection shows Chat's true role-specific model (gpt-5-chat-special), not gpt-5-fields!
+    const chatSelect = dom.container.querySelector<HTMLSelectElement>('select[aria-label="Chat"]')
+    assert.ok(chatSelect)
+    const selectedChatOption = chatSelect.options[chatSelect.selectedIndex]
+    assert.match(selectedChatOption?.textContent ?? '', /gpt-5-chat-special/)
+
+    // 2. RoleAssignmentsSection disables single-slot Extraction select when separate Reasoning is active and surfaces Configure models button!
+    const extractSelect = dom.container.querySelector<HTMLSelectElement>('select[aria-label="Extraction"]')
+    assert.ok(extractSelect)
+    assert.equal(extractSelect.disabled, true, 'Extraction select must be locked while separate Reasoning route is active')
+    assert.match(dom.container.textContent ?? '', /Separate Reasoning model active:.*o3-reasoning/)
+    const cfgBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Configure models') as HTMLButtonElement
+    assert.ok(cfgBtn)
+    await act(async () => { cfgBtn.click() })
+    assert.equal(openedConfigureModels, 1)
+
+    // 3. Model-less Restore session submits { connectionId, apiKey }, keeps key on failure, resets ONLY on success!
+    const sessionInput = dom.container.querySelector<HTMLInputElement>('input[name="sessionKey"]')
+    const restoreBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Restore session') as HTMLButtonElement
+    assert.ok(sessionInput && restoreBtn)
+    await act(async () => {
+      setInputValue(sessionInput, 'sk-session-retry-123')
+    })
+    await act(async () => {
+      restoreBtn.closest('form')!.dispatchEvent(new dom.win.Event('submit', { bubbles: true, cancelable: true }))
+    })
+    await flushTicks(4)
+    assert.equal(ipcCalls.length, 1)
+    assert.equal(ipcCalls[0]!.method, 'reauthorize')
+    assert.deepEqual(ipcCalls[0]!.params, { connectionId: modellessSessionConn.id, apiKey: 'sk-session-retry-123' })
+    assert.equal(sessionInput.value, 'sk-session-retry-123', 'Failed reauthorize must NOT wipe the typed session key')
+
+    // Now succeed -> form resets cleanly!
+    failReauth = false
+    await act(async () => {
+      restoreBtn.closest('form')!.dispatchEvent(new dom.win.Event('submit', { bubbles: true, cancelable: true }))
+    })
+    await flushTicks(4)
+    assert.equal(ipcCalls.length, 2)
+    assert.equal(sessionInput.value, '', 'Successful reauthorize must reset the session key input')
+
+    // 4. ClaudeCodeRuntimePanel Refresh status triggers onRefreshModels!
+    const refreshClaudeBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('Refresh status')) as HTMLButtonElement
+    assert.ok(refreshClaudeBtn)
+    await act(async () => { refreshClaudeBtn.click() })
+    await flushTicks(4)
+    assert.equal(claudeRefreshes, 1)
+
+    // 5. CodexProviderRuntimePanel sign-in completion poll triggers onRefreshModels!
+    const signInCodexBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('Sign in with Codex')) as HTMLButtonElement
+    assert.ok(signInCodexBtn)
+    await act(async () => { signInCodexBtn.click() })
+    await flushTicks(4)
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 1150))
+    })
+    await flushTicks(4)
+    assert.equal(codexRefreshes, 1)
   } finally {
     await act(async () => { root.unmount() })
     dom.cleanup()

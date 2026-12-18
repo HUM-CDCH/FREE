@@ -276,6 +276,7 @@ fn forwarded(method: &str) -> bool {
             | "admit"
             | "control"
             | "resume"
+            | "resumeBatch"
             | "decide"
             | "finalize"
     )

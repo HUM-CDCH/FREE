@@ -473,4 +473,186 @@ describe('ProviderConfigApi fail-closed seam', () => {
     expect(rememberCb).not.toBeChecked()
     expect(screen.getByText(/System keychain is unavailable/i)).toBeInTheDocument()
   })
+
+  it('P4R2-6, P4R2-19 & P4R2-21: suppresses auto-probe for typed replacement keys, delegates address removal, refreshes post-Apply & CLI auth, and disambiguates shared-connection routes', async () => {
+    setDefaultProviderConfigApiForbidden(true)
+    const probesSeen: ProviderConfigProbeInput[] = []
+    const appliesSeen: ProviderConfigApplyInput[] = []
+    let codexCatalog = [{ id: 'gpt-5-codex', label: 'gpt-5-codex' }]
+    let codexAuthComplete: (() => void) | null = null
+
+    const savedUrls = new Map<string, string>([
+      [OPENAI_ID, OPENAI_BASE],
+      [COMPAT_ID, COMPAT_BASE],
+    ])
+    const normalizeUrl = (provider: string, raw: string | null) => {
+      if (provider === 'codex-cli' || provider === 'claude-code') return null
+      const trimmed = (raw ?? '').trim().replace(/\/+$/, '')
+      if (provider === 'openai-compatible' || provider === 'vllm') {
+        return trimmed.replace(/(?:\/+chat\/completions)+$/i, '')
+      }
+      return trimmed
+    }
+
+    const longFieldsModel = 'org/very-long-fields-model-identifier-exceeding-normal-limits-alpha-0001'
+    const longReasoningModel = 'org/very-long-reasoning-model-identifier-exceeding-normal-limits-beta-0002'
+    const codexUserConn: ModelConnection = {
+      id: '44444444-4444-4444-8444-444444444444',
+      name: 'Local Codex',
+      provider: 'codex-cli',
+      baseUrl: null,
+      hasKey: false,
+    }
+    const initialConfig: ModelConfig = {
+      connections: [OPENAI_CONN, COMPAT_CONN, codexUserConn],
+      routes: { interaction: null, schemaSuggestion: null },
+      extractionModels: {
+        fields: `${OPENAI_ID}#hash-fields-aaaa`,
+        reasoning: `${OPENAI_ID}#hash-reasoning-bbbb`,
+      },
+      ingestionModels: { ocr: 'surya', layout: 'heron_101' },
+      extractionSettings: {},
+    }
+
+    const injectedApi: ProviderConfigApi = {
+      scopeId: () => 'desktop-p4-r2',
+      capabilities: {
+        keyPersistence: 'keychain',
+        allowCliConnections: true,
+        extractionRouteMode: 'connections',
+        normalizeBaseUrl: normalizeUrl,
+        serverManagesAddressKeyRemoval: true,
+        shouldAutoProbe: (conn, ctx) => {
+          if (conn.provider === 'codex-cli' || conn.provider === 'claude-code') return true
+          if (ctx?.hasTypedKey) return false
+          return savedUrls.get(conn.id) === normalizeUrl(conn.provider, conn.baseUrl)
+        },
+        extractionModelCopy: {
+          reasoningFollowsFields: true,
+          defaultLabel: 'Not configured',
+          labelForKey: (key, _listing, ctx) => {
+            const route = ctx?.role ? ctx.extractionRoutes?.[ctx.role] : null
+            if (route) {
+              const conn = ctx?.connections?.find((c) => c.id === route.connectionId)
+              return conn ? `${conn.name} · ${route.modelId}` : route.modelId
+            }
+            return key ?? 'Not configured'
+          },
+        },
+        renderProviderRuntime: (provider, _conn, ctx) => {
+          if (provider !== 'codex-cli') return null
+          codexAuthComplete = () => ctx?.onRefreshModels?.()
+          return (
+            <button
+              type="button"
+              data-testid="mock-codex-signin"
+              onClick={() => {
+                codexCatalog = [
+                  { id: 'gpt-5-codex', label: 'gpt-5-codex' },
+                  { id: 'gpt-5.3-codex', label: 'gpt-5.3-codex' },
+                ]
+                ctx?.onRefreshModels?.()
+              }}
+            >
+              Complete Codex sign-in
+            </button>
+          )
+        },
+      },
+      async load() {
+        return {
+          config: initialConfig,
+          providers: PROVIDERS,
+          deployment: { connections: [], defaultRoute: null },
+          extractionListing: null,
+          ingestionListing: INGESTION_LISTING,
+          keyStates: {
+            [OPENAI_ID]: { hasKey: true, credential: 'remembered', provider: 'openai', baseUrl: OPENAI_BASE },
+            [COMPAT_ID]: { hasKey: true, credential: 'session', provider: 'openai-compatible', baseUrl: COMPAT_BASE },
+          },
+          extractionRoutes: {
+            fields: { connectionId: OPENAI_ID, modelId: longFieldsModel },
+            reasoning: { connectionId: OPENAI_ID, modelId: longReasoningModel },
+          },
+        }
+      },
+      async probe(input) {
+        probesSeen.push(input)
+        return {
+          checkedAt: '2026-12-18T11:00:00Z',
+          status: 'connected',
+          message: 'Connected',
+          catalog:
+            input.connection.provider === 'codex-cli'
+              ? codexCatalog
+              : [{ id: 'gpt-5-mini', label: 'gpt-5-mini' }],
+        }
+      },
+      async apply(input) {
+        appliesSeen.push(input)
+        for (const c of input.config.connections) {
+          const norm = normalizeUrl(c.provider, c.baseUrl)
+          if (norm) savedUrls.set(c.id, norm)
+        }
+        return input.config
+      },
+    }
+
+    render(
+      <ProviderConfigApiProvider api={injectedApi}>
+        <ProviderConfigPage onClose={() => {}} />
+      </ProviderConfigApiProvider>,
+    )
+
+    // Wait for initial probes to complete.
+    await screen.findByText('Reading documents')
+    await waitFor(() => expect(probesSeen.length).toBeGreaterThanOrEqual(3))
+
+    // P4R2-21 (part 1): Shared-connection hashed keys render exact distinct models in AdvancedTab.
+    fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }))
+    const settingSelect = screen.getByRole('combobox', { name: 'One-record setting' })
+    const effectiveOpt = within(settingSelect).getByRole('option', { name: 'Effective settings' }) as HTMLOptionElement
+    fireEvent.change(settingSelect, { target: { value: effectiveOpt.value } })
+    const summaryLine = screen.getByText(/Field and reasoning models follow the Models tab:/)
+    expect(summaryLine).toHaveTextContent(`field values Lab OpenAI · ${longFieldsModel}`)
+    expect(summaryLine).toHaveTextContent(`reasoning Lab OpenAI · ${longReasoningModel}`)
+
+    // P4R2-6: Typing a replacement API key on saved Lab OpenAI must trigger ZERO automatic probes.
+    fireEvent.click(screen.getByRole('tab', { name: /Connections/ }))
+    const probesBeforeTyping = probesSeen.length
+    fireEvent.click(screen.getByRole('button', { name: 'Replace' }))
+    fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'sk-unconfirmed-replacement-key' } })
+    await new Promise((resolve) => setTimeout(resolve, 650))
+    expect(probesSeen.length).toBe(probesBeforeTyping)
+
+    // Explicit "Check connection" probes with typedKey.
+    fireEvent.click(screen.getByRole('button', { name: 'Check connection' }))
+    await waitFor(() => expect(probesSeen.length).toBe(probesBeforeTyping + 1))
+    expect(probesSeen.at(-1)?.typedKey).toBe('sk-unconfirmed-replacement-key')
+
+    // P4R2-19: Appending /chat/completions to Custom Gateway keeps serverManagesAddressKeyRemoval: true -> removedKeys: [].
+    fireEvent.click(screen.getByRole('button', { name: /Custom Gateway/ }))
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: `${COMPAT_BASE}/chat/completions` } })
+    const probesBeforeApply = probesSeen.length
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    await waitFor(() => expect(appliesSeen).toHaveLength(1))
+    expect(appliesSeen[0]!.removedKeys).toEqual([])
+    expect(appliesSeen[0]!.keys).toEqual([
+      { connectionId: OPENAI_ID, key: 'sk-unconfirmed-replacement-key', remember: false },
+    ])
+
+    // P4R2-21 (part 2): Post-Apply automatically re-probes newly keyed/updated connections with stored key.
+    await waitFor(() => {
+      const postApply = probesSeen.slice(probesBeforeApply)
+      expect(postApply.some((p) => p.connection.id === OPENAI_ID && p.useStoredKey === true)).toBe(true)
+    })
+
+    // P4R2-21 (part 3): Codex auth completion calls context.onRefreshModels and refreshes catalog immediately.
+    fireEvent.click(screen.getByRole('button', { name: /Local Codex/ }))
+    expect(codexAuthComplete).not.toBeNull()
+    const probesBeforeCodexSignIn = probesSeen.length
+    fireEvent.click(screen.getByTestId('mock-codex-signin'))
+    await waitFor(() => expect(probesSeen.length).toBe(probesBeforeCodexSignIn + 1))
+    expect(probesSeen.at(-1)?.connection.provider).toBe('codex-cli')
+  })
 })

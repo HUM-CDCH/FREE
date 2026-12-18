@@ -11,7 +11,7 @@ import {
   type ModelConfig,
   type Target,
 } from '../src/connections.ts'
-import { Engine } from '../src/engine.ts'
+import { Engine, computeBatchSelectionDigest } from '../src/engine.ts'
 import { render } from '../src/export.ts'
 import { Reviews } from '../src/reviews.ts'
 import {
@@ -19,9 +19,11 @@ import {
   complete,
   isExplicitAnthropicToolUnsupported,
   isExplicitGoogleStructuredUnsupported,
+  isExplicitOllamaStructuredUnsupported,
   isUnbilledFailure,
   listHttpModels,
   probeProviderConnection,
+  readBoundedText,
   resetTransportCapabilityCaches,
 } from '../src/transport.ts'
 import { start as startWorker } from '../src/worker.ts'
@@ -1851,12 +1853,19 @@ test('P4-1, P4-2, P4-9, P4-10, P4-13, P4-14, P4-17: resume consent/bounds/histor
     keys: [],
     removedKeys: [],
   })
-  // Without confirmedOriginalTarget -> rejects; WITH confirmedOriginalTarget: true -> SUCCEEDS (even though route model changed)!
+  // Without confirmedOriginalTarget -> rejects; WITH confirmedOriginalTarget: true + pinned selection/control -> SUCCEEDS!
   await assert.rejects(
     () => ws.call('resume', { id: dualJobId, confirmedUnknown: false }),
     /connection_changed/,
   )
-  await ws.call('resume', { id: dualJobId, confirmedUnknown: false, confirmedOriginalTarget: true })
+  const pausedDual = q.get(dualJobId)
+  await ws.call('resume', {
+    id: dualJobId,
+    confirmedUnknown: false,
+    confirmedOriginalTarget: true,
+    expectedSelectionId: pausedDual.inputs.selectionId,
+    expectedControlVersion: pausedDual.controlVersion,
+  })
   await engine.idle()
   assert.equal(q.get(dualJobId).state, 'complete', 'confirmedOriginalTarget resume after route model change MUST succeed')
   assert.equal(q.get(dualJobId).inputs.target.model, 'custom-large-v1')
@@ -1906,7 +1915,8 @@ test('P4-1, P4-2, P4-9, P4-10, P4-13, P4-14, P4-17: resume consent/bounds/histor
     keys: [{ connectionId: idA, key: 'sk-alpha-v2-rotated-key', remember: true }],
     removedKeys: [],
   })
-  assert.ok(engine.activeAdmissionPinCount >= 2, 'P4-2: key rotation must keep invalidated pins (never evict them!)')
+  assert.equal(engine.activeAdmissionPinCount, 0, 'P4R2-2: rotated connection pins must purge raw keys and leave 0 active pins')
+  assert.ok(engine.invalidatedAdmissionPinCount >= 2, 'P4-2 + P4R2-2: key rotation must keep invalidated pin tombstones (never evict them!)')
   blockRuns = false
   gateResolve?.()
   await engine.idle()
@@ -2343,4 +2353,1191 @@ process.stdout.write(JSON.stringify({
     'multi-window Claude generateSchema MUST abort on window 2 when account switches after window 1',
   )
   assert.equal(generateCalls, 2, 'window 1 should run and window 2 should fail inside claudeCode account pin check')
+})
+
+test('P4R2-5, P4R2-17, P4R2-18: Claude auth identity fail-closed, strict structured-output refusal classifiers, and readBoundedText stream cancellation', async (t) => {
+  resetTransportCapabilityCaches()
+
+  // --- P4R2-5: auth status with loggedIn:true + authMethod only (no account-specific identity) MUST fail closed ---
+  let claudeGenerateCalls = 0
+  const claudeNoId = makeFakeClaudeCli(
+    t,
+    `
+const args = process.argv.slice(2);
+if (args[0] === 'auth' && args[1] === 'status') {
+  process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: 'api_key_helper' }));
+  process.exit(0);
+}
+process.stderr.write('GENERATION_SHOULD_NOT_RUN');
+process.exit(1);
+`,
+  )
+  const noIdStatus = await checkClaudeAuthStatus(AbortSignal.timeout(10_000), claudeNoId)
+  assert.equal(noIdStatus.state, 'error', 'P4R2-5: authMethod alone without account identity must fail closed as error')
+  await assert.rejects(
+    () =>
+      complete(
+        {
+          providerId: 'claude-code',
+          id: 'claude-sonnet-4-5',
+          baseUrl: 'claude://local',
+          contextTokens: 200_000,
+          maxTokens: 16_384,
+        },
+        SIMPLE_REQ,
+        AbortSignal.timeout(10_000),
+        undefined,
+        undefined,
+        claudeNoId,
+      ),
+    /provider_unavailable/,
+  )
+  assert.equal(claudeGenerateCalls, 0)
+
+  // --- P4R2-17: Schema type/field validation errors MUST NOT trigger prompt-only downgrade ---
+  assert.equal(
+    isExplicitGoogleStructuredUnsupported('Invalid value at generationConfig.responseJsonSchema: unsupported type STRING', 400),
+    false,
+  )
+  assert.equal(
+    isExplicitAnthropicToolUnsupported('tools: unsupported type in input_schema', 400),
+    false,
+  )
+  assert.equal(
+    isExplicitOllamaStructuredUnsupported('invalid format at properties.title', 400),
+    false,
+  )
+
+  let googleHits = 0
+  let anthropicHits = 0
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url.startsWith('https://generativelanguage.googleapis.com/')) {
+      googleHits += 1
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: 'Invalid value at generationConfig.responseJsonSchema: unsupported type STRING',
+          },
+        }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (url.startsWith('https://api.anthropic.com/')) {
+      anthropicHits += 1
+      return new Response(
+        JSON.stringify({
+          type: 'error',
+          error: { type: 'invalid_request_error', message: 'tools: unsupported type in input_schema' },
+        }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    return origFetch(input, init)
+  }) as typeof fetch
+  t.after(() => {
+    globalThis.fetch = origFetch
+  })
+  await assert.rejects(
+    () =>
+      complete(
+        {
+          providerId: 'google',
+          id: 'gemini-2.5-flash',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+          apiKey: 'AIza-p4r2-17-test',
+          contextTokens: 1_000_000,
+          maxTokens: 8_192,
+        },
+        SIMPLE_REQ,
+      ),
+    /incompatible_schema/,
+  )
+  assert.equal(googleHits, 1, 'P4R2-17: Google schema type error must NOT fall back to prompt-only')
+
+  await assert.rejects(
+    () =>
+      complete(
+        {
+          providerId: 'anthropic',
+          id: 'claude-sonnet-4-5',
+          baseUrl: 'https://api.anthropic.com/v1',
+          apiKey: 'sk-ant-p4r2-17-test',
+          contextTokens: 200_000,
+          maxTokens: 16_384,
+        },
+        SIMPLE_REQ,
+      ),
+    /incompatible_schema/,
+  )
+  assert.equal(anthropicHits, 1, 'P4R2-17: Anthropic input_schema error must NOT fall back to prompt-only')
+
+  let ollamaHits = 0
+  const ollamaUrl = await startHttpServer(t, (_req, res) => {
+    ollamaHits += 1
+    res.writeHead(400, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ error: 'invalid format at properties.title' }))
+  })
+  await assert.rejects(
+    () =>
+      complete(
+        {
+          providerId: 'ollama',
+          id: 'llama3.2:latest',
+          baseUrl: ollamaUrl,
+          contextTokens: 128_000,
+          maxTokens: 8_192,
+        },
+        SIMPLE_REQ,
+      ),
+    /incompatible_schema/,
+  )
+  assert.equal(ollamaHits, 1, 'P4R2-17: Ollama schema field error must NOT fall back to prompt-only')
+
+  // --- P4R2-18: Oversized declared Content-Length cancels response.body stream and invokes onOversized BEFORE rejecting ---
+  let cancelCalled = false
+  let onOversizedCalled = false
+  const stream = new ReadableStream<Uint8Array>({
+    pull() {
+      // Never emits chunks unless read; cancel() must be invoked proactively.
+    },
+    cancel() {
+      cancelCalled = true
+    },
+  })
+  const hugeResponse = new Response(stream, {
+    status: 200,
+    headers: { 'content-length': String(64 * 1024 * 1024) },
+  })
+  await assert.rejects(
+    () =>
+      readBoundedText(hugeResponse, 1024, false, () => {
+        onOversizedCalled = true
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error && err.message === 'provider_unavailable')
+      assert.equal(isUnbilledFailure(err), false)
+      return true
+    },
+  )
+  assert.equal(onOversizedCalled, true, 'P4R2-18: onOversized callback must abort underlying socket/request')
+  assert.equal(cancelCalled, true, 'P4R2-18: oversized Content-Length must cancel response.body before rejecting')
+})
+
+test('P4R2-7, P4R2-8, P4R2-9, P4R2-19, P4R2-20: Unicode URL round-trip, connection-scoped reauth, secret screening, atomic keychain staging rollback/recovery, and post-commit cleanup safety', async (t) => {
+  const { q, lib, root, file } = fixture(t)
+  const store = new Map<string, string>()
+  let failDeleteForAccount: string | null = null
+  const makeEntry = async (_svc: string, account: string) => ({
+    async setPassword(secret: string) {
+      store.set(account, secret)
+    },
+    async getPassword() {
+      return store.get(account) ?? null
+    },
+    async deleteCredential() {
+      if (failDeleteForAccount && account === failDeleteForAccount) {
+        throw Error('simulated_keychain_delete_error')
+      }
+      return store.delete(account)
+    },
+  })
+  const conns = new Connections(q, root, makeEntry)
+  const engine = new Engine(q, lib, async (claimed) => {
+    q.publish(
+      claimed,
+      1,
+      { answers: {}, snapshot: { records: [{ title: 'OK' }], values: [], coverage: { processingComplete: true } } },
+      true,
+    )
+  })
+  const ws = new Workspace(q, lib, conns, engine, new Reviews(q), async () => {}, render, async () => ({ ready: true }))
+
+  // --- P4R2-19: Canonical UTF-8 percent-encoded Unicode base URLs round-trip cleanly, while %2f/%00/%ZZ reject ---
+  const idUni = randomUUID()
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idUni, name: 'Café Gateway', provider: 'openai-compatible', baseUrl: 'https://api.example.org/café/v1', hasKey: true },
+      ],
+      routes: {
+        interaction: { connectionId: idUni, modelId: 'gpt-4o-mini' },
+        schemaSuggestion: null,
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idUni, modelId: 'gpt-4o-mini' },
+      reasoning: null,
+    },
+    keys: [{ connectionId: idUni, key: 'sk-unicode-v1-secret-999', remember: true }],
+    removedKeys: [],
+  })
+  const loadedAfterUni = (await ws.call('providerConfigLoad', {})) as {
+    config: { connections: Array<{ id: string; baseUrl: string | null }> }
+  }
+  const uniConn = loadedAfterUni.config.connections.find(c => c.id === idUni)!
+  assert.equal(uniConn.baseUrl, 'https://api.example.org/caf%C3%A9/v1')
+  // Round-tripping the stored canonical URL through a second providerConfigApply MUST succeed!
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idUni, name: 'Café Gateway Renamed', provider: 'openai-compatible', baseUrl: uniConn.baseUrl, hasKey: true },
+      ],
+      routes: {
+        interaction: { connectionId: idUni, modelId: 'gpt-4o-mini' },
+        schemaSuggestion: null,
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idUni, modelId: 'gpt-4o-mini' },
+      reasoning: null,
+    },
+    keys: [],
+    removedKeys: [],
+  })
+  // Disallowed percent encodings (%2f, %00, malformed %ZZ) MUST still reject!
+  for (const badUrl of [
+    'https://api.example.org/a%2fb/v1',
+    'https://api.example.org/a%00b/v1',
+    'https://api.example.org/a%ZZb/v1',
+  ]) {
+    await assert.rejects(
+      () =>
+        ws.call('providerConfigApply', {
+          config: {
+            connections: [
+              { id: randomUUID(), name: 'Bad', provider: 'openai-compatible', baseUrl: badUrl, hasKey: false },
+            ],
+            routes: { interaction: null, schemaSuggestion: null },
+            extractionModels: {},
+            ingestionModels: {},
+            extractionSettings: {},
+          },
+          keys: [],
+          removedKeys: [],
+        }),
+      /invalid_connection/,
+    )
+  }
+
+  // --- P4R2-20: Connection-scoped reauthorize works for model-less session connections ---
+  const idSessionOnly = randomUUID()
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idUni, name: 'Café Gateway Renamed', provider: 'openai-compatible', baseUrl: uniConn.baseUrl, hasKey: true },
+        { id: idSessionOnly, name: 'Model-less Session', provider: 'openai', baseUrl: null, hasKey: true },
+      ],
+      routes: {
+        interaction: { connectionId: idUni, modelId: 'gpt-4o-mini' },
+        schemaSuggestion: null,
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idUni, modelId: 'gpt-4o-mini' },
+      reasoning: null,
+    },
+    keys: [{ connectionId: idSessionOnly, key: 'sk-session-initial-111', remember: false }],
+    removedKeys: [],
+  })
+  // Simulate desktop restart with fresh Connections instance (in-memory session keys cleared, remembered keys NOT yet loaded!)
+  const connsRestarted = new Connections(q, root, makeEntry)
+  const wsRestarted = new Workspace(
+    q,
+    lib,
+    connsRestarted,
+    engine,
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+  )
+  assert.deepEqual(connsRestarted.keyStates()[idSessionOnly], { hasKey: false, credential: 'session' })
+  await wsRestarted.call('reauthorize', { connectionId: idSessionOnly, apiKey: 'sk-session-restored-222' })
+  assert.deepEqual(connsRestarted.keyStates()[idSessionOnly], { hasKey: true, credential: 'session' })
+
+  // --- P4R2-7: Duplicate keys, newly submitted key in name, addConnection secret screening, durableSaveSelection secret screening ---
+  await assert.rejects(
+    () =>
+      wsRestarted.call('providerConfigApply', {
+        config: {
+          connections: [
+            { id: idUni, name: 'Café Gateway Renamed', provider: 'openai-compatible', baseUrl: uniConn.baseUrl, hasKey: true },
+            { id: idSessionOnly, name: 'Model-less Session', provider: 'openai', baseUrl: null, hasKey: true },
+          ],
+          routes: { interaction: { connectionId: idUni, modelId: 'gpt-4o-mini' }, schemaSuggestion: null },
+          extractionModels: {},
+          ingestionModels: {},
+          extractionSettings: {},
+        },
+        extractionRoutes: { fields: { connectionId: idUni, modelId: 'gpt-4o-mini' }, reasoning: null },
+        keys: [
+          { connectionId: idSessionOnly, key: 'sk-dup-1', remember: false },
+          { connectionId: idSessionOnly, key: 'sk-dup-2', remember: false },
+        ],
+        removedKeys: [],
+      }),
+    /invalid_request/,
+  )
+  // Post-restart unloaded remembered secret pasted into addConnection name or model MUST be rejected!
+  await assert.rejects(
+    () =>
+      wsRestarted.call('addConnection', {
+        provider: 'ollama',
+        name: 'Leaked sk-unicode-v1-secret-999 here',
+        model: 'llama3.2',
+      }),
+    /secret_in_message/,
+  )
+  await assert.rejects(
+    () =>
+      wsRestarted.call('addConnection', {
+        provider: 'ollama',
+        model: 'model-with-sk-session-restored-222',
+      }),
+    /secret_in_message/,
+  )
+  // durableSaveSelection with active secret in target.model MUST be rejected!
+  const proj = lib.create('P4R2-7 Project')
+  const src = await lib.importPDF(proj.id, file)
+  const rev = (await wsRestarted.call('initializeSchemaRevision', {
+    projectId: proj.id,
+    name: 'Schema',
+    definition,
+  })) as { id: string }
+  const uniTarget = connsRestarted.routeTarget('fields')!
+  const jobIds = (await wsRestarted.call('admit', {
+    request: randomUUID(),
+    projectId: proj.id,
+    sourceIds: [src.id],
+    schemaId: rev.id,
+    mode: 'single',
+    target: uniTarget,
+  })) as string[]
+  await engine.idle()
+  const head = (await wsRestarted.call('durableRead', { id: jobIds[0]! })) as { controlVersion: number }
+  await assert.rejects(
+    () =>
+      wsRestarted.call('durableSaveSelection', {
+        id: jobIds[0]!,
+        expectedControlVersion: head.controlVersion,
+        schemaRevisionId: rev.id,
+        target: { ...uniTarget, model: 'bad-sk-session-restored-222' },
+      }),
+    /secret_in_message/,
+  )
+
+  // --- P4R2-8: SQLite activation failure rolls back newly staged keychain credential (0 orphans) + crash recovery cleans pendingStage ---
+  const accountsBeforeFail = [...store.keys()]
+  assert.equal(accountsBeforeFail.length, 1)
+  const originalAcct = accountsBeforeFail[0]!
+  q.db.exec(`
+    CREATE TEMP TRIGGER fail_conn_update_once
+    BEFORE UPDATE ON connection
+    BEGIN
+      SELECT RAISE(ABORT, 'simulated_sqlite_commit_failure');
+    END;
+  `)
+  await assert.rejects(
+    () =>
+      wsRestarted.call('providerConfigApply', {
+        config: {
+          connections: [
+            { id: idUni, name: 'Café Gateway Renamed', provider: 'openai-compatible', baseUrl: uniConn.baseUrl, hasKey: true },
+            { id: idSessionOnly, name: 'Model-less Session', provider: 'openai', baseUrl: null, hasKey: true },
+          ],
+          routes: { interaction: { connectionId: idUni, modelId: 'gpt-4o-mini' }, schemaSuggestion: null },
+          extractionModels: {},
+          ingestionModels: {},
+          extractionSettings: {},
+        },
+        extractionRoutes: { fields: { connectionId: idUni, modelId: 'gpt-4o-mini' }, reasoning: null },
+        keys: [{ connectionId: idUni, key: 'sk-staged-must-rollback-333', remember: true }],
+        removedKeys: [],
+      }),
+    /invalid_connection/,
+  )
+  q.db.exec('DROP TRIGGER fail_conn_update_once')
+  assert.deepEqual([...store.keys()], [originalAcct], 'P4R2-8: failed SQLite commit must roll back newly staged keychain account')
+  assert.equal(store.get(originalAcct), 'sk-unicode-v1-secret-999', 'P4R2-8: original remembered credential must remain intact')
+  // Simulate crash leaving an orphaned staged entry in preference.keychainPendingStage
+  const profileRow = q.db.prepare('SELECT profile FROM connection LIMIT 1').get() as { profile: string }
+  const orphanAcct = `${profileRow.profile}:orphaned-crash-stage`
+  store.set(orphanAcct, 'sk-orphan-secret')
+  q.write(() => {
+    q.db
+      .prepare('INSERT INTO preference(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+      .run('keychainPendingStage', JSON.stringify({ [profileRow.profile]: [orphanAcct] }))
+  })
+  await connsRestarted.recoverPendingKeychainCleanup()
+  assert.equal(store.has(orphanAcct), false, 'P4R2-8: startup recovery must delete orphaned staged keychain account')
+  assert.equal(store.get(originalAcct), 'sk-unicode-v1-secret-999', 'P4R2-8: startup recovery must never delete active credential')
+
+  // --- P4R2-9: Post-commit obsolete keychain deletion failure MUST NOT fail Apply (new key active + settings committed atomically) ---
+  failDeleteForAccount = originalAcct
+  await wsRestarted.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idUni, name: 'Café Gateway Renamed', provider: 'openai-compatible', baseUrl: uniConn.baseUrl, hasKey: true },
+        { id: idSessionOnly, name: 'Model-less Session', provider: 'openai', baseUrl: null, hasKey: true },
+      ],
+      routes: { interaction: { connectionId: idUni, modelId: 'gpt-4o-mini' }, schemaSuggestion: null },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: { article: { reading: 'source_spans' } },
+    },
+    extractionRoutes: { fields: { connectionId: idUni, modelId: 'gpt-4o-mini' }, reasoning: null },
+    keys: [{ connectionId: idUni, key: 'sk-unicode-v2-committed-444', remember: true }],
+    removedKeys: [],
+  })
+  failDeleteForAccount = null
+  const loadedNewCfg = await connsRestarted.load(connsRestarted.routeTarget('fields')!)
+  assert.equal(loadedNewCfg.apiKey, 'sk-unicode-v2-committed-444', 'P4R2-9: replacement key must be active')
+  const loadedPrefs = (await wsRestarted.call('providerConfigLoad', {})) as {
+    config: { extractionSettings: { article?: { reading?: string } } }
+  }
+  assert.equal(
+    loadedPrefs.config.extractionSettings.article?.reading,
+    'source_spans',
+    'P4R2-9: extractionSettings must commit in the same atomic transaction as activation',
+  )
+  // Later cleanup recovers the deferred obsolete account
+  await connsRestarted.recoverPendingKeychainCleanup()
+  assert.equal(store.has(originalAcct), false, 'P4R2-9: deferred obsolete keychain entry cleaned up on recovery')
+})
+
+test('P4R2-1, P4R2-2, P4R2-3, P4R2-4: resume controlVersion/selectionId pinning, deleted UUID non-reuse, Claude reasoning-only extractToken, and resumeBatch shared Claude account pin', async (t) => {
+  const { q, lib, root, file } = fixture(t)
+  const dir = mkdtempSync(join(tmpdir(), 'free-p4r2-claude-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const accountFile = join(dir, 'claude-account.txt')
+  const authCallCountFile = join(dir, 'claude-auth-calls.txt')
+  const switchAfterAuthCallFile = join(dir, 'claude-switch-after.txt')
+  const delayAuthMsFile = join(dir, 'claude-delay-ms.txt')
+  writeFileSync(accountFile, 'alice@example.org', 'utf8')
+  writeFileSync(authCallCountFile, '0', 'utf8')
+  writeFileSync(switchAfterAuthCallFile, '', 'utf8')
+  writeFileSync(delayAuthMsFile, '0', 'utf8')
+
+  const claudeExec = makeFakeClaudeCli(
+    t,
+    `
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+if (args[0] === 'auth' && args[1] === 'status') {
+  const count = Number(fs.readFileSync(${JSON.stringify(authCallCountFile)}, 'utf8').trim() || '0') + 1;
+  fs.writeFileSync(${JSON.stringify(authCallCountFile)}, String(count), 'utf8');
+  const sw = fs.readFileSync(${JSON.stringify(switchAfterAuthCallFile)}, 'utf8').trim();
+  if (sw) {
+    const [nStr, nextEmail] = sw.split(':');
+    if (count >= Number(nStr)) {
+      fs.writeFileSync(${JSON.stringify(accountFile)}, nextEmail, 'utf8');
+    }
+  }
+  const delayMs = Number(fs.readFileSync(${JSON.stringify(delayAuthMsFile)}, 'utf8').trim() || '0');
+  const reply = () => {
+    const email = fs.readFileSync(${JSON.stringify(accountFile)}, 'utf8').trim();
+    process.stdout.write(JSON.stringify({ loggedIn: true, email, orgId: 'org-' + email }));
+    process.exit(0);
+  };
+  if (delayMs > 0) setTimeout(reply, delayMs);
+  else reply();
+} else {
+  process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify({ title: 'Extracted' }) }));
+}
+`,
+  )
+
+  const store = new Map<string, string>()
+  const conns = new Connections(q, root, async (_svc, account) => ({
+    async setPassword(s: string) { store.set(account, s) },
+    async getPassword() { return store.get(account) ?? null },
+    async deleteCredential() { return store.delete(account) },
+  }))
+  let blockWorker = false
+  let releaseWorker: (() => void) | undefined
+  const seenBatchPins: Array<string | undefined> = []
+  const engine = new Engine(
+    q,
+    lib,
+    async (claimed, _source, _signal, admissionPin) => {
+      if (blockWorker) {
+        await new Promise<void>(r => { releaseWorker = r })
+      }
+      if (admissionPin?.invalidated) throw Error('connection_changed')
+      seenBatchPins.push(admissionPin?.claudeAccountPin?.fingerprint)
+      q.publish(
+        claimed,
+        1,
+        { answers: {}, snapshot: { records: [{ title: 'Done' }], values: [], coverage: { processingComplete: true } } },
+        true,
+      )
+    },
+    () => conns.getCodexAuthEpoch(),
+    () => conns.getClaudeAuthEpoch(),
+  )
+  const httpServerUrl = await startHttpServer(t, (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: { content: JSON.stringify({ intent: 'extract', focus: null }) },
+          },
+        ],
+        usage: { prompt_tokens: 20, completion_tokens: 10 },
+      }),
+    )
+  })
+  const ws = new Workspace(
+    q,
+    lib,
+    conns,
+    engine,
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    claudeExec,
+  )
+
+  const idHttp = randomUUID()
+  const idClaude = randomUUID()
+  const idAltHttp = randomUUID()
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idHttp, name: 'HTTP Main', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
+        { id: idClaude, name: 'Claude Code', provider: 'claude-code', baseUrl: null, hasKey: false },
+        { id: idAltHttp, name: 'HTTP Alt', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
+      ],
+      routes: {
+        interaction: { connectionId: idHttp, modelId: 'chat-model' },
+        schemaSuggestion: { connectionId: idHttp, modelId: 'schema-model' },
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idHttp, modelId: 'fields-model' },
+      reasoning: { connectionId: idClaude, modelId: 'claude-sonnet-4-5' },
+    },
+    keys: [
+      { connectionId: idHttp, key: 'sk-http-main-111', remember: true },
+      { connectionId: idAltHttp, key: 'sk-http-alt-222', remember: false },
+    ],
+    removedKeys: [],
+  })
+
+  const proj = lib.create('P4R2 Control Project')
+  const file2 = join(dir, 'doc2.pdf')
+  writeFileSync(file2, '%PDF-1.6\nSecond distinct doc\n%%EOF')
+  const src1 = await lib.importPDF(proj.id, file)
+  const src2 = await lib.importPDF(proj.id, file2)
+  const rev = (await ws.call('initializeSchemaRevision', {
+    projectId: proj.id,
+    name: 'Schema',
+    definition,
+  })) as { id: string }
+
+  // --- P4R2-3: HTTP Chat/Schema/Fields + Claude Reasoning-only -> schemaChat mints extractToken -> account switch rejects admit & openBatchExtraction ---
+  const fieldsTarget = conns.effectiveRouteTarget('fields')!
+  const reasoningTarget = conns.effectiveRouteTarget('reasoning')!
+  assert.equal(fieldsTarget.provider, 'openai-compatible')
+  assert.equal(reasoningTarget.provider, 'claude-code')
+  const chatResp = (await ws.call('schemaChat', {
+    projectId: proj.id,
+    message: 'Run extraction now',
+    activeSourceRevisionId: src1.id,
+    operationId: randomUUID(),
+  })) as { kind: string; extractToken?: string }
+  assert.equal(chatResp.kind, 'requested')
+  assert.ok(chatResp.extractToken)
+  writeFileSync(accountFile, 'bob@example.org', 'utf8')
+  await assert.rejects(
+    () =>
+      ws.call('admit', {
+        request: randomUUID(),
+        projectId: proj.id,
+        sourceIds: [src1.id],
+        schemaId: rev.id,
+        mode: 'single',
+        target: fieldsTarget,
+        reasoningTarget,
+        extractToken: chatResp.extractToken,
+      }),
+    /connection_changed/,
+    'P4R2-3: admit MUST fail closed when Claude reasoning-only account switches after schemaChat mints extractToken',
+  )
+  // Same check for openBatchExtraction
+  const chatResp2 = (await ws.call('schemaChat', {
+    projectId: proj.id,
+    message: 'Run batch extraction',
+    activeSourceRevisionId: src1.id,
+    operationId: randomUUID(),
+  })) as { kind: string; extractToken?: string }
+  writeFileSync(accountFile, 'carol@example.org', 'utf8')
+  await assert.rejects(
+    () =>
+      ws.call('openBatchExtraction', {
+        projectId: proj.id,
+        schemaRevisionId: rev.id,
+        strategy: 'ARTICLE',
+        sourceDocumentIds: [src1.documentId],
+        target: fieldsTarget,
+        reasoningTarget,
+        extractToken: chatResp2.extractToken,
+      }),
+    /connection_changed/,
+    'P4R2-3: openBatchExtraction MUST fail closed when Claude reasoning-only account switches after schemaChat',
+  )
+
+  // --- P4R2-1: state().jobs[] exposes controlVersion, confirmedOriginalTarget requires expectedSelectionId+expectedControlVersion, and concurrent adoptSelection fails with control_conflict ---
+  writeFileSync(accountFile, 'alice@example.org', 'utf8')
+  blockWorker = true
+  const jobIds = (await ws.call('admit', {
+    request: randomUUID(),
+    projectId: proj.id,
+    sourceIds: [src1.id],
+    schemaId: rev.id,
+    mode: 'single',
+    target: fieldsTarget,
+    reasoningTarget,
+  })) as string[]
+  const jid = jobIds[0]!
+  await ws.call('control', { id: jid, intent: 'PAUSE' })
+  blockWorker = false
+  releaseWorker?.()
+  await engine.idle()
+  assert.equal(q.get(jid).state, 'paused')
+
+  const st = (await ws.call('state', { projectId: proj.id })) as {
+    jobs: Array<{ id: string; controlVersion: number; inputs: { selectionId: string } }>
+  }
+  const jobSummary = st.jobs.find(j => j.id === jid)!
+  assert.equal(typeof jobSummary.controlVersion, 'number')
+  assert.equal(jobSummary.controlVersion, q.get(jid).controlVersion)
+
+  // Switch live fields route to idAltHttp so jid's original target differs from live route
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idHttp, name: 'HTTP Main', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
+        { id: idClaude, name: 'Claude Code', provider: 'claude-code', baseUrl: null, hasKey: false },
+        { id: idAltHttp, name: 'HTTP Alt', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
+      ],
+      routes: {
+        interaction: { connectionId: idHttp, modelId: 'chat-model' },
+        schemaSuggestion: { connectionId: idHttp, modelId: 'schema-model' },
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idAltHttp, modelId: 'alt-model' },
+      reasoning: { connectionId: idClaude, modelId: 'claude-sonnet-4-5' },
+    },
+    keys: [],
+    removedKeys: [],
+  })
+
+  // Missing expectedSelectionId / expectedControlVersion MUST reject with control_conflict
+  await assert.rejects(
+    () => ws.call('resume', { id: jid, confirmedUnknown: false, confirmedOriginalTarget: true }),
+    /control_conflict/,
+  )
+  // Concurrent stageSelection + adoptSelection during async Claude auth check MUST reject with control_conflict!
+  const beforeRace = q.get(jid)
+  writeFileSync(delayAuthMsFile, '120', 'utf8')
+  const resumePromise = ws.call('resume', {
+    id: jid,
+    confirmedUnknown: false,
+    confirmedOriginalTarget: true,
+    expectedSelectionId: beforeRace.inputs.selectionId,
+    expectedControlVersion: beforeRace.controlVersion,
+  })
+  // Mutate selection while resume is suspended on async Claude auth status!
+  const staged = (await ws.call('durableSaveSelection', {
+    id: jid,
+    expectedControlVersion: beforeRace.controlVersion,
+    schemaRevisionId: rev.id,
+    target: conns.effectiveRouteTarget('fields')!,
+  })) as { selectionId: string; controlVersion: number }
+  await ws.call('durableAdoptSelection', {
+    id: jid,
+    expectedVersion: staged.controlVersion,
+    selectionId: staged.selectionId,
+    reprocessValueIds: [],
+  })
+  await assert.rejects(() => resumePromise, /control_conflict/, 'P4R2-1: concurrent adoptSelection during async resume must fail closed with control_conflict')
+  writeFileSync(delayAuthMsFile, '0', 'utf8')
+  assert.equal(q.get(jid).state, 'paused')
+  await ws.call('control', { id: jid, intent: 'STOP' })
+  await engine.idle()
+
+  // --- P4R2-4: resumeBatch shares ONE Claude batch account pin and rejects mid-batch account switch ---
+  // Create two paused Claude jobs
+  const claudeLive = conns.effectiveRouteTarget('reasoning')!
+  const altFieldsLive = conns.effectiveRouteTarget('fields')!
+  blockWorker = true
+  const b1 = ((await ws.call('admit', {
+    request: randomUUID(),
+    projectId: proj.id,
+    sourceIds: [src1.id],
+    schemaId: rev.id,
+    mode: 'single',
+    target: altFieldsLive,
+    reasoningTarget: claudeLive,
+  })) as string[])[0]!
+  const b2 = ((await ws.call('admit', {
+    request: randomUUID(),
+    projectId: proj.id,
+    sourceIds: [src2.id],
+    schemaId: rev.id,
+    mode: 'single',
+    target: altFieldsLive,
+    reasoningTarget: claudeLive,
+  })) as string[])[0]!
+  await ws.call('control', { id: b1, intent: 'PAUSE' })
+  await ws.call('control', { id: b2, intent: 'PAUSE' })
+  blockWorker = false
+  releaseWorker?.()
+  await engine.idle()
+  assert.equal(q.get(b1).state, 'paused')
+  assert.equal(q.get(b2).state, 'paused')
+
+  // Switch Claude account from alice -> dave on auth status call #3 (right between member 1 and member 2!)
+  writeFileSync(accountFile, 'alice@example.org', 'utf8')
+  writeFileSync(authCallCountFile, '0', 'utf8')
+  writeFileSync(switchAfterAuthCallFile, '3:dave@example.org', 'utf8')
+  const batchRes = (await ws.call('resumeBatch', {
+    items: [
+      { id: b1, documentId: src1.documentId, confirmedUnknown: false },
+      { id: b2, documentId: src2.documentId, confirmedUnknown: false },
+    ],
+  })) as { results: Array<{ id?: string; documentId?: string; ok: boolean; code?: string }> }
+  writeFileSync(switchAfterAuthCallFile, '', 'utf8')
+  await engine.idle()
+  assert.equal(batchRes.results.length, 2)
+  assert.equal(batchRes.results[0]!.ok, true, 'P4R2-4: member 1 should resume under initial Claude account')
+  assert.equal(batchRes.results[1]!.ok, false, 'P4R2-4: member 2 MUST NOT silently resume after Claude account switched')
+  assert.equal(batchRes.results[1]!.code, 'connection_changed')
+  assert.equal(q.get(b2).state, 'paused', 'member 2 must remain paused after connection_changed')
+
+  // Consistent account resumes cleanly via resumeBatch (also exercising documentId lookup & confirmUnknownCalls alias)
+  const batchRes2 = (await ws.call('resumeBatch', {
+    items: [{ id: b2, documentId: src2.documentId, confirmUnknownCalls: false }],
+  })) as { results: Array<{ id?: string; documentId?: string; ok: boolean }> }
+  await engine.idle()
+  assert.equal(batchRes2.results[0]!.ok, true)
+  assert.equal(q.get(b2).state, 'complete')
+
+  // --- P4R2-2: Removing a connection invalidates queued pins AND forbids recreating the deleted UUID ---
+  blockWorker = true
+  const queuedBeforeDelete = ((await ws.call('admit', {
+    request: randomUUID(),
+    projectId: proj.id,
+    sourceIds: [src1.id],
+    schemaId: rev.id,
+    mode: 'single',
+    target: altFieldsLive,
+    reasoningTarget: claudeLive,
+  })) as string[])[0]!
+  const queued2BeforeDelete = ((await ws.call('admit', {
+    request: randomUUID(),
+    projectId: proj.id,
+    sourceIds: [src2.id],
+    schemaId: rev.id,
+    mode: 'single',
+    target: altFieldsLive,
+    reasoningTarget: claudeLive,
+  })) as string[])[0]!
+  // Remove idAltHttp via providerConfigApply
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idHttp, name: 'HTTP Main', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
+        { id: idClaude, name: 'Claude Code', provider: 'claude-code', baseUrl: null, hasKey: false },
+      ],
+      routes: {
+        interaction: { connectionId: idHttp, modelId: 'chat-model' },
+        schemaSuggestion: { connectionId: idHttp, modelId: 'schema-model' },
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idHttp, modelId: 'fields-model' },
+      reasoning: { connectionId: idClaude, modelId: 'claude-sonnet-4-5' },
+    },
+    keys: [],
+    removedKeys: [],
+  })
+  assert.equal(engine.activeAdmissionPinCount, 0, 'P4R2-2: removed connection pins must purge raw keys immediately')
+  assert.ok(engine.invalidatedAdmissionPinCount >= 2, 'P4R2-2: removed connection must leave invalidated tombstones for queued jobs')
+  // Recreating the deleted connection UUID MUST reject with invalid_connection!
+  await assert.rejects(
+    () =>
+      ws.call('providerConfigApply', {
+        config: {
+          connections: [
+            { id: idHttp, name: 'HTTP Main', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
+            { id: idClaude, name: 'Claude Code', provider: 'claude-code', baseUrl: null, hasKey: false },
+            { id: idAltHttp, name: 'Resurrected UUID', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
+          ],
+          routes: {
+            interaction: { connectionId: idHttp, modelId: 'chat-model' },
+            schemaSuggestion: { connectionId: idHttp, modelId: 'schema-model' },
+          },
+          extractionModels: {},
+          ingestionModels: {},
+          extractionSettings: {},
+        },
+        extractionRoutes: {
+          fields: { connectionId: idHttp, modelId: 'fields-model' },
+          reasoning: { connectionId: idClaude, modelId: 'claude-sonnet-4-5' },
+        },
+        keys: [{ connectionId: idAltHttp, key: 'sk-resurrected-333', remember: false }],
+        removedKeys: [],
+      }),
+    /invalid_connection/,
+    'P4R2-2: deleted/revoked connection UUID must NEVER be reactivated',
+  )
+  blockWorker = false
+  releaseWorker?.()
+  await engine.idle()
+  assert.equal(q.get(queuedBeforeDelete).state, 'failed')
+  assert.equal(q.get(queuedBeforeDelete).error, 'connection_changed')
+  assert.equal(q.get(queued2BeforeDelete).state, 'failed')
+  assert.equal(q.get(queued2BeforeDelete).error, 'connection_changed')
+})
+
+test('P4R2-10, P4R2-12, P4R2-13, P4R2-14, P4R2-15: selective reprocess carry-forward on target-switch resume, pending selection preservation, full durable target metadata, and v6 legacy + member-verified batch replay', async (t) => {
+  const { q, lib, root, file } = fixture(t)
+  const dir = mkdtempSync(join(tmpdir(), 'free-p4r2-batch-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file2 = join(dir, 'batch-doc2.pdf')
+  writeFileSync(file2, '%PDF-1.6\nBatch doc 2\n%%EOF')
+
+  const m = new Map<string, string>()
+  const conns = new Connections(q, root, async (_svc, account) => ({
+    async setPassword(s: string) { m.set(account, s) },
+    async getPassword() { return m.get(account) ?? null },
+    async deleteCredential() { return m.delete(account) },
+  }))
+  const engine = new Engine(q, lib, async (claimed) => {
+    q.publish(
+      claimed,
+      1,
+      {
+        answers: {
+          'k-title': { text: '{"title":"T1"}', inputTokens: 10, outputTokens: 5 },
+          'k-author': { text: '{"author":"A1"}', inputTokens: 10, outputTokens: 5 },
+        },
+        snapshot: {
+          records: [{ title: 'T1' }],
+          values: [
+            {
+              id: 'val-title',
+              recordId: 'rec-0',
+              fieldId: definition.schemaNodes[0]!.id,
+              path: ['records', 0, definition.schemaNodes[0]!.name],
+              selectionId: claimed.inputs.selectionId,
+              schemaRevisionId: claimed.inputs.schemaRevisionId,
+              node: definition.schemaNodes[0],
+              modelValue: 'T1',
+              processing: 'saved',
+              grounding: 'grounded',
+              lineage: [],
+              evidence: [],
+            },
+          ],
+          coverage: { processingComplete: true },
+        },
+      },
+      true,
+    )
+  })
+  const ws = new Workspace(q, lib, conns, engine, new Reviews(q), async () => {}, render, async () => ({ ready: true }))
+
+  const idA = randomUUID()
+  const idB = randomUUID()
+  const idC = randomUUID()
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idA, name: 'Fields A', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18901/v1', hasKey: true },
+        { id: idB, name: 'Reason B', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18902/v1', hasKey: true },
+        { id: idC, name: 'Reason C', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18903/v1', hasKey: true },
+      ],
+      routes: {
+        interaction: { connectionId: idA, modelId: 'fields-a' },
+        schemaSuggestion: { connectionId: idA, modelId: 'fields-a' },
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idA, modelId: 'fields-a' },
+      reasoning: { connectionId: idB, modelId: 'reason-b' },
+    },
+    keys: [
+      { connectionId: idA, key: 'sk-p4r2-a', remember: false },
+      { connectionId: idB, key: 'sk-p4r2-b', remember: false },
+      { connectionId: idC, key: 'sk-p4r2-c', remember: false },
+    ],
+    removedKeys: [],
+  })
+  // Give custom token limits to fields route so P4R2-13 and P4R2-15 can verify them!
+  q.write(() => {
+    q.db.prepare("UPDATE route SET contextTokens=65536, maxTokens=6144 WHERE role='fields'").run()
+  })
+
+  const proj = lib.create('P4R2 Durable Batch Project')
+  const src1 = await lib.importPDF(proj.id, file)
+  const src2 = await lib.importPDF(proj.id, file2)
+  const catSchema = (await ws.call('initializeSchemaRevision', {
+    projectId: proj.id,
+    name: 'Catalog Schema',
+    definition: { ...definition, recordScope: 'records' as const },
+  })) as { id: string }
+  q.write(() => {
+    q.db.prepare('UPDATE schema_revision SET approved=1 WHERE id=?').run(catSchema.id)
+  })
+
+  const targetA = conns.effectiveRouteTarget('fields')!
+  const targetB = conns.effectiveRouteTarget('reasoning')!
+  assert.equal(targetA.contextTokens, 65536)
+  assert.equal(targetA.maxTokens, 6144)
+
+  const jobId = ((await ws.call('admit', {
+    request: randomUUID(),
+    projectId: proj.id,
+    sourceIds: [src1.id],
+    schemaId: catSchema.id,
+    mode: 'single',
+    target: targetA,
+    reasoningTarget: targetB,
+  })) as string[])[0]!
+  await engine.idle()
+  assert.equal(q.get(jobId).state, 'complete')
+
+  // --- P4R2-13: durableHistory(summary:true) exposes full non-secret target metadata for fields and reasoning ---
+  const histSummary = (await ws.call('durableHistory', { id: jobId, summary: true })) as {
+    effective: Array<{
+      id: string
+      configuration: {
+        models: {
+          fields: Record<string, unknown>
+          reasoning: Record<string, unknown>
+        }
+      }
+    }>
+  }
+  assert.equal(histSummary.effective.length, 1)
+  assert.deepEqual(histSummary.effective[0]!.configuration.models.fields, {
+    id: targetA.id,
+    provider: targetA.provider,
+    model: targetA.model,
+    baseUrl: targetA.baseUrl,
+    credential: targetA.credential,
+    contextTokens: 65536,
+    maxTokens: 6144,
+  })
+  assert.deepEqual(histSummary.effective[0]!.configuration.models.reasoning, {
+    id: targetB.id,
+    provider: targetB.provider,
+    model: targetB.model,
+    baseUrl: targetB.baseUrl,
+    credential: targetB.credential,
+    contextTokens: targetB.contextTokens,
+    maxTokens: targetB.maxTokens,
+  })
+
+  // --- P4R2-12: Staging A/B -> A/C and then changing ONLY catalogConcurrency preserves pending A/C (never reverts to B!) ---
+  const targetC: Target = {
+    id: idC,
+    provider: 'openai-compatible',
+    model: 'reason-c',
+    baseUrl: 'http://127.0.0.1:18903/v1',
+    contextTokens: 128_000,
+    maxTokens: 8_192,
+    credential: 'session',
+  }
+  const head1 = (await ws.call('durableRead', { id: jobId })) as { controlVersion: number }
+  const staged1 = (await ws.call('durableSaveSelection', {
+    id: jobId,
+    expectedControlVersion: head1.controlVersion,
+    schemaRevisionId: catSchema.id,
+    target: targetA,
+    reasoningTarget: targetC,
+  })) as { selectionId: string; controlVersion: number }
+  // Second save omits target & reasoningTarget, changing only catalogConcurrency!
+  const staged2 = (await ws.call('durableSaveSelection', {
+    id: jobId,
+    expectedControlVersion: staged1.controlVersion,
+    schemaRevisionId: catSchema.id,
+    catalogConcurrency: 2,
+  })) as { selectionId: string; controlVersion: number }
+  const pendingSel = q.selection(jobId, staged2.selectionId)!
+  assert.equal(pendingSel.inputs.target.id, idA)
+  assert.equal(pendingSel.inputs.reasoningTarget?.id, idC, 'P4R2-12: omitted reasoningTarget must preserve staged pending target C, not revert to B')
+  assert.equal(pendingSel.inputs.catalogConcurrency, 2)
+
+  // --- P4R2-10: Adopting selective reprocessValueIds and then resuming with target switch preserves historicalSnapshot & reprocessValueIds ---
+  const adopted = (await ws.call('durableAdoptSelection', {
+    id: jobId,
+    expectedVersion: staged2.controlVersion,
+    selectionId: staged2.selectionId,
+    reprocessValueIds: ['val-title'],
+  })) as { selectionId: string; controlVersion: number }
+  const adoptedSel = q.selection(jobId, adopted.selectionId)!
+  assert.equal(adoptedSel.historicalSnapshot, 1)
+  assert.deepEqual(adoptedSel.reprocessValueIds, ['val-title'])
+  // Switch live reasoning route to C and resume jobId while explicitly passing targetA + targetB -> switches reasoning target creating a replacement selection!
+  await ws.call('resume', {
+    id: jobId,
+    confirmedUnknown: false,
+    target: targetA,
+    reasoningTarget: targetB,
+  })
+  const switchedSel = q.selection(jobId, q.get(jobId).inputs.selectionId)!
+  assert.notEqual(switchedSel.selectionId, adopted.selectionId)
+  assert.equal(switchedSel.historicalSnapshot, 1, 'P4R2-10: target-switch resume MUST preserve historicalSnapshot')
+  assert.deepEqual(switchedSel.reprocessValueIds, ['val-title'], 'P4R2-10: target-switch resume MUST preserve reprocessValueIds')
+  const priorAnswers = q.allPriorAnswers(jobId, Math.max(switchedSel.historicalSnapshot, q.get(jobId).version), switchedSel.selectionId)
+  assert.equal(priorAnswers['k-author']?.text, '{"author":"A1"}')
+  await engine.idle()
+  assert.equal(q.get(jobId).state, 'complete', `jobId state=${q.get(jobId).state} err=${q.get(jobId).error}`)
+  // Configure single-target (no distinct reasoning) to test v6 legacy replay cleanly
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idA, name: 'Fields A', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18901/v1', hasKey: true },
+        { id: idB, name: 'Reason B', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18902/v1', hasKey: true },
+        { id: idC, name: 'Reason C', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18903/v1', hasKey: true },
+      ],
+      routes: {
+        interaction: { connectionId: idA, modelId: 'fields-a' },
+        schemaSuggestion: { connectionId: idA, modelId: 'fields-a' },
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idA, modelId: 'fields-a' },
+      reasoning: null,
+    },
+    keys: [],
+    removedKeys: [],
+  })
+  const liveFieldsSingle = conns.effectiveRouteTarget('fields')!
+  const batch1 = (await ws.call('openBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: catSchema.id,
+    strategy: 'CATALOG',
+    sourceDocumentIds: [src1.documentId, src2.documentId],
+    target: liveFieldsSingle,
+  })) as { disposition: string; batchExtraction: { batchExtractionId: string; members: Array<{ extractionId: string }> } }
+  await engine.idle()
+  assert.equal(batch1.disposition, 'created')
+  assert.ok(batch1.batchExtraction.batchExtractionId)
+
+  // P4R2-14: Rewrite batch1's selectionDigest to legacy v6 format (targetId only, omitting full target object)
+  const firstMemberInputs = q.get(batch1.batchExtraction.members[0]!.extractionId).inputs
+  const legacyV6Digest = computeBatchSelectionDigest({
+    projectId: proj.id,
+    schemaRevisionId: catSchema.id,
+    strategy: 'CATALOG',
+    sourceRevisionIds: [src1.id, src2.id],
+    options: firstMemberInputs.options,
+    targetId: liveFieldsSingle.id,
+    startPage: null,
+    catalogConcurrency: 1,
+  })
+  q.write(() => {
+    q.db.prepare('UPDATE batch_extraction SET selectionDigest=? WHERE id=?').run(legacyV6Digest, batch1.batchExtraction.batchExtractionId)
+  })
+  const batchV6Replay = (await ws.call('openBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: catSchema.id,
+    strategy: 'CATALOG',
+    sourceDocumentIds: [src1.documentId, src2.documentId],
+    target: liveFieldsSingle,
+  })) as { disposition: string; batchExtraction: { batchExtractionId: string } }
+  assert.equal(batchV6Replay.disposition, 'replayed', 'P4R2-14: legacy v6 batch row with matching members MUST replay cleanly')
+  assert.equal(batchV6Replay.batchExtraction.batchExtractionId, batch1.batchExtraction.batchExtractionId)
+
+  // P4R2-15 (a): Mutating member 1's effective startPage MUST prevent false replay!
+  const member1Id = batch1.batchExtraction.members[0]!.extractionId
+  const m1Head = (await ws.call('durableRead', { id: member1Id })) as { controlVersion: number }
+  const m1Staged = (await ws.call('durableSaveSelection', {
+    id: member1Id,
+    expectedControlVersion: m1Head.controlVersion,
+    schemaRevisionId: catSchema.id,
+    startPage: 2,
+  })) as { selectionId: string; controlVersion: number }
+  await ws.call('durableAdoptSelection', {
+    id: member1Id,
+    expectedVersion: m1Staged.controlVersion,
+    selectionId: m1Staged.selectionId,
+    reprocessValueIds: [],
+  })
+  // Resume member1 to complete so src1 is no longer busy while retaining its adopted startPage: 2 selection!
+  await ws.call('resume', { id: member1Id, confirmedUnknown: false })
+  await engine.idle()
+  assert.equal(q.get(member1Id).state, 'complete')
+  assert.equal(q.get(member1Id).inputs.startPage, 2)
+  const batchAfterMemberDrift = (await ws.call('openBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: catSchema.id,
+    strategy: 'CATALOG',
+    sourceDocumentIds: [src1.documentId, src2.documentId],
+    target: liveFieldsSingle,
+  })) as { disposition: string; batchExtraction: { batchExtractionId: string } }
+  await engine.idle()
+  assert.equal(batchAfterMemberDrift.disposition, 'created', 'P4R2-15: mutated member startPage MUST block false batch replay')
+  assert.notEqual(batchAfterMemberDrift.batchExtraction.batchExtractionId, batch1.batchExtraction.batchExtractionId)
+
+  // P4R2-15 (b): Changing target token limits changes batch selectionDigest AND blocks false replay!
+  q.write(() => {
+    q.db.prepare("UPDATE route SET contextTokens=32768, maxTokens=4096 WHERE role='fields'").run()
+  })
+  const liveFieldsShrunk = conns.effectiveRouteTarget('fields')!
+  assert.equal(liveFieldsShrunk.contextTokens, 32768)
+  const batchAfterLimitsChange = (await ws.call('openBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: catSchema.id,
+    strategy: 'CATALOG',
+    sourceDocumentIds: [src1.documentId, src2.documentId],
+    target: liveFieldsShrunk,
+  })) as { disposition: string; batchExtraction: { batchExtractionId: string } }
+  await engine.idle()
+  assert.equal(batchAfterLimitsChange.disposition, 'created', 'P4R2-15: changing route contextTokens/maxTokens MUST block false batch replay')
+  assert.notEqual(batchAfterLimitsChange.batchExtraction.batchExtractionId, batchAfterMemberDrift.batchExtraction.batchExtractionId)
 })

@@ -247,6 +247,33 @@ def _replay_binding(inputs: dict, source_digest: str, role: str | None = None) -
     return digest([reduced, source_digest, {"fields": fields_norm, "reasoning": reasoning_norm}])
 
 
+def _is_local_codex_target(target_variant: dict) -> bool:
+    """Whether `target_variant` identifies the local Codex CLI destination."""
+    if target_variant.get("provider") not in ("codex-cli", "codex"):
+        return False
+    base_url = target_variant.get("baseUrl")
+    return base_url is None or base_url == "" or base_url == "codex://local"
+
+
+def _legacy_codex_target_variants(target_variant: dict) -> list[dict]:
+    """Generate verified legacy `provider: 'codex'` target variants for the local Codex destination."""
+    if not _is_local_codex_target(target_variant):
+        return []
+    without_base_url = {k: v for k, v in target_variant.items() if k != "baseUrl"}
+    candidates = (
+        {**target_variant, "provider": "codex"},
+        {**without_base_url, "provider": "codex", "baseUrl": "codex://local"},
+        {**without_base_url, "provider": "codex"},
+        {**without_base_url, "provider": "codex", "baseUrl": ""},
+        {**without_base_url, "provider": "codex", "baseUrl": None},
+    )
+    variants: list[dict] = []
+    for candidate in candidates:
+        if candidate != target_variant and candidate not in variants:
+            variants.append(candidate)
+    return variants
+
+
 def _legacy_v2_replay_bindings(inputs: dict, source_digest: str, role: str) -> tuple[str, ...]:
     """Compute verified legacy v2 binding digest(s) that a single-target v2 job for `role` would have produced."""
     version = inputs.get("replayKeyVersion")
@@ -286,13 +313,19 @@ def _legacy_v2_replay_bindings(inputs: dict, source_digest: str, role: str) -> t
         base_reduced["options"] = {k: v for k, v in base_reduced["options"].items() if k != "start_page"}
     base_reduced["replayKeyVersion"] = 2
 
-    target_variants: list[dict] = [dict(raw_target)]
-    if norm_target not in target_variants:
-        target_variants.append(norm_target)
+    base_variants: list[dict] = [dict(raw_target)]
+    if norm_target not in base_variants:
+        base_variants.append(norm_target)
     if role == "reasoning" and raw_reasoning is not None and norm_target == fields_norm:
         raw_fields_copy = dict(raw_fields)
-        if raw_fields_copy not in target_variants:
-            target_variants.append(raw_fields_copy)
+        if raw_fields_copy not in base_variants:
+            base_variants.append(raw_fields_copy)
+
+    target_variants: list[dict] = list(base_variants)
+    for variant in base_variants:
+        for legacy_variant in _legacy_codex_target_variants(variant):
+            if legacy_variant not in target_variants:
+                target_variants.append(legacy_variant)
 
     prefer_top_budget = "maxTokens" in inputs or "contextTokens" in inputs
     bindings: list[str] = []

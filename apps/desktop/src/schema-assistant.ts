@@ -114,6 +114,8 @@ export type GeneratePin = {
 export type ExtractPin = {
   readonly extractTarget?: Target
   readonly extractConfig?: ModelConfig
+  readonly reasoningTarget?: Target
+  readonly reasoningConfig?: ModelConfig
   readonly codexAuthEpoch?: number
   readonly codexAccountFingerprint?: string
   readonly claudeAuthEpoch?: number
@@ -168,6 +170,7 @@ export type ExpectedAssistantTargets = {
   readonly chat?: Target | undefined
   readonly schema?: Target | undefined
   readonly extract?: Target | undefined
+  readonly reasoning?: Target | undefined
 }
 
 export type GenerateSchemaInput = {
@@ -206,6 +209,7 @@ export type SchemaChatInput = {
   expectedTargets?: ExpectedAssistantTargets
   expectedSchemaConfig?: ModelConfig
   expectedExtractConfig?: ModelConfig
+  expectedReasoningConfig?: ModelConfig
   expectedCodexAuthEpoch?: number
   expectedClaudeAuthEpoch?: number
   expectedClaudeAccountFingerprint?: string
@@ -224,6 +228,7 @@ export type EditSchemaInput = {
   expectedTargets?: ExpectedAssistantTargets
   expectedSchemaConfig?: ModelConfig
   expectedExtractConfig?: ModelConfig
+  expectedReasoningConfig?: ModelConfig
   expectedCodexAuthEpoch?: number
   expectedCodexAccountFingerprint?: string
   expectedClaudeAuthEpoch?: number
@@ -1122,6 +1127,9 @@ export class SchemaAssistant {
       const expectedExtractTarget = input.expectedTargets && 'extract' in input.expectedTargets
         ? input.expectedTargets.extract
         : this.tryResolveEffectiveTarget('extract')
+      const expectedReasoningTarget = input.expectedTargets && 'reasoning' in input.expectedTargets
+        ? input.expectedTargets.reasoning
+        : expectedExtractTarget
       const expectedCodexAuthEpoch = input.expectedCodexAuthEpoch ?? this.deps.getCodexAuthEpoch?.()
       const expectedClaudeAuthEpoch = input.expectedClaudeAuthEpoch ?? this.deps.getClaudeAuthEpoch?.()
       assertUuid(input.projectId)
@@ -1160,12 +1168,17 @@ export class SchemaAssistant {
       const initialExtractConfig = input.expectedExtractConfig
         ?? (expectedExtractTarget ? this.deps.snapshotConnection?.(expectedExtractTarget) : undefined)
         ?? (expectedExtractTarget && expectedExtractTarget.id === target.id ? config : undefined)
+      const initialReasoningConfig = input.expectedReasoningConfig
+        ?? (expectedReasoningTarget ? this.deps.snapshotConnection?.(expectedReasoningTarget) : undefined)
+        ?? (expectedReasoningTarget && expectedReasoningTarget.id === target.id ? config : undefined)
       const codexAccountPin: { fingerprint?: string } | undefined = config.providerId === 'codex-cli' ? {} : undefined
-      const claudeAccountPin: { fingerprint?: string } | undefined =
+      let claudeAccountPin: { fingerprint?: string } | undefined =
         config.providerId === 'claude-code'
           ? await this.pinClaudeAccount(true, input.expectedClaudeAccountFingerprint, signal)
           : await this.tryPinClaudeAccount(
-              expectedSchemaTarget?.provider === 'claude-code' || expectedExtractTarget?.provider === 'claude-code',
+              expectedSchemaTarget?.provider === 'claude-code' ||
+                expectedExtractTarget?.provider === 'claude-code' ||
+                expectedReasoningTarget?.provider === 'claude-code',
               input.expectedClaudeAccountFingerprint,
               signal,
             )
@@ -1195,11 +1208,21 @@ export class SchemaAssistant {
         return { kind: 'none' }
       }
       if (intent !== 'question') {
+        const mintsExtract = (intent === 'confirm' || intent === 'extract') && Boolean(this.deps.mintExtractToken)
+        const mintsGenerate = (intent === 'confirm' || intent === 'generate') && Boolean(this.deps.mintGenerateToken)
+        const mintsCorrect = intent === 'correct' && Boolean(this.deps.mintCorrectionToken)
+        const tokenNeedsClaude =
+          (mintsExtract && (expectedExtractTarget?.provider === 'claude-code' || expectedReasoningTarget?.provider === 'claude-code')) ||
+          (mintsGenerate && expectedSchemaTarget?.provider === 'claude-code') ||
+          (mintsCorrect && (target.provider === 'claude-code' || expectedSchemaTarget?.provider === 'claude-code'))
+        if (tokenNeedsClaude && !claudeAccountPin?.fingerprint) {
+          claudeAccountPin = await this.pinClaudeAccount(true, input.expectedClaudeAccountFingerprint, signal)
+        }
         return {
           kind: 'requested',
           action: intent,
           focus,
-          ...(intent === 'correct' && this.deps.mintCorrectionToken
+          ...(mintsCorrect && this.deps.mintCorrectionToken
             ? {
                 correctionToken: this.deps.mintCorrectionToken({
                   target,
@@ -1213,7 +1236,7 @@ export class SchemaAssistant {
                 }),
               }
             : {}),
-          ...((intent === 'confirm' || intent === 'generate') && this.deps.mintGenerateToken
+          ...(mintsGenerate && this.deps.mintGenerateToken
             ? {
                 generateToken: this.deps.mintGenerateToken({
                   ...(expectedSchemaTarget !== undefined ? { schemaTarget: expectedSchemaTarget } : {}),
@@ -1225,11 +1248,13 @@ export class SchemaAssistant {
                 }),
               }
             : {}),
-          ...((intent === 'confirm' || intent === 'extract') && this.deps.mintExtractToken
+          ...(mintsExtract && this.deps.mintExtractToken
             ? {
                 extractToken: this.deps.mintExtractToken({
                   ...(expectedExtractTarget !== undefined ? { extractTarget: expectedExtractTarget } : {}),
                   ...(initialExtractConfig ? { extractConfig: initialExtractConfig } : {}),
+                  ...(expectedReasoningTarget !== undefined ? { reasoningTarget: expectedReasoningTarget } : {}),
+                  ...(initialReasoningConfig ? { reasoningConfig: initialReasoningConfig } : {}),
                   ...(expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: expectedCodexAuthEpoch } : {}),
                   ...(codexAccountPin?.fingerprint ? { codexAccountFingerprint: codexAccountPin.fingerprint } : {}),
                   ...(expectedClaudeAuthEpoch !== undefined ? { claudeAuthEpoch: expectedClaudeAuthEpoch } : {}),
@@ -1293,6 +1318,11 @@ export class SchemaAssistant {
           ? input.expectedTargets.extract
           : this.tryResolveEffectiveTarget('extract'))
         : undefined
+      const expectedReasoningTarget = !input.direct
+        ? (input.expectedTargets && 'reasoning' in input.expectedTargets
+          ? input.expectedTargets.reasoning
+          : expectedExtractTarget)
+        : undefined
       const expectedCodexAuthEpoch = input.expectedCodexAuthEpoch ?? this.deps.getCodexAuthEpoch?.()
       const expectedClaudeAuthEpoch = input.expectedClaudeAuthEpoch ?? this.deps.getClaudeAuthEpoch?.()
       assertUuid(input.projectId)
@@ -1338,6 +1368,8 @@ export class SchemaAssistant {
         ?? (expectedSchemaTarget ? this.deps.snapshotConnection?.(expectedSchemaTarget) : undefined)
       let initialExtractConfig: ModelConfig | undefined = input.expectedExtractConfig
         ?? (expectedExtractTarget ? this.deps.snapshotConnection?.(expectedExtractTarget) : undefined)
+      let initialReasoningConfig: ModelConfig | undefined = input.expectedReasoningConfig
+        ?? (expectedReasoningTarget ? this.deps.snapshotConnection?.(expectedReasoningTarget) : undefined)
       let sharedCodexPin: { fingerprint?: string } | undefined = input.expectedCodexAccountFingerprint
         ? { fingerprint: input.expectedCodexAccountFingerprint }
         : undefined
@@ -1359,7 +1391,9 @@ export class SchemaAssistant {
           chatConfig.providerId === 'claude-code'
             ? await this.pinClaudeAccount(true, sharedClaudePin?.fingerprint, signal)
             : await this.tryPinClaudeAccount(
-                expectedSchemaTarget?.provider === 'claude-code' || expectedExtractTarget?.provider === 'claude-code',
+                expectedSchemaTarget?.provider === 'claude-code' ||
+                  expectedExtractTarget?.provider === 'claude-code' ||
+                  expectedReasoningTarget?.provider === 'claude-code',
                 sharedClaudePin?.fingerprint,
                 signal,
               )
@@ -1372,6 +1406,9 @@ export class SchemaAssistant {
         }
         if (expectedExtractTarget && expectedExtractTarget.id === chatTarget.id && !initialExtractConfig) {
           initialExtractConfig = chatConfig
+        }
+        if (expectedReasoningTarget && expectedReasoningTarget.id === chatTarget.id && !initialReasoningConfig) {
+          initialReasoningConfig = chatConfig
         }
         if (expectedSchemaTarget?.provider === 'codex-cli' && chatCodexPin) {
           sharedCodexPin = chatCodexPin
@@ -1403,11 +1440,19 @@ export class SchemaAssistant {
         )
         if (intent === 'none') return { status: 'declined' }
         if (intent === 'generate' || intent === 'extract' || intent === 'confirm') {
+          const mintsGenerate = (intent === 'confirm' || intent === 'generate') && Boolean(this.deps.mintGenerateToken)
+          const mintsExtract = (intent === 'confirm' || intent === 'extract') && Boolean(this.deps.mintExtractToken)
+          const tokenNeedsClaude =
+            (mintsGenerate && expectedSchemaTarget?.provider === 'claude-code') ||
+            (mintsExtract && (expectedExtractTarget?.provider === 'claude-code' || expectedReasoningTarget?.provider === 'claude-code'))
+          if (tokenNeedsClaude && !sharedClaudePin?.fingerprint) {
+            sharedClaudePin = await this.pinClaudeAccount(true, sharedClaudePin?.fingerprint, signal)
+          }
           return {
             status: 'requested',
             action: intent,
             focus,
-            ...((intent === 'confirm' || intent === 'generate') && this.deps.mintGenerateToken
+            ...(mintsGenerate && this.deps.mintGenerateToken
               ? {
                   generateToken: this.deps.mintGenerateToken({
                     ...(expectedSchemaTarget !== undefined ? { schemaTarget: expectedSchemaTarget } : {}),
@@ -1419,11 +1464,13 @@ export class SchemaAssistant {
                   }),
                 }
               : {}),
-            ...((intent === 'confirm' || intent === 'extract') && this.deps.mintExtractToken
+            ...(mintsExtract && this.deps.mintExtractToken
               ? {
                   extractToken: this.deps.mintExtractToken({
                     ...(expectedExtractTarget !== undefined ? { extractTarget: expectedExtractTarget } : {}),
                     ...(initialExtractConfig ? { extractConfig: initialExtractConfig } : {}),
+                    ...(expectedReasoningTarget !== undefined ? { reasoningTarget: expectedReasoningTarget } : {}),
+                    ...(initialReasoningConfig ? { reasoningConfig: initialReasoningConfig } : {}),
                     ...(expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: expectedCodexAuthEpoch } : {}),
                     ...(chatCodexPin?.fingerprint ? { codexAccountFingerprint: chatCodexPin.fingerprint } : {}),
                     ...(expectedClaudeAuthEpoch !== undefined ? { claudeAuthEpoch: expectedClaudeAuthEpoch } : {}),
@@ -1434,6 +1481,13 @@ export class SchemaAssistant {
           }
         }
         if (intent === 'correct' && where?.results) {
+          if (
+            this.deps.mintCorrectionToken &&
+            (chatTarget.provider === 'claude-code' || expectedSchemaTarget?.provider === 'claude-code') &&
+            !sharedClaudePin?.fingerprint
+          ) {
+            sharedClaudePin = await this.pinClaudeAccount(true, sharedClaudePin?.fingerprint, signal)
+          }
           return {
             status: 'requested',
             action: 'correct',

@@ -2123,8 +2123,19 @@ test('Workspace direct resume rejects with connection_changed when extract assig
   )
   assert.equal(q.get(id).state, 'paused')
 
-  // 3. Explicit confirmedOriginalTarget: true allows keeping original active target A.
-  await call('resume', { id, confirmedUnknown: false, confirmedOriginalTarget: true })
+  // 3. Explicit confirmedOriginalTarget: true requires pinned selectionId + controlVersion and allows keeping original active target A.
+  await assert.rejects(
+    call('resume', { id, confirmedUnknown: false, confirmedOriginalTarget: true }),
+    (err: Error) => err.message === 'control_conflict',
+  )
+  const pausedJob = q.get(id)
+  await call('resume', {
+    id,
+    confirmedUnknown: false,
+    confirmedOriginalTarget: true,
+    expectedSelectionId: pausedJob.inputs.selectionId,
+    expectedControlVersion: pausedJob.controlVersion,
+  })
   assert.equal(q.get(id).inputs.target.id, target.id)
   await call('control', { id, intent: 'STOP' })
   await engine.idle()
@@ -2142,8 +2153,15 @@ test('Workspace direct resume rejects with connection_changed when extract assig
   })
   await call('control', { id: id2, intent: 'PAUSE' })
   await call('forget', { id: target.id })
+  const pausedJob2 = q.get(id2)
   await assert.rejects(
-    call('resume', { id: id2, confirmedUnknown: false, confirmedOriginalTarget: true }),
+    call('resume', {
+      id: id2,
+      confirmedUnknown: false,
+      confirmedOriginalTarget: true,
+      expectedSelectionId: pausedJob2.inputs.selectionId,
+      expectedControlVersion: pausedJob2.controlVersion,
+    }),
     (err: Error) => err.message === 'connection_changed',
   )
   assert.equal(q.get(id2).state, 'paused')

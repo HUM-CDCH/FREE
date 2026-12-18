@@ -1818,3 +1818,505 @@ def test_subprocess_main_legacy_v2_to_v3_dual_target_upgrade(tmp_path: Path):
     assert not any(r["stage"] == "discovery" for r in emitted_v3)
     assert set(ans_v3.keys()).isdisjoint(ans_v2.keys())
     assert {v["modelValue"] for v in st_v3["snapshot"]["values"]} == {"Alpha v3", "Beta v3"}
+
+
+def test_legacy_v2_codex_provider_normalization_reuses_answers_on_v3_upgrade(tmp_path: Path):
+    """P4R2-16: Legacy v2 `provider: 'codex'` runs reuse answers after v3 normalization to `provider: 'codex-cli'`."""
+    reader = _load_reader()
+    # Exact v6 Codex target shape (matching apps/desktop/test/upgrades.test.mts).
+    legacy_codex = {
+        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "provider": "codex",
+        "model": "gpt-5-codex",
+        "baseUrl": "codex://local",
+        "contextTokens": 400_000,
+        "maxTokens": 32_768,
+        "credential": "none",
+    }
+    normalized_codex = {
+        **legacy_codex,
+        "provider": "codex-cli",
+    }
+    other_target = {
+        "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "contextTokens": 200_000,
+        "maxTokens": 64_000,
+        "credential": "remembered",
+    }
+    markers = {"Entry 1:": "Alpha artifact", "Entry 2:": "Beta artifact"}
+
+    # 1. Shared-target v2 `provider: "codex"` -> v3 normalized `provider: "codex-cli"`: 0 re-billed calls!
+    cat_dir = tmp_path / "catalog_codex"
+    v2_codex_inputs = {
+        **_make_catalog_inputs(
+            cat_dir,
+            {1: ["Catalog Edition 1924", "Entry 1: Alpha artifact"], 2: ["Entry 2: Beta artifact"]},
+            target=legacy_codex,
+            reasoning_target=None,
+            replay_key_version=2,
+            include_document_field=True,
+        ),
+        "mode": "single",
+    }
+    src_digest = v2_codex_inputs["sourceDigest"]
+    v2_codex_binding = reader._replay_binding(v2_codex_inputs, src_digest)
+    st_v2, ans_v2, emitted_v2 = _run_catalog_to_completion(reader, v2_codex_inputs, cat_dir, markers)
+    assert st_v2["snapshot"]["coverage"]["processingComplete"] is True
+    assert len(emitted_v2) >= 4
+    v2_keys = set(ans_v2.keys())
+
+    v3_shared_codex = {
+        **v2_codex_inputs,
+        "selectionId": "55555555-5555-4555-8555-555555555555",
+        "catalogConcurrency": 4,
+        "startPage": 2,
+        "requestDigest": "req-digest-codex-v3",
+        "schemaRevisionId": "66666666-6666-4666-8666-666666666666",
+        "options": {**v2_codex_inputs["options"], "start_page": 2},
+        "target": {**normalized_codex, "name": "Codex CLI"},
+        "replayKeyVersion": 3,
+    }
+    assert v2_codex_binding in reader._legacy_v2_replay_bindings(v3_shared_codex, src_digest, "fields")
+    assert v2_codex_binding in reader._legacy_v2_replay_bindings(v3_shared_codex, src_digest, "reasoning")
+
+    st_v3_shared, _, emitted_v3_shared = _run_catalog_to_completion(
+        reader,
+        v3_shared_codex,
+        cat_dir,
+        markers,
+        prior_answers=ans_v2,
+    )
+    assert st_v3_shared["snapshot"]["coverage"]["processingComplete"] is True
+    assert emitted_v3_shared == []
+    assert {v["modelValue"] for v in st_v3_shared["snapshot"]["values"] if v["fieldId"] == "title"} == {
+        "Alpha artifact",
+        "Beta artifact",
+    }
+    assert next(v["modelValue"] for v in st_v3_shared["snapshot"]["values"] if v["fieldId"] == "edition") == "Edition 1924"
+
+    # 2. Legacy v6 `provider: "codex"` with omitted, empty, or null baseUrl normalized to `codex://local`: 0 re-billed calls!
+    for label, legacy_variant in (
+        ("omitted_baseUrl", {k: v for k, v in legacy_codex.items() if k != "baseUrl"}),
+        ("empty_baseUrl", {**legacy_codex, "baseUrl": ""}),
+        ("null_baseUrl", {**legacy_codex, "baseUrl": None}),
+    ):
+        v2_alt = {**v2_codex_inputs, "target": legacy_variant}
+        v2_alt_binding = reader._replay_binding(v2_alt, src_digest)
+        assert v2_alt_binding in reader._legacy_v2_replay_bindings(v3_shared_codex, src_digest, "fields"), label
+        assert v2_alt_binding in reader._legacy_v2_replay_bindings(v3_shared_codex, src_digest, "reasoning"), label
+        _, ans_v2_alt, _ = _run_catalog_to_completion(reader, v2_alt, cat_dir, markers)
+        st_alt_v3, _, emitted_alt_v3 = _run_catalog_to_completion(
+            reader,
+            v3_shared_codex,
+            cat_dir,
+            markers,
+            prior_answers=ans_v2_alt,
+        )
+        assert st_alt_v3["snapshot"]["coverage"]["processingComplete"] is True
+        assert emitted_alt_v3 == [], f"expected 0 re-billed calls for legacy codex shape {label}"
+
+    # 3. Dual-target upgrade from v2 `provider: "codex"` -> v3 `fields = other, reasoning = codex-cli`:
+    #    ALL reasoning (discovery) answers reused, ONLY fields re-run under primary v3 keys!
+    v3_dual_other_codex = {
+        **v2_codex_inputs,
+        "selectionId": "77777777-7777-4777-8777-777777777777",
+        "target": dict(other_target),
+        "reasoningTarget": dict(normalized_codex),
+        "model": other_target["model"],
+        "maxTokens": other_target["maxTokens"],
+        "contextTokens": other_target["contextTokens"],
+        "replayKeyVersion": 3,
+    }
+    assert v2_codex_binding in reader._legacy_v2_replay_bindings(v3_dual_other_codex, src_digest, "reasoning")
+    assert v2_codex_binding not in reader._legacy_v2_replay_bindings(v3_dual_other_codex, src_digest, "fields")
+
+    st_v3_dual, ans_v3_dual, emitted_v3_dual = _run_catalog_to_completion(
+        reader,
+        v3_dual_other_codex,
+        cat_dir,
+        {"Entry 1:": "Alpha Other", "Entry 2:": "Beta Other"},
+        edition="Edition Other",
+        prior_answers=ans_v2,
+    )
+    assert st_v3_dual["snapshot"]["coverage"]["processingComplete"] is True
+    assert emitted_v3_dual
+    assert all(r["role"] == "fields" and r["stage"] in ("entry", "document") for r in emitted_v3_dual)
+    assert not any(r["stage"] == "discovery" for r in emitted_v3_dual)
+    assert set(ans_v3_dual.keys()).isdisjoint(v2_keys)
+    assert {v["modelValue"] for v in st_v3_dual["snapshot"]["values"] if v["fieldId"] == "title"} == {
+        "Alpha Other",
+        "Beta Other",
+    }
+
+    # 4. Dual-target upgrade from v2 `provider: "codex"` -> v3 `fields = codex-cli, reasoning = other`:
+    #    ALL fields (entry + document) answers reused, ONLY reasoning (discovery) re-runs!
+    v3_dual_codex_other = {
+        **v2_codex_inputs,
+        "selectionId": "88888888-8888-4888-8888-888888888888",
+        "target": dict(normalized_codex),
+        "reasoningTarget": dict(other_target),
+        "model": normalized_codex["model"],
+        "maxTokens": normalized_codex["maxTokens"],
+        "contextTokens": normalized_codex["contextTokens"],
+        "replayKeyVersion": 3,
+    }
+    st_v3_co, ans_v3_co, emitted_v3_co = _run_catalog_to_completion(
+        reader,
+        v3_dual_codex_other,
+        cat_dir,
+        markers,
+        prior_answers=ans_v2,
+    )
+    assert st_v3_co["snapshot"]["coverage"]["processingComplete"] is True
+    assert emitted_v3_co
+    assert all(r["role"] == "reasoning" and r["stage"] == "discovery" for r in emitted_v3_co)
+    assert not any(r["stage"] in ("entry", "document") for r in emitted_v3_co)
+    assert set(ans_v3_co.keys()).isdisjoint(v2_keys)
+
+    # 5. Article upgrade: v2 `provider: "codex"` -> v3 shared `codex-cli` (0 calls) and
+    #    v3 dual `fields = other, reasoning = codex-cli` (0 reasoning/grounding calls)!
+    art_dir = tmp_path / "article_codex"
+    art_v2 = {
+        **_make_article_inputs(
+            art_dir,
+            ["Title: Atlante", "Published in 1595."],
+            target=legacy_codex,
+            reasoning_target=None,
+            replay_key_version=2,
+        ),
+        "mode": "single",
+    }
+    st_art_v2, ans_art_v2, emitted_art_v2 = _run_article_to_completion(reader, art_v2, art_dir)
+    assert st_art_v2["snapshot"]["records"] == [{"title": "Atlante"}]
+    assert any(r["stage"] == "record" for r in emitted_art_v2)
+    assert any(r["stage"] == "grounding" for r in emitted_art_v2)
+
+    art_v3_shared = {
+        **art_v2,
+        "selectionId": "99999999-9999-4999-8999-999999999991",
+        "target": dict(normalized_codex),
+        "replayKeyVersion": 3,
+    }
+    st_art_shared, _, emitted_art_shared = _run_article_to_completion(
+        reader,
+        art_v3_shared,
+        art_dir,
+        prior_answers=ans_art_v2,
+    )
+    assert st_art_shared["snapshot"]["records"] == [{"title": "Atlante"}]
+    assert emitted_art_shared == []
+
+    art_v3_dual = {
+        **art_v2,
+        "selectionId": "99999999-9999-4999-8999-999999999992",
+        "target": dict(other_target),
+        "reasoningTarget": dict(normalized_codex),
+        "model": other_target["model"],
+        "maxTokens": other_target["maxTokens"],
+        "contextTokens": other_target["contextTokens"],
+        "replayKeyVersion": 3,
+    }
+    st_art_dual, ans_art_dual, emitted_art_dual = _run_article_to_completion(
+        reader,
+        art_v3_dual,
+        art_dir,
+        prior_answers=ans_art_v2,
+    )
+    assert st_art_dual["snapshot"]["records"] == [{"title": "Atlante"}]
+    assert emitted_art_dual
+    assert all(r["role"] == "fields" and r["stage"] == "record" for r in emitted_art_dual)
+    assert not any(r["stage"] == "grounding" for r in emitted_art_dual)
+    assert set(ans_art_dual.keys()).isdisjoint(ans_art_v2.keys())
+
+    # 6. Truncated v2 codex reply is NEVER reused via legacy codex alias, and explicit reprocess bypasses it.
+    disc_v2_key = next(r["key"] for r in emitted_v2 if r["stage"] == "discovery")
+    prior_trunc = {
+        **ans_v2,
+        disc_v2_key: {"text": "", "inputTokens": 60, "outputTokens": 128, "finish": "length"},
+    }
+    st_trunc, _, emitted_trunc = _run_catalog_to_completion(
+        reader,
+        v3_dual_other_codex,
+        cat_dir,
+        markers,
+        prior_answers=prior_trunc,
+    )
+    assert st_trunc["snapshot"]["coverage"]["processingComplete"] is True
+    assert any(r["stage"] == "discovery" and r["role"] == "reasoning" and r["key"] not in v2_keys for r in emitted_trunc)
+
+    # 7. Real subprocess __main__ wire format (top-level budget omitted on stdin, injected by __main__):
+    #    v2 `provider: "codex"` -> v3 `fields = other, reasoning = codex-cli` reuses all discovery answers!
+    sub_dir = tmp_path / "sub_codex"
+    v2_wire_inputs = {
+        **_make_catalog_inputs(
+            sub_dir,
+            {1: ["Entry 1: Alpha artifact"], 2: ["Entry 2: Beta artifact"]},
+            target=legacy_codex,
+            reasoning_target=None,
+            replay_key_version=2,
+            include_top_budget=False,
+        ),
+        "mode": "single",
+    }
+
+    def run_subprocess(job_payload: dict, reply_markers: dict[str, str]) -> tuple[dict, dict[str, dict], list[dict]]:
+        proc = subprocess.Popen(
+            [sys.executable, str(READER_PATH)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        answers_out: dict[str, dict] = {}
+        emitted_out: list[dict] = []
+        try:
+            def exchange(msg: dict) -> dict:
+                proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                assert line, proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "empty stdout"
+                return json.loads(line.decode("utf-8"))
+
+            state = exchange(job_payload)
+            for _ in range(12):
+                if state["done"]:
+                    break
+                replies = {}
+                for req in state["pending"]:
+                    emitted_out.append(req)
+                    reply = _reply_catalog(req, reply_markers)
+                    replies[req["key"]] = reply
+                    answers_out[req["key"]] = reply
+                state = exchange(replies)
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=10)
+        assert proc.returncode == 0
+        return state, answers_out, emitted_out
+
+    st_sub_v2, ans_sub_v2, _ = run_subprocess(
+        {"inputs": v2_wire_inputs, "directory": str(sub_dir), "pdf": None, "answers": {}},
+        markers,
+    )
+    assert st_sub_v2["done"] is True
+
+    v3_wire_shared = {
+        **v2_wire_inputs,
+        "selectionId": "99999999-9999-4999-8999-999999999993",
+        "target": dict(normalized_codex),
+        "replayKeyVersion": 3,
+    }
+    st_sub_shared, _, emitted_sub_shared = run_subprocess(
+        {
+            "inputs": v3_wire_shared,
+            "directory": str(sub_dir),
+            "pdf": None,
+            "answers": {},
+            "priorAnswers": ans_sub_v2,
+        },
+        markers,
+    )
+    assert st_sub_shared["done"] is True
+    assert emitted_sub_shared == []
+
+    v3_wire_dual = {
+        **v2_wire_inputs,
+        "selectionId": "99999999-9999-4999-8999-999999999994",
+        "target": dict(other_target),
+        "reasoningTarget": dict(normalized_codex),
+        "model": other_target["model"],
+        "replayKeyVersion": 3,
+    }
+    st_sub_dual, ans_sub_dual, emitted_sub_dual = run_subprocess(
+        {
+            "inputs": v3_wire_dual,
+            "directory": str(sub_dir),
+            "pdf": None,
+            "answers": {},
+            "priorAnswers": ans_sub_v2,
+        },
+        {"Entry 1:": "Alpha Wire", "Entry 2:": "Beta Wire"},
+    )
+    assert st_sub_dual["done"] is True
+    assert emitted_sub_dual
+    assert all(r["role"] == "fields" and r["stage"] == "entry" for r in emitted_sub_dual)
+    assert not any(r["stage"] == "discovery" for r in emitted_sub_dual)
+    assert set(ans_sub_dual.keys()).isdisjoint(ans_sub_v2.keys())
+
+
+def test_legacy_v2_codex_alias_invalidated_on_sensitive_changes(tmp_path: Path):
+    """P4R2-16 safety: mutating model, id, credential, limits, non-local baseUrl, non-Codex provider, mode, options, source_digest, or request fields never falsely hits the legacy Codex alias."""
+    reader = _load_reader()
+    legacy_codex = {
+        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "provider": "codex",
+        "model": "gpt-5-codex",
+        "baseUrl": "codex://local",
+        "contextTokens": 400_000,
+        "maxTokens": 32_768,
+        "credential": "none",
+    }
+    normalized_codex = {**legacy_codex, "provider": "codex-cli"}
+    markers = {"Entry 1:": "Alpha artifact"}
+
+    dir_v2 = tmp_path / "codex_v2"
+    v2_codex = {
+        **_make_catalog_inputs(
+            dir_v2,
+            {1: ["Entry 1: Alpha artifact"]},
+            target=legacy_codex,
+            reasoning_target=None,
+            replay_key_version=2,
+        ),
+        "mode": "single",
+    }
+    src_digest = v2_codex["sourceDigest"]
+    v2_binding = reader._replay_binding(v2_codex, src_digest)
+    st_v2, ans_v2, emitted_v2 = _run_catalog_to_completion(reader, v2_codex, dir_v2, markers)
+    assert st_v2["snapshot"]["coverage"]["processingComplete"] is True
+    assert len(emitted_v2) >= 2
+
+    base_v3 = {
+        **v2_codex,
+        "selectionId": "55555555-5555-4555-8555-555555555555",
+        "target": dict(normalized_codex),
+        "replayKeyVersion": 3,
+    }
+    assert v2_binding in reader._legacy_v2_replay_bindings(base_v3, src_digest, "fields")
+    assert v2_binding in reader._legacy_v2_replay_bindings(base_v3, src_digest, "reasoning")
+
+    # 1. Mutating ANY identity field, limits, non-local baseUrl, non-Codex provider, mode, or options MUST miss!
+    mutated_cases = [
+        ("model", {**base_v3, "target": {**normalized_codex, "model": "gpt-5.3-codex"}, "model": "gpt-5.3-codex"}),
+        ("id", {**base_v3, "target": {**normalized_codex, "id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc"}}),
+        ("credential_session", {**base_v3, "target": {**normalized_codex, "credential": "session"}}),
+        ("credential_remembered", {**base_v3, "target": {**normalized_codex, "credential": "remembered"}}),
+        ("maxTokens", {**base_v3, "target": {**normalized_codex, "maxTokens": 16_384}, "maxTokens": 16_384}),
+        ("contextTokens", {**base_v3, "target": {**normalized_codex, "contextTokens": 200_000}, "contextTokens": 200_000}),
+        ("non_local_baseUrl", {**base_v3, "target": {**normalized_codex, "baseUrl": "https://proxy.example.com/v1"}}),
+        ("provider_openai", {**base_v3, "target": {**normalized_codex, "provider": "openai", "baseUrl": "https://api.openai.com/v1"}}),
+        ("provider_openai_local_url", {**base_v3, "target": {**normalized_codex, "provider": "openai", "baseUrl": "codex://local"}}),
+        ("provider_claude_code", {**base_v3, "target": {**normalized_codex, "provider": "claude-code", "baseUrl": "claude://local"}}),
+        ("provider_claude_code_codex_url", {**base_v3, "target": {**normalized_codex, "provider": "claude-code", "baseUrl": "codex://local"}}),
+        ("provider_anthropic", {**base_v3, "target": {**normalized_codex, "provider": "anthropic", "baseUrl": "https://api.anthropic.com/v1"}}),
+        ("provider_openai_compatible", {**base_v3, "target": {**normalized_codex, "provider": "openai-compatible", "baseUrl": "http://127.0.0.1:8000/v1"}}),
+        ("provider_ollama", {**base_v3, "target": {**normalized_codex, "provider": "ollama", "baseUrl": "http://127.0.0.1:11434"}}),
+        ("provider_google", {**base_v3, "target": {**normalized_codex, "provider": "google", "baseUrl": "https://generativelanguage.googleapis.com/v1beta"}}),
+        ("provider_vllm", {**base_v3, "target": {**normalized_codex, "provider": "vllm", "baseUrl": "http://127.0.0.1:8000/v1"}}),
+        ("mode", {**base_v3, "mode": "batch"}),
+        (
+            "options_input_tokens",
+            {
+                **base_v3,
+                "options": {
+                    "strategy": "catalog",
+                    "unified": {**base_v3["options"]["unified"], "input_tokens": 32_000},
+                },
+            },
+        ),
+        (
+            "options_entry_version",
+            {
+                **base_v3,
+                "options": {
+                    "strategy": "catalog",
+                    "unified": {**base_v3["options"]["unified"], "entry_version": 12},
+                },
+            },
+        ),
+    ]
+    for label, mutated in mutated_cases:
+        for role in ("fields", "reasoning"):
+            aliases = reader._legacy_v2_replay_bindings(mutated, src_digest, role)
+            assert v2_binding not in aliases, f"changing {label} must invalidate legacy codex v2 alias for role={role}"
+
+    for role in ("fields", "reasoning"):
+        aliases_other_src = reader._legacy_v2_replay_bindings(base_v3, "f" * 64, role)
+        assert v2_binding not in aliases_other_src, f"changing source_digest must invalidate legacy codex v2 alias for role={role}"
+
+    # Non-local legacy v2 `provider: "codex"` with an HTTP baseUrl MUST NOT match a local `codex-cli` v3 target.
+    v2_non_local_codex = {**v2_codex, "target": {**legacy_codex, "baseUrl": "https://proxy.example.com/v1"}}
+    v2_non_local_binding = reader._replay_binding(v2_non_local_codex, src_digest)
+    for role in ("fields", "reasoning"):
+        assert v2_non_local_binding not in reader._legacy_v2_replay_bindings(base_v3, src_digest, role)
+
+    # 2. End-to-end: changing model, id, provider to non-Codex, options, or source_digest re-runs ALL calls!
+    for label, changed_inputs in (
+        ("model", {**base_v3, "target": {**normalized_codex, "model": "gpt-5.3-codex"}, "model": "gpt-5.3-codex"}),
+        ("id", {**base_v3, "target": {**normalized_codex, "id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc"}}),
+        ("provider", {**base_v3, "target": {**normalized_codex, "provider": "openai", "baseUrl": "https://api.openai.com/v1"}}),
+        (
+            "options",
+            {
+                **base_v3,
+                "options": {
+                    "strategy": "catalog",
+                    "unified": {**base_v3["options"]["unified"], "output_tokens": 4_096},
+                },
+            },
+        ),
+    ):
+        st_chg, _, emitted_chg = _run_catalog_to_completion(
+            reader,
+            changed_inputs,
+            dir_v2,
+            markers,
+            prior_answers=ans_v2,
+        )
+        assert st_chg["snapshot"]["coverage"]["processingComplete"] is True
+        assert {r["stage"] for r in emitted_chg} >= {"discovery", "entry"}, f"{label} change must miss legacy codex alias"
+
+    dir_v3_src = tmp_path / "codex_v3_changed_src"
+    v3_changed_src = {
+        **_make_catalog_inputs(
+            dir_v3_src,
+            {1: ["Entry 1: Alpha artifact (revised OCR)"]},
+            target=normalized_codex,
+            reasoning_target=None,
+            replay_key_version=3,
+        ),
+        "mode": "single",
+    }
+    assert v3_changed_src["sourceDigest"] != v2_codex["sourceDigest"]
+    st_src, _, emitted_src = _run_catalog_to_completion(
+        reader,
+        v3_changed_src,
+        dir_v3_src,
+        {"Entry 1:": "Alpha revised"},
+        prior_answers=ans_v2,
+    )
+    assert st_src["snapshot"]["coverage"]["processingComplete"] is True
+    assert {r["stage"] for r in emitted_src} >= {"discovery", "entry"}
+
+    # 3. Direct call-level check: changing stage, system, user, schema, or max_tokens never hits legacy codex alias.
+    base_req = {
+        "stage": "entry",
+        "system": "sys-prompt",
+        "user": "user-prompt",
+        "schema": {"type": "object", "properties": {"title": {"type": "string"}}},
+        "max_tokens": 4_096,
+    }
+    v2_call_key = digest([v2_binding, 0, False, base_req])
+    replay_check = reader.Replay(
+        base_v3,
+        src_digest,
+        {},
+        prior_answers={v2_call_key: {"text": '{"title":"ok"}', "inputTokens": 20, "outputTokens": 10}},
+    )
+    v3_call_key = digest([replay_check.bindings["fields"], 0, False, base_req])
+    assert replay_check._lookup_prior_answer("fields", v3_call_key, 0, False, base_req) is not None
+    for field, alt_val in (
+        ("stage", "document"),
+        ("system", "sys-prompt-edited"),
+        ("user", "user-prompt-edited"),
+        ("schema", {"type": "object", "properties": {"title": {"type": "integer"}}}),
+        ("max_tokens", 2_048),
+    ):
+        alt_req = {**base_req, field: alt_val}
+        alt_v3_key = digest([replay_check.bindings["fields"], 0, False, alt_req])
+        assert replay_check._lookup_prior_answer("fields", alt_v3_key, 0, False, alt_req) is None, (
+            f"changing base_request[{field!r}] must invalidate legacy codex v2 alias"
+        )

@@ -138,6 +138,8 @@ export type BatchTargetDigestIdentity = {
   model: string
   baseUrl: string
   credential: string
+  contextTokens?: number
+  maxTokens?: number
 }
 
 function batchTargetDigestPart(t: BatchTargetDigestIdentity) {
@@ -147,6 +149,8 @@ function batchTargetDigestPart(t: BatchTargetDigestIdentity) {
     model: t.model,
     baseUrl: t.baseUrl,
     credential: t.credential,
+    ...(typeof t.contextTokens === 'number' ? { contextTokens: t.contextTokens } : {}),
+    ...(typeof t.maxTokens === 'number' ? { maxTokens: t.maxTokens } : {}),
   }
 }
 
@@ -280,7 +284,19 @@ export class Engine {
   }
 
   get activeAdmissionPinCount(): number {
-    return this.admissionPins.size
+    let count = 0
+    for (const pin of this.admissionPins.values()) {
+      if (!pin.invalidated) count += 1
+    }
+    return count
+  }
+
+  get invalidatedAdmissionPinCount(): number {
+    let count = 0
+    for (const pin of this.admissionPins.values()) {
+      if (pin.invalidated) count += 1
+    }
+    return count
   }
 
   isDocumentActive(documentId: string): boolean {
@@ -308,6 +324,12 @@ export class Engine {
     reasoningPinned?: Target | undefined,
     explicitReasoningConfig?: ModelConfig,
     claudeAccountFingerprint?: string,
+    overrides?: {
+      codexAuthEpoch?: number
+      claudeAuthEpoch?: number
+      codexAccountPin?: CodexAccountPin
+      claudeAccountPin?: ClaudeAccountPin
+    },
   ): AdmissionPin {
     const snap = explicitConfig ?? (
       pinned && pinned.credential !== 'remembered' ? this.snapshotConnection?.(pinned) : undefined
@@ -321,10 +343,12 @@ export class Engine {
     return {
       ...(initialConfig ? { initialConfig, initialFingerprint: credentialFingerprint(initialConfig) } : {}),
       ...(reasoningConfig ? { reasoningConfig, reasoningFingerprint: credentialFingerprint(reasoningConfig) } : {}),
-      codexAuthEpoch: this.getCodexAuthEpoch?.() ?? 0,
-      codexAccountPin: codexAccountFingerprint ? { fingerprint: codexAccountFingerprint } : {},
-      claudeAuthEpoch: this.getClaudeAuthEpoch?.() ?? 0,
-      claudeAccountPin: claudeAccountFingerprint ? { fingerprint: claudeAccountFingerprint } : {},
+      codexAuthEpoch: overrides?.codexAuthEpoch ?? this.getCodexAuthEpoch?.() ?? 0,
+      codexAccountPin:
+        overrides?.codexAccountPin ?? (codexAccountFingerprint ? { fingerprint: codexAccountFingerprint } : {}),
+      claudeAuthEpoch: overrides?.claudeAuthEpoch ?? this.getClaudeAuthEpoch?.() ?? 0,
+      claudeAccountPin:
+        overrides?.claudeAccountPin ?? (claudeAccountFingerprint ? { fingerprint: claudeAccountFingerprint } : {}),
     }
   }
 
@@ -360,21 +384,13 @@ export class Engine {
     }
   }
 
-  /** Removes pins for a forgotten/removed connection (whose DB state is already revoked/forgotten). */
+  /**
+   * Invalidates queued/running pins for a forgotten/removed connection (P4R2-2) instead of deleting
+   * them, so queued jobs retain their invalidated tombstone and peer-role protections while raw
+   * secret key copies are purged from memory immediately.
+   */
   evictConnectionPins(connectionId: string) {
-    for (const id of this.admissionPins.keys()) {
-      const row = this.q.db.prepare(
-        "SELECT j.state, json_extract(s.inputs, '$.target.id') AS targetId, json_extract(s.inputs, '$.reasoningTarget.id') AS reasoningTargetId FROM job j LEFT JOIN selection s ON s.job=j.id AND s.id=j.selection WHERE j.id=?",
-      ).get(id)
-      if (
-        !row ||
-        (row.state !== 'queued' && row.state !== 'running') ||
-        row.targetId === connectionId ||
-        row.reasoningTargetId === connectionId
-      ) {
-        this.admissionPins.delete(id)
-      }
-    }
+    this.invalidateConnectionPins(connectionId)
   }
 
   admit(
@@ -606,6 +622,14 @@ export class Engine {
     reasoningChange?: Target,
     reasoningConfig?: ModelConfig,
     claudeAccountFingerprint?: string,
+    opts?: {
+      expectedSelectionId?: string
+      expectedControlVersion?: number
+      sharedClaudeAccountPin?: ClaudeAccountPin
+      sharedCodexAccountPin?: CodexAccountPin
+      claudeAuthEpoch?: number
+      codexAuthEpoch?: number
+    },
   ) {
     if (this.closing) throw Error('draining')
     if (confirmedUnknown !== true && this.q.unknown(id).length) throw Error('unknown_call')
@@ -613,6 +637,12 @@ export class Engine {
     const reasoningReplacement = target.optional().safeParse(reasoningChange)
     if (!replacement.success || !reasoningReplacement.success) throw Error('invalid_connection')
     const existing = this.q.get(id)
+    if (opts?.expectedControlVersion !== undefined && existing.controlVersion !== opts.expectedControlVersion) {
+      throw Error('control_conflict')
+    }
+    if (opts?.expectedSelectionId !== undefined && existing.inputs.selectionId !== opts.expectedSelectionId) {
+      throw Error('control_conflict')
+    }
     const nextFields = replacement.data ?? normalizeLegacyTarget(existing.inputs.target)
     const nextReasoningRaw =
       reasoningReplacement.data ??
@@ -622,6 +652,13 @@ export class Engine {
         ? nextReasoningRaw
         : undefined
     const hasReplacement = Boolean(replacement.data || reasoningReplacement.data)
+    const resumeOpts =
+      opts?.expectedSelectionId !== undefined || opts?.expectedControlVersion !== undefined
+        ? {
+            expectedSelectionId: opts.expectedSelectionId,
+            expectedControlVersion: opts.expectedControlVersion,
+          }
+        : undefined
     if (hasReplacement && nextFields) {
       // Validate existing options against replacement target bounds BEFORE committing resume or clearing unknown calls (P4-17).
       const strategy = existing.inputs.strategy === 'CATALOG' ? 'CATALOG' : 'ARTICLE'
@@ -642,9 +679,9 @@ export class Engine {
       } as typeof existing.inputs
       if (distinctReasoning) nextInputs.reasoningTarget = distinctReasoning
       else delete nextInputs.reasoningTarget
-      this.q.resume(id, nextInputs, confirmedUnknown === true)
+      this.q.resume(id, nextInputs, confirmedUnknown === true, resumeOpts)
     } else {
-      this.q.resume(id, undefined, confirmedUnknown === true)
+      this.q.resume(id, undefined, confirmedUnknown === true, resumeOpts)
     }
     this.pruneAdmissionPins()
     this.admissionPins.set(
@@ -656,6 +693,14 @@ export class Engine {
         distinctReasoning,
         reasoningConfig,
         claudeAccountFingerprint,
+        opts
+          ? {
+              ...(opts.claudeAuthEpoch !== undefined ? { claudeAuthEpoch: opts.claudeAuthEpoch } : {}),
+              ...(opts.codexAuthEpoch !== undefined ? { codexAuthEpoch: opts.codexAuthEpoch } : {}),
+              ...(opts.sharedClaudeAccountPin ? { claudeAccountPin: opts.sharedClaudeAccountPin } : {}),
+              ...(opts.sharedCodexAccountPin ? { codexAccountPin: opts.sharedCodexAccountPin } : {}),
+            }
+          : undefined,
       ),
     )
     this.schedule()
@@ -752,32 +797,36 @@ export class Engine {
     const schema = validateExecutableDefinition(revision.definition)
     const strategy = strategyOf(schema.recordScope)
     if (strategy !== existing.inputs.strategy) throw Error('selection_invalid')
-    const existingTarget = normalizeLegacyTarget(existing.inputs.target)
+    // P4R2-12: Resolve omitted target/reasoning/settings against the current pending selection (if present)
+    // BEFORE falling back to the active selection, matching DurableInputs's baseline editor view.
+    const pendingRow = existing.pendingSelection ? this.q.selection(id, existing.pendingSelection) : null
+    const baseInputs = pendingRow ? pendingRow.inputs : existing.inputs
+    const existingTarget = normalizeLegacyTarget(baseInputs.target)
     if (!input.target && !existingTarget) throw Error('selection_invalid')
     const effectiveTarget = input.target ?? existingTarget!
-    // Preserve existing reasoningTarget when input.reasoningTarget is omitted (undefined),
-    // explicitly follow fields when input.reasoningTarget === null, or adopt explicit target (P4-9).
+    // Preserve baseline reasoningTarget when input.reasoningTarget is omitted (undefined),
+    // explicitly follow fields when input.reasoningTarget === null, or adopt explicit target (P4-9, P4R2-12).
     const rawReasoning =
       input.reasoningTarget === null
         ? undefined
         : input.reasoningTarget !== undefined
           ? input.reasoningTarget
-          : normalizeLegacyTarget(existing.inputs.reasoningTarget)
+          : normalizeLegacyTarget(baseInputs.reasoningTarget)
     const distinctReasoning =
       rawReasoning && !isDeepStrictEqual(rawReasoning, effectiveTarget) ? rawReasoning : undefined
     const nextStartPage =
       input.startPage !== undefined
         ? input.startPage
-        : typeof existing.inputs.startPage === 'number'
-          ? existing.inputs.startPage
+        : typeof baseInputs.startPage === 'number'
+          ? baseInputs.startPage
           : null
     const nextConcurrency =
       strategy === 'CATALOG'
-        ? (input.catalogConcurrency ?? (Number(existing.inputs.catalogConcurrency) || 1))
+        ? (input.catalogConcurrency ?? (Number(baseInputs.catalogConcurrency) || 1))
         : 1
     const nextOptions = buildValidatedOptions(
       strategy,
-      existing.inputs.options,
+      baseInputs.options,
       input.methodSettings,
       nextStartPage,
       effectiveTargetBounds(effectiveTarget, distinctReasoning),
