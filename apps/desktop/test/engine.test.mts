@@ -648,3 +648,77 @@ test('Engine shares HTTP admissionPin across multi-document batch so external cr
   assert.equal(q.get(q1.id).state, 'stopped')
   assert.equal(stopEngine.activeAdmissionPinCount, 0, 'stopping active job q1 MUST evict its admissionPin once finished')
 })
+
+test('Engine evicts admissionPins on drain (including failed drain), pruneAdmissionPins after project delete, and evictConnectionPins (#10)', async (t) => {
+  const { q, lib, a, b, req } = await setup(t)
+  const httpTarget = {
+    id: randomUUID(),
+    provider: 'openai' as const,
+    model: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'remembered' as const,
+    contextTokens: 128000,
+    maxTokens: 8192,
+  }
+  const initialConfig: ModelConfig = {
+    providerId: 'openai',
+    id: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    contextTokens: 128000,
+    maxTokens: 8192,
+    apiKey: 'sk-evict-me-123',
+  }
+
+  // 1. Drain pauses queued jobs and evicts ALL admissionPins even when the active worker rejects with save_failed.
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const drainEngine = new Engine(q, lib, async () => {
+    started.resolve()
+    return {
+      finished: release.promise.then(() => { throw Error('save_failed') }),
+      control() { release.resolve() },
+    }
+  })
+  drainEngine.admit({ ...req, request: randomUUID(), mode: 'sample', sourceIds: [a.id, b.id], target: httpTarget }, initialConfig)
+  assert.equal(drainEngine.activeAdmissionPinCount, 2)
+  await started.promise
+  await assert.rejects(drainEngine.drain(), /save_failed/)
+  assert.equal(drainEngine.activeAdmissionPinCount, 0, 'unsuccessful drain MUST STILL evict paused/queued admissionPins')
+
+  // 2. evictConnectionPins removes pins for a forgotten connection immediately.
+  const hold2 = Promise.withResolvers<void>()
+  const started2 = Promise.withResolvers<void>()
+  const connEngine = new Engine(q, lib, async () => {
+    started2.resolve()
+    return { finished: hold2.promise, control() { hold2.resolve() } }
+  })
+  // Clear prior jobs before admitting fresh ones on a/b.
+  for (const row of q.db.prepare('SELECT id FROM job').all()) q.command(String(row.id), 'STOP')
+  const [c1, c2] = connEngine.admit({ ...req, request: randomUUID(), mode: 'sample', sourceIds: [a.id, b.id], target: httpTarget }, initialConfig)
+  await started2.promise
+  assert.equal(connEngine.activeAdmissionPinCount, 2)
+  connEngine.evictConnectionPins(httpTarget.id)
+  assert.equal(connEngine.activeAdmissionPinCount, 0, 'evictConnectionPins MUST clear pins for forgotten connection immediately')
+  connEngine.control(c2.id, 'STOP')
+  connEngine.control(c1.id, 'STOP')
+  await connEngine.idle()
+
+  // 3. pruneAdmissionPins immediately clears pins after direct SQLite project deletion.
+  const hold4 = Promise.withResolvers<void>()
+  const started4 = Promise.withResolvers<void>()
+  const delEngine2 = new Engine(q, lib, async () => {
+    started4.resolve()
+    return { finished: hold4.promise, control() { hold4.resolve() } }
+  })
+  delEngine2.admit({ ...req, request: randomUUID(), mode: 'sample', sourceIds: [a.id, b.id], target: httpTarget }, initialConfig)
+  await started4.promise
+  assert.equal(delEngine2.activeAdmissionPinCount, 2)
+  // Delete queued doc b directly via SQLite (mirroring cascade delete on project removal) and prune.
+  const delRes = q.db.prepare("DELETE FROM job WHERE project=? AND state='queued'").run(req.projectId)
+  assert.equal(delRes.changes, 1)
+  delEngine2.pruneAdmissionPins()
+  assert.equal(delEngine2.activeAdmissionPinCount, 1, 'pruneAdmissionPins MUST evict pins for SQLite-deleted queued jobs')
+  hold4.resolve()
+  await delEngine2.idle()
+  assert.equal(delEngine2.activeAdmissionPinCount, 0)
+})

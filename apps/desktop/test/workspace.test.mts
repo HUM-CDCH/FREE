@@ -3893,3 +3893,433 @@ test('Workspace rejects Unicode-escaped auth URLs in project names (#4), aborts 
   assert.equal(q.db.prepare('SELECT error FROM job WHERE id=?').get(queuedJob!)?.error, 'connection_changed')
   assert.deepEqual(runKeys, [keyD], 'queued job MUST NOT run under externally rotated key E')
 })
+
+test('Workspace fails closed on locked keychain during admit/resume (#1), pins chat-confirmed extractions via extractToken (#2), checks client expectedTarget/expectedSchemaTarget (#3), and evicts admissionPins on deleteProject & forget (#10)', async (t) => {
+  const { q, lib, file, root } = fixture(t)
+  const file2 = join(root, '..', 'r16-second-doc.pdf')
+  writeFileSync(file2, '%PDF-1.4\n% second r16 doc\n')
+  t.after(() => rmSync(file2, { force: true }))
+
+  const keyring = new Map<string, string>()
+  let keyringLocked = false
+  const connections = new Connections(q, root, async (_service, account) => ({
+    async getPassword() {
+      if (keyringLocked) throw Error('keychain locked')
+      return keyring.get(account) ?? null
+    },
+    async setPassword(v: string) {
+      if (keyringLocked) throw Error('keychain locked')
+      keyring.set(account, v)
+    },
+    async deleteCredential() {
+      if (keyringLocked) throw Error('keychain locked')
+      return keyring.delete(account)
+    },
+  }))
+
+  let liveExternalCodexFp = 'a'.repeat(64)
+  let assistantCalls: Array<{ model: string; stage: string }> = []
+  let runStarts: Array<{ model: string; apiKey?: string; expectedFp?: string }> = []
+  let holdJobGate: Promise<void> | undefined
+  let onJobEntered: (() => void) | undefined
+  const fakeCodexAuth: CodexAuthController = {
+    status: async () => ({ state: 'authenticated' }),
+    startLogin: async () => ({ loginId: 'login-r16', authUrl: 'https://auth.openai.com/oauth/authorize?state=r16' }),
+    cancelLogin: async () => ({ cancelled: true }),
+    logout: async () => ({ state: 'unauthenticated' }),
+    hasActiveLogin: () => false,
+    containsAuthUrl: () => false,
+    dispose: async () => {},
+  }
+
+  const engine = new Engine(
+    q,
+    lib,
+    async (job, _source, _signal, admissionPin) => {
+      const target = job.inputs.target as any
+      const cfg = await connections.load(target)
+      if (admissionPin) {
+        if (cfg.providerId === 'codex-cli' && admissionPin.codexAccountPin.fingerprint !== undefined && admissionPin.codexAccountPin.fingerprint !== liveExternalCodexFp) {
+          throw Error('connection_changed')
+        }
+        if (admissionPin.initialConfig && !sameModelConfig(cfg, admissionPin.initialConfig)) {
+          throw Error('connection_changed')
+        }
+      }
+      runStarts.push({ model: cfg.id, apiKey: cfg.apiKey, expectedFp: admissionPin?.codexAccountPin.fingerprint })
+      if (onJobEntered) {
+        const notify = onJobEntered
+        onJobEntered = undefined
+        notify()
+      }
+      const gate = holdJobGate
+      holdJobGate = undefined
+      return {
+        finished: Promise.resolve().then(async () => {
+          if (gate) await gate
+          q.publish(
+            job,
+            1,
+            {
+              snapshot: {
+                values: [],
+                records: [{ id: 'r1' }],
+                coverage: { processingComplete: true, sourceGeneration: job.inputs.generation },
+              },
+              answers: {},
+            },
+            true,
+          )
+        }),
+        control() {},
+      }
+    },
+    () => connections.getCodexAuthEpoch(),
+    (target) => connections.snapshotConfig(target),
+  )
+
+  const app = new Workspace(
+    q,
+    lib,
+    connections,
+    engine,
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    fakeCodexAuth,
+    undefined,
+    async (cfg, req) => {
+      assistantCalls.push({ model: cfg.id, stage: req.stage })
+      if (cfg.providerId === 'codex-cli' && cfg.codexAccountPin) {
+        cfg.codexAccountPin.fingerprint = liveExternalCodexFp
+      }
+      if (req.stage === 'chat') {
+        return { text: '{"intent":"confirm","focus":null}', inputTokens: 10, outputTokens: 10 }
+      }
+      if (req.stage === 'result-correction') {
+        return { text: JSON.stringify({ items: [], reply: 'Checked.' }), inputTokens: 10, outputTokens: 10 }
+      }
+      return {
+        text: JSON.stringify({
+          template: { _description: 'Book record', title: 'string' },
+          fieldDescriptions: [{ path: ['title'], description: 'Book title.' }],
+        }),
+        inputTokens: 10,
+        outputTokens: 10,
+      }
+    },
+  )
+  const call = (m: string, p: Record<string, unknown> = {}) => app.call(m, p)
+
+  const { id: projectId } = await call('createProject', { name: 'R16 Guard' }) as { id: string }
+  const { id: source1 } = await call('importPDF', { projectId, path: file, ocr: false }) as { id: string }
+  const { id: source2 } = await call('importPDF', { projectId, path: file2, ocr: false }) as { id: string }
+
+  const keyA = 'sk-r16-remembered-a-111'
+  const targetA = await call('addConnection', {
+    provider: 'openai',
+    model: 'provider-a',
+    apiKey: keyA,
+    remember: true,
+  }) as any
+  const targetB = await call('addConnection', {
+    provider: 'openai',
+    model: 'provider-b',
+    apiKey: 'sk-r16-session-b-222',
+  }) as any
+  const codexTarget = await call('addConnection', {
+    provider: 'codex-cli',
+    model: 'gpt-5',
+  }) as any
+  await call('assign', { chat: targetA.id, schema: targetA.id, extract: targetA.id })
+  const rev = await call('initializeSchemaRevision', { projectId, name: 'R16 Template', definition }) as { id: string }
+
+  // #1: Locked keychain during admit & resume on remembered-key connection MUST fail closed (never queue unpinned!).
+  keyringLocked = true
+  await assert.rejects(
+    call('admit', {
+      request: randomUUID(),
+      projectId,
+      sourceIds: [source1],
+      schemaId: rev.id,
+      mode: 'single',
+      target: targetA,
+    }),
+    /keyring_unavailable/,
+  )
+  assert.equal((await call('state', { projectId }) as any).jobs.length, 0, 'failed keychain read MUST NOT enqueue unpinned job')
+  // Create a paused job on targetA, then lock keychain and attempt resume -> MUST fail closed and remain paused!
+  keyringLocked = false
+  const run = await reading()
+  run.inputs.projectId = projectId
+  run.inputs.sourceRevisionId = source1
+  run.inputs.schemaRevisionId = rev.id
+  run.inputs.mode = 'single'
+  run.inputs.target = targetA
+  run.inputs.model = targetA.model
+  run.snapshot.values = run.snapshot.values.map(v => ({ ...v, schemaRevisionId: rev.id }))
+  run.snapshot.coverage.processingComplete = false
+  const { id: pausedId } = q.admit('r16-locked-resume', run.inputs)
+  q.publish(q.claim()!, 1, { snapshot: run.snapshot, answers: {} }, false)
+  q.db.prepare("UPDATE job SET state='paused', intent='PAUSE' WHERE id=?").run(pausedId)
+
+  keyringLocked = true
+  await assert.rejects(call('resume', { id: pausedId, confirmedUnknown: false }), /keyring_unavailable/)
+  assert.equal(q.get(pausedId).state, 'paused', 'failed keychain read on resume MUST keep job paused')
+  keyringLocked = false
+  await call('control', { id: pausedId, intent: 'STOP' })
+
+  // #2: schemaChat / editSchema "yes" (confirm) mints single-use extractToken; switching Extraction A -> B rejects admit!
+  await call('assign', { chat: targetA.id, schema: targetA.id, extract: targetA.id })
+  const confirmChat = await call('schemaChat', {
+    projectId,
+    message: 'yes',
+    where: { view: 'template', results: false },
+    operationId: randomUUID(),
+  }) as any
+  assert.equal(confirmChat.kind, 'requested')
+  assert.equal(confirmChat.action, 'confirm')
+  assert.ok(typeof confirmChat.extractToken === 'string' && confirmChat.extractToken.length === 36)
+
+  // Switch Extraction to provider B while Chat stays A -> confirmed admit MUST reject with connection_changed (0 jobs for B)!
+  await call('assign', { extract: targetB.id })
+  runStarts = []
+  await assert.rejects(
+    call('admit', {
+      request: randomUUID(),
+      projectId,
+      sourceIds: [source1],
+      schemaId: rev.id,
+      mode: 'single',
+      target: targetB,
+      extractToken: confirmChat.extractToken,
+    }),
+    /connection_changed/,
+  )
+  assert.deepEqual(runStarts, [], 'provider B MUST NOT receive chat-confirmed extraction after Extraction switched')
+
+  // Same check via editSchema confirm + external remembered key rotation -> rejected with connection_changed!
+  await call('assign', { extract: targetA.id })
+  const confirmEdit = await call('editSchema', {
+    projectId,
+    instruction: 'yes',
+    currentSchema: definition,
+    operationId: randomUUID(),
+  }) as any
+  assert.equal(confirmEdit.status, 'requested')
+  assert.equal(confirmEdit.action, 'confirm')
+  assert.ok(typeof confirmEdit.extractToken === 'string' && confirmEdit.extractToken.length === 36)
+
+  const rotatedKeyA = 'sk-r16-remembered-a-rotated-999'
+  for (const acct of keyring.keys()) keyring.set(acct, rotatedKeyA)
+  await assert.rejects(
+    call('admit', {
+      request: randomUUID(),
+      projectId,
+      sourceIds: [source1],
+      schemaId: rev.id,
+      mode: 'single',
+      target: targetA,
+      extractToken: confirmEdit.extractToken,
+    }),
+    /connection_changed/,
+  )
+
+  // Codex extractToken propagates external account fingerprint into AdmissionPin -> external account switch aborts!
+  await call('assign', { chat: codexTarget.id, schema: codexTarget.id, extract: codexTarget.id })
+  liveExternalCodexFp = 'a'.repeat(64)
+  const codexConfirm = await call('schemaChat', {
+    projectId,
+    message: 'yes',
+    where: { view: 'template', results: false },
+    operationId: randomUUID(),
+  }) as any
+  liveExternalCodexFp = 'b'.repeat(64)
+  runStarts = []
+  const [codexJobId] = await call('admit', {
+    request: randomUUID(),
+    projectId,
+    sourceIds: [source1],
+    schemaId: rev.id,
+    mode: 'single',
+    target: codexTarget,
+    extractToken: codexConfirm.extractToken,
+  }) as string[]
+  await engine.idle()
+  assert.equal(q.get(codexJobId!).state, 'failed')
+  assert.equal(q.db.prepare('SELECT error FROM job WHERE id=?').get(codexJobId!)?.error, 'connection_changed')
+  assert.deepEqual(runStarts, [])
+  await call('control', { id: codexJobId!, intent: 'STOP' })
+
+  // Valid unchanged extractToken succeeds once and single-use replay fails with connection_changed!
+  await call('assign', { chat: targetB.id, schema: targetB.id, extract: targetB.id })
+  const goodConfirm = await call('schemaChat', {
+    projectId,
+    message: 'yes',
+    where: { view: 'template', results: false },
+    operationId: randomUUID(),
+  }) as any
+  runStarts = []
+  const [okJobId] = await call('admit', {
+    request: randomUUID(),
+    projectId,
+    sourceIds: [source1],
+    schemaId: rev.id,
+    mode: 'single',
+    target: targetB,
+    extractToken: goodConfirm.extractToken,
+  }) as string[]
+  await engine.idle()
+  assert.equal(q.get(okJobId!).state, 'complete')
+  assert.equal(runStarts.length, 1)
+  await assert.rejects(
+    call('admit', {
+      request: randomUUID(),
+      projectId,
+      sourceIds: [source2],
+      schemaId: rev.id,
+      mode: 'single',
+      target: targetB,
+      extractToken: goodConfirm.extractToken,
+    }),
+    /connection_changed/,
+  )
+
+  // #3: Client-captured expectedTarget / expectedSchemaTarget synchronously rejects with connection_changed when assignment switched during pre-IPC autosave!
+  await call('assign', { chat: targetB.id, schema: targetB.id, extract: targetB.id })
+  assistantCalls = []
+  await assert.rejects(
+    call('generateSchema', {
+      projectId,
+      sourceRevisionIds: [source1],
+      expectedTarget: targetA,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  await assert.rejects(
+    call('schemaChat', {
+      projectId,
+      message: 'What is here?',
+      expectedTarget: targetA,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  await assert.rejects(
+    call('editSchema', {
+      projectId,
+      instruction: 'Add author',
+      currentSchema: definition,
+      expectedTarget: targetA,
+      expectedSchemaTarget: targetB,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  await assert.rejects(
+    call('editSchema', {
+      projectId,
+      instruction: 'Add author',
+      currentSchema: definition,
+      direct: true,
+      expectedSchemaTarget: targetA,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  await assert.rejects(
+    call('proposeCorrections', {
+      projectId,
+      extractionId: okJobId!,
+      instruction: 'Fix title',
+      expectedTarget: targetA,
+      expectedSchemaTarget: targetB,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  await assert.rejects(
+    call('proposeCorrections', {
+      projectId,
+      extractionId: okJobId!,
+      instruction: 'Fix title',
+      expectedTarget: targetB,
+      expectedSchemaTarget: targetA,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  assert.deepEqual(assistantCalls, [], 'mismatched expectedTarget/expectedSchemaTarget MUST reject before any model dispatch')
+
+  // Matching expectedTarget & expectedSchemaTarget succeed normally!
+  const matchedChat = await call('schemaChat', {
+    projectId,
+    message: 'yes',
+    expectedTarget: targetB,
+    expectedSchemaTarget: targetB,
+    operationId: randomUUID(),
+  }) as any
+  assert.equal(matchedChat.kind, 'requested')
+
+  // #10: Workspace.forget and Workspace.deleteProject immediately evict queued jobs' admissionPins!
+  const { id: delProjectId } = await call('createProject', { name: 'Delete Pin Project' }) as { id: string }
+  const { id: delSource1 } = await call('importPDF', { projectId: delProjectId, path: file, ocr: false }) as { id: string }
+  const { id: delSource2 } = await call('importPDF', { projectId: delProjectId, path: file2, ocr: false }) as { id: string }
+  const delRev = await call('initializeSchemaRevision', { projectId: delProjectId, name: 'Del Template', definition }) as { id: string }
+
+  const entered1 = Promise.withResolvers<void>()
+  const release1 = Promise.withResolvers<void>()
+  onJobEntered = () => entered1.resolve()
+  holdJobGate = release1.promise
+  const [f1, f2] = await call('admit', {
+    request: randomUUID(),
+    projectId: delProjectId,
+    sourceIds: [delSource1, delSource2],
+    schemaId: delRev.id,
+    mode: 'sample',
+    target: targetB,
+  }) as string[]
+  await entered1.promise
+  assert.equal(engine.activeAdmissionPinCount, 2)
+  await call('forget', { id: targetB.id })
+  assert.equal(engine.activeAdmissionPinCount, 0, 'Workspace.forget MUST immediately evict connection pins from engine memory')
+  await call('control', { id: f2!, intent: 'STOP' })
+  release1.resolve()
+  await engine.idle()
+
+  // Also test Workspace.deleteProject on a project with a queued job behind another project's running job!
+  await call('assign', { extract: targetA.id })
+  const entered2 = Promise.withResolvers<void>()
+  const release2 = Promise.withResolvers<void>()
+  onJobEntered = () => entered2.resolve()
+  holdJobGate = release2.promise
+  const [blockerJob] = await call('admit', {
+    request: randomUUID(),
+    projectId,
+    sourceIds: [source2],
+    schemaId: rev.id,
+    mode: 'single',
+    target: targetA,
+  }) as string[]
+  await entered2.promise
+  await call('admit', {
+    request: randomUUID(),
+    projectId: delProjectId,
+    sourceIds: [delSource1],
+    schemaId: delRev.id,
+    mode: 'single',
+    target: targetA,
+  })
+  assert.equal(engine.activeAdmissionPinCount, 2)
+  await call('deleteProject', { id: delProjectId })
+  assert.equal(engine.activeAdmissionPinCount, 1, 'Workspace.deleteProject MUST immediately evict deleted project admissionPins')
+  release2.resolve()
+  await engine.idle()
+  assert.equal(q.get(blockerJob!).state, 'complete')
+  assert.equal(engine.activeAdmissionPinCount, 0)
+})

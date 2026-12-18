@@ -1783,4 +1783,280 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(within(card).getByRole('button', { name: /Apply changes/i })).toBeEnabled()
     view2.unmount()
   })
+
+  it('forwards extractToken on chat-confirmed pilot, run, rerun-offer, and restart while omitting it on manual clicks (Round 16 #2)', async () => {
+    const PILOT_TOKEN = '31313131-3131-4313-8313-313131313131'
+    const RUN_TOKEN = '42424242-4242-4424-8424-424242424242'
+    const RERUN_TOKEN = '53535353-5353-4535-8535-535353535353'
+    const RESTART_TOKEN = '64646464-6464-4646-8646-646464646464'
+
+    const def = { recordDescription: 'Letters', schemaNodes: [{ id: 'f1', name: 'sender', type: 'string' as const }] }
+    const acknowledged = {
+      schemaRevisionId: 'rev-1',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 1,
+      recordScope: 'records' as const,
+      origin: 'suggestion' as const,
+      createdAt: '2026-11-11T00:00:00.000Z',
+      stabilisedAt: null,
+      ...def,
+    }
+    const saved: import('./schemaSaveCoordinator').SchemaSaveState = {
+      status: 'saved',
+      acknowledged: acknowledged as never,
+      draft: def,
+      recordScope: 'records',
+    }
+    const schema = createSchemaEditorController(
+      { ...testSchemaPersistence(), saveState: () => saved },
+      { initialDraft: def, initialRevisionNumber: 1, initialExtractableRevisionId: 'rev-1' },
+    )
+
+    // (a) Chat-confirmed "yes" on pilot forwards extractToken to project.start('pilot', ids, token);
+    //     manual click on Try on 1 omits extractToken (2 args only).
+    const startProject = vi.fn()
+    const clearHeard = vi.fn()
+    const pilotOffer = {
+      card: {
+        key: 'pilot:rev-1',
+        title: 'Try template on a few documents',
+        options: [{ action: 'pilot' as const, label: 'Try on {n}', tone: 'positive' as const, picks: true }],
+      },
+      picked: ['doc-2'],
+    }
+    const pilotProject: NonNullable<RailChatProps['project']> = {
+      guide: {
+        summary: {
+          extractedSourceDocumentCount: 0,
+          reviewedSourceDocumentCount: 0,
+          staleSourceDocumentCount: 0,
+          extractionCount: 0,
+          pendingExtractionSourceDocumentCount: 2,
+          currentSchemaRevisionId: 'rev-1',
+          schemaStabilised: false,
+          currentSchemaRevisionReviewed: false,
+          runningBatch: null,
+          phase: 'pilot',
+          lastActivityAt: '',
+        },
+        documents: [{ id: 'doc-1', name: 'a.pdf' }, { id: 'doc-2', name: 'b.pdf' }],
+        currentDocumentId: 'doc-1',
+        batches: [],
+        latest: { extractions: [], reviewed: [], newest: [] },
+        roundId: null,
+        busy: false,
+        error: null,
+      },
+      start: startProject,
+      approve: vi.fn(),
+      stopBatch: vi.fn(),
+      open: vi.fn(),
+      openProject: vi.fn(),
+    }
+    function PilotHarness({ heard }: { heard: ReturnType<typeof useSchemaChat>['heard'] }) {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{ ...chat, heard, clearHeard }}
+          sourceDocumentName="a.pdf"
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          run={{ start: vi.fn(), available: true, unavailableReason: null }}
+          project={pilotProject}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+    const pilotView = render(
+      <PilotHarness heard={{ action: 'confirm', offer: pilotOffer, extractToken: PILOT_TOKEN }} />,
+    )
+    expect(startProject).toHaveBeenCalledExactlyOnceWith('pilot', ['doc-2'], PILOT_TOKEN)
+
+    startProject.mockClear()
+    pilotView.rerender(<PilotHarness heard={null} />)
+    fireEvent.click(screen.getByRole('button', { name: /Try on 2/i }))
+    expect(startProject).toHaveBeenCalledExactlyOnceWith('pilot', ['doc-1', 'doc-2'])
+    pilotView.unmount()
+
+    // (b) Chat-confirmed "yes" on single Run extraction forwards extractToken to run.start(token);
+    //     manual click omits extractToken (0 args).
+    const startRun = vi.fn()
+    const runOffer = {
+      card: {
+        key: 'run:first',
+        title: 'Run extraction',
+        options: [{ action: 'run' as const, label: 'Run extraction', tone: 'positive' as const }],
+      },
+      picked: [],
+    }
+    function RunHarness({ heard, rerun }: { heard: ReturnType<typeof useSchemaChat>['heard']; rerun?: { request: number; reason: string } | null }) {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{ ...chat, heard, clearHeard }}
+          sourceDocumentName="a.pdf"
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          run={{ start: startRun, available: true, unavailableReason: null }}
+          corrections={rerun ? {
+            pending: null,
+            busy: null,
+            propose: vi.fn(async () => {}),
+            save: vi.fn(async () => {}),
+            discard: vi.fn(),
+            stop: vi.fn(),
+            available: true,
+            rerun,
+            dismissRerun: vi.fn(),
+          } : null}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+    const runView = render(
+      <RunHarness heard={{ action: 'confirm', offer: runOffer, extractToken: RUN_TOKEN }} />,
+    )
+    expect(startRun).toHaveBeenCalledExactlyOnceWith(RUN_TOKEN)
+
+    startRun.mockClear()
+    runView.rerender(<RunHarness heard={null} />)
+    fireEvent.click(screen.getByRole('button', { name: /^Run extraction$/i }))
+    expect(startRun).toHaveBeenCalledExactlyOnceWith()
+
+    // (c) Chat-confirmed "yes" beside a rerun-offer card forwards extractToken to run.start(token).
+    startRun.mockClear()
+    const rerunOffer = {
+      card: {
+        key: 'rerun-offer:7',
+        title: 'Run extraction again',
+        options: [{ action: 'run' as const, label: 'Run extraction', tone: 'positive' as const }],
+      },
+      picked: [],
+    }
+    runView.rerender(
+      <RunHarness
+        rerun={{ request: 7, reason: 'Missed a record' }}
+        heard={{ action: 'confirm', offer: rerunOffer, extractToken: RERUN_TOKEN }}
+      />,
+    )
+    expect(startRun).toHaveBeenCalledExactlyOnceWith(RERUN_TOKEN)
+    runView.unmount()
+
+    // (d) Chat-confirmed "yes" on restart (stop paused earlier run, then start once STOPPED) forwards extractToken!
+    const restartStart = vi.fn()
+    const stopCommand = vi.fn(() => Promise.resolve(true))
+    const rev2Ack = { ...acknowledged, schemaRevisionId: 'rev-2', revisionNumber: 2 }
+    const rev2Saved: import('./schemaSaveCoordinator').SchemaSaveState = {
+      status: 'saved',
+      acknowledged: rev2Ack as never,
+      draft: def,
+      recordScope: 'records',
+    }
+    const rev2Schema = createSchemaEditorController(
+      { ...testSchemaPersistence(), saveState: () => rev2Saved },
+      { initialDraft: def, initialRevisionNumber: 2, initialExtractableRevisionId: 'rev-2' },
+    )
+    const restartOffer = {
+      card: {
+        key: 'extraction:ext-old',
+        title: 'Extraction',
+        options: [{ action: 'restart' as const, label: 'Run again with the current template', tone: 'positive' as const }],
+      },
+      picked: [],
+    }
+    let restartLatest: RailChatProps['latest'] = {
+      extractionId: 'ext-old',
+      schemaRevisionId: 'rev-1',
+      status: 'PAUSED',
+      progress: 'Paused',
+      toCheck: null,
+    }
+    function RestartHarness({ heard }: { heard: ReturnType<typeof useSchemaChat>['heard'] }) {
+      const chat = useSchemaChat({ schema: rev2Schema })
+      return (
+        <RailChat
+          schema={rev2Schema}
+          chat={{ ...chat, heard, clearHeard }}
+          sourceDocumentName="a.pdf"
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          run={{ start: restartStart, available: true, unavailableReason: null }}
+          control={{
+            busy: false,
+            continueBlocked: null,
+            continueDescription: 'Continue',
+            pauseDescription: 'Pause',
+            command: stopCommand,
+          }}
+          latest={restartLatest}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+    const restartView = render(
+      <RestartHarness heard={{ action: 'confirm', offer: restartOffer, extractToken: RESTART_TOKEN }} />,
+    )
+    expect(stopCommand).toHaveBeenCalledExactlyOnceWith('stop')
+    expect(restartStart).not.toHaveBeenCalled()
+    restartLatest = { ...restartLatest, status: 'STOPPED' }
+    restartView.rerender(<RestartHarness heard={null} />)
+    expect(restartStart).toHaveBeenCalledExactlyOnceWith(RESTART_TOKEN)
+    restartView.unmount()
+
+    // (e) Chat-confirmed "yes" on apply-run proposal forwards extractToken to run.start(token)!
+    const APPLY_RUN_TOKEN = '75757575-7575-4757-8757-757575757575'
+    const applyRunStart = vi.fn()
+    const applyFn = vi.fn(() => true)
+    const pendingProposal: import('./useSchemaProposalReview').PendingSchemaProposal = {
+      original: def.schemaNodes,
+      nodes: [...def.schemaNodes, { id: 'f2', name: 'parish', type: 'string' }],
+      reviewNodes: [...def.schemaNodes, { id: 'f2', name: 'parish', type: 'string' }],
+      changes: [{
+        id: 'f2',
+        kind: 'added',
+        before: null,
+        after: { id: 'f2', name: 'parish', type: 'string' },
+        outcome: 'applied',
+      }],
+      issues: [],
+      workflowId: null,
+      ownership: { validity: () => ({ ok: true }), apply: () => ({ ok: true }), release: () => {} },
+    }
+    const applyRunOffer = {
+      card: {
+        key: 'proposal',
+        title: 'Proposed template change',
+        options: [{ action: 'apply-run' as const, label: 'Apply and extract again', tone: 'positive' as const }],
+      },
+      picked: [],
+    }
+    function ApplyRunHarness({ heard }: { heard: ReturnType<typeof useSchemaChat>['heard'] }) {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{
+            ...chat,
+            heard,
+            clearHeard,
+            proposalReruns: true,
+            apply: applyFn,
+            proposalReview: { ...chat.proposalReview, pending: pendingProposal, canApply: true },
+          }}
+          sourceDocumentName="a.pdf"
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          run={{ start: applyRunStart, available: true, unavailableReason: null }}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+    const applyRunView = render(
+      <ApplyRunHarness heard={{ action: 'confirm', offer: applyRunOffer, extractToken: APPLY_RUN_TOKEN }} />,
+    )
+    expect(applyFn).toHaveBeenCalledOnce()
+    expect(applyRunStart).toHaveBeenCalledExactlyOnceWith(APPLY_RUN_TOKEN)
+    applyRunView.unmount()
+  })
 })

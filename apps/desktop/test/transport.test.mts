@@ -2240,3 +2240,127 @@ test('classifyHttp4xxError rejects passive-voice strict sub-parameter errors (#1
   t.mock.restoreAll()
   resetTransportCapabilityCaches()
 })
+
+test('rejectEcho allows legitimate website + email JSON replies without crossing string boundaries (#4) while still rejecting duplicate-key credential leaks', async (t) => {
+  resetTransportCapabilityCaches()
+  const webAndEmailSchema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['website', 'email'],
+    properties: {
+      website: { type: 'string' },
+      email: { type: 'string' },
+    },
+  }
+  const webAndEmailReq = {
+    ...request,
+    schema: webAndEmailSchema,
+  }
+  const legitimateReply = JSON.stringify({ website: 'https://example.org', email: 'editor@example.org' })
+
+  for (const apiKey of [undefined, 'sk-real-secret-999'] as const) {
+    resetTransportCapabilityCaches()
+    t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+      const body = JSON.parse(options.body)
+      return Response.json({
+        model: body.model,
+        choices: [{ message: { content: legitimateReply }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 90, completion_tokens: 15 },
+      })
+    })
+    const out = await complete(
+      { ...config, providerId: 'openai-compatible' as const, id: 'r16-legit-json-model', baseUrl: 'http://127.0.0.1:19889/v1', apiKey },
+      webAndEmailReq,
+    )
+    assert.equal(out.text, legitimateReply)
+    t.mock.restoreAll()
+  }
+
+  // Duplicate-key smuggling MUST still be caught even when the later key overwrites the earlier leaked URL.
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    return Response.json({
+      model: body.model,
+      choices: [{ message: { content: '{"website":"https://alice:secret@example.org","website":"https://example.org","email":"editor@example.org"}' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 90, completion_tokens: 15 },
+    })
+  })
+  await assert.rejects(
+    complete(
+      { ...config, providerId: 'openai-compatible' as const, id: 'r16-dup-key-model', baseUrl: 'http://127.0.0.1:19888/v1', apiKey: undefined },
+      webAndEmailReq,
+    ),
+    (err: Error) => err.message === 'incompatible_schema',
+  )
+  t.mock.restoreAll()
+  resetTransportCapabilityCaches()
+})
+
+test('classifyHttp4xxError rejects Round 16 strict sub-parameter refusals (#9) without prompt-only retry or cache poisoning', async (t) => {
+  const r16Counterexamples = [
+    JSON.stringify({
+      error: {
+        message: 'response_format: strict is not supported',
+        param: 'response_format',
+        code: 'unsupported_parameter',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'strict is not supported inside response_format',
+        param: 'response_format',
+        code: 'unsupported_parameter',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'The model does not support response_format with strict=true.',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'The model does not support response_format with strict mode.',
+      },
+    }),
+  ]
+  for (const payload of r16Counterexamples) {
+    assert.equal(classifyHttp4xxError(payload), null, `expected null for R16 #9 refusal: ${payload}`)
+  }
+
+  // Genuine top-level mechanism refusals using the same prepositions MUST still classify as 'structured_output'.
+  for (const message of [
+    'response_format: json_schema is not supported',
+    'json_schema is not supported inside response_format',
+    'The model does not support response_format with this model.',
+  ]) {
+    assert.equal(
+      classifyHttp4xxError(JSON.stringify({ error: { message, param: 'response_format', code: 'unsupported_parameter' } })),
+      'structured_output',
+      `expected structured_output for: ${message}`,
+    )
+  }
+
+  // End-to-end probe() for every R16 counterexample: 1 request, rejects incompatible_schema, never poisons cache.
+  for (let i = 0; i < r16Counterexamples.length; i++) {
+    resetTransportCapabilityCaches()
+    const seen: Record<string, unknown>[] = []
+    t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+      seen.push(JSON.parse(options.body))
+      return new Response(r16Counterexamples[i], { status: 400 })
+    })
+    const cfg = {
+      ...config,
+      providerId: 'openai-compatible' as const,
+      id: `r16-strict-subparam-${i}`,
+      baseUrl: 'http://127.0.0.1:19887/v1',
+    }
+    await assert.rejects(probe(cfg), (err: Error) => err.message === 'incompatible_schema')
+    assert.equal(seen.length, 1, `R16 #9 counterexample ${i} MUST NOT retry prompt-only`)
+    assert.ok(seen[0]!.response_format)
+    await assert.rejects(probe(cfg), (err: Error) => err.message === 'incompatible_schema')
+    assert.equal(seen.length, 2)
+    assert.ok(seen[1]!.response_format, `R16 #9 counterexample ${i} MUST NOT poison downgrade cache`)
+    t.mock.restoreAll()
+  }
+  resetTransportCapabilityCaches()
+})

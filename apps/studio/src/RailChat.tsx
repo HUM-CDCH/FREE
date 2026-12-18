@@ -35,11 +35,11 @@ export type RailChatProps = {
   onRegenerate?: () => void
   recordScope?: { value: RecordScope | null; onChange: (scope: RecordScope) => void; disabled?: boolean }
   /** Run extraction, where the workspace offers it. */
-  run?: { start: () => void; available: boolean; unavailableReason: string | null; restartUnavailableReason?: string | null } | null
+  run?: { start: (extractToken?: string) => void; available: boolean; unavailableReason: string | null; restartUnavailableReason?: string | null } | null
   /** The project's workflow, where the workspace knows its project: the guide's view of it, and what its steps do. */
   project?: {
     guide: ProjectGuideInput
-    start: (kind: 'pilot' | 'batch', sourceDocumentIds: readonly string[]) => void
+    start: (kind: 'pilot' | 'batch', sourceDocumentIds: readonly string[], extractToken?: string) => void
     approve: () => void
     /** Stops the project's running Batch Extraction: every member still at work. */
     stopBatch: () => void
@@ -237,11 +237,11 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   // start) the current template runs. Anything else becoming of it drops the request.
   const restartBlockedReason = run?.restartUnavailableReason ?? blocker?.message ?? null
   const restartBlocked = restartBlockedReason !== null
-  const [restartFor, setRestartFor] = useState<string | null>(null)
+  const [restartFor, setRestartFor] = useState<{ id: string; extractToken?: string } | null>(null)
   if (
     restartFor !== null
     && (
-      latest?.extractionId !== restartFor
+      latest?.extractionId !== restartFor.id
       || !['PAUSED', 'FAILED', 'STOPPING', 'STOPPED'].includes(latest.status)
       || restartBlocked
     )
@@ -249,18 +249,25 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     setRestartFor(null)
   }
   const restarted = useRef<string | null>(null)
-  const restartReady = restartFor !== null && latest?.extractionId === restartFor && latest.status === 'STOPPED' && !!run?.available
+  const restartReady = restartFor !== null && latest?.extractionId === restartFor.id && latest.status === 'STOPPED' && !!run?.available
   useEffect(() => {
     // Once per request: the new run replaces the stopped one as the latest, which ends the request.
-    if (!restartReady || !run || restarted.current === restartFor) return
-    restarted.current = restartFor
-    run.start()
+    if (!restartReady || !run || !restartFor || restarted.current === restartFor.id) return
+    restarted.current = restartFor.id
+    if (restartFor.extractToken !== undefined) run.start(restartFor.extractToken)
+    else run.start()
   }, [restartReady, restartFor, run])
 
   // The step a message is sent beside, with its ticks, which a "yes" goes ahead with (ADR 0034).
   const offer = (card: StepCard | null): ChatOffer | null => card && { card, picked: picked ? [...picked] : [] }
 
-  function choose(card: StepCard, option: StepOption, text = '', ticks: ReadonlySet<string> | null = picked, generateToken?: string) {
+  function choose(
+    card: StepCard,
+    option: StepOption,
+    text = '',
+    ticks: ReadonlySet<string> | null = picked,
+    tokens?: { generateToken?: string; extractToken?: string },
+  ) {
     const ids = option.picks && card.picker && ticks ? card.picker.documents.map(({ id }) => id).filter((id) => ticks.has(id)) : []
     if (option.disabled || (option.picks && !pickable(card, ids.length))) return
     // A choice made under another view leaves the view as it is; the next step shows there, folded above the composer.
@@ -292,29 +299,38 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     if (card.key.startsWith('rerun-offer:') && !said) corrections?.dismissRerun?.()
     const act: Record<StepAction, () => void> = {
       generate: () => {
-        if (generateToken !== undefined) onGenerate?.(instructions.text, generateToken)
+        if (tokens?.generateToken !== undefined) onGenerate?.(instructions.text, tokens.generateToken)
         else onGenerate?.(instructions.text)
       },
       'stop-generation': () => schema.cancelGeneration(),
       apply: () => { chat.apply() },
       // The run saves the applied template first, as Run does (ADR 0037); a refused Apply runs nothing.
-      'apply-run': () => { if (chat.apply()) run?.start() },
+      'apply-run': () => {
+        if (chat.apply()) {
+          if (tokens?.extractToken !== undefined) run?.start(tokens.extractToken)
+          else run?.start()
+        }
+      },
       'review-schema': () => onShowView('schema'),
       continue: () => {},
       restart: () => {
         if (!run || restartBlocked) return
         const targetId = latest?.extractionId ?? null
-        setRestartFor(targetId)
+        setRestartFor(
+          targetId
+            ? { id: targetId, ...(tokens?.extractToken !== undefined ? { extractToken: tokens.extractToken } : {}) }
+            : null,
+        )
         const outcome = control?.command('stop')
         if (outcome === false) {
-          setRestartFor((current) => (current === targetId ? null : current))
+          setRestartFor((current) => (current?.id === targetId ? null : current))
         } else if (outcome && typeof (outcome as PromiseLike<boolean | void>).then === 'function') {
           void Promise.resolve(outcome).then(
             (confirmed) => {
-              if (confirmed === false) setRestartFor((current) => (current === targetId ? null : current))
+              if (confirmed === false) setRestartFor((current) => (current?.id === targetId ? null : current))
             },
             () => {
-              setRestartFor((current) => (current === targetId ? null : current))
+              setRestartFor((current) => (current?.id === targetId ? null : current))
             },
           )
         }
@@ -322,7 +338,10 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       discard: chat.discard,
       'scope:records': () => recordScope?.onChange('records'),
       'scope:document': () => recordScope?.onChange('document'),
-      run: () => run?.start(),
+      run: () => {
+        if (tokens?.extractToken !== undefined) run?.start(tokens.extractToken)
+        else run?.start()
+      },
       review: () => onShowView('results'),
       compare: () => {
         if (latest?.previousExtractionId) onCompareWithPrevious?.(latest.previousExtractionId, latest.extractionId)
@@ -338,7 +357,8 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       pilot: () => {
         // The trial on more documents starts: after its review the chat asks for the approval again.
         if (card.key.startsWith('more-trial:')) setMore('ask')
-        project?.start('pilot', ids)
+        if (tokens?.extractToken !== undefined) project?.start('pilot', ids, tokens.extractToken)
+        else project?.start('pilot', ids)
       },
       'more-documents': () => setMore('adding'),
       upload: () => fileInput?.click(),
@@ -502,15 +522,21 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     }
     // A "yes" beside proposed changes saves them, while they are still the ones it was said beside; beside the offered
     // run, it runs.
+    const tokens = request.generateToken || request.extractToken
+      ? {
+          ...(request.generateToken ? { generateToken: request.generateToken } : {}),
+          ...(request.extractToken ? { extractToken: request.extractToken } : {}),
+        }
+      : undefined
     const beside = [correcting, offeredRun].find((card) => card && request.offer?.card.key === card.key)
     if (beside) {
       const lead = beside.options.find(({ tone, disabled }) => tone === 'positive' && !disabled)
-      if (lead) choose(beside, lead)
+      if (lead) choose(beside, lead, '', picked, tokens)
       else appendMessage(NOTHING_TO_CONFIRM_REPLY)
       return
     }
     const confirmed = request.offer && confirmedOption(guide, request.offer.card)
-    if (confirmed) choose(confirmed.card, confirmed.option, '', new Set(request.offer!.picked), request.generateToken)
+    if (confirmed) choose(confirmed.card, confirmed.option, '', new Set(request.offer!.picked), tokens)
     else appendMessage(NOTHING_TO_CONFIRM_REPLY)
   })
   useEffect(() => {

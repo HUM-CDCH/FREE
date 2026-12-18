@@ -294,4 +294,14 @@ test('ProjectChatStore rejects active secrets and Codex login URLs with secret_i
     (err: Error) => err.message === 'secret_in_message',
   )
   assert.equal(chat.list(p.id).length, 2, 'rejected dynamic-key payloads must not write to SQLite')
+
+  // #4: Legitimate instruction pairing a website URL in text and an email address in answer MUST be accepted.
+  const legit = standaloneChat.append(p.id, {
+    kind: 'instruction',
+    text: 'https://example.org',
+    answer: 'editor@example.org',
+  })
+  assert.equal(legit.entry.kind, 'instruction')
+  assert.equal(legit.entry.text, 'https://example.org')
+  assert.equal(legit.entry.answer, 'editor@example.org')
 })

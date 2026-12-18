@@ -77,7 +77,11 @@ export class Engine {
     return this.admissionPins.size
   }
 
-  private buildAdmissionPin(pinned: Target | undefined, explicitConfig?: ModelConfig): AdmissionPin {
+  private buildAdmissionPin(
+    pinned: Target | undefined,
+    explicitConfig?: ModelConfig,
+    codexAccountFingerprint?: string,
+  ): AdmissionPin {
     const snap = explicitConfig ?? (
       pinned && pinned.credential !== 'remembered' ? this.snapshotConnection?.(pinned) : undefined
     )
@@ -85,11 +89,11 @@ export class Engine {
     return {
       ...(initialConfig ? { initialConfig } : {}),
       codexAuthEpoch: this.getCodexAuthEpoch?.() ?? 0,
-      codexAccountPin: {},
+      codexAccountPin: codexAccountFingerprint ? { fingerprint: codexAccountFingerprint } : {},
     }
   }
 
-  private pruneClosedAdmissionPins() {
+  pruneAdmissionPins() {
     for (const id of this.admissionPins.keys()) {
       const row = this.q.db.prepare('SELECT state FROM job WHERE id=?').get(id)
       if (!row || (row.state !== 'queued' && row.state !== 'running')) {
@@ -98,7 +102,18 @@ export class Engine {
     }
   }
 
-  admit(input: Request, initialConfig?: ModelConfig): Job[] {
+  evictConnectionPins(connectionId: string) {
+    for (const id of this.admissionPins.keys()) {
+      const row = this.q.db.prepare(
+        "SELECT j.state, json_extract(s.inputs, '$.target.id') AS targetId FROM job j LEFT JOIN selection s ON s.job=j.id AND s.id=j.selection WHERE j.id=?",
+      ).get(id)
+      if (!row || (row.state !== 'queued' && row.state !== 'running') || row.targetId === connectionId) {
+        this.admissionPins.delete(id)
+      }
+    }
+  }
+
+  admit(input: Request, initialConfig?: ModelConfig, codexAccountFingerprint?: string): Job[] {
     if (this.closing) throw Error('draining')
     const checked = request.safeParse(input)
     if (!checked.success) throw Error('invalid_request')
@@ -140,8 +155,8 @@ export class Engine {
       }
     })
     const jobs = this.q.write(() => inputs.map((selection, i) => this.q.admit(keys[i]!, selection)))
-    this.pruneClosedAdmissionPins()
-    const pin = this.buildAdmissionPin(target, initialConfig)
+    this.pruneAdmissionPins()
+    const pin = this.buildAdmissionPin(target, initialConfig, codexAccountFingerprint)
     for (const job of jobs) this.admissionPins.set(job.id, pin)
     this.schedule()
     return jobs
@@ -157,7 +172,7 @@ export class Engine {
       ...existing.inputs, target: replacement.data, model: replacement.data.model, selectionId: randomUUID(),
     }, confirmedUnknown === true)
     const effectiveTarget = replacement.data ?? (target.safeParse(existing.inputs.target).data)
-    this.pruneClosedAdmissionPins()
+    this.pruneAdmissionPins()
     this.admissionPins.set(id, this.buildAdmissionPin(effectiveTarget, initialConfig))
     this.schedule()
   }
@@ -240,17 +255,21 @@ export class Engine {
   idle() { return this.pump ?? Promise.resolve() }
 
   private async pauseForExit() {
-    const paused = this.q.write(() => {
-      const ids = this.q.db.prepare("SELECT id FROM job WHERE state IN ('queued','running') AND intent='RUN'")
-        .all().map(row => String(row.id))
-      for (const id of ids) this.q.command(id, 'PAUSE')
-      return ids
-    })
-    if (this.active && paused.includes(this.active.id)) this.active.control('PAUSE')
-    await this.idle()
-    if (this.unsaved || this.q.db.prepare("SELECT 1 FROM job WHERE state='running'").get()) {
-      this.unsaved = false
-      throw Error('save_failed')
+    try {
+      const paused = this.q.write(() => {
+        const ids = this.q.db.prepare("SELECT id FROM job WHERE state IN ('queued','running') AND intent='RUN'")
+          .all().map(row => String(row.id))
+        for (const id of ids) this.q.command(id, 'PAUSE')
+        return ids
+      })
+      if (this.active && paused.includes(this.active.id)) this.active.control('PAUSE')
+      await this.idle()
+      if (this.unsaved || this.q.db.prepare("SELECT 1 FROM job WHERE state='running'").get()) {
+        this.unsaved = false
+        throw Error('save_failed')
+      }
+    } finally {
+      this.pruneAdmissionPins()
     }
   }
 

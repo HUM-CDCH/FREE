@@ -36,21 +36,45 @@ export function isUnbilledFailure(error: unknown): boolean {
   return error instanceof Failure && error.unbilled
 }
 
+function unknownContainsSecretOrAuthUrl(value: unknown, key?: string, seen = new Set<object>()): boolean {
+  if (typeof value === 'string') {
+    return containsAuthUrl(value) || Boolean(key && value.includes(key))
+  }
+  if (!value || typeof value !== 'object') return false
+  if (seen.has(value)) return false
+  seen.add(value)
+  if (Array.isArray(value)) return value.some(item => unknownContainsSecretOrAuthUrl(item, key, seen))
+  for (const [k, v] of Object.entries(value)) {
+    if (containsAuthUrl(k) || (key && k.includes(key)) || unknownContainsSecretOrAuthUrl(v, key, seen)) return true
+  }
+  return false
+}
+
 // Scan JSON strings, including field names, overwritten duplicate fields, and truncated strings.
 export function rejectEcho(text: string, key?: string) {
   if (!text) return
-  if (containsAuthUrl(text)) reject()
   if (key && text.includes(key)) reject()
-  if (text.includes('\\')) {
+  const trimmed = text.trim()
+  let parsedOk = false
+  if (trimmed.startsWith('{') || trimmed.startsWith('[') || trimmed.startsWith('"')) {
+    try {
+      const parsed = JSON.parse(text)
+      parsedOk = true
+      if (unknownContainsSecretOrAuthUrl(parsed, key)) reject()
+    } catch { /* truncated or non-JSON text: fall through to raw/token scan */ }
+  }
+  if (!parsedOk && containsAuthUrl(text)) reject()
+  if (text.includes('"')) {
     for (const [, content] of text.matchAll(/"((?:[^"\\]|\\.)*)(?:"|\\?$)/gs)) {
-      if (!content.includes('\\')) continue
-      let decoded: string
-      try { decoded = JSON.parse('"' + content + '"') }
-      catch {
-        decoded = content.replace(/\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g, (_, hex, esc) =>
-          hex ? String.fromCharCode(parseInt(hex, 16))
-            : esc === 'b' ? '\b' : esc === 'f' ? '\f' : esc === 'n' ? '\n'
-              : esc === 'r' ? '\r' : esc === 't' ? '\t' : esc)
+      let decoded = content
+      if (content.includes('\\')) {
+        try { decoded = JSON.parse('"' + content + '"') }
+        catch {
+          decoded = content.replace(/\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g, (_, hex, esc) =>
+            hex ? String.fromCharCode(parseInt(hex, 16))
+              : esc === 'b' ? '\b' : esc === 'f' ? '\f' : esc === 'n' ? '\n'
+                : esc === 'r' ? '\r' : esc === 't' ? '\t' : esc)
+        }
       }
       if (containsAuthUrl(decoded) || (key && decoded.includes(key))) reject()
     }
@@ -87,9 +111,10 @@ const NAMED_NON_MECHANISM_PARAM_RE = new RegExp(
     `\\b(?:parameter|param|field|property|option|argument|setting)\\s+(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:is|are|not\\s+supported|unsupported|disallowed|forbidden|unknown|unrecognized)\\b`,
     `\\b(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:parameter|param|field|property|option|argument|setting)\\s+(?:is|are|not\\s+supported|unsupported|disallowed|forbidden|unknown|unrecognized)\\b`,
     `\\b(?:does\\s+not\\s+support|doesnt\\s+support|cannot\\s+use|cant\\s+use|unsupported|not\\s+supported|not\\s+allowed|not\\s+permitted|unrecognized|unknown|unexpected|invalid|disallows?|disallowed|forbids?|forbidden|rejects?)\\s+(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|keyword)\\b`,
-    `\\b(?:does\\s+not\\s+support|doesnt\\s+support|unsupported|disallows?|forbids?|rejects?)\\s+(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+in\\s+(?:response_format|json_schema)\\b`,
-    `\\b(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|invalid|unknown|unrecognized|disallowed|forbidden|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|cant\\s+be\\s+used)\\s+(?:in|for|on|under|within|by)\\s+(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\b`,
-    `\\b(?:in|for|under|within)\\s+(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\s*[:,]\\s*(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|invalid|unknown|unrecognized|disallowed|forbidden|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|cant\\s+be\\s+used)\\b`,
+    `\\b(?:does\\s+not\\s+support|doesnt\\s+support|unsupported|disallows?|forbids?|rejects?)\\s+(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:in|inside|within)\\s+(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\b`,
+    `\\b(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|invalid|unknown|unrecognized|disallowed|forbidden|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|cant\\s+be\\s+used)\\s+(?:in|inside|for|on|under|within|by)\\s+(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\b`,
+    `\\b(?:(?:in|inside|for|under|within)\\s+)?(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\s*[:,]\\s*(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|invalid|unknown|unrecognized|disallowed|forbidden|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|cant\\s+be\\s+used)\\b`,
+    `\\b(?:response_format|json_schema)\\s+with\\s+(?:(?:the|a|an)\\s+)?(?:(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT}|models?\\b|streaming\\b|stream\\b|tools?\\b|functions?\\b)[A-Za-z_$][A-Za-z0-9_$.-]*\\s*[:=]\\s*[^\\s,.;)]+|(?:strict|schema|nullable|enum|pattern|format|default|const|oneOf|anyOf|allOf|\\$ref|\\$defs|definitions|additionalProperties|patternProperties|minLength|maxLength|minimum|maximum|minItems|maxItems|uniqueItems|required|recursion|recursive|unions?)\\b)`,
   ].join('|'),
   'i',
 )

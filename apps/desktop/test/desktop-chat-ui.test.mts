@@ -59,6 +59,7 @@ const {
   resultsApprovalState,
   runDesktopSchemaGeneration,
   shouldSelectMutatedSchema,
+  stopActiveBatchJobs,
   stoppableActiveBatchJobs,
 } = await import('../ui/Inspector.tsx')
 const {
@@ -68,6 +69,7 @@ const {
   quitWithFlush,
   pinSelectedTemplateId,
   resolveDisplayedSourceRevisionId,
+  resolveLatestDocumentJob,
   runGuardedNavigation,
   selectHistoricalJob,
   shouldGuardJobViewSwitch,
@@ -4864,5 +4866,419 @@ test('Round 15 #2, #9, #12 & #13: generateToken forwarding, Review lock until ad
     pinSelectedTemplateId('schema-new', [], 'schema-new', null),
     'schema-new',
     'newly created pendingCreatedSchemaId is still preserved before refresh includes it',
+  )
+})
+
+test('Round 16 #2, #3, #8 & #11: extractToken forwarding, pre-autosave expectedTarget capture, resilient batch stop on terminal_extraction, and template-scoped latestJob', async () => {
+  const TARGET_A = {
+    id: 'conn-a',
+    provider: 'openai' as const,
+    model: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'session' as const,
+    contextTokens: 32000,
+    maxTokens: 4096,
+  }
+  const TARGET_B = {
+    id: 'conn-b',
+    provider: 'openai-compatible' as const,
+    model: 'llama-3.3',
+    baseUrl: 'https://provider-b.example/v1',
+    credential: 'session' as const,
+    contextTokens: 32000,
+    maxTokens: 4096,
+  }
+
+  // #2 & #3: desktopSchemaChatTransport preserves extractToken on requested replies, captures initiating chat/schema
+  //          targets BEFORE slow autosave, and sends pre-autosave expectedTarget / expectedSchemaTarget even if live
+  //          providers switch to TARGET_B before IPC fires.
+  const EXTRACT_TOKEN_CHAT = '51515151-5151-4515-8515-515151515151'
+  const EXTRACT_TOKEN_EDIT = '62626262-6262-4626-8626-626262626262'
+  let liveChatTarget: typeof TARGET_A | typeof TARGET_B | undefined = TARGET_A
+  let liveSchemaTarget: typeof TARGET_A | typeof TARGET_B | undefined = TARGET_A
+  const chatIpcCalls: Array<{ method: string; params: Record<string, unknown> }> = []
+  const draftDef: SavedSchemaDefinition = {
+    recordDescription: 'Letters',
+    schemaNodes: [{ id: 'f1', name: 'sender', type: 'string' }],
+  }
+  const transport = desktopSchemaChatTransport({
+    projectId: PROJECT_ID,
+    getCurrentSchema: () => draftDef,
+    hasExtraction: () => true,
+    getChatTarget: () => liveChatTarget,
+    getSchemaTarget: () => liveSchemaTarget,
+    invoke: async <T,>(method: string, params?: object): Promise<T> => {
+      chatIpcCalls.push({ method, params: (params ?? {}) as Record<string, unknown> })
+      if (method === 'schemaChat') {
+        return { kind: 'requested', action: 'confirm', focus: null, extractToken: EXTRACT_TOKEN_CHAT } as T
+      }
+      if (method === 'editSchema') {
+        return { status: 'requested', action: 'confirm', focus: null, extractToken: EXTRACT_TOKEN_EDIT } as T
+      }
+      return null as T
+    },
+  })
+
+  // Capture targets BEFORE switching live providers to TARGET_B (simulating slow pre-IPC autosave).
+  const capturedA = transport.captureTargets?.()
+  assert.deepEqual(capturedA, { chat: TARGET_A, schema: TARGET_A })
+  liveChatTarget = TARGET_B
+  liveSchemaTarget = TARGET_B
+
+  const chatRes = await transport.chat(
+    { projectContextId: PROJECT_ID, sourceRepresentationRevisionId: SRC_REV_1 },
+    'yes',
+    new AbortController().signal,
+    'op-r16-chat',
+    [],
+    'Try template on a few documents',
+    capturedA,
+  )
+  assert.deepEqual(chatRes, { kind: 'requested', action: 'confirm', focus: null, extractToken: EXTRACT_TOKEN_CHAT })
+  assert.deepEqual(chatIpcCalls[0]?.params.expectedTarget, TARGET_A)
+
+  const editRes = await transport.edit(
+    { projectContextId: PROJECT_ID, extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1, sourceRepresentationRevisionId: SRC_REV_1 },
+    'yes',
+    new AbortController().signal,
+    'op-r16-edit',
+    [],
+    'Try template on a few documents',
+    false,
+    null,
+    undefined,
+    capturedA,
+  )
+  assert.deepEqual(editRes, { status: 'requested', action: 'confirm', focus: null, extractToken: EXTRACT_TOKEN_EDIT })
+  assert.deepEqual(chatIpcCalls[1]?.params.expectedTarget, TARGET_A)
+  assert.deepEqual(chatIpcCalls[1]?.params.expectedSchemaTarget, TARGET_A)
+
+  // Direct edit omits expectedTarget (uses schema connection directly) and still sends pre-autosave expectedSchemaTarget.
+  await transport.edit(
+    { projectContextId: PROJECT_ID, extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1, sourceRepresentationRevisionId: SRC_REV_1 },
+    'Add field',
+    new AbortController().signal,
+    'op-r16-direct',
+    [],
+    null,
+    true,
+    null,
+    undefined,
+    capturedA,
+  )
+  assert.equal('expectedTarget' in (chatIpcCalls[2]?.params ?? {}), false)
+  assert.deepEqual(chatIpcCalls[2]?.params.expectedSchemaTarget, TARGET_A)
+
+  // If schema target was unassigned at capture time and assigned to B during autosave, edit MUST NOT fall back to live B.
+  liveChatTarget = TARGET_A
+  liveSchemaTarget = undefined
+  const capturedNoSchema = transport.captureTargets?.()
+  liveSchemaTarget = TARGET_B
+  await transport.edit(
+    { projectContextId: PROJECT_ID, extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1, sourceRepresentationRevisionId: SRC_REV_1 },
+    'Refine field',
+    new AbortController().signal,
+    'op-r16-noschema',
+    [],
+    null,
+    false,
+    null,
+    undefined,
+    capturedNoSchema,
+  )
+  assert.deepEqual(chatIpcCalls[3]?.params.expectedTarget, TARGET_A)
+  assert.equal('expectedSchemaTarget' in (chatIpcCalls[3]?.params ?? {}), false)
+
+  // #3: runDesktopSchemaGeneration captures expectedTarget BEFORE awaiting slow schema.prepareUse() autosave!
+  let liveGenTarget = TARGET_A
+  const genSaveGate = Promise.withResolvers<unknown>()
+  const genIpcPayloads: Array<Record<string, unknown>> = []
+  const genRev1: SchemaRevision = {
+    schemaRevisionId: REV_1,
+    extractionSchemaId: SCHEMA_ID,
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    stabilisedAt: null,
+    recordDescription: 'Letters',
+    recordScope: 'records',
+    schemaNodes: [{ id: 'f1', name: 'sender', type: 'string' }],
+  }
+  const genInvoke = async <T,>(method: string, params?: object): Promise<T> => {
+    const p = (params ?? {}) as Record<string, unknown>
+    if (method === 'listSchemaRevisions') return [] as T
+    if (method === 'appendSchemaRevision') return (await genSaveGate.promise) as T
+    if (method === 'generateSchema') {
+      genIpcPayloads.push(p)
+      return { template: { _description: 'Letters', sender: 'string' }, fieldDescriptions: [], sourceCoverage: null } as T
+    }
+    return null as T
+  }
+  const genCtrl = createSchemaEditorController(
+    createDesktopSchemaPersistence({ projectId: PROJECT_ID, initial: genRev1, debounceMs: 60_000, invoke: genInvoke }),
+    { initialDraft: { recordDescription: genRev1.recordDescription, schemaNodes: genRev1.schemaNodes }, initialRevisionNumber: 1, initialExtractableRevisionId: REV_1 },
+  )
+  genCtrl.commit(nodes => [...nodes, { id: 'f2', name: 'date', type: 'string' }], 'Dirty before regenerate')
+  const genPromise = runDesktopSchemaGeneration({
+    schema: genCtrl,
+    projectId: PROJECT_ID,
+    sourceRevisionId: SRC_REV_1,
+    instruction: 'Regenerate',
+    getExpectedTarget: () => liveGenTarget,
+    invoke: genInvoke,
+  })
+  // Switch provider from A to B while prepareUse() is waiting on appendSchemaRevision.
+  liveGenTarget = TARGET_B
+  genSaveGate.resolve({
+    id: REV_2,
+    extractionSchemaId: SCHEMA_ID,
+    revisionNumber: 2,
+    definition: { recordDescription: 'Letters', schemaNodes: [...genRev1.schemaNodes, { id: 'f2', name: 'date', type: 'string' }] },
+    stabilisedAt: null,
+  })
+  await genPromise
+  assert.equal(genIpcPayloads.length, 1)
+  assert.deepEqual(genIpcPayloads[0]?.expectedTarget, TARGET_A)
+  genCtrl.dispose()
+
+  // #3: desktopResultCorrectionsTransport passes both expectedTarget (chat) and expectedSchemaTarget (schema).
+  const corrPayloads: Array<Record<string, unknown>> = []
+  const corrTransport = desktopResultCorrectionsTransport({
+    projectId: PROJECT_ID,
+    getChatTarget: () => TARGET_A,
+    getSchemaTarget: () => TARGET_B,
+    invoke: async <T,>(method: string, params?: object): Promise<T> => {
+      if (method === 'proposeCorrections') {
+        corrPayloads.push((params ?? {}) as Record<string, unknown>)
+        return { reply: 'No changes', corrections: [], dropped: [] } as T
+      }
+      if (method === 'page') {
+        return { version: 1, revision: 0, records: [], values: [], decisionRevisions: {} } as T
+      }
+      return null as T
+    },
+  })
+  await corrTransport.propose(
+    { extractionId: 'ext-r16', snapshotVersion: 1 },
+    'Check record 1',
+    new AbortController().signal,
+    'op-r16-corr',
+    [],
+    'results',
+  )
+  assert.deepEqual(corrPayloads[0]?.expectedTarget, TARGET_A)
+  assert.deepEqual(corrPayloads[0]?.expectedSchemaTarget, TARGET_B)
+
+  // #8: stopActiveBatchJobs continues stopping doc-1 even when doc-2 (earlier in descending order)
+  //     has already completed and throws 'terminal_extraction', and still attempts all jobs before surfacing a real error!
+  const mkBatchJob = (id: string, docId: string): DesktopWorkspaceState['jobs'][number] => ({
+    id,
+    documentId: docId,
+    state: 'running',
+    intent: 'RUN',
+    version: 0,
+    epoch: 1,
+    unknown: 0,
+    error: null,
+    reviewed: false,
+    inputs: {
+      projectId: PROJECT_ID,
+      sourceRevisionId: `src-${docId}`,
+      sourceName: `${docId}.pdf`,
+      schemaRevisionId: REV_1,
+      strategy: 'CATALOG',
+      mode: 'sample',
+      batchId: 'batch-r16',
+      target: TARGET_A,
+    },
+  })
+  const pilotJobsDesc = [mkBatchJob('job-doc-2', 'doc-2'), mkBatchJob('job-doc-1', 'doc-1')]
+  const stoppedIds: string[] = []
+  await stopActiveBatchJobs(pilotJobsDesc, async id => {
+    stoppedIds.push(id)
+    if (id === 'job-doc-2') throw 'terminal_extraction'
+  })
+  assert.deepEqual(stoppedIds, ['job-doc-2', 'job-doc-1'])
+
+  const stoppedIdsRealErr: string[] = []
+  await assert.rejects(
+    () => stopActiveBatchJobs(pilotJobsDesc, async id => {
+      stoppedIdsRealErr.push(id)
+      if (id === 'job-doc-2') throw new Error('ipc_timeout')
+    }),
+    /ipc_timeout/,
+  )
+  assert.deepEqual(stoppedIdsRealErr, ['job-doc-2', 'job-doc-1'])
+
+  // #11: Multi-template project with sole document doc-1: unreviewed trial jobA (template A) + newer completed jobB
+  //      (template B) -> selecting template A scopes latestJob to jobA so nextStep surfaces "Review the trial results"
+  //      instead of stranding both trial-review and pilot guidance!
+  const SCHEMA_A = '77777777-7777-4777-8777-777777777701'
+  const SCHEMA_B = '77777777-7777-4777-8777-777777777702'
+  const REV_A1 = '88888888-8888-4888-8888-888888888801'
+  const REV_B1 = '88888888-8888-4888-8888-888888888802'
+  const soleSource: DesktopWorkspaceState['sources'][number] = {
+    id: SRC_REV_1,
+    documentId: 'doc-sole',
+    name: 'sole.pdf',
+    pages: 2,
+    ocr: false,
+    createdAt: '2026-12-01T00:00:00.000Z',
+  }
+  const schemasAB: DesktopWorkspaceState['schemas'] = [
+    { id: REV_A1, extractionSchemaId: SCHEMA_A, revisionNumber: 1, approved: false, createdAt: '2026-12-01T00:00:00.000Z', definition: {} },
+    { id: REV_B1, extractionSchemaId: SCHEMA_B, revisionNumber: 1, approved: false, createdAt: '2026-12-02T00:00:00.000Z', definition: {} },
+  ]
+  const summaryA = {
+    id: SCHEMA_A,
+    projectContextId: PROJECT_ID,
+    name: 'Template A',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    latestRevisionId: REV_A1,
+    latestRevisionNumber: 1,
+    latestOrigin: 'researcher-edit' as const,
+    latestSummary: 'Initial A',
+    latestCreatedAt: '2026-12-01T00:00:00.000Z',
+    latestStabilisedAt: null,
+    latestFieldCount: 1,
+    hasStabilisedRevision: false,
+    extractionCount: 1,
+  }
+  const jobA: DesktopWorkspaceState['jobs'][number] = {
+    id: 'job-trial-a',
+    documentId: 'doc-sole',
+    state: 'complete',
+    intent: 'RUN',
+    version: 1,
+    epoch: 1,
+    unknown: 0,
+    error: null,
+    reviewed: false,
+    inputs: {
+      projectId: PROJECT_ID,
+      sourceRevisionId: SRC_REV_1,
+      sourceName: 'sole.pdf',
+      schemaRevisionId: REV_A1,
+      strategy: 'CATALOG',
+      mode: 'sample',
+      batchId: 'batch-trial-a',
+      target: TARGET_A,
+    },
+  }
+  const jobB: DesktopWorkspaceState['jobs'][number] = {
+    id: 'job-newer-b',
+    documentId: 'doc-sole',
+    state: 'complete',
+    intent: 'RUN',
+    version: 1,
+    epoch: 1,
+    unknown: 0,
+    error: null,
+    reviewed: false,
+    inputs: {
+      projectId: PROJECT_ID,
+      sourceRevisionId: SRC_REV_1,
+      sourceName: 'sole.pdf',
+      schemaRevisionId: REV_B1,
+      strategy: 'CATALOG',
+      mode: 'single',
+      target: TARGET_A,
+    },
+  }
+  const jobsDesc = [jobB, jobA]
+  const resolvedA = resolveLatestDocumentJob({
+    jobs: jobsDesc,
+    documentId: 'doc-sole',
+    selectedSchemaId: SCHEMA_A,
+    schemas: schemasAB,
+    extractionSchemas: [summaryA],
+  })
+  assert.equal(resolvedA?.id, 'job-trial-a')
+
+  const baseProjSummary: DesktopWorkspaceState['projects'][number]['summary'] = {
+    sourceDocumentCount: 1,
+    extractedSourceDocumentCount: 1,
+    reviewedSourceDocumentCount: 0,
+    staleSourceDocumentCount: 0,
+    extractionCount: 2,
+    pendingExtractionSourceDocumentCount: 0,
+    currentSchemaRevisionId: REV_A1,
+    schemaStabilised: false,
+    currentSchemaRevisionReviewed: false,
+    runningBatch: null,
+    phase: 'pilot',
+  }
+  const projectedA = projectSummaryForTemplate(
+    baseProjSummary,
+    { sources: [soleSource], schemas: schemasAB, jobs: jobsDesc },
+    summaryA,
+  )
+  const guideA = buildDesktopProjectGuide({
+    projectId: PROJECT_ID,
+    sources: [soleSource],
+    jobs: jobsDesc,
+    schemas: schemasAB,
+    extractionSchemas: [summaryA],
+    selectedSchemaId: SCHEMA_A,
+    currentDocumentId: 'doc-sole',
+  })
+  const stepA = nextStep({
+    view: 'editing',
+    generationError: null,
+    readOnly: false,
+    canGenerate: true,
+    asking: false,
+    instructionCount: 0,
+    sourceDocumentName: 'sole.pdf',
+    proposal: null,
+    recordScope: 'records',
+    revision: { id: REV_A1, number: 1, fieldCount: 1 },
+    run: { available: true, unavailableReason: null, restartUnavailableReason: null },
+    control: null,
+    latest: resolvedA ? {
+      extractionId: resolvedA.id,
+      schemaRevisionId: resolvedA.inputs.schemaRevisionId,
+      status: 'COMPLETED',
+      progress: null,
+      toCheck: null,
+    } : null,
+    resultsShown: false,
+    dismissed: new Set(),
+    project: {
+      summary: projectedA,
+      documents: [{ id: 'doc-sole', name: 'sole.pdf' }],
+      currentDocumentId: 'doc-sole',
+      batches: guideA.batches,
+      latest: guideA.latest,
+      roundId: null,
+      busy: false,
+      error: null,
+    },
+  })
+  assert.equal(stepA?.title, 'Review the trial results')
+  assert.equal(stepA?.options[0]?.action, 'review')
+
+  // When template A has NO extraction yet (only jobB exists), latestJob is undefined (NOT jobB),
+  // and an open/running job on template B still surfaces so Pause/Stop controls remain reachable.
+  assert.equal(
+    resolveLatestDocumentJob({
+      jobs: [jobB],
+      documentId: 'doc-sole',
+      selectedSchemaId: SCHEMA_A,
+      schemas: schemasAB,
+      extractionSchemas: [summaryA],
+    }),
+    undefined,
+  )
+  const runningB = { ...jobB, id: 'job-running-b', state: 'running' as const }
+  assert.equal(
+    resolveLatestDocumentJob({
+      jobs: [runningB, jobA],
+      documentId: 'doc-sole',
+      selectedSchemaId: SCHEMA_A,
+      schemas: schemasAB,
+      extractionSchemas: [summaryA],
+    })?.id,
+    'job-running-b',
   )
 })

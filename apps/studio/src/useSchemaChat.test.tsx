@@ -1417,3 +1417,132 @@ it('threads generateToken from chat confirmation and supports recordDescription-
   await waitFor(() => expect(savedDefs).toHaveLength(2))
   expect(savedDefs[1]).toEqual({ recordDescription: 'One parish household record.', fields: ['sender', 'parish'] })
 })
+
+it('threads extractToken from chat confirmation and captures initiating targets before slow pre-IPC autosave (Round 16 #2 & #3)', async () => {
+  const EXTRACT_TOKEN_EDIT = '16161616-1616-4161-8161-161616161616'
+  const EXTRACT_TOKEN_ASK = '26262626-2626-4262-8262-262626262626'
+
+  // 1. #3 + #2 (post-schema send): captureTargets() runs synchronously BEFORE slow requestModelEdit() autosave,
+  //    so changing the live provider mid-autosave STILL sends the pre-autosave snapshot to transport.edit(),
+  //    and response.extractToken propagates onto heard.extractToken!
+  const initial: SchemaRevision = {
+    schemaRevisionId: 'rev-1',
+    extractionSchemaId: 'schema-1',
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-11-10T00:00:00.000Z',
+    recordDescription: 'Letters',
+    recordScope: 'records',
+    schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' }],
+    stabilisedAt: null,
+  }
+  const autosaveGate = Promise.withResolvers<SchemaRevision>()
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1',
+    initial,
+    debounceMs: 60_000,
+    append: async () => autosaveGate.promise,
+    initialize: async () => initial,
+    listRevisions: async () => [],
+    getRevision: async () => initial,
+  }), { initialDraft: initial, initialRevisionNumber: 1, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+
+  let activeProvider = 'provider-A'
+  const editMock = vi.fn(async () => ({
+    status: 'requested' as const,
+    action: 'confirm' as const,
+    focus: null,
+    extractToken: EXTRACT_TOKEN_EDIT,
+  }))
+  const transport: SchemaChatTransport = {
+    captureTargets: vi.fn(() => ({ chat: activeProvider, schema: activeProvider })),
+    chat: vi.fn(async () => ({ kind: 'answer' as const, answer: 'ok' })),
+    edit: editMock,
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: { list: vi.fn(async () => []), append: vi.fn(async () => {}), clear: vi.fn(async () => {}) },
+  }
+  const hook = renderHook(() =>
+    useSchemaChat({
+      schema,
+      sourceRepresentationId: 'rep-A',
+      scope: { projectContextId: 'project-1', sourceDocumentId: 'doc-A', name: 'a.pdf' },
+      transport,
+    }),
+  )
+  await waitFor(() => expect(transport.projectChat!.list).toHaveBeenCalledOnce())
+
+  // Make the template dirty so send() awaits schema.requestModelEdit() -> slow append().
+  act(() => {
+    schema.commit(nodes => [...nodes, { id: 'date', name: 'date', type: 'string' }], 'Add date')
+  })
+  expect(schema.snapshot().save?.status).toBe('dirty')
+
+  let sending!: Promise<void>
+  act(() => {
+    sending = hook.result.current.send('yes', null)
+  })
+  // captureTargets() MUST have run synchronously BEFORE autosave resolves.
+  expect(transport.captureTargets).toHaveBeenCalledOnce()
+  expect(editMock).not.toHaveBeenCalled()
+
+  // Switch live provider to provider-B while autosave is still pending.
+  activeProvider = 'provider-B'
+  await act(async () => {
+    autosaveGate.resolve({
+      ...initial,
+      schemaRevisionId: 'rev-2',
+      revisionNumber: 2,
+      schemaNodes: [...initial.schemaNodes, { id: 'date', name: 'date', type: 'string' }],
+    })
+    await sending
+  })
+
+  expect(editMock).toHaveBeenCalledOnce()
+  // 10th arg (index 9) carries the pre-autosave provider-A snapshot, NOT provider-B!
+  expect((editMock.mock.calls as unknown[][])[0]?.[9]).toEqual({ chat: 'provider-A', schema: 'provider-A' })
+  // #2: heard.extractToken is propagated from edit()'s 'requested' reply.
+  expect(hook.result.current.heard).toMatchObject({ action: 'confirm', extractToken: EXTRACT_TOKEN_EDIT })
+
+  // 2. #2 + #3 (pre-schema ask): forwards capturedTargets to transport.chat() and extractToken to heard.extractToken.
+  const emptySchema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1',
+    initial: null,
+    debounceMs: 0,
+    append: async () => { throw new Error('unused') },
+    initialize: async () => { throw new Error('unused') },
+    listRevisions: async () => [],
+    getRevision: async () => { throw new Error('unused') },
+  }), {})
+  controllers.push(emptySchema)
+  const chatMock = vi.fn(async () => ({
+    kind: 'requested' as const,
+    action: 'confirm' as const,
+    focus: null,
+    extractToken: EXTRACT_TOKEN_ASK,
+  }))
+  const preTransport: SchemaChatTransport = {
+    captureTargets: vi.fn(() => ({ chat: 'provider-A', schema: 'provider-A' })),
+    chat: chatMock,
+    edit: vi.fn(async () => ({ status: 'declined' as const })),
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: { list: vi.fn(async () => []), append: vi.fn(async () => {}), clear: vi.fn(async () => {}) },
+  }
+  const preHook = renderHook(() =>
+    useSchemaChat({
+      schema: emptySchema,
+      sourceRepresentationId: 'rep-A',
+      scope: { projectContextId: 'project-1', sourceDocumentId: 'doc-A', name: 'a.pdf' },
+      transport: preTransport,
+    }),
+  )
+  await waitFor(() => expect(preTransport.projectChat!.list).toHaveBeenCalledOnce())
+  await act(async () => {
+    await preHook.result.current.ask('yes', null)
+  })
+  expect(chatMock).toHaveBeenCalledOnce()
+  expect((chatMock.mock.calls as unknown[][])[0]?.[6]).toEqual({ chat: 'provider-A', schema: 'provider-A' })
+  expect(preHook.result.current.heard).toMatchObject({ action: 'confirm', extractToken: EXTRACT_TOKEN_ASK })
+})

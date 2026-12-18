@@ -28,6 +28,7 @@ export const schemaChatReplySchema = z.discriminatedUnion('kind', [
     focus: z.string().nullable(),
     correctionToken: z.string().min(1).optional(),
     generateToken: z.string().min(1).optional(),
+    extractToken: z.string().min(1).optional(),
   }).strict(),
 ])
 export type SchemaChatReply = z.infer<typeof schemaChatReplySchema>

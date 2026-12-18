@@ -12,6 +12,8 @@ import { Engine } from '../src/engine.ts'
 import { Library } from '../src/library.ts'
 import { PROJECT_CHAT_TEXT_LIMIT, ProjectChatStore } from '../src/project-chat.ts'
 import { Reviews, tables as reviewsDdl } from '../src/reviews.ts'
+import { Workspace } from '../src/workspace.ts'
+import { render } from '../src/export.ts'
 import { definition, fixture, legacyFixture } from './archive.mts'
 import { reading } from './reading.mts'
 import { CURRENT_VERSION, migrate, backup, restore } from '../src/archive.ts'
@@ -740,9 +742,11 @@ test('automatic pre-upgrade backup and v3→v4 migration scrub auth URLs from le
   const revJson = JSON.stringify(migratedRev.definition)
   assert.equal(revJson.includes('auth.openai.com'), false, 'migrated schema_revision must not retain Codex auth URLs')
   assert.equal(revJson.includes('researcher:topsecret'), false, 'migrated schema_revision must not retain basic-auth URLs')
-  assert.equal(migratedRev.definition.schemaNodes[0]!.description, undefined)
+  assert.match(migratedRev.definition.schemaNodes[0]!.description ?? '', /^See \[redacted-url:[0-9a-f]{8}\]$/)
   assert.match(migratedRev.definition.schemaNodes[1]!.name, /^Redacted field [0-9a-f]{8}$/)
-  assert.equal(migratedRev.definition.schemaNodes[2]!.allowedValues, undefined, 'allowedValues < 2 entries dropped to remain valid')
+  assert.equal(migratedRev.definition.schemaNodes[2]!.allowedValues?.length, 2)
+  assert.equal(migratedRev.definition.schemaNodes[2]!.allowedValues?.[0], 'open')
+  assert.match(migratedRev.definition.schemaNodes[2]!.allowedValues?.[1] ?? '', /^bad \[redacted-url:[0-9a-f]{8}\]$/)
 
   // 3. Subsequent manual v4 backup also contains ZERO auth URLs and preserves job reference.
   const v4Backup = join(parent, 'manual-v4-backup')
@@ -970,7 +974,7 @@ test('v3→v4 migration and backups scrub auth URLs deterministically across par
   const reviewedPage = migratedReviews.read(job.id, 2)
   assert.equal(reviewedPage.values[0]!.fieldId, redactedFieldId)
   assert.equal(reviewedPage.values[0]!.node.id, redactedFieldId)
-  assert.equal(reviewedPage.values[0]!.node.description, undefined)
+  assert.match(reviewedPage.values[0]!.node.description ?? '', /^Read via \[redacted-url:[0-9a-f]{8}\]$/)
   assert.equal(reviewedPage.values[0]!.historicalCorrection, null)
   assert.equal(reviewedPage.values[0]!.correction?.decision.action, 'EDITED')
   assert.equal(String(reviewedPage.values[0]!.correction?.decision.value).includes('auth.openai.com'), false)
@@ -1320,11 +1324,18 @@ test('v3→v4 migration and backups scrub Unicode-escaped project names (#4), pr
     assert.equal(mDescV2.correction, null, `${label}: v1 approval MUST NOT reactivate when destructive description deletion collides`)
     assert.ok(mDescV2.historicalCorrection, `${label}: v1 desc approval retained as historicalCorrection`)
 
-    // Historical v1 URL value stays distinct from v2 and preserves its v1 approval!
+    // Historical v1 URL AND description values stay distinct from v2 and preserve BOTH active v1 approvals (#5)!
     const page1 = checkReviews.read(job.id, 1)
     const mUrlV1 = page1.values.find(v => v.id === 'val-url-change')!
+    const mDescV1 = page1.values.find(v => v.id === 'val-desc-change')!
     assert.notEqual(mUrlV1.modelValue, mUrlV2.modelValue, `${label}: distinct URLs produce distinct redacted tokens`)
-    assert.equal(mUrlV1.correction?.decision.action, 'APPROVED', `${label}: v1 approval remains intact on checkpoint 1`)
+    assert.equal(mUrlV1.correction?.decision.action, 'APPROVED', `${label}: v1 URL approval remains active on checkpoint 1`)
+    assert.equal(mUrlV1.historicalCorrection, null, `${label}: v1 URL approval is active, not historical, on checkpoint 1`)
+    assert.notEqual(mDescV1.node.description, mDescV2.node.description, `${label}: distinct description URLs stay distinct (#5)`)
+    assert.match(mDescV1.node.description ?? '', /^Read from \[redacted-url:[0-9a-f]{8}\]$/)
+    assert.match(mDescV2.node.description ?? '', /^Read from \[redacted-url:[0-9a-f]{8}\]$/)
+    assert.equal(mDescV1.correction?.decision.action, 'APPROVED', `${label}: v1 description approval remains active on checkpoint 1 (#5)`)
+    assert.equal(mDescV1.historicalCorrection, null, `${label}: v1 description approval is active, not historical, on checkpoint 1 (#5)`)
   }
 
   verifyMigrated(migratedDb, migratedDefs, migratedReviews, 'active v4')
@@ -1344,6 +1355,253 @@ test('v3→v4 migration and backups scrub Unicode-escaped project names (#4), pr
     migrate(restoredDb)
     const rq = new Queue(restoredDb)
     verifyMigrated(restoredDb, new DefinitionStore(rq), new Reviews(rq), 'restored backup')
+  } finally {
+    restoredDb.close()
+  }
+})
+
+test('Round 16 scrubbing preserves website+email project_chat rows (#4), isolates sibling nested field collisions (#6), and keeps legacy auth-endpoint selections openable in Workspace.state (#7)', async (t) => {
+  let live: ReturnType<typeof access> | undefined
+  t.after(() => live?.close())
+  const legacy = legacyFixture(t, 3)
+  const { db, q, file, root, parse } = legacy
+  const parent = dirname(root)
+
+  const colUrl = 'https://alice:secret@example.org'
+  const baseTag = createHash('sha256').update('free-redacted-field-name:' + colUrl).digest('hex').slice(0, 8)
+  const unsuffixedName = `Redacted field ${baseTag}`
+  const suffixedName = `${unsuffixedName} 2`
+  const firstChildId = 'first-tainted-child-id'
+  const secondChildId = 'second-tainted-child-id'
+  const authBaseUrl = 'https://auth.openai.com/codex/device'
+
+  db.exec(reviewsDdl)
+  db.exec(connectionsDdl)
+  const p = legacy.createProject('Sibling Scopes & Auth Endpoint')
+  const s1 = await legacy.importPDF(p.id, file)
+
+  // #6: Wrapper object with TWO sibling child objects ("first" and "second") sharing the SAME tainted child name,
+  // where ONLY "second" also contains a legitimate field named `Redacted field <baseTag>`!
+  const wrapperField = {
+    id: 'obj-wrapper',
+    name: 'wrapper',
+    type: 'object' as const,
+    children: [
+      {
+        id: 'obj-first',
+        name: 'first',
+        type: 'object' as const,
+        children: [
+          { id: firstChildId, name: colUrl, type: 'string' as const },
+        ],
+      },
+      {
+        id: 'obj-second',
+        name: 'second',
+        type: 'object' as const,
+        children: [
+          { id: secondChildId, name: colUrl, type: 'string' as const },
+          { id: 'col-legit', name: unsuffixedName, type: 'string' as const },
+        ],
+      },
+    ],
+  }
+  const nestedDef = {
+    recordScope: 'document' as const,
+    recordDescription: 'Nested sibling scope record',
+    schemaNodes: [wrapperField],
+  }
+  const savedRev = legacy.saveLegacySchema(p.id, nestedDef, 1)
+
+  // #7: Legacy connection & job selection whose target.baseUrl is the queryless Codex device auth URL!
+  const legacyTarget = {
+    id: randomUUID(),
+    provider: 'openai-compatible' as const,
+    model: 'legacy-model',
+    baseUrl: authBaseUrl,
+    contextTokens: 32_768,
+    maxTokens: 4_096,
+    credential: 'none' as const,
+  }
+  db.prepare('INSERT INTO connection VALUES(?,?,?,?)').run(root, legacyTarget.id, JSON.stringify(legacyTarget), 'active')
+  db.prepare('INSERT INTO assignment VALUES(?,?,?)').run(root, 'extract', legacyTarget.id)
+
+  const run = reading('article')
+  const selectionId = randomUUID()
+  const inputs = {
+    ...run.inputs,
+    projectId: p.id,
+    sourceRevisionId: s1.id,
+    documentId: s1.documentId,
+    sourceName: s1.name,
+    sourceSha256: s1.sha256,
+    sourceDigest: s1.digest,
+    generation: s1.generation,
+    incompletePages: [],
+    schemaRevisionId: savedRev.id,
+    schema: nestedDef,
+    selectionId,
+    target: legacyTarget,
+    model: legacyTarget.model,
+    strategy: 'ARTICLE',
+    mode: 'single',
+  }
+  const job = q.admit(randomUUID(), inputs)
+  const claimed = q.claim()!
+  const baseVal = run.snapshot.values[0]
+  const wrapperVal = {
+    ...baseVal,
+    id: 'val-nested-siblings',
+    path: ['records', 0, 'wrapper'],
+    selectionId,
+    schemaRevisionId: savedRev.id,
+    fieldId: wrapperField.id,
+    node: wrapperField,
+    modelValue: {
+      first: { [colUrl]: null },
+      second: { [colUrl]: 'Second Tainted Cell', [unsuffixedName]: 'Second Benign Cell' },
+    },
+    evidence: [],
+    disagreement: [
+      {
+        path: ['obj-first', firstChildId],
+        alternatives: [
+          { value: 'First Opt A', segments: ['s1'] },
+          { value: 'First Opt B', segments: ['s2'] },
+        ],
+      },
+    ],
+    check: {
+      protocol: 2 as const,
+      judgments: [
+        { technique: 'token' as const, path: ['records', 0, 'wrapper', 'second', colUrl], status: 'ok' as const, label: 1 as const },
+      ],
+    },
+  }
+  q.publish(
+    claimed,
+    1,
+    {
+      snapshot: {
+        ...run.snapshot,
+        coverage: { ...run.snapshot.coverage, sourceGeneration: s1.generation, processingComplete: false },
+        values: [wrapperVal],
+      },
+      answers: {},
+    },
+    false,
+  )
+  const legacyReviews = new Reviews(q)
+  legacyReviews.decide(job.id, 1, 0, 'val-nested-siblings', {
+    action: 'APPROVED',
+    choices: [{ path: ['obj-first', firstChildId], value: 'First Opt A' }],
+  })
+  q.command(job.id, 'PAUSE')
+  q.finish(claimed)
+  db.close()
+
+  // Trigger v3→v4 migration + automatic pre-upgrade backup.
+  let migratedDb!: DatabaseSync
+  let migratedQ!: Queue
+  let migratedDefs!: DefinitionStore
+  let migratedReviews!: Reviews
+  let migratedChat!: ProjectChatStore
+  const app = access(root, (openedDb, profile) => {
+    migratedDb = openedDb
+    migratedQ = new Queue(openedDb)
+    migratedDefs = new DefinitionStore(migratedQ)
+    migratedReviews = new Reviews(migratedQ)
+    migratedChat = new ProjectChatStore(migratedQ)
+    const lib = new Library(migratedQ, profile, parse)
+    const conns = new Connections(migratedQ, profile, async () => { throw Error('missing') })
+    const eng = new Engine(migratedQ, lib, async () => { throw Error('unused') })
+    const ws = new Workspace(migratedQ, lib, conns, eng, migratedReviews, async () => {}, render, async () => ({ ready: true }))
+    return (method, params) => (method === 'prepareExit' ? Promise.resolve(false) : ws.call(method, params))
+  })
+  live = app
+  assert.equal((await app.call('archive', {})).recovery, false)
+
+  // #4: Append legitimate website+email instruction row to v4 project_chat, then take a manual backup -> row MUST survive!
+  migratedChat.append(p.id, { kind: 'instruction', text: 'https://example.org', answer: 'editor@example.org' })
+  // Also directly insert a genuine credentialed row to prove real leaks are still deleted on backup.
+  migratedDb.prepare('INSERT INTO project_chat(id,projectId,entry,createdAt) VALUES(?,?,?,?)').run(
+    randomUUID(),
+    p.id,
+    JSON.stringify({ kind: 'instruction', text: 'https://mallory:secret@evil.example', answer: 'ok' }),
+    new Date().toISOString(),
+  )
+  const manualBackupDir = join(parent, 'r16-manual-backup')
+  await app.call('backup', { destination: manualBackupDir })
+
+  // Verify pre-upgrade and manual backup raw SQLite bytes have ZERO auth URLs.
+  const copies = readdirSync(parent).filter((n) => n.startsWith('FREE-'))
+  assert.equal(copies.length, 1)
+  const preUpgradeBackupDir = join(parent, copies[0]!)
+  for (const dir of [preUpgradeBackupDir, manualBackupDir]) {
+    const rawBytes = readFileSync(join(dir, 'archive.sqlite'))
+    assert.equal(rawBytes.includes('alice:secret'), false)
+    assert.equal(rawBytes.includes('mallory:secret'), false)
+    assert.equal(rawBytes.includes('auth.openai.com'), false)
+  }
+
+  // #7: Active Workspace.state({ projectId }) succeeds cleanly with redacted inert baseUrl and stopped job!
+  const activeState = await app.call('state', { projectId: p.id }) as any
+  assert.equal(activeState.jobs.length, 1)
+  assert.equal(activeState.jobs[0].state, 'stopped')
+  assert.equal(activeState.jobs[0].inputs.target.baseUrl, 'https://redacted.invalid')
+
+  const verifyNested = (checkDb: DatabaseSync, checkDefs: DefinitionStore, checkReviews: Reviews, label: string) => {
+    verifyCheckpoints(checkDb)
+    // #6: Schema preserves UNSUFFIXED name in "first" and SUFFIXED name in "second"!
+    const rev = checkDefs.getSchemaRevision(savedRev.id)
+    const firstChildren = rev.definition.schemaNodes[0]!.children![0]!.children!
+    const secondChildren = rev.definition.schemaNodes[0]!.children![1]!.children!
+    assert.equal(firstChildren[0]!.name, unsuffixedName, `${label}: first sibling keeps unsuffixed name`)
+    assert.equal(secondChildren[0]!.name, suffixedName, `${label}: second colliding sibling gets suffix 2`)
+    assert.equal(secondChildren[1]!.name, unsuffixedName, `${label}: second benign sibling keeps original name`)
+
+    // Reviews.read() validates durableValueSchema (including disagreement in first & check.judgments in second) cleanly!
+    const page = checkReviews.read(job.id, 1)
+    const val = page.values[0]!
+    const mv = val.modelValue as { first: Record<string, unknown>; second: Record<string, unknown> }
+    assert.equal(Object.hasOwn(mv.first, unsuffixedName), true, `${label}: first.modelValue matches first schema name`)
+    assert.equal(Object.hasOwn(mv.first, suffixedName), false, `${label}: first.modelValue NOT polluted by second's suffix`)
+    assert.equal(mv.first[unsuffixedName], null)
+    assert.equal(mv.second[suffixedName], 'Second Tainted Cell', `${label}: second.modelValue uses suffixed name`)
+    assert.equal(mv.second[unsuffixedName], 'Second Benign Cell', `${label}: second benign cell preserved`)
+    assert.deepEqual(val.check?.judgments[0]?.path, ['records', 0, 'wrapper', 'second', suffixedName])
+    assert.equal(val.correction?.decision.action, 'APPROVED', `${label}: disagreement approval stays attached`)
+    const approvedVal = val.correction?.decision.value as { first: Record<string, unknown>; second: Record<string, unknown> }
+    assert.equal(approvedVal.first[unsuffixedName], 'First Opt A', `${label}: correction.decision.value first uses unsuffixed name`)
+    assert.equal(approvedVal.second[suffixedName], 'Second Tainted Cell', `${label}: correction.decision.value second uses suffixed name`)
+  }
+
+  verifyNested(migratedDb, migratedDefs, migratedReviews, 'active v4')
+  app.close()
+  live = undefined
+
+  // Restore manual backup and verify #4 (website+email chat row survived, real leak deleted), #6, and #7 (Workspace.state opens)!
+  const restoredDir = join(parent, 'r16-restored-backup')
+  restore(manualBackupDir, restoredDir)
+  const restoredDb = new DatabaseSync(join(restoredDir, 'archive.sqlite'))
+  try {
+    migrate(restoredDb)
+    const rq = new Queue(restoredDb)
+    const rLib = new Library(rq, restoredDir, parse)
+    const rConns = new Connections(rq, restoredDir, async () => { throw Error('missing') })
+    const rEng = new Engine(rq, rLib, async () => { throw Error('unused') })
+    const rRev = new Reviews(rq)
+    const rChat = new ProjectChatStore(rq)
+    const rWs = new Workspace(rq, rLib, rConns, rEng, rRev, async () => {}, render, async () => ({ ready: true }))
+
+    verifyNested(restoredDb, new DefinitionStore(rq), rRev, 'restored backup')
+    const restoredChat = rChat.list(p.id)
+    assert.equal(restoredChat.length, 1, 'legitimate website+email instruction MUST survive backup while real leak is deleted (#4)')
+    assert.deepEqual(restoredChat[0]!.entry, { kind: 'instruction', text: 'https://example.org', answer: 'editor@example.org' })
+
+    const restoredState = await rWs.call('state', { projectId: p.id }) as any
+    assert.equal(restoredState.jobs[0].state, 'stopped')
+    assert.equal(restoredState.jobs[0].inputs.target.baseUrl, 'https://redacted.invalid')
   } finally {
     restoredDb.close()
   }

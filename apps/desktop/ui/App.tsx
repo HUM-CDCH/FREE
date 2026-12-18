@@ -26,11 +26,14 @@ import {
   explain,
   explainDesktopError,
   hasOpenJob,
+  jobControls,
   jobStatus,
   providers,
   sameTarget,
   useSession,
+  type DesktopExtractionSchemaSummary,
   type DesktopJobSummary,
+  type DesktopSchemaRecord,
   type DesktopWorkspaceState,
   type Work,
 } from './session.ts'
@@ -591,6 +594,42 @@ function Consent({ send, close }: { send: Extract<Send, { kind: 'resume' }>; clo
  * targeting the active source revision is in flight OR a newly admitted job for this document has not
  * yet arrived in `state.jobs` (preventing fallback `shown = job ?? latestJob` from exposing the old run).
  */
+/**
+ * Resolves the active document's latest extraction scoped to the currently selected template
+ * so multi-template projects keep trial-review and pilot guidance aligned with the selected template.
+ * Keeps any open (non-terminal) extraction on this document surfaced so Pause/Resume/Stop controls
+ * stay reachable while blocking new runs; otherwise returns the newest extraction for `selectedSchemaId`
+ * (falling back to global latest only when `selectedSchemaId === null`).
+ */
+export function resolveLatestDocumentJob(options: {
+  jobs: readonly DesktopJobSummary[]
+  documentId: string
+  selectedSchemaId: string | null
+  schemas: readonly DesktopSchemaRecord[]
+  extractionSchemas?: readonly DesktopExtractionSchemaSummary[]
+}): DesktopJobSummary | undefined {
+  const { jobs, documentId, selectedSchemaId, schemas, extractionSchemas = [] } = options
+  const docJobs = jobs.filter(j => j.documentId === documentId)
+  if (docJobs.length === 0) return undefined
+  if (selectedSchemaId === null) return docJobs[0]
+  const openAny = docJobs.find(j => !jobControls(j).terminal)
+  if (openAny) return openAny
+  const selectedRevisionIds = new Set([
+    ...schemas
+      .filter(s => (s.extractionSchemaId ?? s.id) === selectedSchemaId)
+      .map(s => s.id),
+    ...extractionSchemas
+      .filter(s => s.id === selectedSchemaId)
+      .map(s => s.latestRevisionId)
+      .filter((id): id is string => Boolean(id)),
+  ])
+  return docJobs.find(j =>
+    j.extractionSchemaId != null
+      ? j.extractionSchemaId === selectedSchemaId
+      : selectedRevisionIds.has(j.inputs.schemaRevisionId),
+  )
+}
+
 export function isReviewLockedForAdmission(options: {
   activeSourceRevisionId: string | undefined
   activeDocumentId: string | undefined
@@ -797,7 +836,15 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   }
 
   const source = sources.find(s => s.documentId === documentId)
-  const latest = source ? jobs.find(j => j.documentId === source.documentId) : undefined
+  const latest = source
+    ? resolveLatestDocumentJob({
+        jobs,
+        documentId: source.documentId,
+        selectedSchemaId,
+        schemas,
+        extractionSchemas: data.extractionSchemas,
+      })
+    : undefined
   const job = jobId ? jobs.find(j => j.id === jobId) : latest
   useEffect(() => {
     const pending = pendingAdmittedJobRef.current
@@ -884,8 +931,10 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     schemaRevisionId: string,
     sourceRevisionIds: readonly string[],
     originOverride?: NavLocationSnapshot,
+    extractToken?: string,
+    expectedTargetOverride?: Target,
   ): Promise<string | undefined> {
-    const target = destination(data, 'extract')
+    const target = expectedTargetOverride ?? destination(data, 'extract')
     if (!target) throw Error('connection_missing')
     const previousShownJobId = job?.id ?? latest?.id
     markAdmittingSources(sourceRevisionIds, 1)
@@ -904,6 +953,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
         schemaId: schemaRevisionId,
         sourceIds: [...sourceRevisionIds],
         target,
+        ...(extractToken ? { extractToken } : {}),
       })
       const matched = source ? batchJobForSource(sourceRevisionIds, ids, source.id) : undefined
       const selectedJobId = await commitAdmittedJobSelection({

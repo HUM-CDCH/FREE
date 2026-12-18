@@ -137,15 +137,28 @@ export function desktopSchemaChatTransport(options: {
   projectId: string
   getCurrentSchema: () => SavedSchemaDefinition | null
   hasExtraction: () => boolean
+  getChatTarget?: () => Target | undefined
+  getSchemaTarget?: () => Target | undefined
   projectChat?: ProjectChatTransport
   invoke?: DesktopInvoke
 }): SchemaChatTransport {
   const invoke = options.invoke ?? call
+  const hasTargetGetters = Boolean(options.getChatTarget || options.getSchemaTarget)
   return {
     disableRecovery: true,
     projectChat: options.projectChat ?? desktopProjectChatTransport(invoke),
-    async chat(context, message, signal, operationId, history, offer) {
+    ...(hasTargetGetters
+      ? {
+          captureTargets: () => ({
+            chat: options.getChatTarget?.(),
+            schema: options.getSchemaTarget?.(),
+          }),
+        }
+      : {}),
+    async chat(context, message, signal, operationId, history, offer, capturedTargets) {
       const currentSchema = options.getCurrentSchema()
+      const captured = capturedTargets as { chat?: Target; schema?: Target } | undefined
+      const expectedTarget = captured !== undefined ? captured.chat : options.getChatTarget?.()
       const raw = await runCancellableOperation(invoke, operationId, signal, () =>
         invoke<unknown>('schemaChat', {
           projectId: context.projectContextId || options.projectId,
@@ -155,14 +168,20 @@ export function desktopSchemaChatTransport(options: {
           ...(currentSchema ? { currentSchema } : {}),
           hasExtraction: options.hasExtraction(),
           ...(offer ? { offer } : {}),
+          ...(expectedTarget ? { expectedTarget } : {}),
           operationId,
         }),
       )
       return schemaChatReplySchema.parse(raw) as SchemaChatReply
     },
-    async edit(context, instruction, signal, operationId, history, offer, direct, where, editToken) {
+    async edit(context, instruction, signal, operationId, history, offer, direct, where, editToken, capturedTargets) {
       const currentSchema = options.getCurrentSchema()
       if (!currentSchema) throw new Error('No template is open to edit.')
+      const captured = capturedTargets as { chat?: Target; schema?: Target } | undefined
+      const expectedTarget = !direct
+        ? (captured !== undefined ? captured.chat : options.getChatTarget?.())
+        : undefined
+      const expectedSchemaTarget = captured !== undefined ? captured.schema : options.getSchemaTarget?.()
       const raw = await runCancellableOperation(invoke, operationId, signal, () =>
         invoke<unknown>('editSchema', {
           projectId: context.projectContextId || options.projectId,
@@ -176,6 +195,8 @@ export function desktopSchemaChatTransport(options: {
           direct: Boolean(direct),
           ...(where ? { where } : {}),
           ...(editToken ? { editToken } : {}),
+          ...(expectedTarget ? { expectedTarget } : {}),
+          ...(expectedSchemaTarget ? { expectedSchemaTarget } : {}),
           operationId,
         }),
       )
@@ -235,11 +256,15 @@ export function normalizeResultCorrectionProposal(
 
 export function desktopResultCorrectionsTransport(options: {
   projectId: string
+  getChatTarget?: () => Target | undefined
+  getSchemaTarget?: () => Target | undefined
   invoke?: DesktopInvoke
 }): ResultCorrectionsTransport {
   const invoke = options.invoke ?? call
   return {
     async propose(target, message, signal, operationId, history, view, correctionToken) {
+      const expectedTarget = options.getChatTarget?.()
+      const expectedSchemaTarget = options.getSchemaTarget?.()
       const raw = await runCancellableOperation(invoke, operationId, signal, () =>
         invoke<unknown>('proposeCorrections', {
           projectId: options.projectId,
@@ -249,6 +274,8 @@ export function desktopResultCorrectionsTransport(options: {
           history,
           ...(view ? { view } : {}),
           ...(correctionToken ? { correctionToken } : {}),
+          ...(expectedTarget ? { expectedTarget } : {}),
+          ...(expectedSchemaTarget ? { expectedSchemaTarget } : {}),
           operationId,
         }),
       )
@@ -361,6 +388,7 @@ export async function desktopGenerateSchema(
     baseRevisionId?: string
     recordScope?: RecordScope | null
     generateToken?: string
+    expectedTarget?: Target
     operationId: string
     signal?: AbortSignal
   },
@@ -382,6 +410,7 @@ export async function desktopGenerateSchema(
       ...(params.baseRevisionId ? { baseRevisionId: params.baseRevisionId } : {}),
       ...(params.recordScope ? { recordScope: params.recordScope } : {}),
       ...(params.generateToken ? { generateToken: params.generateToken } : {}),
+      ...(params.expectedTarget ? { expectedTarget: params.expectedTarget } : {}),
       operationId: params.operationId,
     }),
   )

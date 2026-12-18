@@ -22,6 +22,7 @@ export type SchemaChatTransport = {
     operationId: string,
     history: ChatHistory,
     offer: string | null,
+    capturedTargets?: unknown,
   ) => Promise<SchemaChatReply>
   edit: (
     context: SchemaModelContext,
@@ -33,7 +34,10 @@ export type SchemaChatTransport = {
     direct: boolean,
     where: ChatWhere | null,
     editToken?: string,
+    capturedTargets?: unknown,
   ) => Promise<SchemaEditResponse>
+  /** Optional synchronous snapshot of active provider targets captured before pre-IPC autosave flushes. */
+  captureTargets?: () => unknown
   cancelOperation: (operationId: string) => Promise<void>
   projectChat?: ProjectChatTransport
   disableRecovery?: boolean
@@ -70,6 +74,7 @@ export type HeardRequest = {
   action: 'generate' | 'confirm' | 'correct'
   offer: ChatOffer | null
   generateToken?: string
+  extractToken?: string
   said?: {
     message: string
     history: ChatHistory
@@ -450,8 +455,15 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     offer: ChatOffer | null | undefined,
     said?: HeardRequest['said'],
     generateToken?: string,
+    extractToken?: string,
   ) =>
-    setHeard({ action, offer: offer ?? null, ...(said ? { said } : {}), ...(generateToken ? { generateToken } : {}) }), [])
+    setHeard({
+      action,
+      offer: offer ?? null,
+      ...(said ? { said } : {}),
+      ...(generateToken ? { generateToken } : {}),
+      ...(extractToken ? { extractToken } : {}),
+    }), [])
   const clearHeard = useCallback(() => setHeard(null), [])
   const appendMessage = useCallback(
     (message: string, targetDocument?: CorrectionDocument | null) => {
@@ -570,6 +582,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     const userMsg = text.trim()
     if (!userMsg || loading || pending) return
     if (!direct && userMsg.length > maxMessageLength) return
+    const capturedTargets = transportRef.current?.captureTargets?.()
     setDrawerOpen(true)
     const originalDocument = documentRef.current
     const originalSourceRepresentationId = sourceRepresentationRef.current
@@ -620,7 +633,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
       const activeTransport = transportRef.current
       const editToken = direct?.editToken
       const response = activeTransport
-        ? await (editToken !== undefined
+        ? await (capturedTargets !== undefined
             ? activeTransport.edit(
                 modelContext,
                 userMsg,
@@ -631,17 +644,30 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
                 !!direct,
                 where ?? null,
                 editToken,
+                capturedTargets,
               )
-            : activeTransport.edit(
-                modelContext,
-                userMsg,
-                controller.signal,
-                operationId,
-                history,
-                offer ? offerText(offer.card) : null,
-                !!direct,
-                where ?? null,
-              ))
+            : editToken !== undefined
+              ? activeTransport.edit(
+                  modelContext,
+                  userMsg,
+                  controller.signal,
+                  operationId,
+                  history,
+                  offer ? offerText(offer.card) : null,
+                  !!direct,
+                  where ?? null,
+                  editToken,
+                )
+              : activeTransport.edit(
+                  modelContext,
+                  userMsg,
+                  controller.signal,
+                  operationId,
+                  history,
+                  offer ? offerText(offer.card) : null,
+                  !!direct,
+                  where ?? null,
+                ))
         : await requestSchemaEdit(
             modelContext,
             userMsg,
@@ -686,7 +712,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
           // What the template made again should hold joins the instructions it is generated with.
           keepSent()
           if (response.focus) instructions.add(response.focus)
-          hear(response.action, offer, undefined, response.generateToken)
+          hear(response.action, offer, undefined, response.generateToken, response.extractToken)
         }
       } else if (response.status === 'refused' || response.status === 'failed') {
         say(`${response.status === 'refused' ? 'Request refused' : 'Request failed'}: ${response.message}`)
@@ -815,6 +841,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     }
     const controller = new AbortController()
     askAbortRef.current = controller
+    const capturedTargets = transportRef.current?.captureTargets?.()
     const originalDocument = documentRef.current
     const originalSourceRepresentationId = sourceRepresentationRef.current
     const originalSourceDocumentId = originalDocument?.sourceDocumentId ?? null
@@ -830,14 +857,24 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     try {
       const activeTransport = transportRef.current
       const reply = activeTransport
-        ? await activeTransport.chat(
-            { projectContextId, sourceRepresentationRevisionId: sourceRepresentationId },
-            text,
-            controller.signal,
-            operationId,
-            askHistory,
-            offer ? offerText(offer.card) : null,
-          )
+        ? await (capturedTargets !== undefined
+            ? activeTransport.chat(
+                { projectContextId, sourceRepresentationRevisionId: sourceRepresentationId },
+                text,
+                controller.signal,
+                operationId,
+                askHistory,
+                offer ? offerText(offer.card) : null,
+                capturedTargets,
+              )
+            : activeTransport.chat(
+                { projectContextId, sourceRepresentationRevisionId: sourceRepresentationId },
+                text,
+                controller.signal,
+                operationId,
+                askHistory,
+                offer ? offerText(offer.card) : null,
+              ))
         : await requestSchemaChat(
             { projectContextId, sourceRepresentationRevisionId: sourceRepresentationId },
             text,
@@ -865,7 +902,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
             pendingInstructionDocumentRef.current = originalDocument
             try { instructions.add(reply.focus) } finally { pendingInstructionDocumentRef.current = undefined }
           }
-          hear(reply.action === 'extract' ? 'generate' : reply.action, offer, undefined, reply.generateToken)
+          hear(reply.action === 'extract' ? 'generate' : reply.action, offer, undefined, reply.generateToken, reply.extractToken)
         }
       }
       else {

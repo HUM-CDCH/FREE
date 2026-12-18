@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { Queue } from '../src/queue.ts'
-import { Connections, containsAuthUrl, effectiveRolesOf } from '../src/connections.ts'
+import { Connections, containsAuthUrl, effectiveRolesOf, httpBaseUrl } from '../src/connections.ts'
 const key = 'opaque-' + randomUUID()
 const spec = { provider: 'openai', model: 'gpt-test', apiKey: key }
 const local = { provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:19000/v1/', model: 'manual/org-model:9b' }
@@ -405,9 +405,37 @@ test('containsAuthUrl and Connections secret screening detect literal Unicode-es
     '\\\\fileserver\\archive\\1850\\census.pdf',
     'See https:\\u002f\\u002fexample.org\\u002fdocs (no credentials)',
     'Contact alice@example.org about C:\\Users\\bob\\notes.txt',
+    '{"website":"https://example.org","email":"editor@example.org"}',
+    "{'website':'https://example.org','email':'editor@example.org'}",
+    '<https://example.org>, editor@example.org',
+    '(https://example.org) editor@example.org',
   ]) {
     assert.equal(containsAuthUrl(benign), false, `expected containsAuthUrl to allow benign text: ${benign}`)
     assert.equal(c.containsActiveSecret(benign), false)
     assert.equal(await c.containsAnySecret(benign), false)
+  }
+
+  // IPv6 host credentialed URL is still caught.
+  assert.equal(containsAuthUrl('https://alice:secret@[::1]:8080/v1'), true)
+
+  // #7: OpenAI-compatible baseUrl MUST reject queryless Codex device and OAuth auth URLs.
+  for (const authEndpoint of [
+    'https://auth.openai.com/codex/device',
+    'https://auth.openai.com/codex/device/',
+    'https://auth.openai.com/codex/device/chat/completions',
+    'https://auth.openai.com/oauth',
+    'https://auth.openai.com/oauth/authorize',
+    'https://auth.openai.com/v1',
+  ]) {
+    await assert.rejects(
+      c.add({ provider: 'openai-compatible', model: 'manual/test', baseUrl: authEndpoint }),
+      (err: Error) => err.message === 'invalid_connection',
+      `Connections.add MUST reject auth endpoint: ${authEndpoint}`,
+    )
+    assert.throws(
+      () => httpBaseUrl({ providerId: 'openai-compatible', baseUrl: authEndpoint }),
+      (err: Error) => err.message === 'invalid_connection',
+      `httpBaseUrl MUST reject auth endpoint: ${authEndpoint}`,
+    )
   }
 })

@@ -23,7 +23,7 @@ import {
 } from './project-chat.ts'
 import type { Job, Queue } from './queue.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
-import { SchemaAssistant, type CorrectableValue, type CorrectionPin, type EditPin, type GeneratePin, type LoadedCorrectableValue } from './schema-assistant.ts'
+import { SchemaAssistant, type CorrectableValue, type CorrectionPin, type EditPin, type ExtractPin, type GeneratePin, type LoadedCorrectableValue } from './schema-assistant.ts'
 import { SchemaImportError, previewWorkbookBase64 } from './schema-import.ts'
 import { listHttpModels, type BeforeRetry, type CodexAuthController, type CodexCatalogResult, type complete } from './transport.ts'
 
@@ -91,6 +91,9 @@ const appendSchemaRevisionParams = z.strictObject({
   sourceCoverage: sourceCoverageSchema.nullish(),
   definition: z.unknown(),
 }).refine(p => p.baseRevisionId !== undefined || p.expectedRevisionNumber !== undefined)
+const expectedTargetSchema = pinnedTarget.extend({
+  credential: z.enum(['none', 'session', 'remembered', 'forgotten']),
+})
 const generateSchemaParams = z.strictObject({
   projectId: uuid,
   sourceRevisionIds: z.array(uuid).min(1).max(5),
@@ -99,6 +102,7 @@ const generateSchemaParams = z.strictObject({
   baseRevisionId: uuid.nullish(),
   recordScope: recordScopeSchema.nullish(),
   generateToken: uuid.optional(),
+  expectedTarget: expectedTargetSchema.nullish(),
   operationId: uuid,
 })
 const schemaChatParams = z.strictObject({
@@ -110,6 +114,8 @@ const schemaChatParams = z.strictObject({
   hasExtraction: z.boolean().optional(),
   offer: z.string().max(CHAT_OFFER_LIMIT).nullish(),
   where: chatWhereSchema.nullish(),
+  expectedTarget: expectedTargetSchema.nullish(),
+  expectedSchemaTarget: expectedTargetSchema.nullish(),
   operationId: uuid,
 })
 const editSchemaParams = z.strictObject({
@@ -122,6 +128,8 @@ const editSchemaParams = z.strictObject({
   where: chatWhereSchema.nullish(),
   direct: z.boolean().optional(),
   editToken: uuid.optional(),
+  expectedTarget: expectedTargetSchema.nullish(),
+  expectedSchemaTarget: expectedTargetSchema.nullish(),
   operationId: uuid,
 })
 const proposeCorrectionsParams = z.strictObject({
@@ -132,6 +140,8 @@ const proposeCorrectionsParams = z.strictObject({
   history: chatHistorySchema.optional(),
   view: chatViewSchema.nullish(),
   correctionToken: uuid.optional(),
+  expectedTarget: expectedTargetSchema.nullish(),
+  expectedSchemaTarget: expectedTargetSchema.nullish(),
   operationId: uuid,
 })
 const previewSchemaImportParams = z.strictObject({
@@ -210,6 +220,16 @@ export class Workspace {
       expiresAt: number
     }
   >()
+  private readonly extractPins = new Map<
+    string,
+    {
+      extractTarget?: Target
+      extractConfig?: ModelConfig
+      codexAuthEpoch?: number
+      codexAccountFingerprint?: string
+      expiresAt: number
+    }
+  >()
   private lastCodexAuthState: string | null = null
   private readonly cancellable = new Set<Promise<unknown>>()
   private readonly pending = new Set<Promise<unknown>>()
@@ -280,6 +300,7 @@ export class Workspace {
       mintCorrectionToken: (pin) => this.mintCorrectionPin(pin),
       mintEditToken: (pin) => this.mintEditPin(pin),
       mintGenerateToken: (pin) => this.mintGeneratePin(pin),
+      mintExtractToken: (pin) => this.mintExtractPin(pin),
       complete: send ? (cfg, req, sig, beforeRetry) => send(cfg, req, sig, undefined, beforeRetry) : undefined,
     })
     this.shutdown?.addEventListener('abort', () => this.abortActiveOps(), { once: true })
@@ -304,10 +325,17 @@ export class Workspace {
     }
   }
 
+  private pruneExtractPins(now = Date.now()) {
+    for (const [token, entry] of this.extractPins) {
+      if (entry.expiresAt <= now) this.extractPins.delete(token)
+    }
+  }
+
   private clearPins() {
     this.correctionPins.clear()
     this.editPins.clear()
     this.generatePins.clear()
+    this.extractPins.clear()
   }
 
   private onCodexAuthMutated() {
@@ -397,6 +425,34 @@ export class Workspace {
     const pin = this.generatePins.get(token)
     this.generatePins.delete(token)
     this.pruneGeneratePins(now)
+    if (!pin || pin.expiresAt <= now) throw Error('connection_changed')
+    return pin
+  }
+
+  private mintExtractPin(pin: ExtractPin): string {
+    const now = Date.now()
+    this.pruneExtractPins(now)
+    while (this.extractPins.size >= CORRECTION_PIN_MAX_ENTRIES) {
+      const oldest = this.extractPins.keys().next().value
+      if (oldest === undefined) break
+      this.extractPins.delete(oldest)
+    }
+    const token = randomUUID()
+    this.extractPins.set(token, {
+      ...(pin.extractTarget !== undefined ? { extractTarget: { ...pin.extractTarget } } : {}),
+      ...(pin.extractConfig !== undefined ? { extractConfig: { ...pin.extractConfig } } : {}),
+      ...(pin.codexAuthEpoch !== undefined ? { codexAuthEpoch: pin.codexAuthEpoch } : {}),
+      ...(pin.codexAccountFingerprint !== undefined ? { codexAccountFingerprint: pin.codexAccountFingerprint } : {}),
+      expiresAt: now + CORRECTION_PIN_TTL_MS,
+    })
+    return token
+  }
+
+  private consumeExtractPin(token: string) {
+    const now = Date.now()
+    const pin = this.extractPins.get(token)
+    this.extractPins.delete(token)
+    this.pruneExtractPins(now)
     if (!pin || pin.expiresAt <= now) throw Error('connection_changed')
     return pin
   }
@@ -853,13 +909,17 @@ export class Workspace {
         const p = generateSchemaParams.parse(params)
         this.assertProject(p.projectId)
         for (const sourceId of p.sourceRevisionIds) this.assertProjectSource(p.projectId, sourceId)
+        const liveSchemaTarget = connections.effective('schema')
+        if (p.expectedTarget !== undefined && !isDeepStrictEqual(liveSchemaTarget ?? null, p.expectedTarget)) {
+          throw Error('connection_changed')
+        }
         let expectedSchemaTarget: Target | undefined
         let expectedSchemaConfig: ModelConfig | undefined
         let expectedCodexAccountFingerprint: string | undefined
         let expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
         if (p.generateToken !== undefined) {
           const pin = this.consumeGeneratePin(p.generateToken)
-          if (!isDeepStrictEqual(connections.effective('schema'), pin.schemaTarget)) {
+          if (!isDeepStrictEqual(liveSchemaTarget, pin.schemaTarget)) {
             throw Error('connection_changed')
           }
           if (
@@ -874,7 +934,7 @@ export class Workspace {
           expectedCodexAccountFingerprint = pin.codexAccountFingerprint
           if (pin.codexAuthEpoch !== undefined) expectedCodexAuthEpoch = pin.codexAuthEpoch
         } else {
-          expectedSchemaTarget = connections.effective('schema')
+          expectedSchemaTarget = liveSchemaTarget
         }
         const expectedTargets = { schema: expectedSchemaTarget }
         let baseRevDefinition: unknown
@@ -904,7 +964,16 @@ export class Workspace {
         const p = schemaChatParams.parse(params)
         this.assertProject(p.projectId)
         if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
-        const expectedTargets = { chat: connections.effective('chat'), schema: connections.effective('schema') }
+        const liveChatTarget = connections.effective('chat')
+        const liveSchemaTarget = connections.effective('schema')
+        const liveExtractTarget = connections.effective('extract')
+        if (p.expectedTarget !== undefined && !isDeepStrictEqual(liveChatTarget ?? null, p.expectedTarget)) {
+          throw Error('connection_changed')
+        }
+        if (p.expectedSchemaTarget !== undefined && !isDeepStrictEqual(liveSchemaTarget ?? null, p.expectedSchemaTarget)) {
+          throw Error('connection_changed')
+        }
+        const expectedTargets = { chat: liveChatTarget, schema: liveSchemaTarget, extract: liveExtractTarget }
         const expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
         const currentSchema = p.currentSchema == null ? null : parseDraft(p.currentSchema)
         return this.runOperation(p.operationId, async signal => {
@@ -913,12 +982,14 @@ export class Workspace {
           }
           if (signal.aborted) throw Error('cancelled')
           const expectedSchemaConfig = expectedTargets.schema ? connections.snapshotConfig(expectedTargets.schema) : undefined
+          const expectedExtractConfig = expectedTargets.extract ? connections.snapshotConfig(expectedTargets.extract) : undefined
           return this.assistant.schemaChat(
             {
               ...p,
               currentSchema,
               expectedTargets,
               ...(expectedSchemaConfig ? { expectedSchemaConfig } : {}),
+              ...(expectedExtractConfig ? { expectedExtractConfig } : {}),
               expectedCodexAuthEpoch,
             },
             signal,
@@ -929,13 +1000,25 @@ export class Workspace {
         const p = editSchemaParams.parse(params)
         this.assertProject(p.projectId)
         if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
+        const liveChatTarget = connections.effective('chat')
+        const liveSchemaTarget = connections.effective('schema')
+        const liveExtractTarget = connections.effective('extract')
+        if (p.expectedTarget !== undefined) {
+          const livePrimary = p.direct ? liveSchemaTarget : liveChatTarget
+          if (!isDeepStrictEqual(livePrimary ?? null, p.expectedTarget)) {
+            throw Error('connection_changed')
+          }
+        }
+        if (p.expectedSchemaTarget !== undefined && !isDeepStrictEqual(liveSchemaTarget ?? null, p.expectedSchemaTarget)) {
+          throw Error('connection_changed')
+        }
         let expectedSchemaTarget: Target | undefined
         let expectedSchemaConfig: ModelConfig | undefined
         let expectedCodexAccountFingerprint: string | undefined
         let expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
         if (p.editToken !== undefined) {
           const pin = this.consumeEditPin(p.editToken)
-          if (!isDeepStrictEqual(connections.effective('schema'), pin.schemaTarget)) {
+          if (!isDeepStrictEqual(liveSchemaTarget, pin.schemaTarget)) {
             throw Error('connection_changed')
           }
           if (
@@ -950,11 +1033,11 @@ export class Workspace {
           expectedCodexAccountFingerprint = pin.codexAccountFingerprint
           if (pin.codexAuthEpoch !== undefined) expectedCodexAuthEpoch = pin.codexAuthEpoch
         } else {
-          expectedSchemaTarget = connections.effective('schema')
+          expectedSchemaTarget = liveSchemaTarget
         }
         const expectedTargets = p.direct
           ? { schema: expectedSchemaTarget }
-          : { chat: connections.effective('chat'), schema: expectedSchemaTarget }
+          : { chat: liveChatTarget, schema: expectedSchemaTarget, extract: liveExtractTarget }
         const currentSchema = parseDraft(p.currentSchema)
         return this.runOperation(p.operationId, async signal => {
           if (await this.containsSecretInAssistantPayload({ text: p.instruction, history: p.history, offer: p.offer, definition: currentSchema })) {
@@ -963,12 +1046,14 @@ export class Workspace {
           if (signal.aborted) throw Error('cancelled')
           const pinnedSchemaConfig = expectedSchemaConfig
             ?? (p.editToken === undefined && expectedSchemaTarget ? connections.snapshotConfig(expectedSchemaTarget) : undefined)
+          const expectedExtractConfig = !p.direct && liveExtractTarget ? connections.snapshotConfig(liveExtractTarget) : undefined
           return this.assistant.editSchema(
             {
               ...p,
               currentSchema,
               expectedTargets,
               ...(pinnedSchemaConfig ? { expectedSchemaConfig: pinnedSchemaConfig } : {}),
+              ...(expectedExtractConfig ? { expectedExtractConfig } : {}),
               ...(expectedCodexAccountFingerprint ? { expectedCodexAccountFingerprint } : {}),
               expectedCodexAuthEpoch,
             },
@@ -979,6 +1064,14 @@ export class Workspace {
       case 'proposeCorrections': {
         const p = proposeCorrectionsParams.parse(params)
         this.assertProject(p.projectId)
+        const liveChatTarget = connections.effective('chat')
+        const liveSchemaTarget = connections.effective('schema')
+        if (p.expectedTarget !== undefined && !isDeepStrictEqual(liveChatTarget ?? null, p.expectedTarget)) {
+          throw Error('connection_changed')
+        }
+        if (p.expectedSchemaTarget !== undefined && !isDeepStrictEqual(liveSchemaTarget ?? null, p.expectedSchemaTarget)) {
+          throw Error('connection_changed')
+        }
         let expectedChatTarget: Target | undefined
         let expectedChatConfig: ModelConfig | undefined
         let expectedSchemaTarget: Target | undefined
@@ -987,7 +1080,7 @@ export class Workspace {
         let expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
         if (p.correctionToken !== undefined) {
           const pin = this.consumeCorrectionPin(p.correctionToken)
-          if (!isDeepStrictEqual(connections.effective('chat'), pin.target)) {
+          if (!isDeepStrictEqual(liveChatTarget, pin.target)) {
             throw Error('connection_changed')
           }
           if (
@@ -1004,8 +1097,8 @@ export class Workspace {
           expectedCodexAccountFingerprint = pin.codexAccountFingerprint
           if (pin.codexAuthEpoch !== undefined) expectedCodexAuthEpoch = pin.codexAuthEpoch
         } else {
-          expectedChatTarget = connections.effective('chat')
-          expectedSchemaTarget = connections.effective('schema')
+          expectedChatTarget = liveChatTarget
+          expectedSchemaTarget = liveSchemaTarget
         }
         const expectedTargets = { chat: expectedChatTarget, schema: expectedSchemaTarget }
         let job: Job
@@ -1168,9 +1261,12 @@ export class Workspace {
       case 'assign':
         this.clearPins()
         return connections.assign(params)
-      case 'forget':
+      case 'forget': {
+        const { id } = byId.parse(params)
         this.clearPins()
-        return connections.forget(byId.parse(params).id)
+        engine.evictConnectionPins(id)
+        return connections.forget(id)
+      }
       case 'probe': {
         const { id } = byId.parse(params)
         const target = connections.list().find(t => t.id === id)
@@ -1197,7 +1293,11 @@ export class Workspace {
           return library.rename(p.id, p.name)
         })()
       }
-      case 'deleteProject': return library.delete(byId.parse(params).id)
+      case 'deleteProject': {
+        const deleted = library.delete(byId.parse(params).id)
+        engine.pruneAdmissionPins()
+        return deleted
+      }
       case 'importPDF': {
         const p = z.strictObject({ projectId: uuid, path: z.string().min(1), ocr: z.boolean(), ocrModel: ocrModelSchema.nullish() }).parse(params)
         const ocrModel = p.ocrModel ?? this.readPreferences(this.preparation?.inventory() ?? []).ocrModel
@@ -1209,17 +1309,48 @@ export class Workspace {
         return library.reprocess(p.id, p.ocr, ocrModel).then(visible)
       }
       case 'admit': {
-        this.consent(params.target)
-        const target = pinnedTarget.parse(params.target)
+        const { extractToken: rawExtractToken, ...admitInput } = params
+        const extractToken = rawExtractToken !== undefined ? uuid.parse(rawExtractToken) : undefined
+        this.consent(admitInput.target)
+        const target = pinnedTarget.parse(admitInput.target)
+        let pin: ReturnType<Workspace['consumeExtractPin']> | undefined
+        if (extractToken !== undefined) {
+          pin = this.consumeExtractPin(extractToken)
+          if (!isDeepStrictEqual(connections.effective('extract'), pin.extractTarget) || !isDeepStrictEqual(target, pin.extractTarget)) {
+            throw Error('connection_changed')
+          }
+          if (
+            pin.extractTarget?.provider === 'codex-cli' &&
+            pin.codexAuthEpoch !== undefined &&
+            pin.codexAuthEpoch !== connections.getCodexAuthEpoch()
+          ) {
+            throw Error('connection_changed')
+          }
+        }
         if (target.credential === 'remembered') {
           return (async () => {
-            let initialConfig: ModelConfig | undefined
-            try { initialConfig = await connections.load(target) } catch { /* surface during job preflight */ }
-            this.consent(params.target)
-            return engine.admit(params as Request, initialConfig).map(job => job.id)
+            // Never swallow keychain load failures: admitting an unpinned remembered-key job would
+            // let a replacement credential be adopted silently once another queued job finishes.
+            const initialConfig = await connections.load(target)
+            this.consent(admitInput.target)
+            if (pin) {
+              if (!isDeepStrictEqual(connections.effective('extract'), pin.extractTarget)) {
+                throw Error('connection_changed')
+              }
+              if (pin.extractConfig && !sameModelConfig(initialConfig, pin.extractConfig)) {
+                throw Error('connection_changed')
+              }
+            }
+            return engine.admit(admitInput as Request, initialConfig, pin?.codexAccountFingerprint).map(job => job.id)
           })()
         }
-        return engine.admit(params as Request).map(job => job.id)
+        if (pin?.extractConfig) {
+          const liveSnap = connections.snapshotConfig(target)
+          if (!liveSnap || !sameModelConfig(liveSnap, pin.extractConfig)) {
+            throw Error('connection_changed')
+          }
+        }
+        return engine.admit(admitInput as Request, undefined, pin?.codexAccountFingerprint).map(job => job.id)
       }
       case 'control': {
         const p = byId.extend({ intent: z.enum(['PAUSE', 'STOP']) }).parse(params)
@@ -1250,8 +1381,7 @@ export class Workspace {
         const effectiveTarget = checkResumeTarget()
         if (effectiveTarget?.credential === 'remembered') {
           return (async () => {
-            let initialConfig: ModelConfig | undefined
-            try { initialConfig = await connections.load(effectiveTarget) } catch { /* surface during job preflight */ }
+            const initialConfig = await connections.load(effectiveTarget)
             checkResumeTarget()
             return engine.resume(p.id, p.confirmedUnknown, p.target, initialConfig)
           })()

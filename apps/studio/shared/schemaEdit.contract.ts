@@ -83,6 +83,7 @@ export const schemaEditResponseSchema = z.discriminatedUnion('status', [
     focus: z.string().nullable().optional(),
     correctionToken: z.string().min(1).optional(),
     generateToken: z.string().min(1).optional(),
+    extractToken: z.string().min(1).optional(),
   }).strict(),
   /** The chat message only declined what was offered and asked for nothing else: nothing is proposed or run. */
   z.object({ status: z.literal('declined') }).strict(),

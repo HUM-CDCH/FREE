@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -23,6 +24,7 @@ import { Button } from '../../studio/src/ui'
 import { PlayGlyph, RegenerateTemplateGlyph, RerunExtractionGlyph, StopGlyph } from '../../studio/src/ui/icons'
 import { useResultCorrections, type ResultCorrections } from '../../studio/src/useResultCorrections'
 import { useSchemaChat, type SchemaChat } from '../../studio/src/useSchemaChat'
+import type { Target } from '../src/connections.ts'
 import type { Page } from '../src/reviews.ts'
 import type { JobSummary } from '../src/workspace.ts'
 import {
@@ -46,6 +48,7 @@ import {
 import Review, { type DisplayedSnapshot, type Mark, type ReviewFlushHandle } from './Review.tsx'
 import {
   destination,
+  errorCodeOf,
   explainDesktopError,
   hasOpenJob,
   isCodexTargetUnavailable,
@@ -171,10 +174,37 @@ export function stoppableActiveBatchJobs(jobs: readonly DesktopJobSummary[]): De
 }
 
 /**
+ * Stops every unfinished job in the active batch/pilot. If one member transitioned to a terminal
+ * state (`terminal_extraction`) between the last poll and Stop, ignores that error and continues
+ * stopping all remaining jobs; surfaces any genuine non-terminal error after attempting every job.
+ */
+export async function stopActiveBatchJobs(
+  jobs: readonly DesktopJobSummary[],
+  stopJob: (id: string) => Promise<unknown>,
+): Promise<void> {
+  const runningBatchJobs = stoppableActiveBatchJobs(jobs)
+  let firstError: unknown = null
+  let hasError = false
+  for (const batchJob of runningBatchJobs) {
+    try {
+      await stopJob(batchJob.id)
+    } catch (reason) {
+      if (errorCodeOf(reason) === 'terminal_extraction') continue
+      if (!hasError) {
+        hasError = true
+        firstError = reason
+      }
+    }
+  }
+  if (hasError) throw firstError
+}
+
+/**
  * Generates or regenerates a Desktop template. Before regenerating an active draft
  * (`view === 'editing'`), flushes any pending debounced autosave (`schema.prepareUse()`) so
  * recently edited researcher-authored field notes are saved before the backend reads `baseRevisionId`.
  * After Clear template (`view === 'empty'`), skips `prepareUse()` and generates without a base revision.
+ * Captures `expectedTarget` BEFORE awaiting `prepareUse()` so a provider change during autosave is rejected.
  */
 export async function runDesktopSchemaGeneration(options: {
   schema: SchemaEditorController
@@ -182,10 +212,13 @@ export async function runDesktopSchemaGeneration(options: {
   sourceRevisionId: string
   instruction: string
   generateToken?: string
+  expectedTarget?: Target
+  getExpectedTarget?: () => Target | undefined
   operationId?: string
   invoke?: DesktopInvoke
 }): Promise<{ hadSchema: boolean; createdSchemaId: string | null }> {
   const { schema, projectId, sourceRevisionId, instruction, generateToken, invoke = call } = options
+  const capturedExpectedTarget = options.expectedTarget ?? options.getExpectedTarget?.()
   const snap = schema.snapshot()
   const hadSchema = snap.extractionSchemaId !== null
   const hasActiveDraft = snap.view === 'editing' && snap.draft !== null
@@ -212,6 +245,7 @@ export async function runDesktopSchemaGeneration(options: {
           baseRevisionId,
           recordScope: baseRecordScope ?? schema.snapshot().recordScope,
           ...(generateToken ? { generateToken } : {}),
+          ...(capturedExpectedTarget ? { expectedTarget: capturedExpectedTarget } : {}),
           operationId,
           signal,
         },
@@ -732,6 +766,8 @@ export type InspectorProps = {
     schemaRevisionId: string,
     sourceIds: readonly string[],
     origin?: InspectorNavLocation,
+    extractToken?: string,
+    expectedTarget?: Target,
   ) => Promise<string | undefined>
   onControl: (job: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop') => Promise<boolean | void>
   onOpenDocument: (documentId: string, jobId?: string) => void
@@ -844,6 +880,9 @@ export default function Inspector({
     [shownJobId],
   )
 
+  const dataRef = useRef(data)
+  useLayoutEffect(() => { dataRef.current = data })
+
   const latestJobRef = useRef(latestJob)
   useEffect(() => { latestJobRef.current = latestJob })
 
@@ -865,6 +904,8 @@ export default function Inspector({
         }
       },
       hasExtraction: () => !!latestJobRef.current,
+      getChatTarget: () => destination(dataRef.current, 'chat'),
+      getSchemaTarget: () => destination(dataRef.current, 'schema'),
     }),
     [projectId, schema],
   )
@@ -891,7 +932,14 @@ export default function Inspector({
     ),
     [shownJobId, shownVersion, latestJobId, historicalResultsReadOnly, displayedSnapshot],
   )
-  const correctionsTransport = useMemo(() => desktopResultCorrectionsTransport({ projectId }), [projectId])
+  const correctionsTransport = useMemo(
+    () => desktopResultCorrectionsTransport({
+      projectId,
+      getChatTarget: () => destination(dataRef.current, 'chat'),
+      getSchemaTarget: () => destination(dataRef.current, 'schema'),
+    }),
+    [projectId],
+  )
   const proposeTemplateChangeRef = useRef(chat.proposeTemplateChange)
   useEffect(() => { proposeTemplateChangeRef.current = chat.proposeTemplateChange })
   const onCorrectionsSaved = useCallback(() => {
@@ -1027,7 +1075,8 @@ export default function Inspector({
 
   async function handleGenerate(instruction: string, generateToken?: string) {
     if (schema.hydration().status !== 'idle') return
-    if (!schemaTarget) {
+    const initiatingSchemaTarget = destination(dataRef.current, 'schema')
+    if (!initiatingSchemaTarget) {
       chat.appendMessage('Configure a model connection first to generate a template.')
       return
     }
@@ -1043,6 +1092,7 @@ export default function Inspector({
         projectId,
         sourceRevisionId: effectiveSourceRevisionId,
         instruction,
+        expectedTarget: initiatingSchemaTarget,
         ...(generateToken ? { generateToken } : {}),
       })
       if (!hadSchema && createdSchemaId) {
@@ -1055,9 +1105,10 @@ export default function Inspector({
     }
   }
 
-  async function runSingleExtraction() {
+  async function runSingleExtraction(extractToken?: string) {
     if (readOnly || latestActive || savingForRunRef.current || schema.hydration().status !== 'idle') return
-    if (!extractTarget) {
+    const initiatingExtractTarget = destination(dataRef.current, 'extract')
+    if (!initiatingExtractTarget) {
       setActionError(
         isCodexTargetUnavailable(data, data.roles.extract)
           ? 'Install or repair Codex CLI in Configure models.'
@@ -1083,7 +1134,14 @@ export default function Inspector({
       if (prepared.recordScope === null) {
         throw new Error('Choose one record or many in the template header before running.')
       }
-      const admittedJobId = await onAdmit('single', prepared.schemaRevisionId, [source.id], startNav)
+      const admittedJobId = await onAdmit(
+        'single',
+        prepared.schemaRevisionId,
+        [source.id],
+        startNav,
+        extractToken,
+        initiatingExtractTarget,
+      )
       if (admittedJobId && !data.jobs.some(j => j.id === admittedJobId)) {
         keepReviewLocked = true
         setAwaitingAdmittedJobId(admittedJobId)
@@ -1100,9 +1158,10 @@ export default function Inspector({
     }
   }
 
-  async function startProjectExtractions(kind: 'pilot' | 'batch', documentIds: readonly string[]) {
+  async function startProjectExtractions(kind: 'pilot' | 'batch', documentIds: readonly string[], extractToken?: string) {
     if (readOnly || projectBusy || schema.hydration().status !== 'idle') return
-    if (!extractTarget) {
+    const initiatingExtractTarget = destination(dataRef.current, 'extract')
+    if (!initiatingExtractTarget) {
       setProjectError('Configure an extraction model first.')
       return
     }
@@ -1130,7 +1189,14 @@ export default function Inspector({
         .map(docId => data.sources.find(s => s.documentId === docId)?.id)
         .filter((id): id is string => Boolean(id))
       if (!sourceRevisionIds.length) throw new Error('Select at least one document.')
-      const admittedJobId = await onAdmit(kind === 'pilot' ? 'sample' : 'batch', prepared.schemaRevisionId, sourceRevisionIds, startNav)
+      const admittedJobId = await onAdmit(
+        kind === 'pilot' ? 'sample' : 'batch',
+        prepared.schemaRevisionId,
+        sourceRevisionIds,
+        startNav,
+        extractToken,
+        initiatingExtractTarget,
+      )
       if (includesActiveDoc && admittedJobId && !data.jobs.some(j => j.id === admittedJobId)) {
         keepReviewLocked = true
         setAwaitingAdmittedJobId(admittedJobId)
@@ -1152,14 +1218,11 @@ export default function Inspector({
     setProjectBusy(true)
     setProjectError(null)
     try {
-      const runningBatchJobs = stoppableActiveBatchJobs(data.jobs)
-      for (const batchJob of runningBatchJobs) {
-        await call('control', { id: batchJob.id, intent: 'STOP' })
-      }
-      refresh?.()
+      await stopActiveBatchJobs(data.jobs, id => call('control', { id, intent: 'STOP' }))
     } catch (reason) {
       setProjectError(explainDesktopError(reason))
     } finally {
+      refresh?.()
       setProjectBusy(false)
     }
   }
@@ -1304,7 +1367,7 @@ export default function Inspector({
         busy: projectBusy || approvingTarget !== null,
         error: projectError,
       },
-      start: (kind, ids) => void startProjectExtractions(kind, ids),
+      start: (kind, ids, extractToken) => void startProjectExtractions(kind, ids, extractToken),
       approve: () => {
         const snap = schema.snapshot()
         const blocker = approvalBlocker(snap)
@@ -1594,7 +1657,7 @@ export default function Inspector({
             disabled: latestActive || savingForRun || schemaSnap.editingBlockedReason !== null,
           }}
           run={schemaHydrationIdle && !readOnly ? {
-            start: () => void runSingleExtraction(),
+            start: extractToken => void runSingleExtraction(extractToken),
             available: canRunFromChat,
             unavailableReason: railRunUnavailableReason,
             restartUnavailableReason,

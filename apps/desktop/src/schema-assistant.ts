@@ -77,10 +77,12 @@ export type SchemaSourceCoverage = SourceCoverage
 export type SchemaChatResponse = SchemaChatReply & {
   readonly correctionToken?: string
   readonly generateToken?: string
+  readonly extractToken?: string
 }
 export type SchemaEditResponse = StudioSchemaEditResponse & {
   readonly correctionToken?: string
   readonly generateToken?: string
+  readonly extractToken?: string
 }
 export type ResultCorrectionResponse = ResultCorrectionProposal
 export type CorrectionPin = {
@@ -100,6 +102,12 @@ export type EditPin = {
 export type GeneratePin = {
   readonly schemaTarget?: Target
   readonly schemaConfig?: ModelConfig
+  readonly codexAuthEpoch?: number
+  readonly codexAccountFingerprint?: string
+}
+export type ExtractPin = {
+  readonly extractTarget?: Target
+  readonly extractConfig?: ModelConfig
   readonly codexAuthEpoch?: number
   readonly codexAccountFingerprint?: string
 }
@@ -142,12 +150,14 @@ export type SchemaAssistantDeps = {
   mintCorrectionToken?: (pin: CorrectionPin) => string
   mintEditToken?: (pin: EditPin) => string
   mintGenerateToken?: (pin: GeneratePin) => string
+  mintExtractToken?: (pin: ExtractPin) => string
   complete?: CompleteFn
 }
 
 export type ExpectedAssistantTargets = {
   readonly chat?: Target | undefined
   readonly schema?: Target | undefined
+  readonly extract?: Target | undefined
 }
 
 export type GenerateSchemaInput = {
@@ -183,6 +193,7 @@ export type SchemaChatInput = {
   where?: ChatWhere | null
   expectedTargets?: ExpectedAssistantTargets
   expectedSchemaConfig?: ModelConfig
+  expectedExtractConfig?: ModelConfig
   expectedCodexAuthEpoch?: number
   operationId: string
 }
@@ -198,6 +209,7 @@ export type EditSchemaInput = {
   direct?: boolean
   expectedTargets?: ExpectedAssistantTargets
   expectedSchemaConfig?: ModelConfig
+  expectedExtractConfig?: ModelConfig
   expectedCodexAuthEpoch?: number
   expectedCodexAccountFingerprint?: string
   operationId: string
@@ -598,8 +610,8 @@ export class SchemaAssistant {
     this.send = deps.complete ?? ((cfg, req, sig, beforeRetry) => complete(cfg, req, sig, undefined, beforeRetry))
   }
 
-  private tryResolveEffectiveTarget(role: 'schema' | 'chat'): Target | undefined {
-    const chain: readonly Role[] = role === 'schema' ? ['schema', 'chat', 'extract'] : ['chat', 'extract']
+  private tryResolveEffectiveTarget(role: Role): Target | undefined {
+    const chain: readonly Role[] = role === 'schema' ? ['schema', 'chat', 'extract'] : role === 'chat' ? ['chat', 'extract'] : ['extract']
     for (const candidate of chain) {
       const target = this.deps.resolveTarget(candidate)
       if (target) return target
@@ -985,6 +997,9 @@ export class SchemaAssistant {
       const expectedSchemaTarget = input.expectedTargets && 'schema' in input.expectedTargets
         ? input.expectedTargets.schema
         : this.tryResolveEffectiveTarget('schema')
+      const expectedExtractTarget = input.expectedTargets && 'extract' in input.expectedTargets
+        ? input.expectedTargets.extract
+        : this.tryResolveEffectiveTarget('extract')
       const expectedCodexAuthEpoch = input.expectedCodexAuthEpoch ?? this.deps.getCodexAuthEpoch?.()
       assertUuid(input.projectId)
       assertUuid(input.operationId)
@@ -1013,6 +1028,9 @@ export class SchemaAssistant {
       const initialSchemaConfig = input.expectedSchemaConfig
         ?? (expectedSchemaTarget ? this.deps.snapshotConnection?.(expectedSchemaTarget) : undefined)
         ?? (expectedSchemaTarget && expectedSchemaTarget.id === target.id ? config : undefined)
+      const initialExtractConfig = input.expectedExtractConfig
+        ?? (expectedExtractTarget ? this.deps.snapshotConnection?.(expectedExtractTarget) : undefined)
+        ?? (expectedExtractTarget && expectedExtractTarget.id === target.id ? config : undefined)
       const codexAccountPin: { fingerprint?: string } | undefined = config.providerId === 'codex-cli' ? {} : undefined
       const pinnedChatConfig: ModelConfig = codexAccountPin ? { ...config, codexAccountPin } : config
       const verifyChatAssigned = () => this.assertTargetAssigned('chat', expectedChatTarget, expectedCodexAuthEpoch)
@@ -1052,6 +1070,16 @@ export class SchemaAssistant {
                 generateToken: this.deps.mintGenerateToken({
                   ...(expectedSchemaTarget !== undefined ? { schemaTarget: expectedSchemaTarget } : {}),
                   ...(initialSchemaConfig ? { schemaConfig: initialSchemaConfig } : {}),
+                  ...(expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: expectedCodexAuthEpoch } : {}),
+                  ...(codexAccountPin?.fingerprint ? { codexAccountFingerprint: codexAccountPin.fingerprint } : {}),
+                }),
+              }
+            : {}),
+          ...((intent === 'confirm' || intent === 'extract') && this.deps.mintExtractToken
+            ? {
+                extractToken: this.deps.mintExtractToken({
+                  ...(expectedExtractTarget !== undefined ? { extractTarget: expectedExtractTarget } : {}),
+                  ...(initialExtractConfig ? { extractConfig: initialExtractConfig } : {}),
                   ...(expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: expectedCodexAuthEpoch } : {}),
                   ...(codexAccountPin?.fingerprint ? { codexAccountFingerprint: codexAccountPin.fingerprint } : {}),
                 }),
@@ -1102,6 +1130,11 @@ export class SchemaAssistant {
       const expectedSchemaTarget = input.expectedTargets && 'schema' in input.expectedTargets
         ? input.expectedTargets.schema
         : this.tryResolveEffectiveTarget('schema')
+      const expectedExtractTarget = !input.direct
+        ? (input.expectedTargets && 'extract' in input.expectedTargets
+          ? input.expectedTargets.extract
+          : this.tryResolveEffectiveTarget('extract'))
+        : undefined
       const expectedCodexAuthEpoch = input.expectedCodexAuthEpoch ?? this.deps.getCodexAuthEpoch?.()
       assertUuid(input.projectId)
       assertUuid(input.operationId)
@@ -1144,6 +1177,8 @@ export class SchemaAssistant {
 
       let initialSchemaConfig: ModelConfig | undefined = input.expectedSchemaConfig
         ?? (expectedSchemaTarget ? this.deps.snapshotConnection?.(expectedSchemaTarget) : undefined)
+      let initialExtractConfig: ModelConfig | undefined = input.expectedExtractConfig
+        ?? (expectedExtractTarget ? this.deps.snapshotConnection?.(expectedExtractTarget) : undefined)
       let sharedCodexPin: { fingerprint?: string } | undefined = input.expectedCodexAccountFingerprint
         ? { fingerprint: input.expectedCodexAccountFingerprint }
         : undefined
@@ -1152,10 +1187,13 @@ export class SchemaAssistant {
         const chatCodexPin: { fingerprint?: string } | undefined = chatConfig.providerId === 'codex-cli'
           ? (sharedCodexPin ?? {})
           : undefined
-        // Pin pre-classification Schema config (including distinct-provider keychain snapshot and Codex
-        // account pin) so rotation or account switches during classification abort before dispatching edit.
+        // Pin pre-classification Schema & Extract configs (including distinct-provider keychain snapshots and Codex
+        // account pin) so rotation or account switches during classification abort before dispatching edit/extract.
         if (expectedSchemaTarget && expectedSchemaTarget.id === chatTarget.id && !initialSchemaConfig) {
           initialSchemaConfig = chatConfig
+        }
+        if (expectedExtractTarget && expectedExtractTarget.id === chatTarget.id && !initialExtractConfig) {
+          initialExtractConfig = chatConfig
         }
         if (expectedSchemaTarget?.provider === 'codex-cli' && chatCodexPin) {
           sharedCodexPin = chatCodexPin
@@ -1188,6 +1226,16 @@ export class SchemaAssistant {
                   generateToken: this.deps.mintGenerateToken({
                     ...(expectedSchemaTarget !== undefined ? { schemaTarget: expectedSchemaTarget } : {}),
                     ...(initialSchemaConfig ? { schemaConfig: initialSchemaConfig } : {}),
+                    ...(expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: expectedCodexAuthEpoch } : {}),
+                    ...(chatCodexPin?.fingerprint ? { codexAccountFingerprint: chatCodexPin.fingerprint } : {}),
+                  }),
+                }
+              : {}),
+            ...((intent === 'confirm' || intent === 'extract') && this.deps.mintExtractToken
+              ? {
+                  extractToken: this.deps.mintExtractToken({
+                    ...(expectedExtractTarget !== undefined ? { extractTarget: expectedExtractTarget } : {}),
+                    ...(initialExtractConfig ? { extractConfig: initialExtractConfig } : {}),
                     ...(expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: expectedCodexAuthEpoch } : {}),
                     ...(chatCodexPin?.fingerprint ? { codexAccountFingerprint: chatCodexPin.fingerprint } : {}),
                   }),
