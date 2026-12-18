@@ -1,7 +1,7 @@
-import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BATCH_EXTRACTION_SELECTION_LIMIT, type BatchExtraction } from '../../studio/shared/batchExtraction.contract'
 import { isLiveIngestion, type SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
-import { liveIngestionLabel, parsingSummary, useNow } from '../../studio/src/projectContexts/ingestionEstimate'
+import { parsingSummary, useNow } from '../../studio/src/projectContexts/ingestionEstimate'
 import { BatchApiContext, type BatchActionConfirmation } from '../../studio/src/batchApi'
 import { DurableApiContext } from '../../studio/src/durableApi'
 import { ProjectApiContext } from '../../studio/src/projectApi'
@@ -11,27 +11,19 @@ import ProjectExportDialog from '../../studio/src/projectContexts/ProjectExportD
 import ProjectPageView from '../../studio/src/projectContexts/ProjectPageView'
 import ProjectSources from '../../studio/src/projectContexts/ProjectSources'
 import ProjectStatusView from '../../studio/src/projectContexts/ProjectStatusView'
-import { PdfIcon } from '../../studio/src/projectContexts/projectIcons'
-import { SchemaImport, type SchemaImportTarget } from '../../studio/src/SchemaImport'
-import SchemaNameEditor from '../../studio/src/SchemaNameEditor'
-import SchemaRevisionDiffView from '../../studio/src/SchemaRevisionDiffView'
-import SchemaView from '../../studio/src/SchemaView'
+import { ProjectIngestions, ProjectCodebook } from '../../studio/src/projectContexts/ProjectImports'
+import type { SchemaImportTarget } from '../../studio/src/SchemaImport'
+import ProjectTemplates from '../../studio/src/projectContexts/ProjectTemplates'
+import { desktopDurableApi } from './desktopDurableApi.ts'
+import { desktopProjectApi } from './desktopProjectApi.ts'
 import { defaultSchemaName, UNTITLED_SCHEMA_NAME } from '../../studio/src/schemaNames'
-import { Button, DeleteDialog, ModalDialog } from '../../studio/src/ui'
+import { Button, DeleteDialog } from '../../studio/src/ui'
 import type { NavigableRoute, ProjectResource } from '../../studio/src/projectNavigation'
-import {
-  extractionSchemaNameLimit,
-  type SchemaRevision,
-  type SchemaRevisionSummary,
-} from '../../studio/shared/schemaRevision.contract'
+import { extractionSchemaNameLimit } from '../../studio/shared/schemaRevision.contract'
 import { desktopPreviewWorkbook } from './desktopChat.ts'
 import {
   createDesktopExtractionSchema,
-  deleteDesktopExtractionSchema,
-  getDesktopSchemaRevision,
   listDesktopExtractionSchemas,
-  listDesktopSchemaRevisions,
-  renameDesktopExtractionSchema,
 } from './desktopSchema.ts'
 import { call } from './native.ts'
 import {
@@ -415,76 +407,6 @@ export function sliceBatchRunSources<T>(sources: readonly T[]): T[] {
   return sources.slice(0, BATCH_EXTRACTION_SELECTION_LIMIT)
 }
 
-type SchemaHistoryState =
-  | { status: 'loading' }
-  | { status: 'ready'; revisions: SchemaRevisionSummary[] }
-  | { status: 'error'; message: string }
-
-function SchemaFieldsPreviewDialog({
-  schemaRevisionId,
-  schemaName,
-  onDismiss,
-  returnFocusRef,
-}: {
-  schemaRevisionId: string
-  schemaName: string
-  onDismiss: () => void
-  returnFocusRef: RefObject<HTMLElement | null>
-}) {
-  const titleId = useId()
-  const closeRef = useRef<HTMLButtonElement>(null)
-  const [state, setState] = useState<
-    | { status: 'loading' }
-    | { status: 'ready'; revision: SchemaRevision }
-    | { status: 'error'; message: string }
-  >({ status: 'loading' })
-
-  useEffect(() => {
-    let active = true
-    getDesktopSchemaRevision(schemaRevisionId).then(
-      revision => { if (active) setState({ status: 'ready', revision }) },
-      error => {
-        if (active) setState({ status: 'error', message: explainDesktopError(error) })
-      },
-    )
-    return () => { active = false }
-  }, [schemaRevisionId])
-
-  return (
-    <ModalDialog
-      className="m-auto flex h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-card border border-line bg-surface p-5 text-ink backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]"
-      labelledBy={titleId}
-      initialFocusRef={closeRef}
-      returnFocusRef={returnFocusRef}
-      onDismiss={onDismiss}
-    >
-      <div className="flex shrink-0 items-center justify-between gap-2">
-        <h2 id={titleId} className="min-w-0 text-sm font-bold text-ink [overflow-wrap:anywhere]">
-          {schemaName} — fields
-        </h2>
-        <Button ref={closeRef} size="sm" className="shrink-0" onClick={onDismiss}>
-          Close
-        </Button>
-      </div>
-      <div className="mt-3 min-h-0 flex-1 overflow-hidden rounded-md border border-line bg-surface">
-        {state.status === 'loading' && (
-          <p className="p-4 text-xs text-ink-muted" aria-busy="true">
-            Loading fields…
-          </p>
-        )}
-        {state.status === 'error' && (
-          <p className="p-4 text-xs text-danger [overflow-wrap:anywhere]" role="alert">
-            {state.message}
-          </p>
-        )}
-        {state.status === 'ready' && (
-          <SchemaView definition={state.revision} recordScope={state.revision.recordScope} />
-        )}
-      </div>
-    </ModalDialog>
-  )
-}
-
 function fallbackSchemaSummaries(
   data: DesktopWorkspaceState,
   projectId: string,
@@ -566,8 +488,6 @@ export default function Project({
   const [deletingSource, setDeletingSource] = useState<{ sourceDocumentId: string; name: string } | null>(null)
   const deleteSourceReturnFocus = useRef<HTMLElement | null>(null)
   const [downloadFailure, setDownloadFailure] = useState<string | null>(null)
-  const [retryingIngestions, setRetryingIngestions] = useState<ReadonlySet<string>>(() => new Set())
-  const [ingestionActionError, setIngestionActionError] = useState<string | null>(null)
   const [uncontrolledSchemaId, setUncontrolledSchemaId] = useState<string | null>(null)
   const effectiveSelectedSchemaId = selectedSchemaId !== undefined ? selectedSchemaId : uncontrolledSchemaId
   const selectSchema = (id: string | null) => {
@@ -579,7 +499,6 @@ export default function Project({
     selectSchema(id)
   }
   const runsTrigger = useRef<HTMLButtonElement>(null)
-  const schemaActionReturnFocus = useRef<HTMLElement>(null)
   const [batchBusy, setBatchBusy] = useState(false)
   const [stoppingBatch, setStoppingBatch] = useState(false)
   const [batchError, setBatchError] = useState<string | null>(null)
@@ -591,16 +510,6 @@ export default function Project({
   } | null>(null)
   const [schemaLoadError, setSchemaLoadError] = useState<string | null>(null)
   const [schemaVersion, setSchemaVersion] = useState(0)
-  const [expandedHistory, setExpandedHistory] = useState<ReadonlySet<string>>(() => new Set())
-  const [schemaHistory, setSchemaHistory] = useState<Record<string, SchemaHistoryState>>({})
-  const [previewingSchema, setPreviewingSchema] = useState<{ schemaRevisionId: string; name: string } | null>(null)
-  const [comparingSchema, setComparingSchema] = useState<{
-    extractionSchemaId: string
-    revisions: readonly SchemaRevisionSummary[]
-    fromRevisionId: string
-    toRevisionId: string
-  } | null>(null)
-  const [deletingSchema, setDeletingSchema] = useState<{ id: string; name: string } | null>(null)
   const [codebookOpen, setCodebookOpen] = useState(false)
   const codebookOpenRef = useRef(false)
   codebookOpenRef.current = codebookOpen
@@ -707,59 +616,6 @@ export default function Project({
     } catch (reason) {
       if (mountedRef.current) setDownloadFailure(explainDesktopError(reason))
     }
-  }
-
-  async function handleRetryIngestionRow(workflowId: string) {
-    if (retryingIngestions.has(workflowId)) return
-    setIngestionActionError(null)
-    setRetryingIngestions(current => new Set(current).add(workflowId))
-    try {
-      if (onRetryIngestion) await onRetryIngestion(workflowId)
-      else if (projectApi) await projectApi.retrySourceIngestion(projectId, workflowId)
-    } catch (reason) {
-      if (mountedRef.current) setIngestionActionError(explainDesktopError(reason))
-    } finally {
-      if (mountedRef.current) {
-        setRetryingIngestions(current => {
-          const next = new Set(current)
-          next.delete(workflowId)
-          return next
-        })
-      }
-    }
-  }
-
-  async function handleDismissIngestionRow(workflowId: string) {
-    setIngestionActionError(null)
-    try {
-      if (onDismissIngestion) await onDismissIngestion(workflowId)
-      else if (projectApi) await projectApi.dismissSourceIngestion(projectId, workflowId)
-    } catch (reason) {
-      if (mountedRef.current) setIngestionActionError(explainDesktopError(reason))
-    }
-  }
-
-  function toggleSchemaHistory(extractionSchemaId: string) {
-    setExpandedHistory(current => {
-      const next = new Set(current)
-      if (next.has(extractionSchemaId)) next.delete(extractionSchemaId)
-      else next.add(extractionSchemaId)
-      return next
-    })
-    const loaded = schemaHistory[extractionSchemaId]
-    if (loaded && loaded.status !== 'error') return
-    setSchemaHistory(current => ({ ...current, [extractionSchemaId]: { status: 'loading' } }))
-    listDesktopSchemaRevisions(extractionSchemaId, call, 50).then(
-      revisions => {
-        setSchemaHistory(current => ({ ...current, [extractionSchemaId]: { status: 'ready', revisions } }))
-      },
-      error => {
-        setSchemaHistory(current => ({
-          ...current,
-          [extractionSchemaId]: { status: 'error', message: explainDesktopError(error) },
-        }))
-      },
-    )
   }
 
   const codebookTarget: SchemaImportTarget = {
@@ -901,252 +757,56 @@ export default function Project({
             or use an Excel codebook or a spreadsheet of examples below.
           </p>
         ) : (
-          <ul className="divide-y divide-line">
-            {schemas.map(schema => {
-              const updatedAt = schema.latestCreatedAt ?? schema.createdAt
-              const expanded = expandedHistory.has(schema.id)
-              const history = schemaHistory[schema.id]
-              const orderedRevisions = history?.status === 'ready'
-                ? [...history.revisions].sort((a, b) => b.revisionNumber - a.revisionNumber)
-                : []
-              const latestRevision = orderedRevisions[0]
-              const previousRevision = orderedRevisions[1]
-              const isSelected = activeSchema?.id === schema.id
-              return (
-                <li className="px-1 py-3" key={schema.id}>
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <SchemaNameEditor
-                        name={schema.name}
-                        className="text-xs font-semibold text-ink"
-                        onSubmit={async name => {
-                          try {
-                            const renamed = await renameDesktopExtractionSchema(schema.id, name)
-                            setFetchedSchemas(curr =>
-                              curr?.projectId === projectId
-                                ? {
-                                    ...curr,
-                                    list: curr.list.map(item => item.id === renamed.id ? { ...item, name: renamed.name } : item),
-                                  }
-                                : curr,
-                            )
-                            refresh?.()
-                            return null
-                          } catch (error) {
-                            return explainDesktopError(error)
-                          }
-                        }}
-                      />
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {isSelected && schemas.length > 1 && (
-                        <span className="rounded-full bg-surface-muted px-1.5 py-0.5 text-[9.5px] font-semibold text-ink">
-                          Active
-                        </span>
-                      )}
-                      <span
-                        className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${
-                          schema.latestStabilisedAt
-                            ? 'bg-green/10 text-green'
-                            : 'bg-accent-soft text-accent'
-                        }`}
-                      >
-                        {schema.latestStabilisedAt ? 'Approved' : 'Not approved yet'}
-                      </span>
-                    </div>
-                  </div>
-                  <dl className="mt-1 flex flex-wrap gap-3 text-[11px] text-ink-faint">
-                    <div>
-                      <dt className="sr-only">Current version</dt>
-                      <dd>
-                        {schema.latestRevisionNumber
-                          ? `Current version ${schema.latestRevisionNumber}`
-                          : 'No current version'}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="sr-only">Fields</dt>
-                      <dd>{schema.latestFieldCount} {schema.latestFieldCount === 1 ? 'field' : 'fields'}</dd>
-                    </div>
-                    <div>
-                      <dt className="sr-only">Updated</dt>
-                      <dd>
-                        <time dateTime={updatedAt}>
-                          Updated {new Date(updatedAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}
-                        </time>
-                      </dd>
-                    </div>
-                  </dl>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-3">
-                    {schemas.length > 1 && !isSelected && (
-                      <button
-                        type="button"
-                        onClick={() => selectSchemaByUser(schema.id)}
-                        className="cursor-pointer text-[11px] font-semibold text-accent hover:underline"
-                      >
-                        Select
-                      </button>
-                    )}
-                    {data.sources.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          selectSchemaByUser(schema.id)
-                          onOpenTemplate(schema.id)
-                        }}
-                        className="cursor-pointer text-[11px] font-semibold text-accent hover:underline"
-                      >
-                        Open
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => toggleSchemaHistory(schema.id)}
-                      aria-expanded={expanded}
-                      className="cursor-pointer text-[11px] font-semibold text-accent hover:underline"
-                    >
-                      {expanded ? 'Hide version history' : 'Show version history'}
-                    </button>
-                    {schema.latestRevisionId && (
-                      <button
-                        type="button"
-                        onClick={event => {
-                          schemaActionReturnFocus.current = event.currentTarget
-                          setPreviewingSchema({
-                            schemaRevisionId: schema.latestRevisionId!,
-                            name: schema.name,
-                          })
-                        }}
-                        className="cursor-pointer text-[11px] font-semibold text-accent hover:underline"
-                      >
-                        View fields
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={event => {
-                        schemaActionReturnFocus.current = event.currentTarget
-                        setDeletingSchema({ id: schema.id, name: schema.name })
-                      }}
-                      className="cursor-pointer text-[11px] font-semibold text-danger hover:underline"
-                    >
-                      Delete
-                    </button>
-                  </div>
-                  {expanded && (
-                    <div className="mt-2 rounded-md border border-line bg-ink/[0.02] p-2">
-                      {!history || history.status === 'loading' ? (
-                        <p className="text-[11px] text-ink-muted" aria-busy="true">
-                          Loading versions…
-                        </p>
-                      ) : history.status === 'error' ? (
-                        <p className="text-[11px] text-danger [overflow-wrap:anywhere]" role="alert">
-                          {history.message}
-                        </p>
-                      ) : (
-                        <div className="space-y-2">
-                          {latestRevision && previousRevision && (
-                            <div className="flex items-center justify-end">
-                              <button
-                                type="button"
-                                onClick={event => {
-                                  schemaActionReturnFocus.current = event.currentTarget
-                                  setComparingSchema({
-                                    extractionSchemaId: schema.id,
-                                    revisions: history.revisions,
-                                    fromRevisionId: previousRevision.schemaRevisionId,
-                                    toRevisionId: latestRevision.schemaRevisionId,
-                                  })
-                                }}
-                                className="cursor-pointer rounded-sm text-[11px] font-medium text-accent outline-none hover:underline focus-visible:ring-2 focus-visible:ring-accent/40"
-                              >
-                                Compare revisions
-                              </button>
-                            </div>
-                          )}
-                          <ul className="space-y-1.5">
-                            {orderedRevisions.map(revision => (
-                              <li key={revision.schemaRevisionId} className="flex items-center justify-between gap-2 text-[11px]">
-                                <span>
-                                  <span className="font-semibold text-ink">v{revision.revisionNumber}</span>{' '}
-                                  <span className="text-ink-muted">
-                                    {new Date(revision.createdAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}
-                                  </span>
-                                  {revision.summary && <span className="text-ink-faint"> · {revision.summary}</span>}
-                                </span>
-                                <div className="flex items-center gap-2">
-                                  {latestRevision && revision.schemaRevisionId !== latestRevision.schemaRevisionId && (
-                                    <button
-                                      type="button"
-                                      aria-label={`Compare v${revision.revisionNumber} with v${latestRevision.revisionNumber}`}
-                                      onClick={event => {
-                                        schemaActionReturnFocus.current = event.currentTarget
-                                        setComparingSchema({
-                                          extractionSchemaId: schema.id,
-                                          revisions: history.revisions,
-                                          fromRevisionId: revision.schemaRevisionId,
-                                          toRevisionId: latestRevision.schemaRevisionId,
-                                        })
-                                      }}
-                                      className="cursor-pointer rounded-sm text-[11px] font-medium text-ink-muted outline-none hover:text-ink hover:underline"
-                                    >
-                                      Compare
-                                    </button>
-                                  )}
-                                  <span
-                                    className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${
-                                      revision.stabilisedAt
-                                        ? 'bg-green/10 text-green'
-                                        : 'bg-accent-soft text-accent'
-                                    }`}
-                                  >
-                                    {revision.stabilisedAt ? 'Approved' : 'Not approved yet'}
-                                  </span>
-                                </div>
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </li>
+          <ProjectTemplates
+            schemas={schemas}
+            projectContextId={projectId}
+            projectApi={{
+              renameExtractionSchema: projectApi?.renameExtractionSchema ?? desktopProjectApi.renameExtractionSchema,
+              deleteExtractionSchema: projectApi?.deleteExtractionSchema ?? desktopProjectApi.deleteExtractionSchema,
+            }}
+            durableApi={durableApi ?? desktopDurableApi}
+            syncVersion={schemaVersion}
+            historyLimit={50}
+            activeId={activeSchema?.id}
+            onSelect={schemas.length > 1 ? selectSchemaByUser : undefined}
+            onOpen={data.sources.length ? onOpenTemplate : undefined}
+            onDeleted={id => {
+              onSchemaDeleted?.(id)
+              if (id === effectiveSelectedSchemaId) selectSchemaByUser(null)
+              setFetchedSchemas(curr =>
+                curr?.projectId === projectId
+                  ? { ...curr, list: curr.list.filter(item => item.id !== id) }
+                  : curr,
               )
-            })}
-          </ul>
+              refresh?.()
+            }}
+            explainError={explainDesktopError}
+            onRenamed={(id, name) => {
+              setFetchedSchemas(curr => curr?.projectId === projectId ? {
+                ...curr,
+                list: curr.list.map(item => item.id === id ? { ...item, name } : item),
+              } : curr)
+              refresh?.()
+            }}
+          />
         )}
       </section>
 
-      <section className="mb-6 space-y-1 border-b border-line pb-6" aria-label="From a codebook">
-        <h2 className="text-xs font-bold text-ink-muted">
-          <button
-            type="button"
-            disabled={creatingTemplate || creatingBusy}
-            onClick={() => {
-              templateActionGenRef.current += 1
-              codebookOpenRef.current = true
-              setCodebookOpen(true)
-            }}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-default disabled:opacity-40 disabled:hover:text-ink-muted"
-          >
-            <span aria-hidden="true" className="inline-block text-[10px]">＋</span>
-            Or import an Excel codebook…
-          </button>
-        </h2>
-        <p className="text-[11px] text-ink-faint">
-          Each codebook column becomes a template field.
-        </p>
-        <SchemaImport
-          schema={codebookTarget}
-          disabled={creatingTemplate || creatingBusy}
-          open={codebookOpen}
-          onClose={() => {
-            codebookOpenRef.current = false
-            setCodebookOpen(false)
-          }}
-          previewWorkbook={previewWorkbook}
-        />
-      </section>
+      <ProjectCodebook
+        schema={codebookTarget}
+        disabled={creatingTemplate || creatingBusy}
+        open={codebookOpen}
+        onOpen={() => {
+          templateActionGenRef.current += 1
+          codebookOpenRef.current = true
+          setCodebookOpen(true)
+        }}
+        onClose={() => {
+          codebookOpenRef.current = false
+          setCodebookOpen(false)
+        }}
+        previewWorkbook={previewWorkbook}
+      />
 
       {tab === 'schemas' && projectApi?.spreadsheet && projectApi.capabilities?.spreadsheets !== false && (
         <ProjectSpreadsheetPanel
@@ -1189,48 +849,21 @@ export default function Project({
   const nowMs = useNow(importing)
   const importSummary = parsingSummary(visibleIngestions, nowMs)
   const pendingIngestionRows = visibleIngestions.length > 0 ? (
-    <>
-      {visibleIngestions.map(ingestion => (
-        <li className="flex items-center gap-3 px-1 py-3" key={ingestion.workflowId}>
-          <PdfIcon />
-          <span className="min-w-0 flex-1">
-            <span className="block truncate text-xs font-semibold text-ink" title={ingestion.name}>
-              {ingestion.name}
-            </span>
-            {ingestion.status === 'failed' ? (
-              <span className="block text-[11px] leading-snug text-danger [overflow-wrap:anywhere]">
-                {ingestion.failure.message}
-              </span>
-            ) : (
-              <span className="block text-[11px] text-ink-faint">
-                {liveIngestionLabel(ingestion, nowMs)}
-              </span>
-            )}
-          </span>
-          {ingestion.status === 'failed' && (
-            <span className="flex shrink-0 gap-2">
-              {ingestion.retryable && (
-                <Button
-                  size="sm"
-                  disabled={retryingIngestions.has(ingestion.workflowId)}
-                  aria-label={`Retry ${ingestion.name}`}
-                  onClick={() => void handleRetryIngestionRow(ingestion.workflowId)}
-                >
-                  Retry
-                </Button>
-              )}
-              <Button
-                size="sm"
-                aria-label={`Dismiss ${ingestion.name}`}
-                onClick={() => void handleDismissIngestionRow(ingestion.workflowId)}
-              >
-                Dismiss
-              </Button>
-            </span>
-          )}
-        </li>
-      ))}
-    </>
+    <ProjectIngestions
+      key={projectId}
+      ingestions={visibleIngestions}
+      nowMs={nowMs}
+      onRetry={async id => {
+        if (onRetryIngestion) await onRetryIngestion(id)
+        else await projectApi?.retrySourceIngestion(projectId, id)
+      }}
+      onDismiss={async id => {
+        if (onDismissIngestion) await onDismissIngestion(id)
+        else await projectApi?.dismissSourceIngestion(projectId, id)
+      }}
+      onUpload={onImport}
+      explainError={explainDesktopError}
+    />
   ) : undefined
 
   const resolvedRuns = runs !== undefined ? runs : (
@@ -1396,17 +1029,12 @@ export default function Project({
           }))}
           picker={{ open: onImport }}
           controls={modelControls}
-          notices={(downloadFailure || ingestionActionError || importSummary) ? (
+          notices={(downloadFailure || importSummary) ? (
             <div className="mt-2 space-y-1">
               {importSummary && <p className="py-2 text-xs text-ink-muted">{importSummary}</p>}
               {downloadFailure && (
                 <p className="text-xs text-danger [overflow-wrap:anywhere]" role="alert">
                   {downloadFailure}
-                </p>
-              )}
-              {ingestionActionError && (
-                <p className="text-xs text-danger [overflow-wrap:anywhere]" role="alert">
-                  {ingestionActionError}
                 </p>
               )}
             </div>
@@ -1452,57 +1080,6 @@ export default function Project({
           }}
           onCancel={() => setDeletingSource(null)}
           returnFocusRef={deleteSourceReturnFocus}
-        />
-      )}
-      {deletingSchema && (
-        <DeleteDialog
-          title="Delete template"
-          description={
-            <span className="[overflow-wrap:anywhere]">
-              Deleting “{deletingSchema.name}” permanently removes it and its version history. This cannot be undone.
-            </span>
-          }
-          onConfirm={async () => {
-            try {
-              await deleteDesktopExtractionSchema(deletingSchema.id)
-              onSchemaDeleted?.(deletingSchema.id)
-              if (deletingSchema.id === effectiveSelectedSchemaId) selectSchemaByUser(null)
-              setFetchedSchemas(curr =>
-                curr?.projectId === projectId
-                  ? { ...curr, list: curr.list.filter(item => item.id !== deletingSchema.id) }
-                  : curr,
-              )
-              refresh?.()
-              return null
-            } catch (error) {
-              return { message: explainDesktopError(error) }
-            }
-          }}
-          onCancel={() => setDeletingSchema(null)}
-          returnFocusRef={schemaActionReturnFocus}
-        />
-      )}
-      {previewingSchema && (
-        <SchemaFieldsPreviewDialog
-          schemaRevisionId={previewingSchema.schemaRevisionId}
-          schemaName={previewingSchema.name}
-          onDismiss={() => setPreviewingSchema(null)}
-          returnFocusRef={schemaActionReturnFocus}
-        />
-      )}
-      {comparingSchema && (
-        <SchemaRevisionDiffView
-          layout="wide"
-          projectContextId={projectId}
-          extractionSchemaId={comparingSchema.extractionSchemaId}
-          revisions={comparingSchema.revisions}
-          initialFromRevisionId={comparingSchema.fromRevisionId}
-          initialToRevisionId={comparingSchema.toRevisionId}
-          loadRevision={(id) => getDesktopSchemaRevision(id)}
-          onClose={() => {
-            setComparingSchema(null)
-            queueMicrotask(() => schemaActionReturnFocus.current?.focus())
-          }}
         />
       )}
     </ProjectPageView>

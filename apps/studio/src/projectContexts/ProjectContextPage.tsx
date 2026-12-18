@@ -1,6 +1,6 @@
 import { ReprocessSourceModal } from './ReprocessSourceModal'
 import { sourceName } from '../sourceIngestionMachine'
-import { useEffect, useId, useRef, useState, type RefObject } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { NavigableRoute, ProjectResource } from '../projectNavigation'
 import type { SourceIngestionItem, SourceLayout } from '../sourceIngestionMachine'
 import ProjectPageView from './ProjectPageView'
@@ -8,22 +8,19 @@ import ProjectSources from './ProjectSources'
 import { PdfIcon } from './projectIcons'
 import ProjectSpreadsheetPanel from './ProjectSpreadsheetPanel'
 import { isLiveIngestion } from '../../shared/sourceDocumentIngestion.contract'
-import { ExtractionSchemaHasExtractionsError } from '../schemaRevisions'
-import { extractBatchErrorCode, useBatchApi, type ExtractionSchemaListItem } from '../batchApi'
+import { useBatchApi, type ExtractionSchemaListItem } from '../batchApi'
 import { useDurableApi } from '../durableApi'
 import { useProjectApi } from '../projectApi'
-import { SchemaImport, type SchemaImportTarget } from '../SchemaImport'
+import { ProjectIngestions, ProjectCodebook } from './ProjectImports'
+import type { SchemaImportTarget } from '../SchemaImport'
 import { defaultSchemaName } from '../schemaNames'
-import type { SchemaRevision, SchemaRevisionSummary } from '../../shared/schemaRevision.contract'
-import SchemaRevisionDiffView from '../SchemaRevisionDiffView'
-import SchemaNameEditor from '../SchemaNameEditor'
-import SchemaView from '../SchemaView'
-import { Button, DeleteDialog, ModalDialog, EmptyState } from '../ui'
+import ProjectTemplates from './ProjectTemplates'
+import { Button, DeleteDialog, EmptyState } from '../ui'
 import BatchExtractionsPanel from './BatchExtractionsPanel'
 import { useSourceDocumentDownload } from './useSourceDocumentDownload'
 import { pendingSources, useProjectContexts } from './useProjectContexts'
 import ProjectStatus from './ProjectStatus'
-import { liveIngestionLabel, parsingSummary, useNow } from './ingestionEstimate'
+import { parsingSummary, useNow } from './ingestionEstimate'
 import { EvaluationRoundsPanel } from './EvaluationRoundsPanel'
 
 export type ProjectContextPageProps = {
@@ -49,106 +46,6 @@ type SchemaListState =
       schemas: ExtractionSchemaListItem[]
     }
   | { status: 'error'; requestKey: string; message: string }
-
-// A schema's version history is fetched lazily, per schema, only once its
-// row is expanded — most projects have one schema with a handful of
-// revisions, so there's no need to fan out a request per schema on load.
-type SchemaHistoryState =
-  | { status: 'loading' }
-  | { status: 'ready'; revisions: SchemaRevisionSummary[] }
-  | { status: 'error'; message: string }
-
-function SchemaFieldsPreview({ revision }: { revision: SchemaRevision }) {
-  return <SchemaView definition={revision} recordScope={revision.recordScope} />
-}
-
-type SchemaFieldsPreviewState =
-  | { status: 'loading' }
-  | { status: 'ready'; revision: SchemaRevision }
-  | { status: 'error'; message: string }
-
-function SchemaFieldsPreviewDialog({
-  projectContextId,
-  extractionSchemaId,
-  schemaRevisionId,
-  schemaName,
-  onDismiss,
-  returnFocusRef,
-}: {
-  projectContextId: string
-  extractionSchemaId: string
-  schemaRevisionId: string
-  schemaName: string
-  onDismiss: () => void
-  returnFocusRef: RefObject<HTMLElement | null>
-}) {
-  const durableApi = useDurableApi()
-  const titleId = useId()
-  const closeRef = useRef<HTMLButtonElement>(null)
-  const [state, setState] = useState<SchemaFieldsPreviewState>({
-    status: 'loading',
-  })
-
-  useEffect(() => {
-    const controller = new AbortController()
-    durableApi.getSchemaRevision(
-      projectContextId,
-      extractionSchemaId,
-      schemaRevisionId,
-      controller.signal,
-    ).then(
-      (revision) => {
-        if (!controller.signal.aborted)
-          setState({ status: 'ready', revision })
-      },
-      (error: unknown) => {
-        if (!controller.signal.aborted)
-          setState({
-            status: 'error',
-            message:
-              error instanceof Error
-                ? error.message
-                : 'Could not load this Template Revision.',
-          })
-      },
-    )
-    return () => controller.abort()
-  }, [durableApi, projectContextId, extractionSchemaId, schemaRevisionId])
-
-  return (
-    <ModalDialog
-      className="m-auto flex h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-card border border-line bg-surface p-5 text-ink backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]"
-      labelledBy={titleId}
-      initialFocusRef={closeRef}
-      returnFocusRef={returnFocusRef}
-      onDismiss={onDismiss}
-    >
-      <div className="flex shrink-0 items-center justify-between gap-2">
-        <h2 id={titleId} className="min-w-0 text-sm font-bold text-ink [overflow-wrap:anywhere]">
-          {schemaName} — fields
-        </h2>
-        <Button ref={closeRef} size="sm" className="shrink-0" onClick={onDismiss}>
-          Close
-        </Button>
-      </div>
-      <div className="mt-3 min-h-0 flex-1 overflow-hidden rounded-md border border-line bg-surface">
-        {state.status === 'loading' && (
-          <p className="p-4 text-xs text-ink-muted" aria-busy="true">
-            Loading fields…
-          </p>
-        )}
-        {state.status === 'error' && (
-          <p className="p-4 text-xs text-danger [overflow-wrap:anywhere]" role="alert">
-            {state.message}
-          </p>
-        )}
-        {state.status === 'ready' && (
-          <SchemaFieldsPreview revision={state.revision} />
-        )}
-      </div>
-    </ModalDialog>
-  )
-}
 
 /**
  * Managing one Project Context: its name, its Source Documents, and adding
@@ -192,7 +89,6 @@ export default function ProjectContextPage({
     deleteSourceDocument,
     refreshProjects,
   } = useProjectContexts()
-  const [dismissFailures, setDismissFailures] = useState<Readonly<Record<string, string>>>({})
   const fileInput = useRef<HTMLInputElement>(null)
   const [reprocessingSource, setReprocessingSource] = useState<{
     sourceDocumentId: string
@@ -215,39 +111,8 @@ export default function ProjectContextPage({
     useState<SchemaListState | null>(null)
   const [schemaRetry, setSchemaRetry] = useState(0)
   const [schemaSyncVersion, setSchemaSyncVersion] = useState(0)
-  const [historySyncVersion, setHistorySyncVersion] = useState(0)
   const schemaListPendingRef = useRef(false)
   const schemaRequestKey = `${projectContextId}:${schemaRetry}`
-  const [expandedSchemaHistory, setExpandedSchemaHistory] = useState<
-    ReadonlySet<string>
-  >(new Set())
-  const expandedSchemaHistoryRef = useRef(expandedSchemaHistory)
-  useEffect(() => {
-    expandedSchemaHistoryRef.current = expandedSchemaHistory
-  }, [expandedSchemaHistory])
-  const [schemaHistory, setSchemaHistory] = useState<
-    Record<string, SchemaHistoryState>
-  >({})
-  const [deletingSchema, setDeletingSchema] = useState<{
-    extractionSchemaId: string
-    name: string
-    /** Set once a plain delete was refused for having Extractions — the
-     *  dialog stays open with a stronger warning, and confirming again
-     *  retries with `force: true`. */
-    blocked: boolean
-  } | null>(null)
-  const [previewingSchema, setPreviewingSchema] = useState<{
-    extractionSchemaId: string
-    schemaRevisionId: string
-    name: string
-  } | null>(null)
-  const [comparingSchema, setComparingSchema] = useState<{
-    extractionSchemaId: string
-    revisions: readonly SchemaRevisionSummary[]
-    fromRevisionId: string
-    toRevisionId: string
-  } | null>(null)
-  const schemaActionReturnFocus = useRef<HTMLElement>(null)
   const schemaList =
     settledSchemaList?.requestKey === schemaRequestKey
       ? settledSchemaList
@@ -301,113 +166,20 @@ export default function ProjectContextPage({
               : `${ingestion.name}: ${ingestion.status}.`,
           ),
         ].join(' ')
-  const [retrying, setRetrying] = useState<ReadonlySet<string>>(new Set())
-  const noteRowFailure = (workflowId: string, refused: { message: string } | null) =>
-    setDismissFailures((current) => {
-      const next = { ...current }
-      if (refused) next[workflowId] = refused.message
-      else delete next[workflowId]
-      return next
-    })
-  const dismiss = async (workflowId: string) => {
-    noteRowFailure(workflowId, await dismissIngestion(projectContextId, workflowId))
-  }
-  const retryIngestionRow = async (workflowId: string) => {
-    setRetrying((current) => new Set(current).add(workflowId))
-    noteRowFailure(workflowId, await retryIngestion(projectContextId, workflowId))
-    setRetrying((current) => {
-      const next = new Set(current)
-      next.delete(workflowId)
-      return next
-    })
-  }
-
   const addFiles = (files: readonly File[]) => {
     if (!files.length) return
     addSources(files.map((file) => ({ projectContextId, file, layout })))
   }
 
   useEffect(() => observeIngestions(projectContextId), [observeIngestions, projectContextId])
-  function toggleSchemaHistory(extractionSchemaId: string) {
-    setExpandedSchemaHistory((current) => {
-      const next = new Set(current)
-      if (next.has(extractionSchemaId)) next.delete(extractionSchemaId)
-      else next.add(extractionSchemaId)
-      return next
-    })
-    const loaded = schemaHistory[extractionSchemaId]
-    if (loaded && loaded.status !== 'error') return
-    setSchemaHistory((current) => ({
-      ...current,
-      [extractionSchemaId]: { status: 'loading' },
-    }))
-    durableApi.listSchemaRevisions(projectContextId, extractionSchemaId).then(
-      (revisions) => {
-        setSchemaHistory((current) => ({
-          ...current,
-          [extractionSchemaId]: { status: 'ready', revisions },
-        }))
-      },
-      (error: unknown) => {
-        setSchemaHistory((current) => ({
-          ...current,
-          [extractionSchemaId]: {
-            status: 'error',
-            message:
-              error instanceof Error
-                ? error.message
-                : 'Could not load version history.',
-          },
-        }))
-      },
-    )
-  }
 
   useEffect(() => {
     if (tab !== 'schemas' || !durableApi.subscribeSchemaSync) return
     return durableApi.subscribeSchemaSync(projectContextId, (event) => {
       if (event.kind === 'focus' && schemaListPendingRef.current) return
       setSchemaSyncVersion((value) => value + 1)
-      setHistorySyncVersion((value) => value + 1)
-      setSchemaHistory((current) => {
-        const expanded = expandedSchemaHistoryRef.current
-        if (expanded.size === 0) {
-          return Object.keys(current).length === 0 ? current : {}
-        }
-        const next: Record<string, SchemaHistoryState> = {}
-        for (const id of expanded) {
-          if (current[id]) next[id] = current[id]
-        }
-        return next
-      })
     })
   }, [durableApi, projectContextId, tab])
-
-  useEffect(() => {
-    if (tab !== 'schemas' || historySyncVersion === 0) return
-    const expandedIds = [...expandedSchemaHistory]
-    if (expandedIds.length === 0) return
-    const controller = new AbortController()
-    for (const extractionSchemaId of expandedIds) {
-      void durableApi
-        .listSchemaRevisions(projectContextId, extractionSchemaId, undefined, controller.signal)
-        .then(
-        (revisions) => {
-          if (controller.signal.aborted) return
-          setSchemaHistory((current) => ({
-            ...current,
-            [extractionSchemaId]: { status: 'ready', revisions },
-          }))
-        },
-        () => {
-          // Keep existing visible history on transient error; deleted schemas disappear from schemaList.
-        },
-      )
-    }
-    return () => controller.abort()
-    // Only re-fetch expanded rows when a schema sync event fires; expanding a row is handled by toggleSchemaHistory.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectContextId, tab, historySyncVersion])
 
   useEffect(() => {
     if (tab !== 'schemas') return
@@ -618,58 +390,14 @@ export default function ProjectContextPage({
                     )}
                 </li>
               ))}
-              {serverIngestions.map((ingestion) => (
-                <li
-                  className="flex items-center gap-3 px-1 py-3"
-                  key={ingestion.workflowId}
-                >
-                  <PdfIcon />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-xs font-semibold text-ink" title={ingestion.name}>
-                      {ingestion.name}
-                    </span>
-                    {ingestion.status === 'failed' ? (
-                      <span className="block text-[11px] leading-snug text-danger [overflow-wrap:anywhere]">
-                        {ingestion.failure.message}
-                        {dismissFailures[ingestion.workflowId] && (
-                          <span className="block">{dismissFailures[ingestion.workflowId]}</span>
-                        )}
-                      </span>
-                    ) : (
-                      <span className="block text-[11px] text-ink-faint">
-                        {liveIngestionLabel(ingestion, nowMs)}
-                      </span>
-                    )}
-                  </span>
-                  {ingestion.status === 'failed' && (
-                    <span className="flex shrink-0 gap-2">
-                      {/* Studio kept the PDF: Retry needs no new upload. */}
-                      {ingestion.retryable ? (
-                        <Button
-                          onClick={() => void retryIngestionRow(ingestion.workflowId)}
-                          disabled={retrying.has(ingestion.workflowId)}
-                          aria-label={`Retry ${ingestion.name}`}
-                        >
-                          Retry
-                        </Button>
-                      ) : (
-                        <Button
-                          onClick={() => fileInput.current?.click()}
-                          aria-label={`Upload ${ingestion.name} again`}
-                        >
-                          Upload again
-                        </Button>
-                      )}
-                      <Button
-                        onClick={() => void dismiss(ingestion.workflowId)}
-                        aria-label={`Dismiss ${ingestion.name}`}
-                      >
-                        Dismiss
-                      </Button>
-                    </span>
-                  )}
-                </li>
-              ))}
+              <ProjectIngestions
+                key={projectContextId}
+                ingestions={serverIngestions}
+                nowMs={nowMs}
+                onRetry={id => retryIngestion(projectContextId, id)}
+                onDismiss={id => dismissIngestion(projectContextId, id)}
+                onUpload={() => fileInput.current?.click()}
+              />
             </>
           )}
         />
@@ -690,228 +418,45 @@ export default function ProjectContextPage({
                   No templates yet. Open any document above: its chat suggests one from it.
                 </p>
               ) : (
-                <ul className="divide-y divide-line">
-                  {schemaList.schemas.map((schema) => {
-                    const updatedAt =
-                      schema.currentRevision?.createdAt ?? schema.createdAt
-                    const expanded = expandedSchemaHistory.has(
-                      schema.extractionSchemaId,
+                <ProjectTemplates
+                  schemas={schemaList.schemas.map(schema => ({
+                    id: schema.extractionSchemaId,
+                    name: schema.name,
+                    createdAt: schema.createdAt,
+                    latestCreatedAt: schema.currentRevision?.createdAt,
+                    latestRevisionNumber: schema.currentRevision?.revisionNumber,
+                    latestRevisionId: schema.currentRevision?.schemaRevisionId,
+                  }))}
+                  projectContextId={projectContextId}
+                  durableApi={durableApi}
+                  projectApi={projectApi}
+                  syncVersion={schemaSyncVersion}
+                  allowForceDelete
+                  onDeleted={id => {
+                    setSettledSchemaList((current) =>
+                      current?.status === 'ready' &&
+                      current.requestKey === schemaRequestKey
+                        ? {
+                            ...current,
+                            schemas: current.schemas.filter(item => item.extractionSchemaId !== id),
+                          }
+                        : current,
                     )
-                    const history = schemaHistory[schema.extractionSchemaId]
-                    const orderedRevisions =
-                      history?.status === 'ready'
-                        ? [...history.revisions].sort((a, b) => b.revisionNumber - a.revisionNumber)
-                        : []
-                    const latestRevision = orderedRevisions[0]
-                    const previousRevision = orderedRevisions[1]
-                    return (
-                      <li className="px-1 py-3" key={schema.extractionSchemaId}>
-                        <SchemaNameEditor
-                          name={schema.name}
-                          className="text-xs font-semibold text-ink"
-                          onSubmit={async (name) => {
-                            try {
-                              if (!projectApi.renameExtractionSchema) {
-                                return 'Renaming templates is not available here.'
-                              }
-                              const renamed = await projectApi.renameExtractionSchema(
-                                projectContextId,
-                                schema.extractionSchemaId,
-                                name,
-                              )
-                              setSettledSchemaList((current) =>
-                                current?.status === 'ready' &&
-                                current.requestKey === schemaRequestKey
-                                  ? {
-                                      ...current,
-                                      schemas: current.schemas.map((item) =>
-                                        item.extractionSchemaId ===
-                                        renamed.extractionSchemaId
-                                          ? { ...item, name: renamed.name }
-                                          : item,
-                                      ),
-                                    }
-                                  : current,
-                              )
-                              return null
-                            } catch (error) {
-                              return error instanceof Error
-                                ? error.message
-                                : 'Template could not be renamed.'
-                            }
-                          }}
-                        />
-                        <dl className="mt-1 flex gap-3 text-[11px] text-ink-faint">
-                          <div>
-                            <dt className="sr-only">Current version</dt>
-                            <dd>
-                              {schema.currentRevision
-                                ? `Current version ${schema.currentRevision.revisionNumber}`
-                                : 'No current version'}
-                            </dd>
-                          </div>
-                          <div>
-                            <dt className="sr-only">Updated</dt>
-                            <dd>
-                              <time dateTime={updatedAt}>
-                                Updated{' '}
-                                {new Date(updatedAt).toLocaleDateString(
-                                  undefined,
-                                  {
-                                    dateStyle: 'medium',
-                                  },
-                                )}
-                              </time>
-                            </dd>
-                          </div>
-                        </dl>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-3">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              toggleSchemaHistory(schema.extractionSchemaId)
-                            }
-                            aria-expanded={expanded}
-                            className="text-[11px] font-semibold text-accent"
-                          >
-                            {expanded
-                              ? 'Hide version history'
-                              : 'Show version history'}
-                          </button>
-                          {schema.currentRevision && (
-                            <button
-                              type="button"
-                              onClick={(event) => {
-                                schemaActionReturnFocus.current =
-                                  event.currentTarget
-                                setPreviewingSchema({
-                                  extractionSchemaId:
-                                    schema.extractionSchemaId,
-                                  schemaRevisionId:
-                                    schema.currentRevision!.schemaRevisionId,
-                                  name: schema.name,
-                                })
-                              }}
-                              className="text-[11px] font-semibold text-accent"
-                            >
-                              View fields
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={(event) => {
-                              schemaActionReturnFocus.current =
-                                event.currentTarget
-                              setDeletingSchema({
-                                extractionSchemaId:
-                                  schema.extractionSchemaId,
-                                name: schema.name,
-                                blocked: false,
-                              })
-                            }}
-                            className="text-[11px] font-semibold text-danger"
-                          >
-                            Delete
-                          </button>
-                        </div>
-                        {expanded && (
-                          <div className="mt-2 rounded-md border border-line bg-ink/[0.02] p-2">
-                            {!history || history.status === 'loading' ? (
-                              <p
-                                className="text-[11px] text-ink-muted"
-                                aria-busy="true"
-                              >
-                                Loading versions…
-                              </p>
-                            ) : history.status === 'error' ? (
-                              <p
-                                className="text-[11px] text-danger [overflow-wrap:anywhere]"
-                                role="alert"
-                              >
-                                {history.message}
-                              </p>
-                            ) : (
-                              <div className="space-y-2">
-                                {latestRevision && previousRevision && (
-                                  <div className="flex items-center justify-end">
-                                    <button
-                                      type="button"
-                                      onClick={(event) => {
-                                        schemaActionReturnFocus.current = event.currentTarget
-                                        setComparingSchema({
-                                          extractionSchemaId: schema.extractionSchemaId,
-                                          revisions: history.revisions,
-                                          fromRevisionId: previousRevision.schemaRevisionId,
-                                          toRevisionId: latestRevision.schemaRevisionId,
-                                        })
-                                      }}
-                                      className="cursor-pointer rounded-sm text-[11px] font-medium text-accent outline-none hover:underline focus-visible:ring-2 focus-visible:ring-accent/40"
-                                    >
-                                      Compare revisions
-                                    </button>
-                                  </div>
-                                )}
-                                <ul className="space-y-1.5">
-                                  {history.revisions.map((revision) => (
-                                    <li
-                                      key={revision.schemaRevisionId}
-                                      className="flex items-center justify-between gap-2 text-[11px]"
-                                    >
-                                      <span>
-                                        <span className="font-semibold text-ink">
-                                          v{revision.revisionNumber}
-                                        </span>{' '}
-                                        <span className="text-ink-muted">
-                                          {new Date(
-                                            revision.createdAt,
-                                          ).toLocaleDateString(undefined, {
-                                            dateStyle: 'medium',
-                                          })}
-                                        </span>
-                                      </span>
-                                      <div className="flex items-center gap-2">
-                                        {latestRevision &&
-                                          revision.schemaRevisionId !== latestRevision.schemaRevisionId && (
-                                            <button
-                                              type="button"
-                                              aria-label={`Compare v${revision.revisionNumber} with v${latestRevision.revisionNumber}`}
-                                              onClick={(event) => {
-                                                schemaActionReturnFocus.current = event.currentTarget
-                                                setComparingSchema({
-                                                  extractionSchemaId: schema.extractionSchemaId,
-                                                  revisions: history.revisions,
-                                                  fromRevisionId: revision.schemaRevisionId,
-                                                  toRevisionId: latestRevision.schemaRevisionId,
-                                                })
-                                              }}
-                                              className="cursor-pointer rounded-sm text-[11px] font-medium text-ink-muted outline-none hover:text-ink hover:underline"
-                                            >
-                                              Compare
-                                            </button>
-                                          )}
-                                        <span
-                                          className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${
-                                            revision.stabilisedAt
-                                              ? 'bg-green/10 text-green'
-                                              : 'bg-accent-soft text-accent'
-                                          }`}
-                                        >
-                                          {revision.stabilisedAt
-                                            ? 'Approved'
-                                            : 'Not approved yet'}
-                                        </span>
-                                      </div>
-                                    </li>
-                                  ))}
-                                </ul>
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </li>
+                    // Its revisions, Extractions, reviews and Batch Extractions went with it: the project's summary (its phase
+                    // and counts) and its Batch Extractions are read again.
+                    refreshProjects()
+                  }}
+                  onRenamed={(id, name) => {
+                    setSettledSchemaList(current =>
+                      current?.status === 'ready' && current.requestKey === schemaRequestKey
+                        ? {
+                            ...current,
+                            schemas: current.schemas.map(item => item.extractionSchemaId === id ? { ...item, name } : item),
+                          }
+                        : current,
                     )
-                  })}
-                </ul>
+                  }}
+                />
               )
             ) : schemaList?.status === 'error' ? (
               <div className="flex flex-col items-center gap-3 py-6 text-center">
@@ -932,33 +477,14 @@ export default function ProjectContextPage({
             )}
           </section>
 
-          <section
-            className="mb-6 space-y-1 border-b border-line pb-6"
-            aria-label="From a codebook"
-          >
-            <h2 className="text-xs font-bold text-ink-muted">
-              <button
-                type="button"
-                onClick={() => setCodebookOpen(true)}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent/40"
-              >
-                <span aria-hidden="true" className="inline-block text-[10px]">
-                  ＋
-                </span>
-                Or import an Excel codebook…
-              </button>
-            </h2>
-            <p className="text-[11px] text-ink-faint">
-              Each codebook column becomes a template field.
-            </p>
-            <SchemaImport
-              schema={codebookTarget}
-              disabled={!projectApi.createExtractionSchema}
-              open={codebookOpen}
-              onClose={() => setCodebookOpen(false)}
-              previewWorkbook={projectApi.previewWorkbook}
-            />
-          </section>
+          <ProjectCodebook
+            schema={codebookTarget}
+            disabled={!projectApi.createExtractionSchema}
+            open={codebookOpen}
+            onOpen={() => setCodebookOpen(true)}
+            onClose={() => setCodebookOpen(false)}
+            previewWorkbook={projectApi.previewWorkbook}
+          />
 
           {spreadsheetsSupported && projectApi.spreadsheet && tab === 'schemas' && (
             <ProjectSpreadsheetPanel
@@ -1031,114 +557,6 @@ export default function ProjectContextPage({
           returnFocusRef={deleteSourceReturnFocus}
         />
       )}
-      {deletingSchema && (
-        <DeleteDialog
-          title="Delete template"
-          description={
-            deletingSchema.blocked ? (
-              <span className="[overflow-wrap:anywhere]">
-                “{deletingSchema.name}” has Extractions run against it.
-                Deleting it anyway also permanently deletes those
-                Extractions, along with its version history. This cannot be
-                undone.
-              </span>
-            ) : (
-              <span className="[overflow-wrap:anywhere]">
-                Deleting “{deletingSchema.name}” permanently removes it and
-                its version history. This cannot be undone.
-              </span>
-            )
-          }
-          confirmLabel={deletingSchema.blocked ? 'Delete anyway' : undefined}
-          onConfirm={async () => {
-            try {
-              if (!projectApi.deleteExtractionSchema) {
-                return { message: 'Deleting templates is not available here.' }
-              }
-              await projectApi.deleteExtractionSchema(
-                projectContextId,
-                deletingSchema.extractionSchemaId,
-                { force: deletingSchema.blocked },
-              )
-              setSettledSchemaList((current) =>
-                current?.status === 'ready' &&
-                current.requestKey === schemaRequestKey
-                  ? {
-                      ...current,
-                      schemas: current.schemas.filter(
-                        (item) =>
-                          item.extractionSchemaId !==
-                          deletingSchema.extractionSchemaId,
-                      ),
-                    }
-                  : current,
-              )
-              // Its revisions, Extractions, reviews and Batch Extractions went with it: the project's summary (its phase
-              // and counts) and its Batch Extractions are read again.
-              refreshProjects()
-              return null
-            } catch (error) {
-              if (
-                (error instanceof ExtractionSchemaHasExtractionsError ||
-                  extractBatchErrorCode(error) === 'extraction_schema_has_extractions') &&
-                !deletingSchema.blocked
-              ) {
-                setDeletingSchema({ ...deletingSchema, blocked: true })
-                return {
-                  message:
-                    error instanceof Error
-                      ? error.message
-                      : 'This template has extractions run against it.',
-                }
-              }
-              return {
-                message:
-                  error instanceof Error
-                    ? error.message
-                    : 'Extraction Template could not be deleted.',
-              }
-            }
-          }}
-          onCancel={() => setDeletingSchema(null)}
-          returnFocusRef={schemaActionReturnFocus}
-        />
-      )}
-      {previewingSchema && (
-        <SchemaFieldsPreviewDialog
-          projectContextId={projectContextId}
-          extractionSchemaId={previewingSchema.extractionSchemaId}
-          schemaRevisionId={previewingSchema.schemaRevisionId}
-          schemaName={previewingSchema.name}
-          onDismiss={() => setPreviewingSchema(null)}
-          returnFocusRef={schemaActionReturnFocus}
-        />
-      )}
-      {(() => {
-        if (!comparingSchema) return null
-        if (
-          schemaList?.status === 'ready' &&
-          !schemaList.schemas.some((item) => item.extractionSchemaId === comparingSchema.extractionSchemaId)
-        ) {
-          return null
-        }
-        const liveHistory = schemaHistory[comparingSchema.extractionSchemaId]
-        const liveRevisions =
-          liveHistory?.status === 'ready' ? liveHistory.revisions : comparingSchema.revisions
-        return (
-          <SchemaRevisionDiffView
-            layout="wide"
-            projectContextId={projectContextId}
-            extractionSchemaId={comparingSchema.extractionSchemaId}
-            revisions={liveRevisions}
-            initialFromRevisionId={comparingSchema.fromRevisionId}
-            initialToRevisionId={comparingSchema.toRevisionId}
-            onClose={() => {
-              setComparingSchema(null)
-              queueMicrotask(() => schemaActionReturnFocus.current?.focus())
-            }}
-          />
-        )
-      })()}
     </ProjectPageView>
   )
 }
