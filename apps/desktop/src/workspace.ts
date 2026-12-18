@@ -179,11 +179,25 @@ export class Workspace {
   private readonly activeOps = new Map<string, AbortController>()
   private readonly correctionPins = new Map<
     string,
-    { target: Target; config: ModelConfig; schemaTarget?: Target; schemaConfig?: ModelConfig; codexAuthEpoch?: number; expiresAt: number }
+    {
+      target: Target
+      config: ModelConfig
+      schemaTarget?: Target
+      schemaConfig?: ModelConfig
+      codexAuthEpoch?: number
+      codexAccountFingerprint?: string
+      expiresAt: number
+    }
   >()
   private readonly editPins = new Map<
     string,
-    { schemaTarget?: Target; schemaConfig?: ModelConfig; codexAuthEpoch?: number; expiresAt: number }
+    {
+      schemaTarget?: Target
+      schemaConfig?: ModelConfig
+      codexAuthEpoch?: number
+      codexAccountFingerprint?: string
+      expiresAt: number
+    }
   >()
   private lastCodexAuthState: string | null = null
   private readonly cancellable = new Set<Promise<unknown>>()
@@ -248,6 +262,8 @@ export class Workspace {
       },
       resolveTarget: (role) => this.connections.effective(role),
       loadConnection: (target) => this.connections.load(target),
+      snapshotConnection: (target) => this.connections.snapshotConfig(target),
+      getCodexAuthEpoch: () => this.connections.getCodexAuthEpoch(),
       containsActiveSecret: (text) => this.containsSensitiveAsync(text),
       containsAnySecretIn: (texts) => this.containsSensitiveInAsync(texts),
       mintCorrectionToken: (pin) => this.mintCorrectionPin(pin),
@@ -295,6 +311,7 @@ export class Workspace {
       ...(pin.schemaTarget !== undefined ? { schemaTarget: { ...pin.schemaTarget } } : {}),
       ...(pin.schemaConfig !== undefined ? { schemaConfig: { ...pin.schemaConfig } } : {}),
       ...(pin.codexAuthEpoch !== undefined ? { codexAuthEpoch: pin.codexAuthEpoch } : {}),
+      ...(pin.codexAccountFingerprint !== undefined ? { codexAccountFingerprint: pin.codexAccountFingerprint } : {}),
       expiresAt: now + CORRECTION_PIN_TTL_MS,
     })
     return token
@@ -322,6 +339,7 @@ export class Workspace {
       ...(pin.schemaTarget !== undefined ? { schemaTarget: { ...pin.schemaTarget } } : {}),
       ...(pin.schemaConfig !== undefined ? { schemaConfig: { ...pin.schemaConfig } } : {}),
       ...(pin.codexAuthEpoch !== undefined ? { codexAuthEpoch: pin.codexAuthEpoch } : {}),
+      ...(pin.codexAccountFingerprint !== undefined ? { codexAccountFingerprint: pin.codexAccountFingerprint } : {}),
       expiresAt: now + CORRECTION_PIN_TTL_MS,
     })
     return token
@@ -815,7 +833,17 @@ export class Workspace {
             throw Error('secret_in_message')
           }
           if (signal.aborted) throw Error('cancelled')
-          return this.assistant.schemaChat({ ...p, currentSchema, expectedTargets, expectedCodexAuthEpoch }, signal)
+          const expectedSchemaConfig = expectedTargets.schema ? connections.snapshotConfig(expectedTargets.schema) : undefined
+          return this.assistant.schemaChat(
+            {
+              ...p,
+              currentSchema,
+              expectedTargets,
+              ...(expectedSchemaConfig ? { expectedSchemaConfig } : {}),
+              expectedCodexAuthEpoch,
+            },
+            signal,
+          )
         })
       }
       case 'editSchema': {
@@ -824,6 +852,7 @@ export class Workspace {
         if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
         let expectedSchemaTarget: Target | undefined
         let expectedSchemaConfig: ModelConfig | undefined
+        let expectedCodexAccountFingerprint: string | undefined
         let expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
         if (p.editToken !== undefined) {
           const pin = this.consumeEditPin(p.editToken)
@@ -839,6 +868,7 @@ export class Workspace {
           }
           expectedSchemaTarget = pin.schemaTarget
           expectedSchemaConfig = pin.schemaConfig
+          expectedCodexAccountFingerprint = pin.codexAccountFingerprint
           if (pin.codexAuthEpoch !== undefined) expectedCodexAuthEpoch = pin.codexAuthEpoch
         } else {
           expectedSchemaTarget = connections.effective('schema')
@@ -852,12 +882,15 @@ export class Workspace {
             throw Error('secret_in_message')
           }
           if (signal.aborted) throw Error('cancelled')
+          const pinnedSchemaConfig = expectedSchemaConfig
+            ?? (p.editToken === undefined && expectedSchemaTarget ? connections.snapshotConfig(expectedSchemaTarget) : undefined)
           return this.assistant.editSchema(
             {
               ...p,
               currentSchema,
               expectedTargets,
-              ...(expectedSchemaConfig ? { expectedSchemaConfig } : {}),
+              ...(pinnedSchemaConfig ? { expectedSchemaConfig: pinnedSchemaConfig } : {}),
+              ...(expectedCodexAccountFingerprint ? { expectedCodexAccountFingerprint } : {}),
               expectedCodexAuthEpoch,
             },
             signal,
@@ -871,6 +904,7 @@ export class Workspace {
         let expectedChatConfig: ModelConfig | undefined
         let expectedSchemaTarget: Target | undefined
         let expectedSchemaConfig: ModelConfig | undefined
+        let expectedCodexAccountFingerprint: string | undefined
         let expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
         if (p.correctionToken !== undefined) {
           const pin = this.consumeCorrectionPin(p.correctionToken)
@@ -888,6 +922,7 @@ export class Workspace {
           expectedChatConfig = pin.config
           expectedSchemaTarget = pin.schemaTarget
           expectedSchemaConfig = pin.schemaConfig
+          expectedCodexAccountFingerprint = pin.codexAccountFingerprint
           if (pin.codexAuthEpoch !== undefined) expectedCodexAuthEpoch = pin.codexAuthEpoch
         } else {
           expectedChatTarget = connections.effective('chat')
@@ -907,12 +942,15 @@ export class Workspace {
             throw Error('secret_in_message')
           }
           if (signal.aborted) throw Error('cancelled')
+          const pinnedSchemaConfig = expectedSchemaConfig
+            ?? (p.correctionToken === undefined && expectedSchemaTarget ? connections.snapshotConfig(expectedSchemaTarget) : undefined)
           return this.assistant.proposeCorrections(
             {
               ...p,
               expectedTargets,
               ...(expectedChatConfig ? { expectedChatConfig } : {}),
-              ...(expectedSchemaConfig ? { expectedSchemaConfig } : {}),
+              ...(pinnedSchemaConfig ? { expectedSchemaConfig: pinnedSchemaConfig } : {}),
+              ...(expectedCodexAccountFingerprint ? { expectedCodexAccountFingerprint } : {}),
               expectedCodexAuthEpoch,
             },
             signal,

@@ -40,7 +40,8 @@ const {
   normalizeResultCorrectionProposal,
   runCancellableOperation,
 } = await import('../ui/desktopChat.ts')
-const { buildShellDirectory } = await import('../ui/Shell.tsx')
+const { default: Shell, buildShellDirectory } = await import('../ui/Shell.tsx')
+const { sanitizeForIpc } = await import('../ui/native.ts')
 const { default: ErrorBoundary } = await import('../ui/ErrorBoundary.tsx')
 const {
   approvalBlocker,
@@ -61,6 +62,7 @@ const {
   stoppableActiveBatchJobs,
 } = await import('../ui/Inspector.tsx')
 const {
+  commitAdmittedJobSelection,
   guardAdmitForActiveDocument,
   quitWithFlush,
   pinSelectedTemplateId,
@@ -4418,4 +4420,274 @@ test('Round 13 #1, #5, #6 & #12: editToken forwarding, Regenerate after saving R
     ensureBeforeExit: failingReviewFlush,
   })
   assert.equal(flushCalls, 1)
+})
+
+test('Round 14 #11, #12, #15 & #16: post-admit Review guard pins old job, active tab reselect cancels Shell.navigate, IPC sanitizes UTF-16, and no-op regen keeps researcher-edit attribution', async () => {
+  const DOC_1 = 'doc-r14-1'
+  // #11: If a manual Review save fails while admission was running, commitAdmittedJobSelection keeps the old
+  //      Review mounted by pinning previousShownJobId (when jobId was implicit `latest`) and refuses to switch to job-2.
+  const selectedAdmitted: Array<[string, string]> = []
+  const pinnedPrev: Array<[string, string]> = []
+  const navOrigin = { projectId: PROJECT_ID, documentId: DOC_1, navGen: 1, view: 'results' as const }
+  const blockedSelection = await commitAdmittedJobSelection({
+    activeSourceRevisionId: SRC_REV_1,
+    documentId: DOC_1,
+    sourceRevisionIds: [SRC_REV_1],
+    matchedJobId: 'job-new-2',
+    previousShownJobId: 'job-old-1',
+    explicitJobId: '',
+    origin: navOrigin,
+    readLocation: () => navOrigin,
+    ensureBeforeExit: async () => { throw new Error('Manual Review save failed') },
+    onSelectAdmitted: (d, j) => selectedAdmitted.push([d, j]),
+    onPinPreviousJob: (d, j) => pinnedPrev.push([d, j]),
+  })
+  assert.equal(blockedSelection, undefined)
+  assert.deepEqual(selectedAdmitted, [])
+  assert.deepEqual(pinnedPrev, [[DOC_1, 'job-old-1']])
+
+  // Clean flush succeeds -> switches cleanly to job-new-2.
+  const allowedSelection = await commitAdmittedJobSelection({
+    activeSourceRevisionId: SRC_REV_1,
+    documentId: DOC_1,
+    sourceRevisionIds: [SRC_REV_1],
+    matchedJobId: 'job-new-2',
+    previousShownJobId: 'job-old-1',
+    explicitJobId: '',
+    origin: navOrigin,
+    readLocation: () => navOrigin,
+    ensureBeforeExit: async () => {},
+    onSelectAdmitted: (d, j) => selectedAdmitted.push([d, j]),
+    onPinPreviousJob: (d, j) => pinnedPrev.push([d, j]),
+  })
+  assert.equal(allowedSelection, 'job-new-2')
+  assert.deepEqual(selectedAdmitted, [[DOC_1, 'job-new-2']])
+
+  // #15: sanitizeForIpc replaces lone UTF-16 surrogates in strings, nested arrays, and plain-object keys/values,
+  //      and desktopProjectChatTransport.append never forwards a lone high surrogate over IPC.
+  const loneHigh = `prefix${'\ud83d'}suffix`
+  const sanitized = sanitizeForIpc({
+    [loneHigh]: ['ok', loneHigh, { nested: `${'x'.repeat(5)}\udc00` }],
+    validEmoji: '📄',
+  }) as Record<string, unknown>
+  for (const [k, v] of Object.entries(sanitized)) {
+    assert.equal(k.isWellFormed(), true)
+    assert.equal(JSON.stringify(v).isWellFormed(), true)
+  }
+  assert.equal(sanitized.validEmoji, '📄')
+  const chatAppendPayloads: unknown[] = []
+  const chatTransport = desktopProjectChatTransport(async <T,>(_method: string, params?: object) => {
+    chatAppendPayloads.push(params)
+    return null as T
+  })
+  await chatTransport.append(PROJECT_ID, [
+    { id: 'msg-1', entry: { kind: 'message', role: 'assistant', text: loneHigh } },
+  ])
+  const sentSingle = chatAppendPayloads[0] as { entry: { text: string } }
+  assert.equal(sentSingle.entry.text.isWellFormed(), true)
+  assert.equal(sentSingle.entry.text, 'prefix\ufffdsuffix')
+
+  // #16: Desktop unchanged regeneration clears staged generation provenance so the next manual edit
+  //      records origin: 'researcher-edit', summary: 'Edited template', and omits sourceCoverage.
+  const desktopAppends: Array<{ origin: unknown; summary: unknown; sourceCoverage: unknown }> = []
+  const desktopRev1: SchemaRevision = {
+    schemaRevisionId: REV_1,
+    extractionSchemaId: SCHEMA_ID,
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    stabilisedAt: null,
+    recordDescription: 'Entries',
+    recordScope: 'document',
+    schemaNodes: [{ id: 'f1', name: 'title', type: 'string', description: 'Entry title' }],
+  }
+  const desktopInvoke = async <T,>(method: string, params?: object): Promise<T> => {
+    const p = (params ?? {}) as Record<string, unknown>
+    if (method === 'listSchemaRevisions') return [] as T
+    if (method === 'generateSchema') {
+      return {
+        template: { _description: 'Entries', title: 'string' },
+        fieldDescriptions: [{ path: ['title'], description: 'Entry title' }],
+        sourceCoverage: { complete: false, sourceCharacters: 500, omitted: [{ page: 1, start: 10, end: 20 }] },
+      } as T
+    }
+    if (method === 'appendSchemaRevision') {
+      desktopAppends.push({
+        origin: p.origin,
+        summary: p.summary,
+        sourceCoverage: p.sourceCoverage,
+      })
+      return {
+        id: REV_2,
+        extractionSchemaId: SCHEMA_ID,
+        revisionNumber: 2,
+        definition: p.definition,
+        stabilisedAt: null,
+      } as T
+    }
+    return null as T
+  }
+  const desktopCtrl = createSchemaEditorController(
+    createDesktopSchemaPersistence({
+      projectId: PROJECT_ID,
+      initial: desktopRev1,
+      debounceMs: 0,
+      invoke: desktopInvoke,
+    }),
+    {
+      initialDraft: { recordDescription: desktopRev1.recordDescription, schemaNodes: desktopRev1.schemaNodes },
+      initialRevisionNumber: 1,
+      initialExtractableRevisionId: REV_1,
+      initialSourceCoverage: null,
+    },
+  )
+  await runDesktopSchemaGeneration({
+    schema: desktopCtrl,
+    projectId: PROJECT_ID,
+    sourceRevisionId: SRC_REV_1,
+    instruction: 'Regenerate unchanged',
+    invoke: desktopInvoke,
+  })
+  assert.equal(desktopAppends.length, 0, 'identical regeneration must short-circuit without appending')
+  desktopCtrl.commit(
+    nodes => [...nodes, { id: 'f2', name: 'author', type: 'string' }],
+    'Add author manually',
+  )
+  await desktopCtrl.flush()
+  assert.deepEqual(desktopAppends, [
+    { origin: 'researcher-edit', summary: 'Edited template', sourceCoverage: undefined },
+  ])
+  desktopCtrl.dispose()
+
+  // #12: Clicking Home in Desktop Shell sidebar while a flush is pending, then reselecting active doc A
+  //      (via tab strip OR sidebar) before the flush resolves, MUST cancel pending Home navigation and keep user on A.
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & typeof globalThis } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' })
+  const win = dom.window as unknown as Window & typeof globalThis
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    AbortController: globalThis.AbortController,
+    AbortSignal: globalThis.AbortSignal,
+    localStorage: globalThis.localStorage,
+    matchMedia: globalThis.matchMedia,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+  const mockMatchMedia = () => ({
+    matches: false,
+    media: '',
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false,
+  })
+  Object.defineProperty(win, 'matchMedia', { value: mockMatchMedia, configurable: true, writable: true })
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    AbortController: win.AbortController,
+    AbortSignal: win.AbortSignal,
+    localStorage: win.localStorage,
+    matchMedia: mockMatchMedia,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const navCalls: Array<{ projectId: string; documentId?: string }> = []
+  let beforeNavCalls = 0
+  let navGate = Promise.withResolvers<boolean>()
+  const shellData = {
+    projects: [{ id: PROJECT_ID, name: 'Project Alpha', summary: { sourceDocumentCount: 1, extractionSchemaCount: 0, approvedSchemaCount: 0, extractionCount: 0, pendingExtractionSourceDocumentCount: 1, reviewedExtractionCount: 0, latestExtractionStatus: null, lastActivityAt: '' } }],
+    projectSources: [{ id: SRC_REV_1, projectId: PROJECT_ID, name: 'doc-a.pdf', pages: 1, documentId: DOC_1 }],
+    sources: [{ id: SRC_REV_1, documentId: DOC_1, name: 'doc-a.pdf', pages: 1 }],
+    schemas: [],
+    extractionSchemas: [],
+    jobs: [],
+    connections: [],
+    roles: { chat: null, schema: null, extract: null },
+    active: false,
+    preferences: { ocrModel: 'surya' as const },
+  } as unknown as DesktopWorkspaceState
+
+  try {
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          Shell,
+          {
+            data: shellData,
+            projectId: PROJECT_ID,
+            documentId: DOC_1,
+            onProject: (id: string, docId?: string) => navCalls.push({ projectId: id, documentId: docId }),
+            onBeforeNavigate: () => {
+              beforeNavCalls += 1
+              return navGate.promise
+            },
+            onConfigure: () => {},
+            session: null,
+          },
+          () => React.createElement('div', null, 'Doc A body'),
+        ),
+      )
+      await Promise.resolve()
+    })
+
+    // (a) Click Home in sidebar -> reselect active tab doc-a.pdf in DocumentTabBar -> resolve flush -> stays on A!
+    const homeBtn = container.querySelector('a[aria-label="Studio home"]') as HTMLElement | null
+    const tabA = container.querySelector('[role="tab"]') as HTMLElement | null
+    assert.ok(homeBtn, 'Home navigation control must render in Shell')
+    assert.ok(tabA, 'Active document tab A must render in Shell')
+
+    await React.act(async () => {
+      homeBtn!.click()
+      await Promise.resolve()
+    })
+    assert.equal(beforeNavCalls, 1, 'clicking Home must start guarded Shell navigation')
+    await React.act(async () => {
+      tabA!.click()
+      await Promise.resolve()
+    })
+    await React.act(async () => {
+      navGate.resolve(true)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.deepEqual(navCalls, [], 'reselecting active tab A MUST cancel pending Shell.navigate(Home)')
+
+    // (b) Click Home again -> reselect doc-a.pdf in sidebar tree -> resolve flush -> stays on A!
+    navGate = Promise.withResolvers<boolean>()
+    const sidebarDocA = [...container.querySelectorAll('aside a, aside button')].find(el => el.textContent?.includes('doc-a.pdf')) as HTMLElement | undefined
+    assert.ok(sidebarDocA, 'Sidebar document link for doc-a.pdf must render')
+    await React.act(async () => {
+      homeBtn!.click()
+      await Promise.resolve()
+    })
+    assert.equal(beforeNavCalls, 2, 'second Home click must start guarded Shell navigation')
+    await React.act(async () => {
+      sidebarDocA!.click()
+      await Promise.resolve()
+    })
+    await React.act(async () => {
+      navGate.resolve(true)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.deepEqual(navCalls, [], 'reselecting active doc A in sidebar MUST cancel pending Shell.navigate(Home)')
+  } finally {
+    await React.act(async () => { root.unmount() })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, saved)
+  }
 })

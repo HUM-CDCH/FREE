@@ -8,10 +8,14 @@ import { fingerprint } from './queue.ts'
 import { z } from 'zod'
 import type { Job, Queue } from './queue.ts'
 import type { Library, Source } from './library.ts'
-import { pinnedTarget as target, type Target } from './connections.ts'
+import { pinnedTarget as target, type CodexAccountPin, type Target } from './connections.ts'
 
+export type AdmissionCodexPin = {
+  readonly codexAuthEpoch: number
+  readonly codexAccountPin: CodexAccountPin
+}
 type Worker = { finished: Promise<void>; control(intent: 'PAUSE' | 'STOP'): void }
-type Run = (job: Job, source: Source, signal: AbortSignal) => Promise<Worker>
+type Run = (job: Job, source: Source, signal: AbortSignal, codexPin?: AdmissionCodexPin) => Promise<Worker>
 export type Request = {
   request: string; projectId: string; sourceIds: string[]; schemaId: string
   mode: 'sample' | 'single' | 'batch'; target: Target; catalogConcurrency?: number
@@ -45,15 +49,18 @@ export class Engine {
   private readonly q: Queue
   private readonly library: Library
   private readonly run: Run
+  private readonly getCodexAuthEpoch?: () => number
+  private readonly admissionCodexPins = new Map<string, AdmissionCodexPin>()
   private pump?: Promise<void>
   private closing?: Promise<void>
   private active?: { id: string; control: Worker['control'] }
   private unsaved = false
 
-  constructor(q: Queue, library: Library, run: Run) {
+  constructor(q: Queue, library: Library, run: Run, getCodexAuthEpoch?: () => number) {
     this.q = q
     this.library = library
     this.run = run
+    this.getCodexAuthEpoch = getCodexAuthEpoch
   }
 
   admit(input: Request): Job[] {
@@ -98,6 +105,13 @@ export class Engine {
       }
     })
     const jobs = this.q.write(() => inputs.map((selection, i) => this.q.admit(keys[i]!, selection)))
+    if (target.provider === 'codex-cli') {
+      const pin: AdmissionCodexPin = {
+        codexAuthEpoch: this.getCodexAuthEpoch?.() ?? 0,
+        codexAccountPin: {},
+      }
+      for (const job of jobs) this.admissionCodexPins.set(job.id, pin)
+    }
     this.schedule()
     return jobs
   }
@@ -107,9 +121,19 @@ export class Engine {
     if (confirmedUnknown !== true && this.q.unknown(id).length) throw Error('unknown_call')
     const replacement = target.optional().safeParse(change)
     if (!replacement.success) throw Error('invalid_connection')
+    const existing = this.q.get(id)
     this.q.resume(id, replacement.data && {
-      ...this.q.get(id).inputs, target: replacement.data, model: replacement.data.model, selectionId: randomUUID(),
+      ...existing.inputs, target: replacement.data, model: replacement.data.model, selectionId: randomUUID(),
     }, confirmedUnknown === true)
+    const effectiveProvider = replacement.data?.provider ?? (existing.inputs.target as { provider?: unknown } | undefined)?.provider
+    if (effectiveProvider === 'codex-cli') {
+      this.admissionCodexPins.set(id, {
+        codexAuthEpoch: this.getCodexAuthEpoch?.() ?? 0,
+        codexAccountPin: {},
+      })
+    } else {
+      this.admissionCodexPins.delete(id)
+    }
     this.schedule()
   }
 
@@ -132,9 +156,19 @@ export class Engine {
           schema.projectId !== inputs.projectId || !isDeepStrictEqual(currentSchema, inputs.schema) ||
           !currentSchema.recordScope || !supportedOptions(strategyOf(currentSchema.recordScope), inputs.options)) return
       error = 'provider_unavailable'
+      const codexPin = this.admissionCodexPins.get(job.id)
+      const targetProvider = (inputs.target as { provider?: unknown } | undefined)?.provider
+      if (
+        targetProvider === 'codex-cli' &&
+        codexPin &&
+        this.getCodexAuthEpoch &&
+        this.getCodexAuthEpoch() !== codexPin.codexAuthEpoch
+      ) {
+        throw Error('connection_changed')
+      }
       const probe = new AbortController()
       this.active = { id: job.id, control: intent => worker ? worker.control(intent) : probe.abort() }
-      worker = await this.run(job, source, probe.signal)
+      worker = await this.run(job, source, probe.signal, codexPin)
       const head = this.q.get(job.id)
       if (head.attempt === job.attempt && head.state === 'running' && head.intent !== 'RUN')
         worker.control(head.intent)
@@ -150,6 +184,10 @@ export class Engine {
       const current = this.q.get(job.id)
       if (current.state === 'running' && current.attempt === job.attempt && current.epoch === job.epoch)
         this.q.finish(job, current.intent === 'RUN' ? error : undefined)
+      const after = this.q.get(job.id)
+      if (after.state === 'complete' || after.state === 'stopped' || after.state === 'failed') {
+        this.admissionCodexPins.delete(job.id)
+      }
     }
   }
 

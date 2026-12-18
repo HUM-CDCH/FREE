@@ -2,8 +2,35 @@ import { Channel, invoke } from '@tauri-apps/api/core'
 
 export type Ticket = { ticket: number; name: string }
 
+function sanitizeUtf16String(value: string): string {
+  if (typeof value.toWellFormed === 'function') return value.toWellFormed()
+  return value.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD')
+}
+
+/**
+ * Recursively replaces any lone UTF-16 surrogates in outgoing IPC strings, arrays, and plain-object
+ * keys/values so WebView requests never fail Rust UTF-8 deserialization (`main.rs`).
+ */
+export function sanitizeForIpc<T>(value: T, seen = new WeakSet<object>()): T {
+  if (typeof value === 'string') return sanitizeUtf16String(value) as T
+  if (!value || typeof value !== 'object') return value
+  if (seen.has(value)) return value
+  if (Array.isArray(value)) {
+    seen.add(value)
+    return value.map(item => sanitizeForIpc(item, seen)) as T
+  }
+  const proto = Object.getPrototypeOf(value)
+  if (proto !== Object.prototype && proto !== null) return value
+  seen.add(value)
+  const out: Record<string, unknown> = {}
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    out[sanitizeUtf16String(key)] = sanitizeForIpc(entry, seen)
+  }
+  return out as T
+}
+
 export function call<T>(method: string, params: object = {}) {
-  return invoke<T>('api', { method, params })
+  return invoke<T>('api', { method: sanitizeUtf16String(method), params: sanitizeForIpc(params) })
 }
 
 export function onDrop(receive: (files: Ticket[]) => void) {
@@ -13,7 +40,7 @@ export function onDrop(receive: (files: Ticket[]) => void) {
 }
 
 export async function readPdf(id: string) {
-  return new Uint8Array(await invoke<ArrayBuffer>('pdf', { id }))
+  return new Uint8Array(await invoke<ArrayBuffer>('pdf', { id: sanitizeUtf16String(id) }))
 }
 
 export async function onFlushBeforeQuit(handler: (id: string) => void | Promise<void>): Promise<() => void> {
@@ -40,5 +67,5 @@ export async function onFlushBeforeQuit(handler: (id: string) => void | Promise<
 }
 
 export function ackQuitFlush(id: string, ok = true) {
-  return invoke<void>('quit_flush_ack', { id, ok })
+  return invoke<void>('quit_flush_ack', { id: sanitizeUtf16String(id), ok })
 }

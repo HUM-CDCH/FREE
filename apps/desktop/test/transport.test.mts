@@ -2000,3 +2000,98 @@ for await (const line of createInterface({ input: process.stdin })) {
   assert.equal(methodsOnAccountB.includes('thread/start'), false, 'account B MUST NOT receive thread/start')
   assert.equal(methodsOnAccountB.includes('turn/start'), false, 'account B MUST NOT receive turn/start')
 })
+
+test('classifyHttp4xxError rejects bracket/type-suffix/verb-param sub-parameter complaints (#13) and accepts bare Unsupported parameter with code (#14)', async (t) => {
+  // #13: Nested bracket paths, .type.<subprop>, and "does not support the strict parameter" MUST return null even with param="response_format" & code="unsupported_parameter".
+  const nestedCounterexamples = [
+    JSON.stringify({
+      error: {
+        param: 'response_format',
+        code: 'unsupported_parameter',
+        message: "Unsupported parameter: response_format['json_schema']['strict']",
+      },
+    }),
+    JSON.stringify({
+      error: {
+        param: 'response_format',
+        code: 'unsupported_parameter',
+        message: 'Unsupported parameter: response_format.type.strict',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        param: 'response_format',
+        code: 'unsupported_parameter',
+        message: 'The model does not support the strict parameter',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        param: 'response_format',
+        code: 'unsupported_parameter',
+        message: "The model does not support 'strict' in 'response_format'",
+      },
+    }),
+  ]
+  for (const payload of nestedCounterexamples) {
+    assert.equal(classifyHttp4xxError(payload), null, `expected null for #13 counterexample: ${payload}`)
+  }
+
+  // #13 end-to-end probe: ZERO prompt-only retries and ZERO cache poisoning.
+  for (let i = 0; i < nestedCounterexamples.length; i++) {
+    resetTransportCapabilityCaches()
+    const seenBodies: Record<string, unknown>[] = []
+    t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+      seenBodies.push(JSON.parse(options.body))
+      return new Response(nestedCounterexamples[i], { status: 400 })
+    })
+    const cfg = {
+      ...config,
+      providerId: 'openai-compatible' as const,
+      id: `r14-nested-model-${i}`,
+      baseUrl: 'http://127.0.0.1:19894/v1',
+    }
+    await assert.rejects(probe(cfg), (err: Error) => err.message === 'incompatible_schema')
+    assert.equal(seenBodies.length, 1, `counterexample ${i} must NOT retry prompt-only`)
+    assert.ok(seenBodies[0]!.response_format)
+    t.mock.restoreAll()
+  }
+
+  // #14: Bare "Unsupported parameter" with param="response_format" and code="unsupported_parameter" MUST classify as 'structured_output'.
+  const bareRefusal = JSON.stringify({
+    error: {
+      message: 'Unsupported parameter',
+      param: 'response_format',
+      code: 'unsupported_parameter',
+    },
+  })
+  assert.equal(classifyHttp4xxError(bareRefusal), 'structured_output')
+
+  // #14 end-to-end probe falls back cleanly to prompt-only and succeeds.
+  resetTransportCapabilityCaches()
+  const fallbackBodies: Record<string, unknown>[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    fallbackBodies.push(body)
+    if (body.response_format) {
+      return new Response(bareRefusal, { status: 400 })
+    }
+    const checkMatch = /"enum":\["([^"]+)"\]/.exec(body.messages[0].content)
+    return Response.json({
+      model: body.model,
+      choices: [{ message: { content: JSON.stringify({ title: 'Atlante', check: checkMatch?.[1] ?? '' }) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 90, completion_tokens: 15 },
+    })
+  })
+  await probe({
+    ...config,
+    providerId: 'openai-compatible' as const,
+    id: 'r14-bare-unsupported-param-model',
+    baseUrl: 'http://127.0.0.1:19893/v1',
+  })
+  assert.equal(fallbackBodies.length, 2)
+  assert.ok(fallbackBodies[0]!.response_format)
+  assert.equal(fallbackBodies[1]!.response_format, undefined)
+  t.mock.restoreAll()
+  resetTransportCapabilityCaches()
+})

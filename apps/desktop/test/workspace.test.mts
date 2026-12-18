@@ -3137,3 +3137,391 @@ test('Workspace admit rejects superseded approved schema revisions with stale_sc
   assert.equal(batchIds.length, 1)
   await engine.idle()
 })
+
+test('Workspace pins distinct Schema credentials and Codex auth epoch across separate Chat -> Schema edit and correction chains (#1)', async (t) => {
+  const sentCalls: Array<{ model: string; stage: string; apiKey?: string }> = []
+  let onChatCall: (() => Promise<void>) | undefined
+  let onCorrectionCall: (() => Promise<void>) | undefined
+  const { q, lib, file, root } = fixture(t)
+  const store = new Map<string, string>()
+  const connections = new Connections(q, root, async (_service, account) => ({
+    async getPassword() { return store.get(account) ?? null },
+    async setPassword(v: string) { store.set(account, v) },
+    async deleteCredential() { return store.delete(account) },
+  }))
+  const engine = new Engine(q, lib, async () => { throw Error('unused') }, () => connections.getCodexAuthEpoch())
+  const reviews = new Reviews(q)
+  const fakeCodexAuth: CodexAuthController = {
+    status: async () => ({ state: 'authenticated' }),
+    startLogin: async () => ({ loginId: 'login-r14', authUrl: 'https://auth.openai.com/oauth/authorize?state=r14' }),
+    cancelLogin: async () => ({ cancelled: true }),
+    logout: async () => ({ state: 'unauthenticated' }),
+    hasActiveLogin: () => false,
+    containsAuthUrl: () => false,
+    dispose: async () => {},
+  }
+  const app = new Workspace(
+    q,
+    lib,
+    connections,
+    engine,
+    reviews,
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    fakeCodexAuth,
+    undefined,
+    async (cfg, req) => {
+      sentCalls.push({ model: cfg.id, stage: req.stage, apiKey: cfg.apiKey })
+      if (req.stage === 'chat') {
+        if (onChatCall) {
+          const hook = onChatCall
+          onChatCall = undefined
+          await hook()
+        }
+        return { text: '{"intent":"edit","focus":null}', inputTokens: 10, outputTokens: 10 }
+      }
+      if (req.stage === 'result-correction') {
+        if (onCorrectionCall) {
+          const hook = onCorrectionCall
+          onCorrectionCall = undefined
+          await hook()
+        }
+        return {
+          text: JSON.stringify({
+            items: [{ about: 'Add author', value: null, field: 'author', scope: 'field', remove: false, desired: null, from: 'message', quote: null, template: 'Add author string field.' }],
+            reply: 'Template update needed.',
+          }),
+          inputTokens: 10,
+          outputTokens: 10,
+        }
+      }
+      throw Error('schema_provider_should_not_be_called')
+    },
+  )
+  const call = (m: string, p: Record<string, unknown> = {}) => app.call(m, p)
+  const { id: projectId } = await call('createProject', { name: 'Distinct Schema Pin' }) as { id: string }
+  const { id: sourceId } = await call('importPDF', { projectId, path: file, ocr: false }) as { id: string }
+
+  const chatA = await call('addConnection', { provider: 'openai', model: 'chat-a', apiKey: 'sk-chat-a-session-111' }) as any
+  const schemaB = await call('addConnection', { provider: 'openai', model: 'schema-b', apiKey: 'sk-schema-b-original-111', remember: true }) as any
+  const schemaCodex = await call('addConnection', { provider: 'codex-cli', model: 'gpt-5' }) as any
+  const rev = await call('initializeSchemaRevision', { projectId, name: 'Template', definition }) as any
+
+  const run = await reading()
+  run.inputs.projectId = projectId
+  run.inputs.sourceRevisionId = sourceId
+  run.inputs.schemaRevisionId = rev.id
+  run.inputs.mode = 'single'
+  run.inputs.target = chatA
+  run.inputs.model = chatA.model
+  run.snapshot.values = run.snapshot.values.map(v => ({ ...v, schemaRevisionId: rev.id }))
+  const { id: extractionId } = q.admit('r14-distinct-pin-job', run.inputs)
+  q.publish(q.claim()!, 1, { snapshot: run.snapshot, answers: {} }, true)
+
+  // (a1) Separate Chat A + remembered Schema B: external key rotation on B during editSchema classification -> connection_changed (0 calls to B)!
+  await call('assign', { extract: chatA.id, chat: chatA.id, schema: schemaB.id })
+  sentCalls.length = 0
+  onChatCall = async () => {
+    for (const acct of store.keys()) store.set(acct, 'sk-schema-b-rotated-999')
+  }
+  await assert.rejects(
+    call('editSchema', {
+      projectId,
+      instruction: 'Add author field',
+      currentSchema: definition,
+      activeSourceRevisionId: sourceId,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  assert.deepEqual(sentCalls.map(c => c.model), ['chat-a'], 'rotated Schema B MUST NOT be called after classification on Chat A')
+
+  // (a2) Separate Chat A + remembered Schema B: external key rotation on B during proposeCorrections -> automatic editSchema with editToken rejects with connection_changed!
+  for (const acct of store.keys()) store.set(acct, 'sk-schema-b-before-corr-222')
+  sentCalls.length = 0
+  onCorrectionCall = async () => {
+    for (const acct of store.keys()) store.set(acct, 'sk-schema-b-after-corr-333')
+  }
+  const prop = await call('proposeCorrections', {
+    projectId,
+    extractionId,
+    instruction: 'Capture author',
+    operationId: randomUUID(),
+  }) as any
+  assert.ok(typeof prop.editToken === 'string')
+  sentCalls.length = 0
+  await assert.rejects(
+    call('editSchema', {
+      projectId,
+      instruction: prop.templateChange,
+      currentSchema: definition,
+      activeSourceRevisionId: sourceId,
+      direct: true,
+      editToken: prop.editToken,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  assert.deepEqual(sentCalls, [], 'rotated distinct Schema B MUST NOT receive automatic editSchema')
+
+  // (b) Separate HTTP Chat A + Codex Schema: Codex account switch during editSchema classification -> connection_changed (0 calls to Codex)!
+  await call('assign', { extract: chatA.id, chat: chatA.id, schema: schemaCodex.id })
+  sentCalls.length = 0
+  onChatCall = async () => {
+    await call('codexLoginStart', {})
+  }
+  await assert.rejects(
+    call('editSchema', {
+      projectId,
+      instruction: 'Add author field',
+      currentSchema: definition,
+      activeSourceRevisionId: sourceId,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  assert.deepEqual(sentCalls.map(c => c.model), ['chat-a'], 'replacement Codex Schema account MUST NOT be called after switch during HTTP classification')
+})
+
+test('Workspace propagates Codex account SHA-256 fingerprint across schemaChat -> proposeCorrections -> automatic editSchema (#2)', async (t) => {
+  const { q, lib, file, root } = fixture(t)
+  const connections = new Connections(q, root, async () => { throw Error('missing') })
+  const engine = new Engine(q, lib, async () => { throw Error('unused') }, () => connections.getCodexAuthEpoch())
+  const reviews = new Reviews(q)
+
+  let liveExternalAccountFp = 'a'.repeat(64)
+  const seenAccountChecks: Array<{ stage: string; expectedFp?: string; liveFp: string }> = []
+  const app = new Workspace(
+    q,
+    lib,
+    connections,
+    engine,
+    reviews,
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (cfg, req) => {
+      // Simulate transport.codex() account/read verification on cfg.codexAccountPin without bumping codexAuthEpoch!
+      seenAccountChecks.push({ stage: req.stage, expectedFp: cfg.codexAccountPin?.fingerprint, liveFp: liveExternalAccountFp })
+      if (cfg.codexAccountPin) {
+        if (cfg.codexAccountPin.fingerprint !== undefined && cfg.codexAccountPin.fingerprint !== liveExternalAccountFp) {
+          throw Error('connection_changed')
+        }
+        cfg.codexAccountPin.fingerprint = liveExternalAccountFp
+      }
+      if (req.stage === 'chat') {
+        return { text: '{"intent":"correct","focus":null}', inputTokens: 10, outputTokens: 10 }
+      }
+      if (req.stage === 'result-correction') {
+        return {
+          text: JSON.stringify({
+            items: [{ about: 'Add author', value: null, field: 'author', scope: 'field', remove: false, desired: null, from: 'message', quote: null, template: 'Add author string field.' }],
+            reply: 'Template update needed.',
+          }),
+          inputTokens: 10,
+          outputTokens: 10,
+        }
+      }
+      return {
+        text: JSON.stringify({ template: { _description: 'Article', title: 'string', author: 'string' }, fieldDescriptions: [] }),
+        inputTokens: 10,
+        outputTokens: 10,
+      }
+    },
+  )
+  const call = (m: string, p: Record<string, unknown> = {}) => app.call(m, p)
+  const { id: projectId } = await call('createProject', { name: 'Codex FP Chain' }) as { id: string }
+  const { id: sourceId } = await call('importPDF', { projectId, path: file, ocr: false }) as { id: string }
+  const codexTarget = await call('addConnection', { provider: 'codex-cli', model: 'gpt-5' }) as any
+  await call('assign', { extract: codexTarget.id, chat: codexTarget.id, schema: codexTarget.id })
+  const rev = await call('initializeSchemaRevision', { projectId, name: 'Template', definition }) as any
+
+  const run = await reading()
+  run.inputs.projectId = projectId
+  run.inputs.sourceRevisionId = sourceId
+  run.inputs.schemaRevisionId = rev.id
+  run.inputs.mode = 'single'
+  run.inputs.target = codexTarget
+  run.inputs.model = codexTarget.model
+  run.snapshot.values = run.snapshot.values.map(v => ({ ...v, schemaRevisionId: rev.id }))
+  const { id: extractionId } = q.admit('r14-codex-fp-job', run.inputs)
+  q.publish(q.claim()!, 1, { snapshot: run.snapshot, answers: {} }, true)
+
+  // 1. External Codex account switch between schemaChat classify -> proposeCorrections -> connection_changed!
+  const chatReply = await call('schemaChat', {
+    projectId,
+    message: 'Also capture author',
+    where: { view: 'results', results: true },
+    operationId: randomUUID(),
+  }) as any
+  assert.ok(typeof chatReply.correctionToken === 'string')
+
+  liveExternalAccountFp = 'b'.repeat(64)
+  await assert.rejects(
+    call('proposeCorrections', {
+      projectId,
+      extractionId,
+      instruction: 'Also capture author',
+      correctionToken: chatReply.correctionToken,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  assert.equal(seenAccountChecks.at(-1)?.expectedFp, 'a'.repeat(64))
+
+  // 2. Same account across classify -> proposeCorrections, then external switch before automatic editSchema -> connection_changed!
+  liveExternalAccountFp = 'a'.repeat(64)
+  const chatReply2 = await call('schemaChat', {
+    projectId,
+    message: 'Also capture author',
+    where: { view: 'results', results: true },
+    operationId: randomUUID(),
+  }) as any
+  const prop2 = await call('proposeCorrections', {
+    projectId,
+    extractionId,
+    instruction: 'Also capture author',
+    correctionToken: chatReply2.correctionToken,
+    operationId: randomUUID(),
+  }) as any
+  assert.ok(typeof prop2.editToken === 'string')
+
+  liveExternalAccountFp = 'b'.repeat(64)
+  await assert.rejects(
+    call('editSchema', {
+      projectId,
+      instruction: prop2.templateChange,
+      currentSchema: definition,
+      activeSourceRevisionId: sourceId,
+      direct: true,
+      editToken: prop2.editToken,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  assert.equal(seenAccountChecks.at(-1)?.stage, 'schema-edit')
+  assert.equal(seenAccountChecks.at(-1)?.expectedFp, 'a'.repeat(64))
+})
+
+test('Workspace multi-document Codex pilot aborts remaining documents on codexLoginStart and external account switch (#3)', async (t) => {
+  const { q, lib, file, root } = fixture(t)
+  const file2 = join(root, '..', 'second-pilot-doc.pdf')
+  writeFileSync(file2, '%PDF-1.4\n% second pilot document\n')
+  t.after(() => rmSync(file2, { force: true }))
+  const connections = new Connections(q, root, async () => { throw Error('missing') })
+  const fakeCodexAuth: CodexAuthController = {
+    status: async () => ({ state: 'authenticated' }),
+    startLogin: async () => ({ loginId: 'login-pilot', authUrl: 'https://auth.openai.com/oauth/authorize?state=pilot' }),
+    cancelLogin: async () => ({ cancelled: true }),
+    logout: async () => ({ state: 'unauthenticated' }),
+    hasActiveLogin: () => false,
+    containsAuthUrl: () => false,
+    dispose: async () => {},
+  }
+
+  let runCount = 0
+  let onFirstDocRun: (() => Promise<void>) | undefined
+  let liveAccountFp = 'a'.repeat(64)
+  const engine = new Engine(
+    q,
+    lib,
+    async (job, _source, _signal, codexPin) => {
+      runCount += 1
+      if (codexPin) {
+        if (codexPin.codexAccountPin.fingerprint !== undefined && codexPin.codexAccountPin.fingerprint !== liveAccountFp) {
+          throw Error('connection_changed')
+        }
+        codexPin.codexAccountPin.fingerprint = liveAccountFp
+      }
+      if (onFirstDocRun) {
+        const hook = onFirstDocRun
+        onFirstDocRun = undefined
+        await hook()
+      }
+      return {
+        finished: Promise.resolve().then(() => {
+          q.publish(
+            job,
+            1,
+            {
+              snapshot: {
+                values: [],
+                records: [{ id: 'r1' }],
+                coverage: { processingComplete: true, sourceGeneration: job.inputs.generation },
+              },
+              answers: {},
+            },
+            true,
+          )
+        }),
+        control() {},
+      }
+    },
+    () => connections.getCodexAuthEpoch(),
+  )
+  const app = new Workspace(
+    q,
+    lib,
+    connections,
+    engine,
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    fakeCodexAuth,
+  )
+  const call = (m: string, p: Record<string, unknown> = {}) => app.call(m, p)
+  const { id: projectId } = await call('createProject', { name: 'Codex Pilot Pin' }) as { id: string }
+  const { id: source1 } = await call('importPDF', { projectId, path: file, ocr: false }) as { id: string }
+  const { id: source2 } = await call('importPDF', { projectId, path: file2, ocr: false }) as { id: string }
+  const codexTarget = await call('addConnection', { provider: 'codex-cli', model: 'gpt-5' }) as any
+  await call('assign', { extract: codexTarget.id, chat: codexTarget.id, schema: codexTarget.id })
+  const rev = await call('initializeSchemaRevision', { projectId, name: 'Pilot Template', definition }) as { id: string }
+
+  // 1. In-app codexLoginStart while doc 1 runs -> doc 2 fails preflight with connection_changed (never enters run!).
+  runCount = 0
+  onFirstDocRun = async () => { await call('codexLoginStart', {}) }
+  const [j1, j2] = await call('admit', {
+    request: randomUUID(),
+    projectId,
+    sourceIds: [source1, source2],
+    schemaId: rev.id,
+    mode: 'sample',
+    target: codexTarget,
+  }) as string[]
+  await engine.idle()
+  assert.equal(q.get(j1!).state, 'complete')
+  assert.equal(q.get(j2!).state, 'failed')
+  assert.equal(q.db.prepare('SELECT error FROM job WHERE id=?').get(j2!)?.error, 'connection_changed')
+  assert.equal(runCount, 1)
+
+  // Clear j2 by stopping it so we can test external account switch on a fresh 2-doc pilot!
+  await call('control', { id: j2!, intent: 'STOP' })
+  runCount = 0
+  liveAccountFp = 'a'.repeat(64)
+  onFirstDocRun = async () => { liveAccountFp = 'b'.repeat(64) }
+  const [j3, j4] = await call('admit', {
+    request: randomUUID(),
+    projectId,
+    sourceIds: [source1, source2],
+    schemaId: rev.id,
+    mode: 'sample',
+    target: codexTarget,
+  }) as string[]
+  await engine.idle()
+  assert.equal(q.get(j3!).state, 'complete')
+  assert.equal(q.get(j4!).state, 'failed')
+  assert.equal(q.db.prepare('SELECT error FROM job WHERE id=?').get(j4!)?.error, 'connection_changed')
+})

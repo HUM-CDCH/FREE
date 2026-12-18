@@ -688,3 +688,153 @@ test('Round 11 #9: manual Review save in flight delays navigation until settled 
     }
   }
 })
+
+test('Round 14 #11: locking Review (prop or imperative setLocked) blocks manual decisions during in-flight admission', async () => {
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as {
+    JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & typeof globalThis }
+  }
+  const { createRoot } = await import('react-dom/client')
+  const { Session } = await import('../ui/session.ts')
+  const { createSelectionChannel } = await import('../../studio/src/selectionChannel')
+
+  let decideCalls = 0
+  const pageV1: Page = {
+    version: 1,
+    revision: 0,
+    remaining: 1,
+    finalized: false,
+    values: [
+      {
+        id: 'val-lock',
+        recordId: 'rec-1',
+        fieldId: 'f-year',
+        path: ['records', 0, 'year'],
+        node: { id: 'f-year', name: 'year', type: 'integer' },
+        modelValue: 1854,
+        evidence: [],
+        processing: 'saved',
+        correction: null,
+        disagreement: null,
+        approvedCells: [],
+        editedCells: [],
+      } as unknown as Page['values'][number],
+    ],
+    evidence: {},
+  }
+
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const win = dom.window as unknown as Window & Record<string, unknown>
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string, args: { method?: string } = {}) => {
+      if (cmd === 'api' && args.method === 'review') return pageV1
+      if (cmd === 'api' && args.method === 'decide') {
+        decideCalls += 1
+        return { ...pageV1, revision: 1 }
+      }
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    getComputedStyle: globalThis.getComputedStyle,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    getComputedStyle: win.getComputedStyle.bind(win),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const selection = createSelectionChannel()
+  const job = makeJob({ id: 'job-r14-11', version: 1 })
+  let reviewHandle: ReviewFlushHandle | null = null
+
+  const renderWithLocked = (locked: boolean) =>
+    React.createElement(
+      Session.Provider,
+      { value: { data: {} as unknown as WorkspaceState, busy: '', error: '', notice: '', work: () => {}, connect: () => {}, refresh: () => {} } },
+      React.createElement(Review, {
+        job,
+        mark: () => {},
+        selection,
+        visible: true,
+        locked,
+        onRegisterFlush: handle => { reviewHandle = handle },
+      }),
+    )
+
+  try {
+    await React.act(async () => {
+      root.render(renderWithLocked(false))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.ok(reviewHandle?.setLocked, 'Review flush handle must expose setLocked')
+
+    // 1. Synchronous imperative lock (before React re-renders) blocks manual Approve click immediately.
+    const approveBeforeLock = [...container.querySelectorAll('button')].find(b => /approve/i.test(b.textContent ?? ''))
+    assert.ok(approveBeforeLock)
+    await React.act(async () => {
+      reviewHandle!.setLocked!(true)
+      approveBeforeLock!.click()
+      await Promise.resolve()
+    })
+    assert.equal(decideCalls, 0, 'imperative setLocked(true) must block decide IPC immediately')
+    const exportWhileLocked = [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Export')
+    assert.equal(exportWhileLocked?.disabled, true)
+
+    // 2. Unlocking imperative lock + passing locked={true} prop also blocks decisions.
+    await React.act(async () => {
+      reviewHandle!.setLocked!(false)
+      root.render(renderWithLocked(true))
+    })
+    const approveWhilePropLocked = [...container.querySelectorAll('button')].find(b => /approve/i.test(b.textContent ?? ''))
+    assert.ok(!approveWhilePropLocked || approveWhilePropLocked.disabled, 'Approve must be disabled or hidden while locked={true}')
+    assert.equal(decideCalls, 0)
+
+    // 3. Unlocking prop restores normal manual Approve behavior.
+    await React.act(async () => {
+      root.render(renderWithLocked(false))
+    })
+    const approveUnlocked = [...container.querySelectorAll('button')].find(b => /approve/i.test(b.textContent ?? ''))
+    assert.ok(approveUnlocked && !approveUnlocked.disabled)
+    await React.act(async () => {
+      approveUnlocked!.click()
+      await Promise.resolve()
+    })
+    assert.equal(decideCalls, 1)
+  } finally {
+    await React.act(async () => { root.unmount() })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      getComputedStyle: savedGlobals.getComputedStyle,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+  }
+})

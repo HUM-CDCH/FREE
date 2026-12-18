@@ -469,3 +469,71 @@ test('admit enforces Current Schema Revision with stale_schema while existing ru
   assert.equal(q.get(pausedJob.id).state, 'complete')
   assert.equal(starts.length, 3)
 })
+
+test('Engine pins Codex auth epoch and shared account pin across multi-document pilot admission (#3)', async (t) => {
+  const { q, lib, req, a, b } = await setup(t)
+  const codexTarget = {
+    id: randomUUID(),
+    provider: 'codex-cli' as const,
+    model: 'gpt-5',
+    baseUrl: 'codex://local',
+    credential: 'none' as const,
+    contextTokens: 128_000,
+    maxTokens: 8192,
+  }
+  let codexEpoch = 0
+  const startedDocs: Array<{ sourceRevisionId: string; pinEpoch?: number; pinFp?: string }> = []
+  const engine = new Engine(
+    q,
+    lib,
+    async (job, _source, _signal, codexPin) => {
+      startedDocs.push({
+        sourceRevisionId: job.inputs.sourceRevisionId,
+        pinEpoch: codexPin?.codexAuthEpoch,
+        pinFp: codexPin?.codexAccountPin.fingerprint,
+      })
+      if (startedDocs.length === 1 && codexPin) {
+        // Doc 1 populates shared account fingerprint; meanwhile the researcher switches Codex accounts!
+        codexPin.codexAccountPin.fingerprint = 'a'.repeat(64)
+        codexEpoch = 1
+      }
+      return {
+        finished: Promise.resolve().then(() => {
+          const snap = {
+            snapshot: {
+              values: [],
+              records: [{ id: 'r1' }],
+              coverage: { processingComplete: true, sourceGeneration: job.inputs.generation },
+            },
+            answers: {},
+          }
+          q.publish(job, 1, snap, true)
+        }),
+        control() {},
+      }
+    },
+    () => codexEpoch,
+  )
+
+  const [doc1, doc2] = engine.admit({
+    ...req,
+    request: randomUUID(),
+    mode: 'sample',
+    sourceIds: [a.id, b.id],
+    target: codexTarget,
+  })
+  await engine.idle()
+
+  assert.equal(q.get(doc1.id).state, 'complete')
+  assert.equal(q.get(doc2.id).state, 'failed')
+  assert.equal(q.db.prepare('SELECT error FROM job WHERE id=?').get(doc2.id)?.error, 'connection_changed')
+  assert.equal(startedDocs.length, 1, 'doc 2 MUST NOT invoke run() after Codex auth epoch changed during doc 1')
+
+  // Explicit user resume of doc 2 binds a fresh Codex pin at epoch 1 and succeeds.
+  engine.resume(doc2.id, false)
+  await engine.idle()
+  assert.equal(q.get(doc2.id).state, 'complete')
+  assert.equal(startedDocs.length, 2)
+  assert.equal(startedDocs[1]!.pinEpoch, 1)
+  assert.equal(startedDocs[1]!.pinFp, undefined)
+})

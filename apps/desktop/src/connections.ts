@@ -5,8 +5,8 @@ import type { Queue } from './queue.ts'
 
 const role = z.enum(['chat', 'schema', 'extract'])
 const key = z.string().regex(/^[!-~]{1,4096}$/)
-export const CODEX_AUTH_URL_RE = /https?:\/\/auth\.openai\.com\/(?:oauth\/|codex\/device\b)/i
-export const CREDENTIAL_URL_RE = /https?:\/\/[^\s/@?#\\]+(?::[^\s/@?#\\]*)?@/i
+export const CODEX_AUTH_URL_RE = /https?:(?:\\?\/){2}auth\.openai\.com\\?\/(?:oauth\\?\/|codex\\?\/device\b)/i
+export const CREDENTIAL_URL_RE = /https?:(?:\\?\/){2}[^\s/@?#\\]+(?::[^\s/@?#\\]*)?@/i
 export function containsAuthUrl(text: string): boolean {
   return Boolean(text && (CODEX_AUTH_URL_RE.test(text) || CREDENTIAL_URL_RE.test(text)))
 }
@@ -356,6 +356,30 @@ export class Connections {
       schema: this.current('schema'),
       extract: this.current('extract'),
     })
+  }
+
+  /**
+   * Synchronously builds a snapshot ModelConfig for an active target using already-loaded
+   * in-memory session/remembered credentials and the live Codex auth epoch (never prompts keychain).
+   */
+  snapshotConfig(pinned: Target): ModelConfig | undefined {
+    let target: Target
+    try { target = this.active(pinned) }
+    catch { return undefined }
+    const { provider, baseUrl, model, credential, contextTokens, maxTokens } = target
+    const base: ModelConfig = {
+      providerId: provider,
+      id: model,
+      baseUrl,
+      contextTokens,
+      maxTokens,
+      ...(provider === 'codex-cli' ? { codexAuthEpoch: this.codexAuthEpoch } : {}),
+    }
+    if (credential === 'none') return base
+    const apiKey = credential === 'remembered'
+      ? this.#loadedSecrets.get(target.id)
+      : this.#session.get(target.id)?.apiKey
+    return { ...base, ...(apiKey !== undefined ? { apiKey } : {}) }
   }
 
   async load(pinned: Target): Promise<ModelConfig> {

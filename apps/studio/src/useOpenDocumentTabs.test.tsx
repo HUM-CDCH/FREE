@@ -285,3 +285,60 @@ test('closing a background tab while its activation awaits beforeNavigate does n
   expect(onNavigate).not.toHaveBeenCalled()
   expect(hook.result.current.tabBar?.activeSourceDocumentId).toBe('doc-a')
 })
+
+test('notifies onSupersedeNavigation on active-tab reselect and cancels pending tab activation via cancelPendingNavigation (Round 14 #12)', async () => {
+  const docA = { sourceDocumentId: 'doc-a', name: 'a.pdf' }
+  const docB = { sourceDocumentId: 'doc-b', name: 'b.pdf' }
+  let gate: ReturnType<typeof Promise.withResolvers<boolean>> | null = null
+  const beforeNavigate = vi.fn(() => (gate ? gate.promise : true))
+  const onNavigate = vi.fn()
+  const onSupersedeNavigation = vi.fn()
+  const routeA: Route = { kind: 'document', projectContextId: 'p', sourceDocumentId: 'doc-a' }
+
+  const hook = renderHook(
+    ({ route, documents }: { route: Route; documents: (typeof docA)[] }) => {
+      const openedName = documents.find(
+        (tab) => route.kind === 'document' && tab.sourceDocumentId === route.sourceDocumentId,
+      )?.name
+      return useDocumentNavigation(route, onNavigate, openedName, documents, beforeNavigate, onSupersedeNavigation)
+    },
+    { initialProps: { route: routeA as Route, documents: [docA, docB] } },
+  )
+
+  act(() => {
+    hook.result.current.openSourceDocument('p', 'doc-b', 'b.pdf')
+  })
+  hook.rerender({ route: { kind: 'document', projectContextId: 'p', sourceDocumentId: 'doc-b' }, documents: [docA, docB] })
+  act(() => {
+    hook.result.current.tabBar!.onActivate('doc-a')
+  })
+  hook.rerender({ route: routeA, documents: [docA, docB] })
+  onNavigate.mockClear()
+  onSupersedeNavigation.mockClear()
+
+  // Re-selecting active doc A via tab strip or sidebar MUST invoke onSupersedeNavigation (to cancel pending Shell.navigate).
+  act(() => {
+    hook.result.current.tabBar!.onActivate('doc-a')
+  })
+  expect(onSupersedeNavigation).toHaveBeenCalledTimes(1)
+
+  act(() => {
+    hook.result.current.openSourceDocument('p', 'doc-a', 'a.pdf')
+  })
+  expect(onSupersedeNavigation).toHaveBeenCalledTimes(2)
+
+  // Calling cancelPendingNavigation() (e.g. when Shell.navigate(Home) runs) cancels an in-flight tab activation of B.
+  gate = Promise.withResolvers<boolean>()
+  act(() => {
+    hook.result.current.tabBar!.onActivate('doc-b')
+  })
+  act(() => {
+    hook.result.current.cancelPendingNavigation()
+  })
+  await act(async () => {
+    gate!.resolve(true)
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+  expect(onNavigate).not.toHaveBeenCalled()
+})

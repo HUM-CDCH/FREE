@@ -153,6 +153,8 @@ export function useProjectChatLog(
   const inFlightCountRef = useRef(0)
   const writing = useRef<Promise<void>>(Promise.resolve())
   const clearGenRef = useRef(0)
+  const clearEpochRef = useRef(0)
+  const loadAbortRef = useRef<AbortController | null>(null)
   const lastCommittedDocRef = useRef<string | null>(null)
   const transportRef = useRef(transport)
   const onCommittedRef = useRef(options?.onCommitted)
@@ -166,13 +168,15 @@ export function useProjectChatLog(
   useEffect(() => {
     if (!projectContextId) return
     const controller = new AbortController()
+    loadAbortRef.current = controller
+    const loadClearEpoch = clearEpochRef.current
     const load = transportRef.current
       ? transportRef.current.list(projectContextId, controller.signal)
       : readProjectChat(projectContextId, controller.signal)
           .then((records) => records.map(({ projectChatEntryId, entry }) => ({ id: projectChatEntryId, entry })))
     load
       .then((entries) => {
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted || clearEpochRef.current !== loadClearEpoch) return
         if (lastCommittedDocRef.current === null) {
           const lastDoc = entries.findLast((item) => item.entry.kind === 'document')
           if (lastDoc?.entry.kind === 'document') {
@@ -182,8 +186,15 @@ export function useProjectChatLog(
         setLoaded(entries)
       })
       // An unreadable chat starts empty here; what is said now is still kept.
-      .catch(() => { if (!controller.signal.aborted) setLoaded([]) })
-    return () => controller.abort()
+      .catch(() => {
+        if (!controller.signal.aborted && clearEpochRef.current === loadClearEpoch) setLoaded([])
+      })
+    return () => {
+      if (loadAbortRef.current === controller) loadAbortRef.current = null
+      controller.abort()
+      clearEpochRef.current += 1
+      lastCommittedDocRef.current = null
+    }
   }, [projectContextId])
 
   const scheduleFlush = useCallback((retryAppends = true) => {
@@ -440,11 +451,15 @@ export function useProjectChatLog(
     }
     clearAbortedRef.current.delete(clearGen)
     clearAbortedDeletesRef.current.delete(clearGen)
+    clearEpochRef.current += 1
+    loadAbortRef.current?.abort()
+    loadAbortRef.current = null
     if (clearGen === clearGenRef.current) {
       removedIdsRef.current.clear()
       dispatchedIdsRef.current.clear()
       lastCommittedDocRef.current = null
       lastWriteErrorRef.current = null
+      setLoaded([])
       setUnsaved(false)
     }
   }, [projectContextId])

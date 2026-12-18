@@ -741,7 +741,7 @@ test('automatic pre-upgrade backup and v3→v4 migration scrub auth URLs from le
   assert.equal(revJson.includes('auth.openai.com'), false, 'migrated schema_revision must not retain Codex auth URLs')
   assert.equal(revJson.includes('researcher:topsecret'), false, 'migrated schema_revision must not retain basic-auth URLs')
   assert.equal(migratedRev.definition.schemaNodes[0]!.description, undefined)
-  assert.equal(migratedRev.definition.schemaNodes[1]!.name, 'Redacted field')
+  assert.match(migratedRev.definition.schemaNodes[1]!.name, /^Redacted field [0-9a-f]{8}$/)
   assert.equal(migratedRev.definition.schemaNodes[2]!.allowedValues, undefined, 'allowedValues < 2 entries dropped to remain valid')
 
   // 3. Subsequent manual v4 backup also contains ZERO auth URLs and preserves job reference.
@@ -760,30 +760,45 @@ test('automatic pre-upgrade backup and v3→v4 migration scrub auth URLs from le
   app.close()
 })
 
-test('v3→v4 migration and backups scrub auth URLs deterministically across part.body, correction.decision, and project.name while keeping restored paused jobs resumable', async (t) => {
+test('v3→v4 migration and backups scrub auth URLs deterministically across part.body, escaped answers, table columns, correction.slot/decision, and project.name while stopping tainted open jobs and preserving clean resumable jobs', async (t) => {
   let live: ReturnType<typeof access> | undefined
   t.after(() => live?.close())
   const legacy = legacyFixture(t, 3)
   const { db, q, file, root, parse } = legacy
   const parent = dirname(root)
   const codexOauth = 'https://auth.openai.com/oauth/authorize?response_type=code&state=part-body-secret'
-  const codexDevice = 'https://auth.openai.com/codex/device?user_code=DEV-999'
+  const colUrlA = 'https://alice:secret1@proxy.example.org/v1'
+  const colUrlB = 'https://bob:secret2@proxy.example.org/v2'
   const basicAuth = 'https://researcher:topsecret@proxy.example.org/v1'
 
   db.exec(reviewsDdl)
   const p = legacy.createProject(`Legacy Project ${basicAuth}`)
-  const s = await legacy.importPDF(p.id, file)
+  const s1 = await legacy.importPDF(p.id, file)
+  // Second distinct PDF in the same archive for a clean paused job that MUST stay resumable.
+  const file2 = join(parent, 'clean-doc.pdf')
+  writeFileSync(file2, '%PDF-1.4\n% clean document payload\n')
+  const s2 = await legacy.importPDF(p.id, file2)
 
-  const taintedField = {
+  // Tainted schema with credentialed node.id + table with TWO distinct credentialed-URL column names (#4, #6).
+  const taintedTitleField = {
     id: `node-${codexOauth}`,
     name: 'title',
     type: 'string' as const,
     description: `Read via ${codexOauth}`,
   }
+  const taintedTableField = {
+    id: 'tbl-1',
+    name: 'entries',
+    type: 'array' as const,
+    children: [
+      { id: 'col-a', name: colUrlA, type: 'string' as const },
+      { id: 'col-b', name: colUrlB, type: 'string' as const },
+    ],
+  }
   const taintedDef = {
     recordScope: 'document' as const,
     recordDescription: `Document from ${basicAuth}`,
-    schemaNodes: [taintedField],
+    schemaNodes: [taintedTitleField, taintedTableField],
   }
   const savedRev = legacy.saveLegacySchema(p.id, taintedDef, 1)
 
@@ -792,12 +807,12 @@ test('v3→v4 migration and backups scrub auth URLs deterministically across par
   const pausedInputs = {
     ...run.inputs,
     projectId: p.id,
-    sourceRevisionId: s.id,
-    documentId: s.documentId,
-    sourceName: s.name,
-    sourceSha256: s.sha256,
-    sourceDigest: s.digest,
-    generation: s.generation,
+    sourceRevisionId: s1.id,
+    documentId: s1.documentId,
+    sourceName: s1.name,
+    sourceSha256: s1.sha256,
+    sourceDigest: s1.digest,
+    generation: s1.generation,
     incompletePages: [],
     schemaRevisionId: savedRev.id,
     schema: taintedDef,
@@ -809,37 +824,107 @@ test('v3→v4 migration and backups scrub auth URLs deterministically across par
   const claimed = q.claim()!
   const val0 = run.snapshot.values[0]
   const valueId = val0.id
-  const taintedSnapshot = {
+  const tableValueId = 'table-val-1'
+  const makeTaintedValues = (titleText: string) => [
+    {
+      ...val0,
+      selectionId,
+      schemaRevisionId: savedRev.id,
+      fieldId: taintedTitleField.id,
+      node: taintedTitleField,
+      modelValue: titleText,
+    },
+    {
+      ...val0,
+      id: tableValueId,
+      path: ['records', 0, 'entries'],
+      selectionId,
+      schemaRevisionId: savedRev.id,
+      fieldId: taintedTableField.id,
+      node: taintedTableField,
+      modelValue: [{ [colUrlA]: 'Cell Alpha', [colUrlB]: 'Cell Beta' }],
+      evidence: [],
+    },
+  ]
+
+  // Publish 2 cumulative checkpoints including JSON-escaped (https:\/\/...) AND Unicode-escaped (\u002f) URLs in answers (#5, #10).
+  const escapedAnswerText = '{"note":"https:\\/\\/alice:secret1@proxy.example.org\\/v1","u":"https:\\u002f\\u002fbob:secret2@proxy.example.org\\u002fv2"}'
+  const snap1 = {
     ...run.snapshot,
-    coverage: { ...run.snapshot.coverage, sourceGeneration: s.generation, processingComplete: false },
-    values: [
-      {
-        ...val0,
-        selectionId,
-        schemaRevisionId: savedRev.id,
-        fieldId: taintedField.id,
-        node: taintedField,
-        modelValue: `Extracted via ${basicAuth}`,
-      },
-    ],
+    coverage: { ...run.snapshot.coverage, sourceGeneration: s1.generation, processingComplete: false },
+    values: makeTaintedValues(`Initial ${basicAuth}`),
   }
   q.publish(
     claimed,
     1,
     {
-      snapshot: taintedSnapshot,
+      snapshot: snap1,
       answers: {
-        ['1'.repeat(64)]: { text: `Cached reply ${codexDevice}`, inputTokens: 12, outputTokens: 6 },
+        ['1'.repeat(64)]: { text: escapedAnswerText, inputTokens: 12, outputTokens: 6 },
       },
     },
     false,
   )
-  // Save a review correction containing an auth URL in decision.value on this tainted value.
-  new Reviews(q).decide(job.id, 1, 0, valueId, { action: 'EDITED', value: `Edited ${codexOauth}` })
-  // Pause the job cleanly so it can be resumed after restoring the scrubbed backup.
+  const snap2 = {
+    ...run.snapshot,
+    coverage: { ...run.snapshot.coverage, sourceGeneration: s1.generation, processingComplete: false },
+    values: makeTaintedValues(`Updated ${basicAuth}`),
+  }
+  q.publish(
+    q.get(job.id),
+    2,
+    {
+      snapshot: snap2,
+      answers: {
+        ['1'.repeat(64)]: { text: escapedAnswerText, inputTokens: 12, outputTokens: 6 },
+        ['2'.repeat(64)]: { text: '{"ok":"clean"}', inputTokens: 8, outputTokens: 4 },
+      },
+    },
+    false,
+  )
+
+  // Save BOTH a scalar decision with auth URL in decision.value AND a table-cell decision with auth URL in correction.slot (#4)!
+  const legacyReviews = new Reviews(q)
+  legacyReviews.decide(job.id, 2, 0, valueId, { action: 'EDITED', value: `Edited ${codexOauth}` })
+  legacyReviews.decide(job.id, 2, 1, tableValueId, {
+    action: 'EDITED',
+    path: ['records', 0, 'entries', 0, colUrlA],
+    value: 'Reviewed Alpha',
+  })
   q.command(job.id, 'PAUSE')
   q.finish(claimed)
   assert.equal(q.get(job.id).state, 'paused')
+
+  // Also admit a CLEAN paused job in the same legacy archive to prove clean jobs stay resumable (#7, #8).
+  const cleanRev = legacy.saveLegacySchema(p.id, definition, 1)
+  const cleanSelId = randomUUID()
+  const cleanInputs = {
+    ...run.inputs,
+    projectId: p.id,
+    sourceRevisionId: s2.id,
+    documentId: s2.documentId,
+    sourceName: s2.name,
+    sourceSha256: s2.sha256,
+    sourceDigest: s2.digest,
+    generation: s2.generation,
+    incompletePages: [],
+    schemaRevisionId: cleanRev.id,
+    schema: definition,
+    selectionId: cleanSelId,
+    strategy: 'ARTICLE',
+    mode: 'single',
+  }
+  const cleanJob = q.admit(randomUUID(), cleanInputs)
+  const claimedClean = q.claim()!
+  const cleanSnap = {
+    ...run.snapshot,
+    coverage: { ...run.snapshot.coverage, sourceGeneration: s2.generation, processingComplete: false },
+    values: [{ ...val0, selectionId: cleanSelId, schemaRevisionId: cleanRev.id, fieldId: 'one', node: definition.schemaNodes[0] }],
+  }
+  q.publish(claimedClean, 1, { snapshot: cleanSnap, answers: {} }, false)
+  q.command(cleanJob.id, 'PAUSE')
+  q.finish(claimedClean)
+  assert.equal(q.get(cleanJob.id).state, 'paused')
   db.close()
 
   // Opening via vault.access triggers automatic pre-upgrade backup() AND migrate() to v4.
@@ -858,44 +943,71 @@ test('v3→v4 migration and backups scrub auth URLs deterministically across par
   live = app
   assert.equal((await app.call('archive', {})).recovery, false)
 
-  // 1. Automatic pre-upgrade backup raw SQLite bytes contain ZERO auth URLs.
+  // 1. Automatic pre-upgrade backup raw SQLite bytes contain ZERO credentials/auth URLs (incl. escaped slashes & correction.slot).
   const copies = readdirSync(parent).filter((n) => n.startsWith('FREE-'))
   assert.equal(copies.length, 1)
   const preUpgradeBackupDir = join(parent, copies[0]!)
   const preUpgradeBytes = readFileSync(join(preUpgradeBackupDir, 'archive.sqlite'))
-  assert.equal(preUpgradeBytes.includes('auth.openai.com'), false, 'pre-upgrade backup must scrub part.body/correction/project auth URLs')
-  assert.equal(preUpgradeBytes.includes('researcher:topsecret'), false, 'pre-upgrade backup must scrub basic-auth URLs')
+  for (const leak of ['auth.openai.com', 'researcher:topsecret', 'alice:secret1', 'bob:secret2']) {
+    assert.equal(preUpgradeBytes.includes(leak), false, `pre-upgrade backup must not contain ${leak}`)
+  }
 
-  // 2. Migrated active v4 archive raw SQLite bytes contain ZERO auth URLs, pass verifyCheckpoints, and preserve correction attachment!
+  // 2. Migrated active v4 archive passes verifyCheckpoints, uses collision-free Redacted field <hash>, keeps cell & scalar reviews attached,
+  //    stops the tainted job (#7/#8), and keeps the clean job paused!
   verifyCheckpoints(migratedDb)
   const migratedRev = migratedDefs.getSchemaRevision(savedRev.id)
   const redactedFieldId = migratedRev.definition.schemaNodes[0]!.id
   assert.match(redactedFieldId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  const redactedColA = migratedRev.definition.schemaNodes[1]!.children![0]!.name
+  const redactedColB = migratedRev.definition.schemaNodes[1]!.children![1]!.name
+  assert.match(redactedColA, /^Redacted field [0-9a-f]{8}$/)
+  assert.match(redactedColB, /^Redacted field [0-9a-f]{8}$/)
+  assert.notEqual(redactedColA, redactedColB, 'two distinct credentialed URL columns MUST NOT collide (#6)')
+
   const migratedProject = migratedDb.prepare('SELECT name FROM project WHERE id=?').get(p.id) as { name: string }
   assert.equal(migratedProject.name.includes('researcher:topsecret'), false)
-  const reviewedPage = migratedReviews.read(job.id, 1)
-  assert.equal(reviewedPage.values[0]!.fieldId, redactedFieldId, 'part.body fieldId matches deterministic redacted schema node.id')
+
+  const reviewedPage = migratedReviews.read(job.id, 2)
+  assert.equal(reviewedPage.values[0]!.fieldId, redactedFieldId)
   assert.equal(reviewedPage.values[0]!.node.id, redactedFieldId)
   assert.equal(reviewedPage.values[0]!.node.description, undefined)
-  assert.equal(String(reviewedPage.values[0]!.modelValue).includes('researcher:topsecret'), false)
-  assert.equal(reviewedPage.values[0]!.historicalCorrection, null, 'updated correction digest keeps decision attached')
+  assert.equal(reviewedPage.values[0]!.historicalCorrection, null)
   assert.equal(reviewedPage.values[0]!.correction?.decision.action, 'EDITED')
   assert.equal(String(reviewedPage.values[0]!.correction?.decision.value).includes('auth.openai.com'), false)
 
-  // Manual v4 backup also has ZERO auth URLs.
+  // Table value preserves BOTH distinct columns without collision AND keeps cell edit attached via rewritten correction.slot (#4, #6)!
+  const tableVal = reviewedPage.values[1]!
+  const row0 = (tableVal.modelValue as Array<Record<string, unknown>>)[0]!
+  assert.equal(row0[redactedColA], 'Cell Alpha', 'column A cell value must survive under consistent redacted column name')
+  assert.equal(row0[redactedColB], 'Cell Beta', 'column B cell value must NOT be overwritten by column A')
+  assert.equal(tableVal.historicalCorrection, null, 'rewritten table value keeps cell correction attached')
+  assert.deepEqual(tableVal.editedCells, [
+    { path: ['records', 0, 'entries', 0, redactedColA], value: 'Reviewed Alpha' },
+  ])
+  const slotRows = migratedDb.prepare('SELECT slot FROM correction WHERE job=?').all(job.id) as Array<{ slot: string }>
+  assert.ok(slotRows.every(r => !r.slot.includes('alice:secret1') && !r.slot.includes('bob:secret2')))
+
+  // Tainted open job was cleanly stopped (#7/#8); clean open job stays paused!
+  assert.equal(migratedQ.get(job.id).state, 'stopped')
+  assert.equal(migratedQ.get(cleanJob.id).state, 'paused')
+
+  // Manual v4 backup also has ZERO leaks.
   const manualBackupDir = join(parent, 'manual-v4-scrub-backup')
   await app.call('backup', { destination: manualBackupDir })
   const manualBackupBytes = readFileSync(join(manualBackupDir, 'archive.sqlite'))
-  assert.equal(manualBackupBytes.includes('auth.openai.com'), false)
-  assert.equal(manualBackupBytes.includes('researcher:topsecret'), false)
+  for (const leak of ['auth.openai.com', 'researcher:topsecret', 'alice:secret1', 'bob:secret2']) {
+    assert.equal(manualBackupBytes.includes(leak), false, `manual backup must not contain ${leak}`)
+  }
 
   app.close()
   live = undefined
   const activeV4Bytes = readFileSync(join(root, 'archive.sqlite'))
-  assert.equal(activeV4Bytes.includes('auth.openai.com'), false, 'active migrated v4 archive must retain zero auth URL bytes on disk')
-  assert.equal(activeV4Bytes.includes('researcher:topsecret'), false, 'active migrated v4 archive must retain zero basic-auth bytes on disk')
+  for (const leak of ['auth.openai.com', 'researcher:topsecret', 'alice:secret1', 'bob:secret2']) {
+    assert.equal(activeV4Bytes.includes(leak), false, `active migrated archive must not retain ${leak}`)
+  }
 
-  // 3. (#4) Restoring the scrubbed automatic pre-upgrade backup and upgrading to v4 keeps the paused job resumable without source_changed!
+  // 3. Restoring the scrubbed pre-upgrade backup keeps the tainted job stopped (refusing broken resume)
+  //    while the clean paused job resumes cleanly to completion!
   const restoredDir = join(parent, 'restored-from-scrubbed-backup')
   restore(preUpgradeBackupDir, restoredDir)
   const restoredDb = new DatabaseSync(join(restoredDir, 'archive.sqlite'))
@@ -904,33 +1016,29 @@ test('v3→v4 migration and backups scrub auth URLs deterministically across par
     verifyCheckpoints(restoredDb)
     const restoredQ = new Queue(restoredDb)
     const restoredLib = new Library(restoredQ, restoredDir, parse)
+    assert.equal(restoredQ.get(job.id).state, 'stopped', 'restored tainted job must be terminal stopped')
+    assert.equal(restoredQ.get(cleanJob.id).state, 'paused', 'restored clean job remains paused')
+
     let workerStarts = 0
     const restoredEngine = new Engine(restoredQ, restoredLib, async (runningJob) => {
       workerStarts += 1
       return {
         finished: Promise.resolve().then(() => {
-          const finalSnapshot = {
-            ...taintedSnapshot,
-            coverage: { ...taintedSnapshot.coverage, processingComplete: true },
-            values: [
-              {
-                ...taintedSnapshot.values[0],
-                selectionId: runningJob.inputs.selectionId,
-                fieldId: redactedFieldId,
-                node: { id: redactedFieldId, name: 'title', type: 'string' },
-                modelValue: 'Clean Resumed Value',
-              },
-            ],
+          const finalSnap = {
+            ...cleanSnap,
+            coverage: { ...cleanSnap.coverage, processingComplete: true },
+            values: [{ ...cleanSnap.values[0], selectionId: runningJob.inputs.selectionId, modelValue: 'Resumed Clean Value' }],
           }
-          restoredQ.publish(runningJob, 1, { snapshot: finalSnapshot, answers: {} }, true)
+          restoredQ.publish(runningJob, 1, { snapshot: finalSnap, answers: {} }, true)
         }),
         control() {},
       }
     })
-    restoredEngine.resume(job.id, false)
+    assert.throws(() => restoredEngine.resume(job.id, false), /Cannot resume extraction/)
+    restoredEngine.resume(cleanJob.id, false)
     await restoredEngine.idle()
-    assert.equal(workerStarts, 1, 'restored scrubbed paused job MUST resume cleanly without failing source_changed')
-    assert.equal(restoredQ.get(job.id).state, 'complete')
+    assert.equal(workerStarts, 1)
+    assert.equal(restoredQ.get(cleanJob.id).state, 'complete')
   } finally {
     restoredDb.close()
   }

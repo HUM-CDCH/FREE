@@ -736,6 +736,7 @@ export type InspectorProps = {
   onOpenProject: () => void
   getNavLocation?: () => InspectorNavLocation
   registerBeforeExit?: (flush: (() => Promise<void>) | null) => void
+  admitting?: boolean
   history: ReactNode
 }
 
@@ -760,6 +761,7 @@ export default function Inspector({
   onOpenProject,
   getNavLocation,
   registerBeforeExit,
+  admitting = false,
   history,
 }: InspectorProps) {
   const { data, connect, refresh } = useSession()
@@ -984,6 +986,7 @@ export default function Inspector({
   const savingForRunRef = useRef(false)
   const [controlling, setControlling] = useState(false)
   const [projectBusy, setProjectBusy] = useState(false)
+  const [projectAdmittingCurrentDoc, setProjectAdmittingCurrentDoc] = useState(false)
   const [projectError, setProjectError] = useState<string | null>(null)
   const [reloadingConflict, setReloadingConflict] = useState(false)
   const [conflictReloadError, setConflictReloadError] = useState<string | null>(null)
@@ -1056,6 +1059,7 @@ export default function Inspector({
     const startView = viewRef.current
     savingForRunRef.current = true
     setSavingForRun(true)
+    reviewFlushRef.current?.setLocked?.(true)
     setActionError(null)
     try {
       // Flush any in-flight or failed manual Review save before admitting a new run that replaces this Review.
@@ -1071,6 +1075,7 @@ export default function Inspector({
     } catch (reason) {
       setActionError(explainDesktopError(reason))
     } finally {
+      reviewFlushRef.current?.setLocked?.(false)
       savingForRunRef.current = false
       setSavingForRun(false)
     }
@@ -1083,11 +1088,16 @@ export default function Inspector({
       return
     }
     const startNav = getNavLocation?.()
+    const includesActiveDoc = documentIds.includes(source.documentId)
     setProjectBusy(true)
+    if (includesActiveDoc) {
+      setProjectAdmittingCurrentDoc(true)
+      reviewFlushRef.current?.setLocked?.(true)
+    }
     setProjectError(null)
     try {
       // If this pilot/batch includes the currently open document, flush any pending/failed manual Review save first.
-      if (documentIds.includes(source.documentId)) {
+      if (includesActiveDoc) {
         await reviewFlushRef.current?.flush()
       }
       const prepared = await schema.prepareUse()
@@ -1105,6 +1115,10 @@ export default function Inspector({
     } catch (reason) {
       setProjectError(explainDesktopError(reason))
     } finally {
+      if (includesActiveDoc) {
+        reviewFlushRef.current?.setLocked?.(false)
+        setProjectAdmittingCurrentDoc(false)
+      }
       setProjectBusy(false)
     }
   }
@@ -1514,6 +1528,7 @@ export default function Inspector({
               controls={resultsControls}
               proposed={readOnly ? null : proposed}
               visible={open && view === 'results'}
+              locked={admitting || savingForRun || projectAdmittingCurrentDoc}
               refreshKey={reviewRefreshKey}
               onPageChange={setActivePage}
               onDisplayedSnapshot={setDisplayedSnapshot}

@@ -23,7 +23,7 @@ import type { SchemaChatTransport } from '../../studio/src/useSchemaChat'
 import type { Target } from '../src/connections.ts'
 import type { Decision, Page } from '../src/reviews.ts'
 import type { DesktopInvoke } from './desktopSchema.ts'
-import { call } from './native.ts'
+import { call, sanitizeForIpc } from './native.ts'
 import { errorCodeOf, explainDesktopError } from './session.ts'
 
 export function makeAbortError(): Error {
@@ -104,7 +104,7 @@ export function desktopProjectChatTransport(invoke: DesktopInvoke = call): Proje
       if (entries.length === 1) {
         const { id, entry } = entries[0]!
         try {
-          await invoke<unknown>('appendProjectChat', { projectId, id, entry })
+          await invoke<unknown>('appendProjectChat', sanitizeForIpc({ projectId, id, entry }))
         } catch (reason) {
           const code = errorCodeOf(reason)
           throw Object.assign(new Error(explainDesktopError(reason)), { code, rejectedId: id })
@@ -112,10 +112,10 @@ export function desktopProjectChatTransport(invoke: DesktopInvoke = call): Proje
         return
       }
       try {
-        await invoke<unknown>('appendProjectChat', {
+        await invoke<unknown>('appendProjectChat', sanitizeForIpc({
           projectId,
           items: entries.map(({ id, entry }) => ({ id, entry })),
-        })
+        }))
       } catch (reason) {
         const code = errorCodeOf(reason)
         throw Object.assign(new Error(explainDesktopError(reason)), { code })

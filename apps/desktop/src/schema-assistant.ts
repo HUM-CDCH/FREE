@@ -83,11 +83,13 @@ export type CorrectionPin = {
   readonly schemaTarget?: Target
   readonly schemaConfig?: ModelConfig
   readonly codexAuthEpoch?: number
+  readonly codexAccountFingerprint?: string
 }
 export type EditPin = {
   readonly schemaTarget?: Target
   readonly schemaConfig?: ModelConfig
   readonly codexAuthEpoch?: number
+  readonly codexAccountFingerprint?: string
 }
 export type { CorrectableValue, SourcePageSpan }
 
@@ -121,6 +123,8 @@ export type SchemaAssistantDeps = {
   loadSchemaRevision?: (schemaRevisionId: string) => Promise<SavedSchemaDefinition | SchemaDefinition | null> | SavedSchemaDefinition | SchemaDefinition | null
   resolveTarget(role: Role): Target | undefined
   loadConnection(target: Target): Promise<ModelConfig>
+  snapshotConnection?: (target: Target) => ModelConfig | undefined
+  getCodexAuthEpoch?: () => number
   containsActiveSecret?: (text: string) => boolean | Promise<boolean>
   containsAnySecretIn?: (texts: readonly string[]) => boolean | Promise<boolean>
   mintCorrectionToken?: (pin: CorrectionPin) => string
@@ -162,6 +166,7 @@ export type SchemaChatInput = {
   offer?: string | null
   where?: ChatWhere | null
   expectedTargets?: ExpectedAssistantTargets
+  expectedSchemaConfig?: ModelConfig
   expectedCodexAuthEpoch?: number
   operationId: string
 }
@@ -178,6 +183,7 @@ export type EditSchemaInput = {
   expectedTargets?: ExpectedAssistantTargets
   expectedSchemaConfig?: ModelConfig
   expectedCodexAuthEpoch?: number
+  expectedCodexAccountFingerprint?: string
   operationId: string
 }
 
@@ -192,6 +198,7 @@ export type ProposeCorrectionsInput = {
   expectedChatConfig?: ModelConfig
   expectedSchemaConfig?: ModelConfig
   expectedCodexAuthEpoch?: number
+  expectedCodexAccountFingerprint?: string
   operationId: string
 }
 
@@ -952,7 +959,11 @@ export class SchemaAssistant {
 
       const { target, config } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
       assertNoInlineKeyLeak(chatUserStrings, config.apiKey)
-      const codexAccountPin = config.providerId === 'codex-cli' ? {} : undefined
+      const expectedCodexAuthEpoch = input.expectedCodexAuthEpoch ?? this.deps.getCodexAuthEpoch?.()
+      const initialSchemaConfig = input.expectedSchemaConfig
+        ?? (expectedSchemaTarget ? this.deps.snapshotConnection?.(expectedSchemaTarget) : undefined)
+        ?? (expectedSchemaTarget && expectedSchemaTarget.id === target.id ? config : undefined)
+      const codexAccountPin: { fingerprint?: string } | undefined = config.providerId === 'codex-cli' ? {} : undefined
       const pinnedChatConfig: ModelConfig = codexAccountPin ? { ...config, codexAccountPin } : config
       const verifyChatAssigned = () => this.assertTargetAssigned('chat', expectedChatTarget)
 
@@ -980,8 +991,9 @@ export class SchemaAssistant {
                   target,
                   config,
                   ...(expectedSchemaTarget !== undefined ? { schemaTarget: expectedSchemaTarget } : {}),
-                  ...(expectedSchemaTarget && expectedSchemaTarget.id === target.id ? { schemaConfig: config } : {}),
-                  ...(input.expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: input.expectedCodexAuthEpoch } : {}),
+                  ...(initialSchemaConfig ? { schemaConfig: initialSchemaConfig } : {}),
+                  ...(expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: expectedCodexAuthEpoch } : {}),
+                  ...(codexAccountPin?.fingerprint ? { codexAccountFingerprint: codexAccountPin.fingerprint } : {}),
                 }),
               }
             : {}),
@@ -1069,17 +1081,23 @@ export class SchemaAssistant {
         return source
       }
 
+      const expectedCodexAuthEpoch = input.expectedCodexAuthEpoch ?? this.deps.getCodexAuthEpoch?.()
       let initialSchemaConfig: ModelConfig | undefined = input.expectedSchemaConfig
-      let sharedCodexPin: { fingerprint?: string } | undefined
+        ?? (expectedSchemaTarget ? this.deps.snapshotConnection?.(expectedSchemaTarget) : undefined)
+      let sharedCodexPin: { fingerprint?: string } | undefined = input.expectedCodexAccountFingerprint
+        ? { fingerprint: input.expectedCodexAccountFingerprint }
+        : undefined
       if (!input.direct) {
         const { target: chatTarget, config: chatConfig } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
-        const chatCodexPin = chatConfig.providerId === 'codex-cli' ? {} : undefined
-        // When Chat and Template suggestions share the same connection, pin the pre-classification
-        // ModelConfig (including loaded keychain credential and Codex account) so rotation during
-        // classification is detected before dispatching the source-bearing edit without triggering
-        // extra loads for distinct providers.
-        if (expectedSchemaTarget && expectedSchemaTarget.id === chatTarget.id) {
-          if (!initialSchemaConfig) initialSchemaConfig = chatConfig
+        const chatCodexPin: { fingerprint?: string } | undefined = chatConfig.providerId === 'codex-cli'
+          ? (sharedCodexPin ?? {})
+          : undefined
+        // Pin pre-classification Schema config (including distinct-provider keychain snapshot and Codex
+        // account pin) so rotation or account switches during classification abort before dispatching edit.
+        if (expectedSchemaTarget && expectedSchemaTarget.id === chatTarget.id && !initialSchemaConfig) {
+          initialSchemaConfig = chatConfig
+        }
+        if (expectedSchemaTarget?.provider === 'codex-cli' && chatCodexPin) {
           sharedCodexPin = chatCodexPin
         }
         assertNoInlineKeyLeak(editUserStrings, chatConfig.apiKey)
@@ -1115,7 +1133,8 @@ export class SchemaAssistant {
                     config: chatConfig,
                     ...(expectedSchemaTarget !== undefined ? { schemaTarget: expectedSchemaTarget } : {}),
                     ...(initialSchemaConfig ? { schemaConfig: initialSchemaConfig } : {}),
-                    ...(input.expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: input.expectedCodexAuthEpoch } : {}),
+                    ...(expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: expectedCodexAuthEpoch } : {}),
+                    ...(chatCodexPin?.fingerprint ? { codexAccountFingerprint: chatCodexPin.fingerprint } : {}),
                   }),
                 }
               : {}),
@@ -1142,8 +1161,16 @@ export class SchemaAssistant {
         }
       }
 
-      // Always verify that the schema target pinned at invocation is still assigned before schema-edit.
+      // Always verify that the schema target and Codex auth epoch pinned at invocation are still current before schema-edit.
       this.assertExpectedTarget('schema', expectedSchemaTarget)
+      if (
+        expectedSchemaTarget?.provider === 'codex-cli' &&
+        expectedCodexAuthEpoch !== undefined &&
+        this.deps.getCodexAuthEpoch &&
+        this.deps.getCodexAuthEpoch() !== expectedCodexAuthEpoch
+      ) {
+        throw Error('connection_changed')
+      }
       const editSource = await loadSource()
       const sourceText = editSource
         ? schemaSourceExcerpts(editSource.markdown, editSource.pageSpans).text
@@ -1155,12 +1182,23 @@ export class SchemaAssistant {
       if (initialSchemaConfig && !sameModelConfig(schemaConfig, initialSchemaConfig)) {
         throw Error('connection_changed')
       }
+      if (
+        schemaConfig.providerId === 'codex-cli' &&
+        expectedCodexAuthEpoch !== undefined &&
+        schemaConfig.codexAuthEpoch !== undefined &&
+        schemaConfig.codexAuthEpoch !== expectedCodexAuthEpoch
+      ) {
+        throw Error('connection_changed')
+      }
       assertNoInlineKeyLeak(editSource ? [...editUserStrings, editSource.markdown, sourceText] : editUserStrings, schemaConfig.apiKey)
+      const schemaCodexPin: { fingerprint?: string } | undefined = schemaConfig.providerId === 'codex-cli'
+        ? (sharedCodexPin ?? (input.expectedCodexAccountFingerprint ? { fingerprint: input.expectedCodexAccountFingerprint } : {}))
+        : undefined
       const guidance = schemaEditPrompt(schemaRevisionInstruction(definition, instruction, history))
       let raw: string
       try {
         raw = await this.callJson(
-          sharedCodexPin ? { ...schemaConfig, codexAccountPin: sharedCodexPin } : schemaConfig,
+          schemaCodexPin ? { ...schemaConfig, codexAccountPin: schemaCodexPin } : schemaConfig,
           'schema-edit',
           EDIT_SYSTEM_INSTRUCTIONS,
           `${guidance}\n\nSource document:\n${sourceText}`,
@@ -1216,12 +1254,17 @@ export class SchemaAssistant {
       const initialUserStrings = collectChatInputStrings(instruction, history, null, null)
       await checkStringsNoKeyLeak(initialUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
 
+      const expectedCodexAuthEpoch = input.expectedCodexAuthEpoch ?? this.deps.getCodexAuthEpoch?.()
       const { target: chatTarget, config: initialConfig } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
       if (input.expectedChatConfig && !sameModelConfig(initialConfig, input.expectedChatConfig)) {
         throw Error('connection_changed')
       }
       const pinnedSchemaConfig = input.expectedSchemaConfig
+        ?? (expectedSchemaTarget ? this.deps.snapshotConnection?.(expectedSchemaTarget) : undefined)
         ?? (expectedSchemaTarget && expectedSchemaTarget.id === chatTarget.id ? initialConfig : undefined)
+      const codexAccountPin: { fingerprint?: string } | undefined = initialConfig.providerId === 'codex-cli'
+        ? { ...(input.expectedCodexAccountFingerprint ? { fingerprint: input.expectedCodexAccountFingerprint } : {}) }
+        : undefined
       assertNoInlineKeyLeak(initialUserStrings, initialConfig.apiKey)
 
       checkAborted(signal)
@@ -1239,7 +1282,7 @@ export class SchemaAssistant {
       if (!sameModelConfig(config, initialConfig)) throw Error('connection_changed')
       assertNoInlineKeyLeak(correctionUserStrings, config.apiKey)
       const raw = await this.callJson(
-        config,
+        codexAccountPin ? { ...config, codexAccountPin } : config,
         'result-correction',
         RESULT_CORRECTION_INSTRUCTIONS,
         `${guidance}\n\nSource document:\n${sourceText}`,
@@ -1249,6 +1292,7 @@ export class SchemaAssistant {
         () => this.assertTargetAssigned('chat', expectedChatTarget),
       )
       const proposal = await correctionProposalOf(raw, loaded, table, instruction)
+      const effectiveAccountFp = codexAccountPin?.fingerprint ?? input.expectedCodexAccountFingerprint
       const finalizeProposal = (res: ResultCorrectionProposal): ResultCorrectionResponse => {
         const sanitized: ResultCorrectionProposal = {
           ...res,
@@ -1263,7 +1307,8 @@ export class SchemaAssistant {
           editToken: this.deps.mintEditToken({
             ...(expectedSchemaTarget !== undefined ? { schemaTarget: expectedSchemaTarget } : {}),
             ...(pinnedSchemaConfig ? { schemaConfig: pinnedSchemaConfig } : {}),
-            ...(input.expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: input.expectedCodexAuthEpoch } : {}),
+            ...(expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: expectedCodexAuthEpoch } : {}),
+            ...(effectiveAccountFp ? { codexAccountFingerprint: effectiveAccountFp } : {}),
           }),
         }
       }

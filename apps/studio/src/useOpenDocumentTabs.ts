@@ -82,12 +82,17 @@ export function useDocumentNavigation(
   openedName: string | undefined,
   sources?: readonly DocumentTab[],
   beforeNavigate?: (next: NavigableRoute) => Promise<boolean> | boolean,
+  onSupersedeNavigation?: () => void,
 ) {
   const { open, activate, close, nextAfterClose, reconcile, tabsFor, activeSourceDocumentIdFor, hasTab } = useOpenDocumentTabs()
   const project = route.kind === 'document' || route.kind === 'project' ? route.projectContextId : null
   const document = route.kind === 'document' ? route.sourceDocumentId : null
   const navSeqRef = useRef(0)
   const pendingActivationRef = useRef<{ project: string; sourceDocumentId: string; seq: number } | null>(null)
+  const cancelPendingNavigation = useCallback(() => {
+    navSeqRef.current += 1
+    pendingActivationRef.current = null
+  }, [])
 
   useLayoutEffect(() => {
     if (project && sources) reconcile(project, sources)
@@ -103,6 +108,7 @@ export function useDocumentNavigation(
     commit: () => void,
     pendingActivation?: { project: string; sourceDocumentId: string },
   ) {
+    onSupersedeNavigation?.()
     if (!beforeNavigate) {
       commit()
       return
@@ -130,9 +136,10 @@ export function useDocumentNavigation(
 
   function openSourceDocument(projectContextId: string, sourceDocumentId: string, name: string) {
     if (projectContextId === project && sourceDocumentId === document) {
-      // Re-selecting the active document supersedes any pending background tab activation.
+      // Re-selecting the active document supersedes any pending background tab or shell navigation.
       navSeqRef.current += 1
       pendingActivationRef.current = null
+      onSupersedeNavigation?.()
       open(projectContextId, sourceDocumentId, name)
       return
     }
@@ -157,9 +164,10 @@ export function useDocumentNavigation(
     activeSourceDocumentId: activeSourceDocumentIdFor(project),
     onActivate(id: string) {
       if (id === document) {
-        // Re-selecting the active tab supersedes any pending background tab activation.
+        // Re-selecting the active tab supersedes any pending background tab or shell navigation.
         navSeqRef.current += 1
         pendingActivationRef.current = null
+        onSupersedeNavigation?.()
         activate(project, id)
         return
       }
@@ -211,5 +219,5 @@ export function useDocumentNavigation(
       })
     },
   } : null
-  return { openSourceDocument, tabBar }
+  return { openSourceDocument, tabBar, cancelPendingNavigation }
 }

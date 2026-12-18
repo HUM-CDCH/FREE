@@ -569,6 +569,59 @@ export async function guardAdmitForActiveDocument(options: {
   }
 }
 
+/**
+ * Re-verifies pending/failed manual Review saves right before switching the open document onto a newly
+ * admitted job. If a save raced and failed during admission, keeps the prior keyed Review mounted (pinning
+ * `previousShownJobId` when selection was implicit `latest`) so its error and editor state stay visible.
+ */
+export async function commitAdmittedJobSelection(options: {
+  activeSourceRevisionId: string | undefined
+  documentId: string | undefined
+  sourceRevisionIds: readonly string[]
+  matchedJobId: string | undefined
+  previousShownJobId: string | undefined
+  explicitJobId: string
+  origin: NavLocationSnapshot
+  readLocation: () => NavLocationSnapshot
+  ensureBeforeExit?: (() => Promise<void>) | null
+  onSelectAdmitted: (documentId: string, jobId: string) => void
+  onPinPreviousJob: (documentId: string, previousJobId: string) => void
+}): Promise<string | undefined> {
+  const {
+    activeSourceRevisionId,
+    documentId,
+    sourceRevisionIds,
+    matchedJobId,
+    previousShownJobId,
+    explicitJobId,
+    origin,
+    readLocation,
+    ensureBeforeExit,
+    onSelectAdmitted,
+    onPinPreviousJob,
+  } = options
+  if (!documentId || !matchedJobId || !shouldSelectAdmittedExtraction(origin, readLocation(), matchedJobId)) {
+    return undefined
+  }
+  try {
+    await guardAdmitForActiveDocument({
+      activeSourceRevisionId,
+      sourceRevisionIds,
+      ensureBeforeExit,
+    })
+  } catch {
+    if (!explicitJobId && previousShownJobId && previousShownJobId !== matchedJobId) {
+      onPinPreviousJob(documentId, previousShownJobId)
+    }
+    return undefined
+  }
+  if (!shouldSelectAdmittedExtraction(origin, readLocation(), matchedJobId)) {
+    return undefined
+  }
+  onSelectAdmitted(documentId, matchedJobId)
+  return matchedJobId
+}
+
 function Board({ projectId, documentId, activeDocumentId, jobId, select, commitSelect, guardNavigation, ensureBeforeExit, getNavLocation, onHome, onOpenWizard, registerBeforeExit, column }: {
   column: HTMLElement | null
   projectId: string
@@ -623,6 +676,18 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     if (pinned !== selectedSchemaId) setSelectedSchemaId(pinned)
   }, [selectedSchemaId, pendingCreatedSchemaId, data.extractionSchemas])
   const pendingAdmittedJobRef = useRef<{ documentId: string; jobId: string } | null>(null)
+  const [admittingSources, setAdmittingSources] = useState<Record<string, number>>({})
+  const markAdmittingSources = (ids: readonly string[], delta: 1 | -1) => {
+    setAdmittingSources(current => {
+      const next = { ...current }
+      for (const id of ids) {
+        const count = (next[id] ?? 0) + delta
+        if (count > 0) next[id] = count
+        else delete next[id]
+      }
+      return next
+    })
+  }
   const [ocr, setOcr] = useState(false)
   const [ocrModel, setOcrModel] = useState<OcrModel>(data.preferences.ocrModel)
   const prevPrefOcr = useRef<OcrModel>(data.preferences.ocrModel)
@@ -734,29 +799,48 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   ): Promise<string | undefined> {
     const target = destination(data, 'extract')
     if (!target) throw Error('connection_missing')
-    await guardAdmitForActiveDocument({
-      activeSourceRevisionId: source?.id,
-      sourceRevisionIds,
-      ensureBeforeExit,
-    })
-    const origin = originOverride ?? readBoardLocation()
-    const request = crypto.randomUUID()
-    const ids = await call<string[]>('admit', {
-      request,
-      mode,
-      projectId,
-      schemaId: schemaRevisionId,
-      sourceIds: [...sourceRevisionIds],
-      target,
-    })
-    const matched = source ? batchJobForSource(sourceRevisionIds, ids, source.id) : undefined
-    const stillHere = shouldSelectAdmittedExtraction(origin, readBoardLocation(), matched)
-    if (source && matched && stillHere) {
-      pendingAdmittedJobRef.current = { documentId: source.documentId, jobId: matched }
-      ;(commitSelect ?? select)(source.documentId, matched)
+    const previousShownJobId = job?.id ?? latest?.id
+    markAdmittingSources(sourceRevisionIds, 1)
+    try {
+      await guardAdmitForActiveDocument({
+        activeSourceRevisionId: source?.id,
+        sourceRevisionIds,
+        ensureBeforeExit,
+      })
+      const origin = originOverride ?? readBoardLocation()
+      const request = crypto.randomUUID()
+      const ids = await call<string[]>('admit', {
+        request,
+        mode,
+        projectId,
+        schemaId: schemaRevisionId,
+        sourceIds: [...sourceRevisionIds],
+        target,
+      })
+      const matched = source ? batchJobForSource(sourceRevisionIds, ids, source.id) : undefined
+      const selectedJobId = await commitAdmittedJobSelection({
+        activeSourceRevisionId: source?.id,
+        documentId: source?.documentId,
+        sourceRevisionIds,
+        matchedJobId: matched,
+        previousShownJobId,
+        explicitJobId: jobId,
+        origin,
+        readLocation: readBoardLocation,
+        ensureBeforeExit,
+        onSelectAdmitted: (docId, admittedId) => {
+          pendingAdmittedJobRef.current = { documentId: docId, jobId: admittedId }
+          ;(commitSelect ?? select)(docId, admittedId)
+        },
+        onPinPreviousJob: (docId, prevId) => {
+          ;(commitSelect ?? select)(docId, prevId)
+        },
+      })
+      refresh?.()
+      return selectedJobId
+    } finally {
+      markAdmittingSources(sourceRevisionIds, -1)
     }
-    refresh?.()
-    return stillHere ? matched : undefined
   }
 
   async function controlExtraction(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop'): Promise<boolean | void> {
@@ -899,6 +983,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
           onOpenProject={() => select('')}
           getNavLocation={readBoardLocation}
           registerBeforeExit={registerBeforeExit}
+          admitting={Boolean(source && (admittingSources[source.id] ?? 0) > 0)}
           history={runs(jobs.filter(j => j.documentId === source.documentId))}
         />,
         column,

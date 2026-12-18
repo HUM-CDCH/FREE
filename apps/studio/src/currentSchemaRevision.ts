@@ -186,15 +186,20 @@ export function durableSchemaPersistence(options: {
     if (replacement === carried) replacement = null
     return saved
   }
+  const onCoordinatorChange = (state: SchemaSaveState) => {
+    if (state.status === 'saved') replacement = null
+    notify()
+  }
   let coordinator: SchemaSaveCoordinator | null = options.initial
-    ? createSchemaSaveCoordinator(options.initial, appendCurrent, options.debounceMs, notify)
+    ? createSchemaSaveCoordinator(options.initial, appendCurrent, options.debounceMs, onCoordinatorChange)
     : null
   function attach(revision: AcknowledgedSchemaRevision) {
     extractionSchemaId = revision.extractionSchemaId
+    replacement = null
     pendingConflict = null
     uncertainInitialization = false
     deletedError = null
-    coordinator = createSchemaSaveCoordinator(revision, appendCurrent, options.debounceMs, notify)
+    coordinator = createSchemaSaveCoordinator(revision, appendCurrent, options.debounceMs, onCoordinatorChange)
   }
   return {
     modelContext(revision) {
@@ -259,7 +264,16 @@ export function durableSchemaPersistence(options: {
     edit(definition, sourceCoverage, recordScope) {
       if (!coordinator) return
       deletedError = null
-      if (sourceCoverage !== undefined) replacement = { sourceCoverage }
+      if (sourceCoverage !== undefined) {
+        replacement = { sourceCoverage }
+      } else if (
+        coordinator.state.status === 'saved' ||
+        (replacement !== null &&
+          coordinator.state.recordScope === coordinator.state.acknowledged.recordScope &&
+          sameSchemaDefinition(coordinator.state.draft, coordinator.state.acknowledged))
+      ) {
+        replacement = null
+      }
       coordinator.edit(definition, recordScope)
     },
     pendingSourceCoverage() {
@@ -274,10 +288,25 @@ export function durableSchemaPersistence(options: {
     setRecordScope(recordScope) {
       if (!coordinator) return
       deletedError = null
+      if (
+        coordinator.state.status === 'saved' ||
+        (replacement !== null &&
+          coordinator.state.recordScope === coordinator.state.acknowledged.recordScope &&
+          sameSchemaDefinition(coordinator.state.draft, coordinator.state.acknowledged))
+      ) {
+        replacement = null
+      }
       coordinator.setRecordScope(recordScope)
     },
     flush() {
-      return coordinator ? coordinator.flush() : Promise.resolve(null)
+      if (!coordinator) return Promise.resolve(null)
+      const staged = replacement
+      return coordinator.flush().then((revision) => {
+        if (coordinator?.state.status === 'saved' && replacement === staged) {
+          replacement = null
+        }
+        return revision
+      })
     },
     saveState() {
       if (deletedError) {
@@ -869,6 +898,7 @@ export function createSchemaEditorController(
     definition: SchemaDefinition,
     coverage: SourceCoverage | null,
     signal?: AbortSignal,
+    explicitRecordScope?: RecordScope | null,
   ): Promise<boolean> {
     if (signal?.aborted || disposed) return false
     const epoch = replacementVersion
@@ -877,13 +907,14 @@ export function createSchemaEditorController(
     if ((persistence.extractionSchemaId() ?? null) !== null) {
       // Keep the acknowledged current draft mounted and extractable while the generated candidate joins the revision
       // chain. The save acknowledgement is the only event allowed to replace it.
-      // Only consult pendingRecordScope when generating after Clear template (draft === null); regenerating an
-      // existing template preserves its saved record scope.
+      // Honor an explicit recovered record scope (e.g. Clear -> scope change -> Generate -> reload) or a local
+      // pendingRecordScope chosen after Clear template; regenerating an existing template without Clear preserves its scope.
       const prevSave = persistence.saveState()
       const prevDraft = draft
       const prevPendingCoverage = persistence.pendingSourceCoverage?.() ?? null
-      const nextScope = fromClearedDraft && pendingRecordScope !== null && pendingRecordScope !== prevSave?.recordScope
-        ? pendingRecordScope
+      const requestedScope = explicitRecordScope ?? (fromClearedDraft ? pendingRecordScope : null)
+      const nextScope = requestedScope !== null && requestedScope !== prevSave?.recordScope
+        ? requestedScope
         : undefined
       const adoptionToken = { signal }
       pendingAdoption = adoptionToken
@@ -931,7 +962,8 @@ export function createSchemaEditorController(
       return true
     }
     if (signal?.aborted || disposed) return false
-    const revision = await persistence.initialize(definition, signal, coverage, pendingRecordScope ?? undefined)
+    const initialScope = explicitRecordScope ?? pendingRecordScope ?? undefined
+    const revision = await persistence.initialize(definition, signal, coverage, initialScope)
     if (signal?.aborted || disposed || epoch !== replacementVersion) return false
     pendingRecordScope = null
     replacementVersion += 1
@@ -1362,10 +1394,11 @@ export function createSchemaEditorController(
       } catch {
         return false
       }
-      // A first generation is saved with the Record Scope it was made for, which a reload forgot.
+      // Keep the Record Scope the recovered generation was made for, both on a first generation
+      // and after Clear + scope change + Generate + reload onto an existing base revision.
       if (baseSchemaRevisionId === null && pendingRecordScope === null && recordScope) pendingRecordScope = recordScope
       try {
-        const saved = await adoptGenerated(definition, coverage)
+        const saved = await adoptGenerated(definition, coverage, undefined, recordScope)
         publish()
         return saved
       } catch (error) {

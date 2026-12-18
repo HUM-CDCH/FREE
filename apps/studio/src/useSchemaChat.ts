@@ -90,11 +90,22 @@ export type ChatMsg =
 /** Where a chat is kept: its Project Context, and the Source Document open now. */
 export type ChatScope = { projectContextId: string; sourceDocumentId: string; name: string }
 
-const clamp = (text: string) => text.slice(0, PROJECT_CHAT_TEXT_LIMIT)
+/** Truncates a string to at most `limit` UTF-16 code units without ever leaving a lone surrogate. */
+function sliceUtf16Safe(text: string, limit: number): string {
+  const safe = typeof text.toWellFormed === 'function' ? text.toWellFormed() : text
+  if (safe.length <= limit) return safe
+  let end = limit
+  if (end > 0) {
+    const code = safe.charCodeAt(end - 1)
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1
+  }
+  return safe.slice(0, end)
+}
+const clamp = (text: string) => sliceUtf16Safe(text, PROJECT_CHAT_TEXT_LIMIT)
 function chatEntry(message: ChatMsg): ProjectChatEntry {
   switch (message.role) {
-    case 'step': return { kind: 'step', title: message.title.slice(0, 500), choice: message.choice.slice(0, 500) }
-    case 'document': return { kind: 'document', sourceDocumentId: message.sourceDocumentId, name: message.name.slice(0, 500) }
+    case 'step': return { kind: 'step', title: sliceUtf16Safe(message.title, 500), choice: sliceUtf16Safe(message.choice, 500) }
+    case 'document': return { kind: 'document', sourceDocumentId: message.sourceDocumentId, name: sliceUtf16Safe(message.name, 500) }
     case 'instruction': throw new Error('An instruction is kept by its own entry.')
     default: return { kind: 'message', role: message.role, text: clamp(message.text) }
   }
@@ -347,7 +358,10 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
       if (targetDoc) {
         const docId = crypto.randomUUID()
         if (documentMsg) entryMsgByIdRef.current.set(docId, documentMsg)
-        keepEntries([{ id: docId, entry: { kind: 'document', ...targetDoc } }, instructionEntry])
+        keepEntries([
+          { id: docId, entry: { kind: 'document', sourceDocumentId: targetDoc.sourceDocumentId, name: sliceUtf16Safe(targetDoc.name, 500) } },
+          instructionEntry,
+        ])
       } else {
         keepEntries([instructionEntry])
       }

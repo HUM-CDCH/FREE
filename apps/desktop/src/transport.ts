@@ -75,16 +75,18 @@ const TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE =
 const TOP_LEVEL_EXTRA_FORBIDDEN_PATH_RE =
   /^(?:body\.)?(?:response_format|guided_json|grammar)$/i
 const NESTED_SCHEMA_PATH_RE =
-  /\bresponse_format\.(?!type(?![A-Za-z0-9_$-]))[A-Za-z0-9_$-]+|\bjson_schema\.[A-Za-z0-9_$-]+|\.(?:schema|properties|items|prefixItems|\$defs|definitions|pattern|oneOf|anyOf|allOf|additionalProperties|enum|const|nullable|format|default|minimum|maximum|minLength|maxLength|minItems|maxItems|required)(?![A-Za-z0-9_$-])|(?<![A-Za-z0-9_$-])(?:properties|items|prefixItems|\$defs|definitions)\./i
+  /\bresponse_format\s*\[|\bresponse_format\.(?!type(?![A-Za-z0-9_$\[]|\.[A-Za-z0-9_$-]))|\bjson_schema(?:\s*\[|\.[A-Za-z0-9_$-]+)|\.(?:schema|properties|items|prefixItems|\$defs|definitions|pattern|oneOf|anyOf|allOf|additionalProperties|enum|const|nullable|format|default|minimum|maximum|minLength|maxLength|minItems|maxItems|required)(?![A-Za-z0-9_$-])|(?<![A-Za-z0-9_$-])(?:properties|items|prefixItems|\$defs|definitions)\./i
 const MECHANISM_NAME_ALT =
-  '(?:response_format(?:\\.type)?|json_schema|json_object|structured[_\\s]outputs?|guided_json|grammar)\\b'
+  '(?:response_format(?:\\.type(?![A-Za-z0-9_$\\[]|\\.[A-Za-z0-9_$-]))?|json_schema|json_object|structured[_\\s]outputs?|guided_json|grammar)\\b'
 const PARAM_STOPWORD_ALT =
-  '(?:for|with|on|in|by|of|to|from|at|is|are|was|were|be|been|has|have|had|cannot|cant|does|doesnt|do|dont|not|the|a|an|this|that|these|those|specified|provided|given|supplied|requested|passed|sent|type|format|mode|field|parameter|param|property|option|argument|setting|feature|keyword)\\b'
+  '(?:for|with|on|in|by|of|to|from|at|is|are|was|were|be|been|has|have|had|cannot|cant|does|doesnt|do|dont|not|the|a|an|this|that|these|those|following|same|such|specified|provided|given|supplied|requested|passed|sent|type|format|mode|field|parameter|param|property|option|argument|setting|feature|keyword)\\b'
 const NAMED_NON_MECHANISM_PARAM_RE = new RegExp(
   [
     `\\b(?:unsupported|unknown|unrecognized|invalid|unexpected|disallowed|forbidden)\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|format)\\b(?:\\s*[:=\\-]\\s*|\\s+)(?:(?:the|a|an)\\s+)?(?:value\\b(?:\\s*[:=\\-]\\s*|\\s+))?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*`,
     `\\b(?:parameter|param|field|property|option|argument|setting)\\s+(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:is|are|not\\s+supported|unsupported|disallowed|forbidden|unknown|unrecognized)\\b`,
     `\\b(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:parameter|param|field|property|option|argument|setting)\\s+(?:is|are|not\\s+supported|unsupported|disallowed|forbidden|unknown|unrecognized)\\b`,
+    `\\b(?:does\\s+not\\s+support|doesnt\\s+support|cannot\\s+use|cant\\s+use|unsupported|not\\s+supported|not\\s+allowed|not\\s+permitted|unrecognized|unknown|unexpected|invalid|disallows?|disallowed|forbids?|forbidden|rejects?)\\s+(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|keyword)\\b`,
+    `\\b(?:does\\s+not\\s+support|doesnt\\s+support|unsupported|disallows?|forbids?|rejects?)\\s+(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+in\\s+(?:response_format|json_schema)\\b`,
   ].join('|'),
   'i',
 )
@@ -98,6 +100,7 @@ const SCHEMA_CONTENT_COMPLAINT_RE = new RegExp(
     '\\bjson_schema\\s+types?\\s*(?:[:=\\-]\\s*\\w+|(?!is\\b|are\\b|not\\b|unsupported\\b|for\\b|on\\b|with\\b|in\\b|by\\b)\\w+)',
     '\\bjson_schema\\s+(?:does\\s+not\\s+support|doesnt\\s+support|cannot|cant|must|requires?|disallows?|forbids?|rejects?|only\\s+supports?|lacks?\\s+support)\\b',
     '\\b(?:unsupported|unknown|unrecognized|invalid|disallowed|forbidden)\\s+(?:the\\s+following\\s+)?(?:(?:json\\s+)?schema\\s+)?(?:keywords?(?!\\s+arguments?\\b)|constraints?|combinators?|clauses?|directives?|constructs?)\\b',
+    '\\b(?:json\\s+)?schema\\s+(?:keywords?(?!\\s+arguments?\\b)|combinators?|constraints?|directives?|constructs?)\\b',
     '\\bschema\\s+(?:validation|is\\s+invalid|too\\s+(?:complex|large|deep)|error|rejected|contains\\s+unsupported)\\b',
     '\\bgrammar\\s+compil',
     '\\bin\\s+context\\s*=\\s*\\(',
@@ -105,7 +108,7 @@ const SCHEMA_CONTENT_COMPLAINT_RE = new RegExp(
   'i',
 )
 const TOP_PARAM_CORE =
-  '(?:response_format(?:\\.type)?(?:\\s+(?:type|format|mode))?(?:\\s+(?:json_schema|json_object))?|guided_json|grammar)'
+  '(?:response_format(?:\\.type(?![A-Za-z0-9_$\\[]|\\.[A-Za-z0-9_$-]))?(?:\\s+(?:type|format|mode))?(?:\\s+(?:json_schema|json_object))?|guided_json|grammar)'
 const FORMAT_CORE = '(?:json_schema|json_object|structured[_\\s]outputs?)'
 const MECHANISM_WITH_SUFFIX =
   `(?:${TOP_PARAM_CORE}(?:\\s+(?:field|parameter|param|option|argument|setting|mode|format|type))?|${FORMAT_CORE}(?:\\s+(?:format|type|mode|parameter|param|argument))?)`
@@ -122,8 +125,10 @@ const EXPLICIT_MECHANISM_REFUSAL_RE = new RegExp(
   ].join('|'),
   'i',
 )
+const TOP_LEVEL_CODE_UNSUPPORTED_RE =
+  /\b(?:unsupported_parameter|unknown_parameter|unrecognized_parameter)\b/i
 const TOP_LEVEL_PARAM_UNSUPPORTED_RE =
-  /\b(?:unsupported_parameter|unknown_parameter|unrecognized_parameter|(?:this\s+)?parameter\s+(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|unknown|unrecognized|not\s+allowed|not\s+permitted)|(?:unsupported|unknown|unrecognized)\s+parameter(?!\s*[:=]?\s*(?!response_format\b|json_schema\b|json_object\b|structured[_\s]outputs?\b|guided_json\b|grammar\b|for\b|with\b|on\b|in\b|by\b)[A-Za-z_]))\b/i
+  /\b(?:unsupported_parameter|unknown_parameter|unrecognized_parameter|(?:this\s+|the\s+)?(?:parameter|field)\s+(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|unknown|unrecognized|not\s+allowed|not\s+permitted)|(?:unsupported|unknown|unrecognized)\s+(?:parameter|field)(?!\s*[:=]?\s*(?!response_format\b|json_schema\b|json_object\b|structured[_\s]outputs?\b|guided_json\b|grammar\b|for\b|with\b|on\b|in\b|by\b)[A-Za-z_]))\b/i
 const ONLY_NON_SCHEMA_MODES_RE =
   /(?:only\s+(?:supports?\s+)?(?:(?:the\s+)?(?:types?|formats?|modes?|values?)\s+)?(?:text|json_object)(?:\s*(?:,|or|and)\s*(?:text|json_object))*|input\s+should\s+be\s+(?:text|json_object)(?:\s*(?:,|or)\s*(?:text|json_object))*)\b/i
 const EXTRA_FORBIDDEN_RE = /\b(?:extra_forbidden|extra\s+inputs?\s+are\s+not\s+permitted)\b/i
@@ -134,23 +139,30 @@ const EXTRA_KWARGS_REFUSAL_RE =
 const STRUCTURED_OUTPUT_PARAM_RE =
   /\b(?:response_format|json_schema|json_object|structured[_\s]outputs?|grammar|guided_json)\b(?!["']?\s*:)/i
 
-function isExplicitStructuredOutputRefusal(sanitized: string, paramOrLoc = ''): boolean {
-  const normalized = sanitized.replace(/['"`]/g, '')
-  if (NESTED_SCHEMA_PATH_RE.test(paramOrLoc) || NESTED_SCHEMA_PATH_RE.test(normalized)) return false
+function isExplicitStructuredOutputRefusal(messageText: string, paramOrLoc = '', codeText = ''): boolean {
+  const normalizedMsg = messageText.replace(/['"`]/g, '')
+  const normalizedCode = codeText.replace(/['"`]/g, '')
+  if (NESTED_SCHEMA_PATH_RE.test(paramOrLoc) || NESTED_SCHEMA_PATH_RE.test(normalizedMsg)) return false
   if (paramOrLoc && !TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc)) return false
-  if (NAMED_NON_MECHANISM_PARAM_RE.test(normalized)) return false
-  if (SCHEMA_CONTENT_COMPLAINT_RE.test(normalized)) return false
-  if (EXPLICIT_MECHANISM_REFUSAL_RE.test(normalized)) return true
-  if (TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc) && TOP_LEVEL_PARAM_UNSUPPORTED_RE.test(normalized)) {
-    return true
-  }
+  if (NAMED_NON_MECHANISM_PARAM_RE.test(normalizedMsg)) return false
+  if (SCHEMA_CONTENT_COMPLAINT_RE.test(normalizedMsg) || SCHEMA_CONTENT_COMPLAINT_RE.test(normalizedCode)) return false
+  if (EXPLICIT_MECHANISM_REFUSAL_RE.test(normalizedMsg)) return true
   if (
-    ONLY_NON_SCHEMA_MODES_RE.test(normalized) &&
-    (TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc) || STRUCTURED_OUTPUT_PARAM_RE.test(sanitized))
+    TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc) &&
+    (TOP_LEVEL_PARAM_UNSUPPORTED_RE.test(normalizedMsg) || TOP_LEVEL_CODE_UNSUPPORTED_RE.test(normalizedCode))
   ) {
     return true
   }
-  if (TOP_LEVEL_EXTRA_FORBIDDEN_PATH_RE.test(paramOrLoc) && EXTRA_FORBIDDEN_RE.test(normalized)) {
+  if (
+    ONLY_NON_SCHEMA_MODES_RE.test(normalizedMsg) &&
+    (TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc) || STRUCTURED_OUTPUT_PARAM_RE.test(messageText))
+  ) {
+    return true
+  }
+  if (
+    TOP_LEVEL_EXTRA_FORBIDDEN_PATH_RE.test(paramOrLoc) &&
+    (EXTRA_FORBIDDEN_RE.test(normalizedMsg) || EXTRA_FORBIDDEN_RE.test(normalizedCode))
+  ) {
     return true
   }
   return false
@@ -187,8 +199,7 @@ export function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'ext
         return 'extra_kwargs'
       }
       if (items.some(i => {
-        const meta = `${i.type} ${stripEchoedRequestPayload(i.msg)}`
-        return isExplicitStructuredOutputRefusal(meta, i.loc)
+        return isExplicitStructuredOutputRefusal(stripEchoedRequestPayload(i.msg), i.loc, i.type)
       })) {
         return 'structured_output'
       }
@@ -196,36 +207,42 @@ export function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'ext
     }
 
     // Standard JSON error payloads (OpenAI, vLLM, llama.cpp, Ollama, LiteLLM): inspect error metadata only,
-    // never echoed `request` / `input` / `body` / `payload` fields. Keep `param` separate from message text so
-    // nested schema paths like `response_format.json_schema.schema.properties.name.pattern` cannot spoof top-level refusal.
-    const parts: string[] = []
+    // never echoed `request` / `input` / `body` / `payload` fields. Keep `message`, `param`, and `code`/`type`
+    // separate so `code: "unsupported_parameter"` cannot masquerade as an unrelated parameter name after
+    // `message: "Unsupported parameter"` and nested paths cannot spoof top-level refusals.
+    const msgParts: string[] = []
+    const codeParts: string[] = []
     let param = ''
     if (typeof obj.error === 'string') {
-      parts.push(obj.error)
+      msgParts.push(obj.error)
     } else if (obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error)) {
       const err = obj.error as Record<string, unknown>
-      for (const field of ['message', 'type', 'code'] as const) {
-        if (typeof err[field] === 'string') parts.push(err[field])
+      if (typeof err.message === 'string') msgParts.push(err.message)
+      for (const field of ['type', 'code'] as const) {
+        if (typeof err[field] === 'string') codeParts.push(err[field])
       }
       if (typeof err.param === 'string') {
         param = err.param
       }
     }
-    if (typeof obj.message === 'string') parts.push(obj.message)
-    if (typeof obj.detail === 'string') parts.push(obj.detail)
-    if (typeof obj.code === 'string') parts.push(obj.code)
+    if (typeof obj.message === 'string') msgParts.push(obj.message)
+    if (typeof obj.detail === 'string') msgParts.push(obj.detail)
+    if (typeof obj.code === 'string') codeParts.push(obj.code)
 
-    const rawText = parts.join(' ')
-    if (!rawText && !param) return null
-    if (CONTEXT_LENGTH_RE.test(rawText)) return 'context_exceeded'
-    const sanitized = stripEchoedRequestPayload(rawText)
+    const rawMsg = msgParts.join(' ')
+    const rawCode = codeParts.join(' ')
+    const combinedRaw = [rawMsg, rawCode].filter(Boolean).join(' ')
+    if (!combinedRaw && !param) return null
+    if (CONTEXT_LENGTH_RE.test(combinedRaw)) return 'context_exceeded'
+    const sanitizedMsg = stripEchoedRequestPayload(rawMsg)
+    const sanitizedAll = [sanitizedMsg, rawCode].filter(Boolean).join(' ')
     if (
-      ((param && EXTRA_KWARGS_NAME_RE.test(param)) || EXTRA_KWARGS_PARAM_RE.test(sanitized)) &&
-      EXTRA_KWARGS_REFUSAL_RE.test(sanitized)
+      ((param && EXTRA_KWARGS_NAME_RE.test(param)) || EXTRA_KWARGS_PARAM_RE.test(sanitizedMsg)) &&
+      EXTRA_KWARGS_REFUSAL_RE.test(sanitizedAll)
     ) {
       return 'extra_kwargs'
     }
-    if (isExplicitStructuredOutputRefusal(sanitized, param)) {
+    if (isExplicitStructuredOutputRefusal(sanitizedMsg, param, rawCode)) {
       return 'structured_output'
     }
     return null

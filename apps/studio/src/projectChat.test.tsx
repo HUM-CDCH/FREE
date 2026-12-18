@@ -630,4 +630,55 @@ describe('useSchemaChat kept with its project', () => {
     ])
     expect(result.current.unsaved).toBe(false)
   })
+
+  it('ignores a stale initial list() that resolves after clear() so the next doc-A message keeps its document marker (Round 14 #17)', async () => {
+    const initialListGate = Promise.withResolvers<{ id: string; entry: ProjectChatEntry }[]>()
+    const appendsAfterClear: { id: string; entry: ProjectChatEntry }[][] = []
+    let cleared = false
+    const transport: import('./projectChat').ProjectChatTransport = {
+      // Intentionally resolves even after signal aborts, simulating a late HTTP/IPC response.
+      list: vi.fn(() => initialListGate.promise),
+      append: vi.fn(async (_projectId: string, entries: readonly { id: string; entry: ProjectChatEntry }[]) => {
+        if (cleared) appendsAfterClear.push([...entries])
+      }),
+      clear: vi.fn(async () => { cleared = true }),
+    }
+
+    const { result } = renderHook(() => useProjectChatLog(projectContextId, transport))
+    await waitFor(() => expect(transport.list).toHaveBeenCalledOnce())
+
+    // Append a guided step and clear BEFORE the initial GET resolves.
+    await act(async () => {
+      result.current.keep([
+        { id: id(90), entry: { kind: 'document', sourceDocumentId: documentA, name: 'a.pdf' } },
+        { id: id(91), entry: { kind: 'step', title: 'Scope', choice: 'Article' } },
+      ])
+      await result.current.flush()
+      await result.current.clear()
+    })
+
+    // Deliver the delayed initial GET ending on documentA.
+    await act(async () => {
+      initialListGate.resolve([
+        { id: id(92), entry: { kind: 'document', sourceDocumentId: documentA, name: 'a.pdf' } },
+        { id: id(93), entry: { kind: 'message', role: 'user', text: 'Old pre-clear message' } },
+      ])
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(result.current.loaded).toEqual([])
+
+    // Next message on documentA MUST NOT drop its document marker during dispatch deduplication.
+    await act(async () => {
+      result.current.keep([
+        { id: id(94), entry: { kind: 'document', sourceDocumentId: documentA, name: 'a.pdf' } },
+        { id: id(95), entry: { kind: 'message', role: 'user', text: 'Fresh post-clear message' } },
+      ])
+      await result.current.flush()
+    })
+    expect(appendsAfterClear).toEqual([[
+      { id: id(94), entry: { kind: 'document', sourceDocumentId: documentA, name: 'a.pdf' } },
+      { id: id(95), entry: { kind: 'message', role: 'user', text: 'Fresh post-clear message' } },
+    ]])
+  })
 })

@@ -1204,3 +1204,92 @@ it('restores visible document B marker when an earlier queued B instruction is r
   expect(editMock).toHaveBeenCalledOnce()
   expect((editMock.mock.calls as unknown[][])[0]?.[8]).toBe(EDIT_TOKEN)
 })
+
+it('clamps oversized chat replies without splitting UTF-16 surrogate pairs and ignores stale initial load after Clear (Round 14 #15 & #17)', async () => {
+  const initial: SchemaRevision = {
+    schemaRevisionId: 'rev-1',
+    extractionSchemaId: 'schema-1',
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-11-10T00:00:00.000Z',
+    recordDescription: 'Letters',
+    recordScope: 'records',
+    schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' }],
+    stabilisedAt: null,
+  }
+  const initialListGate = Promise.withResolvers<{ id: string; entry: import('../shared/projectChat.contract').ProjectChatEntry }[]>()
+  const persistedAfterClear: import('../shared/projectChat.contract').ProjectChatEntry[] = []
+  let cleared = false
+  const longReplyWithEmoji = `${'a'.repeat(19_999)}📄 trailing`
+  const transport: SchemaChatTransport = {
+    chat: vi.fn(async () => ({ kind: 'answer' as const, answer: longReplyWithEmoji })),
+    edit: vi.fn(async () => ({ status: 'answered' as const, answer: longReplyWithEmoji })),
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: {
+      list: vi.fn(() => initialListGate.promise),
+      append: vi.fn(async (_projectId: string, entries: readonly { id: string; entry: import('../shared/projectChat.contract').ProjectChatEntry }[]) => {
+        if (cleared) persistedAfterClear.push(...entries.map(item => item.entry))
+      }),
+      clear: vi.fn(async () => { cleared = true }),
+    },
+  }
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1',
+    initial,
+    debounceMs: 0,
+    append: async () => initial,
+    initialize: async () => initial,
+    listRevisions: async () => [],
+    getRevision: async () => initial,
+  }), { initialDraft: initial, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+
+  const hook = renderHook(() =>
+    useSchemaChat({
+      schema,
+      sourceRepresentationId: 'rep-A',
+      scope: { projectContextId: 'project-1', sourceDocumentId: 'doc-A', name: `${'n'.repeat(499)}📄.pdf` },
+      transport,
+    }),
+  )
+  await waitFor(() => expect(transport.projectChat!.list).toHaveBeenCalledOnce())
+
+  // #17: Append a guided step and Clear while initial GET (ending on doc-A) is still in flight.
+  await act(async () => {
+    hook.result.current.appendStep('Record scope', 'Catalog')
+    await hook.result.current.flush?.()
+    await hook.result.current.clearConversation()
+  })
+
+  // Now deliver the stale initial GET response ending on doc-A.
+  await act(async () => {
+    initialListGate.resolve([
+      { id: 'old-doc', entry: { kind: 'document', sourceDocumentId: 'doc-A', name: 'a.pdf' } },
+      { id: 'old-msg', entry: { kind: 'message', role: 'user', text: 'Before clear' } },
+    ])
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+
+  // Send a post-Clear message on doc-A whose model reply straddles the 20,000-unit clamp with a surrogate pair.
+  await act(async () => {
+    await hook.result.current.send('Tell me more')
+    await hook.result.current.flush?.()
+  })
+
+  // #17: The post-Clear append MUST keep the document marker for doc-A (stale GET must not have restored lastCommittedDoc).
+  expect(persistedAfterClear[0]).toMatchObject({ kind: 'document', sourceDocumentId: 'doc-A' })
+  if (persistedAfterClear[0]?.kind === 'document') {
+    expect(persistedAfterClear[0].name.length).toBe(499)
+    expect(persistedAfterClear[0].name.isWellFormed()).toBe(true)
+  }
+
+  // #15: Persisted assistant reply MUST truncate cleanly at 19,999 code units with no lone high surrogate.
+  const assistantEntry = persistedAfterClear.find(e => e.kind === 'message' && e.role === 'assistant')
+  expect(assistantEntry).toBeDefined()
+  if (assistantEntry?.kind === 'message') {
+    expect(assistantEntry.text.length).toBe(19_999)
+    expect(assistantEntry.text.isWellFormed()).toBe(true)
+  }
+})

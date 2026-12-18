@@ -189,11 +189,16 @@ function open(db: DatabaseSync, profile: string) {
   const check = (config: ModelConfig, signal = shutdown.signal, beforeRetry?: BeforeRetry) =>
     probe(config, AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(120_000)]), boundComplete, beforeRetry)
 
-  const engine = new Engine(q, library, async (job, document, signal) => {
+  const engine = new Engine(q, library, async (job, document, signal, codexPin) => {
     const target = pinnedTarget.parse(job.inputs.target)
     if (target.model !== job.inputs.model) throw Error('connection_changed')
     const baseConfig = await connections.load(target)
-    const codexAccountPin = baseConfig.providerId === 'codex-cli' ? {} : undefined
+    if (codexPin && baseConfig.providerId === 'codex-cli' && baseConfig.codexAuthEpoch !== codexPin.codexAuthEpoch) {
+      throw Error('connection_changed')
+    }
+    const codexAccountPin = baseConfig.providerId === 'codex-cli'
+      ? (codexPin?.codexAccountPin ?? {})
+      : undefined
     const config: ModelConfig = codexAccountPin ? { ...baseConfig, codexAccountPin } : baseConfig
     signal.throwIfAborted()
     await check(config, signal, async () => {
@@ -217,7 +222,7 @@ function open(db: DatabaseSync, profile: string) {
         }
       })
     }, child, validator(document))
-  })
+  }, () => connections.getCodexAuthEpoch())
   const codexAuth = createCodexAuthController(
     () => resolveCodexLease(shutdown.signal),
     shutdown.signal,

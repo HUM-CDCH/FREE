@@ -79,8 +79,22 @@ export default function Shell({ data, onProject, onBeforeNavigate, onConfigure, 
     if (next.kind === 'root') onProject('')
     else onProject(next.projectContextId, next.kind === 'document' ? next.sourceDocumentId : undefined)
   }
+  function cancelShellNavigation() {
+    navSeqRef.current += 1
+  }
+  const sources = branches[projectId]?.detail.sourceDocuments
+  const { openSourceDocument, tabBar, cancelPendingNavigation } = useDocumentNavigation(
+    route,
+    commitNavigate,
+    sources?.find(source => source.sourceDocumentId === documentId)?.name,
+    sources,
+    onBeforeNavigate,
+    cancelShellNavigation,
+  )
   function navigate(next: NavigableRoute) {
+    cancelPendingNavigation()
     if (!onBeforeNavigate) {
+      navSeqRef.current += 1
       commitNavigate(next)
       return
     }
@@ -94,10 +108,6 @@ export default function Shell({ data, onProject, onBeforeNavigate, onConfigure, 
       if (allowed && navSeqRef.current === seq) commitNavigate(next)
     }, () => {})
   }
-  const sources = branches[projectId]?.detail.sourceDocuments
-  const { openSourceDocument, tabBar } = useDocumentNavigation(
-    route, commitNavigate, sources?.find(source => source.sourceDocumentId === documentId)?.name, sources, onBeforeNavigate,
-  )
   return (
     <StudioFrame
       route={route} title="FREE" homeHref="#main-content" logo={logo} icon={icon}
