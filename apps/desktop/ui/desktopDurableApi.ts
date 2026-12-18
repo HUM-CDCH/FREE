@@ -25,6 +25,7 @@ import {
   effectiveRoleTarget,
   errorCodeOf,
   explainDesktopError,
+  formatConnectionIdentity,
   isCodexRuntimeUsable,
   providers,
 } from './session.ts'
@@ -96,7 +97,9 @@ export async function readDesktopParsedDocument(
 export type DesktopWorkspaceModelSource = Pick<
   DesktopWorkspaceState,
   'connections' | 'roles' | 'effectiveRoles' | 'sessionMissing' | 'codexRuntime'
->
+> & {
+  connectionRecords?: DesktopWorkspaceState['connectionRecords']
+}
 
 export const DESKTOP_TARGET_KEY_SEP = '::'
 
@@ -251,9 +254,14 @@ export function buildDesktopExtractionModelListing(
   const codexUsable = isCodexRuntimeUsable(workspace.codexRuntime)
   const models: ExtractionModelListing['models'] = targets.map((conn: Target) => {
     const serving = !missing.has(conn.id) && (conn.provider !== 'codex-cli' || codexUsable)
+    const accountLabel = formatConnectionIdentity(
+      conn.id,
+      workspace.connectionRecords,
+      (conn as Target & { name?: string }).name,
+    )
     return {
       key: encodeDesktopTargetDescriptorKey(conn),
-      repo: `${conn.model} · ${providers[conn.provider]} (${conn.baseUrl})`,
+      repo: `${accountLabel ? `${accountLabel} · ` : ''}${conn.model} · ${providers[conn.provider]} (${conn.baseUrl})`,
       roles: ['fields', 'reasoning'],
       reachable: serving,
       serving,

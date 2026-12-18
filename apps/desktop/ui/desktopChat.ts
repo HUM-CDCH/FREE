@@ -133,6 +133,30 @@ export function desktopProjectChatTransport(invoke: DesktopInvoke = call): Proje
   }
 }
 
+/**
+ * Collects participating connection credential generations for the given targets so the backend
+ * can reject operations if an external keychain change or concurrent Apply rotated any target's
+ * credential while autosave or preflight ran (P4R8-1).
+ */
+export function collectExpectedCredentialGenerations(
+  targets: readonly (Target | null | undefined)[],
+  generations: Readonly<Record<string, number>> | null | undefined,
+): Record<string, number> | undefined {
+  if (!generations) return undefined
+  const expected: Record<string, number> = {}
+  let count = 0
+  for (const target of targets) {
+    const id = target?.id
+    if (!id || Object.hasOwn(expected, id)) continue
+    const gen = generations[id]
+    if (typeof gen === 'number' && Number.isInteger(gen) && gen >= 0) {
+      expected[id] = gen
+      count += 1
+    }
+  }
+  return count > 0 ? expected : undefined
+}
+
 export function desktopSchemaChatTransport(options: {
   projectId: string
   getCurrentSchema: () => SavedSchemaDefinition | null
@@ -141,6 +165,7 @@ export function desktopSchemaChatTransport(options: {
   getSchemaTarget?: () => Target | null | undefined
   getExtractTarget?: () => Target | null | undefined
   getReasoningTarget?: () => Target | null | undefined
+  getCredentialGenerations?: () => Readonly<Record<string, number>> | null | undefined
   projectChat?: ProjectChatTransport
   invoke?: DesktopInvoke
 }): SchemaChatTransport {
@@ -149,25 +174,43 @@ export function desktopSchemaChatTransport(options: {
     options.getChatTarget ||
     options.getSchemaTarget ||
     options.getExtractTarget ||
-    options.getReasoningTarget,
+    options.getReasoningTarget ||
+    options.getCredentialGenerations,
   )
   return {
     disableRecovery: true,
     projectChat: options.projectChat ?? desktopProjectChatTransport(invoke),
     ...(hasTargetGetters
       ? {
-          captureTargets: () => ({
-            ...(options.getChatTarget ? { chat: options.getChatTarget() ?? null } : {}),
-            ...(options.getSchemaTarget ? { schema: options.getSchemaTarget() ?? null } : {}),
-            ...(options.getExtractTarget ? { extract: options.getExtractTarget() ?? null } : {}),
-            ...(options.getReasoningTarget ? { reasoning: options.getReasoningTarget() ?? null } : {}),
-          }),
+          captureTargets: () => {
+            const chat = options.getChatTarget ? (options.getChatTarget() ?? null) : undefined
+            const schema = options.getSchemaTarget ? (options.getSchemaTarget() ?? null) : undefined
+            const extract = options.getExtractTarget ? (options.getExtractTarget() ?? null) : undefined
+            const reasoning = options.getReasoningTarget ? (options.getReasoningTarget() ?? null) : undefined
+            const credentialGenerations = collectExpectedCredentialGenerations(
+              [chat, schema, extract, reasoning],
+              options.getCredentialGenerations?.(),
+            )
+            return {
+              ...(chat !== undefined ? { chat } : {}),
+              ...(schema !== undefined ? { schema } : {}),
+              ...(extract !== undefined ? { extract } : {}),
+              ...(reasoning !== undefined ? { reasoning } : {}),
+              ...(credentialGenerations ? { credentialGenerations } : {}),
+            }
+          },
         }
       : {}),
     async chat(context, message, signal, operationId, history, offer, capturedTargets) {
       const currentSchema = options.getCurrentSchema()
       const captured = capturedTargets as
-        | { chat?: Target | null; schema?: Target | null; extract?: Target | null; reasoning?: Target | null }
+        | {
+            chat?: Target | null
+            schema?: Target | null
+            extract?: Target | null
+            reasoning?: Target | null
+            credentialGenerations?: Record<string, number>
+          }
         | undefined
       const expectedTarget = captured !== undefined
         ? captured.chat
@@ -181,6 +224,10 @@ export function desktopSchemaChatTransport(options: {
       const expectedReasoningTarget = captured !== undefined
         ? captured.reasoning
         : (options.getReasoningTarget ? (options.getReasoningTarget() ?? null) : undefined)
+      const expectedCredentialGenerations = collectExpectedCredentialGenerations(
+        [expectedTarget, expectedSchemaTarget, expectedExtractTarget, expectedReasoningTarget],
+        captured !== undefined ? captured.credentialGenerations : options.getCredentialGenerations?.(),
+      )
       const raw = await runCancellableOperation(invoke, operationId, signal, () =>
         invoke<unknown>('schemaChat', {
           projectId: context.projectContextId || options.projectId,
@@ -194,6 +241,7 @@ export function desktopSchemaChatTransport(options: {
           ...(expectedSchemaTarget !== undefined ? { expectedSchemaTarget } : {}),
           ...(expectedExtractTarget !== undefined ? { expectedExtractTarget } : {}),
           ...(expectedReasoningTarget !== undefined ? { expectedReasoningTarget } : {}),
+          ...(expectedCredentialGenerations ? { expectedCredentialGenerations } : {}),
           operationId,
         }),
       )
@@ -203,7 +251,13 @@ export function desktopSchemaChatTransport(options: {
       const currentSchema = options.getCurrentSchema()
       if (!currentSchema) throw new Error('No template is open to edit.')
       const captured = capturedTargets as
-        | { chat?: Target | null; schema?: Target | null; extract?: Target | null; reasoning?: Target | null }
+        | {
+            chat?: Target | null
+            schema?: Target | null
+            extract?: Target | null
+            reasoning?: Target | null
+            credentialGenerations?: Record<string, number>
+          }
         | undefined
       const expectedTarget = !direct
         ? (captured !== undefined
@@ -223,6 +277,12 @@ export function desktopSchemaChatTransport(options: {
             ? captured.reasoning
             : (options.getReasoningTarget ? (options.getReasoningTarget() ?? null) : undefined))
         : undefined
+      const expectedCredentialGenerations = collectExpectedCredentialGenerations(
+        direct
+          ? [expectedSchemaTarget]
+          : [expectedTarget, expectedSchemaTarget, expectedExtractTarget, expectedReasoningTarget],
+        captured !== undefined ? captured.credentialGenerations : options.getCredentialGenerations?.(),
+      )
       const raw = await runCancellableOperation(invoke, operationId, signal, () =>
         invoke<unknown>('editSchema', {
           projectId: context.projectContextId || options.projectId,
@@ -240,6 +300,7 @@ export function desktopSchemaChatTransport(options: {
           ...(expectedSchemaTarget !== undefined ? { expectedSchemaTarget } : {}),
           ...(expectedExtractTarget !== undefined ? { expectedExtractTarget } : {}),
           ...(expectedReasoningTarget !== undefined ? { expectedReasoningTarget } : {}),
+          ...(expectedCredentialGenerations ? { expectedCredentialGenerations } : {}),
           operationId,
         }),
       )
@@ -301,6 +362,7 @@ export function desktopResultCorrectionsTransport(options: {
   projectId: string
   getChatTarget?: () => Target | null | undefined
   getSchemaTarget?: () => Target | null | undefined
+  getCredentialGenerations?: () => Readonly<Record<string, number>> | null | undefined
   invoke?: DesktopInvoke
 }): ResultCorrectionsTransport {
   const invoke = options.invoke ?? call
@@ -308,6 +370,10 @@ export function desktopResultCorrectionsTransport(options: {
     async propose(target, message, signal, operationId, history, view, correctionToken) {
       const expectedTarget = options.getChatTarget ? (options.getChatTarget() ?? null) : undefined
       const expectedSchemaTarget = options.getSchemaTarget ? (options.getSchemaTarget() ?? null) : undefined
+      const expectedCredentialGenerations = collectExpectedCredentialGenerations(
+        [expectedTarget, expectedSchemaTarget],
+        options.getCredentialGenerations?.(),
+      )
       const raw = await runCancellableOperation(invoke, operationId, signal, () =>
         invoke<unknown>('proposeCorrections', {
           projectId: options.projectId,
@@ -319,6 +385,7 @@ export function desktopResultCorrectionsTransport(options: {
           ...(correctionToken ? { correctionToken } : {}),
           ...(expectedTarget !== undefined ? { expectedTarget } : {}),
           ...(expectedSchemaTarget !== undefined ? { expectedSchemaTarget } : {}),
+          ...(expectedCredentialGenerations ? { expectedCredentialGenerations } : {}),
           operationId,
         }),
       )
@@ -432,6 +499,7 @@ export async function desktopGenerateSchema(
     recordScope?: RecordScope | null
     generateToken?: string
     expectedTarget?: Target | null
+    expectedCredentialGenerations?: Record<string, number>
     operationId: string
     signal?: AbortSignal
   },
@@ -454,6 +522,9 @@ export async function desktopGenerateSchema(
       ...(params.recordScope ? { recordScope: params.recordScope } : {}),
       ...(params.generateToken ? { generateToken: params.generateToken } : {}),
       ...(params.expectedTarget !== undefined ? { expectedTarget: params.expectedTarget } : {}),
+      ...(params.expectedCredentialGenerations && Object.keys(params.expectedCredentialGenerations).length > 0
+        ? { expectedCredentialGenerations: params.expectedCredentialGenerations }
+        : {}),
       operationId: params.operationId,
     }),
   )

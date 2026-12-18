@@ -46,6 +46,13 @@ export type CheckpointMeta = {
   createdAt: string
 }
 export type DurableCommandAction = 'pause' | 'resume' | 'stop' | 'retry' | 'editing' | 'discard'
+export type ResumeRollback = {
+  readonly previousSelectionId: string
+  readonly replacementSelectionId?: string
+  readonly clearedUnknownCallIds: readonly string[]
+  readonly restoredCleanFloor?: number
+}
+
 export type DurableCommandInput = {
   id: string
   expectedVersion: number
@@ -483,7 +490,13 @@ export class Queue {
     id: string,
     cmd: DurableCommandInput,
     options?: { clearUnknown?: boolean; hasUnknown?: () => boolean },
-  ): { response: DurableCommandResult; replayed: boolean; signalWorker?: 'PAUSE' | 'STOP'; schedule: boolean } {
+  ): {
+    response: DurableCommandResult
+    replayed: boolean
+    signalWorker?: 'PAUSE' | 'STOP'
+    schedule: boolean
+    resumeRollback?: ResumeRollback
+  } {
     return this.write(() => {
       const payload = json(cmd)
       const prior = this.db.prepare('SELECT job,payload,response FROM command WHERE id=?').get(cmd.id)
@@ -506,16 +519,22 @@ export class Queue {
       const idle = ['paused', 'interrupted', 'failed', 'complete'].includes(head.state)
       let signalWorker: 'PAUSE' | 'STOP' | undefined
       let schedule = false
+      let resumeRollback: ResumeRollback | undefined
       if (cmd.action === 'resume' || cmd.action === 'retry') {
         if (head.pendingSelection) throw Error('control_conflict')
         if (head.state === 'complete') throw Error('control_conflict')
         if (idle) {
           if (options?.hasUnknown?.() && options.clearUnknown !== true) throw Error('unknown_call')
+          const clearedUnknownCallIds = options?.clearUnknown === true ? this.unknown(id) : []
           if (options?.clearUnknown === true) {
             this.db.prepare('UPDATE call SET answered=1 WHERE job=? AND answered=0').run(id)
           }
           this.db.prepare("UPDATE job SET state='queued',intent='RUN',error=NULL,pendingResume=0 WHERE id=?").run(id)
           schedule = true
+          resumeRollback = {
+            previousSelectionId: head.inputs.selectionId,
+            clearedUnknownCallIds,
+          }
         } else if (head.intent === 'PAUSE') {
           this.db.prepare('UPDATE job SET pendingResume=1 WHERE id=?').run(id)
         } else {
@@ -546,7 +565,7 @@ export class Queue {
       }
       this.db.prepare('INSERT INTO command(id,job,payload,response) VALUES(?,?,?,?)')
         .run(cmd.id, id, payload, json(response))
-      return { response, replayed: false, signalWorker, schedule }
+      return { response, replayed: false, signalWorker, schedule, ...(resumeRollback ? { resumeRollback } : {}) }
     })
   }
 
@@ -603,6 +622,34 @@ export class Queue {
     } catch {
       return 0
     }
+  }
+
+  private restoreRestoredCleanFloorInTx(jobId: string, floor: number): void {
+    if (!Number.isSafeInteger(floor) || floor <= 0) return
+    try {
+      const hasPref = !!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get()
+      if (!hasPref) return
+      const existing: Record<string, number> = {}
+      const row = this.db.prepare("SELECT value FROM preference WHERE key='restoredCleanFloor'").get() as
+        | { value?: string }
+        | undefined
+      if (row && typeof row.value === 'string') {
+        try {
+          const parsed = JSON.parse(row.value) as unknown
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+              if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0) existing[k] = v
+            }
+          }
+        } catch { /* replace malformed map */ }
+      }
+      if ((existing[jobId] ?? 0) < floor) {
+        existing[jobId] = floor
+        this.db
+          .prepare("INSERT INTO preference(key, value) VALUES('restoredCleanFloor', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+          .run(JSON.stringify(existing))
+      }
+    } catch { /* ignore preference errors */ }
   }
 
   private clearRestoredCleanFloorInTx(jobId: string): void {
@@ -715,6 +762,55 @@ export class Queue {
     })
   }
 
+  /**
+   * P4R8-7: Atomically restores cleared unknown-outcome warnings, previous selection (removing an
+   * unused replacement / clean-restart selection), and `restoredCleanFloor` when worker preflight
+   * rejects a resumed job BEFORE launching any extraction worker or dispatching billable work.
+   */
+  finishWithPreflightRollback(job: Job, error: string | undefined, rollback: ResumeRollback) {
+    this.write(() => {
+      const { intent, pendingResume, pendingSelection } = this.active(job)
+      const currentVersion = Number(this.db.prepare('SELECT version FROM job WHERE id=?').get(job.id)?.version ?? -1)
+      if (currentVersion === job.version) {
+        if (rollback.clearedUnknownCallIds.length > 0) {
+          const restoreCall = this.db.prepare('UPDATE call SET answered=0 WHERE job=? AND id=?')
+          for (const callId of rollback.clearedUnknownCallIds) {
+            restoreCall.run(job.id, callId)
+          }
+        }
+        if (
+          rollback.replacementSelectionId &&
+          rollback.replacementSelectionId !== rollback.previousSelectionId &&
+          pendingSelection !== rollback.replacementSelectionId
+        ) {
+          const usedByCp = this.db
+            .prepare('SELECT 1 FROM checkpoint WHERE job=? AND selection=? LIMIT 1')
+            .get(job.id, rollback.replacementSelectionId)
+          if (!usedByCp) {
+            this.db
+              .prepare('UPDATE job SET selection=? WHERE id=? AND selection=?')
+              .run(rollback.previousSelectionId, job.id, rollback.replacementSelectionId)
+            this.db
+              .prepare('DELETE FROM selection WHERE job=? AND id=?')
+              .run(job.id, rollback.replacementSelectionId)
+          }
+        }
+        if (rollback.restoredCleanFloor && rollback.restoredCleanFloor > 0) {
+          this.restoreRestoredCleanFloorInTx(job.id, rollback.restoredCleanFloor)
+        }
+      }
+      const hasUnknown = !!this.db.prepare('SELECT 1 FROM call WHERE job=? AND answered=0 LIMIT 1').get(job.id)
+      if (intent === 'PAUSE' && pendingResume && !pendingSelection && !hasUnknown && !error) {
+        this.db.prepare("UPDATE job SET state='queued',intent='RUN',attempt=NULL,error=NULL,pendingResume=0 WHERE id=?")
+          .run(job.id)
+        return
+      }
+      const state = intent === 'STOP' ? 'stopped' : intent === 'PAUSE' ? 'paused' : 'failed'
+      this.db.prepare('UPDATE job SET state=?,attempt=NULL,error=?,pendingResume=0 WHERE id=?')
+        .run(state, error ?? (state === 'failed' ? 'unexpected_exit' : null), job.id)
+    })
+  }
+
   recover() {
     this.write(() => this.db.exec(`
       UPDATE job SET state='paused',intent='PAUSE',pendingResume=0 WHERE state='queued';
@@ -733,8 +829,8 @@ export class Queue {
       expectedControlVersion?: number
       cleanRestart?: boolean
     },
-  ) {
-    this.write(() => {
+  ): ResumeRollback {
+    return this.write(() => {
       const { state, version, inputs, pendingSelection, controlVersion } = this.get(id)
       if (opts?.expectedControlVersion !== undefined && controlVersion !== opts.expectedControlVersion) {
         throw Error('control_conflict')
@@ -746,6 +842,9 @@ export class Queue {
         throw Error('Cannot resume extraction')
       if (pendingSelection)
         throw Error('selection_pending')
+      const clearedUnknownCallIds = clearUnknown === true ? this.unknown(id) : []
+      let clearedRestoredFloor: number | undefined
+      let replacementSelectionId: string | undefined
       if (changed) {
         if (changed.sourceRevisionId !== inputs.sourceRevisionId || changed.projectId !== inputs.projectId ||
             changed.strategy !== inputs.strategy || changed.generation !== inputs.generation)
@@ -790,7 +889,9 @@ export class Queue {
           JSON.stringify(carryReprocess),
           json(persistedChanged),
         )
+        replacementSelectionId = persistedChanged.selectionId
         if (restoredFloor > 0) {
+          clearedRestoredFloor = restoredFloor
           this.clearRestoredCleanFloorInTx(id)
         }
       }
@@ -799,6 +900,12 @@ export class Queue {
       this.db.prepare(`UPDATE job SET state='queued',intent='RUN',error=NULL,pendingResume=0,
         selection=?,controlVersion=controlVersion+1 WHERE id=?`)
         .run(changed?.selectionId ?? inputs.selectionId, id)
+      return {
+        previousSelectionId: inputs.selectionId,
+        ...(replacementSelectionId ? { replacementSelectionId } : {}),
+        clearedUnknownCallIds,
+        ...(clearedRestoredFloor ? { restoredCleanFloor: clearedRestoredFloor } : {}),
+      }
     })
   }
 

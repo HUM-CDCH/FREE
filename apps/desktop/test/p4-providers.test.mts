@@ -8107,3 +8107,647 @@ test('P4R7-3, P4R7-4, P4R7-9, P4R7-10, P4R7-11: pre-preference older backup & co
   })
   assert.equal(bareGoogleHits, 2, 'P4R7-11: Google probe with bare "for gemini-2.0-flash." refusal MUST succeed via prompt-only fallback')
 })
+
+test('P4R8-1, P4R8-2, P4R8-7, P4R8-9, P4R8-10: pre-autosave credentialGenerations pin, intermediate-provider batch replay rejection, preflight rollback preserving unknown outcomes & selection, property validation fallback rejection, and Ollama custom:latest. refusal acceptance', async (t) => {
+  resetTransportCapabilityCaches()
+  const { q, lib, root, file } = fixture(t)
+
+  const store = new Map<string, string>()
+  let onGetPassword: ((account: string) => Promise<void> | void) | undefined
+  const controlledFactory = (_service: string, account: string) => ({
+    async getPassword() {
+      if (onGetPassword) await onGetPassword(account)
+      return store.get(account) ?? null
+    },
+    async setPassword(secret: string) {
+      store.set(account, secret)
+    },
+    async deleteCredential() {
+      store.delete(account)
+      return true
+    },
+  })
+
+  const connections = new Connections(q, root, controlledFactory, async () => 'available')
+  let transportCalls = 0
+  const recordingComplete: typeof complete = async (cfg, req, sig, exec, beforeRetry) => {
+    transportCalls += 1
+    return complete(cfg, req, sig, exec, beforeRetry)
+  }
+
+  // --- P4R8-1: Template autosave observing external OS keychain rotation MUST reject subsequent Chat/editSchema with connection_changed ---
+  const noopEngine = new Engine(
+    q,
+    lib,
+    async () => ({ finished: new Promise<void>(() => {}), control() {} }),
+    () => connections.getCodexAuthEpoch(),
+    (target) => connections.snapshotConfig(target),
+    () => connections.getClaudeAuthEpoch(),
+  )
+  const ws = new Workspace(
+    q,
+    lib,
+    connections,
+    noopEngine,
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    recordingComplete,
+  )
+
+  const proj = lib.create('P4R8 Project')
+  const src = await lib.importPDF(proj.id, file, false)
+  const catDef = {
+    recordScope: 'records' as const,
+    recordDescription: 'Entries',
+    schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' as const }],
+  }
+  const initRev = (await ws.call('initializeSchemaRevision', {
+    projectId: proj.id,
+    name: 'Catalog Template',
+    origin: 'researcher-edit',
+    definition: catDef,
+  })) as { id: string; extractionSchemaId: string; revisionNumber: number }
+  lib.approve(initRev.id)
+
+  const chatTarget = await connections.add({
+    provider: 'openai-compatible',
+    model: 'chat-r8',
+    baseUrl: 'http://127.0.0.1:42101/v1',
+    apiKey: 'sk-r8-chat-orig-A',
+    remember: true,
+  })
+  connections.assign({ chat: chatTarget.id, schema: chatTarget.id, extract: chatTarget.id })
+  const chatAcct = [...store.keys()].find((k) => store.get(k) === 'sk-r8-chat-orig-A')!
+  assert.ok(chatAcct)
+
+  const stateBefore = (await ws.call('state', { projectId: proj.id })) as {
+    credentialGenerations: Record<string, number>
+  }
+  const genBeforeAutosave = stateBefore.credentialGenerations[chatTarget.id]
+  assert.equal(genBeforeAutosave, 1, 'P4R8-1: Workspace.state() must expose active credentialGenerations')
+  const preAutosaveGens = { [chatTarget.id]: genBeforeAutosave! }
+
+  // Externally replace remembered credential A -> B while appendSchemaRevision runs secret screening.
+  onGetPassword = async (acct) => {
+    if (acct === chatAcct) {
+      store.set(chatAcct, 'sk-r8-chat-REPLACED-B')
+    }
+  }
+  const appended = (await ws.call('appendSchemaRevision', {
+    projectId: proj.id,
+    extractionSchemaId: initRev.extractionSchemaId,
+    baseRevisionId: initRev.id,
+    origin: 'researcher-edit',
+    summary: 'Autosaved draft before chat',
+    definition: {
+      ...catDef,
+      schemaNodes: [
+        ...catDef.schemaNodes,
+        { id: 'f-author', name: 'author', type: 'string' },
+      ],
+    },
+  })) as { id: string }
+  onGetPassword = undefined
+  assert.ok(appended.id)
+  assert.equal(
+    connections.credentialGeneration(chatTarget.id),
+    2,
+    'P4R8-1: appendSchemaRevision screening must have detected external replacement and advanced generation 1->2',
+  )
+
+  transportCalls = 0
+  await assert.rejects(
+    () =>
+      ws.call('editSchema', {
+        operationId: randomUUID(),
+        projectId: proj.id,
+        instruction: 'Add a year field',
+        currentSchema: catDef,
+        activeSourceRevisionId: src.id,
+        expectedTarget: chatTarget,
+        expectedSchemaTarget: chatTarget,
+        expectedCredentialGenerations: preAutosaveGens,
+      }),
+    /connection_changed/,
+    'P4R8-1: editSchema MUST reject with connection_changed when credentialGeneration advanced during autosave',
+  )
+  await assert.rejects(
+    () =>
+      ws.call('schemaChat', {
+        operationId: randomUUID(),
+        projectId: proj.id,
+        message: 'Summarize this template',
+        history: [],
+        currentSchema: catDef,
+        activeSourceRevisionId: src.id,
+        expectedTarget: chatTarget,
+        expectedSchemaTarget: chatTarget,
+        expectedCredentialGenerations: preAutosaveGens,
+      }),
+    /connection_changed/,
+    'P4R8-1: schemaChat MUST reject with connection_changed when credentialGeneration advanced during autosave',
+  )
+  assert.equal(transportCalls, 0, 'P4R8-1: replacement credential B must NEVER be dispatched by editSchema or schemaChat')
+
+  // --- P4R8-2: Batch replay MUST reject a batch whose retained values/checkpoints were produced by an intermediate provider B ---
+  const targetA = await connections.add({
+    provider: 'openai-compatible',
+    model: 'prov-a-r8',
+    baseUrl: 'http://127.0.0.1:42102/v1',
+  })
+  const targetB = await connections.add({
+    provider: 'openai-compatible',
+    model: 'prov-b-r8',
+    baseUrl: 'http://127.0.0.1:42103/v1',
+  })
+  const proj2 = lib.create('P4R8 Batch A-B-A')
+  const src2 = await lib.importPDF(proj2.id, file, false)
+  const rev2 = lib.saveSchema(proj2.id, catDef)
+  lib.approve(rev2.id)
+
+  let phase: 'pause-a' | 'complete-b' | 'complete-a-preserving-b' | 'complete-fresh' = 'pause-a'
+  let selectionBId = ''
+  const eng2 = new Engine(q, lib, async (runningJob) => {
+    if (phase === 'pause-a') {
+      // Pause before A produces any checkpoint (version stays 0).
+      return {
+        finished: Promise.resolve().then(() => {
+          q.command(runningJob.id, 'PAUSE')
+        }),
+        control() {},
+      }
+    }
+    if (phase === 'complete-b') {
+      selectionBId = runningJob.inputs.selectionId
+      return {
+        finished: Promise.resolve().then(() => {
+          q.publish(
+            runningJob,
+            1,
+            {
+              snapshot: {
+                records: [{ title: 'Produced Entirely By B' }],
+                values: [
+                  {
+                    id: 'v-produced-by-b',
+                    recordId: 'r1',
+                    fieldId: 'f-title',
+                    path: ['records', 0, 'title'],
+                    modelValue: 'Produced Entirely By B',
+                    selectionId: selectionBId,
+                    schemaRevisionId: rev2.id,
+                    processing: 'saved',
+                    grounding: 'ungrounded',
+                    node: { id: 'f-title', type: 'string', name: 'title' },
+                    evidence: [],
+                    lineage: [],
+                  },
+                ],
+                coverage: { processingComplete: true, sourceGeneration: src2.generation },
+              },
+              answers: {},
+            },
+            true,
+          )
+        }),
+        control() {},
+      }
+    }
+    if (phase === 'complete-a-preserving-b') {
+      // Reopened under A while preserving B's completed value (carrying selectionId = selectionBId).
+      return {
+        finished: Promise.resolve().then(() => {
+          q.publish(
+            runningJob,
+            1,
+            {
+              snapshot: {
+                records: [{ title: 'Produced Entirely By B' }],
+                values: [
+                  {
+                    id: 'v-produced-by-b',
+                    recordId: 'r1',
+                    fieldId: 'f-title',
+                    path: ['records', 0, 'title'],
+                    modelValue: 'Produced Entirely By B',
+                    selectionId: selectionBId,
+                    schemaRevisionId: rev2.id,
+                    processing: 'saved',
+                    grounding: 'ungrounded',
+                    node: { id: 'f-title', type: 'string', name: 'title' },
+                    evidence: [],
+                    lineage: [],
+                  },
+                ],
+                coverage: { processingComplete: true, sourceGeneration: src2.generation },
+              },
+              answers: {},
+            },
+            true,
+          )
+        }),
+        control() {},
+      }
+    }
+    return {
+      finished: Promise.resolve().then(() => {
+        q.publish(
+          runningJob,
+          1,
+          {
+            snapshot: {
+              records: [{ title: 'Fresh A' }],
+              values: [
+                {
+                  id: 'v-fresh-a',
+                  recordId: 'r1',
+                  fieldId: 'f-title',
+                  path: ['records', 0, 'title'],
+                  modelValue: 'Fresh A',
+                  selectionId: runningJob.inputs.selectionId,
+                  schemaRevisionId: rev2.id,
+                  processing: 'saved',
+                  grounding: 'ungrounded',
+                  node: { id: 'f-title', type: 'string', name: 'title' },
+                  evidence: [],
+                  lineage: [],
+                },
+              ],
+              coverage: { processingComplete: true, sourceGeneration: src2.generation },
+            },
+            answers: {},
+          },
+          true,
+        )
+      }),
+      control() {},
+    }
+  })
+  const ws2 = new Workspace(
+    q,
+    lib,
+    connections,
+    eng2,
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+  )
+
+  // Step 1 & 2: Admit against A, pause before any checkpoint.
+  connections.assign({ extract: targetA.id })
+  const openedA = (await ws2.call('openBatchExtraction', {
+    projectId: proj2.id,
+    schemaRevisionId: rev2.id,
+    strategy: 'CATALOG',
+    sourceDocumentIds: [src2.documentId],
+    target: targetA,
+  })) as {
+    disposition: string
+    batchExtraction: { batchExtractionId: string; members: Array<{ extractionId: string }> }
+  }
+  assert.equal(openedA.disposition, 'created')
+  const batchAId = openedA.batchExtraction.batchExtractionId
+  const jobAId = openedA.batchExtraction.members[0]!.extractionId
+  await eng2.idle()
+  assert.equal(q.get(jobAId).state, 'paused')
+  assert.equal(q.get(jobAId).version, 0)
+
+  // Step 3: Change inputs to B and complete extraction.
+  const headP0 = (await ws2.call('durableRead', { id: jobAId })) as { controlVersion: number }
+  const stagedB = (await ws2.call('durableSaveSelection', {
+    id: jobAId,
+    expectedVersion: headP0.controlVersion,
+    schemaRevisionId: rev2.id,
+    target: `${targetB.id}::${targetB.model}`,
+  })) as { selectionId: string; controlVersion: number }
+  await ws2.call('durableAdoptSelection', {
+    id: jobAId,
+    expectedVersion: stagedB.controlVersion,
+    selectionId: stagedB.selectionId,
+    reprocessValueIds: [],
+  })
+  connections.assign({ extract: targetB.id })
+  phase = 'complete-b'
+  await ws2.call('resume', { id: jobAId, confirmedUnknown: false })
+  await eng2.idle()
+  assert.equal(q.get(jobAId).state, 'complete')
+  assert.equal(q.get(jobAId).version, 1)
+
+  // Step 4: Reopen and change back to A preserving B's completed values.
+  const headB = (await ws2.call('durableRead', { id: jobAId })) as { controlVersion: number }
+  const stagedBackA = (await ws2.call('durableSaveSelection', {
+    id: jobAId,
+    expectedVersion: headB.controlVersion,
+    schemaRevisionId: rev2.id,
+    target: `${targetA.id}::${targetA.model}`,
+  })) as { selectionId: string; controlVersion: number }
+  await ws2.call('durableAdoptSelection', {
+    id: jobAId,
+    expectedVersion: stagedBackA.controlVersion,
+    selectionId: stagedBackA.selectionId,
+    reprocessValueIds: [],
+  })
+  connections.assign({ extract: targetA.id })
+  phase = 'complete-a-preserving-b'
+  await ws2.call('resume', { id: jobAId, confirmedUnknown: false })
+  await eng2.idle()
+  assert.equal(q.get(jobAId).state, 'complete')
+  assert.equal(q.get(jobAId).version, 2)
+
+  // Step 5: Request identical unforced batch against A -> MUST NOT replay!
+  phase = 'complete-fresh'
+  const openedA2 = (await ws2.call('openBatchExtraction', {
+    projectId: proj2.id,
+    schemaRevisionId: rev2.id,
+    strategy: 'CATALOG',
+    sourceDocumentIds: [src2.documentId],
+    target: targetA,
+  })) as { disposition: string; batchExtraction: { batchExtractionId: string } }
+  await eng2.idle()
+  assert.equal(
+    openedA2.disposition,
+    'created',
+    'P4R8-2: unforced batch on A MUST NOT replay a batch whose retained checkpoint/values were produced by intermediate provider B',
+  )
+  assert.notEqual(openedA2.batchExtraction.batchExtractionId, batchAId)
+
+  // --- P4R8-7: External Fields OS keychain replacement while Reasoning verifies during Batch Resume MUST preserve unknown outcomes & prior selection on preflight rejection ---
+  const r7Fields = await connections.add({
+    provider: 'openai-compatible',
+    model: 'r8-7-fields',
+    baseUrl: 'http://127.0.0.1:42104/v1',
+    apiKey: 'sk-r8-7-fields-ORIG',
+    remember: true,
+  })
+  const r7Reason = await connections.add({
+    provider: 'openai-compatible',
+    model: 'r8-7-reason',
+    baseUrl: 'http://127.0.0.1:42105/v1',
+    apiKey: 'sk-r8-7-reason-ORIG',
+    remember: true,
+  })
+  const r7FieldsAcct = [...store.keys()].find((k) => store.get(k) === 'sk-r8-7-fields-ORIG')!
+  const r7ReasonAcct = [...store.keys()].find((k) => store.get(k) === 'sk-r8-7-reason-ORIG')!
+  assert.ok(r7FieldsAcct && r7ReasonAcct)
+
+  // Engine simulating production server.ts preflight (loads Fields fresh from OS keychain and verifies admissionPin).
+  let preflightErrorsSeen: string[] = []
+  const eng7 = new Engine(
+    q,
+    lib,
+    async (runningJob, _source, _signal, admissionPin) => {
+      if (admissionPin?.invalidated) {
+        preflightErrorsSeen.push('connection_changed')
+        throw Error('connection_changed')
+      }
+      const fTarget = runningJob.inputs.target as Target
+      const preGen = connections.credentialGeneration(fTarget.id)
+      const loadedF = await connections.load(fTarget, { allowHistoricalTarget: true })
+      if (
+        admissionPin?.invalidated ||
+        connections.credentialGeneration(fTarget.id) !== preGen ||
+        (admissionPin?.initialConfig && loadedF.apiKey !== admissionPin.initialConfig.apiKey)
+      ) {
+        preflightErrorsSeen.push('connection_changed')
+        throw Error('connection_changed')
+      }
+      return { finished: Promise.resolve(), control() {} }
+    },
+    () => connections.getCodexAuthEpoch(),
+    (tTarget) => connections.snapshotConfig(tTarget),
+    () => connections.getClaudeAuthEpoch(),
+  )
+  const ws7 = new Workspace(
+    q,
+    lib,
+    connections,
+    eng7,
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+  )
+  const cfg7 = (await ws7.call('providerConfigLoad', {})) as {
+    configRevision: number
+    config: Record<string, unknown>
+  }
+  await ws7.call('providerConfigApply', {
+    expectedConfigRevision: cfg7.configRevision,
+    config: cfg7.config,
+    extractionRoutes: {
+      fields: { connectionId: r7Fields.id, modelId: r7Fields.model },
+      reasoning: { connectionId: r7Reason.id, modelId: r7Reason.model },
+    },
+    keys: [],
+    removedKeys: [],
+  })
+
+  const proj7 = lib.create('P4R8-7 Rollback')
+  const src7 = await lib.importPDF(proj7.id, file, false)
+  const rev7 = lib.saveSchema(proj7.id, catDef)
+  lib.approve(rev7.id)
+  const job7 = q.admit(randomUUID(), {
+    projectId: proj7.id,
+    sourceRevisionId: src7.id,
+    schemaRevisionId: rev7.id,
+    selectionId: randomUUID(),
+    generation: src7.generation,
+    strategy: 'CATALOG',
+    sourceDigest: src7.digest,
+    sourceSha256: src7.sha256,
+    sourceName: src7.name,
+    incompletePages: [],
+    model: r7Fields.model,
+    target: r7Fields,
+    reasoningTarget: r7Reason,
+    replayKeyVersion: 3,
+    catalogConcurrency: 1,
+    schema: catDef,
+    options: { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } },
+  })
+  const claimed7 = q.claim()!
+  q.publish(claimed7, 1, {
+    snapshot: {
+      records: [{ title: 'Checkpoint 1' }],
+      values: [
+        {
+          id: 'v-r8-7',
+          recordId: 'r1',
+          fieldId: 'f-title',
+          path: ['records', 0, 'title'],
+          modelValue: 'Checkpoint 1',
+          selectionId: claimed7.inputs.selectionId,
+          schemaRevisionId: rev7.id,
+          processing: 'saved',
+          grounding: 'ungrounded',
+          node: { id: 'f-title', type: 'string', name: 'title' },
+          evidence: [],
+          lineage: [],
+        },
+      ],
+      coverage: { processingComplete: false, sourceGeneration: src7.generation },
+    },
+    answers: {},
+  })
+  q.calling(q.get(job7.id), 'unknown-call-r8-7')
+  q.command(job7.id, 'PAUSE')
+  q.finish(q.get(job7.id))
+  const origSel7Id = q.get(job7.id).inputs.selectionId
+  assert.deepEqual(q.unknown(job7.id), ['unknown-call-r8-7'])
+
+  // Allow initial batch-level captures + final Fields read, then externally mutate Fields in OS keychain
+  // WHILE final Reasoning verification (2nd Reasoning read) is pending!
+  let brReads = 0
+  onGetPassword = async (acct) => {
+    if (acct === r7ReasonAcct) {
+      brReads += 1
+      if (brReads === 2) {
+        store.set(r7FieldsAcct, 'sk-r8-7-fields-EXTERNAL-REPLACED')
+      }
+    }
+  }
+  preflightErrorsSeen = []
+  await ws7.call('resumeBatch', {
+    items: [
+      {
+        id: job7.id,
+        cleanRestart: true,
+        confirmedUnknown: true,
+        target: r7Fields,
+        reasoningTarget: r7Reason,
+      },
+    ],
+  })
+  onGetPassword = undefined
+  await eng7.idle()
+
+  assert.deepEqual(preflightErrorsSeen, ['connection_changed'])
+  assert.equal(q.get(job7.id).state, 'failed')
+  assert.equal(q.get(job7.id).error, 'connection_changed')
+  assert.deepEqual(
+    q.unknown(job7.id),
+    ['unknown-call-r8-7'],
+    'P4R8-7: preflight rejection MUST restore unknown-outcome warnings instead of discarding them',
+  )
+  assert.equal(
+    q.get(job7.id).inputs.selectionId,
+    origSel7Id,
+    'P4R8-7: preflight rejection MUST restore previous selection',
+  )
+  assert.equal(
+    q.get(job7.id).inputs.cleanRestartAfterVersion,
+    undefined,
+    'P4R8-7: preflight rejection MUST NOT leave cleanRestartAfterVersion committed',
+  )
+  assert.equal(
+    q.selections(job7.id).length,
+    1,
+    'P4R8-7: unused replacement selection row must be rolled back cleanly',
+  )
+
+  // --- P4R8-9: Property validation error ("Property check may contain only text values.") MUST NOT activate or cache prompt-only fallback ---
+  resetTransportCapabilityCaches()
+  const propTextErr = JSON.stringify({ error: { message: 'Property check may contain only text values.' } })
+  assert.equal(
+    classifyHttp4xxError(propTextErr),
+    null,
+    'P4R8-9: property validation error without structured-output mechanism MUST NOT classify as structured_output',
+  )
+  assert.equal(
+    classifyHttp4xxError(JSON.stringify({ error: { param: 'response_format', message: 'Property check may contain only text values.' } })),
+    null,
+    'P4R8-9: property validation error MUST NOT classify as structured_output even with param: response_format',
+  )
+  assert.equal(
+    classifyHttp4xxError(JSON.stringify({ error: { param: 'response_format', message: "Only 'text' and 'json_object' are supported" } })),
+    'structured_output',
+    'P4R8-9: genuine mode-list refusal with param: response_format must still classify as structured_output',
+  )
+
+  let propValHits = 0
+  let propValPromptOnly = false
+  const propValUrl = await startHttpServer(t, (_req, res, bodyText) => {
+    propValHits += 1
+    const parsed = JSON.parse(bodyText) as { response_format?: unknown }
+    if (!parsed.response_format) propValPromptOnly = true
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(propTextErr)
+  })
+  const propValCfg: ModelConfig = {
+    providerId: 'openai-compatible',
+    id: 'prop-val-model',
+    baseUrl: `${propValUrl}/v1`,
+    contextTokens: 32_768,
+    maxTokens: 4096,
+  }
+  await assert.rejects(() => probe(propValCfg), /incompatible_schema/)
+  await assert.rejects(() => probe(propValCfg), /incompatible_schema/)
+  assert.equal(propValHits, 2, 'P4R8-9: two probes must issue 1 native request each with ZERO prompt-only retries')
+  assert.equal(propValPromptOnly, false, 'P4R8-9: capability cache MUST NOT be poisoned into prompt-only mode')
+
+  // --- P4R8-10: Explicit Ollama refusal with tagged model identifier followed by terminal punctuation ("custom:latest.") MUST trigger fallback ---
+  resetTransportCapabilityCaches()
+  assert.equal(
+    isExplicitOllamaStructuredUnsupported(
+      JSON.stringify({ error: 'format parameter is not supported for custom:latest' }),
+      'custom:latest',
+    ),
+    true,
+    'P4R8-10: unpunctuated Ollama refusal for custom:latest must be accepted',
+  )
+  assert.equal(
+    isExplicitOllamaStructuredUnsupported(
+      JSON.stringify({ error: 'format parameter is not supported for custom:latest.' }),
+      'custom:latest',
+    ),
+    true,
+    'P4R8-10: punctuated Ollama refusal for custom:latest. MUST be accepted',
+  )
+
+  let ollamaTagHits = 0
+  const ollamaTagUrl = await startHttpServer(t, (_req, res, bodyText) => {
+    ollamaTagHits += 1
+    const parsed = JSON.parse(bodyText) as {
+      format?: unknown
+      messages?: Array<{ role: string; content: string }>
+    }
+    if (parsed.format !== undefined) {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'format parameter is not supported for custom:latest.' }))
+      return
+    }
+    const sys = parsed.messages?.find((m) => m.role === 'system')?.content ?? ''
+    const checkVal = sys.match(/"enum":\["([0-9a-f]+)"\]/)?.[1] ?? ''
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        model: 'custom:latest',
+        done: true,
+        done_reason: 'stop',
+        prompt_eval_count: 18,
+        eval_count: 9,
+        message: { role: 'assistant', content: JSON.stringify({ title: 'Atlante', check: checkVal }) },
+      }),
+    )
+  })
+  await probe({
+    providerId: 'ollama',
+    id: 'custom:latest',
+    baseUrl: ollamaTagUrl,
+    contextTokens: 32_768,
+    maxTokens: 4096,
+  })
+  assert.equal(
+    ollamaTagHits,
+    2,
+    'P4R8-10: Ollama probe receiving "format parameter is not supported for custom:latest." MUST succeed via prompt-only fallback',
+  )
+})

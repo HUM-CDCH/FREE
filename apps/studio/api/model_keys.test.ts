@@ -255,5 +255,29 @@ describe('PUT /api/model-keys', () => {
     }))
     await expect(stalePut.json()).resolves.toEqual({ accepted: [] })
     expect(keys.read(ACCOUNT, connection(OWN))).toBeNull()
+
+    // 6. P4R8-6: An equal-revision put (REV_4_REMOVE) arriving after removal at REV_4_REMOVE is also REJECTED!
+    const equalPut = await initialPut(putRequest({
+      account: ACCOUNT,
+      keys: { [OWN]: entry('sk-equal-resurrect') },
+      revisions: { [OWN]: REV_4_REMOVE },
+    }))
+    await expect(equalPut.json()).resolves.toEqual({ accepted: [] })
+    expect(keys.read(ACCOUNT, connection(OWN))).toBeNull()
+
+    // 7. P4R8-8: Unversioned deletion (`revisions` omitted) MUST NOT erase a versioned server credential!
+    const REV_5_PUT = '001766060000005:000000000000:put5'
+    const versionedPut = await initialPut(putRequest({
+      account: ACCOUNT,
+      keys: { [OWN]: entry('sk-versioned-live') },
+      revisions: { [OWN]: REV_5_PUT },
+    }))
+    await expect(versionedPut.json()).resolves.toEqual({ accepted: [OWN] })
+    const unversionedDelete = await initialPut(putRequest({
+      account: ACCOUNT,
+      keys: { [OWN]: null },
+    }))
+    await expect(unversionedDelete.json()).resolves.toEqual({ accepted: [] })
+    expect(keys.read(ACCOUNT, connection(OWN))).toBe('sk-versioned-live')
   })
 })

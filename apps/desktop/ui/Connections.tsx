@@ -18,7 +18,16 @@ import type {
   CodexLoginStartResult,
 } from '../src/transport.ts'
 import { call } from './native.ts'
-import { effectiveRoleSource, explain, formatBytes, isCodexRuntimeUsable, providers, roleFallbackSource, useSession } from './session.ts'
+import {
+  effectiveRoleSource,
+  explain,
+  formatBytes,
+  formatConnectionIdentity,
+  isCodexRuntimeUsable,
+  providers,
+  roleFallbackSource,
+  useSession,
+} from './session.ts'
 
 const roles = { chat: 'Chat', schema: 'Template suggestions', extract: 'Extraction' }
 const credentials = { none: 'No API key', session: 'Session only', remembered: 'System keychain', forgotten: 'Removal pending' }
@@ -1716,7 +1725,7 @@ export function NewConnection({
 
 export function RoleAssignmentsSection() {
   const { data, busy, work, connect } = useSession()
-  const { connections, roles: assigned } = data
+  const { connections, connectionRecords, roles: assigned } = data
   if (!connections.length) return null
   const fieldsTarget = assigned.fields ?? assigned.extract
   const reasoningTarget = assigned.reasoning
@@ -1762,11 +1771,22 @@ export function RoleAssignmentsSection() {
                   <option value="">{emptyLabel}</option>
                   {isCustomRoleModel && assignedTarget && (
                     <option value={customValue}>
-                      {matchedIndex >= 0 ? `${matchedIndex + 1} · ` : ''}{assignedTarget.model} · {assignedTarget.baseUrl}
+                      {matchedIndex >= 0 ? `${matchedIndex + 1} · ` : ''}
+                      {formatConnectionIdentity(assignedTarget.id, connectionRecords)
+                        ? `${formatConnectionIdentity(assignedTarget.id, connectionRecords)} · `
+                        : ''}
+                      {assignedTarget.model} · {assignedTarget.baseUrl}
                     </option>
                   )}
-                  {connections.map((t, i) => t.credential !== 'forgotten' && t.model.trim().length > 0 &&
-                    <option value={t.id} key={t.id}>{i + 1} · {t.model} · {t.baseUrl}</option>)}
+                  {connections.map((t, i) => {
+                    if (t.credential === 'forgotten' || t.model.trim().length === 0) return null
+                    const accountLabel = formatConnectionIdentity(t.id, connectionRecords)
+                    return (
+                      <option value={t.id} key={t.id}>
+                        {i + 1} · {accountLabel ? `${accountLabel} · ` : ''}{t.model} · {t.baseUrl}
+                      </option>
+                    )
+                  })}
                 </select>
               </ConnectionField>
               {!assignedTarget && source.kind !== 'none' && source.target && (
@@ -1781,7 +1801,14 @@ export function RoleAssignmentsSection() {
       {hasSeparateReasoning && reasoningTarget && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-surface-muted/60 px-3 py-2 text-[11.5px] text-ink-muted">
           <span>
-            Separate Reasoning model active: <strong className="text-ink">{reasoningTarget.model}</strong> ({reasoningTarget.baseUrl}). Edit Extraction and Reasoning routes in Configure models so Reasoning is not overwritten.
+            Separate Reasoning model active:{' '}
+            <strong className="text-ink">
+              {formatConnectionIdentity(reasoningTarget.id, connectionRecords)
+                ? `${formatConnectionIdentity(reasoningTarget.id, connectionRecords)} · `
+                : ''}
+              {reasoningTarget.model}
+            </strong>{' '}
+            ({reasoningTarget.baseUrl}). Edit Extraction and Reasoning routes in Configure models so Reasoning is not overwritten.
           </span>
           {typeof connect === 'function' && (
             <Button type="button" size="sm" variant="secondary" disabled={!!busy} onClick={connect}>
@@ -1796,7 +1823,7 @@ export function RoleAssignmentsSection() {
 }
 
 export function SavedConnectionsSection() {
-  const { data: { connections, sessionMissing, codexRuntime }, busy, work } = useSession()
+  const { data: { connections, connectionRecords, sessionMissing, codexRuntime }, busy, work } = useSession()
   const [removing, setRemoving] = useState('')
   if (!connections.length) return null
   const assign = (
@@ -1811,10 +1838,13 @@ export function SavedConnectionsSection() {
         const hasModel = model.trim().length > 0
         const missing = credential === 'session' && sessionMissing.includes(id)
         const codexBadge = provider === 'codex-cli' ? savedCodexRuntimeBadge(codexRuntime) : null
+        const accountLabel = formatConnectionIdentity(id, connectionRecords)
         const identity = JSON.stringify([id, provider, model, baseUrl])
         return <section key={identity} className="space-y-2 rounded-xl border border-line bg-surface p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h4 className="font-bold text-ink">{i + 1} · {providers[provider]} · {hasModel ? model : 'No model selected'}</h4>
+            <h4 className="font-bold text-ink">
+              {i + 1} · {providers[provider]} · {hasModel ? model : 'No model selected'}{accountLabel ? ` · ${accountLabel}` : ''}
+            </h4>
             <div className="flex flex-wrap items-center gap-1.5">
               {codexBadge && <Pill tone={codexBadge.tone}>{codexBadge.label}</Pill>}
               {!hasModel && <Pill tone="stale">Model not selected</Pill>}

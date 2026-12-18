@@ -142,11 +142,17 @@ describe('sendModelKeys', () => {
       storageSpy.mockRestore()
     }
 
-    // Storage access recovers with sk-key-A still present on disk; subsequent model operations must NOT resend sk-key-A!
+    // Storage access recovers with sk-key-A still present on disk; subsequent model operations reconcile to a
+    // tombstone and propagate that null tombstone revision (P4R8-6), NEVER resending sk-key-A!
     expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, ID))).toContain('sk-key-A')
     setModelKeyAccount(ACCOUNT)
     await ensureModelKeysSent()
-    expect(request).toHaveBeenCalledOnce()
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(sentBody(1).keys).toEqual({ [ID]: null })
+    expect(sentBody(1).revisions?.[ID]).toMatch(/^\d+:\d+:/)
+    // Once reconciled and propagated, subsequent calls send nothing further.
+    await ensureModelKeysSent()
+    expect(request).toHaveBeenCalledTimes(2)
   })
 
   it('P4R5-14: an older failed removal handoff never requeues over a newer verified replacement credential', async () => {
@@ -301,6 +307,39 @@ describe('sendModelKeys', () => {
     expect(request).toHaveBeenCalledTimes(3)
     expect(sentBody(2).keys).toEqual({
       [ID]: { provider: 'openai-compatible', baseUrl: 'https://a.example/v1', key: 'sk-tab-b-replacement' },
+    })
+  })
+
+  it('P4R8-6 (client): failed local removal allocates a strictly newer removalRev and propagates reconciled tombstone revision on recovery', async () => {
+    expect(saveModelKey(ACCOUNT, connection, 'sk-original-r8')).toBe(true)
+    const originalRev = (JSON.parse(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, ID))!) as { rev: string }).rev
+
+    // 1. Local removal fails (setItem noop) -> handoff MUST carry a strictly newer removalRev > originalRev!
+    const noopSet = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    try {
+      expect(removeModelKey(ACCOUNT, ID)).toBe(false)
+      await sendModelKeys(ACCOUNT, [ID])
+    } finally {
+      noopSet.mockRestore()
+    }
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(sentBody(0).keys).toEqual({ [ID]: null })
+    const failedRemovalRev = sentBody(0).revisions?.[ID]
+    expect(failedRemovalRev).toMatch(/^\d+:\d+:/)
+    expect(failedRemovalRev).not.toBe(originalRev)
+    expect(failedRemovalRev! > originalRev).toBe(true)
+
+    // 2. Storage recovers -> next ensureModelKeysSent() reconciles storage to a newer tombstone AND propagates that tombstone revision to Studio!
+    setModelKeyAccount(ACCOUNT)
+    await ensureModelKeysSent()
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(sentBody(1).keys).toEqual({ [ID]: null })
+    const reconciledRev = sentBody(1).revisions?.[ID]
+    expect(reconciledRev).toMatch(/^\d+:\d+:/)
+    expect(reconciledRev! > failedRemovalRev!).toBe(true)
+    expect(JSON.parse(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, ID))!)).toMatchObject({
+      kind: 'tombstone',
+      rev: reconciledRev,
     })
   })
 })

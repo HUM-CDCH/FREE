@@ -246,8 +246,18 @@ describe('model key cache', () => {
     expect(h.put(ID, address, 'sk-stale', REV_1)).toBe(false)
     expect(cache.read(ACCOUNT, connection)).toBe('sk-replacement')
 
-    // Equal revision removal (REV_3 === REV_3) or unversioned removal still applies cleanly.
+    // Equal revision removal (REV_3 === REV_3) wins over put (P4R8-6).
     expect(h.remove(ID, REV_3)).toBe(true)
     expect(cache.read(ACCOUNT, connection)).toBeNull()
+
+    // P4R8-6: Delayed equal-revision put (REV_3) AFTER removal at REV_3 is REJECTED (removal dominates)!
+    expect(h.put(ID, address, 'sk-resurrect-equal', REV_3)).toBe(false)
+    expect(cache.read(ACCOUNT, connection)).toBeNull()
+
+    // P4R8-8: A newer versioned key cannot be erased by an unversioned removal (`revision === undefined`).
+    const REV_4 = '001766060000004:000000000000:d'
+    expect(h.put(ID, address, 'sk-versioned-v4', REV_4)).toBe(true)
+    expect(h.remove(ID, undefined)).toBe(false)
+    expect(cache.read(ACCOUNT, connection)).toBe('sk-versioned-v4')
   })
 })

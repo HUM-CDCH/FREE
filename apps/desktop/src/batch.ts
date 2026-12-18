@@ -619,6 +619,12 @@ export class BatchStore {
       const originalSelStmt = this.q.db.prepare(
         'SELECT inputs FROM selection WHERE job=? ORDER BY ordinal ASC LIMIT 1',
       )
+      const checkpointSelectionsStmt = this.q.db.prepare(
+        `SELECT DISTINCT s.id, s.inputs
+         FROM checkpoint c
+         JOIN selection s ON s.job = c.job AND s.id = c.selection
+         WHERE c.job = ? AND c.version > ?`,
+      )
       const matchesRequestedInputs = (selInputs: Inputs, expectedSrcRev: string): boolean => {
         if (selInputs.sourceRevisionId !== expectedSrcRev) return false
         if (selInputs.schemaRevisionId !== input.schemaRevisionId) return false
@@ -680,6 +686,40 @@ export class BatchStore {
             if (!origRow || typeof origRow.inputs !== 'string') return false
             const origInputs = JSON.parse(origRow.inputs) as Inputs
             if (!matchesRequestedInputs(origInputs, expectedSrcRev)) return false
+            // 3. P4R8-2: Verify ALL checkpoint-producing selections since the job's effective clean
+            //    restart boundary AND all selectionIds referenced by retained values in the latest
+            //    snapshot so intermediate provider switches (e.g. A -> pause -> B complete -> back
+            //    to A preserving B's values) NEVER replay as an A-only batch.
+            const inputsCleanFloor =
+              typeof j.inputs.cleanRestartAfterVersion === 'number' &&
+              Number.isSafeInteger(j.inputs.cleanRestartAfterVersion) &&
+              j.inputs.cleanRestartAfterVersion > 0
+                ? j.inputs.cleanRestartAfterVersion
+                : 0
+            // Only treat a cleanRestartAfterVersion boundary as active once a fresh post-restart
+            // checkpoint actually exists; otherwise retained pre-restart checkpoints still govern.
+            const effectiveCleanFloor = inputsCleanFloor > 0 && j.version > inputsCleanFloor ? inputsCleanFloor : 0
+            const cpSelRows = checkpointSelectionsStmt.all(m.extractionId, effectiveCleanFloor) as Array<{
+              id?: string
+              inputs?: string
+            }>
+            for (const cpSel of cpSelRows) {
+              if (typeof cpSel.inputs !== 'string') return false
+              const cpInputs = JSON.parse(cpSel.inputs) as Inputs
+              if (!matchesRequestedInputs(cpInputs, expectedSrcRev)) return false
+            }
+            if (j.version > 0) {
+              const latestPacket = this.q.latest(m.extractionId, j.version)
+              if (!latestPacket) return false
+              const checkedValueSels = new Set<string>()
+              for (const val of latestPacket.snapshot.values) {
+                const valSelId = typeof val?.selectionId === 'string' ? val.selectionId : ''
+                if (!valSelId || checkedValueSels.has(valSelId)) continue
+                checkedValueSels.add(valSelId)
+                const valSel = this.q.selection(m.extractionId, valSelId)
+                if (!valSel || !matchesRequestedInputs(valSel.inputs, expectedSrcRev)) return false
+              }
+            }
             origTargets.push({ rawTarget: origInputs.target, rawReasoning: origInputs.reasoningTarget })
             return true
           } catch {

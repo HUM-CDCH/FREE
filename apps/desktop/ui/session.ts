@@ -82,7 +82,7 @@ export type DesktopSchemaRecord = Omit<WorkspaceState['schemas'][number], 'defin
  */
 export type DesktopWorkspaceState = Omit<
   WorkspaceState,
-  'projects' | 'projectSources' | 'sources' | 'schemas' | 'jobs' | 'roles' | 'connectionRecords' | 'routes' | 'keyStates' | 'extractionSettings'
+  'projects' | 'projectSources' | 'sources' | 'schemas' | 'jobs' | 'roles' | 'connectionRecords' | 'routes' | 'keyStates' | 'extractionSettings' | 'credentialGenerations'
 > & {
   projects: DesktopProject[]
   projectSources: DesktopProjectSource[]
@@ -96,6 +96,7 @@ export type DesktopWorkspaceState = Omit<
   extractionSettings?: ExtractionSettings
   extractionSchemas?: DesktopExtractionSchemaSummary[]
   effectiveRoles?: Partial<Record<Role, string | null>>
+  credentialGenerations?: Record<string, number>
 }
 
 const errors: Record<string, string> = {
@@ -456,4 +457,37 @@ export async function stopActiveBatchJobs(
     }
   }
   if (hasError) throw firstError
+}
+
+export type NamedConnectionRecord = { id: string; name?: string | null }
+
+/** Short stable 8-character identifier prefix for a connection ID (P4R8-11). */
+export function shortConnectionId(id: string | null | undefined): string {
+  const trimmed = id?.trim() ?? ''
+  if (!trimmed) return ''
+  return `#${trimmed.slice(0, 8)}`
+}
+
+/**
+ * Formats a connection's display identity from live `connectionRecords` (or optional `fallbackName`),
+ * appending a short stable connection ID (`#a1b2c3d4`) whenever multiple connections share a name
+ * or the connection is historical / missing from live `connectionRecords` (P4R8-11).
+ */
+export function formatConnectionIdentity(
+  connectionId: string | null | undefined,
+  connectionRecords?: readonly NamedConnectionRecord[] | null,
+  fallbackName?: string | null,
+): string {
+  const id = connectionId?.trim() ?? ''
+  const shortId = shortConnectionId(id)
+  const records = connectionRecords ?? []
+  const live = id ? records.find(record => record.id === id) : undefined
+  const liveName = live?.name?.trim() || ''
+  const name = liveName || fallbackName?.trim() || ''
+  if (!name) return shortId ? `Connection (${shortId})` : ''
+  const normalized = name.toLowerCase()
+  const duplicateName =
+    records.filter(record => (record.name?.trim().toLowerCase() ?? '') === normalized).length > 1
+  const historicalOrUnknown = Boolean(id && records.length > 0 && !live)
+  return (duplicateName || historicalOrUnknown) && shortId ? `${name} (${shortId})` : name
 }

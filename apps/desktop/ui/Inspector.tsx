@@ -42,6 +42,7 @@ import type { Target } from '../src/connections.ts'
 import type { Page } from '../src/reviews.ts'
 import type { JobSummary } from '../src/workspace.ts'
 import {
+  collectExpectedCredentialGenerations,
   desktopGenerateSchema,
   desktopPreviewWorkbook,
   desktopResultCorrectionsTransport,
@@ -191,6 +192,8 @@ export async function runDesktopSchemaGeneration(options: {
   generateToken?: string
   expectedTarget?: Target | null
   getExpectedTarget?: () => Target | null | undefined
+  expectedCredentialGenerations?: Record<string, number>
+  getCredentialGenerations?: () => Readonly<Record<string, number>> | null | undefined
   operationId?: string
   invoke?: DesktopInvoke
 }): Promise<{ hadSchema: boolean; createdSchemaId: string | null }> {
@@ -198,6 +201,10 @@ export async function runDesktopSchemaGeneration(options: {
   const capturedExpectedTarget = options.expectedTarget !== undefined
     ? options.expectedTarget
     : (options.getExpectedTarget ? (options.getExpectedTarget() ?? null) : undefined)
+  const capturedExpectedCredentialGenerations = collectExpectedCredentialGenerations(
+    [capturedExpectedTarget],
+    options.expectedCredentialGenerations ?? options.getCredentialGenerations?.(),
+  )
   const snap = schema.snapshot()
   const hadSchema = snap.extractionSchemaId !== null
   const hasActiveDraft = snap.view === 'editing' && snap.draft !== null
@@ -225,6 +232,9 @@ export async function runDesktopSchemaGeneration(options: {
           recordScope: baseRecordScope ?? schema.snapshot().recordScope,
           ...(generateToken ? { generateToken } : {}),
           ...(capturedExpectedTarget !== undefined ? { expectedTarget: capturedExpectedTarget } : {}),
+          ...(capturedExpectedCredentialGenerations
+            ? { expectedCredentialGenerations: capturedExpectedCredentialGenerations }
+            : {}),
           operationId,
           signal,
         },
@@ -1034,6 +1044,7 @@ export default function Inspector({
       getSchemaTarget: () => assignedTarget(dataRef.current, 'schema'),
       getExtractTarget: () => assignedTarget(dataRef.current, 'extract'),
       getReasoningTarget: () => assignedReasoningTarget(dataRef.current),
+      getCredentialGenerations: () => dataRef.current.credentialGenerations,
     }),
     [projectId, schema],
   )
@@ -1081,6 +1092,7 @@ export default function Inspector({
       projectId,
       getChatTarget: () => assignedTarget(dataRef.current, 'chat'),
       getSchemaTarget: () => assignedTarget(dataRef.current, 'schema'),
+      getCredentialGenerations: () => dataRef.current.credentialGenerations,
     }),
     [projectId],
   )
@@ -1319,6 +1331,7 @@ export default function Inspector({
         sourceRevisionId: effectiveSourceRevisionId,
         instruction,
         expectedTarget: expectedSchemaTarget,
+        getCredentialGenerations: () => dataRef.current.credentialGenerations,
         ...(generateToken ? { generateToken } : {}),
       })
       if (!hadSchema && createdSchemaId) {

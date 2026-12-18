@@ -11,6 +11,7 @@ import type {
   ProviderKind,
   Route,
 } from '../shared/modelConfig.contract'
+import { sameModelKeyAddress } from '../shared/modelKeys.contract'
 import { readExtractionModels, readIngestionModels } from './api'
 import { sendModelKeys } from './modelKeys/modelKeyHandoff'
 import {
@@ -20,7 +21,7 @@ import {
   reconcilePendingKeyRemovals,
   removeModelKey,
   retainModelKeys,
-  saveModelKey,
+  saveModelKeyDetailed,
   storedModelKeys,
 } from './modelKeys/modelKeyStore'
 import {
@@ -180,6 +181,8 @@ export type ProviderConfigApplyInput = {
   removedKeys: string[]
   /** Retained failed-removal IDs from an earlier Apply; reconciled against their captured revision instead of unconditionally deleting (P4R7-5). */
   retryRemovedKeys?: string[]
+  /** True when Apply carries ONLY retained removal retries (no draft config or key edits); avoids resubmitting stale config (P4R8-3). */
+  retryOnly?: boolean
   ocrModel?: string | null
   extractionRoutes?: ProviderConfigExtractionRoutes
   /** Expected host configuration revision loaded by this editor (rejects stale Apply with `config_conflict`). */
@@ -254,8 +257,10 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
     },
     async load(signal) {
       assertDefaultProviderConfigApiAllowed()
-      // P4R6-4: Reconcile any earlier failed local key deletions now if browser storage has recovered.
-      reconcilePendingKeyRemovals(accountId)
+      // P4R6-4 & P4R8-6: Reconcile any earlier failed local key deletions now if browser storage has recovered
+      // and propagate any newly written tombstone revisions to Studio immediately.
+      const { reconciled } = reconcilePendingKeyRemovals(accountId)
+      if (reconciled.length > 0) void sendModelKeys(accountId, reconciled)
       const [modelConfig, extractionListing, ingestionListing] = await Promise.all([
         getModelConfig(signal),
         readExtractionModels(signal).catch(() => null),
@@ -290,14 +295,100 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
       assertDefaultProviderConfigApiAllowed()
       return browserKeyStates(accountId)
     },
-    async apply({ config, keys, removedKeys, retryRemovedKeys }, signal) {
+    async apply({ config, keys, removedKeys, retryRemovedKeys, retryOnly }, signal) {
       assertDefaultProviderConfigApiAllowed()
+      const freshKeyIds = new Set(keys.map(({ connectionId }) => connectionId))
+      const freshRemovedIds = new Set(removedKeys)
+      const retryIds = (retryRemovedKeys ?? []).filter((id) => !freshKeyIds.has(id) && !freshRemovedIds.has(id))
+
+      // P4R8-3: Reconcile retained failed local removals BEFORE submitting any server configuration.
+      const preReconcile = reconcilePendingKeyRemovals(accountId)
+      const liveBefore = storedModelKeys(accountId)
+      const supersededIds = new Set<string>(preReconcile.superseded)
+      for (const id of retryIds) {
+        if (Object.hasOwn(liveBefore, id)) supersededIds.add(id)
+      }
+
+      // P4R8-3 & P4R8-8: Retry-only Apply MUST NOT resubmit stale configuration over another tab's update
+      // and MUST NOT re-queue unverifiable `remaining` removals as fresh attempts!
+      if (retryOnly && keys.length === 0 && removedKeys.length === 0) {
+        if (preReconcile.reconciled.length > 0) {
+          void sendModelKeys(accountId, preReconcile.reconciled)
+        }
+        let resolvedConfig = config
+        if (supersededIds.size > 0) {
+          try {
+            const latest = await getModelConfig(signal)
+            resolvedConfig = latest.config
+            lastKnownConfig = latest.config
+          } catch {
+            resolvedConfig = {
+              ...config,
+              connections: config.connections.map((conn) =>
+                supersededIds.has(conn.id) ? { ...conn, hasKey: true } : conn,
+              ),
+            }
+          }
+        }
+        if (preReconcile.remaining.length > 0) {
+          return {
+            config: resolvedConfig,
+            keyPersistenceFailure: {
+              message:
+                'Configuration was saved, but this browser could not remove an API key from browser storage. Clear site storage or click Apply again to retry.',
+              failedSaves: [],
+              failedRemoves: preReconcile.remaining,
+            },
+          }
+        }
+        return resolvedConfig
+      }
+
+      // P4R8-3: When the editor has additional edits alongside retained removal retries, reject stale
+      // config changes before PUT if another tab already replaced a retried connection's credential.
+      if (retryIds.length > 0) {
+        for (const id of supersededIds) {
+          if (freshKeyIds.has(id) || freshRemovedIds.has(id)) continue
+          const liveEntry = liveBefore[id]
+          if (!liveEntry) continue
+          const submitted = config.connections.find((item) => item.id === id)
+          if (!submitted || !submitted.hasKey || !sameModelKeyAddress(liveEntry, submitted)) {
+            throw new ModelConfigApiError(
+              409,
+              'config_conflict',
+              'Model configuration changed in another tab. Reload before applying your edits.',
+            )
+          }
+        }
+        if (preReconcile.remaining.length > 0 && lastKnownConfig) {
+          try {
+            const currentServer = await getModelConfig(signal)
+            for (const id of retryIds) {
+              const prevConn = lastKnownConfig.connections.find((item) => item.id === id)
+              const liveConn = currentServer.config.connections.find((item) => item.id === id)
+              if (
+                prevConn?.hasKey !== liveConn?.hasKey ||
+                prevConn?.provider !== liveConn?.provider ||
+                prevConn?.baseUrl !== liveConn?.baseUrl
+              ) {
+                throw new ModelConfigApiError(
+                  409,
+                  'config_conflict',
+                  'Model configuration changed in another tab. Reload before applying your edits.',
+                )
+              }
+            }
+          } catch (error) {
+            if (error instanceof ModelConfigApiError) throw error
+          }
+        }
+      }
+
       const state = await putModelConfig(config, signal)
       // P4R6-9: Derive implicit key removals from last loaded server config vs committed config as well
       // as newly requested `removedKeys`, so inaccessible storage during editor init never silently drops deletions.
       // P4R7-5: Retained `retryRemovedKeys` stay strictly separate and are reconciled against their original
-      // revision below so a retry from an open editor never deletes another tab's newer verified replacement!
-      void retryRemovedKeys
+      // revision so a retry from an open editor never deletes another tab's newer verified replacement!
       const explicitAndDerivedRemovals = new Set<string>(removedKeys)
       if (lastKnownConfig) {
         for (const prev of lastKnownConfig.connections) {
@@ -317,11 +408,13 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
       for (const { connectionId, key } of keys) {
         const connection = state.config.connections.find((item) => item.id === connectionId)
         if (connection?.hasKey) {
-          if (saveModelKey(accountId, connection, key)) {
+          const outcome = saveModelKeyDetailed(accountId, connection, key)
+          if (outcome === 'saved') {
             savedOk.add(connectionId)
           } else {
             failedSaves.push(connectionId)
-            dropped.add(connectionId)
+            // P4R8-4: If another tab concurrently replaced this slot (`'superseded'`), never hand off `null` over it!
+            if (outcome !== 'superseded') dropped.add(connectionId)
           }
         }
       }
@@ -332,15 +425,19 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
         }
         dropped.add(id)
       }
-      // P4R6-4: Reconcile any surviving failed local removals from an earlier closed editor session.
-      // Never report clean persistence while an unverified stale removal still remains pending.
-      const { reconciled, remaining } = reconcilePendingKeyRemovals(accountId)
-      for (const id of reconciled) {
+      for (const id of preReconcile.reconciled) {
         if (!savedOk.has(id)) dropped.add(id)
       }
-      for (const id of remaining) {
-        if (savedOk.has(id)) continue
-        dropped.add(id)
+      // P4R6-4 & P4R8-8: Reconcile any surviving failed local removals without re-adding unverifiable
+      // `remaining` removals into `dropped` as fresh attempts!
+      const postReconcile = reconcilePendingKeyRemovals(accountId)
+      for (const id of postReconcile.reconciled) {
+        if (!savedOk.has(id)) dropped.add(id)
+      }
+      for (const id of [...preReconcile.remaining, ...postReconcile.remaining]) {
+        if (savedOk.has(id) || postReconcile.reconciled.includes(id) || postReconcile.superseded.includes(id)) {
+          continue
+        }
         if (!failedRemoves.includes(id) && !failedSaves.includes(id)) {
           failedRemoves.push(id)
         }

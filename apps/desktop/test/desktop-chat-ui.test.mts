@@ -6610,3 +6610,166 @@ test('P4R3-4: desktopSchemaChatTransport captures and forwards expectedReasoning
   )
   assert.equal(calls[2]!.params.expectedReasoningTarget, undefined)
 })
+
+test('P4R8-1 (UI): desktopSchemaChatTransport, runDesktopSchemaGeneration, and desktopResultCorrectionsTransport capture and forward pre-autosave expectedCredentialGenerations', async () => {
+  const connChat = {
+    id: '11111111-1111-4111-8111-111111111801',
+    provider: 'openai' as const,
+    model: 'gpt-4.1',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'remembered' as const,
+    contextTokens: 128000,
+    maxTokens: 16384,
+  }
+  const connSchema = {
+    id: '11111111-1111-4111-8111-111111111802',
+    provider: 'anthropic' as const,
+    model: 'claude-sonnet-4-5',
+    baseUrl: 'https://api.anthropic.com/v1',
+    credential: 'remembered' as const,
+    contextTokens: 200000,
+    maxTokens: 8192,
+  }
+  const liveGenerations: Record<string, number> = {
+    [connChat.id]: 1,
+    [connSchema.id]: 3,
+  }
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = []
+  const fakeInvoke = async <T,>(method: string, params?: object): Promise<T> => {
+    calls.push({ method, params: (params ?? {}) as Record<string, unknown> })
+    if (method === 'schemaChat') return { kind: 'answer', answer: 'OK' } as T
+    if (method === 'editSchema') return { status: 'answered', answer: 'OK' } as T
+    if (method === 'proposeCorrections') return { extractionId: 'ext-r8', snapshotVersion: 1, corrections: [], reply: 'OK', dropped: [], templateChange: null, rerun: null } as T
+    if (method === 'generateSchema') {
+      return {
+        template: { title: 'string' },
+        fieldDescriptions: [],
+        sourceCoverage: null,
+        summary: 'Generated',
+      } as T
+    }
+    return {} as T
+  }
+
+  // 1. desktopSchemaChatTransport captures credentialGenerations BEFORE autosave advances generation 1 -> 2!
+  const chatTransport = desktopSchemaChatTransport({
+    projectId: PROJECT_ID,
+    getCurrentSchema: () => ({ recordDescription: 'doc', recordScope: 'document', schemaNodes: [] }),
+    hasExtraction: () => false,
+    getChatTarget: () => connChat,
+    getSchemaTarget: () => connSchema,
+    getExtractTarget: () => connChat,
+    getReasoningTarget: () => null,
+    getCredentialGenerations: () => ({ ...liveGenerations }),
+    invoke: fakeInvoke,
+  })
+  const captured = chatTransport.captureTargets!()
+
+  // Simulate external keychain replacement observed during appendSchemaRevision autosave (gen 1 -> 2, 3 -> 4).
+  liveGenerations[connChat.id] = 2
+  liveGenerations[connSchema.id] = 4
+
+  await chatTransport.edit(
+    { projectContextId: PROJECT_ID, extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1, sourceRepresentationRevisionId: SRC_REV_1 },
+    'Add author field',
+    new AbortController().signal,
+    'op-p4r8-1-edit',
+    [],
+    null,
+    false,
+    null,
+    undefined,
+    captured,
+  )
+  assert.equal(calls[0]!.method, 'editSchema')
+  assert.deepEqual(
+    calls[0]!.params.expectedCredentialGenerations,
+    { [connChat.id]: 1, [connSchema.id]: 3 },
+    'editSchema MUST carry pre-autosave credential generations (1, 3), NOT post-autosave (2, 4)',
+  )
+
+  // Direct edit pins ONLY schema target generation (3).
+  await chatTransport.edit(
+    { projectContextId: PROJECT_ID, extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1, sourceRepresentationRevisionId: SRC_REV_1 },
+    'Add author field',
+    new AbortController().signal,
+    'op-p4r8-1-direct',
+    [],
+    null,
+    true,
+    null,
+    undefined,
+    captured,
+  )
+  assert.deepEqual(calls[1]!.params.expectedCredentialGenerations, { [connSchema.id]: 3 })
+
+  // schemaChat carries pre-captured credential generations too.
+  await chatTransport.chat(
+    { projectContextId: PROJECT_ID, sourceRepresentationRevisionId: SRC_REV_1 },
+    'What is this document about?',
+    new AbortController().signal,
+    'op-p4r8-1-chat',
+    [],
+    null,
+    captured,
+  )
+  assert.equal(calls[2]!.method, 'schemaChat')
+  assert.deepEqual(calls[2]!.params.expectedCredentialGenerations, { [connChat.id]: 1, [connSchema.id]: 3 })
+
+  // 2. desktopResultCorrectionsTransport forwards participating credential generations to proposeCorrections.
+  const correctionsTransport = desktopResultCorrectionsTransport({
+    projectId: PROJECT_ID,
+    getChatTarget: () => connChat,
+    getSchemaTarget: () => connSchema,
+    getCredentialGenerations: () => ({ ...liveGenerations }),
+    invoke: fakeInvoke,
+  })
+  await correctionsTransport.propose(
+    { extractionId: 'ext-r8', snapshotVersion: 1 },
+    'Fix date',
+    new AbortController().signal,
+    'op-p4r8-1-corr',
+    [],
+  )
+  assert.equal(calls[3]!.method, 'proposeCorrections')
+  assert.deepEqual(calls[3]!.params.expectedCredentialGenerations, { [connChat.id]: 2, [connSchema.id]: 4 })
+
+  // 3. runDesktopSchemaGeneration captures expectedCredentialGenerations BEFORE awaiting slow schema.prepareUse() autosave!
+  liveGenerations[connSchema.id] = 7
+  const prepGate = Promise.withResolvers<void>()
+  const fakeSchema = {
+    snapshot: () => ({
+      view: 'editing',
+      extractionSchemaId: SCHEMA_ID,
+      recordScope: 'document',
+      draft: { recordDescription: 'doc', schemaNodes: [] },
+    }),
+    prepareUse: async () => {
+      await prepGate.promise
+      return { extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1, recordScope: 'document' as const }
+    },
+    generate: async (fn: (sig: AbortSignal, sc: (x: unknown) => void, fd: (x: unknown) => void) => Promise<unknown>) => {
+      await fn(new AbortController().signal, () => {}, () => {})
+    },
+  } as unknown as Parameters<typeof runDesktopSchemaGeneration>[0]['schema']
+  const genPromise = runDesktopSchemaGeneration({
+    schema: fakeSchema,
+    projectId: PROJECT_ID,
+    sourceRevisionId: SRC_REV_1,
+    instruction: 'Regenerate',
+    expectedTarget: connSchema,
+    getCredentialGenerations: () => ({ ...liveGenerations }),
+    operationId: 'op-p4r8-1-gen',
+    invoke: fakeInvoke,
+  })
+  // External keychain rotation occurs WHILE prepareUse() autosave is in flight (gen 7 -> 8)!
+  liveGenerations[connSchema.id] = 8
+  prepGate.resolve()
+  await genPromise
+  assert.equal(calls[4]!.method, 'generateSchema')
+  assert.deepEqual(
+    calls[4]!.params.expectedCredentialGenerations,
+    { [connSchema.id]: 7 },
+    'generateSchema MUST carry pre-autosave generation (7), NOT post-autosave (8)',
+  )
+})

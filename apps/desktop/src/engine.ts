@@ -17,7 +17,7 @@ import { validateExecutableDefinition } from './definition.ts'
 import type { LiveProgress } from './durable.ts'
 import { fingerprint } from './queue.ts'
 import { z } from 'zod'
-import type { DurableCommandInput, DurableCommandResult, Job, Queue } from './queue.ts'
+import type { DurableCommandInput, DurableCommandResult, Job, Queue, ResumeRollback } from './queue.ts'
 import type { Library, Source } from './library.ts'
 import {
   credentialFingerprint,
@@ -36,6 +36,8 @@ export type AdmissionPin = {
   initialFingerprint?: string
   reasoningFingerprint?: string
   invalidated?: boolean
+  /** P4R8-7: Rollback metadata for resumed jobs so preflight rejection preserves unknown outcomes & prior selection. */
+  resumeRollback?: ResumeRollback
   readonly codexAuthEpoch: number
   readonly codexAccountPin: CodexAccountPin
   readonly claudeAuthEpoch: number
@@ -718,6 +720,7 @@ export class Engine {
             ...(cleanRestart ? { cleanRestart: true } : {}),
           }
         : undefined
+    let resumeRollback: ResumeRollback
     if (hasReplacement && nextFields) {
       // Validate existing options against replacement target bounds BEFORE committing resume or clearing unknown calls (P4-17).
       const strategy = existing.inputs.strategy === 'CATALOG' ? 'CATALOG' : 'ARTICLE'
@@ -744,30 +747,29 @@ export class Engine {
       } else {
         delete nextInputs.cleanRestart
       }
-      this.q.resume(id, nextInputs, confirmedUnknown === true, resumeOpts)
+      resumeRollback = this.q.resume(id, nextInputs, confirmedUnknown === true, resumeOpts)
     } else {
-      this.q.resume(id, undefined, confirmedUnknown === true, resumeOpts)
+      resumeRollback = this.q.resume(id, undefined, confirmedUnknown === true, resumeOpts)
     }
     this.pruneAdmissionPins()
-    this.admissionPins.set(
-      id,
-      this.buildAdmissionPin(
-        nextFields,
-        initialConfig,
-        undefined,
-        distinctReasoning,
-        reasoningConfig,
-        claudeAccountFingerprint,
-        opts
-          ? {
-              ...(opts.claudeAuthEpoch !== undefined ? { claudeAuthEpoch: opts.claudeAuthEpoch } : {}),
-              ...(opts.codexAuthEpoch !== undefined ? { codexAuthEpoch: opts.codexAuthEpoch } : {}),
-              ...(opts.sharedClaudeAccountPin ? { claudeAccountPin: opts.sharedClaudeAccountPin } : {}),
-              ...(opts.sharedCodexAccountPin ? { codexAccountPin: opts.sharedCodexAccountPin } : {}),
-            }
-          : undefined,
-      ),
+    const pin = this.buildAdmissionPin(
+      nextFields,
+      initialConfig,
+      undefined,
+      distinctReasoning,
+      reasoningConfig,
+      claudeAccountFingerprint,
+      opts
+        ? {
+            ...(opts.claudeAuthEpoch !== undefined ? { claudeAuthEpoch: opts.claudeAuthEpoch } : {}),
+            ...(opts.codexAuthEpoch !== undefined ? { codexAuthEpoch: opts.codexAuthEpoch } : {}),
+            ...(opts.sharedClaudeAccountPin ? { claudeAccountPin: opts.sharedClaudeAccountPin } : {}),
+            ...(opts.sharedCodexAccountPin ? { codexAccountPin: opts.sharedCodexAccountPin } : {}),
+          }
+        : undefined,
     )
+    pin.resumeRollback = resumeRollback
+    this.admissionPins.set(id, pin)
     this.schedule()
   }
 
@@ -813,23 +815,22 @@ export class Engine {
           effectiveReasoning && effectiveTarget && !isDeepStrictEqual(effectiveReasoning, effectiveTarget)
             ? effectiveReasoning
             : undefined
-        this.admissionPins.set(
-          id,
-          this.buildAdmissionPin(
-            effectiveTarget,
-            opts?.initialConfig,
-            undefined,
-            distinctReasoning,
-            opts?.reasoningConfig,
-            opts?.claudeAccountFingerprint,
-            opts && (opts.codexAuthEpoch !== undefined || opts.claudeAuthEpoch !== undefined)
-              ? {
-                  ...(opts.codexAuthEpoch !== undefined ? { codexAuthEpoch: opts.codexAuthEpoch } : {}),
-                  ...(opts.claudeAuthEpoch !== undefined ? { claudeAuthEpoch: opts.claudeAuthEpoch } : {}),
-                }
-              : undefined,
-          ),
+        const pin = this.buildAdmissionPin(
+          effectiveTarget,
+          opts?.initialConfig,
+          undefined,
+          distinctReasoning,
+          opts?.reasoningConfig,
+          opts?.claudeAccountFingerprint,
+          opts && (opts.codexAuthEpoch !== undefined || opts.claudeAuthEpoch !== undefined)
+            ? {
+                ...(opts.codexAuthEpoch !== undefined ? { codexAuthEpoch: opts.codexAuthEpoch } : {}),
+                ...(opts.claudeAuthEpoch !== undefined ? { claudeAuthEpoch: opts.claudeAuthEpoch } : {}),
+              }
+            : undefined,
         )
+        if (outcome.resumeRollback) pin.resumeRollback = outcome.resumeRollback
+        this.admissionPins.set(id, pin)
         this.schedule()
       } else {
         const current = this.q.get(id)
@@ -963,6 +964,8 @@ export class Engine {
   private async execute(job: Job) {
     let worker: Worker | undefined
     let error = 'source_changed'
+    let preflightRejected = false
+    const admissionPin = this.admissionPins.get(job.id)
     const initialDocId = typeof job.inputs.documentId === 'string' ? job.inputs.documentId : undefined
     this.executing = {
       id: job.id,
@@ -989,7 +992,6 @@ export class Engine {
           schema.projectId !== inputs.projectId || !isDeepStrictEqual(currentSchema, inputs.schema) ||
           !currentSchema.recordScope || !supportedOptions(strategyOf(currentSchema.recordScope), inputs.options, pinBounds)) return
       error = 'provider_unavailable'
-      const admissionPin = this.admissionPins.get(job.id)
       if (admissionPin?.invalidated) {
         throw Error('connection_changed')
       }
@@ -1030,14 +1032,22 @@ export class Engine {
       if (worker || reason instanceof Error && reason.message === 'save_failed') {
         this.unsaved = true
         error = 'save_failed'
-      } else if (reason instanceof Error && preflightErrors.has(reason.message)) error = reason.message
+      } else if (reason instanceof Error && preflightErrors.has(reason.message)) {
+        error = reason.message
+        preflightRejected = true
+      }
     } finally {
       this.active = undefined
       this.liveProgress.delete(job.id)
       try {
         const current = this.q.db.prepare('SELECT state, attempt, epoch, intent FROM job WHERE id=?').get(job.id)
         if (current && current.state === 'running' && current.attempt === job.attempt && Number(current.epoch) === job.epoch) {
-          this.q.finish(job, current.intent === 'RUN' ? error : undefined)
+          const finishError = current.intent === 'RUN' ? error : undefined
+          if (!worker && preflightRejected && admissionPin?.resumeRollback) {
+            this.q.finishWithPreflightRollback(job, finishError, admissionPin.resumeRollback)
+          } else {
+            this.q.finish(job, finishError)
+          }
         }
         const after = this.q.db.prepare('SELECT state FROM job WHERE id=?').get(job.id)
         if (!after || (after.state !== 'queued' && after.state !== 'running')) {

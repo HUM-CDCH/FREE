@@ -1297,4 +1297,190 @@ describe('ProviderConfigApi fail-closed seam', () => {
     view.unmount()
     localStorage.clear()
   })
+
+  it('P4R8-3: retrying optional-key removal from an open editor never resubmits stale hasKey:false or deletes Tab B replacement', async () => {
+    setDefaultProviderConfigApiForbidden(false)
+    localStorage.clear()
+    const ACCOUNT = '10000000-0000-4000-8000-000000000803'
+    saveModelKey(ACCOUNT, { id: COMPAT_ID, provider: 'openai-compatible', baseUrl: COMPAT_BASE }, 'sk-compat-old-r8')
+
+    let serverConfig: ModelConfig = {
+      connections: [COMPAT_CONN],
+      routes: { interaction: null, schemaSuggestion: null },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    }
+    const putConfigs: ModelConfig[] = []
+    const handoffBodies: Array<{ account: string; keys: Record<string, unknown>; revisions?: Record<string, string> }> = []
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url.endsWith('/api/model_config') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            config: serverConfig,
+            providers: PROVIDERS,
+            deployment: { connections: [], defaultRoute: null },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/api/model_config') && method === 'PUT') {
+        const parsed = (JSON.parse(String(init?.body ?? '{}')) as { config: ModelConfig }).config
+        serverConfig = parsed
+        putConfigs.push(parsed)
+        return new Response(JSON.stringify({ config: parsed }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/api/model-keys') && method === 'PUT') {
+        handoffBodies.push(JSON.parse(String(init?.body ?? '{}')))
+        return new Response(JSON.stringify({ accepted: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/api/model_probe')) {
+        return new Response(
+          JSON.stringify({ checkedAt: '2026-12-18T12:00:00Z', status: 'connected', message: 'Connected.', catalog: [] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    // 1. Tab A removes optional-key Custom Gateway while browser deletion fails -> commits hasKey:false & keeps editor OPEN!
+    const view = render(
+      <ProviderConfigApiProvider api={createDefaultHttpProviderConfigApi(ACCOUNT)}>
+        <ProviderConfigPage onClose={() => {}} />
+      </ProviderConfigApiProvider>,
+    )
+    await screen.findByText('Reading documents')
+    fireEvent.click(screen.getByRole('tab', { name: /Connections/ }))
+    const noopSet = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Remove' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(/could not remove an API key/i)
+      expect(putConfigs).toHaveLength(1)
+      expect(putConfigs[0]!.connections[0]!.hasKey).toBe(false)
+      await waitFor(() => expect(handoffBodies).toHaveLength(1))
+      expect(handoffBodies[0]!.keys[COMPAT_ID]).toBeNull()
+    } finally {
+      noopSet.mockRestore()
+    }
+
+    // 2. Tab B saves replacement key & commits hasKey:true on server!
+    vi.resetModules()
+    const tabBStore = await import('./modelKeys/modelKeyStore')
+    const tabBHandoff = await import('./modelKeys/modelKeyHandoff')
+    serverConfig = {
+      ...serverConfig,
+      connections: [{ ...COMPAT_CONN, hasKey: true }],
+    }
+    expect(tabBStore.saveModelKey(ACCOUNT, { id: COMPAT_ID, provider: 'openai-compatible', baseUrl: COMPAT_BASE }, 'sk-tab-b-optional-r8')).toBe(true)
+    await tabBHandoff.sendModelKeys(ACCOUNT)
+    expect(handoffBodies).toHaveLength(2)
+
+    // 3a. Tab A edits an unrelated field (Name) while holding stale hasKey:false -> MUST reject with conflict BEFORE PUT!
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Stale Rename' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/changed in another tab/i)
+    expect(putConfigs).toHaveLength(1)
+    expect(serverConfig.connections[0]!.hasKey).toBe(true)
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, COMPAT_ID))).toContain('sk-tab-b-optional-r8')
+
+    // 3b. Tab A discards its local rename (now retry-only!) and clicks Apply -> MUST skip stale PUT, keep Tab B's key & adopt hasKey:true!
+    fireEvent.click(screen.getByRole('button', { name: 'Discard' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
+    expect(putConfigs).toHaveLength(1)
+    expect(serverConfig.connections[0]!.hasKey).toBe(true)
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, COMPAT_ID))).toContain('sk-tab-b-optional-r8')
+    expect(modelKeyFor(ACCOUNT, { id: COMPAT_ID, provider: 'openai-compatible', baseUrl: COMPAT_BASE })).toBe('sk-tab-b-optional-r8')
+    // Must NEVER have sent a third X: null handoff!
+    expect(handoffBodies).toHaveLength(2)
+    view.unmount()
+    localStorage.clear()
+  })
+
+  it('P4R8-8: unverifiable Apply retry while storage stays inaccessible never re-sends a fresh unversioned null handoff', async () => {
+    setDefaultProviderConfigApiForbidden(false)
+    localStorage.clear()
+    const ACCOUNT = '10000000-0000-4000-8000-000000000808'
+    saveModelKey(ACCOUNT, { id: COMPAT_ID, provider: 'openai-compatible', baseUrl: COMPAT_BASE }, 'sk-compat-orig-r8')
+
+    let serverConfig: ModelConfig = {
+      connections: [COMPAT_CONN],
+      routes: { interaction: null, schemaSuggestion: null },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    }
+    const handoffBodies: Array<{ account: string; keys: Record<string, unknown>; revisions?: Record<string, string> }> = []
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url.endsWith('/api/model_config') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            config: serverConfig,
+            providers: PROVIDERS,
+            deployment: { connections: [], defaultRoute: null },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/api/model_config') && method === 'PUT') {
+        const parsed = (JSON.parse(String(init?.body ?? '{}')) as { config: ModelConfig }).config
+        serverConfig = parsed
+        return new Response(JSON.stringify({ config: parsed }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/api/model-keys') && method === 'PUT') {
+        handoffBodies.push(JSON.parse(String(init?.body ?? '{}')))
+        return new Response(JSON.stringify({ accepted: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/api/model_probe')) {
+        return new Response(
+          JSON.stringify({ checkedAt: '2026-12-18T12:00:00Z', status: 'connected', message: 'Connected.', catalog: [] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    // Block storage BEFORE Tab A opens Configure models.
+    const storageSpy = vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
+      throw new DOMException('Storage blocked.', 'SecurityError')
+    })
+    let view: ReturnType<typeof render> | undefined
+    try {
+      view = render(
+        <ProviderConfigApiProvider api={createDefaultHttpProviderConfigApi(ACCOUNT)}>
+          <ProviderConfigPage onClose={() => {}} />
+        </ProviderConfigApiProvider>,
+      )
+      await screen.findByText('Reading documents')
+      fireEvent.click(screen.getByRole('tab', { name: /Connections/ }))
+      fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://new-gateway.example.test/v1' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(/could not remove an API key/i)
+      await waitFor(() => expect(handoffBodies).toHaveLength(1))
+      expect(handoffBodies[0]!.keys[COMPAT_ID]).toBeNull()
+
+      // Retry Apply while storage is STILL inaccessible -> MUST NOT send a second unversioned X: null!
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled())
+      await new Promise((r) => setTimeout(r, 20))
+      expect(handoffBodies).toHaveLength(1)
+    } finally {
+      storageSpy.mockRestore()
+      view?.unmount()
+      localStorage.clear()
+    }
+  })
 })

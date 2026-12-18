@@ -58,7 +58,7 @@ const slot = (accountId: string, connectionId: string) => `${accountId}\u0000${c
 
 export function createModelKeyCache(): ModelKeyCache {
   const held = new Map<string, Held>()
-  const latestRevisions = new Map<string, string>()
+  const latestRevisions = new Map<string, { rev: string; kind: 'put' | 'remove' }>()
   const waiters = new Map<string, Set<() => void>>()
   const signOuts = new Map<string, number>()
   const ofAccount = (accountId: string) => [...held.keys()].filter((at) => at.startsWith(`${accountId}\u0000`))
@@ -70,12 +70,19 @@ export function createModelKeyCache(): ModelKeyCache {
     revision?: string,
   ): boolean => {
     const at = slot(accountId, connectionId)
+    const current = latestRevisions.get(at)
     if (revision !== undefined) {
-      const current = latestRevisions.get(at)
-      if (current !== undefined && compareModelKeyRevisions(revision, current) < 0) {
-        return false
+      if (current !== undefined) {
+        const cmp = compareModelKeyRevisions(revision, current.rev)
+        // Reject strictly older puts AND let removals dominate equal-revision conflicts (P4R8-6).
+        if (cmp < 0 || (cmp === 0 && current.kind === 'remove')) {
+          return false
+        }
       }
-      latestRevisions.set(at, revision)
+      latestRevisions.set(at, { rev: revision, kind: 'put' })
+    } else if (current !== undefined && current.kind === 'remove') {
+      // An unversioned stale put cannot resurrect a versioned removal.
+      return false
     }
     held.set(at, { provider: address.provider, baseUrl: address.baseUrl, key })
     for (const wake of [...(waiters.get(at) ?? [])]) wake()
@@ -83,13 +90,18 @@ export function createModelKeyCache(): ModelKeyCache {
   }
   const applyRemove = (accountId: string, connectionId: string, revision?: string): boolean => {
     const at = slot(accountId, connectionId)
-    if (revision !== undefined) {
-      const current = latestRevisions.get(at)
-      if (current !== undefined && compareModelKeyRevisions(revision, current) < 0) {
-        return false
-      }
-      latestRevisions.set(at, revision)
+    const current = latestRevisions.get(at)
+    if (revision === undefined) {
+      // P4R8-8: Unversioned deletion MUST NOT override a versioned server credential.
+      if (current !== undefined) return false
+      held.delete(at)
+      return true
     }
+    if (current !== undefined && compareModelKeyRevisions(revision, current.rev) < 0) {
+      return false
+    }
+    // Equal-revision removal wins over put (P4R8-6) and records kind: 'remove'.
+    latestRevisions.set(at, { rev: revision, kind: 'remove' })
     held.delete(at)
     return true
   }

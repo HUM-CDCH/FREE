@@ -15,6 +15,7 @@ function captureRemovalToken(accountId: string, connectionId: string): ModelKeyR
   return {
     localSaveGen: 0,
     revision: null,
+    observedRevision: null,
     observedRaw: null,
     verifiedAbsent: false,
     queuedAt: Date.now(),
@@ -49,13 +50,22 @@ function readKeysWithRevisions(accountId: string): {
   return { keys: modelKeyStore.storedModelKeys(accountId), revisions: {} }
 }
 
-function reconcileStorage(accountId: string): void {
+function reconcileAndCollectTombstones(accountId: string): string[] {
+  const ids = new Set<string>()
   if (
     Object.hasOwn(modelKeyStore, 'reconcilePendingKeyRemovals') &&
     typeof modelKeyStore.reconcilePendingKeyRemovals === 'function'
   ) {
-    modelKeyStore.reconcilePendingKeyRemovals(accountId)
+    const result = modelKeyStore.reconcilePendingKeyRemovals(accountId)
+    for (const id of result.reconciled) ids.add(id)
   }
+  if (
+    Object.hasOwn(modelKeyStore, 'drainReconciledTombstoneIds') &&
+    typeof modelKeyStore.drainReconciledTombstoneIds === 'function'
+  ) {
+    for (const id of modelKeyStore.drainReconciledTombstoneIds(accountId)) ids.add(id)
+  }
+  return [...ids]
 }
 
 function queueRemovals(
@@ -71,8 +81,26 @@ function queueRemovals(
       removals = new Map<string, ModelKeyRemovalToken>()
       pendingRemovals.set(accountId, removals)
     }
-    if (overwriteExisting || !removals.has(id)) {
+    const existing = removals.get(id)
+    if (!existing) {
       removals.set(id, token)
+    } else if (overwriteExisting) {
+      // P4R8-8: If re-queueing the exact same unresolved removal (e.g. an Apply retry while storage is unreadable),
+      // preserve prior `attempts` & `queuedAt` so retry deferral is never bypassed!
+      const sameRemoval =
+        existing.revision === token.revision &&
+        existing.observedRevision === token.observedRevision &&
+        existing.observedRaw === token.observedRaw
+      removals.set(
+        id,
+        sameRemoval
+          ? {
+              ...token,
+              attempts: Math.max(existing.attempts, token.attempts),
+              queuedAt: Math.min(existing.queuedAt, token.queuedAt),
+            }
+          : token,
+      )
     }
   }
 }
@@ -106,10 +134,18 @@ export function sendModelKeys(accountId: string, removed: readonly string[] = []
 }
 
 async function put(accountId: string): Promise<void> {
-  // P4R6-4: If browser storage recovered after a prior failed local removal, physically delete stale entries now.
-  reconcileStorage(accountId)
-  const rawRemovals = [...(pendingRemovals.get(accountId)?.entries() ?? [])]
+  // P4R6-4 & P4R8-6: Reconcile any earlier failed local removals now that storage may have recovered,
+  // and propagate every newly reconciled tombstone revision to Studio via `PUT /api/model-keys`.
+  const reconciledTombstoneIds = reconcileAndCollectTombstones(accountId)
+  const rawMap = new Map<string, ModelKeyRemovalToken>(pendingRemovals.get(accountId)?.entries() ?? [])
   pendingRemovals.delete(accountId)
+  for (const id of reconciledTombstoneIds) {
+    const tombstoneToken = captureRemovalToken(accountId, id)
+    if (checkRemovalStatus(accountId, id, tombstoneToken) !== 'superseded') {
+      rawMap.set(id, tombstoneToken)
+    }
+  }
+  const rawRemovals = [...rawMap.entries()]
 
   // P4R7-8: Three-state verification ('current' | 'superseded' | 'unavailable'):
   // - 'superseded' -> drop permanently (never erase a newer replacement).

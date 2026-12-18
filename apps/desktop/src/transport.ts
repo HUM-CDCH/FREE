@@ -170,7 +170,11 @@ function configuredModelIdVariants(modelId: unknown): string[] {
 function makeNamedNonMechanismParamRe(extraMechanismAlt?: string, modelId?: string): RegExp {
   const mech = extraMechanismAlt ? `(?:${MECHANISM_NAME_ALT}|(?:${extraMechanismAlt})\\b)` : MECHANISM_NAME_ALT
   const modelVariants = configuredModelIdVariants(modelId)
-  const modelSkipAlt = modelVariants.length ? `|${modelVariants.map(escapeRegExp).join('|')}(?![A-Za-z0-9_.:/@-])` : ''
+  // P4R8-10: Match complete configured model IDs followed by terminal punctuation (`.`, `!`, `?`,
+  // `,`, `;`, whitespace, or EOS) — NEVER treating a trailing period as an identifier continuation!
+  const modelSkipAlt = modelVariants.length
+    ? `|(?:${modelVariants.map(escapeRegExp).join('|')})(?!\\.[A-Za-z0-9_])(?![A-Za-z0-9_:/@-])`
+    : ''
   return new RegExp(
     [
       `\\b(?:unsupported|unknown|unrecognized|invalid|unexpected|disallowed|forbidden)\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|format)\\b(?:\\s*[:=\\-]\\s*|\\s+)(?:(?:the|a|an)\\s+)?(?:value\\b(?:\\s*[:=\\-]\\s*|\\s+))?(?!${mech}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*`,
@@ -182,7 +186,7 @@ function makeNamedNonMechanismParamRe(extraMechanismAlt?: string, modelId?: stri
       `\\b(?:(?:in|inside|for|under|within)\\s+)?(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\s*[:,]\\s*(?:(?:the|a|an)\\s+)?(?!${mech}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|invalid|unknown|unrecognized|disallowed|forbidden|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|cant\\s+be\\s+used)\\b`,
       `\\b(?:response_format|json_schema)\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|keyword)\\s*[:=\\-]\\s*(?:(?:the|a|an)\\s+)?(?!${mech}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*`,
       `\\b(?:response_format|json_schema)(?:\\s+value)?\\s*[:=]\\s*(?:(?:the|a|an)\\s+)?(?:(?<![A-Za-z0-9_$])${KNOWN_SCHEMA_SUBPARAM_ALT}|(?!${mech}|type\\b|format\\b)[A-Za-z_$][A-Za-z0-9_$.-]*\\s*=\\s*[^\\s,.;)]+)`,
-      `\\b(?:with|without|when|where|if|unless|while|for|in|under)\\s+(?:(?:the|a|an)\\s+)?(?!${mech}|models?\\b|streaming\\b|stream\\b|tools?\\b|functions?\\b|${KNOWN_MODEL_FAMILY_ALT}[A-Za-z0-9._-]*:[A-Za-z0-9._-]+|ft:${modelSkipAlt})[A-Za-z_$][A-Za-z0-9_$.-]*\\s*[:=]\\s*[^\\s,.;)]+`,
+      `\\b(?:with|without|when|where|if|unless|while|for|in|under)\\s+(?:(?:the|a|an)\\s+)?(?!${mech}|models?\\b|streaming\\b|stream\\b|tools?\\b|functions?\\b|${KNOWN_MODEL_FAMILY_ALT}[A-Za-z0-9._-]*:[A-Za-z0-9._-]*[A-Za-z0-9_-](?!\\.[A-Za-z0-9_])(?![A-Za-z0-9_:/@-])|ft:${modelSkipAlt})[A-Za-z_$][A-Za-z0-9_$.-]*\\s*[:=]\\s*[^\\s,.;)]+`,
       `\\b(?:with|without|when|where|if|unless|while|for|in|under)\\b(?:[^.;!?\\n]|\\.(?=\\S)){0,80}(?<![A-Za-z0-9_$])${SCHEMA_CONDITIONAL_TERM_ALT}`,
       `\\(\\s*(?:(?:the|a|an)\\s+)?(?!${mech}|type\\b|formats?\\b|models?\\b|streaming\\b|stream\\b|tools?\\b|functions?\\b)[A-Za-z_$][A-Za-z0-9_$.-]*\\s*=\\s*[^\\s,.;)]+`,
       `\\([^()]{0,60}(?<![A-Za-z0-9_$])${PAREN_SCHEMA_TERM_ALT}`,
@@ -283,19 +287,20 @@ function matchesCompleteRefusalClause(sentence: string, refusalRe: RegExp): bool
 
 function matchesAllDiagnosticSentences(
   normalized: string,
-  matchesRefusalClause: (sentence: string) => boolean,
+  matchesPrimaryRefusal: (sentence: string) => boolean,
+  matchesAllowedFollowup?: (sentence: string) => boolean,
 ): boolean {
   const sentences = splitDiagnosticSentences(normalized)
   if (sentences.length === 0) return false
-  let matchedAnyRefusal = false
+  let matchedAnyPrimary = false
   for (const s of sentences) {
-    if (matchesRefusalClause(s)) {
-      matchedAnyRefusal = true
-    } else if (!BENIGN_REFUSAL_FOLLOWUP_RE.test(s)) {
+    if (matchesPrimaryRefusal(s)) {
+      matchedAnyPrimary = true
+    } else if (!BENIGN_REFUSAL_FOLLOWUP_RE.test(s) && !matchesAllowedFollowup?.(s)) {
       return false
     }
   }
-  return matchedAnyRefusal
+  return matchedAnyPrimary
 }
 
 const SCHEMA_SHAPE_RESTRICTION_RE = new RegExp(
@@ -354,10 +359,25 @@ const REFUSAL_SCOPE_TAIL = makeRefusalScopeTail()
 const EXPLICIT_MECHANISM_REFUSAL_RE = makeExplicitMechanismRefusalRe()
 const TOP_LEVEL_CODE_UNSUPPORTED_RE =
   /\b(?:unsupported_parameter|unknown_parameter|unrecognized_parameter)\b/i
-const TOP_LEVEL_PARAM_UNSUPPORTED_RE =
-  /\b(?:unsupported_parameter|unknown_parameter|unrecognized_parameter|(?:this\s+|the\s+)?(?:parameter|field)\s+(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|unknown|unrecognized|not\s+allowed|not\s+permitted)|(?:unsupported|unknown|unrecognized)\s+(?:parameter|field)(?!\s*[:=]?\s*(?!response_format\b|json_schema\b|json_object\b|structured[_\s]outputs?\b|guided_json\b|grammar\b|for\b|with\b|on\b|in\b|by\b)[A-Za-z_]))\b/i
-const ONLY_NON_SCHEMA_MODES_RE =
-  /(?:only\s+(?:supports?\s+)?(?:(?:the\s+)?(?:types?|formats?|modes?|values?)\s+)?(?:text|json_object)(?:\s*(?:,|or|and)\s*(?:text|json_object))*|input\s+should\s+be\s+(?:text|json_object)(?:\s*(?:,|or)\s*(?:text|json_object))*)\b/i
+function makeTopLevelParamUnsupportedRe(modelId?: string): RegExp {
+  const scopeTail = modelId ? makeRefusalScopeTail(modelId) : REFUSAL_SCOPE_TAIL
+  return new RegExp(
+    `\\b(?:unsupported_parameter|unknown_parameter|unrecognized_parameter|(?:this\\s+|the\\s+)?(?:parameter|field)\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|unknown|unrecognized|not\\s+allowed|not\\s+permitted)|(?:unsupported|unknown|unrecognized)\\s+(?:parameter|field)(?!\\s*[:=]?\\s*(?!response_format\\b|json_schema\\b|json_object\\b|structured[_\\s]outputs?\\b|guided_json\\b|grammar\\b|for\\b|with\\b|on\\b|in\\b|by\\b)[A-Za-z_]))(?:${CLAUSE_END_STRICT}|${scopeTail})`,
+    'i',
+  )
+}
+const TOP_LEVEL_PARAM_UNSUPPORTED_RE = makeTopLevelParamUnsupportedRe()
+// P4R8-9: Require a genuine mode-list refusal clause (never matching bare substring "only text"
+// inside property validation complaints such as "Property check may contain only text values.").
+function makeOnlyNonSchemaModesRe(modelId?: string): RegExp {
+  const scopeTail = modelId ? makeRefusalScopeTail(modelId) : REFUSAL_SCOPE_TAIL
+  const modeList = '(?:text|json_object)(?:\\s*(?:,|or|and)\\s*(?:text|json_object))*'
+  return new RegExp(
+    `(?:only\\s+(?:supports?|allows?)\\s+(?:(?:the\\s+)?(?:types?|formats?|modes?|values?)\\s+)?${modeList}|(?:allowed|supported|valid)\\s+(?:types?|formats?|modes?|values?)\\s*(?:are|is|:)\\s*(?:only\\s+)?${modeList}|(?:only\\s+(?:the\\s+)?(?:types?|formats?|modes?|values?)\\s+)?${modeList}\\s+(?:is|are)\\s+(?:supported|allowed|valid)|input\\s+should\\s+be\\s+(?:only\\s+)?${modeList})(?:${CLAUSE_END_STRICT}|${scopeTail})`,
+    'i',
+  )
+}
+const ONLY_NON_SCHEMA_MODES_RE = makeOnlyNonSchemaModesRe()
 const EXTRA_FORBIDDEN_RE = /\b(?:extra_forbidden|extra\s+inputs?\s+are\s+not\s+permitted)\b/i
 const EXTRA_KWARGS_NAME_RE = /\b(?:truncate|chat_template_kwargs|enable_thinking)\b/i
 const EXTRA_KWARGS_PARAM_RE = /\b(?:truncate|chat_template_kwargs|enable_thinking)\b(?!["']?\s*:)/i
@@ -388,29 +408,54 @@ function isExplicitStructuredOutputRefusal(
     return false
   }
   const refusalRe = validModelId ? makeExplicitMechanismRefusalRe(validModelId) : EXPLICIT_MECHANISM_REFUSAL_RE
+  const onlyModesRe = validModelId ? makeOnlyNonSchemaModesRe(validModelId) : ONLY_NON_SCHEMA_MODES_RE
+  // P4R8-9: Primary branch ALWAYS requires at least one complete refusal explicitly naming the
+  // structured-output mechanism; `onlyModesRe` is allowed only as an explanatory follow-up sentence
+  // here (NEVER authorizing fallback standalone without explicit structured-output context!).
   if (
     matchesAllDiagnosticSentences(
       normalizedMsg,
-      (s) => matchesCompleteRefusalClause(s, refusalRe) || ONLY_NON_SCHEMA_MODES_RE.test(s),
+      (s) => matchesCompleteRefusalClause(s, refusalRe),
+      (s) => matchesCompleteRefusalClause(s, onlyModesRe),
+    )
+  ) {
+    return true
+  }
+  if (TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc)) {
+    const paramUnsupportedRe = validModelId ? makeTopLevelParamUnsupportedRe(validModelId) : TOP_LEVEL_PARAM_UNSUPPORTED_RE
+    if (
+      matchesAllDiagnosticSentences(
+        normalizedMsg,
+        (s) => matchesCompleteRefusalClause(s, paramUnsupportedRe),
+        (s) => matchesCompleteRefusalClause(s, onlyModesRe),
+      )
+    ) {
+      return true
+    }
+    if (
+      TOP_LEVEL_CODE_UNSUPPORTED_RE.test(normalizedCode) &&
+      (!normalizedMsg.trim() ||
+        matchesAllDiagnosticSentences(
+          normalizedMsg,
+          (s) => matchesCompleteRefusalClause(s, paramUnsupportedRe) || matchesCompleteRefusalClause(s, onlyModesRe),
+        ))
+    ) {
+      return true
+    }
+  }
+  if (
+    (TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc) || STRUCTURED_OUTPUT_PARAM_RE.test(messageText)) &&
+    matchesAllDiagnosticSentences(
+      normalizedMsg,
+      (s) => matchesCompleteRefusalClause(s, onlyModesRe),
     )
   ) {
     return true
   }
   if (
-    TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc) &&
-    (TOP_LEVEL_PARAM_UNSUPPORTED_RE.test(normalizedMsg) || TOP_LEVEL_CODE_UNSUPPORTED_RE.test(normalizedCode))
-  ) {
-    return true
-  }
-  if (
-    ONLY_NON_SCHEMA_MODES_RE.test(normalizedMsg) &&
-    (TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc) || STRUCTURED_OUTPUT_PARAM_RE.test(messageText))
-  ) {
-    return true
-  }
-  if (
     TOP_LEVEL_EXTRA_FORBIDDEN_PATH_RE.test(paramOrLoc) &&
-    (EXTRA_FORBIDDEN_RE.test(normalizedMsg) || EXTRA_FORBIDDEN_RE.test(normalizedCode))
+    (EXTRA_FORBIDDEN_RE.test(normalizedCode) ||
+      matchesAllDiagnosticSentences(normalizedMsg, (s) => matchesCompleteRefusalClause(s, EXTRA_FORBIDDEN_RE)))
   ) {
     return true
   }

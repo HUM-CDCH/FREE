@@ -24,6 +24,7 @@ const MAX_CATALOG_STAGE_RESERVE = Math.max(
 
 type SelectionTargetMeta = {
   id?: string
+  name?: string
   model?: string
   provider?: string
   baseUrl?: string
@@ -49,7 +50,14 @@ function keyOfSelectionTarget(target: SelectionTargetMeta | null | undefined): s
 
 function labelOfHistoricalTarget(target: SelectionTargetMeta | null | undefined, fallbackKey: string): string {
   if (!target) return fallbackKey
-  const parts = [target.model || target.id, target.baseUrl].filter(Boolean)
+  const shortId = target.id?.trim() ? `#${target.id.trim().slice(0, 8)}` : ''
+  const trimmedName = target.name?.trim() || ''
+  const account = trimmedName
+    ? (shortId ? `${trimmedName} (${shortId})` : trimmedName)
+    : shortId
+      ? `Connection (${shortId})`
+      : ''
+  const parts = [account, target.model, target.baseUrl].filter(Boolean)
   return parts.length > 0 ? `${parts.join(' · ')} (current run)` : fallbackKey
 }
 

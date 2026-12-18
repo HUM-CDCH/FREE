@@ -169,6 +169,7 @@ const appendSchemaRevisionParams = z.strictObject({
 const expectedTargetSchema = pinnedTarget.extend({
   credential: z.enum(['none', 'session', 'remembered', 'forgotten']),
 })
+const expectedCredentialGenerationsSchema = z.record(uuid, z.int().nonnegative())
 const generateSchemaParams = z.strictObject({
   projectId: uuid,
   sourceRevisionIds: z.array(uuid).min(1).max(5),
@@ -179,6 +180,7 @@ const generateSchemaParams = z.strictObject({
   generateToken: uuid.optional(),
   expectedTarget: expectedTargetSchema.nullish(),
   expectedExtractTarget: expectedTargetSchema.nullish(),
+  expectedCredentialGenerations: expectedCredentialGenerationsSchema.optional(),
   operationId: uuid,
 })
 const schemaChatParams = z.strictObject({
@@ -194,6 +196,7 @@ const schemaChatParams = z.strictObject({
   expectedSchemaTarget: expectedTargetSchema.nullish(),
   expectedExtractTarget: expectedTargetSchema.nullish(),
   expectedReasoningTarget: expectedTargetSchema.nullish(),
+  expectedCredentialGenerations: expectedCredentialGenerationsSchema.optional(),
   operationId: uuid,
 })
 const editSchemaParams = z.strictObject({
@@ -210,6 +213,7 @@ const editSchemaParams = z.strictObject({
   expectedSchemaTarget: expectedTargetSchema.nullish(),
   expectedExtractTarget: expectedTargetSchema.nullish(),
   expectedReasoningTarget: expectedTargetSchema.nullish(),
+  expectedCredentialGenerations: expectedCredentialGenerationsSchema.optional(),
   operationId: uuid,
 })
 const proposeCorrectionsParams = z.strictObject({
@@ -223,6 +227,7 @@ const proposeCorrectionsParams = z.strictObject({
   expectedTarget: expectedTargetSchema.nullish(),
   expectedSchemaTarget: expectedTargetSchema.nullish(),
   expectedExtractTarget: expectedTargetSchema.nullish(),
+  expectedCredentialGenerations: expectedCredentialGenerationsSchema.optional(),
   operationId: uuid,
 })
 const previewSchemaImportParams = z.strictObject({
@@ -697,10 +702,22 @@ export class Workspace {
     }
   }
 
-  private captureCredentialGenerations(targets: ReadonlyArray<Target | undefined>): Record<string, number> {
-    const out: Record<string, number> = {}
+  private captureCredentialGenerations(
+    targets: ReadonlyArray<Target | undefined>,
+    clientExpected?: Readonly<Record<string, number>>,
+  ): Record<string, number> {
+    if (clientExpected) {
+      this.assertCredentialGenerations(clientExpected)
+    }
+    const out: Record<string, number> = clientExpected ? { ...clientExpected } : {}
     for (const t of targets) {
-      if (t) out[t.id] = this.connections.credentialGeneration(t.id)
+      if (t) {
+        const liveGen = this.connections.credentialGeneration(t.id)
+        if (out[t.id] !== undefined && out[t.id] !== liveGen) {
+          throw Error('connection_changed')
+        }
+        out[t.id] = liveGen
+      }
     }
     return out
   }
@@ -1457,12 +1474,19 @@ export class Workspace {
       }) : []
     const targets = connections.list()
     const connectionRecords = connections.listConnections()
+    const credentialGenerations: Record<string, number> = {}
+    for (const conn of connectionRecords) {
+      if (conn.state === 'active') {
+        credentialGenerations[conn.id] = connections.credentialGeneration(conn.id)
+      }
+    }
     const modelInventory = this.preparation?.inventory() ?? []
     const preferences = this.readPreferences(modelInventory)
     const extractionSettings = this.readExtractionSettings()
     return {
       ...directory(q.db), projectId, jobs, active: this.active(), connections: targets,
       connectionRecords,
+      credentialGenerations,
       routes: connections.listRoutes(),
       keyStates: connections.keyStates(connectionRecords),
       extractionSettings,
@@ -1749,6 +1773,9 @@ export class Workspace {
         if (p.expectedExtractTarget !== undefined && !isDeepStrictEqual(liveExtractTarget ?? null, p.expectedExtractTarget)) {
           throw Error('connection_changed')
         }
+        if (p.expectedCredentialGenerations) {
+          this.assertCredentialGenerations(p.expectedCredentialGenerations)
+        }
         let expectedSchemaTarget: Target | undefined
         let expectedSchemaConfig: ModelConfig | undefined
         let expectedCodexAccountFingerprint: string | undefined
@@ -1785,8 +1812,11 @@ export class Workspace {
           expectedSchemaTarget = liveSchemaTarget
         }
         const expectedTargets = { schema: expectedSchemaTarget }
-        // P4R6-2: Capture participating connection credential generations & session snapshots synchronously BEFORE any async screening/auth.
-        const expectedCredentialGenerations = this.captureCredentialGenerations([expectedSchemaTarget])
+        // P4R6-2 + P4R8-1: Capture & validate participating connection credential generations (including client pre-autosave expectations) synchronously BEFORE any async screening/auth.
+        const expectedCredentialGenerations = this.captureCredentialGenerations(
+          [expectedSchemaTarget],
+          p.expectedCredentialGenerations,
+        )
         if (!expectedSchemaConfig && expectedSchemaTarget?.credential === 'session') {
           expectedSchemaConfig = connections.snapshotConfig(expectedSchemaTarget)
         }
@@ -1842,19 +1872,25 @@ export class Workspace {
         if (p.expectedReasoningTarget !== undefined && !isDeepStrictEqual(liveReasoningTarget ?? null, p.expectedReasoningTarget)) {
           throw Error('connection_changed')
         }
+        if (p.expectedCredentialGenerations) {
+          this.assertCredentialGenerations(p.expectedCredentialGenerations)
+        }
         const expectedTargets = {
           chat: liveChatTarget,
           schema: liveSchemaTarget,
           extract: liveExtractTarget,
           reasoning: liveReasoningTarget,
         }
-        // P4R6-2: Capture participating connection credential generations & session snapshots synchronously BEFORE any async screening/auth.
-        const expectedCredentialGenerations = this.captureCredentialGenerations([
-          liveChatTarget,
-          liveSchemaTarget,
-          liveExtractTarget,
-          liveReasoningTarget,
-        ])
+        // P4R6-2 + P4R8-1: Capture & validate participating connection credential generations (including client pre-autosave expectations) synchronously BEFORE any async screening/auth.
+        const expectedCredentialGenerations = this.captureCredentialGenerations(
+          [
+            liveChatTarget,
+            liveSchemaTarget,
+            liveExtractTarget,
+            liveReasoningTarget,
+          ],
+          p.expectedCredentialGenerations,
+        )
         const preChatConfig = liveChatTarget?.credential === 'session' ? connections.snapshotConfig(liveChatTarget) : undefined
         const preSchemaConfig = liveSchemaTarget?.credential === 'session' ? connections.snapshotConfig(liveSchemaTarget) : undefined
         const preExtractConfig = liveExtractTarget?.credential === 'session' ? connections.snapshotConfig(liveExtractTarget) : undefined
@@ -1933,6 +1969,9 @@ export class Workspace {
         if (p.expectedReasoningTarget !== undefined && !isDeepStrictEqual(liveReasoningTarget ?? null, p.expectedReasoningTarget)) {
           throw Error('connection_changed')
         }
+        if (p.expectedCredentialGenerations) {
+          this.assertCredentialGenerations(p.expectedCredentialGenerations)
+        }
         let expectedSchemaTarget: Target | undefined
         let expectedSchemaConfig: ModelConfig | undefined
         let expectedCodexAccountFingerprint: string | undefined
@@ -1971,11 +2010,12 @@ export class Workspace {
         const expectedTargets = p.direct
           ? { schema: expectedSchemaTarget }
           : { chat: liveChatTarget, schema: expectedSchemaTarget, extract: liveExtractTarget, reasoning: liveReasoningTarget }
-        // P4R6-2: Capture participating connection credential generations & session snapshots synchronously BEFORE any async screening/auth.
+        // P4R6-2 + P4R8-1: Capture & validate participating connection credential generations (including client pre-autosave expectations) synchronously BEFORE any async screening/auth.
         const expectedCredentialGenerations = this.captureCredentialGenerations(
           p.direct
             ? [expectedSchemaTarget]
             : [liveChatTarget, expectedSchemaTarget, liveExtractTarget, liveReasoningTarget],
+          p.expectedCredentialGenerations,
         )
         const preChatConfig = !p.direct && liveChatTarget?.credential === 'session' ? connections.snapshotConfig(liveChatTarget) : undefined
         const preSchemaConfig =
@@ -2051,6 +2091,9 @@ export class Workspace {
         if (p.expectedExtractTarget !== undefined && !isDeepStrictEqual(liveExtractTarget ?? null, p.expectedExtractTarget)) {
           throw Error('connection_changed')
         }
+        if (p.expectedCredentialGenerations) {
+          this.assertCredentialGenerations(p.expectedCredentialGenerations)
+        }
         let expectedChatTarget: Target | undefined
         let expectedChatConfig: ModelConfig | undefined
         let expectedSchemaTarget: Target | undefined
@@ -2092,8 +2135,11 @@ export class Workspace {
           expectedSchemaTarget = liveSchemaTarget
         }
         const expectedTargets = { chat: expectedChatTarget, schema: expectedSchemaTarget }
-        // P4R6-2: Capture participating connection credential generations & session snapshots synchronously BEFORE any async screening/auth.
-        const expectedCredentialGenerations = this.captureCredentialGenerations([expectedChatTarget, expectedSchemaTarget])
+        // P4R6-2 + P4R8-1: Capture & validate participating connection credential generations (including client pre-autosave expectations) synchronously BEFORE any async screening/auth.
+        const expectedCredentialGenerations = this.captureCredentialGenerations(
+          [expectedChatTarget, expectedSchemaTarget],
+          p.expectedCredentialGenerations,
+        )
         if (!expectedChatConfig && expectedChatTarget?.credential === 'session') {
           expectedChatConfig = connections.snapshotConfig(expectedChatTarget)
         }

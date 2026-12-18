@@ -74,6 +74,7 @@ import {
   explain,
   explainDesktopError,
   extractDestinations,
+  formatConnectionIdentity,
   hasOpenJob,
   jobControls,
   providers,
@@ -83,6 +84,7 @@ import {
   type DesktopJobSummary,
   type DesktopSchemaRecord,
   type DesktopWorkspaceState,
+  type NamedConnectionRecord,
   type Work,
 } from './session.ts'
 import SetupWizard from './SetupWizard.tsx'
@@ -1318,15 +1320,30 @@ export function buildBatchConsentSummary(
   }
 }
 
-function formatDestinationPair(fields: Target, reasoning?: Target): readonly (readonly [string, string])[] {
+function formatDestinationPair(
+  fields: Target,
+  reasoning?: Target,
+  connectionRecords?: readonly NamedConnectionRecord[] | null,
+): readonly (readonly [string, string])[] {
+  const fieldsAccount = formatConnectionIdentity(
+    fields.id,
+    connectionRecords,
+    (fields as Target & { name?: string }).name,
+  )
   const distinctReasoning = distinctReasoningTarget(fields, reasoning)
   if (distinctReasoning) {
+    const reasoningAccount = formatConnectionIdentity(
+      distinctReasoning.id,
+      connectionRecords,
+      (distinctReasoning as Target & { name?: string }).name,
+    )
     return [
-      ['Field values', `${providers[fields.provider]} · ${fields.model} · ${fields.baseUrl}`] as const,
-      ['Reasoning', `${providers[distinctReasoning.provider]} · ${distinctReasoning.model} · ${distinctReasoning.baseUrl}`] as const,
+      ['Field values', [fieldsAccount, providers[fields.provider], fields.model, fields.baseUrl].filter(Boolean).join(' · ')] as const,
+      ['Reasoning', [reasoningAccount, providers[distinctReasoning.provider], distinctReasoning.model, distinctReasoning.baseUrl].filter(Boolean).join(' · ')] as const,
     ]
   }
   return [
+    ...(fieldsAccount ? [['Connection', fieldsAccount] as const] : []),
     ['Provider', providers[fields.provider]] as const,
     ['Model', fields.model] as const,
     ['Destination', fields.baseUrl] as const,
@@ -1337,13 +1354,17 @@ export function BatchConsentDialog({
   summary,
   currentTarget,
   currentReasoningTarget,
+  connectionRecords: connectionRecordsProp,
   onResolve,
 }: {
   summary: BatchConsentSummary
   currentTarget: Target | undefined
   currentReasoningTarget?: Target | undefined
+  connectionRecords?: readonly NamedConnectionRecord[] | null
   onResolve: (result: BatchConsentResolution) => void
 }) {
+  const { data: sessionData } = useSession()
+  const connectionRecords = connectionRecordsProp ?? sessionData?.connectionRecords
   const [confirmedUnknown, setConfirmedUnknown] = useState(false)
   const [switchToCurrentTarget, setSwitchToCurrentTarget] = useState(false)
   const showMixedDestinations =
@@ -1373,9 +1394,23 @@ export function BatchConsentDialog({
   const remainingCount = summary.names.length - shownNames.length
   const destinationDetails: readonly (readonly [string, string])[] = showMixedDestinations
     ? summary.destinations.map((dest, index) => {
-        const base = `${providers[dest.target.provider]} · ${dest.target.model} · ${dest.target.baseUrl}`
+        const baseAccount = formatConnectionIdentity(
+          dest.target.id,
+          connectionRecords,
+          (dest.target as Target & { name?: string }).name,
+        )
+        const base = [baseAccount, providers[dest.target.provider], dest.target.model, dest.target.baseUrl]
+          .filter(Boolean)
+          .join(' · ')
+        const reasoningAccount = dest.reasoningTarget
+          ? formatConnectionIdentity(
+              dest.reasoningTarget.id,
+              connectionRecords,
+              (dest.reasoningTarget as Target & { name?: string }).name,
+            )
+          : ''
         const dual = dest.reasoningTarget
-          ? ` | Reasoning: ${providers[dest.reasoningTarget.provider]} · ${dest.reasoningTarget.model} · ${dest.reasoningTarget.baseUrl}`
+          ? ` | Reasoning: ${[reasoningAccount, providers[dest.reasoningTarget.provider], dest.reasoningTarget.model, dest.reasoningTarget.baseUrl].filter(Boolean).join(' · ')}`
           : ''
         return [
           `Destination ${index + 1} (${dest.count} ${dest.count === 1 ? 'doc' : 'docs'})`,
@@ -1383,7 +1418,7 @@ export function BatchConsentDialog({
         ] as const
       })
     : target
-      ? formatDestinationPair(target, reasoningTarget)
+      ? formatDestinationPair(target, reasoningTarget, connectionRecords)
       : []
 
   return (
@@ -1587,7 +1622,7 @@ export function Consent({
     <ChatStep title="Extraction model"
       detail={[
         ...(template ? [['Template', template] as const] : []),
-        ...formatDestinationPair(target, reasoningTarget),
+        ...formatDestinationPair(target, reasoningTarget, data.connectionRecords),
       ]}
       error={changed ? explain('connection_changed') : resumeError || undefined}>
       <strong>{send.description}</strong>

@@ -2499,3 +2499,180 @@ test('P4R4-3, P4R4-7, P4R4-13 & P4R4-15: shared URL canonicalizer preserves %3B,
     dom.cleanup()
   }
 })
+
+test('P4R8-11: Change inputs, Resume confirmation, Batch consent, and Saved connections distinguish separate named OpenAI accounts on identical model/endpoint', async () => {
+  const PERSONAL_ID = 'aaaaaaaa-1111-4111-8111-111111111101'
+  const LAB_ID = 'bbbbbbbb-2222-4222-8222-222222222202'
+  const DUP_A_ID = 'cccccccc-3333-4333-8333-333333333303'
+  const DUP_B_ID = 'dddddddd-4444-4444-8444-444444444404'
+  const HISTORICAL_ID = 'eeeeeeee-5555-4555-8555-555555555505'
+  const personalTarget: Target = {
+    id: PERSONAL_ID,
+    provider: 'openai',
+    model: 'gpt-4.1',
+    baseUrl: 'https://api.openai.com/v1',
+    contextTokens: 128000,
+    maxTokens: 16384,
+    credential: 'remembered',
+  }
+  const labTarget: Target = {
+    id: LAB_ID,
+    provider: 'openai',
+    model: 'gpt-4.1',
+    baseUrl: 'https://api.openai.com/v1',
+    contextTokens: 128000,
+    maxTokens: 16384,
+    credential: 'remembered',
+  }
+  const ws: DesktopWorkspaceState = {
+    projects: [{ id: PROJECT_ID, name: 'Test Project' }],
+    projectId: PROJECT_ID,
+    projectSources: [{ id: SRC_REV_1, documentId: DOC_1, name: 'folio-01.pdf', pages: 2, ocr: false }],
+    sources: [{ id: SRC_REV_1, documentId: DOC_1, name: 'folio-01.pdf', pages: 2, ocr: false }],
+    schemas: [],
+    extractionSchemas: [],
+    jobs: [],
+    active: 0,
+    connections: [personalTarget, labTarget],
+    connectionRecords: [
+      { id: PERSONAL_ID, name: 'Personal', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
+      { id: LAB_ID, name: 'Lab', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
+    ],
+    routes: { interaction: null, schemaSuggestion: null },
+    keyStates: {},
+    extractionSettings: {},
+    sessionMissing: [],
+    preparation: null,
+    cuda: null,
+    codexRuntime: null,
+    modelInventory: [],
+    preferences: { ocrModel: 'surya', layoutModel: 'doclayout', useLocalOcr: false },
+    roles: { chat: personalTarget, schema: personalTarget, extract: labTarget, fields: labTarget, reasoning: undefined },
+    effectiveRoles: { chat: PERSONAL_ID, schema: PERSONAL_ID, extract: LAB_ID },
+  }
+
+  // 1. Change inputs model listing distinguishes Personal vs Lab on identical OpenAI gpt-4.1!
+  const listing = buildDesktopExtractionModelListing(ws)
+  assert.ok(listing)
+  const repos = listing.models.map(m => m.repo)
+  assert.ok(repos.some(r => r.includes('Personal') && r.includes('gpt-4.1')), `Expected Personal label, got ${JSON.stringify(repos)}`)
+  assert.ok(repos.some(r => r.includes('Lab') && r.includes('gpt-4.1')), `Expected Lab label, got ${JSON.stringify(repos)}`)
+  assert.notEqual(repos[0], repos[1], 'Separate named accounts MUST produce distinct Change inputs choice labels')
+
+  // 2. Duplicate connection names are disambiguated with short stable IDs (#cccccccc vs #dddddddd).
+  const dupListing = buildDesktopExtractionModelListing({
+    ...ws,
+    connections: [
+      { ...personalTarget, id: DUP_A_ID },
+      { ...labTarget, id: DUP_B_ID },
+    ],
+    connectionRecords: [
+      { id: DUP_A_ID, name: 'OpenAI', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
+      { id: DUP_B_ID, name: 'OpenAI', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
+    ],
+    roles: { fields: { ...personalTarget, id: DUP_A_ID } },
+  })
+  assert.ok(dupListing)
+  assert.match(dupListing.models[0]!.repo, /OpenAI \(#cccccccc\)/)
+  assert.match(dupListing.models[1]!.repo, /OpenAI \(#dddddddd\)/)
+
+  // 3. Resume confirmation (Consent), BatchConsentDialog, and SavedConnectionsSection / RoleAssignmentsSection show Personal vs Lab (and #eeeeeeee for historical)!
+  const dom = await setupJsdom()
+  const root = dom.createRoot(dom.container)
+  try {
+    const pausedJob: DesktopJobSummary = {
+      id: JOB_1,
+      state: 'paused',
+      intent: 'PAUSE',
+      controlVersion: 2,
+      version: 1,
+      total: 1,
+      done: 0,
+      failed: 0,
+      unknown: 0,
+      saved: 0,
+      reviewed: false,
+      inputs: {
+        mode: 'single',
+        projectId: PROJECT_ID,
+        schemaRevisionId: REV_1,
+        sourceRevisionId: SRC_REV_1,
+        sourceName: 'folio-01.pdf',
+        target: personalTarget,
+      },
+    }
+    const send = buildResumeConsentSend(pausedJob, ws.schemas, ws.extractionSchemas)
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          { value: { data: ws, work: async () => true, busy: '', error: '', notice: '', connect: () => {} } },
+          React.createElement(Consent, { send, close: () => {}, callResume: async () => {} }),
+        ),
+      )
+    })
+    await flushTicks(3)
+    assert.match(dom.container.textContent ?? '', /Connection/)
+    assert.match(dom.container.textContent ?? '', /Personal/)
+
+    // Switching to live connection (Lab) updates confirmation summary from Personal -> Lab!
+    const switchCb = dom.container.querySelector('input[type="checkbox"]') as HTMLInputElement
+    assert.ok(switchCb)
+    await act(async () => { switchCb.click() })
+    await flushTicks(2)
+    assert.match(dom.container.textContent ?? '', /Lab/)
+
+    // BatchConsentDialog with mixed Personal vs removed historical connection (#eeeeeeee) shows both clearly!
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          { value: { data: ws, work: async () => true, busy: '', error: '', notice: '', connect: () => {} } },
+          React.createElement(BatchConsentDialog, {
+            summary: {
+              kind: 'resume',
+              title: 'Confirm batch resume',
+              confirmLabel: 'Resume batch',
+              target: personalTarget,
+              destinations: [
+                { target: personalTarget, count: 1, isCurrent: false, recoverable: true },
+                { target: { ...labTarget, id: HISTORICAL_ID }, count: 1, isCurrent: false, recoverable: false },
+              ],
+              templateLabel: 'Template v1',
+              names: ['a.pdf', 'b.pdf'],
+              totalUnknown: 0,
+              mismatchedCount: 2,
+              unrecoverableOriginalCount: 1,
+              resumableJobIds: [JOB_1],
+              resumableJobs: [],
+              batchId: BATCH_1,
+            },
+            currentTarget: labTarget,
+            onResolve: () => {},
+          }),
+        ),
+      )
+    })
+    await flushTicks(3)
+    assert.match(dom.container.textContent ?? '', /Personal/)
+    assert.match(dom.container.textContent ?? '', /#eeeeeeee/)
+
+    // SavedConnectionsSection & RoleAssignmentsSection display Personal and Lab names!
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          { value: { data: ws, work: async () => true, busy: '', error: '', notice: '', connect: () => {} } },
+          React.createElement('div', null, React.createElement(RoleAssignmentsSection), React.createElement(SavedConnectionsSection)),
+        ),
+      )
+    })
+    await flushTicks(3)
+    const headings = [...dom.container.querySelectorAll('h4')].map(h => h.textContent ?? '')
+    assert.ok(headings.some(h => h.includes('Personal') && h.includes('gpt-4.1')), `Expected Personal heading, got ${JSON.stringify(headings)}`)
+    assert.ok(headings.some(h => h.includes('Lab') && h.includes('gpt-4.1')), `Expected Lab heading, got ${JSON.stringify(headings)}`)
+  } finally {
+    await act(async () => { root.unmount() })
+    dom.cleanup()
+  }
+})

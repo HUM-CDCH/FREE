@@ -252,12 +252,15 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
     setError(null)
     try {
       const { keys, removedKeys, retryRemovedKeys } = editor.buildApplyKeys(draft)
+      const retryOnly =
+        !editor.hasDraftChanges && keys.length === 0 && removedKeys.length === 0 && retryRemovedKeys.length > 0
       const useRouteMode = capabilities?.extractionRouteMode === 'connections'
       const rawResult = await api.apply({
         config: draft,
         keys,
         removedKeys,
         ...(retryRemovedKeys.length > 0 ? { retryRemovedKeys } : {}),
+        ...(retryOnly ? { retryOnly: true } : {}),
         ocrModel: draft.ingestionModels.ocr ?? null,
         ...(useRouteMode ? { extractionRoutes: editor.extractionRoutes } : {}),
         ...(configRevision !== undefined ? { expectedConfigRevision: configRevision } : {}),

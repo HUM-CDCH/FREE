@@ -12,6 +12,7 @@ import {
   removeModelKey,
   retainModelKeys,
   saveModelKey,
+  saveModelKeyDetailed,
   storedModelKeys,
 } from './modelKeyStore'
 
@@ -296,7 +297,7 @@ describe('model key store', () => {
     })
 
     // 4. Tab A's stale suppression and pending removal for X auto-clear because Tab B wrote a newer verified revision.
-    expect(reconcilePendingKeyRemovals(ACCOUNT)).toEqual({ reconciled: [], remaining: [] })
+    expect(reconcilePendingKeyRemovals(ACCOUNT)).toEqual({ reconciled: [], remaining: [], superseded: [ID_X] })
     expect(getPendingKeyRemovals(ACCOUNT)).toEqual([])
     expect(isModelKeySuppressed(ACCOUNT, ID_X)).toBe(false)
     expect(modelKeyFor(ACCOUNT, connX)).toBe('sk-replacement-X')
@@ -385,5 +386,79 @@ describe('model key store', () => {
     expect(removedKeys).not.toContain(slotX)
     expect(modelKeyFor(ACCOUNT, connX)).toBe('sk-fresh-X')
     expect(modelKeyFor(ACCOUNT, connY)).toBeNull()
+  })
+
+  it('P4R8-4: failed saveModelKey readback seeing another tab replacement never deletes or tombstones that replacement', async () => {
+    const slotX = modelKeyStorageSlot(ACCOUNT, ID)
+    expect(saveModelKey(ACCOUNT, connection, 'sk-existing-X')).toBe(true)
+
+    vi.resetModules()
+    const tabB = await import('./modelKeyStore')
+
+    const origSetItem = Storage.prototype.setItem
+    let raced = false
+    const setSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
+      origSetItem.call(this, k, v)
+      // Simulate Tab B committing and verifying its own replacement right before Tab A reads back!
+      if (!raced && k === slotX && v.includes('sk-tab-a-replacement')) {
+        raced = true
+        expect(tabB.saveModelKey(ACCOUNT, connection, 'sk-tab-b-winner')).toBe(true)
+      }
+    })
+    try {
+      expect(saveModelKeyDetailed(ACCOUNT, connection, 'sk-tab-a-replacement')).toBe('superseded')
+    } finally {
+      setSpy.mockRestore()
+    }
+    expect(raced).toBe(true)
+    // Tab B's replacement MUST stay intact in storage, unsuppressed, with zero tombstone written!
+    expect(localStorage.getItem(slotX)).toContain('sk-tab-b-winner')
+    expect(isModelKeySuppressed(ACCOUNT, ID)).toBe(false)
+    expect(modelKeyFor(ACCOUNT, connection)).toBe('sk-tab-b-winner')
+    expect(tabB.modelKeyFor(ACCOUNT, connection)).toBe('sk-tab-b-winner')
+  })
+
+  it('P4R8-5: saving an unrelated credential Y never migrates or resurrects a legacy v1 credential X deleted by another tab', async () => {
+    const ID_X = ID
+    const ID_Y = '22222222-2222-4222-8222-222222222222'
+    const connX = connection
+    const connY = { ...connection, id: ID_Y, baseUrl: BASE_B }
+    const slotX = modelKeyStorageSlot(ACCOUNT, ID_X)
+    const legacyKey = `free.modelKeys.v1:${ACCOUNT}`
+
+    // Seed legacy v1 blob holding X only.
+    localStorage.setItem(
+      legacyKey,
+      JSON.stringify({
+        [ID_X]: { provider: 'openai-compatible', baseUrl: BASE_A, key: 'sk-legacy-X' },
+      }),
+    )
+
+    vi.resetModules()
+    const tabB = await import('./modelKeyStore')
+
+    // Interleave Tab B deleting legacy X (writing v2 tombstone) during Tab A's saveModelKey(Y).
+    const origGetItem = Storage.prototype.getItem
+    let deletedByTabB = false
+    const getSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, k: string) {
+      const value = origGetItem.call(this, k)
+      if (!deletedByTabB && k === slotX) {
+        deletedByTabB = true
+        expect(tabB.removeModelKey(ACCOUNT, ID_X)).toBe(true)
+      }
+      return value
+    })
+    try {
+      expect(saveModelKey(ACCOUNT, connY, 'sk-new-Y')).toBe(true)
+    } finally {
+      getSpy.mockRestore()
+    }
+    // Even if Tab B deletes X right after saveModelKey(Y), saveModelKey(Y) MUST NEVER write to slotX!
+    if (!deletedByTabB) expect(tabB.removeModelKey(ACCOUNT, ID_X)).toBe(true)
+    expect(localStorage.getItem(slotX)).not.toContain('sk-legacy-X')
+    expect(JSON.parse(localStorage.getItem(slotX)!)).toMatchObject({ kind: 'tombstone' })
+    expect(modelKeyFor(ACCOUNT, connX)).toBeNull()
+    expect(tabB.modelKeyFor(ACCOUNT, connX)).toBeNull()
+    expect(modelKeyFor(ACCOUNT, connY)).toBe('sk-new-Y')
   })
 })

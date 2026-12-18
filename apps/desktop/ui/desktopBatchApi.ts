@@ -137,6 +137,7 @@ function createBatchPreparationChatTransport(
     getSchemaTarget: () => getTargets().schema,
     getExtractTarget: () => getTargets().extract,
     getReasoningTarget: () => getTargets().reasoning,
+    getCredentialGenerations: () => getWorkspace?.()?.credentialGenerations,
     invoke,
   })
   return {
@@ -162,6 +163,7 @@ function createBatchPreparationChatTransport(
         getSchemaTarget: () => getTargets().schema,
         getExtractTarget: () => getTargets().extract,
         getReasoningTarget: () => getTargets().reasoning,
+        getCredentialGenerations: () => getWorkspace?.()?.credentialGenerations,
         invoke,
       })
       return bound.edit(
