@@ -4,7 +4,11 @@ import { adaptedCorrection, correctionSourceContext, correctionValueFits, fieldM
 import type { SchemaNode } from './schema.js'
 import sourceFixture from '../../../apps/studio/src/assets/parsed_document.v2.json' with {type:'json'}
 import { decodeParsedDocument } from './parsed-document.js'
-import { durableValueSchema, type DurableValue } from './durable-contract.js'
+import { durableCellApprovalSchema, durableCorrectionSchema, durableValueSchema, type DurableValue } from './durable-contract.js'
+import {
+  cellDecision, feedbackCompatibility, historyReading, historyRevisions, projectReviewPage,
+  reviewCandidate, reviewComplete, valueDecision, valueHistoryWindow,
+} from './durable-review.js'
 
 const text: SchemaNode = { id:'field-1', name:'title', type:'string', description:'A work title' }
 const source=decodeParsedDocument(sourceFixture)
@@ -132,6 +136,78 @@ test('approving a disagreement takes exactly one of its own readings per place, 
   assert.deepEqual(both.modelValue,{title:null,year:null})
   const title=durableValueSchema.parse({...saved,modelValue:null,disagreement:[{path:[],alternatives:titles.alternatives}]})
   assert.equal(resolvedValue(title,[{path:[],value:'A'}]),'A')
+})
+
+function invalid(message: string): never {
+  throw Error(message)
+}
+
+test('the page, history and finalization agree about stale, private and legacy decisions', () => {
+  const decision = durableCorrectionSchema.parse({ action: 'APPROVED', expectedRevision: 0, snapshotVersion: 1 })
+  const candidate = reviewCandidate('c', saved, decision, 'source', null)
+  assert.equal(candidate.sourceContext, null)
+  const correction = { candidate, decision }
+  const changed = { ...saved, modelValue: 'new reading' }
+  const absent = { ...saved, id: 'absent', processing: 'absent' as const, modelValue: null }
+  const cut = () => ({ correction, reviewRevision: 2 })
+  const { projected, reviewCounts } = projectReviewPage([changed, absent], cut)
+  assert.deepEqual(reviewCounts, { required: 1, approved: 0, edited: 0, rejected: 0, toCheck: 1 })
+  assert.equal(projected[0]!.reviewRevision, 2)
+  assert.equal(projected[0]!.correction, null)
+  assert.equal(projected[0]!.historicalCorrection, correction)
+  assert.equal(historyReading(changed, 1, correction).decisionIncompatible, true)
+  assert.equal(reviewComplete([changed], cut), false)
+  assert.equal(reviewComplete([saved, absent, { ...changed, lineage: ['native-empty-reconciled'] }], cut), true)
+  const legacy = { decision }
+  assert.equal(reviewComplete([saved], () => ({ correction: legacy })), false)
+  assert.equal(reviewComplete([saved], () => ({ correction: legacy, legacyMatch: true })), true)
+  assert.throws(() => valueDecision(absent, { ...decision, action: 'EDITED', value: null }, invalid))
+})
+
+test('an approval resolves only named producer readings, never a caller-provided value', () => {
+  const input = durableCorrectionSchema.parse({
+    action: 'APPROVED', choices: [{ path: ['t'], value: 'C' }], value: 'forged', expectedRevision: 0, snapshotVersion: 1,
+  })
+  const decision = valueDecision(disputed, input, invalid)
+  const candidate = reviewCandidate('c', disputed, decision, 'source', {})
+  const reading = historyReading(disputed, 3, { candidate, decision })
+  assert.deepEqual(reading.decision, { action: 'APPROVED', value: { title: 'C', year: 1827 } })
+  assert.throws(() => valueDecision(disputed, { ...input, choices: undefined }, invalid), /Choose one reading/)
+})
+
+test('a bulk cell action is atomic, path-deduplicated and preserves the preceding edit', () => {
+  const table = durableValueSchema.parse({
+    ...saved, path: ['items'], node: { id: 'items', name: 'items', type: 'array', children: [text] },
+    modelValue: [{ title: 'A' }, { title: 'B' }],
+  })
+  const first = ['items', 0, 'title'], second = ['items', 1, 'title']
+  const command = (fields: object) => durableCellApprovalSchema.parse({ snapshotVersion: 1, expectedRevision: 1, ...fields })
+  const edit = cellDecision(table, command({ path: first, value: 'X' }), undefined, undefined, invalid)
+  assert.equal(edit.action, 'PENDING')
+  const mixed = command({ paths: [second, first], approved: true })
+  assert.throws(() => cellDecision(table, mixed, undefined, edit.decision, invalid), /edit before approving/)
+  assert.deepEqual(edit.decision.approvedCells, [])
+  const bulk = command({ paths: [second, second], approved: true })
+  const result = cellDecision(table, bulk, undefined, edit.decision, invalid)
+  assert.equal(result.action, 'APPROVED')
+  assert.deepEqual(result.tableCounts, { eligible: 2, approved: 1, edited: 1 })
+  assert.deepEqual(result.cells, [{ path: second, state: 'approved' }])
+  assert.deepEqual(result.decision.editedCells, [{ path: first, value: 'X' }])
+  assert.throws(() => cellDecision(table, bulk, { action: 'REJECTED' }, undefined, invalid), /whole-value/)
+})
+
+test('history follows published and current revisions only, while feedback checks nested fields by identity', () => {
+  const revisions = new Map([1, 2, 3].map(n => [String(n), { schemaRevisionId: String(n), revisionNumber: n }]))
+  const history = historyRevisions({ selectionId: '2', pendingSelectionId: '3' }, ['2', '1'], id => revisions.get(id))
+  assert.deepEqual(history.schemaRevisions.map(revision => revision.revisionNumber), [1, 2])
+  assert.equal(history.pendingSchemaRevision?.revisionNumber, 3)
+  assert.deepEqual(valueHistoryWindow(['A', 'B', 'C', 'B', 'A'], 'A', id => id), {
+    same: ['A', 'A'], untraceableRevisions: 2,
+  })
+  const candidate = reviewCandidate('c', saved, { value: 'corrected' }, 'source', null)
+  assert.equal(feedbackCompatibility()(candidate), 'not_evaluated')
+  assert.equal(feedbackCompatibility([work])(candidate), 'incompatible')
+  assert.equal(feedbackCompatibility([{ ...work, children: [{ ...text, name: 'renamed' }] }])(candidate), 'compatible')
 })
 
 test('recordIdentity is a catalog discovery property and does not change fieldMeaning', () => {

@@ -1,3 +1,4 @@
+import { countReviews } from 'extraction/durable-review'
 import { isRecord, parseSavedSchemaDefinition } from 'extraction/schema'
 import {
   buildDurableExportPayload,
@@ -81,8 +82,6 @@ export async function render(
   const { inputs } = job
   const schema = parseSavedSchemaDefinition(inputs.schema)
   const sourceDocument = displayName(String(inputs.sourceName ?? job.id))
-  const saved = page.values.filter(v => v.processing === 'saved')
-  const count = (action: string) => saved.filter(v => v.correction?.decision.action === action).length
   const fixed: DurableExportFixed = {
     state: {
       extractionId: job.id,
@@ -99,12 +98,7 @@ export async function render(
       feedbackVersion: page.revision,
       finalization: page.finalized ? { snapshotVersion: page.version, feedbackVersion: page.revision } : null,
       review: null,
-      reviewCounts: {
-        approved: count('APPROVED'),
-        edited: count('EDITED'),
-        rejected: count('REJECTED'),
-        toCheck: page.remaining,
-      },
+      reviewCounts: countReviews(page.values),
     },
   }
   const payload = await renderDurable(fixed, page.values, format, choices, sourceDocument)

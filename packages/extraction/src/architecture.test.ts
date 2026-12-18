@@ -19,7 +19,7 @@ test('serving code imports no experiment, validation report or Studio code', () 
 })
 
 test('execution reads the admitted method only: nothing on the durable execution path touches the account configuration', () => {
-  for (const name of ['workflows.ts', 'workflow-steps.ts', 'durable-repository.ts', 'durable-feedback.ts', 'kei-evidence.ts', 'kei-handoff.ts'])
+  for (const name of ['workflows.ts', 'workflow-steps.ts', 'durable-repository.ts', 'durable-feedback.ts', 'durable-review.ts', 'kei-evidence.ts', 'kei-handoff.ts'])
     for (const account of ['lockModelConfiguration', 'ModelConfiguration', 'accountMethod', 'createModelConfigurationStore'])
       assert.ok(!read(name).includes(account), `${name} mentions ${account}`)
 })
@@ -37,6 +37,8 @@ test('shared browser/desktop subpaths pull no db, pg, dbos or forbidden runtime 
     'conversion-estimate.ts',
     'kei-evidence.ts',
     'durable-feedback.ts',
+    'durable-review.ts',
+    'batch.ts',
     'stable-json.ts',
     'parsed-document.ts',
     'durable-types.ts',

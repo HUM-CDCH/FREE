@@ -3,17 +3,18 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { durableCellApprovalSchema, durableCorrectionSchema, durableValueSchema,
   type DurableValue, type ResultPath } from 'extraction/durable-contract'
-import { isRecord, schemaNodesToZod, schemaPathNames } from 'extraction/schema'
+import { countReviews, fillsMissing, reviewCandidate } from 'extraction/durable-review'
+import { isRecord } from 'extraction/schema'
 import { cellNode, tableCellReview, type CellEdit } from 'extraction/table-cell-review'
 import type { DurableExportValue } from 'extraction-result-export'
 import {
   CELLS_SLOT,
   computeCutDigestFromDb,
-  fieldMeaning,
+  correctionValueFits,
+  isRetiredNativePlaceholder,
   legacyValueDigest,
-  modelDigest,
   projectEvidenceLink,
-  stableJson,
+  resolvedValue,
   stripDisplayEvidence,
 } from './durable-helpers.ts'
 import type { Queue } from './queue.ts'
@@ -98,27 +99,10 @@ export function buildCandidate(
   context?: Record<string, unknown>,
   options?: { omitSourceContext?: boolean },
 ) {
-  const evidence = decision.evidence ?? []
-  return {
-    id,
-    fieldId: value.fieldId,
-    meaning: fieldMeaning(value.node),
-    node: value.node,
-    modelDigest: modelDigest(value),
-    value: decision.value ?? null,
-    sourceContext: options?.omitSourceContext
-      ? null
-      : stableJson({
-          ...(context ?? {
-            modelEvidence: stripDisplayEvidence(value.evidence),
-            modelGrounding: value.grounding,
-          }),
-          sourceRevisionId,
-          recordId: value.recordId,
-          modelValue: value.modelValue,
-        }),
-    grounded: evidence.length > 0,
-  }
+  return reviewCandidate(id, value, decision, sourceRevisionId, options?.omitSourceContext ? null : context ?? {
+    modelEvidence: stripDisplayEvidence(value.evidence),
+    modelGrounding: value.grounding,
+  })
 }
 
 function project(value: DurableValue, _pageVersion: number, rows?: readonly (Saved & { slot: string })[]): Reviewed {
@@ -222,7 +206,7 @@ function project(value: DurableValue, _pageVersion: number, rows?: readonly (Sav
 function validate(value: Reviewed, input: Decision) {
   const decision = command.parse(input)
   const { action, path, choices } = decision
-  if (value.processing !== 'saved' && !(value.processing === 'absent' && (action === 'EDITED' || action === 'PENDING')))
+  if (value.processing !== 'saved' && !(value.processing === 'absent' && fillsMissing(action)))
     throw Error('Value cannot be reviewed')
   if ((action === 'EDITED') !== Object.hasOwn(decision, 'value')) throw Error('Invalid edit')
   if (choices && (path || action !== 'APPROVED' || !value.disagreement)) throw Error('Invalid choices')
@@ -246,26 +230,14 @@ function validate(value: Reviewed, input: Decision) {
     if (action === 'PENDING' && !value.correction) throw Error('No decision to undo')
     if (action === 'APPROVED' && value.disagreement) {
       if (!choices || choices.length !== value.disagreement.length) throw Error('Choose every reading')
-      let resolved = structuredClone(value.modelValue)
-      for (const entry of value.disagreement) {
-        const choice = choices.find(c => isDeepStrictEqual(c.path, entry.path))
-        const names = schemaPathNames(value.node, entry.path)
-        if (!choice || !names || !entry.alternatives.some(a => isDeepStrictEqual(a.value, choice.value)))
-          throw Error('Unknown reading')
-        if (!names.length) resolved = choice.value
-        else {
-          const parent = names.slice(0, -1).reduce<unknown>((obj, name) => isRecord(obj) ? obj[name] : undefined, resolved)
-          if (!isRecord(parent)) throw Error('Invalid reading path')
-          parent[names.at(-1)!] = choice.value
-        }
-      }
-      decision.value = resolved
+      decision.value = resolvedValue(value, choices)
+      if (decision.value === undefined) throw Error('Unknown reading')
     }
   }
   if (action === 'EDITED' || choices) {
     const node = cellNode(value.node, relative)
     if (!node || decision.value == null || typeof decision.value === 'string' && !decision.value.trim() ||
-        !schemaNodesToZod([node]).safeParse({ [node.name]: decision.value }).success) throw Error('Invalid edit')
+        !correctionValueFits(node, decision.value)) throw Error('Invalid edit')
   }
   return { decision, slot: JSON.stringify(relative) }
 }
@@ -330,8 +302,10 @@ export class Reviews {
       })
     }
     const raw = this.q.latest(job, version)?.snapshot.values ?? []
-    const values = durableValueSchema.array().parse(raw).map(value => project(value, version, changes.get(value.id)))
-    const remaining = values.filter(v => v.processing === 'saved' && !v.correction).length
+    const values = durableValueSchema.array().parse(raw)
+      .filter(value => !isRetiredNativePlaceholder(value))
+      .map(value => project(value, version, changes.get(value.id)))
+    const remaining = countReviews(values).toCheck
     const finalized = !!db.prepare(`SELECT 1 FROM finalization
       WHERE job=? AND version=?
         AND revision >= coalesce((SELECT max(revision) FROM correction WHERE job=? AND version<=? AND revision<=?), 0)

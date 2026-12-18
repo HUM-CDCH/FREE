@@ -9,10 +9,13 @@ import { keiRunOf } from './kei-handoff.js'
 import { durableAdoptSchema, durableCommandSchema, durableCorrectionSchema, durableHeadSchema,
   durableSelectionSchema, durableStatus, durableValueSchema, durableCellApprovalSchema, plannedRecords,
   valueCheckSchema, type DurableHead, type DurableStatus, type DurableValue, type ResultPath } from './durable-contract.js'
-import { cellNode, tableCellReview, type CellEdit } from './table-cell-review.js'
-import { correctionValueFits, fieldMeaning, adaptedCorrection, modelDigest, resolvedValue } from './durable-feedback.js'
+import type { CellEdit } from './table-cell-review.js'
 import { refuseIncompatibleGliformer } from './gliformer-compatibility.js'
-import { plainEvidenceLink, unifiedEvidenceLink } from './kei-evidence.js'
+import {
+  cellDecision, DOCUMENT_HISTORY_LIMIT, feedbackCompatibility, fillsMissing, historyReading, historyRevisions,
+  projectReviewPage, reviewCandidate, reviewComplete, reviewFits, valueDecision, valueHistoryWindow,
+} from './durable-review.js'
+import { isRetiredNativePlaceholder } from './value-disagreement.js'
 import type { ExtractionModelChoice } from './types.js'
 
 export class DurableConflict extends Error {
@@ -39,11 +42,7 @@ type Correction = {
   decision: CorrectionDecision;
   candidate: {id:string;fieldId:string;meaning:string;node:SchemaNode;modelDigest:string;value:unknown;sourceContext:string;grounded:boolean};
 }
-function reviewFits(correction: Correction, value: DurableValue): boolean {
-  if(correction.candidate.meaning!==fieldMeaning(value.node)) return false
-  if(correction.decision.action==='EDITED') return adaptedCorrection(correction.candidate.node,value.node,correction.decision.value)!==undefined
-  return correction.candidate.modelDigest===modelDigest(value)
-}
+
 function executionDefinition(raw:unknown) {
   if(raw && typeof raw==='object' && !Array.isArray(raw)) {
     const {recordScope: _scope,...definition}=raw as Record<string,unknown>
@@ -52,15 +51,28 @@ function executionDefinition(raw:unknown) {
   return parseExtractionSchema(raw)
 }
 export const DURABLE_RECONCILE = 'reconcileDurableExtractions'
-/** The document History list shows the newest this many Extractions and says when there are more. */
-export const DOCUMENT_HISTORY_LIMIT = 100
+export { DOCUMENT_HISTORY_LIMIT }
 
-/** A value's latest decision as review shows it: a fitting one, an edit adapted to the value's own node, applies; one
- *  that no longer fits stays historical. */
-function reviewProjection<C extends Parameters<typeof reviewFits>[0]>(historicalCorrection: C | null, value: DurableValue) {
-  const compatible=historicalCorrection===null || reviewFits(historicalCorrection,value)
-  return {correction:compatible && historicalCorrection ? {...historicalCorrection,decision:{...historicalCorrection.decision,...(historicalCorrection.decision.action==='EDITED'?{value:adaptedCorrection(historicalCorrection.candidate.node,value.node,historicalCorrection.decision.value)}:{})}} : null,
-    historicalCorrection:compatible ? null : historicalCorrection,correctionCompatibility:compatible ? 'compatible' as const : 'incompatible' as const}
+function invalidReview(message: string): never {
+  throw new DurableInvalid(message)
+}
+
+type CutCorrectionRow = Correction & {
+  reviewRevision: number
+  cutApprovedCells: ResultPath[] | null
+  cutEditedCells: CellEdit[] | null
+}
+
+function projectSavedPage<C extends CutCorrectionRow>(values: DurableValue[], corrections?: ReadonlyMap<string, C>) {
+  return projectReviewPage<C>(values, value => {
+    const saved = corrections?.get(value.id)
+    return {
+      correction: saved?.id ? saved : null,
+      reviewRevision: saved?.reviewRevision,
+      approvedCells: saved?.cutApprovedCells ?? undefined,
+      editedCells: saved?.cutEditedCells ?? undefined,
+    }
+  })
 }
 
 /** Cell approvals and cell edits belong to the named snapshot. A whole-value edit, rejection or reset clears them. */
@@ -95,18 +107,10 @@ async function cutDecisions(client: PoolClient, id: string, snapshotVersion: num
         ...(cutEditedCells?{editedCells:cutEditedCells}:{})}})
 }
 
-function isRetiredNativePlaceholder(value: { lineage?: unknown }): boolean {
-  return Array.isArray(value.lineage) && value.lineage.includes('native-empty-reconciled')
-}
-
 async function valueInSnapshot(client: PoolClient, id: string, version: number, valueId: string) {
   const {rows} = await client.query('SELECT values FROM extraction_runtime.snapshot WHERE "extractionId"=$1 AND version=$2', [id,version])
   return rows[0] ? durableValueSchema.array().parse(rows[0].values).find(value => value.id === valueId && !isRetiredNativePlaceholder(value)) : undefined
 }
-
-/** A value the model found nothing for (`absent`) is filled in by an edit, or set back by an undo (`PENDING`); it has
- *  nothing to approve or reject, and no cells. */
-const fillsMissing = (action: string | undefined) => action === 'EDITED' || action === 'PENDING'
 
 async function lockedReviewTarget(client: PoolClient, owner: string, id: string, valueId: string,
   input: {snapshotVersion: number; expectedRevision: number; action?: string}) {
@@ -126,8 +130,7 @@ async function publishCorrection(client: PoolClient, target: Awaited<ReturnType<
   decision: CorrectionDecision, context: Record<string,unknown> | void) {
   const {head,value,revision,feedbackVersion}=target
   const id = randomUUID()
-  const candidate = {id,fieldId:value.fieldId,meaning:fieldMeaning(value.node),node:value.node,modelDigest:modelDigest(value),value:decision.value ?? null,
-    sourceContext:stableJson({...context,sourceRevisionId:head.sourceRevisionId,recordId:value.recordId,modelValue:value.modelValue}),grounded:decision.evidence.length>0}
+  const candidate = reviewCandidate(id, value, decision, head.sourceRevisionId, context)
   const included = decision.included && decision.action === 'EDITED'
   await client.query(`INSERT INTO extraction_runtime.correction
     (id,"projectId","extractionId","valueId",revision,"feedbackVersion","snapshotVersion","selectionId",decision,candidate,included)
@@ -313,7 +316,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         const currentSelectionRecordIds = new Set<string>()
         for (const row of snap?.values ?? []) {
           if (!row.node?.valueSource) {
-            if (Array.isArray(row.lineage) && row.lineage.includes('native-empty-reconciled')) continue
+            if (isRetiredNativePlaceholder(row)) continue
             if (row.selectionId === head.selectionId) currentSelectionRecordIds.add(row.recordId)
             if (Array.isArray(row.path) && typeof row.path[1] === 'number' && !snapshotOrdinalByRecordId.has(row.recordId))
               snapshotOrdinalByRecordId.set(row.recordId, row.path[1])
@@ -591,23 +594,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         const review = named && {id:named.id as string,snapshotVersion:named.snapshotVersion as number,feedbackVersion:named.feedbackVersion as number,
           createdAt:named.createdAt as Date,
           changed:named.decisionDigest!==null && hash(await cutDecisions(client,id,snapshotVersion,feedbackVersion))!==named.decisionDigest}
-        const projected = allValues.map(value => {
-            const links=value.evidence.map(({anchorId,producer}) => {
-              if ('support' in producer) return unifiedEvidenceLink(producer,anchorId)
-              return plainEvidenceLink(producer,anchorId)
-            })
-            const saved = correctionsByValue.get(value.id)
-            const projection = reviewProjection(saved?.id ? saved : null,value)
-            const approvedCells: ResultPath[] | undefined = saved?.cutApprovedCells ?? undefined
-            const editedCells: CellEdit[] | undefined = saved?.cutEditedCells ?? undefined
-            const revision:number|undefined=saved?.reviewRevision
-            return {...value,links,...projection,...(revision===undefined?{}:{reviewRevision:revision}),
-              ...(approvedCells===undefined?{}:{approvedCells}),...(editedCells===undefined?{}:{editedCells})}
-          })
-        const saved=projected.filter(value=>value.processing==='saved')
-        const count=(action:string)=>saved.filter(value=>value.correction?.decision.action===action).length
-        const reviewCounts={required:saved.length,approved:count('APPROVED'),edited:count('EDITED'),rejected:count('REJECTED'),
-          toCheck:saved.filter(value=>!value.correction||value.correction.decision.action==='PENDING').length}
+        const { projected, reviewCounts } = projectSavedPage(allValues, correctionsByValue)
         const selected=input.valueId?projected.filter(value=>value.id===input.valueId):projected
         const schemaRevisionId: string = snapshot?.schemaRevisionId ?? (await client.query(
           'SELECT "schemaRevisionId" FROM extraction_runtime.selection WHERE id=$1 AND "extractionId"=$2', [head.selectionId,id])).rows[0].schemaRevisionId
@@ -630,12 +617,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
       return runtimeTransaction(source,async client => {
         const target = await lockedReviewTarget(client,owner,id,valueId,input)
         const {value}=target
-        if (input.action === 'EDITED' && !correctionValueFits(value.node,input.value)) throw new DurableInvalid('The correction does not fit its producing field.')
-        if (value.processing === 'absent' && input.action === 'EDITED' && input.value === null) throw new DurableInvalid('Enter a value.')
-        // Approving a Value Disagreement saves the reading chosen at each place and the value they make.
-        const choosing = input.action === 'APPROVED' && (input.choices !== undefined || value.disagreement !== undefined)
-        const decision = choosing ? {...input,value:resolvedValue(value,input.choices ?? [])} : input
-        if (choosing && decision.value === undefined) throw new DurableInvalid('Choose one reading for each part of this value whose readings disagree.')
+        const decision = valueDecision(value, input, invalidReview)
         return publishCorrection(client,target,decision,context)
       })
     },
@@ -644,56 +626,23 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
       return runtimeTransaction(source,async client => {
         const target = await lockedReviewTarget(client,owner,id,valueId,input)
         const {value}=target
-        const cells = tableCellReview(value)
-        const eligible = new Set(cells.paths.map(path=>JSON.stringify(path)))
-        const changedPaths = new Map((input.paths ?? [input.path!]).map(path=>[JSON.stringify(path),path]))
-        const requested = [...changedPaths.keys()]
-        if (requested.some(key=>!eligible.has(key)))
-          throw new DurableInvalid('Choose a populated original table cell.')
         const whole = (await client.query<Correction>(`SELECT * FROM extraction_runtime.correction
           WHERE "extractionId"=$1 AND "valueId"=$2 AND NOT (decision ? 'approvedCells')
           ORDER BY revision DESC LIMIT 1`, [id,valueId])).rows[0]
         const wholeDecision = whole && reviewFits(whole,value) ? whole.decision : undefined
-        if (wholeDecision?.action === 'EDITED' || wholeDecision?.action === 'REJECTED')
-          throw new DurableInvalid('Undo the whole-value decision before reviewing its original cells.')
         const [prior] = await cutCorrections(client,id,input.snapshotVersion,target.feedbackVersion-1,valueId)
-        const paths: ResultPath[] = prior?.cutApprovedCells ?? [], priorEdits: CellEdit[] = prior?.cutEditedCells ?? []
-        const approvals = new Set(paths.map(path=>JSON.stringify(path)))
-        const edits = new Map(priorEdits.map(edit=>[JSON.stringify(edit.path),edit.value]))
-        if (input.value !== undefined) {
-          // A cell is approved as read or edited, never both: its edit replaces an earlier edit only.
-          const key = JSON.stringify(input.path), relative = input.path!.slice(value.path.length), node = cellNode(value.node,relative)
-          if (approvals.has(key)) throw new DurableInvalid('Undo this cell\'s approval before editing it.')
-          if (!node || !correctionValueFits(node,input.value)) throw new DurableInvalid('The correction does not fit its producing field.')
-          const read = relative.reduce<unknown>((at,step)=>at !== null && typeof at === 'object' ? (at as Record<string|number,unknown>)[step] : undefined,value.modelValue)
-          if (input.value === read) throw new DurableInvalid('Enter a value that differs from the extracted one, or approve the cell.')
-          edits.set(key,input.value)
-        } else {
-          if (input.approved && requested.some(key=>edits.has(key))) throw new DurableInvalid('Undo this cell\'s edit before approving it.')
-          if (requested.some(key=>(approvals.has(key) || edits.has(key)) === input.approved))
-            throw new DurableInvalid(input.approved ? 'This cell is already approved.' : 'This cell has no approval to undo.')
-          for (const key of requested) if (input.approved) approvals.add(key); else { approvals.delete(key); edits.delete(key) }
-        }
-        // shortcut: decisions store the approved paths so far, switch to per-path events if large tables make history expensive.
-        const approvedCells = cells.paths.filter(path=>approvals.has(JSON.stringify(path)))
-        const editedCells: CellEdit[] = cells.paths.flatMap(path=>{const key=JSON.stringify(path);return edits.has(key)?[{path,value:edits.get(key)!}]:[]})
-        const complete = cells.wholeValue && approvedCells.length + editedCells.length === cells.paths.length
-        const action = wholeDecision?.action === 'APPROVED' || complete ? 'APPROVED' as const : 'PENDING' as const
-        const receipt = await publishCorrection(client,target,{
-          ...(wholeDecision?.action === 'APPROVED' ? wholeDecision : {action, evidence: [], included: false}),
-          approvedCells, ...(editedCells.length ? {editedCells} : {}),
-          expectedRevision: input.expectedRevision, snapshotVersion: input.snapshotVersion,
-        },undefined)
+        const { decision, cells, action, tableCounts } = cellDecision(value, input, wholeDecision, {
+          approvedCells: prior?.cutApprovedCells ?? undefined,
+          editedCells: prior?.cutEditedCells ?? undefined,
+        }, invalidReview)
+        const receipt = await publishCorrection(client,target,decision,undefined)
         // Every newly published correction changes this snapshot's decision digest, including a re-edit.
         const {rows:[review]} = await client.query<{id:string;snapshotVersion:number;feedbackVersion:number;createdAt:Date}>(`SELECT id,"snapshotVersion","feedbackVersion","createdAt" FROM extraction_runtime.finalization
           WHERE "extractionId"=$1 AND "snapshotVersion"=$2 AND "feedbackVersion"<$3 ORDER BY "feedbackVersion" DESC LIMIT 1`,
           [id,input.snapshotVersion,receipt.feedbackVersion])
-        const changes = [...changedPaths.values()].map(path=>input.value !== undefined
-          ? {path,state:'edited' as const,value:input.value}
-          : {path,state:input.approved ? 'approved' as const : 'pending' as const})
         return {...receipt,extractionId:id,valueId,snapshotVersion:input.snapshotVersion,
           baseRevision:input.expectedRevision,baseFeedbackVersion:target.feedbackVersion-1,
-          cells:changes,action,tableCounts:{eligible:cells.paths.length,approved:approvedCells.length,edited:editedCells.length},
+          cells,action,tableCounts,
           review:review ? {...review,changed:true} : null}
       })
     },
@@ -739,13 +688,11 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         WHERE "extractionId"=ANY($1) ORDER BY "createdAt" DESC`,[ids])).rows
       return {truncated,extractions:shown.map(row=> {
         const head=heads.get(row.id)!
-        const used=new Set([...published.filter(each=>each.extractionId===row.id).map(each=>each.selectionId),head.selectionId])
-        const revisions=[...new Map([...used].flatMap(id=>selections.get(id)??[]).map(each=>[each.schemaRevisionId,each])).values()]
-          .sort((left,right)=>left.revisionNumber-right.revisionNumber||left.schemaRevisionId.localeCompare(right.schemaRevisionId))
-        const pending=head.pendingSelectionId&&head.pendingSelectionId!==head.selectionId?selections.get(head.pendingSelectionId)??null:null
+        const revisions = historyRevisions(head, published.filter(each=>each.extractionId===row.id).map(each=>each.selectionId),
+          selectionId => selections.get(selectionId))
         return {extractionId:row.id,createdAt:row.createdAt.toISOString(),status:durableStatus(head),strategy:row.strategy,
           batchExtractionId:row.batchExtractionId,sourceRevisionNumber:row.sourceRevisionNumber,currentSource:row.currentSource,
-          schemaRevisions:revisions,pendingSchemaRevision:pending,
+          ...revisions,
           finalizations:finalizations.filter(each=>each.extractionId===row.id)
             .map(({snapshotVersion,feedbackVersion,createdAt})=>({snapshotVersion,feedbackVersion,createdAt:createdAt.toISOString()}))}
       })}
@@ -758,14 +705,19 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
       const anchor=(await client.query<{sourceRepresentationRevisionId:string}>(`SELECT e."sourceRepresentationRevisionId" FROM public.extraction e
         JOIN extraction_runtime.head h ON h.id=e.id AND NOT h.deleted WHERE e.id=$1 AND e."sourceDocumentId"=$2`,[anchorExtractionId,sourceDocumentId])).rows[0]
       if(!anchor) throw new DurableNotFound('That Extraction was not found for this Source Document.')
-      const same=shown.filter(row=>row.sourceRepresentationRevisionId===anchor.sourceRepresentationRevisionId), ids=same.map(row=>row.id)
+      const { same, untraceableRevisions } = valueHistoryWindow(shown, anchor.sourceRepresentationRevisionId,
+        row => row.sourceRepresentationRevisionId)
+      const ids = same.map(row => row.id)
       // Each head snapshot is filtered inside PostgreSQL: only the matching value leaves it.
       const readings=new Map((await client.query<{extractionId:string;snapshotVersion:number;revisionNumber:number;value:unknown}>(
         `SELECT h.id AS "extractionId",s.version AS "snapshotVersion",r."revisionNumber",m.value
         FROM extraction_runtime.head h JOIN extraction_runtime.snapshot s ON s."extractionId"=h.id AND s.version=h."snapshotVersion"
         CROSS JOIN LATERAL jsonb_path_query_first(s.values,'$[*] ? (@.id == $id)',jsonb_build_object('id',$2::text)) m(value)
         JOIN public."schemaRevision" r ON r.id=(m.value->>'schemaRevisionId')::uuid
-        WHERE h.id=ANY($1)`,[ids,valueId])).rows.map(row=>[row.extractionId,row] as const))
+        WHERE h.id=ANY($1)`,[ids,valueId])).rows
+        .map(row => ({ ...row, value: durableValueSchema.parse(row.value) }))
+        .filter(row => !isRetiredNativePlaceholder(row.value))
+        .map(row => [row.extractionId, row] as const))
       const feedback=(await client.query('SELECT version FROM extraction_runtime."feedbackHead" WHERE id=$1',[projectId])).rows[0]?.version ?? 0
       // Whole-value decisions only (ADR 0049): a table its cells completed, one of them edited, is not this reading approved.
       const corrections=new Map((await client.query(`SELECT DISTINCT ON (c."extractionId") c.* FROM extraction_runtime.correction c
@@ -775,21 +727,13 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         ORDER BY c."extractionId",c.revision DESC`,[ids,valueId,feedback])).rows
         .map(row=>[row.extractionId as string,row] as const))
       return {truncated,
-        untraceableRevisions:new Set(shown.filter(row=>row.sourceRepresentationRevisionId!==anchor.sourceRepresentationRevisionId)
-          .map(row=>row.sourceRepresentationRevisionId)).size,
+        untraceableRevisions,
         unmatched:same.filter(row=>!readings.has(row.id)).length,
         readings:same.flatMap(row=> {
           const reading=readings.get(row.id)
           if(!reading) return []
-          const value=durableValueSchema.parse(reading.value)
-          const {correction,correctionCompatibility}=reviewProjection(corrections.get(row.id) ?? null,value)
-          const decision=correction?.decision as {action:'APPROVED'|'EDITED'|'REJECTED'|'PENDING';value?:unknown;choices?:unknown} | undefined
           return [{extractionId:row.id,createdAt:row.createdAt.toISOString(),status:durableStatus(heads.get(row.id)!),snapshotVersion:reading.snapshotVersion,
-            schemaRevision:{schemaRevisionId:value.schemaRevisionId,revisionNumber:reading.revisionNumber},node:value.node,processing:value.processing,
-            // An edit, or the readings chosen at a Value Disagreement, gives the value review shows (`reviewedValue`).
-            modelValue:value.modelValue,disagreement:value.disagreement ?? null,
-            decision:decision ? {action:decision.action,...(decision.action==='EDITED' || decision.choices ? {value:decision.value} : {})} : null,
-            decisionIncompatible:correctionCompatibility==='incompatible'}]
+            ...historyReading(reading.value, reading.revisionNumber, corrections.get(row.id) ?? null)}]
         })}
     },'REPEATABLE READ') },
     finalize(id: string, input: {snapshotVersion:number;feedbackVersion:number}) { return owned(id,async(client,head)=> {
@@ -797,8 +741,8 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
       const feedback=(await client.query('SELECT version FROM extraction_runtime."feedbackHead" WHERE id=$1',[head.projectId])).rows[0]
       if(!snapshot || !Number.isInteger(input.feedbackVersion) || input.feedbackVersion<0 || input.feedbackVersion>feedback.version) throw new DurableInvalid('Choose a committed review snapshot.')
       const decisions=await cutDecisions(client,id,input.snapshotVersion,input.feedbackVersion)
-      const reviewable=durableValueSchema.array().parse(snapshot.values).filter(v=>v.processing==='saved' && !isRetiredNativePlaceholder(v))
-      if(reviewable.some(v=>!decisions.some(c=>c.valueId===v.id && c.decision.action!=='PENDING' && reviewFits(c,v))))
+      const byValue = new Map(decisions.map(correction => [correction.valueId, correction]))
+      if (!reviewComplete(durableValueSchema.array().parse(snapshot.values), value => ({ correction: byValue.get(value.id) ?? null })))
         throw new DurableInvalid('Review each saved value in this snapshot before finalizing.')
       const decisionDigest=hash(decisions)
       await client.query(`INSERT INTO extraction_runtime.finalization (id,"extractionId","snapshotVersion","feedbackVersion","decisionDigest")
@@ -815,9 +759,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
       if(selectionId&&!target)throw new DurableInvalid('Choose an Extraction for this input selection.')
       const selection=target?(await client.query('SELECT "schemaTree" FROM extraction_runtime.selection WHERE id=$1 AND "extractionId"=$2',[selectionId??target.selectionId,target.id])).rows[0]:null
       if(target&&!selection)throw new DurableNotFound('That input selection was not found for this Extraction.')
-      const nodes=new Map<string,ReturnType<typeof parseExtractionSchema>['schemaNodes'][number]>()
-      const visit=(items:ReturnType<typeof parseExtractionSchema>['schemaNodes'])=> {for(const node of items){nodes.set(node.id,node);if(node.children)visit(node.children)}}
-      if(selection)visit(executionDefinition(selection.schemaTree).schemaNodes)
+      const compatibility = feedbackCompatibility(selection ? executionDefinition(selection.schemaTree).schemaNodes : undefined)
       // A value's newest revision is its active decision, as capture_unit reads it, and the revision a write must name.
       // A cell approval can be that revision: it is not listed as a correction, yet it supersedes the ones before it.
       const newest=new Map<string,number>()
@@ -825,8 +767,8 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         const key=row.extractionId+':'+row.valueId
         if(!newest.has(key))newest.set(key,row.revision)
         if('approvedCells' in row.decision)return []
-        const reviewRevision=newest.get(key)!,node=nodes.get(row.candidate.fieldId)
-        return {...row,active:row.revision===reviewRevision,reviewRevision,targetCompatibility:!target?'not_evaluated':node&&fieldMeaning(node)===row.candidate.meaning&&adaptedCorrection(row.candidate.node,node,row.candidate.value)!==undefined?'compatible':'incompatible'}
+        const reviewRevision = newest.get(key)!
+        return {...row, active:row.revision===reviewRevision, reviewRevision, targetCompatibility:compatibility(row.candidate)}
       })
     }) },
     /** Bulk read of latest durable value cuts for Batch Compare without N+1 head/values round-trips. */
@@ -879,12 +821,9 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         }
 
         const targetFeedbacks = heads.map((h) => feedbackByExtraction.get(h.id) ?? 0)
-        type BulkCorrectionRow = Correction & {
+        type BulkCorrectionRow = CutCorrectionRow & {
           targetExtractionId: string
           targetValueId: string
-          reviewRevision: number
-          cutApprovedCells: ResultPath[] | null
-          cutEditedCells: CellEdit[] | null
         }
         const correctionRows = (await client.query<BulkCorrectionRow>(
           `WITH target("extractionId", "snapshotVersion", "feedbackVersion") AS (
@@ -931,33 +870,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
           const snapshot = snapshotsByExtraction.get(head.id)
           const allValues = snapshot ? durableValueSchema.array().parse(snapshot.values).filter(value => !isRetiredNativePlaceholder(value)) : []
           const correctionsByValue = correctionsByExtraction.get(head.id)
-          const projected = allValues.map((value) => {
-            const links = value.evidence.map(({ anchorId, producer }) =>
-              'support' in producer ? unifiedEvidenceLink(producer, anchorId) : plainEvidenceLink(producer, anchorId),
-            )
-            const saved = correctionsByValue?.get(value.id)
-            const projection = reviewProjection(saved?.id ? saved : null, value)
-            const approvedCells: ResultPath[] | undefined = saved?.cutApprovedCells ?? undefined
-            const editedCells: CellEdit[] | undefined = saved?.cutEditedCells ?? undefined
-            const revision: number | undefined = saved?.reviewRevision
-            return {
-              ...value,
-              links,
-              ...projection,
-              ...(revision === undefined ? {} : { reviewRevision: revision }),
-              ...(approvedCells === undefined ? {} : { approvedCells }),
-              ...(editedCells === undefined ? {} : { editedCells }),
-            }
-          })
-          const saved = projected.filter((value) => value.processing === 'saved')
-          const count = (action: string) => saved.filter((value) => value.correction?.decision.action === action).length
-          const reviewCounts = {
-            required: saved.length,
-            approved: count('APPROVED'),
-            edited: count('EDITED'),
-            rejected: count('REJECTED'),
-            toCheck: saved.filter((value) => !value.correction || value.correction.decision.action === 'PENDING').length,
-          }
+          const { projected, reviewCounts } = projectSavedPage(allValues, correctionsByValue)
           const schemaRevisionId = snapshot?.schemaRevisionId ?? selectionRevisions.get(head.id)!
           const feedbackVersion = feedbackByExtraction.get(head.id) ?? 0
           return [

@@ -9,6 +9,7 @@ import {
   readExtractionWorkflowMetadata,
   type ExtractionWorkflowMetadata,
 } from 'extraction/durable'
+import { median, medianPageRate } from 'extraction/conversion-estimate'
 import { accountMethod } from 'extraction/extraction-method'
 import {
   KEI_EXTRACT_CONCURRENCY,
@@ -106,12 +107,6 @@ export function resolveModelProfile(
   return `fields=${fieldsModel};reasoning=${reasoningModel}`
 }
 
-const median = (values: readonly number[]): number => {
-  const sorted = [...values].sort((a, b) => a - b)
-  const mid = Math.floor(sorted.length / 2)
-  return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2
-}
-
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
 
 function durationFromSamples(
@@ -135,7 +130,7 @@ function durationFromSamples(
     const withPages = samples.filter((sample) => sample.pageCount !== null && sample.pageCount > 0)
     if (withPages.length > 0) {
       const msPerPage = clamp(
-        median(withPages.map((sample) => Math.max(0, sample.ms - EXTRACT_OVERHEAD_MS) / sample.pageCount!)),
+        medianPageRate(withPages.map(({ ms, pageCount }) => ({ ms, pages: pageCount! })), EXTRACT_OVERHEAD_MS),
         MIN_MS_PER_PAGE,
         MAX_MS_PER_PAGE,
       )

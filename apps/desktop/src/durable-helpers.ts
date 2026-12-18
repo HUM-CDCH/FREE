@@ -10,7 +10,6 @@ import {
   resolvedValue,
   stableJson,
 } from 'extraction/durable-feedback'
-import { plainEvidenceLink, unifiedEvidenceLink } from 'extraction/kei-evidence'
 import { tableCellReview, type CellEdit } from 'extraction/table-cell-review'
 import { canonicalJson, durableStatusOf } from './queue.ts'
 
@@ -29,9 +28,9 @@ export const CELLS_SLOT = '__cells__'
 
 const hash = (body: unknown) => createHash('sha256').update(canonicalJson(body)).digest('hex')
 
-export function isRetiredNativePlaceholder(value: { lineage?: unknown }): boolean {
-  return Array.isArray(value.lineage) && value.lineage.includes('native-empty-reconciled')
-}
+export { projectEvidenceLink } from 'extraction/durable-review'
+export { isRetiredNativePlaceholder } from 'extraction/value-disagreement'
+export { stripDisplayEvidence } from 'extraction/durable-feedback'
 
 export function legacyValueDigest(value: DurableValue): string {
   const readings = value.disagreement
@@ -40,27 +39,6 @@ export function legacyValueDigest(value: DurableValue): string {
   return createHash('sha256')
     .update(JSON.stringify([value.recordId, value.fieldId, value.node, value.processing, value.modelValue, readings]))
     .digest('hex')
-}
-
-type ProducerLink = DurableValue['evidence'][number]['producer']
-
-/**
- * Projects a durable value's producer link onto the review rail's `EvidenceLink`
- * via the shared zero-DB helpers in `packages/extraction/src/kei-evidence.ts`.
- */
-export function projectEvidenceLink(producer: ProducerLink, evidenceAnchorId: string) {
-  return 'support' in producer
-    ? unifiedEvidenceLink(producer, evidenceAnchorId)
-    : plainEvidenceLink(producer, evidenceAnchorId)
-}
-
-export function stripDisplayEvidence(evidence: DurableValue['evidence']): DurableValue['evidence'] {
-  return evidence.map(link => {
-    const p = link.producer as Record<string, unknown>
-    if (!('location' in p) && !('value_boxes_pt' in p) && !('alternative_boxes_pt' in p)) return link
-    const { location: _l, value_boxes_pt: _b, alternative_boxes_pt: _ab, ...rest } = p
-    return { ...link, producer: rest as ProducerLink }
-  })
 }
 
 export const sha256Canonical = hash

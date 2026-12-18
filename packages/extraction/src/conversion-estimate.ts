@@ -19,16 +19,21 @@ const MAX_MS_PER_PAGE = 120_000
 
 export type ConversionSample = { pages: number; ms: number }
 
-const median = (values: readonly number[]) => {
+export const median = (values: readonly number[]) => {
   const sorted = [...values].sort((a, b) => a - b)
   const middle = Math.floor(sorted.length / 2)
   return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2
 }
 
+/** Use positive page counts from matched samples. Each worker owns its fixed overhead and bounds. */
+export function medianPageRate(samples: readonly ConversionSample[], overheadMs = 0): number {
+  return median(samples.map(sample => Math.max(0, sample.ms - overheadMs) / sample.pages))
+}
+
 /** The cost per page beyond kei's fixed overhead: the median, which a few reused or native results do not drag. */
 export function calibrateConversion(samples: readonly ConversionSample[], overheadMs = CONVERSION_OVERHEAD_MS): number | null {
   if (samples.length < MIN_SAMPLES) return null
-  const perPage = median(samples.map((sample) => Math.max(0, sample.ms - overheadMs) / sample.pages))
+  const perPage = medianPageRate(samples, overheadMs)
   return Math.min(MAX_MS_PER_PAGE, Math.max(MIN_MS_PER_PAGE, Math.round(perPage)))
 }
 

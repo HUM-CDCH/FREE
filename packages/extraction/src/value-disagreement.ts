@@ -2,6 +2,12 @@ import { schemaPathNames, type SchemaNode } from './schema.js'
 import { segmentPage } from './parsed-document.js'
 import { withCellEdits, type CellEdit } from './table-cell-review.js'
 
+/** Kept for native replay identity. Retired placeholders cannot be reviewed, counted or exported. */
+export const RETIRED_NATIVE_PLACEHOLDER = 'native-empty-reconciled'
+export function isRetiredNativePlaceholder(value: { readonly lineage?: unknown }): boolean {
+  return Array.isArray(value.lineage) && value.lineage.includes(RETIRED_NATIVE_PLACEHOLDER)
+}
+
 /** A disagreeing place's dotted field names inside its value; '' is the value itself. */
 export const partName = (node: SchemaNode, path: readonly string[]): string => schemaPathNames(node,path)?.join('.') ?? ''
 

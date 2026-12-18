@@ -437,7 +437,7 @@ test('durable readers ignore head-less rows, conceal another researcher\'s Extra
     const nativeSnap=[
       makeVal({id:'native-c',recordId:ridC,selectionId:init.selection.id,path:['records',0,'name'],modelValue:'Lake-A'}),
       makeVal({id:'native-c2',recordId:ridC2,selectionId:init.selection.id,path:['records',1,'name'],modelValue:'Lake-B'}),
-      makeVal({id:'native-b-retired',recordId:ridB,selectionId:init.selection.id,path:['records',2,'name'],modelValue:null,processing:'absent',lineage:['native-empty-reconciled']}),
+      makeVal({id:'native-b-retired',recordId:ridB,selectionId:init.selection.id,path:['records',2,'name'],modelValue:null,processing:'absent',lineage:['earlier-step','native-empty-reconciled']}),
     ]
     const nativeCov={completedScopes:{kc:{scope:splitScopeC,scopes:[splitScopeC,scopeC2],primary:splitScopeC}}}
     await admin.query(`INSERT INTO extraction_runtime.snapshot (id,"extractionId",version,"selectionId",digest,values,coverage)
@@ -454,6 +454,10 @@ test('durable readers ignore head-less rows, conceal another researcher\'s Extra
     // R12-04: Retired `native-empty-reconciled` placeholders are excluded from result pages, counts, and corrections!
     const nativePage=await durable.page(cid)
     assert.equal(nativePage.total,2)
+    const nativeSummary = await readDurableSummaries(runtime.orm, await readRuntimeHeads(runtime.orm, [cid]))
+    assert.equal(nativeSummary.get(cid)?.missing, 0)
+    const retiredHistory = await durable.valueHistory(history.projectContextId, d2.sourceDocumentId, cid, 'native-b-retired')
+    assert.deepEqual(retiredHistory.readings, [])
     assert.deepEqual(nativePage.values.map(v=>v.id).sort(),['native-c','native-c2'])
     await assert.rejects(
       () => durable.saveCorrection(cid, 'native-b-retired', {expectedRevision:0,snapshotVersion:1,action:'EDITED',value:'Nope',evidence:[]}, async () => {}),

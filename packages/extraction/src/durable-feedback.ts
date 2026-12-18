@@ -6,6 +6,16 @@ import type { DurableValue } from './durable-contract.js'
 
 export { stableJson }
 
+/** Display locations and value marks never enter correction guidance. */
+export function stripDisplayEvidence(evidence: DurableValue['evidence']): DurableValue['evidence'] {
+  return evidence.map(link => {
+    const p = link.producer as Record<string, unknown>
+    if (!('location' in p) && !('value_boxes_pt' in p) && !('alternative_boxes_pt' in p)) return link
+    const { location: _l, value_boxes_pt: _b, alternative_boxes_pt: _ab, ...rest } = p
+    return { ...link, producer: rest as typeof link.producer }
+  })
+}
+
 /** Immutable examples contain source material, not just application IDs. Links
  * remain distinct from model Evidence and never become target-source Evidence.
  * With no locatable anchor retain the whole source; budgeting omits it whole. */
@@ -20,12 +30,7 @@ export function correctionSourceContext(document: ParsedDocument, markdown: stri
   })
   return {
     source:excerpts.length?{scope:evidence.length?'correction-anchors':'model-anchors',excerpts}:{scope:'document',text:markdown},
-    // Display locations and value marks never enter correction guidance.
-    correctionEvidence:evidence,modelEvidence:value.evidence.map(link=> {
-      if(!('location' in link.producer)&&!('value_boxes_pt' in link.producer)&&!('alternative_boxes_pt' in link.producer))return link
-      const {location:_location,value_boxes_pt:_boxes,alternative_boxes_pt:_altBoxes,...producer}=link.producer as typeof link.producer&{location?:unknown;value_boxes_pt?:unknown;alternative_boxes_pt?:unknown}
-      return {...link,producer}
-    }),modelGrounding:value.grounding,
+    correctionEvidence:evidence,modelEvidence:stripDisplayEvidence(value.evidence),modelGrounding:value.grounding,
   }
 }
 

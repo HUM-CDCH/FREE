@@ -10,7 +10,19 @@ import {
   type SourceRange,
 } from 'extraction/durable-contract'
 import { isRecord, parseSavedSchemaDefinition, type RecordScope, type SchemaNode } from 'extraction/schema'
-import { cellNode, tableCellReview, type CellEdit } from 'extraction/table-cell-review'
+import {
+  cellDecision,
+  DOCUMENT_HISTORY_LIMIT,
+  feedbackCompatibility,
+  fillsMissing,
+  historyReading,
+  historyRevisions,
+  projectReviewPage,
+  reviewComplete,
+  reviewFits as candidateFits,
+  valueDecision,
+  valueHistoryWindow,
+} from 'extraction/durable-review'
 import {
   documentHistoryResponseSchema,
   valueHistoryResponseSchema,
@@ -18,18 +30,12 @@ import {
   type ValueHistory,
 } from '../../studio/shared/documentHistory.contract.ts'
 import {
-  adaptedCorrection,
   CELLS_SLOT,
-  correctionValueFits,
   digestableCutDecisions,
   durableStatusOf,
-  fieldMeaning,
   foldCutCorrections,
   isRetiredNativePlaceholder,
   legacyValueDigest,
-  modelDigest,
-  projectEvidenceLink,
-  resolvedValue,
   sha256Canonical,
 } from './durable-helpers.ts'
 import { normalizeLegacyTarget } from './connections.ts'
@@ -37,7 +43,7 @@ import { displayName } from './library.ts'
 import { canonicalJson, type Job, type Queue, type SelectionRow } from './queue.ts'
 import { buildCandidate, type Decision } from './reviews.ts'
 
-export const DOCUMENT_HISTORY_LIMIT = 100
+export { DOCUMENT_HISTORY_LIMIT }
 export const COMPARE_PAGES_LIMIT = 500
 
 export type ResultSchemaRevision = {
@@ -92,7 +98,9 @@ type StoredCorrectionRow = {
   candidate: StoredCandidate | null
 }
 
-const fillsMissing = (action: string | undefined) => action === 'EDITED' || action === 'PENDING'
+function invalidReview(): never {
+  throw Error('invalid_edit')
+}
 
 function asStoredCandidate(raw: unknown): StoredCandidate | null {
   if (typeof raw !== 'string' || !raw) return null
@@ -105,22 +113,15 @@ function asStoredCandidate(raw: unknown): StoredCandidate | null {
   }
 }
 
-function reviewFits(correction: StoredCorrectionRow, value: DurableValue): boolean {
-  if (correction.candidate) {
-    if (correction.candidate.meaning !== fieldMeaning(value.node)) return false
-    if (correction.decision.action === 'EDITED') {
-      return adaptedCorrection(correction.candidate.node, value.node, correction.decision.value) !== undefined
-    }
-    return correction.candidate.modelDigest === modelDigest(value)
-  }
-  return correction.digest === legacyValueDigest(value)
+function legacyMatch(row: StoredCorrectionRow | null, value: DurableValue) {
+  return !!row && !row.candidate && row.digest === legacyValueDigest(value)
 }
 
-function formatCorrectionForClient(row: StoredCorrectionRow, value?: DurableValue) {
-  const adapted =
-    value && row.candidate && row.decision.action === 'EDITED'
-      ? adaptedCorrection(row.candidate.node, value.node, row.decision.value)
-      : row.decision.value
+function reviewFits(row: StoredCorrectionRow, value: DurableValue) {
+  return candidateFits(row, value, legacyMatch(row, value))
+}
+
+function formatCorrectionForClient(row: StoredCorrectionRow) {
   // Omit bulky `candidate.sourceContext` (which can hold full document Markdown) from page/history IPC
   // payloads so large batches of decisions never trip the 150 MiB frame cap (#10).
   const candidate = row.candidate
@@ -139,7 +140,6 @@ function formatCorrectionForClient(row: StoredCorrectionRow, value?: DurableValu
   const decision = {
     ...row.decision,
     ...(row.slot !== '[]' && row.decision.approvedCells === undefined ? { approvedCells: [] as ResultPath[] } : {}),
-    ...(row.decision.action === 'EDITED' ? { value: adapted } : {}),
   }
   return {
     id: row.id,
@@ -157,13 +157,8 @@ function formatCorrectionForClient(row: StoredCorrectionRow, value?: DurableValu
   }
 }
 
-function reviewProjection(historical: StoredCorrectionRow | null, value: DurableValue) {
-  const compatible = historical === null || reviewFits(historical, value)
-  return {
-    correction: compatible && historical ? formatCorrectionForClient(historical, value) : null,
-    historicalCorrection: compatible || !historical ? null : formatCorrectionForClient(historical),
-    correctionCompatibility: compatible ? ('compatible' as const) : ('incompatible' as const),
-  }
+function clientReview(row: StoredCorrectionRow | null, value: DurableValue) {
+  return { correction: row && formatCorrectionForClient(row), legacyMatch: legacyMatch(row, value) }
 }
 
 function normalizeDisplayTarget(raw: unknown): Record<string, unknown> | null {
@@ -290,8 +285,7 @@ export class DurableStore {
       }
       return sel
     }
-    // Attribute each correction to the corrected value's own producing selectionId (#12),
-    // matching `packages/extraction/src/durable-repository.ts:134` rather than the checkpoint's latest selection.
+    // Attribute each correction to the corrected value's own producing selectionId (#12).
     const producingSelectionFor = (ver: number, valId: string) => {
       let map = valueSelectionCache.get(ver)
       if (!map) {
@@ -637,34 +631,17 @@ export class DurableStore {
           }
         : null
 
-    const projected = allValues.map(value => {
-      const links = value.evidence.map(({ anchorId, producer }) => projectEvidenceLink(producer, anchorId))
+    const { projected, reviewCounts } = projectReviewPage(allValues, value => {
       const cut = cuts.get(value.id)
-      const projection = reviewProjection(cut?.projected ?? null, value)
-      const revision = cut?.reviewRevision
-      const approvedCells = cut?.approvedCells
-      const editedCells = cut?.editedCells
       return {
-        ...value,
-        ...(assessmentVersion && reviewChecks && Object.hasOwn(reviewChecks, value.id)
-          ? { check: reviewChecks[value.id] } : {}),
-        links,
-        ...projection,
-        ...(revision !== undefined ? { reviewRevision: revision } : {}),
-        ...(approvedCells !== undefined ? { approvedCells } : {}),
-        ...(editedCells !== undefined ? { editedCells } : {}),
+        ...clientReview(cut?.projected ?? null, value),
+        reviewRevision: cut?.reviewRevision,
+        approvedCells: cut?.approvedCells,
+        editedCells: cut?.editedCells,
+        check: assessmentVersion && reviewChecks && Object.hasOwn(reviewChecks, value.id)
+          ? reviewChecks[value.id] : undefined,
       }
     })
-
-    const saved = projected.filter(v => v.processing === 'saved')
-    const count = (action: string) => saved.filter(v => v.correction?.decision.action === action).length
-    const reviewCounts = {
-      required: saved.length,
-      approved: count('APPROVED'),
-      edited: count('EDITED'),
-      rejected: count('REJECTED'),
-      toCheck: saved.filter(v => !v.correction || v.correction.decision.action === 'PENDING').length,
-    }
 
     const selected = input.valueId ? projected.filter(v => v.id === input.valueId) : projected
     let schemaRevisionId = head.inputs.schemaRevisionId
@@ -720,15 +697,7 @@ export class DurableStore {
       if (value.processing !== 'saved' && value.processing !== 'absent') throw Error('invalid_edit')
       const currentValueRev = this.maxValueRevision(id, valueId)
       if (currentValueRev !== input.expectedRevision) throw Error('revision_conflict')
-      if (input.action === 'EDITED' && !correctionValueFits(value.node, input.value)) throw Error('invalid_edit')
-      if (value.processing === 'absent' && input.action === 'EDITED' && input.value === null) {
-        throw Error('invalid_edit')
-      }
-      const choosing = input.action === 'APPROVED' && (input.choices !== undefined || value.disagreement !== undefined)
-      const decision: Decision = choosing
-        ? { ...input, value: resolvedValue(value, input.choices ?? []) }
-        : { ...input }
-      if (choosing && decision.value === undefined) throw Error('invalid_edit')
+      const decision: Decision = valueDecision(value, input, invalidReview)
 
       const corrId = randomUUID()
       const nextValueRev = currentValueRev + 1
@@ -788,65 +757,12 @@ export class DurableStore {
       const currentValueRev = this.maxValueRevision(id, valueId)
       if (currentValueRev !== input.expectedRevision) throw Error('revision_conflict')
 
-      const cells = tableCellReview(value)
-      const eligible = new Set(cells.paths.map(p => JSON.stringify(p)))
-      const changedPaths = new Map((input.paths ?? [input.path!]).map(p => [JSON.stringify(p), p]))
-      const requested = [...changedPaths.keys()]
-      if (requested.some(key => !eligible.has(key))) throw Error('invalid_edit')
-
       const baseFeedback = this.projectFeedbackVersion(head.inputs.projectId)
       const existingRows = this.loadCorrectionsUpTo(id, baseFeedback, valueId)
       const lastWhole = [...existingRows].reverse().find(r => r.slot === '[]')
       const wholeDecision = lastWhole && reviewFits(lastWhole, value) ? lastWhole.decision : undefined
-      if (wholeDecision?.action === 'EDITED' || wholeDecision?.action === 'REJECTED') {
-        throw Error('invalid_edit')
-      }
-
       const priorCut = foldCutCorrections(existingRows, input.snapshotVersion, new Map([[value.id, value]])).get(valueId)
-      const approvals = new Set((priorCut?.approvedCells ?? []).map(p => JSON.stringify(p)))
-      const edits = new Map<string, CellEdit['value']>(
-        (priorCut?.editedCells ?? []).map(e => [JSON.stringify(e.path), e.value]),
-      )
-      if (input.value !== undefined) {
-        const key = JSON.stringify(input.path)
-        const relative = input.path!.slice(value.path.length)
-        const node = cellNode(value.node, relative)
-        if (approvals.has(key)) throw Error('invalid_edit')
-        if (!node || !correctionValueFits(node, input.value)) throw Error('invalid_edit')
-        const read = relative.reduce<unknown>(
-          (at, step) => (at !== null && typeof at === 'object' ? (at as Record<string | number, unknown>)[step] : undefined),
-          value.modelValue,
-        )
-        if (input.value === read) throw Error('invalid_edit')
-        edits.set(key, input.value)
-      } else {
-        if (input.approved && requested.some(key => edits.has(key))) throw Error('invalid_edit')
-        if (requested.some(key => (approvals.has(key) || edits.has(key)) === input.approved)) {
-          throw Error('invalid_edit')
-        }
-        for (const key of requested) {
-          if (input.approved) approvals.add(key)
-          else {
-            approvals.delete(key)
-            edits.delete(key)
-          }
-        }
-      }
-
-      const approvedCells = cells.paths.filter(p => approvals.has(JSON.stringify(p)))
-      const editedCells: CellEdit[] = cells.paths.flatMap(p => {
-        const key = JSON.stringify(p)
-        return edits.has(key) ? [{ path: p, value: edits.get(key)! }] : []
-      })
-      const complete = cells.wholeValue && approvedCells.length + editedCells.length === cells.paths.length
-      const action = wholeDecision?.action === 'APPROVED' || complete ? ('APPROVED' as const) : ('PENDING' as const)
-      const decision: Decision = {
-        ...(wholeDecision?.action === 'APPROVED' ? wholeDecision : { action, evidence: [], included: false }),
-        approvedCells,
-        ...(editedCells.length ? { editedCells } : {}),
-        expectedRevision: input.expectedRevision,
-        snapshotVersion: input.snapshotVersion,
-      }
+      const { decision, cells, action, tableCounts } = cellDecision(value, input, wholeDecision, priorCut, invalidReview)
 
       const corrId = randomUUID()
       const nextValueRev = currentValueRev + 1
@@ -886,11 +802,6 @@ export class DurableStore {
            ORDER BY revision DESC LIMIT 1`,
         )
         .get(id, input.snapshotVersion, nextFeedback)
-      const changes = [...changedPaths.values()].map(path =>
-        input.value !== undefined
-          ? { path, state: 'edited' as const, value: input.value }
-          : { path, state: input.approved ? ('approved' as const) : ('pending' as const) },
-      )
       return {
         id: corrId,
         revision: nextValueRev,
@@ -901,9 +812,9 @@ export class DurableStore {
         snapshotVersion: input.snapshotVersion,
         baseRevision: input.expectedRevision,
         baseFeedbackVersion: baseFeedback,
-        cells: changes,
+        cells,
         action,
-        tableCounts: { eligible: cells.paths.length, approved: approvedCells.length, edited: editedCells.length },
+        tableCounts,
         review: reviewRow
           ? {
               id: String(reviewRow.id),
@@ -918,7 +829,7 @@ export class DurableStore {
   }
 
   /**
-   * Matches Web `durable-repository.ts:795-807`: allows finalizing ANY committed snapshot
+   * A review may be finalized against any committed snapshot
    * (including paused, failed, or running jobs) once every `processing === 'saved'` value
    * in that snapshot has a compatible non-PENDING decision at `(snapshotVersion, feedbackVersion)`.
    */
@@ -945,14 +856,11 @@ export class DurableStore {
       const valuesById = new Map(values.map(v => [v.id, v]))
       const rows = this.loadCorrectionsUpTo(id, input.feedbackVersion)
       const cuts = foldCutCorrections(rows, input.snapshotVersion, valuesById)
-      const reviewable = values.filter(v => v.processing === 'saved')
-      for (const v of reviewable) {
-        const cut = cuts.get(v.id)
-        const dec = cut?.projected
-        if (!dec || dec.decision.action === 'PENDING' || !reviewFits(dec, v)) {
-          throw Error('unreviewed_values')
-        }
-      }
+      const complete = reviewComplete(values, value => {
+        const correction = cuts.get(value.id)?.projected ?? null
+        return { correction, legacyMatch: legacyMatch(correction, value) }
+      })
+      if (!complete) throw Error('unreviewed_values')
       const decisionDigest = sha256Canonical(digestableCutDecisions(cuts))
       const existing = this.q.db
         .prepare('SELECT id,decisionDigest,createdAt FROM finalization WHERE job=? AND version=? AND revision=?')
@@ -1303,19 +1211,8 @@ export class DurableStore {
     }
 
     const extractions = shown.map(row => {
-      const usedSelectionIds = new Set<string>([...(publishedByJob.get(row.id) ?? []), row.selectionId])
-      const uniqueRevs = new Map<string, { schemaRevisionId: string; revisionNumber: number }>()
-      for (const selId of usedSelectionIds) {
-        const rev = selMap.get(`${row.id}:${selId}`)
-        if (rev) uniqueRevs.set(rev.schemaRevisionId, rev)
-      }
-      const schemaRevisions = [...uniqueRevs.values()].sort(
-        (a, b) => a.revisionNumber - b.revisionNumber || a.schemaRevisionId.localeCompare(b.schemaRevisionId),
-      )
-      const pendingSchemaRevision =
-        row.pendingSelectionId && row.pendingSelectionId !== row.selectionId
-          ? (selMap.get(`${row.id}:${row.pendingSelectionId}`) ?? null)
-          : null
+      const revisions = historyRevisions(row, publishedByJob.get(row.id) ?? [],
+        selectionId => selMap.get(`${row.id}:${selectionId}`))
       return {
         extractionId: row.id,
         createdAt: row.createdAt,
@@ -1324,8 +1221,7 @@ export class DurableStore {
         batchExtractionId: row.batchExtractionId,
         sourceRevisionNumber: row.sourceRevisionNumber,
         currentSource: row.currentSource,
-        schemaRevisions,
-        pendingSchemaRevision,
+        ...revisions,
         finalizations: finsByJob.get(row.id) ?? [],
       }
     })
@@ -1333,7 +1229,7 @@ export class DurableStore {
   }
 
   /**
-   * Whole-value decisions only (ADR 0049), matching `durable-repository.ts:756-794`.
+   * Value history includes whole-value decisions only (ADR 0049).
    */
   valueHistory(
     projectId: string,
@@ -1352,10 +1248,7 @@ export class DurableStore {
     if (!anchorRow) throw Error('unknown_extraction')
     const anchorSourceId = String(anchorRow.source)
 
-    const same = shown.filter(r => r.sourceRevisionId === anchorSourceId)
-    const untraceableRevisions = new Set(
-      shown.filter(r => r.sourceRevisionId !== anchorSourceId).map(r => r.sourceRevisionId),
-    ).size
+    const { same, untraceableRevisions } = valueHistoryWindow(shown, anchorSourceId, row => row.sourceRevisionId)
 
     const latestFeedback = this.projectFeedbackVersion(projectId)
     const revNumStmt = this.q.db.prepare('SELECT revisionNumber FROM schema_revision WHERE id=?')
@@ -1380,30 +1273,12 @@ export class DurableStore {
         c => c.slot === '[]',
       )
       const latestWhole = wholeCorrections.at(-1) ?? null
-      const { correction, correctionCompatibility } = reviewProjection(latestWhole, value)
-      const decision = correction?.decision as
-        | { action: 'APPROVED' | 'EDITED' | 'REJECTED' | 'PENDING'; value?: unknown; choices?: unknown }
-        | undefined
       readings.push({
         extractionId: row.id,
         createdAt: row.createdAt,
         status: durableStatusOf({ state: row.state, intent: row.intent }),
         snapshotVersion: row.version,
-        schemaRevision: {
-          schemaRevisionId: value.schemaRevisionId,
-          revisionNumber,
-        },
-        node: value.node,
-        processing: value.processing,
-        modelValue: value.modelValue,
-        disagreement: value.disagreement ?? null,
-        decision: decision
-          ? {
-              action: decision.action,
-              ...(decision.action === 'EDITED' || decision.choices ? { value: decision.value } : {}),
-            }
-          : null,
-        decisionIncompatible: correctionCompatibility === 'incompatible',
+        ...historyReading(value, revisionNumber, latestWhole, legacyMatch(latestWhole, value)),
       })
     }
 
@@ -1420,8 +1295,7 @@ export class DurableStore {
       throw Error('unknown_project')
     }
     if (selectionId && !targetId) throw Error('invalid_request')
-    const nodes = new Map<string, SchemaNode>()
-    let hasTarget = false
+    let targetFields: readonly SchemaNode[] | undefined
     if (targetId) {
       let target: Job
       try {
@@ -1432,16 +1306,9 @@ export class DurableStore {
       if (target.inputs.projectId !== projectId) throw Error('unknown_extraction')
       const sel = this.q.selection(targetId, selectionId ?? target.inputs.selectionId)
       if (!sel) throw Error('unknown_extraction')
-      hasTarget = true
-      const def = parseSavedSchemaDefinition(sel.inputs.schema)
-      const visit = (items: readonly SchemaNode[]) => {
-        for (const n of items) {
-          nodes.set(n.id, n)
-          if (n.children) visit(n.children)
-        }
-      }
-      visit(def.schemaNodes)
+      targetFields = parseSavedSchemaDefinition(sel.inputs.schema).schemaNodes
     }
+    const compatibility = feedbackCompatibility(targetFields)
 
     const rows = this.q.db
       .prepare(
@@ -1468,17 +1335,6 @@ export class DurableStore {
       if (decision.approvedCells !== undefined) continue
       const candidate = asStoredCandidate(row.candidate)
       const reviewRevision = newest.get(key)!
-      let targetCompatibility: 'not_evaluated' | 'compatible' | 'incompatible' = 'not_evaluated'
-      if (hasTarget) {
-        const node = candidate ? nodes.get(candidate.fieldId) : undefined
-        targetCompatibility =
-          candidate &&
-          node &&
-          fieldMeaning(node) === candidate.meaning &&
-          adaptedCorrection(candidate.node, node, candidate.value) !== undefined
-            ? 'compatible'
-            : 'incompatible'
-      }
       result.push({
         id: String(row.id),
         projectId: String(row.project),
@@ -1494,7 +1350,7 @@ export class DurableStore {
         candidate,
         active: valRev === reviewRevision,
         reviewRevision,
-        targetCompatibility,
+        targetCompatibility: compatibility(candidate),
       })
     }
     return result

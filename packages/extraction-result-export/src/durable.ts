@@ -1,6 +1,6 @@
 import type { SchemaNode } from "extraction/schema";
 import type { DurableValue } from "extraction/durable-contract";
-import { filledIn, originPages, partName, reviewedValue } from "extraction/value-disagreement";
+import { filledIn, isRetiredNativePlaceholder, originPages, partName, reviewedValue } from "extraction/value-disagreement";
 import { buildExportTable, formatExportPath, type CellValue, type ExportChoices, type Table } from "./table.js";
 
 /**
@@ -81,9 +81,7 @@ export interface FieldRegistry {
 
 const fieldKey = (node: SchemaNode): string => JSON.stringify([node.name, typeShape(node)]);
 
-export function isRetiredNativePlaceholder(value: { readonly lineage?: readonly string[] }): boolean {
-  return Array.isArray(value.lineage) && value.lineage.includes("native-empty-reconciled");
-}
+export { isRetiredNativePlaceholder };
 
 export function createFieldRegistry(values: readonly DurableExportValue[] = [], declared: readonly SchemaNode[] = []): FieldRegistry {
   const activeValues = values.filter((value) => !isRetiredNativePlaceholder(value));

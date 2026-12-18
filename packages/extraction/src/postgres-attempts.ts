@@ -9,6 +9,7 @@ import type { DatabaseOrm } from 'db'
 import { z } from 'zod'
 import { durableHeadSchema, durableStatus, durableValueSchema, type DurableHead } from './durable-contract.js'
 import { modelChoice, storedSettings } from './extraction-method.js'
+import { isRetiredNativePlaceholder } from './value-disagreement.js'
 import type {
   DocumentExtractionsSnapshot,
   ExtractionAttemptSnapshot,
@@ -50,10 +51,11 @@ export async function readRuntimeHeads(orm: DatabaseOrm, ids: readonly string[])
   return new Map(heads.filter(h => !h.deleted).map(h => [h.id, durableHeadSchema.parse(h)]))
 }
 
-// Summaries need only processing and producing-schema metadata. Opening a result still validates the complete
+// Summaries need only processing, lineage and producing-schema metadata. Opening a result still validates the complete
 // durable value and its producer Evidence; a batch poll never repeats that work over every value of every member.
 const summaryValuesSchema = z.array(z.object({
   processing: durableValueSchema.shape.processing,
+  lineage: z.unknown().optional(),
   schemaRevisionId: durableValueSchema.shape.schemaRevisionId,
 }))
 
@@ -85,7 +87,7 @@ export async function readDurableSummaries(orm: DatabaseOrm, heads: ReadonlyMap<
     const snapshots = await orm.extraction_runtime.Snapshot.where(row => row.extractionId.in(ids))
       .where({ version }).select('extractionId', 'values').all()
     for (const snapshot of snapshots) {
-      const all = summaryValuesSchema.parse(snapshot.values)
+      const all = summaryValuesSchema.parse(snapshot.values).filter(value => !isRetiredNativePlaceholder(value))
       const values = all.filter(value => value.processing === 'saved')
       const summary = summaries.get(snapshot.extractionId)!
       summary.reviewable = values.length > 0

@@ -89,6 +89,14 @@ test('retain original, projection and finalization across revisions', () => {
   assert.equal(restored.decide(id, 1, 3, 'v', undo).remaining, 1)
   assert.equal(restored.decide(id, 1, 4, 'v', approve).remaining, 0)
 })
+test('legacy review cannot show or fill a retired native placeholder', () => {
+  const { id, r } = setup({
+    ...val, processing: 'absent', modelValue: null, lineage: ['earlier-step', 'native-empty-reconciled'],
+  })
+  assert.deepEqual(r.read(id).values, [])
+  assert.throws(() => r.decide(id, 1, 0, 'v', edit), /Unknown value/)
+})
+
 test('CAS and invalid edits roll back', () => {
   const { id, r } = setup()
   for (const decision of [

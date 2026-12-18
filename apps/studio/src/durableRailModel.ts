@@ -4,7 +4,7 @@ import { anchorText, type ParsedDocument } from 'extraction/parsed-document'
 import type { SchemaNode } from 'extraction/schema'
 import { tableCellReview } from 'extraction/table-cell-review'
 import type { EvidenceLink } from 'extraction/durable-types'
-import { filledIn, originPages, partName, reviewedValue } from 'extraction/value-disagreement'
+import { filledIn, isRetiredNativePlaceholder, originPages, partName, reviewedValue } from 'extraction/value-disagreement'
 import { linkOrigin } from './linkOrigin'
 import type { DurableState } from './durableExtractionApi'
 import type { StatusLine } from './ResultsHeader'
@@ -250,7 +250,7 @@ export function durableRailModel(page: DurablePage | { values: readonly ReviewVa
   const groups = new Map<string, RailRecord>()
   const documentRows: RailRow[] = []
   for (const value of page.values) {
-    if (Array.isArray(value.lineage) && value.lineage.includes('native-empty-reconciled')) continue
+    if (isRetiredNativePlaceholder(value)) continue
     const row = durableRailRow(value, document)
     if ((row.kind === 'to-check' || row.kind === 'approved') && !row.disagreement) {
       const parts = valueParts(value).filter((part) => part.value != null && part.value !== '')

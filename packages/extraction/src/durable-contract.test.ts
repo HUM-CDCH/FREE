@@ -2,11 +2,30 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { batchExecutionStatus } from './batch.js'
+import { medianPageRate } from './conversion-estimate.js'
 import { durableCellApprovalSchema, durableValueSchema, plannedRecords } from './durable-contract.js'
 import { plainEvidenceLink, unifiedEvidenceLink } from './kei-evidence.js'
 import { cellNode, tableCellReview } from './table-cell-review.js'
 import { reviewedValue } from './value-disagreement.js'
 import type { SchemaNode } from './schema.js'
+
+test('a paused batch remains open until all members are terminal', () => {
+  const status = (...states: Parameters<typeof batchExecutionStatus>[0][number]['executionStatus'][]) =>
+    batchExecutionStatus(states.map(executionStatus => ({ executionStatus })))
+  assert.equal(status('QUEUED', 'QUEUED'), 'QUEUED')
+  assert.equal(status('COMPLETED', 'QUEUED'), 'RUNNING')
+  assert.equal(status('COMPLETED', 'PAUSED'), 'RUNNING')
+  assert.equal(status('COMPLETED', 'FAILED', 'STOPPED'), 'COMPLETED')
+})
+
+test('page-rate calibration uses the median and only the overhead of the active worker', () => {
+  const samples = [{ ms: 12000, pages: 2 }, { ms: 8000, pages: 1 }, { ms: 999999, pages: 1 }]
+  assert.equal(medianPageRate(samples), 8000)
+  assert.equal(medianPageRate(samples, 3000), 5000)
+  assert.equal(medianPageRate(samples.slice(0, 2)), 7000)
+  assert.equal(medianPageRate(samples.slice(0, 2), 15000), 0)
+})
 
 test('only original populated scalar table cells can supply a whole value approval', () => {
   const table: SchemaNode = {id:'table',name:'table',type:'array',children:[

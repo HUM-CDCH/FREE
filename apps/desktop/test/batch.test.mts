@@ -113,7 +113,11 @@ test('openBatchExtraction enforces trial/selection/consent/busy limits, replays 
         duringSecond = await ctx.call('listProjectExtractions', { projectId: job.inputs.projectId })
       }
       const vals = isSecond
-        ? [makeValue('v-absent', job.inputs.selectionId, job.inputs.schemaRevisionId, null, 'absent')]
+        ? [
+            makeValue('v-absent', job.inputs.selectionId, job.inputs.schemaRevisionId, null, 'absent'),
+            { ...makeValue('v-retired', job.inputs.selectionId, job.inputs.schemaRevisionId, null, 'absent'),
+              lineage: ['earlier-step', 'native-empty-reconciled'] },
+          ]
         : [makeValue('v-title', job.inputs.selectionId, job.inputs.schemaRevisionId, nextTitle, 'saved')]
       q.publish(
         job,
@@ -350,7 +354,7 @@ test('openBatchExtraction enforces trial/selection/consent/busy limits, replays 
   assert.equal(b.members[0]!.currentReview!.snapshotVersion, 1)
   assert.equal(b.members[0]!.currentReview!.feedbackVersion, 1)
   assert.equal(b.members[1]!.reviewable, false)
-  assert.equal(b.members[1]!.missingCount, 1)
+  assert.equal(b.members[1]!.missingCount, 1, 'a retired native placeholder is never a missing reading')
   assert.equal(b.members[1]!.currentReview, null)
   assert.equal(listed.latestExtractions.length, 2)
   assert.equal(listed.reviewedExtractions.length, 1)
@@ -374,6 +378,69 @@ test('openBatchExtraction enforces trial/selection/consent/busy limits, replays 
   assert.equal(second.batchExtraction.trial, false)
   assert.notEqual(second.batchExtraction.batchExtractionId, opened.batchExtraction.batchExtractionId)
   await ctx.engine.idle()
+})
+
+test('a finalized empty or mixed-revision batch member never counts as a reviewed template', async t => {
+  const ctx = await setupWorkspace(t, {
+    runJob(job, q) {
+      q.publish(job, 1, {
+        answers: {},
+        snapshot: { records: [{}], values: [], coverage: { processingComplete: true } },
+      }, true)
+    },
+  })
+  const { id: projectId } = await ctx.call('createProject', { name: 'Pilot' })
+  const { schemaRevisionId } = await ctx.call('initializeSchemaRevision', {
+    projectId, name: 'Pilot revision', definition,
+  })
+  const sourceDocumentIds: string[] = []
+  for (const name of ['Mixed', 'Empty']) {
+    const path = join(dirname(ctx.file), name + '.pdf')
+    writeFileSync(path, '%PDF-1.6\n' + name + '\n%%EOF')
+    sourceDocumentIds.push((await ctx.call('importPDF', { projectId, path, ocr: false })).documentId)
+  }
+  const { batchExtraction } = batchExtractionOpenResponseSchema.parse(await ctx.call('openBatchExtraction', {
+    projectId, schemaRevisionId, strategy: 'ARTICLE', sourceDocumentIds, target: ctx.target,
+  }))
+  await ctx.engine.idle()
+  const [mixed, empty] = batchExtraction.members
+  const adopt = (revision: string) => {
+    const head = ctx.q.get(mixed!.extractionId)
+    const selection = ctx.q.stageSelection(head.id, head.controlVersion, {
+      ...head.inputs, schemaRevisionId: revision, selectionId: randomUUID(),
+    })
+    ctx.q.adoptSelection(head.id, selection.controlVersion, selection.selectionId, [])
+    ctx.q.resume(head.id)
+    return ctx.q.claim()!
+  }
+  const { schemaRevisionId: otherRevision } = await ctx.call('initializeSchemaRevision', {
+    projectId, name: 'Other revision', definition,
+  })
+  const other = adopt(otherRevision)
+  const note = { ...makeValue('v-note', other.inputs.selectionId, otherRevision, 'Retained'),
+    fieldId: 'note', node: { id: 'note', name: 'note', type: 'string' as const }, path: ['records', 0, 'note'] }
+  ctx.q.publish(other, 1, {
+    answers: {}, snapshot: { records: [{ note: 'Retained' }], values: [note], coverage: { processingComplete: true } },
+  }, true)
+  const original = adopt(schemaRevisionId)
+  ctx.q.publish(original, 1, {
+    answers: {},
+    snapshot: {
+      records: [{ title: 'Current', note: 'Retained' }],
+      values: [makeValue('v-title', original.inputs.selectionId, schemaRevisionId, 'Current'), note],
+      coverage: { processingComplete: true },
+    },
+  }, true)
+  for (const valueId of ['v-title', 'v-note']) {
+    await ctx.call('durableSaveCorrection', {
+      id: mixed!.extractionId, valueId, snapshotVersion: 3, expectedRevision: 0, action: 'APPROVED', evidence: [],
+    })
+  }
+  await ctx.call('durableFinalize', { id: mixed!.extractionId, snapshotVersion: 3, feedbackVersion: 2 })
+  await ctx.call('durableFinalize', { id: empty!.extractionId, snapshotVersion: 1, feedbackVersion: 2 })
+  const listing = projectExtractionsResponseSchema.parse(await ctx.call('listProjectExtractions', { projectId }))
+  assert.deepEqual(listing.batchExtractions[0]!.members.map(member => member.currentReview), [null, null])
+  assert.equal(listing.reviewedExtractions.length, 2, 'both finalized reviews remain available in project history')
 })
 
 test('incomplete Article batches export each cut, including version zero and an empty publication, without invented rows', async t => {

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import type { DurableStatus } from 'extraction/durable-contract'
+import { isRetiredNativePlaceholder } from 'extraction/value-disagreement'
 
 export type Inputs = {
   projectId: string
@@ -726,7 +727,7 @@ export class Queue {
       }
       const snapshot = hasPostRestartSnapshot ? this.latest(id, head.version)?.snapshot : undefined
       const values = (snapshot?.values ?? []).filter(
-        value => !(Array.isArray(value.lineage) && value.lineage.includes('native-empty-reconciled')),
+        value => !isRetiredNativePlaceholder(value),
       )
       if (reprocessValueIds.some(v => !values.some(saved => saved.id === v))) {
         throw Error('selection_invalid')

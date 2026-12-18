@@ -6,6 +6,7 @@
 
 import { createHash } from 'node:crypto'
 import type { Database, DatabaseOrm } from 'db'
+import { batchExecutionStatus } from './batch.js'
 import { DURABLE_EXTRACTION_PROTOCOL, durableStatus } from './durable-contract.js'
 import { modelChoice, storedSettings, type ActiveSettings, type ExtractionMethodIntent } from './extraction-method.js'
 import { deriveAttempts, readAttemptRows } from './postgres-attempts.js'
@@ -102,12 +103,7 @@ export async function loadBatches(
         // Pilot progress counts a finalized current cut produced by this batch's own Schema Revision only.
         currentReview: currentReview?.schemaRevisionId === batch.schemaRevisionId ? currentReview : null,
       }))
-    const executionStatus: ProjectOperationStatus =
-      members.length > 0 && members.every((member) => member.executionStatus === 'QUEUED')
-        ? 'QUEUED'
-        : members.every((member) => member.executionStatus === 'COMPLETED' || member.executionStatus === 'FAILED' || member.executionStatus === 'STOPPED')
-          ? 'COMPLETED'
-          : 'RUNNING'
+    const executionStatus = batchExecutionStatus(members)
     loaded.push({
       batchExtractionId: batch.id,
       projectContextId,

@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { BATCH_EXTRACTION_SELECTION_LIMIT, PILOT_BATCH_SELECTION_LIMIT } from 'extraction/batch'
+import { BATCH_EXTRACTION_SELECTION_LIMIT, PILOT_BATCH_SELECTION_LIMIT, batchExecutionStatus } from 'extraction/batch'
+import { medianPageRate } from 'extraction/conversion-estimate'
+import { RETIRED_NATIVE_PLACEHOLDER } from 'extraction/value-disagreement'
 import { isRecord, parseSavedSchemaDefinition, strategyOf } from 'extraction/schema'
 import {
   buildDurableBatchExportPayload,
@@ -11,11 +13,8 @@ import {
   type ExportFormat,
   type ExportPayload,
 } from 'extraction-result-export'
-import {
-  batchCompareProjectionsResponseSchema,
-  type BatchCompareProjectionsResponse,
-  type ComparisonBasisDto,
-} from '../../studio/shared/batchCompare.contract.ts'
+import type { BatchCompareProjectionsResponse } from '../../studio/shared/batchCompare.contract.ts'
+import { batchCompareProjections, comparisonExtractionIds } from '../../studio/shared/batchCompareProjections.ts'
 import {
   batchExtractionEstimateResponseSchema,
   batchExtractionOpenResponseSchema,
@@ -25,7 +24,6 @@ import {
   type BatchExtractionMember,
   type LatestExtraction,
 } from '../../studio/shared/batchExtraction.contract.ts'
-import { canCompareBatchMember, diffBatchExtractions } from '../../studio/shared/batchComparison.ts'
 import { schemaRevisionSchema, type SchemaRevision } from '../../studio/shared/schemaRevision.contract.ts'
 import { normalizeLegacyTarget, sameCompatBaseUrl, type ModelConfig, type Target } from './connections.ts'
 import { validateExecutableDefinition, type DefinitionStore } from './definition.ts'
@@ -132,6 +130,7 @@ type MemberQueryRow = {
 }
 
 type PartCounts = {
+  savedRevisionId: string | null
   savedCount: number
   missingCount: number
 }
@@ -141,35 +140,6 @@ type FinalizedCut = {
   feedbackVersion: number
   createdAt: string
   schemaRevisionId: string
-}
-
-function median(values: number[]) {
-  const sorted = values.sort((a, b) => a - b)
-  const middle = Math.floor(sorted.length / 2)
-  return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2
-}
-
-function batchExecutionStatus(members: readonly BatchExtractionMember[]): BatchExtraction['executionStatus'] {
-  if (members.length === 0) return 'COMPLETED'
-  let allQueued = true
-  let anyQueued = false
-  for (const member of members) {
-    if (
-      member.executionStatus === 'RUNNING' ||
-      member.executionStatus === 'PAUSING' ||
-      member.executionStatus === 'STOPPING'
-    ) {
-      return 'RUNNING'
-    }
-    if (member.executionStatus === 'QUEUED') {
-      anyQueued = true
-    } else {
-      allQueued = false
-    }
-  }
-  if (allQueued) return 'QUEUED'
-  if (anyQueued) return 'RUNNING'
-  return 'COMPLETED'
 }
 
 function toSchemaRevisionDto(rev: ReturnType<DefinitionStore['getSchemaRevision']>): SchemaRevision | null {
@@ -216,21 +186,22 @@ export class BatchStore {
     const rows = this.q.db
       .prepare(
         `SELECT job,
-          count(*) FILTER (
-            WHERE json_extract(body,'$.processing')='saved'
-              AND coalesce(json_extract(body,'$.lineage[0]'),'')<>'native-empty-reconciled'
-          ) AS savedCount,
-          count(*) FILTER (
-            WHERE json_extract(body,'$.processing')='absent'
-              AND coalesce(json_extract(body,'$.lineage[0]'),'')<>'native-empty-reconciled'
-          ) AS missingCount
+          CASE WHEN count(DISTINCT json_extract(body,'$.schemaRevisionId'))
+                    FILTER (WHERE json_extract(body,'$.processing')='saved') = 1
+               THEN min(json_extract(body,'$.schemaRevisionId'))
+                    FILTER (WHERE json_extract(body,'$.processing')='saved')
+          END AS savedRevisionId,
+          count(*) FILTER (WHERE json_extract(body,'$.processing')='saved') AS savedCount,
+          count(*) FILTER (WHERE json_extract(body,'$.processing')='absent') AS missingCount
         FROM part
         WHERE job IN (${placeholders}) AND until IS NULL AND path LIKE '["snapshot","values",%'
+          AND NOT EXISTS (SELECT 1 FROM json_each(body,'$.lineage') WHERE value=?)
         GROUP BY job`,
       )
-      .all(...unique)
+      .all(...unique, RETIRED_NATIVE_PLACEHOLDER)
     for (const row of rows) {
       out.set(String(row.job), {
+        savedRevisionId: typeof row.savedRevisionId === 'string' ? row.savedRevisionId : null,
         savedCount: Number(row.savedCount ?? 0),
         missingCount: Number(row.missingCount ?? 0),
       })
@@ -323,15 +294,16 @@ export class BatchStore {
         const state = String(m.state) as Parameters<typeof durableStatusOf>[0]['state']
         const intent = String(m.intent) as Parameters<typeof durableStatusOf>[0]['intent']
         const version = Number(m.version)
-        const counts = partCounts.get(extractionId) ?? { savedCount: 0, missingCount: 0 }
+        const counts = partCounts.get(extractionId) ?? { savedRevisionId: null, savedCount: 0, missingCount: 0 }
         const rev = currentReviews.get(extractionId)
+        // A pilot needs saved values produced entirely under its own revision (readDurableSummaries).
         const currentReview =
-          rev && rev.schemaRevisionId === row.schemaRevisionId
+          rev && counts.savedRevisionId === row.schemaRevisionId
             ? {
                 snapshotVersion: rev.snapshotVersion,
                 feedbackVersion: rev.feedbackVersion,
                 createdAt: rev.createdAt,
-                schemaRevisionId: rev.schemaRevisionId,
+                schemaRevisionId: counts.savedRevisionId,
               }
             : null
         return {
@@ -353,7 +325,7 @@ export class BatchStore {
       const pending = rawMembers.filter(m => m.intent === 'RUN' && (m.state === 'queued' || m.state === 'running'))
       let estimate: BatchExtraction['estimate']
       if (current && elapsed !== undefined && samples.length && pending.every(m => m.pageCount > 0 && m.epoch <= 1)) {
-        const rate = median(samples.map(m => m.workerMs! / m.pageCount))
+        const rate = medianPageRate(samples.map(m => ({ ms: m.workerMs!, pages: m.pageCount })))
         const remainingMs = Math.round(pending.reduce((sum, m) =>
           sum + Math.max(0, rate * m.pageCount - (m === current ? elapsed : 0)), 0))
         estimate = {
@@ -933,7 +905,7 @@ export class BatchStore {
         .all(input.projectId, input.schemaRevisionId, input.strategy, input.target.id,
           input.target.provider, input.target.model, input.target.baseUrl)
       if (samples.length) {
-        const rate = median(samples.map(row => Number(row.ms) / Number(row.pages)))
+        const rate = medianPageRate(samples.map(row => ({ ms: Number(row.ms), pages: Number(row.pages) })))
         const perDocumentMs = Object.fromEntries(docs.map(d => [String(d.id), Math.round(Number(d.pageCount) * rate)]))
         return batchExtractionEstimateResponseSchema.parse({
           available: true, estimatedMs: Object.values(perDocumentMs).reduce((sum, ms) => sum + ms, 0),
@@ -962,13 +934,7 @@ export class BatchStore {
     const baseline = this.readBatch(input.baselineBatchId, input.projectId)
     const target = this.readBatch(input.targetBatchId, input.projectId)
 
-    const extractionIds = new Set<string>()
-    for (const member of [...baseline.members, ...target.members]) {
-      if (canCompareBatchMember(member)) {
-        extractionIds.add(member.extractionId)
-      }
-    }
-
+    const extractionIds = comparisonExtractionIds(baseline, target)
     const pagesMap = new Map<string, ReturnType<DurableStore['page']>>()
     for (const extractionId of extractionIds) {
       try {
@@ -997,65 +963,7 @@ export class BatchStore {
     for (const row of this.q.db.prepare('SELECT id, name FROM document WHERE projectId=?').all(input.projectId)) {
       docNames.set(String(row.id), displayName(String(row.name)))
     }
-    const documentName = (sourceDocumentId: string) => docNames.get(sourceDocumentId) ?? sourceDocumentId
-
-    const inputs = {
-      baseline,
-      target,
-      baselinePages: pagesMap,
-      targetPages: pagesMap,
-      baselineSchema,
-      targetSchema,
-      documentName,
-    }
-    const generatedAt = new Date().toISOString()
-
-    const project = (basis: ComparisonBasisDto) => {
-      const comparison = diffBatchExtractions({ ...inputs, basis })
-      return {
-        baselineBatchId: baseline.batchExtractionId,
-        targetBatchId: target.batchExtractionId,
-        basis,
-        baselineSchema,
-        targetSchema,
-        columns: comparison.columns.map(column => ({
-          fieldId: column.fieldId,
-          name: column.name,
-          displayName: column.displayName,
-          document: column.document,
-          schemaChangeKind: column.schemaChange?.kind ?? null,
-        })),
-        rows: comparison.rows.map(row => {
-          const basePage = row.baselineMember ? pagesMap.get(row.baselineMember.extractionId) ?? null : null
-          const targetPage = row.targetMember ? pagesMap.get(row.targetMember.extractionId) ?? null : null
-          return {
-            sourceDocumentId: row.sourceDocumentId,
-            name: row.name,
-            alignment: row.alignment,
-            ...(row.unavailableReason ? { unavailableReason: row.unavailableReason } : {}),
-            baselineExtractionId: row.baselineMember?.extractionId ?? null,
-            targetExtractionId: row.targetMember?.extractionId ?? null,
-            baselineSnapshotVersion: basePage?.snapshotVersion ?? null,
-            baselineFeedbackVersion: basePage?.feedbackVersion ?? null,
-            targetSnapshotVersion: targetPage?.snapshotVersion ?? null,
-            targetFeedbackVersion: targetPage?.feedbackVersion ?? null,
-            cells: Object.fromEntries(row.cells.entries()),
-            changedCount: row.changedCount,
-            missingBaseline: row.missingBaseline,
-            missingTarget: row.missingTarget,
-            recordsBaseline: row.recordsBaseline,
-            recordsTarget: row.recordsTarget,
-          }
-        }),
-        stats: comparison.stats,
-        generatedAt,
-      }
-    }
-
-    return batchCompareProjectionsResponseSchema.parse({
-      model: project('model'),
-      reviewed: project('reviewed'),
-    })
+    return batchCompareProjections({ baseline, target, pagesMap, baselineSchema, targetSchema, docNames })
   }
 
   async exportBatch(input: {

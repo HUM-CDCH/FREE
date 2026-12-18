@@ -3,6 +3,7 @@ import type { DurablePage } from 'extraction/durable-types'
 import type { SchemaNode } from 'extraction/schema'
 import type { BatchExtraction } from '../shared/batchExtraction.contract'
 import type { SchemaRevision } from '../shared/schemaRevision.contract'
+import { comparisonExtractionIds } from '../shared/batchCompareProjections'
 import { diffBatchExtractions } from './batchComparison'
 
 type SavedValue = DurablePage['values'][number]
@@ -86,6 +87,15 @@ function makeSchema(id: string, num: number, nodes: SchemaNode[]): SchemaRevisio
 }
 
 describe('diffBatchExtractions', () => {
+  it('only reads aligned, reviewable pairs once across both comparison bases', () => {
+    const baseline = makeBatch('base', 'rev', 1, ['a', 'b', 'c', 'old'], [])
+    const target = makeBatch('target', 'rev', 2, ['c', 'a', 'new', 'b'], [])
+    baseline.members[1]!.reviewable = false
+    target.members[0]!.executionStatus = 'FAILED'
+    expect(comparisonExtractionIds(baseline, target)).toEqual(['base-a', 'target-a'])
+    expect(comparisonExtractionIds(baseline, baseline)).toEqual(['base-a', 'base-c', 'base-old'])
+  })
+
   it('aligns shared documents, counts missing deltas, and propagates schema changes to columns', () => {
     const schemaA = makeSchema('rev-3', 3, [
       { id: 'f-author', name: 'author', type: 'string' },

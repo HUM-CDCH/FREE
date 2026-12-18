@@ -11,11 +11,7 @@ import {
   type ScheduleBatchResult,
 } from 'extraction'
 import { createDurableRepository, type DurablePage } from 'extraction/durable'
-import {
-  batchCompareProjectionsResponseSchema,
-  type ComparisonBasisDto,
-} from '../shared/batchCompare.contract.js'
-import { canCompareBatchMember, diffBatchExtractions } from '../shared/batchComparison.js'
+import { batchCompareProjections, comparisonExtractionIds } from '../shared/batchCompareProjections.js'
 import {
   batchExtractionEstimateRequestSchema,
   batchExtractionEstimateResponseSchema,
@@ -434,19 +430,9 @@ export function createResearcherApiHandlers(
       unavailableUnlessNotFound(error, 'Batch Extraction was not found.')
     }
 
-    const baselineMemberByDoc = new Map(
-      baselineSnapshot.members.map((member) => [member.sourceDocumentId, member]),
-    )
-    const extractionIds: string[] = []
-    for (const targetMember of targetSnapshot.members) {
-      const baseMember = baselineMemberByDoc.get(targetMember.sourceDocumentId)
-      if (!baseMember) continue
-      if (!canCompareBatchMember(baseMember) || !canCompareBatchMember(targetMember)) continue
-      extractionIds.push(baseMember.extractionId)
-      if (targetMember.extractionId !== baseMember.extractionId) {
-        extractionIds.push(targetMember.extractionId)
-      }
-    }
+    const baseline = batchDto(baselineSnapshot)
+    const target = batchDto(targetSnapshot)
+    const extractionIds = comparisonExtractionIds(baseline, target)
 
     const [pagesMap, baselineSchemaRecord, targetSchemaRecord, projectWithDocs] = await Promise.all([
       readComparePages(extractionIds).catch((cause) => {
@@ -491,69 +477,8 @@ export function createResearcherApiHandlers(
     const docNames = new Map(
       (projectWithDocs?.sourceDocuments ?? []).map((doc) => [doc.sourceDocumentId, doc.name]),
     )
-    const documentName = (sourceDocumentId: string) => docNames.get(sourceDocumentId) ?? sourceDocumentId
-
-    const inputs = {
-      baseline: batchDto(baselineSnapshot),
-      target: batchDto(targetSnapshot),
-      baselinePages: pagesMap,
-      targetPages: pagesMap,
-      baselineSchema,
-      targetSchema,
-      documentName,
-    }
-    const generatedAt = new Date().toISOString()
-    const project = (basis: ComparisonBasisDto) => {
-      const comparison = diffBatchExtractions({ ...inputs, basis })
-      return {
-        baselineBatchId: baselineSnapshot.batchExtractionId,
-        targetBatchId: targetSnapshot.batchExtractionId,
-        basis,
-        baselineSchema,
-        targetSchema,
-        columns: comparison.columns.map((column) => ({
-          fieldId: column.fieldId,
-          name: column.name,
-          displayName: column.displayName,
-          document: column.document,
-          schemaChangeKind: column.schemaChange?.kind ?? null,
-        })),
-        rows: comparison.rows.map((row) => {
-          const basePage = row.baselineMember
-            ? pagesMap.get(row.baselineMember.extractionId) ?? null
-            : null
-          const targetPage = row.targetMember
-            ? pagesMap.get(row.targetMember.extractionId) ?? null
-            : null
-          return {
-            sourceDocumentId: row.sourceDocumentId,
-            name: row.name,
-            alignment: row.alignment,
-            ...(row.unavailableReason ? { unavailableReason: row.unavailableReason } : {}),
-            baselineExtractionId: row.baselineMember?.extractionId ?? null,
-            targetExtractionId: row.targetMember?.extractionId ?? null,
-            baselineSnapshotVersion: basePage?.snapshotVersion ?? null,
-            baselineFeedbackVersion: basePage?.feedbackVersion ?? null,
-            targetSnapshotVersion: targetPage?.snapshotVersion ?? null,
-            targetFeedbackVersion: targetPage?.feedbackVersion ?? null,
-            cells: Object.fromEntries(row.cells.entries()),
-            changedCount: row.changedCount,
-            missingBaseline: row.missingBaseline,
-            missingTarget: row.missingTarget,
-            recordsBaseline: row.recordsBaseline,
-            recordsTarget: row.recordsTarget,
-          }
-        }),
-        stats: comparison.stats,
-        generatedAt,
-      }
-    }
-
     return json(
-      batchCompareProjectionsResponseSchema.parse({
-        model: project('model'),
-        reviewed: project('reviewed'),
-      }),
+      batchCompareProjections({ baseline, target, pagesMap, baselineSchema, targetSchema, docNames }),
       { headers: noStore },
     )
   }
