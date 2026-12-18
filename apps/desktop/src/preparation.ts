@@ -7,11 +7,20 @@ import { z } from 'zod'
 import type { AcceleratorSlot } from './accelerator-slot.ts'
 import { destination, download } from './download.ts'
 import { COMPONENT_KINDS as allKinds, models } from './models.ts'
+import { tesseract } from './tesseract.ts'
+
+type FileComponent = keyof typeof models | 'tesseract'
+
+function componentFiles(kind: FileComponent) {
+  const descriptor = kind === 'tesseract' ? tesseract : models[kind]
+  if (!descriptor) throw Error('invalid_request')
+  return descriptor
+}
 
 type Install = (folder: string, spec: string, signal: AbortSignal) => Promise<void>
 type VerifyCuda = (folder: string, spec: string, signal: AbortSignal) => Promise<boolean>
 
-export type ComponentKind = keyof typeof models | 'cuda'
+export type ComponentKind = typeof allKinds[number]
 export type QueueItemStatus = {
   kind: ComponentKind
   state: 'pending' | 'downloading' | 'ready' | 'cancelled' | 'failed'
@@ -39,8 +48,8 @@ export type ComponentInventory = {
 }
 
 /** Return the repository directory, even if the package only contains nested files. */
-export function modelFolder(root: string, kind: keyof typeof models): string {
-  const { repo, revision, files } = models[kind]
+export function modelFolder(root: string, kind: FileComponent): string {
+  const { repo, revision, files } = componentFiles(kind)
   const first = files[0]
   return dirname(destination(root, { ...first, repo, revision, name: first.name.split('/')[0] }, false))
 }
@@ -101,8 +110,6 @@ export class Preparation {
   readonly #cuda: ReturnType<typeof component>
   readonly #verifyCuda?: VerifyCuda
   readonly #acceleratorSlot?: AcceleratorSlot
-  #scanMarks = false
-  #scanRequest = 0
   #last: Status | null = null
   #active?: AbortController
   #pending = Promise.resolve()
@@ -114,28 +121,12 @@ export class Preparation {
     install?: Install,
     verifyCuda?: VerifyCuda,
     acceleratorSlot?: AcceleratorSlot,
-    private readonly checkScanMarks?: () => Promise<boolean>,
   ) {
     this.#root = root
     this.#transfer = transfer
     this.#cuda = component(root, descriptor, install)
     this.#verifyCuda = verifyCuda
     this.#acceleratorSlot = acceleratorSlot
-  }
-
-  // Consent is scoped to this writer session. The reader independently checks
-  // the trusted installation and language digests before touching a scan.
-  get scanMarks() { return this.#scanMarks }
-
-  async setScanMarks(enabled: boolean) {
-    const request = ++this.#scanRequest
-    this.#scanMarks = false
-    if (!enabled) return false
-    const verified = await this.checkScanMarks?.().catch(() => false)
-    if (request !== this.#scanRequest) throw Error('cancelled')
-    if (!verified) throw Error('scan_marks_unavailable')
-    this.#scanMarks = true
-    return true
   }
 
   get runtime() {
@@ -163,8 +154,8 @@ export class Preparation {
   cancel() { this.#active?.abort() }
   finish() { return this.#pending }
 
-  private inspectModel(kind: keyof typeof models): ComponentInventory {
-    const { repo, revision, files } = models[kind]
+  private inspectModel(kind: FileComponent): ComponentInventory {
+    const { repo, revision, files } = componentFiles(kind)
     const size = files.reduce((sum, file) => sum + file.size, 0)
     let installed = false, partialBytes = 0
     try {
@@ -195,6 +186,10 @@ export class Preparation {
     return { kind, repo, revision, size, installed, partialBytes }
   }
 
+  get tesseractFolder() {
+    return tesseract && this.inspectModel('tesseract').installed ? modelFolder(this.#root, 'tesseract') : undefined
+  }
+
   inventory(): ComponentInventory[] {
     const result: ComponentInventory[] = []
     for (const kind of allKinds) {
@@ -213,7 +208,7 @@ export class Preparation {
           else if (pst && pst.isFile() && pst.nlink === 1) partialBytes = Math.min(pst.size, size)
         } catch { partialBytes = 0 }
         result.push({ kind, repo, revision, size, expanded, installed, partialBytes })
-      } else {
+      } else if (kind !== 'tesseract' || tesseract) {
         result.push(this.inspectModel(kind))
       }
     }
@@ -221,7 +216,7 @@ export class Preparation {
   }
 
   verify(kind: ComponentKind, signal?: AbortSignal): Promise<{ kind: ComponentKind; valid: boolean }> {
-    const choices = { ...models, cuda: this.#cuda }
+    const choices = { ...models, tesseract, cuda: this.#cuda }
     if (!allKinds.includes(kind) || !choices[kind]) throw Error('invalid_request')
     if (this.#active) throw Error('download_busy')
     const slotRelease = kind === 'cuda' && this.#acceleratorSlot ? this.#acceleratorSlot.tryAcquire() : undefined
@@ -243,7 +238,7 @@ export class Preparation {
           combined.throwIfAborted()
           return { kind, valid }
         }
-        const { repo, revision, files } = models[kind]
+        const { repo, revision, files } = componentFiles(kind)
         const folder = modelFolder(this.#root, kind)
         if (!closedSnapshot(folder, files)) return { kind, valid: false }
         const noFollow = constants.O_NOFOLLOW ?? 0
@@ -282,7 +277,7 @@ export class Preparation {
   }
 
   remove(kind: ComponentKind): void {
-    const choices = { ...models, cuda: this.#cuda }
+    const choices = { ...models, tesseract, cuda: this.#cuda }
     if (!allKinds.includes(kind) || !choices[kind]) throw Error('invalid_request')
     if (this.#active) throw Error('download_busy')
     const slotRelease = kind === 'cuda' && this.#acceleratorSlot ? this.#acceleratorSlot.tryAcquire() : undefined
@@ -318,7 +313,7 @@ export class Preparation {
   }
 
   start(raw: unknown) {
-    const choices = { ...models, cuda: this.#cuda }
+    const choices = { ...models, tesseract, cuda: this.#cuda }
     const kind = allKinds.find(kind =>
       choices[kind] && isDeepStrictEqual(raw, { kind, revision: choices[kind].revision }))
     if (!kind) throw Error('invalid_request')
@@ -366,7 +361,7 @@ export class Preparation {
     const items = (raw as { items: unknown }).items
     if (!Array.isArray(items) || !items.length) throw Error('invalid_request')
 
-    const choices = { ...models, cuda: this.#cuda }
+    const choices = { ...models, tesseract, cuda: this.#cuda }
     const seen = new Set<ComponentKind>()
     const plan = items.map(entry => {
       const kind = allKinds.find(k =>

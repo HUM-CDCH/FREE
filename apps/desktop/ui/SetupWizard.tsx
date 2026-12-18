@@ -55,6 +55,11 @@ const CARD_META: Record<ComponentKind, { title: string; role: string; descriptio
     role: 'OCR',
     description: 'Alternative local OCR engine for scanned pages and dense layouts.',
   },
+  tesseract: {
+    title: 'Word highlights on scans — Tesseract 5',
+    role: 'Optional',
+    description: 'Locate individual words on scanned pages. Includes English, Danish, German and French. Your OCR engine stays the same.',
+  },
   cuda: {
     title: 'NVIDIA GPU Acceleration (CUDA)',
     role: 'GPU Accelerator',
@@ -83,6 +88,7 @@ export function initialWizardSelection(
     support: false,
     surya: !suryaInstalled && !ocrInstalled,
     ocr: ocrInstalled || preferredOcr === 'granite_docling_v2_2b',
+    tesseract: false,
     cuda: !cudaInstalled && cudaOffered && !!advice?.cuda.preselect,
   }
 }
@@ -158,7 +164,7 @@ export function remainingQueueItems(
     for (const item of preparation.queue) {
       if (item.state === 'ready') continue
       const inv = inventory.find(entry => entry.kind === item.kind)
-      const revision = inv?.revision ?? (item.kind !== 'cuda' ? models[item.kind].revision : undefined)
+      const revision = inv?.revision ?? (item.kind !== 'cuda' && item.kind !== 'tesseract' ? models[item.kind].revision : undefined)
       if (revision) remaining.push({ kind: item.kind, revision })
     }
     return remaining
@@ -168,7 +174,7 @@ export function remainingQueueItems(
   }
   if (preparation && preparation.state !== 'ready' && !isKindInstalled(inventory, preparation.kind)) {
     const inv = inventory.find(entry => entry.kind === preparation.kind)
-    const revision = inv?.revision ?? (preparation.kind !== 'cuda' ? models[preparation.kind].revision : undefined)
+    const revision = inv?.revision ?? (preparation.kind !== 'cuda' && preparation.kind !== 'tesseract' ? models[preparation.kind].revision : undefined)
     if (revision) return [{ kind: preparation.kind, revision }]
   }
   return []
@@ -485,7 +491,7 @@ export default function SetupWizard({
           ) : step === 'select' ? (
             <div className="space-y-4">
               <p>
-                Choose which local PDF and review models to download. You can also manage, verify, or remove models later in PDF models.
+                Choose which local PDF and review components to download. You can also manage, verify, or remove models later in PDF models.
               </p>
               {(advice.available || hardwareLoading) && (
                 <div className="space-y-1 rounded-xl border border-line bg-surface-muted p-3">
@@ -557,7 +563,7 @@ export default function SetupWizard({
                             <dl className="mt-1 space-y-0.5 text-compact">
                               <div>
                                 <dt className="inline font-semibold text-ink">Repository: </dt>
-                                <dd className="inline font-mono text-ink">{inv.repo}</dd>
+                                <dd className="inline font-mono text-ink">{kind === 'tesseract' && 'PyPI tesserocr 2.13.0 + GitHub '}{inv.repo}</dd>
                               </div>
                               <div>
                                 <dt className="inline font-semibold text-ink">Revision: </dt>
@@ -606,7 +612,7 @@ export default function SetupWizard({
                   Total download size for missing selected items: {formatBytes(missingBytes)}
                 </p>
                 <p>
-                  Downloads come from Hugging Face only when you confirm and are verified locally with SHA-256. Your PDFs stay on this device.
+                  Downloads from Hugging Face, PyPI or GitHub start only when you confirm and are verified locally with SHA-256. Your PDFs stay on this device.
                 </p>
               </div>
 

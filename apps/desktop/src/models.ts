@@ -50,7 +50,7 @@ export const models = {
 } as const
 
 export const MODEL_KINDS = ['layout', 'table', 'surya', 'ocr', 'embedding', 'support'] as const
-export const COMPONENT_KINDS = [...MODEL_KINDS, 'cuda'] as const
+export const COMPONENT_KINDS = [...MODEL_KINDS, 'tesseract', 'cuda'] as const
 export const OCR_MODELS = ['surya', 'granite_docling_v2_2b'] as const
 export type OcrModel = (typeof OCR_MODELS)[number]
 export type ModelKind = keyof typeof models

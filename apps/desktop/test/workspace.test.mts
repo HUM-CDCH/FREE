@@ -98,34 +98,12 @@ async function project(t, options?: Parameters<typeof start>[3]) {
   const request = { request: randomUUID(), sourceIds: [id], projectId, schemaId, mode: 'sample', target }
   return { ...service, projectId, id, target, schemaId, extractionSchemaId, request }
 }
-test('word placement requires explicit session consent and successful verification, including after a cancelled probe', async t => {
-  let checks = 0
-  let allowed = false
-  let pending: Promise<boolean> | undefined
-  const preparation = new Preparation('unused', undefined, undefined, undefined, undefined, undefined, async () => {
-    checks++
-    return pending ?? allowed
-  })
-  const { call, q } = start(t, undefined, preparation)
-  assert.ok(!(await call('state')).scanMarks)
-  assert.equal(checks, 0)
+test('scan positioning has no session switch or configurable executable path', async t => {
+  const { call, q } = start(t)
+  assert.ok(!('scanMarks' in await call('state')))
+  await assert.rejects(call('setScanMarks', { enabled: true }))
   await assert.rejects(call('setScanMarks', { enabled: true, directory: 'untrusted' }))
-  assert.equal(checks, 0)
-  await assert.rejects(call('setScanMarks', { enabled: true }), /scan_marks_unavailable/)
-  assert.ok(!(await call('state')).scanMarks)
-  allowed = true
-  assert.equal(await call('setScanMarks', { enabled: true }), true)
-  assert.equal((await call('state')).scanMarks, true)
   assert.equal(q.db.prepare("SELECT count(*) n FROM preference WHERE key LIKE '%scan%'").get().n, 0)
-  assert.equal(new Preparation('unused').scanMarks, false)
-  const late = Promise.withResolvers<boolean>()
-  pending = late.promise
-  const enabling = call('setScanMarks', { enabled: true })
-  await call('setScanMarks', { enabled: false })
-  late.resolve(true)
-  await assert.rejects(enabling, /cancelled/)
-  assert.ok(!(await call('state')).scanMarks)
-  assert.equal(checks, 3)
 })
 
 test('RPC strict method boundary', async (t) => {

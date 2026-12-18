@@ -46,30 +46,7 @@ export type BatchActionConfirmResult =
       reasoningTarget?: Target | null
     }
 
-export type SchemaSuggestionConsent = {
-  kind: 'suggest'
-  retry: boolean
-  projectId: string
-  target: Target
-  credentialGeneration: number
-  sources: { documentId: string; name: string; revisionId: string; currentRevisionId: string }[]
-}
-
-export function suggestionConsentIssue(
-  workspace: DesktopWorkspaceState | undefined,
-  consent: SchemaSuggestionConsent,
-): 'connection_changed' | 'stale_source' | undefined {
-  if (!workspace || workspace.projectId !== consent.projectId) return 'stale_source'
-  const { target, credentialGeneration } = consent
-  const live = destination(workspace, 'schema')
-  if (!sameTarget(live, target) || live?.baseUrl !== target.baseUrl ||
-      workspace.credentialGenerations?.[target.id] !== credentialGeneration) return 'connection_changed'
-  if (consent.sources.some(pin => !workspace.sources.some(source =>
-    source.documentId === pin.documentId && source.id === pin.currentRevisionId))) return 'stale_source'
-}
-
 export type DesktopBatchApiOptions = {
-  confirmSchemaSuggestion?: (summary: SchemaSuggestionConsent) => Promise<boolean>
   getWorkspace?: () => DesktopWorkspaceState | undefined
   onMutate?: () => void
   confirmBatchAction?: (action: BatchActionConfirmation) => Promise<BatchActionConfirmResult>
@@ -265,13 +242,13 @@ export function createDesktopBatchApi(
     const ws = options?.getWorkspace?.()
     if (!ws || ws.projectId !== projectId) throw toDesktopBatchError('invalid_batch_selection')
     const live = destination(ws, 'schema')
-    if (!live || !options?.confirmSchemaSuggestion) throw toDesktopBatchError('connection_missing')
+    if (!live) throw toDesktopBatchError('connection_missing')
     // Snapshot the route and only its credential generation before even an asynchronous retry lookup.
     const target = { ...live }
     const generation = ws.credentialGenerations?.[target.id]
     if (generation === undefined || !Number.isSafeInteger(generation) || generation < 0)
       throw toDesktopBatchError('connection_changed')
-    const byDocument = new Map(ws.sources.map(source => [source.documentId, { id: source.id, name: source.name }]))
+    const byDocument = new Map(ws.sources.map(source => [source.documentId, source.id]))
     const retry = 'expectedAttempt' in request
     let pins: BatchSchemaSuggestion['sources']
     if (retry) {
@@ -283,29 +260,25 @@ export function createDesktopBatchApi(
     } else {
       pins = request.sourceDocumentIds.map(sourceDocumentId => ({
         sourceDocumentId,
-        sourceRepresentationRevisionId: byDocument.get(sourceDocumentId)?.id ?? '',
+        sourceRepresentationRevisionId: byDocument.get(sourceDocumentId) ?? '',
       }))
     }
     if (!pins.length || pins.length > BATCH_EXTRACTION_SELECTION_LIMIT ||
         new Set(pins.map(pin => pin.sourceDocumentId)).size !== pins.length)
       throw toDesktopBatchError('invalid_batch_selection')
-    const sources = pins.map(({ sourceDocumentId: documentId, sourceRepresentationRevisionId: revisionId }) => {
-      const current = byDocument.get(documentId)
-      if (!current || !revisionId) throw toDesktopBatchError('invalid_batch_selection')
-      return { documentId, revisionId, name: current.name, currentRevisionId: current.id }
+    checkAborted(signal)
+    const current = options?.getWorkspace?.()
+    if (!current || current.projectId !== projectId) throw toDesktopBatchError('stale_source')
+    const assigned = destination(current, 'schema')
+    if (!sameTarget(assigned, target) || assigned?.baseUrl !== target.baseUrl ||
+        current.credentialGenerations?.[target.id] !== generation) throw toDesktopBatchError('connection_changed')
+    const sourceRevisionIds = pins.map(({ sourceDocumentId, sourceRepresentationRevisionId }) => {
+      const original = byDocument.get(sourceDocumentId)
+      if (!original || !sourceRepresentationRevisionId) throw toDesktopBatchError('invalid_batch_selection')
+      if (!current.sources.some(source => source.documentId === sourceDocumentId && source.id === original))
+        throw toDesktopBatchError('stale_source')
+      return sourceRepresentationRevisionId
     })
-    const summary: SchemaSuggestionConsent = {
-      kind: 'suggest', projectId, retry, target, credentialGeneration: generation, sources,
-    }
-    const validate = () => {
-      checkAborted(signal)
-      const issue = suggestionConsentIssue(options?.getWorkspace?.(), summary)
-      if (issue) throw toDesktopBatchError(issue)
-    }
-    validate()
-    if (!await options.confirmSchemaSuggestion(summary)) throw makeAbortError()
-    validate()
-    const sourceRevisionIds = sources.map(source => source.revisionId)
     const expected = { projectId, expectedTarget: target, expectedCredentialGenerations: { [target.id]: generation } }
     return retry
       ? suggestionRpc('retrySchemaSuggestion', { ...expected, ...request, expectedSourceRevisionIds: sourceRevisionIds }, signal)
@@ -357,7 +330,7 @@ export function createDesktopBatchApi(
           if (!confirmed || confirmed.actionKey !== expectedKey) {
             throw toDesktopBatchError('connection_changed')
           }
-          // Verify that no async workspace refresh replaced the confirmed destination while the dialog was open.
+          // A workspace refresh must never redirect an action already in progress.
           if (workspace) {
             const liveReasoning = live.reasoning && (!live.fields || !sameTarget(live.fields, live.reasoning))
               ? live.reasoning
@@ -593,7 +566,7 @@ export function createDesktopBatchApi(
     schemaChatTransport: createBatchPreparationChatTransport(invoke, options?.getWorkspace),
 
     capabilities: {
-      schemaSuggestions: Boolean(options?.confirmSchemaSuggestion),
+      schemaSuggestions: Boolean(options?.getWorkspace),
       // Desktop keys live in the local connection manager. Never use Studio's browser key handoff.
       onKeyRequired: () => {},
       liveEstimate: true,

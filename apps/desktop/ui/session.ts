@@ -93,7 +93,6 @@ export type DesktopWorkspaceState = Omit<
 
 const errors: Record<string, string> = {
   download_busy: 'A download is in progress. Check PDF models.',
-  scan_marks_unavailable: 'A supported system installation of Tesseract 5 and its four verified language files could not be found. Scan highlights will use the original block.',
   layout_missing: 'Open PDF models and download Layout before importing a PDF.',
   ocr_missing: 'Download the selected OCR model in PDF models or turn off local OCR.',
   conversion_failed: 'FREE could not read this PDF. Check that the file opens and try again.',
@@ -422,6 +421,24 @@ export function sameTarget(current: Target | undefined, target: Target) {
   return !!current && current.id === target.id && current.provider === target.provider && current.model === target.model &&
     sameCompatBaseUrl(target.provider, current.baseUrl, target.baseUrl) && current.credential === target.credential &&
     current.contextTokens === target.contextTokens && current.maxTokens === target.maxTokens
+}
+
+export function distinctReasoningTarget(fields: Target | undefined, reasoning: Target | undefined): Target | undefined {
+  return reasoning && (!fields || !sameTarget(fields, reasoning)) ? reasoning : undefined
+}
+
+export function jobTargetsMatchLive(
+  inputs: { target: Target; reasoningTarget?: Target },
+  currentFields: Target | undefined,
+  currentReasoning?: Target | undefined,
+): boolean {
+  if (!sameTarget(currentFields, inputs.target)) return false
+  const jobReasoning = distinctReasoningTarget(inputs.target, inputs.reasoningTarget)
+  const liveReasoning = distinctReasoningTarget(currentFields, currentReasoning)
+  if (jobReasoning) {
+    return sameTarget(liveReasoning ?? currentFields, jobReasoning)
+  }
+  return !liveReasoning
 }
 
 /**

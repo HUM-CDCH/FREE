@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { constants, lstatSync, mkdirSync, renameSync } from 'node:fs'
 import { open, type FileHandle } from 'node:fs/promises'
 import { dirname, isAbsolute, join, normalize, parse, sep } from 'node:path'
+import { tesseractUrl } from './tesseract.ts'
 
 export type Asset = { repo: string; revision: string; name: string; size: number; sha256: string }
 
@@ -49,6 +50,8 @@ async function request(asset: Asset, offset: number, signal: AbortSignal, send: 
   let url = new URL('https://huggingface.co/' + asset.repo + '/resolve/' + asset.revision + '/' + asset.name)
   const headers = new Headers({ 'Accept-Encoding': 'identity' })
   if (offset) headers.set('Range', 'bytes=' + offset + '-')
+  const pinned = tesseractUrl(asset)
+  if (pinned) return send(pinned, { signal, redirect: 'error', credentials: 'omit', headers })
   for (let hops = 0; hops <= 5; hops++) {
     signal.throwIfAborted()
     if (url.protocol !== 'https:' || url.username || url.password || url.port ||

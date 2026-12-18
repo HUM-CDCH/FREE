@@ -59,16 +59,12 @@ const {
 } = await import('../ui/desktopDurableApi.ts')
 const { createDesktopProjectApi } = await import('../ui/desktopProjectApi.ts')
 const {
-  BatchConsentDialog,
-  Consent,
-  ProviderApplyConsentDialog,
   buildBatchConsentSummary,
   buildResumeConsentParams,
-  buildResumeConsentSend,
+  resumeExtractionFlow,
   executeBatchResume,
   isTargetRecoverable,
   jobTargetsMatchLive,
-  needsResumeConsent,
   resolveAdmitTargets,
 } = await import('../ui/App.tsx')
 const {
@@ -688,57 +684,7 @@ test('Desktop <Connections /> mounts Studio ProviderConfigPage over IPC with zer
   }
 })
 
-test('ProviderApplyConsentDialog renders new remote destination details and resolves confirm/cancel', async () => {
-  const dom = await setupJsdom()
-  const results: boolean[] = []
-  const root = dom.createRoot(dom.container)
-  try {
-    await act(async () => {
-      root.render(
-        React.createElement(
-          Session.Provider,
-          {
-            value: {
-              data: makeWorkspace(),
-              work: async () => true,
-              busy: '',
-              error: '',
-              notice: '',
-              connect: () => {},
-            },
-          },
-          React.createElement(ProviderApplyConsentDialog, {
-            changes: [
-              {
-                connectionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
-                name: 'EU Gateway',
-                provider: 'openai-compatible',
-                baseUrl: 'https://eu.example/v1',
-                reason: 'new_destination',
-              },
-            ],
-            onResolve: confirmed => results.push(confirmed),
-          }),
-        ),
-      )
-    })
-    await flushTicks(3)
-    assert.match(dom.container.textContent ?? '', /Confirm remote provider destination/)
-    assert.match(dom.container.textContent ?? '', /https:\/\/eu\.example\/v1/)
-    assert.match(dom.container.textContent ?? '', /EU Gateway · OpenAI compatible/)
-
-    const confirmBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('Confirm and apply')) as HTMLButtonElement
-    assert.ok(confirmBtn)
-    await act(async () => { confirmBtn.click() })
-    assert.deepEqual(results, [true])
-  } finally {
-    await act(async () => { root.unmount() })
-    dom.cleanup()
-  }
-})
-
-test('Dual-target (fields != reasoning) disclosure works in single-doc Consent, BatchConsentDialog, and executeBatchResume', async () => {
-  const dom = await setupJsdom()
+test('direct resume refuses a changed reasoning role and explicit restart pins both current roles', async () => {
   const ws = makeWorkspace()
   const dests = extractDestinations(ws)
   assert.equal(dests.fields?.id, CONN_OPENAI)
@@ -773,143 +719,69 @@ test('Dual-target (fields != reasoning) disclosure works in single-doc Consent, 
     },
   }
 
-  // Only reasoning changed relative to live (TARGET_ALT -> TARGET_REASONING): MUST require resume consent!
   assert.equal(jobTargetsMatchLive(pausedDualJob.inputs, TARGET_FIELDS, TARGET_REASONING), false)
-  assert.equal(needsResumeConsent(pausedDualJob, TARGET_FIELDS, TARGET_REASONING), true)
-  assert.equal(needsResumeConsent(pausedDualJob, TARGET_FIELDS, TARGET_ALT), false)
+  assert.equal(jobTargetsMatchLive(pausedDualJob.inputs, TARGET_FIELDS, TARGET_ALT), true)
+  const sent: object[] = []
+  const resume = (restart: boolean) => resumeExtractionFlow({
+    job: pausedDualJob, currentTarget: TARGET_FIELDS, currentReasoningTarget: TARGET_REASONING, restart,
+    callResume: async input => { sent.push(input) },
+  })
+  await assert.rejects(resume(false), /connection_changed/)
+  assert.deepEqual(sent, [])
+  await resume(true)
+  assert.deepEqual(sent, [buildResumeConsentParams(JOB_1, 0, TARGET_FIELDS, TARGET_REASONING, {
+    selectionId: pausedDualJob.inputs.selectionId, controlVersion: pausedDualJob.controlVersion,
+  })])
 
-  // Single-doc Consent shows BOTH Field values and Reasoning destinations, and sends BOTH targets when switching.
-  const resumedSinglePayloads: object[] = []
-  const send = buildResumeConsentSend(pausedDualJob, ws.schemas, ws.extractionSchemas)
-  assert.equal(send.reasoningTarget?.id, CONN_OLLAMA)
-
-  const root = dom.createRoot(dom.container)
-  try {
-    await act(async () => {
-      root.render(
-        React.createElement(
-          Session.Provider,
-          {
-            value: {
-              data: ws,
-              work: async () => true,
-              busy: '',
-              error: '',
-              notice: '',
-              connect: () => {},
-            },
-          },
-          React.createElement(Consent, {
-            send,
-            close: () => {},
-            callResume: async params => { resumedSinglePayloads.push(params) },
-          }),
-        ),
-      )
-    })
-    await flushTicks(3)
-    assert.match(dom.container.textContent ?? '', /Field values/)
-    assert.match(dom.container.textContent ?? '', /OpenAI · gpt-5-mini/)
-    assert.match(dom.container.textContent ?? '', /Reasoning/)
-    assert.match(dom.container.textContent ?? '', /Ollama · qwen3:8b/)
-
-    // Toggle "Switch to the current connection" -> displays live Anthropic reasoning target and submits both targets.
-    const switchCb = dom.container.querySelector('input[type="checkbox"]') as HTMLInputElement
-    assert.ok(switchCb)
-    await act(async () => { switchCb.click() })
-    await flushTicks(2)
-    assert.match(dom.container.textContent ?? '', /Anthropic · claude-sonnet-4-5/)
-
-    const resumeBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('Resume extraction')) as HTMLButtonElement
-    await act(async () => { resumeBtn.click() })
-    await flushTicks(3)
-    assert.equal(resumedSinglePayloads.length, 1)
-    assert.deepEqual(resumedSinglePayloads[0], buildResumeConsentParams(JOB_1, 0, TARGET_FIELDS, TARGET_REASONING))
-
-    // Batch open consent discloses BOTH Field values and Reasoning destinations.
-    const openSummary = buildBatchConsentSummary(
-      { kind: 'open', projectContextId: PROJECT_ID, schemaRevisionId: REV_1, strategy: 'CATALOG', sourceDocumentIds: [DOC_1] },
-      ws,
-    )
-    assert.equal(openSummary.target?.id, CONN_OPENAI)
-    assert.equal(openSummary.reasoningTarget?.id, CONN_ANTHROPIC)
-
-    await act(async () => {
-      root.render(
-        React.createElement(
-          Session.Provider,
-          {
-            value: {
-              data: ws,
-              work: async () => true,
-              busy: '',
-              error: '',
-              notice: '',
-              connect: () => {},
-            },
-          },
-          React.createElement(BatchConsentDialog, {
-            summary: openSummary,
-            currentTarget: TARGET_FIELDS,
-            currentReasoningTarget: TARGET_REASONING,
-            onResolve: () => {},
-          }),
-        ),
-      )
-    })
-    await flushTicks(3)
-    assert.match(dom.container.textContent ?? '', /Field values/)
-    assert.match(dom.container.textContent ?? '', /OpenAI · gpt-5-mini/)
-    assert.match(dom.container.textContent ?? '', /Reasoning/)
-    assert.match(dom.container.textContent ?? '', /Anthropic · claude-sonnet-4-5/)
-
-    // Batch resume detects reasoning-only mismatch and forwards BOTH target and reasoningTarget on switch.
-    const wsWithPaused = makeWorkspace({ jobs: [pausedDualJob] })
-    const resumeSummary = buildBatchConsentSummary(
-      {
-        kind: 'resume',
+  const openSummary = buildBatchConsentSummary(
+    { kind: 'open', projectContextId: PROJECT_ID, schemaRevisionId: REV_1, strategy: 'CATALOG', sourceDocumentIds: [DOC_1] },
+    ws,
+  )
+  assert.equal(openSummary.target?.id, CONN_OPENAI)
+  assert.equal(openSummary.reasoningTarget?.id, CONN_ANTHROPIC)
+  // Batch resume detects reasoning-only mismatch and forwards BOTH target and reasoningTarget on switch.
+  const wsWithPaused = makeWorkspace({ jobs: [pausedDualJob] })
+  const resumeSummary = buildBatchConsentSummary(
+    {
+      kind: 'resume',
+      projectContextId: PROJECT_ID,
+      schemaRevisionId: REV_1,
+      strategy: 'CATALOG',
+      sourceDocumentIds: [DOC_1],
+      batch: {
+        batchExtractionId: BATCH_1,
         projectContextId: PROJECT_ID,
         schemaRevisionId: REV_1,
+        extractionSchemaId: SCHEMA_ID,
+        extractionSchemaName: 'Ledger Template',
+        schemaRevisionNumber: 1,
         strategy: 'CATALOG',
-        sourceDocumentIds: [DOC_1],
-        batch: {
-          batchExtractionId: BATCH_1,
-          projectContextId: PROJECT_ID,
-          schemaRevisionId: REV_1,
-          extractionSchemaId: SCHEMA_ID,
-          extractionSchemaName: 'Ledger Template',
-          schemaRevisionNumber: 1,
-          strategy: 'CATALOG',
-          executionStatus: 'PAUSED',
-          createdAt: '2026-12-16T09:00:00.000Z',
-          trial: false,
-          members: [{ extractionId: JOB_1, sourceDocumentId: DOC_1, sourceRepresentationRevisionId: SRC_REV_1, executionStatus: 'PAUSED', completed: false, reviewable: false, missingCount: 0, currentReview: null }],
-        },
+        executionStatus: 'PAUSED',
+        createdAt: '2026-12-16T09:00:00.000Z',
+        trial: false,
+        members: [{ extractionId: JOB_1, sourceDocumentId: DOC_1, sourceRepresentationRevisionId: SRC_REV_1, executionStatus: 'PAUSED', completed: false, reviewable: false, missingCount: 0, currentReview: null }],
       },
-      wsWithPaused,
-    )
-    assert.equal(resumeSummary.mismatchedCount, 1)
-    assert.equal(resumeSummary.resumableJobs[0]!.reasoningTarget?.id, CONN_OLLAMA)
+    },
+    wsWithPaused,
+  )
+  assert.equal(resumeSummary.mismatchedCount, 1)
+  assert.equal(resumeSummary.resumableJobs[0]!.reasoningTarget?.id, CONN_OLLAMA)
 
-    const batchResumeCalls: ReturnType<typeof buildResumeConsentParams>[] = []
-    const executed = await executeBatchResume({
-      workspace: wsWithPaused,
-      decision: {
-        batchId: BATCH_1,
-        confirmedUnknown: false,
-        switchToCurrentTarget: true,
-        consentedJobs: resumeSummary.resumableJobs,
-      },
-      callResume: async params => { batchResumeCalls.push(params) },
-    })
-    assert.deepEqual(executed.resumed, [JOB_1])
-    assert.equal(batchResumeCalls.length, 1)
-    assert.equal(batchResumeCalls[0]!.target?.id, CONN_OPENAI)
-    assert.equal(batchResumeCalls[0]!.reasoningTarget?.id, CONN_ANTHROPIC)
-  } finally {
-    await act(async () => { root.unmount() })
-    dom.cleanup()
-  }
+  const batchResumeCalls: ReturnType<typeof buildResumeConsentParams>[] = []
+  const executed = await executeBatchResume({
+    workspace: wsWithPaused,
+    decision: {
+      batchId: BATCH_1,
+      confirmedUnknown: false,
+      switchToCurrentTarget: true,
+      consentedJobs: resumeSummary.resumableJobs,
+    },
+    callResume: async params => { batchResumeCalls.push(params) },
+  })
+  assert.deepEqual(executed.resumed, [JOB_1])
+  assert.equal(batchResumeCalls.length, 1)
+  assert.equal(batchResumeCalls[0]!.target?.id, CONN_OPENAI)
+  assert.equal(batchResumeCalls[0]!.reasoningTarget?.id, CONN_ANTHROPIC)
 })
 
 test('desktopBatchApi wires readSavedMethod, subscribeSavedMethod, and dual-target openBatchExtraction', async () => {
@@ -1341,10 +1213,6 @@ test('P4R2-1 & P4R2-4: original-target resume binds selectionId + controlVersion
     },
     counts: { total: 10, settled: 4, failed: 0 },
   }
-  const send = buildResumeConsentSend(job, [], [])
-  assert.equal(send.selectionId, SEL_1)
-  assert.equal(send.controlVersion, 5)
-
   const originalParams = buildResumeConsentParams(
     JOB_1,
     1,
@@ -1923,7 +1791,7 @@ test('P4R5-4 & P4R5-8: SavedConnectionsSection Use for all passes replaceSeparat
   })
 })
 
-test('P4R6-8: sameTarget, isTargetRecoverable, BatchConsentDialog, executeBatchResume, and resolveDesktopTarget treat historical %3b and canonical %3B endpoints as unchanged while rejecting literal ;', async () => {
+test('P4R6-8: sameTarget, isTargetRecoverable, executeBatchResume, and resolveDesktopTarget treat historical %3b and canonical %3B endpoints as unchanged while rejecting literal ;', async () => {
   const CONN_TENANT = '11111111-1111-4111-8111-111111111199'
   const legacyTarget: Target = {
     id: CONN_TENANT,
@@ -2039,45 +1907,6 @@ test('P4R6-8: sameTarget, isTargetRecoverable, BatchConsentDialog, executeBatchR
   assert.equal(summary.mismatchedCount, 1)
   assert.equal(summary.unrecoverableOriginalCount, 0, 'Historical %3b job must remain recoverable against canonical %3B connection')
   assert.equal(summary.destinations[0]!.recoverable, true)
-
-  // BatchConsentDialog enables Confirm using the original destination without forcing switchToCurrentTarget / cleanRestart.
-  const dom = await setupJsdom()
-  const root = dom.createRoot(dom.container)
-  let resolved: { confirmed: boolean; switchToCurrentTarget: boolean } | null = null
-  try {
-    await act(async () => {
-      root.render(
-        React.createElement(
-          Session.Provider,
-          {
-            value: {
-              data: wsSwitchedLive,
-              work: async () => true,
-              busy: '',
-              error: '',
-              notice: '',
-              connect: () => {},
-            },
-          },
-          React.createElement(BatchConsentDialog, {
-            summary,
-            currentTarget: TARGET_ALT,
-            onResolve: res => { resolved = res },
-          }),
-        ),
-      )
-    })
-    await flushTicks(3)
-    assert.doesNotMatch(dom.container.textContent ?? '', /\(removed\)/)
-    const confirmBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('Resume 1 document')) as HTMLButtonElement
-    assert.ok(confirmBtn && !confirmBtn.disabled, 'Confirm button must remain enabled for recoverable %3b original destination')
-    await act(async () => { confirmBtn.click() })
-    assert.equal(resolved?.confirmed, true)
-    assert.equal(resolved?.switchToCurrentTarget, false)
-  } finally {
-    await act(async () => { root.unmount() })
-    dom.cleanup()
-  }
 
   // executeBatchResume submits confirmedOriginalTarget: true without cleanRestart: true.
   const resumePayloads: Array<{ items: Array<Record<string, unknown>> }> = []
@@ -2507,12 +2336,11 @@ test('P4R4-3, P4R4-7, P4R4-13 & P4R4-15: shared URL canonicalizer preserves %3B,
   }
 })
 
-test('P4R8-11: Change inputs, Resume confirmation, Batch consent, and Saved connections distinguish separate named OpenAI accounts on identical model/endpoint', async () => {
+test('P4R8-11: Change inputs and Saved connections distinguish named OpenAI accounts on identical endpoints', async () => {
   const PERSONAL_ID = 'aaaaaaaa-1111-4111-8111-111111111101'
   const LAB_ID = 'bbbbbbbb-2222-4222-8222-222222222202'
   const DUP_A_ID = 'cccccccc-3333-4333-8333-333333333303'
   const DUP_B_ID = 'dddddddd-4444-4444-8444-444444444404'
-  const HISTORICAL_ID = 'eeeeeeee-5555-4555-8555-555555555505'
   const personalTarget: Target = {
     id: PERSONAL_ID,
     provider: 'openai',
@@ -2583,87 +2411,10 @@ test('P4R8-11: Change inputs, Resume confirmation, Batch consent, and Saved conn
   assert.match(dupListing.models[0]!.repo, /OpenAI \(#cccccccc\)/)
   assert.match(dupListing.models[1]!.repo, /OpenAI \(#dddddddd\)/)
 
-  // 3. Resume confirmation (Consent), BatchConsentDialog, and SavedConnectionsSection / RoleAssignmentsSection show Personal vs Lab (and #eeeeeeee for historical)!
+  // Saved connections and role assignments distinguish accounts with identical models.
   const dom = await setupJsdom()
   const root = dom.createRoot(dom.container)
   try {
-    const pausedJob: DesktopJobSummary = {
-      id: JOB_1,
-      state: 'paused',
-      intent: 'PAUSE',
-      controlVersion: 2,
-      version: 1,
-      total: 1,
-      done: 0,
-      failed: 0,
-      unknown: 0,
-      saved: 0,
-      reviewed: false,
-      inputs: {
-        mode: 'single',
-        projectId: PROJECT_ID,
-        schemaRevisionId: REV_1,
-        sourceRevisionId: SRC_REV_1,
-        sourceName: 'folio-01.pdf',
-        target: personalTarget,
-      },
-    }
-    const send = buildResumeConsentSend(pausedJob, ws.schemas, ws.extractionSchemas)
-    await act(async () => {
-      root.render(
-        React.createElement(
-          Session.Provider,
-          { value: { data: ws, work: async () => true, busy: '', error: '', notice: '', connect: () => {} } },
-          React.createElement(Consent, { send, close: () => {}, callResume: async () => {} }),
-        ),
-      )
-    })
-    await flushTicks(3)
-    assert.match(dom.container.textContent ?? '', /Connection/)
-    assert.match(dom.container.textContent ?? '', /Personal/)
-
-    // Switching to live connection (Lab) updates confirmation summary from Personal -> Lab!
-    const switchCb = dom.container.querySelector('input[type="checkbox"]') as HTMLInputElement
-    assert.ok(switchCb)
-    await act(async () => { switchCb.click() })
-    await flushTicks(2)
-    assert.match(dom.container.textContent ?? '', /Lab/)
-
-    // BatchConsentDialog with mixed Personal vs removed historical connection (#eeeeeeee) shows both clearly!
-    await act(async () => {
-      root.render(
-        React.createElement(
-          Session.Provider,
-          { value: { data: ws, work: async () => true, busy: '', error: '', notice: '', connect: () => {} } },
-          React.createElement(BatchConsentDialog, {
-            summary: {
-              kind: 'resume',
-              title: 'Confirm batch resume',
-              confirmLabel: 'Resume batch',
-              target: personalTarget,
-              destinations: [
-                { target: personalTarget, count: 1, isCurrent: false, recoverable: true },
-                { target: { ...labTarget, id: HISTORICAL_ID }, count: 1, isCurrent: false, recoverable: false },
-              ],
-              templateLabel: 'Template v1',
-              names: ['a.pdf', 'b.pdf'],
-              totalUnknown: 0,
-              mismatchedCount: 2,
-              unrecoverableOriginalCount: 1,
-              resumableJobIds: [JOB_1],
-              resumableJobs: [],
-              batchId: BATCH_1,
-            },
-            currentTarget: labTarget,
-            onResolve: () => {},
-          }),
-        ),
-      )
-    })
-    await flushTicks(3)
-    assert.match(dom.container.textContent ?? '', /Personal/)
-    assert.match(dom.container.textContent ?? '', /#eeeeeeee/)
-
     // SavedConnectionsSection & RoleAssignmentsSection display Personal and Lab names!
     await act(async () => {
       root.render(

@@ -19,7 +19,7 @@ acceleration on macOS arm64; Surya 2 and Granite Docling v2 2B run locally via
 `transformers` using pinned weights downloaded only on explicit confirmation).
 The Windows installer keeps Tauri 2's online WebView2 bootstrapper when WebView2
 is absent. Tauri locks its private archive and starts one TypeScript writer over
-inherited pipes. There is no HTTP listener for project data. The local writer uses SQLite with WAL and full synchronization, persisting projects, source revisions, multi-template revisions (`extraction_schema` and `schema_revision`), project chat (`project_chat`), extractions, and review decisions locally. A committed turn binds the attempt, input selection, result version, values, evidence and coverage. Following an unclean exit the researcher must request resumption. A request with an unknown outcome requires confirmation before retry. A stopped extraction cannot be resumed.
+inherited pipes. There is no HTTP listener for project data. The local writer uses SQLite with WAL and full synchronization, persisting projects, source revisions, multi-template revisions (`extraction_schema` and `schema_revision`), project chat (`project_chat`), extractions, and review decisions locally. A committed turn binds the attempt, input selection, result version, values, evidence and coverage. Following an unclean exit the researcher must request resumption. Resume explicitly retries unresolved requests and can incur another charge. There is no automatic retry after interruption. A stopped extraction cannot be resumed.
 
 The desktop uses the same Article and Unified Catalog readers, schema and
 durable value contracts as the web service. New Desktop Article extractions use
@@ -59,9 +59,12 @@ revision may publish its successor. Publication and queue completion commit
 together. Existing extraction pins and results remain usable. Interrupted
 work requires explicit retry.
 
-With explicit consent for the session, new reader attempts may use an
-installed system Tesseract 5 and four SHA-256 verified language files to
-locate words on scans. This passes only local page crops to Tesseract.
+For word highlights on scans, Desktop offers an optional Tesseract 5
+download in Easy setup and PDF models. The reader verifies the pinned
+native wheel and four language files before use, and loads only those
+verified bytes in a private directory for the isolated child process.
+Without a verified download it can use a trusted system Tesseract 5 with
+the same verified languages. Only local page crops are processed.
 Only unambiguous matches may narrow highlight geometry. On failure the
 original block remains. Placement cannot edit the transcription, values,
 source anchors or previously published snapshots.
@@ -80,8 +83,9 @@ the editor still has no template or draft. Proposed edits require review.
 Discard and clearing the project conversation retire the corresponding
 proposals. Local recovery never repeats an inference request.
 
-Desktop asks for confirmation of the model destination and selected PDF
-revisions before a Batch Schema Suggestion or a retry. The selection covers
+Starting or retrying a Batch Schema Suggestion uses the selected PDF
+revisions and the assigned model directly. Desktop checks the destination,
+credential generation and source pins again before dispatch. The selection covers
 1–50 Source Documents. Retry uses the same revisions. An interrupted attempt
 requires explicit retry. The last settled proposal survives failure or stop.
 Saving a suggestion creates an ordinary template with Record Scope unset.
@@ -92,7 +96,7 @@ Backups include these rows. Generating a template from a spreadsheet uses the
 headers locally and retains the version and column-to-field mapping. It sends
 no spreadsheet content to a model.
 
-Local PDF and review model weights, optional CUDA,
+Local PDF and review model weights, optional Tesseract and CUDA,
 and the optional Codex runtime (`codex-app-server`) require explicit user
 confirmation and SHA-256 verification before installation or use. Local GPU and
 memory detection runs strictly on-device inside an isolated native host helper
@@ -119,14 +123,16 @@ outside `archive/`, and publish atomically. Release builds verify installed
 Codex integrity against the compiled catalog (rejecting missing, altered, or
 extra files and symlinked paths), fail closed on any mismatch, and never fall
 back to a global `codex` binary on `PATH`. Explicit confirmation is
-required for binary and weight downloads (local PDF/OCR weights, optional CUDA,
-optional Codex CLI), Codex sign-in, saving and assigning a provider connection,
-and resuming an interrupted extraction with an unknown provider outcome
-(`unknown > 0`) or a changed/missing target. Once a provider connection is
-configured and assigned, explicit researcher-triggered chat, template
-generation/edit, result-correction, and extraction actions send directly to the
-assigned provider (matching the web UX), and only the assigned provider may
-receive those inputs.
+required for binary and weight downloads (local PDF/OCR weights, optional Tesseract and CUDA,
+optional Codex CLI) and Codex sign-in. Applying provider settings saves
+the assignments directly. User-initiated chat, template generation and edits,
+result corrections and extractions send directly to the assigned provider.
+Only the assigned provider may receive those inputs. Resume is a single
+action bound to the displayed selection and control version. Desktop shows
+a possible repeat charge inline for unresolved requests. If either assigned
+model changes, the user can restart the document with the current models.
+Batch resume skips changed destinations. Neither action silently redirects
+a request.
 
 For Codex (`codex-cli`), researchers sign in from the app via a restricted OS
 browser launch (`openCodexLoginUrl`), strictly limited to official

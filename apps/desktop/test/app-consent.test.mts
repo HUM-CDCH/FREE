@@ -5,7 +5,6 @@ import * as React from 'react'
 import { createRoot } from 'react-dom/client'
 import type { Target } from '../src/connections.ts'
 import type { Ticket } from '../ui/native.ts'
-import type { Send } from '../ui/App.tsx'
 
 // tsx uses classic JSX when transpiling Studio primitives outside Vite's react-jsx pipeline.
 ;(globalThis as { React?: typeof React }).React = React
@@ -25,11 +24,8 @@ const {
   bindDrop,
   bindTrayQuitFlush,
   buildResumeConsentParams,
-  buildResumeConsentSend,
-  consentState,
   isConnectionChangedError,
   navigateWithFlush,
-  needsResumeConsent,
   pinSelectedTemplateId,
   quitWithFlush,
   resolveViewSelection,
@@ -110,102 +106,29 @@ test('sameTarget checks every pinned connection field', () => {
   }
 })
 
-test('admit consent pins destination and blocks confirmation if live extract target changes or expires', () => {
-  const pinned = makeTarget({ id: 'conn-a', model: 'Model-A' })
-  const other = makeTarget({ id: 'conn-b', model: 'Model-B' })
-  const send: Send = { kind: 'admit', target: pinned, names: ['alpha.pdf', 'beta.pdf'], description: 'Entry', perform: async () => {} }
-
-  const steady = consentState(send, { ...pinned }, undefined, false)
-  assert.deepEqual(steady.target, pinned)
-  assert.equal(steady.changed, false)
-  assert.equal(steady.canSwitch, false)
-  assert.equal(steady.canConfirm, true)
-
-  const diverged = consentState(send, other, undefined, false)
-  assert.deepEqual(diverged.target, pinned)
-  assert.equal(diverged.changed, true)
-  assert.equal(diverged.canConfirm, false)
-
-  const expired = consentState(send, undefined, undefined, false)
-  assert.equal(expired.changed, true)
-  assert.equal(expired.canConfirm, false)
-})
-
-test('resume consent enforces preview/call destination identity, missing-session hiding, revert on mid-dialog change, and unknown-outcome gating', () => {
-  const orig = makeTarget({ id: 'conn-orig', model: 'Model-Original' })
-  const alt1 = makeTarget({ id: 'conn-alt1', model: 'Model-Current', baseUrl: 'http://127.0.0.1:38372/v1' })
-  const alt2 = makeTarget({ id: 'conn-alt2', model: 'Model-MidDialog', baseUrl: 'http://127.0.0.1:38373/v1' })
-
-  const paused: Send = { kind: 'resume', id: 'job-paused', target: orig, unknown: 0, names: ['doc.pdf'], description: 'Entry' }
-
-  // Missing session (destination() returns undefined): switch option is hidden, keeping original stays allowed.
-  const noSession = consentState(paused, undefined, undefined, false)
-  assert.equal(noSession.canSwitch, false)
-  assert.equal(noSession.changed, false)
-  assert.equal(noSession.canConfirm, true)
-  assert.deepEqual(noSession.target, orig)
-  assert.equal(noSession.resumeTarget, undefined)
-
-  // Different live destination: switch option is offered and preview matches exact resume target.
-  const canSwitch = consentState(paused, alt1, undefined, false)
-  assert.equal(canSwitch.canSwitch, true)
-  assert.equal(canSwitch.resumeTarget, undefined)
-
-  const switched = consentState(paused, alt1, { ...alt1 }, false)
-  assert.deepEqual(switched.target, alt1)
-  assert.deepEqual(switched.resumeTarget, alt1)
-  assert.equal(switched.changed, false)
-  assert.equal(switched.canConfirm, true)
-
-  // Mid-dialog change after checking switch blocks stale target while keeping checkbox visible so user can uncheck to revert.
-  const staleSwitch = consentState(paused, alt2, { ...alt1 }, false)
-  assert.deepEqual(staleSwitch.target, alt1)
-  assert.equal(staleSwitch.changed, true)
-  assert.equal(staleSwitch.canConfirm, false)
-  assert.equal(staleSwitch.canSwitch, true)
-
-  const lostSessionSwitch = consentState(paused, undefined, { ...alt1 }, false)
-  assert.equal(lostSessionSwitch.changed, true)
-  assert.equal(lostSessionSwitch.canConfirm, false)
-  assert.equal(lostSessionSwitch.canSwitch, true)
-
-  // Unchecking reverts cleanly to the job's original destination.
-  const reverted = consentState(paused, alt2, undefined, false)
-  assert.deepEqual(reverted.target, orig)
-  assert.equal(reverted.resumeTarget, undefined)
-  assert.equal(reverted.changed, false)
-  assert.equal(reverted.canConfirm, true)
-
-  // Checking switch after mid-dialog change captures the live target (alt2) identically for preview and call.
-  const freshSwitch = consentState(paused, alt2, { ...alt2 }, false)
-  assert.deepEqual(freshSwitch.target, alt2)
-  assert.deepEqual(freshSwitch.resumeTarget, alt2)
-  assert.equal(freshSwitch.changed, false)
-  assert.equal(freshSwitch.canConfirm, true)
-
-  // Interrupted job with unknown calls requires explicit double-charge confirmation.
-  const interrupted: Send = { kind: 'resume', id: 'job-int', target: orig, unknown: 2, names: ['doc.pdf'], description: 'Entry' }
-  assert.equal(consentState(interrupted, alt1, undefined, false).canConfirm, false)
-  assert.equal(consentState(interrupted, alt1, { ...alt1 }, false).canConfirm, false)
-  assert.equal(consentState(interrupted, alt1, undefined, true).canConfirm, true)
-  assert.equal(consentState(interrupted, alt2, { ...alt1 }, true).canConfirm, false)
-})
-
-test('needsResumeConsent gates ONLY when unknown > 0 or target changed/missing', () => {
-  const orig = makeTarget({ id: 'conn-orig', model: 'Model-Original' })
-  const other = makeTarget({ id: 'conn-other', model: 'Model-Other' })
-  const makeJob = (unknown: number) => ({ unknown, inputs: { target: orig } }) as Parameters<typeof needsResumeConsent>[0]
-
-  // Normal resume (unknown === 0, identical target): NO confirmation modal.
-  assert.equal(needsResumeConsent(makeJob(0), { ...orig }), false)
-
-  // Unknown provider outcome (unknown > 0): MUST confirm double-charge risk even when target matches.
-  assert.equal(needsResumeConsent(makeJob(1), { ...orig }), true)
-  assert.equal(needsResumeConsent(makeJob(3), other), true)
-
-  // Changed or missing current target: MUST confirm or switch target even when unknown === 0.
-  assert.equal(needsResumeConsent(makeJob(0), other), true)
-  assert.equal(needsResumeConsent(makeJob(0), undefined), true)
+test('explicit Resume retries only the displayed selection and never authorizes a different route', async () => {
+  const target = makeTarget()
+  const changed = makeTarget({ id: 'other' })
+  const job = {
+    id: 'paused', unknown: 2, controlVersion: 7,
+    inputs: { target, selectionId: 'original' },
+  } as Parameters<typeof resumeExtractionFlow>[0]['job']
+  const calls: object[] = []
+  const resume = (currentTarget?: Target, restart = false) => resumeExtractionFlow({
+    job, currentTarget, restart, callResume: async request => { calls.push(request) },
+  })
+  await assert.rejects(resume(), /connection_missing/)
+  await assert.rejects(resume(changed), /connection_changed/)
+  assert.deepEqual(calls, [])
+  assert.equal(await resume(target), true)
+  assert.deepEqual(calls, [{
+    id: 'paused', confirmedUnknown: true, expectedSelectionId: 'original', expectedControlVersion: 7,
+  }])
+  await resume(changed, true)
+  assert.deepEqual(calls[1], {
+    id: 'paused', confirmedUnknown: true, expectedSelectionId: 'original', expectedControlVersion: 7,
+    cleanRestart: true, target: changed,
+  })
 })
 
 test('bindDrop ignores drops while a dialog is open and stops receiving after unmount cleanup', async () => {
@@ -541,7 +464,7 @@ test('Round 6 MEDIUM #10: shouldAutoSelectImportedDocument refuses to override n
   assert.equal(shouldSelectAdmittedExtraction(origin, origin, undefined), false)
 })
 
-test('Round 8 HIGH #3, MEDIUM #10 & #11: direct resume falls back to Consent on connection_changed, admission checks rail view, and blank template creation respects later navigation', async () => {
+test('Round 8 HIGH #3, MEDIUM #10 & #11: direct resume refreshes without retry on connection_changed, admission checks rail view, and blank template creation respects later navigation', async () => {
   // HIGH #3: isConnectionChangedError detects both string and Error rejections.
   assert.equal(isConnectionChangedError('connection_changed'), true)
   assert.equal(isConnectionChangedError(new Error('connection_changed')), true)
@@ -563,11 +486,10 @@ test('Round 8 HIGH #3, MEDIUM #10 & #11: direct resume falls back to Consent on 
     cleanRestart: true,
   })
 
-  // HIGH #3: Direct resume with stale renderer cache (cached current === A, server already reassigned to B -> rejects 'connection_changed')
-  // MUST refresh workspace state and open the Consent dialog instead of bypassing confirmation or throwing.
+  // A stale renderer refreshes without retrying against an unseen destination.
   const job = {
     id: 'job-paused',
-    unknown: 0,
+    unknown: 0, controlVersion: 2,
     inputs: {
       projectId: 'proj-1',
       sourceRevisionId: 'src-1',
@@ -578,17 +500,13 @@ test('Round 8 HIGH #3, MEDIUM #10 & #11: direct resume falls back to Consent on 
       target: targetA,
     },
   }
-  let consentOpened = 0
   let refreshed = 0
-  const staleResumed = await resumeExtractionFlow({
+  await assert.rejects(resumeExtractionFlow({
     job,
     currentTarget: targetA,
-    callResume: async () => { throw 'connection_changed' },
-    openConsent: () => { consentOpened += 1 },
+    callResume: async () => { throw Error('connection_changed') },
     refresh: () => { refreshed += 1 },
-  })
-  assert.equal(staleResumed, false)
-  assert.equal(consentOpened, 1)
+  }), /connection_changed/)
   assert.equal(refreshed, 1)
 
   // Direct resume succeeds cleanly when server confirms target matches.
@@ -596,13 +514,11 @@ test('Round 8 HIGH #3, MEDIUM #10 & #11: direct resume falls back to Consent on 
     job,
     currentTarget: targetA,
     callResume: async params => {
-      assert.deepEqual(params, { id: 'job-paused', confirmedUnknown: false })
+      assert.deepEqual(params, { id: 'job-paused', confirmedUnknown: false, expectedControlVersion: 2 })
     },
-    openConsent: () => { consentOpened += 1 },
     refresh: () => { refreshed += 1 },
   })
   assert.equal(directResumed, true)
-  assert.equal(consentOpened, 1)
   assert.equal(refreshed, 2)
 
   // MEDIUM #10: Switching rail view (chat -> history or schema) on the SAME document during prepareUse()/admit blocks Results takeover.
@@ -623,73 +539,4 @@ test('Round 8 HIGH #3, MEDIUM #10 & #11: direct resume falls back to Consent on 
   assert.equal(shouldOpenCreatedTemplate(overviewOrigin, { projectId: 'proj-A', documentId: '', navGen: 4 }, true), false)
   // No PDFs in project -> stays on project overview.
   assert.equal(shouldOpenCreatedTemplate(overviewOrigin, { projectId: 'proj-A', documentId: '', navGen: 2 }, false), false)
-})
-
-test('Round 11 #7: buildResumeConsentSend preserves pinned rev-1 template metadata after rev-2 replaces rev-1 in state.schemas', () => {
-  const pausedRev1Job = {
-    id: 'job-paused-r1',
-    documentId: 'doc-1',
-    extractionSchemaId: 'schema-A',
-    schemaRevisionNumber: 1,
-    schemaRecordScope: 'records' as const,
-    schemaRecordDescription: 'Rev 1 letter metadata',
-    schemaName: 'Letters Template',
-    state: 'paused' as const,
-    intent: 'PAUSE' as const,
-    version: 1,
-    epoch: 1,
-    unknown: 1,
-    error: null,
-    inputs: {
-      projectId: 'proj-1',
-      sourceRevisionId: 'src-1',
-      sourceName: 'letter.pdf',
-      schemaRevisionId: 'rev-1',
-      strategy: 'CATALOG' as const,
-      mode: 'single' as const,
-      target: makeTarget(),
-    },
-  }
-  // Head-only state.schemas now holds ONLY rev-2 (rev-1 was superseded).
-  const headOnlySchemas = [
-    {
-      id: 'rev-2',
-      extractionSchemaId: 'schema-A',
-      revisionNumber: 2,
-      approved: false,
-      definition: { recordDescription: 'Rev 2 updated description', recordScope: 'document', schemaNodes: [] },
-    },
-  ]
-
-  const send = buildResumeConsentSend(pausedRev1Job, headOnlySchemas)
-  assert.equal(send.kind, 'resume')
-  assert.equal(send.revision, 1)
-  assert.equal(send.scope, 'records')
-  assert.equal(send.description, 'Rev 1 letter metadata')
-  assert.equal(send.schemaName, 'Letters Template')
-
-  // Round 12 #14: Prefer the full 900-char matching revision description from state.schemas when present,
-  // and preserve a full 900-char pinned summary description when superseded.
-  const longDescription = `${'A'.repeat(550)} — SECOND HALF QUALIFIER ${'B'.repeat(320)}`
-  assert.ok(longDescription.length > 850 && longDescription.length <= 1000)
-  const matchingSchemas = [
-    {
-      id: 'rev-1',
-      extractionSchemaId: 'schema-A',
-      revisionNumber: 1,
-      approved: false,
-      definition: { recordDescription: longDescription, recordScope: 'records', schemaNodes: [] },
-    },
-  ]
-  const sendWithMatching = buildResumeConsentSend(
-    { ...pausedRev1Job, schemaRecordDescription: longDescription.slice(0, 500) },
-    matchingSchemas,
-  )
-  assert.equal(sendWithMatching.description, longDescription)
-
-  const sendSupersededLong = buildResumeConsentSend(
-    { ...pausedRev1Job, schemaRecordDescription: longDescription },
-    headOnlySchemas,
-  )
-  assert.equal(sendSupersededLong.description, longDescription)
 })

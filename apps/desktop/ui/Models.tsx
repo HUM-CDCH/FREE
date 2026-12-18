@@ -14,6 +14,7 @@ const LABELS: Record<ComponentKind, string> = {
   support: 'Review · mDeBERTa',
   surya: 'OCR · Surya 2',
   ocr: 'OCR · Granite Docling v2 2B',
+  tesseract: 'Word highlights on scans · Tesseract 5',
   cuda: 'CUDA',
 }
 
@@ -24,6 +25,7 @@ const PURPOSE: Record<ComponentKind, string> = {
   support: 'Optional. Check Catalog values against their source passages locally using the CPU.',
   surya: 'Surya 2 reads scans and missing text locally (recommended OCR engine).',
   ocr: 'Granite Docling v2 2B reads scans and missing text locally. OCR is optional.',
+  tesseract: 'Locate words on scans in English, Danish, German and French. FREE can also use a verified system installation. If positioning fails, the original block stays highlighted.',
   cuda: 'Optional acceleration for layout and OCR on compatible NVIDIA GPUs. You can continue using the CPU.',
 }
 
@@ -111,7 +113,7 @@ export default function Models({
     <section className="space-y-3 text-compact text-ink-muted [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="min-w-0 flex-1">
-          FREE reads PDFs on this device. Downloads come from Hugging Face only when you confirm. Your PDFs stay here.
+          FREE reads PDFs on this device. Downloads come from Hugging Face, PyPI or GitHub only when you confirm. Your PDFs stay here.
         </p>
         {onOpenWizard && (
           <Button type="button" size="sm" disabled={!!active || !!busy} onClick={onOpenWizard}>
@@ -186,22 +188,6 @@ export default function Models({
         )}
       </div>
 
-      <section className="space-y-2 rounded-xl border border-line bg-surface p-3" aria-label="Scan highlights">
-        <h3 className="font-semibold text-ink">Word highlights on scans</h3>
-        <p>For new extractions this session, use system Tesseract 5 to locate words on scanned pages.
-          FREE checks the English, Danish, German and French language files locally. Nothing is downloaded.
-          If a word cannot be placed reliably, its original block stays highlighted.</p>
-        <Button
-          type="button" size="sm" disabled={!!busy}
-          onClick={() => void work(data.scanMarks ? 'Turning off word highlights…' : 'Checking Tesseract…', async () => {
-            await call('setScanMarks', { enabled: !data.scanMarks })
-            return data.scanMarks ? 'Word highlights turned off.' : 'Word highlights enabled for this session.'
-          })}
-        >
-          {data.scanMarks ? 'Turn off word highlights' : 'Verify and enable word highlights'}
-        </Button>
-      </section>
-
       {COMPONENT_KINDS.map(kind => {
         const item = inventory.find(entry => entry.kind === kind)
         if (!item) return null
@@ -275,7 +261,7 @@ export default function Models({
 
             <p>{PURPOSE[kind]}</p>
             {kind === 'cuda' && advice.cuda.note && <p>{advice.cuda.note}</p>}
-            <p className="font-mono text-ink">{item.repo}</p>
+            <p className="font-mono text-ink">{kind === 'tesseract' && 'PyPI tesserocr 2.13.0 + GitHub '}{item.repo}</p>
             <p>Revision <code>{item.revision}</code></p>
             {item.expanded && (
               <p>Allow {formatBytes(item.size)} for the archive and {formatBytes(item.expanded)} for installed files.</p>

@@ -1,15 +1,16 @@
-"""An optional system Tesseract for the standalone reader. Never resolve a
-program, configuration, trained-data directory or working directory from a PDF,
-the current directory, the user profile or PATH.
-"""
+"""Verified Desktop word positioning from an optional download or system Tesseract."""
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import os
 import re
 import stat
 import subprocess
 import sys
+import tempfile
+import zipfile
 from functools import cache
 from pathlib import Path
 from typing import NamedTuple
@@ -19,13 +20,10 @@ from typing import NamedTuple
 ROUND_SECONDS = 45
 PROBE_SECONDS = 3
 
-# Upstream tessdata_fast (Apache-2.0), Ubuntu 26.04 tesseract-lang
-# 1:4.1.0-2build1. Only this set of language models is permitted.
+# The sidecar and the reader ship the same pins. Never load a manifest from the cache.
+_MANIFEST = json.loads(Path(__file__).with_suffix(".json").read_text(encoding="utf-8"))
 TRAINED_DATA = {
-    "eng": (4113088, "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2"),
-    "dan": (2580059, "acb1fd074487a31d1294fcdfd7d7c673467ffd8aeacb2ccd61ebcbf04eb4e2fa"),
-    "deu": (1525436, "19d219bbb6672c869d20a9636c6816a81eb9a71796cb93ebe0cb1530e2cdb22d"),
-    "fra": (1130365, "ced037562e8c80c13122dece28dd477d399af80911a28791a66a63ac1e3445ca"),
+    lang: (file["size"], file["sha256"]) for lang, file in _MANIFEST["languages"].items()
 }
 
 
@@ -80,18 +78,88 @@ class Installation(NamedTuple):
     data: Path
 
     def run(self, args: list[str], seconds: int, image: bytes = b"") -> bytes:
-        environment = {"OMP_THREAD_LIMIT": "1", "LC_ALL": "C"}
-        flags = 0
-        if os.name == "nt":
-            environment["SystemRoot"] = str(_windows_folder(0x24))
-            flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
-        result = subprocess.run(
-            [str(self.executable), *args], input=image, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=seconds, shell=False, env=environment, cwd=self.executable.parent, creationflags=flags,
-        )
-        if result.returncode:
-            raise OSError("local position reader failed")
-        return result.stdout
+        return _run([str(self.executable), *args], self.executable.parent, seconds, image)
+
+
+def _run(command: list[str], cwd: Path, seconds: int, image: bytes) -> bytes:
+    environment = {"OMP_THREAD_LIMIT": "1", "LC_ALL": "C"}
+    flags = 0
+    if os.name == "nt":
+        environment["SystemRoot"] = str(_windows_folder(0x24))
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
+    result = subprocess.run(
+        command, input=image, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=seconds, shell=False, env=environment, cwd=cwd, creationflags=flags,
+    )
+    if result.returncode:
+        raise OSError("local position reader failed")
+    return result.stdout
+
+
+# Run the pinned native extension in a short-lived child, with the same timeout
+# and minimal environment as system Tesseract. Crops only travel over stdin.
+_CROP_READER = r"""
+import io, os, sys
+from PIL import Image
+
+sys.path.insert(0, os.getcwd())
+from tesserocr import PyTessBaseAPI, tesseract_version
+
+if not tesseract_version().startswith("tesseract 5."):
+    sys.exit(1)
+image = Image.open(io.BytesIO(sys.stdin.buffer.read())).convert("L")
+with PyTessBaseAPI(path=os.getcwd(), lang=sys.argv[1], oem=1, psm=6) as api:
+    api.SetImageBytes(image.tobytes(), image.width, image.height, 1, image.width)
+    api.SetSourceResolution(int(sys.argv[2]))
+    sys.stdout.buffer.write(b"level\n" + api.GetTSVText(0).encode("utf-8"))
+"""
+
+
+class ManagedInstallation(NamedTuple):
+    data: Path
+    wheel: bytes
+    weights: dict[str, bytes]
+
+    def run(self, args: list[str], seconds: int, image: bytes = b"") -> bytes:
+        # Never put the writable download cache on sys.path. Materialize only
+        # the bytes just authenticated, and remove them after the DLLs unload.
+        with tempfile.TemporaryDirectory(prefix="free-scan-") as directory:
+            folder = Path(directory)
+            with zipfile.ZipFile(io.BytesIO(self.wheel)) as archive:
+                archive.extractall(folder)
+            for name, content in self.weights.items():
+                (folder / name).write_bytes(content)
+            dpi = args[args.index("--dpi") + 1]
+            return _run([sys.executable, "-I", "-B", "-c", _CROP_READER, "+".join(TRAINED_DATA), dpi],
+                        folder, seconds, image)
+
+
+def _checked_bytes(path: Path, size: int, digest: str) -> bytes:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+        raise ValueError("invalid component file")
+    with path.open("rb") as stream:
+        content = stream.read(size + 1)
+    if len(content) != size or hashlib.sha256(content).hexdigest() != digest:
+        raise ValueError("invalid component digest")
+    return content
+
+
+def _managed(folder: Path) -> ManagedInstallation | None:
+    wheel = _MANIFEST["wheels"].get(sys.platform)
+    if not wheel or sys.version_info[:2] != (3, 13) or not folder.is_absolute():
+        return None
+    for part in (*reversed(folder.parents), folder):
+        info = part.lstat()
+        if not stat.S_ISDIR(info.st_mode) or (os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return None
+    names = {language + ".traineddata" for language in TRAINED_DATA}
+    if set(os.listdir(folder)) != names | {wheel["name"]}:
+        return None
+    weights = {lang + ".traineddata": _checked_bytes(folder / (lang + ".traineddata"), *pin)
+               for lang, pin in TRAINED_DATA.items()}
+    content = _checked_bytes(folder / wheel["name"], wheel["size"], wheel["sha256"])
+    return ManagedInstallation(folder, content, weights)
 
 
 def _verified_data(data: Path) -> bool:
@@ -113,11 +181,17 @@ def _probe(reader: Installation) -> bool:
     return set(TRAINED_DATA).issubset(listing.decode("utf-8").splitlines())
 
 
-def installed(languages: str) -> Installation | None:
-    # Only the version/language probe is cached. Recheck consent, paths and
-    # every weight digest before a crop is handed to the installed program.
+def installed(languages: str) -> Installation | ManagedInstallation | None:
+    # Only the version/language probe is cached. Recheck paths and all digests
+    # every time, including before reusing a cached crop reading.
     if not enabled() or languages != "+".join(TRAINED_DATA):
         return None
+    if folder := os.environ.get("FREE_TESSERACT_DIR"):
+        try:
+            if managed := _managed(Path(folder)):
+                return managed
+        except (OSError, ValueError):
+            pass
     try:
         for executable, data in _installations():
             try:

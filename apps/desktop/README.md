@@ -38,7 +38,7 @@ Open setup wizard**):
    download **Layout · Heron-101** (required for local PDF reading), **OCR ·
    Surya 2** (default local OCR engine), **OCR · Granite Docling v2 2B**
    (alternative local OCR engine), optional **TableFormer**, **Multilingual
-   E5**, **mDeBERTa** and optional **CUDA** (when a signed runtime
+   E5**, **mDeBERTa**, **Tesseract 5** for word highlights and optional **CUDA** (when a signed runtime
    offer is present; pre-selected only on compatible NVIDIA GPUs with at least
    5.5 GiB dedicated VRAM and still requiring explicit **Download selected**
    confirmation), or click **Back** / **Skip for now**.
@@ -129,9 +129,11 @@ configured separately).
 Once a connection is configured and assigned, explicit researcher-triggered chat,
 template generation/edit, result-correction, and extraction actions send directly
 to the assigned provider (matching the web UX). A remote model receives extracted
-text and source excerpts and provider fees can apply. FREE asks for explicit
-confirmation before resuming an interrupted extraction with an unanswered call
-(`unknown > 0`) or a changed/missing target.
+text and source excerpts and provider fees can apply. **Resume** immediately
+retries outstanding requests, including ones that may have been billed.
+If a model assignment changed, use **Restart with current models** on the
+document or restore the original assignments. Batch resume skips changed
+destinations.
 
 ## Templates and review
 
@@ -165,12 +167,12 @@ Open any PDF to work in the same docked right rail as the web Studio:
   proposal. Clearing the project's chat removes its pending template work.
   After a restart, unfinished model calls require a new request.
 - **Suggest common fields from PDFs**. Select 1–50 PDFs in the batch panel.
-  Review the PDF revisions, model and destination before sending any text.
+  **Suggest common fields** sends their text directly to the assigned model.
   Desktop reads each document in windows, combines its fields, then asks
   for fields shared by the documents. No common fields means no template.
-  Stop cancels the current attempt. Retry uses the original revisions and
-  requires confirmation again. An interruption leaves the last settled
-  proposal available. Repeating an equivalent result keeps existing edits.
+  Stop cancels the current attempt. Retry sends the original revisions again.
+  An interruption leaves the last settled proposal available. Repeating an
+  equivalent result keeps existing edits.
 - **Start from a project spreadsheet**. Choose an ordinary `.xlsx` file and
   select **Save spreadsheet**. Each upload keeps a separate version of the
   first sheet's headers and nonblank rows. The archive excludes the workbook
@@ -258,14 +260,17 @@ directly (matching web Studio). In a field containing both a table and other
 data, use a whole-field decision to finish the review. Open the results and decisions header to read or export an
 earlier version.
 
-For more precise highlights on scanned pages, open **PDF models** and select
-**Verify and enable word highlights**. This optional setting applies to new
-reader attempts for this session. It requires a system installation of
-Tesseract 5 and the verified English, Danish, German and French
-`tessdata_fast` files. FREE downloads nothing for this option. It checks the
-language files locally and sends a crop to the local program. If the check or
-the match fails, the original block stays highlighted. Existing snapshots
-keep their highlights.
+For precise word highlights on scans, select **Tesseract 5** in Step 2
+or download it later from **PDF models**. This optional download includes
+the native engine (PyPI `tesserocr` 2.13.0) and English, Danish, German
+and French `tessdata_fast` files from GitHub. It is offered on Windows x64,
+Linux x64 with glibc 2.27+ and Apple Silicon with macOS 15+. FREE verifies
+the files with SHA-256 before use. The download stays in FREE's model cache
+and does not change the system installation or selected OCR engine.
+Without a verified download, FREE can use a verified system Tesseract 5
+with the same languages. Tesseract receives only a local crop to locate words.
+The original block stays highlighted if verification or matching fails.
+Existing snapshots keep their highlights.
 
 ### Extraction, timing and review
 
@@ -537,8 +542,9 @@ grant release approval.
 
 Test the built installer inside a clean **Windows Sandbox** (no Node, no Python,
 no Codex CLI, and no MSVC toolchain on `PATH`; networking enabled for the WebView2
-bootstrapper if absent, optional Codex CLI download from GitHub Releases, and
-Hugging Face PDF model downloads):
+bootstrapper if absent, optional Codex CLI download from GitHub Releases,
+Hugging Face PDF model downloads and optional Tesseract downloads from
+PyPI and GitHub):
 
 1. Map a folder containing
    `apps/desktop/src-tauri/target/release/bundle/nsis/FREE_<version>_x64-setup.exe`
@@ -572,7 +578,9 @@ Hugging Face PDF model downloads):
    and remove**) in **Configure models** and verify the binaries are deleted.
 6. Advance to **Easy setup** Step 2 (**PDF parsing models**): confirm and
    download **Layout · Heron-101** and **OCR · Surya 2**, and verify SHA-256
-   completion.
+   completion. Confirm **Tesseract 5** starts unchecked. Select it to test
+   the optional download, verify it in **PDF models**, and check that
+   **Surya 2** remains the selected OCR engine.
 7. Create a project, import a PDF with **Local OCR** enabled (exercising Surya 2),
    verify page rendering/reading, and quit cleanly via **Local archive → Quit FREE**
    (or the tray menu).

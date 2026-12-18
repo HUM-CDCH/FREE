@@ -8,7 +8,6 @@ import { createRoot } from 'react-dom/client'
 import type { DurablePage } from 'extraction/durable-types'
 import type { SchemaNode } from 'extraction/schema'
 import type { BatchSchemaSuggestion } from '../../studio/shared/batchSchemaSuggestion.contract'
-import type { SchemaSuggestionConsent } from '../ui/desktopBatchApi.ts'
 import type { BatchCompareProjectionsResponse } from '../../studio/shared/batchCompare.contract'
 import type { SchemaRevision } from '../../studio/shared/schemaRevision.contract'
 import type { SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
@@ -34,7 +33,6 @@ import {
 import { ProjectApiProvider } from '../../studio/src/ProjectApiProvider'
 import type { NavigableRoute } from '../../studio/src/projectNavigation'
 import type { Target } from '../src/connections.ts'
-import type { BatchConsentResolution } from '../ui/App.tsx'
 import type { DesktopJobSummary, DesktopWorkspaceState } from '../ui/session.ts'
 
 // tsx uses classic JSX when transpiling Studio primitives outside Vite's react-jsx pipeline.
@@ -73,8 +71,7 @@ const {
   routeProjectResource,
 } = await import('../ui/navigation.ts')
 const {
-  BatchConsentDialog,
-  SchemaSuggestionConsentDialog,
+  directBatchResume,
   buildBatchConsentSummary,
   executeBatchResume,
   listSourceIngestionsChunked,
@@ -854,7 +851,7 @@ test('desktopBatchApi mounts BatchExtractionsPanel, BatchReviewGrid, BatchCompar
   }
 })
 
-test('desktopBatchApi wires BatchPreparation openBatchExtraction with single consent gate and live extract target', async () => {
+test('BatchPreparation pins its live extract target before opening a batch', async () => {
   const dom = setupJsdom()
   let fetchCalls = 0
   globalThis.fetch = (async () => {
@@ -928,7 +925,7 @@ test('desktopBatchApi wires BatchPreparation openBatchExtraction with single con
     const runBtn = findRunBtn()
     assert.ok(runBtn, 'BatchPreparation should render an enabled launch button')
 
-    // 1. Declining batch consent must abort openBatchExtraction
+    // A rejected preflight cancels the open.
     allowOpen = false
     await act(async () => {
       runBtn.click()
@@ -937,7 +934,7 @@ test('desktopBatchApi wires BatchPreparation openBatchExtraction with single con
     assert.equal(consentCalls, 1)
     assert.equal(openCalls.length, 0)
 
-    // 2. Confirming batch consent invokes openBatchExtraction with live extract target
+    // A valid preflight dispatches directly.
     allowOpen = true
     const runBtn2 = findRunBtn()
     assert.ok(runBtn2)
@@ -981,7 +978,7 @@ const makeSuggestion = (overrides: Partial<BatchSchemaSuggestion> = {}): BatchSc
   ...overrides,
 })
 
-test('Common fields require fresh consent to the exact schema route, credential and source revisions', async () => {
+test('direct common fields and retry reject stale credentials, routes and revisions', async () => {
   const calls: { method: string; params: object }[] = []
   const original = makeSuggestion()
   const invoke = async <T,>(method: string, params: object): Promise<T> => {
@@ -990,35 +987,40 @@ test('Common fields require fresh consent to the exact schema route, credential 
     return original as T
   }
   let ws = suggestionWorkspace()
-  let consent = async (_summary: SchemaSuggestionConsent) => false
-  const api = createDesktopBatchApi(invoke, { getWorkspace: () => ws, confirmSchemaSuggestion: summary => consent(summary) })
+  let beforeDispatch: (() => void) | undefined
+  const api = createDesktopBatchApi(invoke, { getWorkspace: () => {
+    const change = beforeDispatch
+    beforeDispatch = undefined
+    if (change) {
+      const snapshot = structuredClone(ws)
+      change()
+      return snapshot
+    }
+    return ws
+  } })
   const create = () => api.createSchemaSuggestion(PROJECT_ID, [DOC_1, DOC_2])
   const retry = () => api.retrySchemaSuggestion(PROJECT_ID, BATCH_1, 1)
-  await assert.rejects(create, { name: 'AbortError' })
-  await assert.rejects(retry, { name: 'AbortError' })
   await assert.rejects(() => api.createSchemaSuggestion(PROJECT_ID, [DOC_1, DOC_1]), { code: 'invalid_batch_selection' })
   await assert.rejects(() => api.createSchemaSuggestion(PROJECT_2_ID, [DOC_1]), { code: 'invalid_batch_selection' })
   await assert.rejects(() => api.retrySchemaSuggestion(PROJECT_ID, BATCH_1, 2), { code: 'control_conflict' })
   const controller = new AbortController()
-  consent = async () => { controller.abort(); return true }
+  controller.abort()
   await assert.rejects(() => api.createSchemaSuggestion(PROJECT_ID, [DOC_1], controller.signal), { name: 'AbortError' })
   ws.sources.pop()
   await assert.rejects(retry, { code: 'invalid_batch_selection' })
   for (const run of [create, retry]) {
     ws = suggestionWorkspace()
-    consent = async () => { ws.roles.schema = TARGET_A; return true }
+    beforeDispatch = () => { ws.roles.schema = TARGET_A }
     await assert.rejects(run, { code: 'connection_changed' })
     ws = suggestionWorkspace()
-    consent = async () => { ws.credentialGenerations![TARGET_B.id]++; return true }
+    beforeDispatch = () => { ws.credentialGenerations![TARGET_B.id]++ }
     await assert.rejects(run, { code: 'connection_changed' })
     ws = suggestionWorkspace()
-    consent = async () => { ws.sources[0]!.id = SEL_1; return true }
+    beforeDispatch = () => { ws.sources[0]!.id = SEL_1 }
     await assert.rejects(run, { code: 'stale_source' })
   }
   assert.equal(calls.length, 0)
   // An explicit retry uses the pinned revisions. A new request uses the latest ones.
-  const approved: SchemaSuggestionConsent[] = []
-  consent = async summary => { approved.push(summary); return true }
   await retry()
   await create()
   await api.stopSchemaSuggestion(PROJECT_ID, BATCH_1)
@@ -1028,19 +1030,17 @@ test('Common fields require fresh consent to the exact schema route, credential 
     { method: 'createSchemaSuggestion', params: { ...expected, sourceRevisionIds: [SEL_1, SRC_REV_2] } },
     { method: 'stopSchemaSuggestion', params: { projectId: PROJECT_ID, batchSchemaSuggestionId: BATCH_1 } },
   ])
-  assert.deepEqual(approved.map(s => [s.retry, s.target, s.sources.map(source => source.revisionId)]), [
-    [true, TARGET_B, [SRC_REV_1, SRC_REV_2]], [false, TARGET_B, [SEL_1, SRC_REV_2]],
-  ])
 })
 
 test('Common fields accept 1–50 PDFs independently of the five-document extraction pilot', async () => {
   const ws = suggestionWorkspace()
   ws.sources = Array.from({ length: 51 }, () => ({ ...ws.sources[0]!, id: crypto.randomUUID(), documentId: crypto.randomUUID() }))
   const counts: number[] = []
-  const api = createDesktopBatchApi(async <T,>() => makeSuggestion() as T, {
-    getWorkspace: () => ws,
-    confirmSchemaSuggestion: async summary => { counts.push(summary.sources.length); return true },
-  })
+  const api = createDesktopBatchApi(async <T,>(method: string, params: object) => {
+    assert.equal(method, 'createSchemaSuggestion')
+    counts.push((params as { sourceRevisionIds: string[] }).sourceRevisionIds.length)
+    return makeSuggestion() as T
+  }, { getWorkspace: () => ws })
   const suggest = (n: number) => api.createSchemaSuggestion(PROJECT_ID, ws.sources.slice(0, n).map(source => source.documentId))
   await suggest(1)
   await suggest(50)
@@ -1079,14 +1079,7 @@ test('Common fields open without a template, skip a reprocessed PDF’s old prop
   }
   const durable = createDesktopDurableApi(invoke, { getWorkspace: () => ws })
   function Harness() {
-    const [consent, setConsent] = React.useState<{ summary: SchemaSuggestionConsent; onResolve: (ok: boolean) => void } | null>(null)
-    const api = React.useMemo(() => createDesktopBatchApi(invoke, {
-      getWorkspace: () => ws,
-      confirmSchemaSuggestion: summary => new Promise(resolve => setConsent({
-        summary,
-        onResolve: ok => { setConsent(null); resolve(ok) },
-      })),
-    }), [])
+    const api = React.useMemo(() => createDesktopBatchApi(invoke, { getWorkspace: () => ws }), [])
     return React.createElement(Session.Provider, { value: { data: ws, busy: '', work: async () => true, connect() {}, refresh() {} } },
       React.createElement(DurableApiProvider, { api: durable },
         React.createElement(BatchApiProvider, { api },
@@ -1097,7 +1090,6 @@ test('Common fields open without a template, skip a reprocessed PDF’s old prop
             })),
             onNavigate: () => assert.fail('Unexpected navigation'),
           }),
-          consent && React.createElement(SchemaSuggestionConsentDialog, consent),
         )))
   }
   const click = async (label: string) => {
@@ -1121,14 +1113,7 @@ test('Common fields open without a template, skip a reprocessed PDF’s old prop
     await flushTicks()
     assert.deepEqual(actions, [])
     await click('Suggest common fields')
-    const dialog = dom.win.document.querySelector('dialog')!
-    for (const text of [TARGET_B.model, TARGET_B.baseUrl, 'System keychain', 'folio-01.pdf', SEL_1, 'folio-02.pdf', SRC_REV_2])
-      assert.ok(dialog.textContent?.includes(text), text)
-    assert.ok(!dialog.textContent?.includes(TARGET_A.model))
-    await click('Cancel')
-    assert.deepEqual(actions, [])
-    await click('Suggest common fields')
-    await click('Send and suggest')
+    assert.equal(dom.win.document.querySelector('dialog'), null)
     assert.deepEqual(actions, ['createSchemaSuggestion', 'applySchemaSuggestion'])
     const template = Array.from(dom.container.querySelectorAll('select')).find(s => s.value === SCHEMA_ID)
     assert.ok(template?.selectedOptions[0]?.textContent?.includes('Ledger Template'))
@@ -1140,8 +1125,7 @@ test('Common fields open without a template, skip a reprocessed PDF’s old prop
   }
 })
 
-test('BatchConsentDialog aggregates unknown calls, reflects original vs switched target, and blocks unrecoverable original targets', async () => {
-  const dom = setupJsdom()
+test('one batch Resume retries only assigned jobs and skips removed destinations', async () => {
   const pausedBatch = makeBatchExtraction({ executionStatus: 'RUNNING' })
   const job1 = makeJob({
     id: JOB_1,
@@ -1196,75 +1180,36 @@ test('BatchConsentDialog aggregates unknown calls, reflects original vs switched
   assert.deepEqual(summary.resumableJobIds, [JOB_1, JOB_2])
   assert.equal(summary.target?.id, TARGET_B.id)
 
-  const resolutions: BatchConsentResolution[] = []
-  const root = createRoot(dom.container)
-  try {
-    await act(async () => {
-      root.render(
-        React.createElement(
-          Session.Provider,
-          {
-            value: {
-              data: wsUnrecoverable,
-              busy: '',
-              work: async () => true,
-              connect: () => {},
-              refresh: () => {},
-            },
-          },
-          React.createElement(BatchConsentDialog, {
-            summary,
-            currentTarget: TARGET_A,
-            onResolve: res => resolutions.push(res),
-          }),
-        ),
-      )
-    })
-    await flushTicks(2)
-    const getConfirmBtn = () =>
-      Array.from(dom.container.querySelectorAll('button')).find(b => /Resume 2 documents/.test(b.textContent ?? ''))
-    const checkboxes = Array.from(dom.container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
-    assert.equal(checkboxes.length, 2, 'Should show both target-switch and double-charge checkboxes')
-    // Initially shows paused original target (TARGET_B) and disables confirm
-    assert.match(dom.container.textContent ?? '', /llama-3\.3-70b/)
-    assert.equal(getConfirmBtn()?.disabled, true)
+  const submitted: string[] = []
+  const result = await executeBatchResume({
+    workspace: wsUnrecoverable, decision: directBatchResume(summary),
+    callResumeBatch: async ({ items }) => {
+      for (const item of items) {
+        submitted.push(item.id)
+        assert.equal(item.confirmedUnknown, true)
+        assert.equal(item.confirmedOriginalTarget, undefined)
+        assert.equal(item.target, undefined)
+      }
+      return { results: [{ id: JOB_2, documentId: DOC_2, ok: true }] }
+    },
+  })
+  assert.deepEqual(submitted, [JOB_2])
+  assert.deepEqual(result.skippedChanged, ['folio-01.pdf'])
+  assert.deepEqual(result.resumed, [JOB_2])
 
-    // Checking only unknown-outcome checkbox is STILL blocked because original TARGET_B is unrecoverable
-    await act(async () => {
-      checkboxes[1]!.click()
-    })
-    assert.equal(getConfirmBtn()?.disabled, true)
-
-    // Checking switch-to-current-connection updates displayed destination to TARGET_A and enables confirm!
-    await act(async () => {
-      checkboxes[0]!.click()
-    })
-    assert.match(dom.container.textContent ?? '', /gpt-5-mini/)
-    assert.equal(getConfirmBtn()?.disabled, false)
-
-    await act(async () => {
-      getConfirmBtn()!.click()
-    })
-    assert.deepEqual(resolutions, [{ confirmed: true, confirmedUnknown: true, switchToCurrentTarget: true }])
-
-    // Case B: Open batch with no configured extract connection disables confirm
-    const wsNoExtract = makeWorkspace({ connections: [], roles: {} })
-    const openSummary = buildBatchConsentSummary(
-      {
-        kind: 'open',
-        projectContextId: PROJECT_ID,
-        schemaRevisionId: REV_1,
-        strategy: 'CATALOG',
-        sourceDocumentIds: [DOC_1],
-      },
-      wsNoExtract,
-    )
-    assert.equal(openSummary.target, undefined)
-    assert.deepEqual(openSummary.names, ['folio-01.pdf'])
-  } finally {
-    await act(async () => { root.unmount() })
-    dom.cleanup()
-  }
+  const wsNoExtract = makeWorkspace({ connections: [], roles: {} })
+  const openSummary = buildBatchConsentSummary(
+    {
+      kind: 'open',
+      projectContextId: PROJECT_ID,
+      schemaRevisionId: REV_1,
+      strategy: 'CATALOG',
+      sourceDocumentIds: [DOC_1],
+    },
+    wsNoExtract,
+  )
+  assert.equal(openSummary.target, undefined)
+  assert.deepEqual(openSummary.names, ['folio-01.pdf'])
 })
 
 test('in-memory NavigableRoute history stack and Shell Back/Forward buttons + Alt+Arrow shortcuts', async () => {
@@ -1810,8 +1755,7 @@ test('Codex P3 R1 #1: opening Runs & exports in Project never triggers an unboun
   }
 })
 
-test('Codex P3 R1 #2 & #3: executeBatchResume pins exact consented jobs/unknown counts and BatchConsentDialog discloses all mixed destinations', async () => {
-  const dom = setupJsdom()
+test('batch resume pins job identities, unknown counts and both destinations', async () => {
   const batch = makeBatchExtraction({ executionStatus: 'RUNNING' })
   const jobA = makeJob({
     id: JOB_1,
@@ -1887,7 +1831,7 @@ test('Codex P3 R1 #2 & #3: executeBatchResume pins exact consented jobs/unknown 
   assert.equal(resumeCalls.length, 1)
   assert.equal((resumeCalls[0] as { id: string }).id, JOB_1)
 
-  // #2b: If consented jobA acquires an ADDITIONAL unknown call while dialog was open (1 -> 2), refuse/skip it!
+  // An additional unknown outcome after the click invalidates the request.
   const wsIncreasedUnknown = makeWorkspace({
     connections: [TARGET_A, TARGET_B],
     roles: { extract: TARGET_A, chat: TARGET_A, schema: TARGET_A },
@@ -1908,7 +1852,7 @@ test('Codex P3 R1 #2 & #3: executeBatchResume pins exact consented jobs/unknown 
   assert.deepEqual(resultChanged.skippedChanged, ['folio-01.pdf'])
   assert.equal(resumeCalls.length, 0)
 
-  // #3: Mixed-target batch resume discloses EVERY distinct provider/model/baseUrl in BatchConsentDialog!
+  // Mixed batches retain distinct destinations.
   const wsMixed = makeWorkspace({
     connections: [TARGET_A, TARGET_B],
     roles: { extract: TARGET_A, chat: TARGET_A, schema: TARGET_A },
@@ -1927,39 +1871,7 @@ test('Codex P3 R1 #2 & #3: executeBatchResume pins exact consented jobs/unknown 
   )
   assert.equal(mixedSummary.destinations.length, 2)
 
-  const root = createRoot(dom.container)
-  try {
-    await act(async () => {
-      root.render(
-        React.createElement(
-          Session.Provider,
-          {
-            value: {
-              data: wsMixed,
-              busy: '',
-              work: async () => true,
-              connect: () => {},
-              refresh: () => {},
-            },
-          },
-          React.createElement(BatchConsentDialog, {
-            summary: mixedSummary,
-            currentTarget: TARGET_A,
-            onResolve: () => {},
-          }),
-        ),
-      )
-    })
-    await flushTicks(2)
-    const text = dom.container.textContent ?? ''
-    assert.match(text, /gpt-5-mini/)
-    assert.match(text, /https:\/\/api\.openai\.com\/v1/)
-    assert.match(text, /llama-3\.3-70b/)
-    assert.match(text, /https:\/\/alt\.example\.test\/v1/)
-  } finally {
-    await act(async () => { root.unmount() })
-    dom.cleanup()
-  }
+  assert.deepEqual(mixedSummary.destinations.map(dest => dest.target.id), [TARGET_A.id, TARGET_B.id])
 })
 
 test('Codex P3 R1 #6: Project-level Run extraction enforces 50-document batch limit and labels first 50 pending PDFs', async () => {
@@ -2223,93 +2135,7 @@ test('P4R3-6: batch confirmation pins exact confirmed target/reasoningTarget and
   const wsA = makeWorkspace({ connections: [TARGET_A], roles: { extract: TARGET_A, fields: TARGET_A } })
   const wsB = makeWorkspace({ connections: [targetB], roles: { extract: targetB, fields: targetB } })
 
-  // 1. BatchConsentDialog locks confirmation if live target drifts A -> B while open, and returns confirmed descriptors when matching.
-  const dom = setupJsdom()
-  const root = createRoot(dom.container)
-  try {
-    const summaryOpen = buildBatchConsentSummary(
-      {
-        kind: 'open',
-        projectContextId: PROJECT_ID,
-        schemaRevisionId: REV_1,
-        strategy: 'CATALOG',
-        sourceDocumentIds: [DOC_1],
-      },
-      wsA,
-    )
-    const resolutions: Array<Record<string, unknown>> = []
-    await act(async () => {
-      root.render(
-        React.createElement(
-          Session.Provider,
-          {
-            value: {
-              data: wsB,
-              work: async () => true,
-              busy: '',
-              error: '',
-              notice: '',
-              connect: () => {},
-            },
-          },
-          React.createElement(BatchConsentDialog, {
-            summary: summaryOpen,
-            currentTarget: targetB,
-            currentReasoningTarget: undefined,
-            onResolve: res => { resolutions.push(res as unknown as Record<string, unknown>) },
-          }),
-        ),
-      )
-    })
-    await flushTicks(4)
-    assert.match(dom.container.textContent ?? '', /destination changed while this dialog was open/i)
-    const driftedConfirm = Array.from(dom.win.document.querySelectorAll('button')).find(
-      b => /Extract 1 document/.test(b.textContent ?? ''),
-    )
-    assert.ok(driftedConfirm)
-    assert.equal(driftedConfirm.disabled, true, 'Confirm must be disabled after live target drifted A -> B')
-
-    // Re-render with matching live target A -> Confirm succeeds and returns confirmedTarget = A!
-    await act(async () => {
-      root.render(
-        React.createElement(
-          Session.Provider,
-          {
-            value: {
-              data: wsA,
-              work: async () => true,
-              busy: '',
-              error: '',
-              notice: '',
-              connect: () => {},
-            },
-          },
-          React.createElement(BatchConsentDialog, {
-            summary: summaryOpen,
-            currentTarget: TARGET_A,
-            currentReasoningTarget: undefined,
-            onResolve: res => { resolutions.push(res as unknown as Record<string, unknown>) },
-          }),
-        ),
-      )
-    })
-    await flushTicks(4)
-    const validConfirm = Array.from(dom.win.document.querySelectorAll('button')).find(
-      b => /Extract 1 document/.test(b.textContent ?? ''),
-    )
-    assert.ok(validConfirm && !validConfirm.disabled)
-    await act(async () => { validConfirm.click() })
-    await flushTicks(4)
-    assert.equal(resolutions.length, 1)
-    assert.equal(resolutions[0]!.confirmed, true)
-    assert.deepEqual(resolutions[0]!.confirmedTarget, TARGET_A)
-    assert.equal(resolutions[0]!.confirmedReasoningTarget, null)
-  } finally {
-    await act(async () => { root.unmount() })
-    dom.cleanup()
-  }
-
-  // 2. desktopBatchApi rejects with connection_changed if workspace refreshes A -> B while confirmation dialog is open (both open & rerun).
+  // Reject assignment changes between pinning and dispatch, for both open and rerun.
   let currentWs = wsA
   const openCalls: Record<string, unknown>[] = []
   const invoke = async <T,>(method: string, params: object = {}): Promise<T> => {

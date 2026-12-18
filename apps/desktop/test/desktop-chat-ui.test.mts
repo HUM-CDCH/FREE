@@ -64,7 +64,6 @@ const {
   stoppableActiveBatchJobs,
 } = await import('../ui/Inspector.tsx')
 const {
-  Consent,
   Dialog,
   commitAdmittedJobSelection,
   confirmStopExtraction,
@@ -6115,7 +6114,7 @@ test('Round 18 #1, #5, #8 & #10: assignedTarget preserves unavailable Extraction
   }
 })
 
-test('Round 19 #3, #6, #7 & #10: keyring_unavailable recovery guidance, current source revision R2 beats paused R1, locked Resume dialog during IPC, and latestRevisionOrdinal template fallback', async () => {
+test('Round 19 #3, #6 & #10: keyring_unavailable recovery guidance, current source revision R2 beats paused R1, and latestRevisionOrdinal template fallback', async () => {
   // #3 (MEDIUM, UI side): keyring_unavailable explains unlocking the OS keychain and reopening FREE
   //                       without restoring a backup, both in archiveMessage() and the Archive recovery view!
   const keyringMsg = archiveMessage('keyring_unavailable')
@@ -6305,126 +6304,6 @@ test('Round 19 #3, #6, #7 & #10: keyring_unavailable recovery guidance, current 
     )?.id,
     SCHEMA_A,
   )
-
-  // #7 (MEDIUM): Resume Consent dialog locks Cancel, Escape, and submit while Resume IPC is in flight,
-  //              surfaces failure inside the still-mounted dialog and unlocks for retry, and refreshes + closes on success!
-  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
-  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & typeof globalThis } }
-  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' })
-  const win = dom.window as unknown as Window & typeof globalThis
-  const savedGlobals = {
-    window: globalThis.window,
-    document: globalThis.document,
-    HTMLElement: globalThis.HTMLElement,
-    Node: globalThis.Node,
-    Event: globalThis.Event,
-    CustomEvent: globalThis.CustomEvent,
-    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
-  }
-  Object.assign(globalThis, {
-    window: win,
-    document: win.document,
-    HTMLElement: win.HTMLElement,
-    Node: win.Node,
-    Event: win.Event,
-    CustomEvent: win.CustomEvent,
-    IS_REACT_ACT_ENVIRONMENT: true,
-  })
-  const { createRoot } = await import('react-dom/client')
-  const container = win.document.getElementById('root')!
-  const root = createRoot(container)
-  const ws = {
-    connections: [HTTP_TARGET],
-    roles: { chat: HTTP_TARGET, schema: HTTP_TARGET, extract: HTTP_TARGET },
-    effectiveRoles: { chat: HTTP_TARGET.id, schema: HTTP_TARGET.id, extract: HTTP_TARGET.id },
-    sessionMissing: [],
-  } as unknown as DesktopWorkspaceState
-  let resumeGate = Promise.withResolvers<void>()
-  let resumeCalls = 0
-  let closeCalls = 0
-  let refreshCalls = 0
-  try {
-    await React.act(async () => {
-      root.render(
-        React.createElement(
-          Session.Provider,
-          { value: { data: ws, work: async () => true, refresh: () => { refreshCalls += 1 }, connect: () => {} } },
-          React.createElement(Consent, {
-            send: {
-              kind: 'resume',
-              id: 'job-r19-resume',
-              target: HTTP_TARGET,
-              unknown: 0,
-              names: ['letter.pdf'],
-              description: 'Archival letters',
-            },
-            close: () => { closeCalls += 1 },
-            callResume: () => {
-              resumeCalls += 1
-              return resumeGate.promise
-            },
-          }),
-        ),
-      )
-      await Promise.resolve()
-    })
-    const form = container.querySelector('form') as HTMLFormElement | null
-    assert.ok(form, 'Resume Consent form must render')
-    const submitBtn = () => [...container.querySelectorAll('button')].find(b => b.type === 'submit') as HTMLButtonElement
-    const cancelBtn = () => [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Cancel') as HTMLButtonElement
-    const dialogEl = container.querySelector('dialog') as HTMLDialogElement
-    assert.equal(submitBtn().textContent?.trim(), 'Resume extraction')
-    assert.equal(cancelBtn().disabled, false)
-
-    // 1. Submit Resume -> enters in-flight locked state!
-    await React.act(async () => {
-      form!.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }))
-      await Promise.resolve()
-    })
-    assert.equal(resumeCalls, 1)
-    assert.equal(submitBtn().textContent?.trim(), 'Resuming…')
-    assert.equal(submitBtn().disabled, true)
-    assert.equal(cancelBtn().disabled, true, 'Cancel MUST be disabled while Resume IPC is in flight')
-
-    // 2. Clicking Cancel and pressing Escape while resuming MUST NOT dismiss the dialog.
-    await React.act(async () => {
-      cancelBtn().click()
-      dialogEl.dispatchEvent(new win.Event('cancel', { cancelable: true }))
-      await Promise.resolve()
-    })
-    assert.equal(closeCalls, 0)
-
-    // 3. Reject Resume IPC -> error surfaces inside the STILL-MOUNTED dialog, and buttons unlock for retry!
-    await React.act(async () => {
-      resumeGate.reject('keyring_unavailable')
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    assert.equal(closeCalls, 0)
-    assert.equal(cancelBtn().disabled, false)
-    assert.equal(submitBtn().disabled, false)
-    assert.equal(submitBtn().textContent?.trim(), 'Resume extraction')
-    assert.match(container.textContent ?? '', /keychain/i)
-
-    // 4. Retry Resume and resolve -> refreshes workspace state and closes the dialog cleanly!
-    resumeGate = Promise.withResolvers<void>()
-    await React.act(async () => {
-      form!.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }))
-      await Promise.resolve()
-    })
-    assert.equal(resumeCalls, 2)
-    await React.act(async () => {
-      resumeGate.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    assert.equal(refreshCalls, 1)
-    assert.equal(closeCalls, 1)
-  } finally {
-    await React.act(async () => { root.unmount() })
-    ;(dom.window as unknown as { close?: () => void }).close?.()
-    Object.assign(globalThis, savedGlobals)
-  }
 })
 
 test('Round 20 #8, #9 & #11: pilot eligibility scopes to current source revision, getRevision & definesSavedTemplate enforce extractionSchemaId across identical copied templates', async () => {

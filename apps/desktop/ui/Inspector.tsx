@@ -76,6 +76,7 @@ import {
   hasOpenJob,
   isCodexTargetUnavailable,
   jobControls,
+  jobTargetsMatchLive,
   jobStatus,
   stopActiveBatchJobs,
   useSession,
@@ -740,7 +741,7 @@ export type InspectorProps = {
     expectedTarget?: Target,
     expectedReasoningTarget?: Target | null,
   ) => Promise<string | undefined>
-  onControl: (job: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop') => Promise<boolean | void>
+  onControl: (job: JobSummary, action: 'pause' | 'resume' | 'retry' | 'restart' | 'stop') => Promise<boolean | void>
   onPinRestartJob?: (jobId: string | null) => void
   onOpenDocument: NonNullable<RailChatProps['project']>['open']
   roundId?: string | null
@@ -1274,9 +1275,9 @@ export default function Inspector({
     }
   }
 
-  async function handleControl(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop'): Promise<boolean | void> {
+  async function handleControl(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'restart' | 'stop'): Promise<boolean | void> {
     if (controlling) return false
-    if ((action === 'resume' || action === 'retry') && shown?.id === targetJob.id && shownHasPendingSelection) {
+    if ((action === 'resume' || action === 'retry' || action === 'restart') && shown?.id === targetJob.id && shownHasPendingSelection) {
       setActionError(PENDING_SELECTION_RESUME_HINT)
       return false
     }
@@ -1438,6 +1439,8 @@ export default function Inspector({
     approveRevisionId,
     readOnly,
   })
+  const routes = extractDestinations(data)
+  const restart = shown && routes.fields && !jobTargetsMatchLive(shown.inputs, routes.fields, routes.reasoning)
   const resultsControls = shown && shownControls && (
     shownControls.canPause || shownControls.canResume || shownControls.canStop || resultsApproval.canShow
   ) ? (
@@ -1452,9 +1455,9 @@ export default function Inspector({
           size="sm"
           disabled={controlling || shownHasPendingSelection}
           title={shownHasPendingSelection ? PENDING_SELECTION_RESUME_HINT : undefined}
-          onClick={() => void handleControl(shown, 'resume')}
+          onClick={() => void handleControl(shown, restart ? 'restart' : 'resume')}
         >
-          Resume
+          {restart ? 'Restart with current models' : 'Resume'}
         </Button>
       )}
       {shownControls.canStop && (
@@ -1552,6 +1555,11 @@ export default function Inspector({
           maxMessageLength: DESKTOP_CHAT_MESSAGE_LIMIT,
         }}
         alerts={<>
+          {open && [shown, latestJob].some(job => job && job.unknown > 0 && jobControls(job).canResume) && (
+            <p className="m-0 border-b border-line px-3 py-2 text-compact text-danger" role="status">
+              An earlier request may have been billed. Retrying may incur another charge.
+            </p>
+          )}
           {open && (!schemaTarget || !extractTarget) && (
             <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-accent-ghost px-3 py-2" role="status">
               <p className="m-0 min-w-0 text-compact text-ink [overflow-wrap:anywhere]">

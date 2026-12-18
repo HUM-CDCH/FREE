@@ -19,6 +19,7 @@ import { dirname, join, resolve } from 'node:path'
 import { OCR_MODELS, OCR_MODEL_LABELS, models, ocrModelKind } from '../src/models.ts'
 import { download } from '../src/download.ts'
 import { modelFolder, Preparation } from '../src/preparation.ts'
+import { tesseract, tesseractUrl } from '../src/tesseract.ts'
 const root = resolve('private-models')
 const layout = { kind: 'layout', revision: models.layout.revision }
 const ocr = { kind: 'ocr', revision: models.ocr.revision }
@@ -270,6 +271,43 @@ test('models.surya manifest and OCR model helpers are valid', () => {
   }
 })
 
+test('Tesseract uses only pinned files and never becomes a PDF model', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-positioning-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const p = new Preparation(dir, async (_, assets) => {
+    assert.equal(assets.length, 5)
+    for (const asset of assets) {
+      const expected = asset.name.endsWith('.whl') ? 'files.pythonhosted.org' : 'raw.githubusercontent.com'
+      assert.equal(new URL(tesseractUrl(asset)!).hostname, expected)
+      assert.throws(() => tesseractUrl({ ...asset, name: '../other' }))
+      assert.throws(() => tesseractUrl({ ...asset, sha256: 'a'.repeat(64) }))
+    }
+  })
+  assert.equal(p.tesseractFolder, undefined)
+  assert.equal('tesseract' in p.local.models, false)
+  const item = p.inventory().find(i => i.kind === 'tesseract')
+  assert.throws(() => p.start({ kind: 'tesseract', revision: 'bad' }))
+  if (!tesseract) return assert.equal(item, undefined)
+  assert.ok(item)
+  assert.equal(item.size, tesseract.files.reduce((sum, file) => sum + file.size, 0))
+  const request = { kind: item.kind, revision: item.revision }
+  assert.throws(() => p.start({ ...request, url: 'https://example.org/' }))
+  p.startBatch({ items: [request] })
+  await p.finish()
+  assert.equal(p.read()?.state, 'ready')
+  const folder = modelFolder(dir, 'tesseract')
+  mkdirSync(folder, { recursive: true })
+  for (const file of tesseract.files) {
+    const path = join(folder, file.name)
+    writeFileSync(path, '')
+    truncateSync(path, file.size)
+  }
+  assert.equal(p.tesseractFolder, folder)
+  assert.deepEqual(await p.verify('tesseract'), { kind: 'tesseract', valid: false })
+  p.remove('tesseract')
+  assert.equal(p.tesseractFolder, undefined)
+})
+
 test('Preparation.inventory detects missing, partial, complete, extra, and symlinked files', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'free-inv-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -284,6 +322,7 @@ test('Preparation.inventory detects missing, partial, complete, extra, and symli
       ['ocr', false, 0],
       ['embedding', false, 0],
       ['support', false, 0],
+      ...(tesseract ? [['tesseract', false, 0]] : []),
     ],
   )
   const folder = join(dir, models.layout.revision, models.layout.repo.replace('/', '--'))

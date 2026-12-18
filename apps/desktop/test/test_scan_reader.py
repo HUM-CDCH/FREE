@@ -1,7 +1,12 @@
 """Only locate text already captured by Desktop OCR, never reinterpret a reading."""
 from collections import OrderedDict
 from copy import deepcopy
+import hashlib
 from io import BytesIO
+from pathlib import Path
+import subprocess
+import sys
+import zipfile
 
 import pytest
 from PIL import Image, ImageDraw, ImageFont
@@ -92,11 +97,61 @@ def test_desktop_places_an_ocr_reading_on_a_scan_without_changing_evidence_or_re
     assert reader.step(inputs, tmp_path, answers, pdf)["snapshot"] == expected
 
 
+@pytest.mark.skipif(sys.version_info[:2] != (3, 13), reason="Desktop ships Python 3.13")
+def test_wizard_tesseract_only_uses_verified_files_in_an_isolated_child(tmp_path, monkeypatch):
+    folder = tmp_path / "download"
+    folder.mkdir()
+    monkeypatch.setenv("FREE_DESKTOP", "1")
+    monkeypatch.setenv("FREE_SCAN_MARKS", "1")
+    monkeypatch.setenv("FREE_TESSERACT_DIR", str(folder))
+    monkeypatch.setattr(desktop_tesseract, "_installations", lambda: [])
+    archive = BytesIO()
+    with zipfile.ZipFile(archive, "w") as data:
+        data.writestr("tesserocr/__init__.py", b"# test")
+    wheel = archive.getvalue()
+    monkeypatch.setitem(desktop_tesseract._MANIFEST["wheels"], sys.platform, {
+        "name": "test.whl", "size": len(wheel), "sha256": hashlib.sha256(wheel).hexdigest(),
+    })
+    for name in desktop_tesseract.TRAINED_DATA:
+        weight = name.encode()
+        (folder / f"{name}.traineddata").write_bytes(weight)
+        monkeypatch.setitem(desktop_tesseract.TRAINED_DATA, name, (len(weight), hashlib.sha256(weight).hexdigest()))
+    assert not scan_mark.available(desktop=True)
+    (folder / "test.whl").write_bytes(wheel)
+    assert scan_mark.available(desktop=True)
+    calls = []
+
+    def run(command, **kwargs):
+        private = Path(kwargs["cwd"])
+        calls.append(private)
+        assert private != folder and (private / "tesserocr/__init__.py").read_bytes() == b"# test"
+        assert (private / "dan.traineddata").read_bytes() == b"dan"
+        assert command[:4] == [sys.executable, "-I", "-B", "-c"]
+        assert command[-2:] == [scan_mark.LANGUAGES, str(72 * SCALE)]
+        assert "PATH" not in kwargs["env"] and not kwargs["shell"]
+        assert kwargs["input"] == b"crop" and kwargs["timeout"] == scan_mark.SECONDS
+        return subprocess.CompletedProcess(command, 0, stdout=b"level\n")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    reader = desktop_tesseract.installed(scan_mark.LANGUAGES)
+    assert reader.run(["--dpi", str(72 * SCALE)], scan_mark.SECONDS, b"crop") == b"level\n"
+    assert len(calls) == 1 and not calls[0].exists()
+    for name in ("test.whl", "eng.traineddata"):
+        path = folder / name
+        original = path.read_bytes()
+        path.write_bytes(b"X" + original[1:])
+        assert not scan_mark.available(desktop=True)
+        path.write_bytes(original)
+    (folder / "extra.py").touch()
+    assert not scan_mark.available(desktop=True)
+    assert len(calls) == 1
+
+
 def test_desktop_reads_a_real_scan_with_installed_tesseract(tmp_path, monkeypatch):
     monkeypatch.setenv("FREE_DESKTOP", "1")
     monkeypatch.setenv("FREE_SCAN_MARKS", "1")
     if not scan_mark.available(desktop=True):
-        pytest.skip("No trusted system Tesseract 5 with the four language models")
+        pytest.skip("No verified Desktop or system Tesseract 5 with the four language models")
     monkeypatch.setattr(scan_mark, "_READINGS", OrderedDict())
     pdf, inputs, _ = scanned_page(tmp_path)
     reader = _load_reader()
@@ -107,7 +162,7 @@ def test_desktop_reads_a_real_scan_with_installed_tesseract(tmp_path, monkeypatc
     assert mark["bbox_pt"] == [72, 64, 500, 80]
     box, = mark["value_boxes_pt"]
     assert box == pytest.approx([100, 68, 126, 74], abs=2)
-    # A subsequent session with no consent cannot reuse a cached crop reading.
+    # A subsequent session with scan positioning disabled cannot reuse a cached crop reading.
     monkeypatch.delenv("FREE_SCAN_MARKS")
     assert scan_mark._READINGS
     fallback = reader.step(inputs, tmp_path, answers, pdf)

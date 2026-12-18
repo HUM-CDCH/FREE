@@ -26,6 +26,7 @@ import { render } from '../src/export.ts'
 import { Library } from '../src/library.ts'
 import { models, type OcrModel } from '../src/models.ts'
 import { Preparation } from '../src/preparation.ts'
+import { tesseract } from '../src/tesseract.ts'
 import { Queue } from '../src/queue.ts'
 import { Reviews } from '../src/reviews.ts'
 import { createCodexAuthController, listCodexModels, type CodexAuthController } from '../src/transport.ts'
@@ -361,6 +362,7 @@ test('R2: HTTP Range download/resume, wizard batch queue, cancel/resume, verify,
       ['ocr', false, 0],
       ['embedding', false, 0],
       ['support', false, 0],
+      ...(tesseract ? [['tesseract', false, 0]] : []),
     ],
   )
 

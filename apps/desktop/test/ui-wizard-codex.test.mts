@@ -593,6 +593,31 @@ test('Connections: guided Codex auth states, copy/browser fallback, controllers,
   assert.equal(effectiveRoleTarget(chatAssignedState, 'schema')?.id, '22222222-2222-4222-8222-222222222222')
 })
 
+test('Tesseract is an optional download for positioning, independent of the OCR selector', () => {
+  const item: ComponentInventory = {
+    kind: 'tesseract', repo: 'tesseract-ocr/tessdata_fast', revision: 'c'.repeat(40),
+    size: 33_000_000, partialBytes: 0, installed: false,
+  }
+  const inventory = [...makeInventory(), item]
+  const defaults = initialWizardSelection(inventory)
+  assert.equal(defaults.tesseract, false)
+  const selected = { ...defaults, layout: false, surya: false, tesseract: true }
+  const plan = [{ kind: item.kind, revision: item.revision }]
+  assert.deepEqual(wizardDownloadItems(selected, inventory), plan)
+  assert.equal(wizardMissingTotalBytes(selected, inventory), item.size)
+  assert.deepEqual(ocrEngineOptions(inventory), ocrEngineOptions(makeInventory()))
+  const failed = { kind: item.kind, state: 'failed' as const, bytes: 0, total: item.size }
+  assert.deepEqual(remainingQueueItems(failed, inventory, []), plan)
+  assert.deepEqual(remainingQueueItems(failed, [], []), [])
+  const data = makeWorkspace({ modelInventory: inventory })
+  const wizard = renderWithSession(React.createElement(SetupWizard, { onClose: () => {}, initialStep: 'select' }), data)
+  assert.match(wizard, /Word highlights on scans — Tesseract 5/)
+  assert.match(wizard, /PyPI tesserocr 2.13.0/)
+  const panel = renderWithSession(React.createElement(Models), data)
+  assert.match(panel, /Download Word highlights on scans · Tesseract 5/)
+  assert.deepEqual(wizardDownloadItems(selected, [{ ...item, installed: true }]), [])
+})
+
 test('TableFormer and local review models require an explicit choice separate from layout and OCR', () => {
   const inventory = fallbackInventory(null)
   const defaults = initialWizardSelection(inventory)
@@ -613,7 +638,7 @@ test('TableFormer and local review models require an explicit choice separate fr
 test('SetupWizard: defaults, download queue planning, retry filtering, and Step 1 / Step 2 rendering', () => {
   const fresh = makeInventory({ cuda: { installed: false } })
   const freshSel = initialWizardSelection(fresh, 'surya')
-  assert.deepEqual(freshSel, { layout: true, surya: true, ocr: false, table: false, embedding: false, support: false, cuda: false })
+  assert.deepEqual(freshSel, { layout: true, surya: true, ocr: false, table: false, embedding: false, support: false, tesseract: false, cuda: false })
   assert.equal(showWizardOcrSelector(freshSel, fresh), false)
   assert.equal(resolveWizardOcrModel(freshSel, fresh, 'granite_docling_v2_2b'), 'surya')
 
@@ -634,7 +659,7 @@ test('SetupWizard: defaults, download queue planning, retry filtering, and Step 
   // Granite already installed checks ocr and unchecks surya by default.
   const graniteInstalled = makeInventory({ layout: { installed: true }, ocr: { installed: true } })
   const granSel = initialWizardSelection(graniteInstalled, 'granite_docling_v2_2b')
-  assert.deepEqual(granSel, { layout: false, surya: false, ocr: true, table: false, embedding: false, support: false, cuda: false })
+  assert.deepEqual(granSel, { layout: false, surya: false, ocr: true, table: false, embedding: false, support: false, tesseract: false, cuda: false })
   assert.deepEqual(wizardDownloadItems(granSel, graniteInstalled), [])
 
   // Step 1 markup without CUDA vs with CUDA and both OCRs selected.
@@ -1008,10 +1033,7 @@ test('Models: renders all cards, statuses, active OCR selector, confirmation, ve
   assert.match(html, /CUDA/)
   assert.match(html, /Open setup wizard/)
   assert.match(html, /aria-label="Active OCR engine"/)
-  assert.match(html, /Verify and enable word highlights/)
-  assert.match(html, /system Tesseract 5/)
-  assert.match(renderWithSession(React.createElement(Models), makeWorkspace({ scanMarks: true })),
-    /Turn off word highlights/)
+  assert.doesNotMatch(html, /Verify and enable word highlights|Turn off word highlights/)
   assert.match(html, /Surya 2 \(not downloaded\)/)
   assert.match(html, /datalab-to\/surya-ocr-2/)
   assert.match(html, new RegExp(models.surya.revision))
@@ -1221,7 +1243,7 @@ test('Hardware UI integration: wizard CUDA pre-selection, touched guard, disclos
   // Installed CUDA or saved Granite preference are never overridden.
   const installedCuda = makeInventory({ layout: { installed: true }, ocr: { installed: true }, cuda: { installed: true } })
   const keepInstalled = initialWizardSelection(installedCuda, 'granite_docling_v2_2b', nvAdvice)
-  assert.deepEqual(keepInstalled, { layout: false, surya: false, ocr: true, table: false, embedding: false, support: false, cuda: false })
+  assert.deepEqual(keepInstalled, { layout: false, surya: false, ocr: true, table: false, embedding: false, support: false, tesseract: false, cuda: false })
 
   // Touched guard: late-arriving hardware pre-selects CUDA ONLY if user did not touch CUDA checkbox.
   const untouched = applyLateHardwareAdvice({ layout: true, surya: true, ocr: false, cuda: false }, {}, invWithCuda, nvAdvice)

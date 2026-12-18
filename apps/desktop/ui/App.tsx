@@ -2,13 +2,10 @@ import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRe
 import { createPortal } from 'react-dom'
 import type { EvidenceLink } from 'extraction/durable-types'
 import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-document'
-import type { SavedSchemaDefinition } from 'extraction/schema'
-import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords'
 import type { BatchExtraction } from '../../studio/shared/batchExtraction.contract'
 import { MAX_NAMED_INGESTIONS, type SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
 import type { BatchActionConfirmation } from '../../studio/src/batchApi'
 import { BatchApiProvider } from '../../studio/src/BatchApiProvider'
-import { ChatStep } from '../../studio/src/ChatStep'
 import { DurableApiProvider } from '../../studio/src/DurableApiProvider'
 import type { PinnedExtractionSource } from '../../studio/src/durableExtractionApi'
 import type { ReviewEvidenceLink } from '../../studio/src/durableRailModel'
@@ -28,13 +25,10 @@ import { sameCompatBaseUrl } from '../src/provider-url.ts'
 import type { JobSummary } from '../src/workspace.ts'
 import Archive, { type Status } from './Archive.tsx'
 import Connections, { CodexProviderRuntimePanel } from './Connections.tsx'
-import { createDesktopBatchApi, suggestionConsentIssue, type SchemaSuggestionConsent } from './desktopBatchApi.ts'
+import { createDesktopBatchApi } from './desktopBatchApi.ts'
 import { createDesktopDurableApi, readDesktopParsedDocument } from './desktopDurableApi.ts'
 import { createDesktopProjectApi } from './desktopProjectApi.ts'
-import {
-  createDesktopProviderConfigApi,
-  type ProviderDestinationChange,
-} from './desktopProviderConfigApi.ts'
+import { createDesktopProviderConfigApi } from './desktopProviderConfigApi.ts'
 import Inspector, { type InspectorView } from './Inspector.tsx'
 import Models, { ocrEngineOptions } from './Models.tsx'
 import {
@@ -75,17 +69,16 @@ import {
   explain,
   explainDesktopError,
   extractDestinations,
-  formatConnectionIdentity,
+  distinctReasoningTarget,
+  jobTargetsMatchLive,
   hasOpenJob,
   jobControls,
-  providers,
   sameTarget,
   useSession,
   type DesktopExtractionSchemaSummary,
   type DesktopJobSummary,
   type DesktopSchemaRecord,
   type DesktopWorkspaceState,
-  type NamedConnectionRecord,
   type Work,
 } from './session.ts'
 import SetupWizard from './SetupWizard.tsx'
@@ -131,22 +124,7 @@ export function Dialog({ title, close, children, locked = false, confirm }: Dial
   </ModalDialog>
 }
 
-export type Send = {
-  target: Target
-  reasoningTarget?: Target
-  names: string[]
-  description: string
-  /** The template revision sent, as numbered in the template's own list, and its records per document. */
-  schemaName?: string
-  revision?: number; scope?: SavedSchemaDefinition['recordScope']
-} & (
-  | { kind: 'admit'; perform: (target: Target) => Promise<void> }
-  | { kind: 'resume'; id: string; unknown: number; selectionId?: string; controlVersion?: number }
-)
-
-function distinctReasoningTarget(fields: Target | undefined, reasoning: Target | undefined): Target | undefined {
-  return reasoning && (!fields || !sameTarget(fields, reasoning)) ? reasoning : undefined
-}
+export { jobTargetsMatchLive } from './session.ts'
 
 export function isTargetRecoverable(workspace: DesktopWorkspaceState, jobTarget: Target): boolean {
   const { fields, reasoning } = extractDestinations(workspace)
@@ -189,83 +167,12 @@ export function resolveAdmitTargets(
   return reasoningTarget ? { target, reasoningTarget } : { target }
 }
 
-/**
- * True when a paused/interrupted job's pinned `fields` and `reasoning` targets match the currently
- * active extraction assignments (mirroring `workspace.ts:resume` dual-role consent verification).
- */
-export function jobTargetsMatchLive(
-  inputs: { target: Target; reasoningTarget?: Target },
-  currentFields: Target | undefined,
-  currentReasoning?: Target | undefined,
-): boolean {
-  if (!sameTarget(currentFields, inputs.target)) return false
-  const jobReasoning = distinctReasoningTarget(inputs.target, inputs.reasoningTarget)
-  const liveReasoning = distinctReasoningTarget(currentFields, currentReasoning)
-  if (jobReasoning) {
-    return sameTarget(liveReasoning ?? currentFields, jobReasoning)
-  }
-  return !liveReasoning
-}
-
-/**
- * Builds the Resume consent dialog payload for a paused/interrupted job, preferring pinned template
- * metadata returned on the job summary so superseded revisions (absent from head-only `state.schemas`)
- * retain their original revision number, record scope, description, and template name.
- */
-export function buildResumeConsentSend(
-  job: DesktopJobSummary,
-  schemas: DesktopWorkspaceState['schemas'],
-  extractionSchemas?: DesktopWorkspaceState['extractionSchemas'],
-): Extract<Send, { kind: 'resume' }> {
-  const jobSchema = schemas.find(s => s.id === job.inputs.schemaRevisionId)
-  const sent = jobSchema?.definition as SavedSchemaDefinition | undefined
-  const summary = extractionSchemas?.find(
-    s => s.id === (job.extractionSchemaId ?? jobSchema?.extractionSchemaId),
-  )
-  const revision = (jobSchema ? (jobSchema.revisionNumber ?? schemas.indexOf(jobSchema) + 1) : undefined)
-    ?? job.schemaRevisionNumber
-    ?? undefined
-  const scope = sent?.recordScope ?? job.schemaRecordScope ?? undefined
-  const description = (typeof sent?.recordDescription === 'string' && sent.recordDescription.length > 0
-    ? sent.recordDescription
-    : undefined) ?? job.schemaRecordDescription ?? sent?.recordDescription ?? ''
-  const schemaName = summary?.name ?? job.schemaName ?? undefined
-  const reasoningTarget = distinctReasoningTarget(job.inputs.target, job.inputs.reasoningTarget)
-  return {
-    kind: 'resume',
-    id: job.id,
-    target: { ...job.inputs.target },
-    ...(reasoningTarget ? { reasoningTarget: { ...reasoningTarget } } : {}),
-    ...(job.inputs.selectionId ? { selectionId: job.inputs.selectionId } : {}),
-    ...(typeof job.controlVersion === 'number' ? { controlVersion: job.controlVersion } : {}),
-    unknown: job.unknown,
-    names: [job.inputs.sourceName],
-    schemaName,
-    description,
-    revision,
-    scope,
-  }
-}
-
 type BoardDialog =
-  | Extract<Send, { kind: 'resume' }>
   | { kind: 'stop'; id: string; resolve?: (confirmed: boolean) => void; reject?: (reason: unknown) => void }
   | { kind: 'reprocess'; id: string; documentId: string; requestKey: string }
   | { kind: 'models' }
 
 export { sameTarget } from './session.ts'
-
-/**
- * Resume requires explicit confirmation ONLY when unknown provider outcomes risk a double charge
- * (`unknown > 0`), or when the current extraction target(s) changed or are missing relative to the job.
- */
-export function needsResumeConsent(
-  job: Pick<JobSummary, 'unknown' | 'inputs'>,
-  current: Target | undefined,
-  currentReasoning?: Target | undefined,
-): boolean {
-  return job.unknown > 0 || !jobTargetsMatchLive(job.inputs, current, currentReasoning)
-}
 
 export function workflowActionsState({
   schema, sourceId, jobs,
@@ -644,13 +551,13 @@ export function isConnectionChangedError(reason: unknown): boolean {
   return false
 }
 
-/** Builds the `resume` IPC payload after the researcher confirms inside the Consent dialog. */
+/** Pin the selected revision and control version for an explicit restart or historical read. */
 export function buildResumeConsentParams(
   id: string,
   unknown: number,
   resumeTarget: Target | undefined,
   resumeReasoningTarget?: Target | undefined,
-  originalBinding?: { selectionId?: string; controlVersion?: number },
+  originalBinding?: { selectionId?: string; controlVersion?: number; assignedOnly?: boolean },
 ): {
   id: string
   confirmedUnknown: boolean
@@ -681,36 +588,32 @@ export function buildResumeConsentParams(
   return {
     id,
     confirmedUnknown: !!unknown,
-    confirmedOriginalTarget: true,
+    ...(originalBinding?.assignedOnly ? {} : { confirmedOriginalTarget: true }),
     ...binding,
   }
 }
 
-/**
- * Executes direct resume when cached state permits; if the backend rejects with `'connection_changed'`
- * (stale renderer cache after provider reassignment), refreshes state and opens the Consent dialog.
- */
+/** Resume is a single explicit action, never an implicit change of provider. */
 export async function resumeExtractionFlow(options: {
-  job: Pick<JobSummary, 'id' | 'unknown' | 'inputs'>
+  job: Pick<JobSummary, 'id' | 'unknown' | 'inputs' | 'controlVersion'>
   currentTarget: Target | undefined
-  currentReasoningTarget?: Target | undefined
-  callResume: (params: { id: string; confirmedUnknown: boolean }) => Promise<unknown>
-  openConsent: () => void
+  currentReasoningTarget?: Target
+  restart?: boolean
+  callResume: (params: ReturnType<typeof buildResumeConsentParams>) => Promise<unknown>
   refresh?: () => void
 }): Promise<boolean> {
-  const { job, currentTarget, currentReasoningTarget, callResume, openConsent, refresh } = options
-  if (needsResumeConsent(job, currentTarget, currentReasoningTarget)) {
-    openConsent()
-    return false
-  }
+  const { job, currentTarget, currentReasoningTarget, restart, callResume, refresh } = options
   try {
-    await callResume({ id: job.id, confirmedUnknown: false })
-  } catch (reason) {
-    if (isConnectionChangedError(reason)) {
-      refresh?.()
-      openConsent()
-      return false
+    if (!currentTarget) throw Error('connection_missing')
+    if (!restart && !jobTargetsMatchLive(job.inputs, currentTarget, currentReasoningTarget)) {
+      throw Error('connection_changed')
     }
+    await callResume(buildResumeConsentParams(
+      job.id, job.unknown, restart ? currentTarget : undefined, restart ? currentReasoningTarget : undefined,
+      { selectionId: job.inputs.selectionId, controlVersion: job.controlVersion, assignedOnly: true },
+    ))
+  } catch (reason) {
+    if (isConnectionChangedError(reason)) refresh?.()
     throw reason
   }
   refresh?.()
@@ -815,40 +718,6 @@ export function bindTrayQuitFlush(
   }
 }
 
-export function consentState(
-  send: Send,
-  current: Target | undefined,
-  replacement: Target | undefined,
-  confirmedUnknown: boolean,
-  currentReasoning?: Target | undefined,
-  replacementReasoning?: Target | undefined,
-) {
-  const target = replacement ?? send.target
-  const reasoningTarget = distinctReasoningTarget(
-    target,
-    replacement ? replacementReasoning : send.reasoningTarget,
-  )
-  const changed =
-    (send.kind === 'admit' || !!replacement)
-    && !jobTargetsMatchLive({ target, reasoningTarget }, current, currentReasoning)
-  const unknown = send.kind === 'resume' ? send.unknown : 0
-  // Keep the switch toggle visible while checked so the user can uncheck to revert to the job's original target.
-  const canSwitch =
-    send.kind === 'resume'
-    && (!!replacement || (!!current && !jobTargetsMatchLive({ target: send.target, reasoningTarget: send.reasoningTarget }, current, currentReasoning)))
-  const canConfirm = !changed && (unknown === 0 || confirmedUnknown)
-  return {
-    target,
-    reasoningTarget,
-    changed,
-    unknown,
-    canSwitch,
-    canConfirm,
-    resumeTarget: replacement,
-    resumeReasoningTarget: replacement ? reasoningTarget : undefined,
-  }
-}
-
 export function shouldAutoOpenWizard(
   data: DesktopWorkspaceState | undefined,
   archive: Status | undefined,
@@ -876,14 +745,6 @@ export function bindDrop(
     if (active && !hasOpenDialog()) onFiles(files)
   }).catch(() => {})
   return () => { active = false }
-}
-
-export type BatchConsentResolution = {
-  confirmed: boolean
-  confirmedUnknown: boolean
-  switchToCurrentTarget: boolean
-  confirmedTarget?: Target
-  confirmedReasoningTarget?: Target | null
 }
 
 export type ConsentedResumeJob = {
@@ -926,17 +787,15 @@ export type BatchResumeDecision = {
   batchId: string
   confirmedUnknown: boolean
   switchToCurrentTarget: boolean
+  assignedOnly?: boolean
   consentedJobs: readonly ConsentedResumeJob[]
 }
 
 export type BatchConsentSummary = {
   kind: BatchActionConfirmation['kind']
-  title: string
-  confirmLabel: string
   target: Target | undefined
   reasoningTarget?: Target | undefined
   destinations: BatchConsentDestination[]
-  templateLabel: string
   names: string[]
   totalUnknown: number
   mismatchedCount: number
@@ -1047,9 +906,7 @@ export async function listSourceIngestionsChunked(options: {
 }
 
 /**
- * Executes batch resume strictly over the exact job snapshot the researcher consented to,
- * refusing any job whose unknown-outcome request count increased or whose target changed
- * while the confirmation dialog was open.
+ * Bind Resume to the selected jobs and reject changes between the click and dispatch.
  */
 export async function executeBatchResume(options: {
   workspace: DesktopWorkspaceState
@@ -1099,6 +956,10 @@ export async function executeBatchResume(options: {
     )
     let replacementTarget: Target | undefined
     let replacementReasoningTarget: Target | undefined
+    if (targetMismatch && decision.assignedOnly) {
+      skippedChanged.push(spec.sourceName)
+      continue
+    }
     let clearReasoningOnSwitch = false
     if (decision.switchToCurrentTarget && targetMismatch) {
       if (!currentTarget) {
@@ -1138,7 +999,7 @@ export async function executeBatchResume(options: {
                 : {}),
             cleanRestart: true,
           }
-        : { confirmedOriginalTarget: true }),
+        : decision.assignedOnly ? {} : { confirmedOriginalTarget: true }),
       ...(selectionId ? { expectedSelectionId: selectionId } : {}),
       ...(typeof controlVersion === 'number' ? { expectedControlVersion: controlVersion } : {}),
       confirmedUnknown,
@@ -1180,7 +1041,11 @@ export async function executeBatchResume(options: {
           confirmedUnknownCount,
           entry.replacementTarget,
           entry.replacementReasoningTarget,
-          { selectionId: entry.item.expectedSelectionId, controlVersion: entry.item.expectedControlVersion },
+          {
+            selectionId: entry.item.expectedSelectionId,
+            controlVersion: entry.item.expectedControlVersion,
+            assignedOnly: decision.assignedOnly,
+          },
         ),
       )
       resumed.push(entry.spec.jobId)
@@ -1189,10 +1054,7 @@ export async function executeBatchResume(options: {
   return { resumed, skippedChanged, failed }
 }
 
-/**
- * Builds the single batch-level consent summary for opening, re-running, or resuming a batch,
- * aggregating unknown-outcome call counts, exact consented job specs, and every distinct destination.
- */
+/** Capture the batch and destinations at the time of the user's action. */
 export function buildBatchConsentSummary(
   action: BatchActionConfirmation,
   workspace: DesktopWorkspaceState,
@@ -1209,19 +1071,6 @@ export function buildBatchConsentSummary(
     }
     if (!sourceNameById.has(source.id)) sourceNameById.set(source.id, source.name)
   }
-
-  const schemaRow = workspace.schemas.find(s => s.id === action.schemaRevisionId)
-  const schemaSummary = workspace.extractionSchemas?.find(
-    s => s.latestRevisionId === action.schemaRevisionId || s.id === schemaRow?.extractionSchemaId,
-  )
-  const schemaName = action.batch?.extractionSchemaName ?? schemaSummary?.name ?? 'Extraction Template'
-  const revisionNumber = action.batch?.schemaRevisionNumber ?? schemaRow?.revisionNumber ?? schemaSummary?.latestRevisionNumber
-  const scopeWord = RECORD_SCOPE_WORDS[action.strategy === 'CATALOG' ? 'records' : 'document'].perDocument
-  const templateLabel = [
-    schemaName,
-    revisionNumber ? `Revision ${revisionNumber}` : null,
-    scopeWord,
-  ].filter(Boolean).join(' · ')
 
   if (action.kind === 'resume' && action.batch) {
     const memberIds = new Set(action.batch.members.map(m => m.extractionId))
@@ -1280,12 +1129,9 @@ export function buildBatchConsentSummary(
       : currentReasoning
     return {
       kind: 'resume',
-      title: 'Confirm batch resume',
-      confirmLabel: `Resume ${resumable.length} ${resumable.length === 1 ? 'document' : 'documents'}`,
       target: first?.inputs.target ?? currentTarget,
       ...(firstReasoning ? { reasoningTarget: { ...firstReasoning } } : {}),
       destinations,
-      templateLabel,
       names,
       totalUnknown,
       mismatchedCount: mismatched.length,
@@ -1299,10 +1145,6 @@ export function buildBatchConsentSummary(
   const names = action.sourceDocumentIds.map(id => sourceNameById.get(id) ?? id)
   return {
     kind: action.kind,
-    title: action.kind === 'rerun' ? 'Confirm run again' : 'Confirm batch extraction',
-    confirmLabel: action.kind === 'rerun'
-      ? `Run ${names.length} ${names.length === 1 ? 'document' : 'documents'} again`
-      : `Extract ${names.length} ${names.length === 1 ? 'document' : 'documents'}`,
     target: currentTarget,
     ...(currentReasoning ? { reasoningTarget: { ...currentReasoning } } : {}),
     destinations: currentTarget
@@ -1314,7 +1156,6 @@ export function buildBatchConsentSummary(
           recoverable: true,
         }]
       : [],
-    templateLabel,
     names,
     totalUnknown: 0,
     mismatchedCount: 0,
@@ -1325,381 +1166,18 @@ export function buildBatchConsentSummary(
   }
 }
 
-function formatDestinationPair(
-  fields: Target,
-  reasoning?: Target,
-  connectionRecords?: readonly NamedConnectionRecord[] | null,
-): readonly (readonly [string, string])[] {
-  const fieldsAccount = formatConnectionIdentity(
-    fields.id,
-    connectionRecords,
-    (fields as Target & { name?: string }).name,
-  )
-  const distinctReasoning = distinctReasoningTarget(fields, reasoning)
-  if (distinctReasoning) {
-    const reasoningAccount = formatConnectionIdentity(
-      distinctReasoning.id,
-      connectionRecords,
-      (distinctReasoning as Target & { name?: string }).name,
-    )
-    return [
-      ['Field values', [fieldsAccount, providers[fields.provider], fields.model, fields.baseUrl].filter(Boolean).join(' · ')] as const,
-      ['Reasoning', [reasoningAccount, providers[distinctReasoning.provider], distinctReasoning.model, distinctReasoning.baseUrl].filter(Boolean).join(' · ')] as const,
-    ]
+/** The same Resume action covers the current unknown outcomes, never a later job or another route. */
+export function directBatchResume(summary: BatchConsentSummary): BatchResumeDecision {
+  if (summary.kind !== 'resume' || !summary.batchId) throw Error('invalid_batch_selection')
+  return {
+    batchId: summary.batchId,
+    confirmedUnknown: summary.totalUnknown > 0,
+    switchToCurrentTarget: false,
+    assignedOnly: true,
+    consentedJobs: summary.resumableJobs,
   }
-  return [
-    ...(fieldsAccount ? [['Connection', fieldsAccount] as const] : []),
-    ['Provider', providers[fields.provider]] as const,
-    ['Model', fields.model] as const,
-    ['Destination', fields.baseUrl] as const,
-  ]
 }
 
-export function SchemaSuggestionConsentDialog({
-  summary, onResolve,
-}: {
-  summary: SchemaSuggestionConsent
-  onResolve: (confirmed: boolean) => void
-}) {
-  const { data } = useSession()
-  const issue = suggestionConsentIssue(data, summary)
-  const { target, sources, retry } = summary
-  const credential = target.provider === 'claude-code' || target.provider === 'codex-cli'
-    ? 'Local CLI sign-in'
-    : target.credential === 'session' ? 'Session API key'
-      : target.credential === 'remembered' ? 'System keychain' : 'No API key'
-  return (
-    <Dialog
-      title={retry ? 'Suggest common fields again?' : 'Suggest common fields?'}
-      close={() => onResolve(false)}
-      confirm={{ label: 'Send and suggest', disabled: Boolean(issue), run: () => onResolve(true) }}
-    >
-      <ChatStep
-        title="Template suggestion model"
-        detail={[
-          ...formatDestinationPair(target, undefined, data.connectionRecords),
-          ['Credential', credential],
-        ]}
-        error={issue === 'connection_changed'
-          ? 'The connection or credential changed. Cancel and check the new destination.'
-          : issue === 'stale_source'
-            ? 'The selected documents changed. Cancel and check their current revisions.'
-            : undefined}
-      >
-        <p>Send the text of {sources.length === 1 ? 'this PDF' : `these ${sources.length} PDFs`} to this model.
-          {' '}FREE will save the common fields as a template for review. Multiple requests may incur charges.</p>
-        {retry && <p>This reads the original revisions again. Earlier templates and edits are kept.</p>}
-        <ul aria-label="PDF revisions to send" className="max-h-[28dvh] space-y-2 overflow-y-auto" tabIndex={0}>
-          {sources.map(source => (
-            <li key={source.documentId}>
-              <span className="block font-semibold">{source.name}</span>
-              <span className="text-compact text-ink-muted">
-                {source.revisionId === source.currentRevisionId ? 'Current revision' : 'Earlier revision'}
-                {' '}<code>{source.revisionId}</code>
-              </span>
-            </li>
-          ))}
-        </ul>
-      </ChatStep>
-    </Dialog>
-  )
-}
-
-export function BatchConsentDialog({
-  summary,
-  currentTarget,
-  currentReasoningTarget,
-  connectionRecords: connectionRecordsProp,
-  onResolve,
-}: {
-  summary: BatchConsentSummary
-  currentTarget: Target | undefined
-  currentReasoningTarget?: Target | undefined
-  connectionRecords?: readonly NamedConnectionRecord[] | null
-  onResolve: (result: BatchConsentResolution) => void
-}) {
-  const { data: sessionData } = useSession()
-  const connectionRecords = connectionRecordsProp ?? sessionData?.connectionRecords
-  const [confirmedUnknown, setConfirmedUnknown] = useState(false)
-  const [switchToCurrentTarget, setSwitchToCurrentTarget] = useState(false)
-  const showMixedDestinations =
-    summary.kind === 'resume' && !switchToCurrentTarget && summary.destinations.length > 1
-  const target = switchToCurrentTarget && currentTarget ? currentTarget : summary.target
-  const reasoningTarget = switchToCurrentTarget
-    ? distinctReasoningTarget(currentTarget, currentReasoningTarget)
-    : distinctReasoningTarget(target, summary.reasoningTarget)
-  const targetMissing = !showMixedDestinations && !target
-  const openTargetDrifted =
-    summary.kind !== 'resume'
-    && Boolean(summary.target)
-    && !jobTargetsMatchLive(
-      { target: summary.target!, reasoningTarget: summary.reasoningTarget },
-      currentTarget,
-      currentReasoningTarget,
-    )
-  const resumeTargetBlocked =
-    summary.kind === 'resume'
-    && ((summary.unrecoverableOriginalCount > 0 && !switchToCurrentTarget) || (switchToCurrentTarget && !currentTarget))
-  const canConfirm = !targetMissing
-    && !openTargetDrifted
-    && !resumeTargetBlocked
-    && (summary.totalUnknown === 0 || confirmedUnknown)
-    && (summary.kind !== 'resume' || summary.resumableJobIds.length > 0)
-  const shownNames = summary.names.slice(0, 8)
-  const remainingCount = summary.names.length - shownNames.length
-  const destinationDetails: readonly (readonly [string, string])[] = showMixedDestinations
-    ? summary.destinations.map((dest, index) => {
-        const baseAccount = formatConnectionIdentity(
-          dest.target.id,
-          connectionRecords,
-          (dest.target as Target & { name?: string }).name,
-        )
-        const base = [baseAccount, providers[dest.target.provider], dest.target.model, dest.target.baseUrl]
-          .filter(Boolean)
-          .join(' · ')
-        const reasoningAccount = dest.reasoningTarget
-          ? formatConnectionIdentity(
-              dest.reasoningTarget.id,
-              connectionRecords,
-              (dest.reasoningTarget as Target & { name?: string }).name,
-            )
-          : ''
-        const dual = dest.reasoningTarget
-          ? ` | Reasoning: ${[reasoningAccount, providers[dest.reasoningTarget.provider], dest.reasoningTarget.model, dest.reasoningTarget.baseUrl].filter(Boolean).join(' · ')}`
-          : ''
-        return [
-          `Destination ${index + 1} (${dest.count} ${dest.count === 1 ? 'doc' : 'docs'})`,
-          `${base}${dual}${dest.recoverable ? '' : ' (removed)'}`,
-        ] as const
-      })
-    : target
-      ? formatDestinationPair(target, reasoningTarget, connectionRecords)
-      : []
-
-  return (
-    <Dialog
-      title={summary.title}
-      close={() => onResolve({ confirmed: false, confirmedUnknown: false, switchToCurrentTarget: false })}
-      confirm={{
-        label: summary.confirmLabel,
-        disabled: !canConfirm,
-        run: () => onResolve({
-          confirmed: true,
-          confirmedUnknown,
-          switchToCurrentTarget,
-          ...(summary.kind !== 'resume' && target
-            ? {
-                confirmedTarget: { ...target },
-                confirmedReasoningTarget: reasoningTarget ? { ...reasoningTarget } : null,
-              }
-            : {}),
-        }),
-      }}
-    >
-      {summary.kind === 'resume' && summary.mismatchedCount > 0 && currentTarget && (
-        <label className="flex cursor-pointer items-center gap-2">
-          <input
-            type="checkbox"
-            className="accent-accent"
-            checked={switchToCurrentTarget}
-            onChange={event => setSwitchToCurrentTarget(event.target.checked)}
-          />
-          Switch {summary.mismatchedCount} mismatched {summary.mismatchedCount === 1 ? 'extraction' : 'extractions'} to the current connection and restart
-        </label>
-      )}
-      <ChatStep
-        title="Extraction model"
-        detail={[
-          ['Template', summary.templateLabel],
-          ...destinationDetails,
-        ]}
-        error={
-          targetMissing
-            ? explain('connection_missing')
-            : openTargetDrifted
-              ? 'The extraction destination changed while this dialog was open. Cancel and confirm the updated destination.'
-              : summary.kind === 'resume' && summary.unrecoverableOriginalCount > 0 && !switchToCurrentTarget
-                ? 'One or more paused documents used a removed or forgotten connection. Switch to the current connection to resume.'
-                : summary.kind === 'resume' && summary.mismatchedCount > 0 && !switchToCurrentTarget
-                  ? 'One or more paused documents used a different connection. Confirm original targets or switch to the current connection.'
-                  : undefined
-        }
-      >
-        <p className="m-0">
-          {summary.kind === 'rerun'
-            ? 'This starts a new batch extraction over the same documents while keeping the previous batch unchanged.'
-            : summary.kind === 'resume'
-              ? `Resume ${summary.names.length} paused or interrupted ${summary.names.length === 1 ? 'document' : 'documents'} in this batch.`
-              : `Send ${summary.names.length} ${summary.names.length === 1 ? 'document' : 'documents'} to the selected model.`}
-        </p>
-        {shownNames.length > 0 && (
-          <ul className="mt-1 list-disc pl-5">
-            {shownNames.map((name, index) => <li key={index}>{name}</li>)}
-            {remainingCount > 0 && <li className="text-ink-muted">+{remainingCount} more</li>}
-          </ul>
-        )}
-      </ChatStep>
-      {summary.totalUnknown > 0 && (
-        <label className="flex cursor-pointer items-center gap-2 text-danger">
-          <input
-            type="checkbox"
-            className="accent-accent"
-            required
-            checked={confirmedUnknown}
-            onChange={event => setConfirmedUnknown(event.target.checked)}
-          />
-          I accept the risk of a double charge for {summary.totalUnknown} {summary.totalUnknown === 1 ? 'request' : 'requests'} with an unknown outcome across this batch.
-        </label>
-      )}
-    </Dialog>
-  )
-}
-
-export function ProviderApplyConsentDialog({
-  changes,
-  onResolve,
-}: {
-  changes: readonly ProviderDestinationChange[]
-  onResolve: (confirmed: boolean) => void
-}) {
-  const reasonLabel = (reason: ProviderDestinationChange['reason']) =>
-    reason === 'new_destination'
-      ? 'New remote destination'
-      : reason === 'changed_base_url'
-        ? 'Changed Base URL'
-        : 'Updated API key'
-
-  return (
-    <Dialog
-      title="Confirm remote provider destination"
-      close={() => onResolve(false)}
-      confirm={{
-        label: 'Confirm and apply',
-        run: () => onResolve(true),
-      }}
-    >
-      <p className="m-0">
-        Applying these model settings will activate the following remote provider{' '}
-        {changes.length === 1 ? 'destination' : 'destinations'}. Credentials and requests will only be sent to the hosts listed below.
-      </p>
-      <ul className="space-y-2 rounded-xl border border-line bg-surface-muted/60 p-3 text-compact">
-        {changes.map(change => (
-          <li key={`${change.connectionId}:${change.baseUrl}`} className="space-y-0.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <strong className="text-ink">{change.name} · {providers[change.provider]}</strong>
-              <span className="text-[11px] text-ink-muted">{reasonLabel(change.reason)}</span>
-            </div>
-            <p className="m-0 font-mono text-[11.5px] break-all text-ink-muted">{change.baseUrl}</p>
-          </li>
-        ))}
-      </ul>
-    </Dialog>
-  )
-}
-
-export function Consent({
-  send,
-  close,
-  callResume,
-}: {
-  send: Extract<Send, { kind: 'resume' }>
-  close: () => void
-  callResume?: (params: object) => Promise<unknown>
-}) {
-  const { data, refresh } = useSession()
-  const [replacement, setReplacement] = useState<Target>()
-  const [replacementReasoning, setReplacementReasoning] = useState<Target>()
-  const [confirmedUnknown, setConfirmedUnknown] = useState(false)
-  const [resuming, setResuming] = useState(false)
-  const resumingRef = useRef(false)
-  const [resumeError, setResumeError] = useState('')
-  const { fields: current, reasoning: currentReasoning } = extractDestinations(data)
-  const {
-    target,
-    reasoningTarget,
-    changed,
-    unknown,
-    canSwitch,
-    canConfirm,
-    resumeTarget,
-    resumeReasoningTarget,
-  } = consentState(send, current, replacement, confirmedUnknown, currentReasoning, replacementReasoning)
-  const template = [
-    send.schemaName,
-    send.revision && `Revision ${send.revision}`,
-    send.scope && RECORD_SCOPE_WORDS[send.scope].perDocument,
-  ].filter(Boolean).join(' · ')
-  const handleClose = () => {
-    if (resumingRef.current) return
-    close()
-  }
-  const invokeResume = callResume ?? (params => call('resume', params))
-  return <Dialog title="Confirm resume" locked={resuming} close={handleClose} confirm={{
-    label: resuming ? 'Resuming…' : 'Resume extraction',
-    disabled: !canConfirm || resuming,
-    run: () => {
-      if (resumingRef.current) return
-      resumingRef.current = true
-      setResuming(true)
-      setResumeError('')
-      void invokeResume(
-        buildResumeConsentParams(send.id, unknown, resumeTarget, resumeReasoningTarget, {
-          selectionId: send.selectionId,
-          controlVersion: send.controlVersion,
-        }),
-      )
-        .then(() => {
-          resumingRef.current = false
-          refresh?.()
-          close()
-        })
-        .catch(reason => {
-          resumingRef.current = false
-          setResumeError(explain(reason))
-          setResuming(false)
-        })
-    },
-  }}>
-    {canSwitch &&
-      <label className="flex cursor-pointer items-center gap-2">
-        <input type="checkbox" className="accent-accent" checked={!!replacement}
-          onChange={event => {
-            if (event.target.checked && current) {
-              setReplacement({ ...current })
-              setReplacementReasoning(currentReasoning ? { ...currentReasoning } : undefined)
-            } else {
-              setReplacement(undefined)
-              setReplacementReasoning(undefined)
-            }
-          }} />
-        Switch to the current connection and restart extraction
-      </label>}
-    <ChatStep title="Extraction model"
-      detail={[
-        ...(template ? [['Template', template] as const] : []),
-        ...formatDestinationPair(target, reasoningTarget, data.connectionRecords),
-      ]}
-      error={changed ? explain('connection_changed') : resumeError || undefined}>
-      <strong>{send.description}</strong>
-      <ul className="list-disc pl-5">{send.names.map((name, i) => <li key={i}>{name}</li>)}</ul>
-    </ChatStep>
-    {unknown > 0 && <label className="flex cursor-pointer items-center gap-2 text-danger">
-      <input type="checkbox" className="accent-accent" required checked={confirmedUnknown}
-        onChange={event => setConfirmedUnknown(event.target.checked)} />
-      I accept the risk of a double charge for {unknown} {unknown === 1 ? 'request' : 'requests'} with an unknown outcome.
-    </label>}
-  </Dialog>
-}
-
-/**
- * Flushes pending edits/saves (including in-flight or failed manual Review saves) BEFORE admitting
- * a new extraction that includes the currently open source document and would unmount its keyed Review.
- */
-/**
- * True while manual Review decisions on the active document must remain locked: either an admission
- * targeting the active source revision is in flight OR a newly admitted job for this document has not
- * yet arrived in `state.jobs` (preventing fallback `shown = job ?? latestJob` from exposing the old run).
- */
 /**
  * Executes confirmation inside the Stop extraction dialog: resolves `true` on success, rejects
  * with the IPC error on failure (never silently pretending the user canceled!), and always
@@ -2444,7 +1922,7 @@ function Board({
     }
   }
 
-  async function controlExtraction(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop'): Promise<boolean | void> {
+  async function controlExtraction(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'restart' | 'stop'): Promise<boolean | void> {
     if (action === 'pause') {
       await call('control', { id: targetJob.id, intent: 'PAUSE' })
       refresh?.()
@@ -2469,17 +1947,13 @@ function Board({
         })
       })
     }
-    // Resume / Retry: run directly when unknown === 0 and targets unchanged; gate when unknown > 0 or target(s) changed/missing
-    // (including backend-enforced `'connection_changed'` when renderer cache is stale).
     const { fields: currentTarget, reasoning: currentReasoningTarget } = extractDestinations(data)
     return resumeExtractionFlow({
       job: targetJob,
       currentTarget,
       currentReasoningTarget,
       callResume: params => call('resume', params),
-      openConsent: () => {
-        open(buildResumeConsentSend(targetJob, schemas, data.extractionSchemas))
-      },
+      restart: action === 'restart',
       refresh,
     })
   }
@@ -2707,16 +2181,6 @@ function Board({
         </div>
       </Dialog>
     )}
-    {dialog?.kind === 'resume' && (
-      <Consent
-        key={dialog.id}
-        send={dialog}
-        close={() => {
-          const resumeDialog = dialog
-          open(current => (current === resumeDialog ? undefined : current))
-        }}
-      />
-    )}
     {dialog?.kind === 'stop' && (
       <Dialog title="Stop extraction?" close={close} locked={stoppingDialogId === dialog.id} confirm={{
         label: stoppingDialogId === dialog.id ? 'Stopping…' : 'Confirm stop',
@@ -2766,24 +2230,6 @@ export default function App() {
   }), [])
   const [dialog, open] = useState<'connections' | 'archive'>()
   const [connectionsApplying, setConnectionsApplying] = useState(false)
-  const [providerApplyConsent, setProviderApplyConsent] = useState<{
-    changes: readonly ProviderDestinationChange[]
-    resolve: (confirmed: boolean) => void
-  } | null>(null)
-  const providerApplyConsentResolveRef = useRef<((confirmed: boolean) => void) | null>(null)
-  providerApplyConsentResolveRef.current = providerApplyConsent?.resolve ?? null
-  useEffect(() => () => {
-    providerApplyConsentResolveRef.current?.(false)
-  }, [])
-  const [batchConsent, setBatchConsent] = useState<{
-    summary: BatchConsentSummary | SchemaSuggestionConsent
-    resolve: (result: BatchConsentResolution) => void
-  } | null>(null)
-  const batchConsentResolveRef = useRef<((result: BatchConsentResolution) => void) | null>(null)
-  batchConsentResolveRef.current = batchConsent?.resolve ?? null
-  useEffect(() => () => {
-    batchConsentResolveRef.current?.({ confirmed: false, confirmedUnknown: false, switchToCurrentTarget: false })
-  }, [])
   const lastBatchResumeDecisionRef = useRef<BatchResumeDecision | null>(null)
   const reprocessDefaultsRef = useRef<{ ocr: boolean; ocrModel?: OcrModel }>({ ocr: false })
   const [wizardOpen, setWizardOpen] = useState(false)
@@ -2928,57 +2374,18 @@ export default function App() {
   }, [projectId, revision, busy])
   const dataRef = useRef(data)
   useLayoutEffect(() => { dataRef.current = data }, [data])
-  const askBatchConsent = useCallback(async (summary: BatchConsentSummary | SchemaSuggestionConsent) => {
-    const resolution = await new Promise<BatchConsentResolution>(resolve => {
-      setBatchConsent(current => {
-        current?.resolve({ confirmed: false, confirmedUnknown: false, switchToCurrentTarget: false })
-        return { summary, resolve }
-      })
-    })
-    setBatchConsent(current => current?.summary === summary ? null : current)
-    return resolution
-  }, [])
   const confirmBatchAction = useCallback(async (action: BatchActionConfirmation) => {
     const ws = dataRef.current
-    if (!ws) return false
-    const summary = buildBatchConsentSummary(action, ws)
-    const resolution = await askBatchConsent(summary)
-    if (action.kind === 'resume' && summary.batchId && resolution.confirmed) {
-      lastBatchResumeDecisionRef.current = {
-        batchId: summary.batchId,
-        confirmedUnknown: resolution.confirmedUnknown,
-        switchToCurrentTarget: resolution.switchToCurrentTarget,
-        consentedJobs: summary.resumableJobs,
-      }
+    if (!ws || ws.projectId !== action.projectContextId) throw Error('invalid_batch_selection')
+    if (action.kind === 'resume') {
+      lastBatchResumeDecisionRef.current = directBatchResume(buildBatchConsentSummary(action, ws))
     }
-    if (!resolution.confirmed) return false
-    if (action.kind === 'open' || action.kind === 'rerun') {
-      const target = resolution.confirmedTarget ?? summary.target
-      const reasoningTarget =
-        resolution.confirmedReasoningTarget !== undefined
-          ? resolution.confirmedReasoningTarget
-          : (summary.reasoningTarget ?? null)
-      return target ? { confirmed: true, target, reasoningTarget } : false
-    }
+    // The adapter pins both roles before this callback and checks them again at dispatch.
     return true
-  }, [askBatchConsent])
-  const confirmDestinationChanges = useCallback(
-    async (changes: readonly ProviderDestinationChange[]): Promise<boolean> => {
-      const confirmed = await new Promise<boolean>(resolve => {
-        setProviderApplyConsent(current => {
-          current?.resolve(false)
-          return { changes, resolve }
-        })
-      })
-      setProviderApplyConsent(null)
-      return confirmed
-    },
-    [],
-  )
+  }, [])
   const providerConfigApi = useMemo(
     () => createDesktopProviderConfigApi(call, {
       onMutate: () => update(v => v + 1),
-      confirmDestinationChanges,
       renderCodexRuntime: (_connection, initialRuntime, context) => (
         <CodexProviderRuntimePanel
           initialRuntime={initialRuntime}
@@ -2988,7 +2395,7 @@ export default function App() {
         />
       ),
     }),
-    [confirmDestinationChanges],
+    [],
   )
   const durableApi = useMemo(
     () => createDesktopDurableApi(call, {
@@ -3002,11 +2409,10 @@ export default function App() {
       onMutate: () => update(v => v + 1),
       getWorkspace: () => dataRef.current,
       confirmBatchAction,
-      confirmSchemaSuggestion: async summary => (await askBatchConsent(summary)).confirmed,
       getDurableApi: () => durableApi,
       providerConfigApi,
     }),
-    [askBatchConsent, confirmBatchAction, durableApi, providerConfigApi],
+    [confirmBatchAction, durableApi, providerConfigApi],
   )
   const projectApi = useMemo(
     () => createDesktopProjectApi(call, {
@@ -3149,7 +2555,7 @@ export default function App() {
       })
       if (skippedChanged.length > 0) {
         setError(
-          `Skipped ${skippedChanged.join(', ')} because its status or connection changed while confirming. Review and resume explicitly.`,
+          `Skipped ${skippedChanged.join(', ')}. Check the saved model connections or restart from the document.`,
         )
       } else if (failed.length > 0) {
         setError(
@@ -3227,7 +2633,7 @@ export default function App() {
                   />
                 ) : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
               </Shell>
-              {!dialog && !batchConsent && !providerApplyConsent && !showWizard && (busy || error || notice) && (
+              {!dialog && !showWizard && (busy || error || notice) && (
                 <div className="fixed bottom-4 left-1/2 z-40 max-w-lg -translate-x-1/2">
                   <Toast
                     message={busy || (error ? <span role="alert" className="text-danger">{error}</span> : notice)}
@@ -3253,25 +2659,6 @@ export default function App() {
                     onBusyChange={setConnectionsApplying}
                   />
                 </ModalDialog>
-              )}
-              {providerApplyConsent && (
-                <ProviderApplyConsentDialog
-                  changes={providerApplyConsent.changes}
-                  onResolve={providerApplyConsent.resolve}
-                />
-              )}
-              {batchConsent?.summary.kind === 'suggest' ? (
-                <SchemaSuggestionConsentDialog
-                  summary={batchConsent.summary}
-                  onResolve={confirmed => batchConsent.resolve({ confirmed, confirmedUnknown: false, switchToCurrentTarget: false })}
-                />
-              ) : batchConsent && (
-                <BatchConsentDialog
-                  summary={batchConsent.summary}
-                  currentTarget={extractDestinations(data).fields}
-                  currentReasoningTarget={extractDestinations(data).reasoning}
-                  onResolve={batchConsent.resolve}
-                />
               )}
               {showWizard && <SetupWizard onClose={() => { setWizardOpen(false); setWizardDismissed(true) }} />}
             </Session.Provider>

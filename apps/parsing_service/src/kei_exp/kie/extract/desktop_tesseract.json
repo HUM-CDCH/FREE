@@ -1,0 +1,41 @@
+{
+  "wheels": {
+    "win32": {
+      "name": "tesserocr-2.13.0-cp313-cp313-win_amd64.whl",
+      "size": 23167947,
+      "sha256": "980236d904b58f10b4251a015d0262968e1cb51aeb00e47c608e666c32ab4027",
+      "url": "https://files.pythonhosted.org/packages/0b/92/69b37fd0be24f65fa0699a0c84b98093cc6061b71fd5175b9e748b6e3ac4/tesserocr-2.13.0-cp313-cp313-win_amd64.whl"
+    },
+    "linux": {
+      "name": "tesserocr-2.13.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "size": 5605145,
+      "sha256": "2c9dbfe7332bf2e9dc20256f776ad8235a5a20f3de69396fe9f0981e6c6a8d14",
+      "url": "https://files.pythonhosted.org/packages/cf/fe/9d2ac05a141c5d154620aa58214ba93e95a7eaeb39116c8d1235447e1406/tesserocr-2.13.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+    },
+    "darwin": {
+      "name": "tesserocr-2.13.0-cp313-cp313-macosx_15_0_arm64.whl",
+      "size": 3632270,
+      "sha256": "99ab3cca8197b15a5bea31bd1bcabf60577f7ec5252c20b0a7eb7ffbcd72a1c3",
+      "url": "https://files.pythonhosted.org/packages/07/ca/2108ae8a173048080bf0e282d72c94faa58e81466320757b3988b1272981/tesserocr-2.13.0-cp313-cp313-macosx_15_0_arm64.whl"
+    }
+  },
+  "revision": "87416418657359cb625c412a48b6e1d6d41c29bd",
+  "languages": {
+    "eng": {
+      "size": 4113088,
+      "sha256": "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2"
+    },
+    "dan": {
+      "size": 2580059,
+      "sha256": "acb1fd074487a31d1294fcdfd7d7c673467ffd8aeacb2ccd61ebcbf04eb4e2fa"
+    },
+    "deu": {
+      "size": 1525436,
+      "sha256": "19d219bbb6672c869d20a9636c6816a81eb9a71796cb93ebe0cb1530e2cdb22d"
+    },
+    "fra": {
+      "size": 1130365,
+      "sha256": "ced037562e8c80c13122dece28dd477d399af80911a28791a66a63ac1e3445ca"
+    }
+  }
+}

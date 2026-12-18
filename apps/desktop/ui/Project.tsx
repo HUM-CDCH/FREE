@@ -32,6 +32,7 @@ import {
   errorCodeOf,
   explainDesktopError,
   hasOpenJob,
+  jobControls,
   stopActiveBatchJobs,
   stoppableActiveBatchJobs,
   useSession,
@@ -808,40 +809,46 @@ export default function Project({
     />
   ) : undefined
 
+  const openBatchId = activeResource.tab === 'extractions' ? activeResource.batchExtractionId : null
   const resolvedRuns = runs !== undefined ? runs : (
-    <BatchExtractionsPanel
-      key={projectId}
-      projectContextId={projectId}
-      sourceDocuments={data.sources.map(source => ({
-        sourceDocumentId: source.documentId,
-        sourceRepresentationRevisionId: source.id,
-        name: source.name,
-        pageCount: source.pageCount ?? null,
-      }))}
-      openBatchExtractionId={
-        activeResource.tab === 'extractions' ? (activeResource.batchExtractionId ?? null) : null
-      }
-      openBatchExtractionView={
-        activeResource.tab === 'extractions' ? (activeResource.view ?? null) : null
-      }
-      openBatchCompare={
-        activeResource.tab === 'extractions' ? (activeResource.compare ?? null) : null
-      }
-      pilotSchemaRevisionId={
-        activeResource.tab === 'extractions' ? (activeResource.pilotSchemaRevisionId ?? null) : null
-      }
-      summary={{
-        ...effectiveSummary,
-        lastActivityAt: project.createdAt ?? new Date(0).toISOString(),
-      }}
-      guidedRequest={guidedRequest}
-      onGuidedRequestHandled={handleGuidedRequestHandled}
-      onNavigate={handleBatchNavigate}
-      onProgressChange={handleBatchProgressChange}
-      onConfirmBatchAction={onConfirmBatchAction}
-      onResumeBatch={onResumeBatch}
-      canResumeBatch={canResumeBatch}
-    />
+    <>
+      {openBatchId && data.jobs.some(job => job.inputs.batchId === openBatchId && job.unknown > 0 && jobControls(job).canResume) && (
+        <p className="m-0 text-compact text-danger" role="status">
+          Some earlier requests may have been billed. Resuming this batch may incur additional charges.
+        </p>
+      )}
+      <BatchExtractionsPanel
+        key={projectId}
+        projectContextId={projectId}
+        sourceDocuments={data.sources.map(source => ({
+          sourceDocumentId: source.documentId,
+          sourceRepresentationRevisionId: source.id,
+          name: source.name,
+          pageCount: source.pageCount ?? null,
+        }))}
+        openBatchExtractionId={openBatchId ?? null}
+        openBatchExtractionView={
+          activeResource.tab === 'extractions' ? (activeResource.view ?? null) : null
+        }
+        openBatchCompare={
+          activeResource.tab === 'extractions' ? (activeResource.compare ?? null) : null
+        }
+        pilotSchemaRevisionId={
+          activeResource.tab === 'extractions' ? (activeResource.pilotSchemaRevisionId ?? null) : null
+        }
+        summary={{
+          ...effectiveSummary,
+          lastActivityAt: project.createdAt ?? new Date(0).toISOString(),
+        }}
+        guidedRequest={guidedRequest}
+        onGuidedRequestHandled={handleGuidedRequestHandled}
+        onNavigate={handleBatchNavigate}
+        onProgressChange={handleBatchProgressChange}
+        onConfirmBatchAction={onConfirmBatchAction}
+        onResumeBatch={onResumeBatch}
+        canResumeBatch={canResumeBatch}
+      />
+    </>
   )
 
   return (
