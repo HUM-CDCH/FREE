@@ -1564,6 +1564,15 @@ test('classifyHttp4xxError distinguishes schema-keyword refusals (quotes, backti
 
   // Schema-keyword & schema-content refusals MUST return null (never prompt-only fallback or cache).
   for (const message of [
+    'Unsupported json_schema keyword: enum',
+    'Unsupported json_schema keywords: enum, const',
+    'Invalid json_schema property: patternProperties',
+    'Unsupported json_schema feature: recursion',
+    'Disallowed json_schema constraint: minLength',
+    'Unsupported json_schema type: null',
+    'Unsupported json_schema field: additionalProperties',
+    'Unsupported json_schema enum',
+    'Invalid response_format: unsupported parameter strict',
     'json_schema does not support string enums',
     'json_schema does not support nullable unions',
     "Invalid schema for response_format 'foo': missing required field",
@@ -1602,6 +1611,12 @@ test('classifyHttp4xxError distinguishes schema-keyword refusals (quotes, backti
   // Genuine top-level structured-output refusals MUST return 'structured_output'.
   for (const message of [
     'Unsupported format: json_schema',
+    'Unsupported json_schema',
+    'Unsupported json_schema format',
+    'response_format not supported',
+    'json_schema not supported',
+    'structured outputs not supported',
+    'This parameter is not supported with this model.',
     "Unsupported format: 'json_schema'",
     'Unsupported format: `json_schema`',
     'Unsupported `format`: `json_schema`',
@@ -1620,10 +1635,74 @@ test('classifyHttp4xxError distinguishes schema-keyword refusals (quotes, backti
     assert.equal(classifyHttp4xxError(mkErr(message)), 'structured_output', `expected structured_output for: ${message}`)
   }
 
-  // End-to-end HTTP probe + subsequent probe confirms "json_schema does not support string enums"
-  // and "json_schema does not support the following keywords: enum, const" with param "response_format"
-  // NEVER retry prompt-only, NEVER expose hidden challenge, and NEVER poison cache.
+  // Exact Round 12 #7 payload: param "response_format" + code "unsupported_parameter" + "This parameter is not supported with this model."
+  assert.equal(
+    classifyHttp4xxError(
+      JSON.stringify({
+        error: {
+          param: 'response_format',
+          code: 'unsupported_parameter',
+          message: 'This parameter is not supported with this model.',
+        },
+      }),
+    ),
+    'structured_output',
+  )
+  // Unrelated param with unsupported_parameter MUST stay null.
+  assert.equal(
+    classifyHttp4xxError(
+      JSON.stringify({
+        error: {
+          param: 'temperature',
+          code: 'unsupported_parameter',
+          message: 'This parameter is not supported with this model.',
+        },
+      }),
+    ),
+    null,
+  )
+  // End-to-end probe() succeeds via prompt-only fallback on param "response_format" + code "unsupported_parameter".
+  resetTransportCapabilityCaches()
+  const paramRefusalBodies: Record<string, unknown>[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    paramRefusalBodies.push(body)
+    if (body.response_format) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            param: 'response_format',
+            code: 'unsupported_parameter',
+            message: 'This parameter is not supported with this model.',
+          },
+        }),
+        { status: 400 },
+      )
+    }
+    const checkMatch = /"enum":\["([^"]+)"\]/.exec(body.messages[0].content)
+    return Response.json({
+      model: body.model,
+      choices: [{ message: { content: JSON.stringify({ title: 'Atlante', check: checkMatch?.[1] ?? '' }) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 90, completion_tokens: 15 },
+    })
+  })
+  const paramRefusalCfg = {
+    ...config,
+    providerId: 'openai-compatible' as const,
+    id: 'unsupported-param-probe-model',
+    baseUrl: 'http://127.0.0.1:19898/v1',
+  }
+  await probe(paramRefusalCfg)
+  assert.equal(paramRefusalBodies.length, 2, 'probe must fall back cleanly to prompt-only on unsupported_parameter')
+  assert.ok(paramRefusalBodies[0]!.response_format)
+  assert.equal(paramRefusalBodies[1]!.response_format, undefined)
+  t.mock.restoreAll()
+
+  // End-to-end HTTP probe + subsequent probe confirms "Unsupported json_schema keyword: enum",
+  // "json_schema does not support string enums", and "json_schema does not support the following keywords: enum, const"
+  // with param "response_format" NEVER retry prompt-only, NEVER expose hidden challenge, and NEVER poison cache.
   for (const refusalMessage of [
+    'Unsupported json_schema keyword: enum',
     'json_schema does not support string enums',
     'json_schema does not support the following keywords: enum, const',
   ]) {

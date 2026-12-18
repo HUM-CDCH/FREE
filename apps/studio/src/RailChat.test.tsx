@@ -1651,4 +1651,52 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(appendMessage).toHaveBeenCalledWith(expect.stringMatching(/Return to the latest results/i))
     view.unmount()
   })
+
+  it('forwards correctionToken from heard.said into corrections.propose (Round 12 #1)', () => {
+    const TOKEN = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const schema = createSchemaEditorController(testSchemaPersistence(), {
+      initialDraft: { recordDescription: 'Letters', schemaNodes: [{ id: 'f1', name: 'sender', type: 'string' }] },
+      initialExtractableRevisionId: 'rev-1',
+    })
+    const propose = vi.fn(async () => {})
+    const clearHeard = vi.fn()
+    const heard: ReturnType<typeof useSchemaChat>['heard'] = {
+      action: 'correct',
+      offer: null,
+      said: {
+        message: 'Fix record 1',
+        history: [{ role: 'user', text: 'Earlier' }],
+        view: 'results',
+        target: { extractionId: 'ext-1', snapshotVersion: 1 },
+        correctionToken: TOKEN,
+      },
+    }
+
+    function TokenHarness() {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{ ...chat, heard, clearHeard }}
+          sourceDocumentName="a.pdf"
+          corrections={{
+            pending: null,
+            busy: null,
+            propose,
+            save: vi.fn(async () => {}),
+            discard: vi.fn(),
+            stop: vi.fn(),
+            available: true,
+            target: { extractionId: 'ext-1', snapshotVersion: 1 },
+          }}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<TokenHarness />)
+    expect(propose).toHaveBeenCalledWith('Fix record 1', [{ role: 'user', text: 'Earlier' }], 'results', TOKEN)
+    view.unmount()
+  })
 })

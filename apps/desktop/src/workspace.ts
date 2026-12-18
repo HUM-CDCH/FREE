@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { isRecord, recordScopeSchema } from 'extraction/schema'
@@ -8,7 +9,7 @@ import { reviewExcerpts } from './evidence.ts'
 import { directory } from './directory.ts'
 import { preferencesDdl } from './archive.ts'
 import type { CodexRuntimeManager } from './codex-runtime.ts'
-import { containsAuthUrl, httpBaseUrl, pinnedTarget, sameModelConfig, type Connections, type ModelConfig, type Spec } from './connections.ts'
+import { containsAuthUrl, httpBaseUrl, pinnedTarget, sameModelConfig, type Connections, type ModelConfig, type Spec, type Target } from './connections.ts'
 import type { Engine, Request } from './engine.ts'
 import { displayName, type Library, type Source } from './library.ts'
 import { OCR_MODELS, type OcrModel } from './models.ts'
@@ -22,7 +23,7 @@ import {
 } from './project-chat.ts'
 import type { Job, Queue } from './queue.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
-import { SchemaAssistant, type CorrectableValue, type LoadedCorrectableValue } from './schema-assistant.ts'
+import { SchemaAssistant, type CorrectableValue, type CorrectionPin, type LoadedCorrectableValue } from './schema-assistant.ts'
 import { SchemaImportError, previewWorkbookBase64 } from './schema-import.ts'
 import { listHttpModels, type BeforeRetry, type CodexAuthController, type CodexCatalogResult, type complete } from './transport.ts'
 
@@ -128,6 +129,7 @@ const proposeCorrectionsParams = z.strictObject({
   instruction: z.string().trim().min(1).max(12_000),
   history: chatHistorySchema.optional(),
   view: chatViewSchema.nullish(),
+  correctionToken: uuid.optional(),
   operationId: uuid,
 })
 const previewSchemaImportParams = z.strictObject({
@@ -152,6 +154,8 @@ const appendProjectChatParams = z.union([
   z.strictObject({ projectId: uuid, items: z.array(appendProjectChatItemParams).min(1).max(PROJECT_CHAT_APPEND_LIMIT) }),
 ])
 const OPERATION_TIMEOUT_MS = 600_000
+const CORRECTION_PIN_TTL_MS = 60_000
+const CORRECTION_PIN_MAX_ENTRIES = 64
 type Probe = (config: ModelConfig, beforeRetry?: BeforeRetry) => Promise<void>
 type Render = (job: Job, page: Page, format: 'csv' | 'xlsx' | 'json') => Promise<Uint8Array>
 
@@ -172,6 +176,7 @@ export class Workspace {
   private readonly chat: ProjectChatStore
   private readonly assistant: SchemaAssistant
   private readonly activeOps = new Map<string, AbortController>()
+  private readonly correctionPins = new Map<string, { target: Target; config: ModelConfig; expiresAt: number }>()
   private readonly cancellable = new Set<Promise<unknown>>()
   private readonly pending = new Set<Promise<unknown>>()
   private closing = false
@@ -236,13 +241,47 @@ export class Workspace {
       loadConnection: (target) => this.connections.load(target),
       containsActiveSecret: (text) => this.containsSensitiveAsync(text),
       containsAnySecretIn: (texts) => this.containsSensitiveInAsync(texts),
+      mintCorrectionToken: (pin) => this.mintCorrectionPin(pin),
       complete: send ? (cfg, req, sig, beforeRetry) => send(cfg, req, sig, undefined, beforeRetry) : undefined,
     })
     this.shutdown?.addEventListener('abort', () => this.abortActiveOps(), { once: true })
     q.write(() => q.db.exec(preferencesDdl))
   }
 
+  private pruneCorrectionPins(now = Date.now()) {
+    for (const [token, entry] of this.correctionPins) {
+      if (entry.expiresAt <= now) this.correctionPins.delete(token)
+    }
+  }
+
+  private mintCorrectionPin(pin: CorrectionPin): string {
+    const now = Date.now()
+    this.pruneCorrectionPins(now)
+    while (this.correctionPins.size >= CORRECTION_PIN_MAX_ENTRIES) {
+      const oldest = this.correctionPins.keys().next().value
+      if (oldest === undefined) break
+      this.correctionPins.delete(oldest)
+    }
+    const token = randomUUID()
+    this.correctionPins.set(token, {
+      target: { ...pin.target },
+      config: { ...pin.config },
+      expiresAt: now + CORRECTION_PIN_TTL_MS,
+    })
+    return token
+  }
+
+  private consumeCorrectionPin(token: string): { target: Target; config: ModelConfig } {
+    const now = Date.now()
+    const pin = this.correctionPins.get(token)
+    this.correctionPins.delete(token)
+    this.pruneCorrectionPins(now)
+    if (!pin || pin.expiresAt <= now) throw Error('connection_changed')
+    return { target: pin.target, config: pin.config }
+  }
+
   private abortActiveOps() {
+    this.correctionPins.clear()
     for (const controller of this.activeOps.values()) controller.abort()
   }
 
@@ -497,7 +536,7 @@ export class Workspace {
         CASE WHEN json_extract(sr.definition,'$.recordScope') IN ('document','records')
           THEN json_extract(sr.definition,'$.recordScope') ELSE NULL END AS schemaRecordScope,
         CASE WHEN typeof(json_extract(sr.definition,'$.recordDescription'))='text'
-          THEN substr(json_extract(sr.definition,'$.recordDescription'),1,500) ELSE NULL END AS schemaRecordDescription,
+          THEN substr(json_extract(sr.definition,'$.recordDescription'),1,1000) ELSE NULL END AS schemaRecordDescription,
         es.name AS schemaName,
         j.state,j.version,j.epoch,j.intent,j.error,
         (SELECT count(*) FROM call c WHERE c.job=j.id AND c.answered=0) AS unknown,
@@ -741,7 +780,19 @@ export class Workspace {
       case 'proposeCorrections': {
         const p = proposeCorrectionsParams.parse(params)
         this.assertProject(p.projectId)
-        const expectedTargets = { chat: connections.effective('chat') }
+        let expectedChatTarget: Target | undefined
+        let expectedChatConfig: ModelConfig | undefined
+        if (p.correctionToken !== undefined) {
+          const pin = this.consumeCorrectionPin(p.correctionToken)
+          if (!isDeepStrictEqual(connections.effective('chat'), pin.target)) {
+            throw Error('connection_changed')
+          }
+          expectedChatTarget = pin.target
+          expectedChatConfig = pin.config
+        } else {
+          expectedChatTarget = connections.effective('chat')
+        }
+        const expectedTargets = { chat: expectedChatTarget }
         let job: Job
         try { job = this.q.get(p.extractionId) }
         catch { throw Error('unknown_extraction') }
@@ -755,7 +806,10 @@ export class Workspace {
             throw Error('secret_in_message')
           }
           if (signal.aborted) throw Error('cancelled')
-          return this.assistant.proposeCorrections({ ...p, expectedTargets }, signal)
+          return this.assistant.proposeCorrections(
+            { ...p, expectedTargets, ...(expectedChatConfig ? { expectedChatConfig } : {}) },
+            signal,
+          )
         })
       }
       case 'previewSchemaImport': {
@@ -864,13 +918,20 @@ export class Workspace {
       case 'keyring':
         empty.parse(params)
         return connections.availability()
-      case 'addConnection': return connections.add(params as Spec)
+      case 'addConnection':
+        this.correctionPins.clear()
+        return connections.add(params as Spec)
       case 'reauthorize': {
+        this.correctionPins.clear()
         const p = z.strictObject({ target: pinnedTarget, apiKey: z.string() }).parse(params)
         return connections.reauthorize(p.target, p.apiKey)
       }
-      case 'assign': return connections.assign(params)
-      case 'forget': return connections.forget(byId.parse(params).id)
+      case 'assign':
+        this.correctionPins.clear()
+        return connections.assign(params)
+      case 'forget':
+        this.correctionPins.clear()
+        return connections.forget(byId.parse(params).id)
       case 'probe': {
         const { id } = byId.parse(params)
         const target = connections.list().find(t => t.id === id)

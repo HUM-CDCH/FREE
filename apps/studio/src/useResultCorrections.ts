@@ -20,6 +20,7 @@ export type ResultCorrectionsTransport = {
     operationId: string,
     history: ChatHistory,
     view: ChatView | null,
+    correctionToken?: string,
   ): Promise<ResultCorrectionProposal>
   saveValue(
     proposal: ResultCorrectionProposal,
@@ -34,7 +35,7 @@ export type ResultCorrections = {
   /** A proposal is being asked for, or saved. */
   readonly busy: 'proposing' | 'saving' | null
   /** `view` is where the message was said (ADR 0043). */
-  propose(message: string, history: ChatHistory, view?: ChatView | null): Promise<void>
+  propose(message: string, history: ChatHistory, view?: ChatView | null, correctionToken?: string): Promise<void>
   /** Saves every proposed change as the researcher's correction of its value, as Results' own save does. */
   save(): Promise<void>
   discard(): void
@@ -122,7 +123,7 @@ export function useResultCorrections({ target, document: activeDocument, say, on
     }
   }, [targetKey])
 
-  const propose = useCallback(async (message: string, history: ChatHistory, view: ChatView | null = null) => {
+  const propose = useCallback(async (message: string, history: ChatHistory, view: ChatView | null = null, correctionToken?: string) => {
     const originDocument = documentRef.current
     const sayOrigin = (text: string) => (originDocument === undefined ? say(text) : say(text, originDocument))
     if (!target) { sayOrigin(NO_RESULTS_REPLY); return }
@@ -143,7 +144,7 @@ export function useResultCorrections({ target, document: activeDocument, say, on
     try {
       const activeTransport = transportRef.current
       const proposal = activeTransport
-        ? await activeTransport.propose(target, message, controller.signal, operationId, history, view)
+        ? await activeTransport.propose(target, message, controller.signal, operationId, history, view, correctionToken)
         : await requestResultCorrections(target, message, controller.signal, operationId, history, view)
       if (!isCurrent()) return
       if (

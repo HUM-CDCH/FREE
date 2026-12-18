@@ -1985,3 +1985,96 @@ test('SchemaAssistant snapshots effective targets before async credential screen
     assert.deepEqual(sentModels, [], `${op} MUST NOT dispatch to provider B when reassigned during credential screening`)
   }
 })
+
+test('SchemaAssistant detects OS-keychain credential rotation between editSchema classification and source-bearing template edit', async () => {
+  const sharedTarget: Target = {
+    id: randomUUID(),
+    provider: 'openai',
+    model: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    contextTokens: 128_000,
+    maxTokens: 16_384,
+    credential: 'remembered',
+  }
+  let currentKey = 'sk-original-remembered-key-111'
+  const usedKeys: Array<{ stage: string; apiKey?: string }> = []
+
+  const assistant = new SchemaAssistant({
+    documentMarkdown: () => ({ markdown: '# Confidential Register' }),
+    loadExtraction: () => { throw Error('unused') },
+    resolveTarget: () => sharedTarget,
+    loadConnection: async (target) => makeConfig(target, currentKey),
+    complete: async (config, request) => {
+      usedKeys.push({ stage: request.stage, apiKey: config.apiKey })
+      if (request.stage === 'chat') {
+        // Rotate OS-keychain credential while intent classification is running!
+        currentKey = 'sk-rotated-remembered-key-999'
+        return { text: '{"intent":"edit","focus":null}', inputTokens: 10, outputTokens: 10 }
+      }
+      throw Error('should_not_send_with_rotated_credential')
+    },
+  })
+
+  await assert.rejects(
+    assistant.editSchema({
+      projectId: PROJECT_ID,
+      instruction: 'Add a burial date field',
+      currentSchema: { recordDescription: 'Burial entry', schemaNodes: [{ id: 'f1', name: 'name', type: 'string' }] },
+      activeSourceRevisionId: SOURCE_A,
+      operationId: randomUUID(),
+    }),
+    (err: Error) => err.message === 'connection_changed',
+  )
+  assert.deepEqual(usedKeys, [{ stage: 'chat', apiKey: 'sk-original-remembered-key-111' }])
+})
+
+test('generateSchema requests union across single-document windows and shared-fields intersection across multiple documents', async () => {
+  const target = makeTarget('schema-model')
+  const prompts: string[] = []
+  const longSingleDoc = 'A'.repeat(49_000) + '\n\n' + 'B'.repeat(2_000)
+
+  const assistant = new SchemaAssistant({
+    documentMarkdown: (id) => ({ markdown: id === SOURCE_A ? longSingleDoc : '# Second Document\nTitle and Author' }),
+    loadExtraction: () => { throw Error('unused') },
+    resolveTarget: () => target,
+    loadConnection: async (t) => makeConfig(t, 'sk-schema-key'),
+    complete: async (_cfg, req) => {
+      prompts.push(req.user)
+      return {
+        text: JSON.stringify({
+          template: { _description: 'One document record.', title: 'string' },
+          fieldDescriptions: [{ path: ['title'], description: 'Document title.' }],
+        }),
+        inputTokens: 10,
+        outputTokens: 10,
+      }
+    },
+  })
+
+  // 1. Single >48k document: window reduction requests union ("keep every field found in any of them").
+  await assistant.generateSchema({
+    projectId: PROJECT_ID,
+    sourceRevisionIds: [SOURCE_A],
+    recordScope: 'document',
+    operationId: randomUUID(),
+  })
+  const windowReducePrompt = prompts.find(p => p.includes('WINDOW 1') && p.includes('WINDOW 2'))
+  assert.ok(windowReducePrompt, 'long single document triggers window reduction')
+  assert.ok(windowReducePrompt.includes('keep every field found in any of them'))
+
+  // 2. Multi-document Batch Schema Suggestion: cross-document reduction requests shared fields ONLY.
+  prompts.length = 0
+  await assistant.generateSchema({
+    projectId: PROJECT_ID,
+    sourceRevisionIds: [SOURCE_A, SOURCE_B],
+    recordScope: 'document',
+    operationId: randomUUID(),
+  })
+  const batchMergePrompt = prompts.find(p => p.includes('DOCUMENT 1') && p.includes('DOCUMENT 2'))
+  assert.ok(batchMergePrompt, 'multi-document suggestion triggers cross-document reduction')
+  assert.ok(
+    batchMergePrompt.includes('only fields present in every supplied Source Document suggestion'),
+    'multi-document Batch Schema Suggestion must request shared fields per CONTEXT.md',
+  )
+  assert.equal(batchMergePrompt.includes('keep every field found in any of them'), false)
+})

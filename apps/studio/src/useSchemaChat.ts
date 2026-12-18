@@ -73,6 +73,7 @@ export type HeardRequest = {
     history: ChatHistory
     target?: CorrectionTarget | null
     view?: ChatView | null
+    correctionToken?: string
   }
 }
 
@@ -210,25 +211,33 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
   const [messages, setMessages] = useState<ChatMsg[]>([])
   const [askError, setAskError] = useState<string | null>(null)
   const silentlyDroppedIdsRef = useRef(new Set<string>())
+  const entryMsgByIdRef = useRef(new Map<string, ChatMsg>())
   const removeInstructionRef = useRef<(id: string) => void>(() => {})
   const syncShownDocumentRef = useRef<(docId: string | null) => void>(() => {})
+  const handleCommittedEntries = useCallback(
+    (entries: readonly { id: string; entry: ProjectChatEntry }[]) => {
+      for (const { id } of entries) {
+        entryMsgByIdRef.current.delete(id)
+      }
+    },
+    [],
+  )
   const handleRejectedEntries = useCallback(
     (entries: readonly { id: string; entry: ProjectChatEntry }[], error: unknown) => {
       const rejectedInstructionIds = new Set<string>()
-      const rejectedMessageTexts = new Set<string>()
-      const rejectedStepKeys = new Set<string>()
-      const rejectedDocumentIds = new Set<string>()
+      const rejectedObjects = new Set<ChatMsg>()
+      let removedDocumentTurn = false
       for (const { id, entry } of entries) {
+        const exactMsg = entryMsgByIdRef.current.get(id)
+        entryMsgByIdRef.current.delete(id)
+        if (exactMsg) {
+          rejectedObjects.add(exactMsg)
+          if (exactMsg.role === 'document') removedDocumentTurn = true
+        }
         if (entry.kind === 'instruction') {
           rejectedInstructionIds.add(id)
           silentlyDroppedIdsRef.current.add(id)
           removeInstructionRef.current(id)
-        } else if (entry.kind === 'message') {
-          rejectedMessageTexts.add(`${entry.role}:${entry.text}`)
-        } else if (entry.kind === 'step') {
-          rejectedStepKeys.add(`${entry.title}\u0000${entry.choice}`)
-        } else if (entry.kind === 'document') {
-          rejectedDocumentIds.add(entry.sourceDocumentId)
         }
       }
       const errorMessage = error instanceof Error
@@ -239,19 +248,11 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
       setAskError(errorMessage)
       setMessages((current) => {
         const kept = current.filter((message) => {
+          if (rejectedObjects.has(message)) return false
           if (message.role === 'instruction' && rejectedInstructionIds.has(message.id)) return false
-          if ((message.role === 'user' || message.role === 'assistant') && rejectedMessageTexts.has(`${message.role}:${message.text}`)) {
-            return false
-          }
-          if (message.role === 'step' && rejectedStepKeys.has(`${message.title}\u0000${message.choice}`)) {
-            return false
-          }
-          if (message.role === 'document' && rejectedDocumentIds.has(message.sourceDocumentId)) {
-            return false
-          }
           return true
         })
-        if (rejectedDocumentIds.size > 0) {
+        if (removedDocumentTurn) {
           const lastDoc = kept.findLast((message) => message.role === 'document')
           syncShownDocumentRef.current(lastDoc?.role === 'document' ? lastDoc.sourceDocumentId : null)
         }
@@ -261,6 +262,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     [],
   )
   const log = useProjectChatLog(scope?.projectContextId ?? null, transport?.projectChat, {
+    onCommitted: handleCommittedEntries,
     onRejected: handleRejectedEntries,
   })
   const { keep: keepEntries, remove: removeEntry, clear: clearLog } = log
@@ -269,29 +271,39 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
   const keep = useCallback(
     (shown: readonly ChatMsg[], originDocument?: { sourceDocumentId: string; name: string } | null) => {
       if (shown.length === 0) return
+      const shownSet = new Set(shown)
       const toPersist = shown[0]?.role !== 'document' && originDocument
         ? [{ role: 'document' as const, ...originDocument }, ...shown]
         : shown
-      keepEntries(toPersist.map((message) => ({ id: crypto.randomUUID(), entry: chatEntry(message) })))
+      const items = toPersist.map((message) => {
+        const id = crypto.randomUUID()
+        if (shownSet.has(message)) entryMsgByIdRef.current.set(id, message)
+        return { id, entry: chatEntry(message) }
+      })
+      keepEntries(items)
     },
     [keepEntries],
   )
   // An instruction (or answered question) is shown where it is said, in the conversation's order (a turn to this
   // document first), and kept in that order in one atomic batch with its document marker; set up below.
-  const said = useRef<(id: string) => { sourceDocumentId: string; name: string } | null>(() => null)
+  const said = useRef<(id: string) => { targetDoc: { sourceDocumentId: string; name: string } | null; documentMsg: ChatMsg | null }>(
+    () => ({ targetDoc: null, documentMsg: null }),
+  )
   const instructions = useSchemaInstructions({
     onAdd: ({ id, text, answer }) => {
       setAskError(null)
-      const targetDoc = said.current(id)
+      const { targetDoc, documentMsg } = said.current(id)
       const instructionEntry: { id: string; entry: ProjectChatEntry } = {
         id,
         entry: { kind: 'instruction', text: clamp(text), ...(answer === undefined ? {} : { answer: clamp(answer) }) },
       }
-      keepEntries(
-        targetDoc
-          ? [{ id: crypto.randomUUID(), entry: { kind: 'document', ...targetDoc } }, instructionEntry]
-          : [instructionEntry],
-      )
+      if (targetDoc) {
+        const docId = crypto.randomUUID()
+        if (documentMsg) entryMsgByIdRef.current.set(docId, documentMsg)
+        keepEntries([{ id: docId, entry: { kind: 'document', ...targetDoc } }, instructionEntry])
+      } else {
+        keepEntries([instructionEntry])
+      }
     },
     onRemove: (id) => {
       if (silentlyDroppedIdsRef.current.delete(id)) return
@@ -332,8 +344,9 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
       const targetDoc = pendingInstructionDocumentRef.current !== undefined
         ? pendingInstructionDocumentRef.current
         : documentRef.current
-      show([{ role: 'instruction', id }], targetDoc)
-      return targetDoc
+      const shownTurns = show([{ role: 'instruction', id }], targetDoc)
+      const documentMsg = shownTurns[0]?.role === 'document' ? shownTurns[0] : null
+      return { targetDoc, documentMsg }
     }
   })
   // The stored conversation, once read, goes ahead of anything said meanwhile.
@@ -440,6 +453,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
       setInput('')
       if (clearConversation) {
         resetInstructions()
+        entryMsgByIdRef.current.clear()
         setMessages([])
         setDrawerOpen(null)
       }
@@ -456,6 +470,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     // A stored chat still on its way is not brought back; what is said next names its document again.
     restored.current = true
     shownDocument.current = null
+    entryMsgByIdRef.current.clear()
   }, [clearLog, reset])
   // A wholesale replacement of the draft ends any request and proposal made on the one it replaced.
   const replacementVersion = useSyncExternalStore(schema.subscribe, () => schema.snapshot().replacementVersion)
@@ -570,13 +585,14 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
           say('Choose what to extract below.')
           setExtractRequest(extractRequests.current += 1)
         } else if (response.action === 'correct') {
-          // The page proposes the changes to the result it shows; pin the snapshot and view from when it was said (ADRs 0035, 0040).
+          // The page proposes the changes to the result it shows; pin the snapshot, view, and Desktop destination token from when it was said (ADRs 0035, 0040).
           keepSent()
           hear('correct', offer, {
             message: userMsg,
             history,
             ...(originalCorrectionTarget !== undefined ? { target: originalCorrectionTarget } : {}),
             view: originalView,
+            ...(response.correctionToken ? { correctionToken: response.correctionToken } : {}),
           })
         } else {
           // What the template made again should hold joins the instructions it is generated with.

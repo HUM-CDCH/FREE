@@ -595,13 +595,13 @@ function RightRail({
         chat={chat}
         schema={schema}
         sourceDocumentName={sourceDocumentName}
-        onGenerate={onGenerateInstructions}
+        onGenerate={shownReadOnly ? undefined : onGenerateInstructions}
         // A message asking for the template again opens the dialog that asks first, as the workflow line's Regenerate does.
-        onRegenerate={onGenerateInstructions && schemaReady && !readOnly ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
+        onRegenerate={onGenerateInstructions && schemaReady && !readOnly && !shownReadOnly ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
         recordScope={recordScope}
-        run={run && { ...run, unavailableReason: runUnavailableReason }}
+        run={shownReadOnly ? null : run && { ...run, unavailableReason: runUnavailableReason }}
         corrections={corrections}
-        control={control && (() => {
+        control={shownReadOnly ? null : control && (() => {
           const { blocked, description } = continuation(latestReading?.state)
           return { ...control, continueBlocked: blocked, continueDescription: description, pauseDescription: PAUSE_DESCRIPTION }
         })()}
@@ -616,8 +616,8 @@ function RightRail({
         onCompareWithPrevious={(baselineExtractionId, targetExtractionId) =>
           openCompare({ mode: 'runs', baselineExtractionId, targetExtractionId })
         }
-        readOnly={inspection.readOnly}
-        project={project}
+        readOnly={shownReadOnly}
+        project={shownReadOnly ? null : project}
         resultsShown={open && activeView === 'results'}
         templateShown={open && activeView === 'schema'}
         onShowView={handleViewChange}

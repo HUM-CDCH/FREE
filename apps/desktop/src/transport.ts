@@ -75,23 +75,39 @@ const TOP_LEVEL_EXTRA_FORBIDDEN_PATH_RE =
   /^(?:body\.)?(?:response_format|guided_json|grammar)$/i
 const NESTED_SCHEMA_PATH_RE =
   /\bresponse_format\.json_schema\.schema\b|\.(?:schema|properties|items|prefixItems|\$defs|definitions|pattern|oneOf|anyOf|allOf|additionalProperties|enum|const|nullable|format|default|minimum|maximum|minLength|maxLength|minItems|maxItems|required)(?![A-Za-z0-9_$-])|(?<![A-Za-z0-9_$-])(?:properties|items|prefixItems|\$defs|definitions)\./i
-const SCHEMA_CONTENT_COMPLAINT_RE =
-  /\b(?:invalid_json_schema|invalid\s+(?:json\s+)?schema|json_schema\s+(?:does\s+not\s+support|doesnt\s+support|cannot|cant|must|requires?|disallows?|forbids?|rejects?|only\s+supports?|lacks?\s+support)|schema\s+(?:validation|is\s+invalid|too\s+(?:complex|large|deep)|error|rejected|contains\s+unsupported)|grammar\s+compil)\b|\bin\s+context\s*=\s*\(/i
+const SCHEMA_INNER_NOUN_ALT =
+  '(?:keywords?(?!\\s+arguments?\\b)|propert(?:y|ies)|features?|constraints?|fields?|enums?|patterns?|refs?|combinators?|attributes?|clauses?|directives?|syntax|options?|rules?|schemas?|definitions?|unions?|nullables?|items?|validators?|constructs?|expressions?|annotations?|references?|limits?|depths?|lengths?|counts?)'
+const SCHEMA_CONTENT_COMPLAINT_RE = new RegExp(
+  [
+    '\\binvalid_json_schema\\b',
+    '\\binvalid\\s+(?:json\\s+)?schema\\b',
+    `\\bjson_schema\\s+${SCHEMA_INNER_NOUN_ALT}\\b`,
+    '\\bjson_schema\\s+types?\\s*(?:[:=\\-]\\s*\\w+|(?!is\\b|are\\b|not\\b|unsupported\\b|for\\b|on\\b|with\\b|in\\b|by\\b)\\w+)',
+    '\\bjson_schema\\s+(?:does\\s+not\\s+support|doesnt\\s+support|cannot|cant|must|requires?|disallows?|forbids?|rejects?|only\\s+supports?|lacks?\\s+support)\\b',
+    '\\b(?:unsupported|unknown|unrecognized|invalid|disallowed|forbidden)\\s+(?:the\\s+following\\s+)?(?:(?:json\\s+)?schema\\s+)?(?:keywords?(?!\\s+arguments?\\b)|constraints?|combinators?|clauses?|directives?|constructs?)\\b',
+    '\\bschema\\s+(?:validation|is\\s+invalid|too\\s+(?:complex|large|deep)|error|rejected|contains\\s+unsupported)\\b',
+    '\\bgrammar\\s+compil',
+    '\\bin\\s+context\\s*=\\s*\\(',
+  ].join('|'),
+  'i',
+)
 const MECHANISM_CORE =
   '(?:response_format(?:\\.(?:type|json_schema))?(?:\\s+(?:type|format|mode))?(?:\\s+(?:json_schema|json_object))?|json_schema|json_object|structured\\s+outputs?|guided_json|grammar)'
 const MECHANISM_OBJECT =
-  `(?:(?:the|a|an)\\s+)?(?:(?:parameter|field|property|option|argument|keyword\\s+argument|key|type|format|mode|feature|value)\\s*[:=]?\\s*)?${MECHANISM_CORE}(?:\\s+(?:format|type|mode|parameter|field|property|option|argument|feature))?\\b`
+  `(?:(?:the|a|an)\\s+)?(?:(?:parameter|field|property|option|argument|keyword\\s+argument|key|type|format|mode|feature|value)\\s*[:=]?\\s*)?${MECHANISM_CORE}(?:\\s+(?:format|type|mode|parameter|argument))?\\b`
 const MECHANISM_SUBJECT =
-  `(?:(?:the|a|an)\\s+)?(?:(?:parameter|field|property|option|argument|type|format|mode|feature|value)\\s+)?${MECHANISM_CORE}(?:\\s+(?:format|type|mode|parameter|field|property|option|argument|feature))?\\b`
+  `(?:(?:the|a|an)\\s+)?(?:(?:parameter|field|property|option|argument|type|format|mode|feature|value)\\s+)?${MECHANISM_CORE}(?:\\s+(?:format|type|mode|parameter|argument))?\\b`
 const EXPLICIT_MECHANISM_REFUSAL_RE = new RegExp(
   [
     // Explicit refusal verb with the structured-output mechanism itself as the object.
     `(?:does\\s+not\\s+support|doesnt\\s+support|cannot\\s+use|cant\\s+use|unsupported|not\\s+supported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown\\s+(?:field|parameter|property|argument|type|format|value|option|key)|unexpected\\s+(?:field|parameter|keyword\\s+argument|argument)|invalid\\s+(?:field|parameter|property|argument|type|format|value|option)|extra_forbidden|disallows?|rejects?)\\s*[:=\\-]?\\s*${MECHANISM_OBJECT}`,
-    // Structured-output mechanism itself as the subject of a passive refusal ("is not supported").
-    `${MECHANISM_SUBJECT}\\s+(?:is|are)\\s+(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown|disallowed|forbidden)`,
+    // Structured-output mechanism itself as the subject of a passive/copula-optional refusal ("response_format [is] not supported").
+    `${MECHANISM_SUBJECT}\\s+(?:(?:is|are)\\s+(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown|disallowed|forbidden)|(?:not\\s+supported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|disallowed|forbidden)\\b|unsupported(?:$|[,.;!)]|\\s+(?:by|for|on|with|in)\\b))`,
   ].join('|'),
   'i',
 )
+const TOP_LEVEL_PARAM_UNSUPPORTED_RE =
+  /\b(?:unsupported_parameter|unknown_parameter|unrecognized_parameter|(?:this\s+)?parameter\s+(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|unknown|unrecognized|not\s+allowed|not\s+permitted)|(?:unsupported|unknown|unrecognized)\s+parameter(?!\s*[:=]?\s*(?!response_format\b|json_schema\b|json_object\b|guided_json\b|grammar\b|for\b|with\b|on\b|in\b|by\b)[A-Za-z_]))\b/i
 const ONLY_NON_SCHEMA_MODES_RE =
   /(?:only\s+(?:supports?\s+)?(?:(?:the\s+)?(?:types?|formats?|modes?|values?)\s+)?(?:text|json_object)(?:\s*(?:,|or|and)\s*(?:text|json_object))*|input\s+should\s+be\s+(?:text|json_object)(?:\s*(?:,|or)\s*(?:text|json_object))*)\b/i
 const EXTRA_FORBIDDEN_RE = /\b(?:extra_forbidden|extra\s+inputs?\s+are\s+not\s+permitted)\b/i
@@ -108,6 +124,9 @@ function isExplicitStructuredOutputRefusal(sanitized: string, paramOrLoc = ''): 
   const normalized = sanitized.replace(/['"`]/g, '')
   if (SCHEMA_CONTENT_COMPLAINT_RE.test(normalized)) return false
   if (EXPLICIT_MECHANISM_REFUSAL_RE.test(normalized)) return true
+  if (TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc) && TOP_LEVEL_PARAM_UNSUPPORTED_RE.test(normalized)) {
+    return true
+  }
   if (
     ONLY_NON_SCHEMA_MODES_RE.test(normalized) &&
     (TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc) || STRUCTURED_OUTPUT_PARAM_RE.test(sanitized))

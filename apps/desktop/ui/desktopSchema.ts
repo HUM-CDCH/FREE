@@ -500,14 +500,16 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
   }, [])
   const hydrationStatusRef = useRef<{
     status: 'idle' | 'loading' | 'failed'
-    targetRevisionId: string | null
+    targetKey: string | null
     error: string | null
-  }>({ status: 'idle', targetRevisionId: null, error: null })
+  }>({ status: 'idle', targetKey: null, error: null })
   const [hydrationAttempt, setHydrationAttempt] = useState(0)
   const retryHydration = useCallback(() => {
     const revId = targetRevisionIdRef.current
-    if (!revId) return
-    hydrationStatusRef.current = { status: 'loading', targetRevisionId: revId, error: null }
+    const schemaId = targetSchemaIdRef.current
+    const key = revId !== null ? `rev:${revId}` : schemaId !== null ? `schema:${schemaId}` : null
+    if (!key) return
+    hydrationStatusRef.current = { status: 'loading', targetKey: key, error: null }
     notifyHydrationListeners()
     setHydrationAttempt(n => n + 1)
   }, [notifyHydrationListeners])
@@ -554,13 +556,15 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
     const next = scope.initialRevision
     const allowSwitch = scope.allowSchemaSwitch ?? true
     if (next === null) {
-      // When `targetRevisionId` is present (e.g. `state.schemas` omitted `definition` over the byte budget),
+      // When either `targetRevisionId` or `scope.extractionSchemaId` is present (e.g. `state.schemas`
+      // omitted `definition` over the byte budget, or a newly created template awaits async refresh),
       // do NOT call `reconcileServerState(null)` or falsely drop to 'empty': the hydration effect below
-      // fetches the revision on-demand via `getSchemaRevision` and reconciles it through `reconcileRevision`.
-      if (targetRevisionId !== null) {
+      // fetches the revision on-demand and reconciles it through `reconcileRevision`.
+      if (targetRevisionId !== null || scope.extractionSchemaId !== null) {
         if (
           deferredRevisionRef.current !== null &&
-          deferredRevisionRef.current.schemaRevisionId !== targetRevisionId
+          ((targetRevisionId !== null && deferredRevisionRef.current.schemaRevisionId !== targetRevisionId)
+            || (targetRevisionId === null && deferredRevisionRef.current.extractionSchemaId !== scope.extractionSchemaId))
         ) {
           deferredRevisionRef.current = null
         }
@@ -568,7 +572,7 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
       }
       deferredRevisionRef.current = null
       if (hydrationStatusRef.current.status !== 'idle') {
-        hydrationStatusRef.current = { status: 'idle', targetRevisionId: null, error: null }
+        hydrationStatusRef.current = { status: 'idle', targetKey: null, error: null }
         notifyHydrationListeners()
       }
       if (prev !== null) {
@@ -580,11 +584,11 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
       return
     }
     if (hydrationStatusRef.current.status !== 'idle') {
-      hydrationStatusRef.current = { status: 'idle', targetRevisionId: null, error: null }
+      hydrationStatusRef.current = { status: 'idle', targetKey: null, error: null }
       notifyHydrationListeners()
     }
     reconcileRevision(next, allowSwitch)
-  }, [controller, notifyHydrationListeners, reconcileRevision, scope.allowSchemaSwitch, scope.initialRevision, targetRevisionId])
+  }, [controller, notifyHydrationListeners, reconcileRevision, scope.allowSchemaSwitch, scope.extractionSchemaId, scope.initialRevision, targetRevisionId])
 
   useEffect(() => {
     let alive = true
@@ -620,7 +624,7 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
       if (outcome !== 'noop' || controller.snapshot().extractionSchemaId === deferred.extractionSchemaId) {
         deferredRevisionRef.current = null
         prevRevisionRef.current = deferred
-        hydrationStatusRef.current = { status: 'idle', targetRevisionId: null, error: null }
+        hydrationStatusRef.current = { status: 'idle', targetKey: null, error: null }
         notifyHydrationListeners()
       }
     }
@@ -650,21 +654,22 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
         && snap.save?.acknowledged.schemaRevisionId === targetRevisionId
       ) {
         if (hydrationStatusRef.current.status !== 'idle') {
-          hydrationStatusRef.current = { status: 'idle', targetRevisionId: null, error: null }
+          hydrationStatusRef.current = { status: 'idle', targetKey: null, error: null }
           notifyHydrationListeners()
         }
         return
       }
       const abort = new AbortController()
       const revId = targetRevisionId
+      const targetKey = `rev:${revId}`
       const name = targetSchemaName
-      hydrationStatusRef.current = { status: 'loading', targetRevisionId: revId, error: null }
+      hydrationStatusRef.current = { status: 'loading', targetKey, error: null }
       notifyHydrationListeners()
       void fetchDesktopInitialRevision(revId, name, invokeRef.current)
         .then(hydrated => {
           if (abort.signal.aborted) return
           if (desiredTargetRef.current.schemaRevisionId !== revId) return
-          hydrationStatusRef.current = { status: 'idle', targetRevisionId: null, error: null }
+          hydrationStatusRef.current = { status: 'idle', targetKey: null, error: null }
           reconcileRevision(hydrated, allowSchemaSwitchRef.current)
           notifyHydrationListeners()
         })
@@ -673,7 +678,7 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
           if (desiredTargetRef.current.schemaRevisionId !== revId) return
           hydrationStatusRef.current = {
             status: 'failed',
-            targetRevisionId: revId,
+            targetKey,
             error: explainDesktopError(reason),
           }
           notifyHydrationListeners()
@@ -681,20 +686,47 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
       return () => abort.abort()
     }
     if (!scope.extractionSchemaId) return
+    const prev = prevRevisionRef.current
+    const snap = controller.snapshot()
+    if (
+      prev?.extractionSchemaId === scope.extractionSchemaId
+      && snap.save?.acknowledged.extractionSchemaId === scope.extractionSchemaId
+    ) {
+      if (hydrationStatusRef.current.status !== 'idle') {
+        hydrationStatusRef.current = { status: 'idle', targetKey: null, error: null }
+        notifyHydrationListeners()
+      }
+      return
+    }
     const abort = new AbortController()
     const targetId = scope.extractionSchemaId
+    const targetKey = `schema:${targetId}`
+    hydrationStatusRef.current = { status: 'loading', targetKey, error: null }
+    notifyHydrationListeners()
     void listDesktopExtractionSchemas(scope.projectId, invokeRef.current)
       .then(async schemas => {
         if (abort.signal.aborted) return
         const summary = schemas.find(item => item.id === targetId)
-        if (!summary?.latestRevisionId) return
+        if (!summary?.latestRevisionId) {
+          throw new Error('Could not find the selected template revision.')
+        }
         const hydrated = await fetchDesktopInitialRevision(summary.latestRevisionId, summary.name, invokeRef.current)
         if (abort.signal.aborted) return
         if (desiredTargetRef.current.extractionSchemaId !== targetId) return
+        hydrationStatusRef.current = { status: 'idle', targetKey: null, error: null }
         reconcileRevision(hydrated, allowSchemaSwitchRef.current)
         notifyHydrationListeners()
       })
-      .catch(() => {})
+      .catch(reason => {
+        if (abort.signal.aborted) return
+        if (desiredTargetRef.current.extractionSchemaId !== targetId) return
+        hydrationStatusRef.current = {
+          status: 'failed',
+          targetKey,
+          error: explainDesktopError(reason),
+        }
+        notifyHydrationListeners()
+      })
     return () => abort.abort()
   }, [
     controller,
@@ -728,26 +760,34 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
 
     const computeHydration = (innerSnap: SchemaEditorSnapshot): DesktopSchemaHydrationState => {
       const wantedRevId = targetRevisionIdRef.current
+      const wantedSchemaId = targetSchemaIdRef.current
+      const targetKey = initialRevisionRef.current === null
+        ? (wantedRevId !== null ? `rev:${wantedRevId}` : wantedSchemaId !== null ? `schema:${wantedSchemaId}` : null)
+        : null
       let nextStatus: DesktopSchemaHydrationState['status'] = 'idle'
       let nextRevId: string | null = null
       let nextError: string | null = null
-      if (initialRevisionRef.current === null && wantedRevId !== null) {
-        const alreadyLoaded = innerSnap.view === 'editing'
-          && innerSnap.save?.acknowledged.schemaRevisionId === wantedRevId
+      if (targetKey !== null) {
+        // Check acknowledged revision/schema identity rather than `view === 'editing'` so Clear template (`reset()`),
+        // which clears `draft` (`view: 'empty'`) while keeping `save.acknowledged`, does NOT re-enter `'loading'`.
+        const alreadyLoaded = wantedRevId !== null
+          ? innerSnap.save?.acknowledged.schemaRevisionId === wantedRevId
+          : innerSnap.save?.acknowledged.extractionSchemaId === wantedSchemaId
         const busyOnOtherSchema = innerSnap.extractionSchemaId !== null
-          && innerSnap.extractionSchemaId !== targetSchemaIdRef.current
+          && innerSnap.extractionSchemaId !== wantedSchemaId
           && isBusyOnActiveSchema(innerSnap)
         if (!alreadyLoaded && !busyOnOtherSchema) {
+          const idForState = wantedRevId ?? wantedSchemaId!
           if (
             hydrationStatusRef.current.status === 'failed'
-            && hydrationStatusRef.current.targetRevisionId === wantedRevId
+            && hydrationStatusRef.current.targetKey === targetKey
           ) {
             nextStatus = 'failed'
-            nextRevId = wantedRevId
+            nextRevId = idForState
             nextError = hydrationStatusRef.current.error ?? 'Could not load this template.'
           } else {
             nextStatus = 'loading'
-            nextRevId = wantedRevId
+            nextRevId = idForState
           }
         }
       }

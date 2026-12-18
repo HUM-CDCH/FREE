@@ -666,4 +666,29 @@ test('Round 11 #7: buildResumeConsentSend preserves pinned rev-1 template metada
   assert.equal(send.scope, 'records')
   assert.equal(send.description, 'Rev 1 letter metadata')
   assert.equal(send.schemaName, 'Letters Template')
+
+  // Round 12 #14: Prefer the full 900-char matching revision description from state.schemas when present,
+  // and preserve a full 900-char pinned summary description when superseded.
+  const longDescription = `${'A'.repeat(550)} — SECOND HALF QUALIFIER ${'B'.repeat(320)}`
+  assert.ok(longDescription.length > 850 && longDescription.length <= 1000)
+  const matchingSchemas = [
+    {
+      id: 'rev-1',
+      extractionSchemaId: 'schema-A',
+      revisionNumber: 1,
+      approved: false,
+      definition: { recordDescription: longDescription, recordScope: 'records', schemaNodes: [] },
+    },
+  ]
+  const sendWithMatching = buildResumeConsentSend(
+    { ...pausedRev1Job, schemaRecordDescription: longDescription.slice(0, 500) },
+    matchingSchemas,
+  )
+  assert.equal(sendWithMatching.description, longDescription)
+
+  const sendSupersededLong = buildResumeConsentSend(
+    { ...pausedRev1Job, schemaRecordDescription: longDescription },
+    headOnlySchemas,
+  )
+  assert.equal(sendSupersededLong.description, longDescription)
 })

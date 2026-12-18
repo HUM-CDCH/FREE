@@ -26,6 +26,292 @@ const LEGACY_PROVIDER_LABELS: Record<string, string> = {
   'openai-compatible': 'OpenAI compatible',
 }
 const STEP_LABEL_LIMIT = 500
+const CODEX_AUTH_URL_RE_G = /https?:\/\/auth\.openai\.com\/(?:oauth\/|codex\/device\b)[^\s"'<>)}\]]*/gi
+const CREDENTIAL_URL_RE_G = /https?:\/\/[^\s/@?#\\]+(?::[^\s/@?#\\]*)?@[^\s"'<>)}\]]*/gi
+
+function redactAuthUrls(text: string): string {
+  return text.replace(CODEX_AUTH_URL_RE_G, '[redacted]').replace(CREDENTIAL_URL_RE_G, '[redacted]')
+}
+
+function unknownContainsAuthUrl(value: unknown, seen = new Set<object>()): boolean {
+  if (typeof value === 'string') return containsAuthUrl(value)
+  if (!value || typeof value !== 'object') return false
+  if (seen.has(value)) return false
+  seen.add(value)
+  if (Array.isArray(value)) return value.some(item => unknownContainsAuthUrl(item, seen))
+  for (const [k, v] of Object.entries(value)) {
+    if (containsAuthUrl(k) || unknownContainsAuthUrl(v, seen)) return true
+  }
+  return false
+}
+
+function scrubUnknownStringsAuthUrls(value: unknown, seen = new Set<object>()): { value: unknown; changed: boolean } {
+  if (typeof value === 'string') {
+    if (!containsAuthUrl(value)) return { value, changed: false }
+    return { value: redactAuthUrls(value), changed: true }
+  }
+  if (!value || typeof value !== 'object') return { value, changed: false }
+  if (seen.has(value)) return { value, changed: false }
+  seen.add(value)
+  if (Array.isArray(value)) {
+    let changed = false
+    const next = value.map(item => {
+      const res = scrubUnknownStringsAuthUrls(item, seen)
+      if (res.changed) changed = true
+      return res.value
+    })
+    return { value: changed ? next : value, changed }
+  }
+  let changed = false
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value)) {
+    const cleanKey = containsAuthUrl(k) ? redactAuthUrls(k) : k
+    if (cleanKey !== k) changed = true
+    const res = scrubUnknownStringsAuthUrls(v, seen)
+    if (res.changed) changed = true
+    out[cleanKey] = res.value
+  }
+  return { value: changed ? out : value, changed }
+}
+
+function scrubSchemaNodesAuthUrls(nodes: unknown[]): boolean {
+  let changed = false
+  const usedNames = new Set<string>()
+  for (const item of nodes) {
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const n = item as Record<string, unknown>
+      if (typeof n.name === 'string' && !containsAuthUrl(n.name)) usedNames.add(n.name)
+    }
+  }
+  for (const item of nodes) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const node = item as Record<string, unknown>
+    if (typeof node.id === 'string' && containsAuthUrl(node.id)) {
+      node.id = randomUUID()
+      changed = true
+    }
+    if (typeof node.name === 'string' && containsAuthUrl(node.name)) {
+      let candidate = 'Redacted field'
+      let suffix = 2
+      while (usedNames.has(candidate)) candidate = `Redacted field ${suffix++}`
+      usedNames.add(candidate)
+      node.name = candidate
+      changed = true
+    }
+    if (typeof node.description === 'string' && containsAuthUrl(node.description)) {
+      delete node.description
+      delete node.descriptionSource
+      changed = true
+    }
+    if (Array.isArray(node.allowedValues) && node.allowedValues.some(v => typeof v === 'string' && containsAuthUrl(v))) {
+      const clean = node.allowedValues.filter(v => typeof v !== 'string' || !containsAuthUrl(v))
+      if (clean.length >= 2) node.allowedValues = clean
+      else delete node.allowedValues
+      changed = true
+    }
+    if (Array.isArray(node.children) && scrubSchemaNodesAuthUrls(node.children)) {
+      changed = true
+    }
+  }
+  return changed
+}
+
+function scrubDefinitionAuthUrls(rawJson: string): { json: string; changed: boolean } {
+  if (!containsAuthUrl(rawJson) && !rawJson.includes('\\/')) return { json: rawJson, changed: false }
+  let parsed: unknown
+  try { parsed = JSON.parse(rawJson) } catch {
+    return { json: redactAuthUrls(rawJson), changed: true }
+  }
+  if (!unknownContainsAuthUrl(parsed)) return { json: rawJson, changed: false }
+  let changed = false
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const def = parsed as Record<string, unknown>
+    if (typeof def.recordDescription === 'string' && containsAuthUrl(def.recordDescription)) {
+      const scrubbed = redactAuthUrls(def.recordDescription).trim().slice(0, 1_000)
+      def.recordDescription = scrubbed || 'Redacted record description'
+      changed = true
+    }
+    if (Array.isArray(def.schemaNodes) && scrubSchemaNodesAuthUrls(def.schemaNodes)) {
+      changed = true
+    }
+  }
+  // Catch any remaining string field in legacy/non-standard schema blobs.
+  const generic = scrubUnknownStringsAuthUrls(parsed)
+  if (generic.changed) {
+    parsed = generic.value
+    changed = true
+  }
+  return { json: changed ? JSON.stringify(parsed) : rawJson, changed }
+}
+
+function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
+  db.exec('PRAGMA secure_delete=ON')
+  let modified = false
+  if (hasConnections) {
+    // A restored archive must never reconnect to credentials bound to its old path.
+    db.exec('DELETE FROM assignment; DELETE FROM connection')
+    if (db.prepare('SELECT 1 FROM connection UNION ALL SELECT 1 FROM assignment').get()) invalid()
+    modified = true
+  }
+  const tableNames = new Set(
+    db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(r => String(r.name)),
+  )
+  if (tableNames.has('advice')) {
+    const rows = db.prepare('SELECT ordinal,body FROM advice ORDER BY ordinal ASC').all()
+    const updateAdvice = db.prepare('UPDATE advice SET body=? WHERE ordinal=?')
+    const deleteAdvice = db.prepare('DELETE FROM advice WHERE ordinal=?')
+    for (const row of rows) {
+      const rawBody = String(row.body)
+      if (!containsAuthUrl(rawBody) && !rawBody.includes('\\/')) continue
+      let body: unknown
+      try { body = JSON.parse(rawBody) } catch {
+        deleteAdvice.run(row.ordinal)
+        modified = true
+        continue
+      }
+      if (!unknownContainsAuthUrl(body)) continue
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        deleteAdvice.run(row.ordinal)
+        modified = true
+        continue
+      }
+      const obj = body as Record<string, unknown>
+      if (obj.target && typeof obj.target === 'object' && !Array.isArray(obj.target)) {
+        const target = { ...(obj.target as Record<string, unknown>) }
+        for (const field of ['provider', 'model', 'baseUrl'] as const) {
+          if (typeof target[field] === 'string' && containsAuthUrl(target[field])) {
+            delete target[field]
+          }
+        }
+        obj.target = target
+      }
+      if (typeof obj.question === 'string' && containsAuthUrl(obj.question)) delete obj.question
+      if (typeof obj.answer === 'string' && containsAuthUrl(obj.answer)) delete obj.answer
+      if (obj.definition !== undefined && unknownContainsAuthUrl(obj.definition)) delete obj.definition
+      // Scrub any remaining nested auth URLs on surviving fields.
+      const scrubbed = scrubUnknownStringsAuthUrls(obj).value as Record<string, unknown>
+      const hasContent = Boolean(
+        (typeof scrubbed.question === 'string' && scrubbed.question.trim()) ||
+        (typeof scrubbed.answer === 'string' && scrubbed.answer.trim()) ||
+        scrubbed.definition !== undefined,
+      )
+      if (!hasContent) {
+        deleteAdvice.run(row.ordinal)
+      } else {
+        updateAdvice.run(JSON.stringify(scrubbed), row.ordinal)
+      }
+      modified = true
+    }
+  }
+  if (tableNames.has('schema_revision')) {
+    const cols = new Set(db.prepare('PRAGMA table_info(schema_revision)').all().map(r => String(r.name)))
+    const hasSummary = cols.has('summary')
+    const hasCoverage = cols.has('sourceCoverage')
+    const selectCols = ['ordinal', 'definition', ...(hasSummary ? ['summary'] : []), ...(hasCoverage ? ['sourceCoverage'] : [])]
+    const rows = db.prepare(`SELECT ${selectCols.join(',')} FROM schema_revision`).all()
+    for (const row of rows) {
+      const defRes = scrubDefinitionAuthUrls(String(row.definition))
+      let summaryVal = hasSummary ? String(row.summary) : null
+      let summaryChanged = false
+      if (hasSummary && summaryVal !== null && containsAuthUrl(summaryVal)) {
+        summaryVal = redactAuthUrls(summaryVal).trim().slice(0, STEP_LABEL_LIMIT) || 'Redacted template revision'
+        summaryChanged = true
+      }
+      let coverageVal = hasCoverage && row.sourceCoverage != null ? String(row.sourceCoverage) : null
+      let coverageChanged = false
+      if (hasCoverage && coverageVal !== null && (containsAuthUrl(coverageVal) || coverageVal.includes('\\/'))) {
+        try {
+          const parsedCov = JSON.parse(coverageVal)
+          const resCov = scrubUnknownStringsAuthUrls(parsedCov)
+          if (resCov.changed) {
+            coverageVal = JSON.stringify(resCov.value)
+            coverageChanged = true
+          }
+        } catch {
+          coverageVal = null
+          coverageChanged = true
+        }
+      }
+      if (defRes.changed || summaryChanged || coverageChanged) {
+        if (hasSummary && hasCoverage) {
+          db.prepare('UPDATE schema_revision SET definition=?, summary=?, sourceCoverage=? WHERE ordinal=?')
+            .run(defRes.json, summaryVal, coverageVal, row.ordinal)
+        } else {
+          db.prepare('UPDATE schema_revision SET definition=? WHERE ordinal=?').run(defRes.json, row.ordinal)
+        }
+        modified = true
+      }
+    }
+  }
+  if (tableNames.has('project_chat')) {
+    const rows = db.prepare('SELECT ordinal,entry FROM project_chat').all()
+    const deleteChat = db.prepare('DELETE FROM project_chat WHERE ordinal=?')
+    for (const row of rows) {
+      const rawEntry = String(row.entry)
+      if (!containsAuthUrl(rawEntry) && !rawEntry.includes('\\/')) continue
+      let tainted = containsAuthUrl(rawEntry)
+      if (!tainted) {
+        try { tainted = unknownContainsAuthUrl(JSON.parse(rawEntry)) } catch { tainted = true }
+      }
+      if (tainted) {
+        deleteChat.run(row.ordinal)
+        modified = true
+      }
+    }
+  }
+  if (tableNames.has('extraction_schema')) {
+    const rows = db.prepare('SELECT id,name FROM extraction_schema').all()
+    const updateSchema = db.prepare('UPDATE extraction_schema SET name=? WHERE id=?')
+    for (const row of rows) {
+      const current = String(row.name)
+      if (containsAuthUrl(current)) {
+        updateSchema.run(redactAuthUrls(current).trim() || 'Redacted template', row.id)
+        modified = true
+      }
+    }
+  }
+  if (tableNames.has('project')) {
+    const rows = db.prepare('SELECT id,name FROM project').all()
+    const updateProject = db.prepare('UPDATE project SET name=? WHERE id=?')
+    for (const row of rows) {
+      const current = String(row.name)
+      if (containsAuthUrl(current)) {
+        updateProject.run(redactAuthUrls(current).trim() || 'Redacted project', row.id)
+        modified = true
+      }
+    }
+  }
+  if (tableNames.has('selection')) {
+    const rows = db.prepare('SELECT job,id,inputs FROM selection').all()
+    const updateSelection = db.prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?')
+    for (const row of rows) {
+      const rawInputs = String(row.inputs)
+      if (!containsAuthUrl(rawInputs) && !rawInputs.includes('\\/')) continue
+      try {
+        const parsed = JSON.parse(rawInputs) as Record<string, unknown>
+        if (!unknownContainsAuthUrl(parsed)) continue
+        let changed = false
+        if (parsed.schema !== undefined) {
+          const res = scrubDefinitionAuthUrls(JSON.stringify(parsed.schema))
+          if (res.changed) {
+            parsed.schema = JSON.parse(res.json)
+            changed = true
+          }
+        }
+        const rest = scrubUnknownStringsAuthUrls(parsed)
+        if (rest.changed) changed = true
+        if (changed) {
+          updateSelection.run(JSON.stringify(rest.value), row.job, row.id)
+          modified = true
+        }
+      } catch { /* leave unparseable selection untouched */ }
+    }
+  }
+  if (modified) {
+    // Compact the backup file so no scrubbed bytes remain in unallocated SQLite pages on disk.
+    db.exec('VACUUM')
+  }
+}
 
 function schemaNodesContainAuthUrl(nodes: readonly SchemaNode[]): boolean {
   for (const node of nodes) {
@@ -219,6 +505,7 @@ export function migrate(db: DatabaseSync) {
     }
     if (version === CURRENT_VERSION) return
     // Queue does not own the writer yet. Publish the entire schema and version together.
+    db.exec('PRAGMA secure_delete=ON')
     try {
       db.exec('BEGIN IMMEDIATE')
       if (!db.isTransaction) invalid()
@@ -258,6 +545,7 @@ export function migrate(db: DatabaseSync) {
           }
           const approved = Number(row.approved) === 1 ? 1 : 0
           const stabilisedAt = approved === 1 ? now : null
+          const scrubbedRev = scrubDefinitionAuthUrls(String(row.definition))
           const res = insertRevision.run(
             Number(row.ordinal),
             String(row.id),
@@ -268,11 +556,29 @@ export function migrate(db: DatabaseSync) {
             'Migrated template revision',
             now,
             null,
-            String(row.definition),
+            scrubbedRev.json,
             approved,
             stabilisedAt,
           )
           if (res.changes !== 1) invalid()
+          if (scrubbedRev.changed) {
+            const matchingSelections = db.prepare(
+              "SELECT job,id,inputs FROM selection WHERE json_extract(inputs,'$.schemaRevisionId')=?"
+            ).all(String(row.id))
+            const updateSelection = db.prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?')
+            for (const sel of matchingSelections) {
+              const rawInputs = String(sel.inputs)
+              if (!containsAuthUrl(rawInputs) && !rawInputs.includes('\\/')) continue
+              try {
+                const parsedSel = JSON.parse(rawInputs) as Record<string, unknown>
+                if (parsedSel.schema !== undefined) {
+                  parsedSel.schema = JSON.parse(scrubbedRev.json)
+                }
+                const cleanedSel = scrubUnknownStringsAuthUrls(parsedSel).value
+                updateSelection.run(JSON.stringify(cleanedSel), sel.job, sel.id)
+              } catch { /* ignore malformed */ }
+            }
+          }
         }
         const migratedCount = Number(db.prepare('SELECT count(*) AS n FROM schema_revision').get()?.n ?? -1)
         if (migratedCount !== legacyRevisions.length) invalid()
@@ -406,9 +712,9 @@ function install(source: string, destination: string, live?: DatabaseSync) {
     try {
       db.exec('PRAGMA trusted_schema=OFF')
       const { hasConnections, rows } = check(db)
-      if (hasConnections) {
-        // A restored archive must never reconnect to credentials bound to its old path.
-        if (live) db.exec('PRAGMA secure_delete=ON; DELETE FROM assignment; DELETE FROM connection')
+      if (live) {
+        scrubBackupSnapshot(db, hasConnections)
+      } else if (hasConnections) {
         if (db.prepare('SELECT 1 FROM connection UNION ALL SELECT 1 FROM assignment').get()) invalid()
       }
       assets(rows, source, stage)

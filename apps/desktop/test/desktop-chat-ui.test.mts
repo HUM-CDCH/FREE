@@ -65,6 +65,7 @@ const {
   pinSelectedTemplateId,
   resolveDisplayedSourceRevisionId,
   selectHistoricalJob,
+  shouldGuardJobViewSwitch,
   shouldSelectAdmittedExtraction,
 } = await import('../ui/App.tsx')
 const { guidedWorkflow } = await import('../../studio/src/projectContexts/guidedWorkflow.ts')
@@ -3921,4 +3922,279 @@ test('Round 11 #3 (transport): desktopProjectChatTransport sends multi-entry app
       return e.code === 'secret_in_message' && e.rejectedId === undefined
     },
   )
+})
+
+test('Round 12 #1, #4, #5 & #12: correctionToken forwarding, Clear template after hydration, schema-ID-only hydration, and extraction-run switch guard', async () => {
+  // #1: schemaChat & editSchema parse correctionToken and proposeCorrections forwards it (and surfaces connection_changed).
+  const TOKEN = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  const calls: Array<{ method: string; params: Record<string, unknown> | undefined }> = []
+  let failPropose = false
+  const invoke = async <T,>(method: string, params?: object): Promise<T> => {
+    calls.push({ method, params: params as Record<string, unknown> | undefined })
+    if (method === 'editSchema') {
+      return { status: 'requested', action: 'correct', focus: null, correctionToken: TOKEN } as T
+    }
+    if (method === 'schemaChat') {
+      return { kind: 'requested', action: 'correct', focus: null, correctionToken: TOKEN } as T
+    }
+    if (method === 'proposeCorrections') {
+      if (failPropose) throw 'connection_changed'
+      return {
+        extractionId: 'job-1',
+        snapshotVersion: 1,
+        corrections: [],
+        reply: 'Done',
+        dropped: [],
+        templateChange: null,
+        rerun: null,
+      } as T
+    }
+    return null as T
+  }
+  const chatTransport = desktopSchemaChatTransport({
+    projectId: PROJECT_ID,
+    getCurrentSchema: () => ({ recordDescription: 'Letters', recordScope: 'document', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }] }),
+    hasExtraction: () => true,
+    invoke,
+  })
+  const editReply = await chatTransport.edit(
+    { projectContextId: PROJECT_ID, extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1, sourceRepresentationRevisionId: SRC_REV_1 },
+    'Fix record 1 title',
+    new AbortController().signal,
+    'op-edit-token',
+    [],
+    null,
+    false,
+    { view: 'results', results: true },
+  )
+  assert.equal(editReply.status, 'requested')
+  if (editReply.status === 'requested') assert.equal(editReply.correctionToken, TOKEN)
+
+  const preReply = await chatTransport.chat(
+    { projectContextId: PROJECT_ID, sourceRepresentationRevisionId: SRC_REV_1 },
+    'Fix record 1 title',
+    new AbortController().signal,
+    'op-chat-token',
+    [],
+    null,
+  )
+  assert.equal(preReply.kind, 'requested')
+  if (preReply.kind === 'requested') assert.equal(preReply.correctionToken, TOKEN)
+
+  const corrTransport = desktopResultCorrectionsTransport({ projectId: PROJECT_ID, invoke })
+  await corrTransport.propose(
+    { extractionId: 'job-1', snapshotVersion: 1 },
+    'Fix record 1 title',
+    new AbortController().signal,
+    'op-corr-token',
+    [],
+    'results',
+    TOKEN,
+  )
+  const proposeCall = calls.find(c => c.method === 'proposeCorrections')
+  assert.equal(proposeCall?.params?.correctionToken, TOKEN)
+
+  failPropose = true
+  await assert.rejects(
+    () => corrTransport.propose(
+      { extractionId: 'job-1', snapshotVersion: 1 },
+      'Fix record 1 title',
+      new AbortController().signal,
+      'op-corr-changed',
+      [],
+      'results',
+      TOKEN,
+    ),
+    /connection changed/i,
+  )
+
+  // #4 & #5: Clear template after hydrating an omitted template stays 'empty' (NOT stuck loading),
+  // AND a newly created template with only extractionSchemaId (targetRevisionId: null) enters 'loading'
+  // (blocking generate()), surfaces 'failed' on fetch error, and hydrates cleanly on retryHydration().
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & typeof globalThis } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' })
+  const win = dom.window as unknown as Window & typeof globalThis
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Event: win.Event,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+
+  const SCHEMA_HYDRATED = '44444444-4444-4444-8444-444444444301'
+  const REV_HYDRATED = '55555555-5555-4555-8555-555555555301'
+  const SCHEMA_NEW = '44444444-4444-4444-8444-444444444302'
+  const REV_NEW = '55555555-5555-4555-8555-555555555302'
+
+  let listGate = Promise.withResolvers<unknown[]>()
+  const hydInvoke = async <T,>(method: string, params?: object): Promise<T> => {
+    const p = (params ?? {}) as Record<string, unknown>
+    if (method === 'listSchemaRevisions') return [] as T
+    if (method === 'listExtractionSchemas') return (await listGate.promise) as T
+    if (method === 'getSchemaRevision') {
+      if (p.schemaRevisionId === REV_HYDRATED) {
+        return {
+          id: REV_HYDRATED,
+          extractionSchemaId: SCHEMA_HYDRATED,
+          revisionNumber: 1,
+          stabilisedAt: null,
+          definition: { recordDescription: 'Hydrated', recordScope: 'document', schemaNodes: [{ id: 'h1', name: 'hydrated_field', type: 'string' }] },
+        } as T
+      }
+      if (p.schemaRevisionId === REV_NEW) {
+        return {
+          id: REV_NEW,
+          extractionSchemaId: SCHEMA_NEW,
+          revisionNumber: 1,
+          stabilisedAt: null,
+          definition: { recordDescription: 'New blank template', recordScope: null, schemaNodes: [] },
+        } as T
+      }
+    }
+    return null as T
+  }
+
+  let controllerRef: ReturnType<typeof useDesktopSchemaRevision> | null = null
+  function HydHarness(props: {
+    extractionSchemaId: string | null
+    targetRevisionId: string | null
+    targetSchemaName: string | null
+  }) {
+    controllerRef = useDesktopSchemaRevision({
+      projectId: PROJECT_ID,
+      extractionSchemaId: props.extractionSchemaId,
+      targetRevisionId: props.targetRevisionId,
+      targetSchemaName: props.targetSchemaName,
+      allowSchemaSwitch: true,
+      initialRevision: null,
+      invoke: hydInvoke,
+    })
+    return null
+  }
+
+  try {
+    // #4: Hydrate omitted template -> Clear template (`reset()`) -> MUST stay 'empty' & hydration 'idle', never stuck loading!
+    await React.act(async () => {
+      root.render(React.createElement(HydHarness, {
+        extractionSchemaId: SCHEMA_HYDRATED,
+        targetRevisionId: REV_HYDRATED,
+        targetSchemaName: 'Hydrated Template',
+      }))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(controllerRef!.snapshot().view, 'editing')
+    assert.equal(controllerRef!.hydration().status, 'idle')
+
+    await React.act(async () => {
+      await controllerRef!.reset()
+    })
+    assert.equal(controllerRef!.snapshot().view, 'empty', 'Clear template after hydration must stay empty, not loading')
+    assert.equal(controllerRef!.hydration().status, 'idle')
+
+    // #5: Switch to newly created template with ONLY extractionSchemaId (targetRevisionId: null, initialRevision: null):
+    //     starts 'loading' (generate() rejected), failure shows 'failed' + retry, and retry hydrates cleanly into 'editing'!
+    await React.act(async () => {
+      root.render(React.createElement(HydHarness, {
+        extractionSchemaId: SCHEMA_NEW,
+        targetRevisionId: null,
+        targetSchemaName: null,
+      }))
+    })
+    assert.equal(controllerRef!.snapshot().view, 'loading', 'schema-ID-only hydration must mask with loading')
+    assert.equal(controllerRef!.hydration().status, 'loading')
+    await assert.rejects(() => controllerRef!.generate(async () => ({})), /finish loading/i)
+
+    await React.act(async () => {
+      listGate.reject('provider_unavailable')
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(controllerRef!.snapshot().view, 'failed')
+    assert.equal(controllerRef!.hydration().status, 'failed')
+    await assert.rejects(() => controllerRef!.generate(async () => ({})))
+
+    listGate = Promise.withResolvers<unknown[]>()
+    await React.act(async () => {
+      controllerRef!.retryHydration()
+    })
+    assert.equal(controllerRef!.snapshot().view, 'loading')
+    await React.act(async () => {
+      listGate.resolve([{ id: SCHEMA_NEW, name: 'New Blank', latestRevisionId: REV_NEW }])
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(controllerRef!.hydration().status, 'idle')
+    assert.equal(controllerRef!.snapshot().view, 'editing')
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_NEW)
+    assert.equal(controllerRef!.snapshot().schemaName, 'New Blank')
+  } finally {
+    await React.act(async () => { root.unmount() })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, saved)
+  }
+
+  // #12: Switching extraction runs on the SAME document & template MUST run guardNavigation so in-flight/failed Review saves are never dropped.
+  const sameDocSources: DesktopWorkspaceState['sources'] = [
+    { id: SRC_REV_1, documentId: DOC_ID, name: 'doc.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' },
+  ]
+  const sameDocSchemas: DesktopWorkspaceState['schemas'] = [
+    { id: REV_1, extractionSchemaId: SCHEMA_ID, revisionNumber: 1, approved: false, definition: {} },
+  ]
+  const job2 = {
+    id: 'job-run-2',
+    documentId: DOC_ID,
+    extractionSchemaId: SCHEMA_ID,
+    inputs: {
+      projectId: PROJECT_ID,
+      sourceRevisionId: SRC_REV_1,
+      sourceName: 'doc.pdf',
+      schemaRevisionId: REV_1,
+      strategy: 'ARTICLE' as const,
+      mode: 'single' as const,
+      target: {
+        id: 'conn-1',
+        provider: 'openai' as const,
+        model: 'gpt-4o',
+        baseUrl: 'https://api.openai.com/v1',
+        credential: 'session' as const,
+        contextTokens: 32000,
+        maxTokens: 4096,
+      },
+    },
+  }
+  let guardCalls = 0
+  let committedJobId = ''
+  selectHistoricalJob({
+    job: job2,
+    currentDocumentId: DOC_ID,
+    currentSelectedSchemaId: SCHEMA_ID,
+    currentJobId: 'job-run-1',
+    sources: sameDocSources,
+    schemas: sameDocSchemas,
+    guardNavigation: () => { guardCalls += 1 /* simulate aborted flush on Review save failure */ },
+    commitSelect: (_docId, nextJobId) => { committedJobId = nextJobId },
+    onSelectSchema: () => {},
+  })
+  assert.equal(guardCalls, 1, 'same-doc same-template job switch MUST invoke guardNavigation')
+  assert.equal(committedJobId, '', 'aborted guard MUST block extraction switch')
+
+  assert.equal(shouldGuardJobViewSwitch('job-run-1', 'job-run-2', 'job-run-1'), true)
+  assert.equal(shouldGuardJobViewSwitch('job-run-2', '', 'job-run-1'), true)
+  assert.equal(shouldGuardJobViewSwitch('job-run-1', '', 'job-run-1'), false)
 })

@@ -236,7 +236,7 @@ export function desktopResultCorrectionsTransport(options: {
 }): ResultCorrectionsTransport {
   const invoke = options.invoke ?? call
   return {
-    async propose(target, message, signal, operationId, history, view) {
+    async propose(target, message, signal, operationId, history, view, correctionToken) {
       const raw = await runCancellableOperation(invoke, operationId, signal, () =>
         invoke<unknown>('proposeCorrections', {
           projectId: options.projectId,
@@ -245,6 +245,7 @@ export function desktopResultCorrectionsTransport(options: {
           instruction: message,
           history,
           ...(view ? { view } : {}),
+          ...(correctionToken ? { correctionToken } : {}),
           operationId,
         }),
       )

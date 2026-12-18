@@ -206,4 +206,37 @@ test('closing a background tab while its activation awaits beforeNavigate does n
   expect(onNavigate).not.toHaveBeenCalled()
   expect(hook.result.current.tabBar?.tabs.map(t => t.sourceDocumentId)).toEqual(['doc-a'])
   expect(hook.result.current.tabBar?.activeSourceDocumentId).toBe('doc-a')
+
+  // Round 12 #13: Reopen B in background, then select B from the project sidebar (`openSourceDocument`)
+  // while `beforeNavigate` is pending, and close B before the guard resolves -> B MUST stay closed!
+  gate = null
+  act(() => {
+    hook.result.current.openSourceDocument('p', 'doc-b', 'b.pdf')
+  })
+  hook.rerender({ route: { kind: 'document', projectContextId: 'p', sourceDocumentId: 'doc-b' }, documents: [docA, docB] })
+  act(() => {
+    hook.result.current.tabBar!.onActivate('doc-a')
+  })
+  hook.rerender({ route: routeA, documents: [docA, docB] })
+  onNavigate.mockClear()
+  beforeNavigate.mockClear()
+
+  gate = Promise.withResolvers<boolean>()
+  act(() => {
+    hook.result.current.openSourceDocument('p', 'doc-b', 'b.pdf')
+  })
+  expect(beforeNavigate).toHaveBeenCalledOnce()
+  act(() => {
+    hook.result.current.tabBar!.onClose('doc-b')
+  })
+  expect(hook.result.current.tabBar?.tabs.map(t => t.sourceDocumentId)).toEqual(['doc-a'])
+
+  await act(async () => {
+    gate!.resolve(true)
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+  expect(onNavigate).not.toHaveBeenCalled()
+  expect(hook.result.current.tabBar?.tabs.map(t => t.sourceDocumentId)).toEqual(['doc-a'])
+  expect(hook.result.current.tabBar?.activeSourceDocumentId).toBe('doc-a')
 })

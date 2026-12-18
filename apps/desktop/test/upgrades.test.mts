@@ -671,3 +671,89 @@ test('v3→v4 migration strips Codex auth URLs and credentialed basic-auth URLs 
     { kind: 'message', role: 'user', text: 'Keep this clean prompt' },
   ])
 })
+
+test('automatic pre-upgrade backup and v3→v4 migration scrub auth URLs from legacy advice and saved schema_revision rows while keeping revision IDs and job foreign keys intact', async (t) => {
+  let live
+  t.after(() => live?.close())
+  const legacy = legacyFixture(t, 3)
+  const { db, q, file, root, parse } = legacy
+  const parent = dirname(root)
+  const codexOauth = 'https://auth.openai.com/oauth/authorize?response_type=code&state=preupgrade-secret'
+  const basicAuth = 'https://researcher:topsecret@proxy.example.org/v1'
+  const p = legacy.createProject('Legacy Scrub')
+  const s = await legacy.importPDF(p.id, file)
+
+  // Save a legacy schema_revision containing credentialed URLs in description, recordDescription, node.id, name, and allowedValues.
+  const taintedDef = {
+    recordScope: 'records' as const,
+    recordDescription: `Entries from ${basicAuth}`,
+    schemaNodes: [
+      { id: `id-${codexOauth}`, name: 'title', type: 'string' as const, description: `See ${codexOauth}` },
+      { id: 'f-name', name: `field ${basicAuth}`, type: 'string' as const },
+      { id: 'f-status', name: 'status', type: 'string' as const, allowedValues: ['open', `bad ${codexOauth}`] },
+    ],
+  }
+  const savedRev = legacy.saveLegacySchema(p.id, taintedDef, 1)
+  const job = q.admit(randomUUID(), {
+    projectId: p.id,
+    sourceRevisionId: s.id,
+    schemaRevisionId: savedRev.id,
+    selectionId: randomUUID(),
+    generation: s.generation,
+    strategy: 'CATALOG',
+    model: 'test',
+    schema: taintedDef,
+  })
+  legacy.insertLegacyAdvice(p.id, {
+    role: 'chat',
+    scope: 'records',
+    target: { id: randomUUID(), provider: 'openai', model: 'gpt-4o-mini', baseUrl: basicAuth },
+    question: `Check login ${codexOauth}`,
+    answer: `Proxy ${basicAuth}`,
+  })
+  db.close()
+
+  // Opening via vault.access triggers BOTH automatic pre-upgrade backup() AND migrate() to v4.
+  let migratedDefStore: DefinitionStore
+  const app = access(root, (openedDb, profile) => {
+    const openedQ = new Queue(openedDb)
+    migratedDefStore = new DefinitionStore(openedQ)
+    new Library(openedQ, profile, parse)
+    return async (method) => (method === 'prepareExit' ? false : null)
+  })
+  live = app
+  assert.equal((await app.call('archive', {})).recovery, false)
+
+  // 1. Automatic pre-upgrade backup MUST contain ZERO auth URLs anywhere in raw SQLite bytes!
+  const copies = readdirSync(parent).filter((n) => n.startsWith('FREE-'))
+  assert.equal(copies.length, 1)
+  const backupSqliteBytes = readFileSync(join(parent, copies[0]!, 'archive.sqlite'))
+  assert.equal(backupSqliteBytes.includes('auth.openai.com'), false, 'automatic pre-upgrade backup must not retain Codex auth URLs')
+  assert.equal(backupSqliteBytes.includes('researcher:topsecret'), false, 'automatic pre-upgrade backup must not retain basic-auth URLs')
+
+  // 2. Migrated active v4 archive preserves savedRev.id and job linkage while scrubbing every auth URL from schema_revision.
+  const migratedRev = migratedDefStore!.getSchemaRevision(savedRev.id)
+  assert.equal(migratedRev.id, savedRev.id)
+  assert.equal(migratedRev.approved, true)
+  const revJson = JSON.stringify(migratedRev.definition)
+  assert.equal(revJson.includes('auth.openai.com'), false, 'migrated schema_revision must not retain Codex auth URLs')
+  assert.equal(revJson.includes('researcher:topsecret'), false, 'migrated schema_revision must not retain basic-auth URLs')
+  assert.equal(migratedRev.definition.schemaNodes[0]!.description, undefined)
+  assert.equal(migratedRev.definition.schemaNodes[1]!.name, 'Redacted field')
+  assert.equal(migratedRev.definition.schemaNodes[2]!.allowedValues, undefined, 'allowedValues < 2 entries dropped to remain valid')
+
+  // 3. Subsequent manual v4 backup also contains ZERO auth URLs and preserves job reference.
+  const v4Backup = join(parent, 'manual-v4-backup')
+  await app.call('backup', { destination: v4Backup })
+  const v4BackupBytes = readFileSync(join(v4Backup, 'archive.sqlite'))
+  assert.equal(v4BackupBytes.includes('auth.openai.com'), false)
+  assert.equal(v4BackupBytes.includes('researcher:topsecret'), false)
+  const v4CheckDb = new DatabaseSync(join(v4Backup, 'archive.sqlite'), { readOnly: true })
+  try {
+    assert.ok(v4CheckDb.prepare('SELECT id FROM job WHERE id=?').get(job.id))
+    assert.ok(v4CheckDb.prepare('SELECT id FROM schema_revision WHERE id=?').get(savedRev.id))
+  } finally {
+    v4CheckDb.close()
+  }
+  app.close()
+})

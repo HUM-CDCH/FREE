@@ -975,3 +975,112 @@ it('does not persist following entries under document A or advance attribution w
     { kind: 'step', title: 'Extraction', choice: 'Allowed' },
   ])
 })
+
+it('preserves earlier committed document markers when a later batch for the same document is rejected, and threads correctionToken onto heard.said (Round 12 #1 & #10)', async () => {
+  const TOKEN = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+  const initial: SchemaRevision = {
+    schemaRevisionId: 'rev-1',
+    extractionSchemaId: 'schema-1',
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-11-10T00:00:00.000Z',
+    recordDescription: 'Letters',
+    recordScope: 'records',
+    schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' }],
+    stabilisedAt: null,
+  }
+  const persistedEntries: import('../shared/projectChat.contract').ProjectChatEntry[] = []
+  let blockSecondB = false
+  const editMock = vi.fn(async () => ({
+    status: 'requested' as const,
+    action: 'correct' as const,
+    focus: null,
+    correctionToken: TOKEN,
+  }))
+  const transport: SchemaChatTransport = {
+    chat: vi.fn(async () => ({ kind: 'instruction' as const })),
+    edit: editMock,
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: {
+      list: vi.fn(async () => []),
+      append: vi.fn(async (_projectId: string, entries: readonly { id: string; entry: import('../shared/projectChat.contract').ProjectChatEntry }[]) => {
+        if (blockSecondB && entries.some(item => item.entry.kind === 'document' && item.entry.sourceDocumentId === 'doc-B')) {
+          throw Object.assign(new Error('Remove the API key from your message before sending.'), {
+            code: 'secret_in_message',
+          })
+        }
+        persistedEntries.push(...entries.map(item => item.entry))
+      }),
+      clear: vi.fn(async () => {}),
+    },
+  }
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1',
+    initial,
+    debounceMs: 0,
+    append: async () => initial,
+    initialize: async () => initial,
+    listRevisions: async () => [],
+    getRevision: async () => initial,
+  }), { initialDraft: initial, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+
+  const hook = renderHook(
+    (props: { repId: string; docId: string; name: string }) =>
+      useSchemaChat({
+        schema,
+        sourceRepresentationId: props.repId,
+        scope: { projectContextId: 'project-1', sourceDocumentId: props.docId, name: props.name },
+        transport,
+      }),
+    { initialProps: { repId: 'rep-A', docId: 'doc-A', name: 'a.pdf' } },
+  )
+  await waitFor(() => expect(transport.projectChat!.list).toHaveBeenCalledOnce())
+
+  // Build committed conversation spanning A -> B -> A.
+  await act(async () => {
+    hook.result.current.appendStep('Step A1', 'OK')
+    await hook.result.current.flush?.()
+  })
+  hook.rerender({ repId: 'rep-B', docId: 'doc-B', name: 'b.pdf' })
+  await act(async () => {
+    hook.result.current.appendStep('Step B1', 'OK')
+    await hook.result.current.flush?.()
+  })
+  hook.rerender({ repId: 'rep-A', docId: 'doc-A', name: 'a.pdf' })
+  await act(async () => {
+    hook.result.current.appendStep('Step A2', 'OK')
+    await hook.result.current.flush?.()
+  })
+
+  // Return to B and add a rejected instruction -> ONLY the new rejected B marker & instruction are removed;
+  // the earlier committed B marker before Step B1 MUST remain intact!
+  blockSecondB = true
+  hook.rerender({ repId: 'rep-B', docId: 'doc-B', name: 'b.pdf' })
+  await act(async () => {
+    hook.result.current.instructions.add('Bad secret instruction')
+    await hook.result.current.flush?.()
+  })
+  const docMarkers = hook.result.current.messages.filter(m => m.role === 'document')
+  expect(docMarkers).toEqual([
+    { role: 'document', sourceDocumentId: 'doc-A', name: 'a.pdf' },
+    { role: 'document', sourceDocumentId: 'doc-B', name: 'b.pdf' },
+    { role: 'document', sourceDocumentId: 'doc-A', name: 'a.pdf' },
+  ])
+
+  // #1: send() returning `{ status: 'requested', action: 'correct', correctionToken }` forwards correctionToken onto heard.said
+  //     and model history still attributes Step B1 to b.pdf!
+  blockSecondB = false
+  hook.rerender({ repId: 'rep-A', docId: 'doc-A', name: 'a.pdf' })
+  await act(async () => {
+    await hook.result.current.send('Fix record 1', null, { view: 'results', results: true }, { extractionId: 'ext-1', snapshotVersion: 1 })
+  })
+  expect(hook.result.current.heard?.action).toBe('correct')
+  expect(hook.result.current.heard?.said?.correctionToken).toBe(TOKEN)
+  const sentHistory = (editMock.mock.calls as unknown[][])[0]?.[4] as { role: string; text: string }[]
+  const bMarkerIdx = sentHistory.findIndex(item => item.role === 'note' && item.text.includes('b.pdf'))
+  const stepBIdx = sentHistory.findIndex(item => item.role === 'note' && item.text.includes('Step B1'))
+  expect(bMarkerIdx).toBeGreaterThanOrEqual(0)
+  expect(stepBIdx).toBeGreaterThan(bMarkerIdx)
+})

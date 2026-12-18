@@ -76,7 +76,12 @@ export const schemaEditResponseSchema = z.discriminatedUnion('status', [
   /** The chat message asked Studio to make the template again, run the extraction or go ahead with what the chat
    *  offered, instead of a change (ADR 0034): Studio does what its state allows, and nothing is proposed or run here.
    *  `focus` is what a template asked for should hold; outputs from before it have none. */
-  z.object({ status: z.literal('requested'), action: chatRequestActionSchema, focus: z.string().nullable().optional() }).strict(),
+  z.object({
+    status: z.literal('requested'),
+    action: chatRequestActionSchema,
+    focus: z.string().nullable().optional(),
+    correctionToken: z.string().min(1).optional(),
+  }).strict(),
   /** The chat message only declined what was offered and asked for nothing else: nothing is proposed or run. */
   z.object({ status: z.literal('declined') }).strict(),
   z.object({ status: z.literal('refused'), message: z.string() }).strict(),

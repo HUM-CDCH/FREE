@@ -95,12 +95,14 @@ export function buildResumeConsentSend(
   const summary = extractionSchemas?.find(
     s => s.id === (job.extractionSchemaId ?? jobSchema?.extractionSchemaId),
   )
-  const revision = job.schemaRevisionNumber
-    ?? (jobSchema ? (jobSchema.revisionNumber ?? schemas.indexOf(jobSchema) + 1) : undefined)
+  const revision = (jobSchema ? (jobSchema.revisionNumber ?? schemas.indexOf(jobSchema) + 1) : undefined)
+    ?? job.schemaRevisionNumber
     ?? undefined
-  const scope = job.schemaRecordScope ?? sent?.recordScope ?? undefined
-  const description = job.schemaRecordDescription ?? sent?.recordDescription ?? ''
-  const schemaName = job.schemaName ?? summary?.name ?? undefined
+  const scope = sent?.recordScope ?? job.schemaRecordScope ?? undefined
+  const description = (typeof sent?.recordDescription === 'string' && sent.recordDescription.length > 0
+    ? sent.recordDescription
+    : undefined) ?? job.schemaRecordDescription ?? sent?.recordDescription ?? ''
+  const schemaName = summary?.name ?? job.schemaName ?? undefined
   return {
     kind: 'resume',
     id: job.id,
@@ -368,10 +370,21 @@ export async function resumeExtractionFlow(options: {
  * open document OR the selected template on the same document, so an unsaved/conflicted/open-input
  * edit on template A cannot be left desynchronized from selected template B.
  */
+/** True when changing views or target job unmounts the currently displayed keyed Review component. */
+export function shouldGuardJobViewSwitch(
+  shownJobId: string | undefined,
+  nextResolvedJobId: string | undefined,
+  latestJobId: string | undefined,
+): boolean {
+  const nextShownJobId = nextResolvedJobId || latestJobId
+  return Boolean(shownJobId && nextShownJobId && nextShownJobId !== shownJobId)
+}
+
 export function selectHistoricalJob(options: {
   job: Pick<JobSummary, 'id' | 'documentId' | 'inputs'> & { extractionSchemaId?: string | null }
   currentDocumentId: string
   currentSelectedSchemaId: string | null
+  currentJobId?: string
   sources: readonly DesktopWorkspaceState['sources'][number][]
   schemas: readonly DesktopWorkspaceState['schemas'][number][]
   guardNavigation: (navigate: () => void) => void
@@ -382,6 +395,7 @@ export function selectHistoricalJob(options: {
     job,
     currentDocumentId,
     currentSelectedSchemaId,
+    currentJobId,
     sources,
     schemas,
     guardNavigation,
@@ -399,7 +413,8 @@ export function selectHistoricalJob(options: {
   }
   const switchingDocument = Boolean(currentDocumentId && current.documentId !== currentDocumentId)
   const switchingSchema = Boolean(currentDocumentId && nextSchemaId && nextSchemaId !== currentSelectedSchemaId)
-  if (switchingDocument || switchingSchema) {
+  const switchingJob = Boolean(currentDocumentId && currentJobId && job.id !== currentJobId)
+  if (switchingDocument || switchingSchema || switchingJob) {
     guardNavigation(commit)
   } else {
     commit()
@@ -637,12 +652,19 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       pendingAdmittedJobId,
       targetJobId,
     })
-    if (next !== currentViewRef.current) {
-      boardNavGenRef.current += 1
-      currentViewRef.current = next
+    const apply = () => {
+      if (next !== currentViewRef.current) {
+        boardNavGenRef.current += 1
+        currentViewRef.current = next
+      }
+      setPanel(resolved.panel)
+      if (source) (commitSelect ?? select)(source.documentId, resolved.jobId)
     }
-    setPanel(resolved.panel)
-    if (source) select(source.documentId, resolved.jobId)
+    if (source && guardNavigation && shouldGuardJobViewSwitch(shownId, resolved.jobId, latest?.id)) {
+      guardNavigation(apply)
+      return
+    }
+    apply()
   }
 
   const pdfId = resolveDisplayedSourceRevisionId(view, source, job)
@@ -652,6 +674,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       job: j,
       currentDocumentId: documentId,
       currentSelectedSchemaId: selectedSchemaId,
+      currentJobId: shownId,
       sources,
       schemas,
       guardNavigation: guardNavigation ?? (fn => fn()),
@@ -1048,7 +1071,9 @@ export default function App() {
   }
   const select = (nextDocumentId = '', nextJobId = '') => {
     const activeDocumentId = currentLocationRef.current.documentId
-    if (activeDocumentId && nextDocumentId !== activeDocumentId) {
+    const switchingDocument = Boolean(activeDocumentId && nextDocumentId !== activeDocumentId)
+    const switchingSelectedJob = Boolean(activeDocumentId && jobId && nextJobId !== jobId)
+    if (switchingDocument || switchingSelectedJob) {
       guardNavigation(() => commitSelect(nextDocumentId, nextJobId))
       return
     }

@@ -2535,12 +2535,14 @@ test('Workspace screens sourceCoverage and project names, commits appendProjectC
   }
   assert.equal((await call('listExtractionSchemas', { projectId })).length, initialTemplateCount)
 
+  const rev1Desc900 = 'First revision description — ' + 'R'.repeat(871)
+  assert.equal(rev1Desc900.length, 900)
   const rev1 = await call('initializeSchemaRevision', {
     projectId,
     name: 'Historical Register',
     definition: {
       recordScope: 'records',
-      recordDescription: 'First revision description',
+      recordDescription: rev1Desc900,
       schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }],
     },
   })
@@ -2632,7 +2634,7 @@ test('Workspace screens sourceCoverage and project names, commits appendProjectC
   assert.equal(pausedSummary.extractionSchemaId, rev1.extractionSchemaId)
   assert.equal(pausedSummary.schemaRevisionNumber, 1)
   assert.equal(pausedSummary.schemaRecordScope, 'records')
-  assert.equal(pausedSummary.schemaRecordDescription, 'First revision description')
+  assert.equal(pausedSummary.schemaRecordDescription, rev1Desc900, '900-char recordDescription must not be truncated')
   assert.equal(pausedSummary.schemaName, 'Historical Register')
 
   // 4. MEDIUM #8: Switching Chat from local provider A to remote provider B while Workspace async credential
@@ -2666,4 +2668,154 @@ test('Workspace screens sourceCoverage and project names, commits appendProjectC
 
   await assert.rejects(inFlightChat, /connection_changed/)
   assert.deepEqual(sentToModels, [], 'provider B MUST NOT receive classification or document Q&A when assigned mid-screening')
+})
+
+test('Workspace pins correction destination and credential across schemaChat/editSchema -> proposeCorrections via single-use correctionToken', async (t) => {
+  const sentCalls: Array<{ model: string; stage: string; apiKey?: string }> = []
+  let activeKeyA = 'sk-remembered-chat-a-111'
+  const { q, lib, file, root } = fixture(t)
+  const store = new Map<string, string>()
+  const connections = new Connections(q, root, async (_service, account) => ({
+    async getPassword() { return store.get(account) ?? null },
+    async setPassword(v: string) { store.set(account, v) },
+    async deleteCredential() { return store.delete(account) },
+  }))
+  const engine = new Engine(q, lib, async () => { throw Error('unused') })
+  const reviews = new Reviews(q)
+  const app = new Workspace(
+    q,
+    lib,
+    connections,
+    engine,
+    reviews,
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (cfg, req) => {
+      sentCalls.push({ model: cfg.id, stage: req.stage, apiKey: cfg.apiKey })
+      if (req.stage === 'chat') {
+        return { text: '{"intent":"correct","focus":null}', inputTokens: 10, outputTokens: 10 }
+      }
+      return { text: JSON.stringify({ items: [], reply: 'Checked.' }), inputTokens: 10, outputTokens: 10 }
+    },
+  )
+  const call = (m: string, p: Record<string, unknown> = {}) => app.call(m, p)
+  const { id: projectId } = await call('createProject', { name: 'Pin Check' }) as { id: string }
+  const { id: sourceId } = await call('importPDF', { projectId, path: file, ocr: false }) as { id: string }
+  const targetA = await call('addConnection', {
+    provider: 'openai',
+    model: 'chat-provider-a',
+    apiKey: activeKeyA,
+    remember: true,
+  }) as any
+  const targetB = await call('addConnection', {
+    provider: 'openai',
+    model: 'chat-provider-b',
+    apiKey: 'sk-chat-provider-b-222',
+  }) as any
+  await call('assign', { extract: targetA.id, chat: targetA.id, schema: targetA.id })
+  const rev = await call('initializeSchemaRevision', {
+    projectId,
+    name: 'Test Template',
+    definition,
+  }) as any
+
+  const run = await reading()
+  run.inputs.projectId = projectId
+  run.inputs.sourceRevisionId = sourceId
+  run.inputs.schemaRevisionId = rev.id
+  run.inputs.mode = 'single'
+  run.inputs.target = targetA
+  run.inputs.model = targetA.model
+  run.snapshot.values = run.snapshot.values.map(v => ({ ...v, schemaRevisionId: rev.id }))
+  const { id: extractionId } = q.admit('corr-pin-job', run.inputs)
+  q.publish(q.claim()!, 1, { snapshot: run.snapshot, answers: {} }, true)
+
+  // 1. editSchema returns correctionToken when intent === 'correct' on results; switching Chat to B rejects proposeCorrections!
+  const editReply = await call('editSchema', {
+    projectId,
+    instruction: 'Fix title to Atlante',
+    currentSchema: definition,
+    where: { view: 'results', results: true },
+    operationId: randomUUID(),
+  }) as any
+  assert.equal(editReply.status, 'requested')
+  assert.equal(editReply.action, 'correct')
+  assert.ok(typeof editReply.correctionToken === 'string' && editReply.correctionToken.length === 36)
+
+  await call('assign', { chat: targetB.id })
+  sentCalls.length = 0
+  await assert.rejects(
+    call('proposeCorrections', {
+      projectId,
+      extractionId,
+      instruction: 'Fix title to Atlante',
+      correctionToken: editReply.correctionToken,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  assert.deepEqual(sentCalls, [], 'provider B MUST NOT receive extraction/document excerpts after Chat reassigned')
+
+  // 2. Restore Chat to A, get fresh correctionToken from schemaChat, rotate A's OS-keychain credential externally -> rejected!
+  await call('assign', { chat: targetA.id })
+  const chatReply = await call('schemaChat', {
+    projectId,
+    message: 'Fix title to Atlante',
+    where: { view: 'results', results: true },
+    operationId: randomUUID(),
+  }) as any
+  assert.equal(chatReply.kind, 'requested')
+  assert.equal(chatReply.action, 'correct')
+  assert.ok(typeof chatReply.correctionToken === 'string' && chatReply.correctionToken.length === 36)
+
+  // Simulate external OS-keychain credential rotation for A without going through Workspace assign/reauthorize.
+  activeKeyA = 'sk-remembered-chat-a-rotated-999'
+  for (const acct of store.keys()) store.set(acct, activeKeyA)
+  sentCalls.length = 0
+  await assert.rejects(
+    call('proposeCorrections', {
+      projectId,
+      extractionId,
+      instruction: 'Fix title to Atlante',
+      correctionToken: chatReply.correctionToken,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  assert.deepEqual(sentCalls, [], 'rotated credential on A MUST NOT be dispatched using pre-rotation correctionToken')
+
+  // 3. Reusing an already-consumed token or unknown token fails with connection_changed; fresh matching token succeeds once!
+  const freshReply = await call('schemaChat', {
+    projectId,
+    message: 'Fix title to Atlante',
+    where: { view: 'results', results: true },
+    operationId: randomUUID(),
+  }) as any
+  sentCalls.length = 0
+  const okProposal = await call('proposeCorrections', {
+    projectId,
+    extractionId,
+    instruction: 'Fix title to Atlante',
+    correctionToken: freshReply.correctionToken,
+    operationId: randomUUID(),
+  }) as any
+  assert.equal(okProposal.reply, 'Checked.')
+  assert.deepEqual(sentCalls, [{ model: 'chat-provider-a', stage: 'result-correction', apiKey: activeKeyA }])
+  // Second use of the same single-use token MUST fail with connection_changed.
+  await assert.rejects(
+    call('proposeCorrections', {
+      projectId,
+      extractionId,
+      instruction: 'Fix title to Atlante',
+      correctionToken: freshReply.correctionToken,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
 })

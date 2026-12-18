@@ -574,4 +574,60 @@ describe('useSchemaChat kept with its project', () => {
     expect(deleted).toEqual([id(70)])
     expect(result.current.unsaved).toBe(false)
   })
+
+  it('preserves earlier retryable queued instructions when a later independent entry is atomically rejected (Round 12 #9)', async () => {
+    const persisted: { id: string; entry: ProjectChatEntry }[] = []
+    const onRejected = vi.fn()
+    let keychainLocked = true
+    const transport: import('./projectChat').ProjectChatTransport = {
+      list: vi.fn(async () => []),
+      append: vi.fn(async (_projectId: string, entries: readonly { id: string; entry: ProjectChatEntry }[]) => {
+        if (keychainLocked) throw new Error('Keychain locked')
+        // Simulate Desktop atomic multi-item batch screening (no rejectedId).
+        if (entries.some(item => item.entry.kind === 'instruction' && item.entry.text.includes('https://user:pass@host'))) {
+          throw Object.assign(new Error('Remove the API key from your message before sending.'), {
+            code: 'secret_in_message',
+          })
+        }
+        persisted.push(...entries)
+      }),
+      clear: vi.fn(async () => {}),
+    }
+
+    const { result } = renderHook(() => useProjectChatLog(projectContextId, transport, { onRejected }))
+    await waitFor(() => expect(result.current.loaded).toEqual([]))
+
+    // 1. Valid instruction I1 queued while keychain is locked -> fails retryably and stays queued in its own group.
+    act(() => {
+      result.current.keep([
+        { id: id(80), entry: { kind: 'document', sourceDocumentId: documentA, name: 'a.pdf' } },
+        { id: id(81), entry: { kind: 'instruction', text: 'Keep author names' } },
+      ])
+    })
+    await waitFor(() => expect(result.current.unsaved).toBe(true))
+
+    // 2. Second independent instruction I2 containing an auth URL is queued while still locked.
+    act(() => {
+      result.current.keep([
+        { id: id(82), entry: { kind: 'document', sourceDocumentId: documentA, name: 'a.pdf' } },
+        { id: id(83), entry: { kind: 'instruction', text: 'Check https://user:pass@host/api' } },
+      ])
+    })
+    await waitFor(() => expect(result.current.unsaved).toBe(true))
+
+    // 3. Keychain unlocks -> flush drains each logical group separately: I1 MUST persist cleanly while ONLY I2 is rejected!
+    keychainLocked = false
+    await act(async () => {
+      await result.current.flush()
+    })
+    expect(persisted).toEqual([
+      { id: id(80), entry: { kind: 'document', sourceDocumentId: documentA, name: 'a.pdf' } },
+      { id: id(81), entry: { kind: 'instruction', text: 'Keep author names' } },
+    ])
+    expect(onRejected).toHaveBeenCalledOnce()
+    expect(onRejected.mock.calls[0]![0]).toEqual([
+      { id: id(83), entry: { kind: 'instruction', text: 'Check https://user:pass@host/api' } },
+    ])
+    expect(result.current.unsaved).toBe(false)
+  })
 })

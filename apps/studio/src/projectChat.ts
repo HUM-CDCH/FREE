@@ -140,9 +140,12 @@ export function useProjectChatLog(
 ): ProjectChatLog {
   const [loaded, setLoaded] = useState<ProjectChatLog['loaded']>(null)
   const [unsaved, setUnsaved] = useState(false)
-  const queue = useRef<{ id: string; entry: ProjectChatEntry }[]>([])
+  // Store each `keep(...)` call as its own atomic group so a later rejected entry (e.g. secret/auth URL)
+  // never gets merged into and permanently drops an unrelated earlier queued entry waiting for retry.
+  type QueuedGroup = { id: string; entry: ProjectChatEntry }[]
+  const queue = useRef<QueuedGroup[]>([])
   const pendingDeletesRef = useRef<string[]>([])
-  const clearAbortedRef = useRef<Map<number, { id: string; entry: ProjectChatEntry }[]>>(new Map())
+  const clearAbortedRef = useRef<Map<number, QueuedGroup[]>>(new Map())
   const clearAbortedDeletesRef = useRef<Map<number, string[]>>(new Map())
   const dispatchedIdsRef = useRef(new Set<string>())
   const removedIdsRef = useRef(new Set<string>())
@@ -194,11 +197,23 @@ export function useProjectChatLog(
           if (retryAppends && !appendFailed && queue.current.length > 0) {
             const flushClearGen = clearGenRef.current
             lastClearGen = flushClearGen
-            // Out of the queue while it is sent: a removal meanwhile waits for it, then deletes what it stored.
-            const rawBatch = queue.current.splice(0, PROJECT_CHAT_APPEND_LIMIT)
+            const activeTransport = transportRef.current
+            // When using an external transport (e.g. Desktop IPC with atomic secret screening), drain ONE
+            // logical group per append call so a later rejected entry can never drop an earlier queued group.
+            // Over Studio HTTP, coalesce consecutive groups up to PROJECT_CHAT_APPEND_LIMIT into one POST.
+            const takenGroups: QueuedGroup[] = [queue.current.shift()!]
+            if (!activeTransport) {
+              let count = takenGroups[0]!.length
+              while (queue.current.length > 0 && count + queue.current[0]!.length <= PROJECT_CHAT_APPEND_LIMIT) {
+                const nextGroup = queue.current.shift()!
+                takenGroups.push(nextGroup)
+                count += nextGroup.length
+              }
+            }
+            const rawBatch = takenGroups.flat()
             const filteredBatch = rawBatch.filter((item) => !removedIdsRef.current.has(item.id))
             // Deduplicate document markers at dispatch time against the last actually-committed document
-            // (and within the batch), never optimistically before persistence succeeds.
+            // (and within the group), never optimistically before persistence succeeds.
             const batch: { id: string; entry: ProjectChatEntry }[] = []
             let effectiveDoc = lastCommittedDocRef.current
             for (const item of filteredBatch) {
@@ -212,7 +227,6 @@ export function useProjectChatLog(
             lastWriteErrorRef.current = null
             for (const item of batch) dispatchedIdsRef.current.add(item.id)
             try {
-              const activeTransport = transportRef.current
               if (activeTransport) {
                 await activeTransport.append(projectContextId, batch)
               } else {
@@ -226,12 +240,15 @@ export function useProjectChatLog(
               onCommittedRef.current?.(batch)
             } catch (error) {
               const surviving = batch.filter((item) => !removedIdsRef.current.has(item.id))
+              const survivingGroups = takenGroups
+                .map((group) => group.filter((item) => !removedIdsRef.current.has(item.id)))
+                .filter((group) => group.length > 0)
               // If Clear conversation ran while this write was in flight, hold retryable entries until Clear settles:
               // a successful Clear discards them (ADR 0029), while a failed Clear restores them (ADR 0028).
               if (flushClearGen !== clearGenRef.current) {
-                if (!isNonRetryableProjectChatError(error) && surviving.length > 0) {
+                if (!isNonRetryableProjectChatError(error) && survivingGroups.length > 0) {
                   const stashed = clearAbortedRef.current.get(clearGenRef.current) ?? []
-                  stashed.push(...surviving)
+                  stashed.push(...survivingGroups)
                   clearAbortedRef.current.set(clearGenRef.current, stashed)
                 }
                 return
@@ -253,47 +270,31 @@ export function useProjectChatLog(
                   if (committedBefore.length > 0) onCommittedRef.current?.(committedBefore)
                   const rejected = batch[rejectedIndex]!
                   if (rejected.entry.kind === 'document') {
-                    // A rejected document marker invalidates every following entry attributed to it up
-                    // to the next document marker — never re-queue them without their marker or they
-                    // would persist under the previous document.
+                    // A rejected document marker invalidates every following entry attributed to it in this
+                    // group up to the next document marker — never re-queue them without their marker.
                     let nextDocIndex = rejectedIndex + 1
                     while (nextDocIndex < batch.length && batch[nextDocIndex]!.entry.kind !== 'document') {
                       nextDocIndex += 1
                     }
                     const dropped = batch.slice(rejectedIndex, nextDocIndex)
                     const remaining = batch.slice(nextDocIndex).filter((item) => !removedIdsRef.current.has(item.id))
-                    if (nextDocIndex === batch.length) {
-                      let qEnd = 0
-                      while (qEnd < queue.current.length && queue.current[qEnd]!.entry.kind !== 'document') {
-                        qEnd += 1
-                      }
-                      if (qEnd > 0) dropped.push(...queue.current.splice(0, qEnd))
-                    }
-                    if (remaining.length > 0) queue.current.unshift(...remaining)
+                    if (remaining.length > 0) queue.current.unshift(remaining)
                     const reportDropped = dropped.filter((item) => !removedIdsRef.current.has(item.id))
                     if (reportDropped.length > 0) onRejectedRef.current?.(reportDropped, error)
                   } else {
                     const remaining = batch.slice(rejectedIndex + 1).filter((item) => !removedIdsRef.current.has(item.id))
-                    if (remaining.length > 0) queue.current.unshift(...remaining)
+                    if (remaining.length > 0) queue.current.unshift(remaining)
                     if (!removedIdsRef.current.has(rejected.id)) onRejectedRef.current?.([rejected], error)
                   }
                 } else {
-                  const dropped = [...batch]
-                  if (batch.some((item) => item.entry.kind === 'document')) {
-                    let qEnd = 0
-                    while (qEnd < queue.current.length && queue.current[qEnd]!.entry.kind !== 'document') {
-                      qEnd += 1
-                    }
-                    if (qEnd > 0) dropped.push(...queue.current.splice(0, qEnd))
-                  }
-                  const reportDropped = dropped.filter((item) => !removedIdsRef.current.has(item.id))
+                  const reportDropped = batch.filter((item) => !removedIdsRef.current.has(item.id))
                   if (reportDropped.length > 0) onRejectedRef.current?.(reportDropped, error)
                 }
                 continue
               }
               if (surviving.length === 0) continue
               lastWriteErrorRef.current = error
-              queue.current.unshift(...surviving)
+              queue.current.unshift(...(survivingGroups.length > 0 ? survivingGroups : [surviving]))
               setUnsaved(true)
               appendFailed = true
               return
@@ -363,16 +364,28 @@ export function useProjectChatLog(
 
   const keep = useCallback((entries: readonly { id: string; entry: ProjectChatEntry }[]) => {
     if (!projectContextId || entries.length === 0) return
-    queue.current.push(...entries)
+    for (let offset = 0; offset < entries.length; offset += PROJECT_CHAT_APPEND_LIMIT) {
+      queue.current.push(entries.slice(offset, offset + PROJECT_CHAT_APPEND_LIMIT))
+    }
     scheduleFlush(true)
   }, [scheduleFlush, projectContextId])
 
   const remove = useCallback((id: string) => {
     if (!projectContextId) return
     removedIdsRef.current.add(id)
-    const queued = queue.current.length
-    queue.current = queue.current.filter((item) => item.id !== id)
-    const wasQueuedUnsent = queue.current.length !== queued && !dispatchedIdsRef.current.has(id)
+    let foundInQueue = false
+    const nextQueue: QueuedGroup[] = []
+    for (const group of queue.current) {
+      const hadPayload = group.some((item) => item.entry.kind !== 'document')
+      const filtered = group.filter((item) => item.id !== id)
+      if (filtered.length !== group.length) foundInQueue = true
+      if (filtered.length === 0) continue
+      // Drop an unsent document marker if its sole paired payload entry was removed before dispatch.
+      if (hadPayload && filtered.every((item) => item.entry.kind === 'document')) continue
+      nextQueue.push(filtered)
+    }
+    queue.current = nextQueue
+    const wasQueuedUnsent = foundInQueue && !dispatchedIdsRef.current.has(id)
     if (wasQueuedUnsent) {
       if (queue.current.length === 0 && pendingDeletesRef.current.length === 0 && inFlightCountRef.current === 0) {
         lastWriteErrorRef.current = null
@@ -409,7 +422,11 @@ export function useProjectChatLog(
       clearAbortedRef.current.delete(clearGen)
       const failedInFlightDeletes = clearAbortedDeletesRef.current.get(clearGen) ?? []
       clearAbortedDeletesRef.current.delete(clearGen)
-      const restored = [...failedInFlight, ...dropped].filter((item) => !removedIdsRef.current.has(item.id))
+      const restored: QueuedGroup[] = []
+      for (const group of [...failedInFlight, ...dropped]) {
+        const filtered = group.filter((item) => !removedIdsRef.current.has(item.id))
+        if (filtered.length > 0) restored.push(filtered)
+      }
       const restoredDeletes = [...failedInFlightDeletes, ...droppedDeletes]
       if (clearGen === clearGenRef.current) {
         if (restored.length > 0) queue.current.unshift(...restored)

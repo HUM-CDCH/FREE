@@ -66,7 +66,7 @@ import {
   type ChatWhere,
   type SchemaChatReply,
 } from '../../studio/shared/schemaChat.contract.ts'
-import type { SchemaEditResponse } from '../../studio/shared/schemaEdit.contract.ts'
+import type { SchemaEditResponse as StudioSchemaEditResponse } from '../../studio/shared/schemaEdit.contract.ts'
 import type { ResultCorrectionProposal } from '../../studio/shared/resultCorrection.contract.ts'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract.ts'
 import { preserveNodeIdsFromBase, summarizeSchemaRevision } from '../../studio/shared/schemaChanges.ts'
@@ -74,9 +74,11 @@ import { containsAuthUrl, sameModelConfig, type ModelConfig, type Role, type Tar
 import { complete, type BeforeRetry, type Reply, type Request } from './transport.ts'
 
 export type SchemaSourceCoverage = SourceCoverage
-export type SchemaChatResponse = SchemaChatReply
+export type SchemaChatResponse = SchemaChatReply & { readonly correctionToken?: string }
+export type SchemaEditResponse = StudioSchemaEditResponse & { readonly correctionToken?: string }
 export type ResultCorrectionResponse = ResultCorrectionProposal
-export type { SchemaEditResponse, CorrectableValue, SourcePageSpan }
+export type CorrectionPin = { readonly target: Target; readonly config: ModelConfig }
+export type { CorrectableValue, SourcePageSpan }
 
 export type DocumentMarkdown = {
   readonly markdown: string
@@ -110,6 +112,7 @@ export type SchemaAssistantDeps = {
   loadConnection(target: Target): Promise<ModelConfig>
   containsActiveSecret?: (text: string) => boolean | Promise<boolean>
   containsAnySecretIn?: (texts: readonly string[]) => boolean | Promise<boolean>
+  mintCorrectionToken?: (pin: CorrectionPin) => string
   complete?: CompleteFn
 }
 
@@ -171,6 +174,7 @@ export type ProposeCorrectionsInput = {
   history?: ChatHistory
   view?: ChatView | null
   expectedTargets?: ExpectedAssistantTargets
+  expectedChatConfig?: ModelConfig
   operationId: string
 }
 
@@ -210,15 +214,17 @@ const EDIT_SYSTEM_INSTRUCTIONS =
 const DEFINITIONS_GUIDANCE =
   ' Give every kept field one definition, taken or combined from the supplied ones, in its group\'s "_description" or in "fieldDescriptions".'
 
-function unionInstruction(recordScope: RecordScope | null | undefined, multiSource: boolean): string {
+const BATCH_MERGE_INSTRUCTION =
+  'Return one compact Extraction Schema containing only fields present in every supplied Source Document suggestion. ' +
+  'Do not include extracted values, alternatives or merge notes; FREE records Evidence and its locations itself, so keep only fields that describe the content of the researcher\'s records.' +
+  DEFINITIONS_GUIDANCE
+
+function windowUnionInstruction(recordScope: RecordScope | null | undefined): string {
   const scopeDesc = recordScope === 'records'
     ? 'one of the many records the document holds, and how to tell where each begins'
     : 'a complete root record of the whole document'
-  const origin = multiSource
-    ? 'each suggested from one source document'
-    : 'each suggested from one part of it'
   return (
-    `Return one compact Extraction Schema from the supplied schemas, ${origin}: keep every field found in any of them, ` +
+    `Return one compact Extraction Schema for one Source Document from the supplied schemas, each suggested from one part of it: keep every field found in any of them, ` +
     `folding fields that name the same thing into one field of one supported shape, and write one _description that defines ${scopeDesc}. ` +
     'Do not include extracted values, alternatives or merge notes; FREE records Evidence and its locations itself, so keep only fields that describe the content of the researcher\'s records.' +
     DEFINITIONS_GUIDANCE
@@ -855,14 +861,14 @@ export class SchemaAssistant {
         }
         const docSchema = await reduceSchemas(
           windowSuggestions.map((schema, idx) => ({ label: `WINDOW ${idx + 1}`, schema })),
-          (text) => this.suggestWindow(resolveDocConfig, text, unionInstruction(effectiveRecordScope, false), effectiveRecordScope, signal, verifySchemaAssigned),
+          (text) => this.suggestWindow(resolveDocConfig, text, windowUnionInstruction(effectiveRecordScope), effectiveRecordScope, signal, verifySchemaAssigned),
         )
         perDocument.push(docSchema)
       }
 
       const combined = await reduceSchemas(
         perDocument.map((schema, idx) => ({ label: `DOCUMENT ${idx + 1}`, schema })),
-        (text) => this.suggestWindow(resolveSchemaConfig, text, unionInstruction(effectiveRecordScope, true), effectiveRecordScope, signal, verifySchemaAssigned),
+        (text) => this.suggestWindow(resolveSchemaConfig, text, BATCH_MERGE_INSTRUCTION, effectiveRecordScope, signal, verifySchemaAssigned),
       )
 
       let definition: SchemaDefinition
@@ -923,7 +929,7 @@ export class SchemaAssistant {
       const chatUserStrings = collectChatInputStrings(message, history, offer, currentSchema)
       await checkStringsNoKeyLeak(chatUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
 
-      const { config } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
+      const { target, config } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
       assertNoInlineKeyLeak(chatUserStrings, config.apiKey)
       const verifyChatAssigned = () => this.assertTargetAssigned('chat', expectedChatTarget)
 
@@ -941,7 +947,14 @@ export class SchemaAssistant {
         return { kind: 'none' }
       }
       if (intent !== 'question') {
-        return { kind: 'requested', action: intent, focus }
+        return {
+          kind: 'requested',
+          action: intent,
+          focus,
+          ...(intent === 'correct' && this.deps.mintCorrectionToken
+            ? { correctionToken: this.deps.mintCorrectionToken({ target, config }) }
+            : {}),
+        }
       }
 
       let source: DocumentMarkdown | null = null
@@ -1025,8 +1038,15 @@ export class SchemaAssistant {
         return source
       }
 
+      let initialSchemaConfig: ModelConfig | undefined
       if (!input.direct) {
-        const { config: chatConfig } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
+        const { target: chatTarget, config: chatConfig } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
+        // When Chat and Template suggestions share the same connection, pin the pre-classification
+        // ModelConfig (including loaded keychain credential) so rotation during classification is detected
+        // before dispatching the source-bearing edit without triggering extra loads for distinct providers.
+        if (expectedSchemaTarget && expectedSchemaTarget.id === chatTarget.id) {
+          initialSchemaConfig = chatConfig
+        }
         assertNoInlineKeyLeak(editUserStrings, chatConfig.apiKey)
         const verifyChatAssigned = () => this.assertTargetAssigned('chat', expectedChatTarget)
 
@@ -1049,7 +1069,14 @@ export class SchemaAssistant {
           return { status: 'requested', action: intent, focus }
         }
         if (intent === 'correct' && where?.results) {
-          return { status: 'requested', action: 'correct', focus: null }
+          return {
+            status: 'requested',
+            action: 'correct',
+            focus: null,
+            ...(this.deps.mintCorrectionToken
+              ? { correctionToken: this.deps.mintCorrectionToken({ target: chatTarget, config: chatConfig }) }
+              : {}),
+          }
         }
         if (intent === 'question') {
           const answer = await this.answerQuestion(
@@ -1082,6 +1109,9 @@ export class SchemaAssistant {
         await checkStringsNoKeyLeak([editSource.markdown, sourceText], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
       }
       const { config: schemaConfig } = await this.loadVerifiedConfig('schema', expectedSchemaTarget, signal)
+      if (initialSchemaConfig && !sameModelConfig(schemaConfig, initialSchemaConfig)) {
+        throw Error('connection_changed')
+      }
       assertNoInlineKeyLeak(editSource ? [...editUserStrings, editSource.markdown, sourceText] : editUserStrings, schemaConfig.apiKey)
       const guidance = schemaEditPrompt(schemaRevisionInstruction(definition, instruction, history))
       let raw: string
@@ -1141,6 +1171,9 @@ export class SchemaAssistant {
       await checkStringsNoKeyLeak(initialUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
 
       const { config: initialConfig } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
+      if (input.expectedChatConfig && !sameModelConfig(initialConfig, input.expectedChatConfig)) {
+        throw Error('connection_changed')
+      }
       assertNoInlineKeyLeak(initialUserStrings, initialConfig.apiKey)
 
       checkAborted(signal)

@@ -22,7 +22,12 @@ export const schemaChatReplySchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('answer'), answer: z.string() }).strict(),
   z.object({ kind: z.literal('instruction') }).strict(),
   z.object({ kind: z.literal('none') }).strict(),
-  z.object({ kind: z.literal('requested'), action: chatRequestActionSchema, focus: z.string().nullable() }).strict(),
+  z.object({
+    kind: z.literal('requested'),
+    action: chatRequestActionSchema,
+    focus: z.string().nullable(),
+    correctionToken: z.string().min(1).optional(),
+  }).strict(),
 ])
 export type SchemaChatReply = z.infer<typeof schemaChatReplySchema>
 

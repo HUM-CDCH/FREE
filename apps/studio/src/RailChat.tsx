@@ -483,6 +483,13 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
         )
         if (snapshotChanged) {
           appendMessage('The results changed while the request was running. Send the correction again against the updated results.')
+        } else if (request.said.correctionToken !== undefined) {
+          void corrections.propose(
+            request.said.message,
+            request.said.history,
+            request.said.view ?? where.view,
+            request.said.correctionToken,
+          )
         } else {
           void corrections.propose(request.said.message, request.said.history, request.said.view ?? where.view)
         }

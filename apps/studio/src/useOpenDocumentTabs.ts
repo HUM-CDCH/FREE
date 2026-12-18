@@ -134,10 +134,18 @@ export function useDocumentNavigation(
       return
     }
     const next: NavigableRoute = { kind: 'document', projectContextId, sourceDocumentId }
-    runGuarded(next, () => {
-      open(projectContextId, sourceDocumentId, name)
-      navigate(next)
-    })
+    const wasAlreadyOpen = hasTab(projectContextId, sourceDocumentId)
+    runGuarded(
+      next,
+      () => {
+        // If the document was already open in the background tab strip and was closed or retired
+        // while `beforeNavigate` was pending, never reopen it.
+        if (wasAlreadyOpen && !hasTab(projectContextId, sourceDocumentId)) return
+        open(projectContextId, sourceDocumentId, name)
+        navigate(next)
+      },
+      { project: projectContextId, sourceDocumentId },
+    )
   }
 
   const tabs = project ? tabsFor(project) : []

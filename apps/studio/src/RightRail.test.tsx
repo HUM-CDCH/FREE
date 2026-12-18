@@ -1091,11 +1091,113 @@ describe('Issue #491 RightRail auto-close preview and inline template blocker ba
       latestReader: reader,
     })
 
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement
+    expect(box).toBeDisabled()
+    fireEvent.keyDown(box, { key: 'Enter' })
+    expect(requestSchemaEdit).not.toHaveBeenCalled()
+    expect(requestResultCorrections).not.toHaveBeenCalled()
+  })
+
+  it('blocks in-flight chat-confirmed pilot extraction when DurableResults opens a read-only decision cut (Round 12 #11)', async () => {
+    const readingSnapshot = {
+      state: {
+        extractionId: 'extraction-1',
+        status: 'COMPLETED' as const,
+        snapshotVersion: 2,
+        totalSpans: 1,
+        completedSpans: 1,
+        failedSpans: 0,
+        finalizedReview: null,
+      },
+      latestPage: {
+        extractionId: 'extraction-1',
+        snapshotVersion: 2,
+        feedbackVersion: 1,
+        reviewCount: 0,
+        values: [],
+      },
+      loading: false,
+      error: null,
+      terminal: true,
+    }
+    const reader = {
+      subscribe: () => () => {},
+      snapshot: () => readingSnapshot,
+      refresh: vi.fn(async () => {}),
+    } as unknown as ExtractionInspection['reader']
+
+    const schema = testSchema()
+    vi.spyOn(schema, 'requestModelEdit').mockResolvedValue({
+      projectContextId: 'project',
+      extractionSchemaId: 'schema',
+      schemaRevisionId: schema.snapshot().extractableSchemaRevisionId as string,
+    })
+    const editGate = Promise.withResolvers<{ status: 'requested'; action: 'confirm'; focus: null }>()
+    vi.mocked(requestSchemaEdit).mockImplementationOnce(() => editGate.promise)
+    const startProject = vi.fn()
+    const completed = { ...attempt, executionStatus: 'COMPLETED' as const }
+
+    renderRail({
+      view: 'results',
+      schema,
+      extraction: { ...defaultController, attempt: completed },
+      inspection: {
+        ...defaultInspection,
+        attempt: completed,
+        cut: null,
+        readOnly: false,
+        reader,
+      },
+      latestReader: reader,
+      project: {
+        guide: {
+          summary: {
+            extractedSourceDocumentCount: 1,
+            reviewedSourceDocumentCount: 1,
+            staleSourceDocumentCount: 0,
+            extractionCount: 1,
+            pendingExtractionSourceDocumentCount: 1,
+            currentSchemaRevisionId: 'revision-1',
+            schemaStabilised: false,
+            currentSchemaRevisionReviewed: true,
+            runningBatch: null,
+            phase: 'pilot',
+            lastActivityAt: '',
+          },
+          documents: [{ id: 'document-1', name: 'a.pdf' }, { id: 'document-2', name: 'b.pdf' }],
+          currentDocumentId: 'document-1',
+          batches: [],
+          latest: { extractions: [], reviewed: [], newest: [] },
+          roundId: null,
+          busy: false,
+          error: null,
+        },
+        start: startProject,
+        approve: vi.fn(),
+        stopBatch: vi.fn(),
+        open: vi.fn(),
+        openProject: vi.fn(),
+      },
+    })
+
+    // Say "yes" beside the live pilot offer before switching to a historical decision cut.
     const box = chatInput()
-    fireEvent.change(box, { target: { value: 'Fix record 1 title' } })
+    fireEvent.change(box, { target: { value: 'yes' } })
     fireEvent.keyDown(box, { key: 'Enter' })
     await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledOnce())
-    await waitFor(() => expect(screen.getByText(/no results to change yet/i)).toBeInTheDocument())
-    expect(requestResultCorrections).not.toHaveBeenCalled()
+
+    // Open a read-only historical decision cut in DurableResults while classification is pending.
+    act(() => {
+      results().onDisplayedCut?.({ extractionId: 'extraction-1', snapshotVersion: 1, feedbackVersion: 1, readOnly: true })
+    })
+
+    // Classification resolves as 'confirm' -> MUST NOT start pilot extraction while read-only cut is shown!
+    await act(async () => {
+      editGate.resolve({ status: 'requested', action: 'confirm', focus: null })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(startProject).not.toHaveBeenCalled()
+    expect(screen.getByRole('textbox')).toBeDisabled()
   })
 })
