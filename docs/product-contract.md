@@ -98,7 +98,10 @@ no spreadsheet content to a model.
 
 Local PDF and review model weights, optional Tesseract and CUDA,
 and the optional Codex runtime (`codex-app-server`) require explicit user
-confirmation and SHA-256 verification before installation or use. Local GPU and
+confirmation before download or installation, and SHA-256 verification before
+installation and each use. A trusted system Tesseract 5 needs no download or
+confirmation: the reader uses it only with language files matching the pinned
+digests. Local GPU and
 memory detection runs strictly on-device inside an isolated native host helper
 (`free-hardware-1`, zero external CLIs, zero network or telemetry), stays in
 host memory only, never enters SQLite, `preference`, `source_revision.info`,
