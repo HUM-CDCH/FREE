@@ -320,7 +320,23 @@ function open(db: DatabaseSync, profile: string) {
       const current: ModelConfig = {
         ...loaded,
         ...(activeConfig.codexAccountPin ? { codexAccountPin: activeConfig.codexAccountPin } : {}),
-        ...(activeConfig.claudeAccountPin ? { claudeAccountPin: activeConfig.claudeAccountPin } : {}),
+        ...(activeConfig.claudeAccountPin
+          ? {
+              claudeAccountPin: {
+                get fingerprint() {
+                  return activeConfig.claudeAccountPin!.fingerprint
+                },
+                set fingerprint(v: string | undefined) {
+                  activeConfig.claudeAccountPin!.fingerprint = v
+                },
+                verifySync: () => {
+                  if (admissionPin?.invalidated) throw Error('connection_changed')
+                  const snap = connections.snapshotConfig(activeTarget, { allowHistoricalTarget: true })
+                  if (!snap || !sameModelConfig(snap, loaded)) throw Error('connection_changed')
+                },
+              },
+            }
+          : {}),
       }
       if (current.providerId === 'codex-cli' && runtimeRoot) {
         await codexRuntime.ensureReady(signal)

@@ -5,6 +5,7 @@ import type {
   IngestionModelListing,
   ModelConfig,
   ProviderDescriptor,
+  ProviderKind,
 } from '../../shared/modelConfig.contract'
 import { ResearcherSessionContext } from '../auth/sessionContext'
 import {
@@ -189,6 +190,27 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per request; it reads the state rendered with it
   }, [probeRequest])
 
+  const refreshProviderModels = (provider: ProviderKind): void => {
+    if (!draft) return
+    for (const connection of [...deployment.connections, ...draft.connections]) {
+      if (connection.provider === provider) {
+        refreshProbe(connection, credentialFor(connection))
+      }
+    }
+  }
+  const refreshProviderModelsRef = useRef(refreshProviderModels)
+  useEffect(() => {
+    refreshProviderModelsRef.current = refreshProviderModels
+  })
+
+  useEffect(() => {
+    const subscribe = capabilities?.subscribeProviderRuntimeRefresh
+    if (!subscribe) return
+    return subscribe((provider) => {
+      refreshProviderModelsRef.current(provider)
+    })
+  }, [capabilities?.subscribeProviderRuntimeRefresh])
+
   async function apply(): Promise<void> {
     if (!draft || applying) return
     setApplying(true)
@@ -204,14 +226,16 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
         ...(useRouteMode ? { extractionRoutes: editor.extractionRoutes } : {}),
       })
       setKeyStates((current) =>
-        nextKeyStatesAfterApply(
-          current,
-          committed,
-          keys,
-          removedKeys,
-          api.capabilities?.keyPersistence ?? 'browser',
-          capabilities?.normalizeBaseUrl,
-        ),
+        api.readKeyStates
+          ? api.readKeyStates()
+          : nextKeyStatesAfterApply(
+              current,
+              committed,
+              keys,
+              removedKeys,
+              api.capabilities?.keyPersistence ?? 'browser',
+              capabilities?.normalizeBaseUrl,
+            ),
       )
       editor.commit(committed, {
         managedKeys: true,
@@ -241,6 +265,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
         }
       }
     } catch (cause) {
+      if (api.readKeyStates) setKeyStates(api.readKeyStates())
       setError(apiErrorText(cause))
     } finally {
       setApplying(false)
@@ -397,7 +422,13 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
                 ? (connection) => refreshProbe(connection, credentialFor(connection))
                 : undefined
             }
-            onRefreshModels={(connection) => refreshProbe(connection, credentialFor(connection))}
+            onRefreshModels={(connection) => {
+              if (connection.provider === 'codex-cli' || connection.provider === 'claude-code') {
+                refreshProviderModels(connection.provider)
+              } else {
+                refreshProbe(connection, credentialFor(connection))
+              }
+            }}
           />
         )}
       </div>

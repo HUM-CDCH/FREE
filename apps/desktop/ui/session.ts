@@ -321,6 +321,16 @@ export function assignedTarget(data: DesktopWorkspaceState, role: Role): Target 
   return null
 }
 
+/**
+ * Resolves the saved active assignment for `reasoning` matching backend `effectiveRouteTarget('reasoning')`
+ * (explicit `reasoning`, falling back to `fields` / `extract`, excluding forgotten connections).
+ */
+export function assignedReasoningTarget(data: DesktopWorkspaceState): Target | null {
+  const target = data.roles.reasoning ?? data.roles.fields ?? effectiveRoleTarget(data, 'extract')
+  if (target && target.credential !== 'forgotten') return target
+  return null
+}
+
 export function destination(data: DesktopWorkspaceState, role: Role) {
   const target = role === 'extract'
     ? (data.roles.fields ?? effectiveRoleTarget(data, 'extract'))

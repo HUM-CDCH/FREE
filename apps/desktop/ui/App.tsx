@@ -872,6 +872,8 @@ export type BatchConsentResolution = {
   confirmed: boolean
   confirmedUnknown: boolean
   switchToCurrentTarget: boolean
+  confirmedTarget?: Target
+  confirmedReasoningTarget?: Target | null
 }
 
 export type ConsentedResumeJob = {
@@ -1346,10 +1348,19 @@ export function BatchConsentDialog({
     ? distinctReasoningTarget(currentTarget, currentReasoningTarget)
     : distinctReasoningTarget(target, summary.reasoningTarget)
   const targetMissing = !showMixedDestinations && !target
+  const openTargetDrifted =
+    summary.kind !== 'resume'
+    && Boolean(summary.target)
+    && !jobTargetsMatchLive(
+      { target: summary.target!, reasoningTarget: summary.reasoningTarget },
+      currentTarget,
+      currentReasoningTarget,
+    )
   const resumeTargetBlocked =
     summary.kind === 'resume'
     && ((summary.unrecoverableOriginalCount > 0 && !switchToCurrentTarget) || (switchToCurrentTarget && !currentTarget))
   const canConfirm = !targetMissing
+    && !openTargetDrifted
     && !resumeTargetBlocked
     && (summary.totalUnknown === 0 || confirmedUnknown)
     && (summary.kind !== 'resume' || summary.resumableJobIds.length > 0)
@@ -1377,7 +1388,17 @@ export function BatchConsentDialog({
       confirm={{
         label: summary.confirmLabel,
         disabled: !canConfirm,
-        run: () => onResolve({ confirmed: true, confirmedUnknown, switchToCurrentTarget }),
+        run: () => onResolve({
+          confirmed: true,
+          confirmedUnknown,
+          switchToCurrentTarget,
+          ...(summary.kind !== 'resume' && target
+            ? {
+                confirmedTarget: { ...target },
+                confirmedReasoningTarget: reasoningTarget ? { ...reasoningTarget } : null,
+              }
+            : {}),
+        }),
       }}
     >
       {summary.kind === 'resume' && summary.mismatchedCount > 0 && currentTarget && (
@@ -1400,11 +1421,13 @@ export function BatchConsentDialog({
         error={
           targetMissing
             ? explain('connection_missing')
-            : summary.kind === 'resume' && summary.unrecoverableOriginalCount > 0 && !switchToCurrentTarget
-              ? 'One or more paused documents used a removed or forgotten connection. Switch to the current connection to resume.'
-              : summary.kind === 'resume' && summary.mismatchedCount > 0 && !switchToCurrentTarget
-                ? 'One or more paused documents used a different connection. Confirm original targets or switch to the current connection.'
-                : undefined
+            : openTargetDrifted
+              ? 'The extraction destination changed while this dialog was open. Cancel and confirm the updated destination.'
+              : summary.kind === 'resume' && summary.unrecoverableOriginalCount > 0 && !switchToCurrentTarget
+                ? 'One or more paused documents used a removed or forgotten connection. Switch to the current connection to resume.'
+                : summary.kind === 'resume' && summary.mismatchedCount > 0 && !switchToCurrentTarget
+                  ? 'One or more paused documents used a different connection. Confirm original targets or switch to the current connection.'
+                  : undefined
         }
       >
         <p className="m-0">
@@ -2799,7 +2822,7 @@ export default function App() {
   }, [projectId, revision, busy])
   const dataRef = useRef(data)
   useLayoutEffect(() => { dataRef.current = data }, [data])
-  const confirmBatchAction = useCallback(async (action: BatchActionConfirmation): Promise<boolean> => {
+  const confirmBatchAction = useCallback(async (action: BatchActionConfirmation) => {
     const ws = dataRef.current
     if (!ws) return false
     const summary = buildBatchConsentSummary(action, ws)
@@ -2818,7 +2841,16 @@ export default function App() {
         consentedJobs: summary.resumableJobs,
       }
     }
-    return resolution.confirmed
+    if (!resolution.confirmed) return false
+    if (action.kind === 'open' || action.kind === 'rerun') {
+      const target = resolution.confirmedTarget ?? summary.target
+      const reasoningTarget =
+        resolution.confirmedReasoningTarget !== undefined
+          ? resolution.confirmedReasoningTarget
+          : (summary.reasoningTarget ?? null)
+      return target ? { confirmed: true, target, reasoningTarget } : false
+    }
+    return true
   }, [])
   const confirmDestinationChanges = useCallback(
     async (changes: readonly ProviderDestinationChange[]): Promise<boolean> => {
@@ -2841,6 +2873,7 @@ export default function App() {
         <CodexProviderRuntimePanel
           initialRuntime={initialRuntime}
           onRefreshModels={context?.onRefreshModels}
+          onAuthStateObserved={context?.onAuthStateObserved}
         />
       ),
     }),

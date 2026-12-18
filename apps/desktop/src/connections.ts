@@ -181,7 +181,7 @@ const spec = z.strictObject({
 export type Role = z.infer<typeof role>
 export type Spec = z.infer<typeof spec>
 export type CodexAccountPin = { fingerprint?: string }
-export type ClaudeAccountPin = { fingerprint?: string }
+export type ClaudeAccountPin = { fingerprint?: string; verifySync?: () => void }
 
 export type ModelConfig = {
   providerId: ProviderKind
@@ -307,6 +307,8 @@ export type ApplyProviderConfigInput = {
   routes: Partial<Record<RouteRole, Route | null>>
   keys: readonly ApplyProviderKeyInput[]
   removedKeys: readonly string[]
+  /** Optional pre-staging validation invoked with the finalized planned routes before touching keychain/SQLite (P4R3-14). */
+  validatePlannedRoutes?: (routes: Readonly<Partial<Record<RouteRole, RouteRecord>>>) => void
   /** Optional callback executed INSIDE the single atomic SQLite activation transaction (P4R2-9). */
   onCommitInTx?: () => void
 }
@@ -402,6 +404,40 @@ function hasDisallowedPercentEncoding(raw: string): boolean {
   return false
 }
 
+const SAFE_PATH_SEGMENT_CHAR_RE = /^[A-Za-z0-9\-._~!$&'()*+,;=:]$/
+
+function normalizeUrlPathSegment(segment: string): string {
+  const decoded = decodeURIComponent(segment)
+  let out = ''
+  for (const ch of decoded) {
+    if (SAFE_PATH_SEGMENT_CHAR_RE.test(ch)) {
+      out += ch
+    } else {
+      const bytes = Buffer.from(ch, 'utf8')
+      for (const byte of bytes) {
+        out += '%' + byte.toString(16).toUpperCase().padStart(2, '0')
+      }
+    }
+  }
+  return out
+}
+
+function normalizeUrlPath(pathname: string): string {
+  return pathname.split('/').map(normalizeUrlPathSegment).join('/')
+}
+
+function isPercentOnlyCanonicalVariant(raw: string, canonical: string): boolean {
+  const rawUrl = URL.parse(raw)
+  const canonUrl = URL.parse(canonical)
+  if (!rawUrl || !canonUrl) return false
+  if (rawUrl.origin !== canonUrl.origin || rawUrl.search !== '' || rawUrl.hash !== '') return false
+  try {
+    return normalizeUrlPath(rawUrl.pathname) === canonUrl.pathname
+  } catch {
+    return false
+  }
+}
+
 function httpDestination(
   provider: Exclude<ProviderKind, 'codex-cli' | 'claude-code'>,
   baseUrl: string | undefined,
@@ -437,10 +473,13 @@ function httpDestination(
   ) {
     throw Error('invalid_connection')
   }
+  // P4R3-10: Normalize path percent-encoding (uppercase UTF-8 hex, unreserved escapes like %2D -> '-')
+  // BEFORE suffix stripping so canonicalization is strictly idempotent: canon(canon(u)) === canon(u).
+  const normalizedPath = normalizeUrlPath(url.pathname)
   const strippedPath =
     provider === 'ollama'
-      ? url.pathname.replace(/\/+$/, '').replace(/(?:\/+api\/(?:chat|tags))+$/i, '')
-      : url.pathname.replace(/\/+$/, '').replace(/(?:\/+chat\/completions)+$/i, '')
+      ? normalizedPath.replace(/\/+$/, '').replace(/(?:\/+api\/(?:chat|tags))+$/i, '')
+      : normalizedPath.replace(/\/+$/, '').replace(/(?:\/+chat\/completions)+$/i, '')
   const canonical = url.origin + strippedPath
   const normalizedHost = url.hostname.toLowerCase().replace(/\.+$/, '')
   if (
@@ -513,9 +552,8 @@ export function validateConfig({ providerId: provider, id: model, apiKey, baseUr
     const parsedProvider = providerKindSchema.parse(provider)
     if (!isValidModelId(parsedProvider, model)) throw Error()
     if (apiKey !== undefined) key.parse(apiKey)
-    const decodedBase = decodeURI(baseUrl)
     if (
-      destination({ provider: parsedProvider, model, apiKey, baseUrl: decodedBase }, !!apiKey) === baseUrl &&
+      destination({ provider: parsedProvider, model, apiKey, baseUrl }, !!apiKey) === baseUrl &&
       Number.isSafeInteger(contextTokens) &&
       Number.isSafeInteger(maxTokens) &&
       maxTokens > 0 &&
@@ -601,11 +639,20 @@ function decodeConnectionRow(row: Record<string, unknown>): ConnectionRecord {
     const state = z.enum(['pending', 'active', 'revoked', 'forgotten']).parse(row.state)
     const legacyModel = row.legacyModel == null ? null : String(row.legacyModel)
     const baseUrl = String(row.baseUrl)
+    let resolvedBaseUrl = baseUrl
     if (state === 'active') {
-      const canonical = connectionDestination({ provider, baseUrl: decodeURI(baseUrl) }, credential !== 'none')
-      if (canonical !== baseUrl) throw Error('connection_changed')
+      const canonical = connectionDestination({ provider, baseUrl }, credential !== 'none')
+      if (canonical !== baseUrl) {
+        // P4R3-10: Accommodate previously persisted rows whose baseUrl differs ONLY in RFC 3986
+        // percent-encoding normalization (e.g. %c3%a9 vs %C3%A9 or %2D vs '-'), while still
+        // rejecting any tampered host, scheme, path, or disallowed escape.
+        if (!isPercentOnlyCanonicalVariant(baseUrl, canonical)) {
+          throw Error('connection_changed')
+        }
+        resolvedBaseUrl = canonical
+      }
     }
-    return { id, name, provider, baseUrl, credential, keyBinding, legacyModel, state }
+    return { id, name, provider, baseUrl: resolvedBaseUrl, credential, keyBinding, legacyModel, state }
   })
 }
 
@@ -781,11 +828,15 @@ export class Connections {
     if (!this.hasPreferenceTable()) return
     return this.serial(async () => {
       const gens = this.readKeychainGens()
-      const activeAccounts = new Set(
-        this.listConnections()
-          .filter(c => c.credential === 'remembered')
-          .map(c => this.activeAccountForConnection(c, gens)),
-      )
+      const activeAccounts = new Set<string>()
+      for (const c of this.listConnections()) {
+        if (c.credential !== 'remembered') continue
+        activeAccounts.add(this.activeAccountForConnection(c, gens))
+        const rawBase = this.storedRawBaseUrl(c.id)
+        if (rawBase && rawBase !== c.baseUrl) {
+          activeAccounts.add(this.activeAccountForConnection({ ...c, baseUrl: rawBase }, gens))
+        }
+      }
       const pendingDeletes = this.readPendingKeychainDeletes()
       const pendingStages = this.readPendingKeychainStages()
       const candidates = [...new Set([...pendingDeletes, ...pendingStages])].filter(a => !activeAccounts.has(a))
@@ -813,6 +864,42 @@ export class Connections {
     }
     const gen = (gens ?? this.readKeychainGens())[conn.id]
     return this.accountV2(conn, gen)
+  }
+
+  private storedRawBaseUrl(id: string): string | null {
+    try {
+      const row = this.q.db
+        .prepare('SELECT baseUrl FROM connection WHERE profile=? AND id=?')
+        .get(this.profile, id) as { baseUrl?: unknown } | undefined
+      return typeof row?.baseUrl === 'string' ? row.baseUrl : null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Returns ALL possible keychain account aliases for a connection (active binding, ungenerated v2,
+   * generation-scoped v2, legacy v1-model, plus any raw un-normalized legacy baseUrl variants) so
+   * connection removal, key replacement, endpoint changes, and lazy re-keying can never orphan a secret (P4R3-9, P4R3-10).
+   */
+  private allCandidateKeychainAccounts(
+    conn: ConnectionRecord,
+    gens?: Record<string, string>,
+    rawBaseUrlOverride?: string | null,
+  ): string[] {
+    const genMap = gens ?? this.readKeychainGens()
+    const gen = genMap[conn.id]
+    const rawBaseUrl = rawBaseUrlOverride !== undefined ? rawBaseUrlOverride : this.storedRawBaseUrl(conn.id)
+    const bases = [conn.baseUrl]
+    if (rawBaseUrl && rawBaseUrl !== conn.baseUrl) bases.push(rawBaseUrl)
+    const accounts: string[] = [this.activeAccountForConnection(conn, genMap)]
+    for (const baseUrl of bases) {
+      const ref = { id: conn.id, provider: conn.provider, baseUrl }
+      accounts.push(this.accountV2(ref))
+      if (gen) accounts.push(this.accountV2(ref, gen))
+      if (conn.legacyModel) accounts.push(this.accountV1(ref, conn.legacyModel))
+    }
+    return [...new Set(accounts)]
   }
 
   private accountV1(conn: Pick<ConnectionRecord, 'id' | 'provider' | 'baseUrl'>, model: string): string {
@@ -992,15 +1079,6 @@ export class Connections {
     const name = normalizeConnectionName(parsed.data.name ?? defaultConnectionName(provider, model))
     if (containsAuthUrl(name) || (apiKey && name.includes(apiKey))) throw Error('invalid_connection')
     const textsToScreen = [name, parsed.data.baseUrl ?? '', t.baseUrl, model].filter(Boolean)
-    if (textsToScreen.some(txt => this.containsActiveSecret(txt))) {
-      throw Error('secret_in_message')
-    }
-    const unloadedRemembered = this.listConnections().some(
-      c => c.state === 'active' && c.credential === 'remembered' && !this.#loadedSecrets.has(c.id),
-    )
-    if (unloadedRemembered && (await this.containsAnySecretIn(textsToScreen))) {
-      throw Error('secret_in_message')
-    }
     const keyBinding: KeyBinding = remember ? 'v2' : 'none'
     const conn: ConnectionRecord = {
       id: t.id,
@@ -1013,6 +1091,16 @@ export class Connections {
       state: remember ? 'pending' : 'active',
     }
     return this.serial(async () => {
+      // P4R3-7: Screen freshly against ALL active session keys AND fresh OS keychain remembered keys
+      // INSIDE the serialized critical section immediately before insertion, preventing both external
+      // rotation bypasses and concurrent addConnection races.
+      if (
+        await this.containsAnySecretInLocked(textsToScreen, {
+          allowCachedFallbackOnLockedKeyring: !remember,
+        })
+      ) {
+        throw Error('secret_in_message')
+      }
       // Record the account before its password. A crash between stores leaves
       // a disabled reference that can still be removed, never an orphaned key.
       this.write(() =>
@@ -1023,17 +1111,46 @@ export class Connections {
           .run(this.profile, conn.id, conn.name, conn.provider, conn.baseUrl, conn.credential, conn.keyBinding, conn.legacyModel, conn.state),
       )
       if (apiKey && remember) {
-        await this.keyringByAccount(this.accountV2(conn), e => e.setPassword(apiKey))
-        if (
-          !this.write(() =>
-            this.q.db
-              .prepare("UPDATE connection SET state='active' WHERE profile=? AND id=? AND state='pending'")
-              .run(this.profile, conn.id),
-          ).changes
-        ) {
-          throw Error('connection_changed')
+        const acct = this.accountV2(conn)
+        const useJournal = this.hasPreferenceTable()
+        if (useJournal) {
+          this.write(() => {
+            this.writePendingKeychainStagesInTx([...this.readPendingKeychainStages(), acct])
+          })
         }
-        this.#loadedSecrets.set(conn.id, apiKey)
+        try {
+          await this.keyringByAccount(acct, e => e.setPassword(apiKey))
+          const updated = this.write(() => {
+            const res = this.q.db
+              .prepare("UPDATE connection SET state='active' WHERE profile=? AND id=? AND state='pending'")
+              .run(this.profile, conn.id)
+            if (res.changes && useJournal) {
+              this.writePendingKeychainStagesInTx(this.readPendingKeychainStages().filter(a => a !== acct))
+            }
+            return res
+          })
+          if (!updated.changes) throw Error('connection_changed')
+          this.#loadedSecrets.set(conn.id, apiKey)
+        } catch (err) {
+          let deleted = false
+          try {
+            await this.keyringByAccount(acct, e => e.deleteCredential())
+            deleted = true
+          } catch { /* retain durable cleanup record below */ }
+          if (useJournal) {
+            try {
+              this.write(() => {
+                if (deleted) {
+                  this.writePendingKeychainStagesInTx(this.readPendingKeychainStages().filter(a => a !== acct))
+                } else {
+                  this.writePendingKeychainStagesInTx(this.readPendingKeychainStages().filter(a => a !== acct))
+                  this.writePendingKeychainDeletesInTx([...this.readPendingKeychainDeletes(), acct])
+                }
+              })
+            } catch { /* best-effort record */ }
+          }
+          throw err
+        }
       } else if (apiKey) {
         this.#session.set(conn.id, { account: this.accountV2(conn), apiKey })
       }
@@ -1058,6 +1175,56 @@ export class Connections {
     return false
   }
 
+  /** Non-reentrant helper for use INSIDE `this.serial(...)` (P4R3-7). */
+  private async containsAnySecretInLocked(
+    texts: readonly string[],
+    options?: { allowCachedFallbackOnLockedKeyring?: boolean },
+  ): Promise<boolean> {
+    const nonEmpty = texts.filter(Boolean)
+    if (!nonEmpty.length) return false
+    if (nonEmpty.some(t => this.containsActiveSecret(t))) return true
+    const remembered = this.listConnections().filter(c => c.state === 'active' && c.credential === 'remembered')
+    if (!remembered.length) return false
+    for (const conn of remembered) {
+      let current: ConnectionRecord
+      try {
+        current = this.storedConnection(conn.id)
+        if (current.state !== 'active' || current.credential !== 'remembered') continue
+      } catch {
+        continue
+      }
+      let apiKey: string | null
+      try {
+        apiKey = await this.readKeychainSecret(current)
+      } catch (err) {
+        if (
+          options?.allowCachedFallbackOnLockedKeyring &&
+          err instanceof Error &&
+          err.message === 'keyring_unavailable' &&
+          this.#loadedSecrets.has(current.id)
+        ) {
+          const cached = this.#loadedSecrets.get(current.id)
+          if (cached && nonEmpty.some(t => t.includes(cached))) return true
+          continue
+        }
+        throw err
+      }
+      try {
+        const check = this.storedConnection(current.id)
+        if (check.state !== 'active' || check.credential !== 'remembered') continue
+      } catch {
+        continue
+      }
+      if (!apiKey || !key.safeParse(apiKey).success) {
+        this.#loadedSecrets.delete(current.id)
+        continue
+      }
+      this.#loadedSecrets.set(current.id, apiKey)
+      if (nonEmpty.some(t => t.includes(apiKey))) return true
+    }
+    return nonEmpty.some(t => this.containsActiveSecret(t))
+  }
+
   /**
    * Checks `texts` against all active session keys, auth URLs, AND reads active remembered keychain
    * secrets fresh from the OS keychain so post-restart or externally rotated remembered credentials
@@ -1071,32 +1238,7 @@ export class Connections {
     if (nonEmpty.some(t => this.containsActiveSecret(t))) return true
     const remembered = this.listConnections().filter(c => c.state === 'active' && c.credential === 'remembered')
     if (!remembered.length) return false
-    return this.serial(async () => {
-      if (nonEmpty.some(t => this.containsActiveSecret(t))) return true
-      for (const conn of remembered) {
-        let current: ConnectionRecord
-        try {
-          current = this.storedConnection(conn.id)
-          if (current.state !== 'active' || current.credential !== 'remembered') continue
-        } catch {
-          continue
-        }
-        const apiKey = await this.readKeychainSecret(current)
-        try {
-          const check = this.storedConnection(current.id)
-          if (check.state !== 'active' || check.credential !== 'remembered') continue
-        } catch {
-          continue
-        }
-        if (!apiKey || !key.safeParse(apiKey).success) {
-          this.#loadedSecrets.delete(current.id)
-          continue
-        }
-        this.#loadedSecrets.set(current.id, apiKey)
-        if (nonEmpty.some(t => t.includes(apiKey))) return true
-      }
-      return nonEmpty.some(t => this.containsActiveSecret(t))
-    })
+    return this.serial(() => this.containsAnySecretInLocked(nonEmpty))
   }
 
   async containsAnySecret(text: string): Promise<boolean> {
@@ -1107,51 +1249,139 @@ export class Connections {
     if (conn.keyBinding === 'v1-model' && conn.legacyModel) {
       const acctV1 = this.accountV1(conn, conn.legacyModel)
       const val = await this.keyringByAccount(acctV1, e => e.getPassword())
-      return val ?? null
+      if (val) return val
+      const rawBase = this.storedRawBaseUrl(conn.id)
+      if (rawBase && rawBase !== conn.baseUrl) {
+        const rawVal = await this.keyringByAccount(
+          this.accountV1({ ...conn, baseUrl: rawBase }, conn.legacyModel),
+          e => e.getPassword(),
+        )
+        if (rawVal) return rawVal
+      }
+      return null
     }
-    const acctV2 = this.activeAccountForConnection(conn)
+    const gens = this.readKeychainGens()
+    const acctV2 = this.activeAccountForConnection(conn, gens)
     const val = await this.keyringByAccount(acctV2, e => e.getPassword())
-    return val ?? null
+    if (val) return val
+    const rawBase = this.storedRawBaseUrl(conn.id)
+    if (rawBase && rawBase !== conn.baseUrl) {
+      const rawVal = await this.keyringByAccount(
+        this.accountV2({ ...conn, baseUrl: rawBase }, gens[conn.id]),
+        e => e.getPassword(),
+      )
+      if (rawVal) return rawVal
+    }
+    return null
   }
 
   private async readAndMaybeRekeySecret(conn: ConnectionRecord): Promise<string> {
     if (conn.keyBinding === 'v1-model' && conn.legacyModel) {
       const acctV1 = this.accountV1(conn, conn.legacyModel)
-      const apiKey = await this.keyringByAccount(acctV1, e => e.getPassword())
+      let apiKey = await this.keyringByAccount(acctV1, e => e.getPassword())
+      let matchedV1Account = acctV1
+      if (!apiKey) {
+        const rawBase = this.storedRawBaseUrl(conn.id)
+        if (rawBase && rawBase !== conn.baseUrl) {
+          const rawV1 = this.accountV1({ ...conn, baseUrl: rawBase }, conn.legacyModel)
+          apiKey = await this.keyringByAccount(rawV1, e => e.getPassword())
+          if (apiKey) matchedV1Account = rawV1
+        }
+      }
       if (!apiKey || !key.safeParse(apiKey).success) throw Error('credential_missing')
-      // Lazy re-key from legacy v1-model account to connection-scoped v2 account on successful load.
+      // P4R3-9: Journal lazy v1->v2 migration BEFORE writing v2, record old v1 in keychainPendingDelete
+      // atomically with the keyBinding switch, and roll back / retain pending cleanup on any failure.
       const acctV2 = this.accountV2(conn)
+      const useJournal = this.hasPreferenceTable()
+      if (useJournal) {
+        try {
+          this.write(() => {
+            this.writePendingKeychainStagesInTx([...this.readPendingKeychainStages(), acctV2])
+          })
+        } catch {
+          // If journal cannot be recorded, skip lazy re-keying and return the valid v1 key.
+          return apiKey
+        }
+      }
+      let committed = false
       try {
         await this.keyringByAccount(acctV2, e => e.setPassword(apiKey))
-        this.write(() =>
-          this.q.db
+        const changed = this.write(() => {
+          const res = this.q.db
             .prepare("UPDATE connection SET keyBinding='v2' WHERE profile=? AND id=? AND state='active' AND keyBinding='v1-model'")
-            .run(this.profile, conn.id),
-        )
-        await this.keyringByAccount(acctV1, e => e.deleteCredential()).catch(() => {})
+            .run(this.profile, conn.id)
+          if (useJournal) {
+            this.writePendingKeychainStagesInTx(this.readPendingKeychainStages().filter(a => a !== acctV2))
+            if (res.changes) {
+              const obsoleteV1 = matchedV1Account === acctV1 ? [acctV1] : [acctV1, matchedV1Account]
+              this.writePendingKeychainDeletesInTx([...this.readPendingKeychainDeletes(), ...obsoleteV1])
+            }
+          }
+          return res.changes
+        })
+        if (changed) {
+          committed = true
+        } else {
+          throw Error('connection_changed')
+        }
       } catch {
-        // Keep v1-model intact if lazy re-key cannot write yet; the loaded key is still valid.
+        if (!committed) {
+          let rolledBack = false
+          try {
+            await this.keyringByAccount(acctV2, e => e.deleteCredential())
+            rolledBack = true
+          } catch { /* retain durable cleanup record below */ }
+          if (useJournal) {
+            try {
+              this.write(() => {
+                this.writePendingKeychainStagesInTx(this.readPendingKeychainStages().filter(a => a !== acctV2))
+                if (!rolledBack) {
+                  this.writePendingKeychainDeletesInTx([...this.readPendingKeychainDeletes(), acctV2])
+                }
+              })
+            } catch { /* best-effort record */ }
+          }
+        }
+        return apiKey
       }
+      // Best-effort post-commit deletion of v1; if it fails, acctV1 is already durably in keychainPendingDelete!
+      try {
+        const obsoleteV1 = matchedV1Account === acctV1 ? [acctV1] : [acctV1, matchedV1Account]
+        const deletedV1 = new Set<string>()
+        for (const oldAcct of obsoleteV1) {
+          try {
+            await this.keyringByAccount(oldAcct, e => e.deleteCredential())
+            deletedV1.add(oldAcct)
+          } catch { /* remains in keychainPendingDelete */ }
+        }
+        if (useJournal && deletedV1.size > 0) {
+          this.write(() => {
+            this.writePendingKeychainDeletesInTx(
+              this.readPendingKeychainDeletes().filter(a => !deletedV1.has(a)),
+            )
+          })
+        }
+      } catch { /* remains in keychainPendingDelete */ }
       return apiKey
     }
-    const apiKey = await this.keyringByAccount(this.activeAccountForConnection(conn), e => e.getPassword())
+    const gens = this.readKeychainGens()
+    let apiKey = await this.keyringByAccount(this.activeAccountForConnection(conn, gens), e => e.getPassword())
+    if (!apiKey) {
+      const rawBase = this.storedRawBaseUrl(conn.id)
+      if (rawBase && rawBase !== conn.baseUrl) {
+        apiKey = await this.keyringByAccount(
+          this.accountV2({ ...conn, baseUrl: rawBase }, gens[conn.id]),
+          e => e.getPassword(),
+        )
+      }
+    }
     if (!apiKey || !key.safeParse(apiKey).success) throw Error('credential_missing')
     return apiKey
   }
 
   private async deleteStoredKeychainCredentials(conn: ConnectionRecord, gens?: Record<string, string>): Promise<void> {
-    const gen = (gens ?? this.readKeychainGens())[conn.id]
-    if (conn.keyBinding === 'v1-model' && conn.legacyModel) {
-      await this.keyringByAccount(this.accountV1(conn, conn.legacyModel), e => e.deleteCredential())
-      // Also clean up any partial v2 entry if a previous re-key crashed mid-flight.
-      await this.keyringByAccount(this.accountV2(conn, gen), e => e.deleteCredential())
-      if (gen) await this.keyringByAccount(this.accountV2(conn), e => e.deleteCredential())
-      return
-    }
-    await this.keyringByAccount(this.accountV2(conn, gen), e => e.deleteCredential())
-    if (gen) await this.keyringByAccount(this.accountV2(conn), e => e.deleteCredential())
-    if (conn.legacyModel) {
-      await this.keyringByAccount(this.accountV1(conn, conn.legacyModel), e => e.deleteCredential())
+    for (const acct of this.allCandidateKeychainAccounts(conn, gens)) {
+      await this.keyringByAccount(acct, e => e.deleteCredential())
     }
   }
 
@@ -1462,6 +1692,13 @@ export class Connections {
           { provider: item.provider, baseUrl: item.baseUrl, apiKey: typed?.apiKey },
           item.hasKey,
         )
+        // P4R3-10: Verify canonical URL round-trip idempotence BEFORE staging credentials or committing SQLite!
+        if (
+          connectionDestination({ provider: item.provider, baseUrl: canonicalBase, apiKey: typed?.apiKey }, item.hasKey) !==
+          canonicalBase
+        ) {
+          throw Error('invalid_connection')
+        }
         if (containsBatchOrActiveSecret(canonicalBase)) throw Error('secret_in_message')
         const baseUrlChanged = Boolean(existing && existing.baseUrl !== canonicalBase)
 
@@ -1547,6 +1784,26 @@ export class Connections {
         plannedRouteByRole[roleName] = rec
       }
 
+      // P4R3-7: Freshly screen all submitted names, raw/canonical URLs, and route modelIds against
+      // ALL active session + freshly read OS keychain secrets INSIDE `this.serial(...)` before staging.
+      const applyTextsToScreen: string[] = []
+      for (const p of planned) {
+        applyTextsToScreen.push(p.name, p.baseUrl)
+      }
+      for (const item of input.connections) {
+        if (item.baseUrl) applyTextsToScreen.push(item.baseUrl)
+      }
+      for (const r of plannedRoutes) {
+        applyTextsToScreen.push(r.modelId)
+      }
+      if (await this.containsAnySecretInLocked(applyTextsToScreen)) {
+        throw Error('secret_in_message')
+      }
+
+      // P4R3-14: Validate caller settings (e.g. Catalog budgets) against the FINAL planned route limits
+      // BEFORE staging any keychain credentials or committing SQLite!
+      input.validatePlannedRoutes?.(plannedRouteByRole)
+
       // Identify removed connections (present in DB, absent in submitted list).
       const removedConns = existingAll.filter(c => !submittedIds.has(c.id))
       const changedConnectionIds: string[] = []
@@ -1611,26 +1868,24 @@ export class Connections {
         })
       }
 
-      // Collect obsolete remembered accounts to clean up AFTER the single atomic SQLite commit.
+      // Collect ALL obsolete remembered account aliases (including legacy v1, ungenerated v2, and
+      // any pre-canonicalization raw baseUrl aliases) to clean up AFTER the single atomic SQLite commit (P4R3-9, P4R3-10).
       const obsoleteAccounts: string[] = []
       const removedAccountsById = new Map<string, string[]>()
       for (const p of planned) {
-        if (p.existing && p.existing.credential === 'remembered' && (p.newKey !== undefined || p.dropExistingKey || p.credential !== 'remembered')) {
-          const oldAcct = this.activeAccountForConnection(p.existing, currentGens)
-          if (oldAcct !== p.stagedAccount) obsoleteAccounts.push(oldAcct)
-          if (p.existing.keyBinding === 'v1-model' && p.existing.legacyModel) {
-            const baseV2 = this.accountV2(p.existing, currentGens[p.existing.id])
-            if (baseV2 !== p.stagedAccount) obsoleteAccounts.push(baseV2)
+        if (
+          p.existing &&
+          p.existing.credential === 'remembered' &&
+          (p.newKey !== undefined || p.dropExistingKey || p.credential !== 'remembered')
+        ) {
+          for (const acct of this.allCandidateKeychainAccounts(p.existing, currentGens)) {
+            if (acct !== p.stagedAccount) obsoleteAccounts.push(acct)
           }
         }
       }
       for (const removed of removedConns) {
         if (removed.credential === 'remembered') {
-          const accts = [this.activeAccountForConnection(removed, currentGens)]
-          const gen = currentGens[removed.id]
-          if (gen) accts.push(this.accountV2(removed))
-          if (removed.legacyModel) accts.push(this.accountV1(removed, removed.legacyModel))
-          const unique = [...new Set(accts)]
+          const unique = this.allCandidateKeychainAccounts(removed, currentGens)
           removedAccountsById.set(removed.id, unique)
           obsoleteAccounts.push(...unique)
         }
@@ -1646,13 +1901,15 @@ export class Connections {
         delete nextGens[removed.id]
       }
 
-      const writtenStagedAccounts: string[] = []
+      const attemptedStagedAccounts: string[] = []
       const preallocatedSet = new Set(preallocatedStagedAccounts)
       try {
         for (const p of planned) {
           if (p.newKey?.remember && p.stagedAccount) {
+            // P4R3-8: Record BEFORE calling setPassword() so an ambiguous write (stores then rejects)
+            // is ALWAYS rolled back and never loses its durable recovery record.
+            attemptedStagedAccounts.push(p.stagedAccount)
             await this.keyringByAccount(p.stagedAccount, e => e.setPassword(p.newKey!.apiKey))
-            writtenStagedAccounts.push(p.stagedAccount)
           }
         }
 
@@ -1710,11 +1967,18 @@ export class Connections {
           input.onCommitInTx?.()
         })
       } catch (err) {
-        // Roll back ALL newly staged keychain entries (covering both staging failures AND SQLite commit failures — P4R2-8)!
+        // P4R2-8 + P4R3-8: Roll back EVERY attempted staged keychain entry (including one whose setPassword
+        // rejected ambiguously!) and retain durable cleanup records for any entry not confirmed deleted.
         const failedDeletes: string[] = []
-        for (const acct of writtenStagedAccounts) {
+        const confirmedCleared = new Set<string>()
+        const attemptedSet = new Set(attemptedStagedAccounts)
+        for (const acct of preallocatedStagedAccounts) {
+          if (!attemptedSet.has(acct)) confirmedCleared.add(acct)
+        }
+        for (const acct of attemptedStagedAccounts) {
           try {
             await this.keyringByAccount(acct, e => e.deleteCredential())
+            confirmedCleared.add(acct)
           } catch {
             failedDeletes.push(acct)
           }
@@ -1722,7 +1986,7 @@ export class Connections {
         if (useGenerationBindings && preallocatedStagedAccounts.length > 0) {
           try {
             this.write(() => {
-              const remainingStages = this.readPendingKeychainStages().filter(a => !preallocatedSet.has(a))
+              const remainingStages = this.readPendingKeychainStages().filter(a => !confirmedCleared.has(a))
               this.writePendingKeychainStagesInTx(remainingStages)
               if (failedDeletes.length > 0) {
                 this.writePendingKeychainDeletesInTx([...this.readPendingKeychainDeletes(), ...failedDeletes])

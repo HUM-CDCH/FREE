@@ -45,6 +45,8 @@ const {
   NewConnection,
   RoleAssignmentsSection,
   SavedConnectionsSection,
+  hasSeparateReasoningRoute,
+  saveAndAssignConnection,
 } = await import('../ui/Connections.tsx')
 const { createDesktopBatchApi } = await import('../ui/desktopBatchApi.ts')
 const {
@@ -1720,6 +1722,209 @@ test('P4R2-20 & P4R2-21: model-less Restore session uses connectionId and retain
     assert.equal(codexRefreshes, 1)
   } finally {
     await act(async () => { root.unmount() })
+    dom.cleanup()
+  }
+})
+
+test('P4R3-10 & P4R3-15: idempotent RFC 3986 URL canonicalization and Setup saveAndAssignConnection preserves separate Reasoning', async () => {
+  // P4R3-10: Lowercase UTF-8 percent-hex and unreserved percent-escapes canonicalize idempotently and pass validation.
+  const cafeLower = 'https://example.test/caf%c3%a9/v1'
+  const cafeCanon = normalizeDesktopBaseUrl('openai-compatible', cafeLower)
+  assert.equal(cafeCanon, 'https://example.test/caf%C3%A9/v1')
+  assert.equal(normalizeDesktopBaseUrl('openai-compatible', cafeCanon), cafeCanon)
+  assert.equal(normalizeDesktopBaseUrl('openai-compatible', 'https://example.test/café/v1'), cafeCanon)
+  assert.equal(desktopBaseUrlIssue('openai-compatible', cafeLower), null)
+
+  const dashEscaped = 'https://example.test/gate%2Dway/v1'
+  const dashCanon = normalizeDesktopBaseUrl('openai-compatible', dashEscaped)
+  assert.equal(dashCanon, 'https://example.test/gate-way/v1')
+  assert.equal(normalizeDesktopBaseUrl('openai-compatible', dashCanon), dashCanon)
+  assert.equal(desktopBaseUrlIssue('openai-compatible', dashEscaped), null)
+
+  // P4R3-15: With separate Fields=A and Reasoning=B, adding connection C in Setup must NOT call assign({ extract: C }).
+  const fieldsA: Target = { ...TARGET_FIELDS, model: 'gpt-5-fields' }
+  const reasoningB: Target = { ...TARGET_ALT, model: 'o3-reasoning' }
+  const addedC: Target = {
+    id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+    provider: 'openai',
+    model: 'gpt-5-new',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'session',
+    contextTokens: 128_000,
+    maxTokens: 16_000,
+  }
+  assert.equal(hasSeparateReasoningRoute({ fields: fieldsA, extract: fieldsA, reasoning: reasoningB }), true)
+  assert.equal(hasSeparateReasoningRoute({ fields: fieldsA, extract: fieldsA, reasoning: fieldsA }), false)
+
+  const callsAllAssigned: Array<{ method: string; params: Record<string, unknown> }> = []
+  await saveAndAssignConnection(
+    async <T,>(method: string, params: object = {}) => {
+      callsAllAssigned.push({ method, params: params as Record<string, unknown> })
+      return addedC as unknown as T
+    },
+    { provider: 'openai', model: 'gpt-5-new', apiKey: 'sk-test', remember: false },
+    { fields: fieldsA, extract: fieldsA, reasoning: reasoningB, chat: fieldsA, schema: fieldsA },
+  )
+  assert.deepEqual(
+    callsAllAssigned.map(c => c.method),
+    ['addConnection'],
+    'When chat & schema are set and separate Reasoning exists, saveAndAssignConnection must not overwrite extract',
+  )
+
+  const callsUnsetChat: Array<{ method: string; params: Record<string, unknown> }> = []
+  await saveAndAssignConnection(
+    async <T,>(method: string, params: object = {}) => {
+      callsUnsetChat.push({ method, params: params as Record<string, unknown> })
+      return addedC as unknown as T
+    },
+    { provider: 'openai', model: 'gpt-5-new', apiKey: 'sk-test', remember: false },
+    { fields: fieldsA, extract: fieldsA, reasoning: reasoningB, chat: undefined, schema: undefined },
+  )
+  assert.equal(callsUnsetChat.length, 2)
+  assert.deepEqual(callsUnsetChat[1]!.params, { chat: addedC.id, schema: addedC.id })
+})
+
+test('P4R3-16: editor-scope Codex monitor refreshes ALL Codex connections across tab switches and shared-account sign-out', async () => {
+  const dom = await setupJsdom()
+  dom.trapFetchAndStorage()
+  setDefaultProviderConfigApiForbidden(true)
+
+  const CODEX_A = '55555555-5555-4555-8555-555555555501'
+  const CODEX_B = '55555555-5555-4555-8555-555555555502'
+  let codexAuthState: 'unauthenticated' | 'pending' | 'authenticated' = 'unauthenticated'
+  const probedIds: string[] = []
+  const codexRuntimeReady = {
+    supported: true,
+    state: 'ready' as const,
+    installedVersion: '0.1.0',
+    latestVersion: '0.1.0',
+    partialBytes: 0,
+    offer: null,
+    operation: null,
+  }
+  const base = makeBaseLoadPayload()
+  const twoCodexLoad = {
+    ...base,
+    config: {
+      ...base.config,
+      connections: [
+        { id: CODEX_A, name: 'Codex Work', provider: 'codex-cli' as const, baseUrl: null, hasKey: false },
+        { id: CODEX_B, name: 'Codex Lab', provider: 'codex-cli' as const, baseUrl: null, hasKey: false },
+      ],
+      routes: { interaction: null, schemaSuggestion: null },
+      extractionModels: {},
+    },
+    keyStates: {},
+    codexRuntime: codexRuntimeReady,
+  }
+
+  const invoke = async <T,>(method: string, params: object = {}): Promise<T> => {
+    if (method === 'providerConfigLoad') return twoCodexLoad as unknown as T
+    if (method === 'providerConfigProbe') {
+      const conn = (params as { connection: ModelConnection }).connection
+      probedIds.push(conn.id)
+      if (codexAuthState === 'authenticated') {
+        return {
+          checkedAt: '2026-12-18T12:00:00Z',
+          status: 'connected',
+          message: 'Connected',
+          catalog: [{ id: 'gpt-5.3-codex', label: 'gpt-5.3-codex' }],
+        } as unknown as T
+      }
+      return {
+        checkedAt: '2026-12-18T12:00:00Z',
+        status: 'authentication_failed',
+        message: 'Sign in with Codex.',
+        catalog: [],
+      } as unknown as T
+    }
+    if (method === 'codexAuthStatus') return { state: codexAuthState } as unknown as T
+    if (method === 'codexLoginStart') {
+      codexAuthState = 'pending'
+      return { loginId: 'login-r3', authUrl: 'https://auth.openai.com/device' } as unknown as T
+    }
+    if (method === 'openCodexLoginUrl') return null as T
+    if (method === 'codexLogout') {
+      codexAuthState = 'unauthenticated'
+      return { state: 'unauthenticated' } as unknown as T
+    }
+    throw new Error(`Unexpected IPC: ${method}`)
+  }
+
+  const providerConfigApi = createDesktopProviderConfigApi(invoke, {
+    renderCodexRuntime: (_conn, initialRuntime, context) =>
+      React.createElement(CodexProviderRuntimePanel, {
+        initialRuntime,
+        invoke,
+        onRefreshModels: context?.onRefreshModels,
+        onAuthStateObserved: context?.onAuthStateObserved,
+      }),
+  })
+  const ws = makeWorkspace({ codexRuntime: codexRuntimeReady as never })
+  const root = dom.createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: ws,
+              work: async () => true,
+              busy: '',
+              error: '',
+              notice: '',
+              connect: () => {},
+            },
+          },
+          React.createElement(
+            ProviderConfigApiProvider,
+            { api: providerConfigApi },
+            React.createElement(Connections, { onClose: () => {} }),
+          ),
+        ),
+      )
+    })
+    await flushTicks(8)
+    assert.ok(probedIds.includes(CODEX_A) && probedIds.includes(CODEX_B))
+
+    // Switch to Connections tab and start Codex sign-in.
+    const connectionsTab = [...dom.container.querySelectorAll('button[role="tab"]')].find(b => b.textContent?.includes('Connections')) as HTMLButtonElement
+    const modelsTab = [...dom.container.querySelectorAll('button[role="tab"]')].find(b => b.textContent?.trim() === 'Models') as HTMLButtonElement
+    await act(async () => { connectionsTab.click() })
+    await flushTicks(6)
+    const signInBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('Sign in with Codex')) as HTMLButtonElement
+    assert.ok(signInBtn)
+    await act(async () => { signInBtn.click() })
+    await flushTicks(4)
+
+    // Switch back to Models tab while browser login is still pending (unmounting CodexProviderRuntimePanel!).
+    await act(async () => { modelsTab.click() })
+    await flushTicks(4)
+    probedIds.length = 0
+
+    // Browser auth completes while researcher is on Models tab!
+    codexAuthState = 'authenticated'
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 1150))
+    })
+    await flushTicks(8)
+    assert.ok(probedIds.includes(CODEX_A), 'Editor-scope monitor must refresh Codex Work while on Models tab')
+    assert.ok(probedIds.includes(CODEX_B), 'Editor-scope monitor must refresh Codex Lab too (shared Codex account)')
+
+    // Switch back to Connections tab and sign out on Codex Work -> BOTH Codex Work AND Codex Lab must invalidate & re-probe!
+    await act(async () => { connectionsTab.click() })
+    await flushTicks(6)
+    probedIds.length = 0
+    const signOutBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('Sign out')) as HTMLButtonElement
+    assert.ok(signOutBtn)
+    await act(async () => { signOutBtn.click() })
+    await flushTicks(6)
+    assert.ok(probedIds.includes(CODEX_A), 'Sign out must re-probe Codex Work')
+    assert.ok(probedIds.includes(CODEX_B), 'Sign out must re-probe Codex Lab so stale models are never retained')
+  } finally {
+    await act(async () => { root.unmount() })
+    setDefaultProviderConfigApiForbidden(false)
     dom.cleanup()
   }
 })

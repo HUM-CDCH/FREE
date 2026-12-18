@@ -67,6 +67,7 @@ import Review, {
   type ReviewFlushHandle,
 } from './Review.tsx'
 import {
+  assignedReasoningTarget,
   assignedTarget,
   blockedReasoningDestinationReason,
   destination,
@@ -1032,6 +1033,7 @@ export default function Inspector({
       getChatTarget: () => assignedTarget(dataRef.current, 'chat'),
       getSchemaTarget: () => assignedTarget(dataRef.current, 'schema'),
       getExtractTarget: () => assignedTarget(dataRef.current, 'extract'),
+      getReasoningTarget: () => assignedReasoningTarget(dataRef.current),
     }),
     [projectId, schema],
   )

@@ -700,26 +700,37 @@ export class Queue {
     })
   }
 
-  /** Merge committed non-truncated answers across ALL prior selections up to `upToVersion` (newest answer per key wins). */
-  allPriorAnswers(id: string, upToVersion: number, excludeSelection?: string): Packet['answers'] {
+  /**
+   * Merge committed non-truncated answers across prior selections up to `upToVersion` (newest answer per key wins).
+   * When `afterVersion` is specified, includes ONLY checkpoints committed strictly after `afterVersion`
+   * (used by P4R3-12 to separate post-adoption answers from pre-adoption excluded answers).
+   */
+  allPriorAnswers(
+    id: string,
+    upToVersion: number,
+    excludeSelection?: string,
+    afterVersion?: number,
+  ): Packet['answers'] {
     if (upToVersion <= 0) return {}
+    if (afterVersion !== undefined && upToVersion <= afterVersion) return {}
+    const minVer = afterVersion ?? 0
     const rows = excludeSelection
       ? this.db
           .prepare(
             `SELECT max(version) AS ver FROM checkpoint
-             WHERE job=? AND version<=? AND selection<>?
+             WHERE job=? AND version>? AND version<=? AND selection<>?
              GROUP BY selection
              ORDER BY ver ASC`,
           )
-          .all(id, upToVersion, excludeSelection)
+          .all(id, minVer, upToVersion, excludeSelection)
       : this.db
           .prepare(
             `SELECT max(version) AS ver FROM checkpoint
-             WHERE job=? AND version<=?
+             WHERE job=? AND version>? AND version<=?
              GROUP BY selection
              ORDER BY ver ASC`,
           )
-          .all(id, upToVersion)
+          .all(id, minVer, upToVersion)
     const merged: Packet['answers'] = Object.create(null)
     for (const row of rows) {
       const packet = this.latest(id, Number(row.ver))

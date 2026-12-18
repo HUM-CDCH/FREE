@@ -1116,3 +1116,201 @@ test('P4-16 E2E: legacy v2 single-target -> v3 dual-target -> v3 shared-target p
   const fieldsCallsRun3 = obs3.filter((o) => o.stage !== 'discovery').length
   assert.equal(fieldsCallsRun3, 2, `run 3 MUST reuse the 1 already-committed v3 fields answer on B (expected 2 remaining, got ${fieldsCallsRun3})`)
 })
+
+test('P4R3-12 E2E: selective reprocessing preserves freshly committed post-adoption Fields answer across Reasoning-only target switch while still bypassing pre-adoption excluded answers', async (t) => {
+  if (!existsSync(pythonExe) || !existsSync(readerScript)) {
+    t.skip('FREE_PYTHON or apps/parsing_service/.venv python not found')
+    return
+  }
+
+  const root = mkdtempSync(join(tmpdir(), 'free-p4r3-12-e2e-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const sourceDir = join(root, 'source')
+  const { gen, sourceSha256, digest } = buildRealRunDir(sourceDir)
+
+  const titleNode = { id: 'f-title', name: 'title', type: 'string' as const, description: 'Document title' }
+  const articleSchema = {
+    recordScope: 'document' as const,
+    recordDescription: 'Article',
+    schemaNodes: [titleNode],
+  }
+
+  let fieldsVersion = 1
+  const serverFields = await startOpenAiMockServer(t, ({ schema }) =>
+    answerRealArticleRequest({ stage: 'fields', schema }, fieldsVersion === 1 ? 'Atlante' : 'Atlante v2 Fresh'),
+  )
+  const serverReasonA = await startOpenAiMockServer(t, ({ schema }) =>
+    answerRealArticleRequest({ stage: 'grounding', schema }, 'Atlante'),
+  )
+  const serverReasonB = await startOpenAiMockServer(t, ({ schema }) =>
+    answerRealArticleRequest({ stage: 'grounding', schema }, 'Atlante v2 Fresh'),
+  )
+
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  migrate(db)
+  const q = new Queue(db)
+  new Reviews(q)
+  const source = {
+    id: randomUUID(),
+    documentId: randomUUID(),
+    projectId: randomUUID(),
+    name: 'article.pdf',
+    createdAt: new Date().toISOString(),
+    pageCount: 1,
+    generation: gen,
+    sha256: sourceSha256,
+    digest,
+    info: { incompletePages: [] },
+    pdf: '',
+    runDir: sourceDir,
+  }
+  const makeTarget = (url: string, model: string) => ({
+    id: randomUUID(),
+    provider: 'openai-compatible' as const,
+    model,
+    baseUrl: url,
+    contextTokens: 128_000,
+    maxTokens: 4096,
+    credential: 'none' as const,
+  })
+  const targetFields = makeTarget(serverFields.baseUrl, 'fields-model')
+  const targetReasonA = makeTarget(serverReasonA.baseUrl, 'reason-a')
+  const targetReasonB = makeTarget(serverReasonB.baseUrl, 'reason-b')
+  const cfgOf = (tg: ReturnType<typeof makeTarget>): ModelConfig => ({
+    providerId: 'openai-compatible',
+    id: tg.model,
+    baseUrl: tg.baseUrl,
+    contextTokens: tg.contextTokens,
+    maxTokens: tg.maxTokens,
+  })
+  const schemaRevisionId = randomUUID()
+  const baseInputs = {
+    projectId: source.projectId,
+    sourceRevisionId: source.id,
+    documentId: source.documentId,
+    sourceName: source.name,
+    sourceSha256,
+    sourceDigest: digest,
+    generation: gen,
+    incompletePages: [],
+    schemaRevisionId,
+    schema: articleSchema,
+    strategy: 'ARTICLE' as const,
+    options: {
+      strategy: 'article',
+      article: {
+        context: 'full',
+        context_tokens: 12288,
+        overlap_passages: 0,
+        grounding: 'semantic',
+        grounding_overflow: 'windows',
+        reading: 'source_spans',
+        document_overflow: 'batches',
+        batches_version: 2,
+      },
+    },
+    catalogConcurrency: 1,
+    mode: 'single' as const,
+    requestDigest: sha256('p4r3-12-e2e'),
+    replayKeyVersion: 3,
+  }
+
+  async function runOnce(
+    claimed: ReturnType<Queue['claim']>,
+    fieldsCfg: ModelConfig,
+    reasonCfg: ModelConfig,
+    onCallDone?: (role: string, stage: string, handle: ReturnType<typeof start>) => void,
+  ) {
+    assert.ok(claimed)
+    const obs: Array<{ role: string; stage: string; model: string }> = []
+    let handle!: ReturnType<typeof start>
+    handle = start(
+      q,
+      claimed,
+      source,
+      async (callRole) => {
+        const effectiveRole = callRole ?? 'fields'
+        const cfg = effectiveRole === 'reasoning' ? reasonCfg : fieldsCfg
+        return async (req, sig) => {
+          obs.push({ role: effectiveRole, stage: req.stage, model: cfg.id })
+          const res = await complete(cfg, req, sig)
+          onCallDone?.(effectiveRole, req.stage, handle)
+          return res
+        }
+      },
+      spawnRealReader(),
+      validator(source, q),
+    )
+    await handle.finished
+    return obs
+  }
+
+  // Run 1 (v1): Complete initial extraction with Fields + Reason A (grounding).
+  const job = q.admit('p4r3-12-article', {
+    ...baseInputs,
+    selectionId: randomUUID(),
+    model: targetFields.model,
+    target: targetFields,
+    reasoningTarget: targetReasonA,
+  })
+  const obs1 = await runOnce(q.claim(), cfgOf(targetFields), cfgOf(targetReasonA))
+  assert.equal(q.get(job.id).state, 'complete', `Run 1 failed: ${q.get(job.id).error}`)
+  assert.ok(obs1.some((o) => o.role === 'fields'), 'Run 1 must invoke fields')
+  assert.ok(obs1.some((o) => o.role === 'reasoning'), 'Run 1 must invoke reasoning (grounding)')
+  const v1 = q.latest(job.id)!
+  const titleVal = v1.snapshot.values.find((v: any) => v.fieldId === 'f-title')
+  assert.ok(titleVal)
+  const v1Ver = q.get(job.id).version
+
+  // Adopt selective reprocessing of `title` against historicalSnapshot = v1Ver!
+  const sel2Id = randomUUID()
+  const staged = q.stageSelection(job.id, q.get(job.id).controlVersion, {
+    ...q.get(job.id).inputs,
+    selectionId: sel2Id,
+  })
+  const adopted = q.adoptSelection(job.id, staged.controlVersion, sel2Id, [titleVal.id])
+  q.durableCommand(job.id, { id: randomUUID(), expectedVersion: adopted.controlVersion, action: 'resume' })
+
+  // Run 2 (v2): Commit ONLY the fresh post-adoption Fields answer for `title`, then PAUSE before Reasoning!
+  fieldsVersion = 2
+  let pausedAfterFields = false
+  const obs2 = await runOnce(q.claim(), cfgOf(targetFields), cfgOf(targetReasonA), (role, _stage, handle) => {
+    if (role === 'fields' && !pausedAfterFields) {
+      pausedAfterFields = true
+      q.command(job.id, 'PAUSE')
+      handle.control('PAUSE')
+    }
+  })
+  assert.equal(q.get(job.id).state, 'paused')
+  assert.ok(obs2.some((o) => o.role === 'fields'), 'Run 2 must regenerate excluded Fields answer')
+  const v2Ver = q.get(job.id).version
+  assert.ok(v2Ver > v1Ver, 'Run 2 must have committed post-adoption checkpoint v2 > historicalSnapshot')
+
+  // Resume creating S3 by switching ONLY Reasoning (Reason A -> Reason B), keeping Fields identical!
+  const sel3Id = randomUUID()
+  const nextInputs = {
+    ...q.get(job.id).inputs,
+    selectionId: sel3Id,
+    reasoningTarget: targetReasonB,
+    replayKeyVersion: 3,
+  }
+  q.resume(job.id, nextInputs, true)
+  const postMap = q.allPriorAnswers(job.id, v2Ver, sel3Id, v1Ver)
+  assert.ok(Object.keys(postMap).length >= 1, 'post_adoption_answers must hold freshly committed v2 Fields answer')
+
+  // Run 3 (S3): Real worker.ts sends `post_adoption_answers` to real reader.py ->
+  // ZERO extra Fields calls (v2 fresh Fields answer reused!), Reasoning runs on Reason B, final title = 'Atlante v2 Fresh'!
+  const fieldsHitsBeforeRun3 = serverFields.hits.length
+  const obs3 = await runOnce(q.claim(), cfgOf(targetFields), cfgOf(targetReasonB))
+  assert.equal(q.get(job.id).state, 'complete', `Run 3 failed: ${q.get(job.id).error}`)
+  assert.equal(
+    serverFields.hits.length - fieldsHitsBeforeRun3,
+    0,
+    `P4R3-12: Run 3 MUST reuse freshly committed post-adoption Fields answer (0 Fields re-billed), obs3=${JSON.stringify(obs3)}`,
+  )
+  assert.ok(obs3.some((o) => o.role === 'reasoning' && o.model === 'reason-b'), 'Run 3 must run Reasoning on Reason B')
+  const finalSnap = q.latest(job.id)!
+  const finalTitle = finalSnap.snapshot.values.find((v: any) => v.fieldId === 'f-title')
+  assert.equal(finalTitle?.modelValue, 'Atlante v2 Fresh')
+})

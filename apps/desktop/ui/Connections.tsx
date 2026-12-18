@@ -473,18 +473,35 @@ export async function fetchHttpModels(
   }
 }
 
+export function hasSeparateReasoningRoute(
+  existingRoles?: Partial<Record<Role | 'fields' | 'reasoning', Target | undefined>>,
+): boolean {
+  if (!existingRoles) return false
+  const fieldsTarget = existingRoles.fields ?? existingRoles.extract
+  const reasoningTarget = existingRoles.reasoning
+  return Boolean(
+    reasoningTarget &&
+      (!fieldsTarget ||
+        reasoningTarget.id !== fieldsTarget.id ||
+        reasoningTarget.model !== fieldsTarget.model),
+  )
+}
+
 export async function saveAndAssignConnection(
   invoke: Invoke,
   spec: Spec,
-  existingRoles?: Partial<Record<Role, Target | undefined>>,
+  existingRoles?: Partial<Record<Role | 'fields' | 'reasoning', Target | undefined>>,
 ): Promise<Target> {
   const target = await invoke<Target>('addConnection', spec)
+  const preserveSeparateReasoning = hasSeparateReasoningRoute(existingRoles)
   const assignment: Partial<Record<Role, string>> = {
-    extract: target.id,
+    ...(!preserveSeparateReasoning ? { extract: target.id } : {}),
     ...(!existingRoles?.chat ? { chat: target.id } : {}),
     ...(!existingRoles?.schema ? { schema: target.id } : {}),
   }
-  await invoke('assign', assignment)
+  if (Object.keys(assignment).length > 0) {
+    await invoke('assign', assignment)
+  }
   return target
 }
 
@@ -1684,7 +1701,11 @@ export function NewConnection({
     </>}
     <div className="flex flex-wrap items-center gap-2">
       <Button type="submit" form={formId} variant="positive" disabled={!submitEnabled || !!busy}>{submitLabel}</Button>
-      <p>Saving sets this model for extraction, and for chat and template suggestions if unset.</p>
+      <p>
+        {hasSeparateReasoningRoute(data.roles)
+          ? 'Saving adds this connection without overwriting your separate Extraction and Reasoning routes. Manage extraction routes in Configure models.'
+          : 'Saving sets this model for extraction, and for chat and template suggestions if unset.'}
+      </p>
     </div>
   </div>
 }
@@ -1695,12 +1716,7 @@ export function RoleAssignmentsSection() {
   if (!connections.length) return null
   const fieldsTarget = assigned.fields ?? assigned.extract
   const reasoningTarget = assigned.reasoning
-  const hasSeparateReasoning = Boolean(
-    reasoningTarget &&
-      (!fieldsTarget ||
-        reasoningTarget.id !== fieldsTarget.id ||
-        reasoningTarget.model !== fieldsTarget.model),
-  )
+  const hasSeparateReasoning = hasSeparateReasoningRoute(assigned)
   const assign = (changes: Partial<Record<Role, string | null>>) =>
     work('Updating models…', () => call('assign', changes))
   return (
@@ -1871,10 +1887,12 @@ export function CodexProviderRuntimePanel({
   initialRuntime = null,
   invoke = call,
   onRefreshModels,
+  onAuthStateObserved,
 }: {
   initialRuntime?: CodexRuntimeSnapshot | null
   invoke?: Invoke
   onRefreshModels?: () => void
+  onAuthStateObserved?: (status: CodexAuthStatus) => void
 } = {}) {
   const session = useSession()
   const codexRuntime = session?.data?.codexRuntime ?? initialRuntime
@@ -1891,6 +1909,8 @@ export function CodexProviderRuntimePanel({
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const onRefreshModelsRef = useRef(onRefreshModels)
   onRefreshModelsRef.current = onRefreshModels
+  const onAuthStateObservedRef = useRef(onAuthStateObserved)
+  onAuthStateObservedRef.current = onAuthStateObserved
   const prevRuntimeReadyRef = useRef(codexRuntimeReady)
 
   useEffect(() => {
@@ -1906,9 +1926,11 @@ export function CodexProviderRuntimePanel({
     prevRuntimeReadyRef.current = codexRuntimeReady
     if (!codexRuntimeReady) {
       authGenRef.current += 1
-      setCodexAuth({ state: 'not_installed' })
+      const next: CodexAuthStatus = { state: 'not_installed' }
+      setCodexAuth(next)
       setAuthBusy(false)
-      if (wasReady) onRefreshModelsRef.current?.()
+      onAuthStateObservedRef.current?.(next)
+      if (wasReady && !onAuthStateObservedRef.current) onRefreshModelsRef.current?.()
       return
     }
     let active = true
@@ -1916,7 +1938,8 @@ export function CodexProviderRuntimePanel({
     void fetchCodexAuthStatus(invoke).then(status => {
       if (active && mountedRef.current && authGenRef.current === gen) {
         setCodexAuth(status)
-        if (!wasReady) onRefreshModelsRef.current?.()
+        onAuthStateObservedRef.current?.(status)
+        if (!wasReady && !onAuthStateObservedRef.current) onRefreshModelsRef.current?.()
       }
     })
     return () => { active = false }
@@ -1931,9 +1954,10 @@ export function CodexProviderRuntimePanel({
       const next = await fetchCodexAuthStatus(invoke)
       if (!active || !mountedRef.current || authGenRef.current !== gen) return
       setCodexAuth(next)
+      onAuthStateObservedRef.current?.(next)
       if (next.state === 'authenticated') {
         setBrowserLaunchFailed(false)
-        onRefreshModelsRef.current?.()
+        if (!onAuthStateObservedRef.current) onRefreshModelsRef.current?.()
         return
       }
       if (next.state === 'pending') {
@@ -1957,8 +1981,9 @@ export function CodexProviderRuntimePanel({
       const { status, browserOpened } = await startCodexLoginFlow(invoke, isStale)
       if (isStale()) return
       setCodexAuth(status)
+      onAuthStateObservedRef.current?.(status)
       if (status.state === 'pending') setBrowserLaunchFailed(!browserOpened)
-      if (status.state === 'authenticated') onRefreshModelsRef.current?.()
+      if (status.state === 'authenticated' && !onAuthStateObservedRef.current) onRefreshModelsRef.current?.()
     } finally {
       if (authGenRef.current === gen && mountedRef.current) setAuthBusy(false)
     }
@@ -1994,7 +2019,10 @@ export function CodexProviderRuntimePanel({
     setCopiedState('idle')
     setCodexAuth({ state: 'unauthenticated' })
     const status = await cancelCodexLoginFlow(invoke)
-    if (mountedRef.current && authGenRef.current === gen) setCodexAuth(status)
+    if (mountedRef.current && authGenRef.current === gen) {
+      setCodexAuth(status)
+      onAuthStateObservedRef.current?.(status)
+    }
   }
 
   async function logout() {
@@ -2006,6 +2034,7 @@ export function CodexProviderRuntimePanel({
       const { auth } = await logoutCodexFlow(invoke, '')
       if (mountedRef.current && authGenRef.current === gen) {
         setCodexAuth(auth)
+        onAuthStateObservedRef.current?.(auth)
         onRefreshModelsRef.current?.()
       }
     } finally {
@@ -2023,6 +2052,7 @@ export function CodexProviderRuntimePanel({
     try {
       const { auth } = await logoutCodexFlow(invoke, '')
       if (isStale()) return
+      onAuthStateObservedRef.current?.(auth)
       if (auth.state === 'error') {
         setCodexAuth(auth)
         onRefreshModelsRef.current?.()
@@ -2031,6 +2061,7 @@ export function CodexProviderRuntimePanel({
       const { status, browserOpened } = await startCodexLoginFlow(invoke, isStale)
       if (isStale()) return
       setCodexAuth(status)
+      onAuthStateObservedRef.current?.(status)
       if (status.state === 'pending') setBrowserLaunchFailed(!browserOpened)
       onRefreshModelsRef.current?.()
     } finally {
@@ -2047,13 +2078,17 @@ export function CodexProviderRuntimePanel({
           onSignedOut={() => {
             authGenRef.current += 1
             setAuthBusy(false)
-            setCodexAuth({ state: 'unauthenticated' })
+            const next: CodexAuthStatus = { state: 'unauthenticated' }
+            setCodexAuth(next)
+            onAuthStateObservedRef.current?.(next)
             onRefreshModelsRef.current?.()
           }}
           onRemoved={() => {
             authGenRef.current += 1
             setAuthBusy(false)
-            setCodexAuth({ state: 'not_installed' })
+            const next: CodexAuthStatus = { state: 'not_installed' }
+            setCodexAuth(next)
+            onAuthStateObservedRef.current?.(next)
             onRefreshModelsRef.current?.()
           }}
         />

@@ -54,7 +54,6 @@ import {
   type Connections,
   type ModelConfig,
   type ProviderKind,
-  type RouteRole,
   type Spec,
   type Target,
 } from './connections.ts'
@@ -259,7 +258,6 @@ const providerConfigApplyParams = z.strictObject({
       reasoning: routeSchema.nullable().optional(),
     })
     .optional(),
-  probeRoutes: z.boolean().optional(),
 })
 const appendProjectChatItemParams = z.strictObject({
   id: uuid.optional(),
@@ -723,12 +721,16 @@ export class Workspace {
     return status.accountFingerprint
   }
 
-  private async tryResolveClaudeAccountFingerprint(signal?: AbortSignal): Promise<string | undefined> {
+  private async tryResolveClaudeAccountFingerprint(
+    signal?: AbortSignal,
+  ): Promise<{ fingerprint?: string; failed: boolean; error?: string }> {
     try {
-      return await this.resolveClaudeAccountFingerprint(signal)
+      const fingerprint = await this.resolveClaudeAccountFingerprint(signal)
+      return { fingerprint, failed: false }
     } catch (error) {
       if (signal?.aborted) throw error
-      return undefined
+      const msg = error instanceof Error ? error.message : 'provider_unavailable'
+      return { failed: true, error: msg }
     }
   }
 
@@ -1785,6 +1787,8 @@ export class Workspace {
           }
           if (signal.aborted) throw Error('cancelled')
           let claudeFp: string | undefined
+          let claudePreAuthFailed = false
+          let claudePreAuthError: string | undefined
           if (liveChatTarget?.provider === 'claude-code') {
             claudeFp = await this.resolveClaudeAccountFingerprint(signal)
           } else if (
@@ -1792,7 +1796,14 @@ export class Workspace {
             liveExtractTarget?.provider === 'claude-code' ||
             liveReasoningTarget?.provider === 'claude-code'
           ) {
-            claudeFp = await this.tryResolveClaudeAccountFingerprint(signal)
+            const pre = await this.tryResolveClaudeAccountFingerprint(signal)
+            claudeFp = pre.fingerprint
+            claudePreAuthFailed = pre.failed
+            claudePreAuthError = pre.error
+          }
+          // P4R3-4: Re-verify reasoning target did not drift during async secret screening / Claude auth check.
+          if (!isDeepStrictEqual(connections.effectiveRouteTarget('reasoning') ?? null, liveReasoningTarget ?? null)) {
+            throw Error('connection_changed')
           }
           const expectedClaudeAuthEpoch = connections.getClaudeAuthEpoch()
           const expectedSchemaConfig = expectedTargets.schema ? connections.snapshotConfig(expectedTargets.schema) : undefined
@@ -1808,6 +1819,7 @@ export class Workspace {
               ...(expectedReasoningConfig ? { expectedReasoningConfig } : {}),
               expectedCodexAuthEpoch,
               ...(claudeFp ? { expectedClaudeAccountFingerprint: claudeFp } : {}),
+              ...(claudePreAuthFailed ? { expectedClaudePreAuthFailed: true, expectedClaudePreAuthError: claudePreAuthError } : {}),
               expectedClaudeAuthEpoch,
             },
             signal,
@@ -1882,6 +1894,8 @@ export class Workspace {
           }
           if (signal.aborted) throw Error('cancelled')
           let claudeFp = expectedClaudeAccountFingerprint
+          let claudePreAuthFailed = false
+          let claudePreAuthError: string | undefined
           if (p.editToken === undefined) {
             const primaryTarget = p.direct ? expectedSchemaTarget : liveChatTarget
             if (primaryTarget?.provider === 'claude-code') {
@@ -1890,8 +1904,14 @@ export class Workspace {
               expectedSchemaTarget?.provider === 'claude-code' ||
               (!p.direct && (liveExtractTarget?.provider === 'claude-code' || liveReasoningTarget?.provider === 'claude-code'))
             ) {
-              claudeFp = await this.tryResolveClaudeAccountFingerprint(signal)
+              const pre = await this.tryResolveClaudeAccountFingerprint(signal)
+              claudeFp = pre.fingerprint
+              claudePreAuthFailed = pre.failed
+              claudePreAuthError = pre.error
             }
+          }
+          if (!p.direct && !isDeepStrictEqual(connections.effectiveRouteTarget('reasoning') ?? null, liveReasoningTarget ?? null)) {
+            throw Error('connection_changed')
           }
           const claudeEpoch = expectedClaudeAuthEpoch ?? connections.getClaudeAuthEpoch()
           const pinnedSchemaConfig = expectedSchemaConfig
@@ -1909,6 +1929,7 @@ export class Workspace {
               ...(expectedCodexAccountFingerprint ? { expectedCodexAccountFingerprint } : {}),
               expectedCodexAuthEpoch,
               ...(claudeFp ? { expectedClaudeAccountFingerprint: claudeFp } : {}),
+              ...(claudePreAuthFailed ? { expectedClaudePreAuthFailed: true, expectedClaudePreAuthError: claudePreAuthError } : {}),
               expectedClaudeAuthEpoch: claudeEpoch,
             },
             signal,
@@ -1985,11 +2006,16 @@ export class Workspace {
           }
           if (signal.aborted) throw Error('cancelled')
           let claudeFp = expectedClaudeAccountFingerprint
+          let claudePreAuthFailed = false
+          let claudePreAuthError: string | undefined
           if (p.correctionToken === undefined) {
             if (expectedChatTarget?.provider === 'claude-code') {
               claudeFp = await this.resolveClaudeAccountFingerprint(signal)
             } else if (expectedSchemaTarget?.provider === 'claude-code') {
-              claudeFp = await this.tryResolveClaudeAccountFingerprint(signal)
+              const pre = await this.tryResolveClaudeAccountFingerprint(signal)
+              claudeFp = pre.fingerprint
+              claudePreAuthFailed = pre.failed
+              claudePreAuthError = pre.error
             }
           }
           const claudeEpoch = expectedClaudeAuthEpoch ?? connections.getClaudeAuthEpoch()
@@ -2004,6 +2030,7 @@ export class Workspace {
               ...(expectedCodexAccountFingerprint ? { expectedCodexAccountFingerprint } : {}),
               expectedCodexAuthEpoch,
               ...(claudeFp ? { expectedClaudeAccountFingerprint: claudeFp } : {}),
+              ...(claudePreAuthFailed ? { expectedClaudePreAuthFailed: true, expectedClaudePreAuthError: claudePreAuthError } : {}),
               expectedClaudeAuthEpoch: claudeEpoch,
             },
             signal,
@@ -2203,49 +2230,6 @@ export class Workspace {
             p.config.extractionModels.reasoning,
           )
 
-          // Validate Catalog budget overrides against resolved extraction route model limits,
-          // preserving migrated custom route limits when connection/model/endpoint are unchanged (P4-14).
-          if (p.config.extractionSettings.catalog?.unified) {
-            const connById = new Map(p.config.connections.map(c => [c.id, c]))
-            const existingConnById = new Map(connections.listConnections().map(c => [c.id, c]))
-            const existingRoutes = connections.listRoutes()
-            const limitsFor = (r: Route | null, role: 'fields' | 'reasoning') => {
-              if (!r) return undefined
-              const c = connById.get(r.connectionId)
-              if (!c || !isValidModelId(c.provider, r.modelId)) return undefined
-              const prevRoute = existingRoutes[role]
-              const prevConn = existingConnById.get(r.connectionId)
-              if (
-                prevRoute &&
-                prevConn &&
-                prevRoute.connectionId === r.connectionId &&
-                prevRoute.modelId === r.modelId &&
-                prevConn.provider === c.provider
-              ) {
-                const typedKey = p.keys.find(k => k.connectionId === c.id)?.key
-                const hasKey = Boolean(typedKey || (prevConn.credential !== 'none' && !p.removedKeys.includes(c.id)))
-                const nextDest = connectionDestination(
-                  { provider: c.provider, baseUrl: c.baseUrl, apiKey: typedKey },
-                  hasKey,
-                )
-                if (nextDest === prevConn.baseUrl) {
-                  return { contextTokens: prevRoute.contextTokens, maxTokens: prevRoute.maxTokens }
-                }
-              }
-              return resolveModelLimits(c.provider, r.modelId)
-            }
-            const fLim = limitsFor(nextFields, 'fields')
-            const rLim = limitsFor(nextReasoning, 'reasoning')
-            const bounds =
-              fLim && rLim
-                ? { contextTokens: Math.min(fLim.contextTokens, rLim.contextTokens), maxTokens: Math.min(fLim.maxTokens, rLim.maxTokens) }
-                : (fLim ?? rLim)
-            const catActive = activeSettings(p.config.extractionSettings, 'CATALOG')
-            if (!supportedOptions('CATALOG', { strategy: 'catalog', ...catActive }, bounds)) {
-              throw Error('selection_invalid')
-            }
-          }
-
           const canonicalSettings = canonicalExtractionSettings(p.config.extractionSettings)
           const rawOcr = p.ocrModel ?? p.config.ingestionModels.ocr
           let nextOcrModel: OcrModel = 'surya'
@@ -2257,7 +2241,7 @@ export class Workspace {
 
           // Persist connections, routes, extractionSettings, and ocrModel in ONE atomic SQLite
           // transaction so post-commit keychain cleanup can never cause Apply to fail after
-          // activation or leave preferences/pins out of sync (P4R2-8, P4R2-9).
+          // activation or leave preferences/pins out of sync (P4R2-8, P4R2-9, P4R3-11, P4R3-14).
           const applied = await connections.applyProviderConfig({
             connections: p.config.connections,
             routes: {
@@ -2268,6 +2252,28 @@ export class Workspace {
             },
             keys: p.keys,
             removedKeys: p.removedKeys,
+            validatePlannedRoutes: plannedRoutes => {
+              // P4R3-14: Validate Catalog budgets against the EXACT final planned route limits
+              // BEFORE staging any keychain credentials or committing SQLite!
+              if (!p.config.extractionSettings.catalog?.unified) return
+              const fLim = plannedRoutes.fields
+                ? { contextTokens: plannedRoutes.fields.contextTokens, maxTokens: plannedRoutes.fields.maxTokens }
+                : undefined
+              const rLim = plannedRoutes.reasoning
+                ? { contextTokens: plannedRoutes.reasoning.contextTokens, maxTokens: plannedRoutes.reasoning.maxTokens }
+                : undefined
+              const bounds =
+                fLim && rLim
+                  ? {
+                      contextTokens: Math.min(fLim.contextTokens, rLim.contextTokens),
+                      maxTokens: Math.min(fLim.maxTokens, rLim.maxTokens),
+                    }
+                  : (fLim ?? rLim)
+              const catActive = activeSettings(p.config.extractionSettings, 'CATALOG')
+              if (!supportedOptions('CATALOG', { strategy: 'catalog', ...catActive }, bounds)) {
+                throw Error('selection_invalid')
+              }
+            },
             onCommitInTx: () => {
               const upsert = this.q.db.prepare(
                 'INSERT INTO preference(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
@@ -2294,21 +2300,6 @@ export class Workspace {
             applied.changedRouteRoles.length > 0
           ) {
             this.clearPins()
-          }
-
-          if (p.probeRoutes === true) {
-            const activeTargets = new Map<string, Target>()
-            for (const roleName of ['fields', 'reasoning', 'interaction', 'schemaSuggestion'] as RouteRole[]) {
-              const t = connections.routeTarget(roleName)
-              if (t) activeTargets.set(`${t.id}\0${t.model}`, t)
-            }
-            for (const target of activeTargets.values()) {
-              const cfg = await connections.load(target)
-              await this.probe(cfg, async () => {
-                const fresh = await connections.load(target)
-                if (!sameModelConfig(fresh, cfg)) throw Error('connection_changed')
-              })
-            }
           }
 
           const inventory = this.preparation?.inventory() ?? []
@@ -2941,6 +2932,82 @@ export class Workspace {
             }
           })
 
+          // P4R2-4 + P4R3-5: Capture ONE canonical credential identity per connectionId across ALL
+          // members and ALL roles (both session AND remembered credentials, independent of modelId)
+          // BEFORE ANY slow auth await or member dispatch so mid-batch key replacement can never
+          // split one batch across two accounts! Synchronous session/none credentials are captured
+          // first with zero awaits.
+          type BatchConnIdentity = {
+            provider: ProviderKind
+            baseUrl: string
+            credential: Target['credential']
+            apiKey?: string
+          }
+          const batchCredByConnId = new Map<string, BatchConnIdentity>()
+          const batchConnError = new Map<string, unknown>()
+          const recordConnIdentity = (t: Target, identity: BatchConnIdentity) => {
+            const existing = batchCredByConnId.get(t.id)
+            if (existing) {
+              if (
+                existing.provider !== identity.provider ||
+                existing.baseUrl !== identity.baseUrl ||
+                existing.credential !== identity.credential ||
+                existing.apiKey !== identity.apiKey
+              ) {
+                throw Error('connection_changed')
+              }
+            } else {
+              batchCredByConnId.set(t.id, identity)
+            }
+          }
+          const captureSyncConnCredential = (t: Target, allowHistorical: boolean) => {
+            if (t.credential === 'remembered' || batchConnError.has(t.id)) return
+            try {
+              if (t.credential === 'session') {
+                const snap = connections.snapshotConfig(t, { allowHistoricalTarget: allowHistorical })
+                if (!snap || !snap.apiKey) throw Error('credential_missing')
+                recordConnIdentity(t, {
+                  provider: snap.providerId,
+                  baseUrl: snap.baseUrl,
+                  credential: 'session',
+                  apiKey: snap.apiKey,
+                })
+              } else {
+                recordConnIdentity(t, { provider: t.provider, baseUrl: t.baseUrl, credential: t.credential })
+              }
+            } catch (error) {
+              batchConnError.set(t.id, error)
+            }
+          }
+          const captureRememberedConnCredential = async (t: Target, allowHistorical: boolean) => {
+            if (t.credential !== 'remembered' || batchConnError.has(t.id)) return
+            try {
+              const loaded = await connections.load(t, { allowHistoricalTarget: allowHistorical })
+              recordConnIdentity(t, {
+                provider: loaded.providerId,
+                baseUrl: loaded.baseUrl,
+                credential: 'remembered',
+                apiKey: loaded.apiKey,
+              })
+            } catch (error) {
+              batchConnError.set(t.id, error)
+            }
+          }
+          for (const entry of prepared) {
+            if (entry.kind !== 'ready') continue
+            captureSyncConnCredential(entry.effective.fields, entry.effective.historical)
+            if (entry.effective.reasoning) {
+              captureSyncConnCredential(entry.effective.reasoning, entry.effective.historical)
+            }
+          }
+          for (const entry of prepared) {
+            if (entry.kind !== 'ready') continue
+            await captureRememberedConnCredential(entry.effective.fields, entry.effective.historical)
+            if (entry.effective.reasoning) {
+              await captureRememberedConnCredential(entry.effective.reasoning, entry.effective.historical)
+            }
+          }
+
           // Resolve ONE shared batch-level auth context up front before resuming ANY member (P4R2-4).
           const anyClaude = prepared.some(
             e =>
@@ -2962,7 +3029,45 @@ export class Workspace {
               batchClaudeError = error
             }
           }
-          const batchLoadedConfigs = new Map<string, ModelConfig>()
+
+          const verifyMemberTargetConfig = async (
+            t: Target,
+            allowHistorical: boolean,
+          ): Promise<ModelConfig | undefined> => {
+            if (batchConnError.has(t.id)) throw batchConnError.get(t.id)
+            const pinned = batchCredByConnId.get(t.id)
+            if (!pinned) throw Error('connection_changed')
+            const loadOpts = { allowHistoricalTarget: allowHistorical }
+            if (t.credential === 'remembered') {
+              const fresh = await connections.load(t, loadOpts)
+              if (
+                fresh.providerId !== pinned.provider ||
+                fresh.baseUrl !== pinned.baseUrl ||
+                fresh.apiKey !== pinned.apiKey
+              ) {
+                throw Error('connection_changed')
+              }
+              return fresh
+            }
+            if (t.credential === 'session') {
+              const snap = connections.snapshotConfig(t, loadOpts)
+              if (
+                !snap ||
+                !snap.apiKey ||
+                snap.providerId !== pinned.provider ||
+                snap.baseUrl !== pinned.baseUrl ||
+                snap.apiKey !== pinned.apiKey
+              ) {
+                throw Error('connection_changed')
+              }
+              return snap
+            }
+            if (t.provider !== pinned.provider || t.baseUrl !== pinned.baseUrl) {
+              throw Error('connection_changed')
+            }
+            return undefined
+          }
+
           const results: ResumeBatchResult[] = new Array(p.items.length)
           for (const entry of prepared) {
             if (entry.kind === 'failed') {
@@ -2987,23 +3092,10 @@ export class Workspace {
               if (needsCodex && connections.getCodexAuthEpoch() !== batchCodexEpoch) {
                 throw Error('connection_changed')
               }
-              const loadOpts = { allowHistoricalTarget: effective.historical }
-              let initialConfig: ModelConfig | undefined
-              if (effective.fields.credential === 'remembered') {
-                initialConfig = await connections.load(effective.fields, loadOpts)
-                const key = `${effective.fields.id}\0${effective.fields.model}`
-                const prev = batchLoadedConfigs.get(key)
-                if (prev && !sameModelConfig(prev, initialConfig)) throw Error('connection_changed')
-                if (!prev) batchLoadedConfigs.set(key, initialConfig)
-              }
-              let reasoningConfig: ModelConfig | undefined
-              if (effective.reasoning?.credential === 'remembered') {
-                reasoningConfig = await connections.load(effective.reasoning, loadOpts)
-                const key = `${effective.reasoning.id}\0${effective.reasoning.model}`
-                const prev = batchLoadedConfigs.get(key)
-                if (prev && !sameModelConfig(prev, reasoningConfig)) throw Error('connection_changed')
-                if (!prev) batchLoadedConfigs.set(key, reasoningConfig)
-              }
+              const initialConfig = await verifyMemberTargetConfig(effective.fields, effective.historical)
+              const reasoningConfig = effective.reasoning
+                ? await verifyMemberTargetConfig(effective.reasoning, effective.historical)
+                : undefined
               checkItemTargets(item, jobId, effective.selectionId, effective.controlVersion)
               const confirmedUnknown = item.confirmedUnknown ?? item.confirmUnknownCalls ?? false
               engine.resume(

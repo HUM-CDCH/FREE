@@ -617,7 +617,7 @@ class Publication:
 class Replay(CapturePlanner):
     def __init__(self, inputs, source_digest, answered, *, effective_options=None, pdf=None, passages=None,
                  place_cache=None, adopted_snapshot=None, reprocess_value_ids=(), prior_answers=None,
-                 guidance=(), unit_cache=None):
+                 post_adoption_answers=None, guidance=(), unit_cache=None):
         super().__init__(Publication(
             inputs,
             effective_options=effective_options,
@@ -658,6 +658,15 @@ class Replay(CapturePlanner):
                 if not (isinstance(v, dict) and v.get("finish") == "length")
             }
             if isinstance(prior_answers, dict)
+            else {}
+        )
+        self.post_adoption_answers = (
+            {
+                k: v
+                for k, v in post_adoption_answers.items()
+                if not (isinstance(v, dict) and v.get("finish") == "length")
+            }
+            if isinstance(post_adoption_answers, dict)
             else {}
         )
         self.guidance = _normalize_guidance(guidance)
@@ -815,21 +824,51 @@ class Replay(CapturePlanner):
             display_units = self.lease.reconcile_catalog_display_units(scopes)
         return super().plan_records(stage, scopes, partial=partial, display_units=display_units)
 
-    def _lookup_prior_answer(self, stage_role: str, unit_key: str, unit_id, source_only: bool, base_request: dict):
-        """Look up a non-truncated prior answer under primary v3/v2/v1 key first, then verified legacy v2 aliases."""
-        if not self.prior_answers:
+    def _lookup_answer_map(
+        self,
+        answer_map: dict,
+        stage_role: str,
+        unit_key: str,
+        unit_id,
+        source_only: bool,
+        base_request: dict,
+    ):
+        """Look up a non-truncated reply in `answer_map` under primary v3/v2/v1 key first, then verified legacy v2 aliases."""
+        if not answer_map:
             return None
-        prior_reply = self.prior_answers.get(unit_key)
-        if prior_reply is not None and not (isinstance(prior_reply, dict) and prior_reply.get("finish") == "length"):
-            return prior_reply
+        reply = answer_map.get(unit_key)
+        if reply is not None and not (isinstance(reply, dict) and reply.get("finish") == "length"):
+            return reply
         for alias_binding in self._legacy_v2_alias_bindings.get(stage_role, ()):
             alias_key = digest([alias_binding, unit_id, source_only, base_request])
             if alias_key == unit_key:
                 continue
-            alias_reply = self.prior_answers.get(alias_key)
+            alias_reply = answer_map.get(alias_key)
             if alias_reply is not None and not (isinstance(alias_reply, dict) and alias_reply.get("finish") == "length"):
                 return alias_reply
         return None
+
+    def _lookup_prior_answer(
+        self,
+        stage_role: str,
+        unit_key: str,
+        unit_id,
+        source_only: bool,
+        base_request: dict,
+        *,
+        bypass_pre_adoption: bool = False,
+    ):
+        """Look up a non-truncated reply from post-adoption answers first (never bypassed), then pre-adoption prior answers."""
+        post_reply = self._lookup_answer_map(
+            self.post_adoption_answers, stage_role, unit_key, unit_id, source_only, base_request,
+        )
+        if post_reply is not None:
+            return post_reply
+        if bypass_pre_adoption:
+            return None
+        return self._lookup_answer_map(
+            self.prior_answers, stage_role, unit_key, unit_id, source_only, base_request,
+        )
 
     def complete(self, chat, *, stage, record, system, user, schema, max_tokens=None, counter=None,
                  minimum_reply_tokens=None, unit=None, page=None, source_only=False):
@@ -862,8 +901,15 @@ class Replay(CapturePlanner):
         if unit_key in self.answered:
             reply = self.answered[unit_key]
             has_reply = True
-        elif not self._bypasses_prior_answers(stage=stage, record=record, unit=unit):
-            prior_reply = self._lookup_prior_answer(stage_role, unit_key, unit_id, source_only, base_request)
+        else:
+            prior_reply = self._lookup_prior_answer(
+                stage_role,
+                unit_key,
+                unit_id,
+                source_only,
+                base_request,
+                bypass_pre_adoption=self._bypasses_prior_answers(stage=stage, record=record, unit=unit),
+            )
             if prior_reply is not None:
                 reply = prior_reply
                 has_reply = True
@@ -1042,8 +1088,8 @@ def _resolve_optional(explicit, inputs: dict, *keys, default=None):
 
 
 def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None, fresh=(), *,
-         adopted_snapshot=None, reprocess_value_ids=None, prior_answers=None, guidance=None,
-         place_cache=None, unit_cache=None) -> dict:
+         adopted_snapshot=None, reprocess_value_ids=None, prior_answers=None, post_adoption_answers=None,
+         guidance=None, place_cache=None, unit_cache=None) -> dict:
     fields_spec, reasoning_spec, is_dual_target = _resolve_role_targets(inputs)
     effective_options = dict(inputs["options"])
     if "start_page" not in effective_options and inputs.get("startPage") is not None:
@@ -1075,6 +1121,7 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
     raw_prior = _resolve_optional(prior_answers, inputs, "prior_answers", "priorAnswers", default={})
     raw_guidance = _resolve_optional(guidance, inputs, "guidance", default=())
     prior_map = raw_prior if isinstance(raw_prior, dict) else {}
+    post_adoption_map = post_adoption_answers if isinstance(post_adoption_answers, dict) else {}
 
     raw_evidence = replace(project(directory, loaded), source_name=inputs["sourceName"])
     replay = Replay(
@@ -1088,6 +1135,7 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
         adopted_snapshot=raw_adopted,
         reprocess_value_ids=raw_reprocess,
         prior_answers=prior_map,
+        post_adoption_answers=post_adoption_map,
         guidance=raw_guidance,
         unit_cache=unit_cache,
     )
@@ -1174,9 +1222,22 @@ if __name__ == "__main__":
         if isinstance(settings, dict) and "maxTokens" in settings and "contextTokens" in settings:
             inputs.update(maxTokens=settings["maxTokens"], contextTokens=settings["contextTokens"])
         answers = job["answers"]
-        adopted_snapshot = job.get("adopted_snapshot", job.get("adoptedSnapshot"))
-        reprocess_value_ids = job.get("reprocess_value_ids", job.get("reprocessValueIds"))
-        prior_answers = job.get("prior_answers", job.get("priorAnswers"))
+        adopted_snapshot = (
+            job["adopted_snapshot"] if job.get("adopted_snapshot") is not None else job.get("adoptedSnapshot")
+        )
+        reprocess_value_ids = (
+            job["reprocess_value_ids"]
+            if job.get("reprocess_value_ids") is not None
+            else job.get("reprocessValueIds")
+        )
+        prior_answers = (
+            job["prior_answers"] if job.get("prior_answers") is not None else job.get("priorAnswers")
+        )
+        post_adoption_answers = (
+            job["post_adoption_answers"]
+            if job.get("post_adoption_answers") is not None
+            else job.get("postAdoptionAnswers")
+        )
         guidance = job.get("guidance")
         place_cache: dict = {}
         unit_cache: dict = {}
@@ -1191,6 +1252,7 @@ if __name__ == "__main__":
                 adopted_snapshot=adopted_snapshot,
                 reprocess_value_ids=reprocess_value_ids,
                 prior_answers=prior_answers,
+                post_adoption_answers=post_adoption_answers,
                 guidance=guidance,
                 place_cache=place_cache,
                 unit_cache=unit_cache,

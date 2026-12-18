@@ -655,4 +655,82 @@ describe('ProviderConfigApi fail-closed seam', () => {
     await waitFor(() => expect(probesSeen.length).toBe(probesBeforeCodexSignIn + 1))
     expect(probesSeen.at(-1)?.connection.provider).toBe('codex-cli')
   })
+
+  it('P4R3-18: surfaces browser localStorage persistence failures, retains unsaved key edits, and never hands off stale previous credentials', async () => {
+    setDefaultProviderConfigApiForbidden(false)
+    localStorage.clear()
+    const ACCOUNT = '10000000-0000-4000-8000-000000000099'
+    saveModelKey(ACCOUNT, { id: OPENAI_ID, provider: 'openai', baseUrl: OPENAI_BASE }, 'sk-old-browser-key')
+
+    const handoffBodies: Array<Record<string, unknown>> = []
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url.endsWith('/api/model_config') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            config: {
+              connections: [OPENAI_CONN],
+              routes: { interaction: null, schemaSuggestion: null },
+              extractionModels: {},
+              ingestionModels: {},
+              extractionSettings: {},
+            },
+            providers: PROVIDERS,
+            deployment: { connections: [], defaultRoute: null },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/api/model_config') && method === 'PUT') {
+        return new Response(String(init?.body ?? '{}'), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/api/model-keys') && method === 'PUT') {
+        handoffBodies.push(JSON.parse(String(init?.body ?? '{}')))
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/api/model_probe')) {
+        return new Response(
+          JSON.stringify({ checkedAt: '2026-12-18T12:00:00Z', status: 'connected', message: 'Connected.', catalog: [] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    const httpApi = createDefaultHttpProviderConfigApi(ACCOUNT)
+    render(
+      <ProviderConfigApiProvider api={httpApi}>
+        <ProviderConfigPage onClose={() => {}} />
+      </ProviderConfigApiProvider>,
+    )
+
+    await screen.findByText('Reading documents')
+    fireEvent.click(screen.getByRole('tab', { name: /Connections/ }))
+    expect(screen.getByText('Key saved in this browser')).toBeInTheDocument()
+
+    // Start replacing sk-old-browser-key with sk-new-replacement-key, then simulate QuotaExceededError on Apply.
+    fireEvent.click(screen.getByRole('button', { name: 'Replace' }))
+    fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'sk-new-replacement-key' } })
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Storage full.', 'QuotaExceededError')
+    })
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+      // Error banner surfaces storage failure; "Key saved in this browser" is NOT displayed; unsaved replacement key stays in input!
+      expect(await screen.findByRole('alert')).toHaveTextContent(/could not store your API key/i)
+      expect(screen.queryByText('Key saved in this browser')).not.toBeInTheDocument()
+      expect(screen.getByLabelText('API key')).toHaveValue('sk-new-replacement-key')
+      // Handoff sends null for OPENAI_ID (never transmitting stale sk-old-browser-key!).
+      await waitFor(() => expect(handoffBodies.length).toBeGreaterThanOrEqual(1))
+      expect((handoffBodies.at(-1)!.keys as Record<string, unknown>)[OPENAI_ID]).toBeNull()
+    } finally {
+      setItemSpy.mockRestore()
+      localStorage.clear()
+    }
+  })
 })

@@ -2018,3 +2018,148 @@ test('Codex P3 R1 #16: cancelling native Project Export save dialog dismisses cl
     dom.cleanup()
   }
 })
+
+test('P4R3-6: batch confirmation pins exact confirmed target/reasoningTarget and rejects destination drift on open and Run again', async () => {
+  const targetB: Target = {
+    id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    provider: 'anthropic',
+    model: 'claude-sonnet-4-5',
+    baseUrl: 'https://api.anthropic.com/v1',
+    credential: 'remembered',
+    contextTokens: 200_000,
+    maxTokens: 16_000,
+  }
+  const wsA = makeWorkspace({ connections: [TARGET_A], roles: { extract: TARGET_A, fields: TARGET_A } })
+  const wsB = makeWorkspace({ connections: [targetB], roles: { extract: targetB, fields: targetB } })
+
+  // 1. BatchConsentDialog locks confirmation if live target drifts A -> B while open, and returns confirmed descriptors when matching.
+  const dom = setupJsdom()
+  const root = createRoot(dom.container)
+  try {
+    const summaryOpen = buildBatchConsentSummary(
+      {
+        kind: 'open',
+        projectContextId: PROJECT_ID,
+        schemaRevisionId: REV_1,
+        strategy: 'CATALOG',
+        sourceDocumentIds: [DOC_1],
+      },
+      wsA,
+    )
+    const resolutions: Array<Record<string, unknown>> = []
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: wsB,
+              work: async () => true,
+              busy: '',
+              error: '',
+              notice: '',
+              connect: () => {},
+            },
+          },
+          React.createElement(BatchConsentDialog, {
+            summary: summaryOpen,
+            currentTarget: targetB,
+            currentReasoningTarget: undefined,
+            onResolve: res => { resolutions.push(res as unknown as Record<string, unknown>) },
+          }),
+        ),
+      )
+    })
+    await flushTicks(4)
+    assert.match(dom.container.textContent ?? '', /destination changed while this dialog was open/i)
+    const driftedConfirm = Array.from(dom.win.document.querySelectorAll('button')).find(
+      b => /Extract 1 document/.test(b.textContent ?? ''),
+    )
+    assert.ok(driftedConfirm)
+    assert.equal(driftedConfirm.disabled, true, 'Confirm must be disabled after live target drifted A -> B')
+
+    // Re-render with matching live target A -> Confirm succeeds and returns confirmedTarget = A!
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: wsA,
+              work: async () => true,
+              busy: '',
+              error: '',
+              notice: '',
+              connect: () => {},
+            },
+          },
+          React.createElement(BatchConsentDialog, {
+            summary: summaryOpen,
+            currentTarget: TARGET_A,
+            currentReasoningTarget: undefined,
+            onResolve: res => { resolutions.push(res as unknown as Record<string, unknown>) },
+          }),
+        ),
+      )
+    })
+    await flushTicks(4)
+    const validConfirm = Array.from(dom.win.document.querySelectorAll('button')).find(
+      b => /Extract 1 document/.test(b.textContent ?? ''),
+    )
+    assert.ok(validConfirm && !validConfirm.disabled)
+    await act(async () => { validConfirm.click() })
+    await flushTicks(4)
+    assert.equal(resolutions.length, 1)
+    assert.equal(resolutions[0]!.confirmed, true)
+    assert.deepEqual(resolutions[0]!.confirmedTarget, TARGET_A)
+    assert.equal(resolutions[0]!.confirmedReasoningTarget, null)
+  } finally {
+    await act(async () => { root.unmount() })
+    dom.cleanup()
+  }
+
+  // 2. desktopBatchApi rejects with connection_changed if workspace refreshes A -> B while confirmation dialog is open (both open & rerun).
+  let currentWs = wsA
+  const openCalls: Record<string, unknown>[] = []
+  const invoke = async <T,>(method: string, params: object = {}): Promise<T> => {
+    if (method === 'openBatchExtraction') {
+      openCalls.push(params as Record<string, unknown>)
+      return { batchExtraction: makeBatchExtraction(), disposition: 'created' } as T
+    }
+    throw new Error(`unexpected:${method}`)
+  }
+  const batchApi = createDesktopBatchApi(invoke, {
+    getWorkspace: () => currentWs,
+    confirmBatchAction: async () => {
+      // Simulate async workspace refresh delivering B while dialog displayed A!
+      currentWs = wsB
+      return { confirmed: true, target: TARGET_A, reasoningTarget: null }
+    },
+  })
+
+  for (const kind of ['open', 'rerun'] as const) {
+    currentWs = wsA
+    const confirmed = await batchApi.capabilities!.confirmBatchAction!({
+      kind,
+      projectContextId: PROJECT_ID,
+      schemaRevisionId: REV_1,
+      strategy: 'CATALOG',
+      sourceDocumentIds: [DOC_1],
+    })
+    assert.equal(confirmed, true)
+    await assert.rejects(
+      () =>
+        batchApi.openBatchExtraction({
+          projectContextId: PROJECT_ID,
+          schemaRevisionId: REV_1,
+          strategy: 'CATALOG',
+          sourceDocumentIds: [DOC_1],
+          ...(kind === 'rerun' ? { force: true } : {}),
+          method: { models: null, settings: { unified: {} } },
+        }),
+      (err: unknown) => (err as { code?: string })?.code === 'connection_changed',
+      `${kind} must reject with connection_changed instead of silently submitting B`,
+    )
+  }
+  assert.equal(openCalls.length, 0, 'Backend openBatchExtraction must never receive drifted destination B')
+})

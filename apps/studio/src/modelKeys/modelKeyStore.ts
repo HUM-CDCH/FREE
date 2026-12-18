@@ -21,11 +21,36 @@ function storage(): Storage | null {
   }
 }
 
+// Tracks stale entries that remained readable in storage after a failed save or remove so a
+// subsequent read or handoff never treats an unreplaced/unremoved credential as persisted.
+const suppressedStaleEntries = new Map<string, Map<string, string>>()
+
+function recordSuppressedStale(accountId: string, connectionId: string, entry: StoredModelKeys[string] | undefined): void {
+  if (!entry) return
+  let map = suppressedStaleEntries.get(accountId)
+  if (!map) {
+    map = new Map()
+    suppressedStaleEntries.set(accountId, map)
+  }
+  map.set(connectionId, JSON.stringify(entry))
+}
+
+function clearSuppressedStale(accountId: string, connectionId?: string): void {
+  if (connectionId === undefined) {
+    suppressedStaleEntries.delete(accountId)
+    return
+  }
+  const map = suppressedStaleEntries.get(accountId)
+  if (!map) return
+  map.delete(connectionId)
+  if (map.size === 0) suppressedStaleEntries.delete(accountId)
+}
+
 /**
  * Each entry is read on its own, so one unreadable entry hides only itself and the next write keeps the others. Only
  * entries `PUT /api/model-keys` accepts are read: a connection ID that is not a UUID would make Studio refuse them all.
  */
-function read(accountId: string): StoredModelKeys {
+function readRaw(accountId: string): StoredModelKeys {
   let stored: unknown
   try {
     stored = JSON.parse(storage()?.getItem(PREFIX + accountId) ?? '{}')
@@ -41,12 +66,43 @@ function read(accountId: string): StoredModelKeys {
   return keys
 }
 
-function write(accountId: string, keys: StoredModelKeys): void {
+function read(accountId: string): StoredModelKeys {
+  const raw = readRaw(accountId)
+  const suppressed = suppressedStaleEntries.get(accountId)
+  if (!suppressed || suppressed.size === 0) return raw
+  const keys: StoredModelKeys = {}
+  for (const [id, entry] of Object.entries(raw)) {
+    if (suppressed.get(id) === JSON.stringify(entry)) continue
+    keys[id] = entry
+  }
+  return keys
+}
+
+function write(accountId: string, keys: StoredModelKeys): boolean {
+  const store = storage()
+  if (!store) return false
+  const storageKey = PREFIX + accountId
   try {
-    if (Object.keys(keys).length === 0) storage()?.removeItem(PREFIX + accountId)
-    else storage()?.setItem(PREFIX + accountId, JSON.stringify(keys))
+    if (Object.keys(keys).length === 0) {
+      store.removeItem(storageKey)
+      return store.getItem(storageKey) === null
+    }
+    store.setItem(storageKey, JSON.stringify(keys))
+    const persisted = readRaw(accountId)
+    for (const [id, entry] of Object.entries(keys)) {
+      const actual = persisted[id]
+      if (
+        !actual ||
+        actual.key !== entry.key ||
+        actual.provider !== entry.provider ||
+        actual.baseUrl !== entry.baseUrl
+      ) {
+        return false
+      }
+    }
+    return true
   } catch {
-    // Storage is optional; the page then simply holds no keys.
+    return false
   }
 }
 
@@ -61,19 +117,41 @@ export function modelKeyFor(accountId: string, connection: Addressed): string | 
   return entry && sameModelKeyAddress(entry, connection) ? entry.key : null
 }
 
-/** Saves nothing for a key Studio would refuse (`modelKeySchema`); the stored keys stay as they were. */
-export function saveModelKey(accountId: string, connection: Addressed, key: string): void {
+/**
+ * Saves nothing for a key Studio would refuse (`modelKeySchema`); returns `true` only when the
+ * write persisted and verified on read-back. When browser storage refuses or drops a replacement
+ * write, any stale previous entry for that connection is removed (or suppressed if read-only) so
+ * subsequent handoffs never transmit the previous credential.
+ */
+export function saveModelKey(accountId: string, connection: Addressed, key: string): boolean {
   assertDefaultProviderConfigApiAllowed()
   const entry = modelKeyEntrySchema.safeParse({ provider: connection.provider, baseUrl: connection.baseUrl, key })
-  if (!entry.success) return
-  write(accountId, { ...read(accountId), [connection.id]: entry.data })
+  if (!entry.success) return false
+  const existing = read(accountId)
+  if (write(accountId, { ...existing, [connection.id]: entry.data })) {
+    clearSuppressedStale(accountId, connection.id)
+    return true
+  }
+  if (connection.id in existing) {
+    const withoutStale = { ...existing }
+    delete withoutStale[connection.id]
+    write(accountId, withoutStale)
+  }
+  recordSuppressedStale(accountId, connection.id, readRaw(accountId)[connection.id])
+  return false
 }
 
-export function removeModelKey(accountId: string, connectionId: string): void {
+export function removeModelKey(accountId: string, connectionId: string): boolean {
   assertDefaultProviderConfigApiAllowed()
   const keys = read(accountId)
   delete keys[connectionId]
-  write(accountId, keys)
+  const ok = write(accountId, keys)
+  if (ok) {
+    clearSuppressedStale(accountId, connectionId)
+    return true
+  }
+  recordSuppressedStale(accountId, connectionId, readRaw(accountId)[connectionId])
+  return false
 }
 
 /** Drops the keys of connections that are gone, re-addressed or keyless, and returns their IDs. */
@@ -90,12 +168,23 @@ export function retainModelKeys(
       return !connection || !sameModelKeyAddress(entry, connection)
     })
     .map(([id]) => id)
+  if (dropped.length === 0) return []
   for (const id of dropped) delete keys[id]
-  write(accountId, keys)
+  if (!write(accountId, keys)) {
+    const stillPresent = readRaw(accountId)
+    for (const id of dropped) recordSuppressedStale(accountId, id, stillPresent[id])
+  }
   return dropped
 }
 
-export function clearModelKeys(accountId: string): void {
+export function clearModelKeys(accountId: string): boolean {
   assertDefaultProviderConfigApiAllowed()
-  write(accountId, {})
+  const ok = write(accountId, {})
+  if (ok) {
+    clearSuppressedStale(accountId)
+    return true
+  }
+  const stillPresent = readRaw(accountId)
+  for (const [id, entry] of Object.entries(stillPresent)) recordSuppressedStale(accountId, id, entry)
+  return false
 }

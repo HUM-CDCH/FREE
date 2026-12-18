@@ -6510,3 +6510,103 @@ test('Round 20 #8, #9 & #11: pilot eligibility scopes to current source revision
   assert.equal(stepOnB?.options[0]?.label, 'Run again with the current template')
   ctrlB.dispose()
 })
+
+test('P4R3-4: desktopSchemaChatTransport captures and forwards expectedReasoningTarget before autosave drift on chat and non-direct edit', async () => {
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = []
+  const chatTarget = {
+    id: '11111111-1111-4111-8111-111111111101',
+    provider: 'openai' as const,
+    model: 'gpt-5-mini',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'remembered' as const,
+    contextTokens: 128_000,
+    maxTokens: 16_000,
+  }
+  const fieldsTarget = { ...chatTarget, model: 'gpt-5-fields' }
+  const reasoningB = {
+    id: '22222222-2222-4222-8222-222222222202',
+    provider: 'anthropic' as const,
+    model: 'claude-sonnet-4-5',
+    baseUrl: 'https://api.anthropic.com/v1',
+    credential: 'remembered' as const,
+    contextTokens: 200_000,
+    maxTokens: 16_000,
+  }
+  const reasoningC = {
+    id: '33333333-3333-4333-8333-333333333303',
+    provider: 'google' as const,
+    model: 'gemini-2.5-pro',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    credential: 'remembered' as const,
+    contextTokens: 1_000_000,
+    maxTokens: 16_000,
+  }
+  let liveReasoning = reasoningB
+  const invoke = async <T,>(method: string, params: object = {}): Promise<T> => {
+    calls.push({ method, params: params as Record<string, unknown> })
+    if (method === 'schemaChat') return { kind: 'answer', answer: 'ok' } as T
+    if (method === 'editSchema') return { status: 'answered', answer: 'ok' } as T
+    throw new Error(`unexpected:${method}`)
+  }
+
+  const transport = desktopSchemaChatTransport({
+    projectId: PROJECT_ID,
+    getCurrentSchema: () => ({ recordDescription: 'Entry', recordScope: 'records', schemaNodes: [] }),
+    hasExtraction: () => false,
+    getChatTarget: () => chatTarget,
+    getSchemaTarget: () => chatTarget,
+    getExtractTarget: () => fieldsTarget,
+    getReasoningTarget: () => liveReasoning,
+    invoke,
+  })
+
+  // Capture targets BEFORE autosave, then simulate reasoning changing B -> C while autosave ran.
+  const captured = transport.captureTargets?.()
+  liveReasoning = reasoningC
+
+  // 1. chat() forwards pre-autosave expectedReasoningTarget (B, never C!).
+  await transport.chat(
+    { projectContextId: PROJECT_ID, sourceRepresentationRevisionId: SRC_REV_1 },
+    'Extract this document',
+    new AbortController().signal,
+    'op-r3-chat',
+    [],
+    null,
+    captured,
+  )
+  assert.equal(calls[0]!.method, 'schemaChat')
+  assert.deepEqual(calls[0]!.params.expectedExtractTarget, fieldsTarget)
+  assert.deepEqual(calls[0]!.params.expectedReasoningTarget, reasoningB)
+
+  // 2. Non-direct edit() forwards pre-autosave expectedReasoningTarget (B, never C!).
+  await transport.edit(
+    { projectContextId: PROJECT_ID, extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1, sourceRepresentationRevisionId: SRC_REV_1 },
+    'Extract now',
+    new AbortController().signal,
+    'op-r3-edit',
+    [],
+    null,
+    false,
+    null,
+    undefined,
+    captured,
+  )
+  assert.equal(calls[1]!.method, 'editSchema')
+  assert.deepEqual(calls[1]!.params.expectedExtractTarget, fieldsTarget)
+  assert.deepEqual(calls[1]!.params.expectedReasoningTarget, reasoningB)
+
+  // 3. Direct template edit omits expectedReasoningTarget.
+  await transport.edit(
+    { projectContextId: PROJECT_ID, extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1, sourceRepresentationRevisionId: SRC_REV_1 },
+    'Add date field',
+    new AbortController().signal,
+    'op-r3-direct',
+    [],
+    null,
+    true,
+    null,
+    undefined,
+    captured,
+  )
+  assert.equal(calls[2]!.params.expectedReasoningTarget, undefined)
+})

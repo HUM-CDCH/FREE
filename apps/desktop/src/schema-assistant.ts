@@ -213,6 +213,8 @@ export type SchemaChatInput = {
   expectedCodexAuthEpoch?: number
   expectedClaudeAuthEpoch?: number
   expectedClaudeAccountFingerprint?: string
+  expectedClaudePreAuthFailed?: boolean
+  expectedClaudePreAuthError?: string
   operationId: string
 }
 
@@ -233,6 +235,8 @@ export type EditSchemaInput = {
   expectedCodexAccountFingerprint?: string
   expectedClaudeAuthEpoch?: number
   expectedClaudeAccountFingerprint?: string
+  expectedClaudePreAuthFailed?: boolean
+  expectedClaudePreAuthError?: string
   operationId: string
 }
 
@@ -250,6 +254,8 @@ export type ProposeCorrectionsInput = {
   expectedCodexAccountFingerprint?: string
   expectedClaudeAuthEpoch?: number
   expectedClaudeAccountFingerprint?: string
+  expectedClaudePreAuthFailed?: boolean
+  expectedClaudePreAuthError?: string
   operationId: string
 }
 
@@ -764,17 +770,22 @@ export class SchemaAssistant {
     needed: boolean,
     expectedFingerprint?: string,
     signal?: AbortSignal,
-  ): Promise<{ fingerprint?: string } | undefined> {
-    if (!needed) return undefined
-    if (expectedFingerprint) return { fingerprint: expectedFingerprint }
-    if (!this.deps.resolveClaudeAccountFingerprint) return {}
+    preAuthFailed?: boolean,
+    preAuthError?: string,
+  ): Promise<{ pin?: { fingerprint?: string }; error?: unknown }> {
+    if (!needed) return {}
+    if (expectedFingerprint) return { pin: { fingerprint: expectedFingerprint } }
+    if (preAuthFailed) {
+      return { error: Error(preAuthError ?? 'provider_unavailable') }
+    }
+    if (!this.deps.resolveClaudeAccountFingerprint) return { pin: {} }
     try {
       const liveFp = await this.deps.resolveClaudeAccountFingerprint(signal)
       checkAborted(signal)
-      return { fingerprint: liveFp }
+      return { pin: { fingerprint: liveFp } }
     } catch (error) {
       if (signal?.aborted) throw error
-      return undefined
+      return { error }
     }
   }
 
@@ -1172,16 +1183,23 @@ export class SchemaAssistant {
         ?? (expectedReasoningTarget ? this.deps.snapshotConnection?.(expectedReasoningTarget) : undefined)
         ?? (expectedReasoningTarget && expectedReasoningTarget.id === target.id ? config : undefined)
       const codexAccountPin: { fingerprint?: string } | undefined = config.providerId === 'codex-cli' ? {} : undefined
-      let claudeAccountPin: { fingerprint?: string } | undefined =
-        config.providerId === 'claude-code'
-          ? await this.pinClaudeAccount(true, input.expectedClaudeAccountFingerprint, signal)
-          : await this.tryPinClaudeAccount(
-              expectedSchemaTarget?.provider === 'claude-code' ||
-                expectedExtractTarget?.provider === 'claude-code' ||
-                expectedReasoningTarget?.provider === 'claude-code',
-              input.expectedClaudeAccountFingerprint,
-              signal,
-            )
+      let claudeAccountPin: { fingerprint?: string } | undefined
+      let preClaudeAuthError: unknown
+      if (config.providerId === 'claude-code') {
+        claudeAccountPin = await this.pinClaudeAccount(true, input.expectedClaudeAccountFingerprint, signal)
+      } else {
+        const preClaude = await this.tryPinClaudeAccount(
+          expectedSchemaTarget?.provider === 'claude-code' ||
+            expectedExtractTarget?.provider === 'claude-code' ||
+            expectedReasoningTarget?.provider === 'claude-code',
+          input.expectedClaudeAccountFingerprint,
+          signal,
+          input.expectedClaudePreAuthFailed,
+          input.expectedClaudePreAuthError,
+        )
+        claudeAccountPin = preClaude.pin
+        preClaudeAuthError = preClaude.error
+      }
       this.assertProviderEpochs(config.providerId, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
       const pinnedChatConfig = this.withAccountPins(config, codexAccountPin, claudeAccountPin)
       const verifyChatAssigned = () =>
@@ -1215,8 +1233,10 @@ export class SchemaAssistant {
           (mintsExtract && (expectedExtractTarget?.provider === 'claude-code' || expectedReasoningTarget?.provider === 'claude-code')) ||
           (mintsGenerate && expectedSchemaTarget?.provider === 'claude-code') ||
           (mintsCorrect && (target.provider === 'claude-code' || expectedSchemaTarget?.provider === 'claude-code'))
-        if (tokenNeedsClaude && !claudeAccountPin?.fingerprint) {
-          claudeAccountPin = await this.pinClaudeAccount(true, input.expectedClaudeAccountFingerprint, signal)
+        if (tokenNeedsClaude && this.deps.resolveClaudeAccountFingerprint && !claudeAccountPin?.fingerprint) {
+          // P4R3-3: Refuse Claude-dependent continuation tokens when eager pre-classification auth did not
+          // establish a verified fingerprint (never late-pin an account that only appeared after classify).
+          throw preClaudeAuthError ?? Error('provider_unavailable')
         }
         return {
           kind: 'requested',
@@ -1376,6 +1396,7 @@ export class SchemaAssistant {
       let sharedClaudePin: { fingerprint?: string } | undefined = input.expectedClaudeAccountFingerprint
         ? { fingerprint: input.expectedClaudeAccountFingerprint }
         : undefined
+      let preClaudeAuthError: unknown
       if (!input.direct) {
         const { target: chatTarget, config: chatConfig } = await this.loadVerifiedConfig(
           'chat',
@@ -1387,16 +1408,22 @@ export class SchemaAssistant {
         const chatCodexPin: { fingerprint?: string } | undefined = chatConfig.providerId === 'codex-cli'
           ? (sharedCodexPin ?? {})
           : undefined
-        const chatClaudePin: { fingerprint?: string } | undefined =
-          chatConfig.providerId === 'claude-code'
-            ? await this.pinClaudeAccount(true, sharedClaudePin?.fingerprint, signal)
-            : await this.tryPinClaudeAccount(
-                expectedSchemaTarget?.provider === 'claude-code' ||
-                  expectedExtractTarget?.provider === 'claude-code' ||
-                  expectedReasoningTarget?.provider === 'claude-code',
-                sharedClaudePin?.fingerprint,
-                signal,
-              )
+        let chatClaudePin: { fingerprint?: string } | undefined
+        if (chatConfig.providerId === 'claude-code') {
+          chatClaudePin = await this.pinClaudeAccount(true, sharedClaudePin?.fingerprint, signal)
+        } else {
+          const preClaude = await this.tryPinClaudeAccount(
+            expectedSchemaTarget?.provider === 'claude-code' ||
+              expectedExtractTarget?.provider === 'claude-code' ||
+              expectedReasoningTarget?.provider === 'claude-code',
+            sharedClaudePin?.fingerprint,
+            signal,
+            input.expectedClaudePreAuthFailed,
+            input.expectedClaudePreAuthError,
+          )
+          chatClaudePin = preClaude.pin
+          preClaudeAuthError = preClaude.error
+        }
         if (chatClaudePin) sharedClaudePin = chatClaudePin
         this.assertProviderEpochs(chatConfig.providerId, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
         // Pin pre-classification Schema & Extract configs (including distinct-provider keychain snapshots and CLI
@@ -1445,8 +1472,9 @@ export class SchemaAssistant {
           const tokenNeedsClaude =
             (mintsGenerate && expectedSchemaTarget?.provider === 'claude-code') ||
             (mintsExtract && (expectedExtractTarget?.provider === 'claude-code' || expectedReasoningTarget?.provider === 'claude-code'))
-          if (tokenNeedsClaude && !sharedClaudePin?.fingerprint) {
-            sharedClaudePin = await this.pinClaudeAccount(true, sharedClaudePin?.fingerprint, signal)
+          if (tokenNeedsClaude && this.deps.resolveClaudeAccountFingerprint && !sharedClaudePin?.fingerprint) {
+            // P4R3-3: Refuse Claude-dependent continuation tokens when eager pre-classification auth failed.
+            throw preClaudeAuthError ?? Error('provider_unavailable')
           }
           return {
             status: 'requested',
@@ -1484,9 +1512,11 @@ export class SchemaAssistant {
           if (
             this.deps.mintCorrectionToken &&
             (chatTarget.provider === 'claude-code' || expectedSchemaTarget?.provider === 'claude-code') &&
+            this.deps.resolveClaudeAccountFingerprint &&
             !sharedClaudePin?.fingerprint
           ) {
-            sharedClaudePin = await this.pinClaudeAccount(true, sharedClaudePin?.fingerprint, signal)
+            // P4R3-3: Refuse Claude-dependent continuation token when eager pre-classification auth failed.
+            throw preClaudeAuthError ?? Error('provider_unavailable')
           }
           return {
             status: 'requested',
@@ -1559,6 +1589,15 @@ export class SchemaAssistant {
       const schemaCodexPin: { fingerprint?: string } | undefined = schemaConfig.providerId === 'codex-cli'
         ? (sharedCodexPin ?? (input.expectedCodexAccountFingerprint ? { fingerprint: input.expectedCodexAccountFingerprint } : {}))
         : undefined
+      if (
+        !input.direct &&
+        schemaConfig.providerId === 'claude-code' &&
+        this.deps.resolveClaudeAccountFingerprint &&
+        !sharedClaudePin?.fingerprint
+      ) {
+        // P4R3-3: Refuse late-pinning Claude Schema edit when eager pre-classification auth failed.
+        throw preClaudeAuthError ?? Error('provider_unavailable')
+      }
       const schemaClaudePin = await this.pinClaudeAccount(
         schemaConfig.providerId === 'claude-code',
         sharedClaudePin?.fingerprint ?? input.expectedClaudeAccountFingerprint,
@@ -1650,14 +1689,21 @@ export class SchemaAssistant {
       const codexAccountPin: { fingerprint?: string } | undefined = initialConfig.providerId === 'codex-cli'
         ? { ...(input.expectedCodexAccountFingerprint ? { fingerprint: input.expectedCodexAccountFingerprint } : {}) }
         : undefined
-      const claudeAccountPin: { fingerprint?: string } | undefined =
-        initialConfig.providerId === 'claude-code'
-          ? await this.pinClaudeAccount(true, input.expectedClaudeAccountFingerprint, signal)
-          : await this.tryPinClaudeAccount(
-              expectedSchemaTarget?.provider === 'claude-code',
-              input.expectedClaudeAccountFingerprint,
-              signal,
-            )
+      let claudeAccountPin: { fingerprint?: string } | undefined
+      let preClaudeAuthError: unknown
+      if (initialConfig.providerId === 'claude-code') {
+        claudeAccountPin = await this.pinClaudeAccount(true, input.expectedClaudeAccountFingerprint, signal)
+      } else {
+        const preClaude = await this.tryPinClaudeAccount(
+          expectedSchemaTarget?.provider === 'claude-code',
+          input.expectedClaudeAccountFingerprint,
+          signal,
+          input.expectedClaudePreAuthFailed,
+          input.expectedClaudePreAuthError,
+        )
+        claudeAccountPin = preClaude.pin
+        preClaudeAuthError = preClaude.error
+      }
       this.assertProviderEpochs(initialConfig.providerId, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
       assertNoInlineKeyLeak(initialUserStrings, initialConfig.apiKey)
 
@@ -1710,6 +1756,14 @@ export class SchemaAssistant {
         }
         const hasTemplateChange = typeof sanitized.templateChange === 'string' && sanitized.templateChange.trim().length > 0
         if (!hasTemplateChange || !this.deps.mintEditToken) return sanitized
+        if (
+          expectedSchemaTarget?.provider === 'claude-code' &&
+          this.deps.resolveClaudeAccountFingerprint &&
+          !effectiveClaudeFp
+        ) {
+          // P4R3-3: Refuse Claude editToken when eager pre-call auth failed.
+          throw preClaudeAuthError ?? Error('provider_unavailable')
+        }
         return {
           ...sanitized,
           editToken: this.deps.mintEditToken({

@@ -131,4 +131,32 @@ describe('model key store', () => {
     expect(storedModelKeys(ACCOUNT)).toEqual({ [ID]: { provider: 'openai-compatible', baseUrl: BASE_A, key: KEY } })
     expect(modelKeyFor(ACCOUNT, connection)).toBe(KEY)
   })
+
+  it('P4R3-18: saveModelKey verifies read-back, returns false on quota/read-only failures, and suppresses stale previous keys', () => {
+    expect(saveModelKey(ACCOUNT, connection, 'sk-old-credential')).toBe(true)
+    expect(modelKeyFor(ACCOUNT, connection)).toBe('sk-old-credential')
+
+    // 1. QuotaExceededError during replacement -> returns false and removes stale previous key so it cannot be reused.
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded.', 'QuotaExceededError')
+    })
+    expect(saveModelKey(ACCOUNT, connection, 'sk-new-replacement')).toBe(false)
+    expect(modelKeyFor(ACCOUNT, connection)).toBeNull()
+    expect(storedModelKeys(ACCOUNT)).toEqual({})
+    setItemSpy.mockRestore()
+
+    // 2. Silent drop / read-only storage (setItem & removeItem do nothing, leaving sk-old readable in storage) -> suppresses stale key!
+    expect(saveModelKey(ACCOUNT, connection, 'sk-old-readonly')).toBe(true)
+    const noopSet = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    const noopRemove = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {})
+    expect(saveModelKey(ACCOUNT, connection, 'sk-new-readonly')).toBe(false)
+    expect(modelKeyFor(ACCOUNT, connection)).toBeNull()
+    expect(storedModelKeys(ACCOUNT)).toEqual({})
+    noopSet.mockRestore()
+    noopRemove.mockRestore()
+
+    // Once storage works again, saving a verified key succeeds cleanly.
+    expect(saveModelKey(ACCOUNT, connection, 'sk-recovered')).toBe(true)
+    expect(modelKeyFor(ACCOUNT, connection)).toBe('sk-recovered')
+  })
 })

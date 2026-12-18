@@ -172,10 +172,21 @@ const MECHANISM_OBJECT =
   `(?:(?:the|a|an)\\s+)?(?:(?:parameter|param|field|property|option|argument|keyword\\s+argument|key|type|format|mode|feature|value)\\s*[:=]?\\s*)?${MECHANISM_WITH_SUFFIX}\\b`
 const MECHANISM_SUBJECT =
   `(?:(?:the|a|an)\\s+)?(?:(?:parameter|param|field|property|option|argument|type|format|mode|feature|value)\\s+)?${MECHANISM_WITH_SUFFIX}\\b`
+const SCHEMA_VALIDATION_COMPLAINT_RE = new RegExp(
+  [
+    '\\b(?:missing\\s+required|required\\s+(?:property|field|parameter|key)|missing\\s+(?:property|field|key))\\b',
+    '\\b(?:expected\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|schema|list|map|dict)|must\\s+be\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|valid))\\b',
+    '\\b(?:failed\\s+to\\s+parse|cannot\\s+parse|malformed|syntax\\s+error)\\b',
+    '\\b(?:json[\\s_]schema|responseJsonSchema|responseSchema|response_schema|response_json_schema|response_format|tools|tool_choice)\\s+(?:type\\s*[:=]|type\\s+(?!is\\b|are\\b|not\\b|unsupported\\b|json_schema\\b|json_object\\b|for\\b|on\\b|with\\b|in\\b|by\\b)[A-Za-z_]|format\\s*[:=]|format\\s+(?!is\\b|are\\b|not\\b|unsupported\\b|for\\b|on\\b|with\\b|in\\b|by\\b)[A-Za-z_]|syntax|definition|validation|schema\\s+error)\\b',
+  ].join('|'),
+  'i',
+)
+const REFUSAL_TAIL =
+  '(?=$|[.,;!?)]|\\s+(?:for|by|on|with|in|when|under|at|to)\\b|\\s*:\\s*(?:json_schema|json_object|structured[_\\s]outputs?|(?:allowed|supported|valid)\\s+values?|only\\s+(?:supports?|text|json_object)|expected\\s+(?:text|json_object)|must\\s+be\\s+(?:text|json_object)|not\\s+supported|unsupported)\\b)'
 const EXPLICIT_MECHANISM_REFUSAL_RE = new RegExp(
   [
-    // Explicit refusal verb with the structured-output mechanism itself as the object.
-    `(?:does\\s+not\\s+support|doesnt\\s+support|cannot\\s+use|cant\\s+use|unsupported|not\\s+supported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown\\s+(?:field|parameter|param|property|argument|type|format|value|option|key)|unexpected\\s+(?:field|parameter|param|keyword\\s+argument|argument)|invalid\\s+(?:field|parameter|param|property|argument|type|format|value|option)|extra_forbidden|disallows?|rejects?)\\s*[:=\\-]?\\s*${MECHANISM_OBJECT}`,
+    // Explicit refusal verb with the structured-output mechanism itself as the object, terminated by a clause boundary (P4R3-17).
+    `(?:does\\s+not\\s+support|doesnt\\s+support|cannot\\s+use|cant\\s+use|unsupported|not\\s+supported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown\\s+(?:field|parameter|param|property|argument|type|format|value|option|key)|unexpected\\s+(?:field|parameter|param|keyword\\s+argument|argument)|invalid\\s+(?:field|parameter|param|property|argument|type|format|value|option)|extra_forbidden|disallows?|rejects?)\\s*[:=\\-]?\\s*${MECHANISM_OBJECT}${REFUSAL_TAIL}`,
     // Structured-output mechanism itself as the subject of a passive/copula-optional refusal ("response_format [is] not supported").
     `${MECHANISM_SUBJECT}\\s+(?:(?:is|are)\\s+(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown|disallowed|forbidden)|(?:not\\s+supported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|disallowed|forbidden)\\b|unsupported(?:$|[,.;!)]|\\s+(?:by|for|on|with|in)\\b))`,
   ].join('|'),
@@ -201,7 +212,13 @@ function isExplicitStructuredOutputRefusal(messageText: string, paramOrLoc = '',
   if (NESTED_SCHEMA_PATH_RE.test(paramOrLoc) || NESTED_SCHEMA_PATH_RE.test(normalizedMsg)) return false
   if (paramOrLoc && !TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc)) return false
   if (NAMED_NON_MECHANISM_PARAM_RE.test(normalizedMsg)) return false
-  if (SCHEMA_CONTENT_COMPLAINT_RE.test(normalizedMsg) || SCHEMA_CONTENT_COMPLAINT_RE.test(normalizedCode)) return false
+  if (
+    SCHEMA_CONTENT_COMPLAINT_RE.test(normalizedMsg) ||
+    SCHEMA_CONTENT_COMPLAINT_RE.test(normalizedCode) ||
+    SCHEMA_VALIDATION_COMPLAINT_RE.test(normalizedMsg)
+  ) {
+    return false
+  }
   if (EXPLICIT_MECHANISM_REFUSAL_RE.test(normalizedMsg)) return true
   if (
     TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc) &&
@@ -352,68 +369,77 @@ function stripOuterJsonFraming(text: string): string {
 const SCHEMA_TYPE_OR_FIELD_ERROR_RE =
   /\b(?:invalid\s+value\s+at|unsupported\s+type|invalid\s+type|invalid\s+format\s+(?:at|in|for|on)|unsupported\s+format\s+(?:at|in|for|on)|properties|items|prefixItems|\$defs|definitions|additionalProperties|patternProperties|oneOf|anyOf|allOf|format\s+validation)\b/i
 
+const PROVIDER_REFUSAL_TAIL = '(?=$|[.,;!?)]|\\s+(?:for|by|on|with|in|when|under|at|to)\\b)'
+const ANTHROPIC_VERB_REFUSAL_RE = new RegExp(
+  `\\b(?:does\\s+not\\s+support|doesn't\\s+support|unsupported|unrecognized|unknown(?:\\s+(?:field|parameter))?)\\s+(?:the\\s+)?(?:tool_choice|tools|tool\\s+use|function\\s+calling)\\b${PROVIDER_REFUSAL_TAIL}`,
+  'i',
+)
+const GOOGLE_VERB_REFUSAL_RE = new RegExp(
+  `\\b(?:unknown\\s+name|cannot\\s+find\\s+field|does\\s+not\\s+support|doesn't\\s+support|unsupported|unrecognized)\\s+(?:the\\s+)?(?:responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\\s+mode|controlled\\s+generation)\\b${PROVIDER_REFUSAL_TAIL}`,
+  'i',
+)
+const OLLAMA_VERB_REFUSAL_RE = new RegExp(
+  `\\b(?:does\\s+not\\s+support|doesn't\\s+support|unsupported|unrecognized|unknown\\s+(?:field|parameter))\\s+(?:the\\s+)?(?:format\\s+(?:parameter|field|option|schema)|structured\\s+outputs?|json\\s+schema)\\b${PROVIDER_REFUSAL_TAIL}`,
+  'i',
+)
+
 export function isExplicitAnthropicToolUnsupported(errBody: string): boolean {
   if (!errBody) return false
+  const normalized = errBody.replace(/['"`]/g, '')
   if (
-    /\binput_schema\b|\btools\s*(?:\[\d+\]|\.\d+)/i.test(errBody) ||
-    NESTED_SCHEMA_PATH_RE.test(errBody) ||
-    SCHEMA_CONTENT_COMPLAINT_RE.test(errBody) ||
-    SCHEMA_TYPE_OR_FIELD_ERROR_RE.test(errBody)
+    /\binput_schema\b|\btools\s*(?:\[\d+\]|\.\d+)/i.test(normalized) ||
+    NESTED_SCHEMA_PATH_RE.test(normalized) ||
+    SCHEMA_CONTENT_COMPLAINT_RE.test(normalized) ||
+    SCHEMA_VALIDATION_COMPLAINT_RE.test(normalized) ||
+    SCHEMA_TYPE_OR_FIELD_ERROR_RE.test(normalized)
   ) {
     return false
   }
   if (classifyHttp4xxError(errBody) === 'structured_output') return true
-  const normalized = errBody.replace(/['"`]/g, '')
   return (
     /\b(?:tool_choice|tools|tool\s+use|function\s+calling)\s+(?:(?:parameter|field|feature|mode)\s+)?(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|not\s+available|not\s+enabled|disallowed|unrecognized|unknown\s+(?:field|parameter))\b/i.test(
       normalized,
-    ) ||
-    /\b(?:does\s+not\s+support|doesn't\s+support|unsupported|unrecognized|unknown(?:\s+(?:field|parameter))?)\s+(?:the\s+)?(?:tool_choice|tools|tool\s+use|function\s+calling)\b/i.test(
-      normalized,
-    )
+    ) || ANTHROPIC_VERB_REFUSAL_RE.test(normalized)
   )
 }
 
 export function isExplicitGoogleStructuredUnsupported(errBody: string): boolean {
   if (!errBody) return false
+  const normalized = errBody.replace(/['"`]/g, '')
   if (
-    /\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema)\s*(?:\.|\[)/i.test(errBody) ||
-    NESTED_SCHEMA_PATH_RE.test(errBody) ||
-    SCHEMA_CONTENT_COMPLAINT_RE.test(errBody) ||
-    SCHEMA_TYPE_OR_FIELD_ERROR_RE.test(errBody)
+    /\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema)\s*(?:\.|\[)/i.test(normalized) ||
+    NESTED_SCHEMA_PATH_RE.test(normalized) ||
+    SCHEMA_CONTENT_COMPLAINT_RE.test(normalized) ||
+    SCHEMA_VALIDATION_COMPLAINT_RE.test(normalized) ||
+    SCHEMA_TYPE_OR_FIELD_ERROR_RE.test(normalized)
   ) {
     return false
   }
   if (classifyHttp4xxError(errBody) === 'structured_output') return true
-  const normalized = errBody.replace(/['"`]/g, '')
   return (
     /\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\s+mode|controlled\s+generation)\s+(?:(?:parameter|field|feature|mode)\s+)?(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|not\s+enabled|not\s+available|unrecognized)\b/i.test(
       normalized,
-    ) ||
-    /\b(?:unknown\s+name|cannot\s+find\s+field|does\s+not\s+support|doesn't\s+support|unsupported|unrecognized)\s+(?:the\s+)?(?:responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\s+mode|controlled\s+generation)\b/i.test(
-      normalized,
-    )
+    ) || GOOGLE_VERB_REFUSAL_RE.test(normalized)
   )
 }
 
 export function isExplicitOllamaStructuredUnsupported(errBody: string): boolean {
   if (!errBody) return false
+  const normalized = errBody.replace(/['"`]/g, '').trim()
   if (
-    NESTED_SCHEMA_PATH_RE.test(errBody) ||
-    SCHEMA_CONTENT_COMPLAINT_RE.test(errBody) ||
-    SCHEMA_TYPE_OR_FIELD_ERROR_RE.test(errBody)
+    NESTED_SCHEMA_PATH_RE.test(normalized) ||
+    SCHEMA_CONTENT_COMPLAINT_RE.test(normalized) ||
+    SCHEMA_VALIDATION_COMPLAINT_RE.test(normalized) ||
+    SCHEMA_TYPE_OR_FIELD_ERROR_RE.test(normalized)
   ) {
     return false
   }
   if (classifyHttp4xxError(errBody) === 'structured_output') return true
-  const normalized = errBody.replace(/['"`]/g, '').trim()
   return (
     /\b(?:format\s+(?:parameter|field|option|schema)|structured\s+outputs?|json\s+schema)\s+(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|not\s+available|not\s+enabled|unrecognized|unknown)\b/i.test(
       normalized,
     ) ||
-    /\b(?:does\s+not\s+support|doesn't\s+support|unsupported|unrecognized|unknown\s+(?:field|parameter))\s+(?:the\s+)?(?:format\s+(?:parameter|field|option|schema)|structured\s+outputs?|json\s+schema)\b/i.test(
-      normalized,
-    ) ||
+    OLLAMA_VERB_REFUSAL_RE.test(normalized) ||
     /^(?:\{\s*error\s*:\s*)?(?:invalid|unsupported)\s+format(?:\s+parameter|\s+option|\s+field)?(?:\s*[:.]?\s*(?:must\s+be\s+json|expected\s+json))?\s*\}?$/i.test(
       normalized,
     )
@@ -2688,12 +2714,24 @@ function claudeAccountFingerprint(parsed: Record<string, unknown>): string | nul
     }
     return ''
   }
-  const accountId = pick('accountId', 'account_id', 'userId', 'user_id', 'uuid', 'sub')
+  const accountId = pick(
+    'accountId',
+    'account_id',
+    'accountUuid',
+    'account_uuid',
+    'userId',
+    'user_id',
+    'userUuid',
+    'user_uuid',
+    'uuid',
+    'sub',
+  )
   const email = pick('email')
   const orgId = pick('orgId', 'org_id', 'organizationId', 'organization_id')
   const storedOrgUuid = pick('storedLoginOrganizationUuid')
-  // Require at least one stable, account-specific identity field (never authMethod alone — P4R2-5).
-  if (!accountId && !email && !orgId && !storedOrgUuid) return null
+  // P4R2-5 + P4R3-2: Require an INDIVIDUAL account identifier or email — org identifiers alone cannot
+  // distinguish two researchers in the same organization and are retained as additional components only.
+  if (!accountId && !email) return null
   const authMethod = nonEmptyIdentityField(parsed, 'authMethod')
   const parts = ['claude-code', authMethod, accountId, email, orgId, storedOrgUuid]
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex')
@@ -2764,6 +2802,11 @@ async function claudeCode(
   const resolved = resolveClaudeExecutable(executable)
   if (!resolved) reject('claude_not_installed', true)
 
+  // P4R3-1: Complete ALL async config/keychain verification BEFORE the final live Claude account
+  // check so no async await (such as serialized keychain access) can open a switch window between
+  // verifying the Claude account and spawning `claude`.
+  await runVerifyRetry(beforeDispatch, signal)
+
   const auth = await checkClaudeAuthStatus(signal, executable)
   if (auth.state === 'not_installed') reject('claude_not_installed', true)
   if (auth.state === 'unauthenticated') reject('credential_rejected', true)
@@ -2775,7 +2818,16 @@ async function claudeCode(
     accountPin.fingerprint = auth.accountFingerprint
   }
 
-  await runVerifyRetry(beforeDispatch, signal)
+  // Synchronous-only final check (zero awaits) immediately before spawning `claude`.
+  if (signal?.aborted) reject('cancelled', true)
+  if (accountPin?.verifySync) {
+    try {
+      accountPin.verifySync()
+    } catch (error) {
+      if (error instanceof Error && error.message === 'cancelled') reject('cancelled', true)
+      reject('connection_changed', true)
+    }
+  }
 
   // Keep argv strictly limited to static controls and validated model IDs (P4-4):
   // ALL dynamic system prompts, researcher correction guidance, schemas, and user text travel over stdin only.

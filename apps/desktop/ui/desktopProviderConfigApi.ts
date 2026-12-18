@@ -23,6 +23,7 @@ import {
 import { Button, Pill } from '../../studio/src/ui'
 import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
 import type { OcrModel } from '../src/models.ts'
+import type { CodexAuthStatus } from '../src/transport.ts'
 import type { DesktopInvoke } from './desktopSchema.ts'
 import { makeAbortError } from './desktopChat.ts'
 import { call } from './native.ts'
@@ -70,7 +71,10 @@ export type DesktopProviderConfigApiOptions = {
   renderCodexRuntime?: (
     connection?: ModelConnection,
     codexRuntime?: CodexRuntimeSnapshot | null,
-    context?: { onRefreshModels?: () => void },
+    context?: {
+      onRefreshModels?: () => void
+      onAuthStateObserved?: (status: CodexAuthStatus) => void
+    },
   ) => React.ReactNode
 }
 
@@ -89,17 +93,27 @@ function toProviderConfigError(reason: unknown): Error {
   return new ModelConfigApiError(400, code || 'provider_config_error', explainDesktopError(reason))
 }
 
+function canonicalizePercentEncoding(pathname: string): string {
+  return pathname.replace(/%([0-9A-Fa-f]{2})/g, (_match, hex: string) => {
+    const byte = Number.parseInt(hex, 16)
+    const ch = String.fromCharCode(byte)
+    if (/^[A-Za-z0-9._~-]$/.test(ch)) return ch
+    return `%${hex.toUpperCase()}`
+  })
+}
+
 function normalizeHttpBase(url: string, provider?: ProviderKind): string {
   const trimmed = url.trim()
   if (!trimmed) return ''
   try {
     const parsed = new URL(trimmed)
+    const canonicalPath = canonicalizePercentEncoding(parsed.pathname)
     const strippedPath =
       provider === 'ollama'
-        ? parsed.pathname.replace(/\/+$/, '').replace(/(?:\/+api\/(?:chat|tags))+$/i, '')
+        ? canonicalPath.replace(/\/+$/, '').replace(/(?:\/+api\/(?:chat|tags))+$/i, '')
         : provider === 'openai-compatible' || provider === 'vllm'
-          ? parsed.pathname.replace(/\/+$/, '').replace(/(?:\/+chat\/completions)+$/i, '')
-          : parsed.pathname.replace(/\/+$/, '')
+          ? canonicalPath.replace(/\/+$/, '').replace(/(?:\/+chat\/completions)+$/i, '')
+          : canonicalPath.replace(/\/+$/, '')
     return `${parsed.origin}${strippedPath}`
   } catch {
     return trimmed.replace(/\/+$/, '')
@@ -416,11 +430,68 @@ export function createDesktopProviderConfigApi(
   options?: DesktopProviderConfigApiOptions,
 ): DesktopProviderConfigApi {
   const savedListeners = new Set<(config: ModelConfig) => void>()
+  const runtimeRefreshListeners = new Set<(provider: ProviderKind) => void>()
   let cachedConfig: ModelConfig | null = null
   let cachedExtractionRoutes: ProviderConfigExtractionRoutes | null = null
   let cachedClaudeStatus: ClaudeCodeStatusState = 'not_installed'
   let cachedCodexRuntime: CodexRuntimeSnapshot | null = null
+  let lastKnownCodexAuthState: CodexAuthStatus['state'] | null = null
+  let codexPollTimer: ReturnType<typeof setTimeout> | undefined
+  let codexPollGeneration = 0
   const savedBaseUrls = new Map<string, { provider: ProviderKind; baseUrl: string | null }>()
+
+  const notifyProviderRuntimeRefresh = (provider: ProviderKind) => {
+    for (const listener of runtimeRefreshListeners) {
+      listener(provider)
+    }
+  }
+
+  const stopCodexAuthPoll = () => {
+    codexPollGeneration += 1
+    if (codexPollTimer !== undefined) {
+      clearTimeout(codexPollTimer)
+      codexPollTimer = undefined
+    }
+  }
+
+  const startCodexAuthPoll = () => {
+    if (runtimeRefreshListeners.size === 0 || codexPollTimer !== undefined) return
+    const generation = ++codexPollGeneration
+    const tick = async () => {
+      codexPollTimer = undefined
+      if (generation !== codexPollGeneration || runtimeRefreshListeners.size === 0) return
+      try {
+        const next = await invoke<CodexAuthStatus>('codexAuthStatus', {})
+        if (generation !== codexPollGeneration || runtimeRefreshListeners.size === 0) return
+        observeCodexAuthStatus(next)
+      } catch {
+        if (generation === codexPollGeneration && runtimeRefreshListeners.size > 0 && lastKnownCodexAuthState === 'pending') {
+          codexPollTimer = setTimeout(() => { void tick() }, 1000)
+        }
+      }
+    }
+    codexPollTimer = setTimeout(() => { void tick() }, 1000)
+  }
+
+  const observeCodexAuthStatus = (status: CodexAuthStatus) => {
+    const prev = lastKnownCodexAuthState
+    lastKnownCodexAuthState = status.state
+    if (status.state === 'pending') {
+      startCodexAuthPoll()
+    } else {
+      stopCodexAuthPoll()
+    }
+    if (
+      prev !== null &&
+      prev !== status.state &&
+      (status.state === 'authenticated' ||
+        prev === 'authenticated' ||
+        status.state === 'not_installed' ||
+        prev === 'not_installed')
+    ) {
+      notifyProviderRuntimeRefresh('codex-cli')
+    }
+  }
 
   const syncSnapshot = (config: ModelConfig, extractionRoutes?: ProviderConfigExtractionRoutes | null) => {
     cachedConfig = config
@@ -471,16 +542,35 @@ export function createDesktopProviderConfigApi(
             context?.role,
           ),
       },
+      subscribeProviderRuntimeRefresh: listener => {
+        runtimeRefreshListeners.add(listener)
+        if (lastKnownCodexAuthState === 'pending') startCodexAuthPoll()
+        return () => {
+          runtimeRefreshListeners.delete(listener)
+          if (runtimeRefreshListeners.size === 0) stopCodexAuthPoll()
+        }
+      },
       renderProviderRuntime: (provider, connection, context) => {
         if (provider === 'codex-cli') {
-          return options?.renderCodexRuntime?.(connection, cachedCodexRuntime, context) ?? null
+          return (
+            options?.renderCodexRuntime?.(connection, cachedCodexRuntime, {
+              onRefreshModels: () => {
+                if (runtimeRefreshListeners.size > 0) notifyProviderRuntimeRefresh('codex-cli')
+                else context?.onRefreshModels?.()
+              },
+              onAuthStateObserved: observeCodexAuthStatus,
+            }) ?? null
+          )
         }
         if (provider === 'claude-code') {
           return React.createElement(ClaudeCodeRuntimePanel, {
             key: `claude-${cachedClaudeStatus}`,
             initialState: cachedClaudeStatus,
             invoke,
-            onRefreshModels: context?.onRefreshModels,
+            onRefreshModels: () => {
+              if (runtimeRefreshListeners.size > 0) notifyProviderRuntimeRefresh('claude-code')
+              else context?.onRefreshModels?.()
+            },
           })
         }
         return null
@@ -525,6 +615,14 @@ export function createDesktopProviderConfigApi(
           ...(input.useStoredKey === true ? { useStoredKey: true } : {}),
         })
         checkAborted(signal)
+        if (input.connection.provider === 'codex-cli' && lastKnownCodexAuthState === null) {
+          lastKnownCodexAuthState =
+            result.status === 'connected'
+              ? 'authenticated'
+              : result.status === 'not_installed'
+                ? 'not_installed'
+                : 'unauthenticated'
+        }
         return result
       } catch (reason) {
         if (signal?.aborted) throw makeAbortError()

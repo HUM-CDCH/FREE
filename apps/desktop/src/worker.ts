@@ -218,6 +218,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
     let adoptedSnapshot: Record<string, unknown> | undefined
     let reprocessValueIds: string[] | undefined
     let priorAnswers: Packet['answers'] | undefined
+    let postAdoptionAnswers: Packet['answers'] | undefined
     if (selectionRow && selectionRow.historicalSnapshot !== null && selectionRow.historicalSnapshot > 0) {
       const histPacket = q.latest(id, selectionRow.historicalSnapshot)
       if (histPacket) {
@@ -227,11 +228,19 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
           ...histPacket.snapshot,
         }
         reprocessValueIds = selectionRow.reprocessValueIds
-        priorAnswers = q.allPriorAnswers(
-          id,
-          Math.max(selectionRow.historicalSnapshot, job.version),
-          inputs.selectionId,
-        )
+        // P4R3-12: Split answers across the adoption boundary:
+        // - `priorAnswers`: committed up to `historicalSnapshot` (subject to selective reprocess exclusions)
+        // - `post_adoption_answers`: committed strictly AFTER `historicalSnapshot` (already freshly regenerated
+        //   post-adoption, so switching an unrelated role preserves them without re-charging!).
+        priorAnswers = q.allPriorAnswers(id, selectionRow.historicalSnapshot, inputs.selectionId)
+        if (job.version > selectionRow.historicalSnapshot) {
+          postAdoptionAnswers = q.allPriorAnswers(
+            id,
+            job.version,
+            inputs.selectionId,
+            selectionRow.historicalSnapshot,
+          )
+        }
       }
     } else if (selectionRow && selectionRow.ordinal > 1 && job.version > 0 && inputs.replayKeyVersion === 3) {
       // Preserve committed answers from prior selections on replayKeyVersion 3 role switches
@@ -246,6 +255,9 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
       answers,
       ...(adoptedSnapshot ? { adoptedSnapshot, reprocessValueIds } : {}),
       ...(priorAnswers && Object.keys(priorAnswers).length ? { priorAnswers } : {}),
+      ...(postAdoptionAnswers && Object.keys(postAdoptionAnswers).length
+        ? { post_adoption_answers: postAdoptionAnswers }
+        : {}),
       ...(initialGuidance?.length ? { guidance: initialGuidance } : {}),
     }
     const answered = new Map<string, string>()

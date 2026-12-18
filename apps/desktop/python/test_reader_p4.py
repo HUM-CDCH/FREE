@@ -2320,3 +2320,729 @@ def test_legacy_v2_codex_alias_invalidated_on_sensitive_changes(tmp_path: Path):
         assert replay_check._lookup_prior_answer("fields", alt_v3_key, 0, False, alt_req) is None, (
             f"changing base_request[{field!r}] must invalidate legacy codex v2 alias"
         )
+
+
+def _reply_article_with_optional_doc(
+    req: dict,
+    *,
+    title_value: str = "Atlante",
+    edition_value: str = "Edition 1595",
+) -> dict:
+    if req["stage"] == "document":
+        props = req["schema"].get("properties", {})
+        ed_spec = props.get("edition")
+        if isinstance(ed_spec, dict) and "properties" in ed_spec and "value" in ed_spec["properties"]:
+            body = {"edition": {"value": edition_value, "quote": edition_value}}
+        else:
+            body = {"edition": edition_value}
+        return {"text": json.dumps(body), "inputTokens": 60, "outputTokens": 25}
+    return _reply_article_with_grounding(req, title_value)
+
+
+def _run_article_with_adoption(
+    reader,
+    inputs: dict,
+    run_dir: Path,
+    *,
+    title_value: str = "Atlante",
+    edition_value: str = "Edition 1595",
+    adopted_snapshot: dict | None = None,
+    reprocess_value_ids: tuple[str, ...] | list[str] = (),
+    prior_answers: dict[str, dict] | None = None,
+    post_adoption_answers: dict[str, dict] | None = None,
+) -> tuple[dict, dict[str, dict], list[dict]]:
+    answers: dict[str, dict] = {}
+    fresh: set[str] = set()
+    emitted: list[dict] = []
+    state = None
+    for _ in range(16):
+        state = reader.step(
+            inputs,
+            run_dir,
+            answers,
+            None,
+            fresh,
+            adopted_snapshot=adopted_snapshot,
+            reprocess_value_ids=reprocess_value_ids,
+            prior_answers=prior_answers,
+            post_adoption_answers=post_adoption_answers,
+        )
+        if state["done"]:
+            break
+        fresh = set()
+        for req in state["pending"]:
+            emitted.append(req)
+            answers[req["key"]] = _reply_article_with_optional_doc(
+                req,
+                title_value=title_value,
+                edition_value=edition_value,
+            )
+            fresh.add(req["key"])
+    assert state is not None and state["done"] is True
+    return state, answers, emitted
+
+
+def test_post_adoption_answers_preserve_regenerated_fields_across_reasoning_switch(tmp_path: Path):
+    """P4R3-12: Fresh post-adoption Fields answer (v2) survives a Reasoning-only switch (v3) while switching Fields itself (A -> C) still re-runs cleanly."""
+    reader = _load_reader()
+    fields_a = {
+        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "name": "Fields A",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "baseUrl": "https://api.openai.com/v1",
+        "contextTokens": 128_000,
+        "maxTokens": 16_384,
+        "credential": "remembered",
+    }
+    fields_c = {
+        "id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        "name": "Fields C",
+        "provider": "openai",
+        "model": "gpt-4o",
+        "baseUrl": "https://api.openai.com/v1",
+        "contextTokens": 128_000,
+        "maxTokens": 16_384,
+        "credential": "remembered",
+    }
+    reasoning_a = {
+        "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "name": "Reasoning A",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "contextTokens": 200_000,
+        "maxTokens": 64_000,
+        "credential": "remembered",
+    }
+    reasoning_b = {
+        **reasoning_a,
+        "id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "name": "Reasoning B",
+        "model": "claude-opus-4-5",
+    }
+
+    # 1. Run v1 (Fields A, Reasoning A): completes with title="Atlante v1".
+    inputs_v1 = _make_article_inputs(
+        tmp_path,
+        ["Title: Atlante", "Published in 1595."],
+        target=fields_a,
+        reasoning_target=reasoning_a,
+        replay_key_version=3,
+    )
+    st_v1, ans_v1, emitted_v1 = _run_article_with_adoption(reader, inputs_v1, tmp_path, title_value="Atlante v1")
+    assert st_v1["snapshot"]["coverage"]["processingComplete"] is True
+    assert st_v1["snapshot"]["records"] == [{"title": "Atlante v1"}]
+    assert any(r["stage"] == "record" and r["role"] == "fields" for r in emitted_v1)
+    assert any(r["stage"] == "grounding" and r["role"] == "reasoning" for r in emitted_v1)
+    title_val_v1 = next(v for v in st_v1["snapshot"]["values"] if v["fieldId"] == "title")
+    snap_v1 = {"id": "job:v1", "version": 1, **st_v1["snapshot"]}
+
+    # 2. Adopt snapshot v1 with selective title reprocessing; pause right after committing fresh Fields answer at v2.
+    inputs_v2 = {
+        **inputs_v1,
+        "selectionId": "55555555-5555-4555-8555-555555555555",
+    }
+    st_v2_pending = reader.step(
+        inputs_v2,
+        tmp_path,
+        {},
+        None,
+        (),
+        adopted_snapshot=snap_v1,
+        reprocess_value_ids=[title_val_v1["id"]],
+        prior_answers=ans_v1,
+    )
+    assert st_v2_pending["done"] is False
+    assert len(st_v2_pending["pending"]) == 1
+    v2_record_req = st_v2_pending["pending"][0]
+    assert v2_record_req["stage"] == "record"
+    assert v2_record_req["role"] == "fields"
+    assert v2_record_req["key"] in ans_v1  # Same Fields A key was bypassed from pre-adoption v1!
+
+    post_adoption_v2 = {
+        v2_record_req["key"]: _reply_article_with_optional_doc(v2_record_req, title_value="Atlante v2"),
+    }
+    st_v2_after_fields = reader.step(
+        inputs_v2,
+        tmp_path,
+        dict(post_adoption_v2),
+        None,
+        {v2_record_req["key"]},
+        adopted_snapshot=snap_v1,
+        reprocess_value_ids=[title_val_v1["id"]],
+        prior_answers=ans_v1,
+    )
+    assert st_v2_after_fields["done"] is False
+    assert all(p["stage"] == "grounding" and p["role"] == "reasoning" for p in st_v2_after_fields["pending"])
+
+    # 3. Resume at v3 switching ONLY Reasoning (A -> B), inheriting historicalSnapshot=v1 & reprocess_value_ids=[title].
+    #    post_adoption_answers carries v2's fresh Fields answer while prior_answers carries pre-adoption v1 answers.
+    inputs_v3_switch_reasoning = {
+        **inputs_v1,
+        "selectionId": "66666666-6666-4666-8666-666666666666",
+        "reasoningTarget": reasoning_b,
+    }
+    # Passing post_adoption_answers has zero impact on replay binding digests.
+    replay_without_post = reader.Replay(
+        inputs_v3_switch_reasoning,
+        inputs_v3_switch_reasoning["sourceDigest"],
+        {},
+        adopted_snapshot=snap_v1,
+        reprocess_value_ids=[title_val_v1["id"]],
+        prior_answers=ans_v1,
+    )
+    replay_with_post = reader.Replay(
+        inputs_v3_switch_reasoning,
+        inputs_v3_switch_reasoning["sourceDigest"],
+        {},
+        adopted_snapshot=snap_v1,
+        reprocess_value_ids=[title_val_v1["id"]],
+        prior_answers=ans_v1,
+        post_adoption_answers=post_adoption_v2,
+    )
+    assert replay_without_post.binding == replay_with_post.binding
+    assert replay_without_post.bindings == replay_with_post.bindings
+    assert replay_without_post.post_adoption_answers == {}
+
+    st_v3, ans_v3, emitted_v3 = _run_article_with_adoption(
+        reader,
+        inputs_v3_switch_reasoning,
+        tmp_path,
+        title_value="SHOULD NOT RE-RUN FIELDS",
+        adopted_snapshot=snap_v1,
+        reprocess_value_ids=[title_val_v1["id"]],
+        prior_answers=ans_v1,
+        post_adoption_answers=post_adoption_v2,
+    )
+    assert st_v3["snapshot"]["coverage"]["processingComplete"] is True
+    assert emitted_v3
+    assert not any(r["role"] == "fields" or r["stage"] == "record" for r in emitted_v3)
+    assert all(r["role"] == "reasoning" and r["stage"] == "grounding" for r in emitted_v3)
+    assert st_v3["snapshot"]["records"] == [{"title": "Atlante v2"}]
+    assert v2_record_req["key"] not in ans_v3
+
+    # 4. Backwards compatibility: omitting post_adoption_answers (None) still bypasses pre-adoption v1 and re-runs Fields.
+    st_compat, _, emitted_compat = _run_article_with_adoption(
+        reader,
+        inputs_v3_switch_reasoning,
+        tmp_path,
+        title_value="Atlante Fallback",
+        adopted_snapshot=snap_v1,
+        reprocess_value_ids=[title_val_v1["id"]],
+        prior_answers=ans_v1,
+        post_adoption_answers=None,
+    )
+    assert st_compat["snapshot"]["coverage"]["processingComplete"] is True
+    assert any(r["role"] == "fields" and r["stage"] == "record" for r in emitted_compat)
+    assert st_compat["snapshot"]["records"] == [{"title": "Atlante Fallback"}]
+
+    # 5. Switching Fields itself (A -> C) does NOT hit v2's Fields A answer in post_adoption_answers and re-runs Fields on C!
+    inputs_v3_switch_fields = {
+        **inputs_v1,
+        "selectionId": "77777777-7777-4777-8777-777777777777",
+        "target": fields_c,
+        "model": fields_c["model"],
+        "maxTokens": fields_c["maxTokens"],
+        "contextTokens": fields_c["contextTokens"],
+        "reasoningTarget": reasoning_b,
+    }
+    st_v3_c, _, emitted_v3_c = _run_article_with_adoption(
+        reader,
+        inputs_v3_switch_fields,
+        tmp_path,
+        title_value="Atlante From Fields C",
+        adopted_snapshot=snap_v1,
+        reprocess_value_ids=[title_val_v1["id"]],
+        prior_answers=ans_v1,
+        post_adoption_answers=post_adoption_v2,
+    )
+    assert st_v3_c["snapshot"]["coverage"]["processingComplete"] is True
+    record_calls_c = [r for r in emitted_v3_c if r["stage"] == "record"]
+    grounding_calls_c = [r for r in emitted_v3_c if r["stage"] == "grounding"]
+    assert len(record_calls_c) == 1
+    assert record_calls_c[0]["role"] == "fields"
+    assert record_calls_c[0]["key"] != v2_record_req["key"]
+    assert len(grounding_calls_c) >= 1
+    assert all(r["role"] == "reasoning" for r in grounding_calls_c)
+    assert st_v3_c["snapshot"]["records"] == [{"title": "Atlante From Fields C"}]
+
+
+def test_post_adoption_answers_still_bypass_uncommitted_reprocessed_fields_and_exclude_truncated(tmp_path: Path):
+    """P4R3-12: Uncommitted reprocessed fields stay bypassed from prior_answers; truncated post-adoption replies are excluded; verified legacy v2 aliases work on post_adoption_answers."""
+    reader = _load_reader()
+    fields_a = {
+        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "name": "Fields A",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "baseUrl": "https://api.openai.com/v1",
+        "contextTokens": 128_000,
+        "maxTokens": 16_384,
+        "credential": "remembered",
+    }
+    reasoning_a = {
+        "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "name": "Reasoning A",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "contextTokens": 200_000,
+        "maxTokens": 64_000,
+        "credential": "remembered",
+    }
+    reasoning_b = {
+        **reasoning_a,
+        "id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "name": "Reasoning B",
+        "model": "claude-opus-4-5",
+    }
+
+    # A. Article with TWO selectively reprocessed fields (`title` record field + `edition` document field):
+    #    v2 commits ONLY `title` (`stage="record"`), leaving `edition` (`stage="document"`) uncommitted post-adoption.
+    art_dir = tmp_path / "article_two_fields"
+    inputs_v1 = _make_article_inputs(
+        art_dir,
+        ["Title: Atlante", "Edition 1595"],
+        target=fields_a,
+        reasoning_target=reasoning_a,
+        replay_key_version=3,
+    )
+    inputs_v1["schema"]["schemaNodes"].append({
+        "id": "edition",
+        "name": "edition",
+        "type": "string",
+        "valueSource": "document",
+    })
+    st_v1, ans_v1, emitted_v1 = _run_article_with_adoption(
+        reader,
+        inputs_v1,
+        art_dir,
+        title_value="Atlante v1",
+        edition_value="Edition v1",
+    )
+    assert st_v1["snapshot"]["coverage"]["processingComplete"] is True
+    assert any(r["stage"] == "record" for r in emitted_v1)
+    assert any(r["stage"] == "document" for r in emitted_v1)
+    assert any(r["stage"] == "grounding" for r in emitted_v1)
+    title_val = next(v for v in st_v1["snapshot"]["values"] if v["fieldId"] == "title")
+    edition_val = next(v for v in st_v1["snapshot"]["values"] if v["fieldId"] == "edition")
+    snap_v1 = {"id": "job:v1", "version": 1, **st_v1["snapshot"]}
+    reprocess_both = [title_val["id"], edition_val["id"]]
+
+    # v2 runs first step: commits fresh `title` (`record`), pauses BEFORE `edition` (`document`) runs!
+    inputs_v2 = {**inputs_v1, "selectionId": "55555555-5555-4555-8555-555555555555"}
+    st_v2_step1 = reader.step(
+        inputs_v2,
+        art_dir,
+        {},
+        None,
+        (),
+        adopted_snapshot=snap_v1,
+        reprocess_value_ids=reprocess_both,
+        prior_answers=ans_v1,
+    )
+    assert st_v2_step1["done"] is False
+    assert [p["stage"] for p in st_v2_step1["pending"]] == ["record"]
+    v2_record_req = st_v2_step1["pending"][0]
+    post_adoption_v2 = {
+        v2_record_req["key"]: _reply_article_with_optional_doc(v2_record_req, title_value="Atlante v2"),
+    }
+
+    # v3 switches ONLY Reasoning (A -> B):
+    # - `title` (`record`) MUST reuse v2's post-adoption answer (0 `record` calls re-billed!)
+    # - `edition` (`document`) was NOT committed post-adoption (only exists in pre-adoption `ans_v1`),
+    #   so it MUST still be bypassed by `_bypasses_prior_answers()` and re-run!
+    # - `grounding` MUST run on Reasoning B!
+    inputs_v3 = {
+        **inputs_v1,
+        "selectionId": "66666666-6666-4666-8666-666666666666",
+        "reasoningTarget": reasoning_b,
+    }
+    st_v3, _, emitted_v3 = _run_article_with_adoption(
+        reader,
+        inputs_v3,
+        art_dir,
+        title_value="MUST NOT RE-RUN TITLE",
+        edition_value="Edition v2",
+        adopted_snapshot=snap_v1,
+        reprocess_value_ids=reprocess_both,
+        prior_answers=ans_v1,
+        post_adoption_answers=post_adoption_v2,
+    )
+    assert st_v3["snapshot"]["coverage"]["processingComplete"] is True
+    assert not any(r["stage"] == "record" for r in emitted_v3)
+    doc_calls = [r for r in emitted_v3 if r["stage"] == "document"]
+    grounding_calls = [r for r in emitted_v3 if r["stage"] == "grounding"]
+    assert len(doc_calls) == 1
+    assert doc_calls[0]["role"] == "fields"
+    assert doc_calls[0]["key"] in ans_v1  # Pre-adoption document answer existed and was properly bypassed!
+    assert len(grounding_calls) >= 1
+    assert all(r["role"] == "reasoning" for r in grounding_calls)
+    by_field = {v["fieldId"]: v["modelValue"] for v in st_v3["snapshot"]["values"]}
+    assert by_field["title"] == "Atlante v2"
+    assert by_field["edition"] == "Edition v2"
+
+    # B. Truncated (`finish == "length"`) post-adoption reply MUST still be excluded (never reused and never falls back to bypassed pre-adoption v1).
+    truncated_post = {
+        v2_record_req["key"]: {
+            "text": "",
+            "inputTokens": 80,
+            "outputTokens": 128,
+            "finish": "length",
+        },
+    }
+    st_trunc_first = reader.step(
+        inputs_v3,
+        art_dir,
+        {},
+        None,
+        (),
+        adopted_snapshot=snap_v1,
+        reprocess_value_ids=reprocess_both,
+        prior_answers=ans_v1,
+        post_adoption_answers=truncated_post,
+    )
+    assert st_trunc_first["done"] is False
+    assert [p["stage"] for p in st_trunc_first["pending"]] == ["record"]
+    assert st_trunc_first["pending"][0]["key"] == v2_record_req["key"]
+
+    # Defense-in-depth: even if a truncated entry is present directly in `replay.post_adoption_answers`, `_lookup_prior_answer` excludes it.
+    replay_direct = reader.Replay(
+        inputs_v3,
+        inputs_v3["sourceDigest"],
+        {},
+        adopted_snapshot=snap_v1,
+        reprocess_value_ids=reprocess_both,
+        prior_answers=ans_v1,
+        post_adoption_answers=truncated_post,
+    )
+    assert replay_direct.post_adoption_answers == {}
+    replay_direct.post_adoption_answers[v2_record_req["key"]] = truncated_post[v2_record_req["key"]]
+    base_req_stub = {
+        "stage": v2_record_req["stage"],
+        "system": v2_record_req["system"],
+        "user": v2_record_req["user"],
+        "schema": v2_record_req["schema"],
+        "max_tokens": v2_record_req["max_tokens"],
+    }
+    assert (
+        replay_direct._lookup_prior_answer(
+            "fields",
+            v2_record_req["key"],
+            0,
+            False,
+            base_req_stub,
+            bypass_pre_adoption=True,
+        )
+        is None
+    )
+
+    # C. Catalog with TWO selectively reprocessed entries (`Entry 1` and `Entry 2`):
+    #    v2 commits ONLY `Entry 1` post-adoption while `Entry 2` remains only in pre-adoption `prior_answers`.
+    cat_dir = tmp_path / "catalog_two_entries"
+    cat_v1 = _make_catalog_inputs(
+        cat_dir,
+        {1: ["Entry 1: Alpha artifact"], 2: ["Entry 2: Beta artifact"]},
+        target=fields_a,
+        reasoning_target=reasoning_a,
+        replay_key_version=3,
+    )
+    st_cat_v1, ans_cat_v1, _ = _run_catalog_to_completion(
+        reader,
+        cat_v1,
+        cat_dir,
+        {"Entry 1:": "Alpha v1", "Entry 2:": "Beta v1"},
+    )
+    alpha_val = next(v for v in st_cat_v1["snapshot"]["values"] if v["modelValue"] == "Alpha v1")
+    beta_val = next(v for v in st_cat_v1["snapshot"]["values"] if v["modelValue"] == "Beta v1")
+    cat_snap_v1 = {"id": "cat:v1", "version": 1, **st_cat_v1["snapshot"]}
+    cat_reproc_both = (alpha_val["id"], beta_val["id"])
+
+    cat_v2 = {**cat_v1, "selectionId": "55555555-5555-4555-8555-555555555556"}
+    st_cat_v2 = reader.step(
+        cat_v2,
+        cat_dir,
+        {},
+        None,
+        (),
+        adopted_snapshot=cat_snap_v1,
+        reprocess_value_ids=cat_reproc_both,
+        prior_answers=ans_cat_v1,
+    )
+    assert st_cat_v2["done"] is False
+    entry1_req = next(p for p in st_cat_v2["pending"] if p["stage"] == "entry" and "Entry 1:" in p["user"])
+    entry2_req = next(p for p in st_cat_v2["pending"] if p["stage"] == "entry" and "Entry 2:" in p["user"])
+    assert entry1_req["key"] in ans_cat_v1
+    assert entry2_req["key"] in ans_cat_v1
+    cat_post_v2 = {
+        entry1_req["key"]: _reply_catalog(entry1_req, {"Entry 1:": "Alpha v2"}),
+    }
+
+    cat_v3 = {
+        **cat_v1,
+        "selectionId": "66666666-6666-4666-8666-666666666667",
+        "reasoningTarget": reasoning_b,
+    }
+    answers_cat_v3: dict[str, dict] = {}
+    fresh_cat: set[str] = set()
+    emitted_cat_v3: list[dict] = []
+    st_cat_v3 = None
+    for _ in range(12):
+        st_cat_v3 = reader.step(
+            cat_v3,
+            cat_dir,
+            answers_cat_v3,
+            None,
+            fresh_cat,
+            adopted_snapshot=cat_snap_v1,
+            reprocess_value_ids=cat_reproc_both,
+            prior_answers=ans_cat_v1,
+            post_adoption_answers=cat_post_v2,
+        )
+        if st_cat_v3["done"]:
+            break
+        fresh_cat = set()
+        for req in st_cat_v3["pending"]:
+            emitted_cat_v3.append(req)
+            answers_cat_v3[req["key"]] = _reply_catalog(req, {"Entry 1:": "SHOULD NOT RUN", "Entry 2:": "Beta v2"})
+            fresh_cat.add(req["key"])
+    assert st_cat_v3 is not None and st_cat_v3["done"] is True
+    assert st_cat_v3["snapshot"]["coverage"]["processingComplete"] is True
+    cat_entry_calls = [r for r in emitted_cat_v3 if r["stage"] == "entry"]
+    cat_disc_calls = [r for r in emitted_cat_v3 if r["stage"] == "discovery"]
+    assert len(cat_disc_calls) >= 1
+    assert all(r["role"] == "reasoning" for r in cat_disc_calls)
+    assert len(cat_entry_calls) == 1
+    assert cat_entry_calls[0]["role"] == "fields"
+    assert cat_entry_calls[0]["key"] == entry2_req["key"]
+    assert "Entry 2:" in cat_entry_calls[0]["user"]
+    assert {v["modelValue"] for v in st_cat_v3["snapshot"]["values"]} == {"Alpha v2", "Beta v2"}
+
+    # D. Legacy v2 post-adoption answer is reused via verified legacy v2 alias when upgrading to v3 switching only Reasoning.
+    leg_dir = tmp_path / "article_legacy_post_adoption"
+    leg_v1 = {
+        **_make_article_inputs(
+            leg_dir,
+            ["Title: Atlante", "Published in 1595."],
+            target=fields_a,
+            reasoning_target=None,
+            replay_key_version=2,
+        ),
+        "mode": "single",
+    }
+    st_leg_v1, ans_leg_v1, _ = _run_article_with_adoption(reader, leg_v1, leg_dir, title_value="Atlante Leg v1")
+    leg_title_val = next(v for v in st_leg_v1["snapshot"]["values"] if v["fieldId"] == "title")
+    leg_snap_v1 = {"id": "leg:v1", "version": 1, **st_leg_v1["snapshot"]}
+
+    leg_v2 = {**leg_v1, "selectionId": "55555555-5555-4555-8555-555555555557"}
+    st_leg_v2 = reader.step(
+        leg_v2,
+        leg_dir,
+        {},
+        None,
+        (),
+        adopted_snapshot=leg_snap_v1,
+        reprocess_value_ids=[leg_title_val["id"]],
+        prior_answers=ans_leg_v1,
+    )
+    leg_v2_rec = st_leg_v2["pending"][0]
+    assert leg_v2_rec["stage"] == "record"
+    leg_post_v2 = {
+        leg_v2_rec["key"]: _reply_article_with_optional_doc(leg_v2_rec, title_value="Atlante Leg v2"),
+    }
+
+    leg_v3_ab = {
+        **leg_v1,
+        "selectionId": "66666666-6666-4666-8666-666666666668",
+        "reasoningTarget": dict(reasoning_b),
+        "replayKeyVersion": 3,
+    }
+    st_leg_v3, _, emitted_leg_v3 = _run_article_with_adoption(
+        reader,
+        leg_v3_ab,
+        leg_dir,
+        title_value="MUST NOT RE-RUN",
+        adopted_snapshot=leg_snap_v1,
+        reprocess_value_ids=[leg_title_val["id"]],
+        prior_answers=ans_leg_v1,
+        post_adoption_answers=leg_post_v2,
+    )
+    assert st_leg_v3["snapshot"]["coverage"]["processingComplete"] is True
+    assert not any(r["role"] == "fields" or r["stage"] == "record" for r in emitted_leg_v3)
+    assert emitted_leg_v3 and all(r["role"] == "reasoning" and r["stage"] == "grounding" for r in emitted_leg_v3)
+    assert st_leg_v3["snapshot"]["records"] == [{"title": "Atlante Leg v2"}]
+
+
+def test_subprocess_main_post_adoption_answers_round_trip(tmp_path: Path):
+    """P4R3-12: Real subprocess __main__ stdin wire format accepts top-level `post_adoption_answers` (and camelCase alias) without affecting replay digests."""
+    fields_a = {
+        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "baseUrl": "https://api.openai.com/v1",
+        "contextTokens": 128_000,
+        "maxTokens": 16_384,
+        "credential": "remembered",
+    }
+    reasoning_a = {
+        "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "contextTokens": 200_000,
+        "maxTokens": 64_000,
+        "credential": "remembered",
+    }
+    reasoning_b = {
+        **reasoning_a,
+        "id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "model": "claude-opus-4-5",
+    }
+
+    inputs_v1 = _make_article_inputs(
+        tmp_path,
+        ["Title: Atlante", "Edition 1595"],
+        target=fields_a,
+        reasoning_target=reasoning_a,
+        replay_key_version=3,
+        include_top_budget=False,
+    )
+    inputs_v1["schema"]["schemaNodes"].append({
+        "id": "edition",
+        "name": "edition",
+        "type": "string",
+        "valueSource": "document",
+    })
+
+    def run_subprocess(
+        job_payload: dict,
+        *,
+        title_value: str,
+        edition_value: str,
+        max_rounds: int = 12,
+    ) -> tuple[dict, dict[str, dict], list[dict]]:
+        proc = subprocess.Popen(
+            [sys.executable, str(READER_PATH)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        answers_out: dict[str, dict] = {}
+        emitted_out: list[dict] = []
+        try:
+            def exchange(msg: dict) -> dict:
+                proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                assert line, proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "empty stdout"
+                return json.loads(line.decode("utf-8"))
+
+            state = exchange(job_payload)
+            for _ in range(max_rounds):
+                if state["done"]:
+                    break
+                replies = {}
+                for req in state["pending"]:
+                    emitted_out.append(req)
+                    reply = _reply_article_with_optional_doc(
+                        req,
+                        title_value=title_value,
+                        edition_value=edition_value,
+                    )
+                    replies[req["key"]] = reply
+                    answers_out[req["key"]] = reply
+                state = exchange(replies)
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=10)
+        assert proc.returncode == 0
+        return state, answers_out, emitted_out
+
+    # 1. Run v1 to completion via subprocess.
+    st_v1, ans_v1, _ = run_subprocess(
+        {"inputs": inputs_v1, "directory": str(tmp_path), "pdf": None, "answers": {}},
+        title_value="Atlante v1",
+        edition_value="Edition v1",
+    )
+    assert st_v1["done"] is True
+    title_val = next(v for v in st_v1["snapshot"]["values"] if v["fieldId"] == "title")
+    edition_val = next(v for v in st_v1["snapshot"]["values"] if v["fieldId"] == "edition")
+    snap_v1 = {"id": "job:v1", "version": 1, **st_v1["snapshot"]}
+    reprocess_both = [title_val["id"], edition_val["id"]]
+
+    # 2. Run v2 via subprocess for ONLY 1 round so ONLY `record` (`title`) commits post-adoption before pause!
+    inputs_v2 = {**inputs_v1, "selectionId": "55555555-5555-4555-8555-555555555555"}
+    st_v2_paused, ans_v2_post, emitted_v2 = run_subprocess(
+        {
+            "inputs": inputs_v2,
+            "directory": str(tmp_path),
+            "pdf": None,
+            "answers": {},
+            "adopted_snapshot": snap_v1,
+            "reprocess_value_ids": reprocess_both,
+            "prior_answers": ans_v1,
+        },
+        title_value="Atlante v2",
+        edition_value="SHOULD NOT RUN YET",
+        max_rounds=1,
+    )
+    assert st_v2_paused["done"] is False
+    assert [r["stage"] for r in emitted_v2] == ["record"]
+    assert len(ans_v2_post) == 1
+
+    # 3. Resume v3 via subprocess switching ONLY Reasoning (A -> B) with top-level `post_adoption_answers` and `prior_answers`.
+    inputs_v3 = {
+        **inputs_v1,
+        "selectionId": "66666666-6666-4666-8666-666666666666",
+        "reasoningTarget": reasoning_b,
+    }
+    assert "post_adoption_answers" not in inputs_v3
+    st_v3, _, emitted_v3 = run_subprocess(
+        {
+            "inputs": inputs_v3,
+            "directory": str(tmp_path),
+            "pdf": None,
+            "answers": {},
+            "adopted_snapshot": snap_v1,
+            "reprocess_value_ids": reprocess_both,
+            "prior_answers": ans_v1,
+            "post_adoption_answers": ans_v2_post,
+        },
+        title_value="MUST NOT RE-RUN TITLE",
+        edition_value="Edition v2",
+    )
+    assert st_v3["done"] is True
+    assert st_v3["snapshot"]["coverage"]["processingComplete"] is True
+    assert not any(r["stage"] == "record" for r in emitted_v3)
+    assert any(r["stage"] == "document" and r["role"] == "fields" for r in emitted_v3)
+    assert any(r["stage"] == "grounding" and r["role"] == "reasoning" for r in emitted_v3)
+    by_field = {v["fieldId"]: v["modelValue"] for v in st_v3["snapshot"]["values"]}
+    assert by_field["title"] == "Atlante v2"
+    assert by_field["edition"] == "Edition v2"
+
+    # 4. Also verify camelCase wire payload (`priorAnswers` + `postAdoptionAnswers`) with single reprocessed `title`:
+    #    0 Fields calls emitted at all, only `grounding` on Reasoning B!
+    st_camel, _, emitted_camel = run_subprocess(
+        {
+            "inputs": inputs_v3,
+            "directory": str(tmp_path),
+            "pdf": None,
+            "answers": {},
+            "adoptedSnapshot": snap_v1,
+            "reprocessValueIds": [title_val["id"]],
+            "priorAnswers": ans_v1,
+            "postAdoptionAnswers": ans_v2_post,
+        },
+        title_value="MUST NOT RE-RUN TITLE",
+        edition_value="MUST NOT RE-RUN EDITION",
+    )
+    assert st_camel["done"] is True
+    assert st_camel["snapshot"]["coverage"]["processingComplete"] is True
+    assert emitted_camel
+    assert not any(r["role"] == "fields" for r in emitted_camel)
+    assert all(r["role"] == "reasoning" and r["stage"] == "grounding" for r in emitted_camel)
+    by_field_camel = {v["fieldId"]: v["modelValue"] for v in st_camel["snapshot"]["values"]}
+    assert by_field_camel["title"] == "Atlante v2"
+    assert by_field_camel["edition"] == "Edition v1"

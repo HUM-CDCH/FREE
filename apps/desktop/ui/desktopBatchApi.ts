@@ -25,18 +25,28 @@ import {
 } from './desktopSchema.ts'
 import { call } from './native.ts'
 import {
+  assignedReasoningTarget,
   assignedTarget,
   errorCodeOf,
   explainDesktopError,
   extractDestinations,
+  sameTarget,
   type DesktopExtractionSchemaSummary,
   type DesktopWorkspaceState,
 } from './session.ts'
 
+export type BatchActionConfirmResult =
+  | boolean
+  | {
+      confirmed: boolean
+      target?: Target
+      reasoningTarget?: Target | null
+    }
+
 export type DesktopBatchApiOptions = {
   getWorkspace?: () => DesktopWorkspaceState | undefined
   onMutate?: () => void
-  confirmBatchAction?: (action: BatchActionConfirmation) => Promise<boolean>
+  confirmBatchAction?: (action: BatchActionConfirmation) => Promise<BatchActionConfirmResult>
   getDurableApi?: () => DurableApi | undefined
   providerConfigApi?: Pick<ProviderConfigApi, 'load' | 'subscribeSaved'> & Partial<Pick<DesktopProviderConfigApi, 'getCachedModelConfig'>>
 }
@@ -46,7 +56,12 @@ function checkAborted(signal?: AbortSignal): void {
 }
 
 function toDesktopBatchError(reason: unknown): Error {
-  if (reason instanceof Error && reason.name === 'AbortError') return reason
+  if (reason instanceof Error) {
+    if (reason.name === 'AbortError') return reason
+    if (typeof (reason as { code?: unknown }).code === 'string' && (reason as { code?: string }).code) {
+      return reason
+    }
+  }
   const code = errorCodeOf(reason)
   return Object.assign(new Error(explainDesktopError(reason)), { code })
 }
@@ -99,11 +114,19 @@ function createBatchPreparationChatTransport(
 ): SchemaChatTransport {
   const getTargets = () => {
     const ws = getWorkspace?.()
-    if (!ws) return { chat: null as Target | null, schema: null as Target | null, extract: null as Target | null }
+    if (!ws) {
+      return {
+        chat: null as Target | null,
+        schema: null as Target | null,
+        extract: null as Target | null,
+        reasoning: null as Target | null,
+      }
+    }
     return {
       chat: assignedTarget(ws, 'chat'),
       schema: assignedTarget(ws, 'schema'),
       extract: assignedTarget(ws, 'extract'),
+      reasoning: assignedReasoningTarget(ws),
     }
   }
   const base = desktopSchemaChatTransport({
@@ -113,6 +136,7 @@ function createBatchPreparationChatTransport(
     getChatTarget: () => getTargets().chat,
     getSchemaTarget: () => getTargets().schema,
     getExtractTarget: () => getTargets().extract,
+    getReasoningTarget: () => getTargets().reasoning,
     invoke,
   })
   return {
@@ -137,6 +161,7 @@ function createBatchPreparationChatTransport(
         getChatTarget: () => getTargets().chat,
         getSchemaTarget: () => getTargets().schema,
         getExtractTarget: () => getTargets().extract,
+        getReasoningTarget: () => getTargets().reasoning,
         invoke,
       })
       return bound.edit(
@@ -155,6 +180,28 @@ function createBatchPreparationChatTransport(
   }
 }
 
+function batchOpenActionKey(input: {
+  kind: 'open' | 'rerun'
+  projectContextId: string
+  schemaRevisionId: string
+  strategy: string
+  sourceDocumentIds: readonly string[]
+}): string {
+  return JSON.stringify([
+    input.kind,
+    input.projectContextId,
+    input.schemaRevisionId,
+    input.strategy,
+    [...input.sourceDocumentIds],
+  ])
+}
+
+function sameOptionalTarget(first: Target | null | undefined, second: Target | null | undefined): boolean {
+  if (!first && !second) return true
+  if (!first || !second) return false
+  return sameTarget(first, second)
+}
+
 /**
  * Implements Studio's `BatchApi` over Desktop's SQLite sidecar and Rust shell IPCs.
  * Zero Studio HTTP calls; all exports save through native OS save dialogs.
@@ -166,6 +213,11 @@ export function createDesktopBatchApi(
   const notifyMutated = () => {
     options?.onMutate?.()
   }
+  let pendingConfirmedOpen: {
+    actionKey: string
+    target: Target
+    reasoningTarget: Target | null
+  } | null = null
 
   return {
     async listProjectExtractions(projectContextId, signal) {
@@ -185,10 +237,47 @@ export function createDesktopBatchApi(
     async openBatchExtraction(request, signal) {
       checkAborted(signal)
       try {
+        const expectedKey = batchOpenActionKey({
+          kind: request.force ? 'rerun' : 'open',
+          projectContextId: request.projectContextId,
+          schemaRevisionId: request.schemaRevisionId,
+          strategy: request.strategy,
+          sourceDocumentIds: request.sourceDocumentIds,
+        })
+        const confirmed = pendingConfirmedOpen
+        pendingConfirmedOpen = null
+
         const workspace = options?.getWorkspace?.()
-        const { fields: target, reasoning: reasoningTarget } = workspace
+        const live = workspace
           ? extractDestinations(workspace)
           : { fields: undefined, reasoning: undefined }
+
+        let target: Target | undefined
+        let reasoningTarget: Target | undefined
+        if (options?.confirmBatchAction) {
+          if (!confirmed || confirmed.actionKey !== expectedKey) {
+            throw toDesktopBatchError('connection_changed')
+          }
+          // Verify that no async workspace refresh replaced the confirmed destination while the dialog was open.
+          if (workspace) {
+            const liveReasoning = live.reasoning && (!live.fields || !sameTarget(live.fields, live.reasoning))
+              ? live.reasoning
+              : null
+            if (
+              !live.fields ||
+              !sameTarget(live.fields, confirmed.target) ||
+              !sameOptionalTarget(liveReasoning, confirmed.reasoningTarget)
+            ) {
+              throw toDesktopBatchError('connection_changed')
+            }
+          }
+          // Always submit the exact confirmed descriptors so backend also rejects any unseen drift.
+          target = confirmed.target
+          reasoningTarget = confirmed.reasoningTarget ?? undefined
+        } else {
+          target = live.fields
+          reasoningTarget = live.reasoning
+        }
         if (!target) throw toDesktopBatchError('connection_missing')
         const opened = await invoke<OpenBatchExtractionResponse>('openBatchExtraction', {
           projectId: request.projectContextId,
@@ -409,7 +498,48 @@ export function createDesktopBatchApi(
       schemaSuggestions: false,
       liveEstimate: false,
       batchCompareProjection: true,
-      ...(options?.confirmBatchAction ? { confirmBatchAction: options.confirmBatchAction } : {}),
+      ...(options?.confirmBatchAction
+        ? {
+            confirmBatchAction: async (action: BatchActionConfirmation): Promise<boolean> => {
+              const wsBefore = options.getWorkspace?.()
+              const snapBefore = wsBefore
+                ? extractDestinations(wsBefore)
+                : { fields: undefined, reasoning: undefined }
+              const raw = await options.confirmBatchAction!(action)
+              const confirmed = typeof raw === 'boolean' ? raw : raw.confirmed
+              if (!confirmed) {
+                pendingConfirmedOpen = null
+                return false
+              }
+              if (action.kind === 'open' || action.kind === 'rerun') {
+                const pinnedTarget =
+                  typeof raw === 'object' && raw.target ? { ...raw.target } : snapBefore.fields ? { ...snapBefore.fields } : undefined
+                const pinnedReasoning =
+                  typeof raw === 'object' && raw.reasoningTarget !== undefined
+                    ? (raw.reasoningTarget ? { ...raw.reasoningTarget } : null)
+                    : (snapBefore.reasoning ? { ...snapBefore.reasoning } : null)
+                const normalizedReasoning =
+                  pinnedTarget && pinnedReasoning && !sameTarget(pinnedTarget, pinnedReasoning)
+                    ? pinnedReasoning
+                    : null
+                pendingConfirmedOpen = pinnedTarget
+                  ? {
+                      actionKey: batchOpenActionKey({
+                        kind: action.kind,
+                        projectContextId: action.projectContextId,
+                        schemaRevisionId: action.schemaRevisionId,
+                        strategy: action.strategy,
+                        sourceDocumentIds: action.sourceDocumentIds,
+                      }),
+                      target: pinnedTarget,
+                      reasoningTarget: normalizedReasoning,
+                    }
+                  : null
+              }
+              return true
+            },
+          }
+        : {}),
     },
   }
 }
