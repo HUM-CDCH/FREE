@@ -342,7 +342,8 @@ def _inside(boxes: Sequence[Sequence[float]], anchors: Sequence[Box]) -> bool:
                    for x0, y0, x1, y1 in anchors) for a, b, c, d in boxes)
 
 
-def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | None) -> Counter:
+def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | None, *,
+                desktop_deadline: float | None = None) -> Counter:
     """Places a value mark on every link of `links` it can, in place, from `pdf` (the run's `input.pdf`; None for a
     caller with no run directory). The PDF is opened once and read a page at a time, under the process-wide pdfium
     lock only while pdfium runs, for the pages the links cite; a page is rendered only where an OCR-read block is placed
@@ -354,7 +355,6 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
     placed from the page image), and every refusal by its reason: the page image's, as `scan: ...`, where it was
     read."""
     from kei_exp.kie.extract import scan_mark  # it builds on this module
-    deadline = time.monotonic() + SCAN_SECONDS if pdf is not None and scan_mark.available() else None
     passages = list(passages)
     by_id = {passage.id: passage for passage in passages}
     todo_links: list[tuple[dict, list[list[_Part]]]] = []
@@ -365,6 +365,14 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
             for occ in occurrences:
                 for part in occ:
                     pages.setdefault(part.page, []).append(part)
+    deadline = None
+    if pdf is not None and any(part.ocr and not part.is_cell and len(part.anchors) == 1
+                               for group in pages.values() for part in group):
+        if desktop_deadline is not None:
+            if scan_mark.available(desktop=True):
+                deadline = desktop_deadline
+        elif scan_mark.available():
+            deadline = time.monotonic() + SCAN_SECONDS
     counts = Counter(spans=len(todo_links), placed=0)
     document, length = None, 0
     try:
@@ -392,7 +400,8 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
                 continue
             characters, image = read
             registered: str | None | bool = False  # False until the page is judged
-            scan = None if deadline is None or image is None else scan_mark.Page(image, deadline)
+            scan = None if deadline is None or image is None else scan_mark.Page(
+                image, deadline, desktop=desktop_deadline is not None)
             for part in todo:
                 reason = boxes = place((part.text, part.spans, part.anchors), characters)
                 used_scan = False

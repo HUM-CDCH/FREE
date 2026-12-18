@@ -36,9 +36,9 @@ def _load_reader():
 
 def _make_fixture(run_dir: Path, texts: list[str], *, context_tokens: int = 32768,
                   article_context: str = "full", article_context_tokens: int = 12288,
-                  table: PageTable | None = None) -> dict:
+                  table: PageTable | None = None, pdf_bytes: bytes = b"reader-test-pdf") -> dict:
     gen = "20261216T120000.000000Z-deadbeef"
-    source_sha = hashlib.sha256(b"reader-test-pdf").hexdigest()
+    source_sha = hashlib.sha256(pdf_bytes).hexdigest()
     res_dir = run_dir / "result"
     (res_dir / "pages").mkdir(parents=True, exist_ok=True)
     segments = [

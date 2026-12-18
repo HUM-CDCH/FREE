@@ -101,6 +101,8 @@ export class Preparation {
   readonly #cuda: ReturnType<typeof component>
   readonly #verifyCuda?: VerifyCuda
   readonly #acceleratorSlot?: AcceleratorSlot
+  #scanMarks = false
+  #scanRequest = 0
   #last: Status | null = null
   #active?: AbortController
   #pending = Promise.resolve()
@@ -112,12 +114,28 @@ export class Preparation {
     install?: Install,
     verifyCuda?: VerifyCuda,
     acceleratorSlot?: AcceleratorSlot,
+    private readonly checkScanMarks?: () => Promise<boolean>,
   ) {
     this.#root = root
     this.#transfer = transfer
     this.#cuda = component(root, descriptor, install)
     this.#verifyCuda = verifyCuda
     this.#acceleratorSlot = acceleratorSlot
+  }
+
+  // Consent is scoped to this writer session. The reader independently checks
+  // the trusted installation and language digests before touching a scan.
+  get scanMarks() { return this.#scanMarks }
+
+  async setScanMarks(enabled: boolean) {
+    const request = ++this.#scanRequest
+    this.#scanMarks = false
+    if (!enabled) return false
+    const verified = await this.checkScanMarks?.().catch(() => false)
+    if (request !== this.#scanRequest) throw Error('cancelled')
+    if (!verified) throw Error('scan_marks_unavailable')
+    this.#scanMarks = true
+    return true
   }
 
   get runtime() {

@@ -28,6 +28,7 @@ from typing import NamedTuple
 import numpy as np
 from PIL import Image
 
+from kei_exp.kie.extract import desktop_tesseract
 from kei_exp.kie.extract.value_mark import CONTEXT, SCALE, folded
 
 logger = logging.getLogger(__name__)
@@ -214,12 +215,15 @@ class Scan:
         return boxes
 
 
+def available(*, desktop: bool = False) -> bool:
+    """Recheck Desktop consent and models before reusing any previous crop reading."""
+    if desktop or os.environ.get("FREE_DESKTOP") == "1":
+        return desktop_tesseract.installed(LANGUAGES) is not None
+    return _service_available()
+
+
 @cache
-def available() -> bool:
-    """Whether the reader is installed with its language models, asked once. Without it nothing here runs and every
-    link keeps what it had."""
-    if os.environ.get("FREE_DESKTOP") == "1":
-        return False  # The standalone reader never launches executables from PATH.
+def _service_available() -> bool:
     try:
         listed = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True, timeout=SECONDS)
     except (OSError, subprocess.TimeoutExpired):
@@ -230,7 +234,7 @@ def available() -> bool:
     return not missing
 
 
-def read(crop: np.ndarray) -> list[Word] | None:
+def read(crop: np.ndarray, *, desktop: bool = False) -> list[Word] | None:
     """The words Tesseract reads on the grey image `crop`, in its order, or None when it fails or takes more than
     SECONDS. The crop gets a border in its own paper tone (the lower median of its outermost ring)."""
     try:
@@ -238,14 +242,23 @@ def read(crop: np.ndarray) -> list[Word] | None:
         tone = int(np.sort(ring)[(len(ring) - 1) // 2])
         png = io.BytesIO()
         Image.fromarray(np.pad(crop, PAD_PX, constant_values=tone)).save(png, format="PNG")
-        done = subprocess.run(
-            ["nice", "-n", "10", "tesseract", "stdin", "stdout", "--oem", "1", "--psm", "6", "-l", LANGUAGES,
-             "--dpi", str(72 * SCALE), "tsv"], input=png.getvalue(), capture_output=True, timeout=SECONDS,
-            env={**os.environ, "OMP_THREAD_LIMIT": "1"})  # one thread: conversions share the processor
-        if done.returncode:
-            raise OSError(done.stderr.decode("utf-8", "replace")[-200:])
+        args = ["stdin", "stdout", "--oem", "1", "--psm", "6", "-l", LANGUAGES, "--dpi", str(72 * SCALE)]
+        if desktop or os.environ.get("FREE_DESKTOP") == "1":
+            installed = desktop_tesseract.installed(LANGUAGES)
+            if installed is None:
+                return None
+            # Set the TSV switch directly so a configuration file is never searched for.
+            output = installed.run([*args, "--tessdata-dir", str(installed.data), "-c", "tessedit_create_tsv=1"],
+                                   SECONDS, png.getvalue())
+        else:
+            done = subprocess.run(
+                ["nice", "-n", "10", "tesseract", *args, "tsv"], input=png.getvalue(), capture_output=True,
+                timeout=SECONDS, env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+            if done.returncode:
+                raise OSError(done.stderr.decode("utf-8", "replace")[-200:])
+            output = done.stdout
         words = []
-        for row in done.stdout.decode("utf-8").splitlines()[1:]:
+        for row in output.decode("utf-8").splitlines()[1:]:
             cells = row.split("\t")
             if cells[0] == "5" and cells[11].strip():  # a word; its box is left, top, width, height
                 left, top, width, height = (int(cell) for cell in cells[6:10])
@@ -253,7 +266,11 @@ def read(crop: np.ndarray) -> list[Word] | None:
                                               top + height - PAD_PX), tuple(int(cell) for cell in cells[1:5])))
         return words
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as error:
-        logger.warning("Tesseract did not read a block: %r", error)
+        # OCR text and host paths must not enter Desktop diagnostics.
+        if desktop or os.environ.get("FREE_DESKTOP") == "1":
+            logger.warning("Tesseract did not read a block: %s", type(error).__name__)
+        else:
+            logger.warning("Tesseract did not read a block: %r", error)
         return None
 
 
@@ -267,7 +284,8 @@ class Page:
     """One rendered page: its blocks are read at most once each, and none is begun with less than SECONDS left
     before `deadline` (`time.monotonic`). The alignment tables of one block at a time are held."""
 
-    def __init__(self, image: np.ndarray, deadline: float):
+    def __init__(self, image: np.ndarray, deadline: float, *, desktop: bool = False):
+        self.desktop = desktop
         self.image, self.deadline = image, deadline
         self.scans: dict[tuple[Pixels, str], Scan | str] = {}
         self.last: Scan | None = None
@@ -280,7 +298,7 @@ class Page:
             words = None
             if crop[0] < crop[2] and crop[1] < crop[3]:
                 pixels = self.image[crop[1]:crop[3], crop[0]:crop[2]]
-                key = (pixels.shape, hashlib.blake2b(pixels.tobytes(), digest_size=16).digest())
+                key = (self.desktop, pixels.shape, hashlib.blake2b(pixels.tobytes(), digest_size=16).digest())
                 with _LOCK:
                     known = key in _READINGS
                     if known:
@@ -289,7 +307,7 @@ class Page:
                 if not known:
                     if self.deadline - time.monotonic() < SECONDS:
                         return crop, "out of time"  # not remembered: a later placement may have time
-                    words = read(pixels)
+                    words = read(pixels, desktop=True) if self.desktop else read(pixels)
                     with _LOCK:
                         _READINGS[key] = words
                         while len(_READINGS) > KEPT:

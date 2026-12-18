@@ -525,6 +525,26 @@ test('Studio useEvidenceOverlays paints valueBoxes, coarse bboxes, record blocks
     assert.ok(paintedMarks.length >= 1, 'useEvidenceOverlays must paint at least one PDF evidence mark')
     const dimVeils = pageDiv.querySelectorAll('.evidence-dim')
     assert.ok(dimVeils.length >= 1, 'useEvidenceOverlays must paint dimming veils around dimmed passage')
+    const word = pageDiv.querySelector<HTMLElement>('.evidence-value-mark')!
+    assert.equal(word.dataset.valueAnchorId, link.evidenceAnchorId)
+    assert.equal(word.dataset.resultPath, JSON.stringify(link.resultPath))
+    assert.ok(Math.abs(parseFloat(word.style.left) - 80 / 600 * 100) < 0.001)
+    assert.ok(Math.abs(parseFloat(word.style.width) - 40 / 600 * 100) < 0.001)
+
+    // A scan with no verified word coordinates must keep the actual block.
+    // The previously displayed word must not survive the next publication.
+    const coarse = { ...link, valueBoxes: undefined }
+    await React.act(async () => {
+      selection.publish({
+        marks: { ...selection.snapshot().marks!, savedLinks: [{ key: 'row-0:year', link: coarse }] },
+        dim: coarse,
+      })
+    })
+    assert.equal(pageDiv.querySelector('.evidence-value-mark'), null)
+    const block = pageDiv.querySelector<HTMLElement>('button.evidence-mark')!
+    assert.equal(block.classList.contains('valued'), false)
+    assert.ok(Math.abs(parseFloat(block.style.left) - 10 / 600 * 100) < 0.001)
+    assert.equal(parseFloat(block.style.width), 35)
   } finally {
     await React.act(async () => { root.unmount() })
     containerDiv.remove()

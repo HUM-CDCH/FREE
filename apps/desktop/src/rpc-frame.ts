@@ -16,7 +16,7 @@ export const IPC_ERROR_CODES = new Set([
   'codex_offer_changed', 'codex_download_failed', 'codex_download_timeout', 'codex_source_rejected',
   'codex_integrity_failed', 'codex_archive_invalid', 'codex_disk_full', 'codex_unsafe_path',
   'codex_platform_blocked', 'codex_remove_failed',
-  'download_busy', 'layout_missing', 'ocr_missing', 'conversion_failed', 'invalid_schema', 'missing_scope', 'duplicate',
+  'download_busy', 'layout_missing', 'ocr_missing', 'scan_marks_unavailable', 'conversion_failed', 'invalid_schema', 'missing_scope', 'duplicate',
   'sample_required', 'schema_unapproved', 'stale_schema', 'source_missing',
   'schema_not_ready_to_stabilise', 'revision_conflict', 'extraction_schema_has_extractions',
   'merge_input_too_large', 'model_output_truncated', 'invalid_model_output', 'schema_import_failed', 'unknown_operation',

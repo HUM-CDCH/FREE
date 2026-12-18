@@ -1591,6 +1591,7 @@ export class Workspace {
       cuda: this.preparation?.cuda ?? null,
       codexRuntime: this.codexRuntime?.snapshot() ?? null,
       modelInventory,
+      ...(this.preparation?.scanMarks ? { scanMarks: true } : {}),
       preferences,
       roles: {
         chat: connections.current('chat'),
@@ -2710,6 +2711,11 @@ export class Workspace {
         if (this.active()) throw Error('download_busy')
         const { kind } = z.strictObject({ kind: componentKindSchema }).parse(params)
         return this.preparation.remove(kind)
+      }
+      case 'setScanMarks': {
+        const { enabled } = z.strictObject({ enabled: z.boolean() }).parse(params)
+        if (!this.preparation) throw Error('scan_marks_unavailable')
+        return this.preparation.setScanMarks(enabled)
       }
       case 'setPreferences':
         return this.savePreferences(setPreferencesSchema.parse(params))

@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -550,6 +551,7 @@ class Publication:
         self.pdf = pdf
         self.passages = passages
         self.place_cache = place_cache if place_cache is not None else {}
+        self.scan_deadline = None
         self.historical = _build_historical(adopted_snapshot, reprocess_value_ids)
         self.records_final = False
         self.planned_units: list[dict] | None = None
@@ -673,8 +675,14 @@ class Publication:
                 representatives.append((key, producer))
             else:
                 by_key[key].append(producer)
+        from kei_exp.kie.extract.desktop_tesseract import ROUND_SECONDS
         from kei_exp.kie.extract.value_mark import place_links
-        place_links([rep for _, rep in representatives], self.passages, self.pdf)
+        # All intermediate and final placements in this round share a bounded
+        # allowance. Only the original source PDF can supply printed positions.
+        if self.scan_deadline is None:
+            self.scan_deadline = time.monotonic() + ROUND_SECONDS
+        place_links([rep for _, rep in representatives], self.passages, self.pdf,
+                    desktop_deadline=self.scan_deadline)
         for key, rep in representatives:
             boxes = rep.get("value_boxes_pt")
             alt_boxes = rep.get("alternative_boxes_pt")

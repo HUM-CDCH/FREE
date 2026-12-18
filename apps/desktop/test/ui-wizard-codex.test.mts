@@ -1008,6 +1008,10 @@ test('Models: renders all cards, statuses, active OCR selector, confirmation, ve
   assert.match(html, /CUDA/)
   assert.match(html, /Open setup wizard/)
   assert.match(html, /aria-label="Active OCR engine"/)
+  assert.match(html, /Verify and enable word highlights/)
+  assert.match(html, /system Tesseract 5/)
+  assert.match(renderWithSession(React.createElement(Models), makeWorkspace({ scanMarks: true })),
+    /Turn off word highlights/)
   assert.match(html, /Surya 2 \(not downloaded\)/)
   assert.match(html, /datalab-to\/surya-ocr-2/)
   assert.match(html, new RegExp(models.surya.revision))

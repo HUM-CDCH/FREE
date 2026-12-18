@@ -186,6 +186,22 @@ export default function Models({
         )}
       </div>
 
+      <section className="space-y-2 rounded-xl border border-line bg-surface p-3" aria-label="Scan highlights">
+        <h3 className="font-semibold text-ink">Word highlights on scans</h3>
+        <p>For new extractions this session, use system Tesseract 5 to locate words on scanned pages.
+          FREE checks the English, Danish, German and French language files locally. Nothing is downloaded.
+          If a word cannot be placed reliably, its original block stays highlighted.</p>
+        <Button
+          type="button" size="sm" disabled={!!busy}
+          onClick={() => void work(data.scanMarks ? 'Turning off word highlights…' : 'Checking Tesseract…', async () => {
+            await call('setScanMarks', { enabled: !data.scanMarks })
+            return data.scanMarks ? 'Word highlights turned off.' : 'Word highlights enabled for this session.'
+          })}
+        >
+          {data.scanMarks ? 'Turn off word highlights' : 'Verify and enable word highlights'}
+        </Button>
+      </section>
+
       {COMPONENT_KINDS.map(kind => {
         const item = inventory.find(entry => entry.kind === kind)
         if (!item) return null

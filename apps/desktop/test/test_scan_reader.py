@@ -1,0 +1,114 @@
+"""Only locate text already captured by Desktop OCR, never reinterpret a reading."""
+from collections import OrderedDict
+from copy import deepcopy
+from io import BytesIO
+
+import pytest
+from PIL import Image, ImageDraw, ImageFont
+
+from kei_exp.kie.extract import desktop_tesseract, scan_mark
+from kei_exp.kie.extract.value_mark import SCALE
+from test_reader import _load_reader, _make_fixture, _reply_ok
+
+
+def scanned_page(tmp_path):
+    """Image-only PDF at the original page size and a word-position TSV in crop pixels."""
+    text = "Title Atlante printed in Rome"
+    image = Image.new("L", (595 * SCALE, 842 * SCALE), 255)
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=24)
+    x, y = 80 * SCALE, 66 * SCALE
+    offset = scan_mark.MARGIN_PX + scan_mark.PAD_PX
+    words = ["header"]
+    for index, word in enumerate(text.split()):
+        draw.text((x, y), word, fill=0, font=font)
+        left, top, right, bottom = draw.textbbox((x, y), word, font=font)
+        words.append("\t".join(map(str, (5, 1, 1, 1, 1, index, left - 72 * SCALE + offset,
+                                           top - 64 * SCALE + offset, right - left, bottom - top, 90, word))))
+        x = right + 12
+    pdf = tmp_path / "source.pdf"
+    image.save(pdf, "PDF", resolution=72.0 * SCALE)
+    inputs = _make_fixture(tmp_path, [text], pdf_bytes=pdf.read_bytes())
+    return pdf, inputs, "\n".join(words).encode()
+
+
+def read_scan(reader, inputs, tmp_path, pdf):
+    answers, cache = {}, {}
+    for _ in range(5):
+        state = reader.step(inputs, tmp_path, answers, pdf, place_cache=cache)
+        if state["done"]:
+            break
+        for request in state["pending"]:
+            answers[request["key"]] = _reply_ok(request)
+    assert state["done"] and state["snapshot"]["coverage"]["processingComplete"]
+    return state, answers, cache
+
+
+def test_desktop_places_an_ocr_reading_on_a_scan_without_changing_evidence_or_replay(tmp_path, monkeypatch):
+    reader = _load_reader()
+    pdf, inputs, tsv = scanned_page(tmp_path)
+    calls = []
+
+    class LocalReader:
+        data = tmp_path / "tessdata"
+        result = tsv
+
+        def run(self, args, seconds, image):
+            assert args[:2] == ["stdin", "stdout"]
+            assert args[args.index("-l") + 1] == scan_mark.LANGUAGES
+            assert args[args.index("--tessdata-dir") + 1] == str(self.data)
+            assert seconds == scan_mark.SECONDS
+            with Image.open(BytesIO(image)) as crop:
+                calls.append(crop.size)
+            return self.result
+
+    local = LocalReader()
+    monkeypatch.setattr(desktop_tesseract, "installed", lambda _: local)
+    monkeypatch.setattr(scan_mark, "_READINGS", OrderedDict())
+    monkeypatch.setenv("FREE_DESKTOP", "1")
+    monkeypatch.setenv("FREE_SCAN_MARKS", "1")
+    state, answers, cache = read_scan(reader, inputs, tmp_path, pdf)
+    value, = state["snapshot"]["values"]
+    assert value["modelValue"] == "Atlante" and value["grounding"] == "grounded"
+    mark = value["evidence"][0]["producer"]
+    box, = mark["value_boxes_pt"]
+    left, top, right, bottom = mark["bbox_pt"]
+    assert left < box[0] < box[2] < right and top <= box[1] < box[3] <= bottom
+    border = 2 * (scan_mark.MARGIN_PX + scan_mark.PAD_PX)
+    assert calls == [((right - left) * SCALE + border, (bottom - top) * SCALE + border)]
+    assert reader.step(inputs, tmp_path, answers, pdf, place_cache=cache)["snapshot"] == state["snapshot"]
+    assert len(calls) == 1
+
+    # A conflicting second reading loses only the display geometry. The
+    # canonical passage, original value, evidence IDs and paid calls survive.
+    scan_mark._READINGS.clear()
+    local.result = tsv.replace(b"Atlante", b"Archive")
+    fallback = reader.step(inputs, tmp_path, answers, pdf)
+    expected = deepcopy(state["snapshot"])
+    del expected["values"][0]["evidence"][0]["producer"]["value_boxes_pt"]
+    assert not fallback["pending"] and fallback["snapshot"] == expected
+    monkeypatch.setattr(desktop_tesseract, "installed", lambda _: None)
+    scan_mark._READINGS.clear()
+    assert reader.step(inputs, tmp_path, answers, pdf)["snapshot"] == expected
+
+
+def test_desktop_reads_a_real_scan_with_installed_tesseract(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREE_DESKTOP", "1")
+    monkeypatch.setenv("FREE_SCAN_MARKS", "1")
+    if not scan_mark.available(desktop=True):
+        pytest.skip("No trusted system Tesseract 5 with the four language models")
+    monkeypatch.setattr(scan_mark, "_READINGS", OrderedDict())
+    pdf, inputs, _ = scanned_page(tmp_path)
+    reader = _load_reader()
+    state, answers, _ = read_scan(reader, inputs, tmp_path, pdf)
+    value, = state["snapshot"]["values"]
+    assert value["modelValue"] == "Atlante" and value["grounding"] == "grounded"
+    mark = value["evidence"][0]["producer"]
+    assert mark["bbox_pt"] == [72, 64, 500, 80]
+    box, = mark["value_boxes_pt"]
+    assert box == pytest.approx([100, 68, 126, 74], abs=2)
+    # A subsequent session with no consent cannot reuse a cached crop reading.
+    monkeypatch.delenv("FREE_SCAN_MARKS")
+    assert scan_mark._READINGS
+    fallback = reader.step(inputs, tmp_path, answers, pdf)
+    assert "value_boxes_pt" not in fallback["snapshot"]["values"][0]["evidence"][0]["producer"]

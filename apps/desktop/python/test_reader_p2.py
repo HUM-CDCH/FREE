@@ -236,9 +236,10 @@ def test_intermediate_place_links_caches_by_canonical_spans_and_keeps_keys_ident
 
     place_calls: list[int] = []
 
-    def fake_place_links(links, passages, pdf):
+    def fake_place_links(links, passages, pdf, *, desktop_deadline=None):
         if pdf is None:
             return Counter(spans=len(links), placed=0, scan=0)
+        assert desktop_deadline is not None
         links = list(links)
         place_calls.append(len(links))
         for link in links:

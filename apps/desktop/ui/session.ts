@@ -101,6 +101,7 @@ export type DesktopWorkspaceState = Omit<
 
 const errors: Record<string, string> = {
   download_busy: 'A download is in progress. Check PDF models.',
+  scan_marks_unavailable: 'A supported system installation of Tesseract 5 and its four verified language files could not be found. Scan highlights will use the original block.',
   layout_missing: 'Open PDF models and download Layout before importing a PDF.',
   ocr_missing: 'Download the selected OCR model in PDF models or turn off local OCR.',
   conversion_failed: 'FREE could not read this PDF. Check that the file opens and try again.',

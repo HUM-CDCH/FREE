@@ -104,7 +104,13 @@ const preparation = new Preparation(profile + '-models', undefined, process.env.
     const cancel = () => child.stdin!.destroy()
     stop.addEventListener('abort', cancel, { once: true })
     child.stdin!.on('error', cancel)
-  }), verifyCudaRuntime, acceleratorSlot)
+  }), verifyCudaRuntime, acceleratorSlot, () => new Promise<boolean>(accept => {
+    const script = resolve(source, 'kei_exp/kie/extract/desktop_tesseract.py')
+    execFile(python, ['-I', '-S', '-B', script], {
+      ...isolated, env: { ...isolated.env, FREE_SCAN_MARKS: '1' },
+      timeout: 12_000, maxBuffer: 1024, signal: shutdown.signal, killSignal: 'SIGKILL',
+    }, error => accept(!error))
+  }))
 
 function runPdf<T>(
   request: { ocr: boolean; ocrModel?: OcrModel; layout?: SourceLayout; pdf?: string; run?: string },
@@ -382,7 +388,8 @@ function open(db: DatabaseSync, profile: string) {
     const loadGuidance = () =>
       screenGuidance(durableStore.activeGuidance(job.inputs.projectId), containsSensitiveGuidanceIn)
     signal.throwIfAborted()
-    const child = spawn(python, ['-u', resolve(scripts, 'reader.py')], isolated)
+    const child = spawn(python, ['-u', resolve(scripts, 'reader.py')], preparation.scanMarks
+      ? { ...isolated, env: { ...isolated.env, FREE_SCAN_MARKS: '1' } } : isolated)
     const authorizeRole = async (callRole?: 'fields' | 'reasoning') => {
       if (admissionPin?.invalidated) throw Error('connection_changed')
       const activeTarget = callRole === 'reasoning' && reasoningTarget ? reasoningTarget : fieldsTarget

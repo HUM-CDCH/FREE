@@ -211,6 +211,7 @@ fn forwarded(method: &str) -> bool {
             | "codexRuntimeRemove"
             | "verifyWeights"
             | "deleteWeights"
+            | "setScanMarks"
             | "setPreferences"
             | "markdown"
             | "parsedDocument"

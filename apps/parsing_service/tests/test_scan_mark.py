@@ -349,9 +349,10 @@ def test_a_reading_of_no_words_is_an_empty_one(monkeypatch):
     ("List of available languages (2):\neng\nosd\n", False)])  # the reader without its models reads nothing
 def test_the_reader_counts_only_with_its_language_models(monkeypatch, listed, there):
     calls = reading(monkeypatch, listed)
-    assert scan_mark.available.__wrapped__() is there and calls[0][0] == ["tesseract", "--list-langs"]
+    monkeypatch.setattr(scan_mark, "_service_available", scan_mark._service_available.__wrapped__)
+    assert scan_mark.available() is there and calls[0][0] == ["tesseract", "--list-langs"]
     reading(monkeypatch, error=FileNotFoundError("tesseract"))
-    assert scan_mark.available.__wrapped__() is False
+    assert scan_mark.available() is False
 
 
 # --- place_links on a scan with no text layer ------------------------------------------------------------------------
