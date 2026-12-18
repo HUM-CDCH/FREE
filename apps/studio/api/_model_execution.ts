@@ -62,6 +62,27 @@ export async function resolveModelTarget(
 // ponytail: remember at most 256 routes per process; persist only if restart retries matter.
 const promptOnlyRoutes = new Set<string>()
 
+// Match the entire diagnostic. A nested property, schema error or unrelated
+// parameter must not disable validation on later calls to this route.
+function rejectsOutputMode(error: APICallError, modelId?: string): boolean {
+  const details = z.object({ error: z.object({ param: z.string().nullish() }) }).safeParse(error.data)
+  const param = details.success ? details.data.error.param : undefined
+  if (param && !/^(?:response_format|output_config|output_format|json_schema)$/i.test(param)) return false
+  let message = error.message.trim().replace(/['"\x60]/g, '').replace(/\.$/, '').trim()
+  // Compare a scoped suffix literally, so tags and slashes in Ollama IDs are data.
+  if (modelId) {
+    for (const prefix of [' for model ', ' with model ', ' for ', ' with ']) {
+      const suffix = prefix + modelId
+      if (message.endsWith(suffix)) {
+        message = message.slice(0, -suffix.length)
+        break
+      }
+    }
+  }
+  return /^(?:the )?(?:response_format|output_config|output_format|json_schema|structured outputs?) (?:is |are )?(?:not supported|unsupported)$/i.test(message) ||
+    /^(?:unsupported|unknown|unrecognized) (?:parameter|field|argument):? (?:response_format|output_config|output_format)$/i.test(message)
+}
+
 async function generateWithRouteOutput(target: GeneralExecutionTarget, untraced: Parameters<typeof generateText>[0]) {
   // The AI SDK records prompts and responses unless told not to.
   const options = { ...untraced, telemetry: { recordInputs: captures('prompts'), recordOutputs: captures('responses') } }
@@ -73,7 +94,7 @@ async function generateWithRouteOutput(target: GeneralExecutionTarget, untraced:
     // Retry only an explicit unsupported output feature, never auth, transport, or schema-validation errors.
     if (!key || !request.output || !APICallError.isInstance(error) ||
       ![400, 422].includes(error.statusCode ?? 0) ||
-      !/(?:response_format|output_config|output_format|json_schema|structured outputs?)['"`\s]*(?:is |are )?(?:not supported|unsupported)|(?:unsupported|unknown|unrecognized) (?:parameter|field|argument)[:\s'"]+(?:response_format|output_config|output_format)/i.test(error.message)) throw error
+      !rejectsOutputMode(error, target.attribution?.modelId)) throw error
     if (promptOnlyRoutes.size >= 256) promptOnlyRoutes.delete(promptOnlyRoutes.values().next().value!)
     promptOnlyRoutes.add(key)
     return generateText({ ...options, output: undefined })

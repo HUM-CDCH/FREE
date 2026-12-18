@@ -62,9 +62,40 @@ it('falls back to prompt-only JSON once per endpoint that rejects JSON mode', as
   expect(requests[3].response_format).toBeDefined()
 })
 
+it('recognizes the exact configured tagged Ollama model and refuses a nested error parameter', async () => {
+  const requests: Record<string, unknown>[] = []
+  const modelId = 'catalog/team.model:8b'
+  let param = 'response_format.json_schema.schema.properties.title'
+  const provider = createOpenAICompatible({
+    name: 'scope-test', baseURL: 'https://audit.invalid/v1',
+    fetch: async (_url, options) => {
+      const body = JSON.parse(String(options?.body))
+      requests.push(body)
+      if (!body.response_format) return completion(TEMPLATE)
+      const error = { message: 'response_format is not supported for model ' + modelId + '.', param, type: 'invalid_request_error' }
+      return Response.json({ error }, { status: 422 })
+    },
+  })
+  const target = {
+    profile: 'general' as const, model: provider.chatModel(modelId), jsonOutput: 'native' as const,
+    automaticOutputKey: 'scope-test', temperatureSupported: true, attribution: { provider: 'ollama' as const, modelId },
+  }
+  await expect(generateSchemaWithModel(CALLER, input, target)).rejects.toThrow()
+  expect(requests).toHaveLength(1)
+  param = 'response_format'
+  await expect(generateSchemaWithModel(CALLER, input, target)).resolves.toMatchObject({ template: { title: 'string' } })
+  expect(requests).toHaveLength(3)
+  expect(requests[1].response_format).toBeDefined()
+  expect(requests[2].response_format).toBeUndefined()
+})
+
 it.each([
   [401, 'Unauthorized'],
   [400, 'Context window exceeded'],
+  [400, 'Property check in response_format is not supported.'],
+  [422, 'Unsupported parameter: response_format.json_schema.schema.properties.title'],
+  [400, 'response_format is not supported. Schema validation failed.'],
+  [400, 'response_format is not supported for model other:1b'],
 ] as const)('never falls back for %s: %s', async (status, message) => {
   const requests: Record<string, unknown>[] = []
   const provider = createOpenAICompatible({ name: 'failure-test', baseURL: 'https://audit.invalid/v1',
