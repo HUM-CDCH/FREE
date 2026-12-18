@@ -40,6 +40,7 @@ export type SchemaProposalReview = {
 export function useSchemaProposalReview(
   schema: SchemaEditorController,
   appendMessage: (message: string) => void,
+  removeOperation = deleteModelOperation,
 ): SchemaProposalReview {
   useSyncExternalStore(schema.subscribe, schema.snapshot)
   const marker = useRef<ReturnType<SchemaEditorController['markProposal']> | null>(null)
@@ -137,12 +138,12 @@ export function useSchemaProposalReview(
     // Discard persists: the proposal's workflow goes, so a reload cannot bring it back. Apply does not delete — the
     // base moves, so the proposal no longer restores.
     if (pending.workflowId)
-      void deleteModelOperation(pending.workflowId).catch(() =>
-        appendMessage('The proposal could not be discarded on the server; it may return after a reload.'),
+      void removeOperation(pending.workflowId).catch(() =>
+        appendMessage('The proposal could not be discarded. It may return after a reload.'),
       )
     appendMessage('Okay — discarded, no changes made.')
     reset()
-  }, [appendMessage, pending, reset])
+  }, [appendMessage, pending, removeOperation, reset])
 
   return {
     pending,

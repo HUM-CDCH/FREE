@@ -73,6 +73,13 @@ before display. Only completed source selections resolve to pinned text.
 Previews remain in memory. Replay, review and export use committed data.
 An interrupted stream cannot trigger automatic inference replay.
 
+On reopening the same PDF revision, Desktop can recover the latest finished
+template generation or proposed edit for the unchanged base revision.
+A generation without a base can initialize a first template only while
+the editor still has no template or draft. Proposed edits require review.
+Discard and clearing the project conversation retire the corresponding
+proposals. Local recovery never repeats an inference request.
+
 Desktop asks for confirmation of the model destination and selected PDF
 revisions before a Batch Schema Suggestion or a retry. The selection covers
 1–50 Source Documents. Retry uses the same revisions. An interrupted attempt

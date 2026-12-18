@@ -182,7 +182,7 @@ test('v8 migration and restart retain queued or parsing rereads as explicit retr
   const handles: DatabaseSync[] = []
   t.after(() => { for (const handle of handles) handle.close() })
   const { db, q, root, input, initial, records, convert, projectId } = await setup(t)
-  db.exec('DROP TABLE source_reprocessing; PRAGMA user_version=8')
+  db.exec('DROP TRIGGER retire_schema_operations; DROP TABLE schema_operation; DROP TABLE source_reprocessing; PRAGMA user_version=8')
   migrate(db)
   assert.equal(db.prepare('PRAGMA user_version').get().user_version, CURRENT_VERSION)
   const workflowId = admitReprocess(q, input)

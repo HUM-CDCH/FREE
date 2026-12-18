@@ -272,6 +272,8 @@ fn forwarded(method: &str) -> bool {
             | "generateSchema"
             | "schemaChat"
             | "editSchema"
+            | "listModelOperations"
+            | "deleteModelOperation"
             | "proposeCorrections"
             | "previewSchemaImport"
             | "getCurrentProjectSpreadsheet"

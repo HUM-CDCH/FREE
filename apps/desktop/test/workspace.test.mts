@@ -926,6 +926,153 @@ test('JobSummary.reviewed tracks finalization, post-finalization edits, and re-f
   assert.equal((await call('state', { projectId })).jobs.find((j) => j.id === id)?.reviewed, true)
 })
 
+test('Desktop reopens only a matching edit through Studio recovery, using the same workflow ID for Discard', async t => {
+  const calls = []
+  const { call, id, q, projectId, schemaId, extractionSchemaId, lib, c, engine, reviews } = await project(t, {
+    send: async (_config, req) => {
+      calls.push(req.stage)
+      return { text: JSON.stringify({ template: { _description: 'Article', title: 'string', year: 'integer' } }),
+        inputTokens: 10, outputTokens: 10 }
+    },
+  })
+  const { desktopSchemaChatTransport } = await import('../ui/desktopChat.ts')
+  const transport = invoke => desktopSchemaChatTransport({
+    projectId, recoverySourceRevisionId: id, getCurrentSchema: () => definition, hasExtraction: () => false, invoke,
+  })
+  const scope = { projectContextId: projectId, extractionSchemaId }
+  const context = { ...scope, schemaRevisionId: schemaId, sourceRepresentationRevisionId: id }
+  const edit = (operationId: string) => transport(call).edit(context, 'Add year', new AbortController().signal,
+    operationId, [{ role: 'user', text: 'Do not persist this context' }], null, true, null)
+  const operationId = randomUUID()
+  const response = await edit(operationId)
+  assert.equal(response.status, 'proposed')
+  const restarted = new Workspace(q, lib, c, engine, reviews, assert.fail, render, assert.fail)
+  const reopened = transport((method, params) => restarted.call(method, params))
+  assert.equal(reopened.disableRecovery, false)
+  const operations = reopened.modelOperations!
+  const [op] = await operations.list(scope)
+  assert.equal(op.kind, 'proposal')
+  assert.equal(op.workflowId, 'edit:' + operationId)
+  assert.equal(op.baseSchemaRevisionId, schemaId)
+  assert.equal(op.status, 'SUCCEEDED')
+  assert.equal(op.instruction, 'Add year')
+  assert.deepEqual(op.response, response)
+  assert.doesNotMatch(JSON.stringify(q.db.prepare('SELECT * FROM schema_operation').all()), /Do not persist|private-secret/)
+  assert.deepEqual(await operations.list({ ...scope, extractionSchemaId: randomUUID() }), [])
+  assert.deepEqual(await operations.list({ ...scope, projectContextId: randomUUID() }), [])
+  await assert.rejects(call('listModelOperations', { projectId: randomUUID(), sourceRevisionId: id, extractionSchemaId }), /invalid_source/)
+  await assert.rejects(call('deleteModelOperation', { projectId: randomUUID(), sourceRevisionId: id, workflowId: op.workflowId }), /invalid_source/)
+  const reread = await lib.reprocess(id, false)
+  assert.deepEqual((await call('listModelOperations', { projectId, sourceRevisionId: reread.id, extractionSchemaId })).operations, [])
+  await operations.remove('suggestion:' + operationId)
+  assert.equal((await operations.list(scope)).length, 1)
+  await operations.remove(op.workflowId)
+  await operations.remove(op.workflowId)
+  assert.deepEqual(await operations.list(scope), [])
+  assert.equal(calls.length, 1, 'recovery does not contact the model')
+  await edit(randomUUID())
+  await call('clearProjectChat', { projectId })
+  assert.deepEqual(await operations.list(scope), [])
+  await edit(randomUUID())
+  await call('appendSchemaRevision', {
+    projectId, extractionSchemaId, baseRevisionId: schemaId, expectedRevisionNumber: 1,
+    origin: 'researcher-edit', summary: 'Manual change', definition: { ...definition, recordDescription: 'Research' },
+  })
+  assert.deepEqual(await operations.list(scope), [])
+})
+
+test('recovered generation keeps notes, coverage and scope through v9 upgrade, backup and restore, without a model', async t => {
+  const { backup, restore, validate, migrate, CURRENT_VERSION } = await import('../src/archive.ts')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { dirname } = await import('node:path')
+  const { SchemaOperations } = await import('../src/schema-operations.ts')
+  const { Queue } = await import('../src/queue.ts')
+  const { call, q, projectId, id, root } = await project(t, {
+    send: async () => ({ text: JSON.stringify({
+      template: { _description: 'Catalog entries', title: 'string' },
+      fieldDescriptions: [{ path: ['title'], description: 'Main heading' }],
+    }), inputTokens: 10, outputTokens: 10 }),
+  })
+  q.db.exec('DROP TRIGGER retire_schema_operations; DROP TABLE schema_operation; PRAGMA user_version=9')
+  migrate(q.db)
+  assert.equal(q.db.prepare('PRAGMA user_version').get().user_version, CURRENT_VERSION)
+  const operationId = randomUUID()
+  const scope = { projectId, sourceRevisionId: id, extractionSchemaId: null }
+  const generated = await call('generateSchema', {
+    projectId, sourceRevisionIds: [id], operationId, recordScope: 'document', instructions: 'One title',
+  })
+  const copy = join(dirname(root), 'copy'), out = join(dirname(root), 'restored')
+  backup(q.db, root, copy)
+  restore(copy, out)
+  const db = new DatabaseSync(join(out, 'archive.sqlite'))
+  try {
+    migrate(db)
+    // A shutdown between the request and its response must not enqueue new inference on restart.
+    db.prepare(`INSERT INTO schema_operation(id, projectId, sourceRevisionId, kind, createdAt)
+      VALUES(?, ?, ?, 'generation', ?)`).run(randomUUID(), projectId, id, new Date().toISOString())
+    const store = new SchemaOperations(new Queue(db), assert.fail)
+    const { operations } = store.list(scope)
+    assert.equal(operations.length, 1)
+    const [op] = operations
+    assert.equal(op.workflowId, 'suggestion:' + operationId)
+    assert.equal(op.baseSchemaRevisionId, null)
+    assert.equal(op.recordScope, 'document')
+    assert.deepEqual(op.sourceCoverage, { complete: true })
+    assert.deepEqual(op.fieldDescriptions, [{ path: ['title'], description: 'Main heading' }])
+    assert.equal(op.template.title, 'string')
+    assert.doesNotMatch(JSON.stringify(db.prepare('SELECT * FROM schema_operation').all()), /target|One title|private-secret/)
+    db.prepare("UPDATE schema_operation SET result='{}'").run()
+    assert.throws(() => validate(db, out), /invalid_archive/)
+  } finally {
+    db.close()
+  }
+  await call('initializeSchemaRevision', {
+    projectId, origin: 'suggestion', summary: 'First template', name: 'Generated', definition: generated.definition,
+  })
+  assert.deepEqual((await call('listModelOperations', scope)).operations, [])
+})
+
+test('Stop retires a running generation, and a late provider response cannot restore it', async t => {
+  const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
+  const { call, projectId, id } = await project(t, {
+    send: async () => {
+      entered.resolve()
+      await finish.promise
+      return { text: JSON.stringify({ template: { title: 'string' } }), inputTokens: 1, outputTokens: 1 }
+    },
+  })
+  const operationId = randomUUID()
+  const scope = { projectId, sourceRevisionId: id }
+  const list = async () => (await call('listModelOperations', { ...scope, extractionSchemaId: null })).operations
+  const stopped = assert.rejects(call('generateSchema', {
+    projectId, sourceRevisionIds: [id], operationId,
+  }), /cancelled/)
+  await entered.promise
+  const [pending] = await list()
+  assert.equal(pending.status, 'RUNNING')
+  assert.equal(pending.instruction, 'Generate template')
+  await call('deleteModelOperation', { ...scope, workflowId: 'suggestion:' + operationId })
+  finish.resolve()
+  await stopped
+  assert.deepEqual(await list(), [])
+})
+
+test('recovery records neither a mismatched template nor a secret in a provider proposal', async t => {
+  const { call, projectId, id, schemaId, q } = await project(t, {
+    send: async () => ({
+      text: JSON.stringify({ template: { _description: 'Article', title: 'string', [key]: 'string' } }),
+      inputTokens: 1, outputTokens: 1,
+    }),
+  })
+  const edit = currentSchema => call('editSchema', {
+    projectId, activeSourceRevisionId: id, instruction: 'Add a field', currentSchema, baseRevisionId: schemaId,
+    operationId: randomUUID(), direct: true,
+  })
+  await assert.rejects(edit({ ...definition, recordDescription: 'Other' }), /unknown_schema/)
+  await assert.rejects(edit(definition), /secret_in_message|invalid_model_output/)
+  assert.equal(q.db.prepare('SELECT count(*) n FROM schema_operation').get().n, 0)
+})
+
 test('PDF-grounded generateSchema (0 instructions + role fallback), schemaChat, editSchema, and proposeCorrections', async (t) => {
   const seenStages: Array<{ stage: string; model: string; user: string }> = []
   const replies: string[] = []

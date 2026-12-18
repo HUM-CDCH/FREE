@@ -1,11 +1,11 @@
+import { generatedTemplate } from '../src/generated-template.ts'
 import {
-  enumerateFieldPaths,
   isRecord,
-  schemaDefinitionToTemplate,
   type FieldNote,
   type RecordScope,
   type SavedSchemaDefinition,
 } from 'extraction/schema'
+import { modelOperationListingSchema } from '../../studio/shared/modelOperation.contract'
 import { projectChatEntrySchema, type ProjectChatEntry } from '../../studio/shared/projectChat.contract'
 import {
   proposedCorrectionSchema,
@@ -159,6 +159,8 @@ export function collectExpectedCredentialGenerations(
 
 export function desktopSchemaChatTransport(options: {
   projectId: string
+  recoverySourceRevisionId?: string
+  recoveryEnabled?: boolean
   getCurrentSchema: () => SavedSchemaDefinition | null
   hasExtraction: () => boolean
   getChatTarget?: () => Target | null | undefined
@@ -178,7 +180,25 @@ export function desktopSchemaChatTransport(options: {
     options.getCredentialGenerations,
   )
   return {
-    disableRecovery: true,
+    disableRecovery: !options.recoverySourceRevisionId || options.recoveryEnabled === false,
+    ...(options.recoverySourceRevisionId ? {
+      modelOperations: {
+        async list(scope, signal) {
+          if (scope.projectContextId !== options.projectId || signal?.aborted) return []
+          const result = await invoke('listModelOperations', {
+            projectId: options.projectId,
+            sourceRevisionId: options.recoverySourceRevisionId,
+            extractionSchemaId: scope.extractionSchemaId,
+          })
+          return modelOperationListingSchema.parse(result).operations
+        },
+        async remove(workflowId) {
+          await invoke('deleteModelOperation', {
+            projectId: options.projectId, sourceRevisionId: options.recoverySourceRevisionId, workflowId,
+          })
+        },
+      },
+    } : {}),
     projectChat: options.projectChat ?? desktopProjectChatTransport(invoke),
     ...(hasTargetGetters
       ? {
@@ -288,6 +308,7 @@ export function desktopSchemaChatTransport(options: {
           projectId: context.projectContextId || options.projectId,
           instruction,
           currentSchema,
+          ...(context.schemaRevisionId ? { baseRevisionId: context.schemaRevisionId } : {}),
           history,
           ...(context.sourceRepresentationRevisionId
             ? { activeSourceRevisionId: context.sourceRepresentationRevisionId }
@@ -532,10 +553,9 @@ export async function desktopGenerateSchema(
   let template: Record<string, unknown>
   let fieldDescriptions: FieldNote[]
   if (raw.definition) {
-    template = schemaDefinitionToTemplate(raw.definition)
-    fieldDescriptions = enumerateFieldPaths(raw.definition.schemaNodes)
-      .filter(({ node }) => !node.children && typeof node.description === 'string' && node.description.trim().length > 0)
-      .map(({ path, node }) => ({ path: [...path], description: node.description!.trim() }))
+    const generated = generatedTemplate(raw.definition)
+    template = generated.template
+    fieldDescriptions = generated.fieldDescriptions
   } else if (raw.template && isRecord(raw.template)) {
     template = raw.template
     fieldDescriptions = Array.isArray(raw.fieldDescriptions) ? raw.fieldDescriptions : []

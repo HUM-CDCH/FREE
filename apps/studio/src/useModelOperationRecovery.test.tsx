@@ -114,6 +114,37 @@ afterEach(() => {
 })
 
 describe('useModelOperationRecovery', () => {
+  it('uses the injected store only after hydration and ignores a listing from the previous source', async () => {
+    const { schema } = durableSchema(revision(1, 'title'))
+    const review = reviewFake()
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    const previous = Promise.withResolvers<ModelOperation[]>()
+    const old = { list: vi.fn(() => previous.promise), remove: vi.fn() }
+    const running = generation(2, 'RUNNING')
+    const next = { list: vi.fn(async () => [running, proposal(3, 'SUCCEEDED')]), remove: vi.fn(async () => {}) }
+    const hook = renderHook(({ enabled, source }) => useModelOperationRecovery({
+      schema, proposalReview: review, busy: false, appendMessage: vi.fn(), enabled, transport: source === 1 ? old : next,
+    }), { initialProps: { enabled: false, source: 1 } })
+    expect(old.list).not.toHaveBeenCalled()
+    hook.rerender({ enabled: true, source: 1 })
+    expect(old.list).toHaveBeenCalledOnce()
+    hook.rerender({ enabled: true, source: 2 })
+    await act(async () => { previous.resolve([generation(1, 'SUCCEEDED')]) })
+    expect(schema.snapshot().draft?.schemaNodes[0]?.name).toBe('title')
+    expect(review.start).toHaveBeenCalledOnce()
+    expect(review.start.mock.calls[0]?.[4]).toBe('edit:' + uuid(3))
+    expect(hook.result.current.running).toEqual([running])
+    act(() => hook.result.current.stop(running.workflowId))
+    expect(next.remove).toHaveBeenCalledExactlyOnceWith(running.workflowId)
+    expect(old.remove).not.toHaveBeenCalled()
+    hook.rerender({ enabled: false, source: 2 })
+    expect(hook.result.current.running).toEqual([])
+    await tick(2_000)
+    expect(next.list).toHaveBeenCalledOnce()
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
   it('polls every 2 s only while a watched operation runs, and stops on unmount', async () => {
     const running = generation(1, 'RUNNING')
     const stub = stubFetch([[running], [running], [generation(1, 'SUCCEEDED', { baseSchemaRevisionId: R2 })]])
@@ -277,7 +308,7 @@ describe('useModelOperationRecovery', () => {
     act(() => hook.result.current.stop(running.workflowId))
     await tick(0)
 
-    expect(messages).toEqual(['The request could not be stopped on the server; it may still be running.'])
+    expect(messages).toEqual(['The request could not be stopped. It may still be running.'])
     expect(hook.result.current.running).toEqual([running])
   })
 

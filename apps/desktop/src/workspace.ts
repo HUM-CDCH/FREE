@@ -78,6 +78,8 @@ import {
 import type { Job, Queue } from './queue.ts'
 import { ipcErrorCode } from './rpc-frame.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
+import { MODEL_OPERATION_WORKFLOW_ID } from '../../studio/shared/modelOperation.contract.ts'
+import { SchemaOperations } from './schema-operations.ts'
 import { SchemaAssistant, type CorrectableValue, type CorrectionPin, type EditPin, type ExtractPin, type GeneratePin, type LoadedCorrectableValue } from './schema-assistant.ts'
 import {
   appendSpreadsheet, checkedSpreadsheet, currentSpreadsheet, prepareSpreadsheet, spreadsheetProposal,
@@ -218,7 +220,9 @@ const schemaChatParams = z.strictObject({
   expectedCredentialGenerations: expectedCredentialGenerationsSchema.optional(),
   operationId: uuid,
 })
+const operationScopeParams = z.strictObject({ projectId: uuid, sourceRevisionId: uuid })
 const editSchemaParams = z.strictObject({
+  baseRevisionId: uuid.optional(),
   projectId: uuid,
   instruction: z.string().trim().min(1).max(12_000),
   currentSchema: z.unknown(),
@@ -541,6 +545,7 @@ function asSavedCorrection(value: unknown): CorrectableValue['correction'] {
 export class Workspace {
   private readonly definitions: DefinitionStore
   private readonly chat: ProjectChatStore
+  private readonly schemaOperations: SchemaOperations
   private readonly durable: DurableStore
   private readonly batches: BatchStore
   private readonly suggestions: SuggestionStore
@@ -630,6 +635,11 @@ export class Workspace {
   ) {
     this.definitions = new DefinitionStore(q)
     this.chat = new ProjectChatStore(q, (text) => this.containsSensitiveSync(text))
+    this.schemaOperations = new SchemaOperations(q, async result => {
+      const strings = [JSON.stringify(result)]
+      this.collectValueStrings(result, strings)
+      return this.containsSensitiveInAsync(strings)
+    })
     this.durable = new DurableStore(q)
     this.suggestions = new SuggestionStore(q, this.definitions)
     this.batches = new BatchStore(q, library, this.definitions, this.durable, engine)
@@ -1875,8 +1885,25 @@ export class Workspace {
         const p = z.strictObject({ projectId: uuid, entryId: uuid }).parse(params)
         return this.chat.remove(p.projectId, p.entryId)
       }
-      case 'clearProjectChat':
-        return this.chat.clear(z.strictObject({ projectId: uuid }).parse(params).projectId)
+      case 'clearProjectChat': {
+        const { projectId } = z.strictObject({ projectId: uuid }).parse(params)
+        return this.q.write(() => {
+          this.chat.clear(projectId)
+          this.q.db.prepare('DELETE FROM schema_operation WHERE projectId=?').run(projectId)
+        })
+      }
+      case 'listModelOperations': {
+        const p = operationScopeParams.extend({ extractionSchemaId: uuid.nullable() }).parse(params)
+        this.assertProjectSource(p.projectId, p.sourceRevisionId)
+        return this.schemaOperations.list(p)
+      }
+      case 'deleteModelOperation': {
+        const p = operationScopeParams.extend({ workflowId: z.string().regex(MODEL_OPERATION_WORKFLOW_ID) }).parse(params)
+        this.assertProjectSource(p.projectId, p.sourceRevisionId)
+        const running = this.schemaOperations.remove(p, p.workflowId)
+        if (running) this.activeOps.get(running)?.abort()
+        return null
+      }
       case 'listSchemaSuggestions': {
         const { projectId } = z.strictObject({ projectId: uuid }).parse(params)
         this.assertProject(projectId)
@@ -1961,10 +1988,19 @@ export class Workspace {
         let baseRevDefinition: unknown
         if (p.baseRevisionId) {
           const rev = this.definitions.getSchemaRevision(p.baseRevisionId)
-          if (rev.projectId !== p.projectId) throw Error('unknown_schema')
+          if (rev.projectId !== p.projectId || (p.extractionSchemaId && p.extractionSchemaId !== rev.extractionSchemaId)) {
+            throw Error('unknown_schema')
+          }
           baseRevDefinition = rev.definition
         }
-        return this.runOperation(p.operationId, async signal => {
+        // Clear + Generate starts without a draft, but the existing template still has a saved base.
+        let recoveryBase = p.baseRevisionId ?? null
+        if (!recoveryBase && p.extractionSchemaId) {
+          const latest = this.definitions.listSchemaRevisions(p.extractionSchemaId, 1)[0]
+          if (!latest || latest.projectId !== p.projectId) throw Error('unknown_schema')
+          recoveryBase = latest.schemaRevisionId
+        }
+        const generate = async (signal: AbortSignal) => {
           if (await this.containsSecretInAssistantPayload({ instructions: p.instructions, definition: baseRevDefinition })) {
             throw Error('secret_in_message')
           }
@@ -1988,7 +2024,17 @@ export class Workspace {
             },
             signal,
           )
-        })
+        }
+        return this.runOperation(p.operationId, signal => this.schemaOperations.track(
+          p.sourceRevisionIds.length === 1 ? {
+            projectId: p.projectId, sourceRevisionId: p.sourceRevisionIds[0], baseRevisionId: recoveryBase,
+            operationId: p.operationId, kind: 'generation',
+          } : null,
+          signal, () => generate(signal), ({ definition, sourceCoverage }) => ({
+            definition, sourceCoverage: sourceCoverage.complete ? sourceCoverage
+              : { ...sourceCoverage, sourceRepresentationRevisionId: p.sourceRevisionIds[0] },
+          }),
+        ))
       }
       case 'schemaChat': {
         const p = schemaChatParams.parse(params)
@@ -2162,7 +2208,11 @@ export class Workspace {
         const preExtractConfig = !p.direct && liveExtractTarget?.credential === 'session' ? connections.snapshotConfig(liveExtractTarget) : undefined
         const preReasoningConfig = !p.direct && liveReasoningTarget?.credential === 'session' ? connections.snapshotConfig(liveReasoningTarget) : undefined
         const currentSchema = parseDraft(p.currentSchema)
-        return this.runOperation(p.operationId, async signal => {
+        if (p.baseRevisionId) {
+          const base = this.definitions.getSchemaRevision(p.baseRevisionId)
+          if (base.projectId !== p.projectId || !isDeepStrictEqual(base.definition, currentSchema)) throw Error('unknown_schema')
+        }
+        const edit = async (signal: AbortSignal) => {
           if (await this.containsSecretInAssistantPayload({ text: p.instruction, history: p.history, offer: p.offer, definition: currentSchema })) {
             throw Error('secret_in_message')
           }
@@ -2212,7 +2262,14 @@ export class Workspace {
             },
             signal,
           )
-        })
+        }
+        return this.runOperation(p.operationId, signal => this.schemaOperations.track(
+          p.activeSourceRevisionId && p.baseRevisionId ? {
+            projectId: p.projectId, sourceRevisionId: p.activeSourceRevisionId, baseRevisionId: p.baseRevisionId,
+            operationId: p.operationId, kind: 'proposal',
+          } : null,
+          signal, () => edit(signal), response => response.status === 'proposed' ? { instruction: p.instruction, response } : null,
+        ))
       }
       case 'proposeCorrections': {
         const p = proposeCorrectionsParams.parse(params)

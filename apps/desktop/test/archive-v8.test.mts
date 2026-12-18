@@ -112,7 +112,7 @@ function populated(t) {
 
 test('a v8 backup restores spreadsheet history and a suggestion pinned to a previous version', t => {
   const { db, root, copy, out } = populated(t)
-  db.exec('DROP TABLE source_reprocessing; PRAGMA user_version=8')
+  db.exec('DROP TRIGGER retire_schema_operations; DROP TABLE schema_operation; DROP TABLE source_reprocessing; PRAGMA user_version=8')
   const versions = 'SELECT * FROM project_spreadsheet_version ORDER BY revisionNumber'
   const proposals = 'SELECT * FROM batch_schema_suggestion'
   backup(db, root, copy)
@@ -131,7 +131,7 @@ test('a v8 backup restores spreadsheet history and a suggestion pinned to a prev
 
 test('v8 refuses malformed, cross-project and sensitive data before opening or copying', t => {
   const { db, root, lib, q, copy } = populated(t)
-  db.exec('DROP TABLE source_reprocessing; PRAGMA user_version=8')
+  db.exec('DROP TRIGGER retire_schema_operations; DROP TABLE schema_operation; DROP TABLE source_reprocessing; PRAGMA user_version=8')
   const second = lib.create('Elsewhere')
   const unrelated = new DefinitionStore(q).initializeSchemaRevision({ projectId: second.id, definition })
   const auth = 'https://auth.openai.com/oauth/authorize?code=synthetic'

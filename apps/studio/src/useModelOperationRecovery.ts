@@ -11,7 +11,16 @@ const POLL_MS = 2_000
 /** A first listing that fails is tried again with backoff: a page loaded during a brief outage still finds its work. */
 const FIRST_LISTING_RETRIES_MS = [2_000, 4_000, 8_000, 16_000, 32_000] as const
 
+export type ModelOperationTransport = {
+  list: typeof listModelOperations
+  remove: typeof deleteModelOperation
+}
+
+const webOperations: ModelOperationTransport = { list: listModelOperations, remove: deleteModelOperation }
+
 export type RecoveryOptions = {
+  transport?: ModelOperationTransport
+  enabled?: boolean
   schema: SchemaEditorController
   proposalReview: SchemaProposalReview
   /** A review or a request is under way in the panel: nothing is restored until it ends. */
@@ -28,8 +37,16 @@ const live = (operation: ModelOperation) => operation.status === 'QUEUED' || ope
  * proposal, and asks for a key resend once per operation that stopped for lack of a key. An operation that finishes
  * while the panel is busy is reconsidered when the panel is idle again.
  */
-export function useModelOperationRecovery({ schema, proposalReview, busy, appendMessage, onReopened }: RecoveryOptions) {
-  const [running, setRunning] = useState<readonly ModelOperation[]>([])
+export function useModelOperationRecovery({
+  schema, proposalReview, busy, appendMessage, onReopened, transport = webOperations, enabled = true,
+}: RecoveryOptions) {
+  // Hide a previous document's Stop buttons immediately, even before the next listing resolves.
+  const [listing, setListing] = useState<{
+    schema: SchemaEditorController
+    transport: ModelOperationTransport
+    running: readonly ModelOperation[]
+  } | null>(null)
+  const running = enabled && listing?.schema === schema && listing.transport === transport ? listing.running : []
   const latest = useRef({ proposalReview, busy, appendMessage, onReopened })
   useEffect(() => {
     latest.current = { proposalReview, busy, appendMessage, onReopened }
@@ -41,6 +58,7 @@ export function useModelOperationRecovery({ schema, proposalReview, busy, append
   }, [busy])
 
   useEffect(() => {
+    if (!enabled) return
     const scope = schema.operationScope() // fixed at load: the operations this page found live in it
     if (!scope) return
     const abort = new AbortController()
@@ -92,13 +110,13 @@ export function useModelOperationRecovery({ schema, proposalReview, busy, append
     const act = async () => {
       let listed: ModelOperation[]
       try {
-        listed = await listModelOperations(scope, abort.signal)
+        listed = await transport.list(scope, abort.signal)
       } catch (error) {
         if (abort.signal.aborted) return
         // The scope is gone (deleted, or never this account's): nothing to restore, now or later.
         if (error instanceof ApiRequestError && error.status === 404) {
           watched.clear()
-          setRunning([])
+          setListing(null)
           return
         }
         if (first) {
@@ -124,7 +142,7 @@ export function useModelOperationRecovery({ schema, proposalReview, busy, append
       const plan = await consider(found)
       if (abort.signal.aborted) return
       for (const operation of found) if (!live(operation)) watched.delete(operation.workflowId)
-      setRunning(plan.running.filter((operation) => watched.has(operation.workflowId)))
+      setListing({ schema, transport, running: plan.running.filter((operation) => watched.has(operation.workflowId)) })
       if (watched.size > 0) timer = setTimeout(() => void act(), POLL_MS)
     }
     void act()
@@ -133,14 +151,14 @@ export function useModelOperationRecovery({ schema, proposalReview, busy, append
       clearTimeout(timer)
       reconsider.current = null
     }
-  }, [schema])
+  }, [enabled, schema, transport])
 
   const stop = useCallback((workflowId: string) => {
     // The next poll sees a stopped operation and drops its row; a cancel Studio did not confirm is said, and the row
     // stays for another Stop.
-    void deleteModelOperation(workflowId).catch(() =>
-      latest.current.appendMessage('The request could not be stopped on the server; it may still be running.'),
+    void transport.remove(workflowId).catch(() =>
+      latest.current.appendMessage('The request could not be stopped. It may still be running.'),
     )
-  }, [])
+  }, [transport])
   return { running, stop }
 }

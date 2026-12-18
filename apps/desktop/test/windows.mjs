@@ -306,7 +306,7 @@ async function verifyBackup() {
   mkdirSync(picked, { recursive: true })
   const original = 'Collezione cartografica'
   const originalJob = latest()
-  assert.equal(query('pragma user_version')[0].user_version, 9)
+  assert.equal(query('pragma user_version')[0].user_version, 10)
   assert.equal(query("SELECT count(*) n FROM sqlite_schema WHERE type='table' AND name IN ('project_spreadsheet_version','batch_schema_suggestion')")[0].n, 2)
   await openDesktopAction('Backup & updates')
   const archiveDialog = page.getByRole('dialog', { name: 'Backup & updates', exact: true })

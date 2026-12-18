@@ -962,7 +962,9 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
         return controller.operationScope()
       },
       restoreGeneration: (template, baseSchemaRevisionId, sourceCoverage, fieldDescriptions, recordScope) =>
-        controller.restoreGeneration(template, baseSchemaRevisionId, sourceCoverage, fieldDescriptions, recordScope),
+        hydrationBlocker()
+          ? Promise.resolve(false)
+          : controller.restoreGeneration(template, baseSchemaRevisionId, sourceCoverage, fieldDescriptions, recordScope),
       confirmDefinition: (definition) => {
         const blocked = hydrationBlocker()
         if (blocked) return Promise.reject(new Error(blocked))

@@ -1038,6 +1038,8 @@ export default function Inspector({
   const chatTransport = useMemo(
     () => desktopSchemaChatTransport({
       projectId,
+      recoverySourceRevisionId: effectiveSourceRevisionId,
+      recoveryEnabled: schemaHydrationIdle && !readOnly && activeExtractionSchemaId === schemaSnap.extractionSchemaId,
       getCurrentSchema: () => {
         const snap = schema.snapshot()
         if (!snap.draft) return null
@@ -1054,7 +1056,7 @@ export default function Inspector({
       getReasoningTarget: () => assignedReasoningTarget(dataRef.current),
       getCredentialGenerations: () => dataRef.current.credentialGenerations,
     }),
-    [projectId, schema],
+    [projectId, schema, effectiveSourceRevisionId, schemaHydrationIdle, readOnly, activeExtractionSchemaId, schemaSnap.extractionSchemaId],
   )
 
   const chat = useSchemaChat({

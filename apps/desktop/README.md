@@ -92,7 +92,7 @@ and eager auth-epoch/account pinning across queued jobs and continuation
 tokens), **OpenAI compatible**, and **vLLM** (with `enable_thinking: false`
 and NuExtract template-generation protocol on Schema Suggestion). Use HTTPS for
 any remote key (loopback HTTP is permitted for local servers). Named
-connections are decoupled from model selection and persisted in SQLite v9
+connections are decoupled from model selection and persisted in SQLite v10
 (`connection` + `route`), allowing separate **Interaction** (Chat), **Schema
 Suggestion**, **Extraction Fields**, and **Extraction Reasoning** routes with
 realistic per-model token limits and saved **Advanced** extraction settings in
@@ -158,6 +158,12 @@ Open any PDF to work in the same docked right rail as the web Studio:
   correction proposal generation) are cancellable mid-flight; once you apply a
   proposed correction batch, saving completes for the accepted values with
   **Discard** disabled until the save finishes.
+- **Resume template work**. Reopen the same PDF revision and template to
+  review the latest pending edit. A finished generation can also be saved
+  on reopening if the editor is still on its original, unchanged revision
+  or the first template has yet to be created. **Discard** removes a pending
+  proposal. Clearing the project's chat removes its pending template work.
+  After a restart, unfinished model calls require a new request.
 - **Suggest common fields from PDFs**. Select 1–50 PDFs in the batch panel.
   Review the PDF revisions, model and destination before sending any text.
   Desktop reads each document in windows, combines its fields, then asks
@@ -184,7 +190,7 @@ Open any PDF to work in the same docked right rail as the web Studio:
   entries.
 - **Durable results, review, history & comparison**: Desktop shares the Studio
   `DurableResults`, `DocumentMarkdown`, `DocumentHistory`, `ValueHistory`, and
-  `ExtractionCompareView` workspace components backed by the local SQLite v9
+  `ExtractionCompareView` workspace components backed by the local SQLite v10
   archive and `parsed_document.v2` projection (including incomplete-page
   `completed_with_warnings` diagnostics).
   - **Mid-run input changes (`Change inputs`)**: pause an extraction to edit its
@@ -389,7 +395,8 @@ to 1-bit scanned spreads.
 Open **Local archive** and choose **Backup & updates** when work is idle. Save a backup to a protected folder
 outside the live archive. A backup includes the PDFs, source revisions, jobs,
 batches, project pins, decisions, saved suggestions, project spreadsheet versions
-(including answer rows) and local conversations in plain text.
+(including answer rows), pending template edits and completed generations
+awaiting a save, and local conversations in plain text.
 Saved jobs retain their model and destination for provenance. Credentials and
 reusable connections/routes are excluded, and `source_ingestion` never stores
 external host filesystem paths (any legacy path or staged hash fields are also

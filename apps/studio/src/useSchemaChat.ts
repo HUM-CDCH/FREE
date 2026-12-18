@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { SchemaNode } from 'extraction/schema'
 import { deleteModelOperation, requestSchemaChat, requestSchemaEdit, type SchemaModelContext, type SourceModelContext } from './api'
 import type { ChatHistory, ChatView, ChatWhere, SchemaChatReply } from '../shared/schemaChat.contract'
@@ -9,7 +9,7 @@ import { deriveSchemaProposal } from '../shared/schemaChanges'
 import { useSchemaInstructions, type SchemaInstruction, type SchemaInstructions } from './useSchemaInstructions'
 import type { CorrectionDocument, CorrectionTarget } from './useResultCorrections'
 import { useSchemaProposalReview, type SchemaProposalReview } from './useSchemaProposalReview'
-import { useModelOperationRecovery } from './useModelOperationRecovery'
+import { useModelOperationRecovery, type ModelOperationTransport } from './useModelOperationRecovery'
 import { schemaAncestorIds } from './schemaEditorTree'
 import { boundedHistory, useProjectChatLog, type ProjectChatTransport } from './projectChat'
 import { PROJECT_CHAT_TEXT_LIMIT, type ProjectChatEntry } from '../shared/projectChat.contract'
@@ -41,6 +41,7 @@ export type SchemaChatTransport = {
   cancelOperation: (operationId: string) => Promise<void>
   projectChat?: ProjectChatTransport
   disableRecovery?: boolean
+  modelOperations?: ModelOperationTransport
 }
 
 const EMPTY_NODES: SchemaNode[] = []
@@ -479,7 +480,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     },
     [keep, show],
   )
-  const proposalReview = useSchemaProposalReview(schema, appendMessage)
+  const proposalReview = useSchemaProposalReview(schema, appendMessage, transport?.modelOperations?.remove)
   const { pending, reset: resetProposal } = proposalReview
   const resetInstructions = instructions.reset
   const [input, setInput] = useState('')
@@ -499,15 +500,10 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
   }, [])
   // What a reloaded page found (spec, *What the schema panel does on load*): running operations to show and poll, a
   // finished generation to save onto its base, an unreviewed proposal to reopen.
-  const disableRecovery = Boolean(transport?.disableRecovery)
-  const recoverySchema = useMemo<SchemaEditorController>(
-    () => (disableRecovery
-      ? { ...schema, operationScope: () => null as unknown as ReturnType<SchemaEditorController['operationScope']> }
-      : schema),
-    [disableRecovery, schema],
-  )
   const recovery = useModelOperationRecovery({
-    schema: recoverySchema,
+    schema,
+    enabled: !transport || Boolean(transport.modelOperations && !transport.disableRecovery),
+    transport: transport?.modelOperations,
     proposalReview,
     busy: loading || pending !== null,
     appendMessage,
@@ -738,7 +734,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
           say(direct ? TEMPLATE_CHANGE_NONE_REPLY : 'That leaves the template as it is: every field already fits it. To extract values, say so, or choose the step below.')
         } else {
           keepSent()
-          const workflowId = activeTransport ? null : `edit:${operationId}`
+          const workflowId = activeTransport && !activeTransport.modelOperations ? null : `edit:${operationId}`
           proposalReview.start(
             proposal,
             original,

@@ -36,6 +36,18 @@ afterEach(() => {
 })
 
 describe('useSchemaProposalReview and the proposal workflow', () => {
+  it('discards a recovered proposal through the supplied local store alone', () => {
+    const schema = createSchemaEditorController(testSchemaPersistence(), {
+      initialDraft: { recordDescription: 'One record.', schemaNodes: original },
+    })
+    const remove = vi.fn(async () => {})
+    const hook = renderHook(() => useSchemaProposalReview(schema, vi.fn(), remove))
+    act(() => hook.result.current.start(rename, original, schema.snapshot().draftVersion, null, WORKFLOW))
+    act(() => hook.result.current.discard())
+    expect(remove).toHaveBeenCalledExactlyOnceWith(WORKFLOW)
+    expect(deleteModelOperation).not.toHaveBeenCalled()
+  })
+
   it("Discard deletes the proposal's workflow on the server; Apply does not", async () => {
     const { schema, messages, hook } = setup()
 
@@ -50,7 +62,7 @@ describe('useSchemaProposalReview and the proposal workflow', () => {
     act(() => hook.result.current.start(rename, original, schema.snapshot().draftVersion, null, WORKFLOW))
     act(() => hook.result.current.discard())
     await waitFor(() => expect(messages).toHaveLength(3))
-    expect(messages[2]).toBe('The proposal could not be discarded on the server; it may return after a reload.')
+    expect(messages[2]).toBe('The proposal could not be discarded. It may return after a reload.')
 
     deleteModelOperation.mockClear()
     act(() => hook.result.current.start(rename, original, schema.snapshot().draftVersion, null, WORKFLOW))
