@@ -108,6 +108,7 @@ const errors: Record<string, string> = {
   invalid_pdf: 'Choose a valid PDF.',
   invalid_pdf_size: 'Choose a PDF within the 100 MB size limit.',
   project_busy: 'Wait for the project to finish its current work.',
+  unknown_project: 'This project is no longer available. Return to the project list and choose a project.',
   invalid_source: 'FREE could not verify the saved source. Check the original PDF.',
   source_changed: 'The local copy changed. Check the original PDF.',
   interrupted: 'Reading was interrupted. Open the project to retry.',
@@ -140,14 +141,18 @@ const errors: Record<string, string> = {
   provider_unavailable: 'The provider did not respond. Check the connection and try again.',
   incompatible_schema: 'The model could not return the required response format.',
   invalid_request: 'Check the entries and try again.',
+  request_conflict: 'This request was already used with different inputs. Check the existing work before starting a new request.',
+  draining: 'FREE is closing. Reopen FREE and check the project before trying again.',
   secret_in_message: 'Remove the API key from your message before sending.',
   duplicate: 'Give each field a different name.',
   save_failed: 'Could not save your changes. Check the available disk space.',
   unknown_call: 'The last request may have been billed. Check before resuming.',
   review_changed: 'There are more recent decisions. Open the latest results.',
   invalid_schema: 'Check the field types, descriptions and names in the template.',
+  unknown_schema: 'This template revision is no longer available. Reopen Templates and choose an available revision.',
   schema_too_large: 'This template exceeds the 4 MB size limit. Shorten long field descriptions or reduce the number of fields.',
   request_too_large: 'This request exceeds the 16 MB size limit. Shorten the text and try again.',
+  result_too_large: 'This result is too large to open. Try a smaller selection.',
   missing_scope: 'Choose whether this template extracts one record per document or many records per document.',
   sample_required: 'Complete a trial with this template revision before approving it.',
   schema_unapproved: 'Review the trial results and approve this template first.',
@@ -175,10 +180,13 @@ const errors: Record<string, string> = {
   selection_invalid: 'Check the revised inputs and try again.',
   parsed_document_unavailable: 'Structured source text is not available for this PDF yet.',
   unreviewed_values: 'Check the remaining values before finalizing.',
+  unknown_extraction: 'This extraction or result is no longer available. Reopen the project and check the latest results.',
   extraction_not_drained: 'Wait for the extraction to finish saving.',
   terminal_extraction: 'This extraction has ended.',
   xlsx_cell_too_long: 'A value exceeds the XLSX cell limit. Export as CSV or JSON.',
   service_unavailable: 'The local service is unavailable. Reopen FREE.',
+  restart_required: 'Restart FREE to open the restored archive.',
+  recovery_required: 'Recover the local archive before continuing.',
   context_exceeded: 'The request exceeds the context size for this model.',
   invalid_command: 'This action is unavailable for the current extraction. Reload its status and try again.',
   invalid_budget: 'The model’s token count or context limit changed. Check the connection and token limits before resuming.',
@@ -196,17 +204,17 @@ export function errorCodeOf(error: unknown): string {
   return typeof error === 'string' ? error : error instanceof Error ? error.message : String(error)
 }
 
-export const explain = (reason: unknown) =>
-  errors[errorCodeOf(reason)] ?? 'Check the inputs and try again.'
-
-/** Explains known Desktop error codes while preserving already human-readable validation messages. */
-export function explainDesktopError(reason: unknown): string {
+export function explain(reason: unknown): string {
   const code = errorCodeOf(reason)
-  if (Object.hasOwn(errors, code)) return errors[code]!
+  return Object.hasOwn(errors, code) ? errors[code]! : 'Check the inputs and try again.'
+}
+
+/** IPC rejects with code strings. Preserve human-readable validation errors from local UI code. */
+export function explainDesktopError(reason: unknown): string {
   if (reason instanceof Error && reason.message && !/^[a-z0-9_]+$/.test(reason.message)) {
     return reason.message
   }
-  return 'Check the inputs and try again.'
+  return explain(reason)
 }
 
 export type Work = (label: string, operation: () => Promise<void | string>) => Promise<boolean>

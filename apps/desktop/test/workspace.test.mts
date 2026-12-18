@@ -348,6 +348,25 @@ test('pause, confirm, resume cannot redirect', async (t) => {
   assert.equal(q.get(id).state, 'failed')
   assert.equal(q.get(id).inputs.target.model, target.model)
 })
+test('resumeBatch returns safe per-item errors for unavailable, completed and failed resumes', async t => {
+  const { call, request, engine, q } = await project(t)
+  const [id] = await call('admit', request)
+  await engine.idle()
+  const missing = randomUUID()
+  const { results } = await call('resumeBatch', { items: [{ id }, { id: missing }] })
+  assert.deepEqual(results.map(({ ok, code, message }) => [ok, code, message]), [
+    [false, 'invalid_command', 'invalid_command'],
+    [false, 'unknown_extraction', 'unknown_extraction'],
+  ])
+  assert.equal(q.get(id).state, 'complete')
+
+  // Even a private diagnostic that looks like a well-formed code must stay in the sidecar.
+  t.mock.method(engine, 'resume', () => { throw Error('private_provider_detail') })
+  const failed = await call('resumeBatch', { items: [{ id }] })
+  assert.equal(failed.results[0].code, 'unexpected_error')
+  assert.equal(failed.results[0].message, 'unexpected_error')
+  assert.doesNotMatch(JSON.stringify(failed), /private_provider_detail/)
+})
 test('versioned review and CSV', async (t) => {
   const { q, call, projectId } = await project(t)
   const { inputs, snapshot, answers } = reading()

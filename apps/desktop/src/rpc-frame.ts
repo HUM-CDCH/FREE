@@ -181,6 +181,20 @@ function writeLine(output: Writable, line: string): Promise<void> {
   })
 }
 
+// Queue.resume still reports these failures as phrases. Use the same codes as the extraction controls.
+const resumeErrors = new Map([
+  ['Cannot resume extraction', 'invalid_command'],
+  ['Incompatible selection', 'selection_invalid'],
+])
+
+/** Only public codes may cross IPC, including failures nested in a successful batch response. */
+export function ipcErrorCode(reason: unknown): string | undefined {
+  if (reason instanceof z.ZodError) return 'invalid_request'
+  if (!(reason instanceof Error) || typeof reason.message !== 'string') return
+  const code = resumeErrors.get(reason.message) ?? reason.message.toLowerCase().replaceAll(' ', '_')
+  return IPC_ERROR_CODES.has(code) ? code : undefined
+}
+
 export async function replyRpc(
   call: RpcHandler,
   output: Writable,
@@ -196,8 +210,7 @@ export async function replyRpc(
     line = stringifyIpcLine({ id, result: result ?? null })
     if (Buffer.byteLength(line) >= maxReplyBytes) line = JSON.stringify({ id, error: 'result_too_large' })
   } catch (reason) {
-    const code = reason instanceof Error ? reason.message.toLowerCase().replaceAll(' ', '_') : ''
-    const error = reason instanceof z.ZodError ? 'invalid_request' : IPC_ERROR_CODES.has(code) ? code : 'operation_failed'
+    const error = ipcErrorCode(reason) ?? 'operation_failed'
     line = JSON.stringify({ id, error })
   }
   await writeLine(output, line)

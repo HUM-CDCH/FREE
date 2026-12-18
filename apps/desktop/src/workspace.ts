@@ -76,6 +76,7 @@ import {
   proposalStatusSchema,
 } from './project-chat.ts'
 import type { Job, Queue } from './queue.ts'
+import { ipcErrorCode } from './rpc-frame.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
 import { SchemaAssistant, type CorrectableValue, type CorrectionPin, type EditPin, type ExtractPin, type GeneratePin, type LoadedCorrectableValue } from './schema-assistant.ts'
 import {
@@ -3356,8 +3357,7 @@ export class Workspace {
           | { id: string; documentId: string; ok: true }
           | { id?: string; documentId?: string; ok: false; code: string; message: string }
         const mapBatchError = (error: unknown): { code: string; message: string } => {
-          const msg = error instanceof Error ? error.message : ''
-          const code = /^[a-z_]{1,48}$/.test(msg) ? msg : 'unexpected_error'
+          const code = ipcErrorCode(error) ?? 'unexpected_error'
           return { code, message: code }
         }
         const activeConnMatch = (t: Target | undefined) => {

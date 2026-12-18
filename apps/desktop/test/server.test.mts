@@ -11,6 +11,7 @@ import {
   sliceUtf16Safe,
   stringifyIpcLine,
 } from '../src/rpc-frame.ts'
+import { explain, explainDesktopError } from '../ui/session.ts'
 
 function readReplies(stream: PassThrough): Array<{ id: number; result?: unknown; error?: string }> {
   const chunks: Buffer[] = []
@@ -44,6 +45,47 @@ test('reread replay forwards stable recovery codes and hides private diagnostics
     await replyRpc(async () => { throw Error(code) }, output, i + 1, 'reprocess', {})
   }
   assert.deepEqual(readReplies(output).map(item => item.error), ['interrupted', 'source_changed', 'operation_failed'])
+})
+
+test('admission and resume errors reach both Desktop message paths without exposing diagnostics', async () => {
+  const output = new PassThrough()
+  const cases = [
+    ['draining', 'draining', /closing/i],
+    ['request_conflict', 'request_conflict', /different inputs/i],
+    ['Unknown extraction', 'unknown_extraction', /extraction/i],
+    ['Unknown project', 'unknown_project', /project/i],
+    ['Unknown schema', 'unknown_schema', /template revision/i],
+    ['Cannot resume extraction', 'invalid_command', /action is unavailable/i],
+    ['Incompatible selection', 'selection_invalid', /revised inputs/i],
+    ['unknown_project: private detail', 'operation_failed', /check the inputs/i],
+  ] as const
+  for (const [i, [message]] of cases.entries()) {
+    await replyRpc(async () => { throw Error(message) }, output, i + 1, 'resume', {})
+  }
+  const replies = readReplies(output)
+  for (const [i, [, code, pattern]] of cases.entries()) {
+    assert.deepEqual(replies[i], { id: i + 1, error: code })
+    const reason = replies[i]!.error
+    assert.match(explain(reason), pattern)
+    assert.equal(explainDesktopError(reason), explain(reason))
+    assert.equal(explainDesktopError(Error(reason)), explain(reason))
+  }
+})
+
+test('Desktop explains every public workspace code and only looks up own properties', () => {
+  // The backup and restore dialog has its own archiveMessage text.
+  const archiveOnly = new Set([
+    'invalid_archive', 'migration_failed', 'unsupported_version', 'backup_failed', 'restore_failed', 'archive_busy',
+  ])
+  const fallback = explain('operation_failed')
+  for (const code of [...IPC_ERROR_CODES, 'result_too_large']) {
+    if (!archiveOnly.has(code)) assert.notEqual(explain(code), fallback, code)
+  }
+  for (const code of ['constructor', '__proto__', 'toString', 'unknown_schema: private detail']) {
+    assert.equal(explain(code), fallback)
+    assert.equal(explainDesktopError(code), fallback)
+  }
+  assert.equal(explainDesktopError(Error('Choose a model.')), 'Choose a model.')
 })
 
 test('replyRpc forwards extraction failures without exposing provider diagnostics', async () => {
