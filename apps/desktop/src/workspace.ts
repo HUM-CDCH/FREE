@@ -1,3 +1,4 @@
+import { collectSchemaDefinitionStrings, collectValueStrings } from './screening-strings.ts'
 import { decodeExtractionRouteKey } from '../../studio/shared/modelTargetKey.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
@@ -636,7 +637,7 @@ export class Workspace {
     this.chat = new ProjectChatStore(q, (text) => this.containsSensitiveSync(text))
     this.schemaOperations = new SchemaOperations(q, async result => {
       const strings = [JSON.stringify(result)]
-      this.collectValueStrings(result, strings)
+      collectValueStrings(result, strings)
       return this.containsSensitiveInAsync(strings)
     })
     this.durable = new DurableStore(q)
@@ -1161,68 +1162,17 @@ export class Workspace {
     return this.connections.containsAnySecretIn(nonEmpty)
   }
 
-  private collectValueStrings(value: unknown, out: string[], seen = new Set<object>()): void {
-    if (typeof value === 'string') {
-      if (value) out.push(value)
-      return
-    }
-    if (!value || typeof value !== 'object') return
-    if (seen.has(value)) return
-    seen.add(value)
-    if (Array.isArray(value)) {
-      for (const item of value) this.collectValueStrings(item, out, seen)
-      return
-    }
-    for (const v of Object.values(value)) {
-      this.collectValueStrings(v, out, seen)
-    }
-  }
-
-  private collectSchemaNodeStrings(nodes: unknown, out: string[]): void {
-    if (!Array.isArray(nodes)) return
-    for (const node of nodes) {
-      if (!isRecord(node)) {
-        this.collectValueStrings(node, out)
-        continue
-      }
-      if (typeof node.id === 'string' && node.id) out.push(node.id)
-      if (typeof node.name === 'string' && node.name) out.push(node.name)
-      if (typeof node.description === 'string' && node.description) out.push(node.description)
-      if (Array.isArray(node.allowedValues)) {
-        for (const v of node.allowedValues) {
-          if (typeof v === 'string' && v) out.push(v)
-        }
-      }
-      if (node.children !== undefined) this.collectSchemaNodeStrings(node.children, out)
-    }
-  }
-
-  private collectSchemaDefinitionStrings(definition: unknown, out: string[]): void {
-    if (!isRecord(definition)) {
-      this.collectValueStrings(definition, out)
-      return
-    }
-    if (typeof definition.recordDescription === 'string' && definition.recordDescription) {
-      out.push(definition.recordDescription)
-    }
-    if ('schemaNodes' in definition) {
-      this.collectSchemaNodeStrings(definition.schemaNodes, out)
-    } else {
-      this.collectValueStrings(definition, out)
-    }
-  }
-
   private collectDecisionValueStrings(decision: unknown, out: string[]): void {
     if (!isRecord(decision)) {
-      this.collectValueStrings(decision, out)
+      collectValueStrings(decision, out)
       return
     }
-    if ('value' in decision) this.collectValueStrings(decision.value, out)
-    if (Array.isArray(decision.evidence)) this.collectValueStrings(decision.evidence, out)
+    if ('value' in decision) collectValueStrings(decision.value, out)
+    if (Array.isArray(decision.evidence)) collectValueStrings(decision.evidence, out)
     if (Array.isArray(decision.choices)) {
       for (const choice of decision.choices) {
-        if (isRecord(choice) && 'value' in choice) this.collectValueStrings(choice.value, out)
-        else this.collectValueStrings(choice, out)
+        if (isRecord(choice) && 'value' in choice) collectValueStrings(choice.value, out)
+        else collectValueStrings(choice, out)
       }
     }
   }
@@ -1237,9 +1187,9 @@ export class Workspace {
     if (parts.name) strings.push(parts.name)
     if (parts.summary) strings.push(parts.summary)
     if (parts.sourceCoverage !== undefined && parts.sourceCoverage !== null) {
-      this.collectValueStrings(parts.sourceCoverage, strings)
+      collectValueStrings(parts.sourceCoverage, strings)
     }
-    if (parts.definition !== undefined) this.collectSchemaDefinitionStrings(parts.definition, strings)
+    if (parts.definition !== undefined) collectSchemaDefinitionStrings(parts.definition, strings)
     return this.containsSensitiveInAsync(strings)
   }
 
@@ -1274,7 +1224,7 @@ export class Workspace {
     }
     if (parts.offer) strings.push(parts.offer)
     if (parts.definition !== undefined && parts.definition !== null) {
-      this.collectSchemaDefinitionStrings(parts.definition, strings)
+      collectSchemaDefinitionStrings(parts.definition, strings)
     }
     return this.containsSensitiveInAsync(strings)
   }
@@ -2407,7 +2357,7 @@ export class Workspace {
         return (async () => {
           const screen = [current.originalFilename, name, ...Object.keys(built.columnFieldMapping)]
           if (p.separator) screen.push(p.separator)
-          this.collectSchemaDefinitionStrings(built.proposal, screen)
+          collectSchemaDefinitionStrings(built.proposal, screen)
           if (await this.containsSensitiveInAsync(screen)) throw Error('secret_in_message')
           return this.q.write(() => {
             checkedSpreadsheet(this.q, p)
@@ -3822,13 +3772,13 @@ export class Workspace {
           const targetValue = this.durable.snapshotValue(p.id, p.version, p.valueId)
           if (targetValue) {
             const candidateStrings: string[] = []
-            this.collectValueStrings(targetValue.value.modelValue, candidateStrings)
-            this.collectValueStrings(targetValue.value.evidence, candidateStrings)
+            collectValueStrings(targetValue.value.modelValue, candidateStrings)
+            collectValueStrings(targetValue.value.evidence, candidateStrings)
             if (await this.containsSensitiveInAsync(candidateStrings)) {
               omitSourceContext = true
             }
             const nodeStrings: string[] = []
-            this.collectValueStrings(targetValue.value.node, nodeStrings)
+            collectValueStrings(targetValue.value.node, nodeStrings)
             if (await this.containsSensitiveInAsync(nodeStrings)) {
               omitCandidate = true
             }
@@ -4002,7 +3952,7 @@ export class Workspace {
           else if (p.target) textsToScreen.push(p.target.model, p.target.baseUrl)
           if (typeof p.reasoningTarget === 'string') textsToScreen.push(p.reasoningTarget)
           else if (p.reasoningTarget) textsToScreen.push(p.reasoningTarget.model, p.reasoningTarget.baseUrl)
-          if (p.method !== undefined) this.collectValueStrings(p.method, textsToScreen)
+          if (p.method !== undefined) collectValueStrings(p.method, textsToScreen)
           if (await this.containsSensitiveInAsync(textsToScreen)) {
             throw Error('secret_in_message')
           }
@@ -4136,15 +4086,15 @@ export class Workspace {
             // (`sourceContext: null, included: 0`) while retaining clean `fieldMeaning` / `node` metadata so
             // clean researcher edits stay compatible across model updates without persisting any tainted text.
             const candidateStrings: string[] = []
-            if (sourceContext) this.collectValueStrings(sourceContext, candidateStrings)
-            this.collectValueStrings(targetValue.value.modelValue, candidateStrings)
-            this.collectValueStrings(targetValue.value.evidence, candidateStrings)
+            if (sourceContext) collectValueStrings(sourceContext, candidateStrings)
+            collectValueStrings(targetValue.value.modelValue, candidateStrings)
+            collectValueStrings(targetValue.value.evidence, candidateStrings)
             if (await this.containsSensitiveInAsync(candidateStrings)) {
               omitSourceContext = true
               sourceContext = undefined
             }
             const nodeStrings: string[] = []
-            this.collectValueStrings(targetValue.value.node, nodeStrings)
+            collectValueStrings(targetValue.value.node, nodeStrings)
             if (await this.containsSensitiveInAsync(nodeStrings)) {
               omitCandidate = true
             }
@@ -4175,13 +4125,13 @@ export class Workspace {
           const targetValue = this.durable.snapshotValue(p.id, p.snapshotVersion, p.valueId)
           if (targetValue) {
             const candidateStrings: string[] = []
-            this.collectValueStrings(targetValue.value.modelValue, candidateStrings)
-            this.collectValueStrings(targetValue.value.evidence, candidateStrings)
+            collectValueStrings(targetValue.value.modelValue, candidateStrings)
+            collectValueStrings(targetValue.value.evidence, candidateStrings)
             if (await this.containsSensitiveInAsync(candidateStrings)) {
               omitSourceContext = true
             }
             const nodeStrings: string[] = []
-            this.collectValueStrings(targetValue.value.node, nodeStrings)
+            collectValueStrings(targetValue.value.node, nodeStrings)
             if (await this.containsSensitiveInAsync(nodeStrings)) {
               omitCandidate = true
             }
@@ -4215,7 +4165,7 @@ export class Workspace {
             const selected = this.durable.feedback(p.projectId).find(c => c.id === p.id)
             if (selected?.candidate) {
               const strings: string[] = []
-              this.collectValueStrings(selected.candidate, strings)
+              collectValueStrings(selected.candidate, strings)
               if (await this.containsSensitiveInAsync(strings)) throw Error('secret_in_message')
             }
           }

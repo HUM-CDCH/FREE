@@ -1,3 +1,4 @@
+import { collectValueStrings } from './screening-strings.ts'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import type { LiveProgress, PlannedUnitProgress } from './durable.ts'
@@ -31,21 +32,6 @@ type Frame = {
 }
 export type GuidanceItem = { id: string; candidate: Record<string, unknown>; included?: boolean }
 
-function collectGuidanceStrings(value: unknown, out: string[], seen = new Set<object>()): void {
-  if (typeof value === 'string') {
-    if (value) out.push(value)
-    return
-  }
-  if (!value || typeof value !== 'object') return
-  if (seen.has(value)) return
-  seen.add(value)
-  if (Array.isArray(value)) {
-    for (const item of value) collectGuidanceStrings(item, out, seen)
-    return
-  }
-  for (const entry of Object.values(value)) collectGuidanceStrings(entry, out, seen)
-}
-
 /** Drop any guidance item whose candidate contains a secret or auth URL before sending to a model. */
 export async function screenGuidance(
   items: readonly GuidanceItem[],
@@ -54,7 +40,7 @@ export async function screenGuidance(
   if (!items.length) return []
   const perItem = items.map(item => {
     const texts: string[] = []
-    collectGuidanceStrings(item.candidate, texts)
+    collectValueStrings(item.candidate, texts)
     return { item, texts }
   })
   const allTexts = perItem.flatMap(entry => entry.texts)

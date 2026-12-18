@@ -1,3 +1,4 @@
+import { collectDynamicJsonStrings } from './screening-strings.ts'
 import { randomUUID } from 'node:crypto'
 import { isRecord } from 'extraction/schema'
 import { z } from 'zod'
@@ -122,28 +123,6 @@ function rowToStored(row: Record<string, unknown>): StoredProjectChatEntry {
     position: Number(row.ordinal),
     entry: parsed.data,
     createdAt: String(row.createdAt),
-  }
-}
-
-function collectDynamicJsonStrings(
-  value: unknown,
-  out: string[],
-  seen = new Set<object>(),
-): void {
-  if (typeof value === 'string') {
-    if (value) out.push(value)
-    return
-  }
-  if (!value || typeof value !== 'object') return
-  if (seen.has(value)) return
-  seen.add(value)
-  if (Array.isArray(value)) {
-    for (const item of value) collectDynamicJsonStrings(item, out, seen)
-    return
-  }
-  for (const [k, v] of Object.entries(value)) {
-    if (k) out.push(k)
-    collectDynamicJsonStrings(v, out, seen)
   }
 }
 

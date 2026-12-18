@@ -1,3 +1,4 @@
+import { collectSchemaDefinitionStrings, collectSchemaNodeStrings, collectValueStrings } from './screening-strings.ts'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { BATCH_EXTRACTION_SELECTION_LIMIT } from 'extraction/batch'
@@ -9,7 +10,6 @@ import {
   type RecordScope,
   type SavedSchemaDefinition,
   type SchemaDefinition,
-  type SchemaNode,
 } from 'extraction/schema'
 import { ApiError } from '../../studio/api/_http.ts'
 import {
@@ -361,23 +361,6 @@ function normalizeHistory(raw: unknown): ChatHistory {
 
 export { boundChatHistory }
 
-function collectValueStrings(value: unknown, out: string[], seen = new Set<object>()): void {
-  if (typeof value === 'string') {
-    if (value) out.push(value)
-    return
-  }
-  if (!value || typeof value !== 'object') return
-  if (seen.has(value)) return
-  seen.add(value)
-  if (Array.isArray(value)) {
-    for (const item of value) collectValueStrings(item, out, seen)
-    return
-  }
-  for (const v of Object.values(value)) {
-    collectValueStrings(v, out, seen)
-  }
-}
-
 function assertNoInlineKeyLeak(value: unknown, apiKey?: string): void {
   const strings: string[] = []
   collectValueStrings(value, strings)
@@ -423,26 +406,6 @@ async function checkStringsNoKeyLeak(
   }
 }
 
-function collectNodeUserStrings(node: SchemaNode, out: string[]): void {
-  if (node.id) out.push(node.id)
-  if (node.name) out.push(node.name)
-  if (node.description) out.push(node.description)
-  if (node.allowedValues) {
-    for (const v of node.allowedValues) {
-      if (typeof v === 'string' && v) out.push(v)
-    }
-  }
-  if (node.children) {
-    for (const child of node.children) collectNodeUserStrings(child, out)
-  }
-}
-
-function collectSchemaUserStrings(schema: SchemaDefinition | null | undefined, out: string[]): void {
-  if (!schema) return
-  if (schema.recordDescription) out.push(schema.recordDescription)
-  for (const node of schema.schemaNodes) collectNodeUserStrings(node, out)
-}
-
 function collectChatInputStrings(
   text: string,
   history: ChatHistory,
@@ -455,7 +418,7 @@ function collectChatInputStrings(
     if (entry.text) out.push(entry.text)
   }
   if (offer) out.push(offer)
-  collectSchemaUserStrings(schema, out)
+  collectSchemaDefinitionStrings(schema, out)
   return out
 }
 
@@ -470,7 +433,7 @@ function collectCorrectionUserStrings(
     if (entry.text) out.push(entry.text)
   }
   for (const value of loaded.values) {
-    collectNodeUserStrings(value.node, out)
+    collectSchemaNodeStrings([value.node], out)
     collectValueStrings(value.modelValue, out)
     if (value.editedCells) {
       for (const cell of value.editedCells) collectValueStrings(cell.value, out)
@@ -948,7 +911,7 @@ export class SchemaAssistant {
         try { schema = modelSuggestedDefinition(suggested) }
         catch { throw Error('invalid_model_output') }
         const strings: string[] = []
-        collectSchemaUserStrings(schema, strings)
+        collectSchemaDefinitionStrings(schema, strings)
         await checkStringsNoKeyLeak(strings, initialConfig.apiKey, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
         return schema
       }
