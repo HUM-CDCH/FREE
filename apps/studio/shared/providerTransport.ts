@@ -90,16 +90,19 @@ export function diagnosticForModel(diagnostic: string, modelId?: string): string
 
 // Match the entire diagnostic. A nested property, schema error or unrelated
 // parameter must not disable validation on later calls to this route.
+// `text.format` is the Responses API's top-level counterpart of `response_format`.
 export function rejectsOutputModeDiagnostic(
   diagnostic: string,
   param?: string | null,
   modelId?: string,
 ): boolean {
-  if (param && !/^(?:response_format|output_config|output_format|json_schema)$/i.test(param)) return false
+  if (param && !/^(?:response_format|text\.format|output_config|output_format|json_schema)$/i.test(param)) return false
   const message = diagnosticForModel(diagnostic, modelId)
   if (message === null) return false
   return /^(?:the )?(?:response_format|output_config|output_format|json_schema|structured outputs?) (?:is |are )?(?:not supported|unsupported)$/i.test(message) ||
-    /^(?:unsupported|unknown|unrecognized) (?:parameter|field|argument):? (?:response_format|output_config|output_format)$/i.test(message)
+    /^(?:unsupported|unknown|unrecognized) (?:parameter|field|argument):? (?:response_format|output_config|output_format)$/i.test(message) ||
+    // OpenAI's wording, e.g. "Invalid parameter: 'response_format' of type 'json_schema' is not supported with this model."
+    /^(?:invalid|unsupported) parameter: (?:response_format|text\.format)(?: of type json_(?:schema|object))? is not supported(?: with this model)?$/i.test(message)
 }
 
 /** Bound bytes before decoding. A stream consumer handles complete chunks without retaining a second copy. */

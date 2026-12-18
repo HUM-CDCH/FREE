@@ -56,6 +56,26 @@ it('scopes an output refusal to the exact tagged model and rejects additional di
   expect(rejectsOutputModeDiagnostic(diagnostic + ' Invalid field.', undefined, model)).toBe(false)
 })
 
+it('recognizes OpenAI’s explicit output-format refusals for Chat Completions and the Responses API', () => {
+  const model = 'gpt-4-0613'
+  for (const [diagnostic, param] of [
+    ['Invalid parameter: \'response_format\' of type \'json_schema\' is not supported with this model.', 'response_format'],
+    ['Invalid parameter: \'text.format\' of type \'json_schema\' is not supported with this model.', 'text.format'],
+    ['Unsupported parameter: \'response_format\' is not supported with this model.', 'response_format'],
+    ['Invalid parameter: \'response_format\' of type \'json_object\' is not supported with this model.', null],
+  ] as const) {
+    expect(rejectsOutputModeDiagnostic(diagnostic, param, model)).toBe(true)
+  }
+  const refusal = 'Invalid parameter: \'response_format\' of type \'json_schema\' is not supported with this model.'
+  // A nested schema path, another parameter, an added complaint or another model's refusal still fails the call.
+  expect(rejectsOutputModeDiagnostic(refusal, 'response_format.json_schema', model)).toBe(false)
+  expect(rejectsOutputModeDiagnostic(refusal, 'tools', model)).toBe(false)
+  expect(rejectsOutputModeDiagnostic(refusal + ' Invalid schema.', 'response_format', model)).toBe(false)
+  expect(rejectsOutputModeDiagnostic('Invalid parameter: \'response_format\' of type \'json_schema\' is not supported with model team/other:8b.', 'response_format', model)).toBe(false)
+  expect(rejectsOutputModeDiagnostic('Invalid parameter: \'temperature\' is not supported with this model.', 'temperature', model)).toBe(false)
+  expect(rejectsOutputModeDiagnostic('Invalid schema for response_format \'record\': In context=(), \'additionalProperties\' is required.', 'response_format', model)).toBe(false)
+})
+
 it('stops a streaming consumer before handing it any chunk beyond the limit', async () => {
   const calls: string[] = []
   const response = new Response(new ReadableStream({
