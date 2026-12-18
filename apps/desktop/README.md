@@ -221,6 +221,9 @@ Open any PDF to work in the same docked right rail as the web Studio:
   - **Value & document history**: inspect up to the 100 most recent extractions of a document across
     source revisions (**Document history**), compare extractions side by side,
     and trace whole-value decisions across runs (**Value history**, per ADR 0049).
+    If the latest reviewed extraction used an older PDF revision, **Open latest
+    reviewed** opens the exact results and decisions that were confirmed, even
+    when that extraction is older than the 100 displayed in the list.
   - **Exports** use the same CSV, XLSX and nested JSON formats as Studio.
     Batch JSON includes each document, even before its first saved result.
     The XLSX workbook lists all batch documents on **Members**. For a single

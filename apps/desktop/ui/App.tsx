@@ -12,6 +12,7 @@ import { ChatStep } from '../../studio/src/ChatStep'
 import { DurableApiProvider } from '../../studio/src/DurableApiProvider'
 import type { PinnedExtractionSource } from '../../studio/src/durableExtractionApi'
 import type { ReviewEvidenceLink } from '../../studio/src/durableRailModel'
+import type { SavedReviewCut } from '../../studio/src/durableReviewLinks'
 import type { CompareEvidenceContext } from '../../studio/src/ExtractionCompareView'
 import { ProjectApiProvider } from '../../studio/src/ProjectApiProvider'
 import { ProviderConfigApiProvider } from '../../studio/src/ProviderConfigApiProvider'
@@ -736,10 +737,12 @@ export function selectHistoricalJob(options: {
   currentDocumentId: string
   currentSelectedSchemaId: string | null
   currentJobId?: string
+  currentCut?: SavedReviewCut
+  nextCut?: SavedReviewCut
   sources: readonly DesktopWorkspaceState['sources'][number][]
   schemas: readonly DesktopWorkspaceState['schemas'][number][]
   guardNavigation: (navigate: () => void) => void
-  commitSelect: (documentId: string, jobId: string) => void
+  commitSelect: (documentId: string, jobId: string, cut?: SavedReviewCut) => void
   onSelectSchema: (extractionSchemaId: string) => void
 }): boolean {
   const {
@@ -759,13 +762,15 @@ export function selectHistoricalJob(options: {
   const revRow = schemas.find(s => s.id === job.inputs.schemaRevisionId)
   const nextSchemaId = job.extractionSchemaId ?? revRow?.extractionSchemaId ?? null
   const commit = () => {
-    commitSelect(current.documentId, job.id)
+    commitSelect(current.documentId, job.id, options.nextCut)
     if (nextSchemaId) onSelectSchema(nextSchemaId)
   }
   const switchingDocument = Boolean(currentDocumentId && current.documentId !== currentDocumentId)
   const switchingSchema = Boolean(currentDocumentId && nextSchemaId && nextSchemaId !== currentSelectedSchemaId)
   const switchingJob = Boolean(currentDocumentId && currentJobId && job.id !== currentJobId)
-  if (switchingDocument || switchingSchema || switchingJob) {
+  const switchingCut = options.currentCut?.snapshotVersion !== options.nextCut?.snapshotVersion ||
+    options.currentCut?.feedbackVersion !== options.nextCut?.feedbackVersion
+  if (switchingDocument || switchingSchema || switchingJob || switchingCut) {
     guardNavigation(commit)
   } else {
     commit()
@@ -1909,8 +1914,8 @@ function Board({
   /** Stable `document.id` of the open PDF, or empty on the Project overview. */
   documentId: string
   jobId: string
-  select: (documentId?: string, jobId?: string) => void
-  commitSelect?: (documentId?: string, jobId?: string) => void
+  select: (documentId?: string, jobId?: string, cut?: SavedReviewCut) => void
+  commitSelect?: (documentId?: string, jobId?: string, cut?: SavedReviewCut) => void
   onNavigate: (next: NavigableRoute, replace?: boolean, panel?: InspectorView) => void
   onDeleteSourceDocument: (sourceDocumentId: string) => Promise<void>
   onDownloadSourceDocument: (sourceDocumentId: string, name: string) => Promise<void>
@@ -2295,7 +2300,8 @@ function Board({
         currentViewRef.current = next
       }
       setPanel(resolved.panel)
-      if (source) (commitSelect ?? select)(source.documentId, resolved.jobId)
+      const retainedCut = route.kind === 'document' && route.extractionId === resolved.jobId ? route.reviewCut : undefined
+      if (source) (commitSelect ?? select)(source.documentId, resolved.jobId, retainedCut)
     }
     if (source && guardNavigation && shouldGuardJobViewSwitch(shownId, resolved.jobId, latest?.id)) {
       guardNavigation(apply)
@@ -2304,8 +2310,10 @@ function Board({
     apply()
   }
 
-  function selectJob(j: JobSummary) {
+  function selectJob(j: JobSummary, cut?: SavedReviewCut, onSelected?: () => void) {
     selectHistoricalJob({
+      currentCut: route.kind === 'document' ? route.reviewCut : undefined,
+      nextCut: cut,
       job: j,
       currentDocumentId: documentId,
       currentSelectedSchemaId: selectedSchemaId,
@@ -2313,9 +2321,10 @@ function Board({
       sources,
       schemas,
       guardNavigation: guardNavigation ?? (fn => fn()),
-      commitSelect: (nextDocId, nextJobId) => {
+      commitSelect: (nextDocId, nextJobId, nextCut) => {
         setPanel('chat')
-        ;(commitSelect ?? select)(nextDocId, nextJobId)
+        ;(commitSelect ?? select)(nextDocId, nextJobId, nextCut)
+        onSelected?.()
       },
       onSelectSchema: selectSchema,
     })
@@ -2654,10 +2663,10 @@ function Board({
           onSelectEvidence={handleSelectEvidence}
           onCompareEvidence={handleCompareEvidence}
           onPinnedDocument={handlePinnedDocument}
-          onSelectHistoricalJob={extractionId => {
-            const targetJob = jobs.find(j => j.id === extractionId)
-            if (targetJob) selectJob(targetJob)
-            else show('results', extractionId)
+          linkedReviewCut={route.kind === 'document' && route.extractionId === shownId ? route.reviewCut : undefined}
+          onSelectHistoricalJob={(extractionId, cut, onSelected) => {
+            const targetJob = jobs.find(j => j.id === extractionId && j.documentId === source.documentId)
+            if (targetJob) selectJob(targetJob, cut, onSelected)
           }}
           onAdmit={admitExtraction}
           onControl={controlExtraction}
@@ -3035,7 +3044,7 @@ export default function App() {
     }
     applyRouteEntry(next, replace, panelPref)
   }
-  const commitSelect = (nextDocumentId = '', nextJobId = '') => {
+  const commitSelect = (nextDocumentId = '', nextJobId = '', reviewCut?: SavedReviewCut) => {
     const activeProjectId = currentLocationRef.current.projectId
     if (!activeProjectId) return
     const next: NavigableRoute = nextDocumentId
@@ -3043,12 +3052,12 @@ export default function App() {
           kind: 'document',
           projectContextId: activeProjectId,
           sourceDocumentId: nextDocumentId,
-          ...(nextJobId ? { extractionId: nextJobId } : {}),
+          ...(nextJobId ? { extractionId: nextJobId, reviewCut } : {}),
         }
       : { kind: 'project', projectContextId: activeProjectId, tab: 'sources' }
     applyRouteEntry(next)
   }
-  const select = (nextDocumentId = '', nextJobId = '') => {
+  const select = (nextDocumentId = '', nextJobId = '', reviewCut?: SavedReviewCut) => {
     const activeProjectId = currentLocationRef.current.projectId
     if (!activeProjectId) return
     const next: NavigableRoute = nextDocumentId
@@ -3056,7 +3065,7 @@ export default function App() {
           kind: 'document',
           projectContextId: activeProjectId,
           sourceDocumentId: nextDocumentId,
-          ...(nextJobId ? { extractionId: nextJobId } : {}),
+          ...(nextJobId ? { extractionId: nextJobId, reviewCut } : {}),
         }
       : { kind: 'project', projectContextId: activeProjectId, tab: 'sources' }
     navigateTo(next)

@@ -1014,16 +1014,16 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
     dualView.unmount()
   })
 
-  it('reports historical: true for an initialCut and historical: false after clicking Show the latest results', async () => {
+  it.each([2, 3])('returns from a named decision cut to live results at decision version %i', async liveVersion => {
     setDefaultDurableApiForbidden(true)
-    const livePage = makePage([makeValue({ modelValue: 'Live' })], { snapshotVersion: 1, feedbackVersion: 3 })
+    const livePage = makePage([makeValue({ modelValue: 'Live' })], { snapshotVersion: 1, feedbackVersion: liveVersion })
     const historicalPage = makePage([makeValue({ modelValue: 'Finalized' })], {
       snapshotVersion: 1,
       feedbackVersion: 2,
       finalization: { id: 'fin-1', snapshotVersion: 1, feedbackVersion: 2, createdAt: '2026-12-10T10:00:00Z' },
     } as never)
     const api = makeMockApi({
-      readHead: vi.fn(async () => makeState({ snapshotVersion: 1, feedbackVersion: 3 })),
+      readHead: vi.fn(async () => makeState({ snapshotVersion: 1, feedbackVersion: liveVersion })),
       readValues: vi.fn(async (_id, query) => (Number(query.feedbackVersion) === 2 ? historicalPage : livePage)),
     })
     const reader = createDurableReader(makeAttempt(), api)
@@ -1064,11 +1064,12 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
       expect(cuts.at(-1)).toEqual({
         extractionId: 'ext-1',
         snapshotVersion: 1,
-        feedbackVersion: 3,
+        feedbackVersion: liveVersion,
         readOnly: false,
         historical: false,
       })
     })
+    expect(screen.queryByRole('button', { name: 'Show the latest results' })).toBeNull()
     reader.dispose()
     expect(fetchSpy).not.toHaveBeenCalled()
   })

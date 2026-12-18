@@ -79,15 +79,15 @@ export default function DocumentHistory({ projectContextId, sourceDocumentId, vi
                   return (
                     <div key={`${snapshotVersion}:${feedbackVersion}`} aria-current={reviewShown || undefined}
                       className="flex items-center justify-between gap-2 ps-3 text-compact text-ink-muted">
-                      <span className="min-w-0">Review finalized · {at(createdAt)} · results {snapshotVersion}</span>
+                      <span className="min-w-0">Review finalized · {at(createdAt)} · results {snapshotVersion} · decisions {feedbackVersion}</span>
                       <div className="flex shrink-0 items-center gap-1.5">
                         {onCompare && extraction.status !== 'FAILED' && !reviewShown && (
-                          <Button aria-label={`Compare finalized review of ${at(createdAt)} with shown`} onClick={() => onCompare({ extractionId, cut: { snapshotVersion, feedbackVersion } })}>
+                          <Button aria-label={`Compare finalized review of ${at(createdAt)}, results ${snapshotVersion}, decisions ${feedbackVersion} with shown`} onClick={() => onCompare({ extractionId, cut: { snapshotVersion, feedbackVersion } })}>
                             Compare
                           </Button>
                         )}
                         {reviewShown ? shownTag
-                          : <Button aria-label={`Open the review finalized ${at(createdAt)}`} onClick={() => onOpen(extractionId, { snapshotVersion, feedbackVersion })}>Open</Button>}
+                          : <Button aria-label={`Open the review finalized ${at(createdAt)}, results ${snapshotVersion}, decisions ${feedbackVersion}`} onClick={() => onOpen(extractionId, { snapshotVersion, feedbackVersion })}>Open</Button>}
                       </div>
                     </div>
                   )

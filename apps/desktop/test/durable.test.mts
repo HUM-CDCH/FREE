@@ -16,6 +16,8 @@ import { Queue } from '../src/queue.ts'
 import { Reviews } from '../src/reviews.ts'
 import { access } from '../src/vault.ts'
 import { Workspace } from '../src/workspace.ts'
+import { latestReviewedMenuItems } from '../../studio/src/durableReviewLinks.ts'
+import { createDesktopDurableApi } from '../ui/desktopDurableApi.ts'
 import { fixture } from './archive.mts'
 
 const titleField = { id: 'f-title', name: 'title', type: 'string' as const }
@@ -659,6 +661,72 @@ test('durableCommand idempotency & safety gates, durableSaveSelection, durableAd
       }),
     /terminal_extraction/,
   )
+})
+
+test('Open latest reviewed follows the last finalized pair across a reread, not the live decisions or newest run', async t => {
+  const { ws, lib, project, source, schemaInit, admitAndPublish } = await setupWorkspace(t)
+  const api = createDesktopDurableApi((method, params) => ws.call(method, params))
+  const state = () => ws.call('state', { projectId: project.id })
+  const { jobId } = admitAndPublish({
+    schemaRevisionId: schemaInit.id, def: articleDef, final: true,
+    values: [{ id: 'value', path: ['records', 0, 'title'], recordId: 'rec-0', fieldId: titleField.id, node: titleField,
+      modelValue: 'First reading', processing: 'saved', grounding: 'ungrounded', lineage: [], evidence: [] }],
+  })
+  const edit = (value: string, expectedRevision: number) => ws.call('durableSaveCorrection', {
+    id: jobId, valueId: 'value', snapshotVersion: 1, expectedRevision, action: 'EDITED', value, evidence: [],
+  })
+  await edit('First decision', 0)
+  await edit('Second decision', 1)
+  await ws.call('durableFinalize', { id: jobId, snapshotVersion: 1, feedbackVersion: 2 })
+  // A deliberately earlier pair can be the most recently finalized one.
+  await ws.call('durableFinalize', { id: jobId, snapshotVersion: 1, feedbackVersion: 1 })
+  await edit('Newer live decision', 2)
+  const same = (await state()).sources[0]
+  assert.equal(latestReviewedMenuItems(same.latestReviewed, same.id, assert.fail), undefined)
+  const next = await lib.reprocess(source.id, false)
+  const newer = admitAndPublish({ schemaRevisionId: schemaInit.id, def: articleDef, sourceRev: next, values: [], final: true })
+  const wsState = await state()
+  const current = wsState.sources[0]
+  const cut = { snapshotVersion: 1, feedbackVersion: 1 }
+  assert.deepEqual(current.latestReviewed, {
+    extractionId: jobId, sourceRepresentationRevisionId: source.id, finalizedReview: cut,
+  })
+  assert.equal(wsState.jobs.find(job => job.id === jobId).reviewed, false)
+  let opened
+  const actions = latestReviewedMenuItems(current.latestReviewed, current.id, (extractionId, reviewCut) => {
+    opened = { extractionId, reviewCut }
+  })
+  assert.equal(actions[0].label, 'Open latest reviewed')
+  actions[0].onSelect()
+  assert.deepEqual(opened, { extractionId: jobId, reviewCut: cut })
+  const pinned = await api.readValues(opened.extractionId, opened.reviewCut)
+  assert.equal(pinned.values[0].correction.decision.value, 'First decision')
+  assert.equal(pinned.finalization.feedbackVersion, 1)
+  const live = await api.readValues(opened.extractionId, {})
+  assert.equal(live.values[0].correction.decision.value, 'Newer live decision')
+  const history = await api.readDocumentHistory(project.id, source.documentId)
+  assert.deepEqual(history.extractions.find(e => e.extractionId === jobId).finalizations.map(f => f.feedbackVersion), [1, 2])
+  await ws.call('durableFinalize', { id: newer.jobId, snapshotVersion: 1, feedbackVersion: 3 })
+  const now = (await state()).sources[0]
+  assert.equal(now.latestReviewed.extractionId, newer.jobId)
+  assert.equal(latestReviewedMenuItems(now.latestReviewed, now.id, assert.fail), undefined)
+})
+
+test('the latest reviewed result survives the document history window and decision version zero', async t => {
+  const { ws, lib, project, source, schemaInit, admitAndPublish } = await setupWorkspace(t)
+  const input = { schemaRevisionId: schemaInit.id, def: articleDef, values: [], final: true }
+  const first = admitAndPublish(input)
+  await ws.call('durableFinalize', { id: first.jobId, snapshotVersion: 1, feedbackVersion: 0 })
+  const sourceRev = await lib.reprocess(source.id, false)
+  for (let i = 0; i < 100; i++) admitAndPublish({ ...input, sourceRev })
+  const history = await ws.call('documentHistory', { projectId: project.id, sourceDocumentId: source.documentId })
+  assert.equal(history.truncated, true)
+  assert.ok(history.extractions.every(row => row.extractionId !== first.jobId))
+  const { latestReviewed } = (await ws.call('state', { projectId: project.id })).sources[0]
+  assert.equal(latestReviewed.extractionId, first.jobId)
+  let linked
+  latestReviewedMenuItems(latestReviewed, sourceRev.id, (id, cut) => { linked = { id, cut } })[0].onSelect()
+  assert.deepEqual(linked, { id: first.jobId, cut: { snapshotVersion: 1, feedbackVersion: 0 } })
 })
 
 test('durableHistory, documentHistory, valueHistory (ADR 0049), durableFeedback, durableSetFeedbackIncluded, comparePages, and parsedDocument vault guard', async (t) => {

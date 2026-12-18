@@ -200,5 +200,7 @@ export function isLeavingDocumentRoute(
   ) {
     return true
   }
-  return (next.extractionId ?? '') !== (current.extractionId ?? '')
+  return (next.extractionId ?? '') !== (current.extractionId ?? '') ||
+    next.reviewCut?.snapshotVersion !== current.reviewCut?.snapshotVersion ||
+    next.reviewCut?.feedbackVersion !== current.reviewCut?.feedbackVersion
 }

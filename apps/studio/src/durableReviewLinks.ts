@@ -11,6 +11,23 @@ export function savedCorrectionHref(projectId:string,sourceDocumentId:string,cor
 
 export type SavedReviewCut={snapshotVersion:number;feedbackVersion:number}
 
+/** A reviewed extraction can belong to a previous reading of this document. Never
+ * replace its named result and decision versions with the live page's versions. */
+export function latestReviewedMenuItems(
+  reviewed: { extractionId: string; sourceRepresentationRevisionId: string; finalizedReview: SavedReviewCut | null } | null | undefined,
+  sourceRepresentationId: string,
+  open: (extractionId: string, cut?: SavedReviewCut) => void,
+) {
+  if (!reviewed || reviewed.sourceRepresentationRevisionId === sourceRepresentationId) return undefined
+  const { extractionId, finalizedReview } = reviewed
+  return [{
+    label: 'Open latest reviewed',
+    onSelect: () => open(extractionId, finalizedReview
+      ? { snapshotVersion: finalizedReview.snapshotVersion, feedbackVersion: finalizedReview.feedbackVersion }
+      : undefined),
+  }]
+}
+
 /** The explicit result/decision cut a document route names, if both are valid. */
 export function savedReviewCut(search:string):SavedReviewCut|null {
   const query=new URLSearchParams(search),snapshot=query.get('snapshotVersion'),feedback=query.get('feedbackVersion')

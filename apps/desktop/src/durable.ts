@@ -1230,6 +1230,26 @@ export class DurableStore {
     return { truncated, shown }
   }
 
+  /** Match Studio's loadDocumentExtractions across every source revision. A later edit can make
+   * the live result unreviewed without invalidating the explicit result/decision pair. */
+  latestReviewedByDocument(projectId: string) {
+    const rows = this.q.db.prepare(`
+      SELECT documentId, extractionId, sourceRevisionId, version, revision FROM (
+        SELECT r.documentId, j.id AS extractionId, j.source AS sourceRevisionId, f.version, f.revision,
+          row_number() OVER (PARTITION BY r.documentId
+            ORDER BY f.createdAt DESC, j.createdAt DESC, j.id DESC, f.rowid DESC) AS position
+        FROM finalization f JOIN job j ON j.id=f.job
+        JOIN source_revision r ON r.id=j.source
+        JOIN document d ON d.id=r.documentId AND d.projectId=j.project
+        WHERE j.project=?
+      ) WHERE position=1`).all(projectId)
+    return new Map(rows.map(row => [String(row.documentId), {
+      extractionId: String(row.extractionId),
+      sourceRepresentationRevisionId: String(row.sourceRevisionId),
+      finalizedReview: { snapshotVersion: Number(row.version), feedbackVersion: Number(row.revision) },
+    }]))
+  }
+
   documentHistory(projectId: string, sourceDocumentId: string): DocumentHistory {
     const { truncated, shown } = this.documentWindow(projectId, sourceDocumentId)
     if (!shown.length) return documentHistoryResponseSchema.parse({ truncated, extractions: [] })
@@ -1267,7 +1287,7 @@ export class DurableStore {
     const finRows = this.q.db
       .prepare(
         `SELECT job, version, revision, createdAt FROM finalization
-         WHERE job IN (${placeholders}) ORDER BY createdAt DESC, revision DESC`,
+         WHERE job IN (${placeholders}) ORDER BY createdAt DESC, rowid DESC`,
       )
       .all(...ids)
     const finsByJob = new Map<string, Array<{ snapshotVersion: number; feedbackVersion: number; createdAt: string }>>()

@@ -7,6 +7,7 @@ import type { SavedSchemaDefinition } from 'extraction/schema'
 import type { SchemaRevision } from '../../studio/shared/schemaRevision.contract'
 import { createSchemaEditorController } from '../../studio/src/currentSchemaRevision'
 import type { DesktopWorkspaceState } from '../ui/session.ts'
+import { isLeavingDocumentRoute } from '../ui/navigation.ts'
 
 // tsx uses classic JSX when transpiling Studio primitives outside Vite's react-jsx pipeline.
 ;(globalThis as { React?: typeof React }).React = React
@@ -4209,6 +4210,35 @@ test('Round 12 #1, #4, #5 & #12: correctionToken forwarding, Clear template afte
   assert.equal(shouldGuardJobViewSwitch('job-run-1', 'job-run-2', 'job-run-1'), true)
   assert.equal(shouldGuardJobViewSwitch('job-run-2', '', 'job-run-1'), true)
   assert.equal(shouldGuardJobViewSwitch('job-run-1', '', 'job-run-1'), false)
+})
+
+test('switches of decision version within an extraction preserve the guard and browser history', () => {
+  const base = { kind: 'document', projectContextId: 'p', sourceDocumentId: 'doc', extractionId: 'run' }
+  const first = { ...base, reviewCut: { snapshotVersion: 1, feedbackVersion: 1 } }
+  const second = { ...base, reviewCut: { snapshotVersion: 1, feedbackVersion: 2 } }
+  assert.equal(isLeavingDocumentRoute(first, second), true)
+  assert.equal(isLeavingDocumentRoute(first, base), true)
+  assert.equal(isLeavingDocumentRoute(first, { ...first }), false)
+  let guarded = false
+  selectHistoricalJob({
+    job: { id: 'run', documentId: 'doc', inputs: { schemaRevisionId: 'schema' } },
+    currentDocumentId: 'doc', currentSelectedSchemaId: null, currentJobId: 'run',
+    currentCut: first.reviewCut, nextCut: second.reviewCut, sources: [{ documentId: 'doc' }], schemas: [],
+    guardNavigation: () => { guarded = true }, commitSelect: assert.fail, onSelectSchema: assert.fail,
+  })
+  assert.equal(guarded, true)
+  let commit, opened
+  selectHistoricalJob({
+    job: { id: 'run', documentId: 'doc', inputs: { schemaRevisionId: 'schema' } },
+    currentDocumentId: 'doc', currentSelectedSchemaId: null, currentJobId: 'another',
+    nextCut: first.reviewCut, sources: [{ documentId: 'doc' }], schemas: [],
+    guardNavigation: navigate => { commit = navigate },
+    commitSelect: (documentId, extractionId, reviewCut) => { opened = { documentId, extractionId, reviewCut } },
+    onSelectSchema: assert.fail,
+  })
+  assert.equal(opened, undefined)
+  commit()
+  assert.deepEqual(opened, { documentId: 'doc', extractionId: 'run', reviewCut: first.reviewCut })
 })
 
 test('Round 13 #1, #5, #6 & #12: editToken forwarding, Regenerate after saving R2 on hydrated omitted R1, admit Review guard, and stale_schema message', async () => {

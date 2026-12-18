@@ -1545,6 +1545,7 @@ export class Workspace {
       "SELECT sourceDocumentId FROM source_ingestion WHERE projectId=? AND status IN ('queued','parsing') AND sourceDocumentId IS NOT NULL"
     ).all(projectId).map(row => String(row.sourceDocumentId)) : [])
     const hasReviews = !!q.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='finalization'").get()
+    const latestReviews = projectId && hasReviews ? this.durable.latestReviewedByDocument(projectId) : null
     const reviewedExpr = hasReviews
       ? `CASE WHEN j.version>0 THEN coalesce(
           (SELECT max(revision) FROM finalization WHERE job=j.id AND version=j.version)
@@ -1613,6 +1614,7 @@ export class Workspace {
       effectiveRoles: connections.effectiveRoles(),
       sources: projectId ? library.sources(projectId).map(source => ({
         ...visible(source), ...(reprocessing.has(source.documentId) ? { reprocessing: true as const } : {}),
+        ...(latestReviews?.has(source.documentId) ? { latestReviewed: latestReviews.get(source.documentId) } : {}),
       })) : [],
       schemas: projectId ? library.latestSchemas(projectId) : [],
       extractionSchemas: projectId ? this.definitions.listExtractionSchemas(projectId) : [],

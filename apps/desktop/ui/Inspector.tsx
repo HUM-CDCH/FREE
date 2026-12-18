@@ -23,7 +23,7 @@ import { useDurableApi } from '../../studio/src/durableApi'
 import type { PinnedExtractionSource } from '../../studio/src/durableExtractionApi'
 import { durableRailModel, reviewState, statusLine, type ReviewEvidenceLink } from '../../studio/src/durableRailModel'
 import { createDurableReader, useDurableReading, useKeyedController } from '../../studio/src/durableReader'
-import type { SavedCorrectionLink, SavedReviewCut } from '../../studio/src/durableReviewLinks'
+import { latestReviewedMenuItems, type SavedCorrectionLink, type SavedReviewCut } from '../../studio/src/durableReviewLinks'
 import ExtractionCompareView, { type CompareEvidenceContext, type CompareOpenRequest } from '../../studio/src/ExtractionCompareView'
 import { RailLayout, RailPanel, WorkflowCard, type RailView } from '../../studio/src/RailLayout'
 import RailChat, { type NextReview, type RailChatProps } from '../../studio/src/RailChat'
@@ -831,7 +831,8 @@ export type InspectorProps = {
     context?: CompareEvidenceContext,
   ) => void
   onPinnedDocument?: (extractionId: string, source: PinnedExtractionSource | null) => void
-  onSelectHistoricalJob?: (extractionId: string) => void
+  linkedReviewCut?: SavedReviewCut
+  onSelectHistoricalJob?: (extractionId: string, cut?: SavedReviewCut, onSelected?: () => void) => void
   onAdmit: (
     mode: 'single' | 'sample' | 'batch',
     schemaRevisionId: string,
@@ -873,6 +874,7 @@ export default function Inspector({
   onSelectEvidence,
   onCompareEvidence,
   onPinnedDocument,
+  linkedReviewCut,
   onSelectHistoricalJob,
   onAdmit,
   onControl,
@@ -965,28 +967,35 @@ export default function Inspector({
   const shownHasPendingSelection = isResumeBlockedByPendingSelection(shownReading?.state)
   const latestHasPendingSelection = Boolean(shownJobId && latestJob?.id === shownJobId && shownHasPendingSelection)
 
-  const [inspectedCut, setInspectedCut] = useState<{ extractionId: string; cut: SavedReviewCut } | null>(null)
+  const selectHistoricalRef = useRef(onSelectHistoricalJob)
+  useLayoutEffect(() => { selectHistoricalRef.current = onSelectHistoricalJob })
   const [cutNonce, setCutNonce] = useState(0)
   const [valueHistoryTarget, setValueHistoryTarget] = useState<{ extractionId: string; valueId: string; name: string } | null>(null)
-  const activeInitialCut = shownJobId && inspectedCut?.extractionId === shownJobId ? inspectedCut.cut : null
-  const cutKey = `${shownJobId ?? ''}:${cutNonce}`
+  const activeInitialCut = linkedReviewCut ?? null
+  const routeCutKey = activeInitialCut ? `${activeInitialCut.snapshotVersion}:${activeInitialCut.feedbackVersion}` : 'live'
+  const cutKey = `${shownJobId ?? ''}:${routeCutKey}:${cutNonce}`
   const [displayedCut, setDisplayedCut] = useState<(DisplayedCutInfo & { cutKey: string }) | null>(null)
   const handleDisplayedCut = useCallback(
     (next: DisplayedCutInfo | null) => {
       setDisplayedCut(next ? { ...next, cutKey } : null)
-      if (next && next.historical === false) {
-        setInspectedCut(current => (current?.extractionId === next.extractionId ? null : current))
-      }
+      // "Show the latest results" drops the named cut from the current navigation target.
+      if (activeInitialCut && next?.historical === false && next.extractionId === shownJobId &&
+          next.snapshotVersion === shown?.version) selectHistoricalRef.current?.(next.extractionId)
     },
-    [cutKey],
+    [cutKey, activeInitialCut, shownJobId, shown?.version],
   )
   const activeDisplayedCut = displayedCut?.cutKey === cutKey && displayedCut.extractionId === shownJobId
     ? displayedCut
     : null
   const awaitingLinkedCut = activeInitialCut !== null && activeDisplayedCut === null
-  const baseReadOnly = Boolean(shown && latestJob && shown.id !== latestJob.id)
+  // Opening a reviewed run can select an older template. Keep the latest extraction on
+  // the current reading reachable even when that template has not been run on it yet.
+  const latestForHistory = shown && shown.inputs.sourceRevisionId !== source.id && latestJob?.inputs.sourceRevisionId !== source.id
+    ? data.jobs.find(j => j.documentId === source.documentId && j.inputs.sourceRevisionId === source.id) ?? latestJob
+    : latestJob
+  const baseReadOnly = Boolean(shown && latestForHistory && shown.id !== latestForHistory.id)
   const localHistoricalCutReadOnly = !baseReadOnly && (Boolean(activeDisplayedCut?.readOnly) || awaitingLinkedCut)
-  const readOnly = computeResultsReadOnly(shown, latestJob, localHistoricalCutReadOnly)
+  const readOnly = computeResultsReadOnly(shown, latestForHistory, localHistoricalCutReadOnly)
 
   const [compareRequest, setCompareRequest] = useState<CompareOpenRequest | null>(null)
   const [compareHeaderSlot, setCompareHeaderSlot] = useState<HTMLDivElement | null>(null)
@@ -1004,7 +1013,6 @@ export default function Inspector({
     setCompareRequest(null)
     setCompareReturnView(shown ? 'results' : 'chat')
     setCompareReturnJobId(undefined)
-    setInspectedCut(null)
     setValueHistoryTarget(null)
   } else if (view !== prevView) {
     if (view === 'compare' && prevView !== 'compare') {
@@ -1077,7 +1085,7 @@ export default function Inspector({
       ? { jobId: shownJobId, version: shownPage.snapshotVersion, failed: Boolean(shownReading?.pageError) }
       : null
   const shownVersion = shown?.version
-  const latestJobId = latestJob?.id
+  const latestJobId = latestForHistory?.id
   const correctionTarget = useMemo(
     () => resolveCorrectionTarget(
       shownJobId !== undefined && shownVersion !== undefined ? { id: shownJobId, version: shownVersion } : undefined,
@@ -1188,22 +1196,25 @@ export default function Inspector({
     handleViewChange(dest, dest === 'results' ? (compareReturnJobId ?? shownJobId) : undefined)
   }, [compareReturnView, compareReturnJobId, handleViewChange, shownJobId])
 
-  const handleOpenExtraction = useCallback((extractionId: string, cut?: SavedReviewCut) => {
-    setValueHistoryTarget(null)
-    setInspectedCut(cut ? { extractionId, cut } : null)
-    if (cut || activeDisplayedCut?.historical || inspectedCut) {
-      setCutNonce(n => n + 1)
+  const handleOpenExtraction = useCallback((extractionId: string, cut?: SavedReviewCut, onSelected?: () => void) => {
+    // Change the view and selection only after the current editor has allowed navigation.
+    const committed = () => {
+      setValueHistoryTarget(null)
+      if (extractionId === shownJobId && (cut || activeDisplayedCut?.historical)) setCutNonce(n => n + 1)
+      onSelected?.()
     }
-    if (onSelectHistoricalJob && extractionId !== shownJobId) {
-      onSelectHistoricalJob(extractionId)
-    } else {
+    if (onSelectHistoricalJob) onSelectHistoricalJob(extractionId, cut, committed)
+    else {
+      committed()
       handleViewChange('results', extractionId)
     }
-  }, [onSelectHistoricalJob, shownJobId, handleViewChange, activeDisplayedCut?.historical, inspectedCut])
+  }, [onSelectHistoricalJob, shownJobId, handleViewChange, activeDisplayedCut?.historical])
+
+  const latestReviewed = source.latestReviewed
+  const reviewMenu = latestReviewedMenuItems(latestReviewed, source.id, handleOpenExtraction)
 
   const handleReviewField = useCallback((extractionId: string, valueId: string, cut?: SavedReviewCut) => {
-    handleOpenExtraction(extractionId, cut)
-    selection.select(valueId, true, extractionId)
+    handleOpenExtraction(extractionId, cut, () => selection.select(valueId, true, extractionId))
   }, [handleOpenExtraction, selection])
 
   const handleOpenSavedCorrection = useCallback((correction: SavedCorrectionLink) => {
@@ -1967,7 +1978,7 @@ export default function Inspector({
         <RailPanel view="results" active={view}>
           {shown ? (
             <Review
-              key={shown.id}
+              key={`${shown.id}:${routeCutKey}`}
               job={shown}
               projectId={projectId}
               reader={shownReader}
@@ -1995,7 +2006,8 @@ export default function Inspector({
               onPinnedDocument={onPinnedDocument}
               onShowResults={() => handleViewChange('results', shown.id)}
               onShowHistory={() => handleViewChange('history', shown?.id)}
-              onOpenLatest={baseReadOnly && latestJob ? () => handleOpenExtraction(latestJob.id) : null}
+              menuItems={reviewMenu}
+              onOpenLatest={baseReadOnly && latestForHistory ? () => handleOpenExtraction(latestForHistory.id) : null}
               onValueHistory={(extractionId, valueId, name) => {
                 setValueHistoryTarget({ extractionId, valueId, name })
                 handleViewChange('history', shown?.id)
@@ -2009,6 +2021,9 @@ export default function Inspector({
           ) : (
             <div className="flex h-full min-h-0 flex-col items-center justify-center px-6 text-center">
               <p className="m-0 text-content font-semibold text-ink">No results yet</p>
+              {reviewMenu?.map(item => (
+                <Button key={item.label} size="sm" onClick={item.onSelect}>{item.label}</Button>
+              ))}
               <p className="mt-1.5 mb-0 max-w-[34ch] text-compact leading-snug text-ink-muted">
                 {schemaReady
                   ? 'Run extraction to apply the template across the source document.'

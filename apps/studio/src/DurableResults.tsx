@@ -1211,7 +1211,8 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const headSnapshot=pinned?Math.max(latestPage.snapshotVersion,state.snapshotVersion):latestPage.snapshotVersion
   const headFeedback=pinned?Math.max(latestPage.feedbackVersion,observedHead):latestPage.feedbackVersion
   const headAssessment=pinned&&state.snapshotVersion===page.snapshotVersion?state.assessmentVersion??latestPage.assessmentVersion:latestPage.assessmentVersion
-  const latest=headSnapshot===page.snapshotVersion&&headFeedback===page.feedbackVersion
+  // A named decision cut stays read-only even when its versions coincide with the live head.
+  const latest=!historical&&headSnapshot===page.snapshotVersion&&headFeedback===page.feedbackVersion
     &&(headAssessment??0)===(page.assessmentVersion??0)
   // An earlier cut names itself in the status line: the run's word and details stay the latest state's.
   const status=statusLine(state,model,article,reviewed==='reviewed')

@@ -31,7 +31,7 @@ import { MarkdownView } from './MarkdownView'
 import { scrollWithinPane } from './scrollWithinPane'
 import DocumentMarkdown from './DocumentMarkdown'
 import { durableRequest, durableRoot, type PinnedExtractionSource, type DurableReviewProgress } from './durableExtractionApi'
-import type { SavedReviewCut } from './durableReviewLinks'
+import { latestReviewedMenuItems, type SavedReviewCut } from './durableReviewLinks'
 import { createDurableReader, useKeyedController, type ControlReceipt } from './durableReader'
 import { ADMISSION_UNCERTAIN, METHOD_CHANGED, isActive, useExtraction } from './useExtraction'
 import { useToast } from './useToast'
@@ -620,8 +620,6 @@ export function DocumentWorkspace({
   const running =
     latestAttempt?.executionStatus === 'QUEUED' ||
     latestAttempt?.executionStatus === 'RUNNING'
-  const reviewedOnAnotherSource = latestReviewedExtraction &&
-    latestReviewedExtraction.sourceRepresentationRevisionId !== sourceRepresentationId
   // A routed Extraction that is not the latest is inspected read-only; a new run or "Review now" inspects the latest.
   /** Opens an Extraction from History. Opening the routed one again re-inspects it after a run or "Review now" showed the
    *  latest; another one is pinned by its route once it opens. */
@@ -1242,11 +1240,7 @@ export function DocumentWorkspace({
         id: projectContextId,
         addDocuments: project.addDocuments,
       } : null}
-      resultsMenuItems={reviewedOnAnotherSource && latestReviewedExtraction
-        ? [{ label: 'Open latest reviewed', onSelect: () => onOpenExtraction(latestReviewedExtraction.extractionId, latestReviewedExtraction.finalizedReview
-              ? { snapshotVersion: latestReviewedExtraction.finalizedReview.snapshotVersion, feedbackVersion: latestReviewedExtraction.finalizedReview.feedbackVersion }
-              : undefined) }]
-        : undefined}
+      resultsMenuItems={latestReviewedMenuItems(latestReviewedExtraction, sourceRepresentationId, onOpenExtraction)}
       onRenameSchema={async (name) => {
         // The live controller, not this render's snapshot: an import or Start blank renames right after initialising.
         const extractionSchemaId = schema.snapshot().extractionSchemaId
