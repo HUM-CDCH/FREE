@@ -3,9 +3,11 @@ from collections import OrderedDict
 from copy import deepcopy
 import hashlib
 from io import BytesIO
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 import pytest
@@ -101,6 +103,10 @@ def test_desktop_places_an_ocr_reading_on_a_scan_without_changing_evidence_or_re
 def test_wizard_tesseract_only_uses_verified_files_in_an_isolated_child(tmp_path, monkeypatch):
     folder = tmp_path / "download"
     folder.mkdir()
+    (tmp_path / "temp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "temp"))
+    monkeypatch.setattr(desktop_tesseract, "_COPY", None)
+    monkeypatch.setattr(desktop_tesseract, "_HELD", {})
     monkeypatch.setenv("FREE_DESKTOP", "1")
     monkeypatch.setenv("FREE_SCAN_MARKS", "1")
     monkeypatch.setenv("FREE_TESSERACT_DIR", str(folder))
@@ -133,18 +139,25 @@ def test_wizard_tesseract_only_uses_verified_files_in_an_isolated_child(tmp_path
         return subprocess.CompletedProcess(command, 0, stdout=b"level\n")
 
     monkeypatch.setattr(subprocess, "run", run)
-    reader = desktop_tesseract.installed(scan_mark.LANGUAGES)
-    assert reader.run(["--dpi", str(72 * SCALE)], scan_mark.SECONDS, b"crop") == b"level\n"
-    assert len(calls) == 1 and not calls[0].exists()
-    for name in ("test.whl", "eng.traineddata"):
-        path = folder / name
-        original = path.read_bytes()
-        path.write_bytes(b"X" + original[1:])
+    try:
+        reader = desktop_tesseract.installed(scan_mark.LANGUAGES)
+        assert reader.run(["--dpi", str(72 * SCALE)], scan_mark.SECONDS, b"crop") == b"level\n"
+        # The private copy is the process's: it outlives the child and goes at exit.
+        assert len(calls) == 1 and calls[0].is_relative_to(tmp_path / "temp") and calls[0].exists()
+        for name in ("test.whl", "eng.traineddata"):
+            path = folder / name
+            original = path.read_bytes()
+            stamp = path.stat().st_mtime_ns + 10**9  # a later write, also on a coarse clock
+            path.write_bytes(b"X" + original[1:])
+            os.utime(path, ns=(stamp, stamp))
+            assert not scan_mark.available(desktop=True)
+            path.write_bytes(original)
+        (folder / "extra.py").touch()
         assert not scan_mark.available(desktop=True)
-        path.write_bytes(original)
-    (folder / "extra.py").touch()
-    assert not scan_mark.available(desktop=True)
-    assert len(calls) == 1
+        assert len(calls) == 1
+    finally:
+        desktop_tesseract._remove_copies()
+    assert not calls[0].exists()
 
 
 def test_desktop_reads_a_real_scan_with_installed_tesseract(tmp_path, monkeypatch):

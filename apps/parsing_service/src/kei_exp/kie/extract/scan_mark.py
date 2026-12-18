@@ -44,6 +44,7 @@ MARKS = 64            # the most boxes a link carries (Studio's contract)
 LONGEST = 4000        # folded characters of a block, or of its reading, that are aligned
 LANGUAGES = "eng+dan+deu+fra"
 SECONDS = 30          # one reading's limit; none starts with less left of its call's allowance
+SHORTEST = 5          # on Desktop none starts with less left of its round, and one gets at most what is left
 KEPT = 512            # readings kept, the least recently used dropped first
 
 
@@ -234,9 +235,10 @@ def _service_available() -> bool:
     return not missing
 
 
-def read(crop: np.ndarray, *, desktop: bool = False) -> list[Word] | None:
+def read(crop: np.ndarray, *, desktop: bool = False, seconds: float = SECONDS) -> list[Word] | None:
     """The words Tesseract reads on the grey image `crop`, in its order, or None when it fails or takes more than
-    SECONDS. The crop gets a border in its own paper tone (the lower median of its outermost ring)."""
+    SECONDS (on Desktop, `seconds`). The crop gets a border in its own paper tone (the lower median of its outermost
+    ring)."""
     try:
         ring = np.concatenate([crop[0], crop[-1], crop[1:-1, 0], crop[1:-1, -1]])
         tone = int(np.sort(ring)[(len(ring) - 1) // 2])
@@ -249,7 +251,7 @@ def read(crop: np.ndarray, *, desktop: bool = False) -> list[Word] | None:
                 return None
             # Set the TSV switch directly so a configuration file is never searched for.
             output = installed.run([*args, "--tessdata-dir", str(installed.data), "-c", "tessedit_create_tsv=1"],
-                                   SECONDS, png.getvalue())
+                                   seconds, png.getvalue())
         else:
             done = subprocess.run(
                 ["nice", "-n", "10", "tesseract", *args, "tsv"], input=png.getvalue(), capture_output=True,
@@ -282,7 +284,11 @@ _LOCK = threading.Lock()
 
 class Page:
     """One rendered page: its blocks are read at most once each, and none is begun with less than SECONDS left
-    before `deadline` (`time.monotonic`). The alignment tables of one block at a time are held."""
+    before `deadline` (`time.monotonic`). The alignment tables of one block at a time are held.
+
+    On Desktop `deadline` closes a shorter round (`desktop_tesseract.ROUND_SECONDS`), and keeping SECONDS in hand
+    would let readings begin only in its first ROUND_SECONDS - SECONDS. There a reading begins while SHORTEST are
+    left, limited to what is left, so none still runs after `deadline` either; one cut short by it is not kept."""
 
     def __init__(self, image: np.ndarray, deadline: float, *, desktop: bool = False):
         self.desktop = desktop
@@ -305,9 +311,15 @@ class Page:
                         _READINGS.move_to_end(key)
                         words = _READINGS[key]
                 if not known:
-                    if self.deadline - time.monotonic() < SECONDS:
+                    left = self.deadline - time.monotonic()
+                    if left < (SHORTEST if self.desktop else SECONDS):
                         return crop, "out of time"  # not remembered: a later placement may have time
-                    words = read(pixels, desktop=True) if self.desktop else read(pixels)
+                    if self.desktop:
+                        words = read(pixels, desktop=True, seconds=min(SECONDS, left))
+                        if words is None and left < SECONDS and time.monotonic() >= self.deadline:
+                            return crop, "out of time"  # the round's end may have cut it short: not remembered
+                    else:
+                        words = read(pixels)
                     with _LOCK:
                         _READINGS[key] = words
                         while len(_READINGS) > KEPT:
