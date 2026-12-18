@@ -26,6 +26,7 @@ import {
   listDesktopExtractionSchemas,
 } from './desktopSchema.ts'
 import { call } from './native.ts'
+import { isCurrentExtraction, phaseOf, preferredTemplate, summaryForHead, templateMetrics, type TemplateJob } from '../src/template-progress.ts'
 import {
   destination,
   errorCodeOf,
@@ -136,12 +137,8 @@ export function defaultTemplateHintsForProject(
   projectId?: string | null,
 ): DefaultTemplateHints {
   const project = projectId ? data.projects?.find(p => p.id === projectId) : undefined
-  const summary = project?.summary as
-    | (DesktopWorkspaceState['projects'][number]['summary'] & { defaultExtractionSchemaId?: string | null })
-    | undefined
-  const schemaSummaries = (
-    project as { schemaSummaries?: ReadonlyArray<{ extractionSchemaId: string; reviewed?: boolean }> } | undefined
-  )?.schemaSummaries
+  const summary = project?.summary
+  const schemaSummaries = project?.schemaSummaries
   const reviewedSchemaIds = schemaSummaries
     ? new Set(schemaSummaries.filter(s => s.reviewed).map(s => s.extractionSchemaId))
     : undefined
@@ -190,43 +187,47 @@ export function resolveSelectedProjectTemplate(
     }
     return false
   }
-  const rank = (schema: DesktopExtractionSchemaSummary) =>
-    schema.latestStabilisedAt ? 2 : isReviewed(schema) ? 1 : 0
-  const compareRevisionRecency = (
-    left: DesktopExtractionSchemaSummary,
-    right: DesktopExtractionSchemaSummary,
-  ): number => {
-    const leftOrd = left.latestRevisionOrdinal
-    const rightOrd = right.latestRevisionOrdinal
-    if (typeof leftOrd === 'number' && typeof rightOrd === 'number' && leftOrd !== rightOrd) {
-      return leftOrd - rightOrd
-    }
-    const leftTime = left.latestRevisionCreatedAt ?? left.latestCreatedAt ?? left.createdAt
-    const rightTime = right.latestRevisionCreatedAt ?? right.latestCreatedAt ?? right.createdAt
-    if (leftTime !== rightTime) return leftTime > rightTime ? 1 : -1
-    return 0
+  return preferredTemplate(schemas, schema => ({
+    approved: Boolean(schema.latestStabilisedAt),
+    stabilisedAt: schema.latestStabilisedAt,
+    reviewed: !schema.latestStabilisedAt && isReviewed(schema),
+    ordinal: schema.latestRevisionOrdinal ?? undefined,
+    createdAt: schema.latestRevisionCreatedAt ?? schema.latestCreatedAt ?? schema.createdAt,
+  }))
+}
+
+/** Newer jobs carry the template ID. Historical jobs carry only a revision. */
+export function templateFilter(
+  schemaId: string | null,
+  revisions: readonly { id: string; extractionSchemaId?: string | null }[],
+  head: string | null,
+) {
+  const ids = new Set(revisions.filter(rev => (rev.extractionSchemaId ?? rev.id) === schemaId).map(rev => rev.id))
+  if (head) ids.add(head)
+  return (revisionId: string, templateId?: string | null) =>
+    schemaId && templateId != null ? schemaId === templateId : ids.has(revisionId)
+}
+
+function jobsForTemplate(
+  data: Pick<DesktopWorkspaceState, 'jobs'> & { schemas?: DesktopWorkspaceState['schemas'] },
+  id: string | null,
+  head: string | null,
+) {
+  const matches = templateFilter(id, data.schemas ?? [], head)
+  const jobs = data.jobs.filter(job => matches(job.inputs.schemaRevisionId, job.extractionSchemaId))
+  const newest = new Map<string, TemplateJob>()
+  for (const job of jobs) {
+    if (!job.documentId || newest.has(job.documentId)) continue
+    newest.set(job.documentId, {
+      state: job.state,
+      source: job.inputs.sourceRevisionId,
+      schemaId: job.inputs.schemaRevisionId,
+      mode: job.inputs.mode,
+      version: job.version,
+      reviewed: Boolean(job.reviewed),
+    })
   }
-  let chosen: DesktopExtractionSchemaSummary | null = null
-  for (const schema of schemas) {
-    if (!chosen) {
-      chosen = schema
-      continue
-    }
-    const rNew = rank(schema)
-    const rCur = rank(chosen)
-    if (rNew !== rCur) {
-      if (rNew > rCur) chosen = schema
-      continue
-    }
-    if (schema.latestStabilisedAt && chosen.latestStabilisedAt && schema.latestStabilisedAt !== chosen.latestStabilisedAt) {
-      if (schema.latestStabilisedAt > chosen.latestStabilisedAt) chosen = schema
-      continue
-    }
-    if (compareRevisionRecency(schema, chosen) > 0) {
-      chosen = schema
-    }
-  }
-  return chosen
+  return { jobs, newest }
 }
 
 type ProjectSummary = DesktopWorkspaceState['projects'][number]['summary']
@@ -234,24 +235,25 @@ type ProjectSummary = DesktopWorkspaceState['projects'][number]['summary']
 /** Projects the project-level status summary for the chosen/active template in multi-template projects. */
 export function projectSummaryForTemplate(
   baseSummary: ProjectSummary,
-  data: Pick<DesktopWorkspaceState, 'sources' | 'jobs'> & { schemas?: DesktopWorkspaceState['schemas'] },
+  data: Pick<DesktopWorkspaceState, 'sources' | 'jobs'> & Partial<Pick<DesktopWorkspaceState, 'schemas' | 'projects'>>,
   selectedSchema: DesktopExtractionSchemaSummary | null,
 ): ProjectSummary {
   if (!selectedSchema) return baseSummary
   const currentSchemaRevisionId = selectedSchema.latestRevisionId
   const schemaStabilised = Boolean(selectedSchema.latestStabilisedAt)
-  const templateRevisionIds = new Set<string>()
-  if (currentSchemaRevisionId) templateRevisionIds.add(currentSchemaRevisionId)
-  for (const rev of data.schemas ?? []) {
-    if ((rev.extractionSchemaId ?? rev.id) === selectedSchema.id) {
-      templateRevisionIds.add(rev.id)
-    }
+  // Prefer the same directory snapshot as Home. Local jobs are still needed for
+  // a just-created or newly approved revision before the next refresh arrives.
+  const status = data.projects?.find(project => project.id === selectedSchema.projectContextId)
+    ?.schemaSummaries?.find(item =>
+      item.extractionSchemaId === selectedSchema.id && item.latestRevisionId === currentSchemaRevisionId
+      && item.approved === schemaStabilised,
+    )
+  if (status) return {
+    ...baseSummary,
+    ...summaryForHead(status),
+    extractionCount: selectedSchema.extractionCount,
   }
-  const templateJobs = data.jobs.filter(job =>
-    job.extractionSchemaId != null
-      ? job.extractionSchemaId === selectedSchema.id
-      : templateRevisionIds.has(job.inputs.schemaRevisionId),
-  )
+  const { jobs: templateJobs, newest } = jobsForTemplate(data, selectedSchema.id, currentSchemaRevisionId)
   const currentSchemaRevisionReviewed = Boolean(
     (!schemaStabilised && selectedSchema.hasStabilisedRevision)
     || (
@@ -265,62 +267,23 @@ export function projectSummaryForTemplate(
       )
     ),
   )
-  let pendingCount = 0
-  let extractedSourceDocumentCount = 0
-  let reviewedSourceDocumentCount = 0
-  for (const source of data.sources) {
-    // Inspect only the document's newest extraction for this template (matching chatGuide's review queue
-    // and ADR 0041 remaining-PDF batch calculation): a newer extraction under an unrelated template B
-    // must never invalidate PDF 1's completed extraction under template A.
-    const latestTemplateJob = templateJobs.find(job => job.documentId === source.documentId)
-    const upToDate = Boolean(
-      currentSchemaRevisionId
-      && latestTemplateJob?.state === 'complete'
-      && latestTemplateJob.inputs.sourceRevisionId === source.id
-      && latestTemplateJob.inputs.schemaRevisionId === currentSchemaRevisionId,
-    )
-    if (!upToDate) pendingCount += 1
-
-    const templateDone = latestTemplateJob && (
-      (latestTemplateJob.state === 'complete' && latestTemplateJob.version > 0)
-      || (latestTemplateJob.state === 'stopped' && latestTemplateJob.version > 0 && Boolean(latestTemplateJob.reviewed))
-    )
-      ? latestTemplateJob
-      : undefined
-    if (templateDone) {
-      // Match chatGuide's review queue: an unreviewed single extraction from a superseded revision of
-      // the template must be re-run rather than counted as a pending trial review (which would suppress
-      // the current revision's pilot picker).
-      const staleUnreviewedSingle =
-        templateDone.inputs.mode === 'single'
-        && !templateDone.reviewed
-        && templateDone.inputs.schemaRevisionId !== currentSchemaRevisionId
-      if (!staleUnreviewedSingle) {
-        extractedSourceDocumentCount += 1
-        if (templateDone.reviewed) reviewedSourceDocumentCount += 1
-      }
-    }
-  }
-  let phase: ProjectSummary['phase'] = baseSummary.phase
-  if (data.sources.length === 0) {
-    phase = 'upload'
-  } else if (!currentSchemaRevisionId) {
-    phase = 'schema'
-  } else if (!schemaStabilised) {
-    phase = currentSchemaRevisionReviewed ? 'approve' : 'pilot'
-  } else {
-    phase = pendingCount > 0 ? 'batch' : 'review'
-  }
+  const metrics = templateMetrics(data.sources.map(source => ({
+    current: source.id, latest: newest.get(source.documentId),
+  })), currentSchemaRevisionId)
+  const phase = phaseOf(
+    data.sources.length, Boolean(currentSchemaRevisionId), schemaStabilised, currentSchemaRevisionReviewed, metrics.pending,
+  )
   return {
     ...baseSummary,
     phase,
     extractionCount: templateJobs.length,
-    extractedSourceDocumentCount,
-    reviewedSourceDocumentCount,
+    extractedSourceDocumentCount: metrics.extracted,
+    reviewedSourceDocumentCount: metrics.reviewed,
+    staleSourceDocumentCount: metrics.stale,
     currentSchemaRevisionId,
     schemaStabilised,
     currentSchemaRevisionReviewed,
-    pendingExtractionSourceDocumentCount: pendingCount,
+    pendingExtractionSourceDocumentCount: metrics.pending,
   }
 }
 
@@ -376,30 +339,10 @@ export function pendingBatchSources(
     ?? data.schemas?.find(s => s.id === schemaRevisionId)?.extractionSchemaId
     ?? data.extractionSchemas?.find(s => s.latestRevisionId === schemaRevisionId)?.id
     ?? null
-  const templateRevisionIds = new Set<string>([schemaRevisionId])
-  if (resolvedSchemaId) {
-    for (const rev of data.schemas ?? []) {
-      if ((rev.extractionSchemaId ?? rev.id) === resolvedSchemaId) {
-        templateRevisionIds.add(rev.id)
-      }
-    }
-  }
-  const templateJobs = resolvedSchemaId
-    ? data.jobs.filter(job =>
-        job.extractionSchemaId != null
-          ? job.extractionSchemaId === resolvedSchemaId
-          : templateRevisionIds.has(job.inputs.schemaRevisionId),
-      )
-    : data.jobs.filter(job => job.inputs.schemaRevisionId === schemaRevisionId)
-  return data.sources.filter(source => {
-    if (hasOpenJob(data.jobs, source.id)) return false
-    const latestTemplateJob = templateJobs.find(job => job.documentId === source.documentId)
-    return (
-      latestTemplateJob?.state !== 'complete'
-      || latestTemplateJob.inputs.sourceRevisionId !== source.id
-      || latestTemplateJob.inputs.schemaRevisionId !== schemaRevisionId
-    )
-  })
+  const { newest } = jobsForTemplate(data, resolvedSchemaId, schemaRevisionId)
+  return data.sources.filter(source =>
+    !hasOpenJob(data.jobs, source.id) && !isCurrentExtraction(newest.get(source.documentId), source.id, schemaRevisionId),
+  )
 }
 
 /** Caps project-level Run extraction submissions to the 50-document batch limit. */

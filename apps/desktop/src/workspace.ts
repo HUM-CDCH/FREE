@@ -29,7 +29,7 @@ import {
   type Route,
 } from '../../studio/shared/modelConfig.contract.ts'
 import { CHAT_OFFER_LIMIT, chatHistorySchema, chatViewSchema } from '../../studio/shared/schemaChat.contract.ts'
-import { extractionSchemaNameLimit } from '../../studio/shared/schemaRevision.contract.ts'
+import { extractionSchemaNameSchema as schemaNameSchema, schemaRevisionOriginSchema as schemaOriginSchema } from '../../studio/shared/schemaRevision.contract.ts'
 import { MAX_NAMED_INGESTIONS } from '../../studio/shared/sourceDocumentIngestion.contract.ts'
 import { supportsDesktopArticlePins } from './article-pins.ts'
 import { BatchStore } from './batch.ts'
@@ -153,8 +153,6 @@ const sourceLayoutSchema = z.enum(['single', 'spread', 'pages', 'spreads'])
 const componentKindSchema = z.enum(COMPONENT_KINDS)
 const setupWizardPatch = z.strictObject({ completed: z.boolean().optional(), skipped: z.boolean().optional() })
 const setPreferencesSchema = z.strictObject({ setupWizard: setupWizardPatch.optional(), ocrModel: ocrModelSchema.nullish() })
-const schemaOriginSchema = z.enum(['suggestion', 'researcher-edit', 'model-edit'])
-const schemaNameSchema = z.string().trim().min(1).max(extractionSchemaNameLimit)
 const schemaSummarySchema = z.string().trim().min(1).max(500)
 const chatWhereSchema = z.strictObject({ view: chatViewSchema, results: z.boolean() })
 const initializeSchemaRevisionParams = z.strictObject({

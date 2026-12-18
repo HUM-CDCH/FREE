@@ -9,6 +9,8 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react'
+import { batchExecutionStatus } from 'extraction/batch'
+import { projectLatest } from '../../studio/src/projectContexts/batchExtractions'
 import type { EvidenceLink } from 'extraction/durable-types'
 import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-document'
 import { duplicateFieldKeys, enumerateFieldPaths, schemaDefinitionToTemplate, type SavedSchemaDefinition } from 'extraction/schema'
@@ -57,6 +59,7 @@ import {
   desktopImportedSchemaName,
   projectSummaryForTemplate,
   resolveSelectedProjectTemplate,
+  templateFilter,
 } from './Project.tsx'
 import Review, {
   jobToExtractionAttempt,
@@ -494,24 +497,10 @@ export function buildDesktopProjectGuide(options: {
     persisted = null,
   } = options
 
-  const selectedRevisionIds = selectedSchemaId
-    ? new Set([
-        ...schemas
-          .filter(s => (s.extractionSchemaId ?? s.id) === selectedSchemaId)
-          .map(s => s.id),
-        ...extractionSchemas
-          .filter(s => s.id === selectedSchemaId)
-          .map(s => s.latestRevisionId)
-          .filter((id): id is string => Boolean(id)),
-      ])
-    : null
-
+  const matchesRevision = selectedSchemaId === null
+    ? () => true
+    : templateFilter(selectedSchemaId, schemas, extractionSchemas.find(s => s.id === selectedSchemaId)?.latestRevisionId ?? null)
   if (persisted) {
-    const matchesRevision = (schemaRevisionId: string, extractionSchemaId?: string): boolean =>
-      selectedSchemaId === null
-      || (extractionSchemaId !== undefined
-        ? extractionSchemaId === selectedSchemaId
-        : selectedRevisionIds !== null && selectedRevisionIds.has(schemaRevisionId))
     const batches = persisted.batchExtractions.filter(batch => {
       const running = batch.executionStatus === 'QUEUED' || batch.executionStatus === 'RUNNING'
       return running || matchesRevision(batch.schemaRevisionId, batch.extractionSchemaId)
@@ -534,19 +523,12 @@ export function buildDesktopProjectGuide(options: {
         ]
       : scopedReviewed
     return {
-      latest: {
-        extractions: scopedExtractions,
-        reviewed: finalReviewed,
-        newest: [...persisted.newestExtractionIds],
-      },
+      latest: projectLatest({ ...persisted, latestExtractions: scopedExtractions, reviewedExtractions: finalReviewed }),
       batches,
     }
   }
-  const matchesSelectedSchema = (job: DesktopJobSummary): boolean =>
-    selectedSchemaId === null
-    || (job.extractionSchemaId != null
-      ? job.extractionSchemaId === selectedSchemaId
-      : selectedRevisionIds !== null && selectedRevisionIds.has(job.inputs.schemaRevisionId))
+  const matchesSelectedSchema = (job: DesktopJobSummary) =>
+    matchesRevision(job.inputs.schemaRevisionId, job.extractionSchemaId)
   const scopedJobs = selectedSchemaId !== null ? jobs.filter(matchesSelectedSchema) : jobs
 
   const isJobFinalized = (job: DesktopJobSummary): boolean =>
@@ -628,8 +610,6 @@ export function buildDesktopProjectGuide(options: {
           : null,
       }
     })
-    const hasRunning = members.some(m => m.executionStatus === 'RUNNING')
-    const hasQueued = members.some(m => m.executionStatus === 'QUEUED')
     batches.push({
       batchExtractionId: head.inputs.batchId ?? head.id,
       projectContextId: projectId,
@@ -638,7 +618,7 @@ export function buildDesktopProjectGuide(options: {
       extractionSchemaName: summary?.name ?? 'Extraction Template',
       schemaRevisionNumber: revRow?.revisionNumber ?? 1,
       strategy: head.inputs.strategy,
-      executionStatus: hasRunning ? 'RUNNING' : hasQueued ? 'QUEUED' : 'COMPLETED',
+      executionStatus: batchExecutionStatus(members),
       createdAt: revRow?.createdAt ?? '1970-01-01T00:00:00.000Z',
       trial: head.inputs.mode === 'sample',
       members,
@@ -1347,18 +1327,22 @@ export default function Inspector({
 
   const projectGuide: RailChatProps['project'] = useMemo(() => {
     if (!projectRecord || !effectiveProjectSummary) return null
-    const { latest, batches } = buildDesktopProjectGuide({
-      projectId,
-      sources: data.sources,
-      jobs: data.jobs,
-      schemas: data.schemas,
-      extractionSchemas: data.extractionSchemas,
-      selectedSchemaId: activeExtractionSchemaId,
-      currentDocumentId: source.documentId,
-      shownJobId: shown?.id,
-      activePage: activePageSummary,
-      persisted: activePersistedBatches,
-    })
+    // Like Studio, wait for the real project read on hosts with a Batch API.
+    // The local adapter is only for hosts without project extraction reads.
+    const { latest, batches } = batchApi && !activePersistedBatches
+      ? { latest: null, batches: null }
+      : buildDesktopProjectGuide({
+          projectId,
+          sources: data.sources,
+          jobs: data.jobs,
+          schemas: data.schemas,
+          extractionSchemas: data.extractionSchemas,
+          selectedSchemaId: activeExtractionSchemaId,
+          currentDocumentId: source.documentId,
+          shownJobId: shown?.id,
+          activePage: activePageSummary,
+          persisted: activePersistedBatches,
+        })
     return {
       guide: {
         summary: { ...effectiveProjectSummary, lastActivityAt: projectRecord.createdAt ?? '' },
@@ -1394,7 +1378,7 @@ export default function Inspector({
       id: projectId,
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectRecord, effectiveProjectSummary, data.sources, data.jobs, data.schemas, data.extractionSchemas, source.documentId, shown?.id, activePageSummary, projectBusy, approvingTarget, projectError, projectId, onOpenDocument, onOpenProject, roundId, uploading, pickDocuments, activeExtractionSchemaId, schemaRow?.id, schemaSummary?.latestRevisionId, reapproval, activePersistedBatches])
+  }, [projectRecord, effectiveProjectSummary, data.sources, data.jobs, data.schemas, data.extractionSchemas, source.documentId, shown?.id, activePageSummary, projectBusy, approvingTarget, projectError, projectId, onOpenDocument, onOpenProject, roundId, uploading, pickDocuments, activeExtractionSchemaId, schemaRow?.id, schemaSummary?.latestRevisionId, reapproval, activePersistedBatches, batchApi])
 
   const shownControls = shown ? jobControls(shown) : null
   const approveRevisionId = schemaSnap.extractableSchemaRevisionId

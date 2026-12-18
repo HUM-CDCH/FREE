@@ -1791,7 +1791,8 @@ test('Round 3 HIGH #1, #2, #3 + MEDIUM #9, #15, #16, #18 + LOW #20: template iso
   const stoppable = stoppableActiveBatchJobs([newerPausingPilotB, olderResumedBatchA1, olderResumedBatchA2])
   assert.deepEqual(stoppable.map(j => j.id), ['job-A1', 'job-A2'])
 
-  // buildDesktopProjectGuide marks ONLY batch-A as RUNNING (never PAUSING pilot B).
+  // PAUSING still belongs to an unfinished batch, but Stop must target only
+  // the resumed RUN members, as in the directory and workspace controls.
   const guide = buildDesktopProjectGuide({
     projectId: PROJECT_ID,
     sources: [
@@ -1804,7 +1805,12 @@ test('Round 3 HIGH #1, #2, #3 + MEDIUM #9, #15, #16, #18 + LOW #20: template iso
     extractionSchemas: wsWithOnlyA.extractionSchemas,
     currentDocumentId: 'doc-1',
   })
-  const runningBatches = guide.batches.filter(b => b.executionStatus === 'RUNNING' || b.executionStatus === 'QUEUED')
+  const pausing = guide.batches.find(b => b.batchExtractionId === 'batch-B')!
+  assert.equal(pausing.executionStatus, 'RUNNING')
+  assert.equal(pausing.members[0]?.executionStatus, 'PAUSING')
+  const runningBatches = guide.batches.filter(b =>
+    b.members.some(m => m.executionStatus === 'RUNNING' || m.executionStatus === 'QUEUED'),
+  )
   assert.equal(runningBatches.length, 1)
   assert.equal(runningBatches[0]!.members.map(m => m.extractionId).sort().join(','), 'job-A1,job-A2')
 
@@ -5660,6 +5666,22 @@ test('Round 17 #1, #3, #8, #10 & #12: capture extract target + explicit nulls, c
     approvedSummaryA,
   )
   assert.equal(projectedApprovedA.pendingExtractionSourceDocumentCount, 1)
+  const fromArchive = projectSummaryForTemplate(projectedApprovedA, {
+    ...wsMulti,
+    jobs: [],
+    projects: [{
+      id: approvedSummaryA.projectContextId, name: 'Books', sourceDocumentCount: 2, summary: projectedApprovedA,
+      schemaSummaries: [{
+        extractionSchemaId: approvedSummaryA.id, latestRevisionId: REV_A1, latestRevisionNumber: 1,
+        approved: true, reviewed: true, stabilisedAt: approvedSummaryA.latestStabilisedAt, hasStabilisedSibling: false,
+        extractedSourceDocumentCount: 2, reviewedSourceDocumentCount: 1, staleSourceDocumentCount: 1,
+        pendingExtractionSourceDocumentCount: 1, phase: 'batch',
+      }],
+    }],
+  }, approvedSummaryA)
+  assert.equal(fromArchive.staleSourceDocumentCount, 1)
+  assert.equal(fromArchive.extractedSourceDocumentCount, 2)
+  assert.equal(fromArchive.reviewedSourceDocumentCount, 1)
 
   // #12: confirmStopExtraction rejects with IPC error (never pretending user clicked Cancel) and always refreshes + closes!
   let stopResolved: boolean | undefined
