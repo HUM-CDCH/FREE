@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createModelKeyCache, type ModelKeyCache } from '../../api/_model_keys'
 import { modelKeysRequestSchema } from '../../shared/modelKeys.contract'
 
 const request = vi.hoisted(() => vi.fn<(input: string, init?: RequestInit) => Promise<Response>>())
 vi.mock('../auth/authenticatedFetch', () => ({
   authenticatedFetch: (input: string, init?: RequestInit) => request(input, init),
 }))
+vi.mock('@dbos-inc/dbos-sdk', () => ({ DBOS: {} }))
 
 const ACCOUNT = '10000000-0000-4000-8000-000000000001'
 const ID = '11111111-1111-4111-8111-111111111111'
@@ -341,6 +343,141 @@ describe('sendModelKeys', () => {
       kind: 'tombstone',
       rev: reconciledRev,
     })
+  })
+})
+
+/** Answers `PUT /api/model-keys` from Studio's own key cache, as `api/model_keys.ts` does for the account's connections. */
+function answerFrom(cache: ModelKeyCache, gate: Promise<void> = Promise.resolve()) {
+  return async (_input: string, init?: RequestInit) => {
+    await gate
+    const body = modelKeysRequestSchema.parse(JSON.parse(String(init!.body)))
+    const handoff = cache.handoff(body.account)
+    const accepted = Object.entries(body.keys).flatMap(([id, entry]) => {
+      const revision = body.revisions?.[id]
+      return (entry === null ? handoff.remove(id, revision) : handoff.put(id, entry, entry.key, revision)) ? [id] : []
+    })
+    return Response.json({ accepted })
+  }
+}
+
+/** A page load: a fresh store and handoff that have read nothing yet, sharing this window's storage. */
+async function openPage() {
+  vi.resetModules()
+  return { store: await import('./modelKeyStore'), handoff: await import('./modelKeyHandoff') }
+}
+
+function blockStorage() {
+  return vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
+    throw new DOMException('Storage blocked.', 'SecurityError')
+  })
+}
+
+describe('removal handoffs against the revisions Studio holds', () => {
+  // Revisions order by the browser clock: each step below happens a second after the one before.
+  const at = (second: number) => vi.setSystemTime(Date.UTC(2026, 11, 18, 12, 0, second))
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    at(0)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it.each([
+    ['a key removal', (page: Awaited<ReturnType<typeof openPage>>) => page.store.removeModelKey(ACCOUNT, ID)],
+    [
+      'a failed key replacement',
+      (page: Awaited<ReturnType<typeof openPage>>) =>
+        page.store.saveModelKeyDetailed(ACCOUNT, connection, 'sk-typed-replacement') === 'saved',
+    ],
+  ])("%s made while storage has been unreadable since the page loaded takes the key an earlier page handed over out of Studio's memory", async (_name, change) => {
+    const studio = createModelKeyCache()
+    request.mockImplementation(answerFrom(studio))
+    expect(saveModelKey(ACCOUNT, connection, 'sk-earlier-page')).toBe(true)
+    await sendModelKeys(ACCOUNT)
+    expect(studio.read(ACCOUNT, connection)).toBe('sk-earlier-page')
+
+    const page = await openPage()
+    const storageSpy = blockStorage()
+    at(1)
+    try {
+      expect(change(page)).toBe(false)
+      await page.handoff.sendModelKeys(ACCOUNT, [ID])
+      // A versioned removal: Studio refuses an unversioned one once it holds a versioned key (P4R8-8).
+      expect(sentBody(1).keys).toEqual({ [ID]: null })
+      expect(sentBody(1).revisions?.[ID]).toMatch(/^\d+:\d+:/)
+      expect(studio.read(ACCOUNT, connection)).toBeNull()
+
+      // The unverifiable removal is not retried while storage stays unreadable (P4R8-8).
+      page.handoff.setModelKeyAccount(ACCOUNT)
+      await page.handoff.ensureModelKeysSent()
+      expect(request).toHaveBeenCalledTimes(2)
+    } finally {
+      storageSpy.mockRestore()
+    }
+
+    // The earlier page's request, still in flight, cannot put the removed key back.
+    expect(studio.handoff(ACCOUNT).put(ID, connection, 'sk-earlier-page', sentBody(0).revisions![ID])).toBe(false)
+    // Storage recovers: the store writes a newer tombstone over the old key and hands it over; Studio stays empty.
+    at(2)
+    await page.handoff.ensureModelKeysSent()
+    expect(sentBody(2).keys).toEqual({ [ID]: null })
+    expect(studio.read(ACCOUNT, connection)).toBeNull()
+    expect(JSON.parse(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, ID))!)).toMatchObject({ kind: 'tombstone' })
+  })
+
+  it('a removal made while storage was unreadable never erases a key saved after it in another tab, whichever request reaches Studio first', async () => {
+    const studio = createModelKeyCache()
+    request.mockImplementation(answerFrom(studio))
+    expect(saveModelKey(ACCOUNT, connection, 'sk-earlier-page')).toBe(true)
+    await sendModelKeys(ACCOUNT)
+
+    // 1. Tab A, unable to read storage since it loaded, removes the key; its request is held in flight.
+    const tabA = await openPage()
+    const storageSpy = blockStorage()
+    const held = Promise.withResolvers<void>()
+    request.mockImplementationOnce(answerFrom(studio, held.promise))
+    let tabARemoval: Promise<void>
+    at(1)
+    try {
+      expect(tabA.store.removeModelKey(ACCOUNT, ID)).toBe(false)
+      tabARemoval = tabA.handoff.sendModelKeys(ACCOUNT, [ID])
+    } finally {
+      storageSpy.mockRestore()
+    }
+
+    // 2. A second later Tab B saves a replacement and hands it over first.
+    at(2)
+    const tabB = await openPage()
+    expect(tabB.store.saveModelKey(ACCOUNT, connection, 'sk-tab-b-replacement')).toBe(true)
+    await tabB.handoff.sendModelKeys(ACCOUNT)
+    expect(studio.read(ACCOUNT, connection)).toBe('sk-tab-b-replacement')
+
+    // 3. Tab A's older removal arrives afterwards: Studio refuses it and keeps Tab B's key.
+    held.resolve()
+    await tabARemoval
+    expect(sentBody(1).keys).toEqual({ [ID]: null })
+    expect(studio.read(ACCOUNT, connection)).toBe('sk-tab-b-replacement')
+
+    // 4. Tab A's storage is readable again: its removal is superseded, and it hands over Tab B's key, never null.
+    tabA.handoff.setModelKeyAccount(ACCOUNT)
+    await tabA.handoff.ensureModelKeysSent()
+    expect(request).toHaveBeenCalledTimes(4)
+    expect(sentBody(3).keys).toEqual({
+      [ID]: { provider: 'openai-compatible', baseUrl: 'https://a.example/v1', key: 'sk-tab-b-replacement' },
+    })
+    expect(studio.read(ACCOUNT, connection)).toBe('sk-tab-b-replacement')
+  })
+
+  it('a removal for a connection this browser holds no key for stays unversioned and leaves a versioned key in Studio', async () => {
+    const studio = createModelKeyCache()
+    request.mockImplementation(answerFrom(studio))
+    expect(studio.handoff(ACCOUNT).put(ID, connection, 'sk-other-browser', '001797600000000:000000000000:other')).toBe(true)
+
+    expect(removeModelKey(ACCOUNT, ID)).toBe(true)
+    await sendModelKeys(ACCOUNT, [ID])
+    expect(sentBody(0)).toEqual({ account: ACCOUNT, keys: { [ID]: null } })
+    expect(studio.read(ACCOUNT, connection)).toBe('sk-other-browser')
   })
 })
 

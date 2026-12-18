@@ -40,8 +40,11 @@ type PendingLocalRemoval = {
   observedRaw: string | null
   /** Exact cross-tab revision observed when removal failed (or last seen before storage failed), or null if never observed. */
   observedRev: string | null
-  /** Distinct strictly newer removal revision allocated when this removal started (never reuses `observedRev` — P4R8-6). */
-  removalRev: string | null
+  /**
+   * Distinct removal revision allocated when this removal started: strictly newer than `observedRev` (never reusing
+   * it — P4R8-6), or taken at the failure when nothing was observed.
+   */
+  removalRev: string
   /** Number of handoff tokens already issued for this unresolved removal (preserves retry deferral across Apply retries — P4R8-8). */
   handoffCount: number
   /** Wall-clock ms when removal failed (fallback guard when storage was unreadable before any observation). */
@@ -67,7 +70,10 @@ export type ModelKeyRemovalCheck = 'current' | 'superseded' | 'unavailable'
 export type ModelKeyRemovalToken = {
   /** Same-tab monotonic verified-save counter when the removal handoff was queued. */
   localSaveGen: number
-  /** Cross-tab revision to send on `PUT /api/model-keys` (`tombstone.rev` or distinct `removalRev`), or `null` if unverifiable. */
+  /**
+   * Cross-tab revision to send on `PUT /api/model-keys` (`tombstone.rev` or distinct `removalRev`), or `null` when this
+   * browser holds no key, tombstone or pending removal for the connection (Studio then keeps any versioned key — P4R8-8).
+   */
   revision: string | null
   /** Exact live-key revision observed in storage when queued (distinguishes the still-undeleted old key from a Tab B replacement). */
   observedRevision: string | null
@@ -299,7 +305,7 @@ function recordPendingLocalRemoval(
   connectionId: string,
   observedRaw: string | null,
   observedRev: string | null,
-  explicitRemovalRev?: string | null,
+  explicitRemovalRev?: string,
 ): void {
   const state = getOrCreatePendingState(accountId)
   const existing = state.removals.get(connectionId)
@@ -312,11 +318,13 @@ function recordPendingLocalRemoval(
     existing.observedRev === nextObservedRev
   // P4R8-6: Whenever we know the old key's revision, allocate a strictly newer distinct removal revision
   // so a failed local removal never reuses the credential's own revision R on Studio's cache.
-  // P4R8-8: When storage was unreadable with zero prior observation, keep `removalRev: null` so retries defer safely.
+  // With no observation at all (storage unreadable since this page loaded), the revision is taken at the failure:
+  // Studio refuses an unversioned removal once it holds a versioned key (P4R8-8), so a null here would leave the
+  // removed key in use. Reconciliation removes exactly the stored keys saved before `failedAt`; this revision makes
+  // Studio order the removal the same way, so a key saved after it, in any tab, still wins. Retries are deferred by
+  // `handoffCount`, not by the revision, and an Apply retry reuses this revision (`samePending`).
   const nextRemovalRev =
-    explicitRemovalRev ??
-    (samePending ? existing.removalRev : null) ??
-    (nextObservedRev !== null ? makeNextRev(nextObservedRev) : null)
+    explicitRemovalRev ?? (samePending ? existing.removalRev : null) ?? makeNextRev(nextObservedRev)
   state.removals.set(connectionId, {
     observedRaw: nextObservedRaw,
     observedRev: nextObservedRev,
