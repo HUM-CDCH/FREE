@@ -123,7 +123,9 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
   64, their areas together under nine tenths of the crop's, and inside the anchor's box within 2 pt. Anything else
   leaves the block's mark: so do a block of more than 4,000 folded characters, a reading that fails or takes more
   than 30 seconds (it is not tried again), and a block not yet read when less than 30 of a placement call's 120
-  seconds are left. The reason counted is then the page image's, under `scan:`, in place of the text layer's.
+  seconds are left. Desktop reads within a 45-second round instead: a block is begun while at least 5 of its
+  seconds are left and read for at most what is left, and a reading cut short by the round's end is not remembered.
+  The reason counted is then the page image's, under `scan:`, in place of the text layer's.
   Without Tesseract and its four language models installed nothing is read and nothing else changes.
 - **Checked again and drawn by Studio.** `EvidenceLink.valueBoxes` and `EvidenceLink.alternativeBoxes` carry the
   boxes along with each group's occurrence index, canonical spans, and optional cell ID. Studio draws them for every
