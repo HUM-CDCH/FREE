@@ -28,6 +28,7 @@ export const IPC_ERROR_CODES = new Set([
   'invalid_spreadsheet', 'spreadsheet_conflict', 'spreadsheet_changed',
   'invalid_selection', 'attempt_conflict', 'operation_not_ready', 'not_found',
   'invalid_batch_selection', 'document_busy', 'unknown_batch', 'unknown_ingestion',
+  'interrupted', 'source_changed',
 ])
 
 export type RpcHandler = (method: string, params: unknown) => Promise<unknown>

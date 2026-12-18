@@ -23,6 +23,7 @@ import { serveRpc } from './rpc-frame.ts'
 import { Library, type SourceLayout } from './library.ts'
 import type { OcrModel } from './models.ts'
 import { Preparation } from './preparation.ts'
+import { createPageCounter } from './pdf-page-count.ts'
 import { verifiedReviewModels } from './review-signals.ts'
 import { Queue } from './queue.ts'
 import { Reviews } from './reviews.ts'
@@ -176,6 +177,7 @@ function open(db: DatabaseSync, profile: string) {
   q.recover()
   const library = new Library(q, profile, (pdfPath, run, ocr, ocrModel, layout) =>
     pdf({ pdf: pdfPath, run, ocr, ocrModel, ...(layout ? { layout } : {}) }, manifest),
+    createPageCounter(python, isolated, shutdown.signal),
   )
   library.reconcile()
   const connections = new Connections(q, profile)

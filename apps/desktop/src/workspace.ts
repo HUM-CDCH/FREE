@@ -490,6 +490,13 @@ const sourceDocumentRefParams = z.strictObject({
   projectId: uuid,
   sourceDocumentId: uuid,
 })
+const reprocessParams = sourceDocumentRefParams.extend({
+  requestKey: uuid,
+  expectedRepresentationId: uuid,
+  layout: sourceLayoutSchema,
+  ocr: z.boolean(),
+  ocrModel: ocrModelSchema.nullish(),
+})
 const queueSourceIngestionsParams = z.strictObject({
   projectId: uuid,
   ocr: z.boolean(),
@@ -1534,6 +1541,9 @@ export class Workspace {
 
   private state(projectId?: string) {
     const { library, connections, q } = this
+    const reprocessing = new Set(projectId ? q.db.prepare(
+      "SELECT sourceDocumentId FROM source_ingestion WHERE projectId=? AND status IN ('queued','parsing') AND sourceDocumentId IS NOT NULL"
+    ).all(projectId).map(row => String(row.sourceDocumentId)) : [])
     const hasReviews = !!q.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='finalization'").get()
     const reviewedExpr = hasReviews
       ? `CASE WHEN j.version>0 THEN coalesce(
@@ -1601,7 +1611,9 @@ export class Workspace {
         reasoning: connections.routeTarget('reasoning'),
       },
       effectiveRoles: connections.effectiveRoles(),
-      sources: projectId ? library.sources(projectId).map(visible) : [],
+      sources: projectId ? library.sources(projectId).map(source => ({
+        ...visible(source), ...(reprocessing.has(source.documentId) ? { reprocessing: true as const } : {}),
+      })) : [],
       schemas: projectId ? library.latestSchemas(projectId) : [],
       extractionSchemas: projectId ? this.definitions.listExtractionSchemas(projectId) : [],
     }
@@ -1768,11 +1780,14 @@ export class Workspace {
       method === 'proposeCorrections'
     const result = this.execute(method, params)
     if (!(result instanceof Promise)) return result ?? null
-    this.pending.add(result)
+    // A reprocess outcome is recorded by the ingestion queue. A failed or interrupted reread
+    // must not itself make an orderly drain fail, even for a caller awaiting the result.
+    const pending = method === 'reprocess' ? result.catch(() => {}) : result
+    this.pending.add(pending)
     if (cancellableOp) this.cancellable.add(result)
     try { return (await result) ?? null }
     finally {
-      this.pending.delete(result)
+      this.pending.delete(pending)
       if (cancellableOp) this.cancellable.delete(result)
     }
   }
@@ -3047,17 +3062,22 @@ export class Workspace {
         const layout = p.layout != null ? normalizeSourceLayout(p.layout) : undefined
         return library.importPDF(p.projectId, p.path, p.ocr, ocrModel, layout).then(visible)
       }
+      case 'queueSourceReprocess':
       case 'reprocess': {
-        const p = byId
-          .extend({
-            ocr: z.boolean(),
-            ocrModel: ocrModelSchema.nullish(),
-            layout: sourceLayoutSchema.nullish(),
-          })
-          .parse(params)
+        const p = method === 'reprocess' && 'id' in params
+          ? byId.extend({ ocr: z.boolean(), ocrModel: ocrModelSchema.nullish(), layout: sourceLayoutSchema.nullish() }).parse(params)
+          : reprocessParams.parse(params)
         const ocrModel = p.ocrModel ?? this.readPreferences(this.preparation?.inventory() ?? []).ocrModel
-        const layout = p.layout != null ? normalizeSourceLayout(p.layout) : undefined
-        return library.reprocess(p.id, p.ocr, ocrModel, layout).then(visible)
+        const options = { ocr: p.ocr, ocrModel, modelFromPreferences: p.ocrModel == null, layout: normalizeSourceLayout(p.layout) }
+        if (method === 'queueSourceReprocess' && !('id' in p))
+          return this.ingestions.queueReprocess({ ...p, ...options })
+        // Old completion callers only supplied a source revision. Bind its owner and document here.
+        const input = 'id' in p ? (() => {
+          const prior = library.source(p.id)
+          return { projectId: prior.projectId, sourceDocumentId: prior.documentId,
+            expectedRepresentationId: prior.id, requestKey: randomUUID(), ...options }
+        })() : { ...p, ...options }
+        return this.ingestions.reprocess(input).then(source => ({ ...visible(source), revisionNumber: source.revisionNumber }))
       }
       case 'admit': {
         const { extractToken: rawExtractToken, ...admitInput } = params

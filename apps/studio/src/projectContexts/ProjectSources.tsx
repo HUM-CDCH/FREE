@@ -7,6 +7,7 @@ type Source = {
   createdAt?: string
   pageCount?: number | null
   note?: string
+  reprocessing?: boolean
 }
 
 type Picker =
@@ -215,6 +216,7 @@ export default function ProjectSources({
                   <button
                     className="flex w-full rounded-xl px-3 py-2 text-left hover:bg-white/10"
                     type="button"
+                    disabled={document.reprocessing}
                     aria-label={`Reprocess ${document.name}`}
                     onClick={(event) => {
                       event.currentTarget
@@ -223,11 +225,12 @@ export default function ProjectSources({
                       onReprocess(document)
                     }}
                   >
-                    Reprocess
+                    {document.reprocessing ? 'Reprocessing…' : 'Reprocess'}
                   </button>
                   {onDelete && <button
                     className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-danger hover:bg-white/10 focus-visible:bg-white/10 focus-visible:outline-none"
                     type="button"
+                    disabled={document.reprocessing}
                     aria-label={`Delete Source Document ${document.name}`}
                     onClick={(event) => {
                       const details = event.currentTarget.closest('details')

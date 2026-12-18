@@ -255,6 +255,7 @@ fn forwarded(method: &str) -> bool {
             | "renameProject"
             | "deleteProject"
             | "reprocess"
+            | "queueSourceReprocess"
             | "listExtractionSchemas"
             | "listSchemaRevisions"
             | "getSchemaRevision"

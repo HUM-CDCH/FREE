@@ -30,7 +30,7 @@ function archiveV7(t) {
   return { ...legacy, project, revision }
 }
 
-test('v7 pre-upgrade backup remains restorable and distinct from the atomically upgraded v8 archive', async t => {
+test('v7 pre-upgrade backup remains restorable and distinct from the atomically upgraded archive', async t => {
   let app
   t.after(() => app?.close())
   const { db, root, revision } = archiveV7(t)
@@ -45,7 +45,7 @@ test('v7 pre-upgrade backup remains restorable and distinct from the atomically 
     return async () => null
   })
   assert.equal((await app.call('archive', {})).recovery, false)
-  assert.equal(version(opened), 8)
+  assert.equal(version(opened), CURRENT_VERSION)
   const fresh = new DatabaseSync(':memory:')
   try {
     migrate(fresh)
@@ -83,7 +83,7 @@ test('interruption between spreadsheet and suggestion DDL rolls the entire v7 up
   assert.deepEqual(schema(db), old)
   assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1)
   migrate(db)
-  assert.equal(version(db), 8)
+  assert.equal(version(db), CURRENT_VERSION)
   db.exec('DROP TABLE batch_schema_suggestion')
   assert.throws(() => migrate(db), /invalid_archive/)
   db.exec('PRAGMA user_version=7')
@@ -112,6 +112,7 @@ function populated(t) {
 
 test('a v8 backup restores spreadsheet history and a suggestion pinned to a previous version', t => {
   const { db, root, copy, out } = populated(t)
+  db.exec('DROP TABLE source_reprocessing; PRAGMA user_version=8')
   const versions = 'SELECT * FROM project_spreadsheet_version ORDER BY revisionNumber'
   const proposals = 'SELECT * FROM batch_schema_suggestion'
   backup(db, root, copy)
@@ -130,6 +131,7 @@ test('a v8 backup restores spreadsheet history and a suggestion pinned to a prev
 
 test('v8 refuses malformed, cross-project and sensitive data before opening or copying', t => {
   const { db, root, lib, q, copy } = populated(t)
+  db.exec('DROP TABLE source_reprocessing; PRAGMA user_version=8')
   const second = lib.create('Elsewhere')
   const unrelated = new DefinitionStore(q).initializeSchemaRevision({ projectId: second.id, definition })
   const auth = 'https://auth.openai.com/oauth/authorize?code=synthetic'

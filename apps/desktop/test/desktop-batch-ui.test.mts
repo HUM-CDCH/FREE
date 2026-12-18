@@ -1485,11 +1485,19 @@ test('Project renders async ingestion queue (Retry/Dismiss), spread layout contr
   const ingestions: SourceIngestion[] = [
     {
       workflowId: 'wf-queued',
-      projectContextId: PROJECT_ID,
       name: 'queued-scan.pdf',
-      layout: 'spreads',
       status: 'queued',
       createdAt: '2026-12-16T12:00:00.000Z',
+      pageCount: 22,
+      estimatedCompletionAt: new Date(Date.now() + 390_000).toISOString(),
+    },
+    {
+      workflowId: 'wf-parsing',
+      name: 'current-scan.pdf',
+      status: 'parsing',
+      createdAt: '2026-12-16T11:59:00.000Z',
+      pageCount: 1,
+      estimatedCompletionAt: new Date(Date.now() - 6_000).toISOString(),
     },
     {
       workflowId: 'wf-failed',
@@ -1557,7 +1565,9 @@ test('Project renders async ingestion queue (Retry/Dismiss), spread layout contr
 
     const text = dom.container.textContent ?? ''
     assert.match(text, /queued-scan\.pdf/)
-    assert.match(text, /Queued…/)
+    assert.match(text, /Queued · 22 pages · done in about 7 min/)
+    assert.match(text, /Parsing · 1 page · taking longer than estimated/)
+    assert.match(text, /About 7 min left/)
     assert.match(text, /broken-scan\.pdf/)
     assert.match(text, /Could not read scan pages\./)
     assert.match(text, /Two-page spread/)

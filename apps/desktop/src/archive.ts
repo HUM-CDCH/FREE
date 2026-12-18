@@ -11,6 +11,7 @@ import { tableCellReview, type CellEdit } from 'extraction/table-cell-review'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords.ts'
 import { isGoldFilenameColumn } from '../../studio/shared/spreadsheetTemplate.ts'
 import { batchTables } from './batch.ts'
+import { REPROCESS_DDL, validReprocessing } from './reprocess.ts'
 import {
   connectionKeyringAccount,
   connectionKeyringAccountV2,
@@ -39,7 +40,7 @@ import { sliceUtf16Safe } from './rpc-frame.ts'
 class ArchiveError extends Error {}
 function invalid(): never { throw new ArchiveError('invalid_archive') }
 
-export const CURRENT_VERSION = 8
+export const CURRENT_VERSION = 9
 const LEGACY_PROVIDER_LABELS: Record<string, string> = {
   'codex-cli': 'Codex CLI',
   openai: 'OpenAI',
@@ -1637,7 +1638,7 @@ function scrubArchiveAuthUrls(
  * are scrubbed for backup or restore.
  *
  * Stamps `cleanRestartAfterVersion` directly onto active/pending `selection.inputs` (which exists in
- * every supported archive version v0..v8, including pre-`preference` older backups!) AND mirrors the
+ * every supported archive version v0..v9, including pre-`preference` older backups!) AND mirrors the
  * floor into `preference['restoredCleanFloor']` whenever the `preference` table exists.
  */
 function markRestoredJobsClean(db: DatabaseSync): boolean {
@@ -1906,8 +1907,9 @@ function catalog(db: DatabaseSync, opening = false) {
   const expected = new DatabaseSync(':memory:')
   try {
     if (!opening || initialized || version !== 0) {
-      if (version === 8) {
+      if (version >= 8) {
         expected.exec(schemaV7 + additionsV8)
+        if (version >= 9) expected.exec(REPROCESS_DDL)
       } else if (version === 7) {
         expected.exec(schemaV7)
       } else if (version === 6) {
@@ -2004,7 +2006,8 @@ function verifySuggestionData(db: DatabaseSync) {
 function check(db: DatabaseSync, mode: 'open' | 'copy' | 'deep' = 'deep') {
   const opening = mode === 'open'
   const { version, initialized, hasConnections } = catalog(db, opening)
-  if (version === 8) verifySuggestionData(db)
+  if (version >= 8) verifySuggestionData(db)
+  if (version >= 9 && !validReprocessing(db)) invalid()
   if (initialized && db.prepare(`SELECT 1 FROM document d WHERE instr(name,char(0))
       OR NOT EXISTS (SELECT 1 FROM source_revision WHERE documentId=d.id)`).get()) invalid()
   // Validate the keep set before Library.reconcile can discard anything, including at a normal startup.
@@ -2932,6 +2935,7 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
         }
       }
       if (version < 8) db.exec(additionsV8)
+      if (version < 9) db.exec(REPROCESS_DDL)
       db.exec('PRAGMA user_version=' + CURRENT_VERSION)
       // Check the actual result even if SQLite ignored a statement without reporting an error.
       if (catalog(db).version !== CURRENT_VERSION || db.prepare('PRAGMA foreign_key_check').get()) invalid()
@@ -2998,7 +3002,7 @@ function install(source: string, destination: string, live?: DatabaseSync) {
     } finally { db.close() }
     if (!live) {
       // P4R6-3 + P4R7-3: Also mark all non-stopped jobs (suspended AND completed, across all
-      // archive versions v0..v8 including pre-preference backups) on restore of pre-existing backups.
+      // archive versions v0..v9 including pre-preference backups) on restore of pre-existing backups.
       const rw = new DatabaseSync(snapshot, { defensive: true })
       try {
         rw.exec('PRAGMA trusted_schema=OFF')

@@ -9,9 +9,13 @@ import {
   type SourceIngestionListing,
 } from '../../studio/shared/sourceDocumentIngestion.contract.ts'
 import { batchTables } from './batch.ts'
+import { countStagedPages, IngestionEstimates } from './ingestion-estimate.ts'
 import { displayName, isDocumentName, normalizeSourceLayout, type Library, type SourceLayout } from './library.ts'
 import type { OcrModel } from './models.ts'
 import type { Queue } from './queue.ts'
+import {
+  REPROCESS_DDL, admitReprocess, reprocessResult, retryableReprocess, runReprocess, type ReprocessInput,
+} from './reprocess.ts'
 
 export const MAX_QUEUED_INGESTIONS_PER_CALL = 50
 
@@ -23,6 +27,7 @@ const KNOWN_INGESTION_ERRORS: Record<string, string> = {
   conversion_failed: 'Document conversion failed.',
   unknown_project: 'This project no longer exists.',
   source_changed: 'The source file changed while importing.',
+  stale_source: 'This document now has a different revision. Choose Reprocess on the current document.',
   interrupted: 'Document import was interrupted before completion. Retry to import again.',
 }
 
@@ -56,6 +61,9 @@ type IngestionRow = {
 
 export class IngestionQueue {
   private pump?: Promise<void>
+  private readonly estimates = new IngestionEstimates()
+  private readonly retryCounts = new Map<string, Promise<void>>()
+  private readonly waiting = new Map<string, PromiseWithResolvers<void>>()
   private closing = false
 
   constructor(
@@ -63,7 +71,7 @@ export class IngestionQueue {
     private readonly library: Library,
     private readonly containsSensitiveIn?: (texts: readonly string[]) => Promise<boolean>,
   ) {
-    this.q.write(() => this.q.db.exec(batchTables))
+    this.q.write(() => this.q.db.exec(batchTables + REPROCESS_DDL))
   }
 
   private assertProject(projectId: string) {
@@ -72,7 +80,8 @@ export class IngestionQueue {
     }
   }
 
-  private canRetryRow(row: Pick<IngestionRow, 'id' | 'sha256'>): boolean {
+  private canRetryRow(row: IngestionRow): boolean {
+    if (row.sourceDocumentId) return retryableReprocess(this.q.db, row.id, row.projectId, row.sourceDocumentId)
     if (!/^[a-f0-9]{64}$/.test(row.sha256)) return false
     try {
       return existsSync(this.library.stagedIngestionPath(row.id))
@@ -81,17 +90,15 @@ export class IngestionQueue {
     }
   }
 
-  private projectRow(row: IngestionRow): SourceIngestion | null {
+  private projectRow(row: IngestionRow, estimates = this.estimates.snapshot(this.q.db)): SourceIngestion | null {
     const base = {
       workflowId: row.id,
-      name: displayName(row.name),
+      name: row.sourceDocumentId && row.status !== 'succeeded'
+        ? 'Reprocess · ' + displayName(row.name) : displayName(row.name),
       createdAt: row.createdAt,
     }
-    if (row.status === 'queued') {
-      return sourceIngestionSchema.parse({ ...base, status: 'queued' })
-    }
-    if (row.status === 'parsing') {
-      return sourceIngestionSchema.parse({ ...base, status: 'parsing' })
+    if (row.status === 'queued' || row.status === 'parsing') {
+      return sourceIngestionSchema.parse({ ...base, status: row.status, ...estimates.get(row.id) })
     }
     if (row.status === 'succeeded') {
       if (!row.sourceDocumentId) return null
@@ -103,16 +110,37 @@ export class IngestionQueue {
       })
     }
     const canRetry = this.canRetryRow(row)
+    const failure = classifyIngestionError(new Error(row.errorCode ?? 'conversion_failed'))
+    if (row.sourceDocumentId && failure.code === 'interrupted') {
+      failure.message = 'Reprocessing was interrupted. The previous revision is still available.'
+    }
     return sourceIngestionSchema.parse({
       ...base,
       status: 'failed',
       completedAt: row.updatedAt,
-      failure: {
-        code: row.errorCode || 'conversion_failed',
-        message: row.errorMessage || KNOWN_INGESTION_ERRORS.conversion_failed!,
-      },
+      failure,
       ...(canRetry ? { retryable: true as const } : {}),
     })
+  }
+
+  queueReprocess(input: ReprocessInput): SourceIngestion {
+    if (this.closing) throw Error('draining')
+    this.assertProject(input.projectId)
+    const id = admitReprocess(this.q, input)
+    const row = this.q.db.prepare('SELECT * FROM source_ingestion WHERE id=?').get(id) as unknown as IngestionRow
+    if (row.status === 'queued') this.schedule()
+    return this.projectRow(row)!
+  }
+
+  /** Studio's completion-based API can await the same request without blocking the writer or the next PDF. */
+  async reprocess(input: ReprocessInput) {
+    const { workflowId, status } = this.queueReprocess(input)
+    if (status === 'queued' || status === 'parsing') {
+      const waiter = this.waiting.get(workflowId) ?? Promise.withResolvers<void>()
+      this.waiting.set(workflowId, waiter)
+      await waiter.promise
+    }
+    return reprocessResult(this.q, this.library, workflowId)
   }
 
   /** Marks interrupted queued/parsing rows from a previous crash as failed & retryable. */
@@ -168,6 +196,7 @@ export class IngestionQueue {
       errorCode: string | null
       errorMessage: string | null
     }> = []
+    let committed = false
     try {
       for (const item of prepared) {
         try {
@@ -199,6 +228,7 @@ export class IngestionQueue {
           })
         }
       }
+      const measured = await countStagedPages(this.library, staged.filter(item => item.sha256).map(item => item.id))
       if (this.closing) throw Error('draining')
 
       const baseMs = Date.now()
@@ -245,17 +275,21 @@ export class IngestionQueue {
           })
         }
       })
+      committed = true
       if (inserted.some(row => row.status === 'queued')) {
         this.schedule()
       }
-      const ingestions = inserted.map(row => this.projectRow(row)!)
+      this.estimates.admit(measured)
+      const estimates = this.estimates.snapshot(this.q.db, baseMs)
+      const ingestions = inserted.map(row => this.projectRow(row, estimates)!)
       return {
         ingestions,
         workflowIds: ingestions.map(i => i.workflowId),
       }
     } catch (error) {
-      for (const item of staged) {
-        if (item.sha256) this.library.removeStagedIngestion(item.id)
+      // A projection error after commit must leave the admitted job's PDF intact.
+      if (!committed) {
+        for (const item of staged) if (item.sha256) this.library.removeStagedIngestion(item.id)
       }
       throw error
     } finally {
@@ -272,16 +306,19 @@ export class IngestionQueue {
       .prepare(
         `SELECT id,projectId,name,sourcePath,sha256,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt
         FROM source_ingestion
-        WHERE projectId=?
-        ORDER BY createdAt DESC, rowid DESC
-        LIMIT 200`,
+        WHERE projectId=? AND (
+          status IN ('queued','parsing') OR (sourceDocumentId IS NOT NULL AND status='failed')
+          OR id IN (SELECT id FROM source_ingestion WHERE projectId=? ORDER BY createdAt DESC, rowid DESC LIMIT 200)
+        )
+        ORDER BY createdAt DESC, rowid DESC`,
       )
-      .all(projectId) as unknown as IngestionRow[]
+      .all(projectId, projectId) as unknown as IngestionRow[]
 
+    const estimates = this.estimates.snapshot(this.q.db)
     const byId = new Map<string, SourceIngestion>()
     const ingestions: SourceIngestion[] = []
     for (const row of rows) {
-      const projected = this.projectRow(row)
+      const projected = this.projectRow(row, estimates)
       if (!projected) continue
       byId.set(projected.workflowId, projected)
       ingestions.push(projected)
@@ -297,7 +334,7 @@ export class IngestionQueue {
           WHERE projectId=? AND id=?`,
         )
         .get(projectId, id) as unknown as IngestionRow | undefined
-      const projected = named ? this.projectRow(named) : null
+      const projected = named ? this.projectRow(named, estimates) : null
       if (projected) {
         byId.set(projected.workflowId, projected)
         ingestions.push(projected)
@@ -309,7 +346,7 @@ export class IngestionQueue {
     return sourceIngestionListingSchema.parse({ ingestions, absent })
   }
 
-  retry(projectId: string, id: string):
+  async retry(projectId: string, id: string): Promise<
     | { kind: 'admitted'; workflowId: string }
     | {
         kind: 'replayed'
@@ -321,7 +358,7 @@ export class IngestionQueue {
           revisionNumber: 1
           pageCount: number
         }
-      } {
+      }> {
     if (this.closing) throw Error('draining')
     this.assertProject(projectId)
     const row = this.q.db
@@ -337,6 +374,9 @@ export class IngestionQueue {
     }
     if (row.status === 'succeeded') {
       if (!row.sourceDocumentId) throw Error('invalid_source')
+      // A repeated Retry for a completed reread observes its existing workflow, never a fake upload revision 1.
+      if (this.q.db.prepare('SELECT 1 FROM source_reprocessing WHERE workflowId=?').get(id))
+        return { kind: 'admitted', workflowId: id }
       const source = this.library.sourceByDocument(projectId, row.sourceDocumentId, false)
       return {
         kind: 'replayed',
@@ -364,6 +404,14 @@ export class IngestionQueue {
         .run(now, id, projectId)
       if (!res.changes) throw Error('unknown_ingestion')
     })
+    // Reserve the row before yielding. Concurrent retries see the same admission and cannot
+    // race another count against removal of the staged file.
+    if (!row.sourceDocumentId && this.library.countIngestionPages) {
+      const probe = countStagedPages(this.library, [id]).then(counts => this.estimates.admit(counts))
+      this.retryCounts.set(id, probe)
+      await probe
+      this.retryCounts.delete(id)
+    }
     this.schedule()
     return { kind: 'admitted', workflowId: id }
   }
@@ -378,6 +426,9 @@ export class IngestionQueue {
       if (row.status === 'queued' || row.status === 'parsing') {
         throw Error('document_busy')
       }
+      // Keep successful reread results for replay until the document itself is deleted.
+      if (row.status === 'succeeded' && this.q.db.prepare('SELECT 1 FROM source_reprocessing WHERE workflowId=?').get(id))
+        throw Error('invalid_request')
       this.q.db.prepare('DELETE FROM source_ingestion WHERE projectId=? AND id=?').run(projectId, id)
     })
     this.library.removeStagedIngestion(id)
@@ -413,11 +464,16 @@ export class IngestionQueue {
           const claimed = this.claimNext()
           if (!claimed) break
           await this.processOne(claimed)
+          this.waiting.get(claimed.id)?.resolve()
+          this.waiting.delete(claimed.id)
         }
       } catch {
         // Background SQLite/I/O failures (e.g. disk full) must never become unhandled
         // rejections that terminate the sidecar writer.
       } finally {
+        // A drain leaves unclaimed work for recovery. Never leave a completion RPC blocking shutdown.
+        for (const waiter of this.waiting.values()) waiter.resolve()
+        this.waiting.clear()
         this.pump = undefined
       }
     })
@@ -446,7 +502,15 @@ export class IngestionQueue {
 
   private async processOne(row: IngestionRow): Promise<void> {
     try {
+      if (row.sourceDocumentId) {
+        const source = await runReprocess(this.q, this.library, row.id)
+        this.estimates.record(row.updatedAt, source.pageCount)
+        return
+      }
       if (!/^[a-f0-9]{64}$/.test(row.sha256)) throw Error('source_changed')
+      // The pump can already be running for another document when Retry counts this one.
+      const probe = this.retryCounts.get(row.id)
+      if (probe) await probe
       const stagedPath = this.library.stagedIngestionPath(row.id)
       const source = await this.library.importPDF(
         row.projectId,
@@ -466,6 +530,7 @@ export class IngestionQueue {
           )
           .run(source.documentId, now, row.id)
       })
+      this.estimates.record(row.updatedAt, source.pageCount)
       this.library.removeStagedIngestion(row.id)
     } catch (error) {
       const { code, message } = classifyIngestionError(error)
@@ -476,13 +541,15 @@ export class IngestionQueue {
             .prepare(
               `UPDATE source_ingestion
               SET status='failed', errorCode=?, errorMessage=?, updatedAt=?
-              WHERE id=?`,
+              WHERE id=? AND status='parsing'`,
             )
             .run(code, message, now, row.id)
         })
       } catch {
         // Ignore secondary SQLite write failure (e.g. disk full) so the pump exits cleanly.
       }
+    } finally {
+      this.estimates.forget(row.id)
     }
   }
 }

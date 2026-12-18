@@ -249,7 +249,7 @@ export function buildResumeConsentSend(
 type BoardDialog =
   | Extract<Send, { kind: 'resume' }>
   | { kind: 'stop'; id: string; resolve?: (confirmed: boolean) => void; reject?: (reason: unknown) => void }
-  | { kind: 'reprocess'; id: string }
+  | { kind: 'reprocess'; id: string; documentId: string; requestKey: string }
   | { kind: 'models' }
 
 export { sameTarget } from './session.ts'
@@ -2088,19 +2088,22 @@ function Board({
         if (!alive) return
         consecutiveErrors = 0
         setIngestions(listing.ingestions)
-        let sawNewSuccess = false
+        let refreshSources = false
         const stillLive = new Set<string>()
         for (const row of listing.ingestions) {
           if (row.status === 'queued' || row.status === 'parsing') {
             stillLive.add(row.workflowId)
           } else if (row.status === 'succeeded' && !reconciledIngestionIdsRef.current.has(row.workflowId)) {
             reconciledIngestionIdsRef.current.add(row.workflowId)
-            sawNewSuccess = true
+            refreshSources = true
+          } else if (row.status === 'failed' && trackedWorkflowIdsRef.current.has(row.workflowId)) {
+            // The old revision stays current. Unlock its menu once the reread settles.
+            refreshSources = true
           }
         }
         trackedWorkflowIdsRef.current = stillLive
         hadLiveIngestionsRef.current = stillLive.size > 0
-        if (sawNewSuccess) refresh?.()
+        if (refreshSources) refresh?.()
         shouldContinue = stillLive.size > 0
       } catch {
         // Keep polling with capped backoff on transient errors while ingestions remain in flight.
@@ -2355,9 +2358,8 @@ function Board({
     )
     if (admitted.kind === 'admitted') {
       trackedWorkflowIdsRef.current.add(admitted.workflowId)
-    } else {
-      refresh?.()
     }
+    refresh?.()
     setIngestionPollTick(tick => tick + 1)
   }
 
@@ -2474,21 +2476,22 @@ function Board({
   }
 
   function reprocess(
-    sourceRevisionId: string,
-    useOcr: boolean,
-    selectedOcr: OcrModel = ocrModel,
-    selectedLayout: SourceLayoutOption = reprocessLayout,
+    request: Extract<BoardDialog, { kind: 'reprocess' }>,
   ) {
-    work('Reading PDF…', async () => {
-      await call('weights', { ocr: useOcr, ocrModel: selectedOcr })
-      await call<{ id: string; documentId?: string }>('reprocess', {
-        id: sourceRevisionId,
-        ocr: useOcr,
-        ocrModel: selectedOcr,
-        layout: selectedLayout,
+    work('Queueing PDF…', async () => {
+      // The background converter verifies the local weights before using them. Missing models
+      // leave a retryable failure without holding the dialog open for a second Python process.
+      const admitted = await call<SourceIngestion>('queueSourceReprocess', {
+        projectId, sourceDocumentId: request.documentId,
+        expectedRepresentationId: request.id, requestKey: request.requestKey,
+        ocr, ocrModel, layout: reprocessLayout,
       })
+      trackedWorkflowIdsRef.current.add(admitted.workflowId)
+      hadLiveIngestionsRef.current = true
+      setIngestions(current => [admitted, ...current.filter(row => row.workflowId !== admitted.workflowId)])
+      setIngestionPollTick(tick => tick + 1)
       close()
-      // Tab and selection stay keyed by stable documentId, so the open tab never drops on reprocess.
+      return 'Reprocessing in the background. You can keep working.'
     })
   }
 
@@ -2597,8 +2600,10 @@ function Board({
       onHome={onHome}
       onImport={() => importFiles()}
       onReprocess={sourceRevId => {
+        const current = sources.find(item => item.id === sourceRevId)
+        if (!current || current.reprocessing) return
         setReprocessLayout(layout)
-        open({ kind: 'reprocess', id: sourceRevId })
+        open({ kind: 'reprocess', id: sourceRevId, documentId: current.documentId, requestKey: crypto.randomUUID() })
       }}
       modelControls={
         <div className="mt-2 flex flex-wrap items-center justify-end gap-3 text-compact text-ink-muted">
@@ -2684,8 +2689,9 @@ function Board({
       </Dialog>
     )}
     {dialog?.kind === 'reprocess' && (
-      <Dialog title="Reprocess PDF" close={close} confirm={{ label: 'Reprocess', run: () => reprocess(dialog.id, ocr, ocrModel, reprocessLayout) }}>
-        <p>Read the local copy of {sources.find(s => s.id === dialog.id)?.name} again. Previous extractions will keep their original sources.</p>
+      <Dialog title="Reprocess PDF" close={close} confirm={{ label: 'Reprocess', run: () => reprocess(dialog) }}>
+        <p>Read the local copy of {sources.find(s => s.id === dialog.id)?.name} again in the background.
+          The current revision stays available until the new one is ready. Previous extractions keep their original sources.</p>
         <div className="flex flex-wrap items-center gap-3">
           {layoutPicker(reprocessLayout, setReprocessLayout, 'Reprocess page layout')}
           {localOcr}

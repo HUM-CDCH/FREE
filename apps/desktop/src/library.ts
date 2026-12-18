@@ -10,6 +10,7 @@ import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.
 import { assertSchemaDefinitionSize } from './definition.ts'
 import type { Inputs, Queue } from './queue.ts'
 import type { OcrModel } from './models.ts'
+import type { PageCounter } from './pdf-page-count.ts'
 
 export type Project = { id: string; name: string; createdAt: string }
 export type SourceLayout = 'single' | 'spread'
@@ -248,7 +249,7 @@ export class Library {
   private readonly parsing = new Map<string, { projectId: string; documentId?: string }>()
   private readonly stagingIngestions = new Map<string, string>()
 
-  constructor(q: Queue, root: string, parse: Parse) {
+  constructor(q: Queue, root: string, parse: Parse, readonly countIngestionPages?: PageCounter) {
     this.q = q
     this.root = resolve(root)
     this.parse = parse
@@ -360,6 +361,10 @@ export class Library {
         DELETE FROM job
         WHERE project=? AND source IN (SELECT id FROM source_revision WHERE documentId=?)
       `).run(projectId, sourceDocumentId)
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_reprocessing'").get()) {
+        db.prepare(`DELETE FROM source_ingestion WHERE projectId=? AND sourceDocumentId=?
+          AND id IN (SELECT workflowId FROM source_reprocessing)`).run(projectId, sourceDocumentId)
+      }
       if (!db.prepare('DELETE FROM document WHERE id=? AND projectId=?').run(sourceDocumentId, projectId).changes) {
         throw Error('Invalid source')
       }
@@ -529,9 +534,11 @@ export class Library {
   ): Promise<Source> {
     return this.ingest(projectId, path, ocr, undefined, ocrModel, layout, options)
   }
-  reprocess(sourceRevisionId: string, ocr: boolean, ocrModel?: OcrModel, layout?: SourceLayout): Promise<Source> {
+  reprocess(sourceRevisionId: string, ocr: boolean, ocrModel?: OcrModel, layout?: SourceLayout,
+            onPublish?: (revisionId: string, pageCount: number) => void): Promise<Source> {
     const prior = this.source(sourceRevisionId)
-    return this.ingest(prior.projectId, prior.pdf, ocr, prior, ocrModel, layout)
+    if (this.sourceByDocument(prior.projectId, prior.documentId, false).id !== prior.id) throw Error('stale_source')
+    return this.ingest(prior.projectId, prior.pdf, ocr, prior, ocrModel, layout, { onPublish })
   }
 
   private async ingest(
@@ -541,7 +548,7 @@ export class Library {
     prior?: Source,
     ocrModel?: OcrModel,
     layout?: SourceLayout,
-    options?: { name?: string; expectedSha256?: string },
+    options?: { name?: string; expectedSha256?: string; onPublish?: (revisionId: string, pageCount: number) => void },
   ): Promise<Source> {
     const { db } = this.q
     if (!db.prepare('SELECT 1 FROM project WHERE id=?').get(projectId)) throw Error('Unknown project')
@@ -580,10 +587,12 @@ export class Library {
           db.prepare('INSERT INTO document(id,projectId,name,sha256,createdAt,pageCount) VALUES(?,?,?,?,?,?)')
             .run(documentId, projectId, name, sha256, createdAt, pageCount)
         } else {
+          if (this.sourceByDocument(projectId, documentId, false).id !== prior.id) throw Error('stale_source')
           db.prepare('UPDATE document SET pageCount=? WHERE id=?').run(pageCount, documentId)
         }
         db.prepare('INSERT INTO source_revision(id,documentId,generation,digest,manifest,info) VALUES(?,?,?,?,?,?)')
           .run(id, documentId, generation, digest, manifest, JSON.stringify(info))
+        options?.onPublish?.(id, pageCount)
       })
       return { id, documentId, projectId, sha256, name, createdAt, pageCount, generation, digest, info, pdf, runDir }
     } finally {

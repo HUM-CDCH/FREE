@@ -249,7 +249,7 @@ export function createDesktopProjectApi(
       throw new Error('Desktop opens documents directly from the local archive.')
     },
 
-    async reprocessSourceDocument(_projectContextId, sourceDocumentId, input, signal) {
+    async reprocessSourceDocument(projectId, sourceDocumentId, input, signal) {
       checkAborted(signal)
       try {
         const defaults = options?.getReprocessDefaults?.() ?? { ocr: false }
@@ -258,11 +258,14 @@ export function createDesktopProjectApi(
           id: string
           documentId: string
           name: string
-          createdAt?: string
-          pageCount?: number | null
-          revisionNumber?: number
+          createdAt: string
+          pageCount: number
+          revisionNumber: number
         }>('reprocess', {
-          id: input.expectedRepresentationId,
+          projectId,
+          sourceDocumentId,
+          requestKey: input.requestKey,
+          expectedRepresentationId: input.expectedRepresentationId,
           ocr: defaults.ocr,
           ...(defaults.ocrModel ? { ocrModel: defaults.ocrModel } : {}),
           layout,
@@ -270,12 +273,12 @@ export function createDesktopProjectApi(
         checkAborted(signal)
         notifyMutated()
         return {
-          sourceDocumentId: saved.documentId ?? sourceDocumentId,
+          sourceDocumentId: saved.documentId,
           sourceRepresentationId: saved.id,
           name: saved.name,
-          createdAt: saved.createdAt ?? new Date().toISOString(),
-          pageCount: saved.pageCount ?? 0,
-          revisionNumber: saved.revisionNumber ?? 1,
+          createdAt: saved.createdAt,
+          pageCount: saved.pageCount,
+          revisionNumber: saved.revisionNumber,
         }
       } catch (reason) {
         if (signal?.aborted) throw makeAbortError()

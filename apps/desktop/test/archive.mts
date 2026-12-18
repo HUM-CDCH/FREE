@@ -30,7 +30,7 @@ export const definition = {
   schemaNodes: [{ id: 'one', type: 'string', name: 'title' }],
 }
 
-function makeParse(db, action) {
+export function makeParse(db, action) {
   return async (input, run, ocr) => {
     assert.equal(db.isTransaction, false)
     const bytes = readFileSync(input)

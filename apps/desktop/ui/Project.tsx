@@ -1,6 +1,7 @@
 import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { BATCH_EXTRACTION_SELECTION_LIMIT, type BatchExtraction } from '../../studio/shared/batchExtraction.contract'
-import type { SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
+import { isLiveIngestion, type SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
+import { liveIngestionLabel, parsingSummary, useNow } from '../../studio/src/projectContexts/ingestionEstimate'
 import { BatchApiContext, type BatchActionConfirmation } from '../../studio/src/batchApi'
 import { DurableApiContext } from '../../studio/src/durableApi'
 import { ProjectApiContext } from '../../studio/src/projectApi'
@@ -1184,6 +1185,9 @@ export default function Project({
   )
 
   const visibleIngestions = ingestions.filter(row => row.status !== 'succeeded')
+  const importing = visibleIngestions.some(isLiveIngestion)
+  const nowMs = useNow(importing)
+  const importSummary = parsingSummary(visibleIngestions, nowMs)
   const pendingIngestionRows = visibleIngestions.length > 0 ? (
     <>
       {visibleIngestions.map(ingestion => (
@@ -1199,7 +1203,7 @@ export default function Project({
               </span>
             ) : (
               <span className="block text-[11px] text-ink-faint">
-                {ingestion.status === 'parsing' ? 'Parsing PDF…' : 'Queued…'}
+                {liveIngestionLabel(ingestion, nowMs)}
               </span>
             )}
           </span>
@@ -1278,7 +1282,7 @@ export default function Project({
       status={
         <ProjectStatusView
           summary={effectiveSummary}
-          sourcesInFlight={visibleIngestions.some(row => row.status === 'queued' || row.status === 'parsing')}
+          sourcesInFlight={importing}
           onContinue={current ? () => openDocument(current.documentId) : null}
           batch={{
             upload: onImport,
@@ -1382,8 +1386,9 @@ export default function Project({
       }
       sources={
         <ProjectSources
-          documents={data.sources.map(({ documentId, name, createdAt, pageCount, info }) => ({
+          documents={data.sources.map(({ documentId, name, createdAt, pageCount, info, reprocessing }) => ({
             sourceDocumentId: documentId,
+            reprocessing,
             name,
             ...(createdAt ? { createdAt } : {}),
             ...(pageCount != null ? { pageCount } : {}),
@@ -1391,8 +1396,9 @@ export default function Project({
           }))}
           picker={{ open: onImport }}
           controls={modelControls}
-          notices={(downloadFailure || ingestionActionError) ? (
+          notices={(downloadFailure || ingestionActionError || importSummary) ? (
             <div className="mt-2 space-y-1">
+              {importSummary && <p className="py-2 text-xs text-ink-muted">{importSummary}</p>}
               {downloadFailure && (
                 <p className="text-xs text-danger [overflow-wrap:anywhere]" role="alert">
                   {downloadFailure}

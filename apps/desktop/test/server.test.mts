@@ -37,6 +37,15 @@ test('extractTopLevelRequestId reads top-level positive safe integer id while ig
   assert.equal(extractTopLevelRequestId(encode('not json')), null)
 })
 
+test('reread replay forwards stable recovery codes and hides private diagnostics', async () => {
+  const output = new PassThrough()
+  const codes = ['interrupted', 'source_changed', 'source_changed: private file path']
+  for (const [i, code] of codes.entries()) {
+    await replyRpc(async () => { throw Error(code) }, output, i + 1, 'reprocess', {})
+  }
+  assert.deepEqual(readReplies(output).map(item => item.error), ['interrupted', 'source_changed', 'operation_failed'])
+})
+
 test('replyRpc forwards extraction failures without exposing provider diagnostics', async () => {
   const output = new PassThrough()
   const codes = ['invalid_command', 'invalid_budget', 'invalid_answer', 'reader_failed', 'stale_source', 'source_incomplete']
