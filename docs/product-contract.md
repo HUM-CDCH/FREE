@@ -49,6 +49,30 @@ and exact output byte alignment. Missing inputs leave the corresponding
 judgment unavailable. Checks are independent of researcher decisions and
 their absence cannot invalidate an extraction.
 
+Desktop queues imports and document reprocessing in one local conversion
+queue. Estimates use the page count of the staged or stored PDF and include
+earlier work across projects. A failed count must not block import. Counts
+for staged files and conversion timings used for estimates stay in memory.
+Reprocessing binds the request key to the project, document, current source
+revision and conversion settings. Only a successful conversion of that
+revision may publish its successor. Publication and queue completion commit
+together. Existing extraction pins and results remain usable. Interrupted
+work requires explicit retry.
+
+With explicit consent for the session, new reader attempts may use an
+installed system Tesseract 5 and four SHA-256 verified language files to
+locate words on scans. This passes only local page crops to Tesseract.
+Only unambiguous matches may narrow highlight geometry. On failure the
+original block remains. Placement cannot edit the transcription, values,
+source anchors or previously published snapshots.
+
+During supported HTTP field calls with replay keys v3, Desktop can show
+a read-only preview scoped to the current running attempt and selection.
+The writer screens partial text before projection and projected fields
+before display. Only completed source selections resolve to pinned text.
+Previews remain in memory. Replay, review and export use committed data.
+An interrupted stream cannot trigger automatic inference replay.
+
 Desktop asks for confirmation of the model destination and selected PDF
 revisions before a Batch Schema Suggestion or a retry. The selection covers
 1–50 Source Documents. Retry uses the same revisions. An interrupted attempt

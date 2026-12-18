@@ -92,7 +92,7 @@ and eager auth-epoch/account pinning across queued jobs and continuation
 tokens), **OpenAI compatible**, and **vLLM** (with `enable_thinking: false`
 and NuExtract template-generation protocol on Schema Suggestion). Use HTTPS for
 any remote key (loopback HTTP is permitted for local servers). Named
-connections are decoupled from model selection and persisted in SQLite v8
+connections are decoupled from model selection and persisted in SQLite v9
 (`connection` + `route`), allowing separate **Interaction** (Chat), **Schema
 Suggestion**, **Extraction Fields**, and **Extraction Reasoning** routes with
 realistic per-model token limits and saved **Advanced** extraction settings in
@@ -184,7 +184,7 @@ Open any PDF to work in the same docked right rail as the web Studio:
   entries.
 - **Durable results, review, history & comparison**: Desktop shares the Studio
   `DurableResults`, `DocumentMarkdown`, `DocumentHistory`, `ValueHistory`, and
-  `ExtractionCompareView` workspace components backed by the local SQLite v8
+  `ExtractionCompareView` workspace components backed by the local SQLite v9
   archive and `parsed_document.v2` projection (including incomplete-page
   `completed_with_warnings` diagnostics).
   - **Mid-run input changes (`Change inputs`)**: pause an extraction to edit its
@@ -213,6 +213,11 @@ Open any PDF to work in the same docked right rail as the web Studio:
     bytes with SHA-256 inside `<profile>/ingestions/<id>.pdf` at enqueue time so
     external host paths never enter SQLite) with per-file page layout
     (`single` / `spread`, splitting 1-bit scanned two-page spreads).
+    When the page count is available, the project shows the estimated finish
+    time including earlier PDFs in the local queue. A count failure leaves the
+    estimate blank and the import continues. The initial estimate uses 20 seconds
+    per PDF plus 6.3 seconds per page. After three successful conversions, Desktop
+    uses the median per-page cost from up to 50 recent conversions in this session.
   - **Value & document history**: inspect up to the 100 most recent extractions of a document across
     source revisions (**Document history**), compare extractions side by side,
     and trace whole-value decisions across runs (**Value history**, per ADR 0049).
@@ -220,6 +225,12 @@ Open any PDF to work in the same docked right rail as the web Studio:
     **Evidence**, and **Disagreements** sheets, NFKC formula-injection
     protection, and 32,000-character Excel cell truncation), and nested JSON
     exports share `packages/extraction-result-export` with Studio Web.
+
+While a supported HTTP model fills in fields, Results can show a read-only
+preview. Text grows as the model writes, and a source selection appears as
+text once it is complete. These previews are temporary. Review and export use
+saved results. CLI models, older replay keys and servers returning a single
+JSON reply continue to show progress without partial fields.
 
 Select a value or a cell to inspect the supporting passage across both the
 parsed Markdown view and the PDF viewer (with intermediate value-mark boxes
@@ -233,6 +244,15 @@ cell by cell, or a whole-field decision in Results can replace cell decisions
 directly (matching web Studio). In a field containing both a table and other
 data, use a whole-field decision to finish the review. Open the results and decisions header to read or export an
 earlier version.
+
+For more precise highlights on scanned pages, open **PDF models** and select
+**Verify and enable word highlights**. This optional setting applies to new
+reader attempts for this session. It requires a system installation of
+Tesseract 5 and the verified English, Danish, German and French
+`tessdata_fast` files. FREE downloads nothing for this option. It checks the
+language files locally and sends a crop to the local program. If the check or
+the match fails, the original block stays highlighted. Existing snapshots
+keep their highlights.
 
 ### Extraction, timing and review
 
@@ -328,9 +348,13 @@ apps/desktop/python/.venv/Scripts/python.exe apps/desktop/test/measure_vram.py -
 Select **Local OCR** for scans and choose the **OCR model** if you want to override
 the active default for that import or reprocess. If **Local OCR** is off, FREE
 identifies unread pages on the project page. Choose **Reprocess** with **Local
-OCR** enabled to create a new source revision using the active OCR engine;
-earlier jobs keep their own PDF and evidence. A compatible accelerator is used
-only if the installed runtime supports it.
+OCR** enabled to queue a new source revision using the selected OCR engine.
+You can keep working with the previous revision while Desktop reads the PDF.
+The project shows progress in the import queue and refreshes on completion.
+If reading fails or is interrupted, the previous revision remains available.
+Choose **Retry** while that revision is still current, or dismiss the error.
+Earlier extractions keep their own PDF revision and evidence. A compatible
+accelerator is used only if the installed runtime supports it.
 
 Optional **CUDA** acceleration (**Download CUDA** in **PDF models**, or selectable
 in the **Setup wizard**) appears only on Windows and Linux x64 builds that include
