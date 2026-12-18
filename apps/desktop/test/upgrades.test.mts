@@ -1718,32 +1718,37 @@ test('Round 17 scrubbing catches RFC 3986 parens/apostrophes (#2), explicit-port
   )
   db.close()
 
-  // Open via vault.access (triggers v3→v4 migration + returns scrubbedKeyringAccounts to open callback!).
+  // Open via vault.access (deletes remembered keyring accounts BEFORE v3→v4 migration commits!).
   let migratedQ!: Queue
   let migratedReviews!: Reviews
-  let cleanupPromise: Promise<void> = Promise.resolve()
-  let receivedScrubbedAccounts: string[] = []
-  const app = access(root, (openedDb, profile, scrubbedAccounts) => {
-    receivedScrubbedAccounts = scrubbedAccounts
-    migratedQ = new Queue(openedDb)
-    migratedReviews = new Reviews(migratedQ)
-    const lib = new Library(migratedQ, profile, parse)
-    const conns = new Connections(migratedQ, profile, async (_svc, account) => ({
-      async getPassword() { return mockKeyring.get(account) ?? null },
-      async setPassword(v: string) { mockKeyring.set(account, v) },
-      async deleteCredential() { return mockKeyring.delete(account) },
-    }))
-    cleanupPromise = conns.deleteKeyringAccounts(scrubbedAccounts)
-    const eng = new Engine(migratedQ, lib, async () => { throw Error('unused') })
-    const ws = new Workspace(migratedQ, lib, conns, eng, migratedReviews, async () => {}, render, async () => ({ ready: true }))
-    return (method, params) => (method === 'prepareExit' ? Promise.resolve(false) : ws.call(method, params))
-  })
+  const deletedAccts: string[] = []
+  const app = access(
+    root,
+    (openedDb, profile) => {
+      migratedQ = new Queue(openedDb)
+      migratedReviews = new Reviews(migratedQ)
+      const lib = new Library(migratedQ, profile, parse)
+      const conns = new Connections(migratedQ, profile, async (_svc, account) => ({
+        async getPassword() { return mockKeyring.get(account) ?? null },
+        async setPassword(v: string) { mockKeyring.set(account, v) },
+        async deleteCredential() { return mockKeyring.delete(account) },
+      }))
+      const eng = new Engine(migratedQ, lib, async () => { throw Error('unused') })
+      const ws = new Workspace(migratedQ, lib, conns, eng, migratedReviews, async () => {}, render, async () => ({ ready: true }))
+      return (method, params) => (method === 'prepareExit' ? Promise.resolve(false) : ws.call(method, params))
+    },
+    {
+      deleteKeyringAccount: async (account) => {
+        deletedAccts.push(account)
+        mockKeyring.delete(account)
+      },
+    },
+  )
   live = app
-  await cleanupPromise
   assert.equal((await app.call('archive', {})).recovery, false)
 
-  // #6: Remembered keychain entry for https://auth.openai.com:8443/v1 MUST be deleted on migration!
-  assert.deepEqual(receivedScrubbedAccounts, [expectedKeyringAcct])
+  // #6: Remembered keychain entry for https://auth.openai.com:8443/v1 MUST be deleted before migration commits!
+  assert.deepEqual(deletedAccts, [expectedKeyringAcct])
   assert.equal(mockKeyring.has(expectedKeyringAcct), false, 'remembered OS keychain entry MUST NOT be orphaned after scrubbing (#6)')
 
   // #5: Workspace.state() loads cleanly (no invalid_connection!), with redacted inert baseUrl!
@@ -1780,27 +1785,211 @@ test('Round 17 scrubbing catches RFC 3986 parens/apostrophes (#2), explicit-port
   rawDb.prepare('INSERT INTO connection VALUES(?,?,?,?)').run(root, v4LegacyTarget.id, JSON.stringify(v4LegacyTarget), 'active')
   rawDb.close()
 
-  let v4Cleanup: Promise<void> = Promise.resolve()
-  let v4Scrubbed: string[] = []
-  const app2 = access(root, (openedDb, profile, scrubbedAccounts) => {
-    v4Scrubbed = scrubbedAccounts
-    const q2 = new Queue(openedDb)
-    const lib2 = new Library(q2, profile, parse)
-    const conns2 = new Connections(q2, profile, async (_svc, account) => ({
-      async getPassword() { return mockKeyring.get(account) ?? null },
-      async setPassword(v: string) { mockKeyring.set(account, v) },
-      async deleteCredential() { return mockKeyring.delete(account) },
-    }))
-    v4Cleanup = conns2.deleteKeyringAccounts(scrubbedAccounts)
-    const ws2 = new Workspace(q2, lib2, conns2, new Engine(q2, lib2, async () => { throw Error('unused') }), new Reviews(q2), async () => {}, render, async () => ({ ready: true }))
-    return (method, params) => (method === 'prepareExit' ? Promise.resolve(false) : ws2.call(method, params))
-  })
+  const v4Deleted: string[] = []
+  const app2 = access(
+    root,
+    (openedDb, profile) => {
+      const q2 = new Queue(openedDb)
+      const lib2 = new Library(q2, profile, parse)
+      const conns2 = new Connections(q2, profile, async (_svc, account) => ({
+        async getPassword() { return mockKeyring.get(account) ?? null },
+        async setPassword(v: string) { mockKeyring.set(account, v) },
+        async deleteCredential() { return mockKeyring.delete(account) },
+      }))
+      const ws2 = new Workspace(q2, lib2, conns2, new Engine(q2, lib2, async () => { throw Error('unused') }), new Reviews(q2), async () => {}, render, async () => ({ ready: true }))
+      return (method, params) => (method === 'prepareExit' ? Promise.resolve(false) : ws2.call(method, params))
+    },
+    {
+      deleteKeyringAccount: async (account) => {
+        v4Deleted.push(account)
+        mockKeyring.delete(account)
+      },
+    },
+  )
   live = app2
-  await v4Cleanup
-  assert.deepEqual(v4Scrubbed, [v4Acct])
+  assert.equal((await app2.call('archive', {})).recovery, false)
+  assert.deepEqual(v4Deleted, [v4Acct])
   assert.equal(mockKeyring.has(v4Acct), false, 'already-v4 archive repair MUST also clean up remembered keychain entry (#5, #6)')
   const state2 = await app2.call('state', { projectId: p.id }) as any
   assert.equal(state2.connections.length, 0)
   app2.close()
   live = undefined
+})
+
+test('Round 18: existing v4 archives scrub newly recognized auth URLs (#2), OAuth URLs with parens/apostrophes redact in full (#3), and locked keychain fails closed before rewriting SQLite (#4)', async (t) => {
+  // --- Part A (#2 & #3): Already-v4 archive with apostrophe credential URL in project.name & project_chat
+  // AND OAuth URL with parentheses/apostrophes in query parameters (NO auth.openai.com connection/selection rows!) ---
+  const v4 = fixture(t)
+  const v4Root = v4.root
+  const p = v4.lib.create('Clean')
+  const apostropheCred = "https://O'Neil:example@example.org/doc"
+  const oauthParensUrl = 'https://auth.openai.com/oauth/authorize?label=(test)&state=PRIVATE'
+  const oauthApostropheUrl = "https://auth.openai.com/oauth/authorize?user=O'Neil&state=PRIVATE2"
+  const credQueryUrl = "https://reader:p(ass)@example.org/file?label=(test)&state=PRIVATE3"
+  v4.db.prepare('UPDATE project SET name=? WHERE id=?').run(
+    `Study ${apostropheCred} | ${oauthParensUrl} | ${oauthApostropheUrl} | ${credQueryUrl}`,
+    p.id,
+  )
+  const chatStore = new ProjectChatStore(v4.q)
+  chatStore.append(p.id, { kind: 'message', role: 'user', text: 'Keep this clean question' })
+  v4.db.prepare('INSERT INTO project_chat(id,projectId,entry,createdAt) VALUES(?,?,?,?)').run(
+    randomUUID(),
+    p.id,
+    JSON.stringify({ kind: 'message', role: 'user', text: `Leaked ${apostropheCred} and ${oauthParensUrl}` }),
+    new Date().toISOString(),
+  )
+  v4.db.close()
+
+  const openWs = (openedDb: DatabaseSync, profile: string) => {
+    const q = new Queue(openedDb)
+    const lib = new Library(q, profile, v4.parse)
+    const conns = new Connections(q, profile, async () => ({
+      async getPassword() { return null },
+      async setPassword() {},
+      async deleteCredential() { return false },
+    }))
+    const ws = new Workspace(q, lib, conns, new Engine(q, lib, async () => { throw Error('unused') }), new Reviews(q), async () => {}, render, async () => ({ ready: true }))
+    return (method: string, params: unknown) => (method === 'prepareExit' ? Promise.resolve(false) : ws.call(method, params))
+  }
+
+  // Backup before reopen MUST also scrub #3 completely!
+  const reopenedDb = new DatabaseSync(join(v4Root, 'archive.sqlite'))
+  const backupDir = join(dirname(v4Root), 'r18-backup-' + randomUUID())
+  backup(reopenedDb, v4Root, backupDir)
+  reopenedDb.close()
+  const backupBytes = readFileSync(join(backupDir, 'archive.sqlite'))
+  for (const secret of ["O'Neil", 'PRIVATE', 'PRIVATE2', 'PRIVATE3', '&state=', 'p(ass)', 'auth.openai.com']) {
+    assert.equal(backupBytes.includes(secret), false, `backup archive MUST NOT leak ${secret} (#3)`)
+  }
+
+  // Reopen existing v4 archive via vault.access -> #2 scans all v4 tables and scrubs cleanly!
+  const v4App = access(v4Root, openWs)
+  t.after(() => v4App.close())
+  assert.equal((await v4App.call('archive', {})).recovery, false)
+  const v4State = await v4App.call('state', { projectId: p.id }) as any
+  assert.match(
+    v4State.projects[0].name,
+    /^Study \[redacted-url:[0-9a-f]{8}\] \| \[redacted-url:[0-9a-f]{8}\] \| \[redacted-url:[0-9a-f]{8}\] \| \[redacted-url:[0-9a-f]{8}\]$/,
+    'all 4 auth/OAuth URLs including parens & apostrophes MUST be redacted in full without leaking &state=PRIVATE (#2, #3)',
+  )
+  const chatEntries = await v4App.call('listProjectChat', { projectId: p.id }) as any[]
+  assert.equal(chatEntries.length, 1, 'tainted v4 project_chat entry deleted while clean entry preserved (#2)')
+  assert.equal(chatEntries[0].entry.text, 'Keep this clean question')
+  v4App.close()
+
+  const scrubbedV4Bytes = readFileSync(join(v4Root, 'archive.sqlite'))
+  for (const secret of ["O'Neil", 'PRIVATE', 'PRIVATE2', 'PRIVATE3', '&state=', 'p(ass)', 'auth.openai.com']) {
+    assert.equal(scrubbedV4Bytes.includes(secret), false, `v4 active archive MUST NOT retain ${secret} (#2, #3)`)
+  }
+
+  // --- Part B (#4): Transient locked keychain during v3→v4 migration AND legacy v4 repair ---
+  const legacy = legacyFixture(t, 3)
+  const legacyRoot = legacy.root
+  const lp = legacy.createProject('Locked Keychain Study')
+  const legacyTarget = {
+    id: randomUUID(),
+    provider: 'openai-compatible' as const,
+    model: 'manual/legacy',
+    baseUrl: 'https://auth.openai.com:8443/v1',
+    contextTokens: 32768,
+    maxTokens: 8192,
+    credential: 'remembered' as const,
+  }
+  const acct = connectionKeyringAccount(legacyRoot, legacyTarget)
+  const keyring = new Map<string, string>([[acct, 'sk-must-not-orphan']])
+  let keychainLocked = true
+  legacy.db.exec(connectionsDdl)
+  legacy.db.prepare('INSERT INTO connection VALUES(?,?,?,?)').run(legacyRoot, legacyTarget.id, JSON.stringify(legacyTarget), 'active')
+  legacy.db.close()
+
+  const countAutoBackups = () => readdirSync(dirname(legacyRoot)).filter(n => n.startsWith('FREE-')).length
+  const backupsBefore = countAutoBackups()
+
+  // Direct migrate(db) without deleting the remembered keychain entry MUST fail closed with keyring_unavailable!
+  const directCheckDb = new DatabaseSync(join(legacyRoot, 'archive.sqlite'))
+  assert.throws(() => migrate(directCheckDb), /keyring_unavailable/)
+  assert.equal(ver(directCheckDb), 3, 'direct migrate failure MUST leave v3 untouched')
+  const untouchedRow = directCheckDb.prepare('SELECT target, state FROM connection WHERE id=?').get(legacyTarget.id) as any
+  assert.equal(JSON.parse(untouchedRow.target).baseUrl, legacyTarget.baseUrl)
+  assert.equal(untouchedRow.state, 'active')
+  directCheckDb.close()
+
+  // Opening via vault.access while keychain is locked -> recovery with keyring_unavailable, SQLite untouched, 0 automatic backups!
+  const lockedApp = access(legacyRoot, openWs, {
+    deleteKeyringAccount: async (account) => {
+      if (keychainLocked) throw Error('OS keychain is locked')
+      keyring.delete(account)
+    },
+  })
+  const lockedStatus = await lockedApp.call('archive', {}) as any
+  assert.equal(lockedStatus.recovery, true)
+  assert.equal(lockedStatus.error, 'keyring_unavailable')
+  const lockedReport = await lockedApp.call('report', {}) as string
+  assert.match(lockedReport, /Archive recovery\nError keyring_unavailable$/)
+  lockedApp.close()
+
+  assert.equal(countAutoBackups(), backupsBefore, 'locked keychain MUST NOT create redundant pre-upgrade backups')
+  assert.equal(keyring.has(acct), true, 'keychain entry still exists while locked')
+  const afterLockedDb = new DatabaseSync(join(legacyRoot, 'archive.sqlite'), { readOnly: true })
+  assert.equal(ver(afterLockedDb), 3, 'SQLite MUST stay at v3 until keychain deletion succeeds')
+  assert.equal(
+    JSON.parse((afterLockedDb.prepare('SELECT target FROM connection WHERE id=?').get(legacyTarget.id) as any).target).baseUrl,
+    legacyTarget.baseUrl,
+    'original baseUrl MUST stay intact so unlocking keychain can retry deletion (#4)',
+  )
+  afterLockedDb.close()
+
+  // Unlock keychain and reopen -> deletes credential FIRST, then migrates cleanly!
+  keychainLocked = false
+  const unlockedApp = access(legacyRoot, openWs, {
+    deleteKeyringAccount: async (account) => {
+      if (keychainLocked) throw Error('OS keychain is locked')
+      keyring.delete(account)
+    },
+  })
+  t.after(() => unlockedApp.close())
+  assert.equal((await unlockedApp.call('archive', {})).recovery, false)
+  assert.equal(keyring.has(acct), false, 'unlocked retry MUST delete original keychain credential (#4)')
+  const migratedState = await unlockedApp.call('state', { projectId: lp.id }) as any
+  assert.equal(migratedState.connections.length, 0)
+  unlockedApp.close()
+
+  const finalV3MigratedBytes = readFileSync(join(legacyRoot, 'archive.sqlite'))
+  assert.equal(finalV3MigratedBytes.includes('auth.openai.com'), false)
+
+  // Repeat locked -> unlocked retry for an already-v4 archive repair!
+  const v4Target = { ...legacyTarget, id: randomUUID() }
+  const v4Acct = connectionKeyringAccount(legacyRoot, v4Target)
+  keyring.set(v4Acct, 'sk-v4-must-not-orphan')
+  const injectDb = new DatabaseSync(join(legacyRoot, 'archive.sqlite'))
+  injectDb.prepare('INSERT INTO connection VALUES(?,?,?,?)').run(legacyRoot, v4Target.id, JSON.stringify(v4Target), 'active')
+  injectDb.close()
+
+  keychainLocked = true
+  const lockedV4App = access(legacyRoot, openWs, {
+    deleteKeyringAccount: async (account) => {
+      if (keychainLocked) throw Error('OS keychain is locked')
+      keyring.delete(account)
+    },
+  })
+  const lockedV4Status = await lockedV4App.call('archive', {}) as any
+  assert.equal(lockedV4Status.recovery, true)
+  assert.equal(lockedV4Status.error, 'keyring_unavailable')
+  lockedV4App.close()
+  assert.equal(keyring.has(v4Acct), true)
+
+  keychainLocked = false
+  const unlockedV4App = access(legacyRoot, openWs, {
+    deleteKeyringAccount: async (account) => {
+      if (keychainLocked) throw Error('OS keychain is locked')
+      keyring.delete(account)
+    },
+  })
+  t.after(() => unlockedV4App.close())
+  assert.equal((await unlockedV4App.call('archive', {})).recovery, false)
+  assert.equal(keyring.has(v4Acct), false, 'unlocked v4 retry MUST delete remembered keychain credential (#4)')
+  const v4RepairedState = await unlockedV4App.call('state', { projectId: lp.id }) as any
+  assert.equal(v4RepairedState.connections.length, 0)
+  unlockedV4App.close()
+  assert.equal(readFileSync(join(legacyRoot, 'archive.sqlite')).includes('auth.openai.com'), false)
 })

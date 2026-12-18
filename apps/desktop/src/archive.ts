@@ -28,8 +28,15 @@ const LEGACY_PROVIDER_LABELS: Record<string, string> = {
   'openai-compatible': 'OpenAI compatible',
 }
 const STEP_LABEL_LIMIT = 500
-const CODEX_AUTH_URL_RE_G = /https?:(?:\\?\/){2}auth\.openai\.com(?::\d+)?\\?\/(?:oauth\b|codex\\?\/device\b)[^\s"'`<>)}]*/gi
-const CREDENTIAL_URL_RE_G = /https?:(?:\\?\/){2}[^\s/@?#\\"`<>{}[\]]+(?::[^\s/@?#\\"`<>{}[\]]*)?@[^\s"'`<>)}]*/gi
+const URL_TAIL_SRC = '(?:\\\\/|\\\\u00(?:2[13-9a-f]|3[0-9abdf]|4[0-9a-f]|5[0-9aef]|6[1-9a-f]|7[0-9ace])|[^\\s"`<>{}[\\]\\\\])*'
+const CODEX_AUTH_URL_RE_G = new RegExp(
+  'https?:(?:\\\\?/){2}auth\\.openai\\.com(?::\\d+)?\\\\?/(?:oauth\\b|codex\\\\?/device\\b)' + URL_TAIL_SRC,
+  'gi',
+)
+const CREDENTIAL_URL_RE_G = new RegExp(
+  'https?:(?:\\\\?/){2}[^\\s/@?#\\\\"`<>{}[\\]]+(?::[^\\s/@?#\\\\"`<>{}[\\]]*)?@' + URL_TAIL_SRC,
+  'gi',
+)
 
 function isDisallowedAuthBaseUrl(base: string): boolean {
   if (!base) return false
@@ -813,7 +820,131 @@ function scrubCheckpointsAndParts(
   return true
 }
 
-function scrubArchiveAuthUrls(db: DatabaseSync, scrubbedRememberedAccounts?: string[]): boolean {
+function collectScrubbedKeyringAccounts(db: DatabaseSync): string[] {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='connection'").get()) {
+    return []
+  }
+  const accounts = new Set<string>()
+  for (const row of db.prepare("SELECT profile,id,target,state FROM connection WHERE state<>'forgotten'").iterate()) {
+    const rawTarget = String(row.target)
+    if (!mightContainAuthUrlRaw(rawTarget) && !rawTarget.toLowerCase().includes('auth.openai.com')) continue
+    try {
+      const parsedTarget = JSON.parse(rawTarget) as Record<string, unknown>
+      const base = typeof parsedTarget.baseUrl === 'string' ? parsedTarget.baseUrl : ''
+      const badBase = isDisallowedAuthBaseUrl(base)
+      if (!badBase && !unknownContainsAuthUrl(parsedTarget)) continue
+      if (
+        parsedTarget.credential === 'remembered' &&
+        typeof parsedTarget.id === 'string' &&
+        typeof parsedTarget.provider === 'string' &&
+        typeof parsedTarget.baseUrl === 'string' &&
+        typeof parsedTarget.model === 'string'
+      ) {
+        accounts.add(
+          connectionKeyringAccount(String(row.profile), {
+            id: parsedTarget.id,
+            provider: parsedTarget.provider,
+            baseUrl: parsedTarget.baseUrl,
+            model: parsedTarget.model,
+          }),
+        )
+      }
+    } catch { /* leave unparseable connection row untouched */ }
+  }
+  return [...accounts]
+}
+
+function authCandidateSql(col: string, checkAuthHost = false): string {
+  return `(instr(${col},'://')>0 OR instr(${col},'\\/')>0 OR instr(${col},'\\u00')>0 OR instr(${col},'\\U00')>0${
+    checkAuthHost ? ` OR instr(lower(${col}),'auth.openai.com')>0` : ''
+  })`
+}
+
+function rawJsonContainsAuthUrl(raw: string): boolean {
+  if (!mightContainAuthUrlRaw(raw)) return false
+  try {
+    return unknownContainsAuthUrl(JSON.parse(raw))
+  } catch {
+    return containsAuthUrl(raw)
+  }
+}
+
+function v4ArchiveNeedsAuthScrub(db: DatabaseSync): boolean {
+  const tableNames = new Set(
+    db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(r => String(r.name)),
+  )
+  if (tableNames.has('project')) {
+    for (const row of db.prepare(`SELECT name FROM project WHERE ${authCandidateSql('name')}`).iterate()) {
+      if (containsAuthUrl(String(row.name))) return true
+    }
+  }
+  if (tableNames.has('extraction_schema')) {
+    for (const row of db.prepare(`SELECT name FROM extraction_schema WHERE ${authCandidateSql('name')}`).iterate()) {
+      if (containsAuthUrl(String(row.name))) return true
+    }
+  }
+  if (tableNames.has('schema_revision')) {
+    for (const row of db.prepare(
+      `SELECT definition,summary,sourceCoverage FROM schema_revision WHERE ${authCandidateSql('definition')} OR ${authCandidateSql('summary')} OR (sourceCoverage IS NOT NULL AND ${authCandidateSql('sourceCoverage')})`,
+    ).iterate()) {
+      if (rawJsonContainsAuthUrl(String(row.definition))) return true
+      if (containsAuthUrl(String(row.summary))) return true
+      if (row.sourceCoverage != null && rawJsonContainsAuthUrl(String(row.sourceCoverage))) return true
+    }
+  }
+  if (tableNames.has('connection')) {
+    for (const row of db.prepare(`SELECT target FROM connection WHERE ${authCandidateSql('target', true)}`).iterate()) {
+      const raw = String(row.target)
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>
+        const base = typeof parsed.baseUrl === 'string' ? parsed.baseUrl : ''
+        if (isDisallowedAuthBaseUrl(base) || unknownContainsAuthUrl(parsed)) return true
+      } catch { /* ignore unparseable row */ }
+    }
+  }
+  if (tableNames.has('project_chat')) {
+    for (const row of db.prepare(`SELECT entry FROM project_chat WHERE ${authCandidateSql('entry')}`).iterate()) {
+      if (rawJsonContainsAuthUrl(String(row.entry))) return true
+    }
+  }
+  if (tableNames.has('selection')) {
+    for (const row of db.prepare(`SELECT inputs FROM selection WHERE ${authCandidateSql('inputs', true)}`).iterate()) {
+      const raw = String(row.inputs)
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>
+        const targetObj = parsed.target && typeof parsed.target === 'object' && !Array.isArray(parsed.target)
+          ? (parsed.target as Record<string, unknown>)
+          : null
+        const targetBase = targetObj && typeof targetObj.baseUrl === 'string' ? targetObj.baseUrl : ''
+        if (isDisallowedAuthBaseUrl(targetBase) || unknownContainsAuthUrl(parsed)) return true
+      } catch { /* ignore unparseable row */ }
+    }
+  }
+  if (tableNames.has('checkpoint')) {
+    for (const row of db.prepare(`SELECT header FROM checkpoint WHERE ${authCandidateSql('header')}`).iterate()) {
+      if (rawJsonContainsAuthUrl(String(row.header))) return true
+    }
+  }
+  if (tableNames.has('part')) {
+    for (const row of db.prepare(`SELECT body FROM part WHERE ${authCandidateSql('body')}`).iterate()) {
+      if (rawJsonContainsAuthUrl(String(row.body))) return true
+    }
+  }
+  if (tableNames.has('correction')) {
+    for (const row of db.prepare(
+      `SELECT slot,decision FROM correction WHERE ${authCandidateSql('slot')} OR ${authCandidateSql('decision')}`,
+    ).iterate()) {
+      if (rawJsonContainsAuthUrl(String(row.slot)) || rawJsonContainsAuthUrl(String(row.decision))) return true
+    }
+  }
+  return false
+}
+
+function scrubArchiveAuthUrls(
+  db: DatabaseSync,
+  scrubbedRememberedAccounts?: string[],
+  verifiedDeletedKeyringAccounts?: ReadonlySet<string>,
+): boolean {
   let modified = false
   const taintedJobs = new Set<string>()
   const tableNames = new Set(
@@ -920,10 +1051,9 @@ function scrubArchiveAuthUrls(db: DatabaseSync, scrubbedRememberedAccounts?: str
         const base = typeof parsedTarget.baseUrl === 'string' ? parsedTarget.baseUrl : ''
         const badBase = isDisallowedAuthBaseUrl(base)
         if (!badBase && !unknownContainsAuthUrl(parsedTarget)) continue
-        // Capture the original OS keychain account identifier in memory BEFORE rewriting baseUrl so startup
-        // can remove any remembered credential without persisting the auth URL in SQLite (#6).
+        // Verify the original OS keychain entry was already deleted before rewriting baseUrl so a
+        // locked/unavailable OS keychain never leaves an orphaned credential after migration commits.
         if (
-          scrubbedRememberedAccounts &&
           String(row.state) !== 'forgotten' &&
           parsedTarget.credential === 'remembered' &&
           typeof parsedTarget.id === 'string' &&
@@ -931,14 +1061,16 @@ function scrubArchiveAuthUrls(db: DatabaseSync, scrubbedRememberedAccounts?: str
           typeof parsedTarget.baseUrl === 'string' &&
           typeof parsedTarget.model === 'string'
         ) {
-          scrubbedRememberedAccounts.push(
-            connectionKeyringAccount(String(row.profile), {
-              id: parsedTarget.id,
-              provider: parsedTarget.provider,
-              baseUrl: parsedTarget.baseUrl,
-              model: parsedTarget.model,
-            }),
-          )
+          const account = connectionKeyringAccount(String(row.profile), {
+            id: parsedTarget.id,
+            provider: parsedTarget.provider,
+            baseUrl: parsedTarget.baseUrl,
+            model: parsedTarget.model,
+          })
+          if (verifiedDeletedKeyringAccounts && !verifiedDeletedKeyringAccounts.has(account)) {
+            throw new ArchiveError('keyring_unavailable')
+          }
+          scrubbedRememberedAccounts?.push(account)
         }
         if (badBase) parsedTarget.baseUrl = 'https://redacted.invalid'
         const scrubbed = scrubUnknownStringsAuthUrls(parsedTarget).value
@@ -1370,41 +1502,75 @@ function assets(rows: ReturnType<typeof check>['rows'], source: string, destinat
   }
 }
 
-export function migrate(db: DatabaseSync): { scrubbedKeyringAccounts: string[] } {
-  try {
-    if (db.isTransaction) invalid()
-    const { version, initialized, rows } = check(db, 'open')
-    const path = db.location()
-    if (path) {
-      const root = location(dirname(path))
-      const database = lstatSync(path)
-      if (!database.isFile() || database.nlink !== 1) invalid()
-      // A missing database beside old files is not a new profile. Reconcile would delete them.
-      const directories = ['pdfs', 'runs', 'staging']
-      if (!initialized && readdirSync(root).some(name =>
-        name !== basename(path) && name !== 'archive.lock' && !directories.includes(name))) invalid()
-      for (const name of directories) {
-        const dir = join(root, name), stat = lstatSync(dir, { throwIfNoEntry: false })
-        if (stat && (!stat.isDirectory() || !initialized && readdirSync(dir).length)) invalid()
-      }
-      if (version !== CURRENT_VERSION) assets(rows, root)
+export type MigrateOptions = {
+  deletedKeyringAccounts?: ReadonlySet<string>
+  deleteKeyringAccount?: (account: string) => void
+}
+
+function preflightMigrate(db: DatabaseSync) {
+  if (db.isTransaction) invalid()
+  const { version, initialized, rows } = check(db, 'open')
+  const path = db.location()
+  if (path) {
+    const root = location(dirname(path))
+    const database = lstatSync(path)
+    if (!database.isFile() || database.nlink !== 1) invalid()
+    // A missing database beside old files is not a new profile. Reconcile would delete them.
+    const directories = ['pdfs', 'runs', 'staging']
+    if (!initialized && readdirSync(root).some(name =>
+      name !== basename(path) && name !== 'archive.lock' && !directories.includes(name))) invalid()
+    for (const name of directories) {
+      const dir = join(root, name), stat = lstatSync(dir, { throwIfNoEntry: false })
+      if (stat && (!stat.isDirectory() || !initialized && readdirSync(dir).length)) invalid()
     }
+    if (version !== CURRENT_VERSION) assets(rows, root)
+  }
+  return { version, initialized, rows }
+}
+
+/**
+ * Validates an archive read-only and returns any remembered OS keychain account identifiers
+ * whose DB rows will be scrubbed by `migrate()` so startup can delete them BEFORE committing.
+ */
+export function pendingScrubbedKeyringAccounts(db: DatabaseSync): string[] {
+  try {
+    preflightMigrate(db)
+    return collectScrubbedKeyringAccounts(db)
+  } catch (error) {
+    throw error instanceof ArchiveError ? error : Error('migration_failed')
+  }
+}
+
+export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedKeyringAccounts: string[] } {
+  try {
+    const { version, initialized } = preflightMigrate(db)
     const scrubbedKeyringAccounts: string[] = []
+    const needsV4Scrub = version === CURRENT_VERSION ? v4ArchiveNeedsAuthScrub(db) : true
+    if (version === CURRENT_VERSION && !needsV4Scrub) {
+      return { scrubbedKeyringAccounts }
+    }
+    const pendingKeyring = collectScrubbedKeyringAccounts(db)
+    const verifiedDeleted = new Set<string>(options?.deletedKeyringAccounts ?? [])
+    for (const account of pendingKeyring) {
+      if (verifiedDeleted.has(account)) continue
+      if (options?.deleteKeyringAccount) {
+        try {
+          options.deleteKeyringAccount(account)
+          verifiedDeleted.add(account)
+        } catch {
+          throw new ArchiveError('keyring_unavailable')
+        }
+      } else {
+        throw new ArchiveError('keyring_unavailable')
+      }
+    }
     if (version === CURRENT_VERSION) {
-      // Repair any legacy v4 archive that persisted a disallowed auth.openai.com connection or selection baseUrl (#5, #6).
-      const hasLegacyAuthConn =
-        Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='connection'").get()) &&
-        Boolean(db.prepare("SELECT 1 FROM connection WHERE lower(target) LIKE '%auth.openai.com%' LIMIT 1").get())
-      const hasLegacyAuthSel =
-        Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='selection'").get()) &&
-        Boolean(db.prepare("SELECT 1 FROM selection WHERE lower(inputs) LIKE '%auth.openai.com%' LIMIT 1").get())
-      if (!hasLegacyAuthConn && !hasLegacyAuthSel) return { scrubbedKeyringAccounts }
       db.exec('PRAGMA secure_delete=ON')
       let modified = false
       try {
         db.exec('BEGIN IMMEDIATE')
         if (!db.isTransaction) invalid()
-        modified = scrubArchiveAuthUrls(db, scrubbedKeyringAccounts)
+        modified = scrubArchiveAuthUrls(db, scrubbedKeyringAccounts, verifiedDeleted)
         if (modified) verifyCheckpoints(db)
         db.exec('COMMIT')
         if (db.isTransaction) invalid()
@@ -1578,7 +1744,7 @@ export function migrate(db: DatabaseSync): { scrubbedKeyringAccounts: string[] }
 
         // Scrub legacy auth URLs deterministically across every remaining table
         // (project, extraction_schema, connection, selection, part/checkpoint, correction, project_chat).
-        if (scrubArchiveAuthUrls(db, scrubbedKeyringAccounts)) {
+        if (scrubArchiveAuthUrls(db, scrubbedKeyringAccounts, verifiedDeleted)) {
           needsVacuum = true
           verifyCheckpoints(db)
         }

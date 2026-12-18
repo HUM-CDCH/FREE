@@ -307,7 +307,8 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       if (option.action === 'dismiss') return
     }
     // Proposed changes set aside unsaid are discarded; with something said instead they wait, so a "yes" can save them.
-    if (card.key.startsWith('correct:') && option.action === 'dismiss' && !said) corrections?.discard()
+    // Never discard while an accepted correction batch is actively saving (non-cancellable).
+    if (card.key.startsWith('correct:') && option.action === 'dismiss' && !said && corrections?.busy !== 'saving') corrections?.discard()
     // The offered run answers one request: running, or setting it aside unsaid, ends it.
     if (card.key.startsWith('rerun-offer:') && !said) corrections?.dismissRerun?.()
     const act: Record<StepAction, () => void> = {
@@ -742,18 +743,19 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
       : option.picks ? { ...option, label: pickedLabel(option, count), disabled: option.disabled || !pickable(card, count) } : option)
   const review = card.key.startsWith('review:') && !onFold
   const dismiss = options.find(({ action }) => action === 'dismiss')
+  const dismissable = dismiss && !dismiss.disabled ? dismiss : undefined
   // A few plain choices stand side by side, as the review's do; a step that also says something, or offers more, lists them.
   const inline = review || (!onFold && !dismiss && options.length <= 3 && options.every((option) => !option.hint))
   return (
     <ChatStep title={card.title} detail={card.detail} question={card.question} notice={card.notice} busy={card.busy} error={card.error}
-      review={review} onFold={onFold} onDismiss={dismiss && (() => onChoose(dismiss))}
+      review={review} onFold={onFold} onDismiss={dismissable && (() => onChoose(dismissable))}
       onKeyDown={(event) => {
         // Typing goes to the field; only Esc still closes the step from there.
         if ((event.target as HTMLElement).matches('textarea, input') && event.key !== 'Escape') return
         const index = Number(event.key) - 1
         const escape = event.key === 'Escape'
-        const option = Number.isInteger(index) && index >= 0 ? options[index] : escape ? dismiss : undefined
-        if (!option) return
+        const option = Number.isInteger(index) && index >= 0 ? options[index] : escape ? dismissable : undefined
+        if (!option || option.disabled) return
         event.preventDefault()
         if (option.action === 'dismiss' && !escape) onSay()
         else onChoose(option)

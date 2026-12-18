@@ -137,9 +137,9 @@ export function desktopSchemaChatTransport(options: {
   projectId: string
   getCurrentSchema: () => SavedSchemaDefinition | null
   hasExtraction: () => boolean
-  getChatTarget?: () => Target | undefined
-  getSchemaTarget?: () => Target | undefined
-  getExtractTarget?: () => Target | undefined
+  getChatTarget?: () => Target | null | undefined
+  getSchemaTarget?: () => Target | null | undefined
+  getExtractTarget?: () => Target | null | undefined
   projectChat?: ProjectChatTransport
   invoke?: DesktopInvoke
 }): SchemaChatTransport {
@@ -284,8 +284,8 @@ export function normalizeResultCorrectionProposal(
 
 export function desktopResultCorrectionsTransport(options: {
   projectId: string
-  getChatTarget?: () => Target | undefined
-  getSchemaTarget?: () => Target | undefined
+  getChatTarget?: () => Target | null | undefined
+  getSchemaTarget?: () => Target | null | undefined
   invoke?: DesktopInvoke
 }): ResultCorrectionsTransport {
   const invoke = options.invoke ?? call

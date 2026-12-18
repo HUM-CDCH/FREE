@@ -3,15 +3,22 @@ import { lstatSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFile
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
-import { backup, location, migrate, restore, validate } from './archive.ts'
+import { backup, location, migrate, pendingScrubbedKeyringAccounts, restore, validate } from './archive.ts'
+import { deleteKeyringAccount } from './connections.ts'
 import { flush } from './library.ts'
 import { report } from './report.ts'
 
 type Call = (method: string, params: unknown) => Promise<unknown>
+export type AccessOptions = {
+  deleteKeyringAccount?: (account: string) => Promise<void> | void
+}
 const empty = z.strictObject({})
 const name = z.string().regex(/^(?:original|archive-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/)
 const selector = z.strictObject({ active: name, former: name.optional() }).refine(v => v.active !== v.former)
-const safe = new Set(['unsupported_version','invalid_archive','migration_failed','backup_failed','restore_failed','archive_busy'])
+const safe = new Set([
+  'unsupported_version', 'invalid_archive', 'migration_failed',
+  'backup_failed', 'restore_failed', 'archive_busy', 'keyring_unavailable',
+])
 function code(error: unknown, fallback: string) {
   return error instanceof Error && safe.has(error.message) ? error.message : fallback
 }
@@ -22,12 +29,18 @@ function regular(file: string) {
   return stat
 }
 
-export function access(root: string, open: (db: DatabaseSync, profile: string, scrubbedKeyringAccounts: string[]) => Call) {
+export function access(
+  root: string,
+  open: (db: DatabaseSync, profile: string) => Call,
+  options?: AccessOptions,
+) {
   const marker = join(root, 'selector.json')
   const directory = (token: string) => token === 'original' ? root : join(root, token)
+  const removeKeyring = options?.deleteKeyringAccount ?? deleteKeyringAccount
   let current: z.infer<typeof selector> = { active: 'original' }
   let original: string | undefined, db: DatabaseSync | undefined, workspace: Call | undefined
-  let error: string | undefined, restart = false, moving = false, exiting = false, pending = 0
+  let error: string | undefined, restart = false, moving = false, exiting = false, closed = false, pending = 0
+  let ready: Promise<void> = Promise.resolve()
 
   function readSelector() {
     location(root)
@@ -47,7 +60,7 @@ export function access(root: string, open: (db: DatabaseSync, profile: string, s
   }
 
   // Never create a database in a selected archive. Only the original empty root may be new.
-  function connect(token: string, mode: 'active' | 'restore' | 'verify' = 'active') {
+  function openHandle(token: string, mode: 'active' | 'restore' | 'verify' = 'active') {
     const first = mode === 'active' && original === undefined, readOnly = mode === 'verify'
     const profile = directory(token), path = join(profile, 'archive.sqlite')
     if (!lstatSync(profile).isDirectory()) throw Error('invalid_archive')
@@ -65,19 +78,37 @@ export function access(root: string, open: (db: DatabaseSync, profile: string, s
     const handle = new DatabaseSync(path, { readOnly, defensive: true })
     try {
       handle.exec('PRAGMA trusted_schema=OFF')
-      let scrubbedKeyringAccounts: string[] = []
-      if (readOnly) validate(handle, profile)
+      if (!readOnly) {
+        const populated = handle.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()
+        if (!populated && !first) throw Error('invalid_archive')
+      }
+      return { handle, profile, readOnly }
+    } catch (reason) { handle.close(); throw reason }
+  }
+
+  function finalizeConnect(
+    handle: DatabaseSync,
+    profile: string,
+    mode: 'active' | 'restore' | 'verify',
+    deletedKeyringAccounts?: ReadonlySet<string>,
+  ) {
+    try {
+      if (mode === 'verify') validate(handle, profile)
       else {
         const version = handle.prepare('PRAGMA user_version').get()?.user_version
         const populated = handle.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()
-        if (!populated && !first) throw Error('invalid_archive')
         // A newly restored copy already has a verified backup at its source.
         if (mode === 'active' && populated && (version === 0 || version === 1 || version === 2 || version === 3))
           backup(handle, profile, join(dirname(root), 'FREE-' + randomUUID()))
-        scrubbedKeyringAccounts = migrate(handle).scrubbedKeyringAccounts
+        migrate(handle, deletedKeyringAccounts ? { deletedKeyringAccounts } : undefined)
       }
-      return { db: handle, scrubbedKeyringAccounts }
+      return handle
     } catch (reason) { handle.close(); throw reason }
+  }
+
+  function connect(token: string, mode: 'active' | 'restore' | 'verify' = 'active', deletedKeyringAccounts?: ReadonlySet<string>) {
+    const { handle, profile } = openHandle(token, mode)
+    return finalizeConnect(handle, profile, mode, deletedKeyringAccounts)
   }
 
   try {
@@ -87,11 +118,50 @@ export function access(root: string, open: (db: DatabaseSync, profile: string, s
       if (JSON.stringify(parsed) !== original) throw Error('invalid_archive')
       current = parsed
     }
-    const opened = connect(current.active)
-    db = opened.db
-    workspace = open(db, directory(current.active), opened.scrubbedKeyringAccounts)
+    const opened = openHandle(current.active, 'active')
+    let pendingKeyring: string[]
+    try {
+      pendingKeyring = pendingScrubbedKeyringAccounts(opened.handle)
+    } catch (reason) {
+      opened.handle.close()
+      throw reason
+    }
+    if (pendingKeyring.length === 0) {
+      db = finalizeConnect(opened.handle, opened.profile, 'active')
+      workspace = open(db, opened.profile)
+    } else {
+      // Delete remembered OS keychain entries for disallowed auth connections BEFORE backup/migrate
+      // modifies SQLite so a locked keychain never orphans credentials (#4).
+      opened.handle.close()
+      const activeToken = current.active
+      ready = (async () => {
+        try {
+          const deleted = new Set<string>()
+          for (const account of new Set(pendingKeyring)) {
+            if (closed) return
+            try { await removeKeyring(account) }
+            catch { throw Error('keyring_unavailable') }
+            deleted.add(account)
+          }
+          if (closed) return
+          db = connect(activeToken, 'active', deleted)
+          if (closed) {
+            db.close()
+            db = undefined
+            return
+          }
+          workspace = open(db, directory(activeToken))
+        } catch (reason) {
+          db?.close()
+          db = undefined
+          workspace = undefined
+          error = code(reason, 'invalid_archive')
+        }
+      })()
+    }
   } catch (reason) {
     db?.close()
+    db = undefined
     error = code(reason, 'invalid_archive')
   }
 
@@ -103,6 +173,7 @@ export function access(root: string, open: (db: DatabaseSync, profile: string, s
   }
 
   const call: Call = async (method, params) => {
+    await ready
     if (method === 'report') {
       empty.parse(params)
       return report(workspace && !restart ? db : undefined, { restart, error })
@@ -139,12 +210,12 @@ export function access(root: string, open: (db: DatabaseSync, profile: string, s
         const {source} = z.strictObject({source: z.string()}).parse(params)
         const active = 'archive-' + randomUUID()
         restore(outside(source), directory(active))
-        connect(active, 'restore').db.close()
+        connect(active, 'restore').close()
         publish({ active, former: workspace ? current.active : current.former })
       } else {
         empty.parse(params)
         if (!current.former) throw Error('invalid_archive')
-        connect(current.former, 'verify').db.close()
+        connect(current.former, 'verify').close()
         publish({ active: current.former, former: current.active })
       }
       return null
@@ -156,5 +227,12 @@ export function access(root: string, open: (db: DatabaseSync, profile: string, s
       finally { moving = false }
     }
   }
-  return { call, close: () => { if (db?.isOpen) db.close() } }
+  return {
+    call,
+    ready,
+    close: () => {
+      closed = true
+      if (db?.isOpen) db.close()
+    },
+  }
 }

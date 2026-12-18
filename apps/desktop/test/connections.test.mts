@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { Queue } from '../src/queue.ts'
-import { Connections, containsAuthUrl, effectiveRolesOf, httpBaseUrl } from '../src/connections.ts'
+import { Connections, containsAuthUrl, deleteKeyringAccount, effectiveRolesOf, httpBaseUrl } from '../src/connections.ts'
 const key = 'opaque-' + randomUUID()
 const spec = { provider: 'openai', model: 'gpt-test', apiKey: key }
 const local = { provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:19000/v1/', model: 'manual/org-model:9b' }
@@ -419,11 +419,30 @@ test('containsAuthUrl and Connections secret screening detect literal Unicode-es
     'https://alice:secret@[::1]:8080/v1',
     'https://reader:p(ass)@example.org/file',
     "https://O'Neil:example@example.org/doc",
+    'https://auth.openai.com/oauth/authorize?label=(test)&state=PRIVATE',
+    "https://auth.openai.com/oauth/authorize?user=O'Neil&state=PRIVATE",
   ]) {
     assert.equal(containsAuthUrl(rfc3986Cred), true, `expected containsAuthUrl to catch: ${rfc3986Cred}`)
     assert.equal(c.containsActiveSecret(rfc3986Cred), true)
     assert.equal(await c.containsAnySecret(rfc3986Cred), true)
   }
+
+  // #4: deleteKeyringAccount deletes existing credentials and fails closed with keyring_unavailable when locked.
+  const kr = new Map<string, string>([['acct-1', 'sk-secret']])
+  let krLocked = true
+  const factory = async (_svc: string, account: string) => ({
+    async getPassword() { if (krLocked) throw Error('locked'); return kr.get(account) ?? null },
+    async setPassword(v: string) { if (krLocked) throw Error('locked'); kr.set(account, v) },
+    async deleteCredential() { if (krLocked) throw Error('locked'); return kr.delete(account) },
+  })
+  await assert.rejects(
+    deleteKeyringAccount('acct-1', factory),
+    (err: Error) => err.message === 'keyring_unavailable',
+  )
+  assert.equal(kr.has('acct-1'), true)
+  krLocked = false
+  await deleteKeyringAccount('acct-1', factory)
+  assert.equal(kr.has('acct-1'), false)
 
   // #5, #7: OpenAI-compatible baseUrl MUST reject queryless Codex device, OAuth, and explicit-port auth.openai.com URLs.
   for (const authEndpoint of [

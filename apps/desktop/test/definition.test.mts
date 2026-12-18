@@ -818,3 +818,122 @@ test('directory scopes pendingExtractionSourceDocumentCount per template so anot
   assert.equal(sumA2.pendingExtractionSourceDocumentCount, 0)
   assert.equal(sumA2.phase, 'review')
 })
+
+test('Round 18 (#9 & #10): directory scopes reviewed/extracted counts to the default template and exposes defaultExtractionSchemaId', async (t) => {
+  const { db, q, lib, file } = fixture(t)
+  const store = new DefinitionStore(q)
+  const reviews = new Reviews(q)
+  const project1 = lib.create('Approved Unreviewed + Reviewed Draft')
+  const s1 = await lib.importPDF(project1.id, file)
+
+  const revA = store.initializeSchemaRevision({
+    projectId: project1.id,
+    name: 'Approved Template A',
+    definition: {
+      recordScope: 'document',
+      recordDescription: 'Record A',
+      schemaNodes: [{ id: 'r18-a', name: 'title', type: 'string' }],
+    },
+  })
+  const revB = store.initializeSchemaRevision({
+    projectId: project1.id,
+    name: 'Draft Template B',
+    definition: {
+      recordScope: 'document',
+      recordDescription: 'Record B',
+      schemaNodes: [{ id: 'r18-b', name: 'author', type: 'string' }],
+    },
+  })
+
+  const runComplete = (projectId: string, source: typeof s1, rev: typeof revA) => {
+    const job = q.admit(randomUUID(), {
+      projectId,
+      sourceRevisionId: source.id,
+      documentId: source.documentId,
+      schemaRevisionId: rev.id,
+      selectionId: randomUUID(),
+      generation: source.generation,
+      strategy: 'ARTICLE',
+      model: 'test',
+      mode: 'single',
+    })
+    const claimed = q.claim()!
+    q.publish(claimed, 1, {
+      snapshot: {
+        values: [],
+        records: [{ title: 'Ok' }],
+        coverage: { processingComplete: true, sourceGeneration: source.generation },
+      },
+      answers: {},
+    }, true)
+    return job
+  }
+
+  // Approve Template A after an earlier revision, then edit/approve a new rev OR approve revA directly and run an unreviewed extraction on s1.
+  // First finalize a trial on revA R1, approve R1, then append revA R2, run unreviewed on R2, and approve R2 — or simply approve revA directly on DB
+  // and run a newer unreviewed extraction on s1 under revA, then a newer reviewed trial under draft revB!
+  const jobA1 = runComplete(project1.id, s1, revA)
+  reviews.finalize(jobA1.id, 1, 0)
+  store.stabiliseSchemaRevision(revA.id)
+  // Run a fresh unreviewed extraction under approved Template A (so Template A's latest extraction on s1 is unreviewed).
+  runComplete(project1.id, s1, revA)
+  // Now run and finalize a newer trial under draft Template B on the exact same PDF!
+  const jobB1 = runComplete(project1.id, s1, revB)
+  reviews.finalize(jobB1.id, 1, 0)
+
+  const dir1 = directory(db)
+  const p1 = dir1.projects.find(p => p.id === project1.id)!
+  assert.equal(p1.summary.defaultExtractionSchemaId, revA.extractionSchemaId)
+  assert.equal(p1.summary.currentSchemaRevisionId, revA.id)
+  assert.equal(p1.summary.phase, 'review')
+  assert.equal(p1.summary.pendingExtractionSourceDocumentCount, 0)
+  assert.equal(p1.summary.extractedSourceDocumentCount, 1)
+  assert.equal(
+    p1.summary.reviewedSourceDocumentCount,
+    0,
+    'reviewed draft trial under Template B MUST NOT mark unreviewed approved Template A as Validated on Home (#9)',
+  )
+  const p1SumB = p1.schemaSummaries!.find(s => s.extractionSchemaId === revB.extractionSchemaId)!
+  assert.equal(p1SumB.extractedSourceDocumentCount, 1)
+  assert.equal(p1SumB.reviewedSourceDocumentCount, 1)
+
+  // #10: With no approved template, reviewed draft A ready for approval beats newer untouched draft B!
+  const project2 = lib.create('Reviewed Draft + Newer Untouched Draft')
+  const s2 = await lib.importPDF(project2.id, file)
+  const draftA = store.initializeSchemaRevision({
+    projectId: project2.id,
+    name: 'Reviewed Draft A',
+    definition: {
+      recordScope: 'document',
+      recordDescription: 'Draft A',
+      schemaNodes: [{ id: 'r18-da', name: 'title', type: 'string' }],
+    },
+  })
+  const jobDA = runComplete(project2.id, s2, draftA)
+  reviews.finalize(jobDA.id, 1, 0)
+  const draftB = store.initializeSchemaRevision({
+    projectId: project2.id,
+    name: 'Newer Untouched Draft B',
+    definition: {
+      recordScope: 'document',
+      recordDescription: 'Draft B',
+      schemaNodes: [{ id: 'r18-db', name: 'notes', type: 'string' }],
+    },
+  })
+
+  const dir2 = directory(db)
+  const p2 = dir2.projects.find(p => p.id === project2.id)!
+  assert.equal(
+    p2.summary.defaultExtractionSchemaId,
+    draftA.extractionSchemaId,
+    'defaultExtractionSchemaId MUST pick reviewed draft A over newer untouched draft B (#10)',
+  )
+  assert.equal(p2.summary.currentSchemaRevisionId, draftA.id)
+  assert.equal(p2.summary.phase, 'approve')
+  assert.equal(p2.summary.extractedSourceDocumentCount, 1)
+  assert.equal(p2.summary.reviewedSourceDocumentCount, 1)
+  const p2SumB = p2.schemaSummaries!.find(s => s.extractionSchemaId === draftB.extractionSchemaId)!
+  assert.equal(p2SumB.phase, 'pilot')
+  assert.equal(p2SumB.extractedSourceDocumentCount, 0)
+  assert.equal(p2SumB.reviewedSourceDocumentCount, 0)
+})

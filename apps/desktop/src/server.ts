@@ -147,15 +147,12 @@ function pdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; run?
   })
 }
 
-function open(db: DatabaseSync, profile: string, scrubbedKeyringAccounts: string[] = []) {
+function open(db: DatabaseSync, profile: string) {
   const q = new Queue(db)
   q.recover()
   const library = new Library(q, profile, (pdfPath, run, ocr, ocrModel) => pdf({ pdf: pdfPath, run, ocr, ocrModel }, manifest))
   library.reconcile()
   const connections = new Connections(q, profile)
-  if (scrubbedKeyringAccounts.length) {
-    void connections.deleteKeyringAccounts(scrubbedKeyringAccounts)
-  }
 
   const hasActiveCodexJob = () => {
     const rows = q.db.prepare(`
@@ -264,6 +261,7 @@ async function main() {
   if (![profile, python, scripts, source].every(path => path && isAbsolute(path))) throw Error()
   mkdirSync(profile, { recursive: true, mode: 0o700 })
   const vault = access(profile, open)
+  await vault.ready
   try { await serveRpc(process.stdin, process.stdout, vault.call, { onAbortDrain: () => shutdown.abort() }) }
   finally { vault.close() }
 }

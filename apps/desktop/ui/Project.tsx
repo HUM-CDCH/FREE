@@ -33,6 +33,7 @@ import {
   stoppableActiveBatchJobs,
   useSession,
   type DesktopExtractionSchemaSummary,
+  type DesktopJobSummary,
   type DesktopWorkspaceState,
 } from './session.ts'
 
@@ -102,27 +103,98 @@ export function desktopImportedSchemaName(workbookName: string): string {
   return clamped || UNTITLED_SCHEMA_NAME
 }
 
+export type DefaultTemplateHints = {
+  /** Authoritative default template ID from backend `directory()` summary when available. */
+  defaultExtractionSchemaId?: string | null
+  /** Authoritative default template head revision ID from `project.summary.currentSchemaRevisionId`. */
+  currentSchemaRevisionId?: string | null
+  /** Optional reviewed-latest schema IDs from `project.schemaSummaries`. */
+  reviewedSchemaIds?: ReadonlySet<string>
+  /** Optional workspace jobs used to detect reviewed latest revisions when summary hints are absent. */
+  jobs?: readonly DesktopJobSummary[]
+}
+
+/** Extracts default-template selection hints from workspace project summaries so Project & Inspector match Home. */
+export function defaultTemplateHintsForProject(
+  data: Pick<DesktopWorkspaceState, 'jobs'> & {
+    projects?: DesktopWorkspaceState['projects']
+  },
+  projectId?: string | null,
+): DefaultTemplateHints {
+  const project = projectId ? data.projects?.find(p => p.id === projectId) : undefined
+  const summary = project?.summary as
+    | (DesktopWorkspaceState['projects'][number]['summary'] & { defaultExtractionSchemaId?: string | null })
+    | undefined
+  const schemaSummaries = (
+    project as { schemaSummaries?: ReadonlyArray<{ extractionSchemaId: string; reviewed?: boolean }> } | undefined
+  )?.schemaSummaries
+  const reviewedSchemaIds = schemaSummaries
+    ? new Set(schemaSummaries.filter(s => s.reviewed).map(s => s.extractionSchemaId))
+    : undefined
+  return {
+    defaultExtractionSchemaId: summary?.defaultExtractionSchemaId ?? null,
+    currentSchemaRevisionId: summary?.currentSchemaRevisionId ?? null,
+    reviewedSchemaIds,
+    jobs: data.jobs,
+  }
+}
+
 /**
  * Resolves the active template for project-level status and batch extraction.
- * Honors explicit researcher selection first; otherwise prefers the latest approved template
- * so an unrelated newer draft never hides or hijacks batch extraction.
+ * Honors explicit researcher selection first; otherwise matches Home (`directory.ts`) priority:
+ * authoritative default template / head revision -> latest approved template -> reviewed draft ready
+ * for approval -> newest untouched draft.
  */
 export function resolveSelectedProjectTemplate(
   schemas: readonly DesktopExtractionSchemaSummary[],
   selectedSchemaId: string | null | undefined,
+  hints?: DefaultTemplateHints | null,
 ): DesktopExtractionSchemaSummary | null {
   if (selectedSchemaId) {
     const matched = schemas.find(item => item.id === selectedSchemaId)
     if (matched) return matched
   }
-  let latestApproved: DesktopExtractionSchemaSummary | null = null
+  if (hints?.defaultExtractionSchemaId) {
+    const matched = schemas.find(item => item.id === hints.defaultExtractionSchemaId)
+    if (matched) return matched
+  }
+  if (hints?.currentSchemaRevisionId) {
+    const matched = schemas.find(item => item.latestRevisionId === hints.currentSchemaRevisionId)
+    if (matched) return matched
+  }
+  const isReviewed = (schema: DesktopExtractionSchemaSummary): boolean => {
+    if (hints?.reviewedSchemaIds?.has(schema.id)) return true
+    if (!schema.latestStabilisedAt && schema.hasStabilisedRevision) return true
+    if (schema.latestRevisionId && hints?.jobs) {
+      return hints.jobs.some(
+        job =>
+          job.state === 'complete'
+          && job.version > 0
+          && Boolean(job.reviewed)
+          && job.inputs.schemaRevisionId === schema.latestRevisionId,
+      )
+    }
+    return false
+  }
+  const rank = (schema: DesktopExtractionSchemaSummary) =>
+    schema.latestStabilisedAt ? 2 : isReviewed(schema) ? 1 : 0
+  let chosen: DesktopExtractionSchemaSummary | null = null
   for (const schema of schemas) {
-    if (!schema.latestStabilisedAt) continue
-    if (!latestApproved || schema.latestStabilisedAt > latestApproved.latestStabilisedAt!) {
-      latestApproved = schema
+    if (!chosen) {
+      chosen = schema
+      continue
+    }
+    const rNew = rank(schema)
+    const rCur = rank(chosen)
+    if (rNew !== rCur) {
+      if (rNew > rCur) chosen = schema
+      continue
+    }
+    if (schema.latestStabilisedAt && chosen.latestStabilisedAt) {
+      if (schema.latestStabilisedAt > chosen.latestStabilisedAt) chosen = schema
     }
   }
-  return latestApproved ?? schemas[0] ?? null
+  return chosen
 }
 
 type ProjectSummary = DesktopWorkspaceState['projects'][number]['summary']
@@ -477,7 +549,11 @@ export default function Project({
   const current = data.sources.find(s => s.documentId === activeDocumentId || s.id === activeDocumentId) ?? data.sources[0]
   const extractTarget = destination(data, 'extract')
   const schemas = resolveProjectSchemaList(data, projectId, fetchedSchemas)
-  const activeSchema = resolveSelectedProjectTemplate(schemas, effectiveSelectedSchemaId)
+  const activeSchema = resolveSelectedProjectTemplate(
+    schemas,
+    effectiveSelectedSchemaId,
+    defaultTemplateHintsForProject(data, projectId),
+  )
   const effectiveSummary = projectSummaryForTemplate(project.summary, data, activeSchema)
   const approvedRevisionId = effectiveSummary.schemaStabilised ? effectiveSummary.currentSchemaRevisionId : null
   const batchSources = pendingBatchSources(data, approvedRevisionId, activeSchema?.id ?? null)

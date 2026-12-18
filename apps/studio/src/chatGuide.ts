@@ -419,7 +419,7 @@ export function correctionStep(request: number, count: number, saving: boolean, 
           ? 'Saved as your corrections of these values, as editing them in Results does; like those, the saved values guide later extractions in this project.'
           : 'Saved as your corrections of these values, as editing them in Results does.' },
       { action: 'discard-corrections', label: 'Discard', tone: 'secondary', disabled: saving },
-      notYet,
+      { ...notYet, disabled: saving },
     ],
   }
 }

@@ -247,7 +247,10 @@ export function useResultCorrections({ target, document: activeDocument, say, on
 
   const hasPending = useCallback(() => savingBatchRef.current !== null, [])
 
-  const discard = useCallback(() => { setPending(null) }, [])
+  const discard = useCallback(() => {
+    if (savingBatchRef.current !== null) return
+    setPending(null)
+  }, [])
   const dismissRerun = useCallback(() => { setRerun(null) }, [])
   const stop = useCallback(() => {
     const running = abortRef.current

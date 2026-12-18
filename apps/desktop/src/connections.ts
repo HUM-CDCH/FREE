@@ -158,6 +158,19 @@ export function connectionKeyringAccount(
   return 'model-connection/' + target.id + '/' + binding
 }
 
+/**
+ * Deletes an OS keychain credential by its exact account identifier, throwing `keyring_unavailable`
+ * if the OS keychain is locked or inaccessible so callers never silently orphan credentials.
+ */
+export async function deleteKeyringAccount(account: string, entry: Factory = nativeEntry): Promise<void> {
+  try {
+    const handle = await entry('FREE Desktop', account)
+    await handle.deleteCredential()
+  } catch {
+    throw Error('keyring_unavailable')
+  }
+}
+
 export class Connections {
   private readonly q: Queue
   private readonly profile: string
@@ -196,19 +209,6 @@ export class Connections {
 
   private account(t: Target) {
     return connectionKeyringAccount(this.profile, t)
-  }
-
-  /** Best-effort removal of OS keychain entries whose DB rows were scrubbed during archive migration. */
-  async deleteKeyringAccounts(accounts: readonly string[]): Promise<void> {
-    if (!accounts.length) return
-    return this.serial(async () => {
-      for (const account of new Set(accounts)) {
-        try {
-          const entry = await this.entry('FREE Desktop', account)
-          await entry.deleteCredential()
-        } catch { /* keychain may be locked/absent or entry already deleted */ }
-      }
-    })
   }
 
   private async keyring<T>(t: Target, fn: (entry: Entry) => Promise<T>) {

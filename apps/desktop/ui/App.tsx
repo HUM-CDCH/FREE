@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { SavedSchemaDefinition } from 'extraction/schema'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords'
@@ -18,7 +18,11 @@ import Inspector, { type InspectorView } from './Inspector.tsx'
 import Models, { ocrEngineOptions } from './Models.tsx'
 import { ackQuitFlush, call, onDrop, onFlushBeforeQuit, type Ticket } from './native.ts'
 import Pdf from './Pdf.tsx'
-import Project, { resolveSelectedProjectTemplate } from './Project.tsx'
+import Project, {
+  defaultTemplateHintsForProject,
+  resolveSelectedProjectTemplate,
+  type DefaultTemplateHints,
+} from './Project.tsx'
 import type { Mark } from './Review.tsx'
 import {
   Session,
@@ -44,30 +48,37 @@ type DialogProps = {
   title: string
   close: () => void
   children: ReactNode
+  /** Locks Cancel, Escape, and backdrop dismissal while an irreversible IPC action is in flight. */
+  locked?: boolean
   confirm?: { label: string; run: () => void; disabled?: boolean; danger?: boolean }
 }
 
-function Dialog({ title, close, children, confirm }: DialogProps) {
+export function Dialog({ title, close, children, locked = false, confirm }: DialogProps) {
   const { busy, error, notice } = useSession()
-  const contents = <fieldset disabled={!!busy} className="min-w-0 space-y-4 text-secondary [overflow-wrap:anywhere]">
+  const dismissLocked = Boolean(busy) || locked
+  const handleClose = () => {
+    if (dismissLocked) return
+    close()
+  }
+  const contents = <fieldset disabled={dismissLocked} className="min-w-0 space-y-4 text-secondary [overflow-wrap:anywhere]">
     {children}
     {confirm && <div className="flex flex-wrap justify-end gap-2">
-      <Button onClick={close}>Cancel</Button>
-      <Button type="submit" variant={confirm.danger ? 'danger' : 'positive'} disabled={confirm.disabled}>{confirm.label}</Button>
+      <Button disabled={dismissLocked} onClick={handleClose}>Cancel</Button>
+      <Button type="submit" variant={confirm.danger ? 'danger' : 'positive'} disabled={dismissLocked || confirm.disabled}>{confirm.label}</Button>
     </div>}
   </fieldset>
-  return <ModalDialog ariaLabel={title} onDismiss={close} dismissDisabled={!!busy}
+  return <ModalDialog ariaLabel={title} onDismiss={handleClose} dismissDisabled={dismissLocked}
     className="m-auto w-[min(94vw,36rem)] overflow-hidden rounded-card border border-line bg-surface text-ink shadow-lift backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]">
     <Panel className="max-h-[90dvh]"
       header={<>
         <h2 className="text-content font-semibold">{title}</h2>
-        {!confirm && <Button disabled={!!busy} onClick={close}>Close</Button>}
+        {!confirm && <Button disabled={dismissLocked} onClick={handleClose}>Close</Button>}
       </>}
       footer={(busy || error || notice) && <p className={`text-secondary ${error ? 'text-danger' : 'text-ink-muted'}`}
         role={error ? 'alert' : 'status'}>{busy || error || notice}</p>}>
       {confirm ? <form onSubmit={event => {
         event.preventDefault()
-        if (!busy && !confirm.disabled && event.currentTarget.checkValidity()) confirm.run()
+        if (!dismissLocked && !confirm.disabled && event.currentTarget.checkValidity()) confirm.run()
       }}>{contents}</form> : contents}
     </Panel>
   </ModalDialog>
@@ -197,6 +208,7 @@ export function pinSelectedTemplateId(
   extractionSchemas: DesktopWorkspaceState['extractionSchemas'],
   pendingCreatedSchemaId?: string | null,
   deletedSchemaIds?: ReadonlySet<string> | null,
+  defaultHints?: DefaultTemplateHints | null,
 ): string | null {
   const summaries = (extractionSchemas ?? []).filter(
     item => !deletedSchemaIds?.has(item.id),
@@ -214,7 +226,7 @@ export function pinSelectedTemplateId(
       return currentSelectedSchemaId
     }
   }
-  return resolveSelectedProjectTemplate(summaries, null)?.id ?? null
+  return resolveSelectedProjectTemplate(summaries, null, defaultHints)?.id ?? null
 }
 
 /**
@@ -641,12 +653,12 @@ export function resolveLatestDocumentJob(options: {
   const docJobs = jobs.filter(j => j.documentId === documentId)
   if (docJobs.length === 0) return undefined
   if (selectedSchemaId === null) return docJobs[0]
-  const openAny = docJobs.find(j => !jobControls(j).terminal)
-  if (openAny) return openAny
   if (pinnedJobId) {
     const pinned = docJobs.find(j => j.id === pinnedJobId)
     if (pinned && jobControls(pinned).status === 'STOPPED') return pinned
   }
+  const openAny = docJobs.find(j => !jobControls(j).terminal)
+  if (openAny) return openAny
   const selectedRevisionIds = new Set([
     ...schemas
       .filter(s => (s.extractionSchemaId ?? s.id) === selectedSchemaId)
@@ -780,8 +792,12 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   }, [getNavLocation, projectId, documentId])
   const [railOpen, setRailOpen] = useState(true)
   const [selection] = useState(createSelectionChannel)
+  const defaultTemplateHints = useMemo(
+    () => defaultTemplateHintsForProject(data, projectId),
+    [data, projectId],
+  )
   const [selectedSchemaId, setSelectedSchemaId] = useState<string | null>(
-    () => pinSelectedTemplateId(null, data.extractionSchemas),
+    () => pinSelectedTemplateId(null, data.extractionSchemas, null, null, defaultTemplateHints),
   )
   const [pendingCreatedSchemaId, setPendingCreatedSchemaId] = useState<string | null>(null)
   const [deletedSchemaIds, setDeletedSchemaIds] = useState<ReadonlySet<string>>(() => new Set())
@@ -811,9 +827,15 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     setSelectedSchemaId(current => {
       const nextDeleted = new Set(deletedSchemaIds)
       nextDeleted.add(deletedId)
-      return pinSelectedTemplateId(current === deletedId ? null : current, data.extractionSchemas, null, nextDeleted)
+      return pinSelectedTemplateId(
+        current === deletedId ? null : current,
+        data.extractionSchemas,
+        null,
+        nextDeleted,
+        defaultTemplateHints,
+      )
     })
-  }, [data.extractionSchemas, deletedSchemaIds])
+  }, [data.extractionSchemas, deletedSchemaIds, defaultTemplateHints])
   useEffect(() => {
     if (deletedSchemaIds.size === 0) return
     const liveIds = new Set((data.extractionSchemas ?? []).map(item => item.id))
@@ -827,9 +849,15 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       setPendingCreatedSchemaId(null)
       return
     }
-    const pinned = pinSelectedTemplateId(selectedSchemaId, data.extractionSchemas, pendingCreatedSchemaId, deletedSchemaIds)
+    const pinned = pinSelectedTemplateId(
+      selectedSchemaId,
+      data.extractionSchemas,
+      pendingCreatedSchemaId,
+      deletedSchemaIds,
+      defaultTemplateHints,
+    )
     if (pinned !== selectedSchemaId) setSelectedSchemaId(pinned)
-  }, [selectedSchemaId, pendingCreatedSchemaId, data.extractionSchemas, deletedSchemaIds])
+  }, [selectedSchemaId, pendingCreatedSchemaId, data.extractionSchemas, deletedSchemaIds, defaultTemplateHints])
   const [pendingAdmittedJob, setPendingAdmittedJobState] = useState<{ documentId: string; jobId: string } | null>(null)
   const pendingAdmittedJobRef = useRef<{ documentId: string; jobId: string } | null>(null)
   const setPendingAdmittedJob = useCallback((next: { documentId: string; jobId: string } | null) => {
@@ -858,6 +886,8 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   }, [data.preferences.ocrModel, ocrModel])
   const [dialog, open] = useState<BoardDialog>()
   const [stoppingDialogId, setStoppingDialogId] = useState<string | null>(null)
+  const stoppingDialogRef = useRef<string | null>(null)
+  stoppingDialogRef.current = stoppingDialogId
   const [pinnedRestartJob, setPinnedRestartJob] = useState<{ documentId: string; jobId: string } | null>(null)
   useEffect(() => {
     setPinnedRestartJob(null)
@@ -867,6 +897,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   useEffect(() => () => { stopDialogResolveRef.current?.(false) }, [])
   const [evidence, setEvidence] = useState<{ jobId: string; mark: Mark }>()
   const close = () => {
+    if (stoppingDialogRef.current !== null) return
     open(current => {
       if (current?.kind === 'stop') current.resolve?.(false)
       return undefined
@@ -1195,12 +1226,13 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     )}
     {dialog?.kind === 'resume' && <Consent key={dialog.id} send={dialog} close={close} />}
     {dialog?.kind === 'stop' && (
-      <Dialog title="Stop extraction?" close={close} confirm={{
+      <Dialog title="Stop extraction?" close={close} locked={stoppingDialogId === dialog.id} confirm={{
         label: stoppingDialogId === dialog.id ? 'Stopping…' : 'Confirm stop',
         danger: true,
         disabled: stoppingDialogId === dialog.id,
         run: () => {
           const stopDialog = dialog
+          stoppingDialogRef.current = stopDialog.id
           setStoppingDialogId(stopDialog.id)
           void confirmStopExtraction({
             id: stopDialog.id,
@@ -1209,8 +1241,9 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
             reject: stopDialog.reject,
             refresh,
             close: () => {
+              if (stoppingDialogRef.current === stopDialog.id) stoppingDialogRef.current = null
               setStoppingDialogId(current => (current === stopDialog.id ? null : current))
-              open(undefined)
+              open(current => (current === stopDialog ? undefined : current))
             },
           })
         },

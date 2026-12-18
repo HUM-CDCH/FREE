@@ -41,12 +41,14 @@ import {
 } from './desktopSchema.ts'
 import { call } from './native.ts'
 import {
+  defaultTemplateHintsForProject,
   desktopImportedSchemaName,
   projectSummaryForTemplate,
   resolveSelectedProjectTemplate,
 } from './Project.tsx'
 import Review, { type DisplayedSnapshot, type Mark, type ReviewFlushHandle } from './Review.tsx'
 import {
+  assignedTarget,
   destination,
   explainDesktopError,
   hasOpenJob,
@@ -638,6 +640,7 @@ export function buildDesktopProjectGuide(options: {
 export function resolveOpenRevision(
   data: DesktopWorkspaceState,
   selectedExtractionSchemaId: string | null,
+  projectId?: string | null,
 ): {
   summary: DesktopExtractionSchemaSummary | null
   row: DesktopSchemaRecord | null
@@ -659,7 +662,7 @@ export function resolveOpenRevision(
     // Never silently fall back to an unrelated template while a newly created/imported template awaits refresh.
     if (!row) return { summary, row: null, initialRevision: null }
   } else {
-    summary = resolveSelectedProjectTemplate(summaries, null)
+    summary = resolveSelectedProjectTemplate(summaries, null, defaultTemplateHintsForProject(data, projectId))
     if (summary?.latestRevisionId) {
       row = data.schemas.find(s => s.id === summary!.latestRevisionId) ?? null
     }
@@ -761,8 +764,8 @@ export default function Inspector({
 }: InspectorProps) {
   const { data, connect, refresh } = useSession()
   const { summary: schemaSummary, row: schemaRow, initialRevision } = useMemo(
-    () => resolveOpenRevision(data, selectedSchemaId),
-    [data, selectedSchemaId],
+    () => resolveOpenRevision(data, selectedSchemaId, projectId),
+    [data, selectedSchemaId, projectId],
   )
   const activeExtractionSchemaId = initialRevision?.extractionSchemaId
     ?? schemaSummary?.id
@@ -861,9 +864,9 @@ export default function Inspector({
         }
       },
       hasExtraction: () => !!latestJobRef.current,
-      getChatTarget: () => destination(dataRef.current, 'chat'),
-      getSchemaTarget: () => destination(dataRef.current, 'schema'),
-      getExtractTarget: () => destination(dataRef.current, 'extract'),
+      getChatTarget: () => assignedTarget(dataRef.current, 'chat'),
+      getSchemaTarget: () => assignedTarget(dataRef.current, 'schema'),
+      getExtractTarget: () => assignedTarget(dataRef.current, 'extract'),
     }),
     [projectId, schema],
   )
@@ -893,8 +896,8 @@ export default function Inspector({
   const correctionsTransport = useMemo(
     () => desktopResultCorrectionsTransport({
       projectId,
-      getChatTarget: () => destination(dataRef.current, 'chat'),
-      getSchemaTarget: () => destination(dataRef.current, 'schema'),
+      getChatTarget: () => assignedTarget(dataRef.current, 'chat'),
+      getSchemaTarget: () => assignedTarget(dataRef.current, 'schema'),
     }),
     [projectId],
   )
@@ -1038,6 +1041,7 @@ export default function Inspector({
       chat.appendMessage('Configure a model connection first to generate a template.')
       return
     }
+    const expectedSchemaTarget = assignedTarget(dataRef.current, 'schema')
     const snap = schema.snapshot()
     if (snap.recordScope === null) {
       setActionError('Choose whether each document is one record or many in the chat before generating a template.')
@@ -1050,7 +1054,7 @@ export default function Inspector({
         projectId,
         sourceRevisionId: effectiveSourceRevisionId,
         instruction,
-        expectedTarget: initiatingSchemaTarget,
+        expectedTarget: expectedSchemaTarget,
         ...(generateToken ? { generateToken } : {}),
       })
       if (!hadSchema && createdSchemaId) {

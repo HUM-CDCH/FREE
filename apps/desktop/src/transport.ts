@@ -105,6 +105,8 @@ const MECHANISM_NAME_ALT =
   '(?:response_format(?:\\.type(?![A-Za-z0-9_$\\[]|\\.[A-Za-z0-9_$-]))?|json_schema|json_object|structured[_\\s]outputs?|guided_json|grammar)\\b'
 const PARAM_STOPWORD_ALT =
   '(?:for|with|on|in|by|of|to|from|at|it|is|are|was|were|be|been|has|have|had|cannot|cant|does|doesnt|do|dont|not|the|a|an|this|that|these|those|following|same|such|specified|provided|given|supplied|requested|passed|sent|type|format|mode|field|parameter|param|property|option|argument|setting|feature|keyword)\\b'
+const SCHEMA_CONDITIONAL_TERM_ALT =
+  '(?:strict|(?<!json\\s+)schemas?|additionalProperties|patternProperties|minLength|maxLength|minimum|maximum|minItems|maxItems|uniqueItems|oneOf|anyOf|allOf|\\$ref|\\$defs|definitions|nullable|recursion|recursive|unions?|tuples?|enums?|const|patterns?|required|properties|items|prefixItems|(?<!json_schema\\s+|json_object\\s+|response\\s+|output\\s+)formats?(?!\\s+(?:json_schema|json_object)\\b)|defaults?(?!\\s+(?:model|endpoint|provider|backend|server|deployment|engine|route)\\b))\\b'
 const NAMED_NON_MECHANISM_PARAM_RE = new RegExp(
   [
     `\\b(?:unsupported|unknown|unrecognized|invalid|unexpected|disallowed|forbidden)\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|format)\\b(?:\\s*[:=\\-]\\s*|\\s+)(?:(?:the|a|an)\\s+)?(?:value\\b(?:\\s*[:=\\-]\\s*|\\s+))?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*`,
@@ -114,9 +116,10 @@ const NAMED_NON_MECHANISM_PARAM_RE = new RegExp(
     `\\b(?:does\\s+not\\s+support|doesnt\\s+support|unsupported|disallows?|forbids?|rejects?)\\s+(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:in|inside|within)\\s+(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\b`,
     `\\b(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|invalid|unknown|unrecognized|disallowed|forbidden|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|cant\\s+be\\s+used)\\s+(?:in|inside|for|on|under|within|by)\\s+(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\b`,
     `\\b(?:(?:in|inside|for|under|within)\\s+)?(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\s*[:,]\\s*(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|invalid|unknown|unrecognized|disallowed|forbidden|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|cant\\s+be\\s+used)\\b`,
-    `\\b(?:response_format|json_schema)\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|keyword)\\s*[:=\\-]\\s*(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*`,
-    `\\b(?:with|when|where|if)\\s+(?:(?:the|a|an)\\s+)?(?:(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT}|models?\\b|streaming\\b|stream\\b|tools?\\b|functions?\\b)[A-Za-z_$][A-Za-z0-9_$.-]*\\s*[:=]\\s*[^\\s,.;)]+|(?:strict|additionalProperties|patternProperties|minLength|maxLength|minimum|maximum|minItems|maxItems|uniqueItems|oneOf|anyOf|allOf|\\$ref|\\$defs|nullable|recursion|recursive)\\b)`,
-    `\\b(?:response_format|json_schema)\\s+with\\s+(?:(?:the|a|an)\\s+)?(?:schema|enum|enums|pattern|format|default|const|definitions|required|unions?)\\b`,
+    `\\b(?:response_format|json_schema)(?:\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|keyword|value))?\\s*[:=]\\s*(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|text\\b|type\\b|unsupported\\b|unknown\\b|unrecognized\\b|invalid\\b|unexpected\\b|disallowed\\b|forbidden\\b|extra_forbidden\\b|only\\b|must\\b|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.=-]*`,
+    `\\b(?:response_format|json_schema)\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|keyword)\\s*-\\s*(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*`,
+    `\\b(?:with|when|where|if|while|for)\\s+(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|models?\\b|streaming\\b|stream\\b|tools?\\b|functions?\\b)[A-Za-z_$][A-Za-z0-9_$.-]*\\s*[:=]\\s*[^\\s,.;)]+`,
+    `\\b(?:with|when|where|if|while|for)\\b[^.;!?\\n]{0,80}(?:^|[^A-Za-z0-9_$])${SCHEMA_CONDITIONAL_TERM_ALT}`,
   ].join('|'),
   'i',
 )

@@ -252,6 +252,17 @@ export function effectiveRoleSource(
   return { kind: 'none' }
 }
 
+/**
+ * Resolves the saved active assignment for a role matching backend `Connections.effective(role)`
+ * (excluding forgotten connections, without filtering on local Codex runtime availability or
+ * `sessionMissing`, so an unavailable Extraction provider never breaks unrelated HTTP chat/schema calls).
+ */
+export function assignedTarget(data: DesktopWorkspaceState, role: Role): Target | null {
+  const target = effectiveRoleTarget(data, role)
+  if (target && target.credential !== 'forgotten') return target
+  return null
+}
+
 export function destination(data: DesktopWorkspaceState, role: Role) {
   const target = effectiveRoleTarget(data, role)
   if (

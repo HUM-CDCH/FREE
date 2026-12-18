@@ -2340,9 +2340,49 @@ test('classifyHttp4xxError rejects Round 16 strict sub-parameter refusals (#9) w
         code: 'unsupported_parameter',
       },
     }),
+    // Round 18 #7 counterexamples:
+    JSON.stringify({
+      error: {
+        message: 'response_format is not supported for strict=true',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'Unsupported response_format: strict=true',
+        param: 'response_format',
+        code: 'unsupported_parameter',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'response_format is not supported when the schema contains anyOf',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'response_format is not supported when using strict mode',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'response_format is not supported if the schema uses $ref',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'response_format is not supported with format=date-time',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'Unsupported json_schema: strict=true',
+        param: 'response_format',
+        code: 'unsupported_parameter',
+      },
+    }),
   ]
   for (const payload of r16Counterexamples) {
-    assert.equal(classifyHttp4xxError(payload), null, `expected null for R16/R17 refusal: ${payload}`)
+    assert.equal(classifyHttp4xxError(payload), null, `expected null for R16/R17/R18 refusal: ${payload}`)
   }
 
   // Genuine top-level mechanism refusals using the same prepositions MUST still classify as 'structured_output'.
@@ -2350,8 +2390,12 @@ test('classifyHttp4xxError rejects Round 16 strict sub-parameter refusals (#9) w
     'response_format: json_schema is not supported',
     'json_schema is not supported inside response_format',
     'The model does not support response_format with this model.',
+    'The model does not support response_format for this model.',
     'Unsupported response_format parameter: json_schema',
+    'Unsupported response_format: json_schema',
     'response_format is not supported with this model.',
+    'response_format is not supported for this model.',
+    'response_format is not supported for json_schema format',
   ]) {
     assert.equal(
       classifyHttp4xxError(JSON.stringify({ error: { message, param: 'response_format', code: 'unsupported_parameter' } })),

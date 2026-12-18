@@ -354,3 +354,52 @@ it('forwards proposal.editToken to onTemplateChange when present (Round 13 #1)',
     EDIT_TOKEN,
   )
 })
+
+it('treats discard() as a no-op while an accepted correction batch is actively saving (Round 18 #12)', async () => {
+  const saveGate = Promise.withResolvers<void>()
+  const transport: ResultCorrectionsTransport = {
+    propose: vi.fn(async () => ({
+      extractionId: 'ext-1',
+      snapshotVersion: 1,
+      reply: null,
+      dropped: [],
+      corrections: [{
+        valueId: 'v-1',
+        label: 'Record 1 · sender',
+        action: 'EDITED' as const,
+        current: 'Old',
+        value: 'New',
+        expectedRevision: 0,
+        reason: 'fix typo',
+      }],
+    })),
+    saveValue: vi.fn(async () => saveGate.promise),
+    cancel: vi.fn(async () => {}),
+  }
+  const hook = renderHook(() =>
+    useResultCorrections({
+      target: { extractionId: 'ext-1', snapshotVersion: 1 },
+      say: vi.fn(),
+      onSaved: vi.fn(),
+      transport,
+    }),
+  )
+  await act(() => hook.result.current.propose('Fix record 1', []))
+  expect(hook.result.current.pending).not.toBeNull()
+
+  let saving!: Promise<void>
+  act(() => { saving = hook.result.current.save() })
+  expect(hook.result.current.busy).toBe('saving')
+
+  // Calling discard() mid-save MUST NOT remove pending or hide the saving progress!
+  act(() => { hook.result.current.discard() })
+  expect(hook.result.current.pending).not.toBeNull()
+  expect(hook.result.current.busy).toBe('saving')
+
+  await act(async () => {
+    saveGate.resolve()
+    await saving
+  })
+  expect(hook.result.current.pending).toBeNull()
+  expect(hook.result.current.busy).toBeNull()
+})

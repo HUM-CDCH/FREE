@@ -2269,8 +2269,10 @@ describe('Issue #491 sync, pre-init conflict, and templateRunBlocker', () => {
     await regen
 
     // Controller MUST NOT roll back to R1! It must reflect durable R2 fields, keep 'records' scope,
-    // and show save status 'error' (never falsely showing R1 as 'saved').
+    // show save status 'error' (never falsely showing R1 as 'saved'), AND leave generationError null
+    // (Round 18 #11: never falsely claiming "The current saved template is unchanged.")!
     const afterFailure = controller.snapshot()
+    expect(afterFailure.generationError).toBeNull()
     expect(afterFailure.save?.status).toBe('error')
     expect(afterFailure.save?.acknowledged.schemaRevisionId).toBe('rev-2')
     expect(afterFailure.save?.acknowledged.revisionNumber).toBe(2)
@@ -2330,5 +2332,70 @@ describe('Issue #491 sync, pre-init conflict, and templateRunBlocker', () => {
     await ctrl2.flush()
     expect(r1Appends).toEqual([{ fields: ['title'], recordScope: 'records' }])
     ctrl2.dispose()
+  })
+
+  it('rolls back a failed Excel import R3 to newly-committed R2 instead of retaining R3 draft when ordinary autosave R2 was in flight (Round 18 #6)', async () => {
+    const rev1: SchemaRevision = {
+      ...revision(1, 'original'),
+      recordDescription: 'Initial',
+      recordScope: 'document',
+    }
+    const r2Gate = Promise.withResolvers<void>()
+    let appendCalls = 0
+    const committed: Array<{ expected: number; fields: string[] }> = []
+    const persistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: rev1,
+      debounceMs: 0,
+      initialize: async () => rev1,
+      append: async (_schemaId, expected, def) => {
+        appendCalls += 1
+        if (appendCalls === 1) {
+          // Ordinary autosave R2 waits in flight while researcher confirms Excel import R3.
+          await r2Gate.promise
+          committed.push({ expected, fields: def.schemaNodes.map(n => n.name) })
+          return {
+            ...revision(2, def.schemaNodes[0]?.name ?? 'saved'),
+            ...def,
+            recordScope: rev1.recordScope,
+          }
+        }
+        if (appendCalls === 2) {
+          // Queued Excel import R3 fails.
+          throw new Error('import_save_failed')
+        }
+        committed.push({ expected, fields: def.schemaNodes.map(n => n.name) })
+        return {
+          ...revision(expected + 1, def.schemaNodes[0]?.name ?? 'saved'),
+          ...def,
+          recordScope: rev1.recordScope,
+        }
+      },
+      listRevisions: async () => [],
+      getRevision: async () => rev1,
+    })
+    const controller = createSchemaEditorController(persistence, {
+      initialDraft: { recordDescription: rev1.recordDescription, schemaNodes: rev1.schemaNodes },
+      initialRevisionNumber: 1,
+      initialExtractableRevisionId: rev1.schemaRevisionId,
+    })
+
+    // 1. Start an ordinary R2 autosave (in flight on persistence).
+    expect(controller.commit(nodes => [...nodes, node('user_edit')], 'Edit field').ok).toBe(true)
+    expect(controller.snapshot().save?.status).toBe('saving')
+
+    // 2. Before R2 finishes, researcher confirms Excel import (R3).
+    const importPromise = controller.confirmDefinition(definition('canceled_import_field'))
+    r2Gate.resolve()
+    await expect(importPromise).rejects.toThrow('import_save_failed')
+
+    // 3. R2 succeeded while R3 failed: controller MUST roll back to newly-committed R2
+    //    and completely discard canceled_import_field so canceling the dialog & flushing saves NOTHING!
+    expect(controller.snapshot().save?.status).toBe('saved')
+    expect(controller.snapshot().save?.acknowledged.revisionNumber).toBe(2)
+    expect(controller.snapshot().draft?.schemaNodes.map(n => n.name)).toEqual(['original', 'user_edit'])
+    await controller.flush()
+    expect(committed).toEqual([{ expected: 1, fields: ['original', 'user_edit'] }])
+    controller.dispose()
   })
 })

@@ -2145,4 +2145,59 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(restartTargets.at(-1)).toBeNull()
     view.unmount()
   })
+
+  it('ignores Escape and hides/disables dismiss while an accepted correction batch is saving (Round 18 #12)', () => {
+    const schema = schemaWithFields()
+    const discard = vi.fn()
+    const pendingCorrection: ResultCorrections = {
+      pending: {
+        request: 1,
+        proposal: {
+          extractionId: 'ext-1',
+          snapshotVersion: 1,
+          reply: null,
+          dropped: [],
+          corrections: [{
+            valueId: 'v-1',
+            label: 'Record 1 · sender',
+            action: 'EDITED',
+            current: 'Old',
+            value: 'New',
+            expectedRevision: 0,
+            reason: 'fix typo',
+          }],
+        },
+      },
+      busy: 'saving',
+      propose: vi.fn(async () => {}),
+      save: vi.fn(async () => {}),
+      discard,
+      stop: vi.fn(),
+      available: true,
+    }
+    function SavingCorrectionHarness() {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={chat}
+          sourceDocumentName="letters.pdf"
+          corrections={pendingCorrection}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<SavingCorrectionHarness />)
+    const card = screen.getByRole('region', { name: 'Change results' })
+    expect(within(card).getByRole('button', { name: /Save/i })).toBeDisabled()
+    expect(within(card).getByRole('button', { name: /Discard/i })).toBeDisabled()
+    // Dismiss close button must not be offered while saving, and pressing Escape must do nothing.
+    expect(within(card).queryByRole('button', { name: /Not yet|Dismiss/i })).not.toBeInTheDocument()
+    fireEvent.keyDown(card, { key: 'Escape' })
+    expect(discard).not.toHaveBeenCalled()
+    expect(screen.getByRole('region', { name: 'Change results' })).toBeVisible()
+    view.unmount()
+  })
 })

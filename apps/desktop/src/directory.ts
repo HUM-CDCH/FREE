@@ -4,7 +4,10 @@ import { displayName } from './library.ts'
 
 type BaseSummary = Omit<ProjectContextActivitySummary, 'lastActivityAt'>
 type Batch = NonNullable<BaseSummary['runningBatch']> & { batchId?: string }
-type Summary = Omit<BaseSummary, 'runningBatch'> & { runningBatch: Batch | null }
+type Summary = Omit<BaseSummary, 'runningBatch'> & {
+  runningBatch: Batch | null
+  defaultExtractionSchemaId?: string | null
+}
 
 export type SchemaStatusSummary = {
   extractionSchemaId: string
@@ -14,6 +17,9 @@ export type SchemaStatusSummary = {
   stabilisedAt: string | null
   reviewed: boolean
   hasStabilisedSibling: boolean
+  extractedSourceDocumentCount: number
+  reviewedSourceDocumentCount: number
+  staleSourceDocumentCount: number
   pendingExtractionSourceDocumentCount: number
   phase: Summary['phase']
 }
@@ -55,7 +61,7 @@ export function directory(db: DatabaseSync) {
     summary: {
       phase: 'upload', extractionCount: 0, extractedSourceDocumentCount: 0,
       reviewedSourceDocumentCount: 0, staleSourceDocumentCount: 0, pendingExtractionSourceDocumentCount: 0,
-      currentSchemaRevisionId: null, schemaStabilised: false,
+      defaultExtractionSchemaId: null, currentSchemaRevisionId: null, schemaStabilised: false,
       currentSchemaRevisionReviewed: false, runningBatch: null,
     },
     schemaSummaries: [],
@@ -98,9 +104,15 @@ export function directory(db: DatabaseSync) {
 
   const documents = new Map<string, {
     current: string
-    seen: boolean
-    extracted: boolean
-    newestByTemplate: Map<string, { source: string; schemaId: string; complete: boolean }>
+    newestByTemplate: Map<string, {
+      source: string
+      schemaId: string
+      mode: string | null
+      state: string
+      version: number
+      complete: boolean
+      reviewed: boolean
+    }>
   }>()
   const projectSources = db.prepare(`
     SELECT d.projectId,d.name,d.id AS documentId,s.id
@@ -112,7 +124,7 @@ export function directory(db: DatabaseSync) {
     entry.project.sourceDocumentCount++
     entry.docIds.push(documentId)
     documents.set(documentId, {
-      current: id, seen: false, extracted: false,
+      current: id,
       newestByTemplate: new Map(),
     })
     return { projectId, documentId, id, name: displayName(String(row.name)) }
@@ -168,28 +180,25 @@ export function directory(db: DatabaseSync) {
 
     const doc = documents.get(String(job.documentId))
     if (!doc) continue
-    if (!doc.seen) {
-      doc.seen = true
-      if (job.source !== doc.current) summary.staleSourceDocumentCount++
-    }
     const templateId = job.extractionSchemaId != null ? String(job.extractionSchemaId) : null
     if (templateId && job.schemaId !== null && !doc.newestByTemplate.has(templateId)) {
       doc.newestByTemplate.set(templateId, {
         source: String(job.source),
         schemaId: String(job.schemaId),
+        mode: job.mode == null ? null : String(job.mode),
+        state: String(job.state),
+        version: Number(job.version),
         complete,
+        reviewed: Boolean(job.reviewed),
       })
-    }
-    if (!complete) continue
-    if (!doc.extracted) {
-      doc.extracted = true
-      summary.extractedSourceDocumentCount++
-      if (job.reviewed) summary.reviewedSourceDocumentCount++
     }
   }
 
-  const pendingFor = (docIds: readonly string[], extractionSchemaId: string | null, schemaId: string | null) => {
+  const metricsFor = (docIds: readonly string[], extractionSchemaId: string | null, schemaId: string | null) => {
     let pending = 0
+    let extracted = 0
+    let reviewed = 0
+    let stale = 0
     for (const documentId of docIds) {
       const doc = documents.get(documentId)!
       const latestForTemplate = extractionSchemaId ? doc.newestByTemplate.get(extractionSchemaId) : undefined
@@ -199,8 +208,25 @@ export function directory(db: DatabaseSync) {
         && latestForTemplate.source === doc.current
         && latestForTemplate.schemaId === schemaId
       if (!doneForSchema) pending++
+      if (latestForTemplate && latestForTemplate.source !== doc.current) stale++
+      const templateDone = latestForTemplate && (
+        (latestForTemplate.complete && latestForTemplate.version > 0)
+        || (latestForTemplate.state === 'stopped' && latestForTemplate.version > 0 && latestForTemplate.reviewed)
+      )
+        ? latestForTemplate
+        : undefined
+      if (templateDone) {
+        const staleUnreviewedSingle =
+          templateDone.mode === 'single'
+          && !templateDone.reviewed
+          && templateDone.schemaId !== schemaId
+        if (!staleUnreviewedSingle) {
+          extracted++
+          if (templateDone.reviewed) reviewed++
+        }
+      }
     }
-    return pending
+    return { pending, extracted, reviewed, stale }
   }
 
   for (const { project, batches, activeBatchId, heads, reviewedSchemaIds, docIds } of index.values()) {
@@ -211,7 +237,7 @@ export function directory(db: DatabaseSync) {
 
     const schemaSummaries: SchemaStatusSummary[] = heads.map(head => {
       const reviewed = reviewedSchemaIds.has(head.schemaId) || (!head.approved && head.hasStabilisedSibling)
-      const pending = pendingFor(docIds, head.extractionSchemaId, head.schemaId)
+      const metrics = metricsFor(docIds, head.extractionSchemaId, head.schemaId)
       return {
         extractionSchemaId: head.extractionSchemaId,
         latestRevisionId: head.schemaId,
@@ -220,8 +246,11 @@ export function directory(db: DatabaseSync) {
         stabilisedAt: head.stabilisedAt,
         reviewed,
         hasStabilisedSibling: head.hasStabilisedSibling,
-        pendingExtractionSourceDocumentCount: pending,
-        phase: phaseOf(project.sourceDocumentCount, true, head.approved, reviewed, pending),
+        extractedSourceDocumentCount: metrics.extracted,
+        reviewedSourceDocumentCount: metrics.reviewed,
+        staleSourceDocumentCount: metrics.stale,
+        pendingExtractionSourceDocumentCount: metrics.pending,
+        phase: phaseOf(project.sourceDocumentCount, true, head.approved, reviewed, metrics.pending),
       }
     })
     project.schemaSummaries = schemaSummaries
@@ -258,12 +287,20 @@ export function directory(db: DatabaseSync) {
     }
 
     if (chosen) {
+      summary.defaultExtractionSchemaId = chosen.status.extractionSchemaId
       summary.currentSchemaRevisionId = chosen.status.latestRevisionId
       summary.schemaStabilised = chosen.status.approved
       summary.currentSchemaRevisionReviewed = chosen.status.reviewed
+      summary.extractedSourceDocumentCount = chosen.status.extractedSourceDocumentCount
+      summary.reviewedSourceDocumentCount = chosen.status.reviewedSourceDocumentCount
+      summary.staleSourceDocumentCount = chosen.status.staleSourceDocumentCount
       summary.pendingExtractionSourceDocumentCount = chosen.status.pendingExtractionSourceDocumentCount
       summary.phase = chosen.status.phase
     } else {
+      summary.defaultExtractionSchemaId = null
+      summary.extractedSourceDocumentCount = 0
+      summary.reviewedSourceDocumentCount = 0
+      summary.staleSourceDocumentCount = 0
       summary.pendingExtractionSourceDocumentCount = project.sourceDocumentCount
       summary.phase = phaseOf(project.sourceDocumentCount, false, false, false, project.sourceDocumentCount)
     }

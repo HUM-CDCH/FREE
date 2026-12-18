@@ -808,4 +808,17 @@ describe('template blocker handling in chatGuide', () => {
     })
     expect(moreCard?.options.find(o => o.action === 'pilot')?.disabled).toBe(true)
   })
+
+  it('disables Save, Discard, and Not yet while a result-correction batch is saving (Round 18 #12)', () => {
+    const idle = correctionStep(1, 2, false)
+    expect(idle.options.find(o => o.action === 'save-corrections')?.disabled).toBe(false)
+    expect(idle.options.find(o => o.action === 'discard-corrections')?.disabled).toBe(false)
+    expect(idle.options.find(o => o.action === 'dismiss')?.disabled).toBe(false)
+
+    const saving = correctionStep(1, 2, true)
+    expect(saving.busy).toBe(true)
+    expect(saving.options.find(o => o.action === 'save-corrections')?.disabled).toBe(true)
+    expect(saving.options.find(o => o.action === 'discard-corrections')?.disabled).toBe(true)
+    expect(saving.options.find(o => o.action === 'dismiss')?.disabled).toBe(true)
+  })
 })

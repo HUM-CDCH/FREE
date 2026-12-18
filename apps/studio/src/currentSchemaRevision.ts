@@ -60,6 +60,8 @@ export type SchemaEditorPersistence = {
   ): 'adopted' | 'conflict' | 'noop'
   reset?(): void
   markDeletedError?(error: Error): void
+  editGeneration?(): number
+  acknowledgedGeneration?(): number
   waitForInFlight?(): Promise<void> | null
   fetchCurrent?(
     signal?: AbortSignal,
@@ -278,6 +280,12 @@ export function durableSchemaPersistence(options: {
     },
     pendingSourceCoverage() {
       return replacement
+    },
+    editGeneration() {
+      return coordinator?.editGeneration() ?? 0
+    },
+    acknowledgedGeneration() {
+      return coordinator?.acknowledgedGeneration() ?? 0
     },
     restoreEdit(definition, pendingCoverage, recordScope) {
       if (!coordinator) return
@@ -927,66 +935,92 @@ export function createSchemaEditorController(
       const adoptionToken = { signal }
       pendingAdoption = adoptionToken
       persistence.edit(definition, coverage, nextScope)
+      const adoptionGen = persistence.editGeneration?.() ?? null
       let revision: AcknowledgedSchemaRevision | null
       try {
         revision = await flushPersistence()
       } catch (error) {
         if (pendingAdoption === adoptionToken) pendingAdoption = null
         const currentSave = persistence.saveState()
-        const alreadyCommittedBeyondPrev =
-          prevSave !== null &&
-          currentSave !== null &&
-          (
-            currentSave.acknowledged.schemaRevisionId !== prevSave.acknowledged.schemaRevisionId ||
-            currentSave.acknowledged.revisionNumber !== prevSave.acknowledged.revisionNumber
-          )
-        if (alreadyCommittedBeyondPrev) {
-          // Generated revision R2 already committed durably before a follow-up edit (such as a
-          // concurrent Record Scope change) failed: never roll back to R1; adopt the durable/current
-          // draft so the editor truthfully reflects R2 and preserves the failed follow-up change.
+        const acknowledgedGen = persistence.acknowledgedGeneration?.() ?? null
+        const committedThisAdoption =
+          adoptionGen !== null && acknowledgedGen !== null
+            ? acknowledgedGen >= adoptionGen
+            : (
+                prevSave !== null &&
+                currentSave !== null &&
+                (
+                  currentSave.acknowledged.schemaRevisionId !== prevSave.acknowledged.schemaRevisionId ||
+                  currentSave.acknowledged.revisionNumber !== prevSave.acknowledged.revisionNumber
+                ) &&
+                sameSchemaDefinition(currentSave.acknowledged, definition)
+              )
+        if (committedThisAdoption) {
+          // Generated/imported revision R2 already committed durably before a follow-up edit (such as
+          // a concurrent Record Scope change R3) failed: adopt R2 cleanly, leave the failed follow-up
+          // save in persistence for Retry, and return true so regeneration does NOT falsely report
+          // "The current saved template is unchanged." (Round 18 #11).
           if (!disposed && epoch === replacementVersion && currentSave !== null) {
+            pendingRecordScope = null
             draft = normalizeSchemaDefinition(currentSave.draft)
             draftVersion += 1
             replacementVersion += 1
             sourceCoverage = coverage
           }
-        } else if (
+          if (signal?.aborted || disposed) return false
+          return true
+        }
+        // This adoption did NOT commit (even if an earlier in-flight autosave R2 committed before our
+        // queued import/regeneration R3 failed — Round 18 #6). Discard the hidden failed replacement
+        // so a later flush/blur/navigation/quit can never silently commit a canceled import or failed
+        // regeneration, while preserving any already-acknowledged prior revision or pending local edit.
+        if (
           !(error instanceof SchemaRevisionConflictError) &&
           !disposed &&
           epoch === replacementVersion &&
-          draftVersion === draftVersionAtStart &&
           prevSave !== null
         ) {
-          // On a non-conflict save failure (or cancellation) where no newer local edit superseded the visible draft,
-          // discard the hidden failed replacement from the save coordinator so a later blur/navigation/quit
-          // flush never silently retries and commits a canceled import or failed regeneration, while restoring
-          // the prior pending source-coverage declaration instead of clearing it with an explicit null.
-          if (prevSave.status === 'saved') {
-            persistence.reloadCurrent(prevSave.acknowledged)
-          } else if (prevDraft !== null) {
-            if (persistence.restoreEdit) {
-              persistence.restoreEdit(prevDraft, prevPendingCoverage, prevSave.recordScope)
-            } else {
-              persistence.edit(prevDraft, undefined, prevSave.recordScope)
+          const latestAck = currentSave?.acknowledged ?? prevSave.acknowledged
+          const priorSaveLanded =
+            currentSave !== null &&
+            (
+              latestAck.schemaRevisionId !== prevSave.acknowledged.schemaRevisionId ||
+              latestAck.revisionNumber !== prevSave.acknowledged.revisionNumber
+            )
+          if (draftVersion === draftVersionAtStart) {
+            if (
+              prevSave.status === 'saved' ||
+              (priorSaveLanded &&
+                prevDraft !== null &&
+                sameSchemaDefinition(prevDraft, latestAck) &&
+                prevSave.recordScope === latestAck.recordScope)
+            ) {
+              persistence.reloadCurrent(latestAck)
+              if (priorSaveLanded) {
+                draft = normalizeSchemaDefinition(latestAck)
+                draftVersion += 1
+              }
+            } else if (prevDraft !== null) {
+              if (persistence.restoreEdit) {
+                persistence.restoreEdit(prevDraft, prevPendingCoverage, prevSave.recordScope)
+              } else {
+                persistence.edit(prevDraft, undefined, prevSave.recordScope)
+              }
             }
-          }
-        } else if (
-          !(error instanceof SchemaRevisionConflictError) &&
-          !disposed &&
-          epoch === replacementVersion &&
-          prevSave !== null &&
-          prevDraft !== null &&
-          currentSave !== null &&
-          !sameSchemaDefinition(prevDraft, currentSave.draft) &&
-          sameSchemaDefinition(prevDraft, draft ?? prevDraft)
-        ) {
-          // R2 itself failed to commit (acknowledged is still R1) while the researcher changed
-          // Record Scope during R2's save: keep the researcher's Record Scope choice on prevDraft
-          // without leaving the hidden failed R2 fields inside persistence.
-          if (persistence.restoreEdit) {
-            persistence.restoreEdit(prevDraft, prevPendingCoverage, currentSave.recordScope)
-          } else {
-            persistence.edit(prevDraft, undefined, currentSave.recordScope)
+          } else if (
+            prevDraft !== null &&
+            currentSave !== null &&
+            !sameSchemaDefinition(prevDraft, currentSave.draft) &&
+            sameSchemaDefinition(prevDraft, draft ?? prevDraft)
+          ) {
+            // Replacement itself failed (acknowledged stayed R1 or moved only to prior autosave R2)
+            // while the researcher changed Record Scope during the failed save: keep their Record Scope
+            // choice on prevDraft without leaving the hidden failed replacement fields inside persistence.
+            if (persistence.restoreEdit) {
+              persistence.restoreEdit(prevDraft, prevPendingCoverage, currentSave.recordScope)
+            } else {
+              persistence.edit(prevDraft, undefined, currentSave.recordScope)
+            }
           }
         }
         if (signal?.aborted || disposed) return false

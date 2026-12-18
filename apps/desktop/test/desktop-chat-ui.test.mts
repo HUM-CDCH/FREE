@@ -63,6 +63,7 @@ const {
   stoppableActiveBatchJobs,
 } = await import('../ui/Inspector.tsx')
 const {
+  Dialog,
   commitAdmittedJobSelection,
   confirmStopExtraction,
   guardAdmitForActiveDocument,
@@ -82,6 +83,7 @@ const { nextStep } = await import('../../studio/src/chatGuide')
 const { countSchemaNodes } = await import('../../studio/shared/template')
 const {
   default: Project,
+  defaultTemplateHintsForProject,
   desktopImportedSchemaName,
   pendingBatchSources,
   projectSummaryForTemplate,
@@ -90,7 +92,7 @@ const {
   shouldApplyCreatedTemplate,
 } = await import('../ui/Project.tsx')
 const { default: ApproveSchemaDialog } = await import('../../studio/src/projectContexts/ApproveSchemaDialog')
-const { explain, explainDesktopError, Session } = await import('../ui/session.ts')
+const { assignedTarget, destination, explain, explainDesktopError, Session } = await import('../ui/session.ts')
 
 const PROJECT_ID = '11111111-1111-4111-8111-111111111111'
 const DOC_ID = '22222222-2222-4222-8222-222222222222'
@@ -5765,6 +5767,274 @@ test('Round 17 #1, #3, #8, #10 & #12: capture extract target + explicit nulls, c
     })
     assert.deepEqual(projectStopCalls, ['job-pilot-2', 'job-pilot-1'])
     assert.equal(projectRefreshes, 1)
+  } finally {
+    await React.act(async () => { root.unmount() })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, savedGlobals)
+  }
+})
+
+test('Round 18 #1, #5, #8 & #10: assignedTarget preserves unavailable Extraction target for HTTP chat/edits, pinnedRestartJob beats older open R1 job, locked Stop dialog blocks Cancel/Escape, and default template matches Home', async () => {
+  const HTTP_TARGET = {
+    id: 'conn-http',
+    provider: 'openai' as const,
+    model: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'remembered' as const,
+    contextTokens: 32000,
+    maxTokens: 4096,
+  }
+  const CODEX_TARGET = {
+    id: 'conn-codex',
+    provider: 'codex-cli' as const,
+    model: 'gpt-5-codex',
+    baseUrl: 'https://chatgpt.com/backend-api/codex',
+    credential: 'none' as const,
+    contextTokens: 32000,
+    maxTokens: 4096,
+  }
+  const EXPIRED_SESSION_TARGET = {
+    id: 'conn-session-expired',
+    provider: 'openai-compatible' as const,
+    model: 'llama-3.3',
+    baseUrl: 'https://provider.example/v1',
+    credential: 'session' as const,
+    contextTokens: 32000,
+    maxTokens: 4096,
+  }
+
+  // #1 (HIGH): Codex assigned exclusively to Extraction while Codex runtime is NOT installed (or session-only
+  //            Extraction key expired): destination('extract') is undefined (blocking extraction), while
+  //            assignedTarget('extract') STILL returns the saved Target matching backend Connections.effective('extract')
+  //            so unrelated HTTP Chat and Template edits do NOT fail with connection_changed!
+  const wsUnavailableCodex = {
+    connections: [HTTP_TARGET, CODEX_TARGET],
+    roles: { chat: HTTP_TARGET, schema: HTTP_TARGET, extract: CODEX_TARGET },
+    effectiveRoles: { chat: HTTP_TARGET.id, schema: HTTP_TARGET.id, extract: CODEX_TARGET.id },
+    sessionMissing: [],
+    codexRuntime: { status: 'not_installed' as const, installedVersion: null, error: null },
+  } as unknown as DesktopWorkspaceState
+  assert.equal(destination(wsUnavailableCodex, 'extract'), undefined)
+  assert.deepEqual(assignedTarget(wsUnavailableCodex, 'extract'), CODEX_TARGET)
+  assert.deepEqual(assignedTarget(wsUnavailableCodex, 'chat'), HTTP_TARGET)
+  assert.deepEqual(assignedTarget(wsUnavailableCodex, 'schema'), HTTP_TARGET)
+
+  const wsExpiredSession = {
+    connections: [HTTP_TARGET, EXPIRED_SESSION_TARGET],
+    roles: { chat: HTTP_TARGET, schema: HTTP_TARGET, extract: EXPIRED_SESSION_TARGET },
+    effectiveRoles: { chat: HTTP_TARGET.id, schema: HTTP_TARGET.id, extract: EXPIRED_SESSION_TARGET.id },
+    sessionMissing: [EXPIRED_SESSION_TARGET.id],
+  } as unknown as DesktopWorkspaceState
+  assert.equal(destination(wsExpiredSession, 'extract'), undefined)
+  assert.deepEqual(assignedTarget(wsExpiredSession, 'extract'), EXPIRED_SESSION_TARGET)
+
+  const wsUnassignedExtract = {
+    connections: [HTTP_TARGET],
+    roles: { chat: HTTP_TARGET, schema: HTTP_TARGET, extract: undefined },
+    effectiveRoles: { chat: HTTP_TARGET.id, schema: HTTP_TARGET.id, extract: null },
+    sessionMissing: [],
+  } as unknown as DesktopWorkspaceState
+  assert.equal(assignedTarget(wsUnassignedExtract, 'extract'), null)
+
+  // Verify desktopSchemaChatTransport wired with assignedTarget sends CODEX_TARGET (never null) for expectedExtractTarget!
+  const ipcCalls: Array<{ method: string; params: Record<string, unknown> }> = []
+  const transport = desktopSchemaChatTransport({
+    projectId: PROJECT_ID,
+    getCurrentSchema: () => ({ recordDescription: 'Letters', schemaNodes: [{ id: 'f1', name: 'sender', type: 'string' }] }),
+    hasExtraction: () => false,
+    getChatTarget: () => assignedTarget(wsUnavailableCodex, 'chat'),
+    getSchemaTarget: () => assignedTarget(wsUnavailableCodex, 'schema'),
+    getExtractTarget: () => assignedTarget(wsUnavailableCodex, 'extract'),
+    invoke: async <T,>(method: string, params?: object): Promise<T> => {
+      ipcCalls.push({ method, params: (params ?? {}) as Record<string, unknown> })
+      return (method === 'schemaChat' ? { kind: 'answer', answer: 'ok' } : { status: 'answered', answer: 'ok' }) as T
+    },
+  })
+  const captured = transport.captureTargets?.()
+  await transport.edit(
+    { projectContextId: PROJECT_ID, extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1, sourceRepresentationRevisionId: SRC_REV_1 },
+    'What is on page 1?',
+    new AbortController().signal,
+    'op-r18-1',
+    [],
+    null,
+    false,
+    null,
+    undefined,
+    captured,
+  )
+  assert.deepEqual(ipcCalls[0]?.params.expectedTarget, HTTP_TARGET)
+  assert.deepEqual(ipcCalls[0]?.params.expectedSchemaTarget, HTTP_TARGET)
+  assert.deepEqual(ipcCalls[0]?.params.expectedExtractTarget, CODEX_TARGET)
+
+  // #5 (MEDIUM): Paused extraction on reprocessed PDF revision R1 + stopped extraction on R2 during
+  //              cross-template restart -> pinnedJobId ('job-r2') takes precedence over older paused R1 job!
+  const SCHEMA_A = 'cccccccc-cccc-4ccc-8ccc-cccccccccc01'
+  const SCHEMA_B = 'cccccccc-cccc-4ccc-8ccc-cccccccccc02'
+  const REV_A1 = 'dddddddd-dddd-4ddd-8ddd-dddddddddd01'
+  const REV_B1 = 'dddddddd-dddd-4ddd-8ddd-dddddddddd02'
+  const schemasAB: DesktopWorkspaceState['schemas'] = [
+    { id: REV_A1, extractionSchemaId: SCHEMA_A, revisionNumber: 1, approved: true, createdAt: '2026-12-01T00:00:00.000Z', definition: {} },
+    { id: REV_B1, extractionSchemaId: SCHEMA_B, revisionNumber: 1, approved: false, createdAt: '2026-12-02T00:00:00.000Z', definition: {} },
+  ]
+  const pausedR1: DesktopWorkspaceState['jobs'][number] = {
+    id: 'job-r1-paused',
+    documentId: 'doc-reprocessed',
+    state: 'paused',
+    intent: 'PAUSE',
+    version: 1,
+    epoch: 1,
+    unknown: 0,
+    error: null,
+    reviewed: false,
+    inputs: {
+      projectId: PROJECT_ID,
+      sourceRevisionId: SRC_REV_1,
+      sourceName: 'doc.pdf',
+      schemaRevisionId: REV_A1,
+      strategy: 'CATALOG',
+      mode: 'single',
+      target: HTTP_TARGET,
+    },
+  }
+  const stoppedR2: DesktopWorkspaceState['jobs'][number] = {
+    ...pausedR1,
+    id: 'job-r2-stopped',
+    state: 'stopped',
+    intent: 'STOP',
+    inputs: { ...pausedR1.inputs, sourceRevisionId: SRC_REV_2, mode: 'batch', batchId: 'batch-r2' },
+  }
+  assert.equal(
+    resolveLatestDocumentJob({
+      jobs: [stoppedR2, pausedR1],
+      documentId: 'doc-reprocessed',
+      selectedSchemaId: SCHEMA_B,
+      schemas: schemasAB,
+      pinnedJobId: 'job-r2-stopped',
+    })?.id,
+    'job-r2-stopped',
+    'pinnedJobId MUST beat older unfinished R1 job so RailChat observes R2 STOPPED and admits template B',
+  )
+
+  // #10 (LOW, UI side): With no approved template, reviewed draft A ready for approval MUST be selected
+  //                     over newer untouched draft B (matching Home directory() priority)!
+  const reviewedDraftA = {
+    id: SCHEMA_A,
+    projectContextId: PROJECT_ID,
+    name: 'Reviewed Draft A',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    latestRevisionId: REV_A1,
+    latestRevisionNumber: 1,
+    latestOrigin: 'researcher-edit' as const,
+    latestSummary: 'A',
+    latestCreatedAt: '2026-12-01T00:00:00.000Z',
+    latestStabilisedAt: null,
+    latestFieldCount: 1,
+    hasStabilisedRevision: false,
+    extractionCount: 1,
+  }
+  const newerDraftB = {
+    ...reviewedDraftA,
+    id: SCHEMA_B,
+    name: 'Untouched Draft B',
+    createdAt: '2026-12-02T00:00:00.000Z',
+    latestRevisionId: REV_B1,
+    latestCreatedAt: '2026-12-02T00:00:00.000Z',
+    extractionCount: 0,
+  }
+  const reviewedJobA: DesktopWorkspaceState['jobs'][number] = {
+    ...pausedR1,
+    id: 'job-a-reviewed',
+    state: 'complete',
+    intent: 'RUN',
+    reviewed: true,
+    inputs: { ...pausedR1.inputs, schemaRevisionId: REV_A1 },
+  }
+  const hintsFromHome = defaultTemplateHintsForProject(
+    {
+      jobs: [reviewedJobA],
+      projects: [{
+        id: PROJECT_ID,
+        name: 'Multi-draft',
+        summary: {
+          sourceDocumentCount: 1,
+          extractedSourceDocumentCount: 1,
+          reviewedSourceDocumentCount: 1,
+          staleSourceDocumentCount: 0,
+          extractionCount: 1,
+          pendingExtractionSourceDocumentCount: 0,
+          currentSchemaRevisionId: REV_A1,
+          schemaStabilised: false,
+          currentSchemaRevisionReviewed: true,
+          runningBatch: null,
+          phase: 'approve' as const,
+        },
+      }] as unknown as DesktopWorkspaceState['projects'],
+    },
+    PROJECT_ID,
+  )
+  assert.equal(resolveSelectedProjectTemplate([newerDraftB, reviewedDraftA], null, hintsFromHome)?.id, SCHEMA_A)
+  assert.equal(pinSelectedTemplateId(null, [newerDraftB, reviewedDraftA], null, null, hintsFromHome), SCHEMA_A)
+  assert.equal(resolveSelectedProjectTemplate([newerDraftB, reviewedDraftA], null, { jobs: [reviewedJobA] })?.id, SCHEMA_A)
+
+  // #8 (MEDIUM): Locked Stop dialog disables Cancel AND ignores Escape/dismiss while Stopping IPC is in flight!
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & typeof globalThis } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' })
+  const win = dom.window as unknown as Window & typeof globalThis
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  let dismissedCount = 0
+  try {
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          { value: { data: wsUnavailableCodex, work: async () => true, refresh: () => {}, connect: () => {} } },
+          React.createElement(
+            Dialog,
+            {
+              title: 'Stop extraction?',
+              locked: true,
+              close: () => { dismissedCount += 1 },
+              confirm: { label: 'Stopping…', danger: true, disabled: true, run: () => {} },
+            },
+            React.createElement('p', null, 'Stopping is permanent.'),
+          ),
+        ),
+      )
+      await Promise.resolve()
+    })
+    const cancelBtn = [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Cancel') as HTMLButtonElement | undefined
+    assert.ok(cancelBtn, 'Cancel button must render inside Stop dialog')
+    assert.equal(cancelBtn!.disabled, true, 'Cancel button MUST be disabled while Stop IPC is in flight')
+    const dialogEl = container.querySelector('dialog') as HTMLDialogElement | null
+    assert.ok(dialogEl, 'Modal dialog element must render')
+    await React.act(async () => {
+      cancelBtn!.click()
+      dialogEl!.dispatchEvent(new win.Event('cancel', { cancelable: true }))
+      await Promise.resolve()
+    })
+    assert.equal(dismissedCount, 0, 'Cancel click and Escape MUST NOT dismiss locked Stop dialog during in-flight IPC')
   } finally {
     await React.act(async () => { root.unmount() })
     ;(dom.window as unknown as { close?: () => void }).close?.()
