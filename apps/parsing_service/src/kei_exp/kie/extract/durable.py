@@ -393,7 +393,7 @@ class CapturePlanner:
                 counter, system, user, schema, max_tokens, minimum_reply_tokens, chat
             )
             minimum = reserve if minimum_reply_tokens is None else minimum_reply_tokens
-            # Boundary discovery and independent Article verification use only the source supplied to them.
+            # Discovery, premise summaries and independent Article verification use source evidence alone.
             if stage == "discovery" or source_only:
                 examples = []
                 omissions = [{"id": revision["id"], "reason": "stage"} for revision in capture["candidates"]]

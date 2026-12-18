@@ -1,5 +1,5 @@
 """What a run is on disk: `runs/<id>/` holds `input.pdf`, `params.json` (the request `prepare_run` recorded),
-`result/`, `extractions/` and, when asked for, `debug/`. `INBOX` is where Studio stages sources.
+`result/` and, when asked for, `debug/`. `INBOX` is where Studio stages sources.
 
 Light on purpose: the slot lock (`workflows/slot.py`) imports this module before it takes the lock, so a second
 worker is refused before it loads the model stack; `execution_for` imports the conversion stages when called.

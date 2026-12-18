@@ -50,8 +50,9 @@ and nothing in the run was written for 24 h, then the conversion's history.
 kei never reads Studio's schemas; the rules are in the spec's
 [Deletion and garbage collection](../../docs/design/unified-durable-execution.md#deletion-and-garbage-collection).
 
-The worker registers `convert`, `deleteRuns` and three durable Extraction
-workflows: Studio enqueues `extractDurableV1` on `kei-extract` and
+The worker registers `convert`, `deleteRuns`, `reviewSnapshotV1` for review
+signals and three durable Extraction workflows. Studio enqueues
+`extractDurableV1` on `kei-extract` and
 `deleteDurableHistoryV1` on `kei-gc`, and each attempt starts its
 `extractionCallV1` children directly (ID `kei-call:<attempt>:<capture>`),
 outside any lane limit. Each planned call starts at once, up to

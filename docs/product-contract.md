@@ -26,9 +26,30 @@ durable value contracts as the web service. New Desktop Article extractions use
 `source_spans` with `document_overflow: "batches"`, `batches_version: 2` and
 `row_blocks: "auto"`. Resume and edits that keep the reader preserve the original
 pins, including selections that omit `row_blocks` or both `row_blocks` and
-`batches_version`. Desktop counts tokens locally using an upper bound.
-Source files are copied locally.
-Layout and optional OCR run locally; local PDF model weights, optional CUDA,
+`batches_version`. Article selections with replay keys v3 and HTTP destinations
+for both roles can issue two independent calls at a time. Earlier keys and CLI
+destinations keep serial Article dispatch. Provisional Article Evidence can
+carry `partialRecord: true` only before final arbitration.
+
+For vLLM extraction, the local writer can preflight the actual messages with
+the selected server's `/tokenize` route. The writer checks the connection before
+each request and keeps credentials out of the reader. A probe binds the
+tokenizer and served context to the attempt. Its fingerprint accompanies saved
+answers for replay. The smaller of the configured and served contexts applies.
+A changed fingerprint or a mismatch with reported prompt usage invalidates
+the budget. Historical byte-budget answers, servers without the route or a
+usable probe fingerprint, and other providers retain conservative budgets.
+
+Desktop copies source files locally. Layout, optional OCR and optional
+TableFormer run locally. TableFormer has its own verified revision and applies
+to native text. Completed results may carry additional review checks. Local
+Multilingual E5 checks unusual readings, and mDeBERTa checks Catalog Evidence.
+Token judgments require the calibrated checkpoint, chosen log probabilities
+and exact output byte alignment. Missing inputs leave the corresponding
+judgment unavailable. Checks are independent of researcher decisions and
+their absence cannot invalidate an extraction.
+
+Local PDF and review model weights, optional CUDA,
 and the optional Codex runtime (`codex-app-server`) require explicit user
 confirmation and SHA-256 verification before installation or use. Local GPU and
 memory detection runs strictly on-device inside an isolated native host helper
@@ -109,8 +130,8 @@ FREE's normative product and safety contract is:
 1. **Authenticated ownership.** Every Project Context, source document,
    schema, extraction, evidence link, and review decision belongs to an
    authenticated Researcher Account. Reads and writes are scoped to that
-   researcher. Static assets, health endpoints, and the OIDC
-   login/callback/signed-out endpoints may be public.
+   researcher. Static assets, health endpoints, `GET /api/auth/session` and
+   the OIDC login/callback/signed-out endpoints may be public.
 2. **Real authentication paths.** Local development uses an isolated mock OIDC
    provider through the same authorization-code, session, and ownership path
    used with Microsoft Entra. Production uses a single-tenant Entra
@@ -307,8 +328,9 @@ FREE's normative product and safety contract is:
    uses the configured provider directly for Schema Suggestion and Interaction.
    Their output format needs no setting: FREE uses the adapter's output
    support, falls back to prompt-only generation only after an explicit
-   unsupported-format response, keeps that route prompt-only until Studio
-   restarts, and still validates what returns. The configuration is validated
+   unsupported-format response, and still validates what returns. Studio
+   remembers up to 256 prompt-only routes per process. A restart or eviction
+   clears the learned capability. The configuration is validated
    whenever it is saved, so there is no reset.
 8. **Safe startup.** Authored forward migrations finish before Studio becomes
    ready, both for a fresh database and an already-migrated one. Studio's
@@ -454,8 +476,9 @@ once it has drained, unless a later Pause, Stop, input edit, Apply changes or
 Discard changes cancels it.
 
 A researcher's active edits can guide the Project's later admitted calls other
-than record-boundary discovery and the independent verification of derived Article
-answers, wherever their field keeps its meaning, with optional Evidence from the
+than record-boundary discovery, source-only premise summaries and independent
+verification of derived Article answers, wherever their field keeps its
+meaning, with optional Evidence from the
 correction's own source. An incompatible correction
 stays saved but never enters the consuming target's context, and FREE
 classifies no guidance conflicts automatically. Each Batch Extraction member

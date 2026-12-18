@@ -16,7 +16,9 @@ uv sync --frozen --no-dev --managed-python --project apps/desktop/python
 pnpm desktop
 ```
 
-Studio and Desktop compile the same React views. The local build includes fonts
+Desktop shares React views for templates, results, review, comparisons and
+model configuration with Studio. The local shell, setup and permission dialogs
+are specific to Desktop. The local build includes fonts
 and assets for offline use. The Studio development packages are build inputs only.
 
 On a fresh archive, the two-step **Easy setup** wizard opens automatically (and
@@ -35,7 +37,8 @@ Open setup wizard**):
    hardware summary, inspect source/revision/size details, and select and
    download **Layout · Heron-101** (required for local PDF reading), **OCR ·
    Surya 2** (default local OCR engine), **OCR · Granite Docling v2 2B**
-   (alternative local OCR engine), and optional **CUDA** (when a signed runtime
+   (alternative local OCR engine), optional **TableFormer**, **Multilingual
+   E5**, **mDeBERTa** and optional **CUDA** (when a signed runtime
    offer is present; pre-selected only on compatible NVIDIA GPUs with at least
    5.5 GiB dedicated VRAM and still requiring explicit **Download selected**
    confirmation), or click **Back** / **Skip for now**.
@@ -156,8 +159,8 @@ Open any PDF to work in the same docked right rail as the web Studio:
   proposed correction batch, saving completes for the accepted values with
   **Discard** disabled until the save finishes.
 - **Single-document and pilot extraction before approval**: run single-document
-  or pilot (up to 5 documents) extractions before template approval. Complete
-  and **Finalize review** on an extraction using that template revision to
+  or pilot (up to 5 documents) extractions before template approval. Decide
+  each reviewable value and choose **Mark as reviewed** on an extraction using that template revision to
   enable **Approve template** (first approval); later revisions of an already
   approved template can be re-approved immediately. Full batch runs require an
   approved template revision. A completed Catalog extraction can contain zero
@@ -193,7 +196,7 @@ Open any PDF to work in the same docked right rail as the web Studio:
     bytes with SHA-256 inside `<profile>/ingestions/<id>.pdf` at enqueue time so
     external host paths never enter SQLite) with per-file page layout
     (`single` / `spread`, splitting 1-bit scanned two-page spreads).
-  - **Value & document history**: inspect all extractions of a document across
+  - **Value & document history**: inspect up to the 100 most recent extractions of a document across
     source revisions (**Document history**), compare extractions side by side,
     and trace whole-value decisions across runs (**Value history**, per ADR 0049).
   - **Unified Web-parity exports**: CSV, XLSX (with **Results**, **Extraction**,
@@ -214,12 +217,33 @@ directly (matching web Studio). In a field containing both a table and other
 data, use a whole-field decision to finish the review. Open the results and decisions header to read or export an
 earlier version.
 
-> **Intentional Article v2 token-budget difference**: Desktop's offline
-> OpenAI / OpenAI-compatible byte budgeter (`Budget` in `python/reader.py`) sets
-> `upper_bound = True` (reserving one token per UTF-8 byte without calling a
-> remote tokenizer), matching Studio Web's Codex / Claude Code path rather than
-> vLLM's exact model tokenizer. On dense Article documents near the context
-> window limit this can split into slightly smaller conservative batches.
+### Extraction, timing and review
+
+Article can send up to two independent requests concurrently when both roles
+use HTTP and the selection uses replay keys v3. CLI and older replay formats
+run Article serially. Pause saves replies already in flight before stopping.
+
+For a vLLM extraction, Desktop sends a synthetic probe and then the actual
+messages to the selected server's `/tokenize` endpoint. Counts include the
+chat template and any schema instructions. Exact sizing enables the shared
+long-document Article planner when its page, size and context conditions
+hold. If the route is absent or the probe lacks token IDs, Desktop uses a
+conservative budget. Other providers and older saved byte budgets keep their
+existing policies. Changed tokenizer fingerprints or inconsistent reported
+usage stop the run. Check the serving model and its context before resuming.
+
+Before a batch starts, Desktop estimates time using the median elapsed time
+per page from up to 50 uninterrupted first attempts in this project with
+the same template revision, strategy and Fields destination. It excludes
+queue time. During a running batch, completed members supply the estimate
+for the remaining pages. Without comparable timings no estimate is shown.
+
+**Check first** can use uncertain token readings and unusual values. Catalog
+also checks whether linked Evidence supports a value. Token judgments require
+structured output from `nvidia/Qwen3.8-27B-NVFP4` on vLLM or OpenAI-compatible
+HTTP, with verified output bytes and chosen log probabilities. Missing
+probabilities leave the affected readings unassessed. The checks run on the
+completed result and never change saved values or review decisions.
 
 ## PDF models and offline work
 
@@ -229,6 +253,13 @@ wizard**) to select and download local PDF parsing models in one batch, or open
 
 - **Layout · Heron-101**: [Heron](https://huggingface.co/docling-project/docling-layout-heron-101)
   (307 MB), required for local PDF reading.
+- **Native tables — TableFormer** from [Docling](https://huggingface.co/docling-project/docling-models/tree/fc0f2d45e2218ea24bce5045f58a389aed16dc23/model_artifacts/tableformer)
+  (358 MB) adds table structure to native text. Its files live in a separate
+  verified revision. Reprocess an existing PDF to use it.
+- **Unusual values — Multilingual E5** (1.14 GB) checks populations of
+  comparable readings within a field.
+- **Catalog evidence — mDeBERTa** (about 560 MB) checks linked passages.
+  Both review models are optional and run locally on CPU.
 - **OCR · Surya 2**: [Surya 2](https://huggingface.co/datalab-to/surya-ocr-2)
   (1.37 GB), the default local OCR engine for scanned pages and missing text
   (executed locally via `transformers` using pinned weights downloaded on
@@ -301,12 +332,9 @@ independent pause, stop and resume controls. Pause waits for pending answers.
 Stop is permanent. Open **Local archive** and choose **Quit FREE** to suspend
 active work and close the application.
 
-> **Documented PDF & OCR differences vs. Web**: Desktop executes **Surya 2**
-> and **Granite Docling v2 2B** locally via `transformers` rather than Web's
-> server-hosted vLLM OCR model catalogue, keeps Docling **TableFormer** gated on
-> locally downloaded table-structure weights in the offline artifacts directory,
-> and applies spread splitting (`layout: "spread"`) to 1-bit scanned spreads
-> (matching Web's 1-bit-only spread-split contract).
+Desktop executes **Surya 2** and **Granite Docling v2 2B** locally via
+`transformers`. Scans use OCR. Spread splitting (`layout: "spread"`) applies
+to 1-bit scanned spreads.
 
 ## Backups and recovery
 
