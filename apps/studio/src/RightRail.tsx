@@ -204,7 +204,11 @@ function RightRail({
   // When a linked historical/finalized review cut was requested (inspection.cut !== null), never allow
   // chat corrections while it is still loading or if loading failed (activeDisplayedCut === null).
   const awaitingLinkedCut = inspection.cut !== null && activeDisplayedCut === null
-  const shownReadOnly = inspection.readOnly || Boolean(activeDisplayedCut?.readOnly) || awaitingLinkedCut
+  // Distinguish (a) inspecting another Extraction (`inspection.readOnly`, where Web keeps latest
+  // `control` and host-allowed `run` reachable per chatGuide) from (b) a local historical decision
+  // cut opened inside Results on the latest Extraction (`localHistoricalCutReadOnly`).
+  const localHistoricalCutReadOnly = !inspection.readOnly && (Boolean(activeDisplayedCut?.readOnly) || awaitingLinkedCut)
+  const shownReadOnly = inspection.readOnly || localHistoricalCutReadOnly
   const shownPage = shownReading?.latestPage?.extractionId === shownExtractionId
     ? shownReading.latestPage
     : null
@@ -599,9 +603,9 @@ function RightRail({
         // A message asking for the template again opens the dialog that asks first, as the workflow line's Regenerate does.
         onRegenerate={onGenerateInstructions && schemaReady && !readOnly && !shownReadOnly ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
         recordScope={recordScope}
-        run={shownReadOnly ? null : run && { ...run, unavailableReason: runUnavailableReason }}
+        run={localHistoricalCutReadOnly ? null : run && { ...run, unavailableReason: runUnavailableReason }}
         corrections={corrections}
-        control={shownReadOnly ? null : control && (() => {
+        control={localHistoricalCutReadOnly ? null : control && (() => {
           const { blocked, description } = continuation(latestReading?.state)
           return { ...control, continueBlocked: blocked, continueDescription: description, pauseDescription: PAUSE_DESCRIPTION }
         })()}
@@ -617,7 +621,7 @@ function RightRail({
           openCompare({ mode: 'runs', baselineExtractionId, targetExtractionId })
         }
         readOnly={shownReadOnly}
-        project={shownReadOnly ? null : project}
+        project={localHistoricalCutReadOnly ? null : project}
         resultsShown={open && activeView === 'results'}
         templateShown={open && activeView === 'schema'}
         onShowView={handleViewChange}
