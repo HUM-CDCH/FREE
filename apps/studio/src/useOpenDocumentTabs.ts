@@ -68,7 +68,12 @@ export function useOpenDocumentTabs() {
     })
   }, [update])
 
-  return { tabsFor, activeSourceDocumentIdFor, open, activate, close, nextAfterClose, reconcile }
+  const hasTab = useCallback(
+    (project: string, id: string) => (latest.current[project]?.tabs ?? empty.tabs).some(tab => tab.sourceDocumentId === id),
+    [],
+  )
+
+  return { tabsFor, activeSourceDocumentIdFor, hasTab, open, activate, close, nextAfterClose, reconcile }
 }
 
 export function useDocumentNavigation(
@@ -78,10 +83,11 @@ export function useDocumentNavigation(
   sources?: readonly DocumentTab[],
   beforeNavigate?: (next: NavigableRoute) => Promise<boolean> | boolean,
 ) {
-  const { open, activate, close, nextAfterClose, reconcile, tabsFor, activeSourceDocumentIdFor } = useOpenDocumentTabs()
+  const { open, activate, close, nextAfterClose, reconcile, tabsFor, activeSourceDocumentIdFor, hasTab } = useOpenDocumentTabs()
   const project = route.kind === 'document' || route.kind === 'project' ? route.projectContextId : null
   const document = route.kind === 'document' ? route.sourceDocumentId : null
   const navSeqRef = useRef(0)
+  const pendingActivationRef = useRef<{ project: string; sourceDocumentId: string; seq: number } | null>(null)
 
   useLayoutEffect(() => {
     if (project && sources) reconcile(project, sources)
@@ -92,20 +98,29 @@ export function useDocumentNavigation(
     if (project && document && openedName !== undefined) open(project, document, openedName)
   }, [project, document, openedName, open])
 
-  function runGuarded(next: NavigableRoute, commit: () => void) {
+  function runGuarded(
+    next: NavigableRoute,
+    commit: () => void,
+    pendingActivation?: { project: string; sourceDocumentId: string },
+  ) {
     if (!beforeNavigate) {
       commit()
       return
     }
     const seq = ++navSeqRef.current
+    pendingActivationRef.current = pendingActivation ? { ...pendingActivation, seq } : null
     const decision = beforeNavigate(next)
     if (typeof decision === 'boolean') {
+      if (pendingActivationRef.current?.seq === seq) pendingActivationRef.current = null
       if (decision) commit()
       return
     }
     void decision.then(allowed => {
+      if (pendingActivationRef.current?.seq === seq) pendingActivationRef.current = null
       if (allowed && navSeqRef.current === seq) commit()
-    }, () => {})
+    }, () => {
+      if (pendingActivationRef.current?.seq === seq) pendingActivationRef.current = null
+    })
   }
 
   function show(projectContextId: string, sourceDocumentId: string) {
@@ -135,14 +150,27 @@ export function useDocumentNavigation(
         return
       }
       const next: NavigableRoute = { kind: 'document', projectContextId: project, sourceDocumentId: id }
-      runGuarded(next, () => {
-        activate(project, id)
-        navigate(next)
-      })
+      runGuarded(
+        next,
+        () => {
+          // Never reopen a tab that was closed or retired while `beforeNavigate` was pending.
+          if (!hasTab(project, id)) return
+          activate(project, id)
+          navigate(next)
+        },
+        { project, sourceDocumentId: id },
+      )
     },
     onClose(id: string) {
       if (id !== document) {
         close(project, id)
+        if (
+          pendingActivationRef.current?.project === project
+          && pendingActivationRef.current.sourceDocumentId === id
+        ) {
+          navSeqRef.current += 1
+          pendingActivationRef.current = null
+        }
         return
       }
       const previewNext = nextAfterClose(project, id)

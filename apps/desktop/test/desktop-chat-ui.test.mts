@@ -3688,8 +3688,11 @@ test('Round 10 HIGH #3 (hydration): useDesktopSchemaRevision hydrates omitted st
   }
 
   try {
-    // 1. Mount directly on a template whose state.schemas definition was omitted: fetches getSchemaRevision(REV_A1)
-    //    directly without listExtractionSchemas and enters view: 'editing' with A's real fields.
+    // 1. Mount directly on a template whose state.schemas definition was omitted (gated):
+    //    MUST start immediately in view: 'loading' (NOT 'empty'), reject prepareUse(), surface view: 'failed' + error on failure,
+    //    and recover cleanly into view: 'editing' on retryHydration()!
+    const gateA = Promise.withResolvers<unknown>()
+    gates.set(REV_A1, gateA)
     await React.act(async () => {
       root.render(React.createElement(Harness, {
         extractionSchemaId: SCHEMA_A,
@@ -3697,18 +3700,40 @@ test('Round 10 HIGH #3 (hydration): useDesktopSchemaRevision hydrates omitted st
         targetSchemaName: 'Template A',
         initialRevision: null,
       }))
+    })
+    assert.equal(controllerRef!.snapshot().view, 'loading', 'initial mount on omitted template MUST be loading, not empty')
+    assert.equal(controllerRef!.hydration().status, 'loading')
+    await assert.rejects(() => controllerRef!.prepareUse(), /finish loading/i)
+    assert.deepEqual(controllerRef!.commit(n => n, 'blocked'), { ok: false, reason: 'no-draft' })
+
+    // Fail initial fetch -> view: 'failed' (NOT 'empty'), prepareUse() rejects with error.
+    await React.act(async () => {
+      gateA.reject(new Error('save_failed'))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    gates.delete(REV_A1)
+    assert.equal(controllerRef!.snapshot().view, 'failed')
+    assert.equal(controllerRef!.hydration().status, 'failed')
+    assert.match(controllerRef!.hydration().error ?? '', /could not save|disk space/i)
+    await assert.rejects(() => controllerRef!.prepareUse())
+
+    // Retry succeeds -> transitions to view: 'editing' with A's real fields (0 listExtractionSchemas calls).
+    await React.act(async () => {
+      controllerRef!.retryHydration()
       await Promise.resolve()
       await Promise.resolve()
     })
     assert.equal(listCalls, 0)
-    assert.deepEqual(fetchedIds, [REV_A1])
+    assert.deepEqual(fetchedIds, [REV_A1, REV_A1])
+    assert.equal(controllerRef!.hydration().status, 'idle')
     assert.equal(controllerRef!.snapshot().view, 'editing')
     assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_A)
     assert.equal(controllerRef!.snapshot().schemaName, 'Template A')
     assert.equal(controllerRef!.snapshot().draft?.schemaNodes[0]?.name, 'alpha')
 
-    // 2. Switch from A (inline definition) -> B (omitted definition, gated in-flight): MUST NOT drop to 'empty'
-    //    while B is fetching, then transitions cleanly to B's real fields once getSchemaRevision(REV_B1) resolves.
+    // 2. Switch from clean A (inline definition) -> B (omitted definition, gated in-flight):
+    //    MUST NOT leave A editable/runnable under B's selection (view: 'loading', draft: null, prepareUse() rejects)!
     await React.act(async () => {
       root.render(React.createElement(Harness, {
         extractionSchemaId: SCHEMA_A,
@@ -3727,14 +3752,30 @@ test('Round 10 HIGH #3 (hydration): useDesktopSchemaRevision hydrates omitted st
         initialRevision: null,
       }))
     })
-    assert.equal(controllerRef!.snapshot().view, 'editing', 'must not drop to empty while hydrating B')
-    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_A)
+    assert.equal(controllerRef!.snapshot().view, 'loading', 'clean switch to omitted B must mask A with loading')
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_B)
+    assert.equal(controllerRef!.snapshot().draft, null)
+    await assert.rejects(() => controllerRef!.prepareUse(), /finish loading/i)
+    assert.deepEqual(controllerRef!.commit(n => n, 'must not edit A'), { ok: false, reason: 'no-draft' })
+
+    // Fail B fetch -> MUST show failed + Retry (never leaving A active or dropping to 'empty'), then Retry loads B!
     await React.act(async () => {
-      gateB.resolve(serverRevisions[REV_B1])
+      gateB.reject('provider_unavailable')
       await Promise.resolve()
       await Promise.resolve()
     })
     gates.delete(REV_B1)
+    assert.equal(controllerRef!.snapshot().view, 'failed')
+    assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_B)
+    assert.equal(controllerRef!.snapshot().draft, null)
+    assert.equal(controllerRef!.hydration().status, 'failed')
+    await assert.rejects(() => controllerRef!.prepareUse())
+    await React.act(async () => {
+      controllerRef!.retryHydration()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(controllerRef!.hydration().status, 'idle')
     assert.equal(controllerRef!.snapshot().view, 'editing')
     assert.equal(controllerRef!.snapshot().extractionSchemaId, SCHEMA_B)
     assert.equal(controllerRef!.snapshot().schemaName, 'Template B')
@@ -3814,4 +3855,70 @@ test('Round 10 HIGH #3 (hydration): useDesktopSchemaRevision hydrates omitted st
     ;(dom.window as unknown as { close?: () => void }).close?.()
     Object.assign(globalThis, saved)
   }
+})
+
+test('Round 11 #3 (transport): desktopProjectChatTransport sends multi-entry appends as one atomic items batch and preserves single-entry format', async () => {
+  const calls: Array<{ method: string; params: Record<string, unknown> | undefined }> = []
+  let failNext: unknown = null
+  const invoke = async <T,>(method: string, params?: object): Promise<T> => {
+    calls.push({ method, params: params as Record<string, unknown> | undefined })
+    if (failNext !== null) {
+      const err = failNext
+      failNext = null
+      throw err
+    }
+    return null as T
+  }
+  const transport = desktopProjectChatTransport(invoke)
+
+  // Empty append makes 0 IPC calls.
+  await transport.append(PROJECT_ID, [])
+  assert.equal(calls.length, 0)
+
+  // Single-entry append preserves `{ projectId, id, entry }` shape and attaches `rejectedId` on error.
+  await transport.append(PROJECT_ID, [
+    { id: '00000000-0000-4000-8000-000000000001', entry: { kind: 'step', title: 'Extraction', choice: 'Pause' } },
+  ])
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], {
+    method: 'appendProjectChat',
+    params: {
+      projectId: PROJECT_ID,
+      id: '00000000-0000-4000-8000-000000000001',
+      entry: { kind: 'step', title: 'Extraction', choice: 'Pause' },
+    },
+  })
+  failNext = 'secret_in_message'
+  await assert.rejects(
+    () => transport.append(PROJECT_ID, [
+      { id: '00000000-0000-4000-8000-000000000002', entry: { kind: 'message', role: 'user', text: 'sk-secret' } },
+    ]),
+    (err: unknown) => {
+      const e = err as Error & { code?: string; rejectedId?: string }
+      return e.code === 'secret_in_message' && e.rejectedId === '00000000-0000-4000-8000-000000000002'
+    },
+  )
+
+  // Multi-entry append sends ONE atomic `{ projectId, items }` IPC call (never splitting doc marker from its entry).
+  calls.length = 0
+  const batch = [
+    { id: '00000000-0000-4000-8000-000000000003', entry: { kind: 'document' as const, sourceDocumentId: 'doc-B', name: 'b.pdf' } },
+    { id: '00000000-0000-4000-8000-000000000004', entry: { kind: 'step' as const, title: 'Extraction', choice: 'Pause' } },
+  ]
+  await transport.append(PROJECT_ID, batch)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], {
+    method: 'appendProjectChat',
+    params: { projectId: PROJECT_ID, items: batch },
+  })
+
+  // Atomic batch rejection propagates `code: 'secret_in_message'` without partial `rejectedId`.
+  failNext = 'secret_in_message'
+  await assert.rejects(
+    () => transport.append(PROJECT_ID, batch),
+    (err: unknown) => {
+      const e = err as Error & { code?: string; rejectedId?: string }
+      return e.code === 'secret_in_message' && e.rejectedId === undefined
+    },
+  )
 })

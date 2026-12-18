@@ -1572,4 +1572,83 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(screen.queryByRole('button', { name: /Generate template/i })).not.toBeInTheDocument()
     preView.unmount()
   })
+
+  it('blocks in-flight chat-confirmed pilot/project extractions when readOnly becomes true (Round 11 #4)', () => {
+    const schema = createSchemaEditorController(testSchemaPersistence(), {
+      initialDraft: { recordDescription: 'Letters', schemaNodes: [{ id: 'f1', name: 'sender', type: 'string' }] },
+      initialExtractableRevisionId: 'rev-1',
+    })
+    const startProject = vi.fn()
+    const clearHeard = vi.fn()
+    const appendMessage = vi.fn()
+    const pilotOffer = {
+      card: {
+        key: 'pilot:rev-1:doc-1',
+        title: 'Try on a few documents',
+        question: 'Run a pilot on selected documents?',
+        options: [{ label: 'Run trial', action: 'pilot' as const, tone: 'positive' as const, picks: true }],
+      },
+      picked: ['doc-2'],
+    }
+    let heard: ReturnType<typeof useSchemaChat>['heard'] = null
+
+    function PilotReadOnlyHarness({ readOnly }: { readOnly: boolean }) {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{ ...chat, heard, clearHeard, appendMessage }}
+          sourceDocumentName="a.pdf"
+          readOnly={readOnly}
+          latest={{
+            extractionId: 'ext-1',
+            schemaRevisionId: 'rev-1',
+            status: 'COMPLETED',
+            progress: null,
+            toCheck: 0,
+          }}
+          project={{
+            guide: {
+              summary: {
+                extractedSourceDocumentCount: 1,
+                reviewedSourceDocumentCount: 1,
+                staleSourceDocumentCount: 0,
+                extractionCount: 1,
+                pendingExtractionSourceDocumentCount: 1,
+                currentSchemaRevisionId: 'rev-1',
+                schemaStabilised: false,
+                currentSchemaRevisionReviewed: true,
+                runningBatch: null,
+                phase: 'pilot',
+                lastActivityAt: '',
+              },
+              documents: [{ id: 'doc-1', name: 'a.pdf' }, { id: 'doc-2', name: 'b.pdf' }],
+              currentDocumentId: 'doc-1',
+              batches: [],
+              latest: { extractions: [], reviewed: [], newest: [] },
+              roundId: null,
+              busy: false,
+              error: null,
+            },
+            start: startProject,
+            approve: vi.fn(),
+            stopBatch: vi.fn(),
+            open: vi.fn(),
+            openProject: vi.fn(),
+          }}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<PilotReadOnlyHarness readOnly={false} />)
+    // Switch to a read-only historical cut before the in-flight "yes" classification resolves.
+    heard = { action: 'confirm', offer: pilotOffer }
+    view.rerender(<PilotReadOnlyHarness readOnly={true} />)
+
+    expect(clearHeard).toHaveBeenCalledOnce()
+    expect(startProject).not.toHaveBeenCalled()
+    expect(appendMessage).toHaveBeenCalledWith(expect.stringMatching(/Return to the latest results/i))
+    view.unmount()
+  })
 })

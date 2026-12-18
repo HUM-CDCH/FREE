@@ -211,10 +211,13 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
   const [askError, setAskError] = useState<string | null>(null)
   const silentlyDroppedIdsRef = useRef(new Set<string>())
   const removeInstructionRef = useRef<(id: string) => void>(() => {})
+  const syncShownDocumentRef = useRef<(docId: string | null) => void>(() => {})
   const handleRejectedEntries = useCallback(
     (entries: readonly { id: string; entry: ProjectChatEntry }[], error: unknown) => {
       const rejectedInstructionIds = new Set<string>()
       const rejectedMessageTexts = new Set<string>()
+      const rejectedStepKeys = new Set<string>()
+      const rejectedDocumentIds = new Set<string>()
       for (const { id, entry } of entries) {
         if (entry.kind === 'instruction') {
           rejectedInstructionIds.add(id)
@@ -222,6 +225,10 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
           removeInstructionRef.current(id)
         } else if (entry.kind === 'message') {
           rejectedMessageTexts.add(`${entry.role}:${entry.text}`)
+        } else if (entry.kind === 'step') {
+          rejectedStepKeys.add(`${entry.title}\u0000${entry.choice}`)
+        } else if (entry.kind === 'document') {
+          rejectedDocumentIds.add(entry.sourceDocumentId)
         }
       }
       const errorMessage = error instanceof Error
@@ -230,16 +237,26 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
           ? error
           : 'Remove the API key from your message before sending.'
       setAskError(errorMessage)
-      setMessages((current) => [
-        ...current.filter((message) => {
+      setMessages((current) => {
+        const kept = current.filter((message) => {
           if (message.role === 'instruction' && rejectedInstructionIds.has(message.id)) return false
           if ((message.role === 'user' || message.role === 'assistant') && rejectedMessageTexts.has(`${message.role}:${message.text}`)) {
             return false
           }
+          if (message.role === 'step' && rejectedStepKeys.has(`${message.title}\u0000${message.choice}`)) {
+            return false
+          }
+          if (message.role === 'document' && rejectedDocumentIds.has(message.sourceDocumentId)) {
+            return false
+          }
           return true
-        }),
-        { role: 'assistant', text: `Error: ${errorMessage}` },
-      ])
+        })
+        if (rejectedDocumentIds.size > 0) {
+          const lastDoc = kept.findLast((message) => message.role === 'document')
+          syncShownDocumentRef.current(lastDoc?.role === 'document' ? lastDoc.sourceDocumentId : null)
+        }
+        return [...kept, { role: 'assistant', text: `Error: ${errorMessage}` }]
+      })
     },
     [],
   )
@@ -247,40 +264,34 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     onRejected: handleRejectedEntries,
   })
   const { keep: keepEntries, remove: removeEntry, clear: clearLog } = log
-  // Tracks the last document marker actually persisted to projectChat so a deferred turn (e.g. a question
-  // sent on PDF A whose answer arrives after switching to PDF B and persisting a step on B) always prepends
-  // a fresh PDF A document marker before persisting A's question and answer (ADR 0028:24-30).
-  const lastPersistedDocumentRef = useRef<string | null>(null)
+  // Always pair entries with their originating document marker in one atomic queue call; `useProjectChatLog`
+  // deduplicates redundant markers at dispatch time ONLY after the preceding document marker commits (ADR 0028).
   const keep = useCallback(
     (shown: readonly ChatMsg[], originDocument?: { sourceDocumentId: string; name: string } | null) => {
       if (shown.length === 0) return
-      let toPersist = shown
-      const first = toPersist[0]
-      if (first?.role === 'document') {
-        if (first.sourceDocumentId === lastPersistedDocumentRef.current) {
-          toPersist = toPersist.slice(1)
-        }
-      } else if (originDocument && lastPersistedDocumentRef.current !== originDocument.sourceDocumentId) {
-        toPersist = [{ role: 'document', ...originDocument }, ...toPersist]
-      }
-      if (toPersist.length === 0) return
-      for (const message of toPersist) {
-        if (message.role === 'document') {
-          lastPersistedDocumentRef.current = message.sourceDocumentId
-        }
-      }
+      const toPersist = shown[0]?.role !== 'document' && originDocument
+        ? [{ role: 'document' as const, ...originDocument }, ...shown]
+        : shown
       keepEntries(toPersist.map((message) => ({ id: crypto.randomUUID(), entry: chatEntry(message) })))
     },
     [keepEntries],
   )
   // An instruction (or answered question) is shown where it is said, in the conversation's order (a turn to this
-  // document first), and kept in that order; the conversation is set up below.
-  const said = useRef<(id: string) => void>(() => {})
+  // document first), and kept in that order in one atomic batch with its document marker; set up below.
+  const said = useRef<(id: string) => { sourceDocumentId: string; name: string } | null>(() => null)
   const instructions = useSchemaInstructions({
     onAdd: ({ id, text, answer }) => {
       setAskError(null)
-      said.current(id)
-      keepEntries([{ id, entry: { kind: 'instruction', text: clamp(text), ...(answer === undefined ? {} : { answer: clamp(answer) }) } }])
+      const targetDoc = said.current(id)
+      const instructionEntry: { id: string; entry: ProjectChatEntry } = {
+        id,
+        entry: { kind: 'instruction', text: clamp(text), ...(answer === undefined ? {} : { answer: clamp(answer) }) },
+      }
+      keepEntries(
+        targetDoc
+          ? [{ id: crypto.randomUUID(), entry: { kind: 'document', ...targetDoc } }, instructionEntry]
+          : [instructionEntry],
+      )
     },
     onRemove: (id) => {
       if (silentlyDroppedIdsRef.current.delete(id)) return
@@ -299,6 +310,11 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     sourceRepresentationRef.current = sourceRepresentationId ?? null
   })
   const shownDocument = useRef<string | null>(null)
+  useEffect(() => {
+    syncShownDocumentRef.current = (docId) => {
+      shownDocument.current = docId
+    }
+  }, [])
   const show = useCallback(
     (said: readonly ChatMsg[], targetDocument: typeof documentRef.current = documentRef.current): ChatMsg[] => {
       const turn: ChatMsg[] = targetDocument && shownDocument.current !== targetDocument.sourceDocumentId
@@ -316,12 +332,8 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
       const targetDoc = pendingInstructionDocumentRef.current !== undefined
         ? pendingInstructionDocumentRef.current
         : documentRef.current
-      const shownTurns = show([{ role: 'instruction', id }], targetDoc).filter((message) => message.role !== 'instruction')
-      if (shownTurns.length > 0) {
-        keep(shownTurns, targetDoc)
-      } else if (targetDoc && lastPersistedDocumentRef.current !== targetDoc.sourceDocumentId) {
-        keep([{ role: 'document', ...targetDoc }])
-      }
+      show([{ role: 'instruction', id }], targetDoc)
+      return targetDoc
     }
   })
   // The stored conversation, once read, goes ahead of anything said meanwhile.
@@ -344,9 +356,6 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     })
     const lastTurn = earlier.findLast((message) => message.role === 'document')
     if (shownDocument.current === null && lastTurn?.role === 'document') shownDocument.current = lastTurn.sourceDocumentId
-    if (lastPersistedDocumentRef.current === null && lastTurn?.role === 'document') {
-      lastPersistedDocumentRef.current = lastTurn.sourceDocumentId
-    }
     setMessages((current) => [...earlier, ...current])
   }, [log.loaded, restoreInstructions])
   const [drawerOpen, setDrawerOpen] = useState<boolean | null>(null)
@@ -447,7 +456,6 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     // A stored chat still on its way is not brought back; what is said next names its document again.
     restored.current = true
     shownDocument.current = null
-    lastPersistedDocumentRef.current = null
   }, [clearLog, reset])
   // A wholesale replacement of the draft ends any request and proposal made on the one it replaced.
   const replacementVersion = useSyncExternalStore(schema.subscribe, () => schema.snapshot().replacementVersion)

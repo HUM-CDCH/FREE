@@ -1925,3 +1925,63 @@ test('SchemaAssistant screens editable top-level and nested node.id and rejects 
     assert.equal(chatAnswerSends, 0, 'schemaChat MUST NOT send window 1 when a credential straddles char 48,000')
   }
 })
+
+test('SchemaAssistant snapshots effective targets before async credential screening and aborts with connection_changed if reassigned mid-scan', async () => {
+  const targetA = makeTarget('local-model-a')
+  const targetB = makeTarget('remote-model-b')
+  const schema = {
+    recordDescription: 'Clean record',
+    schemaNodes: [{ id: 'f1', name: 'title', type: 'string' as const }],
+  }
+
+  for (const op of ['schemaChat', 'generateSchema', 'editSchema', 'proposeCorrections'] as const) {
+    let activeTarget: Target = targetA
+    const sentModels: string[] = []
+    let releaseScan!: () => void
+    const scanStarted = new Promise<void>((resolve) => {
+      releaseScan = resolve
+    })
+    let allowScanDone!: () => void
+    const scanGate = new Promise<void>((resolve) => {
+      allowScanDone = resolve
+    })
+
+    const assistant = new SchemaAssistant({
+      documentMarkdown: () => ({ markdown: '# Confidential' }),
+      loadExtraction: () => ({
+        extractionId: EXTRACTION_ID,
+        snapshotVersion: 1,
+        markdown: '# Confidential',
+        values: [],
+      }),
+      resolveTarget: () => activeTarget,
+      loadConnection: async (t) => makeConfig(t, `key-${t.model}`),
+      containsAnySecretIn: async () => {
+        releaseScan()
+        await scanGate
+        return false
+      },
+      complete: async (cfg) => {
+        sentModels.push(cfg.id)
+        return { text: '{"intent":"question","focus":null}', inputTokens: 1, outputTokens: 1 }
+      },
+    })
+
+    const pending =
+      op === 'schemaChat'
+        ? assistant.schemaChat({ projectId: PROJECT_ID, message: 'Summarize', activeSourceRevisionId: SOURCE_A, operationId: randomUUID() })
+        : op === 'generateSchema'
+          ? assistant.generateSchema({ projectId: PROJECT_ID, sourceRevisionIds: [SOURCE_A], operationId: randomUUID() })
+          : op === 'editSchema'
+            ? assistant.editSchema({ projectId: PROJECT_ID, instruction: 'Add date', currentSchema: schema, activeSourceRevisionId: SOURCE_A, operationId: randomUUID() })
+            : assistant.proposeCorrections({ projectId: PROJECT_ID, extractionId: EXTRACTION_ID, instruction: 'Fix title', operationId: randomUUID() })
+
+    await scanStarted
+    // Reassign from local A to remote B while async credential screening is pending!
+    activeTarget = targetB
+    allowScanDone()
+
+    await assert.rejects(pending, (err: Error) => err.message === 'connection_changed')
+    assert.deepEqual(sentModels, [], `${op} MUST NOT dispatch to provider B when reassigned during credential screening`)
+  }
+})

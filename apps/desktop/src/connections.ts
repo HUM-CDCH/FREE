@@ -6,8 +6,9 @@ import type { Queue } from './queue.ts'
 const role = z.enum(['chat', 'schema', 'extract'])
 const key = z.string().regex(/^[!-~]{1,4096}$/)
 export const CODEX_AUTH_URL_RE = /https?:\/\/auth\.openai\.com\/(?:oauth\/|codex\/device\b)/i
+export const CREDENTIAL_URL_RE = /https?:\/\/[^\s/@?#\\]+(?::[^\s/@?#\\]*)?@/i
 export function containsAuthUrl(text: string): boolean {
-  return Boolean(text && CODEX_AUTH_URL_RE.test(text))
+  return Boolean(text && (CODEX_AUTH_URL_RE.test(text) || CREDENTIAL_URL_RE.test(text)))
 }
 const spec = z.strictObject({
   provider: z.enum(['codex-cli', 'openai', 'openai-compatible']),

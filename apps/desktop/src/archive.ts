@@ -5,6 +5,7 @@ import {
 } from 'node:fs'
 import { basename, dirname, isAbsolute, join, parse, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import type { SavedSchemaDefinition, SchemaNode } from 'extraction/schema'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords.ts'
 import { containsAuthUrl, ddl as connections } from './connections.ts'
 import { parseDraft } from './definition.ts'
@@ -25,6 +26,20 @@ const LEGACY_PROVIDER_LABELS: Record<string, string> = {
   'openai-compatible': 'OpenAI compatible',
 }
 const STEP_LABEL_LIMIT = 500
+
+function schemaNodesContainAuthUrl(nodes: readonly SchemaNode[]): boolean {
+  for (const node of nodes) {
+    if (containsAuthUrl(node.id) || containsAuthUrl(node.name)) return true
+    if (node.description && containsAuthUrl(node.description)) return true
+    if (node.allowedValues?.some(v => containsAuthUrl(v))) return true
+    if (node.children && schemaNodesContainAuthUrl(node.children)) return true
+  }
+  return false
+}
+
+function definitionContainsAuthUrl(def: SavedSchemaDefinition): boolean {
+  return containsAuthUrl(def.recordDescription) || schemaNodesContainAuthUrl(def.schemaNodes)
+}
 
 export const legacyLibraryV1 = `
 CREATE TABLE IF NOT EXISTS project(
@@ -296,7 +311,19 @@ export function migrate(db: DatabaseSync) {
             const scopeLabel = legacyScope ? RECORD_SCOPE_WORDS[legacyScope].long : ''
             const modelAttribution = [providerLabel, modelLabel].filter(Boolean).join(' · ')
             const provenanceParts = [modelAttribution, scopeLabel].filter(Boolean)
-            if (legacyRole !== null || provenanceParts.length > 0) {
+            const rawQuestion = typeof body?.question === 'string' ? body.question.trim().slice(0, PROJECT_CHAT_TEXT_LIMIT) : ''
+            const rawAnswer = typeof body?.answer === 'string' ? body.answer.trim().slice(0, PROJECT_CHAT_TEXT_LIMIT) : ''
+            const question = rawQuestion && !containsAuthUrl(rawQuestion) ? rawQuestion : ''
+            const answer = rawAnswer && !containsAuthUrl(rawAnswer) ? rawAnswer : ''
+            let parsedDefinition: ReturnType<typeof parseDraft> | null = null
+            if (body?.definition !== undefined) {
+              try { parsedDefinition = parseDraft(body.definition) } catch { parsedDefinition = null }
+              if (parsedDefinition && definitionContainsAuthUrl(parsedDefinition)) {
+                parsedDefinition = null
+              }
+            }
+            const hasSurvivingContent = Boolean(question || answer || parsedDefinition)
+            if (hasSurvivingContent && (legacyRole !== null || provenanceParts.length > 0)) {
               const title = legacyRole === 'schema' ? 'Legacy template suggestion' : 'Legacy conversation'
               const fallbackChoice = legacyRole === 'schema' ? 'Template suggestion' : 'Conversation'
               const choice = (provenanceParts.join(' · ') || fallbackChoice).slice(0, STEP_LABEL_LIMIT).trim()
@@ -305,8 +332,6 @@ export function migrate(db: DatabaseSync) {
                 if (insertChat.run(randomUUID(), projectId, stepEntry, now).changes !== 1) invalid()
               }
             }
-            const question = typeof body?.question === 'string' ? body.question.trim().slice(0, PROJECT_CHAT_TEXT_LIMIT) : ''
-            const answer = typeof body?.answer === 'string' ? body.answer.trim().slice(0, PROJECT_CHAT_TEXT_LIMIT) : ''
             if (question) {
               const entry = JSON.stringify({ kind: 'message', role: 'user', text: question })
               if (insertChat.run(randomUUID(), projectId, entry, now).changes !== 1) invalid()
@@ -315,38 +340,34 @@ export function migrate(db: DatabaseSync) {
               const entry = JSON.stringify({ kind: 'message', role: 'assistant', text: answer })
               if (insertChat.run(randomUUID(), projectId, entry, now).changes !== 1) invalid()
             }
-            if (body?.definition !== undefined) {
-              let parsedDefinition: ReturnType<typeof parseDraft> | null = null
-              try { parsedDefinition = parseDraft(body.definition) } catch { parsedDefinition = null }
-              if (parsedDefinition) {
-                const migratedDefinition = parsedDefinition.recordScope === null && legacyScope !== null
-                  ? { ...parsedDefinition, recordScope: legacyScope }
-                  : parsedDefinition
-                const count = (suggestionCountByProject.get(projectId) ?? 0) + 1
-                suggestionCountByProject.set(projectId, count)
-                const schemaId = randomUUID()
-                const schemaName = count === 1
-                  ? 'Migrated Template Suggestion'
-                  : `Migrated Template Suggestion ${count}`
-                const summaryPrefix = 'Migrated legacy template suggestion'
-                const trimmedAttr = modelAttribution.slice(0, STEP_LABEL_LIMIT - summaryPrefix.length - 3).trim()
-                const revisionSummary = trimmedAttr
-                  ? `${summaryPrefix} (${trimmedAttr})`
-                  : summaryPrefix
-                if (insertTemplate.run(schemaId, projectId, schemaName, now).changes !== 1) invalid()
-                const revRes = insertSuggestedRevision.run(
-                  randomUUID(),
-                  projectId,
-                  schemaId,
-                  1,
-                  'suggestion',
-                  revisionSummary,
-                  now,
-                  null,
-                  JSON.stringify(migratedDefinition),
-                )
-                if (revRes.changes !== 1) invalid()
-              }
+            if (parsedDefinition) {
+              const migratedDefinition = parsedDefinition.recordScope === null && legacyScope !== null
+                ? { ...parsedDefinition, recordScope: legacyScope }
+                : parsedDefinition
+              const count = (suggestionCountByProject.get(projectId) ?? 0) + 1
+              suggestionCountByProject.set(projectId, count)
+              const schemaId = randomUUID()
+              const schemaName = count === 1
+                ? 'Migrated Template Suggestion'
+                : `Migrated Template Suggestion ${count}`
+              const summaryPrefix = 'Migrated legacy template suggestion'
+              const trimmedAttr = modelAttribution.slice(0, STEP_LABEL_LIMIT - summaryPrefix.length - 3).trim()
+              const revisionSummary = trimmedAttr
+                ? `${summaryPrefix} (${trimmedAttr})`
+                : summaryPrefix
+              if (insertTemplate.run(schemaId, projectId, schemaName, now).changes !== 1) invalid()
+              const revRes = insertSuggestedRevision.run(
+                randomUUID(),
+                projectId,
+                schemaId,
+                1,
+                'suggestion',
+                revisionSummary,
+                now,
+                null,
+                JSON.stringify(migratedDefinition),
+              )
+              if (revRes.changes !== 1) invalid()
             }
           }
           db.exec('DROP TABLE advice')

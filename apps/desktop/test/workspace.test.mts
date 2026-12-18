@@ -2486,3 +2486,184 @@ test('Workspace screens editable node.id and dynamic chat payload keys, enforces
   const fetched = await call('getSchemaRevision', { schemaRevisionId: oldestExtraRow.id })
   assert.equal(fetched.definition.schemaNodes[0].id, 'f-38')
 })
+
+test('Workspace screens sourceCoverage and project names, commits appendProjectChat batches atomically, pins job template metadata, and aborts chat on mid-screening provider swap', async (t) => {
+  const sentToModels: string[] = []
+  let releaseScreening!: () => void
+  let screeningStarted!: () => void
+  let screeningGate: Promise<void> | null = null
+  let screeningHit: Promise<void> | null = null
+
+  const { call, q, c: connections, projectId, id: sourceId, target: localTarget } = await project(
+    t,
+    {
+      send: async (cfg) => {
+        sentToModels.push(cfg.id)
+        return { text: '{"intent":"question","focus":null}', inputTokens: 1, outputTokens: 1 }
+      },
+    },
+  )
+
+  // 1. MEDIUM #6: sourceCoverage.sourceRepresentationRevisionId carrying an active credential or auth URL is rejected
+  //    on BOTH initializeSchemaRevision and appendSchemaRevision with 0 rows written, and project names are screened too.
+  const authUrl = 'https://auth.openai.com/oauth/authorize?code=src-cov'
+  const basicAuth = 'https://bob:secret@proxy.example.org/v1'
+  const cleanDef = {
+    recordScope: 'records' as const,
+    recordDescription: 'Clean parish register entry',
+    schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' as const }],
+  }
+  const initialTemplateCount = (await call('listExtractionSchemas', { projectId })).length
+  for (const leak of [key, authUrl, basicAuth]) {
+    const badCoverage = {
+      complete: false as const,
+      sourceCharacters: 60_000,
+      omitted: [{ page: 1, start: 100, end: 200 }],
+      sourceRepresentationRevisionId: `rev-${leak}`,
+    }
+    await assert.rejects(
+      call('initializeSchemaRevision', {
+        projectId,
+        name: 'Leaked Coverage',
+        sourceCoverage: badCoverage,
+        definition: cleanDef,
+      }),
+      /secret_in_message/,
+    )
+    await assert.rejects(call('createProject', { name: `Project ${leak}` }), /secret_in_message/)
+    await assert.rejects(call('renameProject', { id: projectId, name: `Project ${leak}` }), /secret_in_message/)
+  }
+  assert.equal((await call('listExtractionSchemas', { projectId })).length, initialTemplateCount)
+
+  const rev1 = await call('initializeSchemaRevision', {
+    projectId,
+    name: 'Historical Register',
+    definition: {
+      recordScope: 'records',
+      recordDescription: 'First revision description',
+      schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }],
+    },
+  })
+  for (const leak of [key, authUrl, basicAuth]) {
+    await assert.rejects(
+      call('appendSchemaRevision', {
+        projectId,
+        extractionSchemaId: rev1.extractionSchemaId,
+        baseRevisionId: rev1.id,
+        sourceCoverage: {
+          complete: false,
+          sourceCharacters: 60_000,
+          omitted: [{ page: 1, start: 100, end: 200 }],
+          sourceRepresentationRevisionId: `rev-${leak}`,
+        },
+        definition: cleanDef,
+      }),
+      /secret_in_message/,
+    )
+  }
+  assert.equal((await call('listSchemaRevisions', { extractionSchemaId: rev1.extractionSchemaId })).length, 1)
+
+  // 2. MEDIUM #3 (atomic batch check): appendProjectChat with `items` screens the whole batch before committing 0 rows on failure.
+  await assert.rejects(
+    call('appendProjectChat', {
+      projectId,
+      items: [
+        { entry: { kind: 'document', sourceDocumentId: randomUUID(), name: `doc-${key}.pdf` } },
+        { entry: { kind: 'step', title: 'Scope', choice: 'Many records' } },
+      ],
+    }),
+    /secret_in_message/,
+  )
+  await assert.rejects(
+    call('appendProjectChat', {
+      projectId,
+      items: [
+        { entry: { kind: 'document', sourceDocumentId: randomUUID(), name: 'clean.pdf' } },
+        { entry: { kind: 'step', title: 'Scope', choice: `Leaked ${key}` } },
+      ],
+    }),
+    /secret_in_message/,
+  )
+  assert.deepEqual(await call('listProjectChat', { projectId }), [], 'rejected batch must commit 0 rows')
+
+  const committedBatch = await call('appendProjectChat', {
+    projectId,
+    items: [
+      { entry: { kind: 'document', sourceDocumentId: randomUUID(), name: 'clean.pdf' } },
+      { entry: { kind: 'step', title: 'Scope', choice: 'Many records' } },
+    ],
+  })
+  assert.equal(committedBatch.length, 2)
+  assert.equal((await call('listProjectChat', { projectId })).length, 2)
+
+  // 3. LOW #7: Paused extraction using revision 1 retains revision 1 number, recordScope, recordDescription, and name
+  //    on state.jobs even after revision 2 replaces revision 1 in state.schemas.
+  const run = await reading()
+  run.inputs.projectId = projectId
+  run.inputs.sourceRevisionId = sourceId
+  run.inputs.schemaRevisionId = rev1.id
+  run.inputs.mode = 'single'
+  run.inputs.target = localTarget
+  run.inputs.model = localTarget.model
+  run.snapshot.values = run.snapshot.values.map(v => ({ ...v, schemaRevisionId: rev1.id }))
+  run.snapshot.coverage.processingComplete = false
+  const { id: pausedJobId } = q.admit('paused-rev1-consent', run.inputs)
+  q.publish(q.claim()!, 1, { snapshot: run.snapshot, answers: {} }, false)
+  q.db.prepare("UPDATE job SET state='paused', intent='PAUSE' WHERE id=?").run(pausedJobId)
+
+  const rev2 = await call('appendSchemaRevision', {
+    projectId,
+    extractionSchemaId: rev1.extractionSchemaId,
+    baseRevisionId: rev1.id,
+    definition: {
+      recordScope: 'document',
+      recordDescription: 'Updated revision 2 description',
+      schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }],
+    },
+  })
+  const stateAfterRev2 = await call('state', { projectId })
+  assert.equal(
+    stateAfterRev2.schemas.some(s => s.id === rev1.id),
+    false,
+    'state.schemas carries only head revision 2',
+  )
+  assert.equal(stateAfterRev2.schemas.some(s => s.id === rev2.id), true)
+  const pausedSummary = stateAfterRev2.jobs.find(j => j.id === pausedJobId)!
+  assert.equal(pausedSummary.extractionSchemaId, rev1.extractionSchemaId)
+  assert.equal(pausedSummary.schemaRevisionNumber, 1)
+  assert.equal(pausedSummary.schemaRecordScope, 'records')
+  assert.equal(pausedSummary.schemaRecordDescription, 'First revision description')
+  assert.equal(pausedSummary.schemaName, 'Historical Register')
+
+  // 4. MEDIUM #8: Switching Chat from local provider A to remote provider B while Workspace async credential
+  //    screening is pending aborts with connection_changed and sends 0 requests to provider B.
+  const remoteTarget = await call('addConnection', {
+    provider: 'openai',
+    model: 'remote-gpt-b',
+    apiKey: 'sk-remote-provider-b-999',
+  })
+  const origScan = connections.containsAnySecretIn.bind(connections)
+  t.mock.method(connections, 'containsAnySecretIn', async (texts: readonly string[]) => {
+    if (screeningGate) {
+      screeningStarted()
+      await screeningGate
+    }
+    return origScan(texts)
+  })
+  screeningHit = new Promise<void>((resolve) => { screeningStarted = resolve })
+  screeningGate = new Promise<void>((resolve) => { releaseScreening = resolve })
+
+  const inFlightChat = call('schemaChat', {
+    projectId,
+    message: 'Summarize this register',
+    activeSourceRevisionId: sourceId,
+    operationId: randomUUID(),
+  })
+  await screeningHit
+  await call('assign', { chat: remoteTarget.id })
+  releaseScreening()
+  screeningGate = null
+
+  await assert.rejects(inFlightChat, /connection_changed/)
+  assert.deepEqual(sentToModels, [], 'provider B MUST NOT receive classification or document Q&A when assigned mid-screening')
+})

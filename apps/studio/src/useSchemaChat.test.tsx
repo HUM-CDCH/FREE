@@ -866,3 +866,112 @@ it('prepends PDF B document marker before discarding a deferred PDF A proposal w
     { kind: 'message', role: 'assistant', text: 'Okay — discarded, no changes made.' },
   ])
 })
+
+it('does not persist following entries under document A or advance attribution when document B marker is rejected (Round 11 #3)', async () => {
+  const persistedEntries: import('../shared/projectChat.contract').ProjectChatEntry[] = []
+  let rejectLocalMarker = true
+  const transport: SchemaChatTransport = {
+    chat: vi.fn(async () => ({ kind: 'answer' as const, answer: 'ok' })),
+    edit: vi.fn(async () => ({ status: 'proposed' as const, fields: {}, additions: [], issues: [] })),
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: {
+      list: vi.fn(async () => [
+        { id: '00000000-0000-4000-8000-000000000021', entry: { kind: 'document' as const, sourceDocumentId: 'doc-A', name: 'a.pdf' } },
+        { id: '00000000-0000-4000-8000-000000000022', entry: { kind: 'message' as const, role: 'user' as const, text: 'Earlier on A' } },
+      ]),
+      append: vi.fn(async (_projectId: string, entries: readonly { id: string; entry: import('../shared/projectChat.contract').ProjectChatEntry }[]) => {
+        for (const item of entries) {
+          if (rejectLocalMarker && item.entry.kind === 'document' && item.entry.name.includes('local')) {
+            throw Object.assign(new Error('Remove the API key from your message before sending.'), {
+              code: 'secret_in_message',
+              rejectedId: item.id,
+            })
+          }
+          persistedEntries.push(item.entry)
+        }
+      }),
+      clear: vi.fn(async () => {}),
+    },
+  }
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1',
+    initial: null,
+    debounceMs: 0,
+    append: async () => { throw new Error('unused') },
+    initialize: async () => { throw new Error('unused') },
+    listRevisions: async () => [],
+    getRevision: async () => { throw new Error('unused') },
+  }), { initialDraft: null })
+  controllers.push(schema)
+
+  const hook = renderHook(
+    (props: { repId: string; docId: string; name: string }) =>
+      useSchemaChat({
+        schema,
+        sourceRepresentationId: props.repId,
+        scope: { projectContextId: 'project-1', sourceDocumentId: props.docId, name: props.name },
+        transport,
+      }),
+    { initialProps: { repId: 'rep-A', docId: 'doc-A', name: 'a.pdf' } },
+  )
+  await waitFor(() => expect(hook.result.current.messages).toHaveLength(2))
+
+  // Switch from a.pdf to local.pdf while active credential "local" blocks local.pdf's document marker.
+  hook.rerender({ repId: 'rep-B', docId: 'doc-B', name: 'local.pdf' })
+  await act(async () => {
+    hook.result.current.appendStep('Extraction', 'Pause')
+    await hook.result.current.flush?.()
+  })
+
+  // The rejected document marker MUST also drop the step depending on it (0 entries leaked under doc-A).
+  expect(persistedEntries).toEqual([])
+  expect(hook.result.current.askError).toMatch(/API key/i)
+
+  // Once the credential is removed, the next entry on doc-B MUST still prepend a fresh doc-B marker
+  // because lastCommittedDoc never optimistically advanced to doc-B.
+  rejectLocalMarker = false
+  await act(async () => {
+    hook.result.current.appendStep('Extraction', 'Resume')
+    await hook.result.current.flush?.()
+  })
+  expect(persistedEntries).toEqual([
+    { kind: 'document', sourceDocumentId: 'doc-B', name: 'local.pdf' },
+    { kind: 'step', title: 'Extraction', choice: 'Resume' },
+  ])
+
+  // Atomic batch rejection (no rejectedId, matching Desktop multi-item IPC) also commits 0 rows and
+  // does NOT advance lastCommittedDocRef to doc-C.
+  let rejectBatchC = true
+  ;(transport.projectChat!.append as ReturnType<typeof vi.fn>).mockImplementation(
+    async (_projectId: string, entries: readonly { id: string; entry: import('../shared/projectChat.contract').ProjectChatEntry }[]) => {
+      if (rejectBatchC && entries.some(item => item.entry.kind === 'step' && item.entry.choice === 'Blocked')) {
+        throw Object.assign(new Error('Remove the API key from your message before sending.'), {
+          code: 'secret_in_message',
+        })
+      }
+      persistedEntries.push(...entries.map(item => item.entry))
+    },
+  )
+  hook.rerender({ repId: 'rep-C', docId: 'doc-C', name: 'c.pdf' })
+  await act(async () => {
+    hook.result.current.appendStep('Extraction', 'Blocked')
+    await hook.result.current.flush?.()
+  })
+  expect(persistedEntries).toEqual([
+    { kind: 'document', sourceDocumentId: 'doc-B', name: 'local.pdf' },
+    { kind: 'step', title: 'Extraction', choice: 'Resume' },
+  ])
+
+  rejectBatchC = false
+  await act(async () => {
+    hook.result.current.appendStep('Extraction', 'Allowed')
+    await hook.result.current.flush?.()
+  })
+  expect(persistedEntries).toEqual([
+    { kind: 'document', sourceDocumentId: 'doc-B', name: 'local.pdf' },
+    { kind: 'step', title: 'Extraction', choice: 'Resume' },
+    { kind: 'document', sourceDocumentId: 'doc-C', name: 'c.pdf' },
+    { kind: 'step', title: 'Extraction', choice: 'Allowed' },
+  ])
+})

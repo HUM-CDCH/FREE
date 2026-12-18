@@ -109,6 +109,8 @@ export type ProjectChatLog = {
 }
 
 export type ProjectChatLogOptions = {
+  /** Called after entries are actually committed to storage (in dispatch order). */
+  onCommitted?: (entries: readonly { id: string; entry: ProjectChatEntry }[]) => void
   /** Called when an append is permanently rejected (e.g. `secret_in_message`) and dropped without requeuing. */
   onRejected?: (entries: readonly { id: string; entry: ProjectChatEntry }[], error: unknown) => void
 }
@@ -148,10 +150,13 @@ export function useProjectChatLog(
   const inFlightCountRef = useRef(0)
   const writing = useRef<Promise<void>>(Promise.resolve())
   const clearGenRef = useRef(0)
+  const lastCommittedDocRef = useRef<string | null>(null)
   const transportRef = useRef(transport)
+  const onCommittedRef = useRef(options?.onCommitted)
   const onRejectedRef = useRef(options?.onRejected)
   useEffect(() => {
     transportRef.current = transport
+    onCommittedRef.current = options?.onCommitted
     onRejectedRef.current = options?.onRejected
   })
 
@@ -163,7 +168,16 @@ export function useProjectChatLog(
       : readProjectChat(projectContextId, controller.signal)
           .then((records) => records.map(({ projectChatEntryId, entry }) => ({ id: projectChatEntryId, entry })))
     load
-      .then((entries) => { if (!controller.signal.aborted) setLoaded(entries) })
+      .then((entries) => {
+        if (controller.signal.aborted) return
+        if (lastCommittedDocRef.current === null) {
+          const lastDoc = entries.findLast((item) => item.entry.kind === 'document')
+          if (lastDoc?.entry.kind === 'document') {
+            lastCommittedDocRef.current = lastDoc.entry.sourceDocumentId
+          }
+        }
+        setLoaded(entries)
+      })
       // An unreadable chat starts empty here; what is said now is still kept.
       .catch(() => { if (!controller.signal.aborted) setLoaded([]) })
     return () => controller.abort()
@@ -182,7 +196,18 @@ export function useProjectChatLog(
             lastClearGen = flushClearGen
             // Out of the queue while it is sent: a removal meanwhile waits for it, then deletes what it stored.
             const rawBatch = queue.current.splice(0, PROJECT_CHAT_APPEND_LIMIT)
-            const batch = rawBatch.filter((item) => !removedIdsRef.current.has(item.id))
+            const filteredBatch = rawBatch.filter((item) => !removedIdsRef.current.has(item.id))
+            // Deduplicate document markers at dispatch time against the last actually-committed document
+            // (and within the batch), never optimistically before persistence succeeds.
+            const batch: { id: string; entry: ProjectChatEntry }[] = []
+            let effectiveDoc = lastCommittedDocRef.current
+            for (const item of filteredBatch) {
+              if (item.entry.kind === 'document') {
+                if (item.entry.sourceDocumentId === effectiveDoc) continue
+                effectiveDoc = item.entry.sourceDocumentId
+              }
+              batch.push(item)
+            }
             if (batch.length === 0) continue
             lastWriteErrorRef.current = null
             for (const item of batch) dispatchedIdsRef.current.add(item.id)
@@ -193,6 +218,12 @@ export function useProjectChatLog(
               } else {
                 await appendProjectChat(projectContextId, batch.map(({ id, entry }) => ({ projectChatEntryId: id, entry })))
               }
+              for (const item of batch) {
+                if (item.entry.kind === 'document') {
+                  lastCommittedDocRef.current = item.entry.sourceDocumentId
+                }
+              }
+              onCommittedRef.current?.(batch)
             } catch (error) {
               const surviving = batch.filter((item) => !removedIdsRef.current.has(item.id))
               // If Clear conversation ran while this write was in flight, hold retryable entries until Clear settles:
@@ -213,12 +244,50 @@ export function useProjectChatLog(
                   ? batch.findIndex((item) => item.id === rejectedId)
                   : -1
                 if (rejectedIndex >= 0) {
+                  const committedBefore = batch.slice(0, rejectedIndex)
+                  for (const item of committedBefore) {
+                    if (item.entry.kind === 'document') {
+                      lastCommittedDocRef.current = item.entry.sourceDocumentId
+                    }
+                  }
+                  if (committedBefore.length > 0) onCommittedRef.current?.(committedBefore)
                   const rejected = batch[rejectedIndex]!
-                  const remaining = batch.slice(rejectedIndex + 1).filter((item) => !removedIdsRef.current.has(item.id))
-                  if (remaining.length > 0) queue.current.unshift(...remaining)
-                  if (!removedIdsRef.current.has(rejected.id)) onRejectedRef.current?.([rejected], error)
-                } else if (surviving.length > 0) {
-                  onRejectedRef.current?.(surviving, error)
+                  if (rejected.entry.kind === 'document') {
+                    // A rejected document marker invalidates every following entry attributed to it up
+                    // to the next document marker — never re-queue them without their marker or they
+                    // would persist under the previous document.
+                    let nextDocIndex = rejectedIndex + 1
+                    while (nextDocIndex < batch.length && batch[nextDocIndex]!.entry.kind !== 'document') {
+                      nextDocIndex += 1
+                    }
+                    const dropped = batch.slice(rejectedIndex, nextDocIndex)
+                    const remaining = batch.slice(nextDocIndex).filter((item) => !removedIdsRef.current.has(item.id))
+                    if (nextDocIndex === batch.length) {
+                      let qEnd = 0
+                      while (qEnd < queue.current.length && queue.current[qEnd]!.entry.kind !== 'document') {
+                        qEnd += 1
+                      }
+                      if (qEnd > 0) dropped.push(...queue.current.splice(0, qEnd))
+                    }
+                    if (remaining.length > 0) queue.current.unshift(...remaining)
+                    const reportDropped = dropped.filter((item) => !removedIdsRef.current.has(item.id))
+                    if (reportDropped.length > 0) onRejectedRef.current?.(reportDropped, error)
+                  } else {
+                    const remaining = batch.slice(rejectedIndex + 1).filter((item) => !removedIdsRef.current.has(item.id))
+                    if (remaining.length > 0) queue.current.unshift(...remaining)
+                    if (!removedIdsRef.current.has(rejected.id)) onRejectedRef.current?.([rejected], error)
+                  }
+                } else {
+                  const dropped = [...batch]
+                  if (batch.some((item) => item.entry.kind === 'document')) {
+                    let qEnd = 0
+                    while (qEnd < queue.current.length && queue.current[qEnd]!.entry.kind !== 'document') {
+                      qEnd += 1
+                    }
+                    if (qEnd > 0) dropped.push(...queue.current.splice(0, qEnd))
+                  }
+                  const reportDropped = dropped.filter((item) => !removedIdsRef.current.has(item.id))
+                  if (reportDropped.length > 0) onRejectedRef.current?.(reportDropped, error)
                 }
                 continue
               }
@@ -357,6 +426,7 @@ export function useProjectChatLog(
     if (clearGen === clearGenRef.current) {
       removedIdsRef.current.clear()
       dispatchedIdsRef.current.clear()
+      lastCommittedDocRef.current = null
       lastWriteErrorRef.current = null
       setUnsaved(false)
     }

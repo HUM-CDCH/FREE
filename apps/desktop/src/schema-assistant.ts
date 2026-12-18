@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import {
   duplicateFieldKeys,
@@ -112,6 +113,11 @@ export type SchemaAssistantDeps = {
   complete?: CompleteFn
 }
 
+export type ExpectedAssistantTargets = {
+  readonly chat?: Target | undefined
+  readonly schema?: Target | undefined
+}
+
 export type GenerateSchemaInput = {
   projectId: string
   sourceRevisionIds: readonly string[]
@@ -120,6 +126,7 @@ export type GenerateSchemaInput = {
   baseRevisionId?: string | null
   baseDefinition?: SavedSchemaDefinition | SchemaDefinition | null
   recordScope?: RecordScope | null
+  expectedTargets?: ExpectedAssistantTargets
   operationId: string
 }
 
@@ -139,6 +146,7 @@ export type SchemaChatInput = {
   hasExtraction?: boolean
   offer?: string | null
   where?: ChatWhere | null
+  expectedTargets?: ExpectedAssistantTargets
   operationId: string
 }
 
@@ -151,6 +159,7 @@ export type EditSchemaInput = {
   offer?: string | null
   where?: ChatWhere | null
   direct?: boolean
+  expectedTargets?: ExpectedAssistantTargets
   operationId: string
 }
 
@@ -161,6 +170,7 @@ export type ProposeCorrectionsInput = {
   instruction: string
   history?: ChatHistory
   view?: ChatView | null
+  expectedTargets?: ExpectedAssistantTargets
   operationId: string
 }
 
@@ -542,53 +552,55 @@ export class SchemaAssistant {
     this.send = deps.complete ?? ((cfg, req, sig, beforeRetry) => complete(cfg, req, sig, undefined, beforeRetry))
   }
 
-  private resolveEffectiveTarget(role: 'schema' | 'chat'): Target {
+  private tryResolveEffectiveTarget(role: 'schema' | 'chat'): Target | undefined {
     const chain: readonly Role[] = role === 'schema' ? ['schema', 'chat', 'extract'] : ['chat', 'extract']
     for (const candidate of chain) {
       const target = this.deps.resolveTarget(candidate)
       if (target) return target
     }
-    throw Error('connection_missing')
+    return undefined
+  }
+
+  private assertExpectedTarget(role: 'schema' | 'chat', expectedTarget: Target | undefined): Target {
+    const live = this.tryResolveEffectiveTarget(role)
+    if (!live) {
+      throw Error(expectedTarget ? 'connection_changed' : 'connection_missing')
+    }
+    if (!expectedTarget || !isDeepStrictEqual(live, expectedTarget)) {
+      throw Error('connection_changed')
+    }
+    return live
   }
 
   private async loadVerifiedConfig(
     role: 'schema' | 'chat',
-    expectedTargetId?: string,
+    expectedTarget: Target | undefined,
     signal?: AbortSignal,
   ): Promise<{ target: Target; config: ModelConfig }> {
     checkAborted(signal)
-    const target = this.resolveEffectiveTarget(role)
-    if (expectedTargetId && target.id !== expectedTargetId) {
-      throw Error('connection_changed')
-    }
+    const target = this.assertExpectedTarget(role, expectedTarget)
     const config = await this.deps.loadConnection(target)
     checkAborted(signal)
-    const current = this.resolveEffectiveTarget(role)
-    if (current.id !== target.id) {
-      throw Error('connection_changed')
-    }
+    this.assertExpectedTarget(role, expectedTarget)
     return { target, config }
   }
 
   private verifySameConfigForRetry(
     role: 'schema' | 'chat',
-    expectedTargetId: string,
+    expectedTarget: Target | undefined,
     original: ModelConfig,
     signal?: AbortSignal,
   ): BeforeRetry {
     return async () => {
-      const { config: fresh } = await this.loadVerifiedConfig(role, expectedTargetId, signal)
+      const { config: fresh } = await this.loadVerifiedConfig(role, expectedTarget, signal)
       if (!sameModelConfig(fresh, original)) {
         throw Error('connection_changed')
       }
     }
   }
 
-  private assertTargetAssigned(role: 'schema' | 'chat', expectedTargetId: string): void {
-    const current = this.resolveEffectiveTarget(role)
-    if (current.id !== expectedTargetId) {
-      throw Error('connection_changed')
-    }
+  private assertTargetAssigned(role: 'schema' | 'chat', expectedTarget: Target | undefined): void {
+    this.assertExpectedTarget(role, expectedTarget)
   }
 
   private async callJson(
@@ -761,6 +773,9 @@ export class SchemaAssistant {
   async generateSchema(input: GenerateSchemaInput, signal?: AbortSignal): Promise<GenerateSchemaResult> {
     try {
       checkAborted(signal)
+      const expectedSchemaTarget = input.expectedTargets && 'schema' in input.expectedTargets
+        ? input.expectedTargets.schema
+        : this.tryResolveEffectiveTarget('schema')
       assertUuid(input.projectId)
       assertUuid(input.operationId)
       if (input.extractionSchemaId != null) assertUuid(input.extractionSchemaId)
@@ -797,11 +812,12 @@ export class SchemaAssistant {
 
       const genUserStrings = collectChatInputStrings(instruction, [], null, baseDefinition)
       await checkStringsNoKeyLeak(genUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
-      const { target, config: initialConfig } = await this.loadVerifiedConfig('schema', undefined, signal)
+      const { target, config: initialConfig } = await this.loadVerifiedConfig('schema', expectedSchemaTarget, signal)
       assertNoInlineKeyLeak(genUserStrings, initialConfig.apiKey)
-      const verifySchemaAssigned = () => this.assertTargetAssigned('schema', target.id)
+      const verifySchemaAssigned = () => this.assertTargetAssigned('schema', expectedSchemaTarget)
       const resolveSchemaConfig = async () => {
-        const { config } = await this.loadVerifiedConfig('schema', target.id, signal)
+        const { config } = await this.loadVerifiedConfig('schema', expectedSchemaTarget, signal)
+        if (!sameModelConfig(config, initialConfig)) throw Error('connection_changed')
         assertNoInlineKeyLeak(genUserStrings, config.apiKey)
         return config
       }
@@ -882,6 +898,9 @@ export class SchemaAssistant {
   async schemaChat(input: SchemaChatInput, signal?: AbortSignal): Promise<SchemaChatResponse> {
     try {
       checkAborted(signal)
+      const expectedChatTarget = input.expectedTargets && 'chat' in input.expectedTargets
+        ? input.expectedTargets.chat
+        : this.tryResolveEffectiveTarget('chat')
       assertUuid(input.projectId)
       assertUuid(input.operationId)
       if (input.activeSourceRevisionId != null) assertUuid(input.activeSourceRevisionId)
@@ -904,15 +923,15 @@ export class SchemaAssistant {
       const chatUserStrings = collectChatInputStrings(message, history, offer, currentSchema)
       await checkStringsNoKeyLeak(chatUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
 
-      const { target, config } = await this.loadVerifiedConfig('chat', undefined, signal)
+      const { config } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
       assertNoInlineKeyLeak(chatUserStrings, config.apiKey)
-      const verifyChatAssigned = () => this.assertTargetAssigned('chat', target.id)
+      const verifyChatAssigned = () => this.assertTargetAssigned('chat', expectedChatTarget)
 
       const { intent, focus } = await this.classify(
         config,
         { message, history, offer, where },
         signal,
-        this.verifySameConfigForRetry('chat', target.id, config, signal),
+        this.verifySameConfigForRetry('chat', expectedChatTarget, config, signal),
         verifyChatAssigned,
       )
       if (intent === 'edit' || (intent === 'correct' && !where?.results)) {
@@ -939,7 +958,8 @@ export class SchemaAssistant {
       }
       const answer = await this.answerQuestion(
         async () => {
-          const { config: fresh } = await this.loadVerifiedConfig('chat', target.id, signal)
+          const { config: fresh } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
+          if (!sameModelConfig(fresh, config)) throw Error('connection_changed')
           assertNoInlineKeyLeak(chatUserStrings, fresh.apiKey)
           return fresh
         },
@@ -958,6 +978,14 @@ export class SchemaAssistant {
   async editSchema(input: EditSchemaInput, signal?: AbortSignal): Promise<SchemaEditResponse> {
     try {
       checkAborted(signal)
+      const expectedChatTarget = !input.direct
+        ? (input.expectedTargets && 'chat' in input.expectedTargets
+          ? input.expectedTargets.chat
+          : this.tryResolveEffectiveTarget('chat'))
+        : undefined
+      const expectedSchemaTarget = input.expectedTargets && 'schema' in input.expectedTargets
+        ? input.expectedTargets.schema
+        : this.tryResolveEffectiveTarget('schema')
       assertUuid(input.projectId)
       assertUuid(input.operationId)
       if (input.activeSourceRevisionId != null) assertUuid(input.activeSourceRevisionId)
@@ -997,12 +1025,10 @@ export class SchemaAssistant {
         return source
       }
 
-      let expectedSchemaTargetId: string | undefined
       if (!input.direct) {
-        const { target: chatTarget, config: chatConfig } = await this.loadVerifiedConfig('chat', undefined, signal)
-        expectedSchemaTargetId = this.resolveEffectiveTarget('schema').id
+        const { config: chatConfig } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
         assertNoInlineKeyLeak(editUserStrings, chatConfig.apiKey)
-        const verifyChatAssigned = () => this.assertTargetAssigned('chat', chatTarget.id)
+        const verifyChatAssigned = () => this.assertTargetAssigned('chat', expectedChatTarget)
 
         const question: SchemaChatQuestion = {
           message: instruction,
@@ -1015,7 +1041,7 @@ export class SchemaAssistant {
           chatConfig,
           question,
           signal,
-          this.verifySameConfigForRetry('chat', chatTarget.id, chatConfig, signal),
+          this.verifySameConfigForRetry('chat', expectedChatTarget, chatConfig, signal),
           verifyChatAssigned,
         )
         if (intent === 'none') return { status: 'declined' }
@@ -1028,7 +1054,8 @@ export class SchemaAssistant {
         if (intent === 'question') {
           const answer = await this.answerQuestion(
             async () => {
-              const { config: fresh } = await this.loadVerifiedConfig('chat', chatTarget.id, signal)
+              const { config: fresh } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
+              if (!sameModelConfig(fresh, chatConfig)) throw Error('connection_changed')
               assertNoInlineKeyLeak(editUserStrings, fresh.apiKey)
               return fresh
             },
@@ -1045,11 +1072,8 @@ export class SchemaAssistant {
         }
       }
 
-      // Always verify and load the currently assigned schema target fresh right before schema-edit.
-      const preEditSchemaTarget = this.resolveEffectiveTarget('schema')
-      if (expectedSchemaTargetId && preEditSchemaTarget.id !== expectedSchemaTargetId) {
-        throw Error('connection_changed')
-      }
+      // Always verify that the schema target pinned at invocation is still assigned before schema-edit.
+      this.assertExpectedTarget('schema', expectedSchemaTarget)
       const editSource = await loadSource()
       const sourceText = editSource
         ? schemaSourceExcerpts(editSource.markdown, editSource.pageSpans).text
@@ -1057,8 +1081,7 @@ export class SchemaAssistant {
       if (editSource) {
         await checkStringsNoKeyLeak([editSource.markdown, sourceText], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
       }
-      const verifiedSchemaId = expectedSchemaTargetId ?? preEditSchemaTarget.id
-      const { config: schemaConfig } = await this.loadVerifiedConfig('schema', verifiedSchemaId, signal)
+      const { config: schemaConfig } = await this.loadVerifiedConfig('schema', expectedSchemaTarget, signal)
       assertNoInlineKeyLeak(editSource ? [...editUserStrings, editSource.markdown, sourceText] : editUserStrings, schemaConfig.apiKey)
       const guidance = schemaEditPrompt(schemaRevisionInstruction(definition, instruction, history))
       let raw: string
@@ -1070,8 +1093,8 @@ export class SchemaAssistant {
           `${guidance}\n\nSource document:\n${sourceText}`,
           4096,
           signal,
-          this.verifySameConfigForRetry('schema', verifiedSchemaId, schemaConfig, signal),
-          () => this.assertTargetAssigned('schema', verifiedSchemaId),
+          this.verifySameConfigForRetry('schema', expectedSchemaTarget, schemaConfig, signal),
+          () => this.assertTargetAssigned('schema', expectedSchemaTarget),
         )
       } catch (error) {
         if (!signal?.aborted && error instanceof Error && error.message === 'incompatible_schema') {
@@ -1099,6 +1122,9 @@ export class SchemaAssistant {
   async proposeCorrections(input: ProposeCorrectionsInput, signal?: AbortSignal): Promise<ResultCorrectionResponse> {
     try {
       checkAborted(signal)
+      const expectedChatTarget = input.expectedTargets && 'chat' in input.expectedTargets
+        ? input.expectedTargets.chat
+        : this.tryResolveEffectiveTarget('chat')
       assertUuid(input.projectId)
       assertUuid(input.operationId)
       if (typeof input.extractionId !== 'string' || !input.extractionId.trim()) throw Error('invalid_request')
@@ -1114,7 +1140,7 @@ export class SchemaAssistant {
       const initialUserStrings = collectChatInputStrings(instruction, history, null, null)
       await checkStringsNoKeyLeak(initialUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
 
-      const { target, config: initialConfig } = await this.loadVerifiedConfig('chat', undefined, signal)
+      const { config: initialConfig } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
       assertNoInlineKeyLeak(initialUserStrings, initialConfig.apiKey)
 
       checkAborted(signal)
@@ -1128,7 +1154,8 @@ export class SchemaAssistant {
       // false-positive on prompt prose and no async keychain scan runs between loadVerifiedConfig and sending.
       const correctionUserStrings = [...collectCorrectionUserStrings(instruction, history, loaded), loaded.markdown, sourceText]
       await checkStringsNoKeyLeak(correctionUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
-      const { config } = await this.loadVerifiedConfig('chat', target.id, signal)
+      const { config } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
+      if (!sameModelConfig(config, initialConfig)) throw Error('connection_changed')
       assertNoInlineKeyLeak(correctionUserStrings, config.apiKey)
       const raw = await this.callJson(
         config,
@@ -1137,8 +1164,8 @@ export class SchemaAssistant {
         `${guidance}\n\nSource document:\n${sourceText}`,
         4096,
         signal,
-        this.verifySameConfigForRetry('chat', target.id, config, signal),
-        () => this.assertTargetAssigned('chat', target.id),
+        this.verifySameConfigForRetry('chat', expectedChatTarget, config, signal),
+        () => this.assertTargetAssigned('chat', expectedChatTarget),
       )
       const proposal = await correctionProposalOf(raw, loaded, table, instruction)
       const cellLockedIds = new Set(

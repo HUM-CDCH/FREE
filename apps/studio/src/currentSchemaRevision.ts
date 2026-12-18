@@ -463,7 +463,7 @@ export type SchemaEditorSnapshot = {
   input: SchemaLocalInput | null
   useBlockedReason: string | null
   editingBlockedReason: string | null
-  view: 'empty' | 'generating' | 'failed' | 'editing'
+  view: 'empty' | 'loading' | 'generating' | 'failed' | 'editing'
   /** Generation can run while the acknowledged current draft stays mounted. */
   generating: boolean
   /** True once model generation has finished and the generated revision is committing to persistence (Stop disabled). */

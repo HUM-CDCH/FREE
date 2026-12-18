@@ -100,13 +100,25 @@ export function desktopProjectChatTransport(invoke: DesktopInvoke = call): Proje
       return normalizeProjectChatList(raw)
     },
     async append(projectId, entries) {
-      for (const { id, entry } of entries) {
+      if (entries.length === 0) return
+      if (entries.length === 1) {
+        const { id, entry } = entries[0]!
         try {
           await invoke<unknown>('appendProjectChat', { projectId, id, entry })
         } catch (reason) {
           const code = errorCodeOf(reason)
           throw Object.assign(new Error(explainDesktopError(reason)), { code, rejectedId: id })
         }
+        return
+      }
+      try {
+        await invoke<unknown>('appendProjectChat', {
+          projectId,
+          items: entries.map(({ id, entry }) => ({ id, entry })),
+        })
+      } catch (reason) {
+        const code = errorCodeOf(reason)
+        throw Object.assign(new Error(explainDesktopError(reason)), { code })
       }
     },
     async remove(projectId, entryId) {

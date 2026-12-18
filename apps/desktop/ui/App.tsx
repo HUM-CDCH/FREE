@@ -30,6 +30,7 @@ import {
   providers,
   sameTarget,
   useSession,
+  type DesktopJobSummary,
   type DesktopWorkspaceState,
   type Work,
 } from './session.ts'
@@ -72,11 +73,46 @@ function Dialog({ title, close, children, confirm }: DialogProps) {
 export type Send = {
   target: Target; names: string[]; description: string
   /** The template revision sent, as numbered in the template's own list, and its records per document. */
+  schemaName?: string
   revision?: number; scope?: SavedSchemaDefinition['recordScope']
 } & (
   | { kind: 'admit'; perform: (target: Target) => Promise<void> }
   | { kind: 'resume'; id: string; unknown: number }
 )
+
+/**
+ * Builds the Resume consent dialog payload for a paused/interrupted job, preferring pinned template
+ * metadata returned on the job summary so superseded revisions (absent from head-only `state.schemas`)
+ * retain their original revision number, record scope, description, and template name.
+ */
+export function buildResumeConsentSend(
+  job: DesktopJobSummary,
+  schemas: DesktopWorkspaceState['schemas'],
+  extractionSchemas?: DesktopWorkspaceState['extractionSchemas'],
+): Extract<Send, { kind: 'resume' }> {
+  const jobSchema = schemas.find(s => s.id === job.inputs.schemaRevisionId)
+  const sent = jobSchema?.definition as SavedSchemaDefinition | undefined
+  const summary = extractionSchemas?.find(
+    s => s.id === (job.extractionSchemaId ?? jobSchema?.extractionSchemaId),
+  )
+  const revision = job.schemaRevisionNumber
+    ?? (jobSchema ? (jobSchema.revisionNumber ?? schemas.indexOf(jobSchema) + 1) : undefined)
+    ?? undefined
+  const scope = job.schemaRecordScope ?? sent?.recordScope ?? undefined
+  const description = job.schemaRecordDescription ?? sent?.recordDescription ?? ''
+  const schemaName = job.schemaName ?? summary?.name ?? undefined
+  return {
+    kind: 'resume',
+    id: job.id,
+    target: { ...job.inputs.target },
+    unknown: job.unknown,
+    names: [job.inputs.sourceName],
+    schemaName,
+    description,
+    revision,
+    scope,
+  }
+}
 
 type BoardDialog =
   | Extract<Send, { kind: 'resume' }>
@@ -460,8 +496,11 @@ function Consent({ send, close }: { send: Extract<Send, { kind: 'resume' }>; clo
   const [resumeError, setResumeError] = useState('')
   const current = destination(data, 'extract')
   const { target, changed, unknown, canSwitch, canConfirm, resumeTarget } = consentState(send, current, replacement, confirmedUnknown)
-  const template = [send.revision && `Revision ${send.revision}`, send.scope && RECORD_SCOPE_WORDS[send.scope].perDocument]
-    .filter(Boolean).join(' · ')
+  const template = [
+    send.schemaName,
+    send.revision && `Revision ${send.revision}`,
+    send.scope && RECORD_SCOPE_WORDS[send.scope].perDocument,
+  ].filter(Boolean).join(' · ')
   return <Dialog title="Confirm resume" close={close} confirm={{
     label: resuming ? 'Resuming…' : 'Resume extraction',
     disabled: !canConfirm || resuming,
@@ -703,18 +742,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       currentTarget: destination(data, 'extract'),
       callResume: params => call('resume', params),
       openConsent: () => {
-        const jobSchema = schemas.find(s => s.id === targetJob.inputs.schemaRevisionId)
-        const sent = jobSchema?.definition as SavedSchemaDefinition | undefined
-        open({
-          kind: 'resume',
-          id: targetJob.id,
-          target: { ...targetJob.inputs.target },
-          unknown: targetJob.unknown,
-          names: [targetJob.inputs.sourceName],
-          description: sent?.recordDescription ?? '',
-          revision: jobSchema ? (jobSchema.revisionNumber ?? schemas.indexOf(jobSchema) + 1) : undefined,
-          scope: sent?.recordScope,
-        })
+        open(buildResumeConsentSend(targetJob, schemas, data.extractionSchemas))
       },
       refresh,
     })

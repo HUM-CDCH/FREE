@@ -14,6 +14,7 @@ import { displayName, type Library, type Source } from './library.ts'
 import { OCR_MODELS, type OcrModel } from './models.ts'
 import type { ComponentInventory, Preparation } from './preparation.ts'
 import {
+  PROJECT_CHAT_APPEND_LIMIT,
   PROJECT_CHAT_READ_LIMIT,
   ProjectChatStore,
   collectProjectChatEntryStrings,
@@ -36,7 +37,14 @@ function visible({ id, documentId, projectId, name, generation, sha256, digest, 
 }
 
 const summary = z.object({
-  id: uuid, documentId: uuid.nullable(), extractionSchemaId: uuid.nullable(), state: z.enum(['queued', 'running', 'interrupted', 'paused', 'stopped', 'complete', 'failed']),
+  id: uuid,
+  documentId: uuid.nullable(),
+  extractionSchemaId: uuid.nullable(),
+  schemaRevisionNumber: version.nullable(),
+  schemaRecordScope: recordScopeSchema.nullable(),
+  schemaRecordDescription: z.string().nullable(),
+  schemaName: z.string().nullable(),
+  state: z.enum(['queued', 'running', 'interrupted', 'paused', 'stopped', 'complete', 'failed']),
   version: revision, epoch: revision, intent: z.enum(['RUN', 'STOP', 'PAUSE']), unknown: revision,
   reviewed: z.boolean(),
   error: z.string().regex(/^[a-z_]{1,48}$/).nullable().catch('unexpected_exit'),
@@ -134,6 +142,15 @@ const listModelsParams = z.strictObject({
   connectionId: uuid.optional(),
   apiKey: z.string().max(4096).optional(),
 })
+const appendProjectChatItemParams = z.strictObject({
+  id: uuid.optional(),
+  projectChatEntryId: uuid.optional(),
+  entry: z.unknown(),
+})
+const appendProjectChatParams = z.union([
+  z.strictObject({ projectId: uuid, id: uuid.optional(), entry: z.unknown() }),
+  z.strictObject({ projectId: uuid, items: z.array(appendProjectChatItemParams).min(1).max(PROJECT_CHAT_APPEND_LIMIT) }),
+])
 const OPERATION_TIMEOUT_MS = 600_000
 type Probe = (config: ModelConfig, beforeRetry?: BeforeRetry) => Promise<void>
 type Render = (job: Job, page: Page, format: 'csv' | 'xlsx' | 'json') => Promise<Uint8Array>
@@ -337,17 +354,25 @@ export class Workspace {
     }
   }
 
-  private async containsSecretInSchemaPayload(parts: { name?: string; summary?: string; definition?: unknown }): Promise<boolean> {
+  private async containsSecretInSchemaPayload(parts: {
+    name?: string
+    summary?: string
+    sourceCoverage?: unknown
+    definition?: unknown
+  }): Promise<boolean> {
     const strings: string[] = []
     if (parts.name) strings.push(parts.name)
     if (parts.summary) strings.push(parts.summary)
+    if (parts.sourceCoverage !== undefined && parts.sourceCoverage !== null) {
+      this.collectValueStrings(parts.sourceCoverage, strings)
+    }
     if (parts.definition !== undefined) this.collectSchemaDefinitionStrings(parts.definition, strings)
     return this.containsSensitiveInAsync(strings)
   }
 
-  private async containsSecretInChatEntry(entry: unknown): Promise<boolean> {
+  private async containsSecretInChatEntries(entries: readonly unknown[]): Promise<boolean> {
     const strings: string[] = []
-    collectProjectChatEntryStrings(entry, strings)
+    for (const entry of entries) collectProjectChatEntryStrings(entry, strings)
     return this.containsSensitiveInAsync(strings)
   }
 
@@ -467,13 +492,21 @@ export class Workspace {
           0) ELSE 0 END AS reviewed`
       : '0 AS reviewed'
     const jobs = projectId ? q.db.prepare(`
-      SELECT j.id,r.documentId,sr.extractionSchemaId,j.state,j.version,j.epoch,j.intent,j.error,
+      SELECT j.id,r.documentId,sr.extractionSchemaId,
+        sr.revisionNumber AS schemaRevisionNumber,
+        CASE WHEN json_extract(sr.definition,'$.recordScope') IN ('document','records')
+          THEN json_extract(sr.definition,'$.recordScope') ELSE NULL END AS schemaRecordScope,
+        CASE WHEN typeof(json_extract(sr.definition,'$.recordDescription'))='text'
+          THEN substr(json_extract(sr.definition,'$.recordDescription'),1,500) ELSE NULL END AS schemaRecordDescription,
+        es.name AS schemaName,
+        j.state,j.version,j.epoch,j.intent,j.error,
         (SELECT count(*) FROM call c WHERE c.job=j.id AND c.answered=0) AS unknown,
         ${reviewedExpr},
         json_remove(s.inputs,'$.schema','$.options') AS inputs
       FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection
       LEFT JOIN source_revision r ON r.id=j.source
       LEFT JOIN schema_revision sr ON sr.id=json_extract(s.inputs,'$.schemaRevisionId')
+      LEFT JOIN extraction_schema es ON es.id=sr.extractionSchemaId
       WHERE j.project=? ORDER BY j.rowid DESC`).all(projectId)
       .map(row => summary.parse({ ...row, reviewed: Boolean(row.reviewed), inputs: JSON.parse(String(row.inputs)) })) : []
     const targets = connections.list()
@@ -589,7 +622,12 @@ export class Workspace {
         const p = initializeSchemaRevisionParams.parse(params)
         return (async () => {
           assertSchemaDefinitionSize(p.definition)
-          if (await this.containsSecretInSchemaPayload({ name: p.name, summary: p.summary, definition: p.definition })) {
+          if (await this.containsSecretInSchemaPayload({
+            name: p.name,
+            summary: p.summary,
+            sourceCoverage: p.sourceCoverage,
+            definition: p.definition,
+          })) {
             throw Error('secret_in_message')
           }
           return this.definitions.initializeSchemaRevision(p)
@@ -599,7 +637,11 @@ export class Workspace {
         const p = appendSchemaRevisionParams.parse(params)
         return (async () => {
           assertSchemaDefinitionSize(p.definition)
-          if (await this.containsSecretInSchemaPayload({ summary: p.summary, definition: p.definition })) {
+          if (await this.containsSecretInSchemaPayload({
+            summary: p.summary,
+            sourceCoverage: p.sourceCoverage,
+            definition: p.definition,
+          })) {
             throw Error('secret_in_message')
           }
           return this.definitions.appendSchemaRevision(p)
@@ -623,9 +665,17 @@ export class Workspace {
         return this.chat.list(p.projectId, p.limit)
       }
       case 'appendProjectChat': {
-        const p = z.strictObject({ projectId: uuid, id: uuid.optional(), entry: z.unknown() }).parse(params)
+        const p = appendProjectChatParams.parse(params)
+        if ('items' in p) {
+          return (async () => {
+            if (await this.containsSecretInChatEntries(p.items.map(item => item.entry))) {
+              throw Error('secret_in_message')
+            }
+            return this.chat.appendMany(p.projectId, p.items)
+          })()
+        }
         return (async () => {
-          if (await this.containsSecretInChatEntry(p.entry)) throw Error('secret_in_message')
+          if (await this.containsSecretInChatEntries([p.entry])) throw Error('secret_in_message')
           return this.chat.append(p.projectId, p.entry, p.id)
         })()
       }
@@ -643,6 +693,7 @@ export class Workspace {
         const p = generateSchemaParams.parse(params)
         this.assertProject(p.projectId)
         for (const sourceId of p.sourceRevisionIds) this.assertProjectSource(p.projectId, sourceId)
+        const expectedTargets = { schema: connections.effective('schema') }
         let baseRevDefinition: unknown
         if (p.baseRevisionId) {
           const rev = this.definitions.getSchemaRevision(p.baseRevisionId)
@@ -654,38 +705,43 @@ export class Workspace {
             throw Error('secret_in_message')
           }
           if (signal.aborted) throw Error('cancelled')
-          return this.assistant.generateSchema(p, signal)
+          return this.assistant.generateSchema({ ...p, expectedTargets }, signal)
         })
       }
       case 'schemaChat': {
         const p = schemaChatParams.parse(params)
         this.assertProject(p.projectId)
         if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
+        const expectedTargets = { chat: connections.effective('chat') }
         const currentSchema = p.currentSchema == null ? null : parseDraft(p.currentSchema)
         return this.runOperation(p.operationId, async signal => {
           if (await this.containsSecretInAssistantPayload({ text: p.message, history: p.history, offer: p.offer, definition: currentSchema })) {
             throw Error('secret_in_message')
           }
           if (signal.aborted) throw Error('cancelled')
-          return this.assistant.schemaChat({ ...p, currentSchema }, signal)
+          return this.assistant.schemaChat({ ...p, currentSchema, expectedTargets }, signal)
         })
       }
       case 'editSchema': {
         const p = editSchemaParams.parse(params)
         this.assertProject(p.projectId)
         if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
+        const expectedTargets = p.direct
+          ? { schema: connections.effective('schema') }
+          : { chat: connections.effective('chat'), schema: connections.effective('schema') }
         const currentSchema = parseDraft(p.currentSchema)
         return this.runOperation(p.operationId, async signal => {
           if (await this.containsSecretInAssistantPayload({ text: p.instruction, history: p.history, offer: p.offer, definition: currentSchema })) {
             throw Error('secret_in_message')
           }
           if (signal.aborted) throw Error('cancelled')
-          return this.assistant.editSchema({ ...p, currentSchema }, signal)
+          return this.assistant.editSchema({ ...p, currentSchema, expectedTargets }, signal)
         })
       }
       case 'proposeCorrections': {
         const p = proposeCorrectionsParams.parse(params)
         this.assertProject(p.projectId)
+        const expectedTargets = { chat: connections.effective('chat') }
         let job: Job
         try { job = this.q.get(p.extractionId) }
         catch { throw Error('unknown_extraction') }
@@ -699,7 +755,7 @@ export class Workspace {
             throw Error('secret_in_message')
           }
           if (signal.aborted) throw Error('cancelled')
-          return this.assistant.proposeCorrections(p, signal)
+          return this.assistant.proposeCorrections({ ...p, expectedTargets }, signal)
         })
       }
       case 'previewSchemaImport': {
@@ -827,10 +883,19 @@ export class Workspace {
           }))
           .then(() => null)
       }
-      case 'createProject': return library.create(z.strictObject({ name }).parse(params).name)
+      case 'createProject': {
+        const projectName = z.strictObject({ name }).parse(params).name
+        return (async () => {
+          if (await this.containsSensitiveInAsync([projectName])) throw Error('secret_in_message')
+          return library.create(projectName)
+        })()
+      }
       case 'renameProject': {
         const p = byId.extend({ name }).parse(params)
-        return library.rename(p.id, p.name)
+        return (async () => {
+          if (await this.containsSensitiveInAsync([p.name])) throw Error('secret_in_message')
+          return library.rename(p.id, p.name)
+        })()
       }
       case 'deleteProject': return library.delete(byId.parse(params).id)
       case 'importPDF': {

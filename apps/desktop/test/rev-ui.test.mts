@@ -6,6 +6,7 @@ import { createRoot } from 'react-dom/client'
 import { createSelectionChannel } from '../../studio/src/selectionChannel'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 import type { Page } from '../src/reviews.ts'
+import type { ReviewFlushHandle } from '../ui/Review.tsx'
 
 // tsx uses classic JSX when transpiling Studio primitives outside Vite's react-jsx pipeline.
 ;(globalThis as { React?: typeof React }).React = React
@@ -19,7 +20,8 @@ registerHooks({
 })
 
 const { hasOpenJob, Session } = await import('../ui/session.ts')
-const { workflowActionsState } = await import('../ui/App.tsx')
+const { navigateWithFlush, workflowActionsState } = await import('../ui/App.tsx')
+const { flushInspectorBeforeExit } = await import('../ui/Inspector.tsx')
 const { pendingExtractSource } = await import('../ui/Project.tsx')
 const {
   default: Review,
@@ -350,6 +352,7 @@ test('Round 3 HIGH #4 + MEDIUM #16 + LOW #19: Review enforces bounded flex scrol
       path: ['title'],
       node: { id: 'f-title', name: 'title', type: 'string' },
       value: 'Old Title',
+      processing: 'saved',
       status: 'PENDING',
       evidence: [],
       correction: null,
@@ -527,4 +530,161 @@ test('Round 4 MEDIUM #16: resolveDisplayProvenance uses historical page.provenan
     strategy: 'ARTICLE',
     version: 1,
   })
+})
+
+test('Round 11 #9: manual Review save in flight delays navigation until settled and aborts navigation on save failure', async () => {
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const win = dom.window
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    getComputedStyle: globalThis.getComputedStyle,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+
+  const pageV1: Page = {
+    version: 1,
+    revision: 0,
+    remaining: 1,
+    finalized: false,
+    values: [{
+      id: 'val-1',
+      recordId: 'rec-1',
+      recordLabel: 'Record 1',
+      path: ['title'],
+      node: { id: 'f-title', name: 'title', type: 'string' },
+      value: 'Old Title',
+      processing: 'saved',
+      status: 'PENDING',
+      evidence: [],
+      correction: null,
+    }] as unknown as Page['values'],
+  }
+  const pageV1Saved: Page = { ...pageV1, revision: 1, remaining: 0 }
+
+  let decideGate = Promise.withResolvers<Page>()
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string, args: { method?: string } = {}) => {
+      if (cmd === 'api' && args.method === 'review') return pageV1
+      if (cmd === 'api' && args.method === 'decide') return decideGate.promise
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    getComputedStyle: win.getComputedStyle.bind(win),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const selection = createSelectionChannel()
+  const job = makeJob({ id: 'job-r11-9', version: 1 })
+  let reviewHandle: ReviewFlushHandle | null = null
+  const cleanSchema = {
+    snapshot: () => ({ view: 'editing' as const, input: null, draft: null, save: null, useBlockedReason: null }),
+    prepareUse: async () => { throw new Error('unused') },
+    flush: async () => null,
+  } as unknown as Parameters<typeof flushInspectorBeforeExit>[0]
+
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(
+        Session.Provider,
+        { value: { data: {} as unknown as WorkspaceState, busy: '', error: '', notice: '', work: () => {}, connect: () => {}, refresh: () => {} } },
+        React.createElement(Review, {
+          job,
+          mark: () => {},
+          selection,
+          visible: true,
+          onRegisterFlush: handle => { reviewHandle = handle },
+        }),
+      ))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.ok(reviewHandle, 'Review must register its flush handle')
+
+    // (a) Trigger a manual Approve decision (delayed by screening), attempt navigation, then fail the save:
+    //     navigation MUST abort and Review MUST stay mounted with its error alert visible.
+    const approveBtn = [...container.querySelectorAll('button')].find(b => /approve/i.test(b.textContent ?? ''))
+    assert.ok(approveBtn, 'Approve button must be rendered')
+    await React.act(async () => {
+      approveBtn!.click()
+    })
+    assert.equal(reviewHandle!.hasPending(), true)
+
+    let navigated = false
+    const navAttempt1 = navigateWithFlush(
+      () => flushInspectorBeforeExit(cleanSchema, null, null, reviewHandle),
+      () => { navigated = true },
+    )
+    await Promise.resolve()
+    assert.equal(navigated, false, 'navigation must wait for in-flight manual Review save')
+
+    await React.act(async () => {
+      decideGate.reject('secret_in_message')
+      await assert.rejects(() => navAttempt1, /API key/i)
+    })
+    assert.equal(navigated, false, 'failed manual save MUST abort navigation')
+    const alertEl = container.querySelector('[role="alert"]')
+    assert.ok(alertEl && /API key/i.test(alertEl.textContent ?? ''), 'Review error banner must remain visible')
+
+    // Dismissing the error banner clears the pending failure so the researcher can consciously proceed.
+    const dismissBtn = [...container.querySelectorAll('button')].find(b => /dismiss/i.test(b.textContent ?? ''))
+    assert.ok(dismissBtn)
+    await React.act(async () => {
+      dismissBtn!.click()
+    })
+    assert.equal(reviewHandle!.hasPending(), false)
+
+    // (b) Trigger a manual Approve decision that succeeds: navigation MUST wait until the save settles, then proceed.
+    decideGate = Promise.withResolvers<Page>()
+    await React.act(async () => {
+      approveBtn!.click()
+    })
+    let navigatedAfterSave = false
+    const navAttempt2 = navigateWithFlush(
+      () => flushInspectorBeforeExit(cleanSchema, null, null, reviewHandle),
+      () => { navigatedAfterSave = true },
+    )
+    await Promise.resolve()
+    assert.equal(navigatedAfterSave, false, 'navigation must not proceed before decide resolves')
+    await React.act(async () => {
+      decideGate.resolve(pageV1Saved)
+      await navAttempt2
+    })
+    assert.equal(navigatedAfterSave, true, 'navigation proceeds once manual save settles cleanly')
+  } finally {
+    await React.act(async () => { root.unmount() })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      getComputedStyle: savedGlobals.getComputedStyle,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+  }
 })

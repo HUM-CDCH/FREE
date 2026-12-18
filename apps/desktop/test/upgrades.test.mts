@@ -592,3 +592,82 @@ for (const old of [2, 3] as const) {
     }
   })
 }
+
+test('v3→v4 migration strips Codex auth URLs and credentialed basic-auth URLs from legacy advice questions, answers, and definitions', (t) => {
+  const legacy = legacyFixture(t, 3)
+  const { db } = legacy
+  const p = legacy.createProject('Auth URL Scrub')
+  const codexOauth = 'https://auth.openai.com/oauth/authorize?response_type=code&state=legacy-secret'
+  const codexDevice = 'https://auth.openai.com/codex/device?user_code=ABCD-1234'
+  const basicAuth = 'https://alice:s3cr3t@proxy.example.org/v1'
+
+  // 1. Clean legacy row survives intact.
+  legacy.insertLegacyAdvice(p.id, {
+    role: 'chat',
+    scope: 'records',
+    target: { id: randomUUID(), provider: 'openai', model: 'gpt-4o-mini' },
+    question: 'Clean legacy question',
+    answer: 'Clean legacy answer',
+  })
+  // 2. Row with Codex OAuth URL in question and clean answer -> question omitted, clean answer + step survive.
+  legacy.insertLegacyAdvice(p.id, {
+    role: 'chat',
+    scope: 'document',
+    target: { id: randomUUID(), provider: 'codex-cli', model: 'gpt-5' },
+    question: `Sign in at ${codexOauth}`,
+    answer: 'Only the safe answer survives.',
+  })
+  // 3. Row with basic-auth URL in answer and Codex device URL in suggested definition -> both tainted artifacts omitted.
+  legacy.insertLegacyAdvice(p.id, {
+    role: 'schema',
+    scope: 'records',
+    target: { id: randomUUID(), provider: 'openai-compatible', model: basicAuth },
+    question: 'Keep this clean prompt',
+    answer: `Proxy was ${basicAuth}`,
+    definition: {
+      recordScope: 'records',
+      recordDescription: 'Burial entry',
+      schemaNodes: [
+        {
+          id: 'grp',
+          name: 'meta',
+          type: 'object',
+          children: [{ id: 'f1', name: 'link', type: 'string', description: `Visit ${codexDevice}` }],
+        },
+      ],
+    },
+  })
+  // 4. Fully tainted row (both Q, A, and definition contain auth URLs) -> emits zero chat entries and zero templates.
+  legacy.insertLegacyAdvice(p.id, {
+    role: 'schema',
+    scope: 'document',
+    target: { id: randomUUID(), provider: 'openai', model: 'gpt-4o' },
+    question: `Device login ${codexDevice}`,
+    answer: `OAuth ${codexOauth}`,
+    definition: {
+      recordScope: 'document',
+      recordDescription: `From ${basicAuth}`,
+      schemaNodes: [{ id: 'f-ok', name: 'title', type: 'string' }],
+    },
+  })
+
+  migrate(db)
+  assert.equal(ver(db), CURRENT_VERSION)
+
+  const q = new Queue(db)
+  const chatEntries = new ProjectChatStore(q).list(p.id).map((c) => c.entry)
+  const templates = new DefinitionStore(q).listExtractionSchemas(p.id)
+  const serializedChat = JSON.stringify(chatEntries)
+  assert.equal(serializedChat.includes('auth.openai.com'), false, 'Codex auth URLs must never survive in project_chat')
+  assert.equal(serializedChat.includes('alice:s3cr3t'), false, 'basic-auth URLs must never survive in project_chat')
+  assert.equal(templates.length, 0, 'suggested definitions containing auth URLs must not be migrated')
+  assert.deepEqual(chatEntries, [
+    { kind: 'step', title: 'Legacy conversation', choice: 'OpenAI · gpt-4o-mini · Many records per document' },
+    { kind: 'message', role: 'user', text: 'Clean legacy question' },
+    { kind: 'message', role: 'assistant', text: 'Clean legacy answer' },
+    { kind: 'step', title: 'Legacy conversation', choice: 'Codex CLI · gpt-5 · One record per document' },
+    { kind: 'message', role: 'assistant', text: 'Only the safe answer survives.' },
+    { kind: 'step', title: 'Legacy template suggestion', choice: 'OpenAI compatible · Many records per document' },
+    { kind: 'message', role: 'user', text: 'Keep this clean prompt' },
+  ])
+})

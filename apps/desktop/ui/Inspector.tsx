@@ -43,7 +43,7 @@ import {
   projectSummaryForTemplate,
   resolveSelectedProjectTemplate,
 } from './Project.tsx'
-import Review, { type DisplayedSnapshot, type Mark } from './Review.tsx'
+import Review, { type DisplayedSnapshot, type Mark, type ReviewFlushHandle } from './Review.tsx'
 import {
   destination,
   explainDesktopError,
@@ -293,14 +293,17 @@ export async function flushInspectorBeforeExit(
   schema: Pick<SchemaEditorController, 'snapshot' | 'prepareUse' | 'flush'>,
   chat?: Pick<SchemaChat, 'flush' | 'hasPending'> | null,
   corrections?: Pick<ResultCorrections, 'flush' | 'hasPending'> | null,
+  review?: { flush?: () => Promise<void>; hasPending?: () => boolean } | null,
 ): Promise<void> {
   const MAX_PASSES = 5
   for (let pass = 0; pass < MAX_PASSES; pass++) {
     await flushDirtySchemaBeforeQuit(schema)
+    await review?.flush?.()
     await corrections?.flush?.()
     await chat?.flush?.()
     if (
       !schemaNeedsFlush(schema.snapshot())
+      && !review?.hasPending?.()
       && !corrections?.hasPending?.()
       && !chat?.hasPending?.()
     ) {
@@ -818,7 +821,9 @@ export default function Inspector({
     },
   })
   const schemaSnap = useSyncExternalStore(schema.subscribe, schema.snapshot, schema.snapshot)
-  const schemaReady = schemaSnap.view === 'editing'
+  const schemaHydration = useSyncExternalStore(schema.subscribe, schema.hydration, schema.hydration)
+  const schemaHydrationIdle = schemaHydration.status === 'idle'
+  const schemaReady = schemaHydrationIdle && schemaSnap.view === 'editing'
 
   const shown = job ?? latestJob
   const [readOnlyCutJobId, setReadOnlyCutJobId] = useState<string | null>(null)
@@ -898,6 +903,10 @@ export default function Inspector({
     onTemplateChange: onCorrectionTemplateChange,
     transport: correctionsTransport,
   })
+  const reviewFlushRef = useRef<ReviewFlushHandle | null>(null)
+  const handleRegisterReviewFlush = useCallback((handle: ReviewFlushHandle | null) => {
+    reviewFlushRef.current = handle
+  }, [])
   const chatFlush = chat.flush
   const chatHasPending = chat.hasPending
   const correctionsFlush = corrections.flush
@@ -908,6 +917,10 @@ export default function Inspector({
       schema,
       { flush: chatFlush, hasPending: chatHasPending },
       { flush: correctionsFlush, hasPending: correctionsHasPending },
+      {
+        flush: () => reviewFlushRef.current?.flush() ?? Promise.resolve(),
+        hasPending: () => reviewFlushRef.current?.hasPending() ?? false,
+      },
     ))
     return () => registerBeforeExit(null)
   }, [registerBeforeExit, schema, chatFlush, chatHasPending, correctionsFlush, correctionsHasPending])
@@ -995,6 +1008,7 @@ export default function Inspector({
   })
 
   async function handleGenerate(instruction: string) {
+    if (schema.hydration().status !== 'idle') return
     if (!schemaTarget) {
       chat.appendMessage('Configure a model connection first to generate a template.')
       return
@@ -1023,7 +1037,7 @@ export default function Inspector({
   }
 
   async function runSingleExtraction() {
-    if (readOnly || latestActive || savingForRunRef.current) return
+    if (readOnly || latestActive || savingForRunRef.current || schema.hydration().status !== 'idle') return
     if (!extractTarget) {
       setActionError(
         isCodexTargetUnavailable(data, data.roles.extract)
@@ -1059,7 +1073,7 @@ export default function Inspector({
   }
 
   async function startProjectExtractions(kind: 'pilot' | 'batch', documentIds: readonly string[]) {
-    if (projectBusy) return
+    if (readOnly || projectBusy || schema.hydration().status !== 'idle') return
     if (!extractTarget) {
       setProjectError('Configure an extraction model first.')
       return
@@ -1444,24 +1458,41 @@ export default function Inspector({
         )}
 
         <RailPanel view="schema" active={view}>
-          <SchemaPanel
-            schema={schema}
-            onGenerateInstructions={schemaTarget ? (instruction => void handleGenerate(instruction)) : undefined}
-            onClearDraft={handleClearDraft}
-            sourceDocumentName={source.name}
-            sourceRepresentationId={effectiveSourceRevisionId}
-            schemaName={effectiveSchemaName}
-            onRenameSchema={handleRenameSchema}
-            recordScope={{
-              value: schemaSnap.recordScope,
-              onChange: scope => schema.setRecordScope(scope),
-              disabled: latestActive || savingForRun || schemaSnap.editingBlockedReason !== null,
-            }}
-            proposalReview={chat.proposalReview}
-            revealed={chat.revealed}
-            onRegenerate={schemaTarget && schemaSnap.recordScope !== null ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
-            previewWorkbook={previewWorkbook}
-          />
+          {schemaHydration.status === 'loading' ? (
+            <div data-schema-hydration="loading" role="status" className="flex h-full min-h-0 flex-col items-center justify-center px-6 text-center">
+              <p className="m-0 text-content font-semibold text-ink">Loading template…</p>
+              <p className="mt-1.5 mb-0 max-w-[34ch] text-compact leading-snug text-ink-muted">
+                Reading the selected template from the local archive.
+              </p>
+            </div>
+          ) : schemaHydration.status === 'failed' ? (
+            <div data-schema-hydration="failed" role="alert" className="flex h-full min-h-0 flex-col items-center justify-center gap-3 px-6 text-center">
+              <p className="m-0 text-content font-semibold text-ink">Could not load template</p>
+              <p className="m-0 max-w-[36ch] text-compact leading-snug text-danger [overflow-wrap:anywhere]">
+                {schemaHydration.error}
+              </p>
+              <Button size="sm" onClick={schemaHydration.retry}>Retry</Button>
+            </div>
+          ) : (
+            <SchemaPanel
+              schema={schema}
+              onGenerateInstructions={schemaTarget ? (instruction => void handleGenerate(instruction)) : undefined}
+              onClearDraft={handleClearDraft}
+              sourceDocumentName={source.name}
+              sourceRepresentationId={effectiveSourceRevisionId}
+              schemaName={effectiveSchemaName}
+              onRenameSchema={handleRenameSchema}
+              recordScope={{
+                value: schemaSnap.recordScope,
+                onChange: scope => schema.setRecordScope(scope),
+                disabled: latestActive || savingForRun || schemaSnap.editingBlockedReason !== null,
+              }}
+              proposalReview={chat.proposalReview}
+              revealed={chat.revealed}
+              onRegenerate={schemaTarget && schemaSnap.recordScope !== null ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
+              previewWorkbook={previewWorkbook}
+            />
+          )}
         </RailPanel>
 
         <RailPanel view="results" active={view}>
@@ -1479,6 +1510,7 @@ export default function Inspector({
               onPageChange={setActivePage}
               onDisplayedSnapshot={setDisplayedSnapshot}
               onReadOnlyChange={handleReviewReadOnlyChange}
+              onRegisterFlush={handleRegisterReviewFlush}
               onFinalize={() => refresh?.()}
             />
           ) : (
@@ -1507,19 +1539,19 @@ export default function Inspector({
           chat={chat}
           schema={schema}
           sourceDocumentName={source.name}
-          onGenerate={schemaTarget ? (instruction => void handleGenerate(instruction)) : undefined}
-          onRegenerate={schemaTarget && schemaReady && schemaSnap.recordScope !== null && !readOnly ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
+          onGenerate={schemaHydrationIdle && !readOnly && schemaTarget ? (instruction => void handleGenerate(instruction)) : undefined}
+          onRegenerate={schemaHydrationIdle && !readOnly && schemaTarget && schemaReady && schemaSnap.recordScope !== null ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
           recordScope={{
             value: schemaSnap.recordScope,
             onChange: scope => schema.setRecordScope(scope),
             disabled: latestActive || savingForRun || schemaSnap.editingBlockedReason !== null,
           }}
-          run={readOnly ? null : {
+          run={schemaHydrationIdle && !readOnly ? {
             start: () => void runSingleExtraction(),
             available: canRunFromChat,
             unavailableReason: railRunUnavailableReason,
             restartUnavailableReason,
-          }}
+          } : null}
           corrections={corrections}
           control={latestJob && !readOnly ? {
             busy: controlling,
@@ -1536,7 +1568,7 @@ export default function Inspector({
             toCheck: activePage && shown?.id === latestJob.id ? activePage.remaining : null,
           } : null}
           readOnly={readOnly}
-          project={projectGuide}
+          project={schemaHydrationIdle && !readOnly ? projectGuide : null}
           capabilities={{ correctionsGuideFutureRuns: false, projectWideExport: false }}
           executableBlocker={templateExecBlocker}
           resultsShown={open && view === 'results'}

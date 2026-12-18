@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isRecord, type RecordScope, type SavedSchemaDefinition, type SchemaDefinition } from 'extraction/schema'
 import type { SchemaRevision, SchemaRevisionSummary } from '../../studio/shared/schemaRevision.contract'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract'
@@ -7,6 +7,7 @@ import {
   durableSchemaPersistence,
   type SchemaEditorController,
   type SchemaEditorPersistence,
+  type SchemaEditorSnapshot,
 } from '../../studio/src/currentSchemaRevision'
 import type { AcknowledgedSchemaRevision } from '../../studio/src/schemaSaveCoordinator'
 import { SchemaRevisionConflictError } from '../../studio/src/schemaRevisions'
@@ -374,6 +375,16 @@ export type DesktopInitialSchemaRevision = AcknowledgedSchemaRevision & {
   name?: string | null
 }
 
+export type DesktopSchemaHydrationState =
+  | { status: 'idle'; targetRevisionId: null; error: null; retry: () => void }
+  | { status: 'loading'; targetRevisionId: string; error: null; retry: () => void }
+  | { status: 'failed'; targetRevisionId: string; error: string; retry: () => void }
+
+export type DesktopSchemaController = SchemaEditorController & {
+  hydration(): DesktopSchemaHydrationState
+  retryHydration(): void
+}
+
 export type DesktopSchemaScope = {
   projectId: string
   extractionSchemaId: string | null
@@ -392,11 +403,24 @@ export type DesktopSchemaScope = {
   invoke?: DesktopInvoke
 }
 
+function isBusyOnActiveSchema(snap: SchemaEditorSnapshot): boolean {
+  return Boolean(
+    snap.extractionSchemaId !== null && (
+      snap.editingBlockedReason !== null
+      || snap.useBlockedReason !== null
+      || snap.input !== null
+      || snap.generating
+      || snap.creatingFromRevisionId !== null
+      || (snap.save !== null && snap.save.status !== 'saved')
+    ),
+  )
+}
+
 /**
  * Mount-scoped Desktop schema editor controller built on Studio's `useSchemaEditorController`
  * and `createSchemaEditorController`, using Desktop SQLite IPC with zero Studio HTTP calls.
  */
-export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEditorController {
+export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSchemaController {
   const sourceRepresentationIdRef = useRef(scope.sourceRepresentationId)
   useEffect(() => {
     sourceRepresentationIdRef.current = scope.sourceRepresentationId
@@ -448,6 +472,15 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
   const targetSchemaName = scope.targetSchemaName ?? null
   const targetStabilisedAt = scope.targetStabilisedAt
 
+  const initialRevisionRef = useRef(scope.initialRevision)
+  initialRevisionRef.current = scope.initialRevision
+  const targetRevisionIdRef = useRef<string | null>(targetRevisionId)
+  targetRevisionIdRef.current = targetRevisionId
+  const targetSchemaIdRef = useRef<string | null>(scope.extractionSchemaId)
+  targetSchemaIdRef.current = scope.extractionSchemaId
+  const targetSchemaNameRef = useRef<string | null>(targetSchemaName)
+  targetSchemaNameRef.current = targetSchemaName
+
   const prevRevisionRef = useRef<DesktopInitialSchemaRevision | null>(scope.initialRevision)
   const desiredTargetRef = useRef<{ extractionSchemaId: string | null; schemaRevisionId: string | null }>({
     extractionSchemaId: scope.initialRevision?.extractionSchemaId ?? scope.extractionSchemaId,
@@ -460,6 +493,24 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
   const deferredRevisionRef = useRef<DesktopInitialSchemaRevision | null>(null)
   const allowSchemaSwitchRef = useRef(scope.allowSchemaSwitch ?? true)
   allowSchemaSwitchRef.current = scope.allowSchemaSwitch ?? true
+
+  const hydrationListenersRef = useRef(new Set<() => void>())
+  const notifyHydrationListeners = useCallback(() => {
+    for (const listener of hydrationListenersRef.current) listener()
+  }, [])
+  const hydrationStatusRef = useRef<{
+    status: 'idle' | 'loading' | 'failed'
+    targetRevisionId: string | null
+    error: string | null
+  }>({ status: 'idle', targetRevisionId: null, error: null })
+  const [hydrationAttempt, setHydrationAttempt] = useState(0)
+  const retryHydration = useCallback(() => {
+    const revId = targetRevisionIdRef.current
+    if (!revId) return
+    hydrationStatusRef.current = { status: 'loading', targetRevisionId: revId, error: null }
+    notifyHydrationListeners()
+    setHydrationAttempt(n => n + 1)
+  }, [notifyHydrationListeners])
 
   const reconcileRevision = useCallback(
     (next: DesktopInitialSchemaRevision, allowSwitch: boolean) => {
@@ -516,6 +567,10 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
         return
       }
       deferredRevisionRef.current = null
+      if (hydrationStatusRef.current.status !== 'idle') {
+        hydrationStatusRef.current = { status: 'idle', targetRevisionId: null, error: null }
+        notifyHydrationListeners()
+      }
       if (prev !== null) {
         const outcome = controller.reconcileServerState(null)
         if (outcome !== 'noop' || controller.snapshot().extractionSchemaId === null) {
@@ -524,8 +579,12 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
       }
       return
     }
+    if (hydrationStatusRef.current.status !== 'idle') {
+      hydrationStatusRef.current = { status: 'idle', targetRevisionId: null, error: null }
+      notifyHydrationListeners()
+    }
     reconcileRevision(next, allowSwitch)
-  }, [controller, reconcileRevision, scope.allowSchemaSwitch, scope.initialRevision, targetRevisionId])
+  }, [controller, notifyHydrationListeners, reconcileRevision, scope.allowSchemaSwitch, scope.initialRevision, targetRevisionId])
 
   useEffect(() => {
     let alive = true
@@ -561,6 +620,8 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
       if (outcome !== 'noop' || controller.snapshot().extractionSchemaId === deferred.extractionSchemaId) {
         deferredRevisionRef.current = null
         prevRevisionRef.current = deferred
+        hydrationStatusRef.current = { status: 'idle', targetRevisionId: null, error: null }
+        notifyHydrationListeners()
       }
     }
     const unsubscribe = controller.subscribe(() => {
@@ -575,7 +636,7 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
       alive = false
       unsubscribe()
     }
-  }, [controller])
+  }, [controller, notifyHydrationListeners])
 
   useEffect(() => {
     if (scope.initialRevision !== null) return
@@ -588,18 +649,35 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
         && (targetStabilisedAt === undefined || prev.stabilisedAt === targetStabilisedAt)
         && snap.save?.acknowledged.schemaRevisionId === targetRevisionId
       ) {
+        if (hydrationStatusRef.current.status !== 'idle') {
+          hydrationStatusRef.current = { status: 'idle', targetRevisionId: null, error: null }
+          notifyHydrationListeners()
+        }
         return
       }
       const abort = new AbortController()
       const revId = targetRevisionId
       const name = targetSchemaName
+      hydrationStatusRef.current = { status: 'loading', targetRevisionId: revId, error: null }
+      notifyHydrationListeners()
       void fetchDesktopInitialRevision(revId, name, invokeRef.current)
         .then(hydrated => {
           if (abort.signal.aborted) return
           if (desiredTargetRef.current.schemaRevisionId !== revId) return
+          hydrationStatusRef.current = { status: 'idle', targetRevisionId: null, error: null }
           reconcileRevision(hydrated, allowSchemaSwitchRef.current)
+          notifyHydrationListeners()
         })
-        .catch(() => {})
+        .catch(reason => {
+          if (abort.signal.aborted) return
+          if (desiredTargetRef.current.schemaRevisionId !== revId) return
+          hydrationStatusRef.current = {
+            status: 'failed',
+            targetRevisionId: revId,
+            error: explainDesktopError(reason),
+          }
+          notifyHydrationListeners()
+        })
       return () => abort.abort()
     }
     if (!scope.extractionSchemaId) return
@@ -614,11 +692,14 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
         if (abort.signal.aborted) return
         if (desiredTargetRef.current.extractionSchemaId !== targetId) return
         reconcileRevision(hydrated, allowSchemaSwitchRef.current)
+        notifyHydrationListeners()
       })
       .catch(() => {})
     return () => abort.abort()
   }, [
     controller,
+    hydrationAttempt,
+    notifyHydrationListeners,
     reconcileRevision,
     scope.projectId,
     scope.extractionSchemaId,
@@ -628,5 +709,209 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): SchemaEdito
     targetStabilisedAt,
   ])
 
-  return controller
+  const facade = useMemo<DesktopSchemaController>(() => {
+    let cachedHydration: DesktopSchemaHydrationState = {
+      status: 'idle',
+      targetRevisionId: null,
+      error: null,
+      retry: retryHydration,
+    }
+    let cachedSnapKey: {
+      innerSnap: SchemaEditorSnapshot
+      status: DesktopSchemaHydrationState['status']
+      targetRevisionId: string | null
+      error: string | null
+      schemaId: string | null
+      schemaName: string | null
+      snapshot: SchemaEditorSnapshot
+    } | null = null
+
+    const computeHydration = (innerSnap: SchemaEditorSnapshot): DesktopSchemaHydrationState => {
+      const wantedRevId = targetRevisionIdRef.current
+      let nextStatus: DesktopSchemaHydrationState['status'] = 'idle'
+      let nextRevId: string | null = null
+      let nextError: string | null = null
+      if (initialRevisionRef.current === null && wantedRevId !== null) {
+        const alreadyLoaded = innerSnap.view === 'editing'
+          && innerSnap.save?.acknowledged.schemaRevisionId === wantedRevId
+        const busyOnOtherSchema = innerSnap.extractionSchemaId !== null
+          && innerSnap.extractionSchemaId !== targetSchemaIdRef.current
+          && isBusyOnActiveSchema(innerSnap)
+        if (!alreadyLoaded && !busyOnOtherSchema) {
+          if (
+            hydrationStatusRef.current.status === 'failed'
+            && hydrationStatusRef.current.targetRevisionId === wantedRevId
+          ) {
+            nextStatus = 'failed'
+            nextRevId = wantedRevId
+            nextError = hydrationStatusRef.current.error ?? 'Could not load this template.'
+          } else {
+            nextStatus = 'loading'
+            nextRevId = wantedRevId
+          }
+        }
+      }
+      if (
+        cachedHydration.status === nextStatus
+        && cachedHydration.targetRevisionId === nextRevId
+        && cachedHydration.error === nextError
+        && cachedHydration.retry === retryHydration
+      ) {
+        return cachedHydration
+      }
+      cachedHydration = nextStatus === 'idle'
+        ? { status: 'idle', targetRevisionId: null, error: null, retry: retryHydration }
+        : nextStatus === 'loading'
+          ? { status: 'loading', targetRevisionId: nextRevId!, error: null, retry: retryHydration }
+          : { status: 'failed', targetRevisionId: nextRevId!, error: nextError!, retry: retryHydration }
+      return cachedHydration
+    }
+
+    const hydrationBlocker = (): string | null => {
+      const hyd = computeHydration(controller.snapshot())
+      if (hyd.status === 'idle') return null
+      return hyd.status === 'failed' ? hyd.error : 'Wait for the template to finish loading.'
+    }
+
+    const maskedSnapshot = (): SchemaEditorSnapshot => {
+      const innerSnap = controller.snapshot()
+      const hyd = computeHydration(innerSnap)
+      if (hyd.status === 'idle') return innerSnap
+      const schemaId = targetSchemaIdRef.current
+      const schemaName = targetSchemaNameRef.current
+      if (
+        cachedSnapKey
+        && cachedSnapKey.innerSnap === innerSnap
+        && cachedSnapKey.status === hyd.status
+        && cachedSnapKey.targetRevisionId === hyd.targetRevisionId
+        && cachedSnapKey.error === hyd.error
+        && cachedSnapKey.schemaId === schemaId
+        && cachedSnapKey.schemaName === schemaName
+      ) {
+        return cachedSnapKey.snapshot
+      }
+      const reason = hyd.status === 'failed' ? hyd.error : 'Loading template…'
+      const snapshot: SchemaEditorSnapshot = {
+        ...innerSnap,
+        input: null,
+        useBlockedReason: reason,
+        editingBlockedReason: reason,
+        view: hyd.status === 'failed' ? 'failed' : 'loading',
+        generating: false,
+        committingGeneration: false,
+        generationError: hyd.status === 'failed' ? hyd.error : null,
+        cancellationError: null,
+        draft: null,
+        save: null,
+        history: [],
+        extractionSchemaId: schemaId,
+        extractableSchemaRevisionId: null,
+        currentRevisionNumber: undefined,
+        historicalPreview: null,
+        previewingRevisionId: null,
+        creatingFromRevisionId: null,
+        schemaName,
+        sourceCoverage: null,
+        recordScope: null,
+      }
+      cachedSnapKey = {
+        innerSnap,
+        status: hyd.status,
+        targetRevisionId: hyd.targetRevisionId,
+        error: hyd.error,
+        schemaId,
+        schemaName,
+        snapshot,
+      }
+      return snapshot
+    }
+
+    return {
+      inputHandle: () => (hydrationBlocker() ? null : controller.inputHandle()),
+      beginInput: (kind, value, commit) => controller.beginInput(kind, value, commit),
+      prepareUse: () => {
+        const blocked = hydrationBlocker()
+        if (blocked) return Promise.reject(new Error(blocked))
+        return controller.prepareUse()
+      },
+      markProposal: (base) => controller.markProposal(base),
+      snapshot: maskedSnapshot,
+      subscribe: (listener) => {
+        const unsubInner = controller.subscribe(listener)
+        hydrationListenersRef.current.add(listener)
+        return () => {
+          unsubInner()
+          hydrationListenersRef.current.delete(listener)
+        }
+      },
+      generate: (request, options) => {
+        const blocked = hydrationBlocker()
+        if (blocked) return Promise.reject(new Error(blocked))
+        return controller.generate(request, options)
+      },
+      cancelGeneration: () => controller.cancelGeneration(),
+      operationScope: () => {
+        const blocked = hydrationBlocker()
+        if (blocked) {
+          return {
+            projectContextId: controller.operationScope().projectContextId,
+            extractionSchemaId: targetSchemaIdRef.current,
+          }
+        }
+        return controller.operationScope()
+      },
+      restoreGeneration: (template, baseSchemaRevisionId, sourceCoverage, fieldDescriptions, recordScope) =>
+        controller.restoreGeneration(template, baseSchemaRevisionId, sourceCoverage, fieldDescriptions, recordScope),
+      confirmDefinition: (definition) => {
+        const blocked = hydrationBlocker()
+        if (blocked) return Promise.reject(new Error(blocked))
+        return controller.confirmDefinition(definition)
+      },
+      commit: (mutator, message) => {
+        if (hydrationBlocker()) return { ok: false, reason: 'no-draft' }
+        return controller.commit(mutator, message)
+      },
+      replaceDraft: (definition, message) => {
+        if (hydrationBlocker()) return
+        controller.replaceDraft(definition, message)
+      },
+      clearDraft: (message) => {
+        if (hydrationBlocker()) return { ok: false, reason: 'no-draft' }
+        return controller.clearDraft(message)
+      },
+      setRecordScope: (recordScope) => {
+        if (hydrationBlocker()) return
+        controller.setRecordScope(recordScope)
+      },
+      previewHistoricalRevision: (schemaRevisionId) => {
+        const blocked = hydrationBlocker()
+        if (blocked) return Promise.reject(new Error(blocked))
+        return controller.previewHistoricalRevision(schemaRevisionId)
+      },
+      closeHistoricalPreview: () => controller.closeHistoricalPreview(),
+      createCurrentRevisionFromHistory: (schemaRevisionId) => {
+        const blocked = hydrationBlocker()
+        if (blocked) return Promise.reject(new Error(blocked))
+        return controller.createCurrentRevisionFromHistory(schemaRevisionId)
+      },
+      ...(controller.readRevision ? { readRevision: controller.readRevision } : {}),
+      requestModelEdit: () => {
+        const blocked = hydrationBlocker()
+        if (blocked) return Promise.reject(new Error(blocked))
+        return controller.requestModelEdit()
+      },
+      reloadCurrent: () => controller.reloadCurrent(),
+      reconcileServerState: (incoming, options) => controller.reconcileServerState(incoming, options),
+      waitForInFlight: () => controller.waitForInFlight(),
+      sync: () => controller.sync(),
+      reloadFromServer: () => controller.reloadFromServer(),
+      flush: () => (hydrationBlocker() ? Promise.resolve(null) : controller.flush()),
+      reset: () => controller.reset(),
+      dispose: () => controller.dispose(),
+      hydration: () => computeHydration(controller.snapshot()),
+      retryHydration,
+    }
+  }, [controller, retryHydration])
+
+  return facade
 }

@@ -155,3 +155,55 @@ test('beforeNavigate guards tab activation, active tab close, and opening anothe
   expect(hook.result.current.tabBar).toBeNull()
   expect(onNavigate).toHaveBeenCalledWith({ kind: 'project', projectContextId: 'p', tab: 'sources' })
 })
+
+test('closing a background tab while its activation awaits beforeNavigate does not reopen it (Round 11 #10)', async () => {
+  const docA = { sourceDocumentId: 'doc-a', name: 'a.pdf' }
+  const docB = { sourceDocumentId: 'doc-b', name: 'b.pdf' }
+  let gate: ReturnType<typeof Promise.withResolvers<boolean>> | null = null
+  const beforeNavigate = vi.fn(() => (gate ? gate.promise : true))
+  const onNavigate = vi.fn()
+  const routeA: Route = { kind: 'document', projectContextId: 'p', sourceDocumentId: 'doc-a' }
+
+  const hook = renderHook(
+    ({ route, documents }: { route: Route; documents: (typeof docA)[] }) => {
+      const openedName = documents.find(
+        (tab) => route.kind === 'document' && tab.sourceDocumentId === route.sourceDocumentId,
+      )?.name
+      return useDocumentNavigation(route, onNavigate, openedName, documents, beforeNavigate)
+    },
+    { initialProps: { route: routeA as Route, documents: [docA, docB] } },
+  )
+
+  // Open B in background, then return to A so A is active and B is a background tab.
+  act(() => {
+    hook.result.current.openSourceDocument('p', 'doc-b', 'b.pdf')
+  })
+  hook.rerender({ route: { kind: 'document', projectContextId: 'p', sourceDocumentId: 'doc-b' }, documents: [docA, docB] })
+  act(() => {
+    hook.result.current.tabBar!.onActivate('doc-a')
+  })
+  hook.rerender({ route: routeA, documents: [docA, docB] })
+  onNavigate.mockClear()
+  beforeNavigate.mockClear()
+
+  // Activate background tab B during a slow beforeNavigate guard, then close B before the guard resolves.
+  gate = Promise.withResolvers<boolean>()
+  act(() => {
+    hook.result.current.tabBar!.onActivate('doc-b')
+  })
+  expect(beforeNavigate).toHaveBeenCalledOnce()
+  act(() => {
+    hook.result.current.tabBar!.onClose('doc-b')
+  })
+  expect(hook.result.current.tabBar?.tabs.map(t => t.sourceDocumentId)).toEqual(['doc-a'])
+
+  // Resolve the slow guard with true: B MUST stay closed and A MUST remain active (0 navigations to B).
+  await act(async () => {
+    gate!.resolve(true)
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+  expect(onNavigate).not.toHaveBeenCalled()
+  expect(hook.result.current.tabBar?.tabs.map(t => t.sourceDocumentId)).toEqual(['doc-a'])
+  expect(hook.result.current.tabBar?.activeSourceDocumentId).toBe('doc-a')
+})

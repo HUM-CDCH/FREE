@@ -113,8 +113,8 @@ export const sourceCoverageSchema: z.ZodType<SourceCoverage> = z.discriminatedUn
   z.strictObject({
     complete: z.literal(false),
     sourceCharacters: z.number().int().positive(),
-    omitted: z.array(sourceOmissionSchema).min(1),
-    sourceRepresentationRevisionId: z.string().optional(),
+    omitted: z.array(sourceOmissionSchema).min(1).max(10_000),
+    sourceRepresentationRevisionId: z.string().trim().min(1).max(256).optional(),
   }),
 ])
 

@@ -25,6 +25,7 @@ const {
   bindDrop,
   bindTrayQuitFlush,
   buildResumeConsentParams,
+  buildResumeConsentSend,
   consentState,
   isConnectionChangedError,
   navigateWithFlush,
@@ -621,4 +622,48 @@ test('Round 8 HIGH #3, MEDIUM #10 & #11: direct resume falls back to Consent on 
   assert.equal(shouldOpenCreatedTemplate(overviewOrigin, { projectId: 'proj-A', documentId: '', navGen: 4 }, true), false)
   // No PDFs in project -> stays on project overview.
   assert.equal(shouldOpenCreatedTemplate(overviewOrigin, { projectId: 'proj-A', documentId: '', navGen: 2 }, false), false)
+})
+
+test('Round 11 #7: buildResumeConsentSend preserves pinned rev-1 template metadata after rev-2 replaces rev-1 in state.schemas', () => {
+  const pausedRev1Job = {
+    id: 'job-paused-r1',
+    documentId: 'doc-1',
+    extractionSchemaId: 'schema-A',
+    schemaRevisionNumber: 1,
+    schemaRecordScope: 'records' as const,
+    schemaRecordDescription: 'Rev 1 letter metadata',
+    schemaName: 'Letters Template',
+    state: 'paused' as const,
+    intent: 'PAUSE' as const,
+    version: 1,
+    epoch: 1,
+    unknown: 1,
+    error: null,
+    inputs: {
+      projectId: 'proj-1',
+      sourceRevisionId: 'src-1',
+      sourceName: 'letter.pdf',
+      schemaRevisionId: 'rev-1',
+      strategy: 'CATALOG' as const,
+      mode: 'single' as const,
+      target: makeTarget(),
+    },
+  }
+  // Head-only state.schemas now holds ONLY rev-2 (rev-1 was superseded).
+  const headOnlySchemas = [
+    {
+      id: 'rev-2',
+      extractionSchemaId: 'schema-A',
+      revisionNumber: 2,
+      approved: false,
+      definition: { recordDescription: 'Rev 2 updated description', recordScope: 'document', schemaNodes: [] },
+    },
+  ]
+
+  const send = buildResumeConsentSend(pausedRev1Job, headOnlySchemas)
+  assert.equal(send.kind, 'resume')
+  assert.equal(send.revision, 1)
+  assert.equal(send.scope, 'records')
+  assert.equal(send.description, 'Rev 1 letter metadata')
+  assert.equal(send.schemaName, 'Letters Template')
 })

@@ -14,6 +14,10 @@ export type DesktopProjectSource = WorkspaceState['projectSources'][number] & {
 export type DesktopJobSummary = JobSummary & {
   reviewed?: boolean
   extractionSchemaId?: string | null
+  schemaRevisionNumber?: number | null
+  schemaRecordScope?: 'document' | 'records' | null
+  schemaRecordDescription?: string | null
+  schemaName?: string | null
 }
 
 export type DesktopExtractionSchemaSummary = {

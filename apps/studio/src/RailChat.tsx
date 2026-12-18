@@ -454,9 +454,16 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   // Read with the workspace as it stands when the request arrives, not as it stood when the message was sent.
   const carryOut = useEffectEvent((request: NonNullable<typeof heard>) => {
     clearHeard()
+    if (readOnly) {
+      appendMessage(
+        request.action === 'generate'
+          ? 'Return to the latest results to change or regenerate the template.'
+          : 'Return to the latest results to change values, edit the template, or run extractions.',
+      )
+      return
+    }
     if (request.action === 'generate') {
-      if (readOnly) appendMessage('Return to the latest results to change or regenerate the template.')
-      else if (preSchema) showGenerate()
+      if (preSchema) showGenerate()
       else if (onRegenerate) onRegenerate()
       else appendMessage(NO_REGENERATE_REPLY)
       return
@@ -464,10 +471,6 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     // A change to particular results is proposed for the result Results shows, where there is one (ADR 0035);
     // verify the displayed snapshot did not advance while classification ran (ADRs 0035, 0040).
     if (request.action === 'correct') {
-      if (readOnly) {
-        appendMessage('Return to the latest results to change values or the template.')
-        return
-      }
       if (corrections && request.said) {
         const captured = request.said.target
         const live = corrections.target

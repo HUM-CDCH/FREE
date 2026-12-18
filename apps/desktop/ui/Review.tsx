@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { tableCellReview } from 'extraction/table-cell-review'
 import { durableRailModel, durableRailRow, partKey, valueParts, type ValuePart } from '../../studio/src/durableRailModel'
 import { nextToCheck, oneByOneQueue, previousInQueue } from '../../studio/src/reviewQueue'
@@ -58,6 +58,11 @@ export function resolveDisplayProvenance(
     version: page.version,
   }
 }
+export type ReviewFlushHandle = {
+  flush: () => Promise<void>
+  hasPending: () => boolean
+}
+
 type Props = {
   job: JobSummary
   mark: (m?: Mark) => void
@@ -70,6 +75,7 @@ type Props = {
   onPageChange?: (page: Page | undefined) => void
   onDisplayedSnapshot?: (snapshot: DisplayedSnapshot | null) => void
   onReadOnlyChange?: (readOnly: boolean) => void
+  onRegisterFlush?: (handle: ReviewFlushHandle | null) => void
   onFinalize?: () => void
 }
 export type Query = { version?: number; revision?: number }
@@ -215,7 +221,7 @@ function Citations({ hits, reveal }: { hits: Hit[]; reveal: (hit: Hit) => void }
   </div> : <p key={i} className="text-compact text-ink-muted">{source[c.kind]}</p>)
 }
 
-export default function Review({ job, mark, selection, headerSlot = null, controls = null, proposed = null, visible = true, refreshKey = 0, onPageChange, onDisplayedSnapshot, onReadOnlyChange, onFinalize }: Props) {
+export default function Review({ job, mark, selection, headerSlot = null, controls = null, proposed = null, visible = true, refreshKey = 0, onPageChange, onDisplayedSnapshot, onReadOnlyChange, onRegisterFlush, onFinalize }: Props) {
   const [query, open] = useState<Query>({})
   const historicalCut = isHistoricalCut(query)
   const [attempt, retry] = useState(0)
@@ -223,6 +229,9 @@ export default function Review({ job, mark, selection, headerSlot = null, contro
   const [format, setFormat] = useState('csv')
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
+  const savingRef = useRef(false)
+  const inFlightSaveRef = useRef<Promise<boolean> | null>(null)
+  const lastSaveErrorRef = useRef<string | null>(null)
   const { work, busy, refresh } = useSession()
   const { id, version } = job
   const wanted = query.version ?? version
@@ -257,6 +266,22 @@ export default function Review({ job, mark, selection, headerSlot = null, contro
     onReadOnlyChange?.(historicalCut)
   }, [historicalCut, onReadOnlyChange])
   useEffect(() => () => { onReadOnlyChange?.(false) }, [onReadOnlyChange])
+  const flushReview = useCallback(async () => {
+    while (inFlightSaveRef.current !== null) {
+      await inFlightSaveRef.current
+    }
+    if (lastSaveErrorRef.current !== null) {
+      throw new Error(lastSaveErrorRef.current)
+    }
+  }, [])
+  const hasPendingReview = useCallback(
+    () => inFlightSaveRef.current !== null || lastSaveErrorRef.current !== null,
+    [],
+  )
+  useEffect(() => {
+    onRegisterFlush?.({ flush: flushReview, hasPending: hasPendingReview })
+    return () => onRegisterFlush?.(null)
+  }, [onRegisterFlush, flushReview, hasPendingReview])
 
   if (!version) return (
     <div data-results-panel className="flex h-full min-h-0 flex-col">
@@ -283,22 +308,33 @@ export default function Review({ job, mark, selection, headerSlot = null, contro
     </div>
   )
   const pair = { id, version: page.version, revision: page.revision }
-  const saveDecision = async (decision?: { valueId: string; decision: Decision }) => {
-    if (saving) return false
+  const saveDecision = (decision?: { valueId: string; decision: Decision }): Promise<boolean> => {
+    if (savingRef.current) return Promise.resolve(false)
+    savingRef.current = true
     setSaving(true)
+    lastSaveErrorRef.current = null
     setSaveError(null)
-    try {
-      const next = await call<Page>(decision ? 'decide' : 'finalize', { ...pair, ...decision })
-      show(current => current === shown ? { ...shown, page: next, failed: false } : current)
-      refresh?.()
-      if (!decision) onFinalize?.()
-      return true
-    } catch (reason) {
-      setSaveError(explain(reason))
-      return false
-    } finally {
-      setSaving(false)
-    }
+    let work!: Promise<boolean>
+    work = (async () => {
+      try {
+        const next = await call<Page>(decision ? 'decide' : 'finalize', { ...pair, ...decision })
+        show(current => current === shown ? { ...shown, page: next, failed: false } : current)
+        refresh?.()
+        if (!decision) onFinalize?.()
+        return true
+      } catch (reason) {
+        const message = explain(reason)
+        lastSaveErrorRef.current = message
+        setSaveError(message)
+        return false
+      } finally {
+        if (inFlightSaveRef.current === work) inFlightSaveRef.current = null
+        savingRef.current = false
+        setSaving(false)
+      }
+    })()
+    inFlightSaveRef.current = work
+    return work
   }
   return (
     <div data-results-panel className="flex h-full min-h-0 flex-col">
@@ -308,7 +344,7 @@ export default function Review({ job, mark, selection, headerSlot = null, contro
       </div>}
       {saveError && <div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-danger-soft px-3 py-2 text-compact text-danger">
         <span className="[overflow-wrap:anywhere]">{saveError}</span>
-        <Button size="sm" onClick={() => setSaveError(null)}>Dismiss</Button>
+        <Button size="sm" onClick={() => { lastSaveErrorRef.current = null; setSaveError(null) }}>Dismiss</Button>
       </div>}
       <Results job={job} mark={mark} selection={selection} page={page} open={open} history={historicalCut}
         headerSlot={headerSlot} controls={controls} proposed={historicalCut ? null : proposed} visible={visible} saving={saving} save={saveDecision} />
