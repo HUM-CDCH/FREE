@@ -129,10 +129,25 @@ export function foldCutCorrections<T extends FoldableCorrectionRow>(
           legacyEdited.clear()
         }
       } else if (row.slot === CELLS_SLOT) {
-        if (row.snapshotVersion === snapshotVersion) {
+        const sameSnapshot = row.snapshotVersion === snapshotVersion
+        const carriesForward =
+          row.snapshotVersion < snapshotVersion &&
+          value !== undefined &&
+          row.digest === legacyValueDigest(value)
+        if (sameSnapshot || carriesForward) {
+          const rebase = (p: readonly (string | number)[]): ResultPath =>
+            value &&
+            p.length > value.path.length &&
+            p[0] === 'records' &&
+            p[2] === value.path[2] &&
+            p[1] !== value.path[1]
+              ? [p[0], value.path[1]!, ...p.slice(2)]
+              : [...p]
           projected = row
-          approvedCells = row.decision.approvedCells ? [...row.decision.approvedCells] : []
-          editedCells = row.decision.editedCells ? [...row.decision.editedCells] : []
+          approvedCells = row.decision.approvedCells ? row.decision.approvedCells.map(rebase) : []
+          editedCells = row.decision.editedCells
+            ? row.decision.editedCells.map(e => ({ ...e, path: rebase(e.path) }))
+            : []
           hasLegacyCells = false
           legacyApproved.clear()
           legacyEdited.clear()

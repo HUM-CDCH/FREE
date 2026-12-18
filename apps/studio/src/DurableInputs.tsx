@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { canonicalExtractionSettings } from 'extraction/extraction-method'
+import { canonicalExtractionSettings, canonicalUnified } from 'extraction/extraction-method'
 import type { DurableRead } from 'extraction/durable-types'
 import type { ExtractionAttempt, ExtractionModelListing } from '../shared/extraction.contract'
 import type { ModelConfig } from '../shared/modelConfig.contract'
@@ -47,7 +47,9 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
   const selection=baseline.read.pendingSelection??baseline.read.selection
   const used=selection.method
   const resolvedMeta=(selection.resolved??{}) as { startPage?: number | null; catalogConcurrency?: number | null }
-  const selectionTarget=(selection as { target?: { id?: string; model?: string; provider?: string; baseUrl?: string } | null }).target ?? null
+  const selectionTarget=(selection as {
+    target?: { id?: string; model?: string; provider?: string; baseUrl?: string; contextTokens?: number; maxTokens?: number } | null
+  }).target ?? null
   const initialTargetId=typeof selectionTarget?.id==='string'?selectionTarget.id:''
   const [schemaId,setSchemaId]=useState<string>(selection.schemaRevisionId)
   const [targetId,setTargetId]=useState<string>(initialTargetId)
@@ -82,9 +84,36 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
   const parsedConcurrency = localSelectionControls && attempt.strategy === 'CATALOG'
     ? parseOptionalConcurrency(concurrencyText)
     : { valid: true, value: undefined }
+  const effectiveTargetForLimits = localSelectionControls
+    ? (targetId || listing?.defaults.fields || initialTargetId || null)
+    : null
+  const activeTargetLimits = localSelectionControls
+    ? (api.getTargetLimits?.(effectiveTargetForLimits)
+      ?? (typeof selectionTarget?.contextTokens === 'number' && typeof selectionTarget?.maxTokens === 'number'
+        ? { contextTokens: selectionTarget.contextTokens, maxTokens: selectionTarget.maxTokens }
+        : null))
+    : null
+  const catalogBudgetIssues: string[] = []
+  if (localSelectionControls && attempt.strategy === 'CATALOG' && editor.draft && activeTargetLimits) {
+    const unified = canonicalUnified(editor.draft.extractionSettings.catalog?.unified)
+    const outputTokens = unified.output_tokens
+    const inputTokens = unified.input_tokens
+    if (outputTokens !== undefined && outputTokens > activeTargetLimits.maxTokens) {
+      catalogBudgetIssues.push(
+        `Reply budget (${outputTokens.toLocaleString('en-US')}) exceeds this connection’s maximum of ${activeTargetLimits.maxTokens.toLocaleString('en-US')} tokens.`,
+      )
+    }
+    const effectiveOutput = outputTokens ?? activeTargetLimits.maxTokens
+    if (inputTokens !== undefined && inputTokens + effectiveOutput > activeTargetLimits.contextTokens) {
+      catalogBudgetIssues.push(
+        `Input + reply budget (${(inputTokens + effectiveOutput).toLocaleString('en-US')}) exceeds this connection’s context limit of ${activeTargetLimits.contextTokens.toLocaleString('en-US')} tokens.`,
+      )
+    }
+  }
   const localIssues: string[] = [
     ...(!parsedStartPage.valid ? ['Start page must be a whole number (1 or higher).'] : []),
     ...(!parsedConcurrency.valid ? ['Concurrent requests must be between 1 and 4.'] : []),
+    ...catalogBudgetIssues,
   ]
   const showModelPickers = !localSelectionControls || listing !== null
   // Every command moves the control version: a read past the baseline means these inputs were adopted, discarded or
@@ -177,8 +206,19 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
             </label>
           </div>
         )}
-        <AdvancedTab draft={editor.draft} saved={editor.saved} editor={editor} focusIssue={false} onIssueFocused={noProbe}
-          extractionStrategy={attempt.strategy==='ARTICLE'?'article':'catalog'} previousSettings={used.settings}/>
+        {localSelectionControls && attempt.strategy==='CATALOG' && activeTargetLimits && (
+          <p className="m-0 text-compact text-ink-muted">
+            Connection limits: up to {activeTargetLimits.maxTokens.toLocaleString('en-US')} reply tokens, {activeTargetLimits.contextTokens.toLocaleString('en-US')} total context tokens.
+          </p>
+        )}
+        {localSelectionControls && attempt.strategy==='ARTICLE' ? (
+          <p className="m-0 text-compact text-ink-muted">
+            Local document extractions use full-source semantic reading. Change the template or extraction model above to revise this run.
+          </p>
+        ) : (
+          <AdvancedTab draft={editor.draft} saved={editor.saved} editor={editor} focusIssue={false} onIssueFocused={noProbe}
+            extractionStrategy={attempt.strategy==='ARTICLE'?'article':'catalog'} previousSettings={used.settings}/>
+        )}
       </>}
       {editor.settingsIssues.map(issue=><p key={issue.path} role="alert" className="text-secondary text-danger [overflow-wrap:anywhere]">{issue.message}</p>)}
       {localIssues.map(message=><p key={message} role="alert" className="text-secondary text-danger [overflow-wrap:anywhere]">{message}</p>)}

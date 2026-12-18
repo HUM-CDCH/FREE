@@ -138,6 +138,8 @@ export type DurableApi = {
     signal?: AbortSignal,
   ) => Promise<ValueHistory>
   readExtractionModels: (signal?: AbortSignal) => Promise<ExtractionModelListing | null>
+  /** Optional local connection token limits (Desktop) used by DurableInputs to cap Catalog budgets before saving. */
+  getTargetLimits?: (targetId: string | null) => { contextTokens: number; maxTokens: number } | null
   listSchemaRevisions: (
     projectContextId: string,
     extractionSchemaId: string,

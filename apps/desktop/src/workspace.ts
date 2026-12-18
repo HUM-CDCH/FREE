@@ -1584,9 +1584,7 @@ export class Workspace {
             const activeTarget = connections.list().some(
               t => t.credential !== 'forgotten' && isDeepStrictEqual(t, job.inputs.target),
             )
-            const currentSel = this.q.selection(p.id, job.inputs.selectionId)
-            const adoptedSelectionTarget = currentSel !== undefined && currentSel.ordinal > 1
-            if (!activeTarget || (p.confirmedOriginalTarget !== true && !adoptedSelectionTarget)) {
+            if (!activeTarget || p.confirmedOriginalTarget !== true) {
               throw Error('connection_changed')
             }
           }
@@ -1606,7 +1604,29 @@ export class Workspace {
         const p = pair.extend({ valueId: z.string().min(1), decision: z.unknown() }).parse(params)
         return (async () => {
           if (await this.containsSecretInDecision(p.decision)) throw Error('secret_in_message')
-          return this.display(p.id, reviews.decide(p.id, p.version, p.revision, p.valueId, p.decision as Decision))
+          let omitSourceContext = false
+          let omitCandidate = false
+          const targetValue = this.durable.snapshotValue(p.id, p.version, p.valueId)
+          if (targetValue) {
+            const candidateStrings: string[] = []
+            this.collectValueStrings(targetValue.value.modelValue, candidateStrings)
+            this.collectValueStrings(targetValue.value.evidence, candidateStrings)
+            if (await this.containsSensitiveInAsync(candidateStrings)) {
+              omitSourceContext = true
+            }
+            const nodeStrings: string[] = []
+            this.collectValueStrings(targetValue.value.node, nodeStrings)
+            if (await this.containsSensitiveInAsync(nodeStrings)) {
+              omitCandidate = true
+            }
+          }
+          return this.display(
+            p.id,
+            reviews.decide(p.id, p.version, p.revision, p.valueId, p.decision as Decision, {
+              omitSourceContext,
+              omitCandidate,
+            }),
+          )
         })()
       }
       case 'durableCommand': {
@@ -1632,9 +1652,7 @@ export class Workspace {
             const activeTarget = connections.list().some(
               t => t.credential !== 'forgotten' && isDeepStrictEqual(t, job.inputs.target),
             )
-            const currentSel = this.q.selection(p.id, job.inputs.selectionId)
-            const adoptedSelectionTarget = currentSel !== undefined && currentSel.ordinal > 1
-            if (!activeTarget || (p.confirmedOriginalTarget !== true && !adoptedSelectionTarget)) {
+            if (!activeTarget || p.confirmedOriginalTarget !== true) {
               throw Error('connection_changed')
             }
           }
@@ -1718,6 +1736,7 @@ export class Workspace {
         return (async () => {
           if (await this.containsSecretInDecision(p)) throw Error('secret_in_message')
           let sourceContext: Record<string, unknown> | undefined
+          let omitSourceContext = false
           let omitCandidate = false
           const targetValue = this.durable.snapshotValue(p.id, p.snapshotVersion, p.valueId)
           if (targetValue) {
@@ -1756,16 +1775,22 @@ export class Workspace {
             if (parsed) {
               sourceContext = correctionSourceContext(parsed.document, parsed.markdown, targetValue.value, p.evidence)
             }
-            // Screen assembled candidate context BEFORE persisting into SQLite (#8). If auto-assembled
-            // document context contains a secret or auth URL, omit candidate (`candidate = NULL, included = 0`)
-            // so the researcher's clean decision saves without persisting secrets or auth URLs into SQLite.
+            // Screen assembled candidate context BEFORE persisting into SQLite (#8, #9). If auto-assembled
+            // document context, modelValue, or evidence contains a secret or auth URL, omit `sourceContext`
+            // (`sourceContext: null, included: 0`) while retaining clean `fieldMeaning` / `node` metadata so
+            // clean researcher edits stay compatible across model updates without persisting any tainted text.
             const candidateStrings: string[] = []
             if (sourceContext) this.collectValueStrings(sourceContext, candidateStrings)
             this.collectValueStrings(targetValue.value.modelValue, candidateStrings)
             this.collectValueStrings(targetValue.value.evidence, candidateStrings)
             if (await this.containsSensitiveInAsync(candidateStrings)) {
-              omitCandidate = true
+              omitSourceContext = true
               sourceContext = undefined
+            }
+            const nodeStrings: string[] = []
+            this.collectValueStrings(targetValue.value.node, nodeStrings)
+            if (await this.containsSensitiveInAsync(nodeStrings)) {
+              omitCandidate = true
             }
           }
           return this.durable.saveCorrection(
@@ -1781,7 +1806,7 @@ export class Workspace {
               evidence: p.evidence,
             },
             sourceContext,
-            { omitCandidate },
+            { omitCandidate, omitSourceContext },
           )
         })()
       }
@@ -1789,6 +1814,7 @@ export class Workspace {
         const p = durableSaveCellApprovalParams.parse(params)
         return (async () => {
           if (await this.containsSecretInDecision(p)) throw Error('secret_in_message')
+          let omitSourceContext = false
           let omitCandidate = false
           const targetValue = this.durable.snapshotValue(p.id, p.snapshotVersion, p.valueId)
           if (targetValue) {
@@ -1796,6 +1822,11 @@ export class Workspace {
             this.collectValueStrings(targetValue.value.modelValue, candidateStrings)
             this.collectValueStrings(targetValue.value.evidence, candidateStrings)
             if (await this.containsSensitiveInAsync(candidateStrings)) {
+              omitSourceContext = true
+            }
+            const nodeStrings: string[] = []
+            this.collectValueStrings(targetValue.value.node, nodeStrings)
+            if (await this.containsSensitiveInAsync(nodeStrings)) {
               omitCandidate = true
             }
           }
@@ -1810,7 +1841,7 @@ export class Workspace {
               ...(p.approved !== undefined ? { approved: p.approved } : {}),
               ...(p.value !== undefined ? { value: p.value } : {}),
             },
-            { omitCandidate },
+            { omitCandidate, omitSourceContext },
           )
         })()
       }

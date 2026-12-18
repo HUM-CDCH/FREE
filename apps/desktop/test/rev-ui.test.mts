@@ -37,6 +37,8 @@ const { explain, hasOpenJob, Session } = await import('../ui/session.ts')
 const {
   dispatchCompareEvidence,
   navigateWithFlush,
+  resolveInspectorView,
+  resolveViewSelection,
   resolveViewerSource,
   workflowActionsState,
 } = await import('../ui/App.tsx')
@@ -1083,4 +1085,105 @@ test('P2 Round 1 regressions (#3, #5, #14, #15, #16): pendingSelection resume gu
     null,
     'older read-only run returning to its own latest snapshot also clears stale finalized cut',
   )
+})
+
+test('P2 Round 2 regressions (#6, #7, #15, #18): undefined currentSource safety, document-switch Compare isolation, History job preservation, and target token limits', async () => {
+  const currentDoc = makeParsedDocument()
+  const historicalDoc = {
+    ...currentDoc,
+    evidence_index: {
+      anchors: [
+        {
+          ...currentDoc.evidence_index.anchors[0]!,
+          // Same anchor_id 'bundled-anchor' as currentDoc, simulating reused OCR segment ID!
+          anchor_id: 'bundled-anchor',
+        },
+      ],
+    },
+  } as ParsedDocument
+
+  // #6: When currentSource is undefined on an intermediate snapshot whose job belongs to an older revision,
+  // dispatchCompareEvidence MUST NOT take the current-document fast path even if anchor_id exists in currentDoc.
+  let activeCompareSource: { documentId?: string; extractionId: string; sourceRevisionId: string | null; source: { document: ParsedDocument; markdown: string } } | null = null
+  let currentDocId = 'doc-A'
+  const jumps: Array<{ anchorId: string; sourceRevisionId: string | null | undefined }> = []
+  const abortRef: { current: AbortController | null } = { current: null }
+  let pinnedCalls = 0
+  let docAGate = Promise.withResolvers<{ document: ParsedDocument; markdown: string } | null>()
+
+  const deps = {
+    getCurrentDocumentId: () => currentDocId,
+    getCurrentDocument: () => currentDoc,
+    getCurrentSourceId: () => 'src-rev-2',
+    getJobSourceRevisionId: (id: string) => (id === JOB_1 ? 'src-rev-1' : 'src-rev-2'),
+    getCachedCompareSource: () => activeCompareSource,
+    setCompareSource: (next: typeof activeCompareSource) => { activeCompareSource = next },
+    onJump: (anchor: { anchor_id: string }, _link: unknown, sourceRevisionId?: string | null) => {
+      jumps.push({ anchorId: anchor.anchor_id, sourceRevisionId })
+    },
+    readPinnedSource: async (_id: string) => {
+      pinnedCalls += 1
+      return docAGate.promise
+    },
+    abortRef,
+  }
+
+  dispatchCompareEvidence(deps, 'bundled-anchor', undefined, undefined, { extractionId: JOB_1 })
+  assert.equal(pinnedCalls, 1, 'intermediate snapshot with undefined currentSource on historical revision must load pinned source')
+  assert.equal(jumps.length, 0, 'must not jump synchronously to currentDoc')
+  docAGate.resolve({ document: historicalDoc, markdown: 'Historical R1 Markdown' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(jumps, [{ anchorId: 'bundled-anchor', sourceRevisionId: 'src-rev-1' }])
+  assert.equal(activeCompareSource?.documentId, 'doc-A')
+  assert.equal(activeCompareSource?.sourceRevisionId, 'src-rev-1')
+
+  // #7: Switching from doc-A to doc-B while Compare remains active ignores late doc-A fetch AND drops doc-A source.
+  docAGate = Promise.withResolvers()
+  activeCompareSource = null
+  dispatchCompareEvidence(deps, 'bundled-anchor', undefined, undefined, { extractionId: JOB_1, currentSource: false })
+  // User switches document tab to doc-B before doc-A's historical source finishes loading.
+  currentDocId = 'doc-B'
+  docAGate.resolve({ document: historicalDoc, markdown: 'Doc A Markdown' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(activeCompareSource, null, 'late doc-A Compare fetch must not populate doc-B compareSource')
+  assert.equal(jumps.length, 1, 'late doc-A Compare fetch must not trigger jump on doc-B')
+
+  // #15: History of this extraction preserves older extraction jobId and keeps view === 'history'.
+  const histView = resolveViewSelection('history', { latestJobId: JOB_2, targetJobId: JOB_1 })
+  assert.deepEqual(histView, { panel: 'history', jobId: JOB_1 })
+  assert.equal(resolveInspectorView(histView.panel, histView.jobId ?? ''), 'history')
+  assert.equal(resolveInspectorView('chat', JOB_1), 'results')
+  assert.equal(resolveInspectorView('compare', JOB_1), 'compare')
+
+  // #18: desktopDurableApi.getTargetLimits exposes exact per-connection token limits.
+  const compatConn = {
+    id: 'conn-compat',
+    provider: 'openai-compatible' as const,
+    model: 'llama-3',
+    baseUrl: 'http://localhost:11434/v1',
+    credential: 'none' as const,
+    contextTokens: 32_768,
+    maxTokens: 8_192,
+  }
+  const openaiConn = {
+    id: 'conn-openai',
+    provider: 'openai' as const,
+    model: 'gpt-5',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'remembered' as const,
+    contextTokens: 128_000,
+    maxTokens: 8_192,
+  }
+  const limitsApi = createDesktopDurableApi(async <T,>(): Promise<T> => null as T, {
+    getWorkspace: () => ({
+      connections: [compatConn, openaiConn],
+      roles: { extract: compatConn, chat: null, schema: null },
+      effectiveRoles: { extract: 'conn-compat', chat: 'conn-compat', schema: 'conn-compat' },
+      sessionMissing: [],
+      codexRuntime: null,
+    }) as never,
+  })
+  assert.deepEqual(limitsApi.getTargetLimits?.('conn-compat'), { contextTokens: 32_768, maxTokens: 8_192 })
+  assert.deepEqual(limitsApi.getTargetLimits?.('conn-openai'), { contextTokens: 128_000, maxTokens: 8_192 })
+  assert.deepEqual(limitsApi.getTargetLimits?.(null), { contextTokens: 32_768, maxTokens: 8_192 })
 })

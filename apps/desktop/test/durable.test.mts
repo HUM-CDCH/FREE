@@ -1321,7 +1321,8 @@ test('P2 Round 1 fixes #3, #8, #9, #10, #11, #20: legacy resume pendingSelection
     /invalid_request/,
   )
 
-  // #8: Fill-in without evidence on document containing OAuth URL saves clean decision, omits candidate & sets included=false!
+  // #8 & #9: Fill-in without evidence on document containing OAuth URL saves clean decision, omits sourceContext
+  // (`sourceContext: null`, `included: 0`) so NO tainted text enters SQLite, while preserving clean fieldMeaning!
   const fillReceipt = (await ws.call('durableSaveCorrection', {
     id: job.id,
     valueId: 'v-year',
@@ -1334,19 +1335,34 @@ test('P2 Round 1 fixes #3, #8, #9, #10, #11, #20: legacy resume pendingSelection
   })) as any
   assert.equal(fillReceipt.included, false)
   const storedRow = db.prepare('SELECT candidate, included FROM correction WHERE id=?').get(fillReceipt.id) as any
-  assert.equal(storedRow.candidate, null, 'tainted sourceContext must NEVER be stored in SQLite')
+  assert.ok(storedRow.candidate, 'clean compatibility candidate metadata should be retained (#9)')
+  const parsedStoredCand = JSON.parse(storedRow.candidate)
+  assert.equal(parsedStoredCand.sourceContext, null, 'tainted sourceContext must NEVER be stored in SQLite (#8)')
+  assert.equal(parsedStoredCand.fieldId, 'f-year')
   assert.equal(storedRow.included, 0)
   const rawSqlRows = JSON.stringify(db.prepare('SELECT decision, candidate FROM correction').all())
   assert.equal(rawSqlRows.includes('auth.openai.com'), false)
+  // Re-enabling guidance on a compatibility-only candidate (sourceContext: null) is rejected with invalid_edit!
+  await assert.rejects(
+    () =>
+      ws.call('durableSetFeedbackIncluded', {
+        projectId: project.id,
+        id: fillReceipt.id,
+        expectedRevision: 1,
+        included: true,
+      }),
+    /invalid_edit/,
+  )
 
-  // #20: Full durableHistory emits real SHA-256 outputDigest on checkpointed answer and outputDigest=null on unanswered call!
+  // #20 & #11: Full durableHistory emits real SHA-256 outputDigest on checkpointed answer and outputDigest=null on unanswered call!
   db.prepare('INSERT INTO call(job,id,attempt,answered) VALUES(?,?,?,0)').run(job.id, 'unanswered-call-1', claimed.attempt)
   const fullHist = (await ws.call('durableHistory', { id: job.id })) as any
-  const savedCap = fullHist.captures.find((c: any) => c.id === unitKey)
+  const savedCap = fullHist.captures.find((c: any) => c.descriptor?.unitKey === unitKey)
   assert.ok(savedCap)
   assert.equal(savedCap.outputDigest, sha('{"title":"Clean"}'))
   assert.equal(savedCap.inputDigest, unitKey)
   assert.equal(savedCap.selectionId, selId)
+  assert.equal(savedCap.attemptId, claimed.attempt)
   assert.deepEqual(savedCap.output, { inputTokens: 120, outputTokens: 25 })
   const pendingCap = fullHist.captures.find((c: any) => c.id === 'unanswered-call-1')
   assert.ok(pendingCap)
@@ -1578,12 +1594,24 @@ test('P2 Round 1 fixes #13, #14, #17: advanced extraction method options, model 
   assert.equal(supportedOptions('CATALOG', q.get(catRun.jobId).inputs.options), true)
   assert.equal(q.get(catRun.jobId).inputs.replayKeyVersion, 2)
 
-  // Resuming after explicitly changing target via Change inputs succeeds even though extract role is still `target`!
+  // Round 2 #3: Resuming when adopted target (`target2`) differs from live `extract` role (`target`)
+  // MUST require `confirmedOriginalTarget: true` (never bypass consent merely because ordinal > 1)!
+  await assert.rejects(
+    () =>
+      ws.call('durableCommand', {
+        id: catRun.jobId,
+        commandId: randomUUID(),
+        expectedVersion: adoptedCat.controlVersion,
+        action: 'resume',
+      }),
+    /connection_changed/,
+  )
   const resumed = (await ws.call('durableCommand', {
     id: catRun.jobId,
     commandId: randomUUID(),
     expectedVersion: adoptedCat.controlVersion,
     action: 'resume',
+    confirmedOriginalTarget: true,
   })) as any
   assert.ok(resumed.status === 'QUEUED' || resumed.status === 'RUNNING')
   // Stop so we can run Article test on the same source.
@@ -1695,4 +1723,441 @@ test('P2 Round 1 fixes #13, #14, #17: advanced extraction method options, model 
   assert.equal(proposed.corrections.length, 1, 'P1 chat must NOT drop Beta -> Gamma as a no-op')
   assert.equal(proposed.corrections[0].value, 'Gamma')
   assert.equal(proposed.corrections[0].expectedRevision, 1)
+})
+
+test('P2 Round 2 fixes #4 (v5 carry-forward), #9 (tainted sourceContext compatibility), #11 (Technical History), #12 (retained selectionId), and #18 (budget caps & Article options)', async (t) => {
+  const { q, ws, connections, source, schemaInit, catalogInit, admitAndPublish } = await setupWorkspace(t)
+
+  // Add an openai-compatible target (contextTokens: 32768, maxTokens: 8192) for #18 budget cap checks!
+  const compatTarget = await connections.add({
+    provider: 'openai-compatible',
+    baseUrl: 'http://127.0.0.1:19877/v1',
+    model: 'local-32k',
+  })
+
+  // --- #18: Catalog token budget caps & Article supported/unsupported options ---
+  const catJob = admitAndPublish({
+    schemaRevisionId: catalogInit.id,
+    def: catalogDef,
+    values: [
+      {
+        id: 'v-c1',
+        recordId: 'rec-0',
+        fieldId: 'f-title',
+        path: ['records', 0, 'title'],
+        node: titleField,
+        modelValue: 'One',
+        processing: 'saved',
+        grounding: 'ungrounded',
+        lineage: [],
+        evidence: [],
+      },
+    ],
+    endState: 'paused',
+  })
+  const catHead = (await ws.call('durableRead', { id: catJob.jobId })) as any
+  // output_tokens: 16384 exceeds connection maxTokens (8192) -> selection_invalid!
+  await assert.rejects(
+    () =>
+      ws.call('durableSaveSelection', {
+        id: catJob.jobId,
+        expectedVersion: catHead.controlVersion,
+        schemaRevisionId: catalogInit.id,
+        target: compatTarget,
+        method: { models: null, settings: { unified: { defaults: 12, output_tokens: 16384 } } },
+      }),
+    /selection_invalid/,
+  )
+  // input_tokens + output_tokens exceeding 32768 on compatible connection -> selection_invalid!
+  await assert.rejects(
+    () =>
+      ws.call('durableSaveSelection', {
+        id: catJob.jobId,
+        expectedVersion: catHead.controlVersion,
+        schemaRevisionId: catalogInit.id,
+        target: compatTarget,
+        method: { models: null, settings: { unified: { defaults: 12, input_tokens: 24577, output_tokens: 8192 } } },
+      }),
+    /selection_invalid/,
+  )
+  // input_tokens + default reserve (4096) exceeding 32768 -> selection_invalid!
+  await assert.rejects(
+    () =>
+      ws.call('durableSaveSelection', {
+        id: catJob.jobId,
+        expectedVersion: catHead.controlVersion,
+        schemaRevisionId: catalogInit.id,
+        target: compatTarget,
+        method: { models: null, settings: { unified: { defaults: 12, input_tokens: 28673 } } },
+      }),
+    /selection_invalid/,
+  )
+  // Exact boundary (24576 + 8192 = 32768) succeeds!
+  const okCompat = (await ws.call('durableSaveSelection', {
+    id: catJob.jobId,
+    expectedVersion: catHead.controlVersion,
+    schemaRevisionId: catalogInit.id,
+    target: compatTarget,
+    method: { models: null, settings: { unified: { defaults: 12, input_tokens: 24576, output_tokens: 8192 } } },
+  })) as any
+  assert.ok(okCompat.selectionId)
+  // Discard staged selection, then test saving 60,000 input_tokens on OpenAI (128k) and rejecting switch to compatTarget (32k)!
+  const disc = (await ws.call('durableCommand', {
+    id: catJob.jobId,
+    commandId: randomUUID(),
+    expectedVersion: okCompat.controlVersion,
+    action: 'discard',
+  })) as any
+  const staged60k = (await ws.call('durableSaveSelection', {
+    id: catJob.jobId,
+    expectedVersion: disc.controlVersion,
+    schemaRevisionId: catalogInit.id,
+    method: { models: null, settings: { unified: { defaults: 12, input_tokens: 60000, output_tokens: 4096 } } },
+  })) as any
+  const adopted60k = (await ws.call('durableAdoptSelection', {
+    id: catJob.jobId,
+    expectedVersion: staged60k.controlVersion,
+    selectionId: staged60k.selectionId,
+    reprocessValueIds: [],
+  })) as any
+  await assert.rejects(
+    () =>
+      ws.call('durableSaveSelection', {
+        id: catJob.jobId,
+        expectedVersion: adopted60k.controlVersion,
+        schemaRevisionId: catalogInit.id,
+        target: compatTarget,
+      }),
+    /selection_invalid/,
+  )
+  await ws.call('durableCommand', {
+    id: catJob.jobId,
+    commandId: randomUUID(),
+    expectedVersion: adopted60k.controlVersion,
+    action: 'stop',
+  })
+
+  // --- #4 (v5 runtime), #9 (tainted sourceContext compatibility), #11 (Technical History), #12 (retained selectionId) ---
+  const tableField = {
+    id: 'f-items',
+    name: 'items',
+    type: 'array' as const,
+    children: [{ id: 'c-code', name: 'code', type: 'string' as const }],
+  }
+  const combinedDef = {
+    recordScope: 'document' as const,
+    recordDescription: 'Combined doc',
+    schemaNodes: [titleField, tableField],
+  }
+  const combinedSch = (await ws.call('initializeSchemaRevision', {
+    projectId: q.get(catJob.jobId).inputs.projectId,
+    name: 'Combined R2 Schema',
+    definition: combinedDef,
+  })) as { id: string }
+
+  const k1 = '1'.repeat(64)
+  const k2 = '2'.repeat(64)
+  const promptDigest1 = 'a'.repeat(64)
+  const promptDigest2 = 'b'.repeat(64)
+  const promptDigest3 = 'c'.repeat(64)
+  const sel1 = randomUUID()
+  const authUrl = 'https://bob:secret@proxy.example.org/v1'
+  const runJob = q.admit(randomUUID(), {
+    projectId: q.get(catJob.jobId).inputs.projectId,
+    sourceRevisionId: source.id,
+    documentId: source.documentId,
+    sourceName: source.name,
+    sourceSha256: source.sha256,
+    sourceDigest: source.digest,
+    generation: source.generation,
+    incompletePages: [],
+    schemaRevisionId: combinedSch.id,
+    schema: combinedDef,
+    selectionId: sel1,
+    target: q.get(catJob.jobId).inputs.target,
+    model: q.get(catJob.jobId).inputs.model,
+    options: {
+      strategy: 'article',
+      article: {
+        context: 'full',
+        context_tokens: 12288,
+        overlap_passages: 0,
+        grounding: 'semantic',
+        grounding_overflow: 'windows',
+        reading: 'source_spans',
+        document_overflow: 'batches',
+        batches_version: 2,
+      },
+    },
+    strategy: 'ARTICLE',
+    mode: 'single',
+  })
+  // Attempt A1 publishes v1 with k1 (including tainted modelValue on v-title + table v-items).
+  const attempt1 = q.claim()!
+  const attempt1Id = attempt1.attempt!
+  const makeTableVal = (sel: string, rows: Array<{ code: string }>) => ({
+    id: 'v-items',
+    recordId: 'rec-0',
+    fieldId: 'f-items',
+    path: ['records', 0, 'items'],
+    selectionId: sel,
+    schemaRevisionId: combinedSch.id,
+    node: tableField,
+    modelValue: rows,
+    processing: 'saved' as const,
+    grounding: 'ungrounded' as const,
+    lineage: [],
+    evidence: [],
+  })
+  q.publish(
+    attempt1,
+    1,
+    {
+      answers: {
+        [k1]: {
+          text: '{"title":"Alpha"}',
+          inputTokens: 100,
+          outputTokens: 20,
+          promptDigest: promptDigest1,
+          stage: 'record',
+          request: { examples: [], omissions: [], budget: { counted: 100, context: 128000, reserve: 8192 } },
+        },
+      },
+      snapshot: {
+        records: [{ title: `Alpha ${authUrl}`, items: [{ code: 'X1' }, { code: 'Y1' }] }],
+        values: [
+          {
+            id: 'v-title',
+            recordId: 'rec-0',
+            fieldId: 'f-title',
+            path: ['records', 0, 'title'],
+            selectionId: sel1,
+            schemaRevisionId: combinedSch.id,
+            node: titleField,
+            modelValue: `Alpha ${authUrl}`,
+            processing: 'saved',
+            grounding: 'ungrounded',
+            lineage: [],
+            evidence: [],
+          },
+          makeTableVal(sel1, [{ code: 'X1' }, { code: 'Y1' }]),
+        ],
+        coverage: { processingComplete: false, sourceGeneration: source.generation },
+      },
+    },
+    false,
+  )
+  q.command(runJob.id, 'PAUSE')
+  q.finish(attempt1)
+
+  // #9: Clean edit on v-title whose modelValue contains an auth URL -> sourceContext=null, included=0, NO auth URL!
+  const cleanEdit = (await ws.call('durableSaveCorrection', {
+    id: runJob.id,
+    valueId: 'v-title',
+    snapshotVersion: 1,
+    expectedRevision: 0,
+    action: 'EDITED',
+    value: 'Beta',
+    included: true,
+    evidence: [],
+  })) as any
+  assert.equal(cleanEdit.included, false)
+
+  // #4 (v5 runtime): Edit cell 0 of v-items on snapshot 1!
+  await ws.call('durableSaveCellApproval', {
+    id: runJob.id,
+    valueId: 'v-items',
+    snapshotVersion: 1,
+    expectedRevision: 0,
+    path: ['records', 0, 'items', 0, 'code'],
+    value: 'X1-edited',
+  })
+
+  // Pause & Resume within SAME selection sel1 -> Attempt A2 publishes v2 adding k2 while keeping k1!
+  q.resume(runJob.id)
+  const attempt2 = q.claim()!
+  const attempt2Id = attempt2.attempt!
+  assert.notEqual(attempt1Id, attempt2Id)
+  q.publish(
+    attempt2,
+    1,
+    {
+      answers: {
+        [k1]: {
+          text: '{"title":"Alpha"}',
+          inputTokens: 100,
+          outputTokens: 20,
+          promptDigest: promptDigest1,
+          stage: 'record',
+          request: { examples: [], omissions: [], budget: { counted: 100, context: 128000, reserve: 8192 } },
+        },
+        [k2]: {
+          text: '{"items":[{"code":"X1"},{"code":"Y1"}]}',
+          inputTokens: 110,
+          outputTokens: 30,
+          promptDigest: promptDigest2,
+          stage: 'record',
+          request: { examples: [], omissions: [], budget: { counted: 110, context: 128000, reserve: 8192 } },
+        },
+      },
+      snapshot: {
+        records: [{ title: `Alpha ${authUrl}`, items: [{ code: 'X1' }, { code: 'Y1' }] }],
+        values: [
+          {
+            id: 'v-title',
+            recordId: 'rec-0',
+            fieldId: 'f-title',
+            path: ['records', 0, 'title'],
+            selectionId: sel1,
+            schemaRevisionId: combinedSch.id,
+            node: titleField,
+            modelValue: `Alpha ${authUrl}`,
+            processing: 'saved',
+            grounding: 'ungrounded',
+            lineage: [],
+            evidence: [],
+          },
+          makeTableVal(sel1, [{ code: 'X1' }, { code: 'Y1' }]),
+        ],
+        coverage: { processingComplete: false, sourceGeneration: source.generation },
+      },
+    },
+    false,
+  )
+  q.command(runJob.id, 'PAUSE')
+  q.finish(attempt2)
+
+  // #4 (v5 runtime): Snapshot 2 has unchanged table -> MUST carry forward cell 0's edit from snapshot 1,
+  // AND approving cell 1 on snapshot 2 MUST preserve BOTH cell 0's edit and cell 1's approval!
+  const page2Before = (await ws.call('durablePage', { id: runJob.id, snapshotVersion: 2 })) as any
+  const items2Before = page2Before.values.find((v: any) => v.id === 'v-items')
+  assert.deepEqual(items2Before.editedCells, [{ path: ['records', 0, 'items', 0, 'code'], value: 'X1-edited' }])
+  await ws.call('durableSaveCellApproval', {
+    id: runJob.id,
+    valueId: 'v-items',
+    snapshotVersion: 2,
+    expectedRevision: 1,
+    path: ['records', 0, 'items', 1, 'code'],
+    approved: true,
+  })
+  const page2After = (await ws.call('durablePage', { id: runJob.id, snapshotVersion: 2 })) as any
+  const items2After = page2After.values.find((v: any) => v.id === 'v-items')
+  assert.deepEqual(items2After.editedCells, [{ path: ['records', 0, 'items', 0, 'code'], value: 'X1-edited' }])
+  assert.deepEqual(items2After.approvedCells, [['records', 0, 'items', 1, 'code']])
+  assert.equal(items2After.correction?.decision.action, 'APPROVED')
+
+  // #18 (Article supported vs unsupported): grounding_overflow: null is supported; rendering: 'structured' is rejected!
+  const headForArt = (await ws.call('durableRead', { id: runJob.id })) as any
+  await assert.rejects(
+    () =>
+      ws.call('durableSaveSelection', {
+        id: runJob.id,
+        expectedVersion: headForArt.controlVersion,
+        schemaRevisionId: combinedSch.id,
+        method: { models: null, settings: { article: { context: 'full', grounding: 'semantic', rendering: 'structured' } } },
+      }),
+    /selection_invalid/,
+  )
+  const stagedArt = (await ws.call('durableSaveSelection', {
+    id: runJob.id,
+    expectedVersion: headForArt.controlVersion,
+    schemaRevisionId: combinedSch.id,
+    method: { models: null, settings: { article: { context: 'full', grounding: 'semantic', grounding_overflow: null } } },
+  })) as any
+  const adoptedArt = (await ws.call('durableAdoptSelection', {
+    id: runJob.id,
+    expectedVersion: stagedArt.controlVersion,
+    selectionId: stagedArt.selectionId,
+    reprocessValueIds: ['v-title'],
+  })) as any
+  const sel2 = adoptedArt.selectionId
+
+  // Attempt A3 under sel2 reprocesses v-title (model changes from tainted Alpha -> clean 'Gamma', same unit key k1,
+  // DIFFERENT promptDigest3 with guidance!) while RETAINING v-items from sel1!
+  q.resume(runJob.id)
+  const attempt3 = q.claim()!
+  const attempt3Id = attempt3.attempt!
+  q.publish(
+    attempt3,
+    1,
+    {
+      answers: {
+        [k1]: {
+          text: '{"title":"Gamma"}',
+          inputTokens: 150,
+          outputTokens: 22,
+          promptDigest: promptDigest3,
+          stage: 'record',
+          request: {
+            examples: [{ id: 'g-1', fieldId: 'f-title', meaning: 'm', value: 'Beta', grounded: false }],
+            omissions: [],
+            budget: { counted: 150, context: 128000, reserve: 8192 },
+          },
+        },
+      },
+      snapshot: {
+        records: [{ title: 'Gamma', items: [{ code: 'X1' }, { code: 'Y1' }] }],
+        values: [
+          {
+            id: 'v-title',
+            recordId: 'rec-0',
+            fieldId: 'f-title',
+            path: ['records', 0, 'title'],
+            selectionId: sel2,
+            schemaRevisionId: combinedSch.id,
+            node: titleField,
+            modelValue: 'Gamma',
+            processing: 'saved',
+            grounding: 'ungrounded',
+            lineage: [],
+            evidence: [],
+          },
+          makeTableVal(sel1, [{ code: 'X1' }, { code: 'Y1' }]),
+        ],
+        coverage: { processingComplete: true, sourceGeneration: source.generation },
+      },
+    },
+    true,
+  )
+
+  // #9: Clean edit 'Beta' (saved with sourceContext=null due to tainted Alpha) MUST stay compatible when model outputs 'Gamma'!
+  const page3 = (await ws.call('durablePage', { id: runJob.id, snapshotVersion: 3 })) as any
+  const title3 = page3.values.find((v: any) => v.id === 'v-title')
+  assert.equal(title3.correctionCompatibility, 'compatible')
+  assert.equal(title3.correction?.decision.value, 'Beta')
+
+  // #12: Correcting retained value v-items (produced by sel1, retained on sel2 snapshot 3) MUST attribute selectionId === sel1!
+  await ws.call('durableSaveCorrection', {
+    id: runJob.id,
+    valueId: 'v-items',
+    snapshotVersion: 3,
+    expectedRevision: 2,
+    action: 'APPROVED',
+    included: false,
+    evidence: [],
+  })
+  const page3After = (await ws.call('durablePage', { id: runJob.id, snapshotVersion: 3 })) as any
+  const items3After = page3After.values.find((v: any) => v.id === 'v-items')
+  assert.equal(items3After.correction?.selectionId, sel1, 'correction on retained value must attribute producing selection sel1 (#12)')
+
+  // #11: Technical History captures MUST:
+  // - preserve attempt1Id for k1 and attempt2Id for k2 across Pause/Resume in sel1,
+  // - NOT deduplicate reprocessed k1 in sel2 (attempt3Id),
+  // - report distinct guidance-aware promptDigests (promptDigest1 vs promptDigest3) as inputDigest,
+  // - expose request.examples on the guided call!
+  const hist3 = (await ws.call('durableHistory', { id: runJob.id })) as any
+  assert.equal(hist3.captures.length, 3, `expected 3 distinct captures, got ${hist3.captures.length}`)
+  const capSel1K1 = hist3.captures.find((c: any) => c.selectionId === sel1 && c.descriptor?.unitKey === k1)
+  const capSel1K2 = hist3.captures.find((c: any) => c.selectionId === sel1 && c.descriptor?.unitKey === k2)
+  const capSel2K1 = hist3.captures.find((c: any) => c.selectionId === sel2 && c.descriptor?.unitKey === k1)
+  assert.ok(capSel1K1 && capSel1K2 && capSel2K1)
+  assert.equal(capSel1K1.attemptId, attempt1Id, 'k1 must keep original pre-pause attempt1Id')
+  assert.equal(capSel1K2.attemptId, attempt2Id, 'k2 must keep post-resume attempt2Id')
+  assert.equal(capSel2K1.attemptId, attempt3Id, 'reprocessed k1 must keep attempt3Id')
+  assert.notEqual(capSel1K1.id, capSel2K1.id, 'reprocessed same-key calls must have distinct capture IDs')
+  assert.equal(capSel1K1.inputDigest, promptDigest1)
+  assert.equal(capSel2K1.inputDigest, promptDigest3)
+  assert.notEqual(capSel1K1.outputDigest, capSel2K1.outputDigest)
+  assert.equal(capSel2K1.request?.examples?.length, 1)
+  assert.equal(hist3.corrections.at(-1).selectionId, sel1, 'durableHistory correction must also attribute sel1 (#12)')
 })

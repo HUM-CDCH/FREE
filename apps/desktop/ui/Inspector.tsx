@@ -1672,7 +1672,7 @@ export default function Inspector({
         view={view}
         backTarget={view === 'compare' ? compareReturnView : 'chat'}
         onBack={() => view === 'compare' ? closeCompare() : handleViewChange('chat')}
-        onHistory={() => handleViewChange('history')}
+        onHistory={() => handleViewChange('history', shown?.id)}
         headerActions={() => view === 'chat'
           ? <div ref={setChatActionsSlot} className="flex shrink-0 items-center" />
           : <>
@@ -1851,11 +1851,11 @@ export default function Inspector({
               onEvidence={selectNativeEvidence}
               onPinnedDocument={onPinnedDocument}
               onShowResults={() => handleViewChange('results', shown.id)}
-              onShowHistory={() => handleViewChange('history')}
+              onShowHistory={() => handleViewChange('history', shown?.id)}
               onOpenLatest={baseReadOnly && latestJob ? () => handleOpenExtraction(latestJob.id) : null}
               onValueHistory={(extractionId, valueId, name) => {
                 setValueHistoryTarget({ extractionId, valueId, name })
-                handleViewChange('history')
+                handleViewChange('history', shown?.id)
               }}
               onCompare={openCompare}
               onOpenSavedCorrection={handleOpenSavedCorrection}

@@ -21,6 +21,26 @@ export type EvidenceJumpRequest = {
   link?: EvidenceLink & { targetSpans?: readonly { segment: string; start: number; end: number }[] }
   /** True when initiated from ExtractionCompareView (keeps text anchors inside Markdown when possible). */
   compare?: boolean
+  /** Target source revision ID; PDF jumps wait until this revision's PDF viewer is loaded and ready. */
+  sourceRevisionId?: string | null
+}
+
+/**
+ * Determines whether a PDF evidence jump can execute now or must wait for the target revision's
+ * PDF viewer to mount and finish loading (`loadStatus === 'ready'`).
+ */
+export function canHandlePdfEvidenceJump(input: {
+  request: Pick<EvidenceJumpRequest, 'sourceRevisionId'>
+  displayedId: string
+  documentView: 'pdf' | 'markdown'
+  hasViewer: boolean
+  loadStatus: 'loading' | 'ready' | 'error'
+}): 'execute' | 'wait' | 'drop' {
+  const { request, displayedId, documentView, hasViewer, loadStatus } = input
+  if (request.sourceRevisionId && request.sourceRevisionId !== displayedId) return 'wait'
+  if (loadStatus === 'error') return 'drop'
+  if (documentView !== 'pdf' || !hasViewer || loadStatus !== 'ready') return 'wait'
+  return 'execute'
 }
 
 type FallbackPage = { page: number; pageCount: number; markdown: string; complete: boolean }
@@ -151,8 +171,8 @@ export default function Pdf({
   const lastHandledSeqRef = useRef<number | null>(null)
   useEffect(() => {
     if (!evidenceRequest || evidenceRequest.seq === lastHandledSeqRef.current) return
-    lastHandledSeqRef.current = evidenceRequest.seq
-    const { anchor, link, compare } = evidenceRequest
+    const { anchor, link, compare, sourceRevisionId } = evidenceRequest
+    if (sourceRevisionId && sourceRevisionId !== id) return
     if (compare) {
       if (
         documentView === 'markdown'
@@ -161,12 +181,25 @@ export default function Pdf({
         && anchor.kind === 'text'
         && parsedDocument.evidence_index.anchors.some(entry => entry.anchor_id === anchor.anchor_id)
       ) {
+        lastHandledSeqRef.current = evidenceRequest.seq
         setCompareFocusAnchorId(anchor.anchor_id)
         return
       }
       setCompareFocusAnchorId(null)
-      if (documentView === 'markdown') setDocumentView('pdf')
-      selectPdfEvidence(anchor, link)
+      if (documentView === 'markdown') {
+        setDocumentView('pdf')
+        return
+      }
+      const readiness = canHandlePdfEvidenceJump({
+        request: evidenceRequest,
+        displayedId: id,
+        documentView,
+        hasViewer: pdfViewer !== null,
+        loadStatus: loadState.status,
+      })
+      if (readiness === 'wait') return
+      lastHandledSeqRef.current = evidenceRequest.seq
+      if (readiness === 'execute') selectPdfEvidence(anchor, link)
       return
     }
     setCompareFocusAnchorId(null)
@@ -198,13 +231,26 @@ export default function Pdf({
           })
         : undefined) ?? byKey[0] ?? candidates[0]
       if (matched) {
+        lastHandledSeqRef.current = evidenceRequest.seq
         scrollWithinPane(container, matched)
         return
       }
     }
-    if (documentView === 'markdown') setDocumentView('pdf')
-    selectPdfEvidence(anchor, link)
-  }, [evidenceRequest, documentView, parsedDocument, markdown, selection, selectPdfEvidence])
+    if (documentView === 'markdown') {
+      setDocumentView('pdf')
+      return
+    }
+    const readiness = canHandlePdfEvidenceJump({
+      request: evidenceRequest,
+      displayedId: id,
+      documentView,
+      hasViewer: pdfViewer !== null,
+      loadStatus: loadState.status,
+    })
+    if (readiness === 'wait') return
+    lastHandledSeqRef.current = evidenceRequest.seq
+    if (readiness === 'execute') selectPdfEvidence(anchor, link)
+  }, [evidenceRequest, id, documentView, parsedDocument, markdown, pdfViewer, loadState.status, selection, selectPdfEvidence])
 
   const hasStructuredMarkdown = parsedDocument !== null && markdown !== null
 

@@ -153,28 +153,50 @@ export function validator(source: Source, q?: Queue) {
     const buildFields = (nodes: typeof schemaNodes) =>
       new Map(nodes.map(node => [node.id, { node, shape: schemaNodesToZod([node]) }]))
     const currentFields = buildFields(schemaNodes)
+    const currentRecordFieldIds = schemaNodes.filter(n => !n.valueSource).map(n => n.id)
+    const currentDocumentFieldIds = schemaNodes.filter(n => Boolean(n.valueSource)).map(n => n.id)
     // Accept retained values produced by any earlier selection belonging to the SAME job (#1),
-    // validating each value against its own producing selection's schema revision and node definition.
-    const selectionsById = new Map<string, { schemaRevisionId: string; fields: ReturnType<typeof buildFields> }>()
+    // validating each value against its own producing selection's schema revision and node definition,
+    // and checking completion field coverage for each retained record against its own producing selection.
+    const selectionsById = new Map<
+      string,
+      {
+        schemaRevisionId: string
+        ordinal: number
+        fields: ReturnType<typeof buildFields>
+        recordFieldIds: string[]
+        documentFieldIds: string[]
+      }
+    >()
+    let maxOrdinal = 0
     if (q) {
       for (const row of q.selections(job.id)) {
+        maxOrdinal = Math.max(maxOrdinal, row.ordinal)
         try {
           const parsed = parseSavedSchemaDefinition(row.inputs.schema)
           selectionsById.set(row.id, {
             schemaRevisionId: row.inputs.schemaRevisionId,
+            ordinal: row.ordinal,
             fields: buildFields(parsed.schemaNodes),
+            recordFieldIds: parsed.schemaNodes.filter(n => !n.valueSource).map(n => n.id),
+            documentFieldIds: parsed.schemaNodes.filter(n => Boolean(n.valueSource)).map(n => n.id),
           })
         } catch {
           /* ignore malformed historical selection; current selection is registered below */
         }
       }
     }
+    const currentOrdinal = selectionsById.get(inputs.selectionId)?.ordinal ?? (maxOrdinal + 1)
     selectionsById.set(inputs.selectionId, {
       schemaRevisionId: inputs.schemaRevisionId,
+      ordinal: currentOrdinal,
       fields: currentFields,
+      recordFieldIds: currentRecordFieldIds,
+      documentFieldIds: currentDocumentFieldIds,
     })
     const projection = records.map(() => ({} as Record<string, unknown>))
     const rowFieldIds = records.map(() => new Set<string>())
+    const rowRecordSelections = records.map(() => new Set<string>())
     const scopes = records.map((_, row) => {
       const scope = recordScopes[row]
       if (recordScope === 'document') requireValid(row === 0 && scope === 'document')
@@ -223,10 +245,25 @@ export function validator(source: Source, q?: Queue) {
       if (!isRetiredNativePlaceholder(value)) {
         for (const record of node.valueSource ? projection : [projection[row]]) record[node.name] = modelValue
         for (const set of node.valueSource ? rowFieldIds : [rowFieldIds[row]]) set.add(fieldId)
+        if (!node.valueSource) rowRecordSelections[row]!.add(value.selectionId)
       }
     }
     requireValid(same(records, projection))
-    if (coverage.processingComplete) requireValid((recordScope !== 'document' || records.length === 1) &&
-      rowFieldIds.every(ids => [...currentFields.keys()].every(fid => ids.has(fid))))
+    if (coverage.processingComplete) {
+      requireValid(recordScope !== 'document' || records.length === 1)
+      requireValid(
+        rowFieldIds.every((ids, row) => {
+          if (!currentDocumentFieldIds.every(fid => ids.has(fid))) return false
+          const sels = rowRecordSelections[row]!
+          if (sels.size === 0) return currentRecordFieldIds.length === 0
+          let ownerSel: { ordinal: number; recordFieldIds: string[] } | undefined
+          for (const selId of sels) {
+            const candidate = selectionsById.get(selId)
+            if (candidate && (!ownerSel || candidate.ordinal >= ownerSel.ordinal)) ownerSel = candidate
+          }
+          return ownerSel !== undefined && ownerSel.recordFieldIds.every(fid => ids.has(fid))
+        }),
+      )
+    }
   }
 }

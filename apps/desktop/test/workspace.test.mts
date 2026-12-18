@@ -4546,3 +4546,171 @@ test('Workspace verifies expectedExtractTarget and explicit null expected target
   await engine.idle()
   assert.equal(q.get(j1!).state, 'complete')
 })
+
+test('P2 Round 2 #3 & #8: template-only ordinal>1 selection still enforces changed-provider consent and legacy decide screens assembled candidate secrets', async (t) => {
+  const { call, q, projectId, id: sourceId, target: targetA, engine } = await project(t)
+  const targetB = await call('addConnection', {
+    provider: 'openai-compatible',
+    baseUrl: 'http://127.0.0.1:19855/v1',
+    model: 'local-b',
+  }) as any
+
+  const def1 = {
+    recordScope: 'document' as const,
+    recordDescription: 'Doc v1',
+    schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' as const }],
+  }
+  const def2 = {
+    recordScope: 'document' as const,
+    recordDescription: 'Doc v2',
+    schemaNodes: [
+      { id: 'f-title', name: 'title', type: 'string' as const },
+      { id: 'f-note', name: 'note', type: 'string' as const },
+    ],
+  }
+  const rev1 = (await call('initializeSchemaRevision', {
+    projectId,
+    name: 'Consent Schema',
+    definition: def1,
+  })) as { id: string; extractionSchemaId: string }
+  const rev2 = (await call('appendSchemaRevision', {
+    projectId,
+    extractionSchemaId: rev1.extractionSchemaId,
+    baseRevisionId: rev1.id,
+    definition: def2,
+  })) as { id: string }
+
+  // Admit extraction on provider A, publish a snapshot whose modelValue contains an auth URL, then pause.
+  const sel1 = randomUUID()
+  const authUrl = 'https://alice:secret@proxy.example.org/v1'
+  const src = q.db
+    .prepare('SELECT r.generation, d.sha256, r.digest, r.documentId FROM source_revision r JOIN document d ON d.id = r.documentId WHERE r.id=?')
+    .get(sourceId) as any
+  const job = q.admit(randomUUID(), {
+    projectId,
+    sourceRevisionId: sourceId,
+    documentId: src.documentId,
+    sourceName: 'sample.pdf',
+    sourceSha256: src.sha256,
+    sourceDigest: src.digest,
+    generation: src.generation,
+    incompletePages: [],
+    schemaRevisionId: rev1.id,
+    schema: def1,
+    selectionId: sel1,
+    target: targetA,
+    model: targetA.model,
+    options: {
+      strategy: 'article',
+      article: {
+        context: 'full',
+        context_tokens: 12288,
+        overlap_passages: 0,
+        grounding: 'semantic',
+        grounding_overflow: 'windows',
+        reading: 'source_spans',
+        document_overflow: 'batches',
+        batches_version: 2,
+      },
+    },
+    strategy: 'ARTICLE',
+    mode: 'single',
+  })
+  const claimed = q.claim()!
+  q.publish(
+    claimed,
+    1,
+    {
+      answers: {},
+      snapshot: {
+        records: [{ title: `Leaked ${authUrl}` }],
+        values: [
+          {
+            id: 'v-tainted-decide',
+            recordId: 'rec-0',
+            fieldId: 'f-title',
+            path: ['records', 0, 'title'],
+            selectionId: sel1,
+            schemaRevisionId: rev1.id,
+            node: def1.schemaNodes[0],
+            modelValue: `Leaked ${authUrl}`,
+            processing: 'saved',
+            grounding: 'ungrounded',
+            lineage: [],
+            evidence: [],
+          },
+        ],
+        coverage: { processingComplete: false, sourceGeneration: src.generation },
+      },
+    },
+    false,
+  )
+  q.command(job.id, 'PAUSE')
+  q.finish(claimed)
+
+  // #8: Legacy `decide` with a clean edit on a value whose modelValue contains an auth URL MUST screen
+  // the assembled candidate before SQLite write (included=0, sourceContext=null, no auth URL in candidate).
+  await call('decide', {
+    id: job.id,
+    version: 1,
+    revision: 0,
+    valueId: 'v-tainted-decide',
+    decision: { action: 'EDITED', value: 'Clean Researcher Title' },
+  })
+  const decideRow = q.db
+    .prepare('SELECT included, candidate FROM correction WHERE job=? AND valueId=?')
+    .get(job.id, 'v-tainted-decide') as { included: number; candidate: string | null }
+  assert.equal(decideRow.included, 0, 'tainted modelValue must not set included=1 on legacy decide')
+  assert.ok(decideRow.candidate, 'compatibility metadata should be preserved when node itself is clean')
+  assert.equal(decideRow.candidate!.includes('alice:secret'), false, 'auth URL must NEVER enter correction.candidate')
+  const parsedDecideCand = JSON.parse(decideRow.candidate!)
+  assert.equal(parsedDecideCand.sourceContext, null)
+  assert.equal(parsedDecideCand.fieldId, 'f-title')
+
+  // #3: Apply a template-only change while provider A is still assigned (`ordinal === 2`, target === A).
+  const head0 = (await call('durableRead', { id: job.id })) as any
+  const staged = (await call('durableSaveSelection', {
+    id: job.id,
+    expectedVersion: head0.controlVersion,
+    schemaRevisionId: rev2.id,
+  })) as any
+  const adopted = (await call('durableAdoptSelection', {
+    id: job.id,
+    expectedVersion: staged.controlVersion,
+    selectionId: staged.selectionId,
+    reprocessValueIds: [],
+  })) as any
+  assert.equal(q.selection(job.id, adopted.selectionId)?.ordinal, 2)
+
+  // Now assign provider B to `extract` (retaining A as an active saved connection).
+  await call('assign', { extract: targetB.id })
+
+  // BOTH legacy `resume` AND `durableCommand('resume')` MUST reject without confirmedOriginalTarget: true!
+  await assert.rejects(
+    () => call('resume', { id: job.id, confirmedUnknown: false }),
+    /connection_changed/,
+  )
+  await assert.rejects(
+    () =>
+      call('durableCommand', {
+        id: job.id,
+        commandId: randomUUID(),
+        expectedVersion: adopted.controlVersion,
+        action: 'resume',
+      }),
+    /connection_changed/,
+  )
+  assert.equal(q.get(job.id).state, 'paused')
+
+  // Explicitly confirming original active target A succeeds cleanly!
+  const resumed = (await call('durableCommand', {
+    id: job.id,
+    commandId: randomUUID(),
+    expectedVersion: adopted.controlVersion,
+    action: 'resume',
+    confirmedOriginalTarget: true,
+  })) as any
+  assert.ok(resumed.status === 'QUEUED' || resumed.status === 'RUNNING')
+  await call('control', { id: job.id, intent: 'STOP' })
+  await engine.idle()
+})

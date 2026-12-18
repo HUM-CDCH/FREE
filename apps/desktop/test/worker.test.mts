@@ -375,3 +375,133 @@ test('Selection A -> B -> C passes cumulative priorAnswers, refreshes guidance e
   assert.ok(nonEmptyReadings.length >= 3)
   assert.ok(nonEmptyReadings.every((r) => r.length === 1), `expected at most 1 reading entry at concurrency=1, got ${JSON.stringify(nonEmptyReadings)}`)
 })
+
+test('Round 2 #5: allPriorAnswers excludes truncated (finish: length) replies across selections so Retry never loops', (t) => {
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const q = new Queue(db)
+  const selA = randomUUID()
+  const baseInputs = {
+    selectionId: selA,
+    sourceRevisionId: 'src-trunc',
+    schemaRevisionId: 'sch-1',
+    projectId: 'proj-1',
+    model: 'test',
+    strategy: 'CATALOG',
+    generation: 'gen-1',
+    catalogConcurrency: 1,
+    replayKeyVersion: 2,
+  }
+  const { id } = q.admit('req-trunc-prior', baseInputs)
+  const claimA = q.claim()!
+  const kValid = 'a'.repeat(64)
+  const kTrunc = 'b'.repeat(64)
+  q.publish(
+    claimA,
+    1,
+    {
+      snapshot: { records: [], values: [], coverage: { sourceGeneration: 'gen-1', processingComplete: false } },
+      answers: {
+        [kValid]: { text: '{"ok":true}', inputTokens: 10, outputTokens: 5 },
+        [kTrunc]: { text: '', inputTokens: 10, outputTokens: 256, finish: 'length' },
+      },
+    },
+    false,
+  )
+  q.command(id, 'PAUSE')
+  q.finish(claimA)
+  const prior = q.allPriorAnswers(id, 1)
+  assert.deepEqual(Object.keys(prior), [kValid], 'truncated finish:length reply must NOT enter allPriorAnswers')
+})
+
+test('Round 2 #10 & #11: guidance refresh errors never drop already-paid replies (PAUSE, mid-run RUN, final RUN) and promptDigest/request persist compactly', async (t) => {
+  // Case A: Draining PAUSE — loadGuidance must be skipped and paid reply MUST commit with 0 unknown calls!
+  {
+    const { id, q, startJob } = setup(t, 'p2-many')
+    let guidanceCalls = 0
+    const { worker } = startJob(
+      async () => {
+        q.command(id, 'PAUSE')
+        return reply
+      },
+      {
+        loadGuidance: async () => {
+          guidanceCalls++
+          if (guidanceCalls > 1) throw Error('keyring_unavailable')
+          return [{ id: 'g-1', candidate: { fieldId: 'f', value: 'v' } }]
+        },
+      },
+    )
+    await worker.finished
+    assert.equal(guidanceCalls, 1, 'loadGuidance must NOT run while draining a PAUSE')
+    assert.equal(q.get(id).state, 'paused')
+    assert.deepEqual(q.unknown(id), [], 'paid reply must be marked answered')
+    assert.equal(Object.keys(q.latest(id)!.answers).length, 1, 'paid reply must be checkpointed')
+  }
+
+  // Case B: Mid-run RUN with more calls pending — loadGuidance throws keyring_unavailable AFTER round 1 paid reply.
+  // Round 1 paid reply MUST commit first, and THEN fail cleanly with keyring_unavailable before round 2!
+  {
+    const { id, q, startJob } = setup(t, 'p2-many')
+    let guidanceCalls = 0
+    let providerCalls = 0
+    const { worker } = startJob(
+      async () => {
+        providerCalls++
+        return reply
+      },
+      {
+        loadGuidance: async () => {
+          guidanceCalls++
+          if (guidanceCalls > 1) throw Error('keyring_unavailable')
+          return [{ id: 'g-1', candidate: { fieldId: 'f', value: 'v' } }]
+        },
+      },
+    )
+    await worker.finished
+    assert.equal(providerCalls, 1, 'must NOT dispatch round 2 after keyring_unavailable')
+    assert.equal(q.get(id).state, 'failed')
+    assert.equal(q.get(id).error, 'keyring_unavailable')
+    assert.deepEqual(q.unknown(id), [], 'round 1 paid reply must be marked answered')
+    assert.equal(Object.keys(q.latest(id)!.answers).length, 1, 'round 1 paid reply must be checkpointed')
+  }
+
+  // Case C: Final RUN call — loadGuidance throws keyring_unavailable, but no further calls exist -> job COMPLETES!
+  {
+    const { id, q, startJob } = setup(t, 'one')
+    let guidanceCalls = 0
+    const { worker } = startJob(
+      async () => reply,
+      {
+        loadGuidance: async () => {
+          guidanceCalls++
+          if (guidanceCalls > 1) throw Error('keyring_unavailable')
+          return [{ id: 'g-1', candidate: { fieldId: 'f', value: 'v' } }]
+        },
+      },
+    )
+    await worker.finished
+    assert.equal(q.get(id).state, 'complete')
+    assert.deepEqual(q.unknown(id), [])
+    assert.equal(Object.keys(q.latest(id)!.answers).length, 1)
+  }
+
+  // Case D (#11): worker persists promptDigest, stage, and compact request (without bulky sourceContext) into answers!
+  {
+    const { id, q, startJob } = setup(t, 'p2-audit')
+    const { worker } = startJob(async () => reply, {
+      loadGuidance: async () => [{ id: 'g-audit', candidate: { fieldId: 'f1', value: 'Beta' } }],
+    })
+    await worker.finished
+    assert.equal(q.get(id).state, 'complete')
+    const savedAns = q.latest(id)!.answers['1'.repeat(64)]!
+    assert.equal(savedAns.promptDigest, 'f'.repeat(64))
+    assert.equal(savedAns.stage, 'entry')
+    assert.deepEqual(savedAns.request?.examples, [
+      { id: 'g-audit', fieldId: 'f1', meaning: 'm1', value: 'Beta', grounded: true },
+    ])
+    assert.equal(JSON.stringify(savedAns).includes('HUGE-SOURCE-CONTEXT'), false)
+    assert.deepEqual(savedAns.request?.omissions, [{ id: 'om-1', reason: 'budget' }])
+    assert.deepEqual(savedAns.request?.budget, { counted: 120, context: 32768, reserve: 256 })
+  }
+})

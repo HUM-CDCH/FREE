@@ -9,6 +9,8 @@ import {
   canonicalArticle,
   canonicalUnified,
   sourceBatchReading,
+  UNIFIED_CATALOG_DEFAULTS,
+  UNIFIED_CATALOG_DEFAULTS_VERSION,
   unifiedCatalogSettingsSchema,
 } from 'extraction/extraction-method'
 import { validateExecutableDefinition } from './definition.ts'
@@ -49,8 +51,16 @@ function options(strategy: 'ARTICLE' | 'CATALOG', startPage?: number | null) {
   }
 }
 
+const MAX_CATALOG_STAGE_RESERVE = Math.max(
+  ...Object.values(UNIFIED_CATALOG_DEFAULTS[UNIFIED_CATALOG_DEFAULTS_VERSION].reserves),
+)
+
 /** Accept current Desktop admissions, validated advanced method overrides, and historical pins (Catalog v12/v13, Article full source_spans batches, plus display-only start_page). */
-export function supportedOptions(strategy: 'ARTICLE' | 'CATALOG', candidate: unknown): boolean {
+export function supportedOptions(
+  strategy: 'ARTICLE' | 'CATALOG',
+  candidate: unknown,
+  targetBounds?: { contextTokens: number; maxTokens: number },
+): boolean {
   if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return false
   const record = candidate as Record<string, unknown>
   let normalized: Record<string, unknown> = record
@@ -67,7 +77,17 @@ export function supportedOptions(strategy: 'ARTICLE' | 'CATALOG', candidate: unk
     }
     const parsed = unifiedCatalogSettingsSchema.safeParse(normalized.unified)
     if (!parsed.success) return false
-    return parsed.data.entry_version === 13 || parsed.data.entry_version === 12
+    if (parsed.data.entry_version !== 13 && parsed.data.entry_version !== 12) return false
+    if (targetBounds) {
+      const { contextTokens, maxTokens } = targetBounds
+      const out = parsed.data.output_tokens
+      const inp = parsed.data.input_tokens
+      if (out !== undefined && out > maxTokens) return false
+      const effectiveOut = out ?? MAX_CATALOG_STAGE_RESERVE
+      if (effectiveOut >= contextTokens) return false
+      if (inp !== undefined && inp + effectiveOut > contextTokens) return false
+    }
+    return true
   }
   if (keys.length !== 2 || normalized.strategy !== 'article' || !Object.hasOwn(normalized, 'article')) {
     return false
@@ -88,6 +108,7 @@ function buildValidatedOptions(
   existingOptions: unknown,
   methodSettings: unknown,
   startPage: number | null,
+  targetBounds: { contextTokens: number; maxTokens: number },
 ): Record<string, unknown> {
   let base: Record<string, unknown>
   if (methodSettings === undefined) {
@@ -144,7 +165,7 @@ function buildValidatedOptions(
     ...base,
     ...(startPage !== null ? { start_page: startPage } : {}),
   }
-  if (!supportedOptions(strategy, finalOptions)) throw Error('selection_invalid')
+  if (!supportedOptions(strategy, finalOptions, targetBounds)) throw Error('selection_invalid')
   return finalOptions
 }
 
@@ -365,7 +386,13 @@ export class Engine {
       strategy === 'CATALOG'
         ? (input.catalogConcurrency ?? (Number(existing.inputs.catalogConcurrency) || 1))
         : 1
-    const nextOptions = buildValidatedOptions(strategy, existing.inputs.options, input.methodSettings, nextStartPage)
+    const nextOptions = buildValidatedOptions(
+      strategy,
+      existing.inputs.options,
+      input.methodSettings,
+      nextStartPage,
+      effectiveTarget,
+    )
     const nextInputs = {
       ...existing.inputs,
       schemaRevisionId: revision.id,
@@ -411,10 +438,11 @@ export class Engine {
       const source = this.library.source(inputs.sourceRevisionId)
       const schema = this.library.schema(inputs.schemaRevisionId)
       const currentSchema = parseSavedSchemaDefinition(schema.definition)
+      const targetPin = target.safeParse(inputs.target).data
       if (source.generation !== inputs.generation || source.sha256 !== inputs.sourceSha256 ||
           source.digest !== inputs.sourceDigest || source.projectId !== inputs.projectId ||
           schema.projectId !== inputs.projectId || !isDeepStrictEqual(currentSchema, inputs.schema) ||
-          !currentSchema.recordScope || !supportedOptions(strategyOf(currentSchema.recordScope), inputs.options)) return
+          !currentSchema.recordScope || !supportedOptions(strategyOf(currentSchema.recordScope), inputs.options, targetPin)) return
       error = 'provider_unavailable'
       const admissionPin = this.admissionPins.get(job.id)
       const targetProvider = (inputs.target as { provider?: unknown } | undefined)?.provider

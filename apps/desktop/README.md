@@ -170,9 +170,9 @@ text. In that case the review can show the exact match in a short, unambiguous
 excerpt of the saved text. It verifies the original page and keeps the reader's
 PDF coordinates. For conflicting readings choose a value for every disputed part
 before approving, or correct or reject the whole field. A table can be reviewed
-cell by cell. Undo cell decisions before deciding on the entire field. In a
-field containing both a table and other data, use a whole-field decision to
-finish the review. Open the results and decisions header to read or export an
+cell by cell, or a whole-field decision in Results can replace cell decisions
+directly (matching web Studio). In a field containing both a table and other
+data, use a whole-field decision to finish the review. Open the results and decisions header to read or export an
 earlier version.
 
 > **Intentional Article v2 token-budget difference**: Desktop's offline

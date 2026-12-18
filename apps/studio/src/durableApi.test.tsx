@@ -984,4 +984,192 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
     reader.dispose()
     expect(fetchSpy).not.toHaveBeenCalled()
   })
+
+  it('keeps an in-flight whole-value save tracked across value-row unmounts and surfaces late failures (#13)', async () => {
+    setDefaultDurableApiForbidden(true)
+    const v1 = makeValue({ id: 'rec-0:title', modelValue: 'First' })
+    const v2 = makeValue({ id: 'rec-0:author', fieldId: 'author', path: ['records', 0, 'author'], node: { id: 'author', name: 'author', type: 'string' }, modelValue: 'Second' })
+    const saveGate = deferred<never>()
+    const api = makeMockApi({
+      readValues: vi.fn(async () => makePage([v1, v2])),
+      saveCorrection: vi.fn(() => saveGate.promise),
+    })
+    const reader = createDurableReader(makeAttempt(), api)
+    let flushHandle: DurableResultsFlushHandle | null = null
+
+    render(
+      <DurableApiProvider api={api}>
+        <DurableResults
+          attempt={makeAttempt()}
+          reader={reader}
+          drafts={createCellDrafts()}
+          document={null}
+          documentRevisionId="src-rev-1"
+          currentSchema={null}
+          sourceDocumentName="Catalog.pdf"
+          onEvidence={() => {}}
+          selection={createSelectionChannel()}
+          onRegisterFlush={(handle) => { flushHandle = handle }}
+        />
+      </DurableApiProvider>,
+    )
+
+    // Open value 1, start a slow whole-value Approve save, then immediately switch to value 2 (unmounting value 1's ValueReview).
+    const row1 = await screen.findByRole('button', { name: /title/i })
+    fireEvent.click(row1)
+    fireEvent.click(await screen.findByRole('button', { name: /^Approve$/i }))
+    expect(api.saveCorrection).toHaveBeenCalledTimes(1)
+    expect(flushHandle!.hasPending()).toBe(true)
+
+    const row2 = screen.getByRole('button', { name: /author/i })
+    fireEvent.click(row2)
+    // Switching rows MUST NOT drop the in-flight save guard!
+    expect(flushHandle!.hasPending()).toBe(true)
+
+    let flushSettled = false
+    const flushResult = flushHandle!.flush().then(
+      () => { flushSettled = true; return 'ok' },
+      (err: Error) => { flushSettled = true; return `err:${err.message}` },
+    )
+    await Promise.resolve()
+    expect(flushSettled).toBe(false)
+
+    // Late rejection after unmount must abort flush AND surface in DurableResults's alert banner.
+    await act(async () => {
+      saveGate.reject(new Error('Keyring locked'))
+      await Promise.resolve()
+    })
+    expect(await flushResult).toBe('err:Keyring locked')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Keyring locked')
+    reader.dispose()
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it('clears discarded reprocessing checkboxes so they never leak into a later staged selection (#14)', async () => {
+    setDefaultDurableApiForbidden(true)
+    const v1 = makeValue({ id: 'rec-0:title', modelValue: 'First' })
+    const selB = { ...makeState().selection, id: 'sel-B', ordinal: 2 }
+    const selC = { ...makeState().selection, id: 'sel-C', ordinal: 3 }
+    let currentState = makeState({ status: 'PAUSED', controlVersion: 4, pendingSelection: selB } as never)
+    const adoptSelection = vi.fn(async () => undefined)
+    const control = vi.fn(async (_id: string, body: { action: string }) => {
+      if (body.action === 'discard') {
+        currentState = makeState({ status: 'PAUSED', controlVersion: 5, pendingSelection: null } as never)
+      }
+      return { controlVersion: 5, status: 'PAUSED' as const, pendingResume: false }
+    })
+    const api = makeMockApi({
+      readHead: vi.fn(async () => currentState),
+      readValues: vi.fn(async () => makePage([v1])),
+      control,
+      adoptSelection,
+    })
+    const reader = createDurableReader(makeAttempt({ executionStatus: 'PAUSED' }), api)
+
+    render(
+      <DurableApiProvider api={api}>
+        <DurableResults
+          attempt={makeAttempt({ executionStatus: 'PAUSED' })}
+          reader={reader}
+          drafts={createCellDrafts()}
+          document={null}
+          documentRevisionId="src-rev-1"
+          currentSchema={null}
+          sourceDocumentName="Catalog.pdf"
+          onEvidence={() => {}}
+          selection={createSelectionChannel()}
+        />
+      </DurableApiProvider>,
+    )
+
+    // Check completed value for reprocessing under selB, then Discard selB.
+    const checkbox = await screen.findByRole('checkbox', { name: /title/i })
+    fireEvent.click(checkbox)
+    expect((checkbox as HTMLInputElement).checked).toBe(true)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }))
+    await waitFor(() => expect(control).toHaveBeenCalledTimes(1))
+
+    // Stage an unrelated selection selC and apply without touching reprocessing checkboxes -> must submit [].
+    currentState = makeState({ status: 'PAUSED', controlVersion: 6, pendingSelection: selC } as never)
+    await act(async () => { await reader.refresh() })
+
+    const applyBtn = await screen.findByRole('button', { name: 'Apply changes' })
+    fireEvent.click(applyBtn)
+    await waitFor(() => expect(adoptSelection).toHaveBeenCalledTimes(1))
+    expect(adoptSelection).toHaveBeenCalledWith('ext-1', expect.objectContaining({
+      selectionId: 'sel-C',
+      reprocessValueIds: [],
+    }))
+    reader.dispose()
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it('caps Catalog token budgets to connection limits and hides unsupported Article advanced options in localSelectionControls (#18)', async () => {
+    setDefaultDurableApiForbidden(true)
+    const saveSelection = vi.fn(async () => undefined)
+    const api = makeMockApi({
+      capabilities: { localSelectionControls: true },
+      readExtractionModels: vi.fn(async () => ({
+        defaults: { fields: 'conn-compat', reasoning: 'conn-compat' },
+        models: [
+          { key: 'conn-compat', repo: 'llama · OpenAI compatible (http://localhost:11434/v1)', roles: ['fields', 'reasoning'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
+        ],
+      })),
+      getTargetLimits: () => ({ contextTokens: 32_768, maxTokens: 8_192 }),
+      saveSelection,
+    })
+
+    // 1. Catalog: enforces maxTokens=8,192 and contextTokens=32,768.
+    const catalogView = render(
+      <DurableApiProvider api={api}>
+        <DurableInputs
+          attempt={makeAttempt({ strategy: 'CATALOG' })}
+          state={makeState({
+            selection: {
+              ...makeState().selection,
+              method: { models: null, settings: { unified: { input_tokens: 28_000, output_tokens: 16_384, overlap: 100, candidates: 4, headings: true, entry_version: 13 } } },
+            } as never,
+          })}
+          acknowledged={3}
+          currentSchema="schema-rev-1"
+          onSaved={() => {}}
+          onEdited={async () => {}}
+          onCancel={() => {}}
+        />
+      </DurableApiProvider>,
+    )
+    expect(await screen.findByText(/8,192 reply tokens/i)).toBeVisible()
+    const alerts = await screen.findAllByRole('alert')
+    expect(alerts.some(el => /exceeds this connection’s maximum of 8,192/i.test(el.textContent ?? ''))).toBe(true)
+    expect(alerts.some(el => /exceeds this connection’s context limit of 32,768/i.test(el.textContent ?? ''))).toBe(true)
+    expect(screen.getByRole('button', { name: 'Save pending inputs' })).toBeDisabled()
+    catalogView.unmount()
+
+    // 2. Article: omits unsupported AdvancedTab controls and explains local full-source semantic reading.
+    render(
+      <DurableApiProvider api={api}>
+        <DurableInputs
+          attempt={makeAttempt({ strategy: 'ARTICLE' })}
+          state={makeState({
+            strategy: 'ARTICLE',
+            selection: {
+              ...makeState().selection,
+              method: { models: null, settings: { article: { context: 'full', grounding: 'semantic', reading: 'source_spans', document_overflow: 'batches', batches_version: 2 } } },
+            } as never,
+          })}
+          acknowledged={3}
+          currentSchema="schema-rev-1"
+          onSaved={() => {}}
+          onEdited={async () => {}}
+          onCancel={() => {}}
+        />
+      </DurableApiProvider>,
+    )
+    expect(await screen.findByText(/full-source semantic reading/i)).toBeVisible()
+    expect(screen.queryByText('Bounded source units')).toBeNull()
+    expect(screen.queryByText('Structured blocks and tables')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Save pending inputs' })).toBeEnabled()
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
 })

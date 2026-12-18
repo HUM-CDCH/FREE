@@ -96,6 +96,7 @@ export function buildCandidate(
   decision: { value?: unknown; evidence?: readonly { anchorId: string; occurrenceIds: string[] }[] },
   sourceRevisionId: string,
   context?: Record<string, unknown>,
+  options?: { omitSourceContext?: boolean },
 ) {
   const evidence = decision.evidence ?? []
   return {
@@ -105,20 +106,22 @@ export function buildCandidate(
     node: value.node,
     modelDigest: modelDigest(value),
     value: decision.value ?? null,
-    sourceContext: stableJson({
-      ...(context ?? {
-        modelEvidence: stripDisplayEvidence(value.evidence),
-        modelGrounding: value.grounding,
-      }),
-      sourceRevisionId,
-      recordId: value.recordId,
-      modelValue: value.modelValue,
-    }),
+    sourceContext: options?.omitSourceContext
+      ? null
+      : stableJson({
+          ...(context ?? {
+            modelEvidence: stripDisplayEvidence(value.evidence),
+            modelGrounding: value.grounding,
+          }),
+          sourceRevisionId,
+          recordId: value.recordId,
+          modelValue: value.modelValue,
+        }),
     grounded: evidence.length > 0,
   }
 }
 
-function project(value: DurableValue, pageVersion: number, rows?: readonly (Saved & { slot: string })[]): Reviewed {
+function project(value: DurableValue, _pageVersion: number, rows?: readonly (Saved & { slot: string })[]): Reviewed {
   const links = value.evidence.map(({ anchorId, producer }) => projectEvidenceLink(producer, anchorId))
   let approvedCells: ResultPath[] = []
   let editedCells: CellEdit[] = []
@@ -131,16 +134,19 @@ function project(value: DurableValue, pageVersion: number, rows?: readonly (Save
     let hasCellSnapshot = false
     for (const saved of rows) {
       if (saved.slot === CELLS_SLOT) {
-        if (saved.version !== pageVersion) continue
         if (identity !== saved.digest) {
           historicalCorrection = saved
           continue
         }
+        const rebase = (p: readonly (string | number)[]): ResultPath =>
+          p.length > value.path.length && p[0] === 'records' && p[2] === value.path[2] && p[1] !== value.path[1]
+            ? [p[0], value.path[1]!, ...p.slice(2)]
+            : [...p]
         hasCellSnapshot = true
         legacyApproved.clear()
         legacyEdited.clear()
-        approvedCells = [...(saved.decision.approvedCells ?? [])]
-        editedCells = [...(saved.decision.editedCells ?? [])]
+        approvedCells = (saved.decision.approvedCells ?? []).map(rebase)
+        editedCells = (saved.decision.editedCells ?? []).map(e => ({ ...e, path: rebase(e.path) }))
         if (saved.decision.action !== 'PENDING') {
           correction = saved
         } else {
@@ -341,17 +347,28 @@ export class Reviews {
     return head
   }
 
-  decide(job: string, version: number, expectedRevision: number, valueId: string, decision: Decision): Page {
+  decide(
+    job: string,
+    version: number,
+    expectedRevision: number,
+    valueId: string,
+    decision: Decision,
+    options?: { omitSourceContext?: boolean; omitCandidate?: boolean },
+  ): Page {
     const value = this.read(job, version, expectedRevision).values.find(v => v.id === valueId)
     if (!value) throw Error('Unknown value')
     const valid = validate(value, decision)
     const identity = legacyValueDigest(value)
+    const omitCandidate = options?.omitCandidate === true
+    const omitSourceContext = options?.omitSourceContext === true
     this.q.write(() => {
       const { inputs } = this.current(job, version, expectedRevision)
       const id = randomUUID()
       const nextValRev = this.valueRevision(job, valueId) + 1
-      const included = valid.slot === '[]' && valid.decision.action === 'EDITED' ? 1 : 0
-      const candidate = buildCandidate(id, value, valid.decision, inputs.sourceRevisionId)
+      const included = !omitCandidate && !omitSourceContext && valid.slot === '[]' && valid.decision.action === 'EDITED' ? 1 : 0
+      const candidate = omitCandidate
+        ? null
+        : buildCandidate(id, value, valid.decision, inputs.sourceRevisionId, undefined, { omitSourceContext })
       const now = new Date().toISOString()
       this.q.db.prepare(`INSERT INTO correction(
         project,revision,id,job,version,valueId,valueRevision,slot,digest,decision,included,candidate,createdAt
@@ -367,7 +384,7 @@ export class Reviews {
         identity,
         JSON.stringify(valid.decision),
         included,
-        JSON.stringify(candidate),
+        candidate ? JSON.stringify(candidate) : null,
         now,
       )
     })

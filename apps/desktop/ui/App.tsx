@@ -184,6 +184,10 @@ export function batchJobForSource(sourceIds: readonly string[], jobIds: readonly
  * Preserves a freshly admitted `targetJobId` (or pending newly admitted job before refresh lands)
  * so re-running an extraction never snaps back to the previous render's stale `latestJobId`.
  */
+export function resolveInspectorView(panel: InspectorView, jobId: string): InspectorView {
+  return jobId && panel !== 'history' && panel !== 'compare' ? 'results' : panel
+}
+
 export function resolveViewSelection(
   next: InspectorView,
   context: {
@@ -198,6 +202,9 @@ export function resolveViewSelection(
       panel: resolvedJobId ? 'chat' : 'results',
       jobId: resolvedJobId,
     }
+  }
+  if (next === 'history') {
+    return { panel: next, jobId: context.targetJobId }
   }
   return { panel: next, jobId: undefined }
 }
@@ -348,21 +355,30 @@ export function resolveViewerSource(input: {
   }
 }
 
+export type CompareSourceState = {
+  documentId?: string
+  extractionId: string
+  sourceRevisionId: string | null
+  source: PinnedExtractionSource
+}
+
 export type CompareEvidenceDispatchDeps = {
+  getCurrentDocumentId?: () => string | undefined
   getCurrentDocument: () => ParsedDocument | null
   getCurrentSourceId: () => string | undefined
   getJobSourceRevisionId: (extractionId: string) => string | null
-  getCachedCompareSource: () => { extractionId: string; sourceRevisionId: string | null; source: PinnedExtractionSource } | null
-  setCompareSource: (next: { extractionId: string; sourceRevisionId: string | null; source: PinnedExtractionSource } | null) => void
-  onJump: (anchor: ParsedEvidenceAnchor, link?: ReviewEvidenceLink) => void
+  getCachedCompareSource: () => CompareSourceState | null
+  setCompareSource: (next: CompareSourceState | null) => void
+  onJump: (anchor: ParsedEvidenceAnchor, link?: ReviewEvidenceLink, sourceRevisionId?: string | null) => void
   readPinnedSource: (extractionId: string, signal: AbortSignal) => Promise<PinnedExtractionSource | null>
   abortRef: { current: AbortController | null }
 }
 
 /**
  * Race-safe Compare evidence navigator: always cancels any in-flight historical source fetch
- * BEFORE evaluating the synchronous current-source fast path, and switches the displayed
- * PDF + Markdown revision whenever jumping to evidence from a historical source revision.
+ * BEFORE evaluating the synchronous current-source fast path, requires an explicit current-source
+ * match (never guessing when `currentSource` is omitted on intermediate snapshots), and switches
+ * the displayed PDF + Markdown revision whenever jumping to historical evidence.
  */
 export function dispatchCompareEvidence(
   deps: CompareEvidenceDispatchDeps,
@@ -383,41 +399,62 @@ export function dispatchCompareEvidence(
       : { ...anchor, producer_observations: anchor.producer_observations.filter(occ => occurrenceIds.includes(occ.occurrence_id)) }
   }
 
-  if (!context || context.currentSource !== false) {
+  const targetId = context?.extractionId
+  const currentSourceId = deps.getCurrentSourceId()
+  const targetSourceRevisionId = targetId ? deps.getJobSourceRevisionId(targetId) : null
+  const revisionDisagrees = Boolean(targetSourceRevisionId && currentSourceId && targetSourceRevisionId !== currentSourceId)
+  const revisionMatches = Boolean(targetSourceRevisionId && currentSourceId && targetSourceRevisionId === currentSourceId)
+  const isCurrentSourceMatch =
+    !context
+    || (context.currentSource === true && !revisionDisagrees)
+    || (context.currentSource === undefined && revisionMatches)
+
+  if (isCurrentSourceMatch) {
     const currentAnchor = filterAnchor(deps.getCurrentDocument())
     if (currentAnchor) {
       deps.setCompareSource(null)
-      deps.onJump(currentAnchor, link)
+      deps.onJump(currentAnchor, link, currentSourceId ?? null)
       return
     }
   }
 
-  const targetId = context?.extractionId
   if (!targetId) return
 
+  const originDocumentId = deps.getCurrentDocumentId?.()
   const cached = deps.getCachedCompareSource()
-  if (cached && cached.extractionId === targetId) {
+  if (
+    cached
+    && cached.extractionId === targetId
+    && (!originDocumentId || !cached.documentId || cached.documentId === originDocumentId)
+  ) {
     const cachedAnchor = filterAnchor(cached.source.document)
     if (cachedAnchor) {
-      deps.onJump(cachedAnchor, link)
+      deps.onJump(cachedAnchor, link, cached.sourceRevisionId ?? currentSourceId ?? null)
       return
     }
   }
 
   const controller = new AbortController()
   deps.abortRef.current = controller
-  const sourceRevisionId = deps.getJobSourceRevisionId(targetId)
   void deps.readPinnedSource(targetId, controller.signal).then(loaded => {
     if (controller.signal.aborted || !loaded) return
+    if (originDocumentId && deps.getCurrentDocumentId && deps.getCurrentDocumentId() !== originDocumentId) return
     const historicalAnchor = filterAnchor(loaded.document)
     if (!historicalAnchor) return
-    const currentSourceId = deps.getCurrentSourceId()
-    if (sourceRevisionId && currentSourceId && sourceRevisionId === currentSourceId && context?.currentSource !== false) {
+    const liveSourceId = deps.getCurrentSourceId()
+    const matchesLive = Boolean(targetSourceRevisionId && liveSourceId && targetSourceRevisionId === liveSourceId && context?.currentSource !== false)
+    if (matchesLive) {
       deps.setCompareSource(null)
+      deps.onJump(historicalAnchor, link, liveSourceId ?? null)
     } else {
-      deps.setCompareSource({ extractionId: targetId, sourceRevisionId, source: loaded })
+      deps.setCompareSource({
+        ...(originDocumentId ? { documentId: originDocumentId } : {}),
+        extractionId: targetId,
+        sourceRevisionId: targetSourceRevisionId,
+        source: loaded,
+      })
+      deps.onJump(historicalAnchor, link, targetSourceRevisionId ?? liveSourceId ?? null)
     }
-    deps.onJump(historicalAnchor, link)
   }, () => {})
 }
 
@@ -955,7 +992,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   const { data, work, refresh } = useSession()
   const { jobs, schemas, sources, preparation } = data
   const [panel, setPanel] = useState<InspectorView>('chat')
-  const view: InspectorView = jobId ? 'results' : panel
+  const view: InspectorView = resolveInspectorView(panel, jobId)
   const currentViewRef = useRef<InspectorView>(view)
   currentViewRef.current = view
   const boardNavGenRef = useRef(0)
@@ -1074,7 +1111,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   useEffect(() => () => { stopDialogResolveRef.current?.(false) }, [])
   const [baseParsedSource, setBaseParsedSource] = useState<{ id: string; source: PinnedExtractionSource | null } | null>(null)
   const [pinnedParsedSource, setPinnedParsedSource] = useState<{ extractionId: string; source: PinnedExtractionSource } | null>(null)
-  const [compareSource, setCompareSource] = useState<{ extractionId: string; sourceRevisionId: string | null; source: PinnedExtractionSource } | null>(null)
+  const [compareSource, setCompareSource] = useState<CompareSourceState | null>(null)
   const [evidenceRequest, setEvidenceRequest] = useState<EvidenceJumpRequest | null>(null)
   const evidenceJumpSeqRef = useRef(0)
   const compareSourceAbortRef = useRef<AbortController | null>(null)
@@ -1127,19 +1164,29 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     })
   }, [])
 
+  // Unconditionally drop historical Compare source & abort in-flight requests whenever the
+  // active document changes (even while Compare remains active) or when leaving Compare view.
+  useEffect(() => {
+    compareSourceAbortRef.current?.abort()
+    compareSourceAbortRef.current = null
+    setCompareSource(null)
+  }, [documentId])
   useEffect(() => {
     if (view !== 'compare') {
       compareSourceAbortRef.current?.abort()
       compareSourceAbortRef.current = null
       setCompareSource(null)
     }
-  }, [view, documentId])
+  }, [view])
 
   const activePinnedSource = pinnedParsedSource && pinnedParsedSource.extractionId === shownId
     ? pinnedParsedSource.source
     : null
   const activeBaseSource = baseParsedSource && baseParsedSource.id === source?.id
     ? baseParsedSource.source
+    : null
+  const activeCompareSource = compareSource && (!compareSource.documentId || compareSource.documentId === source?.documentId)
+    ? compareSource
     : null
   const pdfId = resolveDisplayedSourceRevisionId(view, source, job)
   const activeBaseDocument = activeBaseSource?.document ?? null
@@ -1150,20 +1197,30 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     shownJobId: shownId,
     baseSource: baseParsedSource,
     pinnedSource: pinnedParsedSource,
-    compareSource,
+    compareSource: activeCompareSource,
   })
 
-  const compareSourceRef = useRef(compareSource)
-  useLayoutEffect(() => { compareSourceRef.current = compareSource }, [compareSource])
+  const compareSourceRef = useRef(activeCompareSource)
+  useLayoutEffect(() => { compareSourceRef.current = activeCompareSource }, [activeCompareSource])
   const jobsRef = useRef(jobs)
   useLayoutEffect(() => { jobsRef.current = jobs }, [jobs])
+  const currentDocumentIdRef = useRef(source?.documentId)
+  useLayoutEffect(() => { currentDocumentIdRef.current = source?.documentId }, [source?.documentId])
   const currentSourceIdRef = useRef(source?.id)
   useLayoutEffect(() => { currentSourceIdRef.current = source?.id }, [source?.id])
   const activeBaseDocumentRef = useRef(activeBaseDocument)
   useLayoutEffect(() => { activeBaseDocumentRef.current = activeBaseDocument }, [activeBaseDocument])
+  const viewerPdfIdRef = useRef(viewerSource.pdfId)
+  useLayoutEffect(() => { viewerPdfIdRef.current = viewerSource.pdfId }, [viewerSource.pdfId])
 
   const handleSelectEvidence = useCallback((anchor: ParsedEvidenceAnchor, link?: EvidenceLink) => {
-    setEvidenceRequest({ seq: ++evidenceJumpSeqRef.current, anchor, link, compare: false })
+    setEvidenceRequest({
+      seq: ++evidenceJumpSeqRef.current,
+      anchor,
+      link,
+      compare: false,
+      sourceRevisionId: viewerPdfIdRef.current ?? null,
+    })
   }, [])
 
   const handleCompareEvidence = useCallback((
@@ -1174,13 +1231,20 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   ) => {
     dispatchCompareEvidence(
       {
+        getCurrentDocumentId: () => currentDocumentIdRef.current,
         getCurrentDocument: () => activeBaseDocumentRef.current,
         getCurrentSourceId: () => currentSourceIdRef.current,
         getJobSourceRevisionId: targetId => jobsRef.current.find(j => j.id === targetId)?.inputs.sourceRevisionId ?? null,
         getCachedCompareSource: () => compareSourceRef.current,
         setCompareSource,
-        onJump: (anchor, targetLink) => {
-          setEvidenceRequest({ seq: ++evidenceJumpSeqRef.current, anchor, link: targetLink, compare: true })
+        onJump: (anchor, targetLink, resolvedSourceRevisionId) => {
+          setEvidenceRequest({
+            seq: ++evidenceJumpSeqRef.current,
+            anchor,
+            link: targetLink,
+            compare: true,
+            sourceRevisionId: resolvedSourceRevisionId ?? null,
+          })
         },
         readPinnedSource: (targetId, signal) => readDesktopParsedDocument(targetId, signal),
         abortRef: compareSourceAbortRef,
@@ -1225,7 +1289,10 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       sources,
       schemas,
       guardNavigation: guardNavigation ?? (fn => fn()),
-      commitSelect: (nextDocId, nextJobId) => (commitSelect ?? select)(nextDocId, nextJobId),
+      commitSelect: (nextDocId, nextJobId) => {
+        setPanel('chat')
+        ;(commitSelect ?? select)(nextDocId, nextJobId)
+      },
       onSelectSchema: selectSchema,
     })
   }

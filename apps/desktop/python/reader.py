@@ -123,6 +123,7 @@ class Publication:
     def __init__(self, inputs, *, effective_options=None, pdf=None, passages=None, place_cache=None,
                  adopted_snapshot=None, reprocess_value_ids=()):
         self.attempt = inputs["selectionId"]
+        self._source_revision = inputs["sourceRevisionId"]
         self.pdf = pdf
         self.passages = passages
         self.place_cache = place_cache if place_cache is not None else {}
@@ -150,18 +151,70 @@ class Publication:
         }
         if hist_cov.get("historicalProposals"):
             self.coverage["historicalProposals"] = deepcopy(hist_cov["historicalProposals"])
-        self.display_record_scopes: dict[str, object] = {}
-        if isinstance(adopted_snapshot, dict):
-            for k, v in (adopted_snapshot.get("recordScopes") or {}).items():
-                self.display_record_scopes[str(k)] = deepcopy(v)
+        adopted_scopes = (
+            adopted_snapshot.get("recordScopes")
+            if isinstance(adopted_snapshot, dict) and isinstance(adopted_snapshot.get("recordScopes"), dict)
+            else {}
+        )
+        self._adopted_gap_scopes: dict[str, object] = {
+            str(k): deepcopy(v) for k, v in adopted_scopes.items() if v is not None
+        }
+        self._retained_by_rid: dict[str, tuple[int, object]] = {}
+        self._retained_record_scopes: dict[str, object] = {}
         if hist_snapshot and inputs["schema"].get("recordScope") == "records":
             hist_ords = retained.historical_catalog_ordinals(hist_snapshot)
-            hist_scopes = retained.historical_catalog_scopes(inputs["sourceRevisionId"], hist_snapshot)
+            hist_scopes = retained.historical_catalog_scopes(self._source_revision, hist_snapshot)
+            adopted_by_rid = {
+                retained.record_identity(self._source_revision, sc): sc
+                for sc in adopted_scopes.values()
+                if sc is not None
+            }
             for rid, ordinal in hist_ords.items():
-                if rid in hist_scopes:
-                    self.display_record_scopes.setdefault(str(ordinal), deepcopy(hist_scopes[rid]))
+                scope = hist_scopes.get(rid)
+                if scope is None:
+                    scope = adopted_by_rid.get(rid)
+                if scope is not None:
+                    copied = deepcopy(scope)
+                    self._retained_by_rid[rid] = (ordinal, copied)
+                    self._retained_record_scopes[str(ordinal)] = copied
+        self.display_record_scopes: dict[str, object] = deepcopy(self._retained_record_scopes)
         if self.display_record_scopes:
-            self.state["recordScopes"] = dict(self.display_record_scopes)
+            self.state["recordScopes"] = deepcopy(self.display_record_scopes)
+
+    def reconcile_catalog_display_units(self, scopes: list) -> list[tuple[int, object, int | None]]:
+        """Reconcile current-attempt Catalog entry scopes against retained historical records
+        without overwriting any retained record's ordinal, scope, or recordId."""
+        hist_snapshot = self.historical.get("snapshot")
+        by_rid: dict[str, tuple[int, object, int | None]] = {
+            rid: (ordinal, deepcopy(scope), None)
+            for rid, (ordinal, scope) in self._retained_by_rid.items()
+        }
+        targets = (
+            retained.allocate_catalog_ordinals(self._source_revision, scopes, hist_snapshot)
+            if hist_snapshot
+            else list(range(len(scopes)))
+        )
+        for idx, (target, scope) in enumerate(zip(targets, scopes, strict=True)):
+            rid = retained.record_identity(self._source_revision, scope)
+            entry_ord = idx if idx != target else None
+            by_rid[rid] = (target, scope, entry_ord)
+        return sorted(by_rid.values(), key=lambda item: item[0])
+
+    def _planned_from_units(self, units: list[dict]) -> list[dict]:
+        planned = [
+            {
+                "ordinal": u["ordinal"],
+                "scope": u["scope"],
+                **({"entryOrdinal": u["entryOrdinal"]} if "entryOrdinal" in u else {}),
+            }
+            for u in units
+        ]
+        present = {str(u["ordinal"]) for u in planned}
+        for ord_str, retained_scope in self._retained_record_scopes.items():
+            if ord_str not in present and ord_str.isdigit():
+                planned.append({"ordinal": int(ord_str), "scope": deepcopy(retained_scope)})
+        planned.sort(key=lambda u: u["ordinal"])
+        return planned
 
     def _place_unplaced(self, values: list[dict]) -> None:
         if self.pdf is None or not self.passages or not values:
@@ -226,35 +279,21 @@ class Publication:
             if self.coverage["recordScope"] == "records":
                 if stage == "unified-records":
                     self.records_final = True
-                    self.planned_units = [
-                        {
-                            "ordinal": u["ordinal"],
-                            "scope": u["scope"],
-                            **({"entryOrdinal": u["entryOrdinal"]} if "entryOrdinal" in u else {}),
-                        }
-                        for u in units
-                    ]
-                    self.state["recordScopes"] = {str(u["ordinal"]): u["scope"] for u in units}
-                    for u in units:
-                        self.display_record_scopes[str(u["ordinal"])] = u["scope"]
+                    planned = self._planned_from_units(units)
+                    self.planned_units = planned
+                    self.display_record_scopes = {str(u["ordinal"]): u["scope"] for u in planned}
+                    self.state["recordScopes"] = dict(self.display_record_scopes)
                 elif isinstance(stage, str) and stage.startswith("unified-prefix:"):
+                    planned = self._planned_from_units(units)
                     if not self.records_final:
-                        self.planned_units = [
-                            {
-                                "ordinal": u["ordinal"],
-                                "scope": u["scope"],
-                                **({"entryOrdinal": u["entryOrdinal"]} if "entryOrdinal" in u else {}),
-                            }
-                            for u in units
-                        ]
-                    for u in units:
-                        self.display_record_scopes[str(u["ordinal"])] = u["scope"]
-                    if units:
-                        self.state["recordScopes"] = {str(u["ordinal"]): u["scope"] for u in units}
+                        self.planned_units = planned
+                    self.display_record_scopes = {str(u["ordinal"]): u["scope"] for u in planned}
+                    if planned:
+                        self.state["recordScopes"] = dict(self.display_record_scopes)
                 elif units:
-                    self.state["recordScopes"] = {str(u["ordinal"]): u["scope"] for u in units}
-                    for u in units:
-                        self.display_record_scopes[str(u["ordinal"])] = u["scope"]
+                    planned = self._planned_from_units(units)
+                    self.display_record_scopes = {str(u["ordinal"]): u["scope"] for u in planned}
+                    self.state["recordScopes"] = dict(self.display_record_scopes)
             return {"digest": digest(manifest), "units": units}
         if operation != "publish_snapshot":
             raise ValueError("unexpected_publication")
@@ -278,9 +317,26 @@ class Publication:
             self.coverage["diagnostics"] = {k: result[k] for k in ("strategy", "issues", "proposed") if k in result}
         self.coverage.update(processingComplete=complete, incomplete=not complete)
         values = list(self.values.values())
-        scopes = dict(self.display_record_scopes or self.state.get("recordScopes", {}))
-        if self.coverage["recordScope"] == "document" and (values or result is not None):
-            scopes = {"0": "document"}
+        if self.coverage["recordScope"] == "document":
+            scopes = {"0": "document"} if (values or result is not None) else {}
+        else:
+            scopes = dict(self.display_record_scopes)
+            max_value_index = max(
+                (
+                    value["path"][1]
+                    for value in values
+                    if value.get("lineage") != ["native-empty-reconciled"]
+                    and not value["node"].get("valueSource")
+                    and isinstance(value.get("path"), list)
+                    and len(value["path"]) >= 2
+                    and isinstance(value["path"][1], int)
+                ),
+                default=-1,
+            )
+            for idx in range(max_value_index):
+                key = str(idx)
+                if key not in scopes and key in self._adopted_gap_scopes:
+                    scopes[key] = deepcopy(self._adopted_gap_scopes[key])
         max_index = max(
             [int(k) for k in scopes if str(k).isdigit()]
             + [
@@ -329,7 +385,17 @@ class Replay(CapturePlanner):
         ))
         self.binding = _replay_binding(inputs, source_digest)
         self.answered = answered
-        self.prior_answers = prior_answers if isinstance(prior_answers, dict) else {}
+        # Never reuse truncated (`finish: "length"`) replies from prior selections:
+        # unrecovered truncation eviction only clears the current selection's `answered` map.
+        self.prior_answers = (
+            {
+                k: v
+                for k, v in prior_answers.items()
+                if not (isinstance(v, dict) and v.get("finish") == "length")
+            }
+            if isinstance(prior_answers, dict)
+            else {}
+        )
         self.guidance = _normalize_guidance(guidance)
         self.guidance_digest = digest(self.guidance)
         self.unit_cache = unit_cache if unit_cache is not None else {}
@@ -479,6 +545,11 @@ class Replay(CapturePlanner):
             return True
         return False
 
+    def plan_records(self, stage, scopes, *, partial=False, display_units=None):
+        if display_units is None and self._record_scope == "records" and self.historical.get("snapshot"):
+            display_units = self.lease.reconcile_catalog_display_units(scopes)
+        return super().plan_records(stage, scopes, partial=partial, display_units=display_units)
+
     def complete(self, chat, *, stage, record, system, user, schema, max_tokens=None, counter=None,
                  minimum_reply_tokens=None, unit=None, page=None, source_only=False):
         counter = counter or self.budget
@@ -508,8 +579,10 @@ class Replay(CapturePlanner):
         elif unit_key in self.prior_answers and not self._bypasses_prior_answers(
             stage=stage, record=record, unit=unit,
         ):
-            reply = self.prior_answers[unit_key]
-            has_reply = True
+            prior_reply = self.prior_answers[unit_key]
+            if not (isinstance(prior_reply, dict) and prior_reply.get("finish") == "length"):
+                reply = prior_reply
+                has_reply = True
         if has_reply:
             counted = cached["counted"] if cached is not None else base_counted
             max_out = cached["request"]["max_tokens"] if cached is not None else base_request["max_tokens"]
@@ -551,10 +624,18 @@ class Replay(CapturePlanner):
 
         use_guidance = stage != "discovery" and not source_only
         cache_guidance = self.guidance_digest if use_guidance else None
-        if cached is not None and cached.get("guidance") == cache_guidance:
+        if cached is not None and cached.get("guidance") == cache_guidance and "promptDigest" in cached:
             final_request = cached["request"]
+            final_counted = cached["counted"]
+            prompt_digest = cached["promptDigest"]
+            examples = cached.get("examples", [])
+            omissions = (
+                cached.get("omissions", [])
+                if use_guidance
+                else [{"id": revision["id"], "reason": "stage"} for revision in self.guidance]
+            )
         elif use_guidance and self.guidance:
-            examples, _ = self._feedback(self.guidance, system, user, schema, min_reply, counter)
+            examples, omissions = self._feedback(self.guidance, system, user, schema, min_reply, counter)
             if examples:
                 guided_system = system + self._guidance(examples)
                 final_counted = counter.request_tokens(guided_system, user, schema)
@@ -569,20 +650,56 @@ class Replay(CapturePlanner):
             else:
                 final_counted = base_counted
                 final_request = base_request
+            prompt_digest = digest({
+                "system": final_request["system"],
+                "user": final_request["user"],
+                "schema": final_request["schema"],
+                "max_tokens": final_request["max_tokens"],
+            })
             self.unit_cache[unit_key] = {
                 "request": final_request,
                 "counted": final_counted,
                 "guidance": cache_guidance,
+                "promptDigest": prompt_digest,
+                "examples": examples,
+                "omissions": omissions,
             }
         else:
             final_request = base_request
+            final_counted = base_counted
+            examples = []
+            omissions = (
+                [{"id": revision["id"], "reason": "stage"} for revision in self.guidance]
+                if not use_guidance and self.guidance
+                else []
+            )
+            prompt_digest = digest({
+                "system": final_request["system"],
+                "user": final_request["user"],
+                "schema": final_request["schema"],
+                "max_tokens": final_request["max_tokens"],
+            })
             self.unit_cache[unit_key] = {
                 "request": final_request,
-                "counted": base_counted,
+                "counted": final_counted,
                 "guidance": cache_guidance,
+                "promptDigest": prompt_digest,
+                "examples": examples,
+                "omissions": omissions,
             }
 
-        pending_entry = {"key": unit_key, **final_request}
+        pending_entry = {
+            "key": unit_key,
+            "promptDigest": prompt_digest,
+            **final_request,
+            "guidanceExamples": examples,
+            "guidanceOmissions": omissions,
+            "budget": {
+                "counted": final_counted,
+                "context": counter.context_tokens,
+                "reserve": final_request["max_tokens"],
+            },
+        }
         if self._record_scope == "records" and stage not in ("discovery", "document") and type(record) is int and record >= 0:
             pending_entry["entryOrdinal"] = record
         self.pending[unit_key] = pending_entry

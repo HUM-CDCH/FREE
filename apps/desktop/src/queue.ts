@@ -57,6 +57,19 @@ export type DurableCommandResult = {
   pendingResume: boolean
 }
 type Value = { id: string; selectionId: string; lineage?: unknown; [key: string]: unknown }
+export type StoredAnswer = {
+  text: string
+  inputTokens: number
+  outputTokens: number
+  finish?: 'length'
+  promptDigest?: string
+  stage?: string
+  request?: {
+    examples: unknown[]
+    omissions: unknown[]
+    budget: unknown
+  }
+}
 export type Packet = {
   snapshot: {
     values: Value[]
@@ -64,7 +77,7 @@ export type Packet = {
     coverage: { processingComplete: boolean; openWriteErrors?: unknown[]; pendingListRanges?: unknown[]; [key: string]: unknown }
     [key: string]: unknown
   }
-  answers: Record<string, { text: string; inputTokens: number; outputTokens: number; finish?: 'length' }>
+  answers: Record<string, StoredAnswer>
 }
 type Hook = (point: 'admit' | 'snapshot' | 'commit') => void
 
@@ -660,7 +673,7 @@ export class Queue {
     })
   }
 
-  /** Merge committed answers across ALL prior selections up to `upToVersion` (newest answer per key wins). */
+  /** Merge committed non-truncated answers across ALL prior selections up to `upToVersion` (newest answer per key wins). */
   allPriorAnswers(id: string, upToVersion: number): Packet['answers'] {
     if (upToVersion <= 0) return {}
     const rows = this.db
@@ -675,7 +688,11 @@ export class Queue {
     for (const row of rows) {
       const packet = this.latest(id, Number(row.ver))
       if (!packet) continue
-      Object.assign(merged, packet.answers)
+      for (const [key, answer] of Object.entries(packet.answers)) {
+        // Never reuse unrecovered truncated (`finish: 'length'`) replies across selections (#5).
+        if (answer?.finish === 'length') continue
+        merged[key] = answer
+      }
     }
     return merged
   }

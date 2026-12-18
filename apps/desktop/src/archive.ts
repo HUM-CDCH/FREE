@@ -1804,8 +1804,15 @@ function upgradeQueueAndReviewsToV5(db: DatabaseSync, now: string): void {
       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,?)`)
       const valRevByKey = new Map<string, number>()
       // Fold legacy v4 single-cell rows into canonical v5 `__cells__` snapshots with explicit `approvedCells`
-      // so Studio whole-value Undo never misclassifies migrated cell decisions as whole-value rows (#12).
-      const cellStateByCut = new Map<string, { approved: Map<string, ResultPath>; edited: Map<string, CellEdit> }>()
+      // and carry cumulative cell state across snapshots while the underlying table digest is unchanged (#4, #12).
+      const cellStateByValue = new Map<
+        string,
+        {
+          digest: string
+          approved: Map<string, ResultPath>
+          edited: Map<string, { relPath: ResultPath; value: CellEdit['value'] }>
+        }
+      >()
       const corrections = db.prepare('SELECT * FROM temp._mig_correction ORDER BY revision ASC, _rowid ASC').all()
       for (let i = 0; i < corrections.length; i++) {
         const r = corrections[i]!
@@ -1813,18 +1820,18 @@ function upgradeQueueAndReviewsToV5(db: DatabaseSync, now: string): void {
         const ver = Number(r.version)
         const valueId = String(r.valueId)
         const rawSlot = String(r.slot)
+        const rowDigest = String(r.digest)
         const key = `${jobId}\0${valueId}`
-        const cutKey = `${jobId}\0${ver}\0${valueId}`
         const valRev = (valRevByKey.get(key) ?? 0) + 1
         valRevByKey.set(key, valRev)
-        let included = 0
+        // Migrated v4 rows have candidate = NULL and cannot supply guidance, so included MUST stay 0 (#19).
+        const included = 0
         let outSlot = rawSlot
         let outDecision = String(r.decision)
         if (rawSlot === '[]') {
           try {
-            const parsed = JSON.parse(outDecision) as { action?: unknown; included?: unknown }
-            if (parsed.action === 'EDITED' && parsed.included !== false) included = 1
-            if (parsed.action !== 'APPROVED') cellStateByCut.delete(cutKey)
+            const parsed = JSON.parse(outDecision) as { action?: unknown }
+            if (parsed.action !== 'APPROVED') cellStateByValue.delete(key)
           } catch { /* ignore */ }
         } else if (rawSlot !== CELLS_SLOT) {
           outSlot = CELLS_SLOT
@@ -1835,26 +1842,31 @@ function upgradeQueueAndReviewsToV5(db: DatabaseSync, now: string): void {
               value?: CellEdit['value']
             }
             const value = loadValuesAt(jobId, ver)?.get(valueId)
-            const matchesValue = value !== undefined && String(r.digest) === legacyValueDigest(value)
+            const matchesValue = value !== undefined && rowDigest === legacyValueDigest(value)
             if (matchesValue && value) {
-              let state = cellStateByCut.get(cutKey)
-              if (!state) {
-                state = { approved: new Map(), edited: new Map() }
-                cellStateByCut.set(cutKey, state)
+              let state = cellStateByValue.get(key)
+              if (!state || state.digest !== rowDigest) {
+                state = { digest: rowDigest, approved: new Map(), edited: new Map() }
+                cellStateByValue.set(key, state)
               }
-              const fullPath: ResultPath = [...value.path, ...(JSON.parse(rawSlot) as ResultPath)]
+              const relPath = JSON.parse(rawSlot) as ResultPath
               if (parsed.action === 'PENDING') {
                 state.approved.delete(rawSlot)
                 state.edited.delete(rawSlot)
               } else if (parsed.action === 'APPROVED') {
                 state.edited.delete(rawSlot)
-                state.approved.set(rawSlot, fullPath)
+                state.approved.set(rawSlot, relPath)
               } else if (parsed.action === 'EDITED' && parsed.value !== undefined) {
                 state.approved.delete(rawSlot)
-                state.edited.set(rawSlot, { path: fullPath, value: parsed.value })
+                state.edited.set(rawSlot, { relPath, value: parsed.value })
               }
-              const approvedCells = [...state.approved.values()]
-              const editedCells = [...state.edited.values()]
+              const approvedCells = [...state.approved.values()].map(
+                rel => [...value.path, ...rel] as ResultPath,
+              )
+              const editedCells: CellEdit[] = [...state.edited.values()].map(({ relPath: rel, value: cellVal }) => ({
+                path: [...value.path, ...rel] as ResultPath,
+                value: cellVal,
+              }))
               const cells = tableCellReview(value)
               const complete = cells.wholeValue && approvedCells.length + editedCells.length === cells.paths.length
               outDecision = JSON.stringify({

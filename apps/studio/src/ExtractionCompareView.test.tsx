@@ -559,4 +559,115 @@ describe('ExtractionCompareView', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Too many rows for Excel.')
     expect(screen.getByRole('heading', { name: 'Export comparison' })).toBeVisible()
   })
+
+  it('inherits parent sourceRevision metadata on intermediate snapshots and preserves snapshotVersion on Open in Results / Review field (#6, #16)', async () => {
+    const snap1Page: DurablePage = {
+      ...makePage('ext-hist', 'rev-3', [
+        makeValue('f-author', 'author', 'G. Rossi', {
+          links: [
+            {
+              resultPath: ['document', 'author'],
+              evidenceAnchorId: 'a_p1_s0',
+              precision: 'segment',
+              verbatim: true,
+            },
+          ],
+        }),
+      ]),
+      snapshotVersion: 1,
+      feedbackVersion: 2,
+    }
+    const snap2Page: DurablePage = {
+      ...makePage('ext-hist', 'rev-3', [
+        makeValue('f-author', 'author', 'Giovanni Rossi'),
+      ]),
+      snapshotVersion: 2,
+      feedbackVersion: 5,
+    }
+    vi.spyOn(durableApi, 'readDocumentHistory').mockResolvedValue({
+      truncated: false,
+      extractions: [
+        {
+          extractionId: 'ext-hist',
+          createdAt: '2026-12-01T10:00:00Z',
+          status: 'COMPLETED',
+          strategy: 'ARTICLE',
+          sourceRevisionNumber: 1,
+          currentSource: false,
+          batchExtractionId: null,
+          schemaRevisions: [{ schemaRevisionId: 'rev-3', revisionNumber: 3 }],
+          pendingSchemaRevision: null,
+          finalizations: [],
+        },
+      ],
+    })
+    vi.spyOn(durableApi, 'readDurableHistorySummary').mockResolvedValue({
+      selections: [],
+      finalizations: [],
+      snapshots: [
+        { id: 's1', version: 1, valueCount: 1 },
+        { id: 's2', version: 2, valueCount: 1 },
+      ],
+    } as never)
+    vi.spyOn(durableApi, 'readValues').mockImplementation(async (_id, query) =>
+      Number((query as { snapshotVersion?: number }).snapshotVersion) === 1 ? snap1Page : snap2Page,
+    )
+    vi.spyOn(schemaRevisionsApi, 'listSchemaRevisions').mockResolvedValue([
+      {
+        schemaRevisionId: 'rev-3',
+        extractionSchemaId: 'schema-1',
+        revisionNumber: 3,
+        origin: 'researcher-edit',
+        createdAt: '2026-12-01T09:00:00Z',
+        stabilisedAt: null,
+        recordScope: 'document',
+        summary: 'Initial',
+      },
+    ])
+    vi.spyOn(schemaRevisionsApi, 'getSchemaRevision').mockResolvedValue(rev3)
+
+    const onSelectEvidence = vi.fn()
+    const onOpenTarget = vi.fn()
+    const onReviewField = vi.fn()
+
+    render(
+      <ExtractionCompareView
+        projectContextId="proj-1"
+        sourceDocumentId="doc-1"
+        sourceDocumentName="Pamphlet.pdf"
+        extractionSchemaId="schema-1"
+        shownExtractionId="ext-hist"
+        request={{
+          mode: 'runs',
+          baselineKey: 'ext-hist@s2:f0',
+          targetKey: 'ext-hist@s1:f0',
+        }}
+        onSelectEvidence={onSelectEvidence}
+        onOpenTarget={onOpenTarget}
+        onReviewField={onReviewField}
+      />,
+    )
+
+    // Wait for intermediate snapshot diff to render.
+    expect(await screen.findByText(/1 of 2 fields changed/i)).toBeVisible()
+
+    // #6: Clicking evidence from intermediate snapshot 1 passes inherited currentSource: false!
+    const sourceBtn = await screen.findByRole('button', { name: /Highlight .* evidence in document/i })
+    fireEvent.click(sourceBtn)
+    expect(onSelectEvidence).toHaveBeenCalledWith(
+      'a_p1_s0',
+      undefined,
+      expect.anything(),
+      expect.objectContaining({ extractionId: 'ext-hist', currentSource: false }),
+    )
+
+    // #16: Clicking Open in Results preserves snapshotVersion 1 + feedbackVersion 2 (never undefined)!
+    fireEvent.click(screen.getByRole('button', { name: 'Open in Results' }))
+    expect(onOpenTarget).toHaveBeenCalledWith('ext-hist', { snapshotVersion: 1, feedbackVersion: 2 })
+
+    // #16: Expanding row and clicking Review field preserves snapshotVersion 1 + feedbackVersion 2!
+    fireEvent.click(screen.getByRole('button', { name: /author/i, expanded: false }))
+    fireEvent.click(await screen.findByRole('button', { name: /Review in Results/i }))
+    expect(onReviewField).toHaveBeenCalledWith('ext-hist', 'v-f-author', { snapshotVersion: 1, feedbackVersion: 2 })
+  })
 })

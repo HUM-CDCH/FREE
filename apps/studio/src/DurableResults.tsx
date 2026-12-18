@@ -9,7 +9,7 @@ import type { PinnedExtractionSource, DurableReviewProgress } from './durableExt
 import { useDurableApi, type DurableResultsFlushHandle } from './durableApi'
 import { ApiRequestError } from './api'
 import { transientReadError, useDurableReading, type DurableReader, type UnconfirmedCellChange } from './durableReader'
-import { durableReviewMachine, reviewRevision, type ReviewAcknowledgement } from './durableReviewMachine'
+import { durableReviewMachine, reviewRevision, type ReviewAcknowledgement, type ReviewMachineApi } from './durableReviewMachine'
 import Button from './ui/Button'
 import ModalDialog from './ui/ModalDialog'
 import { DurableInputs } from './DurableInputs'
@@ -50,8 +50,8 @@ const linkClass='cursor-pointer text-accent underline'
 /** Admitted work whose lifecycle can still change without a researcher's command. */
 const ACTIVE:ReadonlySet<string>=new Set(['QUEUED','RUNNING','PAUSING','STOPPING'])
 
-function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersion,document,recordLabel,newer=false,foreign=false,onFirstSource,onSaved,onSaveStart,onSaveEnd,onWholeSaveStart,onWholeSaveEnd,onTrackSave,onSaveError,onClearSaveError,onClose,focus,onNext,onPrevious,onGo,queue,valuesLeft,sameSnapshot,blocked,keyboardRoot,headerSlot,menuOpen,detailsOpen,exportOpen,onCloseOverlay,readOnly=false,locked=false,isLockedNow,onOpenSavedCorrection,part,pick:parts,onCellSaved,onCellReload,drafts,order,notice,onKeep,occurrence}:{
-  id:string;value:Value;snapshotVersion:number;document:ParsedDocument|null;recordLabel:string;onSaved:(acknowledgement:ReviewAcknowledgement)=>void;onSaveStart:()=>void;onSaveEnd:()=>void;onWholeSaveStart:()=>void;onWholeSaveEnd:(error:string|null)=>void;onTrackSave:<T>(run:()=>Promise<T>)=>Promise<T>;onSaveError:(message:string)=>void;onClearSaveError:()=>void;onClose:()=>void;
+function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersion,document,recordLabel,newer=false,foreign=false,onFirstSource,onSaved,onSaveStart,onSaveEnd,onWholeSaveStart,onWholeSaveEnd,onWholeSaveDetach,onTrackSave,onSaveError,onClearSaveError,onClose,focus,onNext,onPrevious,onGo,queue,valuesLeft,sameSnapshot,blocked,keyboardRoot,headerSlot,menuOpen,detailsOpen,exportOpen,onCloseOverlay,readOnly=false,locked=false,isLockedNow,onOpenSavedCorrection,reviewApi,part,pick:parts,onCellSaved,onCellReload,drafts,order,notice,onKeep,occurrence}:{
+  id:string;value:Value;snapshotVersion:number;document:ParsedDocument|null;recordLabel:string;onSaved:(acknowledgement:ReviewAcknowledgement)=>void;onSaveStart:()=>void;onSaveEnd:()=>void;onWholeSaveStart:()=>void;onWholeSaveEnd:(error:string|null)=>void;onWholeSaveDetach:()=>void;onTrackSave:<T>(run:()=>Promise<T>)=>Promise<T>;onSaveError:(message:string)=>void;onClearSaveError:()=>void;onClose:()=>void;
   /** Shared list and one-by-one order. */
   order?:{priority:boolean;onToggle:()=>void};notice?:ReviewMove|null;onKeep?:(reason:string)=>void;
   /** The results shown now hold another version of this value; the open review stays on its own. */
@@ -66,6 +66,8 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   locked?:boolean;isLockedNow?:()=>boolean;
   /** Optional host handler for opening an earlier correction without browser URL navigation. */
   onOpenSavedCorrection?:(correction:SavedCorrectionLink)=>void;
+  /** Results-level tracked API wrapper so in-flight whole-value saves survive row unmount. */
+  reviewApi:ReviewMachineApi;
 
   keyboardRoot:RefObject<HTMLDivElement|null>;headerSlot?:HTMLElement|null;
   menuOpen:boolean;detailsOpen:boolean;exportOpen:boolean;onCloseOverlay:(overlay:'menu'|'drawer'|'dialog')=>void;
@@ -82,7 +84,7 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   /** Opens this value's history across the document's Extractions. */
 }) {
   const api=useDurableApi()
-  const [state,send]=useMachine(durableReviewMachine,{input:{extractionId:id,value,snapshotVersion,api}})
+  const [state,send]=useMachine(durableReviewMachine,{input:{extractionId:id,value,snapshotVersion,api:reviewApi}})
   const [editing,setEditing]=useState(false)
   const [savingCell,setSavingCell]=useState(false)
   const [cellError,setCellError]=useState<string|null>(null)
@@ -112,9 +114,11 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   useEffect(()=>()=>{
     if(wholeSavingRef.current){
       wholeSavingRef.current=false
-      onWholeSaveEnd(null)
+      // Detach only the row-level bridge promise; any real saveCorrection promise stays tracked
+      // at the DurableResults level until it settles (and surfaces late failures there).
+      onWholeSaveDetach()
     }
-  },[onWholeSaveEnd])
+  },[onWholeSaveDetach])
   // A newer revision read for this value (another view saved it): the review goes on from it. Sent again after each
   // transition, since a save in flight ignores it. Not while the whole value is being edited: that save replaces the
   // whole field, so it keeps the revision its text was typed against and the server refuses it (the compare panel).
@@ -521,11 +525,21 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       active.resolve()
     }
   },[])
+  const onWholeSaveDetach=useCallback(()=>{
+    const active=flushStateRef.current.wholeSave
+    if(active){
+      flushStateRef.current.wholeSave=null
+      flushStateRef.current.inFlight.delete(active.promise)
+      active.resolve()
+    }
+  },[])
   const setFlushError=useCallback((message:string)=>{
     flushStateRef.current.lastError=message
   },[])
   const clearFlushError=useCallback(()=>{
-    flushStateRef.current.lastError=null
+    if(flushStateRef.current.inFlight.size===0){
+      flushStateRef.current.lastError=null
+    }
   },[])
   const trackSave=useCallback(<T,>(run:()=>Promise<T>):Promise<T>=>{
     flushStateRef.current.lastError=null
@@ -535,6 +549,14 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     flushStateRef.current.inFlight.add(tracked)
     return tracked
   },[])
+  const mountedRef=useRef(true)
+  useEffect(()=>{
+    mountedRef.current=true
+    return()=>{mountedRef.current=false}
+  },[])
+  const openReviewValueIdRef=useRef<string|null>(null)
+  const readerRef=useRef(reader)
+  useLayoutEffect(()=>{readerRef.current=reader},[reader])
   const flushReview=useCallback(async()=>{
     while(flushStateRef.current.inFlight.size>0){
       await Promise.allSettled([...flushStateRef.current.inFlight])
@@ -594,6 +616,12 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   // While the inputs editor is open: the version of the editing acknowledgement that opened it, which fences its Save.
   const [editing,setEditing]=useState<number|null>(null)
   const [reprocess,setReprocess]=useState<Set<string>>(()=>new Set()),[notice,setNotice]=useState<string|null>(null)
+  const pendingSelectionId=state?.pendingSelection?.id??null
+  const [reprocessOwner,setReprocessOwner]=useState<string|null>(pendingSelectionId)
+  if(reprocessOwner!==pendingSelectionId){
+    setReprocessOwner(pendingSelectionId)
+    if(reprocess.size>0)setReprocess(new Set())
+  }
   const [filter,setFilter]=useState<ValueFilter>('all')
   const [focus,setFocus]=useState(false),[detailsOpen,setDetailsOpen]=useState(false),[menuOpen,setMenuOpen]=useState(false)
   const [toggledRecords,setToggledRecords]=useState<ReadonlyMap<string,boolean>>(()=>new Map())
@@ -605,6 +633,28 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   // explicitly opened cut (a finalized review, a saved-correction link, History's "Open") stays put.
   const [results,dispatch]=useReducer(resultsReducer,initialCut,initialResults)
   const {page,historical,pending,settled:observed,blocked,confirmed,review}=useMemo(()=>resultsView(results,latestPage),[results,latestPage])
+  useLayoutEffect(()=>{openReviewValueIdRef.current=review?.value.id??null},[review?.value.id])
+  const reviewApi=useMemo<ReviewMachineApi>(()=>({
+    readValue:api.readValue,
+    readHistory:api.readHistory,
+    saveCorrection:(extractionId,valueId,body)=>trackSave(async()=>{
+      try {
+        const receipt=await api.saveCorrection(extractionId,valueId,body)
+        flushStateRef.current.lastError=null
+        if(mountedRef.current&&openReviewValueIdRef.current!==valueId){
+          void readerRef.current?.refresh()
+        }
+        return receipt
+      } catch(cause) {
+        const message=cause instanceof Error?cause.message:'Unable to save. Your draft is still here.'
+        flushStateRef.current.lastError=message
+        if(mountedRef.current&&openReviewValueIdRef.current!==valueId){
+          setError(message)
+        }
+        throw cause
+      }
+    }),
+  }),[api,trackSave])
   const displayedExtractionId=id??null
   const displayedSnapshotVersion=page?.snapshotVersion??null
   const displayedFeedbackVersion=page?.feedbackVersion??null
@@ -1261,7 +1311,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const savingOpenOwners=new Set([...model.document,...model.records.flatMap(record=>record.rows)]
     .filter(row=>row.kind==='to-check'&&(blocked.has(row.key)||confirmed.has(row.key))).map(row=>row.key)).size
   const valuesLeft=Math.max(0,counts.toCheck-savingOpenOwners)
-  const valueReview=review&&<ValueReview part={chosenPart} pick={pick} occurrence={occurrenceControl} onCellReload={reloadCells} onCellSaved={onCellSaved} drafts={drafts} onSaveStart={onSaveStart} onSaveEnd={onSaveEnd} onWholeSaveStart={onWholeSaveStart} onWholeSaveEnd={onWholeSaveEnd} onTrackSave={trackSave} onSaveError={setFlushError} onClearSaveError={clearFlushError} key={reviewKey!} id={id} projectId={state.projectId} sourceDocumentId={attempt.sourceDocumentId} article={article} value={review.value} snapshotVersion={review.version} document={document}
+  const valueReview=review&&<ValueReview part={chosenPart} pick={pick} occurrence={occurrenceControl} onCellReload={reloadCells} onCellSaved={onCellSaved} drafts={drafts} onSaveStart={onSaveStart} onSaveEnd={onSaveEnd} onWholeSaveStart={onWholeSaveStart} onWholeSaveEnd={onWholeSaveEnd} onWholeSaveDetach={onWholeSaveDetach} onTrackSave={trackSave} onSaveError={setFlushError} onClearSaveError={clearFlushError} reviewApi={reviewApi} key={reviewKey!} id={id} projectId={state.projectId} sourceDocumentId={attempt.sourceDocumentId} article={article} value={review.value} snapshotVersion={review.version} document={document}
     recordLabel={recordOf(review.value.id)} onFirstSource={openFirstSource} newer={Boolean(shownVersion)&&page.snapshotVersion>=review.version&&!sameValue(review.value,shownVersion!)} foreign={review.foreign} onSaved={saved} onClose={closeReview} focus={focus} onNext={openNext} onPrevious={()=>selectValue(previousInQueue(queue,activeQueueKey??review.value.id))} onGo={selectValue} queue={queue} valuesLeft={valuesLeft} blocked={blocked} keyboardRoot={keyboardRoot} headerSlot={headerSlot}
     sameSnapshot={sameSnapshot} order={order} notice={focus&&sameSnapshot?learning.noticeOn(activeQueueKey):null} onKeep={learning.keep}
     menuOpen={menuOpen} detailsOpen={detailsOpen} exportOpen={exportOpen} onCloseOverlay={overlay=>overlay==='dialog'?setExportOpen(false):overlay==='menu'?setMenuOpen(false):setDetailsOpen(false)} readOnly={readOnly||historical||review.foreign||Boolean(syncMessage)} locked={effectiveLocked} isLockedNow={isLockedNow} onOpenSavedCorrection={onOpenSavedCorrection}/>
@@ -1361,7 +1411,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       </div>}
       {state.pendingSelection&&<div className="space-y-2 text-secondary"><p>Changes pending — apply or discard, then resume.</p><div className="flex gap-2">
         <Button variant="positive" disabled={!idle||busy||effectiveLocked||state.pendingSelection.id===state.selection.id} onClick={()=> {if(isLockedNow())return;setBusy(true);void api.adoptSelection(id,{expectedVersion:state.controlVersion,selectionId:state.pendingSelection.id,reprocessValueIds:[...reprocess]}).then(()=>{setReprocess(new Set());saved()}).catch(e=>setError(e.message)).finally(()=>setBusy(false))}}>Apply changes</Button>
-        <Button disabled={busy||effectiveLocked} onClick={()=>void command('discard')}>Discard changes</Button>
+        <Button disabled={busy||effectiveLocked} onClick={()=>void command('discard').then(receipt=>{if(receipt)setReprocess(new Set())})}>Discard changes</Button>
       </div><details><summary className="cursor-pointer">Reprocess completed values (optional)</summary><p className="text-compact text-ink-muted">Selected values receive new model versions. Earlier versions and corrections remain saved.</p>
         {page.values.filter(v=>v.processing==='saved').map(v=><label key={v.id} className="flex gap-2"><input type="checkbox" className="shrink-0" checked={reprocess.has(v.id)} onChange={e=>setReprocess(previous=>{const next=new Set(previous);if(e.target.checked)next.add(v.id);else next.delete(v.id);return next})}/><span className="min-w-0 [overflow-wrap:anywhere]">{v.node.name} · {v.recordId.slice(0,8)}</span></label>)}
       </details></div>}

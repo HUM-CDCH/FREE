@@ -2425,6 +2425,27 @@ test('v4→v5 migration creates pre-upgrade v4 backup, matches fresh v5 DDL verb
   assert.deepEqual(rowsVal.editedCells, [{ path: ['records', 0, 'rows', 1, 'year'], value: 1905 }])
   assert.equal(rowsVal.reviewRevision, 2)
 
+  // Round 2 #19: Migrated v4 whole-value edits have candidate=NULL and MUST have included=0!
+  const migratedEditRow = openedDb
+    .prepare('SELECT included, candidate FROM correction WHERE job=? AND valueId=?')
+    .get(job.id, 'v-title') as { included: number; candidate: string | null }
+  assert.equal(migratedEditRow.candidate, null)
+  assert.equal(migratedEditRow.included, 0, 'migrated v4 edit with candidate=NULL must report included=0 (#19)')
+  const migratedFb = (await ws.call('durableFeedback', { projectId: p.id })) as any[]
+  const titleFb = migratedFb.find((f) => f.valueId === 'v-title')
+  assert.ok(titleFb)
+  assert.equal(titleFb.included, false)
+  await assert.rejects(
+    () =>
+      ws.call('durableSetFeedbackIncluded', {
+        projectId: p.id,
+        id: titleFb.id,
+        expectedRevision: titleFb.revision,
+        included: true,
+      }),
+    /invalid_edit/,
+  )
+
   // #12: Migrated v4 single-cell rows MUST be normalized into `__cells__` with explicit `approvedCells`
   // so whole-value Undo (cell approve -> cell undo -> whole edit -> Undo) never misclassifies cell rows!
   const migratedRowSlots = openedDb
@@ -2483,4 +2504,146 @@ test('v4→v5 migration creates pre-upgrade v4 backup, matches fresh v5 DDL verb
   live = reopened
   assert.equal((await reopened.call('archive', {}) as any).recovery, false)
   reopened.close()
+})
+
+test('Round 2 #4: v4 -> v5 migration preserves cumulative cell edits across unchanged snapshots and finalized cuts', async (t) => {
+  let live: ReturnType<typeof access> | undefined
+  t.after(() => live?.close())
+  const v4 = legacyFixture(t, 4)
+  const { db, q, file, root, parse } = v4
+  db.exec(connectionsDdl + legacyReviewsV4)
+
+  const p = v4.createProject('V4 Multi-Snapshot Cell Carry-Forward')
+  const s = await v4.importPDF(p.id, file)
+  const tableDef = {
+    recordScope: 'document' as const,
+    recordDescription: 'Document with table',
+    schemaNodes: [
+      {
+        id: 'f-rows',
+        name: 'rows',
+        type: 'array' as const,
+        children: [{ id: 'c-year', name: 'year', type: 'number' as const }],
+      },
+    ],
+  }
+  const rev = v4.saveLegacySchema(p.id, tableDef, 1)
+  const selId = randomUUID()
+  const tableVal = {
+    id: 'v-rows',
+    recordId: 'r-doc',
+    fieldId: 'f-rows',
+    selectionId: selId,
+    schemaRevisionId: rev.id,
+    node: tableDef.schemaNodes[0],
+    path: ['records', 0, 'rows'],
+    modelValue: [{ year: 1901 }, { year: 1902 }],
+    processing: 'saved' as const,
+    grounding: 'ungrounded' as const,
+    lineage: [],
+    evidence: [],
+  }
+  const keys = new Connections(q as unknown as Queue, root)
+  const target = await keys.add({ provider: 'codex-cli', model: 'test-model' })
+  const legacyReviews = v4.reviews()
+  const job = q.admit(randomUUID(), {
+    projectId: p.id,
+    sourceRevisionId: s.id,
+    documentId: s.documentId,
+    sourceName: s.name,
+    sourceSha256: s.sha256,
+    sourceDigest: s.digest,
+    generation: s.generation,
+    incompletePages: [],
+    schemaRevisionId: rev.id,
+    schema: tableDef,
+    selectionId: selId,
+    target,
+    model: target.model,
+    strategy: 'ARTICLE',
+    mode: 'single',
+  })
+
+  // Snapshot 1: partial extraction -> edit cell X (row 0), then pause.
+  const c1 = q.claim()!
+  q.publish(
+    c1,
+    1,
+    {
+      answers: {},
+      snapshot: {
+        records: [{ rows: [{ year: 1901 }, { year: 1902 }] }],
+        values: [tableVal],
+        coverage: { processingComplete: false },
+      },
+    },
+    false,
+  )
+  q.command(job.id, 'PAUSE')
+  q.finish(c1)
+  legacyReviews.decide(job.id, 1, 0, 'v-rows', {
+    action: 'EDITED',
+    path: ['records', 0, 'rows', 0, 'year'],
+    value: 1999,
+  })
+
+  // Resume and publish snapshot 2 with the UNCHANGED table -> approve cell Y (row 1) -> finalize!
+  db.prepare("UPDATE job SET state='queued', intent='RUN' WHERE id=?").run(job.id)
+  const c2 = q.claim()!
+  q.publish(
+    c2,
+    1,
+    {
+      answers: {},
+      snapshot: {
+        records: [{ rows: [{ year: 1901 }, { year: 1902 }] }],
+        values: [tableVal],
+        coverage: { processingComplete: true },
+      },
+    },
+    true,
+  )
+  legacyReviews.decide(job.id, 2, 1, 'v-rows', {
+    action: 'APPROVED',
+    path: ['records', 0, 'rows', 1, 'year'],
+  })
+  legacyReviews.finalize(job.id, 2, 2)
+  db.close()
+
+  let ws!: Workspace
+  let migratedReviews!: Reviews
+  const app = access(root, (handle, profile) => {
+    const mq = new Queue(handle)
+    const lib = new Library(mq, profile, parse)
+    const conns = new Connections(mq, profile)
+    const eng = new Engine(mq, lib, async () => { throw Error('unused') })
+    migratedReviews = new Reviews(mq)
+    ws = new Workspace(mq, lib, conns, eng, migratedReviews, async () => {}, render, async () => ({ ready: true }))
+    return (method, params) => (method === 'prepareExit' ? Promise.resolve(false) : ws.call(method, params))
+  })
+  live = app
+  assert.equal((await app.call('archive', {}) as any).recovery, false)
+
+  // Snapshot 2 MUST keep BOTH cell X's edit from snapshot 1 AND cell Y's approval from snapshot 2!
+  const page2 = (await ws.call('durablePage', { id: job.id, snapshotVersion: 2 })) as any
+  assert.equal(page2.reviewCounts.toCheck, 0)
+  assert.equal(page2.review?.changed, false, 'finalized snapshot 2 digest must remain unchanged')
+  const rows2 = page2.values.find((v: any) => v.id === 'v-rows')
+  assert.deepEqual(rows2.editedCells, [{ path: ['records', 0, 'rows', 0, 'year'], value: 1999 }])
+  assert.deepEqual(rows2.approvedCells, [['records', 0, 'rows', 1, 'year']])
+  assert.equal(rows2.correction?.decision.action, 'APPROVED')
+
+  // Legacy Reviews.read(job.id, 2) also preserves BOTH cell X and cell Y!
+  const legacyPage2 = migratedReviews.read(job.id, 2)
+  const legacyRows2 = legacyPage2.values.find((v) => v.id === 'v-rows')!
+  assert.deepEqual(legacyRows2.editedCells, [{ path: ['records', 0, 'rows', 0, 'year'], value: 1999 }])
+  assert.deepEqual(legacyRows2.approvedCells, [['records', 0, 'rows', 1, 'year']])
+  assert.equal(legacyPage2.remaining, 0)
+
+  // Snapshot 1 retains ONLY cell X's edit (does not pull snapshot 2's approval backward).
+  const page1 = (await ws.call('durablePage', { id: job.id, snapshotVersion: 1, feedbackVersion: 1 })) as any
+  const rows1 = page1.values.find((v: any) => v.id === 'v-rows')
+  assert.deepEqual(rows1.editedCells, [{ path: ['records', 0, 'rows', 0, 'year'], value: 1999 }])
+  assert.deepEqual(rows1.approvedCells, [])
+  app.close()
 })

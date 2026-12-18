@@ -35,7 +35,7 @@ export const durableReviewMachine=setup({
     loadPrevious:fromPromise(async({input}:{input:{extractionId:string;value:Value;snapshotVersion:number;api?:ReviewMachineApi}})=> {
       const api=input.api??getDefaultDurableApi()
       const current=input.value.correction??input.value.historicalCorrection
-      const history=api===defaultHttpDurableApi
+      const history=api.readHistory===defaultHttpDurableApi.readHistory
         ? (assertDefaultDurableApiAllowed(), await durableRequest<DurableHistory>(`${durableRoot(input.extractionId)}/history`))
         : await api.readHistory(input.extractionId, undefined, { valueId: input.value.id, includeSnapshots: false })
       const wholeDecisions=history.corrections.filter(correction=>correction.valueId===input.value.id&&correction.decision?.approvedCells===undefined)

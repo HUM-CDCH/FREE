@@ -27,7 +27,7 @@ registerHooks({
   },
 })
 
-const { selectEvidenceMarkKey } = await import('../ui/Pdf.tsx')
+const { canHandlePdfEvidenceJump, selectEvidenceMarkKey } = await import('../ui/Pdf.tsx')
 
 function sampleParsedDocument(): { document: ParsedDocument; markdown: string } {
   const markdown = 'Published 1891 in Rome.\n\n| Year |\n| --- |\n| 1870 |\n'
@@ -283,6 +283,57 @@ test('selectEvidenceMarkKey prioritizes active selection, sibling part, correcti
   assert.equal(selectEvidenceMarkKey(['v2', 'v1#correction'], 'v1'), 'v1#correction')
   assert.equal(selectEvidenceMarkKey(['v2', 'v3'], 'v1'), 'v2')
   assert.equal(selectEvidenceMarkKey([], 'v1'), null)
+})
+
+test('canHandlePdfEvidenceJump defers PDF jumps until target source revision PDF viewer is loaded and ready (#17)', () => {
+  // Revision mismatch -> wait (must not mark jump handled against outgoing PDF).
+  assert.equal(canHandlePdfEvidenceJump({
+    request: { sourceRevisionId: 'src-rev-1' },
+    displayedId: 'src-rev-2',
+    documentView: 'pdf',
+    hasViewer: true,
+    loadStatus: 'ready',
+  }), 'wait')
+  // Target revision mounted but PDF still loading -> wait.
+  assert.equal(canHandlePdfEvidenceJump({
+    request: { sourceRevisionId: 'src-rev-1' },
+    displayedId: 'src-rev-1',
+    documentView: 'pdf',
+    hasViewer: true,
+    loadStatus: 'loading',
+  }), 'wait')
+  // Viewer not yet mounted -> wait.
+  assert.equal(canHandlePdfEvidenceJump({
+    request: { sourceRevisionId: 'src-rev-1' },
+    displayedId: 'src-rev-1',
+    documentView: 'pdf',
+    hasViewer: false,
+    loadStatus: 'ready',
+  }), 'wait')
+  // Still switching away from Markdown view -> wait.
+  assert.equal(canHandlePdfEvidenceJump({
+    request: { sourceRevisionId: 'src-rev-1' },
+    displayedId: 'src-rev-1',
+    documentView: 'markdown',
+    hasViewer: true,
+    loadStatus: 'ready',
+  }), 'wait')
+  // Target revision loaded and ready in PDF view -> execute!
+  assert.equal(canHandlePdfEvidenceJump({
+    request: { sourceRevisionId: 'src-rev-1' },
+    displayedId: 'src-rev-1',
+    documentView: 'pdf',
+    hasViewer: true,
+    loadStatus: 'ready',
+  }), 'execute')
+  // Load error -> drop so effect does not spin.
+  assert.equal(canHandlePdfEvidenceJump({
+    request: { sourceRevisionId: 'src-rev-1' },
+    displayedId: 'src-rev-1',
+    documentView: 'pdf',
+    hasViewer: false,
+    loadStatus: 'error',
+  }), 'drop')
 })
 
 test('Studio DocumentMarkdown renders text & table-cell evidence marks, compare focus, and selection clicks against Desktop ParsedDocument', async () => {

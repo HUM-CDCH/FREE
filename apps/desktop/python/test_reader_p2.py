@@ -854,3 +854,452 @@ def test_source_only_calls_never_receive_guidance(tmp_path: Path):
     guided_req = next(iter(replay.pending.values()))
     assert "Researcher correction examples" in guided_req["system"]
     assert "Corrected Alpha" in guided_req["system"]
+
+
+def test_catalog_replanning_drops_obsolete_empty_discovery_scopes(tmp_path: Path):
+    """Finding #2(a): Pausing after discovery finds 2 entries (0 saved values) and changing models
+    must NOT preserve the obsolete empty 2nd scope when new discovery finds only 1 entry."""
+    reader = _load_reader()
+    inputs_v1 = _make_catalog_fixture(tmp_path, {
+        1: ["Entry 1: Alpha artifact"],
+        2: ["Entry 2: Beta artifact"],
+    }, replay_key_version=2)
+
+    # Selection 1: run discovery (finds 2 entries), then pause BEFORE either entry has any saved values.
+    answers_v1: dict[str, dict] = {}
+    fresh: set[str] = set()
+    paused_state = None
+    for _ in range(6):
+        st = reader.step(inputs_v1, tmp_path, answers_v1, None, fresh)
+        if st["done"]:
+            break
+        if all(p["stage"] != "discovery" for p in st["pending"]):
+            paused_state = st
+            break
+        fresh = set()
+        for req in st["pending"]:
+            answers_v1[req["key"]] = _reply_catalog(req, {"Entry 1:": "Alpha artifact", "Entry 2:": "Beta artifact"})
+            fresh.add(req["key"])
+
+    assert paused_state is not None
+    assert paused_state["snapshot"]["values"] == []
+    assert sorted(paused_state["snapshot"]["recordScopes"].keys()) == ["0", "1"]
+    assert len(paused_state["snapshot"]["records"]) == 2
+    adopted_empty_snap = {"id": "snapshot:1", **paused_state["snapshot"]}
+
+    # Selection 2: change model, adopt the 0-value snapshot; new discovery finds ONLY 1 entry.
+    inputs_v2 = {
+        **inputs_v1,
+        "selectionId": "55555555-5555-4555-8555-555555555555",
+        "model": "new-model",
+        "target": {**inputs_v1["target"], "model": "new-model"},
+    }
+    answers_v2: dict[str, dict] = {}
+    fresh = set()
+    state2 = None
+    for _ in range(8):
+        state2 = reader.step(
+            inputs_v2, tmp_path, answers_v2, None, fresh,
+            adopted_snapshot=adopted_empty_snap,
+            reprocess_value_ids=[],
+        )
+        if state2["done"]:
+            break
+        fresh = set()
+        for req in state2["pending"]:
+            # New model only discovers Entry 1.
+            answers_v2[req["key"]] = _reply_catalog(req, {"Entry 1:": "Alpha artifact"})
+            fresh.add(req["key"])
+
+    assert state2 is not None and state2["done"] is True
+    assert state2["snapshot"]["coverage"]["processingComplete"] is True
+    assert list(state2["snapshot"]["recordScopes"].keys()) == ["0"]
+    assert state2["snapshot"]["records"] == [{"title": "Alpha artifact"}]
+    assert len(state2["snapshot"]["values"]) == 1
+    assert len(state2["plannedUnits"]) == 1
+
+    # Also verify: 1 retained record (ordinal 0) + 1 empty discovery-only planned scope (ordinal 1)
+    # -> change model -> new discovery on remaining page 2 finds 0 entries -> 1 valid completed record.
+    entry0_req = paused_state["pending"][0]
+    answers_v1_one = {**answers_v1, entry0_req["key"]: _reply_catalog(entry0_req, {"Entry 1:": "Alpha artifact"})}
+    paused_one = reader.step(inputs_v1, tmp_path, answers_v1_one, None, {entry0_req["key"]})
+    assert len(paused_one["snapshot"]["values"]) == 1
+    assert sorted(paused_one["snapshot"]["recordScopes"].keys()) == ["0", "1"]
+    # Simulate a completed retained record 0 alongside an obsolete discovery-only scope 1.
+    retained_val = {**paused_one["snapshot"]["values"][0], "grounding": "grounded"}
+    adopted_partial_snap = {
+        "id": "snapshot:2",
+        **paused_one["snapshot"],
+        "values": [retained_val],
+    }
+    answers_v3: dict[str, dict] = {}
+    fresh = set()
+    state3 = None
+    for _ in range(8):
+        state3 = reader.step(
+            {**inputs_v2, "selectionId": "66666666-6666-4666-8666-666666666666"},
+            tmp_path, answers_v3, None, fresh,
+            adopted_snapshot=adopted_partial_snap,
+            reprocess_value_ids=[],
+        )
+        if state3["done"]:
+            break
+        fresh = set()
+        for req in state3["pending"]:
+            # New model finds 0 entries in the remaining unmasked text.
+            answers_v3[req["key"]] = _reply_catalog(req, {})
+            fresh.add(req["key"])
+
+    assert state3 is not None and state3["done"] is True
+    assert state3["snapshot"]["coverage"]["processingComplete"] is True
+    assert list(state3["snapshot"]["recordScopes"].keys()) == ["0"]
+    assert state3["snapshot"]["records"] == [{"title": "Alpha artifact"}]
+    assert len(state3["snapshot"]["values"]) == 1
+
+
+def test_selective_reprocessing_preserves_retained_scope_and_record_id_across_intermediate_discovery_prefixes(
+    tmp_path: Path,
+):
+    """Finding #2(b): Intermediate discovery prefixes (`unified-prefix:*`) during selective reprocessing
+    must reconcile against retained records without overwriting a retained record's scope or recordId."""
+    from kei_exp.kie.extract import retained
+
+    reader = _load_reader()
+    # Pad each page so discovery splits into multiple windows and emits `unified-prefix:*` before completion.
+    pad = " archive detail text" * 160
+    inputs_v1 = _make_catalog_fixture(tmp_path, {
+        1: [f"Entry 1: Alpha artifact.{pad}"],
+        2: [f"Entry 2: Beta artifact.{pad}", f"Entry 3: Gamma artifact.{pad}"],
+        3: [f"Entry 4: Delta artifact.{pad}"],
+    }, replay_key_version=2)
+    inputs_v1["options"]["unified"]["input_tokens"] = 9000
+    markers_v1 = {
+        "Entry 1:": "Alpha artifact",
+        "Entry 2:": "Beta artifact",
+        "Entry 3:": "Gamma artifact",
+        "Entry 4:": "Delta artifact",
+    }
+
+    answers_v1: dict[str, dict] = {}
+    fresh: set[str] = set()
+    state1 = None
+    for _ in range(30):
+        state1 = reader.step(inputs_v1, tmp_path, answers_v1, None, fresh)
+        if state1["done"]:
+            break
+        fresh = set()
+        for req in state1["pending"]:
+            answers_v1[req["key"]] = _reply_catalog(req, markers_v1)
+            fresh.add(req["key"])
+
+    assert state1 is not None and state1["done"] is True
+    assert state1["snapshot"]["coverage"]["processingComplete"] is True
+    assert len(state1["snapshot"]["values"]) == 4
+    adopted_snap = {"id": "snapshot:1", **state1["snapshot"]}
+    source_rev = inputs_v1["sourceRevisionId"]
+
+    alpha_val = next(v for v in state1["snapshot"]["values"] if v["modelValue"] == "Alpha artifact")
+    beta_val = next(v for v in state1["snapshot"]["values"] if v["modelValue"] == "Beta artifact")
+    gamma_val = next(v for v in state1["snapshot"]["values"] if v["modelValue"] == "Gamma artifact")
+    delta_val = next(v for v in state1["snapshot"]["values"] if v["modelValue"] == "Delta artifact")
+    orig_scope_0 = state1["snapshot"]["recordScopes"]["0"]
+    orig_scope_1 = state1["snapshot"]["recordScopes"]["1"]
+    orig_scope_2 = state1["snapshot"]["recordScopes"]["2"]
+    orig_scope_3 = state1["snapshot"]["recordScopes"]["3"]
+    assert alpha_val["path"][1] == 0
+    assert beta_val["path"][1] == 1
+    assert gamma_val["path"][1] == 2
+    assert delta_val["path"][1] == 3
+    assert alpha_val["recordId"] == retained.record_identity(source_rev, orig_scope_0)
+
+    # Selection 2: change model and selectively reprocess Entries 2..4 (Entry 1 stays retained at ordinal 0!).
+    inputs_v2 = {
+        **inputs_v1,
+        "selectionId": "55555555-5555-4555-8555-555555555555",
+        "model": "new-model",
+        "target": {**inputs_v1["target"], "model": "new-model"},
+    }
+    reprocess_ids = [beta_val["id"], gamma_val["id"], delta_val["id"]]
+    markers_v2 = {
+        "Entry 2:": "Beta updated",
+        "Entry 3:": "Gamma updated",
+        "Entry 4:": "Delta updated",
+    }
+
+    # Advance one discovery call at a time until `unified-prefix:*` publishes `plannedUnits` before `recordsFinal`.
+    answers_v2: dict[str, dict] = {}
+    fresh = set()
+    st_prefix = None
+    for _ in range(12):
+        st = reader.step(
+            inputs_v2, tmp_path, answers_v2, None, fresh,
+            adopted_snapshot=adopted_snap,
+            reprocess_value_ids=reprocess_ids,
+        )
+        if not st["done"] and not st["recordsFinal"] and st.get("plannedUnits"):
+            st_prefix = st
+            break
+        assert not st["done"] and not st["recordsFinal"], "must observe intermediate `unified-prefix:*` before completion"
+        # Answer only the first pending discovery call so discovery stays partial!
+        disc_req = next(p for p in st["pending"] if p["stage"] == "discovery")
+        answers_v2[disc_req["key"]] = _reply_catalog(disc_req, markers_v2)
+        fresh = {disc_req["key"]}
+
+    assert st_prefix is not None
+    assert st_prefix["done"] is False
+    assert st_prefix["recordsFinal"] is False
+    assert any(p["stage"] == "discovery" for p in st_prefix["pending"])
+    assert any(p["stage"] == "entry" for p in st_prefix["pending"])
+    # Retained record 0 MUST keep its exact original scope and recordId (NOT overwritten by Entry 2's raw ordinal 0)!
+    assert st_prefix["snapshot"]["recordScopes"]["0"] == orig_scope_0
+    assert st_prefix["snapshot"]["recordScopes"]["1"] == orig_scope_1
+    assert st_prefix["snapshot"]["recordScopes"]["2"] == orig_scope_2
+    assert st_prefix["snapshot"]["recordScopes"]["3"] == orig_scope_3
+    assert retained.record_identity(source_rev, st_prefix["snapshot"]["recordScopes"]["0"]) == alpha_val["recordId"]
+    # Every value in the intermediate snapshot must match its recordScope's recordId.
+    for val in st_prefix["snapshot"]["values"]:
+        row_idx = val["path"][1]
+        row_scope = st_prefix["snapshot"]["recordScopes"][str(row_idx)]
+        assert retained.record_identity(source_rev, row_scope) == val["recordId"]
+    # plannedUnits reconciles Entry 2 (raw entryOrdinal 0) to display ordinal 1 while keeping ordinal 0 intact.
+    planned_by_ord = {u["ordinal"]: u for u in st_prefix["plannedUnits"]}
+    assert planned_by_ord[0]["scope"] == orig_scope_0
+    assert "entryOrdinal" not in planned_by_ord[0]
+    assert planned_by_ord[1]["scope"] == orig_scope_1
+    assert planned_by_ord[1]["entryOrdinal"] == 0
+
+    # Also verify a brand-new boundary discovered during intermediate `unified-prefix` never overwrites
+    # any retained record (ordinals 0..3 stay intact and the new scope allocates ordinal 4).
+    alt_answers: dict[str, dict] = {}
+    alt_fresh: set[str] = set()
+    st_prefix_new_scope = None
+    for _ in range(12):
+        st = reader.step(
+            inputs_v2, tmp_path, alt_answers, None, alt_fresh,
+            adopted_snapshot=adopted_snap,
+            reprocess_value_ids=reprocess_ids,
+        )
+        if not st["done"] and not st["recordsFinal"] and st.get("plannedUnits"):
+            st_prefix_new_scope = st
+            break
+        disc_req = next(p for p in st["pending"] if p["stage"] == "discovery")
+        props = disc_req["schema"].get("properties", {})
+        if "places" in props and "Entry 2:" in disc_req["user"]:
+            places = []
+            for line in disc_req["user"].splitlines():
+                if not line.startswith("[L"):
+                    continue
+                lid = line[1:line.index("]")].split()[0]
+                if "Entry 2:" in line:
+                    # Start mid-line at "Beta artifact" so the discovered scope has a brand-new recordId.
+                    places.append([lid, "record", "Sub-Beta", "Beta artifact"])
+                elif "Entry 3:" in line:
+                    places.append([lid, "record", "Entry 3:"])
+            alt_answers[disc_req["key"]] = {
+                "text": json.dumps({"places": places, "begins_inside_record": False, "ends_inside_record": False}),
+                "inputTokens": 60,
+                "outputTokens": 40,
+            }
+        else:
+            alt_answers[disc_req["key"]] = _reply_catalog(disc_req, markers_v2)
+        alt_fresh = {disc_req["key"]}
+
+    assert st_prefix_new_scope is not None
+    assert st_prefix_new_scope["snapshot"]["recordScopes"]["0"] == orig_scope_0
+    assert st_prefix_new_scope["snapshot"]["recordScopes"]["1"] == orig_scope_1
+    assert st_prefix_new_scope["snapshot"]["recordScopes"]["2"] == orig_scope_2
+    assert st_prefix_new_scope["snapshot"]["recordScopes"]["3"] == orig_scope_3
+    assert "4" in st_prefix_new_scope["snapshot"]["recordScopes"]
+    for val in st_prefix_new_scope["snapshot"]["values"]:
+        row_idx = val["path"][1]
+        row_scope = st_prefix_new_scope["snapshot"]["recordScopes"][str(row_idx)]
+        assert retained.record_identity(source_rev, row_scope) == val["recordId"]
+    alt_planned = {u["ordinal"]: u for u in st_prefix_new_scope["plannedUnits"]}
+    assert alt_planned[0]["scope"] == orig_scope_0
+    assert alt_planned[4]["entryOrdinal"] == 0
+
+    # Complete the remaining calls for the standard selective reprocessing run and verify final snapshot.
+    fresh = set()
+    state2 = st_prefix
+    for _ in range(30):
+        if state2["done"]:
+            break
+        fresh = set()
+        for req in state2["pending"]:
+            answers_v2[req["key"]] = _reply_catalog(req, markers_v2)
+            fresh.add(req["key"])
+        state2 = reader.step(
+            inputs_v2, tmp_path, answers_v2, None, fresh,
+            adopted_snapshot=adopted_snap,
+            reprocess_value_ids=reprocess_ids,
+        )
+
+    assert state2["done"] is True
+    assert state2["snapshot"]["coverage"]["processingComplete"] is True
+    assert state2["snapshot"]["recordScopes"]["0"] == orig_scope_0
+    by_id = {v["id"]: v["modelValue"] for v in state2["snapshot"]["values"]}
+    assert by_id[alpha_val["id"]] == "Alpha artifact"
+    assert by_id[beta_val["id"]] == "Beta updated"
+    assert by_id[gamma_val["id"]] == "Gamma updated"
+    assert by_id[delta_val["id"]] == "Delta updated"
+
+
+def test_truncated_prior_discovery_reply_is_never_reused_across_selections(tmp_path: Path):
+    """Finding #5: A truncated (`finish: 'length'`) discovery reply in `prior_answers` must NEVER
+    be reused by a subsequent selection, so Retry/concurrency changes always issue a fresh call."""
+    reader = _load_reader()
+    # Single-line catalog so the discovery window has 1 unit and is indivisible.
+    inputs_v1 = _make_catalog_fixture(tmp_path, {
+        1: ["Entry 1: Alpha artifact"],
+    }, replay_key_version=2)
+
+    st_v1_init = reader.step(inputs_v1, tmp_path, {}, None, ())
+    assert st_v1_init["done"] is False
+    assert len(st_v1_init["pending"]) == 1
+    disc_req = st_v1_init["pending"][0]
+    assert disc_req["stage"] == "discovery"
+    disc_key = disc_req["key"]
+
+    # Selection 1 receives an unrecovered truncated reply (`finish: "length"`) for the indivisible discovery call.
+    truncated_reply = {
+        "text": "",
+        "inputTokens": 60,
+        "outputTokens": min(disc_req["max_tokens"], 128),
+        "finish": "length",
+    }
+    answers_v1 = {disc_key: truncated_reply}
+    st_v1_trunc = reader.step(inputs_v1, tmp_path, answers_v1, None, {disc_key})
+    assert st_v1_trunc["done"] is True
+    assert st_v1_trunc["snapshot"]["coverage"]["processingComplete"] is False
+    assert st_v1_trunc["truncated"] == [disc_key]
+    adopted_snap = {"id": "snapshot:1", **st_v1_trunc["snapshot"]}
+
+    # Selection 2 applies a concurrency-only change (v2 binding preserves the exact same `disc_key`)
+    # and passes `prior_answers=answers_v1` containing the truncated reply.
+    inputs_v2 = {
+        **inputs_v1,
+        "selectionId": "55555555-5555-4555-8555-555555555555",
+        "catalogConcurrency": 2,
+    }
+    st_v2 = reader.step(
+        inputs_v2, tmp_path, {}, None, (),
+        adopted_snapshot=adopted_snap,
+        reprocess_value_ids=[],
+        prior_answers=answers_v1,
+    )
+    # Must NOT reuse the truncated reply from prior_answers; must issue a fresh replacement discovery call!
+    assert st_v2["done"] is False
+    assert st_v2["truncated"] == []
+    assert len(st_v2["pending"]) == 1
+    assert st_v2["pending"][0]["stage"] == "discovery"
+    assert st_v2["pending"][0]["key"] == disc_key
+
+    # Answering the replacement call and subsequent entry completes cleanly.
+    answers_v2: dict[str, dict] = {}
+    fresh: set[str] = set()
+    state_final = st_v2
+    for _ in range(8):
+        if state_final["done"]:
+            break
+        fresh = set()
+        for req in state_final["pending"]:
+            answers_v2[req["key"]] = _reply_catalog(req, {"Entry 1:": "Alpha artifact"})
+            fresh.add(req["key"])
+        state_final = reader.step(
+            inputs_v2, tmp_path, answers_v2, None, fresh,
+            adopted_snapshot=adopted_snap,
+            reprocess_value_ids=[],
+            prior_answers=answers_v1,
+        )
+
+    assert state_final["done"] is True
+    assert state_final["snapshot"]["coverage"]["processingComplete"] is True
+    assert state_final["truncated"] == []
+    assert state_final["snapshot"]["values"][0]["modelValue"] == "Alpha artifact"
+
+
+def test_pending_call_descriptors_emit_prompt_digest_reflecting_guidance(tmp_path: Path):
+    """Finding #11: Every emitted call descriptor includes a `promptDigest` incorporating finalized
+    system (with injected guidance), user, schema, and max_tokens so distinct prompted requests
+    with different guidance produce distinct digests even when sharing a unit key."""
+    reader = _load_reader()
+    inputs = _make_catalog_fixture(tmp_path, {
+        1: ["Entry 1: Alpha artifact"],
+    }, replay_key_version=2)
+    title_node = inputs["schema"]["schemaNodes"][0]
+    guidance_1 = [{
+        "id": "corr-1",
+        "included": True,
+        "candidate": {
+            "fieldId": "title",
+            "meaning": field_meaning(title_node),
+            "node": title_node,
+            "value": "Guidance One",
+        },
+    }]
+    guidance_2 = [{
+        "id": "corr-2",
+        "included": True,
+        "candidate": {
+            "fieldId": "title",
+            "meaning": field_meaning(title_node),
+            "node": title_node,
+            "value": "Guidance Two",
+        },
+    }]
+
+    def expected_prompt_digest(req: dict) -> str:
+        return digest({
+            "system": req["system"],
+            "user": req["user"],
+            "schema": req["schema"],
+            "max_tokens": req["max_tokens"],
+        })
+
+    # Discovery calls emit promptDigest (unaffected by guidance) and mark guidance as stage-omitted.
+    st_disc_plain = reader.step(inputs, tmp_path, {}, None, (), guidance=[])
+    st_disc_guided = reader.step(inputs, tmp_path, {}, None, (), guidance=guidance_1)
+    disc_plain = st_disc_plain["pending"][0]
+    disc_guided = st_disc_guided["pending"][0]
+    assert len(disc_plain["promptDigest"]) == 64
+    assert disc_plain["promptDigest"] == expected_prompt_digest(disc_plain)
+    assert disc_guided["promptDigest"] == disc_plain["promptDigest"]
+    assert disc_guided["guidanceExamples"] == []
+    assert disc_guided["guidanceOmissions"] == [{"id": "corr-1", "reason": "stage"}]
+    assert disc_guided["budget"]["context"] == inputs["contextTokens"]
+    assert disc_guided["budget"]["reserve"] == disc_guided["max_tokens"]
+
+    # Complete discovery so we reach the entry call.
+    answers: dict[str, dict] = {}
+    fresh: set[str] = set()
+    for _ in range(4):
+        st = reader.step(inputs, tmp_path, answers, None, fresh, guidance=[])
+        if all(p["stage"] != "discovery" for p in st["pending"]):
+            break
+        fresh = set()
+        for req in st["pending"]:
+            answers[req["key"]] = _reply_catalog(req, {"Entry 1:": "Alpha artifact"})
+            fresh.add(req["key"])
+
+    unit_cache: dict = {}
+    entry_plain = reader.step(inputs, tmp_path, answers, None, (), guidance=[], unit_cache=unit_cache)["pending"][0]
+    entry_g1 = reader.step(inputs, tmp_path, answers, None, (), guidance=guidance_1, unit_cache=unit_cache)["pending"][0]
+    entry_g1_cached = reader.step(inputs, tmp_path, answers, None, (), guidance=guidance_1, unit_cache=unit_cache)["pending"][0]
+    entry_g2 = reader.step(inputs, tmp_path, answers, None, (), guidance=guidance_2, unit_cache=unit_cache)["pending"][0]
+    entry_plain_again = reader.step(inputs, tmp_path, answers, None, (), guidance=[], unit_cache=unit_cache)["pending"][0]
+
+    # Unit key remains stable across guidance changes, while promptDigest accurately distinguishes them.
+    assert entry_plain["key"] == entry_g1["key"] == entry_g2["key"] == entry_plain_again["key"]
+    assert entry_plain["promptDigest"] == expected_prompt_digest(entry_plain)
+    assert entry_g1["promptDigest"] == expected_prompt_digest(entry_g1)
+    assert entry_g2["promptDigest"] == expected_prompt_digest(entry_g2)
+    assert entry_plain["promptDigest"] != entry_g1["promptDigest"]
+    assert entry_g1["promptDigest"] != entry_g2["promptDigest"]
+    assert entry_plain["promptDigest"] != entry_g2["promptDigest"]
+    assert entry_g1_cached["promptDigest"] == entry_g1["promptDigest"]
+    assert entry_plain_again["promptDigest"] == entry_plain["promptDigest"]
+    assert len(entry_g1["guidanceExamples"]) == 1
+    assert entry_g1["guidanceExamples"][0]["value"] == "Guidance One"
+    assert entry_g1["guidanceOmissions"] == []
+    assert entry_plain["guidanceExamples"] == []
+

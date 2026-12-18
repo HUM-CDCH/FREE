@@ -5,7 +5,15 @@ import type { Job, Packet, Queue } from './queue.ts'
 import type { Source } from './library.ts'
 
 import { isUnbilledFailure, type Request } from './transport.ts'
-type PendingCall = Request & { key: string; entryOrdinal?: number; record?: number }
+type PendingCall = Request & {
+  key: string
+  entryOrdinal?: number
+  record?: number
+  promptDigest?: string
+  guidanceExamples?: unknown[]
+  guidanceOmissions?: unknown[]
+  budget?: Record<string, unknown>
+}
 type Ask = (request: PendingCall, signal: AbortSignal) => Promise<Packet['answers'][string]>
 type Frame = {
   snapshot: Packet['snapshot']
@@ -80,7 +88,11 @@ function frame(line: Buffer, answers: Packet['answers'], generation: string): Fr
         !p.schema || typeof p.schema !== 'object' || Array.isArray(p.schema) ||
         !Number.isSafeInteger(p.max_tokens) || p.max_tokens < 1 ||
         (p.entryOrdinal !== undefined && (!Number.isSafeInteger(p.entryOrdinal) || p.entryOrdinal < 0)) ||
-        (p.record !== undefined && (!Number.isSafeInteger(p.record) || p.record < 0))) throw Error('reader_failed')
+        (p.record !== undefined && (!Number.isSafeInteger(p.record) || p.record < 0)) ||
+        (p.promptDigest !== undefined && (typeof p.promptDigest !== 'string' || !/^[a-f0-9]{64}$/.test(p.promptDigest))) ||
+        (p.guidanceExamples !== undefined && !Array.isArray(p.guidanceExamples)) ||
+        (p.guidanceOmissions !== undefined && !Array.isArray(p.guidanceOmissions)) ||
+        (p.budget !== undefined && (!p.budget || typeof p.budget !== 'object' || Array.isArray(p.budget)))) throw Error('reader_failed')
     keys.add(p.key)
   }
   if (rejected.some(key => !keys.has(key))) throw Error('reader_failed')
@@ -228,6 +240,18 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
     }
     const answered = new Map<string, string>()
     let failure: string | undefined
+    let guidanceFailure: string | undefined
+    const compactGuidanceExample = (ex: unknown) => {
+      if (!ex || typeof ex !== 'object' || Array.isArray(ex)) return ex
+      const rec = ex as Record<string, unknown>
+      return {
+        ...(rec.id !== undefined ? { id: rec.id } : {}),
+        ...(rec.fieldId !== undefined ? { fieldId: rec.fieldId } : {}),
+        ...(rec.meaning !== undefined ? { meaning: rec.meaning } : {}),
+        ...(Object.hasOwn(rec, 'value') ? { value: rec.value } : {}),
+        ...(rec.grounded !== undefined ? { grounded: rec.grounded } : {}),
+      }
+    }
     const entryOrdinalOf = (call: PendingCall): number | undefined =>
       typeof call.entryOrdinal === 'number'
         ? call.entryOrdinal
@@ -280,6 +304,8 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
       if (complete || command === 'PAUSE') return
       if (failure) return failure
       if (done) return missing ? 'source_incomplete' : 'incomplete'
+      // Fail cleanly ONLY after committing already-paid replies and BEFORE dispatching new calls (#10).
+      if (guidanceFailure) return guidanceFailure
 
       // Independent requests share one publication. A failing peer must not discard a valid reply.
       draining = true
@@ -322,14 +348,31 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
           if (!Number.isSafeInteger(inputTokens) || inputTokens < 0 ||
               !Number.isSafeInteger(outputTokens) || outputTokens < 0 || outputTokens > request.max_tokens)
             throw Error('invalid_answer')
+          const auditMeta = request.promptDigest
+            ? {
+                promptDigest: request.promptDigest,
+                stage: request.stage,
+                ...(request.guidanceExamples !== undefined ||
+                request.guidanceOmissions !== undefined ||
+                request.budget !== undefined
+                  ? {
+                      request: {
+                        examples: (request.guidanceExamples ?? []).map(compactGuidanceExample),
+                        omissions: request.guidanceOmissions ?? [],
+                        budget: request.budget ?? null,
+                      },
+                    }
+                  : {}),
+              }
+            : undefined
           if (finish === 'length') {
             if (text !== '') throw Error('invalid_answer')
-            replies[request.key] = { text: '', inputTokens, outputTokens, finish: 'length' }
+            replies[request.key] = { text: '', inputTokens, outputTokens, finish: 'length', ...auditMeta }
           } else if (finish === undefined) {
             const parsed = typeof text === 'string' && JSON.parse(text)
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
               throw Error('invalid_answer')
-            replies[request.key] = { text, inputTokens, outputTokens }
+            replies[request.key] = { text, inputTokens, outputTokens, ...auditMeta }
           } else {
             throw Error('invalid_answer')
           }
@@ -351,9 +394,18 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
       const active = intent()
       if (abort.signal.aborted || !answered.size || !active || active === 'STOP') return failure
       answers = { ...answers, ...replies }
-      if (options?.loadGuidance) {
-        const freshGuidance = await options.loadGuidance()
-        message = { answered: replies, guidance: freshGuidance }
+      // Never let a guidance refresh error (e.g. keyring_unavailable) abort before checkpointing already-paid
+      // provider replies (#10). Skip refresh while draining a PAUSE or exiting on a peer failure; during RUN,
+      // catch refresh failures, publish the paid replies first, and fail only if another round would dispatch.
+      if (options?.loadGuidance && active === 'RUN' && !failure) {
+        try {
+          const freshGuidance = await options.loadGuidance()
+          message = { answered: replies, guidance: freshGuidance }
+        } catch (error) {
+          guidanceFailure =
+            error instanceof Error && failures.has(error.message) ? error.message : 'keyring_unavailable'
+          message = replies
+        }
       } else {
         message = replies
       }

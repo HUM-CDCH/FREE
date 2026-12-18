@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { reading } from './reading.mts'
 import { reviewExcerpts, validator } from '../src/evidence.ts'
 import { evidence } from '../src/citations.ts'
-import { Queue } from '../src/queue.ts'
+import { fingerprint, Queue } from '../src/queue.ts'
 const fixture = (mode = 'catalog') => {
   const { inputs, directory, answers, snapshot } = reading(mode)
   const source = {
@@ -205,4 +205,69 @@ test('validator(source, q) accepts retained values from earlier selections of th
   const badRev = structuredClone(mixed)
   badRev.snapshot.values[0].schemaRevisionId = randomUUID()
   assert.throws(() => check(currentJob, badRev))
+
+  // Round 2 #1: Adding a new field in sel2 must NOT break a completed Catalog record retained from sel1!
+  const extraField = { id: 'f-extra-r2', name: 'extraNote', type: 'string' as const }
+  const sel3 = randomUUID()
+  const rev3 = randomUUID()
+  const schema3 = {
+    ...inputs.schema,
+    schemaNodes: [...inputs.schema.schemaNodes, extraField],
+  }
+  const staged3 = q.stageSelection(job.id, currentJob.controlVersion, {
+    ...inputs,
+    selectionId: sel3,
+    schemaRevisionId: rev3,
+    schema: schema3,
+    replayKeyVersion: 2,
+  })
+  q.adoptSelection(job.id, staged3.controlVersion, staged3.selectionId, [])
+  const job3 = q.get(job.id)
+  const check3 = validator(source, q)
+
+  const addedFieldSnap = structuredClone(packet)
+  // Record 0 is retained from sel1 (only sel1's original fields — no extraNote fabricated!).
+  addedFieldSnap.snapshot.values[0].selectionId = sel1
+  addedFieldSnap.snapshot.values[1].selectionId = sel1
+  // Record 1 is produced by sel3 (has all of sel3's fields including extraNote!).
+  addedFieldSnap.snapshot.values[2].selectionId = sel3
+  addedFieldSnap.snapshot.values[2].schemaRevisionId = rev3
+  addedFieldSnap.snapshot.values[3].selectionId = sel3
+  addedFieldSnap.snapshot.values[3].schemaRevisionId = rev3
+  const rec1Id = addedFieldSnap.snapshot.values[2].recordId
+  addedFieldSnap.snapshot.values.push({
+    id: fingerprint([rec1Id, extraField.id]),
+    recordId: rec1Id,
+    fieldId: extraField.id,
+    path: ['records', 1, extraField.name],
+    selectionId: sel3,
+    schemaRevisionId: rev3,
+    node: extraField,
+    modelValue: 'Added note',
+    processing: 'saved',
+    grounding: 'ungrounded',
+    lineage: [],
+    evidence: [],
+  })
+  addedFieldSnap.snapshot.records[1] = { ...addedFieldSnap.snapshot.records[1], [extraField.name]: 'Added note' }
+  check3(job3, addedFieldSnap)
+
+  // Missing one of sel1's own fields on retained record 0 is STILL rejected!
+  const missingSel1Field = structuredClone(addedFieldSnap)
+  missingSel1Field.snapshot.values = missingSel1Field.snapshot.values.filter((v: any) => v.id !== addedFieldSnap.snapshot.values[1].id)
+  const { [addedFieldSnap.snapshot.values[1].node.name]: _removed, ...partialRec0 } = missingSel1Field.snapshot.records[0]
+  missingSel1Field.snapshot.records[0] = partialRec0
+  assert.throws(() => check3(job3, missingSel1Field))
+
+  // Missing sel3's new field on a record produced by sel3 is STILL rejected!
+  const missingSel3Field = structuredClone(addedFieldSnap)
+  missingSel3Field.snapshot.values = missingSel3Field.snapshot.values.filter((v: any) => v.fieldId !== extraField.id)
+  delete missingSel3Field.snapshot.records[1][extraField.name]
+  assert.throws(() => check3(job3, missingSel3Field))
+
+  // An obsolete empty record with 0 values is STILL rejected on completion!
+  const emptyRecord = structuredClone(addedFieldSnap)
+  emptyRecord.snapshot.records.push({})
+  emptyRecord.snapshot.recordScopes[2] = emptyRecord.snapshot.recordScopes[0]
+  assert.throws(() => check3(job3, emptyRecord))
 })

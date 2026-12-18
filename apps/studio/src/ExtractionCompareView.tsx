@@ -223,6 +223,16 @@ function compareUnchangedItemCount(row: ComparedFieldRow): string | null {
   return count > 0 ? `${count} unchanged ${count === 1 ? 'item' : 'items'}` : null
 }
 
+function cutForOption(
+  opt: CompareTargetOption | null | undefined,
+  loadedPage: DurablePage | null | undefined,
+): SavedReviewCut | undefined {
+  if (!opt || opt.snapshotVersion === undefined) return undefined
+  const feedbackVersion = opt.feedbackVersion ?? loadedPage?.feedbackVersion
+  if (feedbackVersion === undefined) return undefined
+  return { snapshotVersion: opt.snapshotVersion, feedbackVersion }
+}
+
 function targetKeyFor(extractionId: string, cut?: SavedReviewCut | null): string {
   return cut ? `${extractionId}@s${cut.snapshotVersion}:f${cut.feedbackVersion}` : extractionId
 }
@@ -358,6 +368,9 @@ export default function ExtractionCompareView({
           }
         }
         if (shownExtractionId && options.some((option) => option.extractionId === shownExtractionId)) {
+          const parentOption = options.find(
+            (option) => option.extractionId === shownExtractionId && option.snapshotVersion === undefined,
+          )
           const summary = await api.readHistorySummary(shownExtractionId, controller.signal).catch(() => null)
           if (!controller.signal.aborted && summary && summary.snapshots.length > 1) {
             for (const snap of [...summary.snapshots].reverse()) {
@@ -368,6 +381,11 @@ export default function ExtractionCompareView({
                   extractionId: shownExtractionId,
                   snapshotVersion: snap.version,
                   label: `Current run · snapshot ${snap.version}`,
+                  strategy: parentOption?.strategy,
+                  schemaRevisionId: parentOption?.schemaRevisionId ?? null,
+                  sourceRevisionNumber: parentOption?.sourceRevisionNumber,
+                  currentSource: parentOption?.currentSource,
+                  createdAt: parentOption?.createdAt,
                 })
               }
             }
@@ -601,14 +619,8 @@ export default function ExtractionCompareView({
         nextCompare = { mode: 'template', fromRevisionId, toRevisionId }
       }
     } else if (baselineOption && targetOption) {
-      const baselineCut =
-        baselineOption.snapshotVersion !== undefined && baselineOption.feedbackVersion !== undefined
-          ? { snapshotVersion: baselineOption.snapshotVersion, feedbackVersion: baselineOption.feedbackVersion }
-          : undefined
-      const targetCut =
-        targetOption.snapshotVersion !== undefined && targetOption.feedbackVersion !== undefined
-          ? { snapshotVersion: targetOption.snapshotVersion, feedbackVersion: targetOption.feedbackVersion }
-          : undefined
+      const baselineCut = cutForOption(baselineOption, baselinePage)
+      const targetCut = cutForOption(targetOption, targetPage)
       nextCompare = {
         mode: 'runs',
         baselineExtractionId: baselineOption.extractionId,
@@ -632,6 +644,8 @@ export default function ExtractionCompareView({
     targetSchema?.schemaRevisionId,
     baselineOption,
     targetOption,
+    baselinePage,
+    targetPage,
     currentSchema?.schemaRevisionId,
   ])
 
@@ -833,19 +847,13 @@ export default function ExtractionCompareView({
         ? {
             extractionId: targetOption.extractionId,
             valueId: row.target.valueId,
-            cut:
-              targetOption.snapshotVersion !== undefined && targetOption.feedbackVersion !== undefined
-                ? { snapshotVersion: targetOption.snapshotVersion, feedbackVersion: targetOption.feedbackVersion }
-                : undefined,
+            cut: cutForOption(targetOption, targetPage),
           }
         : onReviewField && baselineOption && row.baseline.valueId
           ? {
               extractionId: baselineOption.extractionId,
               valueId: row.baseline.valueId,
-              cut:
-                baselineOption.snapshotVersion !== undefined && baselineOption.feedbackVersion !== undefined
-                  ? { snapshotVersion: baselineOption.snapshotVersion, feedbackVersion: baselineOption.feedbackVersion }
-                  : undefined,
+              cut: cutForOption(baselineOption, baselinePage),
             }
           : null
 
@@ -1252,7 +1260,7 @@ export default function ExtractionCompareView({
                     </QuietAction>
                   </>
                 )}
-                {onOpenTarget && targetOption && (
+                {onOpenTarget && targetOption && (targetOption.snapshotVersion === undefined || cutForOption(targetOption, targetPage) !== undefined) && (
                   <>
                     {' · '}
                     <QuietAction
@@ -1260,9 +1268,7 @@ export default function ExtractionCompareView({
                       onClick={() =>
                         onOpenTarget(
                           targetOption.extractionId,
-                          targetOption.snapshotVersion !== undefined && targetOption.feedbackVersion !== undefined
-                            ? { snapshotVersion: targetOption.snapshotVersion, feedbackVersion: targetOption.feedbackVersion }
-                            : undefined,
+                          cutForOption(targetOption, targetPage),
                         )
                       }
                     >

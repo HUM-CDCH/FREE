@@ -390,6 +390,16 @@ export function createDesktopDurableApi(
       return buildDesktopExtractionModelListing(options?.getWorkspace?.())
     },
 
+    getTargetLimits(targetId) {
+      const workspace = options?.getWorkspace?.()
+      if (!workspace || workspace.connections.length === 0) return null
+      const matched = targetId
+        ? workspace.connections.find(conn => conn.id === targetId)
+        : effectiveRoleTarget(workspace as DesktopWorkspaceState, 'extract') ?? workspace.connections[0]
+      if (!matched) return null
+      return { contextTokens: matched.contextTokens, maxTokens: matched.maxTokens }
+    },
+
     async listSchemaRevisions(_projectContextId, extractionSchemaId, limit, signal) {
       checkAborted(signal)
       try {

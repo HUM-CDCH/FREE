@@ -66,7 +66,7 @@ export type StoredCandidate = {
   node: SchemaNode
   modelDigest: string
   value: unknown
-  sourceContext: string
+  sourceContext: string | null
   grounded: boolean
 }
 
@@ -240,6 +240,7 @@ export class DurableStore {
       ? this.q.db.prepare(sql).all(jobId, feedbackVersion, valueId)
       : this.q.db.prepare(sql).all(jobId, feedbackVersion)
     const selectionCache = new Map<number, string>()
+    const valueSelectionCache = new Map<number, Map<string, string>>()
     const selectionForVersion = (ver: number) => {
       let sel = selectionCache.get(ver)
       if (!sel) {
@@ -252,22 +253,45 @@ export class DurableStore {
       }
       return sel
     }
-    return rows.map(row => ({
-      id: String(row.id),
-      projectId: String(row.project),
-      extractionId: String(row.job),
-      valueId: String(row.valueId),
-      revision: Number(row.valueRevision),
-      feedbackVersion: Number(row.revision),
-      snapshotVersion: Number(row.version),
-      selectionId: selectionForVersion(Number(row.version)),
-      slot: String(row.slot),
-      digest: String(row.digest),
-      included: row.included === 1,
-      createdAt: String(row.createdAt),
-      decision: JSON.parse(String(row.decision)) as Decision,
-      candidate: asStoredCandidate(row.candidate),
-    }))
+    // Attribute each correction to the corrected value's own producing selectionId (#12),
+    // matching `packages/extraction/src/durable-repository.ts:134` rather than the checkpoint's latest selection.
+    const producingSelectionFor = (ver: number, valId: string) => {
+      let map = valueSelectionCache.get(ver)
+      if (!map) {
+        map = new Map<string, string>()
+        if (ver > 0) {
+          try {
+            for (const v of this.snapshotValues(jobId, ver).values) {
+              map.set(v.id, v.selectionId)
+            }
+          } catch {
+            /* fall back to checkpoint selection below */
+          }
+        }
+        valueSelectionCache.set(ver, map)
+      }
+      return map.get(valId) ?? selectionForVersion(ver)
+    }
+    return rows.map(row => {
+      const ver = Number(row.version)
+      const valId = String(row.valueId)
+      return {
+        id: String(row.id),
+        projectId: String(row.project),
+        extractionId: String(row.job),
+        valueId: valId,
+        revision: Number(row.valueRevision),
+        feedbackVersion: Number(row.revision),
+        snapshotVersion: ver,
+        selectionId: producingSelectionFor(ver, valId),
+        slot: String(row.slot),
+        digest: String(row.digest),
+        included: row.included === 1,
+        createdAt: String(row.createdAt),
+        decision: JSON.parse(String(row.decision)) as Decision,
+        candidate: asStoredCandidate(row.candidate),
+      }
+    })
   }
 
   private resultSchemaRevisions(jobId: string, projectId: string): ResultSchemaRevision[] {
@@ -345,7 +369,9 @@ export class DurableStore {
       const decision = JSON.parse(String(row.decision)) as Decision
       if (decision.approvedCells !== undefined || decision.action !== 'EDITED') continue
       const candidate = asStoredCandidate(row.candidate)
-      if (candidate) out.push({ id: String(row.id), candidate })
+      if (candidate && typeof candidate.sourceContext === 'string' && candidate.sourceContext.length > 0) {
+        out.push({ id: String(row.id), candidate })
+      }
     }
     return out
   }
@@ -609,7 +635,7 @@ export class DurableStore {
     valueId: string,
     raw: unknown,
     sourceContext?: Record<string, unknown>,
-    options?: { omitCandidate?: boolean },
+    options?: { omitCandidate?: boolean; omitSourceContext?: boolean },
   ) {
     const parsed = durableCorrectionSchema.safeParse(raw)
     if (!parsed.success) throw Error('invalid_edit')
@@ -643,10 +669,11 @@ export class DurableStore {
       const nextValueRev = currentValueRev + 1
       const nextFeedback = this.projectFeedbackVersion(head.inputs.projectId) + 1
       const omitCandidate = options?.omitCandidate === true
-      const included = !omitCandidate && input.included && input.action === 'EDITED'
+      const omitSourceContext = options?.omitSourceContext === true
+      const included = !omitCandidate && !omitSourceContext && input.included && input.action === 'EDITED'
       const candidate = omitCandidate
         ? null
-        : buildCandidate(corrId, value, decision, head.inputs.sourceRevisionId, sourceContext)
+        : buildCandidate(corrId, value, decision, head.inputs.sourceRevisionId, sourceContext, { omitSourceContext })
       const now = new Date().toISOString()
       this.q.db
         .prepare(
@@ -673,7 +700,12 @@ export class DurableStore {
     })
   }
 
-  saveCellApproval(id: string, valueId: string, raw: unknown, options?: { omitCandidate?: boolean }) {
+  saveCellApproval(
+    id: string,
+    valueId: string,
+    raw: unknown,
+    options?: { omitCandidate?: boolean; omitSourceContext?: boolean },
+  ) {
     const parsed = durableCellApprovalSchema.safeParse(raw)
     if (!parsed.success) throw Error('invalid_edit')
     const input = parsed.data
@@ -754,9 +786,11 @@ export class DurableStore {
       const corrId = randomUUID()
       const nextValueRev = currentValueRev + 1
       const nextFeedback = baseFeedback + 1
-      const candidate = options?.omitCandidate
+      const omitCandidate = options?.omitCandidate === true
+      const omitSourceContext = options?.omitSourceContext === true
+      const candidate = omitCandidate
         ? null
-        : buildCandidate(corrId, value, decision, head.inputs.sourceRevisionId)
+        : buildCandidate(corrId, value, decision, head.inputs.sourceRevisionId, undefined, { omitSourceContext })
       const now = new Date().toISOString()
       this.q.db
         .prepare(
@@ -986,35 +1020,54 @@ export class DurableStore {
     }
     const captures: Array<Record<string, unknown>> = []
     if (includeSnapshots) {
-      // Derive saved-output call audit records from committed checkpoint answers (#20) so answered calls
-      // carry a real `outputDigest` and display "Saved output" in Technical History, while unanswered calls
-      // display "No saved output".
-      const latestPerSelection = this.q.db
-        .prepare(
-          `SELECT max(version) AS ver, selection, attempt FROM checkpoint
-           WHERE job=? GROUP BY selection ORDER BY ver ASC`,
-        )
-        .all(id)
-      const seenKeys = new Set<string>()
-      for (const row of latestPerSelection) {
-        const packet = this.q.latest(id, Number(row.ver))
+      // Reconstruct per-(selection, attempt, unitKey) call audit records chronologically across every
+      // checkpoint (#11, #20): preserves the original attemptId across Pause/Resume, retains separate
+      // records when explicit reprocessing re-runs the same unit key under a new selection, and uses
+      // the guidance-aware `promptDigest` for `inputDigest` when present.
+      let prevSelection: string | null = null
+      let prevAnswers: Record<string, string> = Object.create(null)
+      const capturedAttempts = new Set<string>()
+      for (const cp of checkpoints) {
+        const packet = this.q.latest(id, cp.version)
         if (!packet) continue
-        const selectionId = String(row.selection)
-        const attemptId = String(row.attempt)
+        if (cp.selection !== prevSelection) {
+          prevSelection = cp.selection
+          prevAnswers = Object.create(null)
+        }
+        const nextAnswers: Record<string, string> = Object.create(null)
         for (const [unitKey, answer] of Object.entries(packet.answers)) {
-          if (seenKeys.has(unitKey)) continue
-          seenKeys.add(unitKey)
+          const encoded = canonicalJson(answer)
+          nextAnswers[unitKey] = encoded
+          if (prevAnswers[unitKey] === encoded) continue
+          capturedAttempts.add(cp.attempt)
+          const outputPayload = {
+            text: answer.text,
+            inputTokens: answer.inputTokens,
+            outputTokens: answer.outputTokens,
+            ...(answer.finish ? { finish: answer.finish } : {}),
+          }
           const outputDigest = createHash('sha256')
-            .update(answer.text ? answer.text : canonicalJson(answer))
+            .update(answer.text ? answer.text : canonicalJson(outputPayload))
             .digest('hex')
+          const promptDigest =
+            typeof answer.promptDigest === 'string' && /^[a-f0-9]{64}$/.test(answer.promptDigest)
+              ? answer.promptDigest
+              : undefined
+          const stage =
+            typeof answer.stage === 'string' && answer.stage
+              ? answer.stage
+              : answer.finish === 'length'
+                ? 'truncated'
+                : 'extraction'
           captures.push({
-            id: unitKey,
-            attemptId,
-            selectionId,
+            id: `${cp.selection}:${cp.attempt}:v${cp.version}:${unitKey}`,
+            attemptId: cp.attempt,
+            selectionId: cp.selection,
             answered: true,
             invoked: true,
-            descriptor: { stage: answer.finish === 'length' ? 'truncated' : 'extraction' },
-            inputDigest: unitKey,
+            descriptor: { stage, unitKey },
+            inputDigest: promptDigest ?? unitKey,
+            request: answer.request ?? null,
             outputDigest,
             output: {
               inputTokens: answer.inputTokens,
@@ -1023,6 +1076,7 @@ export class DurableStore {
             },
           })
         }
+        prevAnswers = nextAnswers
       }
       const attemptSelection = new Map<string, string>()
       for (const cp of checkpoints) attemptSelection.set(cp.attempt, cp.selection)
@@ -1031,8 +1085,8 @@ export class DurableStore {
         .all(id)
       for (const row of callRows) {
         const answered = row.answered === 1
-        if (answered && seenKeys.size > 0) continue
         const attemptId = String(row.attempt)
+        if (answered && capturedAttempts.has(attemptId)) continue
         captures.push({
           id: String(row.id),
           attemptId,
@@ -1041,6 +1095,7 @@ export class DurableStore {
           invoked: !answered,
           descriptor: { stage: 'extraction' },
           inputDigest: null,
+          request: null,
           outputDigest: null,
           output: null,
         })
@@ -1365,7 +1420,7 @@ export class DurableStore {
     if (!selected) throw Error('unknown_extraction')
     const decision = selected.decision as Decision
     const candidate = selected.candidate as StoredCandidate | null
-    if (input.included && !candidate) throw Error('invalid_edit')
+    if (input.included && (!candidate || !candidate.sourceContext)) throw Error('invalid_edit')
     let preservedContext: Record<string, unknown> | undefined
     if (candidate?.sourceContext) {
       try {
@@ -1387,7 +1442,7 @@ export class DurableStore {
         included: input.included,
       },
       preservedContext,
-      { omitCandidate: !candidate },
+      { omitCandidate: !candidate, omitSourceContext: candidate !== null && !candidate.sourceContext },
     )
   }
 
