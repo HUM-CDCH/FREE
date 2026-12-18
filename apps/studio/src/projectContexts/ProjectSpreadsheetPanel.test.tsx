@@ -87,3 +87,59 @@ it('preserves direct Web upload and uses its newly returned revision', async () 
   await screen.findByRole('status')
   expect(api.suggest).toHaveBeenCalledWith(project, next.projectSpreadsheetVersionId, undefined, expect.any(AbortSignal))
 })
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+it('a failed read offers Try again, and the file input waits only while a read is in flight', async () => {
+  const first = deferred<ProjectSpreadsheetVersion | null>()
+  const second = deferred<ProjectSpreadsheetVersion | null>()
+  const api: ProjectSpreadsheetApi = {
+    current: vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise),
+    upload: vi.fn().mockResolvedValue(version),
+    suggest: vi.fn().mockResolvedValue(undefined),
+  }
+  render(<ProjectSpreadsheetPanel api={api} projectContextId={project} onSaved={vi.fn()} />)
+  fireEvent.click(screen.getByRole('button', { name: /spreadsheet of examples/ }))
+  const choose = screen.getByLabelText(/Drop a spreadsheet/)
+  expect(choose).toBeDisabled()
+
+  first.reject(new Error('Studio is unavailable.'))
+  expect(await screen.findByRole('alert')).toHaveTextContent("Could not load this project's spreadsheet. Studio is unavailable.")
+  expect(choose).toBeEnabled()
+
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(choose).toBeDisabled()
+  expect(api.current).toHaveBeenCalledTimes(2)
+  second.resolve(version)
+  await screen.findByText('Index.xlsx')
+  expect(choose).toBeEnabled()
+  expect(api.upload).not.toHaveBeenCalled()
+})
+
+it('uploads a file dropped after a failed read as one with no known revision, and Try again waits for it', async () => {
+  const upload = deferred<ProjectSpreadsheetVersion>()
+  const api: ProjectSpreadsheetApi = {
+    current: vi.fn().mockRejectedValue(new Error('Studio is unavailable.')),
+    upload: vi.fn().mockReturnValue(upload.promise),
+    suggest: vi.fn().mockResolvedValue(undefined),
+  }
+  render(<ProjectSpreadsheetPanel api={api} projectContextId={project} onSaved={vi.fn()} />)
+  fireEvent.click(screen.getByRole('button', { name: /spreadsheet of examples/ }))
+  await screen.findByRole('alert')
+
+  fireEvent.drop(screen.getByLabelText(/Drop a spreadsheet/).closest('label')!, { dataTransfer: { files: [file] } })
+  expect(api.upload).toHaveBeenCalledWith(project, file, null, expect.any(AbortSignal))
+  expect(screen.getByRole('button', { name: 'Try again' })).toBeDisabled()
+
+  upload.resolve(version)
+  await screen.findByText(/revision 1/)
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(api.current).toHaveBeenCalledOnce()
+  expect(screen.getByRole('button', { name: 'Generate template suggestion' })).toBeEnabled()
+})

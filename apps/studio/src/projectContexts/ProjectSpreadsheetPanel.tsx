@@ -138,14 +138,23 @@ export default function ProjectSpreadsheetPanel({
     { status: 'idle' | 'building' | 'saved' } | { status: 'failed'; message: string }
   >({ status: 'idle' })
   const busy = disabled || spreadsheetUploading || spreadsheetTemplate.status === 'building'
+  // A file can be chosen once the read of the current spreadsheet has settled, even when it failed.
+  const choosable = !busy && spreadsheet.status !== 'loading'
   const spreadsheetShown = spreadsheetExpanded ??
     ((spreadsheet.status === 'ready' && spreadsheet.version !== null) ||
       spreadsheetUploading || spreadsheetTemplate.status !== 'idle')
   const lifetime = useRef<AbortController | null>(null)
+  // Bumped by Try again after a failed read of the current spreadsheet.
+  const [readAttempt, setReadAttempt] = useState(0)
 
   useEffect(() => {
     const controller = new AbortController()
     lifetime.current = controller
+    return () => controller.abort()
+  }, [projectContextId, api])
+
+  useEffect(() => {
+    const controller = new AbortController()
     const { signal } = controller
     api.current(projectContextId, signal).then(
       version => {
@@ -159,10 +168,17 @@ export default function ProjectSpreadsheetPanel({
       },
     )
     return () => controller.abort()
-  }, [projectContextId, api])
+  }, [projectContextId, api, readAttempt])
+
+  // Never while a file uploads, so a read and an upload never race to set the current spreadsheet.
+  function retryRead() {
+    if (busy || spreadsheet.status !== 'error') return
+    setSpreadsheet({ status: 'loading' })
+    setReadAttempt(attempt => attempt + 1)
+  }
 
   function chooseFile(file: File) {
-    if (busy || spreadsheet.status !== 'ready') return
+    if (!choosable) return
     setSpreadsheetError(null)
     setSpreadsheetTemplate({ status: 'idle' })
     if (api.local) setPendingFile(file)
@@ -170,12 +186,15 @@ export default function ProjectSpreadsheetPanel({
   }
 
   async function uploadSpreadsheetFile(file: File) {
-    if (busy || spreadsheet.status !== 'ready') return
+    if (!choosable) return
     const signal = lifetime.current!.signal
+    // After a failed read the current revision is unknown and goes as none: Web ignores it, and Desktop refuses the
+    // upload (`spreadsheet_changed`) when a revision exists, rather than add one over a revision it was not shown.
+    const shownVersionId = spreadsheet.status === 'ready' ? spreadsheet.version?.projectSpreadsheetVersionId ?? null : null
     setSpreadsheetUploading(true)
     setSpreadsheetError(null)
     try {
-      const version = await api.upload(projectContextId, file, spreadsheet.version?.projectSpreadsheetVersionId ?? null, signal)
+      const version = await api.upload(projectContextId, file, shownVersionId, signal)
       if (signal.aborted) return
       setSpreadsheet({ status: 'ready', version })
       setPendingFile(null)
@@ -246,7 +265,8 @@ export default function ProjectSpreadsheetPanel({
 
         {spreadsheet.status === 'error' && (
           <p className="text-[11px] text-danger [overflow-wrap:anywhere]" role="alert">
-            Could not load this project's spreadsheet. {spreadsheet.message}
+            Could not load this project's spreadsheet. {spreadsheet.message}{' '}
+            <Button variant="secondary" size="sm" disabled={busy} onClick={retryRead}>Try again</Button>
           </p>
         )}
         {spreadsheet.status === 'ready' && spreadsheet.version && (
@@ -300,7 +320,7 @@ export default function ProjectSpreadsheetPanel({
               className="sr-only"
               type="file"
               accept=".xlsx"
-              disabled={busy || spreadsheet.status !== 'ready'}
+              disabled={!choosable}
               onChange={(event) => {
                 const file = event.target.files?.[0]
                 event.target.value = ''
@@ -319,7 +339,7 @@ export default function ProjectSpreadsheetPanel({
           {pendingFile && (
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="break-all">{pendingFile.name}</span>
-              <Button size="sm" disabled={busy} onClick={() => void uploadSpreadsheetFile(pendingFile)}>
+              <Button size="sm" disabled={!choosable} onClick={() => void uploadSpreadsheetFile(pendingFile)}>
                 Save spreadsheet
               </Button>
               <Button size="sm" disabled={busy} onClick={() => { setPendingFile(null); setSpreadsheetError(null) }}>
