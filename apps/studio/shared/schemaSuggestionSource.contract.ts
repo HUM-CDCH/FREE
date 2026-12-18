@@ -20,18 +20,23 @@ export const sourceOmissionSchema = z
  * What one Schema Suggestion's model call received of its Source Document: all of it, or everything except the
  * declared ranges. A suggestion made from excerpts says so; it never claims whole-source coverage.
  */
-export const sourceCoverageSchema = z.discriminatedUnion('complete', [
-  z.object({ complete: z.literal(true) }).strict(),
-  z
-    .object({
-      complete: z.literal(false),
-      sourceCharacters: z.number().int().positive(),
-      omitted: z.array(sourceOmissionSchema).min(1),
-      /** The Source Representation revision it describes; absent from a declaration recorded before it was kept. */
-      sourceRepresentationRevisionId: z.string().optional(),
-    })
-    .strict(),
-])
+export function coverageSchema(limits?: { omissions: number; revisionId: number }) {
+  const omissions = z.array(sourceOmissionSchema).min(1)
+  return z.discriminatedUnion('complete', [
+    z.object({ complete: z.literal(true) }).strict(),
+    z
+      .object({
+        complete: z.literal(false),
+        sourceCharacters: z.number().int().positive(),
+        omitted: limits ? omissions.max(limits.omissions) : omissions,
+        /** The Source Representation revision it describes; absent from a declaration recorded before it was kept. */
+        sourceRepresentationRevisionId: (limits ? z.string().trim().min(1).max(limits.revisionId) : z.string()).optional(),
+      })
+      .strict(),
+  ])
+}
+
+export const sourceCoverageSchema = coverageSchema()
 
 export type SourceOmission = z.infer<typeof sourceOmissionSchema>
 export type SourceCoverage = z.infer<typeof sourceCoverageSchema>

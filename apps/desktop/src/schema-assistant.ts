@@ -3,14 +3,9 @@ import { isDeepStrictEqual } from 'node:util'
 import { BATCH_EXTRACTION_SELECTION_LIMIT } from 'extraction/batch'
 import { z } from 'zod'
 import {
-  duplicateFieldKeys,
-  enumerateFieldPaths,
-  mkId,
-  parseBatchSuggestionDefinition,
   parseSchemaDefinition,
   recordScopeSchema,
   templateToSchemaDefinition,
-  type FieldNote,
   type RecordScope,
   type SavedSchemaDefinition,
   type SchemaDefinition,
@@ -19,17 +14,17 @@ import {
 import { ApiError } from '../../studio/api/_http.ts'
 import {
   EXCERPT_THRESHOLD,
-  schemaPrompt,
   schemaSourceExcerpts,
   schemaSourceWindows,
   type SourcePageSpan,
 } from '../../studio/api/_schema.ts'
 import { reduceSchemas } from '../../studio/api/_schema_reduction.ts'
 import {
-  parseSchemaEditOutput,
-  schemaEditPrompt,
-  suggestedFieldNotes,
-} from '../../studio/api/_schema_edit_output.ts'
+  asSuggestion, MERGE_INSTRUCTION, modelSuggestedDefinition, readSchemaResponse, schemaRequest,
+  SOURCE_SUGGESTION_INSTRUCTION, unionInstruction, type SuggestedSchema,
+} from '../../studio/api/_schema_suggestion_core.ts'
+import { usesNuextractProtocol } from '../../studio/shared/modelConfig.contract.ts'
+import { providerDescriptors } from '../../studio/shared/providerCatalog.ts'
 import {
   CHAT_INTENT_FALLBACK,
   CHAT_INTENT_INSTRUCTIONS,
@@ -38,6 +33,7 @@ import {
 } from '../../studio/api/_chat_intent_core.ts'
 import {
   buildSchemaEditProposal,
+  duplicateFieldRefusal,
   NO_EDIT_SOURCE,
   SCHEMA_EDIT_FAILED,
   schemaChatContext,
@@ -45,6 +41,8 @@ import {
 } from '../../studio/api/_schema_edit_core.ts'
 import {
   ANSWER_INSTRUCTIONS,
+  collectWindowAnswers,
+  windowAnswerOf,
   NO_SOURCE,
   answerOf,
   answerPrompt,
@@ -72,7 +70,9 @@ import {
 import type { SchemaEditResponse as StudioSchemaEditResponse } from '../../studio/shared/schemaEdit.contract.ts'
 import type { ResultCorrectionProposal } from '../../studio/shared/resultCorrection.contract.ts'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract.ts'
-import { preserveNodeIdsFromBase, summarizeSchemaRevision } from '../../studio/shared/schemaChanges.ts'
+import { boundedHistory as boundChatHistory } from '../../studio/shared/chatHistory.ts'
+import { reconcileGeneratedSchema } from '../../studio/shared/generatedSchema.ts'
+import { summarizeSchemaRevision } from '../../studio/shared/schemaChanges.ts'
 import { containsAuthUrl, sameModelConfig, type ModelConfig, type Role, type Target } from './connections.ts'
 import { complete, type BeforeRetry, type Reply, type Request } from './transport.ts'
 
@@ -274,63 +274,8 @@ export type ProposeCorrectionsInput = {
 const MAX_SUGGESTION_SOURCES = 5
 const MAX_INSTRUCTION_CHARS = 12_000
 const MAX_GENERATE_INSTRUCTION_CHARS = 200_000
-const MAX_CHAT_HISTORY_CHARS = 24_000
-const MAX_CHAT_HISTORY_MESSAGES = 200
-const OMITTED_HISTORY_NOTE: ChatHistory[number] = { role: 'note', text: 'Earlier messages are left out.' }
-const STEP_NOTE_PREFIX = 'The researcher chose '
-const DOCUMENT_NOTE_PREFIX = 'The researcher turned to the Source Document '
-
-function isExplicitDocumentNote(entry: ChatHistory[number] | undefined): boolean {
-  return Boolean(entry && entry.role === 'note' && entry.text.startsWith(DOCUMENT_NOTE_PREFIX))
-}
-
-function isDocumentAttributionNote(entry: ChatHistory[number] | undefined): boolean {
-  return Boolean(
-    entry &&
-    entry.role === 'note' &&
-    entry.text !== OMITTED_HISTORY_NOTE.text &&
-    !entry.text.startsWith(STEP_NOTE_PREFIX),
-  )
-}
-
 const uuidSchema = z.uuid()
 const whereSchema = z.strictObject({ view: chatViewSchema, results: z.boolean() })
-
-const SUGGEST_SYSTEM_INSTRUCTIONS =
-  'Propose a compact extraction schema grounded in the supplied source document. ' +
-  'Return only one JSON object containing schema fields and type tokens, with no extracted values, Markdown, or commentary.'
-
-const EDIT_SYSTEM_INSTRUCTIONS =
-  'Revise the researcher\'s extraction schema. Return only one JSON object, with no Markdown or commentary: ' +
-  'the complete compact schema in "template" and field note edits in "fieldDescriptions", with no extracted values.'
-
-const DEFINITIONS_GUIDANCE =
-  ' Give every kept field one definition, taken or combined from the supplied ones, in its group\'s "_description" or in "fieldDescriptions".'
-
-const SOURCE_SUGGESTION_INSTRUCTION =
-  'Suggest reusable extraction fields for this Source Document. FREE records Evidence and its locations itself, so suggest only fields that describe the content of the researcher\'s records.'
-
-const BATCH_MERGE_INSTRUCTION =
-  'Return one compact Extraction Schema containing only fields present in every supplied Source Document suggestion. ' +
-  'Do not include extracted values, alternatives or merge notes; FREE records Evidence and its locations itself, so keep only fields that describe the content of the researcher\'s records.' +
-  DEFINITIONS_GUIDANCE
-
-function windowUnionInstruction(recordScope: RecordScope | null | undefined): string {
-  const scopeDesc = recordScope === 'records'
-    ? 'one of the many records the document holds, and how to tell where each begins'
-    : 'a complete root record of the whole document'
-  return (
-    `Return one compact Extraction Schema for one Source Document from the supplied schemas, each suggested from one part of it: keep every field found in any of them, ` +
-    `folding fields that name the same thing into one field of one supported shape, and write one _description that defines ${scopeDesc}. ` +
-    'Do not include extracted values, alternatives or merge notes; FREE records Evidence and its locations itself, so keep only fields that describe the content of the researcher\'s records.' +
-    DEFINITIONS_GUIDANCE
-  )
-}
-
-type SuggestedSchema = {
-  readonly template: Record<string, unknown>
-  readonly fieldDescriptions: readonly FieldNote[]
-}
 
 const KNOWN_ERROR_CODES = new Set([
   'connection_changed', 'connection_missing', 'credential_missing', 'keyring_unavailable',
@@ -414,68 +359,7 @@ function normalizeHistory(raw: unknown): ChatHistory {
   return boundChatHistory(parsed.data)
 }
 
-export function boundChatHistory(
-  history: ChatHistory,
-  maxChars = MAX_CHAT_HISTORY_CHARS,
-  maxMessages = MAX_CHAT_HISTORY_MESSAGES,
-): ChatHistory {
-  let used = 0
-  let start = history.length
-  while (start > 0 && history.length - start < maxMessages) {
-    const size = history[start - 1]!.text.length
-    if (used + size > maxChars) break
-    used += size
-    start -= 1
-  }
-  if (start === 0) return history
-  const kept = history.slice(start)
-  const before = history.slice(0, start)
-  const hasExplicitDocumentNote =
-    isExplicitDocumentNote(kept[0]) || before.some(isExplicitDocumentNote)
-  const docNote = hasExplicitDocumentNote
-    ? (isExplicitDocumentNote(kept[0]) ? undefined : before.findLast(isExplicitDocumentNote))
-    : (isDocumentAttributionNote(kept[0]) ? undefined : before.findLast(isDocumentAttributionNote))
-  return [OMITTED_HISTORY_NOTE, ...(docNote ? [docNote] : []), ...kept]
-}
-
-function withUniqueNodeIds(nodes: readonly SchemaNode[]): SchemaNode[] {
-  const seen = new Set<string>()
-  const visit = (node: SchemaNode): SchemaNode => {
-    const id = seen.has(node.id) ? mkId() : node.id
-    seen.add(id)
-    return node.children === undefined ? { ...node, id } : { ...node, id, children: node.children.map(visit) }
-  }
-  return nodes.map(visit)
-}
-
-function preserveFromBase(generated: SchemaDefinition, base: SchemaDefinition): SchemaDefinition {
-  const withIds = withUniqueNodeIds(preserveNodeIdsFromBase(generated.schemaNodes, base.schemaNodes))
-  const researcherNoteById = new Map<string, string>()
-  const researcherNoteByPath = new Map<string, string>()
-  for (const { id, path, node } of enumerateFieldPaths(base.schemaNodes)) {
-    if (node.description && !node.descriptionSource) {
-      researcherNoteById.set(id, node.description)
-      researcherNoteByPath.set(JSON.stringify(path), node.description)
-    }
-  }
-  const applyNotes = (nodes: readonly SchemaNode[], parentPath: readonly string[]): SchemaNode[] =>
-    nodes.map((node) => {
-      const path = [...parentPath, node.name]
-      const researcherNote = researcherNoteById.get(node.id) ?? researcherNoteByPath.get(JSON.stringify(path))
-      const next: SchemaNode = node.children
-        ? { ...node, children: applyNotes(node.children, path) }
-        : { ...node }
-      if (researcherNote) {
-        next.description = researcherNote
-        delete next.descriptionSource
-      }
-      return next
-    })
-  return {
-    recordDescription: generated.recordDescription,
-    schemaNodes: applyNotes(withIds, []),
-  }
-}
+export { boundChatHistory }
 
 function collectValueStrings(value: unknown, out: string[], seen = new Set<object>()): void {
   if (typeof value === 'string') {
@@ -607,45 +491,6 @@ function collectCorrectionUserStrings(
 
 function maxOutputTokens(config: ModelConfig, cap: number): number {
   return Math.max(1, Math.min(config.maxTokens, config.contextTokens - 1, cap))
-}
-
-const LEADING_REASONING_RE = /^(?:\s*<think>[\s\S]*?<\/think>\s*)+/i
-const STRICT_JSON_FENCE_RE = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n?```\s*$/i
-
-function parseStrictJsonObject(response: string): Record<string, unknown> | null {
-  const trimmed = response.trim()
-  if (!trimmed) return null
-  const parseObject = (candidate: string): Record<string, unknown> | null => {
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(candidate)
-    } catch {
-      return null
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
-    return parsed as Record<string, unknown>
-  }
-  const direct = parseObject(trimmed)
-  if (direct) return direct
-  const unthought = trimmed.replace(LEADING_REASONING_RE, '').trim()
-  if (!unthought) return null
-  const body = STRICT_JSON_FENCE_RE.exec(unthought)?.[1]?.trim() ?? unthought
-  return parseObject(body)
-}
-
-/**
- * Parses a single-window Q&A reply strictly with JSON.parse (no jsonrepair) after stripping only
- * outer `<think>...</think>` framing and cleanly closed Markdown code fences: requires strictly
- * `{"answer":"<text>"}` (ignoring null members). Returns `""` only for a valid `{"answer":""}`
- * ("nothing relevant" per `windowAnswerPrompt`), and returns `null` for truncated/malformed JSON
- * or any wrong shape so callers fail with `invalid_model_output`.
- */
-function windowAnswerOf(response: string): string | null {
-  const parsed = parseStrictJsonObject(response)
-  if (!parsed) return null
-  const reply = Object.fromEntries(Object.entries(parsed).filter(([, value]) => value !== null))
-  if (Object.keys(reply).length !== 1 || typeof reply.answer !== 'string') return null
-  return reply.answer.trim()
 }
 
 export class SchemaAssistant {
@@ -910,12 +755,12 @@ export class SchemaAssistant {
   ): Promise<SuggestedSchema> {
     const config = await resolveConfig()
     assertNoInlineKeyLeak(windowText, config.apiKey)
-    const guidance = schemaPrompt(instruction, recordScope)
-    const isNuextract = config.providerId === 'vllm' && /nuextract/i.test(config.id)
+    const { guidance, instructions } = schemaRequest(instruction, recordScope)
+    const isNuextract = usesNuextractProtocol(providerDescriptors[config.providerId], config.id)
     const raw = await this.callJson(
       config,
       'schema',
-      isNuextract ? '' : SUGGEST_SYSTEM_INSTRUCTIONS,
+      isNuextract ? '' : instructions,
       isNuextract ? `${guidance}\n\n${windowText}` : `${guidance}\n\nSource document:\n${windowText}`,
       4096,
       signal,
@@ -926,14 +771,7 @@ export class SchemaAssistant {
       verifyAssigned,
       isNuextract,
     )
-    const output = await parseSchemaEditOutput(raw)
-    if (typeof output.template._description !== 'string' || output.template._description.trim().length === 0) {
-      throw Error('invalid_model_output')
-    }
-    return {
-      template: output.template,
-      fieldDescriptions: suggestedFieldNotes(output.fieldDescriptions),
-    }
+    return asSuggestion(await readSchemaResponse(raw))
   }
 
   private async classify(
@@ -967,36 +805,16 @@ export class SchemaAssistant {
       const fresh = await resolveConfig()
       if (!sameModelConfig(fresh, original)) throw Error('connection_changed')
     }
-    if (!source) {
+    const ask = async (guidance: string, text: string, tokens: number, label = 'Source document') => {
+      checkAborted(signal)
       const config = await resolveConfig()
-      const raw = await this.callJson(
-        config,
-        'chat',
-        ANSWER_INSTRUCTIONS,
-        `${answerPrompt(question)}\n\nSource document:\n${NO_SOURCE}`,
-        4096,
-        signal,
-        verifyRetry(config),
-        verifyAssigned,
-      )
-      return answerOf(raw)
+      assertNoInlineKeyLeak([source?.markdown ?? '', text], config.apiKey)
+      return this.callJson(config, 'chat', ANSWER_INSTRUCTIONS, `${guidance}\n\n${label}:\n${text}`,
+        tokens, signal, verifyRetry(config), verifyAssigned)
     }
-
-    if (source.markdown.length <= EXCERPT_THRESHOLD) {
-      await checkStringsNoKeyLeak([source.markdown], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
-      const config = await resolveConfig()
-      assertNoInlineKeyLeak(source.markdown, config.apiKey)
-      const raw = await this.callJson(
-        config,
-        'chat',
-        ANSWER_INSTRUCTIONS,
-        `${answerPrompt(question)}\n\nSource document:\n${source.markdown}`,
-        4096,
-        signal,
-        verifyRetry(config),
-        verifyAssigned,
-      )
-      return answerOf(raw)
+    if (!source || source.markdown.length <= EXCERPT_THRESHOLD) {
+      if (source) await checkStringsNoKeyLeak([source.markdown], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
+      return answerOf(await ask(answerPrompt(question), source?.markdown ?? NO_SOURCE, 4096))
     }
 
     // Long source: answer each consecutive window and combine in order.
@@ -1004,38 +822,9 @@ export class SchemaAssistant {
     // straddling a 48,000-character cut cannot slip past per-window screening.
     const windows = schemaSourceWindows(source.markdown)
     await checkStringsNoKeyLeak([source.markdown, ...windows], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
-    const partials: string[] = []
-    for (let i = 0; i < windows.length; i++) {
-      checkAborted(signal)
-      const config = await resolveConfig()
-      assertNoInlineKeyLeak([source.markdown, windows[i]!], config.apiKey)
-      const prompt = windowAnswerPrompt(question, { index: i + 1, count: windows.length })
-      const raw = await this.callJson(
-        config,
-        'chat',
-        ANSWER_INSTRUCTIONS,
-        `${prompt}\n\nSource document:\n${windows[i]!}`,
-        2048,
-        signal,
-        verifyRetry(config),
-        verifyAssigned,
-      )
-      const partial = windowAnswerOf(raw)
-      if (partial === null) throw Error('invalid_model_output')
-      partials.push(partial)
-    }
-    checkAborted(signal)
-    const combineConfig = await resolveConfig()
-    const combinedRaw = await this.callJson(
-      combineConfig,
-      'chat',
-      ANSWER_INSTRUCTIONS,
-      `${combineWindowAnswersPrompt(question)}\n\nWindow answers:\n${formatWindowAnswers(partials)}`,
-      4096,
-      signal,
-      verifyRetry(combineConfig),
-      verifyAssigned,
-    )
+    const partials = await collectWindowAnswers(windows, async window =>
+      windowAnswerOf(await ask(windowAnswerPrompt(question, window), window.text, 2048)))
+    const combinedRaw = await ask(combineWindowAnswersPrompt(question), formatWindowAnswers(partials), 4096, 'Window answers')
     const combined = await answerOf(combinedRaw)
     if (combined === null) throw Error('invalid_model_output')
     return combined
@@ -1156,7 +945,7 @@ export class SchemaAssistant {
       }
       const batchDefinition = async (suggested: SuggestedSchema) => {
         let schema: SchemaDefinition
-        try { schema = parseBatchSuggestionDefinition(convert(suggested)) }
+        try { schema = modelSuggestedDefinition(suggested) }
         catch { throw Error('invalid_model_output') }
         const strings: string[] = []
         collectSchemaUserStrings(schema, strings)
@@ -1180,22 +969,20 @@ export class SchemaAssistant {
           }
           perDocument.push(await reduceSchemas(
             windowSuggestions.map((schema, idx) => ({ label: `WINDOW ${idx + 1}`, schema })),
-            text => suggest(text, windowUnionInstruction(effectiveRecordScope)),
+            text => suggest(text, unionInstruction(effectiveRecordScope)),
           ))
         }
         if (perDocument.length > 1) input.batch?.merging()
         return reduceSchemas(
           perDocument.map((schema, idx) => ({ label: `DOCUMENT ${idx + 1}`, schema })),
-          async (text, _step, group) => (empty && group.find(empty)) ?? suggest(text, BATCH_MERGE_INSTRUCTION),
+          async (text, _step, group) => (empty && group.find(empty)) ?? suggest(text, MERGE_INSTRUCTION),
         )
       }
       const definition = input.batch
         ? await combine(batchDefinition, schema => schema.schemaNodes.length === 0)
         : convert(await combine(async raw => raw))
 
-      const finalDefinition = baseDefinition
-        ? preserveFromBase(definition, baseDefinition)
-        : { ...definition, schemaNodes: withUniqueNodeIds(definition.schemaNodes) }
+      const finalDefinition = reconcileGeneratedSchema(definition, baseDefinition, 'retain')
 
       const saved: SavedSchemaDefinition = {
         ...finalDefinition,
@@ -1468,10 +1255,8 @@ export class SchemaAssistant {
         throw Error('invalid_request')
       }
 
-      const duplicates = duplicateFieldKeys(enumerateFieldPaths(definition.schemaNodes))
-      if (duplicates.length) {
-        return { status: 'refused', message: `Duplicate field paths: ${duplicates.join(', ')}` }
-      }
+      const refusal = duplicateFieldRefusal(definition)
+      if (refusal) return refusal
 
       const editUserStrings = collectChatInputStrings(instruction, history, offer, definition)
       await checkStringsNoKeyLeak(editUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
@@ -1728,13 +1513,13 @@ export class SchemaAssistant {
       )
       this.assertCredentialGenerations(input.expectedCredentialGenerations)
       this.assertProviderEpochs(schemaConfig.providerId, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
-      const guidance = schemaEditPrompt(schemaRevisionInstruction(definition, instruction, history))
+      const { guidance, instructions } = schemaRequest(schemaRevisionInstruction(definition, instruction, history), undefined, true)
       let raw: string
       try {
         raw = await this.callJson(
           this.withAccountPins(schemaConfig, schemaCodexPin, schemaClaudePin),
           'schema-edit',
-          EDIT_SYSTEM_INSTRUCTIONS,
+          instructions,
           `${guidance}\n\nSource document:\n${sourceText}`,
           4096,
           signal,
@@ -1766,10 +1551,7 @@ export class SchemaAssistant {
 
       let output: { template: Record<string, unknown>; fieldDescriptions?: unknown }
       try {
-        output = await parseSchemaEditOutput(raw)
-        if (typeof output.template._description !== 'string' || output.template._description.trim().length === 0) {
-          return SCHEMA_EDIT_FAILED
-        }
+        output = await readSchemaResponse(raw)
       } catch {
         return SCHEMA_EDIT_FAILED
       }

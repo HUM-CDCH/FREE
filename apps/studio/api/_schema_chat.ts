@@ -16,6 +16,7 @@ import {
   answerPrompt,
   combineWindowAnswersPrompt,
   formatWindowAnswers,
+  windowAnswerOf,
   NO_SOURCE,
   windowAnswerPrompt,
   type ChatRequest,
@@ -105,7 +106,7 @@ export async function answerFromWindow(
   dependencies: ModelDependencies = {},
 ): Promise<string> {
   const response = await ask(await answerRoute(caller, call, dependencies), windowAnswerPrompt(question, window), window.text, call)
-  return (await answerOf(response)) ?? ''
+  return windowAnswerOf(response)
 }
 
 /** One answer for the whole source from its windows' answers, in source order. */

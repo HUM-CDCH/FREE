@@ -1,8 +1,6 @@
 import {
   schemaDefinitionSchema,
   enumerateFieldPaths,
-  mkId,
-  templateToSchemaDefinition,
   type FieldNote,
   type RecordScope,
   type SchemaDefinition,
@@ -22,6 +20,7 @@ import {
 import { newSchemaTreeViolation } from './schemaEditorTree'
 import { sameSchemaDefinition } from './schemaDefinitionEquality'
 import { SchemaRevisionConflictError, trackSchemaWrite } from './schemaRevisions'
+import { generatedDefinition, normalizeSchemaDefinition } from '../shared/generatedSchema'
 import { preserveNodeIdsFromBase } from '../shared/schemaChanges'
 import type { SchemaModelContext } from './api'
 import type { SourceCoverage } from '../shared/schemaSuggestionSource.contract'
@@ -81,46 +80,6 @@ export type PreparedSchema = Readonly<{
   recordScope: RecordScope | null
 }>
 
-/** Normalize externally supplied node trees defensively (stable unique ids). */
-function withUniqueNodeIds(nodes: readonly SchemaNode[]): SchemaNode[] {
-  const seen = new Set<string>()
-  const visit = (node: SchemaNode): SchemaNode => {
-    let id = node.id
-    while (seen.has(id)) id = mkId()
-    seen.add(id)
-    return node.children === undefined
-      ? { ...node, id }
-      : { ...node, id, children: node.children.map(visit) }
-  }
-  return nodes.map(visit)
-}
-
-function normalizeSchemaDefinition(
-  definition: SchemaDefinition,
-): SchemaDefinition {
-  return {
-    recordDescription: definition.recordDescription,
-    schemaNodes: withUniqueNodeIds(definition.schemaNodes),
-  }
-}
-
-function generatedDefinition(template: unknown, notes: readonly FieldNote[], base: SchemaDefinition | null): SchemaDefinition {
-  const generated = templateToSchemaDefinition(template, notes)
-  const definition = normalizeSchemaDefinition(
-    base ? { ...generated, schemaNodes: preserveNodeIdsFromBase(generated.schemaNodes, base.schemaNodes) } : generated,
-  )
-  if (!base) return definition
-  const noteKey = (path: readonly string[], text: string) => JSON.stringify([...path, text.trim()])
-  const researcherNotes = new Set<string>()
-  for (const { path, node } of enumerateFieldPaths(base.schemaNodes)) {
-    if (node.description && !node.descriptionSource) researcherNotes.add(noteKey(path, node.description))
-  }
-  for (const { path, node } of enumerateFieldPaths(definition.schemaNodes)) {
-    if (node.description && researcherNotes.has(noteKey(path, node.description))) delete node.descriptionSource
-  }
-  return definition
-}
-
 /**
  * Durability over Extraction Schema revisions. Wraps the save coordinator
  * (debounce → optimistic-conflict-checked append) as an internal detail; the
@@ -129,6 +88,7 @@ function generatedDefinition(template: unknown, notes: readonly FieldNote[], bas
  */
 export function durableSchemaPersistence(options: {
   projectContextId: string
+  sourceRepresentationId?: () => string | undefined
   initial: AcknowledgedSchemaRevision | null
   debounceMs?: number
   /** `sourceCoverage` or `recordScope` omitted: the new revision inherits its head's (see `SchemaEditorPersistence.edit`). */
@@ -207,7 +167,13 @@ export function durableSchemaPersistence(options: {
   }
   return {
     modelContext(revision) {
-      return { projectContextId: options.projectContextId, extractionSchemaId: revision.extractionSchemaId, schemaRevisionId: revision.schemaRevisionId }
+      const sourceRepresentationRevisionId = options.sourceRepresentationId?.()
+      return {
+        projectContextId: options.projectContextId,
+        extractionSchemaId: revision.extractionSchemaId,
+        schemaRevisionId: revision.schemaRevisionId,
+        ...(sourceRepresentationRevisionId ? { sourceRepresentationRevisionId } : {}),
+      }
     },
     extractionSchemaId() {
       return extractionSchemaId
@@ -676,6 +642,41 @@ export function templateRunBlocker(
     }
   }
   return null
+}
+
+export type InitialSchemaRevision = AcknowledgedSchemaRevision & {
+  sourceCoverage?: SourceCoverage | null
+  name?: string | null
+}
+
+export function schemaHeadChanged(prev: InitialSchemaRevision | null, next: InitialSchemaRevision) {
+  return prev === null ||
+    prev.extractionSchemaId !== next.extractionSchemaId ||
+    prev.schemaRevisionId !== next.schemaRevisionId ||
+    prev.revisionNumber !== next.revisionNumber ||
+    prev.stabilisedAt !== next.stabilisedAt ||
+    prev.name !== next.name
+}
+
+export function schemaEditorOptions(
+  persistence: SchemaEditorPersistence, initial: InitialSchemaRevision | null, onCommitMessage?: (message: string) => void,
+): Parameters<typeof createSchemaEditorController>[1] {
+  return {
+    initialDraft: initial
+      ? {
+          recordDescription: initial.recordDescription,
+          schemaNodes: initial.schemaNodes,
+        }
+      : null,
+    initialRevisionNumber: initial?.revisionNumber,
+    initialExtractableRevisionId: initial?.schemaRevisionId ?? null,
+    initialSchemaName: initial?.name ?? null,
+    initialSourceCoverage: initial?.sourceCoverage ?? null,
+    onCommitMessage,
+    readRevision: persistence.getRevision
+      ? (schemaRevisionId, signal) => persistence.getRevision!(schemaRevisionId, signal)
+      : undefined,
+  }
 }
 
 export function createSchemaEditorController(

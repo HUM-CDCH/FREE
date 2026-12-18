@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { answerSchemaChat, combineWindowAnswers, respondToSchemaEdit } from './_schema_chat.js'
+import { answerFromWindow, answerSchemaChat, combineWindowAnswers, respondToSchemaEdit } from './_schema_chat.js'
 import { answerOf } from './_schema_suggestion.js'
 import { createModelKeyCache } from './_model_keys.js'
 import type { ModelConfig } from '../shared/modelConfig.contract.js'
@@ -207,6 +207,17 @@ describe('the conversation', () => {
     await answerSchemaChat(CALLER, { markdown: '42 burials.' }, { message: 'Where is it?', history }, {}, general)
     for (const call of [0, 1])
       expect(sent(call)).toContain('Researcher: Which grave is oldest?\\nAssistant: Grave 7.\\n\\nThe researcher\'s latest chat message:\\nWhere is it?')
+  })
+})
+
+describe('answerFromWindow', () => {
+  it('distinguishes an empty window from missing or truncated output', async () => {
+    const window = { text: 'page 1', index: 1, count: 2 }
+    replies('{"answer":""}', '{"answer":"cropped', '{"other":"text"}')
+    await expect(answerFromWindow(CALLER, window, question, {}, general)).resolves.toBe('')
+    for (let i = 0; i < 2; i++) {
+      await expect(answerFromWindow(CALLER, window, question, {}, general)).rejects.toMatchObject({ code: 'invalid_model_output' })
+    }
   })
 })
 

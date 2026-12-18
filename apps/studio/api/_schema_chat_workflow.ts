@@ -4,6 +4,7 @@ import type { WorkflowSteps } from 'extraction/workflow-steps'
 import { persistenceUnavailable } from './_http.js'
 import type { ModelCaller } from './_model_execution.js'
 import { operationFailureOf, type OperationResult } from './_model_operation.js'
+import { collectWindowAnswers } from './_schema_chat_core.js'
 import { EXCERPT_THRESHOLD, schemaSourceWindows } from './_schema.js'
 import type { answerFromWindow, answerSchemaChat, combineWindowAnswers, SchemaChatQuestion } from './_schema_chat.js'
 import { modelStep, StepFailure } from './_schema_generation_workflow.js'
@@ -53,11 +54,9 @@ export async function answerFromWindows(
 ): Promise<string> {
   const call = temperature === null ? {} : { temperature }
   const windows = schemaSourceWindows(markdown)
-  const answers: string[] = []
-  for (const [index, text] of windows.entries()) {
-    answers.push(await modelStep(ports.steps, `answerWindow:${index + 1}`, (signal) =>
-      ports.answerWindow(caller, { text, index: index + 1, count: windows.length }, question, { ...call, signal })))
-  }
+  const answers = await collectWindowAnswers(windows, window =>
+    modelStep(ports.steps, `answerWindow:${window.index}`, signal =>
+      ports.answerWindow(caller, window, question, { ...call, signal })))
   return modelStep(ports.steps, 'combineAnswers', (signal) => ports.combineAnswers(caller, answers, question, { ...call, signal }))
 }
 

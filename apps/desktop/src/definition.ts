@@ -13,8 +13,8 @@ import {
 } from 'extraction/schema'
 import { z } from 'zod'
 import { summarizeSchemaRevision } from '../../studio/shared/schemaChanges.ts'
-import { extractionSchemaNameLimit } from '../../studio/shared/schemaRevision.contract.ts'
-import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract.ts'
+import { extractionSchemaNameSchema as schemaNameSchema, schemaRevisionOriginSchema as originSchema } from '../../studio/shared/schemaRevision.contract.ts'
+import { coverageSchema, type SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract.ts'
 import type { SchemaOrigin } from './library.ts'
 import type { Queue } from './queue.ts'
 
@@ -99,26 +99,11 @@ export type AppendSchemaRevisionInput = {
 }
 
 const canonicalUuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
-const originSchema = z.enum(['suggestion', 'researcher-edit', 'model-edit'])
-const schemaNameSchema = z.string().trim().min(1).max(extractionSchemaNameLimit)
 const summarySchema = z.string().trim().min(1).max(500)
 const FORBIDDEN_FIELD_KEYS = new Set(['__proto__', 'constructor', 'prototype', '_description'])
 
-const sourceOmissionSchema = z.strictObject({
-  page: z.number().int().positive().nullable(),
-  start: z.number().int().nonnegative(),
-  end: z.number().int().positive(),
-}).refine(omission => omission.start < omission.end)
-
-export const sourceCoverageSchema: z.ZodType<SourceCoverage> = z.discriminatedUnion('complete', [
-  z.strictObject({ complete: z.literal(true) }),
-  z.strictObject({
-    complete: z.literal(false),
-    sourceCharacters: z.number().int().positive(),
-    omitted: z.array(sourceOmissionSchema).min(1).max(10_000),
-    sourceRepresentationRevisionId: z.string().trim().min(1).max(256).optional(),
-  }),
-])
+// The IPC and archived format also bound omission counts and opaque revision identifiers.
+export const sourceCoverageSchema = coverageSchema({ omissions: 10_000, revisionId: 256 })
 
 function hasOwnProto(value: unknown, seen = new Set<object>()): boolean {
   if (!value || typeof value !== 'object') return false

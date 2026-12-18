@@ -6,8 +6,6 @@ import type {
 } from '../../../packages/db/src/project-store.js'
 import { canonicalUuidSchema } from '../shared/projectContext.contract.js'
 import {
-  duplicateFieldKeys,
-  enumerateFieldPaths,
   type SchemaDefinition,
 } from 'extraction/schema'
 import type { ModelCaller } from './_model_execution.js'
@@ -15,6 +13,7 @@ import { generateSchemaWithModel } from './_schema_suggestion.js'
 import { respondToSchemaEdit } from './_schema_chat.js'
 import {
   buildSchemaEditProposal,
+  duplicateFieldRefusal,
   NO_EDIT_SOURCE,
   SCHEMA_EDIT_FAILED,
   schemaChatContext,
@@ -177,10 +176,8 @@ export async function proposeSchemaEdit(
   source: SchemaSource | null,
   options: SchemaEditOptions,
 ): Promise<SchemaEditResponse> {
-  const duplicates = duplicateFieldKeys(enumerateFieldPaths(definition.schemaNodes))
-  if (duplicates.length) {
-    return { status: 'refused', message: `Duplicate field paths: ${duplicates.join(', ')}` }
-  }
+  const refusal = duplicateFieldRefusal(definition)
+  if (refusal) return refusal
 
   const input = {
     document: source

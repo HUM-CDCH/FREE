@@ -1,5 +1,6 @@
 import type { FieldEdit, SchemaAddition, SchemaEditResponse } from '../shared/schemaEdit.contract.js'
 import {
+  duplicateFieldKeys,
   enumerateFieldPaths,
   schemaDefinitionToTemplate,
   templateToSchemaDefinition,
@@ -13,6 +14,14 @@ import type { ChatHistory } from '../shared/schemaChat.contract.js'
 
 export const NO_EDIT_SOURCE = 'No source document accompanies this schema edit; revise the schema from the change request alone.'
 export const SCHEMA_EDIT_FAILED: SchemaEditResponse = { status: 'failed', message: 'Schema edit generation failed.' }
+
+export function duplicateFieldRefusal(definition: SchemaDefinition): SchemaEditResponse | null {
+  const duplicates = duplicateFieldKeys(enumerateFieldPaths(definition.schemaNodes))
+  if (duplicates.length) {
+    return { status: 'refused', message: `Duplicate field paths: ${duplicates.join(', ')}` }
+  }
+  return null
+}
 
 export function withoutNotes(nodes: readonly SchemaNode[]): SchemaNode[] {
   return nodes.map((node) => {

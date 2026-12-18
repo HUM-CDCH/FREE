@@ -4,6 +4,9 @@ import type { SchemaRevision, SchemaRevisionSummary } from '../../studio/shared/
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract'
 import {
   createSchemaEditorController,
+  schemaEditorOptions,
+  schemaHeadChanged,
+  type InitialSchemaRevision,
   durableSchemaPersistence,
   type SchemaEditorController,
   type SchemaEditorPersistence,
@@ -169,7 +172,8 @@ export async function stabiliseDesktopSchemaRevision(
 
 export type DesktopSchemaPersistenceOptions = {
   projectId: string
-  initial: (AcknowledgedSchemaRevision & { sourceCoverage?: SourceCoverage | null; name?: string | null }) | null
+  initial: InitialSchemaRevision | null
+  sourceRepresentationId?: () => string | undefined
   debounceMs?: number
   onMutated?: (revision: SchemaRevision | null) => void
   invoke?: DesktopInvoke
@@ -234,6 +238,7 @@ export function createDesktopSchemaPersistence(
   const persistence = durableSchemaPersistence({
     projectContextId: options.projectId,
     initial: options.initial,
+    sourceRepresentationId: options.sourceRepresentationId,
     debounceMs: options.debounceMs,
     async initialize(definition: SchemaDefinition, signal?: AbortSignal, sourceCoverage?: SourceCoverage | null, recordScope?: RecordScope) {
       if (signal?.aborted) throw abortError()
@@ -373,10 +378,7 @@ export function createDesktopSchemaPersistence(
   return persistence
 }
 
-export type DesktopInitialSchemaRevision = AcknowledgedSchemaRevision & {
-  sourceCoverage?: SourceCoverage | null
-  name?: string | null
-}
+export type DesktopInitialSchemaRevision = InitialSchemaRevision
 
 export type DesktopSchemaHydrationState =
   | { status: 'idle'; targetRevisionId: null; error: null; retry: () => void }
@@ -456,6 +458,7 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
   const controller = useSchemaEditorController(() => {
     const initial = scope.initialRevision
     const persistence = createDesktopSchemaPersistence({
+      sourceRepresentationId: () => sourceRepresentationIdRef.current,
       projectId: scope.projectId,
       initial,
       onMutated: (rev) => {
@@ -464,30 +467,7 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
       },
       invoke: scope.invoke,
     })
-    persistence.modelContext = (revision) =>
-      sourceRepresentationIdRef.current
-        ? {
-            projectContextId: scope.projectId,
-            sourceRepresentationRevisionId: sourceRepresentationIdRef.current,
-            extractionSchemaId: revision.extractionSchemaId,
-            schemaRevisionId: revision.schemaRevisionId,
-          }
-        : {
-            projectContextId: scope.projectId,
-            extractionSchemaId: revision.extractionSchemaId,
-            schemaRevisionId: revision.schemaRevisionId,
-          }
-    return createSchemaEditorController(persistence, {
-      initialDraft: initial
-        ? { recordDescription: initial.recordDescription, schemaNodes: initial.schemaNodes }
-        : null,
-      initialRevisionNumber: initial?.revisionNumber,
-      initialExtractableRevisionId: initial?.schemaRevisionId ?? null,
-      initialSchemaName: initial?.name ?? null,
-      initialSourceCoverage: initial?.sourceCoverage ?? null,
-      onCommitMessage: scope.onCommitMessage,
-      readRevision: (schemaRevisionId, signal) => persistence.getRevision(schemaRevisionId, signal),
-    })
+    return createSchemaEditorController(persistence, schemaEditorOptions(persistence, initial, scope.onCommitMessage))
   })
 
   const targetRevisionId = scope.targetRevisionId ?? null
@@ -577,15 +557,7 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
       }
       const alreadyDeferred = deferredRevisionRef.current?.schemaRevisionId === next.schemaRevisionId
         && deferredRevisionRef.current?.extractionSchemaId === next.extractionSchemaId
-      if (
-        prev === null ||
-        alreadyDeferred ||
-        prev.extractionSchemaId !== next.extractionSchemaId ||
-        prev.schemaRevisionId !== next.schemaRevisionId ||
-        prev.revisionNumber !== next.revisionNumber ||
-        prev.stabilisedAt !== next.stabilisedAt ||
-        prev.name !== next.name
-      ) {
+      if (alreadyDeferred || schemaHeadChanged(prev, next)) {
         const outcome = controller.reconcileServerState(next, { allowSchemaSwitch: allowSwitch })
         const snap = controller.snapshot()
         // Never mark a refused/deferred template switch as observed; retry once the active editor finishes saving.

@@ -12,12 +12,13 @@ import {
   type SchemaSyncEvent,
 } from './schemaRevisions'
 import type {
-  AcknowledgedSchemaRevision,
   ReconcilableServerRevision,
 } from './schemaSaveCoordinator'
-import type { SourceCoverage } from '../shared/schemaSuggestionSource.contract'
 import {
   createSchemaEditorController,
+  schemaEditorOptions,
+  schemaHeadChanged,
+  type InitialSchemaRevision,
   durableSchemaPersistence,
   type SchemaEditorController,
   type SchemaEditorPersistence,
@@ -82,12 +83,7 @@ export type DurableSchemaScope = {
    * controller's first successful generate() initializes it. A reopened
    * revision carries the source declaration it was saved with.
    */
-  extractionSchema:
-    | (AcknowledgedSchemaRevision & {
-        sourceCoverage?: SourceCoverage | null
-        name?: string | null
-      })
-    | null
+  extractionSchema: InitialSchemaRevision | null
   /**
    * Present in document workspaces so chat-driven edits resolve a full model
    * context (including the source representation). Omitted scopes resolve a
@@ -156,6 +152,7 @@ export function useDurableCurrentSchemaRevision(
       ? scope.createPersistence()
       : (() => {
           const built = durableSchemaPersistence({
+            sourceRepresentationId: () => sourceRepresentationIdRef.current,
             projectContextId: scope.projectContextId,
             initial,
             append: (extractionSchemaId, expectedRevisionNumber, definition, sourceCoverage, recordScope) =>
@@ -183,37 +180,10 @@ export function useDurableCurrentSchemaRevision(
             getRevision: (extractionSchemaId, schemaRevisionId, signal) =>
               getSchemaRevision(scope.projectContextId, extractionSchemaId, schemaRevisionId, signal),
           })
-          built.modelContext = (revision) =>
-            sourceRepresentationIdRef.current
-              ? {
-                  projectContextId: scope.projectContextId,
-                  sourceRepresentationRevisionId:
-                    sourceRepresentationIdRef.current,
-                  extractionSchemaId: revision.extractionSchemaId,
-                  schemaRevisionId: revision.schemaRevisionId,
-                }
-              : {
-                  projectContextId: scope.projectContextId,
-                  extractionSchemaId: revision.extractionSchemaId,
-                  schemaRevisionId: revision.schemaRevisionId,
-                }
           return built
         })()
     const created = createSchemaEditorController(persistence, {
-      initialDraft: initial
-        ? {
-            recordDescription: initial.recordDescription,
-            schemaNodes: initial.schemaNodes,
-          }
-        : null,
-      initialRevisionNumber: initial?.revisionNumber,
-      initialExtractableRevisionId: initial?.schemaRevisionId ?? null,
-      initialSchemaName: initial?.name ?? null,
-      initialSourceCoverage: initial?.sourceCoverage ?? null,
-      onCommitMessage: scope.onCommitMessage,
-      readRevision: persistence.getRevision
-        ? (schemaRevisionId, signal) => persistence.getRevision!(schemaRevisionId, signal)
-        : undefined,
+      ...schemaEditorOptions(persistence, initial, scope.onCommitMessage),
       onServerHeadApplied: (head, previousSchemaId) => {
         if (head === null) {
           if (previousSchemaId !== null) {
@@ -255,14 +225,7 @@ export function useDurableCurrentSchemaRevision(
       }
       return
     }
-    if (
-      prev === null ||
-      prev.extractionSchemaId !== next.extractionSchemaId ||
-      prev.schemaRevisionId !== next.schemaRevisionId ||
-      prev.revisionNumber !== next.revisionNumber ||
-      prev.stabilisedAt !== next.stabilisedAt ||
-      prev.name !== next.name
-    ) {
+    if (schemaHeadChanged(prev, next)) {
       controller.reconcileServerState(next, { allowSchemaSwitch: true })
     }
   }, [controller, scope.extractionSchema])
