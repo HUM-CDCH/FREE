@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import type { AcceleratorSlot } from './accelerator-slot.ts'
 import { destination, download } from './download.ts'
-import { models } from './models.ts'
+import { COMPONENT_KINDS as allKinds, models } from './models.ts'
 
 type Install = (folder: string, spec: string, signal: AbortSignal) => Promise<void>
 type VerifyCuda = (folder: string, spec: string, signal: AbortSignal) => Promise<boolean>
@@ -38,8 +38,33 @@ export type ComponentInventory = {
   verified?: boolean
 }
 
-const allKinds = ['layout', 'ocr', 'surya', 'cuda'] as const
-const inventoryOrder = ['layout', 'surya', 'ocr', 'cuda'] as const
+/** Return the repository directory, even if the package only contains nested files. */
+export function modelFolder(root: string, kind: keyof typeof models): string {
+  const { repo, revision, files } = models[kind]
+  const first = files[0]
+  return dirname(destination(root, { ...first, repo, revision, name: first.name.split('/')[0] }, false))
+}
+
+// The sidecar admits one closed repository per revision. Only descend into pinned
+// directories, never a link or an unexpected subtree. File hashes are checked separately.
+function closedSnapshot(folder: string, files: readonly { name: string }[]): boolean {
+  if (readdirSync(dirname(folder)).length !== 1) return false
+  const dirs = new Map<string, Set<string>>()
+  for (const { name } of files) {
+    let path = folder
+    for (const part of name.split('/')) {
+      if (!dirs.has(path)) dirs.set(path, new Set())
+      dirs.get(path)!.add(part)
+      path = join(path, part)
+    }
+  }
+  for (const [path, expected] of dirs) {
+    if (!lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) return false
+    const names = readdirSync(path).filter(name => !name.endsWith('.part'))
+    if (names.length !== expected.size || names.some(name => !expected.has(name))) return false
+  }
+  return true
+}
 
 function component(root: string, spec?: string, install?: Install) {
   if (!spec || typeof install !== 'function' || !isAbsolute(root) ||
@@ -125,12 +150,10 @@ export class Preparation {
     const size = files.reduce((sum, file) => sum + file.size, 0)
     let installed = false, partialBytes = 0
     try {
-      const folder = dirname(destination(this.#root, { ...files[0], repo, revision }, false))
+      const folder = modelFolder(this.#root, kind)
       const folderStat = lstatSync(folder, { throwIfNoEntry: false })
       if (folderStat?.isDirectory()) {
-        const expected = new Set<string>(files.map(file => file.name))
-        const nonPart = readdirSync(folder).filter(name => !name.endsWith('.part'))
-        let complete = nonPart.length === files.length && nonPart.every(name => expected.has(name))
+        let complete = closedSnapshot(folder, files)
         for (const file of files) {
           const path = destination(this.#root, { ...file, repo, revision }, false)
           const st = lstatSync(path, { throwIfNoEntry: false })
@@ -156,7 +179,7 @@ export class Preparation {
 
   inventory(): ComponentInventory[] {
     const result: ComponentInventory[] = []
-    for (const kind of inventoryOrder) {
+    for (const kind of allKinds) {
       if (kind === 'cuda') {
         if (!this.#cuda) continue
         const { repo, revision, expanded, files } = this.#cuda
@@ -203,12 +226,8 @@ export class Preparation {
           return { kind, valid }
         }
         const { repo, revision, files } = models[kind]
-        const folder = dirname(destination(this.#root, { ...files[0], repo, revision }, false))
-        const folderStat = lstatSync(folder, { throwIfNoEntry: false })
-        if (!folderStat?.isDirectory()) return { kind, valid: false }
-        const expected = new Set<string>(files.map(file => file.name))
-        const nonPart = readdirSync(folder).filter(name => !name.endsWith('.part'))
-        if (nonPart.length !== files.length || !nonPart.every(name => expected.has(name))) return { kind, valid: false }
+        const folder = modelFolder(this.#root, kind)
+        if (!closedSnapshot(folder, files)) return { kind, valid: false }
         const noFollow = constants.O_NOFOLLOW ?? 0
         for (const file of files) {
           combined.throwIfAborted()
@@ -254,7 +273,9 @@ export class Preparation {
       const choice = choices[kind]!
       let folder: string
       try {
-        folder = dirname(destination(this.#root, { ...choice.files[0], repo: choice.repo, revision: choice.revision }, false))
+        folder = kind === 'cuda'
+          ? dirname(destination(this.#root, { ...choice.files[0], repo: choice.repo, revision: choice.revision }, false))
+          : modelFolder(this.#root, kind)
       } catch {
         throw Error('save_failed')
       }

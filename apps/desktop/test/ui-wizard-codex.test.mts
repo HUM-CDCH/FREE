@@ -593,10 +593,27 @@ test('Connections: guided Codex auth states, copy/browser fallback, controllers,
   assert.equal(effectiveRoleTarget(chatAssignedState, 'schema')?.id, '22222222-2222-4222-8222-222222222222')
 })
 
+test('TableFormer and local review models require an explicit choice separate from layout and OCR', () => {
+  const inventory = fallbackInventory(null)
+  const defaults = initialWizardSelection(inventory)
+  assert.deepEqual(wizardDownloadItems(defaults, inventory).map(item => item.kind), ['layout', 'surya'])
+  for (const kind of ['table', 'embedding', 'support'] as const) {
+    const selected = { ...defaults, layout: false, surya: false, [kind]: true }
+    assert.deepEqual(wizardDownloadItems(selected, inventory), [{ kind, revision: models[kind].revision }])
+    const html = renderWithSession(
+      React.createElement(Models, { initialConfirm: { kind, revision: models[kind].revision } }),
+      makeWorkspace({ modelInventory: inventory }),
+    )
+    assert.ok(html.includes(models[kind].repo))
+    assert.ok(html.includes(models[kind].revision))
+    assert.match(html, /Confirm download/)
+  }
+})
+
 test('SetupWizard: defaults, download queue planning, retry filtering, and Step 1 / Step 2 rendering', () => {
   const fresh = makeInventory({ cuda: { installed: false } })
   const freshSel = initialWizardSelection(fresh, 'surya')
-  assert.deepEqual(freshSel, { layout: true, surya: true, ocr: false, cuda: false })
+  assert.deepEqual(freshSel, { layout: true, surya: true, ocr: false, table: false, embedding: false, support: false, cuda: false })
   assert.equal(showWizardOcrSelector(freshSel, fresh), false)
   assert.equal(resolveWizardOcrModel(freshSel, fresh, 'granite_docling_v2_2b'), 'surya')
 
@@ -617,7 +634,7 @@ test('SetupWizard: defaults, download queue planning, retry filtering, and Step 
   // Granite already installed checks ocr and unchecks surya by default.
   const graniteInstalled = makeInventory({ layout: { installed: true }, ocr: { installed: true } })
   const granSel = initialWizardSelection(graniteInstalled, 'granite_docling_v2_2b')
-  assert.deepEqual(granSel, { layout: false, surya: false, ocr: true, cuda: false })
+  assert.deepEqual(granSel, { layout: false, surya: false, ocr: true, table: false, embedding: false, support: false, cuda: false })
   assert.deepEqual(wizardDownloadItems(granSel, graniteInstalled), [])
 
   // Step 1 markup without CUDA vs with CUDA and both OCRs selected.
@@ -963,11 +980,12 @@ test('Models: renders all cards, statuses, active OCR selector, confirmation, ve
     ocr: { installed: false, partialBytes: 0 },
     cuda: { installed: false, partialBytes: 0 },
   })
-  assert.equal(componentStatus(inv[0], null).label, 'Installed')
-  assert.match(componentStatus(inv[1], null).label, /^Partial \(2\.5 MB\)$/)
-  assert.equal(componentStatus(inv[2], null).label, 'Not installed')
-  assert.equal(downloadButtonLabel(inv[1]), 'Resume OCR · Surya 2')
-  assert.equal(downloadButtonLabel(inv[2]), 'Download OCR · Granite Docling v2 2B')
+  const get = (kind: ComponentInventory['kind']) => inv.find(item => item.kind === kind)!
+  assert.equal(componentStatus(get('layout'), null).label, 'Installed')
+  assert.match(componentStatus(get('surya'), null).label, /^Partial \(2\.5 MB\)$/)
+  assert.equal(componentStatus(get('ocr'), null).label, 'Not installed')
+  assert.equal(downloadButtonLabel(get('surya')), 'Resume OCR · Surya 2')
+  assert.equal(downloadButtonLabel(get('ocr')), 'Download OCR · Granite Docling v2 2B')
 
   const opts = ocrEngineOptions(inv)
   assert.deepEqual(opts, [
@@ -1199,7 +1217,7 @@ test('Hardware UI integration: wizard CUDA pre-selection, touched guard, disclos
   // Installed CUDA or saved Granite preference are never overridden.
   const installedCuda = makeInventory({ layout: { installed: true }, ocr: { installed: true }, cuda: { installed: true } })
   const keepInstalled = initialWizardSelection(installedCuda, 'granite_docling_v2_2b', nvAdvice)
-  assert.deepEqual(keepInstalled, { layout: false, surya: false, ocr: true, cuda: false })
+  assert.deepEqual(keepInstalled, { layout: false, surya: false, ocr: true, table: false, embedding: false, support: false, cuda: false })
 
   // Touched guard: late-arriving hardware pre-selects CUDA ONLY if user did not touch CUDA checkbox.
   const untouched = applyLateHardwareAdvice({ layout: true, surya: true, ocr: false, cuda: false }, {}, invWithCuda, nvAdvice)

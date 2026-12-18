@@ -65,7 +65,7 @@ import {
 import { supportedOptions, type Engine, type Request } from './engine.ts'
 import { IngestionQueue, MAX_QUEUED_INGESTIONS_PER_CALL } from './ingestion.ts'
 import { displayName, normalizeSourceLayout, type Library, type Source } from './library.ts'
-import { OCR_MODELS, type OcrModel } from './models.ts'
+import { COMPONENT_KINDS, OCR_MODELS, type OcrModel } from './models.ts'
 import type { ComponentInventory, Preparation } from './preparation.ts'
 import {
   PROJECT_CHAT_APPEND_LIMIT,
@@ -141,7 +141,7 @@ export type WorkspacePreferences = {
 }
 export const ocrModelSchema = z.enum(OCR_MODELS)
 const sourceLayoutSchema = z.enum(['single', 'spread', 'pages', 'spreads'])
-const componentKindSchema = z.enum(['layout', 'ocr', 'surya', 'cuda'])
+const componentKindSchema = z.enum(COMPONENT_KINDS)
 const setupWizardPatch = z.strictObject({ completed: z.boolean().optional(), skipped: z.boolean().optional() })
 const setPreferencesSchema = z.strictObject({ setupWizard: setupWizardPatch.optional(), ocrModel: ocrModelSchema.nullish() })
 const schemaOriginSchema = z.enum(['suggestion', 'researcher-edit', 'model-edit'])

@@ -463,17 +463,21 @@ with tempfile.TemporaryDirectory() as d:
             fp.write_bytes(b"x")
             checks.append({"name": n, "size": 1, "sha256": sha256_file(fp)})
         local["models"][kind] = {"repo": repo, "revision": rev, "files": checks}
-    with patch.object(pdf, "_layout", side_effect=AssertionError("reached_layout")):
+    # The blank page follows the scanned path. Stop at crop planning, before
+    # decoding the synthetic weights or rendering the large page.
+    with patch.object(pdf, "_plan_scanned_crops", side_effect=AssertionError("reached_planner")) as planner:
         try:
             pdf.convert(p, base / "r1", ocr=True, local=local, ocr_model="surya")
             raise AssertionError("expected ConversionError at 192 DPI")
         except ConversionError:
-            pass
+            planner.assert_not_called()
         try:
             pdf.convert(p, base / "r2", ocr=True, local=local, ocr_model="granite_docling_v2_2b")
-            raise AssertionError("expected reached_layout")
+            raise AssertionError("expected reached_planner")
         except AssertionError as e:
-            assert str(e) == "reached_layout"
+            assert str(e) == "reached_planner"
+        planner.assert_called_once()
+        assert planner.call_args.args[2] == 144
 
 nested = pdf._parse_surya_full_page_html(
     '<div data-label="Text" data-bbox="10 10 500 500"><p data-bbox="1 2 3 4" data-label="X">Ok</p></div>'

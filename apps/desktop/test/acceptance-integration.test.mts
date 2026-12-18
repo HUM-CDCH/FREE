@@ -355,8 +355,11 @@ test('R2: HTTP Range download/resume, wizard batch queue, cancel/resume, verify,
     st.modelInventory.map((i) => [i.kind, i.installed, i.partialBytes]),
     [
       ['layout', false, 0],
+      ['table', false, 0],
       ['surya', false, 0],
       ['ocr', false, 0],
+      ['embedding', false, 0],
+      ['support', false, 0],
     ],
   )
 

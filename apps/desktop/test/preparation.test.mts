@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { createHash } from 'node:crypto'
 import { setImmediate as tick } from 'node:timers/promises'
 import {
   existsSync,
@@ -16,7 +17,8 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { OCR_MODELS, OCR_MODEL_LABELS, models, ocrModelKind } from '../src/models.ts'
-import { Preparation } from '../src/preparation.ts'
+import { download } from '../src/download.ts'
+import { modelFolder, Preparation } from '../src/preparation.ts'
 const root = resolve('private-models')
 const layout = { kind: 'layout', revision: models.layout.revision }
 const ocr = { kind: 'ocr', revision: models.ocr.revision }
@@ -277,8 +279,11 @@ test('Preparation.inventory detects missing, partial, complete, extra, and symli
     initial.map((i) => [i.kind, i.installed, i.partialBytes]),
     [
       ['layout', false, 0],
+      ['table', false, 0],
       ['surya', false, 0],
       ['ocr', false, 0],
+      ['embedding', false, 0],
+      ['support', false, 0],
     ],
   )
   const folder = join(dir, models.layout.revision, models.layout.repo.replace('/', '--'))
@@ -326,6 +331,68 @@ test('Preparation.inventory detects missing, partial, complete, extra, and symli
   inv = p.inventory().find((i) => i.kind === 'surya')
   assert.equal(inv.installed, false)
   assert.equal(inv.partialBytes, 0)
+})
+
+test('TableFormer downloads and verifies a closed nested snapshot independently of the layout', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-tables-'))
+  const pinned = models.table
+  t.after(() => {
+    Object.assign(models, { table: pinned })
+    rmSync(dir, { recursive: true, force: true })
+  })
+  assert.equal(pinned.repo, 'docling-project/docling-models')
+  assert.match(pinned.revision, /^[a-f0-9]{40}$/)
+  assert.deepEqual(pinned.files.map(f => f.name), ['accurate', 'fast'].flatMap(mode =>
+    ['tm_config.json', 'tableformer_' + mode + '.safetensors'].map(name => 'model_artifacts/tableformer/' + mode + '/' + name)))
+  for (const file of pinned.files) {
+    assert.match(file.sha256, /^[a-f0-9]{64}$/)
+    assert.ok(file.size > 0)
+  }
+
+  // Keep the published repository, revision and filenames, using tiny, locally hashed fixtures.
+  const files = pinned.files.map(({ name }) => ({
+    name, size: name.length, sha256: createHash('sha256').update(name).digest('hex'),
+  }))
+  Object.assign(models, { table: { ...pinned, files } })
+  const requests: string[] = []
+  const prep = new Preparation(dir, (root, assets, signal, report) =>
+    download(root, assets, signal, report, async url => {
+      const prefix = 'https://huggingface.co/' + pinned.repo + '/resolve/' + pinned.revision + '/'
+      assert.ok(String(url).startsWith(prefix))
+      const name = String(url).slice(prefix.length)
+      requests.push(name)
+      return new Response(name)
+    }))
+  const table = () => prep.inventory().find(item => item.kind === 'table')!
+  const layoutDir = modelFolder(dir, 'layout')
+  mkdirSync(layoutDir, { recursive: true })
+  assert.equal(table().installed, false)
+  assert.throws(() => prep.start({ kind: 'table', revision: models.layout.revision }), /invalid_request/)
+  assert.equal(requests.length, 0)
+  prep.start({ kind: 'table', revision: pinned.revision })
+  await prep.finish()
+  assert.equal(prep.read()?.state, 'ready')
+  assert.deepEqual(requests, files.map(file => file.name))
+  assert.equal(table().installed, true)
+  assert.equal((await prep.verify('table')).valid, true)
+  const folder = modelFolder(dir, 'table')
+  const config = join(folder, files[0].name)
+  writeFileSync(config, Buffer.alloc(files[0].size))
+  assert.equal((await prep.verify('table')).valid, false)
+  writeFileSync(config, files[0].name)
+  const extra = join(dirname(config), 'tableformer_extra.safetensors')
+  writeFileSync(extra, 'unlisted')
+  assert.equal((await prep.verify('table')).valid, false)
+  assert.equal(table().installed, false)
+  unlinkSync(extra)
+  const nested = join(folder, 'model_artifacts', 'tableformer', 'fast')
+  rmSync(nested, { recursive: true })
+  symlinkSync(layoutDir, nested, 'junction')
+  assert.equal((await prep.verify('table')).valid, false)
+  assert.equal(table().installed, false)
+  prep.remove('table')
+  assert.equal(existsSync(folder), false)
+  assert.equal(existsSync(layoutDir), true)
 })
 
 test('Preparation.verify detects missing/corrupt snapshots and CUDA verification', async (t) => {

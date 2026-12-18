@@ -326,6 +326,119 @@ def test_native_markdown_and_formula_item_parity(env, monkeypatch):
     assert _network_events == []
 
 
+def _install_table_fixture(local):
+    revision = "d" * 40
+    repo = weights.TableStructureModel._model_repo_folder
+    folder = Path(local["root"]) / revision / repo
+    files = []
+    for name in weights._TABLE_FILES:
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.suffix == ".json":
+            path.write_text('{"model":{"type":"test"},"predict":{"max_steps":100}}', encoding="utf-8")
+        else:
+            path.write_bytes(b"synthetic")
+        files.append({"name": name, "size": path.stat().st_size, "sha256": sha256_file(path)})
+    local["models"]["table"] = {"repo": repo.replace("--", "/"), "revision": revision, "files": files}
+    return folder
+
+
+@pytest.mark.parametrize("damage", ["hash", "extra", "sibling", "missing", "hardlink", "incomplete"])
+def test_tableformer_verified_separately_from_installed_layout(env, damage):
+    tmp_path, local, folders = env
+    assert pdf._managed_table_root(local) is None
+    folder = _install_table_fixture(local)
+    assert pdf._managed_table_root(local) == folder.parent
+    target = folder / weights._TABLE_FILES[0]
+    if damage == "hash":
+        target.write_bytes(b"x" * target.stat().st_size)
+    elif damage == "extra":
+        (target.parent / "extra.bin").touch()
+    elif damage == "sibling":
+        (folder.parent / "untrusted").mkdir()
+    elif damage == "missing":
+        target.unlink()
+    elif damage == "hardlink":
+        (tmp_path / "link").hardlink_to(target)
+    else:
+        local["models"]["table"]["files"].pop(0)
+        target.unlink()
+    assert pdf._managed_table_root(local) is None
+    assert pdf._select(local, "layout") == (folders["layout"], "a" * 40)
+
+
+def test_tableformer_native_conversion_uses_verified_independent_root(env, monkeypatch):
+    # Exercise the real PDF backend, Docling pipeline, table model and exports. Stub only inference.
+    from docling.datamodel.base_models import Cluster, LayoutPrediction
+    from docling.pipeline import standard_pdf_pipeline
+    from docling_ibm_models.tableformer.data_management import tf_predictor
+
+    tmp_path, local, folders = env
+    table = _install_table_fixture(local)
+    path = tmp_path / "table.pdf"
+    text_pdf(path, [["Year Count", "2020 17"]])
+    seen = []
+
+    class Layout:
+        requires_layout_postprocessing = False
+
+        def __init__(self, *, artifacts_path, **_kw):
+            assert artifacts_path == folders["layout"].parent
+
+        def __call__(self, conv_res, page_batch):
+            for page in page_batch:
+                bbox = BoundingBox(l=65, t=55, r=250, b=100, coord_origin=CoordOrigin.TOPLEFT)
+                page.predictions.layout = LayoutPrediction(clusters=[
+                    Cluster(id=0, label=DocItemLabel.TABLE, bbox=bbox, cells=page.cells, confidence=1.0)
+                ])
+                yield page
+
+    class Predictor:
+        def __init__(self, config, device, _threads):
+            assert device == "cpu"
+            assert config["model"]["save_dir"] == table / "model_artifacts/tableformer/accurate"
+
+        def multi_table_predict(self, page, boxes, *, do_matching):
+            assert do_matching and len(boxes) == 1
+            seen.extend(t["text"] for t in page["tokens"])
+            cells = []
+            for index, token in enumerate(page["tokens"]):
+                row, col = divmod(index, 2)
+                cells.append(dict(text=token["text"], bbox=token["bbox"], column_header=row == 0,
+                                  start_row_offset_idx=row, end_row_offset_idx=row + 1,
+                                  start_col_offset_idx=col, end_col_offset_idx=col + 1))
+            return [{"tf_responses": cells, "predict_details": {"num_rows": 2, "num_cols": 2,
+                     "prediction": {"rs_seq": ["fcel", "fcel", "nl"] * 2}}}]
+
+    monkeypatch.setattr(standard_pdf_pipeline, "get_layout_factory", lambda **_kw: SimpleNamespace(create_instance=Layout))
+    monkeypatch.setattr(tf_predictor, "TFPredictor", Predictor)
+    monkeypatch.setattr(pdf, "decide_device", lambda _d: "cpu")
+    run = tmp_path / "native_table"
+    result = pdf.convert(path, run, ocr=False, local=local)
+    assert result["incompletePages"] == [] and result["ocr"] is None
+    assert seen == ["Year", "Count", "2020", "17"]
+    loaded = load_result(run / "result", source_sha256=sha256_file(path))
+    assert loaded.manifest.recipe["table_structure"] is True
+    assert loaded.manifest.recipe["table_revision"] == table.parent.name
+    assert loaded.manifest.recipe["layout_revision"] == folders["layout"].parent.name
+    assert "2020" in loaded.pages[1].markdown and "|" in loaded.pages[1].markdown
+    assert any("17" in seg.text for seg in loaded.pages[1].segments)
+    assert pdf.settings.artifacts_path == tmp_path / "legacy"
+    assert _network_events == []
+
+
+def test_tableformer_not_loaded_for_scans(env, monkeypatch):
+    tmp_path, local, _ = env
+    _install_table_fixture(local)
+    monkeypatch.setattr(pdf, "_managed_table_root", lambda *_args: pytest.fail("unexpected table lookup"))
+    path = _make_scan_pdf(tmp_path / "scan.pdf")
+    run = tmp_path / "scan"
+    pdf.convert(path, run, ocr=False, local=local)
+    loaded = load_result(run / "result", source_sha256=sha256_file(path))
+    assert not loaded.manifest.recipe["table_structure"]
+    assert "table_revision" not in loaded.manifest.recipe
+
+
 def test_tableformer_gated_on_local_weights(tmp_path, monkeypatch):
     _, folders_no_tables = _make_local_weights(tmp_path / "no_tables", include_tables=False)
     monkeypatch.setattr(pdf.settings, "artifacts_path", folders_no_tables["layout"].parent)

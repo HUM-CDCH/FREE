@@ -1,16 +1,17 @@
 import { useState } from 'react'
 import { Button, Pill } from '../../studio/src/ui'
 import { recommend } from '../src/hardware.ts'
-import { OCR_MODEL_LABELS, OCR_MODELS, models, ocrModelKind, type OcrModel } from '../src/models.ts'
+import { COMPONENT_KINDS, OCR_MODEL_LABELS, OCR_MODELS, models, ocrModelKind, type OcrModel } from '../src/models.ts'
 import type { ComponentInventory, ComponentKind, Status } from '../src/preparation.ts'
 import { fallbackInventory, formatBytes } from './SetupWizard.tsx'
 import { call } from './native.ts'
 import { useSession, type DesktopSource } from './session.ts'
 
-const ORDER: readonly ComponentKind[] = ['layout', 'surya', 'ocr', 'cuda']
-
 const LABELS: Record<ComponentKind, string> = {
   layout: 'Layout · Heron-101',
+  table: 'Tables · TableFormer',
+  embedding: 'Review · Multilingual E5',
+  support: 'Review · mDeBERTa',
   surya: 'OCR · Surya 2',
   ocr: 'OCR · Granite Docling v2 2B',
   cuda: 'CUDA',
@@ -18,6 +19,9 @@ const LABELS: Record<ComponentKind, string> = {
 
 const PURPOSE: Record<ComponentKind, string> = {
   layout: 'Docling uses Heron-101 to read text and page layout.',
+  table: 'Optional. Read cells in text-based PDF tables locally. Reprocess existing PDFs to use it.',
+  embedding: 'Optional. Flag unusual values for review on this computer using the CPU.',
+  support: 'Optional. Check Catalog values against their source passages locally using the CPU.',
   surya: 'Surya 2 reads scans and missing text locally (recommended OCR engine).',
   ocr: 'Granite Docling v2 2B reads scans and missing text locally. OCR is optional.',
   cuda: 'Optional acceleration for layout and OCR on compatible NVIDIA GPUs. You can continue using the CPU.',
@@ -182,7 +186,7 @@ export default function Models({
         )}
       </div>
 
-      {ORDER.map(kind => {
+      {COMPONENT_KINDS.map(kind => {
         const item = inventory.find(entry => entry.kind === kind)
         if (!item) return null
         const status = componentStatus(item, preparation)

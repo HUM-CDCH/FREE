@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { Button, ModalDialog, Panel, Pill } from '../../studio/src/ui'
 import type { Spec } from '../src/connections.ts'
 import { recommend, type HardwareAdvice } from '../src/hardware.ts'
-import { OCR_MODEL_LABELS, OCR_MODELS, models, type OcrModel } from '../src/models.ts'
+import { COMPONENT_KINDS, MODEL_KINDS, OCR_MODEL_LABELS, OCR_MODELS, models, type OcrModel } from '../src/models.ts'
 import type { ComponentInventory, ComponentKind, QueueItemStatus, Status } from '../src/preparation.ts'
 import {
   CodexRuntimeCard,
@@ -22,13 +22,28 @@ export type WizardStep = 'account' | 'select' | 'progress'
 export type WizardSelection = Record<ComponentKind, boolean>
 export type DownloadItem = { kind: ComponentKind; revision: string }
 
-export const WIZARD_ORDER: readonly ComponentKind[] = ['layout', 'surya', 'ocr', 'cuda']
+export const WIZARD_ORDER: readonly ComponentKind[] = COMPONENT_KINDS
 
 const CARD_META: Record<ComponentKind, { title: string; role: string; description: string }> = {
   layout: {
     title: 'Layout Detection — Heron-101',
     role: 'Required for PDFs',
     description: 'Reads document structure, columns, tables, and reading order locally.',
+  },
+  table: {
+    title: 'Native tables — TableFormer',
+    role: 'Optional',
+    description: 'Read individual cells in text-based PDF tables. Without this model, tables may need OCR.',
+  },
+  embedding: {
+    title: 'Unusual values — Multilingual E5',
+    role: 'Optional review',
+    description: 'Flag unusual values locally using the CPU.',
+  },
+  support: {
+    title: 'Catalog evidence — mDeBERTa',
+    role: 'Optional review',
+    description: 'Check Catalog values against their source passages locally using the CPU.',
   },
   surya: {
     title: 'OCR — Surya 2',
@@ -63,6 +78,9 @@ export function initialWizardSelection(
   const cudaInstalled = isKindInstalled(inventory, 'cuda')
   return {
     layout: !layoutInstalled,
+    table: false,
+    embedding: false,
+    support: false,
     surya: !suryaInstalled && !ocrInstalled,
     ocr: ocrInstalled || preferredOcr === 'granite_docling_v2_2b',
     cuda: !cudaInstalled && cudaOffered && !!advice?.cuda.preselect,
@@ -190,7 +208,7 @@ export function queueRowStatus(item: QueueItemStatus): { label: string; tone: 'n
 }
 
 export function fallbackInventory(cuda: { repo: string; revision: string; size: number; expanded: number; installed: boolean } | null): ComponentInventory[] {
-  const base: ComponentInventory[] = (['layout', 'surya', 'ocr'] as const).map(kind => ({
+  const base: ComponentInventory[] = MODEL_KINDS.map(kind => ({
     kind,
     repo: models[kind].repo,
     revision: models[kind].revision,
@@ -467,7 +485,7 @@ export default function SetupWizard({
           ) : step === 'select' ? (
             <div className="space-y-4">
               <p>
-                Choose which local PDF parsing models to download. You can also manage, verify, or remove models later in PDF models.
+                Choose which local PDF and review models to download. You can also manage, verify, or remove models later in PDF models.
               </p>
               {(advice.available || hardwareLoading) && (
                 <div className="space-y-1 rounded-xl border border-line bg-surface-muted p-3">

@@ -9,6 +9,7 @@ import sys
 import tempfile
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import replace
+from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 
@@ -344,8 +345,29 @@ def _normalize_formulas(document):
     ]
 
 
-def _layout(device, pdf, source):
+def _table_pipeline(table_root):
+    # Docling normally looks for both repositories under one root. The verified
+    # snapshots have independent revisions, so do not copy, link or merge them.
+    class ManagedTablePipeline(PageBoundPipeline):
+        def __init__(self, pipeline_options):
+            super().__init__(pipeline_options.model_copy(update={"do_table_structure": False}))
+            self.table_model = weights.TableStructureModel(
+                enabled=True,
+                artifacts_path=table_root,
+                options=pipeline_options.table_structure_options,
+                accelerator_options=pipeline_options.accelerator_options,
+            )
+            self.pipeline_options.do_table_structure = True
+
+    return ManagedTablePipeline
+
+
+def _layout(device, pdf, source, *, table_root=None):
     layout, tables = _layout_weights()
+    pipeline = PageBoundPipeline
+    if table_root is not None:
+        tables = True
+        pipeline = _table_pipeline(table_root)
     options = PdfPipelineOptions(do_ocr=False, force_backend_text=True, do_table_structure=tables,
         accelerator_options=AcceleratorOptions(device=device),
         layout_options=layout, artifacts_path=_layout_dir(layout).parent)
@@ -354,7 +376,7 @@ def _layout(device, pdf, source):
     try:
         try:
             converter = DocumentConverter(format_options={InputFormat.PDF:
-                PdfFormatOption(pipeline_cls=PageBoundPipeline, pipeline_options=options)})
+                PdfFormatOption(pipeline_cls=pipeline, pipeline_options=options)})
             result = converter.convert(visible_text_source(pdf), raises_on_error=False)
         except (OSError, FileNotFoundError) as error:
             raise RuntimeError(f"Local Docling weights required: {DEFAULT_LAYOUT_MODEL}") from error
@@ -475,9 +497,21 @@ def _verified(folder, files):
                 return False
         if set(folder.parent.iterdir()) != {folder}:
             return False
-        names = {path.name for path in folder.iterdir() if not path.name.endswith(".part")}
-        if names != {item["name"] for item in files}:
-            return False
+        # Nested model repositories must obey the same closed-set rule as flat ones.
+        # Enumerate only the expected directories, checking links before descending.
+        expected = {}
+        for item in files:
+            parent = folder
+            for part in item["name"].split("/"):
+                if not re.fullmatch(r"[\w.-]+", part) or part.endswith("."):
+                    return False
+                expected.setdefault(parent, set()).add(part)
+                parent = parent / part
+        for directory, children in expected.items():
+            if not directory.is_dir(follow_symlinks=False) or directory.is_junction():
+                return False
+            if {p.name for p in directory.iterdir() if not p.name.endswith(".part")} != children:
+                return False
         for item in files:
             info = (folder / item["name"]).lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != item["size"]:
@@ -485,6 +519,23 @@ def _verified(folder, files):
         return all(sha256_file(folder / item["name"]) == item["sha256"] for item in files)
     except OSError:
         return False
+
+
+def _managed_table_root(local):
+    """Use only the independent TableFormer snapshot, keeping layout-only profiles usable."""
+    package = local["models"].get("table") if local else None
+    if not package:
+        return None
+    root = Path(local["root"])
+    revision = package["revision"]
+    repo = weights.TableStructureModel._model_repo_folder
+    if (not root.is_absolute() or not re.fullmatch("[0-9a-f]{40}", revision)
+            or package["repo"] != repo.replace("--", "/")
+            or sorted(item["name"] for item in package["files"]) != sorted(weights._TABLE_FILES)):
+        return None
+    if not _verified(root / revision / repo, package["files"]):
+        return None
+    return root / revision
 
 
 def _select(local, kind, ocr_model=None):
@@ -1236,7 +1287,7 @@ def _plan_scanned_crops(pages, numbers, dpi, *, layout_model, keep_margins):
 
 def _publish_result(
     outcome, execution, inputs, source, *,
-    run, summary, tables, layout_version, ocr_revision, resolved_layout, ingest_digest,
+    run, summary, tables, layout_version, ocr_revision, resolved_layout, ingest_digest, table_revision=None,
 ):
     manifest = write_result(
         outcome, execution, inputs, source,
@@ -1249,6 +1300,8 @@ def _publish_result(
         layout_revision=layout_version,
         ocr_revision=ocr_revision,
     )
+    if table_revision is not None:
+        manifest.recipe["table_revision"] = table_revision
     manifest.recipe["versions"].update(transformers=version("transformers"), torch=version("torch"))
     manifest.fingerprint = fingerprint(manifest.recipe)
     manifest.effective.update(summary)
@@ -1391,11 +1444,14 @@ def convert(
             resolved_ocr=resolved_ocr, ocr_dpi=ocr_dpi,
             resolved_layout=resolved_layout, requested_page_source=requested_page_source,
         )
+    # Only the native branch needs table weights. Scanned pages never load TableFormer.
+    table_root = _managed_table_root(local)
+    read_layout = partial(_layout, table_root=table_root) if table_root else _layout
     # PageBoundPipeline consults the global setting. Scope it to layout only, including a CPU retry.
     previous = settings.artifacts_path
     try:
         settings.artifacts_path = folder.parent
-        (native, regions, tables), device, reason = _phase(_layout, pdf, source)
+        (native, regions, tables), device, reason = _phase(read_layout, pdf, source)
     finally:
         settings.artifacts_path = previous
     summary = {"layout": _info(DEFAULT_LAYOUT_MODEL, layout_version, device, reason), "ocr": None}
@@ -1425,6 +1481,7 @@ def convert(
     return _publish_result(
         native, execution, inventory(list(source.sizes), None, None), source,
         run=run, summary=summary, tables=tables,
+        table_revision=table_root.name if table_root else None,
         layout_version=layout_version, ocr_revision=revision,
         resolved_layout=resolved_layout, ingest_digest=None,
     )
