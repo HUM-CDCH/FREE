@@ -119,7 +119,9 @@ run would lose its result.
 | `KEI_NUEXTRACT_URL`, `KEI_NUEXTRACT_MODEL` | NuExtract template extractor server and model; unset, every call goes to the instruction model |
 | `KEI_GLIFORMER_URL` | Optional native GLiFormer service base URL; fields only, never selected by default. [Capabilities and deployment](model_servers/gliformer/README.md) |
 | `KEI_EXTRACT_TIMEOUT` | Timeout of one extraction model call, seconds; default 1800 |
-| `KEI_CATALOG_CHUNKS` | Worker only: how many Catalog entries a durable attempt runs at once, how many unified Catalog discovery windows it asks at once, and how many calls of each role it runs at once, 1 to 64; unset means 1 (the GPU overlay sets NuExtract's `--max-num-seqs`); a bad value stops the worker at boot |
+| `KEI_CATALOG_CHUNKS` | Worker only: how many Catalog entries a durable attempt runs at once, how many unified Catalog discovery windows it asks at once, and how many calls of each role (Catalog and Article) it runs at once, 1 to 64; unset means 1 (the GPU overlay sets NuExtract's `--max-num-seqs`); a bad value stops the worker at boot |
+| `KEI_MAX_INFLIGHT_TOKENS` | Worker / local scheduler: max estimated KV-cache tokens in flight per endpoint (`0` = disabled; `inflight == 0` bypasses so single requests up to 32k never deadlock) |
+| `KEI_MAX_ENDPOINT_INFLIGHT` | Worker / local scheduler: max concurrent requests per endpoint URL (`0` = default `CATALOG_CHUNKS` / `chunks`, 1 to 64) |
 | `KEI_MAX_UPLOAD_BYTES`, `KEI_MAX_PAGES` | Limits `convert` enforces on a staged source; default 200 MiB and 2000 pages |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `FREE_TRACE_CAPTURE` | Worker only: Compose always exports model-call traces to Phoenix; content capture is optional ([development](../../docs/operations/local-development.md#model-call-traces-phoenix), [production](../../docs/operations/deployment.md#model-call-traces-phoenix)). Standalone processes trace only when an endpoint is set |
 
@@ -295,29 +297,47 @@ the support judgment is `unavailable` if there are Evidence links and
   search layer or a hidden note); clipping-only text (mode 7) still counts. A
   page holding only directly placed invisible text counts as blank, and a PDF
   of blank pages takes the scan path; a page without counting text but with any
-  other object, including a form that wraps invisible text, sends the PDF to
-  the scan path. Native parsing still reads invisible text. Substantial
-  textless artwork on such pages is OCR'd as crops placed in the page's reading
-  order, where a crop's `order` is its reading rank and its `crop` ordinal is
-  discovery order. A native block whose text keeps an undecodable font glyph's
-  control code (a minus or degree sign the font cannot map) is replaced the same
-  way: its box is OCR'd as a `text` crop read in the block's place. A table so
-  replaced loses its cells. Page-sized scans with a text overlay, mixed
-  native/scanned documents and rotated textless artwork take the scan path, cut as
-  [ingest-cuts.md](docs/ingest-cuts.md) describes. Large textless images on digital
-  PDFs use artwork OCR; requests for book splitting retain
-  the conservative large-image scan route. A native table with no
+  other object, including a form that wraps invisible text, routes that page
+  to OCR (sending the whole PDF to the scan path when no nonblank page is
+  native, or routing mixed PDFs under `page_source=pdf` as `hybrid`). Native
+  parsing still reads invisible text, except that since native text rule 9,
+  clipped-form draft filtering runs per page excluding `ocr_pages`, Docling
+  omitted nonblank/errored pages become incomplete placeholders (while omitted
+  genuinely blank pages stay clean blank records), and repeated empty `/Pages`
+  siblings are repaired in memory only after a specific page-tree load failure
+  (`failed to load document`, `/pages`, `getallpages`, or PDF/pages-scoped loop
+  or recursion errors, excluding unrelated errors such as `Event loop is closed`),
+  always verifying `/Catalog -> /Pages` structure, parent/count invariants, and
+  pixel fidelity before applying a repair.
+  Substantial textless artwork on native pages is OCR'd as crops placed in the
+  page's reading order, where a crop's `order` is its reading rank and its
+  `crop` ordinal is discovery order. A native block whose text keeps an
+  undecodable font glyph's control code (a minus or degree sign the font cannot
+  map) is replaced the same way: its box is OCR'd as a `text` crop read in the
+  block's place. A table so replaced loses its cells. Page-sized scans with a
+  text overlay, non-native pages in mixed documents, and rotated textless
+  artwork take the scan path when no native page is present (cut as
+  [ingest-cuts.md](docs/ingest-cuts.md) describes), or become whole-page
+  `page` OCR supplements on a `hybrid` run under `page_source=pdf` (since
+  hybrid rule 6, requiring non-empty recognized text on ink-bearing pages while
+  exempting inkless white raster pages whose 72 dpi preview has `ink <= 0`). Large textless images on
+  digital PDFs use artwork OCR; requests for book splitting (`page_source=ingest`)
+  retain the conservative large-image scan route. A native table with no
   readable cells outside an OCR crop (its text printed as small images or
   outlines, a blank grid, or contradictory geometry that cannot be resolved from
   native words) keeps its block for its caption, and a hybrid run
-  OCRs its box as a `figure` crop read just after it. Since native text rule 8,
+  OCRs its box as a `figure` crop read just after it; when a native execution
+  has an OCR fallback server configured, unreadable tables and failed or empty
+  nonblank native pages lazily probe it and escalate only those affected table
+  boxes or failed pages to `hybrid` OCR (preserving healthy native blocks and
+  keeping unrepairable `/Pages` structural defects failed). Since native text rule 8,
   a rejected grid's original paragraphs in a rich cell are excluded from both the
   table HTML and the following blocks. A caption that needs glyph
   repair is OCR'd as text in the block's place instead, the table crop still
   following it. The crop counts as read only with a letter or digit inside a
   table cell and no picture in its read. That crop unread, a box of the table
   overlapping OCR'd artwork by more than 5% of the box's area, or the table in
-  a native run, which has no OCR, makes its page and the conversion
+  a native run without an OCR fallback, makes its page and the conversion
   incomplete, as does an incomplete OCR crop. Surya artwork that
   repeats identical empty,
   full-frame figures is interrupted and gets one recovery batch: only looping
@@ -451,9 +471,12 @@ the support judgment is `unavailable` if there are Evidence links and
   Oversized batches split without truncating source evidence. Unanswered claims and malformed context replies remain
   incomplete; NONE is a completed rejection.
   Every Catalog uses unified (result version 3). An omitted Catalog settings object uses defaults version 12.
-  `options.unified = {defaults, input_tokens?, output_tokens?, overlap?, candidates?, headings?, entry_version?}` runs the unified
+  `options.unified = {defaults, input_tokens?, output_tokens?, overlap?, candidates?, headings?, entry_version?, row_blocks?}` runs the unified
   Catalog: result version 3, no recipe and no character limits (a request naming either is refused). Only defaults
-  version 12 is accepted. New selections pin `entry_version: 13`, keeping version 12's quoted reader and cross-page
+  version 12 is accepted. Experimental `row_blocks?: "auto"` gating on `options.unified` (`UnifiedOptions`) accepts
+  only `"auto"` when present (omit by default; explicit `null` is rejected by validation), gating non-durable,
+  non-GLiFormer Catalog runs without `recordIdentity` and recording `effective.row_blocks = "auto"` in
+  `unified-execution.json`. Unlike distributed Studio selection pins (`ARTICLE_PIN_KEYS` and `UNIFIED_KEYS`, `packages/extraction/src/extraction-method.ts`, where `options.article.row_blocks = "auto"` is promoted for full-source `source_spans` admissions), experimental Parsing Service flags (`options.article`: `form_layout`, `field_localization`, `allow_partial_localization`, `reply_budget`; `options.unified`: `row_blocks`) are research/direct-request controls (`form_layout_version`, `field_localization_version`, `reply_budget_version`, and `row_blocks_version` enter `assembly.fingerprint()` and emit their top-level version keys on the Article artifact; `options.article.row_blocks = "auto"`, with `null` or omitted excluded by `ArticleOptions.serialized`, enables row-block reading on regular table-list batches). New selections pin `entry_version: 13`, keeping version 12's quoted reader and cross-page
   aligned table-row continuation while excluding repeated top/bottom-margin `SectionHeader` running banners after their
   first observed page from discovery windows (classified on the original unmasked canonical passages before historical
   filtering, only when corroborated by parser-labelled `PageHeader`/`PageFooter` at the same slot and text, or

@@ -127,6 +127,7 @@ class Router:
     fields: Chat | GLiFormerFields
     reasoning: Chat
     runtime: object | None = None  # durable call capture adapter
+    scheduler: object | None = None  # local parallel call scheduler
 
     def for_stage(self, stage: str) -> Chat:
         role = ROLE.get(stage)
@@ -164,12 +165,12 @@ def supports_source_batch(method, *clients: object) -> bool:
 
 def admitted_article(method, nodes, *clients):
     """Keep the new method's abstention rule when a route cannot verify requested derived fields."""
-    if method is None or method.reading is None or supports_source_batch(method, *clients):
+    if method is None or (method.reading is None and method.row_blocks is None) or supports_source_batch(method, *clients):
         return method
     from kei_exp.kie.extract.derived import derived_fields
     if supports_source_batch(method) and derived_fields(nodes):
         return method
-    return method.model_copy(update={"reading": None})
+    return method.model_copy(update={"reading": None, "row_blocks": None})
 
 
 def as_router(chat: Chat | Router) -> Router:

@@ -125,9 +125,11 @@ def prepare(studio, args):
                     and not any(article.get(key) for key in ("rendering", "grouping", "evidence_policy"))):
                 article["reading"] = "source_spans"
                 article["batches_version"] = 2
+                article["row_blocks"] = "auto"
             else:
                 article.pop("reading", None)
                 article.pop("batches_version", None)
+                article.pop("row_blocks", None)
             settings = {"article": article}
         else:
             settings = {"unified": {"defaults": 12, **preferences.get("catalog", {}).get("unified", {}), "entry_version": 13}}

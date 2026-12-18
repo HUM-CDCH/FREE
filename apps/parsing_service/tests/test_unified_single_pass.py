@@ -304,3 +304,46 @@ def test_renumbering_large_nested_lists_preserves_raw_suffixes_without_rescannin
     assert [leaf.path for leaf in leaves] == expected
     # At fixed depth the number of path reads may grow with the leaves, independent of list length.
     assert CountedPath.reads < 20 * len(leaves)
+
+
+def test_row_block_targeted_check_routes_only_ungrounded_row():
+    from kei_exp.kie.passages import Evidence
+    from tests.test_unified_catalog import _row_table_passage
+
+    schema = {
+        "recordDescription": "Inventory rows",
+        "schemaNodes": [
+            {"id": "k", "name": "item_id", "type": "string"},
+            {"id": "v", "name": "label", "type": "string"},
+        ],
+    }
+    tbl = _row_table_passage("p1_s0", 1, 0, [
+        ["item_id", "label"],
+        ["R-1", "Oak"],
+        ["R-2", "Pine"],
+        ["R-3", "Birch"],
+    ])
+    src = Evidence(run_id="r-targ", generation="g1", digest="d1", source_name="t.pdf", page_count=1, passages=(tbl,))
+    targeted_records: list[str] = []
+
+    def ask(system: str, user: str, out_schema: dict):
+        if system.startswith("You extract structured records from consecutive rows"):
+            return {"rows": [
+                {"__row_idx__": 0, "item_id": "R-1", "label": "Oak"},
+                {"__row_idx__": 1, "item_id": "R-2", "label": "Hallucinated"},  # ungrounded!
+                {"__row_idx__": 2, "item_id": "R-3", "label": "Birch"},
+            ]}
+        if system.startswith("You extract structured data from one record"):
+            targeted_records.append(user)
+            assert "R-2" in user and "R-1" not in user and "R-3" not in user
+            return {"item_id": candidate("R-2", "R-2"), "label": candidate("Pine", "Pine")}
+        raise AssertionError(f"Unexpected call: {system[:80]}")
+
+    result, chat = extract(src, ask, schema=schema, entry_version=13, row_blocks="auto")
+    assert len(targeted_records) == 1  # ONLY the single ambiguous/ungrounded row was re-read!
+    assert result["records"] == [
+        {"item_id": "R-1", "label": "Oak"},
+        {"item_id": "R-2", "label": "Pine"},
+        {"item_id": "R-3", "label": "Birch"},
+    ]
+    assert result["complete"] is True

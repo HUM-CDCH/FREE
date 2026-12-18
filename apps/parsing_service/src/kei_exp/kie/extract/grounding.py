@@ -40,7 +40,7 @@ from kei_exp.kie.extract.locate import (
 )
 from kei_exp.kie.extract.method import GroundingChoice
 from kei_exp.kie.extract.schema import Schema, describe
-from kei_exp.kie.extract.stages import Issue, Link, _text, contains, leaves
+from kei_exp.kie.extract.stages import EXPANDED_REPLY_CAP, Issue, Link, _text, contains, leaves
 from kei_exp.kie.extract.spans import SourceSpan, source_spans
 from kei_exp.kie.extract.tokens import TokenCounter
 from kei_exp.kie.passages import Passage
@@ -174,7 +174,8 @@ def verify(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat
            quoted: bool = False, date_fields: frozenset[tuple[str, ...]] = frozenset(),
            proofs: list[dict] | None = None, span_ids: bool = False,
            skip_paths: frozenset[tuple[str | int, ...]] = frozenset(),
-           on_batch: Callable[[Sequence[Link]], None] | None = None) -> tuple[
+           on_batch: Callable[[Sequence[Link]], None] | None = None,
+           expand_reply: bool = False) -> tuple[
         list[Link], list[Call], list[Issue]]:
     """Ground claims in complete evidence, splitting claim batches to fit the served context.
 
@@ -340,9 +341,11 @@ def verify(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat
                                     f"{count} input + {reserve} output tokens exceed {counter.context_tokens}"
                                     "; complete evidence was not sent", record, claims[batch[0]][0]))
             continue
+        remaining = max(reserve, (counter.context_tokens or 0) - count)
+        call_max_tokens = min(remaining, max(reserve, EXPANDED_REPLY_CAP)) if expand_reply else reserve
         try:
             answer, attempts = complete(chat, stage="grounding", record=record, system=instruction, user=user,
-                                       schema=reply_schema, counter=counter, max_tokens=reserve)
+                                       schema=reply_schema, counter=counter, max_tokens=call_max_tokens)
         except NeedsCall:  # the batches after it do not depend on its reply: captured now, they run beside it
             waiting = True
             continue
@@ -754,42 +757,47 @@ def semantic(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Ch
              counter: TokenCounter, record_context: str | None = None, date_fields: frozenset = frozenset(),
              proofs: list[dict] | None = None,
              skip_paths: frozenset[tuple[str | int, ...]] = frozenset(),
-             on_batch: Callable[[Sequence[Link]], None] | None = None) -> tuple[
+             on_batch: Callable[[Sequence[Link]], None] | None = None,
+             expand_reply: bool = False) -> tuple[
         list[Link], list[Call], list[Issue]]:
     """The production reference: primary evidence and, for Article, the context establishing record attribution."""
     return verify(passages, fields, schema, chat, record=record, counter=counter, date_fields=date_fields,
-                  record_context=record_context, proofs=proofs, skip_paths=skip_paths, on_batch=on_batch)
+                  record_context=record_context, proofs=proofs, skip_paths=skip_paths, on_batch=on_batch,
+                  expand_reply=expand_reply)
 
 
 def quoted(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat, *, record: int,
            counter: TokenCounter, record_context: str | None = None,
            proofs: list[dict] | None = None,
            skip_paths: frozenset[tuple[str | int, ...]] = frozenset(),
-           on_batch: Callable[[Sequence[Link]], None] | None = None) -> tuple[
+           on_batch: Callable[[Sequence[Link]], None] | None = None,
+           expand_reply: bool = False) -> tuple[
         list[Link], list[Call], list[Issue]]:
     """A label, an exact source quote and an attribution per claim; accepted quotes are appended to `proofs`."""
     return verify(passages, fields, schema, chat, record=record, counter=counter,
                   record_context=record_context, quoted=True, proofs=proofs, skip_paths=skip_paths,
-                  on_batch=on_batch)
+                  on_batch=on_batch, expand_reply=expand_reply)
 
 
 def spans(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat, *, record: int,
           counter: TokenCounter, record_context: str | None = None,
           proofs: list[dict] | None = None,
           skip_paths: frozenset[tuple[str | int, ...]] = frozenset(),
-          on_batch: Callable[[Sequence[Link]], None] | None = None) -> tuple[
+          on_batch: Callable[[Sequence[Link]], None] | None = None,
+          expand_reply: bool = False) -> tuple[
         list[Link], list[Call], list[Issue]]:
     """Canonical spans with reconstructed quotes and model-attested attribution."""
     return verify(passages, fields, schema, chat, record=record, counter=counter,
                   record_context=record_context, proofs=proofs, skip_paths=skip_paths, span_ids=True,
-                  on_batch=on_batch)
+                  on_batch=on_batch, expand_reply=expand_reply)
 
 
 def off(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat, *, record: int,
         counter: TokenCounter, record_context: str | None = None,
         proofs: list[dict] | None = None,
         skip_paths: frozenset[tuple[str | int, ...]] = frozenset(),
-        on_batch: Callable[[Sequence[Link]], None] | None = None) -> tuple[
+        on_batch: Callable[[Sequence[Link]], None] | None = None,
+        expand_reply: bool = False) -> tuple[
         list[Link], list[Call], list[Issue]]:
     """No grounding: no call, no link, no issue; every value stays ungrounded."""
     return [], [], []

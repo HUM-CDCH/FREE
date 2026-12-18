@@ -28,7 +28,7 @@ from kei_exp.pagefile import read_manifest
 from kei_exp.pages import PdfPages
 from kei_exp.progress import Event
 from kei_exp.regions import DEFAULT_LAYOUT_MODEL, LAYOUT_MODELS
-from kei_exp.transcription.types import DEFAULT_URL, ConversionError, RunParams
+from kei_exp.transcription.types import DEFAULT_URL, ConversionError, OcrFallback, RunParams
 from kei_exp.workflows import config
 from kei_exp.workflows.cancel import CancelCheck
 from kei_exp.workflows.contracts import ConvertInput, ConvertOk, failure, settled
@@ -149,9 +149,22 @@ def convert_run(workflow_id: str, params: dict) -> dict:
     execution = runs.execution_for(directory, params)
     check(force=True)  # resolution read the text layer; what follows publishes a result
 
-    def before_ocr() -> None:  # an adopted result needs no model server
-        serving(execution)
+    def probe_serving(target) -> None:
+        serving(target)
         check(force=True)  # the probe may wait; a whole-page run emits no checked event before transcribing
+
+    def before_ocr() -> None:  # an adopted result needs no model server
+        probe_serving(execution)
+
+    before_ocr.ocr_fallback = OcrFallback(  # type: ignore[attr-defined]
+        model=params["model"],
+        url=params.get("url") or VLLM_URL,
+        crop_dpi=params.get("crop_dpi") or 250,
+        max_image_size=params.get("max_image_size"),
+        max_output_tokens=params.get("max_output_tokens"),
+        stream=bool(params.get("stream")),
+        probe=probe_serving,
+    )
     reusing = {} if execution.debug_dir is not None else {  # a debug report describes work done: it reuses none
         "seed": lambda doc_dir: reuse.seed_ingest(doc_dir, params["source_sha256"],
                                                   IngestConfig.model_validate(execution.ingest or {}), own=directory),

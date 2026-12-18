@@ -119,10 +119,58 @@ def test_contract_cases_and_their_dumps_match_the_shared_fixture():
         assert article_options.accepted(case["input"]) is case["accepted"], case["id"]
         if case["accepted"]:
             assert ArticleOptions.model_validate(case["input"]).model_dump(mode="json") == case["canonical"], case["id"]
-    assert len(shared["cases"]) == 32
+    assert len(shared["cases"]) == 35
 
 
 def test_categorical_inventory_verdicts_match_the_shared_fixture():
     inventory = fixture("article-options")["inventory"]
     assert article_options.verdicts(inventory) == inventory["verdicts"]
-    assert (inventory["accepted"], inventory["rejected"]) == (462, 690)
+    assert (inventory["accepted"], inventory["rejected"]) == (924, 1380)
+
+
+def test_admitted_article_clears_row_blocks_alongside_reading_and_preserves_historical_selections():
+    from kei_exp.kie.extract.llm import NuExtractChat, OpenAIChat
+    from kei_exp.kie.extract.method import REFERENCE
+    from kei_exp.kie.extract.models import admitted_article
+    from kei_exp.kie.extract.schema import Node
+
+    instruct = OpenAIChat()
+    nuextract = NuExtractChat()
+    plain_nodes = [Node.model_validate({"id": "t", "name": "title", "type": "string"})]
+    derived_nodes = [Node.model_validate({
+        "id": "d", "name": "delta", "type": "integer", "evidencePolicy": "derived", "calculation": "difference",
+    })]
+
+    kept = admitted_article(REFERENCE, plain_nodes, instruct)
+    assert kept.reading == "source_spans" and kept.row_blocks == "auto"
+
+    cleared = admitted_article(REFERENCE, plain_nodes, nuextract)
+    assert cleared.reading is None and cleared.row_blocks is None
+    assert "reading" not in cleared.model_dump() and "row_blocks" not in cleared.model_dump()
+
+    derived_kept = admitted_article(REFERENCE, derived_nodes, nuextract)
+    assert derived_kept.reading == "source_spans" and derived_kept.row_blocks == "auto"
+
+    bounded_with_row_blocks = ArticleOptions(context="bounded", row_blocks="auto")
+    bounded_cleared = admitted_article(bounded_with_row_blocks, plain_nodes, instruct)
+    assert bounded_cleared.reading is None and bounded_cleared.row_blocks is None
+
+    historical_raw = {
+        "context": "full",
+        "context_tokens": 12288,
+        "overlap_passages": 0,
+        "grounding": "semantic",
+        "grounding_overflow": "windows",
+        "reading": "source_spans",
+        "document_overflow": "batches",
+        "batches_version": 2,
+    }
+    historical = ArticleOptions.model_validate(historical_raw)
+    assert historical.row_blocks is None
+    assert historical.model_dump(mode="json") == historical_raw
+    assert "row_blocks" not in historical.model_dump(mode="json")
+
+    hist_req = run.ExtractRequest(schema=SCHEMA, options={"strategy": "article", "article": historical_raw})
+    ref_req = run.ExtractRequest(schema=SCHEMA, options={"strategy": "article"})
+    assert assembly.fingerprint({"generation": "g", "digest": "d"}, hist_req, {}) != assembly.fingerprint(
+        {"generation": "g", "digest": "d"}, ref_req, {})

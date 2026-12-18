@@ -8,8 +8,9 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
+import re
 
-from kei_exp.kie.extract.stages import occurrences
+from kei_exp.kie.extract.stages import normal, occurrences
 from kei_exp.kie.extract.schema import Node
 from kei_exp.kie.extract.durable import canonical
 from kei_exp.kie.passages import Passage
@@ -291,3 +292,117 @@ def value_disagreements(readings: Sequence[dict], conflicts: Sequence[dict], nod
                 groups.setdefault(scalar_key(value), {"value": value, "readings": []})["readings"].append(index)
         found.append({"path": ids, "names": conflict["path"], "alternatives": list(groups.values())})
     return found
+
+
+_CAMEL_BOUNDARY = re.compile(r"([a-z0-9])([A-Z])")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_LOCALIZE_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "into", "onto", "are", "was", "were",
+    "have", "has", "had", "not", "but", "any", "all", "one", "two", "per", "each", "only",
+    "true", "false", "null", "none", "string", "number", "integer", "boolean", "date", "object",
+    "array", "list", "item", "items", "field", "fields", "value", "values", "data", "info",
+    "information", "name", "type", "text", "note", "notes", "format", "pattern", "allowed",
+    "labels", "unsupported", "required", "must", "match", "range", "length", "characters",
+    "exact", "when", "present", "document", "record", "source", "printed", "given", "stated",
+})
+
+
+def _split_identifier(name: str) -> str:
+    return _CAMEL_BOUNDARY.sub(r"\1 \2", name).replace("_", " ").replace("-", " ").replace(".", " ")
+
+
+def _node_search_terms(node: Node) -> tuple[list[str], set[str]]:
+    """Deterministic normalized phrases and keywords for a schema node and its descendants."""
+    phrases: list[str] = []
+    keywords: set[str] = set()
+
+    def collect(current: Node) -> None:
+        ident = normal(_split_identifier(current.name))
+        ident_tokens = [tok for tok in _TOKEN_RE.findall(ident) if len(tok) >= 3 and tok not in _LOCALIZE_STOPWORDS]
+        if len(ident_tokens) >= 2:
+            phrase = " ".join(ident_tokens)
+            if len(phrase) >= 5:
+                phrases.append(phrase)
+        keywords.update(ident_tokens)
+        raw_desc = current.instruction_description or ""
+        if raw_desc:
+            desc_norm = normal(_split_identifier(raw_desc))
+            for tok in _TOKEN_RE.findall(desc_norm):
+                if len(tok) >= 4 and tok not in _LOCALIZE_STOPWORDS:
+                    keywords.add(tok)
+        for choice in current.allowed_values or ():
+            norm_choice = normal(choice)
+            if len(norm_choice) >= 3 and norm_choice not in _LOCALIZE_STOPWORDS:
+                if " " in norm_choice:
+                    phrases.append(norm_choice)
+                for tok in _TOKEN_RE.findall(norm_choice):
+                    if len(tok) >= 3 and tok not in _LOCALIZE_STOPWORDS:
+                        keywords.add(tok)
+        for child in current.children or ():
+            collect(child)
+
+    collect(node)
+    return list(dict.fromkeys(phrases)), keywords
+
+
+def _has_token_or_phrase(haystack: str, needle: str) -> bool:
+    if not haystack or not needle:
+        return False
+    if " " in needle:
+        return needle in haystack
+    return re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", haystack) is not None
+
+
+def localize_node_contexts(
+    nodes: Sequence[Node],
+    contexts: Sequence[Context],
+    all_passages: Sequence[Passage] | None = None,
+) -> tuple[list[int], dict[str, set[int]], dict[str, set[int]]]:
+    """Map top-level schema `nodes` to candidate context indices using headings and lexical term matches.
+
+    Returns `(candidate_indices, strong_hits_by_node, any_hits_by_node)` where `candidate_indices` are the
+    strongly-matching contexts (or all matching contexts if none qualify as strong). When localization cannot
+    narrow (`candidate_indices` is empty or covers every context), callers should read all contexts.
+    """
+    if len(contexts) <= 1 or not nodes:
+        all_idx = list(range(len(contexts)))
+        return all_idx, {n.name: set(all_idx) for n in nodes}, {n.name: set(all_idx) for n in nodes}
+
+    pos_by_id = {p.id: i for i, p in enumerate(all_passages)} if all_passages else {}
+    heading_texts: list[str] = []
+    body_texts: list[str] = []
+    for ctx in contexts:
+        headings = [p.text for p in ctx.passages if p.label in HEADINGS]
+        if not headings and all_passages and ctx.primary and ctx.primary[0].id in pos_by_id:
+            start_pos = pos_by_id[ctx.primary[0].id]
+            for back in range(start_pos - 1, -1, -1):
+                prev = all_passages[back]
+                if prev.label in HEADINGS:
+                    headings.append(prev.text)
+                    break
+        heading_texts.append(normal(" ".join(headings)))
+        body_texts.append(normal(" ".join(p.text for p in ctx.passages)))
+
+    node_terms = {node.name: _node_search_terms(node) for node in nodes}
+    strong_hits: dict[str, set[int]] = {node.name: set() for node in nodes}
+    any_hits: dict[str, set[int]] = {node.name: set() for node in nodes}
+
+    for node in nodes:
+        phrases, keywords = node_terms[node.name]
+        if not phrases and not keywords:
+            continue
+        for idx in range(len(contexts)):
+            h_text = heading_texts[idx]
+            b_text = body_texts[idx]
+            heading_hit = any(_has_token_or_phrase(h_text, term) for term in (*phrases, *keywords))
+            phrase_hit = any(_has_token_or_phrase(b_text, phrase) for phrase in phrases)
+            body_kw_hits = sum(1 for kw in keywords if _has_token_or_phrase(b_text, kw))
+            if heading_hit or phrase_hit or body_kw_hits > 0:
+                any_hits[node.name].add(idx)
+            if heading_hit or phrase_hit or body_kw_hits >= 2 or (len(keywords) == 1 and body_kw_hits == 1):
+                strong_hits[node.name].add(idx)
+
+    strong_indices = sorted({idx for hits in strong_hits.values() for idx in hits})
+    if not strong_indices:
+        strong_indices = sorted({idx for hits in any_hits.values() for idx in hits})
+    return strong_indices, strong_hits, any_hits

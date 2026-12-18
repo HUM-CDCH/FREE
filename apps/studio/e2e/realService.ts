@@ -245,7 +245,7 @@ export async function startRealService(logFile: string,
     KEI_SOURCE_INBOX: inbox,
     KEI_SLOT: 'free-service-e2e',
     // No OCR server unless a real run names one: a scanned page then fails its ingestion explicitly.
-    KEI_VLLM_URL: (process.env.FREE_REAL_EXTRACT_URL && process.env.FREE_REAL_OCR_URL) || 'http://127.0.0.1:1/v1/chat/completions',
+    KEI_VLLM_URL: (realUrl && process.env.FREE_REAL_OCR_URL) || 'http://127.0.0.1:1/v1/chat/completions',
     KEI_EXTRACT_URL: realUrl ?? fixture!.url,
     KEI_EXTRACT_MODEL: realModel ?? 'deterministic-source-reader',
     // A real server generates slowly; its run may name a longer per-request timeout.
@@ -257,6 +257,20 @@ export async function startRealService(logFile: string,
     KEI_GLIFORMER_URL: (realUrl && process.env.FREE_REAL_GLIFORMER_URL) || '',
     CUDA_VISIBLE_DEVICES: '',
     HF_HUB_DISABLE_TELEMETRY: '1',
+  }
+  if (realUrl) {
+    if (process.env.FREE_REAL_OCR_MODEL) env.KEI_OCR_MODEL = process.env.FREE_REAL_OCR_MODEL
+    if (process.env.FREE_REAL_OCR_REVISION) env.KEI_OCR_REVISION = process.env.FREE_REAL_OCR_REVISION
+    for (const key of ['KEI_CATALOG_CHUNKS', 'KEI_MAX_INFLIGHT_TOKENS', 'KEI_MAX_ENDPOINT_INFLIGHT', 'KEI_OCR_PREFETCH'] as const) {
+      if (process.env[key] !== undefined) env[key] = process.env[key]
+    }
+  } else {
+    delete env.KEI_OCR_MODEL
+    delete env.KEI_OCR_REVISION
+    delete env.KEI_CATALOG_CHUNKS
+    delete env.KEI_MAX_INFLIGHT_TOKENS
+    delete env.KEI_MAX_ENDPOINT_INFLIGHT
+    delete env.KEI_OCR_PREFETCH
   }
   delete env.DATABASE_URL
   delete env.FREE_KEI_QUEUE_DATABASE_URL

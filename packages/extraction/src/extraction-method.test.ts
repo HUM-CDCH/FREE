@@ -56,17 +56,82 @@ test('Article admissions always record and send explicit settings', () => {
   assert.deepEqual(canonical, { article: canonicalArticle(explicit) })
   assert.deepEqual(extractionSettingsIssues(canonical), [])
   assert.deepEqual(Object.keys(canonical.article!), ['context', 'context_tokens', 'overlap_passages', 'grounding'])
-  assert.deepEqual(activeSettings({ article: explicit }, 'ARTICLE'), { article: { ...canonical.article, reading: 'source_spans', document_overflow: 'batches', batches_version: 2 } })
+  assert.deepEqual(activeSettings({ article: explicit }, 'ARTICLE'), { article: { ...canonical.article, reading: 'source_spans', document_overflow: 'batches', batches_version: 2, row_blocks: 'auto' } })
   assert.deepEqual(keiMethodOptions(extractionMethod('ARTICLE', null, { article: explicit })).article, canonical.article)
   const bounded = activeSettings({ article: EXPLORE }, 'ARTICLE')
   assert.ok('article' in bounded && bounded.article.document_overflow === 'batches')
   assert.equal(bounded.article.batches_version, undefined)
+  assert.equal(bounded.article.row_blocks, undefined)
   assert.equal(canonicalExtractionSettings({ article: REFERENCE_ARTICLE }).article?.document_overflow, undefined)
   assert.equal(canonicalExtractionSettings({ article: REFERENCE_ARTICLE }).article?.batches_version, undefined)
-  const boundedFromPin = activeSettings({ article: { ...EXPLORE, batches_version: 2 } }, 'ARTICLE')
+  assert.equal(canonicalExtractionSettings({ article: REFERENCE_ARTICLE }).article?.row_blocks, undefined)
+  const boundedFromPin = activeSettings({ article: { ...EXPLORE, batches_version: 2, row_blocks: 'auto' } }, 'ARTICLE')
   assert.ok('article' in boundedFromPin && boundedFromPin.article.batches_version === undefined)
+  assert.ok('article' in boundedFromPin && boundedFromPin.article.row_blocks === undefined)
   assert.deepEqual(accountMethod({ extractionModels: {}, extractionSettings: {} }, 'ARTICLE'), method)
   assert.deepEqual(activeSettings(extractionSettingsSchema.parse({ article: REFERENCE_ARTICLE }), 'ARTICLE'), { article: REFERENCE_ARTICLE })
+})
+
+test('historical Article selections without row_blocks replay without injecting row_blocks, and experimental flags stay excluded', () => {
+  const historicalV2 = {
+    context: 'full' as const,
+    context_tokens: 12288,
+    overlap_passages: 0,
+    grounding: 'semantic' as const,
+    grounding_overflow: 'windows' as const,
+    reading: 'source_spans' as const,
+    document_overflow: 'batches' as const,
+    batches_version: 2 as const,
+  }
+  const historicalV1 = {
+    context: 'full' as const,
+    context_tokens: 12288,
+    overlap_passages: 0,
+    grounding: 'semantic' as const,
+    grounding_overflow: 'windows' as const,
+    reading: 'source_spans' as const,
+    document_overflow: 'batches' as const,
+  }
+  const historicalSourceBatch = {
+    context: 'full' as const,
+    context_tokens: 12288,
+    overlap_passages: 0,
+    grounding: 'semantic' as const,
+    grounding_overflow: 'windows' as const,
+    reading: 'source_batch' as const,
+    document_overflow: 'batches' as const,
+  }
+  for (const historical of [historicalV2, historicalV1, historicalSourceBatch]) {
+    const stored = storedSettings({ article: historical }, 'ARTICLE')
+    assert.deepEqual(stored, { article: historical })
+    assert.equal('row_blocks' in stored.article, false)
+    const intent = canonicalIntent({ models: null, settings: { article: historical } }, 'ARTICLE')
+    assert.deepEqual(intent, { models: null, settings: { article: historical } })
+    assert.equal('row_blocks' in (intent!.settings as { article: Record<string, unknown> }).article, false)
+    assert.deepEqual(keiMethodOptions(extractionMethod('ARTICLE', null, { article: historical })), {
+      strategy: 'article',
+      article: historical,
+    })
+  }
+  // Account preferences without row_blocks promote to REFERENCE_ARTICLE (row_blocks: 'auto') on new admissions without migration.
+  const savedWithoutRowBlocks = {
+    extractionModels: {},
+    extractionSettings: {
+      article: canonicalArticle({
+        context: 'full', context_tokens: 12288, overlap_passages: 0, grounding: 'semantic', grounding_overflow: 'windows',
+      }),
+    },
+  }
+  assert.deepEqual(accountMethod(savedWithoutRowBlocks, 'ARTICLE').settings, { article: REFERENCE_ARTICLE })
+  for (const [key, value] of [
+    ['form_layout', 'spatial'],
+    ['field_localization', 'sections'],
+    ['allow_partial_localization', true],
+    ['reply_budget', 'context'],
+  ] as const) {
+    assert.equal(validateArticleOptions({ [key]: value }).ok, false, key)
+    assert.equal(validateArticleOptions({ [key]: null }).ok, false, `${key}:null`)
+  }
 })
 
 test('only an Article source reader admits a declared calculation', () => {

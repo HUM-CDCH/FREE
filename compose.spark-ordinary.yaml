@@ -1,0 +1,50 @@
+# Opt-in after compose.gpu.yaml and compose.qwen4.yaml: Ordinary Co-Resident Production
+# (NuExtract + Qwen4 + Surya OCR-2) on DGX Spark. Keeps nuextract_model co-resident and
+# extraction_model at --gpu-memory-utilization 0.62 while enabling concurrency 4,
+# worker backpressure, and OCR prefetch.
+services:
+  extraction_model:
+    command: !override
+      - Qwen/Qwen4-35B-A3B-FP8
+      - --revision
+      - 4d35041fcd017a5608bd83bb65388757919d029c
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --language-model-only
+      - --trust-remote-code
+      - --enable-prefix-caching
+      - --tensor-parallel-size
+      - "1"
+      - --max-model-len
+      - "32768"
+      - --max-num-seqs
+      - "${QWEN4_ORDINARY_MAX_NUM_SEQS:-4}"
+      - --disable-flashinfer-autotune
+      - --attention-config.indexer_kv_dtype
+      - fp8
+      - --kv-cache-dtype
+      - fp8
+      - --gpu-memory-utilization
+      - "0.62"
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - qwen4
+      - --reasoning-parser
+      - qwen4
+      - --default-chat-template-kwargs
+      - '{"enable_thinking":false}'
+      - --speculative-config
+      - '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
+
+  parsing_service:
+    environment:
+      KEI_OCR_PREFETCH: "${KEI_OCR_PREFETCH:-1}"
+
+  parsing_worker:
+    environment:
+      KEI_CATALOG_CHUNKS: "${KEI_CATALOG_CHUNKS:-4}"
+      KEI_MAX_INFLIGHT_TOKENS: "${KEI_MAX_INFLIGHT_TOKENS:-131072}"
+      KEI_MAX_ENDPOINT_INFLIGHT: "${KEI_MAX_ENDPOINT_INFLIGHT:-4}"
+      KEI_OCR_PREFETCH: "${KEI_OCR_PREFETCH:-1}"

@@ -373,3 +373,51 @@ def test_a_version_4_manifest_is_refused(written):
     with pytest.raises(ResultError, match="result_version 4"):
         load_result(directory)
     assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
+def test_mixed_whole_page_ocr_supplement_preserves_segments_crop_geometry_and_passages(digital_pdf, tmp_path):
+    from kei_exp.geometry import CropTransform
+    from kei_exp.kie import passages
+    from kei_exp.regions import Region
+    from kei_exp.transcription.types import OcrRecord
+
+    run_dir = tmp_path / "mixed-run"
+    result_dir = run_dir / "result"
+    made = execution(
+        digital_pdf, tmp_path, transcriber="hybrid", model="surya", cut="none", layout_model=None,
+        crop_dpi=250, pages=(1, 2), ocr_pages=(2,), result_dir=result_dir,
+    )
+    source = Source.of(made)
+    size2 = source.sizes[2]
+    transform2 = CropTransform(0.0, 0.0, 72 / 250, 72 / 250, None)
+    region2 = Region("page", (0.0, 0.0, size2[0], size2[1]), 0, 1.0, transform2)
+    crop_plan2 = (2, region2, (round(size2[0] * 250 / 72), round(size2[1] * 250 / 72)))
+    ocr_rec2 = record(1, blocks=[block((100, 200, 500, 300), label="Text", html="<p>Scanned page 2</p>")])
+    supp2 = OcrRecord(ordinal=1, crop=crop_plan2, record=ocr_rec2, anchor=0)
+
+    p1 = record(1, blocks=[block((72, 60, 350, 80), label="Text", html="<p>Native page 1</p>")], source_page=1)
+    p2 = replace(record(2, blocks=None, source_page=2), payload={}, markdown="Scanned page 2", text="Scanned page 2",
+                 ocr=(supp2,))
+    outcome = Transcription({"scale": 1.0, "ocr": {"max_size": None, "scale": None}}, [p1, p2])
+    inv = Inventory([1, 2], [Input(1, 1, 0, None), Input(2, 2, 0, None)], None)
+
+    manifest = write_result(outcome, made, inv, source, ingest_digest=None, directory=result_dir)
+    assert manifest.status == "success"
+    assert manifest.recipe["ocr_pages"] == [2]
+    assert manifest.recipe["text_rules"]["hybrid"] == TEXT_RULES["hybrid"]
+
+    loaded1 = read_page(result_dir, 1, manifest)
+    loaded2 = read_page(result_dir, 2, manifest)
+    assert [(s.text, s.crop, s.extent) for s in loaded1.segments] == [("Native page 1", None, "block")]
+    assert [(s.text, s.crop, s.extent) for s in loaded2.segments] == [("Scanned page 2", 1, "block")]
+    assert loaded2.segments[0].bbox_pt == pytest.approx(transform2.to_unit_points((100, 200, 500, 300)))
+    assert [(c.crop, c.kind, c.order, c.bbox_pt) for c in loaded2.units[0].crops] == [
+        (1, "page", 0, (0.0, 0.0, size2[0], size2[1]))
+    ]
+
+    evidence = passages.load(run_dir)
+    assert evidence.order_issues == ()
+    assert [(p.id, p.text, p.ocr, p.crop) for p in evidence.passages] == [
+        ("p1_s0", "Native page 1", False, None),
+        ("p2_s0", "Scanned page 2", True, 1),
+    ]

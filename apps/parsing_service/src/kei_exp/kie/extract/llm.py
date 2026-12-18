@@ -16,11 +16,25 @@ import json
 import math
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 import requests
+
+_ORIG_REQUESTS_POST = requests.post
+_THREAD_LOCAL = threading.local()
+
+
+def _http_post(url: str, *, json: dict, headers: dict[str, str], timeout: float):
+    if requests.post is not _ORIG_REQUESTS_POST:
+        return requests.post(url, json=json, headers=headers, timeout=timeout)
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _THREAD_LOCAL.session = session
+    return session.post(url, json=json, headers=headers, timeout=timeout)
 
 from kei_exp.files import load_dotenv
 
@@ -112,11 +126,11 @@ class OpenAIChat:
         payload = {key:value for key,value in constrained.items() if key != "response_format"}
         started = time.monotonic()
         attempts: tuple[str, ...] = ()
-        response = requests.post(self.url, json=constrained, headers=self.headers, timeout=self.timeout)
+        response = _http_post(self.url, json=constrained, headers=self.headers, timeout=self.timeout)
         refusal = getattr(response, "text", "") or ""
         if "response_format" in constrained and response.status_code == 400 and UNSUPPORTED.search(refusal):
             attempts = (f"HTTP 400: {refusal[:300]}",)
-            response = requests.post(self.url, json=payload, headers=self.headers, timeout=self.timeout)
+            response = _http_post(self.url, json=payload, headers=self.headers, timeout=self.timeout)
         return _reply(response, started, attempts)
 
 
@@ -165,7 +179,7 @@ class NuExtractChat:
     def complete(self, *, system: str, user: str, schema: dict | None, max_tokens: int | None = None) -> Reply:
         payload = self.request_body(system=system,user=user,schema=schema,max_tokens=max_tokens)
         started = time.monotonic()
-        return _reply(requests.post(self.url, json=payload, headers=self.headers, timeout=self.timeout), started, ())
+        return _reply(_http_post(self.url, json=payload, headers=self.headers, timeout=self.timeout), started, ())
 
 
 def _reply(response, started: float, attempts: tuple[str, ...], *, on_content=None) -> Reply:

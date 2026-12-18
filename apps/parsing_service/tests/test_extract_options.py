@@ -16,9 +16,25 @@ def test_catalog_defaults_to_unified_and_records_it():
 
 
 def test_dumped_article_options_are_exactly_the_recorded_ones():
+    assert REFERENCE.row_blocks == "auto"
     assert Options(strategy="article").dumped() == {
         "strategy": "article", "models": None,
         "article": REFERENCE.model_dump()}
+    # Historical Article selections without row_blocks parse and dump without injecting row_blocks.
+    historical_v2 = {
+        "grounding_overflow": "windows",
+        "reading": "source_spans",
+        "document_overflow": "batches",
+        "batches_version": 2,
+    }
+    historical_v1 = {
+        "grounding_overflow": "windows",
+        "reading": "source_spans",
+        "document_overflow": "batches",
+    }
+    for old_article in (historical_v2, historical_v1):
+        dumped = Options(strategy="article", article=old_article).dumped()["article"]
+        assert "row_blocks" not in dumped
 
 
 @pytest.mark.parametrize("retired", [{"discovery_chars": 1000}, {"record_chars": 1000},
@@ -33,3 +49,33 @@ def test_strategy_settings_cannot_leak():
         Options(strategy="article", unified={"defaults": 12})
     with pytest.raises(ValidationError):
         Options(strategy="catalog", article={})
+
+
+def test_experimental_m3_article_options_serialize_only_when_set():
+    from kei_exp.kie.extract.method import ArticleOptions
+
+    default_dump = ArticleOptions().model_dump()
+    for key in ("form_layout", "field_localization", "allow_partial_localization", "reply_budget", "row_blocks"):
+        assert key not in default_dump
+    for key in ("form_layout", "field_localization", "allow_partial_localization", "reply_budget"):
+        assert key not in REFERENCE.model_dump()
+    assert REFERENCE.model_dump()["row_blocks"] == "auto"
+    pinned = ArticleOptions(
+        grounding_overflow="windows",
+        reading="source_spans",
+        document_overflow="batches",
+        batches_version=2,
+        form_layout="spatial",
+        field_localization="sections",
+        reply_budget="context",
+    )
+    dumped = pinned.model_dump()
+    assert dumped["form_layout"] == "spatial"
+    assert dumped["field_localization"] == "sections"
+    assert dumped["reply_budget"] == "context"
+    with pytest.raises(ValidationError):
+        ArticleOptions(form_layout="unknown")
+    with pytest.raises(ValidationError):
+        ArticleOptions(field_localization="unknown")
+    with pytest.raises(ValidationError):
+        ArticleOptions(reply_budget="unknown")

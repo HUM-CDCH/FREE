@@ -68,6 +68,7 @@ def recipe(execution: Execution, source_sha256: str, ingest_digest: str | None) 
         **({"ocr_regions": [{"page": region.page, "bbox": list(region.bbox)} for region in execution.ocr_regions]}
            if execution.ocr_regions else {}),
         **({"ocr_text": True} if execution.ocr_text else {}),
+        **({"ocr_pages": list(execution.ocr_pages)} if execution.ocr_pages else {}),
         # What the deployment says its model server is: a served model's weights and server can change under the same
         # repo name, which nothing here can see. Unset, the recipe is as it was.
         **({"ocr_revision": revision} if execution.model and (revision := os.environ.get("KEI_OCR_REVISION")) else {}),
@@ -218,7 +219,9 @@ def write_result(outcome: Transcription, execution: Execution, inventory: Invent
                     warnings.append(record.incomplete)
                 if item.crop is None:  # a whole-page input: the record is the unit's
                     transform = _whole_image_transform(record, size)
-                    native = _segments(index, None, record, transform, to_page, bbox_pt)
+                    has_whole_page_ocr = any(s.crop[1].kind == "page" for s in record.ocr)
+                    native = ([] if has_whole_page_ocr and not record.payload.get("blocks")
+                              else _segments(index, None, record, transform, to_page, bbox_pt))
                     regions = []
                     for supplement in record.ocr:  # a hybrid page's crops, by their order: each at its anchor
                         _, region, _ = supplement.crop

@@ -26,7 +26,7 @@ function options(strategy: 'ARTICLE' | 'CATALOG') {
   return { strategy: strategy.toLowerCase(), ...activeSettings({}, strategy) }
 }
 
-/** Accept current Desktop admissions and historical Desktop pins (Catalog v12, Article without batches_version). */
+/** Accept current Desktop admissions and historical Desktop pins (Catalog v12, Article without row_blocks / batches_version). */
 export function supportedOptions(strategy: 'ARTICLE' | 'CATALOG', candidate: unknown): boolean {
   const current = options(strategy)
   if (isDeepStrictEqual(candidate, current)) return true
@@ -34,8 +34,12 @@ export function supportedOptions(strategy: 'ARTICLE' | 'CATALOG', candidate: unk
     const unified = (current as { unified: Record<string, unknown> }).unified
     return isDeepStrictEqual(candidate, { ...current, unified: { ...unified, entry_version: 12 } })
   }
-  const { batches_version: _, ...legacyArticle } = (current as { article: Record<string, unknown> }).article
-  return isDeepStrictEqual(candidate, { ...current, article: legacyArticle })
+  const { row_blocks: _rowBlocks, ...articleV2WithoutRowBlocks } = (current as { article: Record<string, unknown> }).article
+  const { batches_version: _batchesVersion, ...legacyArticle } = articleV2WithoutRowBlocks
+  return (
+    isDeepStrictEqual(candidate, { ...current, article: articleV2WithoutRowBlocks }) ||
+    isDeepStrictEqual(candidate, { ...current, article: legacyArticle })
+  )
 }
 
 export class Engine {

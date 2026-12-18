@@ -5,6 +5,7 @@ answers from the generator's positions and, where Tesseract is installed, with T
 """
 import io
 import random
+import shutil
 import subprocess
 import time
 from collections import OrderedDict
@@ -307,6 +308,9 @@ def reading(monkeypatch, stdout: bytes = (HEADER + ROWS).encode(), code: int = 0
         if error:
             raise error
         return subprocess.CompletedProcess(command, code, stdout, b"")
+    monkeypatch.delenv("FREE_DESKTOP", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **kw: None if isinstance(error, FileNotFoundError) else (
+        f"/usr/bin/{name}" if name == "tesseract" else None))
     monkeypatch.setattr(subprocess, "run", run)
     return calls
 

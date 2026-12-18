@@ -1,4 +1,4 @@
-import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
+import { activeMethod, REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import ExcelJS from 'exceljs'
 import {createHash,randomUUID} from 'node:crypto'
 import {readFile,writeFile} from 'node:fs/promises'
@@ -6,7 +6,10 @@ import {expect,test,type Page} from '@playwright/test'
 import {stableJson,withPoolClientTransaction} from 'db'
 import {initializeDurableExtraction} from 'extraction/durable'
 import type {DurableValue} from 'extraction/durable-contract'
+import { decodeParsedDocument } from 'extraction/parsed-document'
 import type {SchemaNode} from 'extraction/schema'
+import { getModelConfigResponseSchema } from '../shared/modelConfig.contract.js'
+import { documentReopenResponseSchema } from '../shared/projectContext.contract.js'
 import {E2E_ORIGIN,loginResearcher} from './auth.js'
 import {cataloguePdf,startRealService,textPdf} from './realService.js'
 import {admit,settle} from './sourceIngestion.js'
@@ -826,4 +829,471 @@ test('a real bounded Article retains two title readings through worker publicati
     expect(chosen.getWorksheet('Results')!.getCell('A2').value).toBe('Ecology of Rivers')
     expect(chosen.getWorksheet('Results')!.getCell('B2').value).toBe('Chosen')
   } finally {await service.close()}
+})
+
+function nativeTablePdf(rowsPerPage: number, pagesCount: number): Buffer {
+  const objects: string[] = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ]
+  const kids: string[] = []
+  let rowIndex = 0
+  for (let p = 0; p < pagesCount; p++) {
+    const pageNum = 4 + p * 2
+    kids.push(`${pageNum} 0 R`)
+    const lines: string[] = []
+    let topY = 740
+    if (p === 0) {
+      lines.push('BT /F1 14 Tf 50 755 Td (Northern Basin Archaeological Survey 2026) Tj ET')
+      lines.push('BT /F1 10 Tf 50 738 Td (Survey Report Reference: ARCH-2026-042. Total trenches catalogued below.) Tj ET')
+      topY = 715
+    }
+    const rowHeight = 26
+    const colsX = [50, 120, 270, 440, 560]
+    const totalRows = 1 + rowsPerPage
+    const bottomY = topY - totalRows * rowHeight
+    lines.push('0.5 w 0 0 0 RG')
+    for (let r = 0; r <= totalRows; r++) {
+      const y = topY - r * rowHeight
+      lines.push(`${colsX[0]} ${y} m ${colsX[colsX.length - 1]} ${y} l S`)
+    }
+    for (const x of colsX) lines.push(`${x} ${topY} m ${x} ${bottomY} l S`)
+    const headers = ['Code', 'Site', 'Material', 'Year']
+    for (const [c, header] of headers.entries()) {
+      lines.push(`BT /F1 10 Tf ${colsX[c]! + 6} ${topY - 17} Td (${header}) Tj ET`)
+    }
+    for (let r = 0; r < rowsPerPage; r++) {
+      rowIndex += 1
+      const y = topY - (r + 1) * rowHeight - 17
+      const values = [
+        `TR-${String(rowIndex).padStart(3, '0')}`,
+        `Basin Plot ${rowIndex}`,
+        rowIndex % 2 === 1 ? 'Pottery' : 'Flint',
+        String(1850 + rowIndex),
+      ]
+      for (const [c, val] of values.entries()) {
+        lines.push(`BT /F1 10 Tf ${colsX[c]! + 6} ${y} Td (${val}) Tj ET`)
+      }
+    }
+    const stream = `${lines.join('\n')}\n`
+    objects.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${pageNum + 1} 0 R >>`,
+      `<< /Length ${Buffer.byteLength(stream, 'latin1')} >>\nstream\n${stream}endstream`,
+    )
+  }
+  objects[1] = `<< /Type /Pages /Count ${pagesCount} /Kids [${kids.join(' ')}] >>`
+  let body = '%PDF-1.4\n'
+  const offsets = [0]
+  for (const [index, obj] of objects.entries()) {
+    offsets.push(Buffer.byteLength(body, 'latin1'))
+    body += `${index + 1} 0 obj\n${obj}\nendobj\n`
+  }
+  const start = Buffer.byteLength(body, 'latin1')
+  body += `xref\n0 ${offsets.length}\n0000000000 65535 f \n`
+  body += offsets.slice(1).map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')
+  body += `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${start}\n%%EOF\n`
+  return Buffer.from(body, 'latin1')
+}
+
+function jpegDimensions(jpeg: Buffer): { width: number; height: number } {
+  if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
+    throw new Error('Expected a valid JPEG image buffer.')
+  }
+  let offset = 2
+  while (offset + 3 < jpeg.length) {
+    if (jpeg[offset] !== 0xff) {
+      offset += 1
+      continue
+    }
+    while (offset < jpeg.length && jpeg[offset] === 0xff) offset += 1
+    if (offset >= jpeg.length) break
+    const marker = jpeg[offset]!
+    offset += 1
+    if (marker === 0xd8 || marker === 0xd9 || marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      continue
+    }
+    if (offset + 2 > jpeg.length) break
+    const length = jpeg.readUInt16BE(offset)
+    if (length < 2 || offset + length > jpeg.length) break
+    if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
+      const height = jpeg.readUInt16BE(offset + 3)
+      const width = jpeg.readUInt16BE(offset + 5)
+      if (width > 0 && height > 0) return { width, height }
+    }
+    offset += length
+  }
+  throw new Error('Could not parse JPEG SOF dimensions.')
+}
+
+async function rasterPdf(page: Page, htmlPages: string[]): Promise<Buffer> {
+  const renderPage = await page.context().newPage()
+  const rendered: { jpeg: Buffer; width: number; height: number; pageWidthPt: number; pageHeightPt: number }[] = []
+  try {
+    await renderPage.setViewportSize({ width: 1240, height: 1600 })
+    for (const html of htmlPages) {
+      await renderPage.setContent(html, { waitUntil: 'load' })
+      const jpeg = await renderPage.screenshot({ type: 'jpeg', quality: 92, fullPage: true })
+      const { width, height } = jpegDimensions(jpeg)
+      const pageWidthPt = 612
+      const pageHeightPt = Math.max(100, Math.round((height / width) * pageWidthPt))
+      rendered.push({ jpeg, width, height, pageWidthPt, pageHeightPt })
+    }
+  } finally {
+    await renderPage.close()
+  }
+  const kids: string[] = []
+  const pageBuffers: { num: number; buf: Buffer }[] = []
+  for (const [index, img] of rendered.entries()) {
+    const pageNum = 3 + index * 3
+    const contentNum = pageNum + 1
+    const imageNum = pageNum + 2
+    kids.push(`${pageNum} 0 R`)
+    const stream = `q ${img.pageWidthPt} 0 0 ${img.pageHeightPt} 0 0 cm /Im0 Do Q\n`
+    pageBuffers.push(
+      {
+        num: pageNum,
+        buf: Buffer.from(
+          `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${img.pageWidthPt} ${img.pageHeightPt}] /Resources << /XObject << /Im0 ${imageNum} 0 R >> >> /Contents ${contentNum} 0 R >>`,
+          'latin1',
+        ),
+      },
+      {
+        num: contentNum,
+        buf: Buffer.from(`<< /Length ${Buffer.byteLength(stream, 'latin1')} >>\nstream\n${stream}endstream`, 'latin1'),
+      },
+      {
+        num: imageNum,
+        buf: Buffer.concat([
+          Buffer.from(
+            `<< /Type /XObject /Subtype /Image /Width ${img.width} /Height ${img.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${img.jpeg.byteLength} >>\nstream\n`,
+            'latin1',
+          ),
+          img.jpeg,
+          Buffer.from('\nendstream', 'latin1'),
+        ]),
+      },
+    )
+  }
+  const allObjects: { num: number; buf: Buffer }[] = [
+    { num: 1, buf: Buffer.from('<< /Type /Catalog /Pages 2 0 R >>', 'latin1') },
+    { num: 2, buf: Buffer.from(`<< /Type /Pages /Count ${rendered.length} /Kids [${kids.join(' ')}] >>`, 'latin1') },
+    ...pageBuffers,
+  ]
+  const chunks: Buffer[] = [Buffer.from('%PDF-1.4\n%\xff\xff\xff\xff\n', 'binary')]
+  let position = chunks[0]!.byteLength
+  const offsets: number[] = [0]
+  for (const { num, buf } of allObjects) {
+    offsets.push(position)
+    const head = Buffer.from(`${num} 0 obj\n`, 'latin1')
+    const tail = Buffer.from('\nendobj\n', 'latin1')
+    chunks.push(head, buf, tail)
+    position += head.byteLength + buf.byteLength + tail.byteLength
+  }
+  const xrefStart = position
+  let xref = `xref\n0 ${offsets.length}\n0000000000 65535 f \n`
+  xref += offsets.slice(1).map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')
+  xref += `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`
+  chunks.push(Buffer.from(xref, 'latin1'))
+  return Buffer.concat(chunks)
+}
+
+async function fetchAllDurableValues(page: Page, extractionId: string) {
+  type SavedValueRow = DurableValue & {
+    links: { resultPath: unknown[]; evidenceAnchorId: string }[]
+    processing: string
+  }
+  type SavedValuesPage = {
+    values: SavedValueRow[]
+    next: { snapshotVersion: number; assessmentVersion: number; feedbackVersion: number; offset: number; limit: number } | null
+  }
+  const values: SavedValueRow[] = []
+  let next: SavedValuesPage['next'] = null
+  for (;;) {
+    const query = next
+      ? `?snapshotVersion=${next.snapshotVersion}&assessmentVersion=${next.assessmentVersion}&feedbackVersion=${next.feedbackVersion}&offset=${next.offset}&limit=${next.limit}`
+      : '?limit=500'
+    const response = await page.request.get(`/api/extractions/${extractionId}/durable/values${query}`)
+    expect(response.ok(), await response.text()).toBeTruthy()
+    const body = (await response.json()) as SavedValuesPage
+    values.push(...body.values)
+    if (!body.next) break
+    next = body.next
+  }
+  return values
+}
+
+test('full Studio API -> DBOS -> Parsing Service: Article row_blocks="auto" + parallel source_batch NeedsCall', async ({ page }, info) => {
+  test.setTimeout(20 * 60_000)
+  test.skip(!process.env.FREE_REAL_EXTRACT_URL, 'Requires an explicitly selected real reasoning server.')
+  const service = await startRealService(info.outputPath('real-article-row-blocks-worker.log'))
+  try {
+    await loginResearcher(page, randomUUID())
+    const headers = { Origin: E2E_ORIGIN }
+    const created = await page.request.post('/api/project-contexts', {
+      headers,
+      data: { name: 'Real Article row_blocks E2E' },
+    })
+    expect(created.status(), await created.text()).toBe(201)
+    const project = (await created.json()).projectContext.projectContextId as string
+
+    const pdf = nativeTablePdf(22, 2)
+    const ingestion = await settle(page, project, await admit(page, project, pdf, 'multi-page-table.pdf'), 300_000)
+    expect(ingestion.status, JSON.stringify(ingestion)).toBe('succeeded')
+    if (ingestion.status !== 'succeeded') throw new Error('The multi-page native table PDF was not published.')
+    const sourceId = ingestion.sourceDocumentId
+
+    const reopenRes = await page.request.get(`/api/project-contexts/${project}/source-documents/${sourceId}/reopen`)
+    expect(reopenRes.ok(), await reopenRes.text()).toBeTruthy()
+    const reopen = documentReopenResponseSchema.parse(await reopenRes.json())
+    const sourceRepresentationRevisionId = reopen.sourceRepresentation.sourceRepresentationId
+
+    const entryNodes: SchemaNode[] = [
+      { id: 'code', name: 'code', type: 'verbatim-string', description: 'Trench code (e.g. TR-001).' },
+      { id: 'site', name: 'site', type: 'string', description: 'Site plot name.' },
+      { id: 'material', name: 'material', type: 'string', description: 'Primary material found.' },
+      { id: 'year', name: 'year', type: 'integer', description: 'Catalogue year.' },
+    ]
+    const schemaRes = await page.request.post('/api/schema-revisions', {
+      headers,
+      data: {
+        projectContextId: project,
+        recordScope: 'document',
+        recordDescription: 'An archaeological survey report with survey year, reference identifier, and trench table rows.',
+        schemaNodes: [
+          { id: 'survey_year', name: 'survey_year', type: 'integer', description: 'Four-digit survey year from the report heading.' },
+          { id: 'report_reference', name: 'report_reference', type: 'verbatim-string', description: 'Report reference code (e.g. ARCH-2026-042).' },
+          { id: 'entries', name: 'entries', type: 'array', description: 'All catalogued trench rows from the survey table.', children: entryNodes },
+        ] satisfies SchemaNode[],
+      },
+    })
+    expect(schemaRes.status(), await schemaRes.text()).toBe(201)
+    const schemaRevisionId = (await schemaRes.json()).revision.schemaRevisionId as string
+
+    const configRes = await page.request.get('/api/model_config')
+    expect(configRes.ok(), await configRes.text()).toBeTruthy()
+    const modelConfig = getModelConfigResponseSchema.parse(await configRes.json())
+    const method = activeMethod(modelConfig.config.extractionModels, modelConfig.config.extractionSettings, 'ARTICLE')
+    expect('article' in method.settings && method.settings.article.row_blocks).toBe('auto')
+
+    const extractionId = randomUUID()
+    const admitRes = await page.request.post('/api/extractions', {
+      headers,
+      data: {
+        id: extractionId,
+        sourceRepresentationRevisionId,
+        schemaRevisionId,
+        strategy: 'ARTICLE',
+        method,
+      },
+    })
+    expect(admitRes.status(), await admitRes.text()).toBe(201)
+
+    const root = `/api/extractions/${extractionId}/durable`
+    await expect.poll(async () => {
+      const state = await (await page.request.get(root)).json()
+      if (state.status === 'FAILED') throw new Error(JSON.stringify(state.failure))
+      return state.status
+    }, { timeout: 900_000, intervals: [1000] }).toBe('COMPLETED')
+
+    const durable = await (await page.request.get(root)).json()
+    expect(durable.selection?.resolved?.options?.article?.row_blocks).toBe('auto')
+    expect(durable.attempt?.id).toBeTruthy()
+
+    const historyRes = await page.request.get(`${root}/history`)
+    expect(historyRes.ok(), await historyRes.text()).toBeTruthy()
+    const history = await historyRes.json() as {
+      effective: { configuration?: { options?: { article?: { row_blocks?: string } } } }[]
+      captures: { id: string; descriptor: { stage: string }; request: { provider?: { model?: string } } | null; outputDigest: string | null }[]
+    }
+    expect(history.effective.length).toBeGreaterThan(0)
+    expect(history.effective[0]?.configuration?.options?.article?.row_blocks).toBe('auto')
+
+    const captures = history.captures.filter((capture) => capture.request !== null)
+    const recordCaptures = captures.filter((capture) => capture.descriptor.stage === 'record')
+    const groundingCaptures = captures.filter((capture) => capture.descriptor.stage === 'grounding')
+    expect(recordCaptures.length).toBeGreaterThanOrEqual(2)
+    expect(groundingCaptures.length).toBeGreaterThanOrEqual(1)
+    expect(captures.every((capture) => Boolean(capture.outputDigest))).toBe(true)
+    expect(captures.some((capture) => capture.request?.provider?.model === process.env.FREE_REAL_EXTRACT_MODEL)).toBe(true)
+
+    const callWorkflows = await service.keiWorkflows(`kei-call:${durable.attempt.id as string}:`)
+    expect(callWorkflows.length).toBeGreaterThanOrEqual(2)
+    expect(callWorkflows.every((wf) => wf.status === 'SUCCESS')).toBe(true)
+
+    const savedValues = await fetchAllDurableValues(page, extractionId)
+    const entriesValue = savedValues.find((value) => value.fieldId === 'entries')
+    expect(entriesValue).toBeDefined()
+    expect(entriesValue!.processing).toBe('saved')
+    expect(Array.isArray(entriesValue!.modelValue)).toBe(true)
+    expect((entriesValue!.modelValue as unknown[]).length).toBeGreaterThanOrEqual(30)
+    expect(entriesValue!.evidence.length).toBeGreaterThan(0)
+    expect(entriesValue!.evidence.some((link) => {
+      const producer = link.producer
+      return producer.page >= 1 && (producer.bbox_pt !== null || ('location' in producer && (producer.location?.spans.length ?? 0) > 0))
+    })).toBe(true)
+
+    await page.goto(`/projects/${project}/documents/${sourceId}?extractionId=${extractionId}`)
+    await openRailView(page, 'Results')
+    await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible({ timeout: 30_000 })
+
+    const download = async (format: 'CSV' | 'XLSX') => {
+      await page.getByRole('button', { name: 'More result actions' }).click()
+      await page.getByRole('menuitem', { name: 'Export…' }).click()
+      const pending = page.waitForEvent('download')
+      await page.getByRole('button', { name: format === 'XLSX' ? 'Excel workbook' : 'CSV file', exact: true }).click()
+      return readFile((await (await pending).path())!)
+    }
+
+    const csv = (await download('CSV')).toString('utf8')
+    expect(csv.split('\r\n').filter(Boolean).length).toBeGreaterThanOrEqual(2)
+    expect(csv).toContain('TR-001')
+    expect(csv).toContain('TR-044')
+
+    const workbook = new ExcelJS.Workbook()
+    await workbook.xlsx.load(new Uint8Array(await download('XLSX')).buffer)
+    const resultsSheet = workbook.getWorksheet('Results')
+    expect(resultsSheet).toBeDefined()
+    expect(resultsSheet!.rowCount).toBeGreaterThanOrEqual(2)
+    const sheetTexts: string[] = []
+    resultsSheet!.eachRow((row) => {
+      sheetTexts.push(row.values ? JSON.stringify(row.values) : '')
+    })
+    const joinedSheet = sheetTexts.join('\n')
+    expect(joinedSheet).toContain('TR-001')
+    expect(joinedSheet).toContain('TR-044')
+  } finally {
+    await service.close()
+  }
+})
+
+test('Real OCR (surya-ocr-2 + KEI_OCR_PREFETCH=1): Studio/API -> DBOS -> Parsing Service', async ({ page }, info) => {
+  test.setTimeout(20 * 60_000)
+  test.skip(
+    !process.env.FREE_REAL_EXTRACT_URL || !process.env.FREE_REAL_OCR_URL,
+    'Requires both FREE_REAL_EXTRACT_URL and FREE_REAL_OCR_URL.',
+  )
+  const previousPrefetch = process.env.KEI_OCR_PREFETCH
+  if (process.env.KEI_OCR_PREFETCH === undefined) process.env.KEI_OCR_PREFETCH = '1'
+  const service = await startRealService(info.outputPath('real-ocr-prefetch-worker.log'))
+  try {
+    await loginResearcher(page, randomUUID())
+    const headers = { Origin: E2E_ORIGIN }
+    const created = await page.request.post('/api/project-contexts', {
+      headers,
+      data: { name: 'Real OCR Surya Prefetch E2E' },
+    })
+    expect(created.status(), await created.text()).toBe(201)
+    const project = (await created.json()).projectContext.projectContextId as string
+
+    const pdf = await rasterPdf(page, [
+      `<!doctype html><html><body style="font-family: Arial, sans-serif; margin: 56px; color: #111; background: #fff;">
+        <h1 style="font-size: 28px; margin-bottom: 16px;">Excavation Register OCR-2026-07</h1>
+        <p style="font-size: 18px; line-height: 1.5;">
+          Field campaign conducted at Meridian Quarry Sector B during Autumn 2026.
+          All recovered stone artifacts were catalogued under reference OCR-2026-07.
+        </p>
+      </body></html>`,
+      `<!doctype html><html><body style="font-family: Arial, sans-serif; margin: 56px; color: #111; background: #fff;">
+        <h2 style="font-size: 24px; margin-bottom: 12px;">Catalogued Items</h2>
+        <table style="border-collapse: collapse; width: 100%; font-size: 18px;">
+          <thead><tr>
+            <th style="border: 2px solid #111; padding: 10px; text-align: left;">Artifact</th>
+            <th style="border: 2px solid #111; padding: 10px; text-align: left;">Material</th>
+            <th style="border: 2px solid #111; padding: 10px; text-align: right;">Quantity</th>
+          </tr></thead>
+          <tbody>
+            <tr><td style="border: 2px solid #111; padding: 10px;">Hammerstone</td><td style="border: 2px solid #111; padding: 10px;">Basalt</td><td style="border: 2px solid #111; padding: 10px; text-align: right;">14</td></tr>
+            <tr><td style="border: 2px solid #111; padding: 10px;">Scraper</td><td style="border: 2px solid #111; padding: 10px;">Flint</td><td style="border: 2px solid #111; padding: 10px; text-align: right;">27</td></tr>
+          </tbody>
+        </table>
+      </body></html>`,
+    ])
+    // Guarantee zero embedded PDF font resources in the generated raster PDF.
+    expect(pdf.includes(Buffer.from('/Font', 'latin1'))).toBe(false)
+
+    const ingestion = await settle(page, project, await admit(page, project, pdf, 'raster-scan.pdf'), 600_000)
+    expect(ingestion.status, JSON.stringify(ingestion)).toBe('succeeded')
+    if (ingestion.status !== 'succeeded') throw new Error('The raster-only PDF was not published.')
+    const sourceId = ingestion.sourceDocumentId
+
+    const reopenRes = await page.request.get(`/api/project-contexts/${project}/source-documents/${sourceId}/reopen`)
+    expect(reopenRes.ok(), await reopenRes.text()).toBeTruthy()
+    const reopen = documentReopenResponseSchema.parse(await reopenRes.json())
+    const sourceRepresentationRevisionId = reopen.sourceRepresentation.sourceRepresentationId
+
+    const parsedRes = await page.request.get(reopen.sourceRepresentation.resources.parsedDocumentUrl)
+    expect(parsedRes.ok(), await parsedRes.text()).toBeTruthy()
+    const parsedDoc = decodeParsedDocument(await parsedRes.json())
+    expect(parsedDoc.schema_version).toBe('parsed_document.v2')
+    expect(parsedDoc.document.input_profile.has_text_layer).toBe(false)
+    expect(parsedDoc.parser_runs.some((run) => run.status === 'success' && /surya|ocr/i.test(`${run.parser} ${run.version ?? ''}`))).toBe(true)
+    expect(parsedDoc.content_stream.length).toBeGreaterThan(0)
+    expect(parsedDoc.content_stream.every((block) => block.parser === 'kei-exp')).toBe(true)
+    expect(parsedDoc.evidence_index.anchors.some((anchor) =>
+      anchor.producer_observations.some((obs) => /surya|ocr/i.test(obs.producer_ref ?? '')))).toBe(true)
+
+    const schemaRes = await page.request.post('/api/schema-revisions', {
+      headers,
+      data: {
+        projectContextId: project,
+        recordScope: 'document',
+        recordDescription: 'Scanned excavation register with reference code, site name, and catalogued artifact rows.',
+        schemaNodes: [
+          { id: 'reference_code', name: 'reference_code', type: 'verbatim-string', description: 'Register reference code (e.g. OCR-2026-07).' },
+          { id: 'site_name', name: 'site_name', type: 'string', description: 'Name of the excavation site or quarry.' },
+          {
+            id: 'items',
+            name: 'items',
+            type: 'array',
+            description: 'Catalogued artifact items from the register table.',
+            children: [
+              { id: 'artifact', name: 'artifact', type: 'string', description: 'Artifact name.' },
+              { id: 'material', name: 'material', type: 'string', description: 'Artifact material.' },
+              { id: 'quantity', name: 'quantity', type: 'integer', description: 'Item quantity.' },
+            ],
+          },
+        ] satisfies SchemaNode[],
+      },
+    })
+    expect(schemaRes.status(), await schemaRes.text()).toBe(201)
+    const schemaRevisionId = (await schemaRes.json()).revision.schemaRevisionId as string
+
+    const configRes = await page.request.get('/api/model_config')
+    expect(configRes.ok(), await configRes.text()).toBeTruthy()
+    const modelConfig = getModelConfigResponseSchema.parse(await configRes.json())
+    const method = activeMethod(modelConfig.config.extractionModels, modelConfig.config.extractionSettings, 'ARTICLE')
+    expect('article' in method.settings && method.settings.article.row_blocks).toBe('auto')
+
+    const extractionId = randomUUID()
+    const admitRes = await page.request.post('/api/extractions', {
+      headers,
+      data: {
+        id: extractionId,
+        sourceRepresentationRevisionId,
+        schemaRevisionId,
+        strategy: 'ARTICLE',
+        method,
+      },
+    })
+    expect(admitRes.status(), await admitRes.text()).toBe(201)
+
+    const root = `/api/extractions/${extractionId}/durable`
+    await expect.poll(async () => {
+      const state = await (await page.request.get(root)).json()
+      if (state.status === 'FAILED') throw new Error(JSON.stringify(state.failure))
+      return state.status
+    }, { timeout: 900_000, intervals: [1000] }).toBe('COMPLETED')
+
+    const savedValues = await fetchAllDurableValues(page, extractionId)
+    expect(savedValues.some((value) => value.processing === 'saved')).toBe(true)
+    expect(savedValues.some((value) => value.processing === 'saved' && value.evidence.some((link) => {
+      const producer = link.producer
+      return producer.page >= 1 && (producer.bbox_pt !== null || ('location' in producer && (producer.location?.spans.length ?? 0) > 0))
+    }))).toBe(true)
+  } finally {
+    if (previousPrefetch === undefined) delete process.env.KEI_OCR_PREFETCH
+    else process.env.KEI_OCR_PREFETCH = previousPrefetch
+    await service.close()
+  }
 })

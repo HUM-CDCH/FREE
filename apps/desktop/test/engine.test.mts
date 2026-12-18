@@ -108,6 +108,7 @@ test('unapproved sample only, fixed source and schema', async (t) => {
       reading: 'source_spans',
       document_overflow: 'batches',
       batches_version: 2,
+      row_blocks: 'auto',
     },
   })
   assert.ok(inputs.selectionId)
@@ -267,7 +268,7 @@ test('failed save rejects drain even after worker released; retry exit allowed',
   assert.equal(q.get(a.id).state, 'paused')
   await engine.drain()
 })
-test('supportedOptions accepts current v13/v2 and historical v12/v1-batch pins and rejects tampered options', async (t) => {
+test('supportedOptions accepts current v13/v2 and historical v12/article pins and rejects tampered options', async (t) => {
   const articleLegacy = {
     strategy: 'article',
     article: {
@@ -280,18 +281,28 @@ test('supportedOptions accepts current v13/v2 and historical v12/v1-batch pins a
       document_overflow: 'batches',
     },
   }
-  const articleV2 = {
+  const articleV2WithoutRowBlocks = {
     strategy: 'article',
     article: { ...articleLegacy.article, batches_version: 2 },
+  }
+  const articleV2 = {
+    strategy: 'article',
+    article: { ...articleV2WithoutRowBlocks.article, row_blocks: 'auto' },
   }
   const catalogV12 = { strategy: 'catalog', unified: { defaults: 12, entry_version: 12 } }
   const catalogV13 = { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } }
 
   assert.equal(supportedOptions('ARTICLE', articleV2), true)
+  assert.equal(supportedOptions('ARTICLE', articleV2WithoutRowBlocks), true)
   assert.equal(supportedOptions('ARTICLE', articleLegacy), true)
   assert.equal(supportedOptions('ARTICLE', { strategy: 'article', article: { ...articleLegacy.article, batches_version: 1 } }), false)
+  assert.equal(supportedOptions('ARTICLE', { strategy: 'article', article: { ...articleV2.article, batches_version: 1 } }), false)
   assert.equal(supportedOptions('ARTICLE', { strategy: 'article', article: { ...articleLegacy.article, batches_version: 3 } }), false)
+  assert.equal(supportedOptions('ARTICLE', { strategy: 'article', article: { ...articleV2.article, batches_version: 3 } }), false)
+  assert.equal(supportedOptions('ARTICLE', { strategy: 'article', article: { ...articleLegacy.article, row_blocks: 'auto' } }), false)
+  assert.equal(supportedOptions('ARTICLE', { strategy: 'article', article: { ...articleV2.article, row_blocks: 'manual' } }), false)
   assert.equal(supportedOptions('ARTICLE', { strategy: 'article', article: { ...articleLegacy.article, reading: 'source_batch' } }), false)
+  assert.equal(supportedOptions('ARTICLE', { strategy: 'article', article: { ...articleV2.article, reading: 'source_batch' } }), false)
   assert.equal(supportedOptions('ARTICLE', catalogV13), false)
 
   assert.equal(supportedOptions('CATALOG', catalogV13), true)
@@ -307,8 +318,21 @@ test('supportedOptions accepts current v13/v2 and historical v12/v1-batch pins a
   await engine.idle()
   assert.equal(q.get(legacyJob.id).state, 'complete')
 
-  // Simulate resuming a historical Desktop archive pinned before PR #511 (without batches_version).
+  // Simulate resuming a historical Desktop archive pinned before Phase 3C (batches_version: 2, without row_blocks).
   const currentJob = q.get(legacyJob.id)
+  const v2WithoutRowBlocksInputs = { ...currentJob.inputs, options: articleV2WithoutRowBlocks }
+  db.prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?').run(
+    JSON.stringify(v2WithoutRowBlocksInputs),
+    legacyJob.id,
+    currentJob.inputs.selectionId,
+  )
+  db.prepare("UPDATE job SET state='paused', intent='PAUSE' WHERE id=?").run(legacyJob.id)
+  engine.resume(legacyJob.id, false)
+  await engine.idle()
+  assert.equal(q.get(legacyJob.id).state, 'complete')
+  assert.equal(starts.length, 2)
+
+  // Simulate resuming a historical Desktop archive pinned before PR #511 (without batches_version and row_blocks).
   const pausedInputs = { ...currentJob.inputs, options: articleLegacy }
   db.prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?').run(
     JSON.stringify(pausedInputs),
@@ -319,13 +343,13 @@ test('supportedOptions accepts current v13/v2 and historical v12/v1-batch pins a
   engine.resume(legacyJob.id, false)
   await engine.idle()
   assert.equal(q.get(legacyJob.id).state, 'complete')
-  assert.equal(starts.length, 2)
+  assert.equal(starts.length, 3)
 
   // Tampered/incompatible options must still be rejected before starting a worker.
   const resumedJob = q.get(legacyJob.id)
   const tamperedInputs = {
     ...resumedJob.inputs,
-    options: { strategy: 'article', article: { ...articleLegacy.article, batches_version: 3 } },
+    options: { strategy: 'article', article: { ...articleV2.article, batches_version: 3 } },
   }
   db.prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?').run(
     JSON.stringify(tamperedInputs),
@@ -337,5 +361,5 @@ test('supportedOptions accepts current v13/v2 and historical v12/v1-batch pins a
   await engine.idle()
   assert.equal(q.get(legacyJob.id).state, 'failed')
   assert.equal(db.prepare('select error from job where id=?').get(legacyJob.id).error, 'source_changed')
-  assert.equal(starts.length, 2)
+  assert.equal(starts.length, 3)
 })

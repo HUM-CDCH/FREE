@@ -168,7 +168,7 @@ def test_large_artwork_keeps_all_pixels_native_text_and_source_coordinates(tmp_p
     monkeypatch.setattr(ocr.TRANSCRIBERS["surya"], "transcribe", recognize)
     markdown = ocr.run(execution, lambda event: None)
     manifest = read_manifest(execution.result_dir)
-    assert manifest.status == "success" and manifest.recipe["text_rules"]["hybrid"] == 5
+    assert manifest.status == "success" and manifest.recipe["text_rules"]["hybrid"] == 6
     assert markdown.index("Native cover title.") < markdown.index("Native heading.") < markdown.index("Diagram text")
     first = read_page(execution.result_dir, 1, manifest)
     second = read_page(execution.result_dir, 2, manifest)
@@ -511,7 +511,9 @@ def test_rotated_artwork_keeps_the_scan_path(illustrated_pdf, tmp_path):
         page.set_rotation(180)
         document.save(path)
         page.close()
-    assert ocr.resolve(RunParams(pdf=path, model="surya")).transcriber == "surya"
+    assert ocr.resolve(RunParams(pdf=path, model="surya", pages=(1, 1))).transcriber == "surya"
+    mixed = ocr.resolve(RunParams(pdf=path, model="surya"))
+    assert mixed.transcriber == "hybrid" and mixed.ocr_pages == (1,)
 
 
 @pytest.mark.live_model
@@ -783,8 +785,8 @@ def test_a_hybrid_recipe_changes_with_native_text_rules_and_others_keep_their_fi
     native = ocr.resolve(RunParams(pdf=digital_pdf_for_rules, model="surya"))
     with patch("kei_exp.kie.stages.ocr.native_regions", return_value=None):
         scan = ocr.resolve(RunParams(pdf=digital_pdf_for_rules, model="surya"))
-    assert recipe(hybrid, "0" * 64, None)["text_rules"] == {"hybrid": 5, "native": 8, "surya": 2}
-    assert recipe(native, "0" * 64, None)["text_rules"] == 8
+    assert recipe(hybrid, "0" * 64, None)["text_rules"] == {"hybrid": 6, "native": 9, "surya": 2}
+    assert recipe(native, "0" * 64, None)["text_rules"] == 9
     assert recipe(scan, "0" * 64, None)["text_rules"] == 2
 
     def fingerprints():
@@ -883,3 +885,36 @@ def test_artwork_recovery_context_clips_to_the_page_and_records_actual_pixels(il
             assert region.bbox == expected
             assert image.size == size == (expected[2] - expected[0], expected[3] - expected[1])
             assert region.transform.to_unit_points((0, 0, *image.size)) == expected
+
+
+def test_hybrid_allows_whole_page_ocr_supplement_without_native_blocks_and_preserves_order():
+    from kei_exp.geometry import CropTransform
+    from kei_exp.regions import Region
+    from kei_exp.transcription import hybrid
+
+    native = Transcription({}, [
+        record(1, [block("Native page 1", (72, 60, 350, 80))], source_page=1),
+        record(2, [], source_page=2),
+    ])
+    region = Region("page", (0.0, 0.0, 595.0, 842.0), 0, 1.0, CropTransform(0.0, 0.0, 72 / 250, 72 / 250, None))
+    crop_plan = (2, region, (2066, 2924))
+    recognized = Transcription({}, [
+        record(1, [{**block("Scanned heading", (100, 100, 500, 150), "Title"), "html": "<h1>Scanned heading</h1>"},
+                   block("Scanned body", (100, 200, 500, 260))], image=None),
+    ])
+    merged = hybrid.supplement(native, recognized, [crop_plan], [0], frozenset())
+    assert merged.incomplete is None
+    assert merged.pages[1].markdown == "# Scanned heading\n\nScanned body"
+    assert merged.pages[1].ocr[0].crop == crop_plan
+
+    # Whole-page OCR failure still marks the merged page and transcription incomplete.
+    failed_ocr = Transcription({}, [replace(recognized.pages[0], incomplete="page 2 stopped at its cap", capped=True)])
+    failed_merged = hybrid.supplement(native, failed_ocr, [crop_plan], [0], frozenset())
+    assert failed_merged.incomplete == "page 2 stopped at its cap"
+    assert failed_merged.pages[1].capped and failed_merged.pages[1].incomplete == "page 2 stopped at its cap"
+
+    # Nonblank whole-page OCR returning only skipped/empty text must also mark that page incomplete.
+    empty_ocr = Transcription({}, [replace(record(1, [PICTURE], image=None), markdown="<!-- image -->", text="")])
+    empty_merged = hybrid.supplement(native, empty_ocr, [crop_plan], [0], frozenset())
+    assert empty_merged.incomplete == "page 2: whole-page OCR crop 1 returned no text"
+    assert empty_merged.pages[1].incomplete == "page 2: whole-page OCR crop 1 returned no text"

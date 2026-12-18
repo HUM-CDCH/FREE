@@ -45,7 +45,7 @@ import re
 import threading
 import unicodedata
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from itertools import accumulate, groupby, pairwise
@@ -55,6 +55,7 @@ from kei_exp.kie.extract.locate import normalise
 from kei_exp.kie.extract.stages import Issue
 from kei_exp.kie.extract.windows import Unit, windows_of
 from kei_exp.kie.passages import Evidence, Passage
+from kei_exp.pagefile import PageTable, TableCell
 
 VERSION = 12  # 2: a record the last window says continues ends at the source end, not beyond scope; 3: unless nonblank
 # withheld text follows it, where it may continue: then its end is unresolved; 4: page furniture is left out of the
@@ -462,7 +463,8 @@ def discover(evidence: Evidence, description: str, fits_budget: Callable[[str, s
              unanswered: tuple[type[BaseException], ...] = (),
              nearby: bool = False, shared_context: bool = False, unique_labels: bool = False,
              exclude_repeated_headers: bool = False, continuation_prompt: bool = False,
-             repeated_headers: frozenset[str] | None = None, respect_masks: bool = False) -> dict | None:
+             repeated_headers: frozenset[str] | None = None, respect_masks: bool = False,
+             should_stop: Callable[[], bool] | None = None) -> dict | None:
     """The discovery body: entries, ledger, windows, issues and calls (as `Call`s), or None when not even one code
     point fits a discovery request. `fits_budget(system, user, schema)` counts a request against the stage's budget;
     `ask(record, system, user, schema, calls, issues)` makes one counted call. Windows never cross a `groups_of(by)`
@@ -551,6 +553,8 @@ def discover(evidence: Evidence, description: str, fits_budget: Callable[[str, s
     def resolve(window: Window, depth: int) -> list | None:
         """The window's reading, then its halves' when it failed and may still be halved, each half once the one
         before it is read; None once one of them is unanswered."""
+        if should_stop is not None and should_stop():
+            return None
         try:
             observed, calls, issues = one(window, depth)
         except unanswered:
@@ -577,9 +581,9 @@ def discover(evidence: Evidence, description: str, fits_budget: Callable[[str, s
         else:
             halt = threading.Event()
 
-            def turn(window: Window) -> list:
-                if halt.is_set():
-                    return []
+            def turn(window: Window) -> list | None:
+                if halt.is_set() or (should_stop is not None and should_stop()):
+                    return None
                 try:
                     return resolve(window, 0)
                 except BaseException:
@@ -1270,3 +1274,821 @@ def _ledger(regions: list[list], units: list[Unit], entries: list[dict], evidenc
     ledger += [{"segment": unit.segment, "start": unit.start, "end": unit.end, "disposition": "withheld", "entry": None}
                for unit in units_of(evidence.withheld)]
     return {"entries": entries, "ledger": ledger}
+
+
+# --- regular table row-block extraction helpers --------------------------------------------------------------------
+
+_TABLE_FOLIO_RE = re.compile(r"\s*(?:(?:side|page|s\.|p\.)\s*)?\d{1,4}\s*", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class TableRowPart:
+    passage: Passage
+    row: int
+    cells: tuple[TableCell, ...]
+    ranges: tuple[dict, ...]
+
+
+@dataclass(frozen=True)
+class LogicalTableRow:
+    index: int
+    parts: tuple[TableRowPart, ...]
+    cells: tuple[TableCell, ...]
+    cells_by_col: dict[int, tuple[TableCell, ...]]
+    ranges: tuple[dict, ...]
+    heading: tuple[dict, ...]
+
+
+@dataclass(frozen=True)
+class RegularTableAnalysis:
+    columns: int
+    headers: tuple[str, ...]
+    has_explicit_headers: bool
+    table_passages: tuple[Passage, ...]
+    header_row_counts: dict[str, int]
+    raw_rows: tuple[LogicalTableRow, ...]
+    shared_notes: tuple[dict, ...] = ()
+    excluded_tables: tuple[str, ...] = ()
+
+
+def _table_rows_map(table: PageTable) -> dict[int, list[TableCell]]:
+    by_row: dict[int, list[TableCell]] = {}
+    for cell in table.cells:
+        by_row.setdefault(cell.row, []).append(cell)
+    for cells in by_row.values():
+        cells.sort(key=lambda c: (c.column, c.start))
+    return by_row
+
+
+def _header_labels_from_rows(rows_map: dict[int, list[TableCell]], header_rows: Sequence[int], columns: int) -> tuple[str, ...]:
+    if not header_rows:
+        return tuple(f"Column {c + 1}" for c in range(columns))
+    col_parts: list[list[str]] = [[] for _ in range(columns)]
+    for r in header_rows:
+        for cell in rows_map.get(r, ()):
+            txt = " ".join(cell.text.split())
+            if not txt:
+                continue
+            for col in range(cell.column, min(columns, cell.column + cell.colspan)):
+                if not col_parts[col] or col_parts[col][-1] != txt:
+                    col_parts[col].append(txt)
+    return tuple(" / ".join(parts) if parts else f"Column {col + 1}" for col, parts in enumerate(col_parts))
+
+
+_HEADER_CODE_RE = re.compile(r"^[A-Z0-9]{1,6}[-_/]\d[\w-]*$")
+_HEADER_NUM_RE = re.compile(r"^[\s$€£¥+\-\u2212.,%\d/]+$")
+_HEADER_DATE_RE = re.compile(r"^\d{4}[-/]\d{2}[-/]\d{2}$")
+_HEADER_VOCAB = frozenset({
+    "id", "name", "title", "label", "code", "item", "items", "desc", "description",
+    "qty", "quantity", "units", "unit", "amount", "amt", "price", "cost", "value",
+    "net", "gross", "total", "tax", "rate", "status", "date", "posted", "time",
+    "type", "category", "city", "country", "state", "company", "org", "organization",
+    "account", "acct", "balance", "bal", "number", "no", "num", "row", "notes", "note",
+    "email", "phone", "address", "batch", "tag", "tags", "active", "col", "column",
+})
+_HEADER_PHRASES = frozenset({
+    "item id", "row id", "order id", "payment id", "net value", "tax rate", "unit price",
+    "line item", "first name", "last name", "batch code", "account number", "posted on",
+    "posted date", "due date", "invoice number", "invoice no", "company name",
+})
+
+
+def _looks_like_header_row(cells: Sequence[TableCell], *, columns: int | None = None) -> bool:
+    """Whether `cells` looks like column-header labels rather than a numeric/coded data row."""
+    non_empty = [" ".join(c.text.split()) for c in cells if c.text.strip()]
+    min_cells = 1 if columns == 1 else 2
+    if len(non_empty) < min_cells:
+        return False
+    for text in non_empty:
+        if len(text) > 48:
+            return False
+        if not any(ch.isalpha() for ch in text):
+            return False
+        if _HEADER_NUM_RE.fullmatch(text) or _HEADER_CODE_RE.fullmatch(text) or _HEADER_DATE_RE.fullmatch(text):
+            return False
+    return True
+
+
+def _cell_data_kind(text: str) -> str:
+    t = " ".join(text.split())
+    if not t:
+        return "empty"
+    if _HEADER_NUM_RE.fullmatch(t):
+        return "num"
+    if _HEADER_DATE_RE.fullmatch(t):
+        return "date"
+    if _HEADER_CODE_RE.fullmatch(t):
+        return "code"
+    return "alpha"
+
+
+def _has_structural_header_evidence(
+    tables: Sequence[Passage],
+    row0_cells: Sequence[TableCell],
+    *,
+    columns: int,
+    schema_nodes: Sequence | None = None,
+) -> bool:
+    """Require full-cell header vocabulary, schema field match, or single-table body contrast before promoting row 0."""
+    if not _looks_like_header_row(row0_cells, columns=columns):
+        return False
+    schema_toks = _schema_leaf_tokens(schema_nodes) if schema_nodes else []
+    vocab_matches = 0
+    matched_cols: set[int] = set()
+    for cell in row0_cells:
+        txt = " ".join(cell.text.split())
+        if not txt:
+            continue
+        is_hdr_cell = False
+        if "#" in txt or "%" in txt:
+            is_hdr_cell = True
+        else:
+            tokens = [tok for tok in re.split(r"[^a-z0-9]+", txt.casefold()) if tok]
+            norm_cell = " ".join(tokens)
+            if norm_cell in _HEADER_VOCAB or norm_cell in _HEADER_PHRASES:
+                is_hdr_cell = True
+            elif schema_toks:
+                ctok = set(tokens)
+                if any(ft == ctok for ft in schema_toks):
+                    is_hdr_cell = True
+        if is_hdr_cell and cell.column not in matched_cols:
+            matched_cols.add(cell.column)
+            vocab_matches += 1
+    if len(tables) >= 2:
+        needed = max(2, (columns + 1) // 2) if columns >= 2 else 1
+        return vocab_matches >= needed
+    if vocab_matches >= 1:
+        return True
+    # Only promote on pure body type contrast when row 0 is NOT repeating identical text on a subsequent page
+    # (never promote identical data rows like "ROSSI | MARIO" or "Acme | New York City" across two headerless pages).
+    if len(tables) < 2 and tables and tables[0].table is not None:
+        first_map = _table_rows_map(tables[0].table)
+        row0_kinds = {c.column: _cell_data_kind(c.text) for c in row0_cells if c.text.strip()}
+        for r in sorted(k for k in first_map if k >= 1):
+            for c in first_map[r]:
+                if row0_kinds.get(c.column) == "alpha" and _cell_data_kind(c.text) in ("num", "date", "code"):
+                    return True
+    return False
+
+
+def _header_norm_tokens(text: str) -> set[str]:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    return {tok for tok in re.split(r"[^a-z0-9]+", spaced.casefold()) if tok}
+
+
+def _schema_leaf_tokens(schema_nodes: Sequence) -> list[set[str]]:
+    out: list[set[str]] = []
+    for node in schema_nodes:
+        ntype = getattr(node, "type", None) or (node.get("type") if isinstance(node, dict) else None)
+        children = getattr(node, "children", None) if not isinstance(node, dict) else node.get("children")
+        name = getattr(node, "name", None) if not isinstance(node, dict) else node.get("name", "")
+        if ntype == "object" and children:
+            out.extend(_schema_leaf_tokens(children))
+        elif ntype == "array" and children:
+            out.extend(_schema_leaf_tokens(children))
+        elif name:
+            toks = _header_norm_tokens(name)
+            if toks:
+                out.append(toks)
+    return out
+
+
+def _schema_match_score(group: Sequence[Passage], schema_nodes: Sequence) -> tuple[int, int]:
+    """Score how well a table group's headers match `schema_nodes`."""
+    if not group or group[0].table is None:
+        return (0, 0)
+    first_map = _table_rows_map(group[0].table)
+    hdr_rows: list[int] = []
+    while len(hdr_rows) < group[0].table.rows and any(
+        c.role == "column_header" for c in first_map.get(len(hdr_rows), ())
+    ):
+        hdr_rows.append(len(hdr_rows))
+    cols = group[0].table.columns
+    if hdr_rows:
+        labels = _header_labels_from_rows(first_map, hdr_rows, cols)
+    elif _has_structural_header_evidence(group, first_map.get(0, ()), columns=cols):
+        labels = _header_labels_from_rows(first_map, [0], cols)
+    else:
+        return (0, 0)
+    col_tokens = [_header_norm_tokens(lbl) for lbl in labels]
+    field_tokens = _schema_leaf_tokens(schema_nodes)
+    matched_fields = 0
+    total_points = 0
+    for ft in field_tokens:
+        best = 0
+        for ct in col_tokens:
+            if not ct:
+                continue
+            if ft == ct:
+                best = max(best, 3)
+            elif ft <= ct or ct <= ft or (ft & ct):
+                best = max(best, 1)
+        if best > 0:
+            matched_fields += 1
+            total_points += best
+    return (matched_fields, total_points)
+
+
+def _row_signature(cells: Sequence[TableCell]) -> dict[int, str]:
+    sig: dict[int, str] = {}
+    for cell in cells:
+        norm = normalise(cell.text).text
+        if norm:
+            sig[cell.column] = norm
+    return sig
+
+
+def _row_ranges_for_cells(passage: Passage, cells: Sequence[TableCell], row_spans: dict[int, tuple[int, int]]) -> tuple[dict, ...]:
+    """Nonblank line ranges of `passage.text` belonging to `cells`, preserving exact accounting."""
+    if not cells:
+        return ()
+    lo = min(c.start for c in cells)
+    hi = max(c.end for c in cells)
+    line_units = units_of([passage])
+    out: list[dict] = []
+    for unit in line_units:
+        if unit.end <= lo or unit.start >= hi:
+            continue
+        shared = sum(1 for r_lo, r_hi in row_spans.values() if unit.start < r_hi and unit.end > r_lo)
+        if shared <= 1:
+            out.append({"segment": unit.segment, "start": unit.start, "end": unit.end})
+        else:
+            for piece in trimmed(unit.segment, passage.text, max(unit.start, lo), min(unit.end, hi)):
+                out.append({"segment": piece.segment, "start": piece.start, "end": piece.end})
+    return tuple(out)
+
+
+def _group_header_info(
+    grp: Sequence[Passage],
+    *,
+    allow_row0_fallback: bool = True,
+    schema_nodes: Sequence | None = None,
+) -> tuple[str, list[int], list[dict[int, str]]]:
+    first_p = grp[0]
+    assert first_p.table is not None
+    first_map = _table_rows_map(first_p.table)
+    hdr_rows: list[int] = []
+    while len(hdr_rows) < first_p.table.rows and any(
+        c.role == "column_header" for c in first_map.get(len(hdr_rows), ())
+    ):
+        hdr_rows.append(len(hdr_rows))
+    if hdr_rows:
+        return ("explicit", hdr_rows, [_row_signature(first_map.get(r, ())) for r in hdr_rows])
+    row0_cells = first_map.get(0, ())
+    if allow_row0_fallback and _has_structural_header_evidence(
+        grp, row0_cells, columns=first_p.table.columns, schema_nodes=schema_nodes,
+    ):
+        sig0 = _row_signature(row0_cells)
+        if sig0:
+            return ("structural", [0], [sig0])
+    return ("none", [], [])
+
+
+_FOLIO_PAIR_RE = re.compile(r"\s*(?:(?:side|page|s\.|p\.)\s*)?\d{1,4}\s*(?:/|of)\s*\d{1,4}\s*", re.IGNORECASE)
+
+
+def _is_folio_text(text: str) -> bool:
+    return bool(_TABLE_FOLIO_RE.fullmatch(text) or _FOLIO_PAIR_RE.fullmatch(text))
+
+
+def _furniture_page_map(evidence: Evidence) -> dict[str, set[int]]:
+    by_norm: dict[str, set[int]] = {}
+    for q in evidence.passages:
+        if q.label in FURNITURE and q.text.strip():
+            norm = re.sub(r"\d+", "#", re.sub(r"\s+", " ", q.text.strip().casefold()))
+            by_norm.setdefault(norm, set()).add(q.page)
+    return by_norm
+
+
+def _first_data_row_has_empty_col0(passage: Passage) -> bool:
+    if passage.table is None:
+        return False
+    rows_map = _table_rows_map(passage.table)
+    r = 0
+    while r < passage.table.rows and any(c.role == "column_header" for c in rows_map.get(r, ())):
+        r += 1
+    if r >= passage.table.rows:
+        return False
+    row_cells = rows_map.get(r, ())
+    col0 = [c for c in row_cells if c.column == 0]
+    return bool(row_cells) and all(not c.text.strip() for c in col0)
+
+
+def _suspicious_intervening_furniture(
+    evidence: Evidence,
+    passages_between: Sequence[Passage],
+    next_table_passage: Passage,
+    furn_set: frozenset[str],
+    *,
+    furn_pages: dict[str, set[int]] | None = None,
+) -> bool:
+    pages_by_norm = furn_pages if furn_pages is not None else _furniture_page_map(evidence)
+    unique_non_folio = 0
+    for q in passages_between:
+        if q.label not in FURNITURE or q.id not in furn_set or not q.text.strip():
+            continue
+        if _is_folio_text(q.text):
+            continue
+        norm = re.sub(r"\d+", "#", re.sub(r"\s+", " ", q.text.strip().casefold()))
+        if len(pages_by_norm.get(norm, ())) <= 1:
+            unique_non_folio += 1
+    if unique_non_folio >= 2:
+        return True
+    if unique_non_folio >= 1 and _first_data_row_has_empty_col0(next_table_passage):
+        return True
+    return False
+
+
+def _has_non_heading_intervening(
+    evidence: Evidence,
+    furn: frozenset[str],
+    last_p: Passage,
+    next_p: Passage,
+    *,
+    furn_pages: dict[str, set[int]] | None = None,
+) -> bool:
+    idx_a = evidence.passages.index(last_p)
+    idx_b = evidence.passages.index(next_p)
+    between = evidence.passages[idx_a + 1:idx_b]
+    for q in between:
+        if q.table is not None:
+            continue
+        if q.id in furn or not q.text.strip() or _TABLE_FOLIO_RE.fullmatch(q.text):
+            continue
+        if q.label in HEADINGS:
+            continue
+        return True
+    return _suspicious_intervening_furniture(
+        evidence, between, next_p, furn, furn_pages=furn_pages,
+    )
+
+
+def _groups_are_compatible(
+    ga: Sequence[Passage],
+    gb: Sequence[Passage],
+    *,
+    schema_nodes: Sequence | None = None,
+) -> bool:
+    if schema_nodes:
+        if _schema_match_score(ga, schema_nodes)[0] > 0 and _schema_match_score(gb, schema_nodes)[0] > 0:
+            return True
+    if ga[0].table is None or gb[0].table is None or ga[0].table.columns != gb[0].table.columns:
+        return False
+    _, rows_a, sigs_a = _group_header_info(ga, schema_nodes=schema_nodes)
+    _, rows_b, sigs_b = _group_header_info(gb, schema_nodes=schema_nodes)
+    if sigs_a and sigs_b:
+        return rows_a == rows_b and sigs_a == sigs_b
+    if not sigs_a and not sigs_b:
+        return True
+    # One table has headers and the other is headerless with identical column count across a page break.
+    if schema_nodes:
+        headed, _ = (ga, gb) if sigs_a else (gb, ga)
+        if _schema_match_score(headed, schema_nodes)[0] <= 0:
+            return False
+    return gb[0].page > ga[-1].page
+
+
+def _contiguous_table_groups(
+    evidence: Evidence,
+    candidates: Sequence[Passage],
+    furn: frozenset[str],
+) -> list[list[Passage]]:
+    groups: list[list[Passage]] = []
+    furn_pages = _furniture_page_map(evidence)
+    for p in candidates:
+        assert p.table is not None
+        rows_map = _table_rows_map(p.table)
+        hdr_rows = []
+        while len(hdr_rows) < p.table.rows and any(
+            c.role == "column_header" for c in rows_map.get(len(hdr_rows), ())
+        ):
+            hdr_rows.append(len(hdr_rows))
+        if groups and groups[-1][0].table.columns == p.table.columns:
+            first_p = groups[-1][0]
+            last_p = groups[-1][-1]
+            idx_a = evidence.passages.index(last_p)
+            idx_b = evidence.passages.index(p)
+            between = evidence.passages[idx_a + 1:idx_b]
+            intervening = [
+                q for q in between
+                if q.id not in furn and q.text.strip() and not _TABLE_FOLIO_RE.fullmatch(q.text)
+            ]
+            has_intervening = bool(intervening) or _suspicious_intervening_furniture(
+                evidence, between, p, furn, furn_pages=furn_pages,
+            )
+            first_map = _table_rows_map(first_p.table)
+            first_hdr = []
+            while len(first_hdr) < first_p.table.rows and any(
+                c.role == "column_header" for c in first_map.get(len(first_hdr), ())
+            ):
+                first_hdr.append(len(first_hdr))
+            if first_hdr and hdr_rows:
+                if not has_intervening and hdr_rows == first_hdr and all(
+                    _row_signature(rows_map.get(r, ())) == _row_signature(first_map.get(r, ()))
+                    for r in first_hdr
+                ):
+                    groups[-1].append(p)
+                    continue
+            elif first_hdr and not hdr_rows:
+                if not has_intervening and p.page > last_p.page and (
+                    _row_signature(rows_map.get(0, ())) == _row_signature(first_map.get(0, ()))
+                    or not _has_structural_header_evidence([p], rows_map.get(0, ()), columns=p.table.columns)
+                ):
+                    groups[-1].append(p)
+                    continue
+            elif not first_hdr and not hdr_rows:
+                row0_sig = _row_signature(rows_map.get(0, ()))
+                first0_sig = _row_signature(first_map.get(0, ()))
+                if not has_intervening and p.page > last_p.page and (
+                    (row0_sig and row0_sig == first0_sig)
+                    or not _looks_like_header_row(rows_map.get(0, ()), columns=p.table.columns)
+                ):
+                    groups[-1].append(p)
+                    continue
+        groups.append([p])
+    return groups
+
+
+def has_interrupted_regular_tables(
+    evidence: Evidence,
+    analyses: Sequence[RegularTableAnalysis] = (),
+    *,
+    repeated_headers: frozenset[str] | None = None,
+    furniture: frozenset[str] | None = None,
+    schema_nodes: Sequence | None = None,
+) -> bool:
+    """Return True when same-column or schema-matched regular tables are separated by non-furniture, non-heading text.
+
+    Clean page breaks (furniture / folios / repeated margin banners) and clean section headings (`Title`,
+    `SectionHeader`) do NOT count as interruptions, whereas Docling-dropped row fragments between tables do.
+    """
+    if not getattr(evidence, "passages", None):
+        return False
+    canonical = getattr(evidence, "canonical_passages", None)
+    rep = (repeated_headers if repeated_headers is not None
+           else repeated_section_headers(canonical or evidence.passages))
+    furn = (furniture if furniture is not None
+            else ({p.id for p in evidence.passages if p.label in FURNITURE} | rep))
+
+    furn_pages = _furniture_page_map(evidence)
+
+    if len(analyses) >= 2:
+        ordered = sorted(analyses, key=lambda a: evidence.passages.index(a.table_passages[0]))
+        for ga, gb in pairwise(ordered):
+            if _has_non_heading_intervening(
+                evidence, furn, ga.table_passages[-1], gb.table_passages[0], furn_pages=furn_pages,
+            ):
+                return True
+
+    visible = [p for p in evidence.passages if p.id not in furn]
+    candidates = [
+        p for p in visible
+        if p.status == "ok" and p.table is not None and p.table.rows >= 1
+        and (p.table.columns >= 2 or (p.table.columns == 1 and p.table.rows >= 2
+                                      and any(c.role == "column_header" for c in p.table.cells)))
+    ]
+    if len(candidates) < 2:
+        return False
+    raw_groups = _contiguous_table_groups(evidence, candidates, furn)
+    for i in range(len(raw_groups)):
+        for j in range(i + 1, len(raw_groups)):
+            if (_groups_are_compatible(raw_groups[i], raw_groups[j], schema_nodes=schema_nodes)
+                    and _has_non_heading_intervening(
+                        evidence, furn, raw_groups[i][-1], raw_groups[j][0], furn_pages=furn_pages,
+                    )):
+                return True
+    return False
+
+
+def extract_regular_table_groups(
+    evidence: Evidence,
+    *,
+    repeated_headers: frozenset[str] | None = None,
+    furniture: frozenset[str] | None = None,
+    allow_row0_fallback: bool = True,
+    schema_nodes: Sequence | None = None,
+) -> list[RegularTableAnalysis]:
+    """Identify all schema-compatible regular multi-column table groups in reading order.
+
+    Returns [] when the source has no eligible regular table, contains vertically merged data rows
+    (`rowspan > 1`), or mixes non-table `List-item` records outside the table.
+    """
+    if not evidence.passages or evidence.order_issues or any(p.text.strip() for p in evidence.withheld):
+        return []
+    if evidence.masked_ranges:
+        return []
+    rep = (repeated_headers if repeated_headers is not None
+           else repeated_section_headers(evidence.canonical_passages or evidence.passages))
+    furn = (furniture if furniture is not None
+            else ({p.id for p in evidence.passages if p.label in FURNITURE} | rep))
+    visible = [p for p in evidence.passages if p.id not in furn]
+    if any(p.label.lower() == "list-item" for p in visible):
+        return []
+    candidates = [
+        p for p in visible
+        if p.status == "ok" and p.table is not None and p.table.rows >= 1
+        and (p.table.columns >= 2 or (p.table.columns == 1 and p.table.rows >= 2
+                                      and any(c.role == "column_header" for c in p.table.cells)))
+    ]
+    if not candidates:
+        return []
+
+    # Group table passages that share the same column count and compatible header structure without intervening text.
+    groups = _contiguous_table_groups(evidence, candidates, furn)
+
+    def group_score(grp: list[Passage]) -> tuple[int, int, int]:
+        total_rows = sum(p.table.rows for p in grp if p.table is not None)
+        return (total_rows, grp[0].table.columns if grp[0].table else 0, len(grp))
+
+    if schema_nodes:
+        matched_groups = [grp for grp in groups if _schema_match_score(grp, schema_nodes)[0] > 0]
+        selected_groups = matched_groups if matched_groups else [max(groups, key=group_score)]
+    else:
+        selected_groups = [max(groups, key=group_score)]
+
+    selected_passages_all = {p.id for grp in selected_groups for p in grp}
+    excluded_table_ids: list[str] = []
+    for grp in groups:
+        for p in grp:
+            if p.id in selected_passages_all or p.table is None:
+                continue
+            rmap = _table_rows_map(p.table)
+            has_data = any(
+                any(c.text.strip() for c in rmap.get(r, ())) and not any(c.role == "column_header" for c in rmap.get(r, ()))
+                for r in range(p.table.rows)
+            )
+            if has_data:
+                excluded_table_ids.append(p.id)
+    excluded_tuple = tuple(excluded_table_ids)
+
+    analyses: list[RegularTableAnalysis] = []
+    for selected in selected_groups:
+        columns = selected[0].table.columns
+        first_map = _table_rows_map(selected[0].table)
+        first_hdr_rows: list[int] = []
+        while len(first_hdr_rows) < selected[0].table.rows and any(
+            c.role == "column_header" for c in first_map.get(len(first_hdr_rows), ())
+        ):
+            first_hdr_rows.append(len(first_hdr_rows))
+        has_explicit_headers = bool(first_hdr_rows)
+        if not first_hdr_rows and allow_row0_fallback:
+            if len(selected) >= 2:
+                row0_cells = first_map.get(0, ())
+                sig0 = _row_signature(row0_cells)
+                if (
+                    sig0
+                    and _has_structural_header_evidence(selected, row0_cells, columns=columns, schema_nodes=schema_nodes)
+                    and all(_row_signature(_table_rows_map(tbl.table).get(0, ())) == sig0 for tbl in selected[1:])
+                ):
+                    first_hdr_rows = [0]
+                    has_explicit_headers = True
+
+        first_hdr_sigs = [_row_signature(first_map.get(r, ())) for r in first_hdr_rows]
+        header_labels = _header_labels_from_rows(first_map, first_hdr_rows, columns)
+
+        header_row_counts: dict[str, int] = {}
+        raw_rows: list[LogicalTableRow] = []
+        selected_ids = {p.id for p in selected}
+        first_tbl_idx = evidence.passages.index(selected[0])
+        preceding_headings = tuple(
+            {"segment": q.id, "start": u.start, "end": u.end}
+            for q in evidence.passages[:first_tbl_idx]
+            if q.id not in furn and q.label in HEADINGS
+            for u in units_of([q])
+        )
+
+        for tbl_idx, p in enumerate(selected):
+            assert p.table is not None
+            rows_map = _table_rows_map(p.table)
+            hdr_count = 0
+            if tbl_idx == 0:
+                hdr_count = len(first_hdr_rows)
+            elif first_hdr_rows:
+                explicit = []
+                while len(explicit) < p.table.rows and any(
+                    c.role == "column_header" for c in rows_map.get(len(explicit), ())
+                ):
+                    explicit.append(len(explicit))
+                if explicit == first_hdr_rows and all(
+                    _row_signature(rows_map.get(r, ())) == first_hdr_sigs[r]
+                    for r in first_hdr_rows
+                ):
+                    hdr_count = len(first_hdr_rows)
+                elif len(first_hdr_rows) <= p.table.rows and all(
+                    _row_signature(rows_map.get(r, ())) == first_hdr_sigs[r]
+                    for r in first_hdr_rows
+                ):
+                    hdr_count = len(first_hdr_rows)
+            header_row_counts[p.id] = hdr_count
+
+            data_row_indices = [r for r in range(hdr_count, p.table.rows) if rows_map.get(r)]
+            if any(
+                cell.rowspan > 1 or cell.role == "row_section"
+                for r in data_row_indices
+                for cell in rows_map[r]
+            ):
+                return []
+
+            row_spans = {
+                r: (min(c.start for c in rows_map[r]), max(c.end for c in rows_map[r]))
+                for r in data_row_indices
+            }
+            p_pos = evidence.passages.index(p)
+            local_headings: list[dict] = list(preceding_headings)
+            for q in evidence.passages[first_tbl_idx:p_pos]:
+                if q.id not in furn and q.label in HEADINGS and q.id not in selected_ids:
+                    for u in units_of([q]):
+                        local_headings.append({"segment": u.segment, "start": u.start, "end": u.end})
+            heading_ctx = tuple(local_headings[-CONTEXT_UNITS:])
+
+            for r in data_row_indices:
+                cells = tuple(rows_map[r])
+                if not any(c.text.strip() for c in cells):
+                    continue
+                ranges = _row_ranges_for_cells(p, cells, row_spans)
+                if not ranges:
+                    continue
+                by_col: dict[int, list[TableCell]] = {}
+                for c in cells:
+                    by_col.setdefault(c.column, []).append(c)
+                part = TableRowPart(passage=p, row=r, cells=cells, ranges=ranges)
+                raw_rows.append(LogicalTableRow(
+                    index=len(raw_rows),
+                    parts=(part,),
+                    cells=cells,
+                    cells_by_col={col: tuple(cs) for col, cs in by_col.items()},
+                    ranges=ranges,
+                    heading=heading_ctx,
+                ))
+
+        analyses.append(RegularTableAnalysis(
+            columns=columns,
+            headers=header_labels,
+            has_explicit_headers=has_explicit_headers,
+            table_passages=tuple(selected),
+            header_row_counts=header_row_counts,
+            raw_rows=tuple(raw_rows),
+            excluded_tables=excluded_tuple,
+        ))
+    return analyses
+
+
+def extract_regular_tables(
+    evidence: Evidence,
+    *,
+    repeated_headers: frozenset[str] | None = None,
+    furniture: frozenset[str] | None = None,
+    allow_row0_fallback: bool = True,
+    schema_nodes: Sequence | None = None,
+) -> RegularTableAnalysis | None:
+    """Identify the primary sequence of regular multi-column tables and build canonical raw data rows."""
+    groups = extract_regular_table_groups(
+        evidence,
+        repeated_headers=repeated_headers,
+        furniture=furniture,
+        allow_row0_fallback=allow_row0_fallback,
+        schema_nodes=schema_nodes,
+    )
+    return groups[0] if groups else None
+
+
+def promote_row0_as_header(analysis: RegularTableAnalysis) -> RegularTableAnalysis:
+    """When row 0 of the first table was inferred as a column header by column mapping, drop it from data rows."""
+    if analysis.has_explicit_headers or not analysis.raw_rows:
+        return analysis
+    first_p = analysis.table_passages[0]
+    first_row = analysis.raw_rows[0]
+    if first_row.parts[0].passage.id != first_p.id or first_row.parts[0].row != 0:
+        return analysis
+    first_map = _table_rows_map(first_p.table)
+    row0_cells = first_map.get(0, ())
+    if not _has_structural_header_evidence(analysis.table_passages, row0_cells, columns=analysis.columns):
+        return analysis
+    hdr_sig = _row_signature(row0_cells)
+    header_labels = _header_labels_from_rows(first_map, [0], analysis.columns)
+    header_counts = dict(analysis.header_row_counts)
+    header_counts[first_p.id] = 1
+    kept: list[LogicalTableRow] = []
+    for row in analysis.raw_rows[1:]:
+        part = row.parts[0]
+        if part.row == 0 and part.passage.id != first_p.id and _row_signature(part.cells) == hdr_sig:
+            header_counts[part.passage.id] = 1
+            continue
+        kept.append(replace(row, index=len(kept)))
+    return RegularTableAnalysis(
+        columns=analysis.columns,
+        headers=header_labels,
+        has_explicit_headers=True,
+        table_passages=analysis.table_passages,
+        header_row_counts=header_counts,
+        raw_rows=tuple(kept),
+        shared_notes=analysis.shared_notes,
+    )
+
+
+def merge_table_continuations(
+    raw_rows: Sequence[LogicalTableRow],
+    continuation_indices: Collection[int],
+) -> list[LogicalTableRow]:
+    """Merge confirmed split/wrapped rows at `continuation_indices` into their immediately preceding logical row."""
+    merged: list[LogicalTableRow] = []
+    cont_set = set(continuation_indices)
+    for i, row in enumerate(raw_rows):
+        if i in cont_set and merged:
+            prev = merged[-1]
+            all_parts = (*prev.parts, *row.parts)
+            all_cells = (*prev.cells, *row.cells)
+            by_col: dict[int, list[TableCell]] = {}
+            for c in all_cells:
+                by_col.setdefault(c.column, []).append(c)
+            all_ranges = (*prev.ranges, *row.ranges)
+            merged[-1] = LogicalTableRow(
+                index=prev.index,
+                parts=all_parts,
+                cells=all_cells,
+                cells_by_col={col: tuple(cs) for col, cs in by_col.items()},
+                ranges=all_ranges,
+                heading=prev.heading,
+            )
+        else:
+            merged.append(replace(row, index=len(merged)))
+    return merged
+
+
+def build_table_discovery(
+    evidence: Evidence,
+    logical_rows: Sequence[LogicalTableRow],
+    *,
+    calls: Sequence = (),
+    issues: Sequence[Issue] = (),
+    unverified_entries: Collection[int] = (),
+) -> dict:
+    """Build a complete, source-accounted discovery body for logical table rows without per-window LLM discovery."""
+    entries: list[dict] = []
+    unverified_set = set(unverified_entries)
+    owner_by_pos: dict[tuple[str, int, int], str] = {}
+    for row in logical_rows:
+        first_range = row.ranges[0]
+        entry_id = f"{first_range['segment']}@{first_range['start']}"
+        first_nonempty = next((c.text.strip() for c in row.cells if c.text.strip()), None)
+        entries.append({
+            "id": entry_id,
+            "label": first_nonempty,
+            "ranges": [dict(r) for r in row.ranges],
+            "context": [dict(c) for c in row.heading],
+            "end": "unverified" if row.index in unverified_set else "validated",
+        })
+        for r in row.ranges:
+            owner_by_pos[(r["segment"], r["start"], r["end"])] = entry_id
+
+    ledger: list[dict] = []
+    for passage in evidence.passages:
+        for unit in units_of([passage]):
+            key = (unit.segment, unit.start, unit.end)
+            entry_id = owner_by_pos.get(key)
+            if entry_id is not None:
+                row_obj = {"segment": unit.segment, "start": unit.start, "end": unit.end,
+                           "disposition": "entry", "entry": entry_id}
+                if (ledger and ledger[-1]["segment"] == unit.segment and ledger[-1]["disposition"] == "entry"
+                        and ledger[-1]["entry"] == entry_id and not passage.text[ledger[-1]["end"]:unit.start].strip()):
+                    ledger[-1]["end"] = unit.end
+                else:
+                    ledger.append(row_obj)
+            else:
+                # Check if unit covers multiple sub-ranges owned by entries (rare shared-line edge case)
+                sub_owners = sorted(
+                    (s, e, eid) for (seg, s, e), eid in owner_by_pos.items()
+                    if seg == unit.segment and unit.start <= s < e <= unit.end and (s, e) != (unit.start, unit.end)
+                )
+                if not sub_owners:
+                    row_obj = {"segment": unit.segment, "start": unit.start, "end": unit.end,
+                               "disposition": "other", "entry": None}
+                    if (ledger and ledger[-1]["segment"] == unit.segment and ledger[-1]["disposition"] == "other"
+                            and ledger[-1]["entry"] is None and not passage.text[ledger[-1]["end"]:unit.start].strip()):
+                        ledger[-1]["end"] = unit.end
+                    else:
+                        ledger.append(row_obj)
+                else:
+                    cursor = unit.start
+                    for s, e, eid in sub_owners:
+                        if s > cursor:
+                            for piece in trimmed(unit.segment, passage.text, cursor, s):
+                                ledger.append({"segment": piece.segment, "start": piece.start, "end": piece.end,
+                                               "disposition": "other", "entry": None})
+                        ledger.append({"segment": unit.segment, "start": s, "end": e,
+                                       "disposition": "entry", "entry": eid})
+                        cursor = e
+                    if cursor < unit.end:
+                        for piece in trimmed(unit.segment, passage.text, cursor, unit.end):
+                            ledger.append({"segment": piece.segment, "start": piece.start, "end": piece.end,
+                                           "disposition": "other", "entry": None})
+    ledger += [{"segment": unit.segment, "start": unit.start, "end": unit.end, "disposition": "withheld", "entry": None}
+               for unit in units_of(evidence.withheld)]
+    return {
+        "entries": entries,
+        "ledger": ledger,
+        "windows": [],
+        "issues": list(issues),
+        "calls": list(calls),
+        "complete": True,
+    }

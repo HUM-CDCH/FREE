@@ -74,9 +74,10 @@ export function orderedArticle(article: Readonly<Partial<Record<keyof ArticleSet
 }
 
 /** Resolves the exact pinned method for new admissions (when `previous` is omitted) or for saving pending inputs
- *  on an existing durable Extraction: preserves admitted `entry_version`, `document_overflow`, `reading`, and
- *  `batches_version` pins while the applicable Article reader regime (`context` and `source_spans` eligibility) is
- *  unchanged, deriving or clearing `reading` and `batches_version` when an edit changes that regime. */
+ *  on an existing durable Extraction: preserves admitted `entry_version`, `document_overflow`, `reading`,
+ *  `batches_version`, and `row_blocks` pins while the applicable Article reader regime (`context` and `source_spans`
+ *  eligibility) is unchanged, deriving or clearing `reading`, `batches_version`, and `row_blocks` when an edit
+ *  changes that regime. */
 export function resolvedExtractionMethod(
   models: ModelConfig['extractionModels'],
   settings: ModelConfig['extractionSettings'],
@@ -99,8 +100,11 @@ export function resolvedExtractionMethod(
       else delete next.reading
       if (prior.batches_version) next.batches_version = prior.batches_version
       else delete next.batches_version
+      if (prior.row_blocks) next.row_blocks = prior.row_blocks
+      else delete next.row_blocks
     } else if (next.reading !== 'source_spans') {
       delete next.batches_version
+      delete next.row_blocks
     }
   }
   return method

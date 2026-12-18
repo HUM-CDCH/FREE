@@ -413,3 +413,478 @@ def test_bounded_contexts_are_sized_against_the_document_value_request():
     groups = source_contexts(source, SCHEMA, ArticleOptions(context="bounded"), Counter())
     assert [list(group.primary) for group in groups] == [[source[0]], [source[1]]]
     assert measured
+
+
+def test_cooperative_deadline_stops_between_contexts_and_returns_valid_partial_without_masking():
+    doc = evidence([*passages(["Part 0. " + "word " * 2500], page=1),
+                    *passages(["Part 1. " + "word " * 2500], page=2)])
+    calls_made = 0
+
+    def answer(system, user, spec):
+        nonlocal calls_made
+        if "site" in spec["properties"]:
+            calls_made += 1
+            return {"entry_no": "31", "site": "Hill", "year": 1827, "finds": ["sherd 0"]}
+        return {"title": "Survey"}
+
+    counter = WordCounter()
+    counter.context_tokens = 8192
+    stop_after_one = lambda: calls_made >= 1
+    req = run.ExtractRequest(
+        schema={**SCHEMA.model_dump(by_alias=True, exclude_none=True), "recordScope": "document"},
+        options={"strategy": "article", "article": {"context": "bounded", "context_tokens": 8192, "grounding": "semantic"}},
+    )
+    result = run.dispatch(
+        None, doc, req, CountingChat(answer),
+        counter={"fields": counter, "reasoning": counter},
+        should_stop=stop_after_one,
+    )
+    assert calls_made == 1
+    assert result["records"][0]["site"] == "Hill"
+    assert result["records"][0]["title"] == "Survey"
+    assert result["completion"]["processing"] is False
+    assert result["completion"]["source_coverage"] == "partial"
+    assert any(issue["code"] == "deadline_partial" for issue in result["issues"])
+    # Unattempted claims skipped by deadline are counted as not_completed, never unsupported (#30).
+    assert result["grounding"]["unsupported"] == 0
+    assert result["grounding"]["not_completed"] == result["grounding"]["eligible"]
+    assert result["grounding"]["reasons"] == {"deadline_partial": result["grounding"]["eligible"]}
+
+    # Anti-masking: if cooperative deadline triggers before any record call succeeds, RootUnanswered is raised.
+    with pytest.raises(RootUnanswered, match="article_root_unanswered"):
+        run.dispatch(
+            None, doc, req, CountingChat(answer),
+            counter={"fields": counter, "reasoning": counter},
+            should_stop=lambda: True,
+        )
+
+
+def test_combine_fields_handles_asymmetric_partial_halves_without_key_error():
+    from kei_exp.kie.extract.article import Records, _combine_fields
+    from kei_exp.kie.extract.calls import Call
+    from kei_exp.kie.extract.contexts import Context
+
+    p = passages(["A", "B", "C"])
+    full_ctx = Context(tuple(p))
+    half_ctx = Context((p[0],))
+    part0 = Records(
+        identities=[{"identity": {}, "label": "the whole document"}],
+        slices=[(p, {"field_a": "A"})],
+        calls=[Call("record", 0, 10, 5, 0.1, "stop", True)],
+        issues=[],
+        conflicts=[],
+        value_contexts=[[full_ctx]],
+        origins=[[{"path": ["field_a"], "kind": "value", "sources": [{"unit": 0, "path": ["field_a"]}]}]],
+    )
+    part1 = Records(
+        identities=[{"identity": {}, "label": "the whole document"}],
+        slices=[(p, {"field_b": "B"})],
+        calls=[Call("record", 0, 10, 5, 0.1, "stop", True)],
+        issues=[],
+        conflicts=[],
+        value_contexts=[[half_ctx]],
+        origins=[[{"path": ["field_b"], "kind": "value", "sources": [{"unit": 0, "path": ["field_b"]}]}]],
+    )
+    combined = _combine_fields([(None, part0), (None, part1)])
+    assert combined.slices[0][1] == {"field_a": "A", "field_b": "B"}
+    assert len(combined.value_contexts[0]) == 2
+
+
+def test_spatial_form_layout_preserves_derived_and_refuses_calculations():
+    from kei_exp.kie.extract.llm import OpenAIChat
+
+    class Instruct(CountingChat, OpenAIChat):
+        pass
+
+    calc_schema = {
+        "recordDescription": "Financial summary",
+        "schemaNodes": [
+            {"id": "a", "name": "a", "type": "integer"},
+            {"id": "b", "name": "b", "type": "integer"},
+            {"id": "d", "name": "diff", "type": "integer", "evidencePolicy": "derived", "calculation": "difference"},
+        ],
+    }
+    with pytest.raises(ValueError, match="declared calculations"):
+        run.ExtractRequest(
+            schema=calc_schema,
+            options={"strategy": "article", "article": {"form_layout": "spatial"}},
+        )
+
+    derived_schema = {
+        "recordDescription": "Report",
+        "schemaNodes": [
+            {"id": "t", "name": "title", "type": "verbatim-string"},
+            {"id": "s", "name": "summary", "type": "string", "evidencePolicy": "derived"},
+        ],
+    }
+    doc = evidence(passages(["Annual Report", "Conclusion: increased by 5."]))
+
+    def fields_reply(system, user, spec):
+        return {"title": "@1", "summary": {"value": "Increased by 5", "sources": [2]}}
+
+    def reason_reply(system, user, spec):
+        if "Compare two independently written answers" in system:
+            return {k: True for k in spec["properties"]}
+        if "Answer each field question independently" in system:
+            return {"0": {"basis": "Conclusion states +5", "value": "Increased by 5", "sources": ["2.1"]}}
+        return {}
+
+    req = run.ExtractRequest(
+        schema=derived_schema,
+        options={"strategy": "article", "article": {
+            "grounding_overflow": "windows", "reading": "source_spans",
+            "document_overflow": "batches", "batches_version": 2, "form_layout": "spatial",
+        }},
+    )
+    res = run.dispatch(None, doc, req, Router(Instruct(fields_reply), Instruct(reason_reply)), counter=counters())
+    assert res["records"] == [{"title": "Annual Report", "summary": "Increased by 5"}]
+    assert res.get("premise_collection", {}).get("mode") == "full"
+    assert res.get("source_batch_version") == 2
+
+    # #4: form_layout="spatial" preserves source_spans v2 verbatim slice hydration even without derived fields.
+    verbatim_schema = {
+        "recordDescription": "Form",
+        "schemaNodes": [{"id": "t", "name": "title", "type": "verbatim-string"}],
+    }
+    v_req = run.ExtractRequest(
+        schema=verbatim_schema,
+        options={"strategy": "article", "article": {
+            "grounding_overflow": "windows", "reading": "source_spans",
+            "document_overflow": "batches", "batches_version": 2, "form_layout": "spatial",
+        }},
+    )
+    v_res = run.dispatch(
+        None, doc, v_req,
+        Router(Instruct(lambda *_: {"title": "@1"}), Instruct(lambda *_: {})),
+        counter=counters(),
+    )
+    assert v_res["records"] == [{"title": "Annual Report"}]
+    assert v_res.get("source_batch_version") == 2
+    assert v_res["evidence"][0]["location"]["raw"] == "Annual Report"
+
+
+def test_cooperative_stop_does_not_finish_partial_premise_windows():
+    from kei_exp.kie.extract.llm import OpenAIChat
+
+    class Instruct(CountingChat, OpenAIChat):
+        pass
+
+    derived_schema = {
+        "recordDescription": "Bounded report",
+        "schemaNodes": [
+            {"id": "t", "name": "title", "type": "verbatim-string"},
+            {"id": "s", "name": "summary", "type": "string", "evidencePolicy": "derived"},
+        ],
+    }
+    doc = evidence([
+        *passages(["Annual Report " + "word " * 2500], page=1),
+        *passages(["Conclusion: increased by 5. " + "word " * 2500], page=2),
+    ])
+    calls_seen = 0
+
+    def fields_reply(system, user, spec):
+        nonlocal calls_seen
+        if "summary" in spec["properties"]:
+            calls_seen += 1
+            return {"title": "@1|Annual Report" if "Annual Report" in user else None,
+                    "summary": {"state": "selected", "sources": [1]} if "Annual Report" in user else {"state": "none", "sources": []}}
+        raise AssertionError("PremiseWindows.finish must NOT run when windows were interrupted")
+
+    counter = WordCounter()
+    counter.context_tokens = 8192
+    req = run.ExtractRequest(
+        schema=derived_schema,
+        options={"strategy": "article", "article": {
+            "grounding_overflow": "windows", "reading": "source_spans",
+            "document_overflow": "batches", "batches_version": 2,
+        }},
+    )
+    res = run.dispatch(
+        None, doc, req, Router(Instruct(fields_reply), Instruct(lambda *_: {})),
+        counter={"fields": counter, "reasoning": counter},
+        should_stop=lambda: calls_seen >= 1,
+    )
+    assert res["records"][0]["summary"] is None
+    assert any(issue["code"] == "derived_unavailable" for issue in res["issues"])
+
+
+def test_row_blocks_auto_enforces_boolean_grounding_and_dispatch_skips_value_marks_on_stop(monkeypatch):
+    from kei_exp.kie.extract import value_mark
+
+    schema = {
+        "recordDescription": "Flags",
+        "schemaNodes": [
+            {"id": "t", "name": "title", "type": "string"},
+            {"id": "f", "name": "approved", "type": "boolean"},
+        ],
+    }
+    doc = evidence(passages(["Annual Report approved [x]"]))
+
+    def script(system, user, spec):
+        if "boolean/checkbox" in system:
+            return {"B1": "NONE"}
+        if "### Claims" in user:
+            return {"C1": "E1"}
+        return {"title": "Annual Report", "approved": True}
+
+    # row_blocks="auto" alone preserves #161 legacy boolean omission
+    req_row_blocks_only = run.ExtractRequest(
+        schema=schema,
+        options={"strategy": "article", "article": {"row_blocks": "auto"}},
+    )
+    res_legacy_bool = run.dispatch(None, doc, req_row_blocks_only, CountingChat(script), counter=counters())
+    assert ["records", 0, "approved"] not in res_legacy_bool["ungrounded"]
+
+    # form_layout="spatial" + row_blocks="auto" enforces boolean grounding
+    req = run.ExtractRequest(
+        schema=schema,
+        options={"strategy": "article", "article": {"form_layout": "spatial", "row_blocks": "auto"}},
+    )
+    res = run.dispatch(None, doc, req, CountingChat(script), counter=counters())
+    assert ["records", 0, "approved"] in res["ungrounded"]
+
+    # #16: When should_stop is already True at post-dispatch, place_links is skipped
+    called = []
+    monkeypatch.setattr(value_mark, "place_links", lambda *a, **kw: called.append(True) or {"spans": 0, "placed": 0, "scan": 0})
+    n_calls = 0
+
+    def counting_script(system, user, spec):
+        nonlocal n_calls
+        n_calls += 1
+        return script(system, user, spec)
+
+    res_stopped = run.dispatch(
+        None, doc, req, CountingChat(counting_script), counter=counters(),
+        should_stop=lambda: n_calls >= 1,
+    )
+    assert not called
+    assert any(i["code"] == "deadline_partial" for i in res_stopped["issues"])
+
+
+def test_p3_read_document_fields_out_of_order_guard_and_grounding_boundary_retain(monkeypatch):
+    from types import SimpleNamespace
+    from kei_exp.kie.extract import assembly, article, retained
+    from kei_exp.kie.extract.calls import Call
+    from kei_exp.kie.extract.contexts import Context
+    from kei_exp.kie.extract.durable import Boundary, NeedsCall
+
+    # 1) _read_document_fields: when context[1] finishes BEFORE context[0] under NeedsCall,
+    #    saved_document must see complete=False and sharing([contexts[1]]) only (not premature complete=True)!
+    schema = Schema.model_validate({
+        "recordDescription": "Doc meta",
+        "schemaNodes": [{"id": "d1", "name": "doc_title", "type": "string", "valueSource": "document"}],
+    })
+    ctx0 = Context((passages(["Page 1 header"], page=1)[0],))
+    ctx1 = Context((passages(["Page 2 footer"], page=2)[0],))
+    doc = evidence([ctx0.passages[0], ctx1.passages[0]])
+    saved_events = []
+    monkeypatch.setattr(retained, "saved_document", lambda chat, fields, complete, **kw: saved_events.append((dict(fields), complete)))
+
+    ctx0_ready = False
+
+    class _OutOfOrderDocRuntime:
+        def complete(self, chat, *, stage, record, system, user, schema, **kwargs):
+            if "Page 1 header" in user and not ctx0_ready:
+                raise NeedsCall()
+            val = "Title P1" if "Page 1 header" in user else "Title P2"
+            return {"doc_title": val}, [Call(stage, record, 10, 5, 0.01, "stop", True)]
+
+    router = Router(CountingChat(lambda *_: {}), CountingChat(lambda *_: {}), runtime=_OutOfOrderDocRuntime())
+    # Round 1: ctx0 raises NeedsCall, ctx1 completes -> saved_document must get complete=False!
+    with pytest.raises(NeedsCall):
+        assembly._read_document_fields(
+            doc, [ctx0, ctx1], schema, router, counter=WordCounter(), structured=False, partial=False, parallel=True,
+        )
+    assert saved_events == [({"doc_title": "Title P2"}, False)]
+
+    # Round 2: both complete -> saved_document gets complete=True!
+    ctx0_ready = True
+    result, conflicts, _, _ = assembly._read_document_fields(
+        doc, [ctx0, ctx1], schema, router, counter=WordCounter(), structured=False, partial=False, parallel=True,
+    )
+    assert saved_events[-1][1] is True
+    assert len(conflicts) == 1
+
+    # Round 3: Boundary after ctx0 completes still flushes provisional saved_document(complete=False) and re-raises!
+    class _BoundaryDocRuntime:
+        def complete(self, chat, *, stage, record, system, user, schema, **kwargs):
+            if "Page 2 footer" in user:
+                raise Boundary()
+            return {"doc_title": "Title P1"}, [Call(stage, record, 10, 5, 0.01, "stop", True)]
+
+    saved_events.clear()
+    b_router = Router(CountingChat(lambda *_: {}), CountingChat(lambda *_: {}), runtime=_BoundaryDocRuntime())
+    with pytest.raises(Boundary):
+        assembly._read_document_fields(
+            doc, [ctx0, ctx1], schema, b_router, counter=WordCounter(), structured=False, partial=False, parallel=False,
+        )
+    assert saved_events == [({"doc_title": "Title P1"}, False)]
+
+    # 2) article.py:785: Boundary during ground_records leaves prior snapshot standing (test_grounding_progress.py)!
+    retained_calls = []
+
+    class _BoundaryGroundPlanner:
+        def __init__(self):
+            self.call_num = 0
+            self.historical = {}
+            self.lease = SimpleNamespace(
+                state={
+                    "source": {"sourceRevisionId": "sr-1"},
+                    "selection": {"schemaTree": {"schemaNodes": []}},
+                }
+            )
+
+        def filter_evidence(self, ev):
+            return ev
+
+        def plan_records(self, *a, **kw):
+            pass
+
+        def plan_execution(self, *a, **kw):
+            pass
+
+        def ahead(self):
+            from contextlib import nullcontext
+            return nullcontext()
+
+        def saved_record(self, fields, scope, *, links=(), **kw):
+            retained_calls.append(list(links))
+
+        def complete(self, chat, *, stage, record, system, user, schema, **kwargs):
+            if stage == "record":
+                return {"a": "Alpha", "b": "Beta", "c": "Gamma", "d": "Delta", "e": "Epsilon"}, [
+                    Call(stage, record, 10, 5, 0.01, "stop", True)
+                ]
+            self.call_num += 1
+            if self.call_num == 1:
+                props = list(schema["properties"])
+                return {k: {"label": "E1", "quote": ["Alpha", "Beta", "Gamma", "Delta"][i], "attribution": True}
+                        for i, k in enumerate(props)}, [Call(stage, record, 10, 5, 0.01, "stop", True)]
+            raise Boundary()
+
+    g_schema = {
+        "recordDescription": "Doc",
+        "recordScope": "document",
+        "schemaNodes": [
+            {"id": "a", "name": "a", "type": "string"},
+            {"id": "b", "name": "b", "type": "string"},
+            {"id": "c", "name": "c", "type": "string"},
+            {"id": "d", "name": "d", "type": "string"},
+            {"id": "e", "name": "e", "type": "string"},
+        ],
+    }
+    g_doc = evidence(passages(["Alpha Beta Gamma Delta Epsilon"]))
+    g_req = run.ExtractRequest(
+        schema=g_schema,
+        options={"strategy": "article", "article": {"grounding": "quoted", "grounding_overflow": "windows"}},
+    )
+    g_chat = Router(CountingChat(lambda *_: {}), CountingChat(lambda *_: {}), runtime=_BoundaryGroundPlanner())
+    with pytest.raises(Boundary):
+        run.dispatch(None, g_doc, g_req, g_chat, counter=counters())
+    assert retained_calls == [[]]
+
+
+def test_p3_ground_boolean_claims_concurrency_and_unit_barrier():
+    import threading
+    import time
+    from kei_exp.kie.extract import assembly
+    from kei_exp.kie.extract.contexts import Context
+    from kei_exp.kie.extract.llm import OpenAIChat
+    from kei_exp.kie.extract.scheduler import LocalCallScheduler
+
+    class _InstrChat(CountingChat, OpenAIChat):
+        def __init__(self, script):
+            CountingChat.__init__(self, script)
+
+    # 2 units: unit 0 has flag_a & flag_b (supported in unit 0), unit 1 has fallback text.
+    # Verify unit 1 is NOT dispatched while unit 0 is still in-flight (unit barrier),
+    # AND when a unit splits or has 2 independent work_units, batches run concurrently!
+    schema = Schema.model_validate({
+        "recordDescription": "Flags",
+        "schemaNodes": [
+            {"id": "fa", "name": "flag_a", "type": "boolean"},
+            {"id": "fb", "name": "flag_b", "type": "boolean"},
+        ],
+    })
+    u0 = Context((passages(["flag_a [x] flag_b [x]"], page=1)[0],))
+    u1 = Context((passages(["appendix page"], page=2)[0],))
+    doc = evidence([u0.passages[0], u1.passages[0]])
+    bool_claims = [(("records", 0, "flag_a"), True), (("records", 0, "flag_b"), True)]
+    unit1_called = False
+
+    def script(system, user, spec):
+        nonlocal unit1_called
+        if "appendix page" in user:
+            unit1_called = True
+        return {k: "E1" for k in spec["properties"]}
+
+    sched = LocalCallScheduler(chunks=2)
+    chat = Router(_InstrChat(script), _InstrChat(script), scheduler=sched)
+    links, _, _ = sched.run(
+        lambda: assembly._ground_boolean_claims(
+            doc.passages, bool_claims, {"flag_a": True, "flag_b": True}, schema, chat,
+            record=0, counter=WordCounter(), contexts=[u0, u1], on_batch=None,
+        )
+    )
+    assert len(links) == 2
+    assert not unit1_called, "unit 1 must NOT be dispatched while unit 0 is pending or after unit 0 supports all claims"
+
+    # Now verify 2 independent initial work_units (sec_a.flag_a prefers u_a, sec_b.flag_b prefers u_b) run concurrently in Round 1!
+    nested_schema = Schema.model_validate({
+        "recordDescription": "Nested Flags",
+        "schemaNodes": [
+            {"id": "sa", "name": "sec_a", "type": "object", "children": [
+                {"id": "fa", "name": "flag_a", "type": "boolean"},
+            ]},
+            {"id": "sb", "name": "sec_b", "type": "object", "children": [
+                {"id": "fb", "name": "flag_b", "type": "boolean"},
+            ]},
+        ],
+    })
+    nested_bool_claims = [
+        (("records", 0, "sec_a", "flag_a"), True),
+        (("records", 0, "sec_b", "flag_b"), True),
+    ]
+    u_a = Context((passages(["flag_a [x]"], page=1)[0],))
+    u_b = Context((passages(["flag_b [x]"], page=2)[0],))
+    doc2 = evidence([u_a.passages[0], u_b.passages[0]])
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def parallel_script(system, user, spec):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.05)
+        finally:
+            with lock:
+                active -= 1
+        return {k: "E1" for k in spec["properties"]}
+
+    sched2 = LocalCallScheduler(chunks=2)
+    chat2 = Router(_InstrChat(parallel_script), _InstrChat(parallel_script), scheduler=sched2)
+    # Give origins so sec_a.flag_a prefers u_a (unit 0) and sec_b.flag_b prefers u_b (unit 1) -> 2 work_units in Round 1
+    links2, _, _ = sched2.run(
+        lambda: assembly._ground_boolean_claims(
+            doc2.passages,
+            nested_bool_claims,
+            {"sec_a": {"flag_a": True}, "sec_b": {"flag_b": True}},
+            nested_schema,
+            chat2,
+            record=0,
+            counter=WordCounter(),
+            contexts=[u_a, u_b],
+            value_contexts=[u_a, u_b],
+            origins=[
+                {"path": ["sec_a", "flag_a"], "sources": [{"unit": 0}]},
+                {"path": ["sec_b", "flag_b"], "sources": [{"unit": 1}]},
+            ],
+            on_batch=None,
+        )
+    )
+    assert peak == 2
+    assert len(links2) == 2
+

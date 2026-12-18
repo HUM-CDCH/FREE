@@ -4821,3 +4821,1145 @@ def test_r10_03_catalog_document_conflicts_restore_historical_leaf_and_stay_inco
     assert final_title["modelValue"] == {"caption": "Annual Report", "subtitle": "Vol 2"}
     assert final_title["grounding"] == "provisional"
     assert not lease.latest_snapshot["coverage"]["completedDocumentFields"].get(final_title["id"])
+
+
+def _row_table_passage(pid: str, page: int, index: int, rows: list[list[str]], *, header_rows: int = 1) -> Passage:
+    lines, cells, offset = [], [], 0
+    for r, vals in enumerate(rows):
+        role = "column_header" if r < header_rows else "data"
+        for c, val in enumerate(vals):
+            cells.append(TableCell(
+                cell_id=f"r{r}_c{c}", row=r, column=c, rowspan=1, colspan=1, role=role,
+                text=val, start=offset, end=offset + len(val),
+                bbox_pt=(10.0 + c * 90.0, 20.0 + r * 18.0, 90.0 + c * 90.0, 34.0 + r * 18.0),
+            ))
+            offset += len(val) + 1
+        lines.append("\t".join(vals))
+    return Passage(
+        id=pid, page=page, index=index, text="\n".join(lines), label="Table",
+        bbox_pt=(10.0, 20.0, 500.0, 220.0), extent="block",
+        table=PageTable(rows=len(rows), columns=len(rows[0]), cells=cells, producer="docling"),
+    )
+
+
+def test_unified_options_row_blocks_default_parity_and_validation():
+    default_opts = unified.UnifiedOptions(defaults=12, entry_version=13)
+    assert default_opts.dumped() == {"defaults": 12, "entry_version": 13}
+    assert "row_blocks" not in default_opts.model_dump()
+
+    rb_opts = unified.UnifiedOptions(defaults=12, entry_version=13, row_blocks="auto")
+    assert rb_opts.dumped() == {"defaults": 12, "entry_version": 13, "row_blocks": "auto"}
+
+    with pytest.raises(ValidationError):
+        unified.UnifiedOptions(defaults=12, row_blocks="invalid")
+
+
+def test_row_block_multipage_table_with_nested_objects_duplicates_and_cross_page_split():
+    schema = {
+        "recordDescription": "Line item schedule",
+        "schemaNodes": [
+            {"id": "rid", "name": "row_id", "type": "string"},
+            {"id": "desc", "name": "description", "type": "string"},
+            {"id": "qty", "name": "units", "type": "integer"},
+            {"id": "met", "name": "metrics", "type": "object", "children": [
+                {"id": "nv", "name": "net_value", "type": "number"},
+                {"id": "tx", "name": "tax_rate", "type": "number"},
+            ]},
+            {"id": "org", "name": "dispatch_org", "type": "string", "valueSource": "document"},
+        ],
+    }
+    meta = passage("p1_s0", "Organization: Northern Logistics Co")
+    t1 = _row_table_passage("p1_s1", 1, 1, [
+        ["Item ID", "Description", "Units", "Net Value", "Tax %"],
+        ["WH-0001", "Widget A", "10", "25.00", "5.0"],
+        ["WH-0001", "Widget A", "10", "25.00", "5.0"],  # legitimate duplicate row
+        ["WH-0002", "Gadget Part-A", "15", "$1,234.50", "10.0"],
+    ])
+    t2 = _row_table_passage("p2_s0", 2, 0, [
+        ["Item ID", "Description", "Units", "Net Value", "Tax %"],  # repeated header
+        ["", "Continued Part-B", "", "", ""],  # cross-page split continuation
+        ["WH-0003", "Bolt Pack", "20", "40.50", "7.5"],
+    ])
+    src = Evidence(run_id="r-rb", generation="g1", digest="d1", source_name="sched.pdf", page_count=2,
+                   passages=(meta, t1, t2))
+
+    def ask(system: str, user: str, out_schema: dict):
+        if "Map the columns of a regular table" in system:
+            return {
+                "columns": {
+                    "row_id": ["C0"],
+                    "description": ["C1"],
+                    "units": ["C2"],
+                    "metrics.net_value": ["C3"],
+                    "metrics.tax_rate": ["C4"],
+                },
+                "key_columns": ["C0"],
+            }
+        if "Decide whether Row 2 in each boundary pair" in system:
+            return {"B0": "continuation"}
+        if system.startswith("You extract structured records from consecutive rows"):
+            return {"rows": [
+                {"__row_idx__": 0, "row_id": "WH-0001", "description": "Widget A", "units": 10,
+                 "metrics": {"net_value": 25.0, "tax_rate": 5.0}},
+                {"__row_idx__": 1, "row_id": "WH-0001", "description": "Widget A", "units": 10,
+                 "metrics": {"net_value": 25.0, "tax_rate": 5.0}},
+                {"__row_idx__": 2, "row_id": "WH-0002", "description": "Gadget Part-A Continued Part-B", "units": 15,
+                 "metrics": {"net_value": 1234.5, "tax_rate": 10.0}},
+                {"__row_idx__": 3, "row_id": "WH-0003", "description": "Bolt Pack", "units": 20,
+                 "metrics": {"net_value": 40.5, "tax_rate": 7.5}},
+            ]}
+        if system.startswith("You extract fields that describe"):
+            return {"dispatch_org": candidate("Northern Logistics Co", "Northern Logistics Co")}
+        raise AssertionError(f"Unexpected prompt: {system[:80]}")
+
+    result, chat = extract(src, ask, schema=schema, entry_version=13, row_blocks="auto")
+    # 1 column map + 1 boundary check + 1 row-block batch + 1 document read = 4 calls total
+    assert len(chat.calls) == 4
+    assert len(result["records"]) == 4
+    # Duplicate rows preserved
+    assert result["records"][0]["row_id"] == "WH-0001" and result["records"][1]["row_id"] == "WH-0001"
+    assert result["records"][0]["dispatch_org"] == "Northern Logistics Co"
+    assert result["records"][2]["description"] == "Gadget Part-A Continued Part-B"
+    assert result["records"][2]["metrics"] == {"net_value": 1234.5, "tax_rate": 10.0}
+    assert result["records"][3]["metrics"] == {"net_value": 40.5, "tax_rate": 7.5}
+    assert result["completeness"]["accounting"] is True
+    assert result["completeness"]["boundaries"] is True
+    assert result["completeness"]["processing"] is True
+    assert result["completeness"]["evidence"] is True
+    assert_accounted(src, result)
+    assert_links_resolve(result)
+    by_path = {tuple(link["path"]): link for link in result["evidence"]}
+    assert by_path[("records", 0, "metrics", "net_value")]["cell"] == "r1_c3"
+    assert by_path[("records", 0, "metrics", "net_value")]["verbatim"] is False  # "25.00" normalized to 25.0
+    assert by_path[("records", 0, "units")]["verbatim"] is True                  # "10" == "10"
+    assert by_path[("records", 1, "metrics", "net_value")]["cell"] == "r2_c3"
+    assert by_path[("records", 2, "metrics", "net_value")]["precision"] == "cell"
+    assert by_path[("records", 2, "metrics", "net_value")]["verbatim"] is False  # "$1,234.50" normalized to 1234.5
+    assert by_path[("records", 2, "description")]["verbatim"] is False           # multi-cell concatenation is supporting
+    assert len(by_path[("records", 2, "description")]["spans"]) == 2
+    assert by_path[("records", 3, "metrics", "tax_rate")]["page"] == 2
+    assert by_path[("records", 3, "metrics", "tax_rate")]["cell"] == "r2_c4"
+
+
+def test_row_block_empty_table_returns_empty_records_without_hallucination():
+    schema = {
+        "recordDescription": "Line item schedule",
+        "schemaNodes": [
+            {"id": "rid", "name": "row_id", "type": "string"},
+            {"id": "desc", "name": "description", "type": "string"},
+            {"id": "org", "name": "dispatch_org", "type": "string", "valueSource": "document"},
+        ],
+    }
+    meta = passage("p1_s0", "Organization: Empty Depot")
+    t1 = _row_table_passage("p1_s1", 1, 1, [["Item ID", "Description"]])  # header only, 0 data rows
+    src = Evidence(run_id="r-empty", generation="g1", digest="d1", source_name="empty.pdf", page_count=1,
+                   passages=(meta, t1))
+
+    def ask(system: str, user: str, out_schema: dict):
+        if "Map the columns" in system:
+            return {"columns": {"row_id": ["C0"], "description": ["C1"]}, "key_columns": ["C0"]}
+        if system.startswith("You extract fields that describe"):
+            return {"dispatch_org": candidate("Empty Depot", "Empty Depot")}
+        raise AssertionError(f"Row-block LLM must not be called for empty table: {system[:80]}")
+
+    result, chat = extract(src, ask, schema=schema, entry_version=13, row_blocks="auto")
+    assert result["records"] == []
+    assert result["document_values"] == {"dispatch_org": "Empty Depot"}
+    assert len(chat.calls) == 2  # column map + document read only
+    assert_accounted(src, result)
+
+
+def test_catalog_cooperative_stop_emits_partial_and_refuses_empty_timeout():
+    source = evidence("1. Adorf. Material: Bronze.\n2. Bdorf. Material: Eisen.\n3. Cdorf. Material: Gold.")
+    counter = WordCounter()
+    req = request(SCHEMA, entry_version=13)
+    calls_seen = 0
+    model = Model(source)
+
+    def wrapped(system: str, user: str, out_schema: dict):
+        nonlocal calls_seen
+        calls_seen += 1
+        return model(system, user, out_schema)
+
+    # Stop after discovery + children + first entry (1 of 3 entries completed)
+    partial_res = unified.extract(
+        None, source, req, as_router(CountingChat(wrapped)),
+        counter=counter, should_stop=lambda: calls_seen >= 3,
+    )
+    assert len(partial_res["records"]) == 1
+    assert partial_res["records"][0]["material"] == "Bronze"
+    assert partial_res["completeness"]["processing"] is False
+    assert any(i["code"] == "deadline_partial" for i in partial_res["issues"])
+
+    # Stop before ANY entry or document value completes -> must refuse (never emit {})
+    with pytest.raises(TimeoutError, match="catalog_deadline_exceeded"):
+        unified.extract(
+            None, source, req, as_router(CountingChat(model)),
+            counter=counter, should_stop=lambda: True,
+        )
+
+
+def test_row_block_grounding_enforces_column_match_bool_enum_numeric_boundary_and_date():
+    schema = {
+        "recordDescription": "Strict grounding test",
+        "schemaNodes": [
+            {"id": "rid", "name": "row_id", "type": "string"},
+            {"id": "amt", "name": "amount", "type": "number"},
+            {"id": "tax", "name": "tax", "type": "number"},
+            {"id": "act", "name": "active", "type": "boolean"},
+            {"id": "sts", "name": "status", "type": "string", "allowedValues": ["OPEN", "CLOSED"]},
+            {"id": "dt", "name": "posted_on", "type": "date"},
+        ],
+    }
+    tbl = _row_table_passage("p1_s0", 1, 0, [
+        ["Row", "Amount", "Tax", "Active", "Status", "Posted"],
+        # Row 0: empty Amount while Tax has 12,50; Active cell says "No" (contradicts true);
+        # Status says "Closed (Pending)" (not exact enum); Posted has spelled-out date.
+        ["R1", "", "12,50", "No", "Closed (Pending)", "April 22, 2026"],
+        # Row 1: checkbox "[x]" + numeric 12 against "12,50" must NOT match 12!
+        ["R2", "12,50", "10", "[x]", "OPEN", "2026-04-23"],
+    ])
+    src = Evidence(run_id="r-strict", generation="g1", digest="d1", source_name="strict.pdf", page_count=1,
+                   passages=(tbl,))
+
+    # First verify _match_leaf_in_row strictly rejects all 4 invalid groundings directly.
+    analysis = unified.discovery.extract_regular_tables(src)
+    assert analysis is not None
+    node_by_name = {n["name"]: unified.Node.model_validate(n) for n in schema["schemaNodes"]}
+    texts = {p.id: p.text for p in src.passages}
+    col_map = {
+        ("row_id",): [0], ("amount",): [1], ("tax",): [2],
+        ("active",): [3], ("status",): [4], ("posted_on",): [5],
+    }
+    cell_segment = {id(c): p.passage.id for r in analysis.raw_rows for p in r.parts for c in p.cells}
+
+    assert unified._match_leaf_in_row(12.5, node_by_name["amount"], ("amount",), analysis.raw_rows[0], cell_segment, col_map, texts) is None
+    assert unified._match_leaf_in_row(True, node_by_name["active"], ("active",), analysis.raw_rows[0], cell_segment, col_map, texts) is None
+    assert unified._match_leaf_in_row("OPEN", node_by_name["status"], ("status",), analysis.raw_rows[0], cell_segment, col_map, texts) is None
+    assert unified._match_leaf_in_row(12.0, node_by_name["amount"], ("amount",), analysis.raw_rows[1], cell_segment, col_map, texts) is None
+
+    targeted_calls = 0
+
+    def ask(system: str, user: str, out_schema: dict):
+        nonlocal targeted_calls
+        if "Map the columns" in system:
+            return {
+                "columns": {
+                    "row_id": ["C0"],
+                    "amount": ["C1"],
+                    "tax": ["C2"],
+                    "active": ["C3"],
+                    "status": ["C4"],
+                    "posted_on": ["C5"],
+                },
+                "key_columns": ["C0"],
+            }
+        if system.startswith("You extract structured records from consecutive rows"):
+            return {"rows": [
+                {"__row_idx__": 0, "row_id": "R1", "amount": 12.5, "tax": 12.5,
+                 "active": True, "status": "OPEN", "posted_on": "2026-04-22"},
+                {"__row_idx__": 1, "row_id": "R2", "amount": 12.0, "tax": 10.0,
+                 "active": True, "status": "OPEN", "posted_on": "2026-04-23"},
+            ]}
+        if system.startswith("You extract structured data from one record"):
+            targeted_calls += 1
+            if "R1\t" in user:
+                return {
+                    "row_id": candidate("R1", "R1"),
+                    "amount": None,
+                    "tax": candidate(12.5, "12,50"),
+                    "active": None,
+                    "status": None,
+                    "posted_on": candidate("2026-04-22", "April 22, 2026"),
+                }
+            return {
+                "row_id": candidate("R2", "R2"),
+                "amount": None,
+                "tax": candidate(10.0, "10"),
+                "active": candidate(True, "[x]"),
+                "status": candidate("OPEN", "OPEN"),
+                "posted_on": candidate("2026-04-23", "2026-04-23"),
+            }
+        raise AssertionError(f"Unexpected prompt: {system[:80]}")
+
+    result, _ = extract(src, ask, schema=schema, entry_version=13, row_blocks="auto")
+    # Strict cell checks routed both mismatched rows to targeted verification instead of falsely linking them.
+    assert targeted_calls == 2
+    assert result["records"][0]["amount"] is None
+    assert result["records"][1]["amount"] is None
+
+    # Clean rows without mismatches do NOT trigger targeted calls and mark supporting/verbatim accurately.
+    targeted_calls = 0
+
+    def ask_clean(system: str, user: str, out_schema: dict):
+        if "Map the columns" in system:
+            return {
+                "columns": {
+                    "row_id": ["C0"], "amount": ["C1"], "tax": ["C2"],
+                    "active": ["C3"], "status": ["C4"], "posted_on": ["C5"],
+                },
+                "key_columns": ["C0"],
+            }
+        if system.startswith("You extract structured records from consecutive rows"):
+            return {"rows": [
+                {"__row_idx__": 0, "row_id": "R1", "amount": None, "tax": 12.5,
+                 "active": False, "status": None, "posted_on": "2026-04-22"},
+                {"__row_idx__": 1, "row_id": "R2", "amount": 12.5, "tax": 10.0,
+                 "active": True, "status": "OPEN", "posted_on": "2026-04-23"},
+            ]}
+        raise AssertionError(f"Clean rows must not trigger targeted call: {system[:80]}")
+
+    clean_res, _ = extract(src, ask_clean, schema=schema, entry_version=13, row_blocks="auto")
+    assert targeted_calls == 0
+    by_path = {tuple(link["path"]): link for link in clean_res["evidence"]}
+    assert by_path[("records", 0, "posted_on")]["verbatim"] is False   # "April 22, 2026" -> "2026-04-22"
+    assert by_path[("records", 0, "tax")]["verbatim"] is False         # "12,50" -> 12.5
+    assert by_path[("records", 0, "active")]["verbatim"] is False      # "No" -> False
+    assert by_path[("records", 1, "active")]["verbatim"] is False      # "[x]" -> True
+    assert by_path[("records", 1, "status")]["verbatim"] is True       # "OPEN" -> "OPEN"
+    assert by_path[("records", 1, "tax")]["verbatim"] is True          # "10" -> 10.0
+
+
+def test_unified_extract_explicit_should_stop_makes_zero_calls_and_propagates_to_threads():
+    source = evidence(
+        "1. Adorf. Material: Bronze.\n"
+        "2. Bdorf. Material: Eisen.\n"
+        "3. Cdorf. Material: Gold.\n"
+        "4. Ddorf. Material: Silber."
+    )
+    counter = WordCounter()
+    req = request(SCHEMA, entry_version=13)
+    calls = 0
+
+    def counting_model(system: str, user: str, out_schema: dict):
+        nonlocal calls
+        calls += 1
+        return Model(source)(system, user, out_schema)
+
+    # Immediate stop must make 0 LLM calls and raise TimeoutError cleanly.
+    with pytest.raises(TimeoutError, match="catalog_deadline_exceeded"):
+        unified.extract(
+            None, source, req, as_router(CountingChat(counting_model)),
+            counter=counter, chunks=2, should_stop=lambda: True,
+        )
+    assert calls == 0
+
+    # Stop triggered mid-run with chunks=2 propagates explicitly into ThreadPoolExecutor workers.
+    stop_flag = False
+    model = Model(source)
+
+    def stop_on_second_entry(system: str, user: str, out_schema: dict):
+        nonlocal stop_flag, calls
+        calls += 1
+        res = model(system, user, out_schema)
+        if calls >= 3:
+            stop_flag = True
+        return res
+
+    partial_res = unified.extract(
+        None, source, req, as_router(CountingChat(stop_on_second_entry)),
+        counter=counter, chunks=2, should_stop=lambda: stop_flag,
+    )
+    assert partial_res["completeness"]["processing"] is False
+    assert any(i["code"] == "deadline_partial" for i in partial_res["issues"])
+    assert len(partial_res["records"]) < 4
+
+
+def test_row_block_v13_emits_possible_duplicate_record_label_without_dropping_duplicates():
+    schema = {
+        "recordDescription": "Line item schedule",
+        "schemaNodes": [
+            {"id": "rid", "name": "row_id", "type": "string"},
+            {"id": "desc", "name": "description", "type": "string"},
+        ],
+    }
+    tbl = _row_table_passage("p1_s0", 1, 0, [
+        ["Item ID", "Description"],
+        ["WH-0001", "Widget A"],
+        ["WH-0002", "Gadget B"],
+        ["WH-0001", "Widget A Repeat"],
+    ])
+    src = Evidence(run_id="r-dup-v13", generation="g1", digest="d1", source_name="dup.pdf", page_count=1,
+                   passages=(tbl,))
+
+    def ask(system: str, user: str, out_schema: dict):
+        if "Map the columns" in system:
+            return {"columns": {"row_id": ["C0"], "description": ["C1"]}, "key_columns": ["C0"]}
+        if system.startswith("You extract structured records from consecutive rows"):
+            return {"rows": [
+                {"__row_idx__": 0, "row_id": "WH-0001", "description": "Widget A"},
+                {"__row_idx__": 1, "row_id": "WH-0002", "description": "Gadget B"},
+                {"__row_idx__": 2, "row_id": "WH-0001", "description": "Widget A Repeat"},
+            ]}
+        raise AssertionError(f"Unexpected prompt: {system[:80]}")
+
+    result, _ = extract(src, ask, schema=schema, entry_version=13, row_blocks="auto")
+    assert [r["row_id"] for r in result["records"]] == ["WH-0001", "WH-0002", "WH-0001"]
+    assert any(i["code"] == "possible_duplicate_record_label" for i in result["issues"])
+
+
+def test_row_block_scalar_arrays_row_index_field_and_free_meta_prefix_preservation():
+    schema = {
+        "recordDescription": "Items with tags and row_index",
+        "schemaNodes": [
+            {"id": "ri", "name": "row_index", "type": "integer"},
+            {"id": "cd", "name": "code", "type": "string"},
+            {"id": "tg", "name": "tags", "type": "array", "itemType": "string"},
+        ],
+    }
+    tbl = _row_table_passage("p1_s0", 1, 0, [
+        ["Row #", "Code", "Tags"],
+        ["10", "X1", "alpha, beta"],
+        ["20", "X2", "gamma"],
+    ])
+    src = Evidence(run_id="r-tags", generation="g1", digest="d1", source_name="tags.pdf", page_count=1,
+                   passages=(tbl,))
+
+    def ask(system: str, user: str, out_schema: dict):
+        if "Map the columns" in system:
+            return {"columns": {"row_index": ["C0"], "code": ["C1"], "tags": ["C2"]}, "key_columns": ["C1"]}
+        if system.startswith("You extract structured records from consecutive rows"):
+            props = out_schema["properties"]["rows"]["items"]["properties"]
+            assert "__row_idx__" in props and "row_index" in props
+            return {"rows": [
+                {"__row_idx__": 0, "row_index": 10, "code": "X1", "tags": ["alpha", "beta"]},
+                {"__row_idx__": 1, "row_index": 20, "code": "X2", "tags": ["gamma"]},
+            ]}
+        raise AssertionError(f"Unexpected prompt: {system[:80]}")
+
+    result, _ = extract(src, ask, schema=schema, entry_version=13, row_blocks="auto")
+    assert result["records"] == [
+        {"row_index": 10, "code": "X1", "tags": ["alpha", "beta"]},
+        {"row_index": 20, "code": "X2", "tags": ["gamma"]},
+    ]
+    by_path = {tuple(link["path"]): link for link in result["evidence"]}
+    assert by_path[("records", 0, "row_index")]["cell"] == "r1_c0"
+    assert by_path[("records", 0, "tags", 0)]["cell"] == "r1_c2"
+    assert by_path[("records", 0, "tags", 1)]["cell"] == "r1_c2"
+
+
+def test_row_block_spaced_minus_invalid_calendar_date_and_date_alternatives():
+    schema = {
+        "recordDescription": "Dates and spaced minus",
+        "schemaNodes": [
+            {"id": "rid", "name": "row_id", "type": "string"},
+            {"id": "amt", "name": "amount", "type": "number"},
+            {"id": "dt", "name": "posted_on", "type": "date"},
+        ],
+    }
+    tbl = _row_table_passage("p1_s0", 1, 0, [
+        ["Row", "Amount", "Posted"],
+        ["R1", "- 12", "2026-04-22 (April 22, 2026)"],
+        ["R2", "- 12", "2026-02-31"],
+    ])
+    src = Evidence(run_id="r-date", generation="g1", digest="d1", source_name="d.pdf", page_count=1, passages=(tbl,))
+    analysis = unified.discovery.extract_regular_tables(src)
+    assert analysis is not None
+    nodes = [unified.Node.model_validate(n) for n in schema["schemaNodes"]]
+    texts = {p.id: p.text for p in src.passages}
+    col_map = {("row_id",): [0], ("amount",): [1], ("posted_on",): [2]}
+    cell_segment = {id(c): p.passage.id for r in analysis.raw_rows for p in r.parts for c in p.cells}
+
+    # Spaced minus "- 12" and currency signs ("-$12", "- $12", "−$12", "($12.50)") parse negative & never match +12.
+    assert unified._match_leaf_in_row(12, nodes[1], ("amount",), analysis.raw_rows[0], cell_segment, col_map, texts) is None
+    neg_match = unified._match_leaf_in_row(-12, nodes[1], ("amount",), analysis.raw_rows[0], cell_segment, col_map, texts)
+    assert neg_match is not None and neg_match[1] == "supporting"
+
+    curr_tbl = _row_table_passage("p1_s1", 1, 1, [
+        ["Row", "Amount", "Posted"],
+        ["R1", "-$12", "2026-04-22"],
+        ["R2", "- $12", "2026-04-22"],
+        ["R3", "\u2212$12", "2026-04-22"],
+        ["R4", "($12.50)", "2026-04-22"],
+    ])
+    curr_ev = Evidence(run_id="r-curr", generation="g1", digest="d1", source_name="c.pdf", page_count=1, passages=(curr_tbl,))
+    curr_an = unified.discovery.extract_regular_tables(curr_ev)
+    assert curr_an is not None
+    curr_seg = {id(c): p.passage.id for r in curr_an.raw_rows for p in r.parts for c in p.cells}
+    curr_txt = {curr_tbl.id: curr_tbl.text}
+    for row_idx in range(3):
+        assert unified._match_leaf_in_row(12, nodes[1], ("amount",), curr_an.raw_rows[row_idx], curr_seg, col_map, curr_txt) is None
+        m_neg = unified._match_leaf_in_row(-12, nodes[1], ("amount",), curr_an.raw_rows[row_idx], curr_seg, col_map, curr_txt)
+        assert m_neg is not None and m_neg[1] == "supporting"
+    assert unified._match_leaf_in_row(12.5, nodes[1], ("amount",), curr_an.raw_rows[3], curr_seg, col_map, curr_txt) is None
+    m_paren = unified._match_leaf_in_row(-12.5, nodes[1], ("amount",), curr_an.raw_rows[3], curr_seg, col_map, curr_txt)
+    assert m_paren is not None and m_paren[1] == "supporting"
+
+    # Invalid calendar date "2026-02-31" MUST be rejected even if printed literally.
+    assert unified._match_leaf_in_row("2026-02-31", nodes[2], ("posted_on",), analysis.raw_rows[1], cell_segment, col_map, texts) is None
+
+    # Repeated date spellings retain alternatives in link location!
+    def ask(system: str, user: str, out_schema: dict):
+        if "Map the columns" in system:
+            return {"columns": {"row_id": ["C0"], "amount": ["C1"], "posted_on": ["C2"]}, "key_columns": ["C0"]}
+        if system.startswith("You extract structured records from consecutive rows"):
+            all_rows = [
+                {"__row_idx__": 0, "row_id": "R1", "amount": -12, "posted_on": "2026-04-22"},
+                {"__row_idx__": 1, "row_id": "R2", "amount": -12, "posted_on": "2026-02-31"},
+            ]
+            return {"rows": [r for r in all_rows if f"[R{r['__row_idx__']}]" in user]}
+        raise AssertionError(f"Unexpected prompt: {system[:80]}")
+
+    # Validate row fields prunes invalid calendar date "2026-02-31" cleanly.
+    res, _ = extract(src, ask, schema=schema, entry_version=13, row_blocks="auto")
+    assert res["records"][0] == {"row_id": "R1", "amount": -12, "posted_on": "2026-04-22"}
+    assert res["records"][1]["posted_on"] is None
+    by_path = {tuple(link["path"]): link for link in res["evidence"]}
+    assert by_path[("records", 0, "amount")]["verbatim"] is False
+    assert len(by_path[("records", 0, "posted_on")]["alternatives"]) == 1
+
+
+def test_row_block_targeted_reread_enforces_col_map_and_leaf_validation():
+    schema = {
+        "recordDescription": "Strict re-read check",
+        "schemaNodes": [
+            {"id": "rid", "name": "row_id", "type": "string"},
+            {"id": "amt", "name": "amount", "type": "number"},
+            {"id": "tax", "name": "tax", "type": "number"},
+            {"id": "qty", "name": "qty", "type": "integer"},
+        ],
+    }
+    tbl = _row_table_passage("p1_s0", 1, 0, [
+        ["Row", "Amount", "Tax", "Qty"],
+        # Amount (C1) is EMPTY while Tax (C2) is "12,50"
+        ["R1", "", "12,50", "4"],
+    ])
+    src = Evidence(run_id="r-reread", generation="g1", digest="d1", source_name="r.pdf", page_count=1, passages=(tbl,))
+
+    def ask(system: str, user: str, out_schema: dict):
+        if "Map the columns" in system:
+            return {
+                "columns": {"row_id": ["C0"], "amount": ["C1"], "tax": ["C2"], "qty": ["C3"]},
+                "key_columns": ["C0"],
+            }
+        if system.startswith("You extract structured records from consecutive rows"):
+            return {"rows": [{"__row_idx__": 0, "row_id": "R1", "amount": 12.5, "tax": 12.5, "qty": "four"}]}
+        if system.startswith("You extract structured data from one record"):
+            # Mocked targeted re-read ALSO tries to steal C2 "12,50" for amount!
+            return {
+                "row_id": candidate("R1", "R1"),
+                "amount": candidate(12.5, "12,50"),
+                "tax": candidate(12.5, "12,50"),
+                "qty": candidate(4, "4"),
+            }
+        raise AssertionError(f"Unexpected prompt: {system[:80]}")
+
+    res, _ = extract(src, ask, schema=schema, entry_version=13, row_blocks="auto")
+    # Targeted re-read's wrong-column amount ("12,50" from C2/Tax) MUST be rejected and NOT cited!
+    assert res["records"][0]["amount"] is None
+    assert res["records"][0]["tax"] == 12.5
+    assert res["records"][0]["qty"] == 4
+    by_path = {tuple(link["path"]): link for link in res["evidence"]}
+    assert ("records", 0, "amount") not in by_path
+    assert by_path[("records", 0, "tax")]["cell"] == "r1_c2"
+
+
+def test_row_block_oversized_row_refuses_without_model_call_and_unverified_continuation_marks_unverified():
+    schema = {
+        "recordDescription": "Rows",
+        "schemaNodes": [
+            {"id": "rid", "name": "row_id", "type": "string"},
+            {"id": "desc", "name": "description", "type": "string"},
+        ],
+    }
+    huge_text = " ".join(f"word{i}" for i in range(600))
+    tbl = _row_table_passage("p1_s0", 1, 0, [
+        ["row_id", "description"],
+        ["R-1", huge_text],
+    ])
+    src = Evidence(run_id="r-ob", generation="g1", digest="d1", source_name="ob.pdf", page_count=1, passages=(tbl,))
+
+    def ask_fail_if_called(system: str, user: str, out_schema: dict):
+        raise AssertionError("Oversized single row must be refused with over_budget before calling the model!")
+
+    # Small input_tokens forces the single row over budget cleanly without any LLM call and MUST mark complete=False!
+    # Over-budget rows must NOT emit empty conformed {} records counted as succeeded.
+    res, chat = extract(src, ask_fail_if_called, schema=schema, entry_version=13, row_blocks="auto", input_tokens=512)
+    assert len(chat.calls) == 0
+    assert any(i["code"] == "over_budget" for i in res["issues"])
+    assert res["records"] == []
+    assert res["processing"]["entries"]["entries"] == 0
+    assert res["processing"]["entries"]["failed"] == 1
+    assert res["completeness"]["processing"] is False
+    assert res["complete"] is False
+
+    # Unanswered continuation verification marks boundary entries "unverified" & completeness.boundaries False!
+    t1 = _row_table_passage("p1_s0", 1, 0, [["Item ID", "Description"], ["R-1", "Part A"]])
+    t2 = _row_table_passage("p2_s0", 2, 0, [["Item ID", "Description"], ["", "Continued Part B"]])
+    ev2 = Evidence(run_id="r-unver", generation="g1", digest="d1", source_name="uv.pdf", page_count=2, passages=(t1, t2))
+
+    def ask_unanswered(system: str, user: str, out_schema: dict):
+        if "Map the columns" in system:
+            return {"columns": {"row_id": ["C0"], "description": ["C1"]}, "key_columns": ["C0"]}
+        if "Decide whether Row 2" in system:
+            return None  # unanswered / skipped verification!
+        if system.startswith("You extract structured records from consecutive rows"):
+            return {"rows": [
+                {"__row_idx__": 0, "row_id": "R-1", "description": "Part A"},
+                {"__row_idx__": 1, "row_id": None, "description": "Continued Part B"},
+            ]}
+        raise AssertionError(f"Unexpected prompt: {system[:80]}")
+
+    res_uv, _ = extract(ev2, ask_unanswered, schema=schema, entry_version=13, row_blocks="auto")
+    assert res_uv["discovery"]["entries"][0]["end"] == "unverified"
+    assert res_uv["discovery"]["entries"][1]["end"] == "unverified"
+    assert res_uv["completeness"]["boundaries"] is False
+
+
+def test_row_block_auto_rejects_durable_gliformer_and_record_identity():
+    from kei_exp.kie.extract.gliformer import GLiFormerFields
+
+    src = evidence("1. Adorf. Material: Bronze.")
+    req_id = request({
+        "recordDescription": "Entry",
+        "schemaNodes": [{"id": "l", "name": "label", "type": "string", "recordIdentity": True}],
+    }, entry_version=13, row_blocks="auto")
+    with pytest.raises(ValueError, match="identity_node|recordIdentity"):
+        unified.extract(None, src, req_id, as_router(CountingChat(lambda s, u, sc: {})), counter=WordCounter())
+
+    req_plain = request(SCHEMA, entry_version=13, row_blocks="auto")
+    durable_chat = as_router(CountingChat(lambda s, u, sc: {}))
+    durable_chat = unified.Router(fields=durable_chat.fields, reasoning=durable_chat.reasoning, runtime=object())
+    with pytest.raises(ValueError, match="durable"):
+        unified.extract(None, src, req_plain, durable_chat, counter=WordCounter())
+
+    gli_router = unified.Router(fields=GLiFormerFields(object(), "gliformer", 4096), reasoning=durable_chat.reasoning)
+    with pytest.raises(ValueError, match="GLiFormer"):
+        unified.extract(None, src, req_plain, gli_router, counter=WordCounter())
+
+
+def test_unified_post_stop_compaction_remaps_duplicate_label_issue_indices():
+    source = evidence(
+        "1. Adorf. Material: Bronze.\n"
+        "2. Bdorf. Material: Eisen.\n"
+        "3. Adorf. Material: Gold."
+    )
+    counter = WordCounter()
+    req = request(SCHEMA, entry_version=13)
+    model = Model(source)
+    calls_seen = 0
+
+    def tracked(s: str, u: str, sc: dict):
+        nonlocal calls_seen
+        calls_seen += 1
+        return model(s, u, sc)
+
+    partial_res = unified.extract(
+        None, source, req, as_router(CountingChat(tracked)),
+        counter=counter, should_stop=lambda: calls_seen >= 3,
+    )
+    assert len(partial_res["records"]) == 1
+    # Verify _artifact remaps possible_duplicate_record_label from original entry 2 -> compacted index 1
+    fake_found = {
+        "version": 10, "execution_sha256": "x", "ledger": [], "windows": [], "calls": [],
+        "entries": [{"id": "e0", "ranges": [], "end": "validated"}, {"id": "e1", "ranges": [], "end": "validated"}, {"id": "e2", "ranges": [], "end": "validated"}],
+        "issues": [{"code": "possible_duplicate_record_label", "detail": "dup", "record": 2}],
+    }
+    work0 = unified._Work(found=[], record={"label": "Adorf"})
+    work2 = unified._Work(found=[], record={"label": "Adorf"})
+    artifact = unified._artifact(
+        source, req, as_router(CountingChat(model)), "2026-01-01T00:00:00Z", 0.0,
+        {"prompt_version": 12, "discovery_version": 10},
+        fake_found, [work0, work2], None, entry_index_map={0: 0, 2: 1},
+    )
+    dup_issues = [i for i in artifact["issues"] if i["code"] == "possible_duplicate_record_label"]
+    assert dup_issues[0]["record"] == 1
+
+
+def test_unified_options_rejects_explicit_null_row_blocks_and_dedups_invalid_value_issues():
+    with pytest.raises(Exception, match="row_blocks"):
+        unified.UnifiedOptions.model_validate({"defaults": 12, "row_blocks": None})
+    omitted = unified.UnifiedOptions.model_validate({"defaults": 12})
+    assert omitted.row_blocks is None and "row_blocks" not in omitted.dumped()
+
+    # Verify invalid_value issue is NOT duplicated across work.issues and work.shared in row_blocks="auto"
+    schema = {
+        "recordDescription": "Qty rows",
+        "schemaNodes": [
+            {"id": "k", "name": "row_id", "type": "string"},
+            {"id": "q", "name": "qty", "type": "integer"},
+        ],
+    }
+    tbl = _row_table_passage("p1_s0", 1, 0, [["row_id", "qty"], ["R1", "4"]])
+    src = Evidence(run_id="r-dedup", generation="g1", digest="d1", source_name="d.pdf", page_count=1, passages=(tbl,))
+
+    def ask(system: str, user: str, out_schema: dict):
+        if "Map the columns" in system:
+            return {"columns": {"id": ["C0"], "amount": ["C1"], "note": []}, "key_columns": ["C0"]}
+        if system.startswith("You extract structured records from consecutive rows"):
+            return {"rows": [{"__row_idx__": 0, "row_id": "R1", "qty": "four"}]}
+        if system.startswith("You extract structured data from one record"):
+            return {"row_id": candidate("R1", "R1"), "qty": None}
+        raise AssertionError(f"Unexpected prompt: {system[:80]}")
+
+    res, _ = extract(src, ask, schema=schema, entry_version=13, row_blocks="auto")
+    inv_issues = [i for i in res["issues"] if i["code"] == "invalid_value"]
+    assert len(inv_issues) == 1
+
+
+def test_row_block_multitable_groups_dotted_keys_alt_span_validation_and_gliformer_compaction():
+    from kei_exp.kie.blocks import Span
+    from kei_exp.kie.extract.gliformer import GLiFormerFields
+
+    # 1. Multiple schema-compatible table groups (id|amount and id|amount|note) processed in one run!
+    schema = {
+        "recordDescription": "Combined entries",
+        "schemaNodes": [
+            {"id": "i", "name": "id", "type": "string"},
+            {"id": "a", "name": "amount", "type": "number"},
+            {"id": "n", "name": "note", "type": "string"},
+        ],
+    }
+    t1 = _row_table_passage("p1_s0", 1, 0, [["ID", "Amount"], ["A1", "10"]])
+    t2 = _row_table_passage("p2_s0", 2, 0, [["ID", "Amount", "Note"], ["B1", "20", "clear"]])
+    ev = Evidence(run_id="r-multi", generation="g1", digest="d1", source_name="m.pdf", page_count=2, passages=(t1, t2))
+
+    def ask(system: str, user: str, out_schema: dict):
+        if "Map the columns" in system:
+            return {"columns": {"id": ["C0"], "amount": ["C1"], "note": []}, "key_columns": ["C0"]}
+        if system.startswith("You extract structured records from consecutive rows"):
+            if "[R0]" in user:
+                return {"rows": [{"__row_idx__": 0, "id": "A1", "amount": 10.0, "note": None}]}
+            return {"rows": [{"__row_idx__": 1, "id": "B1", "amount": 20.0, "note": "clear"}]}
+        raise AssertionError(f"Unexpected prompt: {system[:80]}")
+
+    res, _ = extract(ev, ask, schema=schema, entry_version=13, row_blocks="auto")
+    assert res["records"] == [
+        {"id": "A1", "amount": 10.0, "note": None},
+        {"id": "B1", "amount": 20.0, "note": "clear"},
+    ]
+
+    # 2. Collision-free tuple/JSON keys when a literal field name contains "." alongside nested object
+    dotted_nodes = [
+        unified.Node(id="ab", name="a.b", type="string"),
+        unified.Node(id="a", name="a", type="object", children=[unified.Node(id="b", name="b", type="string")]),
+    ]
+    leaves = unified._row_schema_leaves(dotted_nodes)
+    keys = unified._column_map_keys(leaves)
+    assert len(set(keys)) == 2 and keys == ['["a.b"]', '["a", "b"]']
+
+    # 3. _validate_targeted_row_against_columns strips alternative spans falling in wrong columns!
+    tbl = _row_table_passage("p1_s0", 1, 0, [["City", "District"], ["Roma", "Roma"]])
+    an = unified.discovery.extract_regular_tables(
+        Evidence(run_id="r-alt", generation="g1", digest="d1", source_name="a.pdf", page_count=1, passages=(tbl,))
+    )
+    assert an is not None
+    lrow = an.raw_rows[0]
+    c0, c1 = lrow.cells_by_col[0][0], lrow.cells_by_col[1][0]
+    cseg = {id(c0): tbl.id, id(c1): tbl.id}
+    leaf_city = unified._Found(
+        ("city",), "Roma", "Roma", 0,
+        spans=[Span(segment_id=tbl.id, start=c0.start, end=c0.end)],
+        alternatives=([Span(segment_id=tbl.id, start=c1.start, end=c1.end)],),  # wrong-column alternative!
+        support="literal", kind="accepted",
+    )
+    work = unified._Work(found=[leaf_city], record={"city": "Roma"})
+    unified._validate_targeted_row_against_columns(
+        work, lrow, [unified.Node(id="c", name="city", type="string")], {("city",): [0]}, cseg, {tbl.id: tbl.text},
+    )
+    assert leaf_city.kind == "accepted"
+    assert leaf_city.alternatives == ()
+
+    # 4. GLiFormer native post-stop compaction maps entry id from metas[index] & duplicate label record index!
+    gli_chat = unified.Router(fields=GLiFormerFields(object(), "gliformer", 4096), reasoning=as_router(CountingChat(ask)).reasoning)
+    fake_found = {
+        "version": 10, "execution_sha256": "x", "ledger": [], "windows": [], "calls": [],
+        "entries": [{"id": "e0", "ranges": [], "end": "validated"}, {"id": "e1", "ranges": [], "end": "validated"}],
+        "issues": [{"code": "possible_duplicate_record_label", "detail": "dup", "record": 1}],
+    }
+    work1 = unified._Work(found=[], native=[{"ranges": [], "output": {"record": [{"id": "B1"}]}}])
+    art = unified._artifact(
+        ev, request(SCHEMA, entry_version=13), gli_chat, "2026-01-01T00:00:00Z", 0.0,
+        {"prompt_version": 12, "discovery_version": 10},
+        fake_found, [work1], None, entry_metas=[{"id": "e1", "ranges": []}], entry_index_map={1: 0},
+    )
+    assert art["native_fields"]["windows"][0]["entry"] == "e1"
+    dup = [i for i in art["issues"] if i["code"] == "possible_duplicate_record_label"][0]
+    assert dup["record"] == 0
+
+
+def test_row_block_rejects_space_grouped_1_001_and_alphanumeric_a12_and_drains_running_futures():
+    import threading
+    import time
+
+    schema = {
+        "recordDescription": "Numbers",
+        "schemaNodes": [
+            {"id": "k", "name": "row_id", "type": "string"},
+            {"id": "n", "name": "amount", "type": "integer"},
+        ],
+    }
+    tbl = _row_table_passage("p1_s0", 1, 0, [
+        ["row_id", "amount"],
+        ["R1", "1 001"],
+        ["R2", "A12"],
+    ])
+    ev = Evidence(run_id="r-num", generation="g1", digest="d1", source_name="n.pdf", page_count=1, passages=(tbl,))
+    an = unified.discovery.extract_regular_tables(ev)
+    assert an is not None
+    node = unified.Node(id="n", name="amount", type="integer")
+    cseg = {id(c): tbl.id for r in an.raw_rows for p in r.parts for c in p.cells}
+    texts = {tbl.id: tbl.text}
+    col_map = {("amount",): [1]}
+
+    # "1 001" must NEVER match 1 (only 1001); "A12" must NEVER match 12!
+    assert unified._match_leaf_in_row(1, node, ("amount",), an.raw_rows[0], cseg, col_map, texts) is None
+    assert unified._match_leaf_in_row(1001, node, ("amount",), an.raw_rows[0], cseg, col_map, texts) is not None
+    assert unified._match_leaf_in_row(12, node, ("amount",), an.raw_rows[1], cseg, col_map, texts) is None
+
+    # Test draining running futures during cooperative stop (already-started batch completes and IS harvested!)
+    many_rows = [["row_id", "amount"], *[[f"R-{i}", str(i + 1)] for i in range(60)]]
+    tbl_many = _row_table_passage("p1_s0", 1, 0, many_rows)
+    ev_many = Evidence(run_id="r-drain", generation="g1", digest="d1", source_name="m.pdf", page_count=1, passages=(tbl_many,))
+    stop_flag = False
+    started_batches = 0
+    returned_ids: list[int] = []
+    lock = threading.Lock()
+
+    def ask_many(system: str, user: str, out_schema: dict):
+        nonlocal stop_flag, started_batches
+        if system.startswith("You extract structured records from consecutive rows"):
+            import re
+            with lock:
+                started_batches += 1
+                my_num = started_batches
+                if my_num >= 2:
+                    stop_flag = True
+            time.sleep(0.02)
+            ids = [int(m) for m in re.findall(r"\[R(\d+)\]", user)]
+            with lock:
+                returned_ids.extend(ids)
+            return {"rows": [{"__row_idx__": i, "row_id": f"R-{i}", "amount": i + 1} for i in ids]}
+        raise AssertionError(f"Unexpected prompt: {system[:80]}")
+
+    partial = unified.extract(
+        None, ev_many, request(schema, entry_version=13, row_blocks="auto"),
+        as_router(CountingChat(ask_many)), counter=WordCounter(), chunks=2,
+        should_stop=lambda: stop_flag,
+    )
+    # Every started/completed call's records MUST be harvested in partial["records"] (matches call count!)
+    assert len(partial["calls"]) == started_batches
+    assert len(partial["records"]) == len(returned_ids) and len(returned_ids) > 0
+
+
+def test_row_block_declines_when_same_tables_are_split_by_dropped_non_table_text():
+    schema = {
+        "recordDescription": "Line item schedule",
+        "schemaNodes": [
+            {"id": "rid", "name": "row_id", "type": "string"},
+            {"id": "desc", "name": "description", "type": "string"},
+        ],
+    }
+    t1 = _row_table_passage("p1_s0", 1, 0, [["Row ID", "Description"], ["RC-0014", "Part 14"]])
+    t2 = _row_table_passage("p2_s0", 2, 0, [["Row ID", "Description"], ["", "Continued Part-B"]])
+
+    for dropped_label in ("Text", "PageFooter"):
+        dropped = (
+            Passage(id="p1_s1", page=1, index=1, text="RC-0015", label=dropped_label,
+                    bbox_pt=(10.0, 230.0, 100.0, 245.0), extent="block"),
+            Passage(id="p1_s2", page=1, index=2, text="Component Spec 15 Part-A", label=dropped_label,
+                    bbox_pt=(110.0, 230.0, 400.0, 245.0), extent="block"),
+        )
+        ev = Evidence(run_id="r-int", generation="g1", digest="d1", source_name="int.pdf", page_count=2,
+                      passages=(t1, *dropped, t2))
+
+        saw_discovery = False
+
+        def ask(system: str, user: str, out_schema: dict):
+            nonlocal saw_discovery
+            if "Map the columns" in system:
+                raise AssertionError("Interrupted tables must decline row_blocks before column mapping!")
+            if system.startswith("You find where records begin"):
+                saw_discovery = True
+                return {
+                    "places": [["L2", "record", "RC-0014", None], ["L3", "record", "RC-0015", None]],
+                    "begins_inside_record": False,
+                    "ends_inside_record": False,
+                }
+            if system.startswith("You list the records printed inside"):
+                return {"children": []}
+            if "RC-0014" in user:
+                return {"row_id": candidate("RC-0014", "RC-0014"), "description": candidate("Part 14", "Part 14")}
+            return {"row_id": candidate("RC-0015", "RC-0015"),
+                    "description": candidate("Component Spec 15 Part-A Continued Part-B", "Component Spec 15 Part-A Continued Part-B")}
+
+        res, _ = extract(ev, ask, schema=schema, entry_version=13, row_blocks="auto")
+        assert saw_discovery is True
+        assert [r["row_id"] for r in res["records"]] == ["RC-0014", "RC-0015"]
+
+
+def test_round5_numeric_dash_split_decimal_verbatim_boundary_proposal_link_and_stop_failed():
+    from kei_exp.kie.blocks import Span
+
+    schema = {
+        "recordDescription": "Round 5 edge cases",
+        "schemaNodes": [
+            {"id": "amt", "name": "amount", "type": "number"},
+            {"id": "vnd", "name": "vendor", "type": "verbatim-string"},
+        ],
+    }
+    tbl = _row_table_passage("p1_s0", 1, 0, [
+        ["Amount", "Vendor"],
+        ["\u201312", "12345"],
+        ["\u201412", "ACME / ACME"],
+        ["0. 5", "Vendor: ACME"],
+        ["5", "ACME"],
+    ])
+    ev = Evidence(run_id="r-r5", generation="g1", digest="d1", source_name="r5.pdf", page_count=1, passages=(tbl,))
+    an = unified.discovery.extract_regular_tables(ev)
+    assert an is not None
+    cseg = {id(c): tbl.id for r in an.raw_rows for p in r.parts for c in p.cells}
+    texts = {tbl.id: tbl.text}
+    col_map = {("amount",): [0], ("vendor",): [1]}
+    n_amt = unified.Node.model_validate(schema["schemaNodes"][0])
+    n_vnd = unified.Node.model_validate(schema["schemaNodes"][1])
+
+    # En/em-dash negative prefixes and split-decimal "0. 5" must NOT match positive 12 or 5!
+    assert unified._match_leaf_in_row(12, n_amt, ("amount",), an.raw_rows[0], cseg, col_map, texts) is None
+    assert unified._match_leaf_in_row(12, n_amt, ("amount",), an.raw_rows[1], cseg, col_map, texts) is None
+    assert unified._match_leaf_in_row(5, n_amt, ("amount",), an.raw_rows[2], cseg, col_map, texts) is None
+    assert unified._match_leaf_in_row(5, n_amt, ("amount",), an.raw_rows[3], cseg, col_map, texts) is not None
+
+    # Verbatim-string rejects substring inside "12345" ("23") and duplicate "ACME" inside "ACME / ACME",
+    # while accepting bounded single occurrences ("Vendor: ACME" and exact "ACME").
+    assert unified._match_leaf_in_row("23", n_vnd, ("vendor",), an.raw_rows[0], cseg, col_map, texts) is None
+    assert unified._match_leaf_in_row("ACME", n_vnd, ("vendor",), an.raw_rows[1], cseg, col_map, texts) is None
+    assert unified._match_leaf_in_row("ACME", n_vnd, ("vendor",), an.raw_rows[2], cseg, col_map, texts)[1] == "literal"
+    assert unified._match_leaf_in_row("ACME", n_vnd, ("vendor",), an.raw_rows[3], cseg, col_map, texts)[1] == "literal"
+
+    # Proposal link tagging (#2): value_not_in_quote carries kind="proposal" and reason="value_not_in_quote".
+    prop_passages = {"p1_s0": passage("p1_s0", "1. Adorf. Material: Holz.")}
+    prop_work = unified._Work(
+        found=[unified._Found(("material",), "Stein", "Material: Holz", 0,
+                              spans=[Span(segment_id="p1_s0", start=10, end=24)],
+                              kind="proposed", reason="value_not_in_quote")],
+        record={"material": "Stein"},
+    )
+    prop_links = unified._links(prop_work, 0, prop_passages, ())
+    assert len(prop_links) == 1
+    assert prop_links[0]["kind"] == "proposal"
+    assert prop_links[0]["reason"] == "value_not_in_quote"
+    assert prop_links[0]["support"] == "supporting"
+
+    # #10: stop firing inside _extract_entry when a multi-window entry has queued windows
+    # MUST increment out.failed += 1 (even if replies is empty!) and set deadline_stopped=True!
+    src_stop = evidence(
+        "1. Adorf. Material: Bronze.",
+        "2. Bdorf. Material: Eisen. " + ("detail " * 300) + " Note: end.",
+    )
+    stop_now = False
+    model = Model(src_stop)
+
+    def stop_on_second_entry(system: str, user: str, out_schema: dict):
+        nonlocal stop_now
+        res = model(system, user, out_schema)
+        if not system.startswith("You find") and not system.startswith("You list") and "Adorf" in user:
+            # Stop right after Entry 0 finishes, BEFORE Entry 1 runs window 0 (`replies == []`!)
+            stop_now = True
+        return res
+
+    # Also check stop before Entry 1 starts window 0 (`guarded` omits unstarted Entry 1 -> deadline_stopped=True)
+    partial = unified.extract(
+        None, src_stop, request(SCHEMA, entry_version=13, input_tokens=512),
+        as_router(CountingChat(stop_on_second_entry)),
+        counter=WordCounter(), chunks=2, should_stop=lambda: stop_now,
+    )
+    assert len(partial["records"]) == 1
+    assert partial["completeness"]["processing"] is False
+    assert any(i["code"] == "deadline_partial" for i in partial["issues"])
+
+    # Verify stop mid-entry (window 0 done, window 1 skipped -> `out.failed += 1` + `deadline_stopped=True`)
+    stop_mid = False
+
+    def stop_mid_window(system: str, user: str, out_schema: dict):
+        nonlocal stop_mid
+        res = model(system, user, out_schema)
+        if not system.startswith("You find") and not system.startswith("You list") and "Bdorf" in user:
+            stop_mid = True
+        return res
+
+    partial_mid = unified.extract(
+        None, src_stop, request(SCHEMA, entry_version=13, input_tokens=512),
+        as_router(CountingChat(stop_mid_window)),
+        counter=WordCounter(), chunks=2, should_stop=lambda: stop_mid,
+    )
+    assert partial_mid["completeness"]["processing"] is False
+    assert partial_mid["processing"]["entries"]["failed"] >= 1
+    assert any(i["code"] == "deadline_partial" for i in partial_mid["issues"])
+
+
+def test_round6_numeric_date_time_boundaries_excluded_table_and_map_failure_completeness():
+    schema = {
+        "recordDescription": "Strict numeric and discovery completeness",
+        "schemaNodes": [
+            {"id": "rid", "name": "row_id", "type": "string"},
+            {"id": "amt", "name": "amount", "type": "number"},
+        ],
+    }
+    # #8: Numeric 12 must NEVER match inside "12-03-2026", "12/03/2026", or "12:30"!
+    t_num = _row_table_passage("p1_s0", 1, 0, [
+        ["Row ID", "Amount"],
+        ["R1", "12-03-2026"],
+        ["R2", "12/03/2026"],
+        ["R3", "12:30"],
+        ["R4", "Net: 12"],
+    ])
+    ev_num = Evidence(run_id="r-num6", generation="g1", digest="d1", source_name="n6.pdf", page_count=1, passages=(t_num,))
+    an_num = unified.discovery.extract_regular_tables(ev_num)
+    assert an_num is not None
+    cseg = {id(c): t_num.id for r in an_num.raw_rows for p in r.parts for c in p.cells}
+    texts = {t_num.id: t_num.text}
+    col_map = {("row_id",): [0], ("amount",): [1]}
+    n_amt = unified.Node.model_validate(schema["schemaNodes"][1])
+
+    assert unified._match_leaf_in_row(12, n_amt, ("amount",), an_num.raw_rows[0], cseg, col_map, texts) is None
+    assert unified._match_leaf_in_row(12, n_amt, ("amount",), an_num.raw_rows[1], cseg, col_map, texts) is None
+    assert unified._match_leaf_in_row(12, n_amt, ("amount",), an_num.raw_rows[2], cseg, col_map, texts) is None
+    assert unified._match_leaf_in_row(12, n_amt, ("amount",), an_num.raw_rows[3], cseg, col_map, texts) is not None
+
+    # #7: Excluded non-empty candidate table group sets discovery_complete=False + excluded_table_groups issue!
+    t_matched = _row_table_passage("p1_s0", 1, 0, [["Row ID", "Amount"], ["R1", "10"]])
+    t_excluded = _row_table_passage("p1_s1", 1, 1, [["Codice", "Importo"], ["C1", "20"]])
+    ev_excl = Evidence(run_id="r-excl", generation="g1", digest="d1", source_name="ex.pdf", page_count=1,
+                       passages=(t_matched, t_excluded))
+
+    def ask_excl(system: str, user: str, out_schema: dict):
+        if system.startswith("You extract structured records from consecutive rows"):
+            return {"rows": [{"__row_idx__": 0, "row_id": "R1", "amount": 10.0}]}
+        raise AssertionError(f"Unexpected prompt: {system[:80]}")
+
+    res_excl, _ = extract(ev_excl, ask_excl, schema=schema, entry_version=13, row_blocks="auto")
+    assert res_excl["completeness"]["boundaries"] is False
+    assert any(i["code"] == "excluded_table_groups" for i in res_excl["issues"])
+
+    # Gate 2 Reviewer 2: Failed _map_table_columns call sets processing.discovery.failed >= 1 & complete=False!
+    t_unmapped = _row_table_passage("p1_s0", 1, 0, [["Identifier", "Total"], ["R1", "10"]])
+    ev_map_fail = Evidence(run_id="r-mf", generation="g1", digest="d1", source_name="mf.pdf", page_count=1,
+                           passages=(t_unmapped,))
+
+    def ask_map_fail(system: str, user: str, out_schema: dict):
+        if "Map the columns" in system:
+            return None  # mapping call fails!
+        if system.startswith("You extract structured records from consecutive rows"):
+            return {"rows": [{"__row_idx__": 0, "row_id": "R1", "amount": 10.0}]}
+        if system.startswith("You extract structured data from one record"):
+            return {"row_id": candidate("R1", "R1"), "amount": candidate(10.0, "10")}
+        raise AssertionError(f"Unexpected prompt: {system[:80]}")
+
+    res_mf, _ = extract(ev_map_fail, ask_map_fail, schema=schema, entry_version=13, row_blocks="auto")
+    assert res_mf["processing"]["discovery"]["failed"] >= 1
+    assert res_mf["completeness"]["processing"] is False
+    assert res_mf["completeness"]["boundaries"] is False
+    assert res_mf["complete"] is False
+    assert any(i["code"] == "table_mapping_failed" for i in res_mf["issues"])
+
+
+def test_round7_bool_enum_verbatim_boundaries_mapping_null_required_keys_and_stop_before_arbitration():
+    schema = {
+        "recordDescription": "Round 7 strict checks",
+        "schemaNodes": [
+            {"id": "act", "name": "active", "type": "boolean"},
+            {"id": "sts", "name": "status", "type": "string", "allowedValues": ["OPEN", "CLOSED"]},
+            {"id": "vnd", "name": "code", "type": "verbatim-string"},
+        ],
+    }
+    tbl = _row_table_passage("p1_s0", 1, 0, [
+        ["Active", "Status", "Code"],
+        ["[x] No", "Not OPEN", "-12"],
+        ["[ ] Yes", "non-OPEN", "12.50"],
+    ])
+    ev = Evidence(run_id="r-r7", generation="g1", digest="d1", source_name="r7.pdf", page_count=1, passages=(tbl,))
+    an = unified.discovery.extract_regular_tables(ev)
+    assert an is not None
+    cseg = {id(c): tbl.id for r in an.raw_rows for p in r.parts for c in p.cells}
+    texts = {tbl.id: tbl.text}
+    col_map = {("active",): [0], ("status",): [1], ("code",): [2]}
+    n_act = unified.Node.model_validate(schema["schemaNodes"][0])
+    n_sts = unified.Node.model_validate(schema["schemaNodes"][1])
+    n_vnd = unified.Node.model_validate(schema["schemaNodes"][2])
+
+    # #6: Contradictory checkbox + word ("[x] No", "[ ] Yes") MUST reject BOTH True and False!
+    assert unified._match_leaf_in_row(True, n_act, ("active",), an.raw_rows[0], cseg, col_map, texts) is None
+    assert unified._match_leaf_in_row(False, n_act, ("active",), an.raw_rows[0], cseg, col_map, texts) is None
+    assert unified._match_leaf_in_row(True, n_act, ("active",), an.raw_rows[1], cseg, col_map, texts) is None
+    assert unified._match_leaf_in_row(False, n_act, ("active",), an.raw_rows[1], cseg, col_map, texts) is None
+
+    # #6: Enum negation prefixes ("Not OPEN", "non-OPEN") MUST reject "OPEN"!
+    assert unified._match_leaf_in_row("OPEN", n_sts, ("status",), an.raw_rows[0], cseg, col_map, texts) is None
+    assert unified._match_leaf_in_row("OPEN", n_sts, ("status",), an.raw_rows[1], cseg, col_map, texts) is None
+
+    # #6: Numeric-token verbatim-string "12" MUST NOT match inside "-12", "12.50", "12-03-2026", "12/03/2026", "12:30"!
+    assert unified._match_leaf_in_row("12", n_vnd, ("code",), an.raw_rows[0], cseg, col_map, texts) is None
+    assert unified._match_leaf_in_row("12", n_vnd, ("code",), an.raw_rows[1], cseg, col_map, texts) is None
+    tbl_dt = _row_table_passage("p1_s1", 1, 1, [
+        ["Code"],
+        ["12-03-2026"],
+        ["12/03/2026"],
+        ["12:30"],
+        ["Net: 12"],
+    ])
+    an_dt = unified.discovery.extract_regular_tables(
+        Evidence(run_id="r-vdt", generation="g1", digest="d1", source_name="v.pdf", page_count=1, passages=(tbl_dt,)),
+    )
+    assert an_dt is not None
+    cseg_dt = {id(c): tbl_dt.id for r in an_dt.raw_rows for p in r.parts for c in p.cells}
+    texts_dt = {tbl_dt.id: tbl_dt.text}
+    col_map_dt = {("code",): [0]}
+    assert unified._match_leaf_in_row("12", n_vnd, ("code",), an_dt.raw_rows[0], cseg_dt, col_map_dt, texts_dt) is None
+    assert unified._match_leaf_in_row("12", n_vnd, ("code",), an_dt.raw_rows[1], cseg_dt, col_map_dt, texts_dt) is None
+    assert unified._match_leaf_in_row("03", n_vnd, ("code",), an_dt.raw_rows[1], cseg_dt, col_map_dt, texts_dt) is None
+    assert unified._match_leaf_in_row("12", n_vnd, ("code",), an_dt.raw_rows[2], cseg_dt, col_map_dt, texts_dt) is None
+    assert unified._match_leaf_in_row("12-03-2026", n_vnd, ("code",), an_dt.raw_rows[0], cseg_dt, col_map_dt, texts_dt)[1] == "literal"
+    assert unified._match_leaf_in_row("12", n_vnd, ("code",), an_dt.raw_rows[3], cseg_dt, col_map_dt, texts_dt)[1] == "literal"
+
+    # #13: _map_table_columns with key_columns=None MUST fail mapping (map_failed=1);
+    # batch row dict omitting required column "amount" MUST fail validation and trigger split!
+    row_schema = {
+        "recordDescription": "Items",
+        "schemaNodes": [
+            {"id": "rid", "name": "row_id", "type": "string"},
+            {"id": "amt", "name": "amount", "type": "number"},
+        ],
+    }
+    t_req = _row_table_passage("p1_s0", 1, 0, [["Identifier", "Total"], ["R1", "10"], ["R2", "20"]])
+    ev_req = Evidence(run_id="r-req", generation="g1", digest="d1", source_name="rq.pdf", page_count=1, passages=(t_req,))
+    split_calls = 0
+
+    def ask_req(system: str, user: str, out_schema: dict):
+        nonlocal split_calls
+        if "Map the columns" in system:
+            return {"columns": {"row_id": ["C0"], "amount": ["C1"]}, "key_columns": None}
+        if system.startswith("You extract structured records from consecutive rows"):
+            split_calls += 1
+            if "[R0]" in user and "[R1]" in user:
+                return {"rows": [{"__row_idx__": 0, "row_id": "R1"}, {"__row_idx__": 1, "row_id": "R2", "amount": 20.0}]}
+            if "[R0]" in user:
+                return {"rows": [{"__row_idx__": 0, "row_id": "R1", "amount": 10.0}]}
+            return {"rows": [{"__row_idx__": 1, "row_id": "R2", "amount": 20.0}]}
+        return {"row_id": candidate("R1", "R1"), "amount": candidate(10.0, "10")}
+
+    res_req, _ = extract(ev_req, ask_req, schema=row_schema, entry_version=13, row_blocks="auto")
+    assert split_calls == 3  # parent omitted required "amount" -> split into [R0] and [R1]!
+    assert res_req["processing"]["discovery"]["failed"] >= 1
+    assert any(i["code"] == "table_mapping_failed" for i in res_req["issues"])
+
+    # #15: should_stop() checked before Catalog arbitration (_settle) avoids extra arbitration LLM calls!
+    arb_src = evidence("1. Adorf. Material: Bronze. " + ("Text " * 700) + " Material: Iron.")
+    arb_stop = False
+    arb_model = Model(arb_src)
+
+    def ask_no_arb(system: str, user: str, out_schema: dict):
+        nonlocal arb_stop
+        if system.startswith("Several candidate values"):
+            raise AssertionError("Arbitration call must not run after should_stop() is True!")
+        res = arb_model(system, user, out_schema)
+        if not system.startswith("You find") and not system.startswith("You list") and "Iron" in user:
+            arb_stop = True
+        return res
+
+    res_arb = unified.extract(
+        None, arb_src, request(SCHEMA, entry_version=13, input_tokens=512),
+        as_router(CountingChat(ask_no_arb)), counter=WordCounter(), should_stop=lambda: arb_stop,
+    )
+    assert res_arb["completeness"]["processing"] is False
+    assert any(i["code"] == "deadline_partial" for i in res_arb["issues"])

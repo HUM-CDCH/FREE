@@ -342,3 +342,292 @@ def test_legacy_selection_without_document_overflow_keeps_original_bounded_reser
     assert legacy["minimum_reply_tokens"] > legacy["max_tokens"]
     assert batched["minimum_reply_tokens"] == batched["max_tokens"]
     assert batched["max_tokens"] >= 4096
+
+
+def test_section_localization_reduces_calls_and_reports_honest_partial_coverage_while_falling_back_on_null():
+    from dataclasses import replace
+
+    schema = {
+        "recordScope": "document",
+        "recordDescription": "Corporate filing",
+        "schemaNodes": [
+            {"id": "t0", "name": "revenue_summary", "type": "string",
+             "description": "revenue " * 900 + "annual sales"},
+            {"id": "t1", "name": "revenue_tax", "type": "string",
+             "description": "taxation " * 900 + "corporate tax"},
+            {"id": "g0", "name": "governance_board", "type": "string",
+             "description": "directors " * 900 + "board chairperson"},
+            {"id": "g1", "name": "governance_audit", "type": "string",
+             "description": "auditor " * 900 + "external audit"},
+        ],
+    }
+    p_rev = replace(passages(["Financial Revenue & Tax\nAnnual sales 120M; corporate tax 18M. " + "pad " * 1500])[0],
+                    label="SectionHeader", page=1, index=0, id="p1_s0")
+    p_gov = replace(passages(["Governance & Board\nBoard chairperson Alice; external audit clean. " + "pad " * 1500])[0],
+                    label="SectionHeader", page=2, index=0, id="p2_s0")
+    p_misc = replace(passages(["Appendix Notes\nUnrelated glossary terms. " + "pad " * 1500])[0],
+                     label="SectionHeader", page=3, index=0, id="p3_s0")
+    doc = evidence([p_rev, p_gov, p_misc])
+
+    def localized_answer(system, user, output):
+        out = {}
+        for k in output["properties"]:
+            if k == "revenue_summary" and "Annual sales 120M" in user:
+                out[k] = "120M"
+            elif k == "revenue_tax" and "corporate tax 18M" in user:
+                out[k] = "18M"
+            elif k == "governance_board" and "Board chairperson Alice" in user:
+                out[k] = "Alice"
+            elif k == "governance_audit" and "external audit clean" in user:
+                out[k] = "clean"
+            else:
+                out[k] = None
+        return out
+
+    # Without localization: 2 batches * 3 contexts = 6 record calls.
+    res_full, calls_full, _ = read(
+        schema, localized_answer, source=doc, client=Instruction,
+        settings={"grounding": "off", "document_overflow": "batches", "batches_version": 2},
+    )
+    assert len(calls_full) == 6
+    assert res_full["completion"]["source_coverage"] == "attempted"
+
+    # Without allow_partial_localization: field_localization="sections" orders localized contexts first
+    # while reading all contexts to preserve complete product source coverage.
+    res_loc_full, calls_loc_full, _ = read(
+        schema, localized_answer, source=doc, client=Instruction,
+        settings={"grounding": "off", "document_overflow": "batches", "batches_version": 2,
+                  "field_localization": "sections"},
+    )
+    assert len(calls_loc_full) == 6
+    assert res_loc_full["records"] == res_full["records"]
+    assert res_loc_full["completion"]["source_coverage"] == "attempted"
+    assert res_loc_full["completion"]["processing"] is True
+    assert processing_complete(res_loc_full)
+
+    # With allow_partial_localization=True: each batch reads only its matching context (2 record calls),
+    # and honestly marks source_coverage="partial", processing=False, processing_complete=False, and localized_source_coverage.
+    res_loc, calls_loc, _ = read(
+        schema, localized_answer, source=doc, client=Instruction,
+        settings={"grounding": "off", "document_overflow": "batches", "batches_version": 2,
+                  "field_localization": "sections", "allow_partial_localization": True},
+    )
+    assert len(calls_loc) == 2
+    assert res_loc["records"] == res_full["records"]
+    assert res_loc["completion"]["source_coverage"] == "partial"
+    assert res_loc["completion"]["processing"] is False
+    assert not processing_complete(res_loc)
+    assert any(i["code"] == "localized_source_coverage" for i in res_loc["issues"])
+
+    # Fallback check 1: when localized context returns all-null for a batch, fall back to remaining contexts!
+    def hidden_in_appendix(system, user, output):
+        out = {}
+        for k in output["properties"]:
+            if k == "governance_board" and "Board chairperson Alice" in user:
+                out[k] = "Alice"
+            elif k == "governance_audit" and "external audit clean" in user:
+                out[k] = "clean"
+            elif k == "revenue_summary" and "Unrelated glossary" in user:
+                out[k] = "FoundInAppendix"
+            else:
+                out[k] = None
+        return out
+
+    res_fb, calls_fb, _ = read(
+        schema, hidden_in_appendix, source=doc, client=Instruction,
+        settings={"grounding": "off", "document_overflow": "batches", "batches_version": 2,
+                  "field_localization": "sections", "allow_partial_localization": True},
+    )
+    assert res_fb["records"][0]["revenue_summary"] == "FoundInAppendix"
+    assert res_fb["records"][0]["governance_board"] == "Alice"
+    assert len(calls_fb) == 4  # 3 calls for revenue batch (1 localized + 2 fallback), 1 for governance batch
+
+    # Fallback check 2 (#13): if even ONE scalar field in the batch remains None after localized Phase 1,
+    # fall back to remaining contexts so partially-populated batches never drop late values.
+    def split_revenue_fields(system, user, output):
+        out = {}
+        for k in output["properties"]:
+            if k == "revenue_summary" and "Annual sales 120M" in user:
+                out[k] = "120M"
+            elif k == "revenue_tax" and "Unrelated glossary" in user:
+                out[k] = "LateTax18M"
+            elif k == "governance_board" and "Board chairperson Alice" in user:
+                out[k] = "Alice"
+            elif k == "governance_audit" and "external audit clean" in user:
+                out[k] = "clean"
+            else:
+                out[k] = None
+        return out
+
+    res_partial_fb, calls_partial_fb, _ = read(
+        schema, split_revenue_fields, source=doc, client=Instruction,
+        settings={"grounding": "off", "document_overflow": "batches", "batches_version": 2,
+                  "field_localization": "sections", "allow_partial_localization": True},
+    )
+    assert res_partial_fb["records"][0]["revenue_summary"] == "120M"
+    assert res_partial_fb["records"][0]["revenue_tax"] == "LateTax18M"
+    assert len(calls_partial_fb) == 4
+
+
+def test_p3_document_root_runs_contexts_and_halves_concurrently_with_localization_barrier_and_linear_on_context(monkeypatch):
+    import threading
+    import time
+    from kei_exp.kie.extract import article
+    from kei_exp.kie.extract.llm import OpenAIChat, Reply
+    from kei_exp.kie.extract.run import ExtractRequest, dispatch
+
+    class _InstrChat(CountingChat, OpenAIChat):
+        def __init__(self, script):
+            CountingChat.__init__(self, script)
+
+    # 1) Multi-context concurrency + chunks=1 vs chunks=4 parity + O(N) assemble_document
+    schema = {
+        "recordDescription": "Expedition",
+        "recordScope": "document",
+        "schemaNodes": [
+            {"id": "site", "name": "site", "type": "string"},
+            {"id": "year", "name": "year", "type": "integer"},
+            {"id": "note", "name": "note", "type": "string"},
+        ],
+    }
+    doc = evidence([
+        *passages(["Site: Hill " + ("word " * 3500)], page=1),
+        *passages(["Year: 1827 " + ("word " * 3500)], page=2),
+        *passages(["Note: Copper " + ("word " * 3500)], page=3),
+    ])
+    req = ExtractRequest.model_validate({
+        "schema": schema,
+        "options": {"strategy": "article", "article": {"context": "bounded", "context_tokens": 8192, "grounding": "off"}},
+    })
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def make_reply(*, delayed: bool):
+        def _reply(system, user, spec):
+            nonlocal active, peak
+            if "Resolve the relationships" in system:
+                return {}
+            if delayed:
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    time.sleep(0.05 if "Hill" in user else 0.01)
+                finally:
+                    with lock:
+                        active -= 1
+            if "Hill" in user:
+                return {"site": "Hill", "year": None, "note": None}
+            if "1827" in user:
+                return {"site": None, "year": 1827, "note": None}
+            return {"site": None, "year": None, "note": "Copper"}
+        return _reply
+
+    c1 = WordCounter()
+    c1.context_tokens = 8192
+    res1 = dispatch(None, doc, req, _InstrChat(make_reply(delayed=False)), counter={"fields": c1, "reasoning": c1}, chunks=1)
+
+    c4 = WordCounter()
+    c4.context_tokens = 8192
+    assemble_calls = 0
+    orig_assemble = article.assemble_document
+
+    def counted_assemble(*a, **kw):
+        nonlocal assemble_calls
+        assemble_calls += 1
+        return orig_assemble(*a, **kw)
+
+    monkeypatch.setattr(article, "assemble_document", counted_assemble)
+    res4 = dispatch(None, doc, req, _InstrChat(make_reply(delayed=True)), counter={"fields": c4, "reasoning": c4}, chunks=4)
+    monkeypatch.setattr(article, "assemble_document", orig_assemble)
+
+    assert peak >= 2
+    assert res1["records"] == res4["records"] == [{"site": "Hill", "year": 1827, "note": "Copper"}]
+    assert res1["fingerprint"] == res4["fingerprint"]
+    assert res1["calls"] == res4["calls"]
+    assert assemble_calls <= 6
+
+    # 2) Concurrent halves() recovery when full context truncates
+    halves_doc = evidence([*passages(["Site: Hill", "Year: 1827"], page=1)])
+    halves_req = ExtractRequest.model_validate({
+        "schema": schema,
+        "options": {"strategy": "article", "article": {"grounding": "off"}},
+    })
+    half_active = 0
+    half_peak = 0
+
+    def halves_reply(system, user, spec):
+        nonlocal half_active, half_peak
+        if "Site: Hill" in user and "Year: 1827" in user:
+            return Reply('{"site": "Hi', 20, 50, "length", 0.01)
+        with lock:
+            half_active += 1
+            half_peak = max(half_peak, half_active)
+        try:
+            time.sleep(0.04)
+        finally:
+            with lock:
+                half_active -= 1
+        if "Site: Hill" in user:
+            return {"site": "Hill", "year": None, "note": None}
+        return {"site": None, "year": 1827, "note": None}
+
+    res_halves = dispatch(
+        None, halves_doc, halves_req, _InstrChat(halves_reply),
+        counter={"fields": WordCounter(), "reasoning": WordCounter()}, chunks=2,
+    )
+    assert half_peak == 2
+    assert res_halves["records"] == [{"site": "Hill", "year": 1827, "note": None}]
+
+    # 3) Localization strong-hit barrier: extra indices must NOT run while strong indices are in-flight
+    from dataclasses import replace as _replace
+    p_rev = _replace(
+        passages(["Financial Revenue\nAnnual sales 120M " + ("pad " * 1500)])[0],
+        label="SectionHeader", page=1, index=0, id="p1_s0",
+    )
+    p_gov = _replace(
+        passages(["Governance Board\nBoard chairperson Alice " + ("pad " * 1500)])[0],
+        label="SectionHeader", page=2, index=0, id="p2_s0",
+    )
+    p_misc = _replace(
+        passages(["Appendix Notes\nUnrelated glossary terms " + ("pad " * 1500)])[0],
+        label="SectionHeader", page=3, index=0, id="p3_s0",
+    )
+    loc_doc = evidence([p_rev, p_gov, p_misc])
+    loc_schema = {
+        "recordDescription": "Financial summary",
+        "recordScope": "document",
+        "schemaNodes": [
+            {"id": "rev", "name": "revenue", "type": "string", "description": "revenue " * 1600 + "annual sales"},
+            {"id": "gov", "name": "governance", "type": "string", "description": "governance " * 1600 + "board chairperson"},
+        ],
+    }
+    loc_req = ExtractRequest.model_validate({
+        "schema": loc_schema,
+        "options": {"strategy": "article", "article": {
+            "grounding": "off", "document_overflow": "batches", "batches_version": 2,
+            "field_localization": "sections", "allow_partial_localization": True,
+        }},
+    })
+    seen_appendix = False
+
+    def loc_reply(system, user, spec):
+        nonlocal seen_appendix
+        if "Unrelated glossary" in user:
+            seen_appendix = True
+        out = {}
+        for k in spec["properties"]:
+            if k == "revenue" and "Annual sales 120M" in user:
+                out[k] = "120M"
+            elif k == "governance" and "Board chairperson Alice" in user:
+                out[k] = "Alice"
+            else:
+                out[k] = None
+        return out
+
+    c_loc = WordCounter()
+    c_loc.context_tokens = 8192
+    res_loc = dispatch(None, loc_doc, loc_req, _InstrChat(loc_reply), counter={"fields": c_loc, "reasoning": c_loc}, chunks=4)
+    assert res_loc["records"] == [{"revenue": "120M", "governance": "Alice"}]
+    assert not seen_appendix

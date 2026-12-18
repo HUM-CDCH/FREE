@@ -154,3 +154,67 @@ def test_record_identity_round_trips_and_exposes_identity_node(field_type):
 def test_invalid_record_identity_declarations_are_refused(nodes, reason):
     with pytest.raises(ValidationError, match=reason):
         Schema.model_validate({"recordDescription": "x", "schemaNodes": nodes})
+
+
+def test_zero_false_and_blank_string_fidelity_across_conform_typed_and_leaves():
+    from kei_exp.kie.extract.schema import typed, typed_reading
+    from kei_exp.kie.extract.stages import leaves
+
+    schema = Schema.model_validate({
+        "recordDescription": "Form values",
+        "schemaNodes": [
+            {"id": "count", "name": "count", "type": "integer"},
+            {"id": "amount", "name": "amount", "type": "number"},
+            {"id": "exempt", "name": "exempt", "type": "boolean"},
+            {"id": "blank", "name": "blank", "type": "string"},
+            {"id": "notes", "name": "notes", "type": "array", "itemType": "string"},
+            {"id": "nums", "name": "nums", "type": "array", "itemType": "number"},
+        ],
+    })
+    raw = {"count": 0, "amount": 0.0, "exempt": False, "blank": "   ", "notes": ["", "ok"], "nums": [0, 0.0]}
+    conformed = conform(raw, schema.nodes)
+    assert conformed == {"count": 0, "amount": 0.0, "exempt": False, "blank": None, "notes": ["ok"], "nums": [0, 0.0]}
+    validated, invalid = typed_reading(raw, schema.nodes)
+    assert not invalid and validated == conformed
+    assert typed(0, schema.nodes[0]) and typed(0.0, schema.nodes[1]) and typed(False, schema.nodes[2])
+    assert not typed(False, schema.nodes[0]) and not typed(0, schema.nodes[2])
+    assert list(leaves(validated)) == [
+        (("count",), 0), (("amount",), 0.0), (("notes", 0), "ok"), (("nums", 0), 0), (("nums", 1), 0.0)
+    ]
+
+
+def test_schema_constraints_notes_and_field_type_tokens_strict_json():
+    from kei_exp.kie.extract.llm import _plain
+    from kei_exp.kie.extract.schema import FIELD_TYPE_TOKENS
+
+    assert {"string", "verbatim-string", "date", "number", "integer", "boolean", "object", "array"} <= FIELD_TYPE_TOKENS
+    schema = Schema.model_validate({
+        "recordDescription": "Dense form constraints",
+        "schemaNodes": [
+            {"id": "f1", "name": "filing_date", "type": "date", "description": "Format: date (YYYY-MM-DD)."},
+            {"id": "f2", "name": "tax_amount", "type": "number", "description": "Range: >= 0 and <= 100000."},
+            {"id": "f3", "name": "tier", "type": "integer", "description": "Allowed values: 0, 1, 2; null if unsupported."},
+            {"id": "f4", "name": "valid_enum", "type": "string", "allowedValues": ["yes", "no"]},
+        ],
+    })
+    assert [line for line in notes(schema.record_nodes)] == [
+        "- filing_date: Format: date (YYYY-MM-DD).",
+        "- tax_amount: Range: >= 0 and <= 100000.",
+        "- tier: Allowed values: 0, 1, 2; null if unsupported.",
+        "- valid_enum: Allowed labels: 'yes', 'no'; null if unsupported.",
+    ]
+    strict_schema = _plain(json_schema(schema.record_nodes))
+    assert "x-free-type" not in str(strict_schema)
+    assert strict_schema["additionalProperties"] is False
+
+    from kei_exp.kie.extract.schema import describe
+    arr_schema = Schema.model_validate({
+        "recordDescription": "Items",
+        "schemaNodes": [
+            {"id": "items", "name": "items", "type": "array", "children": [
+                {"id": "c", "name": "checked", "type": "boolean"},
+            ]},
+        ],
+    })
+    assert describe(arr_schema.record_nodes, ("items", 0, "checked")) == "items.checked"
+    assert describe(arr_schema.record_nodes, ("items", 1, "checked"), include_indices=True) == "items[1].checked"

@@ -4,16 +4,19 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import replace
+from decimal import Decimal, InvalidOperation
 from itertools import groupby
 
+from kei_exp.kie.extract import derived, discovery
 from kei_exp.kie.extract.calls import complete
 from kei_exp.kie.extract.contexts import HEADINGS
-from kei_exp.kie.extract import derived
 from kei_exp.kie.extract.durable import NeedsCall
-from kei_exp.kie.extract.locate import _bounded, _whole_number
-from kei_exp.kie.extract.schema import evidence_policy, json_schema, notes
+from kei_exp.kie.extract.locate import _bounded, _whole_number, normalise
+from kei_exp.kie.extract.method import stop_requested
+from kei_exp.kie.extract.rendering import _bands_overlap, _is_form_band_candidate, spatial_source
+from kei_exp.kie.extract.schema import conform, evidence_policy, json_schema, notes
 from kei_exp.kie.extract.source_tools import SourceTools, boundary
-from kei_exp.kie.extract.stages import DOCUMENT, GUARDRAIL, Issue, Link, record_request, validated_reading
+from kei_exp.kie.extract.stages import DOCUMENT, GUARDRAIL, SPATIAL_FORM_GUIDANCE, Issue, Link, record_request, validated_reading
 from kei_exp.kie.extract.token_lineage import CapturedAnswer, Reading, scalar_leaves
 
 ROWS = "@rows"
@@ -303,11 +306,89 @@ def select_pointer(value, tools, row_ids, *, raw=False, offered=None, allow_long
     return finalize(selected)
 
 
-def render_block(i, p, *, cells=False):
+def render_block(i, p, *, cells=False, spatial_forms=False):
     addresses = ""
     if cells and p.table:
         addresses = " cells " + " ".join(f"{c.cell_id}[{c.start}:{c.end}]" for c in p.table.cells)
-    return f"@{i} [page {p.page}, {p.label}{addresses}] {p.text}"
+    body_text = spatial_source([p]) if (spatial_forms and p.table is None) else p.text
+    return f"@{i} [page {p.page}, {p.label}{addresses}] {body_text}"
+
+
+def _render_spatial_body(offered, *, cells=False):
+    """Render offered passages with `spatial_source` band ordering across passages while preserving `@N` IDs."""
+    if not offered:
+        return ""
+    pages = []
+    for item in offered:
+        if pages and pages[-1][0] == item[1].page:
+            pages[-1][1].append(item)
+        else:
+            pages.append((item[1].page, [item]))
+    out = []
+    for _, page_items in pages:
+        short_run = []
+
+        def flush_short():
+            if not short_run:
+                return
+            bands = []
+            for idx_p in short_run:
+                _, p = idx_p
+                placed = False
+                for band in reversed(bands):
+                    if any(_bands_overlap(existing[1], p) for existing in band):
+                        band.append(idx_p)
+                        placed = True
+                        break
+                if not placed:
+                    bands.append([idx_p])
+            bands.sort(key=lambda b: (min(q.bbox_pt[1] for _, q in b), min(q.bbox_pt[0] for _, q in b)))
+            for band in bands:
+                ordered = sorted(band, key=lambda iq: (iq[1].bbox_pt[0], iq[1].page, iq[1].index))
+                out.append(" | ".join(render_block(idx, q, cells=cells, spatial_forms=True) for idx, q in ordered))
+            short_run.clear()
+
+        for idx, p in page_items:
+            if p.table is None and _is_form_band_candidate(p):
+                short_run.append((idx, p))
+            else:
+                flush_short()
+                out.append(render_block(idx, p, cells=cells, spatial_forms=(p.table is None)))
+        flush_short()
+    return "\n".join(out)
+
+
+_SUMMARY_ROW_RE = re.compile(
+    r"^(?:grand\s+total|sub[-\s]*total|total(?:\s+(?:due|amount|balance))?|amount\s+due|balance\s+due|net\s+total)\s*:?$",
+    re.IGNORECASE,
+)
+_SUMMARY_NUM_CELL_RE = re.compile(r"^[\s$€£¥+\-\u2212().,%\d]+$")
+
+
+def _trim_trailing_summary_rows(analysis):
+    """Strip trailing total/summary rows from `analysis.raw_rows` and return their passage IDs."""
+    rows = list(analysis.raw_rows)
+    summary_pids = set()
+    while rows:
+        last = rows[-1]
+        nonempty = [c.text.strip() for c in last.cells if c.text.strip()]
+        if not nonempty:
+            break
+        first_txt = nonempty[0]
+        rest_are_numeric_or_empty = all(
+            bool(_SUMMARY_NUM_CELL_RE.fullmatch(txt) and re.search(r"\d", txt))
+            for txt in nonempty[1:]
+        )
+        if _SUMMARY_ROW_RE.match(first_txt) and rest_are_numeric_or_empty:
+            summary_pids.update(part.passage.id for part in last.parts)
+            rows.pop()
+            continue
+        break
+    if not summary_pids:
+        return analysis, set()
+    if not rows:
+        return None, summary_pids
+    return replace(analysis, raw_rows=tuple(rows)), summary_pids
 
 
 class ArchiveWindows:
@@ -423,7 +504,7 @@ def source_preview(nodes, load_evidence, *, archive=(), allow_long_literal=False
     return project
 
 
-def materialize(answer, nodes, tools, row_ids, *, captured=None, origins=None, archive=(), allow_long_literal=False):
+def materialize(answer, nodes, tools, row_ids, *, captured=None, origins=None, archive=(), allow_long_literal=False, allow_rows=None):
     selections = {}
     def select(pointer, path):
         if not isinstance(pointer, str):
@@ -431,7 +512,7 @@ def materialize(answer, nodes, tools, row_ids, *, captured=None, origins=None, a
         selections[path] = selected = select_pointer(
             pointer, tools, row_ids, raw=shape(path) in archive, allow_long_literal=allow_long_literal)
         return selected["value"]
-    expanded = expand_selections(answer, json_schema(nodes), select, bool(row_ids), archive=archive)
+    expanded = expand_selections(answer, json_schema(nodes), select, bool(row_ids) if allow_rows is None else allow_rows, archive=archive)
     original = answer if captured is None else captured
     if isinstance(original, CapturedAnswer):
         expanded = Reading(expanded, {path: [original.source((origins or {}).get(path, path), value)]
@@ -668,30 +749,100 @@ def read_items(rows, shape, field, tools, joins, cuts, numbered, *, raw=False):
 
 
 def read_source_batch(evidence, schema, chat, counters, *, archive=(), premise_audit=None,
-                      value_only_prompt=False, allow_long_literal=False):
+                      value_only_prompt=False, allow_long_literal=False, row_blocks=False,
+                      spatial_forms=False, expand_reply=False, should_stop=None):
     """Plan independent bulk reads alongside the document root; keep determinate selections on their source revision."""
     calls = []
-    def refused(reason=None):
-        issues = [Issue("source_batch_fallback", reason, 0)] if reason else []
+    def refused(reason=None, code="source_batch_fallback"):
+        issues = [Issue(code, reason, 0)] if reason else []
         return None, [], {}, calls, issues
     if not evidence.passages or evidence.order_issues or any(p.text.strip() for p in evidence.withheld):
         return refused()
+    from kei_exp.kie.extract.scheduler import active_scheduler
+    scheduler = active_scheduler(chat)
+    if stop_requested(should_stop) and not (scheduler is not None and scheduler.has_cached_results):
+        return refused("Cooperative deadline reached before source_batch extraction.", "deadline_partial")
     nodes = schema.record_nodes
     generated = derived.derived_fields(nodes)
     if generated and getattr(getattr(chat, "runtime", None), "historical_source_masked", False):
         return refused("previously completed source was masked; a document-wide inference needs a full reread")
     # A calculation or synthesis may need premises in any part of the list.
     shapes = {} if generated else list_shapes(nodes)
-    tools = SourceTools(evidence) if shapes else None
-    rows = repeated_rows(evidence, tools) if shapes else []
-    row_ids = {i for i, p in rows}
+    def _get_tools():
+        return (
+            scheduler.memo(("source_tools", id(evidence)), lambda: SourceTools(evidence))
+            if scheduler is not None
+            else SourceTools(evidence)
+        )
+    tools = _get_tools() if shapes else None
+    rows = (
+        (
+            scheduler.memo(("repeated_rows", id(evidence)), lambda: repeated_rows(evidence, tools))
+            if scheduler is not None
+            else repeated_rows(evidence, tools)
+        )
+        if shapes
+        else []
+    )
+    array_tables = {}
+    table_shapes = {}
+    summary_table_pids = set()
+    if row_blocks and not generated and not rows:
+        table_shapes = table_list_shapes(nodes)
+        if table_shapes:
+            all_arr_children = [c for n in table_shapes.values() for c in (n.children or ())]
+            has_scalar_root = any(n.type != "array" for n in nodes)
+            groups = (
+                scheduler.memo(
+                    ("regular_table_groups", id(evidence), tuple(c.id for c in all_arr_children)),
+                    lambda: discovery.extract_regular_table_groups(evidence, schema_nodes=all_arr_children),
+                )
+                if scheduler is not None
+                else discovery.extract_regular_table_groups(evidence, schema_nodes=all_arr_children)
+            )
+            for grp in groups:
+                if len(table_shapes) == 1:
+                    target_arr = next(iter(table_shapes))
+                else:
+                    scored = [
+                        (discovery._schema_match_score(grp.table_passages, arr_node.children or ()), arr_name)
+                        for arr_name, arr_node in table_shapes.items()
+                    ]
+                    scored.sort(key=lambda item: item[0], reverse=True)
+                    best_score, target_arr = scored[0]
+                    if best_score[0] <= 0 or (len(scored) > 1 and scored[1][0] == best_score):
+                        continue
+                if has_scalar_root:
+                    trimmed_grp, s_pids = _trim_trailing_summary_rows(grp)
+                    if trimmed_grp is not None:
+                        array_tables.setdefault(target_arr, []).append(trimmed_grp)
+                        summary_table_pids.update(s_pids)
+                else:
+                    array_tables.setdefault(target_arr, []).append(grp)
+            for arr_name, grps in list(array_tables.items()):
+                arr_children = table_shapes[arr_name].children or ()
+                if discovery.has_interrupted_regular_tables(evidence, grps, schema_nodes=arr_children):
+                    del array_tables[arr_name]
+            if not array_tables:
+                table_shapes = {}
+    if array_tables:
+        table_ids = {p.id for grps in array_tables.values() for a in grps for p in a.table_passages} - summary_table_pids
+        row_ids = {i for i, p in enumerate(evidence.passages, 1) if p.id in table_ids}
+        if tools is None:
+            tools = _get_tools()
+    else:
+        row_ids = {i for i, p in rows}
     def render(i, p):
-        return render_block(i, p, cells=bool(archive))
+        return render_block(i, p, cells=bool(archive), spatial_forms=spatial_forms)
 
-    body = "\n".join(render(i, p) for i, p in enumerate(evidence.passages, 1) if i not in row_ids)
+    offered = [(i, p) for i, p in enumerate(evidence.passages, 1) if i not in row_ids]
+    body = _render_spatial_body(offered, cells=bool(archive)) if spatial_forms else "\n".join(render(i, p) for i, p in offered)
     request_schema = json_schema(nodes)
     body_prompt = BODY_PROMPT_V2 if value_only_prompt else BODY_PROMPT
-    instruction = "\n".join((body_prompt, f"Record: {schema.record_description}", *notes(nodes)))
+    instruction_parts = [body_prompt, f"Record: {schema.record_description}", *notes(nodes)]
+    if spatial_forms:
+        instruction_parts.append(SPATIAL_FORM_GUIDANCE)
+    instruction = "\n".join(instruction_parts)
     if archive:
         instruction += "\n" + archive_instruction(
             request_schema, archive, cells=any(p.table for p in evidence.passages), value_only_prompt=value_only_prompt)
@@ -711,6 +862,21 @@ def read_source_batch(evidence, schema, chat, counters, *, archive=(), premise_a
         for name in shapes:
             original = request_schema["properties"][name]
             request_schema["properties"][name] = {"anyOf": [original, {"const": ROWS, "type": "string"}]}
+    elif array_tables:
+        previews = []
+        for arr_name, grps in array_tables.items():
+            for a in grps:
+                first_p, last_p = a.table_passages[0], a.table_passages[-1]
+                hdr_preview = " | ".join(a.headers)
+                previews.append(f"{arr_name}: {first_p.id} through {last_p.id}, {len(a.raw_rows)} raw rows; Headers: {hdr_preview}")
+        body += "\nSeparately read table(s): " + " ; ".join(previews) + "."
+        instruction += ("\nOne separately read table may supply an entire requested array. Put the string \"@rows\" "
+                        "in that array field only if its values are the rows of its matching table. All other values must "
+                        "come from the supplied source. If the array has items outside that table, or you are unsure, "
+                        "return the ordinary array or null.")
+        for name in array_tables:
+            original = request_schema["properties"][name]
+            request_schema["properties"][name] = {"anyOf": [original, {"const": ROWS, "type": "string"}]}
     inputs = [("record", instruction, body, request_schema, None)]
     pick_schema = choice_schema(shapes)
     for start in range(0, len(rows), 24):
@@ -725,7 +891,10 @@ def read_source_batch(evidence, schema, chat, counters, *, archive=(), premise_a
                 + "\n".join(render(idx,p) for idx,p in chunk))
         inputs.append(("arbitration", LIST, text, pick_schema, chunk))
     # One bulk list needs only its marker beside scalar fields; give the root all remaining output space.
-    compact = rows and len(shapes) == 1 and all(n.type not in ("array", "object") or n.name in shapes for n in nodes)
+    compact = (rows and len(shapes) == 1 and all(n.type not in ("array", "object") or n.name in shapes for n in nodes)) or (
+        bool(array_tables) and len(array_tables) == 1
+        and all(n.type not in ("array", "object") or n.name in array_tables for n in nodes)
+    )
     root_reserve = 512 if compact else 4096
     planned = []
     for stage, system, user, output, chunk in inputs:
@@ -737,6 +906,20 @@ def read_source_batch(evidence, schema, chat, counters, *, archive=(), premise_a
         planned.append((stage, system, user, output, chunk, counter, available if chunk is None else 1024))
     answers, body_answer, waiting, failed = [], None, False, False
     for stage, system, user, output, chunk, counter, budget in planned:
+        is_cached = (
+            scheduler is not None
+            and scheduler.is_cached(
+                chat.for_stage(stage) if hasattr(chat, "for_stage") else chat,
+                stage=stage,
+                record=0,
+                system=system,
+                user=user,
+                schema=output,
+                max_tokens=budget,
+            )
+        )
+        if not is_cached and stop_requested(should_stop):
+            return refused("Cooperative deadline reached during source_batch extraction.", "deadline_partial")
         try:
             answer, attempts = complete(chat, stage=stage, record=0, system=system, user=user, schema=output,
                                         counter=counter, max_tokens=budget, minimum_reply_tokens=root_reserve if chunk is None else 1024,
@@ -758,7 +941,7 @@ def read_source_batch(evidence, schema, chat, counters, *, archive=(), premise_a
     if failed:
         return refused("a batch was not answered")
     if tools is None:
-        tools = SourceTools(evidence)
+        tools = _get_tools()
     try:
         answer, generated_links, origins, issues = body_answer, [], {}, []
         if generated:
@@ -770,7 +953,8 @@ def read_source_batch(evidence, schema, chat, counters, *, archive=(), premise_a
             answer, generated_links, origins = derived.checked_values(
                 body_answer, generated, schema, tools, chat, counters["reasoning"], calls, issues, item_fields, audit=premise_audit)
         root, links = materialize(answer, nodes, tools, row_ids, captured=body_answer, origins=origins,
-                                  archive=archive, allow_long_literal=allow_long_literal)
+                                  archive=archive, allow_long_literal=allow_long_literal,
+                                  allow_rows=bool(row_ids or array_tables))
         links.extend(generated_links)
         segments = {}
         if rows:
@@ -784,8 +968,805 @@ def read_source_batch(evidence, schema, chat, counters, *, archive=(), premise_a
             root[name], item_links, segments = read_items(rows, shapes[name], name, tools, joins, cuts, numbered,
                                                          raw=path in archive)
             links.extend(item_links)
-        check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counters["reasoning"], calls, links, issues,
-                           archive=archive, allow_long_literal=allow_long_literal)
+        elif array_tables:
+            selected = [name for name in array_tables if body_answer.get(name) == ROWS]
+            fallback_reason = None
+            if selected and set(selected) == set(array_tables):
+                for idx_name, name in enumerate(selected):
+                    try:
+                        arr_items, item_links, arr_segments = _read_table_row_blocks_batch(
+                            evidence, array_tables[name], table_shapes[name], name, schema, chat, counters, calls, issues,
+                            should_stop=should_stop,
+                        )
+                        root[name] = arr_items
+                        links.extend(item_links)
+                        segments.update(arr_segments)
+                    except TimeoutError as error:
+                        for unread_name in selected[idx_name:]:
+                            if root.get(unread_name) == ROWS:
+                                root[unread_name] = None
+                            issues.append(Issue("table_unread", f"Table for '{unread_name}' stopped before completion.", 0))
+                        issues.append(Issue("deadline_partial", str(error), 0))
+                        has_partial = idx_name > 0 or any(
+                            v is not None and v != [] for v in root.values()
+                        )
+                        if has_partial:
+                            return root, links, segments, calls, issues
+                        return None, [], {}, calls, issues
+                    except (ValueError, KeyError, TypeError, IndexError) as error:
+                        fallback_reason = str(error)
+                        break
+            else:
+                fallback_reason = "document did not assign '@rows' for every separately read table"
+
+            if fallback_reason is not None:
+                # Never leave an excluded table dropped from the body pass: reread with full tables included,
+                # or surface an explicit `table_unread` issue if the fallback body pass refuses.
+                fb_root, fb_links, fb_segments, fb_calls, fb_issues = read_source_batch(
+                    evidence, schema, chat, counters,
+                    archive=archive, premise_audit=premise_audit,
+                    value_only_prompt=value_only_prompt, allow_long_literal=allow_long_literal,
+                    row_blocks=False, spatial_forms=spatial_forms, expand_reply=expand_reply,
+                    should_stop=should_stop,
+                )
+                all_calls = [*calls, *fb_calls]
+                if fb_root is not None:
+                    return fb_root, fb_links, fb_segments, all_calls, [*issues, *fb_issues]
+                return None, [], {}, all_calls, [*fb_issues, Issue("table_unread", fallback_reason, 0)]
+
+            # #5: Recover any non-array scalar fields (e.g., invoice_id) that remained None because they were
+            # printed solely inside `@rows` table passages excluded from `body`. Costs 0 calls when all scalars matched.
+            scalar_nodes = [n for n in nodes if n.type != "array" and n.name not in generated]
+            def _has_none_leaf(val, node):
+                if val is None:
+                    return True
+                if node.type == "object" and isinstance(val, dict):
+                    return any(_has_none_leaf(val.get(c.name), c) for c in (node.children or ()))
+                return False
+            missing_scalar_nodes = [n for n in scalar_nodes if _has_none_leaf(root.get(n.name), n)]
+            if missing_scalar_nodes and row_ids and not stop_requested(should_stop):
+                excl_passages = [(i, p) for i, p in enumerate(evidence.passages, 1) if i in row_ids]
+                excl_body = "\n".join(render_block(i, p, cells=True, spatial_forms=False) for i, p in excl_passages)
+                rec_schema = json_schema(missing_scalar_nodes)
+                rec_inst = "\n".join([
+                    BODY_PROMPT_V2 if value_only_prompt else BODY_PROMPT,
+                    f"Record: {schema.record_description}",
+                    *notes(missing_scalar_nodes),
+                ])
+                if archive:
+                    rec_inst += "\n" + archive_instruction(
+                        rec_schema, archive, cells=True, value_only_prompt=value_only_prompt,
+                    )
+                fields_counter = counters["fields"]
+                rec_avail = fields_counter.context_tokens - fields_counter.request_tokens(rec_inst, excl_body, rec_schema)
+                if rec_avail >= 256 and not stop_requested(should_stop):
+                    rec_ans, rec_attempts = complete(
+                        chat, stage="record", record=0, system=rec_inst, user=excl_body, schema=rec_schema,
+                        counter=fields_counter, max_tokens=min(2048, rec_avail), minimum_reply_tokens=256,
+                        require_object=True, page=excl_passages[0][1].page,
+                    )
+                    calls.extend(rec_attempts)
+                    if rec_attempts[-1].ok and isinstance(rec_ans, dict):
+                        non_excl_ids = {i for i in range(1, len(evidence.passages) + 1) if i not in row_ids}
+                        rec_selections = {}
+                        def _rec_select(pointer, path):
+                            if not isinstance(pointer, str):
+                                raise ValueError("expected a source address")
+                            use_raw = shape(path) in archive or (pointer.startswith("@") and "/" in pointer.partition("|")[0])
+                            sel = select_pointer(
+                                pointer, tools, non_excl_ids,
+                                raw=use_raw, allow_long_literal=allow_long_literal,
+                            )
+                            if sel.get("cell") is None and sel.get("spans"):
+                                first_sp = sel["spans"][0]
+                                seg_p = tools.passages[tools.positions[first_sp["segment"]]]
+                                if seg_p.table and all(s["segment"] == seg_p.id for s in sel["spans"]):
+                                    matched_cells = [
+                                        c for c in seg_p.table.cells
+                                        if all(c.start <= s["start"] <= s["end"] <= c.end for s in sel["spans"])
+                                    ]
+                                    if len(matched_cells) == 1:
+                                        sel["cell"] = matched_cells[0]
+                            rec_selections[path] = sel
+                            return sel["value"]
+                        try:
+                            rec_expanded = expand_selections(rec_ans, rec_schema, _rec_select, False, archive=archive)
+                            rec_root, rec_issues = validated_reading(rec_expanded, missing_scalar_nodes, record=0)
+                            if not rec_issues:
+                                rec_scalars = dict(scalar_leaves(rec_root))
+                                def _merge_missing(target, rec_val, node, prefix=()):
+                                    if node.type == "object" and isinstance(rec_val, dict):
+                                        if target.get(node.name) is None:
+                                            target[node.name] = rec_val
+                                        elif isinstance(target.get(node.name), dict):
+                                            for ch in (node.children or ()):
+                                                _merge_missing(target[node.name], rec_val.get(ch.name), ch, (*prefix, node.name))
+                                    elif target.get(node.name) is None and rec_val is not None:
+                                        target[node.name] = rec_val
+                                        full_path = (*prefix, node.name)
+                                        if full_path in rec_selections and rec_scalars.get(full_path) == rec_selections[full_path]["value"]:
+                                            sel = rec_selections[full_path]
+                                            if sel.get("cell") is not None or not any(
+                                                tools.passages[tools.positions[s["segment"]]].table for s in sel["spans"]
+                                            ):
+                                                links.append(source_link(full_path, sel, tools, raw=full_path in archive))
+                                                if isinstance(root, Reading):
+                                                    root.sources.pop(full_path, None)
+                                for node in missing_scalar_nodes:
+                                    _merge_missing(root, rec_root.get(node.name), node)
+                                    # Also emit links for nested recovered leaves under an object node
+                                    if node.type == "object" and isinstance(root.get(node.name), dict):
+                                        for lpath, lval in scalar_leaves({node.name: rec_root.get(node.name)}):
+                                            if lpath in rec_selections and lval is not None and rec_scalars.get(lpath) == rec_selections[lpath]["value"]:
+                                                if not any(lnk.path == ("records", 0, *lpath) for lnk in links):
+                                                    sel = rec_selections[lpath]
+                                                    if sel.get("cell") is not None or not any(
+                                                        tools.passages[tools.positions[s["segment"]]].table for s in sel["spans"]
+                                                    ):
+                                                        links.append(source_link(lpath, sel, tools, raw=lpath in archive))
+                        except (ValueError, KeyError, TypeError, IndexError):
+                            pass
+        if stop_requested(should_stop):
+            issues.append(Issue("deadline_partial", "Cooperative deadline reached before missing-text arbitration.", 0))
+        else:
+            check_missing_text(root, nodes, body, schema, tools, row_ids, chat, counters["reasoning"], calls, links, issues,
+                               archive=archive, allow_long_literal=allow_long_literal)
         return root, links, segments, calls, issues
     except (ValueError, KeyError, TypeError, IndexError) as error:
         return refused(str(error))
+
+
+def table_list_shapes(nodes):
+    """Top-level object-array fields eligible for gated multi-column table row-block reading."""
+    return {
+        node.name: node
+        for node in nodes
+        if node.type == "array" and node.children and node.allowed_values is None
+    }
+
+
+def _read_table_row_blocks_batch(evidence, analyses, array_node, field_name, schema, chat, counters, calls, issues,
+                                 *, should_stop=None):
+    """Map columns, verify candidate cross-page splits, batch rows, and link every extracted cell."""
+    from kei_exp.kie.extract.unified import (
+        _clear_record_path,
+        _column_map_keys,
+        _deterministic_column_map,
+        _format_row_line,
+        _match_leaf_in_row,
+        _row_schema_leaves,
+        _validate_row_fields,
+        _walk_conformed_leaves,
+    )
+
+    if isinstance(analyses, discovery.RegularTableAnalysis):
+        analyses = [analyses]
+    item_nodes = array_node.children or []
+    leaves = _row_schema_leaves(item_nodes)
+    path_strs = _column_map_keys(leaves)
+
+    from kei_exp.kie.extract.scheduler import active_scheduler
+    scheduler = active_scheduler(chat)
+    needs_call_mode = getattr(chat, "runtime", None) is not None or scheduler is not None
+    stage_chat_fields = chat.for_stage("record") if hasattr(chat, "for_stage") else chat
+    stage_chat_reason = chat.for_stage("arbitration") if hasattr(chat, "for_stage") else chat
+
+    # Phase 1: Map columns concurrently across all table groups (`analyses`) via NeedsCall.
+    map_requests: list[tuple[int, object, dict, list[str], list[int], dict | None]] = []
+    map_results: dict[int, tuple[dict, list[Call]]] = {}
+    map_waiting = False
+    map_timeout: TimeoutError | None = None
+    for grp_idx, analysis in enumerate(analyses):
+        fallback_map, exact_1to1 = _deterministic_column_map(leaves, analysis.headers)
+        col_map = fallback_map
+        key_cols = [0]
+        if not (exact_1to1 and analysis.has_explicit_headers):
+            col_labels = [f"C{c}" for c in range(analysis.columns)]
+            field_lines = [
+                f"- {p_str} ({node.type}): {node.instruction_description or 'no description'}"
+                for (path, node), p_str in zip(leaves, path_strs, strict=True)
+            ]
+            header_line = " | ".join(f"C{c}: {hdr}" for c, hdr in enumerate(analysis.headers))
+            sample_lines = [_format_row_line(row, analysis.columns) for row in analysis.raw_rows[:3]]
+            map_sys = (
+                "Map the columns of a regular table to the schema fields of one row object.\n"
+                "For each field return its source column ID(s), or [] if absent.\n"
+                "In \"key_columns\", list the column ID(s) that hold each row's primary identifier."
+            )
+            if not analysis.has_explicit_headers:
+                map_sys += "\nAlso answer \"first_row_is_header\": true if [R0] is a column-header row, else false."
+            map_user = "\n".join([
+                f"Record: {schema.record_description} -> {field_name}",
+                "Item fields:", *field_lines,
+                f"\nTable headers: {header_line}",
+                *(["Sample rows:", *sample_lines] if sample_lines else ["(No data rows)"]),
+            ])
+            col_arr = {"type": "array", "items": {"type": "string", "enum": col_labels}}
+            props = {
+                "columns": {"type": "object", "properties": {p: col_arr for p in path_strs},
+                            "required": path_strs, "additionalProperties": False},
+                "key_columns": col_arr,
+            }
+            req = ["columns", "key_columns"]
+            if not analysis.has_explicit_headers:
+                props["first_row_is_header"] = {"type": "boolean"}
+                req.append("first_row_is_header")
+            map_schema = {"type": "object", "properties": props, "required": req, "additionalProperties": False}
+            fields_counter = counters["fields"]
+            avail = fields_counter.context_tokens - fields_counter.request_tokens(map_sys, map_user, map_schema)
+            if avail >= 256:
+                map_max = min(1024, avail)
+                is_cached = (
+                    scheduler is not None
+                    and scheduler.is_cached(
+                        stage_chat_fields, stage="record", record=0,
+                        system=map_sys, user=map_user, schema=map_schema, max_tokens=map_max,
+                    )
+                )
+                if not is_cached and stop_requested(should_stop):
+                    if map_timeout is None:
+                        map_timeout = TimeoutError("Cooperative deadline reached before column mapping.")
+                    if not needs_call_mode:
+                        break
+                    map_requests.append((grp_idx, analysis, col_map, key_cols, col_labels, None))
+                    continue
+                try:
+                    ans, attempts = complete(
+                        chat, stage="record", record=0, system=map_sys, user=map_user, schema=map_schema,
+                        counter=fields_counter, max_tokens=map_max, minimum_reply_tokens=256, require_object=True,
+                    )
+                    if (attempts and len(attempts) == 1 and not attempts[0].ok
+                            and attempts[0].error == "cooperative deadline reached"):
+                        if map_timeout is None:
+                            map_timeout = TimeoutError("Cooperative deadline reached before column mapping.")
+                    else:
+                        map_results[grp_idx] = (ans, attempts)
+                except NeedsCall:
+                    map_waiting = True
+                map_requests.append((grp_idx, analysis, col_map, key_cols, col_labels, {"labels": col_labels}))
+                continue
+        map_requests.append((grp_idx, analysis, col_map, key_cols, [], None))
+
+    if map_waiting:
+        raise NeedsCall()
+    if map_timeout is not None:
+        for grp_idx in sorted(map_results):
+            calls.extend(map_results[grp_idx][1])
+        raise map_timeout
+
+    mapped_groups: list[tuple[int, object, dict, list[int], list[Call]]] = []
+    for grp_idx, analysis, col_map, key_cols, col_labels, has_req in map_requests:
+        grp_map_calls: list[Call] = []
+        if has_req is not None and grp_idx in map_results:
+            ans, attempts = map_results[grp_idx]
+            grp_map_calls = list(attempts)
+            if attempts[-1].ok and isinstance(ans, dict):
+                if not analysis.has_explicit_headers and ans.get("first_row_is_header") is True:
+                    analysis = discovery.promote_row0_as_header(analysis)
+                raw_cols = ans.get("columns") if isinstance(ans.get("columns"), dict) else {}
+                for (path, _), p_str in zip(leaves, path_strs, strict=True):
+                    picked = raw_cols.get(p_str)
+                    if isinstance(picked, list):
+                        col_map[path] = [int(lbl[1:]) for lbl in picked if isinstance(lbl, str) and lbl in col_labels]
+                raw_keys = ans.get("key_columns") if isinstance(ans.get("key_columns"), list) else []
+                parsed_keys = [int(lbl[1:]) for lbl in raw_keys if isinstance(lbl, str) and lbl in col_labels]
+                if parsed_keys:
+                    key_cols = parsed_keys
+        mapped_groups.append((grp_idx, analysis, col_map, key_cols, grp_map_calls))
+
+    # Phase 2: Verify candidate continuation boundaries concurrently across all groups & chunks via NeedsCall.
+    ver_plan: list[tuple[int, int, list[int], list[str], str, str, dict, int]] = []
+    candidates_by_grp: dict[int, list[int]] = {}
+    for grp_idx, analysis, _col_map, key_cols, _grp_map_calls in mapped_groups:
+        raw_rows = analysis.raw_rows
+        key_set = set(key_cols)
+        candidates = []
+        for i in range(1, len(raw_rows)):
+            prev_row, curr_row = raw_rows[i - 1], raw_rows[i]
+            keys_blank = not any(c.text.strip() for col in key_set for c in curr_row.cells_by_col.get(col, ()))
+            non_key_nonempty = any(c.text.strip() for col, cells in curr_row.cells_by_col.items()
+                                   if col not in key_set for c in cells)
+            if not (keys_blank and non_key_nonempty):
+                continue
+            cross_page = curr_row.parts[0].passage.id != prev_row.parts[-1].passage.id
+            nonempty_cols = {col for col, cells in curr_row.cells_by_col.items() if any(c.text.strip() for c in cells)}
+            if cross_page or len(nonempty_cols) <= max(1, analysis.columns // 2):
+                candidates.append(i)
+        candidates_by_grp[grp_idx] = candidates
+        if candidates:
+            reason_counter = counters["reasoning"]
+            ver_sys = ("Decide whether Row 2 in each boundary pair is a 'continuation' (wrapped cell text from Row 1) "
+                       "or a 'new_row' (a separate record).")
+            header_line = " | ".join(f"C{c}: {hdr}" for c, hdr in enumerate(analysis.headers))
+            for start in range(0, len(candidates), 20):
+                chunk = candidates[start:start + 20]
+                labels = [f"B{k}" for k in range(len(chunk))]
+                blocks = [
+                    f"{lbl}:\n  Row 1: {_format_row_line(raw_rows[idx - 1], analysis.columns)}\n"
+                    f"  Row 2: {_format_row_line(raw_rows[idx], analysis.columns)}"
+                    for lbl, idx in zip(labels, chunk, strict=True)
+                ]
+                ver_user = "\n".join([f"Headers: {header_line}", *blocks])
+                ver_schema = {
+                    "type": "object",
+                    "properties": {lbl: {"type": "string", "enum": ["continuation", "new_row"]} for lbl in labels},
+                    "required": labels, "additionalProperties": False,
+                }
+                avail = reason_counter.context_tokens - reason_counter.request_tokens(ver_sys, ver_user, ver_schema)
+                if avail >= 128:
+                    ver_plan.append((grp_idx, start, chunk, labels, ver_sys, ver_user, ver_schema, min(512, avail)))
+
+    ver_results: dict[tuple[int, int], tuple[dict | None, list[Call]]] = {}
+    ver_waiting = False
+    ver_timeout: TimeoutError | None = None
+    reason_counter = counters["reasoning"]
+    for grp_idx, start, _chunk, _labels, ver_sys, ver_user, ver_schema, ver_max in ver_plan:
+        is_cached = (
+            scheduler is not None
+            and scheduler.is_cached(
+                stage_chat_reason, stage="arbitration", record=0,
+                system=ver_sys, user=ver_user, schema=ver_schema, max_tokens=ver_max,
+            )
+        )
+        if not is_cached and stop_requested(should_stop):
+            if ver_timeout is None:
+                ver_timeout = TimeoutError("Cooperative deadline reached during table continuation verification.")
+            if not needs_call_mode:
+                break
+            continue
+        try:
+            ans, attempts = complete(
+                chat, stage="arbitration", record=0, system=ver_sys, user=ver_user, schema=ver_schema,
+                counter=reason_counter, max_tokens=ver_max, minimum_reply_tokens=128, require_object=True,
+            )
+            if (attempts and len(attempts) == 1 and not attempts[0].ok
+                    and attempts[0].error == "cooperative deadline reached"):
+                if ver_timeout is None:
+                    ver_timeout = TimeoutError("Cooperative deadline reached during table continuation verification.")
+            else:
+                ver_results[(grp_idx, start)] = (ans, attempts)
+        except NeedsCall:
+            ver_waiting = True
+
+    if ver_waiting:
+        raise NeedsCall()
+    if ver_timeout is not None:
+        for grp_idx, _, _, _, grp_map_calls in mapped_groups:
+            calls.extend(grp_map_calls)
+            for (g_i, _s), (_ans, v_att) in sorted(ver_results.items()):
+                if g_i == grp_idx:
+                    calls.extend(v_att)
+        raise ver_timeout
+
+    group_analyses = []
+    group_col_maps = []
+    row_group = {}
+    logical_rows = []
+    for grp_idx, analysis, col_map, _key_cols, grp_map_calls in mapped_groups:
+        calls.extend(grp_map_calls)
+        candidates = candidates_by_grp[grp_idx]
+        confirmed = set()
+        verified_candidates = set()
+        for p_grp, _start, chunk, labels, *_ in ver_plan:
+            if p_grp != grp_idx:
+                continue
+            res = ver_results.get((grp_idx, _start))
+            if res is None:
+                continue
+            ans, attempts = res
+            calls.extend(attempts)
+            if attempts[-1].ok and isinstance(ans, dict):
+                for lbl, idx in zip(labels, chunk, strict=True):
+                    verdict = ans.get(lbl)
+                    if verdict in ("continuation", "new_row"):
+                        verified_candidates.add(idx)
+                    if verdict == "continuation":
+                        confirmed.add(idx)
+        if candidates:
+            unverified = [idx for idx in candidates if idx not in verified_candidates]
+            if unverified:
+                issues.append(Issue(
+                    "unverified_continuation_boundary",
+                    f"Continuation boundary at row(s) {unverified} could not be verified.",
+                    0,
+                ))
+        grp_rows = discovery.merge_table_continuations(analysis.raw_rows, confirmed)
+        group_analyses.append(analysis)
+        group_col_maps.append(col_map)
+        for lrow in grp_rows:
+            gidx = len(logical_rows)
+            row_group[gidx] = grp_idx
+            logical_rows.append(replace(lrow, index=gidx))
+
+    if not logical_rows:
+        return [], [], {}
+
+    base_row_schema = json_schema(item_nodes)
+    index_key = "__row_idx__"
+    while index_key in base_row_schema["properties"]:
+        index_key = f"_{index_key}_"
+    row_obj_schema = {
+        "type": "object",
+        "properties": {index_key: {"type": "integer"}, **base_row_schema["properties"]},
+        "required": [index_key, *base_row_schema["required"]],
+        "additionalProperties": False,
+    }
+    batch_schema = {
+        "type": "object",
+        "properties": {"rows": {"type": "array", "items": row_obj_schema}},
+        "required": ["rows"], "additionalProperties": False,
+    }
+    sys_prompt = (
+        f"Extract rows for array '{field_name}' from consecutive table rows.\n"
+        f"Record: {schema.record_description}\n"
+        + "\n".join(notes(item_nodes))
+        + f'\nReturn one object in "rows" for EVERY input row [R<index>] in exact order with its exact "{index_key}". '
+        "Never skip, merge, or deduplicate identical rows. Return null for blank/unsupported fields."
+    )
+    fields_counter = counters["fields"]
+    est_per_row = max(48, 18 * max(1, len(leaves)))
+    target_output = min(8192, max(2048, fields_counter.context_tokens // 4))
+    max_rows_cap = max(1, min(40, target_output // est_per_row))
+
+    def render(batch):
+        grp_analysis = group_analyses[row_group[batch[0].index]]
+        grp_header_line = " | ".join(f"C{c}: {hdr}" for c, hdr in enumerate(grp_analysis.headers))
+        return (f"### TABLE HEADERS\n{grp_header_line}\n\n### ROWS\n"
+                + "\n".join(_format_row_line(r, grp_analysis.columns) for r in batch))
+
+    def fits(batch):
+        u = render(batch)
+        c = fields_counter.request_tokens(sys_prompt, u, batch_schema)
+        return c + len(batch) * est_per_row <= fields_counter.context_tokens
+
+    items_out = []
+    links_out = []
+    segments_out = {}
+    texts = {p.id: p.text for p in evidence.passages}
+    passages_by_id = {p.id: p for p in evidence.passages}
+
+    schema_prop_names = set(base_row_schema["properties"])
+    schema_req_names = tuple(base_row_schema.get("required") or ())
+
+    def _validate_sub_rows(batch, rows_out):
+        if not isinstance(rows_out, list) or len(rows_out) != len(batch):
+            return False, None, []
+        cleaned_rows = []
+        val_issues = []
+        all_ok = True
+        for row_obj, item in zip(batch, rows_out, strict=True):
+            if not isinstance(item, dict) or item.get(index_key) != row_obj.index:
+                return False, None, []
+            if any(k not in item for k in schema_req_names):
+                return False, None, []
+            if schema_prop_names and not any(k in item for k in schema_prop_names):
+                return False, None, []
+            cleaned, row_issues = _validate_row_fields(item, item_nodes, 0)
+            cleaned_rows.append(cleaned)
+            if row_issues:
+                all_ok = False
+                val_issues.extend(row_issues)
+        return all_ok, cleaned_rows, val_issues
+
+    class _PartialRowBatchTimeout(TimeoutError):
+        def __init__(self, pairs, calls_acc=(), issues_acc=(), message="Cooperative deadline reached during row-block split."):
+            super().__init__(message)
+            self.pairs = list(pairs)
+            self.calls = list(calls_acc)
+            self.issues = list(issues_acc)
+
+    class _SubBatchError(Exception):
+        def __init__(self, exc: BaseException, calls_acc=(), issues_acc=()):
+            super().__init__(str(exc))
+            self.exc = exc
+            self.calls = list(calls_acc)
+            self.issues = list(issues_acc)
+
+    def run_sub(batch, depth=0):
+        user = render(batch)
+        counted = fields_counter.request_tokens(sys_prompt, user, batch_schema)
+        avail = fields_counter.context_tokens - counted
+        if avail < 128:
+            raise _SubBatchError(ValueError("row-block batch exceeds served context"))
+        is_cached = (
+            scheduler is not None
+            and scheduler.is_cached(
+                stage_chat_fields, stage="record", record=0,
+                system=sys_prompt, user=user, schema=batch_schema, max_tokens=avail,
+            )
+        )
+        if not is_cached and stop_requested(should_stop):
+            raise TimeoutError("Cooperative deadline reached during row-block extraction.")
+        from kei_exp.kie.extract.scheduler import estimate_inflight_tokens, scheduling_hint
+        group_idx = row_group[batch[0].index] if batch else 0
+        est_tokens = estimate_inflight_tokens(counted, min(avail, max(256, len(batch) * est_per_row)))
+        with scheduling_hint(group_idx=group_idx, est_tokens=est_tokens):
+            ans, attempts = complete(
+                chat, stage="record", record=0, system=sys_prompt, user=user, schema=batch_schema,
+                counter=fields_counter, max_tokens=avail, minimum_reply_tokens=min(avail, max(256, len(batch) * est_per_row)),
+                require_object=True, page=batch[0].parts[0].passage.page,
+            )
+        if (attempts and len(attempts) == 1 and not attempts[0].ok
+                and attempts[0].error == "cooperative deadline reached"):
+            raise TimeoutError("Cooperative deadline reached during row-block extraction.")
+        local_calls = list(attempts)
+        rows_out = ans.get("rows") if attempts[-1].ok and isinstance(ans, dict) else None
+        valid, cleaned_rows, val_issues = _validate_sub_rows(batch, rows_out)
+        if not valid:
+            if len(batch) > 1 and depth < 6 and not stop_requested(should_stop):
+                mid = len(batch) // 2
+                split_waiting = False
+                left_res = right_res = None
+                left_err: BaseException | None = None
+                right_err: BaseException | None = None
+                try:
+                    left_res = run_sub(batch[:mid], depth + 1)
+                except NeedsCall:
+                    split_waiting = True
+                except _PartialRowBatchTimeout as err:
+                    left_err = err
+                except TimeoutError as err:
+                    left_err = _PartialRowBatchTimeout([], [], [], str(err))
+                except _SubBatchError as err:
+                    left_err = err
+                except Exception as err:
+                    left_err = _SubBatchError(err)
+
+                run_right = needs_call_mode or (left_err is None and not split_waiting)
+                if not needs_call_mode and left_err is not None:
+                    run_right = False
+                elif needs_call_mode and isinstance(left_err, _PartialRowBatchTimeout):
+                    # Replay already-completed right half if cached, otherwise do not admit uncached work after timeout.
+                    run_right = scheduler is not None and scheduler.has_cached_results
+
+                if run_right:
+                    try:
+                        right_res = run_sub(batch[mid:], depth + 1)
+                    except NeedsCall:
+                        split_waiting = True
+                    except _PartialRowBatchTimeout as err:
+                        right_err = err
+                    except TimeoutError as err:
+                        right_err = _PartialRowBatchTimeout([], [], [], str(err))
+                    except _SubBatchError as err:
+                        right_err = err
+                    except Exception as err:
+                        right_err = _SubBatchError(err)
+
+                if split_waiting:
+                    raise NeedsCall()
+
+                left_calls = (
+                    left_res[1] if left_res is not None
+                    else (left_err.calls if isinstance(left_err, (_PartialRowBatchTimeout, _SubBatchError)) else [])
+                )
+                left_issues = (
+                    left_res[2] if left_res is not None
+                    else (left_err.issues if isinstance(left_err, (_PartialRowBatchTimeout, _SubBatchError)) else [])
+                )
+                right_calls = (
+                    right_res[1] if right_res is not None
+                    else (right_err.calls if isinstance(right_err, (_PartialRowBatchTimeout, _SubBatchError)) else [])
+                )
+                right_issues = (
+                    right_res[2] if right_res is not None
+                    else (right_err.issues if isinstance(right_err, (_PartialRowBatchTimeout, _SubBatchError)) else [])
+                )
+
+                if left_err is None and right_err is None:
+                    recovered_parent = [replace(c, recovered=True) if not c.ok else c for c in local_calls]
+                    return (
+                        [*left_res[0], *right_res[0]],
+                        [*recovered_parent, *left_calls, *right_calls],
+                        [*left_issues, *right_issues],
+                    )
+
+                all_calls = [*local_calls, *left_calls, *right_calls]
+                all_issues = [*left_issues, *right_issues]
+                if isinstance(left_err, _PartialRowBatchTimeout) or isinstance(right_err, _PartialRowBatchTimeout):
+                    partial_pairs: list = []
+                    if left_res is not None:
+                        partial_pairs.extend(left_res[0])
+                        if isinstance(right_err, _PartialRowBatchTimeout):
+                            partial_pairs.extend(right_err.pairs)
+                    elif isinstance(left_err, _PartialRowBatchTimeout):
+                        partial_pairs.extend(left_err.pairs)
+                    raise _PartialRowBatchTimeout(partial_pairs, all_calls, all_issues)
+                root_exc = (
+                    left_err.exc if isinstance(left_err, _SubBatchError)
+                    else left_err if left_err is not None
+                    else right_err.exc if isinstance(right_err, _SubBatchError)
+                    else right_err
+                )
+                raise _SubBatchError(root_exc, all_calls, all_issues)
+
+            if cleaned_rows is not None and len(batch) == 1 and any(v is not None for v in cleaned_rows[0].values()):
+                return list(zip(batch, cleaned_rows, strict=True)), local_calls, list(val_issues)
+            if len(batch) > 1 and depth < 6 and stop_requested(should_stop):
+                raise _PartialRowBatchTimeout(
+                    [], local_calls, [], "Cooperative deadline reached before row-block split."
+                )
+            raise _SubBatchError(ValueError("row-block table extraction failed"), local_calls, [])
+        return list(zip(batch, cleaned_rows, strict=True)), local_calls, []
+
+    def _emit_sub_pairs(sub_pairs):
+        for logical_row, conformed in sub_pairs:
+            idx = len(items_out)
+            col_map = group_col_maps[row_group[logical_row.index]]
+            items_out.append(conformed)
+            segments_out[("records", 0, field_name, idx)] = {part.passage.id for part in logical_row.parts}
+            cell_segment = {id(c): part.passage.id for part in logical_row.parts for c in part.cells}
+            for path, node, val, _ in _walk_conformed_leaves(conformed, item_nodes):
+                field_path = tuple(step for step in path if isinstance(step, str))
+                policy = evidence_policy(item_nodes, field_path)
+                alts = []
+                match = _match_leaf_in_row(
+                    val, node, field_path, logical_row, cell_segment, col_map, texts,
+                    policy=policy, alternatives_out=alts,
+                )
+                if node.type == "verbatim-string" and policy == "quoted" and node.allowed_values is None:
+                    if match is None or match[1] != "literal":
+                        _clear_record_path(conformed, path)
+                        issues.append(Issue(
+                            "ungrounded_verbatim",
+                            f"Unmatched verbatim-string value at {field_name}[{idx}].{'.'.join(str(p) for p in path)}",
+                            0,
+                        ))
+                        continue
+                if match is None:
+                    continue
+                spans, support = match
+                is_verbatim = support == "literal"
+                seg_order = {pid: pos_i for pos_i, pid in enumerate(p_obj.id for p_obj in evidence.passages)}
+                raw_spans = sorted(
+                    (s for s in spans if s.start < s.end),
+                    key=lambda s: (seg_order.get(s.segment_id, len(seg_order)), s.start, s.end),
+                )
+                ordered_spans = []
+                for s in raw_spans:
+                    if ordered_spans and ordered_spans[-1].segment_id == s.segment_id and s.start < ordered_spans[-1].end:
+                        continue
+                    ordered_spans.append(s)
+                if not ordered_spans:
+                    continue
+                first_span = ordered_spans[0]
+                p = passages_by_id[first_span.segment_id]
+                cells = [c for c in p.table.cells if c.bbox_pt is not None
+                         and all(s.segment_id == p.id and c.start <= s.start < s.end <= c.end for s in ordered_spans)] if p.table else []
+                cell = cells[0] if len(cells) == 1 else None
+                # packages/extraction/src/kei-evidence.ts:68 forbids location.spans.length > 1 when
+                # !verbatim, cell is set, or precision == "input". Under those conditions omit any truncated
+                # Link here so `article.ground_records` performs full verification across all contexts.
+                multi_span = len(ordered_spans) > 1 or len({s.segment_id for s in ordered_spans}) > 1
+                if multi_span and (not is_verbatim or cell is not None or p.precision == "input"):
+                    continue
+                measured = cell is not None and cell.bbox_pt is not None
+                raw_loc = "\n".join(texts[s.segment_id][s.start:s.end] for s in ordered_spans)
+                location = None
+                if (measured or p.precision == "segment") and raw_loc:
+                    location = {
+                        "spans": [{"segment": s.segment_id, "start": s.start, "end": s.end} for s in ordered_spans],
+                        "raw": raw_loc,
+                    }
+                    valid_alts = []
+                    for alt in alts:
+                        alt_sorted = sorted(
+                            (s for s in alt if s.start < s.end),
+                            key=lambda s: (seg_order.get(s.segment_id, len(seg_order)), s.start, s.end),
+                        )
+                        alt_clean = []
+                        for s in alt_sorted:
+                            if alt_clean and alt_clean[-1].segment_id == s.segment_id and s.start < alt_clean[-1].end:
+                                continue
+                            alt_clean.append(s)
+                        if alt_clean:
+                            valid_alts.append(
+                                [{"segment": s.segment_id, "start": s.start, "end": s.end} for s in alt_clean]
+                            )
+                    if valid_alts:
+                        location["alternatives"] = valid_alts
+                links_out.append(Link(
+                    ("records", 0, field_name, idx, *path),
+                    p.id, p.page, cell.bbox_pt if measured else p.bbox_pt, is_verbatim, "model",
+                    cell=cell.cell_id if measured else None,
+                    precision="cell" if measured else p.precision,
+                    location=location,
+                ))
+
+    # Pre-plan all row-block batches upfront in canonical logical_rows order.
+    planned_batches: list[tuple[int, list]] = []
+    pos = 0
+    while pos < len(logical_rows):
+        curr_grp = row_group[logical_rows[pos].index]
+        grp_end = pos + 1
+        while grp_end < len(logical_rows) and row_group[logical_rows[grp_end].index] == curr_grp and (grp_end - pos) < max_rows_cap:
+            grp_end += 1
+        end = discovery._longest(pos, grp_end, lambda hi, start=pos: fits(logical_rows[start:hi]))
+        if end == pos:
+            end = pos + 1
+        planned_batches.append((len(planned_batches), logical_rows[pos:end]))
+        pos = end
+
+    batch_results: dict[int, tuple[list, list[Call], list[Issue]]] = {}
+    batch_timeouts: dict[int, _PartialRowBatchTimeout] = {}
+    batch_errors: dict[int, _SubBatchError] = {}
+    batch_waiting = False
+    for batch_idx, batch in planned_batches:
+        try:
+            batch_results[batch_idx] = run_sub(batch)
+        except NeedsCall:
+            batch_waiting = True
+        except _PartialRowBatchTimeout as partial_err:
+            batch_timeouts[batch_idx] = partial_err
+            if not needs_call_mode:
+                break
+        except TimeoutError as timeout_err:
+            batch_timeouts[batch_idx] = _PartialRowBatchTimeout([], [], [], str(timeout_err))
+            if not needs_call_mode:
+                break
+        except _SubBatchError as sub_err:
+            batch_errors[batch_idx] = sub_err
+            if not needs_call_mode:
+                break
+
+    if batch_waiting:
+        raise NeedsCall()
+
+    if batch_errors:
+        for batch_idx in range(len(planned_batches)):
+            if batch_idx in batch_results:
+                _, b_calls, b_issues = batch_results[batch_idx]
+                calls.extend(b_calls)
+                issues.extend(b_issues)
+            elif batch_idx in batch_timeouts:
+                t_err = batch_timeouts[batch_idx]
+                calls.extend(t_err.calls)
+                issues.extend(t_err.issues)
+            elif batch_idx in batch_errors:
+                e_err = batch_errors[batch_idx]
+                calls.extend(e_err.calls)
+                issues.extend(e_err.issues)
+        raise batch_errors[min(batch_errors)].exc
+
+    contiguous_end = 0
+    while contiguous_end < len(planned_batches) and contiguous_end in batch_results:
+        contiguous_end += 1
+
+    for batch_idx in range(contiguous_end):
+        sub_pairs, b_calls, b_issues = batch_results[batch_idx]
+        calls.extend(b_calls)
+        issues.extend(b_issues)
+        _emit_sub_pairs(sorted(sub_pairs, key=lambda pair: pair[0].index))
+
+    if contiguous_end < len(planned_batches):
+        for batch_idx in range(contiguous_end, len(planned_batches)):
+            if batch_idx == contiguous_end and batch_idx in batch_timeouts:
+                t_err = batch_timeouts[batch_idx]
+                calls.extend(t_err.calls)
+                issues.extend(t_err.issues)
+                if t_err.pairs:
+                    _emit_sub_pairs(sorted(t_err.pairs, key=lambda pair: pair[0].index))
+            elif batch_idx in batch_results:
+                _, b_calls, b_issues = batch_results[batch_idx]
+                calls.extend(b_calls)
+                issues.extend(b_issues)
+            elif batch_idx in batch_timeouts:
+                t_err = batch_timeouts[batch_idx]
+                calls.extend(t_err.calls)
+                issues.extend(t_err.issues)
+        if items_out:
+            issues.append(Issue(
+                "table_unread",
+                f"Table '{field_name}' stopped after {len(items_out)}/{len(logical_rows)} rows.",
+                0,
+            ))
+            issues.append(Issue(
+                "deadline_partial",
+                f"Cooperative deadline reached after {len(items_out)}/{len(logical_rows)} table rows.",
+                0,
+            ))
+            return items_out, links_out, segments_out
+        first_to = batch_timeouts.get(min(batch_timeouts)) if batch_timeouts else None
+        raise TimeoutError(str(first_to) if first_to else "Cooperative deadline reached before row-block batch.")
+
+    return items_out, links_out, segments_out

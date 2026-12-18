@@ -1,13 +1,17 @@
 """Native PDF text extraction, before the scan-only cut and OCR paths."""
 # docling_core re-exports its document types without an __all__, which Pylance reads as private imports.
 # pyright: reportPrivateImportUsage=false
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
 from html import escape
+from io import BytesIO
 from itertools import groupby
 from math import isfinite
 from pathlib import Path
+import time
 
 import pypdfium2 as pdfium
-from docling.datamodel.base_models import Cluster, ConversionStatus, InputFormat
+from docling.datamodel.base_models import Cluster, ConversionStatus, DocumentStream, FailureCategory, InputFormat
 from docling.datamodel.pipeline_options import PdfPipelineOptions
 from docling.datamodel.settings import DEFAULT_PAGE_RANGE
 from docling.document_converter import DocumentConverter, PdfFormatOption
@@ -35,17 +39,27 @@ from kei_exp.regions import Crop
 from kei_exp.transcription.types import TRANSCRIBER_KNOBS, ConversionError, Execution, OcrRegion, PageRecord, Transcription
 from kei_exp.transcription.tables import table_of_html
 from kei_exp.transcription.native_tables import align_native_table
-from kei_exp.transcription.native_pdf import visible_text_source
+from kei_exp.transcription.native_pdf import (
+    inspect_pages_tree,
+    visible_text_source,
+    visible_text_source_bytes,
+)
 
 
-def native_regions(path: Path, pages: tuple[int, int] | None = None, *,
-                   allow_large_raster_artwork: bool = False) -> tuple[OcrRegion, ...] | None:
-    """Native PDF with its textless artwork, or None when any nonblank page requires the scan path; () when the
-    selected pages need no OCR at all.
+@dataclass(frozen=True)
+class PageClassification:
+    """Per-page classification of a PDF selection: native digital pages (with optional artwork regions),
+    scan/overlay pages requiring whole-page OCR, blank pages, and artwork regions on native pages."""
+    native_pages: tuple[int, ...]
+    ocr_pages: tuple[int, ...]
+    blank_pages: tuple[int, ...]
+    ocr_regions: tuple[OcrRegion, ...]
 
-    Keep the 5% artwork threshold and scan-overlay safeguard. A large raster without native text on it may
-    use the artwork path when allowed; the default retains the conservative route for book splitting.
-    A digital page's image table needs OCR, while native text overlapping a large scan may be an OCR overlay.
+
+def classify_pages(path: Path, pages: tuple[int, int] | None = None, *,
+                   allow_large_raster_artwork: bool = False) -> PageClassification:
+    """Classify each selected PDF page as native digital (with optional OcrRegions), whole-page OCR, or blank.
+
     PDFium measures objects and text in canvas space, whose origin is the MediaBox's, not the displayed page's:
     a region is returned in displayed top-left points (what `PdfPage.render` crops and Docling's boxes use).
     """
@@ -57,9 +71,13 @@ def native_regions(path: Path, pages: tuple[int, int] | None = None, *,
         if not 1 <= first <= last <= len(document):
             # The same refusal (CLI exit 1) as the cut and whole-page guards; ValueError would be a usage error.
             raise ConversionError(f"page range {first}-{last} outside 1-{len(document)}")
-        found_text = False
+        native_pages: list[int] = []
+        ocr_pages: list[int] = []
+        blank_pages: list[int] = []
         regions: list[OcrRegion] = []
+        invisible = pdfium.raw.FPDF_TEXTRENDERMODE_INVISIBLE
         for index in range(first - 1, last):
+            page_no = index + 1
             page = document[index]
             try:
                 textpage = page.get_textpage()
@@ -68,7 +86,6 @@ def native_regions(path: Path, pages: tuple[int, int] | None = None, *,
                     # Only painted characters on the displayed page show that it prints text: an unpainted glyph
                     # (render mode 3) prints nothing, so a hidden note must not route a page natively and lose its
                     # raster's OCR. (A broken ToUnicode map can report a code past Unicode's last, which still prints.)
-                    invisible = pdfium.raw.FPDF_TEXTRENDERMODE_INVISIBLE
                     printed = any((glyph := pdfium.raw.FPDFText_GetTextObject(textpage, char))
                                   and pdfium.raw.FPDFTextObj_GetTextRenderMode(glyph) != invisible
                                   and not chr(min(pdfium.raw.FPDFText_GetUnicode(textpage, char), 0x10FFFF)).isspace()
@@ -80,7 +97,9 @@ def native_regions(path: Path, pages: tuple[int, int] | None = None, *,
                         # Unpainted text alone prints nothing, like a blank page.
                         if any(obj.type != pdfium.raw.FPDF_PAGEOBJ_TEXT
                                or pdfium.raw.FPDFTextObj_GetTextRenderMode(obj.raw) != invisible for obj in objects):
-                            return None
+                            ocr_pages.append(page_no)
+                        else:
+                            blank_pages.append(page_no)
                         continue
                     width, height = page.get_size()
                     page_regions: list[OcrRegion] = []
@@ -103,46 +122,84 @@ def native_regions(path: Path, pages: tuple[int, int] | None = None, *,
                         u0, v0 = min(tile[0] for tile in tiles), min(tile[1] for tile in tiles)
                         u1, v1 = max(tile[2] for tile in tiles), max(tile[3] for tile in tiles)
                         bounded.append((True, u0, v0, u1, v1, (u1 - u0) * (v1 - v0)))
+                    needs_whole_ocr = False
                     for is_image, left, bottom, right, top, area in bounded:
                         # Artwork needs OCR of its own contents, small artwork aside (under 5% of the page, unless
                         # its strips together make a raster). Native text on a large raster may be a scan's OCR
-                        # overlay, so retain the scan route in that case.
+                        # overlay, so route that page to OCR.
                         large_raster = is_image and area >= width * height / 2
                         if textpage.get_text_bounded(left, bottom, right, top).strip():
                             if large_raster:
-                                return None
+                                needs_whole_ocr = True
+                                break
                             continue
                         if large_raster and not allow_large_raster_artwork:
-                            return None
+                            needs_whole_ocr = True
+                            break
                         # PDFium object bounds are unrotated; the crop renderer uses displayed page space.
-                        # Until the projection is supported, rotated artwork retains the scan path.
+                        # Until the projection is supported, rotated artwork routes to OCR.
                         if page.get_rotation():
-                            return None
-                        page_regions.append(OcrRegion(index + 1, (left - x0, y1 - top, right - x0, y1 - bottom)))
+                            needs_whole_ocr = True
+                            break
+                        page_regions.append(OcrRegion(page_no, (left - x0, y1 - top, right - x0, y1 - bottom)))
+                    if needs_whole_ocr:
+                        ocr_pages.append(page_no)
+                        continue
                     distinct = _distinct_regions(page_regions)
-                    # A bounding union of overlapping objects can enclose native prose between them. Retain
-                    # the scan path in that case rather than replace those original characters with OCR.
+                    # A bounding union of overlapping objects can enclose native prose between them. Route
+                    # that page to OCR rather than replace those original characters with OCR.
                     if any(textpage.get_text_bounded(left + x0, y1 - bottom, right + x0, y1 - top).strip()
                            for region in distinct for left, top, right, bottom in [region.bbox]):
-                        return None
+                        ocr_pages.append(page_no)
+                        continue
                     regions.extend(distinct)
-                    found_text = True
+                    native_pages.append(page_no)
                 finally:
                     textpage.close()
             finally:
                 page.close()
-        return tuple(regions) if found_text else None
+        return PageClassification(
+            native_pages=tuple(native_pages),
+            ocr_pages=tuple(ocr_pages),
+            blank_pages=tuple(blank_pages),
+            ocr_regions=tuple(regions),
+        )
+
+
+def is_nonblank_page(path: Path, page_no: int) -> bool:
+    """Whether `page_no` (1-based) contains painted text or non-invisible PDF objects."""
+    classified = classify_pages(path, (page_no, page_no), allow_large_raster_artwork=True)
+    return page_no not in classified.blank_pages
+
+
+def native_regions(path: Path, pages: tuple[int, int] | None = None, *,
+                   allow_large_raster_artwork: bool = False) -> tuple[OcrRegion, ...] | None:
+    """Native PDF with its textless artwork, or None when any nonblank page requires the scan path; () when the
+    selected pages need no OCR at all.
+
+    Keep the 5% artwork threshold and scan-overlay safeguard. A large raster without native text on it may
+    use the artwork path when allowed; the default retains the conservative route for book splitting.
+    A digital page's image table needs OCR, while native text overlapping a large scan may be an OCR overlay.
+    """
+    classified = classify_pages(path, pages, allow_large_raster_artwork=allow_large_raster_artwork)
+    if classified.ocr_pages or not classified.native_pages:
+        return None
+    return classified.ocr_regions
 
 
 _TEXT_CONTROLS = frozenset(map(ord, "\t\n\r"))  # the C0 controls that are real text
 
 
-def undecodable_glyphs(path: Path, pages: tuple[int, int] | None = None) -> bool:
+def undecodable_glyphs(path: Path, pages: tuple[int, int] | None = None, *,
+                       only_pages: Collection[int] | None = None) -> bool:
     """Whether a selected page's embedded font renders a symbol (a minus, a degree sign) whose Unicode map exposes
     only a control code. Native text would lose it, so the blocks carrying one are read by OCR (`undecodable`)."""
+    included = set(only_pages) if only_pages is not None else None
     with pdfium_lock, pdfium.PdfDocument(str(path)) as document:
         first, last = pages or (1, len(document))
         for index in range(first - 1, last):
+            if included is not None and (index + 1) not in included:
+                continue
             page = document[index]
             try:
                 textpage = page.get_textpage()
@@ -468,56 +525,340 @@ def _table_of(item: TableItem, document: DoclingDocument, page_no: int, html: st
     return table
 
 
+def _has_pages_tree_cue(message: str) -> bool:
+    msg = message.lower()
+    if "/pages" in msg or "getallpages" in msg or "failed to load document" in msg:
+        return True
+    if ("loop" in msg or "recursion" in msg) and ("pages" in msg or "pdf" in msg):
+        return True
+    return False
+
+
+def _is_pages_tree_failure(result) -> bool:
+    if result.status != ConversionStatus.FAILURE or result.pages:
+        return False
+    return any(_has_pages_tree_cue(error.error_message) for error in result.errors)
+
+
+def _is_pages_tree_exception(error: Exception) -> bool:
+    return _has_pages_tree_cue(str(error))
+
+
+def _contiguous_intervals(selected: list[int], excluded: frozenset[int]) -> list[tuple[int, int]]:
+    intervals: list[tuple[int, int]] = []
+    start = prev = None
+    for page_no in selected:
+        if page_no in excluded:
+            if start is not None and prev is not None:
+                intervals.append((start, prev))
+                start = prev = None
+            continue
+        if start is None:
+            start = prev = page_no
+        else:
+            prev = page_no
+    if start is not None and prev is not None:
+        intervals.append((start, prev))
+    return intervals
+
+
 class NativeText:
     """Transcriber over the PDF's own text through Docling's standard layout/table pipeline: no OCR, VLM or server."""
     kind = "native"
     knobs = TRANSCRIBER_KNOBS[kind]
 
-    def transcribe(self, execution: Execution, crops: list[Crop] | None, emit: Emit) -> Transcription:
+    def transcribe(self, execution: Execution, crops: list[Crop] | None, emit: Emit, *,
+                   should_stop: Callable[[], bool] | None = None,
+                   deadline: float | None = None) -> Transcription:
         options = PdfPipelineOptions(do_ocr=False, force_backend_text=True)
         converter = DocumentConverter(format_options={
             InputFormat.PDF: PdfFormatOption(pipeline_cls=PageBoundPipeline, pipeline_options=options)})
         emit({"type": "log", "text": "Embedded PDF text found; extracting without OCR."})
         pages = execution.pages
-        emit({"type": "phase", "name": "native", "total": pages[1] - pages[0] + 1 if pages else None})
+        ocr_pages = frozenset(execution.ocr_pages)
+        selected_pages: list[int] | None = None
+        if ocr_pages:
+            if pages is not None:
+                first, last = pages
+            else:
+                with pdfium_lock, pdfium.PdfDocument(str(execution.pdf)) as document:
+                    first, last = 1, len(document)
+            selected_pages = list(range(first, last + 1))
+            native_intervals = _contiguous_intervals(selected_pages, ocr_pages)
+            emit({"type": "phase", "name": "native", "total": len(selected_pages)})
+        else:
+            native_intervals = [pages or DEFAULT_PAGE_RANGE]
+            emit({"type": "phase", "name": "native", "total": pages[1] - pages[0] + 1 if pages else None})
+
         source_warning = None
+        source_cycle_error = False
         try:
-            source = visible_text_source(execution.pdf, pages)
+            if ocr_pages:
+                try:
+                    source = visible_text_source(execution.pdf, pages, exclude_pages=ocr_pages)
+                except TypeError:
+                    source = visible_text_source(execution.pdf, pages)
+            else:
+                source = visible_text_source(execution.pdf, pages)
         except Exception as error:
             # Optional normalization must not prevent Docling reading a PDF, or silently certify unchecked text.
             source = execution.pdf
+            source_cycle_error = _is_pages_tree_exception(error)
             source_warning = f"native clipping filter failed ({type(error).__name__}); original PDF used"
             emit({"type": "log", "text": source_warning})
-        result = converter.convert(source, raises_on_error=False, page_range=pages or DEFAULT_PAGE_RANGE)
-        document = result.document
-        # Without formula recognition Docling leaves native formula characters in orig and exports a placeholder.
-        # Preserve those characters as text; they are not decoded LaTeX.
-        document.texts = [TextItem(**{**item.model_dump(), "label": DocItemLabel.TEXT, "text": item.orig})
-                          if isinstance(item, FormulaItem) and not item.text else item for item in document.texts]
-        records = []
-        for index, page in enumerate(result.pages, 1):
-            omit = tuple(region.bbox for region in execution.ocr_regions if region.page == page.page_no)
-            errors = [error.error_message for error in result.errors if error.page_no == page.page_no]
-            if source_warning:
-                errors.append(source_warning)
-            blocks = blocks_of(document, page.page_no, omit=omit)
-            if execution.transcriber == self.kind:  # no OCR follows to read such a table
-                errors += ["table has no readable cells; OCR is required" for block in blocks if block["error"]]
-            records.append(PageRecord(
-                page=index, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0, stop=None,
-                capped=False, payload={"blocks": blocks} if blocks else {}, stats={},
-                markdown=document.export_to_markdown(page_no=page.page_no),
-                text=document.export_to_text(page_no=page.page_no),
-                incomplete=f"page {page.page_no}: " + "; ".join(errors) if errors else None, source_page=page.page_no,
-            ))
-        stray = "; ".join(error.error_message for error in result.errors if not error.page_no)
+
+        class _DeadlineExceeded(ConversionError):
+            pass
+
+        def _check_deadline() -> None:
+            emit({"type": "cancel_point"})
+            if (deadline is not None and time.monotonic() >= deadline) or (should_stop is not None and should_stop()):
+                raise _DeadlineExceeded("native conversion cancelled or deadline exceeded")
+
+        def convert_all(conv_source: Path | DocumentStream):
+            stream_bytes = conv_source.stream.getvalue() if isinstance(conv_source, DocumentStream) else None
+            conv_results = []
+            for interval in native_intervals:
+                _check_deadline()
+                target = (DocumentStream(name=conv_source.name, stream=BytesIO(stream_bytes))
+                          if stream_bytes is not None else conv_source)
+                conv_results.append(converter.convert(target, raises_on_error=False, page_range=interval))
+            return conv_results
+
+        repair_info: dict | None = None
+        initial_started = time.monotonic()
+        caught_error: Exception | None = None
+        results: list = []
+        try:
+            results = convert_all(source)
+        except _DeadlineExceeded:
+            raise
+        except Exception as error:
+            caught_error = error
+        initial_failure_seconds = time.monotonic() - initial_started
+
+        needs_inspect = caught_error is not None or any(
+            res.status != ConversionStatus.SUCCESS or not res.pages or bool(res.errors)
+            for res in results
+        )
+        if needs_inspect:
+            _check_deadline()
+            repair_started = time.monotonic()
+            repaired_bytes, has_tree_defect = inspect_pages_tree(execution.pdf.read_bytes())
+            if repaired_bytes is not None:
+                repaired_warning = None
+                try:
+                    repaired_source: Path | DocumentStream = visible_text_source_bytes(
+                        repaired_bytes, execution.pdf.name, pages, exclude_pages=ocr_pages)
+                except Exception as error:
+                    repaired_source = DocumentStream(name=execution.pdf.name, stream=BytesIO(repaired_bytes))
+                    repaired_warning = f"native clipping filter failed ({type(error).__name__}); original PDF used"
+                    emit({"type": "log", "text": repaired_warning})
+                try:
+                    _check_deadline()
+                    results = convert_all(repaired_source)
+                except Exception as retry_error:
+                    repair_retry_seconds = time.monotonic() - repair_started
+                    repair_info = {
+                        "applied": True,
+                        "pages_tree_defect": True,
+                        "initial_failure_seconds": round(initial_failure_seconds, 4),
+                        "repair_retry_seconds": round(repair_retry_seconds, 4),
+                        "retry_error": f"{type(retry_error).__name__}: {retry_error}",
+                    }
+                    emit({"type": "log", "text": (
+                        f"Repaired empty /Pages sibling cycle in memory, retry failed "
+                        f"(initial failure {repair_info['initial_failure_seconds']}s, "
+                        f"repair+retry {repair_info['repair_retry_seconds']}s): {retry_error}")})
+                    try:
+                        setattr(retry_error, "pages_tree_repair", repair_info)
+                    except AttributeError:
+                        pass
+                    raise
+                source_warning = repaired_warning
+                repair_retry_seconds = time.monotonic() - repair_started
+                repair_info = {
+                    "applied": True,
+                    "pages_tree_defect": True,
+                    "initial_failure_seconds": round(initial_failure_seconds, 4),
+                    "repair_retry_seconds": round(repair_retry_seconds, 4),
+                }
+                emit({"type": "log", "text": (
+                    f"Repaired empty /Pages sibling cycle in memory "
+                    f"(initial failure {repair_info['initial_failure_seconds']}s, "
+                    f"repair+retry {repair_info['repair_retry_seconds']}s).")})
+            else:
+                repair_info = {
+                    "applied": False,
+                    "pages_tree_defect": has_tree_defect,
+                    "initial_failure_seconds": round(initial_failure_seconds, 4),
+                }
+                if caught_error is not None:
+                    if has_tree_defect or _is_pages_tree_exception(caught_error) or source_cycle_error:
+                        try:
+                            setattr(caught_error, "pages_tree_repair", repair_info)
+                        except AttributeError:
+                            pass
+                    raise caught_error
+
+        def normalize_document(document: DoclingDocument) -> None:
+            # Without formula recognition Docling leaves native formula characters in orig and exports a placeholder.
+            # Preserve those characters as text; they are not decoded LaTeX.
+            document.texts = [TextItem(**{**item.model_dump(), "label": DocItemLabel.TEXT, "text": item.orig})
+                              if isinstance(item, FormulaItem) and not item.text else item for item in document.texts]
+
+        records: list[PageRecord] = []
+        if not ocr_pages:
+            result = results[0]
+            document = result.document
+            normalize_document(document)
+            all_errors = list(result.errors)
+            worst_status = result.status
+            built_by_no = {page.page_no: page for page in result.pages}
+            expected_pages: list[int] | None
+            if pages is not None:
+                expected_pages = list(range(pages[0], pages[1] + 1))
+            else:
+                try:
+                    with pdfium_lock, pdfium.PdfDocument(str(execution.pdf)) as document_pdf:
+                        expected_pages = list(range(1, len(document_pdf) + 1))
+                except Exception:
+                    expected_pages = None
+            stray_msg = "; ".join(error.error_message for error in all_errors if not error.page_no)
+            if expected_pages is not None and (not result.pages or set(built_by_no) != set(expected_pages)):
+                for index, page_no in enumerate(expected_pages, 1):
+                    if page_no not in built_by_no:
+                        page_errors = [error.error_message for error in all_errors if error.page_no == page_no]
+                        if (
+                            not page_errors
+                            and not stray_msg
+                            and not source_warning
+                            and (result.pages or worst_status == ConversionStatus.SUCCESS)
+                            and not is_nonblank_page(execution.pdf, page_no)
+                        ):
+                            records.append(PageRecord(
+                                page=index, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0,
+                                stop=None, capped=False, payload={}, stats={}, markdown="", text="",
+                                incomplete=None, source_page=page_no,
+                            ))
+                            continue
+                        if source_warning:
+                            page_errors.append(source_warning)
+                        if not page_errors:
+                            page_errors = [stray_msg or (
+                                f"native PDF extraction: {worst_status.value}"
+                                if worst_status != ConversionStatus.SUCCESS
+                                else f"native conversion omitted page {page_no}")]
+                        records.append(PageRecord(
+                            page=index, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0,
+                            stop=None, capped=False, payload={}, stats={}, markdown="", text="",
+                            incomplete=f"page {page_no}: " + "; ".join(page_errors), source_page=page_no,
+                        ))
+                        continue
+                    omit = tuple(region.bbox for region in execution.ocr_regions if region.page == page_no)
+                    errors = [error.error_message for error in result.errors if error.page_no == page_no]
+                    if source_warning:
+                        errors.append(source_warning)
+                    blocks = blocks_of(document, page_no, omit=omit)
+                    if execution.transcriber == self.kind:  # no OCR follows to read such a table
+                        errors += ["table has no readable cells; OCR is required" for block in blocks if block["error"]]
+                    records.append(PageRecord(
+                        page=index, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0, stop=None,
+                        capped=False, payload={"blocks": blocks} if blocks else {}, stats={},
+                        markdown=document.export_to_markdown(page_no=page_no),
+                        text=document.export_to_text(page_no=page_no),
+                        incomplete=f"page {page_no}: " + "; ".join(errors) if errors else None, source_page=page_no,
+                    ))
+            else:
+                for index, page in enumerate(result.pages, 1):
+                    omit = tuple(region.bbox for region in execution.ocr_regions if region.page == page.page_no)
+                    errors = [error.error_message for error in result.errors if error.page_no == page.page_no]
+                    if source_warning:
+                        errors.append(source_warning)
+                    blocks = blocks_of(document, page.page_no, omit=omit)
+                    if execution.transcriber == self.kind:  # no OCR follows to read such a table
+                        errors += ["table has no readable cells; OCR is required" for block in blocks if block["error"]]
+                    records.append(PageRecord(
+                        page=index, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0, stop=None,
+                        capped=False, payload={"blocks": blocks} if blocks else {}, stats={},
+                        markdown=document.export_to_markdown(page_no=page.page_no),
+                        text=document.export_to_text(page_no=page.page_no),
+                        incomplete=f"page {page.page_no}: " + "; ".join(errors) if errors else None,
+                        source_page=page.page_no,
+                    ))
+        else:
+            assert selected_pages is not None
+            built_pages: dict[int, tuple] = {}
+            all_errors = []
+            worst_status = ConversionStatus.SUCCESS
+            for res in results:
+                normalize_document(res.document)
+                all_errors.extend(res.errors)
+                if res.status != ConversionStatus.SUCCESS and worst_status == ConversionStatus.SUCCESS:
+                    worst_status = res.status
+                for page in res.pages:
+                    built_pages[page.page_no] = (page, res.document, res.errors)
+            for index, page_no in enumerate(selected_pages, 1):
+                if page_no in ocr_pages:
+                    records.append(PageRecord(
+                        page=index, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0, stop=None,
+                        capped=False, payload={"blocks": []}, stats={}, markdown="", text="",
+                        incomplete=None, source_page=page_no,
+                    ))
+                    continue
+                built = built_pages.get(page_no)
+                if built is None:
+                    errors = [error.error_message for error in all_errors if error.page_no == page_no]
+                    chunk_stray = [error.error_message for error in all_errors if not error.page_no]
+                    if (
+                        not errors
+                        and not chunk_stray
+                        and not source_warning
+                        and (built_pages or worst_status == ConversionStatus.SUCCESS)
+                        and not is_nonblank_page(execution.pdf, page_no)
+                    ):
+                        records.append(PageRecord(
+                            page=index, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0,
+                            stop=None, capped=False, payload={}, stats={}, markdown="", text="",
+                            incomplete=None, source_page=page_no,
+                        ))
+                        continue
+                    if source_warning:
+                        errors.append(source_warning)
+                    if not errors:
+                        errors = ["; ".join(chunk_stray) if chunk_stray else "native conversion failed for page"]
+                    records.append(PageRecord(
+                        page=index, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0, stop=None,
+                        capped=False, payload={}, stats={}, markdown="", text="",
+                        incomplete=f"page {page_no}: " + "; ".join(errors), source_page=page_no,
+                    ))
+                    continue
+                _, document, res_errors = built
+                omit = tuple(region.bbox for region in execution.ocr_regions if region.page == page_no)
+                errors = [error.error_message for error in res_errors if error.page_no == page_no]
+                if source_warning:
+                    errors.append(source_warning)
+                blocks = blocks_of(document, page_no, omit=omit)
+                if execution.transcriber == self.kind:
+                    errors += ["table has no readable cells; OCR is required" for block in blocks if block["error"]]
+                records.append(PageRecord(
+                    page=index, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0, stop=None,
+                    capped=False, payload={"blocks": blocks} if blocks else {}, stats={},
+                    markdown=document.export_to_markdown(page_no=page_no),
+                    text=document.export_to_text(page_no=page_no),
+                    incomplete=f"page {page_no}: " + "; ".join(errors) if errors else None, source_page=page_no,
+                ))
+
+        stray = "; ".join(error.error_message for error in all_errors if not error.page_no)
         unattributed = source_warning if not records else None
-        if result.status != ConversionStatus.SUCCESS:
-            status = f"native PDF extraction: {result.status.value}"
+        if worst_status != ConversionStatus.SUCCESS:
+            status = f"native PDF extraction: {worst_status.value}"
             attributed = any(record.incomplete for record in records)
             unattributed = f"{status}: {stray}" if stray else (None if attributed else status)
-        header = {"prompt": None, "scale": 1.0, "max_size": None, "max_output_tokens": None,
-                  "generation_params": None, "errors": [error.model_dump(mode="json") for error in result.errors],
-                  "docling_status": result.status.value}
+        header: dict = {"prompt": None, "scale": 1.0, "max_size": None, "max_output_tokens": None,
+                        "generation_params": None, "errors": [error.model_dump(mode="json") for error in all_errors],
+                        "docling_status": worst_status.value}
+        if repair_info is not None:
+            header["pages_tree_repair"] = repair_info
         emit({"type": "phase", "name": "export", "total": None})
         return Transcription(header, records, unattributed)
