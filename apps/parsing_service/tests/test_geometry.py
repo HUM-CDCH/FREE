@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from kei_exp.geometry import CropTransform, ordered_box
+from kei_exp.geometry import CropTransform, crop_overlap, ordered_box
 from kei_exp.kie.ingest_model import Page as IngestPage
 from kei_exp.kie.ingest_model import Placement
 from kei_exp.pages import BookPage, PdfPages
@@ -21,6 +21,16 @@ def test_ordered_box_keeps_a_box_and_refuses_an_empty_one():
     for box in [(10, 0, 10, 5), (10, 0, 5, 5), (0, 5, 5, 5)]:
         with pytest.raises(ValueError):
             ordered_box(box)
+
+
+def test_expanded_artwork_respects_the_original_half_open_edges():
+    transform = CropTransform(10, 20, .5, 2, None)
+    target = (12, 24, 16, 32)
+    assert crop_overlap([(12, 6), (4, 2)], transform, target) == "inside"
+    assert crop_overlap([(0, 0), (4, 6)], transform, target) == "outside"
+    assert crop_overlap([(4, 6), (12, 7)], transform, target) == "outside"
+    assert crop_overlap([(0, 0), (5, 3)], transform, target) == "crossing"
+    assert crop_overlap([(3, 1), (13, 7)], transform, target) == "crossing"
 
 
 def test_pdfium_transform_records_the_canvas_rounding(scan_pdf):

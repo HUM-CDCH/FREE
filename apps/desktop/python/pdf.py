@@ -71,13 +71,13 @@ from docling.exceptions import AcceleratorDeviceNotAvailableError
 from docling.utils.accelerator_utils import decide_device
 from docling_core.transforms.deserializer.doclang import DocLangDocDeserializer
 from docling_core.transforms.serializer.plain_text import PlainTextDocSerializer, PlainTextParams
-from docling_core.types.doc import DocItemLabel, FormulaItem, TextItem
 from huggingface_hub.constants import HF_HUB_CACHE
 from kei_exp import cut as cut_module
 from kei_exp import weights
 from kei_exp.canonical import sha256_file
 from kei_exp.cut import CutError, artwork_crops, context_box, cut_pages, render_region, whole_pages
 from kei_exp.files import publish
+from kei_exp.geometry import crop_overlap
 from kei_exp.kie.ingest_model import IngestConfig
 from kei_exp.kie.primitives import IngestError
 from kei_exp.kie.stages import ingest as ingest_stage
@@ -88,7 +88,7 @@ from kei_exp.regions import DEFAULT_LAYOUT_MODEL, anchor, region_info
 from kei_exp.result import Source, fingerprint, write_result
 from kei_exp.transcription import html as html_export
 from kei_exp.transcription import hybrid
-from kei_exp.transcription.native import BLOCK_LAYERS, PageBoundPipeline, blocks_of, native_regions
+from kei_exp.transcription.native import BLOCK_LAYERS, PageBoundPipeline, blocks_of, native_regions, normalize_formulas
 from kei_exp.transcription.native_pdf import visible_text_source
 from kei_exp.transcription.specs import VLM_SPECS
 from kei_exp.transcription.types import (
@@ -335,16 +335,6 @@ def _no_artifacts_path():
         settings.artifacts_path = previous
 
 
-def _normalize_formulas(document):
-    # Without formula recognition Docling leaves native formula characters in orig and exports a placeholder.
-    # Preserve those characters as text; they are not decoded LaTeX (matching native.py:495-496).
-    document.texts = [
-        TextItem(**{**item.model_dump(), "label": DocItemLabel.TEXT, "text": item.orig})
-        if isinstance(item, FormulaItem) and not item.text else item
-        for item in document.texts
-    ]
-
-
 def _table_pipeline(table_root):
     # Docling normally looks for both repositories under one root. The verified
     # snapshots have independent revisions, so do not copy, link or merge them.
@@ -387,7 +377,7 @@ def _layout(device, pdf, source, *, table_root=None):
             raise RuntimeError("Docling layout failed: " + reason)
 
         document = result.document
-        _normalize_formulas(document)
+        normalize_formulas(document)
         scans, artwork, pages = set(), [], []
         with PdfPages(pdf) as images:
             for n in source.sizes:
@@ -820,18 +810,14 @@ def _filter_expanded_blocks(blocks, active_plan, original_bbox, number, reasons)
     if transform is None:
         return blocks
     kept = []
-    x0, y0, x1, y1 = original_bbox
     for block in blocks:
-        xs = [p[0] for p in block["polygon"]]
-        ys = [p[1] for p in block["polygon"]]
-        if not xs or not ys:
+        if not block["polygon"]:
             kept.append(block)
             continue
-        a, b, c, d = transform.to_unit_points((min(xs), min(ys), max(xs), max(ys)))
-        if c <= x0 or a >= x1 or d <= y0 or b >= y1:
+        overlap = crop_overlap(block["polygon"], transform, original_bbox)
+        if overlap == "outside":
             continue
-        if (not (a >= x0 and b >= y0 and c <= x1 and d <= y1)
-                and not block["skipped"] and html_to_text(block["html"]).strip()):
+        if overlap == "crossing" and not block["skipped"] and html_to_text(block["html"]).strip():
             reasons.append(f"OCR text crosses the original artwork boundary on page {number}; ownership is ambiguous")
         kept.append(block)
     return kept

@@ -562,6 +562,13 @@ def _contiguous_intervals(selected: list[int], excluded: frozenset[int]) -> list
     return intervals
 
 
+def normalize_formulas(document: DoclingDocument) -> None:
+    # Without formula recognition Docling leaves native formula characters in orig and exports a placeholder.
+    # Preserve those characters as text; they are not decoded LaTeX.
+    document.texts = [TextItem(**{**item.model_dump(), "label": DocItemLabel.TEXT, "text": item.orig})
+                      if isinstance(item, FormulaItem) and not item.text else item for item in document.texts]
+
+
 class NativeText:
     """Transcriber over the PDF's own text through Docling's standard layout/table pipeline: no OCR, VLM or server."""
     kind = "native"
@@ -701,17 +708,11 @@ class NativeText:
                             pass
                     raise caught_error
 
-        def normalize_document(document: DoclingDocument) -> None:
-            # Without formula recognition Docling leaves native formula characters in orig and exports a placeholder.
-            # Preserve those characters as text; they are not decoded LaTeX.
-            document.texts = [TextItem(**{**item.model_dump(), "label": DocItemLabel.TEXT, "text": item.orig})
-                              if isinstance(item, FormulaItem) and not item.text else item for item in document.texts]
-
         records: list[PageRecord] = []
         if not ocr_pages:
             result = results[0]
             document = result.document
-            normalize_document(document)
+            normalize_formulas(document)
             all_errors = list(result.errors)
             worst_status = result.status
             built_by_no = {page.page_no: page for page in result.pages}
@@ -792,7 +793,7 @@ class NativeText:
             all_errors = []
             worst_status = ConversionStatus.SUCCESS
             for res in results:
-                normalize_document(res.document)
+                normalize_formulas(res.document)
                 all_errors.extend(res.errors)
                 if res.status != ConversionStatus.SUCCESS and worst_status == ConversionStatus.SUCCESS:
                     worst_status = res.status

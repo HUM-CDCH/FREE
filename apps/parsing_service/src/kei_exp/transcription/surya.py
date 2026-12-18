@@ -13,6 +13,7 @@ import pypdfium2 as pdfium
 from PIL import Image
 
 from kei_exp._pdfium import pdfium_lock
+from kei_exp.geometry import crop_overlap
 from kei_exp.models import MODELS
 from kei_exp.pages import check_render_size
 from kei_exp.progress import STOP_REASONS, Emit
@@ -444,14 +445,11 @@ class SuryaOcr:
                     if region.bbox != target:  # the recovered input includes neighbouring native text
                         assert region.transform is not None
                         kept_blocks = []
-                        x0, y0, x1, y1 = target
                         for block in blocks:
-                            xs, ys = zip(*block.polygon)
-                            a, b, c, d = region.transform.to_unit_points((min(xs), min(ys), max(xs), max(ys)))
-                            if c <= x0 or a >= x1 or d <= y0 or b >= y1:
+                            overlap = crop_overlap(block.polygon, region.transform, target)
+                            if overlap == "outside":
                                 continue
-                            if not (a >= x0 and b >= y0 and c <= x1 and d <= y1) and not block.skipped \
-                                    and html_to_text(block.html).strip():
+                            if overlap == "crossing" and not block.skipped and html_to_text(block.html).strip():
                                 reasons.append(f"{where(crop, execution.pages, number)}: OCR text crosses the original "
                                                "artwork boundary; ownership is ambiguous")
                             kept_blocks.append(block)  # retain ambiguous text in diagnostics, refuse acceptance below

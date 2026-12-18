@@ -5,7 +5,8 @@ points, 72 per inch). A leaf: no pdfium and no docling, so a reader of the resul
 converter. The renderers' own rounding rules stay with the renderers (`pages.py`); what is shared is the record
 they leave and the arithmetic every consumer applies to it.
 """
-from typing import NamedTuple, Protocol
+from collections.abc import Sequence
+from typing import Literal, NamedTuple, Protocol
 
 PointBox = tuple[float, float, float, float]   # left, top, right, bottom, in top-left points
 PixelBox = tuple[int, int, int, int]           # half-open pixel rectangle, [left, right) x [top, bottom)
@@ -34,6 +35,19 @@ class CropTransform(NamedTuple):
         left, top, right, bottom = bbox_px
         return (self.origin_x + left * self.pt_per_px_x, self.origin_y + top * self.pt_per_px_y,
                 self.origin_x + right * self.pt_per_px_x, self.origin_y + bottom * self.pt_per_px_y)
+
+
+def crop_overlap(polygon: Sequence[Sequence[float]], transform: CropTransform,
+                 target: PointBox) -> Literal["inside", "outside", "crossing"]:
+    """Classify a recognized block from an expanded crop relative to the original artwork in page points."""
+    xs, ys = zip(*polygon)
+    left, top, right, bottom = transform.to_unit_points((min(xs), min(ys), max(xs), max(ys)))
+    x0, y0, x1, y1 = target
+    if right <= x0 or left >= x1 or bottom <= y0 or top >= y1:
+        return "outside"
+    if left >= x0 and top >= y0 and right <= x1 and bottom <= y1:
+        return "inside"
+    return "crossing"
 
 
 class Placed(Protocol):
