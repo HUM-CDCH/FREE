@@ -7,8 +7,19 @@ const role = z.enum(['chat', 'schema', 'extract'])
 const key = z.string().regex(/^[!-~]{1,4096}$/)
 export const CODEX_AUTH_URL_RE = /https?:(?:\\?\/){2}auth\.openai\.com\\?\/(?:oauth\\?\/|codex\\?\/device\b)/i
 export const CREDENTIAL_URL_RE = /https?:(?:\\?\/){2}[^\s/@?#\\]+(?::[^\s/@?#\\]*)?@/i
+const PRINTABLE_ASCII_UNICODE_ESCAPE_RE = /\\u00([2-6][0-9a-f]|7[0-9a-e])/gi
+export function decodeAsciiEscapesForAuthCheck(text: string): string {
+  if (!text.includes('\\')) return text
+  return text
+    .replace(PRINTABLE_ASCII_UNICODE_ESCAPE_RE, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\\//g, '/')
+}
 export function containsAuthUrl(text: string): boolean {
-  return Boolean(text && (CODEX_AUTH_URL_RE.test(text) || CREDENTIAL_URL_RE.test(text)))
+  if (!text) return false
+  if (CODEX_AUTH_URL_RE.test(text) || CREDENTIAL_URL_RE.test(text)) return true
+  if (!text.includes('\\')) return false
+  const decoded = decodeAsciiEscapesForAuthCheck(text)
+  return decoded !== text && (CODEX_AUTH_URL_RE.test(decoded) || CREDENTIAL_URL_RE.test(decoded))
 }
 const spec = z.strictObject({
   provider: z.enum(['codex-cli', 'openai', 'openai-compatible']),

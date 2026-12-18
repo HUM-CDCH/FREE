@@ -69,6 +69,7 @@ export const TEMPLATE_CHANGE_NONE_REPLY = 'The template already covers this. To 
 export type HeardRequest = {
   action: 'generate' | 'confirm' | 'correct'
   offer: ChatOffer | null
+  generateToken?: string
   said?: {
     message: string
     history: ChatHistory
@@ -444,8 +445,13 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
   const [extractRequest, setExtractRequest] = useState<number | null>(null)
   const extractRequests = useRef(0)
   const [heard, setHeard] = useState<HeardRequest | null>(null)
-  const hear = useCallback((action: HeardRequest['action'], offer: ChatOffer | null | undefined, said?: HeardRequest['said']) =>
-    setHeard({ action, offer: offer ?? null, ...(said ? { said } : {}) }), [])
+  const hear = useCallback((
+    action: HeardRequest['action'],
+    offer: ChatOffer | null | undefined,
+    said?: HeardRequest['said'],
+    generateToken?: string,
+  ) =>
+    setHeard({ action, offer: offer ?? null, ...(said ? { said } : {}), ...(generateToken ? { generateToken } : {}) }), [])
   const clearHeard = useCallback(() => setHeard(null), [])
   const appendMessage = useCallback(
     (message: string, targetDocument?: CorrectionDocument | null) => {
@@ -606,6 +612,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
         return
       }
       const original = schema.snapshot().draft?.schemaNodes ?? EMPTY_NODES
+      const originalRecordDescription = schema.snapshot().draft?.recordDescription
       const originalDraftVersion = schema.snapshot().draftVersion
       const originalSchemaRevisionId = modelContext.schemaRevisionId
       // The conversation goes with the message (the instructions before the first schema, then this chat), its latest
@@ -679,13 +686,13 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
           // What the template made again should hold joins the instructions it is generated with.
           keepSent()
           if (response.focus) instructions.add(response.focus)
-          hear(response.action, offer)
+          hear(response.action, offer, undefined, response.generateToken)
         }
       } else if (response.status === 'refused' || response.status === 'failed') {
         say(`${response.status === 'refused' ? 'Request refused' : 'Request failed'}: ${response.message}`)
       } else {
-        const proposal = deriveSchemaProposal(original, response)
-        if (proposal.changes.length === 0 && proposal.issues.length === 0) {
+        const proposal = deriveSchemaProposal(original, response, originalRecordDescription)
+        if (proposal.changes.length === 0 && proposal.issues.length === 0 && !proposal.recordDescription) {
           say(direct ? TEMPLATE_CHANGE_NONE_REPLY : 'That leaves the template as it is: every field already fits it. To extract values, say so, or choose the step below.')
         } else {
           keepSent()
@@ -858,7 +865,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
             pendingInstructionDocumentRef.current = originalDocument
             try { instructions.add(reply.focus) } finally { pendingInstructionDocumentRef.current = undefined }
           }
-          hear(reply.action === 'extract' ? 'generate' : reply.action, offer)
+          hear(reply.action === 'extract' ? 'generate' : reply.action, offer, undefined, reply.generateToken)
         }
       }
       else {

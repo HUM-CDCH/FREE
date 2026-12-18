@@ -73,6 +73,8 @@ type Props = {
   /** Currently selected extraction schema ID across Project and Inspector views. */
   selectedSchemaId?: string | null
   onSelectSchema?: (extractionSchemaId: string | null) => void
+  /** Notified immediately when a template is deleted so stale async summaries never re-pin it. */
+  onSchemaDeleted?: (extractionSchemaId: string) => void
   openDocument: (documentId: string) => void
   /** Reads the live navigation location so async template creation never overrides newer navigation. */
   getNavLocation?: () => ProjectNavLocation
@@ -366,7 +368,7 @@ function fallbackSchemaSummaries(
 }
 
 export default function Project({
-  data, projectId, activeDocumentId, selectedSchemaId, onSelectSchema, openDocument, getNavLocation, onOpenTemplate, onRunBatch, onHome, onImport, onReprocess, modelControls, runs,
+  data, projectId, activeDocumentId, selectedSchemaId, onSelectSchema, onSchemaDeleted, openDocument, getNavLocation, onOpenTemplate, onRunBatch, onHome, onImport, onReprocess, modelControls, runs,
 }: Props) {
   const { work, refresh, connect } = useSession()
   const mountedRef = useRef(true)
@@ -977,6 +979,7 @@ export default function Project({
           onConfirm={async () => {
             try {
               await deleteDesktopExtractionSchema(deletingSchema.id)
+              onSchemaDeleted?.(deletingSchema.id)
               if (deletingSchema.id === effectiveSelectedSchemaId) selectSchemaByUser(null)
               setFetchedSchemas(curr =>
                 curr?.projectId === projectId

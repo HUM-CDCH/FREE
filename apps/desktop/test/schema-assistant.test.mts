@@ -2138,3 +2138,74 @@ test('proposeCorrections never emits lone UTF-16 surrogates when truncating temp
   assert.equal(proposal.templateChange!.isWellFormed(), true, 'truncated templateChange must never end in a lone high surrogate')
   assert.equal(/\\u[dD][89aAbBcCdDeEfF][0-9a-fA-F]{2}/.test(JSON.stringify(proposal)), false)
 })
+
+test('SchemaAssistant snapshots Codex auth epoch before pre-screening and rejects with connection_changed across all 4 operations if epoch advances mid-scan (#1)', async () => {
+  const codexTarget: Target = {
+    id: randomUUID(),
+    provider: 'codex-cli',
+    model: 'gpt-5',
+    baseUrl: 'codex://local',
+    contextTokens: 32_768,
+    maxTokens: 8_192,
+    credential: 'none',
+  }
+  const schema = {
+    recordDescription: 'Clean record',
+    schemaNodes: [{ id: 'f1', name: 'title', type: 'string' as const }],
+  }
+
+  for (const op of ['generateSchema', 'schemaChat', 'editSchema', 'proposeCorrections'] as const) {
+    let codexEpoch = 0
+    let dispatches = 0
+    let scanStarted!: () => void
+    const hitScan = new Promise<void>((resolve) => { scanStarted = resolve })
+    let releaseScan!: () => void
+    const scanGate = new Promise<void>((resolve) => { releaseScan = resolve })
+
+    const assistant = new SchemaAssistant({
+      documentMarkdown: () => ({ markdown: '# Confidential' }),
+      loadExtraction: () => ({
+        extractionId: EXTRACTION_ID,
+        snapshotVersion: 1,
+        markdown: '# Confidential',
+        values: [],
+      }),
+      resolveTarget: () => codexTarget,
+      getCodexAuthEpoch: () => codexEpoch,
+      loadConnection: async (t) => ({
+        providerId: t.provider,
+        id: t.model,
+        baseUrl: t.baseUrl,
+        contextTokens: t.contextTokens,
+        maxTokens: t.maxTokens,
+        codexAuthEpoch: codexEpoch,
+      }),
+      containsAnySecretIn: async () => {
+        scanStarted()
+        await scanGate
+        return false
+      },
+      complete: async () => {
+        dispatches++
+        return { text: '{"intent":"question","focus":null}', inputTokens: 1, outputTokens: 1 }
+      },
+    })
+
+    const pending =
+      op === 'generateSchema'
+        ? assistant.generateSchema({ projectId: PROJECT_ID, sourceRevisionIds: [SOURCE_A], operationId: randomUUID() })
+        : op === 'schemaChat'
+          ? assistant.schemaChat({ projectId: PROJECT_ID, message: 'Summarize', activeSourceRevisionId: SOURCE_A, operationId: randomUUID() })
+          : op === 'editSchema'
+            ? assistant.editSchema({ projectId: PROJECT_ID, instruction: 'Add date', currentSchema: schema, activeSourceRevisionId: SOURCE_A, operationId: randomUUID() })
+            : assistant.proposeCorrections({ projectId: PROJECT_ID, extractionId: EXTRACTION_ID, instruction: 'Fix title', operationId: randomUUID() })
+
+    await hitScan
+    // Codex login/logout advances epoch 0 -> 1 BEFORE first loadConnection!
+    codexEpoch = 1
+    releaseScan()
+
+    await assert.rejects(pending, (err: Error) => err.message === 'connection_changed')
+    assert.equal(dispatches, 0, `${op} MUST NOT dispatch at epoch 1 when Codex auth changed during pre-screening`)
+  }
+})

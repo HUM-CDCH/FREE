@@ -64,9 +64,11 @@ const {
 const {
   commitAdmittedJobSelection,
   guardAdmitForActiveDocument,
+  isReviewLockedForAdmission,
   quitWithFlush,
   pinSelectedTemplateId,
   resolveDisplayedSourceRevisionId,
+  runGuardedNavigation,
   selectHistoricalJob,
   shouldGuardJobViewSwitch,
   shouldSelectAdmittedExtraction,
@@ -4690,4 +4692,177 @@ test('Round 14 #11, #12, #15 & #16: post-admit Review guard pins old job, active
     ;(dom.window as unknown as { close?: () => void }).close?.()
     Object.assign(globalThis, saved)
   }
+})
+
+test('Round 15 #2, #9, #12 & #13: generateToken forwarding, Review lock until admitted job arrives in state.jobs, App.guardNavigation cancellation, and deleted sole template cleanup', async () => {
+  // #2: desktopSchemaChatTransport preserves generateToken on requested replies, and runDesktopSchemaGeneration
+  //     forwards generateToken into generateSchema IPC ONLY when provided (omitted on manual Generate).
+  const GEN_TOKEN = '34343434-3434-4343-8343-343434343434'
+  const chatTransport = desktopSchemaChatTransport({
+    projectId: PROJECT_ID,
+    getCurrentSchema: () => null,
+    hasExtraction: () => false,
+    invoke: async <T,>(method: string) => {
+      if (method === 'schemaChat') {
+        return { kind: 'requested', action: 'confirm', focus: null, generateToken: GEN_TOKEN } as T
+      }
+      return null as T
+    },
+  })
+  const chatReply = await chatTransport.chat(
+    { projectContextId: PROJECT_ID, sourceRepresentationRevisionId: SRC_REV_1 },
+    'yes',
+    new AbortController().signal,
+    'op-r15-1',
+    [],
+    'Generate template',
+  )
+  assert.deepEqual(chatReply, { kind: 'requested', action: 'confirm', focus: null, generateToken: GEN_TOKEN })
+
+  const genPayloads: Array<Record<string, unknown>> = []
+  const genRev1: SchemaRevision = {
+    schemaRevisionId: REV_1,
+    extractionSchemaId: SCHEMA_ID,
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    stabilisedAt: null,
+    recordDescription: 'Entries',
+    recordScope: 'records',
+    schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }],
+  }
+  const genInvoke = async <T,>(method: string, params?: object): Promise<T> => {
+    const p = (params ?? {}) as Record<string, unknown>
+    if (method === 'listSchemaRevisions') return [] as T
+    if (method === 'generateSchema') {
+      genPayloads.push(p)
+      return { template: { _description: 'Entries', title: 'string' }, fieldDescriptions: [], sourceCoverage: null } as T
+    }
+    if (method === 'appendSchemaRevision') {
+      return { id: REV_2, extractionSchemaId: SCHEMA_ID, revisionNumber: 2, definition: p.definition, stabilisedAt: null } as T
+    }
+    return null as T
+  }
+  const genCtrl = createSchemaEditorController(
+    createDesktopSchemaPersistence({ projectId: PROJECT_ID, initial: genRev1, debounceMs: 0, invoke: genInvoke }),
+    { initialDraft: { recordDescription: genRev1.recordDescription, schemaNodes: genRev1.schemaNodes }, initialRevisionNumber: 1, initialExtractableRevisionId: REV_1 },
+  )
+  await runDesktopSchemaGeneration({
+    schema: genCtrl,
+    projectId: PROJECT_ID,
+    sourceRevisionId: SRC_REV_1,
+    instruction: 'Generate with token',
+    generateToken: GEN_TOKEN,
+    invoke: genInvoke,
+  })
+  assert.equal(genPayloads[0]?.generateToken, GEN_TOKEN)
+  await runDesktopSchemaGeneration({
+    schema: genCtrl,
+    projectId: PROJECT_ID,
+    sourceRevisionId: SRC_REV_1,
+    instruction: 'Manual generate without token',
+    invoke: genInvoke,
+  })
+  assert.equal('generateToken' in (genPayloads[1] ?? {}), false)
+  genCtrl.dispose()
+
+  // #9: Review stays locked AFTER admit returns while pendingAdmittedJob is missing from state.jobs,
+  //     and unlocks only once state.jobs includes the newly admitted job (or document switches).
+  const DOC_1 = 'doc-r15-1'
+  const DOC_2 = 'doc-r15-2'
+  assert.equal(
+    isReviewLockedForAdmission({
+      activeSourceRevisionId: SRC_REV_1,
+      activeDocumentId: DOC_1,
+      admittingSources: {},
+      pendingAdmittedJob: { documentId: DOC_1, jobId: 'job-new' },
+      jobs: [{ id: 'job-old' }],
+    }),
+    true,
+    'Review MUST stay locked during slow workspace refresh before job-new appears in state.jobs',
+  )
+  assert.equal(
+    isReviewLockedForAdmission({
+      activeSourceRevisionId: SRC_REV_1,
+      activeDocumentId: DOC_1,
+      admittingSources: {},
+      pendingAdmittedJob: { documentId: DOC_1, jobId: 'job-new' },
+      jobs: [{ id: 'job-new' }, { id: 'job-old' }],
+    }),
+    false,
+    'Review unlocks once job-new arrives in state.jobs',
+  )
+  assert.equal(
+    isReviewLockedForAdmission({
+      activeSourceRevisionId: SRC_REV_2,
+      activeDocumentId: DOC_2,
+      admittingSources: {},
+      pendingAdmittedJob: { documentId: DOC_1, jobId: 'job-new' },
+      jobs: [{ id: 'job-old' }],
+    }),
+    false,
+    'Unrelated document DOC_2 is not locked by DOC_1 pending admission',
+  )
+
+  // #12: App.guardNavigation (used by Open project page & historical extraction selection) is cancelled
+  //      when active-tab reselection notifies onSupersedeNavigation before the flush settles.
+  const appNavSeqRef = { current: 0 }
+  const flushGate = Promise.withResolvers<void>()
+  let committedOpenProject = false
+  const pendingOpenProject = runGuardedNavigation({
+    seqRef: appNavSeqRef,
+    flushBeforeLeave: () => flushGate.promise,
+    navigate: () => { committedOpenProject = true },
+  })
+  // Simulate active-tab reselection superseding app-level navigation while flush is in flight.
+  appNavSeqRef.current += 1
+  flushGate.resolve()
+  assert.equal(await pendingOpenProject, false)
+  assert.equal(committedOpenProject, false, 'superseded Open project page navigation MUST NOT close active document')
+
+  // Without superseding, guarded navigation commits cleanly once flush resolves.
+  const flushGate2 = Promise.withResolvers<void>()
+  let committedSecond = false
+  const secondNav = runGuardedNavigation({
+    seqRef: appNavSeqRef,
+    flushBeforeLeave: () => flushGate2.promise,
+    navigate: () => { committedSecond = true },
+  })
+  flushGate2.resolve()
+  assert.equal(await secondNav, true)
+  assert.equal(committedSecond, true)
+
+  // #13: Deleting the project's sole selected template must NEVER re-pin the deleted ID from stale summaries
+  //      or preserve an obsolete ID when refreshed summaries become empty `[]`.
+  const soleSummary = {
+    id: 'schema-sole',
+    projectContextId: PROJECT_ID,
+    name: 'Sole Template',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    latestRevisionId: REV_1,
+    latestRevisionNumber: 1,
+    latestOrigin: 'researcher-edit' as const,
+    latestSummary: 'Initial',
+    latestCreatedAt: '2026-12-01T00:00:00.000Z',
+    latestStabilisedAt: null,
+    latestFieldCount: 1,
+    hasStabilisedRevision: false,
+    extractionCount: 0,
+  }
+  const deletedSet = new Set(['schema-sole'])
+  assert.equal(
+    pinSelectedTemplateId(null, [soleSummary], null, deletedSet),
+    null,
+    'stale summaries containing deleted sole template must NOT re-pin it',
+  )
+  assert.equal(
+    pinSelectedTemplateId('schema-sole', [], null, null),
+    null,
+    'empty refreshed summaries must clear obsolete selectedSchemaId to null',
+  )
+  assert.equal(
+    pinSelectedTemplateId('schema-new', [], 'schema-new', null),
+    'schema-new',
+    'newly created pendingCreatedSchemaId is still preserved before refresh includes it',
+  )
 })

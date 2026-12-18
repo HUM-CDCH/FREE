@@ -471,7 +471,11 @@ export type SchemaProposalValidity = { ok: true } | { ok: false; reason: 'stale'
 export type SchemaProposalHandle = {
   release(): void
   validity(): SchemaProposalValidity
-  apply(mutator: (nodes: SchemaNode[]) => SchemaNode[], message: string): SchemaMutationResult | Exclude<SchemaProposalValidity, { ok: true }>
+  apply(
+    mutator: (nodes: SchemaNode[]) => SchemaNode[],
+    message: string,
+    recordDescription?: string,
+  ): SchemaMutationResult | Exclude<SchemaProposalValidity, { ok: true }>
 }
 
 export type SchemaLocalInput = {
@@ -824,7 +828,11 @@ export function createSchemaEditorController(
     }))
   }
 
-  function mutate(mutator: (nodes: SchemaNode[]) => SchemaNode[], message: string): SchemaMutationResult {
+  function mutate(
+    mutator: (nodes: SchemaNode[]) => SchemaNode[],
+    message: string,
+    nextRecordDescription?: string,
+  ): SchemaMutationResult {
     if (!draft) return { ok: false, reason: 'no-draft' }
     const nextNodes = mutator(draft.schemaNodes)
     const fields = enumerateFieldPaths(nextNodes)
@@ -834,7 +842,7 @@ export function createSchemaEditorController(
       ? { ok: false, reason: 'duplicate-name', duplicateName: violation.duplicateName }
       : { ok: false, reason: 'validation', message: violation.message }
     applyDraft(
-      { recordDescription: draft.recordDescription, schemaNodes: nextNodes },
+      { recordDescription: nextRecordDescription ?? draft.recordDescription, schemaNodes: nextNodes },
       message,
     )
     return { ok: true }
@@ -958,7 +966,13 @@ export function createSchemaEditorController(
         draftVersion += 1
       }
       replacementVersion += 1
-      sourceCoverage = coverage
+      const revisionAdvanced =
+        prevSave === null ||
+        revision.schemaRevisionId !== prevSave.acknowledged.schemaRevisionId ||
+        revision.revisionNumber !== prevSave.acknowledged.revisionNumber
+      if (revisionAdvanced) {
+        sourceCoverage = coverage
+      }
       return true
     }
     if (signal?.aborted || disposed) return false
@@ -1280,12 +1294,12 @@ export function createSchemaEditorController(
       return {
         validity,
         release() { if (proposal === token) { proposal = null; publish() } },
-        apply(mutator, message) {
+        apply(mutator, message, recordDescription) {
           const valid = validity()
           if (!valid.ok) return valid
           // Keep proposal ownership held while mutate() runs persistence.edit(), so no subscriber
           // can treat the controller as idle and switch templates before the edit is queued on this schema.
-          const result = mutate(mutator, message)
+          const result = mutate(mutator, message, recordDescription)
           if (result.ok) proposal = null
           publish()
           return result

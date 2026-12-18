@@ -30,7 +30,7 @@ export type RailChatProps = {
   schema: SchemaEditorController
   sourceDocumentName: string
   /** Extraction Schema generation; omitted where generation is unavailable. */
-  onGenerate?: (instruction: string) => void
+  onGenerate?: (instruction: string, generateToken?: string) => void
   /** Asks to generate the template again once there is one (the Regenerate dialog), where the workspace can. */
   onRegenerate?: () => void
   recordScope?: { value: RecordScope | null; onChange: (scope: RecordScope) => void; disabled?: boolean }
@@ -159,6 +159,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       removed: pending.changes.filter((change) => change.kind === 'removed').length,
       modified: pending.changes.filter((change) => change.kind === 'modified').length,
       unresolved: pending.changes.flatMap((change) => change.outcome === 'unresolved' && change.reason ? [change.reason] : []),
+      ...(pending.recordDescription ? { recordDescription: pending.recordDescription } : {}),
       canApply: proposalReview.canApply,
       reruns: chat.proposalReruns,
     },
@@ -259,7 +260,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   // The step a message is sent beside, with its ticks, which a "yes" goes ahead with (ADR 0034).
   const offer = (card: StepCard | null): ChatOffer | null => card && { card, picked: picked ? [...picked] : [] }
 
-  function choose(card: StepCard, option: StepOption, text = '', ticks: ReadonlySet<string> | null = picked) {
+  function choose(card: StepCard, option: StepOption, text = '', ticks: ReadonlySet<string> | null = picked, generateToken?: string) {
     const ids = option.picks && card.picker && ticks ? card.picker.documents.map(({ id }) => id).filter((id) => ticks.has(id)) : []
     if (option.disabled || (option.picks && !pickable(card, ids.length))) return
     // A choice made under another view leaves the view as it is; the next step shows there, folded above the composer.
@@ -290,7 +291,10 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     // The offered run answers one request: running, or setting it aside unsaid, ends it.
     if (card.key.startsWith('rerun-offer:') && !said) corrections?.dismissRerun?.()
     const act: Record<StepAction, () => void> = {
-      generate: () => onGenerate?.(instructions.text),
+      generate: () => {
+        if (generateToken !== undefined) onGenerate?.(instructions.text, generateToken)
+        else onGenerate?.(instructions.text)
+      },
       'stop-generation': () => schema.cancelGeneration(),
       apply: () => { chat.apply() },
       // The run saves the applied template first, as Run does (ADR 0037); a refused Apply runs nothing.
@@ -506,7 +510,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       return
     }
     const confirmed = request.offer && confirmedOption(guide, request.offer.card)
-    if (confirmed) choose(confirmed.card, confirmed.option, '', new Set(request.offer!.picked))
+    if (confirmed) choose(confirmed.card, confirmed.option, '', new Set(request.offer!.picked), request.generateToken)
     else appendMessage(NOTHING_TO_CONFIRM_REPLY)
   })
   useEffect(() => {

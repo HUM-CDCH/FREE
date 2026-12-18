@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { format } from './format.ts'
-import { httpBaseUrl, validateConfig, type CodexAccountPin, type ModelConfig } from './connections.ts'
+import { containsAuthUrl, httpBaseUrl, validateConfig, type CodexAccountPin, type ModelConfig } from './connections.ts'
 import { sliceUtf16Safe } from './rpc-frame.ts'
 import type { CodexAcquireResult, CodexExecutableLease } from './codex-runtime.ts'
 
@@ -38,8 +38,9 @@ export function isUnbilledFailure(error: unknown): boolean {
 
 // Scan JSON strings, including field names, overwritten duplicate fields, and truncated strings.
 export function rejectEcho(text: string, key?: string) {
-  if (!key) return
-  if (text.includes(key)) reject()
+  if (!text) return
+  if (containsAuthUrl(text)) reject()
+  if (key && text.includes(key)) reject()
   if (text.includes('\\')) {
     for (const [, content] of text.matchAll(/"((?:[^"\\]|\\.)*)(?:"|\\?$)/gs)) {
       if (!content.includes('\\')) continue
@@ -51,7 +52,7 @@ export function rejectEcho(text: string, key?: string) {
             : esc === 'b' ? '\b' : esc === 'f' ? '\f' : esc === 'n' ? '\n'
               : esc === 'r' ? '\r' : esc === 't' ? '\t' : esc)
       }
-      if (decoded.includes(key)) reject()
+      if (containsAuthUrl(decoded) || (key && decoded.includes(key))) reject()
     }
   }
 }
@@ -75,11 +76,11 @@ const TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE =
 const TOP_LEVEL_EXTRA_FORBIDDEN_PATH_RE =
   /^(?:body\.)?(?:response_format|guided_json|grammar)$/i
 const NESTED_SCHEMA_PATH_RE =
-  /\bresponse_format\s*\[|\bresponse_format\.(?!type(?![A-Za-z0-9_$\[]|\.[A-Za-z0-9_$-]))|\bjson_schema(?:\s*\[|\.[A-Za-z0-9_$-]+)|\.(?:schema|properties|items|prefixItems|\$defs|definitions|pattern|oneOf|anyOf|allOf|additionalProperties|enum|const|nullable|format|default|minimum|maximum|minLength|maxLength|minItems|maxItems|required)(?![A-Za-z0-9_$-])|(?<![A-Za-z0-9_$-])(?:properties|items|prefixItems|\$defs|definitions)\./i
+  /\bresponse_format\s*\[|\bresponse_format\.(?!type(?![A-Za-z0-9_$\[]|\.[A-Za-z0-9_$-]))[A-Za-z0-9_$-]+|\bjson_schema(?:\s*\[|\.[A-Za-z0-9_$-]+)|\.(?:schema|properties|items|prefixItems|\$defs|definitions|pattern|oneOf|anyOf|allOf|additionalProperties|enum|const|nullable|format|default|minimum|maximum|minLength|maxLength|minItems|maxItems|required)(?![A-Za-z0-9_$-])|(?<![A-Za-z0-9_$-])(?:properties|items|prefixItems|\$defs|definitions)\./i
 const MECHANISM_NAME_ALT =
   '(?:response_format(?:\\.type(?![A-Za-z0-9_$\\[]|\\.[A-Za-z0-9_$-]))?|json_schema|json_object|structured[_\\s]outputs?|guided_json|grammar)\\b'
 const PARAM_STOPWORD_ALT =
-  '(?:for|with|on|in|by|of|to|from|at|is|are|was|were|be|been|has|have|had|cannot|cant|does|doesnt|do|dont|not|the|a|an|this|that|these|those|following|same|such|specified|provided|given|supplied|requested|passed|sent|type|format|mode|field|parameter|param|property|option|argument|setting|feature|keyword)\\b'
+  '(?:for|with|on|in|by|of|to|from|at|it|is|are|was|were|be|been|has|have|had|cannot|cant|does|doesnt|do|dont|not|the|a|an|this|that|these|those|following|same|such|specified|provided|given|supplied|requested|passed|sent|type|format|mode|field|parameter|param|property|option|argument|setting|feature|keyword)\\b'
 const NAMED_NON_MECHANISM_PARAM_RE = new RegExp(
   [
     `\\b(?:unsupported|unknown|unrecognized|invalid|unexpected|disallowed|forbidden)\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|format)\\b(?:\\s*[:=\\-]\\s*|\\s+)(?:(?:the|a|an)\\s+)?(?:value\\b(?:\\s*[:=\\-]\\s*|\\s+))?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*`,
@@ -87,6 +88,8 @@ const NAMED_NON_MECHANISM_PARAM_RE = new RegExp(
     `\\b(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:parameter|param|field|property|option|argument|setting)\\s+(?:is|are|not\\s+supported|unsupported|disallowed|forbidden|unknown|unrecognized)\\b`,
     `\\b(?:does\\s+not\\s+support|doesnt\\s+support|cannot\\s+use|cant\\s+use|unsupported|not\\s+supported|not\\s+allowed|not\\s+permitted|unrecognized|unknown|unexpected|invalid|disallows?|disallowed|forbids?|forbidden|rejects?)\\s+(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|keyword)\\b`,
     `\\b(?:does\\s+not\\s+support|doesnt\\s+support|unsupported|disallows?|forbids?|rejects?)\\s+(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+in\\s+(?:response_format|json_schema)\\b`,
+    `\\b(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|invalid|unknown|unrecognized|disallowed|forbidden|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|cant\\s+be\\s+used)\\s+(?:in|for|on|under|within|by)\\s+(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\b`,
+    `\\b(?:in|for|under|within)\\s+(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\s*[:,]\\s*(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|invalid|unknown|unrecognized|disallowed|forbidden|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|cant\\s+be\\s+used)\\b`,
   ].join('|'),
   'i',
 )

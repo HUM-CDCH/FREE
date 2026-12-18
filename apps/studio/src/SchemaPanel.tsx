@@ -517,7 +517,33 @@ function SchemaPanel({
                   <textarea id={descriptionInputId} ref={descriptionRef} aria-label="What one record is" autoFocus className="mt-1 block w-full resize-none rounded-[3px] border border-line bg-transparent px-2 py-1 text-secondary leading-relaxed text-ink outline-none focus:border-line-strong" rows={DESCRIPTION_ROWS.min} value={recordDescriptionDraft} onChange={event => inputHandle?.update(event.target.value)} />
                   {editingError && <p role="alert">{editingError}</p>}
                   <Button variant="positive" onClick={saveEdit}>Save</Button><Button onClick={cancelEdit}>Cancel</Button>
-                </> : <button type="button" aria-label="Edit description" disabled={editDisabled} onClick={editDescription}
+                </> : proposalReview.pending?.recordDescription ? (
+                  <div className="mt-1 rounded-[3px] border border-accent/40 bg-accent-ghost px-2.5 py-2 text-secondary">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1 space-y-1 [overflow-wrap:anywhere]">
+                        {proposalReview.pending.recordDescription.before && (
+                          <p className="m-0 text-compact text-ink-muted line-through">
+                            {proposalReview.pending.recordDescription.before}
+                          </p>
+                        )}
+                        <p className="m-0 text-secondary text-ink">
+                          {proposalReview.pending.recordDescription.after}
+                        </p>
+                      </div>
+                      {proposalReview.toggleRecordDescription && (
+                        <button
+                          type="button"
+                          aria-pressed={proposalReview.acceptedRecordDescription ?? true}
+                          aria-label={proposalReview.acceptedRecordDescription === false ? 'Accept proposed record description' : 'Reject proposed record description'}
+                          onClick={proposalReview.toggleRecordDescription}
+                          className="shrink-0 cursor-pointer rounded border border-line bg-surface px-2 py-0.5 text-compact font-semibold text-ink hover:bg-surface-muted"
+                        >
+                          {proposalReview.acceptedRecordDescription === false ? 'Skipped' : 'Accepted'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : <button type="button" aria-label="Edit description" disabled={editDisabled} onClick={editDescription}
                   className="mt-1 block min-h-9 w-full cursor-text rounded-[3px] text-left text-secondary [overflow-wrap:anywhere] outline-none hover:bg-surface-muted focus-visible:ring-1 focus-visible:ring-accent disabled:cursor-default">
                   {recordDescriptionDraft || 'Describe the record this template extracts…'}
                 </button>}

@@ -126,6 +126,8 @@ export type GuideInput = {
   instructionCount: number
   sourceDocumentName: string
   proposal: { added: number; removed: number; modified: number; unresolved: readonly string[]; canApply: boolean
+    /** Proposed change to the template's record description (`_description`). */
+    recordDescription?: { before: string; after: string } | null
     /** A template change for a request to change results (ADR 0037): applying it may also run the extraction. */
     reruns?: boolean } | null
   /** The saved Article/Catalog choice; undefined where the host has none to make. */
@@ -705,15 +707,23 @@ function schemaStep(input: GuideInput): StepCard | null {
     }
   }
   if (input.proposal) {
-    const { added, removed, modified, unresolved, canApply, reruns } = input.proposal
-    const counts = [added && `+${added} added`, removed && `−${removed} removed`, modified && `~${modified} changed`].filter(Boolean).join(' · ')
+    const { added, removed, modified, unresolved, canApply, reruns, recordDescription } = input.proposal
+    const counts = [
+      recordDescription && 'record description updated',
+      added && `+${added} added`,
+      removed && `−${removed} removed`,
+      modified && `~${modified} changed`,
+    ].filter(Boolean).join(' · ')
     // A change for a request to change results is applied and run in one choice; the run still waits for it (ADR 0037).
     const run = reruns && input.run ? input.run : null
     return {
       key: 'proposal',
       title: 'Proposed template change',
       question: run ? 'Apply these changes and extract again?' : 'Apply these changes to the template?',
-      detail: [['Changes', counts || 'none']],
+      detail: [
+        ['Changes', counts || 'none'],
+        ...(recordDescription ? [['Record description', recordDescription.after] as const] : []),
+      ],
       notice: unresolved.length > 0 ? unresolved.join(' ') : undefined,
       options: [
         // While no run can start, applying alone leads.

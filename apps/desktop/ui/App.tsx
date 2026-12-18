@@ -185,23 +185,31 @@ export function resolveViewSelection(
 /**
  * Pins the active template ID once a project opens with templates so autosaving an edit
  * on an implicitly opened approved template never silently switches to another template.
- * Holds a newly created/imported `pendingCreatedSchemaId` until async workspace refresh includes it.
+ * Holds a newly created/imported `pendingCreatedSchemaId` until async workspace refresh includes it,
+ * ignores recently deleted schema IDs while stale refresh data settles, and clears obsolete IDs
+ * when refreshed summaries are empty (`[]`).
  */
 export function pinSelectedTemplateId(
   currentSelectedSchemaId: string | null,
   extractionSchemas: DesktopWorkspaceState['extractionSchemas'],
   pendingCreatedSchemaId?: string | null,
+  deletedSchemaIds?: ReadonlySet<string> | null,
 ): string | null {
-  const summaries = extractionSchemas ?? []
-  if (currentSelectedSchemaId !== null && pendingCreatedSchemaId === currentSelectedSchemaId) {
+  const summaries = (extractionSchemas ?? []).filter(
+    item => !deletedSchemaIds?.has(item.id),
+  )
+  if (
+    currentSelectedSchemaId !== null
+    && pendingCreatedSchemaId === currentSelectedSchemaId
+    && !deletedSchemaIds?.has(currentSelectedSchemaId)
+  ) {
     return currentSelectedSchemaId
   }
-  if (summaries.length === 0) return currentSelectedSchemaId
-  if (currentSelectedSchemaId !== null) {
+  if (summaries.length === 0) return null
+  if (currentSelectedSchemaId !== null && !deletedSchemaIds?.has(currentSelectedSchemaId)) {
     if (summaries.some(item => item.id === currentSelectedSchemaId)) {
       return currentSelectedSchemaId
     }
-    return resolveSelectedProjectTemplate(summaries, null)?.id ?? null
   }
   return resolveSelectedProjectTemplate(summaries, null)?.id ?? null
 }
@@ -233,6 +241,26 @@ export async function navigateWithFlush(
   if (flushBeforeLeave) {
     await flushBeforeLeave()
   }
+  navigate()
+  return true
+}
+
+/**
+ * Runs an application-level guarded navigation (e.g. "Open project page" or historical extraction
+ * selection) with a monotonic sequence counter so reselecting the active tab or starting another
+ * navigation before the flush resolves cancels the superseded navigation cleanly.
+ */
+export async function runGuardedNavigation(options: {
+  seqRef: { current: number }
+  flushBeforeLeave: (() => Promise<void>) | null | undefined
+  navigate: () => void
+}): Promise<boolean> {
+  const { seqRef, flushBeforeLeave, navigate } = options
+  const seq = ++seqRef.current
+  if (flushBeforeLeave) {
+    await flushBeforeLeave()
+  }
+  if (seqRef.current !== seq) return false
   navigate()
   return true
 }
@@ -558,6 +586,31 @@ function Consent({ send, close }: { send: Extract<Send, { kind: 'resume' }>; clo
  * Flushes pending edits/saves (including in-flight or failed manual Review saves) BEFORE admitting
  * a new extraction that includes the currently open source document and would unmount its keyed Review.
  */
+/**
+ * True while manual Review decisions on the active document must remain locked: either an admission
+ * targeting the active source revision is in flight OR a newly admitted job for this document has not
+ * yet arrived in `state.jobs` (preventing fallback `shown = job ?? latestJob` from exposing the old run).
+ */
+export function isReviewLockedForAdmission(options: {
+  activeSourceRevisionId: string | undefined
+  activeDocumentId: string | undefined
+  admittingSources: Readonly<Record<string, number>>
+  pendingAdmittedJob: { documentId: string; jobId: string } | null
+  jobs: readonly Pick<JobSummary, 'id'>[]
+}): boolean {
+  const { activeSourceRevisionId, activeDocumentId, admittingSources, pendingAdmittedJob, jobs } = options
+  if (activeSourceRevisionId && (admittingSources[activeSourceRevisionId] ?? 0) > 0) return true
+  if (
+    activeDocumentId
+    && pendingAdmittedJob
+    && pendingAdmittedJob.documentId === activeDocumentId
+    && !jobs.some(j => j.id === pendingAdmittedJob.jobId)
+  ) {
+    return true
+  }
+  return false
+}
+
 export async function guardAdmitForActiveDocument(options: {
   activeSourceRevisionId: string | undefined
   sourceRevisionIds: readonly string[]
@@ -659,23 +712,58 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     () => pinSelectedTemplateId(null, data.extractionSchemas),
   )
   const [pendingCreatedSchemaId, setPendingCreatedSchemaId] = useState<string | null>(null)
+  const [deletedSchemaIds, setDeletedSchemaIds] = useState<ReadonlySet<string>>(() => new Set())
   const selectSchema = useCallback((nextId: string | null) => {
     setSelectedSchemaId(nextId)
+    if (nextId !== null) {
+      setDeletedSchemaIds(current => {
+        if (!current.has(nextId)) return current
+        const next = new Set(current)
+        next.delete(nextId)
+        return next
+      })
+    }
     if (nextId !== null && !(data.extractionSchemas ?? []).some(item => item.id === nextId)) {
       setPendingCreatedSchemaId(nextId)
     } else {
       setPendingCreatedSchemaId(null)
     }
   }, [data.extractionSchemas])
+  const handleSchemaDeleted = useCallback((deletedId: string) => {
+    setDeletedSchemaIds(current => {
+      const next = new Set(current)
+      next.add(deletedId)
+      return next
+    })
+    setPendingCreatedSchemaId(current => (current === deletedId ? null : current))
+    setSelectedSchemaId(current => {
+      const nextDeleted = new Set(deletedSchemaIds)
+      nextDeleted.add(deletedId)
+      return pinSelectedTemplateId(current === deletedId ? null : current, data.extractionSchemas, null, nextDeleted)
+    })
+  }, [data.extractionSchemas, deletedSchemaIds])
+  useEffect(() => {
+    if (deletedSchemaIds.size === 0) return
+    const liveIds = new Set((data.extractionSchemas ?? []).map(item => item.id))
+    const stillStale = [...deletedSchemaIds].filter(id => liveIds.has(id))
+    if (stillStale.length !== deletedSchemaIds.size) {
+      setDeletedSchemaIds(new Set(stillStale))
+    }
+  }, [data.extractionSchemas, deletedSchemaIds])
   useEffect(() => {
     if (pendingCreatedSchemaId && (data.extractionSchemas ?? []).some(item => item.id === pendingCreatedSchemaId)) {
       setPendingCreatedSchemaId(null)
       return
     }
-    const pinned = pinSelectedTemplateId(selectedSchemaId, data.extractionSchemas, pendingCreatedSchemaId)
+    const pinned = pinSelectedTemplateId(selectedSchemaId, data.extractionSchemas, pendingCreatedSchemaId, deletedSchemaIds)
     if (pinned !== selectedSchemaId) setSelectedSchemaId(pinned)
-  }, [selectedSchemaId, pendingCreatedSchemaId, data.extractionSchemas])
+  }, [selectedSchemaId, pendingCreatedSchemaId, data.extractionSchemas, deletedSchemaIds])
+  const [pendingAdmittedJob, setPendingAdmittedJobState] = useState<{ documentId: string; jobId: string } | null>(null)
   const pendingAdmittedJobRef = useRef<{ documentId: string; jobId: string } | null>(null)
+  const setPendingAdmittedJob = useCallback((next: { documentId: string; jobId: string } | null) => {
+    pendingAdmittedJobRef.current = next
+    setPendingAdmittedJobState(next)
+  }, [])
   const [admittingSources, setAdmittingSources] = useState<Record<string, number>>({})
   const markAdmittingSources = (ids: readonly string[], delta: 1 | -1) => {
     setAdmittingSources(current => {
@@ -715,9 +803,9 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     const pending = pendingAdmittedJobRef.current
     if (!pending) return
     if (pending.documentId !== documentId || jobs.some(j => j.id === pending.jobId)) {
-      pendingAdmittedJobRef.current = null
+      setPendingAdmittedJob(null)
     }
-  }, [documentId, jobs])
+  }, [documentId, jobs, setPendingAdmittedJob])
   const shownId = job?.id
   const mark = view === 'results' && evidence?.jobId === shownId ? evidence?.mark : undefined
   const reveal = useCallback((nextMark?: Mark) => {
@@ -829,7 +917,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
         readLocation: readBoardLocation,
         ensureBeforeExit,
         onSelectAdmitted: (docId, admittedId) => {
-          pendingAdmittedJobRef.current = { documentId: docId, jobId: admittedId }
+          setPendingAdmittedJob({ documentId: docId, jobId: admittedId })
           ;(commitSelect ?? select)(docId, admittedId)
         },
         onPinPreviousJob: (docId, prevId) => {
@@ -929,6 +1017,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       activeDocumentId={activeDocumentId}
       selectedSchemaId={selectedSchemaId}
       onSelectSchema={selectSchema}
+      onSchemaDeleted={handleSchemaDeleted}
       openDocument={docId => { setPanel('chat'); setRailOpen(true); select(docId) }}
       getNavLocation={readBoardLocation}
       onOpenTemplate={(extractionSchemaId, origin) => {
@@ -983,7 +1072,13 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
           onOpenProject={() => select('')}
           getNavLocation={readBoardLocation}
           registerBeforeExit={registerBeforeExit}
-          admitting={Boolean(source && (admittingSources[source.id] ?? 0) > 0)}
+          admitting={isReviewLockedForAdmission({
+            activeSourceRevisionId: source?.id,
+            activeDocumentId: source?.documentId,
+            admittingSources,
+            pendingAdmittedJob,
+            jobs,
+          })}
           history={runs(jobs.filter(j => j.documentId === source.documentId))}
         />,
         column,
@@ -1053,15 +1148,28 @@ export default function App() {
   const [revision, update] = useState(0)
   const lock = useRef(false)
   const beforeExitRef = useRef<(() => Promise<void>) | null>(null)
+  const appNavSeqRef = useRef(0)
+  const cancelShellNavRef = useRef<(() => void) | null>(null)
   const refresh = useCallback(() => update(v => v + 1), [])
   const registerBeforeExit = useCallback((flush: (() => Promise<void>) | null) => {
     beforeExitRef.current = flush
+  }, [])
+  const cancelPendingAppNavigation = useCallback(() => {
+    appNavSeqRef.current += 1
+  }, [])
+  const registerCancelShellNavigation = useCallback((cancel: (() => void) | null) => {
+    cancelShellNavRef.current = cancel
   }, [])
   const ensureBeforeExit = useCallback(async () => {
     await navigateWithFlush(beforeExitRef.current, () => {})
   }, [])
   const guardNavigation = useCallback((navigate: () => void) => {
-    void navigateWithFlush(beforeExitRef.current, navigate).catch(reason => {
+    cancelShellNavRef.current?.()
+    void runGuardedNavigation({
+      seqRef: appNavSeqRef,
+      flushBeforeLeave: beforeExitRef.current,
+      navigate,
+    }).catch(reason => {
       setError(explainDesktopError(reason))
     })
   }, [])
@@ -1173,6 +1281,7 @@ export default function App() {
   if (!data) return <main className="grid h-dvh place-content-center gap-2 text-secondary"><p>{error || 'Opening archive…'}</p>{error && <Button onClick={() => update(v => v + 1)}>Retry</Button>}</main>
   const project = data.projects.find(p => p.id === projectId)
   const commitSelect = (nextDocumentId = '', nextJobId = '') => {
+    appNavSeqRef.current += 1
     navGenRef.current += 1
     currentLocationRef.current = { projectId: currentLocationRef.current.projectId, documentId: nextDocumentId }
     setDocument(nextDocumentId)
@@ -1189,6 +1298,7 @@ export default function App() {
     commitSelect(nextDocumentId, nextJobId)
   }
   const commitChoose = (id: string, nextDocumentId = '') => {
+    appNavSeqRef.current += 1
     navGenRef.current += 1
     currentLocationRef.current = { projectId: id, documentId: nextDocumentId }
     setProject(id)
@@ -1233,7 +1343,8 @@ export default function App() {
   )
   return <Session.Provider value={{ data, busy, error, notice, work, refresh, connect, applyCodexRuntime, hardware, hardwareLoading, refreshHardware }}>
     <Shell panels={<div ref={setColumn} data-project-chat className="relative flex min-h-0 shrink-0" />}
-      data={data} projectId={projectId} documentId={documentId} onProject={commitChoose} onBeforeNavigate={confirmShellNavigation} onConfigure={connect}
+      data={data} projectId={projectId} documentId={documentId} onProject={commitChoose} onBeforeNavigate={confirmShellNavigation}
+      onSupersedeNavigation={cancelPendingAppNavigation} onRegisterCancelNavigation={registerCancelShellNavigation} onConfigure={connect}
       session={!data.connections.length ? <div className="min-w-0 flex-1">
         {!data.projects.length && <button className="mb-3 cursor-pointer text-secondary font-semibold text-accent"
           onClick={connect} title="Sign in with Codex or configure an API key connection.">Configure Codex</button>}

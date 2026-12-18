@@ -1,4 +1,4 @@
-import { useMemo, useRef, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, type ReactNode } from 'react'
 import { documentSearchPageSize } from '../../studio/shared/projectNames'
 import DocumentTabBar from '../../studio/src/DocumentTabBar'
 import { useDocumentNavigation } from '../../studio/src/useOpenDocumentTabs'
@@ -21,6 +21,10 @@ type Props = {
   documentId: string
   onProject: (id: string, documentId?: string) => void
   onBeforeNavigate?: (next: NavigableRoute) => Promise<boolean> | boolean
+  /** Notified whenever a Shell or tab-bar navigation (including active-tab reselection) supersedes any pending app navigation. */
+  onSupersedeNavigation?: () => void
+  /** Registers a callback allowing app-level guarded navigation to cancel pending Shell/tab navigations. */
+  onRegisterCancelNavigation?: (cancel: (() => void) | null) => void
   onConfigure: () => void
   session: ReactNode
   panels?: ReactNode
@@ -66,7 +70,7 @@ export function buildShellDirectory({ projects, projectSources, sources }: Pick<
   return { rows, branches, search }
 }
 
-export default function Shell({ data, onProject, onBeforeNavigate, onConfigure, session, panels, children, projectId, documentId }: Props) {
+export default function Shell({ data, onProject, onBeforeNavigate, onSupersedeNavigation, onRegisterCancelNavigation, onConfigure, session, panels, children, projectId, documentId }: Props) {
   useShiftWheelHorizontalScroll()
   const { rows, branches, search } = useMemo(() => buildShellDirectory(data), [data])
   const list = { ...useProjectPins(rows), branches, listState: { status: 'ready' as const }, createProject }
@@ -81,6 +85,7 @@ export default function Shell({ data, onProject, onBeforeNavigate, onConfigure, 
   }
   function cancelShellNavigation() {
     navSeqRef.current += 1
+    onSupersedeNavigation?.()
   }
   const sources = branches[projectId]?.detail.sourceDocuments
   const { openSourceDocument, tabBar, cancelPendingNavigation } = useDocumentNavigation(
@@ -91,8 +96,16 @@ export default function Shell({ data, onProject, onBeforeNavigate, onConfigure, 
     onBeforeNavigate,
     cancelShellNavigation,
   )
+  useEffect(() => {
+    onRegisterCancelNavigation?.(() => {
+      navSeqRef.current += 1
+      cancelPendingNavigation()
+    })
+    return () => onRegisterCancelNavigation?.(null)
+  }, [onRegisterCancelNavigation, cancelPendingNavigation])
   function navigate(next: NavigableRoute) {
     cancelPendingNavigation()
+    onSupersedeNavigation?.()
     if (!onBeforeNavigate) {
       navSeqRef.current += 1
       commitNavigate(next)

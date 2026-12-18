@@ -74,8 +74,14 @@ import { containsAuthUrl, sameModelConfig, type ModelConfig, type Role, type Tar
 import { complete, type BeforeRetry, type Reply, type Request } from './transport.ts'
 
 export type SchemaSourceCoverage = SourceCoverage
-export type SchemaChatResponse = SchemaChatReply & { readonly correctionToken?: string }
-export type SchemaEditResponse = StudioSchemaEditResponse & { readonly correctionToken?: string }
+export type SchemaChatResponse = SchemaChatReply & {
+  readonly correctionToken?: string
+  readonly generateToken?: string
+}
+export type SchemaEditResponse = StudioSchemaEditResponse & {
+  readonly correctionToken?: string
+  readonly generateToken?: string
+}
 export type ResultCorrectionResponse = ResultCorrectionProposal
 export type CorrectionPin = {
   readonly target: Target
@@ -86,6 +92,12 @@ export type CorrectionPin = {
   readonly codexAccountFingerprint?: string
 }
 export type EditPin = {
+  readonly schemaTarget?: Target
+  readonly schemaConfig?: ModelConfig
+  readonly codexAuthEpoch?: number
+  readonly codexAccountFingerprint?: string
+}
+export type GeneratePin = {
   readonly schemaTarget?: Target
   readonly schemaConfig?: ModelConfig
   readonly codexAuthEpoch?: number
@@ -129,6 +141,7 @@ export type SchemaAssistantDeps = {
   containsAnySecretIn?: (texts: readonly string[]) => boolean | Promise<boolean>
   mintCorrectionToken?: (pin: CorrectionPin) => string
   mintEditToken?: (pin: EditPin) => string
+  mintGenerateToken?: (pin: GeneratePin) => string
   complete?: CompleteFn
 }
 
@@ -146,6 +159,9 @@ export type GenerateSchemaInput = {
   baseDefinition?: SavedSchemaDefinition | SchemaDefinition | null
   recordScope?: RecordScope | null
   expectedTargets?: ExpectedAssistantTargets
+  expectedSchemaConfig?: ModelConfig
+  expectedCodexAuthEpoch?: number
+  expectedCodexAccountFingerprint?: string
   operationId: string
 }
 
@@ -602,16 +618,38 @@ export class SchemaAssistant {
     return live
   }
 
+  private assertCodexEpoch(provider: string | undefined, expectedCodexAuthEpoch: number | undefined): void {
+    if (
+      provider === 'codex-cli' &&
+      expectedCodexAuthEpoch !== undefined &&
+      this.deps.getCodexAuthEpoch &&
+      this.deps.getCodexAuthEpoch() !== expectedCodexAuthEpoch
+    ) {
+      throw Error('connection_changed')
+    }
+  }
+
   private async loadVerifiedConfig(
     role: 'schema' | 'chat',
     expectedTarget: Target | undefined,
     signal?: AbortSignal,
+    expectedCodexAuthEpoch?: number,
   ): Promise<{ target: Target; config: ModelConfig }> {
     checkAborted(signal)
     const target = this.assertExpectedTarget(role, expectedTarget)
+    this.assertCodexEpoch(target.provider, expectedCodexAuthEpoch)
     const config = await this.deps.loadConnection(target)
     checkAborted(signal)
     this.assertExpectedTarget(role, expectedTarget)
+    this.assertCodexEpoch(config.providerId, expectedCodexAuthEpoch)
+    if (
+      config.providerId === 'codex-cli' &&
+      expectedCodexAuthEpoch !== undefined &&
+      config.codexAuthEpoch !== undefined &&
+      config.codexAuthEpoch !== expectedCodexAuthEpoch
+    ) {
+      throw Error('connection_changed')
+    }
     return { target, config }
   }
 
@@ -620,17 +658,23 @@ export class SchemaAssistant {
     expectedTarget: Target | undefined,
     original: ModelConfig,
     signal?: AbortSignal,
+    expectedCodexAuthEpoch?: number,
   ): BeforeRetry {
     return async () => {
-      const { config: fresh } = await this.loadVerifiedConfig(role, expectedTarget, signal)
+      const { config: fresh } = await this.loadVerifiedConfig(role, expectedTarget, signal, expectedCodexAuthEpoch)
       if (!sameModelConfig(fresh, original)) {
         throw Error('connection_changed')
       }
     }
   }
 
-  private assertTargetAssigned(role: 'schema' | 'chat', expectedTarget: Target | undefined): void {
-    this.assertExpectedTarget(role, expectedTarget)
+  private assertTargetAssigned(
+    role: 'schema' | 'chat',
+    expectedTarget: Target | undefined,
+    expectedCodexAuthEpoch?: number,
+  ): void {
+    const live = this.assertExpectedTarget(role, expectedTarget)
+    this.assertCodexEpoch(live.provider, expectedCodexAuthEpoch)
   }
 
   private async callJson(
@@ -806,6 +850,7 @@ export class SchemaAssistant {
       const expectedSchemaTarget = input.expectedTargets && 'schema' in input.expectedTargets
         ? input.expectedTargets.schema
         : this.tryResolveEffectiveTarget('schema')
+      const expectedCodexAuthEpoch = input.expectedCodexAuthEpoch ?? this.deps.getCodexAuthEpoch?.()
       assertUuid(input.projectId)
       assertUuid(input.operationId)
       if (input.extractionSchemaId != null) assertUuid(input.extractionSchemaId)
@@ -842,12 +887,17 @@ export class SchemaAssistant {
 
       const genUserStrings = collectChatInputStrings(instruction, [], null, baseDefinition)
       await checkStringsNoKeyLeak(genUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
-      const { target, config: initialConfig } = await this.loadVerifiedConfig('schema', expectedSchemaTarget, signal)
+      const { target, config: initialConfig } = await this.loadVerifiedConfig('schema', expectedSchemaTarget, signal, expectedCodexAuthEpoch)
+      if (input.expectedSchemaConfig && !sameModelConfig(initialConfig, input.expectedSchemaConfig)) {
+        throw Error('connection_changed')
+      }
       assertNoInlineKeyLeak(genUserStrings, initialConfig.apiKey)
-      const codexAccountPin = initialConfig.providerId === 'codex-cli' ? {} : undefined
-      const verifySchemaAssigned = () => this.assertTargetAssigned('schema', expectedSchemaTarget)
+      const codexAccountPin: { fingerprint?: string } | undefined = initialConfig.providerId === 'codex-cli'
+        ? { ...(input.expectedCodexAccountFingerprint ? { fingerprint: input.expectedCodexAccountFingerprint } : {}) }
+        : undefined
+      const verifySchemaAssigned = () => this.assertTargetAssigned('schema', expectedSchemaTarget, expectedCodexAuthEpoch)
       const resolveSchemaConfig = async (): Promise<ModelConfig> => {
-        const { config } = await this.loadVerifiedConfig('schema', expectedSchemaTarget, signal)
+        const { config } = await this.loadVerifiedConfig('schema', expectedSchemaTarget, signal, expectedCodexAuthEpoch)
         if (!sameModelConfig(config, initialConfig)) throw Error('connection_changed')
         assertNoInlineKeyLeak(genUserStrings, config.apiKey)
         return codexAccountPin ? { ...config, codexAccountPin } : config
@@ -935,6 +985,7 @@ export class SchemaAssistant {
       const expectedSchemaTarget = input.expectedTargets && 'schema' in input.expectedTargets
         ? input.expectedTargets.schema
         : this.tryResolveEffectiveTarget('schema')
+      const expectedCodexAuthEpoch = input.expectedCodexAuthEpoch ?? this.deps.getCodexAuthEpoch?.()
       assertUuid(input.projectId)
       assertUuid(input.operationId)
       if (input.activeSourceRevisionId != null) assertUuid(input.activeSourceRevisionId)
@@ -957,21 +1008,20 @@ export class SchemaAssistant {
       const chatUserStrings = collectChatInputStrings(message, history, offer, currentSchema)
       await checkStringsNoKeyLeak(chatUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
 
-      const { target, config } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
+      const { target, config } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal, expectedCodexAuthEpoch)
       assertNoInlineKeyLeak(chatUserStrings, config.apiKey)
-      const expectedCodexAuthEpoch = input.expectedCodexAuthEpoch ?? this.deps.getCodexAuthEpoch?.()
       const initialSchemaConfig = input.expectedSchemaConfig
         ?? (expectedSchemaTarget ? this.deps.snapshotConnection?.(expectedSchemaTarget) : undefined)
         ?? (expectedSchemaTarget && expectedSchemaTarget.id === target.id ? config : undefined)
       const codexAccountPin: { fingerprint?: string } | undefined = config.providerId === 'codex-cli' ? {} : undefined
       const pinnedChatConfig: ModelConfig = codexAccountPin ? { ...config, codexAccountPin } : config
-      const verifyChatAssigned = () => this.assertTargetAssigned('chat', expectedChatTarget)
+      const verifyChatAssigned = () => this.assertTargetAssigned('chat', expectedChatTarget, expectedCodexAuthEpoch)
 
       const { intent, focus } = await this.classify(
         pinnedChatConfig,
         { message, history, offer, where },
         signal,
-        this.verifySameConfigForRetry('chat', expectedChatTarget, config, signal),
+        this.verifySameConfigForRetry('chat', expectedChatTarget, config, signal, expectedCodexAuthEpoch),
         verifyChatAssigned,
       )
       if (intent === 'edit' || (intent === 'correct' && !where?.results)) {
@@ -997,6 +1047,16 @@ export class SchemaAssistant {
                 }),
               }
             : {}),
+          ...((intent === 'confirm' || intent === 'generate') && this.deps.mintGenerateToken
+            ? {
+                generateToken: this.deps.mintGenerateToken({
+                  ...(expectedSchemaTarget !== undefined ? { schemaTarget: expectedSchemaTarget } : {}),
+                  ...(initialSchemaConfig ? { schemaConfig: initialSchemaConfig } : {}),
+                  ...(expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: expectedCodexAuthEpoch } : {}),
+                  ...(codexAccountPin?.fingerprint ? { codexAccountFingerprint: codexAccountPin.fingerprint } : {}),
+                }),
+              }
+            : {}),
         }
       }
 
@@ -1014,7 +1074,7 @@ export class SchemaAssistant {
       }
       const answer = await this.answerQuestion(
         async () => {
-          const { config: fresh } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
+          const { config: fresh } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal, expectedCodexAuthEpoch)
           if (!sameModelConfig(fresh, config)) throw Error('connection_changed')
           assertNoInlineKeyLeak(chatUserStrings, fresh.apiKey)
           return codexAccountPin ? { ...fresh, codexAccountPin } : fresh
@@ -1042,6 +1102,7 @@ export class SchemaAssistant {
       const expectedSchemaTarget = input.expectedTargets && 'schema' in input.expectedTargets
         ? input.expectedTargets.schema
         : this.tryResolveEffectiveTarget('schema')
+      const expectedCodexAuthEpoch = input.expectedCodexAuthEpoch ?? this.deps.getCodexAuthEpoch?.()
       assertUuid(input.projectId)
       assertUuid(input.operationId)
       if (input.activeSourceRevisionId != null) assertUuid(input.activeSourceRevisionId)
@@ -1081,14 +1142,13 @@ export class SchemaAssistant {
         return source
       }
 
-      const expectedCodexAuthEpoch = input.expectedCodexAuthEpoch ?? this.deps.getCodexAuthEpoch?.()
       let initialSchemaConfig: ModelConfig | undefined = input.expectedSchemaConfig
         ?? (expectedSchemaTarget ? this.deps.snapshotConnection?.(expectedSchemaTarget) : undefined)
       let sharedCodexPin: { fingerprint?: string } | undefined = input.expectedCodexAccountFingerprint
         ? { fingerprint: input.expectedCodexAccountFingerprint }
         : undefined
       if (!input.direct) {
-        const { target: chatTarget, config: chatConfig } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
+        const { target: chatTarget, config: chatConfig } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal, expectedCodexAuthEpoch)
         const chatCodexPin: { fingerprint?: string } | undefined = chatConfig.providerId === 'codex-cli'
           ? (sharedCodexPin ?? {})
           : undefined
@@ -1101,7 +1161,7 @@ export class SchemaAssistant {
           sharedCodexPin = chatCodexPin
         }
         assertNoInlineKeyLeak(editUserStrings, chatConfig.apiKey)
-        const verifyChatAssigned = () => this.assertTargetAssigned('chat', expectedChatTarget)
+        const verifyChatAssigned = () => this.assertTargetAssigned('chat', expectedChatTarget, expectedCodexAuthEpoch)
 
         const question: SchemaChatQuestion = {
           message: instruction,
@@ -1114,12 +1174,26 @@ export class SchemaAssistant {
           chatCodexPin ? { ...chatConfig, codexAccountPin: chatCodexPin } : chatConfig,
           question,
           signal,
-          this.verifySameConfigForRetry('chat', expectedChatTarget, chatConfig, signal),
+          this.verifySameConfigForRetry('chat', expectedChatTarget, chatConfig, signal, expectedCodexAuthEpoch),
           verifyChatAssigned,
         )
         if (intent === 'none') return { status: 'declined' }
         if (intent === 'generate' || intent === 'extract' || intent === 'confirm') {
-          return { status: 'requested', action: intent, focus }
+          return {
+            status: 'requested',
+            action: intent,
+            focus,
+            ...((intent === 'confirm' || intent === 'generate') && this.deps.mintGenerateToken
+              ? {
+                  generateToken: this.deps.mintGenerateToken({
+                    ...(expectedSchemaTarget !== undefined ? { schemaTarget: expectedSchemaTarget } : {}),
+                    ...(initialSchemaConfig ? { schemaConfig: initialSchemaConfig } : {}),
+                    ...(expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: expectedCodexAuthEpoch } : {}),
+                    ...(chatCodexPin?.fingerprint ? { codexAccountFingerprint: chatCodexPin.fingerprint } : {}),
+                  }),
+                }
+              : {}),
+          }
         }
         if (intent === 'correct' && where?.results) {
           return {
@@ -1143,7 +1217,7 @@ export class SchemaAssistant {
         if (intent === 'question') {
           const answer = await this.answerQuestion(
             async () => {
-              const { config: fresh } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
+              const { config: fresh } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal, expectedCodexAuthEpoch)
               if (!sameModelConfig(fresh, chatConfig)) throw Error('connection_changed')
               assertNoInlineKeyLeak(editUserStrings, fresh.apiKey)
               return chatCodexPin ? { ...fresh, codexAccountPin: chatCodexPin } : fresh
@@ -1163,14 +1237,7 @@ export class SchemaAssistant {
 
       // Always verify that the schema target and Codex auth epoch pinned at invocation are still current before schema-edit.
       this.assertExpectedTarget('schema', expectedSchemaTarget)
-      if (
-        expectedSchemaTarget?.provider === 'codex-cli' &&
-        expectedCodexAuthEpoch !== undefined &&
-        this.deps.getCodexAuthEpoch &&
-        this.deps.getCodexAuthEpoch() !== expectedCodexAuthEpoch
-      ) {
-        throw Error('connection_changed')
-      }
+      this.assertCodexEpoch(expectedSchemaTarget?.provider, expectedCodexAuthEpoch)
       const editSource = await loadSource()
       const sourceText = editSource
         ? schemaSourceExcerpts(editSource.markdown, editSource.pageSpans).text
@@ -1178,16 +1245,8 @@ export class SchemaAssistant {
       if (editSource) {
         await checkStringsNoKeyLeak([editSource.markdown, sourceText], undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
       }
-      const { config: schemaConfig } = await this.loadVerifiedConfig('schema', expectedSchemaTarget, signal)
+      const { config: schemaConfig } = await this.loadVerifiedConfig('schema', expectedSchemaTarget, signal, expectedCodexAuthEpoch)
       if (initialSchemaConfig && !sameModelConfig(schemaConfig, initialSchemaConfig)) {
-        throw Error('connection_changed')
-      }
-      if (
-        schemaConfig.providerId === 'codex-cli' &&
-        expectedCodexAuthEpoch !== undefined &&
-        schemaConfig.codexAuthEpoch !== undefined &&
-        schemaConfig.codexAuthEpoch !== expectedCodexAuthEpoch
-      ) {
         throw Error('connection_changed')
       }
       assertNoInlineKeyLeak(editSource ? [...editUserStrings, editSource.markdown, sourceText] : editUserStrings, schemaConfig.apiKey)
@@ -1204,8 +1263,8 @@ export class SchemaAssistant {
           `${guidance}\n\nSource document:\n${sourceText}`,
           4096,
           signal,
-          this.verifySameConfigForRetry('schema', expectedSchemaTarget, schemaConfig, signal),
-          () => this.assertTargetAssigned('schema', expectedSchemaTarget),
+          this.verifySameConfigForRetry('schema', expectedSchemaTarget, schemaConfig, signal, expectedCodexAuthEpoch),
+          () => this.assertTargetAssigned('schema', expectedSchemaTarget, expectedCodexAuthEpoch),
         )
       } catch (error) {
         if (!signal?.aborted && error instanceof Error && error.message === 'incompatible_schema') {
@@ -1239,6 +1298,7 @@ export class SchemaAssistant {
       const expectedSchemaTarget = input.expectedTargets && 'schema' in input.expectedTargets
         ? input.expectedTargets.schema
         : this.tryResolveEffectiveTarget('schema')
+      const expectedCodexAuthEpoch = input.expectedCodexAuthEpoch ?? this.deps.getCodexAuthEpoch?.()
       assertUuid(input.projectId)
       assertUuid(input.operationId)
       if (typeof input.extractionId !== 'string' || !input.extractionId.trim()) throw Error('invalid_request')
@@ -1254,8 +1314,7 @@ export class SchemaAssistant {
       const initialUserStrings = collectChatInputStrings(instruction, history, null, null)
       await checkStringsNoKeyLeak(initialUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
 
-      const expectedCodexAuthEpoch = input.expectedCodexAuthEpoch ?? this.deps.getCodexAuthEpoch?.()
-      const { target: chatTarget, config: initialConfig } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
+      const { target: chatTarget, config: initialConfig } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal, expectedCodexAuthEpoch)
       if (input.expectedChatConfig && !sameModelConfig(initialConfig, input.expectedChatConfig)) {
         throw Error('connection_changed')
       }
@@ -1278,7 +1337,7 @@ export class SchemaAssistant {
       // false-positive on prompt prose and no async keychain scan runs between loadVerifiedConfig and sending.
       const correctionUserStrings = [...collectCorrectionUserStrings(instruction, history, loaded), loaded.markdown, sourceText]
       await checkStringsNoKeyLeak(correctionUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
-      const { config } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
+      const { config } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal, expectedCodexAuthEpoch)
       if (!sameModelConfig(config, initialConfig)) throw Error('connection_changed')
       assertNoInlineKeyLeak(correctionUserStrings, config.apiKey)
       const raw = await this.callJson(
@@ -1288,8 +1347,8 @@ export class SchemaAssistant {
         `${guidance}\n\nSource document:\n${sourceText}`,
         4096,
         signal,
-        this.verifySameConfigForRetry('chat', expectedChatTarget, config, signal),
-        () => this.assertTargetAssigned('chat', expectedChatTarget),
+        this.verifySameConfigForRetry('chat', expectedChatTarget, config, signal, expectedCodexAuthEpoch),
+        () => this.assertTargetAssigned('chat', expectedChatTarget, expectedCodexAuthEpoch),
       )
       const proposal = await correctionProposalOf(raw, loaded, table, instruction)
       const effectiveAccountFp = codexAccountPin?.fingerprint ?? input.expectedCodexAccountFingerprint

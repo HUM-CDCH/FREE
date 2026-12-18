@@ -23,7 +23,7 @@ import {
 } from './project-chat.ts'
 import type { Job, Queue } from './queue.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
-import { SchemaAssistant, type CorrectableValue, type CorrectionPin, type EditPin, type LoadedCorrectableValue } from './schema-assistant.ts'
+import { SchemaAssistant, type CorrectableValue, type CorrectionPin, type EditPin, type GeneratePin, type LoadedCorrectableValue } from './schema-assistant.ts'
 import { SchemaImportError, previewWorkbookBase64 } from './schema-import.ts'
 import { listHttpModels, type BeforeRetry, type CodexAuthController, type CodexCatalogResult, type complete } from './transport.ts'
 
@@ -98,6 +98,7 @@ const generateSchemaParams = z.strictObject({
   extractionSchemaId: uuid.nullish(),
   baseRevisionId: uuid.nullish(),
   recordScope: recordScopeSchema.nullish(),
+  generateToken: uuid.optional(),
   operationId: uuid,
 })
 const schemaChatParams = z.strictObject({
@@ -199,6 +200,16 @@ export class Workspace {
       expiresAt: number
     }
   >()
+  private readonly generatePins = new Map<
+    string,
+    {
+      schemaTarget?: Target
+      schemaConfig?: ModelConfig
+      codexAuthEpoch?: number
+      codexAccountFingerprint?: string
+      expiresAt: number
+    }
+  >()
   private lastCodexAuthState: string | null = null
   private readonly cancellable = new Set<Promise<unknown>>()
   private readonly pending = new Set<Promise<unknown>>()
@@ -268,6 +279,7 @@ export class Workspace {
       containsAnySecretIn: (texts) => this.containsSensitiveInAsync(texts),
       mintCorrectionToken: (pin) => this.mintCorrectionPin(pin),
       mintEditToken: (pin) => this.mintEditPin(pin),
+      mintGenerateToken: (pin) => this.mintGeneratePin(pin),
       complete: send ? (cfg, req, sig, beforeRetry) => send(cfg, req, sig, undefined, beforeRetry) : undefined,
     })
     this.shutdown?.addEventListener('abort', () => this.abortActiveOps(), { once: true })
@@ -286,9 +298,16 @@ export class Workspace {
     }
   }
 
+  private pruneGeneratePins(now = Date.now()) {
+    for (const [token, entry] of this.generatePins) {
+      if (entry.expiresAt <= now) this.generatePins.delete(token)
+    }
+  }
+
   private clearPins() {
     this.correctionPins.clear()
     this.editPins.clear()
+    this.generatePins.clear()
   }
 
   private onCodexAuthMutated() {
@@ -350,6 +369,34 @@ export class Workspace {
     const pin = this.editPins.get(token)
     this.editPins.delete(token)
     this.pruneEditPins(now)
+    if (!pin || pin.expiresAt <= now) throw Error('connection_changed')
+    return pin
+  }
+
+  private mintGeneratePin(pin: GeneratePin): string {
+    const now = Date.now()
+    this.pruneGeneratePins(now)
+    while (this.generatePins.size >= CORRECTION_PIN_MAX_ENTRIES) {
+      const oldest = this.generatePins.keys().next().value
+      if (oldest === undefined) break
+      this.generatePins.delete(oldest)
+    }
+    const token = randomUUID()
+    this.generatePins.set(token, {
+      ...(pin.schemaTarget !== undefined ? { schemaTarget: { ...pin.schemaTarget } } : {}),
+      ...(pin.schemaConfig !== undefined ? { schemaConfig: { ...pin.schemaConfig } } : {}),
+      ...(pin.codexAuthEpoch !== undefined ? { codexAuthEpoch: pin.codexAuthEpoch } : {}),
+      ...(pin.codexAccountFingerprint !== undefined ? { codexAccountFingerprint: pin.codexAccountFingerprint } : {}),
+      expiresAt: now + CORRECTION_PIN_TTL_MS,
+    })
+    return token
+  }
+
+  private consumeGeneratePin(token: string) {
+    const now = Date.now()
+    const pin = this.generatePins.get(token)
+    this.generatePins.delete(token)
+    this.pruneGeneratePins(now)
     if (!pin || pin.expiresAt <= now) throw Error('connection_changed')
     return pin
   }
@@ -806,7 +853,30 @@ export class Workspace {
         const p = generateSchemaParams.parse(params)
         this.assertProject(p.projectId)
         for (const sourceId of p.sourceRevisionIds) this.assertProjectSource(p.projectId, sourceId)
-        const expectedTargets = { schema: connections.effective('schema') }
+        let expectedSchemaTarget: Target | undefined
+        let expectedSchemaConfig: ModelConfig | undefined
+        let expectedCodexAccountFingerprint: string | undefined
+        let expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
+        if (p.generateToken !== undefined) {
+          const pin = this.consumeGeneratePin(p.generateToken)
+          if (!isDeepStrictEqual(connections.effective('schema'), pin.schemaTarget)) {
+            throw Error('connection_changed')
+          }
+          if (
+            pin.schemaTarget?.provider === 'codex-cli' &&
+            pin.codexAuthEpoch !== undefined &&
+            pin.codexAuthEpoch !== connections.getCodexAuthEpoch()
+          ) {
+            throw Error('connection_changed')
+          }
+          expectedSchemaTarget = pin.schemaTarget
+          expectedSchemaConfig = pin.schemaConfig
+          expectedCodexAccountFingerprint = pin.codexAccountFingerprint
+          if (pin.codexAuthEpoch !== undefined) expectedCodexAuthEpoch = pin.codexAuthEpoch
+        } else {
+          expectedSchemaTarget = connections.effective('schema')
+        }
+        const expectedTargets = { schema: expectedSchemaTarget }
         let baseRevDefinition: unknown
         if (p.baseRevisionId) {
           const rev = this.definitions.getSchemaRevision(p.baseRevisionId)
@@ -818,7 +888,16 @@ export class Workspace {
             throw Error('secret_in_message')
           }
           if (signal.aborted) throw Error('cancelled')
-          return this.assistant.generateSchema({ ...p, expectedTargets }, signal)
+          return this.assistant.generateSchema(
+            {
+              ...p,
+              expectedTargets,
+              ...(expectedSchemaConfig ? { expectedSchemaConfig } : {}),
+              ...(expectedCodexAccountFingerprint ? { expectedCodexAccountFingerprint } : {}),
+              expectedCodexAuthEpoch,
+            },
+            signal,
+          )
         })
       }
       case 'schemaChat': {
@@ -1129,9 +1208,19 @@ export class Workspace {
         const ocrModel = p.ocrModel ?? this.readPreferences(this.preparation?.inventory() ?? []).ocrModel
         return library.reprocess(p.id, p.ocr, ocrModel).then(visible)
       }
-      case 'admit':
+      case 'admit': {
         this.consent(params.target)
+        const target = pinnedTarget.parse(params.target)
+        if (target.credential === 'remembered') {
+          return (async () => {
+            let initialConfig: ModelConfig | undefined
+            try { initialConfig = await connections.load(target) } catch { /* surface during job preflight */ }
+            this.consent(params.target)
+            return engine.admit(params as Request, initialConfig).map(job => job.id)
+          })()
+        }
         return engine.admit(params as Request).map(job => job.id)
+      }
       case 'control': {
         const p = byId.extend({ intent: z.enum(['PAUSE', 'STOP']) }).parse(params)
         return engine.control(p.id, p.intent)
@@ -1143,9 +1232,11 @@ export class Workspace {
           confirmedOriginalTarget: z.boolean().optional(),
         }).parse(params)
         if (p.target && p.confirmedOriginalTarget) throw Error('invalid_request')
-        if (p.target) {
-          this.consent(p.target)
-        } else {
+        const checkResumeTarget = (): Target | undefined => {
+          if (p.target) {
+            this.consent(p.target)
+            return p.target
+          }
           const job = this.q.get(p.id)
           const currentExtract = connections.current('extract')
           if (!isDeepStrictEqual(currentExtract, job.inputs.target)) {
@@ -1154,6 +1245,16 @@ export class Workspace {
               throw Error('connection_changed')
             }
           }
+          return pinnedTarget.safeParse(job.inputs.target).data
+        }
+        const effectiveTarget = checkResumeTarget()
+        if (effectiveTarget?.credential === 'remembered') {
+          return (async () => {
+            let initialConfig: ModelConfig | undefined
+            try { initialConfig = await connections.load(effectiveTarget) } catch { /* surface during job preflight */ }
+            checkResumeTarget()
+            return engine.resume(p.id, p.confirmedUnknown, p.target, initialConfig)
+          })()
         }
         return engine.resume(p.id, p.confirmedUnknown, p.target)
       }

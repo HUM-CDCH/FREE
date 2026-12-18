@@ -19,6 +19,11 @@ export function ProposalReviewBar({
         className="mb-2 text-compact leading-relaxed text-ink-muted"
         data-testid="schema-proposal-summary"
       >
+        {proposal.recordDescription && (
+          <p className="[overflow-wrap:anywhere]">
+            Record description: {proposal.recordDescription.after}
+          </p>
+        )}
         {proposal.changes.map((change) =>
           change.outcome === 'unresolved' && change.reason ? (
             <p key={`reason-${change.id}`} className="[overflow-wrap:anywhere]">{change.reason}</p>

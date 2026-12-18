@@ -1699,4 +1699,88 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(propose).toHaveBeenCalledWith('Fix record 1', [{ role: 'user', text: 'Earlier' }], 'results', TOKEN)
     view.unmount()
   })
+
+  it('forwards generateToken on chat-confirmed generation (and omits on manual Generate click) and displays recordDescription proposals (Round 15 #2 & #15)', () => {
+    const GEN_TOKEN = 'abababab-abab-4aba-8aba-abababababab'
+    const emptySchema = createSchemaEditorController(testSchemaPersistence(), {})
+    const onGenerate = vi.fn()
+    const clearHeard = vi.fn()
+    const generateOffer = {
+      card: {
+        key: 'generate:0',
+        title: 'Generate template',
+        options: [{ action: 'generate' as const, label: 'Generate template', tone: 'positive' as const }],
+      },
+      picked: [],
+    }
+
+    function ConfirmGenHarness({ heard }: { heard: ReturnType<typeof useSchemaChat>['heard'] }) {
+      const chat = useSchemaChat({ schema: emptySchema })
+      return (
+        <RailChat
+          schema={emptySchema}
+          chat={{ ...chat, heard, clearHeard }}
+          sourceDocumentName="a.pdf"
+          onGenerate={onGenerate}
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    // (a) Chat-confirmed "yes" forwards generateToken to onGenerate.
+    const view1 = render(
+      <ConfirmGenHarness heard={{ action: 'confirm', offer: generateOffer, generateToken: GEN_TOKEN }} />,
+    )
+    expect(onGenerate).toHaveBeenCalledExactlyOnceWith('', GEN_TOKEN)
+
+    // (b) Manual click on the Generate template button omits generateToken (1 argument only).
+    onGenerate.mockClear()
+    fireEvent.click(screen.getByRole('button', { name: /Generate template/i }))
+    expect(onGenerate).toHaveBeenCalledExactlyOnceWith('')
+    view1.unmount()
+
+    // (c) #15: Record-description-only proposal displays description summary and enables Apply changes.
+    const editedSchema = createSchemaEditorController(testSchemaPersistence(), {
+      initialDraft: { recordDescription: 'Old description.', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }] },
+      initialExtractableRevisionId: 'rev-1',
+    })
+    const pendingDescOnly = {
+      nodes: [{ id: 'f1', name: 'title', type: 'string' as const }],
+      reviewNodes: [{ id: 'f1', name: 'title', type: 'string' as const }],
+      changes: [],
+      issues: [],
+      recordDescription: { before: 'Old description.', after: 'One household record.' },
+      original: [{ id: 'f1', name: 'title', type: 'string' as const }],
+      workflowId: null,
+      ownership: editedSchema.markProposal(),
+    }
+    function DescProposalHarness() {
+      const chat = useSchemaChat({ schema: editedSchema })
+      return (
+        <RailChat
+          schema={editedSchema}
+          chat={{
+            ...chat,
+            proposalReview: {
+              ...chat.proposalReview,
+              pending: pendingDescOnly,
+              canApply: true,
+              acceptedRecordDescription: true,
+            },
+          }}
+          sourceDocumentName="a.pdf"
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+    const view2 = render(<DescProposalHarness />)
+    const card = screen.getByRole('region', { name: 'Proposed template change' })
+    expect(within(card).getByText(/record description updated/i)).toBeVisible()
+    expect(within(card).getByText('One household record.')).toBeVisible()
+    expect(within(card).getByRole('button', { name: /Apply changes/i })).toBeEnabled()
+    view2.unmount()
+  })
 })

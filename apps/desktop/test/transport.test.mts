@@ -2095,3 +2095,148 @@ test('classifyHttp4xxError rejects bracket/type-suffix/verb-param sub-parameter 
   t.mock.restoreAll()
   resetTransportCapabilityCaches()
 })
+
+test('keyless openai-compatible prompt-only JSON replies containing Codex OAuth or basic-auth URLs are rejected (#5)', async (t) => {
+  resetTransportCapabilityCaches()
+  const keylessCfg = {
+    ...config,
+    providerId: 'openai-compatible' as const,
+    id: 'keyless-auth-url-model',
+    baseUrl: 'http://127.0.0.1:19892/v1',
+    apiKey: undefined,
+  }
+  const leaks = [
+    JSON.stringify({ title: 'https://auth.openai.com/oauth/authorize?state=leaked' }),
+    JSON.stringify({ title: 'https://alice:secret@proxy.example.org/v1' }),
+    '{"title":"https:\\/\\/alice:secret@proxy.example.org\\/v1"}',
+    '{"title":"https:\\u002f\\u002falice:secret@proxy.example.org\\u002fv1"}',
+  ]
+
+  for (const leakedContent of leaks) {
+    resetTransportCapabilityCaches()
+    t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+      const body = JSON.parse(options.body)
+      if (body.response_format) {
+        return new Response(
+          JSON.stringify({ error: { message: 'This model does not support response_format.' } }),
+          { status: 400 },
+        )
+      }
+      return Response.json({
+        model: body.model,
+        choices: [{ message: { content: leakedContent }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 90, completion_tokens: 15 },
+      })
+    })
+    await assert.rejects(
+      complete(keylessCfg, request),
+      (err: Error) => err.message === 'incompatible_schema',
+      `keyless reply containing auth URL MUST be rejected: ${leakedContent}`,
+    )
+    t.mock.restoreAll()
+  }
+  resetTransportCapabilityCaches()
+})
+
+test('classifyHttp4xxError rejects passive-voice strict sub-parameter errors (#10) and accepts trailing period after response_format (#11)', async (t) => {
+  // #10: passive-voice "'strict' is not supported in response_format" MUST return null even with unsupported_parameter.
+  const passiveStrictPayloads = [
+    JSON.stringify({
+      error: {
+        message: "'strict' is not supported in response_format",
+        param: 'response_format',
+        code: 'unsupported_parameter',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: "In response_format, 'strict' is not supported",
+        param: 'response_format',
+        code: 'unsupported_parameter',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: '`strict` is not allowed in response_format',
+        param: 'response_format',
+        code: 'unsupported_parameter',
+      },
+    }),
+  ]
+  for (const payload of passiveStrictPayloads) {
+    assert.equal(classifyHttp4xxError(payload), null, `expected null for #10 passive-voice refusal: ${payload}`)
+  }
+
+  // Genuine top-level json_schema refusal inside response_format MUST still classify as 'structured_output'.
+  assert.equal(
+    classifyHttp4xxError(
+      JSON.stringify({
+        error: {
+          message: 'json_schema is not supported in response_format',
+          param: 'response_format',
+          code: 'unsupported_parameter',
+        },
+      }),
+    ),
+    'structured_output',
+  )
+
+  // #10 end-to-end probe: sends 1 request, rejects incompatible_schema, does NOT poison cache.
+  resetTransportCapabilityCaches()
+  const strictBodies: Record<string, unknown>[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    strictBodies.push(JSON.parse(options.body))
+    return new Response(passiveStrictPayloads[0], { status: 400 })
+  })
+  const strictCfg = {
+    ...config,
+    providerId: 'openai-compatible' as const,
+    id: 'r15-passive-strict-model',
+    baseUrl: 'http://127.0.0.1:19891/v1',
+  }
+  await assert.rejects(probe(strictCfg), (err: Error) => err.message === 'incompatible_schema')
+  assert.equal(strictBodies.length, 1, 'passive-voice strict error MUST NOT retry prompt-only')
+  assert.ok(strictBodies[0]!.response_format)
+  await assert.rejects(probe(strictCfg), (err: Error) => err.message === 'incompatible_schema')
+  assert.equal(strictBodies.length, 2)
+  assert.ok(strictBodies[1]!.response_format, 'downgrade cache MUST NOT be poisoned')
+  t.mock.restoreAll()
+
+  // #11: Trailing sentence punctuation after response_format ("This model does not support response_format.") MUST NOT be treated as a nested sub-path!
+  const trailingPeriodRefusal = JSON.stringify({
+    error: {
+      message: 'This model does not support response_format.',
+      param: 'response_format',
+      code: 'unsupported_parameter',
+    },
+  })
+  assert.equal(classifyHttp4xxError(trailingPeriodRefusal), 'structured_output')
+
+  // #11 end-to-end probe succeeds via prompt-only fallback.
+  resetTransportCapabilityCaches()
+  const periodBodies: Record<string, unknown>[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    periodBodies.push(body)
+    if (body.response_format) {
+      return new Response(trailingPeriodRefusal, { status: 400 })
+    }
+    const checkMatch = /"enum":\["([^"]+)"\]/.exec(body.messages[0].content)
+    return Response.json({
+      model: body.model,
+      choices: [{ message: { content: JSON.stringify({ title: 'Atlante', check: checkMatch?.[1] ?? '' }) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 90, completion_tokens: 15 },
+    })
+  })
+  await probe({
+    ...config,
+    providerId: 'openai-compatible' as const,
+    id: 'r15-trailing-period-model',
+    baseUrl: 'http://127.0.0.1:19890/v1',
+  })
+  assert.equal(periodBodies.length, 2)
+  assert.ok(periodBodies[0]!.response_format)
+  assert.equal(periodBodies[1]!.response_format, undefined)
+  t.mock.restoreAll()
+  resetTransportCapabilityCaches()
+})

@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { durableValueSchema } from 'extraction/durable-contract'
 import type { SavedSchemaDefinition, SchemaNode } from 'extraction/schema'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords.ts'
-import { containsAuthUrl, ddl as connections } from './connections.ts'
+import { containsAuthUrl, ddl as connections, decodeAsciiEscapesForAuthCheck } from './connections.ts'
 import { parseDraft } from './definition.ts'
 import {
   extractionSchemaDdl, flush, isDocumentName, schemaRevisionDdl, tables as library, verify,
@@ -32,11 +32,38 @@ const CODEX_AUTH_URL_RE_G = /https?:(?:\\?\/){2}auth\.openai\.com\\?\/(?:oauth\\
 const CREDENTIAL_URL_RE_G = /https?:(?:\\?\/){2}[^\s/@?#\\]+(?::[^\s/@?#\\]*)?@[^\s"'<>)}\]]*/gi
 
 function mightContainAuthUrlRaw(raw: string): boolean {
-  return containsAuthUrl(raw) || raw.includes('\\/') || /\\u00(?:2f|3a|40)/i.test(raw)
+  return containsAuthUrl(raw) || raw.includes('\\/') || /\\u00([2-6][0-9a-f]|7[0-9a-e])/i.test(raw)
+}
+
+function redactedUrlToken(matchedUrl: string): string {
+  const canonical = decodeAsciiEscapesForAuthCheck(matchedUrl)
+  const tag = createHash('sha256').update('free-redacted-url:' + canonical).digest('hex').slice(0, 8)
+  return `[redacted-url:${tag}]`
 }
 
 function redactAuthUrls(text: string): string {
-  return text.replace(CODEX_AUTH_URL_RE_G, '[redacted]').replace(CREDENTIAL_URL_RE_G, '[redacted]')
+  let out = text
+    .replace(CODEX_AUTH_URL_RE_G, m => redactedUrlToken(m))
+    .replace(CREDENTIAL_URL_RE_G, m => redactedUrlToken(m))
+  if (out.includes('\\') && containsAuthUrl(out)) {
+    // Handle literal \u00XX / \/ escapes in plain prose (e.g. "Source https:\u002f\u002falice:secret@example.org")
+    // per whitespace-delimited token so benign surrounding text stays intact.
+    out = out.replace(/\S+/g, token => {
+      if (!containsAuthUrl(token)) return token
+      const decoded = decodeAsciiEscapesForAuthCheck(token)
+      const scrubbed = decoded
+        .replace(CODEX_AUTH_URL_RE_G, m => redactedUrlToken(m))
+        .replace(CREDENTIAL_URL_RE_G, m => redactedUrlToken(m))
+      return containsAuthUrl(scrubbed) ? redactedUrlToken(decoded) : scrubbed
+    })
+  }
+  if (containsAuthUrl(out)) {
+    const decoded = decodeAsciiEscapesForAuthCheck(out)
+    out = decoded
+      .replace(CODEX_AUTH_URL_RE_G, m => redactedUrlToken(m))
+      .replace(CREDENTIAL_URL_RE_G, m => redactedUrlToken(m))
+  }
+  return out
 }
 
 function deterministicRedactedUuid(raw: string): string {
@@ -75,7 +102,12 @@ function unknownContainsAuthUrl(value: unknown, seen = new Set<object>(), depth 
   return false
 }
 
-function scrubStringAuthUrls(text: string, depth = 0): { value: string; changed: boolean } {
+function scrubStringAuthUrls(
+  text: string,
+  depth = 0,
+  fieldNameMap?: Map<string, string>,
+  fallbackFieldNameMap?: Map<string, string>,
+): { value: string; changed: boolean } {
   if (!mightContainAuthUrlRaw(text)) return { value: text, changed: false }
   if (depth < 4) {
     const trimmed = text.trim()
@@ -83,7 +115,7 @@ function scrubStringAuthUrls(text: string, depth = 0): { value: string; changed:
       try {
         const inner = JSON.parse(text)
         if (unknownContainsAuthUrl(inner, new Set(), depth + 1)) {
-          const res = scrubUnknownStringsAuthUrls(inner, new Set(), depth + 1)
+          const res = scrubUnknownStringsAuthUrls(inner, new Set(), depth + 1, fieldNameMap, fallbackFieldNameMap)
           let reserialized = JSON.stringify(res.value)
           if (containsAuthUrl(reserialized)) reserialized = redactAuthUrls(reserialized)
           return { value: reserialized, changed: true }
@@ -99,9 +131,11 @@ function scrubUnknownStringsAuthUrls(
   value: unknown,
   seen = new Set<object>(),
   depth = 0,
+  fieldNameMap?: Map<string, string>,
+  fallbackFieldNameMap?: Map<string, string>,
 ): { value: unknown; changed: boolean } {
   if (typeof value === 'string') {
-    return scrubStringAuthUrls(value, depth)
+    return scrubStringAuthUrls(value, depth, fieldNameMap, fallbackFieldNameMap)
   }
   if (!value || typeof value !== 'object') return { value, changed: false }
   if (seen.has(value)) return { value, changed: false }
@@ -109,7 +143,7 @@ function scrubUnknownStringsAuthUrls(
   if (Array.isArray(value)) {
     let changed = false
     const next = value.map(item => {
-      const res = scrubUnknownStringsAuthUrls(item, seen, depth)
+      const res = scrubUnknownStringsAuthUrls(item, seen, depth, fieldNameMap, fallbackFieldNameMap)
       if (res.changed) changed = true
       return res.value
     })
@@ -117,29 +151,71 @@ function scrubUnknownStringsAuthUrls(
   }
   let changed = false
   const out: Record<string, unknown> = {}
+  const usedKeys = new Set<string>()
+  for (const k of Object.keys(value)) {
+    if (!containsAuthUrl(k)) usedKeys.add(k)
+  }
   for (const [k, v] of Object.entries(value)) {
-    const cleanKey = containsAuthUrl(k) ? deterministicRedactedFieldName(k) : k
+    let cleanKey = k
+    if (containsAuthUrl(k)) {
+      const mapped = fieldNameMap?.get(k) ?? fallbackFieldNameMap?.get(k)
+      if (mapped && !usedKeys.has(mapped)) {
+        cleanKey = mapped
+      } else {
+        const base = mapped ?? deterministicRedactedFieldName(k)
+        cleanKey = base
+        let suffix = 2
+        while (usedKeys.has(cleanKey)) cleanKey = `${base} ${suffix++}`
+      }
+      usedKeys.add(cleanKey)
+    }
     if (cleanKey !== k) changed = true
-    const res = scrubUnknownStringsAuthUrls(v, seen, depth)
+    const res = scrubUnknownStringsAuthUrls(v, seen, depth, fieldNameMap, fallbackFieldNameMap)
     if (res.changed) changed = true
     out[cleanKey] = res.value
   }
   return { value: changed ? out : value, changed }
 }
 
-function scrubPathSegments(arr: unknown[]): boolean {
+function scrubPathSegments(
+  arr: unknown[],
+  fieldNameMap?: Map<string, string>,
+  fallbackFieldNameMap?: Map<string, string>,
+): boolean {
   let changed = false
   for (let i = 0; i < arr.length; i++) {
     const seg = arr[i]
     if (typeof seg === 'string' && containsAuthUrl(seg)) {
-      arr[i] = deterministicRedactedFieldName(seg)
+      arr[i] = fieldNameMap?.get(seg) ?? fallbackFieldNameMap?.get(seg) ?? deterministicRedactedFieldName(seg)
       changed = true
     }
   }
   return changed
 }
 
-function scrubSchemaNodesAuthUrls(nodes: unknown[]): boolean {
+function scrubNodeIdSegments(
+  arr: unknown[],
+  nodeIdMap?: Map<string, string>,
+  fallbackNodeIdMap?: Map<string, string>,
+): boolean {
+  let changed = false
+  for (let i = 0; i < arr.length; i++) {
+    const seg = arr[i]
+    if (typeof seg === 'string' && containsAuthUrl(seg)) {
+      arr[i] = nodeIdMap?.get(seg) ?? fallbackNodeIdMap?.get(seg) ?? deterministicRedactedUuid(seg)
+      changed = true
+    }
+  }
+  return changed
+}
+
+function scrubSchemaNodesAuthUrls(
+  nodes: unknown[],
+  fieldNameMap?: Map<string, string>,
+  nodeIdMap?: Map<string, string>,
+  fieldNameByNodeId?: Map<string, string>,
+  preferredFieldNameByNodeId?: Map<string, string>,
+): boolean {
   let changed = false
   const usedNames = new Set<string>()
   for (const item of nodes) {
@@ -151,16 +227,29 @@ function scrubSchemaNodesAuthUrls(nodes: unknown[]): boolean {
   for (const item of nodes) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue
     const node = item as Record<string, unknown>
+    const oldId = typeof node.id === 'string' ? node.id : undefined
+    let currentId = oldId
     if (typeof node.id === 'string' && containsAuthUrl(node.id)) {
-      node.id = deterministicRedactedUuid(node.id)
+      const nextId = deterministicRedactedUuid(node.id)
+      nodeIdMap?.set(node.id, nextId)
+      node.id = nextId
+      currentId = nextId
       changed = true
     }
     if (typeof node.name === 'string' && containsAuthUrl(node.name)) {
-      let candidate = deterministicRedactedFieldName(node.name)
+      const oldName = node.name
+      const preferred =
+        (oldId ? preferredFieldNameByNodeId?.get(oldId) : undefined) ??
+        (currentId ? preferredFieldNameByNodeId?.get(currentId) : undefined)
+      const base = deterministicRedactedFieldName(oldName)
+      let candidate = preferred && !usedNames.has(preferred) ? preferred : base
       let suffix = 2
-      while (usedNames.has(candidate)) candidate = `${deterministicRedactedFieldName(node.name)} ${suffix++}`
+      while (usedNames.has(candidate)) candidate = `${base} ${suffix++}`
       usedNames.add(candidate)
       node.name = candidate
+      fieldNameMap?.set(oldName, candidate)
+      if (oldId) fieldNameByNodeId?.set(oldId, candidate)
+      if (currentId) fieldNameByNodeId?.set(currentId, candidate)
       changed = true
     }
     if (typeof node.description === 'string' && containsAuthUrl(node.description)) {
@@ -174,14 +263,22 @@ function scrubSchemaNodesAuthUrls(nodes: unknown[]): boolean {
       else delete node.allowedValues
       changed = true
     }
-    if (Array.isArray(node.children) && scrubSchemaNodesAuthUrls(node.children)) {
+    if (
+      Array.isArray(node.children) &&
+      scrubSchemaNodesAuthUrls(node.children, fieldNameMap, nodeIdMap, fieldNameByNodeId, preferredFieldNameByNodeId)
+    ) {
       changed = true
     }
   }
   return changed
 }
 
-function scrubDefinitionAuthUrls(rawJson: string): { json: string; changed: boolean } {
+function scrubDefinitionAuthUrls(
+  rawJson: string,
+  fieldNameMap?: Map<string, string>,
+  nodeIdMap?: Map<string, string>,
+  fieldNameByNodeId?: Map<string, string>,
+): { json: string; changed: boolean } {
   if (!mightContainAuthUrlRaw(rawJson)) return { json: rawJson, changed: false }
   let parsed: unknown
   try { parsed = JSON.parse(rawJson) } catch {
@@ -196,12 +293,12 @@ function scrubDefinitionAuthUrls(rawJson: string): { json: string; changed: bool
       def.recordDescription = scrubbed || 'Redacted record description'
       changed = true
     }
-    if (Array.isArray(def.schemaNodes) && scrubSchemaNodesAuthUrls(def.schemaNodes)) {
+    if (Array.isArray(def.schemaNodes) && scrubSchemaNodesAuthUrls(def.schemaNodes, fieldNameMap, nodeIdMap, fieldNameByNodeId)) {
       changed = true
     }
   }
   // Catch any remaining string field in legacy/non-standard schema blobs.
-  const generic = scrubUnknownStringsAuthUrls(parsed)
+  const generic = scrubUnknownStringsAuthUrls(parsed, new Set(), 0, fieldNameMap)
   if (generic.changed) {
     parsed = generic.value
     changed = true
@@ -223,7 +320,17 @@ function valueDigest(value: unknown): string | null {
 function scrubSinglePart(
   path: string[],
   parsed: unknown,
-): { value: unknown; oldDigest?: string | null; newDigest?: string | null; valueId?: string | null } {
+  jobFieldNames?: Map<string, string>,
+  jobFieldNamesByNodeId?: Map<string, string>,
+  jobNodeIds?: Map<string, string>,
+): {
+  value: unknown
+  oldDigest?: string | null
+  newDigest?: string | null
+  valueId?: string | null
+  fieldNames?: Map<string, string>
+  nodeIds?: Map<string, string>
+} {
   if (
     path.length >= 2 &&
     path[0] === 'snapshot' &&
@@ -234,20 +341,46 @@ function scrubSinglePart(
   ) {
     const oldDigest = valueDigest(parsed)
     const obj = parsed as Record<string, unknown>
+    const localFieldNames = new Map<string, string>()
+    const localNodeIds = new Map<string, string>()
     if (typeof obj.fieldId === 'string' && containsAuthUrl(obj.fieldId)) {
-      obj.fieldId = deterministicRedactedUuid(obj.fieldId)
+      const nextFieldId = jobNodeIds?.get(obj.fieldId) ?? deterministicRedactedUuid(obj.fieldId)
+      localNodeIds.set(obj.fieldId, nextFieldId)
+      obj.fieldId = nextFieldId
     }
     if (obj.node && typeof obj.node === 'object' && !Array.isArray(obj.node)) {
-      scrubSchemaNodesAuthUrls([obj.node])
+      scrubSchemaNodesAuthUrls([obj.node], localFieldNames, localNodeIds, undefined, jobFieldNamesByNodeId)
     }
-    if (Array.isArray(obj.path)) scrubPathSegments(obj.path)
+    if (Array.isArray(obj.path)) scrubPathSegments(obj.path, localFieldNames, jobFieldNames)
     if (Array.isArray(obj.evidence)) {
       for (const ev of obj.evidence) {
         if (ev && typeof ev === 'object' && !Array.isArray(ev)) {
           const producer = (ev as Record<string, unknown>).producer
           if (producer && typeof producer === 'object' && !Array.isArray(producer)) {
             const p = (producer as Record<string, unknown>).path
-            if (Array.isArray(p)) scrubPathSegments(p)
+            if (Array.isArray(p)) scrubPathSegments(p, localFieldNames, jobFieldNames)
+          }
+        }
+      }
+    }
+    if (obj.check && typeof obj.check === 'object' && !Array.isArray(obj.check)) {
+      const check = obj.check as Record<string, unknown>
+      if (Array.isArray(check.judgments)) {
+        for (const j of check.judgments) {
+          if (j && typeof j === 'object' && !Array.isArray(j)) {
+            const p = (j as Record<string, unknown>).path
+            if (Array.isArray(p)) scrubPathSegments(p, localFieldNames, jobFieldNames)
+          }
+        }
+      }
+      if (check.support && typeof check.support === 'object' && !Array.isArray(check.support)) {
+        const sup = check.support as Record<string, unknown>
+        if (Array.isArray(sup.judgments)) {
+          for (const j of sup.judgments) {
+            if (j && typeof j === 'object' && !Array.isArray(j)) {
+              const p = (j as Record<string, unknown>).path
+              if (Array.isArray(p)) scrubPathSegments(p, localFieldNames, jobFieldNames)
+            }
           }
         }
       }
@@ -256,11 +389,12 @@ function scrubSinglePart(
       for (const d of obj.disagreement) {
         if (d && typeof d === 'object' && !Array.isArray(d)) {
           const p = (d as Record<string, unknown>).path
-          if (Array.isArray(p)) scrubPathSegments(p)
+          // Disagreement paths address child SchemaNode IDs, NOT field names (durable-contract.ts).
+          if (Array.isArray(p)) scrubNodeIdSegments(p, localNodeIds, jobNodeIds)
         }
       }
     }
-    const cleaned = scrubUnknownStringsAuthUrls(obj).value
+    const cleaned = scrubUnknownStringsAuthUrls(obj, new Set(), 0, localFieldNames, jobFieldNames).value
     const canonicalCleaned = JSON.parse(canonicalJson(cleaned)) as Record<string, unknown>
     const newDigest = valueDigest(canonicalCleaned)
     return {
@@ -268,16 +402,33 @@ function scrubSinglePart(
       oldDigest,
       newDigest,
       valueId: typeof canonicalCleaned.id === 'string' ? canonicalCleaned.id : null,
+      fieldNames: localFieldNames,
+      nodeIds: localNodeIds,
     }
   }
-  const cleaned = scrubUnknownStringsAuthUrls(parsed).value
+  const cleaned = scrubUnknownStringsAuthUrls(parsed, new Set(), 0, jobFieldNames).value
   return { value: JSON.parse(canonicalJson(cleaned)) }
+}
+
+function mergeStringMap(target: Map<string, Map<string, string>>, key: string, source?: Map<string, string>): void {
+  if (!source || source.size === 0) return
+  let dest = target.get(key)
+  if (!dest) {
+    dest = new Map<string, string>()
+    target.set(key, dest)
+  }
+  for (const [k, v] of source) dest.set(k, v)
 }
 
 function scrubCheckpointsAndParts(
   db: DatabaseSync,
   tableNames: Set<string>,
   taintedJobs: Set<string>,
+  jobFieldNamesByJob: Map<string, Map<string, string>>,
+  jobFieldNamesByNodeId: Map<string, Map<string, string>>,
+  jobNodeIdsByJob: Map<string, Map<string, string>>,
+  fieldNamesByJobValue: Map<string, Map<string, string>>,
+  nodeIdsByJobValue: Map<string, Map<string, string>>,
 ): boolean {
   if (!tableNames.has('checkpoint') || !tableNames.has('part')) return false
   const candidateJobs = new Set<string>()
@@ -330,6 +481,9 @@ function scrubCheckpointsAndParts(
   const updateCorrDigest = tableNames.has('correction')
     ? db.prepare('UPDATE correction SET digest=? WHERE job=? AND valueId=? AND digest=?')
     : null
+  const detachCorrDigest = tableNames.has('correction')
+    ? db.prepare('UPDATE correction SET digest=? WHERE job=? AND valueId=? AND digest=? AND version<?')
+    : null
 
   // Stream checkpoints one version at a time using a SQLite temp staging table so peak memory
   // stays bounded to a single snapshot even on 1,000-checkpoint Catalog jobs.
@@ -351,7 +505,10 @@ function scrubCheckpointsAndParts(
 
       const versionNumbers = selectVersions.all(jobId).map(r => Number(r.version))
       const active = new Map<string, { path: string[]; value: unknown; until: unknown }>()
-      const digestUpdates = new Map<string, Map<string, string>>()
+      const valueDigestHistory = new Map<string, Array<{ version: number; oldDigest: string; newDigest: string }>>()
+      const jFieldNames = jobFieldNamesByJob.get(jobId)
+      const jFieldNamesByNodeId = jobFieldNamesByNodeId.get(jobId)
+      const jNodeIds = jobNodeIdsByJob.get(jobId)
       let prevParts: Map<string, Part> | undefined
 
       for (const version of versionNumbers) {
@@ -365,15 +522,40 @@ function scrubCheckpointsAndParts(
           const parsed = JSON.parse(rawBody)
           let value: unknown = parsed
           if (mightContainAuthUrlRaw(rawBody) && unknownContainsAuthUrl(parsed)) {
-            const scrubbed = scrubSinglePart(path, parsed)
+            const scrubbed = scrubSinglePart(path, parsed, jFieldNames, jFieldNamesByNodeId, jNodeIds)
             value = scrubbed.value
-            if (scrubbed.oldDigest && scrubbed.newDigest && scrubbed.oldDigest !== scrubbed.newDigest && scrubbed.valueId) {
-              let map = digestUpdates.get(scrubbed.valueId)
-              if (!map) {
-                map = new Map<string, string>()
-                digestUpdates.set(scrubbed.valueId, map)
+            if (scrubbed.valueId) {
+              const jobValKey = `${jobId}\0${scrubbed.valueId}`
+              mergeStringMap(fieldNamesByJobValue, jobValKey, scrubbed.fieldNames)
+              mergeStringMap(nodeIdsByJobValue, jobValKey, scrubbed.nodeIds)
+              if (scrubbed.oldDigest && scrubbed.newDigest) {
+                let hist = valueDigestHistory.get(scrubbed.valueId)
+                if (!hist) {
+                  hist = []
+                  valueDigestHistory.set(scrubbed.valueId, hist)
+                }
+                hist.push({ version, oldDigest: scrubbed.oldDigest, newDigest: scrubbed.newDigest })
               }
-              map.set(scrubbed.oldDigest, scrubbed.newDigest)
+            }
+          } else if (
+            path.length >= 2 &&
+            path[0] === 'snapshot' &&
+            path[1] === 'values' &&
+            parsed &&
+            typeof parsed === 'object' &&
+            !Array.isArray(parsed)
+          ) {
+            const vid = typeof (parsed as Record<string, unknown>).id === 'string'
+              ? String((parsed as Record<string, unknown>).id)
+              : null
+            const d = vid ? valueDigest(parsed) : null
+            if (vid && d) {
+              let hist = valueDigestHistory.get(vid)
+              if (!hist) {
+                hist = []
+                valueDigestHistory.set(vid, hist)
+              }
+              hist.push({ version, oldDigest: d, newDigest: d })
             }
           }
           active.set(key, { path, value, until: part.until })
@@ -382,7 +564,7 @@ function scrubCheckpointsAndParts(
         const rawHeader = String(selectHeader.get(jobId, version)?.header ?? '{}')
         let packetObj = JSON.parse(rawHeader) as Record<string, unknown>
         if (mightContainAuthUrlRaw(rawHeader) && unknownContainsAuthUrl(packetObj)) {
-          packetObj = scrubUnknownStringsAuthUrls(packetObj).value as Record<string, unknown>
+          packetObj = scrubUnknownStringsAuthUrls(packetObj, new Set(), 0, jFieldNames).value as Record<string, unknown>
         }
         for (const entry of active.values()) {
           place(packetObj, entry.path, entry.value, active.size)
@@ -404,10 +586,40 @@ function scrubCheckpointsAndParts(
         prevParts = parts
       }
 
-      if (updateCorrDigest && digestUpdates.size > 0) {
-        for (const [valueId, map] of digestUpdates) {
-          for (const [oldDigest, newDigest] of map) {
-            updateCorrDigest.run(newDigest, jobId, valueId, oldDigest)
+      if (updateCorrDigest && detachCorrDigest && valueDigestHistory.size > 0) {
+        for (const [valueId, transitions] of valueDigestHistory) {
+          if (!transitions.some(t => t.oldDigest !== t.newDigest)) continue
+          const byNew = new Map<string, { oldDigests: Set<string>; latestOld: string; latestVersion: number }>()
+          for (const t of transitions) {
+            let entry = byNew.get(t.newDigest)
+            if (!entry) {
+              entry = { oldDigests: new Set(), latestOld: t.oldDigest, latestVersion: t.version }
+              byNew.set(t.newDigest, entry)
+            }
+            entry.oldDigests.add(t.oldDigest)
+            if (t.version >= entry.latestVersion) {
+              entry.latestOld = t.oldDigest
+              entry.latestVersion = t.version
+            }
+          }
+          // Detach any earlier untainted digest that collided with a later destructively redacted version
+          // BEFORE updating the latest version's digest, so superseded corrections never reactivate.
+          for (const [newDigest, info] of byNew) {
+            if (info.oldDigests.size > 1 && info.oldDigests.has(newDigest) && info.latestOld !== newDigest) {
+              const superseded = createHash('sha256').update('free-superseded-digest:' + newDigest).digest('hex')
+              detachCorrDigest.run(superseded, jobId, valueId, newDigest, info.latestVersion)
+            }
+          }
+          for (const [newDigest, info] of byNew) {
+            if (info.oldDigests.size === 1) {
+              const [oldDigest] = info.oldDigests
+              if (oldDigest && oldDigest !== newDigest) {
+                updateCorrDigest.run(newDigest, jobId, valueId, oldDigest)
+              }
+            } else if (info.latestOld !== newDigest) {
+              // Only update the latest version's pre-scrub digest when multiple distinct versions collapsed.
+              updateCorrDigest.run(newDigest, jobId, valueId, info.latestOld)
+            }
           }
         }
       }
@@ -550,6 +762,11 @@ function scrubArchiveAuthUrls(db: DatabaseSync): boolean {
       }
     }
   }
+  const jobFieldNamesByJob = new Map<string, Map<string, string>>()
+  const jobFieldNamesByNodeId = new Map<string, Map<string, string>>()
+  const jobNodeIdsByJob = new Map<string, Map<string, string>>()
+  const fieldNamesByJobValue = new Map<string, Map<string, string>>()
+  const nodeIdsByJobValue = new Map<string, Map<string, string>>()
   if (tableNames.has('selection')) {
     const rows = db.prepare('SELECT job,id,inputs FROM selection').all()
     const updateSelection = db.prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?')
@@ -559,44 +776,78 @@ function scrubArchiveAuthUrls(db: DatabaseSync): boolean {
       try {
         const parsed = JSON.parse(rawInputs) as Record<string, unknown>
         if (!unknownContainsAuthUrl(parsed)) continue
+        const jobId = String(row.job)
+        const selFieldNames = new Map<string, string>()
+        const selFieldNamesByNodeId = new Map<string, string>()
+        const selNodeIds = new Map<string, string>()
         let changed = false
         if (parsed.schema !== undefined) {
-          const res = scrubDefinitionAuthUrls(JSON.stringify(parsed.schema))
+          const res = scrubDefinitionAuthUrls(JSON.stringify(parsed.schema), selFieldNames, selNodeIds, selFieldNamesByNodeId)
           if (res.changed) {
             parsed.schema = JSON.parse(res.json)
             changed = true
           }
         }
-        const rest = scrubUnknownStringsAuthUrls(parsed)
+        mergeStringMap(jobFieldNamesByJob, jobId, selFieldNames)
+        mergeStringMap(jobFieldNamesByNodeId, jobId, selFieldNamesByNodeId)
+        mergeStringMap(jobNodeIdsByJob, jobId, selNodeIds)
+        const rest = scrubUnknownStringsAuthUrls(parsed, new Set(), 0, selFieldNames)
         if (rest.changed) changed = true
         if (changed) {
           updateSelection.run(JSON.stringify(rest.value), row.job, row.id)
-          taintedJobs.add(String(row.job))
+          taintedJobs.add(jobId)
           modified = true
         }
       } catch { /* leave unparseable selection untouched */ }
     }
   }
-  if (scrubCheckpointsAndParts(db, tableNames, taintedJobs)) {
+  if (
+    scrubCheckpointsAndParts(
+      db,
+      tableNames,
+      taintedJobs,
+      jobFieldNamesByJob,
+      jobFieldNamesByNodeId,
+      jobNodeIdsByJob,
+      fieldNamesByJobValue,
+      nodeIdsByJobValue,
+    )
+  ) {
     modified = true
   }
   if (tableNames.has('correction')) {
     const updateCorrection = db.prepare('UPDATE correction SET slot=?, decision=? WHERE project=? AND revision=?')
     const pendingUpdates: Array<{ project: string; revision: number; slot: string; decision: string }> = []
-    for (const row of db.prepare('SELECT project,revision,slot,decision FROM correction').iterate()) {
+    for (const row of db.prepare('SELECT project,revision,job,valueId,slot,decision FROM correction').iterate()) {
       const rawSlot = String(row.slot)
       const rawDecision = String(row.decision)
+      const jobId = String(row.job)
+      const valueId = String(row.valueId)
+      const jobValKey = `${jobId}\0${valueId}`
+      const vFieldNames = fieldNamesByJobValue.get(jobValKey)
+      const jFieldNames = jobFieldNamesByJob.get(jobId)
+      const vNodeIds = nodeIdsByJobValue.get(jobValKey)
+      const jNodeIds = jobNodeIdsByJob.get(jobId)
       let nextSlot = rawSlot
       let nextDecision = rawDecision
       let rowChanged = false
       if (mightContainAuthUrlRaw(rawSlot)) {
         try {
           const parsedSlot = JSON.parse(rawSlot)
-          if (Array.isArray(parsedSlot) && scrubPathSegments(parsedSlot)) {
-            nextSlot = JSON.stringify(parsedSlot)
-            rowChanged = true
+          if (Array.isArray(parsedSlot)) {
+            if (scrubPathSegments(parsedSlot, vFieldNames, jFieldNames)) {
+              nextSlot = JSON.stringify(parsedSlot)
+              rowChanged = true
+            }
+            if (unknownContainsAuthUrl(parsedSlot)) {
+              const res = scrubUnknownStringsAuthUrls(parsedSlot, new Set(), 0, vFieldNames, jFieldNames)
+              if (res.changed) {
+                nextSlot = JSON.stringify(res.value)
+                rowChanged = true
+              }
+            }
           } else if (unknownContainsAuthUrl(parsedSlot)) {
-            const res = scrubUnknownStringsAuthUrls(parsedSlot)
+            const res = scrubUnknownStringsAuthUrls(parsedSlot, new Set(), 0, vFieldNames, jFieldNames)
             if (res.changed) {
               nextSlot = JSON.stringify(res.value)
               rowChanged = true
@@ -608,8 +859,25 @@ function scrubArchiveAuthUrls(db: DatabaseSync): boolean {
         try {
           const parsedDecision = JSON.parse(rawDecision)
           if (unknownContainsAuthUrl(parsedDecision)) {
-            const res = scrubUnknownStringsAuthUrls(parsedDecision)
-            if (res.changed) {
+            let decChanged = false
+            if (parsedDecision && typeof parsedDecision === 'object' && !Array.isArray(parsedDecision)) {
+              const dec = parsedDecision as Record<string, unknown>
+              if (Array.isArray(dec.path) && scrubPathSegments(dec.path, vFieldNames, jFieldNames)) {
+                decChanged = true
+              }
+              if (Array.isArray(dec.choices)) {
+                for (const choice of dec.choices) {
+                  if (choice && typeof choice === 'object' && !Array.isArray(choice)) {
+                    const p = (choice as Record<string, unknown>).path
+                    if (Array.isArray(p) && scrubNodeIdSegments(p, vNodeIds, jNodeIds)) {
+                      decChanged = true
+                    }
+                  }
+                }
+              }
+            }
+            const res = scrubUnknownStringsAuthUrls(parsedDecision, new Set(), 0, vFieldNames, jFieldNames)
+            if (decChanged || res.changed) {
               nextDecision = JSON.stringify(res.value)
               rowChanged = true
             }

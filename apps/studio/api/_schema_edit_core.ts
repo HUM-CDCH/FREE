@@ -89,6 +89,17 @@ export function schemaEditBetween(
   return { fields, additions }
 }
 
+function sliceUtf16Safe(text: string, limit: number): string {
+  const safe = typeof text.toWellFormed === 'function' ? text.toWellFormed() : text
+  if (safe.length <= limit) return safe
+  let end = limit
+  if (end > 0) {
+    const code = safe.charCodeAt(end - 1)
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1
+  }
+  return safe.slice(0, end)
+}
+
 /** Build a diffable `SchemaEditResponse` from a current definition and the model's revised template + note sidecar. */
 export function buildSchemaEditProposal(
   definition: SchemaDefinition,
@@ -111,7 +122,18 @@ export function buildSchemaEditProposal(
     const note = addition.description == null ? inline.get(JSON.stringify(addition.path)) : undefined
     return note ? { ...addition, description: note } : addition
   })
-  return { status: 'proposed', fields, additions: noted, issues: [] }
+  const nextDescription = sliceUtf16Safe(revised.recordDescription.trim(), 1_000)
+  const recordDescription =
+    nextDescription.length > 0 && nextDescription !== definition.recordDescription.trim()
+      ? nextDescription
+      : undefined
+  return {
+    status: 'proposed',
+    fields,
+    additions: noted,
+    issues: [],
+    ...(recordDescription !== undefined ? { recordDescription } : {}),
+  }
 }
 
 type NodeShape =

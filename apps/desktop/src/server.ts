@@ -189,15 +189,24 @@ function open(db: DatabaseSync, profile: string) {
   const check = (config: ModelConfig, signal = shutdown.signal, beforeRetry?: BeforeRetry) =>
     probe(config, AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(120_000)]), boundComplete, beforeRetry)
 
-  const engine = new Engine(q, library, async (job, document, signal, codexPin) => {
+  const engine = new Engine(q, library, async (job, document, signal, admissionPin) => {
     const target = pinnedTarget.parse(job.inputs.target)
     if (target.model !== job.inputs.model) throw Error('connection_changed')
     const baseConfig = await connections.load(target)
-    if (codexPin && baseConfig.providerId === 'codex-cli' && baseConfig.codexAuthEpoch !== codexPin.codexAuthEpoch) {
-      throw Error('connection_changed')
+    if (admissionPin) {
+      if (baseConfig.providerId === 'codex-cli' && baseConfig.codexAuthEpoch !== admissionPin.codexAuthEpoch) {
+        throw Error('connection_changed')
+      }
+      if (admissionPin.initialConfig) {
+        if (!sameModelConfig(baseConfig, admissionPin.initialConfig)) {
+          throw Error('connection_changed')
+        }
+      } else {
+        admissionPin.initialConfig = baseConfig
+      }
     }
     const codexAccountPin = baseConfig.providerId === 'codex-cli'
-      ? (codexPin?.codexAccountPin ?? {})
+      ? (admissionPin?.codexAccountPin ?? {})
       : undefined
     const config: ModelConfig = codexAccountPin ? { ...baseConfig, codexAccountPin } : baseConfig
     signal.throwIfAborted()
@@ -222,7 +231,7 @@ function open(db: DatabaseSync, profile: string) {
         }
       })
     }, child, validator(document))
-  }, () => connections.getCodexAuthEpoch())
+  }, () => connections.getCodexAuthEpoch(), (t) => connections.snapshotConfig(t))
   const codexAuth = createCodexAuthController(
     () => resolveCodexLease(shutdown.signal),
     shutdown.signal,

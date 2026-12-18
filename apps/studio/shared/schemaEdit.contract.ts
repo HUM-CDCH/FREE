@@ -66,6 +66,7 @@ export const proposedSchemaEditSchema = z.object({
   fields: z.record(z.string(), fieldEditSchema),
   additions: z.array(schemaAdditionSchema),
   issues: z.array(schemaEditIssueSchema),
+  recordDescription: z.string().trim().min(1).max(1_000).optional(),
 }).strict()
 export type ProposedSchemaEdit = z.infer<typeof proposedSchemaEditSchema>
 
@@ -81,6 +82,7 @@ export const schemaEditResponseSchema = z.discriminatedUnion('status', [
     action: chatRequestActionSchema,
     focus: z.string().nullable().optional(),
     correctionToken: z.string().min(1).optional(),
+    generateToken: z.string().min(1).optional(),
   }).strict(),
   /** The chat message only declined what was offered and asked for nothing else: nothing is proposed or run. */
   z.object({ status: z.literal('declined') }).strict(),

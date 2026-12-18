@@ -6,6 +6,7 @@ import { definition, fixture } from './archive.mts'
 
 import { setTimeout as delay } from 'node:timers/promises'
 import { Engine, supportedOptions } from '../src/engine.ts'
+import { sameModelConfig, type ModelConfig } from '../src/connections.ts'
 const target = {
   id: randomUUID(),
   provider: 'codex-cli',
@@ -536,4 +537,114 @@ test('Engine pins Codex auth epoch and shared account pin across multi-document 
   assert.equal(startedDocs.length, 2)
   assert.equal(startedDocs[1]!.pinEpoch, 1)
   assert.equal(startedDocs[1]!.pinFp, undefined)
+})
+
+test('Engine shares HTTP admissionPin across multi-document batch so external credential rotation aborts Doc 2, and clears pins immediately on STOP/PAUSE (#3, #16)', async (t) => {
+  const { q, lib, a, b, req } = await setup(t)
+  const httpTarget = {
+    id: randomUUID(),
+    provider: 'openai' as const,
+    model: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'remembered' as const,
+    contextTokens: 128000,
+    maxTokens: 8192,
+  }
+  let liveKey = 'sk-batch-key-A'
+  const usedKeys: string[] = []
+  const engine = new Engine(
+    q,
+    lib,
+    async (job, _source, _signal, admissionPin) => {
+      const baseConfig: ModelConfig = {
+        providerId: httpTarget.provider,
+        id: httpTarget.model,
+        baseUrl: httpTarget.baseUrl,
+        contextTokens: httpTarget.contextTokens,
+        maxTokens: httpTarget.maxTokens,
+        apiKey: liveKey,
+      }
+      if (admissionPin) {
+        if (admissionPin.initialConfig) {
+          if (!sameModelConfig(baseConfig, admissionPin.initialConfig)) {
+            throw Error('connection_changed')
+          }
+        } else {
+          admissionPin.initialConfig = baseConfig
+        }
+      }
+      usedKeys.push(liveKey)
+      // Simulate external OS-keychain rotation from key A to key B while Doc 1 runs.
+      if (usedKeys.length === 1) liveKey = 'sk-batch-key-B'
+      return {
+        finished: Promise.resolve().then(() => {
+          q.publish(
+            job,
+            1,
+            {
+              snapshot: {
+                values: [],
+                records: [{ id: 'r1' }],
+                coverage: { processingComplete: true, sourceGeneration: job.inputs.generation },
+              },
+              answers: {},
+            },
+            true,
+          )
+        }),
+        control() {},
+      }
+    },
+  )
+
+  // #3: 2-doc batch with remembered HTTP credential aborts Doc 2 with connection_changed when key rotates A -> B during Doc 1.
+  const [doc1, doc2] = engine.admit({
+    ...req,
+    request: randomUUID(),
+    mode: 'sample',
+    sourceIds: [a.id, b.id],
+    target: httpTarget,
+  })
+  await engine.idle()
+  assert.equal(q.get(doc1.id).state, 'complete')
+  assert.equal(q.get(doc2.id).state, 'failed')
+  assert.equal(q.db.prepare('SELECT error FROM job WHERE id=?').get(doc2.id)?.error, 'connection_changed')
+  assert.deepEqual(usedKeys, ['sk-batch-key-A'], 'Doc 2 MUST NOT run under rotated key B')
+  assert.equal(engine.activeAdmissionPinCount, 0, 'completed/failed jobs clear admissionPins')
+
+  // Explicit user resume of Doc 2 binds fresh pin under key B and succeeds.
+  engine.resume(doc2.id, false)
+  await engine.idle()
+  assert.equal(q.get(doc2.id).state, 'complete')
+  assert.deepEqual(usedKeys, ['sk-batch-key-A', 'sk-batch-key-B'])
+  assert.equal(engine.activeAdmissionPinCount, 0)
+
+  // #16: Stopping or pausing queued batch members via control() immediately deletes their admissionPins.
+  const hold = Promise.withResolvers<void>()
+  const firstStarted = Promise.withResolvers<void>()
+  const stopEngine = new Engine(q, lib, async () => {
+    firstStarted.resolve()
+    return {
+      finished: hold.promise,
+      control(intent) {
+        if (intent === 'STOP' || intent === 'PAUSE') hold.resolve()
+      },
+    }
+  })
+  const [q1, q2] = stopEngine.admit({
+    ...req,
+    request: randomUUID(),
+    mode: 'sample',
+    sourceIds: [a.id, b.id],
+    target: httpTarget,
+  })
+  assert.equal(stopEngine.activeAdmissionPinCount, 2)
+  await firstStarted.promise
+  stopEngine.control(q2.id, 'STOP')
+  assert.equal(q.get(q2.id).state, 'stopped')
+  assert.equal(stopEngine.activeAdmissionPinCount, 1, 'stopping queued job q2 MUST immediately evict its admissionPin')
+  stopEngine.control(q1.id, 'STOP')
+  await stopEngine.idle()
+  assert.equal(q.get(q1.id).state, 'stopped')
+  assert.equal(stopEngine.activeAdmissionPinCount, 0, 'stopping active job q1 MUST evict its admissionPin once finished')
 })

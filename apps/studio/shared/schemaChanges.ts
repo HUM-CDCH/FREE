@@ -25,6 +25,7 @@ export type DerivedProposal = {
   reviewNodes: SchemaNode[]
   changes: Change[]
   issues: SchemaEditIssue[]
+  recordDescription?: { before: string; after: string }
 }
 
 export type ReplayOutcome = Change['outcome'] | 'rejected'
@@ -301,6 +302,7 @@ export function toggleAcceptedSchemaChange(
 export function deriveSchemaProposal(
   original: readonly SchemaNode[],
   response: ProposedSchemaEdit,
+  originalRecordDescription?: string,
 ): DerivedProposal {
   const originalFields = enumerateFieldPaths(original)
   const originalById = new Map(originalFields.map(({ id, node }) => [id, node]))
@@ -395,7 +397,19 @@ export function deriveSchemaProposal(
     }
   }
 
-  return { nodes, reviewNodes: mergeReviewNodes(original, nodes, new Map(changes.map((change) => [change.id, change]))), changes, issues }
+  const proposedDesc = response.recordDescription?.trim()
+  const recordDescription =
+    proposedDesc && (originalRecordDescription === undefined || proposedDesc !== originalRecordDescription.trim())
+      ? { before: originalRecordDescription ?? '', after: proposedDesc }
+      : undefined
+
+  return {
+    nodes,
+    reviewNodes: mergeReviewNodes(original, nodes, new Map(changes.map((change) => [change.id, change]))),
+    changes,
+    issues,
+    ...(recordDescription ? { recordDescription } : {}),
+  }
 }
 
 export function replaySchemaChanges(

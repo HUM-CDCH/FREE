@@ -181,10 +181,11 @@ export async function runDesktopSchemaGeneration(options: {
   projectId: string
   sourceRevisionId: string
   instruction: string
+  generateToken?: string
   operationId?: string
   invoke?: DesktopInvoke
 }): Promise<{ hadSchema: boolean; createdSchemaId: string | null }> {
-  const { schema, projectId, sourceRevisionId, instruction, invoke = call } = options
+  const { schema, projectId, sourceRevisionId, instruction, generateToken, invoke = call } = options
   const snap = schema.snapshot()
   const hadSchema = snap.extractionSchemaId !== null
   const hasActiveDraft = snap.view === 'editing' && snap.draft !== null
@@ -210,6 +211,7 @@ export async function runDesktopSchemaGeneration(options: {
           extractionSchemaId: baseExtractionSchemaId,
           baseRevisionId,
           recordScope: baseRecordScope ?? schema.snapshot().recordScope,
+          ...(generateToken ? { generateToken } : {}),
           operationId,
           signal,
         },
@@ -987,6 +989,17 @@ export default function Inspector({
   const [controlling, setControlling] = useState(false)
   const [projectBusy, setProjectBusy] = useState(false)
   const [projectAdmittingCurrentDoc, setProjectAdmittingCurrentDoc] = useState(false)
+  const [awaitingAdmittedJobId, setAwaitingAdmittedJobId] = useState<string | null>(null)
+  useEffect(() => {
+    setAwaitingAdmittedJobId(null)
+  }, [source.documentId])
+  useEffect(() => {
+    if (!awaitingAdmittedJobId) return
+    if (data.jobs.some(j => j.id === awaitingAdmittedJobId)) {
+      setAwaitingAdmittedJobId(null)
+      reviewFlushRef.current?.setLocked?.(false)
+    }
+  }, [awaitingAdmittedJobId, data.jobs])
   const [projectError, setProjectError] = useState<string | null>(null)
   const [reloadingConflict, setReloadingConflict] = useState(false)
   const [conflictReloadError, setConflictReloadError] = useState<string | null>(null)
@@ -1012,7 +1025,7 @@ export default function Inspector({
     latestActive,
   })
 
-  async function handleGenerate(instruction: string) {
+  async function handleGenerate(instruction: string, generateToken?: string) {
     if (schema.hydration().status !== 'idle') return
     if (!schemaTarget) {
       chat.appendMessage('Configure a model connection first to generate a template.')
@@ -1030,6 +1043,7 @@ export default function Inspector({
         projectId,
         sourceRevisionId: effectiveSourceRevisionId,
         instruction,
+        ...(generateToken ? { generateToken } : {}),
       })
       if (!hadSchema && createdSchemaId) {
         onSelectSchema(createdSchemaId)
@@ -1057,6 +1071,7 @@ export default function Inspector({
     }
     const startNav = getNavLocation?.()
     const startView = viewRef.current
+    let keepReviewLocked = false
     savingForRunRef.current = true
     setSavingForRun(true)
     reviewFlushRef.current?.setLocked?.(true)
@@ -1069,13 +1084,17 @@ export default function Inspector({
         throw new Error('Choose one record or many in the template header before running.')
       }
       const admittedJobId = await onAdmit('single', prepared.schemaRevisionId, [source.id], startNav)
+      if (admittedJobId && !data.jobs.some(j => j.id === admittedJobId)) {
+        keepReviewLocked = true
+        setAwaitingAdmittedJobId(admittedJobId)
+      }
       if (admittedJobId && inspectorMountedRef.current && (getNavLocation || viewRef.current === startView)) {
         handleViewChange('results', admittedJobId)
       }
     } catch (reason) {
       setActionError(explainDesktopError(reason))
     } finally {
-      reviewFlushRef.current?.setLocked?.(false)
+      if (!keepReviewLocked) reviewFlushRef.current?.setLocked?.(false)
       savingForRunRef.current = false
       setSavingForRun(false)
     }
@@ -1089,6 +1108,7 @@ export default function Inspector({
     }
     const startNav = getNavLocation?.()
     const includesActiveDoc = documentIds.includes(source.documentId)
+    let keepReviewLocked = false
     setProjectBusy(true)
     if (includesActiveDoc) {
       setProjectAdmittingCurrentDoc(true)
@@ -1110,13 +1130,17 @@ export default function Inspector({
         .map(docId => data.sources.find(s => s.documentId === docId)?.id)
         .filter((id): id is string => Boolean(id))
       if (!sourceRevisionIds.length) throw new Error('Select at least one document.')
-      await onAdmit(kind === 'pilot' ? 'sample' : 'batch', prepared.schemaRevisionId, sourceRevisionIds, startNav)
+      const admittedJobId = await onAdmit(kind === 'pilot' ? 'sample' : 'batch', prepared.schemaRevisionId, sourceRevisionIds, startNav)
+      if (includesActiveDoc && admittedJobId && !data.jobs.some(j => j.id === admittedJobId)) {
+        keepReviewLocked = true
+        setAwaitingAdmittedJobId(admittedJobId)
+      }
       refresh?.()
     } catch (reason) {
       setProjectError(explainDesktopError(reason))
     } finally {
       if (includesActiveDoc) {
-        reviewFlushRef.current?.setLocked?.(false)
+        if (!keepReviewLocked) reviewFlushRef.current?.setLocked?.(false)
         setProjectAdmittingCurrentDoc(false)
       }
       setProjectBusy(false)
@@ -1528,7 +1552,7 @@ export default function Inspector({
               controls={resultsControls}
               proposed={readOnly ? null : proposed}
               visible={open && view === 'results'}
-              locked={admitting || savingForRun || projectAdmittingCurrentDoc}
+              locked={admitting || savingForRun || projectAdmittingCurrentDoc || Boolean(awaitingAdmittedJobId && !data.jobs.some(j => j.id === awaitingAdmittedJobId))}
               refreshKey={reviewRefreshKey}
               onPageChange={setActivePage}
               onDisplayedSnapshot={setDisplayedSnapshot}
@@ -1562,7 +1586,7 @@ export default function Inspector({
           chat={chat}
           schema={schema}
           sourceDocumentName={source.name}
-          onGenerate={schemaHydrationIdle && !readOnly && schemaTarget ? (instruction => void handleGenerate(instruction)) : undefined}
+          onGenerate={schemaHydrationIdle && !readOnly && schemaTarget ? ((instruction, generateToken) => void handleGenerate(instruction, generateToken)) : undefined}
           onRegenerate={schemaHydrationIdle && !readOnly && schemaTarget && schemaReady && schemaSnap.recordScope !== null ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
           recordScope={{
             value: schemaSnap.recordScope,

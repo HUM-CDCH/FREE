@@ -360,6 +360,7 @@ export async function desktopGenerateSchema(
     extractionSchemaId?: string
     baseRevisionId?: string
     recordScope?: RecordScope | null
+    generateToken?: string
     operationId: string
     signal?: AbortSignal
   },
@@ -380,6 +381,7 @@ export async function desktopGenerateSchema(
       ...(params.extractionSchemaId ? { extractionSchemaId: params.extractionSchemaId } : {}),
       ...(params.baseRevisionId ? { baseRevisionId: params.baseRevisionId } : {}),
       ...(params.recordScope ? { recordScope: params.recordScope } : {}),
+      ...(params.generateToken ? { generateToken: params.generateToken } : {}),
       operationId: params.operationId,
     }),
   )

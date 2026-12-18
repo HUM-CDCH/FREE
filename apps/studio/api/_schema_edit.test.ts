@@ -412,4 +412,59 @@ describe('proposeSchemaEdit', () => {
       generate: vi.fn(async () => { throw misconfigured }),
     })).rejects.toBe(misconfigured)
   })
+
+  it('proposes recordDescription-only and mixed recordDescription + field edits instead of discarding _description changes (Round 15 #15)', async () => {
+    const descOnly = await proposeSchemaEdit(definition, 'Extract each household rather than each burial', SOURCE, {
+      caller: CALLER,
+      generate: answering({
+        _description: 'One household recorded on the parish page.',
+        title: 'string',
+        status: ['open', 'closed'],
+        count: 'string',
+        notes: 'string',
+        grave: { plot: 'string' },
+      }),
+    })
+    expect(descOnly).toEqual({
+      status: 'proposed',
+      fields: {},
+      additions: [],
+      issues: [],
+      recordDescription: 'One household recorded on the parish page.',
+    })
+    if (descOnly.status !== 'proposed') throw new Error('Expected proposal')
+    const derivedOnly = deriveSchemaProposal(definition.schemaNodes, descOnly, definition.recordDescription)
+    expect(derivedOnly.changes).toEqual([])
+    expect(derivedOnly.recordDescription).toEqual({
+      before: 'One numbered burial entry.',
+      after: 'One household recorded on the parish page.',
+    })
+
+    const mixed = await proposeSchemaEdit(definition, 'Extract each household and add parish', SOURCE, {
+      caller: CALLER,
+      generate: answering({
+        _description: 'One household with its parish.',
+        title: 'string',
+        status: ['open', 'closed'],
+        count: 'string',
+        notes: 'string',
+        grave: { plot: 'string' },
+        parish: 'string',
+      }),
+    })
+    expect(mixed).toEqual({
+      status: 'proposed',
+      fields: {},
+      additions: [{ path: ['parish'], type: 'string' }],
+      issues: [],
+      recordDescription: 'One household with its parish.',
+    })
+    if (mixed.status !== 'proposed') throw new Error('Expected proposal')
+    const derivedMixed = deriveSchemaProposal(definition.schemaNodes, mixed, definition.recordDescription)
+    expect(derivedMixed.changes).toHaveLength(1)
+    expect(derivedMixed.recordDescription).toEqual({
+      before: 'One numbered burial entry.',
+      after: 'One household with its parish.',
+    })
+  })
 })

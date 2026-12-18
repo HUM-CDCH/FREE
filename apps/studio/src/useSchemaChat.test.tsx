@@ -1293,3 +1293,127 @@ it('clamps oversized chat replies without splitting UTF-16 surrogate pairs and i
     expect(assistantEntry.text.isWellFormed()).toBe(true)
   }
 })
+
+it('threads generateToken from chat confirmation and supports recordDescription-only and mixed chat proposals (Round 15 #2 & #15)', async () => {
+  const GEN_TOKEN = '12121212-1212-4121-8121-121212121212'
+  // 1. #2: Pre-schema chat confirmation forwards generateToken onto heard.generateToken.
+  const emptySchema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1',
+    initial: null,
+    debounceMs: 0,
+    append: async () => { throw new Error('unused') },
+    initialize: async () => { throw new Error('unused') },
+    listRevisions: async () => [],
+    getRevision: async () => { throw new Error('unused') },
+  }), {})
+  controllers.push(emptySchema)
+  const preTransport: SchemaChatTransport = {
+    chat: vi.fn(async () => ({ kind: 'requested' as const, action: 'confirm' as const, focus: null, generateToken: GEN_TOKEN })),
+    edit: vi.fn(async () => ({ status: 'declined' as const })),
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: { list: vi.fn(async () => []), append: vi.fn(async () => {}), clear: vi.fn(async () => {}) },
+  }
+  const preHook = renderHook(() =>
+    useSchemaChat({
+      schema: emptySchema,
+      sourceRepresentationId: 'rep-A',
+      scope: { projectContextId: 'project-1', sourceDocumentId: 'doc-A', name: 'a.pdf' },
+      transport: preTransport,
+    }),
+  )
+  await waitFor(() => expect(preTransport.projectChat!.list).toHaveBeenCalledOnce())
+  await act(async () => {
+    await preHook.result.current.ask('yes', null)
+  })
+  expect(preHook.result.current.heard).toMatchObject({ action: 'confirm', generateToken: GEN_TOKEN })
+
+  // 2. #15: Description-only and mixed description + field chat edits open proposal review and apply cleanly.
+  const initial: SchemaRevision = {
+    schemaRevisionId: 'rev-1',
+    extractionSchemaId: 'schema-1',
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-11-10T00:00:00.000Z',
+    recordDescription: 'One burial entry.',
+    recordScope: 'records',
+    schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' }],
+    stabilisedAt: null,
+  }
+  const savedDefs: Array<{ recordDescription: string; fields: string[] }> = []
+  let revNum = 1
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1',
+    initial,
+    debounceMs: 0,
+    append: async (_id, _expected, def) => {
+      revNum += 1
+      savedDefs.push({ recordDescription: def.recordDescription, fields: def.schemaNodes.map(n => n.name) })
+      return { ...initial, schemaRevisionId: `rev-${revNum}`, revisionNumber: revNum, ...def }
+    },
+    initialize: async () => initial,
+    listRevisions: async () => [],
+    getRevision: async () => initial,
+  }), { initialDraft: initial, initialRevisionNumber: 1, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+
+  const editMock = vi.fn()
+    .mockResolvedValueOnce({
+      status: 'proposed' as const,
+      fields: {},
+      additions: [],
+      issues: [],
+      recordDescription: 'One household record.',
+    })
+    .mockResolvedValueOnce({
+      status: 'proposed' as const,
+      fields: {},
+      additions: [{ path: ['parish'], type: 'string' as const }],
+      issues: [],
+      recordDescription: 'One parish household record.',
+    })
+  const postTransport: SchemaChatTransport = {
+    chat: vi.fn(async () => ({ kind: 'instruction' as const })),
+    edit: editMock,
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: { list: vi.fn(async () => []), append: vi.fn(async () => {}), clear: vi.fn(async () => {}) },
+  }
+  const postHook = renderHook(() =>
+    useSchemaChat({
+      schema,
+      sourceRepresentationId: 'rep-A',
+      scope: { projectContextId: 'project-1', sourceDocumentId: 'doc-A', name: 'a.pdf' },
+      transport: postTransport,
+    }),
+  )
+  await waitFor(() => expect(postTransport.projectChat!.list).toHaveBeenCalledOnce())
+
+  // (a) Description-only edit opens proposal review (never "leaves the template as it is"), canApply=true, applies description!
+  await act(async () => {
+    await postHook.result.current.send('Extract households instead of burials')
+  })
+  expect(postHook.result.current.proposalReview.pending?.recordDescription).toEqual({
+    before: 'One burial entry.',
+    after: 'One household record.',
+  })
+  expect(postHook.result.current.proposalReview.canApply).toBe(true)
+  act(() => {
+    expect(postHook.result.current.apply()).toBe(true)
+  })
+  await waitFor(() => expect(savedDefs).toHaveLength(1))
+  expect(schema.snapshot().draft?.recordDescription).toBe('One household record.')
+  expect(savedDefs[0]).toEqual({ recordDescription: 'One household record.', fields: ['sender'] })
+
+  // (b) Mixed edit (description + added field) applies BOTH atomically in one save!
+  await act(async () => {
+    await postHook.result.current.send('Add parish and mention parish in record description')
+  })
+  expect(postHook.result.current.proposalReview.pending?.recordDescription?.after).toBe('One parish household record.')
+  expect(postHook.result.current.proposalReview.pending?.changes).toHaveLength(1)
+  act(() => {
+    expect(postHook.result.current.apply()).toBe(true)
+  })
+  await waitFor(() => expect(savedDefs).toHaveLength(2))
+  expect(savedDefs[1]).toEqual({ recordDescription: 'One parish household record.', fields: ['sender', 'parish'] })
+})

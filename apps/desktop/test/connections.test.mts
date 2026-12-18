@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { Queue } from '../src/queue.ts'
-import { Connections, effectiveRolesOf } from '../src/connections.ts'
+import { Connections, containsAuthUrl, effectiveRolesOf } from '../src/connections.ts'
 const key = 'opaque-' + randomUUID()
 const spec = { provider: 'openai', model: 'gpt-test', apiKey: key }
 const local = { provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:19000/v1/', model: 'manual/org-model:9b' }
@@ -382,4 +382,32 @@ test('containsAnySecret detects externally rotated remembered credentials immedi
   entries.clear()
   assert.equal(await c.containsAnySecret('ordinary text'), false)
   assert.equal(c.containsActiveSecret(`cached ${rotatedKey}`), false)
+})
+
+test('containsAuthUrl and Connections secret screening detect literal Unicode-escaped auth URLs without flagging Windows paths (#4)', async (t) => {
+  const { c } = store(t)
+  await c.add(local)
+
+  for (const escaped of [
+    'Source https:\\u002f\\u002falice:secret@example.org',
+    'https\\u003a\\u002f\\u002fauth.openai.com\\u002foauth\\u002fauthorize?state=1',
+    'https://alice:\\u0073ecret@example.org/v1',
+    'https:\\u002F\\u002Fauth.openai.com\\u002Fcodex\\u002Fdevice?user_code=ABCD',
+    'h\\u0074tps://alice:secret@example.org',
+  ]) {
+    assert.equal(containsAuthUrl(escaped), true, `expected containsAuthUrl to catch: ${escaped}`)
+    assert.equal(c.containsActiveSecret(escaped), true)
+    assert.equal(await c.containsAnySecret(escaped), true)
+  }
+
+  for (const benign of [
+    'C:\\Users\\alice\\Documents\\register.pdf',
+    '\\\\fileserver\\archive\\1850\\census.pdf',
+    'See https:\\u002f\\u002fexample.org\\u002fdocs (no credentials)',
+    'Contact alice@example.org about C:\\Users\\bob\\notes.txt',
+  ]) {
+    assert.equal(containsAuthUrl(benign), false, `expected containsAuthUrl to allow benign text: ${benign}`)
+    assert.equal(c.containsActiveSecret(benign), false)
+    assert.equal(await c.containsAnySecret(benign), false)
+  }
 })

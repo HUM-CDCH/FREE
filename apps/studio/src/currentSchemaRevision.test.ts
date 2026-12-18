@@ -2167,6 +2167,32 @@ describe('Issue #491 sync, pre-init conflict, and templateRunBlocker', () => {
     })
     expect(appendedCoverages).toEqual([])
     expect(persistence.pendingSourceCoverage?.()).toBeNull()
+    // Round 15 #14: Visible sourceCoverage must still match the saved revision (complete -> null), NOT EXCERPTED!
+    expect(controller.snapshot().sourceCoverage).toBeNull()
+
+    // Reverse direction (Round 15 #14): saved EXCERPTED revision + unchanged complete regeneration keeps EXCERPTED visible.
+    const excerptedPersistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: rev1,
+      debounceMs: 0,
+      initialize: async () => rev1,
+      append: async () => { throw new Error('no-op regeneration must not append') },
+      listRevisions: async () => [],
+      getRevision: async () => rev1,
+    })
+    const excerptedCtrl = createSchemaEditorController(excerptedPersistence, {
+      initialDraft: { recordDescription: rev1.recordDescription, schemaNodes: rev1.schemaNodes },
+      initialRevisionNumber: 1,
+      initialExtractableRevisionId: rev1.schemaRevisionId,
+      initialSourceCoverage: EXCERPTED,
+    })
+    await excerptedCtrl.generate(async (_signal, declareSourceCoverage, declareFieldDescriptions) => {
+      declareSourceCoverage({ complete: true })
+      declareFieldDescriptions([{ path: ['title'], description: 'Main title' }])
+      return { _description: 'One title record.', title: 'string' }
+    })
+    expect(excerptedCtrl.snapshot().sourceCoverage).toEqual(EXCERPTED)
+    excerptedCtrl.dispose()
 
     // Next manual edit MUST append with sourceCoverage === undefined (never the stale regeneration EXCERPTED!).
     controller.commit(

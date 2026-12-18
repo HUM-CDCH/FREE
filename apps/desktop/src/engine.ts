@@ -8,14 +8,16 @@ import { fingerprint } from './queue.ts'
 import { z } from 'zod'
 import type { Job, Queue } from './queue.ts'
 import type { Library, Source } from './library.ts'
-import { pinnedTarget as target, type CodexAccountPin, type Target } from './connections.ts'
+import { pinnedTarget as target, type CodexAccountPin, type ModelConfig, type Target } from './connections.ts'
 
-export type AdmissionCodexPin = {
+export type AdmissionPin = {
+  initialConfig?: ModelConfig
   readonly codexAuthEpoch: number
   readonly codexAccountPin: CodexAccountPin
 }
+export type AdmissionCodexPin = AdmissionPin
 type Worker = { finished: Promise<void>; control(intent: 'PAUSE' | 'STOP'): void }
-type Run = (job: Job, source: Source, signal: AbortSignal, codexPin?: AdmissionCodexPin) => Promise<Worker>
+type Run = (job: Job, source: Source, signal: AbortSignal, admissionPin?: AdmissionPin) => Promise<Worker>
 export type Request = {
   request: string; projectId: string; sourceIds: string[]; schemaId: string
   mode: 'sample' | 'single' | 'batch'; target: Target; catalogConcurrency?: number
@@ -50,20 +52,53 @@ export class Engine {
   private readonly library: Library
   private readonly run: Run
   private readonly getCodexAuthEpoch?: () => number
-  private readonly admissionCodexPins = new Map<string, AdmissionCodexPin>()
+  private readonly snapshotConnection?: (target: Target) => ModelConfig | undefined
+  private readonly admissionPins = new Map<string, AdmissionPin>()
   private pump?: Promise<void>
   private closing?: Promise<void>
   private active?: { id: string; control: Worker['control'] }
   private unsaved = false
 
-  constructor(q: Queue, library: Library, run: Run, getCodexAuthEpoch?: () => number) {
+  constructor(
+    q: Queue,
+    library: Library,
+    run: Run,
+    getCodexAuthEpoch?: () => number,
+    snapshotConnection?: (target: Target) => ModelConfig | undefined,
+  ) {
     this.q = q
     this.library = library
     this.run = run
     this.getCodexAuthEpoch = getCodexAuthEpoch
+    this.snapshotConnection = snapshotConnection
   }
 
-  admit(input: Request): Job[] {
+  get activeAdmissionPinCount(): number {
+    return this.admissionPins.size
+  }
+
+  private buildAdmissionPin(pinned: Target | undefined, explicitConfig?: ModelConfig): AdmissionPin {
+    const snap = explicitConfig ?? (
+      pinned && pinned.credential !== 'remembered' ? this.snapshotConnection?.(pinned) : undefined
+    )
+    const initialConfig = snap && pinned && (pinned.credential === 'none' || snap.apiKey !== undefined) ? snap : undefined
+    return {
+      ...(initialConfig ? { initialConfig } : {}),
+      codexAuthEpoch: this.getCodexAuthEpoch?.() ?? 0,
+      codexAccountPin: {},
+    }
+  }
+
+  private pruneClosedAdmissionPins() {
+    for (const id of this.admissionPins.keys()) {
+      const row = this.q.db.prepare('SELECT state FROM job WHERE id=?').get(id)
+      if (!row || (row.state !== 'queued' && row.state !== 'running')) {
+        this.admissionPins.delete(id)
+      }
+    }
+  }
+
+  admit(input: Request, initialConfig?: ModelConfig): Job[] {
     if (this.closing) throw Error('draining')
     const checked = request.safeParse(input)
     if (!checked.success) throw Error('invalid_request')
@@ -105,18 +140,14 @@ export class Engine {
       }
     })
     const jobs = this.q.write(() => inputs.map((selection, i) => this.q.admit(keys[i]!, selection)))
-    if (target.provider === 'codex-cli') {
-      const pin: AdmissionCodexPin = {
-        codexAuthEpoch: this.getCodexAuthEpoch?.() ?? 0,
-        codexAccountPin: {},
-      }
-      for (const job of jobs) this.admissionCodexPins.set(job.id, pin)
-    }
+    this.pruneClosedAdmissionPins()
+    const pin = this.buildAdmissionPin(target, initialConfig)
+    for (const job of jobs) this.admissionPins.set(job.id, pin)
     this.schedule()
     return jobs
   }
 
-  resume(id: string, confirmedUnknown: boolean, change?: Target) {
+  resume(id: string, confirmedUnknown: boolean, change?: Target, initialConfig?: ModelConfig) {
     if (this.closing) throw Error('draining')
     if (confirmedUnknown !== true && this.q.unknown(id).length) throw Error('unknown_call')
     const replacement = target.optional().safeParse(change)
@@ -125,21 +156,19 @@ export class Engine {
     this.q.resume(id, replacement.data && {
       ...existing.inputs, target: replacement.data, model: replacement.data.model, selectionId: randomUUID(),
     }, confirmedUnknown === true)
-    const effectiveProvider = replacement.data?.provider ?? (existing.inputs.target as { provider?: unknown } | undefined)?.provider
-    if (effectiveProvider === 'codex-cli') {
-      this.admissionCodexPins.set(id, {
-        codexAuthEpoch: this.getCodexAuthEpoch?.() ?? 0,
-        codexAccountPin: {},
-      })
-    } else {
-      this.admissionCodexPins.delete(id)
-    }
+    const effectiveTarget = replacement.data ?? (target.safeParse(existing.inputs.target).data)
+    this.pruneClosedAdmissionPins()
+    this.admissionPins.set(id, this.buildAdmissionPin(effectiveTarget, initialConfig))
     this.schedule()
   }
 
   control(id: string, intent: 'PAUSE' | 'STOP') {
     if (intent !== 'PAUSE' && intent !== 'STOP') throw Error('invalid_command')
     this.q.command(id, intent)
+    const current = this.q.get(id)
+    if (current.state !== 'queued' && current.state !== 'running') {
+      this.admissionPins.delete(id)
+    }
     if (this.active?.id === id) this.active.control(intent)
   }
 
@@ -156,19 +185,19 @@ export class Engine {
           schema.projectId !== inputs.projectId || !isDeepStrictEqual(currentSchema, inputs.schema) ||
           !currentSchema.recordScope || !supportedOptions(strategyOf(currentSchema.recordScope), inputs.options)) return
       error = 'provider_unavailable'
-      const codexPin = this.admissionCodexPins.get(job.id)
+      const admissionPin = this.admissionPins.get(job.id)
       const targetProvider = (inputs.target as { provider?: unknown } | undefined)?.provider
       if (
         targetProvider === 'codex-cli' &&
-        codexPin &&
+        admissionPin &&
         this.getCodexAuthEpoch &&
-        this.getCodexAuthEpoch() !== codexPin.codexAuthEpoch
+        this.getCodexAuthEpoch() !== admissionPin.codexAuthEpoch
       ) {
         throw Error('connection_changed')
       }
       const probe = new AbortController()
       this.active = { id: job.id, control: intent => worker ? worker.control(intent) : probe.abort() }
-      worker = await this.run(job, source, probe.signal, codexPin)
+      worker = await this.run(job, source, probe.signal, admissionPin)
       const head = this.q.get(job.id)
       if (head.attempt === job.attempt && head.state === 'running' && head.intent !== 'RUN')
         worker.control(head.intent)
@@ -185,8 +214,8 @@ export class Engine {
       if (current.state === 'running' && current.attempt === job.attempt && current.epoch === job.epoch)
         this.q.finish(job, current.intent === 'RUN' ? error : undefined)
       const after = this.q.get(job.id)
-      if (after.state === 'complete' || after.state === 'stopped' || after.state === 'failed') {
-        this.admissionCodexPins.delete(job.id)
+      if (after.state !== 'queued' && after.state !== 'running') {
+        this.admissionPins.delete(job.id)
       }
     }
   }

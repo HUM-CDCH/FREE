@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { Queue, verifyCheckpoints } from '../src/queue.ts'
@@ -1039,6 +1039,311 @@ test('v3→v4 migration and backups scrub auth URLs deterministically across par
     await restoredEngine.idle()
     assert.equal(workerStarts, 1)
     assert.equal(restoredQ.get(cleanJob.id).state, 'complete')
+  } finally {
+    restoredDb.close()
+  }
+})
+
+test('v3→v4 migration and backups scrub Unicode-escaped project names (#4), preserve colliding table columns (#6), rewrite object disagreement node-ID paths (#7), and never reactivate superseded historical corrections (#8)', async (t) => {
+  let live: ReturnType<typeof access> | undefined
+  t.after(() => live?.close())
+  const legacy = legacyFixture(t, 3)
+  const { db, q, file, root, parse } = legacy
+  const parent = dirname(root)
+
+  const escapedProjectName = 'Source https:\\u002f\\u002falice:secret@example.org'
+  const colUrl = 'https://alice:secret@example.org'
+  const expectedBaseTag = createHash('sha256').update('free-redacted-field-name:' + colUrl).digest('hex').slice(0, 8)
+  const collidingColName = `Redacted field ${expectedBaseTag}`
+  const expectedSuffixedColName = `${collidingColName} 2`
+  const childIdUrl = 'https://child-id:secret@example.org/node'
+  const v1Url = 'https://alice:pw1@a.example'
+  const v2Url = 'https://bob:pw2@b.example'
+
+  db.exec(reviewsDdl)
+  const p = legacy.createProject(escapedProjectName)
+  const s1 = await legacy.importPDF(p.id, file)
+
+  const tableField = {
+    id: 'tbl-collision',
+    name: 'entries',
+    type: 'array' as const,
+    children: [
+      { id: 'col-tainted', name: colUrl, type: 'string' as const },
+      { id: 'col-benign', name: collidingColName, type: 'string' as const },
+    ],
+  }
+  const objectField = {
+    id: 'obj-disagree',
+    name: 'details',
+    type: 'object' as const,
+    children: [
+      { id: childIdUrl, name: 'amount', type: 'string' as const },
+    ],
+  }
+  const urlScalarField = {
+    id: 'fld-url-scalar',
+    name: 'source_link',
+    type: 'string' as const,
+  }
+  const descScalarFieldV1 = {
+    id: 'fld-desc-scalar',
+    name: 'note',
+    type: 'string' as const,
+    description: `Read from ${v1Url}`,
+  }
+  const descScalarFieldV2 = {
+    id: 'fld-desc-scalar',
+    name: 'note',
+    type: 'string' as const,
+    description: `Read from ${v2Url}`,
+  }
+  const fullDef = {
+    recordScope: 'document' as const,
+    recordDescription: 'Historical ledger record',
+    schemaNodes: [tableField, objectField, urlScalarField, descScalarFieldV2],
+  }
+  const savedRev = legacy.saveLegacySchema(p.id, fullDef, 1)
+
+  const run = reading('article')
+  const selectionId = randomUUID()
+  const inputs = {
+    ...run.inputs,
+    projectId: p.id,
+    sourceRevisionId: s1.id,
+    documentId: s1.documentId,
+    sourceName: s1.name,
+    sourceSha256: s1.sha256,
+    sourceDigest: s1.digest,
+    generation: s1.generation,
+    incompletePages: [],
+    schemaRevisionId: savedRev.id,
+    schema: fullDef,
+    selectionId,
+    strategy: 'ARTICLE',
+    mode: 'single',
+  }
+  const job = q.admit(randomUUID(), inputs)
+  const claimed = q.claim()!
+  const baseVal = run.snapshot.values[0]
+
+  const tableVal = {
+    ...baseVal,
+    id: 'val-table-collision',
+    path: ['records', 0, 'entries'],
+    selectionId,
+    schemaRevisionId: savedRev.id,
+    fieldId: tableField.id,
+    node: tableField,
+    modelValue: [{ [colUrl]: 'Secret Cell Alpha', [collidingColName]: 'Benign Cell Beta' }],
+    evidence: [],
+    check: {
+      protocol: 2 as const,
+      judgments: [
+        { technique: 'token' as const, path: ['records', 0, 'entries', 0, colUrl], status: 'ok' as const, label: 1 as const },
+      ],
+      support: {
+        protocol: 1 as const,
+        model: { name: 'checker' },
+        judgments: [
+          { path: ['records', 0, 'entries', 0, colUrl], status: 'ok' as const, label: 1 as const },
+        ],
+      },
+    },
+  }
+  const disagreeVal = {
+    ...baseVal,
+    id: 'val-disagreement-id',
+    path: ['records', 0, 'details'],
+    selectionId,
+    schemaRevisionId: savedRev.id,
+    fieldId: objectField.id,
+    node: objectField,
+    modelValue: { amount: null },
+    evidence: [],
+    disagreement: [
+      {
+        path: [childIdUrl],
+        alternatives: [
+          { value: '10', segments: ['s1'] },
+          { value: '20', segments: ['s2'] },
+        ],
+      },
+    ],
+  }
+  const makeUrlVal = (val: string) => ({
+    ...baseVal,
+    id: 'val-url-change',
+    path: ['records', 0, 'source_link'],
+    selectionId,
+    schemaRevisionId: savedRev.id,
+    fieldId: urlScalarField.id,
+    node: urlScalarField,
+    modelValue: val,
+    evidence: [],
+  })
+  const makeDescVal = (node: typeof descScalarFieldV1) => ({
+    ...baseVal,
+    id: 'val-desc-change',
+    path: ['records', 0, 'note'],
+    selectionId,
+    schemaRevisionId: savedRev.id,
+    fieldId: node.id,
+    node,
+    modelValue: 'Unchanged text',
+    evidence: [],
+  })
+
+  // Checkpoint v1: approve urlScalarField (v1Url) and descScalarField (v1Url description).
+  q.publish(
+    claimed,
+    1,
+    {
+      snapshot: {
+        ...run.snapshot,
+        coverage: { ...run.snapshot.coverage, sourceGeneration: s1.generation, processingComplete: false },
+        values: [tableVal, disagreeVal, makeUrlVal(v1Url), makeDescVal(descScalarFieldV1)],
+      },
+      answers: {},
+    },
+    false,
+  )
+  const legacyReviews = new Reviews(q)
+  legacyReviews.decide(job.id, 1, 0, 'val-url-change', { action: 'APPROVED' })
+  legacyReviews.decide(job.id, 1, 1, 'val-desc-change', { action: 'APPROVED' })
+
+  // Checkpoint v2: BOTH urlScalarField and descScalarField change to v2Url (unreviewed at v2!),
+  // while tableVal gets a cell edit on the colliding column and disagreeVal gets an APPROVED choice!
+  q.publish(
+    q.get(job.id),
+    2,
+    {
+      snapshot: {
+        ...run.snapshot,
+        coverage: { ...run.snapshot.coverage, sourceGeneration: s1.generation, processingComplete: true },
+        values: [tableVal, disagreeVal, makeUrlVal(v2Url), makeDescVal(descScalarFieldV2)],
+      },
+      answers: {},
+    },
+    true,
+  )
+  legacyReviews.decide(job.id, 2, 2, 'val-table-collision', {
+    action: 'EDITED',
+    path: ['records', 0, 'entries', 0, colUrl],
+    value: 'Reviewed Colliding Alpha',
+  })
+  legacyReviews.decide(job.id, 2, 3, 'val-table-collision', {
+    action: 'APPROVED',
+    path: ['records', 0, 'entries', 0, collidingColName],
+  })
+  legacyReviews.decide(job.id, 2, 4, 'val-disagreement-id', {
+    action: 'APPROVED',
+    choices: [{ path: [childIdUrl], value: '10' }],
+  })
+  // Confirm pre-migration baseline: v2 has remaining === 2 (val-url-change and val-desc-change are unreviewed!).
+  const preMigrationV2 = legacyReviews.read(job.id, 2)
+  assert.equal(preMigrationV2.remaining, 2)
+  db.close()
+
+  // Trigger v3→v4 migration + automatic pre-upgrade backup.
+  let migratedDb!: DatabaseSync
+  let migratedDefs!: DefinitionStore
+  let migratedReviews!: Reviews
+  const app = access(root, (openedDb, profile) => {
+    migratedDb = openedDb
+    const mq = new Queue(openedDb)
+    migratedDefs = new DefinitionStore(mq)
+    migratedReviews = new Reviews(mq)
+    new Library(mq, profile, parse)
+    return async (method) => (method === 'prepareExit' ? false : null)
+  })
+  live = app
+  assert.equal((await app.call('archive', {})).recovery, false)
+
+  // Verify pre-upgrade backup & migrated archive have ZERO raw credential leaks (including Unicode-escaped project name #4).
+  const copies = readdirSync(parent).filter((n) => n.startsWith('FREE-'))
+  assert.equal(copies.length, 1)
+  const preUpgradeBackupDir = join(parent, copies[0]!)
+  const preUpgradeBytes = readFileSync(join(preUpgradeBackupDir, 'archive.sqlite'))
+  for (const leak of ['alice:secret', 'child-id:secret', 'alice:pw1', 'bob:pw2']) {
+    assert.equal(preUpgradeBytes.includes(leak), false, `pre-upgrade backup must not contain ${leak}`)
+  }
+
+  // Verify migrated archive invariants (#4, #6, #7, #8)!
+  const verifyMigrated = (checkDb: DatabaseSync, checkDefs: DefinitionStore, checkReviews: Reviews, label: string) => {
+    verifyCheckpoints(checkDb)
+    // #4: Unicode-escaped project name scrubbed cleanly.
+    const projRow = checkDb.prepare('SELECT name FROM project WHERE id=?').get(p.id) as { name: string }
+    assert.equal(projRow.name.includes('alice:secret'), false, `${label}: project name scrubbed`)
+    assert.match(projRow.name, /^Source \[redacted-url:[0-9a-f]{8}\]$/, `${label}: project name keeps benign prefix`)
+
+    // #6: Colliding table columns stay distinct across schema_revision, modelValue, check.judgments, and correction.slot!
+    const rev = checkDefs.getSchemaRevision(savedRev.id)
+    const cols = rev.definition.schemaNodes[0]!.children!
+    assert.equal(cols[0]!.name, expectedSuffixedColName, `${label}: tainted column gets collision suffix 2`)
+    assert.equal(cols[1]!.name, collidingColName, `${label}: pre-existing benign column keeps original name`)
+
+    // #7: Disagreement child node.id rewritten to valid UUIDv4 in schema_revision, part.disagreement, AND correction.decision.choices!
+    const redactedChildUuid = rev.definition.schemaNodes[1]!.children![0]!.id
+    assert.match(redactedChildUuid, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+
+    const page2 = checkReviews.read(job.id, 2)
+    const mTable = page2.values.find(v => v.id === 'val-table-collision')!
+    const mRow0 = (mTable.modelValue as Array<Record<string, unknown>>)[0]!
+    assert.equal(mRow0[expectedSuffixedColName], 'Secret Cell Alpha', `${label}: suffixed column cell preserved`)
+    assert.equal(mRow0[collidingColName], 'Benign Cell Beta', `${label}: pre-existing column cell NOT overwritten`)
+    assert.deepEqual(mTable.editedCells, [
+      { path: ['records', 0, 'entries', 0, expectedSuffixedColName], value: 'Reviewed Colliding Alpha' },
+    ], `${label}: table cell correction stays attached to suffixed column`)
+    assert.deepEqual(mTable.check?.judgments[0]?.path, ['records', 0, 'entries', 0, expectedSuffixedColName])
+    if (mTable.check?.protocol === 2) {
+      assert.deepEqual(mTable.check.support?.judgments[0]?.path, ['records', 0, 'entries', 0, expectedSuffixedColName])
+    }
+
+    const mDisagree = page2.values.find(v => v.id === 'val-disagreement-id')!
+    assert.equal(mDisagree.node.children![0]!.id, redactedChildUuid)
+    assert.deepEqual(mDisagree.disagreement![0]!.path, [redactedChildUuid], `${label}: disagreement path uses child UUID`)
+    assert.equal(mDisagree.correction?.decision.action, 'APPROVED', `${label}: disagreement approval stays attached`)
+    assert.deepEqual(
+      (mDisagree.correction?.decision.choices as Array<{ path: string[]; value: unknown }>)[0]?.path,
+      [redactedChildUuid],
+      `${label}: correction.decision.choices path uses child UUID`,
+    )
+
+    // #8: Superseded historical v1 approvals MUST NOT reactivate on v2!
+    const mUrlV2 = page2.values.find(v => v.id === 'val-url-change')!
+    const mDescV2 = page2.values.find(v => v.id === 'val-desc-change')!
+    assert.equal(page2.remaining, 2, `${label}: v2 MUST still require review on both changed values (#8)`)
+    assert.equal(mUrlV2.correction, null, `${label}: v1 approval for alice:pw1 MUST NOT approve bob:pw2`)
+    assert.ok(mUrlV2.historicalCorrection, `${label}: v1 approval retained as historicalCorrection`)
+    assert.match(String(mUrlV2.modelValue), /^\[redacted-url:[0-9a-f]{8}\]$/)
+    assert.equal(mDescV2.correction, null, `${label}: v1 approval MUST NOT reactivate when destructive description deletion collides`)
+    assert.ok(mDescV2.historicalCorrection, `${label}: v1 desc approval retained as historicalCorrection`)
+
+    // Historical v1 URL value stays distinct from v2 and preserves its v1 approval!
+    const page1 = checkReviews.read(job.id, 1)
+    const mUrlV1 = page1.values.find(v => v.id === 'val-url-change')!
+    assert.notEqual(mUrlV1.modelValue, mUrlV2.modelValue, `${label}: distinct URLs produce distinct redacted tokens`)
+    assert.equal(mUrlV1.correction?.decision.action, 'APPROVED', `${label}: v1 approval remains intact on checkpoint 1`)
+  }
+
+  verifyMigrated(migratedDb, migratedDefs, migratedReviews, 'active v4')
+
+  app.close()
+  live = undefined
+  const activeV4Bytes = readFileSync(join(root, 'archive.sqlite'))
+  for (const leak of ['alice:secret', 'child-id:secret', 'alice:pw1', 'bob:pw2']) {
+    assert.equal(activeV4Bytes.includes(leak), false, `active migrated archive must not retain ${leak}`)
+  }
+
+  // Restore from pre-upgrade backup and verify ALL invariants hold on the restored copy too!
+  const restoredDir = join(parent, 'restored-r15-backup')
+  restore(preUpgradeBackupDir, restoredDir)
+  const restoredDb = new DatabaseSync(join(restoredDir, 'archive.sqlite'))
+  try {
+    migrate(restoredDb)
+    const rq = new Queue(restoredDb)
+    verifyMigrated(restoredDb, new DefinitionStore(rq), new Reviews(rq), 'restored backup')
   } finally {
     restoredDb.close()
   }

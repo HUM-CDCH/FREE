@@ -72,8 +72,8 @@ export function useModelOperationRecovery({ schema, proposalReview, busy, append
       } else if (plan.reopenProposal?.response?.status === 'proposed') {
         const snapshot = schema.snapshot()
         const original = snapshot.draft?.schemaNodes ?? []
-        const proposal = deriveSchemaProposal(original, plan.reopenProposal.response)
-        if (proposal.changes.length > 0 || proposal.issues.length > 0) {
+        const proposal = deriveSchemaProposal(original, plan.reopenProposal.response, snapshot.draft?.recordDescription)
+        if (proposal.changes.length > 0 || proposal.issues.length > 0 || proposal.recordDescription) {
           // The draft is clean on the base, so its nodes are the base revision's; the draft-version guard still holds.
           proposalReview.start(proposal, original, snapshot.draftVersion, plan.reopenProposal.baseSchemaRevisionId, plan.reopenProposal.workflowId)
           onReopened?.(proposal)
