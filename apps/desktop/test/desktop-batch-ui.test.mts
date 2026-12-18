@@ -7,6 +7,8 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { DurablePage } from 'extraction/durable-types'
 import type { SchemaNode } from 'extraction/schema'
+import type { BatchSchemaSuggestion } from '../../studio/shared/batchSchemaSuggestion.contract'
+import type { SchemaSuggestionConsent } from '../ui/desktopBatchApi.ts'
 import type { BatchCompareProjectionsResponse } from '../../studio/shared/batchCompare.contract'
 import type { SchemaRevision } from '../../studio/shared/schemaRevision.contract'
 import type { SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
@@ -72,6 +74,7 @@ const {
 } = await import('../ui/navigation.ts')
 const {
   BatchConsentDialog,
+  SchemaSuggestionConsentDialog,
   buildBatchConsentSummary,
   executeBatchResume,
   listSourceIngestionsChunked,
@@ -955,6 +958,184 @@ test('desktopBatchApi wires BatchPreparation openBatchExtraction with single con
     setDefaultDurableApiForbidden(false)
     setDefaultBatchApiForbidden(false)
     setDefaultProjectApiForbidden(false)
+    dom.cleanup()
+  }
+})
+
+const suggestionWorkspace = () => makeWorkspace({
+  roles: { extract: TARGET_A, schema: TARGET_B, chat: TARGET_A },
+  connections: [TARGET_A, TARGET_B],
+  credentialGenerations: { [TARGET_A.id]: 1, [TARGET_B.id]: 7 },
+})
+
+const makeSuggestion = (overrides: Partial<BatchSchemaSuggestion> = {}): BatchSchemaSuggestion => ({
+  projectContextId: PROJECT_ID, batchSchemaSuggestionId: BATCH_1, selectionKey: 'a'.repeat(64), attempt: 1,
+  sourceKind: 'DOCUMENTS', columnFieldMapping: null, projectSpreadsheetVersionId: null,
+  createdAt: '2026-12-17T10:00:00.000Z', executionStatus: 'COMPLETED', phase: 'READY', failure: null,
+  proposal: { recordDescription: 'One entry', schemaNodes: [titleNode] }, savedSchema: null,
+  sources: [
+    { sourceDocumentId: DOC_1, sourceRepresentationRevisionId: SRC_REV_1 },
+    { sourceDocumentId: DOC_2, sourceRepresentationRevisionId: SRC_REV_2 },
+  ],
+  sourceCoverage: [DOC_1, DOC_2].map(sourceDocumentId => ({ sourceDocumentId, combined: true, sourceCoverage: { complete: true } })),
+  ...overrides,
+})
+
+test('Common fields require fresh consent to the exact schema route, credential and source revisions', async () => {
+  const calls: { method: string; params: object }[] = []
+  const original = makeSuggestion()
+  const invoke = async <T,>(method: string, params: object): Promise<T> => {
+    if (method === 'listSchemaSuggestions') return [original] as T
+    calls.push({ method, params })
+    return original as T
+  }
+  let ws = suggestionWorkspace()
+  let consent = async (_summary: SchemaSuggestionConsent) => false
+  const api = createDesktopBatchApi(invoke, { getWorkspace: () => ws, confirmSchemaSuggestion: summary => consent(summary) })
+  const create = () => api.createSchemaSuggestion(PROJECT_ID, [DOC_1, DOC_2])
+  const retry = () => api.retrySchemaSuggestion(PROJECT_ID, BATCH_1, 1)
+  await assert.rejects(create, { name: 'AbortError' })
+  await assert.rejects(retry, { name: 'AbortError' })
+  await assert.rejects(() => api.createSchemaSuggestion(PROJECT_ID, [DOC_1, DOC_1]), { code: 'invalid_batch_selection' })
+  await assert.rejects(() => api.createSchemaSuggestion(PROJECT_2_ID, [DOC_1]), { code: 'invalid_batch_selection' })
+  await assert.rejects(() => api.retrySchemaSuggestion(PROJECT_ID, BATCH_1, 2), { code: 'control_conflict' })
+  const controller = new AbortController()
+  consent = async () => { controller.abort(); return true }
+  await assert.rejects(() => api.createSchemaSuggestion(PROJECT_ID, [DOC_1], controller.signal), { name: 'AbortError' })
+  ws.sources.pop()
+  await assert.rejects(retry, { code: 'invalid_batch_selection' })
+  for (const run of [create, retry]) {
+    ws = suggestionWorkspace()
+    consent = async () => { ws.roles.schema = TARGET_A; return true }
+    await assert.rejects(run, { code: 'connection_changed' })
+    ws = suggestionWorkspace()
+    consent = async () => { ws.credentialGenerations![TARGET_B.id]++; return true }
+    await assert.rejects(run, { code: 'connection_changed' })
+    ws = suggestionWorkspace()
+    consent = async () => { ws.sources[0]!.id = SEL_1; return true }
+    await assert.rejects(run, { code: 'stale_source' })
+  }
+  assert.equal(calls.length, 0)
+  // An explicit retry uses the pinned revisions. A new request uses the latest ones.
+  const approved: SchemaSuggestionConsent[] = []
+  consent = async summary => { approved.push(summary); return true }
+  await retry()
+  await create()
+  await api.stopSchemaSuggestion(PROJECT_ID, BATCH_1)
+  const expected = { projectId: PROJECT_ID, expectedTarget: TARGET_B, expectedCredentialGenerations: { [TARGET_B.id]: 7 } }
+  assert.deepEqual(calls, [
+    { method: 'retrySchemaSuggestion', params: { ...expected, batchSchemaSuggestionId: BATCH_1, expectedAttempt: 1, expectedSourceRevisionIds: [SRC_REV_1, SRC_REV_2] } },
+    { method: 'createSchemaSuggestion', params: { ...expected, sourceRevisionIds: [SEL_1, SRC_REV_2] } },
+    { method: 'stopSchemaSuggestion', params: { projectId: PROJECT_ID, batchSchemaSuggestionId: BATCH_1 } },
+  ])
+  assert.deepEqual(approved.map(s => [s.retry, s.target, s.sources.map(source => source.revisionId)]), [
+    [true, TARGET_B, [SRC_REV_1, SRC_REV_2]], [false, TARGET_B, [SEL_1, SRC_REV_2]],
+  ])
+})
+
+test('Common fields accept 1–50 PDFs independently of the five-document extraction pilot', async () => {
+  const ws = suggestionWorkspace()
+  ws.sources = Array.from({ length: 51 }, () => ({ ...ws.sources[0]!, id: crypto.randomUUID(), documentId: crypto.randomUUID() }))
+  const counts: number[] = []
+  const api = createDesktopBatchApi(async <T,>() => makeSuggestion() as T, {
+    getWorkspace: () => ws,
+    confirmSchemaSuggestion: async summary => { counts.push(summary.sources.length); return true },
+  })
+  const suggest = (n: number) => api.createSchemaSuggestion(PROJECT_ID, ws.sources.slice(0, n).map(source => source.documentId))
+  await suggest(1)
+  await suggest(50)
+  await assert.rejects(() => suggest(0), { code: 'invalid_batch_selection' })
+  await assert.rejects(() => suggest(51), { code: 'invalid_batch_selection' })
+  assert.deepEqual(counts, [1, 50])
+})
+
+test('Common fields open without a template, skip a reprocessed PDF’s old proposal, and save through the local editor', async () => {
+  const dom = setupJsdom()
+  const root = createRoot(dom.container)
+  const ws = suggestionWorkspace()
+  ws.sources[0]!.id = SEL_1
+  const latest = makeSuggestion({ batchSchemaSuggestionId: BATCH_2, sources: [
+    { sourceDocumentId: DOC_1, sourceRepresentationRevisionId: SEL_1 },
+    { sourceDocumentId: DOC_2, sourceRepresentationRevisionId: SRC_REV_2 },
+  ] })
+  const actions: string[] = []
+  let applied = false
+  let fetchCalls = 0
+  globalThis.fetch = async () => { fetchCalls++; throw Error('unexpected_fetch') }
+  const invoke = async <T,>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
+    if (method === 'listProjectExtractions') return makeProjectExtractions([]) as T
+    if (method === 'listExtractionSchemas') return (applied ? ws.extractionSchemas : []) as T
+    if (method === 'listSchemaSuggestions') return [makeSuggestion()] as T
+    if (method === 'listSchemaRevisions') return [makeSchemaRevision({ origin: 'suggestion', recordScope: null, stabilisedAt: null })] as T
+    if (method === 'getSchemaRevision') return makeSchemaRevision({ origin: 'suggestion', recordScope: null, stabilisedAt: null }) as T
+    actions.push(method)
+    if (method === 'createSchemaSuggestion') return latest as T
+    if (method === 'applySchemaSuggestion') {
+      assert.equal(params.batchSchemaSuggestionId, BATCH_2)
+      applied = true
+      return { ...latest, savedSchema: { extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1 } } as T
+    }
+    throw Error('unexpected_ipc:' + method)
+  }
+  const durable = createDesktopDurableApi(invoke, { getWorkspace: () => ws })
+  function Harness() {
+    const [consent, setConsent] = React.useState<{ summary: SchemaSuggestionConsent; onResolve: (ok: boolean) => void } | null>(null)
+    const api = React.useMemo(() => createDesktopBatchApi(invoke, {
+      getWorkspace: () => ws,
+      confirmSchemaSuggestion: summary => new Promise(resolve => setConsent({
+        summary,
+        onResolve: ok => { setConsent(null); resolve(ok) },
+      })),
+    }), [])
+    return React.createElement(Session.Provider, { value: { data: ws, busy: '', work: async () => true, connect() {}, refresh() {} } },
+      React.createElement(DurableApiProvider, { api: durable },
+        React.createElement(BatchApiProvider, { api },
+          React.createElement(BatchExtractionsPanel, {
+            projectContextId: PROJECT_ID, openBatchExtractionId: null, pilotSchemaRevisionId: null,
+            sourceDocuments: ws.sources.map(s => ({
+              sourceDocumentId: s.documentId, sourceRepresentationRevisionId: s.id, name: s.name, pageCount: s.pageCount,
+            })),
+            onNavigate: () => assert.fail('Unexpected navigation'),
+          }),
+          consent && React.createElement(SchemaSuggestionConsentDialog, consent),
+        )))
+  }
+  const click = async (label: string) => {
+    const button = Array.from(dom.win.document.querySelectorAll('button')).find(b => b.textContent === label)
+    assert.ok(button && !button.disabled, label)
+    await act(async () => { button.click() })
+    await flushTicks()
+  }
+  try {
+    await act(async () => { root.render(React.createElement(Harness)) })
+    await flushTicks()
+    await click('Custom Batch Extraction')
+    const option = Array.from(dom.container.querySelectorAll('option')).find(o => o.textContent === 'Suggest fields from selected sources')
+    assert.ok(option)
+    const select = option.closest('select')!
+    assert.equal(select.disabled, false)
+    await act(async () => {
+      select.value = option.value
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await flushTicks()
+    assert.deepEqual(actions, [])
+    await click('Suggest common fields')
+    const dialog = dom.win.document.querySelector('dialog')!
+    for (const text of [TARGET_B.model, TARGET_B.baseUrl, 'System keychain', 'folio-01.pdf', SEL_1, 'folio-02.pdf', SRC_REV_2])
+      assert.ok(dialog.textContent?.includes(text), text)
+    assert.ok(!dialog.textContent?.includes(TARGET_A.model))
+    await click('Cancel')
+    assert.deepEqual(actions, [])
+    await click('Suggest common fields')
+    await click('Send and suggest')
+    assert.deepEqual(actions, ['createSchemaSuggestion', 'applySchemaSuggestion'])
+    const template = Array.from(dom.container.querySelectorAll('select')).find(s => s.value === SCHEMA_ID)
+    assert.ok(template?.selectedOptions[0]?.textContent?.includes('Ledger Template'))
+    assert.match(dom.container.textContent!, /Suggest again from these Source Documents/)
+    assert.equal(fetchCalls, 0)
+  } finally {
+    await act(async () => { root.unmount() })
     dom.cleanup()
   }
 })

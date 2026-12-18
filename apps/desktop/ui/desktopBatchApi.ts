@@ -1,3 +1,5 @@
+import { BATCH_EXTRACTION_SELECTION_LIMIT } from 'extraction/batch'
+import type { BatchSchemaSuggestion } from '../../studio/shared/batchSchemaSuggestion.contract'
 import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import { createExportFilename } from 'extraction-result-export'
 import type { BatchCompareProjectionsResponse } from '../../studio/shared/batchCompare.contract'
@@ -27,6 +29,7 @@ import { call } from './native.ts'
 import {
   assignedReasoningTarget,
   assignedTarget,
+  destination,
   errorCodeOf,
   explainDesktopError,
   extractDestinations,
@@ -43,7 +46,30 @@ export type BatchActionConfirmResult =
       reasoningTarget?: Target | null
     }
 
+export type SchemaSuggestionConsent = {
+  kind: 'suggest'
+  retry: boolean
+  projectId: string
+  target: Target
+  credentialGeneration: number
+  sources: { documentId: string; name: string; revisionId: string; currentRevisionId: string }[]
+}
+
+export function suggestionConsentIssue(
+  workspace: DesktopWorkspaceState | undefined,
+  consent: SchemaSuggestionConsent,
+): 'connection_changed' | 'stale_source' | undefined {
+  if (!workspace || workspace.projectId !== consent.projectId) return 'stale_source'
+  const { target, credentialGeneration } = consent
+  const live = destination(workspace, 'schema')
+  if (!sameTarget(live, target) || live?.baseUrl !== target.baseUrl ||
+      workspace.credentialGenerations?.[target.id] !== credentialGeneration) return 'connection_changed'
+  if (consent.sources.some(pin => !workspace.sources.some(source =>
+    source.documentId === pin.documentId && source.id === pin.currentRevisionId))) return 'stale_source'
+}
+
 export type DesktopBatchApiOptions = {
+  confirmSchemaSuggestion?: (summary: SchemaSuggestionConsent) => Promise<boolean>
   getWorkspace?: () => DesktopWorkspaceState | undefined
   onMutate?: () => void
   confirmBatchAction?: (action: BatchActionConfirmation) => Promise<BatchActionConfirmResult>
@@ -215,6 +241,77 @@ export function createDesktopBatchApi(
   const notifyMutated = () => {
     options?.onMutate?.()
   }
+  async function suggestionRpc<T>(method: string, params: object, signal?: AbortSignal): Promise<T> {
+    checkAborted(signal)
+    try {
+      const result = await invoke<T>(method, params)
+      checkAborted(signal)
+      return result
+    } catch (reason) {
+      if (signal?.aborted) throw makeAbortError()
+      throw toDesktopBatchError(reason)
+    }
+  }
+
+  const listSchemaSuggestions = (projectId: string, signal?: AbortSignal) =>
+    suggestionRpc<BatchSchemaSuggestion[]>('listSchemaSuggestions', { projectId }, signal)
+
+  async function requestSuggestion(
+    projectId: string,
+    request: { sourceDocumentIds: readonly string[] } | { batchSchemaSuggestionId: string; expectedAttempt: number },
+    signal?: AbortSignal,
+  ): Promise<BatchSchemaSuggestion> {
+    checkAborted(signal)
+    const ws = options?.getWorkspace?.()
+    if (!ws || ws.projectId !== projectId) throw toDesktopBatchError('invalid_batch_selection')
+    const live = destination(ws, 'schema')
+    if (!live || !options?.confirmSchemaSuggestion) throw toDesktopBatchError('connection_missing')
+    // Snapshot the route and only its credential generation before even an asynchronous retry lookup.
+    const target = { ...live }
+    const generation = ws.credentialGenerations?.[target.id]
+    if (generation === undefined || !Number.isSafeInteger(generation) || generation < 0)
+      throw toDesktopBatchError('connection_changed')
+    const byDocument = new Map(ws.sources.map(source => [source.documentId, { id: source.id, name: source.name }]))
+    const retry = 'expectedAttempt' in request
+    let pins: BatchSchemaSuggestion['sources']
+    if (retry) {
+      const previous = (await listSchemaSuggestions(projectId, signal))
+        .find(item => item.batchSchemaSuggestionId === request.batchSchemaSuggestionId)
+      if (!previous || previous.projectContextId !== projectId || previous.sourceKind !== 'DOCUMENTS' ||
+          previous.attempt !== request.expectedAttempt) throw toDesktopBatchError('control_conflict')
+      pins = previous.sources
+    } else {
+      pins = request.sourceDocumentIds.map(sourceDocumentId => ({
+        sourceDocumentId,
+        sourceRepresentationRevisionId: byDocument.get(sourceDocumentId)?.id ?? '',
+      }))
+    }
+    if (!pins.length || pins.length > BATCH_EXTRACTION_SELECTION_LIMIT ||
+        new Set(pins.map(pin => pin.sourceDocumentId)).size !== pins.length)
+      throw toDesktopBatchError('invalid_batch_selection')
+    const sources = pins.map(({ sourceDocumentId: documentId, sourceRepresentationRevisionId: revisionId }) => {
+      const current = byDocument.get(documentId)
+      if (!current || !revisionId) throw toDesktopBatchError('invalid_batch_selection')
+      return { documentId, revisionId, name: current.name, currentRevisionId: current.id }
+    })
+    const summary: SchemaSuggestionConsent = {
+      kind: 'suggest', projectId, retry, target, credentialGeneration: generation, sources,
+    }
+    const validate = () => {
+      checkAborted(signal)
+      const issue = suggestionConsentIssue(options?.getWorkspace?.(), summary)
+      if (issue) throw toDesktopBatchError(issue)
+    }
+    validate()
+    if (!await options.confirmSchemaSuggestion(summary)) throw makeAbortError()
+    validate()
+    const sourceRevisionIds = sources.map(source => source.revisionId)
+    const expected = { projectId, expectedTarget: target, expectedCredentialGenerations: { [target.id]: generation } }
+    return retry
+      ? suggestionRpc('retrySchemaSuggestion', { ...expected, ...request, expectedSourceRevisionIds: sourceRevisionIds }, signal)
+      : suggestionRpc('createSchemaSuggestion', { ...expected, sourceRevisionIds }, signal)
+  }
+
   let pendingConfirmedOpen: {
     actionKey: string
     target: Target
@@ -366,25 +463,24 @@ export function createDesktopBatchApi(
       return options?.providerConfigApi?.subscribeSaved?.(listener) ?? (() => {})
     },
 
-    async listSchemaSuggestions(_projectContextId, signal) {
-      checkAborted(signal)
-      return []
+    listSchemaSuggestions,
+
+    createSchemaSuggestion(projectId, sourceDocumentIds, signal) {
+      return requestSuggestion(projectId, { sourceDocumentIds }, signal)
     },
 
-    async createSchemaSuggestion() {
-      throw new Error('Batch template suggestions are not available in Desktop.')
+    async applySchemaSuggestion(projectId, batchSchemaSuggestionId, signal) {
+      const saved = await suggestionRpc<BatchSchemaSuggestion>('applySchemaSuggestion', { projectId, batchSchemaSuggestionId }, signal)
+      notifyMutated()
+      return saved
     },
 
-    async applySchemaSuggestion() {
-      throw new Error('Batch template suggestions are not available in Desktop.')
+    stopSchemaSuggestion(projectId, batchSchemaSuggestionId, signal) {
+      return suggestionRpc<BatchSchemaSuggestion>('stopSchemaSuggestion', { projectId, batchSchemaSuggestionId }, signal)
     },
 
-    async stopSchemaSuggestion() {
-      throw new Error('Batch template suggestions are not available in Desktop.')
-    },
-
-    async retrySchemaSuggestion() {
-      throw new Error('Batch template suggestions are not available in Desktop.')
+    retrySchemaSuggestion(projectId, batchSchemaSuggestionId, expectedAttempt, signal) {
+      return requestSuggestion(projectId, { batchSchemaSuggestionId, expectedAttempt }, signal)
     },
 
     async exportBatch(batch, members, format, choices, signal, durableApi) {
@@ -497,7 +593,9 @@ export function createDesktopBatchApi(
     schemaChatTransport: createBatchPreparationChatTransport(invoke, options?.getWorkspace),
 
     capabilities: {
-      schemaSuggestions: false,
+      schemaSuggestions: Boolean(options?.confirmSchemaSuggestion),
+      // Desktop keys live in the local connection manager. Never use Studio's browser key handoff.
+      onKeyRequired: () => {},
       liveEstimate: true,
       batchCompareProjection: true,
       ...(options?.confirmBatchAction

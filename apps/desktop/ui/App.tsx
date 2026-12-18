@@ -27,7 +27,7 @@ import { sameCompatBaseUrl } from '../src/provider-url.ts'
 import type { JobSummary } from '../src/workspace.ts'
 import Archive, { type Status } from './Archive.tsx'
 import Connections, { CodexProviderRuntimePanel } from './Connections.tsx'
-import { createDesktopBatchApi } from './desktopBatchApi.ts'
+import { createDesktopBatchApi, suggestionConsentIssue, type SchemaSuggestionConsent } from './desktopBatchApi.ts'
 import { createDesktopDurableApi, readDesktopParsedDocument } from './desktopDurableApi.ts'
 import { createDesktopProjectApi } from './desktopProjectApi.ts'
 import {
@@ -1348,6 +1348,56 @@ function formatDestinationPair(
     ['Model', fields.model] as const,
     ['Destination', fields.baseUrl] as const,
   ]
+}
+
+export function SchemaSuggestionConsentDialog({
+  summary, onResolve,
+}: {
+  summary: SchemaSuggestionConsent
+  onResolve: (confirmed: boolean) => void
+}) {
+  const { data } = useSession()
+  const issue = suggestionConsentIssue(data, summary)
+  const { target, sources, retry } = summary
+  const credential = target.provider === 'claude-code' || target.provider === 'codex-cli'
+    ? 'Local CLI sign-in'
+    : target.credential === 'session' ? 'Session API key'
+      : target.credential === 'remembered' ? 'System keychain' : 'No API key'
+  return (
+    <Dialog
+      title={retry ? 'Suggest common fields again?' : 'Suggest common fields?'}
+      close={() => onResolve(false)}
+      confirm={{ label: 'Send and suggest', disabled: Boolean(issue), run: () => onResolve(true) }}
+    >
+      <ChatStep
+        title="Template suggestion model"
+        detail={[
+          ...formatDestinationPair(target, undefined, data.connectionRecords),
+          ['Credential', credential],
+        ]}
+        error={issue === 'connection_changed'
+          ? 'The connection or credential changed. Cancel and check the new destination.'
+          : issue === 'stale_source'
+            ? 'The selected documents changed. Cancel and check their current revisions.'
+            : undefined}
+      >
+        <p>Send the text of {sources.length === 1 ? 'this PDF' : `these ${sources.length} PDFs`} to this model.
+          {' '}FREE will save the common fields as a template for review. Multiple requests may incur charges.</p>
+        {retry && <p>This reads the original revisions again. Earlier templates and edits are kept.</p>}
+        <ul aria-label="PDF revisions to send" className="max-h-[28dvh] space-y-2 overflow-y-auto" tabIndex={0}>
+          {sources.map(source => (
+            <li key={source.documentId}>
+              <span className="block font-semibold">{source.name}</span>
+              <span className="text-compact text-ink-muted">
+                {source.revisionId === source.currentRevisionId ? 'Current revision' : 'Earlier revision'}
+                {' '}<code>{source.revisionId}</code>
+              </span>
+            </li>
+          ))}
+        </ul>
+      </ChatStep>
+    </Dialog>
+  )
 }
 
 export function BatchConsentDialog({
@@ -2711,7 +2761,7 @@ export default function App() {
     providerApplyConsentResolveRef.current?.(false)
   }, [])
   const [batchConsent, setBatchConsent] = useState<{
-    summary: BatchConsentSummary
+    summary: BatchConsentSummary | SchemaSuggestionConsent
     resolve: (result: BatchConsentResolution) => void
   } | null>(null)
   const batchConsentResolveRef = useRef<((result: BatchConsentResolution) => void) | null>(null)
@@ -2863,17 +2913,21 @@ export default function App() {
   }, [projectId, revision, busy])
   const dataRef = useRef(data)
   useLayoutEffect(() => { dataRef.current = data }, [data])
-  const confirmBatchAction = useCallback(async (action: BatchActionConfirmation) => {
-    const ws = dataRef.current
-    if (!ws) return false
-    const summary = buildBatchConsentSummary(action, ws)
+  const askBatchConsent = useCallback(async (summary: BatchConsentSummary | SchemaSuggestionConsent) => {
     const resolution = await new Promise<BatchConsentResolution>(resolve => {
       setBatchConsent(current => {
         current?.resolve({ confirmed: false, confirmedUnknown: false, switchToCurrentTarget: false })
         return { summary, resolve }
       })
     })
-    setBatchConsent(null)
+    setBatchConsent(current => current?.summary === summary ? null : current)
+    return resolution
+  }, [])
+  const confirmBatchAction = useCallback(async (action: BatchActionConfirmation) => {
+    const ws = dataRef.current
+    if (!ws) return false
+    const summary = buildBatchConsentSummary(action, ws)
+    const resolution = await askBatchConsent(summary)
     if (action.kind === 'resume' && summary.batchId && resolution.confirmed) {
       lastBatchResumeDecisionRef.current = {
         batchId: summary.batchId,
@@ -2892,7 +2946,7 @@ export default function App() {
       return target ? { confirmed: true, target, reasoningTarget } : false
     }
     return true
-  }, [])
+  }, [askBatchConsent])
   const confirmDestinationChanges = useCallback(
     async (changes: readonly ProviderDestinationChange[]): Promise<boolean> => {
       const confirmed = await new Promise<boolean>(resolve => {
@@ -2933,10 +2987,11 @@ export default function App() {
       onMutate: () => update(v => v + 1),
       getWorkspace: () => dataRef.current,
       confirmBatchAction,
+      confirmSchemaSuggestion: async summary => (await askBatchConsent(summary)).confirmed,
       getDurableApi: () => durableApi,
       providerConfigApi,
     }),
-    [confirmBatchAction, durableApi, providerConfigApi],
+    [askBatchConsent, confirmBatchAction, durableApi, providerConfigApi],
   )
   const projectApi = useMemo(
     () => createDesktopProjectApi(call, {
@@ -3190,7 +3245,12 @@ export default function App() {
                   onResolve={providerApplyConsent.resolve}
                 />
               )}
-              {batchConsent && (
+              {batchConsent?.summary.kind === 'suggest' ? (
+                <SchemaSuggestionConsentDialog
+                  summary={batchConsent.summary}
+                  onResolve={confirmed => batchConsent.resolve({ confirmed, confirmedUnknown: false, switchToCurrentTarget: false })}
+                />
+              ) : batchConsent && (
                 <BatchConsentDialog
                   summary={batchConsent.summary}
                   currentTarget={extractDestinations(data).fields}

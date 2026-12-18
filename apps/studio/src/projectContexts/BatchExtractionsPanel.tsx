@@ -40,6 +40,7 @@ type Screen = 'history' | 'prepare' | 'members' | 'grid' | 'compare'
 
 type SourceDocument = {
   sourceDocumentId: string
+  sourceRepresentationRevisionId?: string
   name: string
   pageCount: number | null
 }

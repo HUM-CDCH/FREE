@@ -4,6 +4,7 @@ import type { SourceIngestion } from '../../studio/shared/sourceDocumentIngestio
 import { BatchApiContext, type BatchActionConfirmation } from '../../studio/src/batchApi'
 import { DurableApiContext } from '../../studio/src/durableApi'
 import { ProjectApiContext } from '../../studio/src/projectApi'
+import ProjectSpreadsheetPanel from '../../studio/src/projectContexts/ProjectSpreadsheetPanel'
 import BatchExtractionsPanel from '../../studio/src/projectContexts/BatchExtractionsPanel'
 import ProjectExportDialog from '../../studio/src/projectContexts/ProjectExportDialog'
 import ProjectPageView from '../../studio/src/projectContexts/ProjectPageView'
@@ -895,7 +896,8 @@ export default function Project({
 
         {schemas.length === 0 ? (
           <p className="text-[11px] text-ink-faint">
-            No templates yet. Open any document above: its chat suggests one from it, or import an Excel codebook below.
+            No templates yet. Ask the chat in a document, choose several sources in Runs &amp; exports,
+            or use an Excel codebook or a spreadsheet of examples below.
           </p>
         ) : (
           <ul className="divide-y divide-line">
@@ -1144,6 +1146,19 @@ export default function Project({
           previewWorkbook={previewWorkbook}
         />
       </section>
+
+      {tab === 'schemas' && projectApi?.spreadsheet && projectApi.capabilities?.spreadsheets !== false && (
+        <ProjectSpreadsheetPanel
+          key={projectId}
+          projectContextId={projectId}
+          api={projectApi.spreadsheet}
+          disabled={creatingTemplate || creatingBusy || codebookOpen}
+          onSaved={() => {
+            setFetchedSchemas(null)
+            setSchemaVersion(v => v + 1)
+          }}
+        />
+      )}
     </>
   )
 
@@ -1220,6 +1235,7 @@ export default function Project({
       projectContextId={projectId}
       sourceDocuments={data.sources.map(source => ({
         sourceDocumentId: source.documentId,
+        sourceRepresentationRevisionId: source.id,
         name: source.name,
         pageCount: source.pageCount ?? null,
       }))}
@@ -1402,7 +1418,7 @@ export default function Project({
           } : undefined}
         />
       }
-      templateDescription="Your templates and their revisions"
+      templateDescription="Your templates, revisions and Excel imports"
       runsDescription="Trials, extractions and their results"
       templates={templatesContent}
       runs={resolvedRuns}

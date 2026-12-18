@@ -38,7 +38,7 @@ import { useDurableCurrentSchemaRevision } from '../useCurrentSchemaRevision'
 import { preStartEstimateLabel } from './ingestionEstimate'
 
 export type PreparationKind = 'pilot' | 'batch' | 'custom'
-type SourceDocument = { sourceDocumentId: string; name: string; pageCount: number | null }
+type SourceDocument = { sourceDocumentId: string; sourceRepresentationRevisionId?: string; name: string; pageCount: number | null }
 type SavedMethod = ReturnType<typeof useSavedMethod>
 type OpenedBatch = OpenBatchExtractionResponse
 type ExtractionSchemas = ExtractionSchemaListItem[]
@@ -255,9 +255,16 @@ export function BatchPreparation({
   }, [durableApi, projectContextId, templateId, currentRevisionId, revisionReload])
   const openRevision = revision?.extractionSchemaId === templateId ? revision : null
 
+  // A reprocessed PDF has the same document ID. Where the host provides revision IDs, keep the old
+  // suggestion as provenance without offering it as the result for a different revision.
+  const currentSources = new Map(sourceDocuments.map(source => [source.sourceDocumentId, source.sourceRepresentationRevisionId]))
+  const currentSuggestion = (candidate: BatchSchemaSuggestion) => candidate.sources.every(source => {
+    const revision = currentSources.get(source.sourceDocumentId)
+    return currentSources.has(source.sourceDocumentId) && (!revision || revision === source.sourceRepresentationRevisionId)
+  })
   // The suggestion for this selection; once it is saved, its template opens. One the list does not hold yet is re-read.
   const suggestion = templateId === SUGGEST
-    ? (suggestions.value ?? []).find((candidate) => sameSelection(candidate, selected)) ?? null
+    ? (suggestions.value ?? []).find((candidate) => sameSelection(candidate, selected) && currentSuggestion(candidate)) ?? null
     : null
   const savedSchemaId = suggestion?.savedSchema?.extractionSchemaId ?? null
   useEffect(() => {
@@ -416,7 +423,7 @@ export function BatchPreparation({
               documentName={documentName}
               // Suggesting again re-reads the same Source Documents; its result is saved as another template, and this
               // one stays the researcher's.
-              onSuggestAgain={() => {
+              onSuggestAgain={!currentSuggestion(savedFrom) ? undefined : () => {
                 setSelected(new Set(savedFrom.sources.map((source) => source.sourceDocumentId)))
                 setTemplateId(SUGGEST)
               }}
@@ -570,7 +577,7 @@ function SuggestionStatus({
     try {
       await work()
     } catch (error) {
-      if (mounted.current) setFailure(failureText(error, fallback))
+      if (mounted.current && !(error instanceof Error && error.name === 'AbortError')) setFailure(failureText(error, fallback))
     } finally {
       if (mounted.current) setBusy(null)
     }

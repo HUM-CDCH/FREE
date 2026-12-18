@@ -9,7 +9,10 @@ import type {
   ProjectContextDetail,
   UploadAdmission,
 } from '../../studio/src/projectContexts/transport'
-import { desktopPreviewWorkbook, makeAbortError } from './desktopChat.ts'
+import type { ProjectSpreadsheetVersion } from '../../studio/shared/projectSpreadsheet.contract'
+import type { BatchSchemaSuggestion } from '../../studio/shared/batchSchemaSuggestion.contract'
+import { IMPORT_LIMITS } from '../../studio/shared/schemaImport'
+import { bytesToBase64, desktopPreviewWorkbook, makeAbortError } from './desktopChat.ts'
 import {
   createDesktopExtractionSchema,
   deleteDesktopExtractionSchema,
@@ -368,8 +371,46 @@ export function createDesktopProjectApi(
 
     previewWorkbook: desktopPreviewWorkbook(invoke),
 
+    spreadsheet: {
+      local: true,
+      async current(projectId, signal) {
+        checkAborted(signal)
+        try {
+          const version = await invoke<ProjectSpreadsheetVersion | null>('getCurrentProjectSpreadsheet', { projectId })
+          checkAborted(signal)
+          return version
+        } catch (reason) { throw toDesktopProjectError(reason) }
+      },
+      async upload(projectId, file, versionId, signal) {
+        checkAborted(signal)
+        if (!/\.xlsx$/i.test(file.name) || !file.size || file.size > IMPORT_LIMITS.compressed) {
+          throw new Error('Choose an .xlsx workbook of at most 5 MiB.')
+        }
+        try {
+          const data = await file.arrayBuffer()
+          checkAborted(signal)
+          const version = await invoke<ProjectSpreadsheetVersion>('uploadProjectSpreadsheet', {
+            projectId, versionId, filename: file.name, base64: bytesToBase64(new Uint8Array(data)),
+          })
+          checkAborted(signal)
+          return version
+        } catch (reason) { throw toDesktopProjectError(reason) }
+      },
+      async suggest(projectId, versionId, separator, signal) {
+        checkAborted(signal)
+        try {
+          const result = await invoke<BatchSchemaSuggestion>('createSpreadsheetBatchSchemaSuggestion', {
+            projectId, versionId, ...(separator ? { separator } : {}),
+          })
+          if (!result.savedSchema) throw Error('save_failed')
+          notifyMutated()
+          checkAborted(signal)
+        } catch (reason) { throw toDesktopProjectError(reason) }
+      },
+    },
+
     capabilities: {
-      spreadsheets: false,
+      spreadsheets: true,
       evaluationRounds: false,
     },
   }
