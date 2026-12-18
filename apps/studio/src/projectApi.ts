@@ -1,5 +1,11 @@
 import { createContext, useContext } from 'react'
 import type { SchemaDefinition } from 'extraction/schema'
+import type { ProjectSpreadsheetVersion } from '../shared/projectSpreadsheet.contract'
+import {
+  createSpreadsheetBatchSchemaSuggestion,
+  getCurrentProjectSpreadsheet,
+  uploadProjectSpreadsheet,
+} from './projectContexts/batchExtractions'
 import type { SchemaRevision } from '../shared/schemaRevision.contract'
 import type { SourceIngestionListing } from '../shared/sourceDocumentIngestion.contract'
 import type {
@@ -56,6 +62,13 @@ export type SourceDocumentSearchResponse = Awaited<
 export type RenamedExtractionSchema = Awaited<
   ReturnType<typeof schemaRevisionsHttp.renameExtractionSchema>
 >
+
+export type ProjectSpreadsheetApi = {
+  local?: boolean
+  current: (projectId: string, signal: AbortSignal) => Promise<ProjectSpreadsheetVersion | null>
+  upload: (projectId: string, file: File, versionId: string | null, signal: AbortSignal) => Promise<ProjectSpreadsheetVersion>
+  suggest: (projectId: string, versionId: string, separator: string | undefined, signal: AbortSignal) => Promise<void>
+}
 
 export type ProjectApiCapabilities = {
   /** Whether spreadsheet-of-examples upload and template suggestion are available. Defaults to true on Web. */
@@ -164,6 +177,8 @@ export type ProjectApi = {
   ) => Promise<void>
   /** Optional workbook preview handler for codebook import on ProjectContextPage. */
   previewWorkbook?: PreviewWorkbook
+  /** Independent, versioned project spreadsheet. Codebook previews are never stored here. */
+  spreadsheet?: ProjectSpreadsheetApi
   capabilities?: ProjectApiCapabilities
 }
 
@@ -202,6 +217,20 @@ export function assertDefaultProjectApiAllowed(): void {
 
 /** Studio Web's default HTTP-backed `ProjectApi`, delegating directly to `projectContexts/transport.ts` and `localStorage`. */
 export const defaultHttpProjectApi: ProjectApi = {
+  spreadsheet: {
+    current(projectId, signal) {
+      assertDefaultProjectApiAllowed()
+      return getCurrentProjectSpreadsheet(projectId, signal)
+    },
+    upload(projectId, file, _versionId, signal) {
+      assertDefaultProjectApiAllowed()
+      return uploadProjectSpreadsheet(projectId, file, signal)
+    },
+    async suggest(projectId, _versionId, separator, signal) {
+      assertDefaultProjectApiAllowed()
+      await createSpreadsheetBatchSchemaSuggestion(projectId, separator, signal)
+    },
+  },
   listProjectContexts(signal) {
     assertDefaultProjectApiAllowed()
     return projectTransport.listProjectContexts(signal ?? new AbortController().signal)
