@@ -106,6 +106,24 @@ const CAPABILITY_CACHE_MAX = 256
 const noExtraKwargsCache = new Set<string>()
 const promptOnlyCache = new Set<string>()
 
+/**
+ * P4R5-15: Isolate capability cache entries by credential identity (SHA-256 hash of apiKey,
+ * or 'anonymous' when keyless) so a refusal observed for credential A never causes credential B
+ * on the same gateway + model to skip native structured output on its first probe.
+ */
+function capabilityCacheKey(
+  providerId: string,
+  baseUrl: string,
+  modelId: string,
+  apiKey: string | undefined,
+  extra?: string,
+): string {
+  const credScope = apiKey ? createHash('sha256').update(apiKey).digest('hex') : 'anonymous'
+  return extra !== undefined
+    ? `${providerId}\0${baseUrl}\0${modelId}\0${credScope}\0${extra}`
+    : `${providerId}\0${baseUrl}\0${modelId}\0${credScope}`
+}
+
 const CONTEXT_LENGTH_RE =
   /(?:context[_ ]length(?:_exceeded)?|maximum\s+context|max(?:imum)?\s+(?:context|input|prompt|sequence)\s+(?:length|size|tokens?)|too\s+many\s+(?:input\s+|prompt\s+)?tokens|exceeds?\s+(?:the\s+)?(?:model'?s\s+)?(?:max(?:imum)?\s+)?(?:context|token)|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|token\s+limit\s+exceeded)/i
 const TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE =
@@ -126,23 +144,36 @@ const SCHEMA_CONDITIONAL_TERM_ALT =
   '(?:strict|(?<!json\\s+)schemas?|additionalProperties|patternProperties|minLength|maxLength|minimum|maximum|minItems|maxItems|uniqueItems|oneOf|anyOf|allOf|\\$ref|\\$defs|definitions|nullable|recursion|recursive|unions?|tuples?|enums?|const|patterns?|required|properties|items|prefixItems|(?<!json_schema\\s+|json_object\\s+|response_format\\s+|response\\s+|output\\s+)formats?(?!\\s+(?:json_schema|json_object)\\b)|defaults?(?!\\s+(?:model|endpoint|provider|backend|server|deployment|engine|route)\\b))\\b'
 const SCHEMA_FEATURE_NOUN_ALT =
   '(?:enums?|const|anyOf|oneOf|allOf|\\$ref|\\$defs|patternProperties|additionalProperties|minLength|maxLength|minimum|maximum|minItems|maxItems|uniqueItems|prefixItems|nullable|recursion|recursive|unions?|tuples?)\\b'
-const NAMED_NON_MECHANISM_PARAM_RE = new RegExp(
-  [
-    `\\b(?:unsupported|unknown|unrecognized|invalid|unexpected|disallowed|forbidden)\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|format)\\b(?:\\s*[:=\\-]\\s*|\\s+)(?:(?:the|a|an)\\s+)?(?:value\\b(?:\\s*[:=\\-]\\s*|\\s+))?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*`,
-    `\\b(?:parameter|param|field|property|option|argument|setting)\\s+(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:is|are|not\\s+supported|unsupported|disallowed|forbidden|unknown|unrecognized)\\b`,
-    `\\b(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:parameter|param|field|property|option|argument|setting)\\s+(?:is|are|not\\s+supported|unsupported|disallowed|forbidden|unknown|unrecognized)\\b`,
-    `\\b(?:does\\s+not\\s+support|doesnt\\s+support|cannot\\s+use|cant\\s+use|unsupported|not\\s+supported|not\\s+allowed|not\\s+permitted|unrecognized|unknown|unexpected|invalid|disallows?|disallowed|forbids?|forbidden|rejects?)\\s+(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|keyword)\\b`,
-    `\\b(?:does\\s+not\\s+support|doesnt\\s+support|unsupported|disallows?|forbids?|rejects?)\\s+(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:in|inside|within)\\s+(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\b`,
-    `\\b(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|invalid|unknown|unrecognized|disallowed|forbidden|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|cant\\s+be\\s+used)\\s+(?:in|inside|for|on|under|within|by)\\s+(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\b`,
-    `\\b(?:(?:in|inside|for|under|within)\\s+)?(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\s*[:,]\\s*(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|invalid|unknown|unrecognized|disallowed|forbidden|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|cant\\s+be\\s+used)\\b`,
-    `\\b(?:response_format|json_schema)\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|keyword)\\s*[:=\\-]\\s*(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*`,
-    `\\b(?:response_format|json_schema)(?:\\s+value)?\\s*[:=]\\s*(?:(?:the|a|an)\\s+)?(?:(?<![A-Za-z0-9_$])${KNOWN_SCHEMA_SUBPARAM_ALT}|(?!${MECHANISM_NAME_ALT}|type\\b|format\\b)[A-Za-z_$][A-Za-z0-9_$.-]*\\s*=\\s*[^\\s,.;)]+)`,
-    `\\b(?:with|without|when|where|if|unless|while|for|in|under)\\s+(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|models?\\b|streaming\\b|stream\\b|tools?\\b|functions?\\b)[A-Za-z_$][A-Za-z0-9_$.-]*\\s*[:=]\\s*[^\\s,.;)]+`,
-    `\\b(?:with|without|when|where|if|unless|while|for|in|under)\\b[^.;!?\\n]{0,80}(?<![A-Za-z0-9_$])${SCHEMA_CONDITIONAL_TERM_ALT}`,
-    `\\(\\s*(?:(?:the|a|an)\\s+)?(?!${MECHANISM_NAME_ALT}|type\\b|formats?\\b|models?\\b|streaming\\b|stream\\b|tools?\\b|functions?\\b)[A-Za-z_$][A-Za-z0-9_$.-]*\\s*=\\s*[^\\s,.;)]+`,
-    `\\([^()]{0,60}(?<![A-Za-z0-9_$])${PAREN_SCHEMA_TERM_ALT}`,
-  ].join('|'),
-  'i',
+function makeNamedNonMechanismParamRe(extraMechanismAlt?: string): RegExp {
+  const mech = extraMechanismAlt ? `(?:${MECHANISM_NAME_ALT}|(?:${extraMechanismAlt})\\b)` : MECHANISM_NAME_ALT
+  return new RegExp(
+    [
+      `\\b(?:unsupported|unknown|unrecognized|invalid|unexpected|disallowed|forbidden)\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|format)\\b(?:\\s*[:=\\-]\\s*|\\s+)(?:(?:the|a|an)\\s+)?(?:value\\b(?:\\s*[:=\\-]\\s*|\\s+))?(?!${mech}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*`,
+      `\\b(?:parameter|param|field|property|option|argument|setting)\\s+(?!${mech}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:is|are|not\\s+supported|unsupported|disallowed|forbidden|unknown|unrecognized)\\b`,
+      `\\b(?!${mech}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:parameter|param|field|property|option|argument|setting)\\s+(?:is|are|not\\s+supported|unsupported|disallowed|forbidden|unknown|unrecognized)\\b`,
+      `\\b(?:does\\s+not\\s+support|doesnt\\s+support|cannot\\s+use|cant\\s+use|unsupported|not\\s+supported|not\\s+allowed|not\\s+permitted|unrecognized|unknown|unexpected|invalid|disallows?|disallowed|forbids?|forbidden|rejects?)\\s+(?:(?:the|a|an)\\s+)?(?!${mech}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|keyword)\\b`,
+      `\\b(?:does\\s+not\\s+support|doesnt\\s+support|unsupported|disallows?|forbids?|rejects?)\\s+(?:(?:the|a|an)\\s+)?(?!${mech}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:in|inside|within)\\s+(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\b`,
+      `\\b(?!${mech}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|invalid|unknown|unrecognized|disallowed|forbidden|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|cant\\s+be\\s+used)\\s+(?:in|inside|for|on|under|within|by)\\s+(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\b`,
+      `\\b(?:(?:in|inside|for|under|within)\\s+)?(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\s*[:,]\\s*(?:(?:the|a|an)\\s+)?(?!${mech}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|invalid|unknown|unrecognized|disallowed|forbidden|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|cant\\s+be\\s+used)\\b`,
+      `\\b(?:response_format|json_schema)\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|keyword)\\s*[:=\\-]\\s*(?:(?:the|a|an)\\s+)?(?!${mech}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*`,
+      `\\b(?:response_format|json_schema)(?:\\s+value)?\\s*[:=]\\s*(?:(?:the|a|an)\\s+)?(?:(?<![A-Za-z0-9_$])${KNOWN_SCHEMA_SUBPARAM_ALT}|(?!${mech}|type\\b|format\\b)[A-Za-z_$][A-Za-z0-9_$.-]*\\s*=\\s*[^\\s,.;)]+)`,
+      `\\b(?:with|without|when|where|if|unless|while|for|in|under)\\s+(?:(?:the|a|an)\\s+)?(?!${mech}|models?\\b|streaming\\b|stream\\b|tools?\\b|functions?\\b)[A-Za-z_$][A-Za-z0-9_$.-]*\\s*[:=]\\s*[^\\s,.;)]+`,
+      `\\b(?:with|without|when|where|if|unless|while|for|in|under)\\b[^.;!?\\n]{0,80}(?<![A-Za-z0-9_$])${SCHEMA_CONDITIONAL_TERM_ALT}`,
+      `\\(\\s*(?:(?:the|a|an)\\s+)?(?!${mech}|type\\b|formats?\\b|models?\\b|streaming\\b|stream\\b|tools?\\b|functions?\\b)[A-Za-z_$][A-Za-z0-9_$.-]*\\s*=\\s*[^\\s,.;)]+`,
+      `\\([^()]{0,60}(?<![A-Za-z0-9_$])${PAREN_SCHEMA_TERM_ALT}`,
+    ].join('|'),
+    'i',
+  )
+}
+const NAMED_NON_MECHANISM_PARAM_RE = makeNamedNonMechanismParamRe()
+const ANTHROPIC_NON_MECHANISM_PARAM_RE = makeNamedNonMechanismParamRe(
+  'tool_choice|tools|tool\\s+use|function\\s+calling',
+)
+const GOOGLE_NON_MECHANISM_PARAM_RE = makeNamedNonMechanismParamRe(
+  'responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\\s+mode|controlled\\s+generation',
+)
+const OLLAMA_NON_MECHANISM_PARAM_RE = makeNamedNonMechanismParamRe(
+  'format|json\\s+schema',
 )
 const SCHEMA_INNER_NOUN_ALT =
   '(?:keywords?(?!\\s+arguments?\\b)|propert(?:y|ies)|features?|constraints?|fields?|enums?|patterns?|refs?|combinators?|attributes?|clauses?|directives?|syntax|options?|rules?|schemas?|definitions?|unions?|nullables?|items?|validators?|constructs?|expressions?|annotations?|references?|limits?|depths?|lengths?|counts?)'
@@ -177,6 +208,10 @@ const SCHEMA_VALIDATION_COMPLAINT_RE = new RegExp(
     '\\b(?:missing\\s+required|required\\s+(?:property|field|parameter|key|attribute|value)|missing\\s+(?:property|field|key|name|schema|type|value|properties|items|description|parameters|input_schema|json_schema))\\b',
     '\\b[A-Za-z_][A-Za-z0-9_$.]*\\s+(?:is|are)\\s+(?:required|missing|empty|malformed|duplicated?)\\b',
     '\\b(?:schema|name|type|property|field|input_schema)\\s+(?:is|are)\\s+(?:invalid|too\\s+(?:long|short|deep|large))\\b',
+    '\\b(?:cannot|cant|must\\s+not|should\\s+not|may\\s+not)\\s+(?:be\\s+(?:empty|blank|null|missing|negative|zero|greater|less|longer|shorter|larger|smaller|more|fewer)|exceed|contain|have|include|start|end|match)\\b',
+    '\\b(?:exceeds?|below|above|outside|out\\s+of)\\s+(?:the\\s+)?(?:max(?:imum)?|min(?:imum)?|allowed|valid|permitted|limit|range|length|depth|size|count)\\b',
+    '\\b(?:array|string|object|number|integer|boolean|property|field|name|key|value|schema|enum|pattern|regex|items|properties)\\s+(?:length|size|depth|count|items|properties|keys|names|range|limit|constraint)\\b',
+    '\\btoo\\s+(?:long|short|deep|large|small|many|few)\\b',
     '\\bduplicate\\s+(?:names?|keys?|properties|fields|tools?|items?|values?)\\b',
     '\\b(?:top[-\\s]?level|nested|deeply\\s+nested|recursive|cyclic|circular)\\s+(?:arrays?|objects?|schemas?|properties|fields|names?|keys?|tools?|types?|unions?|refs?)\\b',
     '\\b(?:expected\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|schema|list|map|dict)|must\\s+be\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|valid)|(?:must|should)\\s+(?:have|contain|include|specify|provide|define))\\b',
@@ -185,6 +220,20 @@ const SCHEMA_VALIDATION_COMPLAINT_RE = new RegExp(
   ].join('|'),
   'i',
 )
+const BENIGN_REFUSAL_FOLLOWUP_RE =
+  /^(?:only\s+(?:supports?\s+)?(?:(?:the\s+)?(?:types?|formats?|modes?|values?)\s+)?(?:text|json_object|json)\b|(?:allowed|supported|valid)\s+(?:values?|formats?|modes?|types?)\b|(?:please\s+)?(?:use|try|remove|omit|disable|switch\s+to)\s+(?:text|json_object|json|plain|without|another|a\s+different|the\s+parameter|response_format|format|tools)\b|see\s+(?:docs|documentation|https?:))/i
+
+function hasDisallowedExtraSentences(
+  normalized: string,
+  matchesRefusalClause: (sentence: string) => boolean,
+): boolean {
+  const sentences = normalized
+    .split(/[.!?;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (sentences.length <= 1) return false
+  return sentences.some((s) => !matchesRefusalClause(s) && !BENIGN_REFUSAL_FOLLOWUP_RE.test(s))
+}
 const SCHEMA_SHAPE_RESTRICTION_RE = new RegExp(
   [
     '\\b(?:for|with|without|when|where|containing|having|using|on|in|under)\\b[^.;!?\\n]{0,80}\\b(?:' +
@@ -241,7 +290,17 @@ function isExplicitStructuredOutputRefusal(messageText: string, paramOrLoc = '',
   ) {
     return false
   }
-  if (EXPLICIT_MECHANISM_REFUSAL_RE.test(normalizedMsg)) return true
+  if (EXPLICIT_MECHANISM_REFUSAL_RE.test(normalizedMsg)) {
+    if (
+      hasDisallowedExtraSentences(
+        normalizedMsg,
+        (s) => EXPLICIT_MECHANISM_REFUSAL_RE.test(s) || ONLY_NON_SCHEMA_MODES_RE.test(s),
+      )
+    ) {
+      return false
+    }
+    return true
+  }
   if (
     TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc) &&
     (TOP_LEVEL_PARAM_UNSUPPORTED_RE.test(normalizedMsg) || TOP_LEVEL_CODE_UNSUPPORTED_RE.test(normalizedCode))
@@ -461,10 +520,13 @@ function extractProviderErrorMessages(errBody: string): string[] {
   return plain ? [plain] : []
 }
 
-function hasSchemaRejectionBlocker(normalized: string): boolean {
+function hasSchemaRejectionBlocker(
+  normalized: string,
+  nonMechanismParamRe: RegExp = NAMED_NON_MECHANISM_PARAM_RE,
+): boolean {
   return (
     NESTED_SCHEMA_PATH_RE.test(normalized) ||
-    NAMED_NON_MECHANISM_PARAM_RE.test(normalized) ||
+    nonMechanismParamRe.test(normalized) ||
     SCHEMA_CONTENT_COMPLAINT_RE.test(normalized) ||
     SCHEMA_VALIDATION_COMPLAINT_RE.test(normalized) ||
     SCHEMA_SHAPE_RESTRICTION_RE.test(normalized) ||
@@ -479,14 +541,18 @@ export function isExplicitAnthropicToolUnsupported(errBody: string): boolean {
   const normalizedMessages = messages.map((m) => m.replace(/['"`]/g, '').trim())
   if (
     normalizedMessages.some(
-      (n) => /\binput_schema\b|\btools\s*(?:\[\d+\]|\.\d+)/i.test(n) || hasSchemaRejectionBlocker(n),
+      (n) =>
+        /\binput_schema\b|\btools\s*(?:\[\d+\]|\.\d+)/i.test(n) ||
+        hasSchemaRejectionBlocker(n, ANTHROPIC_NON_MECHANISM_PARAM_RE),
     )
   ) {
     return false
   }
   if (classifyHttp4xxError(errBody) === 'structured_output') return true
+  const matchesAnthropic = (s: string) =>
+    ANTHROPIC_SUBJECT_REFUSAL_RE.test(s) || ANTHROPIC_VERB_REFUSAL_RE.test(s)
   return normalizedMessages.some(
-    (n) => ANTHROPIC_SUBJECT_REFUSAL_RE.test(n) || ANTHROPIC_VERB_REFUSAL_RE.test(n),
+    (n) => matchesAnthropic(n) && !hasDisallowedExtraSentences(n, matchesAnthropic),
   )
 }
 
@@ -498,15 +564,20 @@ export function isExplicitGoogleStructuredUnsupported(errBody: string): boolean 
   if (
     normalizedMessages.some(
       (n) =>
-        /\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema)\s*(?:\.|\[)/i.test(n) ||
-        hasSchemaRejectionBlocker(n),
+        // P4R5-16: Require an actual nested path component after `.` or `[` so terminal
+        // punctuation (`Unsupported responseJsonSchema.`) is NOT treated as a property separator.
+        /\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema)\s*(?:\.[A-Za-z0-9_$]|\[)/i.test(
+          n,
+        ) || hasSchemaRejectionBlocker(n, GOOGLE_NON_MECHANISM_PARAM_RE),
     )
   ) {
     return false
   }
   if (classifyHttp4xxError(errBody) === 'structured_output') return true
+  const matchesGoogle = (s: string) =>
+    GOOGLE_SUBJECT_REFUSAL_RE.test(s) || GOOGLE_VERB_REFUSAL_RE.test(s)
   return normalizedMessages.some(
-    (n) => GOOGLE_SUBJECT_REFUSAL_RE.test(n) || GOOGLE_VERB_REFUSAL_RE.test(n),
+    (n) => matchesGoogle(n) && !hasDisallowedExtraSentences(n, matchesGoogle),
   )
 }
 
@@ -515,17 +586,18 @@ export function isExplicitOllamaStructuredUnsupported(errBody: string): boolean 
   const messages = extractProviderErrorMessages(errBody)
   if (messages.length === 0) return false
   const normalizedMessages = messages.map((m) => m.replace(/['"`]/g, '').trim())
-  if (normalizedMessages.some((n) => hasSchemaRejectionBlocker(n))) {
+  if (normalizedMessages.some((n) => hasSchemaRejectionBlocker(n, OLLAMA_NON_MECHANISM_PARAM_RE))) {
     return false
   }
   if (classifyHttp4xxError(errBody) === 'structured_output') return true
+  const matchesOllama = (s: string) =>
+    OLLAMA_SUBJECT_REFUSAL_RE.test(s) ||
+    OLLAMA_VERB_REFUSAL_RE.test(s) ||
+    /^(?:invalid|unsupported)\s+format(?:\s+parameter|\s+option|\s+field)?(?:\s*[:.]?\s*(?:must\s+be\s+json|expected\s+json))?$/i.test(
+      s,
+    )
   return normalizedMessages.some(
-    (n) =>
-      OLLAMA_SUBJECT_REFUSAL_RE.test(n) ||
-      OLLAMA_VERB_REFUSAL_RE.test(n) ||
-      /^(?:invalid|unsupported)\s+format(?:\s+parameter|\s+option|\s+field)?(?:\s*[:.]?\s*(?:must\s+be\s+json|expected\s+json))?$/i.test(
-        n,
-      ),
+    (n) => matchesOllama(n) && !hasDisallowedExtraSentences(n, matchesOllama),
   )
 }
 
@@ -901,8 +973,11 @@ async function http(
   const { id, apiKey, baseUrl, providerId } = config
   const { system, user, schema, max_tokens, responseFormat } = request
   const timeoutMs = request.timeoutMs ?? DEFAULT_HTTP_CALL_TIMEOUT_MS
-  const extraKey = `${providerId}\0${baseUrl}\0${id}`
-  const promptKey = `${providerId}\0${baseUrl}\0${id}\0${responseFormat}`
+  const extraKey = capabilityCacheKey(providerId, baseUrl, id, apiKey)
+  const promptKey = capabilityCacheKey(providerId, baseUrl, id, apiKey, responseFormat)
+
+  // P4R5-1: Verify live credential/pin state BEFORE initial HTTP dispatch (not only on retries).
+  await runVerifyRetry(beforeRetry, signal)
 
   // NuExtract on vLLM (Schema Suggestion ONLY): single user message, mode: 'template-generation', temperature: 0.2.
   if (providerId === 'vllm' && request.nuextractMode === true && /nuextract/i.test(id)) {
@@ -1092,8 +1167,10 @@ async function httpOllama(
   const { id, apiKey, baseUrl, providerId } = config
   const { system, user, schema, max_tokens, responseFormat } = request
   const timeoutMs = request.timeoutMs ?? DEFAULT_HTTP_CALL_TIMEOUT_MS
-  const promptKey = `${providerId}\0${baseUrl}\0${id}\0${responseFormat}`
+  const promptKey = capabilityCacheKey(providerId, baseUrl, id, apiKey, responseFormat)
   let useStructuredFormat = responseFormat !== 'text' && !promptOnlyCache.has(promptKey)
+
+  await runVerifyRetry(beforeRetry, signal)
 
   for (;;) {
     const promptOnly = responseFormat !== 'text' && !useStructuredFormat
@@ -1188,8 +1265,10 @@ async function httpAnthropic(
   const { system, user, schema, max_tokens, responseFormat } = request
   const timeoutMs = request.timeoutMs ?? DEFAULT_HTTP_CALL_TIMEOUT_MS
   if (!apiKey) reject('credential_missing', true)
-  const promptKey = `${providerId}\0${baseUrl}\0${id}\0${responseFormat}`
+  const promptKey = capabilityCacheKey(providerId, baseUrl, id, apiKey, responseFormat)
   let useStructuredTool = responseFormat === 'json_schema' && Boolean(schema) && !promptOnlyCache.has(promptKey)
+
+  await runVerifyRetry(beforeRetry, signal)
 
   for (;;) {
     const promptOnly = responseFormat !== 'text' && !useStructuredTool
@@ -1303,8 +1382,10 @@ async function httpGoogle(
   const timeoutMs = request.timeoutMs ?? DEFAULT_HTTP_CALL_TIMEOUT_MS
   if (!apiKey) reject('credential_missing', true)
   if (!isValidModelId('google', id)) reject('invalid_connection', true)
-  const promptKey = `${providerId}\0${baseUrl}\0${id}\0${responseFormat}`
+  const promptKey = capabilityCacheKey(providerId, baseUrl, id, apiKey, responseFormat)
   let useStructuredFormat = responseFormat !== 'text' && !promptOnlyCache.has(promptKey)
+
+  await runVerifyRetry(beforeRetry, signal)
 
   for (;;) {
     const promptOnly = responseFormat !== 'text' && !useStructuredFormat

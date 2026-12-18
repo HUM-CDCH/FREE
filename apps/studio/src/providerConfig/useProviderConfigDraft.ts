@@ -103,6 +103,8 @@ export function useProviderConfigDraft({
   const [savedExtractionRoutes, setSavedExtractionRoutes] = useState<ProviderConfigExtractionRoutes>(EMPTY_EXTRACTION_ROUTES)
   const [extractionRoutes, setExtractionRoutes] = useState<ProviderConfigExtractionRoutes>(EMPTY_EXTRACTION_ROUTES)
   const [keyEdits, setKeyEdits] = useState<Readonly<Record<string, KeyEdit>>>({})
+  /** Connection IDs whose local credential removal failed after server commit and must be retried on Apply (P4R5-12, P4R5-13). */
+  const [pendingKeyRemovals, setPendingKeyRemovals] = useState<ReadonlySet<string>>(() => new Set())
   /** Per-connection keychain persistence choice when `keyPersistence === 'keychain'` (defaults to `false`, session-only). */
   const [keyRemember, setKeyRememberMap] = useState<Readonly<Record<string, boolean>>>({})
   /** Number text that is not a whole number, by path: kept as typed, never clamped, and it blocks Apply. */
@@ -155,7 +157,7 @@ export function useProviderConfigDraft({
     if (!connection.hasKey) return null
     const edit = keyEdits[connection.id]
     if (typeof edit === 'string') return edit
-    if (edit === null) return undefined
+    if (edit === null || pendingKeyRemovals.has(connection.id)) return undefined
     return storedProbeCredential(connection)
   }
 
@@ -169,6 +171,7 @@ export function useProviderConfigDraft({
     setSavedExtractionRoutes(resolvedRoutes)
     setExtractionRoutes(resolvedRoutes)
     setKeyEdits({})
+    setPendingKeyRemovals(new Set())
     setKeyRememberMap({})
     setNumberEdits({})
   }
@@ -409,6 +412,9 @@ export function useProviderConfigDraft({
         }
       }
     }
+    for (const id of pendingKeyRemovals) {
+      if (!keys.some((entry) => entry.connectionId === id)) removed.add(id)
+    }
     return { keys, removedKeys: [...removed] }
   }
 
@@ -419,18 +425,36 @@ export function useProviderConfigDraft({
     options?: {
       managedKeys?: boolean
       extractionRoutes?: ProviderConfigExtractionRoutes
-      /** Connection IDs whose browser key save/removal failed after server commit; retain only those pending edits. */
+      /** Connection IDs whose browser key save failed after server commit; retain their typed key edits. */
+      retainKeySaves?: ReadonlySet<string>
+      /** Connection IDs whose browser key removal failed after server commit; retain independently of keyEdits & connections. */
+      retainKeyRemovals?: ReadonlySet<string>
+      /** Backward-compatible single-set retention: string saves stay in keyEdits; explicit/implicit removals move to pendingKeyRemovals. */
       retainKeyEdits?: ReadonlySet<string>
     },
   ): string[] {
     if (options?.managedKeys) {
       const preservedKeyEdits: Record<string, KeyEdit> = {}
       const preservedRemember: Record<string, boolean> = {}
-      if (options.retainKeyEdits && options.retainKeyEdits.size > 0) {
-        for (const id of options.retainKeyEdits) {
-          if (Object.hasOwn(keyEdits, id)) preservedKeyEdits[id] = keyEdits[id]!
-          if (Object.hasOwn(keyRemember, id)) preservedRemember[id] = keyRemember[id]!
+      const preservedRemovals = new Set<string>()
+      const retainSaves = options.retainKeySaves ?? options.retainKeyEdits
+      if (retainSaves && retainSaves.size > 0) {
+        for (const id of retainSaves) {
+          if (Object.hasOwn(keyEdits, id)) {
+            const edit = keyEdits[id]!
+            if (typeof edit === 'string') {
+              preservedKeyEdits[id] = edit
+              if (Object.hasOwn(keyRemember, id)) preservedRemember[id] = keyRemember[id]!
+            } else if (edit === null && !options.retainKeyRemovals) {
+              preservedRemovals.add(id)
+            }
+          } else if (!options.retainKeyRemovals) {
+            preservedRemovals.add(id)
+          }
         }
+      }
+      if (options.retainKeyRemovals && options.retainKeyRemovals.size > 0) {
+        for (const id of options.retainKeyRemovals) preservedRemovals.add(id)
       }
       initialize(config, options.extractionRoutes)
       if (Object.keys(preservedKeyEdits).length > 0) {
@@ -440,14 +464,17 @@ export function useProviderConfigDraft({
           current
             ? {
                 ...current,
-                connections: current.connections.map((conn) => {
-                  if (!Object.hasOwn(preservedKeyEdits, conn.id)) return conn
-                  const edit = preservedKeyEdits[conn.id]
-                  return { ...conn, hasKey: edit !== null }
-                }),
+                connections: current.connections.map((conn) =>
+                  Object.hasOwn(preservedKeyEdits, conn.id) ? { ...conn, hasKey: true } : conn,
+                ),
               }
             : current,
         )
+      }
+      if (preservedRemovals.size > 0) {
+        // P4R5-12 & P4R5-13: Preserve committed managed connections' hasKey declarations and track
+        // failed local deletions independently of explicit keyEdits and current connection membership.
+        setPendingKeyRemovals(preservedRemovals)
       }
       return []
     }
@@ -460,19 +487,32 @@ export function useProviderConfigDraft({
         dropped.add(id)
       }
     }
+    for (const id of pendingKeyRemovals) {
+      if (typeof keyEdits[id] === 'string') continue
+      removeModelKey(accountId, id)
+      dropped.add(id)
+    }
     for (const id of retainModelKeys(accountId, config.connections)) dropped.add(id)
     initialize(config)
     return [...dropped]
   }
 
   function discard(): void {
-    if (saved) initialize(saved, savedExtractionRoutes)
+    if (!saved) return
+    const keepPendingRemovals = pendingKeyRemovals
+    initialize(saved, savedExtractionRoutes)
+    if (keepPendingRemovals.size > 0) setPendingKeyRemovals(keepPendingRemovals)
   }
 
-  const dirty = draft !== null && saved !== null &&
+  const hasDraftChanges =
+    draft !== null &&
+    saved !== null &&
     (JSON.stringify(comparable(draft)) !== JSON.stringify(comparable(saved)) ||
       JSON.stringify(extractionRoutes) !== JSON.stringify(savedExtractionRoutes) ||
-      Object.keys(keyEdits).length > 0 || Object.keys(numberEdits).length > 0)
+      Object.keys(keyEdits).length > 0 ||
+      Object.keys(numberEdits).length > 0)
+
+  const dirty = draft !== null && saved !== null && (hasDraftChanges || pendingKeyRemovals.size > 0)
 
   /** Every Advanced issue the page shows and Apply waits for: shape (minimums, names), cross-field rules, and number
    *  text that is not a whole number. Paths are relative to `extractionSettings`. Each strategy's member is checked on
@@ -518,11 +558,13 @@ export function useProviderConfigDraft({
     saved,
     extractionRoutes,
     keyEdits,
+    pendingKeyRemovals,
     keyRemember,
     keyIssues,
     baseUrlIssues,
     numberEdits,
     settingsIssues,
+    hasDraftChanges,
     dirty,
     descriptor,
     hasStoredKey,

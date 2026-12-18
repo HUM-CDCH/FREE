@@ -33,6 +33,8 @@ _V2_EXCLUDED_BINDING_KEYS = frozenset({
     "priorAnswers",
     "prior_answers",
     "guidance",
+    "cleanRestart",
+    "cleanRestartAfterVersion",
 })
 
 _V3_EXCLUDED_BINDING_KEYS = _V2_EXCLUDED_BINDING_KEYS | frozenset({

@@ -494,11 +494,15 @@ export async function saveAndAssignConnection(
 ): Promise<Target> {
   const target = await invoke<Target>('addConnection', spec)
   const preserveSeparateReasoning = hasSeparateReasoningRoute(existingRoles)
-  const assignment: Partial<Record<Role, string>> = {
+  const onlyIfUnset: Array<'chat' | 'schema'> = []
+  const assignment: Partial<Record<Role, string>> & { onlyIfUnset?: Array<'chat' | 'schema' | 'extract'> } = {
     ...(!preserveSeparateReasoning ? { extract: target.id } : {}),
     ...(!existingRoles?.chat ? { chat: target.id } : {}),
     ...(!existingRoles?.schema ? { schema: target.id } : {}),
   }
+  if (assignment.chat) onlyIfUnset.push('chat')
+  if (assignment.schema) onlyIfUnset.push('schema')
+  if (onlyIfUnset.length > 0) assignment.onlyIfUnset = onlyIfUnset
   if (Object.keys(assignment).length > 0) {
     await invoke('assign', assignment)
   }
@@ -1717,8 +1721,9 @@ export function RoleAssignmentsSection() {
   const fieldsTarget = assigned.fields ?? assigned.extract
   const reasoningTarget = assigned.reasoning
   const hasSeparateReasoning = hasSeparateReasoningRoute(assigned)
-  const assign = (changes: Partial<Record<Role, string | null>>) =>
-    work('Updating models…', () => call('assign', changes))
+  const assign = (
+    changes: Partial<Record<Role, string | null>> & { replaceSeparateReasoning?: boolean },
+  ) => work('Updating models…', () => call('assign', changes))
   return (
     <section className="space-y-2 border-t border-line pt-3">
       <h3 className="text-content font-bold text-ink">Models for new work</h3>
@@ -1794,8 +1799,9 @@ export function SavedConnectionsSection() {
   const { data: { connections, sessionMissing, codexRuntime }, busy, work } = useSession()
   const [removing, setRemoving] = useState('')
   if (!connections.length) return null
-  const assign = (changes: Partial<Record<Role, string | null>>) =>
-    work('Updating models…', () => call('assign', changes))
+  const assign = (
+    changes: Partial<Record<Role, string | null>> & { replaceSeparateReasoning?: boolean },
+  ) => work('Updating models…', () => call('assign', changes))
   return (
     <section className="space-y-2 border-t border-line pt-3">
       <h3 className="text-content font-bold text-ink">Saved connections</h3>
@@ -1869,7 +1875,7 @@ export function SavedConnectionsSection() {
               <Button type="button" variant="danger" disabled={!!busy} onClick={() => work('Removing connection…', () => call('forget', { id }))}>Confirm removal</Button>
             </> : <>
               {credential !== 'forgotten' && <>
-                <Button type="button" disabled={!hasModel || !!busy} onClick={() => assign({ chat: id, schema: id, extract: id })}>Use for all</Button>
+                <Button type="button" disabled={!hasModel || !!busy} onClick={() => assign({ chat: id, schema: id, extract: id, replaceSeparateReasoning: true })}>Use for all</Button>
                 <Button type="button" disabled={!hasModel || missing || !!codexBadge || !!busy} onClick={() => work('Testing connection…', async () => {
                   await call('probe', { id })
                   return 'Connection tested successfully with ' + model + '.'

@@ -706,6 +706,7 @@ test('Connections.applyProviderConfig: free rename preserves key & pins, provide
 
   // 1) Initial apply with 2 connections + 4 routes.
   const res1 = await conns.applyProviderConfig({
+    expectedConfigRevision: conns.getConfigRevision(),
     connections: [
       { id: idOpenAi, name: 'OpenAI Primary', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
       { id: idCompat, name: 'Lab Gateway', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:8001/v1', hasKey: true },
@@ -730,6 +731,7 @@ test('Connections.applyProviderConfig: free rename preserves key & pins, provide
   // 2) Free rename preserves keychain entry untouched and reports NO changedConnectionIds!
   const keysBeforeRename = new Map(keyring)
   const resRename = await conns.applyProviderConfig({
+    expectedConfigRevision: conns.getConfigRevision(),
     connections: [
       { id: idOpenAi, name: 'OpenAI Renamed', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
       { id: idCompat, name: 'Lab Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:8001/v1', hasKey: true },
@@ -751,6 +753,7 @@ test('Connections.applyProviderConfig: free rename preserves key & pins, provide
   await assert.rejects(
     () =>
       conns.applyProviderConfig({
+        expectedConfigRevision: conns.getConfigRevision(),
         connections: [
           { id: idOpenAi, name: 'OpenAI Renamed', provider: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', hasKey: true },
           { id: idCompat, name: 'Lab Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:8001/v1', hasKey: true },
@@ -766,6 +769,7 @@ test('Connections.applyProviderConfig: free rename preserves key & pins, provide
   await assert.rejects(
     () =>
       conns.applyProviderConfig({
+        expectedConfigRevision: conns.getConfigRevision(),
         connections: [
           { id: idOpenAi, name: `Bad ${secretOpenAi}`, provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
         ],
@@ -782,6 +786,7 @@ test('Connections.applyProviderConfig: free rename preserves key & pins, provide
   await assert.rejects(
     () =>
       conns.applyProviderConfig({
+        expectedConfigRevision: conns.getConfigRevision(),
         connections: [
           { id: idOpenAi, name: 'Should Not Commit', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
           { id: idNew, name: 'Anthropic New', provider: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', hasKey: true },
@@ -799,6 +804,7 @@ test('Connections.applyProviderConfig: free rename preserves key & pins, provide
   // 6) Changing baseUrl on openai-compatible drops old keychain credential AND marks changedConnectionIds;
   //    removing key on managed OpenAI deletes its keychain credential and leaves keyStates.hasKey = false!
   const resRebase = await conns.applyProviderConfig({
+    expectedConfigRevision: conns.getConfigRevision(),
     connections: [
       { id: idOpenAi, name: 'OpenAI Renamed', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
       { id: idCompat, name: 'Lab Gateway Moved', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:9002/v1', hasKey: true },
@@ -908,6 +914,7 @@ process.stdout.write(JSON.stringify({
   const idOpenAi = randomUUID()
   const openaiKey = 'sk-p4-dual-role-key-999'
   const applied = (await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idOllama, name: 'Local Ollama', provider: 'ollama', baseUrl: ollamaUrl, hasKey: false },
@@ -979,6 +986,7 @@ process.stdout.write(JSON.stringify({
     await assert.rejects(
       () =>
         ws.call('providerConfigApply', {
+          expectedConfigRevision: conns.getConfigRevision(),
           config: {
             ...loaded1.config,
             extractionSettings: { article: badArticle },
@@ -992,6 +1000,7 @@ process.stdout.write(JSON.stringify({
   await assert.rejects(
     () =>
       ws.call('providerConfigApply', {
+        expectedConfigRevision: conns.getConfigRevision(),
         config: {
           ...loaded1.config,
           extractionSettings: { catalog: { unified: { input_tokens: 200_000 } } },
@@ -1060,6 +1069,7 @@ process.stdout.write(JSON.stringify({
 
   // Now clear the distinct reasoning route via providerConfigApply -> single-target admission ALSO gets replayKeyVersion === 3 (P4-16)!
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       ...loaded1.config,
       extractionModels: { fields: loaded1.config.extractionModels.fields },
@@ -1425,6 +1435,7 @@ test('P4-5 & P4-6 & P4-15 & P4-20: cross-connection secret screening, atomic gen
   await assert.rejects(
     () =>
       ws.call('providerConfigApply', {
+        expectedConfigRevision: conns.getConfigRevision(),
         config: {
           connections: [
             { id: idA, name: 'Conn A', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
@@ -1445,6 +1456,7 @@ test('P4-5 & P4-6 & P4-15 & P4-20: cross-connection secret screening, atomic gen
 
   // Save initial remembered keys for A (openai-compatible) & B (openai)
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idA, name: 'Gateway A', provider: 'openai-compatible', baseUrl: 'https://api.example.org/v1', hasKey: true },
@@ -1475,6 +1487,7 @@ test('P4-5 & P4-6 & P4-15 & P4-20: cross-connection secret screening, atomic gen
   await assert.rejects(
     () =>
       ws.call('providerConfigApply', {
+        expectedConfigRevision: conns.getConfigRevision(),
         config: {
           connections: [
             { id: idA, name: 'Gateway A Updated', provider: 'openai-compatible', baseUrl: 'https://api.example.org/v1', hasKey: true },
@@ -1506,6 +1519,7 @@ test('P4-5 & P4-6 & P4-15 & P4-20: cross-connection secret screening, atomic gen
 
   // P4-15: Canonically equivalent URL edit (uppercase host + default :443 + trailing slash) preserves remembered key!
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idA, name: 'Gateway A', provider: 'openai-compatible', baseUrl: 'https://API.EXAMPLE.ORG:443/v1/', hasKey: true },
@@ -1624,6 +1638,7 @@ test('P4-1, P4-2, P4-9, P4-10, P4-13, P4-14, P4-17: resume consent/bounds/histor
   const idB = randomUUID()
   const idSmall = randomUUID()
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idA, name: 'Custom Gateway', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
@@ -1666,6 +1681,7 @@ test('P4-1, P4-2, P4-9, P4-10, P4-13, P4-14, P4-17: resume consent/bounds/histor
   // P4-14: Rename-only providerConfigApply with Catalog output_tokens: 12000 (which exceeds default 4096 but fits preserved 16384)
   // MUST succeed, preserve route limits (131072/16384), AND preserve the minted generateToken!
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
@@ -1702,6 +1718,7 @@ test('P4-1, P4-2, P4-9, P4-10, P4-13, P4-14, P4-17: resume consent/bounds/histor
 
   // Clear Catalog override for subsequent single-doc Article tests
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
@@ -1839,6 +1856,7 @@ test('P4-1, P4-2, P4-9, P4-10, P4-13, P4-14, P4-17: resume consent/bounds/histor
 
   // --- P4-13: Confirmed original-target resume after changing Connection A's assigned route model ---
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
@@ -1901,6 +1919,7 @@ test('P4-1, P4-2, P4-9, P4-10, P4-13, P4-14, P4-17: resume consent/bounds/histor
   })) as string[]
   // Rotate Connection A's API key while jobQueuedIds[0] is queued!
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
@@ -1940,6 +1959,7 @@ test('P4-1, P4-2, P4-9, P4-10, P4-13, P4-14, P4-17: resume consent/bounds/histor
   })) as { id: string }
   // Set fields = large targetA2 (128k/16k via UPDATE), reasoning = same
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
@@ -1989,6 +2009,7 @@ test('P4-1, P4-2, P4-9, P4-10, P4-13, P4-14, P4-17: resume consent/bounds/histor
   assert.equal(q.unknown(catJobId).length, 1)
   // Switch live fields route to smallTarget (32k / 4096) -> resuming with smallTarget violates input_tokens/output_tokens!
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
@@ -2047,6 +2068,7 @@ test('P4-1, P4-2, P4-9, P4-10, P4-13, P4-14, P4-17: resume consent/bounds/histor
 
   // Change ONLY the model on the SAME connection idSmall -> MUST create a new batch, NEVER replay batch1!
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
@@ -2083,6 +2105,7 @@ test('P4-1, P4-2, P4-9, P4-10, P4-13, P4-14, P4-17: resume consent/bounds/histor
 
   // Same fields model, add distinct reasoningTarget -> MUST create a new batch, NEVER replay batch2!
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
@@ -2234,6 +2257,7 @@ process.stdout.write(JSON.stringify({
 
   const claudeId = randomUUID()
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: claudeId, name: 'Claude Code', provider: 'claude-code', baseUrl: null, hasKey: false },
@@ -2564,6 +2588,7 @@ test('P4R2-7, P4R2-8, P4R2-9, P4R2-19, P4R2-20: Unicode URL round-trip, connecti
   // --- P4R2-19: Canonical UTF-8 percent-encoded Unicode base URLs round-trip cleanly, while %2f/%00/%ZZ reject ---
   const idUni = randomUUID()
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idUni, name: 'Café Gateway', provider: 'openai-compatible', baseUrl: 'https://api.example.org/café/v1', hasKey: true },
@@ -2590,6 +2615,7 @@ test('P4R2-7, P4R2-8, P4R2-9, P4R2-19, P4R2-20: Unicode URL round-trip, connecti
   assert.equal(uniConn.baseUrl, 'https://api.example.org/caf%C3%A9/v1')
   // Round-tripping the stored canonical URL through a second providerConfigApply MUST succeed!
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idUni, name: 'Café Gateway Renamed', provider: 'openai-compatible', baseUrl: uniConn.baseUrl, hasKey: true },
@@ -2618,6 +2644,7 @@ test('P4R2-7, P4R2-8, P4R2-9, P4R2-19, P4R2-20: Unicode URL round-trip, connecti
     await assert.rejects(
       () =>
         ws.call('providerConfigApply', {
+          expectedConfigRevision: conns.getConfigRevision(),
           config: {
             connections: [
               { id: randomUUID(), name: 'Bad', provider: 'openai-compatible', baseUrl: badUrl, hasKey: false },
@@ -2637,6 +2664,7 @@ test('P4R2-7, P4R2-8, P4R2-9, P4R2-19, P4R2-20: Unicode URL round-trip, connecti
   // --- P4R2-20: Connection-scoped reauthorize works for model-less session connections ---
   const idSessionOnly = randomUUID()
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idUni, name: 'Café Gateway Renamed', provider: 'openai-compatible', baseUrl: uniConn.baseUrl, hasKey: true },
@@ -2682,6 +2710,7 @@ test('P4R2-7, P4R2-8, P4R2-9, P4R2-19, P4R2-20: Unicode URL round-trip, connecti
   await assert.rejects(
     () =>
       wsRestarted.call('providerConfigApply', {
+        expectedConfigRevision: connsRestarted.getConfigRevision(),
         config: {
           connections: [
             { id: idUni, name: 'Café Gateway Renamed', provider: 'openai-compatible', baseUrl: uniConn.baseUrl, hasKey: true },
@@ -2763,6 +2792,7 @@ test('P4R2-7, P4R2-8, P4R2-9, P4R2-19, P4R2-20: Unicode URL round-trip, connecti
   await assert.rejects(
     () =>
       wsRestarted.call('providerConfigApply', {
+        expectedConfigRevision: connsRestarted.getConfigRevision(),
         config: {
           connections: [
             { id: idUni, name: 'Café Gateway Renamed', provider: 'openai-compatible', baseUrl: uniConn.baseUrl, hasKey: true },
@@ -2798,6 +2828,7 @@ test('P4R2-7, P4R2-8, P4R2-9, P4R2-19, P4R2-20: Unicode URL round-trip, connecti
   // --- P4R2-9: Post-commit obsolete keychain deletion failure MUST NOT fail Apply (new key active + settings committed atomically) ---
   failDeleteForAccount = originalAcct
   await wsRestarted.call('providerConfigApply', {
+    expectedConfigRevision: connsRestarted.getConfigRevision(),
     config: {
       connections: [
         { id: idUni, name: 'Café Gateway Renamed', provider: 'openai-compatible', baseUrl: uniConn.baseUrl, hasKey: true },
@@ -2937,6 +2968,7 @@ if (args[0] === 'auth' && args[1] === 'status') {
   const idClaude = randomUUID()
   const idAltHttp = randomUUID()
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idHttp, name: 'HTTP Main', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
@@ -3053,6 +3085,7 @@ if (args[0] === 'auth' && args[1] === 'status') {
 
   // Switch live fields route to idAltHttp so jid's original target differs from live route
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idHttp, name: 'HTTP Main', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
@@ -3188,6 +3221,7 @@ if (args[0] === 'auth' && args[1] === 'status') {
   })) as string[])[0]!
   // Remove idAltHttp via providerConfigApply
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idHttp, name: 'HTTP Main', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
@@ -3214,6 +3248,7 @@ if (args[0] === 'auth' && args[1] === 'status') {
   await assert.rejects(
     () =>
       ws.call('providerConfigApply', {
+        expectedConfigRevision: conns.getConfigRevision(),
         config: {
           connections: [
             { id: idHttp, name: 'HTTP Main', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
@@ -3299,6 +3334,7 @@ test('P4R2-10, P4R2-12, P4R2-13, P4R2-14, P4R2-15: selective reprocess carry-for
   const idB = randomUUID()
   const idC = randomUUID()
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idA, name: 'Fields A', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18901/v1', hasKey: true },
@@ -3447,6 +3483,7 @@ test('P4R2-10, P4R2-12, P4R2-13, P4R2-14, P4R2-15: selective reprocess carry-for
   assert.equal(q.get(jobId).state, 'complete', `jobId state=${q.get(jobId).state} err=${q.get(jobId).error}`)
   // Configure single-target (no distinct reasoning) to test v6 legacy replay cleanly
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idA, name: 'Fields A', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18901/v1', hasKey: true },
@@ -3729,6 +3766,7 @@ test('P4R3-7, P4R3-8, P4R3-9, P4R3-10, P4R3-11, P4R3-14: idempotent URL canonica
   const idCafe = randomUUID()
   const idGate = randomUUID()
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idCafe, name: 'Lowercase Escaped', provider: 'openai-compatible', baseUrl: 'https://example.test/caf%c3%a9/v1', hasKey: true },
@@ -3769,6 +3807,7 @@ test('P4R3-7, P4R3-8, P4R3-9, P4R3-10, P4R3-11, P4R3-14: idempotent URL canonica
   assert.equal((await conns.load(conns.routeTarget('fields')!)).apiKey, 'sk-p4r3-cafe-v1')
   // Restore canonical rows cleanly via Apply
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idCafe, name: 'Lowercase Escaped', provider: 'openai-compatible', baseUrl: 'https://example.test/caf%C3%A9/v1', hasKey: true },
@@ -3794,6 +3833,7 @@ test('P4R3-7, P4R3-8, P4R3-9, P4R3-10, P4R3-11, P4R3-14: idempotent URL canonica
   await assert.rejects(
     () =>
       ws.call('providerConfigApply', {
+        expectedConfigRevision: conns.getConfigRevision(),
         config: {
           connections: [
             { id: idCafe, name: 'Lowercase Escaped', provider: 'openai-compatible', baseUrl: 'https://example.test/caf%C3%A9/v1', hasKey: true },
@@ -3849,6 +3889,7 @@ test('P4R3-7, P4R3-8, P4R3-9, P4R3-10, P4R3-11, P4R3-14: idempotent URL canonica
   await assert.rejects(
     () =>
       ws.call('providerConfigApply', {
+        expectedConfigRevision: conns.getConfigRevision(),
         config: {
           connections: [
             { id: idCafe, name: 'Lowercase Escaped', provider: 'openai-compatible', baseUrl: 'https://example.test/caf%C3%A9/v1', hasKey: true },
@@ -3871,6 +3912,7 @@ test('P4R3-7, P4R3-8, P4R3-9, P4R3-10, P4R3-11, P4R3-14: idempotent URL canonica
   await assert.rejects(
     () =>
       ws.call('providerConfigApply', {
+        expectedConfigRevision: conns.getConfigRevision(),
         config: {
           connections: [
             { id: idCafe, name: 'Lowercase Escaped', provider: 'openai-compatible', baseUrl: 'https://example.test/caf%C3%A9/v1', hasKey: true },
@@ -3921,6 +3963,7 @@ test('P4R3-7, P4R3-8, P4R3-9, P4R3-10, P4R3-11, P4R3-14: idempotent URL canonica
   // Now change endpoint (which clears legacyModel -> null!) while v1Acct1 is still in store
   failDeleteFor = null
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idCafe, name: 'Lowercase Escaped', provider: 'openai-compatible', baseUrl: 'https://example.test/caf%C3%A9/v1', hasKey: true },
@@ -3962,6 +4005,7 @@ test('P4R3-7, P4R3-8, P4R3-9, P4R3-10, P4R3-11, P4R3-14: idempotent URL canonica
   store.set(v2Ungenerated2, 'sk-legacy-v1-b')
   // Remove idLegacy2 via Apply (it still has keyBinding='v1-model' and no gen!)
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idCafe, name: 'Lowercase Escaped', provider: 'openai-compatible', baseUrl: 'https://example.test/caf%C3%A9/v1', hasKey: true },
@@ -3981,6 +4025,7 @@ test('P4R3-7, P4R3-8, P4R3-9, P4R3-10, P4R3-11, P4R3-14: idempotent URL canonica
   // --- P4R3-14: Catalog budget validated against FINAL planned route limits (migrated Chat limits preserved onto Fields/Reasoning) ---
   // Set migrated smaller limits (32768 / 8192) on `interaction` route for (idCafe, 'migrated-small-chat')
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idCafe, name: 'Lowercase Escaped', provider: 'openai-compatible', baseUrl: 'https://example.test/caf%C3%A9/v1', hasKey: true },
@@ -4004,6 +4049,7 @@ test('P4R3-7, P4R3-8, P4R3-9, P4R3-10, P4R3-11, P4R3-14: idempotent URL canonica
   await assert.rejects(
     () =>
       ws.call('providerConfigApply', {
+        expectedConfigRevision: conns.getConfigRevision(),
         config: {
           connections: [
             { id: idCafe, name: 'Lowercase Escaped', provider: 'openai-compatible', baseUrl: 'https://example.test/caf%C3%A9/v1', hasKey: true },
@@ -4152,6 +4198,7 @@ if (args[0] === 'auth' && args[1] === 'status') {
   const idClaude = randomUUID()
   const idReasonAlt = randomUUID()
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idHttpSession, name: 'HTTP Session', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
@@ -4305,6 +4352,7 @@ if (args[0] === 'auth' && args[1] === 'status') {
   }) as Promise<{ results: Array<{ id?: string; ok: boolean; code?: string }> }>
   await waitForFile(sessHitFile)
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idHttpSession, name: 'HTTP Session', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
@@ -4353,6 +4401,7 @@ if (args[0] === 'auth' && args[1] === 'status') {
   // --- P4R3-5 (b): Remembered HTTP jobs using DIFFERENT models on the SAME connectionId share ONE connection-level credential pin ---
   // Configure idHttpRem on fields (model-1), admit jM1 on src1; switch route to model-2 on same idHttpRem, admit jM2 on src2!
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idHttpSession, name: 'HTTP Session', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
@@ -4392,6 +4441,7 @@ if (args[0] === 'auth' && args[1] === 'status') {
   await engine.idle()
 
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idHttpSession, name: 'HTTP Session', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
@@ -4477,6 +4527,7 @@ if (args[0] === 'auth' && args[1] === 'status') {
 
   // --- P4R3-13: Batch deduplication pages past >20 newer forced drifted batches to find an older valid completed match ---
   await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
     config: {
       connections: [
         { id: idHttpSession, name: 'HTTP Session', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
@@ -5246,6 +5297,11 @@ test('P4R4-3, P4R4-4, P4R4-5, P4R4-6, P4R4-7, P4R4-10, P4R4-11, P4R4-12, P4R4-14
     false,
     'P4R4-14: Reasoning-only edit of historical Article selection MUST preserve absent batches_version pin (no batches_version:2 injection)',
   )
+  assert.deepEqual(
+    stagedSelRow.inputs.options,
+    histArtOpts,
+    'P4R5-11: Reasoning-only edit of sparse historical Article selection MUST preserve the COMPLETE original options object verbatim (no materialized context/context_tokens/overlap_passages/grounding/batches_version defaults)',
+  )
   q.command(histJob.id, 'STOP')
   // Brand-new Article admission STILL applies current default `batches_version: 2`!
   const newAdmitIds = (await ws2.call('admit', {
@@ -5259,4 +5315,933 @@ test('P4R4-3, P4R4-4, P4R4-5, P4R4-6, P4R4-7, P4R4-10, P4R4-11, P4R4-12, P4R4-14
   })) as string[]
   const newJobOpts = (q.get(newAdmitIds[0]!).inputs.options as { article: Record<string, unknown> }).article
   assert.equal(newJobOpts.batches_version, 2, 'P4R4-14: new Article admission must still default to batches_version: 2')
+})
+
+test('P4R5-1, P4R5-15, P4R5-16: initial-dispatch beforeRetry on all HTTP transports, sequential dual-role preflight, Claude probe verifySync, strict multi-sentence refusal classifiers, credential-isolated capability cache, and Google/Anthropic refusal envelopes', async (t) => {
+  resetTransportCapabilityCaches()
+
+  // --- P4R5-1 (a): Initial HTTP dispatch runs beforeRetry across ALL 4 HTTP transports and aborts with 0 network calls when revoked ---
+  let httpHitCount = 0
+  const localHttpUrl = await startHttpServer(t, (_req, res) => {
+    httpHitCount += 1
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  const origFetch = globalThis.fetch
+  let stubbedFetchHits = 0
+  globalThis.fetch = (async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    if (url.startsWith('https://api.anthropic.com/') || url.startsWith('https://generativelanguage.googleapis.com/')) {
+      stubbedFetchHits += 1
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    return origFetch(input, init)
+  }) as typeof fetch
+  t.after(() => {
+    globalThis.fetch = origFetch
+  })
+
+  const preRevoke = async () => {
+    throw Error('connection_changed')
+  }
+  for (const cfg of [
+    { providerId: 'openai-compatible' as const, id: 'm1', baseUrl: `${localHttpUrl}/v1`, contextTokens: 32_768, maxTokens: 4096 },
+    { providerId: 'ollama' as const, id: 'm1', baseUrl: localHttpUrl, contextTokens: 32_768, maxTokens: 4096 },
+    { providerId: 'anthropic' as const, id: 'claude-sonnet-4-5', baseUrl: 'https://api.anthropic.com/v1', contextTokens: 200_000, maxTokens: 4096, apiKey: 'sk-ant-p4r5-revoke' },
+    { providerId: 'google' as const, id: 'gemini-2.5-flash', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', contextTokens: 128_000, maxTokens: 4096, apiKey: 'AIzaSy-p4r5-revoke' },
+  ]) {
+    await assert.rejects(
+      () => complete(cfg, SIMPLE_REQ, undefined, undefined, preRevoke),
+      (err: Error) => err.message === 'connection_changed',
+      `P4R5-1: ${cfg.providerId} initial dispatch must abort via beforeRetry before sending HTTP request`,
+    )
+  }
+  assert.equal(httpHitCount, 0, 'P4R5-1: openai-compatible and ollama must send 0 HTTP requests when revoked before initial dispatch')
+  assert.equal(stubbedFetchHits, 0, 'P4R5-1: anthropic and google must send 0 HTTP requests when revoked before initial dispatch')
+
+  // --- P4R5-1 (b): Sequential dual-role preflight (Fields A + Reasoning B) never dispatches B's probe when B is forgotten/replaced while A's probe is pending ---
+  let releaseAProbe!: () => void
+  let aProbeEntered!: () => void
+  const aProbeWaiting = new Promise<void>((r) => { aProbeEntered = r })
+  const aProbeHold = new Promise<void>((r) => { releaseAProbe = r })
+  let bProbeHits = 0
+  const dualPreflightUrl = await startHttpServer(t, async (req, res, bodyText) => {
+    const parsed = JSON.parse(bodyText) as { model?: string; response_format?: { json_schema?: { schema?: { properties?: { check?: { enum?: string[] } } } } } }
+    if (parsed.model === 'model-a') {
+      aProbeEntered()
+      await aProbeHold
+      const checkVal = parsed.response_format?.json_schema?.schema?.properties?.check?.enum?.[0] ?? ''
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        model: 'model-a',
+        choices: [{ message: { role: 'assistant', content: JSON.stringify({ title: 'Atlante', check: checkVal }) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 20, completion_tokens: 10 },
+      }))
+      return
+    }
+    bProbeHits += 1
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  const { q: qPre } = fixture(t)
+  const connsPre = new Connections(qPre, 'p4r5-preflight-profile', async () => ({
+    async getPassword() { return null },
+    async setPassword() {},
+    async deleteCredential() { return true },
+  }))
+  const targetA = await connsPre.add({ provider: 'openai-compatible', baseUrl: `${dualPreflightUrl}/v1`, model: 'model-a', apiKey: 'sk-preflight-a', remember: false })
+  const targetB = await connsPre.add({ provider: 'openai-compatible', baseUrl: `${dualPreflightUrl}/v1`, model: 'model-b', apiKey: 'sk-preflight-b', remember: false })
+  const admissionPin = { invalidated: false }
+  const runDualPreflight = async () => {
+    const cfgA = await connsPre.load(targetA, { allowHistoricalTarget: true })
+    await probe(cfgA, undefined, complete, async () => {
+      if (admissionPin.invalidated) throw Error('connection_changed')
+      const fresh = await connsPre.load(targetA, { allowHistoricalTarget: true })
+      if (fresh.apiKey !== cfgA.apiKey) throw Error('connection_changed')
+    })
+    // Mirrors server.ts P4R5-1 fix: Reasoning B is loaded & checked ONLY AFTER A's probe finishes!
+    if (admissionPin.invalidated) throw Error('connection_changed')
+    const cfgB = await connsPre.load(targetB, { allowHistoricalTarget: true })
+    await probe(cfgB, undefined, complete, async () => {
+      if (admissionPin.invalidated) throw Error('connection_changed')
+      const fresh = await connsPre.load(targetB, { allowHistoricalTarget: true })
+      if (fresh.apiKey !== cfgB.apiKey) throw Error('connection_changed')
+    })
+  }
+  const preflightPromise = runDualPreflight()
+  await aProbeWaiting
+  // Forget B while A's probe is still in flight!
+  await connsPre.forget(targetB.id)
+  releaseAProbe()
+  await assert.rejects(
+    () => preflightPromise,
+    (err: Error) => err.message === 'connection_changed',
+    'P4R5-1: forgetting Reasoning B during Fields A probe must abort before dispatching B probe',
+  )
+  assert.equal(bProbeHits, 0, 'P4R5-1: Reasoning B probe must NEVER hit the network after B is forgotten during A probe')
+
+  // --- P4R5-1 (c): Claude extraction probe with verifySync aborts before `claude -p` when invalidated during `claude auth status` ---
+  const gateDir = mkdtempSync(join(tmpdir(), 'free-p4r5-claude-gate-'))
+  t.after(() => rmSync(gateDir, { recursive: true, force: true }))
+  const releaseFile = join(gateDir, 'release.txt')
+  const authStartedFile = join(gateDir, 'auth-started.txt')
+  const promptCalledFile = join(gateDir, 'prompt-called.txt')
+  const fakeClaude = makeFakeClaudeCli(
+    t,
+    `
+import fs from 'node:fs'
+const args = process.argv.slice(2)
+if (args[0] === 'auth' && args[1] === 'status') {
+  fs.writeFileSync(${JSON.stringify(authStartedFile)}, '1')
+  const deadline = Date.now() + 5000
+  while (!fs.existsSync(${JSON.stringify(releaseFile)}) && Date.now() < deadline) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15)
+  }
+  process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: 'oauth', accountUuid: 'acct-p4r5-1' }))
+  process.exit(0)
+}
+fs.writeFileSync(${JSON.stringify(promptCalledFile)}, 'CALLED')
+process.stdout.write(JSON.stringify({ is_error: false, subtype: 'success', num_turns: 1, structured_output: { title: 'Atlante', check: 'x' }, usage: { input_tokens: 10, output_tokens: 5 } }))
+`,
+  )
+  let claudePinRevoked = false
+  const claudeProbeCfg: ModelConfig = {
+    providerId: 'claude-code',
+    id: 'sonnet',
+    baseUrl: 'claude://local',
+    contextTokens: 200_000,
+    maxTokens: 8192,
+    claudeAccountPin: {
+      verifySync: () => {
+        if (claudePinRevoked) throw Error('connection_changed')
+      },
+    },
+  }
+  const claudeProbePromise = probe(
+    claudeProbeCfg,
+    undefined,
+    (cfg, req, sig, _exec, beforeRetry) => complete(cfg, req, sig, undefined, beforeRetry, fakeClaude),
+  )
+  const waitDeadline = Date.now() + 4000
+  while (!existsSync(authStartedFile) && Date.now() < waitDeadline) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  assert.equal(existsSync(authStartedFile), true, 'fake claude auth status should have started')
+  claudePinRevoked = true
+  writeFileSync(releaseFile, 'go')
+  await assert.rejects(
+    () => claudeProbePromise,
+    (err: Error) => err.message === 'connection_changed',
+    'P4R5-1: Claude extraction probe verifySync must abort immediately after auth status when revoked',
+  )
+  assert.equal(existsSync(promptCalledFile), false, 'P4R5-1: claude -p MUST NOT be spawned when probe is revoked during auth status')
+
+  // --- P4R5-15 (a): Complete-diagnostic classifiers reject multi-sentence schema validation errors (0 retries, 0 cache poisoning) ---
+  assert.equal(
+    classifyHttp4xxError(JSON.stringify({ error: { message: 'Invalid parameter response_format. Name cannot be empty.' } }), 400),
+    null,
+    'P4R5-15: Invalid parameter response_format. Name cannot be empty. MUST NOT classify as structured-output refusal',
+  )
+  assert.equal(
+    isExplicitOllamaStructuredUnsupported(JSON.stringify({ error: 'Unsupported JSON schema. Array length exceeds maximum 100.' }), 400),
+    false,
+    'P4R5-15: Ollama Unsupported JSON schema. Array length exceeds maximum 100. MUST NOT trigger prompt-only fallback',
+  )
+
+  let openAiValidationHits = 0
+  const openAiValidationUrl = await startHttpServer(t, (_req, res) => {
+    openAiValidationHits += 1
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: { message: 'Invalid parameter response_format. Name cannot be empty.' } }))
+  })
+  await assert.rejects(
+    () =>
+      probe({
+        providerId: 'openai-compatible',
+        id: 'val-model',
+        baseUrl: `${openAiValidationUrl}/v1`,
+        contextTokens: 32_768,
+        maxTokens: 4096,
+      }),
+    /incompatible_schema|provider_unavailable/,
+  )
+  assert.equal(openAiValidationHits, 1, 'P4R5-15: OpenAI-compat validation error must NOT retry in prompt-only mode')
+
+  let ollamaValidationHits = 0
+  const ollamaValidationUrl = await startHttpServer(t, (_req, res) => {
+    ollamaValidationHits += 1
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: 'Unsupported JSON schema. Array length exceeds maximum 100.' }))
+  })
+  await assert.rejects(
+    () =>
+      probe({
+        providerId: 'ollama',
+        id: 'val-ollama',
+        baseUrl: ollamaValidationUrl,
+        contextTokens: 32_768,
+        maxTokens: 4096,
+      }),
+    /incompatible_schema|provider_unavailable/,
+  )
+  assert.equal(ollamaValidationHits, 1, 'P4R5-15: Ollama validation error must NOT retry in prompt-only mode')
+
+  // --- P4R5-15 (b): Capability cache is isolated by credential identity (Credential A refusal NEVER makes Credential B skip native response_format) ---
+  resetTransportCapabilityCaches()
+  const gatewayLog: Array<{ auth: string; hasResponseFormat: boolean; system: string }> = []
+  const credIsolationUrl = await startHttpServer(t, (req, res, bodyText) => {
+    const auth = String(req.headers.authorization ?? '')
+    const parsed = JSON.parse(bodyText) as {
+      response_format?: { json_schema?: { schema?: { properties?: { check?: { enum?: string[] } } } } }
+      messages?: Array<{ role: string; content: string }>
+    }
+    const sys = parsed.messages?.find((m) => m.role === 'system')?.content ?? ''
+    gatewayLog.push({ auth, hasResponseFormat: Boolean(parsed.response_format), system: sys })
+    if (auth === 'Bearer sk-cred-A-p4r5') {
+      if (parsed.response_format) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'response_format is not supported for this model' } }))
+        return
+      }
+      const m = sys.match(/"enum":\["([0-9a-f]+)"\]/)
+      const checkVal = m?.[1] ?? ''
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        model: 'shared-model',
+        choices: [{ message: { role: 'assistant', content: JSON.stringify({ title: 'Atlante', check: checkVal }) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 30, completion_tokens: 15 },
+      }))
+      return
+    }
+    // Credential B natively supports response_format!
+    const checkVal = parsed.response_format?.json_schema?.schema?.properties?.check?.enum?.[0] ?? ''
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      model: 'shared-model',
+      choices: [{ message: { role: 'assistant', content: JSON.stringify({ title: 'Atlante', check: checkVal }) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 30, completion_tokens: 15 },
+    }))
+  })
+  // Probe Credential A -> refuses response_format -> falls back to prompt-only (cached for A only!)
+  await probe({
+    providerId: 'openai-compatible',
+    id: 'shared-model',
+    baseUrl: `${credIsolationUrl}/v1`,
+    apiKey: 'sk-cred-A-p4r5',
+    contextTokens: 32_768,
+    maxTokens: 4096,
+  })
+  assert.equal(gatewayLog.length, 2)
+  assert.equal(gatewayLog[0]!.hasResponseFormat, true)
+  assert.equal(gatewayLog[1]!.hasResponseFormat, false)
+
+  // Probe Credential B on the EXACT SAME gateway + model -> 1st request MUST be native response_format (challenge hidden)!
+  await probe({
+    providerId: 'openai-compatible',
+    id: 'shared-model',
+    baseUrl: `${credIsolationUrl}/v1`,
+    apiKey: 'sk-cred-B-p4r5',
+    contextTokens: 32_768,
+    maxTokens: 4096,
+  })
+  const bCalls = gatewayLog.filter((g) => g.auth === 'Bearer sk-cred-B-p4r5')
+  assert.equal(bCalls.length, 1, 'P4R5-15: Credential B must succeed on its 1st native structured-output probe')
+  assert.equal(
+    bCalls[0]!.hasResponseFormat,
+    true,
+    'P4R5-15: Credential A prompt-only cache entry MUST NOT bleed onto Credential B on the same gateway+model',
+  )
+  assert.equal(
+    bCalls[0]!.system.includes('"enum"'),
+    false,
+    'P4R5-15: Credential B must keep hidden probe challenge out of prompt text on its initial request',
+  )
+
+  // --- P4R5-16: Exact Google and Anthropic refusal messages inside JSON error envelopes ---
+  assert.equal(
+    isExplicitGoogleStructuredUnsupported(JSON.stringify({ error: { message: 'Unsupported responseJsonSchema.' } }), 400),
+    true,
+    'P4R5-16: Google trailing period after responseJsonSchema must NOT be misclassified as a nested property path',
+  )
+  assert.equal(
+    isExplicitGoogleStructuredUnsupported(JSON.stringify({ error: { message: 'Unsupported responseJsonSchema.properties.title' } }), 400),
+    false,
+    'P4R5-16: genuine nested Google schema path must still be rejected',
+  )
+  assert.equal(
+    isExplicitAnthropicToolUnsupported(JSON.stringify({ error: { type: 'invalid_request_error', message: 'tools parameter is not supported' } }), 400),
+    true,
+    'P4R5-16: Anthropic "tools parameter is not supported" must be accepted by fallback classifier',
+  )
+  assert.equal(
+    isExplicitAnthropicToolUnsupported(JSON.stringify({ error: { type: 'invalid_request_error', message: 'Unknown field tools' } }), 400),
+    true,
+    'P4R5-16: Anthropic "Unknown field tools" must be accepted by fallback classifier',
+  )
+  assert.equal(
+    isExplicitAnthropicToolUnsupported(JSON.stringify({ error: { type: 'invalid_request_error', message: 'model parameter is not supported' } }), 400),
+    false,
+    'P4R5-16: Anthropic non-mechanism parameter error must still be rejected',
+  )
+})
+
+test('P4R5-2, P4R5-3, P4R5-4, P4R5-6, P4R5-7, P4R5-8, P4R5-9: session capture across delayed Claude auth, cleanRestartAfterVersion snapshot guard, mandatory expectedConfigRevision, OCR revision bump, Setup onlyIfUnset + Use for all, and historical %3b URL compatibility', async (t) => {
+  const httpServerUrl = await startHttpServer(t, (_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ data: [{ id: 'gpt-4o-mini' }] }))
+  })
+  const gateDir = mkdtempSync(join(tmpdir(), 'free-p4r5-ws-gate-'))
+  t.after(() => rmSync(gateDir, { recursive: true, force: true }))
+  let gateCounter = 0
+  const waitMarker = join(gateDir, 'wait.txt')
+  const startedMarker = join(gateDir, 'started.txt')
+  const fakeClaude = makeFakeClaudeCli(
+    t,
+    `
+import fs from 'node:fs'
+const args = process.argv.slice(2)
+if (args[0] === 'auth' && args[1] === 'status') {
+  if (fs.existsSync(${JSON.stringify(waitMarker)})) {
+    fs.writeFileSync(${JSON.stringify(startedMarker)}, String(Date.now()))
+    const deadline = Date.now() + 5000
+    while (fs.existsSync(${JSON.stringify(waitMarker)}) && Date.now() < deadline) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15)
+    }
+  }
+  process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: 'oauth', accountUuid: 'acct-p4r5-2' }))
+  process.exit(0)
+}
+process.stdout.write(JSON.stringify({ is_error: false, subtype: 'success', num_turns: 1, result: '{}', usage: { input_tokens: 10, output_tokens: 5 } }))
+`,
+  )
+
+  const { q, lib, file } = fixture(t)
+  const store = new Map<string, string>()
+  let delayNextSetPassword: (() => Promise<void>) | null = null
+  const conns = new Connections(q, 'p4r5-ws-profile', async (_svc, account) => ({
+    async getPassword() { return store.get(account) ?? null },
+    async setPassword(v: string) {
+      if (delayNextSetPassword) {
+        const fn = delayNextSetPassword
+        delayNextSetPassword = null
+        await fn()
+      }
+      store.set(account, v)
+    },
+    async deleteCredential() { return store.delete(account) },
+  }))
+  const admittedPins: Array<{ jobId: string; apiKey?: string }> = []
+  const engine = new Engine(
+    q,
+    lib,
+    async (job, _doc, _sig, pin) => {
+      admittedPins.push({ jobId: job.id, apiKey: pin?.initialConfig?.apiKey })
+      return { finished: Promise.resolve() }
+    },
+    () => conns.getCodexAuthEpoch(),
+    (tgt) => conns.snapshotConfig(tgt, { allowHistoricalTarget: true }),
+    () => conns.getClaudeAuthEpoch(),
+  )
+  const ws = new Workspace(
+    q,
+    lib,
+    conns,
+    engine,
+    new Reviews(q),
+    async () => {},
+    () => {},
+    () => {},
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    fakeClaude,
+  )
+
+  const proj = lib.create('P4R5 Project')
+  const src = await lib.importPDF(proj.id, file)
+  const catRev = (await ws.call('initializeSchemaRevision', {
+    projectId: proj.id,
+    name: 'Catalog Schema',
+    definition: {
+      recordScope: 'records' as const,
+      recordDescription: 'Entries',
+      schemaNodes: [{ id: 'f-title', name: 'title', type: 'string', description: 'Title' }],
+    },
+  })) as { id: string }
+  q.write(() => {
+    q.db.prepare('UPDATE schema_revision SET approved=1 WHERE id=?').run(catRev.id)
+  })
+
+  // --- P4R5-2: Mixed-provider extraction (session Fields A + delayed Claude Code Reasoning) rejects mid-flight session key replacement A -> B across admit, openBatchExtraction, resume, AND durableCommand ---
+  const idSess = randomUUID()
+  const idClaude = randomUUID()
+  await ws.call('providerConfigApply', {
+    expectedConfigRevision: conns.getConfigRevision(),
+    config: {
+      connections: [
+        { id: idSess, name: 'Session Gateway', provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, hasKey: true },
+        { id: idClaude, name: 'Claude Code', provider: 'claude-code', baseUrl: null, hasKey: false },
+      ],
+      routes: {
+        interaction: { connectionId: idSess, modelId: 'gpt-4o-mini' },
+        schemaSuggestion: null,
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idSess, modelId: 'gpt-4o-mini' },
+      reasoning: { connectionId: idClaude, modelId: 'sonnet' },
+    },
+    keys: [{ connectionId: idSess, key: 'sk-p4r5-session-key-A', remember: false }],
+    removedKeys: [],
+  })
+  const sessFieldsTarget = conns.effectiveRouteTarget('fields')!
+  const claudeReasonTarget = conns.effectiveRouteTarget('reasoning')!
+  assert.equal(sessFieldsTarget.credential, 'session')
+
+  const baseSessConfig = {
+    connections: [
+      { id: idSess, name: 'Session Gateway', provider: 'openai-compatible' as const, baseUrl: `${httpServerUrl}/v1`, hasKey: true },
+      { id: idClaude, name: 'Claude Code', provider: 'claude-code' as const, baseUrl: null, hasKey: false },
+    ],
+    routes: {
+      interaction: { connectionId: idSess, modelId: 'gpt-4o-mini' },
+      schemaSuggestion: null,
+    },
+    extractionModels: {},
+    ingestionModels: {},
+    extractionSettings: {},
+  }
+  const replaceSessionKeyTo = async (nextKey: string) => {
+    await ws.call('providerConfigApply', {
+      expectedConfigRevision: conns.getConfigRevision(),
+      config: baseSessConfig,
+      extractionRoutes: {
+        fields: { connectionId: idSess, modelId: 'gpt-4o-mini' },
+        reasoning: { connectionId: idClaude, modelId: 'sonnet' },
+      },
+      keys: [{ connectionId: idSess, key: nextKey, remember: false }],
+      removedKeys: [],
+    })
+  }
+  const waitForDelayedClaudeAndSwapKey = async <T,>(startOp: () => Promise<T>, nextKey: string) => {
+    rmSync(startedMarker, { force: true })
+    writeFileSync(waitMarker, String(++gateCounter))
+    const opPromise = startOp()
+    const deadline = Date.now() + 4000
+    while (!existsSync(startedMarker) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    assert.equal(existsSync(startedMarker), true, 'delayed Claude auth check should be in flight')
+    await replaceSessionKeyTo(nextKey)
+    rmSync(waitMarker, { force: true })
+    await assert.rejects(
+      () => opPromise,
+      (err: Error) => err.message === 'connection_changed',
+      'P4R5-2: replacing session key while Claude verification is pending MUST reject with connection_changed',
+    )
+  }
+
+  // (a) Direct admit
+  const jobsBeforeAdmit = q.db.prepare('SELECT count(*) AS n FROM job').get() as { n: number }
+  await waitForDelayedClaudeAndSwapKey(
+    () =>
+      ws.call('admit', {
+        request: randomUUID(),
+        projectId: proj.id,
+        sourceIds: [src.id],
+        schemaId: catRev.id,
+        mode: 'single',
+        target: sessFieldsTarget,
+        reasoningTarget: claudeReasonTarget,
+      }),
+    'sk-p4r5-session-key-B1',
+  )
+  assert.equal(
+    (q.db.prepare('SELECT count(*) AS n FROM job').get() as { n: number }).n,
+    jobsBeforeAdmit.n,
+    'P4R5-2: rejected admit must NOT create a job under replacement session credential B',
+  )
+
+  // (b) Batch openBatchExtraction
+  await waitForDelayedClaudeAndSwapKey(
+    () =>
+      ws.call('openBatchExtraction', {
+        projectId: proj.id,
+        schemaRevisionId: catRev.id,
+        strategy: 'CATALOG',
+        sourceDocumentIds: [src.documentId],
+        target: sessFieldsTarget,
+        reasoningTarget: claudeReasonTarget,
+      }),
+    'sk-p4r5-session-key-B2',
+  )
+  assert.equal(
+    (q.db.prepare('SELECT count(*) AS n FROM job').get() as { n: number }).n,
+    jobsBeforeAdmit.n,
+    'P4R5-2: rejected openBatchExtraction must NOT create a job under replacement session credential B',
+  )
+
+  // Seed one paused mixed-provider job for resume & durableCommand checks
+  const seededPaused = q.admit('p4r5-2-paused-mixed', {
+    projectId: proj.id,
+    sourceRevisionId: src.id,
+    documentId: src.documentId,
+    schemaRevisionId: catRev.id,
+    selectionId: randomUUID(),
+    strategy: 'CATALOG',
+    mode: 'single',
+    generation: src.generation,
+    sourceName: 'doc.pdf',
+    incompletePages: [],
+    model: sessFieldsTarget.model,
+    target: sessFieldsTarget,
+    reasoningTarget: claudeReasonTarget,
+    replayKeyVersion: 3,
+    catalogConcurrency: 1,
+    schema: { recordScope: 'records', recordDescription: 'Entries', schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }] },
+    options: { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } },
+  })
+  q.command(seededPaused.id, 'PAUSE')
+
+  // (c) Individual resume
+  await waitForDelayedClaudeAndSwapKey(
+    () =>
+      ws.call('resume', {
+        id: seededPaused.id,
+        confirmedUnknown: false,
+      }),
+    'sk-p4r5-session-key-B3',
+  )
+  assert.equal(q.get(seededPaused.id).state, 'paused', 'P4R5-2: rejected resume must keep job paused')
+
+  // (d) durableCommand resume
+  await waitForDelayedClaudeAndSwapKey(
+    () =>
+      ws.call('durableCommand', {
+        id: seededPaused.id,
+        commandId: randomUUID(),
+        expectedVersion: q.get(seededPaused.id).controlVersion,
+        action: 'resume',
+        confirmedUnknown: false,
+      }),
+    'sk-p4r5-session-key-B4',
+  )
+  assert.equal(q.get(seededPaused.id).state, 'paused', 'P4R5-2: rejected durableCommand resume must keep job paused')
+  q.command(seededPaused.id, 'STOP')
+
+  // --- P4R5-3: Change inputs after cleanRestart before Provider B commits checkpoint MUST NOT adopt Provider A's snapshot ---
+  const connProvA = await conns.add({ provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, model: 'prov-a', apiKey: 'sk-prov-a-111', remember: false })
+  const connProvB = await conns.add({ provider: 'openai-compatible', baseUrl: `${httpServerUrl}/v1`, model: 'prov-b', apiKey: 'sk-prov-b-222', remember: false })
+  const cleanJob = q.admit('p4r5-3-clean-guard', {
+    projectId: proj.id,
+    sourceRevisionId: src.id,
+    documentId: src.documentId,
+    schemaRevisionId: catRev.id,
+    selectionId: randomUUID(),
+    strategy: 'CATALOG',
+    mode: 'single',
+    generation: src.generation,
+    sourceName: 'doc.pdf',
+    incompletePages: [],
+    model: connProvA.model,
+    target: connProvA,
+    replayKeyVersion: 3,
+    catalogConcurrency: 1,
+    schema: { recordScope: 'records', recordDescription: 'Entries', schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }] },
+    options: { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } },
+  })
+  const claimedClean = q.claim()!
+  assert.equal(claimedClean.id, cleanJob.id)
+  const valIdFromA = 'val-from-provider-a'
+  q.publish(
+    claimedClean,
+    1,
+    {
+      answers: { 'k-from-a': { text: '{"title":"From A"}' } },
+      snapshot: {
+        records: [{ title: 'From A' }],
+        recordScopes: { 0: 'record' },
+        values: [
+          {
+            id: valIdFromA,
+            recordId: 'rec-a',
+            fieldId: 'f-title',
+            node: { id: 'f-title', name: 'title', type: 'string' },
+            path: ['records', 0, 'title'],
+            selectionId: cleanJob.inputs.selectionId,
+            schemaRevisionId: catRev.id,
+            modelValue: 'From A',
+            processing: 'saved',
+            grounding: 'ungrounded',
+            evidence: [],
+            lineage: [],
+          },
+        ],
+        coverage: { recordScope: 'records', sourceGeneration: src.generation, incompletePages: [], processingComplete: true },
+      },
+    },
+    true,
+  )
+  assert.equal(q.get(cleanJob.id).version, 1)
+
+  // Stage+adopt a selective reprocess against Provider A (transitions complete -> paused, as after restore),
+  // then clean restart onto Provider B (sets cleanRestart: true, cleanRestartAfterVersion: 1), which fails
+  // before B commits any checkpoint!
+  const selPauseClean = randomUUID()
+  const stagedPauseClean = q.stageSelection(cleanJob.id, q.get(cleanJob.id).controlVersion, {
+    ...q.get(cleanJob.id).inputs,
+    selectionId: selPauseClean,
+  })
+  q.adoptSelection(cleanJob.id, stagedPauseClean.controlVersion, selPauseClean, [valIdFromA])
+  const cleanHead = q.get(cleanJob.id)
+  engine.resume(cleanJob.id, true, connProvB, undefined, undefined, undefined, undefined, {
+    expectedSelectionId: cleanHead.inputs.selectionId,
+    expectedControlVersion: cleanHead.controlVersion,
+    cleanRestart: true,
+  })
+  await engine.idle()
+  assert.equal(q.get(cleanJob.id).version, 1, 'Provider B has not committed any checkpoint yet')
+  assert.equal(q.get(cleanJob.id).inputs.cleanRestartAfterVersion, 1)
+
+  // Now Change inputs (modify catalogConcurrency) drops cleanRestart while preserving cleanRestartAfterVersion: 1!
+  const stagedAfterClean = engine.saveSelection(cleanJob.id, {
+    expectedVersion: q.get(cleanJob.id).controlVersion,
+    schemaRevisionId: catRev.id,
+    catalogConcurrency: 2,
+  })
+  const stagedCleanRow = q.selection(cleanJob.id, stagedAfterClean.selectionId)!
+  assert.equal(stagedCleanRow.inputs.cleanRestart, undefined, 'Change inputs drops transient cleanRestart')
+  assert.equal(stagedCleanRow.inputs.cleanRestartAfterVersion, 1, 'P4R5-3: Change inputs MUST preserve cleanRestartAfterVersion')
+
+  // Adopting with a valueId from Provider A MUST reject with selection_invalid!
+  assert.throws(
+    () => q.adoptSelection(cleanJob.id, stagedAfterClean.controlVersion, stagedAfterClean.selectionId, [valIdFromA]),
+    (err: Error) => err.message === 'selection_invalid',
+    'P4R5-3: adoptSelection MUST reject reprocessValueIds belonging to a pre-cleanRestart version',
+  )
+  // Adopting with empty reprocessValueIds MUST succeed with historicalSnapshot = null (NOT 1!)
+  const adoptedAfterClean = q.adoptSelection(cleanJob.id, stagedAfterClean.controlVersion, stagedAfterClean.selectionId, [])
+  const adoptedCleanRow = q.selection(cleanJob.id, adoptedAfterClean.selectionId)!
+  assert.equal(
+    adoptedCleanRow.historicalSnapshot,
+    null,
+    'P4R5-3: adoptSelection MUST store historicalSnapshot=null when latest version <= cleanRestartAfterVersion',
+  )
+
+  // Defense-in-depth in worker.ts: even if SQLite historicalSnapshot is forcefully set to 1 while cleanRestartAfterVersion=1,
+  // worker MUST NOT pass adoptedSnapshot or pre-restart answers to reader!
+  q.write(() => {
+    q.db
+      .prepare('UPDATE selection SET historicalSnapshot=1 WHERE job=? AND id=?')
+      .run(cleanJob.id, adoptedAfterClean.selectionId)
+  })
+  q.durableCommand(cleanJob.id, {
+    id: randomUUID(),
+    expectedVersion: adoptedAfterClean.controlVersion,
+    action: 'resume',
+  })
+  const workerClaim = q.claim()!
+  let readerReceivedStart: Record<string, unknown> | null = null
+  const fakeReader = spawn(
+    process.execPath,
+    [
+      '-e',
+      `
+const readline = require('node:readline')
+const rl = readline.createInterface({ input: process.stdin })
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  process.stderr.write('START_JSON:' + JSON.stringify(msg) + '\\n')
+  process.stdout.write(JSON.stringify({ done: true, pending: [], snapshot: { records: [], recordScopes: {}, values: [], coverage: { recordScope: 'records', sourceGeneration: ${JSON.stringify(src.generation)}, incompletePages: [], processingComplete: true } } }) + '\\n')
+  process.exit(0)
+})
+`,
+    ],
+    { windowsHide: true },
+  )
+  let fakeStderr = ''
+  fakeReader.stderr!.on('data', (d) => { fakeStderr += String(d) })
+  const workerHandle = startWorker(
+    q,
+    workerClaim,
+    src,
+    async () => async () => { throw Error('unexpected llm call') },
+    fakeReader,
+    () => ({ ok: true as const }),
+  )
+  await workerHandle.finished
+  const startLine = fakeStderr.split(/\r?\n/).find((l) => l.startsWith('START_JSON:'))
+  assert.ok(startLine, `fake reader should have logged start payload (stderr=${fakeStderr})`)
+  readerReceivedStart = JSON.parse(startLine!.slice('START_JSON:'.length)) as Record<string, unknown>
+  assert.equal(readerReceivedStart.adoptedSnapshot, undefined, 'P4R5-3: worker MUST NOT send pre-cleanRestart historicalSnapshot to reader')
+  assert.deepEqual(readerReceivedStart.answers, {}, 'P4R5-3: worker MUST NOT send pre-cleanRestart answers to reader')
+  assert.equal(readerReceivedStart.priorAnswers, undefined, 'P4R5-3: worker MUST NOT send pre-cleanRestart priorAnswers to reader')
+
+  // --- P4R5-6: Omitting expectedConfigRevision MUST be rejected at BOTH Workspace IPC and Connections API ---
+  const idKeepB = randomUUID()
+  const loadBeforeB = (await ws.call('providerConfigLoad', {})) as { config: any; configRevision: number }
+  await ws.call('providerConfigApply', {
+    expectedConfigRevision: loadBeforeB.configRevision,
+    config: {
+      ...loadBeforeB.config,
+      connections: [
+        ...loadBeforeB.config.connections,
+        { id: idKeepB, name: 'Remembered B', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
+      ],
+    },
+    keys: [{ connectionId: idKeepB, key: 'sk-keep-b-p4r5-6', remember: true }],
+    removedKeys: [],
+  })
+  // Attempt stale payload WITHOUT expectedConfigRevision -> MUST reject and keep Remembered B + its keychain secret!
+  await assert.rejects(
+    () =>
+      ws.call('providerConfigApply', {
+        config: loadBeforeB.config,
+        keys: [],
+        removedKeys: [],
+      }),
+    /expectedConfigRevision|invalid|Required/i,
+    'P4R5-6: Workspace providerConfigApply MUST reject omitted expectedConfigRevision',
+  )
+  await assert.rejects(
+    () =>
+      conns.applyProviderConfig({
+        connections: loadBeforeB.config.connections,
+        routes: {},
+        keys: [],
+        removedKeys: [],
+      } as any),
+    (err: Error) => err.message === 'config_conflict',
+    'P4R5-6: Connections.applyProviderConfig MUST reject omitted expectedConfigRevision with config_conflict',
+  )
+  assert.ok(conns.listConnections().some((c) => c.id === idKeepB), 'P4R5-6: Remembered B must survive rejected unrevisioned Apply')
+  assert.equal(store.size, 1, 'P4R5-6: Remembered B keychain credential must remain intact')
+
+  // --- P4R5-7: setPreferences({ ocrModel }) advances configRevision so stale Apply cannot overwrite OCR selection ---
+  await ws.call('setPreferences', { ocrModel: 'surya' })
+  const loadOcr0 = (await ws.call('providerConfigLoad', {})) as { config: any; configRevision: number; ocrModel: string }
+  assert.equal(loadOcr0.ocrModel, 'surya')
+  await ws.call('setPreferences', { ocrModel: 'granite_docling_v2_2b' })
+  assert.ok(
+    conns.getConfigRevision() > loadOcr0.configRevision,
+    'P4R5-7: setPreferences({ ocrModel }) MUST advance shared configRevision',
+  )
+  await assert.rejects(
+    () =>
+      ws.call('providerConfigApply', {
+        expectedConfigRevision: loadOcr0.configRevision,
+        config: loadOcr0.config,
+        ocrModel: 'surya',
+        keys: [],
+        removedKeys: [],
+      }),
+    (err: Error) => err.message === 'config_conflict',
+    'P4R5-7: stale Apply after setPreferences({ ocrModel }) MUST reject with config_conflict',
+  )
+  const loadOcrAfter = (await ws.call('providerConfigLoad', {})) as { ocrModel: string }
+  assert.equal(loadOcrAfter.ocrModel, 'granite_docling_v2_2b', 'P4R5-7: newer OCR preference must be preserved')
+
+  // --- P4R5-8 & P4R5-4: Concurrent Apply + Setup assign with onlyIfUnset:['chat','schema'] vs explicit Use-for-all replaceSeparateReasoning:true ---
+  const connC = await conns.add({ provider: 'ollama', baseUrl: httpServerUrl, model: 'qwen3:32b' })
+  const loadR8 = (await ws.call('providerConfigLoad', {})) as { config: any; configRevision: number }
+  let releaseR8!: () => void
+  const r8Started = new Promise<void>((r) => {
+    delayNextSetPassword = () => {
+      r()
+      return new Promise<void>((done) => { releaseR8 = done })
+    }
+  })
+  const applyR8 = ws.call('providerConfigApply', {
+    expectedConfigRevision: loadR8.configRevision,
+    config: {
+      ...loadR8.config,
+      routes: {
+        interaction: { connectionId: idKeepB, modelId: 'gpt-4.1' },
+        schemaSuggestion: { connectionId: idKeepB, modelId: 'gpt-4.1' },
+      },
+    },
+    extractionRoutes: {
+      fields: { connectionId: idKeepB, modelId: 'gpt-4o-mini' },
+      reasoning: { connectionId: idClaude, modelId: 'sonnet' },
+    },
+    keys: [{ connectionId: idKeepB, key: 'sk-keep-b-r8-rotated', remember: true }],
+    removedKeys: [],
+  })
+  await r8Started
+  // Setup queues automatic assignment while Apply is still writing keychain!
+  const setupAuto = ws.call('assign', {
+    chat: connC.id,
+    schema: connC.id,
+    extract: connC.id,
+    onlyIfUnset: ['chat', 'schema'],
+  })
+  releaseR8()
+  await applyR8
+  await setupAuto
+  const routesR8 = conns.listRoutes()
+  assert.equal(routesR8.interaction?.connectionId, idKeepB, 'P4R5-8: onlyIfUnset MUST preserve concurrently assigned Chat route')
+  assert.equal(routesR8.schemaSuggestion?.connectionId, idKeepB, 'P4R5-8: onlyIfUnset MUST preserve concurrently assigned Schema route')
+  assert.equal(routesR8.reasoning?.connectionId, idClaude, 'P4R5-8: automatic Setup MUST preserve concurrently assigned separate Reasoning route')
+  assert.equal(routesR8.fields?.connectionId, connC.id, 'P4R5-8: Setup updates Fields route')
+
+  // Explicit "Use for all" passes replaceSeparateReasoning: true -> replaces ALL 4 roles including Reasoning!
+  await ws.call('assign', {
+    chat: connC.id,
+    schema: connC.id,
+    extract: connC.id,
+    replaceSeparateReasoning: true,
+  })
+  const routesAll = conns.listRoutes()
+  assert.equal(routesAll.interaction?.connectionId, connC.id, 'P4R5-4: Use for all updates Chat')
+  assert.equal(routesAll.schemaSuggestion?.connectionId, connC.id, 'P4R5-4: Use for all updates Schema')
+  assert.equal(routesAll.fields?.connectionId, connC.id, 'P4R5-4: Use for all updates Fields')
+  assert.equal(routesAll.reasoning?.connectionId, connC.id, 'P4R5-4: Use for all MUST update Reasoning too (not retain previous remote provider)')
+
+  // --- P4R5-9: Historical escaped URLs (%3b vs %3B) succeed on normal resume, confirmedOriginalTarget resume, and load()+validateConfig() while keeping original selection.inputs bytes and rejecting literal ';' ---
+  const idHistEsc = randomUUID()
+  const rawLowerEscUrl = 'https://example.test/tenant%3bblue/v1'
+  const canonicalUpperEscUrl = 'https://example.test/tenant%3Bblue/v1'
+  const histSecret = 'sk-p4r5-9-hist-escaped-key'
+  const profileHash = createHash('sha256').update('p4r5-ws-profile').digest('hex')
+  const rawAcct = connectionKeyringAccountV2(profileHash, {
+    id: idHistEsc,
+    provider: 'openai-compatible',
+    baseUrl: rawLowerEscUrl,
+  })
+  store.set(rawAcct, histSecret)
+  q.write(() => {
+    q.db
+      .prepare(
+        "INSERT INTO connection(profile,id,name,provider,baseUrl,credential,keyBinding,legacyModel,state) VALUES(?,?,?,?,?,?,?,'','active')",
+      )
+      .run(profileHash, idHistEsc, 'Hist Escaped', 'openai-compatible', rawLowerEscUrl, 'remembered', 'v2')
+    q.db
+      .prepare(
+        'INSERT OR REPLACE INTO route(profile,role,connectionId,modelId,contextTokens,maxTokens) VALUES(?,?,?,?,?,?)',
+      )
+      .run(profileHash, 'fields', idHistEsc, 'hist-model', 32_768, 4096)
+    q.db
+      .prepare(
+        'INSERT OR REPLACE INTO route(profile,role,connectionId,modelId,contextTokens,maxTokens) VALUES(?,?,?,?,?,?)',
+      )
+      .run(profileHash, 'reasoning', idHistEsc, 'hist-model', 32_768, 4096)
+  })
+  const histTargetLower: Target = {
+    id: idHistEsc,
+    provider: 'openai-compatible',
+    baseUrl: rawLowerEscUrl,
+    model: 'hist-model',
+    contextTokens: 32_768,
+    maxTokens: 4096,
+    credential: 'remembered',
+  }
+  const histEscJob = q.admit('p4r5-9-hist-esc', {
+    projectId: proj.id,
+    sourceRevisionId: src.id,
+    documentId: src.documentId,
+    schemaRevisionId: catRev.id,
+    selectionId: randomUUID(),
+    strategy: 'CATALOG',
+    mode: 'single',
+    generation: src.generation,
+    sourceName: 'doc.pdf',
+    incompletePages: [],
+    model: 'hist-model',
+    target: histTargetLower,
+    replayKeyVersion: 3,
+    catalogConcurrency: 1,
+    schema: { recordScope: 'records', recordDescription: 'Entries', schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }] },
+    options: { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } },
+  })
+  const origInputsJson = String(
+    (q.db.prepare('SELECT inputs FROM selection WHERE job=? AND id=?').get(histEscJob.id, histEscJob.inputs.selectionId) as { inputs: string }).inputs,
+  )
+  assert.ok(origInputsJson.includes(rawLowerEscUrl))
+  q.command(histEscJob.id, 'PAUSE')
+
+  // 1) load() + validateConfig() succeeds on historical %3b target and emits canonical %3B ModelConfig
+  const loadedHist = await conns.load(histTargetLower, { allowHistoricalTarget: true })
+  assert.equal(loadedHist.apiKey, histSecret)
+  assert.equal(loadedHist.baseUrl, canonicalUpperEscUrl)
+  assert.doesNotThrow(() => validateConfig(loadedHist), 'P4R5-9: loaded ModelConfig for historical %3b target must pass validateConfig')
+
+  // 2) Normal resume succeeds when active route is the same connection (canonicalized %3B vs job's %3b)!
+  await ws.call('resume', { id: histEscJob.id, confirmedUnknown: false })
+  await engine.idle()
+  const afterNormalInputsJson = String(
+    (q.db.prepare('SELECT inputs FROM selection WHERE job=? AND id=?').get(histEscJob.id, histEscJob.inputs.selectionId) as { inputs: string }).inputs,
+  )
+  assert.equal(afterNormalInputsJson, origInputsJson, 'P4R5-9: normal resume MUST preserve original selection.inputs bytes verbatim')
+
+  // 3) Switch active route away -> confirmedOriginalTarget resume ALSO succeeds!
+  await ws.call('assign', { extract: connC.id, replaceSeparateReasoning: true })
+  const headForConfirm = q.get(histEscJob.id)
+  await ws.call('resume', {
+    id: histEscJob.id,
+    confirmedUnknown: false,
+    confirmedOriginalTarget: true,
+    expectedSelectionId: headForConfirm.inputs.selectionId,
+    expectedControlVersion: headForConfirm.controlVersion,
+  })
+  await engine.idle()
+
+  // 4) Literal ';' (distinct path semantics from %3B!) MUST still be rejected with connection_changed!
+  await assert.rejects(
+    () =>
+      conns.load(
+        { ...histTargetLower, baseUrl: 'https://example.test/tenant;blue/v1' },
+        { allowHistoricalTarget: true },
+      ),
+    (err: Error) => err.message === 'connection_changed',
+    'P4R5-9: literal semicolon path MUST NOT match percent-encoded %3B connection',
+  )
 })

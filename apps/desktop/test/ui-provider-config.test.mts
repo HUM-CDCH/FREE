@@ -277,6 +277,7 @@ function makeBaseLoadPayload() {
   }
   return {
     config,
+    configRevision: 0,
     providers: ALL_EIGHT_PROVIDERS,
     deployment: { connections: [], defaultRoute: null },
     extractionListing: {
@@ -522,9 +523,11 @@ test('Desktop <Connections /> mounts Studio ProviderConfigPage over IPC with zer
     }
     if (method === 'providerConfigApply') {
       applyPayload = rec
+      assert.equal(typeof rec.expectedConfigRevision, 'number', 'providerConfigApply must include expectedConfigRevision (P4R5-6)')
       const committed = rec.config as ModelConfig
-      payload = { ...payload, config: committed }
-      return committed as unknown as T
+      const nextRev = (rec.expectedConfigRevision as number) + 1
+      payload = { ...payload, config: committed, configRevision: nextRev }
+      return { config: committed, configRevision: nextRev } as unknown as T
     }
     if (method === 'claudeAuthStatus') {
       return { state: 'authenticated' } as unknown as T
@@ -905,7 +908,11 @@ test('desktopBatchApi wires readSavedMethod, subscribeSavedMethod, and dual-targ
   const openedPayloads: Record<string, unknown>[] = []
   const invoke = async <T,>(method: string, params: object = {}): Promise<T> => {
     if (method === 'providerConfigLoad') return basePayload as unknown as T
-    if (method === 'providerConfigApply') return (params as { config: ModelConfig }).config as unknown as T
+    if (method === 'providerConfigApply') {
+      const rec = params as { config: ModelConfig; expectedConfigRevision?: number }
+      assert.equal(typeof rec.expectedConfigRevision, 'number', 'providerConfigApply must include expectedConfigRevision (P4R5-6)')
+      return { config: rec.config, configRevision: rec.expectedConfigRevision + 1 } as unknown as T
+    }
     if (method === 'openBatchExtraction') {
       openedPayloads.push(params as Record<string, unknown>)
       return { batchExtractionId: BATCH_1, created: true } as unknown as T
@@ -1156,8 +1163,10 @@ test('P4-15 & P4-20: normalizeDesktopBaseUrl preserves stored keys on trailing-s
       return { checkedAt: '2026-12-18T10:00:00Z', status: 'connected', message: 'Connected', catalog: [{ id: 'gpt-5-mini', label: 'gpt-5-mini' }] } as unknown as T
     }
     if (method === 'providerConfigApply') {
-      applyCalls.push(params as Record<string, unknown>)
-      return (params as { config: ModelConfig }).config as unknown as T
+      const rec = params as Record<string, unknown>
+      assert.equal(typeof rec.expectedConfigRevision, 'number', 'providerConfigApply must include expectedConfigRevision (P4R5-6)')
+      applyCalls.push(rec)
+      return { config: (rec as { config: ModelConfig }).config, configRevision: (rec.expectedConfigRevision as number) + 1 } as unknown as T
     }
     if (method === 'claudeAuthStatus' || method === 'codexAuthStatus') {
       return { state: 'authenticated' } as unknown as T
@@ -1787,7 +1796,122 @@ test('P4R3-10 & P4R3-15: idempotent RFC 3986 URL canonicalization and Setup save
     { fields: fieldsA, extract: fieldsA, reasoning: reasoningB, chat: undefined, schema: undefined },
   )
   assert.equal(callsUnsetChat.length, 2)
-  assert.deepEqual(callsUnsetChat[1]!.params, { chat: addedC.id, schema: addedC.id })
+  assert.deepEqual(callsUnsetChat[1]!.params, { chat: addedC.id, schema: addedC.id, onlyIfUnset: ['chat', 'schema'] })
+})
+
+test('P4R5-4 & P4R5-8: SavedConnectionsSection Use for all passes replaceSeparateReasoning: true, while Setup saveAndAssignConnection passes onlyIfUnset without replacing separate Reasoning', async () => {
+  const dom = await setupJsdom()
+  const ipcCalls: Array<{ method: string; params: Record<string, unknown> }> = []
+  ;(dom.win as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
+    invoke: async (_cmd: string, args: { method: string; params?: Record<string, unknown> }) => {
+      ipcCalls.push({ method: args.method, params: args.params ?? {} })
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+
+  const ws = makeWorkspace({
+    connections: [TARGET_FIELDS, TARGET_REASONING, TARGET_ALT],
+    roles: {
+      extract: TARGET_FIELDS,
+      fields: TARGET_FIELDS,
+      reasoning: TARGET_REASONING,
+      chat: TARGET_FIELDS,
+      schema: TARGET_FIELDS,
+    },
+  })
+
+  const root = dom.createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: ws,
+              work: async (_label, op) => {
+                await op()
+                return true
+              },
+              busy: '',
+              error: '',
+              notice: '',
+              connect: () => {},
+            },
+          },
+          React.createElement(SavedConnectionsSection),
+        ),
+      )
+    })
+    await flushTicks(4)
+
+    // P4R5-4: Clicking "Use for all" on local Ollama C while separate Fields A + remote Reasoning B are active
+    // MUST pass replaceSeparateReasoning: true so both Fields and Reasoning switch to C.
+    const ollamaCard = [...dom.container.querySelectorAll('section')].find(
+      s => s.querySelector('h4')?.textContent?.includes('qwen3:8b'),
+    )
+    assert.ok(ollamaCard, 'Expected saved connection card for local Ollama C')
+    const useForAllBtn = [...ollamaCard.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Use for all') as HTMLButtonElement
+    assert.ok(useForAllBtn && !useForAllBtn.disabled)
+    await act(async () => { useForAllBtn.click() })
+    await flushTicks(3)
+    assert.equal(ipcCalls.length, 1)
+    assert.equal(ipcCalls[0]!.method, 'assign')
+    assert.deepEqual(ipcCalls[0]!.params, {
+      chat: CONN_OLLAMA,
+      schema: CONN_OLLAMA,
+      extract: CONN_OLLAMA,
+      replaceSeparateReasoning: true,
+    })
+  } finally {
+    await act(async () => { root.unmount() })
+    dom.cleanup()
+  }
+
+  // P4R5-8: Automatic Setup saveAndAssignConnection marks unset chat/schema with onlyIfUnset (and never sets replaceSeparateReasoning).
+  const callsUnsetBoth: Array<{ method: string; params: Record<string, unknown> }> = []
+  await saveAndAssignConnection(
+    async <T,>(method: string, params: object = {}) => {
+      callsUnsetBoth.push({ method, params: params as Record<string, unknown> })
+      return TARGET_ALT as unknown as T
+    },
+    { provider: 'ollama', model: 'qwen3:8b' },
+    {},
+  )
+  assert.deepEqual(callsUnsetBoth[1], {
+    method: 'assign',
+    params: { extract: CONN_OLLAMA, chat: CONN_OLLAMA, schema: CONN_OLLAMA, onlyIfUnset: ['chat', 'schema'] },
+  })
+
+  const callsOnlyChatUnset: Array<{ method: string; params: Record<string, unknown> }> = []
+  await saveAndAssignConnection(
+    async <T,>(method: string, params: object = {}) => {
+      callsOnlyChatUnset.push({ method, params: params as Record<string, unknown> })
+      return TARGET_ALT as unknown as T
+    },
+    { provider: 'ollama', model: 'qwen3:8b' },
+    { schema: TARGET_FIELDS },
+  )
+  assert.deepEqual(callsOnlyChatUnset[1], {
+    method: 'assign',
+    params: { extract: CONN_OLLAMA, chat: CONN_OLLAMA, onlyIfUnset: ['chat'] },
+  })
+
+  const callsExtractOnly: Array<{ method: string; params: Record<string, unknown> }> = []
+  await saveAndAssignConnection(
+    async <T,>(method: string, params: object = {}) => {
+      callsExtractOnly.push({ method, params: params as Record<string, unknown> })
+      return TARGET_ALT as unknown as T
+    },
+    { provider: 'ollama', model: 'qwen3:8b' },
+    { extract: TARGET_FIELDS, fields: TARGET_FIELDS, reasoning: TARGET_FIELDS, chat: TARGET_FIELDS, schema: TARGET_FIELDS },
+  )
+  assert.deepEqual(callsExtractOnly[1], {
+    method: 'assign',
+    params: { extract: CONN_OLLAMA },
+  })
 })
 
 test('P4R3-16: editor-scope Codex monitor refreshes ALL Codex connections across tab switches and shared-account sign-out', async () => {

@@ -14,6 +14,7 @@ import type {
 import { readExtractionModels, readIngestionModels } from './api'
 import { sendModelKeys } from './modelKeys/modelKeyHandoff'
 import {
+  isModelKeySuppressed,
   modelKeyFor,
   removeModelKey,
   retainModelKeys,
@@ -281,25 +282,33 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
       assertDefaultProviderConfigApiAllowed()
       const state = await putModelConfig(config, signal)
       const dropped = new Set<string>()
+      const savedOk = new Set<string>()
       const failedSaves: string[] = []
       const failedRemoves: string[] = []
       for (const { connectionId, key } of keys) {
         const connection = state.config.connections.find((item) => item.id === connectionId)
         if (connection?.hasKey) {
-          if (!saveModelKey(accountId, connection, key)) {
+          if (saveModelKey(accountId, connection, key)) {
+            savedOk.add(connectionId)
+          } else {
             failedSaves.push(connectionId)
             dropped.add(connectionId)
           }
         }
       }
       for (const id of removedKeys) {
+        if (savedOk.has(id)) continue
         if (!removeModelKey(accountId, id)) {
           failedRemoves.push(id)
         }
         dropped.add(id)
       }
       for (const id of retainModelKeys(accountId, state.config.connections)) {
+        if (savedOk.has(id)) continue
         dropped.add(id)
+        if (isModelKeySuppressed(accountId, id) && !failedRemoves.includes(id) && !failedSaves.includes(id)) {
+          failedRemoves.push(id)
+        }
       }
       void sendModelKeys(accountId, [...dropped])
       if (failedSaves.length > 0 || failedRemoves.length > 0) {

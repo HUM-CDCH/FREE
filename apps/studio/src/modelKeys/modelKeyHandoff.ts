@@ -1,25 +1,50 @@
 import { authenticatedFetch } from '../auth/authenticatedFetch'
-import { storedModelKeys } from './modelKeyStore'
+import * as modelKeyStore from './modelKeyStore'
 
-const pendingRemovals = new Map<string, Set<string>>()
+// Maps accountId -> (connectionId -> editGeneration at which removal was queued).
+const pendingRemovals = new Map<string, Map<string, number>>()
 let activeAccount: string | null = null
 let running: Promise<void> | null = null
 let queued: Promise<void> | null = null
 
-function queueRemovals(accountId: string, removed: Iterable<string>): void {
-  const removals = pendingRemovals.get(accountId) ?? new Set<string>()
-  for (const id of removed) removals.add(id)
-  if (removals.size > 0) pendingRemovals.set(accountId, removals)
+function editGenerationOf(accountId: string, connectionId: string): number {
+  return typeof modelKeyStore.modelKeyEditGeneration === 'function'
+    ? modelKeyStore.modelKeyEditGeneration(accountId, connectionId)
+    : 0
+}
+
+function queueRemovals(
+  accountId: string,
+  removed: Iterable<readonly [string, number]>,
+): void {
+  let removals = pendingRemovals.get(accountId)
+  for (const [id, generation] of removed) {
+    // Requeue/retain a removal only if no newer verified edit has superseded it (P4R5-14).
+    if (editGenerationOf(accountId, id) > generation) continue
+    if (!removals) {
+      removals = new Map<string, number>()
+      pendingRemovals.set(accountId, removals)
+    }
+    const existing = removals.get(id)
+    if (existing === undefined || generation > existing) {
+      removals.set(id, generation)
+    }
+  }
 }
 
 /**
  * Hands this browser's keys for `accountId` to Studio (`PUT /api/model-keys`), with `null` for each removed key.
- * Best effort: resolves even when Studio is unreachable or refuses, and keeps the removals for the next call. A call
- * made while one runs sends once more after it (concurrent callers share that follow-up), so the newest state always
- * arrives.
+ * Best effort: resolves even when Studio is unreachable or refuses, and keeps unsuperseded removals for the next call.
+ * A call made while one runs sends once more after it (concurrent callers share that follow-up), so the newest state
+ * always arrives.
  */
 export function sendModelKeys(accountId: string, removed: readonly string[] = []): Promise<void> {
-  queueRemovals(accountId, removed)
+  if (removed.length > 0) {
+    queueRemovals(
+      accountId,
+      removed.map((id) => [id, editGenerationOf(accountId, id)] as const),
+    )
+  }
   if (!running) {
     running = put(accountId).finally(() => {
       running = null
@@ -34,13 +59,15 @@ export function sendModelKeys(accountId: string, removed: readonly string[] = []
 }
 
 async function put(accountId: string): Promise<void> {
-  const removals = [...(pendingRemovals.get(accountId) ?? [])]
+  const rawRemovals = [...(pendingRemovals.get(accountId)?.entries() ?? [])]
   pendingRemovals.delete(accountId)
-  const removedSet = new Set(removals)
-  const keys: Record<string, ReturnType<typeof storedModelKeys>[string] | null> = Object.fromEntries(
-    removals.map((id) => [id, null]),
+  // Drop any queued removal already superseded by a newer verified edit (e.g. a replacement save).
+  const activeRemovals = rawRemovals.filter(([id, generation]) => editGenerationOf(accountId, id) <= generation)
+  const removedSet = new Set(activeRemovals.map(([id]) => id))
+  const keys: Record<string, ReturnType<typeof modelKeyStore.storedModelKeys>[string] | null> = Object.fromEntries(
+    activeRemovals.map(([id]) => [id, null]),
   )
-  for (const [id, entry] of Object.entries(storedModelKeys(accountId))) {
+  for (const [id, entry] of Object.entries(modelKeyStore.storedModelKeys(accountId))) {
     if (removedSet.has(id)) continue
     keys[id] = entry
   }
@@ -51,9 +78,9 @@ async function put(accountId: string): Promise<void> {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ account: accountId, keys }),
     })
-    if (!response.ok) queueRemovals(accountId, removals)
+    if (!response.ok) queueRemovals(accountId, activeRemovals)
   } catch {
-    queueRemovals(accountId, removals)
+    queueRemovals(accountId, activeRemovals)
   }
 }
 

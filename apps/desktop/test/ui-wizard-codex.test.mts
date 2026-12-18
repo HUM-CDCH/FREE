@@ -274,7 +274,7 @@ test('Connections: controller helpers preserve selection on refresh, pick defaul
   assert.equal(target.id, 'conn-123')
   assert.deepEqual(calls.slice(1), [
     { method: 'addConnection', params: { provider: 'codex-cli', model: 'm1' } },
-    { method: 'assign', params: { extract: 'conn-123', chat: 'conn-123', schema: 'conn-123' } },
+    { method: 'assign', params: { extract: 'conn-123', chat: 'conn-123', schema: 'conn-123', onlyIfUnset: ['chat', 'schema'] } },
   ])
 
   // When chat is already assigned, saveAndAssignConnection preserves chat and assigns extract + unset schema.
@@ -300,7 +300,7 @@ test('Connections: controller helpers preserve selection on refresh, pick defaul
   )
   assert.deepEqual(partialCalls[1], {
     method: 'assign',
-    params: { extract: 'conn-456', schema: 'conn-456' },
+    params: { extract: 'conn-456', schema: 'conn-456', onlyIfUnset: ['schema'] },
   })
 
   // fetchHttpModels discovers models from listModels IPC and falls back cleanly on error.

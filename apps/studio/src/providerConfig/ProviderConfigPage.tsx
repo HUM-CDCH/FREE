@@ -260,25 +260,30 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
       })
       const { config: committed, configRevision: nextRevision, keyPersistenceFailure } = normalizeApplyResult(rawResult)
       if (nextRevision !== undefined) setConfigRevision(nextRevision)
+      const failedSaveSet = new Set(keyPersistenceFailure?.failedSaves ?? [])
+      const persistedKeys =
+        failedSaveSet.size > 0 ? keys.filter((entry) => !failedSaveSet.has(entry.connectionId)) : keys
       setKeyStates((current) =>
         api.readKeyStates
           ? api.readKeyStates()
           : nextKeyStatesAfterApply(
               current,
               committed,
-              keys,
+              persistedKeys,
               removedKeys,
               api.capabilities?.keyPersistence ?? 'browser',
               capabilities?.normalizeBaseUrl,
             ),
       )
-      const failedIds = keyPersistenceFailure
-        ? new Set([...keyPersistenceFailure.failedSaves, ...keyPersistenceFailure.failedRemoves])
-        : undefined
       editor.commit(committed, {
         managedKeys: true,
         ...(useRouteMode ? { extractionRoutes: editor.extractionRoutes } : {}),
-        ...(failedIds && failedIds.size > 0 ? { retainKeyEdits: failedIds } : {}),
+        ...(keyPersistenceFailure
+          ? {
+              retainKeySaves: new Set(keyPersistenceFailure.failedSaves),
+              retainKeyRemovals: new Set(keyPersistenceFailure.failedRemoves),
+            }
+          : {}),
       })
       if (keyPersistenceFailure) {
         setReplacing(new Set(keyPersistenceFailure.failedSaves))
@@ -328,7 +333,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
     })
     editor.discard()
     setReplacing(new Set())
-    setError(null)
+    if (editor.pendingKeyRemovals.size === 0) setError(null)
     if (changed.length > 0) setProbeRequest({ ids: new Set(changed.map(({ id }) => id)) })
   }
 
@@ -497,7 +502,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
           )}
         </div>
         <div className="flex gap-2">
-          <Button variant="secondary" size="md" disabled={!dirty} onClick={discard}>Discard</Button>
+          <Button variant="secondary" size="md" disabled={!editor.hasDraftChanges} onClick={discard}>Discard</Button>
           <Button variant="positive" size="md" disabled={applying || !dirty || blocked} onClick={() => void apply()}>
             {applying ? 'Applying…' : 'Apply'}
           </Button>

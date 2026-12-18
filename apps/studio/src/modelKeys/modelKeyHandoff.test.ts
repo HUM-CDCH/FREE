@@ -2,7 +2,6 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { modelKeysRequestSchema } from '../../shared/modelKeys.contract'
-import { removeModelKey, saveModelKey } from './modelKeyStore'
 
 const request = vi.hoisted(() => vi.fn<(input: string, init?: RequestInit) => Promise<Response>>())
 vi.mock('../auth/authenticatedFetch', () => ({
@@ -18,16 +17,22 @@ const connection = { id: ID, provider: 'openai-compatible', baseUrl: 'https://a.
 let sendModelKeys: typeof import('./modelKeyHandoff').sendModelKeys
 let setModelKeyAccount: typeof import('./modelKeyHandoff').setModelKeyAccount
 let ensureModelKeysSent: typeof import('./modelKeyHandoff').ensureModelKeysSent
+let saveModelKey: typeof import('./modelKeyStore').saveModelKey
+let removeModelKey: typeof import('./modelKeyStore').removeModelKey
+let clearModelKeys: typeof import('./modelKeyStore').clearModelKeys
 
 beforeEach(async () => {
-  // The handoff keeps its pending removals and in-flight request in module state; each test gets a fresh module.
+  // The handoff keeps its pending removals and in-flight request in module state; each test gets a fresh module pair.
   vi.resetModules()
+  ;({ saveModelKey, removeModelKey, clearModelKeys } = await import('./modelKeyStore'))
   ;({ sendModelKeys, setModelKeyAccount, ensureModelKeysSent } = await import('./modelKeyHandoff'))
   request.mockReset()
   request.mockImplementation(async () => Response.json({ accepted: [] }))
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
+  clearModelKeys(ACCOUNT)
   localStorage.clear()
 })
 
@@ -115,6 +120,76 @@ describe('sendModelKeys', () => {
     } finally {
       noopSet.mockRestore()
     }
+  })
+
+  it('P4R5-5: removing a key while storage throws on reads & writes never resurrects the key on later handoffs after storage recovers', async () => {
+    expect(saveModelKey(ACCOUNT, connection, 'sk-key-A')).toBe(true)
+
+    const storageSpy = vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
+      throw new DOMException('Storage temporarily blocked.', 'SecurityError')
+    })
+    try {
+      expect(removeModelKey(ACCOUNT, ID)).toBe(false)
+      await sendModelKeys(ACCOUNT, [ID])
+      expect(request).toHaveBeenCalledOnce()
+      expect(sentBody(0).keys).toEqual({ [ID]: null })
+    } finally {
+      storageSpy.mockRestore()
+    }
+
+    // Storage access recovers with sk-key-A still present on disk; subsequent model operations must NOT resend sk-key-A!
+    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-key-A')
+    setModelKeyAccount(ACCOUNT)
+    await ensureModelKeysSent()
+    expect(request).toHaveBeenCalledOnce()
+  })
+
+  it('P4R5-14: an older failed removal handoff never requeues over a newer verified replacement credential', async () => {
+    expect(saveModelKey(ACCOUNT, connection, 'sk-original')).toBe(true)
+
+    // 1. Remove A while its server handoff request is held in flight.
+    expect(removeModelKey(ACCOUNT, ID)).toBe(true)
+    const removalDeferred = Promise.withResolvers<Response>()
+    request.mockImplementationOnce(() => removalDeferred.promise)
+    const pendingRemovalHandoff = sendModelKeys(ACCOUNT, [ID])
+    expect(request).toHaveBeenCalledOnce()
+    expect(sentBody(0).keys).toEqual({ [ID]: null })
+
+    // 2. While the removal handoff is still pending, save a verified replacement key and start Chat.
+    expect(saveModelKey(ACCOUNT, connection, 'sk-replacement')).toBe(true)
+    const replacementHandoff = sendModelKeys(ACCOUNT, [])
+    setModelKeyAccount(ACCOUNT)
+    const chatHandoff = ensureModelKeysSent()
+    expect(chatHandoff).toBe(replacementHandoff)
+
+    // 3. Fail the original removal request!
+    removalDeferred.resolve(Response.json({ error: { code: 'unexpected_failure' } }, { status: 500 }))
+    await Promise.all([pendingRemovalHandoff, replacementHandoff, chatHandoff])
+
+    // 4. Follow-up handoff MUST send the verified replacement key, NEVER null again!
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(sentBody(1).keys).toEqual({
+      [ID]: { provider: 'openai-compatible', baseUrl: 'https://a.example/v1', key: 'sk-replacement' },
+    })
+  })
+
+  it('P4R5-14: a previously failed queued removal is dropped once a verified replacement key is saved', async () => {
+    expect(saveModelKey(ACCOUNT, connection, 'sk-original')).toBe(true)
+    expect(removeModelKey(ACCOUNT, ID)).toBe(true)
+
+    // Removal handoff fails and remains queued in pendingRemovals.
+    request.mockRejectedValueOnce(new TypeError('Offline'))
+    await sendModelKeys(ACCOUNT, [ID])
+    expect(sentBody(0).keys).toEqual({ [ID]: null })
+
+    // User replaces the key with a verified save before the next handoff.
+    expect(saveModelKey(ACCOUNT, connection, 'sk-replaced-after-offline')).toBe(true)
+    await sendModelKeys(ACCOUNT)
+
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(sentBody(1).keys).toEqual({
+      [ID]: { provider: 'openai-compatible', baseUrl: 'https://a.example/v1', key: 'sk-replaced-after-offline' },
+    })
   })
 })
 

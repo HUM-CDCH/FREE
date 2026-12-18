@@ -3046,3 +3046,305 @@ def test_subprocess_main_post_adoption_answers_round_trip(tmp_path: Path):
     by_field_camel = {v["fieldId"]: v["modelValue"] for v in st_camel["snapshot"]["values"]}
     assert by_field_camel["title"] == "Atlante v2"
     assert by_field_camel["edition"] == "Edition v1"
+
+
+def test_clean_restart_excluded_from_v2_v3_and_legacy_alias_replay_bindings_preserving_v1(tmp_path: Path):
+    """P4R5-10: `cleanRestart` and `cleanRestartAfterVersion` are excluded from v2/v3/legacy-v2-alias bindings while v1 stays verbatim."""
+    reader = _load_reader()
+    target_b = {
+        "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "name": "Model B",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "baseUrl": "https://api.openai.com/v1",
+        "contextTokens": 128_000,
+        "maxTokens": 16_384,
+        "credential": "remembered",
+    }
+    target_c = {
+        "id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        "name": "Model C",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "contextTokens": 200_000,
+        "maxTokens": 64_000,
+        "credential": "remembered",
+    }
+
+    # 1. v3 `_replay_binding` and `_legacy_v2_replay_bindings` exclude `cleanRestart` and `cleanRestartAfterVersion`.
+    v3_plain = _make_catalog_inputs(
+        tmp_path,
+        {1: ["Entry 1: Alpha"]},
+        target=target_b,
+        reasoning_target=target_c,
+        replay_key_version=3,
+    )
+    src_digest = v3_plain["sourceDigest"]
+    v3_clean_restart = {
+        **v3_plain,
+        "cleanRestart": True,
+        "cleanRestartAfterVersion": 2,
+    }
+    v3_after_restart = {
+        **v3_plain,
+        "cleanRestartAfterVersion": 2,
+    }
+    for role in (None, "fields", "reasoning"):
+        expected = reader._replay_binding(v3_plain, src_digest, role=role)
+        assert reader._replay_binding(v3_clean_restart, src_digest, role=role) == expected
+        assert reader._replay_binding(v3_after_restart, src_digest, role=role) == expected
+    for role in ("fields", "reasoning"):
+        expected_aliases = reader._legacy_v2_replay_bindings(v3_plain, src_digest, role)
+        assert reader._legacy_v2_replay_bindings(v3_clean_restart, src_digest, role) == expected_aliases
+        assert reader._legacy_v2_replay_bindings(v3_after_restart, src_digest, role) == expected_aliases
+
+    # 2. v2 `_replay_binding` also excludes `cleanRestart` and `cleanRestartAfterVersion`.
+    v2_plain = _make_catalog_inputs(
+        tmp_path,
+        {1: ["Entry 1: Alpha"]},
+        target=target_b,
+        replay_key_version=2,
+    )
+    v2_clean_restart = {
+        **v2_plain,
+        "cleanRestart": True,
+        "cleanRestartAfterVersion": 2,
+    }
+    for role in (None, "fields", "reasoning"):
+        assert reader._replay_binding(v2_clean_restart, src_digest, role=role) == reader._replay_binding(
+            v2_plain, src_digest, role=role,
+        )
+
+    # 3. v1 (`replayKeyVersion is None`) remains completely unchanged (`digest([inputs, source_digest])`).
+    v1_plain = _make_catalog_inputs(
+        tmp_path,
+        {1: ["Entry 1: Alpha"]},
+        target=target_b,
+        replay_key_version=None,
+    )
+    v1_with_flag = {**v1_plain, "cleanRestart": True, "cleanRestartAfterVersion": 2}
+    assert reader._replay_binding(v1_plain, src_digest) == digest([v1_plain, src_digest])
+    assert reader._replay_binding(v1_with_flag, src_digest) == digest([v1_with_flag, src_digest])
+    assert reader._replay_binding(v1_with_flag, src_digest) != reader._replay_binding(v1_plain, src_digest)
+
+
+def test_clean_restart_catalog_reuses_discovery_after_fields_only_switch(tmp_path: Path):
+    """P4R5-10: Catalog discovery committed under `cleanRestart: true` on B/B is reused with 0 discovery re-billing when switching only Fields B -> C without `cleanRestart`."""
+    reader = _load_reader()
+    target_b = {
+        "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "name": "Connection B",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "contextTokens": 200_000,
+        "maxTokens": 64_000,
+        "credential": "remembered",
+    }
+    target_c = {
+        "id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        "name": "Connection C",
+        "provider": "openai",
+        "model": "gpt-4o",
+        "baseUrl": "https://api.openai.com/v1",
+        "contextTokens": 128_000,
+        "maxTokens": 16_384,
+        "credential": "remembered",
+    }
+    markers_b = {"Entry 1:": "Alpha B", "Entry 2:": "Beta B"}
+    markers_c = {"Entry 1:": "Alpha C", "Entry 2:": "Beta C"}
+
+    # 1. Clean restart on connection B (shared B/B: `reasoningTarget` omitted, `cleanRestart: true`).
+    inputs_clean_bb = {
+        **_make_catalog_inputs(
+            tmp_path,
+            {1: ["Entry 1: Alpha artifact"], 2: ["Entry 2: Beta artifact"]},
+            target=target_b,
+            reasoning_target=None,
+            replay_key_version=3,
+        ),
+        "cleanRestart": True,
+        "cleanRestartAfterVersion": 1,
+    }
+    answers_discovery: dict[str, dict] = {}
+    fresh: set[str] = set()
+    discovery_count = 0
+    st_after_disc = None
+    for _ in range(8):
+        st_after_disc = reader.step(inputs_clean_bb, tmp_path, answers_discovery, None, fresh)
+        assert st_after_disc["done"] is False
+        if not any(req["stage"] == "discovery" for req in st_after_disc["pending"]):
+            break
+        fresh = set()
+        for req in st_after_disc["pending"]:
+            if req["stage"] == "discovery":
+                discovery_count += 1
+                answers_discovery[req["key"]] = _reply_catalog(req, markers_b)
+                fresh.add(req["key"])
+    assert discovery_count >= 1
+    assert st_after_disc is not None and st_after_disc["pending"]
+    assert all(req["stage"] == "entry" for req in st_after_disc["pending"])
+
+    # 2. Pause and switch ONLY Fields B -> C (keeping Reasoning B) without `cleanRestart` (retaining `cleanRestartAfterVersion: 1`).
+    inputs_switch_fields_cb = {
+        **{k: v for k, v in inputs_clean_bb.items() if k != "cleanRestart"},
+        "selectionId": "55555555-5555-4555-8555-555555555555",
+        "target": dict(target_c),
+        "model": target_c["model"],
+        "maxTokens": target_c["maxTokens"],
+        "contextTokens": target_c["contextTokens"],
+        "reasoningTarget": dict(target_b),
+    }
+    assert "cleanRestart" not in inputs_switch_fields_cb
+    assert inputs_switch_fields_cb["cleanRestartAfterVersion"] == 1
+
+    answers_cb: dict[str, dict] = {}
+    fresh = set()
+    emitted_cb: list[dict] = []
+    st_cb = None
+    for _ in range(10):
+        st_cb = reader.step(
+            inputs_switch_fields_cb,
+            tmp_path,
+            answers_cb,
+            None,
+            fresh,
+            prior_answers=answers_discovery,
+        )
+        if st_cb["done"]:
+            break
+        fresh = set()
+        for req in st_cb["pending"]:
+            emitted_cb.append(req)
+            answers_cb[req["key"]] = _reply_catalog(req, markers_c)
+            fresh.add(req["key"])
+    assert st_cb is not None and st_cb["done"] is True
+    assert st_cb["snapshot"]["coverage"]["processingComplete"] is True
+    assert emitted_cb
+    assert not any(r["stage"] == "discovery" or r["role"] == "reasoning" for r in emitted_cb)
+    assert all(r["stage"] == "entry" and r["role"] == "fields" for r in emitted_cb)
+    assert {v["modelValue"] for v in st_cb["snapshot"]["values"]} == {"Alpha C", "Beta C"}
+
+    # 3. Also verify dropping `cleanRestartAfterVersion` as well still yields 0 discovery re-billing.
+    inputs_switch_fields_no_floor = {
+        k: v for k, v in inputs_switch_fields_cb.items() if k != "cleanRestartAfterVersion"
+    }
+    st_no_floor_first = reader.step(
+        inputs_switch_fields_no_floor,
+        tmp_path,
+        {},
+        None,
+        (),
+        prior_answers=answers_discovery,
+    )
+    assert st_no_floor_first["done"] is False
+    assert st_no_floor_first["pending"]
+    assert all(r["stage"] == "entry" and r["role"] == "fields" for r in st_no_floor_first["pending"])
+
+
+def test_clean_restart_article_reuses_fields_after_reasoning_only_switch(tmp_path: Path):
+    """P4R5-10: Article Fields (`record`) committed under `cleanRestart: true` on B/B is reused with 0 Fields re-billing when switching only Reasoning B -> C without `cleanRestart`."""
+    reader = _load_reader()
+    target_b = {
+        "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "name": "Connection B",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "baseUrl": "https://api.openai.com/v1",
+        "contextTokens": 128_000,
+        "maxTokens": 16_384,
+        "credential": "remembered",
+    }
+    target_c = {
+        "id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        "name": "Connection C",
+        "provider": "anthropic",
+        "model": "claude-opus-4-5",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "contextTokens": 200_000,
+        "maxTokens": 64_000,
+        "credential": "remembered",
+    }
+
+    # 1. Clean restart on connection B (shared B/B: `cleanRestart: true`, `cleanRestartAfterVersion: 1`).
+    inputs_clean_bb = {
+        **_make_article_inputs(
+            tmp_path,
+            ["Title: Atlante", "Published in 1595."],
+            target=target_b,
+            reasoning_target=None,
+            replay_key_version=3,
+        ),
+        "cleanRestart": True,
+        "cleanRestartAfterVersion": 1,
+    }
+    st_rec = reader.step(inputs_clean_bb, tmp_path, {}, None, ())
+    assert st_rec["done"] is False
+    assert [r["stage"] for r in st_rec["pending"]] == ["record"]
+    rec_req = st_rec["pending"][0]
+    answers_after_fields = {
+        rec_req["key"]: _reply_article_with_grounding(rec_req, "Atlante B"),
+    }
+    st_ground_pending = reader.step(
+        inputs_clean_bb,
+        tmp_path,
+        dict(answers_after_fields),
+        None,
+        {rec_req["key"]},
+    )
+    assert st_ground_pending["done"] is False
+    assert st_ground_pending["pending"]
+    assert all(r["stage"] == "grounding" for r in st_ground_pending["pending"])
+
+    # 2. Pause and switch ONLY Reasoning B -> C (keeping Fields B) without `cleanRestart`.
+    inputs_switch_reasoning_bc = {
+        **{k: v for k, v in inputs_clean_bb.items() if k != "cleanRestart"},
+        "selectionId": "55555555-5555-4555-8555-555555555555",
+        "reasoningTarget": dict(target_c),
+    }
+    assert "cleanRestart" not in inputs_switch_reasoning_bc
+    assert inputs_switch_reasoning_bc["cleanRestartAfterVersion"] == 1
+
+    answers_bc: dict[str, dict] = {}
+    fresh: set[str] = set()
+    emitted_bc: list[dict] = []
+    st_bc = None
+    for _ in range(10):
+        st_bc = reader.step(
+            inputs_switch_reasoning_bc,
+            tmp_path,
+            answers_bc,
+            None,
+            fresh,
+            prior_answers=answers_after_fields,
+        )
+        if st_bc["done"]:
+            break
+        fresh = set()
+        for req in st_bc["pending"]:
+            emitted_bc.append(req)
+            answers_bc[req["key"]] = _reply_article_with_grounding(req, "SHOULD NOT RE-RUN FIELDS")
+            fresh.add(req["key"])
+    assert st_bc is not None and st_bc["done"] is True
+    assert st_bc["snapshot"]["coverage"]["processingComplete"] is True
+    assert emitted_bc
+    assert not any(r["role"] == "fields" or r["stage"] == "record" for r in emitted_bc)
+    assert all(r["role"] == "reasoning" and r["stage"] == "grounding" for r in emitted_bc)
+    assert st_bc["snapshot"]["records"] == [{"title": "Atlante B"}]
+
+    # 3. Also verify dropping `cleanRestartAfterVersion` as well still yields 0 Fields re-billing.
+    inputs_switch_reasoning_no_floor = {
+        k: v for k, v in inputs_switch_reasoning_bc.items() if k != "cleanRestartAfterVersion"
+    }
+    st_no_floor_first = reader.step(
+        inputs_switch_reasoning_no_floor,
+        tmp_path,
+        {},
+        None,
+        (),
+        prior_answers=answers_after_fields,
+    )
+    assert st_no_floor_first["done"] is False
+    assert st_no_floor_first["pending"]
+    assert all(r["role"] == "reasoning" and r["stage"] == "grounding" for r in st_no_floor_first["pending"])

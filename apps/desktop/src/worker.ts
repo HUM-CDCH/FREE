@@ -212,13 +212,6 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
 
   async function run() {
     if (intent() !== 'RUN') return
-    let answers = job.version && q.selectionAt(id, job.version) === inputs.selectionId
-      ? q.latest(id, job.version)!.answers : {}
-    const selectionRow = q.selection(id, inputs.selectionId)
-    let adoptedSnapshot: Record<string, unknown> | undefined
-    let reprocessValueIds: string[] | undefined
-    let priorAnswers: Packet['answers'] | undefined
-    let postAdoptionAnswers: Packet['answers'] | undefined
     const isCleanRestart = inputs.cleanRestart === true
     const cleanFloor =
       typeof inputs.cleanRestartAfterVersion === 'number' &&
@@ -226,7 +219,23 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
       inputs.cleanRestartAfterVersion > 0
         ? inputs.cleanRestartAfterVersion
         : undefined
-    if (!isCleanRestart && selectionRow && selectionRow.historicalSnapshot !== null && selectionRow.historicalSnapshot > 0) {
+    let answers =
+      job.version > (cleanFloor ?? 0) && q.selectionAt(id, job.version) === inputs.selectionId
+        ? q.latest(id, job.version)!.answers
+        : {}
+    const selectionRow = q.selection(id, inputs.selectionId)
+    let adoptedSnapshot: Record<string, unknown> | undefined
+    let reprocessValueIds: string[] | undefined
+    let priorAnswers: Packet['answers'] | undefined
+    let postAdoptionAnswers: Packet['answers'] | undefined
+    // P4R5-3: Independently enforce cleanRestartAfterVersion on BOTH historical snapshot adoption
+    // AND prior-answer retrieval so pre-restart checkpoints can never be resurrected by the worker.
+    if (
+      !isCleanRestart &&
+      selectionRow &&
+      selectionRow.historicalSnapshot !== null &&
+      selectionRow.historicalSnapshot > (cleanFloor ?? 0)
+    ) {
       const histPacket = q.latest(id, selectionRow.historicalSnapshot)
       if (histPacket) {
         adoptedSnapshot = {

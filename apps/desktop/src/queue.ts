@@ -601,7 +601,29 @@ export class Queue {
       ) {
         throw Error('control_conflict')
       }
-      const snapshot = head.version > 0 ? this.latest(id, head.version)?.snapshot : undefined
+      // P4R5-3: Enforce the cleanRestartAfterVersion boundary during adoption so Change inputs
+      // before the replacement provider produces a checkpoint can NEVER adopt or selectively
+      // reprocess snapshots produced by the previous provider.
+      const stagedRow = this.selection(id, selectionId)
+      const headFloor =
+        typeof head.inputs.cleanRestartAfterVersion === 'number' &&
+        Number.isSafeInteger(head.inputs.cleanRestartAfterVersion) &&
+        head.inputs.cleanRestartAfterVersion > 0
+          ? head.inputs.cleanRestartAfterVersion
+          : 0
+      const stagedFloor =
+        stagedRow &&
+        typeof stagedRow.inputs.cleanRestartAfterVersion === 'number' &&
+        Number.isSafeInteger(stagedRow.inputs.cleanRestartAfterVersion) &&
+        stagedRow.inputs.cleanRestartAfterVersion > 0
+          ? stagedRow.inputs.cleanRestartAfterVersion
+          : 0
+      const cleanFloor = Math.max(headFloor, stagedFloor)
+      const hasPostRestartSnapshot = head.version > cleanFloor
+      if (!hasPostRestartSnapshot && reprocessValueIds.length > 0) {
+        throw Error('selection_invalid')
+      }
+      const snapshot = hasPostRestartSnapshot ? this.latest(id, head.version)?.snapshot : undefined
       const values = (snapshot?.values ?? []).filter(
         value => !(Array.isArray(value.lineage) && value.lineage.includes('native-empty-reconciled')),
       )
@@ -615,7 +637,7 @@ export class Queue {
         if (conflict) throw Error('control_conflict')
       }
       this.db.prepare('UPDATE selection SET historicalSnapshot=?,reprocessValueIds=? WHERE job=? AND id=?')
-        .run(head.version > 0 ? head.version : null, JSON.stringify([...reprocessValueIds]), id, selectionId)
+        .run(hasPostRestartSnapshot ? head.version : null, JSON.stringify([...reprocessValueIds]), id, selectionId)
       this.db.prepare(`UPDATE job SET selection=?,pendingSelection=NULL,generation=generation+1,
         pendingResume=0,state='paused',intent='PAUSE',error=NULL,controlVersion=controlVersion+1
         WHERE id=?`).run(selectionId, id)

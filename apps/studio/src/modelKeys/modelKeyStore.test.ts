@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ModelConnection } from '../../shared/modelConfig.contract'
 import {
   clearModelKeys,
+  isModelKeySuppressed,
   modelKeyFor,
   removeModelKey,
   retainModelKeys,
@@ -26,6 +27,8 @@ const connection: Pick<ModelConnection, 'id' | 'provider' | 'baseUrl'> = {
 
 afterEach(() => {
   vi.restoreAllMocks()
+  clearModelKeys(ACCOUNT)
+  clearModelKeys(OTHER_ACCOUNT)
   localStorage.clear()
 })
 
@@ -177,5 +180,67 @@ describe('model key store', () => {
     } finally {
       noopSet.mockRestore()
     }
+  })
+
+  it('P4R5-5: temporarily inaccessible storage (reads & writes throwing) unconditionally suppresses a removed key until deleted or replaced', () => {
+    const SECOND_ID = '22222222-2222-4222-8222-222222222222'
+    const secondConn = { ...connection, id: SECOND_ID, baseUrl: BASE_B }
+    expect(saveModelKey(ACCOUNT, connection, 'sk-key-A')).toBe(true)
+    expect(saveModelKey(ACCOUNT, secondConn, 'sk-key-B')).toBe(true)
+
+    // Block BOTH reads and writes on window.localStorage.
+    const storageSpy = vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
+      throw new DOMException('Storage is temporarily blocked.', 'SecurityError')
+    })
+    try {
+      expect(removeModelKey(ACCOUNT, ID)).toBe(false)
+      expect(isModelKeySuppressed(ACCOUNT, ID)).toBe(true)
+    } finally {
+      storageSpy.mockRestore()
+    }
+
+    // Storage access recovers with sk-key-A STILL present on disk: A must remain suppressed while B remains readable!
+    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-key-A')
+    expect(modelKeyFor(ACCOUNT, connection)).toBeNull()
+    expect(modelKeyFor(ACCOUNT, secondConn)).toBe('sk-key-B')
+    expect(Object.keys(storedModelKeys(ACCOUNT))).toEqual([SECOND_ID])
+    expect(isModelKeySuppressed(ACCOUNT, ID)).toBe(true)
+
+    // Retrying removal once storage recovers physically deletes A and clears suppression.
+    expect(removeModelKey(ACCOUNT, ID)).toBe(true)
+    expect(isModelKeySuppressed(ACCOUNT, ID)).toBe(false)
+    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).not.toContain('sk-key-A')
+    expect(modelKeyFor(ACCOUNT, secondConn)).toBe('sk-key-B')
+
+    // A verified replacement save also supersedes suppression cleanly.
+    expect(saveModelKey(ACCOUNT, connection, 'sk-key-A2')).toBe(true)
+    const storageSpy2 = vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
+      throw new DOMException('Storage blocked again.', 'SecurityError')
+    })
+    try {
+      expect(removeModelKey(ACCOUNT, ID)).toBe(false)
+    } finally {
+      storageSpy2.mockRestore()
+    }
+    expect(modelKeyFor(ACCOUNT, connection)).toBeNull()
+    expect(saveModelKey(ACCOUNT, connection, 'sk-key-A3')).toBe(true)
+    expect(isModelKeySuppressed(ACCOUNT, ID)).toBe(false)
+    expect(modelKeyFor(ACCOUNT, connection)).toBe('sk-key-A3')
+
+    // Failed clearModelKeys while storage throws suppresses all prior keys until cleared or superseded by a verified save.
+    const storageSpy3 = vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
+      throw new DOMException('Storage blocked on clear.', 'SecurityError')
+    })
+    try {
+      expect(clearModelKeys(ACCOUNT)).toBe(false)
+    } finally {
+      storageSpy3.mockRestore()
+    }
+    expect(storedModelKeys(ACCOUNT)).toEqual({})
+    expect(modelKeyFor(ACCOUNT, connection)).toBeNull()
+    expect(modelKeyFor(ACCOUNT, secondConn)).toBeNull()
+    expect(saveModelKey(ACCOUNT, connection, 'sk-fresh-after-clear')).toBe(true)
+    expect(modelKeyFor(ACCOUNT, connection)).toBe('sk-fresh-after-clear')
+    expect(modelKeyFor(ACCOUNT, secondConn)).toBeNull()
   })
 })

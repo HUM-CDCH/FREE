@@ -854,4 +854,143 @@ describe('ProviderConfigApi fail-closed seam', () => {
       localStorage.clear()
     }
   })
+
+  it('P4R5-12 & P4R5-13: retrying failed managed-key removal submits valid hasKey: true, and failed implicit key removals keep Apply enabled until local deletion succeeds', async () => {
+    setDefaultProviderConfigApiForbidden(false)
+    localStorage.clear()
+    const ACCOUNT = '10000000-0000-4000-8000-000000000202'
+    saveModelKey(ACCOUNT, { id: OPENAI_ID, provider: 'openai', baseUrl: OPENAI_BASE }, 'sk-managed-openai')
+    saveModelKey(ACCOUNT, { id: COMPAT_ID, provider: 'openai-compatible', baseUrl: COMPAT_BASE }, 'sk-compat-implicit')
+
+    const putPayloads: ModelConfig[] = []
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url.endsWith('/api/model_config') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            config: {
+              connections: [OPENAI_CONN, COMPAT_CONN],
+              routes: { interaction: null, schemaSuggestion: null },
+              extractionModels: {},
+              ingestionModels: {},
+              extractionSettings: {},
+            },
+            providers: PROVIDERS,
+            deployment: { connections: [], defaultRoute: null },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/api/model_config') && method === 'PUT') {
+        const parsed = (JSON.parse(String(init?.body ?? '{}')) as { config: ModelConfig }).config
+        putPayloads.push(parsed)
+        // Mirror apps/studio/api/_model_config.ts:59-60 strict hosted managed-provider validation!
+        const invalidManaged = parsed.connections.find((c) => c.provider === 'openai' && !c.hasKey)
+        if (invalidManaged) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 'invalid_model_config',
+                message: 'A hosted provider always uses a key.',
+              },
+            }),
+            { status: 409, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return new Response(JSON.stringify({ config: parsed }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/api/model-keys') && method === 'PUT') {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/api/model_probe')) {
+        return new Response(
+          JSON.stringify({ checkedAt: '2026-12-18T12:00:00Z', status: 'connected', message: 'Connected.', catalog: [] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    const httpApi = createDefaultHttpProviderConfigApi(ACCOUNT)
+    render(
+      <ProviderConfigApiProvider api={httpApi}>
+        <ProviderConfigPage onClose={() => {}} />
+      </ProviderConfigApiProvider>,
+    )
+
+    await screen.findByText('Reading documents')
+    fireEvent.click(screen.getByRole('tab', { name: /Connections/ }))
+    expect(screen.getByText('Key saved in this browser')).toBeInTheDocument()
+
+    // 1. P4R5-12: Remove managed OpenAI key while browser storage silently drops writes.
+    const noopSet1 = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Remove' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(/could not remove an API key/i)
+      expect(screen.getByText('Unsaved changes')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled()
+      // Key is still physically on disk until retry succeeds.
+      expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-managed-openai')
+    } finally {
+      noopSet1.mockRestore()
+    }
+
+    // Retry Apply once storage recovers: MUST send valid hasKey: true for managed OpenAI (no 409!) and physically delete key!
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
+    expect(putPayloads.at(-1)!.connections.find((c) => c.id === OPENAI_ID)?.hasKey).toBe(true)
+    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).not.toContain('sk-managed-openai')
+    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-compat-implicit')
+
+    // 2. P4R5-13 (address change): Change Custom Gateway Base URL (implicit removal) while storage rejects write/remove.
+    fireEvent.click(screen.getByRole('button', { name: /Custom Gateway/ }))
+    const noopSet2 = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    const noopRemove2 = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {})
+    try {
+      fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://other-gateway.example.test/v1' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(/could not remove an API key/i)
+      expect(screen.queryByText('Everything saved')).not.toBeInTheDocument()
+      expect(screen.getByText('Unsaved changes')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled()
+      expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-compat-implicit')
+    } finally {
+      noopSet2.mockRestore()
+      noopRemove2.mockRestore()
+    }
+
+    // Retry Apply -> physically deletes old Custom Gateway key and settles to Everything saved!
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
+    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toBeNull()
+
+    // 3. P4R5-13 (connection delete): Save a fresh key on Custom Gateway, then delete the connection while storage rejects remove.
+    fireEvent.change(screen.getByLabelText(/API key/), { target: { value: 'sk-compat-before-delete' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
+    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-compat-before-delete')
+
+    const noopRemove3 = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {})
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Delete connection' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(/could not remove an API key/i)
+      expect(screen.queryByText('Everything saved')).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled()
+      expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-compat-before-delete')
+    } finally {
+      noopRemove3.mockRestore()
+    }
+
+    // Retry Apply -> physically deletes the removed connection's key from localStorage!
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
+    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toBeNull()
+  })
 })

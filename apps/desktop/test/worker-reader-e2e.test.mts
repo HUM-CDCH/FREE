@@ -11,6 +11,7 @@ import { migrate } from '../src/archive.ts'
 import type { ModelConfig } from '../src/connections.ts'
 import { fieldMeaning } from '../src/durable-helpers.ts'
 import { DurableStore } from '../src/durable.ts'
+import { buildValidatedOptions } from '../src/engine.ts'
 import { validator } from '../src/evidence.ts'
 import { canonicalJson, Queue } from '../src/queue.ts'
 import { Reviews } from '../src/reviews.ts'
@@ -1488,5 +1489,362 @@ test('P4R4-13 E2E: cleanRestart clears historical adoption metadata and prior ch
     finalTitles,
     ['Alpha (Provider B)', 'Beta (Provider B)'],
     `P4R4-13: cleanRestart MUST NOT retain Provider A results (got ${JSON.stringify(finalTitles)})`,
+  )
+})
+
+test('P4R5-10 & P4R5-11 E2E: cleanRestart Catalog discovery reused across Fields-only switch (0 re-billed Reasoning calls) and sparse historical Article Fields reused across Reasoning-only switch (0 re-billed Fields calls)', async (t) => {
+  if (!existsSync(pythonExe)) {
+    t.skip(`Parsing service Python venv not found at ${pythonExe}`)
+    return
+  }
+
+  // --- Part 1 (P4R5-10): Catalog cleanRestart onto B_fields/B_reasoning -> pause after discovery -> switch ONLY Fields B -> C (dropping cleanRestart) -> 0 re-billed Reasoning discovery calls! ---
+  const serverA = await startOpenAiMockServer(t, ({ schema, user }) =>
+    answerCatalogBySchema(
+      schema,
+      user,
+      { 'Entry 1:': 'Alpha (A)', 'Entry 2:': 'Beta (A)' },
+      'Ed A',
+    ),
+  )
+  const serverBFields = await startOpenAiMockServer(t, ({ schema, user }) =>
+    answerCatalogBySchema(
+      schema,
+      user,
+      { 'Entry 1:': 'Alpha (B)', 'Entry 2:': 'Beta (B)' },
+      'Ed B',
+    ),
+  )
+  const serverBReasoning = await startOpenAiMockServer(t, ({ schema, user }) =>
+    answerCatalogBySchema(
+      schema,
+      user,
+      { 'Entry 1:': 'Alpha (B)', 'Entry 2:': 'Beta (B)' },
+      'Ed B',
+    ),
+  )
+  const serverCFields = await startOpenAiMockServer(t, ({ schema, user }) =>
+    answerCatalogBySchema(
+      schema,
+      user,
+      { 'Entry 1:': 'Alpha (C)', 'Entry 2:': 'Beta (C)' },
+      'Ed C',
+    ),
+  )
+
+  const runDirCat = mkdtempSync(join(tmpdir(), 'free-p4r5-10-e2e-'))
+  t.after(() => rmSync(runDirCat, { recursive: true, force: true }))
+  const catDoc = buildMultiPageRunDir(
+    runDirCat,
+    {
+      1: ['Catalog Edition 1924', 'Entry 1: Alpha'],
+      2: ['Entry 2: Beta'],
+    },
+    'catalog-p4r5-10.pdf',
+  )
+
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  migrate(db)
+  const q = new Queue(db)
+  new Reviews(q)
+
+  const projectId = randomUUID()
+  const catSourceId = randomUUID()
+  const catSchemaId = randomUUID()
+  const catSource = {
+    id: catSourceId,
+    documentId: randomUUID(),
+    projectId,
+    sha256: catDoc.sourceSha256,
+    name: 'catalog-p4r5-10.pdf',
+    generation: catDoc.gen,
+    digest: catDoc.digest,
+    info: { incompletePages: [] },
+    runDir: runDirCat,
+    pdf: '',
+  }
+  const makeTarget = (baseUrl: string, model: string): Target => ({
+    id: randomUUID(),
+    provider: 'openai-compatible',
+    baseUrl,
+    model,
+    credential: 'none',
+    contextTokens: 128_000,
+    maxTokens: 8192,
+  })
+  const tgtA = makeTarget(serverA.baseUrl, 'model-a')
+  const tgtBFields = makeTarget(serverBFields.baseUrl, 'model-b-fields')
+  const tgtBReasoning = makeTarget(serverBReasoning.baseUrl, 'model-b-reasoning')
+  const tgtCFields = makeTarget(serverCFields.baseUrl, 'model-c-fields')
+  const cfgOf = (tgt: Target): ModelConfig => ({
+    providerId: 'openai-compatible',
+    id: tgt.model,
+    baseUrl: tgt.baseUrl,
+    contextTokens: tgt.contextTokens,
+    maxTokens: tgt.maxTokens,
+  })
+  const catSchema = {
+    recordScope: 'records' as const,
+    recordDescription: 'Entries',
+    schemaNodes: [
+      { id: 'f-title', name: 'title', type: 'string' as const },
+      { id: 'f-edition', name: 'edition', type: 'string' as const, valueSource: 'document' as const },
+    ],
+  }
+  const catJob = q.admit('p4r5-10-cat', {
+    projectId,
+    sourceRevisionId: catSourceId,
+    schemaRevisionId: catSchemaId,
+    selectionId: randomUUID(),
+    strategy: 'CATALOG',
+    mode: 'single',
+    generation: catDoc.gen,
+    sourceSha256: catDoc.sourceSha256,
+    sourceDigest: catDoc.digest,
+    sourceName: 'catalog-p4r5-10.pdf',
+    incompletePages: [],
+    model: tgtA.model,
+    target: tgtA,
+    catalogConcurrency: 1,
+    replayKeyVersion: 3,
+    schema: catSchema,
+    options: { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } },
+  })
+
+  // Step 1: Complete on Provider A
+  const runA = start(
+    q,
+    q.claim()!,
+    catSource,
+    async () => async (req, signal) => complete(cfgOf(tgtA), req, signal),
+    spawnRealReader(),
+    validator(catSource, q),
+  )
+  await runA.finished
+  assert.equal(q.get(catJob.id).state, 'complete')
+  const verAfterA = q.get(catJob.id).version
+
+  // Step 2: Transition to paused via selective adoption (as after restore), then clean restart onto B_fields / B_reasoning;
+  // pause right when the 1st Fields call starts (AFTER B_reasoning discovery has committed a checkpoint!)
+  const selPausedA = randomUUID()
+  const stagedA = q.stageSelection(catJob.id, q.get(catJob.id).controlVersion, {
+    ...q.get(catJob.id).inputs,
+    selectionId: selPausedA,
+  })
+  const firstValA = q.latest(catJob.id)!.snapshot.values[0] as { id: string }
+  q.adoptSelection(catJob.id, stagedA.controlVersion, selPausedA, [firstValA.id])
+  assert.equal(q.get(catJob.id).state, 'paused')
+  const selCleanB = randomUUID()
+  q.resume(
+    catJob.id,
+    {
+      ...q.get(catJob.id).inputs,
+      selectionId: selCleanB,
+      target: tgtBFields,
+      reasoningTarget: tgtBReasoning,
+      model: tgtBFields.model,
+      replayKeyVersion: 3,
+      cleanRestart: true,
+      cleanRestartAfterVersion: verAfterA,
+    },
+    true,
+    { cleanRestart: true },
+  )
+  let pausedDuringB = false
+  const runB = start(
+    q,
+    q.claim()!,
+    catSource,
+    async (role) => {
+      const activeCfg = role === 'reasoning' ? cfgOf(tgtBReasoning) : cfgOf(tgtBFields)
+      return async (req, signal) => {
+        if (role !== 'reasoning' && !pausedDuringB) {
+          pausedDuringB = true
+          q.command(catJob.id, 'PAUSE')
+        }
+        return complete(activeCfg, req, signal)
+      }
+    },
+    spawnRealReader(),
+    validator(catSource, q),
+  )
+  await runB.finished
+  assert.equal(q.get(catJob.id).state, 'paused', `Expected pause after B discovery, got state=${q.get(catJob.id).state} error=${q.get(catJob.id).error}`)
+  const reasoningHitsAfterB = serverBReasoning.hits.length
+  assert.ok(reasoningHitsAfterB >= 1, 'B_reasoning must have executed discovery before pause')
+  assert.ok(q.get(catJob.id).version > verAfterA, 'B must have committed a discovery checkpoint before pause')
+
+  // Step 3: Change inputs switching ONLY Fields B -> C (drops cleanRestart, preserves cleanRestartAfterVersion!)
+  const headPausedB = q.get(catJob.id)
+  const inputsWithoutCleanFlag = { ...headPausedB.inputs }
+  delete inputsWithoutCleanFlag.cleanRestart
+  const selSwitchC = randomUUID()
+  const stagedC = q.stageSelection(catJob.id, headPausedB.controlVersion, {
+    ...inputsWithoutCleanFlag,
+    selectionId: selSwitchC,
+    target: tgtCFields,
+    reasoningTarget: tgtBReasoning,
+    model: tgtCFields.model,
+    replayKeyVersion: 3,
+    cleanRestartAfterVersion: verAfterA,
+  })
+  const snapB = q.latest(catJob.id)!
+  const bValueIds = snapB.snapshot.values.map((v: any) => v.id)
+  const adoptedC = q.adoptSelection(catJob.id, stagedC.controlVersion, selSwitchC, bValueIds)
+  q.durableCommand(catJob.id, { id: randomUUID(), expectedVersion: adoptedC.controlVersion, action: 'resume' })
+  const runC = start(
+    q,
+    q.claim()!,
+    catSource,
+    async (role) => {
+      const activeCfg = role === 'reasoning' ? cfgOf(tgtBReasoning) : cfgOf(tgtCFields)
+      return async (req, signal) => complete(activeCfg, req, signal)
+    },
+    spawnRealReader(),
+    validator(catSource, q),
+  )
+  await runC.finished
+  assert.equal(q.get(catJob.id).state, 'complete', `Run C failed: ${q.get(catJob.id).error}`)
+  assert.equal(
+    serverBReasoning.hits.length,
+    reasoningHitsAfterB,
+    'P4R5-10 E2E: switching ONLY Fields after cleanRestart MUST reuse B_reasoning discovery (0 re-billed Reasoning calls)!',
+  )
+  assert.ok(serverCFields.hits.length >= 2, 'C_fields must execute fresh entry/document calls')
+  const finalTitlesC = q
+    .latest(catJob.id)!
+    .snapshot.values.filter((v: any) => v.fieldId === 'f-title')
+    .map((v: any) => String(v.modelValue))
+    .sort()
+  assert.deepEqual(finalTitlesC, ['Alpha (C)', 'Beta (C)'], 'P4R5-10 E2E: final titles must come from C_fields (never Provider A)')
+
+  // --- Part 2 (P4R5-11): Sparse historical Article selection -> Reasoning-only switch via buildValidatedOptions -> 0 re-billed Fields calls! ---
+  const runDirArt = mkdtempSync(join(tmpdir(), 'free-p4r5-11-e2e-'))
+  t.after(() => rmSync(runDirArt, { recursive: true, force: true }))
+  const artDoc = buildRealRunDir(runDirArt)
+  const artSourceId = randomUUID()
+  const artSchemaId = randomUUID()
+  const artSource = {
+    id: artSourceId,
+    documentId: randomUUID(),
+    projectId,
+    sha256: artDoc.sourceSha256,
+    name: 'article-p4r5-11.pdf',
+    generation: artDoc.gen,
+    digest: artDoc.digest,
+    info: { incompletePages: [] },
+    runDir: runDirArt,
+    pdf: '',
+  }
+  const artFieldsCalls: string[] = []
+  const artReason1Calls: string[] = []
+  const artReason2Calls: string[] = []
+  const histArtFields = {
+    grounding_overflow: 'windows' as const,
+    reading: 'source_spans' as const,
+    document_overflow: 'batches' as const,
+  }
+  const histArtOpts = {
+    strategy: 'article',
+    article: histArtFields,
+  }
+  const artFieldsTarget = makeTarget('http://127.0.0.1:1/v1', 'art-fields-model')
+  const artReason1Target = makeTarget('http://127.0.0.1:2/v1', 'art-reason-v1')
+  const artReason2Target = makeTarget('http://127.0.0.1:3/v1', 'art-reason-v2')
+  const artJob = q.admit('p4r5-11-art', {
+    projectId,
+    sourceRevisionId: artSourceId,
+    schemaRevisionId: artSchemaId,
+    selectionId: randomUUID(),
+    strategy: 'ARTICLE',
+    mode: 'single',
+    generation: artDoc.gen,
+    sourceSha256: artDoc.sourceSha256,
+    sourceDigest: artDoc.digest,
+    sourceName: 'article-p4r5-11.pdf',
+    incompletePages: [],
+    model: artFieldsTarget.model,
+    target: artFieldsTarget,
+    reasoningTarget: artReason1Target,
+    replayKeyVersion: 3,
+    schema: {
+      recordScope: 'document' as const,
+      recordDescription: 'Article',
+      schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' as const }],
+    },
+    options: histArtOpts,
+  })
+  let pausedBeforeReason1 = false
+  const runArt1 = start(
+    q,
+    q.claim()!,
+    artSource,
+    async (role) => async (req) => {
+      if (role === 'reasoning') {
+        artReason1Calls.push(req.stage)
+        if (!pausedBeforeReason1) {
+          pausedBeforeReason1 = true
+          q.command(artJob.id, 'PAUSE')
+        }
+      } else {
+        artFieldsCalls.push(req.stage)
+      }
+      return { text: answerRealArticleRequest(req, 'Atlante'), inputTokens: 60, outputTokens: 16 }
+    },
+    spawnRealReader(),
+    validator(artSource, q),
+  )
+  await runArt1.finished
+  assert.equal(
+    q.get(artJob.id).state === 'paused' || q.get(artJob.id).state === 'complete',
+    true,
+    `Art run 1 failed: state=${q.get(artJob.id).state} error=${q.get(artJob.id).error}`,
+  )
+  const fieldsCallsAfterArt1 = artFieldsCalls.length
+  assert.ok(fieldsCallsAfterArt1 >= 1, 'Art run 1 must execute at least one Fields call')
+
+  // Compute staged options through the REAL buildValidatedOptions() for a Reasoning-only switch!
+  const nextArtOpts = buildValidatedOptions(
+    'ARTICLE',
+    q.get(artJob.id).inputs.options,
+    { article: histArtFields },
+    null,
+    { contextTokens: 128_000, maxTokens: 8192 },
+  )
+  assert.deepEqual(
+    nextArtOpts,
+    histArtOpts,
+    'P4R5-11 E2E: buildValidatedOptions MUST preserve sparse historical Article options verbatim',
+  )
+  const headArt1 = q.get(artJob.id)
+  const selArt2 = randomUUID()
+  const stagedArt2 = q.stageSelection(artJob.id, headArt1.controlVersion, {
+    ...headArt1.inputs,
+    selectionId: selArt2,
+    reasoningTarget: artReason2Target,
+    options: nextArtOpts,
+  })
+  // Reasoning-only Change Inputs (without selecting Fields values for reprocessing): reuses committed Fields answer!
+  const adoptedArt2 = q.adoptSelection(artJob.id, stagedArt2.controlVersion, selArt2, [])
+  q.durableCommand(artJob.id, { id: randomUUID(), expectedVersion: adoptedArt2.controlVersion, action: 'resume' })
+  const runArt2 = start(
+    q,
+    q.claim()!,
+    artSource,
+    async (role) => async (req) => {
+      if (role === 'reasoning') artReason2Calls.push(req.stage)
+      else artFieldsCalls.push(req.stage)
+      return { text: answerRealArticleRequest(req, 'Atlante'), inputTokens: 60, outputTokens: 16 }
+    },
+    spawnRealReader(),
+    validator(artSource, q),
+  )
+  await runArt2.finished
+  assert.equal(q.get(artJob.id).state, 'complete', `Art run 2 failed: ${q.get(artJob.id).error}`)
+  assert.equal(
+    artFieldsCalls.length,
+    fieldsCallsAfterArt1,
+    `P4R5-11 E2E: Reasoning-only switch on sparse historical Article MUST incur 0 re-billed Fields calls (before=${fieldsCallsAfterArt1}, after=${artFieldsCalls.length}, reason1=${JSON.stringify(artReason1Calls)}, reason2=${JSON.stringify(artReason2Calls)})`,
   )
 })

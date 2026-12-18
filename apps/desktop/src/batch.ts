@@ -468,6 +468,7 @@ export class BatchStore {
     codexAccountFingerprint?: string,
     reasoningConfig?: ModelConfig,
     claudeAccountFingerprint?: string,
+    epochs?: { codexAuthEpoch?: number; claudeAuthEpoch?: number },
   ): OpenBatchResult {
     this.assertProject(input.projectId)
     if (
@@ -691,6 +692,7 @@ export class BatchStore {
       codexAccountFingerprint,
       reasoningConfig,
       claudeAccountFingerprint,
+      epochs,
     )
 
     return batchExtractionOpenResponseSchema.parse({

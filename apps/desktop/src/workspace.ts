@@ -50,6 +50,8 @@ import {
   pinnedTarget,
   providerKindSchema,
   resolveModelLimits,
+  sameCompatBaseUrl,
+  sameCompatTarget,
   sameModelConfig,
   type Connections,
   type ModelConfig,
@@ -260,7 +262,7 @@ const providerConfigApplyParams = z.strictObject({
       reasoning: routeSchema.nullable().optional(),
     })
     .optional(),
-  expectedConfigRevision: z.number().int().min(0).optional(),
+  expectedConfigRevision: z.number().int().min(0),
 })
 const appendProjectChatItemParams = z.strictObject({
   id: uuid.optional(),
@@ -1177,7 +1179,12 @@ export class Workspace {
         'INSERT INTO preference(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value'
       )
       if (nextWizard) upsert.run('setupWizard', JSON.stringify(nextWizard))
-      if (nextOcr) upsert.run('ocrModel', JSON.stringify(nextOcr))
+      if (nextOcr) {
+        upsert.run('ocrModel', JSON.stringify(nextOcr))
+        // P4R5-7: Advance shared configRevision atomically whenever OCR preference changes so a
+        // stale Configure models editor cannot silently overwrite the newer OCR selection.
+        this.connections.bumpConfigRevisionInTx()
+      }
     })
     return this.readPreferences(inventory)
   }
@@ -2286,9 +2293,7 @@ export class Workspace {
             },
             keys: p.keys,
             removedKeys: p.removedKeys,
-            ...(p.expectedConfigRevision !== undefined
-              ? { expectedConfigRevision: p.expectedConfigRevision }
-              : {}),
+            expectedConfigRevision: p.expectedConfigRevision,
             validatePlannedRoutes: plannedRoutes =>
               this.validateExtractionSettingsForRoutes(p.config.extractionSettings, plannedRoutes),
             onCommitInTx: () => {
@@ -2464,6 +2469,7 @@ export class Workspace {
             schema: uuid.nullable().optional(),
             extract: uuid.nullable().optional(),
             replaceSeparateReasoning: z.boolean().optional(),
+            onlyIfUnset: z.array(z.enum(['chat', 'schema', 'extract'])).max(3).optional(),
           })
           .parse(params)
         const rolePatch: Partial<Record<'chat' | 'schema' | 'extract', string | null>> = {}
@@ -2473,6 +2479,7 @@ export class Workspace {
         return connections
           .assignSerialized(rolePatch, {
             replaceSeparateReasoning: p.replaceSeparateReasoning === true,
+            ...(p.onlyIfUnset ? { onlyIfUnset: p.onlyIfUnset } : {}),
             validatePlannedRoutes: plannedRoutes =>
               this.validateExtractionSettingsForRoutes(this.readExtractionSettings(), plannedRoutes),
           })
@@ -2615,14 +2622,43 @@ export class Workspace {
           target: p.target,
           ...(distinctReasoning ? { reasoningTarget: distinctReasoning } : {}),
         }
+        // P4R5-2: Synchronously capture session configs & auth epochs BEFORE the first await
+        // so replacing a session key while Claude verification or keychain load is pending
+        // can never silently admit the batch under the replacement credential!
+        const preCodexEpoch = connections.getCodexAuthEpoch()
+        const preClaudeEpoch = connections.getClaudeAuthEpoch()
+        const preSessionFields = p.target.credential === 'session' ? connections.snapshotConfig(p.target) : undefined
+        if (p.target.credential === 'session' && (!preSessionFields || !preSessionFields.apiKey)) {
+          throw Error('credential_missing')
+        }
+        const preSessionReasoning =
+          distinctReasoning?.credential === 'session' ? connections.snapshotConfig(distinctReasoning) : undefined
+        if (distinctReasoning?.credential === 'session' && (!preSessionReasoning || !preSessionReasoning.apiKey)) {
+          throw Error('credential_missing')
+        }
         const needsClaude = p.target.provider === 'claude-code' || distinctReasoning?.provider === 'claude-code'
+        const needsCodex = p.target.provider === 'codex-cli' || distinctReasoning?.provider === 'codex-cli'
         if (p.target.credential === 'remembered' || distinctReasoning?.credential === 'remembered' || needsClaude) {
           return (async () => {
-            const initialConfig = p.target.credential === 'remembered' ? await connections.load(p.target) : undefined
+            const initialConfig =
+              p.target.credential === 'remembered' ? await connections.load(p.target) : preSessionFields
             const reasoningConfig =
-              distinctReasoning?.credential === 'remembered' ? await connections.load(distinctReasoning) : undefined
+              distinctReasoning?.credential === 'remembered'
+                ? await connections.load(distinctReasoning)
+                : preSessionReasoning
+            if (needsClaude && connections.getClaudeAuthEpoch() !== preClaudeEpoch) throw Error('connection_changed')
             const claudeFp = needsClaude ? await this.resolveClaudeAccountFingerprint() : undefined
+            const effectiveClaudeEpoch = needsClaude ? connections.getClaudeAuthEpoch() : preClaudeEpoch
             this.consent(p.target, p.reasoningTarget)
+            if (needsCodex && connections.getCodexAuthEpoch() !== preCodexEpoch) throw Error('connection_changed')
+            if (preSessionFields) {
+              const liveSessF = connections.snapshotConfig(p.target)
+              if (!liveSessF || !sameModelConfig(liveSessF, preSessionFields)) throw Error('connection_changed')
+            }
+            if (distinctReasoning && preSessionReasoning) {
+              const liveSessR = connections.snapshotConfig(distinctReasoning)
+              if (!liveSessR || !sameModelConfig(liveSessR, preSessionReasoning)) throw Error('connection_changed')
+            }
             if (pin) {
               this.validateExtractPinAfterLoad(pin, p.target, distinctReasoning, initialConfig, reasoningConfig, claudeFp)
             }
@@ -2632,13 +2668,21 @@ export class Workspace {
               pin?.codexAccountFingerprint,
               reasoningConfig,
               claudeFp ?? pin?.claudeAccountFingerprint,
+              { codexAuthEpoch: preCodexEpoch, claudeAuthEpoch: effectiveClaudeEpoch },
             )
           })()
         }
         if (pin) {
-          this.validateExtractPinAfterLoad(pin, p.target, distinctReasoning, undefined, undefined, undefined)
+          this.validateExtractPinAfterLoad(pin, p.target, distinctReasoning, preSessionFields, preSessionReasoning, undefined)
         }
-        return this.batches.openBatchExtraction(batchInput, undefined, pin?.codexAccountFingerprint)
+        return this.batches.openBatchExtraction(
+          batchInput,
+          preSessionFields,
+          pin?.codexAccountFingerprint,
+          preSessionReasoning,
+          undefined,
+          { codexAuthEpoch: preCodexEpoch, claudeAuthEpoch: preClaudeEpoch },
+        )
       }
       case 'exportBatch': {
         const p = exportBatchParams.parse(params)
@@ -2706,16 +2750,45 @@ export class Workspace {
             } catch { /* Engine.admit validates schemaId */ }
           }
         }
+        // P4R5-2: Synchronously capture session configs & auth epochs BEFORE the first await
+        // so replacing a session key while Claude verification or keychain load is pending
+        // can never silently admit the job under the replacement credential!
+        const preCodexEpoch = connections.getCodexAuthEpoch()
+        const preClaudeEpoch = connections.getClaudeAuthEpoch()
+        const preSessionFields = target.credential === 'session' ? connections.snapshotConfig(target) : undefined
+        if (target.credential === 'session' && (!preSessionFields || !preSessionFields.apiKey)) {
+          throw Error('credential_missing')
+        }
+        const preSessionReasoning =
+          distinctReasoning?.credential === 'session' ? connections.snapshotConfig(distinctReasoning) : undefined
+        if (distinctReasoning?.credential === 'session' && (!preSessionReasoning || !preSessionReasoning.apiKey)) {
+          throw Error('credential_missing')
+        }
         const needsClaude = target.provider === 'claude-code' || distinctReasoning?.provider === 'claude-code'
+        const needsCodex = target.provider === 'codex-cli' || distinctReasoning?.provider === 'codex-cli'
         if (target.credential === 'remembered' || distinctReasoning?.credential === 'remembered' || needsClaude) {
           return (async () => {
             // Never swallow keychain load failures: admitting an unpinned remembered-key job would
             // let a replacement credential be adopted silently once another queued job finishes.
-            const initialConfig = target.credential === 'remembered' ? await connections.load(target) : undefined
+            const initialConfig =
+              target.credential === 'remembered' ? await connections.load(target) : preSessionFields
             const reasoningConfig =
-              distinctReasoning?.credential === 'remembered' ? await connections.load(distinctReasoning) : undefined
+              distinctReasoning?.credential === 'remembered'
+                ? await connections.load(distinctReasoning)
+                : preSessionReasoning
+            if (needsClaude && connections.getClaudeAuthEpoch() !== preClaudeEpoch) throw Error('connection_changed')
             const claudeFp = needsClaude ? await this.resolveClaudeAccountFingerprint() : undefined
+            const effectiveClaudeEpoch = needsClaude ? connections.getClaudeAuthEpoch() : preClaudeEpoch
             this.consent(admitInput.target, admitInput.reasoningTarget)
+            if (needsCodex && connections.getCodexAuthEpoch() !== preCodexEpoch) throw Error('connection_changed')
+            if (preSessionFields) {
+              const liveSessF = connections.snapshotConfig(target)
+              if (!liveSessF || !sameModelConfig(liveSessF, preSessionFields)) throw Error('connection_changed')
+            }
+            if (distinctReasoning && preSessionReasoning) {
+              const liveSessR = connections.snapshotConfig(distinctReasoning)
+              if (!liveSessR || !sameModelConfig(liveSessR, preSessionReasoning)) throw Error('connection_changed')
+            }
             if (pin) {
               this.validateExtractPinAfterLoad(pin, target, distinctReasoning, initialConfig, reasoningConfig, claudeFp)
             }
@@ -2726,14 +2799,24 @@ export class Workspace {
                 pin?.codexAccountFingerprint,
                 reasoningConfig,
                 claudeFp ?? pin?.claudeAccountFingerprint,
+                { codexAuthEpoch: preCodexEpoch, claudeAuthEpoch: effectiveClaudeEpoch },
               )
               .map(job => job.id)
           })()
         }
         if (pin) {
-          this.validateExtractPinAfterLoad(pin, target, distinctReasoning, undefined, undefined, undefined)
+          this.validateExtractPinAfterLoad(pin, target, distinctReasoning, preSessionFields, preSessionReasoning, undefined)
         }
-        return engine.admit(reqWithSettings, undefined, pin?.codexAccountFingerprint).map(job => job.id)
+        return engine
+          .admit(
+            reqWithSettings,
+            preSessionFields,
+            pin?.codexAccountFingerprint,
+            preSessionReasoning,
+            undefined,
+            { codexAuthEpoch: preCodexEpoch, claudeAuthEpoch: preClaudeEpoch },
+          )
+          .map(job => job.id)
       }
       case 'control': {
         const p = byId.extend({ intent: z.enum(['PAUSE', 'STOP']) }).parse(params)
@@ -2795,14 +2878,19 @@ export class Workspace {
           }
           const currentFields = connections.effectiveRouteTarget('fields')
           const currentReasoning = connections.effectiveRouteTarget('reasoning')
-          const fieldsMatchesLive = Boolean(currentFields && jobFields && isDeepStrictEqual(currentFields, jobFields))
+          const fieldsMatchesLive = sameCompatTarget(currentFields, jobFields)
           const reasoningMatchesLive = jobReasoning
-            ? Boolean(currentReasoning && isDeepStrictEqual(currentReasoning, jobReasoning))
-            : !currentReasoning || isDeepStrictEqual(currentReasoning, currentFields)
+            ? sameCompatTarget(currentReasoning, jobReasoning)
+            : !currentReasoning || sameCompatTarget(currentReasoning, currentFields)
           const activeConnMatch = (t: Target | undefined) => {
             if (!t) return false
             return connections.listConnections().some(
-              c => c.state === 'active' && c.id === t.id && c.provider === t.provider && c.baseUrl === t.baseUrl && c.credential === t.credential,
+              c =>
+                c.state === 'active' &&
+                c.id === t.id &&
+                c.provider === t.provider &&
+                sameCompatBaseUrl(c.provider, c.baseUrl, t.baseUrl) &&
+                c.credential === t.credential,
             )
           }
           if (!fieldsMatchesLive || !reasoningMatchesLive) {
@@ -2814,37 +2902,68 @@ export class Workspace {
           if (!jobFields) throw Error('connection_changed')
           return {
             fields: jobFields,
-            reasoning: jobReasoning && !isDeepStrictEqual(jobReasoning, jobFields) ? jobReasoning : undefined,
+            reasoning: jobReasoning && !sameCompatTarget(jobReasoning, jobFields) ? jobReasoning : undefined,
             historical: !fieldsMatchesLive || !reasoningMatchesLive,
             selectionId: job.inputs.selectionId,
             controlVersion: job.controlVersion,
           }
         }
         const effective = checkResumeTargets()
+        const preCodexEpoch = connections.getCodexAuthEpoch()
+        const preClaudeEpoch = connections.getClaudeAuthEpoch()
+        const loadOpts = { allowHistoricalTarget: effective.historical }
+        const preSessionFields =
+          effective.fields.credential === 'session'
+            ? connections.snapshotConfig(effective.fields, loadOpts)
+            : undefined
+        if (effective.fields.credential === 'session' && (!preSessionFields || !preSessionFields.apiKey)) {
+          throw Error('credential_missing')
+        }
+        const preSessionReasoning =
+          effective.reasoning?.credential === 'session'
+            ? connections.snapshotConfig(effective.reasoning, loadOpts)
+            : undefined
+        if (effective.reasoning?.credential === 'session' && (!preSessionReasoning || !preSessionReasoning.apiKey)) {
+          throw Error('credential_missing')
+        }
         const resumeOpts = {
           expectedSelectionId: p.expectedSelectionId ?? effective.selectionId,
           expectedControlVersion: p.expectedControlVersion ?? effective.controlVersion,
+          codexAuthEpoch: preCodexEpoch,
+          claudeAuthEpoch: preClaudeEpoch,
           ...(p.cleanRestart ? { cleanRestart: true } : {}),
         }
         const needsClaude =
           effective.fields.provider === 'claude-code' || effective.reasoning?.provider === 'claude-code'
+        const needsCodex =
+          effective.fields.provider === 'codex-cli' || effective.reasoning?.provider === 'codex-cli'
         if (
           effective.fields.credential === 'remembered' ||
           effective.reasoning?.credential === 'remembered' ||
           needsClaude
         ) {
           return (async () => {
-            const loadOpts = { allowHistoricalTarget: effective.historical }
             const initialConfig =
               effective.fields.credential === 'remembered'
                 ? await connections.load(effective.fields, loadOpts)
-                : undefined
+                : preSessionFields
             const reasoningConfig =
               effective.reasoning?.credential === 'remembered'
                 ? await connections.load(effective.reasoning, loadOpts)
-                : undefined
+                : preSessionReasoning
+            if (needsClaude && connections.getClaudeAuthEpoch() !== preClaudeEpoch) throw Error('connection_changed')
             const claudeFp = needsClaude ? await this.resolveClaudeAccountFingerprint() : undefined
+            const effectiveClaudeEpoch = needsClaude ? connections.getClaudeAuthEpoch() : preClaudeEpoch
             checkResumeTargets(effective.selectionId, effective.controlVersion)
+            if (needsCodex && connections.getCodexAuthEpoch() !== preCodexEpoch) throw Error('connection_changed')
+            if (preSessionFields) {
+              const liveSessF = connections.snapshotConfig(effective.fields, loadOpts)
+              if (!liveSessF || !sameModelConfig(liveSessF, preSessionFields)) throw Error('connection_changed')
+            }
+            if (effective.reasoning && preSessionReasoning) {
+              const liveSessR = connections.snapshotConfig(effective.reasoning, loadOpts)
+              if (!liveSessR || !sameModelConfig(liveSessR, preSessionReasoning)) throw Error('connection_changed')
+            }
             return engine.resume(
               p.id,
               p.confirmedUnknown,
@@ -2853,11 +2972,20 @@ export class Workspace {
               p.reasoningTarget,
               reasoningConfig,
               claudeFp,
-              resumeOpts,
+              { ...resumeOpts, claudeAuthEpoch: effectiveClaudeEpoch },
             )
           })()
         }
-        return engine.resume(p.id, p.confirmedUnknown, p.target, undefined, p.reasoningTarget, undefined, undefined, resumeOpts)
+        return engine.resume(
+          p.id,
+          p.confirmedUnknown,
+          p.target,
+          preSessionFields,
+          p.reasoningTarget,
+          preSessionReasoning,
+          undefined,
+          resumeOpts,
+        )
       }
       case 'resumeBatch': {
         const p = resumeBatchParams.parse(params)
@@ -2872,7 +3000,12 @@ export class Workspace {
         const activeConnMatch = (t: Target | undefined) => {
           if (!t) return false
           return connections.listConnections().some(
-            c => c.state === 'active' && c.id === t.id && c.provider === t.provider && c.baseUrl === t.baseUrl && c.credential === t.credential,
+            c =>
+              c.state === 'active' &&
+              c.id === t.id &&
+              c.provider === t.provider &&
+              sameCompatBaseUrl(c.provider, c.baseUrl, t.baseUrl) &&
+              c.credential === t.credential,
           )
         }
         const resolveJobAndDoc = (
@@ -2955,10 +3088,10 @@ export class Workspace {
           }
           const currentFields = connections.effectiveRouteTarget('fields')
           const currentReasoning = connections.effectiveRouteTarget('reasoning')
-          const fieldsMatchesLive = Boolean(currentFields && jobFields && isDeepStrictEqual(currentFields, jobFields))
+          const fieldsMatchesLive = sameCompatTarget(currentFields, jobFields)
           const reasoningMatchesLive = jobReasoning
-            ? Boolean(currentReasoning && isDeepStrictEqual(currentReasoning, jobReasoning))
-            : !currentReasoning || isDeepStrictEqual(currentReasoning, currentFields)
+            ? sameCompatTarget(currentReasoning, jobReasoning)
+            : !currentReasoning || sameCompatTarget(currentReasoning, currentFields)
           if (!fieldsMatchesLive || !reasoningMatchesLive) {
             const bothActive = activeConnMatch(jobFields) && (!jobReasoning || activeConnMatch(jobReasoning))
             if (!bothActive || item.confirmedOriginalTarget !== true) {
@@ -2968,7 +3101,7 @@ export class Workspace {
           if (!jobFields) throw Error('connection_changed')
           return {
             fields: jobFields,
-            reasoning: jobReasoning && !isDeepStrictEqual(jobReasoning, jobFields) ? jobReasoning : undefined,
+            reasoning: jobReasoning && !sameCompatTarget(jobReasoning, jobFields) ? jobReasoning : undefined,
             historical: !fieldsMatchesLive || !reasoningMatchesLive,
             selectionId: job.inputs.selectionId,
             controlVersion: job.controlVersion,
@@ -3028,7 +3161,7 @@ export class Workspace {
             if (existing) {
               if (
                 existing.provider !== identity.provider ||
-                existing.baseUrl !== identity.baseUrl ||
+                !sameCompatBaseUrl(existing.provider, existing.baseUrl, identity.baseUrl) ||
                 existing.credential !== identity.credential ||
                 existing.apiKey !== identity.apiKey
               ) {
@@ -3071,6 +3204,8 @@ export class Workspace {
               batchConnError.set(t.id, error)
             }
           }
+          const batchCodexEpoch = connections.getCodexAuthEpoch()
+          const preBatchClaudeEpoch = connections.getClaudeAuthEpoch()
           for (const entry of prepared) {
             if (entry.kind !== 'ready') continue
             captureSyncConnCredential(entry.effective.fields, entry.effective.historical)
@@ -3086,13 +3221,12 @@ export class Workspace {
             }
           }
 
-          // Resolve ONE shared batch-level auth context up front before resuming ANY member (P4R2-4).
+          // Resolve ONE shared batch-level auth context up front before resuming ANY member (P4R2-4, P4R5-2).
           const anyClaude = prepared.some(
             e =>
               e.kind === 'ready' &&
               (e.effective.fields.provider === 'claude-code' || e.effective.reasoning?.provider === 'claude-code'),
           )
-          const batchCodexEpoch = connections.getCodexAuthEpoch()
           const sharedCodexAccountPin: { fingerprint?: string } = {}
           let batchClaudeFp: string | undefined
           let batchClaudeEpoch: number | undefined
@@ -3100,6 +3234,9 @@ export class Workspace {
           let sharedClaudeAccountPin: { fingerprint?: string } | undefined
           if (anyClaude) {
             try {
+              if (connections.getClaudeAuthEpoch() !== preBatchClaudeEpoch) {
+                throw Error('connection_changed')
+              }
               batchClaudeFp = await this.resolveClaudeAccountFingerprint()
               batchClaudeEpoch = connections.getClaudeAuthEpoch()
               sharedClaudeAccountPin = { fingerprint: batchClaudeFp }
@@ -3120,7 +3257,7 @@ export class Workspace {
               const fresh = await connections.load(t, loadOpts)
               if (
                 fresh.providerId !== pinned.provider ||
-                fresh.baseUrl !== pinned.baseUrl ||
+                !sameCompatBaseUrl(fresh.providerId, fresh.baseUrl, pinned.baseUrl) ||
                 fresh.apiKey !== pinned.apiKey
               ) {
                 throw Error('connection_changed')
@@ -3133,14 +3270,14 @@ export class Workspace {
                 !snap ||
                 !snap.apiKey ||
                 snap.providerId !== pinned.provider ||
-                snap.baseUrl !== pinned.baseUrl ||
+                !sameCompatBaseUrl(snap.providerId, snap.baseUrl, pinned.baseUrl) ||
                 snap.apiKey !== pinned.apiKey
               ) {
                 throw Error('connection_changed')
               }
               return snap
             }
-            if (t.provider !== pinned.provider || t.baseUrl !== pinned.baseUrl) {
+            if (t.provider !== pinned.provider || !sameCompatBaseUrl(t.provider, t.baseUrl, pinned.baseUrl)) {
               throw Error('connection_changed')
             }
             return undefined
@@ -3264,8 +3401,8 @@ export class Workspace {
           const jobFields = normalizeLegacyTarget(job.inputs.target)
           const jobReasoning = normalizeLegacyTarget(job.inputs.reasoningTarget)
           if (p.target || p.reasoningTarget) {
-            if (p.target && !isDeepStrictEqual(p.target, jobFields)) throw Error('invalid_request')
-            if (p.reasoningTarget && !isDeepStrictEqual(p.reasoningTarget, jobReasoning)) {
+            if (p.target && !sameCompatTarget(p.target, jobFields)) throw Error('invalid_request')
+            if (p.reasoningTarget && !sameCompatTarget(p.reasoningTarget, jobReasoning)) {
               throw Error('invalid_request')
             }
             const effectiveFields = p.target ?? jobFields
@@ -3273,21 +3410,26 @@ export class Workspace {
             const effectiveReasoning = p.reasoningTarget ?? jobReasoning
             this.consent(effectiveFields, effectiveReasoning)
             const distinct =
-              effectiveReasoning && !isDeepStrictEqual(effectiveReasoning, effectiveFields)
+              effectiveReasoning && !sameCompatTarget(effectiveReasoning, effectiveFields)
                 ? effectiveReasoning
                 : undefined
             return { fields: effectiveFields, reasoning: distinct, historical: false, selectionId: job.inputs.selectionId }
           }
           const currentFields = connections.effectiveRouteTarget('fields')
           const currentReasoning = connections.effectiveRouteTarget('reasoning')
-          const fieldsMatchesLive = Boolean(currentFields && jobFields && isDeepStrictEqual(currentFields, jobFields))
+          const fieldsMatchesLive = sameCompatTarget(currentFields, jobFields)
           const reasoningMatchesLive = jobReasoning
-            ? Boolean(currentReasoning && isDeepStrictEqual(currentReasoning, jobReasoning))
-            : !currentReasoning || isDeepStrictEqual(currentReasoning, currentFields)
+            ? sameCompatTarget(currentReasoning, jobReasoning)
+            : !currentReasoning || sameCompatTarget(currentReasoning, currentFields)
           const activeConnMatch = (t: Target | undefined) => {
             if (!t) return false
             return connections.listConnections().some(
-              c => c.state === 'active' && c.id === t.id && c.provider === t.provider && c.baseUrl === t.baseUrl && c.credential === t.credential,
+              c =>
+                c.state === 'active' &&
+                c.id === t.id &&
+                c.provider === t.provider &&
+                sameCompatBaseUrl(c.provider, c.baseUrl, t.baseUrl) &&
+                c.credential === t.credential,
             )
           }
           if (!fieldsMatchesLive || !reasoningMatchesLive) {
@@ -3299,31 +3441,60 @@ export class Workspace {
           if (!jobFields) throw Error('connection_changed')
           return {
             fields: jobFields,
-            reasoning: jobReasoning && !isDeepStrictEqual(jobReasoning, jobFields) ? jobReasoning : undefined,
+            reasoning: jobReasoning && !sameCompatTarget(jobReasoning, jobFields) ? jobReasoning : undefined,
             historical: !fieldsMatchesLive || !reasoningMatchesLive,
             selectionId: job.inputs.selectionId,
           }
         }
         const effective = checkResumeTargets()
+        const preCodexEpoch = connections.getCodexAuthEpoch()
+        const preClaudeEpoch = connections.getClaudeAuthEpoch()
+        const loadOpts = { allowHistoricalTarget: effective.historical }
+        const preSessionFields =
+          effective.fields.credential === 'session'
+            ? connections.snapshotConfig(effective.fields, loadOpts)
+            : undefined
+        if (effective.fields.credential === 'session' && (!preSessionFields || !preSessionFields.apiKey)) {
+          throw Error('credential_missing')
+        }
+        const preSessionReasoning =
+          effective.reasoning?.credential === 'session'
+            ? connections.snapshotConfig(effective.reasoning, loadOpts)
+            : undefined
+        if (effective.reasoning?.credential === 'session' && (!preSessionReasoning || !preSessionReasoning.apiKey)) {
+          throw Error('credential_missing')
+        }
         const needsClaude =
           effective.fields.provider === 'claude-code' || effective.reasoning?.provider === 'claude-code'
+        const needsCodex =
+          effective.fields.provider === 'codex-cli' || effective.reasoning?.provider === 'codex-cli'
         if (
           effective.fields.credential === 'remembered' ||
           effective.reasoning?.credential === 'remembered' ||
           needsClaude
         ) {
           return (async () => {
-            const loadOpts = { allowHistoricalTarget: effective.historical }
             const initialConfig =
               effective.fields.credential === 'remembered'
                 ? await connections.load(effective.fields, loadOpts)
-                : undefined
+                : preSessionFields
             const reasoningConfig =
               effective.reasoning?.credential === 'remembered'
                 ? await connections.load(effective.reasoning, loadOpts)
-                : undefined
+                : preSessionReasoning
+            if (needsClaude && connections.getClaudeAuthEpoch() !== preClaudeEpoch) throw Error('connection_changed')
             const claudeFp = needsClaude ? await this.resolveClaudeAccountFingerprint() : undefined
+            const effectiveClaudeEpoch = needsClaude ? connections.getClaudeAuthEpoch() : preClaudeEpoch
             checkResumeTargets(effective.selectionId)
+            if (needsCodex && connections.getCodexAuthEpoch() !== preCodexEpoch) throw Error('connection_changed')
+            if (preSessionFields) {
+              const liveSessF = connections.snapshotConfig(effective.fields, loadOpts)
+              if (!liveSessF || !sameModelConfig(liveSessF, preSessionFields)) throw Error('connection_changed')
+            }
+            if (effective.reasoning && preSessionReasoning) {
+              const liveSessR = connections.snapshotConfig(effective.reasoning, loadOpts)
+              if (!liveSessR || !sameModelConfig(liveSessR, preSessionReasoning)) throw Error('connection_changed')
+            }
             return engine.durableCommand(p.id, cmd, {
               confirmedUnknown: p.confirmedUnknown,
               effectiveTarget: effective.fields,
@@ -3331,13 +3502,19 @@ export class Workspace {
               reasoningTarget: effective.reasoning,
               reasoningConfig,
               claudeAccountFingerprint: claudeFp,
+              codexAuthEpoch: preCodexEpoch,
+              claudeAuthEpoch: effectiveClaudeEpoch,
             })
           })()
         }
         return engine.durableCommand(p.id, cmd, {
           confirmedUnknown: p.confirmedUnknown,
           effectiveTarget: effective.fields,
+          initialConfig: preSessionFields,
           reasoningTarget: effective.reasoning,
+          reasoningConfig: preSessionReasoning,
+          codexAuthEpoch: preCodexEpoch,
+          claudeAuthEpoch: preClaudeEpoch,
         })
       }
       case 'durableSaveSelection': {
@@ -3386,7 +3563,12 @@ export class Workspace {
               return match
             }
             const conn = connections.listConnections().find(
-              c => c.state === 'active' && c.id === raw.id && c.provider === raw.provider && c.baseUrl === raw.baseUrl && c.credential === raw.credential,
+              c =>
+                c.state === 'active' &&
+                c.id === raw.id &&
+                c.provider === raw.provider &&
+                sameCompatBaseUrl(c.provider, c.baseUrl, raw.baseUrl) &&
+                c.credential === raw.credential,
             )
             if (!conn) throw Error('connection_changed')
             if (!isValidModelId(conn.provider, raw.model)) throw Error('selection_invalid')

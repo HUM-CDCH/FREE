@@ -228,7 +228,13 @@ export function buildValidatedOptions(
         entry_version: rawUnified.entry_version ?? prevEntryVersion ?? 13,
       })
       if (!parsed.success) throw Error('selection_invalid')
-      base = { strategy: 'catalog', unified: canonicalUnified(parsed.data) }
+      const nextCanonical = canonicalUnified(parsed.data)
+      const prevParsed = prevUnified ? unifiedCatalogSettingsSchema.safeParse(prevUnified) : null
+      if (prevUnified && prevParsed?.success && isDeepStrictEqual(nextCanonical, canonicalUnified(prevParsed.data))) {
+        base = { strategy: 'catalog', unified: structuredClone(prevUnified) }
+      } else {
+        base = { strategy: 'catalog', unified: nextCanonical }
+      }
     } else {
       if (!isRecord(methodSettings.article)) throw Error('selection_invalid')
       const parsed = articleSettingsSchema.safeParse(methodSettings.article)
@@ -238,9 +244,10 @@ export function buildValidatedOptions(
       const art = parsed.data
       const reading = art.reading ?? sourceBatchReading(art)
       const nextOverflow = art.document_overflow ?? 'batches'
-      // P4R4-14: Preserve absent or historical `batches_version` pins when editing an existing
-      // Article selection whose reader regime is unchanged; apply current defaults ONLY on new
-      // admissions or explicit regime changes.
+      // P4R4-14 + P4R5-11: Preserve the EXACT original historical Article options representation
+      // (including omitted defaults like context, context_tokens, overlap_passages, grounding, and
+      // batches_version) whenever the reader settings are semantically unchanged, so v3/v2 replay
+      // bindings remain byte-for-byte identical across Reasoning-only edits!
       const prevArticle =
         isRecord(existingOptions) && isRecord(existingOptions.article) ? existingOptions.article : null
       const prevReading = prevArticle
@@ -263,14 +270,26 @@ export function buildValidatedOptions(
             : reading === 'source_spans'
               ? 2
               : undefined
-      base = {
-        strategy: 'article',
-        article: canonicalArticle({
-          ...art,
-          reading,
-          document_overflow: nextOverflow,
-          batches_version: batchesVersion,
-        }),
+      const nextCanonical = canonicalArticle({
+        ...art,
+        reading,
+        document_overflow: nextOverflow,
+        batches_version: batchesVersion,
+      })
+      const prevParsed = prevArticle ? articleSettingsSchema.safeParse(prevArticle) : null
+      const prevCanonical =
+        prevArticle && prevParsed?.success
+          ? canonicalArticle({
+              ...prevParsed.data,
+              reading: prevReading as typeof reading,
+              document_overflow: prevOverflow as typeof nextOverflow,
+              batches_version: prevArticle.batches_version as 1 | 2 | undefined,
+            })
+          : null
+      if (prevArticle && prevCanonical && isDeepStrictEqual(nextCanonical, prevCanonical)) {
+        base = { strategy: 'article', article: structuredClone(prevArticle) }
+      } else {
+        base = { strategy: 'article', article: nextCanonical }
       }
     }
   }
@@ -429,6 +448,7 @@ export class Engine {
     codexAccountFingerprint?: string,
     reasoningConfig?: ModelConfig,
     claudeAccountFingerprint?: string,
+    epochs?: { codexAuthEpoch?: number; claudeAuthEpoch?: number },
   ): Job[] {
     if (this.closing) throw Error('draining')
     const checked = request.safeParse(input)
@@ -530,6 +550,7 @@ export class Engine {
       distinctReasoning,
       reasoningConfig,
       claudeAccountFingerprint,
+      epochs,
     )
     for (const job of jobs) this.admissionPins.set(job.id, basePin)
     this.schedule()
@@ -565,6 +586,7 @@ export class Engine {
     codexAccountFingerprint?: string,
     reasoningConfig?: ModelConfig,
     claudeAccountFingerprint?: string,
+    epochs?: { codexAuthEpoch?: number; claudeAuthEpoch?: number },
   ): Job[] {
     if (this.closing) throw Error('draining')
     const distinctReasoning =
@@ -638,6 +660,7 @@ export class Engine {
       distinctReasoning,
       reasoningConfig,
       claudeAccountFingerprint,
+      epochs,
     )
     for (const job of jobs) this.admissionPins.set(job.id, basePin)
     this.schedule()
@@ -765,6 +788,8 @@ export class Engine {
       reasoningTarget?: Target
       reasoningConfig?: ModelConfig
       claudeAccountFingerprint?: string
+      codexAuthEpoch?: number
+      claudeAuthEpoch?: number
     },
   ): DurableCommandResult {
     if (this.closing && (cmd.action === 'resume' || cmd.action === 'retry')) throw Error('draining')
@@ -794,6 +819,12 @@ export class Engine {
             distinctReasoning,
             opts?.reasoningConfig,
             opts?.claudeAccountFingerprint,
+            opts && (opts.codexAuthEpoch !== undefined || opts.claudeAuthEpoch !== undefined)
+              ? {
+                  ...(opts.codexAuthEpoch !== undefined ? { codexAuthEpoch: opts.codexAuthEpoch } : {}),
+                  ...(opts.claudeAuthEpoch !== undefined ? { claudeAuthEpoch: opts.claudeAuthEpoch } : {}),
+                }
+              : undefined,
           ),
         )
         this.schedule()
@@ -887,6 +918,20 @@ export class Engine {
     else delete nextInputs.reasoningTarget
     if (nextStartPage === null) delete nextInputs.startPage
     delete nextInputs.cleanRestart
+    const existingFloor =
+      typeof existing.inputs.cleanRestartAfterVersion === 'number' &&
+      Number.isSafeInteger(existing.inputs.cleanRestartAfterVersion) &&
+      existing.inputs.cleanRestartAfterVersion > 0
+        ? existing.inputs.cleanRestartAfterVersion
+        : 0
+    const baseFloor =
+      typeof baseInputs.cleanRestartAfterVersion === 'number' &&
+      Number.isSafeInteger(baseInputs.cleanRestartAfterVersion) &&
+      baseInputs.cleanRestartAfterVersion > 0
+        ? baseInputs.cleanRestartAfterVersion
+        : 0
+    const preservedFloor = Math.max(existingFloor, baseFloor)
+    if (preservedFloor > 0) nextInputs.cleanRestartAfterVersion = preservedFloor
     const res = this.q.stageSelection(id, input.expectedVersion, nextInputs)
     if (res.signalWorker && this.active?.id === id) {
       this.active.control(res.signalWorker)

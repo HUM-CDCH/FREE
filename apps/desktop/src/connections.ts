@@ -266,6 +266,26 @@ export function normalizeLegacyTarget(raw: unknown): Target | undefined {
   return parsed.success ? parsed.data : undefined
 }
 
+export function sameCompatBaseUrl(provider: ProviderKind, a: string, b: string): boolean {
+  if (a === b) return true
+  const ca = canonicalizeStoredBaseUrlForCompat(provider, a)
+  const cb = canonicalizeStoredBaseUrlForCompat(provider, b)
+  return ca !== null && cb !== null && ca === cb
+}
+
+export function sameCompatTarget(a: Target | undefined, b: Target | undefined): boolean {
+  if (!a || !b) return false
+  return (
+    a.id === b.id &&
+    a.provider === b.provider &&
+    sameCompatBaseUrl(a.provider, a.baseUrl, b.baseUrl) &&
+    a.model === b.model &&
+    a.contextTokens === b.contextTokens &&
+    a.maxTokens === b.maxTokens &&
+    a.credential === b.credential
+  )
+}
+
 export type KeyBinding = 'none' | 'v1-model' | 'v2'
 export type ConnectionState = 'pending' | 'active' | 'revoked' | 'forgotten'
 
@@ -312,8 +332,8 @@ export type ApplyProviderConfigInput = {
   routes: Partial<Record<RouteRole, Route | null>>
   keys: readonly ApplyProviderKeyInput[]
   removedKeys: readonly string[]
-  /** Optional optimistic-concurrency revision checked inside the serialized Apply transaction (P4R4-3). */
-  expectedConfigRevision?: number
+  /** Mandatory optimistic-concurrency revision checked inside the serialized Apply transaction (P4R4-3, P4R5-6). */
+  expectedConfigRevision: number
   /** Optional pre-staging validation invoked with the finalized planned routes before touching keychain/SQLite (P4R3-14). */
   validatePlannedRoutes?: (routes: Readonly<Partial<Record<RouteRole, RouteRecord>>>) => void
   /** Optional callback executed INSIDE the single atomic SQLite activation transaction (P4R2-9). */
@@ -659,7 +679,7 @@ export class Connections {
     }
   }
 
-  private bumpConfigRevisionInTx(): number {
+  bumpConfigRevisionInTx(): number {
     const next = this.getConfigRevision() + 1
     if (this.hasPreferenceTable()) {
       this.q.db
@@ -936,7 +956,7 @@ export class Connections {
     if (
       conn.state !== 'active' ||
       conn.provider !== expected.provider ||
-      conn.baseUrl !== expected.baseUrl ||
+      !sameCompatBaseUrl(conn.provider, conn.baseUrl, expected.baseUrl) ||
       conn.credential !== expected.credential ||
       !isValidModelId(conn.provider, expected.model) ||
       !Number.isSafeInteger(expected.contextTokens) ||
@@ -1438,7 +1458,7 @@ export class Connections {
     return this.serial(async () => {
       const { conn, target } = this.active(pinned)
       if (conn.credential !== 'session' || this.#session.has(conn.id)) throw Error('connection_changed')
-      destination({ ...target, baseUrl: target.baseUrl, apiKey })
+      destination({ ...target, baseUrl: conn.baseUrl, apiKey })
       this.#session.set(conn.id, { account: this.accountV2(conn), apiKey })
     })
   }
@@ -1512,12 +1532,15 @@ export class Connections {
     options?: {
       /** When false (default), updating `extract` preserves an active separate `reasoning` route (P4R4-12). */
       replaceSeparateReasoning?: boolean
+      /** P4R5-8: Roles that must ONLY be written when still unassigned in live SQLite inside the writer tx. */
+      onlyIfUnset?: readonly Role[]
       /** Optional pre-commit validation invoked with the final live routes inside the SQLite transaction (P4R4-11). */
       validatePlannedRoutes?: (routes: Readonly<Partial<Record<RouteRole, RouteRecord>>>) => void
     },
   ) {
     const parsed = z.partialRecord(role, z.uuid().nullable()).safeParse(ids)
     if (!parsed.success) throw Error('invalid_connection')
+    const onlyIfUnsetSet = new Set(options?.onlyIfUnset ?? [])
     this.write(() => {
       const liveBefore = this.listRoutes()
       const setRole = (routeRole: RouteRole, connId: string | null) => {
@@ -1542,9 +1565,16 @@ export class Connections {
             existingTarget.maxTokens,
           )
       }
-      if ('chat' in parsed.data) setRole('interaction', parsed.data.chat ?? null)
-      if ('schema' in parsed.data) setRole('schemaSuggestion', parsed.data.schema ?? null)
-      if ('extract' in parsed.data) {
+      if ('chat' in parsed.data && (!onlyIfUnsetSet.has('chat') || liveBefore.interaction === null)) {
+        setRole('interaction', parsed.data.chat ?? null)
+      }
+      if ('schema' in parsed.data && (!onlyIfUnsetSet.has('schema') || liveBefore.schemaSuggestion === null)) {
+        setRole('schemaSuggestion', parsed.data.schema ?? null)
+      }
+      if (
+        'extract' in parsed.data &&
+        (!onlyIfUnsetSet.has('extract') || (liveBefore.fields === null && liveBefore.reasoning === null))
+      ) {
         const extractId = parsed.data.extract ?? null
         // P4R4-12: Check LIVE routes inside the writer transaction; preserve an active separate
         // reasoning route unless the caller explicitly authorizes replacing both extraction roles.
@@ -1571,11 +1601,12 @@ export class Connections {
     })
   }
 
-  /** Serialized wrapper around `assign()` so Setup mutations queue strictly behind in-flight Apply operations (P4R4-12). */
+  /** Serialized wrapper around `assign()` so Setup mutations queue strictly behind in-flight Apply operations (P4R4-12, P4R5-8). */
   async assignSerialized(
     ids: Partial<Record<Role, string | null>>,
     options?: {
       replaceSeparateReasoning?: boolean
+      onlyIfUnset?: readonly Role[]
       validatePlannedRoutes?: (routes: Readonly<Partial<Record<RouteRole, RouteRecord>>>) => void
     },
   ): Promise<void> {
@@ -1642,11 +1673,11 @@ export class Connections {
     } catch {
       return undefined
     }
-    const { provider, baseUrl, model, credential, contextTokens, maxTokens } = target
+    const { provider, model, credential, contextTokens, maxTokens } = target
     const base: ModelConfig = {
       providerId: provider,
       id: model,
-      baseUrl,
+      baseUrl: conn.baseUrl,
       contextTokens,
       maxTokens,
       ...(provider === 'codex-cli' ? { codexAuthEpoch: this.codexAuthEpoch } : {}),
@@ -1664,11 +1695,11 @@ export class Connections {
     const expected = { ...pinned }
     return this.serial(async () => {
       const { conn, target } = this.active(expected, options)
-      const { provider, baseUrl, model, credential, contextTokens, maxTokens } = target
+      const { provider, model, credential, contextTokens, maxTokens } = target
       const config: ModelConfig = {
         providerId: provider,
         id: model,
-        baseUrl,
+        baseUrl: conn.baseUrl,
         contextTokens,
         maxTokens,
         ...(provider === 'codex-cli' ? { codexAuthEpoch: this.codexAuthEpoch } : {}),
@@ -1716,10 +1747,12 @@ export class Connections {
    */
   async applyProviderConfig(input: ApplyProviderConfigInput): Promise<ApplyProviderConfigResult> {
     return this.serial(async () => {
-      // P4R4-3: Optimistic concurrency check INSIDE the serialized critical section before staging
-      // credentials or interpreting absent connections as intentional removals.
+      // P4R4-3 + P4R5-6: Mandatory optimistic concurrency check INSIDE the serialized critical section
+      // before staging credentials or interpreting absent connections as intentional removals.
       if (
-        input.expectedConfigRevision !== undefined &&
+        typeof input.expectedConfigRevision !== 'number' ||
+        !Number.isSafeInteger(input.expectedConfigRevision) ||
+        input.expectedConfigRevision < 0 ||
         this.getConfigRevision() !== input.expectedConfigRevision
       ) {
         throw Error('config_conflict')
@@ -2038,10 +2071,7 @@ export class Connections {
 
         // Phase 3: Commit connections + routes + generation bindings + pending cleanup + preferences in ONE atomic tx!
         this.write(() => {
-          if (
-            input.expectedConfigRevision !== undefined &&
-            this.getConfigRevision() !== input.expectedConfigRevision
-          ) {
+          if (this.getConfigRevision() !== input.expectedConfigRevision) {
             throw Error('config_conflict')
           }
           // Clear routes first so removed connections never hit FK constraint.
