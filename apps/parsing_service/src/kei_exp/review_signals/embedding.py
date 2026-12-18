@@ -45,10 +45,11 @@ def _load():
         return _load_files()
 
 
-def _load_files():
-    from huggingface_hub.constants import HF_HUB_CACHE
+def _load_files(snapshot: Path | None = None):
+    if snapshot is None:
+        from huggingface_hub.constants import HF_HUB_CACHE
 
-    snapshot = Path(HF_HUB_CACHE, "models--intfloat--multilingual-e5-base", "snapshots", REVISION)
+        snapshot = Path(HF_HUB_CACHE, "models--intfloat--multilingual-e5-base", "snapshots", REVISION)
     if not all((snapshot / name).is_file() for name in ("model.safetensors", "config.json", "tokenizer.json")):
         raise _UnavailableModel
 
@@ -65,11 +66,15 @@ def _load_files():
     return tokenizer, model.eval().to("cpu")
 
 
-def _encode(texts: list[str]) -> dict[str, np.ndarray | None]:
+def _encode(texts: list[str], *, directory: Path | None = None) -> dict[str, np.ndarray | None]:
     """Bound activations to one CPU batch and retain no document text in the model cache."""
     import torch
 
-    tokenizer, model = _load()
+    if directory is None:
+        tokenizer, model = _load()
+    else:
+        with MODEL_LOADING:
+            tokenizer, model = _load_files(directory)
     encoded = dict.fromkeys(texts)
     for start in range(0, len(texts), BATCH_SIZE):
         chunk = texts[start:start + BATCH_SIZE]
@@ -114,7 +119,8 @@ def _field_scores(vectors: list[np.ndarray | None]) -> list[tuple[float | None, 
     return result
 
 
-def score_snapshot(items: Sequence[tuple[tuple[str, ...] | None, Scalar]], *, retry_exhausted: bool = False) -> list[EmbeddingResult]:
+def score_snapshot(items: Sequence[tuple[tuple[str, ...] | None, Scalar]], *, retry_exhausted: bool = False,
+                   encode=None) -> list[EmbeddingResult]:
     """Score in caller order. A Field path contains stable schema node IDs and each saved occurrence contributes once."""
     fields: dict[tuple[str, ...] | None, list[int]] = defaultdict(list)
     texts: list[str] = []
@@ -130,7 +136,7 @@ def score_snapshot(items: Sequence[tuple[tuple[str, ...] | None, Scalar]], *, re
     if eligible and not retry_exhausted:
         with _model_lock:
             try:
-                encoded = _encode(list(dict.fromkeys(eligible)))
+                encoded = (encode or _encode)(list(dict.fromkeys(eligible)))
             except _UnavailableModel:
                 pass
 

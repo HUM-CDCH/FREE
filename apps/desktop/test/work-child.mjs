@@ -74,7 +74,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         }
       : {}),
     snapshot: {
-      records: Object.keys(answers).map(() => ({})),
+      records: inputs.strategy === 'ARTICLE' ? [{}] : Object.keys(answers).map(() => ({})),
       values: [],
       coverage: {
         sourceGeneration: inputs.generation,

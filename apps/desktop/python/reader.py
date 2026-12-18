@@ -7,7 +7,7 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
-from kei_exp.kie.extract import llm, retained
+from kei_exp.kie.extract import llm, retained, tokens
 from kei_exp.kie.extract.calls import TRUNCATED_REPLY, Call
 from kei_exp.kie.extract.claude_code import ClaudeCodeCounter
 from kei_exp.kie.extract.codex import CodexCounter
@@ -58,6 +58,96 @@ class Budget(TokenCounter):
 
     def request_tokens(self, system, user, schema=None):
         return 256 + len(canonical([system, user, schema]).encode())
+
+
+class _CountingInterrupted(Exception):
+    """The writer stopped preflight. It may still need the previous round's paid replies."""
+
+
+def _count_via_writer(body: dict):
+    print(json.dumps({"tokenize": body}, allow_nan=False, separators=(",", ":")), flush=True)
+    response = json.loads(sys.stdin.buffer.readline())
+    if isinstance(response, dict) and response.get("interrupted"):
+        raise _CountingInterrupted()
+    return response
+
+
+class ServedCounter(TokenCounter):
+    """Reuse the shared bounded, attempt-local count cache. Only the writer does I/O."""
+
+    def __init__(self, role, spec, identity, probe, send):
+        context = min(spec["contextTokens"], probe["context"])
+        if context <= spec["maxTokens"]:
+            raise ValueError("invalid_budget")
+        super().__init__(tokens.SOURCE, spec["model"], context, _chat=self,
+                         _serving=bytes.fromhex(digest([identity, probe["fingerprint"]])))
+        self.role = role
+        self.served_context = probe["context"]
+        self.send = send
+
+    def tokenize_body(self, *, system, user, schema=None):
+        return {"role": self.role, "probe": False, "system": system, "user": user, "schema": schema}
+
+    def _post(self, body):
+        result = self.send(body)
+        if (not isinstance(result, dict) or result.get("context") != self.served_context
+                or type(result.get("count")) is not int or result["count"] < 1):
+            raise ValueError("invalid_budget")
+        return result
+
+
+def _served_counters(inputs, history, send=_count_via_writer):
+    """Pin each role's probe in the checkpoint. A legacy byte-budget replay must stay byte-budgeted."""
+    if inputs.get("replayKeyVersion") != 3:
+        return {}, {}
+    fields, reasoning, dual = _resolve_role_targets(inputs)
+    specs = {"fields": fields, **({"reasoning": reasoning} if dual else {})}
+    counters, pins = {}, {}
+    for role, spec in specs.items():
+        if spec["provider"] != "vllm":
+            continue
+        target = inputs["target" if role == "fields" else "reasoningTarget"]
+        identity = digest(_normalize_binding_target(target))
+        previous = set()
+        for answers in history:
+            for answer in (answers or {}).values():
+                budget = (answer.get("request") or {}).get("budget") or {}
+                if isinstance(budget, dict) and identity in budget.get("tokenizers", {}):
+                    previous.add(budget["tokenizers"][identity])
+        if any(history) and not previous:
+            continue
+        probe = send({"role": role, "probe": True, "system": tokens.PROBE_SYSTEM,
+                      "user": tokens.PROBE_USER, "schema": tokens.PROBE_SCHEMA})
+        if probe is None and not previous:
+            continue
+        if (not isinstance(probe, dict) or type(probe.get("context")) is not int
+                or not isinstance(probe.get("fingerprint"), str) or len(probe["fingerprint"]) != 64
+                or previous and previous != {probe["fingerprint"]}):
+            raise ValueError("invalid_budget")
+        pins[identity] = probe["fingerprint"]
+        counters[role] = ServedCounter(role, spec, identity, probe, send)
+    if not dual and "fields" in counters:
+        counters["reasoning"] = counters["fields"]
+    return counters, pins
+
+
+def _drain_counting(state, replies):
+    """Retain valid paid replies against their actual schemas, leaving the snapshot incomplete."""
+    pending = {call["key"]: call for call in state["pending"]}
+    rejected = []
+    for key, reply in replies.items():
+        if reply.get("finish") == "length":
+            continue
+        try:
+            if Draft202012Validator(pending[key]["schema"]).is_valid(llm.parse_json(reply["text"])):
+                continue
+        except (KeyError, TypeError, ValueError, RecursionError):
+            pass
+        rejected.append(key)
+    if len(rejected) == len(replies):
+        raise ValueError("invalid_answer")
+    return {"snapshot": state["snapshot"], "pending": [pending[key] for key in rejected],
+            "rejected": rejected, "done": not rejected}
 
 
 def _link_place_key(link: dict):
@@ -363,12 +453,99 @@ def _legacy_v2_replay_bindings(inputs: dict, source_digest: str, role: str) -> t
     return tuple(bindings)
 
 
+def _captured_reading(answer, reply, unit_key, stage, target, cached=None):
+    """Only transport-verified spans from the calibrated model may enter native lineage."""
+    from kei_exp.kie.extract import token_lineage
+
+    tokens = reply.get("reviewTokens")
+    if (not isinstance(tokens, list) or not tokens or stage not in token_lineage.STAGES
+            or target["provider"] not in ("vllm", "openai-compatible")
+            or target["model"] != token_lineage.MODEL or not isinstance(answer, dict)):
+        return answer
+    try:
+        # Subsequent planning rounds replay the same immutable reply object.
+        # Cache the compact scalar bindings, never the transient list of bytes.
+        if cached is not None and cached.get("reviewReply") is reply:
+            return token_lineage.CapturedAnswer(answer, unit_key, cached["reviewScores"],
+                                                reply.get("promptDigest", unit_key))
+        # The transport verified the original bytes. Store only widths and chosen
+        # probabilities beside the existing immutable text, never alternative tokens.
+        payload = reply["text"].encode("utf-8")
+        offset, content = 0, []
+        for width, probability in tokens:
+            if type(width) is not int or width < 1 or offset + width > len(payload):
+                return answer
+            content.append({"bytes": list(payload[offset:offset + width]), "logprob": probability})
+            offset += width
+        if offset != len(payload):
+            return answer
+        scores = token_lineage.capture_scores(reply["text"], content)
+        scores["responseDigest"] = token_lineage.source_digest([reply["text"], tokens])
+        if cached is not None:
+            cached.update(reviewReply=reply, reviewScores=scores)
+        return token_lineage.CapturedAnswer(answer, unit_key, scores, reply.get("promptDigest", unit_key))
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return answer
+
+
+def _review_kinds(review):
+    from collections import Counter
+    from kei_exp.review_signals import assessment, embedding
+
+    populations = Counter(s.field for s in assessment.occurrences(review["values"]) if s.field is not None)
+    kinds = []
+    if any(n >= embedding.MINIMUM_POPULATION for n in populations.values()):
+        kinds.append("embedding")
+    if review["strategy"] == "CATALOG" and any(v.get("evidence") for v in review["values"]):
+        kinds.append("support")
+    return kinds
+
+
+def _review_checks(review, directories):
+    """Run on a completed immutable cut. Never resolve weights from the hub or ambient cache."""
+    from kei_exp.review_signals import assessment, embedding, support
+
+    def verified(kind):
+        path = directories.get(kind)
+        if isinstance(path, str) and Path(path).is_absolute() and Path(path).is_dir():
+            return Path(path)
+        return None
+
+    def encode(texts):
+        directory = verified("embedding")
+        if directory is None:
+            return {}
+        try:
+            return embedding._encode(texts, directory=directory)
+        except Exception:
+            return {}
+
+    checks = {}
+    for entry in assessment.assess(review, encode=encode):
+        check = checks.setdefault(entry["valueId"], {"protocol": 2, "judgments": []})
+        check["judgments"].append({k: entry[k] for k in ("path", "technique", "status", "label", "reason")
+                                   if k in entry})
+    if review["strategy"] == "CATALOG":
+        directory = verified("support")
+        try:
+            judged = support.assess_support(
+                review["values"], review["evidence"] if directory else None,
+                score=lambda pairs: support._scores(pairs, directory=directory),
+            )
+        except Exception:
+            judged = support.assess_support(review["values"], None)
+        for key, result in judged.items():
+            checks[key]["support"] = result
+    return checks
+
+
 class Publication:
     """The native retained producer writes into this round, never into the desktop archive."""
 
     def __init__(self, inputs, *, effective_options=None, pdf=None, passages=None, place_cache=None,
                  adopted_snapshot=None, reprocess_value_ids=()):
         self.attempt = inputs["selectionId"]
+        self.token_signals = []
         self._source_revision = inputs["sourceRevisionId"]
         self.pdf = pdf
         self.passages = passages
@@ -517,6 +694,7 @@ class Publication:
         if operation == "read_latest_snapshot":
             return {"values": list(self.values.values()), "coverage": self.coverage}
         if operation == "stage_review_tokens":
+            self.token_signals = args[1]
             return None
         if operation == "publish_plan":
             stage = args[1] if len(args) >= 3 else ""
@@ -681,6 +859,7 @@ class Replay(CapturePlanner):
         self._init_reprocess_tracking(inputs, adopted_snapshot, reprocess_value_ids)
         fields_budget = _make_budget(fields_spec)
         reasoning_budget = _make_budget(reasoning_spec) if is_dual_target else fields_budget
+        self.tokenizer_pins = {}
         self.budget = fields_budget
         self.budgets = {"fields": fields_budget, "reasoning": reasoning_budget}
 
@@ -951,6 +1130,9 @@ class Replay(CapturePlanner):
                 # Leave this call pending so the native reader can still publish its peers.
                 self.rejected.add(unit_key)
             else:
+                if reply.get("reviewTokens"):
+                    target = self.fields_target if stage_role == "fields" else self.reasoning_target
+                    parsed = _captured_reading(parsed, reply, unit_key, stage, target, cached)
                 return parsed, [Call(stage, record, used, sent, 0, "stop", True, None, counted, counter.context_tokens,
                                      max_out)]
 
@@ -1029,6 +1211,10 @@ class Replay(CapturePlanner):
             "guidanceOmissions": omissions,
             "budget": {
                 "counted": final_counted,
+                # The long-document planner wraps counters in LimitedCounter.
+                # It caps context while delegating counting to the same role.
+                **({"source": tokens.SOURCE} if isinstance(self.budgets[stage_role], ServedCounter) else {}),
+                **({"tokenizers": self.tokenizer_pins} if self.tokenizer_pins else {}),
                 "context": counter.context_tokens,
                 "reserve": final_request["max_tokens"],
             },
@@ -1044,7 +1230,9 @@ class Replay(CapturePlanner):
         raise NeedsCall()
 
 
-def _effective_concurrency(inputs: dict) -> int:
+def _effective_concurrency(inputs: dict, article_concurrency=1) -> int:
+    if inputs.get("strategy") == "ARTICLE":
+        return 2 if type(article_concurrency) is int and article_concurrency == 2 else 1
     if inputs.get("strategy") != "CATALOG":
         return 1
     raw = inputs.get("catalogConcurrency")
@@ -1090,8 +1278,9 @@ def _resolve_optional(explicit, inputs: dict, *keys, default=None):
 
 
 def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None, fresh=(), *,
+         article_concurrency=1, served=None, tokenizer_pins=None,
          adopted_snapshot=None, reprocess_value_ids=None, prior_answers=None, post_adoption_answers=None,
-         guidance=None, place_cache=None, unit_cache=None) -> dict:
+         guidance=None, place_cache=None, unit_cache=None, review=None) -> dict:
     fields_spec, reasoning_spec, is_dual_target = _resolve_role_targets(inputs)
     effective_options = dict(inputs["options"])
     if "start_page" not in effective_options and inputs.get("startPage") is not None:
@@ -1145,6 +1334,10 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
         guidance=raw_guidance,
         unit_cache=unit_cache,
     )
+    if served:
+        replay.budgets.update(served)
+        replay.budget = replay.budgets["fields"]
+        replay.tokenizer_pins = tokenizer_pins
     evidence = replay.filter_evidence(raw_evidence)
     fields_chat = Offline(url="", model=fields_spec["model"], max_tokens=fields_spec["maxTokens"])
     if is_dual_target:
@@ -1153,6 +1346,10 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
     else:
         router = Router(fields_chat, fields_chat, runtime=replay)
     counters = dict(replay.budgets)
+    conc = _effective_concurrency(inputs, article_concurrency)
+    # With a durable runtime, chunks collects independent Article windows through
+    # NeedsCall. Only the worker sends requests. Keep Catalog planning unchanged.
+    chunks = conc if article is not None else 1
     if not evidence.passages and replay.historical.get("snapshot"):
         outstanding_doc, _ = retained.document_inputs(router, request.schema_)
         if not outstanding_doc.document_nodes and not retained.has_outstanding_filename_nodes(
@@ -1161,14 +1358,14 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
             result = {"records": [], "completeness": {"processing": True}}
         else:
             try:
-                result = dispatch(None, evidence, request, router, counter=counters)
+                result = dispatch(None, evidence, request, router, counter=counters, chunks=chunks)
             except NeedsCall:
                 if not replay.pending:
                     raise ValueError("missing_call") from None
                 result = None
     else:
         try:
-            result = dispatch(None, evidence, request, router, counter=counters)
+            result = dispatch(None, evidence, request, router, counter=counters, chunks=chunks)
         except NeedsCall:
             if not replay.pending:
                 raise ValueError("missing_call") from None
@@ -1196,7 +1393,11 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
         else None
     )
     pending_list = list(replay.pending.values())
-    conc = _effective_concurrency(inputs)
+    # The next round re-plans any remaining windows. Keep the pipe frame bounded
+    # while still reporting rejected keys so a valid peer can be checkpointed.
+    if chunks > 1:
+        pending_list = [call for i, call in enumerate(pending_list)
+                        if i < chunks or call["key"] in replay.rejected]
     reading = (
         sorted({
             replay.pending_records[p["key"]]
@@ -1206,6 +1407,15 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
         if result is None
         else []
     )
+    snapshot = replay.lease.snapshot(result, planner_scopes=replay.scopes)
+    review_info = {}
+    if review is not None and snapshot["coverage"]["processingComplete"] and snapshot["values"]:
+        review.update(strategy=inputs["strategy"], final=True, values=snapshot["values"],
+                      tokenSignals=replay.lease.token_signals, evidence=raw_evidence)
+        try:
+            review_info["reviewKinds"] = _review_kinds(review)
+        except Exception:
+            review.clear()
     return {
         "pending": pending_list,
         "done": result is not None,
@@ -1215,7 +1425,8 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
         "reading": reading,
         "recordsFinal": bool(replay.lease.records_final or result is not None),
         **({"plannedUnits": replay.lease.planned_units} if replay.lease.planned_units is not None else {}),
-        "snapshot": replay.lease.snapshot(result, planner_scopes=replay.scopes),
+        "snapshot": snapshot,
+        **review_info,
     }
 
 
@@ -1247,24 +1458,45 @@ if __name__ == "__main__":
         guidance = job.get("guidance")
         place_cache: dict = {}
         unit_cache: dict = {}
+        served, tokenizer_pins = _served_counters(
+            inputs, (answers, prior_answers, post_adoption_answers)
+        ) if job.get("tokenize") else ({}, {})
         replies = {}
+        review = {}
         while True:
-            state = step(
-                inputs,
-                Path(job["directory"]),
-                answers,
-                Path(job["pdf"]) if job.get("pdf") else None,
-                replies,
-                adopted_snapshot=adopted_snapshot,
-                reprocess_value_ids=reprocess_value_ids,
-                prior_answers=prior_answers,
-                post_adoption_answers=post_adoption_answers,
-                guidance=guidance,
-                place_cache=place_cache,
-                unit_cache=unit_cache,
-            )
+            try:
+                # The reader process lives for exactly one attempt.
+                with tokens.counting("desktop"):
+                    state = step(
+                        inputs,
+                        Path(job["directory"]),
+                        answers,
+                        Path(job["pdf"]) if job.get("pdf") else None,
+                        replies,
+                        served=served, tokenizer_pins=tokenizer_pins,
+                        article_concurrency=job.get("articleConcurrency", 1),
+                        adopted_snapshot=adopted_snapshot,
+                        reprocess_value_ids=reprocess_value_ids,
+                        prior_answers=prior_answers,
+                        post_adoption_answers=post_adoption_answers,
+                        guidance=guidance,
+                        place_cache=place_cache,
+                        unit_cache=unit_cache,
+                        review=review,
+                    )
+            except _CountingInterrupted:
+                if not replies:
+                    raise
+                print(json.dumps(_drain_counting(state, replies), allow_nan=False), flush=True)
+                break
             print(json.dumps(state, allow_nan=False, separators=(",", ":")), flush=True)
             line = sys.stdin.buffer.readline()
+            # The worker already has the extraction before optional CPU inference.
+            # A missing model, crash or timeout cannot invalidate paid answers.
+            if line and state["done"] and review:
+                directories = json.loads(line).get("reviewModels", {})
+                checks = _review_checks(review, directories)
+                print(json.dumps({"reviewChecks": checks}, allow_nan=False, separators=(",", ":")), flush=True)
             if not line or state["done"]:
                 break
             replies, guidance = _parse_round_message(

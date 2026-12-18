@@ -15,7 +15,7 @@ import { buildValidatedOptions } from '../src/engine.ts'
 import { validator } from '../src/evidence.ts'
 import { canonicalJson, Queue } from '../src/queue.ts'
 import { Reviews } from '../src/reviews.ts'
-import { complete } from '../src/transport.ts'
+import { complete, tokenize } from '../src/transport.ts'
 import { start } from '../src/worker.ts'
 
 const repoRoot = resolve(import.meta.dirname, '../../..')
@@ -144,6 +144,112 @@ function answerRealArticleRequest(req: { stage: string; schema?: Record<string, 
   return JSON.stringify({ title: titleValue })
 }
 
+test('E2E: vLLM counts the actual Article prompt, pins its template on pause, and rejects usage drift', async (t) => {
+  if (!existsSync(pythonExe)) return t.skip('Parsing service venv unavailable')
+  const runDir = mkdtempSync(join(tmpdir(), 'free-worker-tokenize-'))
+  t.after(() => rmSync(runDir, { recursive: true, force: true }))
+  const { gen, sourceSha256, digest } = buildRealRunDir(runDir)
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  migrate(db)
+  const q = new Queue(db)
+  const source = {
+    id: randomUUID(), documentId: randomUUID(), projectId: randomUUID(), sha256: sourceSha256,
+    name: 'article.pdf', generation: gen, digest, info: { incompletePages: [] }, runDir, pdf: '',
+  }
+  const counts = new Set<string>()
+  const completions: string[] = []
+  let revision = 1, promptTokens = 90
+  const server = createServer(async (req, res) => {
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    const body = JSON.parse(raw)
+    const key = JSON.stringify([body.model, body.messages, body.chat_template_kwargs])
+    res.writeHead(200, { 'content-type': 'application/json' })
+    if (req.url === '/route/tokenize') {
+      counts.add(key)
+      res.end(JSON.stringify({ count: 90, max_model_len: 16384, tokens: Array(90).fill(revision) }))
+      return
+    }
+    assert.equal(req.url, '/route/v1/chat/completions')
+    assert.ok(counts.has(key), 'completion must exactly match a counted request')
+    completions.push(key)
+    const schema = body.response_format.json_schema.schema
+    const content = answerRealArticleRequest({ stage: schema.properties.title ? 'document' : 'grounding', schema }, 'Atlante')
+    const logprobs = body.logprobs ? { content: [{ bytes: [...Buffer.from(content)], logprob: -0.5 }] } : undefined
+    res.end(JSON.stringify({ model: body.model, choices: [{ message: { content }, finish_reason: 'stop', logprobs }],
+      usage: { prompt_tokens: promptTokens, completion_tokens: 18 } }))
+  })
+  await new Promise<void>(ready => server.listen(0, '127.0.0.1', ready))
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const { port } = server.address() as { port: number }
+  const target = {
+    id: randomUUID(), provider: 'vllm' as const, model: 'nvidia/Qwen3.8-27B-NVFP4',
+    baseUrl: 'http://127.0.0.1:' + port + '/route/v1',
+    contextTokens: 32768, maxTokens: 4096, credential: 'none' as const,
+  }
+  const config = { ...target, providerId: target.provider, id: target.model }
+  const admit = () => q.admit(randomUUID(), {
+    projectId: source.projectId, sourceRevisionId: source.id, schemaRevisionId: randomUUID(), selectionId: randomUUID(),
+    strategy: 'ARTICLE', generation: gen, sourceSha256, sourceDigest: digest, sourceName: source.name, incompletePages: [],
+    model: target.model, target, replayKeyVersion: 3,
+    schema: { recordScope: 'document', recordDescription: 'Article',
+      schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }] },
+    options: buildValidatedOptions('ARTICLE', undefined, undefined, null, target),
+  }).id
+  const run = async (id: string, pause = false) => {
+    const worker = start(q, q.claim()!, source, async () => async (request, signal) => {
+      const result = await complete(config, request, signal)
+      if (pause) {
+        q.command(id, 'PAUSE')
+        worker.control('PAUSE')
+      }
+      return result
+    }, spawnRealReader(), validator(source, q), {
+      tokenize: (role, payload, signal) => {
+        assert.equal(role, 'fields')
+        return tokenize(config, payload, signal)
+      },
+    })
+    await worker.finished
+  }
+
+  const id = admit()
+  await run(id, true)
+  assert.equal(q.get(id).state, 'paused', q.get(id).error ?? undefined)
+  assert.equal(completions.length, 1)
+  const budget = Object.values(q.latest(id)!.answers)[0].request!.budget as Record<string, unknown>
+  assert.equal(budget.source, 'vllm:/tokenize')
+  assert.equal(budget.counted, 90)
+  assert.equal(budget.context, 16384)
+  assert.equal(Object.keys(budget.tokenizers as object).length, 1)
+  assert.equal(Object.values(q.latest(id)!.answers)[0].reviewTokens?.[0][1], -0.5)
+  assert.equal(q.latest(id)!.snapshot.reviewChecks, undefined, 'partial snapshots are never assessed')
+  assert.deepEqual(q.unknown(id), [])
+  revision++
+  q.resume(id)
+  await run(id)
+  assert.equal(q.get(id).error, 'invalid_budget')
+  assert.equal(completions.length, 1)
+  revision--
+  q.resume(id)
+  await run(id)
+  assert.equal(q.get(id).state, 'complete', q.get(id).error ?? undefined)
+  assert.equal(new Set(completions).size, completions.length)
+  assert.deepEqual(q.latest(id)!.snapshot.records, [{ title: 'Atlante' }])
+  const finished = q.latest(id)!.snapshot
+  const checks = finished.reviewChecks as Record<string, { judgments: unknown[] }>
+  assert.deepEqual(checks[finished.values[0].id].judgments[0], {
+    path: ['records', 0, 'title'], technique: 'token', status: 'ok', label: 0,
+  }, 'a resumed extraction retains the calibrated reading through its fresh grounding call')
+  promptTokens++
+  const drift = admit()
+  await run(drift)
+  assert.equal(q.get(drift).error, 'invalid_budget')
+  assert.deepEqual(q.unknown(drift), [])
+  assert.equal(q.get(drift).version, 0)
+})
+
 test('E2E: real Node worker.ts <-> real Python reader.py round-trip with replayKeyVersion 2, guidance, promptDigest, and DurableStore.history', async (t) => {
   if (!existsSync(pythonExe)) {
     t.skip(`Parsing service Python venv not found at ${pythonExe}`)
@@ -252,6 +358,14 @@ test('E2E: real Node worker.ts <-> real Python reader.py round-trip with replayK
   assert.equal(titleVal1.modelValue, 'Atlante')
   assert.equal(titleVal1.selectionId, sel1)
   assert.equal(snap1.snapshot.coverage.processingComplete, true)
+  assert.equal(titleVal1.check, undefined, 'review never changes retained producer values')
+  const assessed = store.page(job.id)
+  assert.equal(assessed.assessmentVersion, 1)
+  assert.equal(assessed.values[0]?.check?.protocol, 2)
+  assert.deepEqual(assessed.values[0]?.check?.judgments.map(j => [j.status, j.label]),
+    [['unavailable', null], ['unavailable', null]], 'Codex has no logprobs and one value has no cohort')
+  assert.equal(store.page(job.id, { assessmentVersion: 0 }).values[0]?.check, undefined)
+  assert.throws(() => store.page(job.id, { assessmentVersion: 2 }), /invalid_request/)
 
   // Selection 2: adopt Selection 1's snapshot, explicitly reprocess title WITH active correction guidance!
   const sel2 = randomUUID()
@@ -867,6 +981,76 @@ test('E2E: real dual-role (fields + reasoning) Node worker.ts + transport.ts com
   assert.ok(artObserved.some((o) => o.role === 'reasoning' && o.stage === 'grounding'))
   const artSnap = q.latest(artJob.id)!
   assert.equal(artSnap.snapshot.values.find((v) => v.fieldId === 'f-title')?.modelValue, 'Atlante')
+})
+
+test('E2E: Article drains concurrent HTTP windows on pause and resumes without rebilling', async (t) => {
+  if (!existsSync(pythonExe)) {
+    t.skip(`Parsing service Python venv not found at ${pythonExe}`)
+    return
+  }
+  const runDir = mkdtempSync(join(tmpdir(), 'free-worker-reader-article-'))
+  t.after(() => rmSync(runDir, { recursive: true, force: true }))
+  const { gen, sourceSha256, digest } = buildMultiPageRunDir(runDir, {
+    1: ['Title: Atlante. ' + 'detail '.repeat(625), 'Second observation. ' + 'place '.repeat(715),
+      'Third section. ' + 'ground '.repeat(605)],
+  }, 'article.pdf')
+  const server = await startOpenAiMockServer(t, ({ model, schema, user }) =>
+    model === 'fields' ? JSON.stringify({ title: user.includes('Atlante') ? 'Atlante' : null })
+      : answerRealArticleRequest({ stage: 'grounding', schema }, 'Atlante'))
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  migrate(db)
+  const q = new Queue(db)
+  const source = {
+    id: randomUUID(), documentId: randomUUID(), projectId: randomUUID(),
+    sha256: sourceSha256, name: 'article.pdf', generation: gen, digest, info: { incompletePages: [] }, runDir, pdf: '',
+  }
+  const target = {
+    id: randomUUID(), provider: 'openai-compatible' as const, model: 'fields', baseUrl: server.baseUrl,
+    contextTokens: 12000, maxTokens: 1024, credential: 'none' as const,
+  }
+  const { id } = q.admit('parallel-article', {
+    projectId: source.projectId, sourceRevisionId: source.id, schemaRevisionId: randomUUID(), selectionId: randomUUID(),
+    strategy: 'ARTICLE', generation: gen, sourceSha256, sourceDigest: digest, sourceName: source.name, incompletePages: [],
+    model: target.model, target, reasoningTarget: { ...target, id: randomUUID(), model: 'reasoning' }, replayKeyVersion: 3,
+    schema: {
+      recordScope: 'document', recordDescription: 'Article',
+      schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }],
+    },
+    options: buildValidatedOptions('ARTICLE', undefined, undefined, null, target),
+  })
+  const requests: string[] = []
+  const run = (pause: boolean) => {
+    const worker = start(q, q.claim()!, source, async (role) => async (request, signal) => {
+      requests.push(request.key)
+      const pending = complete({
+        providerId: target.provider, id: role!, baseUrl: server.baseUrl,
+        contextTokens: target.contextTokens, maxTokens: target.maxTokens,
+      }, request, signal)
+      if (pause && q.unknown(id).length === 2) {
+        q.command(id, 'PAUSE')
+        worker.control('PAUSE')
+      }
+      return pending
+    }, spawnRealReader(), validator(source, q))
+    return worker.finished
+  }
+
+  await run(true)
+  assert.equal(q.get(id).state, 'paused', q.get(id).error ?? undefined)
+  assert.deepEqual(server.hits.map(hit => hit.model), ['fields', 'fields'])
+  assert.deepEqual(q.unknown(id), [])
+  assert.equal(Object.keys(q.latest(id)!.answers).length, 2)
+  assert.equal(q.latest(id)!.snapshot.coverage.processingComplete, false)
+  q.resume(id)
+  await run(false)
+  assert.equal(q.get(id).state, 'complete', q.get(id).error ?? undefined)
+  assert.equal(server.hits.filter(hit => hit.model === 'fields').length, 3)
+  assert.ok(server.hits.some(hit => hit.model === 'reasoning'))
+  assert.equal(new Set(requests).size, requests.length)
+  assert.deepEqual(q.latest(id)!.snapshot.records, [{ title: 'Atlante' }])
+  assert.equal(q.latest(id)!.snapshot.coverage.processingComplete, true)
+  assert.deepEqual(q.unknown(id), [])
 })
 
 test('P4-16 E2E: legacy v2 single-target -> v3 dual-target -> v3 shared-target preserves unchanged role answers across real worker.ts <-> reader.py', async (t) => {

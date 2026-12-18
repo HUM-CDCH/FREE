@@ -31,7 +31,10 @@ export type Request = {
   nuextractMode?: boolean
   timeoutMs?: number
 }
-export type Reply = { text: string; inputTokens: number; outputTokens: number; finish?: 'length' }
+export type Reply = {
+  text: string; inputTokens: number; outputTokens: number; finish?: 'length'
+  reviewTokens?: [number, number | null][]
+}
 export type BeforeRetry = () => Promise<void> | void
 export type HttpModelInfo = { id: string; label?: string }
 export type HttpProviderKind = Exclude<ProviderKind, 'codex-cli' | 'claude-code'>
@@ -104,6 +107,7 @@ function object(text: string) {
 
 const CAPABILITY_CACHE_MAX = 256
 const noExtraKwargsCache = new Set<string>()
+const noLogprobsCache = new Set<string>()
 const promptOnlyCache = new Set<string>()
 
 /**
@@ -606,6 +610,7 @@ function cacheCapability(cache: Set<string>, entryKey: string) {
 
 export function resetTransportCapabilityCaches() {
   noExtraKwargsCache.clear()
+  noLogprobsCache.clear()
   promptOnlyCache.clear()
 }
 
@@ -1189,6 +1194,112 @@ function runVerifyDispatchSync(config: ModelConfig, signal: AbortSignal | undefi
   signal?.throwIfAborted()
 }
 
+export type TokenizeRequest = Pick<Request, 'system' | 'user' | 'schema'> & { probe: boolean }
+export type TokenCount = { count: number; context: number; fingerprint?: string }
+
+function schemaSystem(system: string, schema?: Record<string, unknown>) {
+  return schema ? system + '\nReply JSON schema:\n' + JSON.stringify(schema) : system
+}
+
+/** Only the writer knows the selected destination and credential. The counter sees numbers and a probe digest. */
+export async function tokenize(
+  config: ModelConfig,
+  request: TokenizeRequest,
+  signal: AbortSignal,
+): Promise<TokenCount | null> {
+  config = { ...config }
+  validateConfig(config)
+  const { id, providerId, baseUrl, apiKey } = config
+  if (providerId !== 'vllm') reject('invalid_budget', true)
+  const schema = request.schema && format(request.schema)
+  const hidden = Boolean(request.schema?.['x-free-hidden'])
+  const responseFormat = schema ? 'json_schema' : 'json_object'
+  const system = schemaSystem(request.system, hidden ? undefined : schema)
+  const promptOnly = promptOnlyCache.has(capabilityCacheKey(providerId, baseUrl, id, apiKey, responseFormat))
+  const extra = !noExtraKwargsCache.has(capabilityCacheKey(providerId, baseUrl, id, apiKey))
+  const body = JSON.stringify({
+    model: id,
+    add_generation_prompt: true,
+    messages: [
+      { role: 'system', content: promptOnly ? promptOnlySystem(system, responseFormat, hidden ? schema : undefined) : system },
+      { role: 'user', content: request.user },
+    ],
+    ...(extra ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+  })
+  // Preserve any routing prefix before the OpenAI API suffix, including behind a reverse proxy.
+  const endpoint = appendUrlPath(baseUrl.replace(/\/v1\/*$/, ''), 'tokenize')
+  runVerifyDispatchSync(config, signal)
+  const { response, clear, abort } = await fetchWithCallTimeout(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(apiKey && { Authorization: 'Bearer ' + apiKey }) },
+    body,
+  }, signal, 60_000)
+  try {
+    if (!response.ok) {
+      abort()
+      if (request.probe && [404, 405, 501].includes(response.status)) return null
+      if ([401, 403].includes(response.status)) reject('credential_rejected', true)
+      reject(response.status === 429 || response.status >= 500 ? 'provider_unavailable' : 'invalid_budget', true)
+    }
+    const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES, false, abort)
+    const { count, max_model_len: context, tokens } = object(raw)
+    if (!Number.isSafeInteger(count) || count < 1 || !Number.isSafeInteger(context) || context < 2 ||
+        (tokens !== undefined && (!Array.isArray(tokens) || tokens.length !== count ||
+          tokens.some((id: unknown) => typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0)))) {
+      reject('invalid_budget', true)
+    }
+    if (!request.probe) return { count, context }
+    // A server without probe IDs cannot establish a stable template for a later replay.
+    if (!tokens) return null
+    const fingerprint = createHash('sha256').update(JSON.stringify([context, tokens, extra, promptOnly])).digest('hex')
+    return { count, context, fingerprint }
+  } finally { clear() }
+}
+
+// Calibrated by kei_exp.kie.extract.token_lineage. A different served model,
+// prompt-only rewrite or partial byte stream has no calibrated token signal.
+const REVIEW_MODEL = 'nvidia/Qwen3.8-27B-NVFP4'
+
+function chosenTokens(text: unknown, content: unknown, limit: number): Reply['reviewTokens'] {
+  if (typeof text !== 'string' || !text || !Array.isArray(content)) return
+  const payload = Buffer.from(text)
+  const result: NonNullable<Reply['reviewTokens']> = []
+  let offset = 0
+  for (const token of content) {
+    if (offset === payload.length) break // trailing stop token
+    const bytes = token?.bytes, probability = token?.logprob
+    if (result.length >= limit ||
+        !Array.isArray(bytes) || !bytes.length || offset + bytes.length > payload.length ||
+        !bytes.every((byte, i) => byte === payload[offset + i])) return
+    offset += bytes.length
+    // Keep a gap local to the scalars overlapping that token. The shared
+    // scorer abstains for them while preserving other, exactly bound readings.
+    result.push([bytes.length, Number.isFinite(probability) && probability <= 0 ? probability : null])
+  }
+  if (offset === payload.length && result.some(([, p]) => p !== null)) return result
+}
+
+function rejectsLogprobs(body: string): boolean {
+  const parameter = /^(?:top_)?logprobs$/
+  let message: unknown
+  try {
+    const data = JSON.parse(body)
+    if (Array.isArray(data?.detail)) {
+      return !!data.detail.length && data.detail.every((item: any) =>
+        item?.type === 'extra_forbidden' && Array.isArray(item.loc) && item.loc.length === 2 &&
+        item.loc[0] === 'body' && typeof item.loc[1] === 'string' && parameter.test(item.loc[1]))
+    }
+    const error = data?.error ?? data
+    if (error?.param != null) {
+      if (typeof error.param !== 'string' || !parameter.test(error.param)) return false
+      if (error.code === 'unsupported_parameter' || error.code === 'unknown_parameter') return true
+    }
+    message = typeof error === 'string' ? error : error?.message
+  } catch { message = body }
+  return typeof message === 'string' &&
+    /^(?:(?:(?:unsupported|unknown|unrecognized) (?:field|parameter|argument):?|(?:this |the )?model does not support) ['"]?(?:top_)?logprobs['"]?|['"]?(?:top_)?logprobs['"]? (?:is |are )?not supported)\.?$/i.test(message.trim())
+}
+
 async function http(
   config: ModelConfig,
   request: Request & { responseFormat: ResponseFormat },
@@ -1276,6 +1387,9 @@ async function http(
     }
   }
 
+  let capture = (providerId === 'vllm' || providerId === 'openai-compatible') &&
+    id === REVIEW_MODEL && ['entry', 'record', 'document'].includes(request.stage) &&
+    responseFormat === 'json_schema' && !request.nuextractMode && !noLogprobsCache.has(extraKey)
   let sendExtraKwargs =
     (providerId === 'openai-compatible' || providerId === 'vllm') && !noExtraKwargsCache.has(extraKey)
   let useStructuredFormat = responseFormat !== 'text' && !promptOnlyCache.has(promptKey)
@@ -1287,6 +1401,7 @@ async function http(
     const payload: Record<string, unknown> = {
       model: id,
       messages: [{ role: 'system', content: effectiveSystem }, { role: 'user', content: user }],
+      ...(capture && !promptOnly ? { logprobs: true, top_logprobs: 5 } : {}),
       ...(providerId === 'openai'
         ? { max_completion_tokens: max_tokens, store: false }
         : providerId === 'vllm'
@@ -1336,6 +1451,12 @@ async function http(
         if (response.status === 400 || response.status === 422) {
           const kind = classifyHttp4xxError(errBody, id)
           if (kind === 'context_exceeded') reject('context_exceeded', true)
+          if (capture && !promptOnly && rejectsLogprobs(errBody)) {
+            await runVerifyRetry(beforeRetry, signal)
+            cacheCapability(noLogprobsCache, extraKey)
+            capture = false
+            continue
+          }
           // Strictly retry extra-kwargs rejection before structured-output fallback so an error body
           // echoing the request's `response_format` never drops structured output or leaks hidden probes.
           if (kind === 'extra_kwargs' && sendExtraKwargs) {
@@ -1378,7 +1499,10 @@ async function http(
           promptOnly,
         }
       }
-      return { text: choice.message?.content, inputTokens, outputTokens, promptOnly }
+      const text = choice.message?.content
+      const reviewTokens = capture && !promptOnly && body.model === REVIEW_MODEL
+        ? chosenTokens(text, choice.logprobs?.content, max_tokens) : undefined
+      return { text, inputTokens, outputTokens, promptOnly, ...(reviewTokens ? { reviewTokens } : {}) }
     } catch (error) {
       if (signal?.aborted) reject('cancelled')
       if (wasTimeout()) reject('provider_unavailable', false)
@@ -3348,9 +3472,7 @@ export async function complete(
     signal?.throwIfAborted()
     const { max_tokens } = request
     if (!Number.isSafeInteger(max_tokens) || max_tokens < 1 || max_tokens > config.maxTokens || max_tokens >= config.contextTokens) reject()
-    const system = responseFormat === 'json_schema' && schema && !hiddenSchema
-      ? request.system + '\nReply JSON schema:\n' + JSON.stringify(schema)
-      : request.system
+    const system = schemaSystem(request.system, responseFormat === 'json_schema' && !hiddenSchema ? schema : undefined)
     const body: Request & { responseFormat: ResponseFormat } = {
       ...request,
       responseFormat,
@@ -3411,7 +3533,8 @@ export async function complete(
       }
       if (Array.isArray(schema.required) && schema.required.some(k => !Object.hasOwn(result, k))) reject()
       if (schema.additionalProperties === false && Object.keys(result).some(k => !Object.hasOwn((schema.properties ?? {}) as Record<string, unknown>, k))) reject()
-      return { text, inputTokens: reply.inputTokens, outputTokens: reply.outputTokens }
+      return { text, inputTokens: reply.inputTokens, outputTokens: reply.outputTokens,
+        ...(reply.reviewTokens && text === reply.text ? { reviewTokens: reply.reviewTokens } : {}) }
     }
     return { text: reply.text, inputTokens: reply.inputTokens, outputTokens: reply.outputTokens }
   } catch (error) {

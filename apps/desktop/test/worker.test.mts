@@ -8,7 +8,7 @@ import { durableValueSchema } from 'extraction/durable-contract'
 import { EXTRACT_INFERENCE_TIMEOUT_MS, screenGuidance, start, type StartOptions } from '../src/worker.ts'
 import type { LiveProgress } from '../src/durable.ts'
 const reply = { text: '{}', inputTokens: 40, outputTokens: 20 }
-function setup(t, mode = 'one', hook?) {
+function setup(t, mode = 'one', hook?, overrides = {}) {
   const db = new DatabaseSync(':memory:')
   t.after(() => db.close())
   const q = new Queue(db, hook)
@@ -21,6 +21,7 @@ function setup(t, mode = 'one', hook?) {
     strategy: 'CATALOG',
     generation: 'g',
     catalogConcurrency: mode === 'two' || mode === 'mixed' ? 2 : 1,
+    ...overrides,
   }
   const { id } = q.admit('req', inputs)
   const asks = []
@@ -64,6 +65,53 @@ for (const mode of ['crash', 'bad', 'repeat', 'wrong', 'invalid', 'truncated'])
     assert.equal(q.get(id).version, 0)
     assert.ok(!JSON.stringify(db.prepare('select * from job').all()).includes('secret'))
   })
+test('Article schedules at most two HTTP calls and keeps legacy or CLI attempts serial', async (t) => {
+  for (const [provider, reasoning, replayKeyVersion, limit] of [
+    ['ollama', undefined, 3, 2],
+    ['openai-compatible', 'vllm', 3, 2],
+    ['openai-compatible', undefined, 2, 1],
+    ['codex-cli', 'openai', 3, 1],
+    ['openai', 'claude-code', 3, 1],
+  ] as const) {
+    const { id, q, asks, startJob } = setup(t, 'p2-many', undefined, {
+      strategy: 'ARTICLE', target: { provider }, reasoningTarget: reasoning ? { provider: reasoning } : undefined,
+      replayKeyVersion, catalogConcurrency: 4,
+    })
+    let active = 0, peak = 0
+    const { worker } = startJob(async () => {
+      peak = Math.max(peak, ++active)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      active--
+      return reply
+    })
+    await worker.finished
+    assert.equal(q.get(id).state, 'complete')
+    assert.equal(asks.length, 3)
+    assert.equal(peak, limit, provider)
+  }
+})
+
+test('Article stop aborts both admitted calls without scheduling the next window', async (t) => {
+  const { id, q, asks, startJob } = setup(t, 'p2-many', undefined, {
+    strategy: 'ARTICLE', target: { provider: 'openai' }, replayKeyVersion: 3,
+  })
+  const aborted: string[] = []
+  const { worker } = startJob(async (request, signal) => {
+    await new Promise<void>(resolve => setImmediate(resolve))
+    if (asks.length === 2 && !signal.aborted) {
+      q.command(id, 'STOP')
+      worker.control('STOP')
+    }
+    if (signal.aborted) aborted.push(request.key)
+    return reply
+  })
+  await worker.finished
+  assert.equal(q.get(id).state, 'stopped')
+  assert.equal(q.get(id).version, 0)
+  assert.equal(asks.length, 2)
+  assert.deepEqual(aborted.sort(), asks.sort())
+})
+
 test('pause last response and resume', async (t) => {
   const { id, q, startJob, asks } = setup(t)
   const { worker } = startJob(async () => {

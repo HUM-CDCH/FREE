@@ -5,6 +5,7 @@ import {
   durableValueSchema,
   plannedRecords,
   type DurableValue,
+  type ValueCheck,
   type ResultPath,
   type SourceRange,
 } from 'extraction/durable-contract'
@@ -359,7 +360,15 @@ export class DurableStore {
     })
   }
 
-  private snapshotValues(jobId: string, version: number): { values: DurableValue[]; coverage: Record<string, unknown> | null; recordScopes?: Record<string, unknown> } {
+  // A checkpoint carries zero or one immutable review cut, separate from the
+  // values used by adoption, correction history and approval digests.
+  private assessmentVersion(jobId: string, version: number): number {
+    return version && this.q.db.prepare(
+      "SELECT 1 FROM checkpoint WHERE job=? AND version=? AND json_type(header, '$.snapshot.reviewChecks')='object'",
+    ).get(jobId, version) ? 1 : 0
+  }
+
+  private snapshotValues(jobId: string, version: number): { values: DurableValue[]; reviewChecks?: Record<string, ValueCheck>; coverage: Record<string, unknown> | null; recordScopes?: Record<string, unknown> } {
     if (version === 0) return { values: [], coverage: null }
     const packet = this.q.latest(jobId, version)
     if (!packet) throw Error('unknown_extraction')
@@ -368,7 +377,10 @@ export class DurableStore {
       .parse(packet.snapshot.values)
       .filter(v => !isRetiredNativePlaceholder(v))
     const recordScopes = isRecord(packet.snapshot.recordScopes) ? packet.snapshot.recordScopes : undefined
-    return { values, coverage: packet.snapshot.coverage ?? null, recordScopes }
+    const reviewChecks = isRecord(packet.snapshot.reviewChecks)
+      ? packet.snapshot.reviewChecks as Record<string, ValueCheck>
+      : undefined
+    return { values, coverage: packet.snapshot.coverage ?? null, recordScopes, reviewChecks }
   }
 
   snapshotValue(id: string, snapshotVersion: number, valueId: string): { head: Job; value: DurableValue } | null {
@@ -526,7 +538,7 @@ export class DurableStore {
       },
       sourceRevisionId: head.inputs.sourceRevisionId,
       snapshotVersion: head.version,
-      assessmentVersion: 0,
+      assessmentVersion: this.assessmentVersion(id, head.version),
       assessmentAwaited: false,
       feedbackVersion,
       latestFinalization,
@@ -561,7 +573,6 @@ export class DurableStore {
     const snapshotVersion = input.snapshotVersion ?? head.version
     const latestFeedback = this.projectFeedbackVersion(head.inputs.projectId)
     const feedbackVersion = input.feedbackVersion ?? latestFeedback
-    const assessmentVersion = input.assessmentVersion ?? 0
     if (
       !Number.isInteger(snapshotVersion) ||
       snapshotVersion < 0 ||
@@ -569,8 +580,7 @@ export class DurableStore {
       !Number.isInteger(feedbackVersion) ||
       feedbackVersion < 0 ||
       feedbackVersion > latestFeedback ||
-      !Number.isInteger(assessmentVersion) ||
-      assessmentVersion !== 0
+      (input.assessmentVersion !== undefined && input.assessmentVersion !== 0 && input.assessmentVersion !== 1)
     ) {
       throw Error('invalid_request')
     }
@@ -582,7 +592,9 @@ export class DurableStore {
       throw Error('invalid_request')
     }
 
-    const { values: allValues, coverage } = this.snapshotValues(id, snapshotVersion)
+    const { values: allValues, coverage, reviewChecks } = this.snapshotValues(id, snapshotVersion)
+    const assessmentVersion = input.assessmentVersion ?? (reviewChecks ? 1 : 0)
+    if (assessmentVersion && !reviewChecks) throw Error('invalid_request')
     const valuesById = new Map(allValues.map(v => [v.id, v]))
     const rawCorrections = this.loadCorrectionsUpTo(id, feedbackVersion)
     const cuts = foldCutCorrections(rawCorrections, snapshotVersion, valuesById)
@@ -628,6 +640,8 @@ export class DurableStore {
       const editedCells = cut?.editedCells
       return {
         ...value,
+        ...(assessmentVersion && reviewChecks && Object.hasOwn(reviewChecks, value.id)
+          ? { check: reviewChecks[value.id] } : {}),
         links,
         ...projection,
         ...(revision !== undefined ? { reviewRevision: revision } : {}),

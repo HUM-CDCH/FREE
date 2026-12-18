@@ -23,9 +23,10 @@ import { serveRpc } from './rpc-frame.ts'
 import { Library, type SourceLayout } from './library.ts'
 import type { OcrModel } from './models.ts'
 import { Preparation } from './preparation.ts'
+import { verifiedReviewModels } from './review-signals.ts'
 import { Queue } from './queue.ts'
 import { Reviews } from './reviews.ts'
-import { complete, createCodexAuthController, listCodexModels, resolveCodexExecutable, type BeforeRetry } from './transport.ts'
+import { complete, tokenize, createCodexAuthController, listCodexModels, resolveCodexExecutable, type BeforeRetry } from './transport.ts'
 import { probe } from './probe.ts'
 import { screenGuidance, start } from './worker.ts'
 import { access } from './vault.ts'
@@ -382,7 +383,7 @@ function open(db: DatabaseSync, profile: string) {
       screenGuidance(durableStore.activeGuidance(job.inputs.projectId), containsSensitiveGuidanceIn)
     signal.throwIfAborted()
     const child = spawn(python, ['-u', resolve(scripts, 'reader.py')], isolated)
-    return start(q, job, document, async (callRole) => {
+    const authorizeRole = async (callRole?: 'fields' | 'reasoning') => {
       if (admissionPin?.invalidated) throw Error('connection_changed')
       const activeTarget = callRole === 'reasoning' && reasoningTarget ? reasoningTarget : fieldsTarget
       const activeConfig = callRole === 'reasoning' && reasoningConfig ? reasoningConfig : fieldsConfig
@@ -405,6 +406,10 @@ function open(db: DatabaseSync, profile: string) {
       if (current.providerId === 'codex-cli' && runtimeRoot) {
         await codexRuntime.ensureReady(signal)
       }
+      return { current, activeTarget, activeCredGen }
+    }
+    return start(q, job, document, async (callRole) => {
+      const { current, activeTarget, activeCredGen } = await authorizeRole(callRole)
       return (request, abort) => boundComplete(current, request, abort, undefined, async () => {
         if (admissionPin?.invalidated) throw Error('connection_changed')
         if (connections.credentialGeneration(activeTarget.id) !== activeCredGen) throw Error('connection_changed')
@@ -417,6 +422,12 @@ function open(db: DatabaseSync, profile: string) {
       })
     }, child, validator(document, q), {
       loadGuidance,
+      reviewModels: verifiedReviewModels(preparation),
+      tokenize: async (role, request, abort, running) => {
+        const { current } = await authorizeRole(role)
+        if (!running()) throw Error('cancelled')
+        return tokenize(current, request, AbortSignal.any([abort, shutdown.signal]))
+      },
       onProgress: progress => engine.setLiveProgress(job.id, progress),
     })
   }, () => connections.getCodexAuthEpoch(), (t) => connections.snapshotConfig(t), () => connections.getClaudeAuthEpoch())

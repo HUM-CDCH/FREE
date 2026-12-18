@@ -69,6 +69,19 @@ test('Article checks every printing of a quoted date against its own source span
   }
 })
 
+test('only an incomplete provisional Article value can carry interim attribution', () => {
+  const { job, packet, check, value } = fixture('article')
+  value.evidence[0].producer.partialRecord = true
+  assert.throws(() => check(job, packet))
+  packet.snapshot.coverage.processingComplete = false
+  packet.snapshot.coverage.incomplete = true
+  assert.throws(() => check(job, packet))
+  value.grounding = 'provisional'
+  check(job, packet)
+  value.evidence[0].producer.partialRecord = false
+  assert.throws(() => check(job, packet))
+})
+
 test('unprocessed and provisional readings', () => {
   const { job, packet, check, value } = fixture()
   packet.snapshot.coverage.processingComplete = false

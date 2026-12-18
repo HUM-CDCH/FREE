@@ -20,6 +20,13 @@ test('record attribution context survives producer decoding and projection separ
   assert.equal(evidenceSchema.safeParse({ ...plain, context: [{ ...span, segment: 'invented' }] }).success, false)
 })
 
+test('interim Article attribution survives decoding for adoption, without changing displayed evidence', () => {
+  const producer = evidenceSchema.parse({ ...plain, partialRecord: true })
+  assert.equal(producer.partialRecord, true)
+  assert.deepEqual(plainEvidenceLink(producer, 'a_p1_s0'), plainEvidenceLink(plain, 'a_p1_s0'))
+  assert.equal(evidenceSchema.safeParse({ ...plain, partialRecord: false }).success, false)
+})
+
 test('a producer link names its segment anchor, or its cell anchor inside a table', () => {
   assert.equal(evidenceAnchorIdOf(plain), 'a_p1_s0')
   assert.equal(evidenceAnchorIdOf({ ...plain, cell: 'r1_c2' }), 'a_p1_s0_r1_c2')

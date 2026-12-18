@@ -62,14 +62,15 @@ def judgment(scalar, technique, version, threshold, score, reason, digest):
     return {**entry, "status": "ok", "label": 0 if score >= threshold else 1, "score": score, "inputDigest": digest}
 
 
-def assess(snapshot):
+def assess(snapshot, *, encode=None):
     if snapshot["strategy"] not in ("ARTICLE", "CATALOG") or snapshot["final"] is not True:
         raise ValueError("Review scoring requires a completed Article or Catalog snapshot")
     scalars = list(occurrences(snapshot["values"]))
     tokens = {(entry["valueId"], tuple(entry["path"])): entry for entry in snapshot["tokenSignals"]}
     # The last durable attempt must survive even a native crash in the encoder on every previous attempt.
     inputs = [(scalar.field, scalar.value) for scalar in scalars]
-    distances = embedding.score_snapshot(inputs, retry_exhausted=snapshot.get("lastAttempt", False))
+    distances = embedding.score_snapshot(inputs, retry_exhausted=snapshot.get("lastAttempt", False),
+                                         **({"encode": encode} if encode is not None else {}))
     judgments = []
     for scalar, distance in zip(scalars, distances, strict=True):
         reading = token_reading(scalar, tokens.get((scalar.value_id, scalar.path)))

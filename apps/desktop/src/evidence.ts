@@ -238,6 +238,8 @@ export function validator(source: Source, q?: Queue) {
         }
       }
       for (const { producer } of value.evidence) {
+        if ('partialRecord' in producer)
+          requireValid(recordScope === 'document' && !coverage.processingComplete && value.grounding === 'provisional')
         const leaf = scalar(value, producer.path)
         requireValid(leaf !== undefined)
         index.verify(producer, leaf, owner.ranges)

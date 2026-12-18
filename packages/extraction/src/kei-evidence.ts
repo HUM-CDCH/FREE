@@ -57,6 +57,8 @@ const linkSchema = z.object({
 })
 /** Article locations cover the primary printing (and any repeated printings in `alternatives`), in canonical reading order. */
 export const evidenceSchema = linkSchema.extend({
+  // An interim Article root must be attributed again on adoption (retained._adopted_evidence).
+  partialRecord: z.literal(true).optional(),
   location: z.object({
     spans: z.array(span.strict()).min(1),
     alternatives: z.array(z.array(span.strict()).min(1)).min(1).optional(),

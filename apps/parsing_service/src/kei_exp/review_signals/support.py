@@ -34,26 +34,32 @@ def _load():
         return _load_files()
 
 
-def _load_files():
+def _load_files(directory=None):
     from safetensors import SafetensorError
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-    options = {"revision": REVISION, "local_files_only": True, "trust_remote_code": False}
+    options = {"local_files_only": True, "trust_remote_code": False}
+    if directory is None:
+        options["revision"] = REVISION
     try:
-        tokenizer = AutoTokenizer.from_pretrained(MODEL, **options)
-        model = AutoModelForSequenceClassification.from_pretrained(MODEL, use_safetensors=True, **options).eval()
+        tokenizer = AutoTokenizer.from_pretrained(directory or MODEL, **options)
+        model = AutoModelForSequenceClassification.from_pretrained(directory or MODEL, use_safetensors=True, **options).eval()
         label = next(index for index, name in model.config.id2label.items() if name.casefold() == "entailment")
     except (OSError, ValueError, RuntimeError, SafetensorError, StopIteration) as exc:
         raise ModelUnavailable from exc
     return tokenizer, model, label
 
 
-def _scores(pairs):
+def _scores(pairs, *, directory=None):
     """Entailment probabilities in input order; None means the pair exceeds the token limit.
     Scoring shortest first in token-budget batches avoids padding short pairs to the longest one."""
     import torch
 
-    tokenizer, model, entailment = _load()
+    if directory is None:
+        tokenizer, model, entailment = _load()
+    else:
+        with MODEL_LOADING:
+            tokenizer, model, entailment = _load_files(directory)
     encoded = tokenizer([premise for premise, _ in pairs], [claim for _, claim in pairs],
                         truncation=True, max_length=TOKEN_LIMIT + 1, return_attention_mask=False)
     rows = [{key: items[i] for key, items in encoded.items()} for i in range(len(pairs))]

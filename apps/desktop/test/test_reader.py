@@ -6,6 +6,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pytest
+
 from kei_exp.canonical import canonical_json
 from kei_exp.pagefile import (
     MANIFEST,
@@ -130,6 +132,98 @@ def _make_fixture(run_dir: Path, texts: list[str], *, context_tokens: int = 3276
     }
 
 
+def test_served_count_cache_is_per_role_and_attempt_and_replay_stays_pinned(tmp_path: Path):
+    import pytest
+    reader = _load_reader()
+    inputs = _make_fixture(tmp_path, ["Title: Atlante"], context_tokens=16384)
+    inputs["target"]["provider"] = "vllm"
+    inputs["reasoningTarget"] = {**inputs["target"], "model": "other", "contextTokens": 32768}
+    inputs["replayKeyVersion"] = 3
+    requests = []
+
+    def send(body):
+        requests.append(body)
+        fields = body["role"] == "fields"
+        return {"count": 90 if fields else 180, "context": 24576, "fingerprint": ("a" if fields else "b") * 64}
+
+    counters, pins = reader._served_counters(inputs, (), send)
+    assert len(pins) == 2
+    assert len(requests) == 2 and all(r["probe"] for r in requests)
+    assert counters["fields"].context_tokens == 16384
+    assert counters["reasoning"].context_tokens == 24576
+    assert not getattr(counters["fields"], "upper_bound", False)
+    try:
+        for attempt in ("first", "second"):
+            with reader.tokens.counting(attempt):
+                for _ in range(2):
+                    assert counters["fields"].request_tokens("s", "u") == 90
+                    assert counters["reasoning"].request_tokens("s", "u") == 180
+        assert [r["role"] for r in requests[2:]] == ["fields", "reasoning"] * 2
+    finally:
+        reader.tokens.forget("first")
+        reader.tokens.forget("second")
+    reply = {"request": {"budget": {"tokenizers": pins}}}
+    history = ({"answer": reply},)
+    assert reader._served_counters(inputs, history, send)[1] == pins
+    with pytest.raises(ValueError, match="invalid_budget"):
+        reader._served_counters(inputs, history, lambda _: None)
+    with pytest.raises(ValueError, match="invalid_budget"):
+        reader._served_counters(inputs, history, lambda body: {**send(body), "fingerprint": "c" * 64})
+    with pytest.raises(ValueError, match="invalid_budget"):
+        reader._served_counters(inputs, (), lambda body: {**send(body), "context": 1000})
+    assert reader._served_counters(inputs, (), lambda _: None) == ({}, {})
+    requests.clear()
+    assert reader._served_counters(inputs, ({"legacy": {"text": "{}"}},), send) == ({}, {})
+    assert reader._served_counters({**inputs, "replayKeyVersion": 2}, (), send) == ({}, {})
+    assert requests == []
+
+
+def test_served_count_unlocks_long_article_recall_before_context_overflow(tmp_path: Path):
+    reader = _load_reader()
+    # Four short-looking pages in the byte budget. The served tokenizer reports
+    # more than 6,144 source tokens, still fitting in the model's full context.
+    inputs = _make_fixture(tmp_path, ["Marker 1 " + "x " * 1700])
+    inputs["target"]["provider"] = "vllm"
+    inputs["replayKeyVersion"] = 3
+    inputs["options"]["article"]["row_blocks"] = "auto"
+    directory = tmp_path / "result"
+    manifest = json.loads((directory / MANIFEST).read_bytes())
+    original = json.loads(page_path(directory, 1).read_bytes())
+    for i in range(2, 5):
+        page = {**original, "page": i}
+        raw = json.dumps(page).replace("Marker 1", f"Marker {i}").encode()
+        page_path(directory, i).write_bytes(raw)
+        manifest["pages"][str(i)] = {"sha256": hashlib.sha256(raw).hexdigest(), "complete": True}
+    manifest["page_count"] = 4
+    inputs["sourceDigest"] = manifest["digest"] = result_digest(
+        {int(i): item["sha256"] for i, item in manifest["pages"].items()})
+    (directory / MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+
+    def send(body):
+        return {"count": 200 + len(body["user"].split()), "context": 32768, "fingerprint": "a" * 64}
+
+    conservative = reader.step(inputs, tmp_path, {}, article_concurrency=2)
+    assert len(conservative["pending"]) == 1
+    assert all(f"Marker {i}" in conservative["pending"][0]["user"] for i in range(1, 5))
+    served, pins = reader._served_counters(inputs, (), send)
+    planned = reader.step(inputs, tmp_path, {}, article_concurrency=2, served=served, tokenizer_pins=pins)
+    assert len(planned["pending"]) == 2
+    for request in planned["pending"]:
+        assert request["budget"]["source"] == "vllm:/tokenize"
+        assert request["budget"]["counted"] == send(request)["count"]
+        assert any(f"Marker {i}" not in request["user"] for i in range(1, 5))
+
+
+def test_preflight_interruption_keeps_only_valid_paid_peers():
+    reader = _load_reader()
+    schema = {"type": "object", "required": ["title"]}
+    snapshot = {"coverage": {"processingComplete": False}}
+    pending = [{"key": key, "schema": schema} for key in ("ok", "bad", "later")]
+    result = reader._drain_counting({"snapshot": snapshot, "pending": pending},
+                                    {"ok": {"text": '{"title":"x"}'}, "bad": {"text": '{}'}})
+    assert result == {"snapshot": snapshot, "pending": [pending[1]], "rejected": ["bad"], "done": False}
+
+
 def test_article_row_blocks_replay_preserves_cell_evidence(tmp_path: Path):
     reader = _load_reader()
     text = "Code\tQty\nA1\t4\nB2\t7"
@@ -215,6 +309,55 @@ def _reply_ok(req: dict) -> dict:
 
 def _reply_length(req: dict) -> dict:
     return {"text": "", "inputTokens": 40, "outputTokens": min(req["max_tokens"], 128), "finish": "length"}
+
+
+@pytest.mark.parametrize("pins", [{"batches_version": 2, "row_blocks": "auto"}, {"batches_version": 2}, {}])
+def test_parallel_article_windows_match_serial_replay_and_preserve_paid_peers(tmp_path: Path, pins):
+    reader = _load_reader()
+    # Each passage fits but no pair fits in this budget. The first turn therefore
+    # has three independent windows and must send only two of them to the worker.
+    inputs = _make_fixture(tmp_path, [
+        "Title: Atlante. " + "detail " * 625,
+        "Second observation. " + "place " * 715,
+        "Third section. " + "ground " * 605,
+    ], context_tokens=12000)
+    inputs["replayKeyVersion"] = 3
+    inputs["options"]["article"].pop("batches_version")
+    inputs["options"]["article"].update(pins)
+    original_options = canonical_json(inputs["options"])
+    inputs["reasoningTarget"] = {**inputs["target"], "model": "reasoning"}
+
+    def finish(width):
+        answers, rounds = {}, []
+        for _ in range(10):
+            state = reader.step(inputs, tmp_path, answers, article_concurrency=width)
+            if state["done"]:
+                return rounds, answers, state["snapshot"]
+            batch = state["pending"][:width]
+            rounds.append([req["stage"] for req in batch])
+            # Deliberately return the second result first.
+            for req in reversed(batch):
+                assert req["role"] == ("fields" if req["stage"] == "record" else "reasoning")
+                answers[req["key"]] = _reply_ok(req)
+        raise AssertionError("Article did not finish")
+
+    serial, original, snapshot = finish(1)
+    parallel, answers, final = finish(2)
+    assert len(parallel) < len(serial)
+    assert canonical_json(inputs["options"]) == original_options
+    assert answers == original and final == snapshot
+    assert final["records"] == [{"title": "Atlante"}] and final["coverage"]["processingComplete"]
+    replay = reader.step(inputs, tmp_path, original, article_concurrency=2)
+    assert replay["done"] and not replay["pending"] and replay["snapshot"] == snapshot
+
+    first, second = reader.step(inputs, tmp_path, {}, article_concurrency=2)["pending"]
+    assert first["stage"] == second["stage"] == "record"
+    assert reader.step(inputs, tmp_path, {})["pending"] == [first]
+    fresh = {first["key"]: answers[first["key"]], second["key"]: {**answers[second["key"]], "text": '{"wrong":1}'}}
+    state = reader.step(inputs, tmp_path, fresh, fresh=fresh, article_concurrency=2)
+    assert state["rejected"] == [second["key"]]
+    assert state["snapshot"]["records"] == [{"title": "Atlante"}]
+    assert first["key"] not in {req["key"] for req in state["pending"]}
 
 
 def test_unrecovered_leaf_emitted_while_recovered_subdivided_sibling_stays_cached(tmp_path: Path):

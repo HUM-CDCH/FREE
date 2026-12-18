@@ -122,6 +122,7 @@ async function setupWorkspace(t: Parameters<Parameters<typeof test>[1]>[0], opts
     error?: string
     startPage?: number
     recordScopes?: Record<string, unknown>
+    reviewChecks?: Record<string, unknown>
   }) {
     const src = params.sourceRev ?? source
     const selId = randomUUID()
@@ -160,6 +161,7 @@ async function setupWorkspace(t: Parameters<Parameters<typeof test>[1]>[0], opts
         snapshot: {
           records: [{}],
           ...(params.recordScopes ? { recordScopes: params.recordScopes } : {}),
+          ...(params.reviewChecks ? { reviewChecks: params.reviewChecks } : {}),
           values,
           coverage: { processingComplete: final, sourceGeneration: src.generation },
         },
@@ -199,6 +201,39 @@ async function setupWorkspace(t: Parameters<Parameters<typeof test>[1]>[0], opts
     admitAndPublish,
   }
 }
+
+test('an optional review assessment stays pinned and never changes the decision revision', async t => {
+  const { ws, q, schemaInit, admitAndPublish } = await setupWorkspace(t)
+  const path = ['records', 0, 'title']
+  const check = { protocol: 2, judgments: [
+    { path, technique: 'token', status: 'ok', label: 0 },
+    { path, technique: 'embedding', status: 'unavailable', label: null, reason: 'population' },
+  ] }
+  const { jobId: id } = admitAndPublish({
+    schemaRevisionId: schemaInit.id, def: articleDef, final: true,
+    values: [{ id: 'value', path, recordId: 'rec-0', fieldId: titleField.id, node: titleField,
+      modelValue: 'First reading', processing: 'saved', grounding: 'ungrounded', lineage: [], evidence: [] }],
+    reviewChecks: { value: check },
+  })
+  const head = await ws.call('durableRead', { id })
+  assert.equal(head.assessmentVersion, 1)
+  assert.equal(head.assessmentAwaited, false)
+  const page = await ws.call('durablePage', { id })
+  assert.equal(page.assessmentVersion, 1)
+  assert.deepEqual(page.values[0].check, check)
+  assert.equal(page.reviewCounts.toCheck, 1)
+  const saved = await ws.call('durableSaveCorrection', {
+    id, valueId: 'value', snapshotVersion: 1, expectedRevision: 0, action: 'APPROVED', evidence: [],
+  })
+  assert.equal(saved.revision, 1)
+  const original = await ws.call('durablePage', { id, assessmentVersion: 0 })
+  const assessed = await ws.call('durablePage', { id, assessmentVersion: 1 })
+  assert.equal(original.values[0].check, undefined)
+  assert.deepEqual(assessed.values[0].check, check)
+  assert.deepEqual(original.values[0].correction, assessed.values[0].correction)
+  assert.equal(assessed.reviewCounts.approved, 1)
+  assert.equal(q.latest(id).snapshot.values[0].check, undefined)
+})
 
 test('durableRead, durablePage (full evidence links + pagination), durableSaveCorrection, durableSaveCellApproval, secret screening, and durableFinalize on paused/failed jobs', async (t) => {
   const { ws, q, engine, project, schemaInit, admitAndPublish } = await setupWorkspace(t)

@@ -65,6 +65,7 @@ export type DurableCommandResult = {
 }
 type Value = { id: string; selectionId: string; lineage?: unknown; [key: string]: unknown }
 export type StoredAnswer = {
+  reviewTokens?: [number, number | null][]
   text: string
   inputTokens: number
   outputTokens: number

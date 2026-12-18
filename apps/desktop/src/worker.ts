@@ -3,8 +3,10 @@ import { randomUUID } from 'node:crypto'
 import type { LiveProgress, PlannedUnitProgress } from './durable.ts'
 import type { Job, Packet, Queue } from './queue.ts'
 import type { Source } from './library.ts'
+import { readReviewChecks, type ReviewModels } from './review-signals.ts'
+import { DESKTOP_PROVIDERS } from './connections.ts'
 
-import { isUnbilledFailure, type Request } from './transport.ts'
+import { isUnbilledFailure, type Request, type TokenCount, type TokenizeRequest } from './transport.ts'
 type PendingCall = Request & {
   key: string
   role?: 'fields' | 'reasoning'
@@ -23,6 +25,7 @@ type Frame = {
   rejected: string[]
   truncated: string[]
   progress?: LiveProgress
+  reviewKinds?: unknown
 }
 export type GuidanceItem = { id: string; candidate: Record<string, unknown>; included?: boolean }
 
@@ -70,11 +73,11 @@ const failures = new Set([
   'codex_unsafe_path', 'codex_platform_blocked', 'claude_not_installed',
 ])
 
-function frame(line: Buffer, answers: Packet['answers'], generation: string): Frame {
+function frame(decoded: ReturnType<typeof JSON.parse>, answers: Packet['answers'], generation: string): Frame {
   const {
     snapshot, pending, done, error, rejected = [], truncated = [],
     discovery, reading, recordsFinal, plannedUnits,
-  } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(line))
+  } = decoded
   if (error) throw Error(error)
   if (!Array.isArray(rejected) || rejected.length > 4 || !Array.isArray(truncated) || !Array.isArray(pending) || done !== !pending.length ||
       !Array.isArray(snapshot?.values) || !Array.isArray(snapshot.records) || snapshot.coverage?.sourceGeneration !== generation ||
@@ -141,11 +144,26 @@ function frame(line: Buffer, answers: Packet['answers'], generation: string): Fr
     progress.plannedUnits = plannedUnits
     hasProgress = true
   }
-  return { snapshot, pending, done, rejected, truncated, ...(hasProgress ? { progress } : {}) }
+  return { snapshot, pending, done, rejected, truncated, reviewKinds: decoded.reviewKinds, ...(hasProgress ? { progress } : {}) }
+}
+
+// The durable planner emits only independent requests in a round. Bound the total
+// across both roles, including when both use the same local HTTP endpoint.
+const ARTICLE_CONCURRENCY = 2
+
+function workerConcurrency(inputs: Job['inputs']): number {
+  if (inputs.strategy === 'CATALOG') return Math.min(4, Math.max(1, Number(inputs.catalogConcurrency) || 1))
+  if (inputs.strategy !== 'ARTICLE' || inputs.replayKeyVersion !== 3) return 1
+  const http = (target: unknown) => target && typeof target === 'object' && 'provider' in target &&
+    DESKTOP_PROVIDERS.some(p => p.kind === target.provider && p.transport === 'http')
+  return http(inputs.target) && http(inputs.reasoningTarget ?? inputs.target) ? ARTICLE_CONCURRENCY : 1
 }
 
 export const EXTRACT_INFERENCE_TIMEOUT_MS = 300_000
 export type StartOptions = {
+  reviewModels?: ReviewModels
+  tokenize?: (role: 'fields' | 'reasoning', request: TokenizeRequest, signal: AbortSignal,
+    running: () => boolean) => Promise<TokenCount | null>
   inferenceTimeoutMs?: number
   guidance?: readonly GuidanceItem[]
   loadGuidance?: () => Promise<readonly GuidanceItem[]>
@@ -159,7 +177,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
   const closed = new Promise<void>(resolve => child.once('close', () => { abort.abort(); resolve() }))
   const output = child.stdout[Symbol.asyncIterator]()
   const { id, inputs } = job
-  const concurrency = inputs.strategy === 'CATALOG' ? Math.min(4, Math.max(1, Number(inputs.catalogConcurrency) || 1)) : 1
+  const concurrency = workerConcurrency(inputs)
   const missing = Array.isArray(inputs.incompletePages) && inputs.incompletePages.length > 0
   let cursor = job, sequence = 0, draining = false, unsaved = false
 
@@ -189,10 +207,12 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
     }
   }
 
+  const servedContexts = new Map<'fields' | 'reasoning', number>()
+  let countingFailure: string | undefined
   async function exchange(message: unknown, answers: Packet['answers']) {
     const chunks: Buffer[] = []
     let bytes = 0
-    // This watchdog covers only the local reader, never model inference.
+    // Each reader exchange may include bounded tokenizer requests, never model inference.
     const timeout = setTimeout(kill, 120_000)
     try {
       if (child.stdout.readableLength) throw Error('reader_failed')
@@ -205,7 +225,31 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
         const newline = value.indexOf(10)
         if (newline < 0) continue
         if (newline !== value.length - 1) throw Error('reader_failed')
-        return frame(Buffer.concat(chunks, bytes), answers, inputs.generation)
+        const decoded = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes)))
+        if (!decoded?.tokenize) return frame(decoded, answers, inputs.generation)
+        const { role, system, user, schema, probe } = decoded.tokenize
+        const target = role === 'reasoning' ? inputs.reasoningTarget : inputs.target
+        if (!options?.tokenize || inputs.replayKeyVersion !== 3 || countingFailure ||
+            (role !== 'fields' && role !== 'reasoning') ||
+            !target || typeof target !== 'object' || !('provider' in target) || target.provider !== 'vllm' ||
+            typeof system !== 'string' || typeof user !== 'string' || typeof probe !== 'boolean' ||
+            (schema != null && (typeof schema !== 'object' || Array.isArray(schema)))) throw Error('reader_failed')
+        chunks.length = 0
+        bytes = 0
+        try {
+          if (intent() !== 'RUN') throw Error('cancelled')
+          const result = await options.tokenize(role, { system, user, schema: schema ?? undefined, probe },
+            abort.signal, () => intent() === 'RUN')
+          if (probe && result) servedContexts.set(role, result.context)
+          if (!probe && (!result || result.context !== servedContexts.get(role))) throw Error('invalid_budget')
+          child.stdin.write(JSON.stringify(result) + '\n')
+        } catch (error) {
+          countingFailure = error instanceof Error && failures.has(error.message) ? error.message : 'provider_unavailable'
+          if (!draining) throw Error(countingFailure)
+          // Finish validating the previous round locally without dispatching more work.
+          child.stdin.write('{"interrupted":true}\n')
+        }
+        timeout.refresh()
       }
     } finally { clearTimeout(timeout) }
   }
@@ -246,6 +290,8 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
           version: selectionRow.historicalSnapshot,
           ...histPacket.snapshot,
         }
+        // Only the original producer values are eligible for adoption.
+        delete adoptedSnapshot.reviewChecks
         reprocessValueIds = selectionRow.reprocessValueIds
         // P4R3-12: Split answers across the adoption boundary:
         // - `priorAnswers`: committed up to `historicalSnapshot` (subject to selective reprocess exclusions)
@@ -277,6 +323,9 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
     let message: unknown = {
       inputs,
       directory: source.runDir,
+      ...(options?.tokenize && inputs.replayKeyVersion === 3 ? { tokenize: true } : {}),
+      // Scheduling is per attempt, outside selection inputs and their replay bindings.
+      ...(inputs.strategy === 'ARTICLE' && concurrency > 1 ? { articleConcurrency: concurrency } : {}),
       pdf: source.pdf,
       answers,
       ...(adoptedSnapshot ? { adoptedSnapshot, reprocessValueIds } : {}),
@@ -307,7 +356,8 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
           ? call.record
           : undefined
     for (;;) {
-      const { snapshot, pending, done, rejected, truncated, progress } = await exchange(message, answers)
+      const { snapshot, pending, done, rejected, truncated, progress, reviewKinds } = await exchange(message, answers)
+      failure ??= countingFailure
       const batch = pending.slice(0, concurrency)
       if (progress) {
         // Report only the entries actively dispatched in this round (capped to concurrency),
@@ -322,6 +372,11 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
             ? [...new Set(batchEntries)].sort((a, b) => a - b)
             : (progress.reading ?? []).slice(0, concurrency)
         options?.onProgress?.({ ...progress, reading: activeReading })
+      }
+      if (done && !missing && snapshot.coverage.processingComplete && !failure && intent() === 'RUN') {
+        draining = false
+        const checks = await readReviewChecks(snapshot, reviewKinds, options?.reviewModels, child, output, abort.signal, kill)
+        if (checks && intent() === 'RUN') snapshot.reviewChecks = checks
       }
       const command = intent()
       if (!command || command === 'STOP') return
@@ -396,6 +451,11 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
           if (!Number.isSafeInteger(inputTokens) || inputTokens < 0 ||
               !Number.isSafeInteger(outputTokens) || outputTokens < 0 || outputTokens > request.max_tokens)
             throw Error('invalid_answer')
+          if (request.budget?.source === 'vllm:/tokenize' && inputTokens !== request.budget.counted) {
+            // The provider did answer. Its usage cannot verify this plan, so do not publish its values.
+            save(() => q.answered(cursor, call))
+            throw Error('invalid_budget')
+          }
           const auditMeta = request.promptDigest
             ? {
                 promptDigest: request.promptDigest,
@@ -420,7 +480,8 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
             const parsed = typeof text === 'string' && JSON.parse(text)
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
               throw Error('invalid_answer')
-            replies[request.key] = { text, inputTokens, outputTokens, ...auditMeta }
+            replies[request.key] = { text, inputTokens, outputTokens, ...auditMeta,
+              ...(response.reviewTokens ? { reviewTokens: response.reviewTokens } : {}) }
           } else {
             throw Error('invalid_answer')
           }
