@@ -449,7 +449,7 @@ export function applyHttpDiscoveryResult(options: {
 
 export async function fetchHttpModels(
   invoke: Invoke,
-  params: { providerId: Exclude<Spec['provider'], 'codex-cli' | 'claude-code'>; baseUrl?: string; apiKey?: string },
+  params: { providerId: Exclude<Spec['provider'], 'codex-cli'>; baseUrl?: string; apiKey?: string },
   currentModel: string,
 ): Promise<{ state: HttpModelsState; model: string }> {
   try {
@@ -1398,11 +1398,14 @@ export function NewConnection({
     : httpModel
 
   async function loadHttpModels() {
-    if (provider === 'codex-cli' || provider === 'claude-code') return
+    if (provider === 'codex-cli') return
     const usesCustomBaseUrl = provider === 'openai-compatible' || provider === 'ollama' || provider === 'vllm'
     const baseUrl = usesCustomBaseUrl ? baseUrlInput.current?.value.trim() : undefined
-    const apiKey = resolveEndpointApiKey(provider, baseUrl, keyTargetUrlRef.current, password.current?.value)?.trim() || undefined
-    if (!apiKey && password.current?.value) clear()
+    const apiKey =
+      provider === 'claude-code'
+        ? undefined
+        : resolveEndpointApiKey(provider, baseUrl, keyTargetUrlRef.current, password.current?.value)?.trim() || undefined
+    if (provider !== 'claude-code' && !apiKey && password.current?.value) clear()
     const generation = ++httpModelsGenRef.current
     const editGenAtStart = httpModelEditGenRef.current
     setHttpModels({ phase: 'loading' })
@@ -1596,13 +1599,19 @@ export function NewConnection({
         )}
       </div>
       {provider !== 'codex-cli' && httpModels.phase === 'loading' && (
-        <p role="status" className="text-ink-muted">Checking available models from /models…</p>
+        <p role="status" className="text-ink-muted">
+          {provider === 'claude-code' ? 'Checking available Claude Code models…' : 'Checking available models from /models…'}
+        </p>
       )}
       {provider !== 'codex-cli' && httpModels.phase === 'error' && (
         <p role="alert" className="text-danger">{httpModels.message} Enter the model ID manually.</p>
       )}
       {provider !== 'codex-cli' && httpModels.phase === 'done' && httpDiscovered.length === 0 && (
-        <p role="status" className="text-ink-muted">No models returned by /models. Enter the model ID manually.</p>
+        <p role="status" className="text-ink-muted">
+          {provider === 'claude-code'
+            ? 'No models returned by Claude Code. Enter the model ID manually.'
+            : 'No models returned by /models. Enter the model ID manually.'}
+        </p>
       )}
       {provider !== 'codex-cli' && provider !== 'claude-code' && (
         <div key={provider} className="space-y-2.5">
@@ -1705,7 +1714,7 @@ export function RoleAssignmentsSection() {
                   disabled={!!busy}
                   onChange={event => assign({ [role]: event.target.value || null })}>
                   <option value="">{emptyLabel}</option>
-                  {connections.map((t, i) => t.credential !== 'forgotten' &&
+                  {connections.map((t, i) => t.credential !== 'forgotten' && t.model.trim().length > 0 &&
                     <option value={t.id} key={t.id}>{i + 1} · {t.model} · {t.baseUrl}</option>)}
                 </select>
               </ConnectionField>
@@ -1735,20 +1744,36 @@ export function SavedConnectionsSection() {
       <p>Testing sends “Title: Atlante” and a JSON schema with a random code. FREE saves and reads back the result in memory. PDFs stay on this device.</p>
       {connections.map((target, i) => {
         const { id, model, baseUrl, provider, credential } = target
+        const hasModel = model.trim().length > 0
         const missing = credential === 'session' && sessionMissing.includes(id)
         const codexBadge = provider === 'codex-cli' ? savedCodexRuntimeBadge(codexRuntime) : null
         const identity = JSON.stringify([id, provider, model, baseUrl])
         return <section key={identity} className="space-y-2 rounded-xl border border-line bg-surface p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h4 className="font-bold text-ink">{i + 1} · {providers[provider]} · {model}</h4>
+            <h4 className="font-bold text-ink">{i + 1} · {providers[provider]} · {hasModel ? model : 'No model selected'}</h4>
             <div className="flex flex-wrap items-center gap-1.5">
               {codexBadge && <Pill tone={codexBadge.tone}>{codexBadge.label}</Pill>}
+              {!hasModel && <Pill tone="stale">Model not selected</Pill>}
               <Pill tone={missing || credential === 'forgotten' ? 'stale' : 'neutral'}>
                 {missing ? 'Session key missing' : credentials[credential]}
               </Pill>
             </div>
           </div>
-          <p className="font-mono">{baseUrl}{provider === 'codex-cli' ? ' · ChatGPT account' : '/chat/completions'}</p>
+          <p className="font-mono">
+            {baseUrl}
+            {provider === 'codex-cli'
+              ? ' · ChatGPT account'
+              : provider === 'claude-code'
+                ? ' · Claude Code CLI'
+                : provider === 'ollama'
+                  ? ''
+                  : '/chat/completions'}
+          </p>
+          {!hasModel && (
+            <p className="text-ink-muted">
+              Choose a model for this connection in Configure models before assigning or testing it.
+            </p>
+          )}
           {codexBadge && (
             <p className="text-ink-muted">
               {!codexRuntime?.supported
@@ -1768,7 +1793,7 @@ export function SavedConnectionsSection() {
               return 'The key is available for this session.'
             })
           }}>
-            <ConnectionField label={'Session key for ' + model}>
+            <ConnectionField label={'Session key for ' + (hasModel ? model : providers[provider])}>
               <input {...keyProps} name="sessionKey" data-1p-ignore required disabled={!!busy} />
             </ConnectionField>
             <Button type="submit" disabled={!!busy}>Restore session</Button>
@@ -1780,8 +1805,8 @@ export function SavedConnectionsSection() {
               <Button type="button" variant="danger" disabled={!!busy} onClick={() => work('Removing connection…', () => call('forget', { id }))}>Confirm removal</Button>
             </> : <>
               {credential !== 'forgotten' && <>
-                <Button type="button" disabled={!!busy} onClick={() => assign({ chat: id, schema: id, extract: id })}>Use for all</Button>
-                <Button type="button" disabled={missing || !!codexBadge || !!busy} onClick={() => work('Testing connection…', async () => {
+                <Button type="button" disabled={!hasModel || !!busy} onClick={() => assign({ chat: id, schema: id, extract: id })}>Use for all</Button>
+                <Button type="button" disabled={!hasModel || missing || !!codexBadge || !!busy} onClick={() => work('Testing connection…', async () => {
                   await call('probe', { id })
                   return 'Connection tested successfully with ' + model + '.'
                 })}>Test connection</Button>

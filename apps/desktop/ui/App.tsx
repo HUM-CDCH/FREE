@@ -164,6 +164,28 @@ function isTargetRecoverable(workspace: DesktopWorkspaceState, jobTarget: Target
 }
 
 /**
+ * Resolves the `(target, reasoningTarget)` pair forwarded to `admit` IPC.
+ * Preserves an explicitly captured `expectedReasoningTargetOverride` (`Target` = distinct reasoning
+ * captured at initiation, `null` = shared single-target captured at initiation) so dual-role
+ * Inspector admissions never drop `reasoningTarget` and mid-save reasoning swaps fail closed.
+ */
+export function resolveAdmitTargets(
+  workspace: DesktopWorkspaceState,
+  expectedTargetOverride?: Target,
+  expectedReasoningTargetOverride?: Target | null,
+): { target: Target; reasoningTarget?: Target } {
+  const { fields: liveFields, reasoning: liveReasoning } = extractDestinations(workspace)
+  const target = expectedTargetOverride ?? liveFields
+  if (!target) throw Error('connection_missing')
+  const rawReasoning =
+    expectedReasoningTargetOverride !== undefined
+      ? (expectedReasoningTargetOverride ?? undefined)
+      : liveReasoning
+  const reasoningTarget = distinctReasoningTarget(target, rawReasoning)
+  return reasoningTarget ? { target, reasoningTarget } : { target }
+}
+
+/**
  * True when a paused/interrupted job's pinned `fields` and `reasoning` targets match the currently
  * active extraction assignments (mirroring `workspace.ts:resume` dual-role consent verification).
  */
@@ -2113,11 +2135,13 @@ function Board({
     originOverride?: NavLocationSnapshot,
     extractToken?: string,
     expectedTargetOverride?: Target,
+    expectedReasoningTargetOverride?: Target | null,
   ): Promise<string | undefined> {
-    const { fields: liveFields, reasoning: liveReasoning } = extractDestinations(data)
-    const target = expectedTargetOverride ?? liveFields
-    if (!target) throw Error('connection_missing')
-    const reasoningTarget = expectedTargetOverride ? undefined : liveReasoning
+    const { target, reasoningTarget } = resolveAdmitTargets(
+      data,
+      expectedTargetOverride,
+      expectedReasoningTargetOverride,
+    )
     setPinnedRestartJob(null)
     const previousShownJobId = job?.id ?? latest?.id
     markAdmittingSources(sourceRevisionIds, 1)

@@ -873,32 +873,34 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
     expect(fetchSpy).not.toHaveBeenCalled()
   })
 
-  it('renders a single Extraction model picker in localSelectionControls mode and forwards targetId on save', async () => {
+  it('renders Field values and Reasoning model pickers in localSelectionControls mode, preserves untouched reasoning on settings-only edits, and forwards changes (P4-9)', async () => {
     setDefaultDurableApiForbidden(true)
     const saveSelection = vi.fn(async () => undefined)
     const api = makeMockApi({
       capabilities: { localSelectionControls: true },
       readExtractionModels: vi.fn(async () => ({
-        defaults: { fields: 'conn-1', reasoning: 'conn-1' },
+        defaults: { fields: 'conn-1::gpt-6.3-astra', reasoning: 'conn-2::claude-sonnet-4-5' },
         models: [
-          { key: 'conn-1', repo: 'gpt-6.3-astra · Codex CLI (codex://local)', roles: ['fields', 'reasoning'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
-          { key: 'conn-2', repo: 'gpt-5 · OpenAI (https://api.openai.com/v1)', roles: ['fields', 'reasoning'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
+          { key: 'conn-1::gpt-6.3-astra', repo: 'gpt-6.3-astra · Codex CLI (codex://local)', roles: ['fields', 'reasoning'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
+          { key: 'conn-1::gpt-5', repo: 'gpt-5 · Codex CLI (codex://local)', roles: ['fields', 'reasoning'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
+          { key: 'conn-2::claude-sonnet-4-5', repo: 'claude-sonnet-4-5 · Anthropic (https://api.anthropic.com/v1)', roles: ['fields', 'reasoning'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
         ],
       })),
       saveSelection,
     })
-    const state = makeState({
+    const dualState = makeState({
       selection: {
         ...makeState().selection,
-        target: { id: 'conn-1', model: 'gpt-6.3-astra' },
+        target: { id: 'conn-1', model: 'gpt-6.3-astra', contextTokens: 128_000, maxTokens: 16_000 },
+        reasoningTarget: { id: 'conn-2', model: 'claude-sonnet-4-5', contextTokens: 200_000, maxTokens: 16_000 },
       } as never,
     })
     const onSaved = vi.fn()
-    render(
+    const view = render(
       <DurableApiProvider api={api}>
         <DurableInputs
           attempt={makeAttempt()}
-          state={state}
+          state={dualState}
           acknowledged={3}
           currentSchema="schema-rev-1"
           onSaved={onSaved}
@@ -908,26 +910,108 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
       </DurableApiProvider>,
     )
 
-    const picker = await screen.findByRole('button', { name: 'Extraction model' })
-    expect(screen.queryByRole('button', { name: 'Field values model' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Reasoning model' })).toBeNull()
-
-    fireEvent.click(picker)
-    const conn2Option = await screen.findByRole('option', { name: /gpt-5 · OpenAI/i })
-    fireEvent.click(conn2Option)
+    // 1. Settings-only save on a dual-role A/B extraction MUST omit both targetId and reasoningTargetId.
+    const fieldsPicker = await screen.findByRole('button', { name: 'Field values model' })
+    const reasoningPicker = await screen.findByRole('button', { name: 'Reasoning model' })
+    expect(fieldsPicker).toHaveTextContent(/gpt-6\.3-astra/)
+    expect(reasoningPicker).toHaveTextContent(/claude-sonnet-4-5/)
 
     fireEvent.click(screen.getByRole('button', { name: 'Save pending inputs' }))
     await waitFor(() => expect(saveSelection).toHaveBeenCalledTimes(1))
-    expect(saveSelection).toHaveBeenCalledWith(
+    const firstCall = (saveSelection.mock.calls[0] as unknown as [string, Record<string, unknown>])[1]
+    expect(firstCall.targetId).toBeUndefined()
+    expect(firstCall.reasoningTargetId).toBeUndefined()
+
+    // 2. Switching Field values to another model on the SAME connection (`conn-1::gpt-5`) and clearing Reasoning -> forwards targetId + reasoningTargetId: null.
+    fireEvent.click(fieldsPicker)
+    fireEvent.click(await screen.findByRole('option', { name: /gpt-5 · Codex CLI/i }))
+    fireEvent.click(reasoningPicker)
+    fireEvent.click(await screen.findByRole('option', { name: /Follow field values model/i }))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save pending inputs' }))
+    await waitFor(() => expect(saveSelection).toHaveBeenCalledTimes(2))
+    expect(saveSelection).toHaveBeenLastCalledWith(
       'ext-1',
       expect.objectContaining({
         expectedVersion: 3,
         schemaRevisionId: 'schema-rev-1',
-        targetId: 'conn-2',
+        targetId: 'conn-1::gpt-5',
+        reasoningTargetId: null,
       }),
     )
-    expect(onSaved).toHaveBeenCalledTimes(1)
+    expect(onSaved).toHaveBeenCalledTimes(2)
     expect(fetchSpy).not.toHaveBeenCalled()
+    view.unmount()
+  })
+
+  it('uses engine 4,096 automatic Catalog reserve and tightest dual-role bounds in DurableInputs (P4-18)', async () => {
+    setDefaultDurableApiForbidden(true)
+    const limitsByKey: Record<string, { contextTokens: number; maxTokens: number }> = {
+      'conn-big::gpt-5': { contextTokens: 128_000, maxTokens: 32_768 },
+      'conn-small::qwen': { contextTokens: 32_768, maxTokens: 8_192 },
+    }
+    const api = makeMockApi({
+      capabilities: { localSelectionControls: true },
+      readExtractionModels: vi.fn(async () => ({
+        defaults: { fields: 'conn-big::gpt-5', reasoning: 'conn-big::gpt-5' },
+        models: [
+          { key: 'conn-big::gpt-5', repo: 'gpt-5 · OpenAI', roles: ['fields', 'reasoning'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
+          { key: 'conn-small::qwen', repo: 'qwen · Ollama', roles: ['fields', 'reasoning'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
+        ],
+      })),
+      getTargetLimits: (id) => (id ? (limitsByKey[id] ?? null) : limitsByKey['conn-big::gpt-5']!),
+    })
+
+    // 100k input budget on 128k/32k model with unset output_tokens -> 100k + 4,096 = 104,096 <= 128k -> ACCEPTED!
+    const singleView = render(
+      <DurableApiProvider api={api}>
+        <DurableInputs
+          attempt={makeAttempt({ strategy: 'CATALOG' })}
+          state={makeState({
+            selection: {
+              ...makeState().selection,
+              target: { id: 'conn-big', model: 'gpt-5', contextTokens: 128_000, maxTokens: 32_768 },
+              method: { models: null, settings: { unified: { input_tokens: 100_000, overlap: 2, candidates: 4, headings: true, entry_version: 13 } } },
+            } as never,
+          })}
+          acknowledged={3}
+          currentSchema="schema-rev-1"
+          onSaved={() => {}}
+          onEdited={async () => {}}
+          onCancel={() => {}}
+        />
+      </DurableApiProvider>,
+    )
+    expect(await screen.findByText(/32,768 reply tokens, 128,000 total context tokens/i)).toBeVisible()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Save pending inputs' })).toBeEnabled()
+    singleView.unmount()
+
+    // Pairing 128k fields with 32k/8k reasoning model MUST enforce the tighter 32,768 context limit!
+    const dualView = render(
+      <DurableApiProvider api={api}>
+        <DurableInputs
+          attempt={makeAttempt({ strategy: 'CATALOG' })}
+          state={makeState({
+            selection: {
+              ...makeState().selection,
+              target: { id: 'conn-big', model: 'gpt-5', contextTokens: 128_000, maxTokens: 32_768 },
+              reasoningTarget: { id: 'conn-small', model: 'qwen', contextTokens: 32_768, maxTokens: 8_192 },
+              method: { models: null, settings: { unified: { input_tokens: 40_000, overlap: 2, candidates: 4, headings: true, entry_version: 13 } } },
+            } as never,
+          })}
+          acknowledged={3}
+          currentSchema="schema-rev-1"
+          onSaved={() => {}}
+          onEdited={async () => {}}
+          onCancel={() => {}}
+        />
+      </DurableApiProvider>,
+    )
+    expect(await screen.findByText(/8,192 reply tokens, 32,768 total context tokens/i)).toBeVisible()
+    expect(await screen.findByRole('alert')).toHaveTextContent(/32,768/)
+    expect(screen.getByRole('button', { name: 'Save pending inputs' })).toBeDisabled()
+    dualView.unmount()
   })
 
   it('reports historical: true for an initialCut and historical: false after clicking Show the latest results', async () => {

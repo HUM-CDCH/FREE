@@ -17,13 +17,14 @@ import {
   ddl as connections,
   decodeAsciiEscapesForAuthCheck,
   defaultConnectionName,
+  normalizeLegacyTarget,
   providerKindSchema,
   resolveModelLimits,
   type ProviderKind,
 } from './connections.ts'
 import { parseDraft } from './definition.ts'
 import { CELLS_SLOT, computeCutDigestFromDb, legacyValueDigest } from './durable-helpers.ts'
-import { computeBatchSelectionDigest } from './engine.ts'
+import { computeBatchSelectionDigest, type BatchTargetDigestIdentity } from './engine.ts'
 import {
   documentDdl, extractionSchemaDdl, flush, isDocumentName, projectDdl, schemaRevisionDdl, tables as library, verify,
 } from './library.ts'
@@ -837,6 +838,7 @@ function scrubCheckpointsAndParts(
 function connectionKeyringAccountsForV7Row(
   profile: string,
   row: { id: string; provider: string; baseUrl: string; keyBinding: string; legacyModel: string | null },
+  generation?: string | null,
 ): string[] {
   const accounts: string[] = []
   if (row.keyBinding === 'v1-model' && row.legacyModel) {
@@ -851,6 +853,15 @@ function connectionKeyringAccountsForV7Row(
     return accounts
   }
   if (row.keyBinding === 'v2') {
+    if (generation) {
+      accounts.push(
+        connectionKeyringAccountV2(
+          profile,
+          { id: row.id, provider: row.provider, baseUrl: row.baseUrl },
+          generation,
+        ),
+      )
+    }
     accounts.push(
       connectionKeyringAccountV2(profile, {
         id: row.id,
@@ -870,6 +881,20 @@ function connectionKeyringAccountsForV7Row(
     }
   }
   return accounts
+}
+
+function readKeychainGensForScrub(db: DatabaseSync): Record<string, Record<string, string>> {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get()) return {}
+  try {
+    const row = db.prepare("SELECT value FROM preference WHERE key='keychainGen'").get()
+    if (!row) return {}
+    const parsed = JSON.parse(String(row.value))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, Record<string, string>>)
+      : {}
+  } catch {
+    return {}
+  }
 }
 
 function collectScrubbedKeyringAccounts(db: DatabaseSync): string[] {
@@ -907,6 +932,7 @@ function collectScrubbedKeyringAccounts(db: DatabaseSync): string[] {
     }
     return [...accounts]
   }
+  const gensByProfile = readKeychainGensForScrub(db)
   for (const row of db
     .prepare("SELECT profile,id,name,provider,baseUrl,credential,keyBinding,legacyModel,state FROM connection WHERE state<>'forgotten'")
     .iterate()) {
@@ -916,13 +942,20 @@ function collectScrubbedKeyringAccounts(db: DatabaseSync): string[] {
     const badModel = Boolean(legacyModel && containsAuthUrl(legacyModel))
     if (!badBase && !badModel) continue
     if (String(row.credential) === 'remembered') {
-      for (const acct of connectionKeyringAccountsForV7Row(String(row.profile), {
-        id: String(row.id),
-        provider: String(row.provider),
-        baseUrl: base,
-        keyBinding: String(row.keyBinding),
-        legacyModel,
-      })) {
+      const profile = String(row.profile)
+      const id = String(row.id)
+      const gen = gensByProfile[profile]?.[id]
+      for (const acct of connectionKeyringAccountsForV7Row(
+        profile,
+        {
+          id,
+          provider: String(row.provider),
+          baseUrl: base,
+          keyBinding: String(row.keyBinding),
+          legacyModel,
+        },
+        gen,
+      )) {
         accounts.add(acct)
       }
     }
@@ -2220,6 +2253,8 @@ function upgradeToV6(db: DatabaseSync, now: string): void {
       trial: number
       createdAt: string
       targetId: string
+      target?: BatchTargetDigestIdentity
+      reasoningTarget?: BatchTargetDigestIdentity
       options: unknown
       startPage: number | null
       catalogConcurrency: number
@@ -2257,10 +2292,44 @@ function upgradeToV6(db: DatabaseSync, now: string): void {
       const batchId = rawBatchId ?? extractionId
       let group = groups.get(batchId)
       if (!group) {
+        const asDigestTarget = (raw: unknown): BatchTargetDigestIdentity | undefined => {
+          const norm = normalizeLegacyTarget(raw)
+          if (norm) return norm
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+          const r = raw as Record<string, unknown>
+          if (
+            typeof r.id === 'string' &&
+            typeof r.provider === 'string' &&
+            typeof r.model === 'string' &&
+            typeof r.baseUrl === 'string' &&
+            typeof r.credential === 'string'
+          ) {
+            return {
+              id: r.id,
+              provider: r.provider === 'codex' ? 'codex-cli' : r.provider,
+              model: r.model,
+              baseUrl: r.baseUrl,
+              credential: r.credential,
+            }
+          }
+          return undefined
+        }
         const targetObj = inputs.target && typeof inputs.target === 'object' && !Array.isArray(inputs.target)
           ? (inputs.target as Record<string, unknown>)
           : null
         const targetId = typeof targetObj?.id === 'string' ? targetObj.id : ''
+        const targetDigest = asDigestTarget(inputs.target)
+        const reasoningDigestRaw = asDigestTarget(inputs.reasoningTarget)
+        const reasoningDigest =
+          reasoningDigestRaw &&
+          targetDigest &&
+          (reasoningDigestRaw.id !== targetDigest.id ||
+            reasoningDigestRaw.provider !== targetDigest.provider ||
+            reasoningDigestRaw.model !== targetDigest.model ||
+            reasoningDigestRaw.baseUrl !== targetDigest.baseUrl ||
+            reasoningDigestRaw.credential !== targetDigest.credential)
+            ? reasoningDigestRaw
+            : undefined
         const startPage = typeof inputs.startPage === 'number' && Number.isInteger(inputs.startPage) && inputs.startPage >= 1
           ? inputs.startPage
           : null
@@ -2275,6 +2344,8 @@ function upgradeToV6(db: DatabaseSync, now: string): void {
           trial: mode === 'sample' ? 1 : 0,
           createdAt: String(row.createdAt || now),
           targetId,
+          ...(targetDigest ? { target: targetDigest } : {}),
+          ...(reasoningDigest ? { reasoningTarget: reasoningDigest } : {}),
           options: inputs.options ?? {},
           startPage,
           catalogConcurrency,
@@ -2310,6 +2381,8 @@ function upgradeToV6(db: DatabaseSync, now: string): void {
         sourceRevisionIds: group.members.map(m => m.sourceRevisionId),
         options: group.options,
         targetId: group.targetId,
+        ...(group.target ? { target: group.target } : {}),
+        ...(group.reasoningTarget ? { reasoningTarget: group.reasoningTarget } : {}),
         startPage: group.startPage,
         catalogConcurrency: group.catalogConcurrency,
       })

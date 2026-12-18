@@ -84,8 +84,9 @@ inheriting `OLLAMA_API_KEY` when keyless), **OpenAI** (fixed
 `https://api.anthropic.com/v1`), **Google** (fixed
 `https://generativelanguage.googleapis.com/v1beta`), **Codex CLI** (managed
 private runtime), **Claude Code** (user-installed external `claude` CLI with
-isolated env, empty temp cwd, stdin prompts, no tools, and independent auth
-tracking), **OpenAI compatible**, and **vLLM** (with `enable_thinking: false`
+isolated env, empty temp cwd, stdin-only dynamic prompts and schemas, no tools,
+and eager auth-epoch/account pinning across queued jobs and continuation
+tokens), **OpenAI compatible**, and **vLLM** (with `enable_thinking: false`
 and NuExtract template-generation protocol on Schema Suggestion). Use HTTPS for
 any remote key (loopback HTTP is permitted for local servers). Named
 connections are decoupled from model selection and persisted in SQLite v7
@@ -99,14 +100,17 @@ Unified Catalog settings are supported.
 
 API keys are session-only in memory by default. **Remember in system keychain**
 uses the OS keychain (`@napi-rs/keyring`) bound to the profile, connection,
-provider, and canonical endpoint (`v2` binding, with lazy re-keying from legacy
+provider, and canonical endpoint (`v2` generation-scoped staging so a failed
+Apply never mutates existing saved credentials, with lazy re-keying from legacy
 v6 `v1-model` entries), and is disabled when persistent storage is unavailable.
-Renaming a connection never drops keys or invalidates active pins; changing a
-base URL drops any prior stored key and requires a fresh destination check.
-**Forget** revokes the connection and deletes any remembered key.
+Renaming a connection never drops keys, resets migrated route token limits, or
+invalidates active pins; changing a base URL drops any prior stored key and
+requires a fresh destination check. **Forget** revokes the connection and
+deletes any remembered key.
 The connection test sends “Title: Atlante” and a random challenge in the output
 schema (falling back to prompt-only JSON with the challenge schema only after an
-explicit unsupported-format refusal). It verifies a real save and readback using
+explicit capability-unsupported refusal, never on schema/property validation
+errors). It verifies a real save and readback using
 an isolated in-memory SQLite database. This test precedes every extraction,
 including a resumed one (testing both `fields` and `reasoning` destinations when
 configured separately).
@@ -155,9 +159,11 @@ Open any PDF to work in the same docked right rail as the web Studio:
   archive and `parsed_document.v2` projection (including incomplete-page
   `completed_with_warnings` diagnostics).
   - **Mid-run input changes (`Change inputs`)**: pause an extraction to edit its
-    template revision, model target, `startPage`, or Catalog concurrency, then
-    adopt the staged selection with optional selective value reprocessing while
-    preserving untouched values and reusing prior committed answers (`replayKeyVersion: 2`).
+    template revision, `fields` / `reasoning` model targets, `startPage`, or
+    Catalog concurrency, then adopt the staged selection with optional selective
+    value reprocessing while preserving untouched values and reusing prior
+    committed answers per unchanged role (`replayKeyVersion: 3`, with verified
+    legacy `v2` alias lookup on upgrades).
   - **Project correction guidance**: researcher edits marked as included supply
     immutable field-scoped correction examples (`sourceContext` anchored to the
     parsed document, stripped of display marks, and screened against active and

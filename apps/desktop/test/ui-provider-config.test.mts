@@ -36,10 +36,23 @@ const {
   desktopBaseUrlIssue,
   formatDesktopExtractionModelKey,
   isLoopbackHttpUrl,
+  normalizeDesktopBaseUrl,
   shouldAutoProbeDesktopConnection,
 } = await import('../ui/desktopProviderConfigApi.ts')
-const { default: Connections, CodexProviderRuntimePanel } = await import('../ui/Connections.tsx')
+const {
+  default: Connections,
+  CodexProviderRuntimePanel,
+  NewConnection,
+  RoleAssignmentsSection,
+  SavedConnectionsSection,
+} = await import('../ui/Connections.tsx')
 const { createDesktopBatchApi } = await import('../ui/desktopBatchApi.ts')
+const {
+  buildDesktopExtractionModelListing,
+  createDesktopDurableApi,
+  encodeDesktopTargetKey,
+  resolveDesktopTarget,
+} = await import('../ui/desktopDurableApi.ts')
 const { createDesktopProjectApi } = await import('../ui/desktopProjectApi.ts')
 const {
   BatchConsentDialog,
@@ -51,8 +64,16 @@ const {
   executeBatchResume,
   jobTargetsMatchLive,
   needsResumeConsent,
+  resolveAdmitTargets,
 } = await import('../ui/App.tsx')
-const { Session, extractDestinations } = await import('../ui/session.ts')
+const {
+  Session,
+  assignedTarget,
+  blockedReasoningDestinationReason,
+  destination,
+  effectiveRoleTarget,
+  extractDestinations,
+} = await import('../ui/session.ts')
 
 const CONN_OPENAI = '11111111-1111-4111-8111-111111111101'
 const CONN_ANTHROPIC = '11111111-1111-4111-8111-111111111102'
@@ -486,9 +507,9 @@ test('Desktop <Connections /> mounts Studio ProviderConfigPage over IPC with zer
       }
       const res: ProbeResult = {
         checkedAt: '2026-12-18T09:00:00.000Z',
-        status: 'reachable',
+        status: 'connected',
         message: 'Reachable',
-        catalog: (modelsByProvider[conn.provider] ?? ['test-model']).map(id => ({ id })),
+        catalog: (modelsByProvider[conn.provider] ?? ['test-model']).map(id => ({ id, label: id })),
       }
       return res as unknown as T
     }
@@ -967,6 +988,309 @@ test('ClaudeCodeRuntimePanel renders all states cleanly without PII or host path
     await act(async () => { btn.click() })
     await flushTicks(3)
     assert.match(dom.container.textContent ?? '', /Signed in/)
+  } finally {
+    await act(async () => { root.unmount() })
+    dom.cleanup()
+  }
+})
+
+test('P4-7: resolveAdmitTargets preserves distinct fields + reasoning targets when Inspector passes captured overrides', () => {
+  const wsDual = makeWorkspace()
+  // Captured dual-target pair forwarded by Inspector: MUST keep reasoningTarget (never suppress it!).
+  const dual = resolveAdmitTargets(wsDual, TARGET_FIELDS, TARGET_REASONING)
+  assert.deepEqual(dual, { target: TARGET_FIELDS, reasoningTarget: TARGET_REASONING })
+
+  // Captured single-target pair (`null` reasoning override): MUST omit reasoningTarget so backend rejects mid-save reasoning swap.
+  const singleCaptured = resolveAdmitTargets(wsDual, TARGET_FIELDS, null)
+  assert.deepEqual(singleCaptured, { target: TARGET_FIELDS })
+
+  // Unspecified reasoning override falls back to live reasoning target.
+  const implicit = resolveAdmitTargets(wsDual, TARGET_FIELDS, undefined)
+  assert.deepEqual(implicit, { target: TARGET_FIELDS, reasoningTarget: TARGET_REASONING })
+
+  // Blocked distinct reasoning (missing session key) is surfaced explicitly.
+  const wsBlockedReasoning = makeWorkspace({ sessionMissing: [CONN_ANTHROPIC] })
+  assert.equal(blockedReasoningDestinationReason(wsBlockedReasoning), 'session')
+})
+
+test('P4-8: effectiveRoleTarget, assignedTarget, and destination resolve distinct models sharing one connection ID', () => {
+  const chatTarget: Target = { ...TARGET_FIELDS, model: 'gpt-5-chat' }
+  const schemaTarget: Target = { ...TARGET_FIELDS, model: 'gpt-5-schema' }
+  const fieldsTarget: Target = { ...TARGET_FIELDS, model: 'gpt-5-fields' }
+  const wsSharedConn = makeWorkspace({
+    // Backend `connections` array holds only one representative model (fields) per connection ID.
+    connections: [fieldsTarget],
+    roles: {
+      extract: fieldsTarget,
+      fields: fieldsTarget,
+      chat: chatTarget,
+      schema: schemaTarget,
+    },
+    effectiveRoles: {
+      extract: CONN_OPENAI,
+      chat: CONN_OPENAI,
+      schema: CONN_OPENAI,
+    },
+  })
+
+  assert.equal(effectiveRoleTarget(wsSharedConn, 'chat')?.model, 'gpt-5-chat')
+  assert.equal(assignedTarget(wsSharedConn, 'chat')?.model, 'gpt-5-chat')
+  assert.equal(destination(wsSharedConn, 'chat')?.model, 'gpt-5-chat')
+  assert.equal(effectiveRoleTarget(wsSharedConn, 'schema')?.model, 'gpt-5-schema')
+  assert.equal(assignedTarget(wsSharedConn, 'schema')?.model, 'gpt-5-schema')
+  assert.equal(effectiveRoleTarget(wsSharedConn, 'extract')?.model, 'gpt-5-fields')
+
+  // Unset schema falls back to chat (NOT fields in connections); unset chat falls back to fields.
+  const wsFallback = makeWorkspace({
+    connections: [fieldsTarget],
+    roles: { extract: fieldsTarget, fields: fieldsTarget, chat: chatTarget, schema: undefined },
+    effectiveRoles: { extract: CONN_OPENAI, chat: CONN_OPENAI, schema: CONN_OPENAI },
+  })
+  assert.equal(effectiveRoleTarget(wsFallback, 'schema')?.model, 'gpt-5-chat')
+})
+
+test('P4-9 & P4-18: desktopDurableApi uses model-specific keys, preserves reasoning on settings-only saves, and combines dual-role limits', async () => {
+  const fieldsBig: Target = { ...TARGET_FIELDS, model: 'gpt-5-fields', contextTokens: 128_000, maxTokens: 32_768 }
+  const chatSameConn: Target = { ...TARGET_FIELDS, model: 'gpt-5-mini', contextTokens: 128_000, maxTokens: 16_000 }
+  const reasoningSmall: Target = { ...TARGET_ALT, model: 'qwen3:8b', contextTokens: 32_768, maxTokens: 8_192 }
+  const ws = makeWorkspace({
+    connections: [fieldsBig, reasoningSmall],
+    roles: { extract: fieldsBig, fields: fieldsBig, reasoning: reasoningSmall, chat: chatSameConn },
+  })
+
+  const listing = buildDesktopExtractionModelListing(ws)
+  assert.ok(listing)
+  const fieldsKey = encodeDesktopTargetKey(CONN_OPENAI, 'gpt-5-fields')
+  const chatKey = encodeDesktopTargetKey(CONN_OPENAI, 'gpt-5-mini')
+  const reasoningKey = encodeDesktopTargetKey(CONN_OLLAMA, 'qwen3:8b')
+  assert.equal(listing.defaults.fields, fieldsKey)
+  assert.equal(listing.defaults.reasoning, reasoningKey)
+  assert.ok(listing.models.some(m => m.key === fieldsKey), 'Expected fields model key')
+  assert.ok(listing.models.some(m => m.key === chatKey), 'Expected distinct model sharing the same connection ID')
+  assert.equal(resolveDesktopTarget(ws, chatKey)?.model, 'gpt-5-mini')
+
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = []
+  const durableApi = createDesktopDurableApi(
+    async <T,>(method: string, params: object = {}): Promise<T> => {
+      calls.push({ method, params: params as Record<string, unknown> })
+      return null as T
+    },
+    { getWorkspace: () => ws },
+  )
+
+  // Settings-only save (no targetId / reasoningTargetId) strips stale method.models and sends neither target nor reasoningTarget.
+  await durableApi.saveSelection(JOB_1, {
+    expectedVersion: 2,
+    schemaRevisionId: REV_1,
+    method: { models: { fields: CONN_OPENAI, reasoning: CONN_OPENAI }, settings: { unified: { overlap: 200 } } },
+  })
+  assert.equal(calls.at(-1)?.params.target, undefined)
+  assert.equal(calls.at(-1)?.params.reasoningTarget, undefined)
+  assert.equal((calls.at(-1)?.params.method as { models: unknown }).models, null)
+
+  // Explicit reasoningTargetId: null clears reasoning to follow fields; explicit key resolves reasoningTarget.
+  await durableApi.saveSelection(JOB_1, {
+    expectedVersion: 3,
+    schemaRevisionId: REV_1,
+    method: { models: null, settings: { unified: {} } },
+    reasoningTargetId: null,
+  })
+  assert.equal(calls.at(-1)?.params.reasoningTarget, null)
+
+  await durableApi.saveSelection(JOB_1, {
+    expectedVersion: 4,
+    schemaRevisionId: REV_1,
+    method: { models: null, settings: { unified: {} } },
+    targetId: chatKey,
+    reasoningTargetId: reasoningKey,
+  })
+  assert.equal((calls.at(-1)?.params.target as Target).model, 'gpt-5-mini')
+  assert.equal((calls.at(-1)?.params.reasoningTarget as Target).model, 'qwen3:8b')
+
+  // P4-18: combined limits across fields (128k/32k) and reasoning (32k/8k) return tightest bounds.
+  assert.deepEqual(durableApi.getTargetLimits?.(fieldsKey, reasoningKey), {
+    contextTokens: 32_768,
+    maxTokens: 8_192,
+  })
+  assert.deepEqual(durableApi.getTargetLimits?.(fieldsKey, null), {
+    contextTokens: 128_000,
+    maxTokens: 32_768,
+  })
+})
+
+test('P4-15 & P4-20: normalizeDesktopBaseUrl preserves stored keys on trailing-slash edits, and ProviderConfigPage reflects keychainAvailable: false & fallback labels', async () => {
+  assert.equal(normalizeDesktopBaseUrl('openai', 'https://api.openai.com/v1/'), 'https://api.openai.com/v1')
+  assert.equal(normalizeDesktopBaseUrl('openai', 'HTTPS://API.OPENAI.COM:443/v1/'), 'https://api.openai.com/v1')
+  assert.equal(normalizeDesktopBaseUrl('ollama', ''), 'http://127.0.0.1:11434')
+  assert.equal(normalizeDesktopBaseUrl('claude-code', 'anything'), null)
+
+  const dom = await setupJsdom()
+  dom.trapFetchAndStorage()
+  setDefaultProviderConfigApiForbidden(true)
+  const applyCalls: Array<Record<string, unknown>> = []
+  const base = makeBaseLoadPayload()
+  const loadPayload = {
+    ...base,
+    config: {
+      ...base.config,
+      routes: { interaction: null, schemaSuggestion: null },
+      extractionModels: { fields: `${CONN_OPENAI}:gpt-5-mini` },
+    },
+    extractionRoutes: {
+      fields: { connectionId: CONN_OPENAI, modelId: 'gpt-5-mini' },
+      reasoning: null,
+    },
+    keychainAvailable: false,
+  }
+  const invoke = async <T,>(method: string, params: object = {}): Promise<T> => {
+    if (method === 'providerConfigLoad') return loadPayload as unknown as T
+    if (method === 'providerConfigProbe') {
+      return { checkedAt: '2026-12-18T10:00:00Z', status: 'connected', message: 'Connected', catalog: [{ id: 'gpt-5-mini', label: 'gpt-5-mini' }] } as unknown as T
+    }
+    if (method === 'providerConfigApply') {
+      applyCalls.push(params as Record<string, unknown>)
+      return (params as { config: ModelConfig }).config as unknown as T
+    }
+    if (method === 'claudeAuthStatus' || method === 'codexAuthStatus') {
+      return { state: 'authenticated' } as unknown as T
+    }
+    throw new Error(`Unexpected IPC: ${method}`)
+  }
+  const providerConfigApi = createDesktopProviderConfigApi(invoke)
+  const root = dom.createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ProviderConfigApiProvider,
+          { api: providerConfigApi },
+          React.createElement(Connections, { onClose: () => {} }),
+        ),
+      )
+    })
+    await flushTicks(8)
+
+    // P4-20: Step 2 reports following Field values instead of "No model configured".
+    assert.match(dom.container.textContent ?? '', /follow Field values/i)
+    assert.match(dom.container.textContent ?? '', /OpenAI Primary · gpt-5-mini/)
+
+    // P4-15: Trailing slash edit on saved OpenAI connection keeps saved key and sends removedKeys: [].
+    const connTab = [...dom.container.querySelectorAll('button[role="tab"]')].find(b => b.textContent?.includes('Connections')) as HTMLButtonElement
+    await act(async () => { connTab.click() })
+    await flushTicks(4)
+    const baseUrlInput = [...dom.container.querySelectorAll('input')].find(i => i.closest('label')?.textContent?.includes('Base URL')) as HTMLInputElement
+    assert.ok(baseUrlInput)
+    await act(async () => { setInputValue(baseUrlInput, 'https://api.openai.com/v1/') })
+    await flushTicks(4)
+    assert.match(dom.container.textContent ?? '', /Key active for this session/)
+    const applyBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Apply') as HTMLButtonElement
+    await act(async () => { applyBtn.click() })
+    await flushTicks(4)
+    assert.equal(applyCalls.length, 1)
+    assert.deepEqual(applyCalls[0]!.removedKeys, [])
+
+    // P4-20: With keychainAvailable: false, Replace disables Remember key checkbox.
+    const replaceBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Replace') as HTMLButtonElement
+    await act(async () => { replaceBtn.click() })
+    await flushTicks(3)
+    const rememberCb = dom.container.querySelector('input[type="checkbox"]') as HTMLInputElement
+    assert.ok(rememberCb)
+    assert.equal(rememberCb.disabled, true)
+    assert.equal(rememberCb.checked, false)
+    assert.match(dom.container.textContent ?? '', /System keychain is unavailable/i)
+  } finally {
+    await act(async () => { root.unmount() })
+    setDefaultProviderConfigApiForbidden(false)
+    dom.cleanup()
+  }
+})
+
+test('P4-21: SetupWizard/NewConnection fetches Claude Code models via listModels and disables actions on model-less saved connections', async () => {
+  const dom = await setupJsdom()
+  const listCalls: Array<Record<string, unknown>> = []
+  ;(dom.win as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
+    invoke: async (_cmd: string, args: { method: string; params?: Record<string, unknown> }) => {
+      if (args.method === 'listModels') {
+        listCalls.push(args.params ?? {})
+        return [{ id: 'claude-sonnet-4-5' }, { id: 'claude-opus-4-1' }]
+      }
+      if (args.method === 'keychainStatus') return { state: 'available' }
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+
+  const modellessConn: Target = {
+    id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    provider: 'openai',
+    model: '',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'remembered',
+    contextTokens: 128_000,
+    maxTokens: 16_000,
+  }
+  const ws = makeWorkspace({
+    connections: [TARGET_FIELDS, modellessConn],
+  })
+
+  const root = dom.createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: ws,
+              work: async () => true,
+              busy: '',
+              error: '',
+              notice: '',
+              connect: () => {},
+            },
+          },
+          React.createElement(
+            'div',
+            null,
+            React.createElement(NewConnection, { initialProvider: 'claude-code' }),
+            React.createElement(RoleAssignmentsSection),
+            React.createElement(SavedConnectionsSection),
+          ),
+        ),
+      )
+    })
+    await flushTicks(4)
+
+    // 1. Clicking Fetch models for claude-code invokes listModels({ providerId: 'claude-code' }) and populates dropdown!
+    const fetchBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('Fetch models')) as HTMLButtonElement
+    assert.ok(fetchBtn, 'Expected Fetch models button for claude-code')
+    await act(async () => { fetchBtn.click() })
+    await flushTicks(4)
+    assert.equal(listCalls.length, 1)
+    assert.equal(listCalls[0]!.providerId, 'claude-code')
+    assert.match(dom.container.textContent ?? '', /claude-sonnet-4-5/)
+
+    // 2. RoleAssignmentsSection omits model-less connections from role selects.
+    const roleSelects = [...dom.container.querySelectorAll<HTMLSelectElement>('select[aria-label="Extraction"]')]
+    assert.equal(roleSelects.length, 1)
+    const optionValues = [...roleSelects[0]!.options].map(opt => opt.value)
+    assert.ok(optionValues.includes(TARGET_FIELDS.id))
+    assert.ok(!optionValues.includes(modellessConn.id), 'Model-less connection must not appear in legacy role select')
+
+    // 3. SavedConnectionsSection disables Use for all and Test connection on the model-less card while keeping them enabled on TARGET_FIELDS.
+    const headings = [...dom.container.querySelectorAll('h4')]
+    const modellessCard = headings.find(h => h.textContent?.includes('No model selected'))?.closest('section')
+    assert.ok(modellessCard, 'Expected card labeled No model selected')
+    const useAllBtn = [...modellessCard.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Use for all') as HTMLButtonElement
+    const testBtn = [...modellessCard.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Test connection') as HTMLButtonElement
+    assert.equal(useAllBtn.disabled, true, 'Use for all must be disabled on model-less connection')
+    assert.equal(testBtn.disabled, true, 'Test connection must be disabled on model-less connection')
+
+    const validCard = headings.find(h => h.textContent?.includes('gpt-5-mini'))?.closest('section')
+    assert.ok(validCard)
+    const validUseAllBtn = [...validCard.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Use for all') as HTMLButtonElement
+    assert.equal(validUseAllBtn.disabled, false)
   } finally {
     await act(async () => { root.unmount() })
     dom.cleanup()

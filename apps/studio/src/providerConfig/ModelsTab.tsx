@@ -151,7 +151,36 @@ export function ModelsTab({
             assign('schemaSuggestion', null)
           }}
           summary={
-            interaction || schemaSuggestion ? (
+            routeMode ? (
+              interaction || schemaSuggestion ? (
+                <>
+                  Assistant:{' '}
+                  <Model>
+                    {interaction
+                      ? routeLabel(interaction)
+                      : fieldsRoute
+                        ? `Follows Field values (${routeLabel(fieldsRoute)})`
+                        : (deployment.defaultRoute?.modelId ?? 'No model configured')}
+                  </Model>.
+                  {' '}Template Suggestion:{' '}
+                  <Model>
+                    {schemaSuggestion
+                      ? routeLabel(schemaSuggestion)
+                      : interaction
+                        ? `Follows Assistant (${routeLabel(interaction)})`
+                        : fieldsRoute
+                          ? `Follows Field values (${routeLabel(fieldsRoute)})`
+                          : (deployment.defaultRoute?.modelId ?? 'No model configured')}
+                  </Model>.
+                </>
+              ) : fieldsRoute ? (
+                <>
+                  Chat, template editing and Template Suggestion follow Field values (<Model>{routeLabel(fieldsRoute)}</Model>).
+                </>
+              ) : (
+                'No model is configured yet.'
+              )
+            ) : interaction || schemaSuggestion ? (
               <>
                 Assistant: <Model>{interaction?.modelId ?? deployment.defaultRoute?.modelId ?? 'No model configured'}</Model>.
                 {' '}Template Suggestion: <Model>{suggestion?.modelId ?? 'No model configured'}</Model>.
@@ -167,7 +196,15 @@ export function ModelsTab({
           }
           note={nuextract ? 'Template Suggestion uses the NuExtract protocol for this model.' : undefined}
         >
-          <AssistantChoice draft={draft} deployment={deployment} routable={routable} probes={probes} assign={assign} />
+          <AssistantChoice
+            draft={draft}
+            deployment={deployment}
+            routable={routable}
+            probes={probes}
+            assign={assign}
+            fallbackRoute={routeMode ? fieldsRoute : null}
+            formatRoute={routeLabel}
+          />
         </Step>
 
         <Step
@@ -340,7 +377,13 @@ function AssistantChoice({
   routable,
   probes,
   assign,
-}: Pick<Props, 'draft' | 'deployment' | 'probes' | 'assign'> & { routable: readonly ModelConnection[] }) {
+  fallbackRoute,
+  formatRoute,
+}: Pick<Props, 'draft' | 'deployment' | 'probes' | 'assign'> & {
+  routable: readonly ModelConnection[]
+  fallbackRoute?: Route | null
+  formatRoute: (route: Route | null) => string
+}) {
   const { interaction, schemaSuggestion } = draft.routes
   const [different, setDifferent] = useState(false)
   const suggestion = useRef<HTMLDivElement>(null)
@@ -357,7 +400,11 @@ function AssistantChoice({
     flushSync(() => setDifferent(true))
     suggestion.current?.querySelector<HTMLButtonElement>('button[aria-haspopup="listbox"]')?.focus()
   }
-  const deploymentDefault = deployment.defaultRoute ? `Deployment default · ${deployment.defaultRoute.modelId}` : 'No model configured'
+  const deploymentDefault = deployment.defaultRoute
+    ? `Deployment default · ${deployment.defaultRoute.modelId}`
+    : fallbackRoute
+      ? `Follow field values · ${formatRoute(fallbackRoute)}`
+      : 'No model configured'
   return (
     <div className="model-assistant-choices grid gap-3 sm:grid-cols-2">
       <Labeled label="Assistant model" hint="Template Suggestion and template edits, unless they use a different model">

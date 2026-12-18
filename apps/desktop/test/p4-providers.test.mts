@@ -17,6 +17,8 @@ import { Reviews } from '../src/reviews.ts'
 import {
   checkClaudeAuthStatus,
   complete,
+  isExplicitAnthropicToolUnsupported,
+  isExplicitGoogleStructuredUnsupported,
   isUnbilledFailure,
   listHttpModels,
   probeProviderConnection,
@@ -1047,7 +1049,7 @@ process.stdout.write(JSON.stringify({
   assert.equal(dualJob.inputs.target.id, fieldsTarget.id)
   assert.equal(dualJob.inputs.reasoningTarget.id, reasoningTarget.id)
 
-  // Now clear the distinct reasoning route via providerConfigApply -> single-target admission gets replayKeyVersion === 2!
+  // Now clear the distinct reasoning route via providerConfigApply -> single-target admission ALSO gets replayKeyVersion === 3 (P4-16)!
   await ws.call('providerConfigApply', {
     config: {
       ...loaded1.config,
@@ -1068,7 +1070,7 @@ process.stdout.write(JSON.stringify({
   })) as string[]
   await engine.idle()
   const singleJob = q.get(singleJobIds[0]!)
-  assert.equal(singleJob.inputs.replayKeyVersion, 2)
+  assert.equal(singleJob.inputs.replayKeyVersion, 3)
   assert.equal(singleJob.inputs.reasoningTarget, undefined)
 
   // 7) worker.ts dispatches pending call role: 'fields' vs role: 'reasoning' to separate authorize(role) configs!
@@ -1173,4 +1175,1172 @@ for await (const line of rl) {
     { role: 'fields', providerId: 'ollama', modelId: 'qwen3:32b', user: 'u1' },
     { role: 'reasoning', providerId: 'openai', modelId: 'gpt-5', user: 'u2' },
   ])
+})
+
+// ---------------------------------------------------------------------------
+// Round 1 Codex Review Regression Tests (P4-1..P4-6, P4-9..P4-17, P4-19, P4-20)
+// ---------------------------------------------------------------------------
+
+test('P4-4 & P4-11 & P4-19: Claude stdin-only argv, oversized HTTP unknown-outcome, and strict Google/Anthropic fallback classifiers', async (t) => {
+  resetTransportCapabilityCaches()
+
+  // --- P4-4: Claude Code sends dynamic system prompt, schema, and user text strictly over stdin (never argv) ---
+  const dir = mkdtempSync(join(tmpdir(), 'free-p4-r1-claude-argv-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const dumpPath = join(dir, 'claude-invocation.json')
+  const scriptPath = join(dir, 'fake-claude.mjs')
+  writeFileSync(
+    scriptPath,
+    `
+import { readFileSync, writeFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+if (args[0] === 'auth' && args[1] === 'status') {
+  process.stdout.write(JSON.stringify({ loggedIn: true, email: 'alice@example.org', orgId: 'org-1', authMethod: 'oauth' }))
+  process.exit(0)
+}
+const stdin = readFileSync(0, 'utf8')
+writeFileSync(${JSON.stringify(dumpPath)}, JSON.stringify({ args, stdin }))
+process.stdout.write(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  num_turns: 1,
+  result: JSON.stringify({ title: 'Atlante' }),
+  permission_denials: [],
+  usage: { input_tokens: 42, output_tokens: 12 },
+}))
+`,
+    'utf8',
+  )
+  const secretGuidanceMarker = 'RESEARCHER_GUIDANCE_MARKER_DO_NOT_PUT_IN_ARGV_9182'
+  const schemaFieldMarker = 'SCHEMA_DESCRIPTION_MARKER_7364'
+  const userExcerptMarker = 'DOCUMENT_EXCERPT_MARKER_5519'
+  const claudeReply = await complete(
+    {
+      providerId: 'claude-code',
+      id: 'claude-sonnet-4-5',
+      baseUrl: 'claude://local',
+      contextTokens: 200_000,
+      maxTokens: 16_384,
+      claudeAccountPin: {},
+    },
+    {
+      stage: 'record',
+      system: `Extract accurately. ${secretGuidanceMarker}`,
+      user: `Title: Atlante — ${userExcerptMarker}`,
+      schema: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: schemaFieldMarker, 'x-free-type': 'string' },
+        },
+        required: ['title'],
+        additionalProperties: false,
+      },
+      max_tokens: 256,
+    },
+    undefined,
+    undefined,
+    undefined,
+    [process.execPath, scriptPath],
+  )
+  assert.equal(JSON.parse(claudeReply.text).title, 'Atlante')
+  const { readFileSync } = await import('node:fs')
+  const captured = JSON.parse(readFileSync(dumpPath, 'utf8')) as { args: string[]; stdin: string }
+  const joinedArgs = captured.args.join(' ')
+  assert.equal(captured.args.includes('--json-schema'), false, 'Claude argv must NOT pass --json-schema')
+  assert.equal(joinedArgs.includes(secretGuidanceMarker), false, 'Claude argv must NOT leak dynamic system/guidance text')
+  assert.equal(joinedArgs.includes(schemaFieldMarker), false, 'Claude argv must NOT leak schema field descriptions')
+  assert.equal(joinedArgs.includes(userExcerptMarker), false, 'Claude argv must NOT leak user text')
+  assert.equal(captured.stdin.includes(secretGuidanceMarker), true, 'stdin must carry dynamic system/guidance')
+  assert.equal(captured.stdin.includes(schemaFieldMarker), true, 'stdin must carry schema description')
+  assert.equal(captured.stdin.includes(userExcerptMarker), true, 'stdin must carry user text')
+
+  // --- P4-11: Oversized HTTP 200 completion response throws provider_unavailable with isUnbilledFailure === false ---
+  const chunk1Mb = 'x'.repeat(1024 * 1024)
+  const bigServerUrl = await startHttpServer(t, (_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.write('{"choices":[{"message":{"content":"')
+    for (let i = 0; i < 17; i++) res.write(chunk1Mb)
+    res.end('"},"finish_reason":"stop"}]}')
+  })
+  await assert.rejects(
+    () =>
+      complete(
+        {
+          providerId: 'openai-compatible',
+          id: 'gpt-big',
+          baseUrl: `${bigServerUrl}/v1`,
+          contextTokens: 128_000,
+          maxTokens: 4096,
+        },
+        SIMPLE_REQ,
+      ),
+    (err: unknown) =>
+      err instanceof Error &&
+      err.message === 'provider_unavailable' &&
+      isUnbilledFailure(err) === false,
+  )
+
+  // --- P4-19: Strict Google & Anthropic fallback classifiers reject schema/property 400s without silent downgrade ---
+  assert.equal(
+    isExplicitGoogleStructuredUnsupported(
+      'Invalid JSON payload received. Unknown name "additionalProperties" at \'generation_config.response_json_schema.properties[0]\': Cannot find field.',
+    ),
+    false,
+    'Google nested schema property 400 must NOT trigger prompt-only fallback',
+  )
+  assert.equal(
+    isExplicitGoogleStructuredUnsupported('JSON mode is not enabled for models/gemma-2-9b-it'),
+    true,
+    'Google explicit capability-unsupported 400 should allow prompt-only fallback',
+  )
+  assert.equal(
+    isExplicitAnthropicToolUnsupported('tools.0.input_schema: additionalProperties is not supported on nested union'),
+    false,
+    'Anthropic tool input_schema validation 400 must NOT trigger prompt-only fallback',
+  )
+  assert.equal(
+    isExplicitAnthropicToolUnsupported('Tool use is not supported for this model'),
+    true,
+    'Anthropic explicit tool-use unsupported 400 should allow prompt-only fallback',
+  )
+
+  let googleHits = 0
+  let anthropicHits = 0
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url.startsWith('https://generativelanguage.googleapis.com/')) {
+      googleHits += 1
+      return new Response(
+        JSON.stringify({
+          error: {
+            message:
+              'Invalid JSON payload received. Unknown name "patternProperties" at \'generation_config.response_json_schema.properties[0]\'',
+          },
+        }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (url.startsWith('https://api.anthropic.com/')) {
+      anthropicHits += 1
+      return new Response(
+        JSON.stringify({
+          type: 'error',
+          error: {
+            type: 'invalid_request_error',
+            message: 'tools.0.input_schema.properties.title: custom format is not supported',
+          },
+        }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    return origFetch(input)
+  }) as typeof fetch
+  t.after(() => {
+    globalThis.fetch = origFetch
+  })
+
+  await assert.rejects(
+    () =>
+      complete(
+        {
+          providerId: 'google',
+          id: 'gemini-2.5-flash',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+          apiKey: 'g-key',
+          contextTokens: 1_000_000,
+          maxTokens: 8192,
+        },
+        SIMPLE_REQ,
+      ),
+    (err: unknown) => err instanceof Error && err.message === 'incompatible_schema',
+  )
+  assert.equal(googleHits, 1, 'Google schema validation 400 must NOT retry prompt-only')
+
+  await assert.rejects(
+    () =>
+      complete(
+        {
+          providerId: 'anthropic',
+          id: 'claude-sonnet-4-5',
+          baseUrl: 'https://api.anthropic.com/v1',
+          apiKey: 'a-key',
+          contextTokens: 200_000,
+          maxTokens: 16_384,
+        },
+        SIMPLE_REQ,
+      ),
+    (err: unknown) => err instanceof Error && err.message === 'incompatible_schema',
+  )
+  assert.equal(anthropicHits, 1, 'Anthropic input_schema 400 must NOT retry prompt-only')
+})
+
+test('P4-5 & P4-6 & P4-15 & P4-20: cross-connection secret screening, atomic generation-scoped keychain rollback, canonical URL preservation, and keychainAvailable', async (t) => {
+  const { q, lib, root } = fixture(t)
+  const keyring = new Map<string, string>()
+  let failOnAccountSubstr: string | null = null
+  let failCount = 0
+  let keyringUnavailable = false
+  const conns = new Connections(q, root, async (_svc, account) => {
+    if (keyringUnavailable) throw Error('keyring_locked')
+    return {
+      async getPassword() { return keyring.get(account) ?? null },
+      async setPassword(v: string) {
+        if (failOnAccountSubstr && account.includes(failOnAccountSubstr)) {
+          failCount += 1
+          throw Error('simulated_keyring_write_failure')
+        }
+        keyring.set(account, v)
+      },
+      async deleteCredential() { return keyring.delete(account) },
+    }
+  })
+  const engine = new Engine(q, lib, async () => {})
+  const ws = new Workspace(q, lib, conns, engine, new Reviews(q), async () => {}, render, async () => ({ ready: true }), undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, null)
+
+  // P4-20: providerConfigLoad reports keychainAvailable accurately!
+  const loadAvail = (await ws.call('providerConfigLoad', {})) as { keychainAvailable: boolean }
+  assert.equal(loadAvail.keychainAvailable, true)
+  keyringUnavailable = true
+  const loadUnavail = (await ws.call('providerConfigLoad', {})) as { keychainAvailable: boolean }
+  assert.equal(loadUnavail.keychainAvailable, false)
+  keyringUnavailable = false
+
+  const idA = randomUUID()
+  const idB = randomUUID()
+  const keyA1 = 'sk-original-alpha-111111'
+  const keyB1 = 'sk-original-beta-222222'
+
+  // P4-5: Typed key for Connection A embedded in Connection B's name/baseUrl/modelId MUST fail BEFORE any keychain/SQLite write!
+  await assert.rejects(
+    () =>
+      ws.call('providerConfigApply', {
+        config: {
+          connections: [
+            { id: idA, name: 'Conn A', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
+            { id: idB, name: `Leaked ${keyA1}`, provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', hasKey: false },
+          ],
+          routes: { interaction: null, schemaSuggestion: null },
+          extractionModels: {},
+          ingestionModels: {},
+          extractionSettings: {},
+        },
+        keys: [{ connectionId: idA, key: keyA1, remember: true }],
+        removedKeys: [],
+      }),
+    /secret_in_message/,
+  )
+  assert.equal(keyring.size, 0, 'cross-connection secret leak must abort BEFORE any keyring write')
+  assert.equal(conns.listConnections().length, 0, 'cross-connection secret leak must abort BEFORE any SQLite write')
+
+  // Save initial remembered keys for A (openai-compatible) & B (openai)
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idA, name: 'Gateway A', provider: 'openai-compatible', baseUrl: 'https://api.example.org/v1', hasKey: true },
+        { id: idB, name: 'OpenAI B', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
+      ],
+      routes: { interaction: { connectionId: idA, modelId: 'model-a' }, schemaSuggestion: null },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idA, modelId: 'model-a' },
+      reasoning: { connectionId: idB, modelId: 'gpt-4.1' },
+    },
+    keys: [
+      { connectionId: idA, key: keyA1, remember: true },
+      { connectionId: idB, key: keyB1, remember: true },
+    ],
+    removedKeys: [],
+  })
+  const targetA = conns.routeTarget('fields')!
+  const targetB = conns.routeTarget('reasoning')!
+  assert.equal((await conns.load(targetA)).apiKey, keyA1)
+  assert.equal((await conns.load(targetB)).apiKey, keyB1)
+
+  // P4-6: Multi-connection Apply where 2nd keychain write fails MUST roll back 1st staged key and keep BOTH originals intact!
+  failOnAccountSubstr = idB
+  await assert.rejects(
+    () =>
+      ws.call('providerConfigApply', {
+        config: {
+          connections: [
+            { id: idA, name: 'Gateway A Updated', provider: 'openai-compatible', baseUrl: 'https://api.example.org/v1', hasKey: true },
+            { id: idB, name: 'OpenAI B Updated', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
+          ],
+          routes: { interaction: { connectionId: idA, modelId: 'model-a' }, schemaSuggestion: null },
+          extractionModels: {},
+          ingestionModels: {},
+          extractionSettings: {},
+        },
+        extractionRoutes: {
+          fields: { connectionId: idA, modelId: 'model-a' },
+          reasoning: { connectionId: idB, modelId: 'gpt-4.1' },
+        },
+        keys: [
+          { connectionId: idA, key: 'sk-rotated-alpha-new', remember: true },
+          { connectionId: idB, key: 'sk-rotated-beta-new', remember: true },
+        ],
+        removedKeys: [],
+      }),
+    /keyring_unavailable/,
+  )
+  failOnAccountSubstr = null
+  assert.equal(failCount, 1)
+  assert.equal(keyring.size, 2, 'rolled-back staged entry for A must be deleted, leaving only the 2 active entries')
+  assert.equal((await conns.load(targetA)).apiKey, keyA1, 'Connection A original key MUST survive failed Apply')
+  assert.equal((await conns.load(targetB)).apiKey, keyB1, 'Connection B original key MUST survive failed Apply')
+  assert.equal(conns.listConnections().find(c => c.id === idA)?.name, 'Gateway A', 'SQLite must remain untouched on failed Apply')
+
+  // P4-15: Canonically equivalent URL edit (uppercase host + default :443 + trailing slash) preserves remembered key!
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idA, name: 'Gateway A', provider: 'openai-compatible', baseUrl: 'https://API.EXAMPLE.ORG:443/v1/', hasKey: true },
+        { id: idB, name: 'OpenAI B', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
+      ],
+      routes: { interaction: { connectionId: idA, modelId: 'model-a' }, schemaSuggestion: null },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idA, modelId: 'model-a' },
+      reasoning: { connectionId: idB, modelId: 'gpt-4.1' },
+    },
+    keys: [],
+    removedKeys: [],
+  })
+  assert.equal((await conns.load(conns.routeTarget('fields')!)).apiKey, keyA1, 'canonical URL edit must keep remembered key')
+
+  // Forget removes generation-scoped keychain entry cleanly
+  await conns.forget(idA)
+  assert.equal(keyring.size, 1, 'forget must delete generation-scoped keychain entry for A')
+  assert.equal((await conns.load(targetB)).apiKey, keyB1)
+})
+
+test('P4-1, P4-2, P4-9, P4-10, P4-13, P4-14, P4-17: resume consent/bounds/historical load, pin invalidation, dual durableSaveSelection, batch dedup, and rename limit/pin preservation', async (t) => {
+  const { q, lib, root, file } = fixture(t)
+  const keyring = new Map<string, string>()
+  const conns = new Connections(q, root, async (_svc, account) => ({
+    async getPassword() { return keyring.get(account) ?? null },
+    async setPassword(v: string) { keyring.set(account, v) },
+    async deleteCredential() { return keyring.delete(account) },
+  }))
+
+  let gateResolve: (() => void) | null = null
+  const gatePromise = () => new Promise<void>((r) => { gateResolve = r })
+  let blockRuns = false
+  const runEvents: Array<{ jobId: string; pinInvalidated: boolean; error?: string }> = []
+  const engine = new Engine(
+    q,
+    lib,
+    async (claimed, _source, _signal, admissionPin) => {
+      if (admissionPin?.invalidated) {
+        runEvents.push({ jobId: claimed.id, pinInvalidated: true })
+        throw Error('connection_changed')
+      }
+      if (blockRuns) {
+        await gatePromise()
+      }
+      if (admissionPin?.invalidated) {
+        runEvents.push({ jobId: claimed.id, pinInvalidated: true })
+        throw Error('connection_changed')
+      }
+      runEvents.push({ jobId: claimed.id, pinInvalidated: false })
+      q.publish(
+        claimed,
+        claimed.version + 1,
+        { answers: {}, snapshot: { records: [{ title: 'Ok' }], values: [], coverage: { processingComplete: true } } },
+        true,
+      )
+    },
+    () => conns.getCodexAuthEpoch(),
+    () => conns.getClaudeAuthEpoch(),
+  )
+  const ws = new Workspace(
+    q,
+    lib,
+    conns,
+    engine,
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (_cfg, req) => {
+      if (req.stage === 'chat') {
+        return { text: JSON.stringify({ intent: 'generate', focus: null }), inputTokens: 10, outputTokens: 5 }
+      }
+      return {
+        text: JSON.stringify({
+          template: { _description: 'Books', title: 'string' },
+          fieldDescriptions: {},
+        }),
+        inputTokens: 20,
+        outputTokens: 10,
+      }
+    },
+    undefined,
+    undefined,
+    undefined,
+    null,
+  )
+
+  const proj = lib.create('P4 Round 1')
+  const file2 = join(root, 'second-doc.pdf')
+  const file3 = join(root, 'third-doc.pdf')
+  const file4 = join(root, 'fourth-doc.pdf')
+  writeFileSync(file2, '%PDF-1.6\nSecond distinct document\n%%EOF')
+  writeFileSync(file3, '%PDF-1.6\nThird distinct document\n%%EOF')
+  writeFileSync(file4, '%PDF-1.6\nFourth distinct document\n%%EOF')
+  const src1 = await lib.importPDF(proj.id, file)
+  const src2 = await lib.importPDF(proj.id, file2)
+  const src3 = await lib.importPDF(proj.id, file3)
+  const src4 = await lib.importPDF(proj.id, file4)
+  const schemaRev = (await ws.call('initializeSchemaRevision', {
+    projectId: proj.id,
+    name: 'Doc Schema',
+    definition,
+  })) as { id: string }
+
+  const idA = randomUUID()
+  const idB = randomUUID()
+  const idSmall = randomUUID()
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idA, name: 'Custom Gateway', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
+        { id: idB, name: 'Reasoning Server', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18802/v1', hasKey: true },
+        { id: idSmall, name: 'Small Local', provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', hasKey: false },
+      ],
+      routes: {
+        interaction: { connectionId: idA, modelId: 'custom-large-v1' },
+        schemaSuggestion: { connectionId: idA, modelId: 'custom-large-v1' },
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idA, modelId: 'custom-large-v1' },
+      reasoning: { connectionId: idB, modelId: 'reason-model-1' },
+    },
+    keys: [
+      { connectionId: idA, key: 'sk-alpha-v1-secret', remember: true },
+      { connectionId: idB, key: 'sk-beta-v1-secret', remember: true },
+    ],
+    removedKeys: [],
+  })
+
+  // Simulate migrated v6 custom route limits (131072 / 16384) on Connection A's fields route!
+  q.write(() => {
+    q.db.prepare("UPDATE route SET contextTokens=131072, maxTokens=16384 WHERE role='fields'").run()
+  })
+  // Mint a generateToken via schemaChat before rename-only Apply (P4-14)!
+  const chatRes = (await ws.call('schemaChat', {
+    projectId: proj.id,
+    message: 'Generate a template for this document',
+    activeSourceRevisionId: src1.id,
+    operationId: randomUUID(),
+  })) as { kind: string; generateToken?: string }
+  assert.equal(chatRes.kind, 'requested')
+  assert.ok(chatRes.generateToken, 'expected generateToken to be minted')
+
+  // P4-14: Rename-only providerConfigApply with Catalog output_tokens: 12000 (which exceeds default 4096 but fits preserved 16384)
+  // MUST succeed, preserve route limits (131072/16384), AND preserve the minted generateToken!
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
+        { id: idB, name: 'Reasoning Server', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18802/v1', hasKey: true },
+        { id: idSmall, name: 'Small Local', provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', hasKey: false },
+      ],
+      routes: {
+        interaction: { connectionId: idA, modelId: 'custom-large-v1' },
+        schemaSuggestion: { connectionId: idA, modelId: 'custom-large-v1' },
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {
+        catalog: { unified: { input_tokens: 40_000, output_tokens: 12_000 } },
+      },
+    },
+    extractionRoutes: {
+      fields: { connectionId: idA, modelId: 'custom-large-v1' },
+      reasoning: { connectionId: idB, modelId: 'reason-model-1' },
+    },
+    keys: [],
+    removedKeys: [],
+  })
+  assert.equal(conns.listRoutes().fields?.contextTokens, 131_072, 'rename must preserve migrated contextTokens')
+  assert.equal(conns.listRoutes().fields?.maxTokens, 16_384, 'rename must preserve migrated maxTokens')
+  // Consuming the generateToken minted BEFORE rename-only Apply must STILL succeed!
+  const genAfterRename = (await ws.call('generateSchema', {
+    projectId: proj.id,
+    sourceRevisionIds: [src1.id],
+    generateToken: chatRes.generateToken,
+    operationId: randomUUID(),
+  })) as { definition: unknown }
+  assert.ok(genAfterRename.definition, 'rename-only Apply must not clear valid assistant continuation pins')
+
+  // Clear Catalog override for subsequent single-doc Article tests
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
+        { id: idB, name: 'Reasoning Server', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18802/v1', hasKey: true },
+        { id: idSmall, name: 'Small Local', provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', hasKey: false },
+      ],
+      routes: {
+        interaction: { connectionId: idA, modelId: 'custom-large-v1' },
+        schemaSuggestion: { connectionId: idA, modelId: 'custom-large-v1' },
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idA, modelId: 'custom-large-v1' },
+      reasoning: { connectionId: idB, modelId: 'reason-model-1' },
+    },
+    keys: [],
+    removedKeys: [],
+  })
+
+  const targetA = conns.routeTarget('fields')!
+  const targetB = conns.routeTarget('reasoning')!
+  const smallTarget: Target = {
+    id: idSmall,
+    provider: 'ollama',
+    model: 'tiny-local-32k',
+    baseUrl: 'http://127.0.0.1:11434',
+    contextTokens: 32_768,
+    maxTokens: 8_192,
+    credential: 'none',
+  }
+
+  // --- P4-9: durableRead, durableHistory, and durableSaveSelection dual-target support ---
+  blockRuns = true
+  const dualIds = (await ws.call('admit', {
+    request: randomUUID(),
+    projectId: proj.id,
+    sourceIds: [src1.id],
+    schemaId: schemaRev.id,
+    mode: 'single',
+    target: targetA,
+    reasoningTarget: targetB,
+  })) as string[]
+  const dualJobId = dualIds[0]!
+  await ws.call('control', { id: dualJobId, intent: 'PAUSE' })
+  gateResolve?.()
+  blockRuns = false
+  await engine.idle()
+
+  const dualRead = (await ws.call('durableRead', { id: dualJobId })) as any
+  assert.equal(dualRead.selection.target.id, idA)
+  assert.equal(dualRead.selection.target.model, 'custom-large-v1')
+  assert.equal(dualRead.selection.reasoningTarget.id, idB)
+  assert.equal(dualRead.selection.reasoningTarget.model, 'reason-model-1')
+  assert.deepEqual(dualRead.selection.method.models, {
+    fields: `${idA}::custom-large-v1`,
+    reasoning: `${idB}::reason-model-1`,
+  })
+  const dualHist = (await ws.call('durableHistory', { id: dualJobId, summary: true })) as any
+  assert.equal(dualHist.effective[0].configuration.models.fields.model, 'custom-large-v1')
+  assert.equal(dualHist.effective[0].configuration.models.reasoning.model, 'reason-model-1')
+
+  // Enter editing -> settings-only save preserves reasoningTarget!
+  const editAck = (await ws.call('durableCommand', {
+    id: dualJobId,
+    commandId: randomUUID(),
+    expectedVersion: dualRead.controlVersion,
+    action: 'editing',
+  })) as { controlVersion: number }
+  const savedSettingsOnly = (await ws.call('durableSaveSelection', {
+    id: dualJobId,
+    expectedVersion: editAck.controlVersion,
+    schemaRevisionId: schemaRev.id,
+    method: { models: null, settings: dualRead.selection.method.settings },
+    startPage: 2,
+  })) as { controlVersion: number }
+  const afterSettingsOnly = (await ws.call('durableRead', { id: dualJobId })) as any
+  assert.equal(afterSettingsOnly.pendingSelection.reasoningTarget.id, idB, 'settings-only save MUST preserve reasoningTarget')
+  assert.equal(afterSettingsOnly.pendingSelection.reasoningTarget.model, 'reason-model-1')
+
+  // Explicit reasoningTarget: null clears reasoning to follow fields!
+  const savedFollowFields = (await ws.call('durableSaveSelection', {
+    id: dualJobId,
+    expectedVersion: savedSettingsOnly.controlVersion,
+    schemaRevisionId: schemaRev.id,
+    reasoningTarget: null,
+  })) as { controlVersion: number }
+  const afterFollowFields = (await ws.call('durableRead', { id: dualJobId })) as any
+  assert.equal(afterFollowFields.pendingSelection.reasoningTarget, null, 'reasoningTarget: null MUST clear distinct reasoning')
+
+  // Explicit double-colon model key sharing Connection A resolves cleanly!
+  await ws.call('durableSaveSelection', {
+    id: dualJobId,
+    expectedVersion: savedFollowFields.controlVersion,
+    schemaRevisionId: schemaRev.id,
+    reasoningTarget: `${idA}::reason-on-same-conn`,
+  })
+  const afterSameConn = (await ws.call('durableRead', { id: dualJobId })) as any
+  assert.equal(afterSameConn.pendingSelection.reasoningTarget.id, idA)
+  assert.equal(afterSameConn.pendingSelection.reasoningTarget.model, 'reason-on-same-conn')
+
+  // --- P4-1: Consent bypass via reasoningTarget-only on resume & durableCommand ---
+  await assert.rejects(
+    () =>
+      ws.call('resume', {
+        id: dualJobId,
+        confirmedUnknown: false,
+        reasoningTarget: smallTarget,
+      }),
+    /connection_changed/,
+    'resume with unconsented reasoningTarget (and no target) MUST fail closed',
+  )
+  await assert.rejects(
+    () =>
+      ws.call('durableCommand', {
+        id: dualJobId,
+        commandId: randomUUID(),
+        expectedVersion: afterSameConn.controlVersion,
+        action: 'resume',
+        reasoningTarget: smallTarget,
+      }),
+    /invalid_request/,
+    'durableCommand with mismatched reasoningTarget (and no target) MUST fail closed',
+  )
+
+  // Clear staged pendingSelection before testing P4-13 confirmedOriginalTarget resume!
+  await ws.call('durableCommand', {
+    id: dualJobId,
+    commandId: randomUUID(),
+    expectedVersion: afterSameConn.controlVersion,
+    action: 'discard',
+  })
+
+  // --- P4-13: Confirmed original-target resume after changing Connection A's assigned route model ---
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
+        { id: idB, name: 'Reasoning Server', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18802/v1', hasKey: true },
+        { id: idSmall, name: 'Small Local', provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', hasKey: false },
+      ],
+      routes: {
+        interaction: { connectionId: idA, modelId: 'custom-large-v2' },
+        schemaSuggestion: { connectionId: idA, modelId: 'custom-large-v2' },
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idA, modelId: 'custom-large-v2' },
+      reasoning: { connectionId: idB, modelId: 'reason-model-1' },
+    },
+    keys: [],
+    removedKeys: [],
+  })
+  // Without confirmedOriginalTarget -> rejects; WITH confirmedOriginalTarget: true -> SUCCEEDS (even though route model changed)!
+  await assert.rejects(
+    () => ws.call('resume', { id: dualJobId, confirmedUnknown: false }),
+    /connection_changed/,
+  )
+  await ws.call('resume', { id: dualJobId, confirmedUnknown: false, confirmedOriginalTarget: true })
+  await engine.idle()
+  assert.equal(q.get(dualJobId).state, 'complete', 'confirmedOriginalTarget resume after route model change MUST succeed')
+  assert.equal(q.get(dualJobId).inputs.target.model, 'custom-large-v1')
+
+  // --- P4-2: Rotating Connection A's key invalidates queued Job A's pin WITHOUT evicting it or breaking unrelated Job B ---
+  blockRuns = true
+  const targetA2 = conns.routeTarget('fields')!
+  const jobBlockIds = (await ws.call('admit', {
+    request: randomUUID(),
+    projectId: proj.id,
+    sourceIds: [src1.id],
+    schemaId: schemaRev.id,
+    mode: 'single',
+    target: targetA2,
+    reasoningTarget: targetB,
+  })) as string[]
+  // Queue a second job on src2 while jobBlockIds[0] is running inside the gate!
+  const jobQueuedIds = (await ws.call('admit', {
+    request: randomUUID(),
+    projectId: proj.id,
+    sourceIds: [src2.id],
+    schemaId: schemaRev.id,
+    mode: 'single',
+    target: targetA2,
+    reasoningTarget: targetB,
+  })) as string[]
+  // Rotate Connection A's API key while jobQueuedIds[0] is queued!
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
+        { id: idB, name: 'Reasoning Server', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18802/v1', hasKey: true },
+        { id: idSmall, name: 'Small Local', provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', hasKey: false },
+      ],
+      routes: {
+        interaction: { connectionId: idA, modelId: 'custom-large-v2' },
+        schemaSuggestion: { connectionId: idA, modelId: 'custom-large-v2' },
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idA, modelId: 'custom-large-v2' },
+      reasoning: { connectionId: idB, modelId: 'reason-model-1' },
+    },
+    keys: [{ connectionId: idA, key: 'sk-alpha-v2-rotated-key', remember: true }],
+    removedKeys: [],
+  })
+  assert.ok(engine.activeAdmissionPinCount >= 2, 'P4-2: key rotation must keep invalidated pins (never evict them!)')
+  blockRuns = false
+  gateResolve?.()
+  await engine.idle()
+  assert.equal(q.get(jobBlockIds[0]!).state, 'failed')
+  assert.equal(q.get(jobBlockIds[0]!).error, 'connection_changed')
+  assert.equal(q.get(jobQueuedIds[0]!).state, 'failed', 'queued job MUST fail with connection_changed, never adopt rotated key')
+  assert.equal(q.get(jobQueuedIds[0]!).error, 'connection_changed')
+
+  // --- P4-17: Engine.resume validates Catalog budget against replacement target bounds BEFORE clearing unknown calls ---
+  const catalogSchemaRev = (await ws.call('initializeSchemaRevision', {
+    projectId: proj.id,
+    name: 'Catalog Schema',
+    definition: { ...definition, recordScope: 'records' as const },
+  })) as { id: string }
+  // Set fields = large targetA2 (128k/16k via UPDATE), reasoning = same
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
+        { id: idB, name: 'Reasoning Server', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18802/v1', hasKey: true },
+        { id: idSmall, name: 'Small Local', provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', hasKey: false },
+      ],
+      routes: {
+        interaction: { connectionId: idA, modelId: 'custom-large-v2' },
+        schemaSuggestion: { connectionId: idA, modelId: 'custom-large-v2' },
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idA, modelId: 'custom-large-v2' },
+      reasoning: null,
+    },
+    keys: [],
+    removedKeys: [],
+  })
+  q.write(() => {
+    q.db.prepare("UPDATE route SET contextTokens=131072, maxTokens=16384 WHERE role='fields'").run()
+  })
+  const largeTarget = conns.routeTarget('fields')!
+  blockRuns = true
+  const catIds = (await ws.call('admit', {
+    request: randomUUID(),
+    projectId: proj.id,
+    sourceIds: [src3.id],
+    schemaId: catalogSchemaRev.id,
+    mode: 'single',
+    target: largeTarget,
+    methodSettings: { unified: { defaults: 12, input_tokens: 40_000, output_tokens: 8_192, entry_version: 13 } },
+  })) as string[]
+  const catJobId = catIds[0]!
+  await ws.call('control', { id: catJobId, intent: 'PAUSE' })
+  gateResolve?.()
+  blockRuns = false
+  await engine.idle()
+  // Record an unanswered unknown call on the paused Catalog job
+  q.write(() => {
+    q.db
+      .prepare('INSERT INTO call(job,id,attempt,answered) VALUES(?,?,?,0)')
+      .run(catJobId, 'k-unknown-p4-17', 'att-1')
+  })
+  assert.equal(q.unknown(catJobId).length, 1)
+  // Switch live fields route to smallTarget (32k / 4096) -> resuming with smallTarget violates input_tokens/output_tokens!
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
+        { id: idB, name: 'Reasoning Server', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18802/v1', hasKey: true },
+        { id: idSmall, name: 'Small Local', provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', hasKey: false },
+      ],
+      routes: {
+        interaction: { connectionId: idA, modelId: 'custom-large-v2' },
+        schemaSuggestion: { connectionId: idA, modelId: 'custom-large-v2' },
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idSmall, modelId: 'tiny-local-32k' },
+      reasoning: null,
+    },
+    keys: [],
+    removedKeys: [],
+  })
+  const liveSmall = conns.routeTarget('fields')!
+  assert.equal(liveSmall.contextTokens, 32_768)
+  await assert.rejects(
+    () => ws.call('resume', { id: catJobId, confirmedUnknown: true, target: liveSmall }),
+    /selection_invalid/,
+    'P4-17: resume with replacement target too small for Catalog budget MUST reject selection_invalid',
+  )
+  assert.equal(q.get(catJobId).state, 'paused', 'rejected resume must leave job paused')
+  assert.equal(q.get(catJobId).inputs.target.id, idA, 'rejected resume must leave original target unchanged')
+  assert.equal(q.unknown(catJobId).length, 1, 'rejected resume MUST NOT clear unknown calls')
+  await ws.call('control', { id: catJobId, intent: 'STOP' })
+  await engine.idle()
+
+  // --- P4-10: Batch deduplication distinguishes model & reasoningTarget changes on the same connection ---
+  const batch1 = (await ws.call('openBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: schemaRev.id,
+    strategy: 'ARTICLE',
+    sourceDocumentIds: [src4.documentId],
+    trial: true,
+    target: liveSmall,
+  })) as { disposition: string; batchExtraction: { batchExtractionId: string } }
+  assert.equal(batch1.disposition, 'created')
+  await engine.idle()
+  const batch1Replay = (await ws.call('openBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: schemaRev.id,
+    strategy: 'ARTICLE',
+    sourceDocumentIds: [src4.documentId],
+    trial: true,
+    target: liveSmall,
+  })) as { disposition: string; batchExtraction: { batchExtractionId: string } }
+  assert.equal(batch1Replay.disposition, 'replayed')
+  assert.equal(batch1Replay.batchExtraction.batchExtractionId, batch1.batchExtraction.batchExtractionId)
+
+  // Change ONLY the model on the SAME connection idSmall -> MUST create a new batch, NEVER replay batch1!
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
+        { id: idB, name: 'Reasoning Server', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18802/v1', hasKey: true },
+        { id: idSmall, name: 'Small Local', provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', hasKey: false },
+      ],
+      routes: {
+        interaction: { connectionId: idA, modelId: 'custom-large-v2' },
+        schemaSuggestion: { connectionId: idA, modelId: 'custom-large-v2' },
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idSmall, modelId: 'qwen3:8b' },
+      reasoning: null,
+    },
+    keys: [],
+    removedKeys: [],
+  })
+  const liveSmallModel2 = conns.routeTarget('fields')!
+  const batch2 = (await ws.call('openBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: schemaRev.id,
+    strategy: 'ARTICLE',
+    sourceDocumentIds: [src4.documentId],
+    trial: true,
+    target: liveSmallModel2,
+  })) as { disposition: string; batchExtraction: { batchExtractionId: string } }
+  assert.equal(batch2.disposition, 'created', 'same connection with different model MUST create a new batch')
+  assert.notEqual(batch2.batchExtraction.batchExtractionId, batch1.batchExtraction.batchExtractionId)
+  await engine.idle()
+
+  // Same fields model, add distinct reasoningTarget -> MUST create a new batch, NEVER replay batch2!
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: idA, name: 'Custom Gateway Renamed', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18801/v1', hasKey: true },
+        { id: idB, name: 'Reasoning Server', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:18802/v1', hasKey: true },
+        { id: idSmall, name: 'Small Local', provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', hasKey: false },
+      ],
+      routes: {
+        interaction: { connectionId: idA, modelId: 'custom-large-v2' },
+        schemaSuggestion: { connectionId: idA, modelId: 'custom-large-v2' },
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: idSmall, modelId: 'qwen3:8b' },
+      reasoning: { connectionId: idB, modelId: 'reason-model-1' },
+    },
+    keys: [],
+    removedKeys: [],
+  })
+  const batch3 = (await ws.call('openBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: schemaRev.id,
+    strategy: 'ARTICLE',
+    sourceDocumentIds: [src4.documentId],
+    trial: true,
+    target: conns.routeTarget('fields')!,
+    reasoningTarget: conns.routeTarget('reasoning')!,
+  })) as { disposition: string; batchExtraction: { batchExtractionId: string } }
+  assert.equal(batch3.disposition, 'created', 'adding distinct reasoningTarget MUST create a new batch')
+  assert.notEqual(batch3.batchExtraction.batchExtractionId, batch2.batchExtraction.batchExtractionId)
+  await engine.idle()
+})
+
+test('P4-3: Eager Claude Code account pinning blocks account switches across queued jobs, multi-window generateSchema, and continuation tokens', async (t) => {
+  const { q, lib, root, file } = fixture(t)
+  const claudeDir = mkdtempSync(join(tmpdir(), 'free-p4-r1-claude-pin-'))
+  t.after(() => rmSync(claudeDir, { recursive: true, force: true }))
+  const accountFile = join(claudeDir, 'account.txt')
+  writeFileSync(accountFile, 'alice@example.org', 'utf8')
+  const fakeClaudeScript = join(claudeDir, 'fake-claude.mjs')
+  writeFileSync(
+    fakeClaudeScript,
+    `
+import { readFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+const email = readFileSync(${JSON.stringify(accountFile)}, 'utf8').trim()
+if (args[0] === 'auth' && args[1] === 'status') {
+  process.stdout.write(JSON.stringify({ loggedIn: true, email, orgId: 'org-1', authMethod: 'oauth' }))
+  process.exit(0)
+}
+const stdin = readFileSync(0, 'utf8')
+const replyText = stdin.includes('Classify') || stdin.includes('intent')
+  ? JSON.stringify({ intent: 'extract', focus: null })
+  : JSON.stringify({ template: { _description: 'Books', title: 'string' }, fieldDescriptions: {} })
+process.stdout.write(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  num_turns: 1,
+  result: replyText,
+  permission_denials: [],
+  usage: { input_tokens: 40, output_tokens: 15 },
+}))
+`,
+    'utf8',
+  )
+  const claudeExec: [string, string] = [process.execPath, fakeClaudeScript]
+  const conns = new Connections(q, root)
+
+  let gateResolve: (() => void) | null = null
+  let blockFirst = true
+  const seenQueuedPins: Array<string | undefined> = []
+  const engine = new Engine(
+    q,
+    lib,
+    async (claimed, _source, signal, admissionPin) => {
+      if (blockFirst) {
+        blockFirst = false
+        await new Promise<void>((r) => { gateResolve = r })
+        q.publish(
+          claimed,
+          1,
+          { answers: {}, snapshot: { records: [{ title: 'Blocker' }], values: [], coverage: { processingComplete: true } } },
+          true,
+        )
+        return
+      }
+      seenQueuedPins.push(admissionPin?.claudeAccountPin?.fingerprint)
+      // Execute a real complete() call using the admissionPin's claudeAccountPin!
+      await complete(
+        {
+          providerId: 'claude-code',
+          id: 'claude-sonnet-4-5',
+          baseUrl: 'claude://local',
+          contextTokens: 200_000,
+          maxTokens: 16_384,
+          claudeAccountPin: admissionPin?.claudeAccountPin,
+        },
+        SIMPLE_REQ,
+        signal,
+        undefined,
+        undefined,
+        claudeExec,
+      )
+      q.publish(
+        claimed,
+        1,
+        { answers: {}, snapshot: { records: [{ title: 'ShouldNotRun' }], values: [], coverage: { processingComplete: true } } },
+        true,
+      )
+    },
+    () => conns.getCodexAuthEpoch(),
+    () => conns.getClaudeAuthEpoch(),
+  )
+  let generateCalls = 0
+  const ws = new Workspace(
+    q,
+    lib,
+    conns,
+    engine,
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (cfg, req, signal, _exec, beforeRetry) => {
+      if (req.stage === 'schema') {
+        generateCalls += 1
+        // After window 1 succeeds under alice, switch the Claude account to bob before window 2!
+        const res = await complete(cfg, req, signal, undefined, beforeRetry, claudeExec)
+        if (generateCalls === 1) {
+          writeFileSync(accountFile, 'bob@example.org', 'utf8')
+        }
+        return res
+      }
+      return complete(cfg, req, signal, undefined, beforeRetry, claudeExec)
+    },
+    undefined,
+    undefined,
+    undefined,
+    claudeExec,
+  )
+
+  const claudeId = randomUUID()
+  await ws.call('providerConfigApply', {
+    config: {
+      connections: [
+        { id: claudeId, name: 'Claude Code', provider: 'claude-code', baseUrl: null, hasKey: false },
+      ],
+      routes: {
+        interaction: { connectionId: claudeId, modelId: 'claude-sonnet-4-5' },
+        schemaSuggestion: { connectionId: claudeId, modelId: 'claude-sonnet-4-5' },
+      },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    extractionRoutes: {
+      fields: { connectionId: claudeId, modelId: 'claude-sonnet-4-5' },
+      reasoning: null,
+    },
+    keys: [],
+    removedKeys: [],
+  })
+  const claudeTarget = conns.routeTarget('fields')!
+  const proj = lib.create('Claude Pin Project')
+  const file2 = join(claudeDir, 'second-claude-doc.pdf')
+  writeFileSync(file2, '%PDF-1.6\nSecond Claude distinct document\n%%EOF')
+  const src1 = await lib.importPDF(proj.id, file)
+  const src2 = await lib.importPDF(proj.id, file2)
+  const rev = (await ws.call('initializeSchemaRevision', {
+    projectId: proj.id,
+    name: 'Claude Schema',
+    definition,
+  })) as { id: string }
+
+  // 1) Queued Claude job: admit blocker + queued job under alice@example.org -> switch to bob before queued job runs -> MUST fail with connection_changed!
+  const blockerIds = (await ws.call('admit', {
+    request: randomUUID(),
+    projectId: proj.id,
+    sourceIds: [src1.id],
+    schemaId: rev.id,
+    mode: 'single',
+    target: claudeTarget,
+  })) as string[]
+  const queuedIds = (await ws.call('admit', {
+    request: randomUUID(),
+    projectId: proj.id,
+    sourceIds: [src2.id],
+    schemaId: rev.id,
+    mode: 'single',
+    target: claudeTarget,
+  })) as string[]
+  writeFileSync(accountFile, 'bob@example.org', 'utf8')
+  gateResolve?.()
+  await engine.idle()
+  assert.equal(q.get(blockerIds[0]!).state, 'complete')
+  assert.ok(seenQueuedPins[0], 'queued Claude job MUST have an eagerly pinned claudeAccountFingerprint')
+  assert.equal(q.get(queuedIds[0]!).state, 'failed', 'queued Claude job MUST abort when account switches before start')
+  assert.equal(q.get(queuedIds[0]!).error, 'connection_changed')
+
+  // 2) Continuation token (schemaChat -> extractToken -> admit): mint under bob, switch to carol -> admit MUST reject with connection_changed!
+  const chatReply = (await ws.call('schemaChat', {
+    projectId: proj.id,
+    message: 'Run extraction now',
+    activeSourceRevisionId: src1.id,
+    operationId: randomUUID(),
+  })) as { kind: string; extractToken?: string }
+  assert.equal(chatReply.kind, 'requested')
+  assert.ok(chatReply.extractToken, 'schemaChat must mint extractToken')
+  writeFileSync(accountFile, 'carol@example.org', 'utf8')
+  await assert.rejects(
+    () =>
+      ws.call('admit', {
+        request: randomUUID(),
+        projectId: proj.id,
+        sourceIds: [src1.id],
+        schemaId: rev.id,
+        mode: 'single',
+        target: claudeTarget,
+        extractToken: chatReply.extractToken,
+      }),
+    /connection_changed/,
+    'admit with extractToken MUST fail closed when Claude account changed since chat turn',
+  )
+
+  // 3) Multi-window generateSchema: switch account between window 1 and window 2 -> MUST abort with connection_changed!
+  writeFileSync(accountFile, 'alice@example.org', 'utf8')
+  const bigLib = Object.create(lib) as typeof lib
+  bigLib.documentMarkdown = () => ({ markdown: `${'Paragraph with historical evidence.\n\n'.repeat(2500)}` })
+  const wsBig = new Workspace(
+    q,
+    bigLib,
+    conns,
+    engine,
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (cfg, req, signal, _exec, beforeRetry) => {
+      if (req.stage === 'schema') {
+        generateCalls += 1
+        const res = await complete(cfg, req, signal, undefined, beforeRetry, claudeExec)
+        // Switch account after window 1 completes!
+        writeFileSync(accountFile, 'dave@example.org', 'utf8')
+        return res
+      }
+      return complete(cfg, req, signal, undefined, beforeRetry, claudeExec)
+    },
+    undefined,
+    undefined,
+    undefined,
+    claudeExec,
+  )
+  generateCalls = 0
+  await assert.rejects(
+    () =>
+      wsBig.call('generateSchema', {
+        projectId: proj.id,
+        sourceRevisionIds: [src1.id],
+        operationId: randomUUID(),
+      }),
+    /connection_changed/,
+    'multi-window Claude generateSchema MUST abort on window 2 when account switches after window 1',
+  )
+  assert.equal(generateCalls, 2, 'window 1 should run and window 2 should fail inside claudeCode account pin check')
 })

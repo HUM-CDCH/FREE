@@ -1075,3 +1075,746 @@ def test_subprocess_main_dual_target_round_trip(tmp_path: Path):
         proc.stdin.close()
         proc.wait(timeout=10)
     assert proc.returncode == 0
+
+
+def _run_catalog_to_completion(
+    reader,
+    inputs: dict,
+    run_dir: Path,
+    markers: dict[str, str],
+    *,
+    edition: str = "Edition 1924",
+    prior_answers: dict[str, dict] | None = None,
+    adopted_snapshot: dict | None = None,
+    reprocess_value_ids: tuple[str, ...] = (),
+) -> tuple[dict, dict[str, dict], list[dict]]:
+    answers: dict[str, dict] = {}
+    fresh: set[str] = set()
+    emitted: list[dict] = []
+    state = None
+    for _ in range(16):
+        state = reader.step(
+            inputs,
+            run_dir,
+            answers,
+            None,
+            fresh,
+            adopted_snapshot=adopted_snapshot,
+            reprocess_value_ids=reprocess_value_ids,
+            prior_answers=prior_answers,
+        )
+        if state["done"]:
+            break
+        fresh = set()
+        for req in state["pending"]:
+            emitted.append(req)
+            answers[req["key"]] = _reply_catalog(req, markers, edition=edition)
+            fresh.add(req["key"])
+    assert state is not None and state["done"] is True
+    return state, answers, emitted
+
+
+def _run_article_to_completion(
+    reader,
+    inputs: dict,
+    run_dir: Path,
+    *,
+    title_value: str = "Atlante",
+    prior_answers: dict[str, dict] | None = None,
+) -> tuple[dict, dict[str, dict], list[dict]]:
+    answers: dict[str, dict] = {}
+    fresh: set[str] = set()
+    emitted: list[dict] = []
+    state = None
+    for _ in range(12):
+        state = reader.step(
+            inputs,
+            run_dir,
+            answers,
+            None,
+            fresh,
+            prior_answers=prior_answers,
+        )
+        if state["done"]:
+            break
+        fresh = set()
+        for req in state["pending"]:
+            emitted.append(req)
+            answers[req["key"]] = _reply_article_with_grounding(req, title_value)
+            fresh.add(req["key"])
+    assert state is not None and state["done"] is True
+    return state, answers, emitted
+
+
+def test_v3_shared_and_dual_target_transitions_reuse_unchanged_role_catalog_and_article(tmp_path: Path):
+    """P4-16: v3 shared-target A/A computes role-scoped bindings so A/A <-> B/A <-> A/B <-> A/A never re-bills untouched roles."""
+    reader = _load_reader()
+    target_a = {
+        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "baseUrl": "https://api.openai.com/v1",
+        "contextTokens": 128_000,
+        "maxTokens": 16_384,
+        "credential": "remembered",
+    }
+    target_b = {
+        "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "contextTokens": 200_000,
+        "maxTokens": 64_000,
+        "credential": "remembered",
+    }
+    markers = {"Entry 1:": "Alpha artifact", "Entry 2:": "Beta artifact"}
+
+    # 1. Shared-target v3 A/A (reasoningTarget absent vs explicit copy with cosmetic name) yields identical role bindings.
+    cat_dir = tmp_path / "catalog"
+    v3_shared_aa = _make_catalog_inputs(
+        cat_dir,
+        {1: ["Catalog Edition 1924", "Entry 1: Alpha artifact"], 2: ["Entry 2: Beta artifact"]},
+        target=target_a,
+        reasoning_target=None,
+        replay_key_version=3,
+        include_document_field=True,
+    )
+    v3_explicit_aa = {
+        **v3_shared_aa,
+        "reasoningTarget": {**target_a, "name": "Same Target Renamed"},
+    }
+    replay_aa = reader.Replay(v3_shared_aa, v3_shared_aa["sourceDigest"], {})
+    replay_explicit_aa = reader.Replay(v3_explicit_aa, v3_explicit_aa["sourceDigest"], {})
+    assert replay_aa.dual_target is False
+    assert replay_explicit_aa.dual_target is False
+    assert replay_aa.bindings["fields"] != replay_aa.bindings["reasoning"]
+    assert replay_aa.bindings == replay_explicit_aa.bindings
+
+    st_aa, ans_aa, emitted_aa = _run_catalog_to_completion(reader, v3_shared_aa, cat_dir, markers)
+    assert st_aa["snapshot"]["coverage"]["processingComplete"] is True
+    assert any(r["stage"] == "discovery" for r in emitted_aa)
+    assert any(r["stage"] == "entry" for r in emitted_aa)
+    assert any(r["stage"] == "document" for r in emitted_aa)
+    assert all(r["role"] == "fields" for r in emitted_aa)
+
+    # 2. v3 shared-target A/A -> switch fields A->B (dual-target B/A): 0 reasoning calls re-billed, only fields re-run!
+    v3_ba = {
+        **v3_shared_aa,
+        "selectionId": "55555555-5555-4555-8555-555555555555",
+        "target": dict(target_b),
+        "reasoningTarget": dict(target_a),
+        "model": target_b["model"],
+        "maxTokens": target_b["maxTokens"],
+        "contextTokens": target_b["contextTokens"],
+    }
+    st_ba, ans_ba, emitted_ba = _run_catalog_to_completion(
+        reader,
+        v3_ba,
+        cat_dir,
+        {"Entry 1:": "Alpha B", "Entry 2:": "Beta B"},
+        edition="Edition B",
+        prior_answers=ans_aa,
+    )
+    assert st_ba["snapshot"]["coverage"]["processingComplete"] is True
+    assert emitted_ba
+    assert all(r["role"] == "fields" and r["stage"] in ("entry", "document") for r in emitted_ba)
+    assert not any(r["stage"] == "discovery" for r in emitted_ba)
+    assert {v["modelValue"] for v in st_ba["snapshot"]["values"] if v["fieldId"] == "title"} == {"Alpha B", "Beta B"}
+
+    # 3. v3 shared-target A/A -> switch reasoning A->B (dual-target A/B): 0 fields calls re-billed, only reasoning re-runs!
+    v3_ab = {
+        **v3_shared_aa,
+        "selectionId": "66666666-6666-4666-8666-666666666666",
+        "target": dict(target_a),
+        "reasoningTarget": dict(target_b),
+        "model": target_a["model"],
+        "maxTokens": target_a["maxTokens"],
+        "contextTokens": target_a["contextTokens"],
+    }
+    st_ab, ans_ab, emitted_ab = _run_catalog_to_completion(
+        reader,
+        v3_ab,
+        cat_dir,
+        markers,
+        prior_answers=ans_aa,
+    )
+    assert st_ab["snapshot"]["coverage"]["processingComplete"] is True
+    assert emitted_ab
+    assert all(r["role"] == "reasoning" and r["stage"] == "discovery" for r in emitted_ab)
+    assert not any(r["stage"] in ("entry", "document") for r in emitted_ab)
+
+    # 4. v3 dual-target A/B -> switch back to shared-target A/A (reasoningTarget omitted): 0 fields calls re-billed!
+    merged_ab_answers = {**ans_aa, **ans_ab}
+    # Pass ONLY ans_ab's reasoning + fields from a pure dual-target A/B run to ensure reuse comes directly from A/B!
+    st_ab_fresh, ans_ab_fresh, _ = _run_catalog_to_completion(reader, v3_ab, cat_dir, markers)
+    assert st_ab_fresh["snapshot"]["coverage"]["processingComplete"] is True
+    v3_back_to_aa = {
+        **v3_shared_aa,
+        "selectionId": "77777777-7777-4777-8777-777777777777",
+    }
+    st_back_aa, _, emitted_back_aa = _run_catalog_to_completion(
+        reader,
+        v3_back_to_aa,
+        cat_dir,
+        markers,
+        prior_answers=ans_ab_fresh,
+    )
+    assert st_back_aa["snapshot"]["coverage"]["processingComplete"] is True
+    assert emitted_back_aa
+    assert all(r["stage"] == "discovery" and r["role"] == "fields" for r in emitted_back_aa)
+    assert not any(r["stage"] in ("entry", "document") for r in emitted_back_aa)
+    assert merged_ab_answers  # sanity
+
+    # 5. v3 dual-target B/A -> switch back to shared-target A/A (v3): 0 reasoning calls re-billed!
+    st_ba_fresh, ans_ba_fresh, _ = _run_catalog_to_completion(reader, v3_ba, cat_dir, markers)
+    assert st_ba_fresh["snapshot"]["coverage"]["processingComplete"] is True
+    st_ba_to_aa, _, emitted_ba_to_aa = _run_catalog_to_completion(
+        reader,
+        v3_back_to_aa,
+        cat_dir,
+        markers,
+        prior_answers=ans_ba_fresh,
+    )
+    assert st_ba_to_aa["snapshot"]["coverage"]["processingComplete"] is True
+    assert emitted_ba_to_aa
+    assert all(r["stage"] in ("entry", "document") and r["role"] == "fields" for r in emitted_ba_to_aa)
+    assert not any(r["stage"] == "discovery" for r in emitted_ba_to_aa)
+
+    # 6. Article v3 shared-target A/A -> A/B (0 record calls re-billed) and A/B -> A/A (0 record calls re-billed).
+    art_dir = tmp_path / "article"
+    art_aa = _make_article_inputs(
+        art_dir,
+        ["Title: Atlante", "Published in 1595."],
+        target=target_a,
+        reasoning_target=None,
+        replay_key_version=3,
+    )
+    st_art_aa, ans_art_aa, emitted_art_aa = _run_article_to_completion(reader, art_aa, art_dir)
+    assert st_art_aa["snapshot"]["records"] == [{"title": "Atlante"}]
+    assert any(r["stage"] == "record" for r in emitted_art_aa)
+    assert any(r["stage"] == "grounding" for r in emitted_art_aa)
+
+    art_ab = {
+        **art_aa,
+        "selectionId": "88888888-8888-4888-8888-888888888888",
+        "reasoningTarget": dict(target_b),
+    }
+    st_art_ab, _, emitted_art_ab = _run_article_to_completion(reader, art_ab, art_dir, prior_answers=ans_art_aa)
+    assert st_art_ab["snapshot"]["records"] == [{"title": "Atlante"}]
+    assert emitted_art_ab and all(r["role"] == "reasoning" and r["stage"] == "grounding" for r in emitted_art_ab)
+
+    _, ans_art_ab_fresh, _ = _run_article_to_completion(reader, art_ab, art_dir)
+    art_back_aa = {**art_aa, "selectionId": "99999999-9999-4999-8999-999999999999"}
+    st_art_back, _, emitted_art_back = _run_article_to_completion(
+        reader,
+        art_back_aa,
+        art_dir,
+        prior_answers=ans_art_ab_fresh,
+    )
+    assert st_art_back["snapshot"]["records"] == [{"title": "Atlante"}]
+    assert emitted_art_back and all(r["stage"] == "grounding" and r["role"] == "fields" for r in emitted_art_back)
+
+
+def test_legacy_v2_to_v3_upgrade_reuses_unchanged_role_via_verified_alias(tmp_path: Path):
+    """P4-16: Upgrading legacy v2 shared-target A/A to v3 (B/A, A/B, or A/A) reuses unchanged role answers via verified v2 alias and emits only v3 keys."""
+    reader = _load_reader()
+    target_a = {
+        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "baseUrl": "https://api.openai.com/v1",
+        "contextTokens": 128_000,
+        "maxTokens": 16_384,
+        "credential": "remembered",
+    }
+    target_b = {
+        "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "contextTokens": 200_000,
+        "maxTokens": 64_000,
+        "credential": "remembered",
+    }
+    markers = {"Entry 1:": "Alpha artifact", "Entry 2:": "Beta artifact"}
+
+    # Run legacy v2 shared-target A/A (Catalog with document field + entries).
+    cat_dir = tmp_path / "catalog"
+    v2_aa = {
+        **_make_catalog_inputs(
+            cat_dir,
+            {1: ["Catalog Edition 1924", "Entry 1: Alpha artifact"], 2: ["Entry 2: Beta artifact"]},
+            target=target_a,
+            reasoning_target=None,
+            replay_key_version=2,
+            include_document_field=True,
+        ),
+        "mode": "single",
+    }
+    src_digest = v2_aa["sourceDigest"]
+    expected_v2_binding_a = reader._replay_binding(v2_aa, src_digest)
+    replay_v2 = reader.Replay(v2_aa, src_digest, {})
+    assert replay_v2.legacy_v2_bindings == {}
+    assert replay_v2.binding == expected_v2_binding_a
+
+    st_v2, ans_v2, emitted_v2 = _run_catalog_to_completion(reader, v2_aa, cat_dir, markers)
+    assert st_v2["snapshot"]["coverage"]["processingComplete"] is True
+    v2_keys = set(ans_v2.keys())
+    assert len(v2_keys) >= 4  # discovery + document + 2 entries
+
+    # 1. Legacy v2 A/A -> upgrade to v3 dual-target B/A: ALL v2 reasoning answers reused (0 discovery pending),
+    #    ONLY fields re-run, and ALL emitted keys are primary v3 keys (never legacy v2 keys)!
+    v3_ba = {
+        **v2_aa,
+        "selectionId": "55555555-5555-4555-8555-555555555555",
+        "target": dict(target_b),
+        "reasoningTarget": dict(target_a),
+        "model": target_b["model"],
+        "maxTokens": target_b["maxTokens"],
+        "contextTokens": target_b["contextTokens"],
+        "replayKeyVersion": 3,
+    }
+    replay_v3_ba = reader.Replay(v3_ba, src_digest, {})
+    assert replay_v3_ba.legacy_v2_bindings["reasoning"] == expected_v2_binding_a
+    assert replay_v3_ba.legacy_v2_bindings["fields"] != expected_v2_binding_a
+
+    st_v3_ba, ans_v3_ba, emitted_v3_ba = _run_catalog_to_completion(
+        reader,
+        v3_ba,
+        cat_dir,
+        {"Entry 1:": "Alpha v3", "Entry 2:": "Beta v3"},
+        edition="Edition v3",
+        prior_answers=ans_v2,
+    )
+    assert st_v3_ba["snapshot"]["coverage"]["processingComplete"] is True
+    assert emitted_v3_ba
+    assert all(r["role"] == "fields" and r["stage"] in ("entry", "document") for r in emitted_v3_ba)
+    assert not any(r["stage"] == "discovery" for r in emitted_v3_ba)
+    # Emitted keys must strictly be v3 keys (never v2 keys, and matching a fresh v3 B/A run's fields keys).
+    assert set(ans_v3_ba.keys()).isdisjoint(v2_keys)
+    _, ans_v3_ba_fresh, emitted_v3_ba_fresh = _run_catalog_to_completion(reader, v3_ba, cat_dir, markers)
+    fresh_fields_keys = {r["key"] for r in emitted_v3_ba_fresh if r["role"] == "fields"}
+    assert set(ans_v3_ba.keys()) == fresh_fields_keys
+    assert {v["modelValue"] for v in st_v3_ba["snapshot"]["values"] if v["fieldId"] == "title"} == {"Alpha v3", "Beta v3"}
+
+    # 2. Legacy v2 A/A -> upgrade to v3 dual-target A/B: ALL v2 fields answers reused (0 entry/document pending),
+    #    ONLY reasoning (discovery) re-runs under primary v3 keys!
+    v3_ab = {
+        **v2_aa,
+        "selectionId": "66666666-6666-4666-8666-666666666666",
+        "target": dict(target_a),
+        "reasoningTarget": dict(target_b),
+        "model": target_a["model"],
+        "maxTokens": target_a["maxTokens"],
+        "contextTokens": target_a["contextTokens"],
+        "replayKeyVersion": 3,
+    }
+    replay_v3_ab = reader.Replay(v3_ab, src_digest, {})
+    assert replay_v3_ab.legacy_v2_bindings["fields"] == expected_v2_binding_a
+    assert replay_v3_ab.legacy_v2_bindings["reasoning"] != expected_v2_binding_a
+
+    st_v3_ab, ans_v3_ab, emitted_v3_ab = _run_catalog_to_completion(
+        reader,
+        v3_ab,
+        cat_dir,
+        markers,
+        prior_answers=ans_v2,
+    )
+    assert st_v3_ab["snapshot"]["coverage"]["processingComplete"] is True
+    assert emitted_v3_ab
+    assert all(r["role"] == "reasoning" and r["stage"] == "discovery" for r in emitted_v3_ab)
+    assert not any(r["stage"] in ("entry", "document") for r in emitted_v3_ab)
+    assert set(ans_v3_ab.keys()).isdisjoint(v2_keys)
+    _, _, emitted_v3_ab_fresh = _run_catalog_to_completion(reader, v3_ab, cat_dir, markers)
+    fresh_reasoning_keys = {r["key"] for r in emitted_v3_ab_fresh if r["role"] == "reasoning"}
+    assert set(ans_v3_ab.keys()) == fresh_reasoning_keys
+
+    # 3. Legacy v2 A/A -> upgrade to v3 shared-target A/A (even with volatile selectionId/startPage/concurrency changes):
+    #    0 calls re-billed!
+    v3_aa_volatile = {
+        **v2_aa,
+        "selectionId": "77777777-7777-4777-8777-777777777777",
+        "catalogConcurrency": 4,
+        "startPage": 2,
+        "requestDigest": "req-digest-upgraded",
+        "schemaRevisionId": "88888888-8888-4888-8888-888888888888",
+        "options": {**v2_aa["options"], "start_page": 2},
+        "replayKeyVersion": 3,
+    }
+    st_v3_aa, _, emitted_v3_aa = _run_catalog_to_completion(
+        reader,
+        v3_aa_volatile,
+        cat_dir,
+        markers,
+        prior_answers=ans_v2,
+    )
+    assert st_v3_aa["snapshot"]["coverage"]["processingComplete"] is True
+    assert emitted_v3_aa == []
+
+    # 4. Primary v3 key takes precedence over legacy v2 alias when both exist in prior_answers.
+    st_v3_aa_override, ans_v3_aa_override, _ = _run_catalog_to_completion(
+        reader,
+        v3_aa_volatile,
+        cat_dir,
+        {"Entry 1:": "Alpha From V3", "Entry 2:": "Beta From V3"},
+        edition="Edition From V3",
+    )
+    assert st_v3_aa_override["snapshot"]["coverage"]["processingComplete"] is True
+    combined_prior = {**ans_v2, **ans_v3_aa_override}
+    st_pref, _, emitted_pref = _run_catalog_to_completion(
+        reader,
+        v3_aa_volatile,
+        cat_dir,
+        markers,
+        prior_answers=combined_prior,
+    )
+    assert emitted_pref == []
+    assert {v["modelValue"] for v in st_pref["snapshot"]["values"] if v["fieldId"] == "title"} == {
+        "Alpha From V3",
+        "Beta From V3",
+    }
+
+    # 5. Explicit reprocess_value_ids bypasses legacy v2 alias for targeted records while reusing v2 discovery & untouched document field!
+    alpha_val = next(v for v in st_v2["snapshot"]["values"] if v["modelValue"] == "Alpha artifact")
+    beta_val = next(v for v in st_v2["snapshot"]["values"] if v["modelValue"] == "Beta artifact")
+    adopted_snap = {"id": "snap:v2", "version": 1, **st_v2["snapshot"]}
+    st_reproc, _, emitted_reproc = _run_catalog_to_completion(
+        reader,
+        v3_aa_volatile,
+        cat_dir,
+        {"Entry 1:": "Alpha Reprocessed", "Entry 2:": "Beta Reprocessed"},
+        edition="Edition Ignored",
+        prior_answers=ans_v2,
+        adopted_snapshot=adopted_snap,
+        reprocess_value_ids=(alpha_val["id"], beta_val["id"]),
+    )
+    assert st_reproc["snapshot"]["coverage"]["processingComplete"] is True
+    assert len(emitted_reproc) == 2
+    assert all(r["stage"] == "entry" and r["key"] not in v2_keys for r in emitted_reproc)
+    assert {v["modelValue"] for v in st_reproc["snapshot"]["values"] if v["fieldId"] == "title"} == {
+        "Alpha Reprocessed",
+        "Beta Reprocessed",
+    }
+    assert next(v["modelValue"] for v in st_reproc["snapshot"]["values"] if v["fieldId"] == "edition") == "Edition 1924"
+
+    # Reprocessing ONLY Alpha keeps Beta and edition retained while Alpha bypasses the legacy v2 alias under a v3 key.
+    st_reproc_one, _, emitted_reproc_one = _run_catalog_to_completion(
+        reader,
+        v3_aa_volatile,
+        cat_dir,
+        {"Entry 1:": "Alpha Only Reprocessed", "Entry 2:": "Beta Ignored"},
+        edition="Edition Ignored",
+        prior_answers=ans_v2,
+        adopted_snapshot=adopted_snap,
+        reprocess_value_ids=(alpha_val["id"],),
+    )
+    assert st_reproc_one["snapshot"]["coverage"]["processingComplete"] is True
+    fields_reproc_one = [r for r in emitted_reproc_one if r["stage"] in ("entry", "document")]
+    assert len(fields_reproc_one) == 1
+    assert fields_reproc_one[0]["stage"] == "entry"
+    assert fields_reproc_one[0]["key"] not in v2_keys
+    assert {v["modelValue"] for v in st_reproc_one["snapshot"]["values"] if v["fieldId"] == "title"} == {
+        "Alpha Only Reprocessed",
+        "Beta artifact",
+    }
+
+    # 6. Truncated (finish="length") v2 reply in prior_answers is NEVER reused via legacy v2 alias.
+    disc_v2_key = next(r["key"] for r in emitted_v2 if r["stage"] == "discovery")
+    prior_with_trunc_disc = {
+        **ans_v2,
+        disc_v2_key: {"text": "", "inputTokens": 60, "outputTokens": 128, "finish": "length"},
+    }
+    st_trunc, _, emitted_trunc = _run_catalog_to_completion(
+        reader,
+        v3_ba,
+        cat_dir,
+        markers,
+        prior_answers=prior_with_trunc_disc,
+    )
+    assert st_trunc["snapshot"]["coverage"]["processingComplete"] is True
+    assert any(r["stage"] == "discovery" and r["role"] == "reasoning" and r["key"] not in v2_keys for r in emitted_trunc)
+
+    # 7. Article legacy v2 A/A -> upgrade to v3 dual-target A/B: 0 fields (`record`) calls pending, ONLY `grounding` re-runs!
+    art_dir = tmp_path / "article"
+    art_v2_aa = {
+        **_make_article_inputs(
+            art_dir,
+            ["Title: Atlante", "Published in 1595."],
+            target=target_a,
+            reasoning_target=None,
+            replay_key_version=2,
+        ),
+        "mode": "single",
+    }
+    st_art_v2, ans_art_v2, _ = _run_article_to_completion(reader, art_v2_aa, art_dir)
+    assert st_art_v2["snapshot"]["records"] == [{"title": "Atlante"}]
+    art_v3_ab = {
+        **art_v2_aa,
+        "selectionId": "99999999-9999-4999-8999-999999999999",
+        "reasoningTarget": dict(target_b),
+        "replayKeyVersion": 3,
+    }
+    st_art_v3_ab, ans_art_v3_ab, emitted_art_v3_ab = _run_article_to_completion(
+        reader,
+        art_v3_ab,
+        art_dir,
+        prior_answers=ans_art_v2,
+    )
+    assert st_art_v3_ab["snapshot"]["records"] == [{"title": "Atlante"}]
+    assert emitted_art_v3_ab
+    assert all(r["role"] == "reasoning" and r["stage"] == "grounding" for r in emitted_art_v3_ab)
+    assert set(ans_art_v3_ab.keys()).isdisjoint(ans_art_v2.keys())
+
+
+def test_legacy_v2_alias_invalidated_on_any_sensitive_change(tmp_path: Path):
+    """P4-16 safety: changing target identity/limits, source_digest, mode, options, stage, prompt, schema, or max_tokens never falsely hits the legacy v2 alias."""
+    reader = _load_reader()
+    target_a = {
+        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "baseUrl": "https://api.openai.com/v1",
+        "contextTokens": 128_000,
+        "maxTokens": 16_384,
+        "credential": "remembered",
+    }
+    markers = {"Entry 1:": "Alpha artifact"}
+
+    dir_v2 = tmp_path / "source_v2"
+    v2_aa = {
+        **_make_catalog_inputs(
+            dir_v2,
+            {1: ["Entry 1: Alpha artifact"]},
+            target=target_a,
+            reasoning_target=None,
+            replay_key_version=2,
+        ),
+        "mode": "single",
+    }
+    src_digest = v2_aa["sourceDigest"]
+    v2_binding = reader._replay_binding(v2_aa, src_digest)
+    st_v2, ans_v2, emitted_v2 = _run_catalog_to_completion(reader, v2_aa, dir_v2, markers)
+    assert st_v2["snapshot"]["coverage"]["processingComplete"] is True
+    assert len(emitted_v2) >= 2
+
+    base_v3_aa = {**v2_aa, "selectionId": "55555555-5555-4555-8555-555555555555", "replayKeyVersion": 3}
+    assert v2_binding in reader._legacy_v2_replay_bindings(base_v3_aa, src_digest, "fields")
+    assert v2_binding in reader._legacy_v2_replay_bindings(base_v3_aa, src_digest, "reasoning")
+
+    # 1. Mutating ANY target identity/limit field, mode, options, or source_digest MUST invalidate legacy v2 alias bindings.
+    mutated_cases = [
+        ("provider", {**base_v3_aa, "target": {**target_a, "provider": "openai-compatible"}}),
+        ("model", {**base_v3_aa, "target": {**target_a, "model": "gpt-4o"}, "model": "gpt-4o"}),
+        ("baseUrl", {**base_v3_aa, "target": {**target_a, "baseUrl": "https://proxy.example.com/v1"}}),
+        ("maxTokens", {**base_v3_aa, "target": {**target_a, "maxTokens": 8_192}, "maxTokens": 8_192}),
+        ("contextTokens", {**base_v3_aa, "target": {**target_a, "contextTokens": 64_000}, "contextTokens": 64_000}),
+        ("credential", {**base_v3_aa, "target": {**target_a, "credential": "session"}}),
+        ("id", {**base_v3_aa, "target": {**target_a, "id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc"}}),
+        ("mode", {**base_v3_aa, "mode": "batch"}),
+        (
+            "options_input_tokens",
+            {
+                **base_v3_aa,
+                "options": {
+                    "strategy": "catalog",
+                    "unified": {**base_v3_aa["options"]["unified"], "input_tokens": 32_000},
+                },
+            },
+        ),
+        (
+            "options_entry_version",
+            {
+                **base_v3_aa,
+                "options": {
+                    "strategy": "catalog",
+                    "unified": {**base_v3_aa["options"]["unified"], "entry_version": 12},
+                },
+            },
+        ),
+    ]
+    for label, mutated in mutated_cases:
+        for role in ("fields", "reasoning"):
+            aliases = reader._legacy_v2_replay_bindings(mutated, src_digest, role)
+            assert v2_binding not in aliases, f"changing {label} must invalidate legacy v2 alias for role={role}"
+
+    for role in ("fields", "reasoning"):
+        aliases_other_src = reader._legacy_v2_replay_bindings(base_v3_aa, "f" * 64, role)
+        assert v2_binding not in aliases_other_src, f"changing source_digest must invalidate legacy v2 alias for role={role}"
+
+    # 2. End-to-end: changing `options` during v2 -> v3 transition causes ZERO false cache hits (all calls re-run).
+    v3_changed_options = {
+        **base_v3_aa,
+        "options": {
+            "strategy": "catalog",
+            "unified": {**base_v3_aa["options"]["unified"], "output_tokens": 4_096},
+        },
+    }
+    st_opt, _, emitted_opt = _run_catalog_to_completion(
+        reader,
+        v3_changed_options,
+        dir_v2,
+        markers,
+        prior_answers=ans_v2,
+    )
+    assert st_opt["snapshot"]["coverage"]["processingComplete"] is True
+    assert {r["stage"] for r in emitted_opt} >= {"discovery", "entry"}
+
+    # 3. End-to-end: changing `source_digest` during v2 -> v3 transition causes ZERO false cache hits (all calls re-run).
+    dir_v3_new_src = tmp_path / "source_v3_changed"
+    v3_changed_src = {
+        **_make_catalog_inputs(
+            dir_v3_new_src,
+            {1: ["Entry 1: Alpha artifact (revised OCR)"]},
+            target=target_a,
+            reasoning_target=None,
+            replay_key_version=3,
+        ),
+        "mode": "single",
+    }
+    assert v3_changed_src["sourceDigest"] != v2_aa["sourceDigest"]
+    st_src, _, emitted_src = _run_catalog_to_completion(
+        reader,
+        v3_changed_src,
+        dir_v3_new_src,
+        {"Entry 1:": "Alpha revised"},
+        prior_answers=ans_v2,
+    )
+    assert st_src["snapshot"]["coverage"]["processingComplete"] is True
+    assert {r["stage"] for r in emitted_src} >= {"discovery", "entry"}
+
+    # 4. Direct call-level check: changing stage, system, user, schema, or max_tokens never hits legacy v2 alias.
+    base_req = {
+        "stage": "entry",
+        "system": "sys-prompt",
+        "user": "user-prompt",
+        "schema": {"type": "object", "properties": {"title": {"type": "string"}}},
+        "max_tokens": 4_096,
+    }
+    v2_call_key = digest([v2_binding, 0, False, base_req])
+    replay_check = reader.Replay(
+        base_v3_aa,
+        src_digest,
+        {},
+        prior_answers={v2_call_key: {"text": '{"title":"ok"}', "inputTokens": 20, "outputTokens": 10}},
+    )
+    v3_call_key = digest([replay_check.bindings["fields"], 0, False, base_req])
+    assert replay_check._lookup_prior_answer("fields", v3_call_key, 0, False, base_req) is not None
+    for field, alt_val in (
+        ("stage", "document"),
+        ("system", "sys-prompt-edited"),
+        ("user", "user-prompt-edited"),
+        ("schema", {"type": "object", "properties": {"title": {"type": "integer"}}}),
+        ("max_tokens", 2_048),
+    ):
+        alt_req = {**base_req, field: alt_val}
+        alt_v3_key = digest([replay_check.bindings["fields"], 0, False, alt_req])
+        assert replay_check._lookup_prior_answer("fields", alt_v3_key, 0, False, alt_req) is None, (
+            f"changing base_request[{field!r}] must invalidate legacy v2 alias"
+        )
+
+
+def test_subprocess_main_legacy_v2_to_v3_dual_target_upgrade(tmp_path: Path):
+    """Real subprocess __main__ wire format: legacy v2 A/A -> v3 dual-target B/A reuses all v2 discovery answers across __main__'s top-level budget injection."""
+    target_a = {
+        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "baseUrl": "https://api.openai.com/v1",
+        "contextTokens": 128_000,
+        "maxTokens": 16_384,
+        "credential": "remembered",
+    }
+    target_b = {
+        "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "baseUrl": "https://api.anthropic.com/v1",
+        "contextTokens": 200_000,
+        "maxTokens": 64_000,
+        "credential": "remembered",
+    }
+    markers = {"Entry 1:": "Alpha artifact", "Entry 2:": "Beta artifact"}
+
+    v2_inputs = {
+        **_make_catalog_inputs(
+            tmp_path,
+            {1: ["Entry 1: Alpha artifact"], 2: ["Entry 2: Beta artifact"]},
+            target=target_a,
+            reasoning_target=None,
+            replay_key_version=2,
+            include_top_budget=False,
+        ),
+        "mode": "single",
+    }
+
+    def run_subprocess(job_payload: dict, reply_markers: dict[str, str]) -> tuple[dict, dict[str, dict], list[dict]]:
+        proc = subprocess.Popen(
+            [sys.executable, str(READER_PATH)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        answers_out: dict[str, dict] = {}
+        emitted_out: list[dict] = []
+        try:
+            def exchange(msg: dict) -> dict:
+                proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                assert line, proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "empty stdout"
+                return json.loads(line.decode("utf-8"))
+
+            state = exchange(job_payload)
+            for _ in range(12):
+                if state["done"]:
+                    break
+                replies = {}
+                for req in state["pending"]:
+                    emitted_out.append(req)
+                    reply = _reply_catalog(req, reply_markers)
+                    replies[req["key"]] = reply
+                    answers_out[req["key"]] = reply
+                state = exchange(replies)
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=10)
+        assert proc.returncode == 0
+        return state, answers_out, emitted_out
+
+    # Step 1: Run legacy v2 A/A via real __main__ subprocess.
+    st_v2, ans_v2, emitted_v2 = run_subprocess(
+        {"inputs": v2_inputs, "directory": str(tmp_path), "pdf": None, "answers": {}},
+        markers,
+    )
+    assert st_v2["done"] is True
+    assert st_v2["snapshot"]["coverage"]["processingComplete"] is True
+    assert any(r["stage"] == "discovery" for r in emitted_v2)
+    assert any(r["stage"] == "entry" for r in emitted_v2)
+
+    # Step 2: Upgrade to v3 dual-target B/A via real __main__ subprocess passing v2 answers in priorAnswers.
+    v3_ba_inputs = {
+        **v2_inputs,
+        "selectionId": "55555555-5555-4555-8555-555555555555",
+        "target": dict(target_b),
+        "reasoningTarget": dict(target_a),
+        "model": target_b["model"],
+        "replayKeyVersion": 3,
+    }
+    st_v3, ans_v3, emitted_v3 = run_subprocess(
+        {
+            "inputs": v3_ba_inputs,
+            "directory": str(tmp_path),
+            "pdf": None,
+            "answers": {},
+            "priorAnswers": ans_v2,
+        },
+        {"Entry 1:": "Alpha v3", "Entry 2:": "Beta v3"},
+    )
+    assert st_v3["done"] is True
+    assert st_v3["snapshot"]["coverage"]["processingComplete"] is True
+    assert emitted_v3
+    assert all(r["role"] == "fields" and r["stage"] == "entry" for r in emitted_v3)
+    assert not any(r["stage"] == "discovery" for r in emitted_v3)
+    assert set(ans_v3.keys()).isdisjoint(ans_v2.keys())
+    assert {v["modelValue"] for v in st_v3["snapshot"]["values"]} == {"Alpha v3", "Beta v3"}

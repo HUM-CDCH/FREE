@@ -51,10 +51,14 @@ type DraftInputs = {
   keyStates?: Readonly<Record<string, ProviderConfigKeyState>>
   /** `'browser'` (Web default) vs `'keychain'` (Desktop OS keychain with per-key Remember toggle). */
   keyPersistence?: 'browser' | 'keychain'
+  /** Whether persistent OS keychain storage is available when `keyPersistence === 'keychain'`. */
+  keychainAvailable?: boolean
   /** Optional host capability predicate for Article settings. */
   articleIssue?: (settings: ExtractionSettings) => string | null
   /** Optional host capability predicate for connection Base URLs. */
   baseUrlIssue?: (provider: ProviderKind, baseUrl: string) => string | null
+  /** Optional Base URL canonicalizer so canonically equivalent URL edits never drop stored keys. */
+  normalizeBaseUrl?: (provider: ProviderKind, baseUrl: string | null) => string | null
 }
 
 /** The document as Apply would store it, for the unsaved-changes check: under full source the inactive context ceiling
@@ -86,8 +90,10 @@ export function useProviderConfigDraft({
   disposeProbe,
   keyStates,
   keyPersistence = 'browser',
+  keychainAvailable = true,
   articleIssue,
   baseUrlIssue,
+  normalizeBaseUrl,
 }: DraftInputs) {
   const [saved, setSaved] = useState<ModelConfig | null>(null)
   const [draft, setDraft] = useState<ModelConfig | null>(null)
@@ -107,13 +113,22 @@ export function useProviderConfigDraft({
   const replaceConnection = (next: ModelConnection) =>
     setDraft((current) => current && { ...current, connections: current.connections.map((item) => (item.id === next.id ? next : item)) })
 
+  const sameBaseUrl = (provider: ProviderKind, first: string | null | undefined, second: string | null | undefined): boolean => {
+    const a = first ?? null
+    const b = second ?? null
+    if (normalizeBaseUrl) {
+      return normalizeBaseUrl(provider, a) === normalizeBaseUrl(provider, b)
+    }
+    return a === b
+  }
+
   /** True when the host holds a stored key bound to this connection's exact provider and base URL. */
   function hasStoredKey(connection: Pick<ModelConnection, 'id' | 'provider' | 'baseUrl'>): boolean {
     if (keyStates !== undefined) {
       const state = keyStates[connection.id]
       if (!state?.hasKey) return false
       if (state.provider !== undefined && state.provider !== connection.provider) return false
-      if (state.baseUrl !== undefined && state.baseUrl !== connection.baseUrl) return false
+      if (state.baseUrl !== undefined && !sameBaseUrl(connection.provider, state.baseUrl, connection.baseUrl)) return false
       return true
     }
     return modelKeyFor(accountId, connection) !== null
@@ -220,8 +235,8 @@ export function useProviderConfigDraft({
     if (!connection) return
     const next = { ...connection, ...change }
     replaceConnection(next)
-    if (change.baseUrl === undefined || change.baseUrl === connection.baseUrl) {
-      // A rename is probed again only when it blanks the name or restores one: nothing else about the probe changed.
+    if (change.baseUrl === undefined || sameBaseUrl(connection.provider, change.baseUrl, connection.baseUrl)) {
+      // A rename or canonically equivalent URL edit (e.g. trailing slash) keeps credentials intact.
       if (probesDiffer(connection, next)) scheduleProbe(next, credentialFor(next))
       return
     }
@@ -372,7 +387,7 @@ export function useProviderConfigDraft({
         keys.push({
           connectionId: id,
           key: edit,
-          ...(keyPersistence === 'keychain' ? { remember: keyRemember[id] ?? false } : {}),
+          ...(keyPersistence === 'keychain' ? { remember: keychainAvailable ? (keyRemember[id] ?? false) : false } : {}),
         })
       }
       if (edit === null) removed.add(id)
@@ -384,7 +399,7 @@ export function useProviderConfigDraft({
         const addressChanged =
           connection !== undefined &&
           ((state.provider !== undefined && state.provider !== connection.provider) ||
-            (state.baseUrl !== undefined && state.baseUrl !== connection.baseUrl))
+            (state.baseUrl !== undefined && !sameBaseUrl(connection.provider, state.baseUrl, connection.baseUrl)))
         if (!connection || !connection.hasKey || addressChanged) {
           if (!keys.some((entry) => entry.connectionId === id)) removed.add(id)
         }

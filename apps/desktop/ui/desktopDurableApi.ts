@@ -97,20 +97,78 @@ export type DesktopWorkspaceModelSource = Pick<
   'connections' | 'roles' | 'effectiveRoles' | 'sessionMissing' | 'codexRuntime'
 >
 
+export const DESKTOP_TARGET_KEY_SEP = '::'
+
+/** Encodes a model-specific Desktop target key (`<connectionId>::<modelId>`) so multiple models sharing one connection never collide. */
+export function encodeDesktopTargetKey(connectionId: string, modelId: string): string {
+  return modelId ? `${connectionId}${DESKTOP_TARGET_KEY_SEP}${modelId}` : connectionId
+}
+
+/** Decodes `<connectionId>::<modelId>` (or `<uuid>:<modelId>`), returning `null` for legacy bare connection IDs. */
+export function decodeDesktopTargetKey(
+  key: string | null | undefined,
+): { connectionId: string; modelId: string } | null {
+  if (!key) return null
+  const sep = key.indexOf(DESKTOP_TARGET_KEY_SEP)
+  if (sep > 0 && sep + DESKTOP_TARGET_KEY_SEP.length < key.length) {
+    return {
+      connectionId: key.slice(0, sep),
+      modelId: key.slice(sep + DESKTOP_TARGET_KEY_SEP.length),
+    }
+  }
+  const colon = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i.exec(key)
+  if (colon) {
+    return { connectionId: colon[1]!.toLowerCase(), modelId: colon[2]! }
+  }
+  return null
+}
+
+function collectWorkspaceTargets(workspace: DesktopWorkspaceModelSource): Target[] {
+  const byKey = new Map<string, Target>()
+  const add = (target: Target | null | undefined) => {
+    if (!target || target.credential === 'forgotten' || !target.model) return
+    const key = encodeDesktopTargetKey(target.id, target.model)
+    if (!byKey.has(key)) byKey.set(key, target)
+  }
+  add(workspace.roles.fields)
+  add(workspace.roles.reasoning)
+  add(workspace.roles.extract)
+  add(workspace.roles.chat)
+  add(workspace.roles.schema)
+  for (const conn of workspace.connections) add(conn)
+  return [...byKey.values()]
+}
+
+/** Resolves a model-specific target key (`<id>::<model>`) or legacy bare connection ID against workspace targets. */
+export function resolveDesktopTarget(
+  workspace: DesktopWorkspaceModelSource | null | undefined,
+  key: string | null | undefined,
+): Target | undefined {
+  if (!workspace || !key) return undefined
+  const candidates = collectWorkspaceTargets(workspace)
+  const decoded = decodeDesktopTargetKey(key)
+  if (decoded) {
+    return candidates.find(t => t.id === decoded.connectionId && t.model === decoded.modelId)
+  }
+  return candidates.find(t => t.id === key) ?? workspace.connections.find(t => t.id === key)
+}
+
 /**
- * Builds Studio's `ExtractionModelListing` from Desktop's active saved connections so
- * `DurableInputs` ("Change inputs") lets researchers pick any configured local/API target.
+ * Builds Studio's `ExtractionModelListing` from Desktop's active configured targets so
+ * `DurableInputs` ("Change inputs") lets researchers pick distinct models even when sharing a connection.
  */
 export function buildDesktopExtractionModelListing(
   workspace: DesktopWorkspaceModelSource | null | undefined,
 ): ExtractionModelListing | null {
-  if (!workspace || workspace.connections.length === 0) return null
+  if (!workspace) return null
+  const targets = collectWorkspaceTargets(workspace)
+  if (targets.length === 0) return null
   const missing = new Set(workspace.sessionMissing ?? [])
   const codexUsable = isCodexRuntimeUsable(workspace.codexRuntime)
-  const models: ExtractionModelListing['models'] = workspace.connections.map((conn: Target) => {
+  const models: ExtractionModelListing['models'] = targets.map((conn: Target) => {
     const serving = !missing.has(conn.id) && (conn.provider !== 'codex-cli' || codexUsable)
     return {
-      key: conn.id,
+      key: encodeDesktopTargetKey(conn.id, conn.model),
       repo: `${conn.model} · ${providers[conn.provider]} (${conn.baseUrl})`,
       roles: ['fields', 'reasoning'],
       reachable: serving,
@@ -119,12 +177,12 @@ export function buildDesktopExtractionModelListing(
   })
   const defaultFields = workspace.roles.fields
     ?? effectiveRoleTarget(workspace as DesktopWorkspaceState, 'extract')
-    ?? workspace.connections[0]!
+    ?? targets[0]!
   const defaultReasoning = workspace.roles.reasoning ?? defaultFields
   return {
     defaults: {
-      fields: defaultFields.id,
-      reasoning: defaultReasoning.id,
+      fields: encodeDesktopTargetKey(defaultFields.id, defaultFields.model),
+      reasoning: encodeDesktopTargetKey(defaultReasoning.id, defaultReasoning.model),
     },
     models,
   }
@@ -279,29 +337,33 @@ export function createDesktopDurableApi(
 
     async saveSelection(extractionId, body) {
       try {
-        const connections = options?.getWorkspace?.()?.connections ?? []
+        const workspace = options?.getWorkspace?.()
         let target: Target | undefined
         if (body.targetId !== undefined) {
-          target = connections.find(conn => conn.id === body.targetId)
+          target = resolveDesktopTarget(workspace, body.targetId)
           if (!target) throw toDesktopError('connection_changed')
-        } else if (
-          body.method
-          && typeof body.method === 'object'
-          && 'models' in body.method
-          && body.method.models
-          && typeof body.method.models === 'object'
-          && 'fields' in body.method.models
-          && typeof (body.method.models as { fields?: unknown }).fields === 'string'
-        ) {
-          const modelKey = (body.method.models as { fields: string }).fields
-          target = connections.find(conn => conn.id === modelKey)
         }
+        let reasoningTarget: Target | null | undefined
+        if (body.reasoningTargetId === null) {
+          reasoningTarget = null
+        } else if (body.reasoningTargetId !== undefined && body.reasoningTargetId !== '') {
+          const resolved = resolveDesktopTarget(workspace, body.reasoningTargetId)
+          if (!resolved) throw toDesktopError('connection_changed')
+          reasoningTarget = resolved
+        }
+        // On settings-only edits (or when explicit targets were resolved above), clear `method.models`
+        // so workspace.ts never overwrites an untouched `reasoningTarget` from a stale model summary.
+        const sanitizedMethod =
+          body.method && typeof body.method === 'object' && !Array.isArray(body.method) && 'models' in body.method
+            ? { ...(body.method as Record<string, unknown>), models: null }
+            : body.method
         await invoke('durableSaveSelection', {
           id: extractionId,
           expectedVersion: body.expectedVersion,
           schemaRevisionId: body.schemaRevisionId,
-          ...(body.method !== undefined ? { method: body.method } : {}),
+          ...(sanitizedMethod !== undefined ? { method: sanitizedMethod } : {}),
           ...(target !== undefined ? { target } : {}),
+          ...(reasoningTarget !== undefined ? { reasoningTarget } : {}),
           ...(body.startPage !== undefined ? { startPage: body.startPage } : {}),
           ...(body.catalogConcurrency !== undefined ? { catalogConcurrency: body.catalogConcurrency } : {}),
         })
@@ -392,14 +454,27 @@ export function createDesktopDurableApi(
       return buildDesktopExtractionModelListing(options?.getWorkspace?.())
     },
 
-    getTargetLimits(targetId) {
+    getTargetLimits(targetId, reasoningTargetId) {
       const workspace = options?.getWorkspace?.()
-      if (!workspace || workspace.connections.length === 0) return null
-      const matched = targetId
-        ? workspace.connections.find(conn => conn.id === targetId)
-        : effectiveRoleTarget(workspace as DesktopWorkspaceState, 'extract') ?? workspace.connections[0]
-      if (!matched) return null
-      return { contextTokens: matched.contextTokens, maxTokens: matched.maxTokens }
+      if (!workspace) return null
+      const targets = collectWorkspaceTargets(workspace)
+      if (targets.length === 0 && workspace.connections.length === 0) return null
+      const fieldsTarget = targetId
+        ? resolveDesktopTarget(workspace, targetId)
+        : (workspace.roles.fields ?? effectiveRoleTarget(workspace as DesktopWorkspaceState, 'extract') ?? targets[0] ?? workspace.connections[0])
+      const reasoningTarget =
+        reasoningTargetId !== undefined
+          ? (reasoningTargetId ? resolveDesktopTarget(workspace, reasoningTargetId) : undefined)
+          : (!targetId ? workspace.roles.reasoning : undefined)
+      if (!fieldsTarget && !reasoningTarget) return null
+      if (fieldsTarget && reasoningTarget) {
+        return {
+          contextTokens: Math.min(fieldsTarget.contextTokens, reasoningTarget.contextTokens),
+          maxTokens: Math.min(fieldsTarget.maxTokens, reasoningTarget.maxTokens),
+        }
+      }
+      const single = fieldsTarget ?? reasoningTarget!
+      return { contextTokens: single.contextTokens, maxTokens: single.maxTokens }
     },
 
     async listSchemaRevisions(_projectContextId, extractionSchemaId, limit, signal) {

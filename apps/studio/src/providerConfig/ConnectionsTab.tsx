@@ -21,6 +21,7 @@ type Props = {
   selected: ModelConnection | null
   onSelect: (id: string) => void
   keyPersistence?: 'browser' | 'keychain'
+  keychainAvailable?: boolean
   renderProviderRuntime?: (provider: ProviderKind, connection?: ModelConnection) => ReactNode
   allowCliConnections?: boolean
   onCheckConnection?: (connection: ModelConnection) => void
@@ -38,6 +39,7 @@ export function ConnectionsTab({
   selected,
   onSelect,
   keyPersistence = 'browser',
+  keychainAvailable = true,
   renderProviderRuntime,
   allowCliConnections = false,
   onCheckConnection,
@@ -137,6 +139,7 @@ export function ConnectionsTab({
             headingRef={detailHeading}
             onDelete={() => remove(selected.id)}
             keyPersistence={keyPersistence}
+            keychainAvailable={keychainAvailable}
             renderProviderRuntime={renderProviderRuntime}
             onCheckConnection={onCheckConnection}
           />
@@ -200,6 +203,7 @@ function ConnectionForm({
   headingRef,
   onDelete,
   keyPersistence,
+  keychainAvailable,
   renderProviderRuntime,
   onCheckConnection,
 }: {
@@ -212,6 +216,7 @@ function ConnectionForm({
   headingRef: RefObject<HTMLHeadingElement | null>
   onDelete: () => void
   keyPersistence: 'browser' | 'keychain'
+  keychainAvailable: boolean
   renderProviderRuntime?: (provider: ProviderKind, connection?: ModelConnection) => ReactNode
   onCheckConnection?: (connection: ModelConnection) => void
 }) {
@@ -265,6 +270,7 @@ function ConnectionForm({
           replacing={replacing}
           onReplacing={onReplacing}
           keyPersistence={keyPersistence}
+          keychainAvailable={keychainAvailable}
         />
       )}
       {runtimeSlot}
@@ -301,6 +307,7 @@ function KeyLine({
   replacing,
   onReplacing,
   keyPersistence,
+  keychainAvailable,
 }: {
   connection: ModelConnection
   provider: ProviderDescriptor | undefined
@@ -308,6 +315,7 @@ function KeyLine({
   replacing: boolean
   onReplacing: (replacing: boolean) => void
   keyPersistence: 'browser' | 'keychain'
+  keychainAvailable: boolean
 }) {
   const inputId = useId()
   const issueId = useId()
@@ -387,16 +395,21 @@ function KeyLine({
       </div>
       {keyPersistence === 'keychain' && (connection.hasKey || typed !== '') && (
         <div className="mt-1 space-y-0.5">
-          <label className="flex cursor-pointer items-center gap-2 text-[11.5px] text-ink-muted">
+          <label className={`flex items-center gap-2 text-[11.5px] text-ink-muted ${keychainAvailable ? 'cursor-pointer' : 'cursor-not-allowed opacity-70'}`}>
             <input
               type="checkbox"
               className="accent-accent"
-              checked={rememberInKeychain}
+              disabled={!keychainAvailable}
+              checked={keychainAvailable && rememberInKeychain}
               onChange={(event) => editor.setKeyRemember(connection.id, event.target.checked)}
             />
             Remember key in OS keychain
           </label>
-          <p className="m-0 text-[11px] text-ink-faint">By default, the key stays in memory for this session only.</p>
+          <p className="m-0 text-[11px] text-ink-faint">
+            {keychainAvailable
+              ? 'By default, the key stays in memory for this session only.'
+              : 'System keychain is unavailable; this key will stay in memory for this session only.'}
+          </p>
         </div>
       )}
       {issue && <p id={issueId} className="text-[11.5px] text-danger [overflow-wrap:anywhere]">{issue}</p>}

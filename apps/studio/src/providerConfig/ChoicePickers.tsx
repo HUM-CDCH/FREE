@@ -80,22 +80,25 @@ export function ListingPicker({
   group,
   value,
   defaultKey,
+  resetLabel,
   choices,
   unserved,
   onChange,
 }: {
   ariaLabel: string
   group: string
-  /** '' keeps the deployment's default. */
+  /** '' keeps the deployment's default (or custom `resetLabel`). */
   value: string
   defaultKey: string | undefined
+  /** Optional override for the empty/reset option label (e.g. Desktop's "Follow field values model"). */
+  resetLabel?: string
   /** `null` when the deployment could not list its models: only its default and a saved key remain. */
   choices: readonly { key: string; name: string; serving: boolean }[] | null
   unserved: string
   onChange: (key: string) => void
 }) {
   const nameOf = (key: string) => choices?.find((choice) => choice.key === key)?.name ?? key
-  const fallback = defaultKey ? `Deployment default · ${nameOf(defaultKey)}` : 'Deployment default'
+  const fallback = resetLabel ?? (defaultKey ? `Deployment default · ${nameOf(defaultKey)}` : 'Deployment default')
   const unlisted = value !== '' && !choices?.some((choice) => choice.key === value)
   const options = (choices ?? []).map(({ key, name, serving }) => ({
     value: key,

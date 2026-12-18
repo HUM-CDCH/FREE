@@ -62,7 +62,13 @@ export type ProviderConfigExtractionModelCopy = {
   /** Overrides default model label in AdvancedTab (default: "deployment default"). */
   defaultLabel?: string
   /** Optional label formatter for extraction model keys so opaque host keys are never printed raw. */
-  labelForKey?: (key: string | undefined, listing: ExtractionModelListing | null) => string
+  labelForKey?: (
+    key: string | undefined,
+    listing: ExtractionModelListing | null,
+    context?: { connections?: readonly ModelConnection[] },
+  ) => string
+  /** When true (Desktop), an unset `reasoning` extraction model inherits the `fields` model. */
+  reasoningFollowsFields?: boolean
 }
 
 export type ProviderConfigCapabilities = {
@@ -80,6 +86,11 @@ export type ProviderConfigCapabilities = {
    * Return an error message when disallowed, or `null` when valid.
    */
   baseUrlIssue?: (provider: ProviderKind, baseUrl: string) => string | null
+  /**
+   * Optional canonicalizer for Base URLs (e.g. Desktop trailing-slash / default-port normalization)
+   * so canonically equivalent URL edits never drop or delete stored credentials.
+   */
+  normalizeBaseUrl?: (provider: ProviderKind, baseUrl: string | null) => string | null
   /** Optional wording customization for Step 3 (Extracting data) and AdvancedTab model summary. */
   extractionModelCopy?: ProviderConfigExtractionModelCopy
   /** Optional wording customization for Step 1 (Reading documents). */
@@ -114,6 +125,8 @@ export type ProviderConfigLoadResult = {
   extractionListing: ExtractionModelListing | null
   ingestionListing: IngestionModelListing | null
   keyStates: Record<string, ProviderConfigKeyState>
+  /** When false (Desktop OS keychain unavailable/locked), disables persistent keychain opt-in. Defaults to true. */
+  keychainAvailable?: boolean
   ocrModel?: string | null
   extractionRoutes?: ProviderConfigExtractionRoutes
 }

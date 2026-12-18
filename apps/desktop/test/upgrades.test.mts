@@ -3057,7 +3057,7 @@ test('v6→v7 migration creates pre-upgrade v6 backup, matches fresh v7 DDL verb
     schemaRevisionId: rev.id,
     schema: definition,
     selectionId: randomUUID(),
-    target: { ...extractConn, provider: 'codex-cli' },
+    target: extractConn,
     model: extractConn.model,
     strategy: 'ARTICLE',
     mode: 'single',
@@ -3128,6 +3128,25 @@ test('v6→v7 migration creates pre-upgrade v6 backup, matches fresh v7 DDL verb
   assert.deepEqual(openedDb.prepare('SELECT * FROM selection ORDER BY rowid').all(), preSelectionRows)
   assert.deepEqual(openedDb.prepare('SELECT * FROM checkpoint ORDER BY rowid').all(), preCheckpointRows)
   assert.deepEqual(openedDb.prepare('SELECT * FROM part ORDER BY rowid').all(), prePartRows)
+
+  // P4-12: Workspace.state(), durableRead(), and durableHistory() cleanly decode historical v6 provider:'codex'
+  // jobs as 'codex-cli' without mutating persisted SQLite selection bytes!
+  const migratedState = (await ws.call('state', { projectId: p.id })) as {
+    jobs: Array<{ id: string; inputs: { target: { provider: string; baseUrl: string } } }>
+  }
+  assert.equal(migratedState.jobs.length, 1)
+  assert.equal(migratedState.jobs[0]!.id, job.id)
+  assert.equal(migratedState.jobs[0]!.inputs.target.provider, 'codex-cli')
+  assert.equal(migratedState.jobs[0]!.inputs.target.baseUrl, 'codex://local')
+  const migratedDurable = (await ws.call('durableRead', { id: job.id })) as {
+    selection: { target: { provider: string; baseUrl: string } }
+  }
+  assert.equal(migratedDurable.selection.target.provider, 'codex-cli')
+  const migratedHist = (await ws.call('durableHistory', { id: job.id, summary: true })) as {
+    effective: Array<{ configuration: { models: { fields: { provider: string }; reasoning: { provider: string } } } }>
+  }
+  assert.equal(migratedHist.effective[0]!.configuration.models.fields.provider, 'codex-cli')
+  assert.equal(migratedHist.effective[0]!.configuration.models.reasoning.provider, 'codex-cli')
 
   // 1:1 ID preservation + codex→codex-cli normalization + forgotten preserved.
   const connsList = openedConns.listConnections()

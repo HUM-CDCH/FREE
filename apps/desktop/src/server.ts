@@ -5,7 +5,15 @@ import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { AcceleratorSlot } from './accelerator-slot.ts'
 import { CodexRuntimeManager } from './codex-runtime.ts'
-import { Connections, containsAuthUrl, pinnedTarget, sameModelConfig, type ModelConfig } from './connections.ts'
+import {
+  Connections,
+  containsAuthUrl,
+  credentialFingerprint,
+  normalizeLegacyTarget,
+  sameModelConfig,
+  type ModelConfig,
+  type Target,
+} from './connections.ts'
 import { DurableStore } from './durable.ts'
 import { Engine } from './engine.ts'
 import { validator } from './evidence.ts'
@@ -218,10 +226,13 @@ function open(db: DatabaseSync, profile: string) {
   }
 
   const engine = new Engine(q, library, async (job, document, signal, admissionPin) => {
-    const fieldsTarget = pinnedTarget.parse(job.inputs.target)
+    if (admissionPin?.invalidated) throw Error('connection_changed')
+    const fieldsTarget = normalizeLegacyTarget(job.inputs.target)
+    if (!fieldsTarget) throw Error('connection_changed')
     if (fieldsTarget.model !== job.inputs.model) throw Error('connection_changed')
     const rawReasoningTarget =
-      job.inputs.reasoningTarget !== undefined ? pinnedTarget.parse(job.inputs.reasoningTarget) : undefined
+      job.inputs.reasoningTarget !== undefined ? normalizeLegacyTarget(job.inputs.reasoningTarget) : undefined
+    if (job.inputs.reasoningTarget !== undefined && !rawReasoningTarget) throw Error('connection_changed')
     const reasoningTarget =
       rawReasoningTarget &&
       (rawReasoningTarget.id !== fieldsTarget.id ||
@@ -234,16 +245,27 @@ function open(db: DatabaseSync, profile: string) {
         : undefined
 
     const loadAndPinConfig = async (
-      target: ReturnType<typeof pinnedTarget.parse>,
+      target: Target,
       pinKey: 'initialConfig' | 'reasoningConfig',
+      fpKey: 'initialFingerprint' | 'reasoningFingerprint',
     ): Promise<ModelConfig> => {
-      const baseConfig = await connections.load(target)
+      const baseConfig = await connections.load(target, { allowHistoricalTarget: true })
+      const baseFp = credentialFingerprint(baseConfig)
       if (admissionPin) {
+        if (admissionPin.invalidated) throw Error('connection_changed')
         if (baseConfig.providerId === 'codex-cli' && baseConfig.codexAuthEpoch !== admissionPin.codexAuthEpoch) {
           throw Error('connection_changed')
         }
         if (baseConfig.providerId === 'claude-code' && baseConfig.claudeAuthEpoch !== admissionPin.claudeAuthEpoch) {
           throw Error('connection_changed')
+        }
+        const pinnedFp = admissionPin[fpKey]
+        if (pinnedFp) {
+          if (baseFp !== pinnedFp) {
+            throw Error('connection_changed')
+          }
+        } else {
+          admissionPin[fpKey] = baseFp
         }
         const pinnedCfg = admissionPin[pinKey]
         if (pinnedCfg) {
@@ -265,18 +287,20 @@ function open(db: DatabaseSync, profile: string) {
       }
     }
 
-    const fieldsConfig = await loadAndPinConfig(fieldsTarget, 'initialConfig')
-    const reasoningConfig = reasoningTarget ? await loadAndPinConfig(reasoningTarget, 'reasoningConfig') : undefined
+    const fieldsConfig = await loadAndPinConfig(fieldsTarget, 'initialConfig', 'initialFingerprint')
+    const reasoningConfig = reasoningTarget ? await loadAndPinConfig(reasoningTarget, 'reasoningConfig', 'reasoningFingerprint') : undefined
 
     signal.throwIfAborted()
     await check(fieldsConfig, signal, async () => {
-      const fresh = await connections.load(fieldsTarget)
+      if (admissionPin?.invalidated) throw Error('connection_changed')
+      const fresh = await connections.load(fieldsTarget, { allowHistoricalTarget: true })
       if (!sameModelConfig(fresh, fieldsConfig)) throw Error('connection_changed')
     })
     if (reasoningTarget && reasoningConfig) {
       signal.throwIfAborted()
       await check(reasoningConfig, signal, async () => {
-        const fresh = await connections.load(reasoningTarget)
+        if (admissionPin?.invalidated) throw Error('connection_changed')
+        const fresh = await connections.load(reasoningTarget, { allowHistoricalTarget: true })
         if (!sameModelConfig(fresh, reasoningConfig)) throw Error('connection_changed')
       })
     }
@@ -286,10 +310,11 @@ function open(db: DatabaseSync, profile: string) {
     signal.throwIfAborted()
     const child = spawn(python, ['-u', resolve(scripts, 'reader.py')], isolated)
     return start(q, job, document, async (callRole) => {
+      if (admissionPin?.invalidated) throw Error('connection_changed')
       const activeTarget = callRole === 'reasoning' && reasoningTarget ? reasoningTarget : fieldsTarget
       const activeConfig = callRole === 'reasoning' && reasoningConfig ? reasoningConfig : fieldsConfig
       // Recheck the pinned credential & CLI runtime BEFORE worker records a possible remote call.
-      const loaded = await connections.load(activeTarget)
+      const loaded = await connections.load(activeTarget, { allowHistoricalTarget: true })
       if (!sameModelConfig(loaded, activeConfig)) throw Error('connection_changed')
       const current: ModelConfig = {
         ...loaded,
@@ -300,7 +325,8 @@ function open(db: DatabaseSync, profile: string) {
         await codexRuntime.ensureReady(signal)
       }
       return (request, abort) => boundComplete(current, request, abort, undefined, async () => {
-        const fresh = await connections.load(activeTarget)
+        if (admissionPin?.invalidated) throw Error('connection_changed')
+        const fresh = await connections.load(activeTarget, { allowHistoricalTarget: true })
         if (!sameModelConfig(fresh, current)) {
           throw Error('connection_changed')
         }

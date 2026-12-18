@@ -253,8 +253,15 @@ function ArticleSettingsView({
   const defaultModelLabel = extractionModelCopy?.defaultLabel ?? 'deployment default'
   const formatExtractionModel = (key: string | undefined) =>
     extractionModelCopy?.labelForKey
-      ? extractionModelCopy.labelForKey(key, extractionListing ?? null)
+      ? extractionModelCopy.labelForKey(key, extractionListing ?? null, { connections: draft.connections })
       : (key ?? defaultModelLabel)
+  const fieldsModelLabel = formatExtractionModel(draft.extractionModels.fields)
+  const reasoningModelLabel =
+    draft.extractionModels.reasoning
+      ? formatExtractionModel(draft.extractionModels.reasoning)
+      : extractionModelCopy?.reasoningFollowsFields && draft.extractionModels.fields
+        ? `follows field values (${fieldsModelLabel})`
+        : formatExtractionModel(undefined)
   return <>
     <SettingsViews label="One-record setting" titles={[...pages.map((page) => page.title), 'Effective settings', 'Technical details']}
       selected={pages.find((page) => page.key === issueKey)?.title}>
@@ -263,7 +270,7 @@ function ArticleSettingsView({
         <h4 className="text-[12px] font-semibold text-ink">Effective settings</h4>
         <p className="text-[12px] text-ink">{effectiveSummary(explicit)}</p>
         {!custom && <p className="text-[11.5px] text-ink-muted">Service defaults; resolved for the Extraction using each served model’s context size.</p>}
-        <p className="text-[11.5px] text-ink-muted [overflow-wrap:anywhere]">Field and reasoning models follow the Models tab: field values {formatExtractionModel(draft.extractionModels.fields)}, reasoning {formatExtractionModel(draft.extractionModels.reasoning)}.</p>
+        <p className="text-[11.5px] text-ink-muted [overflow-wrap:anywhere]">Field and reasoning models follow the Models tab: field values {fieldsModelLabel}, reasoning {reasoningModelLabel}.</p>
       </section>
       <section className="text-[11px] text-ink-muted">
         {!options ? <p>Fix the issues above to preview the request.</p> :

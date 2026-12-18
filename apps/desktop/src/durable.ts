@@ -31,6 +31,7 @@ import {
   resolvedValue,
   sha256Canonical,
 } from './durable-helpers.ts'
+import { normalizeLegacyTarget } from './connections.ts'
 import { displayName } from './library.ts'
 import { canonicalJson, type Job, type Queue, type SelectionRow } from './queue.ts'
 import { buildCandidate, type Decision } from './reviews.ts'
@@ -161,11 +162,33 @@ function reviewProjection(historical: StoredCorrectionRow | null, value: Durable
   }
 }
 
+function normalizeDisplayTarget(raw: unknown): Record<string, unknown> | null {
+  if (!isRecord(raw)) return null
+  const normalized = normalizeLegacyTarget(raw)
+  if (normalized) return normalized
+  if (raw.provider === 'codex') {
+    return {
+      ...raw,
+      provider: 'codex-cli',
+      baseUrl: typeof raw.baseUrl === 'string' && raw.baseUrl ? raw.baseUrl : 'codex://local',
+    }
+  }
+  return raw
+}
+
+function targetModelKey(target: Record<string, unknown> | null, fallback?: string): string | null {
+  if (target && typeof target.id === 'string' && target.id) {
+    return typeof target.model === 'string' && target.model ? `${target.id}::${target.model}` : target.id
+  }
+  return fallback || null
+}
+
 function formatSelection(row: SelectionRow) {
   const inputs = row.inputs
   const schemaTree = inputs.schema
   const options = isRecord(inputs.options) ? inputs.options : {}
-  const target = isRecord(inputs.target) ? inputs.target : null
+  const target = normalizeDisplayTarget(inputs.target)
+  const reasoningTarget = normalizeDisplayTarget(inputs.reasoningTarget)
   const startPage =
     typeof inputs.startPage === 'number'
       ? inputs.startPage
@@ -178,9 +201,10 @@ function formatSelection(row: SelectionRow) {
       : 'article' in options && isRecord(options.article)
         ? { article: options.article }
         : options
-  const modelKey = typeof target?.id === 'string' && target.id ? target.id : inputs.model
+  const fieldsKey = targetModelKey(target, inputs.model)
+  const reasoningKey = targetModelKey(reasoningTarget) ?? fieldsKey
   const method = {
-    models: modelKey ? { fields: modelKey, reasoning: modelKey } : null,
+    models: fieldsKey ? { fields: fieldsKey, reasoning: reasoningKey ?? fieldsKey } : null,
     settings: methodSettings,
   }
   const resolved = {
@@ -206,6 +230,7 @@ function formatSelection(row: SelectionRow) {
     historicalSnapshot: row.historicalSnapshot,
     reprocessValueIds: row.reprocessValueIds,
     target,
+    reasoningTarget,
   }
 }
 
@@ -961,26 +986,35 @@ export class DurableStore {
         decisionDigest: String(row.decisionDigest),
         createdAt: String(row.createdAt),
       }))
-    const effective = selections.map(sel => ({
-      id: sel.id,
-      configuration: {
-        models: sel.target
-          ? {
-              fields: {
-                provider: sel.target.provider,
-                model: sel.target.model,
-                baseUrl: sel.target.baseUrl,
-              },
-              reasoning: {
-                provider: sel.target.provider,
-                model: sel.target.model,
-                baseUrl: sel.target.baseUrl,
-              },
-            }
-          : {},
-        options: sel.resolved.options,
-      },
-    }))
+    const effective = selections.map(sel => {
+      const effectiveReasoning = sel.reasoningTarget ?? sel.target
+      return {
+        id: sel.id,
+        configuration: {
+          models: sel.target
+            ? {
+                fields: {
+                  provider: sel.target.provider,
+                  model: sel.target.model,
+                  baseUrl: sel.target.baseUrl,
+                },
+                reasoning: effectiveReasoning
+                  ? {
+                      provider: effectiveReasoning.provider,
+                      model: effectiveReasoning.model,
+                      baseUrl: effectiveReasoning.baseUrl,
+                    }
+                  : {
+                      provider: sel.target.provider,
+                      model: sel.target.model,
+                      baseUrl: sel.target.baseUrl,
+                    },
+              }
+            : {},
+          options: sel.resolved.options,
+        },
+      }
+    })
     return {
       schemaRevisions: this.resultSchemaRevisions(id, head.inputs.projectId),
       selections,

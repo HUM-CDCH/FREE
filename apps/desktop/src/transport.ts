@@ -349,15 +349,55 @@ function stripOuterJsonFraming(text: string): string {
   return OUTER_JSON_FENCE_RE.exec(withoutThink)?.[1]?.trim() ?? withoutThink
 }
 
-async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+export function isExplicitAnthropicToolUnsupported(errBody: string): boolean {
+  if (!errBody) return false
+  if (
+    /\b(?:input_schema|tools\s*(?:\[\d+\]|\.\d+))\.|\b(?:properties|items|prefixItems|\$defs|definitions)\./i.test(errBody) ||
+    NESTED_SCHEMA_PATH_RE.test(errBody) ||
+    SCHEMA_CONTENT_COMPLAINT_RE.test(errBody)
+  ) {
+    return false
+  }
+  if (classifyHttp4xxError(errBody) === 'structured_output') return true
+  return (
+    /\b(?:tool_choice|tools|tool\s+use|function\s+calling)\b.{0,48}\b(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|not\s+available|not\s+enabled|disallowed|unrecognized|unknown\s+(?:field|parameter))\b/i.test(
+      errBody,
+    ) ||
+    /\b(?:does\s+not\s+support|doesn't\s+support|unsupported|unrecognized|unknown)\s+(?:the\s+)?(?:tool_choice|tools|tool\s+use|function\s+calling)\b/i.test(
+      errBody,
+    )
+  )
+}
+
+export function isExplicitGoogleStructuredUnsupported(errBody: string): boolean {
+  if (!errBody) return false
+  if (
+    /\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema)\s*(?:\.|\[)/i.test(errBody) ||
+    NESTED_SCHEMA_PATH_RE.test(errBody) ||
+    SCHEMA_CONTENT_COMPLAINT_RE.test(errBody)
+  ) {
+    return false
+  }
+  if (classifyHttp4xxError(errBody) === 'structured_output') return true
+  return (
+    /\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\s+mode|controlled\s+generation)\b.{0,48}\b(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|not\s+enabled|not\s+available|unknown\s+name|unrecognized)\b/i.test(
+      errBody,
+    ) ||
+    /\b(?:unknown\s+name|cannot\s+find\s+field|does\s+not\s+support|doesn't\s+support|unsupported|unrecognized)\b.{0,32}\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\s+mode)\b/i.test(
+      errBody,
+    )
+  )
+}
+
+async function readBoundedText(response: Response, maxBytes: number, unbilled = false): Promise<string> {
   const headerLength = response.headers.get('content-length')
   if (headerLength !== null) {
     const declared = Number(headerLength)
-    if (Number.isFinite(declared) && declared > maxBytes) reject('provider_unavailable', true)
+    if (Number.isFinite(declared) && declared > maxBytes) reject('provider_unavailable', unbilled)
   }
   if (!response.body) {
     const buf = new Uint8Array(await response.arrayBuffer())
-    if (buf.byteLength > maxBytes) reject('provider_unavailable', true)
+    if (buf.byteLength > maxBytes) reject('provider_unavailable', unbilled)
     return new TextDecoder('utf-8', { fatal: true }).decode(buf)
   }
   const reader = response.body.getReader()
@@ -370,7 +410,7 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
       total += value.byteLength
       if (total > maxBytes) {
         await reader.cancel().catch(() => {})
-        reject('provider_unavailable', true)
+        reject('provider_unavailable', unbilled)
       }
       chunks.push(value)
     }
@@ -442,7 +482,7 @@ export async function listHttpModels(
         headers: discoveryHeaders(providerId, apiKey),
       })
       if (!response.ok) {
-        const errRaw = await readBoundedText(response, Math.min(HTTP_ERROR_MAX_BYTES, HTTP_MODELS_MAX_BYTES)).catch(() => '')
+        const errRaw = await readBoundedText(response, Math.min(HTTP_ERROR_MAX_BYTES, HTTP_MODELS_MAX_BYTES), true).catch(() => '')
         if (response.status === 401 || response.status === 403) reject('credential_rejected', true)
         if (providerId === 'google' && response.status === 400 && /api[_ ]key.*(?:invalid|not valid|expired)|API_KEY_INVALID/i.test(errRaw)) {
           reject('credential_rejected', true)
@@ -451,7 +491,7 @@ export async function listHttpModels(
       }
       const remaining = HTTP_MODELS_MAX_BYTES - bytesRead
       if (remaining <= 0) reject('provider_unavailable', true)
-      const raw = await readBoundedText(response, remaining)
+      const raw = await readBoundedText(response, remaining, true)
       bytesRead += Buffer.byteLength(raw, 'utf8')
       rejectEcho(raw, apiKey)
       let parsed: Record<string, unknown>
@@ -1038,10 +1078,7 @@ async function httpAnthropic(
         if (response.status === 400 || response.status === 422) {
           const kind = classifyHttp4xxError(errBody)
           if (kind === 'context_exceeded') reject('context_exceeded', true)
-          if (
-            useStructuredTool &&
-            (kind === 'structured_output' || /\b(?:tool_choice|tools)\b.{0,48}\b(?:not supported|unsupported|invalid)\b/i.test(errBody))
-          ) {
+          if (useStructuredTool && isExplicitAnthropicToolUnsupported(errBody)) {
             await runVerifyRetry(beforeRetry, signal)
             cacheCapability(promptOnlyCache, promptKey)
             useStructuredTool = false
@@ -1154,11 +1191,7 @@ async function httpGoogle(
         if (response.status === 400 || response.status === 422) {
           const kind = classifyHttp4xxError(errBody)
           if (kind === 'context_exceeded') reject('context_exceeded', true)
-          if (
-            useStructuredFormat &&
-            (kind === 'structured_output' ||
-              /\b(?:responseJsonSchema|responseSchema|responseMimeType)\b/i.test(errBody))
-          ) {
+          if (useStructuredFormat && isExplicitGoogleStructuredUnsupported(errBody)) {
             await runVerifyRetry(beforeRetry, signal)
             cacheCapability(promptOnlyCache, promptKey)
             useStructuredFormat = false
@@ -2639,6 +2672,9 @@ export async function checkClaudeAuthStatus(
   }
 }
 
+const CLAUDE_STATIC_SYSTEM_PROMPT =
+  'Follow the instructions and output format provided on stdin. Return only the requested output and do not invoke any tools.'
+
 async function claudeCode(
   model: string,
   request: Request & { responseFormat: ResponseFormat },
@@ -2647,6 +2683,7 @@ async function claudeCode(
   signal?: AbortSignal,
   beforeDispatch?: BeforeRetry,
   accountPin?: ClaudeAccountPin,
+  hiddenPromptSchema?: Record<string, unknown>,
 ): Promise<HttpReply> {
   if (signal?.aborted) reject('cancelled', true)
   const resolved = resolveClaudeExecutable(executable)
@@ -2665,6 +2702,13 @@ async function claudeCode(
 
   await runVerifyRetry(beforeDispatch, signal)
 
+  // Keep argv strictly limited to static controls and validated model IDs (P4-4):
+  // ALL dynamic system prompts, researcher correction guidance, schemas, and user text travel over stdin only.
+  const effectiveSystem =
+    request.responseFormat === 'text'
+      ? request.system
+      : promptOnlySystem(request.system, request.responseFormat, hiddenPromptSchema)
+  const stdinPrompt = `${effectiveSystem}\n\n${request.user}`
   const args = [
     ...resolved.prefixArgs,
     '-p',
@@ -2678,15 +2722,12 @@ async function claudeCode(
     '--strict-mcp-config',
     '--disable-slash-commands',
     '--no-chrome',
-    '--system-prompt', request.system,
-    ...(request.responseFormat === 'json_schema' && request.schema
-      ? ['--json-schema', JSON.stringify(request.schema)]
-      : []),
+    '--system-prompt', CLAUDE_STATIC_SYSTEM_PROMPT,
   ]
   const res = await runBoundedProcess(resolved.bin, args, {
     cwd,
     env: buildClaudeEnv(),
-    stdinText: request.user,
+    stdinText: stdinPrompt,
     signal,
     timeoutMs: request.timeoutMs ?? DEFAULT_HTTP_CALL_TIMEOUT_MS,
     maxStdoutBytes: HTTP_COMPLETION_MAX_BYTES,
@@ -2785,7 +2826,18 @@ export async function complete(
       finally { await rm(cwd, { force: true, recursive: true, maxRetries: 3 }) }
     } else if (config.providerId === 'claude-code') {
       const cwd = await mkdtemp(join(tmpdir(), 'free-claude-'))
-      try { reply = await claudeCode(config.id, body, cwd, claudeExecutable, signal, beforeRetry, config.claudeAccountPin) }
+      try {
+        reply = await claudeCode(
+          config.id,
+          body,
+          cwd,
+          claudeExecutable,
+          signal,
+          beforeRetry,
+          config.claudeAccountPin,
+          hiddenSchema ? schema : undefined,
+        )
+      }
       finally { await rm(cwd, { force: true, recursive: true, maxRetries: 3 }) }
     } else if (config.providerId === 'ollama') {
       reply = await httpOllama(config, body, hiddenSchema ? schema : undefined, signal, beforeRetry)

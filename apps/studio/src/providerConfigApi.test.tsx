@@ -371,4 +371,106 @@ describe('ProviderConfigApi fail-closed seam', () => {
       if (originalStorage) Object.defineProperty(window, 'localStorage', originalStorage)
     }
   })
+
+  it('preserves stored keys across canonically equivalent URLs (P4-15), disables keychain opt-in when unavailable, and reports fallback routes (P4-20)', async () => {
+    setDefaultProviderConfigApiForbidden(true)
+    const appliesSeen: ProviderConfigApplyInput[] = []
+    const normalizeUrl = (provider: string, raw: string | null) =>
+      provider === 'codex-cli' || provider === 'claude-code' ? null : (raw ?? '').trim().replace(/\/+$/, '')
+
+    const initialConfig: ModelConfig = {
+      connections: [
+        { id: OPENAI_ID, name: 'OpenAI Primary', provider: 'openai', baseUrl: OPENAI_BASE, hasKey: true },
+      ],
+      routes: { interaction: null, schemaSuggestion: null },
+      extractionModels: { fields: `${OPENAI_ID}:gpt-5-mini` },
+      ingestionModels: { ocr: 'surya', layout: 'heron_101' },
+      extractionSettings: {},
+    }
+
+    const injectedApi: ProviderConfigApi = {
+      scopeId: () => 'desktop-p4-r1',
+      capabilities: {
+        keyPersistence: 'keychain',
+        extractionRouteMode: 'connections',
+        normalizeBaseUrl: normalizeUrl,
+        extractionModelCopy: {
+          reasoningFollowsFields: true,
+          defaultLabel: 'Not configured',
+          labelForKey: (key, _listing, ctx) => {
+            if (!key) return 'Not configured'
+            const [id, model] = key.split(':')
+            const conn = ctx?.connections?.find((c) => c.id === id)
+            return conn ? `${conn.name} · ${model}` : key
+          },
+        },
+      },
+      async load() {
+        return {
+          config: initialConfig,
+          providers: PROVIDERS,
+          deployment: { connections: [], defaultRoute: null },
+          extractionListing: null,
+          ingestionListing: {
+            defaults: { ocr: 'surya', layout: 'heron_101' },
+            models: {
+              ocr: [{ key: 'surya', label: 'Surya 2', serving: true }],
+              layout: [{ key: 'heron_101', label: 'Heron-101', serving: true }],
+            },
+          },
+          keyStates: {
+            [OPENAI_ID]: { hasKey: true, credential: 'remembered', provider: 'openai', baseUrl: OPENAI_BASE },
+          },
+          keychainAvailable: false,
+          extractionRoutes: {
+            fields: { connectionId: OPENAI_ID, modelId: 'gpt-5-mini' },
+            reasoning: null,
+          },
+        }
+      },
+      async probe() {
+        return { checkedAt: '2026-12-18T10:00:00Z', status: 'connected', message: 'Connected', catalog: [{ id: 'gpt-5-mini', label: 'gpt-5-mini' }] }
+      },
+      async apply(input) {
+        appliesSeen.push(input)
+        return {
+          ...input.config,
+          connections: input.config.connections.map((c) => ({ ...c, baseUrl: normalizeUrl(c.provider, c.baseUrl) })),
+        }
+      },
+    }
+
+    render(
+      <ProviderConfigApiProvider api={injectedApi}>
+        <ProviderConfigPage onClose={() => {}} />
+      </ProviderConfigApiProvider>,
+    )
+
+    // P4-20 (ModelsTab Step 2): unset Assistant & Template Suggestion clearly report inheriting Field values.
+    expect(await screen.findByText(/Chat, template editing and Template Suggestion follow Field values/i)).toBeInTheDocument()
+    expect(screen.getAllByText(/OpenAI Primary · gpt-5-mini/).length).toBeGreaterThanOrEqual(1)
+
+    // P4-20 (AdvancedTab): unset reasoning reports following field values, never "Not configured".
+    fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }))
+    const settingSelect = screen.getByRole('combobox', { name: 'One-record setting' })
+    const effectiveOpt = within(settingSelect).getByRole('option', { name: 'Effective settings' }) as HTMLOptionElement
+    fireEvent.change(settingSelect, { target: { value: effectiveOpt.value } })
+    expect(screen.getByText(/reasoning follows field values \(OpenAI Primary · gpt-5-mini\)/i)).toBeInTheDocument()
+
+    // P4-15: Appending trailing slash to saved OpenAI URL keeps saved key intact & sends removedKeys: [].
+    fireEvent.click(screen.getByRole('tab', { name: /Connections/ }))
+    expect(screen.getByText('Key saved in system keychain')).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: `${OPENAI_BASE}/` } })
+    expect(screen.getByText('Key saved in system keychain')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    await waitFor(() => expect(appliesSeen).toHaveLength(1))
+    expect(appliesSeen[0]!.removedKeys).toEqual([])
+
+    // P4-20 (keychainAvailable === false): Remember checkbox is disabled & shows unavailable notice.
+    fireEvent.click(screen.getByRole('button', { name: 'Replace' }))
+    const rememberCb = screen.getByRole('checkbox', { name: 'Remember key in OS keychain' })
+    expect(rememberCb).toBeDisabled()
+    expect(rememberCb).not.toBeChecked()
+    expect(screen.getByText(/System keychain is unavailable/i)).toBeInTheDocument()
+  })
 })

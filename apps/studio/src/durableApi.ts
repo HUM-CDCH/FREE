@@ -67,8 +67,10 @@ export type DurableSelectionSaveBody = {
   expectedVersion: number
   schemaRevisionId: string
   method: unknown
-  /** Desktop saved connection ID when changing the local extraction model target. */
+  /** Desktop saved model target key (`<connectionId>::<modelId>` or legacy `<connectionId>`) for Field values. */
   targetId?: string
+  /** Desktop saved model target key for Reasoning (`undefined` = keep unchanged, `null` = follow Field values). */
+  reasoningTargetId?: string | null
   startPage?: number | null
   catalogConcurrency?: number
 }
@@ -139,7 +141,10 @@ export type DurableApi = {
   ) => Promise<ValueHistory>
   readExtractionModels: (signal?: AbortSignal) => Promise<ExtractionModelListing | null>
   /** Optional local connection token limits (Desktop) used by DurableInputs to cap Catalog budgets before saving. */
-  getTargetLimits?: (targetId: string | null) => { contextTokens: number; maxTokens: number } | null
+  getTargetLimits?: (
+    targetId: string | null,
+    reasoningTargetId?: string | null,
+  ) => { contextTokens: number; maxTokens: number } | null
   listSchemaRevisions: (
     projectContextId: string,
     extractionSchemaId: string,

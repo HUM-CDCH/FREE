@@ -1122,7 +1122,7 @@ test('real parsedDocument IPC (by sourceRevisionId & extractionId), allowIncompl
     startPage: 2,
   })) as string[]
   const catJobId = admittedIds[0]!
-  assert.equal(q.get(catJobId).inputs.replayKeyVersion, 2)
+  assert.equal(q.get(catJobId).inputs.replayKeyVersion, 3)
   assert.equal(q.get(catJobId).inputs.startPage, 2)
   // Wait for Engine pump to claim catJobId into 'running' state.
   for (let i = 0; i < 40 && q.get(catJobId).state !== 'running'; i++) {
@@ -1592,7 +1592,7 @@ test('P2 Round 1 fixes #13, #14, #17: advanced extraction method options, model 
     },
   })
   assert.equal(supportedOptions('CATALOG', q.get(catRun.jobId).inputs.options), true)
-  assert.equal(q.get(catRun.jobId).inputs.replayKeyVersion, 2)
+  assert.equal(q.get(catRun.jobId).inputs.replayKeyVersion, 3)
 
   // Round 2 #3: Resuming when adopted target (`target2`) differs from live `extract` role (`target`)
   // MUST require `confirmedOriginalTarget: true` (never bypass consent merely because ordinal > 1)!

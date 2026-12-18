@@ -38,6 +38,7 @@ function nextKeyStatesAfterApply(
   appliedKeys: readonly ProviderConfigApplyKey[],
   removedKeys: readonly string[],
   keyPersistence: 'browser' | 'keychain',
+  normalizeBaseUrl?: (provider: ProviderDescriptor['kind'], baseUrl: string | null) => string | null,
 ): Record<string, ProviderConfigKeyState> {
   const next: Record<string, ProviderConfigKeyState> = {}
   const removed = new Set(removedKeys)
@@ -58,8 +59,13 @@ function nextKeyStatesAfterApply(
     const existing = current[connection.id]
     if (!existing?.hasKey) continue
     if (existing.provider !== undefined && existing.provider !== connection.provider) continue
-    if (existing.baseUrl !== undefined && existing.baseUrl !== connection.baseUrl) continue
-    next[connection.id] = existing
+    if (existing.baseUrl !== undefined) {
+      const same = normalizeBaseUrl
+        ? normalizeBaseUrl(connection.provider, existing.baseUrl) === normalizeBaseUrl(connection.provider, connection.baseUrl)
+        : existing.baseUrl === connection.baseUrl
+      if (!same) continue
+    }
+    next[connection.id] = { ...existing, baseUrl: connection.baseUrl }
   }
   return next
 }
@@ -91,6 +97,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
   const [extractionListing, setExtractionListing] = useState<ExtractionModelListing | null>(null)
   const [ingestionListing, setIngestionListing] = useState<IngestionModelListing | null>(null)
   const [keyStates, setKeyStates] = useState<Record<string, ProviderConfigKeyState>>({})
+  const [keychainAvailable, setKeychainAvailable] = useState(true)
   const [tab, setTab] = useState<Tab>('models')
   const [selected, setSelected] = useState<string | null>(null)
   // Connections whose saved key is being replaced: their key input shows instead of the saved-key line.
@@ -120,8 +127,10 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
     disposeProbe: dispose,
     keyStates,
     keyPersistence: capabilities?.keyPersistence ?? 'browser',
+    keychainAvailable,
     articleIssue: capabilities?.articleIssue,
     baseUrlIssue: capabilities?.baseUrlIssue,
+    normalizeBaseUrl: capabilities?.normalizeBaseUrl,
   })
   const { draft, saved, keyEdits, keyIssues, baseUrlIssues, dirty, credentialFor } = editor
 
@@ -140,6 +149,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
           }
         : state.config
     setKeyStates(state.keyStates)
+    setKeychainAvailable(state.keychainAvailable !== false)
     editor.initialize(normalizedConfig, state.extractionRoutes)
     setProviders(filteredProviders)
     setDeployment(state.deployment)
@@ -192,7 +202,16 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
         ocrModel: draft.ingestionModels.ocr ?? null,
         ...(useRouteMode ? { extractionRoutes: editor.extractionRoutes } : {}),
       })
-      setKeyStates((current) => nextKeyStatesAfterApply(current, committed, keys, removedKeys, api.capabilities?.keyPersistence ?? 'browser'))
+      setKeyStates((current) =>
+        nextKeyStatesAfterApply(
+          current,
+          committed,
+          keys,
+          removedKeys,
+          api.capabilities?.keyPersistence ?? 'browser',
+          capabilities?.normalizeBaseUrl,
+        ),
+      )
       editor.commit(committed, {
         managedKeys: true,
         ...(useRouteMode ? { extractionRoutes: editor.extractionRoutes } : {}),
@@ -346,6 +365,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
             selected={current}
             onSelect={setSelected}
             keyPersistence={capabilities?.keyPersistence ?? 'browser'}
+            keychainAvailable={keychainAvailable}
             renderProviderRuntime={capabilities?.renderProviderRuntime}
             allowCliConnections={capabilities?.allowCliConnections}
             onCheckConnection={

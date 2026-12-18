@@ -44,6 +44,7 @@ export type DesktopProviderConfigLoadIpc = {
   extractionListing: ExtractionModelListing | null
   ingestionListing: IngestionModelListing | null
   keyStates: Record<string, ProviderConfigKeyState>
+  keychainAvailable?: boolean
   ocrModel?: OcrModel | null
   codexRuntime?: CodexRuntimeSnapshot | null
   claudeCodeStatus?: { state: ClaudeCodeStatusState } | null
@@ -88,7 +89,34 @@ function toProviderConfigError(reason: unknown): Error {
 }
 
 function normalizeHttpBase(url: string): string {
-  return url.trim().replace(/\/+$/, '')
+  const trimmed = url.trim()
+  if (!trimmed) return ''
+  try {
+    const parsed = new URL(trimmed)
+    const pathname = parsed.pathname.replace(/\/+$/, '')
+    return `${parsed.origin}${pathname}`
+  } catch {
+    return trimmed.replace(/\/+$/, '')
+  }
+}
+
+/**
+ * Canonicalizes a Desktop connection Base URL matching `apps/desktop/src/connections.ts`
+ * so canonically equivalent edits (trailing slash, default port, case in scheme/host) never
+ * drop or delete stored credentials.
+ */
+export function normalizeDesktopBaseUrl(provider: ProviderKind, baseUrl: string | null): string | null {
+  if (provider === 'codex-cli' || provider === 'claude-code') return null
+  const trimmed = (baseUrl ?? '').trim()
+  const fixed = DESKTOP_FIXED_BASE_URLS[provider]
+  if (fixed) {
+    if (!trimmed) return fixed
+    return normalizeHttpBase(trimmed) === fixed ? fixed : normalizeHttpBase(trimmed)
+  }
+  if (provider === 'ollama' && !trimmed) {
+    return DESKTOP_OLLAMA_DEFAULT_BASE_URL
+  }
+  return trimmed ? normalizeHttpBase(trimmed) : ''
 }
 
 /** True when `url` points strictly to local loopback (`localhost`, `127.0.0.0/8`, `[::1]`). */
@@ -376,6 +404,7 @@ export function createDesktopProviderConfigApi(
       allowCliConnections: true,
       extractionRouteMode: 'connections',
       baseUrlIssue: desktopBaseUrlIssue,
+      normalizeBaseUrl: normalizeDesktopBaseUrl,
       articleIssue: desktopArticleIssue,
       shouldAutoProbe: connection => shouldAutoProbeDesktopConnection(connection, savedBaseUrls),
       ingestionSourceCopy:
@@ -386,8 +415,14 @@ export function createDesktopProviderConfigApi(
         empty: 'No extraction model is configured yet. Add a connection in the Connections tab first.',
         hint: 'Field values and reasoning can run on separate models, or reasoning can follow field values.',
         defaultLabel: 'Not configured',
-        labelForKey: (key, listing) =>
-          formatDesktopExtractionModelKey(key, listing, cachedConfig?.connections ?? [], cachedExtractionRoutes),
+        reasoningFollowsFields: true,
+        labelForKey: (key, listing, context) =>
+          formatDesktopExtractionModelKey(
+            key,
+            listing,
+            context?.connections ?? cachedConfig?.connections ?? [],
+            cachedExtractionRoutes,
+          ),
       },
       renderProviderRuntime: (provider, connection) => {
         if (provider === 'codex-cli') {
@@ -419,6 +454,7 @@ export function createDesktopProviderConfigApi(
           extractionListing: res.extractionListing ?? null,
           ingestionListing: res.ingestionListing ?? null,
           keyStates: res.keyStates ?? {},
+          ...(res.keychainAvailable !== undefined ? { keychainAvailable: res.keychainAvailable } : {}),
           ocrModel: res.ocrModel ?? null,
           extractionRoutes: res.extractionRoutes,
         }

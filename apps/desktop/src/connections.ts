@@ -209,6 +209,24 @@ export function sameModelConfig(a: ModelConfig, b: ModelConfig): boolean {
   )
 }
 
+/** Non-secret cryptographic fingerprint binding a live ModelConfig's destination, limits, and credential identity. */
+export function credentialFingerprint(config: ModelConfig): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        config.providerId,
+        config.id,
+        config.baseUrl,
+        config.contextTokens,
+        config.maxTokens,
+        config.apiKey ?? null,
+        config.codexAuthEpoch ?? null,
+        config.claudeAuthEpoch ?? null,
+      ]),
+    )
+    .digest('hex')
+}
+
 export const pinnedTarget = z.strictObject({
   id: z.uuid(),
   provider: providerKindSchema,
@@ -221,6 +239,26 @@ export const pinnedTarget = z.strictObject({
 
 export type Target = Omit<z.infer<typeof pinnedTarget>, 'credential'> & {
   credential: 'none' | 'session' | 'remembered' | 'forgotten'
+}
+
+/**
+ * Decodes a historical target stored in SQLite `selection.inputs`, normalizing legacy
+ * `provider: 'codex'` to `'codex-cli'` (and defaulting empty codex baseUrl to `'codex://local'`)
+ * without mutating persisted SQLite bytes (P4-12).
+ */
+export function normalizeLegacyTarget(raw: unknown): Target | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const rec = raw as Record<string, unknown>
+  const normalized =
+    rec.provider === 'codex'
+      ? {
+          ...rec,
+          provider: 'codex-cli',
+          baseUrl: typeof rec.baseUrl === 'string' && rec.baseUrl ? rec.baseUrl : 'codex://local',
+        }
+      : rec
+  const parsed = pinnedTarget.strip().safeParse(normalized)
+  return parsed.success ? parsed.data : undefined
 }
 
 export type KeyBinding = 'none' | 'v1-model' | 'v2'
@@ -276,6 +314,7 @@ export type ApplyProviderConfigResult = {
   routes: Record<RouteRole, RouteRecord | null>
   changedConnectionIds: string[]
   removedConnectionIds: string[]
+  changedRouteRoles: RouteRole[]
 }
 
 type Entry = {
@@ -484,15 +523,17 @@ export function connectionKeyringAccount(
   return 'model-connection/' + target.id + '/' + binding
 }
 
-/** Connection-scoped v2 keychain account derivation (bound to profile, provider, and baseUrl; independent of model and name). */
+/** Connection-scoped v2 keychain account derivation (bound to profile, provider, and baseUrl; optionally generation-scoped for atomic staged replacements). */
 export function connectionKeyringAccountV2(
   profile: string,
   target: { id: string; provider: string; baseUrl: string },
+  generation?: string | null,
 ): string {
   const binding = createHash('sha256')
     .update(JSON.stringify([profile, target.provider, target.baseUrl]))
     .digest('hex')
-  return 'model-connection-v2/' + target.id + '/' + binding
+  const suffix = typeof generation === 'string' && generation.length > 0 ? '/' + generation : ''
+  return 'model-connection-v2/' + target.id + '/' + binding + suffix
 }
 
 /**
@@ -594,8 +635,96 @@ export class Connections {
     return result
   }
 
-  private accountV2(conn: Pick<ConnectionRecord, 'id' | 'provider' | 'baseUrl'>): string {
-    return connectionKeyringAccountV2(this.profile, conn)
+  private accountV2(conn: Pick<ConnectionRecord, 'id' | 'provider' | 'baseUrl'>, generation?: string | null): string {
+    return connectionKeyringAccountV2(this.profile, conn, generation)
+  }
+
+  private hasPreferenceTable(): boolean {
+    try {
+      return !!this.q.db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'")
+        .get()
+    } catch {
+      return false
+    }
+  }
+
+  private readKeychainGens(): Record<string, string> {
+    if (!this.hasPreferenceTable()) return {}
+    try {
+      const row = this.q.db.prepare("SELECT value FROM preference WHERE key='keychainGen'").get()
+      if (!row) return {}
+      const parsed = JSON.parse(String(row.value)) as Record<string, unknown>
+      const byProfile = parsed && typeof parsed === 'object' ? parsed[this.profile] : null
+      if (!byProfile || typeof byProfile !== 'object' || Array.isArray(byProfile)) return {}
+      const out: Record<string, string> = {}
+      for (const [k, v] of Object.entries(byProfile as Record<string, unknown>)) {
+        if (typeof v === 'string' && /^[0-9a-f-]{8,64}$/i.test(v)) out[k] = v
+      }
+      return out
+    } catch {
+      return {}
+    }
+  }
+
+  private writeKeychainGensInTx(gens: Record<string, string>): void {
+    if (!this.hasPreferenceTable()) return
+    let all: Record<string, Record<string, string>> = {}
+    try {
+      const row = this.q.db.prepare("SELECT value FROM preference WHERE key='keychainGen'").get()
+      if (row) {
+        const parsed = JSON.parse(String(row.value))
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          all = parsed as Record<string, Record<string, string>>
+        }
+      }
+    } catch { /* overwrite malformed */ }
+    if (Object.keys(gens).length > 0) all[this.profile] = gens
+    else delete all[this.profile]
+    this.q.db
+      .prepare("INSERT INTO preference(key, value) VALUES('keychainGen', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .run(JSON.stringify(all))
+  }
+
+  private readPendingKeychainDeletes(): string[] {
+    if (!this.hasPreferenceTable()) return []
+    try {
+      const row = this.q.db.prepare("SELECT value FROM preference WHERE key='keychainPendingDelete'").get()
+      if (!row) return []
+      const parsed = JSON.parse(String(row.value)) as Record<string, unknown>
+      const list = parsed && typeof parsed === 'object' ? parsed[this.profile] : null
+      return Array.isArray(list) ? list.filter((s): s is string => typeof s === 'string' && s.length > 0) : []
+    } catch {
+      return []
+    }
+  }
+
+  private writePendingKeychainDeletesInTx(accounts: readonly string[]): void {
+    if (!this.hasPreferenceTable()) return
+    let all: Record<string, string[]> = {}
+    try {
+      const row = this.q.db.prepare("SELECT value FROM preference WHERE key='keychainPendingDelete'").get()
+      if (row) {
+        const parsed = JSON.parse(String(row.value))
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          all = parsed as Record<string, string[]>
+        }
+      }
+    } catch { /* overwrite malformed */ }
+    const unique = [...new Set(accounts)]
+    if (unique.length > 0) all[this.profile] = unique
+    else delete all[this.profile]
+    this.q.db
+      .prepare("INSERT INTO preference(key, value) VALUES('keychainPendingDelete', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .run(JSON.stringify(all))
+  }
+
+  private activeAccountForConnection(conn: ConnectionRecord, gens?: Record<string, string>): string {
+    if (conn.keyBinding === 'v1-model' && conn.legacyModel) {
+      return this.accountV1(conn, conn.legacyModel)
+    }
+    const gen = (gens ?? this.readKeychainGens())[conn.id]
+    return this.accountV2(conn, gen)
   }
 
   private accountV1(conn: Pick<ConnectionRecord, 'id' | 'provider' | 'baseUrl'>, model: string): string {
@@ -644,7 +773,10 @@ export class Connections {
     }
   }
 
-  private active(expected: Target): { conn: ConnectionRecord; target: Target } {
+  private active(
+    expected: Target,
+    options?: { allowHistoricalTarget?: boolean },
+  ): { conn: ConnectionRecord; target: Target } {
     if (!pinnedTarget.safeParse(expected).success) throw Error('connection_changed')
     const conn = this.storedConnection(expected.id)
     const session = this.#session.get(conn.id)
@@ -656,11 +788,16 @@ export class Connections {
       !isValidModelId(conn.provider, expected.model) ||
       !Number.isSafeInteger(expected.contextTokens) ||
       !Number.isSafeInteger(expected.maxTokens) ||
-      expected.maxTokens <= 0 ||
+      expected.maxTokens < 64 ||
       expected.maxTokens >= expected.contextTokens ||
       (session && (conn.credential !== 'session' || session.account !== this.accountV2(conn)))
     ) {
       throw Error('connection_changed')
+    }
+    if (options?.allowHistoricalTarget) {
+      // Confirmed historical job target on an active connection: validate independently of keyBinding
+      // version and legacyModel while retaining strict active/provider/baseUrl/credential/bounds checks (P4-13).
+      return { conn, target: { ...expected } }
     }
     const routes = this.routesForConnection(conn.id)
     const matchingRoute = routes.find(
@@ -671,23 +808,21 @@ export class Connections {
     )
     if (!matchingRoute) {
       if (conn.legacyModel !== null) {
-        if (expected.model !== conn.legacyModel) throw Error('connection_changed')
-        const defLimits = resolveModelLimits(conn.provider, conn.legacyModel)
+        if (expected.model !== conn.legacyModel && !routes.some(r => r.modelId === expected.model)) {
+          throw Error('connection_changed')
+        }
+        const defLimits = resolveModelLimits(conn.provider, expected.model)
         const v6Context = conn.provider === 'openai-compatible' ? 32768 : 128000
         const matchesDefault =
           expected.contextTokens === defLimits.contextTokens && expected.maxTokens === defLimits.maxTokens
-        const matchesV6 =
-          conn.keyBinding === 'v1-model' && expected.contextTokens === v6Context && expected.maxTokens === 8192
+        // Allow migrated v6 token limits regardless of keyBinding ('none', 'v1-model', or lazily re-keyed 'v2') (P4-13).
+        const matchesV6 = expected.contextTokens === v6Context && expected.maxTokens === 8192
         const matchesAnyRouteModel = routes.some(
           r => r.modelId === expected.model && expected.maxTokens >= 64 && expected.maxTokens < expected.contextTokens,
         )
         if (!matchesDefault && !matchesV6 && !matchesAnyRouteModel) {
           throw Error('connection_changed')
         }
-      } else {
-        // Decoupled v7 connection: honor pinned token limits (e.g. paused jobs after route changes)
-        // while rejecting forged/degenerate limits (< 64).
-        if (expected.maxTokens < 64) throw Error('connection_changed')
       }
     }
     return { conn, target: { ...expected } }
@@ -876,7 +1011,7 @@ export class Connections {
       const val = await this.keyringByAccount(acctV1, e => e.getPassword())
       return val ?? null
     }
-    const acctV2 = this.accountV2(conn)
+    const acctV2 = this.activeAccountForConnection(conn)
     const val = await this.keyringByAccount(acctV2, e => e.getPassword())
     return val ?? null
   }
@@ -901,19 +1036,22 @@ export class Connections {
       }
       return apiKey
     }
-    const apiKey = await this.keyringByAccount(this.accountV2(conn), e => e.getPassword())
+    const apiKey = await this.keyringByAccount(this.activeAccountForConnection(conn), e => e.getPassword())
     if (!apiKey || !key.safeParse(apiKey).success) throw Error('credential_missing')
     return apiKey
   }
 
-  private async deleteStoredKeychainCredentials(conn: ConnectionRecord): Promise<void> {
+  private async deleteStoredKeychainCredentials(conn: ConnectionRecord, gens?: Record<string, string>): Promise<void> {
+    const gen = (gens ?? this.readKeychainGens())[conn.id]
     if (conn.keyBinding === 'v1-model' && conn.legacyModel) {
       await this.keyringByAccount(this.accountV1(conn, conn.legacyModel), e => e.deleteCredential())
       // Also clean up any partial v2 entry if a previous re-key crashed mid-flight.
-      await this.keyringByAccount(this.accountV2(conn), e => e.deleteCredential())
+      await this.keyringByAccount(this.accountV2(conn, gen), e => e.deleteCredential())
+      if (gen) await this.keyringByAccount(this.accountV2(conn), e => e.deleteCredential())
       return
     }
-    await this.keyringByAccount(this.accountV2(conn), e => e.deleteCredential())
+    await this.keyringByAccount(this.accountV2(conn, gen), e => e.deleteCredential())
+    if (gen) await this.keyringByAccount(this.accountV2(conn), e => e.deleteCredential())
     if (conn.legacyModel) {
       await this.keyringByAccount(this.accountV1(conn, conn.legacyModel), e => e.deleteCredential())
     }
@@ -944,12 +1082,18 @@ export class Connections {
       this.#session.delete(conn.id)
       this.#loadedSecrets.delete(conn.id)
       if (remembered) {
-        await this.deleteStoredKeychainCredentials(conn)
-        this.write(() =>
+        const gens = this.readKeychainGens()
+        await this.deleteStoredKeychainCredentials(conn, gens)
+        this.write(() => {
           this.q.db
             .prepare("UPDATE connection SET state='forgotten' WHERE profile=? AND id=?")
-            .run(this.profile, id),
-        )
+            .run(this.profile, id)
+          if (gens[id]) {
+            const nextGens = { ...gens }
+            delete nextGens[id]
+            this.writeKeychainGensInTx(nextGens)
+          }
+        })
       }
     })
   }
@@ -1038,11 +1182,11 @@ export class Connections {
    * Synchronously builds a snapshot ModelConfig for an active target using already-loaded
    * in-memory session/remembered credentials and the live provider auth epoch (never prompts keychain).
    */
-  snapshotConfig(pinned: Target): ModelConfig | undefined {
+  snapshotConfig(pinned: Target, options?: { allowHistoricalTarget?: boolean }): ModelConfig | undefined {
     let conn: ConnectionRecord
     let target: Target
     try {
-      const resolved = this.active(pinned)
+      const resolved = this.active(pinned, options)
       conn = resolved.conn
       target = resolved.target
     } catch {
@@ -1066,10 +1210,10 @@ export class Connections {
     return { ...base, ...(apiKey !== undefined ? { apiKey } : {}) }
   }
 
-  async load(pinned: Target): Promise<ModelConfig> {
+  async load(pinned: Target, options?: { allowHistoricalTarget?: boolean }): Promise<ModelConfig> {
     const expected = { ...pinned }
     return this.serial(async () => {
-      const { conn, target } = this.active(expected)
+      const { conn, target } = this.active(expected, options)
       const { provider, baseUrl, model, credential, contextTokens, maxTokens } = target
       const config: ModelConfig = {
         providerId: provider,
@@ -1086,7 +1230,7 @@ export class Connections {
           ? await this.readAndMaybeRekeySecret(conn)
           : this.#session.get(conn.id)?.apiKey
       if (!apiKey || !key.safeParse(apiKey).success) throw Error('credential_missing')
-      this.active(target)
+      this.active(target, options)
       if (credential === 'remembered') this.#loadedSecrets.set(conn.id, apiKey)
       return { ...config, apiKey }
     })
@@ -1124,6 +1268,11 @@ export class Connections {
     return this.serial(async () => {
       const existingAll = this.listConnections()
       const existingById = new Map(existingAll.map(c => [c.id, c]))
+      const existingRoutes = this.listRoutes()
+      const existingRouteLimits = new Map<string, { contextTokens: number; maxTokens: number }>()
+      for (const r of Object.values(existingRoutes)) {
+        if (r) existingRouteLimits.set(`${r.connectionId}\0${r.modelId}`, { contextTokens: r.contextTokens, maxTokens: r.maxTokens })
+      }
       const typedKeysById = new Map<string, { apiKey: string; remember: boolean }>()
       for (const entry of input.keys) {
         if (!z.uuid().safeParse(entry.connectionId).success) throw Error('invalid_connection')
@@ -1131,10 +1280,17 @@ export class Connections {
         if (containsAuthUrl(entry.key)) throw Error('invalid_connection')
         typedKeysById.set(entry.connectionId, { apiKey: entry.key, remember: Boolean(entry.remember) })
       }
+      const allTypedKeys = [...typedKeysById.values()].map(v => v.apiKey)
+      const containsBatchOrActiveSecret = (text: string | null | undefined): boolean => {
+        if (!text) return false
+        if (this.containsActiveSecret(text)) return true
+        return allTypedKeys.some(k => text.includes(k))
+      }
       const removedKeySet = new Set(input.removedKeys)
       const submittedIds = new Set<string>()
 
-      // Pre-validate every submitted connection and collect all names/secrets for cross-screening.
+      // Pre-validate every submitted connection and cross-screen every name, raw URL, canonical URL, and modelId
+      // against ALL newly supplied keys and active secrets before touching keychain or SQLite (P4-5).
       type PlannedConn = {
         id: string
         name: string
@@ -1147,6 +1303,8 @@ export class Connections {
         baseUrlChanged: boolean
         newKey?: { apiKey: string; remember: boolean }
         dropExistingKey: boolean
+        stagedGeneration?: string
+        stagedAccount?: string
       }
       const planned: PlannedConn[] = []
       for (const item of input.connections) {
@@ -1154,7 +1312,8 @@ export class Connections {
         if (submittedIds.has(item.id)) throw Error('invalid_connection')
         submittedIds.add(item.id)
         const name = normalizeConnectionName(item.name)
-        if (containsAuthUrl(name)) throw Error('secret_in_message')
+        if (containsAuthUrl(name) || containsBatchOrActiveSecret(name)) throw Error('secret_in_message')
+        if (containsBatchOrActiveSecret(item.baseUrl)) throw Error('secret_in_message')
         const existing = existingById.get(item.id)
         if (existing && existing.provider !== item.provider) {
           // Provider change requires a new connection.
@@ -1171,6 +1330,7 @@ export class Connections {
           { provider: item.provider, baseUrl: item.baseUrl, apiKey: typed?.apiKey },
           item.hasKey,
         )
+        if (containsBatchOrActiveSecret(canonicalBase)) throw Error('secret_in_message')
         const baseUrlChanged = Boolean(existing && existing.baseUrl !== canonicalBase)
 
         let credential: 'none' | 'session' | 'remembered'
@@ -1186,14 +1346,10 @@ export class Connections {
           credential = typed.remember ? 'remembered' : 'session'
           keyBinding = typed.remember ? 'v2' : 'none'
           newKey = typed
-          dropExistingKey = Boolean(
-            existing &&
-            existing.credential === 'remembered' &&
-            (baseUrlChanged || !typed.remember || existing.keyBinding === 'v1-model'),
-          )
+          dropExistingKey = Boolean(existing && existing.credential === 'remembered')
         } else {
           // Keeps existing remembered credential ONLY when active, not explicitly removed,
-          // and baseUrl did not change. Otherwise stores as 'session' (key needed unless already
+          // and canonical baseUrl did not change. Otherwise stores as 'session' (key needed unless already
           // held in memory for this session and neither removed nor rebased).
           if (
             existing &&
@@ -1213,10 +1369,6 @@ export class Connections {
           }
         }
 
-        // Screen connection name against typed keys and active in-memory secrets.
-        if (typed && name.includes(typed.apiKey)) throw Error('secret_in_message')
-        if (this.containsActiveSecret(name)) throw Error('secret_in_message')
-
         planned.push({
           id: item.id,
           name,
@@ -1232,81 +1384,144 @@ export class Connections {
         })
       }
 
-      // Cross-screen every connection name against every typed key in the batch.
-      for (const p of planned) {
-        for (const { apiKey } of typedKeysById.values()) {
-          if (p.name.includes(apiKey)) throw Error('secret_in_message')
-        }
-      }
-
-      // Validate routes before touching keychain or SQLite.
+      // Validate routes before touching keychain or SQLite, screening every modelId against ALL keys (P4-5),
+      // and preserving existing migrated token limits when (connection, model, canonical endpoint, provider) are unchanged (P4-14).
       const plannedById = new Map(planned.map(p => [p.id, p]))
       const plannedRoutes: RouteRecord[] = []
+      const plannedRouteByRole: Partial<Record<RouteRole, RouteRecord>> = {}
       for (const roleName of ROUTE_ROLES) {
         const routeSpec = input.routes[roleName]
         if (!routeSpec) continue
         const conn = plannedById.get(routeSpec.connectionId)
         if (!conn) throw Error('connection_missing')
+        if (containsBatchOrActiveSecret(routeSpec.modelId)) throw Error('secret_in_message')
         if (!isValidModelId(conn.provider, routeSpec.modelId)) throw Error('invalid_connection')
-        const typed = typedKeysById.get(conn.id)
-        if (typed && routeSpec.modelId.includes(typed.apiKey)) throw Error('secret_in_message')
-        if (this.containsActiveSecret(routeSpec.modelId)) throw Error('secret_in_message')
-        const limits = resolveModelLimits(conn.provider, routeSpec.modelId)
-        plannedRoutes.push({
+        const prevRoleRoute = existingRoutes[roleName]
+        const preservedLimits =
+          conn.existing && !conn.baseUrlChanged
+            ? (prevRoleRoute && prevRoleRoute.connectionId === conn.id && prevRoleRoute.modelId === routeSpec.modelId
+                ? { contextTokens: prevRoleRoute.contextTokens, maxTokens: prevRoleRoute.maxTokens }
+                : existingRouteLimits.get(`${conn.id}\0${routeSpec.modelId}`))
+            : undefined
+        const limits = preservedLimits ?? resolveModelLimits(conn.provider, routeSpec.modelId)
+        const rec: RouteRecord = {
           role: roleName,
           connectionId: conn.id,
           modelId: routeSpec.modelId,
           contextTokens: limits.contextTokens,
           maxTokens: limits.maxTokens,
-        })
+        }
+        plannedRoutes.push(rec)
+        plannedRouteByRole[roleName] = rec
       }
 
       // Identify removed connections (present in DB, absent in submitted list).
       const removedConns = existingAll.filter(c => !submittedIds.has(c.id))
       const changedConnectionIds: string[] = []
       const removedConnectionIds = removedConns.map(c => c.id)
-
-      // Phase 1: Stage any new remembered connections as 'pending' in SQLite before touching keychain.
-      const pendingNewRemembered = planned.filter(p => !p.existing && p.newKey?.remember)
-      if (pendingNewRemembered.length > 0) {
-        this.write(() => {
-          const insert = this.q.db.prepare(`
-            INSERT INTO connection(profile,id,name,provider,baseUrl,credential,keyBinding,legacyModel,state)
-            VALUES(?,?,?,?,?,?,?,?,'pending')
-            ON CONFLICT(profile,id) DO UPDATE SET
-              name=excluded.name,
-              provider=excluded.provider,
-              baseUrl=excluded.baseUrl,
-              credential=excluded.credential,
-              keyBinding=excluded.keyBinding,
-              legacyModel=excluded.legacyModel,
-              state='pending'
-            WHERE state='pending'
-          `)
-          for (const p of pendingNewRemembered) {
-            insert.run(this.profile, p.id, p.name, p.provider, p.baseUrl, 'remembered', 'v2', p.legacyModel)
-          }
-        })
-      }
-
-      // Phase 2: Write all new/updated remembered keys into OS keychain (before updating SQLite to active),
-      // and remove obsolete remembered keys for updated connections (e.g. URL change or switching off remember)
-      // so a locked keychain fails closed before SQLite drops the reference.
+      const changedConnectionSet = new Set<string>()
       for (const p of planned) {
-        if (p.newKey?.remember) {
-          const acct = this.accountV2({ id: p.id, provider: p.provider, baseUrl: p.baseUrl })
-          await this.keyringByAccount(acct, e => e.setPassword(p.newKey!.apiKey))
+        if (
+          p.existing &&
+          (p.baseUrlChanged ||
+            p.existing.credential !== p.credential ||
+            p.newKey !== undefined ||
+            p.dropExistingKey)
+        ) {
+          changedConnectionIds.push(p.id)
+          changedConnectionSet.add(p.id)
         }
-        if (p.dropExistingKey && p.existing && p.existing.credential === 'remembered') {
-          if (p.existing.baseUrl !== p.baseUrl || !p.newKey?.remember) {
-            await this.deleteStoredKeychainCredentials(p.existing)
-          } else if (p.existing.keyBinding === 'v1-model' && p.existing.legacyModel) {
-            await this.keyringByAccount(this.accountV1(p.existing, p.existing.legacyModel), e => e.deleteCredential()).catch(() => {})
+      }
+      const changedRouteRoles: RouteRole[] = []
+      for (const roleName of ROUTE_ROLES) {
+        const before = existingRoutes[roleName]
+        const after = plannedRouteByRole[roleName] ?? null
+        const same =
+          before === null && after === null
+            ? true
+            : Boolean(
+                before &&
+                  after &&
+                  before.connectionId === after.connectionId &&
+                  before.modelId === after.modelId &&
+                  !changedConnectionSet.has(after.connectionId),
+              )
+        if (!same) changedRouteRoles.push(roleName)
+      }
+
+      // Phase 1 & 2 (P4-6): Stage ALL new/replacement remembered credentials under FRESH unique
+      // generation-scoped keychain bindings BEFORE touching any existing active credential or SQLite row!
+      // If any keychain write fails, roll back ONLY the newly staged bindings and leave every existing
+      // credential and SQLite record completely untouched!
+      const currentGens = this.readKeychainGens()
+      const useGenerationBindings = this.hasPreferenceTable()
+      const writtenStagedAccounts: string[] = []
+      try {
+        for (const p of planned) {
+          if (p.newKey?.remember) {
+            const gen = useGenerationBindings ? randomUUID() : undefined
+            const acct = this.accountV2({ id: p.id, provider: p.provider, baseUrl: p.baseUrl }, gen)
+            await this.keyringByAccount(acct, e => e.setPassword(p.newKey!.apiKey))
+            p.stagedGeneration = gen
+            p.stagedAccount = acct
+            writtenStagedAccounts.push(acct)
+          }
+        }
+      } catch (err) {
+        const leftover: string[] = []
+        for (const acct of writtenStagedAccounts) {
+          try {
+            await this.keyringByAccount(acct, e => e.deleteCredential())
+          } catch {
+            leftover.push(acct)
+          }
+        }
+        if (leftover.length > 0 && useGenerationBindings) {
+          try {
+            this.write(() => {
+              this.writePendingKeychainDeletesInTx([...this.readPendingKeychainDeletes(), ...leftover])
+            })
+          } catch { /* best-effort record for future cleanup */ }
+        }
+        throw err
+      }
+
+      // Collect obsolete remembered accounts to clean up AFTER the atomic SQLite commit.
+      const obsoleteAccounts: string[] = []
+      const removedAccountsById = new Map<string, string[]>()
+      for (const p of planned) {
+        if (p.existing && p.existing.credential === 'remembered' && (p.newKey !== undefined || p.dropExistingKey || p.credential !== 'remembered')) {
+          const oldAcct = this.activeAccountForConnection(p.existing, currentGens)
+          if (oldAcct !== p.stagedAccount) obsoleteAccounts.push(oldAcct)
+          if (p.existing.keyBinding === 'v1-model' && p.existing.legacyModel) {
+            const baseV2 = this.accountV2(p.existing, currentGens[p.existing.id])
+            if (baseV2 !== p.stagedAccount) obsoleteAccounts.push(baseV2)
           }
         }
       }
+      for (const removed of removedConns) {
+        if (removed.credential === 'remembered') {
+          const accts = [this.activeAccountForConnection(removed, currentGens)]
+          const gen = currentGens[removed.id]
+          if (gen) accts.push(this.accountV2(removed))
+          if (removed.legacyModel) accts.push(this.accountV1(removed, removed.legacyModel))
+          const unique = [...new Set(accts)]
+          removedAccountsById.set(removed.id, unique)
+          obsoleteAccounts.push(...unique)
+        }
+      }
 
-      // Phase 3: Commit SQLite connection + route updates atomically in one transaction.
+      // Compute next generation map cleanly.
+      const nextGens: Record<string, string> = { ...currentGens }
+      for (const p of planned) {
+        if (p.stagedGeneration) nextGens[p.id] = p.stagedGeneration
+        else if (p.credential !== 'remembered') delete nextGens[p.id]
+      }
+      for (const removed of removedConns) {
+        delete nextGens[removed.id]
+      }
+
+      // Phase 3: Commit SQLite connection + route + generation bindings + pending cleanup atomically!
       this.write(() => {
         // Clear routes first so removed connections never hit FK constraint.
         this.q.db.prepare('DELETE FROM route WHERE profile=?').run(this.profile)
@@ -1339,15 +1554,6 @@ export class Connections {
             p.keyBinding,
             p.legacyModel,
           )
-          if (
-            p.existing &&
-            (p.baseUrlChanged ||
-              p.existing.credential !== p.credential ||
-              p.newKey !== undefined ||
-              p.dropExistingKey)
-          ) {
-            changedConnectionIds.push(p.id)
-          }
         }
 
         const insertRoute = this.q.db.prepare(
@@ -1356,9 +1562,15 @@ export class Connections {
         for (const r of plannedRoutes) {
           insertRoute.run(this.profile, r.role, r.connectionId, r.modelId, r.contextTokens, r.maxTokens)
         }
+
+        if (useGenerationBindings) {
+          this.writeKeychainGensInTx(nextGens)
+          const existingPending = this.readPendingKeychainDeletes()
+          this.writePendingKeychainDeletesInTx([...existingPending, ...obsoleteAccounts])
+        }
       })
 
-      // Phase 4: Update in-memory session/loaded secrets and delete removed connections' keychain credentials.
+      // Phase 4: Update in-memory session/loaded secrets and clean up obsolete & pending keychain credentials.
       for (const p of planned) {
         if (p.newKey) {
           if (p.newKey.remember) {
@@ -1380,14 +1592,33 @@ export class Connections {
       for (const removed of removedConns) {
         this.#session.delete(removed.id)
         this.#loadedSecrets.delete(removed.id)
-        if (removed.credential === 'remembered') {
-          await this.deleteStoredKeychainCredentials(removed)
-          this.write(() =>
-            this.q.db
-              .prepare("UPDATE connection SET state='forgotten' WHERE profile=? AND id=?")
-              .run(this.profile, removed.id),
-          )
+      }
+
+      // Delete obsolete & any previously pending keychain credentials; record any remaining failures for retry.
+      const toDelete = [...new Set([...this.readPendingKeychainDeletes(), ...obsoleteAccounts])]
+      const stillPending: string[] = []
+      const deletedSet = new Set<string>()
+      for (const acct of toDelete) {
+        try {
+          await this.keyringByAccount(acct, e => e.deleteCredential())
+          deletedSet.add(acct)
+        } catch {
+          stillPending.push(acct)
         }
+      }
+      if (useGenerationBindings || removedAccountsById.size > 0) {
+        this.write(() => {
+          if (useGenerationBindings) {
+            this.writePendingKeychainDeletesInTx(stillPending)
+          }
+          for (const [removedId, accts] of removedAccountsById) {
+            if (accts.every(a => deletedSet.has(a))) {
+              this.q.db
+                .prepare("UPDATE connection SET state='forgotten' WHERE profile=? AND id=?")
+                .run(this.profile, removedId)
+            }
+          }
+        })
       }
 
       return {
@@ -1395,6 +1626,7 @@ export class Connections {
         routes: this.listRoutes(),
         changedConnectionIds,
         removedConnectionIds,
+        changedRouteRoles,
       }
     })
   }

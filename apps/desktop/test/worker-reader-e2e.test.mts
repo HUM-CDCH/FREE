@@ -878,3 +878,241 @@ test('E2E: real dual-role (fields + reasoning) Node worker.ts + transport.ts com
   const artSnap = q.latest(artJob.id)!
   assert.equal(artSnap.snapshot.values.find((v) => v.fieldId === 'f-title')?.modelValue, 'Atlante')
 })
+
+test('P4-16 E2E: legacy v2 single-target -> v3 dual-target -> v3 shared-target preserves unchanged role answers across real worker.ts <-> reader.py', async (t) => {
+  if (!existsSync(pythonExe)) {
+    t.skip(`Parsing service Python venv not found at ${pythonExe}`)
+    return
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'free-worker-reader-v2v3-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const runDir = join(dir, 'run-cat')
+  mkdirSync(runDir, { recursive: true })
+  const meta = buildMultiPageRunDir(
+    runDir,
+    {
+      1: ['Catalog Edition 1924', 'Entry 1: Alpha artifact'],
+      2: ['Entry 2: Beta artifact'],
+    },
+    'catalog.pdf',
+  )
+
+  const serverA = await startOpenAiMockServer(t, ({ schema, user }) =>
+    answerCatalogBySchema(
+      schema,
+      user,
+      { 'Entry 1:': 'Alpha A', 'Entry 2:': 'Beta A' },
+      'Edition A',
+    ),
+  )
+  const serverB = await startOpenAiMockServer(t, ({ schema, user }) =>
+    answerCatalogBySchema(
+      schema,
+      user,
+      { 'Entry 1:': 'Alpha B', 'Entry 2:': 'Beta B' },
+      'Edition B',
+    ),
+  )
+
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  migrate(db)
+  const q = new Queue(db)
+  new Reviews(q)
+  const projectId = randomUUID()
+  const schemaRevisionId = randomUUID()
+  const source = {
+    id: randomUUID(),
+    documentId: randomUUID(),
+    projectId,
+    sha256: meta.sourceSha256,
+    name: 'catalog.pdf',
+    generation: meta.gen,
+    digest: meta.digest,
+    info: { incompletePages: [] },
+    runDir,
+    pdf: '',
+  }
+  const targetA = {
+    id: randomUUID(),
+    provider: 'openai-compatible' as const,
+    model: 'model-a',
+    baseUrl: serverA.baseUrl,
+    contextTokens: 128_000,
+    maxTokens: 8_192,
+    credential: 'none' as const,
+  }
+  const targetB = {
+    id: randomUUID(),
+    provider: 'openai-compatible' as const,
+    model: 'model-b',
+    baseUrl: serverB.baseUrl,
+    contextTokens: 128_000,
+    maxTokens: 8_192,
+    credential: 'none' as const,
+  }
+  const baseInputs = {
+    projectId,
+    sourceRevisionId: source.id,
+    schemaRevisionId,
+    strategy: 'CATALOG' as const,
+    generation: meta.gen,
+    sourceSha256: meta.sourceSha256,
+    sourceDigest: meta.digest,
+    sourceName: 'catalog.pdf',
+    incompletePages: [],
+    catalogConcurrency: 1,
+    mode: 'single' as const,
+    schema: {
+      recordScope: 'records' as const,
+      recordDescription: 'Catalog artifact entry',
+      schemaNodes: [
+        { id: 'f-title', name: 'title', type: 'string' as const },
+        { id: 'f-edition', name: 'edition', type: 'string' as const, valueSource: 'document' as const },
+      ],
+    },
+    options: {
+      strategy: 'catalog',
+      unified: {
+        defaults: 12,
+        input_tokens: 16384,
+        output_tokens: 2048,
+        overlap: 2,
+        candidates: 16,
+        headings: false,
+        entry_version: 13,
+      },
+    },
+  }
+
+  const cfgA: ModelConfig = {
+    providerId: 'openai-compatible',
+    id: 'model-a',
+    baseUrl: serverA.baseUrl,
+    contextTokens: 128_000,
+    maxTokens: 8_192,
+  }
+  const cfgB: ModelConfig = {
+    providerId: 'openai-compatible',
+    id: 'model-b',
+    baseUrl: serverB.baseUrl,
+    contextTokens: 128_000,
+    maxTokens: 8_192,
+  }
+
+  const runSelection = async (
+    claimed: ReturnType<Queue['claim']>,
+    src: typeof source,
+    fieldsCfg: ModelConfig,
+    reasoningCfg: ModelConfig,
+    onCall?: (role: string, stage: string, handle: ReturnType<typeof start>) => void,
+  ) => {
+    assert.ok(claimed)
+    const observed: Array<{ role: string; stage: string; model: string }> = []
+    let handle!: ReturnType<typeof start>
+    handle = start(
+      q,
+      claimed,
+      src,
+      async (role) => {
+        const effectiveRole = role ?? 'fields'
+        const cfg = effectiveRole === 'reasoning' ? reasoningCfg : fieldsCfg
+        return async (req, signal) => {
+          observed.push({ role: effectiveRole, stage: req.stage, model: cfg.id })
+          const reply = await complete(cfg, req, signal)
+          onCall?.(effectiveRole, req.stage, handle)
+          return reply
+        }
+      },
+      spawnRealReader(),
+      validator(src, q),
+    )
+    await handle.finished
+    return observed
+  }
+
+  // Run 1: Legacy v2 single-target (A / A) populates prior answers under v2 keys.
+  const job = q.admit('e2e-v2-to-v3', {
+    ...baseInputs,
+    selectionId: randomUUID(),
+    model: targetA.model,
+    target: targetA,
+    replayKeyVersion: 2,
+  })
+  const obs1 = await runSelection(q.claim(), source, cfgA, cfgA)
+  assert.equal(q.get(job.id).state, 'complete', `run 1 failed: ${q.get(job.id).error}`)
+  assert.ok(obs1.some((o) => o.stage === 'discovery'), 'run 1 must run discovery on A')
+  assert.ok(obs1.some((o) => o.stage === 'entry'), 'run 1 must run entry on A')
+  const serverAHitsAfterRun1 = serverA.hits.length
+
+  // Run 2: Upgrade via adoptSelection to v3 dual-target switching ONLY fields -> B while keeping reasoning -> A!
+  // Verified legacy v2 alias lookup MUST reuse A's discovery answer with ZERO extra hits to serverA!
+  const snap1 = q.latest(job.id)!
+  const head1 = q.get(job.id)
+  const staged2 = q.stageSelection(job.id, head1.controlVersion, {
+    ...baseInputs,
+    selectionId: randomUUID(),
+    model: targetB.model,
+    target: targetB,
+    reasoningTarget: targetA,
+    replayKeyVersion: 3,
+  })
+  const adopted2 = q.adoptSelection(
+    job.id,
+    staged2.controlVersion,
+    staged2.selectionId,
+    snap1.snapshot.values.map((v) => v.id),
+  )
+  q.durableCommand(job.id, { id: randomUUID(), expectedVersion: adopted2.controlVersion, action: 'resume' })
+  const obs2 = await runSelection(q.claim(), source, cfgB, cfgA)
+  assert.equal(q.get(job.id).state, 'complete', `run 2 failed: ${q.get(job.id).error}`)
+  assert.ok(obs2.some((o) => o.role === 'fields' && o.model === 'model-b'), 'run 2 must run fields on B')
+  assert.equal(
+    obs2.some((o) => o.role === 'reasoning' || o.stage === 'discovery'),
+    false,
+    'run 2 MUST reuse legacy v2 reasoning/discovery answer on A!',
+  )
+  assert.equal(serverA.hits.length, serverAHitsAfterRun1, 'serverA must receive zero extra calls on unchanged reasoning role')
+
+  // Run 3: Pause a v3 dual-target (B / A) job right after 1 fields call completes, then resume as v3 shared-target
+  // (B / B, reasoningTarget omitted): unchanged fields answer on B MUST be reused while discovery re-runs on B!
+  const src3 = { ...source, id: randomUUID(), documentId: randomUUID() }
+  const job3 = q.admit('e2e-v3-dual-to-shared', {
+    ...baseInputs,
+    sourceRevisionId: src3.id,
+    selectionId: randomUUID(),
+    model: targetB.model,
+    target: targetB,
+    reasoningTarget: targetA,
+    replayKeyVersion: 3,
+  })
+  let fieldsCompleted = 0
+  let paused3 = false
+  await runSelection(q.claim(), src3, cfgB, cfgA, (role, _stage, handle) => {
+    if (role === 'fields') {
+      fieldsCompleted += 1
+      if (fieldsCompleted === 1 && !paused3) {
+        paused3 = true
+        q.command(job3.id, 'PAUSE')
+        handle.control('PAUSE')
+      }
+    }
+  })
+  assert.equal(q.get(job3.id).state, 'paused')
+  const obs3 = await (async () => {
+    const nextInputs = {
+      ...q.get(job3.id).inputs,
+      selectionId: randomUUID(),
+      replayKeyVersion: 3,
+    }
+    delete nextInputs.reasoningTarget
+    q.resume(job3.id, nextInputs, true)
+    return runSelection(q.claim(), src3, cfgB, cfgB)
+  })()
+  assert.equal(q.get(job3.id).state, 'complete', `run 3 failed: ${q.get(job3.id).error}`)
+  assert.ok(obs3.some((o) => o.stage === 'discovery' && o.model === 'model-b'), 'run 3 must re-run discovery on B')
+  // Only the remaining un-extracted fields calls (1 entry + 1 document = 2, NOT all 3) should run!
+  const fieldsCallsRun3 = obs3.filter((o) => o.stage !== 'discovery').length
+  assert.equal(fieldsCallsRun3, 2, `run 3 MUST reuse the 1 already-committed v3 fields answer on B (expected 2 remaining, got ${fieldsCallsRun3})`)
+})

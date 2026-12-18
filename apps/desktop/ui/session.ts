@@ -248,19 +248,29 @@ export function isCodexTargetUnavailable(data: DesktopWorkspaceState, target: Ta
 }
 
 /**
- * Resolves the effective target for a role following P1 fallback rules:
- * `schema → chat → extract`, `chat → extract`, `extract → undefined`.
- * Prefers server-computed `effectiveRoles` when present, falling back to `roles`.
+ * Resolves the effective target for a role following P1/P4 fallback rules:
+ * `schema → chat → fields/extract`, `chat → fields/extract`, `extract → fields/extract`.
+ * Prefers explicit role-specific `Target` objects in `data.roles` first so multiple models
+ * sharing the same connection ID never collide with `data.connections`'s single representative model;
+ * falls back to `effectiveRoles` lookup against `data.connections` only for legacy snapshots lacking
+ * route-specific target objects.
  */
 export function effectiveRoleTarget(data: DesktopWorkspaceState, role: Role): Target | undefined {
+  const extractTarget = data.roles.fields ?? data.roles.extract
+  if (role === 'extract') {
+    if (extractTarget) return extractTarget
+  } else if (role === 'chat') {
+    const explicit = data.roles.chat ?? extractTarget
+    if (explicit) return explicit
+  } else if (role === 'schema') {
+    const explicit = data.roles.schema ?? data.roles.chat ?? extractTarget
+    if (explicit) return explicit
+  }
   const effectiveId = data.effectiveRoles?.[role]
   if (effectiveId) {
     const matched = data.connections.find(t => t.id === effectiveId)
     if (matched) return matched
   }
-  if (data.roles[role]) return data.roles[role]
-  if (role === 'schema') return data.roles.chat ?? data.roles.extract
-  if (role === 'chat') return data.roles.extract
   return undefined
 }
 
@@ -269,13 +279,14 @@ export function roleFallbackSource(
   data: DesktopWorkspaceState,
   role: Role,
 ): { kind: 'chat' | 'extract' | 'none'; target?: Target } {
+  const extractTarget = data.roles.fields ?? data.roles.extract
   if (role === 'schema') {
     if (data.roles.chat) return { kind: 'chat', target: data.roles.chat }
-    if (data.roles.extract) return { kind: 'extract', target: data.roles.extract }
+    if (extractTarget) return { kind: 'extract', target: extractTarget }
     return { kind: 'none' }
   }
   if (role === 'chat') {
-    if (data.roles.extract) return { kind: 'extract', target: data.roles.extract }
+    if (extractTarget) return { kind: 'extract', target: extractTarget }
     return { kind: 'none' }
   }
   return { kind: 'none' }
@@ -346,6 +357,23 @@ export function extractDestinations(data: DesktopWorkspaceState): {
   const rawReasoning = reasoningDestination(data)
   const reasoning = rawReasoning && (!fields || !sameTarget(fields, rawReasoning)) ? rawReasoning : undefined
   return { fields, reasoning }
+}
+
+/**
+ * Reports whether an explicitly assigned distinct `reasoning` route is blocked by a missing
+ * session key or unavailable Codex runtime, so admission surfaces a clear reason instead of
+ * silently omitting `reasoningTarget`.
+ */
+export function blockedReasoningDestinationReason(
+  data: DesktopWorkspaceState,
+): 'codex' | 'session' | null {
+  const fields = data.roles.fields ?? data.roles.extract
+  const reasoning = data.roles.reasoning
+  if (!reasoning || reasoning.credential === 'forgotten') return null
+  if (fields && sameTarget(fields, reasoning)) return null
+  if (isCodexTargetUnavailable(data, reasoning)) return 'codex'
+  if (data.sessionMissing.includes(reasoning.id)) return 'session'
+  return null
 }
 
 /** Stable `document.id` for a project source entry (falls back gracefully before Wave 2 adds `documentId`). */

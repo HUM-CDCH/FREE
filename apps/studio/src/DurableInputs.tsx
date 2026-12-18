@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { canonicalExtractionSettings, canonicalUnified } from 'extraction/extraction-method'
+import {
+  canonicalExtractionSettings,
+  canonicalUnified,
+  UNIFIED_CATALOG_DEFAULTS,
+  UNIFIED_CATALOG_DEFAULTS_VERSION,
+} from 'extraction/extraction-method'
 import type { DurableRead } from 'extraction/durable-types'
 import type { ExtractionAttempt, ExtractionModelListing } from '../shared/extraction.contract'
 import type { ModelConfig } from '../shared/modelConfig.contract'
@@ -12,6 +17,43 @@ import { useProviderConfigDraft } from './providerConfig/useProviderConfigDraft'
 import Button from './ui/Button'
 
 const noProbe=()=>{}
+
+const MAX_CATALOG_STAGE_RESERVE = Math.max(
+  ...Object.values(UNIFIED_CATALOG_DEFAULTS[UNIFIED_CATALOG_DEFAULTS_VERSION].reserves),
+)
+
+type SelectionTargetMeta = {
+  id?: string
+  model?: string
+  provider?: string
+  baseUrl?: string
+  contextTokens?: number
+  maxTokens?: number
+}
+
+function keyOfSelectionTarget(target: SelectionTargetMeta | null | undefined): string {
+  if (!target?.id) return ''
+  return target.model ? `${target.id}::${target.model}` : target.id
+}
+
+function limitsFromTargetMeta(target: SelectionTargetMeta | null | undefined): { contextTokens: number; maxTokens: number } | null {
+  return typeof target?.contextTokens === 'number' && typeof target?.maxTokens === 'number'
+    ? { contextTokens: target.contextTokens, maxTokens: target.maxTokens }
+    : null
+}
+
+function combineTargetLimits(
+  first: { contextTokens: number; maxTokens: number } | null,
+  second: { contextTokens: number; maxTokens: number } | null,
+): { contextTokens: number; maxTokens: number } | null {
+  if (first && second) {
+    return {
+      contextTokens: Math.min(first.contextTokens, second.contextTokens),
+      maxTokens: Math.min(first.maxTokens, second.maxTokens),
+    }
+  }
+  return first ?? second
+}
 
 function parseOptionalPositiveInt(raw: string): { valid: boolean; value: number | null } {
   const trimmed = raw.trim()
@@ -47,12 +89,17 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
   const selection=baseline.read.pendingSelection??baseline.read.selection
   const used=selection.method
   const resolvedMeta=(selection.resolved??{}) as { startPage?: number | null; catalogConcurrency?: number | null }
-  const selectionTarget=(selection as {
-    target?: { id?: string; model?: string; provider?: string; baseUrl?: string; contextTokens?: number; maxTokens?: number } | null
-  }).target ?? null
-  const initialTargetId=typeof selectionTarget?.id==='string'?selectionTarget.id:''
+  const selectionTarget=(selection as { target?: SelectionTargetMeta | null }).target ?? null
+  const selectionReasoningTarget=(selection as { reasoningTarget?: SelectionTargetMeta | null }).reasoningTarget ?? null
+  const initialTargetId=keyOfSelectionTarget(selectionTarget)
+  const rawInitialReasoningId=keyOfSelectionTarget(selectionReasoningTarget)
+  const initialReasoningTargetId=
+    rawInitialReasoningId && rawInitialReasoningId !== initialTargetId
+      ? rawInitialReasoningId
+      : ''
   const [schemaId,setSchemaId]=useState<string>(selection.schemaRevisionId)
   const [targetId,setTargetId]=useState<string>(initialTargetId)
+  const [reasoningTargetId,setReasoningTargetId]=useState<string>(initialReasoningTargetId)
   const [startPageText,setStartPageText]=useState<string>(() => resolvedMeta.startPage != null ? String(resolvedMeta.startPage) : '')
   const [concurrencyText,setConcurrencyText]=useState<string>(() => resolvedMeta.catalogConcurrency != null ? String(resolvedMeta.catalogConcurrency) : '')
   const [listing,setListing]=useState<ExtractionModelListing|null>(null)
@@ -69,9 +116,10 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
     editor.initialize(config)
     setSchemaId(selection.schemaRevisionId)
     setTargetId(initialTargetId)
+    setReasoningTargetId(initialReasoningTargetId)
     setStartPageText(resolvedMeta.startPage != null ? String(resolvedMeta.startPage) : '')
     setConcurrencyText(resolvedMeta.catalogConcurrency != null ? String(resolvedMeta.catalogConcurrency) : '')
-  },[baseline,selection.schemaRevisionId,initialTargetId,used.models,used.settings,resolvedMeta.startPage,resolvedMeta.catalogConcurrency,attempt.strategy,editor])
+  },[baseline,selection.schemaRevisionId,initialTargetId,initialReasoningTargetId,used.models,used.settings,resolvedMeta.startPage,resolvedMeta.catalogConcurrency,attempt.strategy,editor])
   useEffect(()=> {
     const controller=new AbortController()
     void api.readExtractionModels(controller.signal).then(next=>{if(!controller.signal.aborted)setListing(next)})
@@ -87,11 +135,22 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
   const effectiveTargetForLimits = localSelectionControls
     ? (targetId || listing?.defaults.fields || initialTargetId || null)
     : null
-  const activeTargetLimits = localSelectionControls
+  const effectiveReasoningForLimits = localSelectionControls
+    ? (reasoningTargetId && reasoningTargetId !== effectiveTargetForLimits ? reasoningTargetId : null)
+    : null
+  const fieldsLimits = localSelectionControls
     ? (api.getTargetLimits?.(effectiveTargetForLimits)
-      ?? (typeof selectionTarget?.contextTokens === 'number' && typeof selectionTarget?.maxTokens === 'number'
-        ? { contextTokens: selectionTarget.contextTokens, maxTokens: selectionTarget.maxTokens }
-        : null))
+      ?? (effectiveTargetForLimits === initialTargetId ? limitsFromTargetMeta(selectionTarget) : null))
+    : null
+  const reasoningLimits = localSelectionControls && effectiveReasoningForLimits
+    ? (api.getTargetLimits?.(effectiveReasoningForLimits)
+      ?? (effectiveReasoningForLimits === initialReasoningTargetId ? limitsFromTargetMeta(selectionReasoningTarget) : null))
+    : null
+  const activeTargetLimits = localSelectionControls
+    ? combineTargetLimits(
+        fieldsLimits ?? limitsFromTargetMeta(selectionTarget),
+        reasoningLimits,
+      )
     : null
   const catalogBudgetIssues: string[] = []
   if (localSelectionControls && attempt.strategy === 'CATALOG' && editor.draft && activeTargetLimits) {
@@ -103,7 +162,12 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
         `Reply budget (${outputTokens.toLocaleString('en-US')}) exceeds this connection’s maximum of ${activeTargetLimits.maxTokens.toLocaleString('en-US')} tokens.`,
       )
     }
-    const effectiveOutput = outputTokens ?? activeTargetLimits.maxTokens
+    const effectiveOutput = outputTokens ?? MAX_CATALOG_STAGE_RESERVE
+    if (effectiveOutput >= activeTargetLimits.contextTokens) {
+      catalogBudgetIssues.push(
+        `Reply budget (${effectiveOutput.toLocaleString('en-US')}) must be smaller than this connection’s context limit of ${activeTargetLimits.contextTokens.toLocaleString('en-US')} tokens.`,
+      )
+    }
     if (inputTokens !== undefined && inputTokens + effectiveOutput > activeTargetLimits.contextTokens) {
       catalogBudgetIssues.push(
         `Input + reply budget (${(inputTokens + effectiveOutput).toLocaleString('en-US')}) exceeds this connection’s context limit of ${activeTargetLimits.contextTokens.toLocaleString('en-US')} tokens.`,
@@ -135,12 +199,15 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
     try {
       const method=resolvedExtractionMethod(editor.draft.extractionModels,editor.draft.extractionSettings,attempt.strategy,used.settings)
       const effectiveTargetId=localSelectionControls && listing ? (targetId || listing.defaults.fields || '') : ''
+      const targetChanged = localSelectionControls && Boolean(effectiveTargetId) && effectiveTargetId !== initialTargetId
+      const reasoningChanged = localSelectionControls && reasoningTargetId !== initialReasoningTargetId
       await api.saveSelection(attempt.extractionId,{
         expectedVersion:baseline.controlVersion,
         schemaRevisionId:schemaId,
         method,
-        ...(localSelectionControls && effectiveTargetId && effectiveTargetId !== initialTargetId
-          ? { targetId: effectiveTargetId }
+        ...(targetChanged ? { targetId: effectiveTargetId } : {}),
+        ...(reasoningChanged
+          ? { reasoningTargetId: reasoningTargetId ? reasoningTargetId : null }
           : {}),
         ...(localSelectionControls && attempt.strategy==='CATALOG'
           ? {
@@ -162,17 +229,31 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
       </select></label>
       {editor.draft&&editor.saved&&<>
         {showModelPickers && (localSelectionControls && listing !== null ? (
-          <label className="block text-secondary">Extraction model
-            <ListingPicker ariaLabel="Extraction model" group="Saved model connections" value={targetId}
-              defaultKey={listing.defaults.fields}
-              choices={[
-                ...listing.models.map(model=>({key:model.key,name:model.repo,serving:model.serving})),
-                ...(initialTargetId && !listing.models.some(model=>model.key===initialTargetId)
-                  ? [{key:initialTargetId,name:selectionTarget?.model?`${selectionTarget.model} (current run)`:initialTargetId,serving:true}]
-                  : []),
-              ]}
-              unserved="Unavailable" onChange={(key:string)=>setTargetId(key)}/>
-          </label>
+          <div className="space-y-2.5">
+            <label className="block text-secondary">Field values model
+              <ListingPicker ariaLabel="Field values model" group="Saved model connections" value={targetId}
+                defaultKey={listing.defaults.fields}
+                choices={[
+                  ...listing.models.map(model=>({key:model.key,name:model.repo,serving:model.serving})),
+                  ...(initialTargetId && !listing.models.some(model=>model.key===initialTargetId)
+                    ? [{key:initialTargetId,name:selectionTarget?.model?`${selectionTarget.model} (current run)`:initialTargetId,serving:true}]
+                    : []),
+                ]}
+                unserved="Unavailable" onChange={(key:string)=>setTargetId(key)}/>
+            </label>
+            <label className="block text-secondary">Reasoning model
+              <ListingPicker ariaLabel="Reasoning model" group="Saved model connections" value={reasoningTargetId}
+                defaultKey={effectiveTargetForLimits ?? listing.defaults.fields}
+                resetLabel="Follow field values model"
+                choices={[
+                  ...listing.models.map(model=>({key:model.key,name:model.repo,serving:model.serving})),
+                  ...(initialReasoningTargetId && !listing.models.some(model=>model.key===initialReasoningTargetId)
+                    ? [{key:initialReasoningTargetId,name:selectionReasoningTarget?.model?`${selectionReasoningTarget.model} (current run)`:initialReasoningTargetId,serving:true}]
+                    : []),
+                ]}
+                unserved="Unavailable" onChange={(key:string)=>setReasoningTargetId(key)}/>
+            </label>
+          </div>
         ) : (['fields','reasoning'] as const).map(role=><label key={role} className="block text-secondary">{role==='fields'?'Field values model':'Reasoning model'}
           <ListingPicker ariaLabel={role==='fields'?'Field values model':'Reasoning model'} group="Models this deployment runs" value={editor.draft!.extractionModels[role]??''}
             defaultKey={listing?.defaults[role]} choices={listing?.models.filter(model=>model.roles.includes(role)).map(model=>({key:model.key,name:model.repo,serving:model.serving}))??null}

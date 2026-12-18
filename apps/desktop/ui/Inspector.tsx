@@ -68,8 +68,10 @@ import Review, {
 } from './Review.tsx'
 import {
   assignedTarget,
+  blockedReasoningDestinationReason,
   destination,
   explainDesktopError,
+  extractDestinations,
   hasOpenJob,
   isCodexTargetUnavailable,
   jobControls,
@@ -826,6 +828,7 @@ export type InspectorProps = {
     origin?: InspectorNavLocation,
     extractToken?: string,
     expectedTarget?: Target,
+    expectedReasoningTarget?: Target | null,
   ) => Promise<string | undefined>
   onControl: (job: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop') => Promise<boolean | void>
   onPinRestartJob?: (jobId: string | null) => void
@@ -1329,12 +1332,21 @@ export default function Inspector({
   async function runSingleExtraction(extractToken?: string) {
     onPinRestartJob?.(null)
     if (readOnly || latestActive || savingForRunRef.current || schema.hydration().status !== 'idle') return
-    const initiatingExtractTarget = destination(dataRef.current, 'extract')
+    const { fields: initiatingExtractTarget, reasoning: initiatingReasoningTarget } = extractDestinations(dataRef.current)
     if (!initiatingExtractTarget) {
       setActionError(
-        isCodexTargetUnavailable(data, data.roles.extract)
+        isCodexTargetUnavailable(data, data.roles.fields ?? data.roles.extract)
           ? 'Install or repair Codex CLI in Configure models.'
           : 'Configure an extraction model first.',
+      )
+      return
+    }
+    const blockedReasoning = blockedReasoningDestinationReason(dataRef.current)
+    if (blockedReasoning) {
+      setActionError(
+        blockedReasoning === 'codex'
+          ? 'Install or repair Codex CLI in Configure models for the reasoning model.'
+          : 'Restore the missing session key for the reasoning model in Configure models.',
       )
       return
     }
@@ -1363,6 +1375,7 @@ export default function Inspector({
         startNav,
         extractToken,
         initiatingExtractTarget,
+        initiatingReasoningTarget ?? null,
       )
       if (admittedJobId && !data.jobs.some(j => j.id === admittedJobId)) {
         keepReviewLocked = true
@@ -1382,9 +1395,18 @@ export default function Inspector({
 
   async function startProjectExtractions(kind: 'pilot' | 'batch', documentIds: readonly string[], extractToken?: string) {
     if (readOnly || projectBusy || schema.hydration().status !== 'idle') return
-    const initiatingExtractTarget = destination(dataRef.current, 'extract')
+    const { fields: initiatingExtractTarget, reasoning: initiatingReasoningTarget } = extractDestinations(dataRef.current)
     if (!initiatingExtractTarget) {
       setProjectError('Configure an extraction model first.')
+      return
+    }
+    const blockedReasoning = blockedReasoningDestinationReason(dataRef.current)
+    if (blockedReasoning) {
+      setProjectError(
+        blockedReasoning === 'codex'
+          ? 'Install or repair Codex CLI in Configure models for the reasoning model.'
+          : 'Restore the missing session key for the reasoning model in Configure models.',
+      )
       return
     }
     const startNav = getNavLocation?.()
@@ -1418,6 +1440,7 @@ export default function Inspector({
         startNav,
         extractToken,
         initiatingExtractTarget,
+        initiatingReasoningTarget ?? null,
       )
       if (includesActiveDoc && admittedJobId && !data.jobs.some(j => j.id === admittedJobId)) {
         keepReviewLocked = true

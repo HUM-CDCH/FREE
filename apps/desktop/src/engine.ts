@@ -19,11 +19,22 @@ import { fingerprint } from './queue.ts'
 import { z } from 'zod'
 import type { DurableCommandInput, DurableCommandResult, Job, Queue } from './queue.ts'
 import type { Library, Source } from './library.ts'
-import { pinnedTarget as target, type ClaudeAccountPin, type CodexAccountPin, type ModelConfig, type Target } from './connections.ts'
+import {
+  credentialFingerprint,
+  normalizeLegacyTarget,
+  pinnedTarget as target,
+  type ClaudeAccountPin,
+  type CodexAccountPin,
+  type ModelConfig,
+  type Target,
+} from './connections.ts'
 
 export type AdmissionPin = {
   initialConfig?: ModelConfig
   reasoningConfig?: ModelConfig
+  initialFingerprint?: string
+  reasoningFingerprint?: string
+  invalidated?: boolean
   readonly codexAuthEpoch: number
   readonly codexAccountPin: CodexAccountPin
   readonly claudeAuthEpoch: number
@@ -121,6 +132,24 @@ function effectiveTargetBounds(
   }
 }
 
+export type BatchTargetDigestIdentity = {
+  id: string
+  provider: string
+  model: string
+  baseUrl: string
+  credential: string
+}
+
+function batchTargetDigestPart(t: BatchTargetDigestIdentity) {
+  return {
+    id: t.id,
+    provider: t.provider === 'codex' ? 'codex-cli' : t.provider,
+    model: t.model,
+    baseUrl: t.baseUrl,
+    credential: t.credential,
+  }
+}
+
 export function computeBatchSelectionDigest(params: {
   projectId: string
   schemaRevisionId: string
@@ -128,6 +157,8 @@ export function computeBatchSelectionDigest(params: {
   sourceRevisionIds: readonly string[]
   options: unknown
   targetId: string
+  target?: BatchTargetDigestIdentity
+  reasoningTarget?: BatchTargetDigestIdentity | null
   reasoningTargetId?: string | null
   reasoningModel?: string | null
   startPage: number | null
@@ -140,7 +171,12 @@ export function computeBatchSelectionDigest(params: {
     sourceRevisionIds: [...params.sourceRevisionIds].sort(),
     options: params.options,
     targetId: params.targetId,
-    ...(params.reasoningTargetId ? { reasoningTargetId: params.reasoningTargetId, reasoningModel: params.reasoningModel ?? null } : {}),
+    ...(params.target ? { target: batchTargetDigestPart(params.target) } : {}),
+    ...(params.reasoningTarget
+      ? { reasoningTarget: batchTargetDigestPart(params.reasoningTarget) }
+      : params.reasoningTargetId
+        ? { reasoningTargetId: params.reasoningTargetId, reasoningModel: params.reasoningModel ?? null }
+        : {}),
     startPage: params.startPage,
     catalogConcurrency: params.catalogConcurrency,
   })
@@ -283,8 +319,8 @@ export class Engine {
     const reasoningConfig =
       rSnap && reasoningPinned && (reasoningPinned.credential === 'none' || rSnap.apiKey !== undefined) ? rSnap : undefined
     return {
-      ...(initialConfig ? { initialConfig } : {}),
-      ...(reasoningConfig ? { reasoningConfig } : {}),
+      ...(initialConfig ? { initialConfig, initialFingerprint: credentialFingerprint(initialConfig) } : {}),
+      ...(reasoningConfig ? { reasoningConfig, reasoningFingerprint: credentialFingerprint(reasoningConfig) } : {}),
       codexAuthEpoch: this.getCodexAuthEpoch?.() ?? 0,
       codexAccountPin: codexAccountFingerprint ? { fingerprint: codexAccountFingerprint } : {},
       claudeAuthEpoch: this.getClaudeAuthEpoch?.() ?? 0,
@@ -301,6 +337,30 @@ export class Engine {
     }
   }
 
+  /**
+   * Marks admission pins for queued/running jobs referencing `connectionId` as invalidated
+   * WITHOUT deleting the pin entry (P4-2), so replacing an active connection's credential or URL
+   * can NEVER silently transfer queued jobs to the replacement account or drop the peer role's pins.
+   * Terminal/non-active pins are pruned immediately.
+   */
+  invalidateConnectionPins(connectionId: string) {
+    for (const [id, pin] of this.admissionPins.entries()) {
+      const row = this.q.db.prepare(
+        "SELECT j.state, json_extract(s.inputs, '$.target.id') AS targetId, json_extract(s.inputs, '$.reasoningTarget.id') AS reasoningTargetId FROM job j LEFT JOIN selection s ON s.job=j.id AND s.id=j.selection WHERE j.id=?",
+      ).get(id)
+      if (!row || (row.state !== 'queued' && row.state !== 'running')) {
+        this.admissionPins.delete(id)
+      } else if (row.targetId === connectionId || row.reasoningTargetId === connectionId) {
+        // Mutate in place so BOTH already-running workers (holding this reference) and queued jobs
+        // immediately observe `invalidated = true`, while dropping raw key copies from memory.
+        pin.invalidated = true
+        delete pin.initialConfig
+        delete pin.reasoningConfig
+      }
+    }
+  }
+
+  /** Removes pins for a forgotten/removed connection (whose DB state is already revoked/forgotten). */
   evictConnectionPins(connectionId: string) {
     for (const id of this.admissionPins.keys()) {
       const row = this.q.db.prepare(
@@ -363,7 +423,9 @@ export class Engine {
         ? buildValidatedOptions(strategy, undefined, checked.data.methodSettings, startPage, bounds)
         : options(strategy, startPage)
     const batchConcurrency = strategy === 'CATALOG' ? checked.data.catalogConcurrency : 1
-    const replayKeyVersion = distinctReasoning ? 3 : 2
+    // Always stamp replayKeyVersion 3 on all new selections (shared and dual) so switching
+    // between shared and distinct role targets never invalidates the untouched role (P4-16).
+    const replayKeyVersion = 3
     const inputs = sourceIds.map(sourceRevisionId => {
       const source = current.get(sourceRevisionId)
       if (!source) throw Error('source_missing')
@@ -393,7 +455,8 @@ export class Engine {
           sourceRevisionIds: sourceIds,
           options: batchOptions,
           targetId: target.id,
-          ...(distinctReasoning ? { reasoningTargetId: distinctReasoning.id, reasoningModel: distinctReasoning.model } : {}),
+          target,
+          ...(distinctReasoning ? { reasoningTarget: distinctReasoning } : {}),
           startPage,
           catalogConcurrency: batchConcurrency,
         })
@@ -414,7 +477,7 @@ export class Engine {
       return created
     })
     this.pruneAdmissionPins()
-    const pin = this.buildAdmissionPin(
+    const basePin = this.buildAdmissionPin(
       target,
       initialConfig,
       codexAccountFingerprint,
@@ -422,7 +485,7 @@ export class Engine {
       reasoningConfig,
       claudeAccountFingerprint,
     )
-    for (const job of jobs) this.admissionPins.set(job.id, pin)
+    for (const job of jobs) this.admissionPins.set(job.id, basePin)
     this.schedule()
     return jobs
   }
@@ -463,7 +526,7 @@ export class Engine {
         ? input.reasoningTarget
         : undefined
     const mode = input.trial ? 'sample' : 'batch'
-    const replayKeyVersion = distinctReasoning ? 3 : 2
+    const replayKeyVersion = 3
     const jobs = this.q.write(() => {
       const placeholders = input.members.map(() => '?').join(',')
       const busy = this.q.db
@@ -522,7 +585,7 @@ export class Engine {
       return created
     })
     this.pruneAdmissionPins()
-    const pin = this.buildAdmissionPin(
+    const basePin = this.buildAdmissionPin(
       input.target,
       initialConfig,
       codexAccountFingerprint,
@@ -530,7 +593,7 @@ export class Engine {
       reasoningConfig,
       claudeAccountFingerprint,
     )
-    for (const job of jobs) this.admissionPins.set(job.id, pin)
+    for (const job of jobs) this.admissionPins.set(job.id, basePin)
     this.schedule()
     return jobs
   }
@@ -542,6 +605,7 @@ export class Engine {
     initialConfig?: ModelConfig,
     reasoningChange?: Target,
     reasoningConfig?: ModelConfig,
+    claudeAccountFingerprint?: string,
   ) {
     if (this.closing) throw Error('draining')
     if (confirmedUnknown !== true && this.q.unknown(id).length) throw Error('unknown_call')
@@ -549,22 +613,32 @@ export class Engine {
     const reasoningReplacement = target.optional().safeParse(reasoningChange)
     if (!replacement.success || !reasoningReplacement.success) throw Error('invalid_connection')
     const existing = this.q.get(id)
-    const nextFields = replacement.data ?? target.safeParse(existing.inputs.target).data
+    const nextFields = replacement.data ?? normalizeLegacyTarget(existing.inputs.target)
     const nextReasoningRaw =
       reasoningReplacement.data ??
-      (replacement.data ? undefined : target.safeParse(existing.inputs.reasoningTarget).data)
+      (replacement.data ? undefined : normalizeLegacyTarget(existing.inputs.reasoningTarget))
     const distinctReasoning =
       nextReasoningRaw && nextFields && !isDeepStrictEqual(nextReasoningRaw, nextFields)
         ? nextReasoningRaw
         : undefined
     const hasReplacement = Boolean(replacement.data || reasoningReplacement.data)
     if (hasReplacement && nextFields) {
+      // Validate existing options against replacement target bounds BEFORE committing resume or clearing unknown calls (P4-17).
+      const strategy = existing.inputs.strategy === 'CATALOG' ? 'CATALOG' : 'ARTICLE'
+      const bounds = effectiveTargetBounds(nextFields, distinctReasoning)
+      if (
+        existing.inputs.options !== undefined
+          ? !supportedOptions(strategy, existing.inputs.options, bounds)
+          : strategy === 'CATALOG' && bounds.contextTokens <= MAX_CATALOG_STAGE_RESERVE
+      ) {
+        throw Error('selection_invalid')
+      }
       const nextInputs = {
         ...existing.inputs,
         target: nextFields,
         model: nextFields.model,
         selectionId: randomUUID(),
-        replayKeyVersion: distinctReasoning ? 3 : (existing.inputs.replayKeyVersion ?? 2),
+        replayKeyVersion: 3,
       } as typeof existing.inputs
       if (distinctReasoning) nextInputs.reasoningTarget = distinctReasoning
       else delete nextInputs.reasoningTarget
@@ -575,7 +649,14 @@ export class Engine {
     this.pruneAdmissionPins()
     this.admissionPins.set(
       id,
-      this.buildAdmissionPin(nextFields, initialConfig, undefined, distinctReasoning, reasoningConfig),
+      this.buildAdmissionPin(
+        nextFields,
+        initialConfig,
+        undefined,
+        distinctReasoning,
+        reasoningConfig,
+        claudeAccountFingerprint,
+      ),
     )
     this.schedule()
   }
@@ -599,6 +680,7 @@ export class Engine {
       initialConfig?: ModelConfig
       reasoningTarget?: Target
       reasoningConfig?: ModelConfig
+      claudeAccountFingerprint?: string
     },
   ): DurableCommandResult {
     if (this.closing && (cmd.action === 'resume' || cmd.action === 'retry')) throw Error('draining')
@@ -613,15 +695,22 @@ export class Engine {
       if (outcome.schedule) {
         this.pruneAdmissionPins()
         const head = this.q.get(id)
-        const effectiveTarget = opts?.effectiveTarget ?? target.safeParse(head.inputs.target).data
-        const effectiveReasoning = opts?.reasoningTarget ?? target.safeParse(head.inputs.reasoningTarget).data
+        const effectiveTarget = opts?.effectiveTarget ?? normalizeLegacyTarget(head.inputs.target)
+        const effectiveReasoning = opts?.reasoningTarget ?? normalizeLegacyTarget(head.inputs.reasoningTarget)
         const distinctReasoning =
           effectiveReasoning && effectiveTarget && !isDeepStrictEqual(effectiveReasoning, effectiveTarget)
             ? effectiveReasoning
             : undefined
         this.admissionPins.set(
           id,
-          this.buildAdmissionPin(effectiveTarget, opts?.initialConfig, undefined, distinctReasoning, opts?.reasoningConfig),
+          this.buildAdmissionPin(
+            effectiveTarget,
+            opts?.initialConfig,
+            undefined,
+            distinctReasoning,
+            opts?.reasoningConfig,
+            opts?.claudeAccountFingerprint,
+          ),
         )
         this.schedule()
       } else {
@@ -640,7 +729,7 @@ export class Engine {
       expectedVersion: number
       schemaRevisionId: string
       target?: Target
-      reasoningTarget?: Target
+      reasoningTarget?: Target | null
       methodSettings?: unknown
       startPage?: number | null
       catalogConcurrency?: number
@@ -663,10 +752,17 @@ export class Engine {
     const schema = validateExecutableDefinition(revision.definition)
     const strategy = strategyOf(schema.recordScope)
     if (strategy !== existing.inputs.strategy) throw Error('selection_invalid')
-    const effectiveTarget = input.target ?? target.parse(existing.inputs.target)
+    const existingTarget = normalizeLegacyTarget(existing.inputs.target)
+    if (!input.target && !existingTarget) throw Error('selection_invalid')
+    const effectiveTarget = input.target ?? existingTarget!
+    // Preserve existing reasoningTarget when input.reasoningTarget is omitted (undefined),
+    // explicitly follow fields when input.reasoningTarget === null, or adopt explicit target (P4-9).
     const rawReasoning =
-      input.reasoningTarget ??
-      (input.target ? undefined : target.safeParse(existing.inputs.reasoningTarget).data)
+      input.reasoningTarget === null
+        ? undefined
+        : input.reasoningTarget !== undefined
+          ? input.reasoningTarget
+          : normalizeLegacyTarget(existing.inputs.reasoningTarget)
     const distinctReasoning =
       rawReasoning && !isDeepStrictEqual(rawReasoning, effectiveTarget) ? rawReasoning : undefined
     const nextStartPage =
@@ -695,7 +791,8 @@ export class Engine {
       model: effectiveTarget.model,
       options: nextOptions,
       catalogConcurrency: nextConcurrency,
-      replayKeyVersion: distinctReasoning ? 3 : 2,
+      // Always retain replayKeyVersion 3 across all Change inputs edits (P4-9, P4-16).
+      replayKeyVersion: 3,
       ...(nextStartPage !== null ? { startPage: nextStartPage } : {}),
     } as typeof existing.inputs
     if (distinctReasoning) nextInputs.reasoningTarget = distinctReasoning
@@ -746,8 +843,8 @@ export class Engine {
       }
       const schema = this.library.schema(inputs.schemaRevisionId)
       const currentSchema = parseSavedSchemaDefinition(schema.definition)
-      const targetPin = target.safeParse(inputs.target).data
-      const reasoningPin = inputs.reasoningTarget !== undefined ? target.safeParse(inputs.reasoningTarget).data : undefined
+      const targetPin = normalizeLegacyTarget(inputs.target)
+      const reasoningPin = inputs.reasoningTarget !== undefined ? normalizeLegacyTarget(inputs.reasoningTarget) : undefined
       const pinBounds = targetPin ? effectiveTargetBounds(targetPin, reasoningPin) : undefined
       if (source.generation !== inputs.generation || source.sha256 !== inputs.sourceSha256 ||
           source.digest !== inputs.sourceDigest || source.projectId !== inputs.projectId ||
@@ -755,8 +852,11 @@ export class Engine {
           !currentSchema.recordScope || !supportedOptions(strategyOf(currentSchema.recordScope), inputs.options, pinBounds)) return
       error = 'provider_unavailable'
       const admissionPin = this.admissionPins.get(job.id)
-      const targetProvider = (inputs.target as { provider?: unknown } | undefined)?.provider
-      const reasoningProvider = (inputs.reasoningTarget as { provider?: unknown } | undefined)?.provider
+      if (admissionPin?.invalidated) {
+        throw Error('connection_changed')
+      }
+      const targetProvider = targetPin?.provider
+      const reasoningProvider = reasoningPin?.provider
       if (
         (targetProvider === 'codex-cli' || reasoningProvider === 'codex-cli') &&
         admissionPin &&

@@ -247,6 +247,87 @@ def _replay_binding(inputs: dict, source_digest: str, role: str | None = None) -
     return digest([reduced, source_digest, {"fields": fields_norm, "reasoning": reasoning_norm}])
 
 
+def _legacy_v2_replay_bindings(inputs: dict, source_digest: str, role: str) -> tuple[str, ...]:
+    """Compute verified legacy v2 binding digest(s) that a single-target v2 job for `role` would have produced."""
+    version = inputs.get("replayKeyVersion")
+    if type(version) is not int or version != 3:
+        return ()
+    if role not in ("fields", "reasoning"):
+        raise ValueError("unsupported_reader")
+    raw_fields = inputs.get("target")
+    if not isinstance(raw_fields, dict):
+        raise ValueError("invalid_budget")
+    fields_spec = _resolve_target_spec(
+        raw_fields,
+        fallback_model=inputs.get("model"),
+        fallback_context=inputs.get("contextTokens"),
+        fallback_max=inputs.get("maxTokens"),
+    )
+    fields_norm = _normalize_binding_target(
+        raw_fields,
+        fallback_model=fields_spec["model"],
+        fallback_context=fields_spec["contextTokens"],
+        fallback_max=fields_spec["maxTokens"],
+    )
+    raw_reasoning = inputs.get("reasoningTarget")
+    if role == "fields" or raw_reasoning is None:
+        raw_target = raw_fields
+        spec = fields_spec
+        norm_target = fields_norm
+    elif isinstance(raw_reasoning, dict):
+        raw_target = raw_reasoning
+        spec = _resolve_target_spec(raw_reasoning)
+        norm_target = _normalize_binding_target(raw_reasoning)
+    else:
+        raise ValueError("invalid_budget")
+
+    base_reduced = {k: v for k, v in inputs.items() if k not in _V3_EXCLUDED_BINDING_KEYS}
+    if isinstance(base_reduced.get("options"), dict) and "start_page" in base_reduced["options"]:
+        base_reduced["options"] = {k: v for k, v in base_reduced["options"].items() if k != "start_page"}
+    base_reduced["replayKeyVersion"] = 2
+
+    target_variants: list[dict] = [dict(raw_target)]
+    if norm_target not in target_variants:
+        target_variants.append(norm_target)
+    if role == "reasoning" and raw_reasoning is not None and norm_target == fields_norm:
+        raw_fields_copy = dict(raw_fields)
+        if raw_fields_copy not in target_variants:
+            target_variants.append(raw_fields_copy)
+
+    prefer_top_budget = "maxTokens" in inputs or "contextTokens" in inputs
+    bindings: list[str] = []
+    for target_variant in target_variants:
+        # Canonical v2 shape produced by `reader.py __main__` (which copies target's
+        # `maxTokens`/`contextTokens` to top-level `inputs`) and direct fixtures with top-level budget.
+        with_top = {
+            **base_reduced,
+            "target": target_variant,
+            "model": spec["model"],
+            "maxTokens": spec["maxTokens"],
+            "contextTokens": spec["contextTokens"],
+        }
+        d_with_top = digest([with_top, source_digest])
+        # Direct `step()` legacy v2 shape without top-level `maxTokens`/`contextTokens`, allowed only
+        # when `target_variant` itself binds `model`, `maxTokens`, and `contextTokens`.
+        d_without_top: str | None = None
+        if (
+            "model" in target_variant
+            and "maxTokens" in target_variant
+            and "contextTokens" in target_variant
+        ):
+            without_top = {
+                **base_reduced,
+                "target": target_variant,
+                "model": spec["model"],
+            }
+            d_without_top = digest([without_top, source_digest])
+        ordered = (d_with_top, d_without_top) if prefer_top_budget else (d_without_top, d_with_top)
+        for candidate in ordered:
+            if candidate is not None and candidate not in bindings:
+                bindings.append(candidate)
+    return tuple(bindings)
+
+
 class Publication:
     """The native retained producer writes into this round, never into the desktop archive."""
 
@@ -522,6 +603,18 @@ class Replay(CapturePlanner):
             "fields": _replay_binding(inputs, source_digest, role="fields"),
             "reasoning": _replay_binding(inputs, source_digest, role="reasoning"),
         }
+        if inputs.get("replayKeyVersion") == 3:
+            self._legacy_v2_alias_bindings = {
+                "fields": _legacy_v2_replay_bindings(inputs, source_digest, "fields"),
+                "reasoning": _legacy_v2_replay_bindings(inputs, source_digest, "reasoning"),
+            }
+            self.legacy_v2_bindings = {
+                "fields": self._legacy_v2_alias_bindings["fields"][0],
+                "reasoning": self._legacy_v2_alias_bindings["reasoning"][0],
+            }
+        else:
+            self._legacy_v2_alias_bindings = {"fields": (), "reasoning": ()}
+            self.legacy_v2_bindings = {}
         self.answered = answered
         # Never reuse truncated (`finish: "length"`) replies from prior selections:
         # unrecovered truncation eviction only clears the current selection's `answered` map.
@@ -689,6 +782,22 @@ class Replay(CapturePlanner):
             display_units = self.lease.reconcile_catalog_display_units(scopes)
         return super().plan_records(stage, scopes, partial=partial, display_units=display_units)
 
+    def _lookup_prior_answer(self, stage_role: str, unit_key: str, unit_id, source_only: bool, base_request: dict):
+        """Look up a non-truncated prior answer under primary v3/v2/v1 key first, then verified legacy v2 aliases."""
+        if not self.prior_answers:
+            return None
+        prior_reply = self.prior_answers.get(unit_key)
+        if prior_reply is not None and not (isinstance(prior_reply, dict) and prior_reply.get("finish") == "length"):
+            return prior_reply
+        for alias_binding in self._legacy_v2_alias_bindings.get(stage_role, ()):
+            alias_key = digest([alias_binding, unit_id, source_only, base_request])
+            if alias_key == unit_key:
+                continue
+            alias_reply = self.prior_answers.get(alias_key)
+            if alias_reply is not None and not (isinstance(alias_reply, dict) and alias_reply.get("finish") == "length"):
+                return alias_reply
+        return None
+
     def complete(self, chat, *, stage, record, system, user, schema, max_tokens=None, counter=None,
                  minimum_reply_tokens=None, unit=None, page=None, source_only=False):
         if stage not in ROLE:
@@ -712,18 +821,17 @@ class Replay(CapturePlanner):
         # Two-level unit -> finalized-request caching (`durable.py:279`):
         # unit_key identifies the unit BEFORE adding guidance, so later corrections never
         # invalidate already-answered calls.
-        unit_key = digest([self.bindings[stage_role], record if unit is None else unit, source_only, base_request])
+        unit_id = record if unit is None else unit
+        unit_key = digest([self.bindings[stage_role], unit_id, source_only, base_request])
         cached = self.unit_cache.get(unit_key)
         has_reply = False
         reply = None
         if unit_key in self.answered:
             reply = self.answered[unit_key]
             has_reply = True
-        elif unit_key in self.prior_answers and not self._bypasses_prior_answers(
-            stage=stage, record=record, unit=unit,
-        ):
-            prior_reply = self.prior_answers[unit_key]
-            if not (isinstance(prior_reply, dict) and prior_reply.get("finish") == "length"):
+        elif not self._bypasses_prior_answers(stage=stage, record=record, unit=unit):
+            prior_reply = self._lookup_prior_answer(stage_role, unit_key, unit_id, source_only, base_request)
+            if prior_reply is not None:
                 reply = prior_reply
                 has_reply = True
         if has_reply:

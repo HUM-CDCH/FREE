@@ -28,7 +28,7 @@ import {
 } from '../../studio/shared/batchExtraction.contract.ts'
 import { canCompareBatchMember, diffBatchExtractions } from '../../studio/shared/batchComparison.ts'
 import { schemaRevisionSchema, type SchemaRevision } from '../../studio/shared/schemaRevision.contract.ts'
-import type { ModelConfig, Target } from './connections.ts'
+import { normalizeLegacyTarget, type ModelConfig, type Target } from './connections.ts'
 import { validateExecutableDefinition, type DefinitionStore } from './definition.ts'
 import type { DurableStore } from './durable.ts'
 import { buildValidatedOptions, computeBatchSelectionDigest, type Engine } from './engine.ts'
@@ -566,12 +566,25 @@ export class BatchStore {
       sourceRevisionIds: resolvedMembers.map(m => m.sourceRevisionId),
       options: validatedOptions,
       targetId: input.target.id,
-      ...(distinctReasoning ? { reasoningTargetId: distinctReasoning.id, reasoningModel: distinctReasoning.model } : {}),
+      target: input.target,
+      ...(distinctReasoning ? { reasoningTarget: distinctReasoning } : {}),
       startPage,
       catalogConcurrency: effectiveConcurrency,
     })
 
     // Replay check BEFORE busy check so repeating an equal running selection replays cleanly.
+    // Always verify stored historical selection targets match the complete non-secret target pair (P4-10).
+    const sameBatchTarget = (a: Target | undefined, b: Target | undefined): boolean => {
+      if (!a && !b) return true
+      if (!a || !b) return false
+      return (
+        a.id === b.id &&
+        a.provider === b.provider &&
+        a.model === b.model &&
+        a.baseUrl === b.baseUrl &&
+        a.credential === b.credential
+      )
+    }
     if (!input.force) {
       const existing = this.q.db
         .prepare(
@@ -583,9 +596,24 @@ export class BatchStore {
       if (existing) {
         const replayed = this.readBatch(String(existing.id), input.projectId)
         const expectedDocs = new Set(input.sourceDocumentIds)
+        const membersTargetsMatch = replayed.members.every(m => {
+          try {
+            const j = this.q.get(m.extractionId)
+            const storedFields = normalizeLegacyTarget(j.inputs.target)
+            const storedReasoningRaw = normalizeLegacyTarget(j.inputs.reasoningTarget)
+            const storedReasoning =
+              storedReasoningRaw && storedFields && !sameBatchTarget(storedReasoningRaw, storedFields)
+                ? storedReasoningRaw
+                : undefined
+            return sameBatchTarget(storedFields, input.target) && sameBatchTarget(storedReasoning, distinctReasoning)
+          } catch {
+            return false
+          }
+        })
         if (
           replayed.members.length === expectedDocs.size &&
-          replayed.members.every(m => expectedDocs.has(m.sourceDocumentId))
+          replayed.members.every(m => expectedDocs.has(m.sourceDocumentId)) &&
+          membersTargetsMatch
         ) {
           return batchExtractionOpenResponseSchema.parse({
             batchExtraction: replayed,

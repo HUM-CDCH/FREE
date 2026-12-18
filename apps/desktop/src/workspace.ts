@@ -46,6 +46,7 @@ import {
   httpBaseUrl,
   isCliProvider,
   isValidModelId,
+  normalizeLegacyTarget,
   pinnedTarget,
   providerKindSchema,
   resolveModelLimits,
@@ -291,8 +292,8 @@ const durableSaveSelectionParams = z.strictObject({
   expectedVersion: revision,
   schemaRevisionId: uuid,
   method: z.unknown().optional(),
-  target: z.union([pinnedTarget, uuid]).optional(),
-  reasoningTarget: z.union([pinnedTarget, uuid]).optional(),
+  target: z.union([pinnedTarget, z.string().min(1)]).optional(),
+  reasoningTarget: z.union([pinnedTarget, z.string().min(1)]).nullable().optional(),
   startPage: version.nullish(),
   catalogConcurrency: z.int().min(1).max(4).optional(),
 })
@@ -501,6 +502,8 @@ export class Workspace {
       schemaConfig?: ModelConfig
       codexAuthEpoch?: number
       codexAccountFingerprint?: string
+      claudeAuthEpoch?: number
+      claudeAccountFingerprint?: string
       expiresAt: number
     }
   >()
@@ -511,6 +514,8 @@ export class Workspace {
       schemaConfig?: ModelConfig
       codexAuthEpoch?: number
       codexAccountFingerprint?: string
+      claudeAuthEpoch?: number
+      claudeAccountFingerprint?: string
       expiresAt: number
     }
   >()
@@ -521,6 +526,8 @@ export class Workspace {
       schemaConfig?: ModelConfig
       codexAuthEpoch?: number
       codexAccountFingerprint?: string
+      claudeAuthEpoch?: number
+      claudeAccountFingerprint?: string
       expiresAt: number
     }
   >()
@@ -531,6 +538,8 @@ export class Workspace {
       extractConfig?: ModelConfig
       codexAuthEpoch?: number
       codexAccountFingerprint?: string
+      claudeAuthEpoch?: number
+      claudeAccountFingerprint?: string
       expiresAt: number
     }
   >()
@@ -620,6 +629,7 @@ export class Workspace {
       snapshotConnection: (target) => this.connections.snapshotConfig(target),
       getCodexAuthEpoch: () => this.connections.getCodexAuthEpoch(),
       getClaudeAuthEpoch: () => this.connections.getClaudeAuthEpoch(),
+      resolveClaudeAccountFingerprint: (signal) => this.resolveClaudeAccountFingerprint(signal),
       containsActiveSecret: (text) => this.containsSensitiveAsync(text),
       containsAnySecretIn: (texts) => this.containsSensitiveInAsync(texts),
       mintCorrectionToken: (pin) => this.mintCorrectionPin(pin),
@@ -668,6 +678,40 @@ export class Workspace {
     this.clearPins()
   }
 
+  private onClaudeAuthMutated() {
+    this.connections.bumpClaudeAuthEpoch()
+    this.clearPins()
+  }
+
+  private observeClaudeAuthStatus(status: ClaudeAuthStatus): void {
+    const fp = status.state === 'authenticated' ? (status.accountFingerprint ?? null) : null
+    if (this.lastClaudeAccountFingerprint !== null && this.lastClaudeAccountFingerprint !== fp) {
+      this.onClaudeAuthMutated()
+    }
+    this.lastClaudeAccountFingerprint = fp
+  }
+
+  private async resolveClaudeAccountFingerprint(signal?: AbortSignal): Promise<string> {
+    const timeout = AbortSignal.timeout(15_000)
+    const signals = [timeout, ...(signal ? [signal] : []), ...(this.shutdown ? [this.shutdown] : [])]
+    const combined = AbortSignal.any(signals)
+    const status = await checkClaudeAuthStatus(combined, this.claudeExecutable)
+    this.observeClaudeAuthStatus(status)
+    if (status.state === 'not_installed') throw Error('claude_not_installed')
+    if (status.state === 'unauthenticated') throw Error('credential_rejected')
+    if (status.state !== 'authenticated' || !status.accountFingerprint) throw Error('provider_unavailable')
+    return status.accountFingerprint
+  }
+
+  private async tryResolveClaudeAccountFingerprint(signal?: AbortSignal): Promise<string | undefined> {
+    try {
+      return await this.resolveClaudeAccountFingerprint(signal)
+    } catch (error) {
+      if (signal?.aborted) throw error
+      return undefined
+    }
+  }
+
   private mintCorrectionPin(pin: CorrectionPin): string {
     const now = Date.now()
     this.pruneCorrectionPins(now)
@@ -684,6 +728,8 @@ export class Workspace {
       ...(pin.schemaConfig !== undefined ? { schemaConfig: { ...pin.schemaConfig } } : {}),
       ...(pin.codexAuthEpoch !== undefined ? { codexAuthEpoch: pin.codexAuthEpoch } : {}),
       ...(pin.codexAccountFingerprint !== undefined ? { codexAccountFingerprint: pin.codexAccountFingerprint } : {}),
+      ...(pin.claudeAuthEpoch !== undefined ? { claudeAuthEpoch: pin.claudeAuthEpoch } : {}),
+      ...(pin.claudeAccountFingerprint !== undefined ? { claudeAccountFingerprint: pin.claudeAccountFingerprint } : {}),
       expiresAt: now + CORRECTION_PIN_TTL_MS,
     })
     return token
@@ -712,6 +758,8 @@ export class Workspace {
       ...(pin.schemaConfig !== undefined ? { schemaConfig: { ...pin.schemaConfig } } : {}),
       ...(pin.codexAuthEpoch !== undefined ? { codexAuthEpoch: pin.codexAuthEpoch } : {}),
       ...(pin.codexAccountFingerprint !== undefined ? { codexAccountFingerprint: pin.codexAccountFingerprint } : {}),
+      ...(pin.claudeAuthEpoch !== undefined ? { claudeAuthEpoch: pin.claudeAuthEpoch } : {}),
+      ...(pin.claudeAccountFingerprint !== undefined ? { claudeAccountFingerprint: pin.claudeAccountFingerprint } : {}),
       expiresAt: now + CORRECTION_PIN_TTL_MS,
     })
     return token
@@ -740,6 +788,8 @@ export class Workspace {
       ...(pin.schemaConfig !== undefined ? { schemaConfig: { ...pin.schemaConfig } } : {}),
       ...(pin.codexAuthEpoch !== undefined ? { codexAuthEpoch: pin.codexAuthEpoch } : {}),
       ...(pin.codexAccountFingerprint !== undefined ? { codexAccountFingerprint: pin.codexAccountFingerprint } : {}),
+      ...(pin.claudeAuthEpoch !== undefined ? { claudeAuthEpoch: pin.claudeAuthEpoch } : {}),
+      ...(pin.claudeAccountFingerprint !== undefined ? { claudeAccountFingerprint: pin.claudeAccountFingerprint } : {}),
       expiresAt: now + CORRECTION_PIN_TTL_MS,
     })
     return token
@@ -768,6 +818,8 @@ export class Workspace {
       ...(pin.extractConfig !== undefined ? { extractConfig: { ...pin.extractConfig } } : {}),
       ...(pin.codexAuthEpoch !== undefined ? { codexAuthEpoch: pin.codexAuthEpoch } : {}),
       ...(pin.codexAccountFingerprint !== undefined ? { codexAccountFingerprint: pin.codexAccountFingerprint } : {}),
+      ...(pin.claudeAuthEpoch !== undefined ? { claudeAuthEpoch: pin.claudeAuthEpoch } : {}),
+      ...(pin.claudeAccountFingerprint !== undefined ? { claudeAccountFingerprint: pin.claudeAccountFingerprint } : {}),
       expiresAt: now + CORRECTION_PIN_TTL_MS,
     })
     return token
@@ -1029,6 +1081,8 @@ export class Workspace {
     if (!rawKey) return null
     const cached = this.hashedExtractionKeys.get(rawKey)
     if (cached) return cached
+    const dbl = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})::(.+)$/i.exec(rawKey)
+    if (dbl) return { connectionId: dbl[1]!.toLowerCase(), modelId: dbl[2]! }
     const m = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i.exec(rawKey)
     if (m) return { connectionId: m[1]!.toLowerCase(), modelId: m[2]! }
     return null
@@ -1174,7 +1228,13 @@ export class Workspace {
       FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection
       WHERE j.state IN ('running', 'queued')
     `).all()
-    return rows.some(row => row.provider === 'codex-cli' || row.reasoningProvider === 'codex-cli')
+    return rows.some(
+      row =>
+        row.provider === 'codex-cli' ||
+        row.provider === 'codex' ||
+        row.reasoningProvider === 'codex-cli' ||
+        row.reasoningProvider === 'codex',
+    )
   }
 
   private state(projectId?: string) {
@@ -1203,7 +1263,17 @@ export class Workspace {
       LEFT JOIN schema_revision sr ON sr.id=json_extract(s.inputs,'$.schemaRevisionId')
       LEFT JOIN extraction_schema es ON es.id=sr.extractionSchemaId
       WHERE j.project=? ORDER BY j.rowid DESC`).all(projectId)
-      .map(row => summary.parse({ ...row, reviewed: Boolean(row.reviewed), inputs: JSON.parse(String(row.inputs)) })) : []
+      .map(row => {
+        const rawInputs = JSON.parse(String(row.inputs)) as Record<string, unknown>
+        const normalizedTarget = normalizeLegacyTarget(rawInputs.target)
+        const normalizedReasoning = normalizeLegacyTarget(rawInputs.reasoningTarget)
+        const normalizedInputs = {
+          ...rawInputs,
+          ...(normalizedTarget ? { target: normalizedTarget } : {}),
+          ...(normalizedReasoning ? { reasoningTarget: normalizedReasoning } : {}),
+        }
+        return summary.parse({ ...row, reviewed: Boolean(row.reviewed), inputs: normalizedInputs })
+      }) : []
     const targets = connections.list()
     const connectionRecords = connections.listConnections()
     const modelInventory = this.preparation?.inventory() ?? []
@@ -1502,6 +1572,8 @@ export class Workspace {
         let expectedSchemaConfig: ModelConfig | undefined
         let expectedCodexAccountFingerprint: string | undefined
         let expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
+        let expectedClaudeAccountFingerprint: string | undefined
+        let expectedClaudeAuthEpoch: number | undefined
         if (p.generateToken !== undefined) {
           const pin = this.consumeGeneratePin(p.generateToken)
           if (!isDeepStrictEqual(liveSchemaTarget, pin.schemaTarget)) {
@@ -1514,10 +1586,19 @@ export class Workspace {
           ) {
             throw Error('connection_changed')
           }
+          if (
+            pin.schemaTarget?.provider === 'claude-code' &&
+            pin.claudeAuthEpoch !== undefined &&
+            pin.claudeAuthEpoch !== connections.getClaudeAuthEpoch()
+          ) {
+            throw Error('connection_changed')
+          }
           expectedSchemaTarget = pin.schemaTarget
           expectedSchemaConfig = pin.schemaConfig
           expectedCodexAccountFingerprint = pin.codexAccountFingerprint
           if (pin.codexAuthEpoch !== undefined) expectedCodexAuthEpoch = pin.codexAuthEpoch
+          expectedClaudeAccountFingerprint = pin.claudeAccountFingerprint
+          expectedClaudeAuthEpoch = pin.claudeAuthEpoch ?? connections.getClaudeAuthEpoch()
         } else {
           expectedSchemaTarget = liveSchemaTarget
         }
@@ -1533,6 +1614,11 @@ export class Workspace {
             throw Error('secret_in_message')
           }
           if (signal.aborted) throw Error('cancelled')
+          let claudeFp = expectedClaudeAccountFingerprint
+          if (p.generateToken === undefined && expectedSchemaTarget?.provider === 'claude-code') {
+            claudeFp = await this.resolveClaudeAccountFingerprint(signal)
+          }
+          const claudeEpoch = expectedClaudeAuthEpoch ?? connections.getClaudeAuthEpoch()
           return this.assistant.generateSchema(
             {
               ...p,
@@ -1540,6 +1626,8 @@ export class Workspace {
               ...(expectedSchemaConfig ? { expectedSchemaConfig } : {}),
               ...(expectedCodexAccountFingerprint ? { expectedCodexAccountFingerprint } : {}),
               expectedCodexAuthEpoch,
+              ...(claudeFp ? { expectedClaudeAccountFingerprint: claudeFp } : {}),
+              expectedClaudeAuthEpoch: claudeEpoch,
             },
             signal,
           )
@@ -1569,6 +1657,13 @@ export class Workspace {
             throw Error('secret_in_message')
           }
           if (signal.aborted) throw Error('cancelled')
+          let claudeFp: string | undefined
+          if (liveChatTarget?.provider === 'claude-code') {
+            claudeFp = await this.resolveClaudeAccountFingerprint(signal)
+          } else if (liveSchemaTarget?.provider === 'claude-code' || liveExtractTarget?.provider === 'claude-code') {
+            claudeFp = await this.tryResolveClaudeAccountFingerprint(signal)
+          }
+          const expectedClaudeAuthEpoch = connections.getClaudeAuthEpoch()
           const expectedSchemaConfig = expectedTargets.schema ? connections.snapshotConfig(expectedTargets.schema) : undefined
           const expectedExtractConfig = expectedTargets.extract ? connections.snapshotConfig(expectedTargets.extract) : undefined
           return this.assistant.schemaChat(
@@ -1579,6 +1674,8 @@ export class Workspace {
               ...(expectedSchemaConfig ? { expectedSchemaConfig } : {}),
               ...(expectedExtractConfig ? { expectedExtractConfig } : {}),
               expectedCodexAuthEpoch,
+              ...(claudeFp ? { expectedClaudeAccountFingerprint: claudeFp } : {}),
+              expectedClaudeAuthEpoch,
             },
             signal,
           )
@@ -1607,6 +1704,8 @@ export class Workspace {
         let expectedSchemaConfig: ModelConfig | undefined
         let expectedCodexAccountFingerprint: string | undefined
         let expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
+        let expectedClaudeAccountFingerprint: string | undefined
+        let expectedClaudeAuthEpoch: number | undefined
         if (p.editToken !== undefined) {
           const pin = this.consumeEditPin(p.editToken)
           if (!isDeepStrictEqual(liveSchemaTarget, pin.schemaTarget)) {
@@ -1619,10 +1718,19 @@ export class Workspace {
           ) {
             throw Error('connection_changed')
           }
+          if (
+            pin.schemaTarget?.provider === 'claude-code' &&
+            pin.claudeAuthEpoch !== undefined &&
+            pin.claudeAuthEpoch !== connections.getClaudeAuthEpoch()
+          ) {
+            throw Error('connection_changed')
+          }
           expectedSchemaTarget = pin.schemaTarget
           expectedSchemaConfig = pin.schemaConfig
           expectedCodexAccountFingerprint = pin.codexAccountFingerprint
           if (pin.codexAuthEpoch !== undefined) expectedCodexAuthEpoch = pin.codexAuthEpoch
+          expectedClaudeAccountFingerprint = pin.claudeAccountFingerprint
+          expectedClaudeAuthEpoch = pin.claudeAuthEpoch ?? connections.getClaudeAuthEpoch()
         } else {
           expectedSchemaTarget = liveSchemaTarget
         }
@@ -1635,6 +1743,19 @@ export class Workspace {
             throw Error('secret_in_message')
           }
           if (signal.aborted) throw Error('cancelled')
+          let claudeFp = expectedClaudeAccountFingerprint
+          if (p.editToken === undefined) {
+            const primaryTarget = p.direct ? expectedSchemaTarget : liveChatTarget
+            if (primaryTarget?.provider === 'claude-code') {
+              claudeFp = await this.resolveClaudeAccountFingerprint(signal)
+            } else if (
+              expectedSchemaTarget?.provider === 'claude-code' ||
+              (!p.direct && liveExtractTarget?.provider === 'claude-code')
+            ) {
+              claudeFp = await this.tryResolveClaudeAccountFingerprint(signal)
+            }
+          }
+          const claudeEpoch = expectedClaudeAuthEpoch ?? connections.getClaudeAuthEpoch()
           const pinnedSchemaConfig = expectedSchemaConfig
             ?? (p.editToken === undefined && expectedSchemaTarget ? connections.snapshotConfig(expectedSchemaTarget) : undefined)
           const expectedExtractConfig = !p.direct && liveExtractTarget ? connections.snapshotConfig(liveExtractTarget) : undefined
@@ -1647,6 +1768,8 @@ export class Workspace {
               ...(expectedExtractConfig ? { expectedExtractConfig } : {}),
               ...(expectedCodexAccountFingerprint ? { expectedCodexAccountFingerprint } : {}),
               expectedCodexAuthEpoch,
+              ...(claudeFp ? { expectedClaudeAccountFingerprint: claudeFp } : {}),
+              expectedClaudeAuthEpoch: claudeEpoch,
             },
             signal,
           )
@@ -1673,6 +1796,8 @@ export class Workspace {
         let expectedSchemaConfig: ModelConfig | undefined
         let expectedCodexAccountFingerprint: string | undefined
         let expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
+        let expectedClaudeAccountFingerprint: string | undefined
+        let expectedClaudeAuthEpoch: number | undefined
         if (p.correctionToken !== undefined) {
           const pin = this.consumeCorrectionPin(p.correctionToken)
           if (!isDeepStrictEqual(liveChatTarget, pin.target)) {
@@ -1685,12 +1810,21 @@ export class Workspace {
           ) {
             throw Error('connection_changed')
           }
+          if (
+            pin.target.provider === 'claude-code' &&
+            pin.claudeAuthEpoch !== undefined &&
+            pin.claudeAuthEpoch !== connections.getClaudeAuthEpoch()
+          ) {
+            throw Error('connection_changed')
+          }
           expectedChatTarget = pin.target
           expectedChatConfig = pin.config
           expectedSchemaTarget = pin.schemaTarget
           expectedSchemaConfig = pin.schemaConfig
           expectedCodexAccountFingerprint = pin.codexAccountFingerprint
           if (pin.codexAuthEpoch !== undefined) expectedCodexAuthEpoch = pin.codexAuthEpoch
+          expectedClaudeAccountFingerprint = pin.claudeAccountFingerprint
+          expectedClaudeAuthEpoch = pin.claudeAuthEpoch ?? connections.getClaudeAuthEpoch()
         } else {
           expectedChatTarget = liveChatTarget
           expectedSchemaTarget = liveSchemaTarget
@@ -1709,6 +1843,15 @@ export class Workspace {
             throw Error('secret_in_message')
           }
           if (signal.aborted) throw Error('cancelled')
+          let claudeFp = expectedClaudeAccountFingerprint
+          if (p.correctionToken === undefined) {
+            if (expectedChatTarget?.provider === 'claude-code') {
+              claudeFp = await this.resolveClaudeAccountFingerprint(signal)
+            } else if (expectedSchemaTarget?.provider === 'claude-code') {
+              claudeFp = await this.tryResolveClaudeAccountFingerprint(signal)
+            }
+          }
+          const claudeEpoch = expectedClaudeAuthEpoch ?? connections.getClaudeAuthEpoch()
           const pinnedSchemaConfig = expectedSchemaConfig
             ?? (p.correctionToken === undefined && expectedSchemaTarget ? connections.snapshotConfig(expectedSchemaTarget) : undefined)
           return this.assistant.proposeCorrections(
@@ -1719,6 +1862,8 @@ export class Workspace {
               ...(pinnedSchemaConfig ? { expectedSchemaConfig: pinnedSchemaConfig } : {}),
               ...(expectedCodexAccountFingerprint ? { expectedCodexAccountFingerprint } : {}),
               expectedCodexAuthEpoch,
+              ...(claudeFp ? { expectedClaudeAccountFingerprint: claudeFp } : {}),
+              expectedClaudeAuthEpoch: claudeEpoch,
             },
             signal,
           )
@@ -1778,13 +1923,7 @@ export class Workspace {
         const timeout = AbortSignal.timeout(15_000)
         const signal = this.shutdown ? AbortSignal.any([timeout, this.shutdown]) : timeout
         return checkClaudeAuthStatus(signal, this.claudeExecutable).then(status => {
-          const fp = status.state === 'authenticated' ? (status.accountFingerprint ?? null) : null
-          if (this.lastClaudeAccountFingerprint !== null && this.lastClaudeAccountFingerprint !== fp) {
-            connections.bumpClaudeAuthEpoch()
-          } else if (this.lastClaudeAccountFingerprint === null && fp !== null) {
-            // First observation after startup does not invalidate pins from the current session.
-          }
-          this.lastClaudeAccountFingerprint = fp
+          this.observeClaudeAuthStatus(status)
           return { state: status.state }
         })
       }
@@ -1793,12 +1932,14 @@ export class Workspace {
         const inventory = this.preparation?.inventory() ?? []
         const built = this.buildStudioModelConfig(inventory)
         return (async () => {
+          const keychainAvailable = (await connections.availability()) === 'available'
           let claudeCodeStatus: { state: ClaudeAuthStatus['state'] } = { state: 'not_installed' }
           if (this.claudeExecutable !== null) {
             const timeout = AbortSignal.timeout(5_000)
             const signal = this.shutdown ? AbortSignal.any([timeout, this.shutdown]) : timeout
             try {
               const status = await checkClaudeAuthStatus(signal, this.claudeExecutable)
+              this.observeClaudeAuthStatus(status)
               claudeCodeStatus = { state: status.state }
             } catch {
               claudeCodeStatus = { state: 'error' }
@@ -1811,6 +1952,7 @@ export class Workspace {
             extractionListing: built.extractionListing,
             ingestionListing: built.ingestionListing,
             keyStates: built.keyStates,
+            keychainAvailable,
             ocrModel: built.ocrModel,
             codexRuntime: this.codexRuntime?.snapshot() ?? null,
             claudeCodeStatus,
@@ -1907,17 +2049,39 @@ export class Workspace {
             p.config.extractionModels.reasoning,
           )
 
-          // Validate Catalog budget overrides against resolved extraction route model limits.
+          // Validate Catalog budget overrides against resolved extraction route model limits,
+          // preserving migrated custom route limits when connection/model/endpoint are unchanged (P4-14).
           if (p.config.extractionSettings.catalog?.unified) {
             const connById = new Map(p.config.connections.map(c => [c.id, c]))
-            const limitsFor = (r: Route | null) => {
+            const existingConnById = new Map(connections.listConnections().map(c => [c.id, c]))
+            const existingRoutes = connections.listRoutes()
+            const limitsFor = (r: Route | null, role: 'fields' | 'reasoning') => {
               if (!r) return undefined
               const c = connById.get(r.connectionId)
               if (!c || !isValidModelId(c.provider, r.modelId)) return undefined
+              const prevRoute = existingRoutes[role]
+              const prevConn = existingConnById.get(r.connectionId)
+              if (
+                prevRoute &&
+                prevConn &&
+                prevRoute.connectionId === r.connectionId &&
+                prevRoute.modelId === r.modelId &&
+                prevConn.provider === c.provider
+              ) {
+                const typedKey = p.keys.find(k => k.connectionId === c.id)?.key
+                const hasKey = Boolean(typedKey || (prevConn.credential !== 'none' && !p.removedKeys.includes(c.id)))
+                const nextDest = connectionDestination(
+                  { provider: c.provider, baseUrl: c.baseUrl, apiKey: typedKey },
+                  hasKey,
+                )
+                if (nextDest === prevConn.baseUrl) {
+                  return { contextTokens: prevRoute.contextTokens, maxTokens: prevRoute.maxTokens }
+                }
+              }
               return resolveModelLimits(c.provider, r.modelId)
             }
-            const fLim = limitsFor(nextFields)
-            const rLim = limitsFor(nextReasoning)
+            const fLim = limitsFor(nextFields, 'fields')
+            const rLim = limitsFor(nextReasoning, 'reasoning')
             const bounds =
               fLim && rLim
                 ? { contextTokens: Math.min(fLim.contextTokens, rLim.contextTokens), maxTokens: Math.min(fLim.maxTokens, rLim.maxTokens) }
@@ -1959,13 +2123,22 @@ export class Workspace {
             upsert.run('ocrModel', JSON.stringify(nextOcrModel))
           })
 
-          if (applied.changedConnectionIds.length > 0 || applied.removedConnectionIds.length > 0) {
-            this.clearPins()
-            for (const id of [...applied.changedConnectionIds, ...applied.removedConnectionIds]) {
-              engine.evictConnectionPins(id)
-            }
-          } else {
-            // Route reassignments still clear transient assistant pins without touching unaffected active job pins.
+          // P4-2 + P4-14:
+          // - Changed active connections invalidate queued/running pins in place (blocking silent adoption of
+          //   the new credential/baseUrl while preserving the peer role's pin).
+          // - Removed connections evict pins (DB state='forgotten' also blocks execution).
+          // - Rename-only / settings-only applies with zero connection or route changes preserve pins cleanly.
+          for (const id of applied.changedConnectionIds) {
+            engine.invalidateConnectionPins(id)
+          }
+          for (const id of applied.removedConnectionIds) {
+            engine.evictConnectionPins(id)
+          }
+          if (
+            applied.changedConnectionIds.length > 0 ||
+            applied.removedConnectionIds.length > 0 ||
+            applied.changedRouteRoles.length > 0
+          ) {
             this.clearPins()
           }
 
@@ -2182,6 +2355,13 @@ export class Workspace {
           ) {
             throw Error('connection_changed')
           }
+          if (
+            pin.extractTarget?.provider === 'claude-code' &&
+            pin.claudeAuthEpoch !== undefined &&
+            pin.claudeAuthEpoch !== connections.getClaudeAuthEpoch()
+          ) {
+            throw Error('connection_changed')
+          }
         }
         const savedSettings = this.readExtractionSettings()
         const effectiveMethod =
@@ -2203,11 +2383,13 @@ export class Workspace {
           target: p.target,
           ...(distinctReasoning ? { reasoningTarget: distinctReasoning } : {}),
         }
-        if (p.target.credential === 'remembered' || distinctReasoning?.credential === 'remembered') {
+        const needsClaude = p.target.provider === 'claude-code' || distinctReasoning?.provider === 'claude-code'
+        if (p.target.credential === 'remembered' || distinctReasoning?.credential === 'remembered' || needsClaude) {
           return (async () => {
             const initialConfig = p.target.credential === 'remembered' ? await connections.load(p.target) : undefined
             const reasoningConfig =
               distinctReasoning?.credential === 'remembered' ? await connections.load(distinctReasoning) : undefined
+            const claudeFp = needsClaude ? await this.resolveClaudeAccountFingerprint() : undefined
             this.consent(p.target, p.reasoningTarget)
             if (pin) {
               if (!isDeepStrictEqual(connections.effective('extract'), pin.extractTarget)) {
@@ -2216,12 +2398,23 @@ export class Workspace {
               if (pin.extractConfig && initialConfig && !sameModelConfig(initialConfig, pin.extractConfig)) {
                 throw Error('connection_changed')
               }
+              if (
+                needsClaude &&
+                pin.claudeAuthEpoch !== undefined &&
+                pin.claudeAuthEpoch !== connections.getClaudeAuthEpoch()
+              ) {
+                throw Error('connection_changed')
+              }
+              if (pin.claudeAccountFingerprint && claudeFp && pin.claudeAccountFingerprint !== claudeFp) {
+                throw Error('connection_changed')
+              }
             }
             return this.batches.openBatchExtraction(
               batchInput,
               initialConfig,
               pin?.codexAccountFingerprint,
               reasoningConfig,
+              claudeFp ?? pin?.claudeAccountFingerprint,
             )
           })()
         }
@@ -2292,6 +2485,13 @@ export class Workspace {
           ) {
             throw Error('connection_changed')
           }
+          if (
+            pin.extractTarget?.provider === 'claude-code' &&
+            pin.claudeAuthEpoch !== undefined &&
+            pin.claudeAuthEpoch !== connections.getClaudeAuthEpoch()
+          ) {
+            throw Error('connection_changed')
+          }
         }
         // Apply saved AdvancedTab extractionSettings when caller did not supply explicit methodSettings.
         let reqWithSettings = admitInput as Request
@@ -2308,13 +2508,15 @@ export class Workspace {
             } catch { /* Engine.admit validates schemaId */ }
           }
         }
-        if (target.credential === 'remembered' || distinctReasoning?.credential === 'remembered') {
+        const needsClaude = target.provider === 'claude-code' || distinctReasoning?.provider === 'claude-code'
+        if (target.credential === 'remembered' || distinctReasoning?.credential === 'remembered' || needsClaude) {
           return (async () => {
             // Never swallow keychain load failures: admitting an unpinned remembered-key job would
             // let a replacement credential be adopted silently once another queued job finishes.
             const initialConfig = target.credential === 'remembered' ? await connections.load(target) : undefined
             const reasoningConfig =
               distinctReasoning?.credential === 'remembered' ? await connections.load(distinctReasoning) : undefined
+            const claudeFp = needsClaude ? await this.resolveClaudeAccountFingerprint() : undefined
             this.consent(admitInput.target, admitInput.reasoningTarget)
             if (pin) {
               if (!isDeepStrictEqual(connections.effective('extract'), pin.extractTarget)) {
@@ -2323,9 +2525,25 @@ export class Workspace {
               if (pin.extractConfig && initialConfig && !sameModelConfig(initialConfig, pin.extractConfig)) {
                 throw Error('connection_changed')
               }
+              if (
+                needsClaude &&
+                pin.claudeAuthEpoch !== undefined &&
+                pin.claudeAuthEpoch !== connections.getClaudeAuthEpoch()
+              ) {
+                throw Error('connection_changed')
+              }
+              if (pin.claudeAccountFingerprint && claudeFp && pin.claudeAccountFingerprint !== claudeFp) {
+                throw Error('connection_changed')
+              }
             }
             return engine
-              .admit(reqWithSettings, initialConfig, pin?.codexAccountFingerprint, reasoningConfig)
+              .admit(
+                reqWithSettings,
+                initialConfig,
+                pin?.codexAccountFingerprint,
+                reasoningConfig,
+                claudeFp ?? pin?.claudeAccountFingerprint,
+              )
               .map(job => job.id)
           })()
         }
@@ -2349,18 +2567,26 @@ export class Workspace {
           confirmedOriginalTarget: z.boolean().optional(),
         }).parse(params)
         if ((p.target || p.reasoningTarget) && p.confirmedOriginalTarget) throw Error('invalid_request')
-        const checkResumeTargets = (): { fields?: Target; reasoning?: Target } => {
-          if (p.target) {
-            this.consent(p.target, p.reasoningTarget)
-            const r = p.reasoningTarget && !isDeepStrictEqual(p.reasoningTarget, p.target) ? p.reasoningTarget : undefined
-            return { fields: p.target, reasoning: r }
+        const checkResumeTargets = (): { fields: Target; reasoning?: Target; historical: boolean } => {
+          let job: Job
+          try { job = this.q.get(p.id) }
+          catch { throw Error('unknown_extraction') }
+          const jobFields = normalizeLegacyTarget(job.inputs.target)
+          const jobReasoning = normalizeLegacyTarget(job.inputs.reasoningTarget)
+          if (p.target || p.reasoningTarget) {
+            const effectiveFields = p.target ?? jobFields
+            if (!effectiveFields) throw Error('connection_changed')
+            const effectiveReasoning = p.reasoningTarget ?? (p.target ? undefined : jobReasoning)
+            this.consent(effectiveFields, effectiveReasoning)
+            const distinct =
+              effectiveReasoning && !isDeepStrictEqual(effectiveReasoning, effectiveFields)
+                ? effectiveReasoning
+                : undefined
+            return { fields: effectiveFields, reasoning: distinct, historical: false }
           }
-          const job = this.q.get(p.id)
           const currentFields = connections.effectiveRouteTarget('fields')
           const currentReasoning = connections.effectiveRouteTarget('reasoning')
-          const jobFields = pinnedTarget.safeParse(job.inputs.target).data
-          const jobReasoning = job.inputs.reasoningTarget !== undefined ? pinnedTarget.safeParse(job.inputs.reasoningTarget).data : undefined
-          const fieldsMatchesLive = Boolean(currentFields && isDeepStrictEqual(currentFields, jobFields))
+          const fieldsMatchesLive = Boolean(currentFields && jobFields && isDeepStrictEqual(currentFields, jobFields))
           const reasoningMatchesLive = jobReasoning
             ? Boolean(currentReasoning && isDeepStrictEqual(currentReasoning, jobReasoning))
             : !currentReasoning || isDeepStrictEqual(currentReasoning, currentFields)
@@ -2376,17 +2602,42 @@ export class Workspace {
               throw Error('connection_changed')
             }
           }
-          return { fields: jobFields, reasoning: jobReasoning }
+          if (!jobFields) throw Error('connection_changed')
+          return {
+            fields: jobFields,
+            reasoning: jobReasoning && !isDeepStrictEqual(jobReasoning, jobFields) ? jobReasoning : undefined,
+            historical: !fieldsMatchesLive || !reasoningMatchesLive,
+          }
         }
         const effective = checkResumeTargets()
-        if (effective.fields?.credential === 'remembered' || effective.reasoning?.credential === 'remembered') {
+        const needsClaude =
+          effective.fields.provider === 'claude-code' || effective.reasoning?.provider === 'claude-code'
+        if (
+          effective.fields.credential === 'remembered' ||
+          effective.reasoning?.credential === 'remembered' ||
+          needsClaude
+        ) {
           return (async () => {
+            const loadOpts = { allowHistoricalTarget: effective.historical }
             const initialConfig =
-              effective.fields?.credential === 'remembered' ? await connections.load(effective.fields) : undefined
+              effective.fields.credential === 'remembered'
+                ? await connections.load(effective.fields, loadOpts)
+                : undefined
             const reasoningConfig =
-              effective.reasoning?.credential === 'remembered' ? await connections.load(effective.reasoning) : undefined
+              effective.reasoning?.credential === 'remembered'
+                ? await connections.load(effective.reasoning, loadOpts)
+                : undefined
+            const claudeFp = needsClaude ? await this.resolveClaudeAccountFingerprint() : undefined
             checkResumeTargets()
-            return engine.resume(p.id, p.confirmedUnknown, p.target, initialConfig, p.reasoningTarget, reasoningConfig)
+            return engine.resume(
+              p.id,
+              p.confirmedUnknown,
+              p.target,
+              initialConfig,
+              p.reasoningTarget,
+              reasoningConfig,
+              claudeFp,
+            )
           })()
         }
         return engine.resume(p.id, p.confirmedUnknown, p.target, undefined, p.reasoningTarget)
@@ -2429,23 +2680,30 @@ export class Workspace {
         if (existingCmd || (p.action !== 'resume' && p.action !== 'retry')) {
           return engine.durableCommand(p.id, cmd, { confirmedUnknown: p.confirmedUnknown })
         }
-        const checkResumeTargets = (): { fields?: Target; reasoning?: Target } => {
+        const checkResumeTargets = (): { fields: Target; reasoning?: Target; historical: boolean } => {
           let job: Job
           try { job = this.q.get(p.id) }
           catch { throw Error('unknown_extraction') }
-          const jobFields = pinnedTarget.safeParse(job.inputs.target).data
-          const jobReasoning = job.inputs.reasoningTarget !== undefined ? pinnedTarget.safeParse(job.inputs.reasoningTarget).data : undefined
-          if (p.target) {
-            if (!isDeepStrictEqual(p.target, job.inputs.target)) throw Error('invalid_request')
-            if (p.reasoningTarget && !isDeepStrictEqual(p.reasoningTarget, job.inputs.reasoningTarget)) {
+          const jobFields = normalizeLegacyTarget(job.inputs.target)
+          const jobReasoning = normalizeLegacyTarget(job.inputs.reasoningTarget)
+          if (p.target || p.reasoningTarget) {
+            if (p.target && !isDeepStrictEqual(p.target, jobFields)) throw Error('invalid_request')
+            if (p.reasoningTarget && !isDeepStrictEqual(p.reasoningTarget, jobReasoning)) {
               throw Error('invalid_request')
             }
-            this.consent(p.target, p.reasoningTarget ?? jobReasoning)
-            return { fields: p.target, reasoning: p.reasoningTarget ?? jobReasoning }
+            const effectiveFields = p.target ?? jobFields
+            if (!effectiveFields) throw Error('connection_changed')
+            const effectiveReasoning = p.reasoningTarget ?? jobReasoning
+            this.consent(effectiveFields, effectiveReasoning)
+            const distinct =
+              effectiveReasoning && !isDeepStrictEqual(effectiveReasoning, effectiveFields)
+                ? effectiveReasoning
+                : undefined
+            return { fields: effectiveFields, reasoning: distinct, historical: false }
           }
           const currentFields = connections.effectiveRouteTarget('fields')
           const currentReasoning = connections.effectiveRouteTarget('reasoning')
-          const fieldsMatchesLive = Boolean(currentFields && isDeepStrictEqual(currentFields, jobFields))
+          const fieldsMatchesLive = Boolean(currentFields && jobFields && isDeepStrictEqual(currentFields, jobFields))
           const reasoningMatchesLive = jobReasoning
             ? Boolean(currentReasoning && isDeepStrictEqual(currentReasoning, jobReasoning))
             : !currentReasoning || isDeepStrictEqual(currentReasoning, currentFields)
@@ -2461,15 +2719,32 @@ export class Workspace {
               throw Error('connection_changed')
             }
           }
-          return { fields: jobFields, reasoning: jobReasoning }
+          if (!jobFields) throw Error('connection_changed')
+          return {
+            fields: jobFields,
+            reasoning: jobReasoning && !isDeepStrictEqual(jobReasoning, jobFields) ? jobReasoning : undefined,
+            historical: !fieldsMatchesLive || !reasoningMatchesLive,
+          }
         }
         const effective = checkResumeTargets()
-        if (effective.fields?.credential === 'remembered' || effective.reasoning?.credential === 'remembered') {
+        const needsClaude =
+          effective.fields.provider === 'claude-code' || effective.reasoning?.provider === 'claude-code'
+        if (
+          effective.fields.credential === 'remembered' ||
+          effective.reasoning?.credential === 'remembered' ||
+          needsClaude
+        ) {
           return (async () => {
+            const loadOpts = { allowHistoricalTarget: effective.historical }
             const initialConfig =
-              effective.fields?.credential === 'remembered' ? await connections.load(effective.fields) : undefined
+              effective.fields.credential === 'remembered'
+                ? await connections.load(effective.fields, loadOpts)
+                : undefined
             const reasoningConfig =
-              effective.reasoning?.credential === 'remembered' ? await connections.load(effective.reasoning) : undefined
+              effective.reasoning?.credential === 'remembered'
+                ? await connections.load(effective.reasoning, loadOpts)
+                : undefined
+            const claudeFp = needsClaude ? await this.resolveClaudeAccountFingerprint() : undefined
             checkResumeTargets()
             return engine.durableCommand(p.id, cmd, {
               confirmedUnknown: p.confirmedUnknown,
@@ -2477,6 +2752,7 @@ export class Workspace {
               initialConfig,
               reasoningTarget: effective.reasoning,
               reasoningConfig,
+              claudeAccountFingerprint: claudeFp,
             })
           })()
         }
@@ -2515,11 +2791,13 @@ export class Workspace {
             c => c.state === 'active' && c.id === raw.id && c.provider === raw.provider && c.baseUrl === raw.baseUrl && c.credential === raw.credential,
           )
           if (!conn) throw Error('connection_changed')
+          if (!isValidModelId(conn.provider, raw.model)) throw Error('selection_invalid')
           return raw
         }
         let resolvedTarget: Target | undefined = resolveSelectionTarget(p.target)
-        let resolvedReasoningTarget: Target | undefined = resolveSelectionTarget(p.reasoningTarget)
-        if (!resolvedTarget && !resolvedReasoningTarget && isRecord(p.method) && isRecord(p.method.models)) {
+        let resolvedReasoningTarget: Target | null | undefined =
+          p.reasoningTarget === null ? null : resolveSelectionTarget(p.reasoningTarget)
+        if (!resolvedTarget && resolvedReasoningTarget === undefined && isRecord(p.method) && isRecord(p.method.models)) {
           const fieldsKey = typeof p.method.models.fields === 'string' && p.method.models.fields ? p.method.models.fields : undefined
           const reasoningKey = typeof p.method.models.reasoning === 'string' && p.method.models.reasoning ? p.method.models.reasoning : undefined
           if (fieldsKey) resolvedTarget = resolveSelectionTarget(fieldsKey)
@@ -2543,7 +2821,7 @@ export class Workspace {
           expectedVersion: p.expectedVersion,
           schemaRevisionId: p.schemaRevisionId,
           ...(resolvedTarget ? { target: resolvedTarget } : {}),
-          ...(resolvedReasoningTarget ? { reasoningTarget: resolvedReasoningTarget } : {}),
+          ...(resolvedReasoningTarget !== undefined ? { reasoningTarget: resolvedReasoningTarget } : {}),
           ...(methodSettings !== undefined ? { methodSettings } : {}),
           ...(startPage !== undefined ? { startPage } : {}),
           ...(catalogConcurrency !== undefined ? { catalogConcurrency } : {}),
