@@ -113,7 +113,8 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
   const capabilities = api.capabilities
   const [providers, setProviders] = useState<ProviderDescriptor[]>([])
   const [deployment, setDeployment] = useState<DeploymentModels>({ connections: [], defaultRoute: null })
-  // The host's model listings; null until listed, and for good when they cannot be. Neither blocks an edit.
+  // The host's model listings; null until listed, and for good when they cannot be. Neither blocks the editor's
+  // render or an edit: a host that reads them apart from `load` fills them in when they arrive.
   const [extractionListing, setExtractionListing] = useState<ExtractionModelListing | null>(null)
   const [ingestionListing, setIngestionListing] = useState<IngestionModelListing | null>(null)
   const [keyStates, setKeyStates] = useState<Record<string, ProviderConfigKeyState>>({})
@@ -179,25 +180,41 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
     }
     setProviders(filteredProviders)
     setDeployment(state.deployment)
-    setExtractionListing(state.extractionListing)
-    setIngestionListing(state.ingestionListing)
+    // A host that lists its models apart from `load` returns null here; a listing that already arrived stays.
+    if (state.extractionListing) setExtractionListing(state.extractionListing)
+    if (state.ingestionListing) setIngestionListing(state.ingestionListing)
     setProbeRequest({ ids: new Set([...state.deployment.connections, ...normalizedConfig.connections].map(({ id }) => id)) })
   }
 
   useEffect(() => {
     const controller = new AbortController()
+    const { signal } = controller
     void api
-      .load(controller.signal)
+      .load(signal)
       .then((loaded) => {
-        if (!controller.signal.aborted) receive(loaded)
+        if (!signal.aborted) receive(loaded)
       })
       .catch((cause: unknown) => {
-        if (controller.signal.aborted) return
+        if (signal.aborted) return
         setError(apiErrorText(cause))
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false)
+        if (!signal.aborted) setLoading(false)
       })
+    // The editor renders without waiting for these. A listing that fails stays null: its step keeps the host's
+    // defaults and any saved choice.
+    void api.readExtractionListing?.(signal).then(
+      (listing) => {
+        if (!signal.aborted && listing) setExtractionListing(listing)
+      },
+      () => {},
+    )
+    void api.readIngestionListing?.(signal).then(
+      (listing) => {
+        if (!signal.aborted && listing) setIngestionListing(listing)
+      },
+      () => {},
+    )
     return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps -- one-shot mount load; deliberately not re-run when draft helpers change identity
   }, [api])

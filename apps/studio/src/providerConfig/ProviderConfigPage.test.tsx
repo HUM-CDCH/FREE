@@ -124,8 +124,8 @@ type ProbeBody = { connection: ModelConnection; credential?: string }
 type StudioOptions = {
   deployment?: DeploymentModels
   probe?: (body: ProbeBody) => Response | Promise<Response>
-  extraction?: () => Response
-  ingestion?: () => Response
+  extraction?: () => Response | Promise<Response>
+  ingestion?: () => Response | Promise<Response>
   put?: (config: ModelConfig) => Response | Promise<Response> | undefined
 }
 
@@ -495,6 +495,53 @@ describe('ProviderConfigPage', () => {
     })
     await waitFor(() => expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled())
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('opens the editor before the model listings answer and fills each in when it arrives', async () => {
+    let listExtraction!: (response: Response) => void
+    let listIngestion!: (response: Response) => void
+    studio(config(), {
+      deployment,
+      extraction: () => new Promise<Response>((resolve) => { listExtraction = resolve }),
+      ingestion: () => new Promise<Response>((resolve) => { listIngestion = resolve }),
+    })
+    await renderPage()
+
+    expect(screen.getByRole('tab', { name: 'Models' })).toHaveAttribute('aria-selected', 'true')
+    expect(step('Reading documents')).toHaveTextContent(
+      "Scanned pages are read and their page regions found by the deployment's default models.",
+    )
+    expect(step('Extracting data')).toHaveTextContent(
+      "The deployment's default models read field values and reason over the source.",
+    )
+    expect(within(step('Template & chat')).getByRole('button', { name: 'Change' })).toBeEnabled()
+
+    listIngestion(jsonResponse(ingestionListing))
+    await waitFor(() => expect(step('Reading documents')).toHaveTextContent(
+      'Scanned pages are read by datalab-to/surya-ocr-2, page regions found by Heron-101.',
+    ))
+    expect(step('Extracting data')).toHaveTextContent(
+      "The deployment's default models read field values and reason over the source.",
+    )
+    listExtraction(jsonResponse(extractionListing))
+    await waitFor(() => expect(step('Extracting data')).toHaveTextContent(
+      `${NUEXTRACT} reads field values, ${QWEN} reasons over the source.`,
+    ))
+  })
+
+  it('closing before the model listings answer cancels both requests', async () => {
+    const server = studio(config(), {
+      extraction: () => new Promise<Response>(() => {}),
+      ingestion: () => new Promise<Response>(() => {}),
+    })
+    const view = await renderPage()
+    const signals = ['/api/extraction-models', '/api/ingestion-models'].map(
+      (url) => server.request.mock.calls.find(([input]) => String(input) === url)?.[1]?.signal,
+    )
+    expect(signals.map((signal) => signal instanceof AbortSignal && !signal.aborted)).toEqual([true, true])
+
+    view.unmount()
+    expect(signals.map((signal) => signal?.aborted)).toEqual([true, true])
   })
 
   it("deployment connections are read-only, CLI kinds are not offered, and a saved connection's provider cannot change", async () => {

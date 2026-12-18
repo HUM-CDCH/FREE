@@ -145,6 +145,8 @@ describe('ProviderConfigApi fail-closed seam', () => {
       expect(() => createDefaultHttpProviderConfigApi('acct-1')).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
       expect(() => defaultHttpProviderConfigApi.scopeId()).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
       await expect(defaultHttpProviderConfigApi.load()).rejects.toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      await expect(defaultHttpProviderConfigApi.readExtractionListing!()).rejects.toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      await expect(defaultHttpProviderConfigApi.readIngestionListing!()).rejects.toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
       await expect(defaultHttpProviderConfigApi.probe({ connection: OPENAI_CONN })).rejects.toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
       await expect(
         defaultHttpProviderConfigApi.apply({
@@ -1482,5 +1484,40 @@ describe('ProviderConfigApi fail-closed seam', () => {
       view?.unmount()
       localStorage.clear()
     }
+  })
+})
+
+describe('Web ProviderConfigApi model listings', () => {
+  it('load answers with the configuration alone; each listing is read apart and is null when unavailable', async () => {
+    localStorage.clear()
+    const fetchSpy = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/api/model_config') {
+        return Promise.resolve(Response.json({
+          config: {
+            connections: [],
+            routes: { interaction: null, schemaSuggestion: null },
+            extractionModels: {},
+            ingestionModels: {},
+            extractionSettings: {},
+          },
+          providers: PROVIDERS,
+          deployment: { connections: [], defaultRoute: null },
+        }))
+      }
+      if (url === '/api/extraction-models') return Promise.resolve(Response.json(EXTRACTION_LISTING))
+      if (url === '/api/ingestion-models') {
+        return Promise.resolve(Response.json({ error: { code: 'ingestion_models_unavailable', message: 'Unavailable.' } }, { status: 503 }))
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+    const api = createDefaultHttpProviderConfigApi('acct-listings')
+
+    await expect(api.load()).resolves.toMatchObject({ extractionListing: null, ingestionListing: null })
+    expect(fetchSpy.mock.calls.map(([input]) => String(input))).toEqual(['/api/model_config'])
+
+    await expect(api.readIngestionListing!()).resolves.toBeNull()
+    await expect(api.readExtractionListing!()).resolves.toEqual(EXTRACTION_LISTING)
   })
 })

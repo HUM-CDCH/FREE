@@ -148,6 +148,10 @@ export type ProviderConfigLoadResult = {
   config: ModelConfig
   providers: ProviderDescriptor[]
   deployment: DeploymentModels
+  /**
+   * The host's model listings when it reads them with its configuration (Desktop). `null` when it cannot list them,
+   * or when it reads them apart through `readExtractionListing` / `readIngestionListing` (Web).
+   */
   extractionListing: ExtractionModelListing | null
   ingestionListing: IngestionModelListing | null
   keyStates: Record<string, ProviderConfigKeyState>
@@ -219,6 +223,13 @@ export type ProviderConfigApi = {
   scopeId: () => string
   capabilities?: ProviderConfigCapabilities
   load: (signal?: AbortSignal) => Promise<ProviderConfigLoadResult>
+  /**
+   * Optional reads of the host's model listings apart from `load`, so a slow listing never holds back the editor:
+   * it renders with the configuration and each listing fills in when it arrives. Each resolves to `null` when the
+   * host cannot list its models. A host without them returns its listings from `load`.
+   */
+  readExtractionListing?: (signal?: AbortSignal) => Promise<ExtractionModelListing | null>
+  readIngestionListing?: (signal?: AbortSignal) => Promise<IngestionModelListing | null>
   probe: (input: ProviderConfigProbeInput, signal?: AbortSignal) => Promise<ProbeResult>
   apply: (input: ProviderConfigApplyInput, signal?: AbortSignal) => Promise<ProviderConfigApplyResult>
   /** Optional read-back of actual persisted key states (e.g. Web browser storage verification). */
@@ -238,6 +249,17 @@ function browserKeyStates(accountId: string): Record<string, ProviderConfigKeySt
     }
   }
   return result
+}
+
+// Web reads kei-exp's listings apart from `/api/model_config`: a listing that fails, or is cancelled, is null.
+async function readWebExtractionListing(signal?: AbortSignal): Promise<ExtractionModelListing | null> {
+  assertDefaultProviderConfigApiAllowed()
+  return readExtractionModels(signal).catch(() => null)
+}
+
+async function readWebIngestionListing(signal?: AbortSignal): Promise<IngestionModelListing | null> {
+  assertDefaultProviderConfigApiAllowed()
+  return readIngestionModels(signal).catch(() => null)
 }
 
 /**
@@ -262,23 +284,22 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
       // and propagate any newly written tombstone revisions to Studio immediately.
       const { reconciled } = reconcilePendingKeyRemovals(accountId)
       if (reconciled.length > 0) void sendModelKeys(accountId, reconciled)
-      const [modelConfig, extractionListing, ingestionListing] = await Promise.all([
-        getModelConfig(signal),
-        readExtractionModels(signal).catch(() => null),
-        readIngestionModels(signal).catch(() => null),
-      ])
+      const modelConfig = await getModelConfig(signal)
       lastKnownConfig = modelConfig.config
       const pendingKeyRemovals = getPendingKeyRemovals(accountId)
       return {
         config: modelConfig.config,
         providers: modelConfig.providers,
         deployment: modelConfig.deployment,
-        extractionListing,
-        ingestionListing,
+        // Read apart by `readExtractionListing` / `readIngestionListing`, so a slow kei-exp never holds the editor.
+        extractionListing: null,
+        ingestionListing: null,
         keyStates: browserKeyStates(accountId),
         ...(pendingKeyRemovals.length > 0 ? { pendingKeyRemovals } : {}),
       }
     },
+    readExtractionListing: readWebExtractionListing,
+    readIngestionListing: readWebIngestionListing,
     async probe({ connection, typedKey, useStoredKey }, signal) {
       assertDefaultProviderConfigApiAllowed()
       const credential =
@@ -483,20 +504,18 @@ export const defaultHttpProviderConfigApi: ProviderConfigApi = {
   },
   async load(signal) {
     assertDefaultProviderConfigApiAllowed()
-    const [modelConfig, extractionListing, ingestionListing] = await Promise.all([
-      getModelConfig(signal),
-      readExtractionModels(signal).catch(() => null),
-      readIngestionModels(signal).catch(() => null),
-    ])
+    const modelConfig = await getModelConfig(signal)
     return {
       config: modelConfig.config,
       providers: modelConfig.providers,
       deployment: modelConfig.deployment,
-      extractionListing,
-      ingestionListing,
+      extractionListing: null,
+      ingestionListing: null,
       keyStates: {},
     }
   },
+  readExtractionListing: readWebExtractionListing,
+  readIngestionListing: readWebIngestionListing,
   async probe({ connection, typedKey }, signal) {
     assertDefaultProviderConfigApiAllowed()
     return probeModelConnection(connection, {
