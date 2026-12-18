@@ -7,6 +7,7 @@ import {
   type ProviderKind,
   type Route,
 } from '../../studio/shared/modelConfig.contract.ts'
+import { isCliProvider, PROVIDER_LABELS, type HttpProviderKind } from '../../studio/shared/providerCatalog.ts'
 import type { Queue } from './queue.ts'
 import {
   PROVIDER_CLI_BASE_URLS,
@@ -17,80 +18,10 @@ import {
   isLoopbackHttpUrl,
   sameCompatBaseUrl,
 } from './provider-url.ts'
-export { sameCompatBaseUrl }
+export { PROVIDERS as DESKTOP_PROVIDERS } from '../../studio/shared/providerCatalog.ts'
+export { isCliProvider, PROVIDER_LABELS, sameCompatBaseUrl }
 
 export { PROVIDER_KINDS, providerKindSchema, type ProviderDescriptor, type ProviderKind, type Route }
-
-export const DESKTOP_PROVIDERS: readonly ProviderDescriptor[] = [
-  {
-    kind: 'ollama',
-    label: 'Ollama',
-    transport: 'http',
-    defaultBaseUrl: 'http://127.0.0.1:11434',
-    authentication: 'optional',
-    supportsNuextract: false,
-  },
-  {
-    kind: 'openai',
-    label: 'OpenAI',
-    transport: 'http',
-    defaultBaseUrl: 'https://api.openai.com/v1',
-    authentication: 'managed',
-    supportsNuextract: false,
-  },
-  {
-    kind: 'anthropic',
-    label: 'Anthropic',
-    transport: 'http',
-    defaultBaseUrl: 'https://api.anthropic.com/v1',
-    authentication: 'managed',
-    supportsNuextract: false,
-  },
-  {
-    kind: 'google',
-    label: 'Google',
-    transport: 'http',
-    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    authentication: 'managed',
-    supportsNuextract: false,
-  },
-  {
-    kind: 'codex-cli',
-    label: 'Codex CLI',
-    transport: 'cli',
-    defaultBaseUrl: null,
-    authentication: 'external',
-    supportsNuextract: false,
-  },
-  {
-    kind: 'claude-code',
-    label: 'Claude Code',
-    transport: 'cli',
-    defaultBaseUrl: null,
-    authentication: 'external',
-    supportsNuextract: false,
-  },
-  {
-    kind: 'openai-compatible',
-    label: 'OpenAI-compatible',
-    transport: 'http',
-    defaultBaseUrl: null,
-    authentication: 'optional',
-    supportsNuextract: false,
-  },
-  {
-    kind: 'vllm',
-    label: 'vLLM',
-    transport: 'http',
-    defaultBaseUrl: null,
-    authentication: 'optional',
-    supportsNuextract: true,
-  },
-] as const
-
-export const PROVIDER_LABELS: Record<ProviderKind, string> = Object.fromEntries(
-  DESKTOP_PROVIDERS.map(p => [p.kind, p.label]),
-) as Record<ProviderKind, string>
 
 export const FIXED_BASE_URLS: Partial<Record<ProviderKind, string>> = PROVIDER_FIXED_BASE_URLS as Partial<
   Record<ProviderKind, string>
@@ -137,7 +68,7 @@ export function isValidModelId(provider: ProviderKind, model: string): boolean {
   if (provider === 'anthropic') {
     return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(model) && !model.includes('..')
   }
-  if (provider === 'codex-cli' || provider === 'claude-code') {
+  if (isCliProvider(provider)) {
     return /^[\w][\w.:-]{0,121}$/.test(model) && !model.includes('..')
   }
   return /^[\w][\w.:/+\-]{0,255}$/.test(model) && !/(?:^|\/)\.\.(?:\/|$)/.test(model)
@@ -414,15 +345,11 @@ export function defaultConnectionName(provider: ProviderKind, model?: string | n
 }
 
 export function isFixedHostProvider(provider: ProviderKind): boolean {
-  return provider === 'openai' || provider === 'anthropic' || provider === 'google'
-}
-
-export function isCliProvider(provider: ProviderKind): boolean {
-  return provider === 'codex-cli' || provider === 'claude-code'
+  return Object.hasOwn(FIXED_BASE_URLS, provider)
 }
 
 function httpDestination(
-  provider: Exclude<ProviderKind, 'codex-cli' | 'claude-code'>,
+  provider: HttpProviderKind,
   baseUrl: string | undefined,
   apiKey: string | undefined,
   withKey: boolean,
@@ -463,14 +390,14 @@ export function connectionDestination(
 ): string {
   const { provider, apiKey } = input
   const baseUrl = input.baseUrl ?? undefined
-  const cliBase = CLI_BASE_URLS[provider]
-  if (cliBase) {
+  if (isCliProvider(provider)) {
+    const cliBase = CLI_BASE_URLS[provider]!
     if (withKey || (baseUrl !== undefined && baseUrl !== '' && baseUrl !== cliBase)) {
       throw Error('invalid_connection')
     }
     return cliBase
   }
-  return httpDestination(provider as Exclude<ProviderKind, 'codex-cli' | 'claude-code'>, baseUrl, apiKey, withKey)
+  return httpDestination(provider, baseUrl, apiKey, withKey)
 }
 
 export function destination(
@@ -492,7 +419,7 @@ export function httpBaseUrl(input: { providerId: string; baseUrl?: string | null
   }
   if (apiKey !== undefined && !key.safeParse(apiKey).success) throw Error('invalid_connection')
   return httpDestination(
-    parsedProvider.data as Exclude<ProviderKind, 'codex-cli' | 'claude-code'>,
+    parsedProvider.data,
     baseUrl ?? undefined,
     apiKey,
     !!apiKey,

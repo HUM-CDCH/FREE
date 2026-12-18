@@ -16,26 +16,30 @@ import type { ModelConfig } from '../shared/modelConfig.contract.js'
 import { captures, inSpan } from '../server/tracing.js'
 import {
   appendProviderResource,
+  cacheCapability,
+  providerJsonRequest,
   readBoundedBody,
+  rejectsOutputModeDiagnostic,
+  templateGenerationRequest,
+  type DocumentContentPart,
+} from '../shared/providerTransport.js'
+import {
   resolveCapabilityRoute,
   type ExecutionTarget,
-  THINKING_OFF,
   type GeneralExecutionTarget,
   type ModelOperation,
   type NuExtractExecutionTarget,
   type RouteResolverDependencies,
 } from './_provider.js'
 
-const NON_THINKING_TEMPERATURE = 0.2
-const NUEXTRACT_MAX_TOKENS = 8192
+export type { DocumentContentPart } from '../shared/providerTransport.js'
+
 /**
  * The largest chat completion read for one NuExtract call: a fixed 4 MiB policy. `max_tokens` asks the server to stop;
  * this cap stops reading if it does not, so a misbehaving endpoint cannot make the transport buffer an unbounded body.
  */
 const MAX_NUEXTRACT_RESPONSE_BYTES = 4 * 1024 * 1024
 
-export type DocumentContentPart = { readonly type: 'text'; readonly text: string }
-type NuExtractMode = 'template-generation'
 /** Whose configuration and keys a model call uses: the Project Context's owner. Background and (from M4/M5) workflow
  *  calls carry only this ID and resolve the rest when the call runs. */
 export type ModelCaller = Readonly<{ researcherAccountId: string }>
@@ -59,28 +63,12 @@ export async function resolveModelTarget(
   })
 }
 
-// ponytail: remember at most 256 routes per process; persist only if restart retries matter.
+// Keep the learned output capability local to this process.
 const promptOnlyRoutes = new Set<string>()
 
-// Match the entire diagnostic. A nested property, schema error or unrelated
-// parameter must not disable validation on later calls to this route.
 function rejectsOutputMode(error: APICallError, modelId?: string): boolean {
   const details = z.object({ error: z.object({ param: z.string().nullish() }) }).safeParse(error.data)
-  const param = details.success ? details.data.error.param : undefined
-  if (param && !/^(?:response_format|output_config|output_format|json_schema)$/i.test(param)) return false
-  let message = error.message.trim().replace(/['"\x60]/g, '').replace(/\.$/, '').trim()
-  // Compare a scoped suffix literally, so tags and slashes in Ollama IDs are data.
-  if (modelId) {
-    for (const prefix of [' for model ', ' with model ', ' for ', ' with ']) {
-      const suffix = prefix + modelId
-      if (message.endsWith(suffix)) {
-        message = message.slice(0, -suffix.length)
-        break
-      }
-    }
-  }
-  return /^(?:the )?(?:response_format|output_config|output_format|json_schema|structured outputs?) (?:is |are )?(?:not supported|unsupported)$/i.test(message) ||
-    /^(?:unsupported|unknown|unrecognized) (?:parameter|field|argument):? (?:response_format|output_config|output_format)$/i.test(message)
+  return rejectsOutputModeDiagnostic(error.message, details.success ? details.data.error.param : undefined, modelId)
 }
 
 async function generateWithRouteOutput(target: GeneralExecutionTarget, untraced: Parameters<typeof generateText>[0]) {
@@ -95,8 +83,7 @@ async function generateWithRouteOutput(target: GeneralExecutionTarget, untraced:
     if (!key || !request.output || !APICallError.isInstance(error) ||
       ![400, 422].includes(error.statusCode ?? 0) ||
       !rejectsOutputMode(error, target.attribution?.modelId)) throw error
-    if (promptOnlyRoutes.size >= 256) promptOnlyRoutes.delete(promptOnlyRoutes.values().next().value!)
-    promptOnlyRoutes.add(key)
+    cacheCapability(promptOnlyRoutes, key)
     return generateText({ ...options, output: undefined })
   }
 }
@@ -122,7 +109,6 @@ export async function executeSchemaSuggestion(
         signal: input.signal,
       })
     : generateWithNuExtract(target, {
-        mode: 'template-generation',
         documentParts: [{ type: 'text', text: input.guidance }, ...input.documentParts],
         temperature: input.temperature,
         signal: input.signal,
@@ -183,7 +169,6 @@ const OUTPUT_TRUNCATED = new ApiError(502, 'model_output_truncated', 'The model 
 async function generateWithNuExtract(
   target: NuExtractExecutionTarget,
   input: {
-    readonly mode: NuExtractMode
     readonly documentParts: readonly DocumentContentPart[]
     readonly temperature?: number
     readonly signal?: AbortSignal
@@ -193,38 +178,25 @@ async function generateWithNuExtract(
   // The attempt's signal carries the step's cancel signal (Task 2): a cancelled workflow ends the key wait or the fetch.
   const signal = withStepCancellation(input.signal)
   // The key is read inside the attempt, so a missing one waits for a page to resend it; nothing is sent after an abort.
-  let authorization: string | null
+  let credential: string | null
   try {
-    const key = await target.key(signal)
-    authorization = key === null ? null : `Bearer ${key}`
+    credential = await target.key(signal)
   } catch (error) {
     // model_key_required passes through unchanged.
     throw asModelOperationError(error, 'NuExtract generation failed.')
   }
   signal?.throwIfAborted()
   const url = appendProviderResource(target.baseUrl, 'chat/completions')
-  const requestBody = JSON.stringify({
-    model: target.modelId,
-    messages: [{ role: 'user', content: input.documentParts }],
-    chat_template_kwargs: { mode: input.mode, ...THINKING_OFF },
-    temperature: input.temperature ?? NON_THINKING_TEMPERATURE,
-    max_tokens: NUEXTRACT_MAX_TOKENS,
-  })
+  const request = providerJsonRequest('vllm', credential, templateGenerationRequest(target.modelId, input.documentParts, {
+    temperature: input.temperature,
+  }))
   // The AI SDK traces the general path; this span is the same record for NuExtract's raw chat completion.
   const attributes = { 'openinference.span.kind': 'LLM', 'llm.model_name': target.modelId }
   return inSpan(`chat ${target.modelId}`, { kind: SpanKind.CLIENT, attributes }, async (span) => {
-    if (captures('prompts')) span.setAttributes({ 'input.value': requestBody, 'input.mime_type': 'application/json' })
+    if (captures('prompts')) span.setAttributes({ 'input.value': request.body, 'input.mime_type': 'application/json' })
     let response: Response
     try {
-      response = await requestFetch(url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(authorization === null ? {} : { authorization }),
-        },
-        body: requestBody,
-        signal,
-      })
+      response = await requestFetch(url, { ...request, signal })
     } catch (error) {
       throw asModelOperationError(error, 'NuExtract generation failed.')
     }

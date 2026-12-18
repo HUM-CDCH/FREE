@@ -1,4 +1,5 @@
 import { type KeyboardEvent, type RefObject, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { isCliProvider } from '../../shared/providerCatalog'
 import type { ExtractionModelListing } from '../../shared/extraction.contract'
 import type {
   DeploymentModels,
@@ -482,7 +483,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
                 : undefined
             }
             onRefreshModels={(connection) => {
-              if (connection.provider === 'codex-cli' || connection.provider === 'claude-code') {
+              if (isCliProvider(connection.provider)) {
                 handleProviderRuntimeEvent(connection.provider, 'refresh')
               } else {
                 refreshProbe(connection, credentialFor(connection))

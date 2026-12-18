@@ -5,7 +5,25 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
-import type { ProbeResult, ProbeStatus } from '../../studio/shared/modelConfig.contract.ts'
+import { usesNuextractProtocol, type ProbeResult, type ProbeStatus } from '../../studio/shared/modelConfig.contract.ts'
+import {
+  connectedCatalog,
+  discoverHttpModels,
+  PROBE_TIMEOUT_MS,
+  type DiscoveryObservation,
+} from '../../studio/shared/providerDiscovery.ts'
+import { CLAUDE_STATIC_MODELS, providerDescriptors, type HttpProviderKind } from '../../studio/shared/providerCatalog.ts'
+import {
+  appendProviderResource,
+  cacheCapability,
+  diagnosticForModel,
+  isGoogleCredentialError,
+  providerJsonRequest,
+  readBoundedBody,
+  rejectsOutputModeDiagnostic,
+  templateGenerationRequest,
+  THINKING_OFF,
+} from '../../studio/shared/providerTransport.ts'
 import { FieldStream } from './field-stream.ts'
 import { format } from './format.ts'
 import {
@@ -39,7 +57,7 @@ export type Reply = {
 }
 export type BeforeRetry = () => Promise<void> | void
 export type HttpModelInfo = { id: string; label?: string }
-export type HttpProviderKind = Exclude<ProviderKind, 'codex-cli' | 'claude-code'>
+export type { HttpProviderKind }
 export type ListHttpModelsInput = { providerId: HttpProviderKind; baseUrl?: string | null; apiKey?: string }
 
 class Failure extends Error {
@@ -108,7 +126,6 @@ function object(text: string) {
   return value
 }
 
-const CAPABILITY_CACHE_MAX = 256
 const noExtraKwargsCache = new Set<string>()
 const noLogprobsCache = new Set<string>()
 const noFieldStreamCache = new Set<string>()
@@ -437,6 +454,10 @@ function isExplicitStructuredOutputRefusal(
   ) {
     return false
   }
+  // Raw chat completions never send the SDK-only output_config or output_format fields.
+  const scoped = diagnosticForModel(messageText, validModelId)
+  if (scoped === null) return false
+  if (STRUCTURED_OUTPUT_PARAM_RE.test(scoped) && rejectsOutputModeDiagnostic(scoped, paramOrLoc)) return true
   const refusalRe = validModelId ? makeExplicitMechanismRefusalRe(validModelId) : EXPLICIT_MECHANISM_REFUSAL_RE
   const onlyModesRe = validModelId ? makeOnlyNonSchemaModesRe(validModelId) : ONLY_NON_SCHEMA_MODES_RE
   // P4R8-9: Primary branch ALWAYS requires at least one complete refusal explicitly naming the
@@ -590,27 +611,13 @@ export function classifyHttp4xxError(
   return null
 }
 
-const HTTP_MODELS_TIMEOUT_MS = 15_000
-const HTTP_MODELS_MAX_BYTES = 1024 * 1024
-const HTTP_MODELS_MAX_PAGES = 20
-const HTTP_MODELS_MAX_COUNT = 10_000
 const HTTP_COMPLETION_MAX_BYTES = 16 * 1024 * 1024
 const HTTP_ERROR_MAX_BYTES = 512 * 1024
 export const DEFAULT_HTTP_CALL_TIMEOUT_MS = 300_000
-export const CLAUDE_STATIC_MODELS = ['fable', 'opus', 'sonnet', 'haiku'] as const
+export { CLAUDE_STATIC_MODELS }
 
 const LEADING_REASONING_RE = /^\s*<think>[\s\S]*?<\/think>\s*/
 const OUTER_JSON_FENCE_RE = /^```(?:json)?\s*([\s\S]*?)\s*```$/
-
-function cacheCapability(cache: Set<string>, entryKey: string) {
-  if (cache.has(entryKey)) {
-    cache.delete(entryKey)
-  } else if (cache.size >= CAPABILITY_CACHE_MAX) {
-    const oldest = cache.values().next().value
-    if (oldest !== undefined) cache.delete(oldest)
-  }
-  cache.add(entryKey)
-}
 
 export function resetTransportCapabilityCaches() {
   noExtraKwargsCache.clear()
@@ -704,6 +711,12 @@ function extractProviderErrorMessages(errBody: string): string[] {
   return plain ? [plain] : []
 }
 
+function providerDiagnostics(errBody: string, modelId?: string): string[] {
+  const messages = extractProviderErrorMessages(errBody)
+  if (messages.some(message => diagnosticForModel(message, modelId) === null)) return []
+  return messages.map(message => message.replace(/['"\x60]/g, '').trim())
+}
+
 function hasSchemaRejectionBlocker(
   normalized: string,
   nonMechanismParamRe: RegExp = NAMED_NON_MECHANISM_PARAM_RE,
@@ -721,9 +734,8 @@ function hasSchemaRejectionBlocker(
 export function isExplicitAnthropicToolUnsupported(errBody: string, modelId?: string): boolean {
   if (!errBody) return false
   const effectiveModelId = typeof modelId === 'string' && modelId.trim().length > 0 ? modelId.trim() : undefined
-  const messages = extractProviderErrorMessages(errBody)
-  if (messages.length === 0) return false
-  const normalizedMessages = messages.map((m) => m.replace(/['"`]/g, '').trim())
+  const normalizedMessages = providerDiagnostics(errBody, effectiveModelId)
+  if (!normalizedMessages.length) return false
   const nonMechRe = effectiveModelId
     ? makeNamedNonMechanismParamRe(ANTHROPIC_EXTRA_MECHANISM_ALT, effectiveModelId)
     : ANTHROPIC_NON_MECHANISM_PARAM_RE
@@ -748,9 +760,8 @@ export function isExplicitAnthropicToolUnsupported(errBody: string, modelId?: st
 export function isExplicitGoogleStructuredUnsupported(errBody: string, modelId?: string): boolean {
   if (!errBody) return false
   const effectiveModelId = typeof modelId === 'string' && modelId.trim().length > 0 ? modelId.trim() : undefined
-  const messages = extractProviderErrorMessages(errBody)
-  if (messages.length === 0) return false
-  const normalizedMessages = messages.map((m) => m.replace(/['"`]/g, '').trim())
+  const normalizedMessages = providerDiagnostics(errBody, effectiveModelId)
+  if (!normalizedMessages.length) return false
   const nonMechRe = effectiveModelId
     ? makeNamedNonMechanismParamRe(GOOGLE_EXTRA_MECHANISM_ALT, effectiveModelId)
     : GOOGLE_NON_MECHANISM_PARAM_RE
@@ -778,9 +789,8 @@ export function isExplicitGoogleStructuredUnsupported(errBody: string, modelId?:
 export function isExplicitOllamaStructuredUnsupported(errBody: string, modelId?: string): boolean {
   if (!errBody) return false
   const effectiveModelId = typeof modelId === 'string' && modelId.trim().length > 0 ? modelId.trim() : undefined
-  const messages = extractProviderErrorMessages(errBody)
-  if (messages.length === 0) return false
-  const normalizedMessages = messages.map((m) => m.replace(/['"`]/g, '').trim())
+  const normalizedMessages = providerDiagnostics(errBody, effectiveModelId)
+  if (!normalizedMessages.length) return false
   const nonMechRe = effectiveModelId
     ? makeNamedNonMechanismParamRe(OLLAMA_EXTRA_MECHANISM_ALT, effectiveModelId)
     : OLLAMA_NON_MECHANISM_PARAM_RE
@@ -807,74 +817,48 @@ export async function readBoundedText(
   onOversized?: () => void,
   consume?: (bytes: Uint8Array) => void,
 ): Promise<string> {
-  const headerLength = response.headers.get('content-length')
-  if (headerLength !== null) {
-    const declared = Number(headerLength)
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      onOversized?.()
-      await response.body?.cancel().catch(() => {})
-      reject('provider_unavailable', unbilled)
-    }
-  }
-  if (!response.body) {
-    const buf = new Uint8Array(await response.arrayBuffer())
-    if (buf.byteLength > maxBytes) {
-      onOversized?.()
-      reject('provider_unavailable', unbilled)
-    }
-    if (consume) { consume(buf); return '' }
-    return new TextDecoder('utf-8', { fatal: true }).decode(buf)
-  }
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
+  const { bytes, exceeded } = await readBoundedBody(response, maxBytes, { consume, onOversized })
+  if (exceeded) reject('provider_unavailable', unbilled)
+  return consume ? '' : new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+}
+
+async function discoverDesktopModels(
+  input: ListHttpModelsInput,
+  signal?: AbortSignal,
+  beforePage?: () => void,
+): Promise<DiscoveryObservation> {
+  if (!input || typeof input !== 'object') throw Error('invalid_connection')
+  const providerId = input.providerId
+  const baseUrl = httpBaseUrl(input)
+  const apiKey = input.apiKey
+  if (signal?.aborted) reject('cancelled', true)
+  const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS)
+  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
   try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      total += value.byteLength
-      if (total > maxBytes) {
-        onOversized?.()
-        await reader.cancel().catch(() => {})
-        reject('provider_unavailable', unbilled)
-      }
-      if (consume) consume(value)
-      else chunks.push(value)
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  if (consume) return ''
-  const merged = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) {
-    merged.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return new TextDecoder('utf-8', { fatal: true }).decode(merged)
-}
-
-function appendUrlPath(baseUrl: string, resource: string): string {
-  return `${baseUrl.replace(/\/+$/, '')}/${resource.replace(/^\/+/, '')}`
-}
-
-function discoveryHeaders(providerId: HttpProviderKind, apiKey?: string): Record<string, string> {
-  if (providerId === 'anthropic') {
-    return {
-      Accept: 'application/json',
-      'anthropic-version': '2023-06-01',
-      ...(apiKey ? { 'x-api-key': apiKey } : {}),
-    }
-  }
-  if (providerId === 'google') {
-    return {
-      Accept: 'application/json',
-      ...(apiKey ? { 'x-goog-api-key': apiKey } : {}),
-    }
-  }
-  return {
-    Accept: 'application/json',
-    ...(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}),
+    const result = await discoverHttpModels(providerId, baseUrl, apiKey ?? null, {
+      signal: combined,
+      fetch: (url, init) => fetch(url, { ...init, redirect: 'error' }),
+      beforePage: () => {
+        try {
+          beforePage?.()
+        } catch (error) {
+          if (error instanceof Failure) throw error
+          reject('connection_changed', true)
+        }
+      },
+      checkBody: raw => rejectEcho(raw, apiKey),
+      selectModel: ({ id, label }) => {
+        if (!isValidModelId(providerId, id) || (apiKey && id.includes(apiKey))) return null
+        return { id, label: label.trim() && !containsAuthUrl(label) ? label.trim() : id }
+      },
+    })
+    result.catalog.sort(({ id: a }, { id: b }) => (a < b ? -1 : a > b ? 1 : 0))
+    return result
+  } catch (error) {
+    if (signal?.aborted) reject('cancelled', true)
+    if (timeout.aborted) reject('timed_out', true)
+    if (error instanceof Failure) throw error
+    reject('provider_unavailable', true)
   }
 }
 
@@ -883,148 +867,10 @@ export async function listHttpModels(
   signal?: AbortSignal,
   beforePage?: () => void,
 ): Promise<HttpModelInfo[]> {
-  if (!input || typeof input !== 'object') throw Error('invalid_connection')
-  const providerId = input.providerId
-  const baseUrl = httpBaseUrl(input)
-  const apiKey = input.apiKey
-  if (signal?.aborted) reject('cancelled', true)
-  const timeout = AbortSignal.timeout(HTTP_MODELS_TIMEOUT_MS)
-  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
-  const resource = providerId === 'ollama' ? 'api/tags' : 'models'
-  const seen = new Map<string, string>()
-  let bytesRead = 0
-  let nextParams: Record<string, string> | null = null
-
-  try {
-    for (let page = 0; page === 0 || nextParams; page++) {
-      if (page >= HTTP_MODELS_MAX_PAGES) reject('provider_unavailable', true)
-      let url = appendUrlPath(baseUrl, resource)
-      if (nextParams) {
-        const u = new URL(url)
-        for (const [k, v] of Object.entries(nextParams)) u.searchParams.set(k, v)
-        url = u.href
-      }
-      const headers = discoveryHeaders(providerId, apiKey)
-      // P4R7-2: Invoke synchronous pagination guard with ZERO intervening awaits before `fetch(...)`
-      // so a queued Forget can never commit revocation between the guard and outbound HTTP dispatch.
-      if (beforePage) {
-        try {
-          beforePage()
-        } catch (err) {
-          if (signal?.aborted) reject('cancelled', true)
-          if (err instanceof Failure) throw err
-          reject(err instanceof Error && err.message === 'connection_changed' ? 'connection_changed' : 'connection_changed', true)
-        }
-      }
-      const response = await fetch(url, {
-        method: 'GET',
-        redirect: 'error',
-        signal: combined,
-        headers,
-      })
-      if (!response.ok) {
-        const errRaw = await readBoundedText(response, Math.min(HTTP_ERROR_MAX_BYTES, HTTP_MODELS_MAX_BYTES), true).catch(() => '')
-        if (response.status === 401 || response.status === 403) reject('credential_rejected', true)
-        if (providerId === 'google' && response.status === 400 && /api[_ ]key.*(?:invalid|not valid|expired)|API_KEY_INVALID/i.test(errRaw)) {
-          reject('credential_rejected', true)
-        }
-        reject('provider_unavailable', true)
-      }
-      const remaining = HTTP_MODELS_MAX_BYTES - bytesRead
-      if (remaining <= 0) {
-        await response.body?.cancel().catch(() => {})
-        reject('provider_unavailable', true)
-      }
-      const raw = await readBoundedText(response, remaining, true)
-      bytesRead += Buffer.byteLength(raw, 'utf8')
-      rejectEcho(raw, apiKey)
-      let parsed: Record<string, unknown>
-      try { parsed = object(raw) } catch { reject('provider_unavailable', true) }
-
-      if (providerId === 'ollama') {
-        if (!Array.isArray(parsed.models)) reject('provider_unavailable', true)
-        for (const item of parsed.models) {
-          if (!item || typeof item !== 'object') continue
-          const rec = item as Record<string, unknown>
-          const id = typeof rec.name === 'string' ? rec.name : typeof rec.model === 'string' ? rec.model : undefined
-          if (!id || !isValidModelId('ollama', id) || (apiKey && id.includes(apiKey))) continue
-          if (!seen.has(id)) {
-            if (seen.size >= HTTP_MODELS_MAX_COUNT) reject('provider_unavailable', true)
-            seen.set(id, id)
-          }
-        }
-        nextParams = null
-      } else if (providerId === 'google') {
-        if (!Array.isArray(parsed.models)) reject('provider_unavailable', true)
-        for (const item of parsed.models) {
-          if (!item || typeof item !== 'object') continue
-          const rec = item as Record<string, unknown>
-          const rawName = typeof rec.name === 'string' ? rec.name : undefined
-          if (!rawName) continue
-          const id = rawName.startsWith('models/') ? rawName.slice('models/'.length) : rawName
-          if (!isValidModelId('google', id) || (apiKey && id.includes(apiKey))) continue
-          const displayName =
-            typeof rec.displayName === 'string' && rec.displayName.trim() && !containsAuthUrl(rec.displayName)
-              ? rec.displayName.trim()
-              : id
-          if (!seen.has(id)) {
-            if (seen.size >= HTTP_MODELS_MAX_COUNT) reject('provider_unavailable', true)
-            seen.set(id, displayName)
-          }
-        }
-        const token = parsed.nextPageToken
-        if (token !== undefined && typeof token !== 'string') reject('provider_unavailable', true)
-        nextParams = token ? { pageToken: token } : null
-      } else if (providerId === 'anthropic') {
-        if (!Array.isArray(parsed.data)) reject('provider_unavailable', true)
-        for (const item of parsed.data) {
-          if (!item || typeof item !== 'object') continue
-          const rec = item as Record<string, unknown>
-          const id = typeof rec.id === 'string' ? rec.id : undefined
-          if (!id || !isValidModelId('anthropic', id) || (apiKey && id.includes(apiKey))) continue
-          const label =
-            typeof rec.display_name === 'string' && rec.display_name.trim() && !containsAuthUrl(rec.display_name)
-              ? rec.display_name.trim()
-              : id
-          if (!seen.has(id)) {
-            if (seen.size >= HTTP_MODELS_MAX_COUNT) reject('provider_unavailable', true)
-            seen.set(id, label)
-          }
-        }
-        if (parsed.has_more === true) {
-          if (typeof parsed.last_id !== 'string' || !parsed.last_id) reject('provider_unavailable', true)
-          nextParams = { after_id: parsed.last_id }
-        } else {
-          nextParams = null
-        }
-      } else {
-        if (!Array.isArray(parsed.data)) reject('provider_unavailable', true)
-        for (const item of parsed.data) {
-          if (!item || typeof item !== 'object') continue
-          const rec = item as Record<string, unknown>
-          const id = typeof rec.id === 'string' ? rec.id : undefined
-          if (!id || !isValidModelId(providerId, id) || (apiKey && id.includes(apiKey))) continue
-          const label =
-            typeof rec.display_name === 'string' && rec.display_name.trim() && !containsAuthUrl(rec.display_name)
-              ? rec.display_name.trim()
-              : id
-          if (!seen.has(id)) {
-            if (seen.size >= HTTP_MODELS_MAX_COUNT) reject('provider_unavailable', true)
-            seen.set(id, label)
-          }
-        }
-        nextParams = null
-      }
-    }
-    return [...seen.entries()]
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .map(([id, label]) => (label !== id ? { id, label } : { id }))
-  } catch (error) {
-    if (signal?.aborted) reject('cancelled', true)
-    if (timeout.aborted) reject('timed_out', true)
-    if (error instanceof Failure) throw error
-    reject('provider_unavailable', true)
-  }
+  const result = await discoverDesktopModels(input, signal, beforePage)
+  if (result.status === 'authentication_failed') reject('credential_rejected', true)
+  if (result.status !== 'connected') reject('provider_unavailable', true)
+  return result.catalog.map(({ id, label }) => (label !== id ? { id, label } : { id }))
 }
 
 export async function probeProviderConnection(
@@ -1047,17 +893,13 @@ export async function probeProviderConnection(
     catalog: [],
   })
   if (input.provider === 'codex-cli') {
-    const timeout = AbortSignal.timeout(HTTP_MODELS_TIMEOUT_MS)
+    const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS)
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
     try {
       const cat = input.codexModels ? await input.codexModels(combined) : await listCodexModels(combined)
       if (cat.status === 'ready') {
-        return {
-          checkedAt,
-          status: 'connected',
-          message: `Connected. ${cat.models.length} model${cat.models.length === 1 ? '' : 's'} available.`,
-          catalog: cat.models.map(m => ({ id: m.id, label: m.label || m.id })),
-        }
+        const catalog = cat.models.map(m => ({ id: m.id, label: m.label || m.id }))
+        return { checkedAt, ...connectedCatalog(catalog) }
       }
       if (cat.status === 'not_installed') return fail('not_installed', 'Codex CLI is not installed.')
       if (cat.status === 'unauthenticated') return fail('authentication_failed', 'Codex CLI is not authenticated.')
@@ -1069,18 +911,13 @@ export async function probeProviderConnection(
     }
   }
   if (input.provider === 'claude-code') {
-    const timeout = AbortSignal.timeout(HTTP_MODELS_TIMEOUT_MS)
+    const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS)
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
     try {
       const status = await checkClaudeAuthStatus(combined, input.claudeExecutable)
       if (status.state === 'authenticated') {
         const catalog = CLAUDE_STATIC_MODELS.map(id => ({ id, label: id }))
-        return {
-          checkedAt,
-          status: 'connected',
-          message: `Connected. ${catalog.length} models available.`,
-          catalog,
-        }
+        return { checkedAt, ...connectedCatalog(catalog) }
       }
       if (status.state === 'not_installed') return fail('not_installed', 'Claude Code CLI is not installed.')
       if (status.state === 'unauthenticated') return fail('authentication_failed', 'Claude Code CLI is not authenticated.')
@@ -1092,18 +929,12 @@ export async function probeProviderConnection(
     }
   }
   try {
-    const models = await listHttpModels(
+    const result = await discoverDesktopModels(
       { providerId: input.provider, baseUrl: input.baseUrl, apiKey: input.apiKey },
       signal,
       input.beforePage,
     )
-    const catalog = models.map(m => ({ id: m.id, label: m.label || m.id }))
-    return {
-      checkedAt,
-      status: 'connected',
-      message: `Connected. ${catalog.length} model${catalog.length === 1 ? '' : 's'} available.`,
-      catalog,
-    }
+    return { checkedAt, ...result }
   } catch (error) {
     if (signal?.aborted) reject('cancelled', true)
     const code = error instanceof Error ? error.message : ''
@@ -1226,23 +1057,19 @@ export async function tokenize(
   const system = schemaSystem(request.system, hidden ? undefined : schema)
   const promptOnly = promptOnlyCache.has(capabilityCacheKey(providerId, baseUrl, id, apiKey, responseFormat))
   const extra = !noExtraKwargsCache.has(capabilityCacheKey(providerId, baseUrl, id, apiKey))
-  const body = JSON.stringify({
+  const init = providerJsonRequest(providerId, apiKey, {
     model: id,
     add_generation_prompt: true,
     messages: [
       { role: 'system', content: promptOnly ? promptOnlySystem(system, responseFormat, hidden ? schema : undefined) : system },
       { role: 'user', content: request.user },
     ],
-    ...(extra ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+    ...(extra ? { chat_template_kwargs: THINKING_OFF } : {}),
   })
   // Preserve any routing prefix before the OpenAI API suffix, including behind a reverse proxy.
-  const endpoint = appendUrlPath(baseUrl.replace(/\/v1\/*$/, ''), 'tokenize')
+  const endpoint = appendProviderResource(baseUrl.replace(/\/v1\/*$/, ''), 'tokenize')
   runVerifyDispatchSync(config, signal)
-  const { response, clear, abort } = await fetchWithCallTimeout(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...(apiKey && { Authorization: 'Bearer ' + apiKey }) },
-    body,
-  }, signal, 60_000)
+  const { response, clear, abort } = await fetchWithCallTimeout(endpoint, init, signal, 60_000)
   try {
     if (!response.ok) {
       abort()
@@ -1357,21 +1184,11 @@ async function http(
   await runVerifyRetry(beforeRetry, signal)
 
   // NuExtract on vLLM (Schema Suggestion ONLY): single user message, mode: 'template-generation', temperature: 0.2.
-  if (providerId === 'vllm' && request.nuextractMode === true && /nuextract/i.test(id)) {
+  if (request.nuextractMode === true && usesNuextractProtocol(providerDescriptors[providerId], id)) {
     const combinedPrompt = system.trim() ? `${system.trim()}\n\n${user}` : user
-    const payload = {
-      model: id,
-      messages: [{ role: 'user', content: combinedPrompt }],
-      chat_template_kwargs: { mode: 'template-generation', enable_thinking: false },
-      temperature: 0.2,
-      max_tokens,
-    }
-    const endpoint = appendUrlPath(baseUrl, 'chat/completions')
-    const init = {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}) },
-      body: JSON.stringify(payload),
-    }
+    const payload = templateGenerationRequest(id, combinedPrompt, { maxTokens: max_tokens })
+    const endpoint = appendProviderResource(baseUrl, 'chat/completions')
+    const init = providerJsonRequest(providerId, apiKey, payload)
     runVerifyDispatchSync(config, signal)
     const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
       endpoint,
@@ -1450,13 +1267,13 @@ async function http(
           ? {
               max_tokens,
               temperature: 0,
-              ...(sendExtraKwargs ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+              ...(sendExtraKwargs ? { chat_template_kwargs: THINKING_OFF } : {}),
             }
           : {
               max_tokens,
               temperature: 0,
               ...(sendExtraKwargs
-                ? { truncate: false, chat_template_kwargs: { enable_thinking: false } }
+                ? { truncate: false, chat_template_kwargs: THINKING_OFF }
                 : {}),
             }),
     }
@@ -1468,12 +1285,8 @@ async function http(
       }
     }
 
-    const endpoint = appendUrlPath(baseUrl, 'chat/completions')
-    const init = {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(apiKey && { Authorization: 'Bearer ' + apiKey }) },
-      body: JSON.stringify(payload),
-    }
+    const endpoint = appendProviderResource(baseUrl, 'chat/completions')
+    const init = providerJsonRequest(providerId, apiKey, payload)
     runVerifyDispatchSync(config, signal)
     const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
       endpoint,
@@ -1593,12 +1406,8 @@ async function httpOllama(
     }
 
     // Never read OLLAMA_API_KEY from env; keyless connections remain strictly anonymous.
-    const endpoint = appendUrlPath(baseUrl, 'api/chat')
-    const init = {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}) },
-      body: JSON.stringify(payload),
-    }
+    const endpoint = appendProviderResource(baseUrl, 'api/chat')
+    const init = providerJsonRequest(providerId, apiKey, payload)
     runVerifyDispatchSync(config, signal)
     const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
       endpoint,
@@ -1698,16 +1507,8 @@ async function httpAnthropic(
         : {}),
     }
 
-    const endpoint = appendUrlPath(baseUrl, 'messages')
-    const init = {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify(payload),
-    }
+    const endpoint = appendProviderResource(baseUrl, 'messages')
+    const init = providerJsonRequest(providerId, apiKey, payload)
     runVerifyDispatchSync(config, signal)
     const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
       endpoint,
@@ -1812,15 +1613,8 @@ async function httpGoogle(
       generationConfig,
     }
     const method = fieldListener(request) ? 'streamGenerateContent?alt=sse' : 'generateContent'
-    const endpoint = appendUrlPath(baseUrl, `models/${encodeURIComponent(id)}:${method}`)
-    const init = {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      body: JSON.stringify(payload),
-    }
+    const endpoint = appendProviderResource(baseUrl, `models/${encodeURIComponent(id)}:${method}`)
+    const init = providerJsonRequest(providerId, apiKey, payload)
     runVerifyDispatchSync(config, signal)
     const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
       endpoint,
@@ -1832,7 +1626,7 @@ async function httpGoogle(
       if (!response.ok) {
         const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES, false, abort).catch(() => '')
         if ([401, 403].includes(response.status)) reject('credential_rejected', true)
-        if (response.status === 400 && /api[_ ]key.*(?:invalid|not valid|expired)|API_KEY_INVALID/i.test(errBody)) {
+        if (response.status === 400 && isGoogleCredentialError(errBody)) {
           reject('credential_rejected', true)
         }
         if (response.status === 429) reject('provider_unavailable', true)
@@ -3326,7 +3120,7 @@ export async function checkClaudeAuthStatus(
         cwd,
         env: buildClaudeEnv(),
         signal,
-        timeoutMs: HTTP_MODELS_TIMEOUT_MS,
+        timeoutMs: PROBE_TIMEOUT_MS,
         maxStdoutBytes: 256 * 1024,
         maxStderrBytes: 64 * 1024,
       },

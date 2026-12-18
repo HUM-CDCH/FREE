@@ -19,6 +19,7 @@ import {
   isExplicitOllamaStructuredUnsupported,
   listCodexModels,
   listHttpModels,
+  probeProviderConnection,
   resetTransportCapabilityCaches,
   resolveCodexExecutable,
 } from '../src/transport.ts'
@@ -176,7 +177,7 @@ test('Both API transports use a closed wire schema while keeping the exact tuple
     'x-free-type': 'title',
   })
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    sent = { url, body: JSON.parse(options.body), auth: options.headers.Authorization, redirect: options.redirect }
+    sent = { url, body: JSON.parse(options.body), auth: new Headers(options.headers).get('authorization'), redirect: options.redirect }
     return Response.json({
       model: config.id,
       choices: [{ message: { content: output }, finish_reason: 'stop' }],
@@ -906,6 +907,33 @@ test('responseFormat supports json_object and text without schema, and maps leng
   )
 })
 
+test('Desktop discovery uses Studio probe statuses and keeps native credential and redirect guards', async t => {
+  const apiKey = randomUUID()
+  const urls: string[] = []
+  const replies = [
+    Response.json({ models: [{ name: 'models/gemini' }], nextPageToken: 'more' }),
+    Response.json({ models: [], nextPageToken: 1 }),
+    Response.json({ error: { status: 'API_KEY_INVALID' } }, { status: 400 }),
+    Response.json({ models: [{ name: 'models/gemini' }], nextPageToken: apiKey }),
+  ]
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    urls.push(url)
+    assert.equal(init.redirect, 'error')
+    assert.equal(new Headers(init.headers).get('x-goog-api-key'), apiKey)
+    return replies.shift()!
+  })
+  const input = { provider: 'google' as const, apiKey }
+  const malformed = await probeProviderConnection(input)
+  assert.equal(malformed.status, 'invalid_response')
+  assert.deepEqual(malformed.catalog, [])
+  assert.equal((await probeProviderConnection(input)).status, 'authentication_failed')
+  const echoed = await probeProviderConnection(input)
+  assert.notEqual(echoed.status, 'connected')
+  assert.deepEqual(echoed.catalog, [])
+  assert.equal(urls.length, 4)
+  assert.equal(JSON.stringify({ urls, echoed }).includes(apiKey), false)
+})
+
 test('listHttpModels fetches sorted deduplicated models with destination, auth, redirect, size, and abort guards', async (t) => {
   const modelsServer = createServer((req, res) => {
     if (req.url === '/v1/models') {
@@ -1625,6 +1653,21 @@ test('mode lists on properties never expose the challenge or change the next pro
     assert.ok(challenge)
     assert.equal(prompt.includes(challenge), false)
   }
+})
+
+test('unrelated output fields and other named models never authorize a prompt-only retry', () => {
+  const model = 'team/atlas:7b'
+  for (const diagnostic of [
+    'response_format is not supported for model other:1b.',
+    'response_format is not supported for team/atlas:8b.',
+    'output_format is not supported.',
+    'output_config is not supported.',
+  ]) {
+    assert.equal(classifyHttp4xxError(diagnostic, model), null, diagnostic)
+    assert.equal(isExplicitOllamaStructuredUnsupported(diagnostic, model), false, diagnostic)
+  }
+  assert.equal(isExplicitOllamaStructuredUnsupported('Unsupported JSON schema for model other:1b.', model), false)
+  assert.equal(isExplicitOllamaStructuredUnsupported('Unsupported JSON schema for model team/atlas:7b.', model), true)
 })
 
 test('Ollama schema words in a configured model ID do not hide real validation errors', () => {

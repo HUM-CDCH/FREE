@@ -17,17 +17,26 @@ import type {
   DeploymentModels,
   ModelConfig,
   ModelConnection,
-  ModelDescriptor,
   ProbeResult,
-  ProbeStatus,
   ProviderDescriptor,
   ProviderKind,
 } from '../shared/modelConfig.contract.js'
 import { selectedRoute, usesNuextractProtocol } from '../shared/modelConfig.contract.js'
+import {
+  connectedCatalog,
+  discoverHttpModels,
+  observation,
+  PROBE_TIMEOUT_MS,
+  type DiscoveryObservation,
+} from '../shared/providerDiscovery.js'
+import { withThinkingOff } from '../shared/providerTransport.js'
+import { CLAUDE_STATIC_MODELS, isCliProvider, providerDescriptors } from '../shared/providerCatalog.js'
 import { deploymentModels } from './_deployment_models.js'
 import { ApiError } from './_http.js'
 import { requireModelKey, studioProcess, withStepCancellation, type ModelKeyCache } from './_model_keys.js'
 
+export { PROVIDERS } from '../shared/providerCatalog.js'
+export { appendProviderResource, readBoundedBody, THINKING_OFF, withThinkingOff } from '../shared/providerTransport.js'
 
 function refuseTruncation(init: RequestInit | undefined): { body?: string } {
   if (typeof init?.body !== 'string') return {}
@@ -50,7 +59,6 @@ export type ProviderProbeDependencies = {
 type DiscoveryContext = Required<Pick<ProviderProbeDependencies, 'fetch' | 'codexListModels' | 'claudeStatus'>> & {
   signal: AbortSignal
 }
-type DiscoveryObservation = Omit<ProbeResult, 'checkedAt'>
 export type ModelFactory = (connection: ModelConnection, modelId: string, credential: string | null) => LanguageModel
 
 type ProviderEntry = ProviderDescriptor & {
@@ -60,22 +68,7 @@ type ProviderEntry = ProviderDescriptor & {
 }
 export type ProviderTable = { [K in ProviderKind]: ProviderEntry & { kind: K } }
 
-const MAX_DISCOVERY_BYTES = 1024 * 1024
-const MAX_DISCOVERY_PAGES = 20
-const MAX_MODELS = 10_000
-const MAX_MODEL_TEXT = 512
-const MAX_MESSAGE_TEXT = 512
-
-/** Truncate to `limit` code points, so a surrogate pair is never split. */
-const boundText = (value: string, limit: number) => [...value].slice(0, limit).join('')
-
-const PROBE_TIMEOUT_MS = 15_000
 const execFile = promisify(execFileCallback)
-
-/** A provider base already includes every researcher-supplied path prefix. */
-export function appendProviderResource(baseUrl: string, resource: string): string {
-  return `${baseUrl.replace(/\/+$/, '')}/${resource.replace(/^\/+/, '')}`
-}
 
 function isolatedCodexWorkingDirectory(): string {
   try {
@@ -191,208 +184,15 @@ async function productionClaudeStatus(signal: AbortSignal): Promise<void> {
 
 
 /** One response of a model list: its models, and the query parameters that request the next page, if there is one. */
-type CatalogPage = { models: readonly ModelDescriptor[]; next: Record<string, string> | null }
-
-/**
- * Lists the models page by page while the provider's own parser finds a next page. The 1 MiB, model and text bounds
- * hold across all pages, and probeConnection's deadline across all requests; a list that would pass them is refused
- * whole, never shown as if it were complete.
- */
-function httpDiscovery(
-  resource: string,
-  headers: (credential: string | null) => Record<string, string>,
-  parse: (value: unknown) => CatalogPage,
-) {
-  return async (
-    connection: ModelConnection,
-    credential: string | null,
-    context: DiscoveryContext,
-  ): Promise<DiscoveryObservation> => {
-    const models: ModelDescriptor[] = []
-    let bytesRead = 0
-    let next: Record<string, string> | null = null
-    for (let page = 0; page === 0 || next; page++) {
-      if (page === MAX_DISCOVERY_PAGES) {
-        return observation('invalid_response', `The provider listed more than ${MAX_DISCOVERY_PAGES} pages of models.`)
-      }
-      let url = appendProviderResource(connection.baseUrl!, resource)
-      if (next) {
-        const paged = new URL(url)
-        for (const [name, value] of Object.entries(next)) paged.searchParams.set(name, value)
-        url = paged.href
-      }
-      let response: Response
-      try {
-        response = await context.fetch(url, {
-          method: 'GET',
-          headers: headers(credential),
-          signal: context.signal,
-        })
-      } catch (error) {
-        if (context.signal.aborted) throw error
-        return observation('unreachable', 'The provider could not be reached.')
-      }
-
-      const body = await readBoundedBody(response, MAX_DISCOVERY_BYTES - bytesRead)
-      if (body.exceeded) {
-        return observation('invalid_response', 'The provider response exceeded the 1 MiB limit.')
-      }
-      bytesRead += body.bytes.byteLength
-      if (!response.ok) {
-        return response.status === 401 || response.status === 403
-          ? observation('authentication_failed', 'The provider rejected authentication.')
-          : observation('discovery_failed', 'The provider could not list models.')
-      }
-
-      let value: unknown
-      try {
-        value = JSON.parse(new TextDecoder().decode(body.bytes))
-      } catch {
-        return observation('invalid_response', 'The provider returned invalid JSON.')
-      }
-      try {
-        const listed = parse(value)
-        for (const model of listed.models) models.push(model)
-        next = listed.next
-      } catch {
-        return observation('invalid_response', 'The provider returned an invalid model catalog.')
-      }
-    }
-    try {
-      const catalog = boundedCatalog(models)
-      return {
-        status: 'connected',
-        message: boundText(`Connected. ${catalog.length} model${catalog.length === 1 ? '' : 's'} available.`, MAX_MESSAGE_TEXT),
-        catalog,
-      }
-    } catch {
-      return observation('invalid_response', 'The provider returned an invalid model catalog.')
-    }
+async function discoverHttp(
+  connection: ModelConnection,
+  credential: string | null,
+  context: DiscoveryContext,
+): Promise<DiscoveryObservation> {
+  if (isCliProvider(connection.provider) || !connection.baseUrl) {
+    return observation('discovery_failed', 'The connection configuration is invalid.')
   }
-}
-
-/** At most `limit` bytes of the body; a longer body is cancelled at the first piece past it, and marked `exceeded`. */
-export async function readBoundedBody(response: Response, limit: number): Promise<{ bytes: Uint8Array; exceeded: boolean }> {
-  if (response.body === null) return { bytes: new Uint8Array(), exceeded: false }
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let size = 0
-  let exceeded = false
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      const remaining = limit - size
-      if (remaining > 0) {
-        const kept = value.byteLength <= remaining ? value : value.subarray(0, remaining)
-        chunks.push(kept)
-        size += kept.byteLength
-      }
-      if (value.byteLength > remaining) {
-        exceeded = true
-        await reader.cancel()
-        break
-      }
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  const bytes = new Uint8Array(size)
-  let offset = 0
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return { bytes, exceeded }
-}
-
-function observation(
-  status: Exclude<ProbeStatus, 'connected' | 'timed_out'>,
-  message: string,
-): DiscoveryObservation {
-  return {
-    status,
-    message: boundText(message, MAX_MESSAGE_TEXT),
-    catalog: [],
-  }
-}
-
-function boundedCatalog(models: readonly ModelDescriptor[]): ModelDescriptor[] {
-  const seen = new Set<string>()
-  const catalog: ModelDescriptor[] = []
-  for (const model of models) {
-    if (
-      typeof model.id !== 'string' ||
-      typeof model.label !== 'string' ||
-      model.id.length === 0 ||
-      model.label.length === 0 ||
-      [...model.id].length > MAX_MODEL_TEXT ||
-      [...model.label].length > MAX_MODEL_TEXT
-    ) {
-      throw new Error('invalid model')
-    }
-    if (seen.has(model.id)) continue
-    seen.add(model.id)
-    if (seen.size > MAX_MODELS) throw new Error('too many models')
-    catalog.push({ id: model.id, label: model.label })
-  }
-  return catalog
-}
-
-function record(value: unknown): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('expected object')
-  return value as Record<string, unknown>
-}
-
-function arrayField(value: unknown, field: string): readonly unknown[] {
-  const array = record(value)[field]
-  if (!Array.isArray(array)) throw new Error('expected array')
-  return array
-}
-
-function stringField(value: unknown, field: string): string {
-  const result = record(value)[field]
-  if (typeof result !== 'string') throw new Error('expected string')
-  return result
-}
-
-/** OpenAI-style `/models` lists everything in one response. */
-function openAiCatalog(value: unknown): CatalogPage {
-  const models = arrayField(value, 'data').map((item) => {
-    const id = stringField(item, 'id')
-    const candidate = record(item).display_name
-    return { id, label: typeof candidate === 'string' && candidate ? candidate : id }
-  })
-  return { models, next: null }
-}
-
-/** Anthropic pages with `has_more`; the next page starts after this page's `last_id`. */
-function anthropicCatalog(value: unknown): CatalogPage {
-  const { models } = openAiCatalog(value)
-  return { models, next: record(value).has_more === true ? { after_id: stringField(value, 'last_id') } : null }
-}
-
-function ollamaCatalog(value: unknown): CatalogPage {
-  const models = arrayField(value, 'models').map((item) => {
-    const data = record(item)
-    const id = typeof data.name === 'string' ? data.name : data.model
-    if (typeof id !== 'string') throw new Error('expected model name')
-    return { id, label: id }
-  })
-  return { models, next: null }
-}
-
-/** Google pages with `nextPageToken`, sent back as `pageToken`; its absence ends the list. */
-function googleCatalog(value: unknown): CatalogPage {
-  const models = arrayField(value, 'models').map((item) => {
-    const data = record(item)
-    const name = stringField(data, 'name')
-    const id = name.startsWith('models/') ? name.slice('models/'.length) : name
-    return { id, label: typeof data.displayName === 'string' && data.displayName ? data.displayName : id }
-  })
-  const token = record(value).nextPageToken
-  if (token !== undefined && typeof token !== 'string') throw new Error('expected page token')
-  return { models, next: token ? { pageToken: token } : null }
+  return discoverHttpModels(connection.provider, connection.baseUrl, credential, context)
 }
 
 async function discoverCodex(
@@ -402,13 +202,12 @@ async function discoverCodex(
 ): Promise<DiscoveryObservation> {
   try {
     const models = await context.codexListModels(context.signal)
-    const catalog = boundedCatalog(
+    return connectedCatalog(
       models.filter((model) => model.hidden !== true).map((model) => ({
         id: model.id,
         label: model.displayName || model.name || model.id,
       })),
     )
-    return { status: 'connected', message: `Connected. ${catalog.length} models available.`, catalog }
   } catch (error) {
     if (context.signal.aborted) throw error
     return cliObservation(error)
@@ -422,8 +221,7 @@ async function discoverClaude(
 ): Promise<DiscoveryObservation> {
   try {
     await context.claudeStatus(context.signal)
-    const catalog = ['fable', 'opus', 'sonnet', 'haiku'].map((id) => ({ id, label: id }))
-    return { status: 'connected', message: 'Connected. 4 models available.', catalog }
+    return connectedCatalog(CLAUDE_STATIC_MODELS.map((id) => ({ id, label: id })))
   } catch (error) {
     if (context.signal.aborted) throw error
     return cliObservation(error)
@@ -443,32 +241,12 @@ function cliObservation(error: unknown): DiscoveryObservation {
   return observation('discovery_failed', 'The provider CLI could not list models.')
 }
 
-const commonHttpHeaders = (credential: string | null): Record<string, string> => ({
-  accept: 'application/json',
-  ...(credential === null ? {} : { authorization: `Bearer ${credential}` }),
-})
-
-export const THINKING_OFF = { enable_thinking: false } as const
-
-export function withThinkingOff(body: Record<string, unknown>): Record<string, unknown> {
-  const kwargs = body.chat_template_kwargs
-  return {
-    ...body,
-    chat_template_kwargs: { ...THINKING_OFF, ...(kwargs && typeof kwargs === 'object' ? kwargs : {}) },
-  }
-}
-
 export const providerTable = {
   ollama: {
     // The SDK appends api/chat; FREE appends api/tags at its own call site.
-    kind: 'ollama',
-    label: 'Ollama',
-    transport: 'http',
-    defaultBaseUrl: 'http://127.0.0.1:11434',
-    authentication: 'optional',
-    supportsNuextract: false,
+    ...providerDescriptors.ollama,
     temperatureSupported: true,
-    discover: httpDiscovery('api/tags', commonHttpHeaders, ollamaCatalog),
+    discover: discoverHttp,
     createModel: (connection, modelId, credential) => {
       // ai-sdk-ollama does not forward call abort signals to client.chat.
       // Scope the HTTP signal to this call so cancellation also stops Ollama.
@@ -501,67 +279,34 @@ export const providerTable = {
     },
   },
   openai: {
-    kind: 'openai',
-    label: 'OpenAI',
-    transport: 'http',
-    defaultBaseUrl: 'https://api.openai.com/v1',
-    authentication: 'managed',
-    supportsNuextract: false,
+    ...providerDescriptors.openai,
     temperatureSupported: true,
-    discover: httpDiscovery('models', commonHttpHeaders, openAiCatalog),
+    discover: discoverHttp,
     createModel: (connection, modelId, credential) =>
       createOpenAI({ baseURL: connection.baseUrl!, apiKey: credential! }).responses(modelId),
   },
   anthropic: {
-    kind: 'anthropic',
-    label: 'Anthropic',
-    transport: 'http',
-    defaultBaseUrl: 'https://api.anthropic.com/v1',
-    authentication: 'managed',
-    supportsNuextract: false,
+    ...providerDescriptors.anthropic,
     temperatureSupported: true,
-    discover: httpDiscovery(
-      'models',
-      (credential) => ({ accept: 'application/json', 'anthropic-version': '2023-06-01', 'x-api-key': credential! }),
-      anthropicCatalog,
-    ),
+    discover: discoverHttp,
     createModel: (connection, modelId, credential) =>
       createAnthropic({ baseURL: connection.baseUrl!, apiKey: credential! })(modelId),
   },
   google: {
-    kind: 'google',
-    label: 'Google',
-    transport: 'http',
-    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    authentication: 'managed',
-    supportsNuextract: false,
+    ...providerDescriptors.google,
     temperatureSupported: true,
-    discover: httpDiscovery(
-      'models',
-      (credential) => ({ accept: 'application/json', 'x-goog-api-key': credential! }),
-      googleCatalog,
-    ),
+    discover: discoverHttp,
     createModel: (connection, modelId, credential) =>
       createGoogleGenerativeAI({ baseURL: connection.baseUrl!, apiKey: credential! })(modelId),
   },
   'codex-cli': {
-    kind: 'codex-cli',
-    label: 'Codex CLI',
-    transport: 'cli',
-    defaultBaseUrl: null,
-    authentication: 'external',
-    supportsNuextract: false,
+    ...providerDescriptors['codex-cli'],
     temperatureSupported: false,
     discover: discoverCodex,
     createModel: (_connection, modelId) => codexProvider()(modelId),
   },
   'claude-code': {
-    kind: 'claude-code',
-    label: 'Claude Code',
-    transport: 'cli',
-    defaultBaseUrl: null,
-    authentication: 'external',
-    supportsNuextract: false,
+    ...providerDescriptors['claude-code'],
     temperatureSupported: false,
     discover: discoverClaude,
     // `persistSession: false`: the CLI would otherwise keep each prompt and reply as a transcript under its own config
@@ -571,14 +316,9 @@ export const providerTable = {
       freshPerCall(() => claudeCode(modelId, { tools: [], settingSources: [], persistSession: false })),
   },
   'openai-compatible': {
-    kind: 'openai-compatible',
-    label: 'OpenAI-compatible',
-    transport: 'http',
-    defaultBaseUrl: null,
-    authentication: 'optional',
-    supportsNuextract: false,
+    ...providerDescriptors['openai-compatible'],
     temperatureSupported: true,
-    discover: httpDiscovery('models', commonHttpHeaders, openAiCatalog),
+    discover: discoverHttp,
     createModel: (connection, modelId, credential) =>
       createOpenAICompatible({
         name: 'free-openai-compatible',
@@ -591,14 +331,9 @@ export const providerTable = {
     // An OpenAI-compatible vLLM server. Thinking is off unless a call asks for
     // it: under greedy decoding Qwen3.x can reason until max_tokens and answer
     // nothing. vLLM passes chat_template_kwargs to the model's chat template.
-    kind: 'vllm',
-    label: 'vLLM',
-    transport: 'http',
-    defaultBaseUrl: null,
-    authentication: 'optional',
-    supportsNuextract: true,
+    ...providerDescriptors.vllm,
     temperatureSupported: true,
-    discover: httpDiscovery('models', commonHttpHeaders, openAiCatalog),
+    discover: discoverHttp,
     createModel: (connection, modelId, credential) =>
       createOpenAICompatible({
         name: 'free-vllm',
@@ -674,18 +409,6 @@ export function stepCancellable(model: LanguageModel): LanguageModel {
     },
   })
 }
-
-/** Serializable metadata only; backend capabilities and functions never cross HTTP. */
-export const PROVIDERS: readonly ProviderDescriptor[] = Object.values(providerTable).map(
-  ({ kind, label, transport, defaultBaseUrl, authentication, supportsNuextract }) => ({
-    kind,
-    label,
-    transport,
-    defaultBaseUrl,
-    authentication,
-    supportsNuextract,
-  }),
-)
 
 export async function probeConnection(
   connection: ModelConnection,

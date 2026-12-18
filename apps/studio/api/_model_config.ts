@@ -14,7 +14,7 @@ import {
 import { ApiError, boundedValidationDetails, type ValidationIssue } from './_http.js'
 import { DEPLOYMENT_IDS } from './_deployment_models.js'
 import { studioProcess, type ModelKeyCache } from './_model_keys.js'
-import { providerTable } from './_provider.js'
+import { providerDescriptors } from '../shared/providerCatalog.js'
 
 
 function emptyModelConfig(): ModelConfig {
@@ -51,7 +51,7 @@ function semanticIssues(config: ModelConfig): ValidationIssue[] {
       connectionById.set(connection.id, connection)
     }
 
-    const { authentication, transport } = providerTable[connection.provider]
+    const { authentication, transport } = providerDescriptors[connection.provider]
     if (transport === 'cli') {
       issues.push({ path: `${at}.provider`, message: 'CLI providers run on the server\'s own login; the operator enables them as deployment connections.' })
       return

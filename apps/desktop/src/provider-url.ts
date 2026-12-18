@@ -7,10 +7,13 @@
  * byte of the canonical endpoint.
  */
 
+import { providerDescriptors } from '../../studio/shared/providerCatalog.ts'
+
+// Desktop binds hosted credentials to these exact HTTPS destinations.
 export const PROVIDER_FIXED_BASE_URLS: Readonly<Record<string, string>> = {
-  openai: 'https://api.openai.com/v1',
-  anthropic: 'https://api.anthropic.com/v1',
-  google: 'https://generativelanguage.googleapis.com/v1beta',
+  openai: providerDescriptors.openai.defaultBaseUrl,
+  anthropic: providerDescriptors.anthropic.defaultBaseUrl,
+  google: providerDescriptors.google.defaultBaseUrl,
 }
 
 export const PROVIDER_CLI_BASE_URLS: Readonly<Record<string, string>> = {
@@ -18,7 +21,7 @@ export const PROVIDER_CLI_BASE_URLS: Readonly<Record<string, string>> = {
   'claude-code': 'claude://local',
 }
 
-export const PROVIDER_OLLAMA_DEFAULT_BASE_URL = 'http://127.0.0.1:11434'
+export const PROVIDER_OLLAMA_DEFAULT_BASE_URL = providerDescriptors.ollama.defaultBaseUrl
 
 const UTF8_ENCODER = new TextEncoder()
 

@@ -1,4 +1,6 @@
 import { type RefObject, useContext, useEffect, useId, useRef, useState } from 'react'
+import { providerDescriptors } from '../../studio/shared/providerCatalog.ts'
+import { PROVIDER_FIXED_BASE_URLS } from '../src/provider-url.ts'
 import { ConnectionField, FIELD_CLASS } from '../../studio/src/providerConfig/ConnectionField'
 import ProviderConfigPage from '../../studio/src/providerConfig/ProviderConfigPage'
 import { ProviderConfigApiContext } from '../../studio/src/providerConfigApi'
@@ -411,7 +413,7 @@ export function resolveEndpointApiKey(
   const trimmed = rawApiKey?.trim()
   if (!trimmed) return undefined
   if (
-    (provider === 'openai-compatible' || provider === 'ollama' || provider === 'vllm') &&
+    providerDescriptors[provider].transport === 'http' && !PROVIDER_FIXED_BASE_URLS[provider] &&
     (baseUrl?.trim() ?? '') !== keyTargetUrl.trim()
   ) {
     return undefined
@@ -1113,6 +1115,10 @@ export function NewConnection({
   const codexRuntimeReady = isCodexRuntimeUsable(codexRuntime)
   const [uncontrolledProvider, setUncontrolledProvider] = useState<Spec['provider']>(initialProvider)
   const provider = controlledProvider ?? uncontrolledProvider
+  const descriptor = providerDescriptors[provider]
+  const fixedBase = PROVIDER_FIXED_BASE_URLS[provider]
+  const usesCustomBaseUrl = descriptor.transport === 'http' && !fixedBase
+  const needsKey = descriptor.authentication === 'managed'
   const [ring, setRing] = useState('checking'), [attempt, retry] = useState(0)
   const [codexState, setCodexState] = useState<CodexCatalogState>(initialCatalog)
   const [codexModel, setCodexModel] = useState(initialModel)
@@ -1429,7 +1435,6 @@ export function NewConnection({
 
   async function loadHttpModels() {
     if (provider === 'codex-cli') return
-    const usesCustomBaseUrl = provider === 'openai-compatible' || provider === 'ollama' || provider === 'vllm'
     const baseUrl = usesCustomBaseUrl ? baseUrlInput.current?.value.trim() : undefined
     const apiKey =
       provider === 'claude-code'
@@ -1643,31 +1648,27 @@ export function NewConnection({
             : 'No models returned by /models. Enter the model ID manually.'}
         </p>
       )}
-      {provider !== 'codex-cli' && provider !== 'claude-code' && (
+      {descriptor.transport === 'http' && (
         <div key={provider} className="space-y-2.5">
-          {provider === 'openai-compatible' || provider === 'ollama' || provider === 'vllm' ? (
+          {usesCustomBaseUrl ? (
             <ConnectionField label="Base URL">
               <input
                 ref={baseUrlInput}
                 name="url"
                 type="url"
                 className={FIELD_CLASS}
-                placeholder={provider === 'ollama' ? 'http://127.0.0.1:11434' : 'https://…/v1'}
+                placeholder={descriptor.defaultBaseUrl ?? 'https://…/v1'}
                 spellCheck={false}
                 maxLength={2048}
-                required={provider !== 'ollama'}
+                required={!descriptor.defaultBaseUrl}
                 onChange={handleBaseUrlChange}
               />
             </ConnectionField>
-          ) : provider === 'anthropic' ? (
-            <p>Anthropic · <code>https://api.anthropic.com/v1</code></p>
-          ) : provider === 'google' ? (
-            <p>Google · <code>https://generativelanguage.googleapis.com/v1beta</code></p>
           ) : (
-            <p>OpenAI · <code>https://api.openai.com/v1/chat/completions</code></p>
+            <p>{descriptor.label} · <code>{fixedBase}{provider === 'openai' ? '/chat/completions' : ''}</code></p>
           )}
-          <ConnectionField label={provider === 'openai' || provider === 'anthropic' || provider === 'google' ? 'API key' : 'API key (optional)'}>
-            <input {...keyProps} ref={password} name="key" required={provider === 'openai' || provider === 'anthropic' || provider === 'google'} data-1p-ignore onChange={() => {
+          <ConnectionField label={needsKey ? 'API key' : 'API key (optional)'}>
+            <input {...keyProps} ref={password} name="key" required={needsKey} data-1p-ignore onChange={() => {
               keyTargetUrlRef.current = baseUrlInput.current?.value.trim() ?? ''
               httpModelsGenRef.current += 1
               setHttpModels(current => (current.phase === 'idle' ? current : { phase: 'idle' }))

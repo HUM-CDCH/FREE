@@ -1,6 +1,6 @@
 import { createContext, useContext } from 'react'
 import type { ExtractionSettings } from 'extraction/extraction-method'
-import type { ProviderKind } from '../../studio/shared/modelConfig.contract'
+import { PROVIDER_LABELS } from '../../studio/shared/providerCatalog.ts'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract'
 import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
 import type { Role, Target } from '../src/connections.ts'
@@ -8,16 +8,8 @@ import type { HardwareReport } from '../src/hardware.ts'
 import { sameCompatBaseUrl } from '../src/provider-url.ts'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 
-export const providers: Record<ProviderKind, string> = {
-  ollama: 'Ollama',
-  openai: 'OpenAI',
-  anthropic: 'Anthropic',
-  google: 'Google',
-  'codex-cli': 'Codex CLI',
-  'claude-code': 'Claude Code',
-  'openai-compatible': 'OpenAI compatible',
-  vllm: 'vLLM',
-}
+// Keep the familiar spelling in existing Desktop connection and history labels.
+export const providers = { ...PROVIDER_LABELS, 'openai-compatible': 'OpenAI compatible' }
 
 export type DesktopProject = Omit<WorkspaceState['projects'][number], 'createdAt' | 'pinned' | 'pinnedAt'> & {
   createdAt?: string

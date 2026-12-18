@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { activeSettings, type ExtractionSettings } from 'extraction/extraction-method'
+import { isCliProvider } from '../../studio/shared/providerCatalog.ts'
 import type { ExtractionModelListing } from '../../studio/shared/extraction.contract'
 import {
   apiBaseIssue,
@@ -105,7 +106,7 @@ function toProviderConfigError(reason: unknown): Error {
  * HTTP dispatch agree on every byte (including escaped reserved path bytes like `%3B`).
  */
 export function normalizeDesktopBaseUrl(provider: ProviderKind, baseUrl: string | null): string | null {
-  if (provider === 'codex-cli' || provider === 'claude-code') return null
+  if (isCliProvider(provider)) return null
   const trimmed = (baseUrl ?? '').trim()
   const canon = canonicalizeProviderBaseUrl(provider, trimmed)
   if (canon.ok) return canon.baseUrl
@@ -130,7 +131,7 @@ export function normalizeDesktopBaseUrl(provider: ProviderKind, baseUrl: string 
  * - `ollama`, `openai-compatible`, and `vllm` accept valid HTTP(S) URLs without userinfo/query/fragment/auth paths.
  */
 export function desktopBaseUrlIssue(provider: ProviderKind, baseUrl: string): string | null {
-  if (provider === 'codex-cli' || provider === 'claude-code') return null
+  if (isCliProvider(provider)) return null
   const fixed = PROVIDER_FIXED_BASE_URLS[provider]
   if (fixed) {
     const trimmed = baseUrl.trim()
@@ -190,7 +191,7 @@ export function shouldAutoProbeDesktopConnection(
   savedBaseUrls: ReadonlyMap<string, { provider: ProviderKind; baseUrl: string | null }>,
   options?: { hasTypedKey?: boolean },
 ): boolean {
-  if (connection.provider === 'codex-cli' || connection.provider === 'claude-code') return true
+  if (isCliProvider(connection.provider)) return true
   const canonicalBase = normalizeDesktopBaseUrl(connection.provider, connection.baseUrl) ?? ''
   if (isLoopbackHttpUrl(canonicalBase)) return true
   if (options?.hasTypedKey) return false
@@ -216,7 +217,7 @@ export function computeProviderDestinationDiff(
   const keyedIds = new Set(keys.map(k => k.connectionId))
   const changes: ProviderDestinationChange[] = []
   for (const conn of next.connections) {
-    if (conn.provider === 'codex-cli' || conn.provider === 'claude-code') continue
+    if (isCliProvider(conn.provider)) continue
     const canonicalBase = normalizeDesktopBaseUrl(conn.provider, conn.baseUrl) ?? ''
     if (!canonicalBase || isLoopbackHttpUrl(canonicalBase)) continue
     const before = prevById.get(conn.id)
