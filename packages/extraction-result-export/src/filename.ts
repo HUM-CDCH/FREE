@@ -22,5 +22,7 @@ export function createExportFilename(
   if (name.length === 0) name = "result";
 
   const suffix = `-${kind}.${format}`;
-  return `${name.slice(0, MAX_NAME_LENGTH - suffix.length).replace(/[ .]+$/g, "")}${suffix}`;
+  // A UTF-16 cut through a surrogate pair would not be a valid native filename.
+  const stem = name.slice(0, MAX_NAME_LENGTH - suffix.length).replace(/[\uD800-\uDBFF]$/u, "");
+  return `${stem.replace(/[ .]+$/g, "")}${suffix}`;
 }

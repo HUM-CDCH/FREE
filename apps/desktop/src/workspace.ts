@@ -37,7 +37,7 @@ import { DefinitionStore, assertSchemaDefinitionSize, parseDraft, sourceCoverage
 import { COMPARE_PAGES_LIMIT, DurableStore } from './durable.ts'
 import { correctionSourceContext } from './durable-helpers.ts'
 import { reviewExcerpts } from './evidence.ts'
-import { renderDurable, type DurableExportFixed, type ExportChoices } from './export.ts'
+import { readExportCut, renderDurable, type ExportChoices } from './export.ts'
 import { directory } from './directory.ts'
 import { preferencesDdl } from './archive.ts'
 import type { CodexRuntimeManager } from './codex-runtime.ts'
@@ -4179,47 +4179,8 @@ export class Workspace {
       case 'export': {
         const p = exportParams.parse(params)
         if ('snapshotVersion' in p) {
-          const state = this.durable.read(p.id)
-          const page = this.durable.page(
-            p.id,
-            { snapshotVersion: p.snapshotVersion, feedbackVersion: p.feedbackVersion },
-            { unbounded: true },
-          )
-          let selection = state.selection
-          if (p.snapshotVersion > 0) {
-            const selRow = this.q.selection(p.id, this.q.selectionAt(p.id, p.snapshotVersion))
-            if (selRow) {
-              selection = {
-                ...state.selection,
-                id: selRow.id,
-                ordinal: selRow.ordinal,
-                schemaRevisionId: selRow.inputs.schemaRevisionId,
-                schemaTree: selRow.inputs.schema,
-              }
-            }
-          }
-          const fixed: DurableExportFixed = {
-            state: {
-              extractionId: state.extractionId,
-              strategy: state.strategy,
-              sourceRevisionId: state.sourceRevisionId,
-              selection: {
-                ordinal: selection.ordinal,
-                schemaTree: isRecord(selection.schemaTree)
-                  ? (selection.schemaTree as NonNullable<DurableExportFixed['state']['selection']>['schemaTree'])
-                  : null,
-              },
-            },
-            page: {
-              status: page.status,
-              snapshotVersion: page.snapshotVersion,
-              feedbackVersion: page.feedbackVersion,
-              finalization: page.finalization,
-              review: page.review,
-              reviewCounts: page.reviewCounts,
-            },
-          }
-          return renderDurable(fixed, page.values, p.format, p.choices, state.source.name).then(payload =>
+          const { fixed, values, sourceName } = readExportCut(this.q, this.durable, p.id, p)
+          return renderDurable(fixed, values, p.format, p.choices, sourceName).then(payload =>
             Buffer.from(payload.bytes).toString('base64'),
           )
         }

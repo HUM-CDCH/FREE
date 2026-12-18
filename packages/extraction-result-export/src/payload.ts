@@ -22,7 +22,7 @@ import {
   type ExportChoices,
   type Table,
 } from "./table.js";
-import { createXlsxBytes, XLSX_MIME_TYPE, type CompanionSheet } from "./xlsx.js";
+import { createXlsxBlob, createXlsxBytes, XLSX_MIME_TYPE, type CompanionSheet } from "./xlsx.js";
 
 export const CSV_MIME_TYPE = "text/csv;charset=utf-8" as const;
 export const JSON_MIME_TYPE = "application/json" as const;
@@ -205,30 +205,32 @@ export async function buildDurableExportPayload(
   exportedAt = new Date().toISOString(),
 ): Promise<ExportPayload> {
   const filename = exportFilename(sourceName, fixed.page.snapshotVersion, format);
+  const blob = await buildDurableExportBlob(fixed, values, format, choices, sourceName, exportedAt);
+  return { bytes: new Uint8Array(await blob.arrayBuffer()), filename, mimeType: blob.type };
+}
+
+export async function buildDurableExportBlob(
+  fixed: DurableExportFixed,
+  values: readonly DurableExportValue[],
+  format: ExportFormat,
+  choices: ExportChoices = DEFAULT_EXPORT_CHOICES,
+  sourceName = fixed.state.extractionId,
+  exportedAt = new Date().toISOString(),
+): Promise<Blob> {
   if (format === "json") {
-    return {
-      bytes: utf8.encode(
-        JSON.stringify({ ...durableJsonDocument(fixed, values, sourceName), exportedAt }, null, 2),
-      ),
-      filename,
-      mimeType: JSON_MIME_TYPE,
-    };
+    const document = { ...durableJsonDocument(fixed, values, sourceName), exportedAt };
+    return new Blob([JSON.stringify(document, null, 2)], { type: JSON_MIME_TYPE });
   }
   const tables = durableExportTables(fixed, values, choices, sourceName, exportedAt);
   if (format === "csv") {
-    return {
-      bytes: utf8.encode(serializeCsv(tables.results)),
-      filename,
-      mimeType: CSV_MIME_TYPE,
-    };
+    return new Blob([serializeCsv(tables.results)], { type: CSV_MIME_TYPE });
   }
   if (format === "xlsx") {
-    const bytes = await createXlsxBytes(fitExcelTable(tables.results), [
+    return createXlsxBlob(fitExcelTable(tables.results), [
       { sheet: EXTRACTION_SHEET, table: fitExcelTable(tables.extraction) },
       { sheet: EVIDENCE_SHEET, table: fitExcelTable(tables.evidence) },
       { sheet: DISAGREEMENTS_SHEET, table: fitExcelTable(tables.disagreements) },
     ]);
-    return { bytes, filename, mimeType: XLSX_MIME_TYPE };
   }
   throw new Error(`Unsupported export format: ${String(format)}`);
 }
@@ -250,27 +252,28 @@ export async function buildDurableBatchExportPayload(
     format,
     "batch-extraction-results",
   );
+  const blob = await buildDurableBatchExportBlob(batch, members, snapshots, format, choices, exportedAt);
+  return { bytes: new Uint8Array(await blob.arrayBuffer()), filename, mimeType: blob.type };
+}
+
+/** The browser can download this Blob directly. Only the native writer needs its bytes. */
+export async function buildDurableBatchExportBlob(
+  batch: { readonly batchExtractionId: string },
+  members: readonly DurableBatchExportMember[],
+  snapshots: readonly DurableBatchExportSnapshot[],
+  format: ExportFormat,
+  choices: ExportChoices = DEFAULT_EXPORT_CHOICES,
+  exportedAt = new Date().toISOString(),
+): Promise<Blob> {
   if (format === "json") {
-    return {
-      bytes: utf8.encode(
-        JSON.stringify(
-          {
-            exportedAt,
-            documents: snapshots.map(({ fixed, values, member }) => ({
-              ...durableJsonDocument(fixed, values, member.sourceDocumentName),
-              sourceDocumentId: member.sourceDocumentId,
-              ...((member.batchExtractionId ?? batch.batchExtractionId)
-                ? { batchExtractionId: member.batchExtractionId ?? batch.batchExtractionId }
-                : {}),
-            })),
-          },
-          null,
-          2,
-        ),
-      ),
-      filename,
-      mimeType: JSON_MIME_TYPE,
-    };
+    const documents = snapshots.map(({ fixed, values, member }) => ({
+      ...durableJsonDocument(fixed, values, member.sourceDocumentName),
+      sourceDocumentId: member.sourceDocumentId,
+      ...((member.batchExtractionId ?? batch.batchExtractionId)
+        ? { batchExtractionId: member.batchExtractionId ?? batch.batchExtractionId }
+        : {}),
+    }));
+    return new Blob([JSON.stringify({ exportedAt, documents }, null, 2)], { type: JSON_MIME_TYPE });
   }
   const registry = createFieldRegistry(
     snapshots.flatMap((snapshot) => snapshot.values),
@@ -306,11 +309,7 @@ export async function buildDurableBatchExportPayload(
     choices,
   );
   if (format === "csv") {
-    return {
-      bytes: utf8.encode(serializeCsv(results)),
-      filename,
-      mimeType: CSV_MIME_TYPE,
-    };
+    return new Blob([serializeCsv(results)], { type: CSV_MIME_TYPE });
   }
   if (format === "xlsx") {
     const membersTable: Table = {
@@ -366,8 +365,7 @@ export async function buildDurableBatchExportPayload(
       { sheet: EVIDENCE_SHEET, table: fitExcelTable(evidence) },
       { sheet: DISAGREEMENTS_SHEET, table: fitExcelTable(disagreements) },
     ];
-    const bytes = await createXlsxBytes(fitExcelTable(results), companions);
-    return { bytes, filename, mimeType: XLSX_MIME_TYPE };
+    return createXlsxBlob(fitExcelTable(results), companions);
   }
   throw new Error(`Unsupported export format: ${String(format)}`);
 }

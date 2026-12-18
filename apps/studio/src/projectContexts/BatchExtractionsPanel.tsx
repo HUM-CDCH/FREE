@@ -463,9 +463,10 @@ export default function BatchExtractionsPanel({
     return () => controller.abort()
   }, [durableApi, projectContextId, pinnedExtractionSchemaId, pinnedSchemaRevisionId, pinnedBatchSchemaReload])
 
-  /** One table of every member's saved values at its own result and decision versions, each row named by its Source Document. */
+  /** Each member contributes its own saved result and decision versions. */
   const exportOpenBatch = async (format: ExportFormat, choices: ExportChoices) => {
     if (!openBatch) return
+    setExportCoverage(null)
     const exported = await batchApi.exportBatch(
       { batchExtractionId: openBatch.batchExtractionId, name: openBatch.extractionSchemaName },
       openBatch.members.map((member) => ({
@@ -481,7 +482,12 @@ export default function BatchExtractionsPanel({
       durableApi,
     )
     if (exported !== true) return
-    setExportCoverage({ batchExtractionId: openBatch.batchExtractionId, message: 'Exported every member’s saved values at its own result and review versions: one row per record, named by its Source Document. Recall is unmeasured.' })
+    const coverage = {
+      json: 'The JSON includes every document, even those with no saved records.',
+      xlsx: 'The Members sheet lists every document. The Results sheet contains only saved records.',
+      csv: 'The CSV includes only saved records. Documents with no saved records have no rows.',
+    }
+    setExportCoverage({ batchExtractionId: openBatch.batchExtractionId, message: `${coverage[format]} Recall is unmeasured.` })
   }
   const recordBatch = useCallback((batch: BatchExtraction) => {
     historyGeneration.current += 1

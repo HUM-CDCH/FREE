@@ -432,6 +432,25 @@ fn tauri_main_window_capability_allows_event_listen_and_unlisten() {
     );
 }
 #[test]
+fn export_filename_keeps_version_and_comparison_suffixes_within_native_limits() {
+    for source in ["Scan".repeat(65), "📝".repeat(110), "商品".repeat(45)] {
+        for kind in [
+            "extraction-result-s12345",
+            "batch-extraction-results",
+            "compare-runs",
+            "batch-compare",
+        ] {
+            let name = format!("../{source}-{kind}.XLSX");
+            let hint = export_filename_hint(Some(&name), "xlsx");
+            assert!(hint.starts_with(source.chars().next().unwrap()));
+            assert!(hint.ends_with(&format!("-{kind}.xlsx")));
+            assert!(hint.len() <= 255 && hint.chars().count() <= 125);
+            assert!(!hint.contains('/'));
+        }
+    }
+}
+
+#[test]
 fn exporter() {
     assert_eq!(
         export_bytes("AP+A8J+Mjw==").unwrap(),

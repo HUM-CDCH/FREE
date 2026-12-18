@@ -333,17 +333,28 @@ fn export_filename_hint(raw: Option<&str>, ext: &str) -> String {
     } else {
         trimmed
     };
-    let clean_stem: String = without_ext
-        .trim()
-        .trim_end_matches('.')
-        .chars()
-        .take(120)
-        .collect();
-    if clean_stem.is_empty() {
-        fallback
-    } else {
-        format!("{clean_stem}.{ext}")
+    let stem = without_ext.trim().trim_end_matches('.');
+    if stem.is_empty() {
+        return fallback;
     }
+    // Keep both the source name and the export's identifying suffix (e.g.
+    // "-extraction-result-s17"). Bound the native hint in characters and bytes.
+    const MAX_STEM_CHARS: usize = 120;
+    const MAX_FILENAME_BYTES: usize = 255;
+    const TAIL_CHARS: usize = 40;
+    if stem.chars().count() <= MAX_STEM_CHARS && stem.len() + suffix.len() <= MAX_FILENAME_BYTES {
+        return format!("{stem}{suffix}");
+    }
+    let split = stem.char_indices().rev().nth(TAIL_CHARS - 1).unwrap().0;
+    let tail = &stem[split..];
+    let room = MAX_FILENAME_BYTES - tail.len() - suffix.len() - "...".len();
+    let head: String = stem[..split]
+        .char_indices()
+        .take(MAX_STEM_CHARS - TAIL_CHARS - "...".len())
+        .take_while(|(offset, ch)| offset + ch.len_utf8() <= room)
+        .map(|(_, ch)| ch)
+        .collect();
+    format!("{head}...{tail}{suffix}")
 }
 
 #[derive(Deserialize)]

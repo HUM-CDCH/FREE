@@ -255,7 +255,7 @@ it('CSV and XLSX keep disagreements explicit, including typed choices and batch 
     ['Record','Field','Part','Value','Read in','Evidence','Review'],
     [1,'year',null,1827,'p. 3','Not checked','Readings differ'],[1,'year',null,1828,'p. 3','Not checked','Readings differ'],
   ])
-  const chosen={...disputed,correction:{revision:1,decision:{action:'APPROVED',value:1827,choices:[{path:[],value:1827}],evidence:[],included:true}}}
+  const chosen={...disputed,correction:{revision:1,decision:{action:'APPROVED' as const,value:1827,choices:[{path:[],value:1827}],evidence:[],included:true}}}
   const chosenBook=await workbook(await durableExportBlob(fixed,[chosen],'xlsx',root))
   expect(cells(chosenBook.getWorksheet('Results')!)[1].slice(0,2)).toEqual([1827,'Chosen'])
   expect(cells(chosenBook.getWorksheet('Evidence')!)[1][4]).toBe(1827)
@@ -295,6 +295,39 @@ it('includes individually approved table cells in single and batch workbook Evid
     ]);
   }
 });
+
+it('exports a batch member at version zero alongside an empty saved page and a partial result', async () => {
+  const members = ['pending', 'empty', 'partial'].map(id => ({
+    extractionId: id, sourceDocumentId: id, sourceDocumentName: id + '.pdf', sourceRevisionId: id,
+  }))
+  const batch = { batchExtractionId: 'mixed', name: 'Mixed' }
+  const version = (id: string) => id === 'pending' ? 0 : 1
+  const files: Blob[] = []
+  for (const format of ['json', 'xlsx', 'csv'] as const) {
+    await downloadDurableBatch(batch, members, format, root, undefined, {
+      readHead: async id => ({
+        ...fixed.state, extractionId: id, sourceRevisionId: id, snapshotVersion: version(id),
+      }),
+      readValues: async (id, query) => {
+        expect(query.snapshotVersion).toBe(version(id))
+        const values = id === 'partial' ? [value(0, title, 'Saved title')] : []
+        return { ...fixed.page, extractionId: id, snapshotVersion: version(id), values, total: values.length }
+      },
+      download: async blob => { files.push(blob) },
+    })
+  }
+  expect(JSON.parse(await files[0]!.text()).documents).toMatchObject([
+    { extractionId: 'pending', resultsVersion: 0, records: [] },
+    { extractionId: 'empty', resultsVersion: 1, records: [] },
+    { extractionId: 'partial', resultsVersion: 1, records: [{ title: 'Saved title' }] },
+  ])
+  const book = await workbook(files[1]!)
+  expect(cells(book.getWorksheet('Members')!).slice(1).map(row => [row[2], row[4], row[7]])).toEqual([
+    ['pending', 0, 0], ['empty', 1, 0], ['partial', 1, 1],
+  ])
+  expect(cells(book.getWorksheet('Results')!).slice(1).map(row => row[0])).toEqual(['partial.pdf'])
+  expect((await files[2]!.text()).split('\r\n').slice(1).map(row => row.split(',')[0])).toEqual(['partial.pdf'])
+})
 
 it('a batch export stops when a member\'s values cannot be read', async () => {
   vi.stubGlobal('fetch', vi.fn(async (input: string) => String(input).includes('/values')

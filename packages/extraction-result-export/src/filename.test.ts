@@ -22,6 +22,15 @@ test("stays within the Windows name limit", () => {
   assert.equal(createExportFilename(`${"a".repeat(300)}.pdf`, "xlsx").length, 255);
 });
 
+test("keeps a Unicode filename valid at the native save boundary and preserves the version", () => {
+  for (const prefix of ["", "A"]) {
+    const filename = createExportFilename(prefix + "📝".repeat(150), "xlsx", "extraction-result-s17");
+    assert.ok(filename.length <= 255);
+    assert.ok(filename.endsWith("-extraction-result-s17.xlsx"));
+    assert.equal(Buffer.from(filename, "utf8").toString("utf8"), filename);
+  }
+});
+
 test("strips paths and neutralizes markup-like filename characters", () => {
   const filename = createExportFilename(
     'C:\\private\\<img src=x onerror="credential-secret">.pdf',

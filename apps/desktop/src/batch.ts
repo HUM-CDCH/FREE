@@ -7,7 +7,6 @@ import {
   DEFAULT_EXPORT_CHOICES,
   type DurableBatchExportMember,
   type DurableBatchExportSnapshot,
-  type DurableExportFixed,
   type ExportChoices,
   type ExportFormat,
   type ExportPayload,
@@ -31,6 +30,7 @@ import { schemaRevisionSchema, type SchemaRevision } from '../../studio/shared/s
 import { normalizeLegacyTarget, sameCompatBaseUrl, type ModelConfig, type Target } from './connections.ts'
 import { validateExecutableDefinition, type DefinitionStore } from './definition.ts'
 import type { DurableStore } from './durable.ts'
+import { readExportCut } from './export.ts'
 import { buildValidatedOptions, computeBatchSelectionDigest, type Engine } from './engine.ts'
 import { displayName, type Library } from './library.ts'
 import { durableStatusOf, fingerprint, type Inputs, type Queue } from './queue.ts'
@@ -1076,6 +1076,9 @@ export class BatchStore {
     const selectedMembers = pinMap
       ? batch.members.filter(m => pinMap.has(m.extractionId))
       : batch.members
+    if (input.members && (!selectedMembers.length || selectedMembers.length !== input.members.length)) {
+      throw Error('invalid_batch_selection')
+    }
 
     const exportMembers: DurableBatchExportMember[] = []
     const snapshots: DurableBatchExportSnapshot[] = []
@@ -1101,55 +1104,8 @@ export class BatchStore {
       }
       exportMembers.push(exportMember)
 
-      const state = this.durable.read(member.extractionId)
-      const snapshotVersion = pin?.snapshotVersion ?? state.snapshotVersion
-      if (snapshotVersion <= 0) continue
-      const page = this.durable.page(
-        member.extractionId,
-        {
-          snapshotVersion,
-          ...(pin?.feedbackVersion !== undefined ? { feedbackVersion: pin.feedbackVersion } : {}),
-        },
-        { unbounded: true },
-      )
-      const validEmptyCatalog =
-        state.strategy === 'CATALOG' &&
-        (page.status === 'COMPLETED' || page.finalization !== null || pin !== undefined)
-      if (page.values.length === 0 && !validEmptyCatalog) continue
-
-      let selection = state.selection
-      const selRow = this.q.selection(member.extractionId, this.q.selectionAt(member.extractionId, snapshotVersion))
-      if (selRow) {
-        selection = {
-          ...state.selection,
-          id: selRow.id,
-          ordinal: selRow.ordinal,
-          schemaRevisionId: selRow.inputs.schemaRevisionId,
-          schemaTree: selRow.inputs.schema,
-        }
-      }
-      const fixed: DurableExportFixed = {
-        state: {
-          extractionId: state.extractionId,
-          strategy: state.strategy,
-          sourceRevisionId: state.sourceRevisionId,
-          selection: {
-            ordinal: selection.ordinal,
-            schemaTree: isRecord(selection.schemaTree)
-              ? (selection.schemaTree as NonNullable<DurableExportFixed['state']['selection']>['schemaTree'])
-              : null,
-          },
-        },
-        page: {
-          status: page.status,
-          snapshotVersion: page.snapshotVersion,
-          feedbackVersion: page.feedbackVersion,
-          finalization: page.finalization,
-          review: page.review,
-          reviewCounts: page.reviewCounts,
-        },
-      }
-      snapshots.push({ fixed, values: page.values, member: exportMember })
+      const { fixed, values } = readExportCut(this.q, this.durable, member.extractionId, pin)
+      snapshots.push({ fixed, values, member: exportMember })
     }
 
     const batchName = input.name?.trim() || `${batch.extractionSchemaName}-r${batch.schemaRevisionNumber}`

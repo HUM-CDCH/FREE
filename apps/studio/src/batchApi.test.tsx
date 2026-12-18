@@ -771,11 +771,22 @@ describe('Reused Studio Batch & Project orchestrators run fail-closed with injec
     ))
 
     // Export routes through BatchApi.exportBatch with injected DurableApi.
-    fireEvent.click(screen.getByRole('button', { name: 'Export' }))
-    const dialog = await screen.findByRole('dialog')
-    fireEvent.click(within(dialog).getByRole('button', { name: /CSV file/i }))
-    await waitFor(() => expect(batchApi.exportBatch).toHaveBeenCalledTimes(1))
+    async function exportAs(name: string) {
+      fireEvent.click(screen.getByRole('button', { name: 'Export' }))
+      const dialog = await screen.findByRole('dialog')
+      fireEvent.click(within(dialog).getByRole('button', { name }))
+    }
+    await exportAs('CSV file')
+    expect(await screen.findByText(/Documents with no saved records have no rows/)).toBeVisible()
     expect(vi.mocked(batchApi.exportBatch).mock.calls[0]?.[5]).toBe(durableApi)
+    await exportAs('JSON file')
+    expect(await screen.findByText(/JSON includes every document/)).toBeVisible()
+    await exportAs('Excel workbook')
+    expect(await screen.findByText(/Members sheet lists every document/)).toBeVisible()
+    vi.mocked(batchApi.exportBatch).mockResolvedValueOnce('cancelled')
+    await exportAs('CSV file')
+    await waitFor(() => expect(batchApi.exportBatch).toHaveBeenCalledTimes(4))
+    expect(screen.queryByText(/Recall is unmeasured/)).not.toBeInTheDocument()
 
     expect(fetchSpy).not.toHaveBeenCalled()
   })

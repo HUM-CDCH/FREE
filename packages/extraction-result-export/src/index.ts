@@ -57,7 +57,9 @@ export {
   type FieldRegistry,
 } from "./durable.js";
 export {
+  buildDurableBatchExportBlob,
   buildDurableBatchExportPayload,
+  buildDurableExportBlob,
   buildDurableExportPayload,
   buildSpreadsheetPayload,
   CSV_MIME_TYPE,

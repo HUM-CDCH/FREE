@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
+import { strFromU8, unzipSync } from 'fflate'
 import { batchCompareProjectionsResponseSchema } from '../../studio/shared/batchCompare.contract.ts'
 import {
   batchExtractionEstimateResponseSchema,
@@ -10,6 +11,7 @@ import {
   projectExtractionsResponseSchema,
 } from '../../studio/shared/batchExtraction.contract.ts'
 import { sourceIngestionListingSchema } from '../../studio/shared/sourceDocumentIngestion.contract.ts'
+import type { ExportBatchMemberPin } from '../src/batch.ts'
 import { Connections } from '../src/connections.ts'
 import { Engine } from '../src/engine.ts'
 import { render } from '../src/export.ts'
@@ -372,6 +374,76 @@ test('openBatchExtraction enforces trial/selection/consent/busy limits, replays 
   assert.equal(second.batchExtraction.trial, false)
   assert.notEqual(second.batchExtraction.batchExtractionId, opened.batchExtraction.batchExtractionId)
   await ctx.engine.idle()
+})
+
+test('incomplete Article batches export each cut, including version zero and an empty publication, without invented rows', async t => {
+  const ctx = await setupWorkspace(t, {
+    runJob(job, q) {
+      if (job.inputs.sourceName === 'NoSnapshot.pdf') throw Error('reader_failed')
+      const empty = job.inputs.sourceName === 'Empty.pdf'
+      const complete = job.inputs.sourceName === 'Complete.pdf'
+      const title = complete ? 'Complete' : 'Partial'
+      q.publish(job, 1, {
+        answers: {},
+        snapshot: {
+          records: empty ? [] : [{ title }],
+          values: empty ? [] : [makeValue('v-title', job.inputs.selectionId, job.inputs.schemaRevisionId, title)],
+          coverage: { processingComplete: complete },
+        },
+      }, complete)
+      if (!complete) throw Error('reader_failed')
+    },
+  })
+  const { id: projectId } = await ctx.call<{ id: string }>('createProject', { name: 'Incomplete batch' })
+  const { schemaRevisionId } = await ctx.call<{ schemaRevisionId: string }>('initializeSchemaRevision', {
+    projectId, name: 'Article template', definition,
+  })
+  const sourceDocumentIds: string[] = []
+  for (const name of ['Complete', 'NoSnapshot', 'Empty', 'Partial']) {
+    const path = join(dirname(ctx.file), name + '.pdf')
+    writeFileSync(path, '%PDF-1.6\n' + name + '\n%%EOF')
+    const source = await ctx.call<{ documentId: string }>('importPDF', { projectId, path, ocr: false })
+    sourceDocumentIds.push(source.documentId)
+  }
+  const { batchExtraction } = batchExtractionOpenResponseSchema.parse(await ctx.call('openBatchExtraction', {
+    projectId, schemaRevisionId, strategy: 'ARTICLE', sourceDocumentIds, target: ctx.target,
+  }))
+  await ctx.engine.idle()
+  const { batchExtractionId } = batchExtraction
+  const members = batchExtraction.members.map(({ extractionId }) => ({ extractionId }))
+  const first = members[0]!
+  await ctx.call('durableSaveCorrection', {
+    id: first.extractionId, valueId: 'v-title', snapshotVersion: 1, expectedRevision: 0,
+    action: 'EDITED', value: 'Corrected', included: true, evidence: [],
+  })
+  const pinned = [{ ...first, snapshotVersion: 1, feedbackVersion: 0 }, ...members.slice(1)]
+  const download = async (format: string, requested: ExportBatchMemberPin[] = members) => Buffer.from(
+    await ctx.call<string>('exportBatch', { projectId, batchExtractionId, format, members: requested }), 'base64',
+  )
+  const parsed = JSON.parse((await download('json', pinned)).toString())
+  assert.deepEqual(parsed.documents.map((doc: { sourceDocumentId: string }) => doc.sourceDocumentId), sourceDocumentIds)
+  assert.deepEqual(parsed.documents.map((doc: { resultsVersion: number }) => doc.resultsVersion), [1, 0, 1, 1])
+  assert.deepEqual(parsed.documents.map((doc: { decisionsVersion: number }) => doc.decisionsVersion), [0, 1, 1, 1])
+  assert.deepEqual(parsed.documents.map((doc: { records: unknown[] }) => doc.records), [
+    [{ title: 'Complete' }], [], [], [{ title: 'Partial' }],
+  ])
+  assert.equal(JSON.parse((await download('json')).toString()).documents[0].records[0].title, 'Corrected')
+  const rows = (await download('csv', pinned)).toString().split('\r\n')
+  assert.equal(rows.length, 3)
+  assert.match(rows[1]!, /^Complete\.pdf,.*?,Complete$/)
+  assert.match(rows[2]!, /^Partial\.pdf,.*?,Partial$/)
+  const book = unzipSync(await download('xlsx', pinned))
+  assert.match(strFromU8(book['xl/workbook.xml']!), /Results.+Members.+Evidence/s)
+  assert.equal(strFromU8(book['xl/worksheets/sheet1.xml']!).match(/<row\b/g)?.length, 3)
+  const memberSheet = strFromU8(book['xl/worksheets/sheet2.xml']!)
+  assert.equal(memberSheet.match(/<row\b/g)?.length, 5)
+  for (const [address, value] of [['E3', 0], ['H3', 0], ['E4', 1], ['H4', 0], ['H5', 1]] as const) {
+    assert.match(memberSheet, new RegExp(`<c [^>]*r="${address}"[^>]*><v>${value}</v>`))
+  }
+  // An unrelated, duplicate or nonexistent cut must never silently shrink the export.
+  await assert.rejects(download('json', [first, { extractionId: randomUUID() }]), /invalid_batch_selection/)
+  await assert.rejects(download('csv', [first, first]), /invalid_batch_selection/)
+  await assert.rejects(download('xlsx', [{ ...first, snapshotVersion: 2 }]), /invalid_request/)
 })
 
 test('compareBatchExtractions produces model + reviewed projections and exportBatch renders CSV, JSON, and XLSX', async (t) => {

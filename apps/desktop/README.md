@@ -221,10 +221,14 @@ Open any PDF to work in the same docked right rail as the web Studio:
   - **Value & document history**: inspect up to the 100 most recent extractions of a document across
     source revisions (**Document history**), compare extractions side by side,
     and trace whole-value decisions across runs (**Value history**, per ADR 0049).
-  - **Unified Web-parity exports**: CSV, XLSX (with **Results**, **Extraction**,
-    **Evidence**, and **Disagreements** sheets, NFKC formula-injection
-    protection, and 32,000-character Excel cell truncation), and nested JSON
-    exports share `packages/extraction-result-export` with Studio Web.
+  - **Exports** use the same CSV, XLSX and nested JSON formats as Studio.
+    Batch JSON includes each document, even before its first saved result.
+    The XLSX workbook lists all batch documents on **Members**. For a single
+    document it uses **Extraction** instead. **Evidence** and **Disagreements**
+    appear only when they have rows. CSV and the **Results** sheet contain
+    saved records only. Spreadsheet exports protect against formulas after
+    NFKC normalization. Excel cells longer than 32,000 characters end with a
+    note pointing to the full value in FREE.
 
 While a supported HTTP model fills in fields, Results can show a read-only
 preview. Text grows as the model writes, and a source selection appears as

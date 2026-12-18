@@ -523,7 +523,9 @@ it stays openable and exportable when paused, failed or stopped. A Batch
 Extraction's review grid shows side by side the latest values of each member
 that has saved some and has completed once or is paused, stopped or failed;
 each decision there is a correction of one value, and each member's
-review is finalized on its own (ADR 0030). A spreadsheet export follows each field
+review is finalized on its own (ADR 0030). Batch JSON and the XLSX Members
+sheet include members without a published result or saved records. CSV and
+the Results sheet contain only saved records. A spreadsheet export follows each field
 that has a Value Disagreement with a review column and an alternatives column;
 XLSX also lists each alternative and where it was read on a Disagreements
 sheet, and JSON lists each disagreement beside `records` and `document` in a
