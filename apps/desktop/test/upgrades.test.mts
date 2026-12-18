@@ -1993,3 +1993,186 @@ test('Round 18: existing v4 archives scrub newly recognized auth URLs (#2), OAut
   unlockedV4App.close()
   assert.equal(readFileSync(join(legacyRoot, 'archive.sqlite')).includes('auth.openai.com'), false)
 })
+
+test('Round 19: brackets in OAuth query & IPv6 credential URLs redact in full (#1), v4 repair verifies checkpoints before scrubbing (#2), and locked-keychain restore preserves original archive as former (#3)', async (t) => {
+  // --- Part A (#1): Brackets in OAuth array query params and IPv6 credential URLs redact completely ---
+  const v4 = fixture(t)
+  const v4Root = v4.root
+  const p = v4.lib.create('Clean')
+  const arrayOauthUrl = 'https://auth.openai.com/oauth/authorize?scope[]=openid&state=EXAMPLE'
+  const ipv6CredUrl = 'https://user:pass@[::1]:8080/v1'
+  v4.db.prepare('UPDATE project SET name=? WHERE id=?').run(`Study ${arrayOauthUrl} | ${ipv6CredUrl}`, p.id)
+  v4.db.prepare('INSERT INTO project_chat(id,projectId,entry,createdAt) VALUES(?,?,?,?)').run(
+    randomUUID(),
+    p.id,
+    JSON.stringify({ kind: 'message', role: 'user', text: `Leak ${arrayOauthUrl} and ${ipv6CredUrl}` }),
+    new Date().toISOString(),
+  )
+  v4.db.close()
+
+  const openWs = (openedDb: DatabaseSync, profile: string) => {
+    const q = new Queue(openedDb)
+    const lib = new Library(q, profile, v4.parse)
+    const conns = new Connections(q, profile, async () => ({
+      async getPassword() { return null },
+      async setPassword() {},
+      async deleteCredential() { return false },
+    }))
+    const ws = new Workspace(q, lib, conns, new Engine(q, lib, async () => { throw Error('unused') }), new Reviews(q), async () => {}, render, async () => ({ ready: true }))
+    return (method: string, params: unknown) => (method === 'prepareExit' ? Promise.resolve(false) : ws.call(method, params))
+  }
+
+  const backupDb = new DatabaseSync(join(v4Root, 'archive.sqlite'))
+  const backupDir = join(dirname(v4Root), 'r19-backup-' + randomUUID())
+  backup(backupDb, v4Root, backupDir)
+  backupDb.close()
+  const backupBytes = readFileSync(join(backupDir, 'archive.sqlite'))
+  for (const leak of ['openid', 'EXAMPLE', 'user:pass', '[::1]', '8080', 'auth.openai.com']) {
+    assert.equal(backupBytes.includes(leak), false, `backup archive MUST NOT leak ${leak} (#1)`)
+  }
+
+  const app1 = access(v4Root, openWs)
+  t.after(() => app1.close())
+  assert.equal((await app1.call('archive', {})).recovery, false)
+  const st1 = await app1.call('state', { projectId: p.id }) as any
+  assert.match(
+    st1.projects[0].name,
+    /^Study \[redacted-url:[0-9a-f]{8}\] \| \[redacted-url:[0-9a-f]{8}\]$/,
+    'OAuth array-query URL and IPv6 credential URL MUST redact in full with zero leftover fragments (#1)',
+  )
+  assert.deepEqual(await app1.call('listProjectChat', { projectId: p.id }), [])
+  app1.close()
+  const activeBytes = readFileSync(join(v4Root, 'archive.sqlite'))
+  for (const leak of ['openid', 'EXAMPLE', 'user:pass', '[::1]', '8080', 'auth.openai.com']) {
+    assert.equal(activeBytes.includes(leak), false, `active archive MUST NOT leak ${leak} (#1)`)
+  }
+
+  // --- Part B (#2): v4 repair MUST verify existing checkpoints BEFORE scrubbing so corruption is never legitimized ---
+  const corr = fixture(t)
+  const corrRoot = corr.root
+  const cp = corr.lib.create('Corrupt Checkpoint Study')
+  const cs = await corr.lib.importPDF(cp.id, corr.file)
+  const cStore = new DefinitionStore(corr.q)
+  const cRev = cStore.initializeSchemaRevision({
+    projectId: cp.id,
+    name: 'Template',
+    definition: {
+      recordScope: 'document',
+      recordDescription: 'Check',
+      schemaNodes: [
+        { id: 'c-1', name: 'url', type: 'string' },
+        { id: 'c-2', name: 'code', type: 'string' },
+      ],
+    },
+  })
+  const cSelId = randomUUID()
+  const cJob = corr.q.admit(randomUUID(), {
+    projectId: cp.id,
+    sourceRevisionId: cs.id,
+    documentId: cs.documentId,
+    schemaRevisionId: cRev.id,
+    selectionId: cSelId,
+    generation: cs.generation,
+    strategy: 'ARTICLE',
+    model: 'test',
+    mode: 'single',
+  })
+  const cClaimed = corr.q.claim()!
+  corr.q.publish(
+    cClaimed,
+    1,
+    {
+      snapshot: {
+        values: [
+          { id: 'v-1', selectionId: cSelId, schemaRevisionId: cRev.id, recordId: 'r-1', fieldId: 'c-1', path: ['records', 0, 'url'], node: cRev.definition.schemaNodes[0]!, modelValue: 'https://alice:secret@example.org/a', evidence: [] },
+          { id: 'v-2', selectionId: cSelId, schemaRevisionId: cRev.id, recordId: 'r-1', fieldId: 'c-2', path: ['records', 0, 'code'], node: cRev.definition.schemaNodes[1]!, modelValue: 'AB', evidence: [] },
+        ],
+        records: [{ url: 'https://alice:secret@example.org/a', code: 'AB' }],
+        coverage: { processingComplete: true, sourceGeneration: cs.generation },
+      },
+      answers: {},
+    },
+    true,
+  )
+  // Tamper unrelated record value AB -> AC directly in part table without updating checkpoint digest!
+  const tampered = corr.db.prepare("UPDATE part SET body=replace(body,'\"AB\"','\"AC\"') WHERE job=? AND body LIKE '%\"AB\"%'").run(cJob.id)
+  assert.ok(tampered.changes > 0, 'test setup must tamper saved record AB -> AC')
+  assert.throws(() => verifyCheckpoints(corr.db), /Checkpoint digest mismatch/)
+  // Direct migrate() MUST refuse to scrub/legitimize the corrupted checkpoint!
+  assert.throws(() => migrate(corr.db), /invalid_archive/)
+  assert.throws(() => verifyCheckpoints(corr.db), /Checkpoint digest mismatch/, 'corrupted checkpoint MUST still fail verification after refused migrate (#2)')
+  corr.db.close()
+
+  // Opening via vault.access MUST also fail into recovery with invalid_archive and NEVER legitimize corruption!
+  const corrApp = access(corrRoot, openWs)
+  t.after(() => corrApp.close())
+  const corrStatus = await corrApp.call('archive', {}) as any
+  assert.equal(corrStatus.recovery, true)
+  assert.equal(corrStatus.error, 'invalid_archive')
+  corrApp.close()
+  const verifyAfterDb = new DatabaseSync(join(corrRoot, 'archive.sqlite'), { readOnly: true })
+  assert.throws(() => verifyCheckpoints(verifyAfterDb), /Checkpoint digest mismatch/, 'vault.access MUST NOT legitimize pre-existing checkpoint corruption (#2)')
+  verifyAfterDb.close()
+
+  // --- Part C (#3): Locked-keychain recovery -> restore backup preserves original archive as `former`,
+  // and unlocking keychain + rollback reopens the original archive cleanly! ---
+  const cleanBackupSrc = fixture(t)
+  cleanBackupSrc.lib.create('Backup Project')
+  const cleanBackupDir = join(dirname(cleanBackupSrc.root), 'r19-clean-backup-' + randomUUID())
+  backup(cleanBackupSrc.db, cleanBackupSrc.root, cleanBackupDir)
+  cleanBackupSrc.db.close()
+
+  const lockedArchive = fixture(t)
+  const lockedRoot = lockedArchive.root
+  const origProj = lockedArchive.lib.create('Original Locked Profile Project')
+  const rememberedTarget = {
+    id: randomUUID(),
+    provider: 'openai-compatible' as const,
+    model: 'manual/locked',
+    baseUrl: 'https://auth.openai.com:8443/v1',
+    contextTokens: 32768,
+    maxTokens: 8192,
+    credential: 'remembered' as const,
+  }
+  const acct = connectionKeyringAccount(lockedRoot, rememberedTarget)
+  const keyring = new Map<string, string>([[acct, 'sk-locked-original']])
+  let locked = true
+  lockedArchive.db.exec(connectionsDdl)
+  lockedArchive.db.prepare('INSERT INTO connection VALUES(?,?,?,?)').run(lockedRoot, rememberedTarget.id, JSON.stringify(rememberedTarget), 'active')
+  lockedArchive.db.close()
+
+  const deleteHook = async (account: string) => {
+    if (locked) throw Error('OS keychain locked')
+    keyring.delete(account)
+  }
+
+  // 1. Open while keychain is locked -> recovery with keyring_unavailable.
+  const appLocked = access(lockedRoot, openWs, { deleteKeyringAccount: deleteHook })
+  const stLocked = await appLocked.call('archive', {}) as any
+  assert.equal(stLocked.recovery, true)
+  assert.equal(stLocked.error, 'keyring_unavailable')
+  // 2. Restore backup while in locked-keychain recovery -> MUST preserve 'original' as former!
+  await appLocked.call('restore', { source: cleanBackupDir })
+  assert.equal((await appLocked.call('archive', {}) as any).restart, true)
+  appLocked.close()
+
+  // 3. Reopen restored backup -> previous MUST be true (pointing to 'original')!
+  const appRestored = access(lockedRoot, openWs, { deleteKeyringAccount: deleteHook })
+  const stRestored = await appRestored.call('archive', {}) as any
+  assert.equal(stRestored.recovery, false)
+  assert.equal(stRestored.previous, true, 'restoring during locked-keychain recovery MUST keep original archive reachable as former (#3)')
+  // 4. Unlock keychain and rollback ("Open previous archive")!
+  locked = false
+  await appRestored.call('rollback', {})
+  assert.equal((await appRestored.call('archive', {}) as any).restart, true)
+  appRestored.close()
+
+  // 5. Reopen after rollback -> original archive deletes keychain credential, migrates cleanly, and restores original project!
+  const appBack = access(lockedRoot, openWs, { deleteKeyringAccount: deleteHook })
+  t.after(() => appBack.close())
+  assert.equal((await appBack.call('archive', {}) as any).recovery, false)
+  assert.equal(keyring.has(acct), false, 'reopening original after rollback MUST delete remembered keychain credential')
+  const stateBack = await appBack.call('state', { projectId: origProj.id }) as any
+  assert.equal(stateBack.projects[0].name, 'Original Locked Profile Project')
+  appBack.close()
+})

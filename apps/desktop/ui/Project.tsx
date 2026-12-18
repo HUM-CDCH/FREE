@@ -178,6 +178,20 @@ export function resolveSelectedProjectTemplate(
   }
   const rank = (schema: DesktopExtractionSchemaSummary) =>
     schema.latestStabilisedAt ? 2 : isReviewed(schema) ? 1 : 0
+  const compareRevisionRecency = (
+    left: DesktopExtractionSchemaSummary,
+    right: DesktopExtractionSchemaSummary,
+  ): number => {
+    const leftOrd = left.latestRevisionOrdinal
+    const rightOrd = right.latestRevisionOrdinal
+    if (typeof leftOrd === 'number' && typeof rightOrd === 'number' && leftOrd !== rightOrd) {
+      return leftOrd - rightOrd
+    }
+    const leftTime = left.latestRevisionCreatedAt ?? left.latestCreatedAt ?? left.createdAt
+    const rightTime = right.latestRevisionCreatedAt ?? right.latestCreatedAt ?? right.createdAt
+    if (leftTime !== rightTime) return leftTime > rightTime ? 1 : -1
+    return 0
+  }
   let chosen: DesktopExtractionSchemaSummary | null = null
   for (const schema of schemas) {
     if (!chosen) {
@@ -190,8 +204,12 @@ export function resolveSelectedProjectTemplate(
       if (rNew > rCur) chosen = schema
       continue
     }
-    if (schema.latestStabilisedAt && chosen.latestStabilisedAt) {
+    if (schema.latestStabilisedAt && chosen.latestStabilisedAt && schema.latestStabilisedAt !== chosen.latestStabilisedAt) {
       if (schema.latestStabilisedAt > chosen.latestStabilisedAt) chosen = schema
+      continue
+    }
+    if (compareRevisionRecency(schema, chosen) > 0) {
+      chosen = schema
     }
   }
   return chosen

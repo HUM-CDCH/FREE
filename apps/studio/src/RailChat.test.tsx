@@ -2200,4 +2200,51 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(screen.getByRole('region', { name: 'Change results' })).toBeVisible()
     view.unmount()
   })
+
+  it('hides instruction and question removal controls in historical read-only Chat (Round 19 #11)', () => {
+    const schema = schemaWithFields()
+    const remove = vi.fn()
+    function ReadOnlyTranscriptHarness({ readOnly }: { readOnly: boolean }) {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          readOnly={readOnly}
+          chat={{
+            ...chat,
+            messages: [
+              { role: 'instruction', id: 'inst-1' },
+              { role: 'instruction', id: 'q-1' },
+            ],
+            instructions: {
+              ...chat.instructions,
+              count: 1,
+              items: [
+                { id: 'inst-1', text: 'Focus on names and dates.' },
+                { id: 'q-1', text: 'What century are these letters from?', answer: 'Nineteenth century.' },
+              ],
+              remove,
+            },
+          }}
+          sourceDocumentName="letters.pdf"
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<ReadOnlyTranscriptHarness readOnly />)
+    expect(screen.getByText('Focus on names and dates.')).toBeInTheDocument()
+    expect(screen.getByText('What century are these letters from?')).toBeInTheDocument()
+    expect(screen.getByText('Nineteenth century.')).toBeInTheDocument()
+    expect(screen.queryByTitle('Remove this instruction')).not.toBeInTheDocument()
+    expect(screen.queryByTitle('Remove this question')).not.toBeInTheDocument()
+
+    view.rerender(<ReadOnlyTranscriptHarness readOnly={false} />)
+    fireEvent.click(screen.getByTitle('Remove this instruction'))
+    fireEvent.click(screen.getByTitle('Remove this question'))
+    expect(remove).toHaveBeenNthCalledWith(1, 'inst-1')
+    expect(remove).toHaveBeenNthCalledWith(2, 'q-1')
+    view.unmount()
+  })
 })

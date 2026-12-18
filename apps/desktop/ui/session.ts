@@ -30,6 +30,8 @@ export type DesktopExtractionSchemaSummary = {
   latestOrigin: 'suggestion' | 'researcher-edit' | 'model-edit' | null
   latestSummary: string | null
   latestCreatedAt: string | null
+  latestRevisionCreatedAt?: string | null
+  latestRevisionOrdinal?: number | null
   latestStabilisedAt: string | null
   latestFieldCount: number
   hasStabilisedRevision: boolean

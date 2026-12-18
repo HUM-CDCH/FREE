@@ -2385,17 +2385,159 @@ describe('Issue #491 sync, pre-init conflict, and templateRunBlocker', () => {
     expect(controller.snapshot().save?.status).toBe('saving')
 
     // 2. Before R2 finishes, researcher confirms Excel import (R3).
+    const draftVersionBeforeImport = controller.snapshot().draftVersion
     const importPromise = controller.confirmDefinition(definition('canceled_import_field'))
     r2Gate.resolve()
     await expect(importPromise).rejects.toThrow('import_save_failed')
 
     // 3. R2 succeeded while R3 failed: controller MUST roll back to newly-committed R2
     //    and completely discard canceled_import_field so canceling the dialog & flushing saves NOTHING!
+    //    Round 19 #9: since visible draft and scope already match R2, draftVersion MUST NOT increment
+    //    (so retrying Confirm in the still-open Excel import dialog does not falsely report an editor change).
     expect(controller.snapshot().save?.status).toBe('saved')
     expect(controller.snapshot().save?.acknowledged.revisionNumber).toBe(2)
     expect(controller.snapshot().draft?.schemaNodes.map(n => n.name)).toEqual(['original', 'user_edit'])
+    expect(controller.snapshot().draftVersion).toBe(draftVersionBeforeImport)
     await controller.flush()
     expect(committed).toEqual([{ expected: 1, fields: ['original', 'user_edit'] }])
+
+    // 4. Retrying Confirm in the still-open Excel import dialog succeeds cleanly on top of R2.
+    await controller.confirmDefinition(definition('retried_import_field'))
+    expect(controller.snapshot().save?.status).toBe('saved')
+    expect(controller.snapshot().save?.acknowledged.revisionNumber).toBe(3)
+    expect(controller.snapshot().draft?.schemaNodes.map(n => n.name)).toEqual(['retried_import_field'])
     controller.dispose()
+  })
+
+  it('clears failed regeneration staged sourceCoverage when a manual edit or scope change happens mid-commit so Retry never attaches complete coverage (Round 19 #8)', async () => {
+    const rev1: SchemaRevision = {
+      ...revision(1, 'title'),
+      recordDescription: 'Entries.',
+      recordScope: 'records',
+      schemaNodes: [node('title'), node('author')],
+    }
+    const r2FailGate = Promise.withResolvers<void>()
+    let failFirst = true
+    const appended: Array<{
+      expected: number
+      fields: string[]
+      sourceCoverage: SourceCoverage | null | undefined
+      recordScope: RecordScope | undefined
+    }> = []
+    const persistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: rev1,
+      debounceMs: 60_000,
+      initialize: async () => rev1,
+      append: async (_schemaId, expected, def, coverage, recordScope) => {
+        if (failFirst) {
+          failFirst = false
+          await r2FailGate.promise
+          throw new Error('regen_append_failed')
+        }
+        appended.push({
+          expected,
+          fields: def.schemaNodes.map(n => n.name),
+          sourceCoverage: coverage,
+          recordScope,
+        })
+        return {
+          ...revision(expected + 1, def.schemaNodes[0]?.name ?? 'saved'),
+          ...def,
+          recordScope: recordScope ?? rev1.recordScope,
+        }
+      },
+      listRevisions: async () => [],
+      getRevision: async () => rev1,
+    })
+    const controller = createSchemaEditorController(persistence, {
+      initialDraft: { recordDescription: rev1.recordDescription, schemaNodes: rev1.schemaNodes },
+      initialRevisionNumber: 1,
+      initialExtractableRevisionId: rev1.schemaRevisionId,
+      initialSourceCoverage: EXCERPTED,
+    })
+
+    // 1. Start regeneration declaring complete coverage; model finishes immediately and holds R2 append.
+    const regen = controller.generate(async (_signal, declareSourceCoverage) => {
+      declareSourceCoverage({ complete: true })
+      return { _description: 'Regenerated entries.', regenerated: 'string' }
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(controller.snapshot().committingGeneration).toBe(true)
+
+    // 2. While R2 is committing, researcher deletes 'author' from the still-visible original draft.
+    expect(controller.commit(nodes => nodes.filter(n => n.name !== 'author'), 'Delete author').ok).toBe(true)
+    expect(persistence.pendingSourceCoverage?.()).toBeNull()
+
+    // 3. R2 append fails -> manual edit remains in error state, staged complete coverage MUST be gone,
+    //    and original EXCERPTED provenance stays visible.
+    r2FailGate.resolve()
+    await regen
+    expect(persistence.pendingSourceCoverage?.()).toBeNull()
+    expect(controller.snapshot().save?.status).toBe('error')
+    expect(controller.snapshot().draft?.schemaNodes.map(n => n.name)).toEqual(['title'])
+    expect(controller.snapshot().sourceCoverage).toEqual(EXCERPTED)
+
+    // 4. Retry (flush) saves the manual edit WITHOUT sourceCoverage (never { complete: true }!).
+    await controller.flush()
+    expect(appended).toEqual([
+      { expected: 1, fields: ['title'], sourceCoverage: undefined, recordScope: undefined },
+    ])
+    expect(controller.snapshot().save?.status).toBe('saved')
+    expect(controller.snapshot().sourceCoverage).toEqual(EXCERPTED)
+    controller.dispose()
+
+    // 5. Same invariant when researcher changes Record Scope (instead of fields) while R2 append fails.
+    const scopeGate = Promise.withResolvers<void>()
+    let failScopeFirst = true
+    const scopeAppends: Array<{ fields: string[]; sourceCoverage: SourceCoverage | null | undefined; recordScope: RecordScope | undefined }> = []
+    const scopePersistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: rev1,
+      debounceMs: 60_000,
+      initialize: async () => rev1,
+      append: async (_schemaId, expected, def, coverage, recordScope) => {
+        if (failScopeFirst) {
+          failScopeFirst = false
+          await scopeGate.promise
+          throw new Error('regen_scope_failed')
+        }
+        scopeAppends.push({
+          fields: def.schemaNodes.map(n => n.name),
+          sourceCoverage: coverage,
+          recordScope,
+        })
+        return {
+          ...revision(expected + 1, def.schemaNodes[0]?.name ?? 'saved'),
+          ...def,
+          recordScope: recordScope ?? rev1.recordScope,
+        }
+      },
+      listRevisions: async () => [],
+      getRevision: async () => rev1,
+    })
+    const scopeCtrl = createSchemaEditorController(scopePersistence, {
+      initialDraft: { recordDescription: rev1.recordDescription, schemaNodes: rev1.schemaNodes },
+      initialRevisionNumber: 1,
+      initialExtractableRevisionId: rev1.schemaRevisionId,
+      initialSourceCoverage: EXCERPTED,
+    })
+    const scopeRegen = scopeCtrl.generate(async (_signal, declareSourceCoverage) => {
+      declareSourceCoverage({ complete: true })
+      return { _description: 'Regenerated entries.', regenerated: 'string' }
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    scopeCtrl.setRecordScope('document')
+    scopeGate.resolve()
+    await scopeRegen
+    expect(scopePersistence.pendingSourceCoverage?.()).toBeNull()
+    await scopeCtrl.flush()
+    expect(scopeAppends).toEqual([
+      { fields: ['title', 'author'], sourceCoverage: undefined, recordScope: 'document' },
+    ])
+    expect(scopeCtrl.snapshot().sourceCoverage).toEqual(EXCERPTED)
+    scopeCtrl.dispose()
   })
 })

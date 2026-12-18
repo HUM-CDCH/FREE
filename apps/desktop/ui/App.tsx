@@ -546,11 +546,20 @@ export function bindDrop(
   return () => { active = false }
 }
 
-function Consent({ send, close }: { send: Extract<Send, { kind: 'resume' }>; close: () => void }) {
+export function Consent({
+  send,
+  close,
+  callResume,
+}: {
+  send: Extract<Send, { kind: 'resume' }>
+  close: () => void
+  callResume?: (params: object) => Promise<unknown>
+}) {
   const { data, refresh } = useSession()
   const [replacement, setReplacement] = useState<Target>()
   const [confirmedUnknown, setConfirmedUnknown] = useState(false)
   const [resuming, setResuming] = useState(false)
+  const resumingRef = useRef(false)
   const [resumeError, setResumeError] = useState('')
   const current = destination(data, 'extract')
   const { target, changed, unknown, canSwitch, canConfirm, resumeTarget } = consentState(send, current, replacement, confirmedUnknown)
@@ -559,18 +568,27 @@ function Consent({ send, close }: { send: Extract<Send, { kind: 'resume' }>; clo
     send.revision && `Revision ${send.revision}`,
     send.scope && RECORD_SCOPE_WORDS[send.scope].perDocument,
   ].filter(Boolean).join(' · ')
-  return <Dialog title="Confirm resume" close={close} confirm={{
+  const handleClose = () => {
+    if (resumingRef.current) return
+    close()
+  }
+  const invokeResume = callResume ?? (params => call('resume', params))
+  return <Dialog title="Confirm resume" locked={resuming} close={handleClose} confirm={{
     label: resuming ? 'Resuming…' : 'Resume extraction',
     disabled: !canConfirm || resuming,
     run: () => {
+      if (resumingRef.current) return
+      resumingRef.current = true
       setResuming(true)
       setResumeError('')
-      void call('resume', buildResumeConsentParams(send.id, unknown, resumeTarget))
+      void invokeResume(buildResumeConsentParams(send.id, unknown, resumeTarget))
         .then(() => {
+          resumingRef.current = false
           refresh?.()
           close()
         })
         .catch(reason => {
+          resumingRef.current = false
           setResumeError(explain(reason))
           setResuming(false)
         })
@@ -635,11 +653,14 @@ export async function confirmStopExtraction(options: {
 /**
  * Resolves the active document's latest extraction scoped to the currently selected template
  * so multi-template projects keep trial-review and pilot guidance aligned with the selected template.
- * Keeps any open (non-terminal) extraction on this document surfaced so Pause/Resume/Stop controls
- * stay reachable while blocking new runs; keeps a cross-template `pinnedJobId` surfaced once it
- * becomes `STOPPED` so `RailChat` can observe `STOPPED` and start the replacement run; otherwise
- * returns the newest extraction for `selectedSchemaId` (falling back to global latest only when
- * `selectedSchemaId === null`).
+ * Priority:
+ * 1. Cross-template `pinnedJobId` once it reaches `STOPPED` (so `RailChat` triggers replacement).
+ * 2. Any open (non-terminal) extraction on the current PDF source revision (`currentSourceRevisionId`).
+ * 3. Template-scoped extraction on the current PDF source revision (so a completed R2 run is never
+ *    treated as historical just because an older R1 extraction remains paused!).
+ * 4. Any open (non-terminal) extraction on an older source revision (so controls stay reachable when
+ *    no current-revision extraction exists yet for the selected template).
+ * 5. Newest template-scoped extraction across older source revisions.
  */
 export function resolveLatestDocumentJob(options: {
   jobs: readonly DesktopJobSummary[]
@@ -648,17 +669,37 @@ export function resolveLatestDocumentJob(options: {
   schemas: readonly DesktopSchemaRecord[]
   extractionSchemas?: readonly DesktopExtractionSchemaSummary[]
   pinnedJobId?: string | null
+  currentSourceRevisionId?: string | null
 }): DesktopJobSummary | undefined {
-  const { jobs, documentId, selectedSchemaId, schemas, extractionSchemas = [], pinnedJobId = null } = options
+  const {
+    jobs,
+    documentId,
+    selectedSchemaId,
+    schemas,
+    extractionSchemas = [],
+    pinnedJobId = null,
+    currentSourceRevisionId = null,
+  } = options
   const docJobs = jobs.filter(j => j.documentId === documentId)
   if (docJobs.length === 0) return undefined
-  if (selectedSchemaId === null) return docJobs[0]
+  if (selectedSchemaId === null) {
+    if (currentSourceRevisionId) {
+      return (
+        docJobs.find(j => j.inputs.sourceRevisionId === currentSourceRevisionId && !jobControls(j).terminal)
+        ?? docJobs.find(j => j.inputs.sourceRevisionId === currentSourceRevisionId)
+        ?? docJobs[0]
+      )
+    }
+    return docJobs[0]
+  }
   if (pinnedJobId) {
     const pinned = docJobs.find(j => j.id === pinnedJobId)
     if (pinned && jobControls(pinned).status === 'STOPPED') return pinned
   }
-  const openAny = docJobs.find(j => !jobControls(j).terminal)
-  if (openAny) return openAny
+  const openOnCurrentSource = currentSourceRevisionId
+    ? docJobs.find(j => j.inputs.sourceRevisionId === currentSourceRevisionId && !jobControls(j).terminal)
+    : docJobs.find(j => !jobControls(j).terminal)
+  if (openOnCurrentSource) return openOnCurrentSource
   const selectedRevisionIds = new Set([
     ...schemas
       .filter(s => (s.extractionSchemaId ?? s.id) === selectedSchemaId)
@@ -668,11 +709,19 @@ export function resolveLatestDocumentJob(options: {
       .map(s => s.latestRevisionId)
       .filter((id): id is string => Boolean(id)),
   ])
-  return docJobs.find(j =>
+  const matchesSelectedTemplate = (j: DesktopJobSummary) =>
     j.extractionSchemaId != null
       ? j.extractionSchemaId === selectedSchemaId
-      : selectedRevisionIds.has(j.inputs.schemaRevisionId),
-  )
+      : selectedRevisionIds.has(j.inputs.schemaRevisionId)
+  if (currentSourceRevisionId) {
+    const currentSourceTemplateJob = docJobs.find(
+      j => j.inputs.sourceRevisionId === currentSourceRevisionId && matchesSelectedTemplate(j),
+    )
+    if (currentSourceTemplateJob) return currentSourceTemplateJob
+  }
+  const openOlderSource = docJobs.find(j => !jobControls(j).terminal)
+  if (openOlderSource) return openOlderSource
+  return docJobs.find(matchesSelectedTemplate)
 }
 
 export function isReviewLockedForAdmission(options: {
@@ -913,6 +962,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
         schemas,
         extractionSchemas: data.extractionSchemas,
         pinnedJobId: pinnedRestartJob?.documentId === source.documentId ? pinnedRestartJob.jobId : null,
+        currentSourceRevisionId: source.id,
       })
     : undefined
   const job = jobId ? jobs.find(j => j.id === jobId) : latest
@@ -1224,7 +1274,16 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
         {localOcr}
       </Dialog>
     )}
-    {dialog?.kind === 'resume' && <Consent key={dialog.id} send={dialog} close={close} />}
+    {dialog?.kind === 'resume' && (
+      <Consent
+        key={dialog.id}
+        send={dialog}
+        close={() => {
+          const resumeDialog = dialog
+          open(current => (current === resumeDialog ? undefined : current))
+        }}
+      />
+    )}
     {dialog?.kind === 'stop' && (
       <Dialog title="Stop extraction?" close={close} locked={stoppingDialogId === dialog.id} confirm={{
         label: stoppingDialogId === dialog.id ? 'Stopping…' : 'Confirm stop',

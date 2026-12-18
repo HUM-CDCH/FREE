@@ -651,7 +651,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       <ChatDrawer open={open} fill={open} onCollapse={() => onShowView('chat')} onExpand={() => onShowView('chat')}
         title="Conversation" label={sentLine || shownCard || generate ? <>{sentLine}{shownCard || generate}</> : undefined} dot={dot} actions={actionsSlot ? undefined : clear || undefined} bodyRef={bodyRef}
         bar={shownCard || generate || undefined} composer={sayInCard ? null : composer} composerError={sayInCard ? undefined : composerError}>
-        <ChatTranscript chat={chat} empty={preSchema ? PRE_SCHEMA_EMPTY : CONVERSATION_EMPTY} after={pendingAsk} />
+        <ChatTranscript chat={chat} empty={preSchema ? PRE_SCHEMA_EMPTY : CONVERSATION_EMPTY} after={pendingAsk} readOnly={readOnly} />
       </ChatDrawer>
       {project?.addDocuments && (
         <input ref={setFileInput} className="sr-only" type="file" tabIndex={-1} aria-hidden="true" accept=".pdf,application/pdf" multiple

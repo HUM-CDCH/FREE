@@ -936,4 +936,36 @@ test('Round 18 (#9 & #10): directory scopes reviewed/extracted counts to the def
   assert.equal(p2SumB.phase, 'pilot')
   assert.equal(p2SumB.extractedSourceDocumentCount, 0)
   assert.equal(p2SumB.reviewedSourceDocumentCount, 0)
+
+  // Round 19 #10: listExtractionSchemas exposes latestRevisionOrdinal & latestRevisionCreatedAt matching directory()'s latest-revision tie-breaker!
+  const project3 = lib.create('Edited Draft Tie-Break')
+  await lib.importPDF(project3.id, file)
+  const tieA = store.initializeSchemaRevision({
+    projectId: project3.id,
+    name: 'Draft A',
+    definition: { recordScope: 'document', recordDescription: 'A v1', schemaNodes: [{ id: 't-a1', name: 'a', type: 'string' }] },
+  })
+  const tieB = store.initializeSchemaRevision({
+    projectId: project3.id,
+    name: 'Draft B',
+    definition: { recordScope: 'document', recordDescription: 'B v1', schemaNodes: [{ id: 't-b1', name: 'b', type: 'string' }] },
+  })
+  const tieA2 = store.appendSchemaRevision({
+    projectId: project3.id,
+    extractionSchemaId: tieA.extractionSchemaId,
+    expectedRevisionNumber: 1,
+    definition: { recordScope: 'document', recordDescription: 'A v2', schemaNodes: [{ id: 't-a1', name: 'a', type: 'string' }] },
+  })
+  const listed = store.listExtractionSchemas(project3.id)
+  const listedA = listed.find(s => s.id === tieA.extractionSchemaId)!
+  const listedB = listed.find(s => s.id === tieB.extractionSchemaId)!
+  assert.equal(typeof listedA.latestRevisionOrdinal, 'number')
+  assert.equal(typeof listedB.latestRevisionOrdinal, 'number')
+  assert.ok(listedA.latestRevisionOrdinal! > listedB.latestRevisionOrdinal!, 'edited Draft A MUST have higher latestRevisionOrdinal than untouched Draft B (#10)')
+  assert.equal(listedA.latestRevisionCreatedAt, tieA2.createdAt)
+  assert.equal(listedB.latestRevisionCreatedAt, tieB.createdAt)
+  const dir3 = directory(db)
+  const p3 = dir3.projects.find(p => p.id === project3.id)!
+  assert.equal(p3.summary.defaultExtractionSchemaId, tieA.extractionSchemaId)
+  assert.equal(p3.summary.currentSchemaRevisionId, tieA2.id)
 })

@@ -63,6 +63,7 @@ const {
   stoppableActiveBatchJobs,
 } = await import('../ui/Inspector.tsx')
 const {
+  Consent,
   Dialog,
   commitAdmittedJobSelection,
   confirmStopExtraction,
@@ -78,7 +79,7 @@ const {
   shouldSelectAdmittedExtraction,
 } = await import('../ui/App.tsx')
 const { guidedWorkflow } = await import('../../studio/src/projectContexts/guidedWorkflow.ts')
-const { createArchiveControl } = await import('../ui/Archive.tsx')
+const { default: Archive, archiveMessage, createArchiveControl } = await import('../ui/Archive.tsx')
 const { nextStep } = await import('../../studio/src/chatGuide')
 const { countSchemaNodes } = await import('../../studio/shared/template')
 const {
@@ -6035,6 +6036,318 @@ test('Round 18 #1, #5, #8 & #10: assignedTarget preserves unavailable Extraction
       await Promise.resolve()
     })
     assert.equal(dismissedCount, 0, 'Cancel click and Escape MUST NOT dismiss locked Stop dialog during in-flight IPC')
+  } finally {
+    await React.act(async () => { root.unmount() })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, savedGlobals)
+  }
+})
+
+test('Round 19 #3, #6, #7 & #10: keyring_unavailable recovery guidance, current source revision R2 beats paused R1, locked Resume dialog during IPC, and latestRevisionOrdinal template fallback', async () => {
+  // #3 (MEDIUM, UI side): keyring_unavailable explains unlocking the OS keychain and reopening FREE
+  //                       without restoring a backup, both in archiveMessage() and the Archive recovery view!
+  const keyringMsg = archiveMessage('keyring_unavailable')
+  assert.match(keyringMsg, /keychain/i)
+  assert.match(keyringMsg, /unlock/i)
+  assert.match(keyringMsg, /reopen/i)
+  const recoveryHtml = renderToStaticMarkup(
+    React.createElement(Archive, {
+      status: { recovery: true, previous: false, restart: false, error: 'keyring_unavailable' },
+      active: false,
+      close: () => {},
+      refresh: () => {},
+    }),
+  )
+  assert.match(recoveryHtml, /Archive recovery/)
+  assert.match(recoveryHtml, /Unlock your OS keychain, then quit and reopen FREE/i)
+
+  // #6 (MEDIUM): Pause extraction on R1, reprocess PDF to R2, run and complete extraction on R2 ->
+  //              resolveLatestDocumentJob prefers completed R2 over paused older R1 once R2 exists,
+  //              so R2 is LIVE (not historical) and chat corrections + approval stay enabled!
+  const HTTP_TARGET = {
+    id: 'conn-r19-http',
+    provider: 'openai' as const,
+    model: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'remembered' as const,
+    contextTokens: 32000,
+    maxTokens: 4096,
+  }
+  const SCHEMA_A = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01'
+  const SCHEMA_B = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeee02'
+  const SCHEMA_C = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeee03'
+  const REV_A1 = 'ffffffff-ffff-4fff-8fff-ffffffffff01'
+  const REV_B1 = 'ffffffff-ffff-4fff-8fff-ffffffffff02'
+  const REV_C1 = 'ffffffff-ffff-4fff-8fff-ffffffffff03'
+  const schemasR19: DesktopWorkspaceState['schemas'] = [
+    { id: REV_A1, extractionSchemaId: SCHEMA_A, revisionNumber: 1, approved: false, createdAt: '2026-12-01T00:00:00.000Z', definition: {} },
+    { id: REV_B1, extractionSchemaId: SCHEMA_B, revisionNumber: 1, approved: false, createdAt: '2026-12-02T00:00:00.000Z', definition: {} },
+  ]
+  const pausedR1: DesktopWorkspaceState['jobs'][number] = {
+    id: 'job-r19-r1-paused',
+    documentId: 'doc-r19-reproc',
+    state: 'paused',
+    intent: 'PAUSE',
+    version: 1,
+    epoch: 1,
+    unknown: 0,
+    error: null,
+    reviewed: false,
+    inputs: {
+      projectId: PROJECT_ID,
+      sourceRevisionId: SRC_REV_1,
+      sourceName: 'letter.pdf',
+      schemaRevisionId: REV_A1,
+      strategy: 'CATALOG',
+      mode: 'single',
+      target: HTTP_TARGET,
+    },
+  }
+  const completedR2: DesktopWorkspaceState['jobs'][number] = {
+    ...pausedR1,
+    id: 'job-r19-r2-complete',
+    state: 'complete',
+    intent: 'RUN',
+    inputs: { ...pausedR1.inputs, sourceRevisionId: SRC_REV_2 },
+  }
+  const pausedR2: DesktopWorkspaceState['jobs'][number] = {
+    ...pausedR1,
+    id: 'job-r19-r2-paused',
+    inputs: { ...pausedR1.inputs, sourceRevisionId: SRC_REV_2 },
+  }
+
+  // With both completed R2 and paused R1: R2 takes precedence over older R1.
+  const latestWithR2 = resolveLatestDocumentJob({
+    jobs: [completedR2, pausedR1],
+    documentId: 'doc-r19-reproc',
+    selectedSchemaId: SCHEMA_A,
+    schemas: schemasR19,
+    currentSourceRevisionId: SRC_REV_2,
+  })
+  assert.equal(latestWithR2?.id, 'job-r19-r2-complete')
+  assert.equal(computeResultsReadOnly(completedR2, latestWithR2, false), false)
+  assert.deepEqual(resolveCorrectionTarget(completedR2, latestWithR2, false), {
+    extractionId: 'job-r19-r2-complete',
+    snapshotVersion: 1,
+  })
+
+  // Before any R2 run exists for the selected template, paused R1 still surfaces so controls stay reachable.
+  assert.equal(
+    resolveLatestDocumentJob({
+      jobs: [pausedR1],
+      documentId: 'doc-r19-reproc',
+      selectedSchemaId: SCHEMA_A,
+      schemas: schemasR19,
+      currentSourceRevisionId: SRC_REV_2,
+    })?.id,
+    'job-r19-r1-paused',
+  )
+
+  // An open job on current source revision R2 still beats an older completed job on R2.
+  assert.equal(
+    resolveLatestDocumentJob({
+      jobs: [pausedR2, completedR2, pausedR1],
+      documentId: 'doc-r19-reproc',
+      selectedSchemaId: SCHEMA_A,
+      schemas: schemasR19,
+      currentSourceRevisionId: SRC_REV_2,
+    })?.id,
+    'job-r19-r2-paused',
+  )
+
+  // #10 (LOW, UI side): Deleting selected draft C while refresh is pending chooses edited draft A
+  //                     (higher latestRevisionOrdinal / newer latestRevisionCreatedAt) over untouched newer draft B,
+  //                     matching Home directory()!
+  const editedDraftA = {
+    id: SCHEMA_A,
+    projectContextId: PROJECT_ID,
+    name: 'Draft A (edited)',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    latestRevisionId: REV_A1,
+    latestRevisionNumber: 2,
+    latestRevisionOrdinal: 3,
+    latestRevisionCreatedAt: '2026-12-03T00:00:00.000Z',
+    latestOrigin: 'researcher-edit' as const,
+    latestSummary: 'Edited A',
+    latestCreatedAt: '2026-12-03T00:00:00.000Z',
+    latestStabilisedAt: null,
+    latestFieldCount: 2,
+    hasStabilisedRevision: false,
+    extractionCount: 0,
+  }
+  const untouchedDraftB = {
+    id: SCHEMA_B,
+    projectContextId: PROJECT_ID,
+    name: 'Draft B (untouched)',
+    createdAt: '2026-12-02T00:00:00.000Z',
+    latestRevisionId: REV_B1,
+    latestRevisionNumber: 1,
+    latestRevisionOrdinal: 2,
+    latestRevisionCreatedAt: '2026-12-02T00:00:00.000Z',
+    latestOrigin: 'researcher-edit' as const,
+    latestSummary: 'Initial B',
+    latestCreatedAt: '2026-12-02T00:00:00.000Z',
+    latestStabilisedAt: null,
+    latestFieldCount: 1,
+    hasStabilisedRevision: false,
+    extractionCount: 0,
+  }
+  const deletedDraftC = {
+    ...untouchedDraftB,
+    id: SCHEMA_C,
+    name: 'Draft C (deleted)',
+    createdAt: '2026-12-04T00:00:00.000Z',
+    latestRevisionId: REV_C1,
+    latestRevisionOrdinal: 4,
+    latestRevisionCreatedAt: '2026-12-04T00:00:00.000Z',
+    latestCreatedAt: '2026-12-04T00:00:00.000Z',
+  }
+  const staleHintsPointingToC = {
+    defaultExtractionSchemaId: SCHEMA_C,
+    currentSchemaRevisionId: REV_C1,
+  }
+  // Summaries arrive in creation-descending order [C, B, A]: deleting C MUST select A (ordinal 3 > 2), NOT B!
+  assert.equal(
+    pinSelectedTemplateId(null, [deletedDraftC, untouchedDraftB, editedDraftA], null, new Set([SCHEMA_C]), staleHintsPointingToC),
+    SCHEMA_A,
+  )
+  // Same timestamp tie-break uses latestRevisionOrdinal.
+  assert.equal(
+    resolveSelectedProjectTemplate(
+      [
+        { ...untouchedDraftB, latestRevisionOrdinal: 4, latestRevisionCreatedAt: '2026-12-03T00:00:00.000Z', latestCreatedAt: '2026-12-03T00:00:00.000Z' },
+        { ...editedDraftA, latestRevisionOrdinal: 5, latestRevisionCreatedAt: '2026-12-03T00:00:00.000Z', latestCreatedAt: '2026-12-03T00:00:00.000Z' },
+      ],
+      null,
+    )?.id,
+    SCHEMA_A,
+  )
+  // Without latestRevisionOrdinal, falls back to latestRevisionCreatedAt / latestCreatedAt.
+  assert.equal(
+    resolveSelectedProjectTemplate(
+      [
+        { ...untouchedDraftB, latestRevisionOrdinal: null },
+        { ...editedDraftA, latestRevisionOrdinal: null },
+      ],
+      null,
+    )?.id,
+    SCHEMA_A,
+  )
+
+  // #7 (MEDIUM): Resume Consent dialog locks Cancel, Escape, and submit while Resume IPC is in flight,
+  //              surfaces failure inside the still-mounted dialog and unlocks for retry, and refreshes + closes on success!
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & typeof globalThis } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' })
+  const win = dom.window as unknown as Window & typeof globalThis
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const ws = {
+    connections: [HTTP_TARGET],
+    roles: { chat: HTTP_TARGET, schema: HTTP_TARGET, extract: HTTP_TARGET },
+    effectiveRoles: { chat: HTTP_TARGET.id, schema: HTTP_TARGET.id, extract: HTTP_TARGET.id },
+    sessionMissing: [],
+  } as unknown as DesktopWorkspaceState
+  let resumeGate = Promise.withResolvers<void>()
+  let resumeCalls = 0
+  let closeCalls = 0
+  let refreshCalls = 0
+  try {
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          { value: { data: ws, work: async () => true, refresh: () => { refreshCalls += 1 }, connect: () => {} } },
+          React.createElement(Consent, {
+            send: {
+              kind: 'resume',
+              id: 'job-r19-resume',
+              target: HTTP_TARGET,
+              unknown: 0,
+              names: ['letter.pdf'],
+              description: 'Archival letters',
+            },
+            close: () => { closeCalls += 1 },
+            callResume: () => {
+              resumeCalls += 1
+              return resumeGate.promise
+            },
+          }),
+        ),
+      )
+      await Promise.resolve()
+    })
+    const form = container.querySelector('form') as HTMLFormElement | null
+    assert.ok(form, 'Resume Consent form must render')
+    const submitBtn = () => [...container.querySelectorAll('button')].find(b => b.type === 'submit') as HTMLButtonElement
+    const cancelBtn = () => [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Cancel') as HTMLButtonElement
+    const dialogEl = container.querySelector('dialog') as HTMLDialogElement
+    assert.equal(submitBtn().textContent?.trim(), 'Resume extraction')
+    assert.equal(cancelBtn().disabled, false)
+
+    // 1. Submit Resume -> enters in-flight locked state!
+    await React.act(async () => {
+      form!.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }))
+      await Promise.resolve()
+    })
+    assert.equal(resumeCalls, 1)
+    assert.equal(submitBtn().textContent?.trim(), 'Resuming…')
+    assert.equal(submitBtn().disabled, true)
+    assert.equal(cancelBtn().disabled, true, 'Cancel MUST be disabled while Resume IPC is in flight')
+
+    // 2. Clicking Cancel and pressing Escape while resuming MUST NOT dismiss the dialog.
+    await React.act(async () => {
+      cancelBtn().click()
+      dialogEl.dispatchEvent(new win.Event('cancel', { cancelable: true }))
+      await Promise.resolve()
+    })
+    assert.equal(closeCalls, 0)
+
+    // 3. Reject Resume IPC -> error surfaces inside the STILL-MOUNTED dialog, and buttons unlock for retry!
+    await React.act(async () => {
+      resumeGate.reject('keyring_unavailable')
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(closeCalls, 0)
+    assert.equal(cancelBtn().disabled, false)
+    assert.equal(submitBtn().disabled, false)
+    assert.equal(submitBtn().textContent?.trim(), 'Resume extraction')
+    assert.match(container.textContent ?? '', /keychain/i)
+
+    // 4. Retry Resume and resolve -> refreshes workspace state and closes the dialog cleanly!
+    resumeGate = Promise.withResolvers<void>()
+    await React.act(async () => {
+      form!.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }))
+      await Promise.resolve()
+    })
+    assert.equal(resumeCalls, 2)
+    await React.act(async () => {
+      resumeGate.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(refreshCalls, 1)
+    assert.equal(closeCalls, 1)
   } finally {
     await React.act(async () => { root.unmount() })
     ;(dom.window as unknown as { close?: () => void }).close?.()

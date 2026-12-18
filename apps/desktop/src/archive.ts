@@ -28,7 +28,7 @@ const LEGACY_PROVIDER_LABELS: Record<string, string> = {
   'openai-compatible': 'OpenAI compatible',
 }
 const STEP_LABEL_LIMIT = 500
-const URL_TAIL_SRC = '(?:\\\\/|\\\\u00(?:2[13-9a-f]|3[0-9abdf]|4[0-9a-f]|5[0-9aef]|6[1-9a-f]|7[0-9ace])|[^\\s"`<>{}[\\]\\\\])*'
+const URL_TAIL_SRC = '(?:\\\\/|\\\\u00(?:2[13-9a-f]|3[0-9abdf]|4[0-9a-f]|5[0-9abdef]|6[1-9a-f]|7[0-9ace])|[^\\s"`<>{}\\\\])*'
 const CODEX_AUTH_URL_RE_G = new RegExp(
   'https?:(?:\\\\?/){2}auth\\.openai\\.com(?::\\d+)?\\\\?/(?:oauth\\b|codex\\\\?/device\\b)' + URL_TAIL_SRC,
   'gi',
@@ -1409,6 +1409,19 @@ function catalog(db: DatabaseSync, opening = false) {
   return { version, initialized, hasConnections }
 }
 
+function verifyHistory(db: DatabaseSync, initialized: boolean, verifyDigests = true) {
+  if (db.prepare('PRAGMA integrity_check(1)').get()?.integrity_check !== 'ok' ||
+      db.prepare('PRAGMA foreign_key_check').get()) invalid()
+  if (initialized && db.prepare(`SELECT 1 FROM job j LEFT JOIN checkpoint c ON c.job=j.id GROUP BY j.id
+      HAVING count(c.version)<>j.version OR min(c.version)<>1 OR max(c.version)<>j.version
+    UNION ALL SELECT 1 FROM checkpoint WHERE format<>1 OR NOT json_valid(header) OR json_type(header)<>'object' OR length(digest)<>64
+    UNION ALL SELECT 1 FROM part WHERE NOT json_valid(path) OR json_type(path)<>'array' OR NOT json_valid(body)
+      OR until<=first OR until>(SELECT version FROM job WHERE id=part.job)`).get()) invalid()
+  if (initialized && verifyDigests) {
+    try { verifyCheckpoints(db) } catch { invalid() }
+  }
+}
+
 function check(db: DatabaseSync, mode: 'open' | 'copy' | 'deep' = 'deep') {
   const opening = mode === 'open'
   const { version, initialized, hasConnections } = catalog(db, opening)
@@ -1423,17 +1436,8 @@ function check(db: DatabaseSync, mode: 'open' | 'copy' | 'deep' = 'deep') {
   }
   // Only moves and upgrades scan history. A unique (job,version) and these bounds prove contiguity.
   if (!opening || version !== CURRENT_VERSION) {
-    if (db.prepare('PRAGMA integrity_check(1)').get()?.integrity_check !== 'ok' ||
-        db.prepare('PRAGMA foreign_key_check').get()) invalid()
-    if (initialized && db.prepare(`SELECT 1 FROM job j LEFT JOIN checkpoint c ON c.job=j.id GROUP BY j.id
-        HAVING count(c.version)<>j.version OR min(c.version)<>1 OR max(c.version)<>j.version
-      UNION ALL SELECT 1 FROM checkpoint WHERE format<>1 OR NOT json_valid(header) OR json_type(header)<>'object' OR length(digest)<>64
-      UNION ALL SELECT 1 FROM part WHERE NOT json_valid(path) OR json_type(path)<>'array' OR NOT json_valid(body)
-        OR until<=first OR until>(SELECT version FROM job WHERE id=part.job)`).get()) invalid()
     // Hash only the stable snapshot after VACUUM INTO, never twice during a backup.
-    if (initialized && mode !== 'copy') {
-      try { verifyCheckpoints(db) } catch { invalid() }
-    }
+    verifyHistory(db, initialized, mode !== 'copy')
   }
   return { version, initialized, hasConnections, rows }
 }
@@ -1534,7 +1538,10 @@ function preflightMigrate(db: DatabaseSync) {
  */
 export function pendingScrubbedKeyringAccounts(db: DatabaseSync): string[] {
   try {
-    preflightMigrate(db)
+    const { version, initialized } = preflightMigrate(db)
+    if (version === CURRENT_VERSION && v4ArchiveNeedsAuthScrub(db)) {
+      verifyHistory(db, initialized, true)
+    }
     return collectScrubbedKeyringAccounts(db)
   } catch (error) {
     throw error instanceof ArchiveError ? error : Error('migration_failed')
@@ -1548,6 +1555,11 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
     const needsV4Scrub = version === CURRENT_VERSION ? v4ArchiveNeedsAuthScrub(db) : true
     if (version === CURRENT_VERSION && !needsV4Scrub) {
       return { scrubbedKeyringAccounts }
+    }
+    if (version === CURRENT_VERSION) {
+      // Verify existing checkpoint digests BEFORE deleting keyring entries or rewriting any parts
+      // so v4 auth-URL repair can never silently legitimize pre-existing checkpoint corruption (#2).
+      verifyHistory(db, initialized, true)
     }
     const pendingKeyring = collectScrubbedKeyringAccounts(db)
     const verifiedDeleted = new Set<string>(options?.deletedKeyringAccounts ?? [])
@@ -1570,6 +1582,7 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
       try {
         db.exec('BEGIN IMMEDIATE')
         if (!db.isTransaction) invalid()
+        verifyHistory(db, initialized, true)
         modified = scrubArchiveAuthUrls(db, scrubbedKeyringAccounts, verifiedDeleted)
         if (modified) verifyCheckpoints(db)
         db.exec('COMMIT')

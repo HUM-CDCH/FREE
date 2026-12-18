@@ -66,6 +66,8 @@ export type ExtractionSchemaSummary = {
   createdAt: string
   latestRevisionId: string | null
   latestRevisionNumber: number | null
+  latestRevisionOrdinal: number | null
+  latestRevisionCreatedAt: string | null
   latestOrigin: SchemaOrigin | null
   latestSummary: string | null
   latestCreatedAt: string | null
@@ -258,6 +260,7 @@ export class DefinitionStore {
       'SELECT * FROM schema_revision WHERE extractionSchemaId=? ORDER BY revisionNumber DESC LIMIT 1'
     ).get(id)
     const latest = latestRow ? rowToRevision(latestRow) : null
+    const latestRevisionOrdinal = latestRow && latestRow.ordinal != null ? Number(latestRow.ordinal) : null
     const hasStabilisedRevision = !!this.q.db.prepare(
       'SELECT 1 FROM schema_revision WHERE extractionSchemaId=? AND approved=1 LIMIT 1'
     ).get(id)
@@ -276,6 +279,8 @@ export class DefinitionStore {
       createdAt: String(schemaRow.createdAt),
       latestRevisionId: latest?.id ?? null,
       latestRevisionNumber: latest?.revisionNumber ?? null,
+      latestRevisionOrdinal,
+      latestRevisionCreatedAt: latest?.createdAt ?? null,
       latestOrigin: latest?.origin ?? null,
       latestSummary: latest?.summary ?? null,
       latestCreatedAt: latest?.createdAt ?? null,

@@ -37,6 +37,8 @@ export type SchemaEditorPersistence = {
   edit(definition: SchemaDefinition, sourceCoverage?: SourceCoverage | null, recordScope?: RecordScope | null): void
   /** Reads any pending wholesale-replacement sourceCoverage queued on the persistence adapter. */
   pendingSourceCoverage?(): { sourceCoverage: SourceCoverage | null } | null
+  /** Restores only the pending wholesale-replacement sourceCoverage declaration (without replacing the current draft). */
+  restorePendingSourceCoverage?(pendingCoverage: { sourceCoverage: SourceCoverage | null } | null): void
   /** Restores an unsaved local draft and its exact prior pending sourceCoverage declaration (without injecting null). */
   restoreEdit?(
     definition: SchemaDefinition,
@@ -270,6 +272,7 @@ export function durableSchemaPersistence(options: {
         replacement = { sourceCoverage }
       } else if (
         coordinator.state.status === 'saved' ||
+        coordinator.state.status === 'error' ||
         (replacement !== null &&
           coordinator.state.recordScope === coordinator.state.acknowledged.recordScope &&
           sameSchemaDefinition(coordinator.state.draft, coordinator.state.acknowledged))
@@ -280,6 +283,9 @@ export function durableSchemaPersistence(options: {
     },
     pendingSourceCoverage() {
       return replacement
+    },
+    restorePendingSourceCoverage(pendingCoverage) {
+      replacement = pendingCoverage
     },
     editGeneration() {
       return coordinator?.editGeneration() ?? 0
@@ -730,7 +736,10 @@ export function createSchemaEditorController(
   let preparing = false
   let proposal: symbol | null = null
   let previewRequest = 0
-  let pendingAdoption: { signal?: AbortSignal } | null = null
+  let pendingAdoption: {
+    signal?: AbortSignal
+    prevPendingCoverage: { sourceCoverage: SourceCoverage | null } | null
+  } | null = null
   function currentScope() {
     const save = persistence.saveState()
     return save ? save.recordScope : pendingRecordScope
@@ -811,6 +820,11 @@ export function createSchemaEditorController(
   function applyDraft(definition: SchemaDefinition, message: string) {
     // The draft has drifted from the acknowledged revision, so the accepted
     // result pin drops until the save engine acknowledges again.
+    // If a wholesale regeneration/import commit is still un-adopted, drop its staged
+    // replacement coverage before saving a manual edit to the visible draft (Round 19 #8).
+    if (pendingAdoption !== null) {
+      persistence.restorePendingSourceCoverage?.(pendingAdoption.prevPendingCoverage)
+    }
     // Start persistence.edit BEFORE publishing so subscribers never observe
     // an updated draft with a stale 'saved' status on the previous revision.
     historicalPreview = null
@@ -932,7 +946,7 @@ export function createSchemaEditorController(
       const nextScope = requestedScope !== null && requestedScope !== prevSave?.recordScope
         ? requestedScope
         : undefined
-      const adoptionToken = { signal }
+      const adoptionToken = { signal, prevPendingCoverage }
       pendingAdoption = adoptionToken
       persistence.edit(definition, coverage, nextScope)
       const adoptionGen = persistence.editGeneration?.() ?? null
@@ -971,9 +985,12 @@ export function createSchemaEditorController(
           return true
         }
         // This adoption did NOT commit (even if an earlier in-flight autosave R2 committed before our
-        // queued import/regeneration R3 failed — Round 18 #6). Discard the hidden failed replacement
-        // so a later flush/blur/navigation/quit can never silently commit a canceled import or failed
-        // regeneration, while preserving any already-acknowledged prior revision or pending local edit.
+        // queued import/regeneration R3 failed — Round 18 #6). Always clear this failed replacement's
+        // staged sourceCoverage (Round 19 #8) so a concurrent manual edit can never inherit it on Retry,
+        // and roll back the hidden failed replacement where appropriate.
+        if (!(error instanceof SchemaRevisionConflictError) && !disposed) {
+          persistence.restorePendingSourceCoverage?.(prevPendingCoverage)
+        }
         if (
           !(error instanceof SchemaRevisionConflictError) &&
           !disposed &&
@@ -996,7 +1013,7 @@ export function createSchemaEditorController(
                 prevSave.recordScope === latestAck.recordScope)
             ) {
               persistence.reloadCurrent(latestAck)
-              if (priorSaveLanded) {
+              if (priorSaveLanded && (draft === null || !sameSchemaDefinition(draft, latestAck))) {
                 draft = normalizeSchemaDefinition(latestAck)
                 draftVersion += 1
               }

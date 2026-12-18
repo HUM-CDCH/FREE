@@ -211,7 +211,14 @@ export function access(
         const active = 'archive-' + randomUUID()
         restore(outside(source), directory(active))
         connect(active, 'restore').close()
-        publish({ active, former: workspace ? current.active : current.former })
+        // Keep the existing active archive reachable via "Open previous archive" when recovery
+        // was caused by a recoverable open block (e.g. locked OS keychain, migration/version block).
+        const keepActiveAsFormer =
+          Boolean(workspace) ||
+          error === 'keyring_unavailable' ||
+          error === 'migration_failed' ||
+          error === 'unsupported_version'
+        publish({ active, former: keepActiveAsFormer ? current.active : current.former })
       } else {
         empty.parse(params)
         if (!current.former) throw Error('invalid_archive')

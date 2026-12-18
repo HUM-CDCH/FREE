@@ -25,11 +25,12 @@ const progress: Record<ArchiveMethod, string> = {
   exit: 'Quitting FREE…',
 }
 
-function archiveMessage(error: unknown) {
+export function archiveMessage(error: unknown) {
   switch (error instanceof Error ? error.message : error) {
     case 'archive_busy': return 'Pause extractions and wait for other work to finish before changing archives or creating a backup.'
     case 'unsupported_version': return 'This version of FREE cannot open the archive. Use a compatible version.'
     case 'migration_failed': return 'Archive upgrade interrupted. Check disk space and permissions, then reopen FREE.'
+    case 'keyring_unavailable': return 'The operating system keychain is locked or unavailable. Unlock your keychain, quit FREE, and reopen it to open your original archive without restoring a backup.'
     case 'backup_failed': return 'Backup failed. Check disk space and choose a local folder you can write to.'
     case 'invalid_archive': return 'Invalid archive. Choose a complete backup in a local folder without links.'
     case 'restore_failed': return 'Restore interrupted. Check disk space and try again with a complete backup.'
@@ -170,7 +171,11 @@ export default function Archive({ status, active, close, refresh, beforeInstallU
       {recovery && <>
         <h1 className="text-display font-semibold text-ink">Archive recovery</h1>
         <p role="alert" className="text-danger">{archiveMessage(status.error)}</p>
-        <p>FREE has blocked changes to the current archive. You can quit or restore a verified backup.</p>
+        <p>
+          {status.error === 'keyring_unavailable'
+            ? 'FREE has blocked changes to the current archive until your keychain is unlocked. Unlock your OS keychain, then quit and reopen FREE to try opening your original archive again, or restore a verified backup below.'
+            : 'FREE has blocked changes to the current archive. You can quit or restore a verified backup.'}
+        </p>
       </>}
       {active && <p role="status" className="rounded-control bg-stale-soft p-2 text-stale-ink">{archiveMessage('archive_busy')}</p>}
       <fieldset className="min-w-0 space-y-4" disabled={active || locked}>

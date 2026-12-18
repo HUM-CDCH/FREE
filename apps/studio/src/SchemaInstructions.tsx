@@ -7,10 +7,11 @@ const removeClass = 'grid size-6 shrink-0 cursor-pointer place-items-center font
 
 /** One kept instruction or answered question, where the conversation shows it: an instruction is kept for
  *  generation, a note rather than a turn; a question is a turn, shown with its answer, and generation never reads it. */
-export function InstructionItem({ instructions, id, messageClass }: {
+export function InstructionItem({ instructions, id, messageClass, readOnly = false }: {
   instructions: SchemaInstructions
   id: string
   messageClass: MessageClass
+  readOnly?: boolean
 }) {
   const instruction = instructions.items.find((item) => item.id === id)
   if (!instruction) return null
@@ -20,7 +21,9 @@ export function InstructionItem({ instructions, id, messageClass }: {
         <div className={`${messageClass('user')} [overflow-wrap:anywhere]`}>{instruction.text}</div>
         <div className="flex items-center gap-1.5 self-end pr-1 text-overline text-ink-faint">
           <span>Question · not used for generation</span>
-          <button type="button" className={removeClass} title="Remove this question" onClick={() => instructions.remove(instruction.id)}>✗</button>
+          {!readOnly && (
+            <button type="button" className={removeClass} title="Remove this question" onClick={() => instructions.remove(instruction.id)}>✗</button>
+          )}
         </div>
         <div className={`${messageClass('assistant')} whitespace-pre-wrap [overflow-wrap:anywhere]`}>{instruction.answer}</div>
       </div>
@@ -32,7 +35,9 @@ export function InstructionItem({ instructions, id, messageClass }: {
       className="flex max-w-[88%] flex-col self-end rounded-[3px] border border-dashed border-accent/60 bg-accent-ghost py-1 pl-3 pr-1">
       <div className="flex items-center gap-1.5 text-overline font-semibold text-accent">
         <span className="min-w-0 flex-1">{`Instruction ${number} of ${instructions.count} · for generation`}</span>
-        <button type="button" className={removeClass} title="Remove this instruction" onClick={() => instructions.remove(instruction.id)}>✗</button>
+        {!readOnly && (
+          <button type="button" className={removeClass} title="Remove this instruction" onClick={() => instructions.remove(instruction.id)}>✗</button>
+        )}
       </div>
       <p className="pr-2 pb-0.5 text-secondary leading-relaxed whitespace-pre-wrap text-ink [overflow-wrap:anywhere]">{instruction.text}</p>
     </div>

@@ -408,6 +408,7 @@ test('containsAuthUrl and Connections secret screening detect literal Unicode-es
     '{"website":"https://example.org","email":"editor@example.org"}',
     '<https://example.org>, editor@example.org',
     '(https://example.org) editor@example.org',
+    '[https://example.org],editor@example.org',
   ]) {
     assert.equal(containsAuthUrl(benign), false, `expected containsAuthUrl to allow benign text: ${benign}`)
     assert.equal(c.containsActiveSecret(benign), false)
@@ -417,10 +418,12 @@ test('containsAuthUrl and Connections secret screening detect literal Unicode-es
   // #2: Valid RFC 3986 userinfo characters (apostrophes, parentheses) and IPv6 hosts are caught!
   for (const rfc3986Cred of [
     'https://alice:secret@[::1]:8080/v1',
+    'https://user:pass@[::1]:8080/v1',
     'https://reader:p(ass)@example.org/file',
     "https://O'Neil:example@example.org/doc",
     'https://auth.openai.com/oauth/authorize?label=(test)&state=PRIVATE',
     "https://auth.openai.com/oauth/authorize?user=O'Neil&state=PRIVATE",
+    'https://auth.openai.com/oauth/authorize?scope[]=openid&state=EXAMPLE',
   ]) {
     assert.equal(containsAuthUrl(rfc3986Cred), true, `expected containsAuthUrl to catch: ${rfc3986Cred}`)
     assert.equal(c.containsActiveSecret(rfc3986Cred), true)

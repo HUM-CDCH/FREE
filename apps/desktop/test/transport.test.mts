@@ -2380,12 +2380,39 @@ test('classifyHttp4xxError rejects Round 16 strict sub-parameter refusals (#9) w
         code: 'unsupported_parameter',
       },
     }),
+    // Round 19 #5 counterexamples:
+    JSON.stringify({
+      error: {
+        message: 'response_format is not supported in strict mode',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'Unsupported response_format (strict=true)',
+        param: 'response_format',
+        code: 'unsupported_parameter',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'Unsupported response_format (strict: true)',
+        param: 'response_format',
+        code: 'unsupported_parameter',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'Unsupported response_format (strict mode)',
+        param: 'response_format',
+        code: 'unsupported_parameter',
+      },
+    }),
   ]
   for (const payload of r16Counterexamples) {
-    assert.equal(classifyHttp4xxError(payload), null, `expected null for R16/R17/R18 refusal: ${payload}`)
+    assert.equal(classifyHttp4xxError(payload), null, `expected null for R16/R17/R18/R19 refusal: ${payload}`)
   }
 
-  // Genuine top-level mechanism refusals using the same prepositions MUST still classify as 'structured_output'.
+  // Genuine top-level mechanism refusals using the same prepositions/prose MUST still classify as 'structured_output'.
   for (const message of [
     'response_format: json_schema is not supported',
     'json_schema is not supported inside response_format',
@@ -2393,6 +2420,8 @@ test('classifyHttp4xxError rejects Round 16 strict sub-parameter refusals (#9) w
     'The model does not support response_format for this model.',
     'Unsupported response_format parameter: json_schema',
     'Unsupported response_format: json_schema',
+    'Unsupported response_format: allowed values are text and json_object',
+    'Unsupported response_format: expected text or json_object',
     'response_format is not supported with this model.',
     'response_format is not supported for this model.',
     'response_format is not supported for json_schema format',
@@ -2403,6 +2432,43 @@ test('classifyHttp4xxError rejects Round 16 strict sub-parameter refusals (#9) w
       `expected structured_output for: ${message}`,
     )
   }
+
+  // Round 19 #4 end-to-end probe(): "Unsupported response_format: allowed values are text and json_object" MUST fall back and pass!
+  resetTransportCapabilityCaches()
+  const allowedBodies: Record<string, unknown>[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    allowedBodies.push(body)
+    if (body.response_format) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: 'Unsupported response_format: allowed values are text and json_object',
+            param: 'response_format',
+            code: 'unsupported_parameter',
+          },
+        }),
+        { status: 400 },
+      )
+    }
+    const checkMatch = /"enum":\["([^"]+)"\]/.exec(body.messages[0].content)
+    return Response.json({
+      model: body.model,
+      choices: [{ message: { content: JSON.stringify({ title: 'Atlante', check: checkMatch?.[1] ?? '' }) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 90, completion_tokens: 15 },
+    })
+  })
+  await probe({
+    ...config,
+    providerId: 'openai-compatible' as const,
+    id: 'r19-allowed-values-model',
+    baseUrl: 'http://127.0.0.1:19886/v1',
+  })
+  assert.equal(allowedBodies.length, 2, 'allowed-values refusal MUST trigger prompt-only fallback (#4)')
+  assert.ok(allowedBodies[0]!.response_format)
+  assert.equal(allowedBodies[1]!.response_format, undefined)
+  t.mock.restoreAll()
+  resetTransportCapabilityCaches()
 
   // End-to-end probe() for every R16 counterexample: 1 request, rejects incompatible_schema, never poisons cache.
   for (let i = 0; i < r16Counterexamples.length; i++) {
