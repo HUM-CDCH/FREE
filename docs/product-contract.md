@@ -49,6 +49,18 @@ and exact output byte alignment. Missing inputs leave the corresponding
 judgment unavailable. Checks are independent of researcher decisions and
 their absence cannot invalidate an extraction.
 
+Desktop asks for confirmation of the model destination and selected PDF
+revisions before a Batch Schema Suggestion or a retry. The selection covers
+1–50 Source Documents. Retry uses the same revisions. An interrupted attempt
+requires explicit retry. The last settled proposal survives failure or stop.
+Saving a suggestion creates an ordinary template with Record Scope unset.
+
+After confirmation, Desktop stores each project spreadsheet upload as a new
+local version containing the first worksheet's headers and nonblank rows.
+Backups include these rows. Generating a template from a spreadsheet uses the
+headers locally and retains the version and column-to-field mapping. It sends
+no spreadsheet content to a model.
+
 Local PDF and review model weights, optional CUDA,
 and the optional Codex runtime (`codex-app-server`) require explicit user
 confirmation and SHA-256 verification before installation or use. Local GPU and

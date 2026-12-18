@@ -92,7 +92,7 @@ and eager auth-epoch/account pinning across queued jobs and continuation
 tokens), **OpenAI compatible**, and **vLLM** (with `enable_thinking: false`
 and NuExtract template-generation protocol on Schema Suggestion). Use HTTPS for
 any remote key (loopback HTTP is permitted for local servers). Named
-connections are decoupled from model selection and persisted in SQLite v7
+connections are decoupled from model selection and persisted in SQLite v8
 (`connection` + `route`), allowing separate **Interaction** (Chat), **Schema
 Suggestion**, **Extraction Fields**, and **Extraction Reasoning** routes with
 realistic per-model token limits and saved **Advanced** extraction settings in
@@ -158,6 +158,23 @@ Open any PDF to work in the same docked right rail as the web Studio:
   correction proposal generation) are cancellable mid-flight; once you apply a
   proposed correction batch, saving completes for the accepted values with
   **Discard** disabled until the save finishes.
+- **Suggest common fields from PDFs**. Select 1–50 PDFs in the batch panel.
+  Review the PDF revisions, model and destination before sending any text.
+  Desktop reads each document in windows, combines its fields, then asks
+  for fields shared by the documents. No common fields means no template.
+  Stop cancels the current attempt. Retry uses the original revisions and
+  requires confirmation again. An interruption leaves the last settled
+  proposal available. Repeating an equivalent result keeps existing edits.
+- **Start from a project spreadsheet**. Choose an ordinary `.xlsx` file and
+  select **Save spreadsheet**. Each upload keeps a separate version of the
+  first sheet's headers and nonblank rows. The archive excludes the workbook
+  itself. Limits are 5 MiB compressed, 25 MiB expanded, 200 columns, 5,000
+  data rows and 64 KiB per cell. Select **Generate template suggestion** to
+  create a new template from the headers without a model call. The
+  `filename` column is excluded. Optionally enter a separator such as `.`
+  to turn `sample.year` into a nested field. The template retains its
+  source version and column mapping. Codebook import remains a separate action.
+- Choose Article or Catalog before extracting with a suggested template.
 - **Single-document and pilot extraction before approval**: run single-document
   or pilot (up to 5 documents) extractions before template approval. Decide
   each reviewable value and choose **Mark as reviewed** on an extraction using that template revision to
@@ -167,7 +184,7 @@ Open any PDF to work in the same docked right rail as the web Studio:
   entries.
 - **Durable results, review, history & comparison**: Desktop shares the Studio
   `DurableResults`, `DocumentMarkdown`, `DocumentHistory`, `ValueHistory`, and
-  `ExtractionCompareView` workspace components backed by the local SQLite v7
+  `ExtractionCompareView` workspace components backed by the local SQLite v8
   archive and `parsed_document.v2` projection (including incomplete-page
   `completed_with_warnings` diagnostics).
   - **Mid-run input changes (`Change inputs`)**: pause an extraction to edit its
@@ -340,7 +357,8 @@ to 1-bit scanned spreads.
 
 Open **Local archive** and choose **Backup & updates** when work is idle. Save a backup to a protected folder
 outside the live archive. A backup includes the PDFs, source revisions, jobs,
-batches, project pins, and decisions, plus local conversations, in plain text.
+batches, project pins, decisions, saved suggestions, project spreadsheet versions
+(including answer rows) and local conversations in plain text.
 Saved jobs retain their model and destination for provenance. Credentials and
 reusable connections/routes are excluded, and `source_ingestion` never stores
 external host filesystem paths (any legacy path or staged hash fields are also

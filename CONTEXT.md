@@ -69,7 +69,7 @@ The authoritative declaration, saved with a Schema Revision, of what one Extract
 _Avoid_: cardinality, extraction mode, document type
 
 **Schema Suggestion**:
-A proposed Extraction Schema for researcher review, built from a whole Source Document (read in windows) and the researcher's optional instruction. A Batch Schema Suggestion suggests per Source Document and keeps the fields the documents share; a project spreadsheet's columns can also seed one. A Batch Schema Suggestion is an operation, not a second schema: its settled result is saved as an ordinary Extraction Schema, which is then reviewed, edited and run like any other, and a later attempt's result is saved as another. The suggestion stays as that schema's provenance.
+A proposed Extraction Schema for researcher review, built from a whole Source Document (read in windows) and the researcher's optional instruction. A Batch Schema Suggestion keeps the fields shared by the selected Source Documents. A project spreadsheet's columns can also seed one. Saving a settled result creates an ordinary Extraction Schema for review, editing and extraction. A retry of the same suggestion reuses the saved schema if the result is equivalent apart from field IDs. A different result creates another schema. The suggestion records the origin of the result.
 _Avoid_: extraction suggestion, recommendation, prediction, candidate
 
 **Field**:
