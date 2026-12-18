@@ -34,6 +34,7 @@ pub(crate) enum QuitFlushOutcome {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum QuitFlushDecision {
     Proceed,
+    ConfirmForced,
     AbortAndShow,
 }
 
@@ -122,7 +123,7 @@ impl QuitFlushCoordinator {
             QuitFlushOutcome::TimedOut | QuitFlushOutcome::EmitFailed => {
                 if allow_force {
                     *last_failure = None;
-                    QuitFlushDecision::Proceed
+                    QuitFlushDecision::ConfirmForced
                 } else {
                     if record_force_window {
                         *last_failure = Some(finished_at);
@@ -317,12 +318,22 @@ pub(crate) async fn drain_with_timeout(
     limit: Duration,
     on_drain: impl FnOnce(),
 ) -> Result<bool, String> {
+    drain_with_options(bridge, false, |_| confirm(), limit, on_drain).await
+}
+
+pub(crate) async fn drain_with_options(
+    bridge: &Bridge,
+    always_confirm: bool,
+    confirm: impl FnOnce(bool) -> bool,
+    limit: Duration,
+    on_drain: impl FnOnce(),
+) -> Result<bool, String> {
     // Only a service already absent or unresponsive on entry may offer an explicit exit without saving.
     let active = bridge
         .call_timeout("prepareExit", serde_json::json!({}), limit)
         .await?;
     let result = match active {
-        Value::Bool(true) if !confirm() => Ok(false),
+        Value::Bool(is_active) if (is_active || always_confirm) && !confirm(is_active) => Ok(false),
         Value::Bool(_) => {
             on_drain();
             match bridge.call("drain", serde_json::json!({})).await {
@@ -541,12 +552,19 @@ async fn flush_before_quit(app: &AppHandle, allow_force_retry: bool) -> QuitFlus
 pub fn request_exit(app: &AppHandle) {
     let app = app.clone();
     async_runtime::spawn(async move {
-        if flush_before_quit(&app, true).await == QuitFlushDecision::Proceed {
-            let _ = exit(&app).await;
+        match flush_before_quit(&app, true).await {
+            QuitFlushDecision::Proceed => {
+                let _ = exit_with_options(&app, false).await;
+            }
+            QuitFlushDecision::ConfirmForced => {
+                let _ = exit_with_options(&app, true).await;
+            }
+            QuitFlushDecision::AbortAndShow => {}
         }
     });
 }
 
+#[cfg(test)]
 async fn finish_exit(
     phase: &AtomicU8,
     force_prompt: &AtomicBool,
@@ -556,12 +574,35 @@ async fn finish_exit(
     confirm_force: impl FnOnce() -> bool,
     on_save_error: impl FnOnce(),
 ) -> bool {
+    finish_exit_with_options(
+        phase,
+        force_prompt,
+        bridge,
+        limit,
+        false,
+        |_| confirm_save(),
+        confirm_force,
+        on_save_error,
+    )
+    .await
+}
+
+async fn finish_exit_with_options(
+    phase: &AtomicU8,
+    force_prompt: &AtomicBool,
+    bridge: &Bridge,
+    limit: Duration,
+    always_confirm: bool,
+    confirm_save: impl FnOnce(bool) -> bool,
+    confirm_force: impl FnOnce() -> bool,
+    on_save_error: impl FnOnce(),
+) -> bool {
     match phase.compare_exchange(OPEN, PREPARING, SeqCst, SeqCst) {
         Ok(_) => {
             let enter_drain = || {
                 let _ = phase.compare_exchange(PREPARING, DRAINING, SeqCst, SeqCst);
             };
-            let result = drain_with_timeout(bridge, confirm_save, limit, enter_drain).await;
+            let result = drain_with_options(bridge, always_confirm, confirm_save, limit, enter_drain).await;
             let quit = match result {
                 Ok(saved) => saved,
                 Err(error) if error == "service_unavailable" => {
@@ -610,23 +651,37 @@ async fn finish_exit(
 }
 
 pub async fn exit(app: &AppHandle) -> bool {
+    exit_with_options(app, false).await
+}
+
+async fn exit_with_options(app: &AppHandle, unverified_editor: bool) -> bool {
     let app = app.clone();
     // Dialogs and process shutdown may block. Leave both the UI and async workers free.
     async_runtime::spawn_blocking(move || {
         let state = app.state::<WindowState>();
         let bridge = app.state::<Bridge>();
-        let quit = async_runtime::block_on(finish_exit(
+        let quit = async_runtime::block_on(finish_exit_with_options(
             &state.phase,
             &state.force_prompt,
             &bridge,
             CONTROL_TIMEOUT,
-            || {
-                confirm(
-                    &app,
-                    "Quit FREE?",
-                    "Work is in progress. FREE will save your progress and pause active jobs before quitting.",
-                    "Save and quit",
-                )
+            unverified_editor,
+            |active| {
+                if unverified_editor {
+                    let message = if active {
+                        "The window is not responding, so FREE could not verify whether unsaved template changes were saved. Active jobs will pause before quitting, but unsaved editor changes may be lost."
+                    } else {
+                        "The window is not responding, so FREE could not verify whether unsaved template changes were saved. You may lose unsaved editor changes."
+                    };
+                    confirm(&app, "Quit FREE?", message, "Quit anyway")
+                } else {
+                    confirm(
+                        &app,
+                        "Quit FREE?",
+                        "Work is in progress. FREE will save your progress and pause active jobs before quitting.",
+                        "Save and quit",
+                    )
+                }
             },
             || {
                 confirm(

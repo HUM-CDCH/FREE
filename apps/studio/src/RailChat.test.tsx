@@ -2247,4 +2247,46 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(remove).toHaveBeenNthCalledWith(2, 'q-1')
     view.unmount()
   })
+
+  it('keeps the pre-template chat composer usable when onGenerate is unavailable while hiding Generate actions (Round 20 #8)', () => {
+    const emptySchema = createSchemaEditorController(testSchemaPersistence())
+    const ask = vi.fn(async () => {})
+    const appendMessage = vi.fn()
+    const clearHeard = vi.fn()
+    function ChatWithoutGenerator({ heard = null, readOnly = false }: { heard?: HeardRequest | null; readOnly?: boolean }) {
+      const chat = useSchemaChat({ schema: emptySchema })
+      return (
+        <RailChat
+          schema={emptySchema}
+          chat={{ ...chat, ask, appendMessage, heard, clearHeard }}
+          sourceDocumentName="letters.pdf"
+          latest={null}
+          onShowView={vi.fn()}
+          onGenerate={undefined}
+          readOnly={readOnly}
+        />
+      )
+    }
+
+    const view = render(<ChatWithoutGenerator />)
+    // No Generate template step or folded Generate button is rendered without onGenerate.
+    expect(screen.queryByRole('region', { name: 'Generate template' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Generate/i })).not.toBeInTheDocument()
+
+    // Composer stays enabled so an independently working Chat provider can answer document questions!
+    const input = screen.getByRole('textbox')
+    expect(input).toBeEnabled()
+    fireEvent.change(input, { target: { value: 'Who wrote these letters?' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(ask).toHaveBeenCalledOnce()
+
+    // If a message asks to generate a template while onGenerate is unavailable, Chat replies clearly.
+    view.rerender(<ChatWithoutGenerator heard={{ action: 'generate', offer: null }} />)
+    expect(appendMessage).toHaveBeenCalledWith(expect.stringMatching(/Template generation is not available/i))
+
+    // Read-only mode still disables the composer.
+    view.rerender(<ChatWithoutGenerator readOnly />)
+    expect(screen.getByRole('textbox')).toBeDisabled()
+    view.unmount()
+  })
 })

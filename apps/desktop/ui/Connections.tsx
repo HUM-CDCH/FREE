@@ -378,13 +378,16 @@ export function resetEndpointCredentialsAndModels(handles: {
   setHttpModels: (next: HttpModelsState) => void
   setHttpModel: (next: string) => void
   setManualModelMode: (next: boolean) => void
+  clearModel?: boolean
 }) {
   if (handles.password) handles.password.value = ''
   if (handles.remember) handles.remember.checked = false
   handles.keyTargetUrl.current = ''
   handles.httpModelsGen.current += 1
   handles.setHttpModels({ phase: 'idle' })
-  handles.setHttpModel('')
+  if (handles.clearModel !== false) {
+    handles.setHttpModel('')
+  }
   handles.setManualModelMode(false)
 }
 
@@ -1095,6 +1098,7 @@ export function NewConnection({
   const baseUrlInput = useRef<HTMLInputElement>(null)
   const password = useRef<HTMLInputElement>(null), remember = useRef<HTMLInputElement>(null)
   const keyTargetUrlRef = useRef('')
+  const modelFromDiscoveryRef = useRef(false)
   const prevProviderRef = useRef(provider)
   function clear() {
     if (password.current) password.current.value = ''
@@ -1104,6 +1108,8 @@ export function NewConnection({
     setHttpModels(current => (current.phase === 'idle' ? current : { phase: 'idle' }))
   }
   function handleBaseUrlChange() {
+    const clearModel = modelFromDiscoveryRef.current
+    modelFromDiscoveryRef.current = false
     resetEndpointCredentialsAndModels({
       password: password.current,
       remember: remember.current,
@@ -1112,11 +1118,13 @@ export function NewConnection({
       setHttpModels,
       setHttpModel,
       setManualModelMode,
+      clearModel,
     })
   }
   useEffect(() => {
     if (prevProviderRef.current === provider) return
     prevProviderRef.current = provider
+    modelFromDiscoveryRef.current = false
     resetEndpointCredentialsAndModels({
       password: password.current,
       remember: remember.current,
@@ -1396,7 +1404,10 @@ export function NewConnection({
       userEditedDuringFetch: httpModelEditGenRef.current !== editGenAtStart,
     })
     setManualModelMode(outcome.manualMode)
-    if (outcome.nextModel !== null) setHttpModel(outcome.nextModel)
+    if (outcome.nextModel !== null) {
+      modelFromDiscoveryRef.current = true
+      setHttpModel(outcome.nextModel)
+    }
   }
   const codexSelectPlaceholder = !codexRuntimeReady
     ? (!codexRuntime?.supported
@@ -1427,6 +1438,7 @@ export function NewConnection({
       void work('Saving connection…', async () => {
         const saved = await saveAndAssignConnection(call, { provider, model, baseUrl, apiKey, remember: persist }, data.roles)
         // form.reset() also reverts the controlled provider to the first option.
+        modelFromDiscoveryRef.current = false
         setHttpModel('')
         for (const input of form.querySelectorAll<HTMLInputElement>('input[name=model], input[name=url]')) input.value = ''
         onSaved?.(saved)
@@ -1456,6 +1468,7 @@ export function NewConnection({
               }
             }
             clear()
+            modelFromDiscoveryRef.current = false
             httpModelsGenRef.current += 1
             setHttpModels({ phase: 'idle' })
             setHttpModel('')
@@ -1512,6 +1525,7 @@ export function NewConnection({
                     value={selectedHttpDropdownModel}
                     onChange={event => {
                       httpModelEditGenRef.current += 1
+                      modelFromDiscoveryRef.current = true
                       setHttpModel(event.target.value)
                     }}
                     required
@@ -1529,6 +1543,7 @@ export function NewConnection({
                     value={httpModel}
                     onChange={event => {
                       httpModelEditGenRef.current += 1
+                      modelFromDiscoveryRef.current = false
                       setHttpModel(event.target.value)
                     }}
                     required
@@ -1552,6 +1567,7 @@ export function NewConnection({
                 size="sm"
                 onClick={() => {
                   if (manualModelMode) {
+                    modelFromDiscoveryRef.current = true
                     setHttpModel(current => resolveHttpDropdownModel(httpDiscovered, current))
                   }
                   setManualModelMode(mode => !mode)

@@ -21,6 +21,7 @@ import { NO_ACTION_REPLY, type SchemaChat } from './useSchemaChat'
 
 /** The reply to a "yes" beside a step with nothing to go ahead with, or one that has moved on since. */
 export const NOTHING_TO_CONFIRM_REPLY = 'There is nothing here to go ahead with: choose from the step below, or say what to do.'
+const NO_GENERATE_REPLY = 'Template generation is not available right now. Configure a Template suggestions model first.'
 const NO_REGENERATE_REPLY = 'The template cannot be generated again here.'
 const PRE_SCHEMA_EMPTY = "Ask about the document, or say what to extract. I'll suggest a template when you're ready."
 
@@ -98,7 +99,9 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const { instructions, proposalReview, recovery } = chat
   const pending = proposalReview.pending
-  const preSchema = (snap.view === 'empty' || snap.view === 'failed') && !!onGenerate
+  // Decouple pre-schema chat availability from onGenerate so an independently working Chat provider
+  // remains usable before any template exists even when Template suggestions is unavailable (Round 20 #8).
+  const preSchema = (snap.view === 'empty' || snap.view === 'failed') && snap.editingBlockedReason === null
   const ready = snap.view === 'editing'
   const editable =
     !readOnly &&
@@ -508,8 +511,10 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       return
     }
     if (request.action === 'generate') {
-      if (preSchema) showGenerate()
-      else if (onRegenerate) onRegenerate()
+      if (preSchema) {
+        if (onGenerate) showGenerate()
+        else appendMessage(NO_GENERATE_REPLY)
+      } else if (onRegenerate) onRegenerate()
       else appendMessage(NO_REGENERATE_REPLY)
       return
     }
@@ -579,7 +584,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   )
   // The Generate template step set aside: folded to its title line, generating stays one click away and the title
   // brings the whole step back.
-  const generate = !readOnly && !step && preSchema && (
+  const generate = !readOnly && !step && preSchema && !!onGenerate && (
     <SetAsideStepView title="Generate template" summary={instructions.count > 0 ? plural(instructions.count, 'instruction') : 'no instructions'}
       expandLabel="Show the Generate template step"
       onExpand={showGenerate}

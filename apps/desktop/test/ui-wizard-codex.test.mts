@@ -2544,3 +2544,157 @@ test('Connections: pasted API key with surrounding whitespace is trimmed consist
     }
   }
 })
+
+test('Connections: typing initial Base URL preserves manually entered Model ID while changing Base URL after discovery still clears discovered model and API key (Round 20 #14)', async () => {
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const win = dom.window as unknown as Window & typeof globalThis & { __TAURI_INTERNALS__?: Record<string, unknown> }
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLSelectElement: globalThis.HTMLSelectElement,
+    FormData: globalThis.FormData,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+
+  const savedConnections: Array<Record<string, unknown>> = []
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string, args: { method?: string; params?: Record<string, unknown> } = {}) => {
+      if (cmd !== 'api') return null
+      if (args.method === 'keyring') return 'missing'
+      if (args.method === 'listModels') return [{ id: 'discovered-from-a' }]
+      if (args.method === 'addConnection') {
+        savedConnections.push(args.params ?? {})
+        return {
+          id: 'conn-local',
+          provider: 'openai-compatible',
+          model: String(args.params?.model ?? ''),
+          baseUrl: String(args.params?.baseUrl ?? ''),
+          credential: 'session',
+          contextTokens: 32000,
+          maxTokens: 4096,
+        }
+      }
+      if (args.method === 'assign') return true
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLSelectElement: win.HTMLSelectElement,
+    FormData: win.FormData,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const setInputValue = (el: HTMLInputElement, value: string) => {
+    const descriptor = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')
+    descriptor?.set?.call(el, value)
+    el.dispatchEvent(new win.Event('input', { bubbles: true }))
+    el.dispatchEvent(new win.Event('change', { bubbles: true }))
+  }
+
+  try {
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: makeWorkspace(),
+              busy: '',
+              error: '',
+              notice: '',
+              work: async (_label: string, op: () => Promise<string | void>) => { await op(); return true },
+              connect: () => {},
+            },
+          },
+          React.createElement(NewConnection, {
+            initialProvider: 'openai-compatible',
+          }),
+        ),
+      )
+    })
+
+    // 1. Fill fields in display order: Model ID FIRST, then Base URL, then API key -> Model ID MUST survive!
+    const modelInput = () => container.querySelector('input[name="model"]') as HTMLInputElement
+    const urlInput = () => container.querySelector('input[name="url"]') as HTMLInputElement
+    const keyInput = () => container.querySelector('input[name="key"]') as HTMLInputElement
+
+    await React.act(async () => { setInputValue(modelInput(), 'my-local-llama') })
+    assert.equal(modelInput().value, 'my-local-llama')
+
+    await React.act(async () => { setInputValue(urlInput(), 'h') })
+    assert.equal(modelInput().value, 'my-local-llama', 'First Base URL keystroke MUST NOT wipe manually entered Model ID')
+    await React.act(async () => { setInputValue(urlInput(), 'http://localhost:11434/v1') })
+    assert.equal(modelInput().value, 'my-local-llama')
+
+    await React.act(async () => { setInputValue(keyInput(), 'sk-local-key') })
+
+    const form = container.querySelector('form')!
+    await React.act(async () => {
+      form.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(savedConnections.length, 1)
+    assert.equal(savedConnections[0]!.model, 'my-local-llama')
+    assert.equal(savedConnections[0]!.baseUrl, 'http://localhost:11434/v1')
+    assert.equal(savedConnections[0]!.apiKey, 'sk-local-key')
+
+    // 2. Contrast: discover models on endpoint A, enter API key A, then change Base URL to B ->
+    //    BOTH API key A AND discovered model from A MUST be cleared!
+    await React.act(async () => { setInputValue(urlInput(), 'https://endpoint-a.example/v1') })
+    await React.act(async () => { setInputValue(keyInput(), 'sk-endpoint-a') })
+    const fetchBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent?.trim() === 'Fetch models')!
+    await React.act(async () => {
+      fetchBtn.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const modelSelect = container.querySelector('select[name="model"]') as HTMLSelectElement | null
+    assert.ok(modelSelect, 'Model dropdown should appear after discovery')
+    assert.equal(modelSelect!.value, 'discovered-from-a')
+
+    await React.act(async () => { setInputValue(urlInput(), 'https://endpoint-b.example/v1') })
+    assert.equal(keyInput().value, '', 'API key MUST clear when Base URL changes from A to B')
+    assert.equal(container.querySelector('select[name="model"]'), null, 'Discovered model list MUST clear on Base URL change')
+    assert.equal(modelInput().value, '', 'Discovered model from endpoint A MUST clear on Base URL change to B')
+  } finally {
+    await React.act(async () => { root.unmount() })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      HTMLInputElement: savedGlobals.HTMLInputElement,
+      HTMLSelectElement: savedGlobals.HTMLSelectElement,
+      FormData: savedGlobals.FormData,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+  }
+})

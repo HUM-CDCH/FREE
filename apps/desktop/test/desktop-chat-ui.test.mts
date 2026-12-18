@@ -81,6 +81,7 @@ const {
 const { guidedWorkflow } = await import('../../studio/src/projectContexts/guidedWorkflow.ts')
 const { default: Archive, archiveMessage, createArchiveControl } = await import('../ui/Archive.tsx')
 const { nextStep } = await import('../../studio/src/chatGuide')
+const { definesSavedTemplate } = await import('../../studio/src/useSameTemplateAsRun')
 const { countSchemaNodes } = await import('../../studio/shared/template')
 const {
   default: Project,
@@ -6353,4 +6354,159 @@ test('Round 19 #3, #6, #7 & #10: keyring_unavailable recovery guidance, current 
     ;(dom.window as unknown as { close?: () => void }).close?.()
     Object.assign(globalThis, savedGlobals)
   }
+})
+
+test('Round 20 #8, #9 & #11: pilot eligibility scopes to current source revision, getRevision & definesSavedTemplate enforce extractionSchemaId across identical copied templates', async () => {
+  const HTTP_TARGET = {
+    id: 'conn-r20-http',
+    provider: 'openai' as const,
+    model: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'remembered' as const,
+    contextTokens: 32000,
+    maxTokens: 4096,
+  }
+
+  // #9 (MEDIUM): Pause extraction on doc A revision R1, reprocess doc A to R2 ->
+  //              eligiblePilotDocuments MUST include doc A (current revision R2 has no open job),
+  //              while an open job on R2 itself STILL excludes doc A!
+  const docAR2: DesktopWorkspaceState['sources'][number] = {
+    id: SRC_REV_2,
+    documentId: 'doc-r20-a',
+    name: 'doc-a.pdf',
+    pages: 3,
+    ocr: false,
+    createdAt: '2026-12-02T00:00:00.000Z',
+  }
+  const docB: DesktopWorkspaceState['sources'][number] = {
+    id: '33333333-3333-4333-8333-333333333399',
+    documentId: 'doc-r20-b',
+    name: 'doc-b.pdf',
+    pages: 2,
+    ocr: false,
+    createdAt: '2026-12-02T00:00:00.000Z',
+  }
+  const pausedOnR1: DesktopWorkspaceState['jobs'][number] = {
+    id: 'job-r20-r1-paused',
+    documentId: 'doc-r20-a',
+    state: 'paused',
+    intent: 'PAUSE',
+    version: 1,
+    epoch: 1,
+    unknown: 0,
+    error: null,
+    reviewed: false,
+    inputs: {
+      projectId: PROJECT_ID,
+      sourceRevisionId: SRC_REV_1,
+      sourceName: 'doc-a.pdf',
+      schemaRevisionId: REV_1,
+      strategy: 'CATALOG',
+      mode: 'single',
+      target: HTTP_TARGET,
+    },
+  }
+  assert.deepEqual(
+    eligiblePilotDocuments([docAR2, docB], [pausedOnR1]),
+    [
+      { id: 'doc-r20-a', name: 'doc-a.pdf' },
+      { id: 'doc-r20-b', name: 'doc-b.pdf' },
+    ],
+    'Paused extraction on superseded R1 MUST NOT block current R2 from pilot selection',
+  )
+  const pausedOnR2: DesktopWorkspaceState['jobs'][number] = {
+    ...pausedOnR1,
+    id: 'job-r20-r2-paused',
+    inputs: { ...pausedOnR1.inputs, sourceRevisionId: SRC_REV_2 },
+  }
+  assert.deepEqual(
+    eligiblePilotDocuments([docAR2, docB], [pausedOnR2]),
+    [{ id: 'doc-r20-b', name: 'doc-b.pdf' }],
+    'Open extraction on current source revision R2 MUST still exclude doc A from pilot selection',
+  )
+
+  // #11 (LOW): Identical copied JSON (same field IDs & recordScope) across two separate templates A and B:
+  //            getRevision on template B MUST reject template A's revision, AND definesSavedTemplate returns false,
+  //            so Chat keeps offering "Run again with the current template"!
+  const SCHEMA_A = '12121212-1212-4121-8121-121212121201'
+  const SCHEMA_B = '12121212-1212-4121-8121-121212121202'
+  const REV_A1 = '23232323-2323-4232-8232-232323232301'
+  const REV_B1 = '23232323-2323-4232-8232-232323232302'
+  const identicalDef = {
+    recordDescription: 'Letters',
+    recordScope: 'records' as const,
+    schemaNodes: [{ id: 'f-shared-id', name: 'sender', type: 'string' as const }],
+  }
+  const revA: SchemaRevision = {
+    schemaRevisionId: REV_A1,
+    extractionSchemaId: SCHEMA_A,
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    stabilisedAt: null,
+    ...identicalDef,
+  }
+  const revB: SchemaRevision = {
+    schemaRevisionId: REV_B1,
+    extractionSchemaId: SCHEMA_B,
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-12-02T00:00:00.000Z',
+    stabilisedAt: null,
+    ...identicalDef,
+  }
+  const persistenceB = createDesktopSchemaPersistence({
+    projectId: PROJECT_ID,
+    initial: revB,
+    debounceMs: 0,
+    invoke: async <T,>(method: string, params?: object): Promise<T> => {
+      const p = (params ?? {}) as Record<string, unknown>
+      if (method === 'getSchemaRevision' && p.schemaRevisionId === REV_A1) {
+        return {
+          id: REV_A1,
+          extractionSchemaId: SCHEMA_A,
+          revisionNumber: 1,
+          origin: 'researcher-edit',
+          createdAt: revA.createdAt,
+          stabilisedAt: null,
+          definition: identicalDef,
+        } as T
+      }
+      if (method === 'listSchemaRevisions') return [] as T
+      return null as T
+    },
+  })
+  await assert.rejects(
+    () => persistenceB.getRevision(REV_A1),
+    /does not belong to the selected template/i,
+  )
+  const ctrlB = createSchemaEditorController(persistenceB, {
+    initialDraft: { recordDescription: revB.recordDescription, schemaNodes: revB.schemaNodes },
+    initialRevisionNumber: 1,
+    initialExtractableRevisionId: REV_B1,
+  })
+  assert.equal(definesSavedTemplate(revA, ctrlB.snapshot()), false)
+  assert.equal(definesSavedTemplate(revB, ctrlB.snapshot()), true)
+  const stepOnB = nextStep({
+    view: 'editing',
+    generationError: null,
+    readOnly: false,
+    canGenerate: true,
+    asking: false,
+    instructionCount: 0,
+    sourceDocumentName: 'doc-a.pdf',
+    proposal: null,
+    recordScope: 'records',
+    revision: { id: REV_B1, number: 1, fieldCount: 1 },
+    run: { available: false, unavailableReason: 'Open extraction', restartUnavailableReason: null },
+    control: { busy: false, continueBlocked: null, continueDescription: 'Continue', pauseDescription: 'Pause' },
+    latest: { extractionId: 'job-a-paused', schemaRevisionId: REV_A1, status: 'PAUSED', progress: 'Paused', toCheck: null, sameTemplate: null },
+    resultsShown: false,
+    dismissed: new Set(),
+    project: null,
+    blocker: null,
+  })
+  assert.equal(stepOnB?.options[0]?.action, 'restart')
+  assert.equal(stepOnB?.options[0]?.label, 'Run again with the current template')
+  ctrlB.dispose()
 })

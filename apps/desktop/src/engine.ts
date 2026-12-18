@@ -28,7 +28,7 @@ const request = z.strictObject({
   mode: z.enum(['sample', 'single', 'batch']), target, catalogConcurrency: z.int().min(1).max(4).default(1),
 })
 const preflightErrors = new Set([
-  'credential_rejected', 'model_not_found', 'incompatible_schema', 'credential_missing', 'keyring_unavailable', 'provider_unavailable', 'connection_changed', 'connection_missing',
+  'credential_rejected', 'model_not_found', 'incompatible_schema', 'context_exceeded', 'credential_missing', 'keyring_unavailable', 'provider_unavailable', 'connection_changed', 'connection_missing',
   'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target', 'codex_unsafe_path', 'codex_platform_blocked',
 ])
 function options(strategy: 'ARTICLE' | 'CATALOG') {

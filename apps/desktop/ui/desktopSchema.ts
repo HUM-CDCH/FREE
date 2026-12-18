@@ -333,10 +333,13 @@ export function createDesktopSchemaPersistence(
       }
       return revisions.slice(0, limit)
     },
-    async getRevision(_extractionSchemaId: string, schemaRevisionId: string, signal?: AbortSignal) {
+    async getRevision(extractionSchemaId: string, schemaRevisionId: string, signal?: AbortSignal) {
       if (signal?.aborted) throw abortError()
       const revision = await getDesktopSchemaRevision(schemaRevisionId, invoke)
       if (signal?.aborted) throw abortError()
+      if (revision.extractionSchemaId !== extractionSchemaId) {
+        throw new Error('Template revision does not belong to the selected template.')
+      }
       const key = revKey(revision.extractionSchemaId, revision.revisionNumber)
       revisionIdByKey.set(key, revision.schemaRevisionId)
       scopeByKey.set(key, revision.recordScope)

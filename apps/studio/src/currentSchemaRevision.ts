@@ -272,7 +272,7 @@ export function durableSchemaPersistence(options: {
         replacement = { sourceCoverage }
       } else if (
         coordinator.state.status === 'saved' ||
-        coordinator.state.status === 'error' ||
+        (coordinator.state.status === 'error' && replacement?.sourceCoverage !== null) ||
         (replacement !== null &&
           coordinator.state.recordScope === coordinator.state.acknowledged.recordScope &&
           sameSchemaDefinition(coordinator.state.draft, coordinator.state.acknowledged))
@@ -739,6 +739,8 @@ export function createSchemaEditorController(
   let pendingAdoption: {
     signal?: AbortSignal
     prevPendingCoverage: { sourceCoverage: SourceCoverage | null } | null
+    definition: SchemaDefinition
+    manualSupersede: boolean
   } | null = null
   function currentScope() {
     const save = persistence.saveState()
@@ -762,6 +764,7 @@ export function createSchemaEditorController(
   function blocked() {
     return disposed ? 'This editor is closed.' : input ? 'Save or Cancel the open edit first.'
       : preparing ? 'The template is being prepared; try again.'
+      : committingGeneration ? 'Saving the generated template.'
       : historicalPreview || previewingRevisionId ? 'Close the historical preview first.'
       : creatingFromRevisionId ? 'A historical revision is being applied.'
       : proposal ? 'Apply or discard the pending proposal first.' : null
@@ -823,6 +826,7 @@ export function createSchemaEditorController(
     // If a wholesale regeneration/import commit is still un-adopted, drop its staged
     // replacement coverage before saving a manual edit to the visible draft (Round 19 #8).
     if (pendingAdoption !== null) {
+      pendingAdoption.manualSupersede = true
       persistence.restorePendingSourceCoverage?.(pendingAdoption.prevPendingCoverage)
     }
     // Start persistence.edit BEFORE publishing so subscribers never observe
@@ -896,6 +900,17 @@ export function createSchemaEditorController(
   const unsubscribeSave =
     persistence.onChange(() => {
       const save = persistence.saveState() ?? null
+      if (
+        pendingAdoption !== null &&
+        pendingAdoption.manualSupersede &&
+        save?.status === 'dirty' &&
+        sameSchemaDefinition(save.acknowledged, pendingAdoption.definition)
+      ) {
+        // Generated/imported revision R3 committed while a concurrent manual edit to the pre-adoption
+        // draft was queued behind it: explicitly clear R3's sourceCoverage on R4 so R4 never inherits
+        // R3's generated coverage or suggestion attribution (Round 20 #6).
+        persistence.restorePendingSourceCoverage?.({ sourceCoverage: null })
+      }
       if (save?.status === 'saved' && draft !== null && pendingAdoption === null) {
         // The server owns canonicalization. Once the coordinator reports saved,
         // its acknowledgement is the authoritative visible and extractable tree.
@@ -946,7 +961,7 @@ export function createSchemaEditorController(
       const nextScope = requestedScope !== null && requestedScope !== prevSave?.recordScope
         ? requestedScope
         : undefined
-      const adoptionToken = { signal, prevPendingCoverage }
+      const adoptionToken = { signal, prevPendingCoverage, definition, manualSupersede: false }
       pendingAdoption = adoptionToken
       persistence.edit(definition, coverage, nextScope)
       const adoptionGen = persistence.editGeneration?.() ?? null
@@ -973,16 +988,20 @@ export function createSchemaEditorController(
           // Generated/imported revision R2 already committed durably before a follow-up edit (such as
           // a concurrent Record Scope change R3) failed: adopt R2 cleanly, leave the failed follow-up
           // save in persistence for Retry, and return true so regeneration does NOT falsely report
-          // "The current saved template is unchanged." (Round 18 #11).
+          // "The current saved template is unchanged." (Round 18 #11). If a concurrent manual field
+          // edit superseded the generated definition (Round 20 #6), clear R2's generated coverage.
+          const supersededDraft = adoptionToken.manualSupersede
+            && currentSave !== null
+            && !sameSchemaDefinition(currentSave.draft, definition)
           if (!disposed && epoch === replacementVersion && currentSave !== null) {
             pendingRecordScope = null
             draft = normalizeSchemaDefinition(currentSave.draft)
             draftVersion += 1
             replacementVersion += 1
-            sourceCoverage = coverage
+            sourceCoverage = supersededDraft ? null : coverage
           }
           if (signal?.aborted || disposed) return false
-          return true
+          return !supersededDraft
         }
         // This adoption did NOT commit (even if an earlier in-flight autosave R2 committed before our
         // queued import/regeneration R3 failed — Round 18 #6). Always clear this failed replacement's
@@ -1043,6 +1062,7 @@ export function createSchemaEditorController(
         if (signal?.aborted || disposed) return false
         throw error
       }
+      const manuallySuperseded = adoptionToken.manualSupersede && (!revision || !sameSchemaDefinition(revision, definition))
       if (pendingAdoption === adoptionToken) pendingAdoption = null
       if (signal?.aborted || disposed) return false
       if (epoch !== replacementVersion) throw new Error('The template changed while saving.')
@@ -1058,9 +1078,9 @@ export function createSchemaEditorController(
         revision.schemaRevisionId !== prevSave.acknowledged.schemaRevisionId ||
         revision.revisionNumber !== prevSave.acknowledged.revisionNumber
       if (revisionAdvanced) {
-        sourceCoverage = coverage
+        sourceCoverage = manuallySuperseded ? null : coverage
       }
-      return true
+      return !manuallySuperseded
     }
     if (signal?.aborted || disposed) return false
     const initialScope = explicitRecordScope ?? pendingRecordScope ?? undefined
@@ -1374,6 +1394,7 @@ export function createSchemaEditorController(
           return { ok: false, reason: 'stale', message: 'Template changed during review. The proposal was discarded.' }
         const reason = input ? 'Save or Cancel the open edit first.'
           : preparing ? 'The template is being prepared; try again.'
+          : committingGeneration ? 'Saving the generated template.'
           : historicalPreview || previewingRevisionId ? 'Close the historical preview first.'
           : creatingFromRevisionId ? 'A historical revision is being applied.' : null
         return reason ? { ok: false, reason: 'blocked', message: reason } : { ok: true }

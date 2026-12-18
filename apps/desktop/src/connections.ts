@@ -5,8 +5,8 @@ import type { Queue } from './queue.ts'
 
 const role = z.enum(['chat', 'schema', 'extract'])
 const key = z.string().regex(/^[!-~]{1,4096}$/)
-export const CODEX_AUTH_URL_RE = /https?:(?:\\?\/){2}auth\.openai\.com(?::\d+)?\\?\/(?:oauth\b|codex\\?\/device\b)/i
-export const CREDENTIAL_URL_RE = /https?:(?:\\?\/){2}[^\s/@?#\\"`<>{}[\]]+(?::[^\s/@?#\\"`<>{}[\]]*)?@/i
+export const CODEX_AUTH_URL_RE = /https?:(?:\\?\/){2}auth\.openai\.com\.?(?::\d+)?\\?\/(?:oauth\b|codex\\?\/device\b)/i
+export const CREDENTIAL_URL_RE = /https?:(?:\\?\/){2}[^\s/@?#\\"`<>{},]+(?::[^\s/@?#\\"`<>{},]*)?@/i
 const PRINTABLE_ASCII_UNICODE_ESCAPE_RE = /\\u00([2-6][0-9a-f]|7[0-9a-e])/gi
 export function decodeAsciiEscapesForAuthCheck(text: string): string {
   if (!text.includes('\\')) return text
@@ -90,7 +90,8 @@ function httpDestination(provider: 'openai' | 'openai-compatible', baseUrl: stri
   const loopback = /^(localhost|127(?:\.\d+){3}|\[::1\])$/.test(url.hostname)
   if ((withKey && !loopback && url.protocol === 'http:') || (apiKey && (baseUrl.includes(apiKey) || url.href.includes(apiKey)))) throw Error('invalid_connection')
   const canonical = url.origin + url.pathname.replace(/\/+$/, '').replace(/(?:\/+chat\/completions)+$/i, '')
-  if (url.hostname.toLowerCase() === 'auth.openai.com' || containsAuthUrl(baseUrl) || containsAuthUrl(url.href) || containsAuthUrl(canonical)) {
+  const normalizedHost = url.hostname.toLowerCase().replace(/\.+$/, '')
+  if (normalizedHost === 'auth.openai.com' || containsAuthUrl(baseUrl) || containsAuthUrl(url.href) || containsAuthUrl(canonical)) {
     throw Error('invalid_connection')
   }
   return canonical

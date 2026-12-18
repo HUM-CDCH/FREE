@@ -7,6 +7,7 @@ import { getSchemaRevision } from './schemaRevisions'
 /** A revision defines the template the editor has saved: its fields, record description and Article/Catalog. */
 export function definesSavedTemplate(revision: SchemaRevision, snapshot: SchemaEditorSnapshot): boolean {
   return snapshot.draft !== null && snapshot.extractableSchemaRevisionId !== null &&
+    (snapshot.extractionSchemaId === null || revision.extractionSchemaId === snapshot.extractionSchemaId) &&
     sameSchemaDefinition(revision, snapshot.draft) && revision.recordScope === snapshot.recordScope
 }
 

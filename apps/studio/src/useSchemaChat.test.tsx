@@ -1546,3 +1546,75 @@ it('threads extractToken from chat confirmation and captures initiating targets 
   expect((chatMock.mock.calls as unknown[][])[0]?.[6]).toEqual({ chat: 'provider-A', schema: 'provider-A' })
   expect(preHook.result.current.heard).toMatchObject({ action: 'confirm', extractToken: EXTRACT_TOKEN_ASK })
 })
+
+it('removes an abandoned optimistic edit message when Clear template resets an in-flight request so later questions omit it from model history (Round 20 #12)', async () => {
+  const initial: SchemaRevision = {
+    schemaRevisionId: 'rev-1',
+    extractionSchemaId: 'schema-1',
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-11-10T00:00:00.000Z',
+    recordDescription: 'Letters',
+    recordScope: 'records',
+    schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' }],
+    stabilisedAt: null,
+  }
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1',
+    initial,
+    debounceMs: 0,
+    append: async () => initial,
+    initialize: async () => initial,
+    listRevisions: async () => [],
+    getRevision: async () => initial,
+  }), { initialDraft: initial, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+
+  const chatHistories: Array<Array<{ role: string; text: string }>> = []
+  const transport: SchemaChatTransport = {
+    chat: vi.fn(async (_ctx, _msg, _signal, _opId, history) => {
+      chatHistories.push((history ?? []) as Array<{ role: string; text: string }>)
+      return { kind: 'answer' as const, answer: 'Page 1 is dated 1854.' }
+    }),
+    edit: vi.fn((_ctx, _msg, signal) => new Promise<{ status: 'declined' }>((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+    })),
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: { list: vi.fn(async () => []), append: vi.fn(async () => {}), clear: vi.fn(async () => {}) },
+  }
+
+  const hook = renderHook(() =>
+    useSchemaChat({
+      schema,
+      sourceRepresentationId: 'rep-A',
+      scope: { projectContextId: 'project-1', sourceDocumentId: 'doc-A', name: 'a.pdf' },
+      transport,
+    }),
+  )
+  await waitFor(() => expect(transport.projectChat!.list).toHaveBeenCalledOnce())
+
+  // 1. Start a slow template-edit request (optimistically appends user message).
+  let pendingEdit!: Promise<void>
+  act(() => {
+    pendingEdit = hook.result.current.send('Add abandoned parish field')
+  })
+  await waitFor(() => expect(transport.edit).toHaveBeenCalledOnce())
+  expect(hook.result.current.messages.some(m => m.role === 'user' && m.text === 'Add abandoned parish field')).toBe(true)
+
+  // 2. Clear the template while the edit request is still pending (bumps replacementVersion -> calls reset()).
+  await act(async () => {
+    await schema.reset()
+    await pendingEdit
+  })
+
+  // Abandoned optimistic user message MUST be gone from local transcript immediately!
+  expect(hook.result.current.messages.some(m => m.role === 'user' && m.text === 'Add abandoned parish field')).toBe(false)
+
+  // 3. Subsequent pre-template question MUST NOT include the abandoned edit in model history!
+  await act(async () => {
+    await hook.result.current.ask('What year is on page 1?', null)
+  })
+  expect(chatHistories).toHaveLength(1)
+  expect(chatHistories[0]!.some(entry => entry.text.includes('Add abandoned parish field'))).toBe(false)
+})

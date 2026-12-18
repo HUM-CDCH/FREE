@@ -28,13 +28,13 @@ const LEGACY_PROVIDER_LABELS: Record<string, string> = {
   'openai-compatible': 'OpenAI compatible',
 }
 const STEP_LABEL_LIMIT = 500
-const URL_TAIL_SRC = '(?:\\\\/|\\\\u00(?:2[13-9a-f]|3[0-9abdf]|4[0-9a-f]|5[0-9abdef]|6[1-9a-f]|7[0-9ace])|[^\\s"`<>{}\\\\])*'
+const URL_TAIL_SRC = '(?:\\\\/|\\\\u00(?:2[13-9a-f]|3[0-9abdf]|4[0-9a-f]|5[0-9abdef]|6[1-9a-f]|7[0-9a-e])|[^\\s"`<>\\\\])*'
 const CODEX_AUTH_URL_RE_G = new RegExp(
-  'https?:(?:\\\\?/){2}auth\\.openai\\.com(?::\\d+)?\\\\?/(?:oauth\\b|codex\\\\?/device\\b)' + URL_TAIL_SRC,
+  'https?:(?:\\\\?/){2}auth\\.openai\\.com\\.?(?::\\d+)?\\\\?/(?:oauth\\b|codex\\\\?/device\\b)' + URL_TAIL_SRC,
   'gi',
 )
 const CREDENTIAL_URL_RE_G = new RegExp(
-  'https?:(?:\\\\?/){2}[^\\s/@?#\\\\"`<>{}[\\]]+(?::[^\\s/@?#\\\\"`<>{}[\\]]*)?@' + URL_TAIL_SRC,
+  'https?:(?:\\\\?/){2}[^\\s/@?#\\\\"`<>{},]+(?::[^\\s/@?#\\\\"`<>{},]*)?@' + URL_TAIL_SRC,
   'gi',
 )
 
@@ -42,8 +42,8 @@ function isDisallowedAuthBaseUrl(base: string): boolean {
   if (!base) return false
   if (containsAuthUrl(base)) return true
   const parsed = URL.parse(base)
-  if (parsed && parsed.hostname.toLowerCase() === 'auth.openai.com') return true
-  return /^https?:\/\/auth\.openai\.com(?::\d+)?(?:[/?#]|$)/i.test(base)
+  if (parsed && parsed.hostname.toLowerCase().replace(/\.+$/, '') === 'auth.openai.com') return true
+  return /^https?:\/\/auth\.openai\.com\.?(?::\d+)?(?:[/?#]|$)/i.test(base)
 }
 
 function mightContainAuthUrlRaw(raw: string): boolean {

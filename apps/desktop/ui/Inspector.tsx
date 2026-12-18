@@ -484,7 +484,7 @@ export function eligiblePilotDocuments(
   jobs: readonly DesktopJobSummary[],
 ): Array<{ id: string; name: string }> {
   return sources
-    .filter(s => !jobs.some(j => (j.inputs.sourceRevisionId === s.id || j.documentId === s.documentId) && !jobControls(j).terminal))
+    .filter(s => !hasOpenJob(jobs, s.id))
     .map(s => ({ id: s.documentId, name: s.name }))
 }
 

@@ -608,7 +608,7 @@ fn quit_flush_coordinator_resolves_on_ack_times_out_cleanly_and_ignores_stale_id
     let t16 = t14 + Duration::from_secs(2);
     assert_eq!(
         coord.resolve_outcome(super::QuitFlushOutcome::TimedOut, a4.allow_force, true, t16),
-        super::QuitFlushDecision::Proceed
+        super::QuitFlushDecision::ConfirmForced
     );
 
     // Live webview reporting Acked(false) during the force window MUST still abort and clear force state.
@@ -702,6 +702,101 @@ fn update_install_aborts_before_drain_when_flush_fails() {
     assert_eq!(phase2.load(SeqCst), super::EXITING);
     assert_eq!(
         rt.block_on(b2.call("history", Value::Null)).unwrap(),
+        json!(["prepareExit", "drain"])
+    );
+}
+
+#[test]
+fn unverified_forced_tray_quit_prompts_confirmation_even_when_writer_idle() {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+
+    // 1. Idle writer + ConfirmForced (always_confirm = true) + user clicks Cancel -> MUST NOT exit!
+    let mut cmd1 = Command::new("node");
+    cmd1.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exit.mjs"))
+        .arg("idle");
+    let b1 = Bridge::spawn(cmd1).unwrap();
+    let phase1 = AtomicU8::new(super::OPEN);
+    let force1 = AtomicBool::new(false);
+    let mut asked1 = false;
+    let mut active_seen1 = true;
+    let quit1 = rt.block_on(super::finish_exit_with_options(
+        &phase1,
+        &force1,
+        &b1,
+        Duration::from_secs(2),
+        true,
+        |active| {
+            asked1 = true;
+            active_seen1 = active;
+            false
+        },
+        || panic!("healthy writer must not hit service_unavailable prompt"),
+        || panic!("cancel must not hit save error"),
+    ));
+    assert!(asked1, "unverified tray quit MUST prompt even when writer is idle");
+    assert!(!active_seen1);
+    assert!(!quit1);
+    assert_eq!(phase1.load(SeqCst), super::OPEN);
+    assert_eq!(
+        rt.block_on(b1.call("history", Value::Null)).unwrap(),
+        json!(["prepareExit", "cancelExit"])
+    );
+
+    // 2. Idle writer + ConfirmForced (always_confirm = true) + user clicks Quit anyway -> drains & exits.
+    let mut cmd2 = Command::new("node");
+    cmd2.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exit.mjs"))
+        .arg("idle");
+    let b2 = Bridge::spawn(cmd2).unwrap();
+    let phase2 = AtomicU8::new(super::OPEN);
+    let force2 = AtomicBool::new(false);
+    let mut asked2 = false;
+    let quit2 = rt.block_on(super::finish_exit_with_options(
+        &phase2,
+        &force2,
+        &b2,
+        Duration::from_secs(2),
+        true,
+        |active| {
+            assert!(!active);
+            asked2 = true;
+            true
+        },
+        || panic!("healthy writer must not hit service_unavailable prompt"),
+        || panic!("confirmed quit must not hit save error"),
+    ));
+    assert!(asked2);
+    assert!(quit2);
+    assert_eq!(phase2.load(SeqCst), super::EXITING);
+    assert!(
+        rt.block_on(b2.call("history", Value::Null)).is_err(),
+        "confirmed quit MUST shut down the bridge"
+    );
+
+    // 3. Also verify drain_with_options directly drains ["prepareExit", "drain"] when confirmed on idle writer.
+    let mut cmd3 = Command::new("node");
+    cmd3.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exit.mjs"))
+        .arg("idle");
+    let b3 = Bridge::spawn(cmd3).unwrap();
+    let mut asked3 = false;
+    let drained3 = rt.block_on(super::drain_with_options(
+        &b3,
+        true,
+        |active| {
+            assert!(!active);
+            asked3 = true;
+            true
+        },
+        Duration::from_secs(2),
+        || {},
+    ));
+    assert!(asked3);
+    assert_eq!(drained3, Ok(true));
+    assert_eq!(
+        rt.block_on(b3.call("history", Value::Null)).unwrap(),
         json!(["prepareExit", "drain"])
     );
 }

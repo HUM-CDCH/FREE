@@ -11,6 +11,7 @@ import { report } from './report.ts'
 type Call = (method: string, params: unknown) => Promise<unknown>
 export type AccessOptions = {
   deleteKeyringAccount?: (account: string) => Promise<void> | void
+  backup?: typeof backup
 }
 const empty = z.strictObject({})
 const name = z.string().regex(/^(?:original|archive-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/)
@@ -37,6 +38,7 @@ export function access(
   const marker = join(root, 'selector.json')
   const directory = (token: string) => token === 'original' ? root : join(root, token)
   const removeKeyring = options?.deleteKeyringAccount ?? deleteKeyringAccount
+  const createBackup = options?.backup ?? backup
   let current: z.infer<typeof selector> = { active: 'original' }
   let original: string | undefined, db: DatabaseSync | undefined, workspace: Call | undefined
   let error: string | undefined, restart = false, moving = false, exiting = false, closed = false, pending = 0
@@ -99,7 +101,7 @@ export function access(
         const populated = handle.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()
         // A newly restored copy already has a verified backup at its source.
         if (mode === 'active' && populated && (version === 0 || version === 1 || version === 2 || version === 3))
-          backup(handle, profile, join(dirname(root), 'FREE-' + randomUUID()))
+          createBackup(handle, profile, join(dirname(root), 'FREE-' + randomUUID()))
         migrate(handle, deletedKeyringAccounts ? { deletedKeyringAccounts } : undefined)
       }
       return handle
@@ -212,10 +214,11 @@ export function access(
         restore(outside(source), directory(active))
         connect(active, 'restore').close()
         // Keep the existing active archive reachable via "Open previous archive" when recovery
-        // was caused by a recoverable open block (e.g. locked OS keychain, migration/version block).
+        // was caused by a recoverable open block (e.g. locked OS keychain, backup/migration/version block).
         const keepActiveAsFormer =
           Boolean(workspace) ||
           error === 'keyring_unavailable' ||
+          error === 'backup_failed' ||
           error === 'migration_failed' ||
           error === 'unsupported_version'
         publish({ active, former: keepActiveAsFormer ? current.active : current.former })

@@ -419,11 +419,14 @@ test('containsAuthUrl and Connections secret screening detect literal Unicode-es
   for (const rfc3986Cred of [
     'https://alice:secret@[::1]:8080/v1',
     'https://user:pass@[::1]:8080/v1',
+    'https://alice:p[ass]@example.org/v1',
     'https://reader:p(ass)@example.org/file',
     "https://O'Neil:example@example.org/doc",
     'https://auth.openai.com/oauth/authorize?label=(test)&state=PRIVATE',
     "https://auth.openai.com/oauth/authorize?user=O'Neil&state=PRIVATE",
     'https://auth.openai.com/oauth/authorize?scope[]=openid&state=EXAMPLE',
+    'https://auth.openai.com./oauth/authorize?state=EXAMPLE',
+    'https://auth.openai.com/oauth/authorize?claims={%22a%22:1}&state=EXAMPLE',
   ]) {
     assert.equal(containsAuthUrl(rfc3986Cred), true, `expected containsAuthUrl to catch: ${rfc3986Cred}`)
     assert.equal(c.containsActiveSecret(rfc3986Cred), true)
@@ -455,8 +458,11 @@ test('containsAuthUrl and Connections secret screening detect literal Unicode-es
     'https://auth.openai.com/oauth',
     'https://auth.openai.com/oauth/authorize',
     'https://auth.openai.com/v1',
+    'https://auth.openai.com./v1',
     'https://auth.openai.com:8443/v1',
+    'https://auth.openai.com.:8443/v1',
     'https://auth.openai.com:8443/codex/device',
+    'https://auth.openai.com./codex/device',
   ]) {
     await assert.rejects(
       c.add({ provider: 'openai-compatible', model: 'manual/test', baseUrl: authEndpoint }),

@@ -524,11 +524,22 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     sourceDocumentId: string | null
     sourceRepresentationId: string | null
   } | null>(null)
+  const pendingSentRef = useRef<{ sent: ChatMsg; shown: ChatMsg[]; prevShownDocument: string | null } | null>(null)
 
   const reset = useCallback(
     (clearConversation = false) => {
       abortRef.current?.abort()
       abortRef.current = null
+      editOperationRef.current = null
+      const abandoned = pendingSentRef.current
+      pendingSentRef.current = null
+      if (!clearConversation && abandoned) {
+        const dropped = new Set<ChatMsg>(abandoned.shown)
+        if (abandoned.shown.some((message) => message.role === 'document')) {
+          shownDocument.current = abandoned.prevShownDocument
+        }
+        setMessages((current) => current.filter((message) => !dropped.has(message)))
+      }
       setLoading(false)
       resetProposal()
       setRerunOrigin(null)
@@ -595,11 +606,16 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     const sent: ChatMsg = direct ? { role: 'assistant', text: `${TEMPLATE_CHANGE_INTRO}${userMsg}` } : { role: 'user', text: userMsg }
     const prevShownDocument = shownDocument.current
     const shown = show([sent], originalDocument)
+    const pendingEntry = { sent, shown, prevShownDocument }
+    pendingSentRef.current = pendingEntry
     // The conversation before the message as the model reads it, in chronological order with document turns (ADR 0028).
     const history = direct ? direct.history : boundedHistory(buildChatHistory([...messages, ...shown.slice(0, -1)], instructions.items))
     // Kept once it is answered, ahead of its answer; a stopped or rejected message is never kept.
     let kept = false
-    const keepSent = () => { if (!kept) { kept = true; keep(shown, originalDocument) } }
+    const keepSent = () => {
+      if (pendingSentRef.current === pendingEntry) pendingSentRef.current = null
+      if (!kept) { kept = true; keep(shown, originalDocument) }
+    }
     const say = (message: string) => { keepSent(); keep(show([{ role: 'assistant', text: message }], originalDocument), originalDocument) }
     if (!direct) setInput('')
     setLoading(true)
@@ -784,6 +800,9 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
         say(`Error: ${errorMessage}`)
       }
     } finally {
+      if (pendingSentRef.current === pendingEntry) {
+        pendingSentRef.current = null
+      }
       if (abortRef.current === controller) {
         abortRef.current = null
         editOperationRef.current = null

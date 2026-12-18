@@ -722,3 +722,15 @@ test('Engine evicts admissionPins on drain (including failed drain), pruneAdmiss
   await delEngine2.idle()
   assert.equal(delEngine2.activeAdmissionPinCount, 0)
 })
+
+test('Engine preserves context_exceeded from preflight probe instead of reporting provider_unavailable (Round 20 #13)', async (t) => {
+  const { q, db, lib, a, req } = await setup(t)
+  const ctxEngine = new Engine(q, lib, async () => {
+    throw Error('context_exceeded')
+  })
+  const [job] = ctxEngine.admit({ ...req, request: randomUUID(), mode: 'single', sourceIds: [a.id] })
+  await ctxEngine.idle()
+  const finished = q.get(job.id)
+  assert.equal(finished.state, 'failed')
+  assert.equal((db.prepare('SELECT error FROM job WHERE id=?').get(job.id) as { error: string }).error, 'context_exceeded')
+})

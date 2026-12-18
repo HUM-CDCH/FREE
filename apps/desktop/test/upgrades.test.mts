@@ -2176,3 +2176,103 @@ test('Round 19: brackets in OAuth query & IPv6 credential URLs redact in full (#
   assert.equal(stateBack.projects[0].name, 'Original Locked Profile Project')
   appBack.close()
 })
+
+test('Round 20: userinfo brackets, FQDN trailing dot, and braced OAuth query params redact completely (#1, #2) and backup_failed recovery preserves original archive as former (#3)', async (t) => {
+  // --- Part A (#1 & #2): Bracketed userinfo, FQDN auth.openai.com., and braced JSON OAuth query params ---
+  const v4 = fixture(t)
+  const v4Root = v4.root
+  const p = v4.lib.create('Clean')
+  const bracketUserinfo = 'https://alice:p[ass]@example.org/v1'
+  const fqdnOauth = 'https://auth.openai.com./oauth/authorize?state=FQDN_SECRET'
+  const bracedOauth = 'https://auth.openai.com/oauth/authorize?claims={%22a%22:1}&state=BRACE_SECRET'
+  v4.db.prepare('UPDATE project SET name=? WHERE id=?').run(
+    `Study ${bracketUserinfo} | ${fqdnOauth} | ${bracedOauth}`,
+    p.id,
+  )
+  v4.db.prepare('INSERT INTO project_chat(id,projectId,entry,createdAt) VALUES(?,?,?,?)').run(
+    randomUUID(),
+    p.id,
+    JSON.stringify({ kind: 'message', role: 'user', text: `Leaked ${bracketUserinfo} ${fqdnOauth} ${bracedOauth}` }),
+    new Date().toISOString(),
+  )
+  v4.db.close()
+
+  const openWs = (openedDb: DatabaseSync, profile: string) => {
+    const q = new Queue(openedDb)
+    const lib = new Library(q, profile, v4.parse)
+    const conns = new Connections(q, profile, async () => ({
+      async getPassword() { return null },
+      async setPassword() {},
+      async deleteCredential() { return false },
+    }))
+    const ws = new Workspace(q, lib, conns, new Engine(q, lib, async () => { throw Error('unused') }), new Reviews(q), async () => {}, render, async () => ({ ready: true }))
+    return (method: string, params: unknown) => (method === 'prepareExit' ? Promise.resolve(false) : ws.call(method, params))
+  }
+
+  const backupDb = new DatabaseSync(join(v4Root, 'archive.sqlite'))
+  const backupDir = join(dirname(v4Root), 'r20-backup-' + randomUUID())
+  backup(backupDb, v4Root, backupDir)
+  backupDb.close()
+  const backupBytes = readFileSync(join(backupDir, 'archive.sqlite'))
+  for (const leak of ['p[ass]', 'FQDN_SECRET', 'BRACE_SECRET', 'claims=', '%22a%22', 'auth.openai.com']) {
+    assert.equal(backupBytes.includes(leak), false, `backup archive MUST NOT leak ${leak} (#1, #2)`)
+  }
+
+  const app1 = access(v4Root, openWs)
+  t.after(() => app1.close())
+  assert.equal((await app1.call('archive', {}) as any).recovery, false)
+  const st1 = await app1.call('state', { projectId: p.id }) as any
+  assert.match(
+    st1.projects[0].name,
+    /^Study \[redacted-url:[0-9a-f]{8}\] \| \[redacted-url:[0-9a-f]{8}\] \| \[redacted-url:[0-9a-f]{8}\]$/,
+    'all 3 Round 20 auth URLs MUST redact completely with zero leftover fragments (#1, #2)',
+  )
+  assert.deepEqual(await app1.call('listProjectChat', { projectId: p.id }), [])
+  app1.close()
+  const activeBytes = readFileSync(join(v4Root, 'archive.sqlite'))
+  for (const leak of ['p[ass]', 'FQDN_SECRET', 'BRACE_SECRET', 'claims=', '%22a%22', 'auth.openai.com']) {
+    assert.equal(activeBytes.includes(leak), false, `active archive MUST NOT leak ${leak} (#1, #2)`)
+  }
+
+  // --- Part B (#3): Pre-upgrade automatic backup failure enters recovery with `backup_failed`;
+  // restoring a smaller verified backup preserves original v3 archive as `former` so rollback recovers it! ---
+  const smallBackupSrc = fixture(t)
+  smallBackupSrc.lib.create('Small Verified Backup')
+  const smallBackupDir = join(dirname(smallBackupSrc.root), 'r20-small-backup-' + randomUUID())
+  backup(smallBackupSrc.db, smallBackupSrc.root, smallBackupDir)
+  smallBackupSrc.db.close()
+
+  const v3 = legacyFixture(t, 3)
+  const v3Root = v3.root
+  const origV3Proj = v3.createProject('Original V3 Archive')
+  v3.db.close()
+
+  // 1. Open v3 while pre-upgrade automatic backup fails (e.g. disk full / permissions) -> recovery with backup_failed.
+  const appFailedBackup = access(v3Root, openWs, {
+    backup: () => { throw Error('backup_failed') },
+  })
+  const stFailed = await appFailedBackup.call('archive', {}) as any
+  assert.equal(stFailed.recovery, true)
+  assert.equal(stFailed.error, 'backup_failed')
+  // 2. Restore smaller verified backup -> MUST preserve 'original' as former!
+  await appFailedBackup.call('restore', { source: smallBackupDir })
+  assert.equal((await appFailedBackup.call('archive', {}) as any).restart, true)
+  appFailedBackup.close()
+
+  // 3. Open restored backup -> previous MUST be true -> rollback back to 'original'!
+  const appRestored = access(v3Root, openWs)
+  const stRestored = await appRestored.call('archive', {}) as any
+  assert.equal(stRestored.recovery, false)
+  assert.equal(stRestored.previous, true, 'restoring after backup_failed MUST preserve original archive as former (#3)')
+  await appRestored.call('rollback', {})
+  assert.equal((await appRestored.call('archive', {}) as any).restart, true)
+  appRestored.close()
+
+  // 4. Reopen after rollback (storage issue resolved) -> original v3 archive backs up, upgrades to v4, and opens!
+  const appRecovered = access(v3Root, openWs)
+  t.after(() => appRecovered.close())
+  assert.equal((await appRecovered.call('archive', {}) as any).recovery, false)
+  const stRecovered = await appRecovered.call('state', { projectId: origV3Proj.id }) as any
+  assert.equal(stRecovered.projects[0].name, 'Original V3 Archive')
+  appRecovered.close()
+})

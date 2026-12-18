@@ -2407,9 +2407,29 @@ test('classifyHttp4xxError rejects Round 16 strict sub-parameter refusals (#9) w
         code: 'unsupported_parameter',
       },
     }),
+    // Round 20 #4 counterexamples:
+    JSON.stringify({
+      error: {
+        message: 'Unsupported response_format: string enums are not supported',
+        param: 'response_format',
+        code: 'unsupported_parameter',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'response_format is not supported unless strict=false',
+        param: 'response_format',
+        code: 'unsupported_parameter',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'response_format is not supported without strict=false',
+      },
+    }),
   ]
   for (const payload of r16Counterexamples) {
-    assert.equal(classifyHttp4xxError(payload), null, `expected null for R16/R17/R18/R19 refusal: ${payload}`)
+    assert.equal(classifyHttp4xxError(payload), null, `expected null for R16/R17/R18/R19/R20 refusal: ${payload}`)
   }
 
   // Genuine top-level mechanism refusals using the same prepositions/prose MUST still classify as 'structured_output'.
@@ -2422,6 +2442,8 @@ test('classifyHttp4xxError rejects Round 16 strict sub-parameter refusals (#9) w
     'Unsupported response_format: json_schema',
     'Unsupported response_format: allowed values are text and json_object',
     'Unsupported response_format: expected text or json_object',
+    'Unsupported response_format (allowed formats: text or json_object)',
+    'Unsupported response_format (formats: text or json_object)',
     'response_format is not supported with this model.',
     'response_format is not supported for this model.',
     'response_format is not supported for json_schema format',
@@ -2433,41 +2455,46 @@ test('classifyHttp4xxError rejects Round 16 strict sub-parameter refusals (#9) w
     )
   }
 
-  // Round 19 #4 end-to-end probe(): "Unsupported response_format: allowed values are text and json_object" MUST fall back and pass!
-  resetTransportCapabilityCaches()
-  const allowedBodies: Record<string, unknown>[] = []
-  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
-    const body = JSON.parse(options.body)
-    allowedBodies.push(body)
-    if (body.response_format) {
-      return new Response(
-        JSON.stringify({
-          error: {
-            message: 'Unsupported response_format: allowed values are text and json_object',
-            param: 'response_format',
-            code: 'unsupported_parameter',
-          },
-        }),
-        { status: 400 },
-      )
-    }
-    const checkMatch = /"enum":\["([^"]+)"\]/.exec(body.messages[0].content)
-    return Response.json({
-      model: body.model,
-      choices: [{ message: { content: JSON.stringify({ title: 'Atlante', check: checkMatch?.[1] ?? '' }) }, finish_reason: 'stop' }],
-      usage: { prompt_tokens: 90, completion_tokens: 15 },
+  // Round 19 #4 & Round 20 #5 end-to-end probe(): explicit allowed-values/allowed-formats refusals MUST fall back and pass!
+  for (const [idx, refusalMsg] of [
+    'Unsupported response_format: allowed values are text and json_object',
+    'Unsupported response_format (allowed formats: text or json_object)',
+  ].entries()) {
+    resetTransportCapabilityCaches()
+    const allowedBodies: Record<string, unknown>[] = []
+    t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+      const body = JSON.parse(options.body)
+      allowedBodies.push(body)
+      if (body.response_format) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: refusalMsg,
+              param: 'response_format',
+              code: 'unsupported_parameter',
+            },
+          }),
+          { status: 400 },
+        )
+      }
+      const checkMatch = /"enum":\["([^"]+)"\]/.exec(body.messages[0].content)
+      return Response.json({
+        model: body.model,
+        choices: [{ message: { content: JSON.stringify({ title: 'Atlante', check: checkMatch?.[1] ?? '' }) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 90, completion_tokens: 15 },
+      })
     })
-  })
-  await probe({
-    ...config,
-    providerId: 'openai-compatible' as const,
-    id: 'r19-allowed-values-model',
-    baseUrl: 'http://127.0.0.1:19886/v1',
-  })
-  assert.equal(allowedBodies.length, 2, 'allowed-values refusal MUST trigger prompt-only fallback (#4)')
-  assert.ok(allowedBodies[0]!.response_format)
-  assert.equal(allowedBodies[1]!.response_format, undefined)
-  t.mock.restoreAll()
+    await probe({
+      ...config,
+      providerId: 'openai-compatible' as const,
+      id: `r19-r20-allowed-values-model-${idx}`,
+      baseUrl: 'http://127.0.0.1:19886/v1',
+    })
+    assert.equal(allowedBodies.length, 2, `refusal "${refusalMsg}" MUST trigger prompt-only fallback`)
+    assert.ok(allowedBodies[0]!.response_format)
+    assert.equal(allowedBodies[1]!.response_format, undefined)
+    t.mock.restoreAll()
+  }
   resetTransportCapabilityCaches()
 
   // End-to-end probe() for every R16 counterexample: 1 request, rejects incompatible_schema, never poisons cache.
