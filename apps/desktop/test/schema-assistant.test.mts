@@ -2078,3 +2078,63 @@ test('generateSchema requests union across single-document windows and shared-fi
   )
   assert.equal(batchMergePrompt.includes('keep every field found in any of them'), false)
 })
+
+test('proposeCorrections never emits lone UTF-16 surrogates when truncating templateChange at 2,000 code units', async () => {
+  const target = makeTarget('chat-model')
+  const emojiAtBoundary = 'a'.repeat(1999) + '📄'
+  assert.equal(emojiAtBoundary.length, 2001)
+
+  const assistant = new SchemaAssistant({
+    documentMarkdown: () => ({ markdown: '# Sample\nTitle: Atlante' }),
+    loadExtraction: () => ({
+      extractionId: EXTRACTION_ID,
+      snapshotVersion: 1,
+      markdown: '# Sample\nTitle: Atlante',
+      values: [
+        {
+          id: 'v1',
+          path: ['records', 0, 'title'],
+          node: { id: 'f1', name: 'title', type: 'string' },
+          processing: 'saved',
+          modelValue: 'Atlante',
+          evidence: [],
+          correction: null,
+          historicalCorrection: null,
+        },
+      ],
+    }),
+    resolveTarget: () => target,
+    loadConnection: async (t) => makeConfig(t, 'sk-chat-key'),
+    complete: async () => ({
+      text: JSON.stringify({
+        items: [
+          {
+            about: 'Add page icon field',
+            value: null,
+            field: 'icon',
+            scope: 'field',
+            remove: false,
+            desired: null,
+            from: 'message',
+            quote: null,
+            template: emojiAtBoundary,
+          },
+        ],
+        reply: 'Template update needed.',
+      }),
+      inputTokens: 10,
+      outputTokens: 10,
+    }),
+  })
+
+  const proposal = await assistant.proposeCorrections({
+    projectId: PROJECT_ID,
+    extractionId: EXTRACTION_ID,
+    instruction: 'Add an icon field',
+    operationId: randomUUID(),
+  })
+  assert.equal(typeof proposal.templateChange, 'string')
+  assert.equal(proposal.templateChange!.length, 1999)
+  assert.equal(proposal.templateChange!.isWellFormed(), true, 'truncated templateChange must never end in a lone high surrogate')
+  assert.equal(/\\u[dD][89aAbBcCdDeEfF][0-9a-fA-F]{2}/.test(JSON.stringify(proposal)), false)
+})

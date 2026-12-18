@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { format } from './format.ts'
-import { httpBaseUrl, validateConfig, type ModelConfig } from './connections.ts'
+import { httpBaseUrl, validateConfig, type CodexAccountPin, type ModelConfig } from './connections.ts'
+import { sliceUtf16Safe } from './rpc-frame.ts'
 import type { CodexAcquireResult, CodexExecutableLease } from './codex-runtime.ts'
 
 export type ResponseFormat = 'json_schema' | 'json_object' | 'text'
@@ -70,11 +71,23 @@ const promptOnlyCache = new Set<string>()
 const CONTEXT_LENGTH_RE =
   /(?:context[_ ]length(?:_exceeded)?|maximum\s+context|max(?:imum)?\s+(?:context|input|prompt|sequence)\s+(?:length|size|tokens?)|too\s+many\s+(?:input\s+|prompt\s+)?tokens|exceeds?\s+(?:the\s+)?(?:model'?s\s+)?(?:max(?:imum)?\s+)?(?:context|token)|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|token\s+limit\s+exceeded)/i
 const TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE =
-  /^(?:body\.)?(?:response_format(?:\.(?:type|json_schema))?|guided_json|grammar)$/i
+  /^(?:body\.)?(?:response_format(?:\.type)?|guided_json|grammar)$/i
 const TOP_LEVEL_EXTRA_FORBIDDEN_PATH_RE =
   /^(?:body\.)?(?:response_format|guided_json|grammar)$/i
 const NESTED_SCHEMA_PATH_RE =
-  /\bresponse_format\.json_schema\.schema\b|\.(?:schema|properties|items|prefixItems|\$defs|definitions|pattern|oneOf|anyOf|allOf|additionalProperties|enum|const|nullable|format|default|minimum|maximum|minLength|maxLength|minItems|maxItems|required)(?![A-Za-z0-9_$-])|(?<![A-Za-z0-9_$-])(?:properties|items|prefixItems|\$defs|definitions)\./i
+  /\bresponse_format\.(?!type(?![A-Za-z0-9_$-]))[A-Za-z0-9_$-]+|\bjson_schema\.[A-Za-z0-9_$-]+|\.(?:schema|properties|items|prefixItems|\$defs|definitions|pattern|oneOf|anyOf|allOf|additionalProperties|enum|const|nullable|format|default|minimum|maximum|minLength|maxLength|minItems|maxItems|required)(?![A-Za-z0-9_$-])|(?<![A-Za-z0-9_$-])(?:properties|items|prefixItems|\$defs|definitions)\./i
+const MECHANISM_NAME_ALT =
+  '(?:response_format(?:\\.type)?|json_schema|json_object|structured[_\\s]outputs?|guided_json|grammar)\\b'
+const PARAM_STOPWORD_ALT =
+  '(?:for|with|on|in|by|of|to|from|at|is|are|was|were|be|been|has|have|had|cannot|cant|does|doesnt|do|dont|not|the|a|an|this|that|these|those|specified|provided|given|supplied|requested|passed|sent|type|format|mode|field|parameter|param|property|option|argument|setting|feature|keyword)\\b'
+const NAMED_NON_MECHANISM_PARAM_RE = new RegExp(
+  [
+    `\\b(?:unsupported|unknown|unrecognized|invalid|unexpected|disallowed|forbidden)\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|format)\\b(?:\\s*[:=\\-]\\s*|\\s+)(?:(?:the|a|an)\\s+)?(?:value\\b(?:\\s*[:=\\-]\\s*|\\s+))?(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*`,
+    `\\b(?:parameter|param|field|property|option|argument|setting)\\s+(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:is|are|not\\s+supported|unsupported|disallowed|forbidden|unknown|unrecognized)\\b`,
+    `\\b(?!${MECHANISM_NAME_ALT}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:parameter|param|field|property|option|argument|setting)\\s+(?:is|are|not\\s+supported|unsupported|disallowed|forbidden|unknown|unrecognized)\\b`,
+  ].join('|'),
+  'i',
+)
 const SCHEMA_INNER_NOUN_ALT =
   '(?:keywords?(?!\\s+arguments?\\b)|propert(?:y|ies)|features?|constraints?|fields?|enums?|patterns?|refs?|combinators?|attributes?|clauses?|directives?|syntax|options?|rules?|schemas?|definitions?|unions?|nullables?|items?|validators?|constructs?|expressions?|annotations?|references?|limits?|depths?|lengths?|counts?)'
 const SCHEMA_CONTENT_COMPLAINT_RE = new RegExp(
@@ -91,23 +104,26 @@ const SCHEMA_CONTENT_COMPLAINT_RE = new RegExp(
   ].join('|'),
   'i',
 )
-const MECHANISM_CORE =
-  '(?:response_format(?:\\.(?:type|json_schema))?(?:\\s+(?:type|format|mode))?(?:\\s+(?:json_schema|json_object))?|json_schema|json_object|structured\\s+outputs?|guided_json|grammar)'
+const TOP_PARAM_CORE =
+  '(?:response_format(?:\\.type)?(?:\\s+(?:type|format|mode))?(?:\\s+(?:json_schema|json_object))?|guided_json|grammar)'
+const FORMAT_CORE = '(?:json_schema|json_object|structured[_\\s]outputs?)'
+const MECHANISM_WITH_SUFFIX =
+  `(?:${TOP_PARAM_CORE}(?:\\s+(?:field|parameter|param|option|argument|setting|mode|format|type))?|${FORMAT_CORE}(?:\\s+(?:format|type|mode|parameter|param|argument))?)`
 const MECHANISM_OBJECT =
-  `(?:(?:the|a|an)\\s+)?(?:(?:parameter|field|property|option|argument|keyword\\s+argument|key|type|format|mode|feature|value)\\s*[:=]?\\s*)?${MECHANISM_CORE}(?:\\s+(?:format|type|mode|parameter|argument))?\\b`
+  `(?:(?:the|a|an)\\s+)?(?:(?:parameter|param|field|property|option|argument|keyword\\s+argument|key|type|format|mode|feature|value)\\s*[:=]?\\s*)?${MECHANISM_WITH_SUFFIX}\\b`
 const MECHANISM_SUBJECT =
-  `(?:(?:the|a|an)\\s+)?(?:(?:parameter|field|property|option|argument|type|format|mode|feature|value)\\s+)?${MECHANISM_CORE}(?:\\s+(?:format|type|mode|parameter|argument))?\\b`
+  `(?:(?:the|a|an)\\s+)?(?:(?:parameter|param|field|property|option|argument|type|format|mode|feature|value)\\s+)?${MECHANISM_WITH_SUFFIX}\\b`
 const EXPLICIT_MECHANISM_REFUSAL_RE = new RegExp(
   [
     // Explicit refusal verb with the structured-output mechanism itself as the object.
-    `(?:does\\s+not\\s+support|doesnt\\s+support|cannot\\s+use|cant\\s+use|unsupported|not\\s+supported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown\\s+(?:field|parameter|property|argument|type|format|value|option|key)|unexpected\\s+(?:field|parameter|keyword\\s+argument|argument)|invalid\\s+(?:field|parameter|property|argument|type|format|value|option)|extra_forbidden|disallows?|rejects?)\\s*[:=\\-]?\\s*${MECHANISM_OBJECT}`,
+    `(?:does\\s+not\\s+support|doesnt\\s+support|cannot\\s+use|cant\\s+use|unsupported|not\\s+supported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown\\s+(?:field|parameter|param|property|argument|type|format|value|option|key)|unexpected\\s+(?:field|parameter|param|keyword\\s+argument|argument)|invalid\\s+(?:field|parameter|param|property|argument|type|format|value|option)|extra_forbidden|disallows?|rejects?)\\s*[:=\\-]?\\s*${MECHANISM_OBJECT}`,
     // Structured-output mechanism itself as the subject of a passive/copula-optional refusal ("response_format [is] not supported").
     `${MECHANISM_SUBJECT}\\s+(?:(?:is|are)\\s+(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown|disallowed|forbidden)|(?:not\\s+supported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|disallowed|forbidden)\\b|unsupported(?:$|[,.;!)]|\\s+(?:by|for|on|with|in)\\b))`,
   ].join('|'),
   'i',
 )
 const TOP_LEVEL_PARAM_UNSUPPORTED_RE =
-  /\b(?:unsupported_parameter|unknown_parameter|unrecognized_parameter|(?:this\s+)?parameter\s+(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|unknown|unrecognized|not\s+allowed|not\s+permitted)|(?:unsupported|unknown|unrecognized)\s+parameter(?!\s*[:=]?\s*(?!response_format\b|json_schema\b|json_object\b|guided_json\b|grammar\b|for\b|with\b|on\b|in\b|by\b)[A-Za-z_]))\b/i
+  /\b(?:unsupported_parameter|unknown_parameter|unrecognized_parameter|(?:this\s+)?parameter\s+(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|unknown|unrecognized|not\s+allowed|not\s+permitted)|(?:unsupported|unknown|unrecognized)\s+parameter(?!\s*[:=]?\s*(?!response_format\b|json_schema\b|json_object\b|structured[_\s]outputs?\b|guided_json\b|grammar\b|for\b|with\b|on\b|in\b|by\b)[A-Za-z_]))\b/i
 const ONLY_NON_SCHEMA_MODES_RE =
   /(?:only\s+(?:supports?\s+)?(?:(?:the\s+)?(?:types?|formats?|modes?|values?)\s+)?(?:text|json_object)(?:\s*(?:,|or|and)\s*(?:text|json_object))*|input\s+should\s+be\s+(?:text|json_object)(?:\s*(?:,|or)\s*(?:text|json_object))*)\b/i
 const EXTRA_FORBIDDEN_RE = /\b(?:extra_forbidden|extra\s+inputs?\s+are\s+not\s+permitted)\b/i
@@ -116,12 +132,13 @@ const EXTRA_KWARGS_PARAM_RE = /\b(?:truncate|chat_template_kwargs|enable_thinkin
 const EXTRA_KWARGS_REFUSAL_RE =
   /(?:extra_forbidden|extra\s+inputs?\s+are\s+not\s+permitted|additional\s+properties|unrecognized|unknown\s+(?:field|parameter|property|argument|key|option)|unsupported\s+(?:field|parameter|property|argument|key|option|value)|not\s+(?:permitted|allowed|supported|recognized)|unexpected\s+(?:field|parameter|keyword|argument)|invalid\s+(?:field|parameter|property|argument))/i
 const STRUCTURED_OUTPUT_PARAM_RE =
-  /\b(?:response_format|json_schema|json_object|structured\s+outputs?|grammar|guided_json)\b(?!["']?\s*:)/i
+  /\b(?:response_format|json_schema|json_object|structured[_\s]outputs?|grammar|guided_json)\b(?!["']?\s*:)/i
 
 function isExplicitStructuredOutputRefusal(sanitized: string, paramOrLoc = ''): boolean {
-  if (NESTED_SCHEMA_PATH_RE.test(paramOrLoc) || NESTED_SCHEMA_PATH_RE.test(sanitized)) return false
-  if (paramOrLoc && !TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc)) return false
   const normalized = sanitized.replace(/['"`]/g, '')
+  if (NESTED_SCHEMA_PATH_RE.test(paramOrLoc) || NESTED_SCHEMA_PATH_RE.test(normalized)) return false
+  if (paramOrLoc && !TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc)) return false
+  if (NAMED_NON_MECHANISM_PARAM_RE.test(normalized)) return false
   if (SCHEMA_CONTENT_COMPLAINT_RE.test(normalized)) return false
   if (EXPLICIT_MECHANISM_REFUSAL_RE.test(normalized)) return true
   if (TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc) && TOP_LEVEL_PARAM_UNSUPPORTED_RE.test(normalized)) {
@@ -215,7 +232,7 @@ export function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'ext
   }
 
   // Plain-text 400/422 error body.
-  const bounded = errBody.slice(0, 8192)
+  const bounded = sliceUtf16Safe(errBody, 8192)
   if (CONTEXT_LENGTH_RE.test(bounded)) return 'context_exceeded'
   const sanitized = stripEchoedRequestPayload(bounded)
   if (EXTRA_KWARGS_PARAM_RE.test(sanitized) && EXTRA_KWARGS_REFUSAL_RE.test(sanitized)) {
@@ -675,6 +692,7 @@ async function codex(
   executable?: CodexExecutableInput,
   signal?: AbortSignal,
   beforeDispatch?: BeforeRetry,
+  accountPin?: CodexAccountPin,
 ): Promise<Reply> {
   if (signal?.aborted) reject('cancelled', true)
   const verifyPreDispatch = async () => {
@@ -766,6 +784,13 @@ async function codex(
           send('account/read', 3, { refreshToken: false })
         } else if (id === 3) {
           if (result?.account?.type !== 'chatgpt') reject('credential_rejected', true)
+          const accountFp = codexAccountFingerprint(result?.account)
+          if (accountPin) {
+            if (accountPin.fingerprint !== undefined && accountPin.fingerprint !== accountFp) {
+              reject('connection_changed', true)
+            }
+            accountPin.fingerprint = accountFp
+          }
           await verifyPreDispatch()
           send('thread/start', 4, {
             model, modelProvider: 'openai', allowProviderModelFallback: false, cwd, ephemeral: true, config: { ...restrictions, mcp_servers },
@@ -931,10 +956,18 @@ const AUTH_HANDSHAKE_TIMEOUT_MS = 15_000
 const AUTH_LOGIN_TIMEOUT_MS = 5 * 60_000
 const AUTH_CANCEL_GRACE_MS = 500
 
+function codexAccountFingerprint(account: unknown): string {
+  if (!account || typeof account !== 'object' || Array.isArray(account)) return ''
+  const entries = Object.entries(account as Record<string, unknown>)
+    .filter(([k, v]) => v !== undefined && !/(?:expir|refresh|timestamp|issued|nonce|token)/i.test(k))
+    .sort(([a], [b]) => a.localeCompare(b))
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex')
+}
+
 export function createCodexAuthController(
   resolveExec: () => CodexExecutable | null | Promise<CodexAcquireResult> = () => resolveCodexExecutable(),
   shutdown?: AbortSignal,
-  options?: { loginTimeoutMs?: number },
+  options?: { loginTimeoutMs?: number; onAuthChange?: () => void },
 ): CodexAuthController {
   type ActiveLogin = {
     loginId: string
@@ -948,6 +981,7 @@ export function createCodexAuthController(
   }
 
   const loginTimeoutMs = options?.loginTimeoutMs ?? AUTH_LOGIN_TIMEOUT_MS
+  const onAuthChange = options?.onAuthChange
   let disposed = false
   let inMemoryStatus: CodexAuthStatus | null = null
   const issuedAuthUrls = new Set<string>()
@@ -1165,6 +1199,7 @@ export function createCodexAuthController(
 
   const startLogin = async (): Promise<CodexLoginStartResult> => {
     if (disposed || shutdown?.aborted) reject('cancelled')
+    onAuthChange?.()
     startupAbort?.abort()
     return enqueueOp(async () => {
       if (disposed || shutdown?.aborted) reject('cancelled')
@@ -1348,6 +1383,7 @@ export function createCodexAuthController(
               if (!cancelledByUs && !disposed) {
                 if (p?.success === true) {
                   inMemoryStatus = { state: 'authenticated' }
+                  onAuthChange?.()
                 } else {
                   inMemoryStatus = {
                     state: 'error',
@@ -1398,6 +1434,7 @@ export function createCodexAuthController(
 
   const logout = async (): Promise<{ state: 'unauthenticated' }> => {
     if (disposed || shutdown?.aborted) reject('cancelled')
+    onAuthChange?.()
     startupAbort?.abort()
     return enqueueOp(async () => {
       if (disposed || shutdown?.aborted) reject('cancelled')
@@ -1431,6 +1468,7 @@ export function createCodexAuthController(
             const info = error.codexErrorInfo ?? error.data?.codexErrorInfo
             if (id === 4 && info === 'unauthorized') {
               inMemoryStatus = null
+              onAuthChange?.()
               return { state: 'unauthenticated' }
             }
             if (id === 2) reject(mapCodexAuthError(error, 'provider_unavailable'))
@@ -1453,6 +1491,7 @@ export function createCodexAuthController(
           } else if (id === 4) {
             if (result?.account?.type === 'chatgpt') reject('codex_login_failed')
             inMemoryStatus = null
+            onAuthChange?.()
             return { state: 'unauthenticated' }
           } else {
             reject('provider_unavailable')
@@ -1675,7 +1714,7 @@ export async function complete(
     let reply: HttpReply
     if (config.providerId === 'codex-cli') {
       const cwd = await mkdtemp(join(tmpdir(), 'free-codex-'))
-      try { reply = await codex(config.id, body, cwd, executable, signal, beforeRetry) }
+      try { reply = await codex(config.id, body, cwd, executable, signal, beforeRetry, config.codexAccountPin) }
       finally { await rm(cwd, { force: true, recursive: true, maxRetries: 3 }) }
     } else reply = await http(config, body, hiddenSchema ? schema : undefined, signal, beforeRetry)
     signal?.throwIfAborted()

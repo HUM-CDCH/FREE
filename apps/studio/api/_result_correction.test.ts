@@ -182,6 +182,29 @@ describe('correctionProposalOf: the model reports facts, Studio routes them (ADR
     expect(unclear).toMatchObject({ corrections: [], templateChange: null, rerun: null, reply: 'Which record?' })
     await expect(correctionProposalOf('[]', RESULT_READ, table)).rejects.toMatchObject({ code: 'invalid_model_output' })
   })
+
+  it('truncates long template instructions, rerun reasons, and quotes without splitting UTF-16 surrogate pairs (Round 13 #11)', async () => {
+    const emojiInstruction = `${'a'.repeat(1999)}📄 trailing`
+    const proposal = await route([{ template: emojiInstruction }])
+    expect(proposal.templateChange).not.toBeNull()
+    expect(proposal.templateChange!.length).toBe(1999)
+    expect(proposal.templateChange!.isWellFormed()).toBe(true)
+
+    // Rerun reason prefix 'Not in the results: ' is 20 chars, so 479 'r' chars puts '📄' right across the 500-unit limit.
+    const emojiAbout = `${'r'.repeat(479)}📄 trailing`
+    const rerunProposal = await route([{ about: emojiAbout, field: 'year' }])
+    expect(rerunProposal.rerun).not.toBeNull()
+    expect(rerunProposal.rerun!.length).toBe(499)
+    expect(rerunProposal.rerun!.isWellFormed()).toBe(true)
+
+    // Evidence quote truncation at 200 code units in valueTable() must also avoid a lone high surrogate.
+    const quotedVal = value('val-quote', NAME, ['records', 0, 'name'], 'Anne', {
+      evidence: [{ producer: { raw: `${'q'.repeat(199)}📄 trailing` } }],
+    })
+    const parsedLine = JSON.parse(valueTable([quotedVal]).text) as { quote: string }
+    expect(parsedLine.quote.length).toBe(199)
+    expect(parsedLine.quote.isWellFormed()).toBe(true)
+  })
 })
 
 describe('resultCorrectionPrompt', () => {

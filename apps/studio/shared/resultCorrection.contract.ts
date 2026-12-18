@@ -29,5 +29,7 @@ export const resultCorrectionProposalSchema = z.object({
   /** Why running the extraction again, with the template as it is, may meet what the values cannot (ADR 0042): records
    *  or entries the results missed, or a value the chat could not find in the source. Never beside a template change. */
   rerun: z.string().nullable().optional(),
+  /** Optional single-use Desktop destination pin token carried into automatic `editSchema` when `templateChange` is set. */
+  editToken: z.string().min(1).optional(),
 }).strict()
 export type ResultCorrectionProposal = z.infer<typeof resultCorrectionProposalSchema>

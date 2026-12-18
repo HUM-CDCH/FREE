@@ -346,7 +346,7 @@ function RightRail({
   const [cellDrafts] = useState(createCellDrafts)
   // Each workflow line's own action, reachable whatever step the chat is on: (re)generating the template, or (re)running
   // this document's extraction. What blocks one is said on it.
-  const readOnly = inspection.readOnly
+  const readOnly = shownReadOnly
   const [regenerating, setRegenerating] = useState<number | null>(null)
   // The next document waiting for review, as the chat's review step has it: Results offers it once a review is done.
   const [nextReview, setNextReview] = useState<NextReview | null>(null)
@@ -491,7 +491,7 @@ function RightRail({
       <RailPanel view="schema" active={activeView}>
         <SchemaPanel
           schema={schema}
-          onGenerateInstructions={onGenerateInstructions}
+          onGenerateInstructions={shownReadOnly ? undefined : onGenerateInstructions}
           onClearDraft={onClearDraft}
           sourceDocumentName={sourceDocumentName}
           sourceRepresentationId={sourceRepresentationId}
@@ -500,7 +500,7 @@ function RightRail({
           recordScope={recordScope}
           proposalReview={chat.proposalReview}
           revealed={chat.revealed}
-          onRegenerate={() => setRegenerating(schemaSnap.replacementVersion)}
+          onRegenerate={shownReadOnly ? undefined : () => setRegenerating(schemaSnap.replacementVersion)}
           onCompareRevisions={(fromRevisionId, toRevisionId) =>
             openCompare({ mode: 'template', fromRevisionId, toRevisionId })
           }
@@ -546,7 +546,7 @@ function RightRail({
           <p className="mt-1.5 mb-0 max-w-[34ch] text-compact leading-snug text-ink-muted">
             {schemaReady ? 'Run extraction to apply the template across the source document.' : 'Create a template in the chat first, then run extraction.'}
           </p>
-          {!inspection.readOnly && schemaReady && <p className="mt-1.5 mb-0 max-w-full text-compact font-semibold text-ink [overflow-wrap:anywhere]">{runUnavailableReason ?? 'The chat offers Run extraction as its next step.'}</p>}
+          {!shownReadOnly && schemaReady && <p className="mt-1.5 mb-0 max-w-full text-compact font-semibold text-ink [overflow-wrap:anywhere]">{runUnavailableReason ?? 'The chat offers Run extraction as its next step.'}</p>}
         </div>}
       </RailPanel>
       {historyAvailable && <RailPanel view="history" active={activeView}>
@@ -624,7 +624,7 @@ function RightRail({
         mode={activeView === 'chat' ? 'full' : 'step'}
         onReviewFollowing={setNextReview}
       />
-      {regenerating === schemaSnap.replacementVersion && onGenerateInstructions && schemaReady && (
+      {regenerating === schemaSnap.replacementVersion && onGenerateInstructions && schemaReady && !shownReadOnly && (
         <RegenerateDialog instructions={chat.instructions} nodes={schemaSnap.draft!.schemaNodes} generating={schemaSnap.generating}
           onCancel={() => setRegenerating(null)} onRegenerate={onGenerateInstructions} />
       )}

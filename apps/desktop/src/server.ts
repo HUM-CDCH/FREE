@@ -192,7 +192,9 @@ function open(db: DatabaseSync, profile: string) {
   const engine = new Engine(q, library, async (job, document, signal) => {
     const target = pinnedTarget.parse(job.inputs.target)
     if (target.model !== job.inputs.model) throw Error('connection_changed')
-    const config = await connections.load(target)
+    const baseConfig = await connections.load(target)
+    const codexAccountPin = baseConfig.providerId === 'codex-cli' ? {} : undefined
+    const config: ModelConfig = codexAccountPin ? { ...baseConfig, codexAccountPin } : baseConfig
     signal.throwIfAborted()
     await check(config, signal, async () => {
       const fresh = await connections.load(target)
@@ -202,7 +204,9 @@ function open(db: DatabaseSync, profile: string) {
     const child = spawn(python, ['-u', resolve(scripts, 'reader.py')], isolated)
     return start(q, job, document, async () => {
       // Recheck the pinned credential & Codex runtime BEFORE worker records a possible remote call.
-      const current = await connections.load(target)
+      const loaded = await connections.load(target)
+      if (!sameModelConfig(loaded, config)) throw Error('connection_changed')
+      const current: ModelConfig = codexAccountPin ? { ...loaded, codexAccountPin } : loaded
       if (current.providerId === 'codex-cli' && runtimeRoot) {
         await codexRuntime.ensureReady(signal)
       }
@@ -214,7 +218,11 @@ function open(db: DatabaseSync, profile: string) {
       })
     }, child, validator(document))
   })
-  const codexAuth = createCodexAuthController(() => resolveCodexLease(shutdown.signal), shutdown.signal)
+  const codexAuth = createCodexAuthController(
+    () => resolveCodexLease(shutdown.signal),
+    shutdown.signal,
+    { onAuthChange: () => connections.bumpCodexAuthEpoch() },
+  )
   codexAuthRef = codexAuth
   const app = new Workspace(
     q,

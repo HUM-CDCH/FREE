@@ -4,14 +4,16 @@ import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
-import { Queue } from '../src/queue.ts'
+import { Queue, verifyCheckpoints } from '../src/queue.ts'
 import { Connections, ddl as connectionsDdl } from '../src/connections.ts'
 import { DefinitionStore } from '../src/definition.ts'
 import { directory } from '../src/directory.ts'
+import { Engine } from '../src/engine.ts'
 import { Library } from '../src/library.ts'
 import { PROJECT_CHAT_TEXT_LIMIT, ProjectChatStore } from '../src/project-chat.ts'
 import { Reviews, tables as reviewsDdl } from '../src/reviews.ts'
 import { definition, fixture, legacyFixture } from './archive.mts'
+import { reading } from './reading.mts'
 import { CURRENT_VERSION, migrate, backup, restore } from '../src/archive.ts'
 import { access } from '../src/vault.ts'
 
@@ -756,4 +758,180 @@ test('automatic pre-upgrade backup and v3→v4 migration scrub auth URLs from le
     v4CheckDb.close()
   }
   app.close()
+})
+
+test('v3→v4 migration and backups scrub auth URLs deterministically across part.body, correction.decision, and project.name while keeping restored paused jobs resumable', async (t) => {
+  let live: ReturnType<typeof access> | undefined
+  t.after(() => live?.close())
+  const legacy = legacyFixture(t, 3)
+  const { db, q, file, root, parse } = legacy
+  const parent = dirname(root)
+  const codexOauth = 'https://auth.openai.com/oauth/authorize?response_type=code&state=part-body-secret'
+  const codexDevice = 'https://auth.openai.com/codex/device?user_code=DEV-999'
+  const basicAuth = 'https://researcher:topsecret@proxy.example.org/v1'
+
+  db.exec(reviewsDdl)
+  const p = legacy.createProject(`Legacy Project ${basicAuth}`)
+  const s = await legacy.importPDF(p.id, file)
+
+  const taintedField = {
+    id: `node-${codexOauth}`,
+    name: 'title',
+    type: 'string' as const,
+    description: `Read via ${codexOauth}`,
+  }
+  const taintedDef = {
+    recordScope: 'document' as const,
+    recordDescription: `Document from ${basicAuth}`,
+    schemaNodes: [taintedField],
+  }
+  const savedRev = legacy.saveLegacySchema(p.id, taintedDef, 1)
+
+  const run = reading('article')
+  const selectionId = randomUUID()
+  const pausedInputs = {
+    ...run.inputs,
+    projectId: p.id,
+    sourceRevisionId: s.id,
+    documentId: s.documentId,
+    sourceName: s.name,
+    sourceSha256: s.sha256,
+    sourceDigest: s.digest,
+    generation: s.generation,
+    incompletePages: [],
+    schemaRevisionId: savedRev.id,
+    schema: taintedDef,
+    selectionId,
+    strategy: 'ARTICLE',
+    mode: 'single',
+  }
+  const job = q.admit(randomUUID(), pausedInputs)
+  const claimed = q.claim()!
+  const val0 = run.snapshot.values[0]
+  const valueId = val0.id
+  const taintedSnapshot = {
+    ...run.snapshot,
+    coverage: { ...run.snapshot.coverage, sourceGeneration: s.generation, processingComplete: false },
+    values: [
+      {
+        ...val0,
+        selectionId,
+        schemaRevisionId: savedRev.id,
+        fieldId: taintedField.id,
+        node: taintedField,
+        modelValue: `Extracted via ${basicAuth}`,
+      },
+    ],
+  }
+  q.publish(
+    claimed,
+    1,
+    {
+      snapshot: taintedSnapshot,
+      answers: {
+        ['1'.repeat(64)]: { text: `Cached reply ${codexDevice}`, inputTokens: 12, outputTokens: 6 },
+      },
+    },
+    false,
+  )
+  // Save a review correction containing an auth URL in decision.value on this tainted value.
+  new Reviews(q).decide(job.id, 1, 0, valueId, { action: 'EDITED', value: `Edited ${codexOauth}` })
+  // Pause the job cleanly so it can be resumed after restoring the scrubbed backup.
+  q.command(job.id, 'PAUSE')
+  q.finish(claimed)
+  assert.equal(q.get(job.id).state, 'paused')
+  db.close()
+
+  // Opening via vault.access triggers automatic pre-upgrade backup() AND migrate() to v4.
+  let migratedDb!: DatabaseSync
+  let migratedQ!: Queue
+  let migratedDefs!: DefinitionStore
+  let migratedReviews!: Reviews
+  const app = access(root, (openedDb, profile) => {
+    migratedDb = openedDb
+    migratedQ = new Queue(openedDb)
+    migratedDefs = new DefinitionStore(migratedQ)
+    migratedReviews = new Reviews(migratedQ)
+    new Library(migratedQ, profile, parse)
+    return async (method) => (method === 'prepareExit' ? false : null)
+  })
+  live = app
+  assert.equal((await app.call('archive', {})).recovery, false)
+
+  // 1. Automatic pre-upgrade backup raw SQLite bytes contain ZERO auth URLs.
+  const copies = readdirSync(parent).filter((n) => n.startsWith('FREE-'))
+  assert.equal(copies.length, 1)
+  const preUpgradeBackupDir = join(parent, copies[0]!)
+  const preUpgradeBytes = readFileSync(join(preUpgradeBackupDir, 'archive.sqlite'))
+  assert.equal(preUpgradeBytes.includes('auth.openai.com'), false, 'pre-upgrade backup must scrub part.body/correction/project auth URLs')
+  assert.equal(preUpgradeBytes.includes('researcher:topsecret'), false, 'pre-upgrade backup must scrub basic-auth URLs')
+
+  // 2. Migrated active v4 archive raw SQLite bytes contain ZERO auth URLs, pass verifyCheckpoints, and preserve correction attachment!
+  verifyCheckpoints(migratedDb)
+  const migratedRev = migratedDefs.getSchemaRevision(savedRev.id)
+  const redactedFieldId = migratedRev.definition.schemaNodes[0]!.id
+  assert.match(redactedFieldId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  const migratedProject = migratedDb.prepare('SELECT name FROM project WHERE id=?').get(p.id) as { name: string }
+  assert.equal(migratedProject.name.includes('researcher:topsecret'), false)
+  const reviewedPage = migratedReviews.read(job.id, 1)
+  assert.equal(reviewedPage.values[0]!.fieldId, redactedFieldId, 'part.body fieldId matches deterministic redacted schema node.id')
+  assert.equal(reviewedPage.values[0]!.node.id, redactedFieldId)
+  assert.equal(reviewedPage.values[0]!.node.description, undefined)
+  assert.equal(String(reviewedPage.values[0]!.modelValue).includes('researcher:topsecret'), false)
+  assert.equal(reviewedPage.values[0]!.historicalCorrection, null, 'updated correction digest keeps decision attached')
+  assert.equal(reviewedPage.values[0]!.correction?.decision.action, 'EDITED')
+  assert.equal(String(reviewedPage.values[0]!.correction?.decision.value).includes('auth.openai.com'), false)
+
+  // Manual v4 backup also has ZERO auth URLs.
+  const manualBackupDir = join(parent, 'manual-v4-scrub-backup')
+  await app.call('backup', { destination: manualBackupDir })
+  const manualBackupBytes = readFileSync(join(manualBackupDir, 'archive.sqlite'))
+  assert.equal(manualBackupBytes.includes('auth.openai.com'), false)
+  assert.equal(manualBackupBytes.includes('researcher:topsecret'), false)
+
+  app.close()
+  live = undefined
+  const activeV4Bytes = readFileSync(join(root, 'archive.sqlite'))
+  assert.equal(activeV4Bytes.includes('auth.openai.com'), false, 'active migrated v4 archive must retain zero auth URL bytes on disk')
+  assert.equal(activeV4Bytes.includes('researcher:topsecret'), false, 'active migrated v4 archive must retain zero basic-auth bytes on disk')
+
+  // 3. (#4) Restoring the scrubbed automatic pre-upgrade backup and upgrading to v4 keeps the paused job resumable without source_changed!
+  const restoredDir = join(parent, 'restored-from-scrubbed-backup')
+  restore(preUpgradeBackupDir, restoredDir)
+  const restoredDb = new DatabaseSync(join(restoredDir, 'archive.sqlite'))
+  try {
+    migrate(restoredDb)
+    verifyCheckpoints(restoredDb)
+    const restoredQ = new Queue(restoredDb)
+    const restoredLib = new Library(restoredQ, restoredDir, parse)
+    let workerStarts = 0
+    const restoredEngine = new Engine(restoredQ, restoredLib, async (runningJob) => {
+      workerStarts += 1
+      return {
+        finished: Promise.resolve().then(() => {
+          const finalSnapshot = {
+            ...taintedSnapshot,
+            coverage: { ...taintedSnapshot.coverage, processingComplete: true },
+            values: [
+              {
+                ...taintedSnapshot.values[0],
+                selectionId: runningJob.inputs.selectionId,
+                fieldId: redactedFieldId,
+                node: { id: redactedFieldId, name: 'title', type: 'string' },
+                modelValue: 'Clean Resumed Value',
+              },
+            ],
+          }
+          restoredQ.publish(runningJob, 1, { snapshot: finalSnapshot, answers: {} }, true)
+        }),
+        control() {},
+      }
+    })
+    restoredEngine.resume(job.id, false)
+    await restoredEngine.idle()
+    assert.equal(workerStarts, 1, 'restored scrubbed paused job MUST resume cleanly without failing source_changed')
+    assert.equal(restoredQ.get(job.id).state, 'complete')
+  } finally {
+    restoredDb.close()
+  }
 })

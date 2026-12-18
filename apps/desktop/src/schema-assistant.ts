@@ -77,7 +77,18 @@ export type SchemaSourceCoverage = SourceCoverage
 export type SchemaChatResponse = SchemaChatReply & { readonly correctionToken?: string }
 export type SchemaEditResponse = StudioSchemaEditResponse & { readonly correctionToken?: string }
 export type ResultCorrectionResponse = ResultCorrectionProposal
-export type CorrectionPin = { readonly target: Target; readonly config: ModelConfig }
+export type CorrectionPin = {
+  readonly target: Target
+  readonly config: ModelConfig
+  readonly schemaTarget?: Target
+  readonly schemaConfig?: ModelConfig
+  readonly codexAuthEpoch?: number
+}
+export type EditPin = {
+  readonly schemaTarget?: Target
+  readonly schemaConfig?: ModelConfig
+  readonly codexAuthEpoch?: number
+}
 export type { CorrectableValue, SourcePageSpan }
 
 export type DocumentMarkdown = {
@@ -113,6 +124,7 @@ export type SchemaAssistantDeps = {
   containsActiveSecret?: (text: string) => boolean | Promise<boolean>
   containsAnySecretIn?: (texts: readonly string[]) => boolean | Promise<boolean>
   mintCorrectionToken?: (pin: CorrectionPin) => string
+  mintEditToken?: (pin: EditPin) => string
   complete?: CompleteFn
 }
 
@@ -150,6 +162,7 @@ export type SchemaChatInput = {
   offer?: string | null
   where?: ChatWhere | null
   expectedTargets?: ExpectedAssistantTargets
+  expectedCodexAuthEpoch?: number
   operationId: string
 }
 
@@ -163,6 +176,8 @@ export type EditSchemaInput = {
   where?: ChatWhere | null
   direct?: boolean
   expectedTargets?: ExpectedAssistantTargets
+  expectedSchemaConfig?: ModelConfig
+  expectedCodexAuthEpoch?: number
   operationId: string
 }
 
@@ -175,6 +190,8 @@ export type ProposeCorrectionsInput = {
   view?: ChatView | null
   expectedTargets?: ExpectedAssistantTargets
   expectedChatConfig?: ModelConfig
+  expectedSchemaConfig?: ModelConfig
+  expectedCodexAuthEpoch?: number
   operationId: string
 }
 
@@ -820,12 +837,13 @@ export class SchemaAssistant {
       await checkStringsNoKeyLeak(genUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
       const { target, config: initialConfig } = await this.loadVerifiedConfig('schema', expectedSchemaTarget, signal)
       assertNoInlineKeyLeak(genUserStrings, initialConfig.apiKey)
+      const codexAccountPin = initialConfig.providerId === 'codex-cli' ? {} : undefined
       const verifySchemaAssigned = () => this.assertTargetAssigned('schema', expectedSchemaTarget)
-      const resolveSchemaConfig = async () => {
+      const resolveSchemaConfig = async (): Promise<ModelConfig> => {
         const { config } = await this.loadVerifiedConfig('schema', expectedSchemaTarget, signal)
         if (!sameModelConfig(config, initialConfig)) throw Error('connection_changed')
         assertNoInlineKeyLeak(genUserStrings, config.apiKey)
-        return config
+        return codexAccountPin ? { ...config, codexAccountPin } : config
       }
 
       const loadedDocs: Array<{ markdown: string; windows: string[] }> = []
@@ -907,6 +925,9 @@ export class SchemaAssistant {
       const expectedChatTarget = input.expectedTargets && 'chat' in input.expectedTargets
         ? input.expectedTargets.chat
         : this.tryResolveEffectiveTarget('chat')
+      const expectedSchemaTarget = input.expectedTargets && 'schema' in input.expectedTargets
+        ? input.expectedTargets.schema
+        : this.tryResolveEffectiveTarget('schema')
       assertUuid(input.projectId)
       assertUuid(input.operationId)
       if (input.activeSourceRevisionId != null) assertUuid(input.activeSourceRevisionId)
@@ -931,10 +952,12 @@ export class SchemaAssistant {
 
       const { target, config } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
       assertNoInlineKeyLeak(chatUserStrings, config.apiKey)
+      const codexAccountPin = config.providerId === 'codex-cli' ? {} : undefined
+      const pinnedChatConfig: ModelConfig = codexAccountPin ? { ...config, codexAccountPin } : config
       const verifyChatAssigned = () => this.assertTargetAssigned('chat', expectedChatTarget)
 
       const { intent, focus } = await this.classify(
-        config,
+        pinnedChatConfig,
         { message, history, offer, where },
         signal,
         this.verifySameConfigForRetry('chat', expectedChatTarget, config, signal),
@@ -952,7 +975,15 @@ export class SchemaAssistant {
           action: intent,
           focus,
           ...(intent === 'correct' && this.deps.mintCorrectionToken
-            ? { correctionToken: this.deps.mintCorrectionToken({ target, config }) }
+            ? {
+                correctionToken: this.deps.mintCorrectionToken({
+                  target,
+                  config,
+                  ...(expectedSchemaTarget !== undefined ? { schemaTarget: expectedSchemaTarget } : {}),
+                  ...(expectedSchemaTarget && expectedSchemaTarget.id === target.id ? { schemaConfig: config } : {}),
+                  ...(input.expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: input.expectedCodexAuthEpoch } : {}),
+                }),
+              }
             : {}),
         }
       }
@@ -974,7 +1005,7 @@ export class SchemaAssistant {
           const { config: fresh } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
           if (!sameModelConfig(fresh, config)) throw Error('connection_changed')
           assertNoInlineKeyLeak(chatUserStrings, fresh.apiKey)
-          return fresh
+          return codexAccountPin ? { ...fresh, codexAccountPin } : fresh
         },
         source,
         question,
@@ -1038,14 +1069,18 @@ export class SchemaAssistant {
         return source
       }
 
-      let initialSchemaConfig: ModelConfig | undefined
+      let initialSchemaConfig: ModelConfig | undefined = input.expectedSchemaConfig
+      let sharedCodexPin: { fingerprint?: string } | undefined
       if (!input.direct) {
         const { target: chatTarget, config: chatConfig } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
+        const chatCodexPin = chatConfig.providerId === 'codex-cli' ? {} : undefined
         // When Chat and Template suggestions share the same connection, pin the pre-classification
-        // ModelConfig (including loaded keychain credential) so rotation during classification is detected
-        // before dispatching the source-bearing edit without triggering extra loads for distinct providers.
+        // ModelConfig (including loaded keychain credential and Codex account) so rotation during
+        // classification is detected before dispatching the source-bearing edit without triggering
+        // extra loads for distinct providers.
         if (expectedSchemaTarget && expectedSchemaTarget.id === chatTarget.id) {
-          initialSchemaConfig = chatConfig
+          if (!initialSchemaConfig) initialSchemaConfig = chatConfig
+          sharedCodexPin = chatCodexPin
         }
         assertNoInlineKeyLeak(editUserStrings, chatConfig.apiKey)
         const verifyChatAssigned = () => this.assertTargetAssigned('chat', expectedChatTarget)
@@ -1058,7 +1093,7 @@ export class SchemaAssistant {
           where,
         }
         const { intent, focus } = await this.classify(
-          chatConfig,
+          chatCodexPin ? { ...chatConfig, codexAccountPin: chatCodexPin } : chatConfig,
           question,
           signal,
           this.verifySameConfigForRetry('chat', expectedChatTarget, chatConfig, signal),
@@ -1074,7 +1109,15 @@ export class SchemaAssistant {
             action: 'correct',
             focus: null,
             ...(this.deps.mintCorrectionToken
-              ? { correctionToken: this.deps.mintCorrectionToken({ target: chatTarget, config: chatConfig }) }
+              ? {
+                  correctionToken: this.deps.mintCorrectionToken({
+                    target: chatTarget,
+                    config: chatConfig,
+                    ...(expectedSchemaTarget !== undefined ? { schemaTarget: expectedSchemaTarget } : {}),
+                    ...(initialSchemaConfig ? { schemaConfig: initialSchemaConfig } : {}),
+                    ...(input.expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: input.expectedCodexAuthEpoch } : {}),
+                  }),
+                }
               : {}),
           }
         }
@@ -1084,7 +1127,7 @@ export class SchemaAssistant {
               const { config: fresh } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
               if (!sameModelConfig(fresh, chatConfig)) throw Error('connection_changed')
               assertNoInlineKeyLeak(editUserStrings, fresh.apiKey)
-              return fresh
+              return chatCodexPin ? { ...fresh, codexAccountPin: chatCodexPin } : fresh
             },
             await loadSource(),
             question,
@@ -1117,7 +1160,7 @@ export class SchemaAssistant {
       let raw: string
       try {
         raw = await this.callJson(
-          schemaConfig,
+          sharedCodexPin ? { ...schemaConfig, codexAccountPin: sharedCodexPin } : schemaConfig,
           'schema-edit',
           EDIT_SYSTEM_INSTRUCTIONS,
           `${guidance}\n\nSource document:\n${sourceText}`,
@@ -1155,6 +1198,9 @@ export class SchemaAssistant {
       const expectedChatTarget = input.expectedTargets && 'chat' in input.expectedTargets
         ? input.expectedTargets.chat
         : this.tryResolveEffectiveTarget('chat')
+      const expectedSchemaTarget = input.expectedTargets && 'schema' in input.expectedTargets
+        ? input.expectedTargets.schema
+        : this.tryResolveEffectiveTarget('schema')
       assertUuid(input.projectId)
       assertUuid(input.operationId)
       if (typeof input.extractionId !== 'string' || !input.extractionId.trim()) throw Error('invalid_request')
@@ -1170,10 +1216,12 @@ export class SchemaAssistant {
       const initialUserStrings = collectChatInputStrings(instruction, history, null, null)
       await checkStringsNoKeyLeak(initialUserStrings, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
 
-      const { config: initialConfig } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
+      const { target: chatTarget, config: initialConfig } = await this.loadVerifiedConfig('chat', expectedChatTarget, signal)
       if (input.expectedChatConfig && !sameModelConfig(initialConfig, input.expectedChatConfig)) {
         throw Error('connection_changed')
       }
+      const pinnedSchemaConfig = input.expectedSchemaConfig
+        ?? (expectedSchemaTarget && expectedSchemaTarget.id === chatTarget.id ? initialConfig : undefined)
       assertNoInlineKeyLeak(initialUserStrings, initialConfig.apiKey)
 
       checkAborted(signal)
@@ -1201,12 +1249,30 @@ export class SchemaAssistant {
         () => this.assertTargetAssigned('chat', expectedChatTarget),
       )
       const proposal = await correctionProposalOf(raw, loaded, table, instruction)
+      const finalizeProposal = (res: ResultCorrectionProposal): ResultCorrectionResponse => {
+        const sanitized: ResultCorrectionProposal = {
+          ...res,
+          reply: typeof res.reply === 'string' ? res.reply.toWellFormed() : res.reply,
+          ...(typeof res.templateChange === 'string' ? { templateChange: res.templateChange.toWellFormed() } : {}),
+          ...(typeof res.rerun === 'string' ? { rerun: res.rerun.toWellFormed() } : {}),
+        }
+        const hasTemplateChange = typeof sanitized.templateChange === 'string' && sanitized.templateChange.trim().length > 0
+        if (!hasTemplateChange || !this.deps.mintEditToken) return sanitized
+        return {
+          ...sanitized,
+          editToken: this.deps.mintEditToken({
+            ...(expectedSchemaTarget !== undefined ? { schemaTarget: expectedSchemaTarget } : {}),
+            ...(pinnedSchemaConfig ? { schemaConfig: pinnedSchemaConfig } : {}),
+            ...(input.expectedCodexAuthEpoch !== undefined ? { codexAuthEpoch: input.expectedCodexAuthEpoch } : {}),
+          }),
+        }
+      }
       const cellLockedIds = new Set(
         loaded.values
           .filter((value) => Boolean(value.hasCellDecisions || value.editedCells?.length))
           .map((value) => value.id),
       )
-      if (!proposal.corrections.length) return proposal
+      if (!proposal.corrections.length) return finalizeProposal(proposal)
 
       // Screen model-proposed EDITED values so credentials or auth URLs cannot enter SQLite via Save.
       const allProposedValueStrings: string[] = []
@@ -1246,12 +1312,12 @@ export class SchemaAssistant {
         }
         kept.push(correction)
       }
-      if (!extraDropped.length) return proposal
-      return {
+      if (!extraDropped.length) return finalizeProposal(proposal)
+      return finalizeProposal({
         ...proposal,
         corrections: kept,
         dropped: [...proposal.dropped, ...extraDropped],
-      }
+      })
     } catch (error) {
       mapError(error, signal)
     }

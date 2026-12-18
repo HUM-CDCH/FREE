@@ -77,8 +77,8 @@ export function useResultCorrections({ target, document: activeDocument, say, on
   /** Reads the result again once corrections are saved. */
   onSaved: () => void
   /** Proposes the template change a request needs beyond the values it changes (ADR 0037), with the conversation
-   *  through the request. */
-  onTemplateChange?: (instruction: string, history: ChatHistory) => void
+   *  through the request and an optional Desktop destination pin token. */
+  onTemplateChange?: (instruction: string, history: ChatHistory, editToken?: string) => void
   transport?: ResultCorrectionsTransport
 }): ResultCorrections {
   const transportRef = useRef(transport)
@@ -164,7 +164,13 @@ export function useResultCorrections({ target, document: activeDocument, say, on
       // What the values cannot meet but the template already holds is offered as a new run, after the changes.
       if (again) setRerun({ request: requests.current += 1, reason: again })
       // What the template cannot hold is proposed as a template change, after any changes to the values themselves.
-      if (templateChange) onTemplateChange!(templateChange, [...history, { role: 'user', text: message }])
+      if (templateChange) {
+        if (proposal.editToken !== undefined) {
+          onTemplateChange!(templateChange, [...history, { role: 'user', text: message }], proposal.editToken)
+        } else {
+          onTemplateChange!(templateChange, [...history, { role: 'user', text: message }])
+        }
+      }
     } catch (err) {
       if (!isCurrent()) return
       if (!(typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError'))

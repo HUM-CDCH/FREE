@@ -1200,4 +1200,54 @@ describe('Issue #491 RightRail auto-close preview and inline template blocker ba
     expect(startProject).not.toHaveBeenCalled()
     expect(screen.getByRole('textbox')).toBeDisabled()
   })
+
+  it('hides WorkflowCard rerun and regenerate actions in Chat when a historical decision cut is open in Results (Round 13 #7)', () => {
+    const readingSnapshot = {
+      state: {
+        extractionId: 'extraction-1',
+        status: 'COMPLETED' as const,
+        snapshotVersion: 2,
+        totalSpans: 1,
+        completedSpans: 1,
+        failedSpans: 0,
+        finalizedReview: null,
+      },
+      latestPage: {
+        extractionId: 'extraction-1',
+        snapshotVersion: 2,
+        feedbackVersion: 1,
+        reviewCount: 0,
+        values: [],
+      },
+      loading: false,
+      error: null,
+      terminal: true,
+    }
+    const reader = {
+      subscribe: () => () => {},
+      snapshot: () => readingSnapshot,
+      refresh: vi.fn(async () => {}),
+    } as unknown as ExtractionInspection['reader']
+
+    const completed = { ...attempt, executionStatus: 'COMPLETED' as const }
+    const view = renderRail({
+      view: 'results',
+      onGenerateInstructions: vi.fn(),
+      run: { start: vi.fn(), available: true },
+      extraction: { ...defaultController, attempt: completed },
+      inspection: { ...defaultInspection, attempt: completed, cut: null, readOnly: false, reader },
+      latestReader: reader,
+    })
+
+    // Open a finalized historical decision cut in Results, then switch back to Chat.
+    act(() => {
+      results().onDisplayedCut?.({ extractionId: 'extraction-1', snapshotVersion: 1, feedbackVersion: 1, readOnly: true })
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Back to chat' }))
+
+    // WorkflowCard MUST NOT expose rerun or regenerate while the read-only decision cut is active.
+    expect(screen.queryByRole('button', { name: 'Extract this document again' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Generate the template again from the document' })).not.toBeInTheDocument()
+    view.unmount()
+  })
 })

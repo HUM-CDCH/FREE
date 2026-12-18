@@ -1830,3 +1830,173 @@ for await (const line of createInterface({ input: process.stdin })) {
   assert.ok(methodsBeforeTurn.includes('thread/start'))
   assert.equal(methodsBeforeTurn.includes('turn/start'), false, 'revoked Codex MUST NOT receive turn/start with document content')
 })
+
+test('classifyHttp4xxError rejects sub-parameter/strict complaints even with unsupported_parameter code and accepts response_format field refusals', async (t) => {
+  // #9: Sub-parameter / strict complaints MUST classify as null even when param is "response_format" and code is "unsupported_parameter".
+  const strictCounterexamples = [
+    JSON.stringify({
+      error: {
+        param: 'response_format',
+        code: 'unsupported_parameter',
+        message: 'Unsupported parameter: strict',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        param: 'response_format',
+        code: 'unsupported_parameter',
+        message: 'Unsupported parameter: response_format.json_schema.strict',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        param: 'response_format',
+        message: 'Unsupported parameter: json_schema.strict',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        param: 'response_format.json_schema.strict',
+        code: 'unsupported_parameter',
+        message: 'This parameter is not supported with this model.',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        param: 'response_format',
+        code: 'unsupported_parameter',
+        message: "Parameter 'strict' is not supported",
+      },
+    }),
+  ]
+  for (const payload of strictCounterexamples) {
+    assert.equal(classifyHttp4xxError(payload), null, `expected null for sub-parameter complaint: ${payload}`)
+  }
+
+  // #9 end-to-end probe: NEVER retries prompt-only, NEVER leaks hidden probe challenge, NEVER poisons cache.
+  resetTransportCapabilityCaches()
+  const strictBodies: Record<string, unknown>[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    strictBodies.push(body)
+    return new Response(strictCounterexamples[0], { status: 400 })
+  })
+  const strictCfg = {
+    ...config,
+    providerId: 'openai-compatible' as const,
+    id: 'strict-subparam-model',
+    baseUrl: 'http://127.0.0.1:19896/v1',
+  }
+  await assert.rejects(probe(strictCfg), (err: Error) => err.message === 'incompatible_schema')
+  assert.equal(strictBodies.length, 1, 'strict sub-parameter 400 MUST NOT retry prompt-only')
+  assert.ok(strictBodies[0]!.response_format)
+  // Second probe still sends response_format (capability cache was NOT poisoned).
+  await assert.rejects(probe(strictCfg), (err: Error) => err.message === 'incompatible_schema')
+  assert.equal(strictBodies.length, 2)
+  assert.ok(strictBodies[1]!.response_format)
+  t.mock.restoreAll()
+
+  // #10: Genuine top-level mechanism refusals using "field" / "option" / "setting" MUST return 'structured_output'.
+  for (const message of [
+    'The response_format field is not supported by this model.',
+    'The response_format option is not supported for this model.',
+    'Unsupported response_format field',
+    'response_format setting is not supported',
+  ]) {
+    assert.equal(
+      classifyHttp4xxError(JSON.stringify({ error: { message } })),
+      'structured_output',
+      `expected structured_output for: ${message}`,
+    )
+  }
+
+  // #10 end-to-end probe: falls back cleanly to prompt-only on "The response_format field is not supported by this model."
+  resetTransportCapabilityCaches()
+  const fieldRefusalBodies: Record<string, unknown>[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options: any) => {
+    const body = JSON.parse(options.body)
+    fieldRefusalBodies.push(body)
+    if (body.response_format) {
+      return new Response(
+        JSON.stringify({ error: { message: 'The response_format field is not supported by this model.' } }),
+        { status: 400 },
+      )
+    }
+    const checkMatch = /"enum":\["([^"]+)"\]/.exec(body.messages[0].content)
+    return Response.json({
+      model: body.model,
+      choices: [{ message: { content: JSON.stringify({ title: 'Atlante', check: checkMatch?.[1] ?? '' }) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 90, completion_tokens: 15 },
+    })
+  })
+  const fieldRefusalCfg = {
+    ...config,
+    providerId: 'openai-compatible' as const,
+    id: 'response-format-field-refusal-model',
+    baseUrl: 'http://127.0.0.1:19895/v1',
+  }
+  await probe(fieldRefusalCfg)
+  assert.equal(fieldRefusalBodies.length, 2)
+  assert.ok(fieldRefusalBodies[0]!.response_format)
+  assert.equal(fieldRefusalBodies[1]!.response_format, undefined)
+  t.mock.restoreAll()
+  resetTransportCapabilityCaches()
+})
+
+test('codex transport pins ChatGPT account fingerprint via codexAccountPin and aborts before thread/start when account changes', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-codex-account-pin-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const accountFile = join(dir, 'account.txt')
+  const logFile = join(dir, 'methods.log')
+  const scriptFile = join(dir, 'fake-codex-acct.mjs')
+  writeFileSync(accountFile, 'alice@example.com')
+  writeFileSync(
+    scriptFile,
+    `
+import { appendFileSync, readFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const accountPath = process.argv[2]
+const logPath = process.argv[3]
+const send = (v) => process.stdout.write(JSON.stringify(v) + '\\n')
+for await (const line of createInterface({ input: process.stdin })) {
+  const msg = JSON.parse(line)
+  appendFileSync(logPath, msg.method + '\\n')
+  if (msg.method === 'initialize') send({ id: msg.id, result: {} })
+  else if (msg.method === 'config/read') send({ id: msg.id, result: { config: { model_provider: 'openai', cli_auth_credentials_store: 'keyring', mcp_servers: {} } } })
+  else if (msg.method === 'account/read') {
+    const email = readFileSync(accountPath, 'utf8').trim()
+    send({ id: msg.id, result: { account: { type: 'chatgpt', email } } })
+  }
+  else if (msg.method === 'thread/start') send({ id: msg.id, result: { model: 'gpt-5', modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false }, thread: { id: 'th-1', ephemeral: true, modelProvider: 'openai' } } })
+  else if (msg.method === 'turn/start') {
+    send({ id: msg.id, result: { turn: { id: 'tu-1' } } })
+    send({ method: 'item/completed', params: { threadId: 'th-1', turnId: 'tu-1', item: { type: 'agentMessage', text: '{"title":"Atlante"}' } } })
+    send({ method: 'thread/tokenUsage/updated', params: { threadId: 'th-1', turnId: 'tu-1', tokenUsage: { total: { inputTokens: 100, outputTokens: 20 } } } })
+    send({ method: 'turn/completed', params: { threadId: 'th-1', turnId: 'tu-1', turn: { id: 'tu-1', status: 'completed' } } })
+  }
+}
+`,
+  )
+
+  const pin: { fingerprint?: string } = {}
+  const codexCfg = { ...cli, id: 'gpt-5', codexAccountPin: pin }
+
+  // 1. First window under account A succeeds and captures PII-free account fingerprint.
+  writeFileSync(logFile, '')
+  const out = await complete(codexCfg, request, AbortSignal.timeout(9000), [process.execPath, scriptFile, accountFile, logFile])
+  assert.equal(out.text, '{"title":"Atlante"}')
+  assert.ok(pin.fingerprint && /^[0-9a-f]{64}$/.test(pin.fingerprint))
+  assert.equal(pin.fingerprint.includes('alice'), false)
+
+  // 2. External Codex account switch to account B -> next call aborts with connection_changed BEFORE thread/start & turn/start.
+  writeFileSync(accountFile, 'bob@example.com')
+  writeFileSync(logFile, '')
+  await assert.rejects(
+    complete(codexCfg, request, AbortSignal.timeout(9000), [process.execPath, scriptFile, accountFile, logFile]),
+    (err: Error) => err.message === 'connection_changed',
+  )
+  const methodsOnAccountB = readFileSync(logFile, 'utf8').trim().split(/\r?\n/).filter(Boolean)
+  assert.ok(methodsOnAccountB.includes('account/read'))
+  assert.equal(methodsOnAccountB.includes('thread/start'), false, 'account B MUST NOT receive thread/start')
+  assert.equal(methodsOnAccountB.includes('turn/start'), false, 'account B MUST NOT receive turn/start')
+})

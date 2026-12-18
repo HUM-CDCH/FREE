@@ -61,6 +61,7 @@ const {
   stoppableActiveBatchJobs,
 } = await import('../ui/Inspector.tsx')
 const {
+  guardAdmitForActiveDocument,
   quitWithFlush,
   pinSelectedTemplateId,
   resolveDisplayedSourceRevisionId,
@@ -4197,4 +4198,224 @@ test('Round 12 #1, #4, #5 & #12: correctionToken forwarding, Clear template afte
   assert.equal(shouldGuardJobViewSwitch('job-run-1', 'job-run-2', 'job-run-1'), true)
   assert.equal(shouldGuardJobViewSwitch('job-run-2', '', 'job-run-1'), true)
   assert.equal(shouldGuardJobViewSwitch('job-run-1', '', 'job-run-1'), false)
+})
+
+test('Round 13 #1, #5, #6 & #12: editToken forwarding, Regenerate after saving R2 on hydrated omitted R1, admit Review guard, and stale_schema message', async () => {
+  // #12: friendly copy for stale_schema
+  assert.match(explainDesktopError('stale_schema'), /newer revision.*reload/i)
+
+  // #1: proposeCorrections parses editToken and editSchema forwards editToken (and surfaces connection_changed).
+  const EDIT_TOKEN = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+  const tokenCalls: Array<{ method: string; params: Record<string, unknown> | undefined }> = []
+  let failEdit = false
+  const tokenInvoke = async <T,>(method: string, params?: object): Promise<T> => {
+    tokenCalls.push({ method, params: params as Record<string, unknown> | undefined })
+    if (method === 'proposeCorrections') {
+      return {
+        extractionId: 'job-1',
+        snapshotVersion: 1,
+        corrections: [],
+        reply: 'Needs new field',
+        dropped: [],
+        templateChange: 'Add field notes',
+        rerun: null,
+        editToken: EDIT_TOKEN,
+      } as T
+    }
+    if (method === 'editSchema') {
+      if (failEdit) throw 'connection_changed'
+      return { status: 'declined' } as T
+    }
+    return null as T
+  }
+  const corrTransport = desktopResultCorrectionsTransport({ projectId: PROJECT_ID, invoke: tokenInvoke })
+  const proposed = await corrTransport.propose(
+    { extractionId: 'job-1', snapshotVersion: 1 },
+    'Add field notes',
+    new AbortController().signal,
+    'op-corr-r13',
+    [],
+    'results',
+  )
+  assert.equal(proposed.editToken, EDIT_TOKEN)
+
+  const chatTransport = desktopSchemaChatTransport({
+    projectId: PROJECT_ID,
+    getCurrentSchema: () => ({ recordDescription: 'Letters', recordScope: 'document', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }] }),
+    hasExtraction: () => true,
+    invoke: tokenInvoke,
+  })
+  await chatTransport.edit(
+    { projectContextId: PROJECT_ID, extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1, sourceRepresentationRevisionId: SRC_REV_1 },
+    'Add field notes',
+    new AbortController().signal,
+    'op-edit-r13',
+    [],
+    null,
+    true,
+    null,
+    EDIT_TOKEN,
+  )
+  const editCall = tokenCalls.find(c => c.method === 'editSchema')
+  assert.equal(editCall?.params?.editToken, EDIT_TOKEN)
+
+  failEdit = true
+  await assert.rejects(
+    () => chatTransport.edit(
+      { projectContextId: PROJECT_ID, extractionSchemaId: SCHEMA_ID, schemaRevisionId: REV_1, sourceRepresentationRevisionId: SRC_REV_1 },
+      'Add field notes',
+      new AbortController().signal,
+      'op-edit-r13-changed',
+      [],
+      null,
+      true,
+      null,
+      EDIT_TOKEN,
+    ),
+    /connection changed/i,
+  )
+
+  // #5: Hydrate omitted R1, edit a field note, then immediately Regenerate before async workspace refresh updates R1 -> R2.
+  //     prepareUse() saves R2, and generate() MUST run immediately on R2 instead of blocking on "Wait for the template to finish loading."!
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & typeof globalThis } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' })
+  const win = dom.window as unknown as Window & typeof globalThis
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Event: win.Event,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+
+  const SCHEMA_R13 = '44444444-4444-4444-8444-444444444501'
+  const REV_R1 = '55555555-5555-4555-8555-555555555501'
+  const REV_R2 = '55555555-5555-4555-8555-555555555502'
+  const REV_R3 = '55555555-5555-4555-8555-555555555503'
+  const genInvocations: Array<{ method: string; params: Record<string, unknown> | undefined }> = []
+  let appendCount = 0
+  const r13Invoke = async <T,>(method: string, params?: object): Promise<T> => {
+    const p = (params ?? {}) as Record<string, unknown>
+    genInvocations.push({ method, params: p })
+    if (method === 'listSchemaRevisions') return [] as T
+    if (method === 'getSchemaRevision' && p.schemaRevisionId === REV_R1) {
+      return {
+        id: REV_R1,
+        extractionSchemaId: SCHEMA_R13,
+        revisionNumber: 1,
+        stabilisedAt: null,
+        definition: { recordDescription: 'Letters', recordScope: 'document', schemaNodes: [{ id: 'f1', name: 'sender', type: 'string' }] },
+      } as T
+    }
+    if (method === 'appendSchemaRevision') {
+      appendCount += 1
+      return {
+        id: appendCount === 1 ? REV_R2 : REV_R3,
+        extractionSchemaId: SCHEMA_R13,
+        revisionNumber: appendCount + 1,
+        stabilisedAt: null,
+        definition: p.definition,
+      } as T
+    }
+    if (method === 'generateSchema') {
+      return {
+        template: {
+          recordDescription: 'Letters regenerated',
+          recordScope: 'document',
+          schemaNodes: [{ id: 'f1', name: 'sender', type: 'string', description: 'Regenerated with note' }],
+        },
+        sourceCoverage: { complete: true },
+        fieldDescriptions: [],
+      } as T
+    }
+    return null as T
+  }
+
+  let controllerRef: ReturnType<typeof useDesktopSchemaRevision> | null = null
+  function R13Harness() {
+    // Workspace refresh intentionally stays stale at REV_R1 (rev 1) with omitted definition!
+    controllerRef = useDesktopSchemaRevision({
+      projectId: PROJECT_ID,
+      extractionSchemaId: SCHEMA_R13,
+      targetRevisionId: REV_R1,
+      targetRevisionNumber: 1,
+      targetSchemaName: 'Omitted Template',
+      allowSchemaSwitch: true,
+      initialRevision: null,
+      invoke: r13Invoke,
+    })
+    return null
+  }
+
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(R13Harness))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(controllerRef!.snapshot().view, 'editing')
+    assert.equal(controllerRef!.hydration().status, 'idle')
+
+    // Edit field note (dirty), then immediately Regenerate BEFORE workspace state catches up from R1 to R2.
+    await React.act(async () => {
+      controllerRef!.commit(nodes => nodes.map(n => ({ ...n, description: 'Researcher note' })), 'edit note')
+    })
+    assert.equal(controllerRef!.snapshot().save?.status, 'dirty')
+
+    await React.act(async () => {
+      await runDesktopSchemaGeneration({
+        schema: controllerRef!,
+        projectId: PROJECT_ID,
+        sourceRevisionId: SRC_REV_1,
+        instruction: 'Keep researcher note',
+        invoke: r13Invoke,
+      })
+    })
+    assert.equal(controllerRef!.hydration().status, 'idle')
+    assert.equal(controllerRef!.snapshot().view, 'editing')
+    const genCall = genInvocations.find(c => c.method === 'generateSchema')
+    assert.equal(genCall?.params?.baseRevisionId, REV_R2, 'generateSchema must run immediately against saved R2')
+  } finally {
+    await React.act(async () => { root.unmount() })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, saved)
+  }
+
+  // #6: guardAdmitForActiveDocument blocks admission when active document's manual Review save failed,
+  //     and allows admission when active document is NOT among the admitted sources.
+  let flushCalls = 0
+  const failingReviewFlush = async () => {
+    flushCalls += 1
+    throw new Error('Remove the API key from your message before sending.')
+  }
+  await assert.rejects(
+    () => guardAdmitForActiveDocument({
+      activeSourceRevisionId: SRC_REV_1,
+      sourceRevisionIds: [SRC_REV_2, SRC_REV_1],
+      ensureBeforeExit: failingReviewFlush,
+    }),
+    /API key/i,
+  )
+  assert.equal(flushCalls, 1)
+
+  // Unrelated document admission does NOT get blocked by active doc's Review.
+  await guardAdmitForActiveDocument({
+    activeSourceRevisionId: SRC_REV_1,
+    sourceRevisionIds: [SRC_REV_2],
+    ensureBeforeExit: failingReviewFlush,
+  })
+  assert.equal(flushCalls, 1)
 })

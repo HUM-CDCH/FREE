@@ -239,4 +239,49 @@ test('closing a background tab while its activation awaits beforeNavigate does n
   expect(onNavigate).not.toHaveBeenCalled()
   expect(hook.result.current.tabBar?.tabs.map(t => t.sourceDocumentId)).toEqual(['doc-a'])
   expect(hook.result.current.tabBar?.activeSourceDocumentId).toBe('doc-a')
+
+  // Round 13 #13: Re-selecting active tab A via tab strip OR sidebar cancels a pending background activation of B.
+  gate = null
+  act(() => {
+    hook.result.current.openSourceDocument('p', 'doc-b', 'b.pdf')
+  })
+  hook.rerender({ route: { kind: 'document', projectContextId: 'p', sourceDocumentId: 'doc-b' }, documents: [docA, docB] })
+  act(() => {
+    hook.result.current.tabBar!.onActivate('doc-a')
+  })
+  hook.rerender({ route: routeA, documents: [docA, docB] })
+  onNavigate.mockClear()
+  beforeNavigate.mockClear()
+
+  // (a) Click B -> re-click active tab A in tab strip before guard resolves -> stays on A.
+  gate = Promise.withResolvers<boolean>()
+  act(() => {
+    hook.result.current.tabBar!.onActivate('doc-b')
+  })
+  act(() => {
+    hook.result.current.tabBar!.onActivate('doc-a')
+  })
+  await act(async () => {
+    gate!.resolve(true)
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+  expect(onNavigate).not.toHaveBeenCalled()
+  expect(hook.result.current.tabBar?.activeSourceDocumentId).toBe('doc-a')
+
+  // (b) Click B -> re-select active doc A via sidebar (`openSourceDocument`) before guard resolves -> stays on A.
+  gate = Promise.withResolvers<boolean>()
+  act(() => {
+    hook.result.current.tabBar!.onActivate('doc-b')
+  })
+  act(() => {
+    hook.result.current.openSourceDocument('p', 'doc-a', 'a.pdf')
+  })
+  await act(async () => {
+    gate!.resolve(true)
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+  expect(onNavigate).not.toHaveBeenCalled()
+  expect(hook.result.current.tabBar?.activeSourceDocumentId).toBe('doc-a')
 })

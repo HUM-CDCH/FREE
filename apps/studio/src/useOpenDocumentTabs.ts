@@ -130,6 +130,9 @@ export function useDocumentNavigation(
 
   function openSourceDocument(projectContextId: string, sourceDocumentId: string, name: string) {
     if (projectContextId === project && sourceDocumentId === document) {
+      // Re-selecting the active document supersedes any pending background tab activation.
+      navSeqRef.current += 1
+      pendingActivationRef.current = null
       open(projectContextId, sourceDocumentId, name)
       return
     }
@@ -154,6 +157,9 @@ export function useDocumentNavigation(
     activeSourceDocumentId: activeSourceDocumentIdFor(project),
     onActivate(id: string) {
       if (id === document) {
+        // Re-selecting the active tab supersedes any pending background tab activation.
+        navSeqRef.current += 1
+        pendingActivationRef.current = null
         activate(project, id)
         return
       }

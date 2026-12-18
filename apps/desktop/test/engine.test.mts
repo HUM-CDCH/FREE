@@ -425,3 +425,47 @@ test('supportedOptions accepts current v13/v2 and historical v12/v1-batch pins a
   assert.equal(db.prepare('select error from job where id=?').get(legacyJob.id).error, 'source_changed')
   assert.equal(starts.length, 2)
 })
+
+test('admit enforces Current Schema Revision with stale_schema while existing runs remain resumable', async (t) => {
+  const { q, lib, db, req, a, b, engine, starts } = await setup(t)
+  const rev1Id = req.schemaId
+  lib.approve(rev1Id)
+
+  // Admit a job pinned to R1 and pause it before saving R2.
+  const [pausedJob] = engine.admit({ ...req, request: randomUUID(), mode: 'single', sourceIds: [a.id] })
+  await engine.idle()
+  assert.equal(q.get(pausedJob.id).state, 'complete')
+  db.prepare("UPDATE job SET state='paused', intent='PAUSE' WHERE id=?").run(pausedJob.id)
+
+  // Save unapproved R2 on the same extraction schema -> R1 is no longer current.
+  const rev2 = lib.saveSchema(req.projectId, {
+    ...definition,
+    recordDescription: 'Updated document v2',
+  })
+  for (const mode of ['batch', 'single', 'sample'] as const) {
+    assert.throws(
+      () => engine.admit({ ...req, request: randomUUID(), mode, sourceIds: [b.id], schemaId: rev1Id }),
+      /stale_schema/,
+      `stale R1 must be rejected on ${mode} when unapproved R2 exists`,
+    )
+  }
+
+  // Approve R2 -> R1 is still stale; R2 is current and accepted.
+  lib.approve(rev2.id)
+  for (const mode of ['batch', 'single', 'sample'] as const) {
+    assert.throws(
+      () => engine.admit({ ...req, request: randomUUID(), mode, sourceIds: [b.id], schemaId: rev1Id }),
+      /stale_schema/,
+      `stale R1 must be rejected on ${mode} when approved R2 exists`,
+    )
+  }
+  const [r2Job] = engine.admit({ ...req, request: randomUUID(), mode: 'batch', sourceIds: [b.id], schemaId: rev2.id })
+  await engine.idle()
+  assert.equal(q.get(r2Job.id).state, 'complete')
+
+  // Resuming the previously admitted job pinned to R1 still succeeds.
+  engine.resume(pausedJob.id, false)
+  await engine.idle()
+  assert.equal(q.get(pausedJob.id).state, 'complete')
+  assert.equal(starts.length, 3)
+})

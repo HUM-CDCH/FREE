@@ -2,7 +2,7 @@
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { ResultCorrectionProposal } from '../shared/resultCorrection.contract'
-import { NO_RESULTS_REPLY, useResultCorrections, type CorrectionTarget } from './useResultCorrections'
+import { NO_RESULTS_REPLY, useResultCorrections, type CorrectionTarget, type ResultCorrectionsTransport } from './useResultCorrections'
 
 const { requestResultCorrections, deleteModelOperation, durableRequest } = vi.hoisted(() => ({
   requestResultCorrections: vi.fn(), deleteModelOperation: vi.fn(async () => {}), durableRequest: vi.fn(async () => ({})),
@@ -318,4 +318,39 @@ it('flush() awaits an in-flight correction save batch and rejects if any value f
     await partialSave
   })
   expect(hook.result.current.hasPending?.()).toBe(false)
+})
+
+it('forwards proposal.editToken to onTemplateChange when present (Round 13 #1)', async () => {
+  const EDIT_TOKEN = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+  const onTemplateChange = vi.fn()
+  const transport: ResultCorrectionsTransport = {
+    propose: vi.fn(async () => ({
+      extractionId: 'ext-1',
+      snapshotVersion: 1,
+      corrections: [],
+      reply: 'This needs a new field.',
+      dropped: [],
+      templateChange: 'Add field notes',
+      rerun: null,
+      editToken: EDIT_TOKEN,
+    })),
+    saveValue: vi.fn(async () => {}),
+    cancel: vi.fn(async () => {}),
+  }
+
+  const hook = renderHook(() =>
+    useResultCorrections({
+      target: { extractionId: 'ext-1', snapshotVersion: 1 },
+      say: vi.fn(),
+      onSaved: vi.fn(),
+      onTemplateChange,
+      transport,
+    }),
+  )
+  await act(() => hook.result.current.propose('Add notes field', [{ role: 'user', text: 'Earlier' }], 'results'))
+  expect(onTemplateChange).toHaveBeenCalledExactlyOnceWith(
+    'Add field notes',
+    [{ role: 'user', text: 'Earlier' }, { role: 'user', text: 'Add notes field' }],
+    EDIT_TOKEN,
+  )
 })

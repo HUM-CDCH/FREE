@@ -2819,3 +2819,321 @@ test('Workspace pins correction destination and credential across schemaChat/edi
     /connection_changed/,
   )
 })
+
+test('Workspace chains single-use editToken from proposeCorrections to automatic editSchema and rejects Schema reassignment or key rotation', async (t) => {
+  const sentCalls: Array<{ model: string; stage: string; apiKey?: string }> = []
+  let activeKeyA = 'sk-remembered-shared-a-111'
+  let onCorrectionRequest: (() => Promise<void>) | undefined
+  const { q, lib, file, root } = fixture(t)
+  const store = new Map<string, string>()
+  const connections = new Connections(q, root, async (_service, account) => ({
+    async getPassword() { return store.get(account) ?? null },
+    async setPassword(v: string) { store.set(account, v) },
+    async deleteCredential() { return store.delete(account) },
+  }))
+  const engine = new Engine(q, lib, async () => { throw Error('unused') })
+  const reviews = new Reviews(q)
+  const app = new Workspace(
+    q,
+    lib,
+    connections,
+    engine,
+    reviews,
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (cfg, req) => {
+      sentCalls.push({ model: cfg.id, stage: req.stage, apiKey: cfg.apiKey })
+      if (req.stage === 'chat') {
+        return { text: '{"intent":"correct","focus":null}', inputTokens: 10, outputTokens: 10 }
+      }
+      if (req.stage === 'result-correction') {
+        if (onCorrectionRequest) {
+          const hook = onCorrectionRequest
+          onCorrectionRequest = undefined
+          await hook()
+        }
+        return {
+          text: JSON.stringify({
+            items: [
+              {
+                about: 'Add author field',
+                value: null,
+                field: 'author',
+                scope: 'field',
+                remove: false,
+                desired: null,
+                from: 'message',
+                quote: null,
+                template: 'Add an author string field read from the document header.',
+              },
+            ],
+            reply: 'This needs a template change.',
+          }),
+          inputTokens: 10,
+          outputTokens: 10,
+        }
+      }
+      if (req.stage === 'schema-edit') {
+        return {
+          text: JSON.stringify({
+            template: { _description: 'Book record', title: 'string', author: 'string' },
+            fieldDescriptions: [{ path: ['author'], description: 'Author name.' }],
+          }),
+          inputTokens: 10,
+          outputTokens: 10,
+        }
+      }
+      throw Error('unexpected stage: ' + req.stage)
+    },
+  )
+  const call = (m: string, p: Record<string, unknown> = {}) => app.call(m, p)
+  const { id: projectId } = await call('createProject', { name: 'Edit Pin Check' }) as { id: string }
+  const { id: sourceId } = await call('importPDF', { projectId, path: file, ocr: false }) as { id: string }
+  const targetA = await call('addConnection', {
+    provider: 'openai',
+    model: 'provider-a',
+    apiKey: activeKeyA,
+    remember: true,
+  }) as any
+  const targetB = await call('addConnection', {
+    provider: 'openai',
+    model: 'provider-b',
+    apiKey: 'sk-provider-b-222',
+  }) as any
+  await call('assign', { extract: targetA.id, chat: targetA.id, schema: targetA.id })
+  const rev = await call('initializeSchemaRevision', { projectId, name: 'Template', definition }) as any
+
+  const run = await reading()
+  run.inputs.projectId = projectId
+  run.inputs.sourceRevisionId = sourceId
+  run.inputs.schemaRevisionId = rev.id
+  run.inputs.mode = 'single'
+  run.inputs.target = targetA
+  run.inputs.model = targetA.model
+  run.snapshot.values = run.snapshot.values.map(v => ({ ...v, schemaRevisionId: rev.id }))
+  const { id: extractionId } = q.admit('edit-pin-job', run.inputs)
+  q.publish(q.claim()!, 1, { snapshot: run.snapshot, answers: {} }, true)
+
+  // 1. Reassign Schema from A to B WHILE proposeCorrections is running -> automatic editSchema with editToken rejects with connection_changed (0 requests to B)!
+  const chatReply = await call('schemaChat', {
+    projectId,
+    message: 'Also capture the author name',
+    where: { view: 'results', results: true },
+    operationId: randomUUID(),
+  }) as any
+  assert.ok(typeof chatReply.correctionToken === 'string')
+  onCorrectionRequest = async () => {
+    await call('assign', { schema: targetB.id })
+  }
+  const proposal = await call('proposeCorrections', {
+    projectId,
+    extractionId,
+    instruction: 'Also capture the author name',
+    correctionToken: chatReply.correctionToken,
+    operationId: randomUUID(),
+  }) as any
+  assert.ok(typeof proposal.templateChange === 'string' && proposal.templateChange.length > 0)
+  assert.ok(typeof proposal.editToken === 'string' && proposal.editToken.length === 36)
+
+  sentCalls.length = 0
+  await assert.rejects(
+    call('editSchema', {
+      projectId,
+      instruction: proposal.templateChange,
+      currentSchema: definition,
+      activeSourceRevisionId: sourceId,
+      direct: true,
+      editToken: proposal.editToken,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  assert.deepEqual(sentCalls, [], 'provider B MUST NOT receive automatic editSchema after Schema reassigned during correction')
+
+  // 2. Restore Schema to A, rotate A's OS-keychain key between proposeCorrections and editSchema -> rejected with connection_changed!
+  await call('assign', { schema: targetA.id })
+  const proposal2 = await call('proposeCorrections', {
+    projectId,
+    extractionId,
+    instruction: 'Also capture the author name',
+    operationId: randomUUID(),
+  }) as any
+  assert.ok(typeof proposal2.editToken === 'string')
+  activeKeyA = 'sk-remembered-shared-a-rotated-999'
+  for (const acct of store.keys()) store.set(acct, activeKeyA)
+  sentCalls.length = 0
+  await assert.rejects(
+    call('editSchema', {
+      projectId,
+      instruction: proposal2.templateChange,
+      currentSchema: definition,
+      activeSourceRevisionId: sourceId,
+      direct: true,
+      editToken: proposal2.editToken,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  assert.deepEqual(sentCalls, [], 'rotated credential on A MUST NOT be dispatched using pre-rotation editToken')
+
+  // 3. Unchanged Schema succeeds once and single-use replay rejects with connection_changed!
+  const proposal3 = await call('proposeCorrections', {
+    projectId,
+    extractionId,
+    instruction: 'Also capture the author name',
+    operationId: randomUUID(),
+  }) as any
+  sentCalls.length = 0
+  const editOk = await call('editSchema', {
+    projectId,
+    instruction: proposal3.templateChange,
+    currentSchema: definition,
+    activeSourceRevisionId: sourceId,
+    direct: true,
+    editToken: proposal3.editToken,
+    operationId: randomUUID(),
+  }) as any
+  assert.equal(editOk.status, 'proposed')
+  assert.deepEqual(sentCalls, [{ model: 'provider-a', stage: 'schema-edit', apiKey: activeKeyA }])
+  await assert.rejects(
+    call('editSchema', {
+      projectId,
+      instruction: proposal3.templateChange,
+      currentSchema: definition,
+      activeSourceRevisionId: sourceId,
+      direct: true,
+      editToken: proposal3.editToken,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+})
+
+test('Workspace aborts multi-window Codex generateSchema with connection_changed when codexLoginStart or codexLogout occurs mid-run', async (t) => {
+  const longMarkdown = '# Register\n' + 'A'.repeat(49_000) + '\n\n' + 'B'.repeat(2_000)
+  const { q, lib, file, root } = fixture(t)
+  t.mock.method(lib, 'documentMarkdown', () => ({ markdown: longMarkdown }))
+  const connections = new Connections(q, root, async () => { throw Error('missing') })
+  const engine = new Engine(q, lib, async () => { throw Error('unused') })
+  const reviews = new Reviews(q)
+
+  let codexCalls = 0
+  let onFirstWindow: (() => Promise<void>) | undefined
+  const fakeCodexAuth: CodexAuthController = {
+    status: async () => ({ state: 'authenticated' }),
+    startLogin: async () => ({ loginId: 'login-switch', authUrl: 'https://auth.openai.com/oauth/authorize?state=new' }),
+    cancelLogin: async () => ({ cancelled: true }),
+    logout: async () => ({ state: 'unauthenticated' }),
+    hasActiveLogin: () => false,
+    containsAuthUrl: () => false,
+    dispose: async () => {},
+  }
+  const app = new Workspace(
+    q,
+    lib,
+    connections,
+    engine,
+    reviews,
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    fakeCodexAuth,
+    undefined,
+    async (_cfg, _req) => {
+      codexCalls += 1
+      if (codexCalls === 1 && onFirstWindow) {
+        const hook = onFirstWindow
+        onFirstWindow = undefined
+        await hook()
+      }
+      return {
+        text: JSON.stringify({
+          template: { _description: 'Long doc', title: 'string' },
+          fieldDescriptions: [{ path: ['title'], description: 'Title.' }],
+        }),
+        inputTokens: 10,
+        outputTokens: 10,
+      }
+    },
+  )
+  const call = (m: string, p: Record<string, unknown> = {}) => app.call(m, p)
+  const { id: projectId } = await call('createProject', { name: 'Codex Epoch' }) as { id: string }
+  const { id: sourceId } = await call('importPDF', { projectId, path: file, ocr: false }) as { id: string }
+  const codexTarget = await call('addConnection', { provider: 'codex-cli', model: 'gpt-5' }) as any
+  await call('assign', { extract: codexTarget.id, chat: codexTarget.id, schema: codexTarget.id })
+
+  // 1. Switch Codex account ("Use another account" -> codexLoginStart) during window 1 -> window 2 aborts with connection_changed!
+  codexCalls = 0
+  onFirstWindow = async () => {
+    await call('codexLoginStart', {})
+  }
+  await assert.rejects(
+    call('generateSchema', {
+      projectId,
+      sourceRevisionIds: [sourceId],
+      recordScope: 'document',
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  assert.equal(codexCalls, 1, 'window 2 MUST NOT execute after codexLoginStart switched Codex account epoch')
+
+  // 2. Sign out (codexLogout) during window 1 -> window 2 aborts with connection_changed!
+  codexCalls = 0
+  onFirstWindow = async () => {
+    await call('codexLogout', {})
+  }
+  await assert.rejects(
+    call('generateSchema', {
+      projectId,
+      sourceRevisionIds: [sourceId],
+      recordScope: 'document',
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  assert.equal(codexCalls, 1, 'window 2 MUST NOT execute after codexLogout bumped Codex auth epoch')
+})
+
+test('Workspace admit rejects superseded approved schema revisions with stale_schema after a newer revision is appended', async (t) => {
+  const { call, projectId, target, schemaId, extractionSchemaId, request, engine } = await project(t)
+  // Run single doc, finalize, and approve R1.
+  const [singleId] = await call('admit', { ...request, mode: 'single' }) as string[]
+  await engine.idle()
+  await call('finalize', { id: singleId, version: 1, revision: 0 })
+  await call('stabiliseSchemaRevision', { schemaRevisionId: schemaId })
+
+  // Append unapproved R2 -> admitting R1 on batch/single/sample MUST reject with stale_schema.
+  const rev2 = await call('appendSchemaRevision', {
+    projectId,
+    extractionSchemaId,
+    baseRevisionId: schemaId,
+    summary: 'Edited template',
+    definition: { ...definition, recordDescription: 'Updated v2' },
+  }) as { id: string }
+  for (const mode of ['batch', 'single', 'sample'] as const) {
+    await assert.rejects(
+      call('admit', { ...request, request: randomUUID(), mode, schemaId, target }),
+      /stale_schema/,
+    )
+  }
+
+  // Approve R2 -> R1 is still rejected with stale_schema, while R2 succeeds!
+  await call('stabiliseSchemaRevision', { schemaRevisionId: rev2.id })
+  await assert.rejects(
+    call('admit', { ...request, request: randomUUID(), mode: 'batch', schemaId, target }),
+    /stale_schema/,
+  )
+  const batchIds = await call('admit', { ...request, request: randomUUID(), mode: 'batch', schemaId: rev2.id, target }) as string[]
+  assert.equal(batchIds.length, 1)
+  await engine.idle()
+})

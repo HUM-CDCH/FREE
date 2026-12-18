@@ -1084,3 +1084,123 @@ it('preserves earlier committed document markers when a later batch for the same
   expect(bMarkerIdx).toBeGreaterThanOrEqual(0)
   expect(stepBIdx).toBeGreaterThan(bMarkerIdx)
 })
+
+it('restores visible document B marker when an earlier queued B instruction is rejected while keychain was locked, and forwards editToken in proposeTemplateChange (Round 13 #1 & #8)', async () => {
+  const EDIT_TOKEN = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
+  const initial: SchemaRevision = {
+    schemaRevisionId: 'rev-1',
+    extractionSchemaId: 'schema-1',
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-11-10T00:00:00.000Z',
+    recordDescription: 'Letters',
+    recordScope: 'records',
+    schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' }],
+    stabilisedAt: null,
+  }
+  let keychainLocked = false
+  const persistedEntries: import('../shared/projectChat.contract').ProjectChatEntry[] = []
+  const editMock = vi.fn(async () => ({ status: 'declined' as const }))
+  const transport: SchemaChatTransport = {
+    chat: vi.fn(async () => ({ kind: 'instruction' as const })),
+    edit: editMock,
+    cancelOperation: vi.fn(async () => {}),
+    disableRecovery: true,
+    projectChat: {
+      list: vi.fn(async () => []),
+      append: vi.fn(async (_projectId: string, entries: readonly { id: string; entry: import('../shared/projectChat.contract').ProjectChatEntry }[]) => {
+        if (keychainLocked) throw new Error('Keychain locked')
+        if (entries.some(item => item.entry.kind === 'instruction' && item.entry.text.includes('sk-rejected'))) {
+          throw Object.assign(new Error('Remove the API key from your message before sending.'), {
+            code: 'secret_in_message',
+          })
+        }
+        persistedEntries.push(...entries.map(item => item.entry))
+      }),
+      clear: vi.fn(async () => {}),
+    },
+  }
+  const schema = createSchemaEditorController(durableSchemaPersistence({
+    projectContextId: 'project-1',
+    initial,
+    debounceMs: 0,
+    append: async () => initial,
+    initialize: async () => initial,
+    listRevisions: async () => [],
+    getRevision: async () => initial,
+  }), { initialDraft: initial, initialExtractableRevisionId: initial.schemaRevisionId })
+  controllers.push(schema)
+
+  const hook = renderHook(
+    (props: { repId: string; docId: string; name: string }) =>
+      useSchemaChat({
+        schema,
+        sourceRepresentationId: props.repId,
+        scope: { projectContextId: 'project-1', sourceDocumentId: props.docId, name: props.name },
+        transport,
+      }),
+    { initialProps: { repId: 'rep-A', docId: 'doc-A', name: 'a.pdf' } },
+  )
+  await waitFor(() => expect(transport.projectChat!.list).toHaveBeenCalledOnce())
+
+  // 1. Commit an instruction on A.
+  await act(async () => {
+    hook.result.current.instructions.add('Keep dates from A')
+    await hook.result.current.flush?.()
+  })
+
+  // 2. Keychain locks -> switch to B -> queue rejected I1 (owns visible marker m1), then valid I2 on B!
+  keychainLocked = true
+  hook.rerender({ repId: 'rep-B', docId: 'doc-B', name: 'b.pdf' })
+  act(() => {
+    hook.result.current.instructions.add('Bad sk-rejected secret on B')
+  })
+  await waitFor(() => expect(hook.result.current.unsaved).toBe(true))
+  act(() => {
+    hook.result.current.instructions.add('Keep recipient names from B')
+  })
+
+  // 3. Keychain unlocks -> Group 1 [m1, I1] rejected, Group 2 [docB, I2] commits!
+  keychainLocked = false
+  await act(async () => {
+    await hook.result.current.flush?.()
+  })
+
+  // Persisted log has [docA, I_A, docB, I2].
+  expect(persistedEntries).toEqual([
+    { kind: 'document', sourceDocumentId: 'doc-A', name: 'a.pdf' },
+    { kind: 'instruction', text: 'Keep dates from A' },
+    { kind: 'document', sourceDocumentId: 'doc-B', name: 'b.pdf' },
+    { kind: 'instruction', text: 'Keep recipient names from B' },
+  ])
+
+  // In-memory transcript MUST restore a doc-B marker before I2 (NOT leave I2 under doc-A!).
+  const remainingDocMarkers = hook.result.current.messages.filter(m => m.role === 'document')
+  expect(remainingDocMarkers).toEqual([
+    { role: 'document', sourceDocumentId: 'doc-A', name: 'a.pdf' },
+    { role: 'document', sourceDocumentId: 'doc-B', name: 'b.pdf' },
+  ])
+  const docBIndex = hook.result.current.messages.findIndex(m => m.role === 'document' && m.sourceDocumentId === 'doc-B')
+  const validInstrId = hook.result.current.instructions.items.find(i => i.text === 'Keep recipient names from B')?.id
+  const validInstrIndex = hook.result.current.messages.findIndex(m => m.role === 'instruction' && m.id === validInstrId)
+  expect(docBIndex).toBeGreaterThan(-1)
+  expect(validInstrIndex).toBeGreaterThan(docBIndex)
+
+  // Subsequent model history MUST attribute I2 to b.pdf!
+  await act(async () => {
+    await hook.result.current.send('Check field')
+  })
+  const sentHistory = (editMock.mock.calls as unknown[][])[0]?.[4] as { role: string; text: string }[]
+  const bNoteIdx = sentHistory.findIndex(item => item.role === 'note' && item.text.includes('b.pdf'))
+  const i2Idx = sentHistory.findIndex(item => item.role === 'user' && item.text.includes('Keep recipient names from B'))
+  expect(bNoteIdx).toBeGreaterThanOrEqual(0)
+  expect(i2Idx).toBeGreaterThan(bNoteIdx)
+
+  // #1: proposeTemplateChange forwards editToken to transport.edit.
+  editMock.mockClear()
+  await act(async () => {
+    await hook.result.current.proposeTemplateChange('Add field notes', [{ role: 'user', text: 'Earlier' }], EDIT_TOKEN)
+  })
+  expect(editMock).toHaveBeenCalledOnce()
+  expect((editMock.mock.calls as unknown[][])[0]?.[8]).toBe(EDIT_TOKEN)
+})

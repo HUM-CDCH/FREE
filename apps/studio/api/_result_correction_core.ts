@@ -69,10 +69,18 @@ function typeText(node: SchemaNode): string {
   return node.type
 }
 
+/** Truncates a UTF-16 string to at most `limit` code units without splitting a surrogate pair. */
+function sliceUtf16Safe(value: string, limit: number): string {
+  if (value.length <= limit) return value
+  const code = value.charCodeAt(limit - 1)
+  const end = code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit
+  return value.slice(0, end)
+}
+
 function quoteOf(value: CorrectableValue): string | null {
   const quotes = value.evidence.flatMap(({ producer }) => {
     const raw = producer.raw ?? producer.location?.raw
-    return raw?.trim() ? [raw.trim().slice(0, 200)] : []
+    return raw?.trim() ? [sliceUtf16Safe(raw.trim(), 200)] : []
   })
   return quotes.length ? quotes.join(' … ') : null
 }
@@ -234,8 +242,8 @@ export function routeFacts(
     const reason = value ? `${label}: its right value was not found in the source shown to the chat.` : `Not in the results: ${asked}.`
     if (!reruns.includes(reason)) reruns.push(reason)
   }
-  const templateChange = templates.length ? templates.join('\n').slice(0, 2000) : null
-  return { corrections, dropped, templateChange, rerun: templateChange === null && reruns.length ? reruns.join(' ').slice(0, 500) : null }
+  const templateChange = templates.length ? sliceUtf16Safe(templates.join('\n'), 2000) : null
+  return { corrections, dropped, templateChange, rerun: templateChange === null && reruns.length ? sliceUtf16Safe(reruns.join(' '), 500) : null }
 }
 
 /** The proposal a reply makes of a result: its facts (ADR 0043), routed by `routeFacts`. */

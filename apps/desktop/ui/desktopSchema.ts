@@ -390,6 +390,8 @@ export type DesktopSchemaScope = {
   extractionSchemaId: string | null
   /** Latest revision ID to hydrate on-demand via `getSchemaRevision` when `initialRevision` is omitted (e.g. over the state byte budget). */
   targetRevisionId?: string | null
+  /** Latest revision number reported by workspace state for `targetRevisionId` so a locally saved newer revision is never masked as loading. */
+  targetRevisionNumber?: number | null
   /** Display name to attach when hydrating `targetRevisionId` on-demand. */
   targetSchemaName?: string | null
   /** Optional stabilisedAt metadata from workspace state so approval refreshes re-hydrate omitted-definition revisions. */
@@ -434,12 +436,29 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
   const invokeRef = useRef<DesktopInvoke>(scope.invoke ?? call)
   invokeRef.current = scope.invoke ?? call
 
+  const knownRevisionsBySchemaRef = useRef(new Map<string, Set<string>>())
+  const recordKnownRevision = useCallback((extractionSchemaId: string | null | undefined, schemaRevisionId: string | null | undefined) => {
+    if (!extractionSchemaId || !schemaRevisionId) return
+    let set = knownRevisionsBySchemaRef.current.get(extractionSchemaId)
+    if (!set) {
+      set = new Set<string>()
+      knownRevisionsBySchemaRef.current.set(extractionSchemaId, set)
+    }
+    set.add(schemaRevisionId)
+  }, [])
+  if (scope.initialRevision) {
+    recordKnownRevision(scope.initialRevision.extractionSchemaId, scope.initialRevision.schemaRevisionId)
+  }
+
   const controller = useSchemaEditorController(() => {
     const initial = scope.initialRevision
     const persistence = createDesktopSchemaPersistence({
       projectId: scope.projectId,
       initial,
-      onMutated: (rev) => onMutatedRef.current?.(rev),
+      onMutated: (rev) => {
+        if (rev) recordKnownRevision(rev.extractionSchemaId, rev.schemaRevisionId)
+        onMutatedRef.current?.(rev)
+      },
       invoke: scope.invoke,
     })
     persistence.modelContext = (revision) =>
@@ -469,6 +488,7 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
   })
 
   const targetRevisionId = scope.targetRevisionId ?? null
+  const targetRevisionNumber = scope.targetRevisionNumber ?? null
   const targetSchemaName = scope.targetSchemaName ?? null
   const targetStabilisedAt = scope.targetStabilisedAt
 
@@ -476,10 +496,36 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
   initialRevisionRef.current = scope.initialRevision
   const targetRevisionIdRef = useRef<string | null>(targetRevisionId)
   targetRevisionIdRef.current = targetRevisionId
+  const targetRevisionNumberRef = useRef<number | null>(targetRevisionNumber)
+  targetRevisionNumberRef.current = targetRevisionNumber
   const targetSchemaIdRef = useRef<string | null>(scope.extractionSchemaId)
   targetSchemaIdRef.current = scope.extractionSchemaId
   const targetSchemaNameRef = useRef<string | null>(targetSchemaName)
   targetSchemaNameRef.current = targetSchemaName
+
+  const isRevisionAlreadySatisfied = useCallback(
+    (
+      innerSnap: SchemaEditorSnapshot,
+      wantedSchemaId: string | null,
+      wantedRevId: string | null,
+      wantedRevNum: number | null,
+    ): boolean => {
+      const ack = innerSnap.save?.acknowledged
+      if (!ack) return false
+      recordKnownRevision(ack.extractionSchemaId, ack.schemaRevisionId)
+      if (wantedRevId === null) {
+        return wantedSchemaId !== null && ack.extractionSchemaId === wantedSchemaId
+      }
+      if (ack.schemaRevisionId === wantedRevId) return true
+      if (wantedSchemaId !== null && ack.extractionSchemaId !== wantedSchemaId) return false
+      // If the controller already holds a newer revision of the SAME template (e.g. `prepareUse()` just saved R2
+      // while async workspace refresh still reports stale R1), never mask R2 as `'loading'` or re-fetch stale R1.
+      if (knownRevisionsBySchemaRef.current.get(ack.extractionSchemaId)?.has(wantedRevId)) return true
+      if (wantedRevNum != null && ack.revisionNumber >= wantedRevNum) return true
+      return false
+    },
+    [recordKnownRevision],
+  )
 
   const prevRevisionRef = useRef<DesktopInitialSchemaRevision | null>(scope.initialRevision)
   const desiredTargetRef = useRef<{ extractionSchemaId: string | null; schemaRevisionId: string | null }>({
@@ -546,9 +592,10 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
         }
         deferredRevisionRef.current = null
         prevRevisionRef.current = next
+        recordKnownRevision(next.extractionSchemaId, next.schemaRevisionId)
       }
     },
-    [controller],
+    [controller, recordKnownRevision],
   )
 
   useEffect(() => {
@@ -647,12 +694,17 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
     if (targetRevisionId !== null) {
       const prev = prevRevisionRef.current
       const snap = controller.snapshot()
-      if (
-        prev?.schemaRevisionId === targetRevisionId
-        && prev.name === targetSchemaName
-        && (targetStabilisedAt === undefined || prev.stabilisedAt === targetStabilisedAt)
-        && snap.save?.acknowledged.schemaRevisionId === targetRevisionId
-      ) {
+      const alreadyHasTargetOrNewer = isRevisionAlreadySatisfied(
+        snap,
+        scope.extractionSchemaId,
+        targetRevisionId,
+        targetRevisionNumber,
+      )
+      const metadataMatches = prev?.schemaRevisionId === targetRevisionId
+        ? (prev.name === targetSchemaName
+          && (targetStabilisedAt === undefined || prev.stabilisedAt === targetStabilisedAt))
+        : true
+      if (alreadyHasTargetOrNewer && metadataMatches) {
         if (hydrationStatusRef.current.status !== 'idle') {
           hydrationStatusRef.current = { status: 'idle', targetKey: null, error: null }
           notifyHydrationListeners()
@@ -731,12 +783,14 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
   }, [
     controller,
     hydrationAttempt,
+    isRevisionAlreadySatisfied,
     notifyHydrationListeners,
     reconcileRevision,
     scope.projectId,
     scope.extractionSchemaId,
     scope.initialRevision,
     targetRevisionId,
+    targetRevisionNumber,
     targetSchemaName,
     targetStabilisedAt,
   ])
@@ -768,11 +822,15 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
       let nextRevId: string | null = null
       let nextError: string | null = null
       if (targetKey !== null) {
-        // Check acknowledged revision/schema identity rather than `view === 'editing'` so Clear template (`reset()`),
-        // which clears `draft` (`view: 'empty'`) while keeping `save.acknowledged`, does NOT re-enter `'loading'`.
-        const alreadyLoaded = wantedRevId !== null
-          ? innerSnap.save?.acknowledged.schemaRevisionId === wantedRevId
-          : innerSnap.save?.acknowledged.extractionSchemaId === wantedSchemaId
+        // Check acknowledged revision/schema identity (including locally saved newer revisions of the same
+        // template) rather than `view === 'editing'` so neither Clear template (`reset()`) nor saving R2
+        // ahead of stale state R1 re-enters `'loading'`.
+        const alreadyLoaded = isRevisionAlreadySatisfied(
+          innerSnap,
+          wantedSchemaId,
+          wantedRevId,
+          targetRevisionNumberRef.current,
+        )
         const busyOnOtherSchema = innerSnap.extractionSchemaId !== null
           && innerSnap.extractionSchemaId !== wantedSchemaId
           && isBusyOnActiveSchema(innerSnap)
@@ -951,7 +1009,7 @@ export function useDesktopSchemaRevision(scope: DesktopSchemaScope): DesktopSche
       hydration: () => computeHydration(controller.snapshot()),
       retryHydration,
     }
-  }, [controller, retryHydration])
+  }, [controller, isRevisionAlreadySatisfied, retryHydration])
 
   return facade
 }

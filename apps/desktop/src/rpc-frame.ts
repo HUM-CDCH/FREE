@@ -17,7 +17,7 @@ export const IPC_ERROR_CODES = new Set([
   'codex_integrity_failed', 'codex_archive_invalid', 'codex_disk_full', 'codex_unsafe_path',
   'codex_platform_blocked', 'codex_remove_failed',
   'download_busy', 'layout_missing', 'ocr_missing', 'conversion_failed', 'invalid_schema', 'missing_scope', 'duplicate',
-  'sample_required', 'schema_unapproved', 'source_missing',
+  'sample_required', 'schema_unapproved', 'stale_schema', 'source_missing',
   'schema_not_ready_to_stabilise', 'revision_conflict', 'extraction_schema_has_extractions',
   'merge_input_too_large', 'model_output_truncated', 'invalid_model_output', 'schema_import_failed', 'unknown_operation',
   'unknown_call', 'request_conflict', 'draining', 'save_failed', 'xlsx_cell_too_long',
@@ -115,6 +115,60 @@ function collectPrefix(pieces: readonly Buffer[], extra: Buffer, maxBytes: numbe
   return Buffer.concat(out)
 }
 
+export function sliceUtf16Safe(text: string, maxLength: number): string {
+  if (maxLength <= 0) return ''
+  if (text.length <= maxLength) return text
+  const code = text.charCodeAt(maxLength - 1)
+  return text.slice(0, code >= 0xd800 && code <= 0xdbff ? maxLength - 1 : maxLength)
+}
+
+function sanitizeWellFormed(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (typeof value === 'string') return value.isWellFormed() ? value : value.toWellFormed()
+  if (!value || typeof value !== 'object') return value
+  if (seen.has(value)) return value
+  if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+    return sanitizeWellFormed((value as { toJSON(): unknown }).toJSON(), seen)
+  }
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) {
+      let changed = false
+      const out = new Array<unknown>(value.length)
+      for (let i = 0; i < value.length; i++) {
+        const item = value[i]
+        const clean = sanitizeWellFormed(item, seen)
+        if (clean !== item) changed = true
+        out[i] = clean
+      }
+      return changed ? out : value
+    }
+    const record = value as Record<string, unknown>
+    let changed = false
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(record)) {
+      const cleanKey = k.isWellFormed() ? k : k.toWellFormed()
+      const cleanVal = sanitizeWellFormed(v, seen)
+      if (cleanKey !== k || cleanVal !== v) changed = true
+      out[cleanKey] = cleanVal
+    }
+    return changed ? out : value
+  } finally {
+    seen.delete(value)
+  }
+}
+
+/**
+ * Serializes an IPC JSON line guaranteeing zero lone UTF-16 surrogates in both string values
+ * and object keys so Rust's `serde_json` UTF-8 bridge can never crash on unpaired surrogates.
+ */
+export function stringifyIpcLine(payload: unknown): string {
+  const raw = JSON.stringify(payload, (_k, v) => (typeof v === 'string' && !v.isWellFormed() ? v.toWellFormed() : v))
+  if (typeof raw === 'string' && /\\u[dD][89aAbBcCdDeEfF][0-9a-fA-F]{2}/.test(raw)) {
+    return JSON.stringify(sanitizeWellFormed(payload))
+  }
+  return raw
+}
+
 function writeLine(output: Writable, line: string): Promise<void> {
   return new Promise<void>(resolve => {
     output.write(line + '\n', () => resolve())
@@ -133,7 +187,7 @@ export async function replyRpc(
   try {
     if (typeof method !== 'string') throw Error('invalid_request')
     const result = await call(method, params)
-    line = JSON.stringify({ id, result: result ?? null })
+    line = stringifyIpcLine({ id, result: result ?? null })
     if (Buffer.byteLength(line) >= maxReplyBytes) line = JSON.stringify({ id, error: 'result_too_large' })
   } catch (reason) {
     const code = reason instanceof Error ? reason.message.toLowerCase().replaceAll(' ', '_') : ''

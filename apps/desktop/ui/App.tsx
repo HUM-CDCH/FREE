@@ -554,7 +554,22 @@ function Consent({ send, close }: { send: Extract<Send, { kind: 'resume' }>; clo
   </Dialog>
 }
 
-function Board({ projectId, documentId, activeDocumentId, jobId, select, commitSelect, guardNavigation, getNavLocation, onHome, onOpenWizard, registerBeforeExit, column }: {
+/**
+ * Flushes pending edits/saves (including in-flight or failed manual Review saves) BEFORE admitting
+ * a new extraction that includes the currently open source document and would unmount its keyed Review.
+ */
+export async function guardAdmitForActiveDocument(options: {
+  activeSourceRevisionId: string | undefined
+  sourceRevisionIds: readonly string[]
+  ensureBeforeExit?: (() => Promise<void>) | null
+}): Promise<void> {
+  const { activeSourceRevisionId, sourceRevisionIds, ensureBeforeExit } = options
+  if (activeSourceRevisionId && sourceRevisionIds.includes(activeSourceRevisionId)) {
+    await ensureBeforeExit?.()
+  }
+}
+
+function Board({ projectId, documentId, activeDocumentId, jobId, select, commitSelect, guardNavigation, ensureBeforeExit, getNavLocation, onHome, onOpenWizard, registerBeforeExit, column }: {
   column: HTMLElement | null
   projectId: string
   activeDocumentId: string | null
@@ -564,6 +579,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   select: (documentId?: string, jobId?: string) => void
   commitSelect?: (documentId?: string, jobId?: string) => void
   guardNavigation?: (navigate: () => void) => void
+  ensureBeforeExit?: () => Promise<void>
   getNavLocation?: () => NavLocationSnapshot
   onHome: () => void
   onOpenWizard?: () => void
@@ -718,6 +734,11 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   ): Promise<string | undefined> {
     const target = destination(data, 'extract')
     if (!target) throw Error('connection_missing')
+    await guardAdmitForActiveDocument({
+      activeSourceRevisionId: source?.id,
+      sourceRevisionIds,
+      ensureBeforeExit,
+    })
     const origin = originOverride ?? readBoardLocation()
     const request = crypto.randomUUID()
     const ids = await call<string[]>('admit', {
@@ -951,6 +972,9 @@ export default function App() {
   const registerBeforeExit = useCallback((flush: (() => Promise<void>) | null) => {
     beforeExitRef.current = flush
   }, [])
+  const ensureBeforeExit = useCallback(async () => {
+    await navigateWithFlush(beforeExitRef.current, () => {})
+  }, [])
   const guardNavigation = useCallback((navigate: () => void) => {
     void navigateWithFlush(beforeExitRef.current, navigate).catch(reason => {
       setError(explainDesktopError(reason))
@@ -1131,7 +1155,7 @@ export default function App() {
         {settings}
       </div> : settings}>
       {active => project && data.projectId === projectId ? <Board key={project.id} activeDocumentId={active} column={column}
-        projectId={project.id} documentId={documentId} jobId={jobId} select={select} commitSelect={commitSelect} guardNavigation={guardNavigation} getNavLocation={getNavLocation} onHome={() => choose('')}
+        projectId={project.id} documentId={documentId} jobId={jobId} select={select} commitSelect={commitSelect} guardNavigation={guardNavigation} ensureBeforeExit={ensureBeforeExit} getNavLocation={getNavLocation} onHome={() => choose('')}
         onOpenWizard={openWizard} registerBeforeExit={registerBeforeExit}
       /> : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
     </Shell>

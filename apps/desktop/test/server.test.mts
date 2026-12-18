@@ -8,6 +8,8 @@ import {
   extractTopLevelRequestId,
   replyRpc,
   serveRpc,
+  sliceUtf16Safe,
+  stringifyIpcLine,
 } from '../src/rpc-frame.ts'
 
 function readReplies(stream: PassThrough): Array<{ id: number; result?: unknown; error?: string }> {
@@ -118,4 +120,43 @@ test('serveRpc rejects oversized (>16 MiB) single-chunk and multi-chunk stdin fr
     { id: 5, result: { ok: true, method: 'ping', params: { n: 5 } } },
     { id: 6, result: { ok: true, method: 'ping', params: { n: 6 } } },
   ])
+})
+
+test('replyRpc forwards stale_schema and sanitizes lone UTF-16 surrogates in values and object keys', async () => {
+  assert.equal(IPC_ERROR_CODES.has('stale_schema'), true)
+
+  // sliceUtf16Safe never splits a surrogate pair at the boundary.
+  const boundary = 'a'.repeat(1999) + '📄'
+  const truncated = sliceUtf16Safe(boundary, 2000)
+  assert.equal(truncated.length, 1999)
+  assert.equal(truncated.isWellFormed(), true)
+  assert.equal(sliceUtf16Safe(boundary, 2001), boundary)
+
+  const loneHigh = 'prefix' + '\uD83D'
+  const loneLow = '\uDCC4' + 'suffix'
+  const badKey = 'key_' + '\uD83D'
+  const serialized = stringifyIpcLine({ id: 9, result: { text: loneHigh, nested: [loneLow], [badKey]: 'ok' } })
+  assert.equal(/\\u[dD][89aAbBcCdDeEfF][0-9a-fA-F]{2}/.test(serialized), false, 'IPC JSON must contain zero lone surrogate escapes')
+
+  const output = new PassThrough()
+  await replyRpc(async () => ({ text: loneHigh, nested: [loneLow], [badKey]: 'ok' }), output, 1, 'proposeCorrections', {})
+  await replyRpc(async () => { throw Error('stale_schema') }, output, 2, 'admit', {})
+  output.end()
+
+  const chunks: Buffer[] = []
+  let piece: Buffer | null
+  while ((piece = output.read()) !== null) chunks.push(piece)
+  const rawLines = Buffer.concat(chunks).toString('utf8').trim().split('\n')
+  assert.equal(rawLines.length, 2)
+  assert.equal(/\\u[dD][89aAbBcCdDeEfF][0-9a-fA-F]{2}/.test(rawLines[0]!), false)
+
+  const first = JSON.parse(rawLines[0]!) as { id: number; result: Record<string, unknown> }
+  assert.equal(first.id, 1)
+  assert.equal(String(first.result.text).isWellFormed(), true)
+  assert.equal(first.result.text, 'prefix\uFFFD')
+  assert.deepEqual(first.result.nested, ['\uFFFDsuffix'])
+  assert.equal(first.result['key_\uFFFD'], 'ok')
+
+  const second = JSON.parse(rawLines[1]!)
+  assert.deepEqual(second, { id: 2, error: 'stale_schema' })
 })

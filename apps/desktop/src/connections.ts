@@ -17,9 +17,12 @@ const spec = z.strictObject({
 })
 export type Role = z.infer<typeof role>
 export type Spec = z.infer<typeof spec>
+export type CodexAccountPin = { fingerprint?: string }
 export type ModelConfig = {
   providerId: Spec['provider']; id: string; baseUrl: string
   contextTokens: number; maxTokens: number; apiKey?: string
+  codexAuthEpoch?: number
+  codexAccountPin?: CodexAccountPin
 }
 export function sameModelConfig(a: ModelConfig, b: ModelConfig): boolean {
   return (
@@ -28,7 +31,8 @@ export function sameModelConfig(a: ModelConfig, b: ModelConfig): boolean {
     a.baseUrl === b.baseUrl &&
     a.apiKey === b.apiKey &&
     a.contextTokens === b.contextTokens &&
-    a.maxTokens === b.maxTokens
+    a.maxTokens === b.maxTokens &&
+    a.codexAuthEpoch === b.codexAuthEpoch
   )
 }
 export const pinnedTarget = spec.pick({ provider: true, model: true }).extend({
@@ -138,6 +142,16 @@ export class Connections {
   readonly #session = new Map<string, { account: string; apiKey: string }>()
   readonly #loadedSecrets = new Map<string, string>()
   private tail = Promise.resolve()
+  private codexAuthEpoch = 0
+
+  getCodexAuthEpoch(): number {
+    return this.codexAuthEpoch
+  }
+
+  bumpCodexAuthEpoch(): number {
+    this.codexAuthEpoch += 1
+    return this.codexAuthEpoch
+  }
 
   constructor(q: Queue, profile: string, entry: Factory = nativeEntry) {
     if (typeof profile !== 'string' || !profile.trim()) throw Error('invalid_connection')
@@ -349,7 +363,14 @@ export class Connections {
     return this.serial(async () => {
       const target = this.active(expected)
       const { provider, baseUrl, model, credential, contextTokens, maxTokens } = target
-      const config = { providerId: provider, id: model, baseUrl, contextTokens, maxTokens }
+      const config: ModelConfig = {
+        providerId: provider,
+        id: model,
+        baseUrl,
+        contextTokens,
+        maxTokens,
+        ...(provider === 'codex-cli' ? { codexAuthEpoch: this.codexAuthEpoch } : {}),
+      }
       if (credential === 'none') return config
       const apiKey = credential === 'remembered' ? await this.keyring(target, e => e.getPassword()) : this.#session.get(target.id)?.apiKey
       if (!apiKey || !key.safeParse(apiKey).success) throw Error('credential_missing')

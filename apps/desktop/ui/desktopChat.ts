@@ -160,7 +160,7 @@ export function desktopSchemaChatTransport(options: {
       )
       return schemaChatReplySchema.parse(raw) as SchemaChatReply
     },
-    async edit(context, instruction, signal, operationId, history, offer, direct, where) {
+    async edit(context, instruction, signal, operationId, history, offer, direct, where, editToken) {
       const currentSchema = options.getCurrentSchema()
       if (!currentSchema) throw new Error('No template is open to edit.')
       const raw = await runCancellableOperation(invoke, operationId, signal, () =>
@@ -175,6 +175,7 @@ export function desktopSchemaChatTransport(options: {
           ...(offer ? { offer } : {}),
           direct: Boolean(direct),
           ...(where ? { where } : {}),
+          ...(editToken ? { editToken } : {}),
           operationId,
         }),
       )
@@ -215,6 +216,7 @@ export function normalizeResultCorrectionProposal(
       ? raw.misfitTemplateChange
       : null
   const rerun = typeof raw.rerun === 'string' ? raw.rerun : null
+  const editToken = typeof raw.editToken === 'string' && raw.editToken ? raw.editToken : undefined
   const extractionId = typeof raw.extractionId === 'string' && raw.extractionId ? raw.extractionId : fallbackTarget.extractionId
   const snapshotVersion = typeof raw.snapshotVersion === 'number' && raw.snapshotVersion > 0
     ? raw.snapshotVersion
@@ -227,6 +229,7 @@ export function normalizeResultCorrectionProposal(
     dropped,
     templateChange,
     rerun,
+    ...(editToken !== undefined ? { editToken } : {}),
   }
 }
 

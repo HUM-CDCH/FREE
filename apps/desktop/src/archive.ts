@@ -5,6 +5,7 @@ import {
 } from 'node:fs'
 import { basename, dirname, isAbsolute, join, parse, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { durableValueSchema } from 'extraction/durable-contract'
 import type { SavedSchemaDefinition, SchemaNode } from 'extraction/schema'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords.ts'
 import { containsAuthUrl, ddl as connections } from './connections.ts'
@@ -13,8 +14,9 @@ import {
   extractionSchemaDdl, flush, isDocumentName, schemaRevisionDdl, tables as library, verify,
 } from './library.ts'
 import { PROJECT_CHAT_TEXT_LIMIT, tables as projectChat } from './project-chat.ts'
-import { schema as queue, verifyCheckpoints } from './queue.ts'
+import { canonicalJson, partition, place, schema as queue, verifyCheckpoints, type Packet, type Part } from './queue.ts'
 import { tables as reviews } from './reviews.ts'
+import { sliceUtf16Safe } from './rpc-frame.ts'
 
 class ArchiveError extends Error {}
 function invalid(): never { throw new ArchiveError('invalid_archive') }
@@ -74,6 +76,14 @@ function scrubUnknownStringsAuthUrls(value: unknown, seen = new Set<object>()): 
   return { value: changed ? out : value, changed }
 }
 
+function deterministicRedactedUuid(raw: string): string {
+  const hash = createHash('sha256').update('free-redacted-node-id:' + raw).digest()
+  hash[6] = (hash[6]! & 0x0f) | 0x40
+  hash[8] = (hash[8]! & 0x3f) | 0x80
+  const hex = hash.subarray(0, 16).toString('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+}
+
 function scrubSchemaNodesAuthUrls(nodes: unknown[]): boolean {
   let changed = false
   const usedNames = new Set<string>()
@@ -87,7 +97,7 @@ function scrubSchemaNodesAuthUrls(nodes: unknown[]): boolean {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue
     const node = item as Record<string, unknown>
     if (typeof node.id === 'string' && containsAuthUrl(node.id)) {
-      node.id = randomUUID()
+      node.id = deterministicRedactedUuid(node.id)
       changed = true
     }
     if (typeof node.name === 'string' && containsAuthUrl(node.name)) {
@@ -127,7 +137,7 @@ function scrubDefinitionAuthUrls(rawJson: string): { json: string; changed: bool
   if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
     const def = parsed as Record<string, unknown>
     if (typeof def.recordDescription === 'string' && containsAuthUrl(def.recordDescription)) {
-      const scrubbed = redactAuthUrls(def.recordDescription).trim().slice(0, 1_000)
+      const scrubbed = sliceUtf16Safe(redactAuthUrls(def.recordDescription).trim(), 1_000).trim()
       def.recordDescription = scrubbed || 'Redacted record description'
       changed = true
     }
@@ -144,15 +154,138 @@ function scrubDefinitionAuthUrls(rawJson: string): { json: string; changed: bool
   return { json: changed ? JSON.stringify(parsed) : rawJson, changed }
 }
 
-function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
-  db.exec('PRAGMA secure_delete=ON')
-  let modified = false
-  if (hasConnections) {
-    // A restored archive must never reconnect to credentials bound to its old path.
-    db.exec('DELETE FROM assignment; DELETE FROM connection')
-    if (db.prepare('SELECT 1 FROM connection UNION ALL SELECT 1 FROM assignment').get()) invalid()
-    modified = true
+function valueDigest(value: unknown): string | null {
+  const parsed = durableValueSchema.safeParse(value)
+  if (!parsed.success) return null
+  const v = parsed.data
+  const readings = v.disagreement?.map(entry => JSON.stringify([entry.path,
+    entry.alternatives.map(a => JSON.stringify(a.value)).sort()])).sort()
+  return createHash('sha256')
+    .update(JSON.stringify([v.recordId, v.fieldId, v.node, v.processing, v.modelValue, readings]))
+    .digest('hex')
+}
+
+function scrubCheckpointsAndParts(db: DatabaseSync, tableNames: Set<string>): boolean {
+  if (!tableNames.has('checkpoint') || !tableNames.has('part')) return false
+  const candidateJobs = new Set<string>()
+  for (const row of db.prepare('SELECT job,body FROM part').iterate()) {
+    const body = String(row.body)
+    if (containsAuthUrl(body) || body.includes('\\/')) candidateJobs.add(String(row.job))
   }
+  for (const row of db.prepare('SELECT job,header FROM checkpoint').iterate()) {
+    const header = String(row.header)
+    if (containsAuthUrl(header) || header.includes('\\/')) candidateJobs.add(String(row.job))
+  }
+  if (!candidateJobs.size) return false
+
+  const selectCheckpoints = db.prepare('SELECT version,header,digest FROM checkpoint WHERE job=? ORDER BY version ASC')
+  const selectAddedParts = db.prepare('SELECT path,body,until FROM part WHERE job=? AND first=?')
+  const deleteParts = db.prepare('DELETE FROM part WHERE job=?')
+  const updateCheckpoint = db.prepare('UPDATE checkpoint SET header=?, digest=? WHERE job=? AND version=?')
+  const insertPart = db.prepare('INSERT INTO part(job,path,first,until,body) VALUES(?,?,?,NULL,?)')
+  const closePart = db.prepare('UPDATE part SET until=? WHERE job=? AND path=? AND until IS NULL')
+  const updateCorrDigest = tableNames.has('correction')
+    ? db.prepare('UPDATE correction SET digest=? WHERE job=? AND valueId=? AND digest=?')
+    : null
+
+  let anyModified = false
+  for (const jobId of candidateJobs) {
+    const checkpoints = selectCheckpoints.all(jobId)
+    const activeOld = new Map<string, Part & { path: string[]; until: unknown }>()
+    const versions: Array<{ version: number; packet: Packet }> = []
+    const digestUpdates = new Map<string, Map<string, string>>()
+    let jobModified = false
+
+    for (const row of checkpoints) {
+      const version = Number(row.version)
+      for (const [key, part] of activeOld) {
+        if (part.until === version) activeOld.delete(key)
+      }
+      for (const part of selectAddedParts.all(jobId, version)) {
+        const key = String(part.path)
+        const path = JSON.parse(key) as string[]
+        const body = String(part.body)
+        const value = JSON.parse(body)
+        activeOld.set(key, { path, body, value, until: part.until })
+      }
+      const oldPacket = JSON.parse(String(row.header)) as Record<string, unknown>
+      for (const part of activeOld.values()) {
+        place(oldPacket, part.path, part.value, activeOld.size)
+      }
+      if (!unknownContainsAuthUrl(oldPacket)) {
+        versions.push({ version, packet: oldPacket as Packet })
+        continue
+      }
+      jobModified = true
+      const nextPacket = JSON.parse(JSON.stringify(oldPacket)) as Record<string, unknown>
+      const oldSnapshot = oldPacket.snapshot as Record<string, unknown> | undefined
+      const nextSnapshot = nextPacket.snapshot as Record<string, unknown> | undefined
+      if (Array.isArray(oldSnapshot?.values) && Array.isArray(nextSnapshot?.values)) {
+        for (let i = 0; i < nextSnapshot.values.length; i++) {
+          const oldVal = oldSnapshot.values[i]
+          const nextVal = nextSnapshot.values[i]
+          if (!nextVal || typeof nextVal !== 'object' || Array.isArray(nextVal)) continue
+          if (!unknownContainsAuthUrl(nextVal)) continue
+          const oldDigest = valueDigest(oldVal)
+          const obj = nextVal as Record<string, unknown>
+          if (typeof obj.fieldId === 'string' && containsAuthUrl(obj.fieldId)) {
+            obj.fieldId = deterministicRedactedUuid(obj.fieldId)
+          }
+          if (obj.node && typeof obj.node === 'object' && !Array.isArray(obj.node)) {
+            scrubSchemaNodesAuthUrls([obj.node])
+          }
+          const cleaned = scrubUnknownStringsAuthUrls(obj).value
+          const canonicalCleaned = JSON.parse(canonicalJson(cleaned)) as Record<string, unknown>
+          nextSnapshot.values[i] = canonicalCleaned
+          const newDigest = valueDigest(canonicalCleaned)
+          if (oldDigest && newDigest && oldDigest !== newDigest && typeof canonicalCleaned.id === 'string') {
+            let map = digestUpdates.get(canonicalCleaned.id)
+            if (!map) {
+              map = new Map<string, string>()
+              digestUpdates.set(canonicalCleaned.id, map)
+            }
+            map.set(oldDigest, newDigest)
+          }
+        }
+      }
+      const scrubbedWhole = scrubUnknownStringsAuthUrls(nextPacket).value as Packet
+      versions.push({ version, packet: scrubbedWhole })
+    }
+
+    if (!jobModified) continue
+    anyModified = true
+    deleteParts.run(jobId)
+    let prevParts: Map<string, Part> | undefined
+    for (const { version, packet } of versions) {
+      const { header, digest, parts } = partition(packet, prevParts)
+      updateCheckpoint.run(header, digest, jobId, version)
+      if (prevParts) {
+        for (const [path, oldPart] of prevParts) {
+          if (!parts.has(path) || parts.get(path)!.body !== oldPart.body) {
+            closePart.run(version, jobId, path)
+          }
+        }
+      }
+      for (const [path, newPart] of parts) {
+        if (!prevParts?.has(path) || prevParts.get(path)!.body !== newPart.body) {
+          insertPart.run(jobId, path, version, newPart.body)
+        }
+      }
+      prevParts = parts
+    }
+    if (updateCorrDigest && digestUpdates.size > 0) {
+      for (const [valueId, map] of digestUpdates) {
+        for (const [oldDigest, newDigest] of map) {
+          updateCorrDigest.run(newDigest, jobId, valueId, oldDigest)
+        }
+      }
+    }
+  }
+  return anyModified
+}
+
+function scrubArchiveAuthUrls(db: DatabaseSync): boolean {
+  let modified = false
   const tableNames = new Set(
     db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(r => String(r.name)),
   )
@@ -214,7 +347,7 @@ function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
       let summaryVal = hasSummary ? String(row.summary) : null
       let summaryChanged = false
       if (hasSummary && summaryVal !== null && containsAuthUrl(summaryVal)) {
-        summaryVal = redactAuthUrls(summaryVal).trim().slice(0, STEP_LABEL_LIMIT) || 'Redacted template revision'
+        summaryVal = sliceUtf16Safe(redactAuthUrls(summaryVal).trim(), STEP_LABEL_LIMIT).trim() || 'Redacted template revision'
         summaryChanged = true
       }
       let coverageVal = hasCoverage && row.sourceCoverage != null ? String(row.sourceCoverage) : null
@@ -265,7 +398,7 @@ function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
     for (const row of rows) {
       const current = String(row.name)
       if (containsAuthUrl(current)) {
-        updateSchema.run(redactAuthUrls(current).trim() || 'Redacted template', row.id)
+        updateSchema.run(sliceUtf16Safe(redactAuthUrls(current).trim(), 512).trim() || 'Redacted template', row.id)
         modified = true
       }
     }
@@ -276,7 +409,7 @@ function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
     for (const row of rows) {
       const current = String(row.name)
       if (containsAuthUrl(current)) {
-        updateProject.run(redactAuthUrls(current).trim() || 'Redacted project', row.id)
+        updateProject.run(sliceUtf16Safe(redactAuthUrls(current).trim(), 1_000).trim() || 'Redacted project', row.id)
         modified = true
       }
     }
@@ -307,7 +440,45 @@ function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
       } catch { /* leave unparseable selection untouched */ }
     }
   }
+  if (scrubCheckpointsAndParts(db, tableNames)) {
+    modified = true
+  }
+  if (tableNames.has('correction')) {
+    const rows = db.prepare('SELECT project,revision,decision FROM correction').all()
+    const updateCorrection = db.prepare('UPDATE correction SET decision=? WHERE project=? AND revision=?')
+    for (const row of rows) {
+      const rawDecision = String(row.decision)
+      if (!containsAuthUrl(rawDecision) && !rawDecision.includes('\\/')) continue
+      try {
+        const parsed = JSON.parse(rawDecision)
+        if (!unknownContainsAuthUrl(parsed)) continue
+        const res = scrubUnknownStringsAuthUrls(parsed)
+        if (res.changed) {
+          updateCorrection.run(JSON.stringify(res.value), row.project, row.revision)
+          modified = true
+        }
+      } catch { /* leave unparseable correction untouched */ }
+    }
+  }
+  return modified
+}
+
+function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
+  db.exec('PRAGMA secure_delete=ON')
+  let modified = false
+  if (hasConnections) {
+    // A restored archive must never reconnect to credentials bound to its old path.
+    db.exec('DELETE FROM assignment; DELETE FROM connection')
+    if (db.prepare('SELECT 1 FROM connection UNION ALL SELECT 1 FROM assignment').get()) invalid()
+    modified = true
+  }
+  if (scrubArchiveAuthUrls(db)) {
+    modified = true
+  }
   if (modified) {
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkpoint'").get()) {
+      verifyCheckpoints(db)
+    }
     // Compact the backup file so no scrubbed bytes remain in unallocated SQLite pages on disk.
     db.exec('VACUUM')
   }
@@ -506,6 +677,7 @@ export function migrate(db: DatabaseSync) {
     if (version === CURRENT_VERSION) return
     // Queue does not own the writer yet. Publish the entire schema and version together.
     db.exec('PRAGMA secure_delete=ON')
+    let needsVacuum = false
     try {
       db.exec('BEGIN IMMEDIATE')
       if (!db.isTransaction) invalid()
@@ -546,6 +718,7 @@ export function migrate(db: DatabaseSync) {
           const approved = Number(row.approved) === 1 ? 1 : 0
           const stabilisedAt = approved === 1 ? now : null
           const scrubbedRev = scrubDefinitionAuthUrls(String(row.definition))
+          if (scrubbedRev.changed) needsVacuum = true
           const res = insertRevision.run(
             Number(row.ordinal),
             String(row.id),
@@ -561,24 +734,6 @@ export function migrate(db: DatabaseSync) {
             stabilisedAt,
           )
           if (res.changes !== 1) invalid()
-          if (scrubbedRev.changed) {
-            const matchingSelections = db.prepare(
-              "SELECT job,id,inputs FROM selection WHERE json_extract(inputs,'$.schemaRevisionId')=?"
-            ).all(String(row.id))
-            const updateSelection = db.prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?')
-            for (const sel of matchingSelections) {
-              const rawInputs = String(sel.inputs)
-              if (!containsAuthUrl(rawInputs) && !rawInputs.includes('\\/')) continue
-              try {
-                const parsedSel = JSON.parse(rawInputs) as Record<string, unknown>
-                if (parsedSel.schema !== undefined) {
-                  parsedSel.schema = JSON.parse(scrubbedRev.json)
-                }
-                const cleanedSel = scrubUnknownStringsAuthUrls(parsedSel).value
-                updateSelection.run(JSON.stringify(cleanedSel), sel.job, sel.id)
-              } catch { /* ignore malformed */ }
-            }
-          }
         }
         const migratedCount = Number(db.prepare('SELECT count(*) AS n FROM schema_revision').get()?.n ?? -1)
         if (migratedCount !== legacyRevisions.length) invalid()
@@ -586,6 +741,7 @@ export function migrate(db: DatabaseSync) {
 
         if (version === 2 || version === 3) {
           const legacyAdvice = db.prepare('SELECT ordinal,id,projectId,body FROM advice ORDER BY ordinal ASC').all()
+          if (legacyAdvice.length > 0) needsVacuum = true
           const insertChat = db.prepare('INSERT INTO project_chat(id,projectId,entry,createdAt) VALUES(?,?,?,?)')
           const insertSuggestedRevision = db.prepare(`
             INSERT INTO schema_revision(
@@ -617,8 +773,12 @@ export function migrate(db: DatabaseSync) {
             const scopeLabel = legacyScope ? RECORD_SCOPE_WORDS[legacyScope].long : ''
             const modelAttribution = [providerLabel, modelLabel].filter(Boolean).join(' · ')
             const provenanceParts = [modelAttribution, scopeLabel].filter(Boolean)
-            const rawQuestion = typeof body?.question === 'string' ? body.question.trim().slice(0, PROJECT_CHAT_TEXT_LIMIT) : ''
-            const rawAnswer = typeof body?.answer === 'string' ? body.answer.trim().slice(0, PROJECT_CHAT_TEXT_LIMIT) : ''
+            const rawQuestion = typeof body?.question === 'string'
+              ? sliceUtf16Safe(body.question.trim(), PROJECT_CHAT_TEXT_LIMIT)
+              : ''
+            const rawAnswer = typeof body?.answer === 'string'
+              ? sliceUtf16Safe(body.answer.trim(), PROJECT_CHAT_TEXT_LIMIT)
+              : ''
             const question = rawQuestion && !containsAuthUrl(rawQuestion) ? rawQuestion : ''
             const answer = rawAnswer && !containsAuthUrl(rawAnswer) ? rawAnswer : ''
             let parsedDefinition: ReturnType<typeof parseDraft> | null = null
@@ -632,7 +792,7 @@ export function migrate(db: DatabaseSync) {
             if (hasSurvivingContent && (legacyRole !== null || provenanceParts.length > 0)) {
               const title = legacyRole === 'schema' ? 'Legacy template suggestion' : 'Legacy conversation'
               const fallbackChoice = legacyRole === 'schema' ? 'Template suggestion' : 'Conversation'
-              const choice = (provenanceParts.join(' · ') || fallbackChoice).slice(0, STEP_LABEL_LIMIT).trim()
+              const choice = sliceUtf16Safe(provenanceParts.join(' · ') || fallbackChoice, STEP_LABEL_LIMIT).trim()
               if (choice) {
                 const stepEntry = JSON.stringify({ kind: 'step', title, choice })
                 if (insertChat.run(randomUUID(), projectId, stepEntry, now).changes !== 1) invalid()
@@ -657,7 +817,7 @@ export function migrate(db: DatabaseSync) {
                 ? 'Migrated Template Suggestion'
                 : `Migrated Template Suggestion ${count}`
               const summaryPrefix = 'Migrated legacy template suggestion'
-              const trimmedAttr = modelAttribution.slice(0, STEP_LABEL_LIMIT - summaryPrefix.length - 3).trim()
+              const trimmedAttr = sliceUtf16Safe(modelAttribution, STEP_LABEL_LIMIT - summaryPrefix.length - 3).trim()
               const revisionSummary = trimmedAttr
                 ? `${summaryPrefix} (${trimmedAttr})`
                 : summaryPrefix
@@ -678,12 +838,23 @@ export function migrate(db: DatabaseSync) {
           }
           db.exec('DROP TABLE advice')
         }
+
+        // Scrub legacy auth URLs deterministically across every remaining table
+        // (project, extraction_schema, selection, part/checkpoint, correction, project_chat).
+        if (scrubArchiveAuthUrls(db)) {
+          needsVacuum = true
+          verifyCheckpoints(db)
+        }
       }
       db.exec('PRAGMA user_version=' + CURRENT_VERSION)
       // Check the actual result even if SQLite ignored a statement without reporting an error.
       if (catalog(db).version !== CURRENT_VERSION || db.prepare('PRAGMA foreign_key_check').get()) invalid()
       db.exec('COMMIT')
       if (db.isTransaction) invalid()
+      if (needsVacuum) {
+        // Compact migrated database so no scrubbed legacy auth-URL bytes remain in unallocated SQLite pages.
+        db.exec('VACUUM')
+      }
     } finally { if (db.isTransaction) db.exec('ROLLBACK') }
   } catch (error) { throw error instanceof ArchiveError ? error : Error('migration_failed') }
 }

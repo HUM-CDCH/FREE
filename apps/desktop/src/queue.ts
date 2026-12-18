@@ -77,7 +77,8 @@ const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 
 export const fingerprint = (value: unknown) => hash(json(value))
 
-type Part = { body: string; value: unknown }
+export type Part = { body: string; value: unknown }
+export { json as canonicalJson, partition, place }
 
 // The digest covers the canonical JSON of the entire packet, including on replay.
 // Assemble its outer containers from their encoded children without encoding each value twice.

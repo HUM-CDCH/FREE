@@ -76,8 +76,12 @@ export class Engine {
     if (revision.projectId !== projectId || new Set(sourceIds).size !== sourceIds.length ||
         (mode === 'single' && sourceIds.length !== 1) ||
         (mode === 'sample' && sourceIds.length > PILOT_BATCH_SELECTION_LIMIT)) throw Error('invalid_request')
-    if (mode === 'batch' && !revision.approved) throw Error('schema_unapproved')
     const schema = validateExecutableDefinition(revision.definition)
+    const latest = this.q.db.prepare(
+      'SELECT id FROM schema_revision WHERE extractionSchemaId=? ORDER BY revisionNumber DESC LIMIT 1',
+    ).get(revision.extractionSchemaId)
+    if (!latest || String(latest.id) !== revision.id) throw Error('stale_schema')
+    if (mode === 'batch' && !revision.approved) throw Error('schema_unapproved')
     const strategy = strategyOf(schema.recordScope)
     const current = new Map(this.library.sources(projectId).map(source => [source.id, source]))
     const batchId = mode === 'batch' || mode === 'sample' ? randomUUID() : undefined

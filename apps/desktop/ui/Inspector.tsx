@@ -792,6 +792,7 @@ export default function Inspector({
   const effectiveSourceRevisionId = activeSourceRevisionId ?? source.id
 
   const targetRevisionId = schemaRow?.id ?? schemaSummary?.latestRevisionId ?? null
+  const targetRevisionNumber = schemaRow?.revisionNumber ?? schemaSummary?.latestRevisionNumber ?? null
   const targetSchemaName = schemaSummary?.name ?? null
   const targetStabilisedAt = schemaRow?.stabilisedAt
     ?? (schemaRow?.approved ? (schemaRow.createdAt ?? '1970-01-01T00:00:00.000Z') : null)
@@ -802,6 +803,7 @@ export default function Inspector({
     projectId,
     extractionSchemaId: activeExtractionSchemaId,
     targetRevisionId,
+    targetRevisionNumber,
     targetSchemaName,
     targetStabilisedAt,
     allowSchemaSwitch: selectedSchemaId !== null,
@@ -892,8 +894,8 @@ export default function Inspector({
     setReviewRefreshKey(k => k + 1)
     refresh?.()
   }, [refresh])
-  const onCorrectionTemplateChange = useCallback((instruction: string, historyLog: ChatHistory) => {
-    void proposeTemplateChangeRef.current(instruction, historyLog)
+  const onCorrectionTemplateChange = useCallback((instruction: string, historyLog: ChatHistory, editToken?: string) => {
+    void proposeTemplateChangeRef.current(instruction, historyLog, editToken)
   }, [])
   const corrections = useResultCorrections({
     target: correctionTarget,
@@ -1056,6 +1058,8 @@ export default function Inspector({
     setSavingForRun(true)
     setActionError(null)
     try {
+      // Flush any in-flight or failed manual Review save before admitting a new run that replaces this Review.
+      await reviewFlushRef.current?.flush()
       const prepared = await schema.prepareUse()
       if (prepared.recordScope === null) {
         throw new Error('Choose one record or many in the template header before running.')
@@ -1082,6 +1086,10 @@ export default function Inspector({
     setProjectBusy(true)
     setProjectError(null)
     try {
+      // If this pilot/batch includes the currently open document, flush any pending/failed manual Review save first.
+      if (documentIds.includes(source.documentId)) {
+        await reviewFlushRef.current?.flush()
+      }
       const prepared = await schema.prepareUse()
       if (prepared.recordScope === null) {
         throw new Error('Choose one record or many before starting extraction.')

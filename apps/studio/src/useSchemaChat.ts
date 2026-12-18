@@ -32,6 +32,7 @@ export type SchemaChatTransport = {
     offer: string | null,
     direct: boolean,
     where: ChatWhere | null,
+    editToken?: string,
   ) => Promise<SchemaEditResponse>
   cancelOperation: (operationId: string) => Promise<void>
   projectChat?: ProjectChatTransport
@@ -157,7 +158,7 @@ export type SchemaChat = {
   send(text: string, offer?: ChatOffer | null, where?: ChatWhere | null, correctionTarget?: CorrectionTarget | null): Promise<void>
   /** Proposes a template change the chat decided a request to change results needs (ADR 0037): said as the
    *  assistant's, sent with the conversation before it, and proposed as it is. Its proposal offers a run with it. */
-  proposeTemplateChange(instruction: string, history: ChatHistory): Promise<void>
+  proposeTemplateChange(instruction: string, history: ChatHistory, editToken?: string): Promise<void>
   /** The pending proposal is a template change for a request to change results: applying it may run the extraction. */
   readonly proposalReruns: boolean
   /** Sends the instructions draft, or `message` from a step, before the first schema: a question is answered, a request
@@ -212,12 +213,21 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
   const [askError, setAskError] = useState<string | null>(null)
   const silentlyDroppedIdsRef = useRef(new Set<string>())
   const entryMsgByIdRef = useRef(new Map<string, ChatMsg>())
+  const entryDocByMsgRef = useRef(new WeakMap<ChatMsg, { sourceDocumentId: string; name: string }>())
+  const repairedDocMarkersRef = useRef(new Set<ChatMsg>())
   const removeInstructionRef = useRef<(id: string) => void>(() => {})
   const syncShownDocumentRef = useRef<(docId: string | null) => void>(() => {})
   const handleCommittedEntries = useCallback(
     (entries: readonly { id: string; entry: ProjectChatEntry }[]) => {
-      for (const { id } of entries) {
+      for (const { id, entry } of entries) {
         entryMsgByIdRef.current.delete(id)
+        if (entry.kind === 'document') {
+          for (const marker of repairedDocMarkersRef.current) {
+            if (marker.role === 'document' && marker.sourceDocumentId === entry.sourceDocumentId) {
+              repairedDocMarkersRef.current.delete(marker)
+            }
+          }
+        }
       }
     },
     [],
@@ -234,6 +244,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
           rejectedObjects.add(exactMsg)
           if (exactMsg.role === 'document') removedDocumentTurn = true
         }
+        if (entry.kind === 'document') removedDocumentTurn = true
         if (entry.kind === 'instruction') {
           rejectedInstructionIds.add(id)
           silentlyDroppedIdsRef.current.add(id)
@@ -247,16 +258,52 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
           : 'Remove the API key from your message before sending.'
       setAskError(errorMessage)
       setMessages((current) => {
-        const kept = current.filter((message) => {
+        const filtered = current.filter((message) => {
           if (rejectedObjects.has(message)) return false
           if (message.role === 'instruction' && rejectedInstructionIds.has(message.id)) return false
           return true
         })
-        if (removedDocumentTurn) {
-          const lastDoc = kept.findLast((message) => message.role === 'document')
-          syncShownDocumentRef.current(lastDoc?.role === 'document' ? lastDoc.sourceDocumentId : null)
+        if (!removedDocumentTurn) {
+          return [...filtered, { role: 'assistant', text: `Error: ${errorMessage}` }]
         }
-        return [...kept, { role: 'assistant', text: `Error: ${errorMessage}` }]
+        // First prune any previously repaired (not yet committed) document marker whose entries were all rejected.
+        const pruned = filtered.filter((message, index) => {
+          if (message.role !== 'document' || !repairedDocMarkersRef.current.has(message)) return true
+          for (let next = index + 1; next < filtered.length; next += 1) {
+            const candidate = filtered[next]!
+            if (candidate.role === 'document') break
+            if (entryDocByMsgRef.current.get(candidate)?.sourceDocumentId === message.sourceDocumentId) {
+              return true
+            }
+          }
+          repairedDocMarkersRef.current.delete(message)
+          return false
+        })
+        // Restore a document marker before any surviving entry whose own document marker was removed
+        // because an earlier queued group for the same document was rejected (Round 13 #8).
+        const repaired: ChatMsg[] = []
+        let activeDoc: string | null = null
+        for (const message of pruned) {
+          if (message.role === 'document') {
+            if (message.sourceDocumentId === activeDoc && repairedDocMarkersRef.current.has(message)) {
+              repairedDocMarkersRef.current.delete(message)
+              continue
+            }
+            activeDoc = message.sourceDocumentId
+            repaired.push(message)
+            continue
+          }
+          const ownDoc = entryDocByMsgRef.current.get(message)
+          if (ownDoc && ownDoc.sourceDocumentId !== activeDoc) {
+            const restored: ChatMsg = { role: 'document', sourceDocumentId: ownDoc.sourceDocumentId, name: ownDoc.name }
+            repairedDocMarkersRef.current.add(restored)
+            repaired.push(restored)
+            activeDoc = ownDoc.sourceDocumentId
+          }
+          repaired.push(message)
+        }
+        syncShownDocumentRef.current(activeDoc)
+        return [...repaired, { role: 'assistant', text: `Error: ${errorMessage}` }]
       })
     },
     [],
@@ -329,6 +376,11 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
   }, [])
   const show = useCallback(
     (said: readonly ChatMsg[], targetDocument: typeof documentRef.current = documentRef.current): ChatMsg[] => {
+      if (targetDocument) {
+        for (const msg of said) {
+          if (msg.role !== 'document') entryDocByMsgRef.current.set(msg, targetDocument)
+        }
+      }
       const turn: ChatMsg[] = targetDocument && shownDocument.current !== targetDocument.sourceDocumentId
         ? [{ role: 'document', ...targetDocument }]
         : []
@@ -454,6 +506,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
       if (clearConversation) {
         resetInstructions()
         entryMsgByIdRef.current.clear()
+        repairedDocMarkersRef.current.clear()
         setMessages([])
         setDrawerOpen(null)
       }
@@ -471,6 +524,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     restored.current = true
     shownDocument.current = null
     entryMsgByIdRef.current.clear()
+    repairedDocMarkersRef.current.clear()
   }, [clearLog, reset])
   // A wholesale replacement of the draft ends any request and proposal made on the one it replaced.
   const replacementVersion = useSyncExternalStore(schema.subscribe, () => schema.snapshot().replacementVersion)
@@ -489,7 +543,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
   async function send(
     text: string,
     offer?: ChatOffer | null,
-    direct?: { history: ChatHistory },
+    direct?: { history: ChatHistory; editToken?: string },
     where?: ChatWhere | null,
     correctionTarget?: CorrectionTarget | null,
   ) {
@@ -543,17 +597,30 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
       // The conversation goes with the message (the instructions before the first schema, then this chat), its latest
       // part where it is long.
       const activeTransport = transportRef.current
+      const editToken = direct?.editToken
       const response = activeTransport
-        ? await activeTransport.edit(
-            modelContext,
-            userMsg,
-            controller.signal,
-            operationId,
-            history,
-            offer ? offerText(offer.card) : null,
-            !!direct,
-            where ?? null,
-          )
+        ? await (editToken !== undefined
+            ? activeTransport.edit(
+                modelContext,
+                userMsg,
+                controller.signal,
+                operationId,
+                history,
+                offer ? offerText(offer.card) : null,
+                !!direct,
+                where ?? null,
+                editToken,
+              )
+            : activeTransport.edit(
+                modelContext,
+                userMsg,
+                controller.signal,
+                operationId,
+                history,
+                offer ? offerText(offer.card) : null,
+                !!direct,
+                where ?? null,
+              ))
         : await requestSchemaEdit(
             modelContext,
             userMsg,
@@ -850,7 +917,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     revealed,
     send: (text: string, offer?: ChatOffer | null, where?: ChatWhere | null, correctionTarget?: CorrectionTarget | null) =>
       send(text, offer, undefined, where, correctionTarget),
-    proposeTemplateChange: (instruction, history) => send(instruction, null, { history }),
+    proposeTemplateChange: (instruction, history, editToken) => send(instruction, null, { history, ...(editToken !== undefined ? { editToken } : {}) }),
     proposalReruns,
     ask,
     stopAsking,

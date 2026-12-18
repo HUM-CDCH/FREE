@@ -23,7 +23,7 @@ import {
 } from './project-chat.ts'
 import type { Job, Queue } from './queue.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
-import { SchemaAssistant, type CorrectableValue, type CorrectionPin, type LoadedCorrectableValue } from './schema-assistant.ts'
+import { SchemaAssistant, type CorrectableValue, type CorrectionPin, type EditPin, type LoadedCorrectableValue } from './schema-assistant.ts'
 import { SchemaImportError, previewWorkbookBase64 } from './schema-import.ts'
 import { listHttpModels, type BeforeRetry, type CodexAuthController, type CodexCatalogResult, type complete } from './transport.ts'
 
@@ -120,6 +120,7 @@ const editSchemaParams = z.strictObject({
   offer: z.string().max(CHAT_OFFER_LIMIT).nullish(),
   where: chatWhereSchema.nullish(),
   direct: z.boolean().optional(),
+  editToken: uuid.optional(),
   operationId: uuid,
 })
 const proposeCorrectionsParams = z.strictObject({
@@ -176,7 +177,15 @@ export class Workspace {
   private readonly chat: ProjectChatStore
   private readonly assistant: SchemaAssistant
   private readonly activeOps = new Map<string, AbortController>()
-  private readonly correctionPins = new Map<string, { target: Target; config: ModelConfig; expiresAt: number }>()
+  private readonly correctionPins = new Map<
+    string,
+    { target: Target; config: ModelConfig; schemaTarget?: Target; schemaConfig?: ModelConfig; codexAuthEpoch?: number; expiresAt: number }
+  >()
+  private readonly editPins = new Map<
+    string,
+    { schemaTarget?: Target; schemaConfig?: ModelConfig; codexAuthEpoch?: number; expiresAt: number }
+  >()
+  private lastCodexAuthState: string | null = null
   private readonly cancellable = new Set<Promise<unknown>>()
   private readonly pending = new Set<Promise<unknown>>()
   private closing = false
@@ -242,6 +251,7 @@ export class Workspace {
       containsActiveSecret: (text) => this.containsSensitiveAsync(text),
       containsAnySecretIn: (texts) => this.containsSensitiveInAsync(texts),
       mintCorrectionToken: (pin) => this.mintCorrectionPin(pin),
+      mintEditToken: (pin) => this.mintEditPin(pin),
       complete: send ? (cfg, req, sig, beforeRetry) => send(cfg, req, sig, undefined, beforeRetry) : undefined,
     })
     this.shutdown?.addEventListener('abort', () => this.abortActiveOps(), { once: true })
@@ -252,6 +262,22 @@ export class Workspace {
     for (const [token, entry] of this.correctionPins) {
       if (entry.expiresAt <= now) this.correctionPins.delete(token)
     }
+  }
+
+  private pruneEditPins(now = Date.now()) {
+    for (const [token, entry] of this.editPins) {
+      if (entry.expiresAt <= now) this.editPins.delete(token)
+    }
+  }
+
+  private clearPins() {
+    this.correctionPins.clear()
+    this.editPins.clear()
+  }
+
+  private onCodexAuthMutated() {
+    this.connections.bumpCodexAuthEpoch()
+    this.clearPins()
   }
 
   private mintCorrectionPin(pin: CorrectionPin): string {
@@ -266,22 +292,52 @@ export class Workspace {
     this.correctionPins.set(token, {
       target: { ...pin.target },
       config: { ...pin.config },
+      ...(pin.schemaTarget !== undefined ? { schemaTarget: { ...pin.schemaTarget } } : {}),
+      ...(pin.schemaConfig !== undefined ? { schemaConfig: { ...pin.schemaConfig } } : {}),
+      ...(pin.codexAuthEpoch !== undefined ? { codexAuthEpoch: pin.codexAuthEpoch } : {}),
       expiresAt: now + CORRECTION_PIN_TTL_MS,
     })
     return token
   }
 
-  private consumeCorrectionPin(token: string): { target: Target; config: ModelConfig } {
+  private consumeCorrectionPin(token: string) {
     const now = Date.now()
     const pin = this.correctionPins.get(token)
     this.correctionPins.delete(token)
     this.pruneCorrectionPins(now)
     if (!pin || pin.expiresAt <= now) throw Error('connection_changed')
-    return { target: pin.target, config: pin.config }
+    return pin
+  }
+
+  private mintEditPin(pin: EditPin): string {
+    const now = Date.now()
+    this.pruneEditPins(now)
+    while (this.editPins.size >= CORRECTION_PIN_MAX_ENTRIES) {
+      const oldest = this.editPins.keys().next().value
+      if (oldest === undefined) break
+      this.editPins.delete(oldest)
+    }
+    const token = randomUUID()
+    this.editPins.set(token, {
+      ...(pin.schemaTarget !== undefined ? { schemaTarget: { ...pin.schemaTarget } } : {}),
+      ...(pin.schemaConfig !== undefined ? { schemaConfig: { ...pin.schemaConfig } } : {}),
+      ...(pin.codexAuthEpoch !== undefined ? { codexAuthEpoch: pin.codexAuthEpoch } : {}),
+      expiresAt: now + CORRECTION_PIN_TTL_MS,
+    })
+    return token
+  }
+
+  private consumeEditPin(token: string) {
+    const now = Date.now()
+    const pin = this.editPins.get(token)
+    this.editPins.delete(token)
+    this.pruneEditPins(now)
+    if (!pin || pin.expiresAt <= now) throw Error('connection_changed')
+    return pin
   }
 
   private abortActiveOps() {
-    this.correctionPins.clear()
+    this.clearPins()
     for (const controller of this.activeOps.values()) controller.abort()
   }
 
@@ -751,30 +807,61 @@ export class Workspace {
         const p = schemaChatParams.parse(params)
         this.assertProject(p.projectId)
         if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
-        const expectedTargets = { chat: connections.effective('chat') }
+        const expectedTargets = { chat: connections.effective('chat'), schema: connections.effective('schema') }
+        const expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
         const currentSchema = p.currentSchema == null ? null : parseDraft(p.currentSchema)
         return this.runOperation(p.operationId, async signal => {
           if (await this.containsSecretInAssistantPayload({ text: p.message, history: p.history, offer: p.offer, definition: currentSchema })) {
             throw Error('secret_in_message')
           }
           if (signal.aborted) throw Error('cancelled')
-          return this.assistant.schemaChat({ ...p, currentSchema, expectedTargets }, signal)
+          return this.assistant.schemaChat({ ...p, currentSchema, expectedTargets, expectedCodexAuthEpoch }, signal)
         })
       }
       case 'editSchema': {
         const p = editSchemaParams.parse(params)
         this.assertProject(p.projectId)
         if (p.activeSourceRevisionId) this.assertProjectSource(p.projectId, p.activeSourceRevisionId)
+        let expectedSchemaTarget: Target | undefined
+        let expectedSchemaConfig: ModelConfig | undefined
+        let expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
+        if (p.editToken !== undefined) {
+          const pin = this.consumeEditPin(p.editToken)
+          if (!isDeepStrictEqual(connections.effective('schema'), pin.schemaTarget)) {
+            throw Error('connection_changed')
+          }
+          if (
+            pin.schemaTarget?.provider === 'codex-cli' &&
+            pin.codexAuthEpoch !== undefined &&
+            pin.codexAuthEpoch !== connections.getCodexAuthEpoch()
+          ) {
+            throw Error('connection_changed')
+          }
+          expectedSchemaTarget = pin.schemaTarget
+          expectedSchemaConfig = pin.schemaConfig
+          if (pin.codexAuthEpoch !== undefined) expectedCodexAuthEpoch = pin.codexAuthEpoch
+        } else {
+          expectedSchemaTarget = connections.effective('schema')
+        }
         const expectedTargets = p.direct
-          ? { schema: connections.effective('schema') }
-          : { chat: connections.effective('chat'), schema: connections.effective('schema') }
+          ? { schema: expectedSchemaTarget }
+          : { chat: connections.effective('chat'), schema: expectedSchemaTarget }
         const currentSchema = parseDraft(p.currentSchema)
         return this.runOperation(p.operationId, async signal => {
           if (await this.containsSecretInAssistantPayload({ text: p.instruction, history: p.history, offer: p.offer, definition: currentSchema })) {
             throw Error('secret_in_message')
           }
           if (signal.aborted) throw Error('cancelled')
-          return this.assistant.editSchema({ ...p, currentSchema, expectedTargets }, signal)
+          return this.assistant.editSchema(
+            {
+              ...p,
+              currentSchema,
+              expectedTargets,
+              ...(expectedSchemaConfig ? { expectedSchemaConfig } : {}),
+              expectedCodexAuthEpoch,
+            },
+            signal,
+          )
         })
       }
       case 'proposeCorrections': {
@@ -782,17 +869,31 @@ export class Workspace {
         this.assertProject(p.projectId)
         let expectedChatTarget: Target | undefined
         let expectedChatConfig: ModelConfig | undefined
+        let expectedSchemaTarget: Target | undefined
+        let expectedSchemaConfig: ModelConfig | undefined
+        let expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
         if (p.correctionToken !== undefined) {
           const pin = this.consumeCorrectionPin(p.correctionToken)
           if (!isDeepStrictEqual(connections.effective('chat'), pin.target)) {
             throw Error('connection_changed')
           }
+          if (
+            pin.target.provider === 'codex-cli' &&
+            pin.codexAuthEpoch !== undefined &&
+            pin.codexAuthEpoch !== connections.getCodexAuthEpoch()
+          ) {
+            throw Error('connection_changed')
+          }
           expectedChatTarget = pin.target
           expectedChatConfig = pin.config
+          expectedSchemaTarget = pin.schemaTarget
+          expectedSchemaConfig = pin.schemaConfig
+          if (pin.codexAuthEpoch !== undefined) expectedCodexAuthEpoch = pin.codexAuthEpoch
         } else {
           expectedChatTarget = connections.effective('chat')
+          expectedSchemaTarget = connections.effective('schema')
         }
-        const expectedTargets = { chat: expectedChatTarget }
+        const expectedTargets = { chat: expectedChatTarget, schema: expectedSchemaTarget }
         let job: Job
         try { job = this.q.get(p.extractionId) }
         catch { throw Error('unknown_extraction') }
@@ -807,7 +908,13 @@ export class Workspace {
           }
           if (signal.aborted) throw Error('cancelled')
           return this.assistant.proposeCorrections(
-            { ...p, expectedTargets, ...(expectedChatConfig ? { expectedChatConfig } : {}) },
+            {
+              ...p,
+              expectedTargets,
+              ...(expectedChatConfig ? { expectedChatConfig } : {}),
+              ...(expectedSchemaConfig ? { expectedSchemaConfig } : {}),
+              expectedCodexAuthEpoch,
+            },
             signal,
           )
         })
@@ -855,16 +962,31 @@ export class Workspace {
       }
       case 'codexAuthStatus':
         empty.parse(params)
-        return this.codexAuth ? this.codexAuth.status() : { state: 'not_installed' }
+        if (!this.codexAuth) return { state: 'not_installed' }
+        return this.codexAuth.status().then(status => {
+          if (
+            status.state === 'authenticated' &&
+            this.lastCodexAuthState !== null &&
+            this.lastCodexAuthState !== 'authenticated'
+          ) {
+            this.onCodexAuthMutated()
+          }
+          this.lastCodexAuthState = status.state
+          return status
+        })
       case 'codexLoginStart':
         empty.parse(params)
         if (!this.codexAuth) throw Error('provider_unavailable')
+        this.onCodexAuthMutated()
+        this.lastCodexAuthState = 'pending'
         return this.codexAuth.startLogin()
       case 'codexLoginCancel':
         empty.parse(params)
         return this.codexAuth ? this.codexAuth.cancelLogin() : { cancelled: true }
       case 'codexLogout':
         empty.parse(params)
+        this.onCodexAuthMutated()
+        this.lastCodexAuthState = 'unauthenticated'
         return this.codexAuth ? this.codexAuth.logout() : { state: 'unauthenticated' }
       case 'codexRuntimeInstall': {
         if (!this.codexRuntime) throw Error('codex_unsupported_target')
@@ -919,18 +1041,18 @@ export class Workspace {
         empty.parse(params)
         return connections.availability()
       case 'addConnection':
-        this.correctionPins.clear()
+        this.clearPins()
         return connections.add(params as Spec)
       case 'reauthorize': {
-        this.correctionPins.clear()
+        this.clearPins()
         const p = z.strictObject({ target: pinnedTarget, apiKey: z.string() }).parse(params)
         return connections.reauthorize(p.target, p.apiKey)
       }
       case 'assign':
-        this.correctionPins.clear()
+        this.clearPins()
         return connections.assign(params)
       case 'forget':
-        this.correctionPins.clear()
+        this.clearPins()
         return connections.forget(byId.parse(params).id)
       case 'probe': {
         const { id } = byId.parse(params)

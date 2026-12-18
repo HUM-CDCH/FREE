@@ -112,6 +112,7 @@ const errors: Record<string, string> = {
   schema_unapproved: 'Review the trial results and approve this template first.',
   schema_not_ready_to_stabilise: 'Complete and finalize a review on this template revision before approving it.',
   revision_conflict: 'The template changed elsewhere. Reload the latest template and try again.',
+  stale_schema: 'This template has a newer revision. Reload the latest template before starting a run.',
   extraction_schema_has_extractions: 'This template has extractions and cannot be deleted while those extractions exist.',
   merge_input_too_large: 'The document is too large to combine into one template suggestion. Try a shorter document or fewer documents.',
   model_output_truncated: 'The model response was cut off before finishing. Try a model with a larger output limit or simpler instructions.',
