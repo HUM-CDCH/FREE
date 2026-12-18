@@ -14,6 +14,7 @@ import {
   JSON_MIME_TYPE,
   payloadToBlob,
   protectFormula,
+  protectHeaders,
   XLSX_MIME_TYPE,
   type DurableBatchExportMember,
   type DurableExportFixed,
@@ -84,6 +85,48 @@ test("protectFormula guards NFKC, leading whitespace, control, and format-charac
   assert.equal(protectFormula("\uFE621"), "'\uFE621");
   assert.equal(protectFormula("normal text"), "normal text");
   assert.equal(protectFormula("a = b"), "a = b");
+});
+
+test("protectHeaders disambiguates NFKC formula-protected header collisions in CSV and XLSX exports", async () => {
+  assert.deepEqual(protectHeaders(["\uFF1Dtotal", "'\uFF1Dtotal"]), ["'\uFF1Dtotal (2)", "'\uFF1Dtotal"]);
+  assert.deepEqual(protectHeaders(["'\uFF1Dtotal", "\uFF1Dtotal"]), ["'\uFF1Dtotal", "'\uFF1Dtotal (2)"]);
+  assert.deepEqual(protectHeaders(["\uFF1Dtotal", "plain"]), ["'\uFF1Dtotal", "plain"]);
+
+  const fwField: SchemaNode = { id: "fw_total", name: "\uFF1Dtotal", type: "integer" };
+  const quotedField: SchemaNode = { id: "q_total", name: "'\uFF1Dtotal", type: "integer" };
+  const collisionFixed: DurableExportFixed = {
+    ...fixed,
+    state: {
+      ...fixed.state,
+      selection: { ordinal: 1, schemaTree: { schemaNodes: [fwField, quotedField] } },
+    },
+  };
+  const collisionValues = [saved(0, fwField, 11), saved(0, quotedField, 22)];
+
+  const csv = await buildDurableExportPayload(
+    collisionFixed,
+    collisionValues,
+    "csv",
+    DEFAULT_EXPORT_CHOICES,
+    "totals.pdf",
+    "2026-12-18T00:00:00.000Z",
+  );
+  assert.equal(new TextDecoder().decode(csv.bytes), "'\uFF1Dtotal (2),'\uFF1Dtotal\r\n11,22");
+
+  const xlsx = await buildDurableExportPayload(
+    collisionFixed,
+    collisionValues,
+    "xlsx",
+    DEFAULT_EXPORT_CHOICES,
+    "totals.pdf",
+    "2026-12-18T00:00:00.000Z",
+  );
+  const files = unzipXml(xlsx.bytes);
+  const shared = [...files["xl/sharedStrings.xml"]!.matchAll(/<t[^>]*>(.*?)<\/t>/gs)].map((m) => m[1]);
+  assert.ok(shared.includes("'\uFF1Dtotal (2)"));
+  assert.ok(shared.includes("'\uFF1Dtotal"));
+  assert.match(files["xl/worksheets/sheet1.xml"]!, /<c r="A2"[^>]*><v>11<\/v>/);
+  assert.match(files["xl/worksheets/sheet1.xml"]!, /<c r="B2"[^>]*><v>22<\/v>/);
 });
 
 test("fitExcelCell truncates past 32,000 characters with a generic FREE notice", () => {

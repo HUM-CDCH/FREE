@@ -67,8 +67,15 @@ export type DurableSelectionSaveBody = {
   expectedVersion: number
   schemaRevisionId: string
   method: unknown
+  /** Desktop saved connection ID when changing the local extraction model target. */
+  targetId?: string
   startPage?: number | null
   catalogConcurrency?: number
+}
+
+export type DurableHistoryOptions = {
+  valueId?: string
+  includeSnapshots?: boolean
 }
 
 export type DurableAdoptSelectionBody = {
@@ -120,7 +127,7 @@ export type DurableApi = {
   finalize: (extractionId: string, cut: DurableFinalizeCut) => Promise<void>
   saveSelection: (extractionId: string, body: DurableSelectionSaveBody) => Promise<void>
   adoptSelection: (extractionId: string, body: DurableAdoptSelectionBody) => Promise<void>
-  readHistory: (extractionId: string, signal?: AbortSignal) => Promise<DurableHistory>
+  readHistory: (extractionId: string, signal?: AbortSignal, options?: DurableHistoryOptions) => Promise<DurableHistory>
   readHistorySummary: (extractionId: string, signal?: AbortSignal) => Promise<DurableHistorySummary>
   readDocumentHistory: (projectContextId: string, sourceDocumentId: string, signal?: AbortSignal) => Promise<DocumentHistory>
   readValueHistory: (

@@ -2425,6 +2425,45 @@ test('v4→v5 migration creates pre-upgrade v4 backup, matches fresh v5 DDL verb
   assert.deepEqual(rowsVal.editedCells, [{ path: ['records', 0, 'rows', 1, 'year'], value: 1905 }])
   assert.equal(rowsVal.reviewRevision, 2)
 
+  // #12: Migrated v4 single-cell rows MUST be normalized into `__cells__` with explicit `approvedCells`
+  // so whole-value Undo (cell approve -> cell undo -> whole edit -> Undo) never misclassifies cell rows!
+  const migratedRowSlots = openedDb
+    .prepare('SELECT slot, decision FROM correction WHERE job=? AND valueId=? ORDER BY revision ASC')
+    .all(job.id, 'v-rows') as Array<{ slot: string; decision: string }>
+  assert.ok(migratedRowSlots.every((r) => r.slot === '__cells__'))
+  assert.ok(migratedRowSlots.every((r) => Array.isArray(JSON.parse(r.decision).approvedCells)))
+  // Undo both cells, apply a whole-value edit, then inspect durableHistory: only the whole edit lacks `approvedCells`!
+  await ws.call('durableSaveCellApproval', {
+    id: job.id,
+    valueId: 'v-rows',
+    snapshotVersion: 1,
+    expectedRevision: 2,
+    paths: [
+      ['records', 0, 'rows', 0, 'year'],
+      ['records', 0, 'rows', 1, 'year'],
+    ],
+    approved: false,
+  })
+  await ws.call('durableSaveCorrection', {
+    id: job.id,
+    valueId: 'v-rows',
+    snapshotVersion: 1,
+    expectedRevision: 3,
+    action: 'EDITED',
+    value: [{ year: 2001 }, { year: 2002 }],
+    included: true,
+    evidence: [],
+  })
+  const rowsHist = (await ws.call('durableHistory', {
+    id: job.id,
+    valueId: 'v-rows',
+    includeSnapshots: false,
+  })) as any
+  assert.deepEqual(rowsHist.snapshots, [])
+  const wholeDecisions = rowsHist.corrections.filter((c: any) => c.decision?.approvedCells === undefined)
+  assert.equal(wholeDecisions.length, 1, 'only the whole-value edit should be classified as a whole-value decision')
+  assert.equal(wholeDecisions[0].decision.action, 'EDITED')
+
   // Verify v5 auth-URL scrubbing also cleans correction.candidate and command tables.
   const authUrl = 'https://alice:secret@proxy.example.org/v1'
   openedDb

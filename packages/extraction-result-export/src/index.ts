@@ -21,6 +21,7 @@ export {
   fitExcelCell,
   fitExcelTable,
   protectFormula,
+  protectHeaders,
   validateSpreadsheetDimensions,
 } from "./safety.js";
 export {

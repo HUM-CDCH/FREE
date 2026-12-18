@@ -47,7 +47,10 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
   const selection=baseline.read.pendingSelection??baseline.read.selection
   const used=selection.method
   const resolvedMeta=(selection.resolved??{}) as { startPage?: number | null; catalogConcurrency?: number | null }
+  const selectionTarget=(selection as { target?: { id?: string; model?: string; provider?: string; baseUrl?: string } | null }).target ?? null
+  const initialTargetId=typeof selectionTarget?.id==='string'?selectionTarget.id:''
   const [schemaId,setSchemaId]=useState<string>(selection.schemaRevisionId)
+  const [targetId,setTargetId]=useState<string>(initialTargetId)
   const [startPageText,setStartPageText]=useState<string>(() => resolvedMeta.startPage != null ? String(resolvedMeta.startPage) : '')
   const [concurrencyText,setConcurrencyText]=useState<string>(() => resolvedMeta.catalogConcurrency != null ? String(resolvedMeta.catalogConcurrency) : '')
   const [listing,setListing]=useState<ExtractionModelListing|null>(null)
@@ -63,9 +66,10 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
         : {catalog:used.settings})}
     editor.initialize(config)
     setSchemaId(selection.schemaRevisionId)
+    setTargetId(initialTargetId)
     setStartPageText(resolvedMeta.startPage != null ? String(resolvedMeta.startPage) : '')
     setConcurrencyText(resolvedMeta.catalogConcurrency != null ? String(resolvedMeta.catalogConcurrency) : '')
-  },[baseline,selection.schemaRevisionId,used.models,used.settings,resolvedMeta.startPage,resolvedMeta.catalogConcurrency,attempt.strategy,editor])
+  },[baseline,selection.schemaRevisionId,initialTargetId,used.models,used.settings,resolvedMeta.startPage,resolvedMeta.catalogConcurrency,attempt.strategy,editor])
   useEffect(()=> {
     const controller=new AbortController()
     void api.readExtractionModels(controller.signal).then(next=>{if(!controller.signal.aborted)setListing(next)})
@@ -101,10 +105,14 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
     setBusy(true);setError(null)
     try {
       const method=resolvedExtractionMethod(editor.draft.extractionModels,editor.draft.extractionSettings,attempt.strategy,used.settings)
+      const effectiveTargetId=localSelectionControls && listing ? (targetId || listing.defaults.fields || '') : ''
       await api.saveSelection(attempt.extractionId,{
         expectedVersion:baseline.controlVersion,
         schemaRevisionId:schemaId,
         method,
+        ...(localSelectionControls && effectiveTargetId && effectiveTargetId !== initialTargetId
+          ? { targetId: effectiveTargetId }
+          : {}),
         ...(localSelectionControls && attempt.strategy==='CATALOG'
           ? {
               startPage:parsedStartPage.value,
@@ -124,11 +132,23 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=f
         {currentSchema&&currentSchema!==selection.schemaRevisionId&&<option value={currentSchema}>Current saved template</option>}
       </select></label>
       {editor.draft&&editor.saved&&<>
-        {showModelPickers && (['fields','reasoning'] as const).map(role=><label key={role} className="block text-secondary">{role==='fields'?'Field values model':'Reasoning model'}
+        {showModelPickers && (localSelectionControls && listing !== null ? (
+          <label className="block text-secondary">Extraction model
+            <ListingPicker ariaLabel="Extraction model" group="Saved model connections" value={targetId}
+              defaultKey={listing.defaults.fields}
+              choices={[
+                ...listing.models.map(model=>({key:model.key,name:model.repo,serving:model.serving})),
+                ...(initialTargetId && !listing.models.some(model=>model.key===initialTargetId)
+                  ? [{key:initialTargetId,name:selectionTarget?.model?`${selectionTarget.model} (current run)`:initialTargetId,serving:true}]
+                  : []),
+              ]}
+              unserved="Unavailable" onChange={(key:string)=>setTargetId(key)}/>
+          </label>
+        ) : (['fields','reasoning'] as const).map(role=><label key={role} className="block text-secondary">{role==='fields'?'Field values model':'Reasoning model'}
           <ListingPicker ariaLabel={role==='fields'?'Field values model':'Reasoning model'} group="Models this deployment runs" value={editor.draft!.extractionModels[role]??''}
             defaultKey={listing?.defaults[role]} choices={listing?.models.filter(model=>model.roles.includes(role)).map(model=>({key:model.key,name:model.repo,serving:model.serving}))??null}
             unserved="Not serving" onChange={(key:string)=>editor.setExtractionModel(role,key)}/>
-        </label>)}
+        </label>))}
         {localSelectionControls && attempt.strategy==='CATALOG' && (
           <div className="grid gap-2 sm:grid-cols-2">
             <label className="block text-secondary">

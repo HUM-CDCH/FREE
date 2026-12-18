@@ -28,6 +28,7 @@ export type DisplayedCutInfo = {
   snapshotVersion: number
   feedbackVersion: number
   readOnly: boolean
+  historical?: boolean
 }
 
 export type ProposedCorrections = {
@@ -64,6 +65,8 @@ type Props = {
   /** Shared cell drafts map; created internally when omitted. */
   drafts?: CellDrafts
   initialCut?: SavedReviewCut | null
+  /** Explicit mount nonce bumped only when the host navigates to a new cut/live target (not when Results clears its own cut). */
+  cutNonce?: number
   parsedDocument?: ParsedDocument | null
   documentRevisionId?: string
   currentSchema?: CurrentResultSchema | null
@@ -109,6 +112,7 @@ export default function Review({
   reader,
   drafts,
   initialCut = null,
+  cutNonce,
   parsedDocument = null,
   documentRevisionId,
   currentSchema = null,
@@ -167,7 +171,9 @@ export default function Review({
     void effectiveReader?.refresh()
   }, [job.id, job.version, job.state, job.intent, job.reviewed, effectiveReader])
 
-  const cutKey = `${job.id}:${initialCut ? `${initialCut.snapshotVersion}:${initialCut.feedbackVersion}` : 'live'}`
+  const cutKey = cutNonce !== undefined
+    ? `${job.id}:${cutNonce}`
+    : `${job.id}:${initialCut ? `${initialCut.snapshotVersion}:${initialCut.feedbackVersion}` : 'live'}`
 
   return (
     <div data-results-panel className="flex h-full min-h-0 flex-col">

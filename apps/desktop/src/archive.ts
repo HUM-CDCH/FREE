@@ -5,12 +5,13 @@ import {
 } from 'node:fs'
 import { basename, dirname, isAbsolute, join, parse, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { durableValueSchema, type DurableValue } from 'extraction/durable-contract'
+import { durableValueSchema, type DurableValue, type ResultPath } from 'extraction/durable-contract'
 import { schemaPathNames, type SavedSchemaDefinition, type SchemaNode } from 'extraction/schema'
+import { tableCellReview, type CellEdit } from 'extraction/table-cell-review'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords.ts'
 import { connectionKeyringAccount, containsAuthUrl, ddl as connections, decodeAsciiEscapesForAuthCheck } from './connections.ts'
 import { parseDraft } from './definition.ts'
-import { computeCutDigestFromDb } from './durable-helpers.ts'
+import { CELLS_SLOT, computeCutDigestFromDb, legacyValueDigest } from './durable-helpers.ts'
 import {
   extractionSchemaDdl, flush, isDocumentName, schemaRevisionDdl, tables as library, verify,
 } from './library.ts'
@@ -1280,6 +1281,33 @@ function scrubArchiveAuthUrls(
               if (Array.isArray(dec.path) && scrubPathSegmentsScoped(dec.path, resultPathStartIndex(dec.path), vRenames, jRenames, [])) {
                 decChanged = true
               }
+              if (Array.isArray(dec.approvedCells)) {
+                for (const cellPath of dec.approvedCells) {
+                  if (Array.isArray(cellPath) && scrubPathSegmentsScoped(cellPath, resultPathStartIndex(cellPath), vRenames, jRenames, [])) {
+                    decChanged = true
+                  }
+                }
+              }
+              if (Array.isArray(dec.editedCells)) {
+                for (const edit of dec.editedCells) {
+                  if (edit && typeof edit === 'object' && !Array.isArray(edit)) {
+                    const e = edit as Record<string, unknown>
+                    if (Array.isArray(e.path) && scrubPathSegmentsScoped(e.path, resultPathStartIndex(e.path), vRenames, jRenames, [])) {
+                      decChanged = true
+                    }
+                    if (Object.hasOwn(e, 'value')) {
+                      const pathStrings = Array.isArray(e.path)
+                        ? e.path.slice(resultPathStartIndex(e.path)).filter((s): s is string => typeof s === 'string')
+                        : []
+                      const editValRes = scrubScopedValueAuthUrls(e.value, vRenames, jRenames, pathStrings)
+                      if (editValRes.changed) {
+                        e.value = editValRes.value
+                        decChanged = true
+                      }
+                    }
+                  }
+                }
+              }
               if (Array.isArray(dec.choices)) {
                 for (const choice of dec.choices) {
                   if (choice && typeof choice === 'object' && !Array.isArray(choice)) {
@@ -1740,35 +1768,15 @@ function upgradeQueueAndReviewsToV5(db: DatabaseSync, now: string): void {
 
     if (hasReviews) {
       db.exec(reviews)
-      const insertCorr = db.prepare(`INSERT INTO correction(
-        project,revision,id,job,version,valueId,valueRevision,slot,digest,decision,included,candidate,createdAt
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,?)`)
-      const valRevByKey = new Map<string, number>()
-      const corrections = db.prepare('SELECT * FROM temp._mig_correction ORDER BY revision ASC, _rowid ASC').all()
-      for (let i = 0; i < corrections.length; i++) {
-        const r = corrections[i]!
-        const key = `${String(r.job)}\0${String(r.valueId)}`
-        const valRev = (valRevByKey.get(key) ?? 0) + 1
-        valRevByKey.set(key, valRev)
-        let included = 0
-        if (String(r.slot) === '[]') {
-          try {
-            const parsed = JSON.parse(String(r.decision)) as { action?: unknown; included?: unknown }
-            if (parsed.action === 'EDITED' && parsed.included !== false) included = 1
-          } catch { /* ignore */ }
-        }
-        insertCorr.run(
-          r.project, r.revision, randomUUID(), r.job, r.version, r.valueId, valRev,
-          r.slot, r.digest, r.decision, included, ts(i),
-        )
-      }
-
-      const insertFin = db.prepare(
-        'INSERT INTO finalization(job,version,revision,id,decisionDigest,createdAt) VALUES(?,?,?,?,?,?)',
-      )
+      const valuesCache = new Map<string, Map<string, DurableValue> | undefined>()
       const loadValuesAt = (jobId: string, ver: number): Map<string, DurableValue> | undefined => {
+        const cacheKey = `${jobId}\0${ver}`
+        if (valuesCache.has(cacheKey)) return valuesCache.get(cacheKey)
         const cp = db.prepare('SELECT header FROM checkpoint WHERE job=? AND version=?').get(jobId, ver)
-        if (!cp) return undefined
+        if (!cp) {
+          valuesCache.set(cacheKey, undefined)
+          return undefined
+        }
         try {
           const packet = JSON.parse(String(cp.header)) as Record<string, unknown>
           for (const part of db
@@ -1777,13 +1785,108 @@ function upgradeQueueAndReviewsToV5(db: DatabaseSync, now: string): void {
             place(packet, JSON.parse(String(part.path)), JSON.parse(String(part.body)))
           }
           const rawVals = (packet.snapshot as { values?: unknown } | undefined)?.values
-          if (!Array.isArray(rawVals)) return undefined
+          if (!Array.isArray(rawVals)) {
+            valuesCache.set(cacheKey, undefined)
+            return undefined
+          }
           const parsed = durableValueSchema.array().safeParse(rawVals)
-          return parsed.success ? new Map(parsed.data.map(v => [v.id, v])) : undefined
+          const map = parsed.success ? new Map(parsed.data.map(v => [v.id, v])) : undefined
+          valuesCache.set(cacheKey, map)
+          return map
         } catch {
+          valuesCache.set(cacheKey, undefined)
           return undefined
         }
       }
+
+      const insertCorr = db.prepare(`INSERT INTO correction(
+        project,revision,id,job,version,valueId,valueRevision,slot,digest,decision,included,candidate,createdAt
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,?)`)
+      const valRevByKey = new Map<string, number>()
+      // Fold legacy v4 single-cell rows into canonical v5 `__cells__` snapshots with explicit `approvedCells`
+      // so Studio whole-value Undo never misclassifies migrated cell decisions as whole-value rows (#12).
+      const cellStateByCut = new Map<string, { approved: Map<string, ResultPath>; edited: Map<string, CellEdit> }>()
+      const corrections = db.prepare('SELECT * FROM temp._mig_correction ORDER BY revision ASC, _rowid ASC').all()
+      for (let i = 0; i < corrections.length; i++) {
+        const r = corrections[i]!
+        const jobId = String(r.job)
+        const ver = Number(r.version)
+        const valueId = String(r.valueId)
+        const rawSlot = String(r.slot)
+        const key = `${jobId}\0${valueId}`
+        const cutKey = `${jobId}\0${ver}\0${valueId}`
+        const valRev = (valRevByKey.get(key) ?? 0) + 1
+        valRevByKey.set(key, valRev)
+        let included = 0
+        let outSlot = rawSlot
+        let outDecision = String(r.decision)
+        if (rawSlot === '[]') {
+          try {
+            const parsed = JSON.parse(outDecision) as { action?: unknown; included?: unknown }
+            if (parsed.action === 'EDITED' && parsed.included !== false) included = 1
+            if (parsed.action !== 'APPROVED') cellStateByCut.delete(cutKey)
+          } catch { /* ignore */ }
+        } else if (rawSlot !== CELLS_SLOT) {
+          outSlot = CELLS_SLOT
+          try {
+            const parsed = JSON.parse(outDecision) as {
+              action?: string
+              path?: ResultPath
+              value?: CellEdit['value']
+            }
+            const value = loadValuesAt(jobId, ver)?.get(valueId)
+            const matchesValue = value !== undefined && String(r.digest) === legacyValueDigest(value)
+            if (matchesValue && value) {
+              let state = cellStateByCut.get(cutKey)
+              if (!state) {
+                state = { approved: new Map(), edited: new Map() }
+                cellStateByCut.set(cutKey, state)
+              }
+              const fullPath: ResultPath = [...value.path, ...(JSON.parse(rawSlot) as ResultPath)]
+              if (parsed.action === 'PENDING') {
+                state.approved.delete(rawSlot)
+                state.edited.delete(rawSlot)
+              } else if (parsed.action === 'APPROVED') {
+                state.edited.delete(rawSlot)
+                state.approved.set(rawSlot, fullPath)
+              } else if (parsed.action === 'EDITED' && parsed.value !== undefined) {
+                state.approved.delete(rawSlot)
+                state.edited.set(rawSlot, { path: fullPath, value: parsed.value })
+              }
+              const approvedCells = [...state.approved.values()]
+              const editedCells = [...state.edited.values()]
+              const cells = tableCellReview(value)
+              const complete = cells.wholeValue && approvedCells.length + editedCells.length === cells.paths.length
+              outDecision = JSON.stringify({
+                action: complete ? 'APPROVED' : 'PENDING',
+                approvedCells,
+                ...(editedCells.length ? { editedCells } : {}),
+                evidence: [],
+                included: false,
+              })
+            } else {
+              // Historical cell row whose snapshot value no longer matches: still mark `approvedCells`
+              // so Undo classifies it as a cell decision, never a whole-value decision.
+              outDecision = JSON.stringify({
+                ...parsed,
+                approvedCells: [],
+                evidence: [],
+                included: false,
+              })
+            }
+          } catch {
+            outDecision = JSON.stringify({ action: 'PENDING', approvedCells: [], evidence: [], included: false })
+          }
+        }
+        insertCorr.run(
+          r.project, r.revision, randomUUID(), jobId, ver, valueId, valRev,
+          outSlot, r.digest, outDecision, included, ts(i),
+        )
+      }
+
+      const insertFin = db.prepare(
+        'INSERT INTO finalization(job,version,revision,id,decisionDigest,createdAt) VALUES(?,?,?,?,?,?)',
+      )
       const fins = db.prepare('SELECT * FROM temp._mig_finalization ORDER BY _rowid ASC').all()
       for (let i = 0; i < fins.length; i++) {
         const r = fins[i]!

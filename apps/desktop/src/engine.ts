@@ -1,8 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { PILOT_BATCH_SELECTION_LIMIT } from 'extraction/batch'
-import { parseSavedSchemaDefinition, strategyOf } from 'extraction/schema'
-import { activeSettings } from 'extraction/extraction-method'
+import { isRecord, parseSavedSchemaDefinition, strategyOf } from 'extraction/schema'
+import {
+  activeSettings,
+  articleSettingsIssues,
+  articleSettingsSchema,
+  canonicalArticle,
+  canonicalUnified,
+  sourceBatchReading,
+  unifiedCatalogSettingsSchema,
+} from 'extraction/extraction-method'
 import { validateExecutableDefinition } from './definition.ts'
 import type { LiveProgress } from './durable.ts'
 import { fingerprint } from './queue.ts'
@@ -41,25 +49,103 @@ function options(strategy: 'ARTICLE' | 'CATALOG', startPage?: number | null) {
   }
 }
 
-/** Accept current Desktop admissions and historical Desktop pins (Catalog v12, Article without batches_version, plus display-only start_page). */
+/** Accept current Desktop admissions, validated advanced method overrides, and historical pins (Catalog v12/v13, Article full source_spans batches, plus display-only start_page). */
 export function supportedOptions(strategy: 'ARTICLE' | 'CATALOG', candidate: unknown): boolean {
   if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return false
   const record = candidate as Record<string, unknown>
-  let normalized: unknown = candidate
+  let normalized: Record<string, unknown> = record
   if (Object.hasOwn(record, 'start_page')) {
     const sp = record.start_page
     if (typeof sp !== 'number' || !Number.isSafeInteger(sp) || sp < 1) return false
     const { start_page: _sp, ...rest } = record
     normalized = rest
   }
-  const current = options(strategy)
-  if (isDeepStrictEqual(normalized, current)) return true
+  const keys = Object.keys(normalized)
   if (strategy === 'CATALOG') {
-    const unified = (current as { unified: Record<string, unknown> }).unified
-    return isDeepStrictEqual(normalized, { ...current, unified: { ...unified, entry_version: 12 } })
+    if (keys.length !== 2 || normalized.strategy !== 'catalog' || !Object.hasOwn(normalized, 'unified')) {
+      return false
+    }
+    const parsed = unifiedCatalogSettingsSchema.safeParse(normalized.unified)
+    if (!parsed.success) return false
+    return parsed.data.entry_version === 13 || parsed.data.entry_version === 12
   }
-  const { batches_version: _, ...legacyArticle } = (current as { article: Record<string, unknown> }).article
-  return isDeepStrictEqual(normalized, { ...current, article: legacyArticle })
+  if (keys.length !== 2 || normalized.strategy !== 'article' || !Object.hasOwn(normalized, 'article')) {
+    return false
+  }
+  const parsed = articleSettingsSchema.safeParse(normalized.article)
+  if (!parsed.success || articleSettingsIssues(parsed.data).length > 0) return false
+  const art = parsed.data
+  return (
+    sourceBatchReading(art) === 'source_spans' &&
+    art.reading === 'source_spans' &&
+    art.document_overflow === 'batches' &&
+    (art.batches_version === undefined || art.batches_version === 2)
+  )
+}
+
+function buildValidatedOptions(
+  strategy: 'ARTICLE' | 'CATALOG',
+  existingOptions: unknown,
+  methodSettings: unknown,
+  startPage: number | null,
+): Record<string, unknown> {
+  let base: Record<string, unknown>
+  if (methodSettings === undefined) {
+    if (isRecord(existingOptions)) {
+      const { start_page: _oldSp, ...rest } = existingOptions
+      base = supportedOptions(strategy, rest) ? rest : options(strategy)
+    } else {
+      base = options(strategy)
+    }
+  } else {
+    if (!isRecord(methodSettings)) throw Error('selection_invalid')
+    const hasStrategyKey = Object.hasOwn(methodSettings, 'unified') || Object.hasOwn(methodSettings, 'article')
+    if (!hasStrategyKey) {
+      // Allow lightweight callers that only supply local start_page / catalogConcurrency in method.settings.
+      const unknownKeys = Object.keys(methodSettings).filter(
+        k => k !== 'start_page' && k !== 'catalogConcurrency',
+      )
+      if (unknownKeys.length > 0) throw Error('selection_invalid')
+      if (isRecord(existingOptions)) {
+        const { start_page: _oldSp, ...rest } = existingOptions
+        base = supportedOptions(strategy, rest) ? rest : options(strategy)
+      } else {
+        base = options(strategy)
+      }
+    } else if (strategy === 'CATALOG') {
+      if (!isRecord(methodSettings.unified)) throw Error('selection_invalid')
+      const rawUnified = methodSettings.unified
+      const parsed = unifiedCatalogSettingsSchema.safeParse({
+        ...rawUnified,
+        entry_version: rawUnified.entry_version ?? 13,
+      })
+      if (!parsed.success) throw Error('selection_invalid')
+      base = { strategy: 'catalog', unified: canonicalUnified(parsed.data) }
+    } else {
+      if (!isRecord(methodSettings.article)) throw Error('selection_invalid')
+      const parsed = articleSettingsSchema.safeParse(methodSettings.article)
+      if (!parsed.success || articleSettingsIssues(parsed.data).length > 0) {
+        throw Error('selection_invalid')
+      }
+      const art = parsed.data
+      const reading = art.reading ?? sourceBatchReading(art)
+      base = {
+        strategy: 'article',
+        article: canonicalArticle({
+          ...art,
+          reading,
+          document_overflow: art.document_overflow ?? 'batches',
+          batches_version: art.batches_version ?? (reading === 'source_spans' ? 2 : undefined),
+        }),
+      }
+    }
+  }
+  const finalOptions: Record<string, unknown> = {
+    ...base,
+    ...(startPage !== null ? { start_page: startPage } : {}),
+  }
+  if (!supportedOptions(strategy, finalOptions)) throw Error('selection_invalid')
+  return finalOptions
 }
 
 export class Engine {
@@ -246,6 +332,7 @@ export class Engine {
       expectedVersion: number
       schemaRevisionId: string
       target?: Target
+      methodSettings?: unknown
       startPage?: number | null
       catalogConcurrency?: number
     },
@@ -278,6 +365,7 @@ export class Engine {
       strategy === 'CATALOG'
         ? (input.catalogConcurrency ?? (Number(existing.inputs.catalogConcurrency) || 1))
         : 1
+    const nextOptions = buildValidatedOptions(strategy, existing.inputs.options, input.methodSettings, nextStartPage)
     const nextInputs = {
       ...existing.inputs,
       schemaRevisionId: revision.id,
@@ -285,7 +373,7 @@ export class Engine {
       selectionId: randomUUID(),
       target: effectiveTarget,
       model: effectiveTarget.model,
-      options: options(strategy, nextStartPage),
+      options: nextOptions,
       catalogConcurrency: nextConcurrency,
       replayKeyVersion: 2,
       ...(nextStartPage !== null ? { startPage: nextStartPage } : {}),

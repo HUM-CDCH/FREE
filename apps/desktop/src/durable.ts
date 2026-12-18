@@ -1,10 +1,11 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   durableCellApprovalSchema,
   durableCorrectionSchema,
   durableValueSchema,
   plannedRecords,
   type DurableValue,
+  type ResultPath,
   type SourceRange,
 } from 'extraction/durable-contract'
 import { isRecord, parseSavedSchemaDefinition, type RecordScope, type SchemaNode } from 'extraction/schema'
@@ -31,7 +32,7 @@ import {
   sha256Canonical,
 } from './durable-helpers.ts'
 import { displayName } from './library.ts'
-import { type Job, type Queue, type SelectionRow } from './queue.ts'
+import { canonicalJson, type Job, type Queue, type SelectionRow } from './queue.ts'
 import { buildCandidate, type Decision } from './reviews.ts'
 
 export const DOCUMENT_HISTORY_LIMIT = 100
@@ -115,6 +116,26 @@ function formatCorrectionForClient(row: StoredCorrectionRow, value?: DurableValu
     value && row.candidate && row.decision.action === 'EDITED'
       ? adaptedCorrection(row.candidate.node, value.node, row.decision.value)
       : row.decision.value
+  // Omit bulky `candidate.sourceContext` (which can hold full document Markdown) from page/history IPC
+  // payloads so large batches of decisions never trip the 150 MiB frame cap (#10).
+  const candidate = row.candidate
+    ? {
+        id: row.candidate.id,
+        fieldId: row.candidate.fieldId,
+        meaning: row.candidate.meaning,
+        node: row.candidate.node,
+        modelDigest: row.candidate.modelDigest,
+        value: row.candidate.value,
+        grounded: row.candidate.grounded,
+      }
+    : undefined
+  // Defense-in-depth (#12): any non-whole-value row always carries `approvedCells` so Studio Undo
+  // never misclassifies legacy migrated cell rows as whole-value decisions.
+  const decision = {
+    ...row.decision,
+    ...(row.slot !== '[]' && row.decision.approvedCells === undefined ? { approvedCells: [] as ResultPath[] } : {}),
+    ...(row.decision.action === 'EDITED' ? { value: adapted } : {}),
+  }
   return {
     id: row.id,
     projectId: row.projectId,
@@ -126,11 +147,8 @@ function formatCorrectionForClient(row: StoredCorrectionRow, value?: DurableValu
     selectionId: row.selectionId,
     included: row.included,
     createdAt: row.createdAt,
-    decision: {
-      ...row.decision,
-      ...(row.decision.action === 'EDITED' ? { value: adapted } : {}),
-    },
-    ...(row.candidate ? { candidate: row.candidate } : {}),
+    decision,
+    ...(candidate ? { candidate } : {}),
   }
 }
 
@@ -154,9 +172,16 @@ function formatSelection(row: SelectionRow) {
       : typeof options.start_page === 'number'
         ? options.start_page
         : null
+  const methodSettings =
+    'unified' in options && isRecord(options.unified)
+      ? { unified: options.unified }
+      : 'article' in options && isRecord(options.article)
+        ? { article: options.article }
+        : options
+  const modelKey = typeof target?.id === 'string' && target.id ? target.id : inputs.model
   const method = {
-    models: inputs.model ? { fields: inputs.model, reasoning: inputs.model } : null,
-    settings: options,
+    models: modelKey ? { fields: modelKey, reasoning: modelKey } : null,
+    settings: methodSettings,
   }
   const resolved = {
     protocol: 1,
@@ -584,6 +609,7 @@ export class DurableStore {
     valueId: string,
     raw: unknown,
     sourceContext?: Record<string, unknown>,
+    options?: { omitCandidate?: boolean },
   ) {
     const parsed = durableCorrectionSchema.safeParse(raw)
     if (!parsed.success) throw Error('invalid_edit')
@@ -616,8 +642,11 @@ export class DurableStore {
       const corrId = randomUUID()
       const nextValueRev = currentValueRev + 1
       const nextFeedback = this.projectFeedbackVersion(head.inputs.projectId) + 1
-      const included = input.included && input.action === 'EDITED'
-      const candidate = buildCandidate(corrId, value, decision, head.inputs.sourceRevisionId, sourceContext)
+      const omitCandidate = options?.omitCandidate === true
+      const included = !omitCandidate && input.included && input.action === 'EDITED'
+      const candidate = omitCandidate
+        ? null
+        : buildCandidate(corrId, value, decision, head.inputs.sourceRevisionId, sourceContext)
       const now = new Date().toISOString()
       this.q.db
         .prepare(
@@ -637,14 +666,14 @@ export class DurableStore {
           legacyValueDigest(value),
           JSON.stringify(decision),
           included ? 1 : 0,
-          JSON.stringify(candidate),
+          candidate ? JSON.stringify(candidate) : null,
           now,
         )
       return { id: corrId, revision: nextValueRev, feedbackVersion: nextFeedback, included }
     })
   }
 
-  saveCellApproval(id: string, valueId: string, raw: unknown) {
+  saveCellApproval(id: string, valueId: string, raw: unknown, options?: { omitCandidate?: boolean }) {
     const parsed = durableCellApprovalSchema.safeParse(raw)
     if (!parsed.success) throw Error('invalid_edit')
     const input = parsed.data
@@ -725,7 +754,9 @@ export class DurableStore {
       const corrId = randomUUID()
       const nextValueRev = currentValueRev + 1
       const nextFeedback = baseFeedback + 1
-      const candidate = buildCandidate(corrId, value, decision, head.inputs.sourceRevisionId)
+      const candidate = options?.omitCandidate
+        ? null
+        : buildCandidate(corrId, value, decision, head.inputs.sourceRevisionId)
       const now = new Date().toISOString()
       this.q.db
         .prepare(
@@ -745,7 +776,7 @@ export class DurableStore {
           legacyValueDigest(value),
           JSON.stringify(decision),
           0,
-          JSON.stringify(candidate),
+          candidate ? JSON.stringify(candidate) : null,
           now,
         )
 
@@ -917,25 +948,30 @@ export class DurableStore {
     }
   }
 
-  history(id: string) {
+  history(id: string, options?: { valueId?: string; includeSnapshots?: boolean }) {
     const summary = this.historySummary(id)
     const head = this.q.get(id)
+    const includeSnapshots = options?.includeSnapshots !== false
     const checkpoints = this.q.checkpoints(id)
-    const snapshots = checkpoints.map(cp => {
-      const packet = this.q.latest(id, cp.version)
-      return {
-        id: `${id}:v${cp.version}`,
-        extractionId: id,
-        version: cp.version,
-        selectionId: cp.selection,
-        values: packet?.snapshot.values ?? [],
-        coverage: packet?.snapshot.coverage ?? null,
-        createdAt: cp.createdAt,
-      }
-    })
-    const corrections = this.loadCorrectionsUpTo(id, this.projectFeedbackVersion(head.inputs.projectId)).map(row =>
-      formatCorrectionForClient(row),
-    )
+    const snapshots = includeSnapshots
+      ? checkpoints.map(cp => {
+          const packet = this.q.latest(id, cp.version)
+          return {
+            id: `${id}:v${cp.version}`,
+            extractionId: id,
+            version: cp.version,
+            selectionId: cp.selection,
+            values: packet?.snapshot.values ?? [],
+            coverage: packet?.snapshot.coverage ?? null,
+            createdAt: cp.createdAt,
+          }
+        })
+      : []
+    const corrections = this.loadCorrectionsUpTo(
+      id,
+      this.projectFeedbackVersion(head.inputs.projectId),
+      options?.valueId,
+    ).map(row => formatCorrectionForClient(row))
     const attemptsSeen = new Map<string, { id: string; selectionId: string; fence: number; createdAt: string }>()
     let fence = 1
     for (const cp of checkpoints) {
@@ -948,21 +984,75 @@ export class DurableStore {
         })
       }
     }
-    const calls = this.q.db
-      .prepare('SELECT id,attempt,answered FROM call WHERE job=? ORDER BY rowid ASC')
-      .all(id)
-      .map(row => ({
-        id: String(row.id),
-        attemptId: String(row.attempt),
-        answered: row.answered === 1,
-      }))
+    const captures: Array<Record<string, unknown>> = []
+    if (includeSnapshots) {
+      // Derive saved-output call audit records from committed checkpoint answers (#20) so answered calls
+      // carry a real `outputDigest` and display "Saved output" in Technical History, while unanswered calls
+      // display "No saved output".
+      const latestPerSelection = this.q.db
+        .prepare(
+          `SELECT max(version) AS ver, selection, attempt FROM checkpoint
+           WHERE job=? GROUP BY selection ORDER BY ver ASC`,
+        )
+        .all(id)
+      const seenKeys = new Set<string>()
+      for (const row of latestPerSelection) {
+        const packet = this.q.latest(id, Number(row.ver))
+        if (!packet) continue
+        const selectionId = String(row.selection)
+        const attemptId = String(row.attempt)
+        for (const [unitKey, answer] of Object.entries(packet.answers)) {
+          if (seenKeys.has(unitKey)) continue
+          seenKeys.add(unitKey)
+          const outputDigest = createHash('sha256')
+            .update(answer.text ? answer.text : canonicalJson(answer))
+            .digest('hex')
+          captures.push({
+            id: unitKey,
+            attemptId,
+            selectionId,
+            answered: true,
+            invoked: true,
+            descriptor: { stage: answer.finish === 'length' ? 'truncated' : 'extraction' },
+            inputDigest: unitKey,
+            outputDigest,
+            output: {
+              inputTokens: answer.inputTokens,
+              outputTokens: answer.outputTokens,
+              ...(answer.finish ? { finish: answer.finish } : {}),
+            },
+          })
+        }
+      }
+      const attemptSelection = new Map<string, string>()
+      for (const cp of checkpoints) attemptSelection.set(cp.attempt, cp.selection)
+      const callRows = this.q.db
+        .prepare('SELECT id,attempt,answered FROM call WHERE job=? ORDER BY rowid ASC')
+        .all(id)
+      for (const row of callRows) {
+        const answered = row.answered === 1
+        if (answered && seenKeys.size > 0) continue
+        const attemptId = String(row.attempt)
+        captures.push({
+          id: String(row.id),
+          attemptId,
+          selectionId: attemptSelection.get(attemptId) ?? head.inputs.selectionId,
+          answered,
+          invoked: !answered,
+          descriptor: { stage: 'extraction' },
+          inputDigest: null,
+          outputDigest: null,
+          output: null,
+        })
+      }
+    }
     return {
       ...summary,
       capturedAt: new Date().toISOString(),
       snapshots,
       corrections,
       plans: [] as unknown[],
-      captures: calls,
+      captures,
       failedCalls: [] as unknown[],
       attempts: [...attemptsSeen.values()],
     }
@@ -1275,6 +1365,7 @@ export class DurableStore {
     if (!selected) throw Error('unknown_extraction')
     const decision = selected.decision as Decision
     const candidate = selected.candidate as StoredCandidate | null
+    if (input.included && !candidate) throw Error('invalid_edit')
     let preservedContext: Record<string, unknown> | undefined
     if (candidate?.sourceContext) {
       try {
@@ -1296,6 +1387,7 @@ export class DurableStore {
         included: input.included,
       },
       preservedContext,
+      { omitCandidate: !candidate },
     )
   }
 

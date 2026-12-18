@@ -52,10 +52,18 @@ async function setupWorkspace(t: Parameters<Parameters<typeof test>[1]>[0], opts
   const engine = new Engine(
     q,
     lib,
-    async () => ({
-      finished: new Promise<void>(() => {}),
-      control() {},
-    }),
+    async () => {
+      let release!: () => void
+      const finished = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      return {
+        finished,
+        control(intent: 'PAUSE' | 'STOP') {
+          if (intent === 'STOP') release()
+        },
+      }
+    },
     () => connections.getCodexAuthEpoch(),
     (target) => connections.snapshotConfig(target),
   )
@@ -1135,4 +1143,556 @@ test('real parsedDocument IPC (by sourceRevisionId & extractionId), allowIncompl
   assert.equal(liveHead.records[0].segment, 'p1_s0')
   assert.equal(liveHead.records[0].entryOrdinal, 0)
   engine.setLiveProgress(catJobId, undefined)
+})
+
+test('P2 Round 1 fixes #3, #8, #9, #10, #11, #20: legacy resume pendingSelection guard, sourceContext secret screening, evidence anchor validation, compact page/history, and call outputDigest', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'free-p2-r1-sec-'))
+  const root = join(dir, 'private')
+  mkdirSync(root, { recursive: true })
+  const db = new DatabaseSync(join(root, 'archive.sqlite'))
+  migrate(db)
+  const q = new Queue(db)
+  const pdfFile = join(dir, 'OAuth Doc.pdf')
+  writeFileSync(pdfFile, Buffer.from('%PDF-1.6\noauth doc bytes\n%%EOF'))
+  const sha = (v: string | Buffer) => createHash('sha256').update(v).digest('hex')
+
+  const makeRichParse = (page1Text: string) => async (input: string, run: string) => {
+    const bytes = readFileSync(input)
+    const result = join(run, 'result')
+    const generation = randomUUID()
+    mkdirSync(join(result, 'pages'), { recursive: true })
+    const p1Body = JSON.stringify({
+      generation,
+      page: 1,
+      complete: true,
+      warnings: [],
+      markdown: page1Text,
+      size_pt: [612, 792],
+      units: [],
+      segments: [
+        {
+          text: page1Text,
+          html: null,
+          label: 'Text',
+          status: 'ok',
+          crop: null,
+          bbox_pt: [10, 20, 300, 50],
+          extent: 'block',
+        },
+      ],
+    })
+    writeFileSync(join(result, 'pages', '1.json'), p1Body)
+    const h1 = sha(p1Body)
+    const digest = sha(`{"pages":{"1":${JSON.stringify(h1)}}}`)
+    writeFileSync(
+      join(result, 'result.json'),
+      JSON.stringify({
+        result_version: 5,
+        generation,
+        digest,
+        source_name: 'OAuth Doc.pdf',
+        status: 'success',
+        incomplete: null,
+        started: '2026-01-01T00:00:00.000Z',
+        seconds: 1,
+        page_count: 1,
+        pages: { 1: { sha256: h1, complete: true } },
+        recipe: { source_sha256: sha(bytes), transcriber: 'native' },
+      }),
+    )
+    return { generation, digest, incompletePages: [], layout: { model: 'layout', device: 'cpu' }, ocr: null }
+  }
+
+  const oauthText = 'Visit https://auth.openai.com/oauth/authorize?code=secret123 for login'
+  const lib = new Library(q, root, makeRichParse(oauthText))
+  t.after(() => {
+    if (db.isOpen) db.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const connections = new Connections(q, root)
+  const reviews = new Reviews(q)
+  const engine = new Engine(q, lib, async () => ({ finished: new Promise<void>(() => {}), control() {} }))
+  const ws = new Workspace(q, lib, connections, engine, reviews, async () => {}, render, async () => ({ ready: true }))
+  const project = lib.create('P2 R1 Security')
+  const source = await lib.importPDF(project.id, pdfFile)
+  const target = await connections.add({ provider: 'openai', model: 'gpt-4.1-mini', apiKey: 'sk-r1-test', remember: false })
+  connections.assign({ extract: target.id, chat: target.id, schema: target.id })
+
+  const schemaInit = (await ws.call('initializeSchemaRevision', {
+    projectId: project.id,
+    name: 'OAuth Article',
+    definition: { recordScope: 'document', recordDescription: 'Doc', schemaNodes: [titleField, yearField] },
+  })) as { id: string }
+
+  const selId = randomUUID()
+  const unitKey = 'a'.repeat(64)
+  const job = q.admit(randomUUID(), {
+    projectId: project.id,
+    sourceRevisionId: source.id,
+    documentId: source.documentId,
+    sourceName: source.name,
+    sourceSha256: source.sha256,
+    sourceDigest: source.digest,
+    generation: source.generation,
+    incompletePages: [],
+    schemaRevisionId: schemaInit.id,
+    schema: { recordScope: 'document', recordDescription: 'Doc', schemaNodes: [titleField, yearField] },
+    selectionId: selId,
+    target,
+    model: target.model,
+    options: { strategy: 'article', article: { context: 'full', context_tokens: 12288, overlap_passages: 0, grounding: 'semantic', grounding_overflow: 'windows', reading: 'source_spans', document_overflow: 'batches', batches_version: 2 } },
+    strategy: 'ARTICLE',
+    mode: 'single',
+    replayKeyVersion: 2,
+  })
+  const claimed = q.claim()!
+  q.publish(
+    claimed,
+    1,
+    {
+      answers: { [unitKey]: { text: '{"title":"Clean"}', inputTokens: 120, outputTokens: 25 } },
+      snapshot: {
+        records: [{ title: 'Clean', year: null }],
+        values: [
+          {
+            id: 'v-title',
+            recordId: 'rec-0',
+            fieldId: 'f-title',
+            path: ['records', 0, 'title'],
+            selectionId: selId,
+            schemaRevisionId: schemaInit.id,
+            node: titleField,
+            modelValue: 'Clean',
+            processing: 'saved',
+            grounding: 'ungrounded',
+            lineage: [],
+            evidence: [],
+          },
+          {
+            id: 'v-year',
+            recordId: 'rec-0',
+            fieldId: 'f-year',
+            path: ['records', 0, 'year'],
+            selectionId: selId,
+            schemaRevisionId: schemaInit.id,
+            node: yearField,
+            modelValue: null,
+            processing: 'absent',
+            grounding: 'ungrounded',
+            lineage: [],
+            evidence: [],
+          },
+        ],
+        coverage: { processingComplete: false, sourceGeneration: source.generation },
+      },
+    },
+    false,
+  )
+  q.command(job.id, 'PAUSE')
+  q.finish(claimed)
+
+  // #9: Reject unknown anchorId and mismatched occurrenceId on durableSaveCorrection!
+  await assert.rejects(
+    () =>
+      ws.call('durableSaveCorrection', {
+        id: job.id,
+        valueId: 'v-title',
+        snapshotVersion: 1,
+        expectedRevision: 0,
+        action: 'EDITED',
+        value: 'Grounded Edit',
+        included: true,
+        evidence: [{ anchorId: 'a_p99_s0', occurrenceIds: ['o_p99_s0'] }],
+      }),
+    /invalid_request/,
+  )
+  await assert.rejects(
+    () =>
+      ws.call('durableSaveCorrection', {
+        id: job.id,
+        valueId: 'v-title',
+        snapshotVersion: 1,
+        expectedRevision: 0,
+        action: 'EDITED',
+        value: 'Grounded Edit',
+        included: true,
+        evidence: [{ anchorId: 'a_p1_s0', occurrenceIds: ['o_wrong_occ'] }],
+      }),
+    /invalid_request/,
+  )
+
+  // #8: Fill-in without evidence on document containing OAuth URL saves clean decision, omits candidate & sets included=false!
+  const fillReceipt = (await ws.call('durableSaveCorrection', {
+    id: job.id,
+    valueId: 'v-year',
+    snapshotVersion: 1,
+    expectedRevision: 0,
+    action: 'EDITED',
+    value: 1901,
+    included: true,
+    evidence: [],
+  })) as any
+  assert.equal(fillReceipt.included, false)
+  const storedRow = db.prepare('SELECT candidate, included FROM correction WHERE id=?').get(fillReceipt.id) as any
+  assert.equal(storedRow.candidate, null, 'tainted sourceContext must NEVER be stored in SQLite')
+  assert.equal(storedRow.included, 0)
+  const rawSqlRows = JSON.stringify(db.prepare('SELECT decision, candidate FROM correction').all())
+  assert.equal(rawSqlRows.includes('auth.openai.com'), false)
+
+  // #20: Full durableHistory emits real SHA-256 outputDigest on checkpointed answer and outputDigest=null on unanswered call!
+  db.prepare('INSERT INTO call(job,id,attempt,answered) VALUES(?,?,?,0)').run(job.id, 'unanswered-call-1', claimed.attempt)
+  const fullHist = (await ws.call('durableHistory', { id: job.id })) as any
+  const savedCap = fullHist.captures.find((c: any) => c.id === unitKey)
+  assert.ok(savedCap)
+  assert.equal(savedCap.outputDigest, sha('{"title":"Clean"}'))
+  assert.equal(savedCap.inputDigest, unitKey)
+  assert.equal(savedCap.selectionId, selId)
+  assert.deepEqual(savedCap.output, { inputTokens: 120, outputTokens: 25 })
+  const pendingCap = fullHist.captures.find((c: any) => c.id === 'unanswered-call-1')
+  assert.ok(pendingCap)
+  assert.equal(pendingCap.outputDigest, null)
+
+  // #11: Compact durableHistory with includeSnapshots:false and valueId returns empty snapshots/captures & filtered corrections!
+  const compactHist = (await ws.call('durableHistory', {
+    id: job.id,
+    valueId: 'v-year',
+    includeSnapshots: false,
+  })) as any
+  assert.deepEqual(compactHist.snapshots, [])
+  assert.deepEqual(compactHist.captures, [])
+  assert.equal(compactHist.corrections.length, 1)
+  assert.equal(compactHist.corrections[0].valueId, 'v-year')
+
+  // #3: Legacy resume rejects with selection_pending when pendingSelection is staged and preserves pendingSelection!
+  const head = (await ws.call('durableRead', { id: job.id })) as any
+  const staged = (await ws.call('durableSaveSelection', {
+    id: job.id,
+    expectedVersion: head.controlVersion,
+    schemaRevisionId: schemaInit.id,
+  })) as any
+  await assert.rejects(
+    () => ws.call('resume', { id: job.id, confirmedUnknown: true }),
+    /selection_pending/,
+  )
+  assert.equal(q.get(job.id).pendingSelection, staged.selectionId)
+
+  // #10: On a clean document, durablePage and durableHistory omit bulky candidate.sourceContext!
+  const cleanDir = mkdtempSync(join(tmpdir(), 'free-p2-r1-clean-'))
+  const cleanRoot = join(cleanDir, 'private')
+  mkdirSync(cleanRoot, { recursive: true })
+  const cleanDb = new DatabaseSync(join(cleanRoot, 'archive.sqlite'))
+  migrate(cleanDb)
+  const cleanQ = new Queue(cleanDb)
+  const cleanPdf = join(cleanDir, 'Clean.pdf')
+  writeFileSync(cleanPdf, Buffer.from('%PDF-1.6\nclean bytes\n%%EOF'))
+  const cleanLib = new Library(cleanQ, cleanRoot, makeRichParse('Alpine Flora clean paragraph'))
+  t.after(() => {
+    if (cleanDb.isOpen) cleanDb.close()
+    rmSync(cleanDir, { recursive: true, force: true })
+  })
+  const cleanConns = new Connections(cleanQ, cleanRoot)
+  const cleanEng = new Engine(cleanQ, cleanLib, async () => ({ finished: new Promise<void>(() => {}), control() {} }))
+  const cleanWs = new Workspace(cleanQ, cleanLib, cleanConns, cleanEng, new Reviews(cleanQ), async () => {}, render, async () => ({ ready: true }))
+  const cleanProj = cleanLib.create('Clean')
+  const cleanSrc = await cleanLib.importPDF(cleanProj.id, cleanPdf)
+  const cleanTarget = await cleanConns.add({ provider: 'openai', model: 'gpt-4.1-mini', apiKey: 'sk-clean', remember: false })
+  cleanConns.assign({ extract: cleanTarget.id, chat: cleanTarget.id, schema: cleanTarget.id })
+  const cleanSch = (await cleanWs.call('initializeSchemaRevision', {
+    projectId: cleanProj.id,
+    name: 'Clean Sch',
+    definition: { recordScope: 'document', recordDescription: 'Doc', schemaNodes: [titleField] },
+  })) as { id: string }
+  const cleanSel = randomUUID()
+  const cleanJob = cleanQ.admit(randomUUID(), {
+    projectId: cleanProj.id,
+    sourceRevisionId: cleanSrc.id,
+    documentId: cleanSrc.documentId,
+    sourceName: cleanSrc.name,
+    sourceSha256: cleanSrc.sha256,
+    sourceDigest: cleanSrc.digest,
+    generation: cleanSrc.generation,
+    incompletePages: [],
+    schemaRevisionId: cleanSch.id,
+    schema: { recordScope: 'document', recordDescription: 'Doc', schemaNodes: [titleField] },
+    selectionId: cleanSel,
+    target: cleanTarget,
+    model: cleanTarget.model,
+    options: { strategy: 'article' },
+    strategy: 'ARTICLE',
+    mode: 'single',
+  })
+  cleanQ.publish(
+    cleanQ.claim()!,
+    1,
+    {
+      answers: {},
+      snapshot: {
+        records: [{ title: 'Alpine' }],
+        values: [
+          {
+            id: 'v-clean',
+            recordId: 'rec-0',
+            fieldId: 'f-title',
+            path: ['records', 0, 'title'],
+            selectionId: cleanSel,
+            schemaRevisionId: cleanSch.id,
+            node: titleField,
+            modelValue: 'Alpine',
+            processing: 'saved',
+            grounding: 'ungrounded',
+            lineage: [],
+            evidence: [],
+          },
+        ],
+        coverage: { processingComplete: true, sourceGeneration: cleanSrc.generation },
+      },
+    },
+    true,
+  )
+  // Valid anchor & occurrence succeeds with grounded=true (#9)!
+  await cleanWs.call('durableSaveCorrection', {
+    id: cleanJob.id,
+    valueId: 'v-clean',
+    snapshotVersion: 1,
+    expectedRevision: 0,
+    action: 'EDITED',
+    value: 'Alpine Flora',
+    included: true,
+    evidence: [{ anchorId: 'a_p1_s0', occurrenceIds: ['o_p1_s0'] }],
+  })
+  const cleanPage = (await cleanWs.call('durablePage', { id: cleanJob.id })) as any
+  assert.equal(cleanPage.values[0].correction.candidate.grounded, true)
+  assert.equal('sourceContext' in cleanPage.values[0].correction.candidate, false, 'durablePage must omit bulky sourceContext')
+  const cleanHist = (await cleanWs.call('durableHistory', { id: cleanJob.id })) as any
+  assert.equal('sourceContext' in cleanHist.corrections[0].candidate, false, 'durableHistory must omit bulky sourceContext')
+  // Full sourceContext stays persisted in SQLite for guidance!
+  const cleanFb = (await cleanWs.call('durableFeedback', { projectId: cleanProj.id })) as any[]
+  assert.ok(cleanFb[0].candidate.sourceContext.includes('Alpine Flora clean paragraph'))
+})
+
+test('P2 Round 1 fixes #13, #14, #17: advanced extraction method options, model target switch via Change inputs, and P1 chat compatible-correction alignment', async (t) => {
+  const { db, q, lib, connections, engine, reviews, project, source, target, schemaInit, catalogInit, admitAndPublish } =
+    await setupWorkspace(t)
+  // Custom Workspace with mock `send` so we can verify P1 chat proposeCorrections (#17)!
+  const capturedChatRequests: any[] = []
+  const ws = new Workspace(
+    q,
+    lib,
+    connections,
+    engine,
+    reviews,
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (_cfg, req) => {
+      capturedChatRequests.push(req)
+      return {
+        text: JSON.stringify({
+          reply: 'Updating title back to Gamma.',
+          items: [{ value: 'v1', desired: 'Gamma', from: 'message', about: 'Change title to Gamma' }],
+        }),
+        inputTokens: 100,
+        outputTokens: 30,
+      }
+    },
+  )
+
+  // Add a second saved connection for #14!
+  const target2 = await connections.add({
+    provider: 'openai',
+    model: 'gpt-4.1',
+    apiKey: 'sk-second-model-key',
+    remember: false,
+  })
+
+  // #13 & #14: Catalog extraction stages advanced unified overrides + switches target to target2!
+  const catRun = admitAndPublish({
+    schemaRevisionId: catalogInit.id,
+    def: catalogDef,
+    values: [
+      {
+        id: 'v-cat',
+        recordId: 'rec-0',
+        fieldId: 'f-title',
+        path: ['records', 0, 'title'],
+        node: titleField,
+        modelValue: 'Entry 1',
+        processing: 'saved',
+        grounding: 'ungrounded',
+        lineage: [],
+        evidence: [],
+      },
+    ],
+    endState: 'paused',
+  })
+  const catHead0 = (await ws.call('durableRead', { id: catRun.jobId })) as any
+  const stagedCat = (await ws.call('durableSaveSelection', {
+    id: catRun.jobId,
+    expectedVersion: catHead0.controlVersion,
+    schemaRevisionId: catalogInit.id,
+    target: target2,
+    method: {
+      models: { fields: target2.id, reasoning: target2.id },
+      settings: {
+        unified: {
+          defaults: 12,
+          overlap: 2,
+          candidates: 16,
+          headings: false,
+          input_tokens: 8192,
+          output_tokens: 2048,
+        },
+      },
+    },
+    startPage: 3,
+    catalogConcurrency: 2,
+  })) as any
+  const adoptedCat = (await ws.call('durableAdoptSelection', {
+    id: catRun.jobId,
+    expectedVersion: stagedCat.controlVersion,
+    selectionId: stagedCat.selectionId,
+    reprocessValueIds: [],
+  })) as any
+
+  const catAfter = (await ws.call('durableRead', { id: catRun.jobId })) as any
+  assert.equal(catAfter.selection.target.id, target2.id)
+  assert.equal(catAfter.selection.target.model, 'gpt-4.1')
+  assert.equal(catAfter.selection.resolved.startPage, 3)
+  assert.equal(catAfter.selection.resolved.catalogConcurrency, 2)
+  assert.deepEqual(catAfter.selection.method.settings, {
+    unified: {
+      defaults: 12,
+      input_tokens: 8192,
+      output_tokens: 2048,
+      overlap: 2,
+      candidates: 16,
+      headings: false,
+      entry_version: 13,
+    },
+  })
+  assert.equal(supportedOptions('CATALOG', q.get(catRun.jobId).inputs.options), true)
+  assert.equal(q.get(catRun.jobId).inputs.replayKeyVersion, 2)
+
+  // Resuming after explicitly changing target via Change inputs succeeds even though extract role is still `target`!
+  const resumed = (await ws.call('durableCommand', {
+    id: catRun.jobId,
+    commandId: randomUUID(),
+    expectedVersion: adoptedCat.controlVersion,
+    action: 'resume',
+  })) as any
+  assert.ok(resumed.status === 'QUEUED' || resumed.status === 'RUNNING')
+  // Stop so we can run Article test on the same source.
+  const stopHead = (await ws.call('durableRead', { id: catRun.jobId })) as any
+  await ws.call('durableCommand', {
+    id: catRun.jobId,
+    commandId: randomUUID(),
+    expectedVersion: stopHead.controlVersion,
+    action: 'stop',
+  })
+  await engine.idle()
+
+  // #13: Unsupported Article option (`context: 'bounded'`) MUST be rejected with selection_invalid (never silently ignored)!
+  const artRun = admitAndPublish({
+    schemaRevisionId: schemaInit.id,
+    def: articleDef,
+    values: [
+      {
+        id: 'v-title',
+        recordId: 'rec-0',
+        fieldId: 'f-title',
+        path: ['records', 0, 'title'],
+        node: titleField,
+        modelValue: 'Alpha',
+        processing: 'saved',
+        grounding: 'ungrounded',
+        lineage: [],
+        evidence: [],
+      },
+    ],
+    endState: 'paused',
+  })
+  const artHead0 = (await ws.call('durableRead', { id: artRun.jobId })) as any
+  await assert.rejects(
+    () =>
+      ws.call('durableSaveSelection', {
+        id: artRun.jobId,
+        expectedVersion: artHead0.controlVersion,
+        schemaRevisionId: schemaInit.id,
+        method: {
+          models: null,
+          settings: {
+            article: {
+              context: 'bounded',
+              context_tokens: 12288,
+              overlap_passages: 1,
+              grounding: 'semantic',
+            },
+          },
+        },
+      }),
+    /selection_invalid/,
+  )
+
+  // #17: Researcher edits 'Alpha' -> 'Beta'; later snapshot changes modelValue from 'Alpha' -> 'Gamma'.
+  // P2 durablePage keeps 'Beta' compatible, so P1 chat proposeCorrections sees 'Beta' and accepts changing 'Beta' -> 'Gamma'!
+  await ws.call('durableSaveCorrection', {
+    id: artRun.jobId,
+    valueId: 'v-title',
+    snapshotVersion: 1,
+    expectedRevision: 0,
+    action: 'EDITED',
+    value: 'Beta',
+    included: true,
+    evidence: [],
+  })
+  // Publish snapshot v2 where model reading changed from 'Alpha' to 'Gamma'!
+  const artSelId = q.get(artRun.jobId).inputs.selectionId
+  q.resume(artRun.jobId)
+  const artClaim2 = q.claim()!
+  q.publish(
+    artClaim2,
+    1,
+    {
+      answers: {},
+      snapshot: {
+        records: [{ title: 'Gamma' }],
+        values: [
+          {
+            id: 'v-title',
+            recordId: 'rec-0',
+            fieldId: 'f-title',
+            path: ['records', 0, 'title'],
+            selectionId: artSelId,
+            schemaRevisionId: schemaInit.id,
+            node: titleField,
+            modelValue: 'Gamma',
+            processing: 'saved',
+            grounding: 'ungrounded',
+            lineage: [],
+            evidence: [],
+          },
+        ],
+        coverage: { processingComplete: true, sourceGeneration: source.generation },
+      },
+    },
+    true,
+  )
+  const v2Page = (await ws.call('durablePage', { id: artRun.jobId, snapshotVersion: 2 })) as any
+  assert.equal(v2Page.values[0].correction?.decision.value, 'Beta')
+
+  const proposed = (await ws.call('proposeCorrections', {
+    projectId: project.id,
+    extractionId: artRun.jobId,
+    snapshotVersion: 2,
+    instruction: 'Change title to Gamma',
+    operationId: randomUUID(),
+  })) as any
+  assert.equal(proposed.corrections.length, 1, 'P1 chat must NOT drop Beta -> Gamma as a no-op')
+  assert.equal(proposed.corrections[0].value, 'Gamma')
+  assert.equal(proposed.corrections[0].expectedRevision, 1)
 })

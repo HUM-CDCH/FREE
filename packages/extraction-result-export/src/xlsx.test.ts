@@ -120,3 +120,14 @@ test("supports a custom primary sheet name while defaulting to Results", async (
     ["Comparison", "Summary"],
   );
 });
+
+test("disambiguates duplicate headers produced by NFKC formula protection", async () => {
+  const files = await workbookFiles({
+    columns: ["\uFF1Dtotal", "'\uFF1Dtotal"],
+    rows: [{ "\uFF1Dtotal": 10, "'\uFF1Dtotal": 20 }],
+  });
+  const shared = [...files["xl/sharedStrings.xml"]!.matchAll(/<t[^>]*>(.*?)<\/t>/gs)].map((m) => m[1]);
+  assert.deepEqual(shared, ["'\uFF1Dtotal (2)", "'\uFF1Dtotal"]);
+  assert.match(files["xl/worksheets/sheet1.xml"]!, /<c r="A2"[^>]*><v>10<\/v>/);
+  assert.match(files["xl/worksheets/sheet1.xml"]!, /<c r="B2"[^>]*><v>20<\/v>/);
+});

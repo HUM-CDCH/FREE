@@ -5,10 +5,11 @@ import type { Job, Packet, Queue } from './queue.ts'
 import type { Source } from './library.ts'
 
 import { isUnbilledFailure, type Request } from './transport.ts'
-type Ask = (request: Request & {key:string}, signal: AbortSignal) => Promise<Packet['answers'][string]>
+type PendingCall = Request & { key: string; entryOrdinal?: number; record?: number }
+type Ask = (request: PendingCall, signal: AbortSignal) => Promise<Packet['answers'][string]>
 type Frame = {
   snapshot: Packet['snapshot']
-  pending: (Request & {key:string})[]
+  pending: PendingCall[]
   done: boolean
   rejected: string[]
   truncated: string[]
@@ -77,7 +78,9 @@ function frame(line: Buffer, answers: Packet['answers'], generation: string): Fr
         Object.hasOwn(answers, p.key) !== rejected.includes(p.key) ||
         typeof p.stage !== 'string' || typeof p.system !== 'string' || typeof p.user !== 'string' ||
         !p.schema || typeof p.schema !== 'object' || Array.isArray(p.schema) ||
-        !Number.isSafeInteger(p.max_tokens) || p.max_tokens < 1) throw Error('reader_failed')
+        !Number.isSafeInteger(p.max_tokens) || p.max_tokens < 1 ||
+        (p.entryOrdinal !== undefined && (!Number.isSafeInteger(p.entryOrdinal) || p.entryOrdinal < 0)) ||
+        (p.record !== undefined && (!Number.isSafeInteger(p.record) || p.record < 0))) throw Error('reader_failed')
     keys.add(p.key)
   }
   if (rejected.some(key => !keys.has(key))) throw Error('reader_failed')
@@ -131,6 +134,7 @@ export const EXTRACT_INFERENCE_TIMEOUT_MS = 300_000
 export type StartOptions = {
   inferenceTimeoutMs?: number
   guidance?: readonly GuidanceItem[]
+  loadGuidance?: () => Promise<readonly GuidanceItem[]>
   onProgress?: (progress: LiveProgress) => void
 }
 
@@ -209,9 +213,10 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
           ...histPacket.snapshot,
         }
         reprocessValueIds = selectionRow.reprocessValueIds
-        priorAnswers = histPacket.answers
+        priorAnswers = q.allPriorAnswers(id, selectionRow.historicalSnapshot)
       }
     }
+    const initialGuidance = options?.loadGuidance ? await options.loadGuidance() : options?.guidance
     let message: unknown = {
       inputs,
       directory: source.runDir,
@@ -219,13 +224,33 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
       answers,
       ...(adoptedSnapshot ? { adoptedSnapshot, reprocessValueIds } : {}),
       ...(priorAnswers && Object.keys(priorAnswers).length ? { priorAnswers } : {}),
-      ...(options?.guidance?.length ? { guidance: options.guidance } : {}),
+      ...(initialGuidance?.length ? { guidance: initialGuidance } : {}),
     }
     const answered = new Map<string, string>()
     let failure: string | undefined
+    const entryOrdinalOf = (call: PendingCall): number | undefined =>
+      typeof call.entryOrdinal === 'number'
+        ? call.entryOrdinal
+        : typeof call.record === 'number'
+          ? call.record
+          : undefined
     for (;;) {
       const { snapshot, pending, done, rejected, truncated, progress } = await exchange(message, answers)
-      if (progress) options?.onProgress?.(progress)
+      const batch = pending.slice(0, concurrency)
+      if (progress) {
+        // Report only the entries actively dispatched in this round (capped to concurrency),
+        // never every queued entry waiting behind the concurrency limit (#18).
+        const batchEntries = batch.flatMap(call => {
+          const ord = entryOrdinalOf(call)
+          return ord !== undefined ? [ord] : []
+        })
+        const activeReading = done || !batch.length
+          ? []
+          : batchEntries.length > 0
+            ? [...new Set(batchEntries)].sort((a, b) => a - b)
+            : (progress.reading ?? []).slice(0, concurrency)
+        options?.onProgress?.({ ...progress, reading: activeReading })
+      }
       const command = intent()
       if (!command || command === 'STOP') return
       for (const key of rejected) {
@@ -260,8 +285,15 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
       draining = true
       const replies: Packet['answers'] = Object.create(null)
       answered.clear()
-      await Promise.all(pending.slice(0, concurrency).map(async request => {
+      const activeEntries = new Map<string, number>()
+      const emitLiveReading = () => {
+        if (!progress || !options?.onProgress) return
+        const reading = [...new Set(activeEntries.values())].sort((a, b) => a - b)
+        options.onProgress({ ...progress, reading })
+      }
+      await Promise.all(batch.map(async request => {
         const call = randomUUID()
+        const entryOrd = entryOrdinalOf(request)
         let called = false
         let timedOut = false
         try {
@@ -270,6 +302,10 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
           if (unsaved || abort.signal.aborted || intent() !== 'RUN') return
           save(() => q.calling(cursor, call))
           called = true
+          if (entryOrd !== undefined) {
+            activeEntries.set(call, entryOrd)
+            emitLiveReading()
+          }
           const timeout = new AbortController()
           const timer = setTimeout(() => timeout.abort(), inferenceTimeoutMs)
           timer.unref()
@@ -308,12 +344,19 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
           failure ??= timedOut ? 'provider_unavailable' :
             error instanceof SyntaxError ? 'invalid_answer' :
             error instanceof Error && failures.has(error.message) ? error.message : 'provider_unavailable'
+        } finally {
+          if (activeEntries.delete(call)) emitLiveReading()
         }
       }))
       const active = intent()
       if (abort.signal.aborted || !answered.size || !active || active === 'STOP') return failure
       answers = { ...answers, ...replies }
-      message = replies
+      if (options?.loadGuidance) {
+        const freshGuidance = await options.loadGuidance()
+        message = { answered: replies, guidance: freshGuidance }
+      } else {
+        message = replies
+      }
     }
   }
 

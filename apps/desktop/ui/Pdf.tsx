@@ -67,6 +67,7 @@ export type PdfProps = {
   id: string
   parsedDocument?: ParsedDocument | null
   markdown?: string | null
+  historicalBanner?: string | null
   extractionId?: string | null
   selection: SelectionChannel
   railOpen: boolean
@@ -80,6 +81,7 @@ export default function Pdf({
   id,
   parsedDocument = null,
   markdown = null,
+  historicalBanner = null,
   extractionId = null,
   selection,
   railOpen,
@@ -152,7 +154,13 @@ export default function Pdf({
     lastHandledSeqRef.current = evidenceRequest.seq
     const { anchor, link, compare } = evidenceRequest
     if (compare) {
-      if (documentView === 'markdown' && parsedDocument && markdown !== null && anchor.kind === 'text') {
+      if (
+        documentView === 'markdown'
+        && parsedDocument
+        && markdown !== null
+        && anchor.kind === 'text'
+        && parsedDocument.evidence_index.anchors.some(entry => entry.anchor_id === anchor.anchor_id)
+      ) {
         setCompareFocusAnchorId(anchor.anchor_id)
         return
       }
@@ -212,6 +220,11 @@ export default function Pdf({
         hasStructuredMarkdown ? (
           <>
             <MarkdownView ref={markdownContainerRef} marksShown={marksShown}>
+              {historicalBanner && (
+                <p role="status" className="mb-3 rounded-control border border-line bg-surface-muted px-3 py-1.5 text-compact text-ink-muted">
+                  {historicalBanner}
+                </p>
+              )}
               <DocumentMarkdown
                 markdown={markdown}
                 document={parsedDocument}

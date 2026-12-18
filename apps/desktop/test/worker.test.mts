@@ -244,15 +244,16 @@ test('P2 worker forwards adoptedSnapshot, reprocessValueIds, priorAnswers, guida
     reprocessValueIds: ['v-old'],
     priorAnswerKeys: ['a'.repeat(64)],
     guidanceIds: ['g-1'],
+    guidanceHistory: [['g-1']],
   })
-  assert.equal(progressEvents.length, 2)
+  assert.ok(progressEvents.length >= 2)
   assert.deepEqual(progressEvents[0].discovery, { found: [{ segment: 'p1_s0', label: 'Record 1' }] })
   assert.deepEqual(progressEvents[0].reading, [0])
   assert.equal(progressEvents[0].recordsFinal, false)
   assert.equal(progressEvents[0].plannedUnits?.[0].ordinal, 0)
-  assert.equal(progressEvents[1].discovery, null)
-  assert.deepEqual(progressEvents[1].reading, [])
-  assert.equal(progressEvents[1].recordsFinal, true)
+  assert.equal(progressEvents.at(-1)!.discovery, null)
+  assert.deepEqual(progressEvents.at(-1)!.reading, [])
+  assert.equal(progressEvents.at(-1)!.recordsFinal, true)
 })
 
 test('screenGuidance drops any candidate containing a secret and retains safe candidates', async () => {
@@ -263,4 +264,114 @@ test('screenGuidance drops any candidate containing a secret and retains safe ca
     texts.some((t) => t.includes('sk-live-secret-123') || t.includes('auth.openai.com')),
   )
   assert.deepEqual(screened.map((g) => g.id), ['g-safe'])
+})
+
+test('Resume during PAUSING does NOT auto-requeue when draining provider call times out leaving an unknown call (#2)', async (t) => {
+  const { id, q, startJob } = setup(t)
+  const { worker } = startJob(
+    async (_r, s) => {
+      // Request pause while call is in flight, then request resume (setting pendingResume=1), then time out!
+      const head0 = q.get(id)
+      const paused = q.durableCommand(id, { id: randomUUID(), expectedVersion: head0.controlVersion, action: 'pause' })
+      q.durableCommand(id, { id: randomUUID(), expectedVersion: paused.response.controlVersion, action: 'resume' })
+      assert.equal(q.get(id).pendingResume, true)
+      return new Promise((_, reject) => {
+        s.addEventListener('abort', () => reject(Error('cancelled')))
+      })
+    },
+    { inferenceTimeoutMs: 40 },
+  )
+  await worker.finished
+  const after = q.get(id)
+  assert.equal(q.unknown(id).length, 1, 'timed-out draining call must remain unanswered/unknown')
+  assert.equal(after.state, 'paused', 'finish() must stay paused when unknown > 0 instead of auto-requeuing')
+  assert.equal(after.pendingResume, false)
+})
+
+test('Selection A -> B -> C passes cumulative priorAnswers, refreshes guidance every round, and reports only active reading entries (#6, #7, #18)', async (t) => {
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const q = new Queue(db)
+  const selA = randomUUID()
+  const baseInputs = {
+    selectionId: selA,
+    sourceRevisionId: 'src-1',
+    schemaRevisionId: 'sch-1',
+    projectId: 'proj-1',
+    model: 'test',
+    strategy: 'CATALOG',
+    generation: 'gen-1',
+    catalogConcurrency: 1,
+    replayKeyVersion: 2,
+  }
+  const { id } = q.admit('req-abc', baseInputs)
+  // Selection A publishes window 1 answer ('a'*64)
+  const claimA = q.claim()!
+  q.publish(
+    claimA,
+    1,
+    {
+      snapshot: { records: [], values: [], coverage: { sourceGeneration: 'gen-1', processingComplete: false } },
+      answers: { ['a'.repeat(64)]: { text: '{"w":1}', inputTokens: 10, outputTokens: 5 } },
+    },
+    false,
+  )
+  q.command(id, 'PAUSE')
+  q.finish(claimA)
+  // Selection B adopts v1 and publishes window 2 answer ('b'*64) WITHOUT 'a'*64 in its own checkpoint answers
+  const selB = randomUUID()
+  const stagedB = q.stageSelection(id, q.get(id).controlVersion, { ...baseInputs, selectionId: selB })
+  const adoptedB = q.adoptSelection(id, stagedB.controlVersion, stagedB.selectionId, [])
+  q.durableCommand(id, { id: randomUUID(), expectedVersion: adoptedB.controlVersion, action: 'resume' })
+  const claimB = q.claim()!
+  q.publish(
+    claimB,
+    1,
+    {
+      snapshot: { records: [], values: [], coverage: { sourceGeneration: 'gen-1', processingComplete: false } },
+      answers: { ['b'.repeat(64)]: { text: '{"w":2}', inputTokens: 10, outputTokens: 5 } },
+    },
+    false,
+  )
+  q.command(id, 'PAUSE')
+  q.finish(claimB)
+  // Selection C adopts v2 and runs with 3 pending entries at concurrency=1, refreshing guidance mid-attempt!
+  const selC = randomUUID()
+  const stagedC = q.stageSelection(id, q.get(id).controlVersion, { ...baseInputs, selectionId: selC, catalogConcurrency: 1 })
+  const adoptedC = q.adoptSelection(id, stagedC.controlVersion, stagedC.selectionId, [])
+  q.durableCommand(id, { id: randomUUID(), expectedVersion: adoptedC.controlVersion, action: 'resume' })
+
+  const claimC = q.claim()!
+  let guidanceRound = 0
+  const progressEvents: LiveProgress[] = []
+  const child = spawn(process.execPath, ['test/work-child.mjs', 'p2-many'])
+  const worker = start(
+    q,
+    claimC,
+    { runDir: 'none', pdf: 'fake' } as any,
+    async () => async () => reply,
+    child,
+    (_job, p) => durableValueSchema.array().parse(p.snapshot.values),
+    {
+      loadGuidance: async () => {
+        guidanceRound++
+        return guidanceRound === 1
+          ? [{ id: 'g-initial', candidate: { fieldId: 'f', value: 'v1' } }]
+          : [{ id: 'g-refreshed', candidate: { fieldId: 'f', value: 'v2' } }]
+      },
+      onProgress: (p) => progressEvents.push(p),
+    },
+  )
+  await worker.finished
+  assert.equal(q.get(id).state, 'complete')
+  const p2 = q.latest(id)!.snapshot.coverage.p2Received as any
+  // #6: Selection C received BOTH Selection A's ('a'*64) AND Selection B's ('b'*64) prior answers!
+  assert.deepEqual(p2.priorAnswerKeys, ['a'.repeat(64), 'b'.repeat(64)])
+  // #7: Mid-attempt round replies refreshed guidance from ['g-initial'] to ['g-refreshed']!
+  assert.deepEqual(p2.guidanceHistory[0], ['g-initial'])
+  assert.deepEqual(p2.guidanceHistory[1], ['g-refreshed'])
+  // #18: With concurrency=1 and 3 pending entries, reading NEVER exceeds 1 active entry at a time!
+  const nonEmptyReadings = progressEvents.map((p) => p.reading ?? []).filter((r) => r.length > 0)
+  assert.ok(nonEmptyReadings.length >= 3)
+  assert.ok(nonEmptyReadings.every((r) => r.length === 1), `expected at most 1 reading entry at concurrency=1, got ${JSON.stringify(nonEmptyReadings)}`)
 })

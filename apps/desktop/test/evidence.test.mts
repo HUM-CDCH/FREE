@@ -1,11 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { reading } from './reading.mts'
 import { reviewExcerpts, validator } from '../src/evidence.ts'
 import { evidence } from '../src/citations.ts'
+import { Queue } from '../src/queue.ts'
 const fixture = (mode = 'catalog') => {
   const { inputs, directory, answers, snapshot } = reading(mode)
   const source = {
@@ -164,4 +167,42 @@ test('a shared OCR box keeps each literal next to its own saved row in Unicode c
     assert.deepEqual(where.excerpt, { before: '🟢0' + (i + 3) + '\t', after: '' })
   }
   for (const row of [...ambiguous, value]) assert.equal(row.excerpt, undefined)
+})
+
+test('validator(source, q) accepts retained values from earlier selections of the same job after Change inputs and rejects foreign selections (#1)', (t) => {
+  const { packet, source } = fixture('catalog')
+  const { inputs } = reading('catalog')
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const q = new Queue(db)
+  const job = q.admit('req-change-inputs', inputs)
+  const sel1 = inputs.selectionId
+  const sel2 = randomUUID()
+  const staged = q.stageSelection(job.id, job.controlVersion, {
+    ...inputs,
+    selectionId: sel2,
+    catalogConcurrency: 2,
+    replayKeyVersion: 2,
+  })
+  q.adoptSelection(job.id, staged.controlVersion, staged.selectionId, [])
+  const currentJob = q.get(job.id)
+
+  // Mix: record 0 values retained from sel1, record 1 values produced by sel2!
+  const mixed = structuredClone(packet)
+  mixed.snapshot.values[0].selectionId = sel1
+  mixed.snapshot.values[1].selectionId = sel1
+  mixed.snapshot.values[2].selectionId = sel2
+  mixed.snapshot.values[3].selectionId = sel2
+  const check = validator(source, q)
+  check(currentJob, mixed)
+
+  // Forged selectionId NOT belonging to this job is still rejected!
+  const forged = structuredClone(mixed)
+  forged.snapshot.values[0].selectionId = randomUUID()
+  assert.throws(() => check(currentJob, forged))
+
+  // Mismatched schemaRevisionId for sel1 is still rejected!
+  const badRev = structuredClone(mixed)
+  badRev.snapshot.values[0].schemaRevisionId = randomUUID()
+  assert.throws(() => check(currentJob, badRev))
 })

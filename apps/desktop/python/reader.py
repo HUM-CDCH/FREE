@@ -316,7 +316,8 @@ class Publication:
 
 class Replay(CapturePlanner):
     def __init__(self, inputs, source_digest, answered, *, effective_options=None, pdf=None, passages=None,
-                 place_cache=None, adopted_snapshot=None, reprocess_value_ids=(), guidance=(), unit_cache=None):
+                 place_cache=None, adopted_snapshot=None, reprocess_value_ids=(), prior_answers=None,
+                 guidance=(), unit_cache=None):
         super().__init__(Publication(
             inputs,
             effective_options=effective_options,
@@ -328,14 +329,155 @@ class Replay(CapturePlanner):
         ))
         self.binding = _replay_binding(inputs, source_digest)
         self.answered = answered
+        self.prior_answers = prior_answers if isinstance(prior_answers, dict) else {}
         self.guidance = _normalize_guidance(guidance)
+        self.guidance_digest = digest(self.guidance)
         self.unit_cache = unit_cache if unit_cache is not None else {}
         self.rejected = set()
         self.truncated = []
         self.reading_records: set[int] = set()
+        self.pending_records: dict[str, int] = {}
+        self._init_reprocess_tracking(inputs, adopted_snapshot, reprocess_value_ids)
         self.budget = (CodexCounter(inputs["model"], inputs["contextTokens"])
                        if inputs["target"]["provider"] == "codex-cli" else
                        Budget("desktop-json-bytes-v1", inputs["model"], inputs["contextTokens"]))
+
+    def _init_reprocess_tracking(self, inputs: dict, adopted_snapshot, reprocess_value_ids) -> None:
+        self._record_scope = inputs["schema"]["recordScope"]
+        self._source_revision = inputs["sourceRevisionId"]
+        self._reprocess_ids = {str(vid) for vid in (reprocess_value_ids or ()) if vid is not None}
+        self._reprocess_unknown = False
+        self._reprocess_document_fields = False
+        self._reprocess_article_root = False
+        self._reprocessed_article_field_ids: set[str] = set()
+        self._reprocessed_catalog_rids: set[str] = set()
+        self._reprocessed_scope_hashes: set[str] = set()
+        self._reprocessed_primaries: list[list[dict]] = []
+
+        if not self._reprocess_ids:
+            return
+        hist_snapshot = self.historical.get("snapshot")
+        if not isinstance(hist_snapshot, dict):
+            self._reprocess_unknown = True
+            return
+
+        doc_fields_rid = retained.record_identity(self._source_revision, "document-fields")
+        doc_root_rid = retained.record_identity(self._source_revision, "document")
+        values_by_id = {
+            v["id"]: v
+            for v in (hist_snapshot.get("values") or ())
+            if isinstance(v, dict) and isinstance(v.get("id"), str)
+        }
+        for vid in self._reprocess_ids:
+            val = values_by_id.get(vid)
+            if val is None:
+                self._reprocess_unknown = True
+                continue
+            rid = val.get("recordId")
+            if rid == doc_fields_rid:
+                self._reprocess_document_fields = True
+            elif rid == doc_root_rid:
+                self._reprocess_article_root = True
+                if isinstance(val.get("fieldId"), str):
+                    self._reprocessed_article_field_ids.add(val["fieldId"])
+            elif isinstance(rid, str):
+                self._reprocessed_catalog_rids.add(rid)
+            else:
+                self._reprocess_unknown = True
+
+        if not self._reprocessed_catalog_rids:
+            return
+
+        resolved_rids: set[str] = set()
+
+        def _record_scope(sc, primary=None) -> None:
+            if sc is None:
+                return
+            self._reprocessed_scope_hashes.add(digest(sc)[:16])
+            prim = primary if primary else retained._scope_primary_ranges(sc)
+            if prim:
+                self._reprocessed_scope_hashes.add(digest(prim)[:16])
+                self._reprocessed_primaries.append(prim)
+
+        completed_scopes = (hist_snapshot.get("coverage") or {}).get("completedScopes") or {}
+        if isinstance(completed_scopes, dict):
+            for completed in completed_scopes.values():
+                if not isinstance(completed, dict):
+                    continue
+                primary = completed.get("primary") or []
+                member_scopes = list(completed.get("scopes") or ())
+                if "scope" in completed and completed["scope"] not in member_scopes:
+                    member_scopes.append(completed["scope"])
+                matched = False
+                for sc in member_scopes:
+                    rid = retained.record_identity(self._source_revision, sc)
+                    if rid in self._reprocessed_catalog_rids:
+                        resolved_rids.add(rid)
+                        _record_scope(sc, primary)
+                        matched = True
+                if matched:
+                    if "scope" in completed:
+                        _record_scope(completed["scope"], primary)
+                    if primary:
+                        self._reprocessed_scope_hashes.add(digest(primary)[:16])
+                        self._reprocessed_primaries.append(primary)
+
+        if isinstance(adopted_snapshot, dict):
+            raw_record_scopes = adopted_snapshot.get("recordScopes") or {}
+            if isinstance(raw_record_scopes, dict):
+                for sc in raw_record_scopes.values():
+                    rid = retained.record_identity(self._source_revision, sc)
+                    if rid in self._reprocessed_catalog_rids:
+                        resolved_rids.add(rid)
+                        _record_scope(sc)
+
+        if not self._reprocessed_catalog_rids.issubset(resolved_rids):
+            self._reprocess_unknown = True
+
+    def _scope_is_reprocessed(self, scope) -> bool:
+        if scope is None:
+            return False
+        if retained.record_identity(self._source_revision, scope) in self._reprocessed_catalog_rids:
+            return True
+        if digest(scope)[:16] in self._reprocessed_scope_hashes:
+            return True
+        if self._reprocessed_primaries:
+            prim = retained._scope_primary_ranges(scope)
+            if prim and any(retained._ranges_overlap(prim, target) for target in self._reprocessed_primaries):
+                return True
+        return False
+
+    def _bypasses_prior_answers(self, *, stage: str, record, unit) -> bool:
+        """Whether a call targets an explicitly reprocessed scope/value and must bypass prior_answers."""
+        if not self._reprocess_ids:
+            return False
+        if stage == "discovery":
+            return False
+        if stage == "document":
+            return self._reprocess_document_fields or self._reprocess_unknown
+        if self._reprocess_unknown:
+            return True
+        if self._record_scope == "document":
+            if not self._reprocess_article_root:
+                return False
+            if isinstance(unit, str) and unit.startswith("premises:"):
+                return unit[len("premises:"):] in self._reprocessed_article_field_ids
+            return True
+        if not self._reprocessed_catalog_rids:
+            return False
+        if isinstance(unit, str):
+            if "#" in unit and unit.rsplit("#", 1)[1] in self._reprocessed_scope_hashes:
+                return True
+            if unit.startswith("heading:"):
+                if not self.scopes:
+                    return True
+                return any(
+                    (type(record) is not int or idx >= record) and self._scope_is_reprocessed(sc)
+                    for idx, sc in self.scopes.items()
+                )
+        if type(record) is int and record in self.scopes and self._scope_is_reprocessed(self.scopes[record]):
+            return True
+        return False
 
     def complete(self, chat, *, stage, record, system, user, schema, max_tokens=None, counter=None,
                  minimum_reply_tokens=None, unit=None, page=None, source_only=False):
@@ -358,8 +500,17 @@ class Replay(CapturePlanner):
         # invalidate already-answered calls.
         unit_key = digest([self.binding, record if unit is None else unit, source_only, base_request])
         cached = self.unit_cache.get(unit_key)
+        has_reply = False
+        reply = None
         if unit_key in self.answered:
             reply = self.answered[unit_key]
+            has_reply = True
+        elif unit_key in self.prior_answers and not self._bypasses_prior_answers(
+            stage=stage, record=record, unit=unit,
+        ):
+            reply = self.prior_answers[unit_key]
+            has_reply = True
+        if has_reply:
             counted = cached["counted"] if cached is not None else base_counted
             max_out = cached["request"]["max_tokens"] if cached is not None else base_request["max_tokens"]
             guided_replay = cached is not None or (
@@ -398,9 +549,11 @@ class Replay(CapturePlanner):
                 return parsed, [Call(stage, record, used, sent, 0, "stop", True, None, counted, counter.context_tokens,
                                      max_out)]
 
-        if cached is not None:
+        use_guidance = stage != "discovery" and not source_only
+        cache_guidance = self.guidance_digest if use_guidance else None
+        if cached is not None and cached.get("guidance") == cache_guidance:
             final_request = cached["request"]
-        elif self.guidance and stage != "discovery" and not source_only:
+        elif use_guidance and self.guidance:
             examples, _ = self._feedback(self.guidance, system, user, schema, min_reply, counter)
             if examples:
                 guided_system = system + self._guidance(examples)
@@ -416,17 +569,65 @@ class Replay(CapturePlanner):
             else:
                 final_counted = base_counted
                 final_request = base_request
-            self.unit_cache[unit_key] = {"request": final_request, "counted": final_counted}
+            self.unit_cache[unit_key] = {
+                "request": final_request,
+                "counted": final_counted,
+                "guidance": cache_guidance,
+            }
         else:
             final_request = base_request
-            self.unit_cache[unit_key] = {"request": final_request, "counted": base_counted}
+            self.unit_cache[unit_key] = {
+                "request": final_request,
+                "counted": base_counted,
+                "guidance": cache_guidance,
+            }
 
-        self.pending[unit_key] = {"key": unit_key, **final_request}
-        if type(record) is int:
+        pending_entry = {"key": unit_key, **final_request}
+        if self._record_scope == "records" and stage not in ("discovery", "document") and type(record) is int and record >= 0:
+            pending_entry["entryOrdinal"] = record
+        self.pending[unit_key] = pending_entry
+        if type(record) is int and record >= 0:
+            self.pending_records[unit_key] = record
             self.reading_records.add(record)
         if stage == "discovery" and self.discovery is not None:
             self.discovery["windows"][unit_key] = getattr(self._lines, "value", None)
         raise NeedsCall()
+
+
+def _effective_concurrency(inputs: dict) -> int:
+    if inputs.get("strategy") != "CATALOG":
+        return 1
+    raw = inputs.get("catalogConcurrency")
+    if raw is None or isinstance(raw, bool):
+        return 1
+    try:
+        return min(4, max(1, int(raw)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _parse_round_message(raw, pending_keys: set[str], current_guidance):
+    """Parse one interactive round message: either `{answered, guidance?}` or a raw `{key: reply}` map."""
+    if not isinstance(raw, dict):
+        raise ValueError("unexpected_reply")
+    if "answered" in raw:
+        if not set(raw.keys()) <= {"answered", "guidance"}:
+            raise ValueError("unexpected_reply")
+        replies = raw["answered"]
+        if not isinstance(replies, dict):
+            raise ValueError("unexpected_reply")
+        if "guidance" in raw:
+            if raw["guidance"] is not None and not isinstance(raw["guidance"], list):
+                raise ValueError("unexpected_reply")
+            next_guidance = raw["guidance"]
+        else:
+            next_guidance = current_guidance
+    else:
+        replies = raw
+        next_guidance = current_guidance
+    if not replies or not replies.keys() <= pending_keys:
+        raise ValueError("unexpected_reply")
+    return replies, next_guidance
 
 
 def _resolve_optional(explicit, inputs: dict, *keys, default=None):
@@ -473,19 +674,20 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
     raw_reprocess = _resolve_optional(reprocess_value_ids, inputs, "reprocess_value_ids", "reprocessValueIds", default=())
     raw_prior = _resolve_optional(prior_answers, inputs, "prior_answers", "priorAnswers", default={})
     raw_guidance = _resolve_optional(guidance, inputs, "guidance", default=())
-    effective_answers = {**(raw_prior if isinstance(raw_prior, dict) else {}), **answered}
+    prior_map = raw_prior if isinstance(raw_prior, dict) else {}
 
     raw_evidence = replace(project(directory, loaded), source_name=inputs["sourceName"])
     replay = Replay(
         inputs,
         manifest.digest,
-        effective_answers,
+        answered,
         effective_options=effective_options,
         pdf=pdf,
         passages=raw_evidence.passages,
         place_cache=place_cache,
         adopted_snapshot=raw_adopted,
         reprocess_value_ids=raw_reprocess,
+        prior_answers=prior_map,
         guidance=raw_guidance,
         unit_cache=unit_cache,
     )
@@ -536,13 +738,24 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
         if result is None and replay.discovery is not None
         else None
     )
+    pending_list = list(replay.pending.values())
+    conc = _effective_concurrency(inputs)
+    reading = (
+        sorted({
+            replay.pending_records[p["key"]]
+            for p in pending_list[:conc]
+            if p["key"] in replay.pending_records
+        })
+        if result is None
+        else []
+    )
     return {
-        "pending": list(replay.pending.values()),
+        "pending": pending_list,
         "done": result is not None,
         "rejected": sorted(replay.rejected),
         "truncated": unrecovered,
         "discovery": discovery,
-        "reading": sorted(replay.reading_records) if result is None else [],
+        "reading": reading,
         "recordsFinal": bool(replay.lease.records_final or result is not None),
         **({"plannedUnits": replay.lease.planned_units} if replay.lease.planned_units is not None else {}),
         "snapshot": replay.lease.snapshot(result, planner_scopes=replay.scopes),
@@ -582,9 +795,11 @@ if __name__ == "__main__":
             line = sys.stdin.buffer.readline()
             if not line or state["done"]:
                 break
-            replies = json.loads(line)
-            if not replies or not replies.keys() <= {p["key"] for p in state["pending"]}:
-                raise ValueError("unexpected_reply")
+            replies, guidance = _parse_round_message(
+                json.loads(line),
+                {p["key"] for p in state["pending"]},
+                guidance,
+            )
             answers.update(replies)
     except Exception as error:
         allowed = {"invalid_answer", "invalid_budget", "context_exceeded", "stale_source"}

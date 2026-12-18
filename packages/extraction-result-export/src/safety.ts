@@ -15,6 +15,37 @@ export const EXCEL_TRUNCATION_SUFFIX = "… [cut: the full value is in FREE]";
 export const protectFormula = (value: string): string =>
   FORMULA_PREFIX.test(value.normalize("NFKC")) ? `'${value}` : value;
 
+/**
+ * Protects spreadsheet column headers against formula interpretation and deterministically
+ * disambiguates any protected header that collides with another column header (for example,
+ * `＝total` and `'＝total` both protecting to `'＝total`).
+ */
+export function protectHeaders(columns: readonly string[]): string[] {
+  const protectedNames = columns.map(protectFormula);
+  const unchanged = new Set<string>();
+  for (let index = 0; index < columns.length; index += 1) {
+    if (protectedNames[index] === columns[index]) unchanged.add(protectedNames[index]!);
+  }
+  const reserved = new Set<string>([...columns, ...protectedNames]);
+  const used = new Set<string>();
+  return columns.map((raw, index) => {
+    const safe = protectedNames[index]!;
+    if (safe === raw) {
+      used.add(safe);
+      return safe;
+    }
+    let candidate = safe;
+    if (unchanged.has(candidate) || used.has(candidate)) {
+      for (let ordinal = 2; ; ordinal += 1) {
+        candidate = `${safe} (${ordinal})`;
+        if (!reserved.has(candidate) && !used.has(candidate)) break;
+      }
+    }
+    used.add(candidate);
+    return candidate;
+  });
+}
+
 /** Truncates a string cell past Excel's safe character limit with a visible note. */
 export const fitExcelCell = (value: CellValue): CellValue =>
   typeof value === "string" && value.length > EXCEL_CELL_LIMIT

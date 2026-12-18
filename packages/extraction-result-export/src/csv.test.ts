@@ -36,3 +36,27 @@ test("writes an empty cell where a record has no value for a column", () => {
     "a,b\r\n1,\r\n,2",
   );
 });
+
+test("disambiguates duplicate headers produced by NFKC formula protection", () => {
+  assert.equal(
+    serializeCsv({
+      columns: ["\uFF1Dtotal", "'\uFF1Dtotal"],
+      rows: [{ "\uFF1Dtotal": 10, "'\uFF1Dtotal": 20 }],
+    }),
+    "'\uFF1Dtotal (2),'\uFF1Dtotal\r\n10,20",
+  );
+  assert.equal(
+    serializeCsv({
+      columns: ["'\uFF1Dtotal", "\uFF1Dtotal"],
+      rows: [{ "'\uFF1Dtotal": 20, "\uFF1Dtotal": 10 }],
+    }),
+    "'\uFF1Dtotal,'\uFF1Dtotal (2)\r\n20,10",
+  );
+  assert.equal(
+    serializeCsv({
+      columns: ["=total", "'=total", "=total (2)"],
+      rows: [{ "=total": 1, "'=total": 2, "=total (2)": 3 }],
+    }),
+    "'=total (3),'=total,'=total (2)\r\n1,2,3",
+  );
+});

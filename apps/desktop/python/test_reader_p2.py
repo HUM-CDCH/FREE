@@ -6,6 +6,8 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -334,7 +336,8 @@ def test_change_inputs_reuses_historical_coverage_and_prior_answers_without_rebi
     assert state_zero_calls["pending"] == []
     assert {v["modelValue"] for v in state_zero_calls["snapshot"]["values"]} == {"Alpha artifact", "Beta artifact"}
 
-    # 2. Adopting snapshot with only record 1's value in reprocess_value_ids re-reads ONLY record 1!
+    # 2. Adopting snapshot with only record 1's value in reprocess_value_ids re-reads ONLY record 1,
+    # even when realistic production prior_answers from v1 are passed!
     beta_val = next(v for v in state1["snapshot"]["values"] if v["modelValue"] == "Beta artifact")
     alpha_val = next(v for v in state1["snapshot"]["values"] if v["modelValue"] == "Alpha artifact")
     answers_v2: dict[str, dict] = {}
@@ -344,6 +347,7 @@ def test_change_inputs_reuses_historical_coverage_and_prior_answers_without_rebi
         state_reproc = reader.step(
             inputs_v2, tmp_path, answers_v2, None, fresh,
             adopted_snapshot=adopted_snap, reprocess_value_ids=[beta_val["id"]],
+            prior_answers=answers_v1,
         )
         if state_reproc["done"]:
             break
@@ -353,6 +357,7 @@ def test_change_inputs_reuses_historical_coverage_and_prior_answers_without_rebi
             answers_v2[req["key"]] = _reply_catalog(req, {"Entry 2:": "Beta updated"})
             fresh.add(req["key"])
     assert state_reproc["done"] is True
+    assert any(req["stage"] in ("entry", "record") for req in reprocess_calls)
     # Entry 1 (Alpha) was masked out of every prompt!
     assert all("Alpha artifact" not in req["user"] for req in reprocess_calls)
     by_id = {v["id"]: v["modelValue"] for v in state_reproc["snapshot"]["values"]}
@@ -494,9 +499,328 @@ def test_start_page_orders_nearest_entry_first(tmp_path: Path):
     entry_reqs = [p for p in st_entries["pending"] if p["stage"] in ("entry", "record")]
     assert len(entry_reqs) == 2
     assert "PageFive" in entry_reqs[0]["user"]
-    assert st_entries["reading"] == [0, 1]
+    assert entry_reqs[0]["entryOrdinal"] == 1
+    assert entry_reqs[1]["entryOrdinal"] == 0
+    # catalogConcurrency is 1, so only the first dispatched entry (ordinal 1) is actively reading.
+    assert st_entries["reading"] == [1]
     assert st_entries["recordsFinal"] is True
     assert len(st_entries["plannedUnits"]) == 2
+
+    # Raising catalogConcurrency to 2 reports both entries as actively reading.
+    st_entries_c2 = reader.step({**inputs_p5, "catalogConcurrency": 2}, tmp_path, answers, None, ())
+    assert st_entries_c2["reading"] == [0, 1]
+
+
+def test_explicit_reprocess_bypasses_prior_answers_for_one_record_catalog_and_reuses_discovery(tmp_path: Path):
+    """Finding #4: Reprocessing a completed value in a 1-record Catalog with production prior_answers
+    must reuse discovery without re-billing while forcing a fresh entry model call."""
+    reader = _load_reader()
+    inputs_v1 = _make_catalog_fixture(tmp_path, {
+        1: ["Entry 1: Alpha artifact"],
+    }, replay_key_version=2)
+
+    answers_v1: dict[str, dict] = {}
+    fresh: set[str] = set()
+    v1_entry_keys: set[str] = set()
+    for _ in range(8):
+        state1 = reader.step(inputs_v1, tmp_path, answers_v1, None, fresh)
+        if state1["done"]:
+            break
+        fresh = set()
+        for req in state1["pending"]:
+            if req["stage"] in ("entry", "record"):
+                v1_entry_keys.add(req["key"])
+            answers_v1[req["key"]] = _reply_catalog(req, {"Entry 1:": "Alpha artifact"})
+            fresh.add(req["key"])
+    assert state1["done"] is True
+    assert len(v1_entry_keys) == 1
+    alpha_val = state1["snapshot"]["values"][0]
+    assert alpha_val["modelValue"] == "Alpha artifact"
+    adopted_snap = {"id": "snapshot:1", **state1["snapshot"]}
+
+    # Change concurrency (v2 binding preserves identical call keys!) and explicitly reprocess alpha_val.
+    inputs_v2 = {
+        **inputs_v1,
+        "selectionId": "55555555-5555-4555-8555-555555555555",
+        "catalogConcurrency": 4,
+    }
+    answers_v2: dict[str, dict] = {}
+    fresh = set()
+    issued_stages: list[str] = []
+    issued_keys: list[str] = []
+    for _ in range(8):
+        state2 = reader.step(
+            inputs_v2, tmp_path, answers_v2, None, fresh,
+            adopted_snapshot=adopted_snap,
+            reprocess_value_ids=[alpha_val["id"]],
+            prior_answers=answers_v1,
+        )
+        if state2["done"]:
+            break
+        fresh = set()
+        for req in state2["pending"]:
+            issued_stages.append(req["stage"])
+            issued_keys.append(req["key"])
+            answers_v2[req["key"]] = _reply_catalog(req, {"Entry 1:": "Alpha refreshed"})
+            fresh.add(req["key"])
+
+    assert state2["done"] is True
+    # Discovery stayed cached from prior_answers (0 discovery calls), while the reprocessed entry issued a fresh call
+    # despite its exact unit_key existing in prior_answers!
+    assert "discovery" not in issued_stages
+    assert issued_stages == ["entry"]
+    assert set(issued_keys) == v1_entry_keys
+    assert state2["snapshot"]["values"][0]["modelValue"] == "Alpha refreshed"
+
+    # Once answered in the current selection (answers_v2), re-running step replays the fresh answer with 0 calls.
+    state2_cached = reader.step(
+        inputs_v2, tmp_path, answers_v2, None, (),
+        adopted_snapshot=adopted_snap,
+        reprocess_value_ids=[alpha_val["id"]],
+        prior_answers=answers_v1,
+    )
+    assert state2_cached["done"] is True
+    assert state2_cached["pending"] == []
+    assert state2_cached["snapshot"]["values"][0]["modelValue"] == "Alpha refreshed"
+
+
+def test_explicit_reprocess_document_field_bypasses_prior_answers(tmp_path: Path):
+    """Finding #4: Reprocessing a completed document-level field must bypass prior_answers for stage='document'."""
+    reader = _load_reader()
+    inputs_v1 = _make_catalog_fixture(tmp_path, {
+        1: ["Catalog Edition 1924", "Entry 1: Alpha artifact"],
+    }, replay_key_version=2)
+    inputs_v1["schema"]["schemaNodes"].append({
+        "id": "edition",
+        "name": "edition",
+        "type": "string",
+        "valueSource": "document",
+    })
+
+    def reply(req: dict, edition_val: str) -> dict:
+        if req["stage"] == "document":
+            return {
+                "text": json.dumps({"edition": {"value": edition_val, "quote": "Catalog Edition 1924"}}),
+                "inputTokens": 60,
+                "outputTokens": 40,
+            }
+        return _reply_catalog(req, {"Entry 1:": "Alpha artifact"})
+
+    answers_v1: dict[str, dict] = {}
+    fresh: set[str] = set()
+    v1_doc_keys: set[str] = set()
+    for _ in range(10):
+        st1 = reader.step(inputs_v1, tmp_path, answers_v1, None, fresh)
+        if st1["done"]:
+            break
+        fresh = set()
+        for req in st1["pending"]:
+            if req["stage"] == "document":
+                v1_doc_keys.add(req["key"])
+            answers_v1[req["key"]] = reply(req, "Edition 1924")
+            fresh.add(req["key"])
+    assert st1["done"] is True
+    assert len(v1_doc_keys) == 1
+    edition_val = next(v for v in st1["snapshot"]["values"] if v["fieldId"] == "edition")
+    assert edition_val["modelValue"] == "Edition 1924"
+    adopted_snap = {"id": "snapshot:1", **st1["snapshot"]}
+
+    inputs_v2 = {
+        **inputs_v1,
+        "selectionId": "55555555-5555-4555-8555-555555555555",
+        "catalogConcurrency": 2,
+    }
+    answers_v2: dict[str, dict] = {}
+    fresh = set()
+    stages_v2: list[str] = []
+    v2_doc_keys: set[str] = set()
+    for _ in range(10):
+        st2 = reader.step(
+            inputs_v2, tmp_path, answers_v2, None, fresh,
+            adopted_snapshot=adopted_snap,
+            reprocess_value_ids=[edition_val["id"]],
+            prior_answers=answers_v1,
+        )
+        if st2["done"]:
+            break
+        fresh = set()
+        for req in st2["pending"]:
+            stages_v2.append(req["stage"])
+            if req["stage"] == "document":
+                v2_doc_keys.add(req["key"])
+            answers_v2[req["key"]] = reply(req, "Edition 1924 revised")
+            fresh.add(req["key"])
+
+    assert st2["done"] is True
+    assert "document" in stages_v2
+    assert "entry" not in stages_v2
+    # The exact document call key existed in prior_answers and was bypassed for explicit reprocessing.
+    assert v2_doc_keys == v1_doc_keys
+    by_field = {v["fieldId"]: v["modelValue"] for v in st2["snapshot"]["values"]}
+    assert by_field["edition"] == "Edition 1924 revised"
+    assert by_field["title"] == "Alpha artifact"
+
+
+def test_mid_attempt_guidance_refresh_and_exclusion_in_interactive_loop(tmp_path: Path):
+    """Finding #7: Interactive stdin/stdout loop refreshes guidance on every round reply without invalidating
+    already-answered calls, and immediately updates/excludes guidance on pre-planned pending entries."""
+    inputs = _make_catalog_fixture(tmp_path, {
+        1: ["Entry 1: Alpha artifact"],
+        2: ["Entry 2: Beta artifact"],
+        3: ["Entry 3: Gamma artifact"],
+    }, replay_key_version=2)
+    markers = {
+        "Entry 1:": "Alpha artifact",
+        "Entry 2:": "Beta artifact",
+        "Entry 3:": "Gamma artifact",
+    }
+    title_node = inputs["schema"]["schemaNodes"][0]
+    guidance_1 = [{
+        "id": "corr-1",
+        "included": True,
+        "candidate": {
+            "fieldId": "title",
+            "meaning": field_meaning(title_node),
+            "node": title_node,
+            "value": "Guidance One",
+        },
+    }]
+    guidance_2 = [{
+        "id": "corr-2",
+        "included": True,
+        "candidate": {
+            "fieldId": "title",
+            "meaning": field_meaning(title_node),
+            "node": title_node,
+            "value": "Guidance Two",
+        },
+    }]
+
+    proc = subprocess.Popen(
+        [sys.executable, str(READER_PATH)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        def exchange(msg: dict) -> dict:
+            proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            assert line, proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "empty stdout"
+            return json.loads(line.decode("utf-8"))
+
+        # Initial frame: discovery (never receives guidance).
+        state = exchange({
+            "inputs": inputs,
+            "directory": str(tmp_path),
+            "pdf": None,
+            "answers": {},
+            "guidance": guidance_1,
+        })
+        while not state["done"] and all(p["stage"] == "discovery" for p in state["pending"]):
+            assert state["reading"] == []
+            assert all("entryOrdinal" not in p for p in state["pending"])
+            assert all("Researcher correction examples" not in p["system"] for p in state["pending"])
+            disc_replies = {p["key"]: _reply_catalog(p, markers) for p in state["pending"]}
+            state = exchange({"answered": disc_replies, "guidance": guidance_1})
+
+        # Entry round 1: all 3 entries are planned in pending, concurrency=1 -> only entry 0 is reading.
+        assert state["done"] is False
+        assert len(state["pending"]) == 3
+        assert state["reading"] == [0]
+        assert [p["entryOrdinal"] for p in state["pending"]] == [0, 1, 2]
+        req0 = state["pending"][0]
+        assert "Guidance One" in req0["system"]
+        assert "Guidance Two" not in req0["system"]
+
+        # Answer entry 0 AND replace guidance_1 with guidance_2 mid-attempt!
+        state = exchange({
+            "answered": {req0["key"]: _reply_catalog(req0, markers)},
+            "guidance": guidance_2,
+        })
+
+        # Entry round 2: entry 0 stays cached (not re-asked); entry 1 immediately picks up guidance_2!
+        assert state["done"] is False
+        assert len(state["pending"]) == 2
+        assert req0["key"] not in {p["key"] for p in state["pending"]}
+        assert state["reading"] == [1]
+        req1 = state["pending"][0]
+        assert req1["entryOrdinal"] == 1
+        assert "Guidance Two" in req1["system"]
+        assert "Guidance One" not in req1["system"]
+
+        # Answer entry 1 AND exclude all guidance (empty list) mid-attempt!
+        state = exchange({
+            "answered": {req1["key"]: _reply_catalog(req1, markers)},
+            "guidance": [],
+        })
+
+        # Entry round 3: entries 0 and 1 stay cached; entry 2 has NO guidance at all!
+        assert state["done"] is False
+        assert len(state["pending"]) == 1
+        assert state["reading"] == [2]
+        req2 = state["pending"][0]
+        assert req2["entryOrdinal"] == 2
+        assert "Researcher correction examples" not in req2["system"]
+
+        # Answer entry 2 -> completes cleanly.
+        state = exchange({
+            "answered": {req2["key"]: _reply_catalog(req2, markers)},
+            "guidance": [],
+        })
+        assert state["done"] is True
+        assert state["pending"] == []
+        assert state["reading"] == []
+        assert {v["modelValue"] for v in state["snapshot"]["values"]} == {
+            "Alpha artifact", "Beta artifact", "Gamma artifact",
+        }
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=10)
+    assert proc.returncode == 0
+
+
+def test_catalog_reading_caps_to_concurrency_and_emits_entry_ordinal(tmp_path: Path):
+    """Finding #18: Pending calls carry entryOrdinal for catalog entries and `reading` reports only the
+    active batch capped to catalogConcurrency instead of all queued entries."""
+    reader = _load_reader()
+    pages = {i: [f"Entry {i}: Item {i}"] for i in range(1, 6)}
+    markers = {f"Entry {i}:": f"Item {i}" for i in range(1, 6)}
+    inputs = _make_catalog_fixture(tmp_path, pages, replay_key_version=2)
+
+    answers: dict[str, dict] = {}
+    fresh: set[str] = set()
+    st = None
+    for _ in range(6):
+        st = reader.step(inputs, tmp_path, answers, None, fresh)
+        if st["done"]:
+            break
+        if all(p["stage"] == "discovery" for p in st["pending"]):
+            assert st["reading"] == []
+            assert all("entryOrdinal" not in p for p in st["pending"])
+            fresh = set()
+            for req in st["pending"]:
+                answers[req["key"]] = _reply_catalog(req, markers)
+                fresh.add(req["key"])
+            continue
+        break
+
+    assert st is not None and not st["done"]
+    assert len(st["pending"]) == 5
+    assert [p["entryOrdinal"] for p in st["pending"]] == [0, 1, 2, 3, 4]
+    assert st["reading"] == [0]
+
+    st_c2 = reader.step({**inputs, "catalogConcurrency": 2}, tmp_path, answers, None, ())
+    assert st_c2["reading"] == [0, 1]
+
+    st_c4 = reader.step({**inputs, "catalogConcurrency": 4}, tmp_path, answers, None, ())
+    assert st_c4["reading"] == [0, 1, 2, 3]
+
+    # Concurrency above Desktop's cap of 4 is still clamped to 4.
+    st_c9 = reader.step({**inputs, "catalogConcurrency": 9}, tmp_path, answers, None, ())
+    assert st_c9["reading"] == [0, 1, 2, 3]
 
 
 def test_source_only_calls_never_receive_guidance(tmp_path: Path):

@@ -387,7 +387,7 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
     }).start()
     undoActor.send({ type: 'undo' })
     await waitFor(() => expect(undoActor.getSnapshot().matches('saved')).toBe(true))
-    expect(api.readHistory).toHaveBeenCalledWith('ext-1')
+    expect(api.readHistory).toHaveBeenCalledWith('ext-1', undefined, { valueId: 'rec-0:title', includeSnapshots: false })
     expect(api.saveCorrection).toHaveBeenLastCalledWith('ext-1', value.id, expect.objectContaining({ action: 'PENDING' }))
     undoActor.stop()
     expect(fetchSpy).not.toHaveBeenCalled()
@@ -866,6 +866,122 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
     expect(ok).toBe(true)
     expect(batchSaved).toHaveLength(1)
     expect(batchSaved[0]!.filename).toBe('Batch-batch-extraction-results.csv')
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it('renders a single Extraction model picker in localSelectionControls mode and forwards targetId on save', async () => {
+    setDefaultDurableApiForbidden(true)
+    const saveSelection = vi.fn(async () => undefined)
+    const api = makeMockApi({
+      capabilities: { localSelectionControls: true },
+      readExtractionModels: vi.fn(async () => ({
+        defaults: { fields: 'conn-1', reasoning: 'conn-1' },
+        models: [
+          { key: 'conn-1', repo: 'gpt-6.3-astra · Codex CLI (codex://local)', roles: ['fields', 'reasoning'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
+          { key: 'conn-2', repo: 'gpt-5 · OpenAI (https://api.openai.com/v1)', roles: ['fields', 'reasoning'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
+        ],
+      })),
+      saveSelection,
+    })
+    const state = makeState({
+      selection: {
+        ...makeState().selection,
+        target: { id: 'conn-1', model: 'gpt-6.3-astra' },
+      } as never,
+    })
+    const onSaved = vi.fn()
+    render(
+      <DurableApiProvider api={api}>
+        <DurableInputs
+          attempt={makeAttempt()}
+          state={state}
+          acknowledged={3}
+          currentSchema="schema-rev-1"
+          onSaved={onSaved}
+          onEdited={async () => {}}
+          onCancel={() => {}}
+        />
+      </DurableApiProvider>,
+    )
+
+    const picker = await screen.findByRole('button', { name: 'Extraction model' })
+    expect(screen.queryByRole('button', { name: 'Field values model' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Reasoning model' })).toBeNull()
+
+    fireEvent.click(picker)
+    const conn2Option = await screen.findByRole('option', { name: /gpt-5 · OpenAI/i })
+    fireEvent.click(conn2Option)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save pending inputs' }))
+    await waitFor(() => expect(saveSelection).toHaveBeenCalledTimes(1))
+    expect(saveSelection).toHaveBeenCalledWith(
+      'ext-1',
+      expect.objectContaining({
+        expectedVersion: 3,
+        schemaRevisionId: 'schema-rev-1',
+        targetId: 'conn-2',
+      }),
+    )
+    expect(onSaved).toHaveBeenCalledTimes(1)
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it('reports historical: true for an initialCut and historical: false after clicking Show the latest results', async () => {
+    setDefaultDurableApiForbidden(true)
+    const livePage = makePage([makeValue({ modelValue: 'Live' })], { snapshotVersion: 1, feedbackVersion: 3 })
+    const historicalPage = makePage([makeValue({ modelValue: 'Finalized' })], {
+      snapshotVersion: 1,
+      feedbackVersion: 2,
+      finalization: { id: 'fin-1', snapshotVersion: 1, feedbackVersion: 2, createdAt: '2026-12-10T10:00:00Z' },
+    } as never)
+    const api = makeMockApi({
+      readHead: vi.fn(async () => makeState({ snapshotVersion: 1, feedbackVersion: 3 })),
+      readValues: vi.fn(async (_id, query) => (Number(query.feedbackVersion) === 2 ? historicalPage : livePage)),
+    })
+    const reader = createDurableReader(makeAttempt(), api)
+    const cuts: Array<{ extractionId: string; snapshotVersion: number; feedbackVersion: number; readOnly: boolean; historical?: boolean } | null> = []
+
+    render(
+      <DurableApiProvider api={api}>
+        <DurableResults
+          attempt={makeAttempt()}
+          reader={reader}
+          initialCut={{ snapshotVersion: 1, feedbackVersion: 2 }}
+          drafts={createCellDrafts()}
+          document={null}
+          documentRevisionId="src-rev-1"
+          currentSchema={null}
+          sourceDocumentName="Catalog.pdf"
+          onEvidence={() => {}}
+          selection={createSelectionChannel()}
+          onDisplayedCut={(cut) => cuts.push(cut)}
+        />
+      </DurableApiProvider>,
+    )
+
+    await waitFor(() => {
+      expect(cuts.at(-1)).toEqual({
+        extractionId: 'ext-1',
+        snapshotVersion: 1,
+        feedbackVersion: 2,
+        readOnly: true,
+        historical: true,
+      })
+    })
+
+    const showLatestBtn = await screen.findByRole('button', { name: 'Show the latest results' })
+    fireEvent.click(showLatestBtn)
+
+    await waitFor(() => {
+      expect(cuts.at(-1)).toEqual({
+        extractionId: 'ext-1',
+        snapshotVersion: 1,
+        feedbackVersion: 3,
+        readOnly: false,
+        historical: false,
+      })
+    })
+    reader.dispose()
     expect(fetchSpy).not.toHaveBeenCalled()
   })
 })

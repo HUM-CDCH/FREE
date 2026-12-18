@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { EvidenceLink } from 'extraction/durable-types'
-import type { ParsedEvidenceAnchor } from 'extraction/parsed-document'
+import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-document'
 import type { SavedSchemaDefinition } from 'extraction/schema'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords'
 import { ChatStep } from '../../studio/src/ChatStep'
@@ -297,6 +297,128 @@ export function resolveDisplayedSourceRevisionId(
   job: Pick<JobSummary, 'inputs'> | undefined,
 ): string | undefined {
   return view === 'results' && job ? job.inputs.sourceRevisionId : source?.id
+}
+
+export type ViewerSourceResolution = {
+  pdfId: string | undefined
+  parsedDocument: ParsedDocument | null
+  markdown: string | null
+  historicalBanner: string | null
+}
+
+/**
+ * Resolves the exact PDF revision, ParsedDocument, and Markdown shown in the document pane.
+ * Never substitutes the current source revision's ParsedDocument/Markdown when viewing an
+ * extraction or Compare evidence jump that belongs to a historical source revision.
+ */
+export function resolveViewerSource(input: {
+  view: InspectorView
+  currentSourceId: string | undefined
+  displayedPdfId: string | undefined
+  shownJobId: string | undefined
+  baseSource: { id: string; source: PinnedExtractionSource | null } | null
+  pinnedSource: { extractionId: string; source: PinnedExtractionSource } | null
+  compareSource: { extractionId: string; sourceRevisionId: string | null; source: PinnedExtractionSource } | null
+}): ViewerSourceResolution {
+  const { view, currentSourceId, displayedPdfId, shownJobId, baseSource, pinnedSource, compareSource } = input
+  if (view === 'compare' && compareSource) {
+    const isHistorical = Boolean(compareSource.sourceRevisionId && currentSourceId && compareSource.sourceRevisionId !== currentSourceId)
+    return {
+      pdfId: compareSource.sourceRevisionId ?? currentSourceId,
+      parsedDocument: compareSource.source.document,
+      markdown: compareSource.source.markdown,
+      historicalBanner: isHistorical ? 'Showing the source revision saved with this compared extraction.' : null,
+    }
+  }
+  if (view === 'results' && displayedPdfId && currentSourceId && displayedPdfId !== currentSourceId) {
+    const matchedPinned = pinnedSource && pinnedSource.extractionId === shownJobId ? pinnedSource.source : null
+    return {
+      pdfId: displayedPdfId,
+      parsedDocument: matchedPinned?.document ?? null,
+      markdown: matchedPinned?.markdown ?? null,
+      historicalBanner: matchedPinned ? 'Showing the source revision saved with this extraction.' : null,
+    }
+  }
+  const matchedBase = baseSource && currentSourceId && baseSource.id === currentSourceId ? baseSource.source : null
+  return {
+    pdfId: displayedPdfId,
+    parsedDocument: matchedBase?.document ?? null,
+    markdown: matchedBase?.markdown ?? null,
+    historicalBanner: null,
+  }
+}
+
+export type CompareEvidenceDispatchDeps = {
+  getCurrentDocument: () => ParsedDocument | null
+  getCurrentSourceId: () => string | undefined
+  getJobSourceRevisionId: (extractionId: string) => string | null
+  getCachedCompareSource: () => { extractionId: string; sourceRevisionId: string | null; source: PinnedExtractionSource } | null
+  setCompareSource: (next: { extractionId: string; sourceRevisionId: string | null; source: PinnedExtractionSource } | null) => void
+  onJump: (anchor: ParsedEvidenceAnchor, link?: ReviewEvidenceLink) => void
+  readPinnedSource: (extractionId: string, signal: AbortSignal) => Promise<PinnedExtractionSource | null>
+  abortRef: { current: AbortController | null }
+}
+
+/**
+ * Race-safe Compare evidence navigator: always cancels any in-flight historical source fetch
+ * BEFORE evaluating the synchronous current-source fast path, and switches the displayed
+ * PDF + Markdown revision whenever jumping to evidence from a historical source revision.
+ */
+export function dispatchCompareEvidence(
+  deps: CompareEvidenceDispatchDeps,
+  anchorId: string,
+  occurrenceIds?: readonly string[],
+  link?: ReviewEvidenceLink,
+  context?: CompareEvidenceContext,
+): void {
+  deps.abortRef.current?.abort()
+  deps.abortRef.current = null
+
+  const filterAnchor = (doc: ParsedDocument | null): ParsedEvidenceAnchor | null => {
+    const anchor = doc?.evidence_index.anchors.find(entry => entry.anchor_id === anchorId)
+    if (!anchor) return null
+    if (!occurrenceIds) return anchor
+    return anchor.kind === 'text'
+      ? { ...anchor, producer_observations: anchor.producer_observations.filter(occ => occurrenceIds.includes(occ.occurrence_id)) }
+      : { ...anchor, producer_observations: anchor.producer_observations.filter(occ => occurrenceIds.includes(occ.occurrence_id)) }
+  }
+
+  if (!context || context.currentSource !== false) {
+    const currentAnchor = filterAnchor(deps.getCurrentDocument())
+    if (currentAnchor) {
+      deps.setCompareSource(null)
+      deps.onJump(currentAnchor, link)
+      return
+    }
+  }
+
+  const targetId = context?.extractionId
+  if (!targetId) return
+
+  const cached = deps.getCachedCompareSource()
+  if (cached && cached.extractionId === targetId) {
+    const cachedAnchor = filterAnchor(cached.source.document)
+    if (cachedAnchor) {
+      deps.onJump(cachedAnchor, link)
+      return
+    }
+  }
+
+  const controller = new AbortController()
+  deps.abortRef.current = controller
+  const sourceRevisionId = deps.getJobSourceRevisionId(targetId)
+  void deps.readPinnedSource(targetId, controller.signal).then(loaded => {
+    if (controller.signal.aborted || !loaded) return
+    const historicalAnchor = filterAnchor(loaded.document)
+    if (!historicalAnchor) return
+    const currentSourceId = deps.getCurrentSourceId()
+    if (sourceRevisionId && currentSourceId && sourceRevisionId === currentSourceId && context?.currentSource !== false) {
+      deps.setCompareSource(null)
+    } else {
+      deps.setCompareSource({ extractionId: targetId, sourceRevisionId, source: loaded })
+    }
+    deps.onJump(historicalAnchor, link)
+  }, () => {})
 }
 
 export type NavLocationSnapshot = {
@@ -952,6 +1074,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   useEffect(() => () => { stopDialogResolveRef.current?.(false) }, [])
   const [baseParsedSource, setBaseParsedSource] = useState<{ id: string; source: PinnedExtractionSource | null } | null>(null)
   const [pinnedParsedSource, setPinnedParsedSource] = useState<{ extractionId: string; source: PinnedExtractionSource } | null>(null)
+  const [compareSource, setCompareSource] = useState<{ extractionId: string; sourceRevisionId: string | null; source: PinnedExtractionSource } | null>(null)
   const [evidenceRequest, setEvidenceRequest] = useState<EvidenceJumpRequest | null>(null)
   const evidenceJumpSeqRef = useRef(0)
   const compareSourceAbortRef = useRef<AbortController | null>(null)
@@ -1004,15 +1127,40 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     })
   }, [])
 
+  useEffect(() => {
+    if (view !== 'compare') {
+      compareSourceAbortRef.current?.abort()
+      compareSourceAbortRef.current = null
+      setCompareSource(null)
+    }
+  }, [view, documentId])
+
   const activePinnedSource = pinnedParsedSource && pinnedParsedSource.extractionId === shownId
     ? pinnedParsedSource.source
     : null
   const activeBaseSource = baseParsedSource && baseParsedSource.id === source?.id
     ? baseParsedSource.source
     : null
-  const inspectionSource = view === 'results' && activePinnedSource ? activePinnedSource : activeBaseSource
-  const inspectionDocument = inspectionSource?.document ?? null
-  const inspectionMarkdown = inspectionSource?.markdown ?? null
+  const pdfId = resolveDisplayedSourceRevisionId(view, source, job)
+  const activeBaseDocument = activeBaseSource?.document ?? null
+  const viewerSource = resolveViewerSource({
+    view,
+    currentSourceId: source?.id,
+    displayedPdfId: pdfId,
+    shownJobId: shownId,
+    baseSource: baseParsedSource,
+    pinnedSource: pinnedParsedSource,
+    compareSource,
+  })
+
+  const compareSourceRef = useRef(compareSource)
+  useLayoutEffect(() => { compareSourceRef.current = compareSource }, [compareSource])
+  const jobsRef = useRef(jobs)
+  useLayoutEffect(() => { jobsRef.current = jobs }, [jobs])
+  const currentSourceIdRef = useRef(source?.id)
+  useLayoutEffect(() => { currentSourceIdRef.current = source?.id }, [source?.id])
+  const activeBaseDocumentRef = useRef(activeBaseDocument)
+  useLayoutEffect(() => { activeBaseDocumentRef.current = activeBaseDocument }, [activeBaseDocument])
 
   const handleSelectEvidence = useCallback((anchor: ParsedEvidenceAnchor, link?: EvidenceLink) => {
     setEvidenceRequest({ seq: ++evidenceJumpSeqRef.current, anchor, link, compare: false })
@@ -1024,30 +1172,25 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     link?: ReviewEvidenceLink,
     context?: CompareEvidenceContext,
   ) => {
-    const dispatchAnchor = (doc: PinnedExtractionSource['document'] | null) => {
-      const anchor = doc?.evidence_index.anchors.find(entry => entry.anchor_id === anchorId)
-      if (!anchor) return false
-      const filtered: ParsedEvidenceAnchor = !occurrenceIds
-        ? anchor
-        : anchor.kind === 'text'
-          ? { ...anchor, producer_observations: anchor.producer_observations.filter(occ => occurrenceIds.includes(occ.occurrence_id)) }
-          : { ...anchor, producer_observations: anchor.producer_observations.filter(occ => occurrenceIds.includes(occ.occurrence_id)) }
-      setEvidenceRequest({ seq: ++evidenceJumpSeqRef.current, anchor: filtered, link, compare: true })
-      return true
-    }
-    if ((!context || context.currentSource !== false) && dispatchAnchor(inspectionDocument)) {
-      return
-    }
-    const targetId = context?.extractionId
-    if (!targetId) return
-    compareSourceAbortRef.current?.abort()
-    const controller = new AbortController()
-    compareSourceAbortRef.current = controller
-    void readDesktopParsedDocument(targetId, controller.signal).then(loaded => {
-      if (controller.signal.aborted || !loaded) return
-      dispatchAnchor(loaded.document)
-    }, () => {})
-  }, [inspectionDocument])
+    dispatchCompareEvidence(
+      {
+        getCurrentDocument: () => activeBaseDocumentRef.current,
+        getCurrentSourceId: () => currentSourceIdRef.current,
+        getJobSourceRevisionId: targetId => jobsRef.current.find(j => j.id === targetId)?.inputs.sourceRevisionId ?? null,
+        getCachedCompareSource: () => compareSourceRef.current,
+        setCompareSource,
+        onJump: (anchor, targetLink) => {
+          setEvidenceRequest({ seq: ++evidenceJumpSeqRef.current, anchor, link: targetLink, compare: true })
+        },
+        readPinnedSource: (targetId, signal) => readDesktopParsedDocument(targetId, signal),
+        abortRef: compareSourceAbortRef,
+      },
+      anchorId,
+      occurrenceIds,
+      link,
+      context,
+    )
+  }, [])
 
   function show(next: InspectorView, targetJobId?: string) {
     const pendingAdmittedJobId = source && pendingAdmittedJobRef.current?.documentId === source.documentId
@@ -1072,8 +1215,6 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     }
     apply()
   }
-
-  const pdfId = resolveDisplayedSourceRevisionId(view, source, job)
 
   function selectJob(j: JobSummary) {
     selectHistoricalJob({
@@ -1292,12 +1433,13 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       }
       runs={runs(jobs)}
     /> : <div className="flex h-full min-h-0 min-w-0 bg-canvas">
-      {pdfId && (
+      {viewerSource.pdfId && (
         <Pdf
-          key={pdfId}
-          id={pdfId}
-          parsedDocument={inspectionDocument}
-          markdown={inspectionMarkdown}
+          key={source.documentId}
+          id={viewerSource.pdfId}
+          parsedDocument={viewerSource.parsedDocument}
+          markdown={viewerSource.markdown}
+          historicalBanner={viewerSource.historicalBanner}
           extractionId={shownId ?? null}
           selection={selection}
           railOpen={railOpen}
@@ -1318,7 +1460,8 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
           projectName={projectName}
           source={source}
           activeSourceRevisionId={pdfId ?? source.id}
-          parsedDocument={inspectionDocument}
+          parsedDocument={activeBaseDocument}
+          pinnedParsedDocument={activePinnedSource?.document ?? null}
           view={view}
           onView={show}
           selectedSchemaId={selectedSchemaId}
@@ -1560,8 +1703,13 @@ export default function App() {
     void read()
     return () => { alive = false; clearTimeout(timer) }
   }, [projectId, revision, busy])
+  const dataRef = useRef(data)
+  useLayoutEffect(() => { dataRef.current = data }, [data])
   const durableApi = useMemo(
-    () => createDesktopDurableApi(call, { onMutate: () => update(v => v + 1) }),
+    () => createDesktopDurableApi(call, {
+      onMutate: () => update(v => v + 1),
+      getWorkspace: () => dataRef.current,
+    }),
     [],
   )
   const panel = archive && <Archive status={archive} active={!!data?.active} close={() => open(undefined)}

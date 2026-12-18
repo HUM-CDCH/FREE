@@ -33,11 +33,21 @@ registerHooks({
 const { default: DocumentHistory } = await import('../../studio/src/DocumentHistory')
 const { default: ValueHistory } = await import('../../studio/src/ValueHistory')
 const { default: ExtractionCompareView } = await import('../../studio/src/ExtractionCompareView')
-const { hasOpenJob, Session } = await import('../ui/session.ts')
-const { navigateWithFlush, workflowActionsState } = await import('../ui/App.tsx')
-const { flushInspectorBeforeExit } = await import('../ui/Inspector.tsx')
+const { explain, hasOpenJob, Session } = await import('../ui/session.ts')
+const {
+  dispatchCompareEvidence,
+  navigateWithFlush,
+  resolveViewerSource,
+  workflowActionsState,
+} = await import('../ui/App.tsx')
+const {
+  flushInspectorBeforeExit,
+  isResumeBlockedByPendingSelection,
+  resolveShownCut,
+} = await import('../ui/Inspector.tsx')
 const { pendingExtractSource } = await import('../ui/Project.tsx')
 const {
+  buildDesktopExtractionModelListing,
   createDesktopDurableApi,
   isDesktopTransientReadError,
   readDesktopParsedDocument,
@@ -444,6 +454,9 @@ test('desktopDurableApi enforces fail-closed HTTP guard and maps every DurableAp
     await api.adoptSelection(JOB_1, { expectedVersion: 4, selectionId: SEL_1, reprocessValueIds: ['val-1'] })
     assert.equal(mutations, 6, 'saveCorrection, saveCell, control, finalize, saveSelection, and adoptSelection must notify onMutate')
     await api.readHistory(JOB_1)
+    await api.readHistory(JOB_1, undefined, { valueId: 'val-1', includeSnapshots: false })
+    const compactHistoryCall = calls.filter(c => c.method === 'durableHistory').at(-1)
+    assert.deepEqual(compactHistoryCall?.params, { id: JOB_1, valueId: 'val-1', includeSnapshots: false })
     await api.readHistorySummary(JOB_1)
     await api.readDocumentHistory(PROJECT_ID, DOC_ID)
     await api.readValueHistory(PROJECT_ID, DOC_ID, JOB_1, 'val-1')
@@ -581,6 +594,7 @@ test('Review (Studio DurableResults host): flush guard, secret rejection, admiss
       snapshotVersion: 1,
       feedbackVersion: 0,
       readOnly: false,
+      historical: false,
     })
     assert.ok(flushHandle?.setLocked)
 
@@ -873,4 +887,200 @@ test('DocumentHistory, ValueHistory, and ExtractionCompareView run end-to-end ov
     setDefaultDurableApiForbidden(false)
     env.cleanup()
   }
+})
+
+test('P2 Round 1 regressions (#3, #5, #14, #15, #16): pendingSelection resume guard, historical source isolation, model target picker, Compare Markdown race, and live cut reset', async () => {
+  // #3: Staged pendingSelection disables Desktop Resume and session.ts explains selection_pending clearly.
+  assert.equal(isResumeBlockedByPendingSelection(null), false)
+  assert.equal(isResumeBlockedByPendingSelection({ pendingSelection: null }), false)
+  assert.equal(isResumeBlockedByPendingSelection({ pendingSelection: { id: SEL_1 } }), true)
+  assert.match(explain('selection_pending'), /Apply or discard staged input changes/i)
+
+  // #14: readExtractionModels exposes saved Desktop connections & saveSelection forwards full pinned target + advanced method options.
+  const conn1 = {
+    id: 'conn-1',
+    provider: 'codex-cli' as const,
+    model: 'gpt-6.3-astra',
+    baseUrl: 'codex://local',
+    credential: 'none' as const,
+    contextTokens: 128000,
+    maxTokens: 8192,
+  }
+  const conn2 = {
+    id: 'conn-2',
+    provider: 'openai' as const,
+    model: 'gpt-5',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'session' as const,
+    contextTokens: 128000,
+    maxTokens: 8192,
+  }
+  const workspace = {
+    connections: [conn1, conn2],
+    roles: { extract: conn1, chat: null, schema: null },
+    effectiveRoles: { extract: 'conn-1', chat: 'conn-1', schema: 'conn-1' },
+    sessionMissing: ['conn-2'],
+    codexRuntime: { state: 'ready' as const },
+  }
+  const listing = buildDesktopExtractionModelListing(workspace as never)
+  assert.ok(listing)
+  assert.equal(listing.defaults.fields, 'conn-1')
+  assert.equal(listing.models.find(m => m.key === 'conn-1')?.serving, true)
+  assert.equal(listing.models.find(m => m.key === 'conn-2')?.serving, false)
+
+  const saveCalls: Array<{ method: string; params: Record<string, unknown> }> = []
+  const api = createDesktopDurableApi(
+    async <T,>(method: string, params: object = {}): Promise<T> => {
+      saveCalls.push({ method, params: params as Record<string, unknown> })
+      return { selectionId: SEL_1, controlVersion: 5 } as T
+    },
+    { getWorkspace: () => ({ ...workspace, sessionMissing: [] }) as never },
+  )
+  const listedViaApi = await api.readExtractionModels()
+  assert.equal(listedViaApi?.models.length, 2)
+  assert.equal(listedViaApi?.models.find(m => m.key === 'conn-2')?.serving, true)
+
+  const advancedMethod = { models: null, settings: { unified: { overlap: 300, input_tokens: 16000 } } }
+  await api.saveSelection(JOB_1, {
+    expectedVersion: 4,
+    schemaRevisionId: SCHEMA_REV_1,
+    method: advancedMethod,
+    targetId: 'conn-2',
+    startPage: 2,
+    catalogConcurrency: 3,
+  })
+  assert.deepEqual(saveCalls.at(-1)?.params, {
+    id: JOB_1,
+    expectedVersion: 4,
+    schemaRevisionId: SCHEMA_REV_1,
+    method: advancedMethod,
+    target: conn2,
+    startPage: 2,
+    catalogConcurrency: 3,
+  })
+  await assert.rejects(
+    () => api.saveSelection(JOB_1, {
+      expectedVersion: 5,
+      schemaRevisionId: SCHEMA_REV_1,
+      method: advancedMethod,
+      targetId: 'deleted-conn',
+    }),
+    /connection changed/i,
+  )
+
+  // #5: Viewing a historical extraction from an older source revision NEVER exposes the newer revision's ParsedDocument/Markdown.
+  const currentDoc = makeParsedDocument()
+  const historicalDoc = {
+    ...currentDoc,
+    evidence_index: {
+      anchors: [
+        {
+          ...currentDoc.evidence_index.anchors[0]!,
+          anchor_id: 'hist-anchor',
+        },
+      ],
+    },
+  } as ParsedDocument
+  const whileLoadingHistorical = resolveViewerSource({
+    view: 'results',
+    currentSourceId: 'src-rev-2',
+    displayedPdfId: 'src-rev-1',
+    shownJobId: JOB_1,
+    baseSource: { id: 'src-rev-2', source: { document: currentDoc, markdown: 'Current R2 Markdown' } },
+    pinnedSource: null,
+    compareSource: null,
+  })
+  assert.equal(whileLoadingHistorical.pdfId, 'src-rev-1')
+  assert.equal(whileLoadingHistorical.parsedDocument, null, 'must never show R2 ParsedDocument on an R1 extraction')
+  assert.equal(whileLoadingHistorical.markdown, null, 'must never show R2 Markdown on an R1 extraction')
+
+  const afterHistoricalLoaded = resolveViewerSource({
+    view: 'results',
+    currentSourceId: 'src-rev-2',
+    displayedPdfId: 'src-rev-1',
+    shownJobId: JOB_1,
+    baseSource: { id: 'src-rev-2', source: { document: currentDoc, markdown: 'Current R2 Markdown' } },
+    pinnedSource: { extractionId: JOB_1, source: { document: historicalDoc, markdown: 'Historical R1 Markdown' } },
+    compareSource: null,
+  })
+  assert.equal(afterHistoricalLoaded.pdfId, 'src-rev-1')
+  assert.equal(afterHistoricalLoaded.parsedDocument, historicalDoc)
+  assert.equal(afterHistoricalLoaded.markdown, 'Historical R1 Markdown')
+  assert.ok(afterHistoricalLoaded.historicalBanner)
+
+  // #15: Compare switches Markdown + PDF to the historical source revision AND aborts an in-flight historical fetch before taking the current-source fast path.
+  let activeCompareSource: { extractionId: string; sourceRevisionId: string | null; source: { document: ParsedDocument; markdown: string } } | null = null
+  const jumps: string[] = []
+  const abortRef: { current: AbortController | null } = { current: null }
+  let slowHistoricalGate = Promise.withResolvers<{ document: ParsedDocument; markdown: string } | null>()
+  let abortedSignals = 0
+
+  const deps = {
+    getCurrentDocument: () => currentDoc,
+    getCurrentSourceId: () => 'src-rev-2',
+    getJobSourceRevisionId: (id: string) => (id === JOB_1 ? 'src-rev-1' : 'src-rev-2'),
+    getCachedCompareSource: () => activeCompareSource,
+    setCompareSource: (next: typeof activeCompareSource) => { activeCompareSource = next },
+    onJump: (anchor: { anchor_id: string }) => { jumps.push(anchor.anchor_id) },
+    readPinnedSource: async (_id: string, signal: AbortSignal) => {
+      signal.addEventListener('abort', () => { abortedSignals += 1 })
+      return slowHistoricalGate.promise
+    },
+    abortRef,
+  }
+
+  // Click 1: start slow historical Compare fetch.
+  dispatchCompareEvidence(deps, 'hist-anchor', undefined, undefined, { extractionId: JOB_1, currentSource: false })
+  assert.equal(jumps.length, 0)
+  // Click 2: immediately click current-source Compare anchor -> must abort slow fetch BEFORE fast path!
+  dispatchCompareEvidence(deps, 'bundled-anchor', undefined, undefined, { extractionId: JOB_2, currentSource: true })
+  assert.equal(abortedSignals, 1, 'in-flight historical fetch must abort before synchronous current-source fast path')
+  assert.deepEqual(jumps, ['bundled-anchor'])
+  assert.equal(activeCompareSource, null)
+
+  // Resolving the aborted historical promise late MUST NOT override the current-source jump!
+  slowHistoricalGate.resolve({ document: historicalDoc, markdown: 'Historical R1 Markdown' })
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.deepEqual(jumps, ['bundled-anchor'])
+  assert.equal(activeCompareSource, null)
+
+  // Now perform a clean historical Compare click and confirm viewer switches to historical R1 Markdown & PDF!
+  slowHistoricalGate = Promise.withResolvers()
+  dispatchCompareEvidence(deps, 'hist-anchor', undefined, undefined, { extractionId: JOB_1, currentSource: false })
+  slowHistoricalGate.resolve({ document: historicalDoc, markdown: 'Historical R1 Markdown' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(jumps, ['bundled-anchor', 'hist-anchor'])
+  assert.equal(activeCompareSource?.sourceRevisionId, 'src-rev-1')
+  const compareViewer = resolveViewerSource({
+    view: 'compare',
+    currentSourceId: 'src-rev-2',
+    displayedPdfId: 'src-rev-2',
+    shownJobId: JOB_2,
+    baseSource: { id: 'src-rev-2', source: { document: currentDoc, markdown: 'Current R2 Markdown' } },
+    pinnedSource: null,
+    compareSource: activeCompareSource,
+  })
+  assert.equal(compareViewer.pdfId, 'src-rev-1')
+  assert.equal(compareViewer.markdown, 'Historical R1 Markdown')
+  assert.equal(compareViewer.parsedDocument, historicalDoc)
+  assert.ok(compareViewer.historicalBanner)
+
+  // #16: resolveShownCut returns null once Results switches back to live (historical: false), even if initialCut was set or run is read-only.
+  const initialCut = { snapshotVersion: 1, feedbackVersion: 2 }
+  assert.deepEqual(resolveShownCut(null, initialCut), initialCut, 'uses initialCut while loading')
+  assert.deepEqual(
+    resolveShownCut({ extractionId: JOB_1, snapshotVersion: 1, feedbackVersion: 2, readOnly: true, historical: true }, initialCut),
+    initialCut,
+  )
+  assert.equal(
+    resolveShownCut({ extractionId: JOB_1, snapshotVersion: 1, feedbackVersion: 3, readOnly: false, historical: false }, initialCut),
+    null,
+    'live cut after Show the latest results clears stale finalized cut',
+  )
+  assert.equal(
+    resolveShownCut({ extractionId: JOB_1, snapshotVersion: 1, feedbackVersion: 3, readOnly: true, historical: false }, initialCut),
+    null,
+    'older read-only run returning to its own latest snapshot also clears stale finalized cut',
+  )
 })

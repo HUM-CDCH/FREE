@@ -1,12 +1,12 @@
 import type { Feature, SheetData } from "write-excel-file/universal";
-import { protectFormula, validateSpreadsheetDimensions } from "./safety.js";
+import { protectFormula, protectHeaders, validateSpreadsheetDimensions } from "./safety.js";
 import type { CellValue, Table } from "./table.js";
 
 const protectCell = (value: CellValue): CellValue =>
   typeof value === "string" ? protectFormula(value) : value;
 
 const sheetData = (table: Table): SheetData => [
-  table.columns.map((column) => ({ value: protectFormula(column), fontWeight: "bold" })),
+  protectHeaders(table.columns).map((column) => ({ value: column, fontWeight: "bold" })),
   ...table.rows.map((row) =>
     table.columns.map((column) => protectCell(row[column] ?? null)),
   ),

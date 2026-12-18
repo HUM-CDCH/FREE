@@ -3,12 +3,25 @@ const mode = process.argv[2]
 let inputs,
   answers,
   initialMessage,
+  currentGuidance = [],
+  guidanceHistory = [],
   round = 0
 for await (const line of createInterface({ input: process.stdin })) {
   if (!round++) {
     initialMessage = JSON.parse(line)
     ;({ inputs, answers } = initialMessage)
-  } else Object.assign(answers, JSON.parse(line))
+    currentGuidance = initialMessage.guidance ?? []
+    guidanceHistory.push(currentGuidance.map((g) => g.id))
+  } else {
+    const incoming = JSON.parse(line)
+    if (incoming && typeof incoming === 'object' && 'answered' in incoming) {
+      Object.assign(answers, incoming.answered)
+      if ('guidance' in incoming) currentGuidance = incoming.guidance ?? []
+      guidanceHistory.push(currentGuidance.map((g) => g.id))
+    } else {
+      Object.assign(answers, incoming)
+    }
+  }
   if (mode === 'crash') process.exit(3)
   if (mode === 'bad') {
     console.log('not json secret')
@@ -17,7 +30,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const first = '1'.repeat(64)
   const rejected = mode === 'mixed' && answers[first]?.text === '{"x":1}' ? [first] : []
   for (const key of rejected) delete answers[key]
-  const count = mode === 'two' || mode === 'mixed' ? 2 : mode === 'empty' ? 0 : 1
+  const count = mode === 'p2-many' ? 3 : mode === 'two' || mode === 'mixed' ? 2 : mode === 'empty' ? 0 : 1
   const pending = Array.from({ length: count }, (_, i) => ({
     key: String(i + 1).repeat(64),
     stage: 'entry',
@@ -25,6 +38,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     user: 'test',
     schema: { type: 'object' },
     max_tokens: 256,
+    ...(mode === 'p2' || mode === 'p2-many' ? { entryOrdinal: i } : {}),
   })).filter((p) => !answers[p.key])
   if (mode === 'repeat' && round === 1) pending.push(pending[0])
   const done = pending.length === 0
@@ -32,12 +46,16 @@ for await (const line of createInterface({ input: process.stdin })) {
     pending,
     rejected,
     done,
-    ...(mode === 'p2'
+    ...(mode === 'p2' || mode === 'p2-many'
       ? {
           discovery: done ? null : { found: [{ segment: 'p1_s0', label: 'Record 1' }] },
-          reading: done ? [] : [0],
+          reading: done ? [] : pending.map((p) => p.entryOrdinal),
           recordsFinal: done,
-          plannedUnits: [{ ordinal: 0, scope: [{ segment: 'p1_s0', start: 0, end: 12 }], entryOrdinal: 0 }],
+          plannedUnits: Array.from({ length: count }, (_, i) => ({
+            ordinal: i,
+            scope: [{ segment: 'p1_s0', start: 0, end: 12 }],
+            entryOrdinal: i,
+          })),
         }
       : {}),
     snapshot: {
@@ -46,13 +64,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       coverage: {
         sourceGeneration: inputs.generation,
         processingComplete: done && mode !== 'partial',
-        ...(mode === 'p2'
+        ...(mode === 'p2' || mode === 'p2-many'
           ? {
               p2Received: {
                 adoptedVersion: initialMessage.adoptedSnapshot?.version ?? null,
                 reprocessValueIds: initialMessage.reprocessValueIds ?? [],
-                priorAnswerKeys: Object.keys(initialMessage.priorAnswers ?? {}),
-                guidanceIds: (initialMessage.guidance ?? []).map((g) => g.id),
+                priorAnswerKeys: Object.keys(initialMessage.priorAnswers ?? {}).sort(),
+                guidanceIds: currentGuidance.map((g) => g.id),
+                guidanceHistory,
               },
             }
           : {}),

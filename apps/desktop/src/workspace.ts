@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { isRecord, recordScopeSchema } from 'extraction/schema'
+import type { ParsedDocument } from 'extraction/parsed-document'
 import { CHAT_OFFER_LIMIT, chatHistorySchema, chatViewSchema } from '../../studio/shared/schemaChat.contract.ts'
 import { extractionSchemaNameLimit } from '../../studio/shared/schemaRevision.contract.ts'
 import { DefinitionStore, assertSchemaDefinitionSize, parseDraft, sourceCoverageSchema } from './definition.ts'
@@ -195,7 +196,7 @@ const durableSaveSelectionParams = z.strictObject({
   expectedVersion: revision,
   schemaRevisionId: uuid,
   method: z.unknown().optional(),
-  target: pinnedTarget.optional(),
+  target: z.union([pinnedTarget, uuid]).optional(),
   startPage: version.nullish(),
   catalogConcurrency: z.int().min(1).max(4).optional(),
 })
@@ -235,6 +236,8 @@ const durableFinalizeParams = z.strictObject({
 const durableHistoryParams = z.strictObject({
   id: uuid,
   summary: z.boolean().optional(),
+  valueId: z.string().min(1).optional(),
+  includeSnapshots: z.boolean().optional(),
 })
 const documentHistoryParams = z.strictObject({
   projectId: uuid,
@@ -385,14 +388,22 @@ export class Workspace {
       loadExtraction: (extractionId, snapshotVersion) => {
         const head = this.q.get(extractionId)
         const snapVersion = snapshotVersion ?? head.version
-        const page = this.reviews.read(extractionId, snapVersion)
+        // Align P1 chat with P2 DurableStore compatible-correction projection (#17) while
+        // preserving project-wide `decisionRevisions` expected by desktopChat.ts saveValue.
+        const durablePage = this.durable.page(extractionId, { snapshotVersion: snapVersion }, { unbounded: true })
+        const revRows = this.q.db
+          .prepare('SELECT valueId, max(revision) AS rev FROM correction WHERE job=? AND version<=? GROUP BY valueId')
+          .all(extractionId, snapVersion)
+        const decisionRevisions = new Map<string, number>(
+          revRows.map(row => [String(row.valueId), Number(row.rev)]),
+        )
         let markdown: string
         try { markdown = this.library.documentMarkdown(head.inputs.sourceRevisionId).markdown }
         catch { throw Error('invalid_source') }
         return {
           extractionId: head.id,
-          snapshotVersion: page.version,
-          values: page.values.map<LoadedCorrectableValue>(value => ({
+          snapshotVersion: durablePage.snapshotVersion,
+          values: durablePage.values.map<LoadedCorrectableValue>(value => ({
             id: value.id,
             path: value.path,
             node: value.node,
@@ -401,9 +412,13 @@ export class Workspace {
             evidence: value.evidence,
             editedCells: value.editedCells,
             hasCellDecisions: Boolean(value.approvedCells?.length || value.editedCells?.length),
-            reviewRevision: page.decisionRevisions?.[value.id] ?? 0,
-            correction: asSavedCorrection(value.correction),
-            historicalCorrection: asSavedCorrection(value.historicalCorrection),
+            reviewRevision: decisionRevisions.get(value.id) ?? 0,
+            correction: value.correction
+              ? asSavedCorrection({ ...value.correction, revision: value.correction.feedbackVersion })
+              : null,
+            historicalCorrection: value.historicalCorrection
+              ? asSavedCorrection({ ...value.historicalCorrection, revision: value.historicalCorrection.feedbackVersion })
+              : null,
           })),
           markdown,
         }
@@ -945,8 +960,13 @@ export class Workspace {
         return this.durable.page(id, rest)
       }
       case 'durableHistory': {
-        const { id, summary } = durableHistoryParams.parse(params)
-        return summary ? this.durable.historySummary(id) : this.durable.history(id)
+        const p = durableHistoryParams.parse(params)
+        return p.summary
+          ? this.durable.historySummary(p.id)
+          : this.durable.history(p.id, {
+              ...(p.valueId !== undefined ? { valueId: p.valueId } : {}),
+              ...(p.includeSnapshots !== undefined ? { includeSnapshots: p.includeSnapshots } : {}),
+            })
       }
       case 'documentHistory': {
         const { projectId, sourceDocumentId } = documentHistoryParams.parse(params)
@@ -1561,8 +1581,12 @@ export class Workspace {
           const job = this.q.get(p.id)
           const currentExtract = connections.current('extract')
           if (!isDeepStrictEqual(currentExtract, job.inputs.target)) {
-            if (p.confirmedOriginalTarget !== true) throw Error('connection_changed')
-            if (!connections.list().some(t => isDeepStrictEqual(t, job.inputs.target))) {
+            const activeTarget = connections.list().some(
+              t => t.credential !== 'forgotten' && isDeepStrictEqual(t, job.inputs.target),
+            )
+            const currentSel = this.q.selection(p.id, job.inputs.selectionId)
+            const adoptedSelectionTarget = currentSel !== undefined && currentSel.ordinal > 1
+            if (!activeTarget || (p.confirmedOriginalTarget !== true && !adoptedSelectionTarget)) {
               throw Error('connection_changed')
             }
           }
@@ -1605,8 +1629,12 @@ export class Workspace {
           }
           const currentExtract = connections.current('extract')
           if (!isDeepStrictEqual(currentExtract, job.inputs.target)) {
-            if (p.confirmedOriginalTarget !== true) throw Error('connection_changed')
-            if (!connections.list().some(t => isDeepStrictEqual(t, job.inputs.target))) {
+            const activeTarget = connections.list().some(
+              t => t.credential !== 'forgotten' && isDeepStrictEqual(t, job.inputs.target),
+            )
+            const currentSel = this.q.selection(p.id, job.inputs.selectionId)
+            const adoptedSelectionTarget = currentSel !== undefined && currentSel.ordinal > 1
+            if (!activeTarget || (p.confirmedOriginalTarget !== true && !adoptedSelectionTarget)) {
               throw Error('connection_changed')
             }
           }
@@ -1631,11 +1659,36 @@ export class Workspace {
       }
       case 'durableSaveSelection': {
         const p = durableSaveSelectionParams.parse(params)
-        if (p.target) this.consent(p.target)
+        let resolvedTarget: Target | undefined
+        if (typeof p.target === 'string') {
+          const match = connections.list().find(t => t.id === p.target && t.credential !== 'forgotten')
+          if (!match) throw Error('connection_missing')
+          resolvedTarget = match
+        } else if (p.target) {
+          const match = connections.list().find(
+            t => t.credential !== 'forgotten' && isDeepStrictEqual(t, p.target),
+          )
+          if (!match) throw Error('connection_changed')
+          resolvedTarget = match
+        } else if (isRecord(p.method) && isRecord(p.method.models)) {
+          const fieldsKey = typeof p.method.models.fields === 'string' && p.method.models.fields ? p.method.models.fields : undefined
+          const reasoningKey = typeof p.method.models.reasoning === 'string' && p.method.models.reasoning ? p.method.models.reasoning : undefined
+          if (fieldsKey && reasoningKey && fieldsKey !== reasoningKey) {
+            throw Error('selection_invalid')
+          }
+          const chosenKey = fieldsKey ?? reasoningKey
+          if (chosenKey && uuid.safeParse(chosenKey).success) {
+            const match = connections.list().find(t => t.id === chosenKey && t.credential !== 'forgotten')
+            if (!match) throw Error('connection_missing')
+            resolvedTarget = match
+          }
+        }
         let startPage = p.startPage
         let catalogConcurrency = p.catalogConcurrency
+        let methodSettings: unknown
         if (isRecord(p.method) && isRecord(p.method.settings)) {
           const settings = p.method.settings
+          methodSettings = settings
           if (startPage === undefined && (settings.start_page === null || (typeof settings.start_page === 'number' && Number.isInteger(settings.start_page) && settings.start_page >= 1))) {
             startPage = settings.start_page
           }
@@ -1646,7 +1699,8 @@ export class Workspace {
         return engine.saveSelection(p.id, {
           expectedVersion: p.expectedVersion,
           schemaRevisionId: p.schemaRevisionId,
-          ...(p.target ? { target: p.target } : {}),
+          ...(resolvedTarget ? { target: resolvedTarget } : {}),
+          ...(methodSettings !== undefined ? { methodSettings } : {}),
           ...(startPage !== undefined ? { startPage } : {}),
           ...(catalogConcurrency !== undefined ? { catalogConcurrency } : {}),
         })
@@ -1664,13 +1718,54 @@ export class Workspace {
         return (async () => {
           if (await this.containsSecretInDecision(p)) throw Error('secret_in_message')
           let sourceContext: Record<string, unknown> | undefined
+          let omitCandidate = false
           const targetValue = this.durable.snapshotValue(p.id, p.snapshotVersion, p.valueId)
           if (targetValue) {
+            let parsed: { document: ParsedDocument; markdown: string } | undefined
             try {
-              const parsed = this.library.parsedDocument(targetValue.head.inputs.sourceRevisionId)
-              sourceContext = correctionSourceContext(parsed.document, parsed.markdown, targetValue.value, p.evidence)
+              const raw = this.projectParsedDocument
+                ? this.projectParsedDocument(this.library.source(targetValue.head.inputs.sourceRevisionId))
+                : this.library.parsedDocument(targetValue.head.inputs.sourceRevisionId)
+              if (
+                raw &&
+                isRecord(raw.document) &&
+                isRecord(raw.document.evidence_index) &&
+                Array.isArray(raw.document.evidence_index.anchors)
+              ) {
+                parsed = raw as { document: ParsedDocument; markdown: string }
+              }
             } catch {
-              /* synthetic test fixtures without verified kei-exp pages fall back to default modelEvidence context */
+              if (p.evidence.length > 0) throw Error('invalid_request')
+            }
+            // Validate every supplied correction anchor and occurrence ID against the pinned ParsedDocument (#9).
+            if (p.evidence.length > 0) {
+              if (!parsed) throw Error('invalid_request')
+              const anchors = parsed.document.evidence_index.anchors
+              for (const selected of p.evidence) {
+                const anchor = anchors.find(a => a.anchor_id === selected.anchorId)
+                if (
+                  !anchor ||
+                  selected.occurrenceIds.some(
+                    occ => !anchor.producer_observations.some(obs => obs.occurrence_id === occ),
+                  )
+                ) {
+                  throw Error('invalid_request')
+                }
+              }
+            }
+            if (parsed) {
+              sourceContext = correctionSourceContext(parsed.document, parsed.markdown, targetValue.value, p.evidence)
+            }
+            // Screen assembled candidate context BEFORE persisting into SQLite (#8). If auto-assembled
+            // document context contains a secret or auth URL, omit candidate (`candidate = NULL, included = 0`)
+            // so the researcher's clean decision saves without persisting secrets or auth URLs into SQLite.
+            const candidateStrings: string[] = []
+            if (sourceContext) this.collectValueStrings(sourceContext, candidateStrings)
+            this.collectValueStrings(targetValue.value.modelValue, candidateStrings)
+            this.collectValueStrings(targetValue.value.evidence, candidateStrings)
+            if (await this.containsSensitiveInAsync(candidateStrings)) {
+              omitCandidate = true
+              sourceContext = undefined
             }
           }
           return this.durable.saveCorrection(
@@ -1686,6 +1781,7 @@ export class Workspace {
               evidence: p.evidence,
             },
             sourceContext,
+            { omitCandidate },
           )
         })()
       }
@@ -1693,14 +1789,29 @@ export class Workspace {
         const p = durableSaveCellApprovalParams.parse(params)
         return (async () => {
           if (await this.containsSecretInDecision(p)) throw Error('secret_in_message')
-          return this.durable.saveCellApproval(p.id, p.valueId, {
-            snapshotVersion: p.snapshotVersion,
-            expectedRevision: p.expectedRevision,
-            ...(p.path ? { path: p.path } : {}),
-            ...(p.paths ? { paths: p.paths } : {}),
-            ...(p.approved !== undefined ? { approved: p.approved } : {}),
-            ...(p.value !== undefined ? { value: p.value } : {}),
-          })
+          let omitCandidate = false
+          const targetValue = this.durable.snapshotValue(p.id, p.snapshotVersion, p.valueId)
+          if (targetValue) {
+            const candidateStrings: string[] = []
+            this.collectValueStrings(targetValue.value.modelValue, candidateStrings)
+            this.collectValueStrings(targetValue.value.evidence, candidateStrings)
+            if (await this.containsSensitiveInAsync(candidateStrings)) {
+              omitCandidate = true
+            }
+          }
+          return this.durable.saveCellApproval(
+            p.id,
+            p.valueId,
+            {
+              snapshotVersion: p.snapshotVersion,
+              expectedRevision: p.expectedRevision,
+              ...(p.path ? { path: p.path } : {}),
+              ...(p.paths ? { paths: p.paths } : {}),
+              ...(p.approved !== undefined ? { approved: p.approved } : {}),
+              ...(p.value !== undefined ? { value: p.value } : {}),
+            },
+            { omitCandidate },
+          )
         })()
       }
       case 'durableFinalize': {
@@ -1712,11 +1823,21 @@ export class Workspace {
       }
       case 'durableSetFeedbackIncluded': {
         const p = durableSetFeedbackIncludedParams.parse(params)
-        return this.durable.setFeedbackIncluded(p.projectId, {
-          id: p.id,
-          expectedRevision: p.expectedRevision,
-          included: p.included,
-        })
+        return (async () => {
+          if (p.included) {
+            const selected = this.durable.feedback(p.projectId).find(c => c.id === p.id)
+            if (selected?.candidate) {
+              const strings: string[] = []
+              this.collectValueStrings(selected.candidate, strings)
+              if (await this.containsSensitiveInAsync(strings)) throw Error('secret_in_message')
+            }
+          }
+          return this.durable.setFeedbackIncluded(p.projectId, {
+            id: p.id,
+            expectedRevision: p.expectedRevision,
+            included: p.included,
+          })
+        })()
       }
       case 'finalize': {
         const p = pair.parse(params)

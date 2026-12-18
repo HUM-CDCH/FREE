@@ -720,6 +720,33 @@ export function resolveOpenRevision(
   }
 }
 
+/**
+ * Resolves the historical review cut currently displayed by Results for History & Compare.
+ * Once Results reports its live cut (`historical === false`, e.g. after "Show the latest results"),
+ * returns `null` rather than keeping an earlier `initialCut`.
+ */
+export function resolveShownCut(
+  activeDisplayedCut: DisplayedCutInfo | null,
+  activeInitialCut: SavedReviewCut | null,
+): SavedReviewCut | null {
+  if (activeDisplayedCut) {
+    const isHistorical = activeDisplayedCut.historical ?? activeDisplayedCut.readOnly
+    return isHistorical
+      ? {
+          snapshotVersion: activeDisplayedCut.snapshotVersion,
+          feedbackVersion: activeDisplayedCut.feedbackVersion,
+        }
+      : null
+  }
+  return activeInitialCut
+}
+
+export const PENDING_SELECTION_RESUME_HINT = 'Apply or discard staged input changes before resuming.'
+
+export function isResumeBlockedByPendingSelection(state: { pendingSelection?: unknown } | null | undefined): boolean {
+  return Boolean(state?.pendingSelection)
+}
+
 export type InspectorProps = {
   open: boolean
   onToggle: () => void
@@ -728,8 +755,10 @@ export type InspectorProps = {
   source: DesktopWorkspaceState['sources'][number]
   /** Source revision currently displayed in the PDF viewer (pinned to the inspected extraction in Results). */
   activeSourceRevisionId?: string
-  /** Structured parsed document for the displayed source revision (for evidence marks & Markdown). */
+  /** Current source revision's ParsedDocument (always aligned with `source.id`). */
   parsedDocument?: ParsedDocument | null
+  /** Pinned historical ParsedDocument when viewing an extraction from an earlier source revision. */
+  pinnedParsedDocument?: ParsedDocument | null
   view: InspectorView
   onView: (view: InspectorView, jobId?: string) => void
   selectedSchemaId: string | null
@@ -773,6 +802,7 @@ export default function Inspector({
   source,
   activeSourceRevisionId,
   parsedDocument = null,
+  pinnedParsedDocument = null,
   view,
   onView,
   selectedSchemaId,
@@ -870,15 +900,21 @@ export default function Inspector({
   )
   const shownReading = useDurableReading(shownReader)
   const shownPage = shownJobId && shownReading?.latestPage?.extractionId === shownJobId ? shownReading.latestPage : null
+  const shownHasPendingSelection = isResumeBlockedByPendingSelection(shownReading?.state)
+  const latestHasPendingSelection = Boolean(shownJobId && latestJob?.id === shownJobId && shownHasPendingSelection)
 
   const [inspectedCut, setInspectedCut] = useState<{ extractionId: string; cut: SavedReviewCut } | null>(null)
+  const [cutNonce, setCutNonce] = useState(0)
   const [valueHistoryTarget, setValueHistoryTarget] = useState<{ extractionId: string; valueId: string; name: string } | null>(null)
   const activeInitialCut = shownJobId && inspectedCut?.extractionId === shownJobId ? inspectedCut.cut : null
-  const cutKey = `${shownJobId ?? ''}:${activeInitialCut ? `${activeInitialCut.snapshotVersion}:${activeInitialCut.feedbackVersion}` : 'live'}`
+  const cutKey = `${shownJobId ?? ''}:${cutNonce}`
   const [displayedCut, setDisplayedCut] = useState<(DisplayedCutInfo & { cutKey: string }) | null>(null)
   const handleDisplayedCut = useCallback(
     (next: DisplayedCutInfo | null) => {
       setDisplayedCut(next ? { ...next, cutKey } : null)
+      if (next && next.historical === false) {
+        setInspectedCut(current => (current?.extractionId === next.extractionId ? null : current))
+      }
     },
     [cutKey],
   )
@@ -967,16 +1003,10 @@ export default function Inspector({
       total: shownPage.total,
     }
   }, [shownPage])
-  const shownCut = useMemo<SavedReviewCut | null>(() => {
-    if (activeInitialCut) return activeInitialCut
-    if (activeDisplayedCut?.readOnly) {
-      return {
-        snapshotVersion: activeDisplayedCut.snapshotVersion,
-        feedbackVersion: activeDisplayedCut.feedbackVersion,
-      }
-    }
-    return null
-  }, [activeInitialCut, activeDisplayedCut])
+  const shownCut = useMemo<SavedReviewCut | null>(
+    () => resolveShownCut(activeDisplayedCut, activeInitialCut),
+    [activeDisplayedCut, activeInitialCut],
+  )
   const displayedSnapshot: DisplayedSnapshot | null = activeDisplayedCut
     ? { jobId: activeDisplayedCut.extractionId, version: activeDisplayedCut.snapshotVersion, failed: false }
     : activeInitialCut === null && shownPage && shownJobId
@@ -1083,12 +1113,15 @@ export default function Inspector({
   const handleOpenExtraction = useCallback((extractionId: string, cut?: SavedReviewCut) => {
     setValueHistoryTarget(null)
     setInspectedCut(cut ? { extractionId, cut } : null)
+    if (cut || activeDisplayedCut?.historical || inspectedCut) {
+      setCutNonce(n => n + 1)
+    }
     if (onSelectHistoricalJob && extractionId !== shownJobId) {
       onSelectHistoricalJob(extractionId)
     } else {
       handleViewChange('results', extractionId)
     }
-  }, [onSelectHistoricalJob, shownJobId, handleViewChange])
+  }, [onSelectHistoricalJob, shownJobId, handleViewChange, activeDisplayedCut?.historical, inspectedCut])
 
   const handleReviewField = useCallback((extractionId: string, valueId: string, cut?: SavedReviewCut) => {
     handleOpenExtraction(extractionId, cut)
@@ -1102,9 +1135,13 @@ export default function Inspector({
     })
   }, [handleReviewField])
 
+  const activeEvidenceDocument = shown && shown.inputs.sourceRevisionId !== source.id
+    ? pinnedParsedDocument
+    : parsedDocument
+
   const selectNativeEvidence = useCallback((anchorId: string, occurrenceIds?: readonly string[], link?: EvidenceLink) => {
     if (!open || !onSelectEvidence) return
-    const anchor = parsedDocument?.evidence_index.anchors.find(each => each.anchor_id === anchorId)
+    const anchor = activeEvidenceDocument?.evidence_index.anchors.find(each => each.anchor_id === anchorId)
     if (!anchor) return
     if (!occurrenceIds) {
       onSelectEvidence(anchor, link)
@@ -1119,7 +1156,7 @@ export default function Inspector({
         link,
       )
     }
-  }, [open, parsedDocument, onSelectEvidence])
+  }, [open, activeEvidenceDocument, onSelectEvidence])
 
   const handleToggle = useCallback(() => {
     if (open) {
@@ -1353,6 +1390,10 @@ export default function Inspector({
 
   async function handleControl(targetJob: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop'): Promise<boolean | void> {
     if (controlling) return false
+    if ((action === 'resume' || action === 'retry') && shown?.id === targetJob.id && shownHasPendingSelection) {
+      setActionError(PENDING_SELECTION_RESUME_HINT)
+      return false
+    }
     setControlling(true)
     setActionError(null)
     try {
@@ -1584,7 +1625,12 @@ export default function Inspector({
         </Button>
       )}
       {shownControls.canResume && (
-        <Button size="sm" disabled={controlling} onClick={() => void handleControl(shown, 'resume')}>
+        <Button
+          size="sm"
+          disabled={controlling || shownHasPendingSelection}
+          title={shownHasPendingSelection ? PENDING_SELECTION_RESUME_HINT : undefined}
+          onClick={() => void handleControl(shown, 'resume')}
+        >
           Resume
         </Button>
       )}
@@ -1784,8 +1830,9 @@ export default function Inspector({
               reader={shownReader}
               drafts={cellDrafts}
               initialCut={activeInitialCut}
+              cutNonce={cutNonce}
               parsedDocument={parsedDocument}
-              documentRevisionId={effectiveSourceRevisionId}
+              documentRevisionId={source.id}
               currentSchema={currentResultSchema}
               onSchema={() => handleViewChange('schema')}
               controlled={shown.id === latestJob?.id}
@@ -1925,7 +1972,7 @@ export default function Inspector({
           corrections={corrections}
           control={latestJob && !readOnly ? {
             busy: controlling,
-            continueBlocked: null,
+            continueBlocked: latestHasPendingSelection ? PENDING_SELECTION_RESUME_HINT : null,
             continueDescription: 'Continue this extraction from its last checkpoint.',
             pauseDescription: 'Pause after the current request finishes.',
             command: action => handleControl(latestJob, action),

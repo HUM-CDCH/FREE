@@ -8,8 +8,10 @@ import type {
 import { decodeParsedDocument } from 'extraction/parsed-document'
 import { createExportFilename, exportFilename } from 'extraction-result-export'
 import type { DocumentHistory, ValueHistory } from '../../studio/shared/documentHistory.contract'
+import type { ExtractionModelListing } from '../../studio/shared/extraction.contract'
 import type { DurableApi, DurableValuesQuery } from '../../studio/src/durableApi'
 import type { DurableState, PinnedExtractionSource } from '../../studio/src/durableExtractionApi'
+import type { Target } from '../src/connections.ts'
 import { bytesToBase64, makeAbortError } from './desktopChat.ts'
 import {
   getDesktopSchemaRevision,
@@ -17,7 +19,14 @@ import {
   type DesktopInvoke,
 } from './desktopSchema.ts'
 import { call } from './native.ts'
-import { errorCodeOf, explainDesktopError } from './session.ts'
+import {
+  type DesktopWorkspaceState,
+  effectiveRoleTarget,
+  errorCodeOf,
+  explainDesktopError,
+  isCodexRuntimeUsable,
+  providers,
+} from './session.ts'
 
 const TRANSIENT_DESKTOP_CODES: ReadonlySet<string> = new Set([
   'project_busy',
@@ -83,9 +92,48 @@ export async function readDesktopParsedDocument(
   }
 }
 
+export type DesktopWorkspaceModelSource = Pick<
+  DesktopWorkspaceState,
+  'connections' | 'roles' | 'effectiveRoles' | 'sessionMissing' | 'codexRuntime'
+>
+
+/**
+ * Builds Studio's `ExtractionModelListing` from Desktop's active saved connections so
+ * `DurableInputs` ("Change inputs") lets researchers pick any configured local/API target.
+ */
+export function buildDesktopExtractionModelListing(
+  workspace: DesktopWorkspaceModelSource | null | undefined,
+): ExtractionModelListing | null {
+  if (!workspace || workspace.connections.length === 0) return null
+  const missing = new Set(workspace.sessionMissing ?? [])
+  const codexUsable = isCodexRuntimeUsable(workspace.codexRuntime)
+  const models: ExtractionModelListing['models'] = workspace.connections.map((conn: Target) => {
+    const serving = !missing.has(conn.id) && (conn.provider !== 'codex-cli' || codexUsable)
+    return {
+      key: conn.id,
+      repo: `${conn.model} · ${providers[conn.provider]} (${conn.baseUrl})`,
+      roles: ['fields', 'reasoning'],
+      reachable: serving,
+      serving,
+    }
+  })
+  const defaultTarget = effectiveRoleTarget(workspace as DesktopWorkspaceState, 'extract')
+    ?? workspace.connections[0]!
+  return {
+    defaults: {
+      fields: defaultTarget.id,
+      reasoning: defaultTarget.id,
+    },
+    models,
+  }
+}
+
 export function createDesktopDurableApi(
   invoke: DesktopInvoke = call,
-  options?: { onMutate?: () => void },
+  options?: {
+    onMutate?: () => void
+    getWorkspace?: () => DesktopWorkspaceModelSource | null | undefined
+  },
 ): DurableApi {
   const notifyMutated = () => { options?.onMutate?.() }
   return {
@@ -229,11 +277,29 @@ export function createDesktopDurableApi(
 
     async saveSelection(extractionId, body) {
       try {
+        const connections = options?.getWorkspace?.()?.connections ?? []
+        let target: Target | undefined
+        if (body.targetId !== undefined) {
+          target = connections.find(conn => conn.id === body.targetId)
+          if (!target) throw toDesktopError('connection_changed')
+        } else if (
+          body.method
+          && typeof body.method === 'object'
+          && 'models' in body.method
+          && body.method.models
+          && typeof body.method.models === 'object'
+          && 'fields' in body.method.models
+          && typeof (body.method.models as { fields?: unknown }).fields === 'string'
+        ) {
+          const modelKey = (body.method.models as { fields: string }).fields
+          target = connections.find(conn => conn.id === modelKey)
+        }
         await invoke('durableSaveSelection', {
           id: extractionId,
           expectedVersion: body.expectedVersion,
           schemaRevisionId: body.schemaRevisionId,
           ...(body.method !== undefined ? { method: body.method } : {}),
+          ...(target !== undefined ? { target } : {}),
           ...(body.startPage !== undefined ? { startPage: body.startPage } : {}),
           ...(body.catalogConcurrency !== undefined ? { catalogConcurrency: body.catalogConcurrency } : {}),
         })
@@ -257,10 +323,16 @@ export function createDesktopDurableApi(
       }
     },
 
-    async readHistory(extractionId, signal) {
+    async readHistory(extractionId, signal, historyOptions) {
       checkAborted(signal)
       try {
-        const history = await invoke<DurableHistory>('durableHistory', { id: extractionId })
+        const history = await invoke<DurableHistory>('durableHistory', {
+          id: extractionId,
+          ...(historyOptions?.valueId !== undefined ? { valueId: historyOptions.valueId } : {}),
+          ...(historyOptions?.includeSnapshots !== undefined
+            ? { includeSnapshots: historyOptions.includeSnapshots }
+            : {}),
+        })
         checkAborted(signal)
         return history
       } catch (reason) {
@@ -315,7 +387,7 @@ export function createDesktopDurableApi(
 
     async readExtractionModels(signal) {
       checkAborted(signal)
-      return null
+      return buildDesktopExtractionModelListing(options?.getWorkspace?.())
     },
 
     async listSchemaRevisions(_projectContextId, extractionSchemaId, limit, signal) {

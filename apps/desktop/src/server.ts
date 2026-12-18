@@ -233,10 +233,8 @@ function open(db: DatabaseSync, profile: string) {
       if (!sameModelConfig(fresh, config)) throw Error('connection_changed')
     })
     signal.throwIfAborted()
-    const guidance = await screenGuidance(
-      durableStore.activeGuidance(job.inputs.projectId),
-      containsSensitiveGuidanceIn,
-    )
+    const loadGuidance = () =>
+      screenGuidance(durableStore.activeGuidance(job.inputs.projectId), containsSensitiveGuidanceIn)
     signal.throwIfAborted()
     const child = spawn(python, ['-u', resolve(scripts, 'reader.py')], isolated)
     return start(q, job, document, async () => {
@@ -253,8 +251,8 @@ function open(db: DatabaseSync, profile: string) {
           throw Error('connection_changed')
         }
       })
-    }, child, validator(document), {
-      guidance,
+    }, child, validator(document, q), {
+      loadGuidance,
       onProgress: progress => engine.setLiveProgress(job.id, progress),
     })
   }, () => connections.getCodexAuthEpoch(), (t) => connections.snapshotConfig(t))

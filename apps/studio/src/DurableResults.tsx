@@ -488,7 +488,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
    *  `key` is the proposal's own. */
   proposed?:{key:number;extractionId:string;snapshotVersion?:number;changes:ReadonlyMap<string,ProposedChange>}|null;
   /** Reports the exact snapshot and read-only state currently displayed in Results (including local History cuts). */
-  onDisplayedCut?:(displayed:{extractionId:string;snapshotVersion:number;feedbackVersion:number;readOnly:boolean}|null)=>void;
+  onDisplayedCut?:(displayed:{extractionId:string;snapshotVersion:number;feedbackVersion:number;readOnly:boolean;historical?:boolean}|null)=>void;
 }) {
   const api=useDurableApi()
   const isTransientReadError=api.isTransientReadError??transientReadError
@@ -622,8 +622,9 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       snapshotVersion:displayedSnapshotVersion,
       feedbackVersion:displayedFeedbackVersion,
       readOnly:displayedReadOnly,
+      historical,
     })
-  },[onDisplayedCut,displayedExtractionId,displayedSnapshotVersion,displayedFeedbackVersion,displayedReadOnly])
+  },[onDisplayedCut,displayedExtractionId,displayedSnapshotVersion,displayedFeedbackVersion,displayedReadOnly,historical])
   useEffect(()=>()=>{onDisplayedCutRef.current?.(null)},[])
   const producingIds=useMemo(()=>page?[...new Set(page.values.map(v=>v.schemaRevisionId))]:[],[page])
   const firstMismatchRevId=currentSchema&&page?(producingIds.find(revId=>revId!==currentSchema.schemaRevisionId)??(page.schemaRevisionId&&page.schemaRevisionId!==currentSchema.schemaRevisionId?page.schemaRevisionId:null)):null

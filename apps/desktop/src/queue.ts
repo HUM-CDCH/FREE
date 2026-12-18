@@ -613,7 +613,8 @@ export class Queue {
   finish(job: Job, error?: string) {
     this.write(() => {
       const { intent, pendingResume, pendingSelection } = this.active(job)
-      if (intent === 'PAUSE' && pendingResume && !pendingSelection) {
+      const hasUnknown = !!this.db.prepare('SELECT 1 FROM call WHERE job=? AND answered=0 LIMIT 1').get(job.id)
+      if (intent === 'PAUSE' && pendingResume && !pendingSelection && !hasUnknown && !error) {
         this.db.prepare("UPDATE job SET state='queued',intent='RUN',attempt=NULL,error=NULL,pendingResume=0 WHERE id=?")
           .run(job.id)
         return
@@ -635,9 +636,11 @@ export class Queue {
 
   resume(id: string, changed?: Inputs, clearUnknown = false) {
     this.write(() => {
-      const { state, inputs } = this.get(id)
+      const { state, inputs, pendingSelection } = this.get(id)
       if (!['interrupted', 'paused', 'failed'].includes(state))
         throw Error('Cannot resume extraction')
+      if (pendingSelection)
+        throw Error('selection_pending')
       if (changed) {
         if (changed.sourceRevisionId !== inputs.sourceRevisionId || changed.projectId !== inputs.projectId ||
             changed.strategy !== inputs.strategy || changed.generation !== inputs.generation)
@@ -651,10 +654,30 @@ export class Queue {
       }
       if (clearUnknown === true)
         this.db.prepare('UPDATE call SET answered=1 WHERE job=? AND answered=0').run(id)
-      this.db.prepare(`UPDATE job SET state='queued',intent='RUN',error=NULL,pendingResume=0,pendingSelection=NULL,
+      this.db.prepare(`UPDATE job SET state='queued',intent='RUN',error=NULL,pendingResume=0,
         selection=?,controlVersion=controlVersion+1 WHERE id=?`)
         .run(changed?.selectionId ?? inputs.selectionId, id)
     })
+  }
+
+  /** Merge committed answers across ALL prior selections up to `upToVersion` (newest answer per key wins). */
+  allPriorAnswers(id: string, upToVersion: number): Packet['answers'] {
+    if (upToVersion <= 0) return {}
+    const rows = this.db
+      .prepare(
+        `SELECT max(version) AS ver FROM checkpoint
+         WHERE job=? AND version<=?
+         GROUP BY selection
+         ORDER BY ver ASC`,
+      )
+      .all(id, upToVersion)
+    const merged: Packet['answers'] = Object.create(null)
+    for (const row of rows) {
+      const packet = this.latest(id, Number(row.ver))
+      if (!packet) continue
+      Object.assign(merged, packet.answers)
+    }
+    return merged
   }
 
   calling(job: Job, callId: string) {

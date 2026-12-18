@@ -37,7 +37,7 @@ export const durableReviewMachine=setup({
       const current=input.value.correction??input.value.historicalCorrection
       const history=api===defaultHttpDurableApi
         ? (assertDefaultDurableApiAllowed(), await durableRequest<DurableHistory>(`${durableRoot(input.extractionId)}/history`))
-        : await api.readHistory(input.extractionId)
+        : await api.readHistory(input.extractionId, undefined, { valueId: input.value.id, includeSnapshots: false })
       const wholeDecisions=history.corrections.filter(correction=>correction.valueId===input.value.id&&correction.decision?.approvedCells===undefined)
       const whole=current?.decision.approvedCells===undefined ? current :
         wholeDecisions.findLast(correction=>correction.revision<current.revision)
