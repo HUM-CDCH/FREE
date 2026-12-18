@@ -408,6 +408,16 @@ external host filesystem paths (any legacy path or staged hash fields are also
 scrubbed before the backup snapshot is compacted). SHA-256 checks
 detect damage. Only open backups from a trusted source.
 
+Before FREE upgrades an archive saved by an earlier version, it saves a
+verified backup in a new `FREE-<id>` folder beside `archive/` (on Windows,
+`%APPDATA%\org.free.desktop\FREE-<id>`). The upgrade starts only after this
+backup passes its checks. If the upgrade fails, the archive keeps its earlier
+version and FREE opens the recovery screen. While the archive files stay
+unchanged, a later attempt checks that backup again and reuses it instead of
+saving another copy. A changed archive or a damaged backup gets a new folder.
+FREE never deletes these folders. Remove one yourself once you no longer need
+it.
+
 Restoring makes a new copy. Exit and restart to open it. **Open previous archive** switches back after another restart. Changes to the two copies
 remain separate. Suspended work requires explicit resumption. After a restore,
 configure a connection and explicitly select it when resuming; switching to a

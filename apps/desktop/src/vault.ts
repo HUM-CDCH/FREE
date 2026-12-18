@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto'
-import { lstatSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, lstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
@@ -28,6 +28,33 @@ function regular(file: string) {
   const stat = lstatSync(file, { throwIfNoEntry: false })
   if (stat && (!stat.isFile() || stat.nlink !== 1)) throw Error('invalid_archive')
   return stat
+}
+
+// An automatic pre-upgrade backup records the archive version and the file state it copied.
+const automatic = /^FREE-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
+const upgradeRecord = 'upgrade.json'
+const sha256 = z.string().regex(/^[a-f0-9]{64}$/)
+const upgrade = z.strictObject({ version: z.number().int().nonnegative(), source: sha256, archive: sha256 })
+
+function small(file: string, limit: number) {
+  const stat = regular(file)
+  if (!stat || stat.size > limit) throw Error('invalid_archive')
+  return readFileSync(file, 'utf8')
+}
+
+function digest(path: string) {
+  const hash = createHash('sha256'), buffer = Buffer.allocUnsafe(1024 * 1024), fd = openSync(path, 'r')
+  try {
+    for (let n = readSync(fd, buffer); n; n = readSync(fd, buffer)) hash.update(buffer.subarray(0, n))
+  } finally { closeSync(fd) }
+  return hash.digest('hex')
+}
+
+// The database file and its write-ahead log hold the whole state, so equal bytes are an equal archive.
+// A checkpoint after an unclean exit changes the bytes but not the content and costs one extra backup.
+function fileState(database: string) {
+  const wal = regular(database + '-wal')
+  return createHash('sha256').update(digest(database) + (wal?.size ? ' ' + digest(database + '-wal') : '')).digest('hex')
 }
 
 export function access(
@@ -88,6 +115,40 @@ export function access(
     } catch (reason) { handle.close(); throw reason }
   }
 
+  // Reuse a pre-upgrade backup of the same version and file state only after checking it again:
+  // its database against the SHA-256 recorded when it was saved, then every PDF and result it holds.
+  function upgradeBackup(version: number, source: string) {
+    const parent = dirname(root)
+    let names: string[] = []
+    try { names = readdirSync(parent) } catch { /* Nothing to reuse. */ }
+    for (const name of names) {
+      if (!automatic.test(name)) continue
+      const folder = join(parent, name), copy = join(folder, 'archive.sqlite')
+      try {
+        if (!lstatSync(folder).isDirectory()) continue
+        const recorded = upgrade.parse(JSON.parse(small(join(folder, upgradeRecord), 512)))
+        if (recorded.version !== version || recorded.source !== source) continue
+        if (small(join(folder, 'archive.sha256'), 64) !== recorded.archive || !regular(copy) || digest(copy) !== recorded.archive) continue
+        const db = new DatabaseSync(copy, { readOnly: true, defensive: true })
+        try {
+          db.exec('PRAGMA trusted_schema=OFF')
+          if (db.prepare('PRAGMA user_version').get()?.user_version !== version) continue
+          validate(db, folder)
+        } finally { db.close() }
+        return true
+      } catch { /* Not reusable. The folder stays as it is. */ }
+    }
+    return false
+  }
+
+  function recordUpgradeBackup(folder: string, version: number, source: string) {
+    try {
+      const archive = small(join(folder, 'archive.sha256'), 64)
+      writeFileSync(join(folder, upgradeRecord), JSON.stringify(upgrade.parse({ version, source, archive })),
+        { mode: 0o600, flag: 'wx', flush: true })
+    } catch { /* The backup is complete. Without the record, a retry makes another one. */ }
+  }
+
   function finalizeConnect(
     handle: DatabaseSync,
     profile: string,
@@ -99,9 +160,17 @@ export function access(
       else {
         const version = handle.prepare('PRAGMA user_version').get()?.user_version
         const populated = handle.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()
-        // A newly restored copy already has a verified backup at its source.
-        if (mode === 'active' && populated && typeof version === 'number' && version >= 0 && version < CURRENT_VERSION)
-          createBackup(handle, profile, join(dirname(root), 'FREE-' + randomUUID()))
+        // A newly restored copy already has a verified backup at its source. A failed upgrade leaves
+        // the archive unchanged, so a retry reuses the backup made for the same file state.
+        if (mode === 'active' && populated && typeof version === 'number' && version >= 0 && version < CURRENT_VERSION) {
+          let source: string | undefined
+          try { source = fileState(join(profile, 'archive.sqlite')) } catch { /* Back up without reuse. */ }
+          if (!source || !upgradeBackup(version, source)) {
+            const destination = join(dirname(root), 'FREE-' + randomUUID())
+            createBackup(handle, profile, destination)
+            if (source) recordUpgradeBackup(destination, version, source)
+          }
+        }
         migrate(handle, deletedKeyringAccounts ? { deletedKeyringAccounts } : undefined)
       }
       return handle
