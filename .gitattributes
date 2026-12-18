@@ -14,3 +14,6 @@ packages/db/migrations/app/*/end-contract.d.ts linguist-generated=true
 # Linux deployment scripts must also work in archives created on Windows.
 docker/studio-entrypoint.sh text eol=lf
 scripts/spark-benchmark.sh text eol=lf
+
+# Freeze manifests compare pilot source hashes across platforms.
+tools/extractbench-pilot/*.py text eol=lf

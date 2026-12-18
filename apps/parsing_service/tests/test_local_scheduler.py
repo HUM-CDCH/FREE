@@ -539,7 +539,7 @@ def test_article_chunks_1_vs_chunks_4_equivalence_with_out_of_order_latencies():
 
 
 def test_infer_pilot_thread_safety_dedup_and_telemetry(tmp_path, monkeypatch):
-    pilot_dir = Path(__file__).resolve().parents[3] / "artifacts" / "extractbench-pilot"
+    pilot_dir = Path(__file__).resolve().parents[3] / "tools" / "extractbench-pilot"
     if str(pilot_dir) not in sys.path:
         sys.path.insert(0, str(pilot_dir))
     import infer_pilot

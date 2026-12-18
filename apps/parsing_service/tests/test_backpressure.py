@@ -289,7 +289,7 @@ def test_local_scheduler_lpt_worker_queue_preserves_canonical_keys_and_start_pag
 
 
 def test_infer_pilot_batch_overlap_cold_overlapped_and_warm_docling(tmp_path, monkeypatch):
-    pilot_path = Path(__file__).resolve().parents[3] / "artifacts" / "extractbench-pilot" / "infer_pilot.py"
+    pilot_path = Path(__file__).resolve().parents[3] / "tools" / "extractbench-pilot" / "infer_pilot.py"
     spec = importlib.util.spec_from_file_location("infer_pilot_under_test", pilot_path)
     assert spec is not None and spec.loader is not None
     infer_pilot = importlib.util.module_from_spec(spec)
@@ -389,7 +389,7 @@ def test_infer_pilot_batch_overlap_cold_overlapped_and_warm_docling(tmp_path, mo
 
 
 def test_infer_pilot_real_run_case_accepts_precomputed_work_dir_and_rejects_stale_outputs(tmp_path, monkeypatch):
-    pilot_path = Path(__file__).resolve().parents[3] / "artifacts" / "extractbench-pilot" / "infer_pilot.py"
+    pilot_path = Path(__file__).resolve().parents[3] / "tools" / "extractbench-pilot" / "infer_pilot.py"
     spec = importlib.util.spec_from_file_location("infer_pilot_real_case_test", pilot_path)
     assert spec is not None and spec.loader is not None
     infer_pilot = importlib.util.module_from_spec(spec)

@@ -1032,7 +1032,7 @@ def test_challenger_harness_pdf_page_count_corrupt_and_compare_arms_gates(tmp_pa
     monkeypatch.setattr(sys.modules["extract_bench.schemas.pipeline_io"], "InferenceResult", object, raising=False)
     monkeypatch.setattr(sys.modules["extract_bench.schemas.product"], "ProductType", object, raising=False)
 
-    harness_path = Path(__file__).resolve().parents[3] / "artifacts" / "extractbench-pilot" / "harness.py"
+    harness_path = Path(__file__).resolve().parents[3] / "tools" / "extractbench-pilot" / "harness.py"
     spec = importlib.util.spec_from_file_location("harness_challenger_test", harness_path)
     assert spec is not None and spec.loader is not None
     harness = importlib.util.module_from_spec(spec)
