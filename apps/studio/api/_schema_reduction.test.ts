@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { reduceSchemas } from './_schema_reduction.js'
+import { intersectDocumentSchemas, reduceSchemas, reduceSourceWindows } from './_schema_reduction.js'
 import { combineSchemas, type generateSchemaWithModel } from './_schema_suggestion.js'
 
 type Schema = { fields: string[] }
@@ -54,4 +54,26 @@ describe('combineSchemas', () => {
     expect([union!.window, intersection!.window]).toEqual([true, true])
     expect(union!.document.markdown).toBe('WINDOW 1 SCHEMA:\n{}')
   })
+})
+
+it('reads each window in order before reducing with the original workflow labels', async () => {
+  const read = vi.fn(async (index: number) => ({ count: 2, definition: { fields: [`f${index}`] } }))
+  const merge = vi.fn(union)
+  expect(await reduceSourceWindows(read, merge)).toEqual({ fields: ['f0', 'f1'] })
+  expect(read.mock.calls).toEqual([[0], [1]])
+  expect(merge).toHaveBeenCalledWith(
+    'WINDOW 1 SCHEMA:\n{"fields":["f0"]}\n\nWINDOW 2 SCHEMA:\n{"fields":["f1"]}',
+    'reduce:1:1',
+    [{ fields: ['f0'] }, { fields: ['f1'] }],
+  )
+})
+
+it('propagates an empty document without requesting an invented common field', async () => {
+  const merge = vi.fn(async () => ({ schemaNodes: ['unexpected'] }))
+  const empty = { schemaNodes: [] }
+  expect(await intersectDocumentSchemas([
+    { label: 'DOCUMENT 1', schema: { schemaNodes: ['title'] } },
+    { label: 'DOCUMENT 2', schema: empty },
+  ], merge)).toBe(empty)
+  expect(merge).not.toHaveBeenCalled()
 })

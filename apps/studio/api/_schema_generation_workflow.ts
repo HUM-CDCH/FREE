@@ -7,7 +7,7 @@ import { suggestedFieldNotes } from './_schema_edit_output.js'
 import { ApiError, persistenceUnavailable } from './_http.js'
 import { MODEL_OPERATION_TIMEOUT_MS, operationFailureOf, type OperationFailure, type OperationResult } from './_model_operation.js'
 import { schemaSourceWindows } from './_schema.js'
-import { reduceSchemas } from './_schema_reduction.js'
+import { reduceSourceWindows } from './_schema_reduction.js'
 import type { SourceCoverage } from '../shared/schemaSuggestionSource.contract.js'
 
 export const SUGGEST_SCHEMA = 'suggestSchema'
@@ -82,29 +82,30 @@ async function suggestFromWindows(
   try {
     // A step recorded before suggestions returned notes replays without `fieldDescriptions`.
     const suggestions: { template: Record<string, unknown>; fieldDescriptions?: readonly FieldNote[]; raw: string; pages: number | null }[] = []
-    for (const [index, window] of schemaSourceWindows(markdown).entries()) {
-      suggestions.push(await modelStep(ports.steps, `suggestWindow:${index + 1}`, async (signal) => {
-        const generated = await ports.generate(caller, {
-          document: { pages: null, markdown: window },
-          instruction: input.instruction,
-          window: true,
-          ...(input.temperature === null ? {} : { temperature: input.temperature }),
-          ...(input.recordScope ? { recordScope: input.recordScope } : {}),
-          signal,
+    const windows = schemaSourceWindows(markdown)
+    const { template, fieldDescriptions } = await reduceSourceWindows<SuggestedSchema>(
+      async index => {
+        const suggestion = await modelStep(ports.steps, `suggestWindow:${index + 1}`, async (signal) => {
+          const generated = await ports.generate(caller, {
+            document: { pages: null, markdown: windows[index]! },
+            instruction: input.instruction,
+            window: true,
+            ...(input.temperature === null ? {} : { temperature: input.temperature }),
+            ...(input.recordScope ? { recordScope: input.recordScope } : {}),
+            signal,
+          })
+          // Only the model's text: never the provider's response, headers or metadata.
+          return {
+            template: generated.template, fieldDescriptions: suggestedFieldNotes(generated.fieldDescriptions),
+            raw: generated.raw, pages: generated.pages,
+          }
         })
-        // Only the model's text: never the provider's response, headers or metadata.
+        suggestions.push(suggestion)
         return {
-          template: generated.template, fieldDescriptions: suggestedFieldNotes(generated.fieldDescriptions),
-          raw: generated.raw, pages: generated.pages,
+          count: windows.length,
+          definition: { template: suggestion.template, fieldDescriptions: suggestion.fieldDescriptions ?? [] },
         }
-      }))
-    }
-    // Each window's notes travel with its template, so the union keeps a definition for every field it keeps.
-    const { template, fieldDescriptions } = await reduceSchemas(
-      suggestions.map((suggestion, index) => ({
-        label: `WINDOW ${index + 1}`,
-        schema: { template: suggestion.template, fieldDescriptions: suggestion.fieldDescriptions ?? [] },
-      })),
+      },
       async (text, step) => recordedSuggestion(await modelStep(ports.steps, step, (signal) =>
         combineSchemas(caller, 'union', text, signal, ports.generate, input.temperature ?? undefined, input.recordScope))),
     )

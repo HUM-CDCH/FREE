@@ -49,3 +49,28 @@ export async function reduceSchemas<T>(
   }
   return level[0]!.schema
 }
+
+/** The first read determines the window count. A durable caller can therefore keep
+ * source text outside its step history. Preserve the one-based labels on replay. */
+export async function reduceSourceWindows<T>(
+  read: (index: number) => Promise<{ count: number; definition: T }>,
+  union: (text: string, step: string) => Promise<T>,
+): Promise<T> {
+  const items = []
+  for (let index = 0, count = 1; index < count; index += 1) {
+    const window = await read(index)
+    count = window.count
+    items.push({ label: `WINDOW ${index + 1}`, schema: window.definition })
+  }
+  return reduceSchemas(items, union)
+}
+
+/** A document with no fields makes its entire intersection empty. Preserve each
+ * caller's labels, including replayed source IDs and local anonymous ordinals. */
+export function intersectDocumentSchemas<T extends { schemaNodes: readonly unknown[] } | { template: unknown }>(
+  items: readonly { label: string; schema: T }[],
+  intersect: (text: string, step: string) => Promise<T>,
+): Promise<T> {
+  return reduceSchemas(items, async (text, step, group) =>
+    group.find(item => 'schemaNodes' in item && item.schemaNodes.length === 0) ?? intersect(text, step))
+}

@@ -18,7 +18,7 @@ import {
   schemaSourceWindows,
   type SourcePageSpan,
 } from '../../studio/api/_schema.ts'
-import { reduceSchemas } from '../../studio/api/_schema_reduction.ts'
+import { intersectDocumentSchemas, reduceSourceWindows } from '../../studio/api/_schema_reduction.ts'
 import {
   asSuggestion, MERGE_INSTRUCTION, modelSuggestedDefinition, readSchemaResponse, schemaRequest,
   SOURCE_SUGGESTION_INSTRUCTION, unionInstruction, type SuggestedSchema,
@@ -954,7 +954,7 @@ export class SchemaAssistant {
       }
       // Studio reduces validated definitions for batches. Interactive generation
       // uses the compact template representation until the final suggestion.
-      const combine = async <T>(normalize: (raw: SuggestedSchema) => Promise<T>, empty?: (s: T) => boolean) => {
+      const combine = async <T extends SchemaDefinition | SuggestedSchema>(normalize: (raw: SuggestedSchema) => Promise<T>) => {
         const suggest = async (text: string, guidance: string) => normalize(
           await this.suggestWindow(resolveSchemaConfig, text, guidance, effectiveRecordScope, signal, verifySchemaAssigned),
         )
@@ -963,23 +963,22 @@ export class SchemaAssistant {
           checkAborted(signal)
           const doc = 'id' in entry ? await load(entry.id) : entry
           if ('hash' in entry && digest(doc.markdown) !== entry.hash) throw Error('invalid_source')
-          const windowSuggestions: T[] = []
-          for (const text of doc.windows) {
-            windowSuggestions.push(await suggest(text, input.batch ? SOURCE_SUGGESTION_INSTRUCTION : instruction))
-          }
-          perDocument.push(await reduceSchemas(
-            windowSuggestions.map((schema, idx) => ({ label: `WINDOW ${idx + 1}`, schema })),
+          perDocument.push(await reduceSourceWindows<T>(
+            async index => ({
+              count: doc.windows.length,
+              definition: await suggest(doc.windows[index]!, input.batch ? SOURCE_SUGGESTION_INSTRUCTION : instruction),
+            }),
             text => suggest(text, unionInstruction(effectiveRecordScope)),
           ))
         }
         if (perDocument.length > 1) input.batch?.merging()
-        return reduceSchemas(
+        return intersectDocumentSchemas(
           perDocument.map((schema, idx) => ({ label: `DOCUMENT ${idx + 1}`, schema })),
-          async (text, _step, group) => (empty && group.find(empty)) ?? suggest(text, MERGE_INSTRUCTION),
+          text => suggest(text, MERGE_INSTRUCTION),
         )
       }
       const definition = input.batch
-        ? await combine(batchDefinition, schema => schema.schemaNodes.length === 0)
+        ? await combine(batchDefinition)
         : convert(await combine(async raw => raw))
 
       const finalDefinition = reconcileGeneratedSchema(definition, baseDefinition, 'retain')

@@ -7,7 +7,7 @@ import { sourceSuggestionFailure } from './_batch_schema_suggestions.js'
 import { combineBatchSchemas, suggestBatchSource, type generateSchemaWithModel } from './_schema_suggestion.js'
 import { ApiError } from './_http.js'
 import { schemaSourceWindows } from './_schema.js'
-import { reduceSchemas } from './_schema_reduction.js'
+import { intersectDocumentSchemas, reduceSourceWindows } from './_schema_reduction.js'
 import type { BatchSourceCoverage } from '../shared/schemaSuggestionSource.contract.js'
 
 export const SUGGEST_SCHEMA_BATCH = 'suggestSchemaBatch'
@@ -148,18 +148,12 @@ async function suggestMemberFromWindows(
     return result.value
   }
   try {
-    const suggestions: SchemaDefinition[] = []
-    for (let index = 0, count = 1; index < count; index += 1) {
-      const window = await modelStep(`suggestSource:${sourceDocumentId}:window:${index + 1}`, async (caller, markdown, signal) => {
+    const definition = await reduceSourceWindows<SchemaDefinition>(
+      index => modelStep(`suggestSource:${sourceDocumentId}:window:${index + 1}`, async (caller, markdown, signal) => {
         const windows = schemaSourceWindows(markdown!)
         const definition = await suggestBatchSource(caller, windows[index]!, signal, generate)
         return { count: windows.length, definition }
-      }, true)
-      count = window.count
-      suggestions.push(window.definition)
-    }
-    const definition = await reduceSchemas(
-      suggestions.map((schema, index) => ({ label: `WINDOW ${index + 1}`, schema })),
+      }, true),
       (text, step) => modelStep(`suggestSource:${sourceDocumentId}:${step}`,
         (caller, _markdown, signal) => combineBatchSchemas(caller, 'union', text, signal, generate), false),
     )
@@ -183,11 +177,9 @@ async function mergeLevels(
 ): Promise<MergeResult> {
   const { batchSchemaSuggestionId: id, attempt } = input
   try {
-    const definition = await reduceSchemas(
+    const definition = await intersectDocumentSchemas(
       definitions.map(({ sourceDocumentId, definition }) => ({ label: `SOURCE DOCUMENT ${sourceDocumentId}`, schema: definition })),
-      async (text, step, group) => {
-        const empty = group.find((schema) => schema.schemaNodes.length === 0)
-        if (empty) return empty
+      async (text, step) => {
         const result = await steps.step(`merge:${step}`, async (): Promise<{ kind: 'value'; value: SchemaDefinition } | MergeResult> => {
           if ((await store.attemptState(id, attempt)) !== 'current') return { kind: 'stopped' }
           const owner = await store.projectContextOwner(input.projectContextId)
