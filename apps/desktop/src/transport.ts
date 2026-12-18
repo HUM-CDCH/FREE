@@ -6,6 +6,7 @@ import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { ProbeResult, ProbeStatus } from '../../studio/shared/modelConfig.contract.ts'
+import { FieldStream } from './field-stream.ts'
 import { format } from './format.ts'
 import {
   containsAuthUrl,
@@ -30,6 +31,7 @@ export type Request = {
   max_tokens: number
   nuextractMode?: boolean
   timeoutMs?: number
+  onFieldText?: (delta: string) => void
 }
 export type Reply = {
   text: string; inputTokens: number; outputTokens: number; finish?: 'length'
@@ -67,7 +69,7 @@ function unknownContainsSecretOrAuthUrl(value: unknown, key?: string, seen = new
 }
 
 // Scan JSON strings, including field names, overwritten duplicate fields, and truncated strings.
-export function rejectEcho(text: string, key?: string) {
+export function rejectEcho(text: string, key?: string, decodedStrings?: string[]) {
   if (!text) return
   if (key && text.includes(key)) reject()
   const trimmed = text.trim()
@@ -93,6 +95,7 @@ export function rejectEcho(text: string, key?: string) {
         }
       }
       if (containsAuthUrl(decoded) || (key && decoded.includes(key))) reject()
+      if (decoded !== content) decodedStrings?.push(decoded)
     }
   }
 }
@@ -108,6 +111,7 @@ function object(text: string) {
 const CAPABILITY_CACHE_MAX = 256
 const noExtraKwargsCache = new Set<string>()
 const noLogprobsCache = new Set<string>()
+const noFieldStreamCache = new Set<string>()
 const promptOnlyCache = new Set<string>()
 
 /**
@@ -611,6 +615,7 @@ function cacheCapability(cache: Set<string>, entryKey: string) {
 export function resetTransportCapabilityCaches() {
   noExtraKwargsCache.clear()
   noLogprobsCache.clear()
+  noFieldStreamCache.clear()
   promptOnlyCache.clear()
 }
 
@@ -800,6 +805,7 @@ export async function readBoundedText(
   maxBytes: number,
   unbilled = false,
   onOversized?: () => void,
+  consume?: (bytes: Uint8Array) => void,
 ): Promise<string> {
   const headerLength = response.headers.get('content-length')
   if (headerLength !== null) {
@@ -816,6 +822,7 @@ export async function readBoundedText(
       onOversized?.()
       reject('provider_unavailable', unbilled)
     }
+    if (consume) { consume(buf); return '' }
     return new TextDecoder('utf-8', { fatal: true }).decode(buf)
   }
   const reader = response.body.getReader()
@@ -831,11 +838,13 @@ export async function readBoundedText(
         await reader.cancel().catch(() => {})
         reject('provider_unavailable', unbilled)
       }
-      chunks.push(value)
+      if (consume) consume(value)
+      else chunks.push(value)
     }
   } finally {
     reader.releaseLock()
   }
+  if (consume) return ''
   const merged = new Uint8Array(total)
   let offset = 0
   for (const chunk of chunks) {
@@ -1279,8 +1288,37 @@ function chosenTokens(text: unknown, content: unknown, limit: number): Reply['re
   if (offset === payload.length && result.some(([, p]) => p !== null)) return result
 }
 
-function rejectsLogprobs(body: string): boolean {
-  const parameter = /^(?:top_)?logprobs$/
+function fieldListener(request: Request) {
+  return typeof request.onFieldText === 'function' && request.schema &&
+    ['entry', 'document', 'record'].includes(request.stage) ? request.onFieldText : undefined
+}
+
+async function completionBody(
+  response: Response, abort: () => void, config: ModelConfig, listener?: Request['onFieldText'],
+) {
+  const { providerId, apiKey } = config
+  const type = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
+  if (listener && (type === 'text/event-stream' ||
+      (providerId === 'ollama' && (type === 'application/x-ndjson' || type === 'application/ndjson')))) {
+    const kind = providerId === 'ollama' || providerId === 'anthropic' || providerId === 'google' ? providerId : 'openai'
+    const stream = new FieldStream(kind, listener, raw => rejectEcho(raw, apiKey))
+    try {
+      await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES, false, abort, bytes => stream.feed(bytes))
+      return stream.result()
+    } catch (error) {
+      abort()
+      if (error instanceof Failure) throw error
+      reject('invalid_answer')
+    }
+  }
+  // An endpoint can ignore stream=true and answer in one ordinary response.
+  const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES, false, abort)
+  rejectEcho(raw, apiKey)
+  return object(raw)
+}
+
+function rejectsOption(body: string, option: 'logprobs' | 'stream'): boolean {
+  const parameter = option === 'logprobs' ? /^(?:top_)?logprobs$/ : /^stream(?:_options)?$/
   let message: unknown
   try {
     const data = JSON.parse(body)
@@ -1296,6 +1334,8 @@ function rejectsLogprobs(body: string): boolean {
     }
     message = typeof error === 'string' ? error : error?.message
   } catch { message = body }
+  if (option === 'stream') return typeof message === 'string' &&
+    /^(?:(?:unsupported|unknown|unrecognized) (?:field|parameter|argument):? ['"]?stream(?:_options)?['"]?|['"]?stream(?:_options)?['"]? (?:is )?not supported)\.?$/i.test(message.trim())
   return typeof message === 'string' &&
     /^(?:(?:(?:unsupported|unknown|unrecognized) (?:field|parameter|argument):?|(?:this |the )?model does not support) ['"]?(?:top_)?logprobs['"]?|['"]?(?:top_)?logprobs['"]? (?:is |are )?not supported)\.?$/i.test(message.trim())
 }
@@ -1390,6 +1430,7 @@ async function http(
   let capture = (providerId === 'vllm' || providerId === 'openai-compatible') &&
     id === REVIEW_MODEL && ['entry', 'record', 'document'].includes(request.stage) &&
     responseFormat === 'json_schema' && !request.nuextractMode && !noLogprobsCache.has(extraKey)
+  let listener = noFieldStreamCache.has(extraKey) ? undefined : fieldListener(request)
   let sendExtraKwargs =
     (providerId === 'openai-compatible' || providerId === 'vllm') && !noExtraKwargsCache.has(extraKey)
   let useStructuredFormat = responseFormat !== 'text' && !promptOnlyCache.has(promptKey)
@@ -1401,6 +1442,7 @@ async function http(
     const payload: Record<string, unknown> = {
       model: id,
       messages: [{ role: 'system', content: effectiveSystem }, { role: 'user', content: user }],
+      ...(listener ? { stream: true, stream_options: { include_usage: true } } : {}),
       ...(capture && !promptOnly ? { logprobs: true, top_logprobs: 5 } : {}),
       ...(providerId === 'openai'
         ? { max_completion_tokens: max_tokens, store: false }
@@ -1451,7 +1493,14 @@ async function http(
         if (response.status === 400 || response.status === 422) {
           const kind = classifyHttp4xxError(errBody, id)
           if (kind === 'context_exceeded') reject('context_exceeded', true)
-          if (capture && !promptOnly && rejectsLogprobs(errBody)) {
+          // Only an explicit pre-inference parameter refusal is safe to retry.
+          if (listener && rejectsOption(errBody, 'stream')) {
+            await runVerifyRetry(beforeRetry, signal)
+            cacheCapability(noFieldStreamCache, extraKey)
+            listener = undefined
+            continue
+          }
+          if (capture && !promptOnly && rejectsOption(errBody, 'logprobs')) {
             await runVerifyRetry(beforeRetry, signal)
             cacheCapability(noLogprobsCache, extraKey)
             capture = false
@@ -1474,9 +1523,7 @@ async function http(
         }
         reject()
       }
-      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES, false, abort)
-      rejectEcho(raw, apiKey)
-      const body = object(raw)
+      const body = await completionBody(response, abort, config, listener)
       const choice = body.choices?.[0]
       const finish = choice?.finish_reason
       if (
@@ -1533,7 +1580,7 @@ async function httpOllama(
     const effectiveSystem = promptOnly ? promptOnlySystem(system, responseFormat, hiddenPromptSchema) : system
     const payload: Record<string, unknown> = {
       model: id,
-      stream: false,
+      stream: Boolean(fieldListener(request)),
       truncate: false,
       messages: [
         { role: 'system', content: effectiveSystem },
@@ -1579,9 +1626,7 @@ async function httpOllama(
         }
         reject()
       }
-      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES, false, abort)
-      rejectEcho(raw, apiKey)
-      const body = object(raw)
+      const body = await completionBody(response, abort, config, fieldListener(request))
       if (body.done !== true || !body.message || typeof body.message !== 'object') reject()
       const msg = body.message as Record<string, unknown>
       if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) reject()
@@ -1635,6 +1680,7 @@ async function httpAnthropic(
     const payload: Record<string, unknown> = {
       model: id,
       max_tokens,
+      ...(fieldListener(request) ? { stream: true } : {}),
       temperature: 0,
       system: effectiveSystem,
       messages: [{ role: 'user', content: user }],
@@ -1689,9 +1735,7 @@ async function httpAnthropic(
         }
         reject()
       }
-      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES, false, abort)
-      rejectEcho(raw, apiKey)
-      const body = object(raw)
+      const body = await completionBody(response, abort, config, fieldListener(request))
       if (!Array.isArray(body.content)) reject()
       const stopReason = body.stop_reason
       const usage = body.usage && typeof body.usage === 'object' ? (body.usage as Record<string, unknown>) : null
@@ -1767,7 +1811,8 @@ async function httpGoogle(
       contents: [{ role: 'user', parts: [{ text: user }] }],
       generationConfig,
     }
-    const endpoint = appendUrlPath(baseUrl, `models/${encodeURIComponent(id)}:generateContent`)
+    const method = fieldListener(request) ? 'streamGenerateContent?alt=sse' : 'generateContent'
+    const endpoint = appendUrlPath(baseUrl, `models/${encodeURIComponent(id)}:${method}`)
     const init = {
       method: 'POST',
       headers: {
@@ -1806,9 +1851,7 @@ async function httpGoogle(
         }
         reject()
       }
-      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES, false, abort)
-      rejectEcho(raw, apiKey)
-      const body = object(raw)
+      const body = await completionBody(response, abort, config, fieldListener(request))
       if (!Array.isArray(body.candidates) || body.candidates.length !== 1) reject()
       const candidate = body.candidates[0] as Record<string, unknown>
       const finishReason = candidate.finishReason

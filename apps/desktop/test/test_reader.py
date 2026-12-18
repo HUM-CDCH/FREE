@@ -132,6 +132,36 @@ def _make_fixture(run_dir: Path, texts: list[str], *, context_tokens: int = 3276
     }
 
 
+def test_catalog_preview_shows_only_template_fields_and_unwraps_the_open_value():
+    from kei_exp.kie.extract.schema import Schema
+
+    reader = _load_reader()
+    schema = Schema.model_validate({
+        "recordScope": "records", "recordDescription": "Books",
+        "schemaNodes": [{"id": "t", "name": "title", "type": "string"}],
+    })
+    item = reader._FieldPreview(schema, None, {"stage": "entry"})
+    assert item.feed('{"title":{"value":"Atla') == {"values": {"title": "Atla"}, "open": [["title"]]}
+    assert item.feed('nte","quote":"copied text"},"metadata":"hidden"}') == {
+        "values": {"title": "Atlante"}, "open": [],
+    }
+
+
+def test_article_preview_expands_only_closed_selections_from_the_pinned_pdf(tmp_path):
+    from kei_exp.kie.extract.schema import Schema
+    from kei_exp.kie.extract.source_batch import BODY_PROMPT, BODY_PROMPT_V2
+
+    reader = _load_reader()
+    inputs = _make_fixture(tmp_path, ["Atlante"])
+    loaded = reader.load_result(tmp_path / "result", source_sha256=inputs["sourceSha256"])
+    evidence = reader.project(tmp_path, loaded)
+    for prompt in (BODY_PROMPT, BODY_PROMPT_V2):
+        item = reader._FieldPreview(Schema.model_validate(inputs["schema"]), evidence,
+                                    {"stage": "record", "system": prompt + "\nInstructions"})
+        assert item.feed('{"title":"@1')["values"] == {"title": None}
+        assert item.feed('"}') == {"values": {"title": "Atlante"}, "open": []}
+
+
 def test_served_count_cache_is_per_role_and_attempt_and_replay_stays_pinned(tmp_path: Path):
     import pytest
     reader = _load_reader()

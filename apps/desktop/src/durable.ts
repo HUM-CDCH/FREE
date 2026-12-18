@@ -55,6 +55,9 @@ export type PlannedUnitProgress = {
 }
 
 export type LiveProgress = {
+  fieldPreview?: import('./field-preview.ts').FieldPreview[]
+  previewAttempt?: string | null
+  previewSelection?: string
   discovery?: { found: { segment: string; label: string | null; ranges?: SourceRange[] }[] } | null
   reading?: number[]
   recordsFinal?: boolean
@@ -547,6 +550,9 @@ export class DurableStore {
       records,
       recordsFinal,
       reading: live?.reading ?? [],
+      ...(head.state === 'running' && head.intent === 'RUN' && head.attempt &&
+        live?.previewAttempt === head.attempt && live.previewSelection === head.inputs.selectionId &&
+        live.fieldPreview?.length ? { fieldPreview: live.fieldPreview } : {}),
       attempt: head.attempt ? { id: head.attempt, workflowId: `desktop:${id}:${head.attempt}` } : null,
       ...(live?.discovery !== undefined ? { discovery: live.discovery } : {}),
     }

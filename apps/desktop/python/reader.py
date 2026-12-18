@@ -1285,10 +1285,71 @@ def _resolve_optional(explicit, inputs: dict, *keys, default=None):
     return default
 
 
+class _FieldPreview:
+    """One capture's display state. Never feed projected fields back into the planner."""
+
+    def __init__(self, schema, evidence, call):
+        from kei_exp.kie.extract.streamed_fields import StreamedFields, catalog_values
+
+        self.fields = StreamedFields()
+        self.project = None
+        self.length = 0
+        if schema.record_scope == "records":
+            nodes = schema.model_dump(by_alias=True, mode="json")["schemaNodes"]
+            self.project = lambda view: catalog_values(view, nodes)
+        elif call["stage"] == "record":
+            from kei_exp.kie.extract.derived import derived_fields, without_derived
+            from kei_exp.kie.extract.source_batch import BODY_PROMPT, BODY_PROMPT_V2, archive_fields, source_preview
+
+            nodes = schema.record_nodes
+            archive = archive_fields(nodes)
+            if call["system"].startswith((BODY_PROMPT + "\n", BODY_PROMPT_V2 + "\n")):
+                self.project = source_preview(
+                    nodes, lambda: evidence, archive=archive,
+                    allow_long_literal=call["system"].startswith(BODY_PROMPT_V2 + "\n"),
+                )
+            elif generated := derived_fields(nodes) | archive:
+                self.project = lambda view: {
+                    **view, "values": without_derived(view["values"], generated, keep_positions=True),
+                }
+
+    def feed(self, delta):
+        self.length += len(delta)
+        if self.length > 256 * 1024:
+            return None
+        self.fields.feed(delta)
+        view = self.fields.preview()
+        return self.project(view) if self.project else view
+
+
+def _read_replies(previews):
+    """Only the ordinary answered frame can end a round. A bad preview is disposable."""
+    line = sys.stdin.buffer.readline()
+    while line and previews:
+        message = json.loads(line)
+        if not isinstance(message, dict) or "fieldDelta" not in message:
+            break
+        output = '{"fieldPreview":null}'
+        try:
+            key, delta = message["fieldDelta"]
+            item = previews.get(key)
+            if item is not None and isinstance(delta, str):
+                if not isinstance(item, _FieldPreview):
+                    item = previews[key] = _FieldPreview(*item)
+                encoded = json.dumps({"fieldPreview": item.feed(delta)}, allow_nan=False, separators=(",", ":"))
+                if len(encoded) <= 1024 * 1024:
+                    output = encoded
+        except Exception:
+            pass
+        print(output, flush=True)
+        line = sys.stdin.buffer.readline()
+    return line
+
+
 def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None, fresh=(), *,
          article_concurrency=1, served=None, tokenizer_pins=None,
          adopted_snapshot=None, reprocess_value_ids=None, prior_answers=None, post_adoption_answers=None,
-         guidance=None, place_cache=None, unit_cache=None, review=None) -> dict:
+         guidance=None, place_cache=None, unit_cache=None, review=None, previews=None) -> dict:
     fields_spec, reasoning_spec, is_dual_target = _resolve_role_targets(inputs)
     effective_options = dict(inputs["options"])
     if "start_page" not in effective_options and inputs.get("startPage") is not None:
@@ -1424,8 +1485,13 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
             review_info["reviewKinds"] = _review_kinds(review)
         except Exception:
             review.clear()
+    if previews is not None:
+        for call in pending_list[:conc]:
+            if call["stage"] in ("record", "entry", "document"):
+                previews[call["key"]] = (request.schema_, evidence, call)
     return {
         "pending": pending_list,
+        **({"fieldPreviewVersion": 1} if previews else {}),
         "done": result is not None,
         "rejected": sorted(replay.rejected),
         "truncated": unrecovered,
@@ -1472,6 +1538,7 @@ if __name__ == "__main__":
         replies = {}
         review = {}
         while True:
+            previews = {} if job.get("fieldPreviewVersion") == 1 else None
             try:
                 # The reader process lives for exactly one attempt.
                 with tokens.counting("desktop"):
@@ -1490,7 +1557,7 @@ if __name__ == "__main__":
                         guidance=guidance,
                         place_cache=place_cache,
                         unit_cache=unit_cache,
-                        review=review,
+                        review=review, previews=previews,
                     )
             except _CountingInterrupted:
                 if not replies:
@@ -1498,7 +1565,7 @@ if __name__ == "__main__":
                 print(json.dumps(_drain_counting(state, replies), allow_nan=False), flush=True)
                 break
             print(json.dumps(state, allow_nan=False, separators=(",", ":")), flush=True)
-            line = sys.stdin.buffer.readline()
+            line = _read_replies(previews)
             # The worker already has the extraction before optional CPU inference.
             # A missing model, crash or timeout cannot invalidate paid answers.
             if line and state["done"] and review:

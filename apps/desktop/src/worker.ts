@@ -4,6 +4,7 @@ import type { LiveProgress, PlannedUnitProgress } from './durable.ts'
 import type { Job, Packet, Queue } from './queue.ts'
 import type { Source } from './library.ts'
 import { readReviewChecks, type ReviewModels } from './review-signals.ts'
+import { PreviewRound, type PreviewScreen } from './field-preview.ts'
 import { DESKTOP_PROVIDERS } from './connections.ts'
 
 import { isUnbilledFailure, type Request, type TokenCount, type TokenizeRequest } from './transport.ts'
@@ -25,6 +26,7 @@ type Frame = {
   rejected: string[]
   truncated: string[]
   progress?: LiveProgress
+  canPreview: boolean
   reviewKinds?: unknown
 }
 export type GuidanceItem = { id: string; candidate: Record<string, unknown>; included?: boolean }
@@ -144,7 +146,8 @@ function frame(decoded: ReturnType<typeof JSON.parse>, answers: Packet['answers'
     progress.plannedUnits = plannedUnits
     hasProgress = true
   }
-  return { snapshot, pending, done, rejected, truncated, reviewKinds: decoded.reviewKinds, ...(hasProgress ? { progress } : {}) }
+  return { snapshot, pending, done, rejected, truncated, reviewKinds: decoded.reviewKinds,
+    canPreview: decoded.fieldPreviewVersion === 1, ...(hasProgress ? { progress } : {}) }
 }
 
 // The durable planner emits only independent requests in a round. Bound the total
@@ -167,6 +170,7 @@ export type StartOptions = {
   inferenceTimeoutMs?: number
   guidance?: readonly GuidanceItem[]
   loadGuidance?: () => Promise<readonly GuidanceItem[]>
+  screenPreview?: PreviewScreen
   onProgress?: (progress: LiveProgress) => void
 }
 
@@ -209,7 +213,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
 
   const servedContexts = new Map<'fields' | 'reasoning', number>()
   let countingFailure: string | undefined
-  async function exchange(message: unknown, answers: Packet['answers']) {
+  async function exchange(message: unknown, preview = false) {
     const chunks: Buffer[] = []
     let bytes = 0
     // Each reader exchange may include bounded tokenizer requests, never model inference.
@@ -226,7 +230,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
         if (newline < 0) continue
         if (newline !== value.length - 1) throw Error('reader_failed')
         const decoded = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes)))
-        if (!decoded?.tokenize) return frame(decoded, answers, inputs.generation)
+        if (preview || !decoded?.tokenize) return decoded
         const { role, system, user, schema, probe } = decoded.tokenize
         const target = role === 'reasoning' ? inputs.reasoningTarget : inputs.target
         if (!options?.tokenize || inputs.replayKeyVersion !== 3 || countingFailure ||
@@ -323,6 +327,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
     let message: unknown = {
       inputs,
       directory: source.runDir,
+      ...(options?.onProgress && options.screenPreview && inputs.replayKeyVersion === 3 ? { fieldPreviewVersion: 1 } : {}),
       ...(options?.tokenize && inputs.replayKeyVersion === 3 ? { tokenize: true } : {}),
       // Scheduling is per attempt, outside selection inputs and their replay bindings.
       ...(inputs.strategy === 'ARTICLE' && concurrency > 1 ? { articleConcurrency: concurrency } : {}),
@@ -356,7 +361,8 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
           ? call.record
           : undefined
     for (;;) {
-      const { snapshot, pending, done, rejected, truncated, progress, reviewKinds } = await exchange(message, answers)
+      const { snapshot, pending, done, rejected, truncated, progress, reviewKinds, canPreview } =
+        frame(await exchange(message), answers, inputs.generation)
       failure ??= countingFailure
       const batch = pending.slice(0, concurrency)
       if (progress) {
@@ -416,14 +422,27 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
       const replies: Packet['answers'] = Object.create(null)
       answered.clear()
       const activeEntries = new Map<string, number>()
+      const previews: PreviewRound | undefined = canPreview && progress && options?.onProgress &&
+        options.screenPreview && inputs.replayKeyVersion === 3
+        ? new PreviewRound(
+          () => !abort.signal.aborted && intent() === 'RUN',
+          async (key, delta) => (await exchange({ fieldDelta: [key, delta] }, true))?.fieldPreview,
+          options.screenPreview,
+          () => emitLiveReading(),
+        ) : undefined
       const emitLiveReading = () => {
         if (!progress || !options?.onProgress) return
         const reading = [...new Set(activeEntries.values())].sort((a, b) => a - b)
-        options.onProgress({ ...progress, reading })
+        const fields = previews?.fields
+        options.onProgress({ ...progress, reading, ...(fields?.length ? {
+          fieldPreview: fields, previewAttempt: job.attempt, previewSelection: inputs.selectionId,
+        } : {}) })
       }
       await Promise.all(batch.map(async request => {
         const call = randomUUID()
         const entryOrd = entryOrdinalOf(request)
+        const listener = ['entry', 'record', 'document'].includes(request.stage)
+          ? previews?.listen(request.key, entryOrd ?? null) : undefined
         let called = false
         let timedOut = false
         try {
@@ -441,7 +460,8 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
           timer.unref()
           let response: Packet['answers'][string]
           try {
-            response = await ask(request, AbortSignal.any([abort.signal, timeout.signal]))
+            response = await ask(listener ? { ...request, onFieldText: listener.onFieldText } : request,
+              AbortSignal.any([abort.signal, timeout.signal]))
           } catch (error) {
             timedOut = timeout.signal.aborted && !abort.signal.aborted
             throw error
@@ -498,9 +518,11 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
             error instanceof SyntaxError ? 'invalid_answer' :
             error instanceof Error && failures.has(error.message) ? error.message : 'provider_unavailable'
         } finally {
+          listener?.close()
           if (activeEntries.delete(call)) emitLiveReading()
         }
       }))
+      await previews?.drain()
       const active = intent()
       if (abort.signal.aborted || !answered.size || !active || active === 'STOP') return failure
       answers = { ...answers, ...replies }

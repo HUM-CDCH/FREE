@@ -13,6 +13,7 @@ import { fieldMeaning } from '../src/durable-helpers.ts'
 import { DurableStore } from '../src/durable.ts'
 import { buildValidatedOptions } from '../src/engine.ts'
 import { validator } from '../src/evidence.ts'
+import { tables as libraryTables } from '../src/library.ts'
 import { canonicalJson, Queue } from '../src/queue.ts'
 import { Reviews } from '../src/reviews.ts'
 import { complete, tokenize } from '../src/transport.ts'
@@ -143,6 +144,93 @@ function answerRealArticleRequest(req: { stage: string; schema?: Record<string, 
   }
   return JSON.stringify({ title: titleValue })
 }
+
+test('E2E: live SSE partial fields use the real reader, stay out of SQLite and yield to the verified snapshot', async t => {
+  if (!existsSync(pythonExe)) return t.skip('Parsing service venv unavailable')
+  const runDir = mkdtempSync(join(tmpdir(), 'free-worker-stream-'))
+  t.after(() => rmSync(runDir, { recursive: true, force: true }))
+  const { gen, sourceSha256, digest } = buildRealRunDir(runDir)
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  migrate(db)
+  const q = new Queue(db)
+  const source = {
+    id: randomUUID(), documentId: randomUUID(), projectId: randomUUID(), sha256: sourceSha256,
+    name: 'article.pdf', generation: gen, digest, info: { incompletePages: [] }, runDir, pdf: '',
+  }
+  const partial = Promise.withResolvers<void>()
+  const closed = Promise.withResolvers<void>()
+  const views: any[] = []
+  const wait = (p: Promise<void>) => Promise.race([p, new Promise(resolve => setTimeout(resolve, 3_000).unref())])
+  let fieldCalls = 0
+  const server = createServer(async (req, res) => {
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    const body = JSON.parse(raw)
+    const schema = body.response_format.json_schema.schema
+    const usage = { prompt_tokens: 90, completion_tokens: 18 }
+    if (!body.stream) {
+      const content = answerRealArticleRequest({ stage: 'grounding', schema }, 'Atlante')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: 'stop' }], usage }))
+      return
+    }
+    fieldCalls++
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+    const event = data => res.write('data: ' + JSON.stringify({ model: body.model, ...data }) + '\n\n')
+    for (const [content, ready] of [['{"title":"Atla', partial.promise], ['nte"}', closed.promise]] as const) {
+      const logprobs = { content: [{ bytes: [...Buffer.from(content)], logprob: -0.5 }] }
+      event({ choices: [{ index: 0, delta: { content }, logprobs }] })
+      await wait(ready)
+    }
+    event({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
+    event({ choices: [], usage })
+    res.end('data: [DONE]\n\n')
+  })
+  await new Promise<void>(ready => server.listen(0, '127.0.0.1', ready))
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const { port } = server.address() as { port: number }
+  const target = {
+    id: randomUUID(), provider: 'vllm' as const, model: 'nvidia/Qwen3.8-27B-NVFP4',
+    baseUrl: 'http://127.0.0.1:' + port + '/route/v1',
+    contextTokens: 32768, maxTokens: 4096, credential: 'none' as const,
+  }
+  const config = { ...target, providerId: target.provider, id: target.model }
+  const admit = () => q.admit(randomUUID(), {
+    projectId: source.projectId, sourceRevisionId: source.id, schemaRevisionId: randomUUID(), selectionId: randomUUID(),
+    strategy: 'ARTICLE', generation: gen, sourceSha256, sourceDigest: digest, sourceName: source.name, incompletePages: [],
+    model: target.model, target, replayKeyVersion: 3,
+    schema: { recordScope: 'document', recordDescription: 'Article',
+      schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }] },
+    options: buildValidatedOptions('ARTICLE', undefined, undefined, null, target),
+  }).id
+  db.exec(libraryTables)
+  new Reviews(q)
+  const id = admit()
+  const store = new DurableStore(q)
+  const worker = start(q, q.claim()!, source, async () => (req, signal) => complete(config, req, signal),
+    spawnRealReader(), validator(source, q), {
+      screenPreview: async () => false,
+      onProgress: live => {
+        if (!live.fieldPreview?.length) return
+        const state = store.read(id, live)
+        views.push({ state, live, stale: store.read(id, { ...live, previewAttempt: randomUUID() }) })
+        if (state.fieldPreview?.[0]?.values.title === 'Atla') partial.resolve()
+        if (state.fieldPreview?.[0]?.values.title === 'Atlante') closed.resolve()
+      },
+    })
+  await worker.finished
+  assert.equal(q.get(id).state, 'complete', q.get(id).error ?? undefined)
+  assert.equal(fieldCalls, 1)
+  assert.deepEqual(views.map(v => v.state.fieldPreview[0].values.title), ['Atla', 'Atlante'])
+  assert.deepEqual(views.map(v => v.state.fieldPreview[0].open), [[['title']], []])
+  assert.ok(views.every(v => !v.stale.fieldPreview && v.state.snapshotVersion === 0))
+  assert.equal(store.read(id, views[0].live).fieldPreview, undefined)
+  const packet = q.latest(id)!
+  assert.deepEqual(packet.snapshot.records, [{ title: 'Atlante' }])
+  assert.doesNotMatch(JSON.stringify(packet), /fieldPreview|fieldDelta|"Atla"/)
+  assert.ok(Object.values(packet.answers).some(answer => answer.reviewTokens?.length === 2))
+})
 
 test('E2E: vLLM counts the actual Article prompt, pins its template on pause, and rejects usage drift', async (t) => {
   if (!existsSync(pythonExe)) return t.skip('Parsing service venv unavailable')

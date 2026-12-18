@@ -435,6 +435,7 @@ function open(db: DatabaseSync, profile: string) {
         if (!running()) throw Error('cancelled')
         return tokenize(current, request, AbortSignal.any([abort, shutdown.signal]))
       },
+      screenPreview: containsSensitiveGuidanceIn,
       onProgress: progress => engine.setLiveProgress(job.id, progress),
     })
   }, () => connections.getCodexAuthEpoch(), (t) => connections.snapshotConfig(t), () => connections.getClaudeAuthEpoch())
