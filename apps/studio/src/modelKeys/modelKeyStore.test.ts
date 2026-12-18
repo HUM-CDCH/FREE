@@ -7,6 +7,7 @@ import {
   getPendingKeyRemovals,
   isModelKeySuppressed,
   modelKeyFor,
+  modelKeyStorageSlot,
   reconcilePendingKeyRemovals,
   removeModelKey,
   retainModelKeys,
@@ -35,18 +36,26 @@ afterEach(() => {
 })
 
 describe('model key store', () => {
-  it('keys are kept per account under free.modelKeys.v1:<account>', () => {
+  it('keys are kept per account and per connection under free.modelKey.v2:<account>:<connection>', () => {
     saveModelKey(ACCOUNT, connection, KEY)
 
-    expect(JSON.parse(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)!)).toEqual({
-      [ID]: { provider: 'openai-compatible', baseUrl: BASE_A, key: KEY },
+    expect(JSON.parse(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, ID))!)).toMatchObject({
+      kind: 'key',
+      provider: 'openai-compatible',
+      baseUrl: BASE_A,
+      key: KEY,
+      rev: expect.stringMatching(/^\d+:\d+:/),
     })
-    expect(localStorage.getItem(`free.modelKeys.v1:${OTHER_ACCOUNT}`)).toBeNull()
+    expect(localStorage.getItem(modelKeyStorageSlot(OTHER_ACCOUNT, ID))).toBeNull()
     expect(storedModelKeys(ACCOUNT)).toEqual({ [ID]: { provider: 'openai-compatible', baseUrl: BASE_A, key: KEY } })
     expect(storedModelKeys(OTHER_ACCOUNT)).toEqual({})
 
     removeModelKey(ACCOUNT, ID)
-    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toBeNull()
+    expect(storedModelKeys(ACCOUNT)).toEqual({})
+    expect(JSON.parse(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, ID))!)).toMatchObject({
+      kind: 'tombstone',
+      rev: expect.stringMatching(/^\d+:\d+:/),
+    })
   })
 
   it("a key is returned only for the connection's current provider and base", () => {
@@ -105,6 +114,7 @@ describe('model key store', () => {
 
     clearModelKeys(ACCOUNT)
 
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, ID))).toBeNull()
     expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toBeNull()
     expect(modelKeyFor(OTHER_ACCOUNT, connection)).toBe('sk-test-other')
   })
@@ -202,16 +212,16 @@ describe('model key store', () => {
     }
 
     // Storage access recovers with sk-key-A STILL present on disk: A must remain suppressed while B remains readable!
-    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-key-A')
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, ID))).toContain('sk-key-A')
     expect(modelKeyFor(ACCOUNT, connection)).toBeNull()
     expect(modelKeyFor(ACCOUNT, secondConn)).toBe('sk-key-B')
     expect(Object.keys(storedModelKeys(ACCOUNT))).toEqual([SECOND_ID])
     expect(isModelKeySuppressed(ACCOUNT, ID)).toBe(true)
 
-    // Retrying removal once storage recovers physically deletes A and clears suppression.
+    // Retrying removal once storage recovers physically replaces A with a secret-free tombstone and clears suppression.
     expect(removeModelKey(ACCOUNT, ID)).toBe(true)
     expect(isModelKeySuppressed(ACCOUNT, ID)).toBe(false)
-    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).not.toContain('sk-key-A')
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, ID))).not.toContain('sk-key-A')
     expect(modelKeyFor(ACCOUNT, secondConn)).toBe('sk-key-B')
 
     // A verified replacement save also supersedes suppression cleanly.
@@ -269,15 +279,20 @@ describe('model key store', () => {
     vi.resetModules()
     const tabB = await import('./modelKeyStore')
     expect(tabB.saveModelKey(ACCOUNT, connX, 'sk-replacement-X')).toBe(true)
-    expect(JSON.parse(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)!)).toEqual({
-      [ID_X]: { provider: 'openai-compatible', baseUrl: BASE_A, key: 'sk-replacement-X' },
+    expect(JSON.parse(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, ID_X))!)).toMatchObject({
+      kind: 'key',
+      key: 'sk-replacement-X',
     })
 
-    // 3. Tab A saves an unrelated credential Y -> MUST build write from unfiltered storage and preserve X: replacement!
+    // 3. Tab A saves an unrelated credential Y -> touches ONLY Y's per-connection slot, preserving X: replacement!
     expect(saveModelKey(ACCOUNT, connY, 'sk-new-Y')).toBe(true)
-    expect(JSON.parse(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)!)).toEqual({
-      [ID_X]: { provider: 'openai-compatible', baseUrl: BASE_A, key: 'sk-replacement-X' },
-      [ID_Y]: { provider: 'vllm', baseUrl: BASE_B, key: 'sk-new-Y' },
+    expect(JSON.parse(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, ID_X))!)).toMatchObject({
+      kind: 'key',
+      key: 'sk-replacement-X',
+    })
+    expect(JSON.parse(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, ID_Y))!)).toMatchObject({
+      kind: 'key',
+      key: 'sk-new-Y',
     })
 
     // 4. Tab A's stale suppression and pending removal for X auto-clear because Tab B wrote a newer verified revision.
@@ -286,5 +301,89 @@ describe('model key store', () => {
     expect(isModelKeySuppressed(ACCOUNT, ID_X)).toBe(false)
     expect(modelKeyFor(ACCOUNT, connX)).toBe('sk-replacement-X')
     expect(modelKeyFor(ACCOUNT, connY)).toBe('sk-new-Y')
+  })
+
+  it('P4R7-6: per-connection slots isolate concurrent cross-tab writes, deletes, and failed-write cleanup without ever touching sibling slots', async () => {
+    const ID_X = ID
+    const ID_Y = '22222222-2222-4222-8222-222222222222'
+    const connX = { id: ID_X, provider: 'openai-compatible' as const, baseUrl: BASE_A }
+    const connY = { id: ID_Y, provider: 'vllm' as const, baseUrl: BASE_B }
+    const slotX = modelKeyStorageSlot(ACCOUNT, ID_X)
+    const slotY = modelKeyStorageSlot(ACCOUNT, ID_Y)
+
+    expect(saveModelKey(ACCOUNT, connX, 'sk-old-X')).toBe(true)
+    expect(saveModelKey(ACCOUNT, connY, 'sk-old-Y')).toBe(true)
+
+    vi.resetModules()
+    const tabB = await import('./modelKeyStore')
+
+    // 1. Interleave Tab B replacing X RIGHT INSIDE Tab A's saveModelKey(Y) read phase!
+    const origGetItem = Storage.prototype.getItem
+    let injectedReplace = false
+    const getSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, k: string) {
+      const value = origGetItem.call(this, k)
+      if (!injectedReplace && k === slotY) {
+        injectedReplace = true
+        expect(tabB.saveModelKey(ACCOUNT, connX, 'sk-tab-b-replacement')).toBe(true)
+      }
+      return value
+    })
+    const setKeysTouched: string[] = []
+    const origSetItem = Storage.prototype.setItem
+    const setSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
+      setKeysTouched.push(k)
+      return origSetItem.call(this, k, v)
+    })
+    try {
+      expect(saveModelKey(ACCOUNT, connY, 'sk-new-Y')).toBe(true)
+    } finally {
+      getSpy.mockRestore()
+      setSpy.mockRestore()
+    }
+    expect(injectedReplace).toBe(true)
+    expect(setKeysTouched.filter((k) => k === slotY).length).toBeGreaterThanOrEqual(1)
+    expect(modelKeyFor(ACCOUNT, connX)).toBe('sk-tab-b-replacement')
+    expect(modelKeyFor(ACCOUNT, connY)).toBe('sk-new-Y')
+
+    // 2. Interleave Tab B DELETING X right inside Tab A's saveModelKey(Y) -> Tab A MUST NOT resurrect X!
+    let injectedDelete = false
+    const getSpy2 = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, k: string) {
+      const value = origGetItem.call(this, k)
+      if (!injectedDelete && k === slotY) {
+        injectedDelete = true
+        expect(tabB.removeModelKey(ACCOUNT, ID_X)).toBe(true)
+      }
+      return value
+    })
+    try {
+      expect(saveModelKey(ACCOUNT, connY, 'sk-newer-Y')).toBe(true)
+    } finally {
+      getSpy2.mockRestore()
+    }
+    expect(injectedDelete).toBe(true)
+    expect(modelKeyFor(ACCOUNT, connX)).toBeNull()
+    expect(modelKeyFor(ACCOUNT, connY)).toBe('sk-newer-Y')
+
+    // 3. Failed-write cleanup on Y (QuotaExceededError) touches ONLY slotY, leaving Tab B's fresh X untouched!
+    expect(tabB.saveModelKey(ACCOUNT, connX, 'sk-fresh-X')).toBe(true)
+    const setThrow = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError')
+    })
+    const removedKeys: string[] = []
+    const origRemoveItem = Storage.prototype.removeItem
+    const removeSpy = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(function (this: Storage, k: string) {
+      removedKeys.push(k)
+      return origRemoveItem.call(this, k)
+    })
+    try {
+      expect(saveModelKey(ACCOUNT, connY, 'sk-failed-Y')).toBe(false)
+    } finally {
+      setThrow.mockRestore()
+      removeSpy.mockRestore()
+    }
+    expect(removedKeys).toEqual([slotY])
+    expect(removedKeys).not.toContain(slotX)
+    expect(modelKeyFor(ACCOUNT, connX)).toBe('sk-fresh-X')
+    expect(modelKeyFor(ACCOUNT, connY)).toBeNull()
   })
 })

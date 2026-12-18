@@ -846,14 +846,23 @@ export class SchemaAssistant {
   ): Promise<string> {
     checkAborted(signal)
     verifyAssigned?.()
-    // P4R4-2: Attach synchronous assignment, live config, and auth-epoch verification directly
-    // onto every Claude dispatch pin so transport.ts re-runs it with zero awaits right after
-    // `claude auth status` exits and immediately before spawning `claude -p`.
+    // P4R4-2 + P4R7-2: Attach synchronous assignment, live config, generation, and auth-epoch
+    // verification onto BOTH HTTP transports (`verifyBeforeDispatchSync`, zero awaits before `fetch`)
+    // AND Claude CLI dispatch pins (`claudeAccountPin.verifySync`) so revocation/rotation during
+    // async keychain reads or `claude auth status` aborts immediately before outbound dispatch.
     const basePin = config.claudeAccountPin
-    const dispatchConfig: ModelConfig =
-      config.providerId === 'claude-code'
+    const baseVerifyDispatch = config.verifyBeforeDispatchSync
+    const verifySync = () => {
+      checkAborted(signal)
+      verifyAssigned?.()
+      baseVerifyDispatch?.()
+      basePin?.verifySync?.()
+    }
+    const dispatchConfig: ModelConfig = {
+      ...config,
+      verifyBeforeDispatchSync: verifySync,
+      ...(config.providerId === 'claude-code'
         ? {
-            ...config,
             claudeAccountPin: {
               get fingerprint() {
                 return basePin?.fingerprint
@@ -861,14 +870,11 @@ export class SchemaAssistant {
               set fingerprint(v: string | undefined) {
                 if (basePin) basePin.fingerprint = v
               },
-              verifySync: () => {
-                checkAborted(signal)
-                verifyAssigned?.()
-                basePin?.verifySync?.()
-              },
+              verifySync,
             },
           }
-        : config
+        : {}),
+    }
     const reply = await this.send(
       dispatchConfig,
       {

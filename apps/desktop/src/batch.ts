@@ -33,7 +33,7 @@ import { validateExecutableDefinition, type DefinitionStore } from './definition
 import type { DurableStore } from './durable.ts'
 import { buildValidatedOptions, computeBatchSelectionDigest, type Engine } from './engine.ts'
 import { displayName, type Library } from './library.ts'
-import { durableStatusOf, type Queue } from './queue.ts'
+import { durableStatusOf, fingerprint, type Inputs, type Queue } from './queue.ts'
 
 export const batchTables = `
 CREATE TABLE IF NOT EXISTS batch_extraction(
@@ -605,14 +605,61 @@ export class BatchStore {
     }
     const expectedSourceRevByDoc = new Map(resolvedMembers.map(m => [m.sourceDocumentId, m.sourceRevisionId]))
     if (!input.force) {
-      // P4R3-13 + P4R6-6: First page through exact v7/legacy-v6 digest candidates (fast indexed path),
+      // P4R3-13 + P4R6-6 + P4R7-4: First page through exact v7/legacy-v6 digest candidates (fast indexed path),
       // then fall back to compatibility scanning within the same (projectId, schemaRevisionId, strategy)
-      // so legacy v7 batches hashed with unnormalized escaped URLs (e.g. `%3b` vs `%3B`) replay cleanly
-      // after strict member-level verification without triggering duplicate paid extractions.
+      // strictly for recognized legacy serialization differences (e.g. unnormalized `%3b` vs `%3B` URLs).
+      // EVERY candidate MUST match BOTH its immutable original admission selection (`ordinal = 1`) AND
+      // its current effective selection across all inputs and provider targets, AND carry a recognized
+      // compatible digest — so a batch originally admitted against Provider A and later changed to B
+      // NEVER replays for a new unforced batch against B.
       const PAGE_SIZE = 50
       const expectedDocs = new Set(input.sourceDocumentIds)
       const checkedIds = new Set<string>()
-      const verifyCandidate = (batchId: string): OpenBatchResult | null => {
+      const sortedSourceRevs = resolvedMembers.map(m => m.sourceRevisionId).sort()
+      const originalSelStmt = this.q.db.prepare(
+        'SELECT inputs FROM selection WHERE job=? ORDER BY ordinal ASC LIMIT 1',
+      )
+      const matchesRequestedInputs = (selInputs: Inputs, expectedSrcRev: string): boolean => {
+        if (selInputs.sourceRevisionId !== expectedSrcRev) return false
+        if (selInputs.schemaRevisionId !== input.schemaRevisionId) return false
+        if (selInputs.strategy !== input.strategy) return false
+        const storedStartPage =
+          typeof selInputs.startPage === 'number' && Number.isInteger(selInputs.startPage) ? selInputs.startPage : null
+        if (storedStartPage !== startPage) return false
+        const storedConcurrency =
+          selInputs.strategy === 'CATALOG' ? (Number(selInputs.catalogConcurrency) || 1) : 1
+        if (storedConcurrency !== effectiveConcurrency) return false
+        if (!isDeepStrictEqual(selInputs.options ?? {}, validatedOptions)) return false
+        const storedFields = normalizeLegacyTarget(selInputs.target)
+        const storedReasoningRaw = normalizeLegacyTarget(selInputs.reasoningTarget)
+        const storedReasoning =
+          storedReasoningRaw && storedFields && !sameBatchTarget(storedReasoningRaw, storedFields)
+            ? storedReasoningRaw
+            : undefined
+        return sameBatchTarget(storedFields, input.target) && sameBatchTarget(storedReasoning, distinctReasoning)
+      }
+      const rawBatchTargetPart = (raw: unknown, normalizeProvider: boolean) => {
+        if (
+          !isRecord(raw) ||
+          typeof raw.id !== 'string' ||
+          typeof raw.provider !== 'string' ||
+          typeof raw.model !== 'string' ||
+          typeof raw.baseUrl !== 'string' ||
+          typeof raw.credential !== 'string'
+        ) {
+          return undefined
+        }
+        return {
+          id: raw.id,
+          provider: normalizeProvider && raw.provider === 'codex' ? 'codex-cli' : raw.provider,
+          model: raw.model,
+          baseUrl: raw.baseUrl,
+          credential: raw.credential,
+          ...(typeof raw.contextTokens === 'number' ? { contextTokens: raw.contextTokens } : {}),
+          ...(typeof raw.maxTokens === 'number' ? { maxTokens: raw.maxTokens } : {}),
+        }
+      }
+      const verifyCandidate = (batchId: string, storedDigest: string): OpenBatchResult | null => {
         if (checkedIds.has(batchId)) return null
         checkedIds.add(batchId)
         const replayed = this.readBatch(batchId, input.projectId)
@@ -622,32 +669,74 @@ export class BatchStore {
         ) {
           return null
         }
+        const origTargets: Array<{ rawTarget: unknown; rawReasoning: unknown }> = []
         const membersMatch = replayed.members.every(m => {
           try {
-            const j = this.q.get(m.extractionId)
             const expectedSrcRev = expectedSourceRevByDoc.get(m.sourceDocumentId)
-            if (!expectedSrcRev || j.inputs.sourceRevisionId !== expectedSrcRev) return false
-            if (j.inputs.schemaRevisionId !== input.schemaRevisionId) return false
-            if (j.inputs.strategy !== input.strategy) return false
-            const storedStartPage =
-              typeof j.inputs.startPage === 'number' && Number.isInteger(j.inputs.startPage) ? j.inputs.startPage : null
-            if (storedStartPage !== startPage) return false
-            const storedConcurrency =
-              j.inputs.strategy === 'CATALOG' ? (Number(j.inputs.catalogConcurrency) || 1) : 1
-            if (storedConcurrency !== effectiveConcurrency) return false
-            if (!isDeepStrictEqual(j.inputs.options ?? {}, validatedOptions)) return false
-            const storedFields = normalizeLegacyTarget(j.inputs.target)
-            const storedReasoningRaw = normalizeLegacyTarget(j.inputs.reasoningTarget)
-            const storedReasoning =
-              storedReasoningRaw && storedFields && !sameBatchTarget(storedReasoningRaw, storedFields)
-                ? storedReasoningRaw
-                : undefined
-            return sameBatchTarget(storedFields, input.target) && sameBatchTarget(storedReasoning, distinctReasoning)
+            if (!expectedSrcRev) return false
+            const j = this.q.get(m.extractionId)
+            if (!matchesRequestedInputs(j.inputs, expectedSrcRev)) return false
+            const origRow = originalSelStmt.get(m.extractionId) as { inputs?: string } | undefined
+            if (!origRow || typeof origRow.inputs !== 'string') return false
+            const origInputs = JSON.parse(origRow.inputs) as Inputs
+            if (!matchesRequestedInputs(origInputs, expectedSrcRev)) return false
+            origTargets.push({ rawTarget: origInputs.target, rawReasoning: origInputs.reasoningTarget })
+            return true
           } catch {
             return false
           }
         })
         if (!membersMatch) return null
+        const digestCompatible = (() => {
+          if (storedDigest === selectionDigest) return true
+          if (legacyV6Digest !== null && storedDigest === legacyV6Digest) return true
+          if (origTargets.length === 0) return false
+          const first = origTargets[0]!
+          if (
+            !origTargets.every(
+              t => isDeepStrictEqual(t.rawTarget, first.rawTarget) && isDeepStrictEqual(t.rawReasoning, first.rawReasoning),
+            )
+          ) {
+            return false
+          }
+          for (const normalizeProvider of [false, true]) {
+            const rawFields = rawBatchTargetPart(first.rawTarget, normalizeProvider)
+            if (!rawFields) continue
+            const rawReasoningCand = rawBatchTargetPart(first.rawReasoning, normalizeProvider)
+            const rawDistinctReasoning =
+              rawReasoningCand && !isDeepStrictEqual(rawReasoningCand, rawFields) ? rawReasoningCand : undefined
+            const legacySerializedDigest = fingerprint({
+              projectId: input.projectId,
+              schemaRevisionId: input.schemaRevisionId,
+              strategy: input.strategy,
+              sourceRevisionIds: sortedSourceRevs,
+              options: validatedOptions,
+              targetId: rawFields.id,
+              target: rawFields,
+              ...(rawDistinctReasoning ? { reasoningTarget: rawDistinctReasoning } : {}),
+              startPage,
+              catalogConcurrency: effectiveConcurrency,
+            })
+            if (storedDigest === legacySerializedDigest) return true
+            if (rawDistinctReasoning) {
+              const earlyReasoningDigest = computeBatchSelectionDigest({
+                projectId: input.projectId,
+                schemaRevisionId: input.schemaRevisionId,
+                strategy: input.strategy,
+                sourceRevisionIds: sortedSourceRevs,
+                options: validatedOptions,
+                targetId: rawFields.id,
+                reasoningTargetId: rawDistinctReasoning.id,
+                reasoningModel: rawDistinctReasoning.model,
+                startPage,
+                catalogConcurrency: effectiveConcurrency,
+              })
+              if (storedDigest === earlyReasoningDigest) return true
+            }
+          }
+          return false
+        })()
+        if (!digestCompatible) return null
         return batchExtractionOpenResponseSchema.parse({
           batchExtraction: replayed,
           disposition: 'replayed',
@@ -656,12 +745,12 @@ export class BatchStore {
 
       const stmt = legacyV6Digest
         ? this.q.db.prepare(
-            `SELECT id FROM batch_extraction
+            `SELECT id, selectionDigest FROM batch_extraction
             WHERE projectId=? AND selectionDigest IN (?, ?)
             ORDER BY createdAt DESC, rowid DESC LIMIT ? OFFSET ?`,
           )
         : this.q.db.prepare(
-            `SELECT id FROM batch_extraction
+            `SELECT id, selectionDigest FROM batch_extraction
             WHERE projectId=? AND selectionDigest=?
             ORDER BY createdAt DESC, rowid DESC LIMIT ? OFFSET ?`,
           )
@@ -671,14 +760,14 @@ export class BatchStore {
           : stmt.all(input.projectId, selectionDigest, PAGE_SIZE, offset)
         if (candidateRows.length === 0) break
         for (const candidate of candidateRows) {
-          const matched = verifyCandidate(String(candidate.id))
+          const matched = verifyCandidate(String(candidate.id), String(candidate.selectionDigest))
           if (matched) return matched
         }
         if (candidateRows.length < PAGE_SIZE) break
       }
 
       const compatStmt = this.q.db.prepare(
-        `SELECT id FROM batch_extraction
+        `SELECT id, selectionDigest FROM batch_extraction
         WHERE projectId=? AND schemaRevisionId=? AND strategy=?
         ORDER BY createdAt DESC, rowid DESC LIMIT ? OFFSET ?`,
       )
@@ -686,7 +775,7 @@ export class BatchStore {
         const candidateRows = compatStmt.all(input.projectId, input.schemaRevisionId, input.strategy, PAGE_SIZE, offset)
         if (candidateRows.length === 0) break
         for (const candidate of candidateRows) {
-          const matched = verifyCandidate(String(candidate.id))
+          const matched = verifyCandidate(String(candidate.id), String(candidate.selectionDigest))
           if (matched) return matched
         }
         if (candidateRows.length < PAGE_SIZE) break

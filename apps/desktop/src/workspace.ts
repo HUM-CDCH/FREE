@@ -664,6 +664,12 @@ export class Workspace {
       complete: send ? (cfg, req, sig, beforeRetry) => send(cfg, req, sig, undefined, beforeRetry) : undefined,
     })
     this.shutdown?.addEventListener('abort', () => this.abortActiveOps(), { once: true })
+    // P4R7-1: When a fresh OS keychain read detects an external replacement/deletion of a known
+    // remembered credential, immediately clear assistant action pins and invalidate active job pins.
+    this.connections.onExternalCredentialChange(connectionId => {
+      this.clearPins()
+      this.engine.invalidateConnectionPins(connectionId)
+    })
     q.write(() => q.db.exec(preferencesDdl))
   }
 
@@ -2188,7 +2194,7 @@ export class Workspace {
             ) {
               throw Error('connection_changed')
             }
-            // P4R6-7: Revalidate active connection, endpoint, and credential generation before every paginated discovery request.
+            // P4R6-7 + P4R7-2: Synchronous guard invoked immediately before every paginated discovery fetch (zero awaits!).
             const beforePage = () => {
               if (connections.credentialGeneration(connId) !== preCredGen) throw Error('connection_changed')
               const liveConn = connections.listConnections().find(c => c.id === connId)
@@ -2196,6 +2202,7 @@ export class Workspace {
                 !liveConn ||
                 liveConn.state !== 'active' ||
                 liveConn.provider !== providerId ||
+                liveConn.credential !== stored.credential ||
                 !sameCompatBaseUrl(providerId, liveConn.baseUrl, stored.baseUrl)
               ) {
                 throw Error('connection_changed')
@@ -2274,7 +2281,7 @@ export class Workspace {
               }
             }
             apiKey = loaded.apiKey
-            // P4R6-7: Revalidate active connection, endpoint, and credential generation before every paginated discovery request.
+            // P4R6-7 + P4R7-2: Synchronous guard invoked immediately before every paginated discovery fetch (zero awaits!).
             beforePage = () => {
               if (connections.credentialGeneration(connId) !== preCredGen) throw Error('connection_changed')
               const liveConn = connections.listConnections().find(c => c.id === connId)
@@ -2282,6 +2289,7 @@ export class Workspace {
                 !liveConn ||
                 liveConn.state !== 'active' ||
                 liveConn.provider !== p.connection.provider ||
+                liveConn.credential !== loaded.connection.credential ||
                 !sameCompatBaseUrl(p.connection.provider, liveConn.baseUrl, loaded.connection.baseUrl)
               ) {
                 throw Error('connection_changed')
@@ -2611,38 +2619,56 @@ export class Workspace {
         const { id } = byId.parse(params)
         const target = connections.list().find(t => t.id === id)
         if (!target) throw Error('connection_missing')
+        const preCredGen = connections.credentialGeneration(target.id)
         return connections
           .load(target)
           .then(cfg => {
-            // P4R4-2: Attach synchronous assignment, live config, and auth-epoch verification to
-            // Claude Code probes so removal/rotation during `claude auth status` aborts before spawn.
-            const probeConfig: ModelConfig =
-              cfg.providerId === 'claude-code'
+            // P4R4-2 + P4R7-1 + P4R7-2: Synchronous generation, active-state, auth-epoch, and live
+            // snapshot verification invoked both immediately after load AND right before every HTTP
+            // fetch (zero awaits!) or Claude CLI spawn so a queued Forget or external keychain
+            // replacement can never dispatch a request with a revoked/replaced credential.
+            const verifyProbeSync = () => {
+              if (connections.credentialGeneration(target.id) !== preCredGen) {
+                throw Error('connection_changed')
+              }
+              const live = connections.list().find(t => t.id === target.id)
+              if (!live || !isDeepStrictEqual(live, target)) {
+                throw Error('connection_changed')
+              }
+              if (
+                cfg.codexAuthEpoch !== undefined &&
+                connections.getCodexAuthEpoch() !== cfg.codexAuthEpoch
+              ) {
+                throw Error('connection_changed')
+              }
+              if (
+                cfg.claudeAuthEpoch !== undefined &&
+                connections.getClaudeAuthEpoch() !== cfg.claudeAuthEpoch
+              ) {
+                throw Error('connection_changed')
+              }
+              const snap = connections.snapshotConfig(target)
+              if (!snap || !sameModelConfig(snap, cfg)) {
+                throw Error('connection_changed')
+              }
+            }
+            verifyProbeSync()
+            const probeConfig: ModelConfig = {
+              ...cfg,
+              verifyBeforeDispatchSync: verifyProbeSync,
+              ...(cfg.providerId === 'claude-code'
                 ? {
-                    ...cfg,
                     claudeAccountPin: {
                       ...(cfg.claudeAccountPin ?? {}),
-                      verifySync: () => {
-                        const live = connections.list().find(t => t.id === target.id)
-                        if (!live || !isDeepStrictEqual(live, target)) {
-                          throw Error('connection_changed')
-                        }
-                        if (
-                          cfg.claudeAuthEpoch !== undefined &&
-                          connections.getClaudeAuthEpoch() !== cfg.claudeAuthEpoch
-                        ) {
-                          throw Error('connection_changed')
-                        }
-                        const snap = connections.snapshotConfig(target)
-                        if (!snap || !sameModelConfig(snap, cfg)) {
-                          throw Error('connection_changed')
-                        }
-                      },
+                      verifySync: verifyProbeSync,
                     },
                   }
-                : cfg
+                : {}),
+            }
             return this.probe(probeConfig, async () => {
+              verifyProbeSync()
               const fresh = await connections.load(target)
+              verifyProbeSync()
               if (!sameModelConfig(fresh, cfg)) throw Error('connection_changed')
             })
           })
@@ -3435,6 +3461,43 @@ export class Workspace {
                 ? await verifyMemberTargetConfig(effective.reasoning, effective.historical)
                 : undefined
               checkItemTargets(item, jobId, effective.selectionId, effective.controlVersion)
+              // P4R7-7: Final synchronous verification of BOTH participating credential generations,
+              // live snapshots, and CLI auth epochs IMMEDIATELY before `engine.resume()` (zero awaits!)
+              // so a Fields credential rotation committing while Reasoning verifies can never clear
+              // unknown outcomes or commit a clean-restart selection.
+              const verifyMemberTargetSync = (t: Target, loaded: ModelConfig | undefined) => {
+                const expectedGen = batchCredGens.get(t.id)
+                if (expectedGen === undefined || connections.credentialGeneration(t.id) !== expectedGen) {
+                  throw Error('connection_changed')
+                }
+                const pinned = batchCredByConnId.get(t.id)
+                if (!pinned) throw Error('connection_changed')
+                const snap = connections.snapshotConfig(t, { allowHistoricalTarget: effective.historical })
+                if (!snap) throw Error('connection_changed')
+                if (
+                  snap.providerId !== pinned.provider ||
+                  !sameCompatBaseUrl(snap.providerId, snap.baseUrl, pinned.baseUrl)
+                ) {
+                  throw Error('connection_changed')
+                }
+                if (t.credential === 'session' || t.credential === 'remembered') {
+                  if (!snap.apiKey || snap.apiKey !== pinned.apiKey) throw Error('connection_changed')
+                  if (loaded && !sameModelConfig(snap, loaded)) throw Error('connection_changed')
+                }
+              }
+              verifyMemberTargetSync(effective.fields, initialConfig)
+              if (effective.reasoning) {
+                verifyMemberTargetSync(effective.reasoning, reasoningConfig)
+              }
+              if (
+                needsClaude &&
+                (batchClaudeEpoch === undefined || connections.getClaudeAuthEpoch() !== batchClaudeEpoch)
+              ) {
+                throw Error('connection_changed')
+              }
+              if (needsCodex && connections.getCodexAuthEpoch() !== batchCodexEpoch) {
+                throw Error('connection_changed')
+              }
               const confirmedUnknown = item.confirmedUnknown ?? item.confirmUnknownCalls ?? false
               engine.resume(
                 jobId,

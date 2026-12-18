@@ -203,7 +203,8 @@ describe('failed browser credential removal retries (P4R5-12 & P4R5-13)', () => 
     expect(result.current.credentialFor(result.current.draft!.connections[0]!)).toBeUndefined()
     expect(result.current.buildApplyKeys(result.current.draft!)).toEqual({
       keys: [],
-      removedKeys: [OPENAI_ID],
+      removedKeys: [],
+      retryRemovedKeys: [OPENAI_ID],
     })
 
     // Discard never wipes pending local key cleanup.
@@ -256,7 +257,11 @@ describe('failed browser credential removal retries (P4R5-12 & P4R5-13)', () => 
     })
     expect(result.current.dirty).toBe(true)
     expect(result.current.pendingKeyRemovals.has(COMPAT_ID)).toBe(true)
-    expect(result.current.buildApplyKeys(result.current.draft!).removedKeys).toEqual([COMPAT_ID])
+    expect(result.current.buildApplyKeys(result.current.draft!)).toEqual({
+      keys: [],
+      removedKeys: [],
+      retryRemovedKeys: [COMPAT_ID],
+    })
 
     // Case 2: Deleting a connection removes it from draft.connections; failed local deletion still keeps Apply dirty.
     act(() => result.current.initialize(initial))
@@ -273,7 +278,11 @@ describe('failed browser credential removal retries (P4R5-12 & P4R5-13)', () => 
     expect(result.current.draft!.connections).toEqual([])
     expect(result.current.dirty).toBe(true)
     expect(result.current.pendingKeyRemovals.has(COMPAT_ID)).toBe(true)
-    expect(result.current.buildApplyKeys(result.current.draft!).removedKeys).toEqual([COMPAT_ID])
+    expect(result.current.buildApplyKeys(result.current.draft!)).toEqual({
+      keys: [],
+      removedKeys: [],
+      retryRemovedKeys: [COMPAT_ID],
+    })
   })
 
   it('P4R6-4 & P4R6-9: initializes with persisted pendingKeyRemovals and derives implicit deletions from saved config even when keyStates is empty', () => {
@@ -299,12 +308,16 @@ describe('failed browser credential removal retries (P4R5-12 & P4R5-13)', () => 
       }),
     )
 
-    // P4R6-4: Hydrating pendingKeyRemovals on reopen restores dirty + Apply retry immediately.
+    // P4R6-4 & P4R7-5: Hydrating pendingKeyRemovals on reopen restores dirty + retryRemovedKeys (separate from removedKeys).
     act(() => result.current.initialize(initial, undefined, [OPENAI_ID]))
     expect(result.current.dirty).toBe(true)
     expect(result.current.hasDraftChanges).toBe(false)
     expect(result.current.pendingKeyRemovals.has(OPENAI_ID)).toBe(true)
-    expect(result.current.buildApplyKeys(result.current.draft!).removedKeys).toEqual([OPENAI_ID])
+    expect(result.current.buildApplyKeys(result.current.draft!)).toEqual({
+      keys: [],
+      removedKeys: [],
+      retryRemovedKeys: [OPENAI_ID],
+    })
 
     // P4R6-9: With empty keyStates, deleting OR re-addressing a connection with saved hasKey: true STILL emits removedKeys!
     act(() => result.current.initialize(initial))

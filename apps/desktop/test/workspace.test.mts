@@ -3265,9 +3265,23 @@ test('Workspace pins distinct Schema credentials and Codex auth epoch across sep
   )
   assert.deepEqual(sentCalls.map(c => c.model), ['chat-a'], 'rotated Schema B MUST NOT be called after classification on Chat A')
 
-  // (a2) Separate Chat A + remembered Schema B: external key rotation on B during proposeCorrections -> automatic editSchema with editToken rejects with connection_changed!
+  // (a2) Separate Chat A + remembered Schema B: external key rotation on B before proposeCorrections
+  // rejects the first attempt with connection_changed (P4R7-1); after Desktop observes the refreshed
+  // fingerprint, the retry mints editToken and an in-flight rotation during proposeCorrections rejects
+  // automatic editSchema with connection_changed!
   for (const acct of store.keys()) store.set(acct, 'sk-schema-b-before-corr-222')
   sentCalls.length = 0
+  await assert.rejects(
+    call('proposeCorrections', {
+      projectId,
+      extractionId,
+      instruction: 'Capture author',
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+    'P4R7-1: external OS keychain replacement before proposeCorrections MUST reject first attempt with connection_changed',
+  )
+  assert.deepEqual(sentCalls, [], 'P4R7-1: rejected first proposeCorrections must not invoke LLM')
   onCorrectionCall = async () => {
     for (const acct of store.keys()) store.set(acct, 'sk-schema-b-after-corr-333')
   }
@@ -3588,6 +3602,9 @@ test('Workspace rejects Unicode-escaped auth URLs in project names (#4), aborts 
       const target = job.inputs.target as any
       const baseConfig = await connections.load(target)
       if (admissionPin) {
+        if (admissionPin.invalidated) {
+          throw Error('connection_changed')
+        }
         if (admissionPin.initialConfig) {
           if (!sameModelConfig(baseConfig, admissionPin.initialConfig)) {
             throw Error('connection_changed')
@@ -3854,17 +3871,32 @@ test('Workspace rejects Unicode-escaped auth URLs in project names (#4), aborts 
   )
 
   // #3: Workspace.admit pins fresh OS-keychain credential at admission time:
-  // (a) external rotation BEFORE admit succeeds cleanly on Doc 1 (no stale-cache false rejection),
+  // (a) external rotation BEFORE admit rejects the first attempt with connection_changed (P4R7-1),
+  //     and an explicit retry succeeds cleanly on Doc 1 under the refreshed credential (no permanent stale-cache wedge),
   // (b) external rotation DURING Doc 1 aborts Doc 2 with connection_changed,
   // (c) external rotation while Batch 2 is queued behind Batch 1 aborts Batch 2's Doc 1 with connection_changed!
   await call('assign', { extract: rememberedA.id })
   const rev = await call('initializeSchemaRevision', { projectId, name: 'R15 Template', definition }) as { id: string }
 
-  // (a) + (b): rotate BEFORE admit to key-C, then during Doc 1 rotate to key-D -> Doc 1 succeeds with key-C, Doc 2 fails!
+  // (a) + (b): rotate BEFORE admit to key-C -> first admit rejects with connection_changed (P4R7-1),
+  // then explicit retry runs Doc 1 with key-C while rotating to key-D during Doc 1 aborts Doc 2!
   const keyC = 'sk-remembered-batch-c-333'
   const keyD = 'sk-remembered-batch-d-444'
   for (const acct of keyring.keys()) keyring.set(acct, keyC)
   runKeys = []
+  await assert.rejects(
+    call('admit', {
+      request: randomUUID(),
+      projectId,
+      sourceIds: [source1, source2],
+      schemaId: rev.id,
+      mode: 'sample',
+      target: rememberedA,
+    }),
+    /connection_changed/,
+    'P4R7-1: first admit after external OS keychain replacement MUST reject with connection_changed',
+  )
+  assert.deepEqual(runKeys, [])
   onJobStart = async () => {
     for (const acct of keyring.keys()) keyring.set(acct, keyD)
   }

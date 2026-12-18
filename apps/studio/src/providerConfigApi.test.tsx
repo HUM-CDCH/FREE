@@ -16,6 +16,7 @@ import { DESKTOP_HTTP_FORBIDDEN_ERROR } from './durableApi'
 import {
   clearModelKeys,
   modelKeyFor,
+  modelKeyStorageSlot,
   removeModelKey,
   retainModelKeys,
   saveModelKey,
@@ -936,7 +937,7 @@ describe('ProviderConfigApi fail-closed seam', () => {
       expect(screen.getByText('Unsaved changes')).toBeInTheDocument()
       expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled()
       // Key is still physically on disk until retry succeeds.
-      expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-managed-openai')
+      expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, OPENAI_ID))).toContain('sk-managed-openai')
     } finally {
       noopSet1.mockRestore()
     }
@@ -945,8 +946,8 @@ describe('ProviderConfigApi fail-closed seam', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
     await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
     expect(putPayloads.at(-1)!.connections.find((c) => c.id === OPENAI_ID)?.hasKey).toBe(true)
-    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).not.toContain('sk-managed-openai')
-    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-compat-implicit')
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, OPENAI_ID))).not.toContain('sk-managed-openai')
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, COMPAT_ID))).toContain('sk-compat-implicit')
 
     // 2. P4R5-13 (address change): Change Custom Gateway Base URL (implicit removal) while storage rejects write/remove.
     fireEvent.click(screen.getByRole('button', { name: /Custom Gateway/ }))
@@ -959,23 +960,25 @@ describe('ProviderConfigApi fail-closed seam', () => {
       expect(screen.queryByText('Everything saved')).not.toBeInTheDocument()
       expect(screen.getByText('Unsaved changes')).toBeInTheDocument()
       expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled()
-      expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-compat-implicit')
+      expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, COMPAT_ID))).toContain('sk-compat-implicit')
     } finally {
       noopSet2.mockRestore()
       noopRemove2.mockRestore()
     }
 
-    // Retry Apply -> physically deletes old Custom Gateway key and settles to Everything saved!
+    // Retry Apply -> physically replaces old Custom Gateway key with a secret-free tombstone and settles!
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
     await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
-    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toBeNull()
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, COMPAT_ID))).not.toContain('sk-compat-implicit')
+    expect(storedModelKeys(ACCOUNT)).toEqual({})
 
-    // 3. P4R5-13 (connection delete): Save a fresh key on Custom Gateway, then delete the connection while storage rejects remove.
+    // 3. P4R5-13 (connection delete): Save a fresh key on Custom Gateway, then delete the connection while storage rejects writes.
     fireEvent.change(screen.getByLabelText(/API key/), { target: { value: 'sk-compat-before-delete' } })
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
     await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
-    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-compat-before-delete')
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, COMPAT_ID))).toContain('sk-compat-before-delete')
 
+    const noopSet3 = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
     const noopRemove3 = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {})
     try {
       fireEvent.click(screen.getByRole('button', { name: 'Delete connection' }))
@@ -983,15 +986,17 @@ describe('ProviderConfigApi fail-closed seam', () => {
       expect(await screen.findByRole('alert')).toHaveTextContent(/could not remove an API key/i)
       expect(screen.queryByText('Everything saved')).not.toBeInTheDocument()
       expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled()
-      expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-compat-before-delete')
+      expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, COMPAT_ID))).toContain('sk-compat-before-delete')
     } finally {
+      noopSet3.mockRestore()
       noopRemove3.mockRestore()
     }
 
-    // Retry Apply -> physically deletes the removed connection's key from localStorage!
+    // Retry Apply -> physically clears the removed connection's key from localStorage!
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
     await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
-    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toBeNull()
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, COMPAT_ID))).not.toContain('sk-compat-before-delete')
+    expect(storedModelKeys(ACCOUNT)).toEqual({})
   })
 
   it('P4R6-4: closing Configure models after failed key removal reconciles deletion on reopen/apply and prevents resurrection after reload', async () => {
@@ -1089,8 +1094,8 @@ describe('ProviderConfigApi fail-closed seam', () => {
       </ProviderConfigApiProvider>,
     )
     await screen.findByText('Reading documents')
-    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).not.toContain('sk-managed-r6-close')
-    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-compat-r6-keep')
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, OPENAI_ID))).not.toContain('sk-managed-r6-close')
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, COMPAT_ID))).toContain('sk-compat-r6-keep')
     expect(screen.getByText('Everything saved')).toBeInTheDocument()
     thirdRender.unmount()
 
@@ -1187,15 +1192,109 @@ describe('ProviderConfigApi fail-closed seam', () => {
     }
 
     // 2. Restore storage access: BEFORE retrying Apply, neither old key may resurface via storedModelKeys!
-    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-openai-r6-delete')
-    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-compat-r6-readdr')
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, OPENAI_ID))).toContain('sk-openai-r6-delete')
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, COMPAT_ID))).toContain('sk-compat-r6-readdr')
     expect(storedModelKeys(ACCOUNT)).toEqual({})
 
-    // 3. Retry Apply once storage is restored -> physically deletes BOTH keys from localStorage and settles!
+    // 3. Retry Apply once storage is restored -> physically replaces BOTH keys with secret-free tombstones and settles!
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
     await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
-    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toBeNull()
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, OPENAI_ID))).not.toContain('sk-openai-r6-delete')
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, COMPAT_ID))).not.toContain('sk-compat-r6-readdr')
+    expect(storedModelKeys(ACCOUNT)).toEqual({})
     view?.unmount()
+    localStorage.clear()
+  })
+
+  it('P4R7-5: retrying Apply from an open editor after a failed removal never deletes another tab replacement or sends null', async () => {
+    setDefaultProviderConfigApiForbidden(false)
+    localStorage.clear()
+    const ACCOUNT = '10000000-0000-4000-8000-000000000505'
+    saveModelKey(ACCOUNT, { id: OPENAI_ID, provider: 'openai', baseUrl: OPENAI_BASE }, 'sk-old-openai-r7')
+
+    let serverConfig: ModelConfig = {
+      connections: [OPENAI_CONN],
+      routes: { interaction: null, schemaSuggestion: null },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    }
+    const handoffBodies: Array<{ account: string; keys: Record<string, unknown>; revisions?: Record<string, string> }> = []
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url.endsWith('/api/model_config') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            config: serverConfig,
+            providers: PROVIDERS,
+            deployment: { connections: [], defaultRoute: null },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/api/model_config') && method === 'PUT') {
+        const parsed = (JSON.parse(String(init?.body ?? '{}')) as { config: ModelConfig }).config
+        serverConfig = parsed
+        return new Response(JSON.stringify({ config: parsed }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/api/model-keys') && method === 'PUT') {
+        handoffBodies.push(JSON.parse(String(init?.body ?? '{}')))
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/api/model_probe')) {
+        return new Response(
+          JSON.stringify({ checkedAt: '2026-12-18T12:00:00Z', status: 'connected', message: 'Connected.', catalog: [] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    // 1. Tab A removes OpenAI key while browser storage rejects writes, and keeps Configure models OPEN!
+    const view = render(
+      <ProviderConfigApiProvider api={createDefaultHttpProviderConfigApi(ACCOUNT)}>
+        <ProviderConfigPage onClose={() => {}} />
+      </ProviderConfigApiProvider>,
+    )
+    await screen.findByText('Reading documents')
+    fireEvent.click(screen.getByRole('tab', { name: /Connections/ }))
+    const noopSet = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Remove' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(/could not remove an API key/i)
+      expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled()
+      await waitFor(() => expect(handoffBodies).toHaveLength(1))
+      expect(handoffBodies[0]!.keys[OPENAI_ID]).toBeNull()
+    } finally {
+      noopSet.mockRestore()
+    }
+
+    // 2. Tab B (separate module instance sharing localStorage) saves replacement key for OpenAI & hands it off!
+    vi.resetModules()
+    const tabBStore = await import('./modelKeys/modelKeyStore')
+    const tabBHandoff = await import('./modelKeys/modelKeyHandoff')
+    expect(tabBStore.saveModelKey(ACCOUNT, { id: OPENAI_ID, provider: 'openai', baseUrl: OPENAI_BASE }, 'sk-tab-b-replacement-r7')).toBe(true)
+    await tabBHandoff.sendModelKeys(ACCOUNT)
+    expect(handoffBodies).toHaveLength(2)
+    expect((handoffBodies[1]!.keys[OPENAI_ID] as { key: string }).key).toBe('sk-tab-b-replacement-r7')
+
+    // 3. Tab A retries Apply (or applies an unrelated rename) from its STILL-OPEN editor!
+    //    MUST reconcile against Tab A's captured revision, preserve Tab B's replacement, and NEVER send X: null!
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Lab OpenAI Renamed' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    await waitFor(() => expect(screen.getByText('Everything saved')).toBeInTheDocument())
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, OPENAI_ID))).toContain('sk-tab-b-replacement-r7')
+    expect(modelKeyFor(ACCOUNT, { id: OPENAI_ID, provider: 'openai', baseUrl: OPENAI_BASE })).toBe('sk-tab-b-replacement-r7')
+    // Wait for follow-up handoff and verify it did NOT send null!
+    await waitFor(() => expect(handoffBodies.length).toBeGreaterThanOrEqual(3))
+    expect((handoffBodies.at(-1)!.keys[OPENAI_ID] as { key: string }).key).toBe('sk-tab-b-replacement-r7')
+    view.unmount()
     localStorage.clear()
   })
 })

@@ -1627,47 +1627,99 @@ function scrubArchiveAuthUrls(
 
 /**
  * P4R6-3: Durably records suspended non-terminal jobs that have committed checkpoints (`version > 0`)
- * in `preference['restoredCleanFloor']` when connections/routes are scrubbed for backup or restore.
- * Enforces a clean-restart boundary on their first replacement selection (including via Change inputs)
- * without affecting non-restored jobs.
+/**
+ * P4R6-3 + P4R7-3: Records a clean-restart boundary for every non-stopped job with saved checkpoints
+ * (`version > 0`, including BOTH suspended AND completed extractions that can be reopened via
+ * Change inputs, while continuing to exclude permanently `stopped` jobs) when connections/routes
+ * are scrubbed for backup or restore.
+ *
+ * Stamps `cleanRestartAfterVersion` directly onto active/pending `selection.inputs` (which exists in
+ * every supported archive version v0..v7, including pre-`preference` older backups!) AND mirrors the
+ * floor into `preference['restoredCleanFloor']` whenever the `preference` table exists.
  */
-function markRestoredSuspendedJobs(db: DatabaseSync): boolean {
+function markRestoredJobsClean(db: DatabaseSync): boolean {
   const hasJob = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='job'").get()
-  const hasPref = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get()
-  if (!hasJob || !hasPref) return false
+  const hasSelection = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='selection'").get()
+  if (!hasJob || !hasSelection) return false
+  const jobCols = db.prepare('PRAGMA table_info(job)').all() as Array<{ name?: unknown }>
+  const hasPendingSelection = jobCols.some(col => col.name === 'pendingSelection')
   const rows = db
-    .prepare("SELECT id, version FROM job WHERE state NOT IN ('complete', 'stopped') AND version > 0")
-    .all() as Array<{ id: string; version: number }>
+    .prepare(
+      hasPendingSelection
+        ? "SELECT id, selection, pendingSelection, version FROM job WHERE state <> 'stopped' AND version > 0"
+        : "SELECT id, selection, NULL AS pendingSelection, version FROM job WHERE state <> 'stopped' AND version > 0",
+    )
+    .all() as Array<{ id: string; selection: string; pendingSelection: string | null; version: number }>
   if (rows.length === 0) return false
-  let existing: Record<string, number> = {}
-  const prevRow = db.prepare("SELECT value FROM preference WHERE key='restoredCleanFloor'").get() as
-    | { value?: string }
-    | undefined
-  if (prevRow && typeof prevRow.value === 'string') {
-    try {
-      const parsed = JSON.parse(prevRow.value) as unknown
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-          if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0) existing[k] = v
-        }
-      }
-    } catch { /* replace malformed value cleanly */ }
-  }
+
   let changed = false
+  const readSel = db.prepare('SELECT inputs FROM selection WHERE job=? AND id=?')
+  const updateSel = db.prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?')
   for (const row of rows) {
     const id = String(row.id)
     const ver = Number(row.version)
     if (!Number.isSafeInteger(ver) || ver <= 0) continue
-    if ((existing[id] ?? 0) < ver) {
-      existing[id] = ver
+    const selIds = [String(row.selection)]
+    if (typeof row.pendingSelection === 'string' && row.pendingSelection && row.pendingSelection !== selIds[0]) {
+      selIds.push(row.pendingSelection)
+    }
+    for (const selId of selIds) {
+      const selRow = readSel.get(id, selId) as { inputs?: string } | undefined
+      if (!selRow || typeof selRow.inputs !== 'string') continue
+      let parsed: unknown
+      try { parsed = JSON.parse(selRow.inputs) } catch { continue }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+      const inputs = parsed as Record<string, unknown>
+      const prevFloor =
+        typeof inputs.cleanRestartAfterVersion === 'number' &&
+        Number.isSafeInteger(inputs.cleanRestartAfterVersion) &&
+        inputs.cleanRestartAfterVersion > 0
+          ? inputs.cleanRestartAfterVersion
+          : 0
+      if (prevFloor < ver || 'cleanRestart' in inputs) {
+        inputs.cleanRestartAfterVersion = Math.max(prevFloor, ver)
+        delete inputs.cleanRestart
+        updateSel.run(canonicalJson(inputs), id, selId)
+        changed = true
+      }
+    }
+  }
+
+  const hasPref = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get()
+  if (hasPref) {
+    const existing: Record<string, number> = {}
+    const prevRow = db.prepare("SELECT value FROM preference WHERE key='restoredCleanFloor'").get() as
+      | { value?: string }
+      | undefined
+    if (prevRow && typeof prevRow.value === 'string') {
+      try {
+        const parsed = JSON.parse(prevRow.value) as unknown
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0) existing[k] = v
+          }
+        }
+      } catch { /* replace malformed value cleanly */ }
+    }
+    let prefChanged = false
+    for (const row of rows) {
+      const id = String(row.id)
+      const ver = Number(row.version)
+      if (!Number.isSafeInteger(ver) || ver <= 0) continue
+      if ((existing[id] ?? 0) < ver) {
+        existing[id] = ver
+        prefChanged = true
+      }
+    }
+    if (prefChanged) {
+      db.prepare(
+        "INSERT INTO preference(key, value) VALUES('restoredCleanFloor', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      ).run(JSON.stringify(existing))
       changed = true
     }
   }
-  if (!changed) return false
-  db.prepare(
-    "INSERT INTO preference(key, value) VALUES('restoredCleanFloor', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-  ).run(JSON.stringify(existing))
-  return true
+
+  return changed
 }
 
 function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
@@ -1683,7 +1735,9 @@ function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
     if (db.prepare('SELECT 1 FROM connection').get()) invalid()
     if (hasRoute && db.prepare('SELECT 1 FROM route').get()) invalid()
     if (hasAssign && db.prepare('SELECT 1 FROM assignment').get()) invalid()
-    markRestoredSuspendedJobs(db)
+    modified = true
+  }
+  if (markRestoredJobsClean(db)) {
     modified = true
   }
   if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_ingestion'").get()) {
@@ -2876,12 +2930,12 @@ function install(source: string, destination: string, live?: DatabaseSync) {
       assets(rows, source, stage)
     } finally { db.close() }
     if (!live) {
-      // P4R6-3: Also mark suspended jobs on restore of pre-existing backups created before
-      // `scrubBackupSnapshot` started recording `restoredCleanFloor`.
+      // P4R6-3 + P4R7-3: Also mark all non-stopped jobs (suspended AND completed, across all
+      // archive versions v0..v7 including pre-preference backups) on restore of pre-existing backups.
       const rw = new DatabaseSync(snapshot, { defensive: true })
       try {
         rw.exec('PRAGMA trusted_schema=OFF')
-        markRestoredSuspendedJobs(rw)
+        markRestoredJobsClean(rw)
       } finally {
         rw.close()
       }

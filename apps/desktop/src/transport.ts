@@ -144,8 +144,33 @@ const SCHEMA_CONDITIONAL_TERM_ALT =
   '(?:strict|(?<!json\\s+)schemas?|additionalProperties|patternProperties|minLength|maxLength|minimum|maximum|minItems|maxItems|uniqueItems|oneOf|anyOf|allOf|\\$ref|\\$defs|definitions|nullable|recursion|recursive|unions?|tuples?|enums?|const|patterns?|required|properties|items|prefixItems|(?<!json_schema\\s+|json_object\\s+|response_format\\s+|response\\s+|output\\s+)formats?(?!\\s+(?:json_schema|json_object)\\b)|defaults?(?!\\s+(?:model|endpoint|provider|backend|server|deployment|engine|route)\\b))\\b'
 const SCHEMA_FEATURE_NOUN_ALT =
   '(?:enums?|const|anyOf|oneOf|allOf|\\$ref|\\$defs|patternProperties|additionalProperties|minLength|maxLength|minimum|maximum|minItems|maxItems|uniqueItems|prefixItems|nullable|recursion|recursive|unions?|tuples?)\\b'
-function makeNamedNonMechanismParamRe(extraMechanismAlt?: string): RegExp {
+const KNOWN_MODEL_FAMILY_ALT =
+  '(?:gpt|o\\d|claude|gemini|llama|mistral|mixtral|qwen|deepseek|gemma|phi|command|grok|sonar|nova|jamba|granite|cohere|titan|palm|bison|nemotron|wizardlm|vicuna|falcon|mpt|starcoder|codellama|kimi|moonshot|minimax|glm|baichuan|ernie|doubao|internlm|olmo|smollm|nuextract)'
+const SCOPE_ID_TOKEN = '[A-Za-z0-9_/@-](?:[A-Za-z0-9_.:/@-]{0,78}[A-Za-z0-9_/@-])?'
+const BARE_MODEL_ID_ALT =
+  `(?:${KNOWN_MODEL_FAMILY_ALT}(?:[A-Za-z0-9._:/@-]*[A-Za-z0-9_-])?|ft:[A-Za-z0-9_.:/@-]*[A-Za-z0-9_-]|[A-Za-z][A-Za-z0-9._-]{0,30}[/:][A-Za-z0-9._:/@-]*[A-Za-z0-9_-]|[A-Za-z][A-Za-z0-9._-]{0,30}[-.][A-Za-z0-9._-]*\\d(?:[A-Za-z0-9._:/@-]*[A-Za-z0-9_-])?)`
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function configuredModelIdVariants(modelId: unknown): string[] {
+  if (typeof modelId !== 'string') return []
+  const trimmed = modelId.trim()
+  if (!trimmed || trimmed.length > 160) return []
+  const variants = new Set<string>([trimmed])
+  if (trimmed.startsWith('models/') && trimmed.length > 'models/'.length) {
+    variants.add(trimmed.slice('models/'.length))
+  } else if (!trimmed.includes('/')) {
+    variants.add(`models/${trimmed}`)
+  }
+  return [...variants].sort((a, b) => b.length - a.length)
+}
+
+function makeNamedNonMechanismParamRe(extraMechanismAlt?: string, modelId?: string): RegExp {
   const mech = extraMechanismAlt ? `(?:${MECHANISM_NAME_ALT}|(?:${extraMechanismAlt})\\b)` : MECHANISM_NAME_ALT
+  const modelVariants = configuredModelIdVariants(modelId)
+  const modelSkipAlt = modelVariants.length ? `|${modelVariants.map(escapeRegExp).join('|')}(?![A-Za-z0-9_.:/@-])` : ''
   return new RegExp(
     [
       `\\b(?:unsupported|unknown|unrecognized|invalid|unexpected|disallowed|forbidden)\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|format)\\b(?:\\s*[:=\\-]\\s*|\\s+)(?:(?:the|a|an)\\s+)?(?:value\\b(?:\\s*[:=\\-]\\s*|\\s+))?(?!${mech}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*`,
@@ -157,8 +182,8 @@ function makeNamedNonMechanismParamRe(extraMechanismAlt?: string): RegExp {
       `\\b(?:(?:in|inside|for|under|within)\\s+)?(?:(?:the|a|an)\\s+)?(?:response_format|json_schema)\\s*[:,]\\s*(?:(?:the|a|an)\\s+)?(?!${mech}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|invalid|unknown|unrecognized|disallowed|forbidden|not\\s+allowed|not\\s+permitted|cannot\\s+be\\s+used|cant\\s+be\\s+used)\\b`,
       `\\b(?:response_format|json_schema)\\s+(?:parameter|param|field|property|option|keyword\\s+argument|argument|setting|keyword)\\s*[:=\\-]\\s*(?:(?:the|a|an)\\s+)?(?!${mech}|${PARAM_STOPWORD_ALT})[A-Za-z_$][A-Za-z0-9_$.-]*`,
       `\\b(?:response_format|json_schema)(?:\\s+value)?\\s*[:=]\\s*(?:(?:the|a|an)\\s+)?(?:(?<![A-Za-z0-9_$])${KNOWN_SCHEMA_SUBPARAM_ALT}|(?!${mech}|type\\b|format\\b)[A-Za-z_$][A-Za-z0-9_$.-]*\\s*=\\s*[^\\s,.;)]+)`,
-      `\\b(?:with|without|when|where|if|unless|while|for|in|under)\\s+(?:(?:the|a|an)\\s+)?(?!${mech}|models?\\b|streaming\\b|stream\\b|tools?\\b|functions?\\b)[A-Za-z_$][A-Za-z0-9_$.-]*\\s*[:=]\\s*[^\\s,.;)]+`,
-      `\\b(?:with|without|when|where|if|unless|while|for|in|under)\\b[^.;!?\\n]{0,80}(?<![A-Za-z0-9_$])${SCHEMA_CONDITIONAL_TERM_ALT}`,
+      `\\b(?:with|without|when|where|if|unless|while|for|in|under)\\s+(?:(?:the|a|an)\\s+)?(?!${mech}|models?\\b|streaming\\b|stream\\b|tools?\\b|functions?\\b|${KNOWN_MODEL_FAMILY_ALT}[A-Za-z0-9._-]*:[A-Za-z0-9._-]+|ft:${modelSkipAlt})[A-Za-z_$][A-Za-z0-9_$.-]*\\s*[:=]\\s*[^\\s,.;)]+`,
+      `\\b(?:with|without|when|where|if|unless|while|for|in|under)\\b(?:[^.;!?\\n]|\\.(?=\\S)){0,80}(?<![A-Za-z0-9_$])${SCHEMA_CONDITIONAL_TERM_ALT}`,
       `\\(\\s*(?:(?:the|a|an)\\s+)?(?!${mech}|type\\b|formats?\\b|models?\\b|streaming\\b|stream\\b|tools?\\b|functions?\\b)[A-Za-z_$][A-Za-z0-9_$.-]*\\s*=\\s*[^\\s,.;)]+`,
       `\\([^()]{0,60}(?<![A-Za-z0-9_$])${PAREN_SCHEMA_TERM_ALT}`,
     ].join('|'),
@@ -166,15 +191,13 @@ function makeNamedNonMechanismParamRe(extraMechanismAlt?: string): RegExp {
   )
 }
 const NAMED_NON_MECHANISM_PARAM_RE = makeNamedNonMechanismParamRe()
-const ANTHROPIC_NON_MECHANISM_PARAM_RE = makeNamedNonMechanismParamRe(
-  'tool_choice|tools|tool\\s+use|function\\s+calling',
-)
-const GOOGLE_NON_MECHANISM_PARAM_RE = makeNamedNonMechanismParamRe(
-  'responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\\s+mode|controlled\\s+generation',
-)
-const OLLAMA_NON_MECHANISM_PARAM_RE = makeNamedNonMechanismParamRe(
-  'format|json\\s+schema',
-)
+const ANTHROPIC_EXTRA_MECHANISM_ALT = 'tool_choice|tools|tool\\s+use|function\\s+calling'
+const GOOGLE_EXTRA_MECHANISM_ALT =
+  'responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\\s+mode|controlled\\s+generation'
+const OLLAMA_EXTRA_MECHANISM_ALT = 'format|json\\s+schema'
+const ANTHROPIC_NON_MECHANISM_PARAM_RE = makeNamedNonMechanismParamRe(ANTHROPIC_EXTRA_MECHANISM_ALT)
+const GOOGLE_NON_MECHANISM_PARAM_RE = makeNamedNonMechanismParamRe(GOOGLE_EXTRA_MECHANISM_ALT)
+const OLLAMA_NON_MECHANISM_PARAM_RE = makeNamedNonMechanismParamRe(OLLAMA_EXTRA_MECHANISM_ALT)
 const SCHEMA_INNER_NOUN_ALT =
   '(?:keywords?(?!\\s+arguments?\\b)|propert(?:y|ies)|features?|constraints?|fields?|enums?|patterns?|refs?|combinators?|attributes?|clauses?|directives?|syntax|options?|rules?|schemas?|definitions?|unions?|nullables?|items?|validators?|constructs?|expressions?|annotations?|references?|limits?|depths?|lengths?|counts?)'
 const SCHEMA_CONTENT_COMPLAINT_RE = new RegExp(
@@ -214,7 +237,7 @@ const SCHEMA_VALIDATION_COMPLAINT_RE = new RegExp(
     '\\btoo\\s+(?:long|short|deep|large|small|many|few)\\b',
     '\\bduplicate\\s+(?:names?|keys?|properties|fields|tools?|items?|values?)\\b',
     '\\b(?:top[-\\s]?level|nested|deeply\\s+nested|recursive|cyclic|circular)\\s+(?:arrays?|objects?|schemas?|properties|fields|names?|keys?|tools?|types?|unions?|refs?)\\b',
-    '\\b(?:expected\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|schema|list|map|dict)|must\\s+be\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|valid)|(?:must|should)\\s+(?:have|contain|include|specify|provide|define|match|follow|conform|comply|satisfy|start\\s+with|end\\s+with|consist\\s+of|only\\s+contain))\\b',
+    '\\b(?:expected\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|schema|list|map|dict)|must\\s+be\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|valid|required|present|specified|defined|provided|unique|non-empty|set)|(?:must|should)\\s+(?:have|contain|include|specify|provide|define|match|follow|conform|comply|satisfy|start\\s+with|end\\s+with|consist\\s+of|only\\s+contain))\\b',
     '\\b(?:does\\s+not|doesn\'t|doesnt|failed\\s+to)\\s+(?:match|conform|comply|satisfy|validate)\\b',
     '\\b(?:invalid|malformed|illegal|disallowed)\\s+(?:name|regex|pattern|identifier|characters?|syntax|schema)\\b',
     '\\b(?:failed\\s+to\\s+parse|cannot\\s+parse|malformed|syntax\\s+error)\\b',
@@ -225,25 +248,59 @@ const SCHEMA_VALIDATION_COMPLAINT_RE = new RegExp(
 const BENIGN_REFUSAL_FOLLOWUP_RE =
   /^(?:only\s+(?:supports?\s+)?(?:(?:the\s+)?(?:types?|formats?|modes?|values?)\s+)?(?:text|json_object|json)\b|(?:allowed|supported|valid)\s+(?:values?|formats?|modes?|types?)\b|(?:please\s+)?(?:use|try|remove|omit|disable|switch\s+to)\s+(?:text|json_object|json|plain|without|another|a\s+different|the\s+parameter|response_format|format|tools)\b|see\s+(?:docs|documentation|https?:))/i
 
-function hasDisallowedExtraSentences(
-  normalized: string,
-  matchesRefusalClause: (sentence: string) => boolean,
-): boolean {
+function splitDiagnosticSentences(normalized: string): string[] {
   // P4R6-12: Split strictly on real sentence/clause boundaries (`;`, newlines, or `[.!?]` followed by
   // whitespace + next word), NEVER splitting on periods embedded inside model IDs (`gemini-2.0-flash`,
   // `gpt-4.1`) or parameter paths (`generationConfig.responseJsonSchema`).
   const trimmed = normalized.trim().replace(/[.!?]+$/, '')
-  if (!trimmed) return false
-  const sentences = trimmed
+  if (!trimmed) return []
+  return trimmed
     .split(/\s*(?:;+|\r?\n+|[.!?]+(?=\s+\S))\s*/)
     .map((s) => s.trim())
     .filter(Boolean)
-  if (sentences.length <= 1) return false
-  return sentences.some((s) => !matchesRefusalClause(s) && !BENIGN_REFUSAL_FOLLOWUP_RE.test(s))
 }
+
+/**
+ * P4R7-10: Verifies that a matched refusal clause consumes the rest of its sentence cleanly —
+ * permitting only terminal punctuation or a benign refusal follow-up after `,` / `:` and NEVER
+ * ignoring trailing schema validation constraints (such as `: all fields must be required`).
+ */
+function matchesCompleteRefusalClause(sentence: string, refusalRe: RegExp): boolean {
+  const match = refusalRe.exec(sentence)
+  if (!match) return false
+  const trailing = sentence
+    .slice(match.index + match[0].length)
+    .trim()
+    .replace(/^[.!?)}\]]+\s*/, '')
+    .trim()
+  if (!trailing) return true
+  const afterDelim = trailing.replace(/^[,:]\s*/, '')
+  if (afterDelim !== trailing && BENIGN_REFUSAL_FOLLOWUP_RE.test(afterDelim)) {
+    return true
+  }
+  return false
+}
+
+function matchesAllDiagnosticSentences(
+  normalized: string,
+  matchesRefusalClause: (sentence: string) => boolean,
+): boolean {
+  const sentences = splitDiagnosticSentences(normalized)
+  if (sentences.length === 0) return false
+  let matchedAnyRefusal = false
+  for (const s of sentences) {
+    if (matchesRefusalClause(s)) {
+      matchedAnyRefusal = true
+    } else if (!BENIGN_REFUSAL_FOLLOWUP_RE.test(s)) {
+      return false
+    }
+  }
+  return matchedAnyRefusal
+}
+
 const SCHEMA_SHAPE_RESTRICTION_RE = new RegExp(
   [
-    '\\b(?:for|with|without|when|where|containing|having|using|on|in|under)\\b[^.;!?\\n]{0,80}\\b(?:' +
+    '\\b(?:for|with|without|when|where|containing|having|using|on|in|under)\\b(?:[^.;!?\\n]|\\.(?=\\S)){0,80}\\b(?:' +
       'top[-\\s]?level|nested|nesting|recursive|recursion|cyclic|circular|duplicate[sd]?|empty|' +
       'arrays?|(?<!json\\s+)objects?\\b|' +
       'tuples?|unions?|enums?|const|nullable|additionalProperties|patternProperties|prefixItems|oneOf|anyOf|allOf|\\$ref|\\$defs|definitions|' +
@@ -256,23 +313,45 @@ const SCHEMA_SHAPE_RESTRICTION_RE = new RegExp(
 )
 const DEPLOYMENT_SCOPE_NOUN_ALT =
   '(?:models?(?:\\/[A-Za-z0-9._:-]+)?|endpoints?|servers?|providers?|backends?|apis?|routes?|deployments?|engines?|versions?|tiers?|plans?|accounts?|regions?|clients?|runtimes?|gateways?|proxies|hosts?|services?|instances?|chat(?:\\s+completions?)?|completions?|generateContent|response_format|json_schema|json_object|structured[_\\s]outputs?|formats?|modes?|ollama|vllm|openai|anthropic|gemini|claude|llama|mistral|qwen|deepseek|gemma|phi|gpt|o\\d)'
-const SCOPE_TARGET = `(?:(?:this|the|your|selected|current|that|all|any|our|local)\\s+)?${DEPLOYMENT_SCOPE_NOUN_ALT}(?:\\s+[A-Za-z0-9_.:/@-]{1,80})?`
-const REFUSAL_SCOPE_TAIL = `(?:\\s+(?:for|by|on|with|in|inside|under|at|to)\\s+${SCOPE_TARGET}){1,3}(?=$|[.;!?,)])`
-// P4R6-11: Every colon-delimited refusal tail MUST terminate cleanly at a boundary or explicit
-// deployment scope — never matching `: json_schema <arbitrary schema validation constraint>`.
-const COLON_REFUSAL_TAIL =
-  `\\s*:\\s*(?:(?:json_schema|json_object|structured[_\\s]outputs?)(?:\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted))?(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL})|(?:(?:allowed|supported|valid)\\s+values?\\s*:?\\s*(?:text|json_object|json)(?:\\s*(?:,|or|and)\\s*(?:text|json_object|json))*(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL}))|(?:only\\s+(?:supports?\\s+)?(?:text|json_object|json)(?:\\s*(?:,|or|and)\\s*(?:text|json_object|json))*(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL}))|(?:(?:expected|must\\s+be)\\s+(?:text|json_object|json)(?:\\s*(?:,|or)\\s*(?:text|json_object|json))*(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL}))|(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted)(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL}))`
-const REFUSAL_TAIL =
-  `(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL}|${COLON_REFUSAL_TAIL}|\\s*\\(\\s*(?:allowed|supported|valid)?\\s*(?:values?|formats?|modes?|types?)\\s*:\\s*(?:text|json_object|json)(?:\\s*(?:,|or|and)\\s*(?:text|json_object|json))*\\s*\\)(?=$|[.;!?)]))`
-const EXPLICIT_MECHANISM_REFUSAL_RE = new RegExp(
-  [
-    // Explicit refusal verb with the structured-output mechanism itself as the object, terminated by a clause boundary or deployment scope (P4R3-17, P4R4-16).
-    `(?:does\\s+not\\s+support|doesnt\\s+support|cannot\\s+use|cant\\s+use|unsupported|not\\s+supported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown\\s+(?:field|parameter|param|property|argument|type|format|value|option|key)|unexpected\\s+(?:field|parameter|param|keyword\\s+argument|argument)|invalid\\s+(?:field|parameter|param|property|argument|type|format|value|option)|extra_forbidden|disallows?|rejects?)\\s*[:=\\-]?\\s*${MECHANISM_OBJECT}${REFUSAL_TAIL}`,
-    // Structured-output mechanism itself as the subject of a passive/copula-optional refusal ("response_format [is] not supported").
-    `${MECHANISM_SUBJECT}\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown|disallowed|forbidden)(?:$|[.;!?)]|${REFUSAL_SCOPE_TAIL})`,
-  ].join('|'),
-  'i',
-)
+// P4R7-10: Never treat a period embedded inside a dotted model ID (`gpt-4.1`, `gemini-2.0-flash`)
+// as a sentence boundary! Only end-of-string, `;!?)]`, or `.` followed by end/whitespace terminates a clause.
+const CLAUSE_END_STRICT = '(?=$|[;!?)]|\\.(?=$|\\s))'
+const CLAUSE_END_WITH_COMMA = '(?=$|[;!?,)]|\\.(?=$|\\s))'
+
+function makeScopeTargetAlt(modelId?: string): string {
+  const variants = configuredModelIdVariants(modelId)
+  const configuredAlt = variants.length ? `${variants.map(escapeRegExp).join('|')}|` : ''
+  return `(?:(?:this|the|your|selected|current|that|all|any|our|local)\\s+)?(?:${configuredAlt}${DEPLOYMENT_SCOPE_NOUN_ALT}(?:\\s+${SCOPE_ID_TOKEN})?|${BARE_MODEL_ID_ALT})(?!\\.[A-Za-z0-9_])(?![A-Za-z0-9_:/@-])`
+}
+
+function makeRefusalScopeTail(modelId?: string): string {
+  const scopeTarget = makeScopeTargetAlt(modelId)
+  return `(?:\\s+(?:for|by|on|with|in|inside|under|at|to)\\s+${scopeTarget}){1,3}${CLAUSE_END_WITH_COMMA}`
+}
+
+function makeColonRefusalTail(scopeTail: string): string {
+  // P4R6-11 + P4R7-10: Every colon-delimited refusal tail MUST terminate cleanly at a real clause
+  // boundary or explicit deployment scope — never matching `: json_schema <arbitrary constraint>`.
+  return `\\s*:\\s*(?:(?:json_schema|json_object|structured[_\\s]outputs?)(?:\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted))?(?:${CLAUSE_END_STRICT}|${scopeTail})|(?:(?:allowed|supported|valid)\\s+values?\\s*:?\\s*(?:text|json_object|json)(?:\\s*(?:,|or|and)\\s*(?:text|json_object|json))*(?:${CLAUSE_END_STRICT}|${scopeTail}))|(?:only\\s+(?:supports?\\s+)?(?:text|json_object|json)(?:\\s*(?:,|or|and)\\s*(?:text|json_object|json))*(?:${CLAUSE_END_STRICT}|${scopeTail}))|(?:(?:expected|must\\s+be)\\s+(?:text|json_object|json)(?:\\s*(?:,|or)\\s*(?:text|json_object|json))*(?:${CLAUSE_END_STRICT}|${scopeTail}))|(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted)(?:${CLAUSE_END_STRICT}|${scopeTail}))`
+}
+
+function makeExplicitMechanismRefusalRe(modelId?: string): RegExp {
+  const scopeTail = makeRefusalScopeTail(modelId)
+  const colonTail = makeColonRefusalTail(scopeTail)
+  const refusalTail = `(?:${CLAUSE_END_STRICT}|${scopeTail}(?:${colonTail})?|${colonTail}|\\s*\\(\\s*(?:allowed|supported|valid)?\\s*(?:values?|formats?|modes?|types?)\\s*:\\s*(?:text|json_object|json)(?:\\s*(?:,|or|and)\\s*(?:text|json_object|json))*\\s*\\)${CLAUSE_END_STRICT})`
+  return new RegExp(
+    [
+      // Explicit refusal verb with the structured-output mechanism itself as the object, terminated by a real clause boundary or deployment scope (P4R3-17, P4R4-16, P4R7-10, P4R7-11).
+      `(?:does\\s+not\\s+support|doesnt\\s+support|cannot\\s+use|cant\\s+use|unsupported|not\\s+supported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown\\s+(?:field|parameter|param|property|argument|type|format|value|option|key)|unexpected\\s+(?:field|parameter|param|keyword\\s+argument|argument)|invalid\\s+(?:field|parameter|param|property|argument|type|format|value|option)|extra_forbidden|disallows?|rejects?)\\s*[:=\\-]?\\s*${MECHANISM_OBJECT}${refusalTail}`,
+      // Structured-output mechanism itself as the subject of a passive/copula-optional refusal ("response_format [is] not supported").
+      `${MECHANISM_SUBJECT}\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown|disallowed|forbidden)(?:${CLAUSE_END_STRICT}|${scopeTail})`,
+    ].join('|'),
+    'i',
+  )
+}
+
+const REFUSAL_SCOPE_TAIL = makeRefusalScopeTail()
+const EXPLICIT_MECHANISM_REFUSAL_RE = makeExplicitMechanismRefusalRe()
 const TOP_LEVEL_CODE_UNSUPPORTED_RE =
   /\b(?:unsupported_parameter|unknown_parameter|unrecognized_parameter)\b/i
 const TOP_LEVEL_PARAM_UNSUPPORTED_RE =
@@ -287,12 +366,19 @@ const EXTRA_KWARGS_REFUSAL_RE =
 const STRUCTURED_OUTPUT_PARAM_RE =
   /\b(?:response_format|json_schema|json_object|structured[_\s]outputs?|grammar|guided_json)\b(?!["']?\s*:)/i
 
-function isExplicitStructuredOutputRefusal(messageText: string, paramOrLoc = '', codeText = ''): boolean {
+function isExplicitStructuredOutputRefusal(
+  messageText: string,
+  paramOrLoc = '',
+  codeText = '',
+  modelId?: string,
+): boolean {
   const normalizedMsg = messageText.replace(/['"`]/g, '')
   const normalizedCode = codeText.replace(/['"`]/g, '')
+  const validModelId = typeof modelId === 'string' && modelId.trim().length > 0 ? modelId.trim() : undefined
+  const nonMechRe = validModelId ? makeNamedNonMechanismParamRe(undefined, validModelId) : NAMED_NON_MECHANISM_PARAM_RE
   if (NESTED_SCHEMA_PATH_RE.test(paramOrLoc) || NESTED_SCHEMA_PATH_RE.test(normalizedMsg)) return false
   if (paramOrLoc && !TOP_LEVEL_STRUCTURED_OUTPUT_PATH_RE.test(paramOrLoc)) return false
-  if (NAMED_NON_MECHANISM_PARAM_RE.test(normalizedMsg)) return false
+  if (nonMechRe.test(normalizedMsg)) return false
   if (
     SCHEMA_CONTENT_COMPLAINT_RE.test(normalizedMsg) ||
     SCHEMA_CONTENT_COMPLAINT_RE.test(normalizedCode) ||
@@ -301,15 +387,13 @@ function isExplicitStructuredOutputRefusal(messageText: string, paramOrLoc = '',
   ) {
     return false
   }
-  if (EXPLICIT_MECHANISM_REFUSAL_RE.test(normalizedMsg)) {
-    if (
-      hasDisallowedExtraSentences(
-        normalizedMsg,
-        (s) => EXPLICIT_MECHANISM_REFUSAL_RE.test(s) || ONLY_NON_SCHEMA_MODES_RE.test(s),
-      )
-    ) {
-      return false
-    }
+  const refusalRe = validModelId ? makeExplicitMechanismRefusalRe(validModelId) : EXPLICIT_MECHANISM_REFUSAL_RE
+  if (
+    matchesAllDiagnosticSentences(
+      normalizedMsg,
+      (s) => matchesCompleteRefusalClause(s, refusalRe) || ONLY_NON_SCHEMA_MODES_RE.test(s),
+    )
+  ) {
     return true
   }
   if (
@@ -338,7 +422,11 @@ function stripEchoedRequestPayload(text: string): string {
   return text.replace(/\{[\s\S]*?"messages"\s*:[\s\S]*\}/i, '')
 }
 
-export function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'extra_kwargs' | 'structured_output' | null {
+export function classifyHttp4xxError(
+  errBody: string,
+  modelId?: string,
+): 'context_exceeded' | 'extra_kwargs' | 'structured_output' | null {
+  const effectiveModelId = typeof modelId === 'string' && modelId.trim().length > 0 ? modelId.trim() : undefined
   let parsed: unknown
   try { parsed = JSON.parse(errBody) } catch { parsed = undefined }
 
@@ -364,7 +452,7 @@ export function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'ext
         return 'extra_kwargs'
       }
       if (items.some(i => {
-        return isExplicitStructuredOutputRefusal(stripEchoedRequestPayload(i.msg), i.loc, i.type)
+        return isExplicitStructuredOutputRefusal(stripEchoedRequestPayload(i.msg), i.loc, i.type, effectiveModelId)
       })) {
         return 'structured_output'
       }
@@ -407,7 +495,7 @@ export function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'ext
     ) {
       return 'extra_kwargs'
     }
-    if (isExplicitStructuredOutputRefusal(sanitizedMsg, param, rawCode)) {
+    if (isExplicitStructuredOutputRefusal(sanitizedMsg, param, rawCode, effectiveModelId)) {
       return 'structured_output'
     }
     return null
@@ -420,7 +508,7 @@ export function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'ext
   if (EXTRA_KWARGS_PARAM_RE.test(sanitized) && EXTRA_KWARGS_REFUSAL_RE.test(sanitized)) {
     return 'extra_kwargs'
   }
-  if (isExplicitStructuredOutputRefusal(sanitized)) {
+  if (isExplicitStructuredOutputRefusal(sanitized, '', '', effectiveModelId)) {
     return 'structured_output'
   }
   return null
@@ -461,31 +549,38 @@ function stripOuterJsonFraming(text: string): string {
 const SCHEMA_TYPE_OR_FIELD_ERROR_RE =
   /\b(?:invalid\s+value\s+at|unsupported\s+type|invalid\s+type|invalid\s+format\s+(?:at|in|for|on)|unsupported\s+format\s+(?:at|in|for|on)|properties|items|prefixItems|\$defs|definitions|additionalProperties|patternProperties|oneOf|anyOf|allOf|format\s+validation)\b/i
 
-const PROVIDER_REFUSAL_TAIL = `(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL})`
-const ANTHROPIC_VERB_REFUSAL_RE = new RegExp(
-  `\\b(?:does\\s+not\\s+support|doesn't\\s+support|doesnt\\s+support|unsupported|unrecognized|unknown(?:\\s+(?:field|parameter))?)\\s+(?:the\\s+)?(?:tool_choice|tools|tool\\s+use|function\\s+calling)\\b${PROVIDER_REFUSAL_TAIL}`,
-  'i',
-)
-const ANTHROPIC_SUBJECT_REFUSAL_RE = new RegExp(
-  `\\b(?:tool_choice|tools|tool\\s+use|function\\s+calling)\\s+(?:(?:parameter|field|feature|mode)\\s+)?(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+available|not\\s+enabled|disallowed|unrecognized|unknown\\s+(?:field|parameter))${PROVIDER_REFUSAL_TAIL}`,
-  'i',
-)
-const GOOGLE_VERB_REFUSAL_RE = new RegExp(
-  `\\b(?:unknown\\s+name|cannot\\s+find\\s+field|does\\s+not\\s+support|doesn't\\s+support|doesnt\\s+support|unsupported|unrecognized)\\s+(?:the\\s+)?(?:responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\\s+mode|controlled\\s+generation)\\b${PROVIDER_REFUSAL_TAIL}`,
-  'i',
-)
-const GOOGLE_SUBJECT_REFUSAL_RE = new RegExp(
-  `\\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\\s+mode|controlled\\s+generation)\\s+(?:(?:parameter|field|feature|mode)\\s+)?(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+enabled|not\\s+available|unrecognized)${PROVIDER_REFUSAL_TAIL}`,
-  'i',
-)
-const OLLAMA_VERB_REFUSAL_RE = new RegExp(
-  `\\b(?:does\\s+not\\s+support|doesn't\\s+support|doesnt\\s+support|unsupported|unrecognized|unknown\\s+(?:field|parameter))\\s+(?:the\\s+)?(?:format\\s+(?:parameter|field|option|schema)|structured\\s+outputs?|json\\s+schema)\\b${PROVIDER_REFUSAL_TAIL}`,
-  'i',
-)
-const OLLAMA_SUBJECT_REFUSAL_RE = new RegExp(
-  `\\b(?:format\\s+(?:parameter|field|option|schema)|structured\\s+outputs?|json\\s+schema)\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+available|not\\s+enabled|unrecognized|unknown)${PROVIDER_REFUSAL_TAIL}`,
-  'i',
-)
+function makeProviderRefusalPair(
+  mechanismAlt: string,
+  verbPrefixAlt: string,
+  subjectSuffixAlt: string,
+  modelId?: string,
+): { verb: RegExp; subject: RegExp } {
+  const scopeTail = modelId ? makeRefusalScopeTail(modelId) : REFUSAL_SCOPE_TAIL
+  const providerTail = `(?:${CLAUSE_END_STRICT}|${scopeTail})`
+  return {
+    verb: new RegExp(`\\b(?:${verbPrefixAlt})\\s+(?:the\\s+)?(?:${mechanismAlt})\\b${providerTail}`, 'i'),
+    subject: new RegExp(
+      `\\b(?:${mechanismAlt})\\s+${subjectSuffixAlt}${providerTail}`,
+      'i',
+    ),
+  }
+}
+
+const ANTHROPIC_MECH_ALT = 'tool_choice|tools|tool\\s+use|function\\s+calling'
+const ANTHROPIC_VERB_ALT = "does\\s+not\\s+support|doesn't\\s+support|doesnt\\s+support|unsupported|unrecognized|unknown(?:\\s+(?:field|parameter))?"
+const ANTHROPIC_SUBJ_ALT = '(?:(?:parameter|field|feature|mode)\\s+)?(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+available|not\\s+enabled|disallowed|unrecognized|unknown\\s+(?:field|parameter))'
+const ANTHROPIC_REFUSAL = makeProviderRefusalPair(ANTHROPIC_MECH_ALT, ANTHROPIC_VERB_ALT, ANTHROPIC_SUBJ_ALT)
+
+const GOOGLE_MECH_ALT =
+  'responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\\s+mode|controlled\\s+generation'
+const GOOGLE_VERB_ALT = "unknown\\s+name|cannot\\s+find\\s+field|does\\s+not\\s+support|doesn't\\s+support|doesnt\\s+support|unsupported|unrecognized"
+const GOOGLE_SUBJ_ALT = '(?:(?:parameter|field|feature|mode)\\s+)?(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+enabled|not\\s+available|unrecognized)'
+const GOOGLE_REFUSAL = makeProviderRefusalPair(GOOGLE_MECH_ALT, GOOGLE_VERB_ALT, GOOGLE_SUBJ_ALT)
+
+const OLLAMA_MECH_ALT = 'format\\s+(?:parameter|field|option|schema)|structured\\s+outputs?|json\\s+schema'
+const OLLAMA_VERB_ALT = "does\\s+not\\s+support|doesn't\\s+support|doesnt\\s+support|unsupported|unrecognized|unknown\\s+(?:field|parameter)"
+const OLLAMA_SUBJ_ALT = '(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+available|not\\s+enabled|unrecognized|unknown)'
+const OLLAMA_REFUSAL = makeProviderRefusalPair(OLLAMA_MECH_ALT, OLLAMA_VERB_ALT, OLLAMA_SUBJ_ALT)
 
 /**
  * Extracts provider error message strings from JSON error envelopes (e.g.
@@ -545,33 +640,42 @@ function hasSchemaRejectionBlocker(
   )
 }
 
-export function isExplicitAnthropicToolUnsupported(errBody: string): boolean {
+export function isExplicitAnthropicToolUnsupported(errBody: string, modelId?: string): boolean {
   if (!errBody) return false
+  const effectiveModelId = typeof modelId === 'string' && modelId.trim().length > 0 ? modelId.trim() : undefined
   const messages = extractProviderErrorMessages(errBody)
   if (messages.length === 0) return false
   const normalizedMessages = messages.map((m) => m.replace(/['"`]/g, '').trim())
+  const nonMechRe = effectiveModelId
+    ? makeNamedNonMechanismParamRe(ANTHROPIC_EXTRA_MECHANISM_ALT, effectiveModelId)
+    : ANTHROPIC_NON_MECHANISM_PARAM_RE
   if (
     normalizedMessages.some(
       (n) =>
         /\binput_schema\b|\btools\s*(?:\[\d+\]|\.\d+)/i.test(n) ||
-        hasSchemaRejectionBlocker(n, ANTHROPIC_NON_MECHANISM_PARAM_RE),
+        hasSchemaRejectionBlocker(n, nonMechRe),
     )
   ) {
     return false
   }
-  if (classifyHttp4xxError(errBody) === 'structured_output') return true
+  if (classifyHttp4xxError(errBody, effectiveModelId) === 'structured_output') return true
+  const pair = effectiveModelId
+    ? makeProviderRefusalPair(ANTHROPIC_MECH_ALT, ANTHROPIC_VERB_ALT, ANTHROPIC_SUBJ_ALT, effectiveModelId)
+    : ANTHROPIC_REFUSAL
   const matchesAnthropic = (s: string) =>
-    ANTHROPIC_SUBJECT_REFUSAL_RE.test(s) || ANTHROPIC_VERB_REFUSAL_RE.test(s)
-  return normalizedMessages.some(
-    (n) => matchesAnthropic(n) && !hasDisallowedExtraSentences(n, matchesAnthropic),
-  )
+    matchesCompleteRefusalClause(s, pair.subject) || matchesCompleteRefusalClause(s, pair.verb)
+  return normalizedMessages.some((n) => matchesAllDiagnosticSentences(n, matchesAnthropic))
 }
 
-export function isExplicitGoogleStructuredUnsupported(errBody: string): boolean {
+export function isExplicitGoogleStructuredUnsupported(errBody: string, modelId?: string): boolean {
   if (!errBody) return false
+  const effectiveModelId = typeof modelId === 'string' && modelId.trim().length > 0 ? modelId.trim() : undefined
   const messages = extractProviderErrorMessages(errBody)
   if (messages.length === 0) return false
   const normalizedMessages = messages.map((m) => m.replace(/['"`]/g, '').trim())
+  const nonMechRe = effectiveModelId
+    ? makeNamedNonMechanismParamRe(GOOGLE_EXTRA_MECHANISM_ALT, effectiveModelId)
+    : GOOGLE_NON_MECHANISM_PARAM_RE
   if (
     normalizedMessages.some(
       (n) =>
@@ -579,37 +683,43 @@ export function isExplicitGoogleStructuredUnsupported(errBody: string): boolean 
         // punctuation (`Unsupported responseJsonSchema.`) is NOT treated as a property separator.
         /\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema)\s*(?:\.[A-Za-z0-9_$]|\[)/i.test(
           n,
-        ) || hasSchemaRejectionBlocker(n, GOOGLE_NON_MECHANISM_PARAM_RE),
+        ) || hasSchemaRejectionBlocker(n, nonMechRe),
     )
   ) {
     return false
   }
-  if (classifyHttp4xxError(errBody) === 'structured_output') return true
+  if (classifyHttp4xxError(errBody, effectiveModelId) === 'structured_output') return true
+  const pair = effectiveModelId
+    ? makeProviderRefusalPair(GOOGLE_MECH_ALT, GOOGLE_VERB_ALT, GOOGLE_SUBJ_ALT, effectiveModelId)
+    : GOOGLE_REFUSAL
   const matchesGoogle = (s: string) =>
-    GOOGLE_SUBJECT_REFUSAL_RE.test(s) || GOOGLE_VERB_REFUSAL_RE.test(s)
-  return normalizedMessages.some(
-    (n) => matchesGoogle(n) && !hasDisallowedExtraSentences(n, matchesGoogle),
-  )
+    matchesCompleteRefusalClause(s, pair.subject) || matchesCompleteRefusalClause(s, pair.verb)
+  return normalizedMessages.some((n) => matchesAllDiagnosticSentences(n, matchesGoogle))
 }
 
-export function isExplicitOllamaStructuredUnsupported(errBody: string): boolean {
+export function isExplicitOllamaStructuredUnsupported(errBody: string, modelId?: string): boolean {
   if (!errBody) return false
+  const effectiveModelId = typeof modelId === 'string' && modelId.trim().length > 0 ? modelId.trim() : undefined
   const messages = extractProviderErrorMessages(errBody)
   if (messages.length === 0) return false
   const normalizedMessages = messages.map((m) => m.replace(/['"`]/g, '').trim())
-  if (normalizedMessages.some((n) => hasSchemaRejectionBlocker(n, OLLAMA_NON_MECHANISM_PARAM_RE))) {
+  const nonMechRe = effectiveModelId
+    ? makeNamedNonMechanismParamRe(OLLAMA_EXTRA_MECHANISM_ALT, effectiveModelId)
+    : OLLAMA_NON_MECHANISM_PARAM_RE
+  if (normalizedMessages.some((n) => hasSchemaRejectionBlocker(n, nonMechRe))) {
     return false
   }
-  if (classifyHttp4xxError(errBody) === 'structured_output') return true
+  if (classifyHttp4xxError(errBody, effectiveModelId) === 'structured_output') return true
+  const pair = effectiveModelId
+    ? makeProviderRefusalPair(OLLAMA_MECH_ALT, OLLAMA_VERB_ALT, OLLAMA_SUBJ_ALT, effectiveModelId)
+    : OLLAMA_REFUSAL
   const matchesOllama = (s: string) =>
-    OLLAMA_SUBJECT_REFUSAL_RE.test(s) ||
-    OLLAMA_VERB_REFUSAL_RE.test(s) ||
+    matchesCompleteRefusalClause(s, pair.subject) ||
+    matchesCompleteRefusalClause(s, pair.verb) ||
     /^(?:invalid|unsupported)\s+format(?:\s+parameter|\s+option|\s+field)?(?:\s*[:.]?\s*(?:must\s+be\s+json|expected\s+json))?$/i.test(
       s,
     )
-  return normalizedMessages.some(
-    (n) => matchesOllama(n) && !hasDisallowedExtraSentences(n, matchesOllama),
-  )
+  return normalizedMessages.some((n) => matchesAllDiagnosticSentences(n, matchesOllama))
 }
 
 export async function readBoundedText(
@@ -689,7 +799,7 @@ function discoveryHeaders(providerId: HttpProviderKind, apiKey?: string): Record
 export async function listHttpModels(
   input: ListHttpModelsInput,
   signal?: AbortSignal,
-  beforePage?: () => void | Promise<void>,
+  beforePage?: () => void,
 ): Promise<HttpModelInfo[]> {
   if (!input || typeof input !== 'object') throw Error('invalid_connection')
   const providerId = input.providerId
@@ -706,26 +816,29 @@ export async function listHttpModels(
   try {
     for (let page = 0; page === 0 || nextParams; page++) {
       if (page >= HTTP_MODELS_MAX_PAGES) reject('provider_unavailable', true)
-      if (beforePage) {
-        try {
-          await beforePage()
-        } catch (err) {
-          if (signal?.aborted) reject('cancelled', true)
-          if (err instanceof Failure) throw err
-          reject(err instanceof Error && err.message === 'connection_changed' ? 'connection_changed' : 'connection_changed', true)
-        }
-      }
       let url = appendUrlPath(baseUrl, resource)
       if (nextParams) {
         const u = new URL(url)
         for (const [k, v] of Object.entries(nextParams)) u.searchParams.set(k, v)
         url = u.href
       }
+      const headers = discoveryHeaders(providerId, apiKey)
+      // P4R7-2: Invoke synchronous pagination guard with ZERO intervening awaits before `fetch(...)`
+      // so a queued Forget can never commit revocation between the guard and outbound HTTP dispatch.
+      if (beforePage) {
+        try {
+          beforePage()
+        } catch (err) {
+          if (signal?.aborted) reject('cancelled', true)
+          if (err instanceof Failure) throw err
+          reject(err instanceof Error && err.message === 'connection_changed' ? 'connection_changed' : 'connection_changed', true)
+        }
+      }
       const response = await fetch(url, {
         method: 'GET',
         redirect: 'error',
         signal: combined,
-        headers: discoveryHeaders(providerId, apiKey),
+        headers,
       })
       if (!response.ok) {
         const errRaw = await readBoundedText(response, Math.min(HTTP_ERROR_MAX_BYTES, HTTP_MODELS_MAX_BYTES), true).catch(() => '')
@@ -839,8 +952,8 @@ export async function probeProviderConnection(
     apiKey?: string
     codexModels?: (signal?: AbortSignal) => Promise<CodexCatalogResult>
     claudeExecutable?: ClaudeExecutableInput
-    /** Optional revalidation hook invoked before every HTTP pagination request (P4R6-7). */
-    beforePage?: () => void | Promise<void>
+    /** Optional synchronous revalidation hook invoked immediately before every HTTP pagination request (P4R6-7, P4R7-2). */
+    beforePage?: () => void
   },
   signal?: AbortSignal,
 ): Promise<ProbeResult> {
@@ -990,6 +1103,24 @@ async function runVerifyRetry(beforeRetry: BeforeRetry | undefined, signal: Abor
   signal?.throwIfAborted()
 }
 
+/**
+ * P4R7-2: Synchronous pre-dispatch verification invoked with ZERO intervening awaits immediately
+ * before `fetch(...)` (on both initial dispatch and retries) so a queued Forget or credential
+ * rotation can never commit after an async keychain read and before the HTTP request leaves.
+ */
+function runVerifyDispatchSync(config: ModelConfig, signal: AbortSignal | undefined): void {
+  signal?.throwIfAborted()
+  if (!config.verifyBeforeDispatchSync) return
+  try {
+    config.verifyBeforeDispatchSync()
+  } catch (error) {
+    if (error instanceof Failure) throw error
+    if (error instanceof Error && error.message) throw new Failure(error.message, true)
+    throw new Failure('connection_changed', true)
+  }
+  signal?.throwIfAborted()
+}
+
 async function http(
   config: ModelConfig,
   request: Request & { responseFormat: ResponseFormat },
@@ -1016,13 +1147,16 @@ async function http(
       temperature: 0.2,
       max_tokens,
     }
+    const endpoint = appendUrlPath(baseUrl, 'chat/completions')
+    const init = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}) },
+      body: JSON.stringify(payload),
+    }
+    runVerifyDispatchSync(config, signal)
     const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
-      appendUrlPath(baseUrl, 'chat/completions'),
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}) },
-        body: JSON.stringify(payload),
-      },
+      endpoint,
+      init,
       signal,
       timeoutMs,
     )
@@ -1034,7 +1168,7 @@ async function http(
         if (response.status >= 500) reject('provider_unavailable')
         if (response.status === 404) reject('model_not_found', true)
         if (/model.{0,64}(not[_ ]found|does not exist)/i.test(errBody)) reject('model_not_found')
-        if ((response.status === 400 || response.status === 422) && classifyHttp4xxError(errBody) === 'context_exceeded') {
+        if ((response.status === 400 || response.status === 422) && classifyHttp4xxError(errBody, id) === 'context_exceeded') {
           reject('context_exceeded', true)
         }
         reject()
@@ -1109,13 +1243,16 @@ async function http(
       }
     }
 
+    const endpoint = appendUrlPath(baseUrl, 'chat/completions')
+    const init = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(apiKey && { Authorization: 'Bearer ' + apiKey }) },
+      body: JSON.stringify(payload),
+    }
+    runVerifyDispatchSync(config, signal)
     const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
-      appendUrlPath(baseUrl, 'chat/completions'),
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(apiKey && { Authorization: 'Bearer ' + apiKey }) },
-        body: JSON.stringify(payload),
-      },
+      endpoint,
+      init,
       signal,
       timeoutMs,
     )
@@ -1129,7 +1266,7 @@ async function http(
         if (/model.{0,64}(not[_ ]found|does not exist)/i.test(errBody)) reject('model_not_found')
 
         if (response.status === 400 || response.status === 422) {
-          const kind = classifyHttp4xxError(errBody)
+          const kind = classifyHttp4xxError(errBody, id)
           if (kind === 'context_exceeded') reject('context_exceeded', true)
           // Strictly retry extra-kwargs rejection before structured-output fallback so an error body
           // echoing the request's `response_format` never drops structured output or leaks hidden probes.
@@ -1217,13 +1354,16 @@ async function httpOllama(
     }
 
     // Never read OLLAMA_API_KEY from env; keyless connections remain strictly anonymous.
+    const endpoint = appendUrlPath(baseUrl, 'api/chat')
+    const init = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}) },
+      body: JSON.stringify(payload),
+    }
+    runVerifyDispatchSync(config, signal)
     const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
-      appendUrlPath(baseUrl, 'api/chat'),
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}) },
-        body: JSON.stringify(payload),
-      },
+      endpoint,
+      init,
       signal,
       timeoutMs,
     )
@@ -1236,9 +1376,9 @@ async function httpOllama(
         if (response.status === 404) reject('model_not_found', true)
         if (/model.{0,64}(not[_ ]found|does not exist)/i.test(errBody)) reject('model_not_found')
         if (response.status === 400 || response.status === 422) {
-          const kind = classifyHttp4xxError(errBody)
+          const kind = classifyHttp4xxError(errBody, id)
           if (kind === 'context_exceeded') reject('context_exceeded', true)
-          if (useStructuredFormat && isExplicitOllamaStructuredUnsupported(errBody)) {
+          if (useStructuredFormat && isExplicitOllamaStructuredUnsupported(errBody, id)) {
             await runVerifyRetry(beforeRetry, signal)
             cacheCapability(promptOnlyCache, promptKey)
             useStructuredFormat = false
@@ -1320,17 +1460,20 @@ async function httpAnthropic(
         : {}),
     }
 
-    const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
-      appendUrlPath(baseUrl, 'messages'),
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify(payload),
+    const endpoint = appendUrlPath(baseUrl, 'messages')
+    const init = {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
       },
+      body: JSON.stringify(payload),
+    }
+    runVerifyDispatchSync(config, signal)
+    const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
+      endpoint,
+      init,
       signal,
       timeoutMs,
     )
@@ -1343,9 +1486,9 @@ async function httpAnthropic(
         if (response.status === 404) reject('model_not_found', true)
         if (/model.{0,64}(not[_ ]found|does not exist)/i.test(errBody)) reject('model_not_found')
         if (response.status === 400 || response.status === 422) {
-          const kind = classifyHttp4xxError(errBody)
+          const kind = classifyHttp4xxError(errBody, id)
           if (kind === 'context_exceeded') reject('context_exceeded', true)
-          if (useStructuredTool && isExplicitAnthropicToolUnsupported(errBody)) {
+          if (useStructuredTool && isExplicitAnthropicToolUnsupported(errBody, id)) {
             await runVerifyRetry(beforeRetry, signal)
             cacheCapability(promptOnlyCache, promptKey)
             useStructuredTool = false
@@ -1433,16 +1576,18 @@ async function httpGoogle(
       generationConfig,
     }
     const endpoint = appendUrlPath(baseUrl, `models/${encodeURIComponent(id)}:generateContent`)
+    const init = {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify(payload),
+    }
+    runVerifyDispatchSync(config, signal)
     const { response, clear, abort, wasTimeout } = await fetchWithCallTimeout(
       endpoint,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify(payload),
-      },
+      init,
       signal,
       timeoutMs,
     )
@@ -1458,9 +1603,9 @@ async function httpGoogle(
         if (response.status === 404) reject('model_not_found', true)
         if (/model.{0,64}(not[_ ]found|does not exist)/i.test(errBody)) reject('model_not_found')
         if (response.status === 400 || response.status === 422) {
-          const kind = classifyHttp4xxError(errBody)
+          const kind = classifyHttp4xxError(errBody, id)
           if (kind === 'context_exceeded') reject('context_exceeded', true)
-          if (useStructuredFormat && isExplicitGoogleStructuredUnsupported(errBody)) {
+          if (useStructuredFormat && isExplicitGoogleStructuredUnsupported(errBody, id)) {
             await runVerifyRetry(beforeRetry, signal)
             cacheCapability(promptOnlyCache, promptKey)
             useStructuredFormat = false

@@ -1,6 +1,6 @@
 import { authenticatedFetch } from '../auth/authenticatedFetch'
 import * as modelKeyStore from './modelKeyStore'
-import type { ModelKeyRemovalToken } from './modelKeyStore'
+import type { ModelKeyRemovalCheck, ModelKeyRemovalToken } from './modelKeyStore'
 
 // Maps accountId -> (connectionId -> captured removal token when queued).
 const pendingRemovals = new Map<string, Map<string, ModelKeyRemovalToken>>()
@@ -14,22 +14,39 @@ function captureRemovalToken(accountId: string, connectionId: string): ModelKeyR
   }
   return {
     localSaveGen: 0,
-    sharedToken: null,
-    sharedOp: null,
+    revision: null,
     observedRaw: null,
     verifiedAbsent: false,
     queuedAt: Date.now(),
+    attempts: 0,
   }
 }
 
-function isRemovalSuperseded(accountId: string, connectionId: string, token: ModelKeyRemovalToken): boolean {
+function checkRemovalStatus(
+  accountId: string,
+  connectionId: string,
+  token: ModelKeyRemovalToken,
+): ModelKeyRemovalCheck {
   if (
-    Object.hasOwn(modelKeyStore, 'isModelKeyRemovalSuperseded') &&
-    typeof modelKeyStore.isModelKeyRemovalSuperseded === 'function'
+    Object.hasOwn(modelKeyStore, 'checkModelKeyRemovalStatus') &&
+    typeof modelKeyStore.checkModelKeyRemovalStatus === 'function'
   ) {
-    return modelKeyStore.isModelKeyRemovalSuperseded(accountId, connectionId, token)
+    return modelKeyStore.checkModelKeyRemovalStatus(accountId, connectionId, token)
   }
-  return false
+  return 'current'
+}
+
+function readKeysWithRevisions(accountId: string): {
+  keys: ReturnType<typeof modelKeyStore.storedModelKeys>
+  revisions: Record<string, string>
+} {
+  if (
+    Object.hasOwn(modelKeyStore, 'storedModelKeysWithRevisions') &&
+    typeof modelKeyStore.storedModelKeysWithRevisions === 'function'
+  ) {
+    return modelKeyStore.storedModelKeysWithRevisions(accountId)
+  }
+  return { keys: modelKeyStore.storedModelKeys(accountId), revisions: {} }
 }
 
 function reconcileStorage(accountId: string): void {
@@ -48,8 +65,8 @@ function queueRemovals(
 ): void {
   let removals = pendingRemovals.get(accountId)
   for (const [id, token] of removed) {
-    // Requeue/retain a removal only if no newer verified save (same tab or cross-tab) has superseded it (P4R5-14 & P4R6-10).
-    if (isRemovalSuperseded(accountId, id, token)) continue
+    // Requeue/retain a removal unless a newer verified save (same tab or cross-tab) has superseded it (P4R5-14 & P4R6-10).
+    if (checkRemovalStatus(accountId, id, token) === 'superseded') continue
     if (!removals) {
       removals = new Map<string, ModelKeyRemovalToken>()
       pendingRemovals.set(accountId, removals)
@@ -61,7 +78,8 @@ function queueRemovals(
 }
 
 /**
- * Hands this browser's keys for `accountId` to Studio (`PUT /api/model-keys`), with `null` for each removed key.
+ * Hands this browser's keys for `accountId` to Studio (`PUT /api/model-keys`), with `null` for each removed key
+ * and per-connection `revisions` fencing stale cross-tab removals on the server (P4R7-8).
  * Best effort: resolves even when Studio is unreachable or refuses, and keeps unsuperseded removals for the next call.
  * A call made while one runs sends once more after it (concurrent callers share that follow-up), so the newest state
  * always arrives.
@@ -92,26 +110,64 @@ async function put(accountId: string): Promise<void> {
   reconcileStorage(accountId)
   const rawRemovals = [...(pendingRemovals.get(accountId)?.entries() ?? [])]
   pendingRemovals.delete(accountId)
-  // Drop any queued removal already superseded by a newer verified replacement in this tab or another tab (P4R6-10).
-  const activeRemovals = rawRemovals.filter(([id, token]) => !isRemovalSuperseded(accountId, id, token))
+
+  // P4R7-8: Three-state verification ('current' | 'superseded' | 'unavailable'):
+  // - 'superseded' -> drop permanently (never erase a newer replacement).
+  // - 'unavailable' + attempts > 0 -> defer retry until storage can verify the removal is still current!
+  // - 'current' (or fresh user removal attempts === 0) -> send with captured revision.
+  const activeRemovals: Array<readonly [string, ModelKeyRemovalToken]> = []
+  const deferredRemovals: Array<readonly [string, ModelKeyRemovalToken]> = []
+  for (const [id, token] of rawRemovals) {
+    const verdict = checkRemovalStatus(accountId, id, token)
+    if (verdict === 'superseded') continue
+    if (verdict === 'unavailable' && token.attempts > 0) {
+      deferredRemovals.push([id, token])
+      continue
+    }
+    activeRemovals.push([id, token])
+  }
+  if (deferredRemovals.length > 0) {
+    queueRemovals(accountId, deferredRemovals, false)
+  }
+
   const removedSet = new Set(activeRemovals.map(([id]) => id))
   const keys: Record<string, ReturnType<typeof modelKeyStore.storedModelKeys>[string] | null> = Object.fromEntries(
     activeRemovals.map(([id]) => [id, null]),
   )
-  for (const [id, entry] of Object.entries(modelKeyStore.storedModelKeys(accountId))) {
+  const revisions: Record<string, string> = {}
+  for (const [id, token] of activeRemovals) {
+    if (token.revision !== null) revisions[id] = token.revision
+  }
+  const { keys: storedKeys, revisions: storedRevs } = readKeysWithRevisions(accountId)
+  for (const [id, entry] of Object.entries(storedKeys)) {
     if (removedSet.has(id)) continue
     keys[id] = entry
+    if (storedRevs[id]) revisions[id] = storedRevs[id]!
   }
   if (Object.keys(keys).length === 0) return
   try {
     const response = await authenticatedFetch('/api/model-keys', {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ account: accountId, keys }),
+      body: JSON.stringify({
+        account: accountId,
+        keys,
+        ...(Object.keys(revisions).length > 0 ? { revisions } : {}),
+      }),
     })
-    if (!response.ok) queueRemovals(accountId, activeRemovals, false)
+    if (!response.ok) {
+      queueRemovals(
+        accountId,
+        activeRemovals.map(([id, token]) => [id, { ...token, attempts: token.attempts + 1 }] as const),
+        false,
+      )
+    }
   } catch {
-    queueRemovals(accountId, activeRemovals, false)
+    queueRemovals(
+      accountId,
+      activeRemovals.map(([id, token]) => [id, { ...token, attempts: token.attempts + 1 }] as const),
+      false,
+    )
   }
 }
 

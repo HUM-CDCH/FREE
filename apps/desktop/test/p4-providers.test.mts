@@ -20,7 +20,7 @@ import {
 import { Library } from '../src/library.ts'
 import { probe } from '../src/probe.ts'
 import { canonicalizeProviderBaseUrl, sameCompatBaseUrl } from '../src/provider-url.ts'
-import { Queue } from '../src/queue.ts'
+import { Queue, fingerprint } from '../src/queue.ts'
 import { Engine, computeBatchSelectionDigest } from '../src/engine.ts'
 import { render } from '../src/export.ts'
 import { Reviews } from '../src/reviews.ts'
@@ -39,7 +39,7 @@ import {
 } from '../src/transport.ts'
 import { start as startWorker } from '../src/worker.ts'
 import { Workspace } from '../src/workspace.ts'
-import { definition, fixture } from './archive.mts'
+import { definition, fixture, legacyFixture } from './archive.mts'
 
 const SIMPLE_SCHEMA = {
   type: 'object',
@@ -6960,7 +6960,25 @@ test('P4R6-3, P4R6-6, P4R6-11, P4R6-12: restored job Change-inputs clean-restart
     q.db.prepare('DELETE FROM batch_extraction WHERE id=?').run(v6BatchId)
   })
   const v7UnnormBatchId = randomUUID()
-  const v7UnnormDigest = 'legacy-unnormalized-v7-digest-' + randomUUID()
+  const v7UnnormDigest = fingerprint({
+    projectId: projA.id,
+    schemaRevisionId: revA.id,
+    strategy: 'CATALOG',
+    sourceRevisionIds: [srcA.id],
+    options: batchOpts,
+    targetId: legacyLowerTarget.id,
+    target: {
+      id: legacyLowerTarget.id,
+      provider: legacyLowerTarget.provider,
+      model: legacyLowerTarget.model,
+      baseUrl: legacyLowerTarget.baseUrl,
+      credential: legacyLowerTarget.credential,
+      contextTokens: legacyLowerTarget.contextTokens,
+      maxTokens: legacyLowerTarget.maxTokens,
+    },
+    startPage: null,
+    catalogConcurrency: 1,
+  })
   q.write(() => {
     q.db
       .prepare('INSERT INTO batch_extraction(id,projectId,schemaRevisionId,strategy,trial,selectionDigest,createdAt) VALUES(?,?,?,?,0,?,?)')
@@ -7077,4 +7095,1015 @@ test('P4R6-3, P4R6-6, P4R6-11, P4R6-12: restored job Change-inputs clean-restart
     maxTokens: 4096,
   })
   assert.equal(dottedProbeHits, 2, 'P4R6-12: probe receiving "response_format is not supported with model gpt-4.1." MUST succeed via prompt-only fallback')
+})
+
+test('P4R7-1, P4R7-2, P4R7-7: external OS keychain replacement in extraction & Chat, Forget before HTTP dispatch & paginated discovery, and Batch Resume Fields rotation during Reasoning verification', async (t) => {
+  resetTransportCapabilityCaches()
+  const { q, lib, root, file } = fixture(t)
+
+  // Controllable in-memory OS keychain supporting deferred getPassword hooks and external in-place replacement.
+  const store = new Map<string, string>()
+  let onGetPassword: ((account: string) => Promise<void> | void) | undefined
+  const controlledFactory = (_service: string, account: string) => ({
+    async getPassword() {
+      if (onGetPassword) await onGetPassword(account)
+      return store.get(account) ?? null
+    },
+    async setPassword(secret: string) {
+      store.set(account, secret)
+    },
+    async deleteCredential() {
+      store.delete(account)
+      return true
+    },
+  })
+
+  const connections = new Connections(q, root, controlledFactory, async () => 'available')
+  const engine = new Engine(
+    q,
+    lib,
+    async () => ({ finished: new Promise<void>(() => {}), control() {} }),
+    () => connections.getCodexAuthEpoch(),
+    (target) => connections.snapshotConfig(target),
+    () => connections.getClaudeAuthEpoch(),
+  )
+  let transportCalls = 0
+  let lastTransportApiKey: string | undefined
+  const recordingComplete: typeof complete = async (cfg, req, sig, exec, beforeRetry) => {
+    transportCalls += 1
+    lastTransportApiKey = cfg.apiKey
+    return complete(cfg, req, sig, exec, beforeRetry)
+  }
+  const ws = new Workspace(
+    q,
+    lib,
+    connections,
+    engine,
+    new Reviews(q),
+    (cfg, beforeRetry) => probe(cfg, undefined, complete, beforeRetry),
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    recordingComplete,
+  )
+
+  const proj = lib.create('P4R7-Sec')
+  const src = await lib.importPDF(proj.id, file, false)
+  const rev = lib.saveSchema(proj.id, {
+    recordScope: 'records',
+    recordDescription: 'Items',
+    schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }],
+  })
+  lib.approve(rev.id)
+
+  // --- P4R7-1 (a): External OS keychain replacement of Reasoning while Fields is loading aborts extraction admission ---
+  const fieldsTarget = await connections.add({
+    provider: 'openai-compatible',
+    model: 'fields-m',
+    baseUrl: 'http://127.0.0.1:41991/v1',
+    apiKey: 'sk-r7-fields-orig',
+    remember: true,
+  })
+  const reasonTarget = await connections.add({
+    provider: 'openai-compatible',
+    model: 'reason-m',
+    baseUrl: 'http://127.0.0.1:41992/v1',
+    apiKey: 'sk-r7-reason-orig',
+    remember: true,
+  })
+  connections.assign({ extract: fieldsTarget.id, chat: fieldsTarget.id, schema: fieldsTarget.id })
+  const initialCfg = (await ws.call('providerConfigLoad', {})) as {
+    configRevision: number
+    config: Record<string, unknown>
+    extractionRoutes: Record<string, unknown>
+  }
+  await ws.call('providerConfigApply', {
+    expectedConfigRevision: initialCfg.configRevision,
+    config: initialCfg.config,
+    extractionRoutes: {
+      fields: { connectionId: fieldsTarget.id, modelId: fieldsTarget.model },
+      reasoning: { connectionId: reasonTarget.id, modelId: reasonTarget.model },
+    },
+    keys: [],
+    removedKeys: [],
+  })
+  const fieldsAcct = [...store.keys()].find((k) => store.get(k) === 'sk-r7-fields-orig')!
+  const reasonAcct = [...store.keys()].find((k) => store.get(k) === 'sk-r7-reason-orig')!
+  assert.ok(fieldsAcct && reasonAcct)
+
+  const preReasonGen = connections.credentialGeneration(reasonTarget.id)
+  let fieldsLoadEntered!: () => void
+  const fieldsLoadGate = new Promise<void>((r) => { fieldsLoadEntered = r })
+  let releaseFieldsLoad!: () => void
+  const fieldsLoadWait = new Promise<void>((r) => { releaseFieldsLoad = r })
+  onGetPassword = async (acct) => {
+    if (acct === fieldsAcct) {
+      fieldsLoadEntered()
+      await fieldsLoadWait
+    }
+  }
+  const admitPromise = ws.call('admit', {
+    request: randomUUID(),
+    projectId: proj.id,
+    sourceIds: [src.id],
+    schemaId: rev.id,
+    mode: 'single',
+    target: fieldsTarget,
+    reasoningTarget: reasonTarget,
+  })
+  await fieldsLoadGate
+  // Externally mutate Reasoning's OS keychain secret in place while Fields is loading.
+  store.set(reasonAcct, 'sk-r7-reason-EXTERNAL-REPLACEMENT')
+  onGetPassword = undefined
+  releaseFieldsLoad()
+
+  await assert.rejects(
+    () => admitPromise,
+    /connection_changed/,
+    'P4R7-1: external OS keychain replacement of Reasoning during Fields load MUST abort admission with connection_changed',
+  )
+  assert.ok(
+    connections.credentialGeneration(reasonTarget.id) > preReasonGen,
+    'P4R7-1: external OS keychain replacement MUST advance credentialGeneration',
+  )
+  assert.equal(
+    Number((q.db.prepare('SELECT count(*) AS n FROM job').get() as { n: number }).n),
+    0,
+    'P4R7-1: aborted admission must not enqueue any job',
+  )
+
+  // --- P4R7-1 (b): External OS keychain replacement during Chat initial secret screening aborts before LLM dispatch ---
+  const chatTarget = await connections.add({
+    provider: 'openai-compatible',
+    model: 'chat-m',
+    baseUrl: 'http://127.0.0.1:41993/v1',
+    apiKey: 'sk-r7-chat-orig',
+    remember: true,
+  })
+  connections.assign({ chat: chatTarget.id })
+  const chatAcct = [...store.keys()].find((k) => store.get(k) === 'sk-r7-chat-orig')!
+  const preChatGen = connections.credentialGeneration(chatTarget.id)
+  let screeningEntered!: () => void
+  const screeningGate = new Promise<void>((r) => { screeningEntered = r })
+  let releaseScreening!: () => void
+  const screeningWait = new Promise<void>((r) => { releaseScreening = r })
+  onGetPassword = async (acct) => {
+    if (acct === chatAcct) {
+      screeningEntered()
+      await screeningWait
+    }
+  }
+  transportCalls = 0
+  lastTransportApiKey = undefined
+  const chatPromise = ws.call('schemaChat', {
+    operationId: randomUUID(),
+    projectId: proj.id,
+    activeSourceRevisionId: src.id,
+    message: 'What is in this document?',
+    history: [],
+    currentSchema: null,
+  })
+  await screeningGate
+  store.set(chatAcct, 'sk-r7-chat-EXTERNAL-REPLACEMENT')
+  onGetPassword = undefined
+  releaseScreening()
+
+  await assert.rejects(
+    () => chatPromise,
+    /connection_changed/,
+    'P4R7-1: external OS keychain replacement during Chat secret screening MUST abort with connection_changed',
+  )
+  assert.ok(connections.credentialGeneration(chatTarget.id) > preChatGen)
+  assert.equal(transportCalls, 0, 'P4R7-1: replacement key must NEVER reach transport during Chat')
+  assert.equal(lastTransportApiKey, undefined)
+
+  // --- P4R7-2 (a): Forget committing while probe pre-dispatch keychain read is held aborts with ZERO HTTP fetches ---
+  const googTarget = await connections.add({
+    provider: 'google',
+    model: 'gemini-2.0-flash',
+    apiKey: 'sk-r7-google-probe-secret',
+    remember: true,
+  })
+  const googAcct = [...store.keys()].find((k) => store.get(k) === 'sk-r7-google-probe-secret')!
+  const origFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = origFetch })
+
+  let googleProbeFetchCount = 0
+  globalThis.fetch = (async () => {
+    googleProbeFetchCount += 1
+    throw new Error('P4R7-2: fetch MUST NOT be called after Forget commits')
+  }) as typeof fetch
+
+  let googReadCount = 0
+  let secondReadEntered!: () => void
+  const secondReadGate = new Promise<void>((r) => { secondReadEntered = r })
+  let releaseSecondRead!: () => void
+  const secondReadWait = new Promise<void>((r) => { releaseSecondRead = r })
+  onGetPassword = async (acct) => {
+    if (acct === googAcct) {
+      googReadCount += 1
+      if (googReadCount === 2) {
+        secondReadEntered()
+        await secondReadWait
+      }
+    }
+  }
+
+  const probePromise = ws.call('probe', { id: googTarget.id })
+  await secondReadGate
+  // Queue Forget while the final pre-dispatch keychain read inside beforeRetry is held.
+  const forgetPromise = ws.call('forget', { id: googTarget.id })
+  onGetPassword = undefined
+  releaseSecondRead()
+
+  await forgetPromise
+  await assert.rejects(
+    () => probePromise,
+    /connection_changed/,
+    'P4R7-2: probe MUST reject with connection_changed when Forget commits during held pre-dispatch keychain read',
+  )
+  assert.equal(
+    connections.listConnections().filter((c) => c.id === googTarget.id && c.state === 'active').length,
+    0,
+  )
+  assert.equal(
+    googleProbeFetchCount,
+    0,
+    'P4R7-2: ZERO HTTP requests with x-goog-api-key may dispatch after Forget committed',
+  )
+
+  // --- P4R7-2 (b): Paginated Google discovery invokes sync beforePage with ZERO intervening awaits before fetch ---
+  const googDiscTarget = await connections.add({
+    provider: 'google',
+    model: 'gemini-2.0-flash',
+    apiKey: 'sk-r7-google-disc-secret',
+    remember: true,
+  })
+  const discFetchUrls: string[] = []
+  let page1ForgetPromise: Promise<unknown> | undefined
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    discFetchUrls.push(urlStr)
+    if (discFetchUrls.length === 1) {
+      // Queue Forget BEFORE returning page 1 so Forget runs in the microtask turn between
+      // page 1 JSON read and page 2 beforePage() -> fetch().
+      page1ForgetPromise = ws.call('forget', { id: googDiscTarget.id })
+      await page1ForgetPromise
+      return new Response(
+        JSON.stringify({ models: [{ name: 'models/gemini-2.0-flash' }], nextPageToken: 'page-2-tok' }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    throw new Error('P4R7-2: page 2 fetch MUST NOT execute after Forget committed')
+  }) as typeof fetch
+
+  await assert.rejects(
+    () => ws.call('listModels', { providerId: 'google', connectionId: googDiscTarget.id }),
+    /connection_changed/,
+    'P4R7-2: paginated listModels MUST abort with connection_changed before page 2 after Forget',
+  )
+  assert.equal(discFetchUrls.length, 1, 'P4R7-2: page 2 listModels request MUST NEVER be dispatched after Forget')
+
+  // Also test the exact microtask interleaving on providerConfigProbe(useStoredKey:true):
+  // queue Forget right inside beforePage's synchronous tick window — since listHttpModels calls
+  // beforePage() synchronously with ZERO awaits before fetch(), a queued Forget scheduled right
+  // before page 2's read completes commits BEFORE beforePage() runs and blocks page 2 completely!
+  const googProbeDiscTarget = await connections.add({
+    provider: 'google',
+    model: 'gemini-2.0-flash',
+    apiKey: 'sk-r7-google-pcp-secret',
+    remember: true,
+  })
+  const pcpFetchUrls: string[] = []
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    pcpFetchUrls.push(urlStr)
+    if (pcpFetchUrls.length === 1) {
+      const payload = JSON.stringify({ models: [{ name: 'models/gemini-2.0-flash' }], nextPageToken: 'page-2-pcp' })
+      // Schedule Forget without awaiting it inside fetch — it commits while readBoundedText reads the stream!
+      void ws.call('forget', { id: googProbeDiscTarget.id })
+      return new Response(payload, { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    throw new Error('P4R7-2: page 2 providerConfigProbe fetch MUST NOT execute after Forget committed')
+  }) as typeof fetch
+  await assert.rejects(
+    () =>
+      ws.call('providerConfigProbe', {
+        connection: {
+          id: googProbeDiscTarget.id,
+          name: 'Google Probe',
+          provider: 'google',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+          hasKey: true,
+        },
+        useStoredKey: true,
+      }),
+    /connection_changed/,
+    'P4R7-2: paginated providerConfigProbe MUST abort with connection_changed before page 2 after Forget',
+  )
+  assert.equal(pcpFetchUrls.length, 1, 'P4R7-2: page 2 providerConfigProbe request MUST NEVER be dispatched after Forget')
+  globalThis.fetch = origFetch
+
+  // --- P4R7-7: Batch Resume rejects cleanly when Fields credential rotates while Reasoning verifies (no cleanRestart or unknown-call clearing!) ---
+  const bFieldsTarget = await connections.add({
+    provider: 'openai-compatible',
+    model: 'bf-model',
+    baseUrl: 'http://127.0.0.1:41994/v1',
+    apiKey: 'sk-r7-bf-orig',
+    remember: true,
+  })
+  const bReasonTarget = await connections.add({
+    provider: 'openai-compatible',
+    model: 'br-model',
+    baseUrl: 'http://127.0.0.1:41995/v1',
+    apiKey: 'sk-r7-br-orig',
+    remember: true,
+  })
+  const bFieldsAcct = [...store.keys()].find((k) => store.get(k) === 'sk-r7-bf-orig')!
+  const bReasonAcct = [...store.keys()].find((k) => store.get(k) === 'sk-r7-br-orig')!
+
+  const batchJob = q.admit(randomUUID(), {
+    projectId: proj.id,
+    sourceRevisionId: src.id,
+    schemaRevisionId: rev.id,
+    selectionId: randomUUID(),
+    generation: src.generation,
+    strategy: 'CATALOG',
+    sourceDigest: src.digest,
+    sourceSha256: src.sha256,
+    sourceName: src.name,
+    incompletePages: [],
+    model: bFieldsTarget.model,
+    target: bFieldsTarget,
+    reasoningTarget: bReasonTarget,
+    replayKeyVersion: 3,
+    catalogConcurrency: 1,
+    schema: {
+      recordScope: 'records',
+      recordDescription: 'Items',
+      schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }],
+    },
+    options: { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } },
+  })
+  const claimedBatchJob = q.claim()!
+  q.publish(claimedBatchJob, 1, {
+    snapshot: {
+      records: [{ title: 'Alpha' }],
+      values: [
+        {
+          id: 'v-r7-7',
+          recordId: 'r1',
+          fieldId: 'f-title',
+          path: ['records', 0, 'title'],
+          modelValue: 'Alpha',
+          selectionId: claimedBatchJob.inputs.selectionId,
+          schemaRevisionId: rev.id,
+          processing: 'saved',
+          grounding: 'ungrounded',
+          node: { id: 'f-title', type: 'string', name: 'title' },
+          evidence: [],
+          lineage: [],
+        },
+      ],
+      coverage: { processingComplete: false, sourceGeneration: src.generation },
+    },
+    answers: {},
+  })
+  q.calling(q.get(batchJob.id), 'unknown-call-r7-7')
+  q.command(batchJob.id, 'PAUSE')
+  q.finish(q.get(batchJob.id))
+  const origBatchSelId = q.get(batchJob.id).inputs.selectionId
+  assert.equal(q.unknown(batchJob.id).length, 1)
+
+  // Assign bFieldsTarget (fields) and bReasonTarget (reasoning) as the live extraction routes so
+  // resumeBatch's prepared check passes and exercises the full Fields -> Reasoning verify sequence.
+  const cfgBeforeAssign = (await ws.call('providerConfigLoad', {})) as {
+    configRevision: number
+    config: Record<string, unknown>
+  }
+  await ws.call('providerConfigApply', {
+    expectedConfigRevision: cfgBeforeAssign.configRevision,
+    config: cfgBeforeAssign.config,
+    extractionRoutes: {
+      fields: { connectionId: bFieldsTarget.id, modelId: bFieldsTarget.model },
+      reasoning: { connectionId: bReasonTarget.id, modelId: bReasonTarget.model },
+    },
+    keys: [],
+    removedKeys: [],
+  })
+
+  let bfReads = 0
+  let applyRotationPromise: Promise<unknown> | undefined
+  onGetPassword = async (acct) => {
+    if (acct === bFieldsAcct) {
+      bfReads += 1
+      if (bfReads === 2) {
+        // Queue Connections.applyProviderConfig synchronously while load(fields) holds Connections.serial
+        // so it is guaranteed to commit AFTER verifyMemberTargetConfig(fields) succeeds and BEFORE
+        // verifyMemberTargetConfig(reasoning) finishes!
+        const liveConns = connections.listConnections().map(c => ({
+          id: c.id,
+          name: c.name,
+          provider: c.provider,
+          baseUrl: c.baseUrl,
+          hasKey: c.credential !== 'none',
+        }))
+        applyRotationPromise = connections.applyProviderConfig({
+          expectedConfigRevision: connections.getConfigRevision(),
+          connections: liveConns,
+          routes: {
+            fields: { connectionId: bFieldsTarget.id, modelId: bFieldsTarget.model },
+            reasoning: { connectionId: bReasonTarget.id, modelId: bReasonTarget.model },
+          },
+          keys: [{ connectionId: bFieldsTarget.id, key: 'sk-r7-bf-ROTATED', remember: true }],
+          removedKeys: [],
+        })
+      }
+    }
+  }
+  const preBfGen = connections.credentialGeneration(bFieldsTarget.id)
+  const resumeBatchRes = (await ws.call('resumeBatch', {
+    items: [
+      {
+        id: batchJob.id,
+        cleanRestart: true,
+        confirmedUnknown: true,
+        target: bFieldsTarget,
+        reasoningTarget: bReasonTarget,
+      },
+    ],
+  })) as { results: Array<{ id: string; ok: boolean; code?: string }> }
+  onGetPassword = undefined
+  assert.ok(applyRotationPromise, 'P4R7-7: test must have queued Fields rotation during 2nd Fields load')
+  assert.ok(
+    connections.credentialGeneration(bFieldsTarget.id) > preBfGen,
+    'P4R7-7: Fields rotation must have committed BEFORE resumeBatch finished',
+  )
+  await applyRotationPromise
+
+  assert.ok(bReasonAcct)
+  assert.ok(
+    connections.credentialGeneration(bFieldsTarget.id) > preBfGen,
+    'P4R7-7: Fields rotation must have committed before resumeBatch finished',
+  )
+  assert.equal(resumeBatchRes.results[0]?.ok, false, 'P4R7-7: resumeBatch MUST fail member when Fields rotates while Reasoning verifies')
+  assert.equal(resumeBatchRes.results[0]?.code, 'connection_changed')
+  assert.equal(q.unknown(batchJob.id).length, 1, 'P4R7-7: unknown call warning MUST NOT be cleared on rejected resumeBatch')
+  assert.equal(q.get(batchJob.id).state, 'paused', 'P4R7-7: job MUST remain paused')
+  assert.equal(
+    q.get(batchJob.id).inputs.selectionId,
+    origBatchSelId,
+    'P4R7-7: replacement selection / cleanRestart boundary MUST NOT be committed',
+  )
+  assert.equal(q.get(batchJob.id).inputs.cleanRestartAfterVersion, undefined)
+})
+
+test('P4R7-3, P4R7-4, P4R7-9, P4R7-10, P4R7-11: pre-preference older backup & completed job restore clean-restart, requiresCleanRestart on durableRead, ordinal=1 batch replay protection, dotted model ID backtracking rejection, and bare model ID refusal acceptance', async (t) => {
+  resetTransportCapabilityCaches()
+
+  // --- P4R7-3 (a) + P4R7-9: Pre-preference v2 backup restore MUST enforce cleanRestartAfterVersion and surface requiresCleanRestart:true ---
+  const v2 = legacyFixture(t, 2)
+  assert.equal(
+    v2.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get(),
+    undefined,
+    'P4R7-3: v2 backup intentionally lacks preference table before migration',
+  )
+  const v2Proj = v2.createProject('V2 Restored Catalog')
+  const v2Src = await v2.importPDF(v2Proj.id, v2.file)
+  const v2CatDef = {
+    recordScope: 'records' as const,
+    recordDescription: 'Entries',
+    schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' as const }],
+  }
+  const v2SchemaId = v2.saveLegacySchema(v2Proj.id, v2CatDef, 1).id
+  const v2TargetA: Target = {
+    id: randomUUID(),
+    provider: 'openai-compatible',
+    model: 'provider-a-v2',
+    baseUrl: 'http://127.0.0.1:42001/v1',
+    credential: 'none',
+    contextTokens: 32_768,
+    maxTokens: 4096,
+  }
+  const v2Job = v2.q.admit(randomUUID(), {
+    projectId: v2Proj.id,
+    sourceRevisionId: v2Src.id,
+    schemaRevisionId: v2SchemaId,
+    selectionId: randomUUID(),
+    generation: v2Src.generation,
+    strategy: 'CATALOG',
+    sourceDigest: v2Src.digest,
+    sourceSha256: v2Src.sha256,
+    sourceName: v2Src.name,
+    incompletePages: [],
+    model: v2TargetA.model,
+    target: v2TargetA,
+    options: { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } },
+    schema: v2CatDef,
+  })
+  const v2Claimed = v2.q.claim()!
+  v2.q.publish(v2Claimed, 1, {
+    snapshot: {
+      records: [{ title: 'Provider A V2 Record' }],
+      values: [
+        {
+          id: 'v-a-v2',
+          recordId: 'r1',
+          fieldId: 'f-title',
+          path: ['records', 0, 'title'],
+          modelValue: 'Provider A V2 Record',
+          selectionId: v2Claimed.inputs.selectionId,
+          schemaRevisionId: v2SchemaId,
+          processing: 'saved',
+          grounding: 'ungrounded',
+          node: { id: 'f-title', type: 'string', name: 'title' },
+          evidence: [],
+          lineage: [],
+        },
+      ],
+      coverage: { processingComplete: false, sourceGeneration: v2Src.generation },
+    },
+    answers: {},
+  })
+  v2.q.command(v2Job.id, 'PAUSE')
+  v2.q.finish(v2.q.get(v2Job.id))
+
+  const v2Tmp = mkdtempSync(join(tmpdir(), 'free-p4r7-v2-'))
+  const v2BackupDir = join(v2Tmp, 'backup')
+  const v2RestoredDir = join(v2Tmp, 'restored')
+  backup(v2.db, v2.root, v2BackupDir)
+  restore(v2BackupDir, v2RestoredDir)
+  const v2RestoredDb = new DatabaseSync(join(v2RestoredDir, 'archive.sqlite'))
+  t.after(() => {
+    if (v2RestoredDb.isOpen) v2RestoredDb.close()
+    rmSync(v2Tmp, { recursive: true, force: true })
+  })
+  migrate(v2RestoredDb)
+
+  const v2Q = new Queue(v2RestoredDb)
+  const v2Lib = new Library(v2Q, v2RestoredDir, v2.parse)
+  const v2Conns = new Connections(v2Q, v2RestoredDir)
+  const v2Eng = new Engine(v2Q, v2Lib, async () => ({ finished: Promise.resolve(), control() {} }))
+  const v2Ws = new Workspace(
+    v2Q,
+    v2Lib,
+    v2Conns,
+    v2Eng,
+    new Reviews(v2Q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+  )
+  const v2TargetB = await v2Conns.add({
+    provider: 'openai-compatible',
+    model: 'provider-b-v2',
+    baseUrl: 'http://127.0.0.1:42002/v1',
+  })
+  const v2HeadBefore = (await v2Ws.call('durableRead', { id: v2Job.id })) as {
+    controlVersion: number
+    requiresCleanRestart?: boolean
+  }
+  assert.equal(
+    v2HeadBefore.requiresCleanRestart,
+    true,
+    'P4R7-3 + P4R7-9: restored pre-preference v2 job MUST report requiresCleanRestart:true',
+  )
+  const v2Staged = (await v2Ws.call('durableSaveSelection', {
+    id: v2Job.id,
+    expectedVersion: v2HeadBefore.controlVersion,
+    schemaRevisionId: v2SchemaId,
+    target: `${v2TargetB.id}::${v2TargetB.model}`,
+  })) as { selectionId: string; controlVersion: number }
+  const v2HeadStaged = (await v2Ws.call('durableRead', { id: v2Job.id })) as { requiresCleanRestart?: boolean }
+  assert.equal(v2HeadStaged.requiresCleanRestart, true)
+  await assert.rejects(
+    () =>
+      v2Ws.call('durableAdoptSelection', {
+        id: v2Job.id,
+        expectedVersion: v2Staged.controlVersion,
+        selectionId: v2Staged.selectionId,
+        reprocessValueIds: ['v-a-v2'],
+      }),
+    /selection_invalid/,
+    'P4R7-3: pre-preference restored backup MUST reject selective reprocessing of pre-restore values',
+  )
+  await v2Ws.call('durableAdoptSelection', {
+    id: v2Job.id,
+    expectedVersion: v2Staged.controlVersion,
+    selectionId: v2Staged.selectionId,
+    reprocessValueIds: [],
+  })
+  const v2Adopted = v2Q.selection(v2Job.id, v2Staged.selectionId)!
+  assert.equal(v2Adopted.historicalSnapshot, null, 'P4R7-3: adopted selection on restored v2 job MUST NOT retain historicalSnapshot')
+  assert.equal(v2Adopted.inputs.cleanRestartAfterVersion, 1, 'P4R7-3: adopted selection MUST enforce cleanRestartAfterVersion=1')
+
+  // --- P4R7-3 (b) + P4R7-9: Current-format COMPLETED extraction reopened via Change inputs after restore ---
+  const { q, lib, db, root, parse, file } = fixture(t)
+  const conns = new Connections(q, root)
+  const eng = new Engine(q, lib, async () => ({ finished: Promise.resolve(), control() {} }))
+  const ws = new Workspace(
+    q,
+    lib,
+    conns,
+    eng,
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+  )
+  const proj = lib.create('Completed Restore Project')
+  const src = await lib.importPDF(proj.id, file, false)
+  const rev = lib.saveSchema(proj.id, v2CatDef)
+  lib.approve(rev.id)
+  const targetA = await conns.add({
+    provider: 'openai-compatible',
+    model: 'provider-a-cur',
+    baseUrl: 'http://127.0.0.1:42003/v1',
+  })
+  const targetB = await conns.add({
+    provider: 'openai-compatible',
+    model: 'provider-b-cur',
+    baseUrl: 'http://127.0.0.1:42004/v1',
+  })
+  const curJob = q.admit(randomUUID(), {
+    projectId: proj.id,
+    sourceRevisionId: src.id,
+    schemaRevisionId: rev.id,
+    selectionId: randomUUID(),
+    generation: src.generation,
+    strategy: 'CATALOG',
+    sourceDigest: src.digest,
+    sourceSha256: src.sha256,
+    sourceName: src.name,
+    incompletePages: [],
+    model: targetA.model,
+    target: targetA,
+    replayKeyVersion: 3,
+    catalogConcurrency: 1,
+    schema: v2CatDef,
+    options: { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } },
+  })
+  const curClaimed = q.claim()!
+  q.publish(
+    curClaimed,
+    1,
+    {
+      snapshot: {
+        records: [{ title: 'Completed Provider A' }],
+        values: [
+          {
+            id: 'v-a-comp',
+            recordId: 'r1',
+            fieldId: 'f-title',
+            path: ['records', 0, 'title'],
+            modelValue: 'Completed Provider A',
+            selectionId: curClaimed.inputs.selectionId,
+            schemaRevisionId: rev.id,
+            processing: 'saved',
+            grounding: 'ungrounded',
+            node: { id: 'f-title', type: 'string', name: 'title' },
+            evidence: [],
+            lineage: [],
+          },
+        ],
+        coverage: { processingComplete: true, sourceGeneration: src.generation },
+      },
+      answers: {},
+    },
+    true,
+  )
+  assert.equal(q.get(curJob.id).state, 'complete')
+
+  // Ordinary non-restored completed job reports requiresCleanRestart:false!
+  const nonRestoredHead = (await ws.call('durableRead', { id: curJob.id })) as { requiresCleanRestart?: boolean }
+  assert.equal(nonRestoredHead.requiresCleanRestart, false, 'P4R7-9: non-restored job MUST report requiresCleanRestart:false')
+
+  const curTmp = mkdtempSync(join(tmpdir(), 'free-p4r7-comp-'))
+  const curBackup = join(curTmp, 'backup')
+  const curRestored = join(curTmp, 'restored')
+  backup(db, root, curBackup)
+  restore(curBackup, curRestored)
+  const curRestoredDb = new DatabaseSync(join(curRestored, 'archive.sqlite'))
+  t.after(() => {
+    if (curRestoredDb.isOpen) curRestoredDb.close()
+    rmSync(curTmp, { recursive: true, force: true })
+  })
+  migrate(curRestoredDb)
+
+  const rQ = new Queue(curRestoredDb)
+  const rLib = new Library(rQ, curRestored, parse)
+  const rConns = new Connections(rQ, curRestored)
+  const rEng = new Engine(rQ, rLib, async () => ({ finished: Promise.resolve(), control() {} }))
+  const rWs = new Workspace(
+    rQ,
+    rLib,
+    rConns,
+    rEng,
+    new Reviews(rQ),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+  )
+  const rTargetB = await rConns.add({
+    provider: 'openai-compatible',
+    model: 'provider-b-restored',
+    baseUrl: 'http://127.0.0.1:42005/v1',
+  })
+  const rHead = (await rWs.call('durableRead', { id: curJob.id })) as {
+    controlVersion: number
+    requiresCleanRestart?: boolean
+  }
+  assert.equal(
+    rHead.requiresCleanRestart,
+    true,
+    'P4R7-3 + P4R7-9: restored COMPLETED job MUST report requiresCleanRestart:true',
+  )
+  const rStaged = (await rWs.call('durableSaveSelection', {
+    id: curJob.id,
+    expectedVersion: rHead.controlVersion,
+    schemaRevisionId: rev.id,
+    target: `${rTargetB.id}::${rTargetB.model}`,
+  })) as { selectionId: string; controlVersion: number }
+  await assert.rejects(
+    () =>
+      rWs.call('durableAdoptSelection', {
+        id: curJob.id,
+        expectedVersion: rStaged.controlVersion,
+        selectionId: rStaged.selectionId,
+        reprocessValueIds: ['v-a-comp'],
+      }),
+    /selection_invalid/,
+    'P4R7-3: reopened restored completed job MUST reject selective reprocessing',
+  )
+  await rWs.call('durableAdoptSelection', {
+    id: curJob.id,
+    expectedVersion: rStaged.controlVersion,
+    selectionId: rStaged.selectionId,
+    reprocessValueIds: [],
+  })
+  const rAdopted = rQ.selection(curJob.id, rStaged.selectionId)!
+  assert.equal(rAdopted.historicalSnapshot, null, 'P4R7-3: reopened restored completed job MUST clear historicalSnapshot')
+  assert.equal(rAdopted.inputs.cleanRestartAfterVersion, 1, 'P4R7-3: reopened restored completed job MUST stamp cleanRestartAfterVersion=1')
+  assert.equal(rQ.get(curJob.id).state, 'paused')
+
+  // --- P4R7-4: Compatibility batch lookup MUST NOT replay a batch admitted on Provider A after Change inputs switched it to Provider B ---
+  const proj4 = lib.create('Batch Replay A vs B')
+  const src4 = await lib.importPDF(proj4.id, file, false)
+  const rev4 = lib.saveSchema(proj4.id, v2CatDef)
+  lib.approve(rev4.id)
+  let origSelectionAId = ''
+  const eng4 = new Engine(q, lib, async (runningJob) => {
+    if (!origSelectionAId) origSelectionAId = runningJob.inputs.selectionId
+    return {
+      finished: Promise.resolve().then(() => {
+        q.publish(
+          runningJob,
+          1,
+          {
+            snapshot: {
+              records: [{ title: 'Value From A' }],
+              values: [
+                {
+                  id: 'v-batch-a',
+                  recordId: 'r1',
+                  fieldId: 'f-title',
+                  path: ['records', 0, 'title'],
+                  modelValue: 'Value From A',
+                  selectionId: origSelectionAId,
+                  schemaRevisionId: rev4.id,
+                  processing: 'saved',
+                  grounding: 'ungrounded',
+                  node: { id: 'f-title', type: 'string', name: 'title' },
+                  evidence: [],
+                  lineage: [],
+                },
+              ],
+              coverage: { processingComplete: true, sourceGeneration: src4.generation },
+            },
+            answers: {},
+          },
+          true,
+        )
+      }),
+      control() {},
+    }
+  })
+  const ws4 = new Workspace(
+    q,
+    lib,
+    conns,
+    eng4,
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+  )
+
+  // Step 1 & 2: Admit 1-doc Catalog batch against Provider A and complete records with A
+  conns.assign({ extract: targetA.id })
+  const openedA = (await ws4.call('openBatchExtraction', {
+    projectId: proj4.id,
+    schemaRevisionId: rev4.id,
+    strategy: 'CATALOG',
+    sourceDocumentIds: [src4.documentId],
+    target: targetA,
+  })) as {
+    disposition: string
+    batchExtraction: { batchExtractionId: string; members: Array<{ extractionId: string }> }
+  }
+  assert.equal(openedA.disposition, 'created')
+  const batchAId = openedA.batchExtraction.batchExtractionId
+  const memberAJobId = openedA.batchExtraction.members[0]!.extractionId
+  await eng4.idle()
+  assert.equal(q.get(memberAJobId).state, 'complete')
+
+  // Step 3: Change inputs to Provider B, preserving A's completed value, and complete
+  const head4 = (await ws4.call('durableRead', { id: memberAJobId })) as { controlVersion: number }
+  const staged4 = (await ws4.call('durableSaveSelection', {
+    id: memberAJobId,
+    expectedVersion: head4.controlVersion,
+    schemaRevisionId: rev4.id,
+    target: `${targetB.id}::${targetB.model}`,
+  })) as { selectionId: string; controlVersion: number }
+  await ws4.call('durableAdoptSelection', {
+    id: memberAJobId,
+    expectedVersion: staged4.controlVersion,
+    selectionId: staged4.selectionId,
+    reprocessValueIds: [],
+  })
+  conns.assign({ extract: targetB.id })
+  await ws4.call('resume', { id: memberAJobId, confirmedUnknown: false })
+  await eng4.idle()
+  assert.equal(q.get(memberAJobId).state, 'complete')
+
+  // Step 4: Open new unforced batch against Provider B -> MUST NOT replay Provider A's batch!
+  const openedB = (await ws4.call('openBatchExtraction', {
+    projectId: proj4.id,
+    schemaRevisionId: rev4.id,
+    strategy: 'CATALOG',
+    sourceDocumentIds: [src4.documentId],
+    target: targetB,
+  })) as { disposition: string; batchExtraction: { batchExtractionId: string } }
+  await eng4.idle()
+  assert.equal(
+    openedB.disposition,
+    'created',
+    'P4R7-4: unforced batch on Provider B MUST NOT replay a batch originally admitted against Provider A',
+  )
+  assert.notEqual(openedB.batchExtraction.batchExtractionId, batchAId)
+
+  // --- P4R7-10: Dotted model ID must NEVER backtrack on `.` as a sentence boundary to accept trailing schema validation errors ---
+  resetTransportCapabilityCaches()
+  const p4r7_10Msg = JSON.stringify({
+    error: { message: 'Invalid parameter response_format for model gpt-4.1: all fields must be required' },
+  })
+  assert.equal(
+    classifyHttp4xxError(p4r7_10Msg),
+    null,
+    'P4R7-10: dotted model ID with ": all fields must be required" MUST NOT classify as structured_output',
+  )
+  assert.equal(
+    classifyHttp4xxError(p4r7_10Msg, 'gpt-4.1'),
+    null,
+    'P4R7-10: dotted model ID with configured modelId MUST still reject ": all fields must be required"',
+  )
+  assert.equal(
+    classifyHttp4xxError(
+      JSON.stringify({
+        error: { message: 'Invalid parameter response_format for model gpt-4.1: custom schema rule failed' },
+      }),
+      'gpt-4.1',
+    ),
+    null,
+    'P4R7-10: dotted model ID with arbitrary trailing validation constraint MUST NOT classify as structured_output',
+  )
+
+  let backtrackProbeHits = 0
+  let sawPromptOnlyRetry = false
+  const backtrackUrl = await startHttpServer(t, (_req, res, bodyText) => {
+    backtrackProbeHits += 1
+    const parsed = JSON.parse(bodyText) as { response_format?: unknown }
+    if (!parsed.response_format) sawPromptOnlyRetry = true
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(p4r7_10Msg)
+  })
+  const backtrackCfg: ModelConfig = {
+    providerId: 'openai-compatible',
+    id: 'gpt-4.1',
+    baseUrl: `${backtrackUrl}/v1`,
+    contextTokens: 32_768,
+    maxTokens: 4096,
+  }
+  await assert.rejects(() => probe(backtrackCfg), /incompatible_schema/)
+  await assert.rejects(() => probe(backtrackCfg), /incompatible_schema/)
+  assert.equal(backtrackProbeHits, 2, 'P4R7-10: two probes must make 1 native attempt each with ZERO prompt-only retries')
+  assert.equal(sawPromptOnlyRetry, false, 'P4R7-10: capability cache MUST NOT be poisoned into prompt-only mode')
+
+  // --- P4R7-11: Explicit structured-output refusals with bare model IDs MUST activate fallback cleanly ---
+  resetTransportCapabilityCaches()
+  assert.equal(
+    classifyHttp4xxError(JSON.stringify({ error: { message: 'response_format is not supported with gpt-4.1.' } })),
+    'structured_output',
+    'P4R7-11: bare model ID "with gpt-4.1." MUST classify as structured_output',
+  )
+  assert.equal(
+    isExplicitGoogleStructuredUnsupported(
+      JSON.stringify({ error: { message: 'Unsupported responseJsonSchema for gemini-2.0-flash.' } }),
+    ),
+    true,
+    'P4R7-11: Google bare model ID "for gemini-2.0-flash." MUST classify as structured_output unsupported',
+  )
+  assert.equal(
+    classifyHttp4xxError(
+      JSON.stringify({ error: { message: 'response_format is not supported with custom-internal-llm.' } }),
+      'custom-internal-llm',
+    ),
+    'structured_output',
+    'P4R7-11: configured bare modelId MUST be recognized in deployment scope',
+  )
+  assert.equal(
+    isExplicitOllamaStructuredUnsupported(
+      JSON.stringify({ error: 'format parameter is not supported for qwen2.5:14b.' }),
+      'qwen2.5:14b',
+    ),
+    true,
+    'P4R7-11: Ollama colon-tagged bare model ID "for qwen2.5:14b." MUST classify as unsupported',
+  )
+
+  let bareOpenAiHits = 0
+  const bareOpenAiUrl = await startHttpServer(t, (_req, res, bodyText) => {
+    bareOpenAiHits += 1
+    const parsed = JSON.parse(bodyText) as {
+      response_format?: unknown
+      messages?: Array<{ role: string; content: string }>
+    }
+    if (parsed.response_format) {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'response_format is not supported with gpt-4.1.' } }))
+      return
+    }
+    const sys = parsed.messages?.find((m) => m.role === 'system')?.content ?? ''
+    const checkVal = sys.match(/"enum":\["([0-9a-f]+)"\]/)?.[1] ?? ''
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        model: 'gpt-4.1',
+        choices: [{ message: { role: 'assistant', content: JSON.stringify({ title: 'Atlante', check: checkVal }) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 25, completion_tokens: 12 },
+      }),
+    )
+  })
+  await probe({
+    providerId: 'openai-compatible',
+    id: 'gpt-4.1',
+    baseUrl: `${bareOpenAiUrl}/v1`,
+    contextTokens: 32_768,
+    maxTokens: 4096,
+  })
+  assert.equal(bareOpenAiHits, 2, 'P4R7-11: OpenAI-compat probe with bare "with gpt-4.1." refusal MUST succeed via prompt-only fallback')
+
+  // Google probe with bare "Unsupported responseJsonSchema for gemini-2.0-flash." refusal falls back cleanly in 2 hits!
+  const origFetch2 = globalThis.fetch
+  t.after(() => { globalThis.fetch = origFetch2 })
+  let bareGoogleHits = 0
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    bareGoogleHits += 1
+    const body = JSON.parse(String(init?.body ?? '{}')) as {
+      generationConfig?: { responseJsonSchema?: unknown }
+      systemInstruction?: { parts?: Array<{ text?: string }> }
+    }
+    if (body.generationConfig?.responseJsonSchema) {
+      return new Response(
+        JSON.stringify({ error: { message: 'Unsupported responseJsonSchema for gemini-2.0-flash.' } }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    const sys = body.systemInstruction?.parts?.[0]?.text ?? ''
+    const checkVal = sys.match(/"enum":\["([0-9a-f]+)"\]/)?.[1] ?? ''
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            finishReason: 'STOP',
+            content: { parts: [{ text: JSON.stringify({ title: 'Atlante', check: checkVal }) }] },
+          },
+        ],
+        usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 10 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  }) as typeof fetch
+  await probe({
+    providerId: 'google',
+    id: 'gemini-2.0-flash',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    apiKey: 'sk-r7-google-bare-fallback',
+    contextTokens: 32_768,
+    maxTokens: 4096,
+  })
+  assert.equal(bareGoogleHits, 2, 'P4R7-11: Google probe with bare "for gemini-2.0-flash." refusal MUST succeed via prompt-only fallback')
 })

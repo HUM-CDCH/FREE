@@ -8,7 +8,12 @@ export type PinnedExtractionSource={document:ParsedDocument;markdown:string}
 export type DurableReviewProgress={extractionId:string;snapshotVersion:number;feedbackVersion:number;required:number;toCheck:number;finalized:boolean}
 /** The Extraction's state; while discovery still looks for its records, those it has found so far: where each starts
  *  and, from a worker that says so, the text it seems to own (`ranges`), which can still change. */
-export type DurableState=DurableRead&{fieldPreview?:FieldPreview[];discovery?:{found:{segment:string;label:string|null;ranges?:SourceRange[]}[]}|null}
+export type DurableState=DurableRead&{
+  fieldPreview?:FieldPreview[]
+  discovery?:{found:{segment:string;label:string|null;ranges?:SourceRange[]}[]}|null
+  /** True when adopting the pending selection requires a full clean restart (selective reprocessing unavailable — P4R7-9). */
+  requiresCleanRestart?:boolean
+}
 
 const READ_RETRY_DELAYS = [1000, 2000] as const
 let durableHttpForbidden = false

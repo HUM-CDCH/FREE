@@ -387,8 +387,12 @@ export function useProviderConfigDraft({
     // Never parsed here: a value below its minimum must stay in the draft, visible and reported.
   }
 
-  /** Collects the typed/removed keys for `ProviderConfigApi.apply` without touching browser storage directly. */
-  function buildApplyKeys(config: ModelConfig): { keys: ProviderConfigApplyKey[]; removedKeys: string[] } {
+  /** Collects typed keys, newly requested removals, and retained failed-removal retries separately (P4R7-5). */
+  function buildApplyKeys(config: ModelConfig): {
+    keys: ProviderConfigApplyKey[]
+    removedKeys: string[]
+    retryRemovedKeys: string[]
+  } {
     const keys: ProviderConfigApplyKey[] = []
     const removed = new Set<string>()
     for (const [id, edit] of Object.entries(keyEdits)) {
@@ -404,7 +408,7 @@ export function useProviderConfigDraft({
     }
     if (keyStates) {
       for (const [id, state] of Object.entries(keyStates)) {
-        if (!state.hasKey) continue
+        if (!state.hasKey || pendingKeyRemovals.has(id)) continue
         const connection = config.connections.find((item) => item.id === id)
         const addressChanged =
           !serverManagesAddressKeyRemoval &&
@@ -431,10 +435,15 @@ export function useProviderConfigDraft({
         }
       }
     }
+    // P4R7-5: Keep retained failed-removal retries separate from newly requested deletions so
+    // reconciliation checks their captured revision before deleting or queuing another null handoff.
+    const retryRemoved: string[] = []
     for (const id of pendingKeyRemovals) {
-      if (!keys.some((entry) => entry.connectionId === id)) removed.add(id)
+      if (!keys.some((entry) => entry.connectionId === id) && !removed.has(id)) {
+        retryRemoved.push(id)
+      }
     }
-    return { keys, removedKeys: [...removed] }
+    return { keys, removedKeys: [...removed], retryRemovedKeys: retryRemoved }
   }
 
   /** After Apply: the committed configuration is the new baseline. When `managedKeys` is true (via `ProviderConfigApi`),

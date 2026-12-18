@@ -617,9 +617,13 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const [editing,setEditing]=useState<number|null>(null)
   const [reprocess,setReprocess]=useState<Set<string>>(()=>new Set()),[notice,setNotice]=useState<string|null>(null)
   const pendingSelectionId=state?.pendingSelection?.id??null
+  const requiresCleanRestart=Boolean(
+    state?.requiresCleanRestart
+    || (state?.pendingSelection as {requiresCleanRestart?:boolean}|null|undefined)?.requiresCleanRestart,
+  )
   const [reprocessOwner,setReprocessOwner]=useState<string|null>(pendingSelectionId)
-  if(reprocessOwner!==pendingSelectionId){
-    setReprocessOwner(pendingSelectionId)
+  if(reprocessOwner!==pendingSelectionId||(requiresCleanRestart&&reprocess.size>0)){
+    if(reprocessOwner!==pendingSelectionId)setReprocessOwner(pendingSelectionId)
     if(reprocess.size>0)setReprocess(new Set())
   }
   const [filter,setFilter]=useState<ValueFilter>('all')
@@ -1410,11 +1414,13 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
         {onShowHistory&&<button type="button" className={linkClass} onClick={onShowHistory}>History of this extraction</button>}
       </div>}
       {state.pendingSelection&&<div className="space-y-2 text-secondary"><p>Changes pending — apply or discard, then resume.</p><div className="flex gap-2">
-        <Button variant="positive" disabled={!idle||busy||effectiveLocked||state.pendingSelection.id===state.selection.id} onClick={()=> {if(isLockedNow())return;setBusy(true);void api.adoptSelection(id,{expectedVersion:state.controlVersion,selectionId:state.pendingSelection.id,reprocessValueIds:[...reprocess]}).then(()=>{setReprocess(new Set());saved()}).catch(e=>setError(e.message)).finally(()=>setBusy(false))}}>Apply changes</Button>
+        <Button variant="positive" disabled={!idle||busy||effectiveLocked||state.pendingSelection.id===state.selection.id} onClick={()=> {if(isLockedNow())return;setBusy(true);void api.adoptSelection(id,{expectedVersion:state.controlVersion,selectionId:state.pendingSelection.id,reprocessValueIds:requiresCleanRestart?[]:[...reprocess]}).then(()=>{setReprocess(new Set());saved()}).catch(e=>setError(e.message)).finally(()=>setBusy(false))}}>Apply changes</Button>
         <Button disabled={busy||effectiveLocked} onClick={()=>void command('discard').then(receipt=>{if(receipt)setReprocess(new Set())})}>Discard changes</Button>
-      </div><details><summary className="cursor-pointer">Reprocess completed values (optional)</summary><p className="text-compact text-ink-muted">Selected values receive new model versions. Earlier versions and corrections remain saved.</p>
-        {page.values.filter(v=>v.processing==='saved').map(v=><label key={v.id} className="flex gap-2"><input type="checkbox" className="shrink-0" checked={reprocess.has(v.id)} onChange={e=>setReprocess(previous=>{const next=new Set(previous);if(e.target.checked)next.add(v.id);else next.delete(v.id);return next})}/><span className="min-w-0 [overflow-wrap:anywhere]">{v.node.name} · {v.recordId.slice(0,8)}</span></label>)}
-      </details></div>}
+      </div>{requiresCleanRestart
+        ?<p role="note" className="text-compact text-ink-muted">Applying these changes starts fresh on the replacement model; all records will be processed again.</p>
+        :<details><summary className="cursor-pointer">Reprocess completed values (optional)</summary><p className="text-compact text-ink-muted">Selected values receive new model versions. Earlier versions and corrections remain saved.</p>
+          {page.values.filter(v=>v.processing==='saved').map(v=><label key={v.id} className="flex gap-2"><input type="checkbox" className="shrink-0" checked={reprocess.has(v.id)} onChange={e=>setReprocess(previous=>{const next=new Set(previous);if(e.target.checked)next.add(v.id);else next.delete(v.id);return next})}/><span className="min-w-0 [overflow-wrap:anywhere]">{v.node.name} · {v.recordId.slice(0,8)}</span></label>)}
+        </details>}</div>}
       {editing!==null&&<DurableInputs attempt={attempt} state={state} acknowledged={editing} currentSchema={currentSchema?.schemaRevisionId??null} locked={effectiveLocked} onSaved={saved} onEdited={reader.refresh} onCancel={()=>setEditing(null)}/>}
       {shownError&&<p role="alert" className="text-secondary text-danger [overflow-wrap:anywhere]">{shownError}</p>}
       {reconnect}

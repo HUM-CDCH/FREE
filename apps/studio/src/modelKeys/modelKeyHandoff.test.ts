@@ -20,11 +20,12 @@ let ensureModelKeysSent: typeof import('./modelKeyHandoff').ensureModelKeysSent
 let saveModelKey: typeof import('./modelKeyStore').saveModelKey
 let removeModelKey: typeof import('./modelKeyStore').removeModelKey
 let clearModelKeys: typeof import('./modelKeyStore').clearModelKeys
+let modelKeyStorageSlot: typeof import('./modelKeyStore').modelKeyStorageSlot
 
 beforeEach(async () => {
   // The handoff keeps its pending removals and in-flight request in module state; each test gets a fresh module pair.
   vi.resetModules()
-  ;({ saveModelKey, removeModelKey, clearModelKeys } = await import('./modelKeyStore'))
+  ;({ saveModelKey, removeModelKey, clearModelKeys, modelKeyStorageSlot } = await import('./modelKeyStore'))
   ;({ sendModelKeys, setModelKeyAccount, ensureModelKeysSent } = await import('./modelKeyHandoff'))
   request.mockReset()
   request.mockImplementation(async () => Response.json({ accepted: [] }))
@@ -57,6 +58,10 @@ describe('sendModelKeys', () => {
         [ID]: { provider: 'openai-compatible', baseUrl: 'https://a.example/v1', key: 'sk-test-first' },
         [SECOND_ID]: { provider: 'vllm', baseUrl: 'http://vllm:8000/v1', key: 'sk-test-second' },
         [REMOVED_ID]: null,
+      },
+      revisions: {
+        [ID]: expect.stringMatching(/^\d+:\d+:/),
+        [SECOND_ID]: expect.stringMatching(/^\d+:\d+:/),
       },
     })
   })
@@ -138,7 +143,7 @@ describe('sendModelKeys', () => {
     }
 
     // Storage access recovers with sk-key-A still present on disk; subsequent model operations must NOT resend sk-key-A!
-    expect(localStorage.getItem(`free.modelKeys.v1:${ACCOUNT}`)).toContain('sk-key-A')
+    expect(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, ID))).toContain('sk-key-A')
     setModelKeyAccount(ACCOUNT)
     await ensureModelKeysSent()
     expect(request).toHaveBeenCalledOnce()
@@ -254,6 +259,48 @@ describe('sendModelKeys', () => {
     await ensureModelKeysSent()
     expect(sentBody(2).keys).toEqual({
       [ID]: { provider: 'openai-compatible', baseUrl: 'https://a.example/v1', key: 'sk-same-key' },
+    })
+  })
+
+  it('P4R7-8 (client): defers retrying a failed removal while storage is unreadable, then discards it once recovery shows Tab B replacement', async () => {
+    expect(saveModelKey(ACCOUNT, connection, 'sk-original')).toBe(true)
+
+    // 1. Tab A physically deletes X (writes tombstone), but server removal handoff fails.
+    expect(removeModelKey(ACCOUNT, ID)).toBe(true)
+    request.mockResolvedValueOnce(Response.json({ error: { code: 'unexpected_failure' } }, { status: 500 }))
+    await sendModelKeys(ACCOUNT, [ID])
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(sentBody(0).keys).toEqual({ [ID]: null })
+    expect(sentBody(0).revisions?.[ID]).toMatch(/^\d+:\d+:/)
+
+    // 2. Tab B saves replacement X and hands it off to Studio cleanly.
+    vi.resetModules()
+    const tabBStore = await import('./modelKeyStore')
+    const tabBHandoff = await import('./modelKeyHandoff')
+    expect(tabBStore.saveModelKey(ACCOUNT, connection, 'sk-tab-b-replacement')).toBe(true)
+    await tabBHandoff.sendModelKeys(ACCOUNT)
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(sentBody(1).keys).toEqual({
+      [ID]: { provider: 'openai-compatible', baseUrl: 'https://a.example/v1', key: 'sk-tab-b-replacement' },
+    })
+
+    // 3. Browser storage becomes unreadable to Tab A; Tab A starts Chat -> MUST defer stale removal retry (NO X: null)!
+    const storageSpy = vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
+      throw new DOMException('Storage temporarily inaccessible.', 'SecurityError')
+    })
+    try {
+      setModelKeyAccount(ACCOUNT)
+      await ensureModelKeysSent()
+      expect(request).toHaveBeenCalledTimes(2)
+    } finally {
+      storageSpy.mockRestore()
+    }
+
+    // 4. Storage recovers -> Tab A checks revision, drops superseded removal permanently, and sends Tab B's replacement!
+    await ensureModelKeysSent()
+    expect(request).toHaveBeenCalledTimes(3)
+    expect(sentBody(2).keys).toEqual({
+      [ID]: { provider: 'openai-compatible', baseUrl: 'https://a.example/v1', key: 'sk-tab-b-replacement' },
     })
   })
 })

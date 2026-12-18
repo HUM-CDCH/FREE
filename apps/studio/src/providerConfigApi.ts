@@ -178,6 +178,8 @@ export type ProviderConfigApplyInput = {
   config: ModelConfig
   keys: ProviderConfigApplyKey[]
   removedKeys: string[]
+  /** Retained failed-removal IDs from an earlier Apply; reconciled against their captured revision instead of unconditionally deleting (P4R7-5). */
+  retryRemovedKeys?: string[]
   ocrModel?: string | null
   extractionRoutes?: ProviderConfigExtractionRoutes
   /** Expected host configuration revision loaded by this editor (rejects stale Apply with `config_conflict`). */
@@ -288,11 +290,14 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
       assertDefaultProviderConfigApiAllowed()
       return browserKeyStates(accountId)
     },
-    async apply({ config, keys, removedKeys }, signal) {
+    async apply({ config, keys, removedKeys, retryRemovedKeys }, signal) {
       assertDefaultProviderConfigApiAllowed()
       const state = await putModelConfig(config, signal)
       // P4R6-9: Derive implicit key removals from last loaded server config vs committed config as well
-      // as explicit `removedKeys`, so inaccessible storage during editor init never silently drops deletions.
+      // as newly requested `removedKeys`, so inaccessible storage during editor init never silently drops deletions.
+      // P4R7-5: Retained `retryRemovedKeys` stay strictly separate and are reconciled against their original
+      // revision below so a retry from an open editor never deletes another tab's newer verified replacement!
+      void retryRemovedKeys
       const explicitAndDerivedRemovals = new Set<string>(removedKeys)
       if (lastKnownConfig) {
         for (const prev of lastKnownConfig.connections) {

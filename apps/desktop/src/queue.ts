@@ -753,6 +753,12 @@ export class Queue {
         const nextOrd = Number(
           this.db.prepare('SELECT coalesce(max(ordinal),0)+1 AS n FROM selection WHERE job=?').get(id)!.n,
         )
+        const headFloor =
+          typeof inputs.cleanRestartAfterVersion === 'number' &&
+          Number.isSafeInteger(inputs.cleanRestartAfterVersion) &&
+          inputs.cleanRestartAfterVersion > 0
+            ? inputs.cleanRestartAfterVersion
+            : 0
         const restoredFloor = this.restoredCleanFloor(id)
         const changedFloor =
           typeof changed.cleanRestartAfterVersion === 'number' &&
@@ -760,15 +766,16 @@ export class Queue {
           changed.cleanRestartAfterVersion > 0
             ? changed.cleanRestartAfterVersion
             : 0
-        const effectiveFloor = Math.max(changedFloor, restoredFloor)
+        const effectiveFloor = Math.max(headFloor, changedFloor, restoredFloor)
         const persistedChanged =
           effectiveFloor > changedFloor
             ? ({ ...changed, cleanRestartAfterVersion: effectiveFloor } as typeof changed)
             : changed
-        // P4R2-10 + P4R4-13 + P4R6-3: Preserve pending adoption metadata (historicalSnapshot & reprocessValueIds)
-        // across single-role target changes, EXCEPT when the researcher chose a clean replacement restart
-        // (`cleanRestart: true`) or when replacing a restored suspended job's destination.
-        const isCleanBoundary = opts?.cleanRestart === true || (restoredFloor > 0 && version <= restoredFloor)
+        // P4R2-10 + P4R4-13 + P4R6-3 + P4R7-3: Preserve pending adoption metadata (historicalSnapshot
+        // & reprocessValueIds) across single-role target changes, EXCEPT when the researcher chose a
+        // clean replacement restart (`cleanRestart: true`) or a clean-restart floor covers the latest
+        // checkpoint (including restored jobs from both current and pre-preference older backups).
+        const isCleanBoundary = opts?.cleanRestart === true || (effectiveFloor > 0 && version <= effectiveFloor)
         const prevSel = isCleanBoundary ? null : this.selection(id, inputs.selectionId)
         const carryHistorical = prevSel && prevSel.historicalSnapshot !== null ? prevSel.historicalSnapshot : null
         const carryReprocess = prevSel && prevSel.reprocessValueIds.length > 0 ? prevSel.reprocessValueIds : []

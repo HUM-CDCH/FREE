@@ -201,6 +201,12 @@ export type ModelConfig = {
   codexAccountPin?: CodexAccountPin
   claudeAuthEpoch?: number
   claudeAccountPin?: ClaudeAccountPin
+  /**
+   * P4R7-2: Synchronous pre-dispatch verification hook invoked with ZERO intervening awaits
+   * immediately before every HTTP fetch (initial dispatch AND retries) so a queued Forget
+   * or rotation can never slip between an async keychain read and the outbound HTTP request.
+   */
+  verifyBeforeDispatchSync?: () => void
 }
 
 export function sameModelConfig(a: ModelConfig, b: ModelConfig): boolean {
@@ -639,6 +645,8 @@ export class Connections {
   private readonly checkKeychainPersistence?: KeychainPersistenceCheck
   readonly #session = new Map<string, { account: string; apiKey: string }>()
   readonly #loadedSecrets = new Map<string, string>()
+  readonly #rememberedFingerprints = new Map<string, string>()
+  private readonly externalCredentialListeners = new Set<(connectionId: string) => void>()
   private tail = Promise.resolve()
   private codexAuthEpoch = 0
   private claudeAuthEpoch = 0
@@ -647,6 +655,56 @@ export class Connections {
 
   credentialGeneration(connectionId: string): number {
     return this.credGens.get(connectionId) ?? 0
+  }
+
+  knownRememberedFingerprint(connectionId: string): string | undefined {
+    return this.#rememberedFingerprints.get(connectionId)
+  }
+
+  onExternalCredentialChange(listener: (connectionId: string) => void): () => void {
+    this.externalCredentialListeners.add(listener)
+    return () => {
+      this.externalCredentialListeners.delete(listener)
+    }
+  }
+
+  private secretFingerprint(apiKey: string): string {
+    return createHash('sha256').update(apiKey).digest('hex')
+  }
+
+  private recordIntentionalRememberedSecret(connectionId: string, apiKey: string | null): void {
+    if (apiKey !== null) {
+      this.#rememberedFingerprints.set(connectionId, this.secretFingerprint(apiKey))
+    } else {
+      this.#rememberedFingerprints.delete(connectionId)
+    }
+  }
+
+  /**
+   * P4R7-1: Observes a fresh OS keychain read for `connectionId`. If the secret changed or vanished
+   * externally since Desktop last wrote or read it, immediately advances `credentialGeneration`
+   * and notifies listeners so active admission pins and assistant pins are invalidated before use.
+   */
+  private observeRememberedKeychainRead(connectionId: string, apiKey: string | null): boolean {
+    const nextFp = apiKey !== null ? this.secretFingerprint(apiKey) : null
+    const prevFp = this.#rememberedFingerprints.get(connectionId)
+    if (nextFp !== null) {
+      this.#rememberedFingerprints.set(connectionId, nextFp)
+    } else {
+      this.#rememberedFingerprints.delete(connectionId)
+    }
+    if (prevFp !== undefined && prevFp !== nextFp) {
+      this.bumpCredentialGeneration(connectionId)
+      for (const listener of this.externalCredentialListeners) {
+        try {
+          listener(connectionId)
+        } catch {
+          /* listeners must never break keychain inspection */
+        }
+      }
+      return true
+    }
+    return false
   }
 
   private bumpCredentialGeneration(connectionId: string): number {
@@ -1153,6 +1211,7 @@ export class Connections {
           })
           if (!updated.changes) throw Error('connection_changed')
           this.#loadedSecrets.set(conn.id, apiKey)
+          this.recordIntentionalRememberedSecret(conn.id, apiKey)
           this.bumpCredentialGeneration(conn.id)
         } catch (err) {
           let deleted = false
@@ -1223,12 +1282,14 @@ export class Connections {
       } catch {
         continue
       }
-      if (!apiKey || !key.safeParse(apiKey).success) {
+      const validKey = apiKey && key.safeParse(apiKey).success ? apiKey : null
+      this.observeRememberedKeychainRead(current.id, validKey)
+      if (!validKey) {
         this.#loadedSecrets.delete(current.id)
         continue
       }
-      this.#loadedSecrets.set(current.id, apiKey)
-      if (nonEmpty.some(t => t.includes(apiKey))) return true
+      this.#loadedSecrets.set(current.id, validKey)
+      if (nonEmpty.some(t => t.includes(validKey))) return true
     }
     return nonEmpty.some(t => this.containsActiveSecret(t))
   }
@@ -1522,6 +1583,7 @@ export class Connections {
       })
       this.#session.delete(conn.id)
       this.#loadedSecrets.delete(conn.id)
+      this.recordIntentionalRememberedSecret(conn.id, null)
       this.bumpCredentialGeneration(conn.id)
       if (remembered) {
         const gens = this.readKeychainGens()
@@ -1719,13 +1781,21 @@ export class Connections {
         ...(provider === 'claude-code' ? { claudeAuthEpoch: this.claudeAuthEpoch } : {}),
       }
       if (credential === 'none') return config
-      const apiKey =
-        credential === 'remembered'
-          ? await this.readAndMaybeRekeySecret(conn)
-          : this.#session.get(conn.id)?.apiKey
+      if (credential === 'remembered') {
+        const apiKey = await this.readAndMaybeRekeySecret(conn)
+        this.active(target, options)
+        const validKey = apiKey && key.safeParse(apiKey).success ? apiKey : null
+        this.observeRememberedKeychainRead(conn.id, validKey)
+        if (!validKey) {
+          this.#loadedSecrets.delete(conn.id)
+          throw Error('credential_missing')
+        }
+        this.#loadedSecrets.set(conn.id, validKey)
+        return { ...config, apiKey: validKey }
+      }
+      const apiKey = this.#session.get(conn.id)?.apiKey
       if (!apiKey || !key.safeParse(apiKey).success) throw Error('credential_missing')
       this.active(target, options)
-      if (credential === 'remembered') this.#loadedSecrets.set(conn.id, apiKey)
       return { ...config, apiKey }
     })
   }
@@ -1739,12 +1809,21 @@ export class Connections {
       const conn = this.storedConnection(connectionId)
       if (conn.state !== 'active') throw Error('connection_changed')
       if (conn.credential === 'none') return { connection: conn }
-      const apiKey =
-        conn.credential === 'remembered'
-          ? await this.readAndMaybeRekeySecret(conn)
-          : this.#session.get(conn.id)?.apiKey
+      if (conn.credential === 'remembered') {
+        const apiKey = await this.readAndMaybeRekeySecret(conn)
+        const freshConn = this.storedConnection(connectionId)
+        if (freshConn.state !== 'active' || freshConn.credential !== 'remembered') throw Error('connection_changed')
+        const validKey = apiKey && key.safeParse(apiKey).success ? apiKey : null
+        this.observeRememberedKeychainRead(conn.id, validKey)
+        if (!validKey) {
+          this.#loadedSecrets.delete(conn.id)
+          throw Error('credential_missing')
+        }
+        this.#loadedSecrets.set(conn.id, validKey)
+        return { connection: freshConn, apiKey: validKey }
+      }
+      const apiKey = this.#session.get(conn.id)?.apiKey
       if (!apiKey || !key.safeParse(apiKey).success) throw Error('credential_missing')
-      if (conn.credential === 'remembered') this.#loadedSecrets.set(conn.id, apiKey)
       return { connection: conn, apiKey }
     })
   }
@@ -2176,8 +2255,10 @@ export class Connections {
           if (p.newKey.remember) {
             this.#session.delete(p.id)
             this.#loadedSecrets.set(p.id, p.newKey.apiKey)
+            this.recordIntentionalRememberedSecret(p.id, p.newKey.apiKey)
           } else {
             this.#loadedSecrets.delete(p.id)
+            this.recordIntentionalRememberedSecret(p.id, null)
             this.#session.set(p.id, {
               account: this.accountV2({ id: p.id, provider: p.provider, baseUrl: p.baseUrl }),
               apiKey: p.newKey.apiKey,
@@ -2186,6 +2267,7 @@ export class Connections {
         } else if (p.credential === 'none' || p.dropExistingKey) {
           this.#session.delete(p.id)
           this.#loadedSecrets.delete(p.id)
+          this.recordIntentionalRememberedSecret(p.id, null)
         }
         if (!p.existing || p.baseUrlChanged || Boolean(p.newKey) || p.dropExistingKey || p.credential !== p.existing.credential) {
           this.bumpCredentialGeneration(p.id)
@@ -2195,6 +2277,7 @@ export class Connections {
       for (const removed of removedConns) {
         this.#session.delete(removed.id)
         this.#loadedSecrets.delete(removed.id)
+        this.recordIntentionalRememberedSecret(removed.id, null)
         this.bumpCredentialGeneration(removed.id)
       }
 

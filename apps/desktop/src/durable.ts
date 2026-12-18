@@ -494,6 +494,17 @@ export class DurableStore {
     const latestFinalization = latestFinRow
       ? { id: String(latestFinRow.id), feedbackVersion: Number(latestFinRow.revision) }
       : null
+    const readCleanFloor = (sel: SelectionRow | null): number => {
+      if (!sel) return 0
+      const floor = sel.inputs.cleanRestartAfterVersion
+      return typeof floor === 'number' && Number.isSafeInteger(floor) && floor > 0 ? floor : 0
+    }
+    const cleanFloor = Math.max(
+      readCleanFloor(selectionRow),
+      readCleanFloor(pendingRow),
+      this.q.restoredCleanFloor(id),
+    )
+    const requiresCleanRestart = head.version > 0 && cleanFloor >= head.version
     return {
       protocol: 1 as const,
       projectId: head.inputs.projectId,
@@ -502,6 +513,7 @@ export class DurableStore {
       status,
       controlVersion: head.controlVersion,
       pendingResume: head.pendingResume,
+      requiresCleanRestart,
       selection: formatSelection(selectionRow),
       pendingSelection: pendingRow ? formatSelection(pendingRow) : null,
       schemaRevisions: this.resultSchemaRevisions(id, head.inputs.projectId),

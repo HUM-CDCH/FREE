@@ -250,8 +250,12 @@ function open(db: DatabaseSync, profile: string) {
       target: Target,
       pinKey: 'initialConfig' | 'reasoningConfig',
       fpKey: 'initialFingerprint' | 'reasoningFingerprint',
-    ): Promise<ModelConfig> => {
+    ): Promise<{ config: ModelConfig; credGen: number }> => {
+      const preCredGen = connections.credentialGeneration(target.id)
       const baseConfig = await connections.load(target, { allowHistoricalTarget: true })
+      if (connections.credentialGeneration(target.id) !== preCredGen) {
+        throw Error('connection_changed')
+      }
       const baseFp = credentialFingerprint(baseConfig)
       if (admissionPin) {
         if (admissionPin.invalidated) throw Error('connection_changed')
@@ -283,39 +287,57 @@ function open(db: DatabaseSync, profile: string) {
       const claudeAccountPin =
         baseConfig.providerId === 'claude-code' ? (admissionPin?.claudeAccountPin ?? {}) : undefined
       return {
-        ...baseConfig,
-        ...(codexAccountPin ? { codexAccountPin } : {}),
-        ...(claudeAccountPin ? { claudeAccountPin } : {}),
+        credGen: preCredGen,
+        config: {
+          ...baseConfig,
+          ...(codexAccountPin ? { codexAccountPin } : {}),
+          ...(claudeAccountPin ? { claudeAccountPin } : {}),
+        },
       }
     }
 
-    // P4R5-1: Shared synchronous verification callback attached to BOTH Claude extraction probes
-    // AND worker requests so revoking/rotating the connection during `claude auth status` aborts
-    // immediately before spawning `claude -p`.
-    const withClaudeVerifySync = (activeTarget: Target, loaded: ModelConfig): ModelConfig => {
-      if (!loaded.claudeAccountPin) return loaded
+    // P4R5-1 + P4R7-2: Shared synchronous verification callback attached to BOTH HTTP transports
+    // (`verifyBeforeDispatchSync`, invoked with ZERO awaits right before every `fetch`) AND Claude
+    // CLI spawns (`claudeAccountPin.verifySync`) so revoking/rotating the connection during an async
+    // keychain read or `claude auth status` aborts immediately before outbound dispatch.
+    const withDispatchGuards = (activeTarget: Target, loaded: ModelConfig, pinnedCredGen: number): ModelConfig => {
+      const verifyDispatchSync = () => {
+        if (admissionPin?.invalidated) throw Error('connection_changed')
+        if (connections.credentialGeneration(activeTarget.id) !== pinnedCredGen) {
+          throw Error('connection_changed')
+        }
+        const snap = connections.snapshotConfig(activeTarget, { allowHistoricalTarget: true })
+        if (!snap || !sameModelConfig(snap, loaded)) throw Error('connection_changed')
+        if (
+          loaded.codexAuthEpoch !== undefined &&
+          connections.getCodexAuthEpoch() !== loaded.codexAuthEpoch
+        ) {
+          throw Error('connection_changed')
+        }
+        if (
+          loaded.claudeAuthEpoch !== undefined &&
+          connections.getClaudeAuthEpoch() !== loaded.claudeAuthEpoch
+        ) {
+          throw Error('connection_changed')
+        }
+      }
       const basePin = loaded.claudeAccountPin
       return {
         ...loaded,
-        claudeAccountPin: {
-          get fingerprint() {
-            return basePin.fingerprint
-          },
-          set fingerprint(v: string | undefined) {
-            basePin.fingerprint = v
-          },
-          verifySync: () => {
-            if (admissionPin?.invalidated) throw Error('connection_changed')
-            const snap = connections.snapshotConfig(activeTarget, { allowHistoricalTarget: true })
-            if (!snap || !sameModelConfig(snap, loaded)) throw Error('connection_changed')
-            if (
-              loaded.claudeAuthEpoch !== undefined &&
-              connections.getClaudeAuthEpoch() !== loaded.claudeAuthEpoch
-            ) {
-              throw Error('connection_changed')
+        verifyBeforeDispatchSync: verifyDispatchSync,
+        ...(basePin
+          ? {
+              claudeAccountPin: {
+                get fingerprint() {
+                  return basePin.fingerprint
+                },
+                set fingerprint(v: string | undefined) {
+                  basePin.fingerprint = v
+                },
+                verifySync: verifyDispatchSync,
+              },
             }
-          },
-        },
+          : {}),
       }
     }
 
@@ -323,20 +345,35 @@ function open(db: DatabaseSync, profile: string) {
     // (never capturing Reasoning's config before Fields's probe completes!) so forgetting/replacing
     // Reasoning while Fields's probe is pending aborts before dispatching Reasoning's probe.
     signal.throwIfAborted()
-    const fieldsConfig = await loadAndPinConfig(fieldsTarget, 'initialConfig', 'initialFingerprint')
-    await check(withClaudeVerifySync(fieldsTarget, fieldsConfig), signal, async () => {
+    const { config: fieldsConfig, credGen: fieldsCredGen } = await loadAndPinConfig(
+      fieldsTarget,
+      'initialConfig',
+      'initialFingerprint',
+    )
+    const guardedFieldsConfig = withDispatchGuards(fieldsTarget, fieldsConfig, fieldsCredGen)
+    await check(guardedFieldsConfig, signal, async () => {
       if (admissionPin?.invalidated) throw Error('connection_changed')
+      if (connections.credentialGeneration(fieldsTarget.id) !== fieldsCredGen) throw Error('connection_changed')
       const fresh = await connections.load(fieldsTarget, { allowHistoricalTarget: true })
+      if (admissionPin?.invalidated) throw Error('connection_changed')
+      if (connections.credentialGeneration(fieldsTarget.id) !== fieldsCredGen) throw Error('connection_changed')
       if (!sameModelConfig(fresh, fieldsConfig)) throw Error('connection_changed')
     })
 
     let reasoningConfig: ModelConfig | undefined
+    let reasoningCredGen: number | undefined
     if (reasoningTarget) {
       signal.throwIfAborted()
-      reasoningConfig = await loadAndPinConfig(reasoningTarget, 'reasoningConfig', 'reasoningFingerprint')
-      await check(withClaudeVerifySync(reasoningTarget, reasoningConfig), signal, async () => {
+      const loadedReasoning = await loadAndPinConfig(reasoningTarget, 'reasoningConfig', 'reasoningFingerprint')
+      reasoningConfig = loadedReasoning.config
+      reasoningCredGen = loadedReasoning.credGen
+      const guardedReasoningConfig = withDispatchGuards(reasoningTarget, reasoningConfig, reasoningCredGen)
+      await check(guardedReasoningConfig, signal, async () => {
         if (admissionPin?.invalidated) throw Error('connection_changed')
+        if (connections.credentialGeneration(reasoningTarget.id) !== reasoningCredGen) throw Error('connection_changed')
         const fresh = await connections.load(reasoningTarget, { allowHistoricalTarget: true })
+        if (admissionPin?.invalidated) throw Error('connection_changed')
+        if (connections.credentialGeneration(reasoningTarget.id) !== reasoningCredGen) throw Error('connection_changed')
         if (!sameModelConfig(fresh, reasoningConfig!)) throw Error('connection_changed')
       })
     }
@@ -349,20 +386,31 @@ function open(db: DatabaseSync, profile: string) {
       if (admissionPin?.invalidated) throw Error('connection_changed')
       const activeTarget = callRole === 'reasoning' && reasoningTarget ? reasoningTarget : fieldsTarget
       const activeConfig = callRole === 'reasoning' && reasoningConfig ? reasoningConfig : fieldsConfig
+      const activeCredGen = callRole === 'reasoning' && reasoningCredGen !== undefined ? reasoningCredGen : fieldsCredGen
+      if (connections.credentialGeneration(activeTarget.id) !== activeCredGen) throw Error('connection_changed')
       // Recheck the pinned credential & CLI runtime BEFORE worker records a possible remote call.
       const loaded = await connections.load(activeTarget, { allowHistoricalTarget: true })
+      if (admissionPin?.invalidated) throw Error('connection_changed')
+      if (connections.credentialGeneration(activeTarget.id) !== activeCredGen) throw Error('connection_changed')
       if (!sameModelConfig(loaded, activeConfig)) throw Error('connection_changed')
-      const current = withClaudeVerifySync(activeTarget, {
-        ...loaded,
-        ...(activeConfig.codexAccountPin ? { codexAccountPin: activeConfig.codexAccountPin } : {}),
-        ...(activeConfig.claudeAccountPin ? { claudeAccountPin: activeConfig.claudeAccountPin } : {}),
-      })
+      const current = withDispatchGuards(
+        activeTarget,
+        {
+          ...loaded,
+          ...(activeConfig.codexAccountPin ? { codexAccountPin: activeConfig.codexAccountPin } : {}),
+          ...(activeConfig.claudeAccountPin ? { claudeAccountPin: activeConfig.claudeAccountPin } : {}),
+        },
+        activeCredGen,
+      )
       if (current.providerId === 'codex-cli' && runtimeRoot) {
         await codexRuntime.ensureReady(signal)
       }
       return (request, abort) => boundComplete(current, request, abort, undefined, async () => {
         if (admissionPin?.invalidated) throw Error('connection_changed')
+        if (connections.credentialGeneration(activeTarget.id) !== activeCredGen) throw Error('connection_changed')
         const fresh = await connections.load(activeTarget, { allowHistoricalTarget: true })
+        if (admissionPin?.invalidated) throw Error('connection_changed')
+        if (connections.credentialGeneration(activeTarget.id) !== activeCredGen) throw Error('connection_changed')
         if (!sameModelConfig(fresh, current)) {
           throw Error('connection_changed')
         }
@@ -372,6 +420,7 @@ function open(db: DatabaseSync, profile: string) {
       onProgress: progress => engine.setLiveProgress(job.id, progress),
     })
   }, () => connections.getCodexAuthEpoch(), (t) => connections.snapshotConfig(t), () => connections.getClaudeAuthEpoch())
+  connections.onExternalCredentialChange(connectionId => engine.invalidateConnectionPins(connectionId))
   const codexAuth = createCodexAuthController(
     () => resolveCodexLease(shutdown.signal),
     shutdown.signal,

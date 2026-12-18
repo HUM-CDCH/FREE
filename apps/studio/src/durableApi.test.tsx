@@ -1377,4 +1377,60 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
     expect(body.catalogConcurrency).toBe(2)
     expect(fetchSpy).not.toHaveBeenCalled()
   })
+
+  it('P4R7-9: hides Reprocess completed values, clears stale selections, and submits empty reprocessValueIds when requiresCleanRestart is true', async () => {
+    setDefaultDurableApiForbidden(true)
+    const fetchSpy = vi.fn(async () => { throw new Error('unexpected_fetch') })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    const v1 = makeValue({ id: 'val-restored-1', recordId: 'rec-11111111' })
+    const selB = { ...makeState().selection, id: 'sel-restored-B', ordinal: 2 }
+    let currentState = makeState({ status: 'PAUSED', controlVersion: 5, pendingSelection: selB, requiresCleanRestart: false } as never)
+    const adoptSelection = vi.fn(async () => undefined)
+    const api = makeMockApi({
+      readHead: vi.fn(async () => currentState),
+      readValues: vi.fn(async () => makePage([v1])),
+      adoptSelection,
+    })
+    const reader = createDurableReader(makeAttempt({ executionStatus: 'PAUSED' }), api)
+
+    render(
+      <DurableApiProvider api={api}>
+        <DurableResults
+          attempt={makeAttempt({ executionStatus: 'PAUSED' })}
+          reader={reader}
+          drafts={createCellDrafts()}
+          document={null}
+          documentRevisionId="src-rev-1"
+          currentSchema={null}
+          sourceDocumentName="Restored.pdf"
+          onEvidence={() => {}}
+          selection={createSelectionChannel()}
+        />
+      </DurableApiProvider>,
+    )
+
+    // Initially selective reprocessing is offered; check a completed value.
+    const checkbox = await screen.findByRole('checkbox', { name: /title/i })
+    fireEvent.click(checkbox)
+    expect((checkbox as HTMLInputElement).checked).toBe(true)
+
+    // Backend reports requiresCleanRestart: true (e.g. restored archive replacing provider).
+    currentState = makeState({ status: 'PAUSED', controlVersion: 6, pendingSelection: selB, requiresCleanRestart: true } as never)
+    await act(async () => { await reader.refresh() })
+
+    expect(screen.queryByText(/Reprocess completed values/i)).not.toBeInTheDocument()
+    expect(screen.queryByRole('checkbox', { name: /title/i })).not.toBeInTheDocument()
+    expect(screen.getByText(/all records will be processed again/i)).toBeInTheDocument()
+
+    // Applying changes submits empty reprocessValueIds even though a checkbox was checked before clean-restart became active!
+    fireEvent.click(screen.getByRole('button', { name: 'Apply changes' }))
+    await waitFor(() => expect(adoptSelection).toHaveBeenCalledTimes(1))
+    expect(adoptSelection).toHaveBeenCalledWith('ext-1', expect.objectContaining({
+      selectionId: 'sel-restored-B',
+      reprocessValueIds: [],
+    }))
+    reader.dispose()
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
 })

@@ -190,4 +190,70 @@ describe('PUT /api/model-keys', () => {
     await expect(later.json()).resolves.toEqual({ accepted: [OWN] })
     expect(keys.read(ACCOUNT, connection(OWN))).toBe('sk-test-signed-in-again')
   })
+
+  it('P4R7-8 (server): an overlapping older removal handoff cannot erase a newer revisioned replacement cached by another tab', async () => {
+    const { configurations, keys } = fixture()
+    const REV_1 = '001766060000001:000000000000:orig'
+    const REV_2_REMOVE = '001766060000002:000000000000:rem'
+    const REV_3_REPLACE = '001766060000003:000000000000:rep'
+    const REV_4_REMOVE = '001766060000004:000000000000:rem2'
+
+    // Seed original credential at REV_1.
+    const initialPut = createPutModelKeys(ACCOUNT, { configurations, keys })
+    await initialPut(putRequest({ account: ACCOUNT, keys: { [OWN]: entry('sk-original') }, revisions: { [OWN]: REV_1 } }))
+    expect(keys.read(ACCOUNT, connection(OWN))).toBe('sk-original')
+
+    // 1. Tab A starts an older removal (REV_2_REMOVE) and pauses while awaiting account configuration read.
+    const tabAReading = Promise.withResolvers<void>()
+    const tabARelease = Promise.withResolvers<void>()
+    const slowConfigs = {
+      ...configurations,
+      read: async (accountId: string) => {
+        tabAReading.resolve()
+        await tabARelease.promise
+        return configurations.read(accountId)
+      },
+    }
+    const slowPut = createPutModelKeys(ACCOUNT, { configurations: slowConfigs, keys })
+    const tabAPending = slowPut(putRequest({
+      account: ACCOUNT,
+      keys: { [OWN]: null },
+      revisions: { [OWN]: REV_2_REMOVE },
+    }))
+    await tabAReading.promise
+
+    // 2. While Tab A's removal awaits config load, Tab B saves replacement at REV_3_REPLACE and completes!
+    const tabBRes = await initialPut(putRequest({
+      account: ACCOUNT,
+      keys: { [OWN]: entry('sk-tab-b-replacement') },
+      revisions: { [OWN]: REV_3_REPLACE },
+    }))
+    await expect(tabBRes.json()).resolves.toEqual({ accepted: [OWN] })
+    expect(keys.read(ACCOUNT, connection(OWN))).toBe('sk-tab-b-replacement')
+
+    // 3. Release Tab A's older REV_2_REMOVE request -> server MUST reject the stale removal and keep Tab B's replacement!
+    tabARelease.resolve()
+    const tabARes = await tabAPending
+    expect(tabARes.status).toBe(200)
+    await expect(tabARes.json()).resolves.toEqual({ accepted: [] })
+    expect(keys.read(ACCOUNT, connection(OWN))).toBe('sk-tab-b-replacement')
+
+    // 4. A genuinely newer removal (REV_4_REMOVE > REV_3_REPLACE) is accepted cleanly.
+    const newerRemove = await initialPut(putRequest({
+      account: ACCOUNT,
+      keys: { [OWN]: null },
+      revisions: { [OWN]: REV_4_REMOVE },
+    }))
+    await expect(newerRemove.json()).resolves.toEqual({ accepted: [OWN] })
+    expect(keys.read(ACCOUNT, connection(OWN))).toBeNull()
+
+    // 5. A stale older put (REV_1 < REV_4_REMOVE) cannot resurrect the deleted key!
+    const stalePut = await initialPut(putRequest({
+      account: ACCOUNT,
+      keys: { [OWN]: entry('sk-stale-resurrect') },
+      revisions: { [OWN]: REV_1 },
+    }))
+    await expect(stalePut.json()).resolves.toEqual({ accepted: [] })
+    expect(keys.read(ACCOUNT, connection(OWN))).toBeNull()
+  })
 })
