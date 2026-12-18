@@ -12,8 +12,8 @@ import { durableAdoptSchema, durableCommandSchema, durableCorrectionSchema, dura
 import type { CellEdit } from './table-cell-review.js'
 import { refuseIncompatibleGliformer } from './gliformer-compatibility.js'
 import {
-  cellDecision, DOCUMENT_HISTORY_LIMIT, feedbackCompatibility, fillsMissing, historyReading, historyRevisions,
-  projectReviewPage, reviewCandidate, reviewComplete, reviewFits, valueDecision, valueHistoryWindow,
+  cellDecision, committedVersion, DOCUMENT_HISTORY_LIMIT, feedbackCompatibility, fillsMissing, historyReading, historyRevisions,
+  projectReviewPage, reviewCandidate, reviewComplete, reviewFits, reviewPageWindow, type ReviewPageInput, valueDecision, valueHistoryWindow,
 } from './durable-review.js'
 import { isRetiredNativePlaceholder } from './value-disagreement.js'
 import type { ExtractionModelChoice } from './types.js'
@@ -562,7 +562,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         return { selectionId:input.selectionId,controlVersion:head.controlVersion+1 }
       },true)
     },
-    page(id: string, input: { snapshotVersion?: number; assessmentVersion?: number; feedbackVersion?: number; offset?: number; limit?: number; valueId?: string } = {}) {
+    page(id: string, input: ReviewPageInput = {}) {
       return owned(id,async (client,head) => {
         const snapshotVersion = input.snapshotVersion ?? head.snapshotVersion
         const snapshot = (await client.query(`SELECT s.*,i."schemaRevisionId" FROM extraction_runtime.snapshot s
@@ -571,18 +571,18 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         if (!snapshot && snapshotVersion !== 0) throw new DurableNotFound('That saved result snapshot is unavailable.')
         const latestFeedback = (await client.query('SELECT version FROM extraction_runtime."feedbackHead" WHERE id=$1', [head.projectId])).rows[0].version
         const feedbackVersion = input.feedbackVersion ?? latestFeedback
-        if (!Number.isInteger(snapshotVersion) || snapshotVersion < 0 || snapshotVersion > head.snapshotVersion ||
-          !Number.isInteger(feedbackVersion) || feedbackVersion < 0 || feedbackVersion > latestFeedback)
+        if (!committedVersion(snapshotVersion, head.snapshotVersion) || !committedVersion(feedbackVersion, latestFeedback))
           throw new DurableInvalid('Choose a committed result and review snapshot.')
         const latest = (await currentAssessment(client,id,snapshotVersion)).assessmentVersion
         const assessmentVersion = input.assessmentVersion ?? latest
-        if (!Number.isInteger(assessmentVersion) || assessmentVersion<0 || assessmentVersion>latest)
+        if (!committedVersion(assessmentVersion, latest))
           throw new DurableInvalid('Choose a published assessment of this result snapshot.')
         const corrections = await cutCorrections(client,id,snapshotVersion,feedbackVersion)
         const correctionsByValue = new Map(corrections.map(correction=>[correction.valueId,correction]))
         const allValues = snapshot ? durableValueSchema.array().parse(snapshot.values).filter(value => !isRetiredNativePlaceholder(value)) : []
-        const offset = input.offset ?? 0, limit = Math.min(input.limit ?? 100,500)
-        if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1) throw new DurableInvalid('Invalid result page.')
+        const window = reviewPageWindow(input)
+        if (!window) throw new DurableInvalid('Invalid result page.')
+        const { offset, limit } = window
         const finalization = (await client.query(`SELECT id,"snapshotVersion","feedbackVersion","createdAt" FROM extraction_runtime.finalization
           WHERE "extractionId"=$1 AND "snapshotVersion"=$2 AND "feedbackVersion"=$3`, [id,snapshotVersion,feedbackVersion])).rows[0] ?? null
         // The latest review of this snapshot named at or before this cut: the Decision Version is the Project's, so a later
@@ -739,7 +739,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
     finalize(id: string, input: {snapshotVersion:number;feedbackVersion:number}) { return owned(id,async(client,head)=> {
       const snapshot=(await client.query('SELECT values FROM extraction_runtime.snapshot WHERE "extractionId"=$1 AND version=$2',[id,input.snapshotVersion])).rows[0]
       const feedback=(await client.query('SELECT version FROM extraction_runtime."feedbackHead" WHERE id=$1',[head.projectId])).rows[0]
-      if(!snapshot || !Number.isInteger(input.feedbackVersion) || input.feedbackVersion<0 || input.feedbackVersion>feedback.version) throw new DurableInvalid('Choose a committed review snapshot.')
+      if(!snapshot || !committedVersion(input.feedbackVersion, feedback.version)) throw new DurableInvalid('Choose a committed review snapshot.')
       const decisions=await cutDecisions(client,id,input.snapshotVersion,input.feedbackVersion)
       const byValue = new Map(decisions.map(correction => [correction.valueId, correction]))
       if (!reviewComplete(durableValueSchema.array().parse(snapshot.values), value => ({ correction: byValue.get(value.id) ?? null })))

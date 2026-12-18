@@ -12,6 +12,7 @@ import {
 import { isRecord, parseSavedSchemaDefinition, type RecordScope, type SchemaNode } from 'extraction/schema'
 import {
   cellDecision,
+  committedVersion,
   DOCUMENT_HISTORY_LIMIT,
   feedbackCompatibility,
   fillsMissing,
@@ -20,6 +21,8 @@ import {
   projectReviewPage,
   reviewComplete,
   reviewFits as candidateFits,
+  reviewPageWindow,
+  type ReviewPageInput,
   valueDecision,
   valueHistoryWindow,
 } from 'extraction/durable-review'
@@ -387,7 +390,7 @@ export class DurableStore {
     } catch {
       return null
     }
-    if (!Number.isInteger(snapshotVersion) || snapshotVersion < 1 || snapshotVersion > head.version) return null
+    if (!committedVersion(snapshotVersion, head.version, 1)) return null
     const { values } = this.snapshotValues(id, snapshotVersion)
     const value = values.find(v => v.id === valueId)
     return value ? { head, value } : null
@@ -554,14 +557,7 @@ export class DurableStore {
 
   page(
     id: string,
-    input: {
-      snapshotVersion?: number
-      assessmentVersion?: number
-      feedbackVersion?: number
-      offset?: number
-      limit?: number
-      valueId?: string
-    } = {},
+    input: ReviewPageInput = {},
     options?: { unbounded?: boolean },
   ) {
     let head: Job
@@ -574,23 +570,15 @@ export class DurableStore {
     const latestFeedback = this.projectFeedbackVersion(head.inputs.projectId)
     const feedbackVersion = input.feedbackVersion ?? latestFeedback
     if (
-      !Number.isInteger(snapshotVersion) ||
-      snapshotVersion < 0 ||
-      snapshotVersion > head.version ||
-      !Number.isInteger(feedbackVersion) ||
-      feedbackVersion < 0 ||
-      feedbackVersion > latestFeedback ||
-      (input.assessmentVersion !== undefined && input.assessmentVersion !== 0 && input.assessmentVersion !== 1)
+      !committedVersion(snapshotVersion, head.version) ||
+      !committedVersion(feedbackVersion, latestFeedback) ||
+      (input.assessmentVersion !== undefined && !committedVersion(input.assessmentVersion, 1))
     ) {
       throw Error('invalid_request')
     }
-    const offset = input.offset ?? 0
-    const limit = options?.unbounded
-      ? Math.max(1, input.limit ?? Number.MAX_SAFE_INTEGER)
-      : Math.min(input.limit ?? 100, 500)
-    if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1) {
-      throw Error('invalid_request')
-    }
+    const window = reviewPageWindow(input, options)
+    if (!window) throw Error('invalid_request')
+    const { offset, limit } = window
 
     const { values: allValues, coverage, reviewChecks } = this.snapshotValues(id, snapshotVersion)
     const assessmentVersion = input.assessmentVersion ?? (reviewChecks ? 1 : 0)
@@ -843,12 +831,8 @@ export class DurableStore {
       }
       const latestFeedback = this.projectFeedbackVersion(head.inputs.projectId)
       if (
-        !Number.isInteger(input.snapshotVersion) ||
-        input.snapshotVersion < 1 ||
-        input.snapshotVersion > head.version ||
-        !Number.isInteger(input.feedbackVersion) ||
-        input.feedbackVersion < 0 ||
-        input.feedbackVersion > latestFeedback
+        !committedVersion(input.snapshotVersion, head.version, 1) ||
+        !committedVersion(input.feedbackVersion, latestFeedback)
       ) {
         throw Error('invalid_request')
       }

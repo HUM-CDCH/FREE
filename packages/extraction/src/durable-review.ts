@@ -9,6 +9,30 @@ import { isRetiredNativePlaceholder } from './value-disagreement.js'
 
 export const DOCUMENT_HISTORY_LIMIT = 100
 
+export type ReviewPageInput = {
+  snapshotVersion?: number
+  assessmentVersion?: number
+  feedbackVersion?: number
+  offset?: number
+  limit?: number
+  valueId?: string
+}
+
+/** Version zero is the initial cut. Finalization requires a published result. */
+export function committedVersion(version: number, latest: number, minimum: 0 | 1 = 0): boolean {
+  return Number.isInteger(version) && version >= minimum && version <= latest
+}
+
+/** Only an internal whole-snapshot read may bypass pagination. Never take that flag from the request. */
+export function reviewPageWindow(input: ReviewPageInput, options?: { unbounded?: boolean }) {
+  const offset = input.offset ?? 0
+  const limit = options?.unbounded
+    ? Math.max(1, input.limit ?? Number.MAX_SAFE_INTEGER)
+    : Math.min(input.limit ?? 100, 500)
+  if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1) return null
+  return { offset, limit }
+}
+
 /** Absent fields can be filled by an edit and set back by undo. */
 export const fillsMissing = (action: string | undefined) => action === 'EDITED' || action === 'PENDING'
 

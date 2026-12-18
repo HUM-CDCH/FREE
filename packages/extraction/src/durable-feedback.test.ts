@@ -6,8 +6,8 @@ import sourceFixture from '../../../apps/studio/src/assets/parsed_document.v2.js
 import { decodeParsedDocument } from './parsed-document.js'
 import { durableCellApprovalSchema, durableCorrectionSchema, durableValueSchema, type DurableValue } from './durable-contract.js'
 import {
-  cellDecision, feedbackCompatibility, historyReading, historyRevisions, projectReviewPage,
-  reviewCandidate, reviewComplete, valueDecision, valueHistoryWindow,
+  cellDecision, committedVersion, feedbackCompatibility, historyReading, historyRevisions, projectReviewPage,
+  reviewCandidate, reviewComplete, reviewPageWindow, valueDecision, valueHistoryWindow,
 } from './durable-review.js'
 
 const text: SchemaNode = { id:'field-1', name:'title', type:'string', description:'A work title' }
@@ -213,4 +213,23 @@ test('history follows published and current revisions only, while feedback check
 test('recordIdentity is a catalog discovery property and does not change fieldMeaning', () => {
   const plain: SchemaNode = { id: 'rid', name: 'record_id', type: 'verbatim-string', description: 'Unique identifier.' }
   assert.equal(fieldMeaning({ ...plain, recordIdentity: true }), fieldMeaning(plain))
+})
+
+test('review readers accept committed cuts, including zero, and only finalize published snapshots', () => {
+  assert.ok(committedVersion(0, 0))
+  assert.ok(!committedVersion(0, 1, 1))
+  assert.ok(committedVersion(1, 2, 1))
+  assert.ok(committedVersion(2, 2))
+  for (const invalid of [-1, 0.1, 3, Infinity, NaN]) assert.ok(!committedVersion(invalid, 2))
+})
+
+test('public review windows stay bounded even when the client requests an internal full read', () => {
+  assert.deepEqual(reviewPageWindow({}), { offset: 0, limit: 100 })
+  const request = { offset: 12, limit: 600, unbounded: true }
+  assert.deepEqual(reviewPageWindow(request), { offset: 12, limit: 500 })
+  assert.deepEqual(reviewPageWindow(request, { unbounded: true }), { offset: 12, limit: 600 })
+  assert.deepEqual(reviewPageWindow({}, { unbounded: true }), { offset: 0, limit: Number.MAX_SAFE_INTEGER })
+  for (const invalid of [{ offset: -1 }, { offset: 0.1 }, { limit: 0 }, { limit: 1.5 }, { limit: NaN }]) {
+    assert.equal(reviewPageWindow(invalid), null)
+  }
 })
