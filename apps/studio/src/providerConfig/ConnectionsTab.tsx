@@ -1,7 +1,6 @@
-import { type KeyboardEvent, type RefObject, useId, useLayoutEffect, useRef, useState } from 'react'
+import { type KeyboardEvent, type ReactNode, type RefObject, useId, useLayoutEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import type { DeploymentModels, ModelConfig, ModelConnection, ProviderDescriptor, ProviderKind } from '../../shared/modelConfig.contract'
-import { modelKeyFor } from '../modelKeys/modelKeyStore'
 import { Button } from '../ui'
 import { ProbeDot, ProbeStatusLine } from './ProbeStatus'
 import { probeCatalog, probeText, type ProbeView } from './useProbeLifecycle'
@@ -10,7 +9,7 @@ import { SettingsViews } from './SettingsViews'
 import { ConnectionField, FIELD_CLASS } from './ConnectionField'
 
 type Props = {
-  accountId: string
+  accountId?: string
   draft: ModelConfig
   deployment: DeploymentModels
   providers: readonly ProviderDescriptor[]
@@ -21,10 +20,28 @@ type Props = {
   onReplacing: (id: string, replacing: boolean) => void
   selected: ModelConnection | null
   onSelect: (id: string) => void
+  keyPersistence?: 'browser' | 'keychain'
+  renderProviderRuntime?: (provider: ProviderKind, connection?: ModelConnection) => ReactNode
+  allowCliConnections?: boolean
+  onCheckConnection?: (connection: ModelConnection) => void
 }
 
 /** Every connection a route may name, the deployment's first, and the selected one's details. */
-export function ConnectionsTab({ accountId, draft, deployment, providers, probes, editor, replacing, onReplacing, selected, onSelect }: Props) {
+export function ConnectionsTab({
+  draft,
+  deployment,
+  providers,
+  probes,
+  editor,
+  replacing,
+  onReplacing,
+  selected,
+  onSelect,
+  keyPersistence = 'browser',
+  renderProviderRuntime,
+  allowCliConnections = false,
+  onCheckConnection,
+}: Props) {
   const deployed = (connection: ModelConnection) => deployment.connections.some(({ id }) => id === connection.id)
   const aside = useRef<HTMLElement>(null)
   const detailHeading = useRef<HTMLHeadingElement>(null)
@@ -93,17 +110,24 @@ export function ConnectionsTab({ accountId, draft, deployment, providers, probes
         ))}
         </SettingsViews>
         </div>
-        <AddConnectionMenu providers={providers.filter(({ transport }) => transport !== 'cli')} onAdd={add} />
+        <AddConnectionMenu
+          providers={allowCliConnections ? providers : providers.filter(({ transport }) => transport !== 'cli')}
+          onAdd={add}
+        />
       </aside>
       <section aria-label="Connection details" className="configuration-view min-w-0 p-3 sm:p-4">
         {!selected ? (
           <p className="text-[12px] text-ink-muted">No connections yet. Add one to choose a model from your own account or server.</p>
         ) : deployed(selected) ? (
-          <DeploymentConnection connection={selected} probe={probes[selected.id]} headingRef={detailHeading} />
+          <DeploymentConnection
+            connection={selected}
+            probe={probes[selected.id]}
+            headingRef={detailHeading}
+            renderProviderRuntime={renderProviderRuntime}
+          />
         ) : (
           <ConnectionForm
             key={selected.id}
-            accountId={accountId}
             connection={selected}
             provider={editor.descriptor(selected)}
             probe={probes[selected.id]}
@@ -112,6 +136,9 @@ export function ConnectionsTab({ accountId, draft, deployment, providers, probes
             onReplacing={(on) => onReplacing(selected.id, on)}
             headingRef={detailHeading}
             onDelete={() => remove(selected.id)}
+            keyPersistence={keyPersistence}
+            renderProviderRuntime={renderProviderRuntime}
+            onCheckConnection={onCheckConnection}
           />
         )}
       </section>
@@ -133,12 +160,15 @@ function DeploymentConnection({
   connection,
   probe,
   headingRef,
+  renderProviderRuntime,
 }: {
   connection: ModelConnection
   probe: ProbeView | undefined
   headingRef: RefObject<HTMLHeadingElement | null>
+  renderProviderRuntime?: (provider: ProviderKind, connection?: ModelConnection) => ReactNode
 }) {
   const models = probeCatalog(probe)
+  const runtimeSlot = renderProviderRuntime?.(connection.provider, connection)
   return (
     <div className="flex flex-col gap-2">
       <h3 ref={headingRef} tabIndex={-1} className="text-[14px] font-bold text-ink [overflow-wrap:anywhere]">{connection.name}</h3>
@@ -149,6 +179,7 @@ function DeploymentConnection({
         <p className="font-mono text-[11.5px] break-all text-ink-faint">{connection.baseUrl}</p>
       )}
       <ProbeStatusLine probe={probe} />
+      {runtimeSlot}
       {models.length > 0 && (
         <ul aria-label="Models" className="mt-1 flex flex-col gap-0.5 font-mono text-[12px] break-all text-ink">
           {models.map(({ id }) => <li key={id}>{id}</li>)}
@@ -160,7 +191,6 @@ function DeploymentConnection({
 
 /** One of the researcher's connections. Its provider is fixed once added: another provider is another connection. */
 function ConnectionForm({
-  accountId,
   connection,
   provider,
   probe,
@@ -169,8 +199,10 @@ function ConnectionForm({
   onReplacing,
   headingRef,
   onDelete,
+  keyPersistence,
+  renderProviderRuntime,
+  onCheckConnection,
 }: {
-  accountId: string
   connection: ModelConnection
   provider: ProviderDescriptor | undefined
   probe: ProbeView | undefined
@@ -179,13 +211,27 @@ function ConnectionForm({
   onReplacing: (replacing: boolean) => void
   headingRef: RefObject<HTMLHeadingElement | null>
   onDelete: () => void
+  keyPersistence: 'browser' | 'keychain'
+  renderProviderRuntime?: (provider: ProviderKind, connection?: ModelConnection) => ReactNode
+  onCheckConnection?: (connection: ModelConnection) => void
 }) {
+  const baseUrlIssueId = useId()
+  const baseUrlIssue = editor.baseUrlIssues[connection.id]
+  const runtimeSlot = renderProviderRuntime?.(connection.provider, connection)
+  const isCli = provider?.transport === 'cli'
+  const canCheckNow =
+    Boolean(onCheckConnection) &&
+    probe?.phase !== 'checking' &&
+    Boolean(connection.name.trim()) &&
+    !baseUrlIssue &&
+    !editor.keyIssues[connection.id] &&
+    editor.credentialFor(connection) !== undefined
   return (
     <div className="flex flex-col gap-2">
       <h3 ref={headingRef} tabIndex={-1} className="text-[14px] font-bold text-ink">
         {provider?.label ?? connection.provider} connection
       </h3>
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+      <div className={`grid grid-cols-1 gap-2.5 ${isCli ? '' : 'sm:grid-cols-2'}`}>
         <ConnectionField label="Name">
           <input
             value={connection.name}
@@ -193,18 +239,49 @@ function ConnectionForm({
             className={FIELD_CLASS}
           />
         </ConnectionField>
-        <ConnectionField label="Base URL">
-          <input
-            value={connection.baseUrl ?? ''}
-            onChange={(event) => editor.updateConnection(connection.id, { baseUrl: event.target.value })}
-            spellCheck={false}
-            className={`font-mono ${FIELD_CLASS}`}
-          />
-        </ConnectionField>
+        {!isCli && (
+          <ConnectionField label="Base URL">
+            <input
+              value={connection.baseUrl ?? ''}
+              onChange={(event) => editor.updateConnection(connection.id, { baseUrl: event.target.value })}
+              spellCheck={false}
+              aria-invalid={baseUrlIssue ? true : undefined}
+              aria-describedby={baseUrlIssue ? baseUrlIssueId : undefined}
+              className={`font-mono ${FIELD_CLASS}`}
+            />
+            {baseUrlIssue && (
+              <p id={baseUrlIssueId} className="mt-1 text-[11.5px] text-danger [overflow-wrap:anywhere]">
+                {baseUrlIssue}
+              </p>
+            )}
+          </ConnectionField>
+        )}
       </div>
-      <KeyLine accountId={accountId} connection={connection} provider={provider} editor={editor} replacing={replacing} onReplacing={onReplacing} />
+      {!isCli && (
+        <KeyLine
+          connection={connection}
+          provider={provider}
+          editor={editor}
+          replacing={replacing}
+          onReplacing={onReplacing}
+          keyPersistence={keyPersistence}
+        />
+      )}
+      {runtimeSlot}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <ProbeStatusLine probe={probe} />
+        <div className="flex flex-wrap items-center gap-2">
+          <ProbeStatusLine probe={probe} />
+          {onCheckConnection && (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={!canCheckNow}
+              onClick={() => onCheckConnection(connection)}
+            >
+              Check connection
+            </Button>
+          )}
+        </div>
         <Button variant="secondary" size="sm" className="text-danger" onClick={onDelete}>
           Delete connection
         </Button>
@@ -214,23 +291,23 @@ function ConnectionForm({
 }
 
 /**
- * The key is one line: saved in this browser (Replace, Remove), or an input. The input is masked text, not a
+ * The key is one line: saved (Replace, Remove), or an input. The input is masked text, not a
  * password field, so the browser's password manager keeps no other copy of the key.
  */
 function KeyLine({
-  accountId,
   connection,
   provider,
   editor,
   replacing,
   onReplacing,
+  keyPersistence,
 }: {
-  accountId: string
   connection: ModelConnection
   provider: ProviderDescriptor | undefined
   editor: ProviderConfigDraft
   replacing: boolean
   onReplacing: (replacing: boolean) => void
+  keyPersistence: 'browser' | 'keychain'
 }) {
   const inputId = useId()
   const issueId = useId()
@@ -239,8 +316,9 @@ function KeyLine({
   const edit = editor.keyEdits[connection.id]
   const typed = typeof edit === 'string' ? edit : ''
   const issue = editor.keyIssues[connection.id]
-  const keySaved = edit === undefined && connection.hasKey && modelKeyFor(accountId, connection) !== null
+  const keySaved = edit === undefined && connection.hasKey && editor.hasStoredKey(connection)
   const optional = provider?.authentication !== 'managed'
+  const rememberInKeychain = editor.keyRemember[connection.id] ?? false
   /** Every key action swaps the pressed control for another; focus follows to the one that replaced it. */
   const then = (update: () => void, next: RefObject<HTMLElement | null>) => {
     flushSync(update)
@@ -248,9 +326,15 @@ function KeyLine({
   }
 
   if (keySaved && !replacing) {
+    const savedLabel =
+      keyPersistence === 'keychain'
+        ? editor.storedKeyCredential(connection) === 'session'
+          ? 'Key active for this session'
+          : 'Key saved in system keychain'
+        : 'Key saved in this browser'
     return (
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[12px] text-ink">Key saved in this browser</span>
+        <span className="text-[12px] text-ink">{savedLabel}</span>
         <div className="flex gap-2">
           <Button ref={replaceButton} variant="secondary" size="sm" onClick={() => then(() => onReplacing(true), input)}>
             Replace
@@ -301,6 +385,20 @@ function KeyLine({
           </Button>
         )}
       </div>
+      {keyPersistence === 'keychain' && (connection.hasKey || typed !== '') && (
+        <div className="mt-1 space-y-0.5">
+          <label className="flex cursor-pointer items-center gap-2 text-[11.5px] text-ink-muted">
+            <input
+              type="checkbox"
+              className="accent-accent"
+              checked={rememberInKeychain}
+              onChange={(event) => editor.setKeyRemember(connection.id, event.target.checked)}
+            />
+            Remember key in OS keychain
+          </label>
+          <p className="m-0 text-[11px] text-ink-faint">By default, the key stays in memory for this session only.</p>
+        </div>
+      )}
       {issue && <p id={issueId} className="text-[11.5px] text-danger [overflow-wrap:anywhere]">{issue}</p>}
     </div>
   )
@@ -406,7 +504,13 @@ function AddConnectionMenu({ providers, onAdd }: { providers: readonly ProviderD
                 className="flex w-full items-baseline justify-between gap-3 px-3 py-1.5 text-left hover:bg-surface-muted focus-visible:bg-surface-muted"
               >
                 <b className="text-[12.5px] font-semibold text-ink">{provider.label}</b>
-                <span className="text-[10.5px] text-ink-faint">{provider.authentication === 'managed' ? 'Hosted API · needs a key' : 'Your own server'}</span>
+                <span className="text-[10.5px] text-ink-faint">
+                  {provider.transport === 'cli'
+                    ? 'Local CLI login'
+                    : provider.authentication === 'managed'
+                      ? 'Hosted API · needs a key'
+                      : 'Your own server'}
+                </span>
               </button>
             </li>
           ))}

@@ -1,9 +1,32 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { BATCH_EXTRACTION_SELECTION_LIMIT } from 'extraction/batch'
+import {
+  activeSettings,
+  canonicalExtractionSettings,
+  extractionSettingsIssues,
+  extractionSettingsSchema,
+  type ExtractionSettings,
+} from 'extraction/extraction-method'
 import { isRecord, recordScopeSchema } from 'extraction/schema'
 import type { ParsedDocument } from 'extraction/parsed-document'
+import {
+  extractionModelListingSchema,
+  type ExtractionModelListing,
+} from '../../studio/shared/extraction.contract.ts'
+import {
+  ingestionModelListingSchema,
+  modelConfigSchema,
+  modelConnectionSchema,
+  modelKeySchema,
+  probeResultSchema,
+  routeSchema,
+  type IngestionModelListing,
+  type ModelConfig as StudioModelConfig,
+  type ModelConnection,
+  type Route,
+} from '../../studio/shared/modelConfig.contract.ts'
 import { CHAT_OFFER_LIMIT, chatHistorySchema, chatViewSchema } from '../../studio/shared/schemaChat.contract.ts'
 import { extractionSchemaNameLimit } from '../../studio/shared/schemaRevision.contract.ts'
 import { MAX_NAMED_INGESTIONS } from '../../studio/shared/sourceDocumentIngestion.contract.ts'
@@ -16,8 +39,25 @@ import { renderDurable, type DurableExportFixed, type ExportChoices } from './ex
 import { directory } from './directory.ts'
 import { preferencesDdl } from './archive.ts'
 import type { CodexRuntimeManager } from './codex-runtime.ts'
-import { containsAuthUrl, httpBaseUrl, pinnedTarget, sameModelConfig, type Connections, type ModelConfig, type Spec, type Target } from './connections.ts'
-import type { Engine, Request } from './engine.ts'
+import {
+  DESKTOP_PROVIDERS,
+  connectionDestination,
+  containsAuthUrl,
+  httpBaseUrl,
+  isCliProvider,
+  isValidModelId,
+  pinnedTarget,
+  providerKindSchema,
+  resolveModelLimits,
+  sameModelConfig,
+  type Connections,
+  type ModelConfig,
+  type ProviderKind,
+  type RouteRole,
+  type Spec,
+  type Target,
+} from './connections.ts'
+import { supportedOptions, type Engine, type Request } from './engine.ts'
 import { IngestionQueue, MAX_QUEUED_INGESTIONS_PER_CALL } from './ingestion.ts'
 import { displayName, normalizeSourceLayout, type Library, type Source } from './library.ts'
 import { OCR_MODELS, type OcrModel } from './models.ts'
@@ -33,7 +73,18 @@ import type { Job, Queue } from './queue.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
 import { SchemaAssistant, type CorrectableValue, type CorrectionPin, type EditPin, type ExtractPin, type GeneratePin, type LoadedCorrectableValue } from './schema-assistant.ts'
 import { SchemaImportError, previewWorkbookBase64 } from './schema-import.ts'
-import { listHttpModels, type BeforeRetry, type CodexAuthController, type CodexCatalogResult, type complete } from './transport.ts'
+import {
+  CLAUDE_STATIC_MODELS,
+  checkClaudeAuthStatus,
+  listHttpModels,
+  probeProviderConnection,
+  type BeforeRetry,
+  type ClaudeAuthStatus,
+  type ClaudeExecutableInput,
+  type CodexAuthController,
+  type CodexCatalogResult,
+  type complete,
+} from './transport.ts'
 
 const uuid = z.uuid(), version = z.int().positive(), revision = z.int().nonnegative()
 const empty = z.strictObject({}), byId = z.strictObject({ id: uuid })
@@ -71,7 +122,7 @@ const summary = z.object({
   inputs: z.object({
     sourceName: z.string().transform(displayName), sourceRevisionId: uuid, schemaRevisionId: uuid,
     selectionId: uuid, strategy: z.enum(['ARTICLE', 'CATALOG']), mode: z.enum(['single', 'batch', 'sample']),
-    target: pinnedTarget.strip(), incompletePages: z.array(version), batchId: uuid.optional(),
+    target: pinnedTarget.strip(), reasoningTarget: pinnedTarget.strip().optional(), incompletePages: z.array(version), batchId: uuid.optional(),
     catalogConcurrency: z.int().positive().optional(), startPage: version.nullish(),
   }),
 })
@@ -175,10 +226,37 @@ const previewSchemaImportParams = z.strictObject({
   headerRow: z.number().int(),
 })
 const listModelsParams = z.strictObject({
-  providerId: z.enum(['openai', 'openai-compatible', 'codex-cli']),
-  baseUrl: z.string().max(2048).optional(),
+  providerId: providerKindSchema,
+  baseUrl: z.string().max(2048).nullish(),
   connectionId: uuid.optional(),
   apiKey: z.string().max(4096).optional(),
+})
+const providerConfigProbeParams = z.strictObject({
+  connection: modelConnectionSchema,
+  typedKey: z.string().max(8192).optional(),
+  useStoredKey: z.boolean().optional(),
+})
+const providerConfigApplyParams = z.strictObject({
+  config: modelConfigSchema,
+  keys: z
+    .array(
+      z.strictObject({
+        connectionId: uuid,
+        key: z.string().min(1).max(4096),
+        remember: z.boolean().optional(),
+      }),
+    )
+    .max(200)
+    .default([]),
+  removedKeys: z.array(uuid).max(200).default([]),
+  ocrModel: ocrModelSchema.nullish(),
+  extractionRoutes: z
+    .strictObject({
+      fields: routeSchema.nullable().optional(),
+      reasoning: routeSchema.nullable().optional(),
+    })
+    .optional(),
+  probeRoutes: z.boolean().optional(),
 })
 const appendProjectChatItemParams = z.strictObject({
   id: uuid.optional(),
@@ -205,6 +283,7 @@ const durableCommandParams = z.strictObject({
   action: z.enum(['pause', 'resume', 'stop', 'retry', 'editing', 'discard']),
   confirmedUnknown: z.boolean().optional(),
   target: pinnedTarget.optional(),
+  reasoningTarget: pinnedTarget.optional(),
   confirmedOriginalTarget: z.boolean().optional(),
 })
 const durableSaveSelectionParams = z.strictObject({
@@ -213,6 +292,7 @@ const durableSaveSelectionParams = z.strictObject({
   schemaRevisionId: uuid,
   method: z.unknown().optional(),
   target: z.union([pinnedTarget, uuid]).optional(),
+  reasoningTarget: z.union([pinnedTarget, uuid]).optional(),
   startPage: version.nullish(),
   catalogConcurrency: z.int().min(1).max(4).optional(),
 })
@@ -317,6 +397,7 @@ const openBatchExtractionParams = z.strictObject({
   startPage: version.nullish(),
   catalogConcurrency: z.int().min(1).max(4).optional(),
   target: pinnedTarget,
+  reasoningTarget: pinnedTarget.optional(),
   extractToken: uuid.optional(),
 })
 const estimateBatchExtractionParams = z.strictObject({
@@ -454,6 +535,8 @@ export class Workspace {
     }
   >()
   private lastCodexAuthState: string | null = null
+  private lastClaudeAccountFingerprint: string | null = null
+  private readonly hashedExtractionKeys = new Map<string, Route>()
   private readonly cancellable = new Set<Promise<unknown>>()
   private readonly pending = new Set<Promise<unknown>>()
   private closing = false
@@ -477,6 +560,7 @@ export class Workspace {
     private readonly httpModels: typeof listHttpModels = listHttpModels,
     private readonly operationTimeoutMs = OPERATION_TIMEOUT_MS,
     private readonly projectParsedDocument?: (source: Source) => { document: unknown; markdown: string },
+    private readonly claudeExecutable?: ClaudeExecutableInput,
   ) {
     this.definitions = new DefinitionStore(q)
     this.chat = new ProjectChatStore(q, (text) => this.containsSensitiveSync(text))
@@ -535,6 +619,7 @@ export class Workspace {
       loadConnection: (target) => this.connections.load(target),
       snapshotConnection: (target) => this.connections.snapshotConfig(target),
       getCodexAuthEpoch: () => this.connections.getCodexAuthEpoch(),
+      getClaudeAuthEpoch: () => this.connections.getClaudeAuthEpoch(),
       containsActiveSecret: (text) => this.containsSensitiveAsync(text),
       containsAnySecretIn: (texts) => this.containsSensitiveInAsync(texts),
       mintCorrectionToken: (pin) => this.mintCorrectionPin(pin),
@@ -931,13 +1016,165 @@ export class Workspace {
       !!this.q.db.prepare("SELECT 1 FROM job WHERE state IN ('running','queued') LIMIT 1").get()
   }
 
+  private encodeExtractionModelKey(connectionId: string, modelId: string): string {
+    const direct = `${connectionId}:${modelId}`
+    if (direct.length <= 128) return direct
+    const digest = createHash('sha256').update(modelId).digest('hex').slice(0, 24)
+    const hashed = `${connectionId}#${digest}`
+    this.hashedExtractionKeys.set(hashed, { connectionId, modelId })
+    return hashed
+  }
+
+  private decodeExtractionModelKey(rawKey: string | undefined): Route | null {
+    if (!rawKey) return null
+    const cached = this.hashedExtractionKeys.get(rawKey)
+    if (cached) return cached
+    const m = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i.exec(rawKey)
+    if (m) return { connectionId: m[1]!.toLowerCase(), modelId: m[2]! }
+    return null
+  }
+
+  private readExtractionSettings(): ExtractionSettings {
+    const row = this.q.db.prepare("SELECT value FROM preference WHERE key='extractionSettings'").get()
+    if (!row) return {}
+    try {
+      const parsed = extractionSettingsSchema.safeParse(JSON.parse(String(row.value)))
+      if (parsed.success && extractionSettingsIssues(parsed.data).length === 0) {
+        return canonicalExtractionSettings(parsed.data)
+      }
+    } catch { /* ignore malformed */ }
+    return {}
+  }
+
+  private buildIngestionListing(inventory: ComponentInventory[]): IngestionModelListing {
+    const suryaInstalled = inventory.some(item => item.kind === 'surya' && item.installed)
+    const graniteInstalled = inventory.some(item => item.kind === 'ocr' && item.installed)
+    const layoutInstalled = inventory.some(item => item.kind === 'layout' && item.installed)
+    return ingestionModelListingSchema.parse({
+      defaults: { ocr: 'surya', layout: 'heron_101' },
+      models: {
+        ocr: [
+          { key: 'surya', label: 'Surya 2', serving: suryaInstalled },
+          { key: 'granite_docling_v2_2b', label: 'Granite Docling v2 2B', serving: graniteInstalled },
+        ],
+        layout: [
+          { key: 'heron_101', label: 'Heron-101', serving: layoutInstalled },
+        ],
+      },
+    })
+  }
+
+  private buildStudioModelConfig(inventory: ComponentInventory[]): {
+    config: StudioModelConfig
+    extractionListing: ExtractionModelListing | null
+    ingestionListing: IngestionModelListing
+    keyStates: Record<string, { hasKey: boolean; credential: 'none' | 'session' | 'remembered'; provider: ProviderKind; baseUrl: string | null }>
+    ocrModel: OcrModel
+    extractionRoutes: { fields: Route | null; reasoning: Route | null }
+  } {
+    const connRecords = this.connections.listConnections().filter(c => c.state === 'active')
+    const rawKeyStates = this.connections.keyStates(connRecords)
+    const keyStates: Record<string, { hasKey: boolean; credential: 'none' | 'session' | 'remembered'; provider: ProviderKind; baseUrl: string | null }> = {}
+    const studioConnections: ModelConnection[] = connRecords.map(c => {
+      const baseUrl = isCliProvider(c.provider) ? null : c.baseUrl
+      const ks = rawKeyStates[c.id] ?? { hasKey: false, credential: 'none' as const }
+      keyStates[c.id] = {
+        hasKey: ks.hasKey,
+        credential: ks.credential,
+        provider: c.provider,
+        baseUrl,
+      }
+      return {
+        id: c.id,
+        name: c.name,
+        provider: c.provider,
+        baseUrl,
+        hasKey: c.credential !== 'none',
+      }
+    })
+    const routes = this.connections.listRoutes()
+    const toRoute = (r: { connectionId: string; modelId: string } | null): Route | null =>
+      r ? { connectionId: r.connectionId, modelId: r.modelId } : null
+
+    const fieldsRoute = toRoute(routes.fields)
+    const reasoningRoute = toRoute(routes.reasoning)
+    const fieldsKey = fieldsRoute ? this.encodeExtractionModelKey(fieldsRoute.connectionId, fieldsRoute.modelId) : undefined
+    const reasoningKey = reasoningRoute ? this.encodeExtractionModelKey(reasoningRoute.connectionId, reasoningRoute.modelId) : undefined
+
+    const byConnId = new Map(connRecords.map(c => [c.id, c]))
+    const optionMap = new Map<string, { key: string; repo: string; roles: ('fields' | 'reasoning')[]; reachable: boolean; serving: boolean }>()
+    const addOption = (connectionId: string, modelId: string | null | undefined) => {
+      if (!modelId) return
+      const conn = byConnId.get(connectionId)
+      if (!conn) return
+      const k = this.encodeExtractionModelKey(conn.id, modelId)
+      if (optionMap.has(k)) return
+      optionMap.set(k, {
+        key: k,
+        repo: `${conn.name} · ${modelId}`,
+        roles: ['fields', 'reasoning'],
+        reachable: true,
+        serving: true,
+      })
+    }
+    for (const r of [routes.fields, routes.reasoning, routes.interaction, routes.schemaSuggestion]) {
+      if (r) addOption(r.connectionId, r.modelId)
+    }
+    for (const c of connRecords) {
+      if (c.legacyModel) addOption(c.id, c.legacyModel)
+    }
+
+    const modelsList = [...optionMap.values()]
+    const extractionListing: ExtractionModelListing | null =
+      modelsList.length > 0
+        ? extractionModelListingSchema.parse({
+            defaults: {
+              fields: fieldsKey ?? modelsList[0]!.key,
+              reasoning: reasoningKey ?? fieldsKey ?? modelsList[0]!.key,
+            },
+            models: modelsList,
+          })
+        : null
+
+    const prefs = this.readPreferences(inventory)
+    const extractionSettings = this.readExtractionSettings()
+    const ingestionListing = this.buildIngestionListing(inventory)
+
+    const config = modelConfigSchema.parse({
+      connections: studioConnections,
+      routes: {
+        interaction: toRoute(routes.interaction),
+        schemaSuggestion: toRoute(routes.schemaSuggestion),
+      },
+      extractionModels: {
+        ...(fieldsKey ? { fields: fieldsKey } : {}),
+        ...(reasoningKey ? { reasoning: reasoningKey } : {}),
+      },
+      ingestionModels: {
+        ocr: prefs.ocrModel,
+        layout: 'heron_101',
+      },
+      extractionSettings,
+    })
+
+    return {
+      config,
+      extractionListing,
+      ingestionListing,
+      keyStates,
+      ocrModel: prefs.ocrModel,
+      extractionRoutes: { fields: fieldsRoute, reasoning: reasoningRoute },
+    }
+  }
+
   private hasActiveCodexJob(): boolean {
     const rows = this.q.db.prepare(`
-      SELECT json_extract(s.inputs, '$.target.provider') AS provider
+      SELECT json_extract(s.inputs, '$.target.provider') AS provider,
+             json_extract(s.inputs, '$.reasoningTarget.provider') AS reasoningProvider
       FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection
       WHERE j.state IN ('running', 'queued')
     `).all()
-    return rows.some(row => row.provider === 'codex-cli')
+    return rows.some(row => row.provider === 'codex-cli' || row.reasoningProvider === 'codex-cli')
   }
 
   private state(projectId?: string) {
@@ -968,16 +1205,28 @@ export class Workspace {
       WHERE j.project=? ORDER BY j.rowid DESC`).all(projectId)
       .map(row => summary.parse({ ...row, reviewed: Boolean(row.reviewed), inputs: JSON.parse(String(row.inputs)) })) : []
     const targets = connections.list()
+    const connectionRecords = connections.listConnections()
     const modelInventory = this.preparation?.inventory() ?? []
     const preferences = this.readPreferences(modelInventory)
+    const extractionSettings = this.readExtractionSettings()
     return {
       ...directory(q.db), projectId, jobs, active: this.active(), connections: targets,
+      connectionRecords,
+      routes: connections.listRoutes(),
+      keyStates: connections.keyStates(connectionRecords),
+      extractionSettings,
       sessionMissing: connections.missingSessions(targets), preparation: this.preparation?.read() ?? null,
       cuda: this.preparation?.cuda ?? null,
       codexRuntime: this.codexRuntime?.snapshot() ?? null,
       modelInventory,
       preferences,
-      roles: { chat: connections.current('chat'), schema: connections.current('schema'), extract: connections.current('extract') },
+      roles: {
+        chat: connections.current('chat'),
+        schema: connections.current('schema'),
+        extract: connections.current('extract'),
+        fields: connections.routeTarget('fields'),
+        reasoning: connections.routeTarget('reasoning'),
+      },
       effectiveRoles: connections.effectiveRoles(),
       sources: projectId ? library.sources(projectId).map(visible) : [],
       schemas: projectId ? library.latestSchemas(projectId) : [],
@@ -990,9 +1239,18 @@ export class Workspace {
     return page
   }
 
-  private consent(candidate: unknown) {
-    const current = this.connections.current('extract')
-    if (!current || !isDeepStrictEqual(current, candidate)) throw Error('connection_changed')
+  private consent(candidate: unknown, reasoningCandidate?: unknown) {
+    const currentFields = this.connections.effectiveRouteTarget('fields')
+    if (!currentFields || !isDeepStrictEqual(currentFields, candidate)) throw Error('connection_changed')
+    const currentReasoning = this.connections.effectiveRouteTarget('reasoning')
+    const hasDistinctReasoning = Boolean(currentReasoning && !isDeepStrictEqual(currentReasoning, currentFields))
+    if (reasoningCandidate !== undefined) {
+      if (!currentReasoning || !isDeepStrictEqual(currentReasoning, reasoningCandidate)) {
+        throw Error('connection_changed')
+      }
+    } else if (hasDistinctReasoning) {
+      throw Error('connection_changed')
+    }
   }
 
   async call(method: string, params: unknown): Promise<unknown> {
@@ -1486,19 +1744,248 @@ export class Workspace {
             throw Error('provider_unavailable')
           })()
         }
+        if (p.providerId === 'claude-code') {
+          const timeout = AbortSignal.timeout(15_000)
+          const signal = this.shutdown ? AbortSignal.any([timeout, this.shutdown]) : timeout
+          return (async () => {
+            const status = await checkClaudeAuthStatus(signal, this.claudeExecutable)
+            if (status.state === 'authenticated') return CLAUDE_STATIC_MODELS.map(id => ({ id }))
+            if (status.state === 'not_installed') throw Error('claude_not_installed')
+            if (status.state === 'unauthenticated') throw Error('credential_rejected')
+            throw Error('provider_unavailable')
+          })()
+        }
         const providerId = p.providerId
         return (async () => {
           if (p.connectionId) {
-            const target = connections.list().find(t => t.id === p.connectionId)
-            if (!target) throw Error('connection_missing')
-            if (target.provider !== providerId) throw Error('invalid_connection')
-            const loaded = await connections.load(target)
-            if (p.baseUrl !== undefined && httpBaseUrl({ providerId, baseUrl: p.baseUrl, apiKey: p.apiKey ?? loaded.apiKey }) !== loaded.baseUrl) {
+            const { connection: stored, apiKey: storedKey } = await connections.loadConnectionSecret(p.connectionId)
+            if (stored.provider !== providerId) throw Error('invalid_connection')
+            const effectiveKey = p.apiKey ?? storedKey
+            if (
+              p.baseUrl !== undefined &&
+              p.baseUrl !== null &&
+              httpBaseUrl({ providerId, baseUrl: p.baseUrl, apiKey: effectiveKey }) !== stored.baseUrl
+            ) {
               throw Error('connection_changed')
             }
-            return this.httpModels({ providerId, baseUrl: loaded.baseUrl, apiKey: p.apiKey ?? loaded.apiKey }, this.shutdown)
+            return this.httpModels({ providerId, baseUrl: stored.baseUrl, apiKey: effectiveKey }, this.shutdown)
           }
-          return this.httpModels({ providerId, baseUrl: p.baseUrl, apiKey: p.apiKey }, this.shutdown)
+          return this.httpModels({ providerId, baseUrl: p.baseUrl ?? undefined, apiKey: p.apiKey }, this.shutdown)
+        })()
+      }
+      case 'claudeAuthStatus': {
+        empty.parse(params)
+        const timeout = AbortSignal.timeout(15_000)
+        const signal = this.shutdown ? AbortSignal.any([timeout, this.shutdown]) : timeout
+        return checkClaudeAuthStatus(signal, this.claudeExecutable).then(status => {
+          const fp = status.state === 'authenticated' ? (status.accountFingerprint ?? null) : null
+          if (this.lastClaudeAccountFingerprint !== null && this.lastClaudeAccountFingerprint !== fp) {
+            connections.bumpClaudeAuthEpoch()
+          } else if (this.lastClaudeAccountFingerprint === null && fp !== null) {
+            // First observation after startup does not invalidate pins from the current session.
+          }
+          this.lastClaudeAccountFingerprint = fp
+          return { state: status.state }
+        })
+      }
+      case 'providerConfigLoad': {
+        empty.parse(params)
+        const inventory = this.preparation?.inventory() ?? []
+        const built = this.buildStudioModelConfig(inventory)
+        return (async () => {
+          let claudeCodeStatus: { state: ClaudeAuthStatus['state'] } = { state: 'not_installed' }
+          if (this.claudeExecutable !== null) {
+            const timeout = AbortSignal.timeout(5_000)
+            const signal = this.shutdown ? AbortSignal.any([timeout, this.shutdown]) : timeout
+            try {
+              const status = await checkClaudeAuthStatus(signal, this.claudeExecutable)
+              claudeCodeStatus = { state: status.state }
+            } catch {
+              claudeCodeStatus = { state: 'error' }
+            }
+          }
+          return {
+            config: built.config,
+            providers: DESKTOP_PROVIDERS,
+            deployment: { connections: [], defaultRoute: null },
+            extractionListing: built.extractionListing,
+            ingestionListing: built.ingestionListing,
+            keyStates: built.keyStates,
+            ocrModel: built.ocrModel,
+            codexRuntime: this.codexRuntime?.snapshot() ?? null,
+            claudeCodeStatus,
+            extractionRoutes: built.extractionRoutes,
+          }
+        })()
+      }
+      case 'providerConfigProbe': {
+        const p = providerConfigProbeParams.parse(params)
+        return (async () => {
+          let apiKey: string | undefined
+          if (p.typedKey !== undefined && p.typedKey !== '') {
+            if (!modelKeySchema.safeParse(p.typedKey).success) throw Error('invalid_connection')
+            apiKey = p.typedKey
+          } else if (p.useStoredKey === true) {
+            const loaded = await connections.loadConnectionSecret(p.connection.id)
+            if (loaded.connection.provider !== p.connection.provider) throw Error('connection_changed')
+            if (!isCliProvider(p.connection.provider)) {
+              const submittedCanonical = connectionDestination(
+                { provider: p.connection.provider, baseUrl: p.connection.baseUrl, apiKey: loaded.apiKey },
+                Boolean(loaded.apiKey),
+              )
+              if (submittedCanonical !== loaded.connection.baseUrl) throw Error('connection_changed')
+            }
+            apiKey = loaded.apiKey
+          }
+          const result = await probeProviderConnection(
+            {
+              provider: p.connection.provider,
+              baseUrl: p.connection.baseUrl,
+              apiKey,
+              codexModels: this.codexModels ? (sig => this.codexModels!(sig ?? AbortSignal.timeout(15_000))) : undefined,
+              claudeExecutable: this.claudeExecutable,
+            },
+            this.shutdown,
+          )
+          return probeResultSchema.parse(result)
+        })()
+      }
+      case 'providerConfigApply': {
+        const p = providerConfigApplyParams.parse(params)
+        return (async () => {
+          const textsToScreen: string[] = []
+          for (const c of p.config.connections) {
+            if (c.name) textsToScreen.push(c.name)
+            if (c.baseUrl) textsToScreen.push(c.baseUrl)
+          }
+          for (const r of [
+            p.config.routes.interaction,
+            p.config.routes.schemaSuggestion,
+            p.extractionRoutes?.fields,
+            p.extractionRoutes?.reasoning,
+          ]) {
+            if (r?.modelId) textsToScreen.push(r.modelId)
+          }
+          if (await this.containsSensitiveInAsync(textsToScreen)) {
+            throw Error('secret_in_message')
+          }
+
+          // Validate extractionSettings (including Desktop's Article source_spans capability).
+          const settingsIssues = extractionSettingsIssues(p.config.extractionSettings)
+          if (settingsIssues.length > 0) throw Error('selection_invalid')
+          if (p.config.extractionSettings.article) {
+            if (p.config.extractionSettings.article.reading === 'source_batch') {
+              throw Error('selection_invalid')
+            }
+            const artActive = activeSettings(p.config.extractionSettings, 'ARTICLE')
+            if (!supportedOptions('ARTICLE', { strategy: 'article', ...artActive })) {
+              throw Error('selection_invalid')
+            }
+          }
+
+          // Resolve fields & reasoning routes from explicit extractionRoutes or opaque extractionModels keys.
+          // When extractionRoutes is omitted, an omitted extractionModels.<role> explicitly clears that route
+          // (matching Studio's ModelsTab where deleting a role resets it to default/unset).
+          const resolveExtractionRoute = (
+            explicit: Route | null | undefined,
+            opaqueKey: string | undefined,
+          ): Route | null => {
+            if (explicit !== undefined) return explicit
+            if (opaqueKey !== undefined) {
+              const decoded = this.decodeExtractionModelKey(opaqueKey)
+              if (!decoded) throw Error('selection_invalid')
+              return decoded
+            }
+            return null
+          }
+          const nextFields = resolveExtractionRoute(
+            p.extractionRoutes?.fields,
+            p.config.extractionModels.fields,
+          )
+          const nextReasoning = resolveExtractionRoute(
+            p.extractionRoutes?.reasoning,
+            p.config.extractionModels.reasoning,
+          )
+
+          // Validate Catalog budget overrides against resolved extraction route model limits.
+          if (p.config.extractionSettings.catalog?.unified) {
+            const connById = new Map(p.config.connections.map(c => [c.id, c]))
+            const limitsFor = (r: Route | null) => {
+              if (!r) return undefined
+              const c = connById.get(r.connectionId)
+              if (!c || !isValidModelId(c.provider, r.modelId)) return undefined
+              return resolveModelLimits(c.provider, r.modelId)
+            }
+            const fLim = limitsFor(nextFields)
+            const rLim = limitsFor(nextReasoning)
+            const bounds =
+              fLim && rLim
+                ? { contextTokens: Math.min(fLim.contextTokens, rLim.contextTokens), maxTokens: Math.min(fLim.maxTokens, rLim.maxTokens) }
+                : (fLim ?? rLim)
+            const catActive = activeSettings(p.config.extractionSettings, 'CATALOG')
+            if (!supportedOptions('CATALOG', { strategy: 'catalog', ...catActive }, bounds)) {
+              throw Error('selection_invalid')
+            }
+          }
+
+          const canonicalSettings = canonicalExtractionSettings(p.config.extractionSettings)
+          const rawOcr = p.ocrModel ?? p.config.ingestionModels.ocr
+          let nextOcrModel: OcrModel = 'surya'
+          if (rawOcr != null) {
+            const parsedOcr = ocrModelSchema.safeParse(rawOcr)
+            if (!parsedOcr.success) throw Error('selection_invalid')
+            nextOcrModel = parsedOcr.data
+          }
+
+          const applied = await connections.applyProviderConfig({
+            connections: p.config.connections,
+            routes: {
+              interaction: p.config.routes.interaction,
+              schemaSuggestion: p.config.routes.schemaSuggestion,
+              fields: nextFields,
+              reasoning: nextReasoning,
+            },
+            keys: p.keys,
+            removedKeys: p.removedKeys,
+          })
+
+          // Persist extractionSettings and ocrModel atomically in preference table
+          // (omitted / null ocrModel resets to Desktop's default 'surya', matching ModelsTab's Default option).
+          this.q.write(() => {
+            const upsert = this.q.db.prepare(
+              'INSERT INTO preference(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+            )
+            upsert.run('extractionSettings', JSON.stringify(canonicalSettings))
+            upsert.run('ocrModel', JSON.stringify(nextOcrModel))
+          })
+
+          if (applied.changedConnectionIds.length > 0 || applied.removedConnectionIds.length > 0) {
+            this.clearPins()
+            for (const id of [...applied.changedConnectionIds, ...applied.removedConnectionIds]) {
+              engine.evictConnectionPins(id)
+            }
+          } else {
+            // Route reassignments still clear transient assistant pins without touching unaffected active job pins.
+            this.clearPins()
+          }
+
+          if (p.probeRoutes === true) {
+            const activeTargets = new Map<string, Target>()
+            for (const roleName of ['fields', 'reasoning', 'interaction', 'schemaSuggestion'] as RouteRole[]) {
+              const t = connections.routeTarget(roleName)
+              if (t) activeTargets.set(`${t.id}\0${t.model}`, t)
+            }
+            for (const target of activeTargets.values()) {
+              const cfg = await connections.load(target)
+              await this.probe(cfg, async () => {
+                const fresh = await connections.load(target)
+                if (!sameModelConfig(fresh, cfg)) throw Error('connection_changed')
+              })
+            }
+          }
+
+          const inventory = this.preparation?.inventory() ?? []
+          return this.buildStudioModelConfig(inventory).config
         })()
       }
       case 'codexModels': {
@@ -1676,7 +2163,9 @@ export class Workspace {
       }
       case 'openBatchExtraction': {
         const p = openBatchExtractionParams.parse(params)
-        this.consent(p.target)
+        this.consent(p.target, p.reasoningTarget)
+        const distinctReasoning =
+          p.reasoningTarget && !isDeepStrictEqual(p.reasoningTarget, p.target) ? p.reasoningTarget : undefined
         let pin: ReturnType<Workspace['consumeExtractPin']> | undefined
         if (p.extractToken !== undefined) {
           pin = this.consumeExtractPin(p.extractToken)
@@ -1694,6 +2183,13 @@ export class Workspace {
             throw Error('connection_changed')
           }
         }
+        const savedSettings = this.readExtractionSettings()
+        const effectiveMethod =
+          p.method !== undefined
+            ? p.method
+            : Object.keys(savedSettings).length > 0
+              ? { models: null, settings: activeSettings(savedSettings, p.strategy) }
+              : undefined
         const batchInput = {
           projectId: p.projectId,
           schemaRevisionId: p.schemaRevisionId,
@@ -1701,24 +2197,32 @@ export class Workspace {
           sourceDocumentIds: p.sourceDocumentIds,
           force: p.force,
           trial: p.trial,
-          method: p.method,
+          method: effectiveMethod,
           startPage: p.startPage,
           catalogConcurrency: p.catalogConcurrency,
           target: p.target,
+          ...(distinctReasoning ? { reasoningTarget: distinctReasoning } : {}),
         }
-        if (p.target.credential === 'remembered') {
+        if (p.target.credential === 'remembered' || distinctReasoning?.credential === 'remembered') {
           return (async () => {
-            const initialConfig = await connections.load(p.target)
-            this.consent(p.target)
+            const initialConfig = p.target.credential === 'remembered' ? await connections.load(p.target) : undefined
+            const reasoningConfig =
+              distinctReasoning?.credential === 'remembered' ? await connections.load(distinctReasoning) : undefined
+            this.consent(p.target, p.reasoningTarget)
             if (pin) {
               if (!isDeepStrictEqual(connections.effective('extract'), pin.extractTarget)) {
                 throw Error('connection_changed')
               }
-              if (pin.extractConfig && !sameModelConfig(initialConfig, pin.extractConfig)) {
+              if (pin.extractConfig && initialConfig && !sameModelConfig(initialConfig, pin.extractConfig)) {
                 throw Error('connection_changed')
               }
             }
-            return this.batches.openBatchExtraction(batchInput, initialConfig, pin?.codexAccountFingerprint)
+            return this.batches.openBatchExtraction(
+              batchInput,
+              initialConfig,
+              pin?.codexAccountFingerprint,
+              reasoningConfig,
+            )
           })()
         }
         if (pin?.extractConfig) {
@@ -1771,8 +2275,10 @@ export class Workspace {
       case 'admit': {
         const { extractToken: rawExtractToken, ...admitInput } = params
         const extractToken = rawExtractToken !== undefined ? uuid.parse(rawExtractToken) : undefined
-        this.consent(admitInput.target)
+        this.consent(admitInput.target, admitInput.reasoningTarget)
         const target = pinnedTarget.parse(admitInput.target)
+        const rawReasoning = admitInput.reasoningTarget !== undefined ? pinnedTarget.parse(admitInput.reasoningTarget) : undefined
+        const distinctReasoning = rawReasoning && !isDeepStrictEqual(rawReasoning, target) ? rawReasoning : undefined
         let pin: ReturnType<Workspace['consumeExtractPin']> | undefined
         if (extractToken !== undefined) {
           pin = this.consumeExtractPin(extractToken)
@@ -1787,21 +2293,40 @@ export class Workspace {
             throw Error('connection_changed')
           }
         }
-        if (target.credential === 'remembered') {
+        // Apply saved AdvancedTab extractionSettings when caller did not supply explicit methodSettings.
+        let reqWithSettings = admitInput as Request
+        if (reqWithSettings.methodSettings === undefined) {
+          const savedSettings = this.readExtractionSettings()
+          if (Object.keys(savedSettings).length > 0 && typeof reqWithSettings.schemaId === 'string') {
+            try {
+              const rev = library.schema(reqWithSettings.schemaId)
+              const recScope = isRecord(rev.definition) ? rev.definition.recordScope : null
+              if (recScope === 'document' || recScope === 'records') {
+                const strat = recScope === 'records' ? 'CATALOG' : 'ARTICLE'
+                reqWithSettings = { ...reqWithSettings, methodSettings: activeSettings(savedSettings, strat) }
+              }
+            } catch { /* Engine.admit validates schemaId */ }
+          }
+        }
+        if (target.credential === 'remembered' || distinctReasoning?.credential === 'remembered') {
           return (async () => {
             // Never swallow keychain load failures: admitting an unpinned remembered-key job would
             // let a replacement credential be adopted silently once another queued job finishes.
-            const initialConfig = await connections.load(target)
-            this.consent(admitInput.target)
+            const initialConfig = target.credential === 'remembered' ? await connections.load(target) : undefined
+            const reasoningConfig =
+              distinctReasoning?.credential === 'remembered' ? await connections.load(distinctReasoning) : undefined
+            this.consent(admitInput.target, admitInput.reasoningTarget)
             if (pin) {
               if (!isDeepStrictEqual(connections.effective('extract'), pin.extractTarget)) {
                 throw Error('connection_changed')
               }
-              if (pin.extractConfig && !sameModelConfig(initialConfig, pin.extractConfig)) {
+              if (pin.extractConfig && initialConfig && !sameModelConfig(initialConfig, pin.extractConfig)) {
                 throw Error('connection_changed')
               }
             }
-            return engine.admit(admitInput as Request, initialConfig, pin?.codexAccountFingerprint).map(job => job.id)
+            return engine
+              .admit(reqWithSettings, initialConfig, pin?.codexAccountFingerprint, reasoningConfig)
+              .map(job => job.id)
           })()
         }
         if (pin?.extractConfig) {
@@ -1810,7 +2335,7 @@ export class Workspace {
             throw Error('connection_changed')
           }
         }
-        return engine.admit(admitInput as Request, undefined, pin?.codexAccountFingerprint).map(job => job.id)
+        return engine.admit(reqWithSettings, undefined, pin?.codexAccountFingerprint).map(job => job.id)
       }
       case 'control': {
         const p = byId.extend({ intent: z.enum(['PAUSE', 'STOP']) }).parse(params)
@@ -1820,35 +2345,51 @@ export class Workspace {
         const p = byId.extend({
           confirmedUnknown: z.boolean(),
           target: pinnedTarget.optional(),
+          reasoningTarget: pinnedTarget.optional(),
           confirmedOriginalTarget: z.boolean().optional(),
         }).parse(params)
-        if (p.target && p.confirmedOriginalTarget) throw Error('invalid_request')
-        const checkResumeTarget = (): Target | undefined => {
+        if ((p.target || p.reasoningTarget) && p.confirmedOriginalTarget) throw Error('invalid_request')
+        const checkResumeTargets = (): { fields?: Target; reasoning?: Target } => {
           if (p.target) {
-            this.consent(p.target)
-            return p.target
+            this.consent(p.target, p.reasoningTarget)
+            const r = p.reasoningTarget && !isDeepStrictEqual(p.reasoningTarget, p.target) ? p.reasoningTarget : undefined
+            return { fields: p.target, reasoning: r }
           }
           const job = this.q.get(p.id)
-          const currentExtract = connections.current('extract')
-          if (!isDeepStrictEqual(currentExtract, job.inputs.target)) {
-            const activeTarget = connections.list().some(
-              t => t.credential !== 'forgotten' && isDeepStrictEqual(t, job.inputs.target),
+          const currentFields = connections.effectiveRouteTarget('fields')
+          const currentReasoning = connections.effectiveRouteTarget('reasoning')
+          const jobFields = pinnedTarget.safeParse(job.inputs.target).data
+          const jobReasoning = job.inputs.reasoningTarget !== undefined ? pinnedTarget.safeParse(job.inputs.reasoningTarget).data : undefined
+          const fieldsMatchesLive = Boolean(currentFields && isDeepStrictEqual(currentFields, jobFields))
+          const reasoningMatchesLive = jobReasoning
+            ? Boolean(currentReasoning && isDeepStrictEqual(currentReasoning, jobReasoning))
+            : !currentReasoning || isDeepStrictEqual(currentReasoning, currentFields)
+          const activeConnMatch = (t: Target | undefined) => {
+            if (!t) return false
+            return connections.listConnections().some(
+              c => c.state === 'active' && c.id === t.id && c.provider === t.provider && c.baseUrl === t.baseUrl && c.credential === t.credential,
             )
-            if (!activeTarget || p.confirmedOriginalTarget !== true) {
+          }
+          if (!fieldsMatchesLive || !reasoningMatchesLive) {
+            const bothActive = activeConnMatch(jobFields) && (!jobReasoning || activeConnMatch(jobReasoning))
+            if (!bothActive || p.confirmedOriginalTarget !== true) {
               throw Error('connection_changed')
             }
           }
-          return pinnedTarget.safeParse(job.inputs.target).data
+          return { fields: jobFields, reasoning: jobReasoning }
         }
-        const effectiveTarget = checkResumeTarget()
-        if (effectiveTarget?.credential === 'remembered') {
+        const effective = checkResumeTargets()
+        if (effective.fields?.credential === 'remembered' || effective.reasoning?.credential === 'remembered') {
           return (async () => {
-            const initialConfig = await connections.load(effectiveTarget)
-            checkResumeTarget()
-            return engine.resume(p.id, p.confirmedUnknown, p.target, initialConfig)
+            const initialConfig =
+              effective.fields?.credential === 'remembered' ? await connections.load(effective.fields) : undefined
+            const reasoningConfig =
+              effective.reasoning?.credential === 'remembered' ? await connections.load(effective.reasoning) : undefined
+            checkResumeTargets()
+            return engine.resume(p.id, p.confirmedUnknown, p.target, initialConfig, p.reasoningTarget, reasoningConfig)
           })()
         }
-        return engine.resume(p.id, p.confirmedUnknown, p.target)
+        return engine.resume(p.id, p.confirmedUnknown, p.target, undefined, p.reasoningTarget)
       }
       case 'decide': {
         const p = pair.extend({ valueId: z.string().min(1), decision: z.unknown() }).parse(params)
@@ -1881,75 +2422,109 @@ export class Workspace {
       }
       case 'durableCommand': {
         const p = durableCommandParams.parse(params)
-        if (p.target && p.confirmedOriginalTarget) throw Error('invalid_request')
+        if ((p.target || p.reasoningTarget) && p.confirmedOriginalTarget) throw Error('invalid_request')
         const cmd = { id: p.commandId, expectedVersion: p.expectedVersion, action: p.action }
         // If this commandId was already recorded, return its idempotent receipt without re-checking live target.
         const existingCmd = this.q.db.prepare('SELECT 1 FROM command WHERE id=?').get(p.commandId)
         if (existingCmd || (p.action !== 'resume' && p.action !== 'retry')) {
           return engine.durableCommand(p.id, cmd, { confirmedUnknown: p.confirmedUnknown })
         }
-        const checkResumeTarget = (): Target | undefined => {
+        const checkResumeTargets = (): { fields?: Target; reasoning?: Target } => {
           let job: Job
           try { job = this.q.get(p.id) }
           catch { throw Error('unknown_extraction') }
+          const jobFields = pinnedTarget.safeParse(job.inputs.target).data
+          const jobReasoning = job.inputs.reasoningTarget !== undefined ? pinnedTarget.safeParse(job.inputs.reasoningTarget).data : undefined
           if (p.target) {
             if (!isDeepStrictEqual(p.target, job.inputs.target)) throw Error('invalid_request')
-            this.consent(p.target)
-            return p.target
+            if (p.reasoningTarget && !isDeepStrictEqual(p.reasoningTarget, job.inputs.reasoningTarget)) {
+              throw Error('invalid_request')
+            }
+            this.consent(p.target, p.reasoningTarget ?? jobReasoning)
+            return { fields: p.target, reasoning: p.reasoningTarget ?? jobReasoning }
           }
-          const currentExtract = connections.current('extract')
-          if (!isDeepStrictEqual(currentExtract, job.inputs.target)) {
-            const activeTarget = connections.list().some(
-              t => t.credential !== 'forgotten' && isDeepStrictEqual(t, job.inputs.target),
+          const currentFields = connections.effectiveRouteTarget('fields')
+          const currentReasoning = connections.effectiveRouteTarget('reasoning')
+          const fieldsMatchesLive = Boolean(currentFields && isDeepStrictEqual(currentFields, jobFields))
+          const reasoningMatchesLive = jobReasoning
+            ? Boolean(currentReasoning && isDeepStrictEqual(currentReasoning, jobReasoning))
+            : !currentReasoning || isDeepStrictEqual(currentReasoning, currentFields)
+          const activeConnMatch = (t: Target | undefined) => {
+            if (!t) return false
+            return connections.listConnections().some(
+              c => c.state === 'active' && c.id === t.id && c.provider === t.provider && c.baseUrl === t.baseUrl && c.credential === t.credential,
             )
-            if (!activeTarget || p.confirmedOriginalTarget !== true) {
+          }
+          if (!fieldsMatchesLive || !reasoningMatchesLive) {
+            const bothActive = activeConnMatch(jobFields) && (!jobReasoning || activeConnMatch(jobReasoning))
+            if (!bothActive || p.confirmedOriginalTarget !== true) {
               throw Error('connection_changed')
             }
           }
-          return pinnedTarget.safeParse(job.inputs.target).data
+          return { fields: jobFields, reasoning: jobReasoning }
         }
-        const effectiveTarget = checkResumeTarget()
-        if (effectiveTarget?.credential === 'remembered') {
+        const effective = checkResumeTargets()
+        if (effective.fields?.credential === 'remembered' || effective.reasoning?.credential === 'remembered') {
           return (async () => {
-            const initialConfig = await connections.load(effectiveTarget)
-            checkResumeTarget()
+            const initialConfig =
+              effective.fields?.credential === 'remembered' ? await connections.load(effective.fields) : undefined
+            const reasoningConfig =
+              effective.reasoning?.credential === 'remembered' ? await connections.load(effective.reasoning) : undefined
+            checkResumeTargets()
             return engine.durableCommand(p.id, cmd, {
               confirmedUnknown: p.confirmedUnknown,
-              effectiveTarget,
+              effectiveTarget: effective.fields,
               initialConfig,
+              reasoningTarget: effective.reasoning,
+              reasoningConfig,
             })
           })()
         }
         return engine.durableCommand(p.id, cmd, {
           confirmedUnknown: p.confirmedUnknown,
-          effectiveTarget,
+          effectiveTarget: effective.fields,
+          reasoningTarget: effective.reasoning,
         })
       }
       case 'durableSaveSelection': {
         const p = durableSaveSelectionParams.parse(params)
-        let resolvedTarget: Target | undefined
-        if (typeof p.target === 'string') {
-          const match = connections.list().find(t => t.id === p.target && t.credential !== 'forgotten')
-          if (!match) throw Error('connection_missing')
-          resolvedTarget = match
-        } else if (p.target) {
-          const match = connections.list().find(
-            t => t.credential !== 'forgotten' && isDeepStrictEqual(t, p.target),
+        const resolveSelectionTarget = (raw: Target | string | undefined): Target | undefined => {
+          if (!raw) return undefined
+          if (typeof raw === 'string') {
+            const decoded = this.decodeExtractionModelKey(raw)
+            if (decoded) {
+              const conn = connections.listConnections().find(c => c.state === 'active' && c.id === decoded.connectionId)
+              if (!conn) throw Error('connection_missing')
+              if (!isValidModelId(conn.provider, decoded.modelId)) throw Error('selection_invalid')
+              const lim = resolveModelLimits(conn.provider, decoded.modelId)
+              return {
+                id: conn.id,
+                provider: conn.provider,
+                model: decoded.modelId,
+                baseUrl: conn.baseUrl,
+                contextTokens: lim.contextTokens,
+                maxTokens: lim.maxTokens,
+                credential: conn.credential,
+              }
+            }
+            const match = connections.list().find(t => t.id === raw && t.credential !== 'forgotten')
+            if (!match) throw Error('connection_missing')
+            return match
+          }
+          const conn = connections.listConnections().find(
+            c => c.state === 'active' && c.id === raw.id && c.provider === raw.provider && c.baseUrl === raw.baseUrl && c.credential === raw.credential,
           )
-          if (!match) throw Error('connection_changed')
-          resolvedTarget = match
-        } else if (isRecord(p.method) && isRecord(p.method.models)) {
+          if (!conn) throw Error('connection_changed')
+          return raw
+        }
+        let resolvedTarget: Target | undefined = resolveSelectionTarget(p.target)
+        let resolvedReasoningTarget: Target | undefined = resolveSelectionTarget(p.reasoningTarget)
+        if (!resolvedTarget && !resolvedReasoningTarget && isRecord(p.method) && isRecord(p.method.models)) {
           const fieldsKey = typeof p.method.models.fields === 'string' && p.method.models.fields ? p.method.models.fields : undefined
           const reasoningKey = typeof p.method.models.reasoning === 'string' && p.method.models.reasoning ? p.method.models.reasoning : undefined
-          if (fieldsKey && reasoningKey && fieldsKey !== reasoningKey) {
-            throw Error('selection_invalid')
-          }
-          const chosenKey = fieldsKey ?? reasoningKey
-          if (chosenKey && uuid.safeParse(chosenKey).success) {
-            const match = connections.list().find(t => t.id === chosenKey && t.credential !== 'forgotten')
-            if (!match) throw Error('connection_missing')
-            resolvedTarget = match
-          }
+          if (fieldsKey) resolvedTarget = resolveSelectionTarget(fieldsKey)
+          if (reasoningKey) resolvedReasoningTarget = resolveSelectionTarget(reasoningKey)
+          if (!resolvedTarget && resolvedReasoningTarget) resolvedTarget = resolvedReasoningTarget
         }
         let startPage = p.startPage
         let catalogConcurrency = p.catalogConcurrency
@@ -1968,6 +2543,7 @@ export class Workspace {
           expectedVersion: p.expectedVersion,
           schemaRevisionId: p.schemaRevisionId,
           ...(resolvedTarget ? { target: resolvedTarget } : {}),
+          ...(resolvedReasoningTarget ? { reasoningTarget: resolvedReasoningTarget } : {}),
           ...(methodSettings !== undefined ? { methodSettings } : {}),
           ...(startPage !== undefined ? { startPage } : {}),
           ...(catalogConcurrency !== undefined ? { catalogConcurrency } : {}),

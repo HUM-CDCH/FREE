@@ -68,7 +68,7 @@ function mapWorkspaceToProjectDetail(
         sourceDocumentId: source.documentId,
         name: source.name,
         createdAt: source.createdAt || project.createdAt || new Date(0).toISOString(),
-        pageCount: source.pageCount ?? null,
+        pageCount: source.pageCount || null,
       }))
     : workspace.projectSources
         .filter(source => source.projectId === projectContextId)
@@ -76,7 +76,7 @@ function mapWorkspaceToProjectDetail(
           sourceDocumentId: projectSourceDocumentId(source, revisionToDocumentId),
           name: source.name,
           createdAt: source.createdAt || project.createdAt || new Date(0).toISOString(),
-          pageCount: source.pageCount ?? null,
+          pageCount: source.pageCount || null,
         }))
   return {
     projectContext: {

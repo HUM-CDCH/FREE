@@ -49,7 +49,7 @@ a private local directory (`<app_local_data_dir>/codex/<version>-<sha12>/`)
 outside `archive/`, and publish atomically. Release builds verify installed
 Codex integrity against the compiled catalog (rejecting missing, altered, or
 extra files and symlinked paths), fail closed on any mismatch, and never fall
-fallback to a global `codex` binary on `PATH`. Explicit confirmation is
+back to a global `codex` binary on `PATH`. Explicit confirmation is
 required for binary and weight downloads (local PDF/OCR weights, optional CUDA,
 optional Codex CLI), Codex sign-in, saving and assigning a provider connection,
 and resuming an interrupted extraction with an unknown provider outcome
@@ -75,10 +75,20 @@ credentials use the OS system keychain via Codex's native keychain store
 fallback; if the OS keychain is locked or unavailable, sign-in surfaces
 `keyring_unavailable`.
 
-API key connections (`openai` and `openai-compatible`) remain memory/session-only
-by default, with optional persistent OS keychain storage (`@napi-rs/keyring`)
-bound to the local profile, connection, provider, model, and endpoint. No
-credentials, session secrets, or auth URLs ever enter project data, backups,
+API key and HTTP provider connections (`ollama`, `openai`, `anthropic`,
+`google`, `openai-compatible`, and `vllm`, including NuExtract on `vllm` for
+Schema Suggestion) remain memory/session-only by default, with optional
+persistent OS keychain storage (`@napi-rs/keyring`) bound to the local profile,
+connection, provider, and canonical endpoint (`v2` connection-scoped binding,
+with lazy re-keying from legacy `v1-model` entries on load). Official hosted
+providers (`openai`, `anthropic`, `google`) enforce their fixed official HTTPS
+hosts; custom gateways use `openai-compatible` or `vllm`. Claude Code
+(`claude-code`) uses the user's locally installed `claude` CLI and external
+authentication (`claude auth status`) with independent auth-epoch/account
+pinning, isolated empty working directories, strict environment allowlisting
+(never inheriting Anthropic API keys or base URLs), stdin-only prompts, no
+tools or session persistence, and hard failure on any tool or permission event.
+No credentials, session secrets, or auth URLs ever enter project data, backups,
 archives, history, SQLite, diagnostics, or exports. The desktop does not use
 OIDC, PostgreSQL or DBOS. It does not import, expose or synchronize web
 projects.

@@ -77,30 +77,39 @@ stores Codex session credentials in the OS system keychain
 (`cli_auth_credentials_store="keyring"`, with no plaintext `auth.json`
 fallback).
 
-**Configure models** also accepts **OpenAI** and **OpenAI compatible** Chat
-Completions endpoints alongside or instead of Codex. Use HTTPS for a remote key
-(loopback HTTP is permitted for local servers). **Fetch models** discovers
-available models via `GET /models` and populates a dropdown while always falling
-back cleanly to manual model ID entry when discovery is unavailable or
-unsupported. Model aliases (such as `gpt-4o` returning a dated snapshot ID) are
-accepted, and OpenAI-compatible endpoints without structured-output support fall
-back cleanly to prompt-only JSON with client-side validation. Saving a
-connection assigns **Extraction** and fills any unassigned **Chat** or
-**Template suggestions** role automatically. Set the three role selectors
-(**Chat**, **Template suggestions**, **Extraction**) separately or select **Use
-for all**; unassigned roles inherit automatically (**Template suggestions → Chat
-→ Extraction**, and **Chat → Extraction**).
+**Configure models** supports all eight providers matching Studio Web:
+**Ollama** (default `http://127.0.0.1:11434`, optional Bearer token, never
+inheriting `OLLAMA_API_KEY` when keyless), **OpenAI** (fixed
+`https://api.openai.com/v1`), **Anthropic** (fixed
+`https://api.anthropic.com/v1`), **Google** (fixed
+`https://generativelanguage.googleapis.com/v1beta`), **Codex CLI** (managed
+private runtime), **Claude Code** (user-installed external `claude` CLI with
+isolated env, empty temp cwd, stdin prompts, no tools, and independent auth
+tracking), **OpenAI compatible**, and **vLLM** (with `enable_thinking: false`
+and NuExtract template-generation protocol on Schema Suggestion). Use HTTPS for
+any remote key (loopback HTTP is permitted for local servers). Named
+connections are decoupled from model selection and persisted in SQLite v7
+(`connection` + `route`), allowing separate **Interaction** (Chat), **Schema
+Suggestion**, **Extraction Fields**, and **Extraction Reasoning** routes with
+realistic per-model token limits and saved **Advanced** extraction settings in
+`preference` (`extractionSettings`). Desktop's Article reader currently runs
+the `source_spans` batched regime (`grounding_overflow` configurable; non-`source_spans`
+Article controls are clearly gated in the UI and validated on Apply), while all
+Unified Catalog settings are supported.
 
 API keys are session-only in memory by default. **Remember in system keychain**
 uses the OS keychain (`@napi-rs/keyring`) bound to the profile, connection,
-provider, model, and endpoint, and is disabled when persistent storage is
-unavailable. Re-enter a session key for the same saved destination after
-restart. **Forget** revokes the connection and deletes any remembered key.
+provider, and canonical endpoint (`v2` binding, with lazy re-keying from legacy
+v6 `v1-model` entries), and is disabled when persistent storage is unavailable.
+Renaming a connection never drops keys or invalidates active pins; changing a
+base URL drops any prior stored key and requires a fresh destination check.
+**Forget** revokes the connection and deletes any remembered key.
 The connection test sends “Title: Atlante” and a random challenge in the output
 schema (falling back to prompt-only JSON with the challenge schema only after an
 explicit unsupported-format refusal). It verifies a real save and readback using
 an isolated in-memory SQLite database. This test precedes every extraction,
-including a resumed one.
+including a resumed one (testing both `fields` and `reasoning` destinations when
+configured separately).
 Once a connection is configured and assigned, explicit researcher-triggered chat,
 template generation/edit, result-correction, and extraction actions send directly
 to the assigned provider (matching the web UX). A remote model receives extracted
@@ -142,7 +151,7 @@ Open any PDF to work in the same docked right rail as the web Studio:
   entries.
 - **Durable results, review, history & comparison**: Desktop shares the Studio
   `DurableResults`, `DocumentMarkdown`, `DocumentHistory`, `ValueHistory`, and
-  `ExtractionCompareView` workspace components backed by the local SQLite v6
+  `ExtractionCompareView` workspace components backed by the local SQLite v7
   archive and `parsed_document.v2` projection (including incomplete-page
   `completed_with_warnings` diagnostics).
   - **Mid-run input changes (`Change inputs`)**: pause an extraction to edit its
@@ -165,7 +174,9 @@ Open any PDF to work in the same docked right rail as the web Studio:
     projects locally in `project_pin`, save copies of stored PDFs through the
     native save dialog (`saveSourcePdf`), delete individual PDFs when idle
     (cleaning up orphaned runs and unreferenced PDF blobs), and queue multiple
-    PDF imports asynchronously in `source_ingestion` with per-file page layout
+    PDF imports asynchronously in `source_ingestion` (staging immutable PDF
+    bytes with SHA-256 inside `<profile>/ingestions/<id>.pdf` at enqueue time so
+    external host paths never enter SQLite) with per-file page layout
     (`single` / `spread`, splitting 1-bit scanned two-page spreads).
   - **Value & document history**: inspect all extractions of a document across
     source revisions (**Document history**), compare extractions side by side,
@@ -287,9 +298,10 @@ active work and close the application.
 Open **Local archive** and choose **Backup & updates** when work is idle. Save a backup to a protected folder
 outside the live archive. A backup includes the PDFs, source revisions, jobs,
 batches, project pins, and decisions, plus local conversations, in plain text.
-Saved jobs retain their model and destination for provenance. Credentials,
-reusable connections, and host filesystem paths in `source_ingestion` are
-excluded and scrubbed before the backup snapshot is compacted. SHA-256 checks
+Saved jobs retain their model and destination for provenance. Credentials and
+reusable connections/routes are excluded, and `source_ingestion` never stores
+external host filesystem paths (any legacy path or staged hash fields are also
+scrubbed before the backup snapshot is compacted). SHA-256 checks
 detect damage. Only open backups from a trusted source.
 
 Restoring makes a new copy. Exit and restart to open it. **Open previous archive** switches back after another restart. Changes to the two copies

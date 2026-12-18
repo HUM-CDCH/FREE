@@ -1,0 +1,299 @@
+import { createContext, useContext, type ReactNode } from 'react'
+import type { ExtractionSettings } from 'extraction/extraction-method'
+import type { ExtractionModelListing } from '../shared/extraction.contract'
+import type {
+  DeploymentModels,
+  IngestionModelListing,
+  ModelConfig,
+  ModelConnection,
+  ProbeResult,
+  ProviderDescriptor,
+  ProviderKind,
+  Route,
+} from '../shared/modelConfig.contract'
+import { readExtractionModels, readIngestionModels } from './api'
+import { sendModelKeys } from './modelKeys/modelKeyHandoff'
+import {
+  modelKeyFor,
+  removeModelKey,
+  retainModelKeys,
+  saveModelKey,
+  storedModelKeys,
+} from './modelKeys/modelKeyStore'
+import {
+  apiErrorText,
+  getModelConfig,
+  ModelConfigApiError,
+  onModelConfigSaved,
+  probeModelConnection,
+  putModelConfig,
+} from './providerConfig/providerConfig.data'
+import {
+  assertDefaultProviderConfigApiAllowed,
+  isDefaultProviderConfigApiForbidden,
+  setDefaultProviderConfigApiForbidden,
+} from './providerConfigGuard'
+
+export {
+  apiErrorText,
+  assertDefaultProviderConfigApiAllowed,
+  isDefaultProviderConfigApiForbidden,
+  ModelConfigApiError,
+  setDefaultProviderConfigApiForbidden,
+}
+
+export type ProviderConfigKeyState = {
+  hasKey: boolean
+  credential: 'none' | 'session' | 'remembered'
+  /** Optional provider + baseUrl binding so re-addressing a connection never sends a stored key to a new host. */
+  provider?: ProviderKind
+  baseUrl?: string | null
+}
+
+export type ProviderConfigExtractionModelCopy = {
+  /** Overrides Step 3 description (default: "Choose among the models this deployment runs."). */
+  source?: string
+  /** Overrides Step 3 picker group heading (default: "Extraction models this deployment runs"). */
+  group?: string
+  /** Overrides Step 3 empty/default summary sentence. */
+  empty?: string
+  /** Optional extra hint shown inside Step 3. */
+  hint?: string
+  /** Overrides default model label in AdvancedTab (default: "deployment default"). */
+  defaultLabel?: string
+  /** Optional label formatter for extraction model keys so opaque host keys are never printed raw. */
+  labelForKey?: (key: string | undefined, listing: ExtractionModelListing | null) => string
+}
+
+export type ProviderConfigCapabilities = {
+  /** Optional allowlist/ordering of provider kinds shown by the host. */
+  providers?: readonly ProviderKind[]
+  /** `'browser'` (Web default, localStorage) vs `'keychain'` (Desktop OS keychain + Remember toggle). */
+  keyPersistence?: 'browser' | 'keychain'
+  /**
+   * Optional host capability predicate for Article settings (e.g. Desktop's `source_spans`-only reader).
+   * Return an explanatory reason when an Article combination is unsupported, or `null` when allowed.
+   */
+  articleIssue?: (settings: ExtractionSettings) => string | null
+  /**
+   * Optional host capability predicate for a connection's Base URL (e.g. Desktop fixed official hosts).
+   * Return an error message when disallowed, or `null` when valid.
+   */
+  baseUrlIssue?: (provider: ProviderKind, baseUrl: string) => string | null
+  /** Optional wording customization for Step 3 (Extracting data) and AdvancedTab model summary. */
+  extractionModelCopy?: ProviderConfigExtractionModelCopy
+  /** Optional wording customization for Step 1 (Reading documents). */
+  ingestionSourceCopy?: string
+  /** Optional render slot for host-managed provider runtimes (e.g. Codex CLI / Claude Code CLI status). */
+  renderProviderRuntime?: (provider: ProviderKind, connection?: ModelConnection) => ReactNode
+  /** When true (Desktop), CLI providers (Codex CLI, Claude Code) can be added/managed as user connections. */
+  allowCliConnections?: boolean
+  /**
+   * How Step 3 (`Extracting data`) picks `fields` and `reasoning` models:
+   * - `'listing'` (Web default): server `extractionListing` via `ListingPicker`
+   * - `'connections'` (Desktop): user connections & probed catalogs via `RoutePicker`
+   */
+  extractionRouteMode?: 'listing' | 'connections'
+  /**
+   * Optional predicate controlling whether a connection may be probed automatically on load/edit.
+   * When returning `false` (e.g. new or re-addressed remote HTTP endpoints on Desktop), probing waits
+   * for the researcher's explicit "Check connection" click so credentials are never transmitted without consent.
+   */
+  shouldAutoProbe?: (connection: ModelConnection) => boolean
+}
+
+export type ProviderConfigExtractionRoutes = {
+  fields: Route | null
+  reasoning: Route | null
+}
+
+export type ProviderConfigLoadResult = {
+  config: ModelConfig
+  providers: ProviderDescriptor[]
+  deployment: DeploymentModels
+  extractionListing: ExtractionModelListing | null
+  ingestionListing: IngestionModelListing | null
+  keyStates: Record<string, ProviderConfigKeyState>
+  ocrModel?: string | null
+  extractionRoutes?: ProviderConfigExtractionRoutes
+}
+
+export type ProviderConfigProbeInput = {
+  connection: ModelConnection
+  /** Key typed in the current draft (never read back from storage on Desktop). */
+  typedKey?: string
+  /** True when the host should probe using the connection's already-stored credential by reference. */
+  useStoredKey?: boolean
+}
+
+export type ProviderConfigApplyKey = {
+  connectionId: string
+  key: string
+  remember?: boolean
+}
+
+export type ProviderConfigApplyInput = {
+  config: ModelConfig
+  keys: ProviderConfigApplyKey[]
+  removedKeys: string[]
+  ocrModel?: string | null
+  extractionRoutes?: ProviderConfigExtractionRoutes
+}
+
+/**
+ * Single transport contract backing Studio's Model Configuration orchestrators:
+ * `ProviderConfigPage`, `useProviderConfigDraft`, `useProbeLifecycle`, `ConnectionsTab`,
+ * `ModelsTab`, `AdvancedTab`, and `AdvancedGuide`.
+ *
+ * Web Studio defaults to `createDefaultHttpProviderConfigApi(accountId)` / `defaultHttpProviderConfigApi`.
+ * Desktop injects an IPC-backed implementation via `<ProviderConfigApiProvider>` and activates
+ * `setDefaultProviderConfigApiForbidden(true)` so any uninjected HTTP or `localStorage` key access
+ * fails closed immediately.
+ */
+export type ProviderConfigApi = {
+  /** Account/profile scope identifier (replaces `ResearcherSessionContext` when injected). */
+  scopeId: () => string
+  capabilities?: ProviderConfigCapabilities
+  load: (signal?: AbortSignal) => Promise<ProviderConfigLoadResult>
+  probe: (input: ProviderConfigProbeInput, signal?: AbortSignal) => Promise<ProbeResult>
+  apply: (input: ProviderConfigApplyInput, signal?: AbortSignal) => Promise<ModelConfig>
+  subscribeSaved?: (listener: (config: ModelConfig) => void) => () => void
+}
+
+function browserKeyStates(accountId: string): Record<string, ProviderConfigKeyState> {
+  const stored = storedModelKeys(accountId)
+  const result: Record<string, ProviderConfigKeyState> = {}
+  for (const [id, entry] of Object.entries(stored)) {
+    result[id] = {
+      hasKey: true,
+      credential: 'remembered',
+      provider: entry.provider,
+      baseUrl: entry.baseUrl,
+    }
+  }
+  return result
+}
+
+/**
+ * Builds the default Web Studio `ProviderConfigApi` bound to a signed-in Researcher Account ID,
+ * wrapping `/api/model_config`, `/api/model_probe`, `/api/extraction-models`, `/api/ingestion-models`,
+ * and browser `modelKeyStore` + `sendModelKeys`.
+ */
+export function createDefaultHttpProviderConfigApi(accountId: string): ProviderConfigApi {
+  assertDefaultProviderConfigApiAllowed()
+  return {
+    scopeId() {
+      assertDefaultProviderConfigApiAllowed()
+      return accountId
+    },
+    capabilities: {
+      keyPersistence: 'browser',
+    },
+    async load(signal) {
+      assertDefaultProviderConfigApiAllowed()
+      const [modelConfig, extractionListing, ingestionListing] = await Promise.all([
+        getModelConfig(signal),
+        readExtractionModels(signal).catch(() => null),
+        readIngestionModels(signal).catch(() => null),
+      ])
+      return {
+        config: modelConfig.config,
+        providers: modelConfig.providers,
+        deployment: modelConfig.deployment,
+        extractionListing,
+        ingestionListing,
+        keyStates: browserKeyStates(accountId),
+      }
+    },
+    async probe({ connection, typedKey, useStoredKey }, signal) {
+      assertDefaultProviderConfigApiAllowed()
+      const credential =
+        typedKey !== undefined
+          ? typedKey
+          : useStoredKey
+            ? (modelKeyFor(accountId, connection) ?? undefined)
+            : undefined
+      return probeModelConnection(connection, {
+        ...(credential === undefined ? {} : { credential }),
+        signal,
+      })
+    },
+    async apply({ config, keys, removedKeys }, signal) {
+      assertDefaultProviderConfigApiAllowed()
+      const state = await putModelConfig(config, signal)
+      const dropped = new Set<string>()
+      for (const { connectionId, key } of keys) {
+        const connection = state.config.connections.find((item) => item.id === connectionId)
+        if (connection?.hasKey) saveModelKey(accountId, connection, key)
+      }
+      for (const id of removedKeys) {
+        removeModelKey(accountId, id)
+        dropped.add(id)
+      }
+      for (const id of retainModelKeys(accountId, state.config.connections)) {
+        dropped.add(id)
+      }
+      void sendModelKeys(accountId, [...dropped])
+      return state.config
+    },
+    subscribeSaved(listener) {
+      assertDefaultProviderConfigApiAllowed()
+      return onModelConfigSaved(listener)
+    },
+  }
+}
+
+export const defaultHttpProviderConfigApi: ProviderConfigApi = {
+  scopeId() {
+    assertDefaultProviderConfigApiAllowed()
+    return ''
+  },
+  capabilities: {
+    keyPersistence: 'browser',
+  },
+  async load(signal) {
+    assertDefaultProviderConfigApiAllowed()
+    const [modelConfig, extractionListing, ingestionListing] = await Promise.all([
+      getModelConfig(signal),
+      readExtractionModels(signal).catch(() => null),
+      readIngestionModels(signal).catch(() => null),
+    ])
+    return {
+      config: modelConfig.config,
+      providers: modelConfig.providers,
+      deployment: modelConfig.deployment,
+      extractionListing,
+      ingestionListing,
+      keyStates: {},
+    }
+  },
+  async probe({ connection, typedKey }, signal) {
+    assertDefaultProviderConfigApiAllowed()
+    return probeModelConnection(connection, {
+      ...(typedKey === undefined ? {} : { credential: typedKey }),
+      signal,
+    })
+  },
+  async apply({ config }, signal) {
+    assertDefaultProviderConfigApiAllowed()
+    const state = await putModelConfig(config, signal)
+    return state.config
+  },
+  subscribeSaved(listener) {
+    assertDefaultProviderConfigApiAllowed()
+    return onModelConfigSaved(listener)
+  },
+}
+
+export function getDefaultProviderConfigApi(): ProviderConfigApi {
+  assertDefaultProviderConfigApiAllowed()
+  return defaultHttpProviderConfigApi
+}
+
+export const ProviderConfigApiContext = createContext<ProviderConfigApi | null>(null)
+
+export function useProviderConfigApi(): ProviderConfigApi {
+  const api = useContext(ProviderConfigApiContext)
+  if (api) return api
+  return getDefaultProviderConfigApi()
+}

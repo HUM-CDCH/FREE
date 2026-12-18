@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { BATCH_EXTRACTION_SELECTION_LIMIT, PILOT_BATCH_SELECTION_LIMIT } from 'extraction/batch'
 import { isRecord, parseSavedSchemaDefinition, strategyOf } from 'extraction/schema'
 import {
@@ -94,6 +95,7 @@ export type OpenBatchInput = {
   startPage?: number | null
   catalogConcurrency?: number
   target: Target
+  reasoningTarget?: Target
 }
 
 export type ExportBatchMemberPin = {
@@ -464,6 +466,8 @@ export class BatchStore {
     input: OpenBatchInput,
     initialConfig?: ModelConfig,
     codexAccountFingerprint?: string,
+    reasoningConfig?: ModelConfig,
+    claudeAccountFingerprint?: string,
   ): OpenBatchResult {
     this.assertProject(input.projectId)
     if (
@@ -536,13 +540,23 @@ export class BatchStore {
         catalogConcurrency = settings.catalogConcurrency
       }
     }
+    const distinctReasoning =
+      input.reasoningTarget && !isDeepStrictEqual(input.reasoningTarget, input.target)
+        ? input.reasoningTarget
+        : undefined
+    const effectiveBounds = distinctReasoning
+      ? {
+          contextTokens: Math.min(input.target.contextTokens, distinctReasoning.contextTokens),
+          maxTokens: Math.min(input.target.maxTokens, distinctReasoning.maxTokens),
+        }
+      : input.target
     const effectiveConcurrency = input.strategy === 'CATALOG' ? (catalogConcurrency ?? 1) : 1
     const validatedOptions = buildValidatedOptions(
       input.strategy,
       undefined,
       methodSettings,
       startPage,
-      input.target,
+      effectiveBounds,
     )
 
     const selectionDigest = computeBatchSelectionDigest({
@@ -552,6 +566,7 @@ export class BatchStore {
       sourceRevisionIds: resolvedMembers.map(m => m.sourceRevisionId),
       options: validatedOptions,
       targetId: input.target.id,
+      ...(distinctReasoning ? { reasoningTargetId: distinctReasoning.id, reasoningModel: distinctReasoning.model } : {}),
       startPage,
       catalogConcurrency: effectiveConcurrency,
     })
@@ -592,6 +607,7 @@ export class BatchStore {
         selectionDigest,
         createdAt,
         target: input.target,
+        ...(distinctReasoning ? { reasoningTarget: distinctReasoning } : {}),
         options: validatedOptions,
         startPage,
         catalogConcurrency: effectiveConcurrency,
@@ -600,6 +616,8 @@ export class BatchStore {
       },
       initialConfig,
       codexAccountFingerprint,
+      reasoningConfig,
+      claudeAccountFingerprint,
     )
 
     return batchExtractionOpenResponseSchema.parse({

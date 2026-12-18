@@ -2,23 +2,27 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { migrate } from '../src/archive.ts'
+import type { ModelConfig } from '../src/connections.ts'
 import { fieldMeaning } from '../src/durable-helpers.ts'
 import { DurableStore } from '../src/durable.ts'
 import { validator } from '../src/evidence.ts'
 import { canonicalJson, Queue } from '../src/queue.ts'
 import { Reviews } from '../src/reviews.ts'
+import { complete } from '../src/transport.ts'
 import { start } from '../src/worker.ts'
 
 const repoRoot = resolve(import.meta.dirname, '../../..')
 const pythonExe =
-  process.platform === 'win32'
+  process.env.FREE_PYTHON?.trim() ||
+  (process.platform === 'win32'
     ? join(repoRoot, 'apps', 'parsing_service', '.venv', 'Scripts', 'python.exe')
-    : join(repoRoot, 'apps', 'parsing_service', '.venv', 'bin', 'python')
+    : join(repoRoot, 'apps', 'parsing_service', '.venv', 'bin', 'python'))
 const readerScript = resolve(import.meta.dirname, '..', 'python', 'reader.py')
 const parsingServiceSrc = join(repoRoot, 'apps', 'parsing_service', 'src')
 
@@ -319,4 +323,558 @@ test('E2E: real Node worker.ts <-> real Python reader.py round-trip with replayK
   const req2 = cap2.request as { examples?: Array<{ id?: string; sourceContext?: unknown }> } | null
   assert.ok(req2?.examples?.some((ex) => ex.id === 'cand-e2e-1'), 'capture 2 must record consumed guidance example')
   assert.equal(JSON.stringify(req2).includes('Title: Atlante'), false, 'bulky sourceContext must be stripped from checkpoint request')
+})
+
+function buildMultiPageRunDir(dir: string, pagesTexts: Record<number, string[]>, sourceName: string) {
+  const gen = '20261218T090000.000000Z-e2edual1'
+  const sourceSha256 = sha256(Buffer.from(`%PDF-1.6\n${sourceName}\n%%EOF`))
+  const pagesDir = join(dir, 'result', 'pages')
+  mkdirSync(pagesDir, { recursive: true })
+  const hashes: Record<string, string> = {}
+  const pageEntries: Record<string, { sha256: string; complete: boolean }> = {}
+  const sortedPages = Object.entries(pagesTexts)
+    .map(([p, texts]) => [Number(p), texts] as const)
+    .sort((a, b) => a[0] - b[0])
+  for (const [pageNum, texts] of sortedPages) {
+    const segments = texts.map((text, i) => ({
+      text,
+      html: null,
+      markdown: null,
+      label: 'text',
+      confidence: null,
+      status: 'ok',
+      unit: 0,
+      crop: null,
+      bbox_px: [72.0, 64.0 + i * 32.0, 500.0, 80.0 + i * 32.0],
+      bbox_pt: [72.0, 64.0 + i * 32.0, 500.0, 80.0 + i * 32.0],
+      extent: 'block',
+    }))
+    const pageObj = {
+      generation: gen,
+      page: pageNum,
+      size_pt: [595.0, 842.0],
+      units: [{ index: 0, kind: 'pdf_page', bbox_pt: [0.0, 0.0, 595.0, 842.0], crops: [] }],
+      segments,
+      markdown: texts.join('\n\n'),
+      complete: true,
+      warnings: [],
+    }
+    const pageJson = JSON.stringify(pageObj)
+    writeFileSync(join(pagesDir, `${pageNum}.json`), pageJson, 'utf8')
+    const pageHash = sha256(pageJson)
+    hashes[String(pageNum)] = pageHash
+    pageEntries[String(pageNum)] = { sha256: pageHash, complete: true }
+  }
+  const digest = sha256(
+    '{"pages":{' +
+      Object.keys(hashes)
+        .sort()
+        .map((k) => JSON.stringify(k) + ':' + JSON.stringify(hashes[k]))
+        .join(',') +
+      '}}',
+  )
+  const recipe = { source_sha256: sourceSha256, selection: 'all', ingest_digest: '0'.repeat(64) }
+  const manifest = {
+    result_version: 5,
+    generation: gen,
+    digest,
+    fingerprint: sha256(canonicalJson(recipe)),
+    recipe,
+    source_name: sourceName,
+    page_count: sortedPages.length,
+    effective: {},
+    status: 'success',
+    pages: pageEntries,
+    incomplete: null,
+    started: '2026-12-18T09:00:00Z',
+    seconds: 0.1,
+    tokens: {},
+  }
+  writeFileSync(join(dir, 'result', 'result.json'), JSON.stringify(manifest), 'utf8')
+  return { gen, sourceSha256, digest }
+}
+
+async function startOpenAiMockServer(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  answerFn: (payload: {
+    model: string
+    messages: Array<{ role: string; content: string }>
+    user: string
+    schema: Record<string, unknown>
+  }) => string,
+) {
+  const hits: Array<{ model: string; user: string; schema: Record<string, unknown> }> = []
+  const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    let body = ''
+    for await (const c of req) body += c
+    const parsed = JSON.parse(body) as {
+      model: string
+      messages: Array<{ role: string; content: string }>
+      response_format?: { json_schema?: { schema?: Record<string, unknown> } }
+    }
+    const schema = parsed.response_format?.json_schema?.schema ?? {}
+    const userMsg = parsed.messages.find((m) => m.role === 'user')?.content ?? ''
+    hits.push({ model: parsed.model, user: userMsg, schema })
+    const content = answerFn({ model: parsed.model, messages: parsed.messages, user: userMsg, schema })
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        model: parsed.model,
+        choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 90, completion_tokens: 24 },
+      }),
+    )
+  })
+  await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen()))
+  t.after(async () => {
+    server.closeAllConnections()
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+  })
+  const addr = server.address() as { port: number }
+  return { baseUrl: `http://127.0.0.1:${addr.port}/v1`, hits }
+}
+
+function answerCatalogBySchema(
+  schema: Record<string, unknown>,
+  user: string,
+  markers: Record<string, string>,
+  edition: string,
+): string {
+  const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>
+  if ('places' in props) {
+    const places: Array<[string, string, string]> = []
+    for (const line of user.split(/\r?\n/)) {
+      if (!line.startsWith('[L')) continue
+      const end = line.indexOf(']')
+      if (end < 0) continue
+      const lineId = line.slice(1, end).split(/\s+/)[0]!
+      const body = line.slice(end + 1).trim()
+      for (const marker of Object.keys(markers)) {
+        if (body.includes(marker)) {
+          places.push([lineId, 'record', marker])
+        }
+      }
+    }
+    return JSON.stringify({ places, begins_inside_record: false, ends_inside_record: false })
+  }
+  if ('children' in props) {
+    return JSON.stringify({ children: [] })
+  }
+  if ('edition' in props) {
+    const edSpec = props.edition as { properties?: Record<string, unknown> }
+    if (edSpec.properties && 'value' in edSpec.properties) {
+      return JSON.stringify({ edition: { value: edition, quote: 'Catalog Edition 1924' } })
+    }
+    return JSON.stringify({ edition })
+  }
+  let matched: string | null = null
+  for (const [marker, val] of Object.entries(markers)) {
+    if (user.includes(marker)) {
+      matched = val
+      break
+    }
+  }
+  if ('fields' in props) {
+    const out: Record<string, unknown> = { fields: { title: matched } }
+    if ('spans' in props) out.spans = []
+    return JSON.stringify(out)
+  }
+  const titleSpec = props.title as { properties?: Record<string, unknown> } | undefined
+  if (titleSpec?.properties && 'value' in titleSpec.properties) {
+    return JSON.stringify({ title: matched !== null ? { value: matched, quote: matched } : null })
+  }
+  return JSON.stringify({ title: matched })
+}
+
+test('E2E: real dual-role (fields + reasoning) Node worker.ts + transport.ts complete() <-> real Python reader.py across two HTTP servers with replayKeyVersion 3 and single-role switch reuse', async (t) => {
+  if (!existsSync(pythonExe)) {
+    t.skip(`Parsing service Python venv not found at ${pythonExe}`)
+    return
+  }
+
+  let activeMarkers: Record<string, string> = {
+    'Entry 1:': 'Alpha artifact',
+    'Entry 2:': 'Beta artifact',
+  }
+  let activeEdition = 'Edition 1924'
+
+  const fieldsServer = await startOpenAiMockServer(t, ({ schema, user }) =>
+    answerCatalogBySchema(schema, user, activeMarkers, activeEdition),
+  )
+  const reasoningServer = await startOpenAiMockServer(t, ({ schema, user }) =>
+    answerCatalogBySchema(schema, user, activeMarkers, activeEdition),
+  )
+
+  const runDir = mkdtempSync(join(tmpdir(), 'free-worker-reader-dual-e2e-'))
+  t.after(() => rmSync(runDir, { recursive: true, force: true }))
+  const { gen, sourceSha256, digest } = buildMultiPageRunDir(
+    runDir,
+    {
+      1: ['Catalog Edition 1924', 'Entry 1: Alpha artifact'],
+      2: ['Entry 2: Beta artifact'],
+    },
+    'catalog-dual.pdf',
+  )
+
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  migrate(db)
+  const q = new Queue(db)
+  new Reviews(q)
+
+  const projectId = randomUUID()
+  const sourceRevisionId = randomUUID()
+  const schemaRevisionId = randomUUID()
+  const fieldsTarget = {
+    id: randomUUID(),
+    provider: 'openai-compatible' as const,
+    model: 'fields-model',
+    baseUrl: fieldsServer.baseUrl,
+    contextTokens: 128_000,
+    maxTokens: 8_192,
+    credential: 'none' as const,
+  }
+  const reasoningTarget = {
+    id: randomUUID(),
+    provider: 'openai-compatible' as const,
+    model: 'reasoning-model',
+    baseUrl: reasoningServer.baseUrl,
+    contextTokens: 200_000,
+    maxTokens: 16_384,
+    credential: 'none' as const,
+  }
+  const source = {
+    id: sourceRevisionId,
+    documentId: randomUUID(),
+    projectId,
+    sha256: sourceSha256,
+    name: 'catalog-dual.pdf',
+    generation: gen,
+    digest,
+    info: { incompletePages: [] },
+    runDir,
+    pdf: '',
+  }
+  const catalogSchema = {
+    recordScope: 'records' as const,
+    recordDescription: 'Museum catalog entries',
+    schemaNodes: [
+      { id: 'f-title', name: 'title', type: 'string' as const },
+      { id: 'f-edition', name: 'edition', type: 'string' as const, valueSource: 'document' as const },
+    ],
+  }
+  const baseInputs = {
+    projectId,
+    sourceRevisionId,
+    schemaRevisionId,
+    selectionId: randomUUID(),
+    strategy: 'CATALOG',
+    generation: gen,
+    sourceSha256,
+    sourceDigest: digest,
+    sourceName: 'catalog-dual.pdf',
+    incompletePages: [],
+    model: fieldsTarget.model,
+    catalogConcurrency: 1,
+    target: fieldsTarget,
+    reasoningTarget,
+    replayKeyVersion: 3,
+    schema: catalogSchema,
+    options: {
+      strategy: 'catalog',
+      unified: { defaults: 12, entry_version: 13 },
+    },
+  }
+
+  const makeAuthorize = (fModel: string, rModel: string, observed: Array<{ role: string; stage: string; model: string }>) => {
+    const fCfg: ModelConfig = {
+      providerId: 'openai-compatible',
+      id: fModel,
+      baseUrl: fieldsServer.baseUrl,
+      contextTokens: 128_000,
+      maxTokens: 8_192,
+    }
+    const rCfg: ModelConfig = {
+      providerId: 'openai-compatible',
+      id: rModel,
+      baseUrl: reasoningServer.baseUrl,
+      contextTokens: 200_000,
+      maxTokens: 16_384,
+    }
+    return async (role?: 'fields' | 'reasoning') => {
+      const effectiveRole = role ?? 'fields'
+      const cfg = effectiveRole === 'reasoning' ? rCfg : fCfg
+      return async (req: Parameters<typeof complete>[1], signal: AbortSignal) => {
+        observed.push({ role: effectiveRole, stage: req.stage, model: cfg.id })
+        return complete(cfg, req, signal)
+      }
+    }
+  }
+
+  // --- Run 1: Full dual-role Catalog extraction (discovery -> reasoningServer, entry/document -> fieldsServer) ---
+  const job = q.admit('e2e-dual-role-1', baseInputs)
+  assert.equal(q.get(job.id).inputs.replayKeyVersion, 3)
+  const claimed1 = q.claim()!
+  const observed1: Array<{ role: string; stage: string; model: string }> = []
+  const run1 = start(
+    q,
+    claimed1,
+    source,
+    makeAuthorize('fields-model', 'reasoning-model', observed1),
+    spawnRealReader(),
+    validator(source, q),
+  )
+  await run1.finished
+  assert.equal(
+    q.get(job.id).state,
+    'complete',
+    `run 1 failed with error=${q.get(job.id).error}, observed=${JSON.stringify(observed1)}, fHits=${fieldsServer.hits.length}, rHits=${reasoningServer.hits.length}, lastF=${JSON.stringify(fieldsServer.hits.at(-1)?.schema)}, lastR=${JSON.stringify(reasoningServer.hits.at(-1)?.schema)}`,
+  )
+
+  // Verify strict HTTP server isolation by role!
+  assert.ok(reasoningServer.hits.length >= 1, 'reasoningServer must receive discovery call(s)')
+  assert.ok(fieldsServer.hits.length >= 2, 'fieldsServer must receive entry + document calls')
+  assert.ok(
+    reasoningServer.hits.every((h) => {
+      const p = h.schema.properties ?? {}
+      return h.model === 'reasoning-model' && ('places' in p || 'children' in p)
+    }),
+    'reasoningServer must ONLY receive reasoning-model discovery requests',
+  )
+  assert.ok(
+    fieldsServer.hits.every((h) => {
+      const p = h.schema.properties ?? {}
+      return h.model === 'fields-model' && !('places' in p) && !('children' in p)
+    }),
+    'fieldsServer must ONLY receive fields-model entry/document requests',
+  )
+  assert.ok(observed1.some((o) => o.role === 'reasoning' && o.stage === 'discovery'))
+  assert.ok(observed1.some((o) => o.role === 'fields' && o.stage === 'entry'))
+  assert.ok(observed1.some((o) => o.role === 'fields' && o.stage === 'document'))
+
+  const snap1 = q.latest(job.id)!
+  assert.equal(snap1.snapshot.coverage.processingComplete, true)
+  const titles1 = snap1.snapshot.values.filter((v) => v.fieldId === 'f-title').map((v) => v.modelValue).sort()
+  assert.deepEqual(titles1, ['Alpha artifact', 'Beta artifact'])
+  const edition1 = snap1.snapshot.values.find((v) => v.fieldId === 'f-edition')!
+  assert.equal(edition1.modelValue, 'Edition 1924')
+
+  // --- Run 2: Switch ONLY fields model (fields-model -> fields-model-v2) via adoptSelection reprocessing all values;
+  //            reasoning discovery MUST be reused 100% via priorAnswers (0 new reasoningServer hits)! ---
+  const reasoningHitsAfterRun1 = reasoningServer.hits.length
+  const fieldsHitsAfterRun1 = fieldsServer.hits.length
+  activeMarkers = { 'Entry 1:': 'Alpha v2', 'Entry 2:': 'Beta v2' }
+  activeEdition = 'Edition 1924 v2'
+  const fieldsTargetV2 = { ...fieldsTarget, model: 'fields-model-v2' }
+  const head1 = q.get(job.id)
+  const staged2 = q.stageSelection(job.id, head1.controlVersion, {
+    ...baseInputs,
+    selectionId: randomUUID(),
+    model: fieldsTargetV2.model,
+    target: fieldsTargetV2,
+  })
+  const allSnap1ValueIds = snap1.snapshot.values.map((v) => v.id)
+  const adopted2 = q.adoptSelection(job.id, staged2.controlVersion, staged2.selectionId, allSnap1ValueIds)
+  q.durableCommand(job.id, { id: randomUUID(), expectedVersion: adopted2.controlVersion, action: 'resume' })
+  const claimed2 = q.claim()!
+  const observed2: Array<{ role: string; stage: string; model: string }> = []
+  const run2 = start(
+    q,
+    claimed2,
+    source,
+    makeAuthorize('fields-model-v2', 'reasoning-model', observed2),
+    spawnRealReader(),
+    validator(source, q),
+  )
+  await run2.finished
+  assert.equal(q.get(job.id).state, 'complete', `run 2 failed with error=${q.get(job.id).error}`)
+
+  assert.equal(
+    reasoningServer.hits.length,
+    reasoningHitsAfterRun1,
+    `switching ONLY fields model MUST reuse prior reasoning discovery answers (0 new reasoningServer hits); observed2=${JSON.stringify(observed2)}`,
+  )
+  assert.ok(fieldsServer.hits.length > fieldsHitsAfterRun1, 'switching fields model must issue fresh fieldsServer calls')
+  assert.ok(
+    fieldsServer.hits.slice(fieldsHitsAfterRun1).every((h) => h.model === 'fields-model-v2'),
+    'all new fieldsServer hits must use fields-model-v2',
+  )
+  assert.ok(observed2.length > 0 && observed2.every((o) => o.role === 'fields'))
+  const snap2 = q.latest(job.id)!
+  const titles2 = snap2.snapshot.values.filter((v) => v.fieldId === 'f-title').map((v) => v.modelValue).sort()
+  assert.deepEqual(titles2, ['Alpha v2', 'Beta v2'])
+
+  // --- Run 3: Pause mid-run on a dual-role job after Entry 1 & Document complete, then q.resume() switching ONLY
+  //            reasoning model (reasoning-model -> reasoning-model-v2): worker.ts sends priorAnswers so discovery
+  //            re-runs on reasoning-model-v2 while already-extracted fields answers are REUSED (never re-billed)! ---
+  const pauseJobSource = { ...source, id: randomUUID(), documentId: randomUUID() }
+  const pauseJob = q.admit('e2e-dual-pause-resume', {
+    ...baseInputs,
+    sourceRevisionId: pauseJobSource.id,
+    selectionId: randomUUID(),
+    model: fieldsTargetV2.model,
+    target: fieldsTargetV2,
+  })
+  const pauseClaimed = q.claim()!
+  const pauseObserved1: Array<{ role: string; stage: string; model: string }> = []
+  let fieldsCountBeforePause = 0
+  let paused = false
+  let pauseRunHandle: ReturnType<typeof start> | undefined
+  pauseRunHandle = start(
+    q,
+    pauseClaimed,
+    pauseJobSource,
+    async (role) => {
+      const effectiveRole = role ?? 'fields'
+      const cfg: ModelConfig =
+        effectiveRole === 'reasoning'
+          ? { providerId: 'openai-compatible', id: 'reasoning-model', baseUrl: reasoningServer.baseUrl, contextTokens: 200_000, maxTokens: 16_384 }
+          : { providerId: 'openai-compatible', id: 'fields-model-v2', baseUrl: fieldsServer.baseUrl, contextTokens: 128_000, maxTokens: 8_192 }
+      return async (req, signal) => {
+        pauseObserved1.push({ role: effectiveRole, stage: req.stage, model: cfg.id })
+        const reply = await complete(cfg, req, signal)
+        if (effectiveRole === 'fields') {
+          fieldsCountBeforePause += 1
+          if (fieldsCountBeforePause === 1 && !paused) {
+            paused = true
+            q.command(pauseJob.id, 'PAUSE')
+            pauseRunHandle?.control('PAUSE')
+          }
+        }
+        return reply
+      }
+    },
+    spawnRealReader(),
+    validator(pauseJobSource, q),
+  )
+  await pauseRunHandle.finished
+  assert.equal(q.get(pauseJob.id).state, 'paused', `pauseJob should pause cleanly, got state=${q.get(pauseJob.id).state} error=${q.get(pauseJob.id).error}`)
+  assert.equal(fieldsCountBeforePause, 1, 'should pause right after 1 fields call was committed')
+
+  const reasoningHitsBeforeResume = reasoningServer.hits.length
+  const fieldsHitsBeforeResume = fieldsServer.hits.length
+  const reasoningTargetV2 = { ...reasoningTarget, model: 'reasoning-model-v2' }
+  q.resume(pauseJob.id, {
+    ...q.get(pauseJob.id).inputs,
+    selectionId: randomUUID(),
+    reasoningTarget: reasoningTargetV2,
+  })
+  const resumeClaimed = q.claim()!
+  const resumeObserved: Array<{ role: string; stage: string; model: string }> = []
+  const resumeRun = start(
+    q,
+    resumeClaimed,
+    pauseJobSource,
+    makeAuthorize('fields-model-v2', 'reasoning-model-v2', resumeObserved),
+    spawnRealReader(),
+    validator(pauseJobSource, q),
+  )
+  await resumeRun.finished
+  assert.equal(q.get(pauseJob.id).state, 'complete', `resume run failed with error=${q.get(pauseJob.id).error}`)
+
+  // Discovery re-ran on reasoning-model-v2!
+  const newReasoningHits = reasoningServer.hits.slice(reasoningHitsBeforeResume)
+  assert.ok(newReasoningHits.length >= 1, 'switching reasoning model on resume must re-run discovery')
+  assert.ok(newReasoningHits.every((h) => h.model === 'reasoning-model-v2'))
+  // Already-committed fields call from before pause was REUSED via priorAnswers (total fields calls across pause+resume === Run 1's fields count, NOT repeated)!
+  const newFieldsHits = fieldsServer.hits.slice(fieldsHitsBeforeResume)
+  const totalFieldsCallsForPauseJob = fieldsCountBeforePause + newFieldsHits.length
+  const run1FieldsCount = fieldsHitsAfterRun1
+  assert.equal(
+    totalFieldsCallsForPauseJob,
+    run1FieldsCount,
+    `switching ONLY reasoning model on resume MUST reuse the ${fieldsCountBeforePause} already-committed fields call(s) via priorAnswers (got ${totalFieldsCallsForPauseJob} vs ${run1FieldsCount})`,
+  )
+  assert.ok(newFieldsHits.every((h) => h.model === 'fields-model-v2'))
+  const snapPause = q.latest(pauseJob.id)!
+  assert.equal(snapPause.snapshot.coverage.processingComplete, true)
+  const titlesPause = snapPause.snapshot.values.filter((v) => v.fieldId === 'f-title').map((v) => v.modelValue).sort()
+  assert.deepEqual(titlesPause, ['Alpha v2', 'Beta v2'])
+
+  // --- Run 4: Dual-role ARTICLE extraction (fields -> fieldsServer, grounding -> reasoningServer) ---
+  const artRunDir = mkdtempSync(join(tmpdir(), 'free-worker-reader-dual-art-'))
+  t.after(() => rmSync(artRunDir, { recursive: true, force: true }))
+  const artMeta = buildRealRunDir(artRunDir)
+  const artFieldsServer = await startOpenAiMockServer(t, ({ schema }) =>
+    answerRealArticleRequest({ stage: 'record', schema }, 'Atlante'),
+  )
+  const artReasoningServer = await startOpenAiMockServer(t, ({ schema }) =>
+    answerRealArticleRequest({ stage: 'grounding', schema }, 'Atlante'),
+  )
+  const artSource = {
+    id: randomUUID(),
+    documentId: randomUUID(),
+    projectId,
+    sha256: artMeta.sourceSha256,
+    name: 'article.pdf',
+    generation: artMeta.gen,
+    digest: artMeta.digest,
+    info: { incompletePages: [] },
+    runDir: artRunDir,
+    pdf: '',
+  }
+  const artFieldsTarget = { ...fieldsTarget, id: randomUUID(), baseUrl: artFieldsServer.baseUrl, model: 'art-fields-model' }
+  const artReasoningTarget = { ...reasoningTarget, id: randomUUID(), baseUrl: artReasoningServer.baseUrl, model: 'art-reasoning-model' }
+  const artJob = q.admit('e2e-dual-article-1', {
+    projectId,
+    sourceRevisionId: artSource.id,
+    schemaRevisionId,
+    selectionId: randomUUID(),
+    strategy: 'ARTICLE',
+    generation: artMeta.gen,
+    sourceSha256: artMeta.sourceSha256,
+    sourceDigest: artMeta.digest,
+    sourceName: 'article.pdf',
+    incompletePages: [],
+    model: artFieldsTarget.model,
+    target: artFieldsTarget,
+    reasoningTarget: artReasoningTarget,
+    replayKeyVersion: 3,
+    schema: {
+      recordScope: 'document',
+      recordDescription: 'Article',
+      schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }],
+    },
+    options: {
+      strategy: 'article',
+      article: {
+        context: 'full',
+        context_tokens: 12288,
+        overlap_passages: 0,
+        grounding: 'semantic',
+        grounding_overflow: 'windows',
+        reading: 'source_spans',
+        document_overflow: 'batches',
+        batches_version: 2,
+      },
+    },
+  })
+  const artClaimed = q.claim()!
+  const artObserved: Array<{ role: string; stage: string; model: string }> = []
+  const artRun = start(
+    q,
+    artClaimed,
+    artSource,
+    async (role) => {
+      const effectiveRole = role ?? 'fields'
+      const cfg: ModelConfig =
+        effectiveRole === 'reasoning'
+          ? { providerId: 'openai-compatible', id: 'art-reasoning-model', baseUrl: artReasoningServer.baseUrl, contextTokens: 200_000, maxTokens: 16_384 }
+          : { providerId: 'openai-compatible', id: 'art-fields-model', baseUrl: artFieldsServer.baseUrl, contextTokens: 128_000, maxTokens: 8_192 }
+      return async (req, signal) => {
+        artObserved.push({ role: effectiveRole, stage: req.stage, model: cfg.id })
+        return complete(cfg, req, signal)
+      }
+    },
+    spawnRealReader(),
+    validator(artSource, q),
+  )
+  await artRun.finished
+  assert.equal(q.get(artJob.id).state, 'complete', `dual-role article failed with error=${q.get(artJob.id).error}`)
+  assert.ok(artFieldsServer.hits.length >= 1 && artFieldsServer.hits.every((h) => h.model === 'art-fields-model'))
+  assert.ok(artReasoningServer.hits.length >= 1 && artReasoningServer.hits.every((h) => h.model === 'art-reasoning-model'))
+  assert.ok(artObserved.some((o) => o.role === 'fields'))
+  assert.ok(artObserved.some((o) => o.role === 'reasoning' && o.stage === 'grounding'))
+  const artSnap = q.latest(artJob.id)!
+  assert.equal(artSnap.snapshot.values.find((v) => v.fieldId === 'f-title')?.modelValue, 'Atlante')
 })

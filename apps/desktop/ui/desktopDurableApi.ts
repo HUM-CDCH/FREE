@@ -117,12 +117,14 @@ export function buildDesktopExtractionModelListing(
       serving,
     }
   })
-  const defaultTarget = effectiveRoleTarget(workspace as DesktopWorkspaceState, 'extract')
+  const defaultFields = workspace.roles.fields
+    ?? effectiveRoleTarget(workspace as DesktopWorkspaceState, 'extract')
     ?? workspace.connections[0]!
+  const defaultReasoning = workspace.roles.reasoning ?? defaultFields
   return {
     defaults: {
-      fields: defaultTarget.id,
-      reasoning: defaultTarget.id,
+      fields: defaultFields.id,
+      reasoning: defaultReasoning.id,
     },
     models,
   }

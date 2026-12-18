@@ -12,9 +12,11 @@ import type {
   ProjectExtractionsResponse,
 } from '../../studio/src/batchApi'
 import type { DurableApi } from '../../studio/src/durableApi'
+import type { ProviderConfigApi } from '../../studio/src/providerConfigApi'
 import type { SchemaChatTransport } from '../../studio/src/useSchemaChat'
 import type { Target } from '../src/connections.ts'
 import { bytesToBase64, desktopSchemaChatTransport, makeAbortError } from './desktopChat.ts'
+import type { DesktopProviderConfigApi } from './desktopProviderConfigApi.ts'
 import {
   createDesktopSchemaPersistence,
   getDesktopSchemaRevision,
@@ -24,9 +26,9 @@ import {
 import { call } from './native.ts'
 import {
   assignedTarget,
-  destination,
   errorCodeOf,
   explainDesktopError,
+  extractDestinations,
   type DesktopExtractionSchemaSummary,
   type DesktopWorkspaceState,
 } from './session.ts'
@@ -36,6 +38,7 @@ export type DesktopBatchApiOptions = {
   onMutate?: () => void
   confirmBatchAction?: (action: BatchActionConfirmation) => Promise<boolean>
   getDurableApi?: () => DurableApi | undefined
+  providerConfigApi?: Pick<ProviderConfigApi, 'load' | 'subscribeSaved'> & Partial<Pick<DesktopProviderConfigApi, 'getCachedModelConfig'>>
 }
 
 function checkAborted(signal?: AbortSignal): void {
@@ -54,15 +57,17 @@ function toDesktopBatchError(reason: unknown): Error {
  * payloads without ever fetching Web `/api/model-config`.
  */
 export function buildDesktopSavedMethodConfig(workspace?: DesktopWorkspaceState): ModelConfig {
-  const extractTarget = workspace ? destination(workspace, 'extract') : undefined
+  const { fields, reasoning } = workspace
+    ? extractDestinations(workspace)
+    : { fields: undefined, reasoning: undefined }
   return {
     connections: [],
     routes: { schemaSuggestion: null, interaction: null },
-    extractionModels: extractTarget
-      ? { fields: extractTarget.id, reasoning: extractTarget.id }
+    extractionModels: fields
+      ? { fields: fields.id, reasoning: (reasoning ?? fields).id }
       : {},
     ingestionModels: {},
-    extractionSettings: {
+    extractionSettings: workspace?.extractionSettings ?? {
       article: REFERENCE_ARTICLE,
       catalog: { unified: {} },
     },
@@ -181,7 +186,9 @@ export function createDesktopBatchApi(
       checkAborted(signal)
       try {
         const workspace = options?.getWorkspace?.()
-        const target = workspace ? destination(workspace, 'extract') : undefined
+        const { fields: target, reasoning: reasoningTarget } = workspace
+          ? extractDestinations(workspace)
+          : { fields: undefined, reasoning: undefined }
         if (!target) throw toDesktopBatchError('connection_missing')
         const opened = await invoke<OpenBatchExtractionResponse>('openBatchExtraction', {
           projectId: request.projectContextId,
@@ -191,6 +198,7 @@ export function createDesktopBatchApi(
           ...(request.force !== undefined ? { force: request.force } : {}),
           method: request.method,
           target,
+          ...(reasoningTarget ? { reasoningTarget } : {}),
         })
         checkAborted(signal)
         notifyMutated()
@@ -249,11 +257,22 @@ export function createDesktopBatchApi(
 
     async readSavedMethod(signal) {
       checkAborted(signal)
+      const cached = options?.providerConfigApi?.getCachedModelConfig?.()
+      if (cached) return { config: cached }
+      if (options?.providerConfigApi) {
+        try {
+          const loaded = await options.providerConfigApi.load(signal)
+          checkAborted(signal)
+          return { config: loaded.config }
+        } catch (reason) {
+          if (signal?.aborted) throw makeAbortError()
+        }
+      }
       return { config: buildDesktopSavedMethodConfig(options?.getWorkspace?.()) }
     },
 
-    subscribeSavedMethod() {
-      return () => {}
+    subscribeSavedMethod(listener) {
+      return options?.providerConfigApi?.subscribeSaved?.(listener) ?? (() => {})
     },
 
     async listSchemaSuggestions(_projectContextId, signal) {

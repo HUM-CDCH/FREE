@@ -7,6 +7,7 @@ import type { Source } from './library.ts'
 import { isUnbilledFailure, type Request } from './transport.ts'
 type PendingCall = Request & {
   key: string
+  role?: 'fields' | 'reasoning'
   entryOrdinal?: number
   record?: number
   promptDigest?: string
@@ -66,7 +67,7 @@ const failures = new Set([
   'provider_unavailable', 'model_not_found', 'credential_rejected', 'incompatible_schema',
   'invalid_answer', 'invalid_budget', 'context_exceeded', 'stale_source', 'reader_failed',
   'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target',
-  'codex_unsafe_path', 'codex_platform_blocked',
+  'codex_unsafe_path', 'codex_platform_blocked', 'claude_not_installed',
 ])
 
 function frame(line: Buffer, answers: Packet['answers'], generation: string): Frame {
@@ -87,6 +88,7 @@ function frame(line: Buffer, answers: Packet['answers'], generation: string): Fr
         typeof p.stage !== 'string' || typeof p.system !== 'string' || typeof p.user !== 'string' ||
         !p.schema || typeof p.schema !== 'object' || Array.isArray(p.schema) ||
         !Number.isSafeInteger(p.max_tokens) || p.max_tokens < 1 ||
+        (p.role !== undefined && p.role !== 'fields' && p.role !== 'reasoning') ||
         (p.entryOrdinal !== undefined && (!Number.isSafeInteger(p.entryOrdinal) || p.entryOrdinal < 0)) ||
         (p.record !== undefined && (!Number.isSafeInteger(p.record) || p.record < 0)) ||
         (p.promptDigest !== undefined && (typeof p.promptDigest !== 'string' || !/^[a-f0-9]{64}$/.test(p.promptDigest))) ||
@@ -150,7 +152,7 @@ export type StartOptions = {
   onProgress?: (progress: LiveProgress) => void
 }
 
-export function start(q: Queue, job: Job, source: Source, authorize: () => Promise<Ask>, child: ChildProcessWithoutNullStreams,
+export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fields' | 'reasoning') => Promise<Ask>, child: ChildProcessWithoutNullStreams,
   validate: (job: Job, packet: Packet) => void, options?: StartOptions) {
   const inferenceTimeoutMs = options?.inferenceTimeoutMs ?? EXTRACT_INFERENCE_TIMEOUT_MS
   const abort = new AbortController()
@@ -227,6 +229,10 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
         reprocessValueIds = selectionRow.reprocessValueIds
         priorAnswers = q.allPriorAnswers(id, selectionRow.historicalSnapshot)
       }
+    } else if (selectionRow && selectionRow.ordinal > 1 && job.version > 0 && inputs.replayKeyVersion === 3) {
+      // Preserve committed answers from prior selections on replayKeyVersion 3 role switches
+      // (e.g. Engine.resume() switching only target or only reasoningTarget without adopting a snapshot).
+      priorAnswers = q.allPriorAnswers(id, job.version, inputs.selectionId)
     }
     const initialGuidance = options?.loadGuidance ? await options.loadGuidance() : options?.guidance
     let message: unknown = {
@@ -324,7 +330,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
         let timedOut = false
         try {
           if (unsaved || abort.signal.aborted || intent() !== 'RUN') return
-          const ask = await authorize()
+          const ask = await authorize(request.role ?? 'fields')
           if (unsaved || abort.signal.aborted || intent() !== 'RUN') return
           save(() => q.calling(cursor, call))
           called = true

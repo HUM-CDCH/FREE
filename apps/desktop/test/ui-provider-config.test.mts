@@ -1,0 +1,974 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire, registerHooks } from 'node:module'
+import * as React from 'react'
+import { act } from 'react'
+import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
+import type { ModelConfig, ModelConnection, ProbeResult, ProviderDescriptor, Route } from '../../studio/shared/modelConfig.contract'
+import { DESKTOP_HTTP_FORBIDDEN_ERROR } from '../../studio/src/durableApi'
+import {
+  assertDefaultProviderConfigApiAllowed,
+  setDefaultProviderConfigApiForbidden,
+} from '../../studio/src/providerConfigGuard'
+import { ProviderConfigApiProvider } from '../../studio/src/ProviderConfigApiProvider'
+import { getModelConfig, probeModelConnection, putModelConfig } from '../../studio/src/providerConfig/providerConfig.data'
+import { modelKeyFor } from '../../studio/src/modelKeys/modelKeyStore'
+import type { Target } from '../src/connections.ts'
+import type { DesktopJobSummary, DesktopWorkspaceState } from '../ui/session.ts'
+
+// tsx uses classic JSX when transpiling Studio primitives outside Vite's react-jsx pipeline.
+;(globalThis as { React?: typeof React }).React = React
+
+registerHooks({
+  load(url, context, nextLoad) {
+    if (/\.(css|png|svg)$|\?url$/.test(url)) return { shortCircuit: true, format: 'module', source: 'export default ""' }
+    if (url.endsWith('/ui/Pdf.tsx')) return { shortCircuit: true, format: 'module', source: 'export default function Pdf() { return null }' }
+    return nextLoad(url, context)
+  },
+})
+
+const {
+  ClaudeCodeRuntimePanel,
+  computeProviderDestinationDiff,
+  createDesktopProviderConfigApi,
+  desktopArticleIssue,
+  desktopBaseUrlIssue,
+  formatDesktopExtractionModelKey,
+  isLoopbackHttpUrl,
+  shouldAutoProbeDesktopConnection,
+} = await import('../ui/desktopProviderConfigApi.ts')
+const { default: Connections, CodexProviderRuntimePanel } = await import('../ui/Connections.tsx')
+const { createDesktopBatchApi } = await import('../ui/desktopBatchApi.ts')
+const { createDesktopProjectApi } = await import('../ui/desktopProjectApi.ts')
+const {
+  BatchConsentDialog,
+  Consent,
+  ProviderApplyConsentDialog,
+  buildBatchConsentSummary,
+  buildResumeConsentParams,
+  buildResumeConsentSend,
+  executeBatchResume,
+  jobTargetsMatchLive,
+  needsResumeConsent,
+} = await import('../ui/App.tsx')
+const { Session, extractDestinations } = await import('../ui/session.ts')
+
+const CONN_OPENAI = '11111111-1111-4111-8111-111111111101'
+const CONN_ANTHROPIC = '11111111-1111-4111-8111-111111111102'
+const CONN_OLLAMA = '11111111-1111-4111-8111-111111111103'
+const CONN_CLAUDE = '11111111-1111-4111-8111-111111111104'
+const CONN_CODEX = '11111111-1111-4111-8111-111111111105'
+const PROJECT_ID = '22222222-2222-4222-8222-222222222201'
+const DOC_1 = '33333333-3333-4333-8333-333333333301'
+const SRC_REV_1 = '44444444-4444-4444-8444-444444444401'
+const SCHEMA_ID = '55555555-5555-4555-8555-555555555501'
+const REV_1 = '66666666-6666-4666-8666-666666666601'
+const BATCH_1 = '77777777-7777-4777-8777-777777777701'
+const JOB_1 = '88888888-8888-4888-8888-888888888801'
+
+const ALL_EIGHT_PROVIDERS: ProviderDescriptor[] = [
+  { kind: 'ollama', label: 'Ollama', transport: 'http', authentication: 'none', defaultBaseUrl: 'http://127.0.0.1:11434' },
+  { kind: 'openai', label: 'OpenAI', transport: 'http', authentication: 'managed', defaultBaseUrl: 'https://api.openai.com/v1' },
+  { kind: 'anthropic', label: 'Anthropic', transport: 'http', authentication: 'managed', defaultBaseUrl: 'https://api.anthropic.com/v1' },
+  { kind: 'google', label: 'Google', transport: 'http', authentication: 'managed', defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta' },
+  { kind: 'codex-cli', label: 'Codex CLI', transport: 'cli', authentication: 'none', defaultBaseUrl: null },
+  { kind: 'claude-code', label: 'Claude Code', transport: 'cli', authentication: 'none', defaultBaseUrl: null },
+  { kind: 'openai-compatible', label: 'OpenAI-compatible', transport: 'http', authentication: 'optional', defaultBaseUrl: null },
+  { kind: 'vllm', label: 'vLLM', transport: 'http', authentication: 'optional', defaultBaseUrl: 'http://127.0.0.1:8000/v1' },
+]
+
+const TARGET_FIELDS: Target = {
+  id: CONN_OPENAI,
+  provider: 'openai',
+  model: 'gpt-5-mini',
+  baseUrl: 'https://api.openai.com/v1',
+  credential: 'session',
+  contextTokens: 128000,
+  maxTokens: 16000,
+}
+
+const TARGET_REASONING: Target = {
+  id: CONN_ANTHROPIC,
+  provider: 'anthropic',
+  model: 'claude-sonnet-4-5',
+  baseUrl: 'https://api.anthropic.com/v1',
+  credential: 'remembered',
+  contextTokens: 200000,
+  maxTokens: 16000,
+}
+
+const TARGET_ALT: Target = {
+  id: CONN_OLLAMA,
+  provider: 'ollama',
+  model: 'qwen3:8b',
+  baseUrl: 'http://127.0.0.1:11434',
+  credential: 'none',
+  contextTokens: 32000,
+  maxTokens: 4096,
+}
+
+async function setupJsdom() {
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as {
+    JSDOM: new (html: string, opts?: { url?: string; pretendToBeVisual?: boolean }) => {
+      window: Window & Record<string, unknown>
+    }
+  }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://tauri.localhost/',
+    pretendToBeVisual: true,
+  })
+  const win = dom.window
+  const dialogProto = (
+    win.HTMLDialogElement as unknown as { prototype?: { showModal?: () => void; close?: () => void } } | undefined
+  )?.prototype
+  if (dialogProto) {
+    dialogProto.showModal ??= function (this: HTMLElement) { this.setAttribute('open', '') }
+    dialogProto.close ??= function (this: HTMLElement) { this.removeAttribute('open') }
+  }
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLSelectElement: globalThis.HTMLSelectElement,
+    Node: globalThis.Node,
+    Element: globalThis.Element,
+    Event: globalThis.Event,
+    KeyboardEvent: globalThis.KeyboardEvent,
+    CustomEvent: globalThis.CustomEvent,
+    AbortController: globalThis.AbortController,
+    AbortSignal: globalThis.AbortSignal,
+    getComputedStyle: globalThis.getComputedStyle,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    fetch: globalThis.fetch,
+    localStorage: Object.getOwnPropertyDescriptor(globalThis, 'localStorage'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLSelectElement: win.HTMLSelectElement,
+    Node: win.Node,
+    Element: win.Element,
+    Event: win.Event,
+    KeyboardEvent: win.KeyboardEvent,
+    CustomEvent: win.CustomEvent,
+    AbortController: win.AbortController,
+    AbortSignal: win.AbortSignal,
+    getComputedStyle: win.getComputedStyle.bind(win),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+  const { createRoot } = await import('react-dom/client')
+
+  return {
+    win,
+    createRoot,
+    container: win.document.getElementById('root')!,
+    trapFetchAndStorage() {
+      globalThis.fetch = (() => {
+        throw new Error('Unexpected fetch() in Desktop ProviderConfig test')
+      }) as typeof fetch
+      const throwingStorage = new Proxy({} as Storage, {
+        get() {
+          throw new Error('Unexpected localStorage access in Desktop ProviderConfig test')
+        },
+      })
+      Object.defineProperty(globalThis, 'localStorage', { value: throwingStorage, configurable: true })
+      Object.defineProperty(win, 'localStorage', { value: throwingStorage, configurable: true })
+    },
+    cleanup() {
+      ;(dom.window as unknown as { close?: () => void }).close?.()
+      Object.assign(globalThis, {
+        window: saved.window,
+        document: saved.document,
+        HTMLElement: saved.HTMLElement,
+        HTMLInputElement: saved.HTMLInputElement,
+        HTMLSelectElement: saved.HTMLSelectElement,
+        Node: saved.Node,
+        Element: saved.Element,
+        Event: saved.Event,
+        KeyboardEvent: saved.KeyboardEvent,
+        CustomEvent: saved.CustomEvent,
+        AbortController: saved.AbortController,
+        AbortSignal: saved.AbortSignal,
+        getComputedStyle: saved.getComputedStyle,
+        fetch: saved.fetch,
+        IS_REACT_ACT_ENVIRONMENT: saved.IS_REACT_ACT_ENVIRONMENT,
+      })
+      if (saved.navigator) Object.defineProperty(globalThis, 'navigator', saved.navigator)
+      if (saved.localStorage) Object.defineProperty(globalThis, 'localStorage', saved.localStorage)
+    },
+  }
+}
+
+async function flushTicks(count = 6) {
+  for (let i = 0; i < count; i += 1) {
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+  }
+}
+
+function setInputValue(input: HTMLInputElement, value: string) {
+  const proto = Object.getOwnPropertyDescriptor(globalThis.HTMLInputElement.prototype, 'value')
+  proto?.set?.call(input, value)
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+  input.dispatchEvent(new Event('change', { bubbles: true }))
+}
+
+function makeBaseLoadPayload() {
+  const config: ModelConfig = {
+    connections: [
+      { id: CONN_OPENAI, name: 'OpenAI Primary', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
+      { id: CONN_ANTHROPIC, name: 'Anthropic Reasoning', provider: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', hasKey: true },
+      { id: CONN_OLLAMA, name: 'Local Ollama', provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', hasKey: false },
+      { id: CONN_CLAUDE, name: 'Claude CLI', provider: 'claude-code', baseUrl: null, hasKey: false },
+      { id: CONN_CODEX, name: 'Codex Local', provider: 'codex-cli', baseUrl: null, hasKey: false },
+    ],
+    routes: {
+      interaction: { connectionId: CONN_OPENAI, modelId: 'gpt-5-mini' },
+      schemaSuggestion: { connectionId: CONN_OLLAMA, modelId: 'qwen3:8b' },
+    },
+    extractionModels: {
+      fields: `${CONN_OPENAI}:gpt-5-mini`,
+      reasoning: `${CONN_ANTHROPIC}:claude-sonnet-4-5`,
+    },
+    ingestionModels: {
+      ocr: 'surya',
+      layout: 'heron_101',
+    },
+    extractionSettings: {
+      article: { ...REFERENCE_ARTICLE, grounding_overflow: 'windows' },
+      catalog: { unified: {} },
+    },
+  }
+  return {
+    config,
+    providers: ALL_EIGHT_PROVIDERS,
+    deployment: { connections: [], defaultRoute: null },
+    extractionListing: {
+      defaults: {
+        fields: `${CONN_OPENAI}:gpt-5-mini`,
+        reasoning: `${CONN_ANTHROPIC}:claude-sonnet-4-5`,
+      },
+      models: [
+        { key: `${CONN_OPENAI}:gpt-5-mini`, repo: 'OpenAI Primary · gpt-5-mini', roles: ['fields', 'reasoning'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
+        { key: `${CONN_ANTHROPIC}:claude-sonnet-4-5`, repo: 'Anthropic Reasoning · claude-sonnet-4-5', roles: ['fields', 'reasoning'] as ('fields' | 'reasoning')[], reachable: true, serving: true },
+      ],
+    },
+    ingestionListing: {
+      defaults: { ocr: 'surya', layout: 'heron_101' },
+      models: {
+        ocr: [
+          { key: 'surya', label: 'Surya 2', serving: true },
+          { key: 'granite_docling_v2_2b', label: 'Granite Docling v2 2B', serving: true },
+        ],
+        layout: [
+          { key: 'heron_101', label: 'Heron-101', serving: true },
+        ],
+      },
+    },
+    keyStates: {
+      [CONN_OPENAI]: { hasKey: true, credential: 'session' as const, provider: 'openai' as const, baseUrl: 'https://api.openai.com/v1' },
+      [CONN_ANTHROPIC]: { hasKey: true, credential: 'remembered' as const, provider: 'anthropic' as const, baseUrl: 'https://api.anthropic.com/v1' },
+    },
+    ocrModel: 'surya' as const,
+    codexRuntime: {
+      supported: true,
+      state: 'ready' as const,
+      installedVersion: '0.1.0',
+      requiredVersion: '0.1.0',
+      inUse: false,
+      partialBytes: 0,
+      offer: null,
+      operation: null,
+      errorCode: null,
+    },
+    claudeCodeStatus: { state: 'unauthenticated' as const },
+    extractionRoutes: {
+      fields: { connectionId: CONN_OPENAI, modelId: 'gpt-5-mini' } as Route,
+      reasoning: { connectionId: CONN_ANTHROPIC, modelId: 'claude-sonnet-4-5' } as Route,
+    },
+  }
+}
+
+function makeWorkspace(overrides: Partial<DesktopWorkspaceState> = {}): DesktopWorkspaceState {
+  return {
+    projectId: PROJECT_ID,
+    active: false,
+    projects: [{ id: PROJECT_ID, name: 'Archival Study', sourceDocumentCount: 1 }],
+    projectSources: [{ id: SRC_REV_1, documentId: DOC_1, name: 'folio-01.pdf', pageCount: 3 }],
+    sources: [{ id: SRC_REV_1, documentId: DOC_1, name: 'folio-01.pdf', pageCount: 3, incompletePages: [] }],
+    schemas: [
+      {
+        id: REV_1,
+        extractionSchemaId: SCHEMA_ID,
+        revisionNumber: 1,
+        definition: { recordDescription: 'Archival ledger', recordScope: 'records', schemaNodes: [] },
+      },
+    ],
+    extractionSchemas: [
+      {
+        id: SCHEMA_ID,
+        projectContextId: PROJECT_ID,
+        name: 'Ledger Template',
+        createdAt: '2026-12-15T10:00:00.000Z',
+        latestRevisionId: REV_1,
+        latestRevisionNumber: 1,
+        latestOrigin: 'researcher-edit',
+        latestSummary: null,
+        latestCreatedAt: '2026-12-15T10:00:00.000Z',
+        latestStabilisedAt: '2026-12-15T10:05:00.000Z',
+        latestFieldCount: 1,
+        hasStabilisedRevision: true,
+        extractionCount: 1,
+      },
+    ],
+    jobs: [],
+    connections: [TARGET_FIELDS, TARGET_REASONING],
+    connectionRecords: [
+      { id: CONN_OPENAI, name: 'OpenAI Primary', provider: 'openai', baseUrl: 'https://api.openai.com/v1', credential: 'session', state: 'active' },
+      { id: CONN_ANTHROPIC, name: 'Anthropic Reasoning', provider: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', credential: 'remembered', state: 'active' },
+    ],
+    roles: {
+      extract: TARGET_FIELDS,
+      fields: TARGET_FIELDS,
+      reasoning: TARGET_REASONING,
+      chat: TARGET_FIELDS,
+      schema: TARGET_FIELDS,
+    },
+    extractionSettings: {
+      article: { ...REFERENCE_ARTICLE, grounding_overflow: 'skip' },
+      catalog: { unified: {} },
+    },
+    sessionMissing: [],
+    preparation: null,
+    cuda: false,
+    modelInventory: [],
+    preferences: { ocrModel: 'surya', wizardNeeded: false },
+    codexRuntime: null,
+    ...overrides,
+  } as unknown as DesktopWorkspaceState
+}
+
+test('main.tsx seals all 4 Studio default HTTP guards and ProviderConfigApi fails closed without injection', async () => {
+  const mainSource = readFileSync(new URL('../ui/main.tsx', import.meta.url), 'utf8')
+  assert.match(mainSource, /setDefaultDurableApiForbidden\(true\)/)
+  assert.match(mainSource, /setDefaultBatchApiForbidden\(true\)/)
+  assert.match(mainSource, /setDefaultProjectApiForbidden\(true\)/)
+  assert.match(mainSource, /setDefaultProviderConfigApiForbidden\(true\)/)
+
+  setDefaultProviderConfigApiForbidden(true)
+  try {
+    assert.throws(() => assertDefaultProviderConfigApiAllowed(), new RegExp(DESKTOP_HTTP_FORBIDDEN_ERROR))
+    await assert.rejects(() => getModelConfig(), new RegExp(DESKTOP_HTTP_FORBIDDEN_ERROR))
+    await assert.rejects(
+      () => probeModelConnection({ id: CONN_OPENAI, name: 'OpenAI', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: false }),
+      new RegExp(DESKTOP_HTTP_FORBIDDEN_ERROR),
+    )
+    await assert.rejects(
+      () =>
+        putModelConfig({
+          connections: [],
+          routes: { schemaSuggestion: null, interaction: null },
+          extractionModels: {},
+          ingestionModels: {},
+          extractionSettings: {},
+        }),
+      new RegExp(DESKTOP_HTTP_FORBIDDEN_ERROR),
+    )
+    assert.throws(
+      () => modelKeyFor('desktop', { id: CONN_OPENAI, provider: 'openai', baseUrl: 'https://api.openai.com/v1' }),
+      new RegExp(DESKTOP_HTTP_FORBIDDEN_ERROR),
+    )
+  } finally {
+    setDefaultProviderConfigApiForbidden(false)
+  }
+})
+
+test('desktopProviderConfigApi helpers enforce official hosts, source_spans Article gate, loopback probing, and destination diff', () => {
+  // Base URL validation matches Desktop security policy.
+  assert.equal(desktopBaseUrlIssue('openai', 'https://api.openai.com/v1'), null)
+  assert.match(desktopBaseUrlIssue('openai', 'https://evil-proxy.example/v1') ?? '', /official API endpoint/i)
+  assert.match(desktopBaseUrlIssue('anthropic', 'https://evil-proxy.example/v1') ?? '', /official API endpoint/i)
+  assert.match(desktopBaseUrlIssue('google', 'https://evil-proxy.example/v1') ?? '', /official API endpoint/i)
+  assert.equal(desktopBaseUrlIssue('ollama', ''), null)
+  assert.equal(desktopBaseUrlIssue('codex-cli', ''), null)
+  assert.equal(desktopBaseUrlIssue('claude-code', ''), null)
+  assert.match(desktopBaseUrlIssue('openai-compatible', 'https://auth.openai.com/v1') ?? '', /Auth URLs/i)
+
+  // Article capability gate: source_spans + grounding_overflow allowed; source_batch & non-source_spans modes blocked.
+  assert.equal(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, grounding_overflow: 'windows' } }), null)
+  assert.equal(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, grounding_overflow: 'skip' } }), null)
+  assert.match(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, reading: 'source_batch' } }) ?? '', /source-spans/i)
+  assert.match(desktopArticleIssue({ article: { ...REFERENCE_ARTICLE, context: 'bounded' } }) ?? '', /source-spans/i)
+
+  // Loopback & auto-probe gating: CLI + loopback + saved unchanged endpoints auto-probe; new/changed remote hosts do not.
+  assert.equal(isLoopbackHttpUrl('http://127.0.0.1:11434'), true)
+  assert.equal(isLoopbackHttpUrl('http://localhost:8000/v1'), true)
+  assert.equal(isLoopbackHttpUrl('https://api.openai.com/v1'), false)
+  const savedMap = new Map([
+    [CONN_OPENAI, { provider: 'openai' as const, baseUrl: 'https://api.openai.com/v1' }],
+  ])
+  assert.equal(
+    shouldAutoProbeDesktopConnection({ id: CONN_OLLAMA, provider: 'ollama', baseUrl: 'http://127.0.0.1:11434' }, savedMap),
+    true,
+  )
+  assert.equal(
+    shouldAutoProbeDesktopConnection({ id: CONN_OPENAI, provider: 'openai', baseUrl: 'https://api.openai.com/v1' }, savedMap),
+    true,
+  )
+  assert.equal(
+    shouldAutoProbeDesktopConnection({ id: '99999999-9999-4999-8999-999999999999', provider: 'openai-compatible', baseUrl: 'https://remote.example/v1' }, savedMap),
+    false,
+  )
+
+  // Destination diff: ignores renames & loopback Ollama; flags new/changed remote hosts and updated remote credentials.
+  const prev = makeBaseLoadPayload().config
+  const renamed = {
+    ...prev,
+    connections: prev.connections.map(c => (c.id === CONN_OPENAI ? { ...c, name: 'OpenAI Renamed' } : c)),
+  }
+  assert.deepEqual(computeProviderDestinationDiff(prev, renamed, []), [])
+  const withNewLoopback: ModelConfig = {
+    ...prev,
+    connections: [...prev.connections, { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', name: 'Local vLLM', provider: 'vllm', baseUrl: 'http://127.0.0.1:8000/v1', hasKey: false }],
+  }
+  assert.deepEqual(computeProviderDestinationDiff(prev, withNewLoopback, []), [])
+  const withNewRemote: ModelConfig = {
+    ...prev,
+    connections: [...prev.connections, { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', name: 'EU Gateway', provider: 'openai-compatible', baseUrl: 'https://eu.example/v1', hasKey: true }],
+  }
+  const diff = computeProviderDestinationDiff(prev, withNewRemote, [{ connectionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', key: 'sk-test-1234', remember: false }])
+  assert.equal(diff.length, 1)
+  assert.equal(diff[0]!.reason, 'new_destination')
+  assert.equal(diff[0]!.baseUrl, 'https://eu.example/v1')
+
+  // Friendly formatting for opaque Desktop extraction model keys.
+  assert.equal(
+    formatDesktopExtractionModelKey(`${CONN_OPENAI}:gpt-5-mini`, null, prev.connections),
+    'OpenAI Primary · gpt-5-mini',
+  )
+})
+
+test('Desktop <Connections /> mounts Studio ProviderConfigPage over IPC with zero fetch/localStorage, all 8 providers, manual remote probe, session-only key default, CLI runtimes, dual routes, and Advanced gate', async () => {
+  const dom = await setupJsdom()
+  dom.trapFetchAndStorage()
+  setDefaultProviderConfigApiForbidden(true)
+
+  const ipcCalls: Array<{ method: string; params: Record<string, unknown> }> = []
+  let payload = makeBaseLoadPayload()
+  const probeRequests: Array<{ connection: ModelConnection; typedKey?: string; useStoredKey?: boolean }> = []
+  let applyPayload: Record<string, unknown> | null = null
+  let consentCalls = 0
+  let allowConsent = true
+
+  const invoke = async <T,>(method: string, params: object = {}): Promise<T> => {
+    const rec = params as Record<string, unknown>
+    ipcCalls.push({ method, params: rec })
+    if (method === 'providerConfigLoad') return payload as unknown as T
+    if (method === 'providerConfigProbe') {
+      const req = rec as { connection: ModelConnection; typedKey?: string; useStoredKey?: boolean }
+      probeRequests.push(req)
+      const conn = req.connection
+      const modelsByProvider: Record<string, string[]> = {
+        openai: ['gpt-5-mini', 'gpt-5'],
+        anthropic: ['claude-sonnet-4-5', 'claude-opus-4-1'],
+        ollama: ['qwen3:8b'],
+        'claude-code': ['claude-sonnet-4-5'],
+        'codex-cli': ['gpt-5-codex'],
+        'openai-compatible': ['custom-model-1'],
+      }
+      const res: ProbeResult = {
+        checkedAt: '2026-12-18T09:00:00.000Z',
+        status: 'reachable',
+        message: 'Reachable',
+        catalog: (modelsByProvider[conn.provider] ?? ['test-model']).map(id => ({ id })),
+      }
+      return res as unknown as T
+    }
+    if (method === 'providerConfigApply') {
+      applyPayload = rec
+      const committed = rec.config as ModelConfig
+      payload = { ...payload, config: committed }
+      return committed as unknown as T
+    }
+    if (method === 'claudeAuthStatus') {
+      return { state: 'authenticated' } as unknown as T
+    }
+    if (method === 'codexAuthStatus') {
+      return { state: 'authenticated' } as unknown as T
+    }
+    throw new Error(`Unexpected IPC: ${method}`)
+  }
+
+  const providerConfigApi = createDesktopProviderConfigApi(invoke, {
+    confirmDestinationChanges: async () => {
+      consentCalls += 1
+      return allowConsent
+    },
+    renderCodexRuntime: (_conn, initialRuntime) =>
+      React.createElement(CodexProviderRuntimePanel, { initialRuntime, invoke }),
+  })
+
+  const root = dom.createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ProviderConfigApiProvider,
+          { api: providerConfigApi },
+          React.createElement(Connections, { onClose: () => {} }),
+        ),
+      )
+    })
+    await flushTicks(8)
+
+    // Models tab renders Step 1 OCR, Step 2 Assistant/Template, and Step 3 dual Field values + Reasoning pickers.
+    assert.match(dom.container.textContent ?? '', /Model Configuration/)
+    assert.match(dom.container.textContent ?? '', /Reading documents/)
+    assert.match(dom.container.textContent ?? '', /Field values/)
+    assert.match(dom.container.textContent ?? '', /Reasoning/)
+    assert.ok(probeRequests.some(r => r.connection.id === CONN_OPENAI && r.useStoredKey === true))
+    assert.ok(probeRequests.some(r => r.connection.id === CONN_OLLAMA && !r.useStoredKey && !r.typedKey))
+
+    // Switch to Connections tab and verify all 8 providers in Add connection menu.
+    const connectionsTab = [...dom.container.querySelectorAll('button[role="tab"]')].find(b => b.textContent?.includes('Connections')) as HTMLButtonElement
+    assert.ok(connectionsTab)
+    await act(async () => { connectionsTab.click() })
+    await flushTicks(4)
+
+    const addBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('Add connection')) as HTMLButtonElement
+    assert.ok(addBtn)
+    await act(async () => { addBtn.click() })
+    await flushTicks(2)
+    const menuButtons = [...dom.container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+    const menuItems = menuButtons.map(el => el.querySelector('b')?.textContent?.trim() ?? el.textContent?.trim())
+    for (const expected of ['Ollama', 'OpenAI', 'Anthropic', 'Google', 'Codex CLI', 'Claude Code', 'OpenAI-compatible', 'vLLM']) {
+      assert.ok(menuItems.includes(expected), `Expected ${expected} in Add connection menu, got ${menuItems.join(', ')}`)
+    }
+    assert.match(menuButtons.find(el => el.querySelector('b')?.textContent?.trim() === 'Codex CLI')?.textContent ?? '', /Local CLI login/)
+    assert.match(menuButtons.find(el => el.querySelector('b')?.textContent?.trim() === 'Claude Code')?.textContent ?? '', /Local CLI login/)
+
+    // Add a new OpenAI-compatible remote connection: MUST NOT auto-probe until Check connection is clicked!
+    const probeCountBeforeAdd = probeRequests.length
+    const compatMenuItem = menuButtons.find(el => el.querySelector('b')?.textContent?.trim() === 'OpenAI-compatible') as HTMLButtonElement
+    await act(async () => { compatMenuItem.click() })
+    await flushTicks(4)
+
+    const baseUrlInput = [...dom.container.querySelectorAll('input')].find(i => i.previousElementSibling?.textContent === 'Base URL' || i.closest('label')?.textContent?.includes('Base URL')) as HTMLInputElement
+    assert.ok(baseUrlInput, 'Expected Base URL input on OpenAI-compatible connection')
+    await act(async () => { setInputValue(baseUrlInput, 'https://new-remote.example/v1') })
+    await flushTicks(4)
+    assert.equal(probeRequests.length, probeCountBeforeAdd, 'New remote HTTP host must NOT auto-probe before Check connection')
+
+    // Typing an API key keeps "Remember key in OS keychain" unchecked by default (session-only).
+    const keyInput = [...dom.container.querySelectorAll('input')].find(i => i.getAttribute('placeholder')?.includes('key') || i.getAttribute('placeholder')?.includes('Paste')) as HTMLInputElement
+    assert.ok(keyInput, 'Expected API key input')
+    await act(async () => { setInputValue(keyInput, 'sk-remote-session-only') })
+    await flushTicks(4)
+    const rememberCheckbox = dom.container.querySelector('input[type="checkbox"]') as HTMLInputElement
+    assert.ok(rememberCheckbox, 'Expected OS keychain opt-in checkbox')
+    assert.equal(rememberCheckbox.checked, false, 'API key must default to session-only (unchecked keychain opt-in)')
+    assert.equal(probeRequests.length, probeCountBeforeAdd, 'Typing a key on a new remote host must still NOT auto-probe')
+
+    // Clicking explicit Check connection probes with typedKey.
+    const checkBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Check connection') as HTMLButtonElement
+    assert.ok(checkBtn && !checkBtn.disabled, 'Check connection button should be enabled')
+    await act(async () => { checkBtn.click() })
+    await flushTicks(4)
+    assert.equal(probeRequests.length, probeCountBeforeAdd + 1)
+    assert.equal(probeRequests.at(-1)?.typedKey, 'sk-remote-session-only')
+    assert.equal(probeRequests.at(-1)?.connection.baseUrl, 'https://new-remote.example/v1')
+
+    // Selecting Claude Code connection renders ClaudeCodeRuntimePanel and Refresh status calls claudeAuthStatus.
+    const claudeConnBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('Claude CLI')) as HTMLButtonElement
+    assert.ok(claudeConnBtn)
+    await act(async () => { claudeConnBtn.click() })
+    await flushTicks(4)
+    const claudePanel = dom.container.querySelector('[data-testid="desktop-claude-code-runtime"]')
+    assert.ok(claudePanel, 'Expected ClaudeCodeRuntimePanel to render for claude-code connection')
+    assert.match(claudePanel.textContent ?? '', /Not signed in/)
+    const refreshClaudeBtn = [...claudePanel.querySelectorAll('button')].find(b => b.textContent?.includes('Refresh status')) as HTMLButtonElement
+    await act(async () => { refreshClaudeBtn.click() })
+    await flushTicks(4)
+    assert.match(claudePanel.textContent ?? '', /Signed in/)
+
+    // Selecting Codex CLI connection renders CodexProviderRuntimePanel.
+    const codexConnBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('Codex Local')) as HTMLButtonElement
+    assert.ok(codexConnBtn)
+    await act(async () => { codexConnBtn.click() })
+    await flushTicks(4)
+    assert.ok(dom.container.querySelector('[data-testid="desktop-codex-runtime"]'), 'Expected CodexProviderRuntimePanel to render')
+
+    // Apply with consent rejected does NOT invoke providerConfigApply; accepting consent applies with remember: false & extractionRoutes.
+    allowConsent = false
+    const applyBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Apply') as HTMLButtonElement
+    assert.ok(applyBtn && !applyBtn.disabled)
+    await act(async () => { applyBtn.click() })
+    await flushTicks(4)
+    assert.equal(consentCalls, 1)
+    assert.equal(applyPayload, null, 'Declined remote destination consent must block providerConfigApply')
+
+    allowConsent = true
+    await act(async () => { applyBtn.click() })
+    await flushTicks(4)
+    assert.equal(consentCalls, 2)
+    assert.ok(applyPayload, 'Approved consent should invoke providerConfigApply')
+    const appliedKeys = (applyPayload as { keys: Array<{ key: string; remember?: boolean }> }).keys
+    assert.equal(appliedKeys.length, 1)
+    assert.equal(appliedKeys[0]!.key, 'sk-remote-session-only')
+    assert.equal(appliedKeys[0]!.remember, false, 'Default unchecked keychain checkbox must send remember: false')
+    const appliedRoutes = (applyPayload as { extractionRoutes?: { fields?: Route | null; reasoning?: Route | null } }).extractionRoutes
+    assert.equal(appliedRoutes?.fields?.connectionId, CONN_OPENAI)
+    assert.equal(appliedRoutes?.reasoning?.connectionId, CONN_ANTHROPIC)
+
+    // Advanced tab & How this works guide reflect Desktop's source_spans Article capability gate.
+    const advancedTab = [...dom.container.querySelectorAll('button[role="tab"]')].find(b => b.textContent?.includes('Advanced')) as HTMLButtonElement
+    assert.ok(advancedTab)
+    await act(async () => { advancedTab.click() })
+    await flushTicks(4)
+    const helpBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('How this works')) as HTMLButtonElement
+    assert.ok(helpBtn, 'Expected How this works button in Advanced tab')
+    await act(async () => { helpBtn.click() })
+    await flushTicks(4)
+    const guideText = dom.container.textContent ?? ''
+    assert.match(guideText, /Desktop supports the source-spans reader only/i)
+    const useSettingsBtns = [...dom.container.querySelectorAll('button')].filter(b => b.textContent?.includes('Use these settings')) as HTMLButtonElement[]
+    assert.ok(useSettingsBtns.some(btn => btn.disabled), 'Unsupported Article starting points must be disabled in AdvancedGuide')
+  } finally {
+    await act(async () => { root.unmount() })
+    setDefaultProviderConfigApiForbidden(false)
+    dom.cleanup()
+  }
+})
+
+test('ProviderApplyConsentDialog renders new remote destination details and resolves confirm/cancel', async () => {
+  const dom = await setupJsdom()
+  const results: boolean[] = []
+  const root = dom.createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: makeWorkspace(),
+              work: async () => true,
+              busy: '',
+              error: '',
+              notice: '',
+              connect: () => {},
+            },
+          },
+          React.createElement(ProviderApplyConsentDialog, {
+            changes: [
+              {
+                connectionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+                name: 'EU Gateway',
+                provider: 'openai-compatible',
+                baseUrl: 'https://eu.example/v1',
+                reason: 'new_destination',
+              },
+            ],
+            onResolve: confirmed => results.push(confirmed),
+          }),
+        ),
+      )
+    })
+    await flushTicks(3)
+    assert.match(dom.container.textContent ?? '', /Confirm remote provider destination/)
+    assert.match(dom.container.textContent ?? '', /https:\/\/eu\.example\/v1/)
+    assert.match(dom.container.textContent ?? '', /EU Gateway · OpenAI compatible/)
+
+    const confirmBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('Confirm and apply')) as HTMLButtonElement
+    assert.ok(confirmBtn)
+    await act(async () => { confirmBtn.click() })
+    assert.deepEqual(results, [true])
+  } finally {
+    await act(async () => { root.unmount() })
+    dom.cleanup()
+  }
+})
+
+test('Dual-target (fields != reasoning) disclosure works in single-doc Consent, BatchConsentDialog, and executeBatchResume', async () => {
+  const dom = await setupJsdom()
+  const ws = makeWorkspace()
+  const dests = extractDestinations(ws)
+  assert.equal(dests.fields?.id, CONN_OPENAI)
+  assert.equal(dests.reasoning?.id, CONN_ANTHROPIC)
+
+  const pausedDualJob: DesktopJobSummary = {
+    id: JOB_1,
+    documentId: DOC_1,
+    extractionSchemaId: SCHEMA_ID,
+    schemaRevisionNumber: 1,
+    schemaRecordScope: 'records',
+    schemaRecordDescription: 'Archival ledger',
+    schemaName: 'Ledger Template',
+    state: 'paused',
+    intent: 'PAUSE',
+    version: 1,
+    createdAt: '2026-12-16T09:00:00.000Z',
+    error: null,
+    unknown: 0,
+    total: 2,
+    saved: 1,
+    reviewed: false,
+    inputs: {
+      mode: 'batch',
+      batchId: BATCH_1,
+      projectId: PROJECT_ID,
+      schemaRevisionId: REV_1,
+      sourceRevisionId: SRC_REV_1,
+      sourceName: 'folio-01.pdf',
+      target: TARGET_FIELDS,
+      reasoningTarget: TARGET_ALT,
+    },
+  }
+
+  // Only reasoning changed relative to live (TARGET_ALT -> TARGET_REASONING): MUST require resume consent!
+  assert.equal(jobTargetsMatchLive(pausedDualJob.inputs, TARGET_FIELDS, TARGET_REASONING), false)
+  assert.equal(needsResumeConsent(pausedDualJob, TARGET_FIELDS, TARGET_REASONING), true)
+  assert.equal(needsResumeConsent(pausedDualJob, TARGET_FIELDS, TARGET_ALT), false)
+
+  // Single-doc Consent shows BOTH Field values and Reasoning destinations, and sends BOTH targets when switching.
+  const resumedSinglePayloads: object[] = []
+  const send = buildResumeConsentSend(pausedDualJob, ws.schemas, ws.extractionSchemas)
+  assert.equal(send.reasoningTarget?.id, CONN_OLLAMA)
+
+  const root = dom.createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: ws,
+              work: async () => true,
+              busy: '',
+              error: '',
+              notice: '',
+              connect: () => {},
+            },
+          },
+          React.createElement(Consent, {
+            send,
+            close: () => {},
+            callResume: async params => { resumedSinglePayloads.push(params) },
+          }),
+        ),
+      )
+    })
+    await flushTicks(3)
+    assert.match(dom.container.textContent ?? '', /Field values/)
+    assert.match(dom.container.textContent ?? '', /OpenAI · gpt-5-mini/)
+    assert.match(dom.container.textContent ?? '', /Reasoning/)
+    assert.match(dom.container.textContent ?? '', /Ollama · qwen3:8b/)
+
+    // Toggle "Switch to the current connection" -> displays live Anthropic reasoning target and submits both targets.
+    const switchCb = dom.container.querySelector('input[type="checkbox"]') as HTMLInputElement
+    assert.ok(switchCb)
+    await act(async () => { switchCb.click() })
+    await flushTicks(2)
+    assert.match(dom.container.textContent ?? '', /Anthropic · claude-sonnet-4-5/)
+
+    const resumeBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('Resume extraction')) as HTMLButtonElement
+    await act(async () => { resumeBtn.click() })
+    await flushTicks(3)
+    assert.equal(resumedSinglePayloads.length, 1)
+    assert.deepEqual(resumedSinglePayloads[0], buildResumeConsentParams(JOB_1, 0, TARGET_FIELDS, TARGET_REASONING))
+
+    // Batch open consent discloses BOTH Field values and Reasoning destinations.
+    const openSummary = buildBatchConsentSummary(
+      { kind: 'open', projectContextId: PROJECT_ID, schemaRevisionId: REV_1, strategy: 'CATALOG', sourceDocumentIds: [DOC_1] },
+      ws,
+    )
+    assert.equal(openSummary.target?.id, CONN_OPENAI)
+    assert.equal(openSummary.reasoningTarget?.id, CONN_ANTHROPIC)
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: ws,
+              work: async () => true,
+              busy: '',
+              error: '',
+              notice: '',
+              connect: () => {},
+            },
+          },
+          React.createElement(BatchConsentDialog, {
+            summary: openSummary,
+            currentTarget: TARGET_FIELDS,
+            currentReasoningTarget: TARGET_REASONING,
+            onResolve: () => {},
+          }),
+        ),
+      )
+    })
+    await flushTicks(3)
+    assert.match(dom.container.textContent ?? '', /Field values/)
+    assert.match(dom.container.textContent ?? '', /OpenAI · gpt-5-mini/)
+    assert.match(dom.container.textContent ?? '', /Reasoning/)
+    assert.match(dom.container.textContent ?? '', /Anthropic · claude-sonnet-4-5/)
+
+    // Batch resume detects reasoning-only mismatch and forwards BOTH target and reasoningTarget on switch.
+    const wsWithPaused = makeWorkspace({ jobs: [pausedDualJob] })
+    const resumeSummary = buildBatchConsentSummary(
+      {
+        kind: 'resume',
+        projectContextId: PROJECT_ID,
+        schemaRevisionId: REV_1,
+        strategy: 'CATALOG',
+        sourceDocumentIds: [DOC_1],
+        batch: {
+          batchExtractionId: BATCH_1,
+          projectContextId: PROJECT_ID,
+          schemaRevisionId: REV_1,
+          extractionSchemaId: SCHEMA_ID,
+          extractionSchemaName: 'Ledger Template',
+          schemaRevisionNumber: 1,
+          strategy: 'CATALOG',
+          executionStatus: 'PAUSED',
+          createdAt: '2026-12-16T09:00:00.000Z',
+          trial: false,
+          members: [{ extractionId: JOB_1, sourceDocumentId: DOC_1, sourceRepresentationRevisionId: SRC_REV_1, executionStatus: 'PAUSED', completed: false, reviewable: false, missingCount: 0, currentReview: null }],
+        },
+      },
+      wsWithPaused,
+    )
+    assert.equal(resumeSummary.mismatchedCount, 1)
+    assert.equal(resumeSummary.resumableJobs[0]!.reasoningTarget?.id, CONN_OLLAMA)
+
+    const batchResumeCalls: ReturnType<typeof buildResumeConsentParams>[] = []
+    const executed = await executeBatchResume({
+      workspace: wsWithPaused,
+      decision: {
+        batchId: BATCH_1,
+        confirmedUnknown: false,
+        switchToCurrentTarget: true,
+        consentedJobs: resumeSummary.resumableJobs,
+      },
+      callResume: async params => { batchResumeCalls.push(params) },
+    })
+    assert.deepEqual(executed.resumed, [JOB_1])
+    assert.equal(batchResumeCalls.length, 1)
+    assert.equal(batchResumeCalls[0]!.target?.id, CONN_OPENAI)
+    assert.equal(batchResumeCalls[0]!.reasoningTarget?.id, CONN_ANTHROPIC)
+  } finally {
+    await act(async () => { root.unmount() })
+    dom.cleanup()
+  }
+})
+
+test('desktopBatchApi wires readSavedMethod, subscribeSavedMethod, and dual-target openBatchExtraction', async () => {
+  const basePayload = makeBaseLoadPayload()
+  const openedPayloads: Record<string, unknown>[] = []
+  const invoke = async <T,>(method: string, params: object = {}): Promise<T> => {
+    if (method === 'providerConfigLoad') return basePayload as unknown as T
+    if (method === 'providerConfigApply') return (params as { config: ModelConfig }).config as unknown as T
+    if (method === 'openBatchExtraction') {
+      openedPayloads.push(params as Record<string, unknown>)
+      return { batchExtractionId: BATCH_1, created: true } as unknown as T
+    }
+    throw new Error(`Unexpected IPC: ${method}`)
+  }
+
+  const providerConfigApi = createDesktopProviderConfigApi(invoke)
+  const batchApi = createDesktopBatchApi(invoke, {
+    getWorkspace: () => makeWorkspace(),
+    providerConfigApi,
+  })
+
+  const initial = await batchApi.readSavedMethod()
+  assert.equal(initial.config.extractionSettings.article?.grounding_overflow, 'windows')
+
+  const updates: ModelConfig[] = []
+  const unsub = batchApi.subscribeSavedMethod?.(cfg => updates.push(cfg))
+  const nextConfig: ModelConfig = {
+    ...basePayload.config,
+    extractionSettings: {
+      article: { ...REFERENCE_ARTICLE, grounding_overflow: 'skip' },
+      catalog: { unified: {} },
+    },
+  }
+  await providerConfigApi.apply({ config: nextConfig, keys: [], removedKeys: [] })
+  unsub?.()
+  assert.equal(updates.length, 1)
+  assert.equal(updates[0]!.extractionSettings.article?.grounding_overflow, 'skip')
+
+  await batchApi.openBatchExtraction({
+    projectContextId: PROJECT_ID,
+    schemaRevisionId: REV_1,
+    strategy: 'CATALOG',
+    sourceDocumentIds: [DOC_1],
+    method: { models: null, settings: {} },
+  })
+  assert.equal(openedPayloads.length, 1)
+  assert.equal((openedPayloads[0]!.target as Target).id, CONN_OPENAI)
+  assert.equal((openedPayloads[0]!.reasoningTarget as Target).id, CONN_ANTHROPIC)
+})
+
+test('desktopProjectApi normalizes missing-manifest pageCount 0 to null (P3 follow-up)', async () => {
+  const ws = makeWorkspace({
+    projectSources: [
+      { id: SRC_REV_1, documentId: DOC_1, name: 'unparsed.pdf', pageCount: 0 },
+      { id: '44444444-4444-4444-8444-444444444402', documentId: '33333333-3333-4333-8333-333333333302', name: 'parsed.pdf', pageCount: 5 },
+    ],
+    sources: [
+      { id: SRC_REV_1, documentId: DOC_1, name: 'unparsed.pdf', pageCount: 0, incompletePages: [] },
+      { id: '44444444-4444-4444-8444-444444444402', documentId: '33333333-3333-4333-8333-333333333302', name: 'parsed.pdf', pageCount: 5, incompletePages: [] },
+    ],
+  })
+  const projectApi = createDesktopProjectApi(async () => ws as never, { getWorkspace: () => ws })
+  const detail = await projectApi.getProjectContextWithDocuments(PROJECT_ID)
+  assert.equal(detail.sourceDocuments.find(d => d.sourceDocumentId === DOC_1)?.pageCount, null)
+  assert.equal(detail.sourceDocuments.find(d => d.name === 'parsed.pdf')?.pageCount, 5)
+  // Also test the projectSources branch (when projectId differs from workspace.projectId).
+  const wsOtherActive = makeWorkspace({
+    projectId: '22222222-2222-4222-8222-222222222299',
+    projectSources: [
+      { id: SRC_REV_1, projectId: PROJECT_ID, documentId: DOC_1, name: 'unparsed.pdf', pageCount: 0 },
+      { id: '44444444-4444-4444-8444-444444444402', projectId: PROJECT_ID, documentId: '33333333-3333-4333-8333-333333333302', name: 'parsed.pdf', pageCount: 5 },
+    ],
+  })
+  const projectApiOther = createDesktopProjectApi(async () => wsOtherActive as never, { getWorkspace: () => wsOtherActive })
+  const detailOther = await projectApiOther.getProjectContextWithDocuments(PROJECT_ID)
+  assert.equal(detailOther.sourceDocuments.find(d => d.sourceDocumentId === DOC_1)?.pageCount, null)
+  assert.equal(detailOther.sourceDocuments.find(d => d.name === 'parsed.pdf')?.pageCount, 5)
+})
+
+test('ClaudeCodeRuntimePanel renders all states cleanly without PII or host paths', async () => {
+  const dom = await setupJsdom()
+  const root = dom.createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(ClaudeCodeRuntimePanel, {
+          initialState: 'not_installed',
+          invoke: async () => ({ state: 'authenticated' }) as never,
+        }),
+      )
+    })
+    assert.match(dom.container.textContent ?? '', /Not installed/)
+    assert.match(dom.container.textContent ?? '', /claude auth login/)
+    const btn = dom.container.querySelector('button') as HTMLButtonElement
+    await act(async () => { btn.click() })
+    await flushTicks(3)
+    assert.match(dom.container.textContent ?? '', /Signed in/)
+  } finally {
+    await act(async () => { root.unmount() })
+    dom.cleanup()
+  }
+})

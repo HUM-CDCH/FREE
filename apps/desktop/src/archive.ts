@@ -10,7 +10,17 @@ import { schemaPathNames, type SavedSchemaDefinition, type SchemaNode } from 'ex
 import { tableCellReview, type CellEdit } from 'extraction/table-cell-review'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords.ts'
 import { batchTables } from './batch.ts'
-import { connectionKeyringAccount, containsAuthUrl, ddl as connections, decodeAsciiEscapesForAuthCheck } from './connections.ts'
+import {
+  connectionKeyringAccount,
+  connectionKeyringAccountV2,
+  containsAuthUrl,
+  ddl as connections,
+  decodeAsciiEscapesForAuthCheck,
+  defaultConnectionName,
+  providerKindSchema,
+  resolveModelLimits,
+  type ProviderKind,
+} from './connections.ts'
 import { parseDraft } from './definition.ts'
 import { CELLS_SLOT, computeCutDigestFromDb, legacyValueDigest } from './durable-helpers.ts'
 import { computeBatchSelectionDigest } from './engine.ts'
@@ -25,7 +35,7 @@ import { sliceUtf16Safe } from './rpc-frame.ts'
 class ArchiveError extends Error {}
 function invalid(): never { throw new ArchiveError('invalid_archive') }
 
-export const CURRENT_VERSION = 6
+export const CURRENT_VERSION = 7
 const LEGACY_PROVIDER_LABELS: Record<string, string> = {
   'codex-cli': 'Codex CLI',
   openai: 'OpenAI',
@@ -824,36 +834,98 @@ function scrubCheckpointsAndParts(
   return true
 }
 
+function connectionKeyringAccountsForV7Row(
+  profile: string,
+  row: { id: string; provider: string; baseUrl: string; keyBinding: string; legacyModel: string | null },
+): string[] {
+  const accounts: string[] = []
+  if (row.keyBinding === 'v1-model' && row.legacyModel) {
+    accounts.push(
+      connectionKeyringAccount(profile, {
+        id: row.id,
+        provider: row.provider,
+        baseUrl: row.baseUrl,
+        model: row.legacyModel,
+      }),
+    )
+    return accounts
+  }
+  if (row.keyBinding === 'v2') {
+    accounts.push(
+      connectionKeyringAccountV2(profile, {
+        id: row.id,
+        provider: row.provider,
+        baseUrl: row.baseUrl,
+      }),
+    )
+    if (row.legacyModel) {
+      accounts.push(
+        connectionKeyringAccount(profile, {
+          id: row.id,
+          provider: row.provider,
+          baseUrl: row.baseUrl,
+          model: row.legacyModel,
+        }),
+      )
+    }
+  }
+  return accounts
+}
+
 function collectScrubbedKeyringAccounts(db: DatabaseSync): string[] {
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='connection'").get()) {
     return []
   }
+  const cols = new Set(db.prepare('PRAGMA table_info(connection)').all().map(r => String(r.name)))
   const accounts = new Set<string>()
-  for (const row of db.prepare("SELECT profile,id,target,state FROM connection WHERE state<>'forgotten'").iterate()) {
-    const rawTarget = String(row.target)
-    if (!mightContainAuthUrlRaw(rawTarget) && !rawTarget.toLowerCase().includes('auth.openai.com')) continue
-    try {
-      const parsedTarget = JSON.parse(rawTarget) as Record<string, unknown>
-      const base = typeof parsedTarget.baseUrl === 'string' ? parsedTarget.baseUrl : ''
-      const badBase = isDisallowedAuthBaseUrl(base)
-      if (!badBase && !unknownContainsAuthUrl(parsedTarget)) continue
-      if (
-        parsedTarget.credential === 'remembered' &&
-        typeof parsedTarget.id === 'string' &&
-        typeof parsedTarget.provider === 'string' &&
-        typeof parsedTarget.baseUrl === 'string' &&
-        typeof parsedTarget.model === 'string'
-      ) {
-        accounts.add(
-          connectionKeyringAccount(String(row.profile), {
-            id: parsedTarget.id,
-            provider: parsedTarget.provider,
-            baseUrl: parsedTarget.baseUrl,
-            model: parsedTarget.model,
-          }),
-        )
+  if (cols.has('target')) {
+    for (const row of db.prepare("SELECT profile,id,target,state FROM connection WHERE state<>'forgotten'").iterate()) {
+      const rawTarget = String(row.target)
+      if (!mightContainAuthUrlRaw(rawTarget) && !rawTarget.toLowerCase().includes('auth.openai.com')) continue
+      try {
+        const parsedTarget = JSON.parse(rawTarget) as Record<string, unknown>
+        const base = typeof parsedTarget.baseUrl === 'string' ? parsedTarget.baseUrl : ''
+        const badBase = isDisallowedAuthBaseUrl(base)
+        if (!badBase && !unknownContainsAuthUrl(parsedTarget)) continue
+        if (
+          parsedTarget.credential === 'remembered' &&
+          typeof parsedTarget.id === 'string' &&
+          typeof parsedTarget.provider === 'string' &&
+          typeof parsedTarget.baseUrl === 'string' &&
+          typeof parsedTarget.model === 'string'
+        ) {
+          accounts.add(
+            connectionKeyringAccount(String(row.profile), {
+              id: parsedTarget.id,
+              provider: parsedTarget.provider,
+              baseUrl: parsedTarget.baseUrl,
+              model: parsedTarget.model,
+            }),
+          )
+        }
+      } catch { /* leave unparseable connection row untouched */ }
+    }
+    return [...accounts]
+  }
+  for (const row of db
+    .prepare("SELECT profile,id,name,provider,baseUrl,credential,keyBinding,legacyModel,state FROM connection WHERE state<>'forgotten'")
+    .iterate()) {
+    const base = String(row.baseUrl)
+    const legacyModel = row.legacyModel == null ? null : String(row.legacyModel)
+    const badBase = isDisallowedAuthBaseUrl(base) || containsAuthUrl(base)
+    const badModel = Boolean(legacyModel && containsAuthUrl(legacyModel))
+    if (!badBase && !badModel) continue
+    if (String(row.credential) === 'remembered') {
+      for (const acct of connectionKeyringAccountsForV7Row(String(row.profile), {
+        id: String(row.id),
+        provider: String(row.provider),
+        baseUrl: base,
+        keyBinding: String(row.keyBinding),
+        legacyModel,
+      })) {
+        accounts.add(acct)
       }
-    } catch { /* leave unparseable connection row untouched */ }
+    }
   }
   return [...accounts]
 }
@@ -897,13 +969,31 @@ function currentArchiveNeedsAuthScrub(db: DatabaseSync): boolean {
     }
   }
   if (tableNames.has('connection')) {
-    for (const row of db.prepare(`SELECT target FROM connection WHERE ${authCandidateSql('target', true)}`).iterate()) {
-      const raw = String(row.target)
-      try {
-        const parsed = JSON.parse(raw) as Record<string, unknown>
-        const base = typeof parsed.baseUrl === 'string' ? parsed.baseUrl : ''
-        if (isDisallowedAuthBaseUrl(base) || unknownContainsAuthUrl(parsed)) return true
-      } catch { /* ignore unparseable row */ }
+    const connCols = new Set(db.prepare('PRAGMA table_info(connection)').all().map(r => String(r.name)))
+    if (connCols.has('target')) {
+      for (const row of db.prepare(`SELECT target FROM connection WHERE ${authCandidateSql('target', true)}`).iterate()) {
+        const raw = String(row.target)
+        try {
+          const parsed = JSON.parse(raw) as Record<string, unknown>
+          const base = typeof parsed.baseUrl === 'string' ? parsed.baseUrl : ''
+          if (isDisallowedAuthBaseUrl(base) || unknownContainsAuthUrl(parsed)) return true
+        } catch { /* ignore unparseable row */ }
+      }
+    } else {
+      for (const row of db
+        .prepare(
+          `SELECT name,baseUrl,legacyModel FROM connection WHERE ${authCandidateSql('name')} OR ${authCandidateSql('baseUrl', true)} OR (legacyModel IS NOT NULL AND ${authCandidateSql('legacyModel')})`,
+        )
+        .iterate()) {
+        if (containsAuthUrl(String(row.name))) return true
+        if (isDisallowedAuthBaseUrl(String(row.baseUrl))) return true
+        if (row.legacyModel != null && containsAuthUrl(String(row.legacyModel))) return true
+      }
+    }
+  }
+  if (tableNames.has('route')) {
+    for (const row of db.prepare(`SELECT modelId FROM route WHERE ${authCandidateSql('modelId')}`).iterate()) {
+      if (containsAuthUrl(String(row.modelId))) return true
     }
   }
   if (tableNames.has('project_chat')) {
@@ -920,7 +1010,11 @@ function currentArchiveNeedsAuthScrub(db: DatabaseSync): boolean {
           ? (parsed.target as Record<string, unknown>)
           : null
         const targetBase = targetObj && typeof targetObj.baseUrl === 'string' ? targetObj.baseUrl : ''
-        if (isDisallowedAuthBaseUrl(targetBase) || unknownContainsAuthUrl(parsed)) return true
+        const reasoningObj = parsed.reasoningTarget && typeof parsed.reasoningTarget === 'object' && !Array.isArray(parsed.reasoningTarget)
+          ? (parsed.reasoningTarget as Record<string, unknown>)
+          : null
+        const reasoningBase = reasoningObj && typeof reasoningObj.baseUrl === 'string' ? reasoningObj.baseUrl : ''
+        if (isDisallowedAuthBaseUrl(targetBase) || isDisallowedAuthBaseUrl(reasoningBase) || unknownContainsAuthUrl(parsed)) return true
       } catch { /* ignore unparseable row */ }
     }
   }
@@ -1061,46 +1155,107 @@ function scrubArchiveAuthUrls(
     }
   }
   if (tableNames.has('connection')) {
-    const rows = db.prepare('SELECT profile,id,target,state FROM connection').all()
-    const updateConn = db.prepare("UPDATE connection SET target=?, state='forgotten' WHERE profile=? AND id=?")
-    const deleteAssign = tableNames.has('assignment')
-      ? db.prepare('DELETE FROM assignment WHERE profile=? AND id=?')
-      : null
-    for (const row of rows) {
-      const rawTarget = String(row.target)
-      if (!mightContainAuthUrlRaw(rawTarget) && !rawTarget.toLowerCase().includes('auth.openai.com')) continue
-      try {
-        const parsedTarget = JSON.parse(rawTarget) as Record<string, unknown>
-        const base = typeof parsedTarget.baseUrl === 'string' ? parsedTarget.baseUrl : ''
-        const badBase = isDisallowedAuthBaseUrl(base)
-        if (!badBase && !unknownContainsAuthUrl(parsedTarget)) continue
-        // Verify the original OS keychain entry was already deleted before rewriting baseUrl so a
-        // locked/unavailable OS keychain never leaves an orphaned credential after migration commits.
-        if (
-          String(row.state) !== 'forgotten' &&
-          parsedTarget.credential === 'remembered' &&
-          typeof parsedTarget.id === 'string' &&
-          typeof parsedTarget.provider === 'string' &&
-          typeof parsedTarget.baseUrl === 'string' &&
-          typeof parsedTarget.model === 'string'
-        ) {
-          const account = connectionKeyringAccount(String(row.profile), {
-            id: parsedTarget.id,
-            provider: parsedTarget.provider,
-            baseUrl: parsedTarget.baseUrl,
-            model: parsedTarget.model,
-          })
-          if (verifiedDeletedKeyringAccounts && !verifiedDeletedKeyringAccounts.has(account)) {
-            throw new ArchiveError('keyring_unavailable')
+    const connCols = new Set(db.prepare('PRAGMA table_info(connection)').all().map(r => String(r.name)))
+    if (connCols.has('target')) {
+      const rows = db.prepare('SELECT profile,id,target,state FROM connection').all()
+      const updateConn = db.prepare("UPDATE connection SET target=?, state='forgotten' WHERE profile=? AND id=?")
+      const deleteAssign = tableNames.has('assignment')
+        ? db.prepare('DELETE FROM assignment WHERE profile=? AND id=?')
+        : null
+      for (const row of rows) {
+        const rawTarget = String(row.target)
+        if (!mightContainAuthUrlRaw(rawTarget) && !rawTarget.toLowerCase().includes('auth.openai.com')) continue
+        try {
+          const parsedTarget = JSON.parse(rawTarget) as Record<string, unknown>
+          const base = typeof parsedTarget.baseUrl === 'string' ? parsedTarget.baseUrl : ''
+          const badBase = isDisallowedAuthBaseUrl(base)
+          if (!badBase && !unknownContainsAuthUrl(parsedTarget)) continue
+          // Verify the original OS keychain entry was already deleted before rewriting baseUrl so a
+          // locked/unavailable OS keychain never leaves an orphaned credential after migration commits.
+          if (
+            String(row.state) !== 'forgotten' &&
+            parsedTarget.credential === 'remembered' &&
+            typeof parsedTarget.id === 'string' &&
+            typeof parsedTarget.provider === 'string' &&
+            typeof parsedTarget.baseUrl === 'string' &&
+            typeof parsedTarget.model === 'string'
+          ) {
+            const account = connectionKeyringAccount(String(row.profile), {
+              id: parsedTarget.id,
+              provider: parsedTarget.provider,
+              baseUrl: parsedTarget.baseUrl,
+              model: parsedTarget.model,
+            })
+            if (verifiedDeletedKeyringAccounts && !verifiedDeletedKeyringAccounts.has(account)) {
+              throw new ArchiveError('keyring_unavailable')
+            }
+            scrubbedRememberedAccounts?.push(account)
           }
-          scrubbedRememberedAccounts?.push(account)
+          if (badBase) parsedTarget.baseUrl = 'https://redacted.invalid'
+          const scrubbed = scrubUnknownStringsAuthUrls(parsedTarget).value
+          deleteAssign?.run(row.profile, row.id)
+          updateConn.run(JSON.stringify(scrubbed), row.profile, row.id)
+          modified = true
+        } catch (error) {
+          if (error instanceof ArchiveError) throw error
+          /* leave unparseable connection row untouched */
         }
-        if (badBase) parsedTarget.baseUrl = 'https://redacted.invalid'
-        const scrubbed = scrubUnknownStringsAuthUrls(parsedTarget).value
-        deleteAssign?.run(row.profile, row.id)
-        updateConn.run(JSON.stringify(scrubbed), row.profile, row.id)
+      }
+    } else {
+      const rows = db.prepare('SELECT profile,id,name,provider,baseUrl,credential,keyBinding,legacyModel,state FROM connection').all()
+      const updateName = db.prepare('UPDATE connection SET name=? WHERE profile=? AND id=?')
+      const forgetConn = db.prepare(
+        "UPDATE connection SET name=?, baseUrl=?, legacyModel=?, state='forgotten' WHERE profile=? AND id=?",
+      )
+      const deleteRoute = tableNames.has('route')
+        ? db.prepare('DELETE FROM route WHERE profile=? AND connectionId=?')
+        : null
+      for (const row of rows) {
+        const name = String(row.name)
+        const base = String(row.baseUrl)
+        const legacyModel = row.legacyModel == null ? null : String(row.legacyModel)
+        const badBase = isDisallowedAuthBaseUrl(base) || containsAuthUrl(base)
+        const badModel = Boolean(legacyModel && containsAuthUrl(legacyModel))
+        const badName = containsAuthUrl(name)
+        if (!badBase && !badModel && !badName) continue
+        const cleanName = badName
+          ? sliceUtf16Safe(redactAuthUrls(name).trim(), 200).trim() || 'Redacted connection'
+          : name
+        if (!badBase && !badModel) {
+          updateName.run(cleanName, row.profile, row.id)
+          modified = true
+          continue
+        }
+        if (String(row.state) !== 'forgotten' && String(row.credential) === 'remembered') {
+          const accounts = connectionKeyringAccountsForV7Row(String(row.profile), {
+            id: String(row.id),
+            provider: String(row.provider),
+            baseUrl: base,
+            keyBinding: String(row.keyBinding),
+            legacyModel,
+          })
+          for (const account of accounts) {
+            if (verifiedDeletedKeyringAccounts && !verifiedDeletedKeyringAccounts.has(account)) {
+              throw new ArchiveError('keyring_unavailable')
+            }
+            scrubbedRememberedAccounts?.push(account)
+          }
+        }
+        const cleanBase = badBase ? 'https://redacted.invalid' : base
+        const cleanModel = badModel ? null : legacyModel
+        deleteRoute?.run(row.profile, row.id)
+        forgetConn.run(cleanName, cleanBase, cleanModel, row.profile, row.id)
         modified = true
-      } catch { /* leave unparseable connection row untouched */ }
+      }
+    }
+  }
+  if (tableNames.has('route')) {
+    const deleteRouteByRole = db.prepare('DELETE FROM route WHERE profile=? AND role=?')
+    for (const row of db.prepare('SELECT profile,role,modelId FROM route').all()) {
+      if (containsAuthUrl(String(row.modelId))) {
+        deleteRouteByRole.run(row.profile, row.role)
+        modified = true
+      }
     }
   }
   if (tableNames.has('project_chat')) {
@@ -1161,8 +1316,13 @@ function scrubArchiveAuthUrls(
           ? (parsed.target as Record<string, unknown>)
           : null
         const targetBase = targetObj && typeof targetObj.baseUrl === 'string' ? targetObj.baseUrl : ''
+        const reasoningObj = parsed.reasoningTarget && typeof parsed.reasoningTarget === 'object' && !Array.isArray(parsed.reasoningTarget)
+          ? (parsed.reasoningTarget as Record<string, unknown>)
+          : null
+        const reasoningBase = reasoningObj && typeof reasoningObj.baseUrl === 'string' ? reasoningObj.baseUrl : ''
         const hasAuthBaseUrl = isDisallowedAuthBaseUrl(targetBase)
-        if (!hasAuthBaseUrl && !unknownContainsAuthUrl(parsed)) continue
+        const hasAuthReasoningBaseUrl = isDisallowedAuthBaseUrl(reasoningBase)
+        if (!hasAuthBaseUrl && !hasAuthReasoningBaseUrl && !unknownContainsAuthUrl(parsed)) continue
         const jobId = String(row.job)
         const selRenames = emptyScopedRenames()
         const selNodeIds = new Map<string, string>()
@@ -1170,6 +1330,10 @@ function scrubArchiveAuthUrls(
         if (hasAuthBaseUrl && targetObj) {
           // Keep target.baseUrl syntactically valid for pinnedTarget URL parsing while removing any auth endpoint.
           targetObj.baseUrl = 'https://redacted.invalid'
+          changed = true
+        }
+        if (hasAuthReasoningBaseUrl && reasoningObj) {
+          reasoningObj.baseUrl = 'https://redacted.invalid'
           changed = true
         }
         if (parsed.schema !== undefined) {
@@ -1433,8 +1597,14 @@ function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
   let modified = false
   if (hasConnections) {
     // A restored archive must never reconnect to credentials bound to its old path.
-    db.exec('DELETE FROM assignment; DELETE FROM connection')
-    if (db.prepare('SELECT 1 FROM connection UNION ALL SELECT 1 FROM assignment').get()) invalid()
+    const hasRoute = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='route'").get()
+    const hasAssign = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='assignment'").get()
+    if (hasRoute) db.exec('DELETE FROM route')
+    if (hasAssign) db.exec('DELETE FROM assignment')
+    db.exec('DELETE FROM connection')
+    if (db.prepare('SELECT 1 FROM connection').get()) invalid()
+    if (hasRoute && db.prepare('SELECT 1 FROM route').get()) invalid()
+    if (hasAssign && db.prepare('SELECT 1 FROM assignment').get()) invalid()
     modified = true
   }
   if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_ingestion'").get()) {
@@ -1567,6 +1737,16 @@ CREATE TABLE IF NOT EXISTS source_revision(
 CREATE INDEX IF NOT EXISTS project_jobs ON job(project);
 `
 
+export const legacyConnectionsV6 = `
+CREATE TABLE IF NOT EXISTS connection(
+  profile TEXT, id TEXT, target TEXT NOT NULL CHECK(json_valid(target)),
+  state TEXT NOT NULL CHECK(state IN ('pending','active','revoked','forgotten')), PRIMARY KEY(profile,id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS assignment(
+  profile TEXT, role TEXT CHECK(role IN ('chat','schema','extract')), id TEXT NOT NULL, PRIMARY KEY(profile,role),
+  FOREIGN KEY(profile,id) REFERENCES connection
+) STRICT;`
+
 export const preferencesDdl = `
 CREATE TABLE IF NOT EXISTS preference(
   key TEXT PRIMARY KEY,
@@ -1576,7 +1756,7 @@ CREATE TABLE IF NOT EXISTS preference(
 // Compare the declared version against its complete schema, including indexes and triggers.
 function catalog(db: DatabaseSync, opening = false) {
   const version = db.prepare('PRAGMA user_version').get()?.user_version
-  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== 6)
+  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== 7)
     throw new ArchiveError('unsupported_version')
   if (db.prepare('PRAGMA application_id').get()?.application_id !== 0) invalid()
   const schema = (db: DatabaseSync) => db.prepare(
@@ -1588,6 +1768,8 @@ function catalog(db: DatabaseSync, opening = false) {
   try {
     if (!opening || initialized || version !== 0) {
       if (version === CURRENT_VERSION) {
+        expected.exec(queue + library + projectChat + preferencesDdl + batchTables + connections)
+      } else if (version === 6) {
         expected.exec(queue + library + projectChat + preferencesDdl + batchTables)
       } else if (version === 5) {
         expected.exec(queue + legacyLibraryV5 + projectChat + preferencesDdl)
@@ -1598,7 +1780,7 @@ function catalog(db: DatabaseSync, opening = false) {
         if (version === 2 || version === 3) expected.exec(legacyAdviceV2)
         if (version === 3) expected.exec(preferencesDdl)
       }
-      if (hasConnections) expected.exec(connections)
+      if (version !== CURRENT_VERSION && hasConnections) expected.exec(legacyConnectionsV6)
       if (actual.some(row => row.name === 'correction')) {
         expected.exec(version >= 5 ? reviews : legacyReviewsV4)
       }
@@ -2150,6 +2332,133 @@ function upgradeToV6(db: DatabaseSync, now: string): void {
   }
 }
 
+function upgradeToV7(db: DatabaseSync): void {
+  const hasConnection = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='connection'").get()
+  if (!hasConnection) {
+    db.exec(connections)
+    return
+  }
+  const connCols = new Set(db.prepare('PRAGMA table_info(connection)').all().map(r => String(r.name)))
+  if (!connCols.has('target')) {
+    db.exec(connections)
+    return
+  }
+  const hasAssignment = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='assignment'").get()
+  const dropTemps = () => {
+    for (const t of ['_mig_connection', '_mig_assignment']) {
+      try { db.exec(`DROP TABLE IF EXISTS temp.${t}`) } catch { /* ignore cleanup error */ }
+    }
+  }
+  dropTemps()
+  try {
+    db.exec('CREATE TEMP TABLE _mig_connection AS SELECT rowid AS _rowid, profile, id, target, state FROM connection ORDER BY rowid ASC')
+    if (hasAssignment) {
+      db.exec('CREATE TEMP TABLE _mig_assignment AS SELECT rowid AS _rowid, profile, role, id FROM assignment ORDER BY rowid ASC')
+      db.exec('DROP TABLE assignment')
+    }
+    db.exec('DROP TABLE connection')
+    db.exec(connections)
+
+    type MigratedMeta = {
+      id: string
+      provider: ProviderKind
+      model: string
+      contextTokens: number
+      maxTokens: number
+      active: boolean
+    }
+    const metaByKey = new Map<string, MigratedMeta>()
+    const insertConn = db.prepare(`
+      INSERT INTO connection(profile,id,name,provider,baseUrl,credential,keyBinding,legacyModel,state)
+      VALUES(?,?,?,?,?,?,?,?,?)
+    `)
+    for (const row of db.prepare('SELECT profile,id,target,state FROM temp._mig_connection ORDER BY _rowid ASC').all()) {
+      const profile = String(row.profile)
+      const id = String(row.id)
+      const state = String(row.state)
+      let parsed: Record<string, unknown>
+      try {
+        parsed = JSON.parse(String(row.target)) as Record<string, unknown>
+      } catch {
+        invalid()
+      }
+      const rawProvider = parsed.provider === 'codex' ? 'codex-cli' : String(parsed.provider ?? '')
+      const providerParsed = providerKindSchema.safeParse(rawProvider)
+      if (!providerParsed.success) invalid()
+      const provider = providerParsed.data
+      const model = typeof parsed.model === 'string' ? parsed.model : ''
+      const baseUrl =
+        provider === 'codex-cli' && (!parsed.baseUrl || parsed.baseUrl === '')
+          ? 'codex://local'
+          : typeof parsed.baseUrl === 'string'
+            ? parsed.baseUrl
+            : ''
+      const rawCred = parsed.credential === 'remembered' || parsed.credential === 'session' || parsed.credential === 'none'
+        ? parsed.credential
+        : 'none'
+      const keyBinding = rawCred === 'remembered' ? 'v1-model' : 'none'
+      const legacyModel = model || null
+      const name = defaultConnectionName(provider, model)
+      insertConn.run(profile, id, name, provider, baseUrl, rawCred, keyBinding, legacyModel, state)
+
+      const fallbackLimits = resolveModelLimits(provider, model || 'default')
+      const ctx =
+        typeof parsed.contextTokens === 'number' && Number.isSafeInteger(parsed.contextTokens) && parsed.contextTokens > 0
+          ? parsed.contextTokens
+          : fallbackLimits.contextTokens
+      const max =
+        typeof parsed.maxTokens === 'number' && Number.isSafeInteger(parsed.maxTokens) && parsed.maxTokens > 0 && parsed.maxTokens < ctx
+          ? parsed.maxTokens
+          : Math.min(fallbackLimits.maxTokens, ctx - 1)
+      metaByKey.set(`${profile}\0${id}`, {
+        id,
+        provider,
+        model,
+        contextTokens: ctx,
+        maxTokens: max,
+        active: state === 'active',
+      })
+    }
+
+    if (hasAssignment) {
+      const byProfile = new Map<string, Partial<Record<'chat' | 'schema' | 'extract', MigratedMeta>>>()
+      for (const row of db.prepare('SELECT profile,role,id FROM temp._mig_assignment ORDER BY _rowid ASC').all()) {
+        const profile = String(row.profile)
+        const roleName = String(row.role)
+        const connId = String(row.id)
+        const meta = metaByKey.get(`${profile}\0${connId}`)
+        if (!meta || !meta.active || !meta.model) continue
+        if (roleName !== 'chat' && roleName !== 'schema' && roleName !== 'extract') continue
+        let map = byProfile.get(profile)
+        if (!map) {
+          map = {}
+          byProfile.set(profile, map)
+        }
+        map[roleName] = meta
+      }
+      const insertRoute = db.prepare(`
+        INSERT INTO route(profile,role,connectionId,modelId,contextTokens,maxTokens)
+        VALUES(?,?,?,?,?,?)
+      `)
+      for (const [profile, roles] of byProfile) {
+        if (roles.extract) {
+          insertRoute.run(profile, 'fields', roles.extract.id, roles.extract.model, roles.extract.contextTokens, roles.extract.maxTokens)
+          insertRoute.run(profile, 'reasoning', roles.extract.id, roles.extract.model, roles.extract.contextTokens, roles.extract.maxTokens)
+        }
+        const effectiveChat = roles.chat ?? roles.extract
+        if (effectiveChat) {
+          insertRoute.run(profile, 'interaction', effectiveChat.id, effectiveChat.model, effectiveChat.contextTokens, effectiveChat.maxTokens)
+        }
+        if (roles.schema) {
+          insertRoute.run(profile, 'schemaSuggestion', roles.schema.id, roles.schema.model, roles.schema.contextTokens, roles.schema.maxTokens)
+        }
+      }
+    }
+  } finally {
+    dropTemps()
+  }
+}
+
 export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedKeyringAccounts: string[] } {
   try {
     const { version, initialized } = preflightMigrate(db)
@@ -2202,7 +2511,7 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
       db.exec('BEGIN IMMEDIATE')
       if (!db.isTransaction) invalid()
       if (!initialized) {
-        db.exec(queue + library + projectChat + preferencesDdl + batchTables)
+        db.exec(queue + library + projectChat + preferencesDdl + batchTables + connections)
       } else {
         const now = new Date().toISOString()
         if (version < 4) {
@@ -2371,6 +2680,11 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
           upgradeToV6(db, now)
         }
 
+        // Upgrade v0..v6 connections & assignments to unconditional v7 connection + route tables.
+        if (version < 7) {
+          upgradeToV7(db)
+        }
+
         // Scrub legacy auth URLs deterministically across every remaining table
         // (project, extraction_schema, connection, selection, part/checkpoint, command, correction, project_chat).
         if (scrubArchiveAuthUrls(db, scrubbedKeyringAccounts, verifiedDeleted)) {
@@ -2422,7 +2736,17 @@ function install(source: string, destination: string, live?: DatabaseSync) {
       if (live) {
         scrubBackupSnapshot(db, hasConnections)
       } else {
-        if (hasConnections && db.prepare('SELECT 1 FROM connection UNION ALL SELECT 1 FROM assignment').get()) invalid()
+        if (hasConnections) {
+          if (db.prepare('SELECT 1 FROM connection').get()) invalid()
+          if (
+            db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='route'").get() &&
+            db.prepare('SELECT 1 FROM route').get()
+          ) invalid()
+          if (
+            db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='assignment'").get() &&
+            db.prepare('SELECT 1 FROM assignment').get()
+          ) invalid()
+        }
         if (
           db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_ingestion'").get() &&
           db.prepare("SELECT 1 FROM source_ingestion WHERE sourcePath<>'' OR sha256<>'' LIMIT 1").get()

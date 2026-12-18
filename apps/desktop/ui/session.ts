@@ -1,11 +1,22 @@
 import { createContext, useContext } from 'react'
+import type { ExtractionSettings } from 'extraction/extraction-method'
+import type { ProviderKind } from '../../studio/shared/modelConfig.contract'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract'
 import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
 import type { Role, Target } from '../src/connections.ts'
 import type { HardwareReport } from '../src/hardware.ts'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 
-export const providers = { 'codex-cli': 'Codex CLI', openai: 'OpenAI', 'openai-compatible': 'OpenAI compatible' }
+export const providers: Record<ProviderKind, string> = {
+  ollama: 'Ollama',
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  google: 'Google',
+  'codex-cli': 'Codex CLI',
+  'claude-code': 'Claude Code',
+  'openai-compatible': 'OpenAI compatible',
+  vllm: 'vLLM',
+}
 
 export type DesktopProject = Omit<WorkspaceState['projects'][number], 'createdAt' | 'pinned' | 'pinnedAt'> & {
   createdAt?: string
@@ -67,12 +78,20 @@ export type DesktopSchemaRecord = Omit<WorkspaceState['schemas'][number], 'defin
  * `extractionSchemas`, `effectiveRoles`, and v4 `schemas` metadata) while remaining 100%
  * compatible with the base `WorkspaceState` type.
  */
-export type DesktopWorkspaceState = Omit<WorkspaceState, 'projects' | 'projectSources' | 'sources' | 'schemas' | 'jobs'> & {
+export type DesktopWorkspaceState = Omit<
+  WorkspaceState,
+  'projects' | 'projectSources' | 'sources' | 'schemas' | 'jobs' | 'roles' | 'connectionRecords' | 'routes' | 'keyStates' | 'extractionSettings'
+> & {
   projects: DesktopProject[]
   projectSources: DesktopProjectSource[]
   sources: DesktopSource[]
   schemas: DesktopSchemaRecord[]
   jobs: DesktopJobSummary[]
+  roles: Partial<Record<Role | 'fields' | 'reasoning', Target | undefined>>
+  connectionRecords?: WorkspaceState['connectionRecords']
+  routes?: WorkspaceState['routes']
+  keyStates?: WorkspaceState['keyStates']
+  extractionSettings?: ExtractionSettings
   extractionSchemas?: DesktopExtractionSchemaSummary[]
   effectiveRoles?: Partial<Record<Role, string | null>>
 }
@@ -152,6 +171,7 @@ const errors: Record<string, string> = {
   document_busy: 'This PDF has an active extraction or import in progress. Wait for it to finish or stop it first.',
   unknown_batch: 'That batch extraction is no longer available.',
   unknown_ingestion: 'That document import entry is no longer available.',
+  claude_not_installed: 'Claude Code CLI is not installed. Install Claude Code and run "claude auth login", or choose another provider.',
 }
 
 export function errorCodeOf(error: unknown): string {
@@ -289,13 +309,43 @@ export function assignedTarget(data: DesktopWorkspaceState, role: Role): Target 
 }
 
 export function destination(data: DesktopWorkspaceState, role: Role) {
-  const target = effectiveRoleTarget(data, role)
+  const target = role === 'extract'
+    ? (data.roles.fields ?? effectiveRoleTarget(data, 'extract'))
+    : effectiveRoleTarget(data, role)
   if (
     target &&
     target.credential !== 'forgotten' &&
     !data.sessionMissing.includes(target.id) &&
     !isCodexTargetUnavailable(data, target)
   ) return target
+}
+
+/**
+ * Resolves the active `reasoning` extraction destination (falling back to the `fields` / `extract`
+ * destination when `reasoning` is not assigned separately).
+ */
+export function reasoningDestination(data: DesktopWorkspaceState): Target | undefined {
+  const target = data.roles.reasoning ?? data.roles.fields ?? effectiveRoleTarget(data, 'extract')
+  if (
+    target &&
+    target.credential !== 'forgotten' &&
+    !data.sessionMissing.includes(target.id) &&
+    !isCodexTargetUnavailable(data, target)
+  ) return target
+}
+
+/**
+ * Resolves the extraction `fields` target and optional distinct `reasoning` target for dual-role
+ * admission, batch opening, and consent disclosure.
+ */
+export function extractDestinations(data: DesktopWorkspaceState): {
+  fields: Target | undefined
+  reasoning: Target | undefined
+} {
+  const fields = destination(data, 'extract')
+  const rawReasoning = reasoningDestination(data)
+  const reasoning = rawReasoning && (!fields || !sameTarget(fields, rawReasoning)) ? rawReasoning : undefined
+  return { fields, reasoning }
 }
 
 /** Stable `document.id` for a project source entry (falls back gracefully before Wave 2 adds `documentId`). */

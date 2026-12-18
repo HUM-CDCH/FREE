@@ -1,0 +1,374 @@
+// @vitest-environment jsdom
+
+import '@testing-library/jest-dom/vitest'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { sourceBatchReading, type ExtractionSettings } from 'extraction/extraction-method'
+import type { ExtractionModelListing } from '../shared/extraction.contract'
+import {
+  DEPLOYMENT_CONNECTION_IDS,
+  type ModelConfig,
+  type ModelConnection,
+  type ProbeResult,
+  type ProviderDescriptor,
+} from '../shared/modelConfig.contract'
+import { DESKTOP_HTTP_FORBIDDEN_ERROR } from './durableApi'
+import {
+  clearModelKeys,
+  modelKeyFor,
+  removeModelKey,
+  retainModelKeys,
+  saveModelKey,
+  storedModelKeys,
+} from './modelKeys/modelKeyStore'
+import ProviderConfigPage from './providerConfig/ProviderConfigPage'
+import {
+  getModelConfig,
+  onModelConfigSaved,
+  probeModelConnection,
+  putModelConfig,
+} from './providerConfig/providerConfig.data'
+import {
+  createDefaultHttpProviderConfigApi,
+  defaultHttpProviderConfigApi,
+  getDefaultProviderConfigApi,
+  setDefaultProviderConfigApiForbidden,
+  type ProviderConfigApi,
+  type ProviderConfigApplyInput,
+  type ProviderConfigProbeInput,
+} from './providerConfigApi'
+import { ProviderConfigApiProvider } from './ProviderConfigApiProvider'
+
+const OPENAI_ID = '22222222-2222-4222-8222-222222222222'
+const COMPAT_ID = '33333333-3333-4333-8333-333333333333'
+const OPENAI_BASE = 'https://api.openai.com/v1'
+const COMPAT_BASE = 'https://gateway.example.test/v1'
+
+const PROVIDERS: ProviderDescriptor[] = [
+  { kind: 'ollama', label: 'Ollama', transport: 'http', defaultBaseUrl: 'http://127.0.0.1:11434', authentication: 'optional', supportsNuextract: false },
+  { kind: 'openai', label: 'OpenAI', transport: 'http', defaultBaseUrl: OPENAI_BASE, authentication: 'managed', supportsNuextract: false },
+  { kind: 'anthropic', label: 'Anthropic', transport: 'http', defaultBaseUrl: 'https://api.anthropic.com/v1', authentication: 'managed', supportsNuextract: false },
+  { kind: 'google', label: 'Google', transport: 'http', defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta', authentication: 'managed', supportsNuextract: false },
+  { kind: 'codex-cli', label: 'Codex CLI', transport: 'cli', defaultBaseUrl: null, authentication: 'external', supportsNuextract: false },
+  { kind: 'claude-code', label: 'Claude Code', transport: 'cli', defaultBaseUrl: null, authentication: 'external', supportsNuextract: false },
+  { kind: 'openai-compatible', label: 'OpenAI-compatible', transport: 'http', defaultBaseUrl: null, authentication: 'optional', supportsNuextract: false },
+  { kind: 'vllm', label: 'vLLM', transport: 'http', defaultBaseUrl: null, authentication: 'optional', supportsNuextract: true },
+]
+
+const CODEX_CONN: ModelConnection = {
+  id: DEPLOYMENT_CONNECTION_IDS.codexCli,
+  name: 'Codex CLI',
+  provider: 'codex-cli',
+  baseUrl: null,
+  hasKey: false,
+}
+
+const OPENAI_CONN: ModelConnection = {
+  id: OPENAI_ID,
+  name: 'Lab OpenAI',
+  provider: 'openai',
+  baseUrl: OPENAI_BASE,
+  hasKey: true,
+}
+
+const COMPAT_CONN: ModelConnection = {
+  id: COMPAT_ID,
+  name: 'Custom Gateway',
+  provider: 'openai-compatible',
+  baseUrl: COMPAT_BASE,
+  hasKey: true,
+}
+
+const EXTRACTION_LISTING: ExtractionModelListing = {
+  defaults: { fields: 'desktop:openai:gpt-5-mini', reasoning: 'desktop:openai:gpt-5' },
+  models: [
+    { key: 'desktop:openai:gpt-5-mini', repo: 'OpenAI · gpt-5-mini', roles: ['fields', 'reasoning'], reachable: true, serving: true },
+    { key: 'desktop:openai:gpt-5', repo: 'OpenAI · gpt-5', roles: ['fields', 'reasoning'], reachable: true, serving: true },
+  ],
+}
+
+const INGESTION_LISTING = {
+  defaults: { ocr: 'surya', layout: 'heron_101' },
+  models: {
+    ocr: [
+      { key: 'surya', label: 'Surya 2', serving: true },
+      { key: 'granite_docling_v2_2b', label: 'Granite Docling v2 2B', serving: true },
+    ],
+    layout: [
+      { key: 'heron_101', label: 'Heron-101', serving: true },
+    ],
+  },
+}
+
+const desktopArticleIssue = (settings: ExtractionSettings): string | null => {
+  if (!settings.article) return null
+  return sourceBatchReading(settings.article) === 'source_spans'
+    ? null
+    : 'Desktop supports the source-spans reader only.'
+}
+
+const desktopBaseUrlIssue = (provider: string, baseUrl: string): string | null => {
+  if (provider === 'openai' && baseUrl !== OPENAI_BASE) {
+    return 'OpenAI uses the official API endpoint. Use OpenAI-compatible for custom gateways.'
+  }
+  return null
+}
+
+afterEach(() => {
+  cleanup()
+  setDefaultProviderConfigApiForbidden(false)
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+describe('ProviderConfigApi fail-closed seam', () => {
+  it('fails closed on every default HTTP & localStorage helper when forbidden, with zero fetch or localStorage access', async () => {
+    const fetchSpy = vi.fn(async () => {
+      throw new Error('unexpected_fetch')
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    let localStorageAccessed = false
+    const originalStorage = Object.getOwnPropertyDescriptor(window, 'localStorage')
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      get() {
+        localStorageAccessed = true
+        throw new Error('unexpected_localStorage')
+      },
+    })
+
+    setDefaultProviderConfigApiForbidden(true)
+    try {
+      expect(() => getDefaultProviderConfigApi()).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      expect(() => createDefaultHttpProviderConfigApi('acct-1')).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      expect(() => defaultHttpProviderConfigApi.scopeId()).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      await expect(defaultHttpProviderConfigApi.load()).rejects.toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      await expect(defaultHttpProviderConfigApi.probe({ connection: OPENAI_CONN })).rejects.toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      await expect(
+        defaultHttpProviderConfigApi.apply({
+          config: {
+            connections: [],
+            routes: { schemaSuggestion: null, interaction: null },
+            extractionModels: {},
+            ingestionModels: {},
+            extractionSettings: {},
+          },
+          keys: [],
+          removedKeys: [],
+        }),
+      ).rejects.toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      expect(() => defaultHttpProviderConfigApi.subscribeSaved?.(() => {})).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+
+      // Sealed direct transport & modelKeyStore helpers
+      await expect(getModelConfig()).rejects.toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      await expect(
+        putModelConfig({
+          connections: [],
+          routes: { schemaSuggestion: null, interaction: null },
+          extractionModels: {},
+          ingestionModels: {},
+          extractionSettings: {},
+        }),
+      ).rejects.toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      await expect(probeModelConnection(OPENAI_CONN)).rejects.toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      expect(() => onModelConfigSaved(() => {})).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+
+      expect(() => storedModelKeys('acct-1')).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      expect(() => modelKeyFor('acct-1', OPENAI_CONN)).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      expect(() => saveModelKey('acct-1', OPENAI_CONN, 'sk-test')).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      expect(() => removeModelKey('acct-1', OPENAI_ID)).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      expect(() => retainModelKeys('acct-1', [OPENAI_CONN])).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      expect(() => clearModelKeys('acct-1')).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+
+      // Mounting ProviderConfigPage without ProviderConfigApiProvider fails closed immediately
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+      expect(() => render(<ProviderConfigPage onClose={() => {}} />)).toThrow(DESKTOP_HTTP_FORBIDDEN_ERROR)
+      consoleError.mockRestore()
+
+      expect(fetchSpy).not.toHaveBeenCalled()
+      expect(localStorageAccessed).toBe(false)
+    } finally {
+      if (originalStorage) Object.defineProperty(window, 'localStorage', originalStorage)
+    }
+  })
+
+  it('mounts ProviderConfigPage across Models, Connections, Advanced, and AdvancedGuide with zero fetch or localStorage access', async () => {
+    const fetchSpy = vi.fn(async () => {
+      throw new Error('unexpected_fetch')
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    let localStorageAccessed = false
+    const originalStorage = Object.getOwnPropertyDescriptor(window, 'localStorage')
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      get() {
+        localStorageAccessed = true
+        throw new Error('unexpected_localStorage')
+      },
+    })
+
+    const probesSeen: ProviderConfigProbeInput[] = []
+    const appliesSeen: ProviderConfigApplyInput[] = []
+
+    const initialConfig: ModelConfig = {
+      connections: [OPENAI_CONN, COMPAT_CONN],
+      routes: { schemaSuggestion: null, interaction: null },
+      extractionModels: { fields: 'desktop:openai:gpt-5-mini', reasoning: 'desktop:openai:gpt-5' },
+      ingestionModels: { ocr: 'surya' },
+      extractionSettings: {},
+    }
+
+    const mockApi: ProviderConfigApi = {
+      scopeId: () => 'desktop-profile',
+      capabilities: {
+        keyPersistence: 'keychain',
+        articleIssue: desktopArticleIssue,
+        baseUrlIssue: desktopBaseUrlIssue,
+        ingestionSourceCopy: 'Choose the local OCR engine and layout detector.',
+        extractionModelCopy: {
+          source: 'Choose models from your configured connections.',
+          group: 'Configured extraction models',
+          empty: 'Choose a connection to configure extraction models.',
+          hint: 'Field values and reasoning can run on separate models.',
+          defaultLabel: 'Not configured',
+          labelForKey: (key, listing) =>
+            key ? (listing?.models.find((m) => m.key === key)?.repo ?? key) : 'Not configured',
+        },
+        renderProviderRuntime: (provider) =>
+          provider === 'codex-cli' ? <div data-testid="desktop-codex-runtime">Codex CLI runtime ready</div> : null,
+      },
+      async load() {
+        return {
+          config: initialConfig,
+          providers: PROVIDERS,
+          deployment: { connections: [CODEX_CONN], defaultRoute: null },
+          extractionListing: EXTRACTION_LISTING,
+          ingestionListing: INGESTION_LISTING,
+          keyStates: {
+            [OPENAI_ID]: { hasKey: true, credential: 'remembered', provider: 'openai', baseUrl: OPENAI_BASE },
+            [COMPAT_ID]: { hasKey: true, credential: 'session', provider: 'openai-compatible', baseUrl: COMPAT_BASE },
+          },
+          ocrModel: 'surya',
+        }
+      },
+      async probe(input): Promise<ProbeResult> {
+        probesSeen.push(input)
+        return {
+          checkedAt: '2026-12-18T10:00:00.000Z',
+          status: 'connected',
+          message: 'Connected.',
+          catalog: [{ id: 'gpt-5-mini', label: 'gpt-5-mini' }],
+        }
+      },
+      async apply(input) {
+        appliesSeen.push(input)
+        return input.config
+      },
+    }
+
+    setDefaultProviderConfigApiForbidden(true)
+    try {
+      render(
+        <ProviderConfigApiProvider api={mockApi}>
+          <ProviderConfigPage onClose={() => {}} />
+        </ProviderConfigApiProvider>,
+      )
+
+      // 1. Models tab loads with zero fetch/localStorage; probes used useStoredKey: true (never plaintext keys!)
+      await screen.findByText('Reading documents')
+      expect(screen.getByText('Choose the local OCR engine and layout detector.')).toBeInTheDocument()
+      expect(screen.getByText('Choose models from your configured connections.')).toBeInTheDocument()
+
+      await waitFor(() => {
+        const openaiProbe = probesSeen.find((p) => p.connection.id === OPENAI_ID)
+        expect(openaiProbe).toBeDefined()
+        expect(openaiProbe?.useStoredKey).toBe(true)
+        expect(openaiProbe?.typedKey).toBeUndefined()
+      })
+
+      // Step 1 OCR selection updates draft & sends ocrModel on Apply
+      fireEvent.click(screen.getByRole('button', { name: 'Text recognition' }))
+      fireEvent.click(screen.getByRole('option', { name: /Granite Docling v2 2B/ }))
+      const applyBtn = screen.getByRole('button', { name: 'Apply' })
+      expect(applyBtn).toBeEnabled()
+      fireEvent.click(applyBtn)
+      await waitFor(() => expect(appliesSeen).toHaveLength(1))
+      expect(appliesSeen[0]!.ocrModel).toBe('granite_docling_v2_2b')
+      expect(appliesSeen[0]!.config.ingestionModels.ocr).toBe('granite_docling_v2_2b')
+
+      // 2. Connections tab: keychain labels, runtime slot, remember checkbox, fixed-host baseUrlIssue
+      fireEvent.click(screen.getByRole('tab', { name: /Connections/ }))
+      // First connection is deployment Codex CLI -> custom runtime slot renders!
+      expect(screen.getByTestId('desktop-codex-runtime')).toHaveTextContent('Codex CLI runtime ready')
+
+      // Select Lab OpenAI -> shows "Key saved in system keychain" (not "in this browser")
+      fireEvent.click(screen.getByRole('button', { name: /Lab OpenAI/ }))
+      expect(screen.getByText('Key saved in system keychain')).toBeInTheDocument()
+      expect(screen.queryByText('Key saved in this browser')).not.toBeInTheDocument()
+
+      // Editing Base URL on fixed-host OpenAI triggers baseUrlIssue and blocks Apply
+      const baseUrlInput = screen.getByLabelText('Base URL')
+      fireEvent.change(baseUrlInput, { target: { value: 'https://evil.example.test/v1' } })
+      expect(screen.getByText(/OpenAI uses the official API endpoint/)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled()
+
+      // Restore official OpenAI Base URL, replace key with Remember defaulting to unchecked (session-only per product contract)
+      fireEvent.change(baseUrlInput, { target: { value: OPENAI_BASE } })
+      fireEvent.click(screen.getByRole('button', { name: 'Replace' }))
+      const rememberCheckbox = screen.getByRole('checkbox', { name: 'Remember key in OS keychain' })
+      expect(rememberCheckbox).not.toBeChecked()
+      fireEvent.click(rememberCheckbox)
+      expect(rememberCheckbox).toBeChecked()
+      fireEvent.click(rememberCheckbox)
+      expect(rememberCheckbox).not.toBeChecked()
+      fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'sk-session-123456' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+      await waitFor(() => expect(appliesSeen).toHaveLength(2))
+      expect(appliesSeen[1]!.keys).toEqual([
+        { connectionId: OPENAI_ID, key: 'sk-session-123456', remember: false },
+      ])
+      await screen.findByText('Key active for this session')
+
+      // 3. Advanced tab + AdvancedGuide: articleIssue disables unsupported choices & starting points, formats opaque keys
+      fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Customize' }))
+
+      const selectByLabel = (select: HTMLElement, text: string) => {
+        const option = within(select).getByRole('option', { name: text }) as HTMLOptionElement
+        fireEvent.change(select, { target: { value: option.value } })
+      }
+
+      // Bounded source units and other non-source_spans choices are disabled with Desktop's explanatory reason
+      const boundedRadio = screen.getByRole('radio', { name: 'Bounded source units' })
+      expect(boundedRadio).toBeDisabled()
+      expect(screen.getAllByText('(Desktop supports the source-spans reader only.)').length).toBeGreaterThanOrEqual(1)
+      // Large checks (grounding_overflow) remain enabled!
+      const settingSelect = screen.getByRole('combobox', { name: 'One-record setting' })
+      selectByLabel(settingSelect, 'Evidence: Large checks')
+      expect(screen.getByRole('radio', { name: 'Leave unchecked' })).toBeEnabled()
+      expect(screen.getByRole('radio', { name: 'Check in windows' })).toBeEnabled()
+
+      // Effective settings formats opaque Desktop extraction model keys via labelForKey
+      selectByLabel(settingSelect, 'Effective settings')
+      const effectiveSummaryLine = screen.getByText(/field values OpenAI · gpt-5-mini, reasoning OpenAI · gpt-5\./)
+      expect(effectiveSummaryLine).toBeInTheDocument()
+      expect(effectiveSummaryLine).not.toHaveTextContent(/desktop:openai:/)
+
+      // AdvancedGuide disables unsupported starting point ("Explore spans and template policies")
+      fireEvent.click(screen.getByRole('button', { name: 'How this works' }))
+      const dialog = screen.getByRole('dialog')
+      const guideSectionSelect = within(dialog).getByRole('combobox', { name: 'Guide section' })
+      selectByLabel(guideSectionSelect, 'Explore spans and template policies')
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Show changes' }))
+      expect(within(dialog).getByText('Desktop supports the source-spans reader only.')).toBeInTheDocument()
+      expect(within(dialog).getByRole('button', { name: 'Use these settings' })).toBeDisabled()
+
+      expect(fetchSpy).not.toHaveBeenCalled()
+      expect(localStorageAccessed).toBe(false)
+    } finally {
+      if (originalStorage) Object.defineProperty(window, 'localStorage', originalStorage)
+    }
+  })
+})

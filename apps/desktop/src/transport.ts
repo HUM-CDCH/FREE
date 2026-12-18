@@ -2,11 +2,21 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { accessSync, constants as fsConstants, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
+import type { ProbeResult, ProbeStatus } from '../../studio/shared/modelConfig.contract.ts'
 import { format } from './format.ts'
-import { containsAuthUrl, httpBaseUrl, validateConfig, type CodexAccountPin, type ModelConfig } from './connections.ts'
+import {
+  containsAuthUrl,
+  httpBaseUrl,
+  isValidModelId,
+  validateConfig,
+  type ClaudeAccountPin,
+  type CodexAccountPin,
+  type ModelConfig,
+  type ProviderKind,
+} from './connections.ts'
 import { sliceUtf16Safe } from './rpc-frame.ts'
 import type { CodexAcquireResult, CodexExecutableLease } from './codex-runtime.ts'
 
@@ -18,11 +28,14 @@ export type Request = {
   schema?: Record<string, unknown>
   responseFormat?: ResponseFormat
   max_tokens: number
+  nuextractMode?: boolean
+  timeoutMs?: number
 }
 export type Reply = { text: string; inputTokens: number; outputTokens: number; finish?: 'length' }
 export type BeforeRetry = () => Promise<void> | void
-export type HttpModelInfo = { id: string }
-export type ListHttpModelsInput = { providerId: 'openai' | 'openai-compatible'; baseUrl?: string; apiKey?: string }
+export type HttpModelInfo = { id: string; label?: string }
+export type HttpProviderKind = Exclude<ProviderKind, 'codex-cli' | 'claude-code'>
+export type ListHttpModelsInput = { providerId: HttpProviderKind; baseUrl?: string | null; apiKey?: string }
 
 class Failure extends Error {
   readonly unbilled: boolean
@@ -306,7 +319,12 @@ export function classifyHttp4xxError(errBody: string): 'context_exceeded' | 'ext
 
 const HTTP_MODELS_TIMEOUT_MS = 15_000
 const HTTP_MODELS_MAX_BYTES = 1024 * 1024
-const HTTP_MODEL_ID_RE = /^[\w][\w.:/+\-]{0,255}$/
+const HTTP_MODELS_MAX_PAGES = 20
+const HTTP_MODELS_MAX_COUNT = 10_000
+const HTTP_COMPLETION_MAX_BYTES = 16 * 1024 * 1024
+const HTTP_ERROR_MAX_BYTES = 512 * 1024
+export const DEFAULT_HTTP_CALL_TIMEOUT_MS = 300_000
+export const CLAUDE_STATIC_MODELS = ['fable', 'opus', 'sonnet', 'haiku'] as const
 
 const LEADING_REASONING_RE = /^\s*<think>[\s\S]*?<\/think>\s*/
 const OUTER_JSON_FENCE_RE = /^```(?:json)?\s*([\s\S]*?)\s*```$/
@@ -368,51 +386,306 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
   return new TextDecoder('utf-8', { fatal: true }).decode(merged)
 }
 
+function appendUrlPath(baseUrl: string, resource: string): string {
+  return `${baseUrl.replace(/\/+$/, '')}/${resource.replace(/^\/+/, '')}`
+}
+
+function discoveryHeaders(providerId: HttpProviderKind, apiKey?: string): Record<string, string> {
+  if (providerId === 'anthropic') {
+    return {
+      Accept: 'application/json',
+      'anthropic-version': '2023-06-01',
+      ...(apiKey ? { 'x-api-key': apiKey } : {}),
+    }
+  }
+  if (providerId === 'google') {
+    return {
+      Accept: 'application/json',
+      ...(apiKey ? { 'x-goog-api-key': apiKey } : {}),
+    }
+  }
+  return {
+    Accept: 'application/json',
+    ...(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}),
+  }
+}
+
 export async function listHttpModels(
   input: ListHttpModelsInput,
   signal?: AbortSignal,
 ): Promise<HttpModelInfo[]> {
   if (!input || typeof input !== 'object') throw Error('invalid_connection')
+  const providerId = input.providerId
   const baseUrl = httpBaseUrl(input)
   const apiKey = input.apiKey
   if (signal?.aborted) reject('cancelled', true)
   const timeout = AbortSignal.timeout(HTTP_MODELS_TIMEOUT_MS)
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
+  const resource = providerId === 'ollama' ? 'api/tags' : 'models'
+  const seen = new Map<string, string>()
+  let bytesRead = 0
+  let nextParams: Record<string, string> | null = null
+
   try {
-    const response = await fetch(baseUrl + '/models', {
-      method: 'GET',
-      redirect: 'error',
-      signal: combined,
-      headers: {
-        Accept: 'application/json',
-        ...(apiKey && { Authorization: 'Bearer ' + apiKey }),
-      },
-    })
-    if (!response.ok) {
-      if (response.status === 401 || response.status === 403) reject('credential_rejected', true)
-      reject('provider_unavailable', true)
+    for (let page = 0; page === 0 || nextParams; page++) {
+      if (page >= HTTP_MODELS_MAX_PAGES) reject('provider_unavailable', true)
+      let url = appendUrlPath(baseUrl, resource)
+      if (nextParams) {
+        const u = new URL(url)
+        for (const [k, v] of Object.entries(nextParams)) u.searchParams.set(k, v)
+        url = u.href
+      }
+      const response = await fetch(url, {
+        method: 'GET',
+        redirect: 'error',
+        signal: combined,
+        headers: discoveryHeaders(providerId, apiKey),
+      })
+      if (!response.ok) {
+        const errRaw = await readBoundedText(response, Math.min(HTTP_ERROR_MAX_BYTES, HTTP_MODELS_MAX_BYTES)).catch(() => '')
+        if (response.status === 401 || response.status === 403) reject('credential_rejected', true)
+        if (providerId === 'google' && response.status === 400 && /api[_ ]key.*(?:invalid|not valid|expired)|API_KEY_INVALID/i.test(errRaw)) {
+          reject('credential_rejected', true)
+        }
+        reject('provider_unavailable', true)
+      }
+      const remaining = HTTP_MODELS_MAX_BYTES - bytesRead
+      if (remaining <= 0) reject('provider_unavailable', true)
+      const raw = await readBoundedText(response, remaining)
+      bytesRead += Buffer.byteLength(raw, 'utf8')
+      rejectEcho(raw, apiKey)
+      let parsed: Record<string, unknown>
+      try { parsed = object(raw) } catch { reject('provider_unavailable', true) }
+
+      if (providerId === 'ollama') {
+        if (!Array.isArray(parsed.models)) reject('provider_unavailable', true)
+        for (const item of parsed.models) {
+          if (!item || typeof item !== 'object') continue
+          const rec = item as Record<string, unknown>
+          const id = typeof rec.name === 'string' ? rec.name : typeof rec.model === 'string' ? rec.model : undefined
+          if (!id || !isValidModelId('ollama', id) || (apiKey && id.includes(apiKey))) continue
+          if (!seen.has(id)) {
+            if (seen.size >= HTTP_MODELS_MAX_COUNT) reject('provider_unavailable', true)
+            seen.set(id, id)
+          }
+        }
+        nextParams = null
+      } else if (providerId === 'google') {
+        if (!Array.isArray(parsed.models)) reject('provider_unavailable', true)
+        for (const item of parsed.models) {
+          if (!item || typeof item !== 'object') continue
+          const rec = item as Record<string, unknown>
+          const rawName = typeof rec.name === 'string' ? rec.name : undefined
+          if (!rawName) continue
+          const id = rawName.startsWith('models/') ? rawName.slice('models/'.length) : rawName
+          if (!isValidModelId('google', id) || (apiKey && id.includes(apiKey))) continue
+          const displayName =
+            typeof rec.displayName === 'string' && rec.displayName.trim() && !containsAuthUrl(rec.displayName)
+              ? rec.displayName.trim()
+              : id
+          if (!seen.has(id)) {
+            if (seen.size >= HTTP_MODELS_MAX_COUNT) reject('provider_unavailable', true)
+            seen.set(id, displayName)
+          }
+        }
+        const token = parsed.nextPageToken
+        if (token !== undefined && typeof token !== 'string') reject('provider_unavailable', true)
+        nextParams = token ? { pageToken: token } : null
+      } else if (providerId === 'anthropic') {
+        if (!Array.isArray(parsed.data)) reject('provider_unavailable', true)
+        for (const item of parsed.data) {
+          if (!item || typeof item !== 'object') continue
+          const rec = item as Record<string, unknown>
+          const id = typeof rec.id === 'string' ? rec.id : undefined
+          if (!id || !isValidModelId('anthropic', id) || (apiKey && id.includes(apiKey))) continue
+          const label =
+            typeof rec.display_name === 'string' && rec.display_name.trim() && !containsAuthUrl(rec.display_name)
+              ? rec.display_name.trim()
+              : id
+          if (!seen.has(id)) {
+            if (seen.size >= HTTP_MODELS_MAX_COUNT) reject('provider_unavailable', true)
+            seen.set(id, label)
+          }
+        }
+        if (parsed.has_more === true) {
+          if (typeof parsed.last_id !== 'string' || !parsed.last_id) reject('provider_unavailable', true)
+          nextParams = { after_id: parsed.last_id }
+        } else {
+          nextParams = null
+        }
+      } else {
+        if (!Array.isArray(parsed.data)) reject('provider_unavailable', true)
+        for (const item of parsed.data) {
+          if (!item || typeof item !== 'object') continue
+          const rec = item as Record<string, unknown>
+          const id = typeof rec.id === 'string' ? rec.id : undefined
+          if (!id || !isValidModelId(providerId, id) || (apiKey && id.includes(apiKey))) continue
+          const label =
+            typeof rec.display_name === 'string' && rec.display_name.trim() && !containsAuthUrl(rec.display_name)
+              ? rec.display_name.trim()
+              : id
+          if (!seen.has(id)) {
+            if (seen.size >= HTTP_MODELS_MAX_COUNT) reject('provider_unavailable', true)
+            seen.set(id, label)
+          }
+        }
+        nextParams = null
+      }
     }
-    const raw = await readBoundedText(response, HTTP_MODELS_MAX_BYTES)
-    rejectEcho(raw, apiKey)
-    let parsed: Record<string, unknown>
-    try { parsed = object(raw) } catch { reject('provider_unavailable', true) }
-    if (!Array.isArray(parsed.data)) reject('provider_unavailable', true)
-    const seen = new Set<string>()
-    for (const item of parsed.data) {
-      const id = item && typeof item === 'object' ? (item as Record<string, unknown>).id : undefined
-      if (typeof id !== 'string') continue
-      if (!HTTP_MODEL_ID_RE.test(id) || id.includes('://') || (apiKey && id.includes(apiKey))) continue
-      seen.add(id)
-    }
-    return [...seen].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).map(id => ({ id }))
+    return [...seen.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([id, label]) => (label !== id ? { id, label } : { id }))
   } catch (error) {
     if (signal?.aborted) reject('cancelled', true)
+    if (timeout.aborted) reject('timed_out', true)
     if (error instanceof Failure) throw error
     reject('provider_unavailable', true)
   }
 }
 
+export async function probeProviderConnection(
+  input: {
+    provider: ProviderKind
+    baseUrl?: string | null
+    apiKey?: string
+    codexModels?: (signal?: AbortSignal) => Promise<CodexCatalogResult>
+    claudeExecutable?: ClaudeExecutableInput
+  },
+  signal?: AbortSignal,
+): Promise<ProbeResult> {
+  const checkedAt = new Date().toISOString()
+  const fail = (status: Exclude<ProbeStatus, 'connected'>, message: string): ProbeResult => ({
+    checkedAt,
+    status,
+    message,
+    catalog: [],
+  })
+  if (input.provider === 'codex-cli') {
+    const timeout = AbortSignal.timeout(HTTP_MODELS_TIMEOUT_MS)
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
+    try {
+      const cat = input.codexModels ? await input.codexModels(combined) : await listCodexModels(combined)
+      if (cat.status === 'ready') {
+        return {
+          checkedAt,
+          status: 'connected',
+          message: `Connected. ${cat.models.length} model${cat.models.length === 1 ? '' : 's'} available.`,
+          catalog: cat.models.map(m => ({ id: m.id, label: m.label || m.id })),
+        }
+      }
+      if (cat.status === 'not_installed') return fail('not_installed', 'Codex CLI is not installed.')
+      if (cat.status === 'unauthenticated') return fail('authentication_failed', 'Codex CLI is not authenticated.')
+      return fail('discovery_failed', 'Codex CLI could not list models.')
+    } catch {
+      if (signal?.aborted) reject('cancelled', true)
+      if (timeout.aborted) return fail('timed_out', 'The provider check timed out.')
+      return fail('discovery_failed', 'Codex CLI could not list models.')
+    }
+  }
+  if (input.provider === 'claude-code') {
+    const timeout = AbortSignal.timeout(HTTP_MODELS_TIMEOUT_MS)
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
+    try {
+      const status = await checkClaudeAuthStatus(combined, input.claudeExecutable)
+      if (status.state === 'authenticated') {
+        const catalog = CLAUDE_STATIC_MODELS.map(id => ({ id, label: id }))
+        return {
+          checkedAt,
+          status: 'connected',
+          message: `Connected. ${catalog.length} models available.`,
+          catalog,
+        }
+      }
+      if (status.state === 'not_installed') return fail('not_installed', 'Claude Code CLI is not installed.')
+      if (status.state === 'unauthenticated') return fail('authentication_failed', 'Claude Code CLI is not authenticated.')
+      return fail('discovery_failed', 'Claude Code CLI could not verify authentication.')
+    } catch {
+      if (signal?.aborted) reject('cancelled', true)
+      if (timeout.aborted) return fail('timed_out', 'The provider check timed out.')
+      return fail('discovery_failed', 'Claude Code CLI could not verify authentication.')
+    }
+  }
+  try {
+    const models = await listHttpModels(
+      { providerId: input.provider, baseUrl: input.baseUrl, apiKey: input.apiKey },
+      signal,
+    )
+    const catalog = models.map(m => ({ id: m.id, label: m.label || m.id }))
+    return {
+      checkedAt,
+      status: 'connected',
+      message: `Connected. ${catalog.length} model${catalog.length === 1 ? '' : 's'} available.`,
+      catalog,
+    }
+  } catch (error) {
+    if (signal?.aborted) reject('cancelled', true)
+    const code = error instanceof Error ? error.message : ''
+    if (code === 'credential_rejected' || code === 'credential_missing') {
+      return fail('authentication_failed', 'The provider rejected authentication.')
+    }
+    if (code === 'timed_out') {
+      return fail('timed_out', 'The provider check timed out.')
+    }
+    if (code === 'invalid_connection') {
+      return fail('discovery_failed', 'The connection configuration is invalid.')
+    }
+    return fail('unreachable', 'The provider could not be reached.')
+  }
+}
+
 type HttpReply = Reply & { promptOnly?: boolean }
+
+async function fetchWithCallTimeout(
+  url: string,
+  init: Omit<RequestInit, 'signal'>,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<{ response: Response; clear: () => void; wasTimeout: () => boolean }> {
+  const timeoutController = new AbortController()
+  const timer = setTimeout(() => timeoutController.abort(), timeoutMs)
+  timer.unref()
+  const combined = signal ? AbortSignal.any([signal, timeoutController.signal]) : timeoutController.signal
+  const clear = () => clearTimeout(timer)
+  const wasTimeout = () => timeoutController.signal.aborted && !signal?.aborted
+  try {
+    const response = await fetch(url, { ...init, redirect: 'error', signal: combined })
+    return { response, clear, wasTimeout }
+  } catch (error) {
+    clear()
+    if (signal?.aborted) reject('cancelled')
+    // Post-submission timeout is unknown-outcome (NOT unbilled!).
+    if (wasTimeout()) reject('provider_unavailable', false)
+    throw error
+  }
+}
+
+function promptOnlySystem(
+  system: string,
+  responseFormat: ResponseFormat,
+  hiddenPromptSchema?: Record<string, unknown>,
+): string {
+  return (
+    system +
+    (responseFormat === 'json_schema' && hiddenPromptSchema
+      ? '\nReply JSON schema:\n' + JSON.stringify(hiddenPromptSchema)
+      : '') +
+    (responseFormat === 'json_schema'
+      ? '\nReturn ONLY a single valid JSON object matching the schema above, with no Markdown fences or commentary.'
+      : '\nReturn ONLY a single valid JSON object, with no Markdown fences or commentary.')
+  )
+}
+
+async function runVerifyRetry(beforeRetry: BeforeRetry | undefined, signal: AbortSignal | undefined) {
+  if (!beforeRetry) return
+  try {
+    await beforeRetry()
+  } catch (error) {
+    if (error instanceof Failure) throw error
+    if (error instanceof Error && error.message) throw new Failure(error.message, true)
+    throw new Failure('connection_changed', true)
+  }
+  signal?.throwIfAborted()
+}
 
 async function http(
   config: ModelConfig,
@@ -423,48 +696,104 @@ async function http(
 ): Promise<HttpReply> {
   const { id, apiKey, baseUrl, providerId } = config
   const { system, user, schema, max_tokens, responseFormat } = request
+  const timeoutMs = request.timeoutMs ?? DEFAULT_HTTP_CALL_TIMEOUT_MS
   const extraKey = `${providerId}\0${baseUrl}\0${id}`
   const promptKey = `${providerId}\0${baseUrl}\0${id}\0${responseFormat}`
 
-  const verifyRetry = async () => {
-    if (!beforeRetry) return
-    try {
-      await beforeRetry()
-    } catch (error) {
-      if (error instanceof Failure) throw error
-      if (error instanceof Error && error.message) throw new Failure(error.message, true)
-      throw new Failure('connection_changed', true)
+  // NuExtract on vLLM (Schema Suggestion ONLY): single user message, mode: 'template-generation', temperature: 0.2.
+  if (providerId === 'vllm' && request.nuextractMode === true && /nuextract/i.test(id)) {
+    const combinedPrompt = system.trim() ? `${system.trim()}\n\n${user}` : user
+    const payload = {
+      model: id,
+      messages: [{ role: 'user', content: combinedPrompt }],
+      chat_template_kwargs: { mode: 'template-generation', enable_thinking: false },
+      temperature: 0.2,
+      max_tokens,
     }
-    signal?.throwIfAborted()
+    const { response, clear, wasTimeout } = await fetchWithCallTimeout(
+      appendUrlPath(baseUrl, 'chat/completions'),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}) },
+        body: JSON.stringify(payload),
+      },
+      signal,
+      timeoutMs,
+    )
+    try {
+      if (!response.ok) {
+        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES).catch(() => '')
+        if ([401, 403].includes(response.status)) reject('credential_rejected', true)
+        if (response.status === 429) reject('provider_unavailable', true)
+        if (response.status >= 500) reject('provider_unavailable')
+        if (response.status === 404) reject('model_not_found', true)
+        if (/model.{0,64}(not[_ ]found|does not exist)/i.test(errBody)) reject('model_not_found')
+        if ((response.status === 400 || response.status === 422) && classifyHttp4xxError(errBody) === 'context_exceeded') {
+          reject('context_exceeded', true)
+        }
+        reject()
+      }
+      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES)
+      rejectEcho(raw, apiKey)
+      const body = object(raw)
+      const choice = body.choices?.[0]
+      const finish = choice?.finish_reason
+      if (
+        body.choices?.length !== 1 ||
+        (finish !== 'stop' && finish !== 'length') ||
+        choice.message?.refusal ||
+        choice.message?.tool_calls?.length ||
+        choice.message?.function_call
+      ) {
+        reject()
+      }
+      const inputTokens = body.usage?.prompt_tokens
+      const outputTokens = body.usage?.completion_tokens
+      if (finish === 'length') {
+        return {
+          text: typeof choice.message?.content === 'string' ? choice.message.content : '',
+          inputTokens,
+          outputTokens,
+          finish: 'length',
+          promptOnly: true,
+        }
+      }
+      return { text: choice.message?.content, inputTokens, outputTokens, promptOnly: true }
+    } catch (error) {
+      if (signal?.aborted) reject('cancelled')
+      if (wasTimeout()) reject('provider_unavailable', false)
+      throw error
+    } finally {
+      clear()
+    }
   }
 
-  let sendExtraKwargs = providerId === 'openai-compatible' && !noExtraKwargsCache.has(extraKey)
+  let sendExtraKwargs =
+    (providerId === 'openai-compatible' || providerId === 'vllm') && !noExtraKwargsCache.has(extraKey)
   let useStructuredFormat = responseFormat !== 'text' && !promptOnlyCache.has(promptKey)
 
   for (;;) {
     const promptOnly = responseFormat !== 'text' && !useStructuredFormat
-    const effectiveSystem = promptOnly
-      ? system +
-        (responseFormat === 'json_schema' && hiddenPromptSchema
-          ? '\nReply JSON schema:\n' + JSON.stringify(hiddenPromptSchema)
-          : '') +
-        (responseFormat === 'json_schema'
-          ? '\nReturn ONLY a single valid JSON object matching the schema above, with no Markdown fences or commentary.'
-          : '\nReturn ONLY a single valid JSON object, with no Markdown fences or commentary.')
-      : system
+    const effectiveSystem = promptOnly ? promptOnlySystem(system, responseFormat, hiddenPromptSchema) : system
 
     const payload: Record<string, unknown> = {
       model: id,
       messages: [{ role: 'system', content: effectiveSystem }, { role: 'user', content: user }],
       ...(providerId === 'openai'
         ? { max_completion_tokens: max_tokens, store: false }
-        : {
-            max_tokens,
-            temperature: 0,
-            ...(sendExtraKwargs
-              ? { truncate: false, chat_template_kwargs: { enable_thinking: false } }
-              : {}),
-          }),
+        : providerId === 'vllm'
+          ? {
+              max_tokens,
+              temperature: 0,
+              ...(sendExtraKwargs ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+            }
+          : {
+              max_tokens,
+              temperature: 0,
+              ...(sendExtraKwargs
+                ? { truncate: false, chat_template_kwargs: { enable_thinking: false } }
+                : {}),
+            }),
     }
     if (useStructuredFormat) {
       if (responseFormat === 'json_schema') {
@@ -474,48 +803,405 @@ async function http(
       }
     }
 
-    const response = await fetch(baseUrl + '/chat/completions', {
-      method: 'POST', redirect: 'error', signal,
-      headers: { 'Content-Type': 'application/json', ...(apiKey && { Authorization: 'Bearer ' + apiKey }) },
-      body: JSON.stringify(payload),
-    })
-    if (!response.ok) {
-      const errBody = await response.text()
-      if ([401, 403].includes(response.status)) reject('credential_rejected', true)
-      if (response.status === 429) reject('provider_unavailable', true)
-      if (response.status >= 500) reject('provider_unavailable')
-      if (response.status === 404) reject('model_not_found', true)
-      if (/model.{0,64}(not[_ ]found|does not exist)/i.test(errBody)) reject('model_not_found')
+    const { response, clear, wasTimeout } = await fetchWithCallTimeout(
+      appendUrlPath(baseUrl, 'chat/completions'),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(apiKey && { Authorization: 'Bearer ' + apiKey }) },
+        body: JSON.stringify(payload),
+      },
+      signal,
+      timeoutMs,
+    )
+    try {
+      if (!response.ok) {
+        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES).catch(() => '')
+        if ([401, 403].includes(response.status)) reject('credential_rejected', true)
+        if (response.status === 429) reject('provider_unavailable', true)
+        if (response.status >= 500) reject('provider_unavailable')
+        if (response.status === 404) reject('model_not_found', true)
+        if (/model.{0,64}(not[_ ]found|does not exist)/i.test(errBody)) reject('model_not_found')
 
-      if (response.status === 400 || response.status === 422) {
-        const kind = classifyHttp4xxError(errBody)
-        if (kind === 'context_exceeded') reject('context_exceeded', true)
-        // Strictly retry extra-kwargs rejection before structured-output fallback so an error body
-        // echoing the request's `response_format` never drops structured output or leaks hidden probes.
-        if (kind === 'extra_kwargs' && sendExtraKwargs) {
-          await verifyRetry()
-          cacheCapability(noExtraKwargsCache, extraKey)
-          sendExtraKwargs = false
-          continue
+        if (response.status === 400 || response.status === 422) {
+          const kind = classifyHttp4xxError(errBody)
+          if (kind === 'context_exceeded') reject('context_exceeded', true)
+          // Strictly retry extra-kwargs rejection before structured-output fallback so an error body
+          // echoing the request's `response_format` never drops structured output or leaks hidden probes.
+          if (kind === 'extra_kwargs' && sendExtraKwargs) {
+            await runVerifyRetry(beforeRetry, signal)
+            cacheCapability(noExtraKwargsCache, extraKey)
+            sendExtraKwargs = false
+            continue
+          }
+          if (kind === 'structured_output' && useStructuredFormat) {
+            await runVerifyRetry(beforeRetry, signal)
+            cacheCapability(promptOnlyCache, promptKey)
+            useStructuredFormat = false
+            continue
+          }
         }
-        if (kind === 'structured_output' && useStructuredFormat) {
-          await verifyRetry()
-          cacheCapability(promptOnlyCache, promptKey)
-          useStructuredFormat = false
-          continue
+        reject()
+      }
+      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES)
+      rejectEcho(raw, apiKey)
+      const body = object(raw)
+      const choice = body.choices?.[0]
+      const finish = choice?.finish_reason
+      if (
+        body.choices?.length !== 1 ||
+        (finish !== 'stop' && finish !== 'length') ||
+        choice.message?.refusal ||
+        choice.message?.tool_calls?.length ||
+        choice.message?.function_call
+      ) {
+        reject()
+      }
+      const inputTokens = body.usage?.prompt_tokens
+      const outputTokens = body.usage?.completion_tokens
+      if (finish === 'length') {
+        return {
+          text: typeof choice.message?.content === 'string' ? choice.message.content : '',
+          inputTokens,
+          outputTokens,
+          finish: 'length',
+          promptOnly,
         }
       }
-      reject()
+      return { text: choice.message?.content, inputTokens, outputTokens, promptOnly }
+    } catch (error) {
+      if (signal?.aborted) reject('cancelled')
+      if (wasTimeout()) reject('provider_unavailable', false)
+      throw error
+    } finally {
+      clear()
     }
-    const body = object(await response.text())
-    const choice = body.choices?.[0]
-    const finish = choice?.finish_reason
-    if (body.choices?.length !== 1 || (finish !== 'stop' && finish !== 'length') || choice.message?.refusal ||
-        choice.message?.tool_calls?.length || choice.message?.function_call) reject()
-    const inputTokens = body.usage?.prompt_tokens, outputTokens = body.usage?.completion_tokens
-    if (finish === 'length')
-      return { text: typeof choice.message?.content === 'string' ? choice.message.content : '', inputTokens, outputTokens, finish: 'length', promptOnly }
-    return { text: choice.message?.content, inputTokens, outputTokens, promptOnly }
+  }
+}
+
+async function httpOllama(
+  config: ModelConfig,
+  request: Request & { responseFormat: ResponseFormat },
+  hiddenPromptSchema?: Record<string, unknown>,
+  signal?: AbortSignal,
+  beforeRetry?: BeforeRetry,
+): Promise<HttpReply> {
+  const { id, apiKey, baseUrl, providerId } = config
+  const { system, user, schema, max_tokens, responseFormat } = request
+  const timeoutMs = request.timeoutMs ?? DEFAULT_HTTP_CALL_TIMEOUT_MS
+  const promptKey = `${providerId}\0${baseUrl}\0${id}\0${responseFormat}`
+  let useStructuredFormat = responseFormat !== 'text' && !promptOnlyCache.has(promptKey)
+
+  for (;;) {
+    const promptOnly = responseFormat !== 'text' && !useStructuredFormat
+    const effectiveSystem = promptOnly ? promptOnlySystem(system, responseFormat, hiddenPromptSchema) : system
+    const payload: Record<string, unknown> = {
+      model: id,
+      stream: false,
+      truncate: false,
+      messages: [
+        { role: 'system', content: effectiveSystem },
+        { role: 'user', content: user },
+      ],
+      options: { temperature: 0, num_predict: max_tokens },
+      ...(useStructuredFormat
+        ? { format: responseFormat === 'json_schema' && schema ? schema : 'json' }
+        : {}),
+    }
+
+    // Never read OLLAMA_API_KEY from env; keyless connections remain strictly anonymous.
+    const { response, clear, wasTimeout } = await fetchWithCallTimeout(
+      appendUrlPath(baseUrl, 'api/chat'),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}) },
+        body: JSON.stringify(payload),
+      },
+      signal,
+      timeoutMs,
+    )
+    try {
+      if (!response.ok) {
+        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES).catch(() => '')
+        if ([401, 403].includes(response.status)) reject('credential_rejected', true)
+        if (response.status === 429) reject('provider_unavailable', true)
+        if (response.status >= 500) reject('provider_unavailable')
+        if (response.status === 404) reject('model_not_found', true)
+        if (/model.{0,64}(not[_ ]found|does not exist)/i.test(errBody)) reject('model_not_found')
+        if (response.status === 400 || response.status === 422) {
+          const kind = classifyHttp4xxError(errBody)
+          if (kind === 'context_exceeded') reject('context_exceeded', true)
+          if (
+            useStructuredFormat &&
+            (kind === 'structured_output' || /\b(?:invalid|unsupported)\s+format\b/i.test(errBody))
+          ) {
+            await runVerifyRetry(beforeRetry, signal)
+            cacheCapability(promptOnlyCache, promptKey)
+            useStructuredFormat = false
+            continue
+          }
+        }
+        reject()
+      }
+      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES)
+      rejectEcho(raw, apiKey)
+      const body = object(raw)
+      if (body.done !== true || !body.message || typeof body.message !== 'object') reject()
+      const msg = body.message as Record<string, unknown>
+      if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) reject()
+      const doneReason = body.done_reason
+      if (doneReason !== undefined && doneReason !== 'stop' && doneReason !== 'length') reject()
+      const rawIn = body.prompt_eval_count
+      const rawOut = body.eval_count
+      if (!Number.isSafeInteger(rawIn) || rawIn < 0 || !Number.isSafeInteger(rawOut) || rawOut < 0) reject()
+      // Ollama can report prompt_eval_count: 0 on full KV cache hit; normalize >= 1.
+      const inputTokens = Math.max(1, rawIn)
+      const outputTokens = rawOut
+      if (doneReason === 'length') {
+        return {
+          text: typeof msg.content === 'string' ? msg.content : '',
+          inputTokens,
+          outputTokens,
+          finish: 'length',
+          promptOnly,
+        }
+      }
+      return { text: msg.content as string, inputTokens, outputTokens, promptOnly }
+    } catch (error) {
+      if (signal?.aborted) reject('cancelled')
+      if (wasTimeout()) reject('provider_unavailable', false)
+      throw error
+    } finally {
+      clear()
+    }
+  }
+}
+
+async function httpAnthropic(
+  config: ModelConfig,
+  request: Request & { responseFormat: ResponseFormat },
+  hiddenPromptSchema?: Record<string, unknown>,
+  signal?: AbortSignal,
+  beforeRetry?: BeforeRetry,
+): Promise<HttpReply> {
+  const { id, apiKey, baseUrl, providerId } = config
+  const { system, user, schema, max_tokens, responseFormat } = request
+  const timeoutMs = request.timeoutMs ?? DEFAULT_HTTP_CALL_TIMEOUT_MS
+  if (!apiKey) reject('credential_missing', true)
+  const promptKey = `${providerId}\0${baseUrl}\0${id}\0${responseFormat}`
+  let useStructuredTool = responseFormat === 'json_schema' && Boolean(schema) && !promptOnlyCache.has(promptKey)
+
+  for (;;) {
+    const promptOnly = responseFormat !== 'text' && !useStructuredTool
+    const effectiveSystem = promptOnly ? promptOnlySystem(system, responseFormat, hiddenPromptSchema) : system
+    const payload: Record<string, unknown> = {
+      model: id,
+      max_tokens,
+      temperature: 0,
+      system: effectiveSystem,
+      messages: [{ role: 'user', content: user }],
+      ...(useStructuredTool && schema
+        ? {
+            tools: [
+              {
+                name: 'structured_reply',
+                description: 'Return the structured JSON reply matching the required schema.',
+                input_schema: schema,
+              },
+            ],
+            tool_choice: { type: 'tool', name: 'structured_reply' },
+          }
+        : {}),
+    }
+
+    const { response, clear, wasTimeout } = await fetchWithCallTimeout(
+      appendUrlPath(baseUrl, 'messages'),
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify(payload),
+      },
+      signal,
+      timeoutMs,
+    )
+    try {
+      if (!response.ok) {
+        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES).catch(() => '')
+        if ([401, 403].includes(response.status)) reject('credential_rejected', true)
+        if (response.status === 429) reject('provider_unavailable', true)
+        if (response.status >= 500) reject('provider_unavailable')
+        if (response.status === 404) reject('model_not_found', true)
+        if (/model.{0,64}(not[_ ]found|does not exist)/i.test(errBody)) reject('model_not_found')
+        if (response.status === 400 || response.status === 422) {
+          const kind = classifyHttp4xxError(errBody)
+          if (kind === 'context_exceeded') reject('context_exceeded', true)
+          if (
+            useStructuredTool &&
+            (kind === 'structured_output' || /\b(?:tool_choice|tools)\b.{0,48}\b(?:not supported|unsupported|invalid)\b/i.test(errBody))
+          ) {
+            await runVerifyRetry(beforeRetry, signal)
+            cacheCapability(promptOnlyCache, promptKey)
+            useStructuredTool = false
+            continue
+          }
+        }
+        reject()
+      }
+      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES)
+      rejectEcho(raw, apiKey)
+      const body = object(raw)
+      if (!Array.isArray(body.content)) reject()
+      const stopReason = body.stop_reason
+      const usage = body.usage && typeof body.usage === 'object' ? (body.usage as Record<string, unknown>) : null
+      const baseIn = typeof usage?.input_tokens === 'number' ? usage.input_tokens : NaN
+      const cacheCreate = typeof usage?.cache_creation_input_tokens === 'number' ? usage.cache_creation_input_tokens : 0
+      const cacheRead = typeof usage?.cache_read_input_tokens === 'number' ? usage.cache_read_input_tokens : 0
+      const inputTokens = baseIn + cacheCreate + cacheRead
+      const outputTokens = typeof usage?.output_tokens === 'number' ? usage.output_tokens : NaN
+
+      if (stopReason === 'max_tokens') {
+        return { text: '', inputTokens, outputTokens, finish: 'length', promptOnly }
+      }
+      if (useStructuredTool) {
+        if (stopReason !== 'tool_use' && stopReason !== 'end_turn') reject()
+        const toolBlocks = (body.content as unknown[]).filter(
+          (b): b is Record<string, unknown> => Boolean(b) && typeof b === 'object' && (b as Record<string, unknown>).type === 'tool_use',
+        )
+        if (toolBlocks.length !== 1 || toolBlocks[0]!.name !== 'structured_reply') reject()
+        const inputObj = toolBlocks[0]!.input
+        if (!inputObj || typeof inputObj !== 'object' || Array.isArray(inputObj)) reject()
+        return { text: JSON.stringify(inputObj), inputTokens, outputTokens, promptOnly: false }
+      }
+      if (stopReason !== 'end_turn') reject()
+      const blocks = body.content as Record<string, unknown>[]
+      if (blocks.some(b => b?.type === 'tool_use')) reject()
+      const text = blocks
+        .filter(b => b?.type === 'text' && typeof b.text === 'string')
+        .map(b => b.text as string)
+        .join('')
+      return { text, inputTokens, outputTokens, promptOnly }
+    } catch (error) {
+      if (signal?.aborted) reject('cancelled')
+      if (wasTimeout()) reject('provider_unavailable', false)
+      throw error
+    } finally {
+      clear()
+    }
+  }
+}
+
+async function httpGoogle(
+  config: ModelConfig,
+  request: Request & { responseFormat: ResponseFormat },
+  hiddenPromptSchema?: Record<string, unknown>,
+  signal?: AbortSignal,
+  beforeRetry?: BeforeRetry,
+): Promise<HttpReply> {
+  const { id, apiKey, baseUrl, providerId } = config
+  const { system, user, schema, max_tokens, responseFormat } = request
+  const timeoutMs = request.timeoutMs ?? DEFAULT_HTTP_CALL_TIMEOUT_MS
+  if (!apiKey) reject('credential_missing', true)
+  if (!isValidModelId('google', id)) reject('invalid_connection', true)
+  const promptKey = `${providerId}\0${baseUrl}\0${id}\0${responseFormat}`
+  let useStructuredFormat = responseFormat !== 'text' && !promptOnlyCache.has(promptKey)
+
+  for (;;) {
+    const promptOnly = responseFormat !== 'text' && !useStructuredFormat
+    const effectiveSystem = promptOnly ? promptOnlySystem(system, responseFormat, hiddenPromptSchema) : system
+    const generationConfig: Record<string, unknown> = {
+      temperature: 0,
+      maxOutputTokens: max_tokens,
+    }
+    if (useStructuredFormat) {
+      generationConfig.responseMimeType = 'application/json'
+      if (responseFormat === 'json_schema' && schema) {
+        generationConfig.responseJsonSchema = schema
+      }
+    }
+    const payload = {
+      systemInstruction: { parts: [{ text: effectiveSystem }] },
+      contents: [{ role: 'user', parts: [{ text: user }] }],
+      generationConfig,
+    }
+    const endpoint = appendUrlPath(baseUrl, `models/${encodeURIComponent(id)}:generateContent`)
+    const { response, clear, wasTimeout } = await fetchWithCallTimeout(
+      endpoint,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(payload),
+      },
+      signal,
+      timeoutMs,
+    )
+    try {
+      if (!response.ok) {
+        const errBody = await readBoundedText(response, HTTP_ERROR_MAX_BYTES).catch(() => '')
+        if ([401, 403].includes(response.status)) reject('credential_rejected', true)
+        if (response.status === 400 && /api[_ ]key.*(?:invalid|not valid|expired)|API_KEY_INVALID/i.test(errBody)) {
+          reject('credential_rejected', true)
+        }
+        if (response.status === 429) reject('provider_unavailable', true)
+        if (response.status >= 500) reject('provider_unavailable')
+        if (response.status === 404) reject('model_not_found', true)
+        if (/model.{0,64}(not[_ ]found|does not exist)/i.test(errBody)) reject('model_not_found')
+        if (response.status === 400 || response.status === 422) {
+          const kind = classifyHttp4xxError(errBody)
+          if (kind === 'context_exceeded') reject('context_exceeded', true)
+          if (
+            useStructuredFormat &&
+            (kind === 'structured_output' ||
+              /\b(?:responseJsonSchema|responseSchema|responseMimeType)\b/i.test(errBody))
+          ) {
+            await runVerifyRetry(beforeRetry, signal)
+            cacheCapability(promptOnlyCache, promptKey)
+            useStructuredFormat = false
+            continue
+          }
+        }
+        reject()
+      }
+      const raw = await readBoundedText(response, HTTP_COMPLETION_MAX_BYTES)
+      rejectEcho(raw, apiKey)
+      const body = object(raw)
+      if (!Array.isArray(body.candidates) || body.candidates.length !== 1) reject()
+      const candidate = body.candidates[0] as Record<string, unknown>
+      const finishReason = candidate.finishReason
+      if (finishReason !== 'STOP' && finishReason !== 'MAX_TOKENS') reject()
+      const content = candidate.content as Record<string, unknown> | undefined
+      const parts = Array.isArray(content?.parts) ? (content.parts as Record<string, unknown>[]) : []
+      if (parts.some(p => p?.functionCall !== undefined || p?.executableCode !== undefined)) reject()
+      const text = parts
+        .filter(p => p?.thought !== true && typeof p.text === 'string')
+        .map(p => p.text as string)
+        .join('')
+      const usage = body.usageMetadata && typeof body.usageMetadata === 'object'
+        ? (body.usageMetadata as Record<string, unknown>)
+        : null
+      const inputTokens = typeof usage?.promptTokenCount === 'number' ? usage.promptTokenCount : NaN
+      const outputTokens =
+        typeof usage?.candidatesTokenCount === 'number'
+          ? usage.candidatesTokenCount
+          : typeof usage?.totalTokenCount === 'number' && Number.isSafeInteger(inputTokens)
+            ? Math.max(0, usage.totalTokenCount - inputTokens)
+            : NaN
+      if (finishReason === 'MAX_TOKENS') {
+        return { text, inputTokens, outputTokens, finish: 'length', promptOnly }
+      }
+      return { text, inputTokens, outputTokens, promptOnly }
+    } catch (error) {
+      if (signal?.aborted) reject('cancelled')
+      if (wasTimeout()) reject('provider_unavailable', false)
+      throw error
+    } finally {
+      clear()
+    }
   }
 }
 
@@ -1739,12 +2425,333 @@ export async function listCodexModels(signal?: AbortSignal, executable?: CodexEx
   }
 }
 
+export type ClaudeExecutableInput = string[] | null
+export type ClaudeAuthStatus = {
+  state: 'authenticated' | 'unauthenticated' | 'not_installed' | 'error'
+  accountFingerprint?: string
+}
+
+const CLAUDE_INHERITED = [
+  'PATH', 'SystemRoot', 'WINDIR', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA',
+  'TMP', 'TEMP', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'LANG', 'LC_ALL',
+] as const
+
+export function buildClaudeEnv(extra?: Record<string, string>): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const k of CLAUDE_INHERITED) {
+    const v = process.env[k]
+    if (v !== undefined) env[k] = v
+  }
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      if (v !== undefined) env[k] = v
+    }
+  }
+  return env
+}
+
+function isRunnableFile(candidate: string): string | null {
+  try {
+    const real = realpathSync.native(candidate)
+    const st = lstatSync(real)
+    if (!st.isFile()) return null
+    if (process.platform !== 'win32') accessSync(real, fsConstants.X_OK)
+    return real
+  } catch {
+    return null
+  }
+}
+
+export function resolveClaudeExecutable(explicit?: ClaudeExecutableInput): { bin: string; prefixArgs: string[] } | null {
+  if (explicit === null) return null
+  if (Array.isArray(explicit)) {
+    if (!explicit.length || !explicit[0] || !isAbsolute(explicit[0])) return null
+    const bin = isRunnableFile(explicit[0])
+    return bin ? { bin, prefixArgs: explicit.slice(1) } : null
+  }
+  const envBin = process.env.FREE_CLAUDE_BIN?.trim()
+  if (envBin) {
+    if (!isAbsolute(envBin)) return null
+    const bin = isRunnableFile(envBin)
+    return bin ? { bin, prefixArgs: [] } : null
+  }
+  const names = process.platform === 'win32' ? ['claude.exe'] : ['claude']
+  const dirs = [
+    join(homedir(), '.local', 'bin'),
+    ...(process.env.PATH ? process.env.PATH.split(delimiter).filter(Boolean) : []),
+  ]
+  for (const dir of dirs) {
+    if (!isAbsolute(dir)) continue
+    for (const name of names) {
+      const resolved = isRunnableFile(join(dir, name))
+      if (resolved) return { bin: resolved, prefixArgs: [] }
+    }
+  }
+  return null
+}
+
+async function runBoundedProcess(
+  bin: string,
+  args: string[],
+  options: {
+    cwd: string
+    env: Record<string, string>
+    stdinText?: string
+    signal?: AbortSignal
+    timeoutMs: number
+    maxStdoutBytes: number
+    maxStderrBytes: number
+  },
+): Promise<{ stdout: string; stderr: string; exitCode: number | null; timedOut: boolean; spawnError?: NodeJS.ErrnoException }> {
+  const timeoutController = new AbortController()
+  const timer = setTimeout(() => timeoutController.abort(), options.timeoutMs)
+  timer.unref()
+  const combined = options.signal ? AbortSignal.any([options.signal, timeoutController.signal]) : timeoutController.signal
+
+  let child: ChildProcess
+  try {
+    child = spawn(bin, args, {
+      cwd: options.cwd,
+      env: options.env,
+      shell: false,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+  } catch (error) {
+    clearTimeout(timer)
+    return { stdout: '', stderr: '', exitCode: null, timedOut: false, spawnError: error as NodeJS.ErrnoException }
+  }
+
+  const outChunks: Buffer[] = []
+  const errChunks: Buffer[] = []
+  let outBytes = 0
+  let errBytes = 0
+  let outOverflow = false
+  let spawnError: NodeJS.ErrnoException | undefined
+  const kill = () => {
+    if (child.exitCode === null && !child.killed) child.kill('SIGKILL')
+  }
+  const onAbort = () => kill()
+  combined.addEventListener('abort', onAbort, { once: true })
+
+  child.once('error', err => {
+    spawnError = err as NodeJS.ErrnoException
+  })
+  child.stdin!.on('error', () => kill())
+  child.stdout!.on('data', (chunk: Buffer) => {
+    outBytes += chunk.byteLength
+    if (outBytes > options.maxStdoutBytes) {
+      outOverflow = true
+      kill()
+      return
+    }
+    outChunks.push(chunk)
+  })
+  child.stderr!.on('data', (chunk: Buffer) => {
+    if (errBytes >= options.maxStderrBytes) return
+    const keep = chunk.subarray(0, Math.max(0, options.maxStderrBytes - errBytes))
+    errBytes += keep.byteLength
+    errChunks.push(keep)
+  })
+
+  if (options.stdinText !== undefined) {
+    child.stdin!.end(options.stdinText, 'utf8')
+  } else {
+    child.stdin!.end()
+  }
+
+  const exitCode = await new Promise<number | null>(resolve => {
+    child.once('close', code => resolve(code))
+  })
+  clearTimeout(timer)
+  combined.removeEventListener('abort', onAbort)
+  if (outOverflow) {
+    return {
+      stdout: '',
+      stderr: 'output_limit_exceeded',
+      exitCode: -1,
+      timedOut: false,
+    }
+  }
+  return {
+    stdout: Buffer.concat(outChunks).toString('utf8'),
+    stderr: Buffer.concat(errChunks).toString('utf8'),
+    exitCode,
+    timedOut: timeoutController.signal.aborted && !options.signal?.aborted,
+    spawnError,
+  }
+}
+
+function claudeAccountFingerprint(parsed: Record<string, unknown>): string {
+  const parts = [
+    'claude-code',
+    typeof parsed.authMethod === 'string' ? parsed.authMethod : '',
+    typeof parsed.email === 'string' ? parsed.email : '',
+    typeof parsed.orgId === 'string' ? parsed.orgId : '',
+    typeof parsed.storedLoginOrganizationUuid === 'string' ? parsed.storedLoginOrganizationUuid : '',
+  ]
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+}
+
+export async function checkClaudeAuthStatus(
+  signal?: AbortSignal,
+  executable?: ClaudeExecutableInput,
+): Promise<ClaudeAuthStatus> {
+  if (signal?.aborted) reject('cancelled', true)
+  const resolved = resolveClaudeExecutable(executable)
+  if (!resolved) return { state: 'not_installed' }
+  const cwd = await mkdtemp(join(tmpdir(), 'free-claude-'))
+  try {
+    const res = await runBoundedProcess(
+      resolved.bin,
+      [...resolved.prefixArgs, 'auth', 'status', '--json'],
+      {
+        cwd,
+        env: buildClaudeEnv(),
+        signal,
+        timeoutMs: HTTP_MODELS_TIMEOUT_MS,
+        maxStdoutBytes: 256 * 1024,
+        maxStderrBytes: 64 * 1024,
+      },
+    )
+    if (signal?.aborted) reject('cancelled', true)
+    if (res.spawnError?.code === 'ENOENT') return { state: 'not_installed' }
+    if (res.spawnError || res.timedOut) return { state: 'error' }
+    let parsed: Record<string, unknown> | null = null
+    try {
+      const candidate = JSON.parse(res.stdout.trim())
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        parsed = candidate as Record<string, unknown>
+      }
+    } catch { /* non-JSON output */ }
+    if (parsed && parsed.loggedIn === true && res.exitCode === 0) {
+      return { state: 'authenticated', accountFingerprint: claudeAccountFingerprint(parsed) }
+    }
+    if (
+      (parsed && parsed.loggedIn === false) ||
+      /\b(not logged in|unauthori[sz]ed|auth(?:entication)?|login|sign in)\b/i.test(`${res.stdout} ${res.stderr}`)
+    ) {
+      return { state: 'unauthenticated' }
+    }
+    return res.exitCode === 0 ? { state: 'unauthenticated' } : { state: 'error' }
+  } finally {
+    await rm(cwd, { force: true, recursive: true, maxRetries: 3 }).catch(() => {})
+  }
+}
+
+async function claudeCode(
+  model: string,
+  request: Request & { responseFormat: ResponseFormat },
+  cwd: string,
+  executable?: ClaudeExecutableInput,
+  signal?: AbortSignal,
+  beforeDispatch?: BeforeRetry,
+  accountPin?: ClaudeAccountPin,
+): Promise<HttpReply> {
+  if (signal?.aborted) reject('cancelled', true)
+  const resolved = resolveClaudeExecutable(executable)
+  if (!resolved) reject('claude_not_installed', true)
+
+  const auth = await checkClaudeAuthStatus(signal, executable)
+  if (auth.state === 'not_installed') reject('claude_not_installed', true)
+  if (auth.state === 'unauthenticated') reject('credential_rejected', true)
+  if (auth.state !== 'authenticated' || !auth.accountFingerprint) reject('provider_unavailable', true)
+  if (accountPin) {
+    if (accountPin.fingerprint && accountPin.fingerprint !== auth.accountFingerprint) {
+      reject('connection_changed', true)
+    }
+    accountPin.fingerprint = auth.accountFingerprint
+  }
+
+  await runVerifyRetry(beforeDispatch, signal)
+
+  const args = [
+    ...resolved.prefixArgs,
+    '-p',
+    '--output-format', 'json',
+    '--model', model,
+    '--tools', '',
+    '--permission-mode', 'dontAsk',
+    '--permission-prompts', 'none',
+    '--no-session-persistence',
+    '--setting-sources', '',
+    '--strict-mcp-config',
+    '--disable-slash-commands',
+    '--no-chrome',
+    '--system-prompt', request.system,
+    ...(request.responseFormat === 'json_schema' && request.schema
+      ? ['--json-schema', JSON.stringify(request.schema)]
+      : []),
+  ]
+  const res = await runBoundedProcess(resolved.bin, args, {
+    cwd,
+    env: buildClaudeEnv(),
+    stdinText: request.user,
+    signal,
+    timeoutMs: request.timeoutMs ?? DEFAULT_HTTP_CALL_TIMEOUT_MS,
+    maxStdoutBytes: HTTP_COMPLETION_MAX_BYTES,
+    maxStderrBytes: 256 * 1024,
+  })
+  if (signal?.aborted) reject('cancelled')
+  if (res.spawnError?.code === 'ENOENT') reject('claude_not_installed', true)
+  if (res.spawnError) reject('provider_unavailable', true)
+  if (res.timedOut) reject('provider_unavailable', false)
+  if (res.stderr === 'output_limit_exceeded') reject('provider_unavailable', false)
+
+  let parsed: Record<string, unknown>
+  try {
+    parsed = object(res.stdout.trim())
+  } catch {
+    if (/\b(not logged in|unauthori[sz]ed|auth(?:entication)?)\b/i.test(res.stderr)) {
+      reject('credential_rejected', true)
+    }
+    if (CONTEXT_LENGTH_RE.test(res.stderr)) reject('context_exceeded', true)
+    reject('provider_unavailable', false)
+  }
+
+  // Hard failure on ANY tool invocation, multi-turn loop, or permission denial!
+  if (Array.isArray(parsed.permission_denials) && parsed.permission_denials.length > 0) {
+    reject('incompatible_schema', false)
+  }
+  if (typeof parsed.num_turns === 'number' && parsed.num_turns > 1) {
+    reject('incompatible_schema', false)
+  }
+  if (parsed.is_error === true || res.exitCode !== 0 || parsed.subtype !== 'success') {
+    const errText = `${typeof parsed.result === 'string' ? parsed.result : ''} ${res.stderr}`
+    if (/\b(not logged in|unauthori[sz]ed|auth(?:entication)?|oauth|login)\b/i.test(errText)) {
+      reject('credential_rejected', true)
+    }
+    if (CONTEXT_LENGTH_RE.test(errText)) reject('context_exceeded', true)
+    if (parsed.subtype === 'error_max_turns') reject('incompatible_schema', false)
+    reject('provider_unavailable', false)
+  }
+
+  const usage = parsed.usage && typeof parsed.usage === 'object' ? (parsed.usage as Record<string, unknown>) : null
+  const baseIn = typeof usage?.input_tokens === 'number' ? usage.input_tokens : NaN
+  const cacheCreate = typeof usage?.cache_creation_input_tokens === 'number' ? usage.cache_creation_input_tokens : 0
+  const cacheRead = typeof usage?.cache_read_input_tokens === 'number' ? usage.cache_read_input_tokens : 0
+  const inputTokens = Number.isSafeInteger(baseIn) && baseIn >= 0 ? Math.max(1, baseIn + cacheCreate + cacheRead) : NaN
+  const outputTokens = typeof usage?.output_tokens === 'number' ? usage.output_tokens : NaN
+
+  if (
+    request.responseFormat === 'json_schema' &&
+    parsed.structured_output &&
+    typeof parsed.structured_output === 'object' &&
+    !Array.isArray(parsed.structured_output)
+  ) {
+    return { text: JSON.stringify(parsed.structured_output), inputTokens, outputTokens, promptOnly: false }
+  }
+  if (typeof parsed.result !== 'string') reject('incompatible_schema', false)
+  return { text: parsed.result, inputTokens, outputTokens, promptOnly: true }
+}
+
 export async function complete(
   config: ModelConfig,
   request: Request,
   signal?: AbortSignal,
   executable?: CodexExecutableInput,
   beforeRetry?: BeforeRetry,
+  claudeExecutable?: ClaudeExecutableInput,
 ): Promise<Reply> {
   config = { ...config }
   validateConfig(config)
@@ -1776,7 +2783,19 @@ export async function complete(
       const cwd = await mkdtemp(join(tmpdir(), 'free-codex-'))
       try { reply = await codex(config.id, body, cwd, executable, signal, beforeRetry, config.codexAccountPin) }
       finally { await rm(cwd, { force: true, recursive: true, maxRetries: 3 }) }
-    } else reply = await http(config, body, hiddenSchema ? schema : undefined, signal, beforeRetry)
+    } else if (config.providerId === 'claude-code') {
+      const cwd = await mkdtemp(join(tmpdir(), 'free-claude-'))
+      try { reply = await claudeCode(config.id, body, cwd, claudeExecutable, signal, beforeRetry, config.claudeAccountPin) }
+      finally { await rm(cwd, { force: true, recursive: true, maxRetries: 3 }) }
+    } else if (config.providerId === 'ollama') {
+      reply = await httpOllama(config, body, hiddenSchema ? schema : undefined, signal, beforeRetry)
+    } else if (config.providerId === 'anthropic') {
+      reply = await httpAnthropic(config, body, hiddenSchema ? schema : undefined, signal, beforeRetry)
+    } else if (config.providerId === 'google') {
+      reply = await httpGoogle(config, body, hiddenSchema ? schema : undefined, signal, beforeRetry)
+    } else {
+      reply = await http(config, body, hiddenSchema ? schema : undefined, signal, beforeRetry)
+    }
     signal?.throwIfAborted()
     if (!Number.isSafeInteger(reply.inputTokens) || reply.inputTokens < 1 || reply.inputTokens + max_tokens > config.contextTokens ||
         !Number.isSafeInteger(reply.outputTokens) || reply.outputTokens < 0 || reply.outputTokens > max_tokens) reject()

@@ -1,5 +1,7 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { type RefObject, useContext, useEffect, useId, useRef, useState } from 'react'
 import { ConnectionField, FIELD_CLASS } from '../../studio/src/providerConfig/ConnectionField'
+import ProviderConfigPage from '../../studio/src/providerConfig/ProviderConfigPage'
+import { ProviderConfigApiContext } from '../../studio/src/providerConfigApi'
 import { Button, Pill } from '../../studio/src/ui'
 import type {
   CodexCancelResult,
@@ -399,7 +401,10 @@ export function resolveEndpointApiKey(
 ): string | undefined {
   const trimmed = rawApiKey?.trim()
   if (!trimmed) return undefined
-  if (provider === 'openai-compatible' && (baseUrl?.trim() ?? '') !== keyTargetUrl.trim()) {
+  if (
+    (provider === 'openai-compatible' || provider === 'ollama' || provider === 'vllm') &&
+    (baseUrl?.trim() ?? '') !== keyTargetUrl.trim()
+  ) {
     return undefined
   }
   return trimmed
@@ -444,7 +449,7 @@ export function applyHttpDiscoveryResult(options: {
 
 export async function fetchHttpModels(
   invoke: Invoke,
-  params: { providerId: 'openai' | 'openai-compatible'; baseUrl?: string; apiKey?: string },
+  params: { providerId: Exclude<Spec['provider'], 'codex-cli' | 'claude-code'>; baseUrl?: string; apiKey?: string },
   currentModel: string,
 ): Promise<{ state: HttpModelsState; model: string }> {
   try {
@@ -536,7 +541,17 @@ export function CodexRuntimeCard({
   onSignedOut,
   onRemoved,
 }: CodexRuntimeCardProps) {
-  const { busy, work, applyCodexRuntime } = useSession()
+  const session = useSession()
+  const busy = session?.busy ?? ''
+  const work = session?.work ?? (async (_label: string, op: () => Promise<void | string>) => {
+    try {
+      await op()
+      return true
+    } catch {
+      return false
+    }
+  })
+  const applyCodexRuntime = session?.applyCodexRuntime
   const [confirmOfferId, setConfirmOfferId] = useState<string | null>(
     initialConfirmInstall ? (runtime.offer?.id ?? null) : null,
   )
@@ -1383,8 +1398,9 @@ export function NewConnection({
     : httpModel
 
   async function loadHttpModels() {
-    if (provider === 'codex-cli') return
-    const baseUrl = provider === 'openai-compatible' ? baseUrlInput.current?.value.trim() : undefined
+    if (provider === 'codex-cli' || provider === 'claude-code') return
+    const usesCustomBaseUrl = provider === 'openai-compatible' || provider === 'ollama' || provider === 'vllm'
+    const baseUrl = usesCustomBaseUrl ? baseUrlInput.current?.value.trim() : undefined
     const apiKey = resolveEndpointApiKey(provider, baseUrl, keyTargetUrlRef.current, password.current?.value)?.trim() || undefined
     if (!apiKey && password.current?.value) clear()
     const generation = ++httpModelsGenRef.current
@@ -1588,15 +1604,31 @@ export function NewConnection({
       {provider !== 'codex-cli' && httpModels.phase === 'done' && httpDiscovered.length === 0 && (
         <p role="status" className="text-ink-muted">No models returned by /models. Enter the model ID manually.</p>
       )}
-      {provider !== 'codex-cli' && (
+      {provider !== 'codex-cli' && provider !== 'claude-code' && (
         <div key={provider} className="space-y-2.5">
-          {provider === 'openai-compatible' ?
+          {provider === 'openai-compatible' || provider === 'ollama' || provider === 'vllm' ? (
             <ConnectionField label="Base URL">
-              <input ref={baseUrlInput} name="url" type="url" className={FIELD_CLASS} placeholder="https://…/v1" spellCheck={false} maxLength={2048} required onChange={handleBaseUrlChange} />
-            </ConnectionField> :
-            <p>OpenAI · <code>https://api.openai.com/v1/chat/completions</code></p>}
-          <ConnectionField label={provider === 'openai' ? 'API key' : 'API key (optional)'}>
-            <input {...keyProps} ref={password} name="key" required={provider === 'openai'} data-1p-ignore onChange={() => {
+              <input
+                ref={baseUrlInput}
+                name="url"
+                type="url"
+                className={FIELD_CLASS}
+                placeholder={provider === 'ollama' ? 'http://127.0.0.1:11434' : 'https://…/v1'}
+                spellCheck={false}
+                maxLength={2048}
+                required={provider !== 'ollama'}
+                onChange={handleBaseUrlChange}
+              />
+            </ConnectionField>
+          ) : provider === 'anthropic' ? (
+            <p>Anthropic · <code>https://api.anthropic.com/v1</code></p>
+          ) : provider === 'google' ? (
+            <p>Google · <code>https://generativelanguage.googleapis.com/v1beta</code></p>
+          ) : (
+            <p>OpenAI · <code>https://api.openai.com/v1/chat/completions</code></p>
+          )}
+          <ConnectionField label={provider === 'openai' || provider === 'anthropic' || provider === 'google' ? 'API key' : 'API key (optional)'}>
+            <input {...keyProps} ref={password} name="key" required={provider === 'openai' || provider === 'anthropic' || provider === 'google'} data-1p-ignore onChange={() => {
               keyTargetUrlRef.current = baseUrlInput.current?.value.trim() ?? ''
               httpModelsGenRef.current += 1
               setHttpModels(current => (current.phase === 'idle' ? current : { phase: 'idle' }))
@@ -1763,8 +1795,216 @@ export function SavedConnectionsSection() {
   )
 }
 
-export default function Connections({ initialProvider = 'codex-cli' }: { initialProvider?: Spec['provider'] } = {}) {
+/**
+ * Managed Codex CLI runtime & OAuth sign-in panel rendered inside Studio's `ConnectionsTab`
+ * `renderProviderRuntime('codex-cli')` slot.
+ */
+export function CodexProviderRuntimePanel({
+  initialRuntime = null,
+  invoke = call,
+}: {
+  initialRuntime?: CodexRuntimeSnapshot | null
+  invoke?: Invoke
+} = {}) {
+  const session = useSession()
+  const codexRuntime = session?.data?.codexRuntime ?? initialRuntime
+  const codexRuntimeReady = isCodexRuntimeUsable(codexRuntime)
+  const [codexAuth, setCodexAuth] = useState<CodexAuthStatus>(() =>
+    codexRuntimeReady ? { state: 'unauthenticated' } : { state: 'not_installed' },
+  )
+  const [authBusy, setAuthBusy] = useState(false)
+  const [browserLaunchFailed, setBrowserLaunchFailed] = useState(false)
+  const [copiedState, setCopiedState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const [copiedToggle, setCopiedToggle] = useState(false)
+  const mountedRef = useRef(true)
+  const authGenRef = useRef(0)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      clearTimeout(copyTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!codexRuntimeReady) {
+      authGenRef.current += 1
+      setCodexAuth({ state: 'not_installed' })
+      setAuthBusy(false)
+      return
+    }
+    let active = true
+    const gen = ++authGenRef.current
+    void fetchCodexAuthStatus(invoke).then(status => {
+      if (active && mountedRef.current && authGenRef.current === gen) {
+        setCodexAuth(status)
+      }
+    })
+    return () => { active = false }
+  }, [codexRuntimeReady, invoke])
+
+  useEffect(() => {
+    if (!codexRuntimeReady || codexAuth.state !== 'pending') return
+    let active = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const gen = authGenRef.current
+    async function poll() {
+      const next = await fetchCodexAuthStatus(invoke)
+      if (!active || !mountedRef.current || authGenRef.current !== gen) return
+      setCodexAuth(next)
+      if (next.state === 'authenticated') {
+        setBrowserLaunchFailed(false)
+        return
+      }
+      if (next.state === 'pending') {
+        timer = setTimeout(() => { void poll() }, 1000)
+      }
+    }
+    timer = setTimeout(() => { void poll() }, 1000)
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [codexRuntimeReady, codexAuth.state, codexAuth.loginId, invoke])
+
+  async function beginLogin() {
+    const gen = ++authGenRef.current
+    const isStale = () => !mountedRef.current || authGenRef.current !== gen
+    setAuthBusy(true)
+    setBrowserLaunchFailed(false)
+    setCopiedState('idle')
+    try {
+      const { status, browserOpened } = await startCodexLoginFlow(invoke, isStale)
+      if (isStale()) return
+      setCodexAuth(status)
+      if (status.state === 'pending') setBrowserLaunchFailed(!browserOpened)
+    } finally {
+      if (authGenRef.current === gen && mountedRef.current) setAuthBusy(false)
+    }
+  }
+
+  async function openBrowser() {
+    if (!codexAuth.authUrl) return
+    const gen = authGenRef.current
+    setBrowserLaunchFailed(false)
+    try {
+      await invoke<null>('openCodexLoginUrl', { url: codexAuth.authUrl })
+    } catch {
+      if (mountedRef.current && authGenRef.current === gen) setBrowserLaunchFailed(true)
+    }
+  }
+
+  async function copyUrl() {
+    if (!codexAuth.authUrl) return
+    const ok = await copyText(codexAuth.authUrl)
+    if (!mountedRef.current) return
+    clearTimeout(copyTimerRef.current)
+    setCopiedState(ok ? 'copied' : 'failed')
+    setCopiedToggle(t => !t)
+    copyTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setCopiedState('idle')
+    }, 2000)
+  }
+
+  async function cancelLogin() {
+    const gen = ++authGenRef.current
+    setAuthBusy(false)
+    setBrowserLaunchFailed(false)
+    setCopiedState('idle')
+    setCodexAuth({ state: 'unauthenticated' })
+    const status = await cancelCodexLoginFlow(invoke)
+    if (mountedRef.current && authGenRef.current === gen) setCodexAuth(status)
+  }
+
+  async function logout() {
+    const gen = ++authGenRef.current
+    setAuthBusy(true)
+    setBrowserLaunchFailed(false)
+    setCopiedState('idle')
+    try {
+      const { auth } = await logoutCodexFlow(invoke, '')
+      if (mountedRef.current && authGenRef.current === gen) setCodexAuth(auth)
+    } finally {
+      if (mountedRef.current && authGenRef.current === gen) setAuthBusy(false)
+    }
+  }
+
+  async function switchAccount() {
+    const gen = ++authGenRef.current
+    const isStale = () => !mountedRef.current || authGenRef.current !== gen
+    setAuthBusy(true)
+    setBrowserLaunchFailed(false)
+    setCopiedState('idle')
+    setCodexAuth({ state: 'unauthenticated' })
+    try {
+      const { auth } = await logoutCodexFlow(invoke, '')
+      if (isStale()) return
+      if (auth.state === 'error') {
+        setCodexAuth(auth)
+        return
+      }
+      const { status, browserOpened } = await startCodexLoginFlow(invoke, isStale)
+      if (isStale()) return
+      setCodexAuth(status)
+      if (status.state === 'pending') setBrowserLaunchFailed(!browserOpened)
+    } finally {
+      if (mountedRef.current && authGenRef.current === gen) setAuthBusy(false)
+    }
+  }
+
+  return (
+    <div className="space-y-2.5" data-testid="desktop-codex-runtime">
+      {codexRuntime && (
+        <CodexRuntimeCard
+          runtime={codexRuntime}
+          authInUse={authBusy || codexAuth.state === 'pending'}
+          onSignedOut={() => {
+            authGenRef.current += 1
+            setAuthBusy(false)
+            setCodexAuth({ state: 'unauthenticated' })
+          }}
+          onRemoved={() => {
+            authGenRef.current += 1
+            setAuthBusy(false)
+            setCodexAuth({ state: 'not_installed' })
+          }}
+        />
+      )}
+      {codexRuntimeReady && (
+        <CodexAuthSection
+          auth={codexAuth}
+          busy={authBusy}
+          browserLaunchFailed={browserLaunchFailed}
+          copiedState={copiedState}
+          copiedToggle={copiedToggle}
+          onStartLogin={() => void beginLogin()}
+          onOpenBrowser={() => void openBrowser()}
+          onCopyUrl={() => void copyUrl()}
+          onCancelLogin={() => void cancelLogin()}
+          onLogout={() => void logout()}
+          onSwitchAccount={() => void switchAccount()}
+        />
+      )}
+    </div>
+  )
+}
+
+export default function Connections({
+  onClose,
+  initialFocusRef,
+  initialProvider = 'codex-cli',
+}: {
+  onClose?: () => void
+  initialFocusRef?: RefObject<HTMLButtonElement | null>
+  initialProvider?: Spec['provider']
+} = {}) {
+  const providerConfigApi = useContext(ProviderConfigApiContext)
   const [provider, setProvider] = useState<Spec['provider']>(initialProvider)
+  if (providerConfigApi) {
+    return <ProviderConfigPage onClose={onClose ?? (() => {})} initialFocusRef={initialFocusRef} />
+  }
   return <div className="space-y-4 text-compact text-ink-muted [overflow-wrap:anywhere]">
     <NewConnection controlledProvider={provider} onProviderChange={setProvider} />
     <RoleAssignmentsSection />

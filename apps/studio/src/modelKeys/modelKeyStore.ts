@@ -1,6 +1,7 @@
 import type { z } from 'zod'
 import { uuidSchema, type ModelConnection } from '../../shared/modelConnection.contract'
 import { modelKeyEntrySchema, sameModelKeyAddress } from '../../shared/modelKeys.contract'
+import { assertDefaultProviderConfigApiAllowed } from '../providerConfigGuard'
 
 /**
  * This browser's keys for one Researcher Account, each bound to a connection's ID, provider and API base. A key is
@@ -50,22 +51,26 @@ function write(accountId: string, keys: StoredModelKeys): void {
 }
 
 export function storedModelKeys(accountId: string): StoredModelKeys {
+  assertDefaultProviderConfigApiAllowed()
   return read(accountId)
 }
 
 export function modelKeyFor(accountId: string, connection: Addressed): string | null {
+  assertDefaultProviderConfigApiAllowed()
   const entry = read(accountId)[connection.id]
   return entry && sameModelKeyAddress(entry, connection) ? entry.key : null
 }
 
 /** Saves nothing for a key Studio would refuse (`modelKeySchema`); the stored keys stay as they were. */
 export function saveModelKey(accountId: string, connection: Addressed, key: string): void {
+  assertDefaultProviderConfigApiAllowed()
   const entry = modelKeyEntrySchema.safeParse({ provider: connection.provider, baseUrl: connection.baseUrl, key })
   if (!entry.success) return
   write(accountId, { ...read(accountId), [connection.id]: entry.data })
 }
 
 export function removeModelKey(accountId: string, connectionId: string): void {
+  assertDefaultProviderConfigApiAllowed()
   const keys = read(accountId)
   delete keys[connectionId]
   write(accountId, keys)
@@ -76,6 +81,7 @@ export function retainModelKeys(
   accountId: string,
   connections: readonly (Addressed & { hasKey: boolean })[],
 ): string[] {
+  assertDefaultProviderConfigApiAllowed()
   const current = new Map(connections.filter(({ hasKey }) => hasKey).map((connection) => [connection.id, connection]))
   const keys = read(accountId)
   const dropped = Object.entries(keys)
@@ -90,5 +96,6 @@ export function retainModelKeys(
 }
 
 export function clearModelKeys(accountId: string): void {
+  assertDefaultProviderConfigApiAllowed()
   write(accountId, {})
 }

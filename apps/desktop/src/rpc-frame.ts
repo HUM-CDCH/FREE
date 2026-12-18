@@ -11,7 +11,7 @@ export const IPC_ERROR_CODES = new Set([
   'cancelled', 'invalid_request', 'request_too_large', 'schema_too_large', 'secret_in_message',
   'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing',
   'credential_rejected', 'keyring_unavailable', 'provider_unavailable', 'context_exceeded',
-  'codex_login_failed', 'model_not_found', 'incompatible_schema',
+  'codex_login_failed', 'model_not_found', 'incompatible_schema', 'claude_not_installed',
   'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target', 'codex_runtime_busy',
   'codex_offer_changed', 'codex_download_failed', 'codex_download_timeout', 'codex_source_rejected',
   'codex_integrity_failed', 'codex_archive_invalid', 'codex_disk_full', 'codex_unsafe_path',

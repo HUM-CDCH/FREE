@@ -5,8 +5,19 @@ import {
   type ModelConnection,
   type ProbeResult,
   type ProviderDescriptor,
+  type ProviderKind,
 } from '../../shared/modelConfig.contract'
+import type { ProviderConfigApi } from '../providerConfigApi'
 import { apiErrorText, probeModelConnection } from './providerConfig.data'
+
+/**
+ * What a probe of `connection` may carry:
+ * - `string`: key typed in the current draft
+ * - `{ kind: 'stored' }`: use the host's already-stored key by reference (never reading plaintext keys into the renderer)
+ * - `null`: keyless connection
+ * - `undefined`: required key is missing — do not probe
+ */
+export type ProbeCredential = string | null | undefined | { readonly kind: 'stored' }
 
 export type ProbeView =
   | { phase: 'idle' }
@@ -56,13 +67,16 @@ type LifecycleRecord = {
 
 type ProbeInputs = {
   providers: readonly ProviderDescriptor[]
+  probe?: ProviderConfigApi['probe']
+  baseUrlIssue?: (provider: ProviderKind, baseUrl: string) => string | null
+  shouldAutoProbe?: (connection: ModelConnection) => boolean
 }
 
 /**
- * A probe's `credential` is what the draft says it may carry (`credentialFor`): a key for a connection with `hasKey`,
- * `null` for a keyless one, `undefined` when this browser holds no key for it, which is never probed.
+ * A probe's `credential` is what the draft says it may carry (`credentialFor`): a typed key or stored-key reference
+ * for a connection with `hasKey`, `null` for a keyless one, `undefined` when no key is available, which is never probed.
  */
-export function useProbeLifecycle({ providers }: ProbeInputs) {
+export function useProbeLifecycle({ providers, probe, baseUrlIssue, shouldAutoProbe }: ProbeInputs) {
   const [probes, setProbes] = useState<Record<string, ProbeView>>({})
   const lifecycles = useRef(new Map<string, LifecycleRecord>())
 
@@ -70,12 +84,16 @@ export function useProbeLifecycle({ providers }: ProbeInputs) {
     return providers.find(({ kind }) => kind === connection.provider)
   }
 
-  function canProbe(connection: ModelConnection, credential: string | null | undefined): boolean {
+  function canProbe(connection: ModelConnection, credential: ProbeCredential): boolean {
     const provider = providerFor(connection)
     if (credential === undefined || !provider || !connection.name.trim()) return false
     // A key Studio would refuse (too long, or not printable ASCII) is never sent; the key line says why.
     if (typeof credential === 'string' && credential !== '' && modelKeyIssue(credential) !== null) return false
-    return provider.transport !== 'http' || isValidApiBase(connection.baseUrl)
+    if (provider.transport === 'http') {
+      if (!isValidApiBase(connection.baseUrl)) return false
+      if (baseUrlIssue && baseUrlIssue(connection.provider, connection.baseUrl ?? '') !== null) return false
+    }
+    return true
   }
 
   function supersede(connectionId: string): LifecycleRecord {
@@ -95,7 +113,7 @@ export function useProbeLifecycle({ providers }: ProbeInputs) {
 
   async function execute(
     connection: ModelConnection,
-    credential: string | null,
+    credential: Exclude<ProbeCredential, undefined>,
     record: LifecycleRecord,
     sequence: number,
   ): Promise<void> {
@@ -105,10 +123,21 @@ export function useProbeLifecycle({ providers }: ProbeInputs) {
     record.controller = controller
     setProbes((current) => ({ ...current, [connection.id]: { phase: 'checking' } }))
     try {
-      const result = await probeModelConnection(connection, {
-        ...(typeof credential === 'string' ? { credential } : {}),
-        signal: controller.signal,
-      })
+      const result = probe
+        ? await probe(
+            {
+              connection,
+              ...(typeof credential === 'string' ? { typedKey: credential } : {}),
+              ...(typeof credential === 'object' && credential !== null && credential.kind === 'stored'
+                ? { useStoredKey: true }
+                : {}),
+            },
+            controller.signal,
+          )
+        : await probeModelConnection(connection, {
+            ...(typeof credential === 'string' ? { credential } : {}),
+            signal: controller.signal,
+          })
       if (
         lifecycles.current.get(connection.id) === record &&
         record.sequence === sequence &&
@@ -135,9 +164,13 @@ export function useProbeLifecycle({ providers }: ProbeInputs) {
 
   const idle = (connectionId: string) => setProbes((current) => ({ ...current, [connectionId]: { phase: 'idle' } }))
 
-  function schedule(connection: ModelConnection, credential: string | null | undefined): void {
+  function schedule(connection: ModelConnection, credential: ProbeCredential): void {
     const record = supersede(connection.id)
     if (credential === undefined || !canProbe(connection, credential)) {
+      idle(connection.id)
+      return
+    }
+    if (shouldAutoProbe && !shouldAutoProbe(connection)) {
       idle(connection.id)
       return
     }
@@ -145,7 +178,7 @@ export function useProbeLifecycle({ providers }: ProbeInputs) {
     record.timer = window.setTimeout(() => void execute(connection, credential, record, sequence), 500)
   }
 
-  function refresh(connection: ModelConnection, credential: string | null | undefined): void {
+  function refresh(connection: ModelConnection, credential: ProbeCredential): void {
     const record = supersede(connection.id)
     if (credential === undefined || !canProbe(connection, credential)) {
       idle(connection.id)
@@ -154,10 +187,16 @@ export function useProbeLifecycle({ providers }: ProbeInputs) {
     void execute(connection, credential, record, record.sequence)
   }
 
-  /** The page's opening check: probes every entry once, now. An entry without a credential it may carry
-   *  (`undefined`) is not probed. */
-  function refreshAll(entries: readonly { connection: ModelConnection; credential: string | null | undefined }[]): void {
-    for (const { connection, credential } of entries) refresh(connection, credential)
+  /** The page's opening check: probes every auto-eligible entry once, now. Entries gated by `shouldAutoProbe` or
+   *  lacking a credential (`undefined`) wait for an explicit check (`refresh`). */
+  function refreshAll(entries: readonly { connection: ModelConnection; credential: ProbeCredential }[]): void {
+    for (const { connection, credential } of entries) {
+      if (shouldAutoProbe && !shouldAutoProbe(connection)) {
+        idle(connection.id)
+        continue
+      }
+      refresh(connection, credential)
+    }
   }
 
   /** Supersedes the connection's scheduled or running probe without scheduling another; its result is gone. */
@@ -188,5 +227,5 @@ export function useProbeLifecycle({ providers }: ProbeInputs) {
     }
   }, [])
 
-  return { probes, schedule, refreshAll, cancel, dispose }
+  return { probes, schedule, refresh, refreshAll, cancel, dispose }
 }

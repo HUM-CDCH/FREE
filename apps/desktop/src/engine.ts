@@ -19,29 +19,36 @@ import { fingerprint } from './queue.ts'
 import { z } from 'zod'
 import type { DurableCommandInput, DurableCommandResult, Job, Queue } from './queue.ts'
 import type { Library, Source } from './library.ts'
-import { pinnedTarget as target, type CodexAccountPin, type ModelConfig, type Target } from './connections.ts'
+import { pinnedTarget as target, type ClaudeAccountPin, type CodexAccountPin, type ModelConfig, type Target } from './connections.ts'
 
 export type AdmissionPin = {
   initialConfig?: ModelConfig
+  reasoningConfig?: ModelConfig
   readonly codexAuthEpoch: number
   readonly codexAccountPin: CodexAccountPin
+  readonly claudeAuthEpoch: number
+  readonly claudeAccountPin: ClaudeAccountPin
 }
 export type AdmissionCodexPin = AdmissionPin
 type Worker = { finished: Promise<void>; control(intent: 'PAUSE' | 'STOP'): void }
 type Run = (job: Job, source: Source, signal: AbortSignal, admissionPin?: AdmissionPin) => Promise<Worker>
 export type Request = {
   request: string; projectId: string; sourceIds: string[]; schemaId: string
-  mode: 'sample' | 'single' | 'batch'; target: Target; catalogConcurrency?: number; startPage?: number | null
+  mode: 'sample' | 'single' | 'batch'; target: Target; reasoningTarget?: Target; catalogConcurrency?: number; startPage?: number | null
+  methodSettings?: unknown
 }
 
 const request = z.strictObject({
   request: z.uuid(), projectId: z.uuid(), sourceIds: z.array(z.uuid()).min(1), schemaId: z.uuid(),
-  mode: z.enum(['sample', 'single', 'batch']), target, catalogConcurrency: z.int().min(1).max(4).default(1),
+  mode: z.enum(['sample', 'single', 'batch']), target, reasoningTarget: target.optional(),
+  catalogConcurrency: z.int().min(1).max(4).default(1),
   startPage: z.int().positive().nullish(),
+  methodSettings: z.unknown().optional(),
 })
 const preflightErrors = new Set([
   'credential_rejected', 'model_not_found', 'incompatible_schema', 'context_exceeded', 'credential_missing', 'keyring_unavailable', 'provider_unavailable', 'connection_changed', 'connection_missing',
   'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target', 'codex_unsafe_path', 'codex_platform_blocked',
+  'claude_not_installed',
 ])
 function options(strategy: 'ARTICLE' | 'CATALOG', startPage?: number | null) {
   return {
@@ -103,6 +110,17 @@ export function supportedOptions(
   )
 }
 
+function effectiveTargetBounds(
+  fieldsTarget: { contextTokens: number; maxTokens: number },
+  reasoningTarget?: { contextTokens: number; maxTokens: number },
+): { contextTokens: number; maxTokens: number } {
+  if (!reasoningTarget) return fieldsTarget
+  return {
+    contextTokens: Math.min(fieldsTarget.contextTokens, reasoningTarget.contextTokens),
+    maxTokens: Math.min(fieldsTarget.maxTokens, reasoningTarget.maxTokens),
+  }
+}
+
 export function computeBatchSelectionDigest(params: {
   projectId: string
   schemaRevisionId: string
@@ -110,6 +128,8 @@ export function computeBatchSelectionDigest(params: {
   sourceRevisionIds: readonly string[]
   options: unknown
   targetId: string
+  reasoningTargetId?: string | null
+  reasoningModel?: string | null
   startPage: number | null
   catalogConcurrency: number
 }): string {
@@ -120,6 +140,7 @@ export function computeBatchSelectionDigest(params: {
     sourceRevisionIds: [...params.sourceRevisionIds].sort(),
     options: params.options,
     targetId: params.targetId,
+    ...(params.reasoningTargetId ? { reasoningTargetId: params.reasoningTargetId, reasoningModel: params.reasoningModel ?? null } : {}),
     startPage: params.startPage,
     catalogConcurrency: params.catalogConcurrency,
   })
@@ -197,6 +218,7 @@ export class Engine {
   private readonly run: Run
   private readonly getCodexAuthEpoch?: () => number
   private readonly snapshotConnection?: (target: Target) => ModelConfig | undefined
+  private readonly getClaudeAuthEpoch?: () => number
   private readonly admissionPins = new Map<string, AdmissionPin>()
   private readonly liveProgress = new Map<string, LiveProgress>()
   private pump?: Promise<void>
@@ -211,12 +233,14 @@ export class Engine {
     run: Run,
     getCodexAuthEpoch?: () => number,
     snapshotConnection?: (target: Target) => ModelConfig | undefined,
+    getClaudeAuthEpoch?: () => number,
   ) {
     this.q = q
     this.library = library
     this.run = run
     this.getCodexAuthEpoch = getCodexAuthEpoch
     this.snapshotConnection = snapshotConnection
+    this.getClaudeAuthEpoch = getClaudeAuthEpoch
   }
 
   get activeAdmissionPinCount(): number {
@@ -245,15 +269,26 @@ export class Engine {
     pinned: Target | undefined,
     explicitConfig?: ModelConfig,
     codexAccountFingerprint?: string,
+    reasoningPinned?: Target | undefined,
+    explicitReasoningConfig?: ModelConfig,
+    claudeAccountFingerprint?: string,
   ): AdmissionPin {
     const snap = explicitConfig ?? (
       pinned && pinned.credential !== 'remembered' ? this.snapshotConnection?.(pinned) : undefined
     )
     const initialConfig = snap && pinned && (pinned.credential === 'none' || snap.apiKey !== undefined) ? snap : undefined
+    const rSnap = explicitReasoningConfig ?? (
+      reasoningPinned && reasoningPinned.credential !== 'remembered' ? this.snapshotConnection?.(reasoningPinned) : undefined
+    )
+    const reasoningConfig =
+      rSnap && reasoningPinned && (reasoningPinned.credential === 'none' || rSnap.apiKey !== undefined) ? rSnap : undefined
     return {
       ...(initialConfig ? { initialConfig } : {}),
+      ...(reasoningConfig ? { reasoningConfig } : {}),
       codexAuthEpoch: this.getCodexAuthEpoch?.() ?? 0,
       codexAccountPin: codexAccountFingerprint ? { fingerprint: codexAccountFingerprint } : {},
+      claudeAuthEpoch: this.getClaudeAuthEpoch?.() ?? 0,
+      claudeAccountPin: claudeAccountFingerprint ? { fingerprint: claudeAccountFingerprint } : {},
     }
   }
 
@@ -269,19 +304,31 @@ export class Engine {
   evictConnectionPins(connectionId: string) {
     for (const id of this.admissionPins.keys()) {
       const row = this.q.db.prepare(
-        "SELECT j.state, json_extract(s.inputs, '$.target.id') AS targetId FROM job j LEFT JOIN selection s ON s.job=j.id AND s.id=j.selection WHERE j.id=?",
+        "SELECT j.state, json_extract(s.inputs, '$.target.id') AS targetId, json_extract(s.inputs, '$.reasoningTarget.id') AS reasoningTargetId FROM job j LEFT JOIN selection s ON s.job=j.id AND s.id=j.selection WHERE j.id=?",
       ).get(id)
-      if (!row || (row.state !== 'queued' && row.state !== 'running') || row.targetId === connectionId) {
+      if (
+        !row ||
+        (row.state !== 'queued' && row.state !== 'running') ||
+        row.targetId === connectionId ||
+        row.reasoningTargetId === connectionId
+      ) {
         this.admissionPins.delete(id)
       }
     }
   }
 
-  admit(input: Request, initialConfig?: ModelConfig, codexAccountFingerprint?: string): Job[] {
+  admit(
+    input: Request,
+    initialConfig?: ModelConfig,
+    codexAccountFingerprint?: string,
+    reasoningConfig?: ModelConfig,
+    claudeAccountFingerprint?: string,
+  ): Job[] {
     if (this.closing) throw Error('draining')
     const checked = request.safeParse(input)
     if (!checked.success) throw Error('invalid_request')
-    const { request: id, projectId, sourceIds, schemaId, target, mode } = checked.data
+    const { request: id, projectId, sourceIds, schemaId, target, reasoningTarget: rawReasoning, mode } = checked.data
+    const distinctReasoning = rawReasoning && !isDeepStrictEqual(rawReasoning, target) ? rawReasoning : undefined
     const digest = fingerprint(checked.data)
     // The first job owns the request ID. Its fingerprint survives explicit selection changes.
     const keys = sourceIds.map((_, i) => i ? id + '/' + i : id)
@@ -310,8 +357,13 @@ export class Engine {
     const current = new Map(this.library.sources(projectId).map(source => [source.id, source]))
     const batchId = mode === 'batch' || mode === 'sample' ? randomUUID() : undefined
     const startPage = checked.data.startPage ?? null
-    const batchOptions = options(strategy, startPage)
+    const bounds = effectiveTargetBounds(target, distinctReasoning)
+    const batchOptions =
+      checked.data.methodSettings !== undefined
+        ? buildValidatedOptions(strategy, undefined, checked.data.methodSettings, startPage, bounds)
+        : options(strategy, startPage)
     const batchConcurrency = strategy === 'CATALOG' ? checked.data.catalogConcurrency : 1
+    const replayKeyVersion = distinctReasoning ? 3 : 2
     const inputs = sourceIds.map(sourceRevisionId => {
       const source = current.get(sourceRevisionId)
       if (!source) throw Error('source_missing')
@@ -319,9 +371,11 @@ export class Engine {
         projectId, sourceRevisionId, documentId: source.documentId, sourceName: source.name,
         sourceSha256: source.sha256, sourceDigest: source.digest, generation: source.generation,
         incompletePages: source.info.incompletePages ?? [], schemaRevisionId: schemaId, schema,
-        selectionId: randomUUID(), target, model: target.model, options: batchOptions, strategy,
+        selectionId: randomUUID(), target,
+        ...(distinctReasoning ? { reasoningTarget: distinctReasoning } : {}),
+        model: target.model, options: batchOptions, strategy,
         catalogConcurrency: batchConcurrency, mode, requestDigest: digest,
-        replayKeyVersion: 2,
+        replayKeyVersion,
         ...(startPage !== null ? { startPage } : {}),
         ...(batchId && { batchId }),
       }
@@ -339,6 +393,7 @@ export class Engine {
           sourceRevisionIds: sourceIds,
           options: batchOptions,
           targetId: target.id,
+          ...(distinctReasoning ? { reasoningTargetId: distinctReasoning.id, reasoningModel: distinctReasoning.model } : {}),
           startPage,
           catalogConcurrency: batchConcurrency,
         })
@@ -359,7 +414,14 @@ export class Engine {
       return created
     })
     this.pruneAdmissionPins()
-    const pin = this.buildAdmissionPin(target, initialConfig, codexAccountFingerprint)
+    const pin = this.buildAdmissionPin(
+      target,
+      initialConfig,
+      codexAccountFingerprint,
+      distinctReasoning,
+      reasoningConfig,
+      claudeAccountFingerprint,
+    )
     for (const job of jobs) this.admissionPins.set(job.id, pin)
     this.schedule()
     return jobs
@@ -375,6 +437,7 @@ export class Engine {
       selectionDigest: string
       createdAt: string
       target: Target
+      reasoningTarget?: Target
       options: Record<string, unknown>
       startPage: number | null
       catalogConcurrency: number
@@ -391,9 +454,16 @@ export class Engine {
     },
     initialConfig?: ModelConfig,
     codexAccountFingerprint?: string,
+    reasoningConfig?: ModelConfig,
+    claudeAccountFingerprint?: string,
   ): Job[] {
     if (this.closing) throw Error('draining')
+    const distinctReasoning =
+      input.reasoningTarget && !isDeepStrictEqual(input.reasoningTarget, input.target)
+        ? input.reasoningTarget
+        : undefined
     const mode = input.trial ? 'sample' : 'batch'
+    const replayKeyVersion = distinctReasoning ? 3 : 2
     const jobs = this.q.write(() => {
       const placeholders = input.members.map(() => '?').join(',')
       const busy = this.q.db
@@ -417,13 +487,14 @@ export class Engine {
           schema: input.schema,
           selectionId: randomUUID(),
           target: input.target,
+          ...(distinctReasoning ? { reasoningTarget: distinctReasoning } : {}),
           model: input.target.model,
           options: input.options,
           strategy: input.strategy,
           catalogConcurrency: input.catalogConcurrency,
           mode,
           requestDigest: input.selectionDigest,
-          replayKeyVersion: 2,
+          replayKeyVersion,
           batchId: input.batchId,
           ...(input.startPage !== null ? { startPage: input.startPage } : {}),
         })
@@ -451,24 +522,61 @@ export class Engine {
       return created
     })
     this.pruneAdmissionPins()
-    const pin = this.buildAdmissionPin(input.target, initialConfig, codexAccountFingerprint)
+    const pin = this.buildAdmissionPin(
+      input.target,
+      initialConfig,
+      codexAccountFingerprint,
+      distinctReasoning,
+      reasoningConfig,
+      claudeAccountFingerprint,
+    )
     for (const job of jobs) this.admissionPins.set(job.id, pin)
     this.schedule()
     return jobs
   }
 
-  resume(id: string, confirmedUnknown: boolean, change?: Target, initialConfig?: ModelConfig) {
+  resume(
+    id: string,
+    confirmedUnknown: boolean,
+    change?: Target,
+    initialConfig?: ModelConfig,
+    reasoningChange?: Target,
+    reasoningConfig?: ModelConfig,
+  ) {
     if (this.closing) throw Error('draining')
     if (confirmedUnknown !== true && this.q.unknown(id).length) throw Error('unknown_call')
     const replacement = target.optional().safeParse(change)
-    if (!replacement.success) throw Error('invalid_connection')
+    const reasoningReplacement = target.optional().safeParse(reasoningChange)
+    if (!replacement.success || !reasoningReplacement.success) throw Error('invalid_connection')
     const existing = this.q.get(id)
-    this.q.resume(id, replacement.data && {
-      ...existing.inputs, target: replacement.data, model: replacement.data.model, selectionId: randomUUID(),
-    }, confirmedUnknown === true)
-    const effectiveTarget = replacement.data ?? (target.safeParse(existing.inputs.target).data)
+    const nextFields = replacement.data ?? target.safeParse(existing.inputs.target).data
+    const nextReasoningRaw =
+      reasoningReplacement.data ??
+      (replacement.data ? undefined : target.safeParse(existing.inputs.reasoningTarget).data)
+    const distinctReasoning =
+      nextReasoningRaw && nextFields && !isDeepStrictEqual(nextReasoningRaw, nextFields)
+        ? nextReasoningRaw
+        : undefined
+    const hasReplacement = Boolean(replacement.data || reasoningReplacement.data)
+    if (hasReplacement && nextFields) {
+      const nextInputs = {
+        ...existing.inputs,
+        target: nextFields,
+        model: nextFields.model,
+        selectionId: randomUUID(),
+        replayKeyVersion: distinctReasoning ? 3 : (existing.inputs.replayKeyVersion ?? 2),
+      } as typeof existing.inputs
+      if (distinctReasoning) nextInputs.reasoningTarget = distinctReasoning
+      else delete nextInputs.reasoningTarget
+      this.q.resume(id, nextInputs, confirmedUnknown === true)
+    } else {
+      this.q.resume(id, undefined, confirmedUnknown === true)
+    }
     this.pruneAdmissionPins()
-    this.admissionPins.set(id, this.buildAdmissionPin(effectiveTarget, initialConfig))
+    this.admissionPins.set(
+      id,
+      this.buildAdmissionPin(nextFields, initialConfig, undefined, distinctReasoning, reasoningConfig),
+    )
     this.schedule()
   }
 
@@ -489,6 +597,8 @@ export class Engine {
       confirmedUnknown?: boolean
       effectiveTarget?: Target
       initialConfig?: ModelConfig
+      reasoningTarget?: Target
+      reasoningConfig?: ModelConfig
     },
   ): DurableCommandResult {
     if (this.closing && (cmd.action === 'resume' || cmd.action === 'retry')) throw Error('draining')
@@ -504,7 +614,15 @@ export class Engine {
         this.pruneAdmissionPins()
         const head = this.q.get(id)
         const effectiveTarget = opts?.effectiveTarget ?? target.safeParse(head.inputs.target).data
-        this.admissionPins.set(id, this.buildAdmissionPin(effectiveTarget, opts?.initialConfig))
+        const effectiveReasoning = opts?.reasoningTarget ?? target.safeParse(head.inputs.reasoningTarget).data
+        const distinctReasoning =
+          effectiveReasoning && effectiveTarget && !isDeepStrictEqual(effectiveReasoning, effectiveTarget)
+            ? effectiveReasoning
+            : undefined
+        this.admissionPins.set(
+          id,
+          this.buildAdmissionPin(effectiveTarget, opts?.initialConfig, undefined, distinctReasoning, opts?.reasoningConfig),
+        )
         this.schedule()
       } else {
         const current = this.q.get(id)
@@ -522,6 +640,7 @@ export class Engine {
       expectedVersion: number
       schemaRevisionId: string
       target?: Target
+      reasoningTarget?: Target
       methodSettings?: unknown
       startPage?: number | null
       catalogConcurrency?: number
@@ -545,6 +664,11 @@ export class Engine {
     const strategy = strategyOf(schema.recordScope)
     if (strategy !== existing.inputs.strategy) throw Error('selection_invalid')
     const effectiveTarget = input.target ?? target.parse(existing.inputs.target)
+    const rawReasoning =
+      input.reasoningTarget ??
+      (input.target ? undefined : target.safeParse(existing.inputs.reasoningTarget).data)
+    const distinctReasoning =
+      rawReasoning && !isDeepStrictEqual(rawReasoning, effectiveTarget) ? rawReasoning : undefined
     const nextStartPage =
       input.startPage !== undefined
         ? input.startPage
@@ -560,7 +684,7 @@ export class Engine {
       existing.inputs.options,
       input.methodSettings,
       nextStartPage,
-      effectiveTarget,
+      effectiveTargetBounds(effectiveTarget, distinctReasoning),
     )
     const nextInputs = {
       ...existing.inputs,
@@ -571,10 +695,12 @@ export class Engine {
       model: effectiveTarget.model,
       options: nextOptions,
       catalogConcurrency: nextConcurrency,
-      replayKeyVersion: 2,
+      replayKeyVersion: distinctReasoning ? 3 : 2,
       ...(nextStartPage !== null ? { startPage: nextStartPage } : {}),
-    }
-    if (nextStartPage === null) delete (nextInputs as Record<string, unknown>).startPage
+    } as typeof existing.inputs
+    if (distinctReasoning) nextInputs.reasoningTarget = distinctReasoning
+    else delete nextInputs.reasoningTarget
+    if (nextStartPage === null) delete nextInputs.startPage
     const res = this.q.stageSelection(id, input.expectedVersion, nextInputs)
     if (res.signalWorker && this.active?.id === id) {
       this.active.control(res.signalWorker)
@@ -621,18 +747,29 @@ export class Engine {
       const schema = this.library.schema(inputs.schemaRevisionId)
       const currentSchema = parseSavedSchemaDefinition(schema.definition)
       const targetPin = target.safeParse(inputs.target).data
+      const reasoningPin = inputs.reasoningTarget !== undefined ? target.safeParse(inputs.reasoningTarget).data : undefined
+      const pinBounds = targetPin ? effectiveTargetBounds(targetPin, reasoningPin) : undefined
       if (source.generation !== inputs.generation || source.sha256 !== inputs.sourceSha256 ||
           source.digest !== inputs.sourceDigest || source.projectId !== inputs.projectId ||
           schema.projectId !== inputs.projectId || !isDeepStrictEqual(currentSchema, inputs.schema) ||
-          !currentSchema.recordScope || !supportedOptions(strategyOf(currentSchema.recordScope), inputs.options, targetPin)) return
+          !currentSchema.recordScope || !supportedOptions(strategyOf(currentSchema.recordScope), inputs.options, pinBounds)) return
       error = 'provider_unavailable'
       const admissionPin = this.admissionPins.get(job.id)
       const targetProvider = (inputs.target as { provider?: unknown } | undefined)?.provider
+      const reasoningProvider = (inputs.reasoningTarget as { provider?: unknown } | undefined)?.provider
       if (
-        targetProvider === 'codex-cli' &&
+        (targetProvider === 'codex-cli' || reasoningProvider === 'codex-cli') &&
         admissionPin &&
         this.getCodexAuthEpoch &&
         this.getCodexAuthEpoch() !== admissionPin.codexAuthEpoch
+      ) {
+        throw Error('connection_changed')
+      }
+      if (
+        (targetProvider === 'claude-code' || reasoningProvider === 'claude-code') &&
+        admissionPin &&
+        this.getClaudeAuthEpoch &&
+        this.getClaudeAuthEpoch() !== admissionPin.claudeAuthEpoch
       ) {
         throw Error('connection_changed')
       }

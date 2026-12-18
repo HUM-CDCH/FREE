@@ -145,6 +145,7 @@ export type SchemaAssistantDeps = {
   loadConnection(target: Target): Promise<ModelConfig>
   snapshotConnection?: (target: Target) => ModelConfig | undefined
   getCodexAuthEpoch?: () => number
+  getClaudeAuthEpoch?: () => number
   containsActiveSecret?: (text: string) => boolean | Promise<boolean>
   containsAnySecretIn?: (texts: readonly string[]) => boolean | Promise<boolean>
   mintCorrectionToken?: (pin: CorrectionPin) => string
@@ -295,6 +296,7 @@ const KNOWN_ERROR_CODES = new Set([
   'invalid_request', 'secret_in_message', 'invalid_source', 'unknown_project', 'cancelled',
   'codex_not_installed', 'codex_update_required', 'codex_corrupted',
   'codex_unsupported_target', 'codex_unsafe_path', 'codex_platform_blocked',
+  'claude_not_installed',
   'merge_input_too_large', 'model_output_truncated', 'invalid_model_output',
 ])
 
@@ -630,12 +632,24 @@ export class SchemaAssistant {
     return live
   }
 
-  private assertCodexEpoch(provider: string | undefined, expectedCodexAuthEpoch: number | undefined): void {
+  private assertProviderEpochs(
+    provider: string | undefined,
+    expectedCodexAuthEpoch: number | undefined,
+    expectedClaudeAuthEpoch?: number | undefined,
+  ): void {
     if (
       provider === 'codex-cli' &&
       expectedCodexAuthEpoch !== undefined &&
       this.deps.getCodexAuthEpoch &&
       this.deps.getCodexAuthEpoch() !== expectedCodexAuthEpoch
+    ) {
+      throw Error('connection_changed')
+    }
+    if (
+      provider === 'claude-code' &&
+      expectedClaudeAuthEpoch !== undefined &&
+      this.deps.getClaudeAuthEpoch &&
+      this.deps.getClaudeAuthEpoch() !== expectedClaudeAuthEpoch
     ) {
       throw Error('connection_changed')
     }
@@ -646,19 +660,29 @@ export class SchemaAssistant {
     expectedTarget: Target | undefined,
     signal?: AbortSignal,
     expectedCodexAuthEpoch?: number,
+    expectedClaudeAuthEpoch?: number,
   ): Promise<{ target: Target; config: ModelConfig }> {
     checkAborted(signal)
     const target = this.assertExpectedTarget(role, expectedTarget)
-    this.assertCodexEpoch(target.provider, expectedCodexAuthEpoch)
+    const claudeEpoch = expectedClaudeAuthEpoch ?? (target.provider === 'claude-code' ? this.deps.getClaudeAuthEpoch?.() : undefined)
+    this.assertProviderEpochs(target.provider, expectedCodexAuthEpoch, claudeEpoch)
     const config = await this.deps.loadConnection(target)
     checkAborted(signal)
     this.assertExpectedTarget(role, expectedTarget)
-    this.assertCodexEpoch(config.providerId, expectedCodexAuthEpoch)
+    this.assertProviderEpochs(config.providerId, expectedCodexAuthEpoch, claudeEpoch)
     if (
       config.providerId === 'codex-cli' &&
       expectedCodexAuthEpoch !== undefined &&
       config.codexAuthEpoch !== undefined &&
       config.codexAuthEpoch !== expectedCodexAuthEpoch
+    ) {
+      throw Error('connection_changed')
+    }
+    if (
+      config.providerId === 'claude-code' &&
+      claudeEpoch !== undefined &&
+      config.claudeAuthEpoch !== undefined &&
+      config.claudeAuthEpoch !== claudeEpoch
     ) {
       throw Error('connection_changed')
     }
@@ -671,9 +695,16 @@ export class SchemaAssistant {
     original: ModelConfig,
     signal?: AbortSignal,
     expectedCodexAuthEpoch?: number,
+    expectedClaudeAuthEpoch?: number,
   ): BeforeRetry {
     return async () => {
-      const { config: fresh } = await this.loadVerifiedConfig(role, expectedTarget, signal, expectedCodexAuthEpoch)
+      const { config: fresh } = await this.loadVerifiedConfig(
+        role,
+        expectedTarget,
+        signal,
+        expectedCodexAuthEpoch,
+        expectedClaudeAuthEpoch,
+      )
       if (!sameModelConfig(fresh, original)) {
         throw Error('connection_changed')
       }
@@ -684,9 +715,10 @@ export class SchemaAssistant {
     role: 'schema' | 'chat',
     expectedTarget: Target | undefined,
     expectedCodexAuthEpoch?: number,
+    expectedClaudeAuthEpoch?: number,
   ): void {
     const live = this.assertExpectedTarget(role, expectedTarget)
-    this.assertCodexEpoch(live.provider, expectedCodexAuthEpoch)
+    this.assertProviderEpochs(live.provider, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
   }
 
   private async callJson(
@@ -698,6 +730,7 @@ export class SchemaAssistant {
     signal?: AbortSignal,
     beforeRetry?: BeforeRetry,
     verifyAssigned?: () => void,
+    nuextractMode = false,
   ): Promise<string> {
     checkAborted(signal)
     verifyAssigned?.()
@@ -709,6 +742,7 @@ export class SchemaAssistant {
         user,
         responseFormat: 'json_object',
         max_tokens: maxOutputTokens(config, maxTokensCap),
+        ...(nuextractMode ? { nuextractMode: true } : {}),
       },
       signal,
       beforeRetry,
@@ -728,11 +762,12 @@ export class SchemaAssistant {
     const config = await resolveConfig()
     assertNoInlineKeyLeak(windowText, config.apiKey)
     const guidance = schemaPrompt(instruction, recordScope)
+    const isNuextract = config.providerId === 'vllm' && /nuextract/i.test(config.id)
     const raw = await this.callJson(
       config,
       'schema',
-      SUGGEST_SYSTEM_INSTRUCTIONS,
-      `${guidance}\n\nSource document:\n${windowText}`,
+      isNuextract ? '' : SUGGEST_SYSTEM_INSTRUCTIONS,
+      isNuextract ? `${guidance}\n\n${windowText}` : `${guidance}\n\nSource document:\n${windowText}`,
       4096,
       signal,
       async () => {
@@ -740,6 +775,7 @@ export class SchemaAssistant {
         if (!sameModelConfig(fresh, config)) throw Error('connection_changed')
       },
       verifyAssigned,
+      isNuextract,
     )
     const output = await parseSchemaEditOutput(raw)
     if (typeof output.template._description !== 'string' || output.template._description.trim().length === 0) {
@@ -1285,7 +1321,7 @@ export class SchemaAssistant {
 
       // Always verify that the schema target and Codex auth epoch pinned at invocation are still current before schema-edit.
       this.assertExpectedTarget('schema', expectedSchemaTarget)
-      this.assertCodexEpoch(expectedSchemaTarget?.provider, expectedCodexAuthEpoch)
+      this.assertProviderEpochs(expectedSchemaTarget?.provider, expectedCodexAuthEpoch)
       const editSource = await loadSource()
       const sourceText = editSource
         ? schemaSourceExcerpts(editSource.markdown, editSource.pageSpans).text

@@ -166,11 +166,12 @@ function open(db: DatabaseSync, profile: string) {
 
   const hasActiveCodexJob = () => {
     const rows = q.db.prepare(`
-      SELECT json_extract(s.inputs, '$.target.provider') AS provider
+      SELECT json_extract(s.inputs, '$.target.provider') AS provider,
+             json_extract(s.inputs, '$.reasoningTarget.provider') AS reasoningProvider
       FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection
       WHERE j.state IN ('running', 'queued')
     `).all()
-    return rows.some(row => row.provider === 'codex-cli')
+    return rows.some(row => row.provider === 'codex-cli' || row.reasoningProvider === 'codex-cli')
   }
   let codexAuthRef: ReturnType<typeof createCodexAuthController> | undefined
   const runtimeRoot = process.env.FREE_CODEX_RUNTIME_ROOT?.trim() || undefined
@@ -217,45 +218,89 @@ function open(db: DatabaseSync, profile: string) {
   }
 
   const engine = new Engine(q, library, async (job, document, signal, admissionPin) => {
-    const target = pinnedTarget.parse(job.inputs.target)
-    if (target.model !== job.inputs.model) throw Error('connection_changed')
-    const baseConfig = await connections.load(target)
-    if (admissionPin) {
-      if (baseConfig.providerId === 'codex-cli' && baseConfig.codexAuthEpoch !== admissionPin.codexAuthEpoch) {
-        throw Error('connection_changed')
-      }
-      if (admissionPin.initialConfig) {
-        if (!sameModelConfig(baseConfig, admissionPin.initialConfig)) {
+    const fieldsTarget = pinnedTarget.parse(job.inputs.target)
+    if (fieldsTarget.model !== job.inputs.model) throw Error('connection_changed')
+    const rawReasoningTarget =
+      job.inputs.reasoningTarget !== undefined ? pinnedTarget.parse(job.inputs.reasoningTarget) : undefined
+    const reasoningTarget =
+      rawReasoningTarget &&
+      (rawReasoningTarget.id !== fieldsTarget.id ||
+        rawReasoningTarget.model !== fieldsTarget.model ||
+        rawReasoningTarget.provider !== fieldsTarget.provider ||
+        rawReasoningTarget.baseUrl !== fieldsTarget.baseUrl ||
+        rawReasoningTarget.contextTokens !== fieldsTarget.contextTokens ||
+        rawReasoningTarget.maxTokens !== fieldsTarget.maxTokens)
+        ? rawReasoningTarget
+        : undefined
+
+    const loadAndPinConfig = async (
+      target: ReturnType<typeof pinnedTarget.parse>,
+      pinKey: 'initialConfig' | 'reasoningConfig',
+    ): Promise<ModelConfig> => {
+      const baseConfig = await connections.load(target)
+      if (admissionPin) {
+        if (baseConfig.providerId === 'codex-cli' && baseConfig.codexAuthEpoch !== admissionPin.codexAuthEpoch) {
           throw Error('connection_changed')
         }
-      } else {
-        admissionPin.initialConfig = baseConfig
+        if (baseConfig.providerId === 'claude-code' && baseConfig.claudeAuthEpoch !== admissionPin.claudeAuthEpoch) {
+          throw Error('connection_changed')
+        }
+        const pinnedCfg = admissionPin[pinKey]
+        if (pinnedCfg) {
+          if (!sameModelConfig(baseConfig, pinnedCfg)) {
+            throw Error('connection_changed')
+          }
+        } else {
+          admissionPin[pinKey] = baseConfig
+        }
+      }
+      const codexAccountPin =
+        baseConfig.providerId === 'codex-cli' ? (admissionPin?.codexAccountPin ?? {}) : undefined
+      const claudeAccountPin =
+        baseConfig.providerId === 'claude-code' ? (admissionPin?.claudeAccountPin ?? {}) : undefined
+      return {
+        ...baseConfig,
+        ...(codexAccountPin ? { codexAccountPin } : {}),
+        ...(claudeAccountPin ? { claudeAccountPin } : {}),
       }
     }
-    const codexAccountPin = baseConfig.providerId === 'codex-cli'
-      ? (admissionPin?.codexAccountPin ?? {})
-      : undefined
-    const config: ModelConfig = codexAccountPin ? { ...baseConfig, codexAccountPin } : baseConfig
+
+    const fieldsConfig = await loadAndPinConfig(fieldsTarget, 'initialConfig')
+    const reasoningConfig = reasoningTarget ? await loadAndPinConfig(reasoningTarget, 'reasoningConfig') : undefined
+
     signal.throwIfAborted()
-    await check(config, signal, async () => {
-      const fresh = await connections.load(target)
-      if (!sameModelConfig(fresh, config)) throw Error('connection_changed')
+    await check(fieldsConfig, signal, async () => {
+      const fresh = await connections.load(fieldsTarget)
+      if (!sameModelConfig(fresh, fieldsConfig)) throw Error('connection_changed')
     })
+    if (reasoningTarget && reasoningConfig) {
+      signal.throwIfAborted()
+      await check(reasoningConfig, signal, async () => {
+        const fresh = await connections.load(reasoningTarget)
+        if (!sameModelConfig(fresh, reasoningConfig)) throw Error('connection_changed')
+      })
+    }
     signal.throwIfAborted()
     const loadGuidance = () =>
       screenGuidance(durableStore.activeGuidance(job.inputs.projectId), containsSensitiveGuidanceIn)
     signal.throwIfAborted()
     const child = spawn(python, ['-u', resolve(scripts, 'reader.py')], isolated)
-    return start(q, job, document, async () => {
-      // Recheck the pinned credential & Codex runtime BEFORE worker records a possible remote call.
-      const loaded = await connections.load(target)
-      if (!sameModelConfig(loaded, config)) throw Error('connection_changed')
-      const current: ModelConfig = codexAccountPin ? { ...loaded, codexAccountPin } : loaded
+    return start(q, job, document, async (callRole) => {
+      const activeTarget = callRole === 'reasoning' && reasoningTarget ? reasoningTarget : fieldsTarget
+      const activeConfig = callRole === 'reasoning' && reasoningConfig ? reasoningConfig : fieldsConfig
+      // Recheck the pinned credential & CLI runtime BEFORE worker records a possible remote call.
+      const loaded = await connections.load(activeTarget)
+      if (!sameModelConfig(loaded, activeConfig)) throw Error('connection_changed')
+      const current: ModelConfig = {
+        ...loaded,
+        ...(activeConfig.codexAccountPin ? { codexAccountPin: activeConfig.codexAccountPin } : {}),
+        ...(activeConfig.claudeAccountPin ? { claudeAccountPin: activeConfig.claudeAccountPin } : {}),
+      }
       if (current.providerId === 'codex-cli' && runtimeRoot) {
         await codexRuntime.ensureReady(signal)
       }
       return (request, abort) => boundComplete(current, request, abort, undefined, async () => {
-        const fresh = await connections.load(target)
+        const fresh = await connections.load(activeTarget)
         if (!sameModelConfig(fresh, current)) {
           throw Error('connection_changed')
         }
@@ -264,7 +309,7 @@ function open(db: DatabaseSync, profile: string) {
       loadGuidance,
       onProgress: progress => engine.setLiveProgress(job.id, progress),
     })
-  }, () => connections.getCodexAuthEpoch(), (t) => connections.snapshotConfig(t))
+  }, () => connections.getCodexAuthEpoch(), (t) => connections.snapshotConfig(t), () => connections.getClaudeAuthEpoch())
   const codexAuth = createCodexAuthController(
     () => resolveCodexLease(shutdown.signal),
     shutdown.signal,

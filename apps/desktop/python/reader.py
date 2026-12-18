@@ -9,9 +9,10 @@ from jsonschema import Draft202012Validator
 
 from kei_exp.kie.extract import llm, retained
 from kei_exp.kie.extract.calls import TRUNCATED_REPLY, Call
+from kei_exp.kie.extract.claude_code import ClaudeCodeCounter
 from kei_exp.kie.extract.codex import CodexCounter
 from kei_exp.kie.extract.durable import CapturePlanner, NeedsCall, canonical, digest, field_meaning
-from kei_exp.kie.extract.models import Router, supports_source_batch
+from kei_exp.kie.extract.models import ROLE, Router, supports_source_batch
 from kei_exp.kie.extract.run import ExtractRequest, dispatch
 from kei_exp.kie.extract.tokens import TokenCounter
 from kei_exp.kie.passages import project
@@ -32,6 +33,15 @@ _V2_EXCLUDED_BINDING_KEYS = frozenset({
     "priorAnswers",
     "prior_answers",
     "guidance",
+})
+
+_V3_EXCLUDED_BINDING_KEYS = _V2_EXCLUDED_BINDING_KEYS | frozenset({
+    "target",
+    "reasoningTarget",
+    "model",
+    "reasoningModel",
+    "maxTokens",
+    "contextTokens",
 })
 
 
@@ -104,17 +114,137 @@ def _build_historical(adopted_snapshot, reprocess_value_ids) -> dict:
     }
 
 
-def _replay_binding(inputs: dict, source_digest: str) -> str:
-    """Compute the selection replay binding, preserving legacy v1 digests verbatim."""
+def _normalize_binding_target(
+    target_obj: dict,
+    *,
+    fallback_model=None,
+    fallback_context=None,
+    fallback_max=None,
+) -> dict:
+    """Normalize one target descriptor for replay binding and equality checks (excluding cosmetic `name`)."""
+    normalized = {k: v for k, v in target_obj.items() if k != "name"}
+    if "model" not in normalized and fallback_model is not None:
+        normalized["model"] = fallback_model
+    if "contextTokens" not in normalized and fallback_context is not None:
+        normalized["contextTokens"] = fallback_context
+    if "maxTokens" not in normalized and fallback_max is not None:
+        normalized["maxTokens"] = fallback_max
+    return normalized
+
+
+def _resolve_target_spec(
+    raw_target,
+    *,
+    fallback_model=None,
+    fallback_context=None,
+    fallback_max=None,
+) -> dict:
+    """Validate and extract `{provider, model, contextTokens, maxTokens}` for one role target."""
+    if not isinstance(raw_target, dict):
+        raise ValueError("invalid_budget")
+    provider = raw_target.get("provider")
+    model = raw_target["model"] if "model" in raw_target else fallback_model
+    context = raw_target["contextTokens"] if "contextTokens" in raw_target else fallback_context
+    limit = raw_target["maxTokens"] if "maxTokens" in raw_target else fallback_max
+    if (
+        not isinstance(provider, str) or not provider
+        or not isinstance(model, str) or not model
+        or type(limit) is not int or type(context) is not int
+        or not 0 < limit < context
+    ):
+        raise ValueError("invalid_budget")
+    return {
+        "provider": provider,
+        "model": model,
+        "contextTokens": context,
+        "maxTokens": limit,
+    }
+
+
+def _resolve_role_targets(inputs: dict) -> tuple[dict, dict, bool]:
+    """Resolve and validate `(fields_spec, reasoning_spec, is_dual_target)` from `inputs`."""
+    raw_fields = inputs.get("target")
+    if not isinstance(raw_fields, dict):
+        raise ValueError("invalid_budget")
+    has_top_limit = "maxTokens" in inputs
+    has_top_context = "contextTokens" in inputs
+    top_limit = inputs.get("maxTokens") if has_top_limit else None
+    top_context = inputs.get("contextTokens") if has_top_context else None
+    if has_top_limit and (type(top_limit) is not int or top_limit <= 0):
+        raise ValueError("invalid_budget")
+    if has_top_context and (type(top_context) is not int or top_context <= 0):
+        raise ValueError("invalid_budget")
+    if has_top_limit and has_top_context and not 0 < top_limit < top_context:
+        raise ValueError("invalid_budget")
+    fields_spec = _resolve_target_spec(
+        raw_fields,
+        fallback_model=inputs.get("model"),
+        fallback_context=top_context,
+        fallback_max=top_limit,
+    )
+    raw_reasoning = inputs.get("reasoningTarget")
+    if raw_reasoning is None:
+        return fields_spec, fields_spec, False
+    reasoning_spec = _resolve_target_spec(raw_reasoning)
+    fields_identity = _normalize_binding_target(
+        raw_fields,
+        fallback_model=inputs.get("model"),
+        fallback_context=top_context,
+        fallback_max=top_limit,
+    )
+    reasoning_identity = _normalize_binding_target(raw_reasoning)
+    if reasoning_identity == fields_identity:
+        return fields_spec, fields_spec, False
+    return fields_spec, reasoning_spec, True
+
+
+def _make_budget(spec: dict):
+    provider, model, context = spec["provider"], spec["model"], spec["contextTokens"]
+    if provider == "codex-cli":
+        return CodexCounter(model, context)
+    if provider == "claude-code":
+        return ClaudeCodeCounter(model, context)
+    return Budget("desktop-json-bytes-v1", model, context)
+
+
+def _replay_binding(inputs: dict, source_digest: str, role: str | None = None) -> str:
+    """Compute the selection replay binding, preserving legacy v1 and v2 digests verbatim."""
     version = inputs.get("replayKeyVersion")
     if version is None:
         return digest([inputs, source_digest])
-    if version != 2:
+    if type(version) is not int or version not in (2, 3):
         raise ValueError("unsupported_reader")
-    reduced = {k: v for k, v in inputs.items() if k not in _V2_EXCLUDED_BINDING_KEYS}
+    if version == 2:
+        reduced = {k: v for k, v in inputs.items() if k not in _V2_EXCLUDED_BINDING_KEYS}
+        if isinstance(reduced.get("options"), dict) and "start_page" in reduced["options"]:
+            reduced["options"] = {k: v for k, v in reduced["options"].items() if k != "start_page"}
+        return digest([reduced, source_digest])
+    if role is not None and role not in ("fields", "reasoning"):
+        raise ValueError("unsupported_reader")
+    reduced = {k: v for k, v in inputs.items() if k not in _V3_EXCLUDED_BINDING_KEYS}
     if isinstance(reduced.get("options"), dict) and "start_page" in reduced["options"]:
         reduced["options"] = {k: v for k, v in reduced["options"].items() if k != "start_page"}
-    return digest([reduced, source_digest])
+    raw_fields = inputs.get("target")
+    if not isinstance(raw_fields, dict):
+        raise ValueError("invalid_budget")
+    fields_norm = _normalize_binding_target(
+        raw_fields,
+        fallback_model=inputs.get("model"),
+        fallback_context=inputs.get("contextTokens"),
+        fallback_max=inputs.get("maxTokens"),
+    )
+    raw_reasoning = inputs.get("reasoningTarget")
+    if raw_reasoning is None:
+        reasoning_norm = fields_norm
+    elif isinstance(raw_reasoning, dict):
+        reasoning_norm = _normalize_binding_target(raw_reasoning)
+    else:
+        raise ValueError("invalid_budget")
+    if role == "fields":
+        return digest([reduced, source_digest, {"role": "fields", "target": fields_norm}])
+    if role == "reasoning":
+        return digest([reduced, source_digest, {"role": "reasoning", "target": reasoning_norm}])
+    return digest([reduced, source_digest, {"fields": fields_norm, "reasoning": reasoning_norm}])
 
 
 class Publication:
@@ -383,7 +513,15 @@ class Replay(CapturePlanner):
             adopted_snapshot=adopted_snapshot,
             reprocess_value_ids=reprocess_value_ids,
         ))
+        fields_spec, reasoning_spec, is_dual_target = _resolve_role_targets(inputs)
+        self.fields_target = fields_spec
+        self.reasoning_target = reasoning_spec
+        self.dual_target = is_dual_target
         self.binding = _replay_binding(inputs, source_digest)
+        self.bindings = {
+            "fields": _replay_binding(inputs, source_digest, role="fields"),
+            "reasoning": _replay_binding(inputs, source_digest, role="reasoning"),
+        }
         self.answered = answered
         # Never reuse truncated (`finish: "length"`) replies from prior selections:
         # unrecovered truncation eviction only clears the current selection's `answered` map.
@@ -404,9 +542,10 @@ class Replay(CapturePlanner):
         self.reading_records: set[int] = set()
         self.pending_records: dict[str, int] = {}
         self._init_reprocess_tracking(inputs, adopted_snapshot, reprocess_value_ids)
-        self.budget = (CodexCounter(inputs["model"], inputs["contextTokens"])
-                       if inputs["target"]["provider"] == "codex-cli" else
-                       Budget("desktop-json-bytes-v1", inputs["model"], inputs["contextTokens"]))
+        fields_budget = _make_budget(fields_spec)
+        reasoning_budget = _make_budget(reasoning_spec) if is_dual_target else fields_budget
+        self.budget = fields_budget
+        self.budgets = {"fields": fields_budget, "reasoning": reasoning_budget}
 
     def _init_reprocess_tracking(self, inputs: dict, adopted_snapshot, reprocess_value_ids) -> None:
         self._record_scope = inputs["schema"]["recordScope"]
@@ -552,7 +691,11 @@ class Replay(CapturePlanner):
 
     def complete(self, chat, *, stage, record, system, user, schema, max_tokens=None, counter=None,
                  minimum_reply_tokens=None, unit=None, page=None, source_only=False):
-        counter = counter or self.budget
+        if stage not in ROLE:
+            raise ValueError(f"stage {stage!r} has no role")
+        stage_role = ROLE[stage]
+        emitted_role = stage_role if self.dual_target else "fields"
+        counter = counter or self.budgets[stage_role]
         base_counted = counter.request_tokens(system, user, schema)
         base_available = counter.context_tokens - base_counted
         limit = min(chat.max_tokens, max_tokens or chat.max_tokens)
@@ -569,7 +712,7 @@ class Replay(CapturePlanner):
         # Two-level unit -> finalized-request caching (`durable.py:279`):
         # unit_key identifies the unit BEFORE adding guidance, so later corrections never
         # invalidate already-answered calls.
-        unit_key = digest([self.binding, record if unit is None else unit, source_only, base_request])
+        unit_key = digest([self.bindings[stage_role], record if unit is None else unit, source_only, base_request])
         cached = self.unit_cache.get(unit_key)
         has_reply = False
         reply = None
@@ -690,6 +833,7 @@ class Replay(CapturePlanner):
 
         pending_entry = {
             "key": unit_key,
+            "role": emitted_role,
             "promptDigest": prompt_digest,
             **final_request,
             "guidanceExamples": examples,
@@ -759,9 +903,7 @@ def _resolve_optional(explicit, inputs: dict, *keys, default=None):
 def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None, fresh=(), *,
          adopted_snapshot=None, reprocess_value_ids=None, prior_answers=None, guidance=None,
          place_cache=None, unit_cache=None) -> dict:
-    limit, context = inputs["maxTokens"], inputs["contextTokens"]
-    if type(limit) is not int or type(context) is not int or not 0 < limit < context:
-        raise ValueError("invalid_budget")
+    fields_spec, reasoning_spec, is_dual_target = _resolve_role_targets(inputs)
     effective_options = dict(inputs["options"])
     if "start_page" not in effective_options and inputs.get("startPage") is not None:
         start_page = inputs["startPage"]
@@ -809,8 +951,13 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
         unit_cache=unit_cache,
     )
     evidence = replay.filter_evidence(raw_evidence)
-    chat = Offline(url="", model=inputs["model"], max_tokens=limit)
-    router = Router(chat, chat, runtime=replay)
+    fields_chat = Offline(url="", model=fields_spec["model"], max_tokens=fields_spec["maxTokens"])
+    if is_dual_target:
+        reasoning_chat = Offline(url="", model=reasoning_spec["model"], max_tokens=reasoning_spec["maxTokens"])
+        router = Router(fields_chat, reasoning_chat, runtime=replay)
+    else:
+        router = Router(fields_chat, fields_chat, runtime=replay)
+    counters = dict(replay.budgets)
     if not evidence.passages and replay.historical.get("snapshot"):
         outstanding_doc, _ = retained.document_inputs(router, request.schema_)
         if not outstanding_doc.document_nodes and not retained.has_outstanding_filename_nodes(
@@ -819,16 +966,14 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
             result = {"records": [], "completeness": {"processing": True}}
         else:
             try:
-                result = dispatch(None, evidence, request, router,
-                                  counter=dict.fromkeys(router.models, replay.budget))
+                result = dispatch(None, evidence, request, router, counter=counters)
             except NeedsCall:
                 if not replay.pending:
                     raise ValueError("missing_call") from None
                 result = None
     else:
         try:
-            result = dispatch(None, evidence, request, router,
-                              counter=dict.fromkeys(router.models, replay.budget))
+            result = dispatch(None, evidence, request, router, counter=counters)
         except NeedsCall:
             if not replay.pending:
                 raise ValueError("missing_call") from None
@@ -884,8 +1029,9 @@ if __name__ == "__main__":
     try:
         job = json.loads(sys.stdin.buffer.readline())
         inputs = job["inputs"]
-        settings = inputs["target"]
-        inputs.update(maxTokens=settings["maxTokens"], contextTokens=settings["contextTokens"])
+        settings = inputs.get("target")
+        if isinstance(settings, dict) and "maxTokens" in settings and "contextTokens" in settings:
+            inputs.update(maxTokens=settings["maxTokens"], contextTokens=settings["contextTokens"])
         answers = job["answers"]
         adopted_snapshot = job.get("adopted_snapshot", job.get("adoptedSnapshot"))
         reprocess_value_ids = job.get("reprocess_value_ids", job.get("reprocessValueIds"))

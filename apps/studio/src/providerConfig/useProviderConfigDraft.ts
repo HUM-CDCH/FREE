@@ -6,6 +6,7 @@ import {
   REFERENCE_ARTICLE,
   settingsShapeIssues,
   type ArticleSettings,
+  type ExtractionSettings,
   type MethodIssue,
   type UnifiedCatalogPreference,
 } from 'extraction/extraction-method'
@@ -21,6 +22,11 @@ import {
   type RouteKey,
 } from '../../shared/modelConfig.contract'
 import { modelKeyFor, removeModelKey, retainModelKeys, saveModelKey } from '../modelKeys/modelKeyStore'
+import type {
+  ProviderConfigApplyKey,
+  ProviderConfigExtractionRoutes,
+  ProviderConfigKeyState,
+} from '../providerConfigApi'
 import {
   NUMBER_MESSAGES,
   orderedArticle,
@@ -29,18 +35,26 @@ import {
   type ArticleKey,
   type NumberPath,
 } from './advancedSettings'
-import { probesDiffer } from './useProbeLifecycle'
+import { probesDiffer, type ProbeCredential } from './useProbeLifecycle'
 
-/** A key typed in this draft, or `null`: this browser's key is removed on Apply. */
+/** A key typed in this draft, or `null`: the stored key is removed on Apply. */
 export type KeyEdit = string | null
 export type ProviderConfigDraft = ReturnType<typeof useProviderConfigDraft>
 
 type DraftInputs = {
   accountId: string
   providers: readonly ProviderDescriptor[]
-  scheduleProbe: (connection: ModelConnection, credential: string | null | undefined) => void
+  scheduleProbe: (connection: ModelConnection, credential: ProbeCredential) => void
   cancelProbe: (connectionId: string) => void
   disposeProbe: (connectionId: string) => void
+  /** Host-supplied stored-key availability map (never carries plaintext secrets). */
+  keyStates?: Readonly<Record<string, ProviderConfigKeyState>>
+  /** `'browser'` (Web default) vs `'keychain'` (Desktop OS keychain with per-key Remember toggle). */
+  keyPersistence?: 'browser' | 'keychain'
+  /** Optional host capability predicate for Article settings. */
+  articleIssue?: (settings: ExtractionSettings) => string | null
+  /** Optional host capability predicate for connection Base URLs. */
+  baseUrlIssue?: (provider: ProviderKind, baseUrl: string) => string | null
 }
 
 /** The document as Apply would store it, for the unsaved-changes check: under full source the inactive context ceiling
@@ -51,33 +65,98 @@ function comparable(config: ModelConfig): ModelConfig {
   return { ...config, extractionSettings: { ...config.extractionSettings, article: canonicalArticle(orderedArticle(article)) } }
 }
 
-export function useProviderConfigDraft({ accountId, providers, scheduleProbe, cancelProbe, disposeProbe }: DraftInputs) {
+const EMPTY_EXTRACTION_ROUTES: ProviderConfigExtractionRoutes = { fields: null, reasoning: null }
+
+function decodeExtractionRouteKey(raw: string | undefined): Route | null {
+  if (!raw) return null
+  const match = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i.exec(raw)
+  return match ? { connectionId: match[1]!.toLowerCase(), modelId: match[2]! } : null
+}
+
+function encodeExtractionRouteKey(route: Route): string {
+  const direct = `${route.connectionId}:${route.modelId}`
+  return direct.length <= 128 ? direct : `${route.connectionId}:${route.modelId.slice(0, 128 - route.connectionId.length - 1)}`
+}
+
+export function useProviderConfigDraft({
+  accountId,
+  providers,
+  scheduleProbe,
+  cancelProbe,
+  disposeProbe,
+  keyStates,
+  keyPersistence = 'browser',
+  articleIssue,
+  baseUrlIssue,
+}: DraftInputs) {
   const [saved, setSaved] = useState<ModelConfig | null>(null)
   const [draft, setDraft] = useState<ModelConfig | null>(null)
+  const [savedExtractionRoutes, setSavedExtractionRoutes] = useState<ProviderConfigExtractionRoutes>(EMPTY_EXTRACTION_ROUTES)
+  const [extractionRoutes, setExtractionRoutes] = useState<ProviderConfigExtractionRoutes>(EMPTY_EXTRACTION_ROUTES)
   const [keyEdits, setKeyEdits] = useState<Readonly<Record<string, KeyEdit>>>({})
+  /** Per-connection keychain persistence choice when `keyPersistence === 'keychain'` (defaults to `false`, session-only). */
+  const [keyRemember, setKeyRememberMap] = useState<Readonly<Record<string, boolean>>>({})
   /** Number text that is not a whole number, by path: kept as typed, never clamped, and it blocks Apply. */
   const [numberEdits, setNumberEdits] = useState<Readonly<Partial<Record<NumberPath, string>>>>({})
   const descriptor = (connection: Pick<ModelConnection, 'provider'>) => providers.find(({ kind }) => kind === connection.provider)
-  const withoutEdit = (id: string) => setKeyEdits((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== id)))
+  const withoutEdit = (id: string) => {
+    setKeyEdits((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== id)))
+    setKeyRememberMap((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== id)))
+  }
   const connectionOf = (id: string) => draft?.connections.find((connection) => connection.id === id)
   const replaceConnection = (next: ModelConnection) =>
     setDraft((current) => current && { ...current, connections: current.connections.map((item) => (item.id === next.id ? next : item)) })
 
+  /** True when the host holds a stored key bound to this connection's exact provider and base URL. */
+  function hasStoredKey(connection: Pick<ModelConnection, 'id' | 'provider' | 'baseUrl'>): boolean {
+    if (keyStates !== undefined) {
+      const state = keyStates[connection.id]
+      if (!state?.hasKey) return false
+      if (state.provider !== undefined && state.provider !== connection.provider) return false
+      if (state.baseUrl !== undefined && state.baseUrl !== connection.baseUrl) return false
+      return true
+    }
+    return modelKeyFor(accountId, connection) !== null
+  }
+
+  function storedKeyCredential(connection: Pick<ModelConnection, 'id' | 'provider' | 'baseUrl'>): ProviderConfigKeyState['credential'] {
+    if (!hasStoredKey(connection)) return 'none'
+    return keyStates?.[connection.id]?.credential ?? 'remembered'
+  }
+
+  function storedProbeCredential(connection: ModelConnection): ProbeCredential {
+    if (keyStates !== undefined) {
+      return hasStoredKey(connection) ? { kind: 'stored' } : undefined
+    }
+    return modelKeyFor(accountId, connection) ?? undefined
+  }
+
   /** What a probe of `connection` may carry: nothing for a keyless connection; for one with a key, the key typed in
-   *  this draft, else this browser's key for this account at this exact provider and base. `undefined`: not probed. */
-  function credentialFor(connection: ModelConnection): string | null | undefined {
+   *  this draft, else a stored-key reference (or browser key in standalone Web tests). `undefined`: not probed. */
+  function credentialFor(connection: ModelConnection): ProbeCredential {
     if (!connection.hasKey) return null
     const edit = keyEdits[connection.id]
     if (typeof edit === 'string') return edit
     if (edit === null) return undefined
-    return modelKeyFor(accountId, connection) ?? undefined
+    return storedProbeCredential(connection)
   }
 
-  function initialize(config: ModelConfig): void {
+  function initialize(config: ModelConfig, initialExtractionRoutes?: ProviderConfigExtractionRoutes): void {
+    const resolvedRoutes: ProviderConfigExtractionRoutes = initialExtractionRoutes ?? {
+      fields: decodeExtractionRouteKey(config.extractionModels.fields),
+      reasoning: decodeExtractionRouteKey(config.extractionModels.reasoning),
+    }
     setSaved(config)
     setDraft(config)
+    setSavedExtractionRoutes(resolvedRoutes)
+    setExtractionRoutes(resolvedRoutes)
     setKeyEdits({})
+    setKeyRememberMap({})
     setNumberEdits({})
+  }
+
+  function setKeyRemember(id: string, remember: boolean): void {
+    setKeyRememberMap((current) => ({ ...current, [id]: remember }))
   }
 
   /** The single route setter: a route is {connectionId, modelId}, or null (the deployment default; for Schema
@@ -92,6 +171,19 @@ export function useProviderConfigDraft({ accountId, providers, scheduleProbe, ca
       if (!current) return current
       const extractionModels = { ...current.extractionModels }
       if (key) extractionModels[role] = key
+      else delete extractionModels[role]
+      return { ...current, extractionModels }
+    })
+    setExtractionRoutes((current) => ({ ...current, [role]: decodeExtractionRouteKey(key) }))
+  }
+
+  /** Sets a connection-backed Extraction route (`fields` or `reasoning`) when `extractionRouteMode === 'connections'`. */
+  function setExtractionRoute(role: ExtractionModelRole, route: Route | null): void {
+    setExtractionRoutes((current) => ({ ...current, [role]: route }))
+    setDraft((current) => {
+      if (!current) return current
+      const extractionModels = { ...current.extractionModels }
+      if (route) extractionModels[role] = encodeExtractionRouteKey(route)
       else delete extractionModels[role]
       return { ...current, extractionModels }
     })
@@ -115,7 +207,7 @@ export function useProviderConfigDraft({ accountId, providers, scheduleProbe, ca
       id: crypto.randomUUID(),
       name: provider.label,
       provider: kind,
-      baseUrl: provider.defaultBaseUrl ?? '',
+      baseUrl: provider.transport === 'cli' ? null : (provider.defaultBaseUrl ?? ''),
       hasKey: provider.authentication === 'managed',
     }
     setDraft((current) => current && { ...current, connections: [...current.connections, connection] })
@@ -134,10 +226,10 @@ export function useProviderConfigDraft({ accountId, providers, scheduleProbe, ca
       return
     }
     // A key belongs to one API base. A new base drops the typed key at once and supersedes the probe the old input
-    // scheduled; this browser's stored key stays bound to the old base and is never sent to the new one.
+    // scheduled; any stored key stays bound to the old base and is never sent to the new one.
     cancelProbe(id)
     withoutEdit(id)
-    scheduleProbe(next, next.hasKey ? modelKeyFor(accountId, next) ?? undefined : null)
+    scheduleProbe(next, next.hasKey ? storedProbeCredential(next) : null)
   }
 
   function setKey(id: string, key: string): void {
@@ -147,7 +239,7 @@ export function useProviderConfigDraft({ accountId, providers, scheduleProbe, ca
     replaceConnection(next)
     if (key) setKeyEdits((current) => ({ ...current, [id]: key }))
     else withoutEdit(id)
-    scheduleProbe(next, key || (modelKeyFor(accountId, next) ?? undefined))
+    scheduleProbe(next, key || storedProbeCredential(next))
   }
 
   function removeKey(id: string): void {
@@ -172,13 +264,28 @@ export function useProviderConfigDraft({ accountId, providers, scheduleProbe, ca
   }
 
   function removeConnection(id: string): void {
-    setDraft((current) => current && {
-      ...current,
-      connections: current.connections.filter((item) => item.id !== id),
-      routes: {
-        schemaSuggestion: current.routes.schemaSuggestion?.connectionId === id ? null : current.routes.schemaSuggestion,
-        interaction: current.routes.interaction?.connectionId === id ? null : current.routes.interaction,
-      },
+    setExtractionRoutes((current) => ({
+      fields: current.fields?.connectionId === id ? null : current.fields,
+      reasoning: current.reasoning?.connectionId === id ? null : current.reasoning,
+    }))
+    setDraft((current) => {
+      if (!current) return current
+      const extractionModels = { ...current.extractionModels }
+      if (extractionRoutes.fields?.connectionId === id || extractionModels.fields?.startsWith(`${id}:`)) {
+        delete extractionModels.fields
+      }
+      if (extractionRoutes.reasoning?.connectionId === id || extractionModels.reasoning?.startsWith(`${id}:`)) {
+        delete extractionModels.reasoning
+      }
+      return {
+        ...current,
+        connections: current.connections.filter((item) => item.id !== id),
+        routes: {
+          schemaSuggestion: current.routes.schemaSuggestion?.connectionId === id ? null : current.routes.schemaSuggestion,
+          interaction: current.routes.interaction?.connectionId === id ? null : current.routes.interaction,
+        },
+        extractionModels,
+      }
     })
     withoutEdit(id)
     disposeProbe(id)
@@ -255,9 +362,47 @@ export function useProviderConfigDraft({ accountId, providers, scheduleProbe, ca
     // Never parsed here: a value below its minimum must stay in the draft, visible and reported.
   }
 
-  /** After Apply: the committed configuration is the new baseline and this browser's keys follow it. Returns the IDs
-   *  whose key this browser dropped, for the handoff to remove from Studio too. */
-  function commit(config: ModelConfig): string[] {
+  /** Collects the typed/removed keys for `ProviderConfigApi.apply` without touching browser storage directly. */
+  function buildApplyKeys(config: ModelConfig): { keys: ProviderConfigApplyKey[]; removedKeys: string[] } {
+    const keys: ProviderConfigApplyKey[] = []
+    const removed = new Set<string>()
+    for (const [id, edit] of Object.entries(keyEdits)) {
+      const connection = config.connections.find((item) => item.id === id)
+      if (typeof edit === 'string' && edit !== '' && connection?.hasKey) {
+        keys.push({
+          connectionId: id,
+          key: edit,
+          ...(keyPersistence === 'keychain' ? { remember: keyRemember[id] ?? false } : {}),
+        })
+      }
+      if (edit === null) removed.add(id)
+    }
+    if (keyStates) {
+      for (const [id, state] of Object.entries(keyStates)) {
+        if (!state.hasKey) continue
+        const connection = config.connections.find((item) => item.id === id)
+        const addressChanged =
+          connection !== undefined &&
+          ((state.provider !== undefined && state.provider !== connection.provider) ||
+            (state.baseUrl !== undefined && state.baseUrl !== connection.baseUrl))
+        if (!connection || !connection.hasKey || addressChanged) {
+          if (!keys.some((entry) => entry.connectionId === id)) removed.add(id)
+        }
+      }
+    }
+    return { keys, removedKeys: [...removed] }
+  }
+
+  /** After Apply: the committed configuration is the new baseline. When `managedKeys` is true (via `ProviderConfigApi`),
+   *  key persistence has already been applied by the API and `modelKeyStore` is never touched directly. */
+  function commit(
+    config: ModelConfig,
+    options?: { managedKeys?: boolean; extractionRoutes?: ProviderConfigExtractionRoutes },
+  ): string[] {
+    if (options?.managedKeys) {
+      initialize(config, options.extractionRoutes)
+      return []
+    }
     const dropped = new Set<string>()
     for (const [id, edit] of Object.entries(keyEdits)) {
       const connection = config.connections.find((item) => item.id === id)
@@ -273,11 +418,12 @@ export function useProviderConfigDraft({ accountId, providers, scheduleProbe, ca
   }
 
   function discard(): void {
-    if (saved) initialize(saved)
+    if (saved) initialize(saved, savedExtractionRoutes)
   }
 
   const dirty = draft !== null && saved !== null &&
     (JSON.stringify(comparable(draft)) !== JSON.stringify(comparable(saved)) ||
+      JSON.stringify(extractionRoutes) !== JSON.stringify(savedExtractionRoutes) ||
       Object.keys(keyEdits).length > 0 || Object.keys(numberEdits).length > 0)
 
   /** Every Advanced issue the page shows and Apply waits for: shape (minimums, names), cross-field rules, and number
@@ -293,11 +439,15 @@ export function useProviderConfigDraft({ accountId, providers, scheduleProbe, ca
       return parsed.success ? extractionSettingsIssues(parsed.data) : settingsShapeIssues(parsed.error)
     }
     const found = [...member('article', article), ...member('catalog', catalog)]
+    const hostIssue = article !== undefined && articleIssue ? articleIssue(draft.extractionSettings) : null
+    if (hostIssue && !found.some((issue) => issue.message === hostIssue)) {
+      found.push({ path: 'article.context', message: hostIssue })
+    }
     const typed = (Object.keys(numberEdits) as NumberPath[]).map((path) => ({ path, message: NUMBER_MESSAGES[path] }))
     return [...typed, ...found.filter((issue) => !typed.some((edit) => edit.path === issue.path))]
   })()
 
-  /** Typed keys Studio would refuse, by connection ID: this browser would not save them, so Apply waits. */
+  /** Typed keys Studio would refuse, by connection ID: Apply waits until corrected. */
   const keyIssues: Readonly<Record<string, string>> = Object.fromEntries(
     Object.entries(keyEdits).flatMap(([id, edit]) => {
       const issue = typeof edit === 'string' && edit !== '' ? modelKeyIssue(edit) : null
@@ -305,23 +455,41 @@ export function useProviderConfigDraft({ accountId, providers, scheduleProbe, ca
     }),
   )
 
+  /** Host-disallowed Base URLs (e.g. Desktop fixed official provider hosts), by connection ID. */
+  const baseUrlIssues: Readonly<Record<string, string>> = !draft || !baseUrlIssue
+    ? {}
+    : Object.fromEntries(
+        draft.connections.flatMap((connection) => {
+          const issue = baseUrlIssue(connection.provider, connection.baseUrl ?? '')
+          return issue === null ? [] : [[connection.id, issue]]
+        }),
+      )
+
   return {
     draft,
     saved,
+    extractionRoutes,
     keyEdits,
+    keyRemember,
     keyIssues,
+    baseUrlIssues,
     numberEdits,
     settingsIssues,
     dirty,
     descriptor,
+    hasStoredKey,
+    storedKeyCredential,
     credentialFor,
+    buildApplyKeys,
     initialize,
     assign,
     setExtractionModel,
+    setExtractionRoute,
     setIngestionModel,
     addConnection,
     updateConnection,
     setKey,
+    setKeyRemember,
     removeKey,
     connectWithoutKey,
     removeConnection,

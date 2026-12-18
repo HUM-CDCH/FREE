@@ -576,7 +576,7 @@ test('CODEX_HOME and fake tokens are excluded from backup(), restore(), archive.
         assert.equal(serialized.includes('codex-home'), false)
       }
       assert.equal(db.prepare('SELECT count(*) AS n FROM connection').get()?.n, 0)
-      assert.equal(db.prepare('SELECT count(*) AS n FROM assignment').get()?.n, 0)
+      assert.equal(db.prepare('SELECT count(*) AS n FROM route').get()?.n, 0)
     } finally {
       db.close()
     }

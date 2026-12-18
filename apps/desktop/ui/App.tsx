@@ -14,6 +14,7 @@ import type { PinnedExtractionSource } from '../../studio/src/durableExtractionA
 import type { ReviewEvidenceLink } from '../../studio/src/durableRailModel'
 import type { CompareEvidenceContext } from '../../studio/src/ExtractionCompareView'
 import { ProjectApiProvider } from '../../studio/src/ProjectApiProvider'
+import { ProviderConfigApiProvider } from '../../studio/src/ProviderConfigApiProvider'
 import type { NavigableRoute } from '../../studio/src/projectNavigation'
 import { createSelectionChannel } from '../../studio/src/selectionChannel'
 import { Button, ModalDialog, Panel, Toast } from '../../studio/src/ui'
@@ -24,10 +25,14 @@ import { parseHardwareReport, type HardwareReport } from '../src/hardware.ts'
 import type { OcrModel } from '../src/models.ts'
 import type { JobSummary } from '../src/workspace.ts'
 import Archive, { type Status } from './Archive.tsx'
-import Connections from './Connections.tsx'
+import Connections, { CodexProviderRuntimePanel } from './Connections.tsx'
 import { createDesktopBatchApi } from './desktopBatchApi.ts'
 import { createDesktopDurableApi, readDesktopParsedDocument } from './desktopDurableApi.ts'
 import { createDesktopProjectApi } from './desktopProjectApi.ts'
+import {
+  createDesktopProviderConfigApi,
+  type ProviderDestinationChange,
+} from './desktopProviderConfigApi.ts'
 import Inspector, { type InspectorView } from './Inspector.tsx'
 import Models, { ocrEngineOptions } from './Models.tsx'
 import {
@@ -65,9 +70,9 @@ import Project, {
 } from './Project.tsx'
 import {
   Session,
-  destination,
   explain,
   explainDesktopError,
+  extractDestinations,
   hasOpenJob,
   jobControls,
   providers,
@@ -123,7 +128,10 @@ export function Dialog({ title, close, children, locked = false, confirm }: Dial
 }
 
 export type Send = {
-  target: Target; names: string[]; description: string
+  target: Target
+  reasoningTarget?: Target
+  names: string[]
+  description: string
   /** The template revision sent, as numbered in the template's own list, and its records per document. */
   schemaName?: string
   revision?: number; scope?: SavedSchemaDefinition['recordScope']
@@ -131,6 +139,47 @@ export type Send = {
   | { kind: 'admit'; perform: (target: Target) => Promise<void> }
   | { kind: 'resume'; id: string; unknown: number }
 )
+
+function distinctReasoningTarget(fields: Target | undefined, reasoning: Target | undefined): Target | undefined {
+  return reasoning && (!fields || !sameTarget(fields, reasoning)) ? reasoning : undefined
+}
+
+function isTargetRecoverable(workspace: DesktopWorkspaceState, jobTarget: Target): boolean {
+  const { fields, reasoning } = extractDestinations(workspace)
+  if (sameTarget(fields, jobTarget) || sameTarget(reasoning, jobTarget)) return true
+  if (workspace.sessionMissing.includes(jobTarget.id)) return false
+  if (workspace.connectionRecords?.length) {
+    return workspace.connectionRecords.some(
+      c =>
+        c.state === 'active'
+        && c.id === jobTarget.id
+        && c.provider === jobTarget.provider
+        && c.baseUrl === jobTarget.baseUrl
+        && c.credential === jobTarget.credential,
+    )
+  }
+  return workspace.connections.some(
+    t => t.credential !== 'forgotten' && sameTarget(t, jobTarget),
+  )
+}
+
+/**
+ * True when a paused/interrupted job's pinned `fields` and `reasoning` targets match the currently
+ * active extraction assignments (mirroring `workspace.ts:resume` dual-role consent verification).
+ */
+export function jobTargetsMatchLive(
+  inputs: { target: Target; reasoningTarget?: Target },
+  currentFields: Target | undefined,
+  currentReasoning?: Target | undefined,
+): boolean {
+  if (!sameTarget(currentFields, inputs.target)) return false
+  const jobReasoning = distinctReasoningTarget(inputs.target, inputs.reasoningTarget)
+  const liveReasoning = distinctReasoningTarget(currentFields, currentReasoning)
+  if (jobReasoning) {
+    return sameTarget(liveReasoning ?? currentFields, jobReasoning)
+  }
+  return !liveReasoning
+}
 
 /**
  * Builds the Resume consent dialog payload for a paused/interrupted job, preferring pinned template
@@ -155,10 +204,12 @@ export function buildResumeConsentSend(
     ? sent.recordDescription
     : undefined) ?? job.schemaRecordDescription ?? sent?.recordDescription ?? ''
   const schemaName = summary?.name ?? job.schemaName ?? undefined
+  const reasoningTarget = distinctReasoningTarget(job.inputs.target, job.inputs.reasoningTarget)
   return {
     kind: 'resume',
     id: job.id,
     target: { ...job.inputs.target },
+    ...(reasoningTarget ? { reasoningTarget: { ...reasoningTarget } } : {}),
     unknown: job.unknown,
     names: [job.inputs.sourceName],
     schemaName,
@@ -178,13 +229,14 @@ export { sameTarget } from './session.ts'
 
 /**
  * Resume requires explicit confirmation ONLY when unknown provider outcomes risk a double charge
- * (`unknown > 0`), or when the current extraction target changed or is missing relative to the job's target.
+ * (`unknown > 0`), or when the current extraction target(s) changed or are missing relative to the job.
  */
 export function needsResumeConsent(
   job: Pick<JobSummary, 'unknown' | 'inputs'>,
   current: Target | undefined,
+  currentReasoning?: Target | undefined,
 ): boolean {
-  return job.unknown > 0 || !sameTarget(current, job.inputs.target)
+  return job.unknown > 0 || !jobTargetsMatchLive(job.inputs, current, currentReasoning)
 }
 
 export function workflowActionsState({
@@ -569,10 +621,24 @@ export function buildResumeConsentParams(
   id: string,
   unknown: number,
   resumeTarget: Target | undefined,
-): { id: string; confirmedUnknown: boolean; target?: Target; confirmedOriginalTarget?: true } {
-  return resumeTarget
-    ? { id, confirmedUnknown: !!unknown, target: resumeTarget }
-    : { id, confirmedUnknown: !!unknown, confirmedOriginalTarget: true }
+  resumeReasoningTarget?: Target | undefined,
+): {
+  id: string
+  confirmedUnknown: boolean
+  target?: Target
+  reasoningTarget?: Target
+  confirmedOriginalTarget?: true
+} {
+  if (resumeTarget) {
+    const distinctReasoning = distinctReasoningTarget(resumeTarget, resumeReasoningTarget)
+    return {
+      id,
+      confirmedUnknown: !!unknown,
+      target: resumeTarget,
+      ...(distinctReasoning ? { reasoningTarget: distinctReasoning } : {}),
+    }
+  }
+  return { id, confirmedUnknown: !!unknown, confirmedOriginalTarget: true }
 }
 
 /**
@@ -582,12 +648,13 @@ export function buildResumeConsentParams(
 export async function resumeExtractionFlow(options: {
   job: Pick<JobSummary, 'id' | 'unknown' | 'inputs'>
   currentTarget: Target | undefined
+  currentReasoningTarget?: Target | undefined
   callResume: (params: { id: string; confirmedUnknown: boolean }) => Promise<unknown>
   openConsent: () => void
   refresh?: () => void
 }): Promise<boolean> {
-  const { job, currentTarget, callResume, openConsent, refresh } = options
-  if (needsResumeConsent(job, currentTarget)) {
+  const { job, currentTarget, currentReasoningTarget, callResume, openConsent, refresh } = options
+  if (needsResumeConsent(job, currentTarget, currentReasoningTarget)) {
     openConsent()
     return false
   }
@@ -704,14 +771,33 @@ export function consentState(
   current: Target | undefined,
   replacement: Target | undefined,
   confirmedUnknown: boolean,
+  currentReasoning?: Target | undefined,
+  replacementReasoning?: Target | undefined,
 ) {
   const target = replacement ?? send.target
-  const changed = (send.kind === 'admit' || !!replacement) && !sameTarget(current, target)
+  const reasoningTarget = distinctReasoningTarget(
+    target,
+    replacement ? replacementReasoning : send.reasoningTarget,
+  )
+  const changed =
+    (send.kind === 'admit' || !!replacement)
+    && !jobTargetsMatchLive({ target, reasoningTarget }, current, currentReasoning)
   const unknown = send.kind === 'resume' ? send.unknown : 0
   // Keep the switch toggle visible while checked so the user can uncheck to revert to the job's original target.
-  const canSwitch = send.kind === 'resume' && (!!replacement || (!!current && !sameTarget(current, send.target)))
+  const canSwitch =
+    send.kind === 'resume'
+    && (!!replacement || (!!current && !jobTargetsMatchLive({ target: send.target, reasoningTarget: send.reasoningTarget }, current, currentReasoning)))
   const canConfirm = !changed && (unknown === 0 || confirmedUnknown)
-  return { target, changed, unknown, canSwitch, canConfirm, resumeTarget: replacement }
+  return {
+    target,
+    reasoningTarget,
+    changed,
+    unknown,
+    canSwitch,
+    canConfirm,
+    resumeTarget: replacement,
+    resumeReasoningTarget: replacement ? reasoningTarget : undefined,
+  }
 }
 
 export function shouldAutoOpenWizard(
@@ -753,11 +839,13 @@ export type ConsentedResumeJob = {
   jobId: string
   unknownCount: number
   target: Target
+  reasoningTarget?: Target
   sourceName: string
 }
 
 export type BatchConsentDestination = {
   target: Target
+  reasoningTarget?: Target
   count: number
   isCurrent: boolean
   recoverable: boolean
@@ -775,6 +863,7 @@ export type BatchConsentSummary = {
   title: string
   confirmLabel: string
   target: Target | undefined
+  reasoningTarget?: Target | undefined
   destinations: BatchConsentDestination[]
   templateLabel: string
   names: string[]
@@ -897,35 +986,52 @@ export async function executeBatchResume(options: {
   callResume: (params: ReturnType<typeof buildResumeConsentParams>) => Promise<unknown>
 }): Promise<{ resumed: string[]; skippedChanged: string[] }> {
   const { workspace, decision, callResume } = options
-  const currentTarget = destination(workspace, 'extract')
+  const { fields: currentTarget, reasoning: currentReasoning } = extractDestinations(workspace)
   const resumed: string[] = []
   const skippedChanged: string[] = []
   for (const spec of decision.consentedJobs) {
     const liveJob = workspace.jobs.find(j => j.id === spec.jobId)
     if (!liveJob || !jobControls(liveJob).canResume) continue
-    if (liveJob.unknown > spec.unknownCount || !sameTarget(liveJob.inputs.target, spec.target)) {
+    const liveReasoning = distinctReasoningTarget(liveJob.inputs.target, liveJob.inputs.reasoningTarget)
+    const specReasoning = distinctReasoningTarget(spec.target, spec.reasoningTarget)
+    const reasoningUnchanged = specReasoning
+      ? sameTarget(liveReasoning, specReasoning)
+      : !liveReasoning
+    if (
+      liveJob.unknown > spec.unknownCount
+      || !sameTarget(liveJob.inputs.target, spec.target)
+      || !reasoningUnchanged
+    ) {
       skippedChanged.push(spec.sourceName)
       continue
     }
-    const targetMismatch = !sameTarget(currentTarget, spec.target)
+    const targetMismatch = !jobTargetsMatchLive(
+      { target: spec.target, reasoningTarget: specReasoning },
+      currentTarget,
+      currentReasoning,
+    )
     let replacementTarget: Target | undefined
+    let replacementReasoningTarget: Target | undefined
     if (decision.switchToCurrentTarget && targetMismatch) {
       if (!currentTarget) {
         skippedChanged.push(spec.sourceName)
         continue
       }
       replacementTarget = currentTarget
+      replacementReasoningTarget = currentReasoning
     } else if (!decision.switchToCurrentTarget && targetMismatch) {
-      const originalActive = workspace.connections.some(
-        t => t.credential !== 'forgotten' && !workspace.sessionMissing.includes(t.id) && sameTarget(t, spec.target),
-      )
+      const originalActive =
+        isTargetRecoverable(workspace, spec.target)
+        && (!specReasoning || isTargetRecoverable(workspace, specReasoning))
       if (!originalActive) {
         skippedChanged.push(spec.sourceName)
         continue
       }
     }
     const confirmedUnknownCount = decision.confirmedUnknown ? spec.unknownCount : 0
-    await callResume(buildResumeConsentParams(spec.jobId, confirmedUnknownCount, replacementTarget))
+    await callResume(
+      buildResumeConsentParams(spec.jobId, confirmedUnknownCount, replacementTarget, replacementReasoningTarget),
+    )
     resumed.push(spec.jobId)
   }
   return { resumed, skippedChanged }
@@ -939,7 +1045,7 @@ export function buildBatchConsentSummary(
   action: BatchActionConfirmation,
   workspace: DesktopWorkspaceState,
 ): BatchConsentSummary {
-  const currentTarget = destination(workspace, 'extract')
+  const { fields: currentTarget, reasoning: currentReasoning } = extractDestinations(workspace)
   const sourceNameById = new Map<string, string>()
   for (const source of workspace.sources) {
     sourceNameById.set(source.documentId, source.name)
@@ -969,39 +1075,53 @@ export function buildBatchConsentSummary(
     const memberIds = new Set(action.batch.members.map(m => m.extractionId))
     const resumable = workspace.jobs.filter(j => memberIds.has(j.id) && jobControls(j).canResume)
     const totalUnknown = resumable.reduce((sum, j) => sum + j.unknown, 0)
-    const mismatched = resumable.filter(j => !sameTarget(currentTarget, j.inputs.target))
-    const isRecoverable = (jobTarget: Target) =>
-      sameTarget(currentTarget, jobTarget)
-      || workspace.connections.some(
-        t => t.credential !== 'forgotten' && !workspace.sessionMissing.includes(t.id) && sameTarget(t, jobTarget),
-      )
-    const unrecoverableOriginalCount = mismatched.filter(j => !isRecoverable(j.inputs.target)).length
+    const mismatched = resumable.filter(j => !jobTargetsMatchLive(j.inputs, currentTarget, currentReasoning))
+    const isJobRecoverable = (job: DesktopJobSummary) => {
+      const r = distinctReasoningTarget(job.inputs.target, job.inputs.reasoningTarget)
+      return isTargetRecoverable(workspace, job.inputs.target) && (!r || isTargetRecoverable(workspace, r))
+    }
+    const unrecoverableOriginalCount = mismatched.filter(j => !isJobRecoverable(j)).length
     const destinations: BatchConsentDestination[] = []
     for (const j of resumable) {
-      const existing = destinations.find(entry => sameTarget(entry.target, j.inputs.target))
+      const jobReasoning = distinctReasoningTarget(j.inputs.target, j.inputs.reasoningTarget)
+      const existing = destinations.find(entry => {
+        if (!sameTarget(entry.target, j.inputs.target)) return false
+        if (jobReasoning) return Boolean(entry.reasoningTarget && sameTarget(entry.reasoningTarget, jobReasoning))
+        return !entry.reasoningTarget
+      })
       if (existing) {
         existing.count += 1
       } else {
         destinations.push({
           target: { ...j.inputs.target },
+          ...(jobReasoning ? { reasoningTarget: { ...jobReasoning } } : {}),
           count: 1,
-          isCurrent: sameTarget(currentTarget, j.inputs.target),
-          recoverable: isRecoverable(j.inputs.target),
+          isCurrent: jobTargetsMatchLive(j.inputs, currentTarget, currentReasoning),
+          recoverable: isJobRecoverable(j),
         })
       }
     }
-    const resumableJobs: ConsentedResumeJob[] = resumable.map(j => ({
-      jobId: j.id,
-      unknownCount: j.unknown,
-      target: { ...j.inputs.target },
-      sourceName: j.inputs.sourceName,
-    }))
+    const resumableJobs: ConsentedResumeJob[] = resumable.map(j => {
+      const jobReasoning = distinctReasoningTarget(j.inputs.target, j.inputs.reasoningTarget)
+      return {
+        jobId: j.id,
+        unknownCount: j.unknown,
+        target: { ...j.inputs.target },
+        ...(jobReasoning ? { reasoningTarget: { ...jobReasoning } } : {}),
+        sourceName: j.inputs.sourceName,
+      }
+    })
     const names = resumable.map(j => j.inputs.sourceName)
+    const first = resumable[0]
+    const firstReasoning = first
+      ? distinctReasoningTarget(first.inputs.target, first.inputs.reasoningTarget)
+      : currentReasoning
     return {
       kind: 'resume',
       title: 'Confirm batch resume',
       confirmLabel: `Resume ${resumable.length} ${resumable.length === 1 ? 'document' : 'documents'}`,
-      target: resumable[0]?.inputs.target ?? currentTarget,
+      target: first?.inputs.target ?? currentTarget,
+      ...(firstReasoning ? { reasoningTarget: { ...firstReasoning } } : {}),
       destinations,
       templateLabel,
       names,
@@ -1022,8 +1142,15 @@ export function buildBatchConsentSummary(
       ? `Run ${names.length} ${names.length === 1 ? 'document' : 'documents'} again`
       : `Extract ${names.length} ${names.length === 1 ? 'document' : 'documents'}`,
     target: currentTarget,
+    ...(currentReasoning ? { reasoningTarget: { ...currentReasoning } } : {}),
     destinations: currentTarget
-      ? [{ target: { ...currentTarget }, count: names.length, isCurrent: true, recoverable: true }]
+      ? [{
+          target: { ...currentTarget },
+          ...(currentReasoning ? { reasoningTarget: { ...currentReasoning } } : {}),
+          count: names.length,
+          isCurrent: true,
+          recoverable: true,
+        }]
       : [],
     templateLabel,
     names,
@@ -1036,13 +1163,30 @@ export function buildBatchConsentSummary(
   }
 }
 
+function formatDestinationPair(fields: Target, reasoning?: Target): readonly (readonly [string, string])[] {
+  const distinctReasoning = distinctReasoningTarget(fields, reasoning)
+  if (distinctReasoning) {
+    return [
+      ['Field values', `${providers[fields.provider]} · ${fields.model} · ${fields.baseUrl}`] as const,
+      ['Reasoning', `${providers[distinctReasoning.provider]} · ${distinctReasoning.model} · ${distinctReasoning.baseUrl}`] as const,
+    ]
+  }
+  return [
+    ['Provider', providers[fields.provider]] as const,
+    ['Model', fields.model] as const,
+    ['Destination', fields.baseUrl] as const,
+  ]
+}
+
 export function BatchConsentDialog({
   summary,
   currentTarget,
+  currentReasoningTarget,
   onResolve,
 }: {
   summary: BatchConsentSummary
   currentTarget: Target | undefined
+  currentReasoningTarget?: Target | undefined
   onResolve: (result: BatchConsentResolution) => void
 }) {
   const [confirmedUnknown, setConfirmedUnknown] = useState(false)
@@ -1050,6 +1194,9 @@ export function BatchConsentDialog({
   const showMixedDestinations =
     summary.kind === 'resume' && !switchToCurrentTarget && summary.destinations.length > 1
   const target = switchToCurrentTarget && currentTarget ? currentTarget : summary.target
+  const reasoningTarget = switchToCurrentTarget
+    ? distinctReasoningTarget(currentTarget, currentReasoningTarget)
+    : distinctReasoningTarget(target, summary.reasoningTarget)
   const targetMissing = !showMixedDestinations && !target
   const resumeTargetBlocked =
     summary.kind === 'resume'
@@ -1061,16 +1208,18 @@ export function BatchConsentDialog({
   const shownNames = summary.names.slice(0, 8)
   const remainingCount = summary.names.length - shownNames.length
   const destinationDetails: readonly (readonly [string, string])[] = showMixedDestinations
-    ? summary.destinations.map((dest, index) => [
-        `Destination ${index + 1} (${dest.count} ${dest.count === 1 ? 'doc' : 'docs'})`,
-        `${providers[dest.target.provider]} · ${dest.target.model} · ${dest.target.baseUrl}${dest.recoverable ? '' : ' (removed)'}`,
-      ] as const)
+    ? summary.destinations.map((dest, index) => {
+        const base = `${providers[dest.target.provider]} · ${dest.target.model} · ${dest.target.baseUrl}`
+        const dual = dest.reasoningTarget
+          ? ` | Reasoning: ${providers[dest.reasoningTarget.provider]} · ${dest.reasoningTarget.model} · ${dest.reasoningTarget.baseUrl}`
+          : ''
+        return [
+          `Destination ${index + 1} (${dest.count} ${dest.count === 1 ? 'doc' : 'docs'})`,
+          `${base}${dual}${dest.recoverable ? '' : ' (removed)'}`,
+        ] as const
+      })
     : target
-      ? [
-          ['Provider', providers[target.provider]] as const,
-          ['Model', target.model] as const,
-          ['Destination', target.baseUrl] as const,
-        ]
+      ? formatDestinationPair(target, reasoningTarget)
       : []
 
   return (
@@ -1140,6 +1289,48 @@ export function BatchConsentDialog({
   )
 }
 
+export function ProviderApplyConsentDialog({
+  changes,
+  onResolve,
+}: {
+  changes: readonly ProviderDestinationChange[]
+  onResolve: (confirmed: boolean) => void
+}) {
+  const reasonLabel = (reason: ProviderDestinationChange['reason']) =>
+    reason === 'new_destination'
+      ? 'New remote destination'
+      : reason === 'changed_base_url'
+        ? 'Changed Base URL'
+        : 'Updated API key'
+
+  return (
+    <Dialog
+      title="Confirm remote provider destination"
+      close={() => onResolve(false)}
+      confirm={{
+        label: 'Confirm and apply',
+        run: () => onResolve(true),
+      }}
+    >
+      <p className="m-0">
+        Applying these model settings will activate the following remote provider{' '}
+        {changes.length === 1 ? 'destination' : 'destinations'}. Credentials and requests will only be sent to the hosts listed below.
+      </p>
+      <ul className="space-y-2 rounded-xl border border-line bg-surface-muted/60 p-3 text-compact">
+        {changes.map(change => (
+          <li key={`${change.connectionId}:${change.baseUrl}`} className="space-y-0.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <strong className="text-ink">{change.name} · {providers[change.provider]}</strong>
+              <span className="text-[11px] text-ink-muted">{reasonLabel(change.reason)}</span>
+            </div>
+            <p className="m-0 font-mono text-[11.5px] break-all text-ink-muted">{change.baseUrl}</p>
+          </li>
+        ))}
+      </ul>
+    </Dialog>
+  )
+}
+
 export function Consent({
   send,
   close,
@@ -1151,12 +1342,22 @@ export function Consent({
 }) {
   const { data, refresh } = useSession()
   const [replacement, setReplacement] = useState<Target>()
+  const [replacementReasoning, setReplacementReasoning] = useState<Target>()
   const [confirmedUnknown, setConfirmedUnknown] = useState(false)
   const [resuming, setResuming] = useState(false)
   const resumingRef = useRef(false)
   const [resumeError, setResumeError] = useState('')
-  const current = destination(data, 'extract')
-  const { target, changed, unknown, canSwitch, canConfirm, resumeTarget } = consentState(send, current, replacement, confirmedUnknown)
+  const { fields: current, reasoning: currentReasoning } = extractDestinations(data)
+  const {
+    target,
+    reasoningTarget,
+    changed,
+    unknown,
+    canSwitch,
+    canConfirm,
+    resumeTarget,
+    resumeReasoningTarget,
+  } = consentState(send, current, replacement, confirmedUnknown, currentReasoning, replacementReasoning)
   const template = [
     send.schemaName,
     send.revision && `Revision ${send.revision}`,
@@ -1175,7 +1376,7 @@ export function Consent({
       resumingRef.current = true
       setResuming(true)
       setResumeError('')
-      void invokeResume(buildResumeConsentParams(send.id, unknown, resumeTarget))
+      void invokeResume(buildResumeConsentParams(send.id, unknown, resumeTarget, resumeReasoningTarget))
         .then(() => {
           resumingRef.current = false
           refresh?.()
@@ -1191,12 +1392,22 @@ export function Consent({
     {canSwitch &&
       <label className="flex cursor-pointer items-center gap-2">
         <input type="checkbox" className="accent-accent" checked={!!replacement}
-          onChange={event => setReplacement(event.target.checked && current ? { ...current } : undefined)} />
+          onChange={event => {
+            if (event.target.checked && current) {
+              setReplacement({ ...current })
+              setReplacementReasoning(currentReasoning ? { ...currentReasoning } : undefined)
+            } else {
+              setReplacement(undefined)
+              setReplacementReasoning(undefined)
+            }
+          }} />
         Switch to the current connection and restart extraction
       </label>}
     <ChatStep title="Extraction model"
-      detail={[...template ? [['Template', template] as const] : [],
-        ['Provider', providers[target.provider]], ['Model', target.model], ['Destination', target.baseUrl]]}
+      detail={[
+        ...(template ? [['Template', template] as const] : []),
+        ...formatDestinationPair(target, reasoningTarget),
+      ]}
       error={changed ? explain('connection_changed') : resumeError || undefined}>
       <strong>{send.description}</strong>
       <ul className="list-disc pl-5">{send.names.map((name, i) => <li key={i}>{name}</li>)}</ul>
@@ -1903,8 +2114,10 @@ function Board({
     extractToken?: string,
     expectedTargetOverride?: Target,
   ): Promise<string | undefined> {
-    const target = expectedTargetOverride ?? destination(data, 'extract')
+    const { fields: liveFields, reasoning: liveReasoning } = extractDestinations(data)
+    const target = expectedTargetOverride ?? liveFields
     if (!target) throw Error('connection_missing')
+    const reasoningTarget = expectedTargetOverride ? undefined : liveReasoning
     setPinnedRestartJob(null)
     const previousShownJobId = job?.id ?? latest?.id
     markAdmittingSources(sourceRevisionIds, 1)
@@ -1923,6 +2136,7 @@ function Board({
         schemaId: schemaRevisionId,
         sourceIds: [...sourceRevisionIds],
         target,
+        ...(reasoningTarget ? { reasoningTarget } : {}),
         ...(extractToken ? { extractToken } : {}),
       })
       const matched = source ? batchJobForSource(sourceRevisionIds, ids, source.id) : undefined
@@ -1976,11 +2190,13 @@ function Board({
         })
       })
     }
-    // Resume / Retry: run directly when unknown === 0 and target unchanged; gate when unknown > 0 or target changed/missing
+    // Resume / Retry: run directly when unknown === 0 and targets unchanged; gate when unknown > 0 or target(s) changed/missing
     // (including backend-enforced `'connection_changed'` when renderer cache is stale).
+    const { fields: currentTarget, reasoning: currentReasoningTarget } = extractDestinations(data)
     return resumeExtractionFlow({
       job: targetJob,
-      currentTarget: destination(data, 'extract'),
+      currentTarget,
+      currentReasoningTarget,
       callResume: params => call('resume', params),
       openConsent: () => {
         open(buildResumeConsentSend(targetJob, schemas, data.extractionSchemas))
@@ -2266,6 +2482,15 @@ export default function App() {
     navGen: navGenRef.current,
   }), [])
   const [dialog, open] = useState<'connections' | 'archive'>()
+  const [providerApplyConsent, setProviderApplyConsent] = useState<{
+    changes: readonly ProviderDestinationChange[]
+    resolve: (confirmed: boolean) => void
+  } | null>(null)
+  const providerApplyConsentResolveRef = useRef<((confirmed: boolean) => void) | null>(null)
+  providerApplyConsentResolveRef.current = providerApplyConsent?.resolve ?? null
+  useEffect(() => () => {
+    providerApplyConsentResolveRef.current?.(false)
+  }, [])
   const [batchConsent, setBatchConsent] = useState<{
     summary: BatchConsentSummary
     resolve: (result: BatchConsentResolution) => void
@@ -2440,6 +2665,29 @@ export default function App() {
     }
     return resolution.confirmed
   }, [])
+  const confirmDestinationChanges = useCallback(
+    async (changes: readonly ProviderDestinationChange[]): Promise<boolean> => {
+      const confirmed = await new Promise<boolean>(resolve => {
+        setProviderApplyConsent(current => {
+          current?.resolve(false)
+          return { changes, resolve }
+        })
+      })
+      setProviderApplyConsent(null)
+      return confirmed
+    },
+    [],
+  )
+  const providerConfigApi = useMemo(
+    () => createDesktopProviderConfigApi(call, {
+      onMutate: () => update(v => v + 1),
+      confirmDestinationChanges,
+      renderCodexRuntime: (_connection, initialRuntime) => (
+        <CodexProviderRuntimePanel initialRuntime={initialRuntime} />
+      ),
+    }),
+    [confirmDestinationChanges],
+  )
   const durableApi = useMemo(
     () => createDesktopDurableApi(call, {
       onMutate: () => update(v => v + 1),
@@ -2453,8 +2701,9 @@ export default function App() {
       getWorkspace: () => dataRef.current,
       confirmBatchAction,
       getDurableApi: () => durableApi,
+      providerConfigApi,
     }),
-    [confirmBatchAction, durableApi],
+    [confirmBatchAction, durableApi, providerConfigApi],
   )
   const projectApi = useMemo(
     () => createDesktopProjectApi(call, {
@@ -2616,79 +2865,96 @@ export default function App() {
     </ProfileMenu>
   )
   return (
-    <DurableApiProvider api={durableApi}>
-      <BatchApiProvider api={batchApi}>
-        <ProjectApiProvider api={projectApi}>
-          <Session.Provider value={{ data, busy, error, notice, work, refresh, connect, applyCodexRuntime, hardware, hardwareLoading, refreshHardware }}>
-            <Shell
-              panels={<div ref={setColumn} data-project-chat className="relative flex min-h-0 shrink-0" />}
-              data={data}
-              projectId={projectId}
-              documentId={documentId}
-              route={route}
-              onProject={commitChoose}
-              onNavigate={applyRouteEntry}
-              canBack={canGoBack(history)}
-              canForward={canGoForward(history)}
-              onBack={() => stepHistory('back')}
-              onForward={() => stepHistory('forward')}
-              onBeforeNavigate={confirmShellNavigation}
-              onSupersedeNavigation={cancelPendingAppNavigation}
-              onRegisterCancelNavigation={registerCancelShellNavigation}
-              onConfigure={connect}
-              session={!data.connections.length ? <div className="min-w-0 flex-1">
-                {!data.projects.length && <button className="mb-3 cursor-pointer text-secondary font-semibold text-accent"
-                  onClick={connect} title="Sign in with Codex or configure an API key connection.">Configure Codex</button>}
-                {settings}
-              </div> : settings}
-            >
-              {active => project && data.projectId === projectId ? (
-                <Board
-                  key={project.id}
-                  activeDocumentId={active}
-                  column={column}
-                  projectId={project.id}
-                  route={route}
-                  preferredPanel={activeEntry.panel}
-                  documentId={documentId}
-                  jobId={jobId}
-                  select={select}
-                  commitSelect={commitSelect}
-                  onNavigate={navigateTo}
-                  onDeleteSourceDocument={handleDeleteSourceDocument}
-                  onDownloadSourceDocument={handleDownloadSourceDocument}
-                  onResumeBatch={handleResumeBatch}
-                  guardNavigation={guardNavigation}
-                  ensureBeforeExit={ensureBeforeExit}
-                  getNavLocation={getNavLocation}
-                  onHome={() => choose('')}
-                  onOpenWizard={openWizard}
-                  registerBeforeExit={registerBeforeExit}
-                  onReprocessDefaultsChange={defaults => { reprocessDefaultsRef.current = defaults }}
+    <ProviderConfigApiProvider api={providerConfigApi}>
+      <DurableApiProvider api={durableApi}>
+        <BatchApiProvider api={batchApi}>
+          <ProjectApiProvider api={projectApi}>
+            <Session.Provider value={{ data, busy, error, notice, work, refresh, connect, applyCodexRuntime, hardware, hardwareLoading, refreshHardware }}>
+              <Shell
+                panels={<div ref={setColumn} data-project-chat className="relative flex min-h-0 shrink-0" />}
+                data={data}
+                projectId={projectId}
+                documentId={documentId}
+                route={route}
+                onProject={commitChoose}
+                onNavigate={applyRouteEntry}
+                canBack={canGoBack(history)}
+                canForward={canGoForward(history)}
+                onBack={() => stepHistory('back')}
+                onForward={() => stepHistory('forward')}
+                onBeforeNavigate={confirmShellNavigation}
+                onSupersedeNavigation={cancelPendingAppNavigation}
+                onRegisterCancelNavigation={registerCancelShellNavigation}
+                onConfigure={connect}
+                session={!data.connections.length ? <div className="min-w-0 flex-1">
+                  {!data.projects.length && <button className="mb-3 cursor-pointer text-secondary font-semibold text-accent"
+                    onClick={connect} title="Sign in with Codex or configure an API key connection.">Configure Codex</button>}
+                  {settings}
+                </div> : settings}
+              >
+                {active => project && data.projectId === projectId ? (
+                  <Board
+                    key={project.id}
+                    activeDocumentId={active}
+                    column={column}
+                    projectId={project.id}
+                    route={route}
+                    preferredPanel={activeEntry.panel}
+                    documentId={documentId}
+                    jobId={jobId}
+                    select={select}
+                    commitSelect={commitSelect}
+                    onNavigate={navigateTo}
+                    onDeleteSourceDocument={handleDeleteSourceDocument}
+                    onDownloadSourceDocument={handleDownloadSourceDocument}
+                    onResumeBatch={handleResumeBatch}
+                    guardNavigation={guardNavigation}
+                    ensureBeforeExit={ensureBeforeExit}
+                    getNavLocation={getNavLocation}
+                    onHome={() => choose('')}
+                    onOpenWizard={openWizard}
+                    registerBeforeExit={registerBeforeExit}
+                    onReprocessDefaultsChange={defaults => { reprocessDefaultsRef.current = defaults }}
+                  />
+                ) : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
+              </Shell>
+              {!dialog && !batchConsent && !providerApplyConsent && !showWizard && (busy || error || notice) && (
+                <div className="fixed bottom-4 left-1/2 z-40 max-w-lg -translate-x-1/2">
+                  <Toast
+                    message={busy || (error ? <span role="alert" className="text-danger">{error}</span> : notice)}
+                    action={busy ? undefined : { label: 'Dismiss', onAction: () => { setError(''); setNotice('') } }}
+                  />
+                </div>
+              )}
+              {dialog === 'archive' && panel}
+              {dialog === 'connections' && (
+                <ModalDialog
+                  ariaLabel="Model Configuration"
+                  onDismiss={() => open(undefined)}
+                  className="m-auto max-h-[92dvh] w-[min(96vw,58rem)] overflow-y-auto rounded-2xl bg-transparent p-0 text-ink shadow-lift backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]"
+                >
+                  <Connections onClose={() => open(undefined)} />
+                </ModalDialog>
+              )}
+              {providerApplyConsent && (
+                <ProviderApplyConsentDialog
+                  changes={providerApplyConsent.changes}
+                  onResolve={providerApplyConsent.resolve}
                 />
-              ) : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
-            </Shell>
-            {!dialog && !batchConsent && !showWizard && (busy || error || notice) && (
-              <div className="fixed bottom-4 left-1/2 z-40 max-w-lg -translate-x-1/2">
-                <Toast
-                  message={busy || (error ? <span role="alert" className="text-danger">{error}</span> : notice)}
-                  action={busy ? undefined : { label: 'Dismiss', onAction: () => { setError(''); setNotice('') } }}
+              )}
+              {batchConsent && (
+                <BatchConsentDialog
+                  summary={batchConsent.summary}
+                  currentTarget={extractDestinations(data).fields}
+                  currentReasoningTarget={extractDestinations(data).reasoning}
+                  onResolve={batchConsent.resolve}
                 />
-              </div>
-            )}
-            {dialog === 'archive' && panel}
-            {dialog === 'connections' && <Dialog title="Configure models" close={() => open(undefined)}><Connections /></Dialog>}
-            {batchConsent && (
-              <BatchConsentDialog
-                summary={batchConsent.summary}
-                currentTarget={destination(data, 'extract')}
-                onResolve={batchConsent.resolve}
-              />
-            )}
-            {showWizard && <SetupWizard onClose={() => { setWizardOpen(false); setWizardDismissed(true) }} />}
-          </Session.Provider>
-        </ProjectApiProvider>
-      </BatchApiProvider>
-    </DurableApiProvider>
+              )}
+              {showWizard && <SetupWizard onClose={() => { setWizardOpen(false); setWizardDismissed(true) }} />}
+            </Session.Provider>
+          </ProjectApiProvider>
+        </BatchApiProvider>
+      </DurableApiProvider>
+    </ProviderConfigApiProvider>
   )
 }

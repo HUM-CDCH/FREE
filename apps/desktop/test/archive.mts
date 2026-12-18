@@ -7,11 +7,13 @@ import { basename, join } from 'node:path'
 import { durableValueSchema } from 'extraction/durable-contract'
 import { isRecord, schemaPathNames } from 'extraction/schema'
 import { Queue, canonicalJson, partition, place } from '../src/queue.ts'
-import { Library, projectSourceInfo, verify } from '../src/library.ts'
+import { Library, projectSourceInfo, tables as libraryV6, verify } from '../src/library.ts'
+import { batchTables } from '../src/batch.ts'
 import { Reviews } from '../src/reviews.ts'
 import { tables as projectChatV4 } from '../src/project-chat.ts'
 import {
   legacyAdviceV2,
+  legacyConnectionsV6,
   legacyLibraryV1,
   legacyLibraryV5,
   legacyQueueV4,
@@ -280,9 +282,11 @@ export function legacyFixture(t, version = 0, action) {
     root = join(dir, 'private')
   for (const sub of ['', 'pdfs', 'runs', 'staging']) mkdirSync(join(root, sub), { recursive: true })
   const db = new DatabaseSync(join(root, 'archive.sqlite'))
-  const q = version === 5 ? new Queue(db) : new LegacyV4Queue(db)
+  const q = version >= 5 ? new Queue(db) : new LegacyV4Queue(db)
   q.write(() => {
-    if (version === 4 || version === 5) {
+    if (version === 6) {
+      db.exec(libraryV6 + projectChatV4 + preferencesDdl + batchTables)
+    } else if (version === 4 || version === 5) {
       db.exec(legacyLibraryV5 + projectChatV4 + preferencesDdl)
     } else {
       db.exec(legacyLibraryV1)
@@ -298,7 +302,13 @@ export function legacyFixture(t, version = 0, action) {
 
   const createProject = (name) => {
     const id = randomUUID()
-    q.write(() => db.prepare('INSERT INTO project VALUES(?,?)').run(id, name.trim()))
+    q.write(() => {
+      if (version === 6) {
+        db.prepare('INSERT INTO project(id,name,createdAt) VALUES(?,?,?)').run(id, name.trim(), new Date().toISOString())
+      } else {
+        db.prepare('INSERT INTO project VALUES(?,?)').run(id, name.trim())
+      }
+    })
     return { id, name: name.trim() }
   }
 
@@ -322,7 +332,18 @@ export function legacyFixture(t, version = 0, action) {
     rmSync(stage, { recursive: true, force: true })
     const name = basename(path)
     q.write(() => {
-      db.prepare('INSERT INTO document VALUES(?,?,?,?)').run(documentId, projectId, name, sha256)
+      if (version === 6) {
+        db.prepare('INSERT INTO document(id,projectId,name,sha256,createdAt,pageCount) VALUES(?,?,?,?,?,?)').run(
+          documentId,
+          projectId,
+          name,
+          sha256,
+          new Date().toISOString(),
+          12,
+        )
+      } else {
+        db.prepare('INSERT INTO document VALUES(?,?,?,?)').run(documentId, projectId, name, sha256)
+      }
       db.prepare('INSERT INTO source_revision(id,documentId,generation,digest,manifest,info) VALUES(?,?,?,?,?,?)')
         .run(id, documentId, info.generation, info.digest, manifest, JSON.stringify(info))
     })
@@ -331,7 +352,7 @@ export function legacyFixture(t, version = 0, action) {
 
   const saveLegacySchema = (projectId, def, approved = 0) => {
     const id = randomUUID()
-    if (version === 4 || version === 5) {
+    if (version >= 4) {
       const now = new Date().toISOString()
       q.write(() => {
         const existing = db.prepare('SELECT id FROM extraction_schema WHERE projectId=? ORDER BY ordinal DESC LIMIT 1').get(projectId)
@@ -373,7 +394,46 @@ export function legacyFixture(t, version = 0, action) {
     )
   }
 
-  const reviews = () => (version === 5 ? new Reviews(q as Queue) : new LegacyV4Reviews(q as LegacyV4Queue))
+  const reviews = () => (version >= 5 ? new Reviews(q as Queue) : new LegacyV4Reviews(q as LegacyV4Queue))
+
+  const addLegacyConnection = (spec: {
+    id?: string
+    provider: 'codex' | 'codex-cli' | 'openai' | 'openai-compatible'
+    model: string
+    baseUrl?: string
+    contextTokens?: number
+    maxTokens?: number
+    credential?: 'none' | 'session' | 'remembered'
+    state?: 'pending' | 'active' | 'revoked' | 'forgotten'
+  }) => {
+    const target = {
+      id: spec.id ?? randomUUID(),
+      provider: spec.provider,
+      model: spec.model,
+      baseUrl:
+        spec.baseUrl ??
+        (spec.provider === 'codex' || spec.provider === 'codex-cli'
+          ? 'codex://local'
+          : spec.provider === 'openai'
+            ? 'https://api.openai.com/v1'
+            : 'http://127.0.0.1:8000/v1'),
+      contextTokens: spec.contextTokens ?? 128_000,
+      maxTokens: spec.maxTokens ?? 16_384,
+      credential: spec.credential ?? 'none',
+    }
+    q.write(() => {
+      db.exec(legacyConnectionsV6)
+      db.prepare('INSERT INTO connection VALUES(?,?,?,?)').run(hash(root), target.id, JSON.stringify(target), spec.state ?? 'active')
+    })
+    return target
+  }
+
+  const assignLegacyRole = (role: 'chat' | 'schema' | 'extract', connectionId: string) => {
+    q.write(() => {
+      db.exec(legacyConnectionsV6)
+      db.prepare('INSERT OR REPLACE INTO assignment VALUES(?,?,?)').run(hash(root), role, connectionId)
+    })
+  }
 
   t.after(() => {
     if (db.isOpen) db.close()
@@ -393,5 +453,7 @@ export function legacyFixture(t, version = 0, action) {
     insertLegacyAdvice,
     setLegacyPreference,
     reviews,
+    addLegacyConnection,
+    assignLegacyRole,
   }
 }

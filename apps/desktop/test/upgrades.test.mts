@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { Queue, verifyCheckpoints } from '../src/queue.ts'
-import { Connections, connectionKeyringAccount, ddl as connectionsDdl } from '../src/connections.ts'
+import { Connections, connectionKeyringAccount, connectionKeyringAccountV2, ddl as connectionsDdl } from '../src/connections.ts'
 import { DefinitionStore } from '../src/definition.ts'
 import { directory } from '../src/directory.ts'
 import { Engine } from '../src/engine.ts'
@@ -16,7 +16,7 @@ import { Workspace } from '../src/workspace.ts'
 import { render } from '../src/export.ts'
 import { definition, fixture, hash, legacyFixture } from './archive.mts'
 import { reading } from './reading.mts'
-import { CURRENT_VERSION, legacyReviewsV4, migrate, backup, restore } from '../src/archive.ts'
+import { CURRENT_VERSION, legacyConnectionsV6, legacyReviewsV4, migrate, backup, restore } from '../src/archive.ts'
 import { access } from '../src/vault.ts'
 
 const ver = (db) => db.prepare('PRAGMA user_version').get().user_version
@@ -48,10 +48,9 @@ for (const old of [0, 1, 2, 3] as const) {
     const s = await legacy.importPDF(p.id, file)
     const rev1 = legacy.saveLegacySchema(p.id, definition, 0)
     const rev2 = legacy.saveLegacySchema(p.id, { ...definition, recordDescription: 'Approved Article' }, 1)
-    const keys = new Connections(q, root)
+    const target = legacy.addLegacyConnection({ provider: 'codex-cli', model: 'test' })
     legacy.reviews()
-    const target = await keys.add({ provider: 'codex-cli', model: 'test' })
-    keys.assign({ chat: target.id })
+    legacy.assignLegacyRole('chat', target.id)
     const job = q.admit(randomUUID(), {
       projectId: p.id,
       sourceRevisionId: s.id,
@@ -1376,7 +1375,7 @@ test('Round 16 scrubbing preserves website+email project_chat rows (#4), isolate
   const authBaseUrl = 'https://auth.openai.com/codex/device'
 
   db.exec(legacyReviewsV4)
-  db.exec(connectionsDdl)
+  db.exec(legacyConnectionsV6)
   const p = legacy.createProject('Sibling Scopes & Auth Endpoint')
   const s1 = await legacy.importPDF(p.id, file)
 
@@ -1623,7 +1622,7 @@ test('Round 17 scrubbing catches RFC 3986 parens/apostrophes (#2), explicit-port
   const portAuthUrl = 'https://auth.openai.com:8443/v1'
 
   db.exec(legacyReviewsV4)
-  db.exec(connectionsDdl)
+  db.exec(legacyConnectionsV6)
   const p = legacy.createProject(`Refs ${parenCred} and ${apostropheCred}`)
   const s1 = await legacy.importPDF(p.id, file)
 
@@ -1782,7 +1781,9 @@ test('Round 17 scrubbing catches RFC 3986 parens/apostrophes (#2), explicit-port
   const v4Acct = connectionKeyringAccount(root, v4LegacyTarget)
   mockKeyring.set(v4Acct, 'sk-v4-orphaned-secret')
   const rawDb = new DatabaseSync(join(root, 'archive.sqlite'))
-  rawDb.prepare('INSERT INTO connection VALUES(?,?,?,?)').run(root, v4LegacyTarget.id, JSON.stringify(v4LegacyTarget), 'active')
+  rawDb
+    .prepare('INSERT INTO connection(profile,id,name,provider,baseUrl,credential,keyBinding,legacyModel,state) VALUES(?,?,?,?,?,?,?,?,?)')
+    .run(root, v4LegacyTarget.id, 'Legacy Port', v4LegacyTarget.provider, v4LegacyTarget.baseUrl, v4LegacyTarget.credential, 'v1-model', v4LegacyTarget.model, 'active')
   rawDb.close()
 
   const v4Deleted: string[] = []
@@ -1898,7 +1899,7 @@ test('Round 18: existing v4 archives scrub newly recognized auth URLs (#2), OAut
   const acct = connectionKeyringAccount(legacyRoot, legacyTarget)
   const keyring = new Map<string, string>([[acct, 'sk-must-not-orphan']])
   let keychainLocked = true
-  legacy.db.exec(connectionsDdl)
+  legacy.db.exec(legacyConnectionsV6)
   legacy.db.prepare('INSERT INTO connection VALUES(?,?,?,?)').run(legacyRoot, legacyTarget.id, JSON.stringify(legacyTarget), 'active')
   legacy.db.close()
 
@@ -1962,7 +1963,9 @@ test('Round 18: existing v4 archives scrub newly recognized auth URLs (#2), OAut
   const v4Acct = connectionKeyringAccount(legacyRoot, v4Target)
   keyring.set(v4Acct, 'sk-v4-must-not-orphan')
   const injectDb = new DatabaseSync(join(legacyRoot, 'archive.sqlite'))
-  injectDb.prepare('INSERT INTO connection VALUES(?,?,?,?)').run(legacyRoot, v4Target.id, JSON.stringify(v4Target), 'active')
+  injectDb
+    .prepare('INSERT INTO connection(profile,id,name,provider,baseUrl,credential,keyBinding,legacyModel,state) VALUES(?,?,?,?,?,?,?,?,?)')
+    .run(legacyRoot, v4Target.id, 'Legacy Locked', v4Target.provider, v4Target.baseUrl, v4Target.credential, 'v1-model', v4Target.model, 'active')
   injectDb.close()
 
   keychainLocked = true
@@ -2134,11 +2137,12 @@ test('Round 19: brackets in OAuth query & IPv6 credential URLs redact in full (#
     maxTokens: 8192,
     credential: 'remembered' as const,
   }
-  const acct = connectionKeyringAccount(lockedRoot, rememberedTarget)
+  const acct = connectionKeyringAccountV2(lockedRoot, rememberedTarget)
   const keyring = new Map<string, string>([[acct, 'sk-locked-original']])
   let locked = true
-  lockedArchive.db.exec(connectionsDdl)
-  lockedArchive.db.prepare('INSERT INTO connection VALUES(?,?,?,?)').run(lockedRoot, rememberedTarget.id, JSON.stringify(rememberedTarget), 'active')
+  lockedArchive.db
+    .prepare('INSERT INTO connection(profile,id,name,provider,baseUrl,credential,keyBinding,legacyModel,state) VALUES(?,?,?,?,?,?,?,?,?)')
+    .run(lockedRoot, rememberedTarget.id, 'Locked Connection', rememberedTarget.provider, rememberedTarget.baseUrl, rememberedTarget.credential, 'v2', null, 'active')
   lockedArchive.db.close()
 
   const deleteHook = async (account: string) => {
@@ -2330,8 +2334,7 @@ test('v4→v5 migration creates pre-upgrade v4 backup, matches fresh v5 DDL verb
     evidence: [],
   }
 
-  const keys = new Connections(q as unknown as Queue, root)
-  const target = await keys.add({ provider: 'codex-cli', model: 'test-model' })
+  const target = v4.addLegacyConnection({ provider: 'codex-cli', model: 'test-model' })
   const legacyReviews = v4.reviews()
   const job = q.admit(randomUUID(), {
     projectId: p.id,
@@ -2511,7 +2514,7 @@ test('Round 2 #4: v4 -> v5 migration preserves cumulative cell edits across unch
   t.after(() => live?.close())
   const v4 = legacyFixture(t, 4)
   const { db, q, file, root, parse } = v4
-  db.exec(connectionsDdl + legacyReviewsV4)
+  db.exec(legacyConnectionsV6 + legacyReviewsV4)
 
   const p = v4.createProject('V4 Multi-Snapshot Cell Carry-Forward')
   const s = await v4.importPDF(p.id, file)
@@ -2543,8 +2546,7 @@ test('Round 2 #4: v4 -> v5 migration preserves cumulative cell edits across unch
     lineage: [],
     evidence: [],
   }
-  const keys = new Connections(q as unknown as Queue, root)
-  const target = await keys.add({ provider: 'codex-cli', model: 'test-model' })
+  const target = v4.addLegacyConnection({ provider: 'codex-cli', model: 'test-model' })
   const legacyReviews = v4.reviews()
   const job = q.admit(randomUUID(), {
     projectId: p.id,
@@ -2654,7 +2656,7 @@ test('v5→v6 migration creates pre-upgrade v5 backup, matches fresh v6 DDL verb
   const v5 = legacyFixture(t, 5)
   const { db, q, root, file, parse } = v5
   const parent = dirname(root)
-  db.exec(connectionsDdl + reviewsDdl)
+  db.exec(legacyConnectionsV6 + reviewsDdl)
 
   const p = v5.createProject('V5 Archive')
   const file2 = join(dirname(file), 'Second.pdf')
@@ -2662,8 +2664,7 @@ test('v5→v6 migration creates pre-upgrade v5 backup, matches fresh v6 DDL verb
   const s1 = await v5.importPDF(p.id, file)
   const s2 = await v5.importPDF(p.id, file2)
   const rev = v5.saveLegacySchema(p.id, definition, 1)
-  const keys = new Connections(q as Queue, root)
-  const target = await keys.add({ provider: 'codex-cli', model: 'test-model' })
+  const target = v5.addLegacyConnection({ provider: 'codex-cli', model: 'test-model' })
 
   // 1) Explicit batchId shared across two documents
   const explicitBatchId = randomUUID()
@@ -2878,7 +2879,7 @@ test('P3 R1 #5: v5→v6 migration reconstructs batch_extraction from original se
   t.after(() => live?.close())
   const v5 = legacyFixture(t, 5)
   const { db, q, root, file, parse } = v5
-  db.exec(connectionsDdl + reviewsDdl)
+  db.exec(legacyConnectionsV6 + reviewsDdl)
 
   const p = v5.createProject('V5 Changed Inputs Batch')
   const file2 = join(dirname(file), 'DocB.pdf')
@@ -2898,8 +2899,7 @@ test('P3 R1 #5: v5→v6 migration reconstructs batch_extraction from original se
     },
     1,
   )
-  const keys = new Connections(q as Queue, root)
-  const target = await keys.add({ provider: 'codex-cli', model: 'test-model' })
+  const target = v5.addLegacyConnection({ provider: 'codex-cli', model: 'test-model' })
   const batchId = randomUUID()
   const baseOpts = {
     strategy: 'article',
@@ -2996,4 +2996,253 @@ test('P3 R1 #5: v5→v6 migration reconstructs batch_extraction from original se
     [j1.id, j2.id],
   )
   app.close()
+})
+
+test('v6→v7 migration creates pre-upgrade v6 backup, matches fresh v7 DDL verbatim, normalizes codex→codex-cli, preserves 1:1 IDs & routes, lazily re-keys v1-model→v2 keychain, rolls back on disk full, and scrubs v7 connection.name + reasoningTarget auth URLs', async (t) => {
+  let live: ReturnType<typeof access> | undefined
+  t.after(() => live?.close())
+  const v6 = legacyFixture(t, 6)
+  const { db, q, root, file, parse } = v6
+  const parent = dirname(root)
+  db.exec(legacyConnectionsV6 + reviewsDdl)
+
+  const p = v6.createProject('V6 Archive')
+  const s = await v6.importPDF(p.id, file)
+  const rev = v6.saveLegacySchema(p.id, definition, 1)
+
+  const extractConn = v6.addLegacyConnection({
+    provider: 'codex',
+    model: 'gpt-5-codex',
+    baseUrl: 'codex://local',
+    contextTokens: 400_000,
+    maxTokens: 32_768,
+    credential: 'none',
+  })
+  const chatConn = v6.addLegacyConnection({
+    provider: 'openai',
+    model: 'gpt-4.1',
+    baseUrl: 'https://api.openai.com/v1',
+    contextTokens: 400_000,
+    maxTokens: 32_768,
+    credential: 'remembered',
+  })
+  const schemaConn = v6.addLegacyConnection({
+    provider: 'openai-compatible',
+    model: 'qwen-32k',
+    baseUrl: 'http://127.0.0.1:8080/v1',
+    contextTokens: 32_768,
+    maxTokens: 8_192,
+    credential: 'none',
+  })
+  const forgottenConn = v6.addLegacyConnection({
+    provider: 'openai',
+    model: 'gpt-4o-mini',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'none',
+    state: 'forgotten',
+  })
+  v6.assignLegacyRole('extract', extractConn.id)
+  v6.assignLegacyRole('chat', chatConn.id)
+  v6.assignLegacyRole('schema', schemaConn.id)
+
+  const job = (q as Queue).admit(randomUUID(), {
+    projectId: p.id,
+    sourceRevisionId: s.id,
+    documentId: s.documentId,
+    sourceName: s.name,
+    sourceSha256: s.sha256,
+    sourceDigest: s.digest,
+    generation: s.generation,
+    incompletePages: [],
+    schemaRevisionId: rev.id,
+    schema: definition,
+    selectionId: randomUUID(),
+    target: { ...extractConn, provider: 'codex-cli' },
+    model: extractConn.model,
+    strategy: 'ARTICLE',
+    mode: 'single',
+  })
+  const claimed = (q as Queue).claim()!
+  ;(q as Queue).publish(
+    claimed,
+    1,
+    { answers: {}, snapshot: { records: [{ title: 'Kept' }], values: [], coverage: { processingComplete: true } } },
+    true,
+  )
+
+  const preJobRows = db.prepare('SELECT * FROM job ORDER BY rowid').all()
+  const preSelectionRows = db.prepare('SELECT * FROM selection ORDER BY rowid').all()
+  const preCheckpointRows = db.prepare('SELECT * FROM checkpoint ORDER BY rowid').all()
+  const prePartRows = db.prepare('SELECT * FROM part ORDER BY rowid').all()
+  db.close()
+
+  // Fresh v7 reference schema (connections is now unconditional in migrate()).
+  const refDb = new DatabaseSync(':memory:')
+  migrate(refDb)
+  refDb.exec(reviewsDdl)
+  const expectedSchema = schemaSnapshot(refDb)
+  refDb.close()
+
+  // Seed mock keyring under legacy v1-model account for chatConn.
+  const v1Account = connectionKeyringAccount(hash(root), chatConn)
+  const keyring = new Map<string, string>([[v1Account, 'sk-legacy-v6-remembered-key']])
+  let openedDb!: DatabaseSync
+  let openedConns!: Connections
+  let openedProfile = ''
+  let ws!: Workspace
+  const app = access(root, (handle, profile) => {
+    openedDb = handle
+    openedProfile = profile
+    assert.equal(ver(handle), CURRENT_VERSION)
+    assert.deepEqual(schemaSnapshot(handle), expectedSchema)
+    verifyCheckpoints(handle)
+    const mq = new Queue(handle)
+    const lib = new Library(mq, profile, parse)
+    openedConns = new Connections(mq, profile, async (_svc, account) => ({
+      async getPassword() { return keyring.get(account) ?? null },
+      async setPassword(v: string) { keyring.set(account, v) },
+      async deleteCredential() { return keyring.delete(account) },
+    }))
+    const eng = new Engine(mq, lib, async () => { throw Error('unused') })
+    ws = new Workspace(mq, lib, openedConns, eng, new Reviews(mq), async () => {}, render, async () => ({ ready: true }))
+    return (method, params) => (method === 'prepareExit' ? Promise.resolve(false) : ws.call(method, params))
+  })
+  live = app
+  assert.equal((await app.call('archive', {}) as any).recovery, false)
+
+  // Pre-upgrade automatic v6 backup exists and preserves user_version=6 & legacy connection/assignment tables.
+  const backups = readdirSync(parent).filter((n) => n.startsWith('FREE-'))
+  assert.equal(backups.length, 1)
+  const bakDb = new DatabaseSync(join(parent, backups[0]!, 'archive.sqlite'), { readOnly: true })
+  try {
+    assert.equal(ver(bakDb), 6)
+    const bakTables = bakDb.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map((r: any) => r.name)
+    assert.ok(bakTables.includes('assignment'))
+    assert.ok(!bakTables.includes('route'))
+  } finally {
+    bakDb.close()
+  }
+
+  // Byte-identical job, selection, checkpoint, part rows after v6→v7 upgrade.
+  assert.deepEqual(openedDb.prepare('SELECT * FROM job ORDER BY rowid').all(), preJobRows)
+  assert.deepEqual(openedDb.prepare('SELECT * FROM selection ORDER BY rowid').all(), preSelectionRows)
+  assert.deepEqual(openedDb.prepare('SELECT * FROM checkpoint ORDER BY rowid').all(), preCheckpointRows)
+  assert.deepEqual(openedDb.prepare('SELECT * FROM part ORDER BY rowid').all(), prePartRows)
+
+  // 1:1 ID preservation + codex→codex-cli normalization + forgotten preserved.
+  const connsList = openedConns.listConnections()
+  assert.equal(connsList.length, 3, 'active connections only (forgotten excluded from listConnections)')
+  const migratedExtract = connsList.find((c) => c.id === extractConn.id)!
+  assert.equal(migratedExtract.provider, 'codex-cli')
+  assert.equal(migratedExtract.baseUrl, 'codex://local')
+  const migratedChat = connsList.find((c) => c.id === chatConn.id)!
+  assert.equal(migratedChat.provider, 'openai')
+  assert.equal(migratedChat.credential, 'remembered')
+  assert.equal(migratedChat.keyBinding, 'v1-model')
+  assert.equal(migratedChat.legacyModel, 'gpt-4.1')
+  const forgottenRow = openedDb.prepare('SELECT state FROM connection WHERE id=?').get(forgottenConn.id) as { state: string }
+  assert.equal(forgottenRow.state, 'forgotten')
+
+  // Materialized routes: fields + reasoning -> extract, interaction -> chat, schemaSuggestion -> schema.
+  const routes = openedConns.listRoutes()
+  assert.equal(routes.fields?.connectionId, extractConn.id)
+  assert.equal(routes.fields?.modelId, 'gpt-5-codex')
+  assert.equal(routes.reasoning?.connectionId, extractConn.id)
+  assert.equal(routes.reasoning?.modelId, 'gpt-5-codex')
+  assert.equal(routes.interaction?.connectionId, chatConn.id)
+  assert.equal(routes.interaction?.modelId, 'gpt-4.1')
+  assert.equal(routes.schemaSuggestion?.connectionId, schemaConn.id)
+  assert.equal(routes.schemaSuggestion?.modelId, 'qwen-32k')
+
+  // Lazy v1-model -> v2 keychain re-keying on first load!
+  const chatTarget = openedConns.routeTarget('interaction')!
+  const loaded1 = await openedConns.load(chatTarget)
+  assert.equal(loaded1.apiKey, 'sk-legacy-v6-remembered-key')
+  const v2Account = connectionKeyringAccountV2(hash(openedProfile), {
+    id: chatConn.id,
+    provider: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+  })
+  assert.equal(keyring.get(v2Account), 'sk-legacy-v6-remembered-key', 'must write secret to v2 connection-scoped account')
+  assert.equal(keyring.has(v1Account), false, 'must remove legacy v1-model account after v2 write succeeds')
+  const updatedRow = openedDb
+    .prepare('SELECT keyBinding, legacyModel FROM connection WHERE id=?')
+    .get(chatConn.id) as { keyBinding: string; legacyModel: string | null }
+  assert.equal(updatedRow.keyBinding, 'v2')
+  assert.equal(updatedRow.legacyModel, 'gpt-4.1')
+  // Second load reads directly from v2!
+  const loaded2 = await openedConns.load(chatTarget)
+  assert.equal(loaded2.apiKey, 'sk-legacy-v6-remembered-key')
+
+  // Verify v7 auth-URL scrubbing cleans connection.name AND selection.inputs.reasoningTarget.baseUrl!
+  const badCredUrl = 'https://mallory:pw123@proxy.example.org/v1'
+  openedDb.prepare('UPDATE connection SET name=? WHERE id=?').run(`Corp ${badCredUrl}`, schemaConn.id)
+  const selRow = openedDb.prepare('SELECT id, inputs FROM selection WHERE job=?').get(job.id) as { id: string; inputs: string }
+  const taintedInputs = {
+    ...JSON.parse(selRow.inputs),
+    reasoningTarget: {
+      id: schemaConn.id,
+      provider: 'openai-compatible',
+      model: 'qwen-32k',
+      baseUrl: badCredUrl,
+      contextTokens: 32_768,
+      maxTokens: 8_192,
+      credential: 'none',
+    },
+  }
+  openedDb.prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?').run(JSON.stringify(taintedInputs), job.id, selRow.id)
+
+  const v7BackupDir = join(parent, 'v7-scrub-backup-' + randomUUID())
+  backup(openedDb, root, v7BackupDir)
+  const v7BackupBytes = readFileSync(join(v7BackupDir, 'archive.sqlite'))
+  assert.equal(v7BackupBytes.includes('mallory:pw123'), false, 'v7 backup MUST scrub connection.name and reasoningTarget.baseUrl')
+  app.close()
+  live = undefined
+
+  const reopened = access(root, (handle) => {
+    const connRow = handle.prepare('SELECT name FROM connection WHERE id=?').get(schemaConn.id) as { name: string }
+    assert.equal(connRow.name.includes('mallory:pw123'), false, 'reopened v7 archive MUST scrub connection.name')
+    const sRow = handle.prepare('SELECT inputs FROM selection WHERE job=?').get(job.id) as { inputs: string }
+    const sParsed = JSON.parse(sRow.inputs)
+    assert.equal(sParsed.reasoningTarget.baseUrl, 'https://redacted.invalid', 'reopened v7 archive MUST scrub reasoningTarget.baseUrl')
+    return async (method) => (method === 'prepareExit' ? false : null)
+  })
+  live = reopened
+  assert.equal((await reopened.call('archive', {}) as any).recovery, false)
+  reopened.close()
+  live = undefined
+
+  // Second v6 fixture: disk-full rollback on v6 leaves v6 untouched, AND when ONLY extract is assigned,
+  // interaction falls back to extract while schemaSuggestion stays null!
+  const v6Fallback = legacyFixture(t, 6)
+  const fallbackPages = Number(v6Fallback.db.prepare('PRAGMA page_count').get()?.page_count)
+  v6Fallback.db.exec('PRAGMA max_page_count=' + fallbackPages)
+  assert.throws(() => migrate(v6Fallback.db))
+  assert.equal(ver(v6Fallback.db), 6)
+  assert.equal(v6Fallback.db.isTransaction, false)
+  v6Fallback.db.exec('PRAGMA max_page_count=100000')
+
+  const onlyExtract = v6Fallback.addLegacyConnection({
+    provider: 'openai',
+    model: 'gpt-4.1-mini',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'session',
+  })
+  v6Fallback.assignLegacyRole('extract', onlyExtract.id)
+  v6Fallback.db.close()
+
+  const fallbackApp = access(v6Fallback.root, (handle, profile) => {
+    const mq = new Queue(handle)
+    const c = new Connections(mq, profile)
+    const r = c.listRoutes()
+    assert.equal(r.fields?.connectionId, onlyExtract.id)
+    assert.equal(r.reasoning?.connectionId, onlyExtract.id)
+    assert.equal(r.interaction?.connectionId, onlyExtract.id, 'interaction falls back to legacy extract when chat was unassigned')
+    assert.equal(r.schemaSuggestion, null, 'schemaSuggestion stays null when legacy schema role was unassigned')
+    return async (method) => (method === 'prepareExit' ? false : null)
+  })
+  live = fallbackApp
+  assert.equal((await fallbackApp.call('archive', {}) as any).recovery, false)
+  fallbackApp.close()
+  live = undefined
 })
