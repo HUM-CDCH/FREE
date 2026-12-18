@@ -24,6 +24,7 @@ export const IPC_ERROR_CODES = new Set([
   'project_busy', 'unknown_project', 'invalid_pdf', 'invalid_pdf_size', 'unknown_schema', 'invalid_source',
   'review_changed', 'unknown_extraction', 'unreviewed_values', 'extraction_not_drained', 'terminal_extraction', 'invalid_edit',
   'control_conflict', 'selection_invalid', 'selection_pending', 'parsed_document_unavailable',
+  'invalid_command', 'invalid_budget', 'invalid_answer', 'reader_failed', 'stale_source', 'source_incomplete',
   'invalid_batch_selection', 'document_busy', 'unknown_batch', 'unknown_ingestion',
 ])
 

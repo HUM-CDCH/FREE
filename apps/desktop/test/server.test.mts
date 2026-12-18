@@ -37,6 +37,17 @@ test('extractTopLevelRequestId reads top-level positive safe integer id while ig
   assert.equal(extractTopLevelRequestId(encode('not json')), null)
 })
 
+test('replyRpc forwards extraction failures without exposing provider diagnostics', async () => {
+  const output = new PassThrough()
+  const codes = ['invalid_command', 'invalid_budget', 'invalid_answer', 'reader_failed', 'stale_source', 'source_incomplete']
+  for (const [i, code] of codes.entries()) {
+    await replyRpc(async () => { throw Error(code) }, output, i + 1, 'resume', {})
+  }
+  await replyRpc(async () => { throw Error('invalid_budget: private provider detail') }, output, 99, 'resume', {})
+  output.end()
+  assert.deepEqual(readReplies(output).map(item => item.error), [...codes, 'operation_failed'])
+})
+
 test('replyRpc forwards schema_too_large and request_too_large while masking unknown errors', async () => {
   assert.equal(IPC_ERROR_CODES.has('schema_too_large'), true)
   assert.equal(IPC_ERROR_CODES.has('request_too_large'), true)
