@@ -1,19 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { EvidenceLink } from 'extraction/durable-types'
+import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react'
 import type { ParsedDocument } from 'extraction/parsed-document'
 import type { ExtractionAttempt } from '../../studio/shared/extraction.contract'
 import { createCellDrafts, type CellDrafts } from '../../studio/src/cellDrafts'
 import { useDurableApi, type DurableResultsFlushHandle } from '../../studio/src/durableApi'
-import type { DurableReviewProgress, PinnedExtractionSource } from '../../studio/src/durableExtractionApi'
 import { createDurableReader, useKeyedController, type DurableReader } from '../../studio/src/durableReader'
 import { DurableResults } from '../../studio/src/DurableResults'
-import type { SavedCorrectionLink, SavedReviewCut } from '../../studio/src/durableReviewLinks'
-import type { CompareOpenRequest } from '../../studio/src/ExtractionCompareView'
-import type { ProposedChange } from '../../studio/src/ProposedValueChange'
-import type { MenuItem } from '../../studio/src/ResultsMenu'
 import type { CurrentResultSchema } from '../../studio/src/resultSchema'
-import type { DisplayedCutInfo } from '../../studio/src/useRailReview'
-import type { SelectionChannel } from '../../studio/src/selectionChannel'
 import { jobStatus, type DesktopJobSummary } from './session.ts'
 
 export type ReviewFlushHandle = DurableResultsFlushHandle
@@ -26,12 +18,8 @@ export type DisplayedSnapshot = {
 
 export type { DisplayedCutInfo } from '../../studio/src/useRailReview'
 
-export type ProposedCorrections = {
-  key: number
-  extractionId: string
-  snapshotVersion?: number
-  changes: ReadonlyMap<string, ProposedChange>
-}
+type ResultsProps = ComponentProps<typeof DurableResults>
+export type ProposedCorrections = NonNullable<ResultsProps['proposed']>
 
 export function jobToExtractionAttempt(job: DesktopJobSummary): ExtractionAttempt {
   const status = jobStatus(job)
@@ -52,46 +40,28 @@ export function jobToExtractionAttempt(job: DesktopJobSummary): ExtractionAttemp
   } as ExtractionAttempt
 }
 
-type Props = {
+type Props = Pick<ResultsProps,
+  | 'initialCut' | 'documentRevisionId' | 'onSchema' | 'controlled' | 'readOnly' | 'locked'
+  | 'headerSlot' | 'historySlot' | 'historyShown' | 'menuItems' | 'selection' | 'proposed'
+  | 'nextReview' | 'extractionSchemaId' | 'onPinnedDocument' | 'onReviewProgress'
+  | 'onShowResults' | 'onShowHistory' | 'onOpenLatest' | 'onValueHistory' | 'onCompare'
+  | 'onOpenSavedCorrection' | 'onDisplayedCut' | 'onRegisterFlush'
+> & {
   job: DesktopJobSummary
   projectId?: string
   /** Shared keyed reader lifted by Inspector; created internally when omitted (e.g. standalone tests). */
   reader?: DurableReader | null
   /** Shared cell drafts map; created internally when omitted. */
   drafts?: CellDrafts
-  initialCut?: SavedReviewCut | null
   /** Explicit mount nonce bumped only when the host navigates to a new cut/live target (not when Results clears its own cut). */
   cutNonce?: number
   parsedDocument?: ParsedDocument | null
-  documentRevisionId?: string
   currentSchema?: CurrentResultSchema | null
-  onSchema?: () => void
-  controlled?: boolean
-  readOnly?: boolean
-  locked?: boolean
   visible?: boolean
   refreshKey?: number
-  headerSlot?: HTMLElement | null
-  historySlot?: HTMLElement | null
-  historyShown?: boolean
   controls?: ReactNode
-  menuItems?: readonly MenuItem[]
-  selection: SelectionChannel
-  proposed?: ProposedCorrections | null
-  nextReview?: { name: string; open: () => void } | null
-  extractionSchemaId?: string | null
-  onEvidence?: (anchorId: string, occurrenceIds?: readonly string[], link?: EvidenceLink) => void
-  onPinnedDocument?: (id: string, source: PinnedExtractionSource | null) => void
-  onReviewProgress?: (progress: DurableReviewProgress | null) => void
-  onFinalize?: () => void
-  onShowResults?: () => void
-  onShowHistory?: () => void
-  onOpenLatest?: (() => void) | null
-  onValueHistory?: (extractionId: string, valueId: string, name: string) => void
-  onCompare?: (request: CompareOpenRequest) => void
-  onOpenSavedCorrection?: (correction: SavedCorrectionLink) => void
-  onDisplayedCut?: (displayed: DisplayedCutInfo | null) => void
-  onRegisterFlush?: (handle: ReviewFlushHandle | null) => void
+  onEvidence?: ResultsProps['onEvidence']
+  onFinalize?: ResultsProps['onReviewFinalized']
 }
 
 const noopEvidence = () => {}
@@ -111,33 +81,12 @@ export default function Review({
   parsedDocument = null,
   documentRevisionId,
   currentSchema = null,
-  onSchema,
-  controlled = true,
-  readOnly = false,
-  locked = false,
   visible = true,
   refreshKey = 0,
-  headerSlot = null,
-  historySlot = null,
-  historyShown = false,
   controls = null,
-  menuItems,
-  selection,
-  proposed = null,
-  nextReview = null,
-  extractionSchemaId = null,
   onEvidence = noopEvidence,
-  onPinnedDocument,
-  onReviewProgress,
   onFinalize,
-  onShowResults,
-  onShowHistory,
-  onOpenLatest = null,
-  onValueHistory,
-  onCompare,
-  onOpenSavedCorrection,
-  onDisplayedCut,
-  onRegisterFlush,
+  ...results
 }: Props) {
   const api = useDurableApi()
   const attempt = useMemo(() => jobToExtractionAttempt(job), [job])
@@ -175,6 +124,7 @@ export default function Review({
       {controls}
       <div className="min-h-0 flex-1">
         <DurableResults
+          {...results}
           key={cutKey}
           attempt={attempt}
           reader={effectiveReader}
@@ -183,33 +133,11 @@ export default function Review({
           document={parsedDocument}
           documentRevisionId={documentRevisionId ?? job.inputs.sourceRevisionId}
           currentSchema={currentSchema}
-          onSchema={onSchema}
-          controlled={controlled}
           sourceDocumentName={job.inputs.sourceName}
           onEvidence={onEvidence}
-          readOnly={readOnly}
-          locked={locked}
-          onRegisterFlush={onRegisterFlush}
-          onOpenSavedCorrection={onOpenSavedCorrection}
-          selection={selection}
-          menuItems={menuItems}
-          onPinnedDocument={onPinnedDocument}
-          onReviewProgress={onReviewProgress}
           onReviewFinalized={onFinalize}
           railOpen={visible}
-          historySlot={historySlot}
-          headerSlot={headerSlot}
-          historyShown={historyShown}
-          onShowResults={onShowResults}
-          onShowHistory={onShowHistory}
-          onOpenLatest={onOpenLatest}
-          onValueHistory={onValueHistory}
-          onCompare={onCompare}
           projectContextId={projectId}
-          extractionSchemaId={extractionSchemaId}
-          nextReview={nextReview}
-          proposed={proposed}
-          onDisplayedCut={onDisplayedCut}
         />
       </div>
     </div>

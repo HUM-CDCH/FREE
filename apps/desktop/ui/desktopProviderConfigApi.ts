@@ -6,12 +6,9 @@ import type { ExtractionModelListing } from '../../studio/shared/extraction.cont
 import {
   apiBaseIssue,
   PROVIDER_KINDS,
-  type DeploymentModels,
-  type IngestionModelListing,
   type ModelConfig,
   type ModelConnection,
   type ProbeResult,
-  type ProviderDescriptor,
   type ProviderKind,
 } from '../../studio/shared/modelConfig.contract'
 import {
@@ -20,7 +17,6 @@ import {
   type ProviderConfigApplyKey,
   type ProviderConfigApplyResult,
   type ProviderConfigExtractionRoutes,
-  type ProviderConfigKeyState,
   type ProviderConfigLoadResult,
 } from '../../studio/src/providerConfigApi'
 import { Button, Pill } from '../../studio/src/ui'
@@ -44,19 +40,10 @@ export { isLoopbackHttpUrl }
 
 export type ClaudeCodeStatusState = 'authenticated' | 'unauthenticated' | 'not_installed' | 'error'
 
-export type DesktopProviderConfigLoadIpc = {
-  config: ModelConfig
-  providers: ProviderDescriptor[]
-  deployment: DeploymentModels
-  extractionListing: ExtractionModelListing | null
-  ingestionListing: IngestionModelListing | null
-  keyStates: Record<string, ProviderConfigKeyState>
-  keychainAvailable?: boolean
+export type DesktopProviderConfigLoadIpc = Omit<ProviderConfigLoadResult, 'ocrModel' | 'pendingKeyRemovals'> & {
   ocrModel?: OcrModel | null
   codexRuntime?: CodexRuntimeSnapshot | null
   claudeCodeStatus?: { state: ClaudeCodeStatusState } | null
-  extractionRoutes?: ProviderConfigExtractionRoutes
-  configRevision?: number
 }
 
 export type ProviderDestinationChange = {

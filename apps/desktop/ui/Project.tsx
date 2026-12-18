@@ -1,8 +1,8 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BATCH_EXTRACTION_SELECTION_LIMIT, type BatchExtraction } from '../../studio/shared/batchExtraction.contract'
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react'
+import { BATCH_EXTRACTION_SELECTION_LIMIT } from '../../studio/shared/batchExtraction.contract'
 import { isLiveIngestion, type SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
 import { parsingSummary, useNow } from '../../studio/src/projectContexts/ingestionEstimate'
-import { BatchApiContext, type BatchActionConfirmation } from '../../studio/src/batchApi'
+import { BatchApiContext } from '../../studio/src/batchApi'
 import { DurableApiContext } from '../../studio/src/durableApi'
 import { ProjectApiContext } from '../../studio/src/projectApi'
 import ProjectSpreadsheetPanel from '../../studio/src/projectContexts/ProjectSpreadsheetPanel'
@@ -71,7 +71,9 @@ export function shouldApplyCreatedTemplate(options: {
   )
 }
 
-type Props = {
+type Props = Pick<ComponentProps<typeof BatchExtractionsPanel>,
+  'onConfirmBatchAction' | 'onResumeBatch' | 'canResumeBatch'
+> & {
   data: DesktopWorkspaceState
   projectId: string
   /** Stable `document.id` of the most recently active tab in this project. */
@@ -98,9 +100,6 @@ type Props = {
   /** Routed Project tab & batch subview (sources / schemas / extractions / members / grid / compare). */
   resource?: ProjectResource
   onNavigate?: (next: NavigableRoute, replace?: boolean) => void
-  onConfirmBatchAction?: (action: BatchActionConfirmation) => Promise<boolean>
-  onResumeBatch?: (batch: BatchExtraction) => Promise<void>
-  canResumeBatch?: (batch: BatchExtraction) => boolean
   ingestions?: readonly SourceIngestion[]
   onRetryIngestion?: (workflowId: string) => Promise<void>
   onDismissIngestion?: (workflowId: string) => Promise<void>
