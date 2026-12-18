@@ -1,15 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import type { EvidenceLink } from 'extraction/durable-types'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-document'
-import DocumentMarkdown from '../../studio/src/DocumentMarkdown'
 import DocumentPane from '../../studio/src/DocumentPane'
-import { markValueId } from '../../studio/src/durableRailModel'
-import { useHighlights } from '../../studio/src/highlightMachine'
-import { MarkdownText, MarkdownView } from '../../studio/src/MarkdownView'
-import { scrollWithinPane } from '../../studio/src/scrollWithinPane'
+import type { SourceEvidenceLink } from '../../studio/src/evidenceNavigation'
+import { MarkdownText } from '../../studio/src/MarkdownView'
+import { useDocumentEvidence } from '../../studio/src/useDocumentEvidence'
 import type { SelectionChannel } from '../../studio/src/selectionChannel'
 import { Button } from '../../studio/src/ui'
-import { useEvidenceOverlays } from '../../studio/src/useEvidenceOverlays'
 import { usePdfViewer } from '../../studio/src/usePdfViewer'
 import 'pdfjs-dist/web/pdf_viewer.css'
 import '../../studio/src/pdf-viewer.css'
@@ -18,7 +14,7 @@ import { call, readPdf } from './native.ts'
 export type EvidenceJumpRequest = {
   seq: number
   anchor: ParsedEvidenceAnchor
-  link?: EvidenceLink & { targetSpans?: readonly { segment: string; start: number; end: number }[] }
+  link?: SourceEvidenceLink
   /** True when initiated from ExtractionCompareView (keeps text anchors inside Markdown when possible). */
   compare?: boolean
   /** Target source revision ID; PDF jumps wait until this revision's PDF viewer is loaded and ready. */
@@ -67,21 +63,7 @@ function LocalMarkdownFallback({ id, page, pageCount }: { id: string; page: numb
   </>
 }
 
-/**
- * Picks the target value/part/correction key when a PDF or Markdown mark supports several values,
- * matching Studio's `selectMark` priority (active selection > sibling part > correction > first key).
- */
-export function selectEvidenceMarkKey(keys: readonly string[], selected: string | null | undefined): string | null {
-  const value = selected ? markValueId(selected) : null
-  if (selected && keys.includes(selected)) return selected
-  if (value) {
-    const part = keys.find(each => each.startsWith(`${value}#[`))
-    if (part) return part
-    const correction = keys.find(each => each === `${value}#correction`)
-    if (correction) return correction
-  }
-  return keys[0] ?? null
-}
+export { selectEvidenceMarkKey } from '../../studio/src/useDocumentEvidence'
 
 export type PdfProps = {
   id: string
@@ -116,52 +98,17 @@ export default function Pdf({
     annotations: true,
   }), [id])
   const reader = usePdfViewer(source)
-  const { containerRef, pdfViewer, loadState, currentPage } = reader
-
-  const selectedMark = useSyncExternalStore(selection.subscribe, () => selection.snapshot().marks?.selected ?? null)
-  const { marksShown, toggle } = useHighlights(selectedMark)
+  const { pdfViewer, loadState, currentPage } = reader
   const [documentView, setDocumentView] = useState<'pdf' | 'markdown'>('pdf')
   const [compareFocusAnchorId, setCompareFocusAnchorId] = useState<string | null>(null)
 
-  const evidenceOverviewRef = useRef<HTMLDivElement>(null)
-  const markdownContainerRef = useRef<HTMLDivElement>(null)
-  const markdownOverviewRef = useRef<HTMLDivElement>(null)
-
-  const selectMark = useCallback((keys: string[], element?: HTMLElement) => {
-    const published = selection.snapshot().marks
-    if (!published || (extractionId && published.extractionId !== extractionId)) return
-    const key = selectEvidenceMarkKey(keys, published.selected)
-    if (!key) return
-    onSelectMark?.()
-    const occurrenceId = element?.dataset.occurrenceId
-    const anchorId = element?.dataset.evidenceAnchorId ?? element?.dataset.valueAnchorId
-    const textSpans = element?.dataset.textSpans
-    selection.select(
-      key,
-      false,
-      published.extractionId,
-      keys,
-      (occurrenceId || anchorId || textSpans)
-        ? {
-            ...(occurrenceId ? { occurrenceId } : {}),
-            ...(anchorId ? { anchorId } : {}),
-            ...(textSpans ? { textSpans } : {}),
-          }
-        : undefined,
-    )
-  }, [selection, extractionId, onSelectMark])
-
-  const selectPdfEvidence = useEvidenceOverlays({
-    containerRef,
-    viewer: pdfViewer,
-    parsedDocument,
-    markdown,
-    extractionId,
-    selection,
-    onSelect: selectMark,
-    active: railOpen && resultsActive,
-    marksShown,
-    overviewRef: evidenceOverviewRef,
+  const { pane, selectPdfEvidence, selectMarkdownEvidence } = useDocumentEvidence({
+    reader, parsedDocument, markdown, extractionId, selection, onSelectMark, historicalBanner,
+    documentView, onView: setDocumentView, active: railOpen && resultsActive,
+    compareFocusAnchorId: railOpen && compareActive ? compareFocusAnchorId : null,
+    fallback: loadState.status === 'ready' && (
+      <LocalMarkdownFallback id={id} page={currentPage} pageCount={loadState.pageCount} />
+    ),
   })
 
   useEffect(() => {
@@ -185,57 +132,11 @@ export default function Pdf({
         setCompareFocusAnchorId(anchor.anchor_id)
         return
       }
-      setCompareFocusAnchorId(null)
-      if (documentView === 'markdown') {
-        setDocumentView('pdf')
-        return
-      }
-      const readiness = canHandlePdfEvidenceJump({
-        request: evidenceRequest,
-        displayedId: id,
-        documentView,
-        hasViewer: pdfViewer !== null,
-        loadStatus: loadState.status,
-      })
-      if (readiness === 'wait') return
+    } else if (selectMarkdownEvidence(anchor, link)) {
       lastHandledSeqRef.current = evidenceRequest.seq
-      if (readiness === 'execute') selectPdfEvidence(anchor, link)
       return
     }
     setCompareFocusAnchorId(null)
-    const container = markdownContainerRef.current
-    if (documentView === 'markdown' && parsedDocument && markdown !== null && container) {
-      const byAnchor = [...container.querySelectorAll<HTMLElement>('[data-evidence-anchor-id]')]
-        .filter(element => element.dataset.evidenceAnchorId === anchor.anchor_id)
-      const targetSpanKeys = link?.targetSpans?.map(span => `${span.segment}:${span.start}:${span.end}`) ?? []
-      const candidates = byAnchor.length || !targetSpanKeys.length
-        ? byAnchor
-        : [...container.querySelectorAll<HTMLElement>('[data-evidence-anchor-id][data-text-spans]')]
-      const path = link ? JSON.stringify(link.resultPath) : null
-      const keys = new Set(
-        path
-          ? selection.snapshot().marks?.savedLinks
-              .filter(saved =>
-                (saved.link.evidenceAnchorId === anchor.anchor_id || (targetSpanKeys.length > 0 && saved.link.resultPath))
-                && JSON.stringify(saved.link.resultPath) === path)
-              .map(saved => saved.key)
-          : [],
-      )
-      const byKey = candidates.filter(element =>
-        (JSON.parse(element.dataset.hoverKeys ?? '[]') as string[]).some(key => keys.has(key)),
-      )
-      const matched = (targetSpanKeys.length > 0
-        ? byKey.find(element => {
-            const spans = element.dataset.textSpans ? JSON.parse(element.dataset.textSpans) as string[] : []
-            return targetSpanKeys.some(span => spans.includes(span))
-          })
-        : undefined) ?? byKey[0] ?? candidates[0]
-      if (matched) {
-        lastHandledSeqRef.current = evidenceRequest.seq
-        scrollWithinPane(container, matched)
-        return
-      }
-    }
     if (documentView === 'markdown') {
       setDocumentView('pdf')
       return
@@ -250,49 +151,7 @@ export default function Pdf({
     if (readiness === 'wait') return
     lastHandledSeqRef.current = evidenceRequest.seq
     if (readiness === 'execute') selectPdfEvidence(anchor, link)
-  }, [evidenceRequest, id, documentView, parsedDocument, markdown, pdfViewer, loadState.status, selection, selectPdfEvidence])
+  }, [evidenceRequest, id, documentView, parsedDocument, markdown, pdfViewer, loadState.status, selectMarkdownEvidence, selectPdfEvidence])
 
-  const hasStructuredMarkdown = parsedDocument !== null && markdown !== null
-
-  return (
-    <DocumentPane
-      className="max-[860px]:mr-[46px]"
-      reader={reader}
-      marksShown={marksShown}
-      onToggleMarks={toggle}
-      overlay={<div ref={evidenceOverviewRef} className="evidence-overview" aria-hidden="true" />}
-      onView={setDocumentView}
-      markdown={documentView === 'markdown' && (
-        hasStructuredMarkdown ? (
-          <>
-            <MarkdownView ref={markdownContainerRef} marksShown={marksShown}>
-              {historicalBanner && (
-                <p role="status" className="mb-3 rounded-control border border-line bg-surface-muted px-3 py-1.5 text-compact text-ink-muted">
-                  {historicalBanner}
-                </p>
-              )}
-              <DocumentMarkdown
-                markdown={markdown}
-                document={parsedDocument}
-                selection={selection}
-                extractionId={extractionId}
-                active={railOpen && resultsActive}
-                marksShown={marksShown}
-                compareFocusAnchorId={railOpen && compareActive ? compareFocusAnchorId : null}
-                onSelect={selectMark}
-                overviewRef={markdownOverviewRef}
-              />
-            </MarkdownView>
-            <div ref={markdownOverviewRef} className="evidence-overview" style={{ zIndex: 11 }} aria-hidden="true" />
-          </>
-        ) : (
-          <MarkdownView key={currentPage} marksShown={marksShown}>
-            {loadState.status === 'ready' && (
-              <LocalMarkdownFallback id={id} page={currentPage} pageCount={loadState.pageCount} />
-            )}
-          </MarkdownView>
-        )
-      )}
-    />
-  )
+  return <DocumentPane {...pane} />
 }

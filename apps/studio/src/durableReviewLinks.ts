@@ -1,5 +1,14 @@
 import {browserStudioPath} from './studioUrl'
 
+/** Opening the next document keeps review progress on the trial or batch that owns it. */
+export function reviewDocumentRoute(
+  projectContextId: string,
+  target: { sourceDocumentId: string; extractionId: string; batchExtractionId: string | null },
+) {
+  const { sourceDocumentId, extractionId, batchExtractionId } = target
+  return { kind: 'document' as const, projectContextId, sourceDocumentId, extractionId, fromBatchExtractionId: batchExtractionId ?? undefined }
+}
+
 export type SavedCorrectionLink={extractionId:string;valueId:string;snapshotVersion:number;feedbackVersion:number}
 
 /** A historical review link selects both immutable result and decision cuts. */

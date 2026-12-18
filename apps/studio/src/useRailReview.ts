@@ -1,0 +1,194 @@
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { EvidenceLink } from 'extraction/durable-types'
+import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-document'
+import type { SchemaEditorController } from './currentSchemaRevision'
+import type { SavedReviewCut } from './durableReviewLinks'
+import type { CompareOpenRequest } from './ExtractionCompareView'
+import type { RailView } from './RailLayout'
+import { useResultCorrections } from './useResultCorrections'
+import type { SchemaChat } from './useSchemaChat'
+
+export type DisplayedCutInfo = SavedReviewCut & {
+  extractionId: string
+  readOnly: boolean
+  historical?: boolean
+}
+
+/**
+ * Resolves the historical review cut currently displayed by Results for History & Compare.
+ * Once Results reports its live cut (`historical === false`, e.g. after "Show the latest results"),
+ * returns `null` rather than keeping an earlier `initialCut`.
+ */
+export function resolveShownCut(
+  activeDisplayedCut: DisplayedCutInfo | null,
+  activeInitialCut: SavedReviewCut | null,
+): SavedReviewCut | null {
+  if (activeDisplayedCut) {
+    const isHistorical = activeDisplayedCut.historical ?? activeDisplayedCut.readOnly
+    return isHistorical
+      ? {
+          snapshotVersion: activeDisplayedCut.snapshotVersion,
+          feedbackVersion: activeDisplayedCut.feedbackVersion,
+        }
+      : null
+  }
+  return activeInitialCut
+}
+
+/** Corrections always target the cut that Results is displaying. An unresolved link
+ * remains read-only, even if the latest page is already in memory. */
+export function useDisplayedReview({
+  extractionId, initialCut, readOnly, nonce = 0, onLive,
+}: {
+  extractionId: string | null
+  initialCut: SavedReviewCut | null
+  readOnly: boolean
+  nonce?: number
+  onLive?: (cut: DisplayedCutInfo) => void
+}) {
+  const routeCutKey = initialCut ? `${initialCut.snapshotVersion}:${initialCut.feedbackVersion}` : 'live'
+  const cutKey = `${extractionId ?? ''}:${routeCutKey}:${nonce}`
+  const [displayedCut, setDisplayedCut] = useState<(DisplayedCutInfo & { cutKey: string }) | null>(null)
+  const current = useRef({ cutKey, onLive })
+  useLayoutEffect(() => { current.current = { cutKey, onLive } }, [cutKey, onLive])
+  const handleDisplayedCut = useCallback((next: DisplayedCutInfo | null) => {
+    if (current.current.cutKey !== cutKey || (next && next.extractionId !== extractionId)) return
+    setDisplayedCut(next ? { ...next, cutKey } : null)
+    if (routeCutKey !== 'live' && next?.historical === false && next.extractionId === extractionId) {
+      current.current.onLive?.(next)
+    }
+  }, [cutKey, routeCutKey, extractionId])
+  const activeDisplayedCut = displayedCut?.cutKey === cutKey && displayedCut.extractionId === extractionId
+    ? displayedCut : null
+  const awaitingLinkedCut = initialCut !== null && activeDisplayedCut === null
+  const localHistoricalCutReadOnly = !readOnly && (Boolean(activeDisplayedCut?.readOnly) || awaitingLinkedCut)
+  const shownCut = useMemo(() => resolveShownCut(activeDisplayedCut, initialCut), [activeDisplayedCut, initialCut])
+  return {
+    activeDisplayedCut, handleDisplayedCut, routeCutKey, shownCut, localHistoricalCutReadOnly,
+    shownReadOnly: readOnly || localHistoricalCutReadOnly,
+  }
+}
+
+/** Keep the comparison mounted across a collapse and return to the view and
+ * extraction that opened it. A different document starts with a fresh comparison. */
+export function useRailCompare({
+  sourceDocumentId, extractionId, view, onView, onRequest, onDismiss,
+}: {
+  sourceDocumentId: string | null
+  extractionId?: string
+  view: RailView
+  onView: (view: RailView, extractionId?: string) => void
+  onRequest?: (request: CompareOpenRequest) => void
+  onDismiss?: () => void
+}) {
+  const [compareRequest, setCompareRequest] = useState<CompareOpenRequest | null>(null)
+  const [compareReturnView, setCompareReturnView] = useState<Exclude<RailView, 'compare'>>(extractionId ? 'results' : 'chat')
+  const [returnId, setReturnId] = useState<string>()
+  const [compareMounted, setCompareMounted] = useState(view === 'compare')
+  const [previous, setPrevious] = useState({ sourceDocumentId, view })
+  const changedDocument = previous.sourceDocumentId !== sourceDocumentId
+  if (changedDocument || view !== previous.view) {
+    setPrevious({ sourceDocumentId, view })
+    if (changedDocument) {
+      setCompareRequest(null)
+      setCompareMounted(view === 'compare')
+      setCompareReturnView(extractionId ? 'results' : 'chat')
+      setReturnId(undefined)
+    } else if (view === 'compare' && previous.view !== 'compare') {
+      setCompareReturnView(previous.view)
+      setCompareMounted(true)
+    }
+  }
+  const openCompare = useCallback((request: CompareOpenRequest) => {
+    if (view !== 'compare') {
+      setCompareReturnView(view)
+      setReturnId(extractionId)
+    }
+    setCompareMounted(true)
+    if (onRequest) onRequest(request)
+    else setCompareRequest(request)
+    onView('compare')
+  }, [extractionId, view, onView, onRequest])
+  const closeCompare = useCallback(() => {
+    setCompareMounted(false)
+    onDismiss?.()
+    if (compareReturnView === 'results') onView('results', returnId ?? extractionId)
+    else onView(compareReturnView)
+  }, [onDismiss, onView, compareReturnView, returnId, extractionId])
+
+  return {
+    compareMounted: view === 'compare' || compareMounted, setCompareMounted,
+    compareRequest, setCompareRequest, compareReturnView, openCompare, closeCompare, changedDocument,
+  }
+}
+
+export function useRailViewChange(
+  schema: SchemaEditorController,
+  onViewChange: (view: RailView, targetJobId?: string) => void,
+) {
+  return useCallback((nextView: RailView, targetJobId?: string) => {
+    if (nextView !== 'schema') {
+      const current = schema.snapshot()
+      if (current.historicalPreview !== null || current.previewingRevisionId !== null) schema.closeHistoricalPreview()
+    }
+    if (targetJobId === undefined) onViewChange(nextView)
+    else onViewChange(nextView, targetJobId)
+  }, [onViewChange, schema])
+}
+
+/** A change that does not fit the template becomes a template proposal (ADR 0037).
+ * Keep any one-time model pin with the request, even across a render of the conversation. */
+export function useRailCorrections({
+  chat, view, onView, ...options
+}: Pick<Parameters<typeof useResultCorrections>[0], 'target' | 'document' | 'onSaved' | 'transport'> & {
+  chat: SchemaChat
+  view: RailView
+  onView: (view: RailView) => void
+}) {
+  const proposeTemplateChange = useRef(chat.proposeTemplateChange)
+  useEffect(() => { proposeTemplateChange.current = chat.proposeTemplateChange })
+  const corrections = useResultCorrections({
+    ...options,
+    say: chat.appendMessage,
+    onTemplateChange: useCallback((...args) => { void proposeTemplateChange.current(...args) }, []),
+  })
+  // The changes the chat proposes show on their values in Results, as a template change shows in the Template view;
+  // a new proposal opens Results unless it is already shown.
+  const pendingCorrections = corrections.pending
+  const proposed = useMemo(() => pendingCorrections && {
+    key: pendingCorrections.request,
+    extractionId: pendingCorrections.proposal.extractionId,
+    snapshotVersion: pendingCorrections.proposal.snapshotVersion,
+    changes: new Map(pendingCorrections.proposal.corrections.map((correction) => [correction.valueId, correction] as const)),
+  }, [pendingCorrections])
+  const proposalRequest = pendingCorrections?.request ?? null
+  const showProposal = useEffectEvent(() => { if (view !== 'results') onView('results') })
+  useEffect(() => { if (proposalRequest !== null) showProposal() }, [proposalRequest])
+  return { corrections, proposed }
+}
+
+// A collapsed rail moves nothing on the document. Reopening follows the selected value again.
+export function useSelectEvidence(
+  open: boolean,
+  parsedDocument: ParsedDocument | null | undefined,
+  onSelectEvidence?: (anchor: ParsedEvidenceAnchor, link?: EvidenceLink) => void,
+) {
+  return useCallback((anchorId: string, occurrenceIds?: readonly string[], link?: EvidenceLink) => {
+    if (!open || !onSelectEvidence) return
+    const anchor = parsedDocument?.evidence_index.anchors.find(each => each.anchor_id === anchorId)
+    if (!anchor) return
+    if (!occurrenceIds) {
+      onSelectEvidence(anchor, link)
+    } else if (anchor.kind === 'text') {
+      onSelectEvidence(
+        { ...anchor, producer_observations: anchor.producer_observations.filter(occ => occurrenceIds.includes(occ.occurrence_id)) },
+        link,
+      )
+    } else {
+      onSelectEvidence(
+        { ...anchor, producer_observations: anchor.producer_observations.filter(occ => occurrenceIds.includes(occ.occurrence_id)) },
+        link,
+      )
+    }
+  }, [open, parsedDocument, onSelectEvidence])
+}

@@ -380,6 +380,17 @@ describe('the approval and the trial on more documents (ADR 0041)', () => {
     )
   }
 
+  it('uses the native picker for the same guided trial without creating a web file input', () => {
+    const pickDocuments = vi.fn()
+    const shown = { ...project(), pickDocuments }
+    renderChat({ schema: schemaWithSavedRevision(), recordScope: { value: 'records', onChange: vi.fn() }, project: shown })
+    fireEvent.click(screen.getByRole('button', { name: /No, try it on more documents/ }))
+    expect(screen.queryByTestId('chat-upload')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /Upload documents/ }))
+    expect(pickDocuments).toHaveBeenCalledExactlyOnceWith()
+    expect(shown.addDocuments).not.toHaveBeenCalled()
+  })
+
   it('asks whether the template is good for batch extraction; no tries it on more documents, uploaded or ticked, then asks again', () => {
     const shown = project()
     renderChat({ schema: schemaWithSavedRevision(), recordScope: { value: 'records', onChange: vi.fn() }, project: shown })

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { BatchExtraction } from '../shared/batchExtraction.contract'
-import { useBatchApi } from './batchApi'
+import { useBatchApi, type BatchApi, type ProjectExtractionsResponse } from './batchApi'
 import type { ProjectGuideInput } from './chatGuide'
 import { projectLatest } from './projectContexts/batchExtractions'
 import type { ProjectContextActivitySummary } from './projectContexts/transport'
@@ -21,22 +21,37 @@ export function useProjectBatches(
   summary: ProjectContextActivitySummary | null,
   refreshSummary?: () => void,
 ): { batches: readonly BatchExtraction[] | null; latest: ProjectGuideInput['latest'] } {
-  const batchApi = useBatchApi()
-  const [state, setState] = useState<{ projectContextId: string; batches: BatchExtraction[]; latest: ProjectGuideInput['latest'] } | null>(null)
+  const read = useProjectExtractions({
+    api: useBatchApi(), projectContextId, revision: summary, runningBatch: Boolean(summary?.runningBatch), refreshSummary,
+  })
+  return { batches: read?.batchExtractions ?? null, latest: read ? projectLatest(read) : null }
+}
+
+/** The native host supplies its IPC adapter explicitly. A missing adapter never
+ * falls back to HTTP. Results from a previous project cannot advance the guide. */
+export function useProjectExtractions({
+  api, projectContextId, revision, runningBatch, refreshSummary,
+}: {
+  api: Pick<BatchApi, 'listProjectExtractions'> | null
+  projectContextId: string | null
+  revision: ProjectContextActivitySummary | string | null
+  runningBatch: boolean
+  refreshSummary?: () => void
+}): ProjectExtractionsResponse | null {
+  const [state, setState] = useState<{ projectContextId: string; read: ProjectExtractionsResponse } | null>(null)
   const [tick, setTick] = useState(0)
 
   useEffect(() => {
-    if (!projectContextId) return
+    if (!api || !projectContextId) return
     const controller = new AbortController()
-    batchApi.listProjectExtractions(projectContextId, controller.signal)
-      .then((read) => { if (!controller.signal.aborted) setState({ projectContextId, batches: read.batchExtractions, latest: projectLatest(read) }) })
+    api.listProjectExtractions(projectContextId, controller.signal)
+      .then(read => { if (!controller.signal.aborted) setState({ projectContextId, read }) })
       .catch(() => {})
     return () => controller.abort()
-  }, [batchApi, projectContextId, summary, tick])
+  }, [api, projectContextId, revision, runningBatch, tick])
 
-  const read = projectContextId && state?.projectContextId === projectContextId ? state : null
-  const batches = read?.batches ?? null
-  const active = Boolean(summary?.runningBatch) || Boolean(batches?.some(running))
+  const read = api && projectContextId && state?.projectContextId === projectContextId ? state.read : null
+  const active = Boolean(api && projectContextId && (runningBatch || read?.batchExtractions.some(running)))
   const refresh = useRef(refreshSummary)
   useEffect(() => { refresh.current = refreshSummary })
   useEffect(() => {
@@ -51,5 +66,5 @@ export function useProjectBatches(
       refresh.current?.()
     }
   }, [active])
-  return { batches, latest: read?.latest ?? null }
+  return read
 }

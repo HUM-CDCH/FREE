@@ -12,7 +12,7 @@ import { ChatStep } from '../../studio/src/ChatStep'
 import { DurableApiProvider } from '../../studio/src/DurableApiProvider'
 import type { PinnedExtractionSource } from '../../studio/src/durableExtractionApi'
 import type { ReviewEvidenceLink } from '../../studio/src/durableRailModel'
-import type { SavedReviewCut } from '../../studio/src/durableReviewLinks'
+import { reviewDocumentRoute, type SavedReviewCut } from '../../studio/src/durableReviewLinks'
 import type { CompareEvidenceContext } from '../../studio/src/ExtractionCompareView'
 import { ProjectApiProvider } from '../../studio/src/ProjectApiProvider'
 import { ProviderConfigApiProvider } from '../../studio/src/ProviderConfigApiProvider'
@@ -2673,10 +2673,10 @@ function Board({
           onPinRestartJob={pinnedId =>
             setPinnedRestartJob(pinnedId ? { documentId: source.documentId, jobId: pinnedId } : null)
           }
-          onOpenDocument={(docId, nextJobId) => {
-            setPanel(nextJobId ? 'results' : 'chat')
-            select(docId, nextJobId)
-          }}
+          onOpenDocument={target => onNavigate(reviewDocumentRoute(projectId, target), false, 'results')}
+          roundId={route.kind === 'document' ? route.fromBatchExtractionId : undefined}
+          pickDocuments={() => importFiles()}
+          uploading={ingestions.some(row => row.status === 'queued' || row.status === 'parsing')}
           onOpenProject={() => onNavigate({ kind: 'project', projectContextId: projectId, tab: 'sources' })}
           initialCompare={route.kind === 'document' ? (route.compare ?? null) : null}
           getNavLocation={readBoardLocation}

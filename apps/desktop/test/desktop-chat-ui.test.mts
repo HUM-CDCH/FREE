@@ -684,6 +684,25 @@ test('Inspector run availability keeps apply-run enabled during pending proposal
   assert.equal(guide.batches[0]!.trial, true)
   assert.equal(guide.batches[0]!.executionStatus, 'RUNNING')
   assert.equal(guide.batches[0]!.members[0]!.currentReview?.snapshotVersion, 1)
+  assert.equal(guide.batches[0]!.batchExtractionId, 'pilot-batch-1')
+  assert.equal(guide.latest.reviewed[0]!.batchExtractionId, 'pilot-batch-1')
+})
+
+test('the project guide uses the actual reviewed snapshot while the IPC list catches up', () => {
+  const entry = {
+    sourceDocumentId: DOC_ID, extractionId: 'extraction-7', schemaRevisionId: REV_1,
+    sourceRepresentationRevisionId: SRC_REV_1, batchExtractionId: null,
+    createdAt: '2026-12-17T10:00:00.000Z', completed: true, review: null,
+  }
+  const guide = buildDesktopProjectGuide({
+    projectId: PROJECT_ID, sources: [], jobs: [], schemas: [],
+    currentDocumentId: DOC_ID, shownJobId: entry.extractionId,
+    activePage: { finalized: true, snapshotVersion: 7, revision: 0 },
+    persisted: {
+      batchExtractions: [], latestExtractions: [entry], reviewedExtractions: [], newestExtractionIds: [entry.extractionId],
+    },
+  })
+  assert.deepEqual(guide.latest.reviewed[0]?.review, { snapshotVersion: 7, feedbackVersion: 0 })
 })
 
 test('Inspector revision resolution, post-approval Project batch action, and ApproveSchemaDialog seam render cleanly', () => {
@@ -2401,7 +2420,7 @@ test('Round 5 HIGH #2, #3, MEDIUM #5, #6, #10, #11, #12: executable restart guar
   assert.deepEqual(reviewCard?.options[0]?.target, {
     sourceDocumentId: 'doc-b',
     extractionId: 'job-trial-b',
-    batchExtractionId: 'job-trial-b',
+    batchExtractionId: trialJobB.inputs.batchId,
   })
 })
 

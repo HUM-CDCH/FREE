@@ -210,7 +210,11 @@ describe('RightRail Results', () => {
     expect(panel.lastElementChild).toBe(vi.mocked(DurableResults).mock.lastCall![0].historySlot)
     cleanup()
     renderRail({ view: 'results', extraction: { ...defaultController, attempt }, documentHistory })
-    expect(documentHistory).toHaveBeenLastCalledWith(false)
+    expect(documentHistory).toHaveBeenLastCalledWith(false, null)
+    act(() => results().onDisplayedCut?.({
+      extractionId: attempt.extractionId, snapshotVersion: 5, feedbackVersion: 0, readOnly: true, historical: true,
+    }))
+    expect(documentHistory).toHaveBeenLastCalledWith(false, { snapshotVersion: 5, feedbackVersion: 0 })
   })
 
   it('keeps the document History when no Extraction is shown, e.g. all read an earlier source text', () => {

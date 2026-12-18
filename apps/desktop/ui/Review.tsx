@@ -12,6 +12,7 @@ import type { CompareOpenRequest } from '../../studio/src/ExtractionCompareView'
 import type { ProposedChange } from '../../studio/src/ProposedValueChange'
 import type { MenuItem } from '../../studio/src/ResultsMenu'
 import type { CurrentResultSchema } from '../../studio/src/resultSchema'
+import type { DisplayedCutInfo } from '../../studio/src/useRailReview'
 import type { SelectionChannel } from '../../studio/src/selectionChannel'
 import { jobStatus, type DesktopJobSummary } from './session.ts'
 
@@ -23,13 +24,7 @@ export type DisplayedSnapshot = {
   failed: boolean
 }
 
-export type DisplayedCutInfo = {
-  extractionId: string
-  snapshotVersion: number
-  feedbackVersion: number
-  readOnly: boolean
-  historical?: boolean
-}
+export type { DisplayedCutInfo } from '../../studio/src/useRailReview'
 
 export type ProposedCorrections = {
   key: number

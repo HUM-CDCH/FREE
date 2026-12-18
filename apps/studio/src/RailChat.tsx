@@ -51,6 +51,8 @@ export type RailChatProps = {
     id?: string
     /** Adds PDFs to the project, where the workspace can: the upload of the trial on more documents. */
     addDocuments?: (files: readonly File[]) => void
+    /** A native picker keeps document bytes and paths outside the browser's file input. */
+    pickDocuments?: () => void
   } | null
   /** The chat's corrections of the result Results shows (ADR 0035), where the workspace has one to correct. */
   corrections?: ResultCorrections | null
@@ -189,7 +191,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     templateReady,
     resultsReady: resultsReady !== null && resultsReady === latest?.extractionId,
     dismissed,
-    project: project ? { ...project.guide, moreDocuments: more.value, canUpload: !!project.addDocuments } : null,
+    project: project ? { ...project.guide, moreDocuments: more.value, canUpload: Boolean(project.addDocuments || project.pickDocuments) } : null,
     blocker,
     capabilities,
   }
@@ -385,7 +387,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
         else project?.start('pilot', ids)
       },
       'more-documents': () => setMore('adding'),
-      upload: () => fileInput?.click(),
+      upload: () => project?.pickDocuments ? project.pickDocuments() : fileInput?.click(),
       'skip-more': () => setMore('ask'),
       'save-corrections': () => {
         setDismissedCorrectionSend(null)
@@ -658,7 +660,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
         bar={shownCard || generate || undefined} composer={sayInCard ? null : composer} composerError={sayInCard ? undefined : composerError}>
         <ChatTranscript chat={chat} empty={preSchema ? PRE_SCHEMA_EMPTY : CONVERSATION_EMPTY} after={pendingAsk} readOnly={readOnly} />
       </ChatDrawer>
-      {project?.addDocuments && (
+      {project?.addDocuments && !project.pickDocuments && (
         <input ref={setFileInput} className="sr-only" type="file" tabIndex={-1} aria-hidden="true" accept=".pdf,application/pdf" multiple
           data-testid="chat-upload"
           onChange={(event) => {

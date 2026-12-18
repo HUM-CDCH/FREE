@@ -9,8 +9,7 @@ import { ResponseException } from 'pdfjs-dist'
 import { isEditableTarget, usePdfViewer } from './usePdfViewer'
 import DocumentPane from './DocumentPane'
 import RightRail from './RightRail'
-import DocumentHistory from './DocumentHistory'
-import ValueHistory from './ValueHistory'
+import { ReviewHistory } from './DocumentRail'
 import type { RailView } from './RightRail'
 import type { CompareEvidenceContext, CompareOpenRequest } from './ExtractionCompareView'
 import type { DocumentCompareRoute } from './projectNavigation'
@@ -23,15 +22,11 @@ import {
   type ParsedDocument,
   type ParsedEvidenceAnchor,
 } from 'extraction/parsed-document'
-import { useEvidenceOverlays } from './useEvidenceOverlays'
-import { markValueId } from './durableRailModel'
 import { createSelectionChannel } from './selectionChannel'
-import { useHighlights } from './highlightMachine'
-import { MarkdownView } from './MarkdownView'
-import { scrollWithinPane } from './scrollWithinPane'
-import DocumentMarkdown from './DocumentMarkdown'
+import { useDocumentEvidence } from './useDocumentEvidence'
+import type { SourceEvidenceLink } from './evidenceNavigation'
 import { durableRequest, durableRoot, type PinnedExtractionSource, type DurableReviewProgress } from './durableExtractionApi'
-import { latestReviewedMenuItems, type SavedReviewCut } from './durableReviewLinks'
+import { latestReviewedMenuItems, reviewDocumentRoute, type SavedReviewCut } from './durableReviewLinks'
 import { createDurableReader, useKeyedController, type ControlReceipt } from './durableReader'
 import { ADMISSION_UNCERTAIN, METHOD_CHANGED, isActive, useExtraction } from './useExtraction'
 import { useToast } from './useToast'
@@ -41,6 +36,7 @@ import { Toast } from './ui'
 import type { DocumentSnapshot, ProjectContextActivitySummary } from './projectContexts/transport'
 import { BatchRequestError, openBatchExtraction } from './projectContexts/batchExtractions'
 import ApproveSchemaDialog from './projectContexts/ApproveSchemaDialog'
+import { createPinnedApprovalTarget, type PinnedApprovalTarget } from './railWorkflow'
 import type { ProjectDocument } from './chatGuide'
 import { useProjectBatches } from './useProjectBatches'
 import { batchStoppable, stopBatchExtraction } from './stopBatchExtraction'
@@ -220,7 +216,7 @@ export function DocumentWorkspace({
     },
   }), [onInitialResourceLoadFailure, pdfUrl])
   const reader = usePdfViewer(source)
-  const { containerRef, pdfViewer, loadState, currentPage } = reader
+  const { loadState, currentPage } = reader
   const activeSourceRepresentationIdRef = useRef(sourceRepresentationId)
   useEffect(() => {
     activeSourceRepresentationIdRef.current = sourceRepresentationId
@@ -682,11 +678,6 @@ export function DocumentWorkspace({
   // Results and the document pane talk through one channel: value requests go to Results; its marks and one-by-one's
   // dimming come back.
   const [selection] = useState(createSelectionChannel)
-  const markdownContainerRef = useRef<HTMLDivElement>(null)
-  const evidenceOverviewRef = useRef<HTMLDivElement>(null)
-  const markdownOverviewRef = useRef<HTMLDivElement>(null)
-  const selectedMark = useSyncExternalStore(selection.subscribe, () => selection.snapshot().marks?.selected ?? null)
-  const { marksShown, toggle } = useHighlights(selectedMark)
   // A value link asks Results for its value once per arrival, as soon as its Extraction is known. Leaving it, or
   // another value, withdraws an ask not taken yet; a layout effect, so before Results' effects in the same commit.
   const routedKey = routedValue?.key ?? null, routedExtractionId = routedValue?.extractionId ?? null
@@ -695,56 +686,21 @@ export function DocumentWorkspace({
     const seq = selection.select(routedKey, true, routedExtractionId)
     return () => selection.consume(seq)
   }, [selection, routedKey, routedExtractionId])
-  const selectMark = useCallback((keys: string[], element?: HTMLElement) => {
-    const published = selection.snapshot().marks
-    if (!published || published.extractionId !== inspectedAttempt?.extractionId) return
-    // Prefer the chosen part or its correction when a passage supports several values.
-    const selected = published.selected, value = selected && markValueId(selected)
-    const key = selected && keys.includes(selected) ? selected
-      : keys.find(each => value && each.startsWith(`${value}#[`)) ?? keys.find(each => value && each === `${value}#correction`) ?? keys[0]
-    if (!key) return
+  const openEvidenceResults = useCallback(() => {
     setRailOpen(true)
     setRailView('results')
-    const occurrenceId = element?.dataset.occurrenceId
-    const anchorId = element?.dataset.evidenceAnchorId ?? element?.dataset.valueAnchorId
-    const textSpans = element?.dataset.textSpans
-    selection.select(key, false, published.extractionId, keys, (occurrenceId || anchorId || textSpans) ? {
-      ...(occurrenceId ? { occurrenceId } : {}),
-      ...(anchorId ? { anchorId } : {}),
-      ...(textSpans ? { textSpans } : {}),
-    } : undefined)
-  }, [selection, inspectedAttempt?.extractionId])
-  const selectPdfEvidence = useEvidenceOverlays({
-    containerRef, viewer: pdfViewer, parsedDocument: inspectionDocument, markdown: inspectionSource?.markdown ?? documentMarkdown,
-    extractionId: inspectedAttempt?.extractionId ?? null, selection, onSelect: selectMark,
-    active: railOpen && railView === 'results', marksShown, overviewRef: evidenceOverviewRef,
+  }, [])
+  const { pane, selectPdfEvidence, selectMarkdownEvidence } = useDocumentEvidence({
+    reader, parsedDocument: inspectionDocument, markdown: inspectionSource?.markdown ?? documentMarkdown,
+    extractionId: inspectedAttempt?.extractionId ?? null, selection, onSelectMark: openEvidenceResults,
+    documentView, onView: setDocumentView, active: railOpen && railView === 'results',
+    compareFocusAnchorId: railOpen && railView === 'compare' ? compareFocusAnchorId : null,
   })
-  const selectEvidenceAnchor = useCallback((anchor: ParsedEvidenceAnchor, link?: EvidenceLink & { targetSpans?: readonly { segment: string; start: number; end: number }[] }) => {
-    const container = markdownContainerRef.current
-    const byAnchor = container ? [...container.querySelectorAll<HTMLElement>('[data-evidence-anchor-id]')]
-      .filter(element => element.dataset.evidenceAnchorId === anchor.anchor_id) : []
-    const targetSpanKeys = link?.targetSpans?.map(span => `${span.segment}:${span.start}:${span.end}`) ?? []
-    const candidates = byAnchor.length || !targetSpanKeys.length || !container
-      ? byAnchor
-      : [...container.querySelectorAll<HTMLElement>('[data-evidence-anchor-id][data-text-spans]')]
-    // Several values can mark different words of one anchor. Follow this link's value, not the first word.
-    const path = container && link ? JSON.stringify(link.resultPath) : null
-    const keys = new Set(path ? selection.snapshot().marks?.savedLinks.filter(saved =>
-      (saved.link.evidenceAnchorId === anchor.anchor_id || (targetSpanKeys.length > 0 && saved.link.resultPath))
-      && JSON.stringify(saved.link.resultPath) === path).map(saved => saved.key) : [])
-    const byKey = candidates.filter(element => (JSON.parse(element.dataset.hoverKeys ?? '[]') as string[]).some(key => keys.has(key)))
-    const mark = (targetSpanKeys.length > 0
-      ? byKey.find(element => {
-          const spans = element.dataset.textSpans ? JSON.parse(element.dataset.textSpans) as string[] : []
-          return targetSpanKeys.some(span => spans.includes(span))
-        })
-      : undefined) ?? byKey[0] ?? candidates[0]
-    if (documentView === 'markdown' && container && mark) scrollWithinPane(container, mark)
-    else {
-      setDocumentView('pdf')
-      selectPdfEvidence(anchor, link)
-    }
-  }, [documentView, selectPdfEvidence, selection])
+  const selectEvidenceAnchor = useCallback((anchor: ParsedEvidenceAnchor, link?: SourceEvidenceLink) => {
+    if (selectMarkdownEvidence(anchor, link)) return
+    setDocumentView('pdf')
+    selectPdfEvidence(anchor, link)
+  }, [selectPdfEvidence, selectMarkdownEvidence])
 
   const locateCompareAnchor = useCallback(
     (doc: ParsedDocument | null, anchorId: string, link?: EvidenceLink) => {
@@ -1005,7 +961,7 @@ export function DocumentWorkspace({
     [projectContextId, sourceDocumentId, filename])
   const { batches: projectBatches, latest: projectLatestRead } = useProjectBatches(project && sourceDocumentId ? projectContextId : null, project?.summary ?? null, project?.refresh)
   const [projectBusy, setProjectBusy] = useState(false)
-  const [approvingSchema, setApprovingSchema] = useState(false)
+  const [approvingSchema, setApprovingSchema] = useState<PinnedApprovalTarget | null>(null)
   // A revision saved here can move the project's phase (schema -> pilot): read its summary again.
   const refreshProject = project?.refresh
   const savedRevisionId = schemaSnap.extractableSchemaRevisionId
@@ -1063,8 +1019,7 @@ export function DocumentWorkspace({
       const { batchExtraction } = opened
       const first = batchExtraction.members.find((member) => member.sourceDocumentId === sourceDocumentId) ?? batchExtraction.members[0]
       if (kind === 'pilot' && first)
-        onNavigate?.({ kind: 'document', projectContextId, sourceDocumentId: first.sourceDocumentId, extractionId: first.extractionId,
-          fromBatchExtractionId: batchExtraction.batchExtractionId })
+        onNavigate?.(reviewDocumentRoute(projectContextId, { ...first, batchExtractionId: batchExtraction.batchExtractionId }))
     } catch (error) {
       setProjectError(error instanceof Error ? error.message : 'The extraction could not be started.')
     } finally {
@@ -1165,38 +1120,23 @@ export function DocumentWorkspace({
         setValueScope({ sourceDocumentId, extractionId, valueId, name })
         setRailView('history')
       } : undefined}
-      documentHistory={sourceDocumentId ? (visible) => valueScope?.sourceDocumentId === sourceDocumentId
-        ? <ValueHistory key={`${valueScope.extractionId}:${valueScope.valueId}`} projectContextId={projectContextId} sourceDocumentId={sourceDocumentId}
-          extractionId={valueScope.extractionId} valueId={valueScope.valueId} name={valueScope.name} visible={visible} refreshKey={historyRefreshKey}
-          shownExtractionId={inspectedAttempt?.extractionId ?? null} onOpen={openFromHistory}
-          onCompare={(extractionId) => {
-            setCompareRequest({
-              mode: 'runs',
-              baselineExtractionId: extractionId,
-              targetExtractionId: inspectedAttempt?.extractionId ?? extractionId,
-              focusFieldId: undefined,
-            })
+      documentHistory={sourceDocumentId ? (visible, shownCut) => (
+        <ReviewHistory
+          projectContextId={projectContextId}
+          sourceDocumentId={sourceDocumentId}
+          visible={visible}
+          refreshKey={historyRefreshKey}
+          value={valueScope?.sourceDocumentId === sourceDocumentId ? valueScope : null}
+          shown={inspectedAttempt ? { extractionId: inspectedAttempt.extractionId, cut: shownCut } : null}
+          currentSchemaRevision={currentSchemaRevision}
+          onOpen={openFromHistory}
+          onCompare={request => {
+            setCompareRequest(request)
             setRailView('compare')
           }}
-          onBack={() => {
-            setValueScope(null)
-            // Its control leaves with it: focus stays in the History panel.
-            requestAnimationFrame(() => document.getElementById('rail-panel-history')?.focus())
-          }} />
-        : <DocumentHistory key={sourceDocumentId} projectContextId={projectContextId} sourceDocumentId={sourceDocumentId}
-        visible={visible} refreshKey={historyRefreshKey}
-        shown={inspectedAttempt ? { extractionId: inspectedAttempt.extractionId, cut: inspectionCut } : null}
-        currentSchemaRevision={currentSchemaRevision} onOpen={openFromHistory}
-        onCompare={(target) => {
-          setCompareRequest({
-            mode: 'runs',
-            baselineExtractionId: target.extractionId,
-            baselineCut: target.cut,
-            targetExtractionId: inspectedAttempt?.extractionId ?? target.extractionId,
-            targetCut: inspectionCut ?? undefined,
-          })
-          setRailView('compare')
-        }} /> : undefined}
+          onBack={() => setValueScope(null)}
+        />
+      ) : undefined}
       projectContextId={projectContextId}
       sourceDocumentId={sourceDocumentId ?? null}
       extractionSchemaId={schemaSnap.extractionSchemaId}
@@ -1230,12 +1170,16 @@ export function DocumentWorkspace({
       project={project && sourceDocumentId ? {
         guide: { summary: project.summary, documents: project.documents, currentDocumentId: sourceDocumentId, batches: projectBatches, latest: projectLatestRead,
           roundId: project.roundId,
-          busy: projectBusy || approvingSchema, error: projectError, uploading: project.uploading },
+          busy: projectBusy || approvingSchema !== null, error: projectError, uploading: project.uploading },
         start: (kind, ids) => void startProjectBatch(kind, ids),
-        approve: () => setApprovingSchema(true),
+        approve: () => setApprovingSchema(createPinnedApprovalTarget({
+          extractionSchemaId: schemaSnap.extractionSchemaId,
+          revisionId: schemaSnap.extractableSchemaRevisionId ?? project.summary.currentSchemaRevisionId,
+          reapproval: project.summary.phase === 'batch' || project.summary.phase === 'review',
+          pendingExtractionCount: project.summary.pendingExtractionSourceDocumentCount,
+        })),
         stopBatch: () => void stopProjectBatch(),
-        open: (target) => onNavigate?.({ kind: 'document', projectContextId, sourceDocumentId: target.sourceDocumentId,
-          extractionId: target.extractionId, fromBatchExtractionId: target.batchExtractionId ?? undefined }),
+        open: target => onNavigate?.(reviewDocumentRoute(projectContextId, target)),
         openProject: () => onNavigate?.({ kind: 'project', projectContextId, tab: 'sources' }),
         id: projectContextId,
         addDocuments: project.addDocuments,
@@ -1252,10 +1196,6 @@ export function DocumentWorkspace({
       selection={selection}
     />
   )
-  const approveRevisionId =
-    schemaSnap.extractableSchemaRevisionId ??
-    project?.summary.currentSchemaRevisionId ??
-    null
   return (
     <div
       className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-canvas text-ink"
@@ -1265,17 +1205,17 @@ export function DocumentWorkspace({
       onKeyDown={handleKeyDown}
     >
       {/* The open document's tab carries the review's progress as a ring, and says it. */}
-      {approvingSchema && project && approveRevisionId && (
+      {approvingSchema && project && (
         <ApproveSchemaDialog
           projectContextId={projectContextId}
-          schemaRevisionId={approveRevisionId}
-          reapproval={project.summary.phase === 'batch' || project.summary.phase === 'review'}
-          pendingExtractionCount={project.summary.pendingExtractionSourceDocumentCount}
+          schemaRevisionId={approvingSchema.revisionId}
+          reapproval={approvingSchema.reapproval}
+          pendingExtractionCount={approvingSchema.pendingExtractionCount}
           onApproved={() => {
-            setApprovingSchema(false)
+            setApprovingSchema(null)
             project.refresh()
           }}
-          onDismiss={() => setApprovingSchema(false)}
+          onDismiss={() => setApprovingSchema(null)}
         />
       )}
       {tabRingSlot && inspectedAttempt && createPortal((() => {
@@ -1328,19 +1268,7 @@ export function DocumentWorkspace({
         <div className="relative flex h-full min-h-0 overflow-hidden">
           {/* Reserve space for the schema rail when it becomes an overlay. */}
           <DocumentPane
-            reader={reader}
-            marksShown={marksShown}
-            className="max-[860px]:mr-[46px]"
-            onToggleMarks={toggle}
-            onView={setDocumentView}
-            overlay={<div ref={evidenceOverviewRef} className="evidence-overview" aria-hidden="true" />}
-            markdown={documentView === 'markdown' && (<>
-              <MarkdownView ref={markdownContainerRef} marksShown={marksShown}>
-                <DocumentMarkdown markdown={inspectionSource?.markdown??documentMarkdown} document={inspectionDocument} selection={selection} extractionId={inspectedAttempt?.extractionId ?? null} active={railOpen && railView === 'results'} marksShown={marksShown} compareFocusAnchorId={railOpen && railView === 'compare' ? compareFocusAnchorId : null} onSelect={selectMark} overviewRef={markdownOverviewRef} />
-              </MarkdownView>
-              {/* The Markdown's own ticks, over its scrollbar: above it (z-10), where the PDF's stay under. */}
-              <div ref={markdownOverviewRef} className="evidence-overview" style={{ zIndex: 11 }} aria-hidden="true" />
-            </>)}
+            {...pane}
             notice={toast && (
               <div className="pointer-events-none absolute inset-x-4 top-[calc(var(--toolbar-inset,0px)+0.75rem)] z-40 flex justify-center">
                 <Toast key={toast.id} wrap className="[overflow-wrap:anywhere]" message={toast.message} action={toast.action} onDismiss={dismissToast} onHoldChange={holdToast} />
