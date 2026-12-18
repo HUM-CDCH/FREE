@@ -203,6 +203,9 @@ importers:
       '@tauri-apps/api':
         specifier: 2.13.0
         version: 2.13.0
+      '@xstate/react':
+        specifier: ^6.1.0
+        version: 6.1.0(@types/react@19.2.18)(react@19.2.8)(xstate@5.32.5)
       extraction:
         specifier: workspace:*
         version: link:../../packages/extraction
@@ -218,6 +221,9 @@ importers:
       react-dom:
         specifier: ^19.2.6
         version: 19.2.8(react@19.2.8)
+      xstate:
+        specifier: ^5.32.5
+        version: 5.32.5
       zod:
         specifier: ^4.4.3
         version: 4.4.3

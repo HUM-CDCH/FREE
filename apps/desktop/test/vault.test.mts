@@ -115,7 +115,7 @@ test('local report excludes content, rejects caller input and works during recov
   const db = x.db()
   const before = db.prepare('SELECT total_changes() AS n').get().n
   const report = await x.call('report')
-  assert.match(report, /Archive ready\nSchema 4\nJobs\nqueued 0/)
+  assert.match(report, new RegExp(`Archive ready\\nSchema ${CURRENT_VERSION}\\nJobs\\nqueued 0`))
   for (const field of [process.versions.sqlite, process.versions.node, process.platform, process.arch])
     assert(report.includes(field))
   assert(!report.includes('private-project') && !report.includes(x.root()))

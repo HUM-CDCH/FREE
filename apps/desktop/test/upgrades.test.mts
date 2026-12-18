@@ -16,7 +16,7 @@ import { Workspace } from '../src/workspace.ts'
 import { render } from '../src/export.ts'
 import { definition, fixture, legacyFixture } from './archive.mts'
 import { reading } from './reading.mts'
-import { CURRENT_VERSION, migrate, backup, restore } from '../src/archive.ts'
+import { CURRENT_VERSION, legacyReviewsV4, migrate, backup, restore } from '../src/archive.ts'
 import { access } from '../src/vault.ts'
 
 const ver = (db) => db.prepare('PRAGMA user_version').get().user_version
@@ -49,7 +49,7 @@ for (const old of [0, 1, 2, 3] as const) {
     const rev1 = legacy.saveLegacySchema(p.id, definition, 0)
     const rev2 = legacy.saveLegacySchema(p.id, { ...definition, recordDescription: 'Approved Article' }, 1)
     const keys = new Connections(q, root)
-    new Reviews(q)
+    legacy.reviews()
     const target = await keys.add({ provider: 'codex-cli', model: 'test' })
     keys.assign({ chat: target.id })
     const job = q.admit(randomUUID(), {
@@ -775,7 +775,7 @@ test('v3→v4 migration and backups scrub auth URLs deterministically across par
   const colUrlB = 'https://bob:secret2@proxy.example.org/v2'
   const basicAuth = 'https://researcher:topsecret@proxy.example.org/v1'
 
-  db.exec(reviewsDdl)
+  db.exec(legacyReviewsV4)
   const p = legacy.createProject(`Legacy Project ${basicAuth}`)
   const s1 = await legacy.importPDF(p.id, file)
   // Second distinct PDF in the same archive for a clean paused job that MUST stay resumable.
@@ -888,7 +888,7 @@ test('v3→v4 migration and backups scrub auth URLs deterministically across par
   )
 
   // Save BOTH a scalar decision with auth URL in decision.value AND a table-cell decision with auth URL in correction.slot (#4)!
-  const legacyReviews = new Reviews(q)
+  const legacyReviews = legacy.reviews()
   legacyReviews.decide(job.id, 2, 0, valueId, { action: 'EDITED', value: `Edited ${codexOauth}` })
   legacyReviews.decide(job.id, 2, 1, tableValueId, {
     action: 'EDITED',
@@ -1064,7 +1064,7 @@ test('v3→v4 migration and backups scrub Unicode-escaped project names (#4), pr
   const v1Url = 'https://alice:pw1@a.example'
   const v2Url = 'https://bob:pw2@b.example'
 
-  db.exec(reviewsDdl)
+  db.exec(legacyReviewsV4)
   const p = legacy.createProject(escapedProjectName)
   const s1 = await legacy.importPDF(p.id, file)
 
@@ -1212,7 +1212,7 @@ test('v3→v4 migration and backups scrub Unicode-escaped project names (#4), pr
     },
     false,
   )
-  const legacyReviews = new Reviews(q)
+  const legacyReviews = legacy.reviews()
   legacyReviews.decide(job.id, 1, 0, 'val-url-change', { action: 'APPROVED' })
   legacyReviews.decide(job.id, 1, 1, 'val-desc-change', { action: 'APPROVED' })
 
@@ -1375,7 +1375,7 @@ test('Round 16 scrubbing preserves website+email project_chat rows (#4), isolate
   const secondChildId = 'second-tainted-child-id'
   const authBaseUrl = 'https://auth.openai.com/codex/device'
 
-  db.exec(reviewsDdl)
+  db.exec(legacyReviewsV4)
   db.exec(connectionsDdl)
   const p = legacy.createProject('Sibling Scopes & Auth Endpoint')
   const s1 = await legacy.importPDF(p.id, file)
@@ -1491,7 +1491,7 @@ test('Round 16 scrubbing preserves website+email project_chat rows (#4), isolate
     },
     false,
   )
-  const legacyReviews = new Reviews(q)
+  const legacyReviews = legacy.reviews()
   legacyReviews.decide(job.id, 1, 0, 'val-nested-siblings', {
     action: 'APPROVED',
     choices: [{ path: ['obj-first', firstChildId], value: 'First Opt A' }],
@@ -1622,7 +1622,7 @@ test('Round 17 scrubbing catches RFC 3986 parens/apostrophes (#2), explicit-port
   const suffixedName = `${unsuffixedName} 2`
   const portAuthUrl = 'https://auth.openai.com:8443/v1'
 
-  db.exec(reviewsDdl)
+  db.exec(legacyReviewsV4)
   db.exec(connectionsDdl)
   const p = legacy.createProject(`Refs ${parenCred} and ${apostropheCred}`)
   const s1 = await legacy.importPDF(p.id, file)
@@ -2275,4 +2275,173 @@ test('Round 20: userinfo brackets, FQDN trailing dot, and braced OAuth query par
   const stRecovered = await appRecovered.call('state', { projectId: origV3Proj.id }) as any
   assert.equal(stRecovered.projects[0].name, 'Original V3 Archive')
   appRecovered.close()
+})
+
+test('v4→v5 migration creates pre-upgrade v4 backup, matches fresh v5 DDL verbatim, preserves checkpoints/decisions/finalization digest, rolls back on disk full, and scrubs correction.candidate + command auth URLs', async (t) => {
+  let live: ReturnType<typeof access> | undefined
+  t.after(() => live?.close())
+  const v4 = legacyFixture(t, 4)
+  const { db, q, root, file, parse } = v4
+  const parent = dirname(root)
+
+  const p = v4.createProject('V4 Archive')
+  const s = await v4.importPDF(p.id, file)
+  const tableDef = {
+    recordScope: 'document' as const,
+    recordDescription: 'One document with title and table',
+    schemaNodes: [
+      { id: 'f-title', name: 'title', type: 'string' as const },
+      {
+        id: 'f-rows',
+        name: 'rows',
+        type: 'array' as const,
+        children: [{ id: 'c-year', name: 'year', type: 'integer' as const }],
+      },
+    ],
+  }
+  const rev = v4.saveLegacySchema(p.id, tableDef, 1)
+  const selId = randomUUID()
+  const titleVal = {
+    id: 'v-title',
+    recordId: 'r-doc',
+    fieldId: 'f-title',
+    selectionId: selId,
+    schemaRevisionId: rev.id,
+    node: tableDef.schemaNodes[0],
+    path: ['records', 0, 'title'],
+    modelValue: 'Original Title',
+    processing: 'saved' as const,
+    grounding: 'ungrounded' as const,
+    lineage: [],
+    evidence: [],
+  }
+  const tableVal = {
+    id: 'v-rows',
+    recordId: 'r-doc',
+    fieldId: 'f-rows',
+    selectionId: selId,
+    schemaRevisionId: rev.id,
+    node: tableDef.schemaNodes[1],
+    path: ['records', 0, 'rows'],
+    modelValue: [{ year: 1901 }, { year: 1902 }],
+    processing: 'saved' as const,
+    grounding: 'ungrounded' as const,
+    lineage: [],
+    evidence: [],
+  }
+
+  const keys = new Connections(q as unknown as Queue, root)
+  const target = await keys.add({ provider: 'codex-cli', model: 'test-model' })
+  const legacyReviews = v4.reviews()
+  const job = q.admit(randomUUID(), {
+    projectId: p.id,
+    sourceRevisionId: s.id,
+    documentId: s.documentId,
+    sourceName: s.name,
+    sourceSha256: s.sha256,
+    sourceDigest: s.digest,
+    generation: s.generation,
+    incompletePages: [],
+    schemaRevisionId: rev.id,
+    schema: tableDef,
+    selectionId: selId,
+    target,
+    model: target.model,
+    strategy: 'ARTICLE',
+    mode: 'single',
+  })
+  const claimed = q.claim()!
+  q.publish(
+    claimed,
+    1,
+    {
+      answers: {},
+      snapshot: {
+        records: [{ title: 'Original Title', rows: [{ year: 1901 }, { year: 1902 }] }],
+        values: [titleVal, tableVal],
+        coverage: { processingComplete: true },
+      },
+    },
+    true,
+  )
+  legacyReviews.decide(job.id, 1, 0, 'v-title', { action: 'EDITED', value: 'Edited Title' })
+  legacyReviews.decide(job.id, 1, 1, 'v-rows', { action: 'APPROVED', path: ['records', 0, 'rows', 0, 'year'] })
+  legacyReviews.decide(job.id, 1, 2, 'v-rows', { action: 'EDITED', path: ['records', 0, 'rows', 1, 'year'], value: 1905 })
+  legacyReviews.finalize(job.id, 1, 3)
+
+  // Verify disk-full rollback on v4 leaves v4 untouched.
+  const pages = Number(db.prepare('PRAGMA page_count').get()?.page_count)
+  db.exec('PRAGMA max_page_count=' + pages)
+  assert.throws(() => migrate(db))
+  assert.equal(ver(db), 4)
+  assert.equal(db.isTransaction, false)
+  db.exec('PRAGMA max_page_count=100000')
+  db.close()
+
+  // Fresh v5 reference schema (with connections + reviews) for verbatim sqlite_schema comparison.
+  const refDb = new DatabaseSync(':memory:')
+  migrate(refDb)
+  refDb.exec(connectionsDdl + reviewsDdl)
+  const expectedSchema = schemaSnapshot(refDb)
+  refDb.close()
+
+  let openedDb!: DatabaseSync
+  let ws!: Workspace
+  const app = access(root, (handle, profile) => {
+    openedDb = handle
+    assert.equal(ver(handle), 5)
+    assert.deepEqual(schemaSnapshot(handle), expectedSchema)
+    verifyCheckpoints(handle)
+    const mq = new Queue(handle)
+    const lib = new Library(mq, profile, parse)
+    const conns = new Connections(mq, profile)
+    const eng = new Engine(mq, lib, async () => { throw Error('unused') })
+    const revStore = new Reviews(mq)
+    ws = new Workspace(mq, lib, conns, eng, revStore, async () => {}, render, async () => ({ ready: true }))
+    return (method, params) => (method === 'prepareExit' ? Promise.resolve(false) : ws.call(method, params))
+  })
+  live = app
+  assert.equal((await app.call('archive', {}) as any).recovery, false)
+
+  // Automatic pre-upgrade backup was created and retains exact v4 schema.
+  const backups = readdirSync(parent).filter((n) => n.startsWith('FREE-'))
+  assert.equal(backups.length, 1)
+  const bakDb = new DatabaseSync(join(parent, backups[0]!, 'archive.sqlite'), { readOnly: true })
+  try {
+    assert.equal(ver(bakDb), 4)
+  } finally {
+    bakDb.close()
+  }
+
+  // Migrated v5 job/selection/checkpoint/correction/finalization columns are populated cleanly.
+  const page = await ws.call('durablePage', { id: job.id }) as any
+  assert.equal(page.snapshotVersion, 1)
+  assert.equal(page.feedbackVersion, 3)
+  assert.equal(page.reviewCounts.required, 2)
+  assert.equal(page.reviewCounts.toCheck, 0)
+  assert.equal(page.review?.changed, false, 'migrated v4 finalization digest MUST match cut decisions')
+  const rowsVal = page.values.find((v: any) => v.id === 'v-rows')
+  assert.deepEqual(rowsVal.approvedCells, [['records', 0, 'rows', 0, 'year']])
+  assert.deepEqual(rowsVal.editedCells, [{ path: ['records', 0, 'rows', 1, 'year'], value: 1905 }])
+  assert.equal(rowsVal.reviewRevision, 2)
+
+  // Verify v5 auth-URL scrubbing also cleans correction.candidate and command tables.
+  const authUrl = 'https://alice:secret@proxy.example.org/v1'
+  openedDb
+    .prepare('UPDATE correction SET candidate=? WHERE job=? AND valueId=?')
+    .run(JSON.stringify({ id: 'c1', fieldId: 'f-title', meaning: 'm', value: `Secret ${authUrl}` }), job.id, 'v-title')
+  openedDb
+    .prepare('INSERT INTO command(id,job,payload,response) VALUES(?,?,?,?)')
+    .run(randomUUID(), job.id, JSON.stringify({ note: authUrl }), JSON.stringify({ ok: true }))
+  app.close()
+
+  const reopened = access(root, (handle) => {
+    const corrCand = String(handle.prepare('SELECT candidate FROM correction WHERE job=? AND valueId=?').get(job.id, 'v-title')?.candidate ?? '')
+    assert.equal(corrCand.includes('alice:secret'), false, 'correction.candidate auth URL MUST be scrubbed at v5')
+    assert.equal(Number(handle.prepare('SELECT count(*) AS n FROM command').get()?.n), 0, 'tainted command row MUST be deleted at v5')
+    return async (method) => (method === 'prepareExit' ? false : null)
+  })
+  live = reopened
+  assert.equal((await reopened.call('archive', {}) as any).recovery, false)
+  reopened.close()
 })

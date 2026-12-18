@@ -1,7 +1,7 @@
 import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
 import { useEffect, useState } from 'react'
 import type { DocumentHistory as History } from '../shared/documentHistory.contract'
-import { readDocumentHistory } from './durableExtractionApi'
+import { useDurableApi } from './durableApi'
 import type { SavedReviewCut } from './durableReviewLinks'
 import Button from './ui/Button'
 
@@ -22,17 +22,18 @@ export default function DocumentHistory({ projectContextId, sourceDocumentId, vi
   onOpen: (extractionId: string, cut?: SavedReviewCut) => void
   onCompare?: (target: { extractionId: string; cut?: SavedReviewCut }) => void
 }) {
+  const api = useDurableApi()
   const [history, setHistory] = useState<History | null>(null)
   const [error, setError] = useState<string | null>(null)
   useEffect(() => {
     if (!visible) return
     const controller = new AbortController()
-    readDocumentHistory(projectContextId, sourceDocumentId, controller.signal).then(
+    api.readDocumentHistory(projectContextId, sourceDocumentId, controller.signal).then(
       (read) => { if (!controller.signal.aborted) { setHistory(read); setError(null) } },
       (cause) => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'The document history could not be read.') },
     )
     return () => controller.abort()
-  }, [visible, projectContextId, sourceDocumentId, refreshKey])
+  }, [visible, projectContextId, sourceDocumentId, refreshKey, api])
   const latestId = history?.extractions.find((extraction) => extraction.currentSource)?.extractionId
   const currentUnused = history && currentSchemaRevision && history.extractions.length > 0 && !history.extractions.some((extraction) =>
     [...extraction.schemaRevisions, ...(extraction.pendingSchemaRevision ? [extraction.pendingSchemaRevision] : [])]

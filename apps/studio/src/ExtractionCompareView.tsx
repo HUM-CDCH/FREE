@@ -4,7 +4,7 @@ import type { DurablePage } from 'extraction/durable-types'
 import type { SchemaRevision, SchemaRevisionSummary } from '../shared/schemaRevision.contract'
 import type { DocumentCompareRoute } from './projectNavigation'
 import { cacheImmutableCut, getCachedImmutableCut } from './comparePageCache'
-import { readDocumentHistory, readDurableHistorySummary, readValues } from './durableExtractionApi'
+import { useDurableApi } from './durableApi'
 import type { ReviewEvidenceLink } from './durableRailModel'
 import type { SavedReviewCut } from './durableReviewLinks'
 import {
@@ -28,11 +28,10 @@ import SchemaRevisionDiffView, {
   SchemaRevisionDiffBody,
 } from './SchemaRevisionDiffView'
 import { cacheSchemaRevision, getCachedSchemaRevision, type InlineCurrentSchema } from './useSchemaRevisionDiff'
-import { getSchemaRevision, listSchemaRevisions, subscribeProjectSchemaSync } from './schemaRevisions'
 import { ModalDialog, Spinner, Button } from './ui'
 import { DockToRailGlyph, DownloadGlyph, EvidenceGlyph, ExpandGlyph } from './ui/icons'
 import CompareExportDialog, { type CompareExportScope } from './CompareExportDialog'
-import { downloadDocumentCompareExport, type CompareExportFormat } from './compareExport'
+import type { CompareExportFormat } from './compareExport'
 
 export type CompareTargetOption = {
   key: string
@@ -253,6 +252,7 @@ export default function ExtractionCompareView({
   preloadedRevisions,
   preloadedRevisionSummaries,
 }: ExtractionCompareViewProps) {
+  const api = useDurableApi()
   const headingId = useId()
   const tableCaptionId = useId()
 
@@ -303,8 +303,8 @@ export default function ExtractionCompareView({
   } | null>(null)
 
   useEffect(() => {
-    if (!historyKey) return
-    return subscribeProjectSchemaSync(projectContextId, (event) => {
+    if (!historyKey || !api.subscribeSchemaSync) return
+    return api.subscribeSchemaSync(projectContextId, (event) => {
       if (
         event.kind === 'focus' ||
         !event.extractionSchemaId ||
@@ -314,15 +314,15 @@ export default function ExtractionCompareView({
         setCatalogSyncNonce((n) => n + 1)
       }
     })
-  }, [historyKey, projectContextId, extractionSchemaId])
+  }, [historyKey, projectContextId, extractionSchemaId, api])
 
   useEffect(() => {
     if (!historyKey || !sourceDocumentId) return
     const controller = new AbortController()
     void Promise.all([
-      readDocumentHistory(projectContextId, sourceDocumentId, controller.signal),
+      api.readDocumentHistory(projectContextId, sourceDocumentId, controller.signal),
       extractionSchemaId
-        ? listSchemaRevisions(projectContextId, extractionSchemaId, 30, controller.signal).catch(() => [])
+        ? api.listSchemaRevisions(projectContextId, extractionSchemaId, 30, controller.signal).catch(() => [])
         : Promise.resolve([] as SchemaRevisionSummary[]),
     ]).then(
       async ([docHistory, revSummaries]) => {
@@ -358,7 +358,7 @@ export default function ExtractionCompareView({
           }
         }
         if (shownExtractionId && options.some((option) => option.extractionId === shownExtractionId)) {
-          const summary = await readDurableHistorySummary(shownExtractionId, controller.signal).catch(() => null)
+          const summary = await api.readHistorySummary(shownExtractionId, controller.signal).catch(() => null)
           if (!controller.signal.aborted && summary && summary.snapshots.length > 1) {
             for (const snap of [...summary.snapshots].reverse()) {
               const key = targetKeyFor(shownExtractionId, { snapshotVersion: snap.version, feedbackVersion: 0 })
@@ -389,7 +389,7 @@ export default function ExtractionCompareView({
       },
     )
     return () => controller.abort()
-  }, [historyKey, projectContextId, sourceDocumentId, extractionSchemaId, shownExtractionId, catalogSyncNonce])
+  }, [historyKey, projectContextId, sourceDocumentId, extractionSchemaId, shownExtractionId, catalogSyncNonce, api])
 
   const targets = useMemo<readonly CompareTargetOption[]>(() => {
     if (preloadedTargets) return preloadedTargets
@@ -464,7 +464,7 @@ export default function ExtractionCompareView({
         const cached = getCachedImmutableCut(opt.extractionId, opt.snapshotVersion, opt.feedbackVersion)
         if (cached) return cached
       }
-      const page = await readValues(
+      const page = await api.readValues(
         opt.extractionId,
         opt.snapshotVersion !== undefined
           ? {
@@ -483,7 +483,7 @@ export default function ExtractionCompareView({
       if (pre) return pre
       const cached = getCachedSchemaRevision(projectContextId, schemaId, revId)
       if (cached) return cached
-      const rev = await getSchemaRevision(projectContextId, schemaId, revId, controller.signal).catch(() => null)
+      const rev = await api.getSchemaRevision(projectContextId, schemaId, revId, controller.signal).catch(() => null)
       if (rev) cacheSchemaRevision(projectContextId, rev)
       return rev
     }
@@ -522,7 +522,7 @@ export default function ExtractionCompareView({
     )
 
     return () => controller.abort()
-  }, [pageFetchKey, baselineOption, targetOption, projectContextId, extractionSchemaId, preloadedRevisions])
+  }, [pageFetchKey, baselineOption, targetOption, projectContextId, extractionSchemaId, preloadedRevisions, api])
 
   const activeFetched = pageFetchKey && fetchedPages?.key === pageFetchKey ? fetchedPages : null
   const baselinePage = (baselineOption && preloadedPages?.get(baselineOption.key)) ?? activeFetched?.baselinePage ?? null
@@ -1209,6 +1209,11 @@ export default function ExtractionCompareView({
             initialToRevisionId={request?.toRevisionId ?? currentSchema?.schemaRevisionId ?? targetSchema?.schemaRevisionId ?? targetOption?.schemaRevisionId}
             currentRevision={currentSchema}
             preloadedRevisions={preloadedRevisions}
+            loadRevision={
+              extractionSchemaId
+                ? (revId, signal) => api.getSchemaRevision(projectContextId, extractionSchemaId, revId, signal)
+                : undefined
+            }
             onRevisionsChange={(fromRevisionId, toRevisionId) =>
               setTemplatePair((current) =>
                 current && current.fromRevisionId === fromRevisionId && current.toRevisionId === toRevisionId
@@ -1353,7 +1358,7 @@ export default function ExtractionCompareView({
           onDismiss={() => setExportOpen(false)}
           onExport={async (format: CompareExportFormat, scope: CompareExportScope) => {
             const rowsToExport = scope === 'filtered' ? visibleGroups : allGroups.filter((entry) => entry.rows.length > 0)
-            await downloadDocumentCompareExport({
+            await api.exportCompare({
               diff,
               rows: rowsToExport,
               sourceDocumentName,

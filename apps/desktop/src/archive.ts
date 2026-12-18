@@ -5,11 +5,12 @@ import {
 } from 'node:fs'
 import { basename, dirname, isAbsolute, join, parse, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { durableValueSchema } from 'extraction/durable-contract'
+import { durableValueSchema, type DurableValue } from 'extraction/durable-contract'
 import { schemaPathNames, type SavedSchemaDefinition, type SchemaNode } from 'extraction/schema'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords.ts'
 import { connectionKeyringAccount, containsAuthUrl, ddl as connections, decodeAsciiEscapesForAuthCheck } from './connections.ts'
 import { parseDraft } from './definition.ts'
+import { computeCutDigestFromDb } from './durable-helpers.ts'
 import {
   extractionSchemaDdl, flush, isDocumentName, schemaRevisionDdl, tables as library, verify,
 } from './library.ts'
@@ -21,7 +22,7 @@ import { sliceUtf16Safe } from './rpc-frame.ts'
 class ArchiveError extends Error {}
 function invalid(): never { throw new ArchiveError('invalid_archive') }
 
-export const CURRENT_VERSION = 4
+export const CURRENT_VERSION = 5
 const LEGACY_PROVIDER_LABELS: Record<string, string> = {
   'codex-cli': 'Codex CLI',
   openai: 'OpenAI',
@@ -869,7 +870,7 @@ function rawJsonContainsAuthUrl(raw: string): boolean {
   }
 }
 
-function v4ArchiveNeedsAuthScrub(db: DatabaseSync): boolean {
+function currentArchiveNeedsAuthScrub(db: DatabaseSync): boolean {
   const tableNames = new Set(
     db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(r => String(r.name)),
   )
@@ -930,11 +931,22 @@ function v4ArchiveNeedsAuthScrub(db: DatabaseSync): boolean {
       if (rawJsonContainsAuthUrl(String(row.body))) return true
     }
   }
-  if (tableNames.has('correction')) {
+  if (tableNames.has('command')) {
     for (const row of db.prepare(
-      `SELECT slot,decision FROM correction WHERE ${authCandidateSql('slot')} OR ${authCandidateSql('decision')}`,
+      `SELECT payload,response FROM command WHERE ${authCandidateSql('payload')} OR ${authCandidateSql('response')}`,
     ).iterate()) {
+      if (rawJsonContainsAuthUrl(String(row.payload)) || rawJsonContainsAuthUrl(String(row.response))) return true
+    }
+  }
+  if (tableNames.has('correction')) {
+    const corrCols = new Set(db.prepare('PRAGMA table_info(correction)').all().map(r => String(r.name)))
+    const hasCandidate = corrCols.has('candidate')
+    const sql = hasCandidate
+      ? `SELECT slot,decision,candidate FROM correction WHERE ${authCandidateSql('slot')} OR ${authCandidateSql('decision')} OR (candidate IS NOT NULL AND ${authCandidateSql('candidate')})`
+      : `SELECT slot,decision FROM correction WHERE ${authCandidateSql('slot')} OR ${authCandidateSql('decision')}`
+    for (const row of db.prepare(sql).iterate()) {
       if (rawJsonContainsAuthUrl(String(row.slot)) || rawJsonContainsAuthUrl(String(row.decision))) return true
+      if (hasCandidate && row.candidate != null && rawJsonContainsAuthUrl(String(row.candidate))) return true
     }
   }
   return false
@@ -1183,12 +1195,37 @@ function scrubArchiveAuthUrls(
   ) {
     modified = true
   }
+  if (tableNames.has('command')) {
+    const deleteCmd = db.prepare('DELETE FROM command WHERE id=?')
+    for (const row of db.prepare('SELECT id,payload,response FROM command').all()) {
+      const rawPayload = String(row.payload)
+      const rawResponse = String(row.response)
+      if (rawJsonContainsAuthUrl(rawPayload) || rawJsonContainsAuthUrl(rawResponse)) {
+        deleteCmd.run(row.id)
+        modified = true
+      }
+    }
+  }
   if (tableNames.has('correction')) {
-    const updateCorrection = db.prepare('UPDATE correction SET slot=?, decision=? WHERE project=? AND revision=?')
-    const pendingUpdates: Array<{ project: string; revision: number; slot: string; decision: string }> = []
-    for (const row of db.prepare('SELECT project,revision,job,valueId,slot,decision FROM correction').iterate()) {
+    const corrCols = new Set(db.prepare('PRAGMA table_info(correction)').all().map(r => String(r.name)))
+    const hasCandidate = corrCols.has('candidate')
+    const updateCorrection = hasCandidate
+      ? db.prepare('UPDATE correction SET slot=?, decision=?, candidate=? WHERE project=? AND revision=?')
+      : db.prepare('UPDATE correction SET slot=?, decision=? WHERE project=? AND revision=?')
+    const pendingUpdates: Array<{
+      project: string
+      revision: number
+      slot: string
+      decision: string
+      candidate: string | null
+    }> = []
+    const selectSql = hasCandidate
+      ? 'SELECT project,revision,job,valueId,slot,decision,candidate FROM correction'
+      : 'SELECT project,revision,job,valueId,slot,decision FROM correction'
+    for (const row of db.prepare(selectSql).iterate()) {
       const rawSlot = String(row.slot)
       const rawDecision = String(row.decision)
+      const rawCandidate = hasCandidate && row.candidate != null ? String(row.candidate) : null
       const jobId = String(row.job)
       const valueId = String(row.valueId)
       const jobValKey = `${jobId}\0${valueId}`
@@ -1200,6 +1237,7 @@ function scrubArchiveAuthUrls(
       const scrubbedNode = nodeByJobValue.get(jobValKey)
       let nextSlot = rawSlot
       let nextDecision = rawDecision
+      let nextCandidate = rawCandidate
       let rowChanged = false
       let finalSlotArr: unknown[] | undefined
       if (mightContainAuthUrlRaw(rawSlot)) {
@@ -1278,17 +1316,37 @@ function scrubArchiveAuthUrls(
           }
         } catch { /* leave unparseable decision untouched */ }
       }
+      if (rawCandidate !== null && mightContainAuthUrlRaw(rawCandidate)) {
+        try {
+          const parsedCandidate = JSON.parse(rawCandidate)
+          if (unknownContainsAuthUrl(parsedCandidate)) {
+            const res = scrubUnknownStringsAuthUrls(parsedCandidate)
+            if (res.changed) {
+              nextCandidate = JSON.stringify(res.value)
+              rowChanged = true
+            }
+          }
+        } catch {
+          nextCandidate = null
+          rowChanged = true
+        }
+      }
       if (rowChanged) {
         pendingUpdates.push({
           project: String(row.project),
           revision: Number(row.revision),
           slot: nextSlot,
           decision: nextDecision,
+          candidate: nextCandidate,
         })
       }
     }
     for (const u of pendingUpdates) {
-      updateCorrection.run(u.slot, u.decision, u.project, u.revision)
+      if (hasCandidate) {
+        updateCorrection.run(u.slot, u.decision, u.candidate, u.project, u.revision)
+      } else {
+        updateCorrection.run(u.slot, u.decision, u.project, u.revision)
+      }
       modified = true
     }
   }
@@ -1374,6 +1432,58 @@ CREATE TABLE IF NOT EXISTS advice(
 ) STRICT;
 CREATE INDEX IF NOT EXISTS project_advice ON advice(projectId,ordinal);`
 
+export const legacyQueueV4 = `
+CREATE TABLE IF NOT EXISTS job(
+  id TEXT PRIMARY KEY, request TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL,
+  source TEXT NOT NULL, project TEXT NOT NULL, selection TEXT NOT NULL, priority INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('queued','running','interrupted','paused','stopped','complete','failed')),
+  intent TEXT NOT NULL CHECK(intent IN ('RUN','PAUSE','STOP')),
+  attempt TEXT, epoch INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 0, error TEXT,
+  FOREIGN KEY(id,selection) REFERENCES selection(job,id) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS unfinished ON job(source) WHERE state NOT IN ('complete','stopped');
+CREATE TABLE IF NOT EXISTS selection(
+  job TEXT REFERENCES job(id) ON DELETE CASCADE, id TEXT, inputs TEXT NOT NULL CHECK(json_valid(inputs)),
+  PRIMARY KEY(job,id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS checkpoint(
+  job TEXT, version INTEGER, selection TEXT NOT NULL, attempt TEXT NOT NULL, seq INTEGER NOT NULL,
+  digest TEXT NOT NULL, header TEXT NOT NULL, format INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY(job,version), UNIQUE(job,attempt,seq),
+  FOREIGN KEY(job,selection) REFERENCES selection(job,id) ON DELETE CASCADE
+) STRICT;
+CREATE TABLE IF NOT EXISTS part(
+  job TEXT, path TEXT, first INTEGER, until INTEGER, body TEXT NOT NULL,
+  PRIMARY KEY(job,path,first), FOREIGN KEY(job,first) REFERENCES checkpoint(job,version) ON DELETE CASCADE
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS current_part ON part(job,path) WHERE until IS NULL;
+CREATE TABLE IF NOT EXISTS call(
+  job TEXT REFERENCES job(id) ON DELETE CASCADE, id TEXT, attempt TEXT NOT NULL, answered INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(job,id)
+) STRICT;
+`
+
+export const legacyReviewsV4 = `
+CREATE TABLE IF NOT EXISTS correction(
+  project TEXT, revision INTEGER, job TEXT NOT NULL, version INTEGER NOT NULL, valueId TEXT NOT NULL,
+  slot TEXT NOT NULL, digest TEXT NOT NULL, decision TEXT NOT NULL CHECK(json_valid(decision)),
+  PRIMARY KEY(project,revision), FOREIGN KEY(job,version) REFERENCES checkpoint ON DELETE CASCADE
+) STRICT;
+CREATE INDEX IF NOT EXISTS corrected_values ON correction(job,valueId,slot,revision);
+CREATE TABLE IF NOT EXISTS finalization(
+  job TEXT, version INTEGER, revision INTEGER, PRIMARY KEY(job,version,revision),
+  FOREIGN KEY(job,version) REFERENCES checkpoint ON DELETE CASCADE
+) STRICT;
+CREATE TABLE IF NOT EXISTS review_limit(
+  job TEXT, version INTEGER, revision INTEGER NOT NULL, PRIMARY KEY(job,version),
+  FOREIGN KEY(job,version) REFERENCES checkpoint ON DELETE CASCADE
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS seal_review AFTER INSERT ON checkpoint WHEN new.version>1 BEGIN
+  INSERT INTO review_limit SELECT new.job,new.version-1,coalesce(max(revision),0)
+    FROM correction WHERE project=(SELECT project FROM job WHERE id=new.job);
+END;
+`
+
 export const preferencesDdl = `
 CREATE TABLE IF NOT EXISTS preference(
   key TEXT PRIMARY KEY,
@@ -1383,7 +1493,7 @@ CREATE TABLE IF NOT EXISTS preference(
 // Compare the declared version against its complete schema, including indexes and triggers.
 function catalog(db: DatabaseSync, opening = false) {
   const version = db.prepare('PRAGMA user_version').get()?.user_version
-  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4)
+  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5)
     throw new ArchiveError('unsupported_version')
   if (db.prepare('PRAGMA application_id').get()?.application_id !== 0) invalid()
   const schema = (db: DatabaseSync) => db.prepare(
@@ -1396,13 +1506,17 @@ function catalog(db: DatabaseSync, opening = false) {
     if (!opening || initialized || version !== 0) {
       if (version === CURRENT_VERSION) {
         expected.exec(queue + library + projectChat + preferencesDdl)
+      } else if (version === 4) {
+        expected.exec(legacyQueueV4 + library + projectChat + preferencesDdl)
       } else {
-        expected.exec(queue + legacyLibraryV1)
+        expected.exec(legacyQueueV4 + legacyLibraryV1)
         if (version === 2 || version === 3) expected.exec(legacyAdviceV2)
         if (version === 3) expected.exec(preferencesDdl)
       }
       if (hasConnections) expected.exec(connections)
-      if (actual.some(row => row.name === 'correction')) expected.exec(reviews)
+      if (actual.some(row => row.name === 'correction')) {
+        expected.exec(version === CURRENT_VERSION ? reviews : legacyReviewsV4)
+      }
     }
     if (JSON.stringify(actual) !== JSON.stringify(schema(expected))) invalid()
   } finally { expected.close() }
@@ -1539,7 +1653,7 @@ function preflightMigrate(db: DatabaseSync) {
 export function pendingScrubbedKeyringAccounts(db: DatabaseSync): string[] {
   try {
     const { version, initialized } = preflightMigrate(db)
-    if (version === CURRENT_VERSION && v4ArchiveNeedsAuthScrub(db)) {
+    if (version === CURRENT_VERSION && currentArchiveNeedsAuthScrub(db)) {
       verifyHistory(db, initialized, true)
     }
     return collectScrubbedKeyringAccounts(db)
@@ -1548,17 +1662,159 @@ export function pendingScrubbedKeyringAccounts(db: DatabaseSync): string[] {
   }
 }
 
+function upgradeQueueAndReviewsToV5(db: DatabaseSync, now: string): void {
+  const baseMs = Date.parse(now)
+  const ts = (offset: number) => new Date(baseMs + offset).toISOString()
+  const hasReviews = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='correction'").get()
+  const tempTables = [
+    '_mig_job', '_mig_selection', '_mig_checkpoint', '_mig_part', '_mig_call',
+    '_mig_correction', '_mig_finalization', '_mig_review_limit',
+  ]
+  const dropTemps = () => {
+    for (const t of tempTables) {
+      try { db.exec(`DROP TABLE IF EXISTS temp.${t}`) } catch { /* ignore cleanup error */ }
+    }
+  }
+  dropTemps()
+  try {
+    db.exec('CREATE TEMP TABLE _mig_job AS SELECT rowid AS _rowid, id, request, fingerprint, source, project, selection, priority, state, intent, attempt, epoch, version, error FROM job ORDER BY rowid ASC')
+    db.exec('CREATE TEMP TABLE _mig_selection AS SELECT rowid AS _rowid, job, id, inputs FROM selection ORDER BY rowid ASC')
+    db.exec('CREATE TEMP TABLE _mig_checkpoint AS SELECT rowid AS _rowid, job, version, selection, attempt, seq, digest, header, format FROM checkpoint ORDER BY rowid ASC')
+    db.exec('CREATE TEMP TABLE _mig_part AS SELECT rowid AS _rowid, job, path, first, until, body FROM part ORDER BY rowid ASC')
+    db.exec('CREATE TEMP TABLE _mig_call AS SELECT rowid AS _rowid, job, id, attempt, answered FROM call ORDER BY rowid ASC')
+    if (hasReviews) {
+      db.exec('CREATE TEMP TABLE _mig_correction AS SELECT rowid AS _rowid, project, revision, job, version, valueId, slot, digest, decision FROM correction ORDER BY rowid ASC')
+      db.exec('CREATE TEMP TABLE _mig_finalization AS SELECT rowid AS _rowid, job, version, revision FROM finalization ORDER BY rowid ASC')
+      db.exec('CREATE TEMP TABLE _mig_review_limit AS SELECT rowid AS _rowid, job, version, revision FROM review_limit ORDER BY rowid ASC')
+      db.exec('DROP TRIGGER IF EXISTS seal_review; DROP TABLE review_limit; DROP TABLE finalization; DROP TABLE correction;')
+    }
+    db.exec('DROP TABLE call; DROP TABLE part; DROP TABLE checkpoint; DROP TABLE selection; DROP TABLE job;')
+
+    db.exec(queue)
+    db.exec('CREATE INDEX IF NOT EXISTS project_jobs ON job(project);')
+
+    const insertJob = db.prepare(`INSERT INTO job(
+      id,request,fingerprint,source,project,selection,priority,state,intent,attempt,epoch,version,error,
+      createdAt,controlVersion,pendingSelection,pendingResume,generation
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,0,1)`)
+    const jobs = db.prepare('SELECT * FROM temp._mig_job ORDER BY _rowid ASC').all()
+    for (let i = 0; i < jobs.length; i++) {
+      const r = jobs[i]!
+      insertJob.run(
+        r.id, r.request, r.fingerprint, r.source, r.project, r.selection, r.priority,
+        r.state, r.intent, r.attempt, r.epoch, r.version, r.error, ts(i),
+      )
+    }
+
+    const insertSel = db.prepare(`INSERT INTO selection(
+      job,id,ordinal,createdAt,historicalSnapshot,reprocessValueIds,inputs
+    ) VALUES(?,?,?,?,NULL,'[]',?)`)
+    const selOrdByJob = new Map<string, number>()
+    const selections = db.prepare('SELECT * FROM temp._mig_selection ORDER BY _rowid ASC').all()
+    for (let i = 0; i < selections.length; i++) {
+      const r = selections[i]!
+      const jobId = String(r.job)
+      const ord = (selOrdByJob.get(jobId) ?? 0) + 1
+      selOrdByJob.set(jobId, ord)
+      insertSel.run(r.job, r.id, ord, ts(i), r.inputs)
+    }
+
+    const insertCp = db.prepare(`INSERT INTO checkpoint(
+      job,version,selection,attempt,seq,digest,header,format,createdAt
+    ) VALUES(?,?,?,?,?,?,?,?,?)`)
+    const checkpoints = db.prepare('SELECT * FROM temp._mig_checkpoint ORDER BY _rowid ASC').all()
+    for (let i = 0; i < checkpoints.length; i++) {
+      const r = checkpoints[i]!
+      insertCp.run(r.job, r.version, r.selection, r.attempt, r.seq, r.digest, r.header, r.format, ts(i))
+    }
+
+    const insertPart = db.prepare('INSERT INTO part(job,path,first,until,body) VALUES(?,?,?,?,?)')
+    for (const r of db.prepare('SELECT * FROM temp._mig_part ORDER BY _rowid ASC').iterate()) {
+      insertPart.run(r.job, r.path, r.first, r.until, r.body)
+    }
+
+    const insertCall = db.prepare('INSERT INTO call(job,id,attempt,answered) VALUES(?,?,?,?)')
+    for (const r of db.prepare('SELECT * FROM temp._mig_call ORDER BY _rowid ASC').iterate()) {
+      insertCall.run(r.job, r.id, r.attempt, r.answered)
+    }
+
+    if (hasReviews) {
+      db.exec(reviews)
+      const insertCorr = db.prepare(`INSERT INTO correction(
+        project,revision,id,job,version,valueId,valueRevision,slot,digest,decision,included,candidate,createdAt
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,?)`)
+      const valRevByKey = new Map<string, number>()
+      const corrections = db.prepare('SELECT * FROM temp._mig_correction ORDER BY revision ASC, _rowid ASC').all()
+      for (let i = 0; i < corrections.length; i++) {
+        const r = corrections[i]!
+        const key = `${String(r.job)}\0${String(r.valueId)}`
+        const valRev = (valRevByKey.get(key) ?? 0) + 1
+        valRevByKey.set(key, valRev)
+        let included = 0
+        if (String(r.slot) === '[]') {
+          try {
+            const parsed = JSON.parse(String(r.decision)) as { action?: unknown; included?: unknown }
+            if (parsed.action === 'EDITED' && parsed.included !== false) included = 1
+          } catch { /* ignore */ }
+        }
+        insertCorr.run(
+          r.project, r.revision, randomUUID(), r.job, r.version, r.valueId, valRev,
+          r.slot, r.digest, r.decision, included, ts(i),
+        )
+      }
+
+      const insertFin = db.prepare(
+        'INSERT INTO finalization(job,version,revision,id,decisionDigest,createdAt) VALUES(?,?,?,?,?,?)',
+      )
+      const loadValuesAt = (jobId: string, ver: number): Map<string, DurableValue> | undefined => {
+        const cp = db.prepare('SELECT header FROM checkpoint WHERE job=? AND version=?').get(jobId, ver)
+        if (!cp) return undefined
+        try {
+          const packet = JSON.parse(String(cp.header)) as Record<string, unknown>
+          for (const part of db
+            .prepare('SELECT path,body FROM part WHERE job=? AND first<=? AND (until IS NULL OR until>?)')
+            .iterate(jobId, ver, ver)) {
+            place(packet, JSON.parse(String(part.path)), JSON.parse(String(part.body)))
+          }
+          const rawVals = (packet.snapshot as { values?: unknown } | undefined)?.values
+          if (!Array.isArray(rawVals)) return undefined
+          const parsed = durableValueSchema.array().safeParse(rawVals)
+          return parsed.success ? new Map(parsed.data.map(v => [v.id, v])) : undefined
+        } catch {
+          return undefined
+        }
+      }
+      const fins = db.prepare('SELECT * FROM temp._mig_finalization ORDER BY _rowid ASC').all()
+      for (let i = 0; i < fins.length; i++) {
+        const r = fins[i]!
+        const jobId = String(r.job)
+        const ver = Number(r.version)
+        const rev = Number(r.revision)
+        const decisionDigest = computeCutDigestFromDb(db, jobId, ver, rev, loadValuesAt(jobId, ver))
+        insertFin.run(jobId, ver, rev, randomUUID(), decisionDigest, ts(i))
+      }
+
+      const insertLimit = db.prepare('INSERT INTO review_limit(job,version,revision) VALUES(?,?,?)')
+      for (const r of db.prepare('SELECT * FROM temp._mig_review_limit ORDER BY _rowid ASC').iterate()) {
+        insertLimit.run(r.job, r.version, r.revision)
+      }
+    }
+  } finally {
+    dropTemps()
+  }
+}
+
 export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedKeyringAccounts: string[] } {
   try {
     const { version, initialized } = preflightMigrate(db)
     const scrubbedKeyringAccounts: string[] = []
-    const needsV4Scrub = version === CURRENT_VERSION ? v4ArchiveNeedsAuthScrub(db) : true
-    if (version === CURRENT_VERSION && !needsV4Scrub) {
+    const needsCurrentScrub = version === CURRENT_VERSION ? currentArchiveNeedsAuthScrub(db) : true
+    if (version === CURRENT_VERSION && !needsCurrentScrub) {
       return { scrubbedKeyringAccounts }
     }
     if (version === CURRENT_VERSION) {
       // Verify existing checkpoint digests BEFORE deleting keyring entries or rewriting any parts
-      // so v4 auth-URL repair can never silently legitimize pre-existing checkpoint corruption (#2).
+      // so auth-URL repair can never silently legitimize pre-existing checkpoint corruption (#2).
       verifyHistory(db, initialized, true)
     }
     const pendingKeyring = collectScrubbedKeyringAccounts(db)
@@ -1593,6 +1849,8 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
     }
     // Queue does not own the writer yet. Publish the entire schema and version together.
     db.exec('PRAGMA secure_delete=ON')
+    const fkWasOn = Number(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys ?? 0) === 1
+    if (initialized && fkWasOn) db.exec('PRAGMA foreign_keys=OFF')
     let needsVacuum = false
     try {
       db.exec('BEGIN IMMEDIATE')
@@ -1601,162 +1859,167 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
         db.exec(queue + library + projectChat + preferencesDdl)
       } else {
         const now = new Date().toISOString()
-        db.exec(preferencesDdl)
-        db.exec(extractionSchemaDdl)
-        db.exec(projectChat)
+        if (version < 4) {
+          db.exec(preferencesDdl)
+          db.exec(extractionSchemaDdl)
+          db.exec(projectChat)
 
-        // Rebuild schema_revision via rename-old + create-fresh-v4 so sqlite_schema matches fresh v4 verbatim
-        // while preserving every existing schema_revision.id UUID and ordinal.
-        const legacyRevisions = db.prepare(
-          'SELECT ordinal,id,projectId,definition,approved FROM schema_revision ORDER BY ordinal ASC'
-        ).all()
-        db.exec('ALTER TABLE schema_revision RENAME TO _legacy_schema_revision')
-        db.exec('DROP INDEX IF EXISTS project_schema')
-        db.exec(schemaRevisionDdl)
+          // Rebuild schema_revision via rename-old + create-fresh-v4 so sqlite_schema matches fresh DDL verbatim
+          // while preserving every existing schema_revision.id UUID and ordinal.
+          const legacyRevisions = db.prepare(
+            'SELECT ordinal,id,projectId,definition,approved FROM schema_revision ORDER BY ordinal ASC'
+          ).all()
+          db.exec('ALTER TABLE schema_revision RENAME TO _legacy_schema_revision')
+          db.exec('DROP INDEX IF EXISTS project_schema')
+          db.exec(schemaRevisionDdl)
 
-        const insertTemplate = db.prepare(
-          'INSERT INTO extraction_schema(id,projectId,name,createdAt) VALUES(?,?,?,?)'
-        )
-        const insertRevision = db.prepare(`
-          INSERT INTO schema_revision(
-            ordinal,id,projectId,extractionSchemaId,revisionNumber,origin,summary,createdAt,sourceCoverage,definition,approved,stabilisedAt
-          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-        `)
-        const templateByProject = new Map<string, { id: string; nextNumber: number }>()
-        for (const row of legacyRevisions) {
-          const projectId = String(row.projectId)
-          let template = templateByProject.get(projectId)
-          if (!template) {
-            template = { id: randomUUID(), nextNumber: 1 }
-            if (insertTemplate.run(template.id, projectId, 'Extraction Template', now).changes !== 1) invalid()
-            templateByProject.set(projectId, template)
-          }
-          const approved = Number(row.approved) === 1 ? 1 : 0
-          const stabilisedAt = approved === 1 ? now : null
-          const scrubbedRev = scrubDefinitionAuthUrls(String(row.definition))
-          if (scrubbedRev.changed) needsVacuum = true
-          const res = insertRevision.run(
-            Number(row.ordinal),
-            String(row.id),
-            projectId,
-            template.id,
-            template.nextNumber++,
-            'researcher-edit',
-            'Migrated template revision',
-            now,
-            null,
-            scrubbedRev.json,
-            approved,
-            stabilisedAt,
+          const insertTemplate = db.prepare(
+            'INSERT INTO extraction_schema(id,projectId,name,createdAt) VALUES(?,?,?,?)'
           )
-          if (res.changes !== 1) invalid()
-        }
-        const migratedCount = Number(db.prepare('SELECT count(*) AS n FROM schema_revision').get()?.n ?? -1)
-        if (migratedCount !== legacyRevisions.length) invalid()
-        db.exec('DROP TABLE _legacy_schema_revision')
-
-        if (version === 2 || version === 3) {
-          const legacyAdvice = db.prepare('SELECT ordinal,id,projectId,body FROM advice ORDER BY ordinal ASC').all()
-          if (legacyAdvice.length > 0) needsVacuum = true
-          const insertChat = db.prepare('INSERT INTO project_chat(id,projectId,entry,createdAt) VALUES(?,?,?,?)')
-          const insertSuggestedRevision = db.prepare(`
+          const insertRevision = db.prepare(`
             INSERT INTO schema_revision(
-              id,projectId,extractionSchemaId,revisionNumber,origin,summary,createdAt,sourceCoverage,definition,approved,stabilisedAt
-            ) VALUES(?,?,?,?,?,?,?,?,?,0,NULL)
+              ordinal,id,projectId,extractionSchemaId,revisionNumber,origin,summary,createdAt,sourceCoverage,definition,approved,stabilisedAt
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
           `)
-          const suggestionCountByProject = new Map<string, number>()
-          for (const row of legacyAdvice) {
+          const templateByProject = new Map<string, { id: string; nextNumber: number }>()
+          for (const row of legacyRevisions) {
             const projectId = String(row.projectId)
-            const body = JSON.parse(String(row.body)) as {
-              role?: unknown
-              scope?: unknown
-              target?: unknown
-              question?: unknown
-              answer?: unknown
-              definition?: unknown
+            let template = templateByProject.get(projectId)
+            if (!template) {
+              template = { id: randomUUID(), nextNumber: 1 }
+              if (insertTemplate.run(template.id, projectId, 'Extraction Template', now).changes !== 1) invalid()
+              templateByProject.set(projectId, template)
             }
-            const legacyRole = body?.role === 'schema' || body?.role === 'chat' ? body.role : null
-            const legacyScope = body?.scope === 'document' || body?.scope === 'records' ? body.scope : null
-            const rawTarget = body?.target && typeof body.target === 'object' && !Array.isArray(body.target)
-              ? body.target as { provider?: unknown; model?: unknown }
-              : null
-            const providerLabel = typeof rawTarget?.provider === 'string'
-              ? (LEGACY_PROVIDER_LABELS[rawTarget.provider] ?? (!containsAuthUrl(rawTarget.provider) ? rawTarget.provider.trim() : ''))
-              : ''
-            const modelLabel = typeof rawTarget?.model === 'string' && !containsAuthUrl(rawTarget.model)
-              ? rawTarget.model.trim()
-              : ''
-            const scopeLabel = legacyScope ? RECORD_SCOPE_WORDS[legacyScope].long : ''
-            const modelAttribution = [providerLabel, modelLabel].filter(Boolean).join(' · ')
-            const provenanceParts = [modelAttribution, scopeLabel].filter(Boolean)
-            const rawQuestion = typeof body?.question === 'string'
-              ? sliceUtf16Safe(body.question.trim(), PROJECT_CHAT_TEXT_LIMIT)
-              : ''
-            const rawAnswer = typeof body?.answer === 'string'
-              ? sliceUtf16Safe(body.answer.trim(), PROJECT_CHAT_TEXT_LIMIT)
-              : ''
-            const question = rawQuestion && !containsAuthUrl(rawQuestion) ? rawQuestion : ''
-            const answer = rawAnswer && !containsAuthUrl(rawAnswer) ? rawAnswer : ''
-            let parsedDefinition: ReturnType<typeof parseDraft> | null = null
-            if (body?.definition !== undefined) {
-              try { parsedDefinition = parseDraft(body.definition) } catch { parsedDefinition = null }
-              if (parsedDefinition && definitionContainsAuthUrl(parsedDefinition)) {
-                parsedDefinition = null
-              }
-            }
-            const hasSurvivingContent = Boolean(question || answer || parsedDefinition)
-            if (hasSurvivingContent && (legacyRole !== null || provenanceParts.length > 0)) {
-              const title = legacyRole === 'schema' ? 'Legacy template suggestion' : 'Legacy conversation'
-              const fallbackChoice = legacyRole === 'schema' ? 'Template suggestion' : 'Conversation'
-              const choice = sliceUtf16Safe(provenanceParts.join(' · ') || fallbackChoice, STEP_LABEL_LIMIT).trim()
-              if (choice) {
-                const stepEntry = JSON.stringify({ kind: 'step', title, choice })
-                if (insertChat.run(randomUUID(), projectId, stepEntry, now).changes !== 1) invalid()
-              }
-            }
-            if (question) {
-              const entry = JSON.stringify({ kind: 'message', role: 'user', text: question })
-              if (insertChat.run(randomUUID(), projectId, entry, now).changes !== 1) invalid()
-            }
-            if (answer) {
-              const entry = JSON.stringify({ kind: 'message', role: 'assistant', text: answer })
-              if (insertChat.run(randomUUID(), projectId, entry, now).changes !== 1) invalid()
-            }
-            if (parsedDefinition) {
-              const migratedDefinition = parsedDefinition.recordScope === null && legacyScope !== null
-                ? { ...parsedDefinition, recordScope: legacyScope }
-                : parsedDefinition
-              const count = (suggestionCountByProject.get(projectId) ?? 0) + 1
-              suggestionCountByProject.set(projectId, count)
-              const schemaId = randomUUID()
-              const schemaName = count === 1
-                ? 'Migrated Template Suggestion'
-                : `Migrated Template Suggestion ${count}`
-              const summaryPrefix = 'Migrated legacy template suggestion'
-              const trimmedAttr = sliceUtf16Safe(modelAttribution, STEP_LABEL_LIMIT - summaryPrefix.length - 3).trim()
-              const revisionSummary = trimmedAttr
-                ? `${summaryPrefix} (${trimmedAttr})`
-                : summaryPrefix
-              if (insertTemplate.run(schemaId, projectId, schemaName, now).changes !== 1) invalid()
-              const revRes = insertSuggestedRevision.run(
-                randomUUID(),
-                projectId,
-                schemaId,
-                1,
-                'suggestion',
-                revisionSummary,
-                now,
-                null,
-                JSON.stringify(migratedDefinition),
-              )
-              if (revRes.changes !== 1) invalid()
-            }
+            const approved = Number(row.approved) === 1 ? 1 : 0
+            const stabilisedAt = approved === 1 ? now : null
+            const scrubbedRev = scrubDefinitionAuthUrls(String(row.definition))
+            if (scrubbedRev.changed) needsVacuum = true
+            const res = insertRevision.run(
+              Number(row.ordinal),
+              String(row.id),
+              projectId,
+              template.id,
+              template.nextNumber++,
+              'researcher-edit',
+              'Migrated template revision',
+              now,
+              null,
+              scrubbedRev.json,
+              approved,
+              stabilisedAt,
+            )
+            if (res.changes !== 1) invalid()
           }
-          db.exec('DROP TABLE advice')
+          const migratedCount = Number(db.prepare('SELECT count(*) AS n FROM schema_revision').get()?.n ?? -1)
+          if (migratedCount !== legacyRevisions.length) invalid()
+          db.exec('DROP TABLE _legacy_schema_revision')
+
+          if (version === 2 || version === 3) {
+            const legacyAdvice = db.prepare('SELECT ordinal,id,projectId,body FROM advice ORDER BY ordinal ASC').all()
+            if (legacyAdvice.length > 0) needsVacuum = true
+            const insertChat = db.prepare('INSERT INTO project_chat(id,projectId,entry,createdAt) VALUES(?,?,?,?)')
+            const insertSuggestedRevision = db.prepare(`
+              INSERT INTO schema_revision(
+                id,projectId,extractionSchemaId,revisionNumber,origin,summary,createdAt,sourceCoverage,definition,approved,stabilisedAt
+              ) VALUES(?,?,?,?,?,?,?,?,?,0,NULL)
+            `)
+            const suggestionCountByProject = new Map<string, number>()
+            for (const row of legacyAdvice) {
+              const projectId = String(row.projectId)
+              const body = JSON.parse(String(row.body)) as {
+                role?: unknown
+                scope?: unknown
+                target?: unknown
+                question?: unknown
+                answer?: unknown
+                definition?: unknown
+              }
+              const legacyRole = body?.role === 'schema' || body?.role === 'chat' ? body.role : null
+              const legacyScope = body?.scope === 'document' || body?.scope === 'records' ? body.scope : null
+              const rawTarget = body?.target && typeof body.target === 'object' && !Array.isArray(body.target)
+                ? body.target as { provider?: unknown; model?: unknown }
+                : null
+              const providerLabel = typeof rawTarget?.provider === 'string'
+                ? (LEGACY_PROVIDER_LABELS[rawTarget.provider] ?? (!containsAuthUrl(rawTarget.provider) ? rawTarget.provider.trim() : ''))
+                : ''
+              const modelLabel = typeof rawTarget?.model === 'string' && !containsAuthUrl(rawTarget.model)
+                ? rawTarget.model.trim()
+                : ''
+              const scopeLabel = legacyScope ? RECORD_SCOPE_WORDS[legacyScope].long : ''
+              const modelAttribution = [providerLabel, modelLabel].filter(Boolean).join(' · ')
+              const provenanceParts = [modelAttribution, scopeLabel].filter(Boolean)
+              const rawQuestion = typeof body?.question === 'string'
+                ? sliceUtf16Safe(body.question.trim(), PROJECT_CHAT_TEXT_LIMIT)
+                : ''
+              const rawAnswer = typeof body?.answer === 'string'
+                ? sliceUtf16Safe(body.answer.trim(), PROJECT_CHAT_TEXT_LIMIT)
+                : ''
+              const question = rawQuestion && !containsAuthUrl(rawQuestion) ? rawQuestion : ''
+              const answer = rawAnswer && !containsAuthUrl(rawAnswer) ? rawAnswer : ''
+              let parsedDefinition: ReturnType<typeof parseDraft> | null = null
+              if (body?.definition !== undefined) {
+                try { parsedDefinition = parseDraft(body.definition) } catch { parsedDefinition = null }
+                if (parsedDefinition && definitionContainsAuthUrl(parsedDefinition)) {
+                  parsedDefinition = null
+                }
+              }
+              const hasSurvivingContent = Boolean(question || answer || parsedDefinition)
+              if (hasSurvivingContent && (legacyRole !== null || provenanceParts.length > 0)) {
+                const title = legacyRole === 'schema' ? 'Legacy template suggestion' : 'Legacy conversation'
+                const fallbackChoice = legacyRole === 'schema' ? 'Template suggestion' : 'Conversation'
+                const choice = sliceUtf16Safe(provenanceParts.join(' · ') || fallbackChoice, STEP_LABEL_LIMIT).trim()
+                if (choice) {
+                  const stepEntry = JSON.stringify({ kind: 'step', title, choice })
+                  if (insertChat.run(randomUUID(), projectId, stepEntry, now).changes !== 1) invalid()
+                }
+              }
+              if (question) {
+                const entry = JSON.stringify({ kind: 'message', role: 'user', text: question })
+                if (insertChat.run(randomUUID(), projectId, entry, now).changes !== 1) invalid()
+              }
+              if (answer) {
+                const entry = JSON.stringify({ kind: 'message', role: 'assistant', text: answer })
+                if (insertChat.run(randomUUID(), projectId, entry, now).changes !== 1) invalid()
+              }
+              if (parsedDefinition) {
+                const migratedDefinition = parsedDefinition.recordScope === null && legacyScope !== null
+                  ? { ...parsedDefinition, recordScope: legacyScope }
+                  : parsedDefinition
+                const count = (suggestionCountByProject.get(projectId) ?? 0) + 1
+                suggestionCountByProject.set(projectId, count)
+                const schemaId = randomUUID()
+                const schemaName = count === 1
+                  ? 'Migrated Template Suggestion'
+                  : `Migrated Template Suggestion ${count}`
+                const summaryPrefix = 'Migrated legacy template suggestion'
+                const trimmedAttr = sliceUtf16Safe(modelAttribution, STEP_LABEL_LIMIT - summaryPrefix.length - 3).trim()
+                const revisionSummary = trimmedAttr
+                  ? `${summaryPrefix} (${trimmedAttr})`
+                  : summaryPrefix
+                if (insertTemplate.run(schemaId, projectId, schemaName, now).changes !== 1) invalid()
+                const revRes = insertSuggestedRevision.run(
+                  randomUUID(),
+                  projectId,
+                  schemaId,
+                  1,
+                  'suggestion',
+                  revisionSummary,
+                  now,
+                  null,
+                  JSON.stringify(migratedDefinition),
+                )
+                if (revRes.changes !== 1) invalid()
+              }
+            }
+            db.exec('DROP TABLE advice')
+          }
         }
+
+        // Upgrade v0/v1/v2/v3/v4 queue + review tables to v5 DDL verbatim.
+        upgradeQueueAndReviewsToV5(db, now)
 
         // Scrub legacy auth URLs deterministically across every remaining table
-        // (project, extraction_schema, connection, selection, part/checkpoint, correction, project_chat).
+        // (project, extraction_schema, connection, selection, part/checkpoint, command, correction, project_chat).
         if (scrubArchiveAuthUrls(db, scrubbedKeyringAccounts, verifiedDeleted)) {
           needsVacuum = true
           verifyCheckpoints(db)
@@ -1772,7 +2035,10 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
         db.exec('VACUUM')
       }
       return { scrubbedKeyringAccounts }
-    } finally { if (db.isTransaction) db.exec('ROLLBACK') }
+    } finally {
+      if (db.isTransaction) db.exec('ROLLBACK')
+      if (initialized && fkWasOn) db.exec('PRAGMA foreign_keys=ON')
+    }
   } catch (error) { throw error instanceof ArchiveError ? error : Error('migration_failed') }
 }
 

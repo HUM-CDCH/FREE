@@ -11,6 +11,11 @@ export type DurableReviewProgress={extractionId:string;snapshotVersion:number;fe
 export type DurableState=DurableRead&{fieldPreview?:FieldPreview[];discovery?:{found:{segment:string;label:string|null;ranges?:SourceRange[]}[]}|null}
 
 const READ_RETRY_DELAYS = [1000, 2000] as const
+let durableHttpForbidden = false
+/** Prevents uninjected HTTP durable calls in Desktop builds (fail-closed guard). */
+export function setDurableHttpForbidden(forbidden: boolean): void {
+  durableHttpForbidden = forbidden
+}
 function waitForReadRetry(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     const onAbort = () => {
@@ -31,6 +36,7 @@ function waitForReadRetry(ms: number, signal?: AbortSignal): Promise<void> {
  * JSON are terminal; replaying a correction or a control command could apply it twice. An HTTP error keeps its status
  * and code, whatever its body. */
 export async function durableRequest<T>(url:string,body?:unknown,signal?:AbortSignal):Promise<T> {
+  if (durableHttpForbidden) throw new Error('desktop_http_forbidden')
   for (let attempt = 0; ; attempt += 1) {
     signal?.throwIfAborted()
     let response: Response | undefined
@@ -81,24 +87,50 @@ export async function readDurableHead(id: string, signal?: AbortSignal): Promise
   return state
 }
 
+export async function readDurableWith(
+  readHead: (id: string, signal?: AbortSignal) => Promise<DurableState>,
+  readValuesFn: (id: string, query: Record<string, string | number>, signal?: AbortSignal) => Promise<DurablePage>,
+  id: string,
+  signal?: AbortSignal,
+  previous: DurablePage | null = null,
+  pages = true,
+  onState?: (state: DurableState) => DurablePage | null | void,
+  forcePage = false,
+): Promise<{ state: DurableState; page: DurablePage | null; pageError?: unknown }> {
+  const state = await readHead(id, signal)
+  // A local save may have advanced the page while this poll was reading the head.
+  const current = onState?.(state)
+  if (current !== undefined) previous = current
+  if (previous?.snapshotVersion === state.snapshotVersion && previous.feedbackVersion > state.feedbackVersion)
+    return { state, page: previous }
+  const sameFinalization = !previous || state.latestFinalization === undefined || pageFinalizationId(previous) === (state.latestFinalization?.id ?? null)
+  if (!pages || (!forcePage && previous && previous.snapshotVersion === state.snapshotVersion && previous.feedbackVersion === state.feedbackVersion
+    && (previous.assessmentVersion ?? 0) === (state.assessmentVersion ?? 0) && sameFinalization))
+    return { state, page: previous }
+  // A changed head without a locally applied delta requires a complete cut.
+  try {
+    return {
+      state,
+      page: await readValuesFn(
+        id,
+        {
+          snapshotVersion: state.snapshotVersion,
+          ...(state.assessmentVersion === undefined ? {} : { assessmentVersion: state.assessmentVersion }),
+        },
+        signal,
+      ),
+    }
+  } catch (pageError) {
+    if (signal?.aborted) throw pageError
+    return { state, page: previous, pageError }
+  }
+}
+
 /** The Extraction's state and, with `pages`, every value of its latest results. A poll reads the values again only
  *  once new results, decisions, assessments, or finalizations are saved (`previous` is the last read), or when
  *  `forcePage` is true. A failed values read keeps `previous` and says why (`pageError`), so the state read before it is not lost. */
 export async function readDurable(id:string,signal?:AbortSignal,previous:DurablePage|null=null,pages=true,onState?:(state:DurableState)=>DurablePage|null|void,forcePage=false):Promise<{state:DurableState;page:DurablePage|null;pageError?:unknown}> {
-  const state = await readDurableHead(id, signal)
-  // A local save may have advanced the page while this poll was reading the head.
-  const current=onState?.(state)
-  if(current!==undefined)previous=current
-  if(previous?.snapshotVersion===state.snapshotVersion&&previous.feedbackVersion>state.feedbackVersion)
-    return {state,page:previous}
-  const sameFinalization=!previous||state.latestFinalization===undefined||pageFinalizationId(previous)===(state.latestFinalization?.id??null)
-  if(!pages||(!forcePage&&previous&&previous.snapshotVersion===state.snapshotVersion&&previous.feedbackVersion===state.feedbackVersion
-    &&(previous.assessmentVersion??0)===(state.assessmentVersion??0)&&sameFinalization))
-    return {state,page:previous}
-  // A changed head without a locally applied delta requires a complete cut.
-  try {return {state,page:await readValues(id,{snapshotVersion:state.snapshotVersion,
-    ...(state.assessmentVersion===undefined?{}:{assessmentVersion:state.assessmentVersion})},signal)}}
-  catch(pageError) {if(signal?.aborted)throw pageError;return {state,page:previous,pageError}}
+  return readDurableWith(readDurableHead, readValues, id, signal, previous, pages, onState, forcePage)
 }
 export const readDurableHistory=(id:string,signal?:AbortSignal)=>durableRequest<DurableHistory>(`${durableRoot(id)}/history`,undefined,signal)
 /** History's saved versions without their values or any call's request: small however long the run. */

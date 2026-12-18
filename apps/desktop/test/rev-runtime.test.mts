@@ -132,7 +132,8 @@ test('deciding on doc B keeps finalized doc A finalized on review and export, wh
   const ws = new Workspace(q, lib, connections, engine, reviews, async () => {}, render, async () => ({ ready: true }))
   const exportedB64 = (await ws.call('export', { id: jobA.id, version: 1, revision: readA.revision, format: 'json' })) as string
   const exported = JSON.parse(Buffer.from(exportedB64, 'base64').toString('utf8'))
-  assert.equal(exported.revision, 2)
+  assert.equal(exported.resultsVersion, 1)
+  assert.equal(exported.decisionsVersion, 2)
   assert.equal(exported.reviewed, true)
 
   assert.equal(reviews.read(jobA.id, 1, 0).finalized, false)

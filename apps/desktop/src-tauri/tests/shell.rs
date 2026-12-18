@@ -152,7 +152,22 @@ fn operations() {
         "deleteWeights",
         "setPreferences",
         "markdown",
+        "parsedDocument",
         "review",
+        "durableRead",
+        "durablePage",
+        "durableCommand",
+        "durableSaveSelection",
+        "durableAdoptSelection",
+        "durableSaveCorrection",
+        "durableSaveCellApproval",
+        "durableFinalize",
+        "durableHistory",
+        "documentHistory",
+        "valueHistory",
+        "durableFeedback",
+        "durableSetFeedbackIncluded",
+        "comparePages",
         "keyring",
         "addConnection",
         "reauthorize",
@@ -225,6 +240,42 @@ fn operations() {
         )
         .is_err()
     );
+
+    let save_req: SaveExport = serde_json::from_value(json!({
+        "format": "xlsx",
+        "filename": "../report:2026?.xlsx",
+        "data": "AQID"
+    }))
+    .unwrap();
+    assert_eq!(export_format(&save_req.format).unwrap(), "xlsx");
+    assert_eq!(export_bytes(&save_req.data).unwrap(), vec![1, 2, 3]);
+    assert_eq!(
+        export_filename_hint(save_req.filename.as_deref(), "xlsx"),
+        "report2026.xlsx"
+    );
+    assert_eq!(export_filename_hint(None, "csv"), "FREE.csv");
+    assert_eq!(export_filename_hint(Some("...///..."), "json"), "FREE.json");
+    assert_eq!(
+        export_filename_hint(Some("compare-diff"), "csv"),
+        "compare-diff.csv"
+    );
+    assert_eq!(
+        export_filename_hint(Some("Atlante àà"), "csv"),
+        "Atlante àà.csv"
+    );
+    assert_eq!(
+        export_filename_hint(Some("résumé.CSV"), "csv"),
+        "résumé.csv"
+    );
+    assert!(
+        serde_json::from_value::<SaveExport>(json!({
+            "format": "csv",
+            "data": "AQID",
+            "extra": true
+        }))
+        .is_err()
+    );
+    assert!(export_format("pdf").is_err());
 }
 #[test]
 fn private_operations() {
@@ -238,6 +289,7 @@ fn private_operations() {
         "choosePDF",
         "exit",
         "export",
+        "saveExport",
         "load",
         "set",
         "sql",

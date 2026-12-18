@@ -4,6 +4,8 @@ import {
   readdirSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs'
 import { basename, join, resolve, win32 } from 'node:path'
+import type { ParsedDocument } from 'extraction/parsed-document'
+import { keiExpManifestSchema, keiExpPageSchema, parsedDocumentFromKeiExp } from '../../studio/api/_kei_exp.ts'
 import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract.ts'
 import { assertSchemaDefinitionSize } from './definition.ts'
 import type { Inputs, Queue } from './queue.ts'
@@ -329,6 +331,49 @@ export class Library {
       if (pageNumber < pageCount) byteOffset += 2 // '\n\n' separator in UTF-8
     }
     return { markdown: parts.join('\n\n'), pageSpans, pageCount }
+  }
+  parsedDocument(sourceRevisionId: string): { document: ParsedDocument; markdown: string } {
+    const { source, files } = this.published(sourceRevisionId)
+    const pdfStat = lstatSync(source.pdf)
+    if (!pdfStat.isFile() || pdfStat.nlink !== 1) throw Error('Source changed')
+    const pageCount = Number(files.manifest.page_count)
+    const rawManifest = files.manifest as Record<string, unknown>
+    const manifest = keiExpManifestSchema.parse({
+      ...rawManifest,
+      started: rawManifest.started ?? null,
+      seconds: rawManifest.seconds ?? null,
+      incomplete: rawManifest.incomplete ?? null,
+    })
+    const pages = []
+    for (let pageNumber = 1; pageNumber <= pageCount; pageNumber++) {
+      const rawPage = files.checkedPage(pageNumber) as Record<string, unknown>
+      pages.push(
+        keiExpPageSchema.parse({
+          ...rawPage,
+          warnings: Array.isArray(rawPage.warnings) ? rawPage.warnings : [],
+        }),
+      )
+    }
+    const createdAt =
+      typeof manifest.started === 'string' && !Number.isNaN(Date.parse(manifest.started))
+        ? new Date(manifest.started)
+        : new Date()
+    const translated = parsedDocumentFromKeiExp(
+      source.id,
+      manifest,
+      pages,
+      {
+        sha256: source.sha256,
+        originalFilename: displayName(source.name),
+        byteSize: pdfStat.size,
+      },
+      createdAt,
+      { allowIncomplete: true },
+    )
+    return {
+      document: translated.document,
+      markdown: new TextDecoder('utf-8').decode(translated.markdown),
+    }
   }
   source(id: string): Source {
     return this.sourceRow(this.q.db.prepare(sourceQuery + ' WHERE s.id=?').get(id), true)

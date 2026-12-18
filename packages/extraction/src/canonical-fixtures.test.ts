@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { stableJson } from 'db'
-import { fieldMeaning, modelDigest } from './durable-feedback.js'
+import { stableJson as dbStableJson } from 'db'
+import { fieldMeaning, modelDigest, stableJson } from './durable-feedback.js'
 import { canonicalIntent } from './extraction-method.js'
 import { schemaNodeSchema } from './schema.js'
 
@@ -37,6 +37,7 @@ const stableDivergences: Record<string, [text: string, reason: string]> = {
 for (const [name, expected] of Object.entries(fixtures.canonical)) {
   test(`stableJson — ${name}`, t => {
     const actual = stableJson(expected.input)
+    assert.equal(actual, dbStableJson(expected.input))
     const known = stableDivergences[name]
     if (known) {
       assert.equal(actual, known[0])

@@ -200,10 +200,10 @@ test('migrations are idempotent and reject incompatible data without writes', as
   db.exec('PRAGMA user_version=9')
   assert.throws(() => migrate(db), /unsupported_version/)
   assert.equal(version(db), 9)
-  db.exec('PRAGMA user_version=4')
+  db.exec('PRAGMA user_version=' + CURRENT_VERSION)
   q.write(() => db.exec("UPDATE source_revision SET id='../x'"))
   assert.throws(() => migrate(db), /invalid_archive/)
-  assert.equal(version(db), 4)
+  assert.equal(version(db), CURRENT_VERSION)
   const fresh = new DatabaseSync(':memory:')
   try {
     migrate(fresh)
@@ -374,7 +374,7 @@ for (const kind of [
     const copy = join(dirname(root), 'copy')
     const s = await legacy.importPDF(legacy.createProject('AAA').id, file)
     new Connections(q, root)
-    new Reviews(q)
+    legacy.reviews()
     q.admit(randomUUID(), {
       projectId: s.projectId,
       sourceRevisionId: s.id,

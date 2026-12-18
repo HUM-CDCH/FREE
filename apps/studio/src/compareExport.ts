@@ -29,7 +29,7 @@ const CELL_LIMIT = 32_000
 const csvBlob = (table: Table) => new Blob([serializeCsv(table)], { type: 'text/csv;charset=utf-8' })
 const fitCell = (value: CellValue): CellValue =>
   typeof value === 'string' && value.length > CELL_LIMIT
-    ? `${value.slice(0, CELL_LIMIT)}… [cut: the full value is in Studio]`
+    ? `${value.slice(0, CELL_LIMIT)}… [cut: the full value is in FREE]`
     : value
 const fitTable = (table: Table): Table => ({
   ...table,
@@ -299,9 +299,12 @@ export async function downloadDocumentCompareExport(options: {
   laterLabel: string
   scopeLabel: string
   format: CompareExportFormat
+  download?: (blob: Blob, filename: string) => void | Promise<void>
 }): Promise<void> {
   const blob = await documentCompareExportBlob(options)
-  downloadBlob(blob, createExportFilename(options.sourceDocumentName, options.format, 'compare-runs'))
+  const filename = createExportFilename(options.sourceDocumentName, options.format, 'compare-runs')
+  if (options.download) await options.download(blob, filename)
+  else downloadBlob(blob, filename)
 }
 
 export function buildBatchCompareTables(options: {
@@ -471,9 +474,12 @@ export async function downloadBatchCompareExport(options: {
   scopeLabel: string
   format: CompareExportFormat
   canDownload?: () => boolean
+  download?: (blob: Blob, filename: string) => void | Promise<void>
 }): Promise<void> {
   const blob = await batchCompareExportBlob(options)
   if (options.canDownload && !options.canDownload()) return
   const stem = `${options.target.extractionSchemaName}-rev${options.baseline.schemaRevisionNumber}-vs-rev${options.target.schemaRevisionNumber}`
-  downloadBlob(blob, createExportFilename(stem, options.format, 'batch-compare'))
+  const filename = createExportFilename(stem, options.format, 'batch-compare')
+  if (options.download) await options.download(blob, filename)
+  else downloadBlob(blob, filename)
 }

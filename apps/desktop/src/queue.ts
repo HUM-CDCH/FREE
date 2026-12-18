@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
+import type { DurableStatus } from 'extraction/durable-contract'
 
 export type Inputs = {
   projectId: string
@@ -20,8 +21,42 @@ export type Job = {
   epoch: number
   version: number
   intent: 'RUN' | 'PAUSE' | 'STOP'
+  error: string | null
+  createdAt: string
+  controlVersion: number
+  pendingSelection: string | null
+  pendingResume: boolean
+  generation: number
 }
-type Value = { id: string; selectionId: string; [key: string]: unknown }
+export type SelectionRow = {
+  job: string
+  id: string
+  ordinal: number
+  createdAt: string
+  historicalSnapshot: number | null
+  reprocessValueIds: string[]
+  inputs: Inputs
+}
+export type CheckpointMeta = {
+  version: number
+  selection: string
+  attempt: string
+  seq: number
+  digest: string
+  createdAt: string
+}
+export type DurableCommandAction = 'pause' | 'resume' | 'stop' | 'retry' | 'editing' | 'discard'
+export type DurableCommandInput = {
+  id: string
+  expectedVersion: number
+  action: DurableCommandAction
+}
+export type DurableCommandResult = {
+  controlVersion: number
+  status: DurableStatus
+  pendingResume: boolean
+}
+type Value = { id: string; selectionId: string; lineage?: unknown; [key: string]: unknown }
 export type Packet = {
   snapshot: {
     values: Value[]
@@ -33,6 +68,19 @@ export type Packet = {
 }
 type Hook = (point: 'admit' | 'snapshot' | 'commit') => void
 
+export function durableStatusOf(job: Pick<Job, 'state' | 'intent'>): DurableStatus {
+  if (job.intent === 'STOP') return job.state === 'stopped' ? 'STOPPED' : 'STOPPING'
+  if (job.state === 'complete') return 'COMPLETED'
+  if (job.state === 'failed') return 'FAILED'
+  if (job.state === 'stopped') return 'STOPPED'
+  if (job.intent === 'PAUSE') {
+    return job.state === 'paused' || job.state === 'interrupted' ? 'PAUSED' : 'PAUSING'
+  }
+  if (job.state === 'queued') return 'QUEUED'
+  if (job.state === 'running') return 'RUNNING'
+  return 'PAUSED'
+}
+
 export const schema = `
 CREATE TABLE IF NOT EXISTS job(
   id TEXT PRIMARY KEY, request TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL,
@@ -40,16 +88,26 @@ CREATE TABLE IF NOT EXISTS job(
   state TEXT NOT NULL CHECK(state IN ('queued','running','interrupted','paused','stopped','complete','failed')),
   intent TEXT NOT NULL CHECK(intent IN ('RUN','PAUSE','STOP')),
   attempt TEXT, epoch INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 0, error TEXT,
-  FOREIGN KEY(id,selection) REFERENCES selection(job,id) DEFERRABLE INITIALLY DEFERRED
+  createdAt TEXT NOT NULL,
+  controlVersion INTEGER NOT NULL DEFAULT 0,
+  pendingSelection TEXT,
+  pendingResume INTEGER NOT NULL DEFAULT 0 CHECK(pendingResume IN (0,1)),
+  generation INTEGER NOT NULL DEFAULT 1,
+  FOREIGN KEY(id,selection) REFERENCES selection(job,id) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY(id,pendingSelection) REFERENCES selection(job,id) DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS unfinished ON job(source) WHERE state NOT IN ('complete','stopped');
 CREATE TABLE IF NOT EXISTS selection(
-  job TEXT REFERENCES job(id) ON DELETE CASCADE, id TEXT, inputs TEXT NOT NULL CHECK(json_valid(inputs)),
-  PRIMARY KEY(job,id)
+  job TEXT REFERENCES job(id) ON DELETE CASCADE, id TEXT, ordinal INTEGER NOT NULL DEFAULT 1,
+  createdAt TEXT NOT NULL, historicalSnapshot INTEGER,
+  reprocessValueIds TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(reprocessValueIds)),
+  inputs TEXT NOT NULL CHECK(json_valid(inputs)),
+  PRIMARY KEY(job,id), UNIQUE(job,ordinal)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS checkpoint(
   job TEXT, version INTEGER, selection TEXT NOT NULL, attempt TEXT NOT NULL, seq INTEGER NOT NULL,
   digest TEXT NOT NULL, header TEXT NOT NULL, format INTEGER NOT NULL DEFAULT 1,
+  createdAt TEXT NOT NULL,
   PRIMARY KEY(job,version), UNIQUE(job,attempt,seq),
   FOREIGN KEY(job,selection) REFERENCES selection(job,id) ON DELETE CASCADE
 ) STRICT;
@@ -62,6 +120,12 @@ CREATE TABLE IF NOT EXISTS call(
   job TEXT REFERENCES job(id) ON DELETE CASCADE, id TEXT, attempt TEXT NOT NULL, answered INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(job,id)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS command(
+  id TEXT PRIMARY KEY, job TEXT NOT NULL REFERENCES job(id) ON DELETE CASCADE,
+  payload TEXT NOT NULL CHECK(json_valid(payload)),
+  response TEXT NOT NULL CHECK(json_valid(response))
+) STRICT;
+CREATE INDEX IF NOT EXISTS job_commands ON command(job);
 `
 
 function sorted(value: object) {
@@ -228,20 +292,77 @@ export class Queue {
         return this.get(String(admitted.id))
       }
       const id = randomUUID()
-      this.db.prepare(`INSERT INTO job(id,request,fingerprint,source,project,selection,priority,state,intent)
-        VALUES(?,?,?,?,?,?,?,'queued','RUN')`)
-        .run(id, request, fingerprint, inputs.sourceRevisionId, inputs.projectId, inputs.selectionId, priority)
-      this.db.prepare('INSERT INTO selection VALUES(?,?,?)').run(id, inputs.selectionId, body)
+      const now = new Date().toISOString()
+      this.db.prepare(`INSERT INTO job(id,request,fingerprint,source,project,selection,priority,state,intent,createdAt)
+        VALUES(?,?,?,?,?,?,?,'queued','RUN',?)`)
+        .run(id, request, fingerprint, inputs.sourceRevisionId, inputs.projectId, inputs.selectionId, priority, now)
+      this.db.prepare(`INSERT INTO selection(job,id,ordinal,createdAt,historicalSnapshot,reprocessValueIds,inputs)
+        VALUES(?,?,1,?,NULL,'[]',?)`).run(id, inputs.selectionId, now, body)
       this.hook?.('admit')
       return this.get(id)
     })
   }
 
   get(id: string): Job {
-    const row = this.db.prepare(`SELECT j.id,j.state,j.intent,j.attempt,j.epoch,j.version,s.inputs
+    const row = this.db.prepare(`SELECT j.id,j.state,j.intent,j.attempt,j.epoch,j.version,j.error,
+      j.createdAt,j.controlVersion,j.pendingSelection,j.pendingResume,j.generation,s.inputs
       FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection WHERE j.id=?`).get(id)
     if (!row) throw Error('Unknown extraction')
-    return { ...row, inputs: JSON.parse(String(row.inputs)) } as Job
+    return {
+      id: String(row.id),
+      state: String(row.state) as Job['state'],
+      intent: String(row.intent) as Job['intent'],
+      attempt: row.attempt == null ? null : String(row.attempt),
+      epoch: Number(row.epoch),
+      version: Number(row.version),
+      error: row.error == null ? null : String(row.error),
+      createdAt: String(row.createdAt),
+      controlVersion: Number(row.controlVersion),
+      pendingSelection: row.pendingSelection == null ? null : String(row.pendingSelection),
+      pendingResume: row.pendingResume === 1,
+      generation: Number(row.generation),
+      inputs: JSON.parse(String(row.inputs)),
+    }
+  }
+
+  selections(id: string): SelectionRow[] {
+    return this.db.prepare(`SELECT job,id,ordinal,createdAt,historicalSnapshot,reprocessValueIds,inputs
+      FROM selection WHERE job=? ORDER BY ordinal ASC`).all(id).map(row => ({
+      job: String(row.job),
+      id: String(row.id),
+      ordinal: Number(row.ordinal),
+      createdAt: String(row.createdAt),
+      historicalSnapshot: row.historicalSnapshot == null ? null : Number(row.historicalSnapshot),
+      reprocessValueIds: JSON.parse(String(row.reprocessValueIds)) as string[],
+      inputs: JSON.parse(String(row.inputs)) as Inputs,
+    }))
+  }
+
+  selection(id: string, selectionId: string): SelectionRow | undefined {
+    const row = this.db.prepare(`SELECT job,id,ordinal,createdAt,historicalSnapshot,reprocessValueIds,inputs
+      FROM selection WHERE job=? AND id=?`).get(id, selectionId)
+    if (!row) return undefined
+    return {
+      job: String(row.job),
+      id: String(row.id),
+      ordinal: Number(row.ordinal),
+      createdAt: String(row.createdAt),
+      historicalSnapshot: row.historicalSnapshot == null ? null : Number(row.historicalSnapshot),
+      reprocessValueIds: JSON.parse(String(row.reprocessValueIds)) as string[],
+      inputs: JSON.parse(String(row.inputs)) as Inputs,
+    }
+  }
+
+  checkpoints(id: string): CheckpointMeta[] {
+    return this.db.prepare(`SELECT version,selection,attempt,seq,digest,createdAt
+      FROM checkpoint WHERE job=? ORDER BY version ASC`).all(id).map(row => ({
+      version: Number(row.version),
+      selection: String(row.selection),
+      attempt: String(row.attempt),
+      seq: Number(row.seq),
+      digest: String(row.digest),
+      createdAt: String(row.createdAt),
+    }))
   }
 
   claim(): Job | undefined {
@@ -313,8 +434,9 @@ export class Queue {
       if (final && (intent !== 'RUN' || this.db.prepare('SELECT 1 FROM call WHERE job=? AND attempt=? AND answered=0')
         .get(job.id, job.attempt))) throw Error('Cannot complete while draining')
       const next = version + 1
-      this.db.prepare(`INSERT INTO checkpoint(job,version,selection,attempt,seq,digest,header) VALUES(?,?,?,?,?,?,?)`)
-        .run(job.id, next, job.inputs.selectionId, job.attempt, seq, digest, header)
+      const now = new Date().toISOString()
+      this.db.prepare(`INSERT INTO checkpoint(job,version,selection,attempt,seq,digest,header,createdAt) VALUES(?,?,?,?,?,?,?,?)`)
+        .run(job.id, next, job.inputs.selectionId, job.attempt, seq, digest, header, now)
       const close = this.db.prepare('UPDATE part SET until=? WHERE job=? AND path=? AND until IS NULL')
       const open = this.db.prepare('INSERT INTO part(job,path,first,body) VALUES(?,?,?,?)')
       for (const [key, { body }] of live) if (parts.get(key)?.body !== body) close.run(next, job.id, key)
@@ -333,27 +455,180 @@ export class Queue {
 
   command(id: string, intent: 'PAUSE' | 'STOP') {
     this.write(() => {
-      const change = this.db.prepare(`UPDATE job SET intent=?,state=CASE WHEN state='running' THEN state
-        WHEN ?='STOP' THEN 'stopped' ELSE 'paused' END
-        WHERE id=? AND state NOT IN ('complete','stopped') AND intent<>'STOP'`).run(intent, intent, id)
+      const change = this.db.prepare(`UPDATE job SET intent=?,
+        pendingResume=0,
+        pendingSelection=CASE WHEN ?='STOP' THEN NULL ELSE pendingSelection END,
+        controlVersion=controlVersion+1,
+        state=CASE WHEN state='running' THEN state
+          WHEN ?='STOP' THEN 'stopped' ELSE 'paused' END
+        WHERE id=? AND state NOT IN ('complete','stopped') AND intent<>'STOP'`).run(intent, intent, intent, id)
       if (!change.changes) throw Error('Terminal extraction')
+    })
+  }
+
+  durableCommand(
+    id: string,
+    cmd: DurableCommandInput,
+    options?: { clearUnknown?: boolean; hasUnknown?: () => boolean },
+  ): { response: DurableCommandResult; replayed: boolean; signalWorker?: 'PAUSE' | 'STOP'; schedule: boolean } {
+    return this.write(() => {
+      const payload = json(cmd)
+      const prior = this.db.prepare('SELECT job,payload,response FROM command WHERE id=?').get(cmd.id)
+      if (prior) {
+        if (String(prior.job) !== id || String(prior.payload) !== payload) {
+          throw Error('control_conflict')
+        }
+        return {
+          response: JSON.parse(String(prior.response)) as DurableCommandResult,
+          replayed: true,
+          schedule: false,
+        }
+      }
+      const head = this.get(id)
+      if (head.controlVersion !== cmd.expectedVersion) throw Error('control_conflict')
+      if (head.intent === 'STOP') throw Error('terminal_extraction')
+      if (head.state === 'complete' && (cmd.action === 'pause' || cmd.action === 'stop')) {
+        throw Error('control_conflict')
+      }
+      const idle = ['paused', 'interrupted', 'failed', 'complete'].includes(head.state)
+      let signalWorker: 'PAUSE' | 'STOP' | undefined
+      let schedule = false
+      if (cmd.action === 'resume' || cmd.action === 'retry') {
+        if (head.pendingSelection) throw Error('control_conflict')
+        if (head.state === 'complete') throw Error('control_conflict')
+        if (idle) {
+          if (options?.hasUnknown?.() && options.clearUnknown !== true) throw Error('unknown_call')
+          if (options?.clearUnknown === true) {
+            this.db.prepare('UPDATE call SET answered=1 WHERE job=? AND answered=0').run(id)
+          }
+          this.db.prepare("UPDATE job SET state='queued',intent='RUN',error=NULL,pendingResume=0 WHERE id=?").run(id)
+          schedule = true
+        } else if (head.intent === 'PAUSE') {
+          this.db.prepare('UPDATE job SET pendingResume=1 WHERE id=?').run(id)
+        } else {
+          throw Error('control_conflict')
+        }
+      } else if (cmd.action === 'pause' || cmd.action === 'editing') {
+        const editing = cmd.action === 'editing'
+        this.db.prepare(`UPDATE job SET intent='PAUSE',pendingResume=0,
+          pendingSelection=CASE WHEN ? THEN coalesce(pendingSelection,selection) ELSE pendingSelection END,
+          state=CASE WHEN state='queued' THEN 'paused' ELSE state END
+          WHERE id=?`).run(editing ? 1 : 0, id)
+        if (head.state === 'running') signalWorker = 'PAUSE'
+      } else if (cmd.action === 'stop') {
+        this.db.prepare(`UPDATE job SET intent='STOP',pendingResume=0,pendingSelection=NULL,
+          state=CASE WHEN state='running' THEN state ELSE 'stopped' END
+          WHERE id=?`).run(id)
+        if (head.state === 'running') signalWorker = 'STOP'
+      } else {
+        // discard
+        this.db.prepare('UPDATE job SET pendingSelection=NULL,pendingResume=0 WHERE id=?').run(id)
+      }
+      this.db.prepare('UPDATE job SET controlVersion=controlVersion+1 WHERE id=?').run(id)
+      const next = this.get(id)
+      const response: DurableCommandResult = {
+        controlVersion: next.controlVersion,
+        status: durableStatusOf(next),
+        pendingResume: next.pendingResume,
+      }
+      this.db.prepare('INSERT INTO command(id,job,payload,response) VALUES(?,?,?,?)')
+        .run(cmd.id, id, payload, json(response))
+      return { response, replayed: false, signalWorker, schedule }
+    })
+  }
+
+  stageSelection(
+    id: string,
+    expectedVersion: number,
+    inputs: Inputs,
+  ): { selectionId: string; controlVersion: number; signalWorker?: 'PAUSE' } {
+    return this.write(() => {
+      const head = this.get(id)
+      if (head.controlVersion !== expectedVersion) throw Error('control_conflict')
+      if (head.intent === 'STOP') throw Error('terminal_extraction')
+      if (
+        inputs.sourceRevisionId !== head.inputs.sourceRevisionId ||
+        inputs.projectId !== head.inputs.projectId ||
+        inputs.strategy !== head.inputs.strategy ||
+        inputs.generation !== head.inputs.generation
+      ) {
+        throw Error('selection_invalid')
+      }
+      const nextOrd = Number(
+        this.db.prepare('SELECT coalesce(max(ordinal),0)+1 AS n FROM selection WHERE job=?').get(id)!.n,
+      )
+      const now = new Date().toISOString()
+      this.db.prepare(`INSERT INTO selection(job,id,ordinal,createdAt,historicalSnapshot,reprocessValueIds,inputs)
+        VALUES(?,?,?,?,NULL,'[]',?)`).run(id, inputs.selectionId, nextOrd, now, json(inputs))
+      this.db.prepare(`UPDATE job SET pendingSelection=?,intent='PAUSE',pendingResume=0,
+        state=CASE WHEN state='queued' THEN 'paused' ELSE state END,
+        controlVersion=controlVersion+1 WHERE id=?`).run(inputs.selectionId, id)
+      return {
+        selectionId: inputs.selectionId,
+        controlVersion: expectedVersion + 1,
+        ...(head.state === 'running' ? { signalWorker: 'PAUSE' as const } : {}),
+      }
+    })
+  }
+
+  adoptSelection(
+    id: string,
+    expectedVersion: number,
+    selectionId: string,
+    reprocessValueIds: readonly string[],
+  ): { selectionId: string; controlVersion: number } {
+    return this.write(() => {
+      const head = this.get(id)
+      if (head.controlVersion !== expectedVersion) throw Error('control_conflict')
+      if (
+        !['paused', 'interrupted', 'failed', 'complete'].includes(head.state) ||
+        head.intent === 'STOP' ||
+        head.pendingSelection !== selectionId ||
+        selectionId === head.inputs.selectionId
+      ) {
+        throw Error('control_conflict')
+      }
+      const snapshot = head.version > 0 ? this.latest(id, head.version)?.snapshot : undefined
+      const values = (snapshot?.values ?? []).filter(
+        value => !(Array.isArray(value.lineage) && value.lineage.includes('native-empty-reconciled')),
+      )
+      if (reprocessValueIds.some(v => !values.some(saved => saved.id === v))) {
+        throw Error('selection_invalid')
+      }
+      if (head.state === 'complete') {
+        const conflict = this.db.prepare(
+          "SELECT 1 FROM job WHERE source=? AND id<>? AND state NOT IN ('complete','stopped') LIMIT 1",
+        ).get(head.inputs.sourceRevisionId, id)
+        if (conflict) throw Error('control_conflict')
+      }
+      this.db.prepare('UPDATE selection SET historicalSnapshot=?,reprocessValueIds=? WHERE job=? AND id=?')
+        .run(head.version > 0 ? head.version : null, JSON.stringify([...reprocessValueIds]), id, selectionId)
+      this.db.prepare(`UPDATE job SET selection=?,pendingSelection=NULL,generation=generation+1,
+        pendingResume=0,state='paused',intent='PAUSE',error=NULL,controlVersion=controlVersion+1
+        WHERE id=?`).run(selectionId, id)
+      return { selectionId, controlVersion: expectedVersion + 1 }
     })
   }
 
   finish(job: Job, error?: string) {
     this.write(() => {
-      const { intent } = this.active(job)
+      const { intent, pendingResume, pendingSelection } = this.active(job)
+      if (intent === 'PAUSE' && pendingResume && !pendingSelection) {
+        this.db.prepare("UPDATE job SET state='queued',intent='RUN',attempt=NULL,error=NULL,pendingResume=0 WHERE id=?")
+          .run(job.id)
+        return
+      }
       const state = intent === 'STOP' ? 'stopped' : intent === 'PAUSE' ? 'paused' : 'failed'
-      this.db.prepare('UPDATE job SET state=?,attempt=NULL,error=? WHERE id=?')
+      this.db.prepare('UPDATE job SET state=?,attempt=NULL,error=?,pendingResume=0 WHERE id=?')
         .run(state, error ?? (state === 'failed' ? 'unexpected_exit' : null), job.id)
     })
   }
 
   recover() {
     this.write(() => this.db.exec(`
-      UPDATE job SET state='paused',intent='PAUSE' WHERE state='queued';
-      UPDATE job SET attempt=NULL WHERE state='complete' AND attempt IS NOT NULL;
-      UPDATE job SET attempt=NULL,state=CASE intent
+      UPDATE job SET state='paused',intent='PAUSE',pendingResume=0 WHERE state='queued';
+      UPDATE job SET attempt=NULL,pendingResume=0 WHERE state='complete' AND attempt IS NOT NULL;
+      UPDATE job SET attempt=NULL,pendingResume=0,state=CASE intent
         WHEN 'STOP' THEN 'stopped' WHEN 'PAUSE' THEN 'paused' ELSE 'interrupted' END WHERE state='running';
     `))
   }
@@ -367,11 +642,17 @@ export class Queue {
         if (changed.sourceRevisionId !== inputs.sourceRevisionId || changed.projectId !== inputs.projectId ||
             changed.strategy !== inputs.strategy || changed.generation !== inputs.generation)
           throw Error('Incompatible selection')
-        this.db.prepare('INSERT INTO selection VALUES(?,?,?)').run(id, changed.selectionId, json(changed))
+        const nextOrd = Number(
+          this.db.prepare('SELECT coalesce(max(ordinal),0)+1 AS n FROM selection WHERE job=?').get(id)!.n,
+        )
+        const now = new Date().toISOString()
+        this.db.prepare(`INSERT INTO selection(job,id,ordinal,createdAt,historicalSnapshot,reprocessValueIds,inputs)
+          VALUES(?,?,?,?,NULL,'[]',?)`).run(id, changed.selectionId, nextOrd, now, json(changed))
       }
       if (clearUnknown === true)
         this.db.prepare('UPDATE call SET answered=1 WHERE job=? AND answered=0').run(id)
-      this.db.prepare("UPDATE job SET state='queued',intent='RUN',error=NULL,selection=? WHERE id=?")
+      this.db.prepare(`UPDATE job SET state='queued',intent='RUN',error=NULL,pendingResume=0,pendingSelection=NULL,
+        selection=?,controlVersion=controlVersion+1 WHERE id=?`)
         .run(changed?.selectionId ?? inputs.selectionId, id)
     })
   }

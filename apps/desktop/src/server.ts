@@ -5,7 +5,8 @@ import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { AcceleratorSlot } from './accelerator-slot.ts'
 import { CodexRuntimeManager } from './codex-runtime.ts'
-import { Connections, pinnedTarget, sameModelConfig, type ModelConfig } from './connections.ts'
+import { Connections, containsAuthUrl, pinnedTarget, sameModelConfig, type ModelConfig } from './connections.ts'
+import { DurableStore } from './durable.ts'
 import { Engine } from './engine.ts'
 import { validator } from './evidence.ts'
 import { render } from './export.ts'
@@ -17,7 +18,7 @@ import { Queue } from './queue.ts'
 import { Reviews } from './reviews.ts'
 import { complete, createCodexAuthController, listCodexModels, resolveCodexExecutable, type BeforeRetry } from './transport.ts'
 import { probe } from './probe.ts'
-import { start } from './worker.ts'
+import { screenGuidance, start } from './worker.ts'
 import { access } from './vault.ts'
 import { Workspace } from './workspace.ts'
 
@@ -189,6 +190,23 @@ function open(db: DatabaseSync, profile: string) {
   const check = (config: ModelConfig, signal = shutdown.signal, beforeRetry?: BeforeRetry) =>
     probe(config, AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(120_000)]), boundComplete, beforeRetry)
 
+  const durableStore = new DurableStore(q)
+  const containsSensitiveGuidanceIn = async (texts: readonly string[]) => {
+    const nonEmpty = texts.filter(Boolean)
+    if (!nonEmpty.length) return false
+    if (
+      nonEmpty.some(
+        text =>
+          containsAuthUrl(text) ||
+          Boolean(codexAuthRef?.containsAuthUrl?.(text)) ||
+          connections.containsActiveSecret(text),
+      )
+    ) {
+      return true
+    }
+    return connections.containsAnySecretIn(nonEmpty)
+  }
+
   const engine = new Engine(q, library, async (job, document, signal, admissionPin) => {
     const target = pinnedTarget.parse(job.inputs.target)
     if (target.model !== job.inputs.model) throw Error('connection_changed')
@@ -215,6 +233,11 @@ function open(db: DatabaseSync, profile: string) {
       if (!sameModelConfig(fresh, config)) throw Error('connection_changed')
     })
     signal.throwIfAborted()
+    const guidance = await screenGuidance(
+      durableStore.activeGuidance(job.inputs.projectId),
+      containsSensitiveGuidanceIn,
+    )
+    signal.throwIfAborted()
     const child = spawn(python, ['-u', resolve(scripts, 'reader.py')], isolated)
     return start(q, job, document, async () => {
       // Recheck the pinned credential & Codex runtime BEFORE worker records a possible remote call.
@@ -230,7 +253,10 @@ function open(db: DatabaseSync, profile: string) {
           throw Error('connection_changed')
         }
       })
-    }, child, validator(document))
+    }, child, validator(document), {
+      guidance,
+      onProgress: progress => engine.setLiveProgress(job.id, progress),
+    })
   }, () => connections.getCodexAuthEpoch(), (t) => connections.snapshotConfig(t))
   const codexAuth = createCodexAuthController(
     () => resolveCodexLease(shutdown.signal),

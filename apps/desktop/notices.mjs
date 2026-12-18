@@ -239,7 +239,7 @@ export function notices(root) {
   }
   const ui = JSON.parse(entry(process.cwd(), 'dist/.vite/license.json') || '[]')
   const expected = new Set([
-    'react', 'react-dom', '@tauri-apps/api', 'pdfjs-dist',
+    'react', 'react-dom', '@tauri-apps/api', '@xstate/react', 'pdfjs-dist', 'xstate',
     '@fontsource-variable/albert-sans', '@fontsource-variable/source-serif-4', '@fontsource/ibm-plex-mono',
   ])
   for (const p of ui) {

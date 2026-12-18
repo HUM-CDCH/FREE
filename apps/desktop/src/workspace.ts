@@ -5,7 +5,10 @@ import { isRecord, recordScopeSchema } from 'extraction/schema'
 import { CHAT_OFFER_LIMIT, chatHistorySchema, chatViewSchema } from '../../studio/shared/schemaChat.contract.ts'
 import { extractionSchemaNameLimit } from '../../studio/shared/schemaRevision.contract.ts'
 import { DefinitionStore, assertSchemaDefinitionSize, parseDraft, sourceCoverageSchema } from './definition.ts'
+import { COMPARE_PAGES_LIMIT, DurableStore } from './durable.ts'
+import { correctionSourceContext } from './durable-helpers.ts'
 import { reviewExcerpts } from './evidence.ts'
+import { renderDurable, type DurableExportFixed, type ExportChoices } from './export.ts'
 import { directory } from './directory.ts'
 import { preferencesDdl } from './archive.ts'
 import type { CodexRuntimeManager } from './codex-runtime.ts'
@@ -53,7 +56,7 @@ const summary = z.object({
     sourceName: z.string().transform(displayName), sourceRevisionId: uuid, schemaRevisionId: uuid,
     selectionId: uuid, strategy: z.enum(['ARTICLE', 'CATALOG']), mode: z.enum(['single', 'batch', 'sample']),
     target: pinnedTarget.strip(), incompletePages: z.array(version), batchId: uuid.optional(),
-    catalogConcurrency: z.int().positive().optional(),
+    catalogConcurrency: z.int().positive().optional(), startPage: version.nullish(),
   }),
 })
 export type JobSummary = z.infer<typeof summary>
@@ -169,11 +172,122 @@ const appendProjectChatParams = z.union([
   z.strictObject({ projectId: uuid, id: uuid.optional(), entry: z.unknown() }),
   z.strictObject({ projectId: uuid, items: z.array(appendProjectChatItemParams).min(1).max(PROJECT_CHAT_APPEND_LIMIT) }),
 ])
+const durablePageParams = z.strictObject({
+  id: uuid,
+  snapshotVersion: revision.optional(),
+  assessmentVersion: revision.optional(),
+  feedbackVersion: revision.optional(),
+  offset: revision.optional(),
+  limit: z.int().min(1).max(500).optional(),
+  valueId: z.string().min(1).optional(),
+})
+const durableCommandParams = z.strictObject({
+  id: uuid,
+  commandId: uuid,
+  expectedVersion: revision,
+  action: z.enum(['pause', 'resume', 'stop', 'retry', 'editing', 'discard']),
+  confirmedUnknown: z.boolean().optional(),
+  target: pinnedTarget.optional(),
+  confirmedOriginalTarget: z.boolean().optional(),
+})
+const durableSaveSelectionParams = z.strictObject({
+  id: uuid,
+  expectedVersion: revision,
+  schemaRevisionId: uuid,
+  method: z.unknown().optional(),
+  target: pinnedTarget.optional(),
+  startPage: version.nullish(),
+  catalogConcurrency: z.int().min(1).max(4).optional(),
+})
+const durableAdoptSelectionParams = z.strictObject({
+  id: uuid,
+  expectedVersion: revision,
+  selectionId: uuid,
+  reprocessValueIds: z.array(z.string().min(1)).max(10_000).default([]),
+})
+const durableSaveCorrectionParams = z.strictObject({
+  id: uuid,
+  valueId: z.string().min(1),
+  snapshotVersion: version,
+  expectedRevision: revision,
+  action: z.enum(['APPROVED', 'EDITED', 'REJECTED', 'PENDING']),
+  value: z.unknown().optional(),
+  choices: z.array(z.strictObject({ path: z.array(z.string()), value: z.unknown() })).min(1).optional(),
+  included: z.boolean().default(true),
+  evidence: z.array(z.strictObject({ anchorId: z.string().min(1), occurrenceIds: z.array(z.string()).min(1) })).default([]),
+})
+const resultPathParam = z.array(z.union([z.string(), z.int().nonnegative()])).min(1)
+const durableSaveCellApprovalParams = z.strictObject({
+  id: uuid,
+  valueId: z.string().min(1),
+  snapshotVersion: version,
+  expectedRevision: revision,
+  path: resultPathParam.optional(),
+  paths: z.array(resultPathParam).min(1).optional(),
+  approved: z.boolean().optional(),
+  value: z.union([z.string(), z.number(), z.boolean()]).optional(),
+})
+const durableFinalizeParams = z.strictObject({
+  id: uuid,
+  snapshotVersion: version,
+  feedbackVersion: revision,
+})
+const durableHistoryParams = z.strictObject({
+  id: uuid,
+  summary: z.boolean().optional(),
+})
+const documentHistoryParams = z.strictObject({
+  projectId: uuid,
+  sourceDocumentId: uuid,
+})
+const valueHistoryParams = z.strictObject({
+  projectId: uuid,
+  sourceDocumentId: uuid,
+  extractionId: uuid,
+  valueId: z.string().min(1),
+})
+const durableFeedbackParams = z.strictObject({
+  projectId: uuid,
+  targetId: uuid.optional(),
+  selectionId: uuid.optional(),
+})
+const durableSetFeedbackIncludedParams = z.strictObject({
+  projectId: uuid,
+  id: uuid,
+  expectedRevision: revision,
+  included: z.boolean(),
+})
+const comparePagesParams = z.strictObject({
+  extractionIds: z.array(uuid).max(COMPARE_PAGES_LIMIT),
+})
+const exportFormatSchema = z.enum(['csv', 'json', 'xlsx'])
+const exportChoicesSchema = z.strictObject({
+  rowsRepresent: z.string().min(1).max(500),
+  otherRepeatedFields: z.enum(['preserve', 'omit']),
+})
+const exportParams = z.union([
+  z.strictObject({
+    id: uuid,
+    version,
+    revision,
+    format: exportFormatSchema,
+    filename: z.string().min(1).max(255).optional(),
+    choices: exportChoicesSchema.optional(),
+  }),
+  z.strictObject({
+    id: uuid,
+    snapshotVersion: revision,
+    feedbackVersion: revision,
+    format: exportFormatSchema,
+    filename: z.string().min(1).max(255).optional(),
+    choices: exportChoicesSchema.optional(),
+  }),
+])
 const OPERATION_TIMEOUT_MS = 600_000
 const CORRECTION_PIN_TTL_MS = 60_000
 const CORRECTION_PIN_MAX_ENTRIES = 64
 type Probe = (config: ModelConfig, beforeRetry?: BeforeRetry) => Promise<void>
-type Render = (job: Job, page: Page, format: 'csv' | 'xlsx' | 'json') => Promise<Uint8Array>
+type Render = (job: Job, page: Page, format: 'csv' | 'xlsx' | 'json', choices?: ExportChoices) => Promise<Uint8Array>
 
 function asSavedCorrection(value: unknown): CorrectableValue['correction'] {
   if (!isRecord(value) || !isRecord(value.decision) || typeof value.decision.action !== 'string') return null
@@ -190,6 +304,7 @@ function asSavedCorrection(value: unknown): CorrectableValue['correction'] {
 export class Workspace {
   private readonly definitions: DefinitionStore
   private readonly chat: ProjectChatStore
+  private readonly durable: DurableStore
   private readonly assistant: SchemaAssistant
   private readonly activeOps = new Map<string, AbortController>()
   private readonly correctionPins = new Map<
@@ -257,9 +372,11 @@ export class Workspace {
     send?: typeof complete,
     private readonly httpModels: typeof listHttpModels = listHttpModels,
     private readonly operationTimeoutMs = OPERATION_TIMEOUT_MS,
+    private readonly projectParsedDocument?: (source: Source) => { document: unknown; markdown: string },
   ) {
     this.definitions = new DefinitionStore(q)
     this.chat = new ProjectChatStore(q, (text) => this.containsSensitiveSync(text))
+    this.durable = new DurableStore(q)
     this.assistant = new SchemaAssistant({
       documentMarkdown: (sourceRevisionId) => {
         try { return this.library.documentMarkdown(sourceRevisionId) }
@@ -566,6 +683,7 @@ export class Workspace {
       return
     }
     if ('value' in decision) this.collectValueStrings(decision.value, out)
+    if (Array.isArray(decision.evidence)) this.collectValueStrings(decision.evidence, out)
     if (Array.isArray(decision.choices)) {
       for (const choice of decision.choices) {
         if (isRecord(choice) && 'value' in choice) this.collectValueStrings(choice.value, out)
@@ -706,7 +824,7 @@ export class Workspace {
     const { library, connections, q } = this
     const hasReviews = !!q.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='finalization'").get()
     const reviewedExpr = hasReviews
-      ? `CASE WHEN j.state IN ('complete','stopped') AND j.version>0 THEN coalesce(
+      ? `CASE WHEN j.version>0 THEN coalesce(
           (SELECT max(revision) FROM finalization WHERE job=j.id AND version=j.version)
           >= coalesce((SELECT max(revision) FROM correction WHERE job=j.id AND version<=j.version), 0),
           0) ELSE 0 END AS reviewed`
@@ -804,6 +922,47 @@ export class Workspace {
         const { id, page } = byId.extend({ page: version.max(2000) }).parse(params)
         try { return this.library.markdown(id, page) }
         catch { throw Error('invalid_source') }
+      }
+      case 'parsedDocument': {
+        const { id } = byId.parse(params)
+        const jobRow = this.q.db.prepare('SELECT source FROM job WHERE id=?').get(id)
+        const sourceRevisionId = jobRow ? String(jobRow.source) : id
+        try {
+          if (this.projectParsedDocument) {
+            return this.projectParsedDocument(this.library.source(sourceRevisionId))
+          }
+          return this.library.parsedDocument(sourceRevisionId)
+        } catch {
+          throw Error('invalid_source')
+        }
+      }
+      case 'durableRead': {
+        const { id } = byId.parse(params)
+        return this.durable.read(id, this.engine.getLiveProgress(id))
+      }
+      case 'durablePage': {
+        const { id, ...rest } = durablePageParams.parse(params)
+        return this.durable.page(id, rest)
+      }
+      case 'durableHistory': {
+        const { id, summary } = durableHistoryParams.parse(params)
+        return summary ? this.durable.historySummary(id) : this.durable.history(id)
+      }
+      case 'documentHistory': {
+        const { projectId, sourceDocumentId } = documentHistoryParams.parse(params)
+        return this.durable.documentHistory(projectId, sourceDocumentId)
+      }
+      case 'valueHistory': {
+        const p = valueHistoryParams.parse(params)
+        return this.durable.valueHistory(p.projectId, p.sourceDocumentId, p.extractionId, p.valueId)
+      }
+      case 'durableFeedback': {
+        const p = durableFeedbackParams.parse(params)
+        return this.durable.feedback(p.projectId, p.targetId, p.selectionId)
+      }
+      case 'comparePages': {
+        const { extractionIds } = comparePagesParams.parse(params)
+        return this.durable.comparePages(extractionIds)
       }
       case 'review': {
         const p = pair.partial({ version: true, revision: true }).parse(params)
@@ -1426,16 +1585,196 @@ export class Workspace {
           return this.display(p.id, reviews.decide(p.id, p.version, p.revision, p.valueId, p.decision as Decision))
         })()
       }
+      case 'durableCommand': {
+        const p = durableCommandParams.parse(params)
+        if (p.target && p.confirmedOriginalTarget) throw Error('invalid_request')
+        const cmd = { id: p.commandId, expectedVersion: p.expectedVersion, action: p.action }
+        // If this commandId was already recorded, return its idempotent receipt without re-checking live target.
+        const existingCmd = this.q.db.prepare('SELECT 1 FROM command WHERE id=?').get(p.commandId)
+        if (existingCmd || (p.action !== 'resume' && p.action !== 'retry')) {
+          return engine.durableCommand(p.id, cmd, { confirmedUnknown: p.confirmedUnknown })
+        }
+        const checkResumeTarget = (): Target | undefined => {
+          let job: Job
+          try { job = this.q.get(p.id) }
+          catch { throw Error('unknown_extraction') }
+          if (p.target) {
+            if (!isDeepStrictEqual(p.target, job.inputs.target)) throw Error('invalid_request')
+            this.consent(p.target)
+            return p.target
+          }
+          const currentExtract = connections.current('extract')
+          if (!isDeepStrictEqual(currentExtract, job.inputs.target)) {
+            if (p.confirmedOriginalTarget !== true) throw Error('connection_changed')
+            if (!connections.list().some(t => isDeepStrictEqual(t, job.inputs.target))) {
+              throw Error('connection_changed')
+            }
+          }
+          return pinnedTarget.safeParse(job.inputs.target).data
+        }
+        const effectiveTarget = checkResumeTarget()
+        if (effectiveTarget?.credential === 'remembered') {
+          return (async () => {
+            const initialConfig = await connections.load(effectiveTarget)
+            checkResumeTarget()
+            return engine.durableCommand(p.id, cmd, {
+              confirmedUnknown: p.confirmedUnknown,
+              effectiveTarget,
+              initialConfig,
+            })
+          })()
+        }
+        return engine.durableCommand(p.id, cmd, {
+          confirmedUnknown: p.confirmedUnknown,
+          effectiveTarget,
+        })
+      }
+      case 'durableSaveSelection': {
+        const p = durableSaveSelectionParams.parse(params)
+        if (p.target) this.consent(p.target)
+        let startPage = p.startPage
+        let catalogConcurrency = p.catalogConcurrency
+        if (isRecord(p.method) && isRecord(p.method.settings)) {
+          const settings = p.method.settings
+          if (startPage === undefined && (settings.start_page === null || (typeof settings.start_page === 'number' && Number.isInteger(settings.start_page) && settings.start_page >= 1))) {
+            startPage = settings.start_page
+          }
+          if (catalogConcurrency === undefined && typeof settings.catalogConcurrency === 'number' && Number.isInteger(settings.catalogConcurrency) && settings.catalogConcurrency >= 1 && settings.catalogConcurrency <= 4) {
+            catalogConcurrency = settings.catalogConcurrency
+          }
+        }
+        return engine.saveSelection(p.id, {
+          expectedVersion: p.expectedVersion,
+          schemaRevisionId: p.schemaRevisionId,
+          ...(p.target ? { target: p.target } : {}),
+          ...(startPage !== undefined ? { startPage } : {}),
+          ...(catalogConcurrency !== undefined ? { catalogConcurrency } : {}),
+        })
+      }
+      case 'durableAdoptSelection': {
+        const p = durableAdoptSelectionParams.parse(params)
+        return engine.adoptSelection(p.id, {
+          expectedVersion: p.expectedVersion,
+          selectionId: p.selectionId,
+          reprocessValueIds: p.reprocessValueIds,
+        })
+      }
+      case 'durableSaveCorrection': {
+        const p = durableSaveCorrectionParams.parse(params)
+        return (async () => {
+          if (await this.containsSecretInDecision(p)) throw Error('secret_in_message')
+          let sourceContext: Record<string, unknown> | undefined
+          const targetValue = this.durable.snapshotValue(p.id, p.snapshotVersion, p.valueId)
+          if (targetValue) {
+            try {
+              const parsed = this.library.parsedDocument(targetValue.head.inputs.sourceRevisionId)
+              sourceContext = correctionSourceContext(parsed.document, parsed.markdown, targetValue.value, p.evidence)
+            } catch {
+              /* synthetic test fixtures without verified kei-exp pages fall back to default modelEvidence context */
+            }
+          }
+          return this.durable.saveCorrection(
+            p.id,
+            p.valueId,
+            {
+              snapshotVersion: p.snapshotVersion,
+              expectedRevision: p.expectedRevision,
+              action: p.action,
+              ...(Object.hasOwn(p, 'value') ? { value: p.value } : {}),
+              ...(p.choices ? { choices: p.choices } : {}),
+              included: p.included,
+              evidence: p.evidence,
+            },
+            sourceContext,
+          )
+        })()
+      }
+      case 'durableSaveCellApproval': {
+        const p = durableSaveCellApprovalParams.parse(params)
+        return (async () => {
+          if (await this.containsSecretInDecision(p)) throw Error('secret_in_message')
+          return this.durable.saveCellApproval(p.id, p.valueId, {
+            snapshotVersion: p.snapshotVersion,
+            expectedRevision: p.expectedRevision,
+            ...(p.path ? { path: p.path } : {}),
+            ...(p.paths ? { paths: p.paths } : {}),
+            ...(p.approved !== undefined ? { approved: p.approved } : {}),
+            ...(p.value !== undefined ? { value: p.value } : {}),
+          })
+        })()
+      }
+      case 'durableFinalize': {
+        const p = durableFinalizeParams.parse(params)
+        return this.durable.finalize(p.id, {
+          snapshotVersion: p.snapshotVersion,
+          feedbackVersion: p.feedbackVersion,
+        })
+      }
+      case 'durableSetFeedbackIncluded': {
+        const p = durableSetFeedbackIncludedParams.parse(params)
+        return this.durable.setFeedbackIncluded(p.projectId, {
+          id: p.id,
+          expectedRevision: p.expectedRevision,
+          included: p.included,
+        })
+      }
       case 'finalize': {
         const p = pair.parse(params)
         return this.display(p.id, reviews.finalize(p.id, p.version, p.revision))
       }
       case 'export': {
-        const { id, version, revision, format } = pair.extend({ format: z.enum(['csv', 'json', 'xlsx']) }).parse(params)
-        const page = reviews.read(id, version, revision)
-        const selected = this.q.db.prepare('SELECT inputs FROM selection WHERE job=? AND id=?').get(id, this.q.selectionAt(id, version))
-        const job = { ...this.q.get(id), version, inputs: JSON.parse(String(selected!.inputs)) }
-        return this.render(job, page, format).then(bytes => Buffer.from(bytes).toString('base64'))
+        const p = exportParams.parse(params)
+        if ('snapshotVersion' in p) {
+          const state = this.durable.read(p.id)
+          const page = this.durable.page(
+            p.id,
+            { snapshotVersion: p.snapshotVersion, feedbackVersion: p.feedbackVersion },
+            { unbounded: true },
+          )
+          let selection = state.selection
+          if (p.snapshotVersion > 0) {
+            const selRow = this.q.selection(p.id, this.q.selectionAt(p.id, p.snapshotVersion))
+            if (selRow) {
+              selection = {
+                ...state.selection,
+                id: selRow.id,
+                ordinal: selRow.ordinal,
+                schemaRevisionId: selRow.inputs.schemaRevisionId,
+                schemaTree: selRow.inputs.schema,
+              }
+            }
+          }
+          const fixed: DurableExportFixed = {
+            state: {
+              extractionId: state.extractionId,
+              strategy: state.strategy,
+              sourceRevisionId: state.sourceRevisionId,
+              selection: {
+                ordinal: selection.ordinal,
+                schemaTree: isRecord(selection.schemaTree)
+                  ? (selection.schemaTree as NonNullable<DurableExportFixed['state']['selection']>['schemaTree'])
+                  : null,
+              },
+            },
+            page: {
+              status: page.status,
+              snapshotVersion: page.snapshotVersion,
+              feedbackVersion: page.feedbackVersion,
+              finalization: page.finalization,
+              review: page.review,
+              reviewCounts: page.reviewCounts,
+            },
+          }
+          return renderDurable(fixed, page.values, p.format, p.choices, state.source.name).then(payload =>
+            Buffer.from(payload.bytes).toString('base64'),
+          )
+        }
+        const page = reviews.read(p.id, p.version, p.revision)
+        const selected = this.q.db
+          .prepare('SELECT inputs FROM selection WHERE job=? AND id=?')
+          .get(p.id, this.q.selectionAt(p.id, p.version))
+        const job = { ...this.q.get(p.id), version: p.version, inputs: JSON.parse(String(selected!.inputs)) }
+        return this.render(job, page, p.format, p.choices).then(bytes => Buffer.from(bytes).toString('base64'))
       }
       default: throw Error('invalid_request')
     }

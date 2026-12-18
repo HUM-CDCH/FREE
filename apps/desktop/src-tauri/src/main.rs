@@ -193,7 +193,22 @@ fn forwarded(method: &str) -> bool {
             | "deleteWeights"
             | "setPreferences"
             | "markdown"
+            | "parsedDocument"
             | "review"
+            | "durableRead"
+            | "durablePage"
+            | "durableCommand"
+            | "durableSaveSelection"
+            | "durableAdoptSelection"
+            | "durableSaveCorrection"
+            | "durableSaveCellApproval"
+            | "durableFinalize"
+            | "durableHistory"
+            | "documentHistory"
+            | "valueHistory"
+            | "durableFeedback"
+            | "durableSetFeedbackIncluded"
+            | "comparePages"
             | "keyring"
             | "addConnection"
             | "reauthorize"
@@ -232,8 +247,67 @@ fn forwarded(method: &str) -> bool {
     )
 }
 
+const MAX_EXPORT_BYTES: usize = 100 * 1024 * 1024;
+
 fn export_bytes(data: &str) -> Result<Vec<u8>, String> {
-    STANDARD.decode(data).map_err(|_| "invalid_export".into())
+    let bytes = STANDARD.decode(data).map_err(|_| "invalid_export")?;
+    if bytes.len() > MAX_EXPORT_BYTES {
+        return Err("invalid_export".into());
+    }
+    Ok(bytes)
+}
+
+fn export_format(raw: &str) -> Result<&'static str, String> {
+    match raw {
+        "csv" => Ok("csv"),
+        "xlsx" => Ok("xlsx"),
+        "json" => Ok("json"),
+        _ => Err(INVALID.into()),
+    }
+}
+
+fn export_filename_hint(raw: Option<&str>, ext: &str) -> String {
+    let fallback = format!("FREE.{ext}");
+    let Some(name) = raw else {
+        return fallback;
+    };
+    let stem_or_name: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let trimmed = stem_or_name.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        return fallback;
+    }
+    let suffix = format!(".{ext}");
+    let without_ext = if trimmed.len() > suffix.len()
+        && trimmed.is_char_boundary(trimmed.len() - suffix.len())
+        && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+    {
+        &trimmed[..trimmed.len() - suffix.len()]
+    } else {
+        trimmed
+    };
+    let clean_stem: String = without_ext
+        .trim()
+        .trim_end_matches('.')
+        .chars()
+        .take(120)
+        .collect();
+    if clean_stem.is_empty() {
+        fallback
+    } else {
+        format!("{clean_stem}.{ext}")
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SaveExport {
+    format: String,
+    #[serde(default)]
+    filename: Option<String>,
+    data: String,
 }
 
 #[derive(Deserialize)]
@@ -354,17 +428,14 @@ async fn api(
             bridge.call("importPDF", import.payload(&path)).await
         }
         "export" => {
-            let format = match params["format"].as_str() {
-                Some("csv") => "csv",
-                Some("xlsx") => "xlsx",
-                Some("json") => "json",
-                _ => return Err(INVALID.into()),
-            };
+            let format = export_format(params["format"].as_str().ok_or(INVALID)?)?;
+            let filename =
+                export_filename_hint(params.get("filename").and_then(Value::as_str), format);
             let Some(file) = app
                 .dialog()
                 .file()
                 .add_filter(format.to_uppercase(), &[format])
-                .set_file_name(format!("FREE.{format}"))
+                .set_file_name(filename)
                 .blocking_save_file()
             else {
                 return Ok(json!(false));
@@ -372,6 +443,26 @@ async fn api(
             let path = file.into_path().map_err(|_| "save_failed")?;
             let data = bridge.call("export", params).await?;
             let bytes = export_bytes(data.as_str().ok_or("invalid_export")?)?;
+            archive
+                .save(&path, format, &bytes)
+                .map_err(|_| "save_failed")?;
+            Ok(json!(true))
+        }
+        "saveExport" => {
+            let req: SaveExport = serde_json::from_value(params).map_err(|_| INVALID)?;
+            let format = export_format(&req.format)?;
+            let bytes = export_bytes(&req.data)?;
+            let filename = export_filename_hint(req.filename.as_deref(), format);
+            let Some(file) = app
+                .dialog()
+                .file()
+                .add_filter(format.to_uppercase(), &[format])
+                .set_file_name(filename)
+                .blocking_save_file()
+            else {
+                return Ok(json!(false));
+            };
+            let path = file.into_path().map_err(|_| "save_failed")?;
             archive
                 .save(&path, format, &bytes)
                 .map_err(|_| "save_failed")?;

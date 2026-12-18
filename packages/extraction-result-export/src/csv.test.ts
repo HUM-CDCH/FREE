@@ -9,21 +9,24 @@ test("quotes delimiters, quotation marks, and line breaks", () => {
   );
 });
 
-test("protects each formula prefix and keeps primitives native", () => {
+test("protects each formula prefix including NFKC and leading whitespace/control variants while keeping primitives native", () => {
   assert.equal(
     serializeCsv(
-      { columns: ["equals", "plus", "minus", "at", "safe", "number", "flag", "nothing"], rows: [{
+      { columns: ["equals", "plus", "minus", "at", "spaced", "fullwidth", "zwsp", "plain", "number", "flag", "nothing"], rows: [{
         equals: "=1+1",
         plus: "+1",
         minus: "-1",
         at: "@SUM(A1)",
-        safe: "  =1",
+        spaced: "  =1",
+        fullwidth: "\uFF1D1+1",
+        zwsp: "\u200B+1",
+        plain: "Hello =1",
         number: -1,
         flag: false,
         nothing: null,
       }] },
     ),
-    "equals,plus,minus,at,safe,number,flag,nothing\r\n'=1+1,'+1,'-1,'@SUM(A1),  =1,-1,false,",
+    "equals,plus,minus,at,spaced,fullwidth,zwsp,plain,number,flag,nothing\r\n'=1+1,'+1,'-1,'@SUM(A1),'  =1,'\uFF1D1+1,'\u200B+1,Hello =1,-1,false,",
   );
 });
 

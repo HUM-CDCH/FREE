@@ -4,9 +4,11 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { strFromU8, unzipSync } from 'fflate'
+import { EXCEL_CELL_LIMIT, EXCEL_TRUNCATION_SUFFIX, ROOT_ROWS, type ExportChoices } from 'extraction-result-export'
 import { Queue } from '../src/queue.ts'
 import { Reviews } from '../src/reviews.ts'
 import { render } from '../src/export.ts'
+
 function sample(kind = 'catalog', change?: (s: any) => void) {
   const { inputs, snapshot, answers } = reading(kind)
   const q = new Queue(new DatabaseSync(':memory:'))
@@ -20,14 +22,14 @@ function sample(kind = 'catalog', change?: (s: any) => void) {
   q.publish(q.claim()!, 1, { snapshot, answers }, true)
   const job = q.get(id)
   const view = reviews.read(id)
-  const csv = async (p = view) => strFromU8(await render(job, p, 'csv'))
+  const csv = async (p = view, choices?: ExportChoices) => strFromU8(await render(job, p, 'csv', choices))
   const json = async (p = view) => JSON.parse(strFromU8(await render(job, p, 'json')))
-  const xml = async (p = view) =>
-    Object.fromEntries(Object.entries(unzipSync(await render(job, p, 'xlsx'))).map(([k, v]) => [k, strFromU8(v)]))
+  const xml = async (p = view, choices?: ExportChoices) =>
+    Object.fromEntries(Object.entries(unzipSync(await render(job, p, 'xlsx', choices))).map(([k, v]) => [k, strFromU8(v)]))
   return { view, id, reviews, csv, json, xml, q }
 }
 
-test('T2 version pinned to edit, reject and original', async () => {
+test('T2 version pinned to edit, reject and original (unified Web-parity payload)', async () => {
   const { view, id, reviews, csv, json, xml, q } = sample()
   const edited = reviews.decide(id, 1, 0, view.values.at(-1)!.id, { action: 'EDITED', value: 1892 })
   const rejected = reviews.decide(id, 1, 1, view.values[1]!.id, { action: 'REJECTED' })
@@ -36,8 +38,11 @@ test('T2 version pinned to edit, reject and original', async () => {
   assert.equal(await csv(edited), 'id,year\r\nA01,1870\r\nA02,1892')
   assert.equal(await csv(rejected), 'id,year\r\nA01,\r\nA02,1892')
   const doc = await json(edited)
-  assert.equal(doc.version, 1)
-  assert.equal(doc.revision, 1)
+  assert.equal(doc.extractionId, id)
+  assert.equal(doc.resultsVersion, 1)
+  assert.equal(doc.decisionsVersion, 1)
+  assert.equal(doc.reviewed, false)
+  assert.equal(typeof doc.exportedAt, 'string')
   assert.equal(doc.records[1].year, 1892)
   assert.equal((await json(rejected)).records[0].year, null)
   const book = await xml(edited)
@@ -46,12 +51,17 @@ test('T2 version pinned to edit, reject and original', async () => {
   assert.match(book['xl/worksheets/sheet3.xml'], /<v>1891<\/v>/)
   assert.doesNotMatch(JSON.stringify([doc, book]), /private-only/)
 })
-test('Article', async () => {
+
+test('Article uses unified Web-parity JSON structure without Desktop-only records[0] flattening', async () => {
   const doc = await sample('article').json()
-  assert.equal(doc.document?.title ?? doc.records[0].title, 'Atlante')
+  assert.equal(doc.document, undefined)
+  assert.deepEqual(doc.records, [{ title: 'Atlante' }])
+  assert.equal('decisions' in doc, false)
+  assert.equal('model' in doc, false)
 })
+
 for (const mode of ['article', 'catalog'])
-  test(mode + ' alternatives', async () => {
+  test(mode + ' alternatives appear in CSV/JSON/XLSX and resolve cleanly', async () => {
     const { id, reviews, view, csv, json, xml } = sample(mode, (s) => {
       const value = s.values[0]
       value.modelValue = null
@@ -65,44 +75,67 @@ for (const mode of ['article', 'catalog'])
         },
       ]
     })
-    assert.match(await csv(), /Unresolved|irrisol|conflict/i)
+    // Web-parity CSV uses `(review)` & `(alternatives)` columns (no ad-hoc Desktop Warning column).
+    const unresolvedCsv = await csv()
+    assert.doesNotMatch(unresolvedCsv, /Warning/)
+    assert.match(unresolvedCsv, /Readings differ/)
     assert.match(JSON.stringify(await json()), /Atlas.+Atlante|Atlante.+Atlas/)
-    assert.match(Object.values(await xml()).join(''), /Unresolved|irrisol|conflict/i)
+    const unresolvedBook = await xml()
+    assert.match(unresolvedBook['xl/workbook.xml'], /Disagreements/)
+    assert.match(Object.values(unresolvedBook).join(''), /Readings differ/)
     const chosen = reviews.decide(id, 1, 0, view.values[0]!.id, {
       action: 'APPROVED',
       choices: [{ path: [], value: 'Atlas' }],
     })
-    assert.doesNotMatch(await csv(chosen), /Unresolved|irrisol|conflict/i)
+    const resolvedBook = await xml(chosen)
+    assert.match(resolvedBook['xl/workbook.xml'], /Disagreements/)
+    assert.match(Object.values(resolvedBook).join(''), /Chosen/)
     const data = await json(chosen)
-    assert.equal(data.document?.title ?? data.records?.[0]?.[mode === 'article' ? 'title' : 'id'], 'Atlas')
+    assert.equal(data.disagreements?.[0]?.review, 'Chosen')
+    assert.equal(data.records?.[0]?.[mode === 'article' ? 'title' : 'id'], 'Atlas')
+    const resolvedCsv = await csv(chosen)
+    assert.match(resolvedCsv, /Atlas/)
+    assert.match(resolvedCsv, /Chosen/)
+    assert.doesNotMatch(resolvedCsv, /Readings differ/)
   })
+
 for (const expr of ['=1+1', '+1', '-1', '@A', '\t=4', '  =3', '\ufeff@a', '＝1+1'])
   test('safe ' + expr, async () => {
     const { csv, xml, json } = sample('article', (s) => (s.values[0].modelValue = expr))
     assert.equal(await csv(), "title\r\n'" + expr)
     assert.doesNotMatch((await xml())['xl/worksheets/sheet1.xml'], /<f>/)
     const doc = await json()
-    assert.equal(doc.document?.title ?? doc.records[0].title, expr)
+    assert.equal(doc.records[0].title, expr)
   })
-test('long text', async () => {
+
+test('long text preserves full CSV and truncates XLSX cleanly at 32,000 chars', async () => {
   const { xml, csv } = sample('article', (s) => (s.values[0].modelValue = 'A'.repeat(32768)))
   assert.equal((await csv()).length, 32775)
-  await assert.rejects(xml())
+  const book = await xml()
+  const allXml = Object.values(book).join('')
+  assert.ok(allXml.includes('A'.repeat(EXCEL_CELL_LIMIT) + EXCEL_TRUNCATION_SUFFIX))
+  assert.equal(allXml.includes('A'.repeat(EXCEL_CELL_LIMIT + 1)), false)
 })
+
 test('zero records', async () => {
   const { csv, json } = sample('catalog', (s) => {
     s.records = []
     s.values = []
   })
   assert.deepEqual((await json()).records, [])
-  assert.equal(await csv(), 'id,year')
+  assert.equal(await csv(), '')
 })
-test('no changed decisions lost in output', async () => {
-  const { id, view, reviews, json } = sample('catalog', (s) => {
+
+test('edited values apply to exported records and honor ExportChoices', async () => {
+  const { id, view, reviews, json, csv } = sample('catalog', (s) => {
     s.values = s.values.slice(2)
   })
   const page = reviews.decide(id, 1, 0, view.values.at(-1)!.id, { action: 'EDITED', value: 1892 })
   const data = await json(page)
   assert.deepEqual(data.records, [{ id: 'A02', year: 1892 }])
-  assert.match(JSON.stringify(data), /EDITED|Edited|edited/)
+  assert.equal(data.decisionsVersion, 1)
+  assert.equal(
+    await csv(page, { rowsRepresent: ROOT_ROWS, otherRepeatedFields: 'omit' }),
+    'id,year\r\nA02,1892',
+  )
 })

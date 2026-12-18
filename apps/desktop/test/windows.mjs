@@ -306,7 +306,7 @@ async function verifyBackup() {
   mkdirSync(picked, { recursive: true })
   const original = 'Collezione cartografica'
   const originalJob = latest()
-  assert.equal(query('pragma user_version')[0].user_version, 4)
+  assert.equal(query('pragma user_version')[0].user_version, 5)
   await openDesktopAction('Backup & updates')
   const archiveDialog = page.getByRole('dialog', { name: 'Backup & updates', exact: true })
   await archiveDialog.getByRole('button', { name: 'Create backup', exact: true }).click()

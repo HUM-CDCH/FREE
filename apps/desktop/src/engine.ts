@@ -4,9 +4,10 @@ import { PILOT_BATCH_SELECTION_LIMIT } from 'extraction/batch'
 import { parseSavedSchemaDefinition, strategyOf } from 'extraction/schema'
 import { activeSettings } from 'extraction/extraction-method'
 import { validateExecutableDefinition } from './definition.ts'
+import type { LiveProgress } from './durable.ts'
 import { fingerprint } from './queue.ts'
 import { z } from 'zod'
-import type { Job, Queue } from './queue.ts'
+import type { DurableCommandInput, DurableCommandResult, Job, Queue } from './queue.ts'
 import type { Library, Source } from './library.ts'
 import { pinnedTarget as target, type CodexAccountPin, type ModelConfig, type Target } from './connections.ts'
 
@@ -20,31 +21,45 @@ type Worker = { finished: Promise<void>; control(intent: 'PAUSE' | 'STOP'): void
 type Run = (job: Job, source: Source, signal: AbortSignal, admissionPin?: AdmissionPin) => Promise<Worker>
 export type Request = {
   request: string; projectId: string; sourceIds: string[]; schemaId: string
-  mode: 'sample' | 'single' | 'batch'; target: Target; catalogConcurrency?: number
+  mode: 'sample' | 'single' | 'batch'; target: Target; catalogConcurrency?: number; startPage?: number | null
 }
 
 const request = z.strictObject({
   request: z.uuid(), projectId: z.uuid(), sourceIds: z.array(z.uuid()).min(1), schemaId: z.uuid(),
   mode: z.enum(['sample', 'single', 'batch']), target, catalogConcurrency: z.int().min(1).max(4).default(1),
+  startPage: z.int().positive().nullish(),
 })
 const preflightErrors = new Set([
   'credential_rejected', 'model_not_found', 'incompatible_schema', 'context_exceeded', 'credential_missing', 'keyring_unavailable', 'provider_unavailable', 'connection_changed', 'connection_missing',
   'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target', 'codex_unsafe_path', 'codex_platform_blocked',
 ])
-function options(strategy: 'ARTICLE' | 'CATALOG') {
-  return { strategy: strategy.toLowerCase(), ...activeSettings({}, strategy) }
+function options(strategy: 'ARTICLE' | 'CATALOG', startPage?: number | null) {
+  return {
+    strategy: strategy.toLowerCase(),
+    ...activeSettings({}, strategy),
+    ...(startPage ? { start_page: startPage } : {}),
+  }
 }
 
-/** Accept current Desktop admissions and historical Desktop pins (Catalog v12, Article without batches_version). */
+/** Accept current Desktop admissions and historical Desktop pins (Catalog v12, Article without batches_version, plus display-only start_page). */
 export function supportedOptions(strategy: 'ARTICLE' | 'CATALOG', candidate: unknown): boolean {
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return false
+  const record = candidate as Record<string, unknown>
+  let normalized: unknown = candidate
+  if (Object.hasOwn(record, 'start_page')) {
+    const sp = record.start_page
+    if (typeof sp !== 'number' || !Number.isSafeInteger(sp) || sp < 1) return false
+    const { start_page: _sp, ...rest } = record
+    normalized = rest
+  }
   const current = options(strategy)
-  if (isDeepStrictEqual(candidate, current)) return true
+  if (isDeepStrictEqual(normalized, current)) return true
   if (strategy === 'CATALOG') {
     const unified = (current as { unified: Record<string, unknown> }).unified
-    return isDeepStrictEqual(candidate, { ...current, unified: { ...unified, entry_version: 12 } })
+    return isDeepStrictEqual(normalized, { ...current, unified: { ...unified, entry_version: 12 } })
   }
   const { batches_version: _, ...legacyArticle } = (current as { article: Record<string, unknown> }).article
-  return isDeepStrictEqual(candidate, { ...current, article: legacyArticle })
+  return isDeepStrictEqual(normalized, { ...current, article: legacyArticle })
 }
 
 export class Engine {
@@ -54,6 +69,7 @@ export class Engine {
   private readonly getCodexAuthEpoch?: () => number
   private readonly snapshotConnection?: (target: Target) => ModelConfig | undefined
   private readonly admissionPins = new Map<string, AdmissionPin>()
+  private readonly liveProgress = new Map<string, LiveProgress>()
   private pump?: Promise<void>
   private closing?: Promise<void>
   private active?: { id: string; control: Worker['control'] }
@@ -142,6 +158,7 @@ export class Engine {
     const strategy = strategyOf(schema.recordScope)
     const current = new Map(this.library.sources(projectId).map(source => [source.id, source]))
     const batchId = mode === 'batch' || mode === 'sample' ? randomUUID() : undefined
+    const startPage = checked.data.startPage ?? null
     const inputs = sourceIds.map(sourceRevisionId => {
       const source = current.get(sourceRevisionId)
       if (!source) throw Error('source_missing')
@@ -149,8 +166,10 @@ export class Engine {
         projectId, sourceRevisionId, documentId: source.documentId, sourceName: source.name,
         sourceSha256: source.sha256, sourceDigest: source.digest, generation: source.generation,
         incompletePages: source.info.incompletePages ?? [], schemaRevisionId: schemaId, schema,
-        selectionId: randomUUID(), target, model: target.model, options: options(strategy), strategy,
+        selectionId: randomUUID(), target, model: target.model, options: options(strategy, startPage), strategy,
         catalogConcurrency: strategy === 'CATALOG' ? checked.data.catalogConcurrency : 1, mode, requestDigest: digest,
+        replayKeyVersion: 2,
+        ...(startPage !== null ? { startPage } : {}),
         ...(batchId && { batchId }),
       }
     })
@@ -185,6 +204,115 @@ export class Engine {
       this.admissionPins.delete(id)
     }
     if (this.active?.id === id) this.active.control(intent)
+  }
+
+  durableCommand(
+    id: string,
+    cmd: DurableCommandInput,
+    opts?: {
+      confirmedUnknown?: boolean
+      effectiveTarget?: Target
+      initialConfig?: ModelConfig
+    },
+  ): DurableCommandResult {
+    if (this.closing && (cmd.action === 'resume' || cmd.action === 'retry')) throw Error('draining')
+    const outcome = this.q.durableCommand(id, cmd, {
+      clearUnknown: opts?.confirmedUnknown === true,
+      hasUnknown: () => this.q.unknown(id).length > 0,
+    })
+    if (!outcome.replayed) {
+      if (outcome.signalWorker && this.active?.id === id) {
+        this.active.control(outcome.signalWorker)
+      }
+      if (outcome.schedule) {
+        this.pruneAdmissionPins()
+        const head = this.q.get(id)
+        const effectiveTarget = opts?.effectiveTarget ?? target.safeParse(head.inputs.target).data
+        this.admissionPins.set(id, this.buildAdmissionPin(effectiveTarget, opts?.initialConfig))
+        this.schedule()
+      } else {
+        const current = this.q.get(id)
+        if (current.state !== 'queued' && current.state !== 'running') {
+          this.admissionPins.delete(id)
+        }
+      }
+    }
+    return outcome.response
+  }
+
+  saveSelection(
+    id: string,
+    input: {
+      expectedVersion: number
+      schemaRevisionId: string
+      target?: Target
+      startPage?: number | null
+      catalogConcurrency?: number
+    },
+  ): { selectionId: string; controlVersion: number } {
+    if (this.closing) throw Error('draining')
+    let existing: Job
+    try {
+      existing = this.q.get(id)
+    } catch {
+      throw Error('unknown_extraction')
+    }
+    let revision: ReturnType<Library['schema']>
+    try {
+      revision = this.library.schema(input.schemaRevisionId)
+    } catch {
+      throw Error('unknown_schema')
+    }
+    if (revision.projectId !== existing.inputs.projectId) throw Error('selection_invalid')
+    const schema = validateExecutableDefinition(revision.definition)
+    const strategy = strategyOf(schema.recordScope)
+    if (strategy !== existing.inputs.strategy) throw Error('selection_invalid')
+    const effectiveTarget = input.target ?? target.parse(existing.inputs.target)
+    const nextStartPage =
+      input.startPage !== undefined
+        ? input.startPage
+        : typeof existing.inputs.startPage === 'number'
+          ? existing.inputs.startPage
+          : null
+    const nextConcurrency =
+      strategy === 'CATALOG'
+        ? (input.catalogConcurrency ?? (Number(existing.inputs.catalogConcurrency) || 1))
+        : 1
+    const nextInputs = {
+      ...existing.inputs,
+      schemaRevisionId: revision.id,
+      schema,
+      selectionId: randomUUID(),
+      target: effectiveTarget,
+      model: effectiveTarget.model,
+      options: options(strategy, nextStartPage),
+      catalogConcurrency: nextConcurrency,
+      replayKeyVersion: 2,
+      ...(nextStartPage !== null ? { startPage: nextStartPage } : {}),
+    }
+    if (nextStartPage === null) delete (nextInputs as Record<string, unknown>).startPage
+    const res = this.q.stageSelection(id, input.expectedVersion, nextInputs)
+    if (res.signalWorker && this.active?.id === id) {
+      this.active.control(res.signalWorker)
+    }
+    return { selectionId: res.selectionId, controlVersion: res.controlVersion }
+  }
+
+  adoptSelection(
+    id: string,
+    input: { expectedVersion: number; selectionId: string; reprocessValueIds: readonly string[] },
+  ): { selectionId: string; controlVersion: number } {
+    if (this.closing) throw Error('draining')
+    return this.q.adoptSelection(id, input.expectedVersion, input.selectionId, input.reprocessValueIds)
+  }
+
+  setLiveProgress(id: string, progress: LiveProgress | undefined) {
+    if (progress) this.liveProgress.set(id, progress)
+    else this.liveProgress.delete(id)
+  }
+
+  getLiveProgress(id: string): LiveProgress | undefined {
+    return this.liveProgress.get(id)
   }
 
   private async execute(job: Job) {
@@ -225,6 +353,7 @@ export class Engine {
       } else if (reason instanceof Error && preflightErrors.has(reason.message)) error = reason.message
     } finally {
       this.active = undefined
+      this.liveProgress.delete(job.id)
       const current = this.q.get(job.id)
       if (current.state === 'running' && current.attempt === job.attempt && current.epoch === job.epoch)
         this.q.finish(job, current.intent === 'RUN' ? error : undefined)

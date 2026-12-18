@@ -1,11 +1,57 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import type { LiveProgress, PlannedUnitProgress } from './durable.ts'
 import type { Job, Packet, Queue } from './queue.ts'
 import type { Source } from './library.ts'
 
 import { isUnbilledFailure, type Request } from './transport.ts'
 type Ask = (request: Request & {key:string}, signal: AbortSignal) => Promise<Packet['answers'][string]>
-type Frame = { snapshot: Packet['snapshot']; pending: (Request & {key:string})[]; done: boolean; rejected: string[]; truncated: string[] }
+type Frame = {
+  snapshot: Packet['snapshot']
+  pending: (Request & {key:string})[]
+  done: boolean
+  rejected: string[]
+  truncated: string[]
+  progress?: LiveProgress
+}
+export type GuidanceItem = { id: string; candidate: Record<string, unknown>; included?: boolean }
+
+function collectGuidanceStrings(value: unknown, out: string[], seen = new Set<object>()): void {
+  if (typeof value === 'string') {
+    if (value) out.push(value)
+    return
+  }
+  if (!value || typeof value !== 'object') return
+  if (seen.has(value)) return
+  seen.add(value)
+  if (Array.isArray(value)) {
+    for (const item of value) collectGuidanceStrings(item, out, seen)
+    return
+  }
+  for (const entry of Object.values(value)) collectGuidanceStrings(entry, out, seen)
+}
+
+/** Drop any guidance item whose candidate contains a secret or auth URL before sending to a model. */
+export async function screenGuidance(
+  items: readonly GuidanceItem[],
+  containsSensitiveIn: (texts: readonly string[]) => Promise<boolean>,
+): Promise<GuidanceItem[]> {
+  if (!items.length) return []
+  const perItem = items.map(item => {
+    const texts: string[] = []
+    collectGuidanceStrings(item.candidate, texts)
+    return { item, texts }
+  })
+  const allTexts = perItem.flatMap(entry => entry.texts)
+  if (!allTexts.length || !(await containsSensitiveIn(allTexts))) return [...items]
+  const safe: GuidanceItem[] = []
+  for (const entry of perItem) {
+    if (!entry.texts.length || !(await containsSensitiveIn(entry.texts))) {
+      safe.push(entry.item)
+    }
+  }
+  return safe
+}
 const failures = new Set([
   'credential_missing', 'connection_changed', 'connection_missing', 'keyring_unavailable',
   'provider_unavailable', 'model_not_found', 'credential_rejected', 'incompatible_schema',
@@ -15,7 +61,10 @@ const failures = new Set([
 ])
 
 function frame(line: Buffer, answers: Packet['answers'], generation: string): Frame {
-  const { snapshot, pending, done, error, rejected = [], truncated = [] } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(line))
+  const {
+    snapshot, pending, done, error, rejected = [], truncated = [],
+    discovery, reading, recordsFinal, plannedUnits,
+  } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(line))
   if (error) throw Error(error)
   if (!Array.isArray(rejected) || rejected.length > 4 || !Array.isArray(truncated) || !Array.isArray(pending) || done !== !pending.length ||
       !Array.isArray(snapshot?.values) || !Array.isArray(snapshot.records) || snapshot.coverage?.sourceGeneration !== generation ||
@@ -34,11 +83,56 @@ function frame(line: Buffer, answers: Packet['answers'], generation: string): Fr
   if (rejected.some(key => !keys.has(key))) throw Error('reader_failed')
   if (truncated.some(key => typeof key !== 'string' || !Object.hasOwn(answers, key) || answers[key]?.finish !== 'length'))
     throw Error('reader_failed')
-  return { snapshot, pending, done, rejected, truncated }
+  const progress: LiveProgress = {}
+  let hasProgress = false
+  if (discovery !== undefined) {
+    if (discovery !== null && (!discovery || typeof discovery !== 'object' || Array.isArray(discovery) || !Array.isArray(discovery.found))) {
+      throw Error('reader_failed')
+    }
+    progress.discovery = discovery
+    hasProgress = true
+  }
+  if (reading !== undefined) {
+    if (!Array.isArray(reading) || !reading.every(n => Number.isSafeInteger(n) && n >= 0)) {
+      throw Error('reader_failed')
+    }
+    progress.reading = reading
+    hasProgress = true
+  }
+  if (recordsFinal !== undefined) {
+    if (typeof recordsFinal !== 'boolean') throw Error('reader_failed')
+    progress.recordsFinal = recordsFinal
+    hasProgress = true
+  }
+  if (plannedUnits !== undefined) {
+    if (
+      !Array.isArray(plannedUnits) ||
+      !plannedUnits.every(
+        (u: unknown): u is PlannedUnitProgress =>
+          Boolean(u) &&
+          typeof u === 'object' &&
+          !Array.isArray(u) &&
+          Number.isSafeInteger((u as PlannedUnitProgress).ordinal) &&
+          (u as PlannedUnitProgress).ordinal >= 0 &&
+          ((u as PlannedUnitProgress).entryOrdinal === undefined ||
+            (Number.isSafeInteger((u as PlannedUnitProgress).entryOrdinal) &&
+              (u as PlannedUnitProgress).entryOrdinal! >= 0)),
+      )
+    ) {
+      throw Error('reader_failed')
+    }
+    progress.plannedUnits = plannedUnits
+    hasProgress = true
+  }
+  return { snapshot, pending, done, rejected, truncated, ...(hasProgress ? { progress } : {}) }
 }
 
 export const EXTRACT_INFERENCE_TIMEOUT_MS = 300_000
-export type StartOptions = { inferenceTimeoutMs?: number }
+export type StartOptions = {
+  inferenceTimeoutMs?: number
+  guidance?: readonly GuidanceItem[]
+  onProgress?: (progress: LiveProgress) => void
+}
 
 export function start(q: Queue, job: Job, source: Source, authorize: () => Promise<Ask>, child: ChildProcessWithoutNullStreams,
   validate: (job: Job, packet: Packet) => void, options?: StartOptions) {
@@ -102,11 +196,36 @@ export function start(q: Queue, job: Job, source: Source, authorize: () => Promi
     if (intent() !== 'RUN') return
     let answers = job.version && q.selectionAt(id, job.version) === inputs.selectionId
       ? q.latest(id, job.version)!.answers : {}
-    let message: unknown = { inputs, directory: source.runDir, pdf: source.pdf, answers }
+    const selectionRow = q.selection(id, inputs.selectionId)
+    let adoptedSnapshot: Record<string, unknown> | undefined
+    let reprocessValueIds: string[] | undefined
+    let priorAnswers: Packet['answers'] | undefined
+    if (selectionRow && selectionRow.historicalSnapshot !== null && selectionRow.historicalSnapshot > 0) {
+      const histPacket = q.latest(id, selectionRow.historicalSnapshot)
+      if (histPacket) {
+        adoptedSnapshot = {
+          id: `${id}:v${selectionRow.historicalSnapshot}`,
+          version: selectionRow.historicalSnapshot,
+          ...histPacket.snapshot,
+        }
+        reprocessValueIds = selectionRow.reprocessValueIds
+        priorAnswers = histPacket.answers
+      }
+    }
+    let message: unknown = {
+      inputs,
+      directory: source.runDir,
+      pdf: source.pdf,
+      answers,
+      ...(adoptedSnapshot ? { adoptedSnapshot, reprocessValueIds } : {}),
+      ...(priorAnswers && Object.keys(priorAnswers).length ? { priorAnswers } : {}),
+      ...(options?.guidance?.length ? { guidance: options.guidance } : {}),
+    }
     const answered = new Map<string, string>()
     let failure: string | undefined
     for (;;) {
-      const { snapshot, pending, done, rejected, truncated } = await exchange(message, answers)
+      const { snapshot, pending, done, rejected, truncated, progress } = await exchange(message, answers)
+      if (progress) options?.onProgress?.(progress)
       const command = intent()
       if (!command || command === 'STOP') return
       for (const key of rejected) {

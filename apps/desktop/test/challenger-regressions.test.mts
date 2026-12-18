@@ -21,7 +21,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import * as React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { legacyAdviceV2, legacyLibraryV1, migrate } from '../src/archive.ts'
+import { legacyAdviceV2, legacyLibraryV1, legacyQueueV4, migrate } from '../src/archive.ts'
 import { Connections } from '../src/connections.ts'
 import { Engine } from '../src/engine.ts'
 import { render } from '../src/export.ts'
@@ -365,7 +365,7 @@ test('Preparation & Workspace: batch validation, read-only/junction removal, ver
   const v2DbPath = join(v2Profile, 'archive.sqlite')
   {
     const db = new DatabaseSync(v2DbPath)
-    db.exec(queueTables + legacyLibraryV1 + legacyAdviceV2)
+    db.exec(legacyQueueV4 + legacyLibraryV1 + legacyAdviceV2)
     db.exec('PRAGMA user_version=2')
     db.prepare('INSERT INTO project VALUES(?,?)').run(randomUUID(), 'Legacy V2')
     db.exec('PRAGMA query_only=ON')

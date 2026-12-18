@@ -2,10 +2,13 @@ import { createInterface } from 'node:readline'
 const mode = process.argv[2]
 let inputs,
   answers,
+  initialMessage,
   round = 0
 for await (const line of createInterface({ input: process.stdin })) {
-  if (!round++) ({ inputs, answers } = JSON.parse(line))
-  else Object.assign(answers, JSON.parse(line))
+  if (!round++) {
+    initialMessage = JSON.parse(line)
+    ;({ inputs, answers } = initialMessage)
+  } else Object.assign(answers, JSON.parse(line))
   if (mode === 'crash') process.exit(3)
   if (mode === 'bad') {
     console.log('not json secret')
@@ -29,10 +32,31 @@ for await (const line of createInterface({ input: process.stdin })) {
     pending,
     rejected,
     done,
+    ...(mode === 'p2'
+      ? {
+          discovery: done ? null : { found: [{ segment: 'p1_s0', label: 'Record 1' }] },
+          reading: done ? [] : [0],
+          recordsFinal: done,
+          plannedUnits: [{ ordinal: 0, scope: [{ segment: 'p1_s0', start: 0, end: 12 }], entryOrdinal: 0 }],
+        }
+      : {}),
     snapshot: {
       records: Object.keys(answers).map(() => ({})),
       values: [],
-      coverage: { sourceGeneration: inputs.generation, processingComplete: done && mode !== 'partial' },
+      coverage: {
+        sourceGeneration: inputs.generation,
+        processingComplete: done && mode !== 'partial',
+        ...(mode === 'p2'
+          ? {
+              p2Received: {
+                adoptedVersion: initialMessage.adoptedSnapshot?.version ?? null,
+                reprocessValueIds: initialMessage.reprocessValueIds ?? [],
+                priorAnswerKeys: Object.keys(initialMessage.priorAnswers ?? {}),
+                guidanceIds: (initialMessage.guidance ?? []).map((g) => g.id),
+              },
+            }
+          : {}),
+      },
     },
   }
   if (mode === 'wrong') packet.snapshot.coverage.sourceGeneration = 'other'

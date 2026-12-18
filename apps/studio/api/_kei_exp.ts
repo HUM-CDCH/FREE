@@ -123,6 +123,9 @@ export type TranslatedDocument = {
   document: ParsedDocument
   markdown: Uint8Array
 }
+export type ParsedDocumentFromKeiExpOptions = {
+  allowIncomplete?: boolean
+}
 
 type Bbox = NonNullable<ParsedContentBlock['bbox']>
 type Diagnostic = ParsedDocument['diagnostics'][number]
@@ -484,8 +487,10 @@ function serviceVersion(manifest: KeiExpManifest): string | null {
 
 /**
  * One run's accepted result as a validated `parsed_document.v2` and the
- * Markdown its spans index. Refuses an incomplete run, a result of another
- * Source Document, and a result that does not cover every physical page.
+ * Markdown its spans index. By default refuses an incomplete run, a result of
+ * another Source Document, and a result that does not cover every physical
+ * page; pass `{ allowIncomplete: true }` to translate Desktop's incomplete-page
+ * parses as `completed_with_warnings` with `page_incomplete` diagnostics.
  */
 export function parsedDocumentFromKeiExp(
   runId: string,
@@ -493,8 +498,10 @@ export function parsedDocumentFromKeiExp(
   pages: readonly KeiExpPage[],
   source: KeiExpSource,
   now: Date,
+  options: ParsedDocumentFromKeiExpOptions = {},
 ): TranslatedDocument {
-  if (manifest.status !== 'success')
+  const allowIncomplete = options.allowIncomplete === true
+  if (manifest.status !== 'success' && !allowIncomplete)
     throw new Error(
       `kei-exp run ${runId} is incomplete, and nothing truncated is imported: ${manifest.incomplete ?? 'no reason recorded'}`,
     )
@@ -521,7 +528,18 @@ export function parsedDocumentFromKeiExp(
   const ordered = [...byNumber.values()].sort(
     (left, right) => left.page - right.page,
   )
+  let sawIncompletePage = false
   const drafted: DraftPage[] = ordered.map((page) => {
+    if (!page.complete) {
+      sawIncompletePage = true
+      const detail = manifest.incomplete ?? 'page incomplete'
+      warnings.push(`page ${page.page}: ${detail}`)
+      diagnostics.push({
+        code: 'page_incomplete',
+        detail,
+        page_number: page.page,
+      })
+    }
     for (const warning of page.warnings) {
       warnings.push(`page ${page.page}: ${warning}`)
       diagnostics.push({
@@ -535,6 +553,15 @@ export function parsedDocumentFromKeiExp(
       drafts: draftsOf(page, manifest.recipe.transcriber, diagnostics),
     }
   })
+  if (manifest.status !== 'success' && !sawIncompletePage) {
+    const detail = manifest.incomplete ?? 'manifest marked incomplete'
+    warnings.push(detail)
+    diagnostics.push({
+      code: 'page_incomplete',
+      detail,
+      page_number: null,
+    })
+  }
   const rendered = renderMarkdown(drafted)
 
   const preprocessId = `${PARSER_NAME}:${runId}:${manifest.generation}`

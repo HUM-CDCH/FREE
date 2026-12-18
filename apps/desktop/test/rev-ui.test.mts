@@ -1,12 +1,23 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { createRequire, registerHooks } from 'node:module'
 import * as React from 'react'
-import { createRoot } from 'react-dom/client'
+import type { DurablePage } from 'extraction/durable-types'
+import type { ParsedDocument } from 'extraction/parsed-document'
+import type { SchemaNode } from 'extraction/schema'
+import type { DocumentHistory as DocumentHistoryPayload, ValueHistory as ValueHistoryPayload } from '../../studio/shared/documentHistory.contract'
+import type { SchemaRevision, SchemaRevisionSummary } from '../../studio/shared/schemaRevision.contract'
 import { createSelectionChannel } from '../../studio/src/selectionChannel'
+import {
+  DESKTOP_HTTP_FORBIDDEN_ERROR,
+  getDefaultDurableApi,
+  setDefaultDurableApiForbidden,
+} from '../../studio/src/durableApi'
+import { DurableApiProvider } from '../../studio/src/DurableApiProvider'
+import type { DurableState } from '../../studio/src/durableExtractionApi'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
-import type { Page } from '../src/reviews.ts'
-import type { ReviewFlushHandle } from '../ui/Review.tsx'
+import type { DisplayedCutInfo, ReviewFlushHandle } from '../ui/Review.tsx'
 
 // tsx uses classic JSX when transpiling Studio primitives outside Vite's react-jsx pipeline.
 ;(globalThis as { React?: typeof React }).React = React
@@ -19,37 +30,55 @@ registerHooks({
   },
 })
 
+const { default: DocumentHistory } = await import('../../studio/src/DocumentHistory')
+const { default: ValueHistory } = await import('../../studio/src/ValueHistory')
+const { default: ExtractionCompareView } = await import('../../studio/src/ExtractionCompareView')
 const { hasOpenJob, Session } = await import('../ui/session.ts')
 const { navigateWithFlush, workflowActionsState } = await import('../ui/App.tsx')
 const { flushInspectorBeforeExit } = await import('../ui/Inspector.tsx')
 const { pendingExtractSource } = await import('../ui/Project.tsx')
 const {
-  default: Review,
-  activeEdit,
-  isHistoricalCut,
-  keepLoadedPage,
-  reduceEditor,
-  resolveDisplayProvenance,
-  revealProposalDisplayState,
-  visibleProposedChange,
-} = await import('../ui/Review.tsx')
+  createDesktopDurableApi,
+  isDesktopTransientReadError,
+  readDesktopParsedDocument,
+} = await import('../ui/desktopDurableApi.ts')
+const { default: Review, jobToExtractionAttempt } = await import('../ui/Review.tsx')
+
+const PROJECT_ID = '11111111-1111-4111-8111-111111111111'
+const DOC_ID = '22222222-2222-4222-8222-222222222222'
+const SRC_REV_1 = '33333333-3333-4333-8333-333333333333'
+const SCHEMA_ID = '44444444-4444-4444-8444-444444444444'
+const SCHEMA_REV_1 = '55555555-5555-4555-8555-555555555551'
+const SCHEMA_REV_2 = '55555555-5555-4555-8555-555555555552'
+const JOB_1 = '66666666-6666-4666-8666-666666666661'
+const JOB_2 = '66666666-6666-4666-8666-666666666662'
+const SEL_1 = '77777777-7777-4777-8777-777777777771'
+
+const titleNode: SchemaNode = { id: 'f-title', name: 'title', type: 'string' }
 
 const makeJob = (overrides: Partial<JobSummary> = {}): JobSummary => ({
-  id: 'job-1',
-  documentId: 'doc-1',
+  id: JOB_1,
+  documentId: DOC_ID,
+  extractionSchemaId: SCHEMA_ID,
+  schemaRevisionNumber: 1,
+  schemaRecordScope: 'records',
+  schemaRecordDescription: 'Catalogue item',
+  schemaName: 'Catalogue',
   state: 'complete',
   intent: 'RUN',
   version: 1,
   epoch: 1,
   unknown: 0,
+  reviewed: false,
   error: null,
   inputs: {
-    projectId: 'proj-1',
-    sourceRevisionId: 'src-1',
-    schemaRevisionId: 'schema-1',
+    sourceRevisionId: SRC_REV_1,
+    schemaRevisionId: SCHEMA_REV_1,
+    selectionId: SEL_1,
     sourceName: 'catalog.pdf',
     strategy: 'CATALOG',
     mode: 'single',
+    incompletePages: [],
     target: {
       id: 'conn-1',
       provider: 'codex-cli',
@@ -63,40 +92,204 @@ const makeJob = (overrides: Partial<JobSummary> = {}): JobSummary => ({
   ...overrides,
 })
 
+function makeDurableState(overrides: Partial<DurableState> = {}): DurableState {
+  return {
+    protocol: 1,
+    projectId: PROJECT_ID,
+    extractionId: JOB_1,
+    strategy: 'CATALOG',
+    status: 'COMPLETED',
+    controlVersion: 2,
+    pendingResume: false,
+    selection: {
+      id: SEL_1,
+      extractionId: JOB_1,
+      ordinal: 1,
+      schemaRevisionId: SCHEMA_REV_1,
+      schemaHash: 'h',
+      schemaTree: { recordDescription: 'Catalogue item', schemaNodes: [titleNode] },
+      method: { models: null, settings: {} },
+      resolved: { protocol: 1, plannerVersion: 1, promptVersion: 1, fieldPreviewVersion: 1, options: {}, startPage: null },
+      digest: 'd',
+      createdAt: '2026-12-10T10:00:00.000Z',
+    },
+    pendingSelection: null,
+    schemaRevisions: [
+      { schemaRevisionId: SCHEMA_REV_1, extractionSchemaId: SCHEMA_ID, name: 'Catalogue', revisionNumber: 1, recordScope: 'records' },
+    ],
+    source: {
+      sourceRevisionId: SRC_REV_1,
+      generation: 'g1',
+      digest: 'd1',
+      sha256: 's1',
+      name: 'catalog.pdf',
+    },
+    sourceRevisionId: SRC_REV_1,
+    snapshotVersion: 1,
+    assessmentVersion: 0,
+    assessmentAwaited: false,
+    feedbackVersion: 0,
+    latestFinalization: null,
+    counts: { inFlight: 0, saved: 1, pending: 0 },
+    failure: null,
+    records: [{ ordinal: 0, page: 1 }],
+    recordsFinal: true,
+    reading: [],
+    attempt: null,
+    ...overrides,
+  } as unknown as DurableState
+}
+
+function makeDurableValue(overrides: Record<string, unknown> = {}): DurablePage['values'][number] {
+  return {
+    id: 'val-1',
+    recordId: 'rec-1',
+    fieldId: 'f-title',
+    path: ['records', 0, 'title'],
+    selectionId: SEL_1,
+    schemaRevisionId: SCHEMA_REV_1,
+    node: titleNode,
+    modelValue: 'Old Title',
+    evidence: [],
+    links: [],
+    grounding: 'ungrounded',
+    processing: 'saved',
+    lineage: [],
+    correction: null,
+    historicalCorrection: null,
+    ...overrides,
+  } as unknown as DurablePage['values'][number]
+}
+
+function makeDurablePage(values = [makeDurableValue()], overrides: Partial<DurablePage> = {}): DurablePage {
+  const approved = values.filter(v => v.correction?.decision.action === 'APPROVED').length
+  const edited = values.filter(v => v.correction?.decision.action === 'EDITED').length
+  const rejected = values.filter(v => v.correction?.decision.action === 'REJECTED').length
+  const toCheck = values.length - approved - edited - rejected
+  return {
+    extractionId: JOB_1,
+    snapshotVersion: 1,
+    assessmentVersion: 0,
+    feedbackVersion: 0,
+    finalization: null,
+    review: null,
+    reviewCounts: { required: values.length, approved, edited, rejected, toCheck },
+    status: 'COMPLETED',
+    coverage: null,
+    schemaRevisionId: SCHEMA_REV_1,
+    schemaRevisions: [
+      { schemaRevisionId: SCHEMA_REV_1, extractionSchemaId: SCHEMA_ID, name: 'Catalogue', revisionNumber: 1, recordScope: 'records' },
+    ],
+    total: values.length,
+    values,
+    next: null,
+    ...overrides,
+  } as unknown as DurablePage
+}
+
+function makeParsedDocument(): ParsedDocument {
+  return JSON.parse(
+    readFileSync(new URL('../../studio/src/assets/parsed_document.v2.json', import.meta.url), 'utf8'),
+  ) as ParsedDocument
+}
+
+function setupJsdom() {
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as {
+    JSDOM: new (html: string, opts?: { url?: string; pretendToBeVisual?: boolean }) => { window: Window & Record<string, unknown> }
+  }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://tauri.localhost/',
+    pretendToBeVisual: true,
+  })
+  const win = dom.window
+  const dialogProto = (win.HTMLDialogElement as unknown as { prototype?: { showModal?: () => void; close?: () => void } } | undefined)?.prototype
+  if (dialogProto) {
+    dialogProto.showModal ??= function (this: HTMLElement) { this.setAttribute('open', '') }
+    dialogProto.close ??= function (this: HTMLElement) { this.removeAttribute('open') }
+  }
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Element: globalThis.Element,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    getComputedStyle: globalThis.getComputedStyle,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    fetch: globalThis.fetch,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    Element: win.Element,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    getComputedStyle: win.getComputedStyle.bind(win),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  return {
+    win,
+    container: win.document.getElementById('root')!,
+    cleanup() {
+      ;(dom.window as unknown as { close?: () => void }).close?.()
+      Object.assign(globalThis, {
+        window: saved.window,
+        document: saved.document,
+        HTMLElement: saved.HTMLElement,
+        Node: saved.Node,
+        Element: saved.Element,
+        Event: saved.Event,
+        CustomEvent: saved.CustomEvent,
+        getComputedStyle: saved.getComputedStyle,
+        fetch: saved.fetch,
+        IS_REACT_ACT_ENVIRONMENT: saved.IS_REACT_ACT_ENVIRONMENT,
+      })
+      if (saved.navigator) {
+        Object.defineProperty(globalThis, 'navigator', saved.navigator)
+      }
+    },
+  }
+}
+
 test('hasOpenJob and workflowActionsState share one non-terminal admission guard and allow single-doc runs before approval', () => {
   for (const state of ['queued', 'running', 'paused', 'failed', 'interrupted'] as const) {
     const open = [makeJob({ state, intent: state === 'paused' ? 'PAUSE' : 'RUN' })]
-    assert.equal(hasOpenJob(open, 'src-1'), true, state)
+    assert.equal(hasOpenJob(open, SRC_REV_1), true, state)
     assert.equal(hasOpenJob(open, 'src-other'), false, state)
 
     const draft = workflowActionsState({
-      schema: { id: 'schema-1', approved: false, definition: {} } as WorkspaceState['schemas'][number],
-      sourceId: 'src-1',
+      schema: { id: SCHEMA_REV_1, approved: false, definition: {} } as WorkspaceState['schemas'][number],
+      sourceId: SRC_REV_1,
       jobs: open,
     })
     assert.equal(draft.showRun, false, `draft blocked when ${state}`)
 
     const approved = workflowActionsState({
-      schema: { id: 'schema-1', approved: true, definition: {} } as WorkspaceState['schemas'][number],
-      sourceId: 'src-1',
+      schema: { id: SCHEMA_REV_1, approved: true, definition: {} } as WorkspaceState['schemas'][number],
+      sourceId: SRC_REV_1,
       jobs: open,
     })
     assert.equal(approved.showRun, false, `approved blocked when ${state}`)
   }
 
-  // Draft schema with no open job can run extraction directly (P1 single-doc extraction before approval).
   const draftReady = workflowActionsState({
-    schema: { id: 'schema-1', approved: false, definition: {} } as WorkspaceState['schemas'][number],
-    sourceId: 'src-1',
+    schema: { id: SCHEMA_REV_1, approved: false, definition: {} } as WorkspaceState['schemas'][number],
+    sourceId: SRC_REV_1,
     jobs: [],
   })
   assert.equal(draftReady.showRun, true)
   assert.equal(draftReady.showRerun, false)
 
-  // Completed job on same revision transitions to re-run.
   const draftRerun = workflowActionsState({
-    schema: { id: 'schema-1', approved: false, definition: {} } as WorkspaceState['schemas'][number],
-    sourceId: 'src-1',
+    schema: { id: SCHEMA_REV_1, approved: false, definition: {} } as WorkspaceState['schemas'][number],
+    sourceId: SRC_REV_1,
     jobs: [makeJob({ state: 'complete' })],
   })
   assert.equal(draftRerun.showRun, false)
@@ -104,7 +297,7 @@ test('hasOpenJob and workflowActionsState share one non-terminal admission guard
 
   for (const state of ['complete', 'stopped'] as const) {
     const ended = [makeJob({ state, intent: state === 'stopped' ? 'STOP' : 'RUN' })]
-    assert.equal(hasOpenJob(ended, 'src-1'), false, state)
+    assert.equal(hasOpenJob(ended, SRC_REV_1), false, state)
   }
 })
 
@@ -115,7 +308,6 @@ test('pendingExtractSource targets the first unextracted, stale-source, or stale
   ] as WorkspaceState['sources']
   const schemas = [{ id: 'schema-2', approved: true, definition: {} }] as WorkspaceState['schemas']
 
-  // doc-1 completed with current schema; doc-2 has no job yet -> picks src-2.
   const firstPending = pendingExtractSource({
     sources,
     schemas,
@@ -123,7 +315,6 @@ test('pendingExtractSource targets the first unextracted, stale-source, or stale
   }, 'src-1')
   assert.equal(firstPending?.id, 'src-2')
 
-  // doc-1 has only an older schema revision completed -> picks src-1.
   const staleSchema = pendingExtractSource({
     sources,
     schemas,
@@ -134,7 +325,6 @@ test('pendingExtractSource targets the first unextracted, stale-source, or stale
   }, 'src-2')
   assert.equal(staleSchema?.id, 'src-1')
 
-  // doc-1 blocked by a paused/failed job is skipped in favor of unblocked doc-2.
   const skipsBlocked = pendingExtractSource({
     sources,
     schemas,
@@ -144,7 +334,6 @@ test('pendingExtractSource targets the first unextracted, stale-source, or stale
   }, 'src-1')
   assert.equal(skipsBlocked?.id, 'src-2')
 
-  // When every source is up to date, falls back to activeDocumentId (by stable documentId or source revision id).
   const allDone = pendingExtractSource({
     sources,
     schemas,
@@ -155,7 +344,6 @@ test('pendingExtractSource targets the first unextracted, stale-source, or stale
   }, 'doc-2')
   assert.equal(allDone?.id, 'src-2')
 
-  // When every source (including activeDocumentId) has an open job, returns undefined.
   const allBlocked = pendingExtractSource({
     sources,
     schemas,
@@ -167,674 +355,522 @@ test('pendingExtractSource targets the first unextracted, stale-source, or stale
   assert.equal(allBlocked, undefined)
 })
 
-test('Review cell editor state is scoped to the active key and never bleeds across selection changes', () => {
-  let state = reduceEditor(undefined, { key: 'val-1#["year"]', open: true })
-  assert.equal(activeEdit(state, 'val-1#["year"]'), true)
-  assert.equal(activeEdit(state, 'val-2#["year"]'), false)
-
-  // Typing preserves the draft across remounts or failed saves on the same cell.
-  state = reduceEditor(state, { key: 'val-1#["year"]', draft: '1892' })
-  assert.equal(state?.draft, '1892')
-  state = reduceEditor(state, { key: 'val-1#["year"]', open: true })
-  assert.equal(state?.draft, '1892')
-
-  // Programmatic selection change to another key immediately hides the stale draft.
-  assert.equal(activeEdit(state, 'val-1#["id"]'), false)
-  state = reduceEditor(state, { key: 'val-1#["id"]', open: true })
-  assert.equal(state?.draft, undefined)
-
-  // Closing clears editor state completely.
-  state = reduceEditor(state, { key: 'val-1#["id"]', open: false })
-  assert.equal(state, undefined)
-})
-
-test('keepLoadedPage retains the current results page during version polling and transient poll errors', () => {
-  const query = {}
-  const v1 = { version: 1, revision: 0, values: [], remaining: 1, finalized: false } as Page
-  const v2 = { version: 2, revision: 0, values: [], remaining: 0, finalized: false } as Page
-
-  const initial = keepLoadedPage(undefined, 'job-1', query, v1)
-  assert.equal(initial?.page, v1)
-  assert.equal(initial?.failed, false)
-
-  // Transient poll failure for same job & query preserves the mounted page AND flags failed refresh for Retry.
-  const afterError = keepLoadedPage(initial, 'job-1', query, undefined)
-  assert.equal(afterError?.page, v1)
-  assert.equal(afterError?.failed, true)
-
-  // New version replaces page cleanly and clears the failed flag.
-  const updated = keepLoadedPage(afterError, 'job-1', query, v2)
-  assert.equal(updated?.page, v2)
-  assert.equal(updated?.failed, false)
-
-  // Switching to a different query or job clears stale page on failure.
-  const otherQuery = { version: 1 }
-  const switched = keepLoadedPage(updated, 'job-1', otherQuery, undefined)
-  assert.equal(switched?.page, undefined)
-  assert.equal(switched?.failed, true)
-  assert.equal(switched?.query, otherQuery)
-})
-
-test('Review historical cut detection hides live proposed chat correction overlays on read-only snapshots', () => {
-  assert.equal(isHistoricalCut({}), false)
-  assert.equal(isHistoricalCut({ version: 1 }), true)
-  assert.equal(isHistoricalCut({ version: 2, revision: 1 }), true)
-  assert.equal(isHistoricalCut({ revision: 0 }), true)
-
-  const change = {
-    valueId: 'v1',
-    label: 'Record 1 · title',
-    action: 'EDITED' as const,
-    current: 'Old',
-    value: 'New',
-    expectedRevision: 0,
-    reason: 'fix typo',
-  }
-  const proposed = {
-    key: 1,
-    extractionId: 'job-1',
-    changes: new Map([['v1', change]]),
-  }
-
-  // Live latest snapshot shows the proposed change overlay.
-  assert.deepEqual(
-    visibleProposedChange(proposed, { jobId: 'job-1', pageVersion: 2, jobVersion: 2, history: false }, 'v1'),
-    change,
-  )
-  // Opening an earlier checkpoint or decision revision read-only MUST suppress live overlays.
-  assert.equal(
-    visibleProposedChange(proposed, { jobId: 'job-1', pageVersion: 2, jobVersion: 2, history: true }, 'v1'),
-    null,
-  )
-  assert.equal(
-    visibleProposedChange(proposed, { jobId: 'job-1', pageVersion: 1, jobVersion: 2, history: false }, 'v1'),
-    null,
-  )
-  // Proposals for a different extraction never overlay this job.
-  assert.equal(
-    visibleProposedChange(proposed, { jobId: 'job-2', pageVersion: 2, jobVersion: 2, history: false }, 'v1'),
-    null,
-  )
-})
-
-test('MEDIUM #14: revealProposalDisplayState exits focus mode, clears filters, and expands collapsed records with proposed changes (ADR 0035)', () => {
-  const change = {
-    valueId: 'v-r2',
-    label: 'Record 2 · year',
-    action: 'EDITED' as const,
-    current: 1840,
-    value: 1854,
-    expectedRevision: 0,
-    reason: 'typo',
-  }
-  const proposed = {
-    key: 7,
-    extractionId: 'job-1',
-    changes: new Map([['v-r2', change]]),
-  }
-  const records = [
-    { key: 'rec-1', rows: [{ key: 'v-r1' }] },
-    { key: 'rec-2', rows: [{ key: 'v-r2' }] },
-    { key: 'rec-3', rows: [{ key: 'v-r3' }] },
-  ]
-  const closed = new Set(['rec-1', 'rec-2', 'rec-3'])
-
-  // First arrival on live snapshot: exits focus mode, resets filter to 'all', expands rec-2 while leaving unrelated rec-1/rec-3 collapsed.
-  const revealed = revealProposalDisplayState({
-    proposed,
-    revealedProposalKey: null,
-    jobId: 'job-1',
-    pageVersion: 2,
-    jobVersion: 2,
-    history: false,
-    records,
-    closed,
-  })
-  assert.equal(revealed.shouldReveal, true)
-  assert.equal(revealed.nextRevealedKey, 7)
-  assert.equal(revealed.nextFocus, false)
-  assert.equal(revealed.nextFilter, 'all')
-  assert.deepEqual([...(revealed.nextClosed ?? [])].sort(), ['rec-1', 'rec-3'])
-
-  // Same proposal key does not re-trigger once revealed (researcher can re-filter or re-enter focus freely).
-  const alreadyRevealed = revealProposalDisplayState({
-    proposed,
-    revealedProposalKey: 7,
-    jobId: 'job-1',
-    pageVersion: 2,
-    jobVersion: 2,
-    history: false,
-    records,
-    closed,
-  })
-  assert.equal(alreadyRevealed.shouldReveal, false)
-
-  // Historical read-only cut NEVER reveals live proposed changes.
-  const historical = revealProposalDisplayState({
-    proposed,
-    revealedProposalKey: null,
-    jobId: 'job-1',
-    pageVersion: 2,
-    jobVersion: 2,
-    history: true,
-    records,
-    closed,
-  })
-  assert.equal(historical.shouldReveal, false)
-})
-
-test('Round 3 HIGH #4 + MEDIUM #16 + LOW #19: Review enforces bounded flex scroll layout with pinned Export, reports displayedSnapshot, and defers proposal scroll until visible', async () => {
-  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
-  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
-  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
-  const win = dom.window
-  const savedGlobals = {
-    window: globalThis.window,
-    document: globalThis.document,
-    HTMLElement: globalThis.HTMLElement,
-    Node: globalThis.Node,
-    Event: globalThis.Event,
-    CustomEvent: globalThis.CustomEvent,
-    getComputedStyle: globalThis.getComputedStyle,
-    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
-    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
-  }
-
-  const pageV1: Page = {
-    version: 1,
-    revision: 0,
-    remaining: 1,
-    finalized: false,
-    values: [{
-      id: 'val-1',
-      recordId: 'rec-1',
-      recordLabel: 'Record 1',
-      path: ['title'],
-      node: { id: 'f-title', name: 'title', type: 'string' },
-      value: 'Old Title',
-      processing: 'saved',
-      status: 'PENDING',
-      evidence: [],
-      correction: null,
-    }] as unknown as Page['values'],
-  }
-
-  win.__TAURI_INTERNALS__ = {
-    invoke: async (cmd: string, args: { method?: string } = {}) => {
-      if (cmd === 'api' && args.method === 'review') return pageV1
-      return null
-    },
-    transformCallback: () => 0,
-    unregisterCallback: () => {},
-  }
-  Object.assign(globalThis, {
-    window: win,
-    document: win.document,
-    HTMLElement: win.HTMLElement,
-    Node: win.Node,
-    Event: win.Event,
-    CustomEvent: win.CustomEvent,
-    getComputedStyle: win.getComputedStyle.bind(win),
-    IS_REACT_ACT_ENVIRONMENT: true,
-  })
-  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
-
-  const container = win.document.getElementById('root')!
-  const root = createRoot(container)
-  const selection = createSelectionChannel()
-  const snapshots: Array<{ jobId: string; version: number; failed: boolean } | null> = []
-  const scrollCalls: unknown[] = []
-  const job = makeJob({ id: 'job-1', version: 1 })
-  const proposed = {
-    key: 42,
-    extractionId: 'job-1',
-    changes: new Map([['val-1', {
-      valueId: 'val-1',
-      label: 'Record 1 · title',
-      action: 'EDITED' as const,
-      current: 'Old Title',
-      value: 'New Title',
-      expectedRevision: 0,
-      reason: 'fix typo',
-    }]]),
-  }
-  const sessionValue = {
-    data: {
-      projects: [], projectSources: [], projectId: 'proj-1', jobs: [job], active: false,
-      connections: [], sessionMissing: [], preparation: null, cuda: null, codexRuntime: null,
-      modelInventory: [], preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya' as const, ocrModelChosen: true, wizardNeeded: false },
-      roles: {}, sources: [], schemas: [], extractionSchemas: [],
-    },
-    busy: '',
-    error: '',
-    notice: '',
-    work: async () => true,
-    connect: () => {},
-  }
-
-  const renderReview = (visible: boolean, nextProposed: typeof proposed | null) =>
-    React.createElement(
-      Session.Provider,
-      { value: sessionValue },
-      React.createElement(Review, {
-        job,
-        mark: () => {},
-        selection,
-        proposed: nextProposed,
-        visible,
-        onDisplayedSnapshot: snap => snapshots.push(snap),
-      }),
-    )
+test('desktopDurableApi enforces fail-closed HTTP guard and maps every DurableApi call to sidecar IPCs', async () => {
+  const originalFetch = globalThis.fetch
+  let fetchCalls = 0
+  globalThis.fetch = (async () => {
+    fetchCalls += 1
+    throw new Error('unexpected_fetch')
+  }) as typeof fetch
 
   try {
-    // 1. Mount Review hidden (e.g. while researcher is on Chat tab) and deliver a live proposal.
-    await React.act(async () => {
-      root.render(renderReview(false, null))
-      await Promise.resolve()
-    })
-    await React.act(async () => {
-      await new Promise(resolve => setTimeout(resolve, 10))
-    })
+    setDefaultDurableApiForbidden(true)
+    assert.throws(() => getDefaultDurableApi(), new RegExp(DESKTOP_HTTP_FORBIDDEN_ERROR))
 
-    // HIGH #4: Root uses bounded flex column layout; inner review list is flex-1 overflow-y-auto; Export bar is shrink-0.
-    const rootPanel = container.querySelector('[data-results-panel]') as HTMLElement | null
-    assert.ok(rootPanel)
-    assert.match(rootPanel.className, /\bflex\b/)
-    assert.match(rootPanel.className, /\bh-full\b/)
-    assert.match(rootPanel.className, /\bmin-h-0\b/)
-    assert.match(rootPanel.className, /\bflex-col\b/)
-    const scrollRegion = container.querySelector('[aria-label="Review values"]') as HTMLElement | null
-    assert.ok(scrollRegion)
-    assert.match(scrollRegion.className, /\bmin-h-0\b/)
-    assert.match(scrollRegion.className, /\bflex-1\b/)
-    assert.match(scrollRegion.className, /\boverflow-y-auto\b/)
-    const exportBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent?.trim() === 'Export')
-    assert.ok(exportBtn)
-    assert.match(exportBtn.parentElement?.className ?? '', /\bshrink-0\b/)
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = []
+    const parsedDoc = makeParsedDocument()
+    const v1 = makeDurableValue({ id: 'val-1', modelValue: 'First' })
+    const v2 = makeDurableValue({ id: 'val-2', modelValue: 'Second' })
 
-    // MEDIUM #16: onDisplayedSnapshot reports exact displayed version & refresh status.
-    assert.deepEqual(snapshots.at(-1), { jobId: 'job-1', version: 1, failed: false })
-
-    // Wire bounding rects & scrollTo spy on the scroll region and value row.
-    scrollRegion.scrollTo = ((opts: unknown) => { scrollCalls.push(opts) }) as typeof scrollRegion.scrollTo
-    scrollRegion.getBoundingClientRect = () => ({ top: 0, bottom: 200, left: 0, right: 300, width: 300, height: 200, x: 0, y: 0, toJSON: () => ({}) })
-    const valueRow = container.querySelector('[data-result-key="val-1"]') as HTMLElement | null
-    assert.ok(valueRow)
-    valueRow.getBoundingClientRect = () => ({ top: 500, bottom: 540, left: 0, right: 300, width: 300, height: 40, x: 0, y: 500, toJSON: () => ({}) })
-
-    // 2. LOW #19: Proposal arrives while Results is hidden (visible=false) -> MUST NOT prematurely consume scroll.
-    await React.act(async () => {
-      root.render(renderReview(false, proposed))
-    })
-    assert.equal(scrollCalls.length, 0)
-
-    // 3. When Results becomes visible (visible=true), proposal scrolls into view once.
-    await React.act(async () => {
-      root.render(renderReview(true, proposed))
-    })
-    assert.equal(scrollCalls.length, 1)
-  } finally {
-    await React.act(async () => {
-      root.unmount()
-    })
-    ;(dom.window as unknown as { close?: () => void }).close?.()
-    Object.assign(globalThis, {
-      window: savedGlobals.window,
-      document: savedGlobals.document,
-      HTMLElement: savedGlobals.HTMLElement,
-      Node: savedGlobals.Node,
-      Event: savedGlobals.Event,
-      CustomEvent: savedGlobals.CustomEvent,
-      getComputedStyle: savedGlobals.getComputedStyle,
-      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
-    })
-    if (savedGlobals.navigator) {
-      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    const invoke = async <T,>(method: string, params: object = {}): Promise<T> => {
+      const rec = params as Record<string, unknown>
+      calls.push({ method, params: rec })
+      if (method === 'durableRead') return makeDurableState() as T
+      if (method === 'durablePage') {
+        if (rec.offset === 1) return makeDurablePage([v2], { total: 2, next: null }) as T
+        if (rec.valueId) return makeDurablePage([v1], { total: 1, next: null }) as T
+        return makeDurablePage([v1], { total: 2, next: { snapshotVersion: 1, feedbackVersion: 0, offset: 1, limit: 1 } }) as T
+      }
+      if (method === 'durableSaveCorrection') return { id: 'c1', revision: 1, feedbackVersion: 1, included: true } as T
+      if (method === 'durableSaveCellApproval') return { id: 'c2', revision: 2, feedbackVersion: 2, included: false } as T
+      if (method === 'parsedDocument') {
+        if (rec.id === 'missing-doc') throw 'parsed_document_unavailable'
+        return { document: parsedDoc, markdown: 'Old Title' } as T
+      }
+      if (method === 'durableCommand') return { controlVersion: 3, status: 'PAUSED', pendingResume: false } as T
+      if (method === 'durableFinalize') return { id: 'fin-1' } as T
+      if (method === 'durableSaveSelection') return { selectionId: SEL_1, controlVersion: 4 } as T
+      if (method === 'durableAdoptSelection') return { selectionId: SEL_1, controlVersion: 5 } as T
+      if (method === 'durableHistory') return { selections: [], snapshots: [], finalizations: [], corrections: [] } as T
+      if (method === 'documentHistory') return { truncated: false, extractions: [] } as T
+      if (method === 'valueHistory') return { readings: [], unmatched: 0, untraceableRevisions: 0, truncated: false } as T
+      if (method === 'listSchemaRevisions') {
+        return [{ schemaRevisionId: SCHEMA_REV_1, extractionSchemaId: SCHEMA_ID, revisionNumber: 1, origin: 'researcher-edit', createdAt: '2026-12-10T00:00:00Z', stabilisedAt: null, recordScope: 'records', schemaNodes: [titleNode] }] as T
+      }
+      if (method === 'getSchemaRevision') {
+        return { schemaRevisionId: SCHEMA_REV_1, extractionSchemaId: SCHEMA_ID, revisionNumber: 1, origin: 'researcher-edit', createdAt: '2026-12-10T00:00:00Z', stabilisedAt: null, recordScope: 'records', recordDescription: 'Item', schemaNodes: [titleNode] } as T
+      }
+      if (method === 'export' || method === 'saveExport') return true as T
+      throw new Error(`unexpected method ${method}`)
     }
-  }
-})
 
-test('Round 4 MEDIUM #16: resolveDisplayProvenance uses historical page.provenance and page.version instead of live job head', () => {
-  const resumedJob = makeJob({
-    version: 2,
-    inputs: {
-      ...makeJob().inputs,
-      strategy: 'ARTICLE',
-      target: {
-        ...makeJob().inputs.target,
-        model: 'model-B',
-        baseUrl: 'https://provider-b.example/v1',
-      },
-    },
-  })
-  const historicalPageV1 = {
-    version: 1,
-    provenance: {
-      model: 'model-A',
-      provider: 'openai',
-      baseUrl: 'https://provider-a.example/v1',
-      strategy: 'CATALOG' as const,
-      schemaRevisionId: 'schema-1',
-    },
-  }
-  assert.deepEqual(resolveDisplayProvenance(resumedJob, historicalPageV1), {
-    model: 'model-A',
-    baseUrl: 'https://provider-a.example/v1',
-    strategy: 'CATALOG',
-    version: 1,
-  })
-  // Falls back cleanly to job inputs when provenance is absent, still using page.version.
-  assert.deepEqual(resolveDisplayProvenance(resumedJob, { version: 1 }), {
-    model: 'model-B',
-    baseUrl: 'https://provider-b.example/v1',
-    strategy: 'ARTICLE',
-    version: 1,
-  })
-})
+    let mutations = 0
+    const api = createDesktopDurableApi(invoke, { onMutate: () => { mutations += 1 } })
+    assert.equal(api.capabilities?.localSelectionControls, true)
+    assert.equal(api.capabilities?.exportCompleteMessage, 'Export saved.')
+    assert.equal(await api.readExtractionModels(), null)
 
-test('Round 11 #9: manual Review save in flight delays navigation until settled and aborts navigation on save failure', async () => {
-  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
-  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
-  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
-  const win = dom.window
-  const savedGlobals = {
-    window: globalThis.window,
-    document: globalThis.document,
-    HTMLElement: globalThis.HTMLElement,
-    Node: globalThis.Node,
-    Event: globalThis.Event,
-    CustomEvent: globalThis.CustomEvent,
-    getComputedStyle: globalThis.getComputedStyle,
-    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
-    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
-  }
+    const head = await api.readHead(JOB_1)
+    assert.equal(head.extractionId, JOB_1)
 
-  const pageV1: Page = {
-    version: 1,
-    revision: 0,
-    remaining: 1,
-    finalized: false,
-    values: [{
-      id: 'val-1',
-      recordId: 'rec-1',
-      recordLabel: 'Record 1',
-      path: ['title'],
-      node: { id: 'f-title', name: 'title', type: 'string' },
-      value: 'Old Title',
-      processing: 'saved',
-      status: 'PENDING',
+    // Paginated readValues stitches pages cleanly.
+    const fullPage = await api.readValues(JOB_1, { snapshotVersion: 1 })
+    assert.deepEqual(fullPage.values.map(v => v.id), ['val-1', 'val-2'])
+
+    await api.readValue(JOB_1, 'val-1', { snapshotVersion: 1, feedbackVersion: 0 })
+    assert.equal(mutations, 0, 'reads must not trigger onMutate')
+    await api.saveCorrection(JOB_1, 'val-1', {
+      expectedRevision: 0,
+      snapshotVersion: 1,
+      action: 'EDITED',
+      value: 'New Title',
+      included: true,
       evidence: [],
-      correction: null,
-    }] as unknown as Page['values'],
-  }
-  const pageV1Saved: Page = { ...pageV1, revision: 1, remaining: 0 }
+    })
+    await api.saveCell(JOB_1, 'val-1', {
+      snapshotVersion: 1,
+      expectedRevision: 1,
+      path: ['records', 0, 'items', 0, 'label'],
+      approved: true,
+    })
 
-  let decideGate = Promise.withResolvers<Page>()
-  win.__TAURI_INTERNALS__ = {
-    invoke: async (cmd: string, args: { method?: string } = {}) => {
-      if (cmd === 'api' && args.method === 'review') return pageV1
-      if (cmd === 'api' && args.method === 'decide') return decideGate.promise
-      return null
-    },
-    transformCallback: () => 0,
-    unregisterCallback: () => {},
+    // control maps body.id -> commandId.
+    await api.control(JOB_1, { id: 'cmd-uuid', expectedVersion: 2, action: 'editing' })
+    const cmdCall = calls.find(c => c.method === 'durableCommand')
+    assert.deepEqual(cmdCall?.params, { id: JOB_1, commandId: 'cmd-uuid', expectedVersion: 2, action: 'editing' })
+
+    await api.finalize(JOB_1, { snapshotVersion: 1, feedbackVersion: 1 })
+    await api.saveSelection(JOB_1, { expectedVersion: 3, schemaRevisionId: SCHEMA_REV_1, method: { settings: {} }, startPage: 2, catalogConcurrency: 3 })
+    await api.adoptSelection(JOB_1, { expectedVersion: 4, selectionId: SEL_1, reprocessValueIds: ['val-1'] })
+    assert.equal(mutations, 6, 'saveCorrection, saveCell, control, finalize, saveSelection, and adoptSelection must notify onMutate')
+    await api.readHistory(JOB_1)
+    await api.readHistorySummary(JOB_1)
+    await api.readDocumentHistory(PROJECT_ID, DOC_ID)
+    await api.readValueHistory(PROJECT_ID, DOC_ID, JOB_1, 'val-1')
+    await api.listSchemaRevisions(PROJECT_ID, SCHEMA_ID, 30)
+    await api.getSchemaRevision(PROJECT_ID, SCHEMA_ID, SCHEMA_REV_1)
+
+    // exportResult sends strict durable branch ({ id, snapshotVersion, feedbackVersion, format, choices, filename }) without legacy version/revision.
+    const saved = await api.exportResult(
+      { state: head, page: makeDurablePage([v1]) },
+      'csv',
+      { rowsRepresent: '$', otherRepeatedFields: 'preserve' },
+      'catalog.pdf',
+    )
+    assert.equal(saved, true)
+    const exportCall = calls.find(c => c.method === 'export')
+    assert.ok(exportCall)
+    assert.equal(exportCall.params.snapshotVersion, 1)
+    assert.equal(exportCall.params.feedbackVersion, 0)
+    assert.equal('version' in exportCall.params, false)
+    assert.equal('revision' in exportCall.params, false)
+    assert.equal(exportCall.params.format, 'csv')
+
+    // parsedDocument decodes valid docs and returns null on parsed_document_unavailable.
+    const decoded = await readDesktopParsedDocument(SRC_REV_1, undefined, invoke)
+    assert.equal(decoded?.markdown, 'Old Title')
+    assert.equal(await readDesktopParsedDocument('missing-doc', undefined, invoke), null)
+
+    // Transient error classifier separates retryable vs terminal desktop codes.
+    assert.equal(isDesktopTransientReadError('project_busy'), true)
+    assert.equal(isDesktopTransientReadError('service_unavailable'), true)
+    assert.equal(isDesktopTransientReadError(new TypeError('stream dropped')), true)
+    assert.equal(isDesktopTransientReadError('invalid_request'), false)
+    assert.equal(isDesktopTransientReadError(DESKTOP_HTTP_FORBIDDEN_ERROR), false)
+    assert.equal(fetchCalls, 0)
+  } finally {
+    setDefaultDurableApiForbidden(false)
+    globalThis.fetch = originalFetch
   }
-  Object.assign(globalThis, {
-    window: win,
-    document: win.document,
-    HTMLElement: win.HTMLElement,
-    Node: win.Node,
-    Event: win.Event,
-    CustomEvent: win.CustomEvent,
-    getComputedStyle: win.getComputedStyle.bind(win),
-    IS_REACT_ACT_ENVIRONMENT: true,
+})
+
+test('Review (Studio DurableResults host): flush guard, secret rejection, admission lock preserving drafts, onDisplayedCut, and onOpenSavedCorrection', async () => {
+  const env = setupJsdom()
+  let fetchCalls = 0
+  globalThis.fetch = (async () => {
+    fetchCalls += 1
+    throw new Error('unexpected_fetch')
+  }) as typeof fetch
+  setDefaultDurableApiForbidden(true)
+
+  const state = makeDurableState()
+  const historicalCorrection = {
+    extractionId: JOB_2,
+    valueId: 'val-1',
+    snapshotVersion: 1,
+    feedbackVersion: 2,
+  }
+  const value = makeDurableValue({ historicalCorrection })
+  const page = makeDurablePage([value])
+  let saveGate = Promise.withResolvers<{ id: string; revision: number; feedbackVersion: number; included: boolean }>()
+  let saveCalls = 0
+  let exportAnswer = false
+
+  const api = createDesktopDurableApi(async <T,>(method: string): Promise<T> => {
+    if (method === 'durableRead') return state as T
+    if (method === 'durablePage') return page as T
+    if (method === 'durableSaveCorrection') {
+      saveCalls += 1
+      return saveGate.promise as Promise<T>
+    }
+    if (method === 'export') return exportAnswer as T
+    return null as T
   })
-  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
 
-  const container = win.document.getElementById('root')!
-  const root = createRoot(container)
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(env.container)
   const selection = createSelectionChannel()
-  const job = makeJob({ id: 'job-r11-9', version: 1 })
-  let reviewHandle: ReviewFlushHandle | null = null
+  const job = makeJob()
+  const displayedCuts: Array<DisplayedCutInfo | null> = []
+  const openedCorrections: unknown[] = []
+  let flushHandle: ReviewFlushHandle | null = null
+
   const cleanSchema = {
     snapshot: () => ({ view: 'editing' as const, input: null, draft: null, save: null, useBlockedReason: null }),
     prepareUse: async () => { throw new Error('unused') },
     flush: async () => null,
   } as unknown as Parameters<typeof flushInspectorBeforeExit>[0]
 
-  try {
-    await React.act(async () => {
-      root.render(React.createElement(
+  const renderReview = (locked = false) =>
+    React.createElement(
+      DurableApiProvider,
+      { api },
+      React.createElement(
         Session.Provider,
-        { value: { data: {} as unknown as WorkspaceState, busy: '', error: '', notice: '', work: () => {}, connect: () => {}, refresh: () => {} } },
+        {
+          value: {
+            data: {} as unknown as WorkspaceState,
+            busy: '',
+            error: '',
+            notice: '',
+            work: async () => true,
+            connect: () => {},
+            refresh: () => {},
+          },
+        },
         React.createElement(Review, {
           job,
-          mark: () => {},
+          projectId: PROJECT_ID,
           selection,
           visible: true,
-          onRegisterFlush: handle => { reviewHandle = handle },
+          locked,
+          onDisplayedCut: cut => displayedCuts.push(cut),
+          onOpenSavedCorrection: corr => openedCorrections.push(corr),
+          onRegisterFlush: handle => { flushHandle = handle },
         }),
-      ))
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    assert.ok(reviewHandle, 'Review must register its flush handle')
+      ),
+    )
 
-    // (a) Trigger a manual Approve decision (delayed by screening), attempt navigation, then fail the save:
-    //     navigation MUST abort and Review MUST stay mounted with its error alert visible.
-    const approveBtn = [...container.querySelectorAll('button')].find(b => /approve/i.test(b.textContent ?? ''))
-    assert.ok(approveBtn, 'Approve button must be rendered')
+  try {
+    assert.equal(jobToExtractionAttempt(job).extractionId, JOB_1)
+
     await React.act(async () => {
-      approveBtn!.click()
+      root.render(renderReview(false))
+      await new Promise(resolve => setTimeout(resolve, 20))
     })
-    assert.equal(reviewHandle!.hasPending(), true)
+
+    // 1. Bounded flex layout + live onDisplayedCut reported.
+    const rootPanel = env.container.querySelector('[data-results-panel]') as HTMLElement | null
+    assert.ok(rootPanel)
+    assert.match(rootPanel.className, /\bflex\b/)
+    assert.match(rootPanel.className, /\bh-full\b/)
+    assert.match(rootPanel.className, /\bmin-h-0\b/)
+    assert.match(rootPanel.className, /\bflex-col\b/)
+    assert.deepEqual(displayedCuts.at(-1), {
+      extractionId: JOB_1,
+      snapshotVersion: 1,
+      feedbackVersion: 0,
+      readOnly: false,
+    })
+    assert.ok(flushHandle?.setLocked)
+
+    // 2. Native export Cancel (returns false) suppresses "Export saved.", while Save (returns true) shows "Export saved.".
+    const moreBtn = env.container.querySelector('button[aria-label="More result actions"]') as HTMLButtonElement | null
+    assert.ok(moreBtn)
+    await React.act(async () => { moreBtn.click() })
+    const exportMenuItem = [...env.container.querySelectorAll('[role="menuitem"]')].find(el => el.textContent?.includes('Export')) as HTMLElement | undefined
+    assert.ok(exportMenuItem)
+    await React.act(async () => { exportMenuItem.click() })
+    const csvBtn = env.container.querySelector('button[aria-label="CSV file"]') as HTMLButtonElement | null
+    assert.ok(csvBtn)
+    await React.act(async () => {
+      csvBtn.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(env.container.textContent?.includes('Export saved.'), false, 'cancelled save dialog must not claim Export saved.')
+
+    exportAnswer = true
+    await React.act(async () => { moreBtn.click() })
+    const exportMenuItem2 = [...env.container.querySelectorAll('[role="menuitem"]')].find(el => el.textContent?.includes('Export')) as HTMLElement | undefined
+    await React.act(async () => { exportMenuItem2!.click() })
+    const csvBtn2 = env.container.querySelector('button[aria-label="CSV file"]') as HTMLButtonElement | null
+    await React.act(async () => {
+      csvBtn2!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(env.container.textContent?.includes('Export saved.'), true)
+
+    // 3. Open row: earlier correction renders as <button> calling onOpenSavedCorrection (never <a href>).
+    const valueRow = env.container.querySelector('button[data-review-value="val-1"]') as HTMLButtonElement | null
+    assert.ok(valueRow)
+    await React.act(async () => { valueRow.click() })
+    const corrBtn = [...env.container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Open the earlier correction') as HTMLButtonElement | undefined
+    assert.ok(corrBtn, 'earlier correction must render as a button in Desktop')
+    assert.equal(env.container.querySelector('a[href*="snapshotVersion"]'), null)
+    await React.act(async () => { corrBtn.click() })
+    assert.deepEqual(openedCorrections, [historicalCorrection])
+
+    // 4. Synchronous setLocked(true) immediately blocks Approve click; locked={true} preserves open edit draft!
+    const approveBtn = [...env.container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Approve') as HTMLButtonElement | undefined
+    assert.ok(approveBtn)
+    await React.act(async () => {
+      flushHandle!.setLocked(true)
+      approveBtn.click()
+      await Promise.resolve()
+    })
+    assert.equal(saveCalls, 0, 'imperative setLocked(true) must block durableSaveCorrection immediately')
+    await React.act(async () => { flushHandle!.setLocked(false) })
+
+    const editBtn = [...env.container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Edit') as HTMLButtonElement | undefined
+    assert.ok(editBtn)
+    await React.act(async () => { editBtn.click() })
+    const input = env.container.querySelector('input[type="text"], textarea') as HTMLInputElement | HTMLTextAreaElement | null
+    assert.ok(input)
+    const setVal = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')?.set
+    await React.act(async () => {
+      setVal?.call(input, 'Draft Kept Under Lock')
+      input.dispatchEvent(new env.win.Event('input', { bubbles: true }))
+    })
+    await React.act(async () => { root.render(renderReview(true)) })
+    const lockedInput = env.container.querySelector('input[type="text"], textarea') as HTMLInputElement | HTMLTextAreaElement | null
+    assert.ok(lockedInput, 'open edit draft must stay mounted while locked={true}')
+    assert.equal(lockedInput.value, 'Draft Kept Under Lock')
+    assert.equal(lockedInput.closest('fieldset')?.disabled, true, 'locked={true} must disable the enclosing edit fieldset')
+
+    await React.act(async () => { root.render(renderReview(false)) })
+
+    // 5. Save in flight delays navigation; secret_in_message rejects flush and aborts navigation!
+    const saveBtn = [...env.container.querySelectorAll('button')].find(b => /Save edit/i.test(b.textContent ?? '')) as HTMLButtonElement | undefined
+    assert.ok(saveBtn)
+    await React.act(async () => { saveBtn.click() })
+    assert.equal(saveCalls, 1)
+    assert.equal(flushHandle!.hasPending(), true)
 
     let navigated = false
     const navAttempt1 = navigateWithFlush(
-      () => flushInspectorBeforeExit(cleanSchema, null, null, reviewHandle),
+      () => flushInspectorBeforeExit(cleanSchema, null, null, flushHandle),
       () => { navigated = true },
+    ).then(
+      () => 'ok',
+      (error: Error) => `err:${error.message}`,
     )
     await Promise.resolve()
-    assert.equal(navigated, false, 'navigation must wait for in-flight manual Review save')
+    assert.equal(navigated, false, 'navigation must wait for in-flight save')
 
     await React.act(async () => {
-      decideGate.reject('secret_in_message')
-      await assert.rejects(() => navAttempt1, /API key/i)
+      saveGate.reject('secret_in_message')
+      await Promise.resolve()
+      await Promise.resolve()
     })
-    assert.equal(navigated, false, 'failed manual save MUST abort navigation')
-    const alertEl = container.querySelector('[role="alert"]')
-    assert.ok(alertEl && /API key/i.test(alertEl.textContent ?? ''), 'Review error banner must remain visible')
+    assert.match(await navAttempt1, /err:.*API key/i)
+    assert.equal(navigated, false)
+    assert.equal(flushHandle!.hasPending(), true)
 
-    // Dismissing the error banner clears the pending failure so the researcher can consciously proceed.
-    const dismissBtn = [...container.querySelectorAll('button')].find(b => /dismiss/i.test(b.textContent ?? ''))
-    assert.ok(dismissBtn)
-    await React.act(async () => {
-      dismissBtn!.click()
-    })
-    assert.equal(reviewHandle!.hasPending(), false)
-
-    // (b) Trigger a manual Approve decision that succeeds: navigation MUST wait until the save settles, then proceed.
-    decideGate = Promise.withResolvers<Page>()
-    await React.act(async () => {
-      approveBtn!.click()
-    })
+    // 6. Retry save and succeed -> navigation proceeds!
+    saveGate = Promise.withResolvers()
+    await React.act(async () => { saveBtn.click() })
     let navigatedAfterSave = false
     const navAttempt2 = navigateWithFlush(
-      () => flushInspectorBeforeExit(cleanSchema, null, null, reviewHandle),
+      () => flushInspectorBeforeExit(cleanSchema, null, null, flushHandle),
       () => { navigatedAfterSave = true },
     )
     await Promise.resolve()
-    assert.equal(navigatedAfterSave, false, 'navigation must not proceed before decide resolves')
+    assert.equal(navigatedAfterSave, false)
     await React.act(async () => {
-      decideGate.resolve(pageV1Saved)
+      saveGate.resolve({ id: 'c-ok', revision: 1, feedbackVersion: 1, included: true })
       await navAttempt2
     })
-    assert.equal(navigatedAfterSave, true, 'navigation proceeds once manual save settles cleanly')
+    assert.equal(navigatedAfterSave, true)
+    assert.equal(fetchCalls, 0)
   } finally {
     await React.act(async () => { root.unmount() })
-    ;(dom.window as unknown as { close?: () => void }).close?.()
-    Object.assign(globalThis, {
-      window: savedGlobals.window,
-      document: savedGlobals.document,
-      HTMLElement: savedGlobals.HTMLElement,
-      Node: savedGlobals.Node,
-      Event: savedGlobals.Event,
-      CustomEvent: savedGlobals.CustomEvent,
-      getComputedStyle: savedGlobals.getComputedStyle,
-      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
-    })
-    if (savedGlobals.navigator) {
-      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
-    }
+    setDefaultDurableApiForbidden(false)
+    env.cleanup()
   }
 })
 
-test('Round 14 #11: locking Review (prop or imperative setLocked) blocks manual decisions during in-flight admission', async () => {
-  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
-  const { JSDOM } = studioRequire('jsdom') as {
-    JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & typeof globalThis }
-  }
-  const { createRoot } = await import('react-dom/client')
-  const { Session } = await import('../ui/session.ts')
-  const { createSelectionChannel } = await import('../../studio/src/selectionChannel')
+test('DocumentHistory, ValueHistory, and ExtractionCompareView run end-to-end over desktopDurableApi with native saveExport and zero fetch', async () => {
+  const env = setupJsdom()
+  let fetchCalls = 0
+  globalThis.fetch = (async () => {
+    fetchCalls += 1
+    throw new Error('unexpected_fetch')
+  }) as typeof fetch
+  setDefaultDurableApiForbidden(true)
 
-  let decideCalls = 0
-  const pageV1: Page = {
-    version: 1,
-    revision: 0,
-    remaining: 1,
-    finalized: false,
-    values: [
-      {
-        id: 'val-lock',
-        recordId: 'rec-1',
-        fieldId: 'f-year',
-        path: ['records', 0, 'year'],
-        node: { id: 'f-year', name: 'year', type: 'integer' },
-        modelValue: 1854,
-        evidence: [],
-        processing: 'saved',
-        correction: null,
-        disagreement: null,
-        approvedCells: [],
-        editedCells: [],
-      } as unknown as Page['values'][number],
-    ],
-    evidence: {},
-  }
-
-  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
-  const win = dom.window as unknown as Window & Record<string, unknown>
-  win.__TAURI_INTERNALS__ = {
-    invoke: async (cmd: string, args: { method?: string } = {}) => {
-      if (cmd === 'api' && args.method === 'review') return pageV1
-      if (cmd === 'api' && args.method === 'decide') {
-        decideCalls += 1
-        return { ...pageV1, revision: 1 }
-      }
-      return null
-    },
-    transformCallback: () => 0,
-    unregisterCallback: () => {},
-  }
-  const savedGlobals = {
-    window: globalThis.window,
-    document: globalThis.document,
-    HTMLElement: globalThis.HTMLElement,
-    Node: globalThis.Node,
-    Event: globalThis.Event,
-    CustomEvent: globalThis.CustomEvent,
-    getComputedStyle: globalThis.getComputedStyle,
-    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
-    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
-  }
-  Object.assign(globalThis, {
-    window: win,
-    document: win.document,
-    HTMLElement: win.HTMLElement,
-    Node: win.Node,
-    Event: win.Event,
-    CustomEvent: win.CustomEvent,
-    getComputedStyle: win.getComputedStyle.bind(win),
-    IS_REACT_ACT_ENVIRONMENT: true,
+  const savedExports: Array<{ format: string; filename?: string; data: string }> = []
+  const page1 = makeDurablePage([makeDurableValue({ modelValue: 'Bronze Pin', schemaRevisionId: SCHEMA_REV_1 })], {
+    extractionId: JOB_1,
+    schemaRevisionId: SCHEMA_REV_1,
   })
-  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+  const page2 = makeDurablePage([makeDurableValue({ modelValue: 'Silver Pin', schemaRevisionId: SCHEMA_REV_2 })], {
+    extractionId: JOB_2,
+    schemaRevisionId: SCHEMA_REV_2,
+  })
+  const docHistoryPayload: DocumentHistoryPayload = {
+    truncated: false,
+    extractions: [
+      {
+        extractionId: JOB_2,
+        createdAt: '2026-12-10T10:00:00Z',
+        status: 'COMPLETED',
+        strategy: 'CATALOG',
+        sourceRevisionNumber: 1,
+        currentSource: true,
+        batchExtractionId: null,
+        schemaRevisions: [{ schemaRevisionId: SCHEMA_REV_2, revisionNumber: 2 }],
+        pendingSchemaRevision: null,
+        finalizations: [],
+      },
+      {
+        extractionId: JOB_1,
+        createdAt: '2026-12-09T10:00:00Z',
+        status: 'COMPLETED',
+        strategy: 'CATALOG',
+        sourceRevisionNumber: 1,
+        currentSource: true,
+        batchExtractionId: null,
+        schemaRevisions: [{ schemaRevisionId: SCHEMA_REV_1, revisionNumber: 1 }],
+        pendingSchemaRevision: null,
+        finalizations: [],
+      },
+    ],
+  }
+  const valueHistoryPayload: ValueHistoryPayload = {
+    readings: [
+      {
+        extractionId: JOB_2,
+        createdAt: '2026-12-10T10:00:00Z',
+        status: 'COMPLETED',
+        snapshotVersion: 1,
+        processing: 'saved',
+        node: titleNode,
+        modelValue: 'Silver Pin',
+        decision: null,
+        decisionIncompatible: false,
+        disagreement: null,
+        schemaRevision: { schemaRevisionId: SCHEMA_REV_2, revisionNumber: 2 },
+      },
+    ],
+    unmatched: 0,
+    untraceableRevisions: 0,
+    truncated: false,
+  }
+  const revSummaries: SchemaRevisionSummary[] = [
+    { schemaRevisionId: SCHEMA_REV_2, extractionSchemaId: SCHEMA_ID, revisionNumber: 2, origin: 'researcher-edit', createdAt: '2026-12-10T10:00:00Z', stabilisedAt: null, recordScope: 'records', summary: 'Updated note' },
+    { schemaRevisionId: SCHEMA_REV_1, extractionSchemaId: SCHEMA_ID, revisionNumber: 1, origin: 'researcher-edit', createdAt: '2026-12-09T10:00:00Z', stabilisedAt: null, recordScope: 'records', summary: 'Initial' },
+  ]
+  const rev1: SchemaRevision = {
+    schemaRevisionId: SCHEMA_REV_1,
+    extractionSchemaId: SCHEMA_ID,
+    revisionNumber: 1,
+    origin: 'researcher-edit',
+    createdAt: '2026-12-09T10:00:00Z',
+    stabilisedAt: null,
+    recordDescription: 'Item',
+    recordScope: 'records',
+    schemaNodes: [titleNode],
+  }
+  const rev2: SchemaRevision = {
+    ...rev1,
+    schemaRevisionId: SCHEMA_REV_2,
+    revisionNumber: 2,
+    createdAt: '2026-12-10T10:00:00Z',
+    schemaNodes: [{ ...titleNode, description: 'Include material' }],
+  }
 
-  const container = win.document.getElementById('root')!
-  const root = createRoot(container)
-  const selection = createSelectionChannel()
-  const job = makeJob({ id: 'job-r14-11', version: 1 })
-  let reviewHandle: ReviewFlushHandle | null = null
+  const api = createDesktopDurableApi(async <T,>(method: string, params: object = {}): Promise<T> => {
+    const rec = params as Record<string, unknown>
+    if (method === 'documentHistory') return docHistoryPayload as T
+    if (method === 'valueHistory') return valueHistoryPayload as T
+    if (method === 'durableHistory') return { selections: [], snapshots: [{ id: 's1', version: 1, valueCount: 1 }], finalizations: [] } as T
+    if (method === 'durablePage') return (rec.id === JOB_1 ? page1 : page2) as T
+    if (method === 'listSchemaRevisions') return revSummaries as T
+    if (method === 'getSchemaRevision') return (rec.schemaRevisionId === SCHEMA_REV_1 ? rev1 : rev2) as T
+    if (method === 'saveExport') {
+      savedExports.push(rec as { format: string; filename?: string; data: string })
+      return true as T
+    }
+    throw new Error(`unexpected method ${method}`)
+  })
 
-  const renderWithLocked = (locked: boolean) =>
-    React.createElement(
-      Session.Provider,
-      { value: { data: {} as unknown as WorkspaceState, busy: '', error: '', notice: '', work: () => {}, connect: () => {}, refresh: () => {} } },
-      React.createElement(Review, {
-        job,
-        mark: () => {},
-        selection,
-        visible: true,
-        locked,
-        onRegisterFlush: handle => { reviewHandle = handle },
-      }),
-    )
-
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(env.container)
   try {
     await React.act(async () => {
-      root.render(renderWithLocked(false))
-      await Promise.resolve()
-      await Promise.resolve()
+      root.render(
+        React.createElement(
+          DurableApiProvider,
+          { api },
+          React.createElement(DocumentHistory, {
+            projectContextId: PROJECT_ID,
+            sourceDocumentId: DOC_ID,
+            visible: true,
+            refreshKey: 'r1',
+            shown: { extractionId: JOB_2, cut: null },
+            currentSchemaRevision: { schemaRevisionId: SCHEMA_REV_2, revisionNumber: 2 },
+            onOpen: () => {},
+          }),
+          React.createElement(ValueHistory, {
+            projectContextId: PROJECT_ID,
+            sourceDocumentId: DOC_ID,
+            extractionId: JOB_2,
+            valueId: 'val-1',
+            name: 'title',
+            visible: true,
+            refreshKey: 'r1',
+            shownExtractionId: JOB_2,
+            onOpen: () => {},
+            onBack: () => {},
+          }),
+          React.createElement(ExtractionCompareView, {
+            projectContextId: PROJECT_ID,
+            sourceDocumentId: DOC_ID,
+            sourceDocumentName: 'catalog.pdf',
+            extractionSchemaId: SCHEMA_ID,
+            shownExtractionId: JOB_2,
+          }),
+        ),
+      )
+      await new Promise(resolve => setTimeout(resolve, 30))
     })
-    assert.ok(reviewHandle?.setLocked, 'Review flush handle must expose setLocked')
 
-    // 1. Synchronous imperative lock (before React re-renders) blocks manual Approve click immediately.
-    const approveBeforeLock = [...container.querySelectorAll('button')].find(b => /approve/i.test(b.textContent ?? ''))
-    assert.ok(approveBeforeLock)
-    await React.act(async () => {
-      reviewHandle!.setLocked!(true)
-      approveBeforeLock!.click()
-      await Promise.resolve()
-    })
-    assert.equal(decideCalls, 0, 'imperative setLocked(true) must block decide IPC immediately')
-    const exportWhileLocked = [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Export')
-    assert.equal(exportWhileLocked?.disabled, true)
+    assert.ok(env.container.textContent?.includes('This document'))
+    assert.ok(env.container.textContent?.includes('History of title'))
+    assert.ok(env.container.textContent?.includes('Silver'))
 
-    // 2. Unlocking imperative lock + passing locked={true} prop also blocks decisions.
+    // Export comparison via native Rust saveExport IPC (base64 CSV, zero browser downloadBlob).
+    const exportCompareBtn = env.container.querySelector('button[aria-label="Export comparison"]') as HTMLButtonElement | null
+    assert.ok(exportCompareBtn)
+    await React.act(async () => { exportCompareBtn.click() })
+    const csvExportBtn = env.container.querySelector('button[aria-label="CSV file"]') as HTMLButtonElement | null
+    assert.ok(csvExportBtn)
     await React.act(async () => {
-      reviewHandle!.setLocked!(false)
-      root.render(renderWithLocked(true))
+      csvExportBtn.click()
+      await new Promise(resolve => setTimeout(resolve, 20))
     })
-    const approveWhilePropLocked = [...container.querySelectorAll('button')].find(b => /approve/i.test(b.textContent ?? ''))
-    assert.ok(!approveWhilePropLocked || approveWhilePropLocked.disabled, 'Approve must be disabled or hidden while locked={true}')
-    assert.equal(decideCalls, 0)
-
-    // 3. Unlocking prop restores normal manual Approve behavior.
-    await React.act(async () => {
-      root.render(renderWithLocked(false))
-    })
-    const approveUnlocked = [...container.querySelectorAll('button')].find(b => /approve/i.test(b.textContent ?? ''))
-    assert.ok(approveUnlocked && !approveUnlocked.disabled)
-    await React.act(async () => {
-      approveUnlocked!.click()
-      await Promise.resolve()
-    })
-    assert.equal(decideCalls, 1)
+    assert.equal(savedExports.length, 1)
+    assert.equal(savedExports[0]!.format, 'csv')
+    assert.match(savedExports[0]!.filename ?? '', /compare-runs\.csv$/)
+    const decodedCsv = Buffer.from(savedExports[0]!.data, 'base64').toString('utf8')
+    assert.ok(decodedCsv.includes('Bronze Pin'))
+    assert.ok(decodedCsv.includes('Silver Pin'))
+    assert.equal(fetchCalls, 0)
   } finally {
     await React.act(async () => { root.unmount() })
-    ;(dom.window as unknown as { close?: () => void }).close?.()
-    Object.assign(globalThis, {
-      window: savedGlobals.window,
-      document: savedGlobals.document,
-      HTMLElement: savedGlobals.HTMLElement,
-      Node: savedGlobals.Node,
-      Event: savedGlobals.Event,
-      CustomEvent: savedGlobals.CustomEvent,
-      getComputedStyle: savedGlobals.getComputedStyle,
-      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
-    })
-    if (savedGlobals.navigator) {
-      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
-    }
+    setDefaultDurableApiForbidden(false)
+    env.cleanup()
   }
 })

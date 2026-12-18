@@ -379,6 +379,95 @@ describe('kei-exp translation', () => {
     expect(() => translate(manifest, [...pages.slice(0, 7), { ...pages[7], generation: 'other' }])).toThrow(/another generation/)
   })
 
+  it('translates incomplete runs when allowIncomplete is true, emitting completed_with_warnings and page_incomplete while preserving anchors', async () => {
+    const tableText = 'code\titem\n1\tBead'
+    const cellSpecs = [
+      { cell_id: 'r0_c0', row: 0, column: 0, rowspan: 1, colspan: 1, role: 'column_header', text: 'code', start: 0, end: 4, bbox_pt: [10, 10, 60, 28] as [number, number, number, number] },
+      { cell_id: 'r0_c1', row: 0, column: 1, rowspan: 1, colspan: 1, role: 'column_header', text: 'item', start: 5, end: 9, bbox_pt: [65, 10, 140, 28] as [number, number, number, number] },
+      { cell_id: 'r1_c0', row: 1, column: 0, rowspan: 1, colspan: 1, role: 'data', text: '1', start: 10, end: 11, bbox_pt: [10, 30, 60, 48] as [number, number, number, number] },
+      { cell_id: 'r1_c1', row: 1, column: 1, rowspan: 1, colspan: 1, role: 'data', text: 'Bead', start: 12, end: 16, bbox_pt: [65, 30, 140, 48] as [number, number, number, number] },
+    ]
+    const { manifest, pages } = suryaRun([
+      segment({ label: 'Text', text: 'Native prose on page 1', crop: null, bbox_pt: [20, 20, 300, 50] }),
+      segment({
+        label: 'Table',
+        text: tableText,
+        crop: null,
+        bbox_pt: [10, 10, 150, 50],
+        table: { rows: 2, columns: 2, producer: 'docling', cells: cellSpecs },
+      }),
+    ])
+    const incompleteManifest: KeiExpManifest = {
+      ...manifest,
+      status: 'incomplete',
+      incomplete: 'Page 2 needs OCR',
+      pages: {
+        '1': { sha256: 'x', complete: true },
+        '2': { sha256: 'y', complete: false },
+      },
+    }
+    const incompletePages: KeiExpPage[] = [
+      pages[0],
+      { ...pages[1], complete: false, warnings: [] },
+    ]
+
+    // Default still refuses incomplete runs.
+    expect(() => translate(incompleteManifest, incompletePages)).toThrow(/incomplete/)
+
+    const { document, markdown } = parsedDocumentFromKeiExp(
+      'run-incomplete',
+      incompleteManifest,
+      incompletePages,
+      { sha256: incompleteManifest.recipe.source_sha256, originalFilename: 'partial.pdf', byteSize: 512 },
+      NOW,
+      { allowIncomplete: true },
+    )
+
+    expect(document.preprocessing.status).toBe('completed_with_warnings')
+    expect(document.page_mapping_verified).toBe(true)
+    expect(document.page_count).toBe(2)
+    expect(document.pages.map((page) => page.page_number)).toEqual([1, 2])
+    expect(document.diagnostics).toContainEqual({
+      code: 'page_incomplete',
+      detail: 'Page 2 needs OCR',
+      page_number: 2,
+    })
+    const anchorIds = document.evidence_index.anchors.map((anchor) => anchor.anchor_id)
+    expect(anchorIds).toContain('a_p1_s0')
+    expect(anchorIds).toContain('a_p1_s1')
+    expect(anchorIds).toContain('a_p1_s1_r1_c1')
+    expect(decoder.decode(markdown)).toContain('Native prose on page 1')
+    expectBoxesWithinPages(document)
+
+    // Still enforces full physical page coverage even when allowIncomplete is true.
+    expect(() =>
+      parsedDocumentFromKeiExp(
+        'run-incomplete',
+        incompleteManifest,
+        incompletePages.slice(0, 1),
+        { sha256: incompleteManifest.recipe.source_sha256, originalFilename: 'partial.pdf', byteSize: 512 },
+        NOW,
+        { allowIncomplete: true },
+      ),
+    ).toThrow(/1 page files for 2/)
+
+    // Manifest marked incomplete without per-page complete:false still emits a page_incomplete diagnostic.
+    const manifestOnlyIncomplete = parsedDocumentFromKeiExp(
+      'run-incomplete-2',
+      { ...manifest, status: 'incomplete', incomplete: 'OCR skipped' },
+      pages,
+      { sha256: manifest.recipe.source_sha256, originalFilename: 'partial.pdf', byteSize: 512 },
+      NOW,
+      { allowIncomplete: true },
+    )
+    expect(manifestOnlyIncomplete.document.preprocessing.status).toBe('completed_with_warnings')
+    expect(manifestOnlyIncomplete.document.diagnostics).toContainEqual({
+      code: 'page_incomplete',
+      detail: 'OCR skipped',
+      page_number: null,
+    })
+  })
+
   it('proves a page file belongs to the manifest before reading it', async () => {
     const manifest = keiExpManifestSchema.parse(
       JSON.parse(await readFile(resolve(FIXTURE, 'result.json'), 'utf8')),

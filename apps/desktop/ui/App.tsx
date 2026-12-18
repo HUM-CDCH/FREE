@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import type { EvidenceLink } from 'extraction/durable-types'
+import type { ParsedEvidenceAnchor } from 'extraction/parsed-document'
 import type { SavedSchemaDefinition } from 'extraction/schema'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords'
 import { ChatStep } from '../../studio/src/ChatStep'
+import { DurableApiProvider } from '../../studio/src/DurableApiProvider'
+import type { PinnedExtractionSource } from '../../studio/src/durableExtractionApi'
+import type { ReviewEvidenceLink } from '../../studio/src/durableRailModel'
+import type { CompareEvidenceContext } from '../../studio/src/ExtractionCompareView'
 import type { NavigableRoute } from '../../studio/src/projectNavigation'
 import { createSelectionChannel } from '../../studio/src/selectionChannel'
 import { Button, ModalDialog, Panel, Toast } from '../../studio/src/ui'
@@ -14,16 +20,16 @@ import type { OcrModel } from '../src/models.ts'
 import type { JobSummary } from '../src/workspace.ts'
 import Archive, { type Status } from './Archive.tsx'
 import Connections from './Connections.tsx'
+import { createDesktopDurableApi, readDesktopParsedDocument } from './desktopDurableApi.ts'
 import Inspector, { type InspectorView } from './Inspector.tsx'
 import Models, { ocrEngineOptions } from './Models.tsx'
 import { ackQuitFlush, call, onDrop, onFlushBeforeQuit, type Ticket } from './native.ts'
-import Pdf from './Pdf.tsx'
+import Pdf, { type EvidenceJumpRequest } from './Pdf.tsx'
 import Project, {
   defaultTemplateHintsForProject,
   resolveSelectedProjectTemplate,
   type DefaultTemplateHints,
 } from './Project.tsx'
-import type { Mark } from './Review.tsx'
 import {
   Session,
   destination,
@@ -944,7 +950,12 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   const stopDialogResolveRef = useRef<((confirmed: boolean) => void) | null>(null)
   stopDialogResolveRef.current = dialog?.kind === 'stop' ? (dialog.resolve ?? null) : null
   useEffect(() => () => { stopDialogResolveRef.current?.(false) }, [])
-  const [evidence, setEvidence] = useState<{ jobId: string; mark: Mark }>()
+  const [baseParsedSource, setBaseParsedSource] = useState<{ id: string; source: PinnedExtractionSource | null } | null>(null)
+  const [pinnedParsedSource, setPinnedParsedSource] = useState<{ extractionId: string; source: PinnedExtractionSource } | null>(null)
+  const [evidenceRequest, setEvidenceRequest] = useState<EvidenceJumpRequest | null>(null)
+  const evidenceJumpSeqRef = useRef(0)
+  const compareSourceAbortRef = useRef<AbortController | null>(null)
+  useEffect(() => () => { compareSourceAbortRef.current?.abort() }, [])
   const close = () => {
     if (stoppingDialogRef.current !== null) return
     open(current => {
@@ -974,10 +985,69 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     }
   }, [documentId, jobs, setPendingAdmittedJob])
   const shownId = job?.id
-  const mark = view === 'results' && evidence?.jobId === shownId ? evidence?.mark : undefined
-  const reveal = useCallback((nextMark?: Mark) => {
-    setEvidence(shownId && nextMark ? { jobId: shownId, mark: nextMark } : undefined)
-  }, [shownId])
+
+  const sourceIdForParsed = source?.id ?? null
+  useEffect(() => {
+    if (!sourceIdForParsed) return
+    const controller = new AbortController()
+    void readDesktopParsedDocument(sourceIdForParsed, controller.signal).then(
+      loaded => { if (!controller.signal.aborted) setBaseParsedSource({ id: sourceIdForParsed, source: loaded }) },
+      () => { if (!controller.signal.aborted) setBaseParsedSource({ id: sourceIdForParsed, source: null }) },
+    )
+    return () => controller.abort()
+  }, [sourceIdForParsed])
+
+  const handlePinnedDocument = useCallback((extractionId: string, nextSource: PinnedExtractionSource | null) => {
+    setPinnedParsedSource(current => {
+      if (nextSource) return { extractionId, source: nextSource }
+      return current?.extractionId === extractionId ? null : current
+    })
+  }, [])
+
+  const activePinnedSource = pinnedParsedSource && pinnedParsedSource.extractionId === shownId
+    ? pinnedParsedSource.source
+    : null
+  const activeBaseSource = baseParsedSource && baseParsedSource.id === source?.id
+    ? baseParsedSource.source
+    : null
+  const inspectionSource = view === 'results' && activePinnedSource ? activePinnedSource : activeBaseSource
+  const inspectionDocument = inspectionSource?.document ?? null
+  const inspectionMarkdown = inspectionSource?.markdown ?? null
+
+  const handleSelectEvidence = useCallback((anchor: ParsedEvidenceAnchor, link?: EvidenceLink) => {
+    setEvidenceRequest({ seq: ++evidenceJumpSeqRef.current, anchor, link, compare: false })
+  }, [])
+
+  const handleCompareEvidence = useCallback((
+    anchorId: string,
+    occurrenceIds?: readonly string[],
+    link?: ReviewEvidenceLink,
+    context?: CompareEvidenceContext,
+  ) => {
+    const dispatchAnchor = (doc: PinnedExtractionSource['document'] | null) => {
+      const anchor = doc?.evidence_index.anchors.find(entry => entry.anchor_id === anchorId)
+      if (!anchor) return false
+      const filtered: ParsedEvidenceAnchor = !occurrenceIds
+        ? anchor
+        : anchor.kind === 'text'
+          ? { ...anchor, producer_observations: anchor.producer_observations.filter(occ => occurrenceIds.includes(occ.occurrence_id)) }
+          : { ...anchor, producer_observations: anchor.producer_observations.filter(occ => occurrenceIds.includes(occ.occurrence_id)) }
+      setEvidenceRequest({ seq: ++evidenceJumpSeqRef.current, anchor: filtered, link, compare: true })
+      return true
+    }
+    if ((!context || context.currentSource !== false) && dispatchAnchor(inspectionDocument)) {
+      return
+    }
+    const targetId = context?.extractionId
+    if (!targetId) return
+    compareSourceAbortRef.current?.abort()
+    const controller = new AbortController()
+    compareSourceAbortRef.current = controller
+    void readDesktopParsedDocument(targetId, controller.signal).then(loaded => {
+      if (controller.signal.aborted || !loaded) return
+      dispatchAnchor(loaded.document)
+    }, () => {})
+  }, [inspectionDocument])
 
   function show(next: InspectorView, targetJobId?: string) {
     const pendingAdmittedJobId = source && pendingAdmittedJobRef.current?.documentId === source.documentId
@@ -1222,7 +1292,24 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       }
       runs={runs(jobs)}
     /> : <div className="flex h-full min-h-0 min-w-0 bg-canvas">
-      {pdfId && <Pdf key={pdfId} id={pdfId} mark={mark} selection={selection} railOpen={railOpen} />}
+      {pdfId && (
+        <Pdf
+          key={pdfId}
+          id={pdfId}
+          parsedDocument={inspectionDocument}
+          markdown={inspectionMarkdown}
+          extractionId={shownId ?? null}
+          selection={selection}
+          railOpen={railOpen}
+          resultsActive={view === 'results'}
+          compareActive={view === 'compare'}
+          evidenceRequest={evidenceRequest}
+          onSelectMark={() => {
+            setRailOpen(true)
+            if (view !== 'results') show('results', shownId)
+          }}
+        />
+      )}
       {column && createPortal(
         <Inspector
           open={railOpen}
@@ -1231,6 +1318,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
           projectName={projectName}
           source={source}
           activeSourceRevisionId={pdfId ?? source.id}
+          parsedDocument={inspectionDocument}
           view={view}
           onView={show}
           selectedSchemaId={selectedSchemaId}
@@ -1238,7 +1326,14 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
           job={job}
           latestJob={latest}
           selection={selection}
-          mark={reveal}
+          onSelectEvidence={handleSelectEvidence}
+          onCompareEvidence={handleCompareEvidence}
+          onPinnedDocument={handlePinnedDocument}
+          onSelectHistoricalJob={extractionId => {
+            const targetJob = jobs.find(j => j.id === extractionId)
+            if (targetJob) selectJob(targetJob)
+            else show('results', extractionId)
+          }}
           onAdmit={admitExtraction}
           onControl={controlExtraction}
           onPinRestartJob={pinnedId =>
@@ -1258,7 +1353,6 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
             pendingAdmittedJob,
             jobs,
           })}
-          history={runs(jobs.filter(j => j.documentId === source.documentId))}
         />,
         column,
       )}
@@ -1466,6 +1560,10 @@ export default function App() {
     void read()
     return () => { alive = false; clearTimeout(timer) }
   }, [projectId, revision, busy])
+  const durableApi = useMemo(
+    () => createDesktopDurableApi(call, { onMutate: () => update(v => v + 1) }),
+    [],
+  )
   const panel = archive && <Archive status={archive} active={!!data?.active} close={() => open(undefined)}
     beforeInstallUpdate={() => beforeExitRef.current?.() ?? Promise.resolve()}
     refresh={() => { open(undefined); setArchive(undefined); setData(undefined); update(v => v + 1) }} />
@@ -1533,26 +1631,28 @@ export default function App() {
       <Button onClick={() => void quitWithFlush(beforeExitRef.current, () => call('exit')).catch(e => setError(explainDesktopError(e)))}>Quit FREE</Button>
     </ProfileMenu>
   )
-  return <Session.Provider value={{ data, busy, error, notice, work, refresh, connect, applyCodexRuntime, hardware, hardwareLoading, refreshHardware }}>
-    <Shell panels={<div ref={setColumn} data-project-chat className="relative flex min-h-0 shrink-0" />}
-      data={data} projectId={projectId} documentId={documentId} onProject={commitChoose} onBeforeNavigate={confirmShellNavigation}
-      onSupersedeNavigation={cancelPendingAppNavigation} onRegisterCancelNavigation={registerCancelShellNavigation} onConfigure={connect}
-      session={!data.connections.length ? <div className="min-w-0 flex-1">
-        {!data.projects.length && <button className="mb-3 cursor-pointer text-secondary font-semibold text-accent"
-          onClick={connect} title="Sign in with Codex or configure an API key connection.">Configure Codex</button>}
-        {settings}
-      </div> : settings}>
-      {active => project && data.projectId === projectId ? <Board key={project.id} activeDocumentId={active} column={column}
-        projectId={project.id} documentId={documentId} jobId={jobId} select={select} commitSelect={commitSelect} guardNavigation={guardNavigation} ensureBeforeExit={ensureBeforeExit} getNavLocation={getNavLocation} onHome={() => choose('')}
-        onOpenWizard={openWizard} registerBeforeExit={registerBeforeExit}
-      /> : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
-    </Shell>
-    {!dialog && !showWizard && (busy || error || notice) && <div className="fixed bottom-4 left-1/2 z-40 max-w-lg -translate-x-1/2">
-      <Toast message={busy || (error ? <span role="alert" className="text-danger">{error}</span> : notice)}
-        action={busy ? undefined : { label: 'Dismiss', onAction: () => { setError(''); setNotice('') } }} />
-    </div>}
-    {dialog === 'archive' && panel}
-    {dialog === 'connections' && <Dialog title="Configure models" close={() => open(undefined)}><Connections /></Dialog>}
-    {showWizard && <SetupWizard onClose={() => { setWizardOpen(false); setWizardDismissed(true) }} />}
-  </Session.Provider>
+  return <DurableApiProvider api={durableApi}>
+    <Session.Provider value={{ data, busy, error, notice, work, refresh, connect, applyCodexRuntime, hardware, hardwareLoading, refreshHardware }}>
+      <Shell panels={<div ref={setColumn} data-project-chat className="relative flex min-h-0 shrink-0" />}
+        data={data} projectId={projectId} documentId={documentId} onProject={commitChoose} onBeforeNavigate={confirmShellNavigation}
+        onSupersedeNavigation={cancelPendingAppNavigation} onRegisterCancelNavigation={registerCancelShellNavigation} onConfigure={connect}
+        session={!data.connections.length ? <div className="min-w-0 flex-1">
+          {!data.projects.length && <button className="mb-3 cursor-pointer text-secondary font-semibold text-accent"
+            onClick={connect} title="Sign in with Codex or configure an API key connection.">Configure Codex</button>}
+          {settings}
+        </div> : settings}>
+        {active => project && data.projectId === projectId ? <Board key={project.id} activeDocumentId={active} column={column}
+          projectId={project.id} documentId={documentId} jobId={jobId} select={select} commitSelect={commitSelect} guardNavigation={guardNavigation} ensureBeforeExit={ensureBeforeExit} getNavLocation={getNavLocation} onHome={() => choose('')}
+          onOpenWizard={openWizard} registerBeforeExit={registerBeforeExit}
+        /> : <p role="status" className="p-6 text-secondary text-ink-muted">Opening project…</p>}
+      </Shell>
+      {!dialog && !showWizard && (busy || error || notice) && <div className="fixed bottom-4 left-1/2 z-40 max-w-lg -translate-x-1/2">
+        <Toast message={busy || (error ? <span role="alert" className="text-danger">{error}</span> : notice)}
+          action={busy ? undefined : { label: 'Dismiss', onAction: () => { setError(''); setNotice('') } }} />
+      </div>}
+      {dialog === 'archive' && panel}
+      {dialog === 'connections' && <Dialog title="Configure models" close={() => open(undefined)}><Connections /></Dialog>}
+      {showWizard && <SetupWizard onClose={() => { setWizardOpen(false); setWizardDismissed(true) }} />}
+    </Session.Provider>
+  </DurableApiProvider>
 }

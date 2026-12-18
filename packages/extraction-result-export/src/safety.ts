@@ -1,10 +1,33 @@
-const FORMULA_PREFIX = /^[=+\-@]/;
+import type { CellValue, Table } from "./table.js";
+
+const FORMULA_PREFIX = /^[\s\p{Cc}\p{Cf}]*[=+@-]/u;
 const MAX_EXCEL_ROWS = 1_048_576;
 const MAX_EXCEL_COLUMNS = 16_384;
 
-/** Keeps a formula-looking string a string in Excel and in Sheets. */
+/** Excel holds 32,767 characters in a cell; a longer value is cut with a note, never silently. */
+export const EXCEL_CELL_LIMIT = 32_000;
+export const EXCEL_TRUNCATION_SUFFIX = "… [cut: the full value is in FREE]";
+
+/**
+ * Keeps a formula-looking string (including NFKC and leading whitespace/control/format-character variants)
+ * a string in Excel, Calc, and Sheets while preserving the author's original characters.
+ */
 export const protectFormula = (value: string): string =>
-  FORMULA_PREFIX.test(value) ? `'${value}` : value;
+  FORMULA_PREFIX.test(value.normalize("NFKC")) ? `'${value}` : value;
+
+/** Truncates a string cell past Excel's safe character limit with a visible note. */
+export const fitExcelCell = (value: CellValue): CellValue =>
+  typeof value === "string" && value.length > EXCEL_CELL_LIMIT
+    ? `${value.slice(0, EXCEL_CELL_LIMIT)}${EXCEL_TRUNCATION_SUFFIX}`
+    : value;
+
+/** Applies Excel's cell-length truncation across every cell in a table. */
+export const fitExcelTable = (table: Table): Table => ({
+  ...table,
+  rows: table.rows.map((row) =>
+    Object.fromEntries(Object.entries(row).map(([key, value]) => [key, fitExcelCell(value)])),
+  ),
+});
 
 /** Rejects a workbook that Excel cannot hold. The export never truncates. */
 export function validateSpreadsheetDimensions(rowCount: number, columnCount: number): void {

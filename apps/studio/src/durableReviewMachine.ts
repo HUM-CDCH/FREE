@@ -1,10 +1,12 @@
 import { assign, fromPromise, setup } from 'xstate'
 import type { DurablePage,DurableHistory,DurableCorrectionReceipt } from 'extraction/durable-types'
 import { reviewedValue } from 'extraction/value-disagreement'
+import { assertDefaultDurableApiAllowed, defaultHttpDurableApi, getDefaultDurableApi, type DurableApi, type DurableCorrectionSaveBody } from './durableApi'
 import { durableRequest, durableRoot } from './durableExtractionApi'
 
 type Value=DurablePage['values'][number]
 type Draft={choices?:{path:string[];value:unknown}[];value:unknown;included:boolean;evidence:{anchorId:string;occurrenceIds:string[]}[]}
+export type ReviewMachineApi = Pick<DurableApi, 'readValue' | 'saveCorrection' | 'readHistory'>
 export const reviewRevision = (value: Value) =>
   value.reviewRevision ?? value.correction?.revision ?? value.historicalCorrection?.revision ?? 0
 type Action='APPROVED'|'EDITED'|'REJECTED'|'PENDING'
@@ -17,14 +19,25 @@ export function reviewDraft(value:Value):Draft {
 }
 /** Polling changes the view; it never replaces a researcher's open draft. */
 export const durableReviewMachine=setup({
-  types:{} as {context:{extractionId:string;value:Value;snapshotVersion:number;draft:Draft;action:Action;comparing:boolean;error:string|null;acknowledgement:ReviewAcknowledgement|null};input:{extractionId:string;value:Value;snapshotVersion:number};events:{type:'edit';draft:Draft}|{type:'save';action:Action}|{type:'undo'}|{type:'cancel'}|{type:'refresh'}
+  types:{} as {context:{extractionId:string;value:Value;snapshotVersion:number;api?:ReviewMachineApi;draft:Draft;action:Action;comparing:boolean;error:string|null;acknowledgement:ReviewAcknowledgement|null};input:{extractionId:string;value:Value;snapshotVersion:number;api?:ReviewMachineApi};events:{type:'edit';draft:Draft}|{type:'save';action:Action}|{type:'undo'}|{type:'cancel'}|{type:'refresh'}
     /** A newer revision of the value was read (another view saved it): the review goes on from it. */
     |{type:'rebase';value:Value}},
   actions:{chooseAction:assign({action:({event,context})=>event.type==='save'?event.action:context.action})},
-  actors:{loadSaved:fromPromise(async({input}:{input:{extractionId:string;valueId:string;snapshotVersion:number}})=>durableRequest<DurablePage>(`${durableRoot(input.extractionId)}/values/${encodeURIComponent(input.valueId)}?snapshotVersion=${input.snapshotVersion}`)),save:fromPromise(async({input}:{input:{extractionId:string;valueId:string;body:unknown}})=>durableRequest<DurableCorrectionReceipt>(`${durableRoot(input.extractionId)}/values/${encodeURIComponent(input.valueId)}`,input.body)),
-    loadPrevious:fromPromise(async({input}:{input:{extractionId:string;value:Value;snapshotVersion:number}})=> {
+  actors:{
+    loadSaved:fromPromise(async({input}:{input:{extractionId:string;valueId:string;snapshotVersion:number;api?:ReviewMachineApi}})=>{
+      const api=input.api??getDefaultDurableApi()
+      return api.readValue(input.extractionId,input.valueId,{snapshotVersion:input.snapshotVersion})
+    }),
+    save:fromPromise(async({input}:{input:{extractionId:string;valueId:string;body:DurableCorrectionSaveBody;api?:ReviewMachineApi}})=>{
+      const api=input.api??getDefaultDurableApi()
+      return api.saveCorrection(input.extractionId,input.valueId,input.body)
+    }),
+    loadPrevious:fromPromise(async({input}:{input:{extractionId:string;value:Value;snapshotVersion:number;api?:ReviewMachineApi}})=> {
+      const api=input.api??getDefaultDurableApi()
       const current=input.value.correction??input.value.historicalCorrection
-      const history=await durableRequest<DurableHistory>(`${durableRoot(input.extractionId)}/history`)
+      const history=api===defaultHttpDurableApi
+        ? (assertDefaultDurableApiAllowed(), await durableRequest<DurableHistory>(`${durableRoot(input.extractionId)}/history`))
+        : await api.readHistory(input.extractionId)
       const wholeDecisions=history.corrections.filter(correction=>correction.valueId===input.value.id&&correction.decision?.approvedCells===undefined)
       const whole=current?.decision.approvedCells===undefined ? current :
         wholeDecisions.findLast(correction=>correction.revision<current.revision)
@@ -32,7 +45,7 @@ export const durableReviewMachine=setup({
       if(!previous)return {action:'PENDING' as Action,draft:{value:input.value.modelValue,included:false,evidence:[]}}
       // Reuse the reader's producing-type projection. Undo never restores an
       // incompatible decision or invents child intent from an old whole value.
-      const page=await durableRequest<DurablePage>(`${durableRoot(input.extractionId)}/values/${encodeURIComponent(input.value.id)}?snapshotVersion=${input.snapshotVersion}&feedbackVersion=${previous.feedbackVersion}`)
+      const page=await api.readValue(input.extractionId,input.value.id,{snapshotVersion:input.snapshotVersion,feedbackVersion:previous.feedbackVersion})
       const value=page.values[0]
       if(!value?.correction)throw new Error('The previous decision does not fit this model version. Open its historical review.')
       return {action:value.correction.decision.action as Action,draft:reviewDraft(value)}
@@ -47,9 +60,9 @@ export const durableReviewMachine=setup({
       rebase:{actions:assign({value:({event})=>event.value,draft:({event})=>reviewDraft(event.value)})}}},
     editing:{on:{edit:{actions:assign({draft:({event})=>event.draft})},save:{target:'saving',actions:'chooseAction'},undo:{target:'undoing'},refresh:{target:'reloading'},cancel:{target:'viewing',actions:assign({error:null})},
       rebase:{actions:assign({value:({event})=>event.value,comparing:true})}}},
-    undoing:{invoke:{src:'loadPrevious',input:({context})=>({extractionId:context.extractionId,value:context.value,snapshotVersion:context.snapshotVersion}),onDone:{target:'saving',actions:assign({draft:({event})=>event.output.draft,action:({event})=>event.output.action})},onError:{target:'editing',actions:assign({error:({event})=>event.error instanceof Error?event.error.message:'Unable to load the previous decision.'})}}},
-    saving:{invoke:{src:'save',input:({context})=>({extractionId:context.extractionId,valueId:context.value.id,body:{expectedRevision:reviewRevision(context.value),snapshotVersion:context.snapshotVersion,action:context.action,value:context.draft.value,included:context.draft.included,evidence:context.draft.evidence,...(context.action==='APPROVED' && context.draft.choices?{choices:context.draft.choices}:{})}}),onDone:{target:'saved',actions:assign({acknowledgement:({event,context})=>({...event.output,extractionId:context.extractionId,valueId:context.value.id,action:context.action})})},onError:{target:'editing',actions:assign({error:({event})=>event.error instanceof Error?event.error.message:'Unable to save. Your draft is still here.'})}}},
-    reloading:{invoke:{src:'loadSaved',input:({context})=>({extractionId:context.extractionId,valueId:context.value.id,snapshotVersion:context.snapshotVersion}),onDone:{target:'editing',actions:assign({value:({event,context})=>event.output.values[0]??context.value,comparing:true,error:null})},onError:{target:'editing',actions:assign({error:'Unable to reload the saved decision. Your draft is still here.'})}}},
+    undoing:{invoke:{src:'loadPrevious',input:({context})=>({extractionId:context.extractionId,value:context.value,snapshotVersion:context.snapshotVersion,api:context.api}),onDone:{target:'saving',actions:assign({draft:({event})=>event.output.draft,action:({event})=>event.output.action})},onError:{target:'editing',actions:assign({error:({event})=>event.error instanceof Error?event.error.message:'Unable to load the previous decision.'})}}},
+    saving:{invoke:{src:'save',input:({context})=>({extractionId:context.extractionId,valueId:context.value.id,api:context.api,body:{expectedRevision:reviewRevision(context.value),snapshotVersion:context.snapshotVersion,action:context.action,value:context.draft.value,included:context.draft.included,evidence:context.draft.evidence,...(context.action==='APPROVED' && context.draft.choices?{choices:context.draft.choices}:{})}}),onDone:{target:'saved',actions:assign({acknowledgement:({event,context})=>({...event.output,extractionId:context.extractionId,valueId:context.value.id,action:context.action})})},onError:{target:'editing',actions:assign({error:({event})=>event.error instanceof Error?event.error.message:'Unable to save. Your draft is still here.'})}}},
+    reloading:{invoke:{src:'loadSaved',input:({context})=>({extractionId:context.extractionId,valueId:context.value.id,snapshotVersion:context.snapshotVersion,api:context.api}),onDone:{target:'editing',actions:assign({value:({event,context})=>event.output.values[0]??context.value,comparing:true,error:null})},onError:{target:'editing',actions:assign({error:'Unable to reload the saved decision. Your draft is still here.'})}}},
     saved:{type:'final'},
   },
 })

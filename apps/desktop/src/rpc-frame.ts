@@ -23,6 +23,7 @@ export const IPC_ERROR_CODES = new Set([
   'unknown_call', 'request_conflict', 'draining', 'save_failed', 'xlsx_cell_too_long',
   'project_busy', 'unknown_project', 'invalid_pdf', 'invalid_pdf_size', 'unknown_schema', 'invalid_source',
   'review_changed', 'unknown_extraction', 'unreviewed_values', 'extraction_not_drained', 'terminal_extraction', 'invalid_edit',
+  'control_conflict', 'selection_invalid', 'parsed_document_unavailable',
 ])
 
 export type RpcHandler = (method: string, params: unknown) => Promise<unknown>

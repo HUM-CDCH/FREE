@@ -9,14 +9,26 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react'
+import type { EvidenceLink } from 'extraction/durable-types'
+import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-document'
 import { duplicateFieldKeys, enumerateFieldPaths, schemaDefinitionToTemplate, type SavedSchemaDefinition } from 'extraction/schema'
 import type { BatchExtraction, BatchExtractionMember, LatestExtraction } from '../../studio/shared/batchExtraction.contract'
 import type { ExtractionExecutionStatus } from '../../studio/shared/extraction.contract'
 import type { ChatHistory } from '../../studio/shared/schemaChat.contract'
+import { createCellDrafts } from '../../studio/src/cellDrafts'
+import DocumentHistory from '../../studio/src/DocumentHistory'
+import { useDurableApi } from '../../studio/src/durableApi'
+import type { PinnedExtractionSource } from '../../studio/src/durableExtractionApi'
+import { durableRailModel, reviewState, statusLine, type ReviewEvidenceLink } from '../../studio/src/durableRailModel'
+import { createDurableReader, useDurableReading, useKeyedController } from '../../studio/src/durableReader'
+import type { SavedCorrectionLink, SavedReviewCut } from '../../studio/src/durableReviewLinks'
+import ExtractionCompareView, { type CompareEvidenceContext, type CompareOpenRequest } from '../../studio/src/ExtractionCompareView'
 import { RailLayout, RailPanel, WorkflowCard, type RailView } from '../../studio/src/RailLayout'
-import RailChat, { type RailChatProps } from '../../studio/src/RailChat'
+import RailChat, { type NextReview, type RailChatProps } from '../../studio/src/RailChat'
 import RegenerateDialog from '../../studio/src/RegenerateDialog'
+import type { CurrentResultSchema } from '../../studio/src/resultSchema'
 import SchemaPanel from '../../studio/src/SchemaPanel'
+import ValueHistory from '../../studio/src/ValueHistory'
 import { templateRunBlocker, type SchemaEditorController, type SchemaEditorSnapshot } from '../../studio/src/currentSchemaRevision'
 import ApproveSchemaDialog from '../../studio/src/projectContexts/ApproveSchemaDialog'
 import type { SelectionChannel } from '../../studio/src/selectionChannel'
@@ -46,7 +58,12 @@ import {
   projectSummaryForTemplate,
   resolveSelectedProjectTemplate,
 } from './Project.tsx'
-import Review, { type DisplayedSnapshot, type Mark, type ReviewFlushHandle } from './Review.tsx'
+import Review, {
+  jobToExtractionAttempt,
+  type DisplayedCutInfo,
+  type DisplayedSnapshot,
+  type ReviewFlushHandle,
+} from './Review.tsx'
 import {
   assignedTarget,
   destination,
@@ -64,7 +81,7 @@ import {
 } from './session.ts'
 export { stopActiveBatchJobs, stoppableActiveBatchJobs } from './session.ts'
 
-export type InspectorView = 'chat' | 'schema' | 'results' | 'history'
+export type InspectorView = 'chat' | 'schema' | 'results' | 'history' | 'compare'
 
 type WorkflowAction = {
   label: string
@@ -711,6 +728,8 @@ export type InspectorProps = {
   source: DesktopWorkspaceState['sources'][number]
   /** Source revision currently displayed in the PDF viewer (pinned to the inspected extraction in Results). */
   activeSourceRevisionId?: string
+  /** Structured parsed document for the displayed source revision (for evidence marks & Markdown). */
+  parsedDocument?: ParsedDocument | null
   view: InspectorView
   onView: (view: InspectorView, jobId?: string) => void
   selectedSchemaId: string | null
@@ -718,7 +737,15 @@ export type InspectorProps = {
   job?: DesktopJobSummary
   latestJob?: DesktopJobSummary
   selection: SelectionChannel
-  mark: (m?: Mark) => void
+  onSelectEvidence?: (anchor: ParsedEvidenceAnchor, link?: EvidenceLink) => void
+  onCompareEvidence?: (
+    anchorId: string,
+    occurrenceIds?: readonly string[],
+    link?: ReviewEvidenceLink,
+    context?: CompareEvidenceContext,
+  ) => void
+  onPinnedDocument?: (extractionId: string, source: PinnedExtractionSource | null) => void
+  onSelectHistoricalJob?: (extractionId: string) => void
   onAdmit: (
     mode: 'single' | 'sample' | 'batch',
     schemaRevisionId: string,
@@ -734,7 +761,8 @@ export type InspectorProps = {
   getNavLocation?: () => InspectorNavLocation
   registerBeforeExit?: (flush: (() => Promise<void>) | null) => void
   admitting?: boolean
-  history: ReactNode
+  /** Optional fallback History slot when rendered in legacy hosts without DocumentHistory. */
+  history?: ReactNode
 }
 
 export default function Inspector({
@@ -744,6 +772,7 @@ export default function Inspector({
   projectName,
   source,
   activeSourceRevisionId,
+  parsedDocument = null,
   view,
   onView,
   selectedSchemaId,
@@ -751,7 +780,10 @@ export default function Inspector({
   job,
   latestJob,
   selection,
-  mark,
+  onSelectEvidence,
+  onCompareEvidence,
+  onPinnedDocument,
+  onSelectHistoricalJob,
   onAdmit,
   onControl,
   onPinRestartJob,
@@ -763,6 +795,8 @@ export default function Inspector({
   history,
 }: InspectorProps) {
   const { data, connect, refresh } = useSession()
+  const durableApi = useDurableApi()
+  const [cellDrafts] = useState(createCellDrafts)
   const { summary: schemaSummary, row: schemaRow, initialRevision } = useMemo(
     () => resolveOpenRevision(data, selectedSchemaId, projectId),
     [data, selectedSchemaId, projectId],
@@ -828,17 +862,61 @@ export default function Inspector({
   const schemaReady = schemaHydrationIdle && schemaSnap.view === 'editing'
 
   const shown = job ?? latestJob
-  const [readOnlyCutJobId, setReadOnlyCutJobId] = useState<string | null>(null)
-  const historicalResultsReadOnly = Boolean(view === 'results' && shown && readOnlyCutJobId === shown.id)
-  const readOnly = computeResultsReadOnly(shown, latestJob, historicalResultsReadOnly)
   const shownJobId = shown?.id
-  const handleReviewReadOnlyChange = useCallback(
-    (nextReadOnly: boolean) => {
-      const currentId = shownJobId ?? null
-      setReadOnlyCutJobId(current => (nextReadOnly ? currentId : current === currentId ? null : current))
-    },
-    [shownJobId],
+  const shownAttempt = useMemo(() => (shown ? jobToExtractionAttempt(shown) : null), [shown])
+  const shownReader = useKeyedController(
+    shownAttempt?.extractionId ?? null,
+    () => createDurableReader(shownAttempt!, durableApi),
   )
+  const shownReading = useDurableReading(shownReader)
+  const shownPage = shownJobId && shownReading?.latestPage?.extractionId === shownJobId ? shownReading.latestPage : null
+
+  const [inspectedCut, setInspectedCut] = useState<{ extractionId: string; cut: SavedReviewCut } | null>(null)
+  const [valueHistoryTarget, setValueHistoryTarget] = useState<{ extractionId: string; valueId: string; name: string } | null>(null)
+  const activeInitialCut = shownJobId && inspectedCut?.extractionId === shownJobId ? inspectedCut.cut : null
+  const cutKey = `${shownJobId ?? ''}:${activeInitialCut ? `${activeInitialCut.snapshotVersion}:${activeInitialCut.feedbackVersion}` : 'live'}`
+  const [displayedCut, setDisplayedCut] = useState<(DisplayedCutInfo & { cutKey: string }) | null>(null)
+  const handleDisplayedCut = useCallback(
+    (next: DisplayedCutInfo | null) => {
+      setDisplayedCut(next ? { ...next, cutKey } : null)
+    },
+    [cutKey],
+  )
+  const activeDisplayedCut = displayedCut?.cutKey === cutKey && displayedCut.extractionId === shownJobId
+    ? displayedCut
+    : null
+  const awaitingLinkedCut = activeInitialCut !== null && activeDisplayedCut === null
+  const baseReadOnly = Boolean(shown && latestJob && shown.id !== latestJob.id)
+  const localHistoricalCutReadOnly = !baseReadOnly && (Boolean(activeDisplayedCut?.readOnly) || awaitingLinkedCut)
+  const readOnly = computeResultsReadOnly(shown, latestJob, localHistoricalCutReadOnly)
+
+  const [compareRequest, setCompareRequest] = useState<CompareOpenRequest | null>(null)
+  const [compareHeaderSlot, setCompareHeaderSlot] = useState<HTMLDivElement | null>(null)
+  const [compareReturnView, setCompareReturnView] = useState<Exclude<InspectorView, 'compare'>>(() =>
+    shown ? 'results' : 'chat',
+  )
+  const [compareReturnJobId, setCompareReturnJobId] = useState<string | undefined>(undefined)
+  const [compareMounted, setCompareMounted] = useState(() => view === 'compare')
+  const [prevView, setPrevView] = useState<InspectorView>(view)
+  const [seenDocId, setSeenDocId] = useState(source.documentId)
+  if (source.documentId !== seenDocId) {
+    setSeenDocId(source.documentId)
+    setPrevView(view)
+    setCompareMounted(view === 'compare')
+    setCompareRequest(null)
+    setCompareReturnView(shown ? 'results' : 'chat')
+    setCompareReturnJobId(undefined)
+    setInspectedCut(null)
+    setValueHistoryTarget(null)
+  } else if (view !== prevView) {
+    if (view === 'compare' && prevView !== 'compare') {
+      setCompareReturnView(prevView)
+    }
+    setPrevView(view)
+  }
+  if (view === 'compare' && !compareMounted) {
+    setCompareMounted(true)
+  }
 
   const dataRef = useRef(data)
   useLayoutEffect(() => { dataRef.current = data })
@@ -880,18 +958,40 @@ export default function Inspector({
   })
 
   const [reviewRefreshKey, setReviewRefreshKey] = useState(0)
-  const [activePage, setActivePage] = useState<Page | undefined>()
-  const [displayedSnapshot, setDisplayedSnapshot] = useState<DisplayedSnapshot | null>(null)
+  const activePageSummary = useMemo<Pick<Page, 'finalized' | 'revision'> & { remaining: number; total: number } | undefined>(() => {
+    if (!shownPage) return undefined
+    return {
+      finalized: reviewState(shownPage) === 'reviewed',
+      revision: shownPage.feedbackVersion,
+      remaining: shownPage.reviewCounts.toCheck,
+      total: shownPage.total,
+    }
+  }, [shownPage])
+  const shownCut = useMemo<SavedReviewCut | null>(() => {
+    if (activeInitialCut) return activeInitialCut
+    if (activeDisplayedCut?.readOnly) {
+      return {
+        snapshotVersion: activeDisplayedCut.snapshotVersion,
+        feedbackVersion: activeDisplayedCut.feedbackVersion,
+      }
+    }
+    return null
+  }, [activeInitialCut, activeDisplayedCut])
+  const displayedSnapshot: DisplayedSnapshot | null = activeDisplayedCut
+    ? { jobId: activeDisplayedCut.extractionId, version: activeDisplayedCut.snapshotVersion, failed: false }
+    : activeInitialCut === null && shownPage && shownJobId
+      ? { jobId: shownJobId, version: shownPage.snapshotVersion, failed: Boolean(shownReading?.pageError) }
+      : null
   const shownVersion = shown?.version
   const latestJobId = latestJob?.id
   const correctionTarget = useMemo(
     () => resolveCorrectionTarget(
       shownJobId !== undefined && shownVersion !== undefined ? { id: shownJobId, version: shownVersion } : undefined,
       latestJobId !== undefined ? { id: latestJobId } : undefined,
-      historicalResultsReadOnly,
+      localHistoricalCutReadOnly,
       displayedSnapshot,
     ),
-    [shownJobId, shownVersion, latestJobId, historicalResultsReadOnly, displayedSnapshot],
+    [shownJobId, shownVersion, latestJobId, localHistoricalCutReadOnly, displayedSnapshot],
   )
   const correctionsTransport = useMemo(
     () => desktopResultCorrectionsTransport({
@@ -905,8 +1005,9 @@ export default function Inspector({
   useEffect(() => { proposeTemplateChangeRef.current = chat.proposeTemplateChange })
   const onCorrectionsSaved = useCallback(() => {
     setReviewRefreshKey(k => k + 1)
+    void shownReader?.refresh({ forcePage: true })
     refresh?.()
-  }, [refresh])
+  }, [refresh, shownReader])
   const onCorrectionTemplateChange = useCallback((instruction: string, historyLog: ChatHistory, editToken?: string) => {
     void proposeTemplateChangeRef.current(instruction, historyLog, editToken)
   }, [])
@@ -945,6 +1046,7 @@ export default function Inspector({
     () => pendingCorrections && {
       key: pendingCorrections.request,
       extractionId: pendingCorrections.proposal.extractionId,
+      snapshotVersion: pendingCorrections.proposal.snapshotVersion,
       changes: new Map(pendingCorrections.proposal.corrections.map(c => [c.valueId, c] as const)),
     },
     [pendingCorrections],
@@ -957,10 +1059,67 @@ export default function Inspector({
         schema.closeHistoricalPreview()
       }
     }
-    if (nextView === 'chat' || nextView === 'schema' || nextView === 'results' || nextView === 'history') {
+    if (nextView === 'chat' || nextView === 'schema' || nextView === 'results' || nextView === 'history' || nextView === 'compare') {
       onView(nextView, targetJobId)
     }
   }, [onView, schema])
+
+  const openCompare = useCallback((request: CompareOpenRequest) => {
+    if (view !== 'compare') {
+      setCompareReturnView(view)
+      setCompareReturnJobId(shownJobId)
+    }
+    setCompareMounted(true)
+    setCompareRequest(request)
+    handleViewChange('compare')
+  }, [view, shownJobId, handleViewChange])
+
+  const closeCompare = useCallback((returnTo?: Exclude<InspectorView, 'compare'>) => {
+    const dest = returnTo ?? compareReturnView
+    setCompareMounted(false)
+    handleViewChange(dest, dest === 'results' ? (compareReturnJobId ?? shownJobId) : undefined)
+  }, [compareReturnView, compareReturnJobId, handleViewChange, shownJobId])
+
+  const handleOpenExtraction = useCallback((extractionId: string, cut?: SavedReviewCut) => {
+    setValueHistoryTarget(null)
+    setInspectedCut(cut ? { extractionId, cut } : null)
+    if (onSelectHistoricalJob && extractionId !== shownJobId) {
+      onSelectHistoricalJob(extractionId)
+    } else {
+      handleViewChange('results', extractionId)
+    }
+  }, [onSelectHistoricalJob, shownJobId, handleViewChange])
+
+  const handleReviewField = useCallback((extractionId: string, valueId: string, cut?: SavedReviewCut) => {
+    handleOpenExtraction(extractionId, cut)
+    selection.select(valueId, true, extractionId)
+  }, [handleOpenExtraction, selection])
+
+  const handleOpenSavedCorrection = useCallback((correction: SavedCorrectionLink) => {
+    handleReviewField(correction.extractionId, correction.valueId, {
+      snapshotVersion: correction.snapshotVersion,
+      feedbackVersion: correction.feedbackVersion,
+    })
+  }, [handleReviewField])
+
+  const selectNativeEvidence = useCallback((anchorId: string, occurrenceIds?: readonly string[], link?: EvidenceLink) => {
+    if (!open || !onSelectEvidence) return
+    const anchor = parsedDocument?.evidence_index.anchors.find(each => each.anchor_id === anchorId)
+    if (!anchor) return
+    if (!occurrenceIds) {
+      onSelectEvidence(anchor, link)
+    } else if (anchor.kind === 'text') {
+      onSelectEvidence(
+        { ...anchor, producer_observations: anchor.producer_observations.filter(occ => occurrenceIds.includes(occ.occurrence_id)) },
+        link,
+      )
+    } else {
+      onSelectEvidence(
+        { ...anchor, producer_observations: anchor.producer_observations.filter(occ => occurrenceIds.includes(occ.occurrence_id)) },
+        link,
+      )
+    }
+  }, [open, parsedDocument, onSelectEvidence])
 
   const handleToggle = useCallback(() => {
     if (open) {
@@ -991,6 +1150,8 @@ export default function Inspector({
 
   const [chatActionsSlot, setChatActionsSlot] = useState<HTMLDivElement | null>(null)
   const [headerSlot, setHeaderSlot] = useState<HTMLDivElement | null>(null)
+  const [historySlot, setHistorySlot] = useState<HTMLDivElement | null>(null)
+  const [nextReview, setNextReview] = useState<NextReview | null>(null)
   const [regenerating, setRegenerating] = useState<number | null>(null)
   const [approvingTarget, setApprovingTarget] = useState<PinnedApprovalTarget | null>(null)
   const [savingForRun, setSavingForRun] = useState(false)
@@ -1317,7 +1478,7 @@ export default function Inspector({
       selectedSchemaId: activeExtractionSchemaId,
       currentDocumentId: source.documentId,
       shownJobId: shown?.id,
-      activePage,
+      activePage: activePageSummary,
     })
     return {
       guide: {
@@ -1353,7 +1514,7 @@ export default function Inspector({
       id: projectId,
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectRecord, effectiveProjectSummary, data.sources, data.jobs, data.schemas, data.extractionSchemas, source.documentId, shown?.id, activePage?.finalized, activePage?.revision, projectBusy, approvingTarget, projectError, projectId, onOpenDocument, onOpenProject, activeExtractionSchemaId, schemaRow?.id, schemaSummary?.latestRevisionId, reapproval])
+  }, [projectRecord, effectiveProjectSummary, data.sources, data.jobs, data.schemas, data.extractionSchemas, source.documentId, shown?.id, activePageSummary?.finalized, activePageSummary?.revision, projectBusy, approvingTarget, projectError, projectId, onOpenDocument, onOpenProject, activeExtractionSchemaId, schemaRow?.id, schemaSummary?.latestRevisionId, reapproval])
 
   const shownControls = shown ? jobControls(shown) : null
   const approveRevisionId = schemaSnap.extractableSchemaRevisionId
@@ -1361,12 +1522,52 @@ export default function Inspector({
     ?? schemaSummary?.latestRevisionId
     ?? null
   const effectiveSchemaName = schemaSnap.schemaName ?? schemaSummary?.name ?? null
-  const latestProgress = latestJob
-    ? `${latestJob.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} · v${latestJob.version}`
-    : null
+  const currentResultSchema = useMemo<CurrentResultSchema | null>(() => {
+    const revId = schemaSnap.save?.acknowledged.schemaRevisionId ?? schemaRow?.id ?? schemaSummary?.latestRevisionId ?? null
+    if (!revId) return null
+    const revNum = schemaSnap.save?.acknowledged.revisionNumber ?? schemaRow?.revisionNumber ?? schemaSummary?.latestRevisionNumber ?? 1
+    return {
+      schemaRevisionId: revId,
+      extractionSchemaId: activeExtractionSchemaId ?? undefined,
+      revisionNumber: revNum,
+      recordScope: schemaSnap.recordScope,
+      definition: schemaSnap.save?.status === 'saved' ? schemaSnap.draft : null,
+    }
+  }, [schemaSnap.save, schemaSnap.draft, schemaSnap.recordScope, schemaRow, schemaSummary, activeExtractionSchemaId])
+  const latestModel = useMemo(
+    () => (shownPage && shown?.id === latestJob?.id ? durableRailModel(shownPage, null) : null),
+    [shownPage, shown?.id, latestJob?.id],
+  )
+  const latestStatusLine = useMemo(
+    () => (shownReading?.state && latestModel && shownAttempt && shown?.id === latestJob?.id
+      ? statusLine(shownReading.state, latestModel, shownAttempt.strategy === 'ARTICLE', reviewState(shownPage!) === 'reviewed')
+      : null),
+    [shownReading?.state, latestModel, shownAttempt, shown?.id, latestJob?.id, shownPage],
+  )
+  const latestProgress = latestStatusLine
+    ? `${latestStatusLine.word} ${latestStatusLine.rest}`.trim()
+    : latestJob
+      ? `${latestJob.inputs.strategy === 'ARTICLE' ? 'Article' : 'Catalog'} · v${latestJob.version}`
+      : null
+  const previousExtractionId = useMemo(() => {
+    if (!latestJob) return null
+    return data.jobs.find(j =>
+      j.documentId === source.documentId
+      && j.id !== latestJob.id
+      && j.state !== 'failed'
+      && j.version > 0,
+    )?.id ?? null
+  }, [data.jobs, source.documentId, latestJob])
+  const documentHistoryRefreshKey = useMemo(
+    () => `${source.documentId}:${data.jobs
+      .filter(j => j.documentId === source.documentId)
+      .map(j => `${j.id}:${j.state}:${j.version}:${j.reviewed ? 1 : 0}`)
+      .join('|')}:${reviewRefreshKey}`,
+    [source.documentId, data.jobs, reviewRefreshKey],
+  )
   const resultsApproval = resultsApprovalState({
     shown,
-    activePage,
+    activePage: activePageSummary,
     schemaSnap,
     isApproved,
     reapproval,
@@ -1423,11 +1624,15 @@ export default function Inspector({
         onToggle={handleToggle}
         projectName={projectName}
         view={view}
-        onBack={() => handleViewChange('chat')}
+        backTarget={view === 'compare' ? compareReturnView : 'chat'}
+        onBack={() => view === 'compare' ? closeCompare() : handleViewChange('chat')}
         onHistory={() => handleViewChange('history')}
         headerActions={() => view === 'chat'
           ? <div ref={setChatActionsSlot} className="flex shrink-0 items-center" />
-          : <div ref={setHeaderSlot} role="group" aria-label="Results status" hidden={view !== 'results'} className="flex min-w-0 flex-1 items-center gap-1" />}
+          : <>
+              <div ref={setHeaderSlot} role="group" aria-label="Results status" hidden={view !== 'results'} className="flex min-w-0 flex-1 items-center gap-1" />
+              <div ref={setCompareHeaderSlot} role="group" aria-label="Compare controls" hidden={view !== 'compare'} className="flex min-w-0 flex-1 items-center justify-end gap-1.5" />
+            </>}
       >
         {view === 'chat' && (
           <WorkflowCard
@@ -1435,7 +1640,7 @@ export default function Inspector({
             generating={schemaSnap.generating}
             shown={shown ? { executionStatus: jobStatus(shown), strategy: shown.inputs.strategy } : null}
             sourceDocumentName={source.name}
-            resultCount={shown && activePage ? activePage.values.length : undefined}
+            resultCount={shown && activePageSummary ? activePageSummary.total : undefined}
             onView={handleViewChange}
             repeat={actions.some(a => a.again) && (
               <div role="group" aria-label="Do again" className="flex shrink-0 gap-1.5">
@@ -1562,6 +1767,9 @@ export default function Inspector({
               proposalReview={chat.proposalReview}
               revealed={chat.revealed}
               onRegenerate={schemaTarget && schemaSnap.recordScope !== null ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
+              onCompareRevisions={(fromRevisionId, toRevisionId) =>
+                openCompare({ mode: 'template', fromRevisionId, toRevisionId })
+              }
               previewWorkbook={previewWorkbook}
             />
           )}
@@ -1572,17 +1780,39 @@ export default function Inspector({
             <Review
               key={shown.id}
               job={shown}
-              mark={mark}
+              projectId={projectId}
+              reader={shownReader}
+              drafts={cellDrafts}
+              initialCut={activeInitialCut}
+              parsedDocument={parsedDocument}
+              documentRevisionId={effectiveSourceRevisionId}
+              currentSchema={currentResultSchema}
+              onSchema={() => handleViewChange('schema')}
+              controlled={shown.id === latestJob?.id}
+              readOnly={baseReadOnly}
               selection={selection}
               headerSlot={headerSlot}
+              historySlot={historySlot}
+              historyShown={open && view === 'history'}
               controls={resultsControls}
               proposed={readOnly ? null : proposed}
-              visible={open && view === 'results'}
+              nextReview={nextReview}
+              extractionSchemaId={activeExtractionSchemaId}
+              visible={open}
               locked={admitting || savingForRun || projectAdmittingCurrentDoc || Boolean(awaitingAdmittedJobId && !data.jobs.some(j => j.id === awaitingAdmittedJobId))}
               refreshKey={reviewRefreshKey}
-              onPageChange={setActivePage}
-              onDisplayedSnapshot={setDisplayedSnapshot}
-              onReadOnlyChange={handleReviewReadOnlyChange}
+              onEvidence={selectNativeEvidence}
+              onPinnedDocument={onPinnedDocument}
+              onShowResults={() => handleViewChange('results', shown.id)}
+              onShowHistory={() => handleViewChange('history')}
+              onOpenLatest={baseReadOnly && latestJob ? () => handleOpenExtraction(latestJob.id) : null}
+              onValueHistory={(extractionId, valueId, name) => {
+                setValueHistoryTarget({ extractionId, valueId, name })
+                handleViewChange('history')
+              }}
+              onCompare={openCompare}
+              onOpenSavedCorrection={handleOpenSavedCorrection}
+              onDisplayedCut={handleDisplayedCut}
               onRegisterFlush={handleRegisterReviewFlush}
               onFinalize={() => refresh?.()}
             />
@@ -1604,8 +1834,75 @@ export default function Inspector({
         </RailPanel>
 
         <RailPanel view="history" active={view}>
-          {history}
+          <div className="p-3 pb-0">
+            {valueHistoryTarget ? (
+              <ValueHistory
+                projectContextId={projectId}
+                sourceDocumentId={source.documentId}
+                extractionId={valueHistoryTarget.extractionId}
+                valueId={valueHistoryTarget.valueId}
+                name={valueHistoryTarget.name}
+                visible={open && view === 'history'}
+                refreshKey={documentHistoryRefreshKey}
+                shownExtractionId={shown?.id ?? null}
+                onOpen={extractionId => handleOpenExtraction(extractionId)}
+                onCompare={extractionId => openCompare({
+                  mode: 'runs',
+                  baselineExtractionId: extractionId,
+                  targetExtractionId: valueHistoryTarget.extractionId,
+                })}
+                onBack={() => setValueHistoryTarget(null)}
+              />
+            ) : (
+              <DocumentHistory
+                projectContextId={projectId}
+                sourceDocumentId={source.documentId}
+                visible={open && view === 'history'}
+                refreshKey={documentHistoryRefreshKey}
+                shown={shown ? { extractionId: shown.id, cut: shownCut } : null}
+                currentSchemaRevision={currentResultSchema
+                  ? { schemaRevisionId: currentResultSchema.schemaRevisionId, revisionNumber: currentResultSchema.revisionNumber }
+                  : null}
+                onOpen={(extractionId, cut) => handleOpenExtraction(extractionId, cut)}
+                onCompare={target => openCompare({
+                  mode: 'runs',
+                  baselineExtractionId: target.extractionId,
+                  baselineCut: target.cut,
+                  targetExtractionId: shown?.id ?? latestJob?.id,
+                  targetCut: shownCut ?? undefined,
+                })}
+              />
+            )}
+            {history}
+          </div>
+          <div ref={setHistorySlot} />
         </RailPanel>
+
+        {compareMounted && (
+          <RailPanel view="compare" active={view}>
+            <ExtractionCompareView
+              projectContextId={projectId}
+              sourceDocumentId={source.documentId}
+              sourceDocumentName={source.name}
+              extractionSchemaId={activeExtractionSchemaId}
+              currentSchema={currentResultSchema}
+              shownExtractionId={shown?.id ?? null}
+              shownCut={shownCut}
+              request={compareRequest}
+              headerSlot={compareHeaderSlot}
+              onSelectEvidence={onCompareEvidence ?? selectNativeEvidence}
+              onOpenTarget={(extractionId, cut) => {
+                setCompareMounted(false)
+                handleOpenExtraction(extractionId, cut)
+              }}
+              onReviewField={(extractionId, valueId, cut) => {
+                setCompareMounted(false)
+                handleReviewField(extractionId, valueId, cut)
+              }}
+              onClose={() => closeCompare()}
+            />
+          </RailPanel>
+        )}
 
         <RailChat
           actionsSlot={chatActionsSlot}
@@ -1636,19 +1933,24 @@ export default function Inspector({
           } : null}
           latest={latestJob ? {
             extractionId: latestJob.id,
+            previousExtractionId,
             schemaRevisionId: latestJob.inputs.schemaRevisionId,
             status: toExecutionStatus(latestJob),
             progress: latestProgress,
-            toCheck: activePage && shown?.id === latestJob.id ? activePage.remaining : null,
+            toCheck: activePageSummary && shown?.id === latestJob.id ? activePageSummary.remaining : null,
           } : null}
+          onCompareWithPrevious={(baselineExtractionId, targetExtractionId) =>
+            openCompare({ mode: 'runs', baselineExtractionId, targetExtractionId })
+          }
           readOnly={readOnly}
           project={schemaHydrationIdle && !readOnly ? projectGuide : null}
-          capabilities={{ correctionsGuideFutureRuns: false, projectWideExport: false }}
+          capabilities={{ correctionsGuideFutureRuns: true, projectWideExport: false }}
           executableBlocker={templateExecBlocker}
           resultsShown={open && view === 'results'}
           templateShown={open && view === 'schema'}
           onShowView={handleViewChange}
           mode={view === 'chat' ? 'full' : 'step'}
+          onReviewFollowing={setNextReview}
           maxMessageLength={DESKTOP_CHAT_MESSAGE_LIMIT}
         />
 

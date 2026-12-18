@@ -16,7 +16,10 @@
     "./workflows": "./src/workflows.ts",
     "./durable": "./src/durable.ts",
     "./durable-contract": "./src/durable-contract.ts",
+    "./durable-feedback": "./src/durable-feedback.ts",
     "./durable-types": "./src/durable-types.ts",
+    "./kei-evidence": "./src/kei-evidence.ts",
+    "./stable-json": "./src/stable-json.ts",
     "./table-cell-review": "./src/table-cell-review.ts",
     "./value-disagreement": "./src/value-disagreement.ts"
   },

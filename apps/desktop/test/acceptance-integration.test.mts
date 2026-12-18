@@ -345,7 +345,7 @@ test('R2: HTTP Range download/resume, wizard batch queue, cancel/resume, verify,
   const prep1 = new Preparation(modelsDir, transfer)
   boot = openWorkspace(profileDir, { preparation: prep1 })
 
-  assert.equal(boot.db.prepare('PRAGMA user_version').get()?.user_version, 4)
+  assert.equal(boot.db.prepare('PRAGMA user_version').get()?.user_version, 5)
 
   let st = await boot.call<WorkspaceState>('state')
   assert.equal(st.preferences.wizardNeeded, true)
@@ -448,7 +448,7 @@ test('R2: HTTP Range download/resume, wizard batch queue, cancel/resume, verify,
   // Reopen the SQLite archive and confirm user_version=4 and persisted preferences
   const prep2 = new Preparation(modelsDir)
   boot = openWorkspace(profileDir, { preparation: prep2 })
-  assert.equal(boot.db.prepare('PRAGMA user_version').get()?.user_version, 4)
+  assert.equal(boot.db.prepare('PRAGMA user_version').get()?.user_version, 5)
   const reopened = await boot.call<WorkspaceState>('state')
   assert.deepEqual(reopened.preferences, {
     setupWizard: { completed: true, skipped: false },

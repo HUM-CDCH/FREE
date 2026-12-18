@@ -140,17 +140,47 @@ Open any PDF to work in the same docked right rail as the web Studio:
   approved template can be re-approved immediately. Full batch runs require an
   approved template revision. A completed Catalog extraction can contain zero
   entries.
+- **Durable results, review, history & comparison**: Desktop shares the Studio
+  `DurableResults`, `DocumentMarkdown`, `DocumentHistory`, `ValueHistory`, and
+  `ExtractionCompareView` workspace components backed by the local SQLite v5
+  archive and `parsed_document.v2` projection (including incomplete-page
+  `completed_with_warnings` diagnostics).
+  - **Mid-run input changes (`Change inputs`)**: pause an extraction to edit its
+    template revision, model target, `startPage`, or Catalog concurrency, then
+    adopt the staged selection with optional selective value reprocessing while
+    preserving untouched values and reusing prior committed answers (`replayKeyVersion: 2`).
+  - **Project correction guidance**: researcher edits marked as included supply
+    immutable field-scoped correction examples (`sourceContext` anchored to the
+    parsed document, stripped of display marks, and screened against active and
+    remembered secrets/auth URLs before dispatch) to subsequent calls without
+    invalidating already-answered units.
+  - **Value & document history**: inspect all extractions of a document across
+    source revisions (**Document history**), compare extractions side by side,
+    and trace whole-value decisions across runs (**Value history**, per ADR 0049).
+  - **Unified Web-parity exports**: CSV, XLSX (with **Results**, **Extraction**,
+    **Evidence**, and **Disagreements** sheets, NFKC formula-injection
+    protection, and 32,000-character Excel cell truncation), and nested JSON
+    exports share `packages/extraction-result-export` with Studio Web.
 
-Select a value or a cell to inspect the supporting passage. Only a literal
-match on the selected path is shown as an exact citation. A highlighted
-area may cover more than the quoted text. In that case the review can
-show the exact match in a short, unambiguous excerpt of the saved text.
-It verifies the original page and keeps the reader's PDF coordinates.
-For conflicting readings choose a value for every disputed part before approving, or correct
-or reject the whole field. A table can be reviewed cell by cell. Undo cell
-decisions before deciding on the entire field. In a field containing both a
-table and other data, use a whole-field decision to finish the review.
-Open the results and decisions header to read or export an earlier version.
+Select a value or a cell to inspect the supporting passage across both the
+parsed Markdown view and the PDF viewer (with intermediate value-mark boxes
+placed on committed snapshots). Only a literal match on the selected path is
+shown as an exact citation. A highlighted area may cover more than the quoted
+text. In that case the review can show the exact match in a short, unambiguous
+excerpt of the saved text. It verifies the original page and keeps the reader's
+PDF coordinates. For conflicting readings choose a value for every disputed part
+before approving, or correct or reject the whole field. A table can be reviewed
+cell by cell. Undo cell decisions before deciding on the entire field. In a
+field containing both a table and other data, use a whole-field decision to
+finish the review. Open the results and decisions header to read or export an
+earlier version.
+
+> **Intentional Article v2 token-budget difference**: Desktop's offline
+> OpenAI / OpenAI-compatible byte budgeter (`Budget` in `python/reader.py`) sets
+> `upper_bound = True` (reserving one token per UTF-8 byte without calling a
+> remote tokenizer), matching Studio Web's Codex / Claude Code path rather than
+> vLLM's exact model tokenizer. On dense Article documents near the context
+> window limit this can split into slightly smaller conservative batches.
 
 ## PDF models and offline work
 
