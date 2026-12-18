@@ -48,6 +48,20 @@ describe('parseSpreadsheetColumns', () => {
 })
 
 describe('parseSpreadsheetRows', () => {
+  it('projects only named columns, retains padded identifiers and never evaluates formulas', async () => {
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet('Rows')
+    sheet.addRow([' filename ', null, 'id', 'count'])
+    sheet.addRow(['one.pdf', 'ignored', 23, { formula: '1+2', result: 3 }])
+    sheet.getCell('C2').numFmt = '0000'
+    sheet.addRow([null, 'unlabelled only'])
+    sheet.getCell('A5002').value = 'last.pdf'
+    const parsed = await parseSpreadsheetRows(await workbook.xlsx.writeBuffer() as ArrayBuffer)
+    expect(parsed.rows).toEqual([
+      { filename: 'one.pdf', id: '0023', count: '3' },
+      { filename: 'last.pdf', id: '', count: '' },
+    ])
+  })
   it('keeps the header and each non-blank data row keyed by column name', async () => {
     const workbook = new ExcelJS.Workbook()
     const sheet = workbook.addWorksheet('Sheet1')

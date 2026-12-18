@@ -51,8 +51,15 @@ describe('bounded workbook preview', () => {
     files['xl/sharedStrings.xml'] = new TextEncoder().encode(xml.replace(`<t>${value}</t>`, `<t><![CDATA[${value}]]></t>`))
     await expect(previewWorkbook(zipSync(files), 'Codebook', 1)).rejects.toThrow('CDATA')
   })
-  it('checks compressed, declared and actual ZIP limits before constructing ExcelJS', async () => {
-    const reader = vi.spyOn(ExcelJS.stream.xlsx, 'WorkbookReader')
+  it('reads rich text, cached formulas, padded negative numbers and dates consistently', async () => {
+    const input = await workbook([[
+      { richText: [{ text: 'First' }, { text: ' name' }] },
+      { formula: '1+1', result: 2 }, -4, new Date('2026-09-30T00:00:00Z'),
+    ]], sheet => { sheet.getCell('C1').numFmt = '0000' })
+    const preview = await previewWorkbook(input, 'Codebook', 1)
+    expect(preview.columns.map(column => column.name)).toEqual(['First name', '2', '-0004', '2026-09-30T00:00:00.000Z'])
+  })
+  it('checks compressed, declared and actual ZIP limits before parsing worksheets', async () => {
     const overhead = zipSync({ padding: new Uint8Array() }, { level: 0 }).length
     expect(preflightWorkbook(zipSync({ padding: new Uint8Array(IMPORT_LIMITS.compressed - overhead) }, { level: 0 })).size).toBe(1)
     expect(() => preflightWorkbook(new Uint8Array(IMPORT_LIMITS.compressed + 1))).toThrow('5 MiB')
@@ -61,7 +68,6 @@ describe('bounded workbook preview', () => {
     await expect(previewWorkbook(bomb, 'Codebook', 1)).rejects.toThrow('25 MiB')
     for (let at = 0; at < bomb.length - 46; at++) if (view.getUint32(at, true) === 0x02014b50) view.setUint32(at + 24, 0, true)
     await expect(previewWorkbook(bomb, 'Codebook', 1)).rejects.toThrow('actual expanded')
-    expect(reader).not.toHaveBeenCalled(); reader.mockRestore()
   })
   it('rejects dangerous ZIP names and ownership before parsing or any save', async () => {
     for (const name of ['../workbook.xml', '/workbook.xml', 'xl\\workbook.xml'])

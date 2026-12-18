@@ -90,41 +90,15 @@ export function validateSpreadsheetVersion(row: Record<string, unknown>): Set<st
 /** The first sheet's answer rows are private. Only the headers enter a suggestion or IPC response. */
 export function prepareSpreadsheet(input: Upload) {
   try {
-    const data = new Map<number, Map<number, string>>()
-    let decoded = 0
-    const headers = readProjectWorksheet(input, (row, column, text) => {
-      // Shared-string references can expand a small XML file into a much larger table.
-      decoded += Buffer.byteLength(text)
-      if (decoded > IMPORT_LIMITS.expanded) invalid()
-      const cells = data.get(row) ?? new Map<number, string>()
-      if (cells.has(column)) invalid()
-      cells.set(column, text)
-      data.set(row, cells)
-    }).filter(header => header.name.trim())
-    const columns = headers.map(({ name }) => ({ columnName: name.trim() }))
+    const { columns, rows } = readProjectWorksheet(input)
     const names = checkColumns(columns)
     const screen = new Set([input.filename, ...names])
-    const rows: string[] = []
-    let size = 2
-    for (const [, cells] of [...data].sort(([a], [b]) => a - b)) {
-      const row = Object.create(null) as Record<string, string>
-      let nonempty = false
-      for (const { column, name } of headers) {
-        const value = cells.get(column) ?? ''
-        if (value.trim()) nonempty = true
-        row[name.trim()] = value
-      }
-      if (!nonempty) continue
-      const json = JSON.stringify(row)
-      // Account for header names repeated in every stored row before joining all rows.
-      size += Buffer.byteLength(json) + Number(rows.length > 0)
-      if (size > IMPORT_LIMITS.expanded) invalid()
-      rows.push(json)
+    for (const row of rows) {
       for (const value of Object.values(row)) if (value) screen.add(value)
     }
     return {
       columnsJson: jsonText(JSON.stringify(columns)),
-      rowsJson: '[' + rows.join(',') + ']',
+      rowsJson: jsonText(JSON.stringify(rows)),
       screen: [...screen],
     }
   } catch { invalid() }
