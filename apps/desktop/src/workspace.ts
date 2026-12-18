@@ -1,3 +1,4 @@
+import { decodeExtractionRouteKey } from '../../studio/shared/modelTargetKey.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
@@ -1366,11 +1367,7 @@ export class Workspace {
     if (!rawKey) return null
     const cached = this.hashedExtractionKeys.get(rawKey)
     if (cached) return cached
-    const dbl = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})::(.+)$/i.exec(rawKey)
-    if (dbl) return { connectionId: dbl[1]!.toLowerCase(), modelId: dbl[2]! }
-    const m = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i.exec(rawKey)
-    if (m) return { connectionId: m[1]!.toLowerCase(), modelId: m[2]! }
-    return null
+    return decodeExtractionRouteKey(rawKey, true)
   }
 
   private readExtractionSettings(): ExtractionSettings {

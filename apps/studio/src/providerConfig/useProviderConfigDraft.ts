@@ -1,3 +1,4 @@
+import { decodeExtractionRouteKey } from '../../shared/modelTargetKey'
 import { useState } from 'react'
 import {
   canonicalArticle,
@@ -72,12 +73,6 @@ function comparable(config: ModelConfig): ModelConfig {
 }
 
 const EMPTY_EXTRACTION_ROUTES: ProviderConfigExtractionRoutes = { fields: null, reasoning: null }
-
-function decodeExtractionRouteKey(raw: string | undefined): Route | null {
-  if (!raw) return null
-  const match = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i.exec(raw)
-  return match ? { connectionId: match[1]!.toLowerCase(), modelId: match[2]! } : null
-}
 
 function encodeExtractionRouteKey(route: Route): string {
   const direct = `${route.connectionId}:${route.modelId}`

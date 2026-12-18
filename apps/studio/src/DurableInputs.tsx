@@ -1,3 +1,4 @@
+import { selectionTargetKey as keyOfSelectionTarget, type SelectionTargetMeta } from '../shared/modelTargetKey'
 import { useEffect, useRef, useState } from 'react'
 import {
   canonicalExtractionSettings,
@@ -21,32 +22,6 @@ const noProbe=()=>{}
 const MAX_CATALOG_STAGE_RESERVE = Math.max(
   ...Object.values(UNIFIED_CATALOG_DEFAULTS[UNIFIED_CATALOG_DEFAULTS_VERSION].reserves),
 )
-
-type SelectionTargetMeta = {
-  id?: string
-  name?: string
-  model?: string
-  provider?: string
-  baseUrl?: string
-  credential?: string
-  contextTokens?: number
-  maxTokens?: number
-}
-
-function keyOfSelectionTarget(target: SelectionTargetMeta | null | undefined): string {
-  if (!target?.id) return ''
-  const base = target.model ? `${target.id}::${target.model}` : target.id
-  if (
-    typeof target.provider === 'string' &&
-    typeof target.baseUrl === 'string' &&
-    typeof target.credential === 'string' &&
-    typeof target.contextTokens === 'number' &&
-    typeof target.maxTokens === 'number'
-  ) {
-    return `${base}::${target.provider}::${target.baseUrl}::${target.credential}::${target.contextTokens}::${target.maxTokens}`
-  }
-  return base
-}
 
 function labelOfHistoricalTarget(target: SelectionTargetMeta | null | undefined, fallbackKey: string): string {
   if (!target) return fallbackKey

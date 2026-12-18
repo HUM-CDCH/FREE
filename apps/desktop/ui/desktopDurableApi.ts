@@ -1,3 +1,9 @@
+import {
+  TARGET_KEY_SEP as DESKTOP_TARGET_KEY_SEP,
+  decodeExtractionRouteKey,
+  modelTargetKey as encodeDesktopTargetKey,
+  selectionTargetKey as encodeDesktopTargetDescriptorKey,
+} from '../../studio/shared/modelTargetKey.ts'
 import type {
   DurableCellReceipt,
   DurableCorrectionReceipt,
@@ -101,46 +107,7 @@ export type DesktopWorkspaceModelSource = Pick<
   connectionRecords?: DesktopWorkspaceState['connectionRecords']
 }
 
-export const DESKTOP_TARGET_KEY_SEP = '::'
-
-/**
- * Encodes a complete non-secret Desktop target descriptor key so historical destinations
- * differing in endpoint, credential mode, or token limits never collide with modified live connections.
- */
-export function encodeDesktopTargetDescriptorKey(target: {
-  id: string
-  provider?: string
-  model?: string
-  baseUrl?: string
-  credential?: string
-  contextTokens?: number
-  maxTokens?: number
-}): string {
-  const base = target.model ? `${target.id}${DESKTOP_TARGET_KEY_SEP}${target.model}` : target.id
-  if (
-    typeof target.provider === 'string' &&
-    typeof target.baseUrl === 'string' &&
-    typeof target.credential === 'string' &&
-    typeof target.contextTokens === 'number' &&
-    typeof target.maxTokens === 'number'
-  ) {
-    return [
-      target.id,
-      target.model ?? '',
-      target.provider,
-      target.baseUrl,
-      target.credential,
-      String(target.contextTokens),
-      String(target.maxTokens),
-    ].join(DESKTOP_TARGET_KEY_SEP)
-  }
-  return base
-}
-
-/** Encodes a model-specific Desktop target key (`<connectionId>::<modelId>`). */
-export function encodeDesktopTargetKey(connectionId: string, modelId: string): string {
-  return modelId ? `${connectionId}${DESKTOP_TARGET_KEY_SEP}${modelId}` : connectionId
-}
+export { DESKTOP_TARGET_KEY_SEP, encodeDesktopTargetKey, encodeDesktopTargetDescriptorKey }
 
 /** Decodes a full 7-part descriptor key, `<connectionId>::<modelId>`, or `<uuid>:<modelId>`. */
 export function decodeDesktopTargetKey(
@@ -184,11 +151,7 @@ export function decodeDesktopTargetKey(
       }
     }
   }
-  const colon = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i.exec(key)
-  if (colon) {
-    return { connectionId: colon[1]!.toLowerCase(), modelId: colon[2]! }
-  }
-  return null
+  return decodeExtractionRouteKey(key)
 }
 
 function collectWorkspaceTargets(workspace: DesktopWorkspaceModelSource): Target[] {

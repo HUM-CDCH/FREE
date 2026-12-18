@@ -1,3 +1,4 @@
+import { decodeExtractionRouteKey } from '../../studio/shared/modelTargetKey.ts'
 import * as React from 'react'
 import { activeSettings, type ExtractionSettings } from 'extraction/extraction-method'
 import { isCliProvider } from '../../studio/shared/providerCatalog.ts'
@@ -275,13 +276,8 @@ export function formatDesktopExtractionModelKey(
   if (!key) return 'Not configured'
   const listed = listing?.models.find(model => model.key === key)
   if (listed) return listed.repo
-  const direct = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i.exec(key)
-  if (direct) {
-    const connId = direct[1]!.toLowerCase()
-    const modelId = direct[2]!
-    const conn = connections.find(item => item.id.toLowerCase() === connId)
-    return conn ? `${conn.name.trim() || PROVIDER_LABELS[conn.provider]} · ${modelId}` : modelId
-  }
+  const direct = decodeExtractionRouteKey(key)
+  if (direct) return formatRoute(direct)
   const matchingRoutes = [extractionRoutes?.fields, extractionRoutes?.reasoning].filter(
     (route): route is NonNullable<typeof route> =>
       Boolean(route && (key.startsWith(`${route.connectionId}#`) || key.startsWith(`${route.connectionId}:`))),
