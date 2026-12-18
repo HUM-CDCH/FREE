@@ -189,13 +189,23 @@ export default function BatchExtractionsPanel({
     setRunNotice(null)
     setPreparing({ kind, schemaRevisionId, selected, session: ++sessions.current })
   }
+  const onProgressChangeRef = useRef(onProgressChange)
+  useEffect(() => {
+    onProgressChangeRef.current = onProgressChange
+  }, [onProgressChange])
+  const lastProgressRef = useRef<string | null>(null)
   const progress = batches.value && JSON.stringify(batches.value.map(batch => [
     batch.batchExtractionId, batch.executionStatus,
     batch.members.map(member => [member.extractionId, member.executionStatus, member.completed, member.currentReview]),
   ]))
   useEffect(() => {
-    if (progress !== null) onProgressChange?.()
-  }, [progress, onProgressChange])
+    if (progress === null) return
+    const previous = lastProgressRef.current
+    if (previous === progress) return
+    lastProgressRef.current = progress
+    if (previous === null && progress === '[]') return
+    onProgressChangeRef.current?.()
+  }, [progress])
   const [openingBatch, setOpeningBatch] = useState(false)
   const opening = useRef(false)
   // The account's saved method: a start submits what it saw, and admission refuses it if an Apply changed it since.
@@ -469,7 +479,7 @@ export default function BatchExtractionsPanel({
       undefined,
       durableApi,
     )
-    if (exported === false) return
+    if (exported !== true) return
     setExportCoverage({ batchExtractionId: openBatch.batchExtractionId, message: 'Exported every member’s saved values at its own result and review versions: one row per record, named by its Source Document. Recall is unmeasured.' })
   }
   const recordBatch = useCallback((batch: BatchExtraction) => {

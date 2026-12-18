@@ -278,7 +278,17 @@ export class Reviews {
   }
 
   private revision(project: string) {
-    return Number(this.q.db.prepare('SELECT coalesce(max(revision),0) AS n FROM correction WHERE project=?').get(project)!.n)
+    return Number(
+      this.q.db
+        .prepare(
+          `SELECT max(
+            coalesce((SELECT max(revision) FROM correction WHERE project=?), 0),
+            coalesce((SELECT max(f.revision) FROM finalization f JOIN job j ON j.id=f.job WHERE j.project=?), 0),
+            coalesce((SELECT max(rl.revision) FROM review_limit rl JOIN job j ON j.id=rl.job WHERE j.project=?), 0)
+          ) AS n`,
+        )
+        .get(project, project, project)!.n,
+    )
   }
 
   private valueRevision(job: string, valueId: string) {
@@ -294,7 +304,10 @@ export class Reviews {
     if (!Number.isSafeInteger(version) || version < 0 || version > head.version || !version && head.version)
       throw Error('Unknown result version')
     const limit = version < head.version && db.prepare('SELECT revision FROM review_limit WHERE job=? AND version=?').get(job, version)
-    const latest = limit ? Number(limit.revision) : this.revision(head.inputs.projectId)
+    const maxFinAtVersion = version < head.version
+      ? Number(db.prepare('SELECT coalesce(max(revision),0) AS n FROM finalization WHERE job=? AND version=?').get(job, version)!.n)
+      : 0
+    const latest = limit ? Math.max(Number(limit.revision), maxFinAtVersion) : this.revision(head.inputs.projectId)
     revision ??= latest
     if (!Number.isSafeInteger(revision) || revision < 0 || revision > latest) throw Error('Unknown decision version')
     const changes = new Map<string, (Saved & { slot: string })[]>()

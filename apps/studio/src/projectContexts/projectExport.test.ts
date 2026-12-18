@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { exportProjectResults } from './projectExport'
+import { exportProjectResults, exportProjectResultsOutcome } from './projectExport'
 
 vi.mock('../auth/authenticatedFetch', () => ({ authenticatedFetch: (...args: unknown[]) => fetch(...args as Parameters<typeof fetch>) }))
 const downloadDurableBatch = vi.fn(async () => true)
@@ -12,10 +12,10 @@ const documents = ids.map((id, index) => ({ id, name: `Letter ${index + 1}.pdf` 
 const extraction = (n: string) => `51000000-0000-4000-8006-00000000000${n}`
 const BATCH = '51000000-0000-4000-8007-000000000001'
 const member = (index: number, reviewed: boolean) => ({ extractionId: extraction(String(index + 1)), sourceDocumentId: ids[index]!,
-  sourceRepresentationRevisionId: ids[index]!.replace('-8001-', '-8002-'), executionStatus: 'COMPLETED', completed: true, reviewable: true, missingCount: 0,
+  sourceRepresentationRevisionId: ids[index]!.replace('-8001-', '-8002-'), executionStatus: 'COMPLETED' as const, completed: true, reviewable: true, missingCount: 0,
   currentReview: reviewed ? { snapshotVersion: 1, feedbackVersion: 0, createdAt: '2026-11-01T00:00:00.000Z', schemaRevisionId: REVISION } : null })
 const round = { batchExtractionId: BATCH, projectContextId: PROJECT, schemaRevisionId: REVISION, extractionSchemaId: '51000000-0000-4000-8003-000000000001',
-  extractionSchemaName: 'Letters', schemaRevisionNumber: 1, strategy: 'ARTICLE', executionStatus: 'COMPLETED', createdAt: '2026-11-01T00:00:00.000Z',
+  extractionSchemaName: 'Letters', schemaRevisionNumber: 1, strategy: 'ARTICLE' as const, executionStatus: 'COMPLETED' as const, createdAt: '2026-11-01T00:00:00.000Z',
   trial: false, members: [member(0, true), member(1, true), member(2, false)] }
 const run = (index: number, extractionId: string, createdAt: string, review: { snapshotVersion: number; feedbackVersion: number } | null,
   batchExtractionId: string | null = null, schemaRevisionId = REVISION) => ({
@@ -49,6 +49,31 @@ describe('exportProjectResults (ADR 0041)', () => {
   it('exports nothing, and says so, when no document has a reviewed result on the current template', async () => {
     answer([run(0, extraction('1'), '2026-11-01T00:00:00.000Z', { snapshotVersion: 1, feedbackVersion: 0 }, BATCH, '51000000-0000-4000-8004-000000000099')])
     await expect(exportProjectResults(PROJECT, { summary: { currentSchemaRevisionId: REVISION }, documents }, 'Letters', 'json', root)).resolves.toBe(false)
+    await expect(exportProjectResultsOutcome(PROJECT, { summary: { currentSchemaRevisionId: REVISION }, documents }, 'Letters', 'json', root)).resolves.toBe('empty')
     expect(downloadDurableBatch).not.toHaveBeenCalled()
+  })
+
+  it('distinguishes cancelled native save dialog from empty review sets', async () => {
+    const readResponse = {
+      batchExtractions: [round],
+      latestExtractions: [run(0, extraction('1'), '2026-11-01T00:00:00.000Z', { snapshotVersion: 1, feedbackVersion: 0 }, BATCH)],
+      reviewedExtractions: [run(0, extraction('1'), '2026-11-01T00:00:00.000Z', { snapshotVersion: 1, feedbackVersion: 0 }, BATCH)],
+      newestExtractionIds: [extraction('1')],
+    }
+    const batchApi = {
+      listProjectExtractions: vi.fn(async () => readResponse),
+      exportBatch: vi.fn(async () => 'cancelled' as const),
+    }
+    await expect(
+      exportProjectResultsOutcome(
+        PROJECT,
+        { summary: { currentSchemaRevisionId: REVISION }, documents },
+        'Letters',
+        'csv',
+        root,
+        { batchApi },
+      ),
+    ).resolves.toBe('cancelled')
+    expect(batchApi.exportBatch).toHaveBeenCalledOnce()
   })
 })

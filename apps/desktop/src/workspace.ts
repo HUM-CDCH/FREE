@@ -1644,12 +1644,15 @@ export class Workspace {
         })()
       }
       case 'deleteProject': {
-        const deleted = library.delete(byId.parse(params).id)
+        const projectId = byId.parse(params).id
+        if (engine.isProjectActive(projectId)) throw Error('project_busy')
+        const deleted = library.delete(projectId)
         engine.pruneAdmissionPins()
         return deleted
       }
       case 'deleteSourceDocument': {
         const p = sourceDocumentRefParams.parse(params)
+        if (engine.isDocumentActive(p.sourceDocumentId)) throw Error('document_busy')
         library.deleteSourceDocument(p.projectId, p.sourceDocumentId)
         engine.pruneAdmissionPins()
         return null

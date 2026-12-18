@@ -73,9 +73,14 @@ const {
 const {
   BatchConsentDialog,
   buildBatchConsentSummary,
+  executeBatchResume,
+  listSourceIngestionsChunked,
+  queueTicketsInChunks,
+  resolveLatestDocumentJob,
+  resolveSchemaIdForExtraction,
 } = await import('../ui/App.tsx')
 const { buildDesktopProjectGuide } = await import('../ui/Inspector.tsx')
-const { default: Project } = await import('../ui/Project.tsx')
+const { default: Project, sliceBatchRunSources } = await import('../ui/Project.tsx')
 const { default: Shell } = await import('../ui/Shell.tsx')
 const { Session, explainDesktopError } = await import('../ui/session.ts')
 
@@ -1511,4 +1516,505 @@ test('buildDesktopProjectGuide uses real SQLite batch summaries (createdAt, miss
   assert.equal(b2.createdAt, '2026-12-16T11:45:00.000Z')
   assert.equal(b2.members[0]!.missingCount, 2)
   assert.equal(b2.executionStatus, 'RUNNING')
+})
+
+test('Codex P3 R1 #1: opening Runs & exports in Project never triggers an unbounded refresh loop', async () => {
+  const dom = setupJsdom()
+  setDefaultDurableApiForbidden(true)
+  setDefaultBatchApiForbidden(true)
+  setDefaultProjectApiForbidden(true)
+
+  const ws = makeWorkspace()
+  let batchesToReturn: BatchExtraction[] = []
+  let listCalls = 0
+  const invoke = async <T,>(method: string): Promise<T> => {
+    if (method === 'listProjectExtractions') {
+      listCalls += 1
+      return makeProjectExtractions(batchesToReturn) as T
+    }
+    if (method === 'listExtractionSchemas') return (ws.extractionSchemas ?? []) as T
+    if (method === 'getSchemaRevision') return makeSchemaRevision() as T
+    throw new Error(`unexpected_ipc:${method}`)
+  }
+  const durableApi = createDesktopDurableApi(invoke, { getWorkspace: () => ws })
+  const batchApi = createDesktopBatchApi(invoke, { getWorkspace: () => ws, getDurableApi: () => durableApi })
+  const projectApi = createDesktopProjectApi(invoke, { getWorkspace: () => ws })
+
+  let refreshCalls = 0
+  function Harness() {
+    const [, setTick] = React.useState(0)
+    // Intentionally pass a fresh refresh function every render to verify BatchExtractionsPanel never loops!
+    const refresh = () => {
+      refreshCalls += 1
+      setTick(t => t + 1)
+    }
+    return React.createElement(
+      DurableApiProvider,
+      { api: durableApi },
+      React.createElement(
+        BatchApiProvider,
+        { api: batchApi },
+        React.createElement(
+          ProjectApiProvider,
+          { api: projectApi },
+          React.createElement(
+            Session.Provider,
+            {
+              value: {
+                data: ws,
+                busy: '',
+                work: async () => true,
+                connect: () => {},
+                refresh,
+              },
+            },
+            React.createElement(Project, {
+              data: ws,
+              projectId: PROJECT_ID,
+              activeDocumentId: null,
+              resource: { tab: 'extractions' },
+              openDocument: () => {},
+              onRunBatch: async () => {},
+              onHome: () => {},
+              onImport: () => {},
+              onReprocess: () => {},
+            }),
+          ),
+        ),
+      ),
+    )
+  }
+
+  const root = createRoot(dom.container)
+  try {
+    // 1. Empty history: zero parent refresh calls!
+    await act(async () => {
+      root.render(React.createElement(Harness))
+    })
+    await flushTicks(10)
+    assert.equal(refreshCalls, 0, 'Empty Runs & exports history must trigger zero parent refreshes')
+    assert.equal(listCalls, 1)
+
+    // 2. Non-empty history: fires refresh at most once despite parent re-rendering with fresh callback!
+    await act(async () => { root.unmount() })
+    batchesToReturn = [makeBatchExtraction()]
+    listCalls = 0
+    refreshCalls = 0
+    const root2 = createRoot(dom.container)
+    try {
+      await act(async () => {
+        root2.render(React.createElement(Harness))
+      })
+      await flushTicks(10)
+      assert.equal(refreshCalls, 1, 'Non-empty Runs & exports history must trigger at most one initial refresh')
+      assert.equal(listCalls, 1)
+    } finally {
+      await act(async () => { root2.unmount() })
+    }
+  } finally {
+    setDefaultDurableApiForbidden(false)
+    setDefaultBatchApiForbidden(false)
+    setDefaultProjectApiForbidden(false)
+    dom.cleanup()
+  }
+})
+
+test('Codex P3 R1 #2 & #3: executeBatchResume pins exact consented jobs/unknown counts and BatchConsentDialog discloses all mixed destinations', async () => {
+  const dom = setupJsdom()
+  const batch = makeBatchExtraction({ executionStatus: 'RUNNING' })
+  const jobA = makeJob({
+    id: JOB_1,
+    state: 'paused',
+    unknown: 1,
+    inputs: {
+      mode: 'batch',
+      batchId: BATCH_1,
+      projectId: PROJECT_ID,
+      schemaRevisionId: REV_1,
+      sourceRevisionId: SRC_REV_1,
+      sourceName: 'folio-01.pdf',
+      target: TARGET_A,
+    },
+  })
+  const jobBRunning = makeJob({
+    id: JOB_2,
+    documentId: DOC_2,
+    state: 'running',
+    unknown: 0,
+    inputs: {
+      mode: 'batch',
+      batchId: BATCH_1,
+      projectId: PROJECT_ID,
+      schemaRevisionId: REV_1,
+      sourceRevisionId: SRC_REV_2,
+      sourceName: 'folio-02.pdf',
+      target: TARGET_B,
+    },
+  })
+
+  // #2: While dialog is open for jobA (unknown: 1), jobB fails with unknown: 1 — confirming must ONLY resume jobA!
+  const wsAtOpen = makeWorkspace({
+    connections: [TARGET_A, TARGET_B],
+    roles: { extract: TARGET_A, chat: TARGET_A, schema: TARGET_A },
+    jobs: [jobA, jobBRunning],
+  })
+  const summaryAtOpen = buildBatchConsentSummary(
+    {
+      kind: 'resume',
+      projectContextId: PROJECT_ID,
+      schemaRevisionId: REV_1,
+      strategy: 'CATALOG',
+      sourceDocumentIds: [DOC_1, DOC_2],
+      batch,
+    },
+    wsAtOpen,
+  )
+  assert.deepEqual(summaryAtOpen.resumableJobIds, [JOB_1])
+  assert.equal(summaryAtOpen.resumableJobs.length, 1)
+
+  const wsAtConfirm = makeWorkspace({
+    connections: [TARGET_A, TARGET_B],
+    roles: { extract: TARGET_A, chat: TARGET_A, schema: TARGET_A },
+    jobs: [
+      jobA,
+      { ...jobBRunning, state: 'failed', unknown: 1 },
+    ],
+  })
+  const resumeCalls: unknown[] = []
+  const result = await executeBatchResume({
+    workspace: wsAtConfirm,
+    decision: {
+      batchId: BATCH_1,
+      confirmedUnknown: true,
+      switchToCurrentTarget: false,
+      consentedJobs: summaryAtOpen.resumableJobs,
+    },
+    callResume: async params => { resumeCalls.push(params) },
+  })
+  assert.deepEqual(result.resumed, [JOB_1])
+  assert.deepEqual(result.skippedChanged, [])
+  assert.equal(resumeCalls.length, 1)
+  assert.equal((resumeCalls[0] as { id: string }).id, JOB_1)
+
+  // #2b: If consented jobA acquires an ADDITIONAL unknown call while dialog was open (1 -> 2), refuse/skip it!
+  const wsIncreasedUnknown = makeWorkspace({
+    connections: [TARGET_A, TARGET_B],
+    roles: { extract: TARGET_A, chat: TARGET_A, schema: TARGET_A },
+    jobs: [{ ...jobA, unknown: 2 }],
+  })
+  resumeCalls.length = 0
+  const resultChanged = await executeBatchResume({
+    workspace: wsIncreasedUnknown,
+    decision: {
+      batchId: BATCH_1,
+      confirmedUnknown: true,
+      switchToCurrentTarget: false,
+      consentedJobs: summaryAtOpen.resumableJobs,
+    },
+    callResume: async params => { resumeCalls.push(params) },
+  })
+  assert.deepEqual(resultChanged.resumed, [])
+  assert.deepEqual(resultChanged.skippedChanged, ['folio-01.pdf'])
+  assert.equal(resumeCalls.length, 0)
+
+  // #3: Mixed-target batch resume discloses EVERY distinct provider/model/baseUrl in BatchConsentDialog!
+  const wsMixed = makeWorkspace({
+    connections: [TARGET_A, TARGET_B],
+    roles: { extract: TARGET_A, chat: TARGET_A, schema: TARGET_A },
+    jobs: [jobA, { ...jobBRunning, state: 'paused', unknown: 0 }],
+  })
+  const mixedSummary = buildBatchConsentSummary(
+    {
+      kind: 'resume',
+      projectContextId: PROJECT_ID,
+      schemaRevisionId: REV_1,
+      strategy: 'CATALOG',
+      sourceDocumentIds: [DOC_1, DOC_2],
+      batch,
+    },
+    wsMixed,
+  )
+  assert.equal(mixedSummary.destinations.length, 2)
+
+  const root = createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: wsMixed,
+              busy: '',
+              work: async () => true,
+              connect: () => {},
+              refresh: () => {},
+            },
+          },
+          React.createElement(BatchConsentDialog, {
+            summary: mixedSummary,
+            currentTarget: TARGET_A,
+            onResolve: () => {},
+          }),
+        ),
+      )
+    })
+    await flushTicks(2)
+    const text = dom.container.textContent ?? ''
+    assert.match(text, /gpt-5-mini/)
+    assert.match(text, /https:\/\/api\.openai\.com\/v1/)
+    assert.match(text, /llama-3\.3-70b/)
+    assert.match(text, /https:\/\/alt\.example\.test\/v1/)
+  } finally {
+    await act(async () => { root.unmount() })
+    dom.cleanup()
+  }
+})
+
+test('Codex P3 R1 #6: Project-level Run extraction enforces 50-document batch limit and labels first 50 pending PDFs', async () => {
+  const dom = setupJsdom()
+  const sources55 = Array.from({ length: 55 }, (_, i) => ({
+    id: `33333333-3333-4333-8333-${String(i + 1).padStart(12, '0')}`,
+    documentId: `22222222-2222-4222-8222-${String(i + 1).padStart(12, '0')}`,
+    name: `doc-${String(i + 1).padStart(2, '0')}.pdf`,
+    createdAt: '2026-12-14T08:00:00.000Z',
+    pageCount: 2,
+    info: { pages: 2, ocr: null, incompletePages: [], layout: 'single' as const },
+  }))
+  assert.equal(sliceBatchRunSources(sources55).length, 50)
+
+  const ws55 = makeWorkspace({
+    sources: sources55,
+    projectSources: sources55.map(s => ({ ...s, projectId: PROJECT_ID })),
+    jobs: [],
+    projects: [
+      {
+        id: PROJECT_ID,
+        name: 'Large Archive',
+        createdAt: '2026-12-10T08:00:00.000Z',
+        sourceDocumentCount: 55,
+        pinned: false,
+        pinnedAt: null,
+        summary: {
+          sourceDocumentCount: 55,
+          schemaRevisionCount: 1,
+          schemaStabilised: true,
+          currentSchemaRevisionId: REV_1,
+          extractedSourceDocumentCount: 0,
+          reviewedSourceDocumentCount: 0,
+          runningBatchCount: 0,
+          lastActivityAt: '2026-12-16T09:00:00.000Z',
+        },
+      },
+    ],
+  })
+
+  const submittedBatches: Array<{ schemaRevisionId: string; sourceRevisionIds: readonly string[] }> = []
+  const root = createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: ws55,
+              busy: '',
+              work: async () => true,
+              connect: () => {},
+              refresh: () => {},
+            },
+          },
+          React.createElement(Project, {
+            data: ws55,
+            projectId: PROJECT_ID,
+            activeDocumentId: null,
+            runs: null,
+            openDocument: () => {},
+            onRunBatch: async (schemaRevisionId, sourceRevisionIds) => {
+              submittedBatches.push({ schemaRevisionId, sourceRevisionIds })
+            },
+            onHome: () => {},
+            onImport: () => {},
+            onReprocess: () => {},
+          }),
+        ),
+      )
+    })
+    await flushTicks(4)
+    const runBtn = Array.from(dom.container.querySelectorAll('button')).find(
+      b => /Run on first 50 pending PDFs/.test(b.textContent ?? ''),
+    )
+    assert.ok(runBtn, 'Status view should clearly indicate capping at first 50 pending PDFs')
+    await act(async () => {
+      runBtn.click()
+    })
+    await flushTicks(2)
+    assert.equal(submittedBatches.length, 1)
+    assert.equal(submittedBatches[0]!.sourceRevisionIds.length, 50)
+  } finally {
+    await act(async () => { root.unmount() })
+    dom.cleanup()
+  }
+})
+
+test('Codex P3 R1 #8 & #9: queueTicketsInChunks and listSourceIngestionsChunked split >50 PDFs cleanly into <=50 batches', async () => {
+  const tickets = Array.from({ length: 105 }, (_, i) => ({ ticket: i + 1, name: `scan-${i + 1}.pdf` }))
+  const enqueueSizes: number[] = []
+  const chunkNotifications: number[] = []
+  const queued = await queueTicketsInChunks({
+    projectId: PROJECT_ID,
+    ocr: false,
+    ocrModel: 'surya',
+    layout: 'spread',
+    files: tickets,
+    enqueue: async params => {
+      assert.ok(params.files.length <= 50)
+      enqueueSizes.push(params.files.length)
+      const workflowIds = params.files.map(f => `wf-${f.ticket}`)
+      const ingestions: SourceIngestion[] = params.files.map(f => ({
+        workflowId: `wf-${f.ticket}`,
+        projectContextId: PROJECT_ID,
+        name: `scan-${f.ticket}.pdf`,
+        layout: 'spreads',
+        status: 'queued',
+        createdAt: '2026-12-16T12:00:00.000Z',
+      }))
+      return { ingestions, workflowIds }
+    },
+    onChunkQueued: part => chunkNotifications.push(part.workflowIds.length),
+  })
+  assert.deepEqual(enqueueSizes, [50, 50, 5])
+  assert.deepEqual(chunkNotifications, [50, 50, 5])
+  assert.equal(queued.workflowIds.length, 105)
+  assert.equal(queued.ingestions.length, 105)
+
+  const listSizes: number[] = []
+  const listed = await listSourceIngestionsChunked({
+    projectId: PROJECT_ID,
+    workflowIds: queued.workflowIds,
+    list: async params => {
+      const ids = params.workflowIds ?? []
+      assert.ok(ids.length <= 50)
+      listSizes.push(ids.length)
+      return {
+        ingestions: ids.map(id => ({
+          workflowId: id,
+          projectContextId: PROJECT_ID,
+          name: `${id}.pdf`,
+          layout: 'spreads' as const,
+          status: 'parsing' as const,
+          createdAt: '2026-12-16T12:00:00.000Z',
+        })),
+        absent: [],
+      }
+    },
+  })
+  assert.deepEqual(listSizes, [50, 50, 5])
+  assert.equal(listed.ingestions.length, 105)
+})
+
+test('Codex P3 R1 #11: opening a template-B batch member syncs selectedSchemaId so B stays live/editable instead of read-only under A', () => {
+  const jobA = makeJob({
+    id: JOB_1,
+    documentId: DOC_1,
+    extractionSchemaId: SCHEMA_ID,
+    inputs: { ...makeJob().inputs, schemaRevisionId: REV_1, sourceRevisionId: SRC_REV_1 },
+  })
+  const jobB = makeJob({
+    id: JOB_2,
+    documentId: DOC_1,
+    extractionSchemaId: SCHEMA_2_ID,
+    inputs: { ...makeJob().inputs, schemaRevisionId: REV_2, sourceRevisionId: SRC_REV_1, batchId: BATCH_2 },
+  })
+  const schemas = [
+    { id: REV_1, extractionSchemaId: SCHEMA_ID },
+    { id: REV_2, extractionSchemaId: SCHEMA_2_ID },
+  ]
+  const resolvedSchema = resolveSchemaIdForExtraction(JOB_2, [jobB, jobA], schemas)
+  assert.equal(resolvedSchema, SCHEMA_2_ID)
+
+  // Before syncing (template A active): latestJob resolves to A (making B read-only!).
+  const latestUnderA = resolveLatestDocumentJob({
+    jobs: [jobB, jobA],
+    documentId: DOC_1,
+    selectedSchemaId: SCHEMA_ID,
+    schemas,
+    currentSourceRevisionId: SRC_REV_1,
+  })
+  assert.equal(latestUnderA?.id, JOB_1)
+
+  // After syncing selectedSchemaId to resolvedSchema (B): latestJob resolves to B so B is live/editable!
+  const latestUnderB = resolveLatestDocumentJob({
+    jobs: [jobB, jobA],
+    documentId: DOC_1,
+    selectedSchemaId: resolvedSchema,
+    schemas,
+    currentSourceRevisionId: SRC_REV_1,
+  })
+  assert.equal(latestUnderB?.id, JOB_2)
+})
+
+test('Codex P3 R1 #16: cancelling native Project Export save dialog dismisses cleanly without showing missing-reviews message', async () => {
+  const dom = setupJsdom()
+  setDefaultDurableApiForbidden(true)
+  setDefaultBatchApiForbidden(true)
+
+  const ws = makeWorkspace()
+  const batch1 = makeBatchExtraction()
+  const invoke = async <T,>(method: string, params: object = {}): Promise<T> => {
+    if (method === 'listProjectExtractions') return makeProjectExtractions([batch1]) as T
+    if (method === 'listExtractionSchemas') return (ws.extractionSchemas ?? []) as T
+    if (method === 'getSchemaRevision') return makeSchemaRevision() as T
+    if (method === 'durableRead') return makeDurableHead((params as { id: string }).id, 'folio-01.pdf') as T
+    if (method === 'durablePage') return makeDurablePage((params as { id: string }).id, 'Florentine Charter 1') as T
+    if (method === 'saveExport') return false as T // User clicked Cancel in OS file save dialog!
+    throw new Error(`unexpected_ipc:${method}`)
+  }
+  const durableApi = createDesktopDurableApi(invoke, { getWorkspace: () => ws })
+  const batchApi = createDesktopBatchApi(invoke, { getWorkspace: () => ws, getDurableApi: () => durableApi })
+
+  let dismissed = 0
+  const root = createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          DurableApiProvider,
+          { api: durableApi },
+          React.createElement(
+            BatchApiProvider,
+            { api: batchApi },
+            React.createElement(ProjectExportDialog, {
+              projectContextId: PROJECT_ID,
+              currentSchemaRevisionId: REV_1,
+              documents: [{ id: DOC_1, name: 'folio-01.pdf' }],
+              name: 'Florence Ledgers',
+              onDismiss: () => { dismissed += 1 },
+            }),
+          ),
+        ),
+      )
+    })
+    await flushTicks(6)
+    const exportBtn = Array.from(dom.win.document.querySelectorAll('button')).find(
+      b => /CSV/i.test(b.textContent ?? '') && !/Cancel|Close|Dismiss/i.test(b.textContent ?? ''),
+    )
+    assert.ok(exportBtn, 'ProjectExportDialog should render CSV export button')
+    await act(async () => {
+      exportBtn.click()
+    })
+    await flushTicks(6)
+    assert.equal(dismissed, 1, 'Cancelling native save dialog should dismiss ProjectExportDialog cleanly')
+    assert.doesNotMatch(
+      dom.container.textContent ?? '',
+      /No document has reviewed results/i,
+      'Cancelled native save dialog must never report missing reviews',
+    )
+  } finally {
+    await act(async () => { root.unmount() })
+    setDefaultDurableApiForbidden(false)
+    setDefaultBatchApiForbidden(false)
+    dom.cleanup()
+  }
 })

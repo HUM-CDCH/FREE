@@ -152,7 +152,7 @@ export type BatchApi = {
     choices?: ExportChoices,
     signal?: AbortSignal,
     durableApi?: Pick<DurableApi, 'readHead' | 'readValues'>,
-  ) => Promise<boolean>
+  ) => Promise<boolean | 'cancelled'>
   exportBatchCompare: (options: BatchCompareExportOptions) => Promise<void>
   /** Optional schema persistence override for BatchPreparation's embedded template editor (Desktop IPC). */
   createSchemaPersistence?: (

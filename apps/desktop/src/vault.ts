@@ -73,7 +73,7 @@ export function access(
       for (const n of readdirSync(profile)) {
         if (n === 'archive.lock' || n === 'archive.sqlite') continue
         const path = join(profile, n)
-        if (!['pdfs','runs','staging'].includes(n) || !lstatSync(path).isDirectory() || readdirSync(path).length)
+        if (!['pdfs','runs','staging','ingestions'].includes(n) || !lstatSync(path).isDirectory() || readdirSync(path).length)
           throw Error('invalid_archive')
       }
     }

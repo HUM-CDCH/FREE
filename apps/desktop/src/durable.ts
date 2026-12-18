@@ -218,7 +218,15 @@ export class DurableStore {
 
   private projectFeedbackVersion(projectId: string): number {
     return Number(
-      this.q.db.prepare('SELECT coalesce(max(revision),0) AS n FROM correction WHERE project=?').get(projectId)!.n,
+      this.q.db
+        .prepare(
+          `SELECT max(
+            coalesce((SELECT max(revision) FROM correction WHERE project=?), 0),
+            coalesce((SELECT max(f.revision) FROM finalization f JOIN job j ON j.id=f.job WHERE j.project=?), 0),
+            coalesce((SELECT max(rl.revision) FROM review_limit rl JOIN job j ON j.id=rl.job WHERE j.project=?), 0)
+          ) AS n`,
+        )
+        .get(projectId, projectId, projectId)!.n,
     )
   }
 

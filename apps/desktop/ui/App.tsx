@@ -5,7 +5,7 @@ import type { ParsedDocument, ParsedEvidenceAnchor } from 'extraction/parsed-doc
 import type { SavedSchemaDefinition } from 'extraction/schema'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords'
 import type { BatchExtraction } from '../../studio/shared/batchExtraction.contract'
-import type { SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
+import { MAX_NAMED_INGESTIONS, type SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
 import type { BatchActionConfirmation } from '../../studio/src/batchApi'
 import { BatchApiProvider } from '../../studio/src/BatchApiProvider'
 import { ChatStep } from '../../studio/src/ChatStep'
@@ -749,23 +749,191 @@ export type BatchConsentResolution = {
   switchToCurrentTarget: boolean
 }
 
+export type ConsentedResumeJob = {
+  jobId: string
+  unknownCount: number
+  target: Target
+  sourceName: string
+}
+
+export type BatchConsentDestination = {
+  target: Target
+  count: number
+  isCurrent: boolean
+  recoverable: boolean
+}
+
+export type BatchResumeDecision = {
+  batchId: string
+  confirmedUnknown: boolean
+  switchToCurrentTarget: boolean
+  consentedJobs: readonly ConsentedResumeJob[]
+}
+
 export type BatchConsentSummary = {
   kind: BatchActionConfirmation['kind']
   title: string
   confirmLabel: string
   target: Target | undefined
+  destinations: BatchConsentDestination[]
   templateLabel: string
   names: string[]
   totalUnknown: number
   mismatchedCount: number
   unrecoverableOriginalCount: number
   resumableJobIds: string[]
+  resumableJobs: ConsentedResumeJob[]
   batchId: string | null
 }
 
 /**
+ * Resolves the extraction template (`extractionSchemaId`) that owns a specific extraction job
+ * so opening a batch member syncs the active template instead of rendering read-only against
+ * a different selected template.
+ */
+export function resolveSchemaIdForExtraction(
+  extractionId: string | null | undefined,
+  jobs: readonly DesktopJobSummary[],
+  schemas: readonly DesktopSchemaRecord[],
+): string | null {
+  if (!extractionId) return null
+  const matchedJob = jobs.find(j => j.id === extractionId)
+  if (!matchedJob) return null
+  if (matchedJob.extractionSchemaId) return matchedJob.extractionSchemaId
+  return schemas.find(s => s.id === matchedJob.inputs.schemaRevisionId)?.extractionSchemaId ?? null
+}
+
+/**
+ * Submits multi-PDF ingestion tickets in chunks of `<= MAX_NAMED_INGESTIONS` (50) so selecting
+ * or dropping 51–256 PDFs queues every file instead of failing Rust's 50-file IPC cap.
+ */
+export async function queueTicketsInChunks(options: {
+  projectId: string
+  ocr: boolean
+  ocrModel: OcrModel
+  layout: SourceLayoutOption
+  files: readonly Ticket[]
+  chunkSize?: number
+  enqueue?: typeof queueSourceIngestions
+  onChunkQueued?: (queued: { ingestions: SourceIngestion[]; workflowIds: string[] }) => void
+}): Promise<{ ingestions: SourceIngestion[]; workflowIds: string[] }> {
+  const {
+    projectId,
+    ocr,
+    ocrModel,
+    layout,
+    files,
+    chunkSize = MAX_NAMED_INGESTIONS,
+    enqueue = queueSourceIngestions,
+    onChunkQueued,
+  } = options
+  const allIngestions: SourceIngestion[] = []
+  const allWorkflowIds: string[] = []
+  const limit = Math.max(1, Math.floor(chunkSize))
+  for (let offset = 0; offset < files.length; offset += limit) {
+    const slice = files.slice(offset, offset + limit)
+    const queued = await enqueue({
+      projectId,
+      ocr,
+      ocrModel,
+      files: slice.map(({ ticket }) => ({ ticket, layout })),
+    })
+    allIngestions.push(...queued.ingestions)
+    allWorkflowIds.push(...queued.workflowIds)
+    onChunkQueued?.(queued)
+  }
+  return { ingestions: allIngestions, workflowIds: allWorkflowIds }
+}
+
+/**
+ * Lists project source ingestions while chunking explicit `workflowIds` to `<= MAX_NAMED_INGESTIONS` (50)
+ * so >50 concurrent imports never breach sidecar `listSourceIngestions` validation.
+ */
+export async function listSourceIngestionsChunked(options: {
+  projectId: string
+  workflowIds: readonly string[]
+  chunkSize?: number
+  list?: (params: { projectId: string; workflowIds?: string[] }) => Promise<{ ingestions: SourceIngestion[]; absent: string[] }>
+}): Promise<{ ingestions: SourceIngestion[]; absent: string[] }> {
+  const {
+    projectId,
+    workflowIds,
+    chunkSize = MAX_NAMED_INGESTIONS,
+    list = params => call<{ ingestions: SourceIngestion[]; absent: string[] }>('listSourceIngestions', params),
+  } = options
+  if (workflowIds.length === 0) {
+    return list({ projectId })
+  }
+  const limit = Math.max(1, Math.floor(chunkSize))
+  if (workflowIds.length <= limit) {
+    return list({ projectId, workflowIds: [...workflowIds] })
+  }
+  const byId = new Map<string, SourceIngestion>()
+  const absent = new Set<string>()
+  for (let offset = 0; offset < workflowIds.length; offset += limit) {
+    const slice = workflowIds.slice(offset, offset + limit)
+    const part = await list({ projectId, workflowIds: slice })
+    for (const row of part.ingestions) {
+      byId.set(row.workflowId, row)
+    }
+    for (const id of part.absent) {
+      absent.add(id)
+    }
+  }
+  for (const id of byId.keys()) {
+    absent.delete(id)
+  }
+  return { ingestions: [...byId.values()], absent: [...absent] }
+}
+
+/**
+ * Executes batch resume strictly over the exact job snapshot the researcher consented to,
+ * refusing any job whose unknown-outcome request count increased or whose target changed
+ * while the confirmation dialog was open.
+ */
+export async function executeBatchResume(options: {
+  workspace: DesktopWorkspaceState
+  decision: BatchResumeDecision
+  callResume: (params: ReturnType<typeof buildResumeConsentParams>) => Promise<unknown>
+}): Promise<{ resumed: string[]; skippedChanged: string[] }> {
+  const { workspace, decision, callResume } = options
+  const currentTarget = destination(workspace, 'extract')
+  const resumed: string[] = []
+  const skippedChanged: string[] = []
+  for (const spec of decision.consentedJobs) {
+    const liveJob = workspace.jobs.find(j => j.id === spec.jobId)
+    if (!liveJob || !jobControls(liveJob).canResume) continue
+    if (liveJob.unknown > spec.unknownCount || !sameTarget(liveJob.inputs.target, spec.target)) {
+      skippedChanged.push(spec.sourceName)
+      continue
+    }
+    const targetMismatch = !sameTarget(currentTarget, spec.target)
+    let replacementTarget: Target | undefined
+    if (decision.switchToCurrentTarget && targetMismatch) {
+      if (!currentTarget) {
+        skippedChanged.push(spec.sourceName)
+        continue
+      }
+      replacementTarget = currentTarget
+    } else if (!decision.switchToCurrentTarget && targetMismatch) {
+      const originalActive = workspace.connections.some(
+        t => t.credential !== 'forgotten' && !workspace.sessionMissing.includes(t.id) && sameTarget(t, spec.target),
+      )
+      if (!originalActive) {
+        skippedChanged.push(spec.sourceName)
+        continue
+      }
+    }
+    const confirmedUnknownCount = decision.confirmedUnknown ? spec.unknownCount : 0
+    await callResume(buildResumeConsentParams(spec.jobId, confirmedUnknownCount, replacementTarget))
+    resumed.push(spec.jobId)
+  }
+  return { resumed, skippedChanged }
+}
+
+/**
  * Builds the single batch-level consent summary for opening, re-running, or resuming a batch,
- * aggregating unknown-outcome call counts and target-mismatch checks across every affected member.
+ * aggregating unknown-outcome call counts, exact consented job specs, and every distinct destination.
  */
 export function buildBatchConsentSummary(
   action: BatchActionConfirmation,
@@ -802,23 +970,46 @@ export function buildBatchConsentSummary(
     const resumable = workspace.jobs.filter(j => memberIds.has(j.id) && jobControls(j).canResume)
     const totalUnknown = resumable.reduce((sum, j) => sum + j.unknown, 0)
     const mismatched = resumable.filter(j => !sameTarget(currentTarget, j.inputs.target))
-    const unrecoverableOriginalCount = mismatched.filter(j =>
-      !workspace.connections.some(
-        t => t.credential !== 'forgotten' && !workspace.sessionMissing.includes(t.id) && sameTarget(t, j.inputs.target),
-      ),
-    ).length
+    const isRecoverable = (jobTarget: Target) =>
+      sameTarget(currentTarget, jobTarget)
+      || workspace.connections.some(
+        t => t.credential !== 'forgotten' && !workspace.sessionMissing.includes(t.id) && sameTarget(t, jobTarget),
+      )
+    const unrecoverableOriginalCount = mismatched.filter(j => !isRecoverable(j.inputs.target)).length
+    const destinations: BatchConsentDestination[] = []
+    for (const j of resumable) {
+      const existing = destinations.find(entry => sameTarget(entry.target, j.inputs.target))
+      if (existing) {
+        existing.count += 1
+      } else {
+        destinations.push({
+          target: { ...j.inputs.target },
+          count: 1,
+          isCurrent: sameTarget(currentTarget, j.inputs.target),
+          recoverable: isRecoverable(j.inputs.target),
+        })
+      }
+    }
+    const resumableJobs: ConsentedResumeJob[] = resumable.map(j => ({
+      jobId: j.id,
+      unknownCount: j.unknown,
+      target: { ...j.inputs.target },
+      sourceName: j.inputs.sourceName,
+    }))
     const names = resumable.map(j => j.inputs.sourceName)
     return {
       kind: 'resume',
       title: 'Confirm batch resume',
       confirmLabel: `Resume ${resumable.length} ${resumable.length === 1 ? 'document' : 'documents'}`,
       target: resumable[0]?.inputs.target ?? currentTarget,
+      destinations,
       templateLabel,
       names,
       totalUnknown,
       mismatchedCount: mismatched.length,
       unrecoverableOriginalCount,
       resumableJobIds: resumable.map(j => j.id),
+      resumableJobs,
       batchId: action.batch.batchExtractionId,
     }
   }
@@ -831,12 +1022,16 @@ export function buildBatchConsentSummary(
       ? `Run ${names.length} ${names.length === 1 ? 'document' : 'documents'} again`
       : `Extract ${names.length} ${names.length === 1 ? 'document' : 'documents'}`,
     target: currentTarget,
+    destinations: currentTarget
+      ? [{ target: { ...currentTarget }, count: names.length, isCurrent: true, recoverable: true }]
+      : [],
     templateLabel,
     names,
     totalUnknown: 0,
     mismatchedCount: 0,
     unrecoverableOriginalCount: 0,
     resumableJobIds: [],
+    resumableJobs: [],
     batchId: action.batch?.batchExtractionId ?? null,
   }
 }
@@ -852,8 +1047,10 @@ export function BatchConsentDialog({
 }) {
   const [confirmedUnknown, setConfirmedUnknown] = useState(false)
   const [switchToCurrentTarget, setSwitchToCurrentTarget] = useState(false)
+  const showMixedDestinations =
+    summary.kind === 'resume' && !switchToCurrentTarget && summary.destinations.length > 1
   const target = switchToCurrentTarget && currentTarget ? currentTarget : summary.target
-  const targetMissing = !target
+  const targetMissing = !showMixedDestinations && !target
   const resumeTargetBlocked =
     summary.kind === 'resume'
     && ((summary.unrecoverableOriginalCount > 0 && !switchToCurrentTarget) || (switchToCurrentTarget && !currentTarget))
@@ -863,6 +1060,18 @@ export function BatchConsentDialog({
     && (summary.kind !== 'resume' || summary.resumableJobIds.length > 0)
   const shownNames = summary.names.slice(0, 8)
   const remainingCount = summary.names.length - shownNames.length
+  const destinationDetails: readonly (readonly [string, string])[] = showMixedDestinations
+    ? summary.destinations.map((dest, index) => [
+        `Destination ${index + 1} (${dest.count} ${dest.count === 1 ? 'doc' : 'docs'})`,
+        `${providers[dest.target.provider]} · ${dest.target.model} · ${dest.target.baseUrl}${dest.recoverable ? '' : ' (removed)'}`,
+      ] as const)
+    : target
+      ? [
+          ['Provider', providers[target.provider]] as const,
+          ['Model', target.model] as const,
+          ['Destination', target.baseUrl] as const,
+        ]
+      : []
 
   return (
     <Dialog
@@ -889,13 +1098,7 @@ export function BatchConsentDialog({
         title="Extraction model"
         detail={[
           ['Template', summary.templateLabel],
-          ...(target
-            ? [
-                ['Provider', providers[target.provider]] as const,
-                ['Model', target.model] as const,
-                ['Destination', target.baseUrl] as const,
-              ]
-            : []),
+          ...destinationDetails,
         ]}
         error={
           targetMissing
@@ -1295,6 +1498,21 @@ function Board({
       setPendingCreatedSchemaId(null)
     }
   }, [data.extractionSchemas])
+  const routeExtractionForSync = route.kind === 'document'
+    ? (route.extractionId ?? (route.compare?.mode === 'runs' ? (route.compare.targetExtractionId ?? route.compare.baselineExtractionId) : null))
+    : null
+  const lastSyncedExtractionRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!routeExtractionForSync) {
+      lastSyncedExtractionRef.current = null
+      return
+    }
+    if (lastSyncedExtractionRef.current === routeExtractionForSync) return
+    const ownerSchemaId = resolveSchemaIdForExtraction(routeExtractionForSync, jobs, schemas)
+    if (!ownerSchemaId) return
+    lastSyncedExtractionRef.current = routeExtractionForSync
+    selectSchema(ownerSchemaId)
+  }, [routeExtractionForSync, jobs, schemas, selectSchema])
   const handleSchemaDeleted = useCallback((deletedId: string) => {
     setDeletedSchemaIds(current => {
       const next = new Set(current)
@@ -1373,22 +1591,25 @@ function Board({
   const [ingestionPollTick, setIngestionPollTick] = useState(0)
   const trackedWorkflowIdsRef = useRef<Set<string>>(new Set())
   const reconciledIngestionIdsRef = useRef<Set<string>>(new Set())
+  const hadLiveIngestionsRef = useRef(false)
   useEffect(() => {
     trackedWorkflowIdsRef.current = new Set()
     reconciledIngestionIdsRef.current = new Set()
+    hadLiveIngestionsRef.current = false
     setIngestions([])
   }, [projectId])
   useEffect(() => {
     let alive = true
     let timer: ReturnType<typeof setTimeout> | undefined
+    let consecutiveErrors = 0
     const poll = async () => {
+      let shouldContinue = false
+      let delayMs = 1500
       try {
         const workflowIds = [...trackedWorkflowIdsRef.current]
-        const listing = await call<{ ingestions: SourceIngestion[]; absent: string[] }>('listSourceIngestions', {
-          projectId,
-          ...(workflowIds.length > 0 ? { workflowIds } : {}),
-        })
+        const listing = await listSourceIngestionsChunked({ projectId, workflowIds })
         if (!alive) return
+        consecutiveErrors = 0
         setIngestions(listing.ingestions)
         let sawNewSuccess = false
         const stillLive = new Set<string>()
@@ -1401,12 +1622,18 @@ function Board({
           }
         }
         trackedWorkflowIdsRef.current = stillLive
+        hadLiveIngestionsRef.current = stillLive.size > 0
         if (sawNewSuccess) refresh?.()
-        if (stillLive.size > 0) {
-          timer = setTimeout(() => { void poll() }, 1500)
-        }
+        shouldContinue = stillLive.size > 0
       } catch {
-        // Ignore transient read errors while the sidecar restarts or drains.
+        // Keep polling with capped backoff on transient errors while ingestions remain in flight.
+        consecutiveErrors += 1
+        delayMs = Math.min(1500 * (2 ** Math.min(consecutiveErrors - 1, 3)), 10_000)
+        shouldContinue = trackedWorkflowIdsRef.current.size > 0 || hadLiveIngestionsRef.current
+      } finally {
+        if (alive && shouldContinue) {
+          timer = setTimeout(() => { void poll() }, delayMs)
+        }
       }
     }
     void poll()
@@ -1619,20 +1846,27 @@ function Board({
       const picked = files ?? await pickPdfs()
       if (!picked.length) return
       await call('weights', { ocr, ocrModel })
-      const queued = await queueSourceIngestions({
-        projectId,
-        ocr,
-        ocrModel,
-        files: picked.map(({ ticket }) => ({ ticket, layout })),
-      })
-      for (const workflowId of queued.workflowIds) {
-        trackedWorkflowIdsRef.current.add(workflowId)
+      try {
+        await queueTicketsInChunks({
+          projectId,
+          ocr,
+          ocrModel,
+          layout,
+          files: picked,
+          onChunkQueued: queued => {
+            for (const workflowId of queued.workflowIds) {
+              trackedWorkflowIdsRef.current.add(workflowId)
+            }
+            hadLiveIngestionsRef.current = true
+            setIngestions(current => {
+              const incoming = new Set(queued.ingestions.map(item => item.workflowId))
+              return [...queued.ingestions, ...current.filter(item => !incoming.has(item.workflowId))]
+            })
+          },
+        })
+      } finally {
+        setIngestionPollTick(tick => tick + 1)
       }
-      setIngestions(current => {
-        const incoming = new Set(queued.ingestions.map(item => item.workflowId))
-        return [...queued.ingestions, ...current.filter(item => !incoming.has(item.workflowId))]
-      })
-      setIngestionPollTick(tick => tick + 1)
       return picked.length === 1 ? 'PDF queued for import.' : `${picked.length} PDFs queued for import.`
     })
   }
@@ -1836,6 +2070,12 @@ function Board({
       resource={routeProjectResource(route)}
       onNavigate={(next, replace) => {
         if (next.kind === 'document') {
+          const targetExtractionId = next.extractionId ?? (next.compare?.mode === 'runs' ? (next.compare.targetExtractionId ?? next.compare.baselineExtractionId) : undefined)
+          const ownerSchemaId = resolveSchemaIdForExtraction(targetExtractionId, jobs, schemas)
+          if (ownerSchemaId) {
+            lastSyncedExtractionRef.current = targetExtractionId ?? null
+            selectSchema(ownerSchemaId)
+          }
           const nextPanel: InspectorView = next.compare ? 'compare' : next.extractionId ? 'results' : 'chat'
           setPanel(nextPanel)
           setRailOpen(true)
@@ -2035,11 +2275,7 @@ export default function App() {
   useEffect(() => () => {
     batchConsentResolveRef.current?.({ confirmed: false, confirmedUnknown: false, switchToCurrentTarget: false })
   }, [])
-  const lastBatchResumeDecisionRef = useRef<{
-    batchId: string
-    confirmedUnknown: boolean
-    switchToCurrentTarget: boolean
-  } | null>(null)
+  const lastBatchResumeDecisionRef = useRef<BatchResumeDecision | null>(null)
   const reprocessDefaultsRef = useRef<{ ocr: boolean; ocrModel?: OcrModel }>({ ocr: false })
   const [wizardOpen, setWizardOpen] = useState(false)
   const [wizardDismissed, setWizardDismissed] = useState(false)
@@ -2199,6 +2435,7 @@ export default function App() {
         batchId: summary.batchId,
         confirmedUnknown: resolution.confirmedUnknown,
         switchToCurrentTarget: resolution.switchToCurrentTarget,
+        consentedJobs: summary.resumableJobs,
       }
     }
     return resolution.confirmed
@@ -2346,25 +2583,22 @@ export default function App() {
   const handleResumeBatch = async (batch: BatchExtraction) => {
     const ws = dataRef.current
     if (!ws) return
-    const currentTarget = destination(ws, 'extract')
     const decision =
       lastBatchResumeDecisionRef.current?.batchId === batch.batchExtractionId
         ? lastBatchResumeDecisionRef.current
-        : { confirmedUnknown: false, switchToCurrentTarget: false }
+        : null
     lastBatchResumeDecisionRef.current = null
-    const memberIds = new Set(batch.members.map(m => m.extractionId))
-    const resumable = ws.jobs.filter(j => memberIds.has(j.id) && jobControls(j).canResume)
+    if (!decision) return
     try {
-      for (const memberJob of resumable) {
-        const targetMismatch = !sameTarget(currentTarget, memberJob.inputs.target)
-        const replacementTarget = decision.switchToCurrentTarget && targetMismatch && currentTarget
-          ? currentTarget
-          : undefined
-        await call('resume', buildResumeConsentParams(
-          memberJob.id,
-          decision.confirmedUnknown ? memberJob.unknown : 0,
-          replacementTarget,
-        ))
+      const { skippedChanged } = await executeBatchResume({
+        workspace: ws,
+        decision,
+        callResume: params => call('resume', params),
+      })
+      if (skippedChanged.length > 0) {
+        setError(
+          `Skipped ${skippedChanged.join(', ')} because its status or connection changed while confirming. Review and resume explicitly.`,
+        )
       }
     } finally {
       refresh()

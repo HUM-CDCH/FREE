@@ -1438,8 +1438,8 @@ function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
     modified = true
   }
   if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_ingestion'").get()) {
-    // Host filesystem paths must never leave the machine inside a portable backup archive.
-    if (db.prepare("UPDATE source_ingestion SET sourcePath='' WHERE sourcePath<>''").run().changes > 0) {
+    // Host filesystem paths and non-backed-up staged hashes must never leave the machine inside a backup archive.
+    if (db.prepare("UPDATE source_ingestion SET sourcePath='', sha256='' WHERE sourcePath<>'' OR sha256<>''").run().changes > 0) {
       modified = true
     }
   }
@@ -1719,7 +1719,7 @@ function preflightMigrate(db: DatabaseSync) {
     const database = lstatSync(path)
     if (!database.isFile() || database.nlink !== 1) invalid()
     // A missing database beside old files is not a new profile. Reconcile would delete them.
-    const directories = ['pdfs', 'runs', 'staging']
+    const directories = ['pdfs', 'runs', 'staging', 'ingestions']
     if (!initialized && readdirSync(root).some(name =>
       name !== basename(path) && name !== 'archive.lock' && !directories.includes(name))) invalid()
     for (const name of directories) {
@@ -2047,9 +2047,11 @@ function upgradeToV6(db: DatabaseSync, now: string): void {
     const groups = new Map<string, Group>()
     const jobRows = db.prepare(`
       SELECT j.id AS extractionId, j.project AS projectId, j.source AS sourceRevisionId,
-             j.createdAt AS createdAt, r.documentId AS sourceDocumentId, s.inputs AS rawInputs
+             j.createdAt AS createdAt, r.documentId AS sourceDocumentId,
+             coalesce(s1.inputs, sc.inputs) AS rawInputs
       FROM job j
-      JOIN selection s ON s.job=j.id AND s.id=j.selection
+      LEFT JOIN selection s1 ON s1.job=j.id AND s1.ordinal=1
+      JOIN selection sc ON sc.job=j.id AND sc.id=j.selection
       LEFT JOIN source_revision r ON r.id=j.source
       ORDER BY j.rowid ASC
     `).all()
@@ -2423,7 +2425,7 @@ function install(source: string, destination: string, live?: DatabaseSync) {
         if (hasConnections && db.prepare('SELECT 1 FROM connection UNION ALL SELECT 1 FROM assignment').get()) invalid()
         if (
           db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_ingestion'").get() &&
-          db.prepare("SELECT 1 FROM source_ingestion WHERE sourcePath<>'' LIMIT 1").get()
+          db.prepare("SELECT 1 FROM source_ingestion WHERE sourcePath<>'' OR sha256<>'' LIMIT 1").get()
         ) {
           invalid()
         }

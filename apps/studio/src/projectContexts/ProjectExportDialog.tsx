@@ -4,7 +4,7 @@ import type { SchemaNode } from 'extraction/schema'
 import { useBatchApi } from '../batchApi'
 import { useDurableApi } from '../durableApi'
 import ExtractionResultExportControl from '../ExtractionResultExportControl'
-import { exportProjectResults } from './projectExport'
+import { exportProjectResultsOutcome } from './projectExport'
 
 /**
  * The project's export (ADR 0041): every reviewed document's results on the Current Template Revision, in one file,
@@ -38,7 +38,7 @@ export default function ProjectExportDialog({ projectContextId, currentSchemaRev
   const run = async (format: ExportFormat, choices: ExportChoices) => {
     setState({ status: 'exporting' })
     try {
-      const started = await exportProjectResults(
+      const outcome = await exportProjectResultsOutcome(
         projectContextId,
         { summary: { currentSchemaRevisionId }, documents },
         name,
@@ -46,7 +46,12 @@ export default function ProjectExportDialog({ projectContextId, currentSchemaRev
         choices,
         { batchApi, durableApi },
       )
-      setState(started ? { status: 'done', message: durableApi.capabilities?.exportCompleteMessage ?? 'Download started. Check your browser’s downloads.' }
+      if (outcome === 'cancelled') {
+        onDismiss()
+        return
+      }
+      setState(outcome === 'exported'
+        ? { status: 'done', message: durableApi.capabilities?.exportCompleteMessage ?? 'Download started. Check your browser’s downloads.' }
         : { status: 'done', message: 'No document has reviewed results on the current template yet.' })
     } catch (error) {
       setState({ status: 'failed', message: `Could not export: ${error instanceof Error ? error.message : 'the results could not be read.'} Try again.` })

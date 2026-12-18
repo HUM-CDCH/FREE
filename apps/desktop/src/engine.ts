@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { PILOT_BATCH_SELECTION_LIMIT } from 'extraction/batch'
+import { BATCH_EXTRACTION_SELECTION_LIMIT, PILOT_BATCH_SELECTION_LIMIT } from 'extraction/batch'
 import { isRecord, parseSavedSchemaDefinition, strategyOf } from 'extraction/schema'
 import {
   activeSettings,
@@ -201,7 +201,8 @@ export class Engine {
   private readonly liveProgress = new Map<string, LiveProgress>()
   private pump?: Promise<void>
   private closing?: Promise<void>
-  private active?: { id: string; control: Worker['control'] }
+  private executing?: { id: string; projectId: string; documentId?: string; sourceRevisionId: string }
+  private active?: { id: string; projectId: string; documentId?: string; sourceRevisionId: string; control: Worker['control'] }
   private unsaved = false
 
   constructor(
@@ -220,6 +221,24 @@ export class Engine {
 
   get activeAdmissionPinCount(): number {
     return this.admissionPins.size
+  }
+
+  isDocumentActive(documentId: string): boolean {
+    for (const current of [this.executing, this.active]) {
+      if (!current) continue
+      if (current.documentId === documentId) return true
+      if (!current.documentId) {
+        const rev = this.q.db
+          .prepare('SELECT documentId FROM source_revision WHERE id=?')
+          .get(current.sourceRevisionId)
+        if (rev && String(rev.documentId) === documentId) return true
+      }
+    }
+    return false
+  }
+
+  isProjectActive(projectId: string): boolean {
+    return this.executing?.projectId === projectId || this.active?.projectId === projectId
   }
 
   private buildAdmissionPin(
@@ -275,6 +294,9 @@ export class Engine {
     })
 
     const revision = this.library.schema(schemaId)
+    if (mode === 'batch' && sourceIds.length > BATCH_EXTRACTION_SELECTION_LIMIT) {
+      throw Error('invalid_batch_selection')
+    }
     if (revision.projectId !== projectId || new Set(sourceIds).size !== sourceIds.length ||
         (mode === 'single' && sourceIds.length !== 1) ||
         (mode === 'sample' && sourceIds.length > PILOT_BATCH_SELECTION_LIMIT)) throw Error('invalid_request')
@@ -580,9 +602,22 @@ export class Engine {
   private async execute(job: Job) {
     let worker: Worker | undefined
     let error = 'source_changed'
+    const initialDocId = typeof job.inputs.documentId === 'string' ? job.inputs.documentId : undefined
+    this.executing = {
+      id: job.id,
+      projectId: job.inputs.projectId,
+      documentId: initialDocId,
+      sourceRevisionId: job.inputs.sourceRevisionId,
+    }
     try {
       const { inputs } = job
       const source = this.library.source(inputs.sourceRevisionId)
+      this.executing = {
+        id: job.id,
+        projectId: inputs.projectId,
+        documentId: source.documentId,
+        sourceRevisionId: inputs.sourceRevisionId,
+      }
       const schema = this.library.schema(inputs.schemaRevisionId)
       const currentSchema = parseSavedSchemaDefinition(schema.definition)
       const targetPin = target.safeParse(inputs.target).data
@@ -602,11 +637,18 @@ export class Engine {
         throw Error('connection_changed')
       }
       const probe = new AbortController()
-      this.active = { id: job.id, control: intent => worker ? worker.control(intent) : probe.abort() }
+      this.active = {
+        id: job.id,
+        projectId: inputs.projectId,
+        documentId: source.documentId,
+        sourceRevisionId: inputs.sourceRevisionId,
+        control: intent => worker ? worker.control(intent) : probe.abort(),
+      }
       worker = await this.run(job, source, probe.signal, admissionPin)
-      const head = this.q.get(job.id)
-      if (head.attempt === job.attempt && head.state === 'running' && head.intent !== 'RUN')
+      const head = this.q.db.prepare('SELECT state, attempt, intent FROM job WHERE id=?').get(job.id)
+      if (head && head.attempt === job.attempt && head.state === 'running' && (head.intent === 'PAUSE' || head.intent === 'STOP')) {
         worker.control(head.intent)
+      }
       await worker.finished
       error = 'unexpected_exit'
     } catch (reason) {
@@ -617,12 +659,20 @@ export class Engine {
     } finally {
       this.active = undefined
       this.liveProgress.delete(job.id)
-      const current = this.q.get(job.id)
-      if (current.state === 'running' && current.attempt === job.attempt && current.epoch === job.epoch)
-        this.q.finish(job, current.intent === 'RUN' ? error : undefined)
-      const after = this.q.get(job.id)
-      if (after.state !== 'queued' && after.state !== 'running') {
+      try {
+        const current = this.q.db.prepare('SELECT state, attempt, epoch, intent FROM job WHERE id=?').get(job.id)
+        if (current && current.state === 'running' && current.attempt === job.attempt && Number(current.epoch) === job.epoch) {
+          this.q.finish(job, current.intent === 'RUN' ? error : undefined)
+        }
+        const after = this.q.db.prepare('SELECT state FROM job WHERE id=?').get(job.id)
+        if (!after || (after.state !== 'queued' && after.state !== 'running')) {
+          this.admissionPins.delete(job.id)
+        }
+      } catch {
         this.admissionPins.delete(job.id)
+        this.unsaved = true
+      } finally {
+        this.executing = undefined
       }
     }
   }
@@ -634,7 +684,11 @@ export class Engine {
         while (!this.closing) {
           const next = this.q.claim()
           if (!next) break
-          await this.execute(next)
+          try {
+            await this.execute(next)
+          } catch {
+            this.unsaved = true
+          }
         }
       } catch {
         this.unsaved = true

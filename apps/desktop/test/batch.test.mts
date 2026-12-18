@@ -667,15 +667,17 @@ test('IngestionQueue processes multi-file PDFs sequentially with layout threadin
   )
   assert.deepEqual(listedAfterDismiss.absent, [recoveredItem.workflowId])
 
-  // Crash recovery: simulate lingering 'parsing' row across Workspace restart
+  // Crash recovery: simulate lingering 'parsing' row with staged PDF across Workspace restart
   const crashedId = randomUUID()
+  const stagedCrash = ctx.lib.stageIngestionPdf(proj.id, crashedId, pdfA)
   const now = new Date().toISOString()
   ctx.db
     .prepare(
-      `INSERT INTO source_ingestion(id,projectId,name,sourcePath,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt)
-       VALUES(?,?,?,?,'single',0,NULL,'parsing',NULL,NULL,NULL,?,?)`,
+      `INSERT INTO source_ingestion(id,projectId,name,sourcePath,sha256,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt)
+       VALUES(?,?,?,'',?,'single',0,NULL,'parsing',NULL,NULL,NULL,?,?)`,
     )
-    .run(crashedId, proj.id, 'SpreadBook.pdf', pdfA, now, now)
+    .run(crashedId, proj.id, 'SpreadBook.pdf', stagedCrash.sha256, now, now)
+  ctx.lib.finishStagingIngestion(crashedId)
 
   const restarted = new Workspace(
     ctx.q,
@@ -694,4 +696,331 @@ test('IngestionQueue processes multi-file PDFs sequentially with layout threadin
   assert.equal(crashedItem.status, 'failed')
   assert.equal(crashedItem.failure.code, 'interrupted')
   assert.equal(crashedItem.retryable, true)
+})
+
+test('P3 R1 #4: deleting PDF B after finalizing PDF A at project revision 2 preserves A review read, export, and monotonic next revision', async (t) => {
+  const ctx = await setupWorkspace(t, {
+    runJob: (job, q) => {
+      const label = job.inputs.sourceName === 'DocA.pdf' ? 'Title A' : 'Title B'
+      q.publish(
+        job,
+        1,
+        {
+          answers: {},
+          snapshot: {
+            records: [{ title: label }],
+            values: [makeValue('v-title', job.inputs.selectionId, job.inputs.schemaRevisionId, label, 'saved')],
+            coverage: { processingComplete: true },
+          },
+        },
+        true,
+      )
+    },
+  })
+
+  const proj = await ctx.call<{ id: string }>('createProject', { name: 'Delete Monotonicity' })
+  const dir = dirname(ctx.file)
+  const pdfA = join(dir, 'DocA.pdf')
+  const pdfB = join(dir, 'DocB.pdf')
+  writeFileSync(pdfA, '%PDF-1.6\ndocA\n%%EOF')
+  writeFileSync(pdfB, '%PDF-1.6\ndocB\n%%EOF')
+  const sA = await ctx.call<any>('importPDF', { projectId: proj.id, path: pdfA, ocr: false })
+  const sB = await ctx.call<any>('importPDF', { projectId: proj.id, path: pdfB, ocr: false })
+  const rev = await ctx.call<any>('initializeSchemaRevision', { projectId: proj.id, definition })
+
+  const opened = await ctx.call<any>('openBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: rev.schemaRevisionId,
+    strategy: 'ARTICLE',
+    sourceDocumentIds: [sA.documentId, sB.documentId],
+    target: ctx.target,
+  })
+  await ctx.engine.idle()
+  const [mA, mB] = opened.batchExtraction.members
+
+  // 1. Correct A at project decision version 1
+  await ctx.call('durableSaveCorrection', {
+    id: mA.extractionId,
+    valueId: 'v-title',
+    snapshotVersion: 1,
+    expectedRevision: 0,
+    action: 'EDITED',
+    value: 'Title A Edited',
+    included: true,
+    evidence: [],
+  })
+  // 2. Correct B at project decision version 2
+  await ctx.call('durableSaveCorrection', {
+    id: mB.extractionId,
+    valueId: 'v-title',
+    snapshotVersion: 1,
+    expectedRevision: 0,
+    action: 'APPROVED',
+    included: true,
+    evidence: [],
+  })
+  // 3. Finalize A at project decision version 2
+  await ctx.call('durableFinalize', { id: mA.extractionId, snapshotVersion: 1, feedbackVersion: 2 })
+  // 4. Delete B -> B's correction (revision 2) cascades, leaving max(correction.revision) = 1!
+  await ctx.call('deleteSourceDocument', { projectId: proj.id, sourceDocumentId: sB.documentId })
+
+  // A's finalized v2 MUST remain readable via BOTH durablePage and legacy review, AND exportable!
+  const pageA = await ctx.call<any>('durablePage', {
+    id: mA.extractionId,
+    snapshotVersion: 1,
+    feedbackVersion: 2,
+  })
+  assert.equal(pageA.feedbackVersion, 2)
+  assert.equal(pageA.finalization?.feedbackVersion, 2)
+  const legacyA = await ctx.call<any>('review', { id: mA.extractionId, version: 1, revision: 2 })
+  assert.equal(legacyA.revision, 2)
+  assert.equal(legacyA.finalized, true)
+  const exported = await ctx.call<string>('export', {
+    id: mA.extractionId,
+    snapshotVersion: 1,
+    feedbackVersion: 2,
+    format: 'json',
+  })
+  assert.ok(Buffer.from(exported, 'base64').toString('utf8').includes('Title A Edited'))
+
+  // Next correction on A MUST receive monotonic project revision 3 (never colliding with 2)!
+  const afterEdit = await ctx.call<any>('durableSaveCorrection', {
+    id: mA.extractionId,
+    valueId: 'v-title',
+    snapshotVersion: 1,
+    expectedRevision: 1,
+    action: 'EDITED',
+    value: 'Title A V3',
+    included: true,
+    evidence: [],
+  })
+  assert.equal(afterEdit.feedbackVersion, 3)
+})
+
+test('P3 R1 #7 & #14: IngestionQueue stages immutable PDF bytes (immune to external file mutation) and survives background SQLite errors without unhandledRejection', async (t) => {
+  const holdFirst = Promise.withResolvers<void>()
+  let firstStarted = false
+  let parseCount = 0
+  const ctx = await setupWorkspace(t, {
+    parseHook: async () => {
+      parseCount++
+      if (parseCount === 1) {
+        firstStarted = true
+        await holdFirst.promise
+      }
+    },
+  })
+
+  const proj = await ctx.call<{ id: string }>('createProject', { name: 'Immutable Staging' })
+  const dir = dirname(ctx.file)
+  const slowPdf = join(dir, 'Slow1.pdf')
+  const secondPdf = join(dir, 'Second2.pdf')
+  const badPdf = join(dir, 'Corrupt3.pdf')
+  const originalBytes = '%PDF-1.6\nORIGINAL-IMMUTABLE-CONTENT\n%%EOF'
+  const mutatedBytes = '%PDF-1.6\nMUTATED-EXTERNAL-CONTENT\n%%EOF'
+  writeFileSync(slowPdf, '%PDF-1.6\nslow1\n%%EOF')
+  writeFileSync(secondPdf, originalBytes)
+  writeFileSync(badPdf, 'not-a-pdf-header')
+
+  const queued = await ctx.call<{ ingestions: any[]; workflowIds: string[] }>('queueSourceIngestions', {
+    projectId: proj.id,
+    ocr: false,
+    files: [
+      { path: slowPdf, layout: 'single' },
+      { path: secondPdf, layout: 'single' },
+      { path: badPdf, layout: 'single' },
+    ],
+  })
+  const badRow = queued.ingestions.find((i: any) => i.name === 'Corrupt3.pdf')
+  assert.equal(badRow?.status, 'failed')
+  assert.equal(Boolean(badRow?.retryable), false)
+  assert.equal(badRow?.failure?.code, 'invalid_pdf')
+  for (let i = 0; i < 40 && !firstStarted; i++) await new Promise(r => setTimeout(r, 10))
+
+  // Verify external host path is NEVER written into SQLite, and staged copy exists inside profile/ingestions/
+  const row2 = ctx.db
+    .prepare('SELECT sourcePath, sha256 FROM source_ingestion WHERE id=?')
+    .get(queued.workflowIds[1]!) as { sourcePath: string; sha256: string }
+  assert.equal(row2.sourcePath, '', 'external host path MUST NEVER be stored in SQLite (#7)')
+  assert.match(row2.sha256, /^[a-f0-9]{64}$/)
+  const stagedPath2 = ctx.lib.stagedIngestionPath(queued.workflowIds[1]!)
+  assert.equal(existsSync(stagedPath2), true)
+
+  // Replace external file on disk BEFORE the background worker reaches file #2!
+  writeFileSync(secondPdf, mutatedBytes)
+  holdFirst.resolve()
+  for (let i = 0; i < 80; i++) {
+    const st = await ctx.call<any>('state', { projectId: proj.id })
+    if (!st.active) break
+    await new Promise(r => setTimeout(r, 25))
+  }
+
+  // Imported document #2 MUST have the original SHA-256 (not mutatedBytes!), and staged file MUST be cleaned up!
+  const sources = (await ctx.call<any>('state', { projectId: proj.id })).sources
+  const doc2 = sources.find((s: any) => s.name === 'Second2.pdf')
+  assert.ok(doc2)
+  assert.equal(doc2.sha256, row2.sha256, 'worker MUST ingest originally staged PDF bytes, ignoring external replacement (#7)')
+  assert.equal(existsSync(stagedPath2), false, 'staged ingestion file MUST be removed once import succeeds (#7)')
+
+  // #14: Background SQLite error during pump claim MUST NOT emit an unhandledRejection!
+  let unhandled: unknown = null
+  const onUnhandled = (reason: unknown) => { unhandled = reason }
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => process.off('unhandledRejection', onUnhandled))
+
+  const failPdf = join(dir, 'DiskFull.pdf')
+  writeFileSync(failPdf, '%PDF-1.6\ndiskfull\n%%EOF')
+  const failId = randomUUID()
+  const stagedFail = ctx.lib.stageIngestionPdf(proj.id, failId, failPdf)
+  const now = new Date().toISOString()
+  // Insert a failed row, lock DB pages to simulate disk full, then trigger retry -> pump claim fails gracefully!
+  ctx.db
+    .prepare(
+      `INSERT INTO source_ingestion(id,projectId,name,sourcePath,sha256,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt)
+       VALUES(?,?,?,'',?,'single',0,NULL,'failed',NULL,'conversion_failed','err',?,?)`,
+    )
+    .run(failId, proj.id, 'DiskFull.pdf', stagedFail.sha256, now, now)
+  ctx.lib.finishStagingIngestion(failId)
+  // Trigger a queued row and make SQLite read-only / trigger write error right before the async pump ticks!
+  const retried = await ctx.call<any>('retrySourceIngestion', { projectId: proj.id, id: failId })
+  assert.equal(retried.kind, 'admitted')
+  ctx.db.exec('PRAGMA query_only=ON')
+  await new Promise(r => setTimeout(r, 50))
+  ctx.db.exec('PRAGMA query_only=OFF')
+  assert.equal(unhandled, null, 'background IngestionQueue SQLite error MUST NOT cause unhandledRejection (#14)')
+})
+
+test('P3 R1 #10 & #15: listProjectExtractions retains per-template reviewedExtractions and exportBatch JSON preserves valid empty Catalog results', async (t) => {
+  const catalogDefA = {
+    recordScope: 'records' as const,
+    recordDescription: 'Catalog A',
+    schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' as const }],
+  }
+  const catalogDefB = {
+    recordScope: 'records' as const,
+    recordDescription: 'Catalog B',
+    schemaNodes: [{ id: 'f-name', name: 'name', type: 'string' as const }],
+  }
+  const ctx = await setupWorkspace(t, {
+    runJob: (job, q) => {
+      const isEmpty = job.inputs.sourceName === 'EmptyCat.pdf'
+      const fieldNode = (job.inputs.schema as any).schemaNodes[0]
+      const values = isEmpty
+        ? []
+        : [
+            {
+              id: `v-${fieldNode.id}`,
+              recordId: 'r-0',
+              fieldId: fieldNode.id,
+              selectionId: job.inputs.selectionId,
+              schemaRevisionId: job.inputs.schemaRevisionId,
+              node: fieldNode,
+              path: ['records', 0, fieldNode.name],
+              modelValue: `Val-${fieldNode.name}`,
+              processing: 'saved' as const,
+              grounding: 'ungrounded' as const,
+              lineage: [],
+              evidence: [],
+            },
+          ]
+      q.publish(
+        job,
+        1,
+        {
+          answers: {},
+          snapshot: {
+            records: isEmpty ? [] : [{ [fieldNode.name]: `Val-${fieldNode.name}` }],
+            values,
+            coverage: { processingComplete: true },
+          },
+        },
+        true,
+      )
+    },
+  })
+
+  const proj = await ctx.call<{ id: string }>('createProject', { name: 'Multi-Template Catalog' })
+  const dir = dirname(ctx.file)
+  const pdfX = join(dir, 'DocX.pdf')
+  const pdfEmpty = join(dir, 'EmptyCat.pdf')
+  writeFileSync(pdfX, '%PDF-1.6\ndocX\n%%EOF')
+  writeFileSync(pdfEmpty, '%PDF-1.6\nemptyCat\n%%EOF')
+  const sX = await ctx.call<any>('importPDF', { projectId: proj.id, path: pdfX, ocr: false })
+  const sEmpty = await ctx.call<any>('importPDF', { projectId: proj.id, path: pdfEmpty, ocr: false })
+
+  const revA = await ctx.call<any>('initializeSchemaRevision', {
+    projectId: proj.id,
+    name: 'Template A',
+    definition: catalogDefA,
+  })
+  const revB = await ctx.call<any>('initializeSchemaRevision', {
+    projectId: proj.id,
+    name: 'Template B',
+    definition: catalogDefB,
+  })
+
+  // Run Catalog batch under template A on [DocX, EmptyCat]
+  const batchA = await ctx.call<any>('openBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: revA.schemaRevisionId,
+    strategy: 'CATALOG',
+    sourceDocumentIds: [sX.documentId, sEmpty.documentId],
+    target: ctx.target,
+  })
+  await ctx.engine.idle()
+
+  // #15: Batch JSON export MUST include BOTH DocX (1 record) AND EmptyCat (0 records, valid empty Catalog)!
+  const jsonBase64 = await ctx.call<string>('exportBatch', {
+    projectId: proj.id,
+    batchExtractionId: batchA.batchExtraction.batchExtractionId,
+    format: 'json',
+  })
+  const jsonDoc = JSON.parse(Buffer.from(jsonBase64, 'base64').toString('utf8'))
+  assert.equal(jsonDoc.documents.length, 2, 'empty completed Catalog member MUST be preserved in JSON batch export (#15)')
+  const emptyExport = jsonDoc.documents.find((d: any) => d.sourceDocumentId === sEmpty.documentId)
+  assert.ok(emptyExport)
+  assert.deepEqual(emptyExport.records, [])
+
+  // Finalize DocX under template A
+  const jobXA = batchA.batchExtraction.members[0].extractionId
+  await ctx.call('durableSaveCorrection', {
+    id: jobXA,
+    valueId: 'v-f-title',
+    snapshotVersion: 1,
+    expectedRevision: 0,
+    action: 'APPROVED',
+    included: true,
+    evidence: [],
+  })
+  await ctx.call('durableFinalize', { id: jobXA, snapshotVersion: 1, feedbackVersion: 1 })
+
+  // Run & finalize DocX under template B
+  const batchB = await ctx.call<any>('openBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: revB.schemaRevisionId,
+    strategy: 'CATALOG',
+    sourceDocumentIds: [sX.documentId],
+    target: ctx.target,
+  })
+  await ctx.engine.idle()
+  const jobXB = batchB.batchExtraction.members[0].extractionId
+  await ctx.call('durableSaveCorrection', {
+    id: jobXB,
+    valueId: 'v-f-name',
+    snapshotVersion: 1,
+    expectedRevision: 0,
+    action: 'APPROVED',
+    included: true,
+    evidence: [],
+  })
+  await ctx.call('durableFinalize', { id: jobXB, snapshotVersion: 1, feedbackVersion: 2 })
+
+  // #10: reviewedExtractions MUST retain DocX's finalized review under BOTH template A AND template B!
+  const listing = projectExtractionsResponseSchema.parse(
+    await ctx.call('listProjectExtractions', { projectId: proj.id }),
+  )
+  const docXReviews = listing.reviewedExtractions.filter(r => r.sourceDocumentId === sX.documentId)
+  assert.equal(docXReviews.length, 2, 'finalizing DocX under template B MUST NOT hide DocX review under template A (#10)')
+  assert.ok(docXReviews.some(r => r.schemaRevisionId === revA.schemaRevisionId && r.extractionId === jobXA))
+  assert.ok(docXReviews.some(r => r.schemaRevisionId === revB.schemaRevisionId && r.extractionId === jobXB))
 })

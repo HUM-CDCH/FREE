@@ -304,7 +304,7 @@ export function createDesktopBatchApi(
               : {}),
           })
           checkAborted(signal)
-          return saved
+          return saved ? true : 'cancelled'
         }
 
         // Project-wide reviewed export (spans multiple batches, batchExtractionId === ''):
@@ -313,6 +313,7 @@ export function createDesktopBatchApi(
         if (!reader) throw new Error('Durable reader unavailable for project export.')
         const { DEFAULT_EXPORT_CHOICES, downloadDurableBatch } = await import('../../studio/src/durableExport')
         let saved = false
+        let saveAttempted = false
         const built = await downloadDurableBatch(
           batch,
           members,
@@ -323,6 +324,7 @@ export function createDesktopBatchApi(
             readHead: reader.readHead,
             readValues: reader.readValues,
             download: async (blob, outFilename) => {
+              saveAttempted = true
               const bytes = new Uint8Array(await blob.arrayBuffer())
               saved = await invoke<boolean>('saveExport', {
                 format,
@@ -333,7 +335,8 @@ export function createDesktopBatchApi(
           },
         )
         checkAborted(signal)
-        return built && saved
+        if (!built) return false
+        return saveAttempted && !saved ? 'cancelled' : saved
       } catch (reason) {
         if (signal?.aborted) throw makeAbortError()
         throw toDesktopBatchError(reason)

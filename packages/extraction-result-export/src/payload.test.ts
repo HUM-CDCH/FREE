@@ -241,6 +241,61 @@ test("buildDurableBatchExportPayload builds unified CSV, XLSX, and JSON payloads
   assert.match(files["xl/sharedStrings.xml"]!, /'  =1\+1/);
 });
 
+test("buildDurableBatchExportPayload preserves valid completed empty Catalog snapshots (0 values) in JSON and Members sheet (P3 R1 #15)", async () => {
+  const members: DurableBatchExportMember[] = [
+    { extractionId: "ext-1", sourceDocumentId: "doc-1", sourceDocumentName: "one.pdf", sourceRevisionId: "src-1", status: "COMPLETED" },
+    { extractionId: "ext-2", sourceDocumentId: "doc-2", sourceDocumentName: "empty-catalog.pdf", sourceRevisionId: "src-2", status: "COMPLETED" },
+  ];
+  const emptyCatalogFixed: DurableExportFixed = {
+    state: {
+      extractionId: "ext-2",
+      strategy: "CATALOG",
+      sourceRevisionId: "src-2",
+      selection: { ordinal: 1, schemaTree: { schemaNodes: [title, finds] } },
+    },
+    page: {
+      status: "COMPLETED",
+      snapshotVersion: 1,
+      feedbackVersion: 0,
+      finalization: null,
+      review: null,
+      reviewCounts: { approved: 0, edited: 0, rejected: 0, toCheck: 0 },
+    },
+  };
+  const snapshots = [
+    { fixed, values: [saved(0, title, "Atlante")], member: members[0]! },
+    { fixed: emptyCatalogFixed, values: [], member: members[1]! },
+  ];
+
+  const json = await buildDurableBatchExportPayload(
+    { batchExtractionId: "batch-cat", name: "Catalog Batch" },
+    members,
+    snapshots,
+    "json",
+    DEFAULT_EXPORT_CHOICES,
+    "2026-12-18T00:00:00.000Z",
+  );
+  const parsed = JSON.parse(new TextDecoder().decode(json.bytes));
+  assert.equal(parsed.documents.length, 2);
+  assert.equal(parsed.documents[0].sourceDocument, "one.pdf");
+  assert.equal(parsed.documents[0].records.length, 1);
+  assert.equal(parsed.documents[1].sourceDocument, "empty-catalog.pdf");
+  assert.equal(parsed.documents[1].sourceDocumentId, "doc-2");
+  assert.equal(parsed.documents[1].extractionId, "ext-2");
+  assert.deepEqual(parsed.documents[1].records, []);
+
+  const xlsx = await buildDurableBatchExportPayload(
+    { batchExtractionId: "batch-cat", name: "Catalog Batch" },
+    members,
+    snapshots,
+    "xlsx",
+    DEFAULT_EXPORT_CHOICES,
+    "2026-12-18T00:00:00.000Z",
+  );
+  const files = unzipXml(xlsx.bytes);
+  assert.match(files["xl/sharedStrings.xml"]!, /empty-catalog\.pdf/);
+});
+
 test("buildSpreadsheetPayload supports custom primary sheet name and truncates oversized XLSX cells", async () => {
   const long = "z".repeat(EXCEL_CELL_LIMIT + 5);
   const xlsx = await buildSpreadsheetPayload({

@@ -967,3 +967,52 @@ def test_granite_hybrid_artwork_value_error_preserves_native_text_and_marks_page
     assert "Native prose preserved" in loaded.pages[1].markdown
     assert loaded.pages[1].complete is False
     assert _network_events == []
+
+
+def test_surya_block_failed_text_retry_empty_marks_page_incomplete_and_confidence_zero(env, monkeypatch):
+    """P3 R1 #12: A block whose first attempt loops and retry returns empty MUST NOT publish as complete."""
+    tmp_path, local, _ = env
+    scan_pdf = _make_scan_pdf(tmp_path / "scan_block_failed_text.pdf", page_count=1)
+    run = tmp_path / "run_block_failed_text"
+
+    def whole_cut(pages, numbers, dpi, **_kw):
+        for n in numbers:
+            page = pages.page(n)
+            w, h = page.get_size()
+            bbox = (0.0, 0.0, w, h)
+            yield n, Region("page", bbox, 0, 0.5, page.crop_transform(dpi, bbox)), page.render_size(dpi, bbox)
+
+    block_calls = {"n": 0}
+
+    def responder(_idx, prompt, _image, _gen):
+        if prompt == pdf.HIGH_ACCURACY_BBOX_PROMPT:
+            return "", 1  # triggers layout fallback on non-blank page
+        if prompt == pdf.LAYOUT_PROMPT:
+            return json.dumps([
+                {"label": "Text", "bbox": "100 100 900 300", "count": 40},
+                {"label": "Text", "bbox": "100 400 900 600", "count": 40},
+            ]), 15
+        assert prompt == pdf.BLOCK_PROMPT
+        block_calls["n"] += 1
+        if block_calls["n"] == 1:
+            # Block 1 attempt 0: looping text -> sets b_failed_text = True and triggers retry
+            return "<p>stuck loop</p>" * 16, 40
+        if block_calls["n"] == 2:
+            # Block 1 retry 1: empty text -> MUST mark block error=True, confidence=0.0, page incomplete!
+            return "", 1
+        # Block 2 succeeds cleanly so page has some text (proving block-level b_err, not only empty-page check)
+        return "<p>Second block succeeded</p>", 12
+
+    FakeProcessor, FakeModel, _ = _make_surya_mocks(responder)
+    monkeypatch.setattr(pdf, "cut_pages", whole_cut)
+    monkeypatch.setattr(pdf, "decide_device", lambda _d: "cpu")
+    monkeypatch.setattr(AutoProcessor, "from_pretrained", FakeProcessor.from_pretrained)
+    monkeypatch.setattr(AutoModelForImageTextToText, "from_pretrained", FakeModel.from_pretrained)
+
+    summary = pdf.convert(scan_pdf, run, ocr=True, local=local, ocr_model="surya")
+    assert summary["incompletePages"] == [1]
+    loaded = load_result(run / "result", source_sha256=sha256_file(scan_pdf))
+    assert loaded.pages[1].complete is False
+    assert any("1 OCR block failed on page 1" in w for w in loaded.pages[1].warnings)
+    assert "Second block succeeded" in loaded.pages[1].markdown
+    assert _network_events == []

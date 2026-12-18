@@ -2872,3 +2872,128 @@ test('v5→v6 migration creates pre-upgrade v5 backup, matches fresh v6 DDL verb
 
   app.close()
 })
+
+test('P3 R1 #5: v5→v6 migration reconstructs batch_extraction from original selection.ordinal=1 even after member 1 changed inputs', async (t) => {
+  let live: ReturnType<typeof access> | undefined
+  t.after(() => live?.close())
+  const v5 = legacyFixture(t, 5)
+  const { db, q, root, file, parse } = v5
+  db.exec(connectionsDdl + reviewsDdl)
+
+  const p = v5.createProject('V5 Changed Inputs Batch')
+  const file2 = join(dirname(file), 'DocB.pdf')
+  writeFileSync(file2, '%PDF-1.6\ndocB bytes\n%%EOF')
+  const s1 = await v5.importPDF(p.id, file)
+  const s2 = await v5.importPDF(p.id, file2)
+  const revA = v5.saveLegacySchema(p.id, definition, 1)
+  const revB = v5.saveLegacySchema(
+    p.id,
+    {
+      ...definition,
+      recordDescription: 'Updated Article B',
+      schemaNodes: [
+        ...definition.schemaNodes,
+        { id: 'two', type: 'string' as const, name: 'author' },
+      ],
+    },
+    1,
+  )
+  const keys = new Connections(q as Queue, root)
+  const target = await keys.add({ provider: 'codex-cli', model: 'test-model' })
+  const batchId = randomUUID()
+  const baseOpts = {
+    strategy: 'article',
+    article: { context: 'full', reading: 'source_spans', document_overflow: 'batches', batches_version: 2 },
+  }
+  const j1 = (q as Queue).admit(randomUUID(), {
+    projectId: p.id,
+    sourceRevisionId: s1.id,
+    documentId: s1.documentId,
+    sourceName: s1.name,
+    sourceSha256: s1.sha256,
+    sourceDigest: s1.digest,
+    generation: s1.generation,
+    incompletePages: [],
+    schemaRevisionId: revA.id,
+    schema: definition,
+    selectionId: randomUUID(),
+    target,
+    model: target.model,
+    strategy: 'ARTICLE',
+    mode: 'batch',
+    batchId,
+    options: baseOpts,
+  })
+  const c1 = (q as Queue).claim()!
+  ;(q as Queue).publish(
+    c1,
+    1,
+    { answers: {}, snapshot: { records: [{ title: 'Doc A' }], values: [], coverage: { processingComplete: true } } },
+    true,
+  )
+
+  const j2 = (q as Queue).admit(randomUUID(), {
+    projectId: p.id,
+    sourceRevisionId: s2.id,
+    documentId: s2.documentId,
+    sourceName: s2.name,
+    sourceSha256: s2.sha256,
+    sourceDigest: s2.digest,
+    generation: s2.generation,
+    incompletePages: [],
+    schemaRevisionId: revA.id,
+    schema: definition,
+    selectionId: randomUUID(),
+    target,
+    model: target.model,
+    strategy: 'ARTICLE',
+    mode: 'batch',
+    batchId,
+    options: baseOpts,
+  })
+  const c2 = (q as Queue).claim()!
+  ;(q as Queue).publish(
+    c2,
+    1,
+    { answers: {}, snapshot: { records: [{ title: 'Doc B' }], values: [], coverage: { processingComplete: true } } },
+    true,
+  )
+
+  // Change member 1's inputs to revB (selection.ordinal = 2, updating job.selection to sel2)!
+  const sel2 = randomUUID()
+  const staged = (q as Queue).stageSelection(j1.id, 0, {
+    ...j1.inputs,
+    schemaRevisionId: revB.id,
+    schema: revB.definition,
+    selectionId: sel2,
+  })
+  ;(q as Queue).adoptSelection(j1.id, staged.controlVersion, staged.selectionId, [])
+  db.close()
+
+  let ws!: Workspace
+  const app = access(root, (handle, profile) => {
+    const mq = new Queue(handle)
+    const lib = new Library(mq, profile, parse)
+    const conns = new Connections(mq, profile)
+    const eng = new Engine(mq, lib, async () => { throw Error('unused') })
+    const revStore = new Reviews(mq)
+    ws = new Workspace(mq, lib, conns, eng, revStore, async () => {}, render, async () => ({ ready: true }))
+    return (method, params) => (method === 'prepareExit' ? Promise.resolve(false) : ws.call(method, params))
+  })
+  live = app
+  assert.equal((await app.call('archive', {}) as any).recovery, false)
+
+  const listing = (await ws.call('listProjectExtractions', { projectId: p.id })) as any
+  assert.equal(listing.batchExtractions.length, 1)
+  assert.equal(listing.batchExtractions[0].batchExtractionId, batchId)
+  assert.equal(
+    listing.batchExtractions[0].schemaRevisionId,
+    revA.id,
+    'migrated batch MUST preserve original admission schemaRevisionId (selection.ordinal=1), not member 1 changed revB (#5)',
+  )
+  assert.deepEqual(
+    listing.batchExtractions[0].members.map((m: any) => m.extractionId),
+    [j1.id, j2.id],
+  )
+  app.close()
+})

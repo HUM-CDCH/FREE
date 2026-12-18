@@ -1,5 +1,5 @@
-import { useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
-import type { BatchExtraction } from '../../studio/shared/batchExtraction.contract'
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { BATCH_EXTRACTION_SELECTION_LIMIT, type BatchExtraction } from '../../studio/shared/batchExtraction.contract'
 import type { SourceIngestion } from '../../studio/shared/sourceDocumentIngestion.contract'
 import { BatchApiContext, type BatchActionConfirmation } from '../../studio/src/batchApi'
 import { DurableApiContext } from '../../studio/src/durableApi'
@@ -408,6 +408,11 @@ export function pendingBatchSources(
   })
 }
 
+/** Caps project-level Run extraction submissions to the 50-document batch limit. */
+export function sliceBatchRunSources<T>(sources: readonly T[]): T[] {
+  return sources.slice(0, BATCH_EXTRACTION_SELECTION_LIMIT)
+}
+
 type SchemaHistoryState =
   | { status: 'loading' }
   | { status: 'ready'; revisions: SchemaRevisionSummary[] }
@@ -624,6 +629,13 @@ export default function Project({
     return () => { active = false }
   }, [projectId, tab, schemaVersion, data.extractionSchemas, data.schemas.length])
 
+  const handleGuidedRequestHandled = useCallback(() => {
+    setGuidedRequest(null)
+  }, [])
+  const handleBatchProgressChange = useCallback(() => {
+    refresh?.()
+  }, [refresh])
+
   const project = data.projects.find(p => p.id === projectId)
   if (!project) return null
   const current = data.sources.find(s => s.documentId === activeDocumentId || s.id === activeDocumentId) ?? data.sources[0]
@@ -641,10 +653,11 @@ export default function Project({
 
   async function startBatch() {
     if (batchBusy || !approvedRevisionId || !batchSources.length) return
+    const batchSlice = sliceBatchRunSources(batchSources)
     setBatchBusy(true)
     setBatchError(null)
     try {
-      await onRunBatch(approvedRevisionId, batchSources.map(s => s.id))
+      await onRunBatch(approvedRevisionId, batchSlice.map(s => s.id))
       showRuns()
     } catch (reason) {
       setBatchError(explainDesktopError(reason))
@@ -1227,9 +1240,9 @@ export default function Project({
         lastActivityAt: project.createdAt ?? new Date(0).toISOString(),
       }}
       guidedRequest={guidedRequest}
-      onGuidedRequestHandled={() => setGuidedRequest(null)}
+      onGuidedRequestHandled={handleGuidedRequestHandled}
       onNavigate={handleBatchNavigate}
-      onProgressChange={() => refresh?.()}
+      onProgressChange={handleBatchProgressChange}
       onConfirmBatchAction={onConfirmBatchAction}
       onResumeBatch={onResumeBatch}
       canResumeBatch={canResumeBatch}
@@ -1257,7 +1270,11 @@ export default function Project({
               <>
                 {lead === 'extract' && approvedRevisionId && batchSources.length > 0 ? (
                   <Button variant="positive" size="md" disabled={batchBusy || Boolean(workflow.waiting)} onClick={() => void startBatch()}>
-                    {batchBusy ? 'Starting batch…' : 'Run extraction'}
+                    {batchBusy
+                      ? 'Starting batch…'
+                      : batchSources.length > BATCH_EXTRACTION_SELECTION_LIMIT
+                        ? `Run on first ${BATCH_EXTRACTION_SELECTION_LIMIT} pending PDFs`
+                        : 'Run extraction'}
                   </Button>
                 ) : null}
                 {(workflow.next?.step === 'review' || effectiveSummary.reviewedSourceDocumentCount < effectiveSummary.extractedSourceDocumentCount) && (

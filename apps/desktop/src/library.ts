@@ -246,18 +246,49 @@ export class Library {
   private readonly root: string
   private readonly parse: Parse
   private readonly parsing = new Map<string, { projectId: string; documentId?: string }>()
+  private readonly stagingIngestions = new Map<string, string>()
 
   constructor(q: Queue, root: string, parse: Parse) {
     this.q = q
     this.root = resolve(root)
     this.parse = parse
-    for (const sub of ['', 'pdfs', 'runs', 'staging']) {
+    for (const sub of ['', 'pdfs', 'runs', 'staging', 'ingestions']) {
       const dir = join(this.root, sub)
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       if (!lstatSync(dir).isDirectory()) throw Error('Unsafe archive')
     }
     flush(this.root, true)
     q.write(() => q.db.exec(tables))
+  }
+
+  stagedIngestionPath(ingestionId: string): string {
+    if (!uuid.test(ingestionId)) throw Error('Invalid source')
+    return join(this.root, 'ingestions', `${ingestionId}.pdf`)
+  }
+
+  stageIngestionPdf(projectId: string, ingestionId: string, sourcePath: string): { stagedPath: string; sha256: string } {
+    const dir = join(this.root, 'ingestions')
+    if (!uuid.test(ingestionId) || !lstatSync(dir).isDirectory()) throw Error('Unsafe archive')
+    const stagedPath = join(dir, `${ingestionId}.pdf`)
+    this.stagingIngestions.set(ingestionId, projectId)
+    try {
+      const sha256 = pdfHash(sourcePath, stagedPath)
+      flush(dir, true)
+      return { stagedPath, sha256 }
+    } catch (error) {
+      this.stagingIngestions.delete(ingestionId)
+      rmSync(stagedPath, { force: true, maxRetries: 3 })
+      throw error
+    }
+  }
+
+  finishStagingIngestion(ingestionId: string): void {
+    this.stagingIngestions.delete(ingestionId)
+  }
+
+  removeStagedIngestion(ingestionId: string): void {
+    if (!uuid.test(ingestionId)) return
+    rmSync(join(this.root, 'ingestions', `${ingestionId}.pdf`), { force: true, maxRetries: 3 })
   }
 
   create(name: string): Project {
@@ -281,7 +312,13 @@ export class Library {
 
   delete(id: string) {
     const { db } = this.q
-    if (db.isTransaction || [...this.parsing.values()].some(entry => entry.projectId === id)) throw Error('Project busy')
+    if (
+      db.isTransaction ||
+      [...this.parsing.values()].some(entry => entry.projectId === id) ||
+      [...this.stagingIngestions.values()].includes(id)
+    ) {
+      throw Error('Project busy')
+    }
     this.q.write(() => {
       if (db.prepare("SELECT 1 FROM job WHERE project=? AND state='running'").get(id)) throw Error('Project busy')
       if (
@@ -348,10 +385,25 @@ export class Library {
     const { db } = this.q
     const keep = new Set(db.prepare("SELECT sha256||'.pdf' AS name FROM document UNION SELECT id FROM source_revision")
       .all().map(row => row.name))
-    for (const sub of staging ? ['pdfs', 'runs', 'staging'] : ['pdfs', 'runs']) {
+    const hasIngestions = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_ingestion'").get()
+    const keepIngestions = new Set<string>(
+      hasIngestions
+        ? db.prepare("SELECT id||'.pdf' AS name FROM source_ingestion WHERE status IN ('queued','parsing','failed') AND length(sha256)=64")
+            .all().map(row => String(row.name))
+        : [],
+    )
+    for (const id of this.stagingIngestions.keys()) keepIngestions.add(`${id}.pdf`)
+    for (const sub of staging ? ['pdfs', 'runs', 'ingestions', 'staging'] : ['pdfs', 'runs', 'ingestions']) {
       const dir = join(this.root, sub)
       if (!lstatSync(dir).isDirectory()) throw Error('Unsafe archive')
       for (const name of readdirSync(dir)) {
+        if (sub === 'ingestions') {
+          if (keepIngestions.has(name)) continue
+          if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.pdf$/.test(name)) {
+            rmSync(join(dir, name), { force: true, maxRetries: 3 })
+          }
+          continue
+        }
         if (sub !== 'staging' && keep.has(name)) continue
         if (sub === 'pdfs' ? /^[a-f0-9]{64}\.pdf$/.test(name) : uuid.test(name))
           rmSync(join(dir, name), { force: true, recursive: sub !== 'pdfs', maxRetries: 3 })
@@ -467,8 +519,15 @@ export class Library {
       SELECT max(ordinal) FROM source_revision WHERE documentId=d.id) ORDER BY d.rowid`)
       .all(projectId).map(row => this.sourceRow(row))
   }
-  importPDF(projectId: string, path: string, ocr = false, ocrModel?: OcrModel, layout?: SourceLayout): Promise<Source> {
-    return this.ingest(projectId, path, ocr, undefined, ocrModel, layout)
+  importPDF(
+    projectId: string,
+    path: string,
+    ocr = false,
+    ocrModel?: OcrModel,
+    layout?: SourceLayout,
+    options?: { name?: string; expectedSha256?: string },
+  ): Promise<Source> {
+    return this.ingest(projectId, path, ocr, undefined, ocrModel, layout, options)
   }
   reprocess(sourceRevisionId: string, ocr: boolean, ocrModel?: OcrModel, layout?: SourceLayout): Promise<Source> {
     const prior = this.source(sourceRevisionId)
@@ -482,10 +541,11 @@ export class Library {
     prior?: Source,
     ocrModel?: OcrModel,
     layout?: SourceLayout,
+    options?: { name?: string; expectedSha256?: string },
   ): Promise<Source> {
     const { db } = this.q
     if (!db.prepare('SELECT 1 FROM project WHERE id=?').get(projectId)) throw Error('Unknown project')
-    const name = prior?.name ?? basename(path)
+    const name = prior?.name ?? options?.name ?? basename(path)
     if (!isDocumentName(name)) throw Error('Invalid PDF')
     const id = randomUUID(), stage = join(this.root, 'staging', id)
     const copy = join(stage, 'source.pdf'), run = join(stage, 'run')
@@ -494,6 +554,7 @@ export class Library {
     try {
       const sha256 = pdfHash(path, copy)
       if (prior && prior.sha256 !== sha256) throw Error('PDF changed')
+      if (options?.expectedSha256 && sha256 !== options.expectedSha256) throw Error('Source changed')
       const current = () => !prior && db.prepare(sourceQuery +
         ' WHERE d.projectId=? AND d.sha256=? ORDER BY s.ordinal DESC LIMIT 1').get(projectId, sha256)
       const existing = current()

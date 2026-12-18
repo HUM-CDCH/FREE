@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS source_ingestion(
   projectId TEXT NOT NULL REFERENCES project ON DELETE CASCADE,
   name TEXT NOT NULL,
   sourcePath TEXT NOT NULL,
+  sha256 TEXT NOT NULL DEFAULT '' CHECK(sha256='' OR length(sha256)=64),
   layout TEXT NOT NULL DEFAULT 'single' CHECK(layout IN ('single','spread')),
   ocr INTEGER NOT NULL DEFAULT 0 CHECK(ocr IN (0,1)),
   ocrModel TEXT,
@@ -441,9 +442,13 @@ export class BatchStore {
         seenLatest.add(sourceDocumentId)
         latestExtractions.push(entry)
       }
-      if (rev !== undefined && !seenReviewed.has(sourceDocumentId)) {
-        seenReviewed.add(sourceDocumentId)
-        reviewedExtractions.push(entry)
+      const reviewedKey = rev ? `${sourceDocumentId}\0${rev.schemaRevisionId}` : null
+      if (rev !== undefined && reviewedKey && !seenReviewed.has(reviewedKey)) {
+        seenReviewed.add(reviewedKey)
+        reviewedExtractions.push({
+          ...entry,
+          schemaRevisionId: rev.schemaRevisionId,
+        })
       }
     }
 
@@ -800,7 +805,10 @@ export class BatchStore {
         },
         { unbounded: true },
       )
-      if (page.values.length === 0) continue
+      const validEmptyCatalog =
+        state.strategy === 'CATALOG' &&
+        (page.status === 'COMPLETED' || page.finalization !== null || pin !== undefined)
+      if (page.values.length === 0 && !validEmptyCatalog) continue
 
       let selection = state.selection
       const selRow = this.q.selection(member.extractionId, this.q.selectionAt(member.extractionId, snapshotVersion))

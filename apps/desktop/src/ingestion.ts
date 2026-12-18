@@ -42,6 +42,7 @@ type IngestionRow = {
   projectId: string
   name: string
   sourcePath: string
+  sha256: string
   layout: SourceLayout
   ocr: number
   ocrModel: string | null
@@ -51,40 +52,6 @@ type IngestionRow = {
   errorMessage: string | null
   createdAt: string
   updatedAt: string
-}
-
-function projectRow(row: IngestionRow): SourceIngestion | null {
-  const base = {
-    workflowId: row.id,
-    name: displayName(row.name),
-    createdAt: row.createdAt,
-  }
-  if (row.status === 'queued') {
-    return sourceIngestionSchema.parse({ ...base, status: 'queued' })
-  }
-  if (row.status === 'parsing') {
-    return sourceIngestionSchema.parse({ ...base, status: 'parsing' })
-  }
-  if (row.status === 'succeeded') {
-    if (!row.sourceDocumentId) return null
-    return sourceIngestionSchema.parse({
-      ...base,
-      status: 'succeeded',
-      completedAt: row.updatedAt,
-      sourceDocumentId: row.sourceDocumentId,
-    })
-  }
-  const canRetry = row.sourcePath.length > 0 && existsSync(row.sourcePath)
-  return sourceIngestionSchema.parse({
-    ...base,
-    status: 'failed',
-    completedAt: row.updatedAt,
-    failure: {
-      code: row.errorCode || 'conversion_failed',
-      message: row.errorMessage || KNOWN_INGESTION_ERRORS.conversion_failed!,
-    },
-    ...(canRetry ? { retryable: true as const } : {}),
-  })
 }
 
 export class IngestionQueue {
@@ -103,6 +70,49 @@ export class IngestionQueue {
     if (!this.q.db.prepare('SELECT 1 FROM project WHERE id=?').get(projectId)) {
       throw Error('unknown_project')
     }
+  }
+
+  private canRetryRow(row: Pick<IngestionRow, 'id' | 'sha256'>): boolean {
+    if (!/^[a-f0-9]{64}$/.test(row.sha256)) return false
+    try {
+      return existsSync(this.library.stagedIngestionPath(row.id))
+    } catch {
+      return false
+    }
+  }
+
+  private projectRow(row: IngestionRow): SourceIngestion | null {
+    const base = {
+      workflowId: row.id,
+      name: displayName(row.name),
+      createdAt: row.createdAt,
+    }
+    if (row.status === 'queued') {
+      return sourceIngestionSchema.parse({ ...base, status: 'queued' })
+    }
+    if (row.status === 'parsing') {
+      return sourceIngestionSchema.parse({ ...base, status: 'parsing' })
+    }
+    if (row.status === 'succeeded') {
+      if (!row.sourceDocumentId) return null
+      return sourceIngestionSchema.parse({
+        ...base,
+        status: 'succeeded',
+        completedAt: row.updatedAt,
+        sourceDocumentId: row.sourceDocumentId,
+      })
+    }
+    const canRetry = this.canRetryRow(row)
+    return sourceIngestionSchema.parse({
+      ...base,
+      status: 'failed',
+      completedAt: row.updatedAt,
+      failure: {
+        code: row.errorCode || 'conversion_failed',
+        message: row.errorMessage || KNOWN_INGESTION_ERRORS.conversion_failed!,
+      },
+      ...(canRetry ? { retryable: true as const } : {}),
+    })
   }
 
   /** Marks interrupted queued/parsing rows from a previous crash as failed & retryable. */
@@ -146,51 +156,112 @@ export class IngestionQueue {
     }
     if (this.closing) throw Error('draining')
 
-    const baseMs = Date.now()
-    const inserted: IngestionRow[] = []
-    this.q.write(() => {
-      this.assertProject(projectId)
-      const insert = this.q.db.prepare(`
-        INSERT INTO source_ingestion(
-          id,projectId,name,sourcePath,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt
-        ) VALUES(?,?,?,?,?,?,?,'queued',NULL,NULL,NULL,?,?)
-      `)
-      for (let i = 0; i < prepared.length; i++) {
-        const item = prepared[i]!
-        const ts = new Date(baseMs + i).toISOString()
-        insert.run(
-          item.id,
-          projectId,
-          item.name,
-          item.path,
-          item.layout,
-          ocr ? 1 : 0,
-          ocrModel ?? null,
-          ts,
-          ts,
-        )
-        inserted.push({
-          id: item.id,
-          projectId,
-          name: item.name,
-          sourcePath: item.path,
-          layout: item.layout,
-          ocr: ocr ? 1 : 0,
-          ocrModel: ocrModel ?? null,
-          status: 'queued',
-          sourceDocumentId: null,
-          errorCode: null,
-          errorMessage: null,
-          createdAt: ts,
-          updatedAt: ts,
-        })
+    // Stage immutable PDF bytes inside `<profile>/ingestions/<id>.pdf` at enqueue time so
+    // replacing or deleting the external file later can never alter queued/retried bytes,
+    // and external host paths never enter SQLite (`sourcePath = ''`).
+    const staged: Array<{
+      id: string
+      name: string
+      layout: SourceLayout
+      sha256: string
+      status: 'queued' | 'failed'
+      errorCode: string | null
+      errorMessage: string | null
+    }> = []
+    try {
+      for (const item of prepared) {
+        try {
+          const { sha256 } = this.library.stageIngestionPdf(projectId, item.id, item.path)
+          staged.push({
+            id: item.id,
+            name: item.name,
+            layout: item.layout,
+            sha256,
+            status: 'queued',
+            errorCode: null,
+            errorMessage: null,
+          })
+        } catch (error) {
+          const errCode = (error as NodeJS.ErrnoException | undefined)?.code
+          const rawMsg = error instanceof Error ? error.message : ''
+          if (rawMsg === 'Unsafe archive' || errCode === 'ENOSPC' || errCode === 'EDQUOT') {
+            throw error
+          }
+          const { code, message } = classifyIngestionError(error)
+          staged.push({
+            id: item.id,
+            name: item.name,
+            layout: item.layout,
+            sha256: '',
+            status: 'failed',
+            errorCode: code,
+            errorMessage: message,
+          })
+        }
       }
-    })
-    this.schedule()
-    const ingestions = inserted.map(row => projectRow(row)!)
-    return {
-      ingestions,
-      workflowIds: ingestions.map(i => i.workflowId),
+      if (this.closing) throw Error('draining')
+
+      const baseMs = Date.now()
+      const inserted: IngestionRow[] = []
+      this.q.write(() => {
+        this.assertProject(projectId)
+        const insert = this.q.db.prepare(`
+          INSERT INTO source_ingestion(
+            id,projectId,name,sourcePath,sha256,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt
+          ) VALUES(?,?,?,'',?,?,?,?,?,NULL,?,?,?,?)
+        `)
+        for (let i = 0; i < staged.length; i++) {
+          const item = staged[i]!
+          const ts = new Date(baseMs + i).toISOString()
+          insert.run(
+            item.id,
+            projectId,
+            item.name,
+            item.sha256,
+            item.layout,
+            ocr ? 1 : 0,
+            ocrModel ?? null,
+            item.status,
+            item.errorCode,
+            item.errorMessage,
+            ts,
+            ts,
+          )
+          inserted.push({
+            id: item.id,
+            projectId,
+            name: item.name,
+            sourcePath: '',
+            sha256: item.sha256,
+            layout: item.layout,
+            ocr: ocr ? 1 : 0,
+            ocrModel: ocrModel ?? null,
+            status: item.status,
+            sourceDocumentId: null,
+            errorCode: item.errorCode,
+            errorMessage: item.errorMessage,
+            createdAt: ts,
+            updatedAt: ts,
+          })
+        }
+      })
+      if (inserted.some(row => row.status === 'queued')) {
+        this.schedule()
+      }
+      const ingestions = inserted.map(row => this.projectRow(row)!)
+      return {
+        ingestions,
+        workflowIds: ingestions.map(i => i.workflowId),
+      }
+    } catch (error) {
+      for (const item of staged) {
+        if (item.sha256) this.library.removeStagedIngestion(item.id)
+      }
+      throw error
+    } finally {
+      for (const item of staged) {
+        if (item.sha256) this.library.finishStagingIngestion(item.id)
+      }
     }
   }
 
@@ -199,7 +270,7 @@ export class IngestionQueue {
     if (workflowIds.length > MAX_NAMED_INGESTIONS) throw Error('invalid_request')
     const rows = this.q.db
       .prepare(
-        `SELECT id,projectId,name,sourcePath,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt
+        `SELECT id,projectId,name,sourcePath,sha256,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt
         FROM source_ingestion
         WHERE projectId=?
         ORDER BY createdAt DESC, rowid DESC
@@ -210,7 +281,7 @@ export class IngestionQueue {
     const byId = new Map<string, SourceIngestion>()
     const ingestions: SourceIngestion[] = []
     for (const row of rows) {
-      const projected = projectRow(row)
+      const projected = this.projectRow(row)
       if (!projected) continue
       byId.set(projected.workflowId, projected)
       ingestions.push(projected)
@@ -221,12 +292,12 @@ export class IngestionQueue {
       if (byId.has(id)) continue
       const named = this.q.db
         .prepare(
-          `SELECT id,projectId,name,sourcePath,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt
+          `SELECT id,projectId,name,sourcePath,sha256,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt
           FROM source_ingestion
           WHERE projectId=? AND id=?`,
         )
         .get(projectId, id) as unknown as IngestionRow | undefined
-      const projected = named ? projectRow(named) : null
+      const projected = named ? this.projectRow(named) : null
       if (projected) {
         byId.set(projected.workflowId, projected)
         ingestions.push(projected)
@@ -255,7 +326,7 @@ export class IngestionQueue {
     this.assertProject(projectId)
     const row = this.q.db
       .prepare(
-        `SELECT id,projectId,name,sourcePath,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt
+        `SELECT id,projectId,name,sourcePath,sha256,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt
         FROM source_ingestion
         WHERE projectId=? AND id=?`,
       )
@@ -279,7 +350,7 @@ export class IngestionQueue {
         },
       }
     }
-    if (!row.sourcePath || !existsSync(row.sourcePath)) {
+    if (!this.canRetryRow(row)) {
       throw Error('invalid_source')
     }
     const now = new Date().toISOString()
@@ -309,6 +380,7 @@ export class IngestionQueue {
       }
       this.q.db.prepare('DELETE FROM source_ingestion WHERE projectId=? AND id=?').run(projectId, id)
     })
+    this.library.removeStagedIngestion(id)
     return null
   }
 
@@ -335,24 +407,28 @@ export class IngestionQueue {
 
   private schedule(): void {
     if (this.pump || this.closing) return
-    this.pump = Promise.resolve().then(async () => {
+    const run = Promise.resolve().then(async () => {
       try {
         while (!this.closing) {
           const claimed = this.claimNext()
           if (!claimed) break
           await this.processOne(claimed)
         }
+      } catch {
+        // Background SQLite/I/O failures (e.g. disk full) must never become unhandled
+        // rejections that terminate the sidecar writer.
       } finally {
         this.pump = undefined
       }
     })
+    this.pump = run.catch(() => {})
   }
 
   private claimNext(): IngestionRow | null {
     return this.q.write(() => {
       const row = this.q.db
         .prepare(
-          `SELECT id,projectId,name,sourcePath,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt
+          `SELECT id,projectId,name,sourcePath,sha256,layout,ocr,ocrModel,status,sourceDocumentId,errorCode,errorMessage,createdAt,updatedAt
           FROM source_ingestion
           WHERE status='queued'
           ORDER BY createdAt ASC, rowid ASC
@@ -370,35 +446,43 @@ export class IngestionQueue {
 
   private async processOne(row: IngestionRow): Promise<void> {
     try {
+      if (!/^[a-f0-9]{64}$/.test(row.sha256)) throw Error('source_changed')
+      const stagedPath = this.library.stagedIngestionPath(row.id)
       const source = await this.library.importPDF(
         row.projectId,
-        row.sourcePath,
+        stagedPath,
         row.ocr === 1,
         (row.ocrModel ?? undefined) as OcrModel | undefined,
         row.layout,
+        { name: row.name, expectedSha256: row.sha256 },
       )
       const now = new Date().toISOString()
       this.q.write(() => {
         this.q.db
           .prepare(
             `UPDATE source_ingestion
-            SET status='succeeded', sourceDocumentId=?, sourcePath='', errorCode=NULL, errorMessage=NULL, updatedAt=?
+            SET status='succeeded', sourceDocumentId=?, sourcePath='', sha256='', errorCode=NULL, errorMessage=NULL, updatedAt=?
             WHERE id=?`,
           )
           .run(source.documentId, now, row.id)
       })
+      this.library.removeStagedIngestion(row.id)
     } catch (error) {
       const { code, message } = classifyIngestionError(error)
       const now = new Date().toISOString()
-      this.q.write(() => {
-        this.q.db
-          .prepare(
-            `UPDATE source_ingestion
-            SET status='failed', errorCode=?, errorMessage=?, updatedAt=?
-            WHERE id=?`,
-          )
-          .run(code, message, now, row.id)
-      })
+      try {
+        this.q.write(() => {
+          this.q.db
+            .prepare(
+              `UPDATE source_ingestion
+              SET status='failed', errorCode=?, errorMessage=?, updatedAt=?
+              WHERE id=?`,
+            )
+            .run(code, message, now, row.id)
+        })
+      } catch {
+        // Ignore secondary SQLite write failure (e.g. disk full) so the pump exits cleanly.
+      }
     }
   }
 }

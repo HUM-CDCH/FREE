@@ -1066,7 +1066,7 @@ def _surya_transcribe_crop(
                             block_crop = _crop_block(rgb, polygon)
                             try:
                                 budget = min(max(item["count"] + 100, 64), SURYA_BLOCK_CEILING)
-                                b_raw, b_in, b_out, b_capped, b_gen_err, _, _ = generate_with_retries(
+                                b_raw, b_in, b_out, b_capped, b_gen_err, b_failed_text, _ = generate_with_retries(
                                     block_crop, BLOCK_PROMPT, budget,
                                 )
                             finally:
@@ -1074,10 +1074,18 @@ def _surya_transcribe_crop(
                             total_in += b_in
                             total_out += b_out
                             any_capped = any_capped or b_capped
-                            b_err = b_gen_err or b_capped or _has_repeat_loop(b_raw)
+                            b_html = _strip_fences(b_raw).strip()
+                            b_err = (
+                                b_gen_err
+                                or b_capped
+                                or _has_repeat_loop(b_raw)
+                                or (b_failed_text and not html_to_text(b_html).strip())
+                            )
+                            if b_failed_text:
+                                failed_text = True
                             blocks.append({
                                 "bbox": bbox, "polygon": polygon, "label": label, "raw_label": raw_label,
-                                "reading_order": idx, "html": "" if b_err else _strip_fences(b_raw).strip(),
+                                "reading_order": idx, "html": "" if b_err else b_html,
                                 "skipped": False, "error": b_err, "confidence": 0.0 if b_err else 1.0,
                             })
                     if layout_failed or (not blocks and not is_blank):

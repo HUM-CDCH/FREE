@@ -734,3 +734,49 @@ test('Engine preserves context_exceeded from preflight probe instead of reportin
   assert.equal(finished.state, 'failed')
   assert.equal((db.prepare('SELECT error FROM job WHERE id=?').get(job.id) as { error: string }).error, 'context_exceeded')
 })
+
+test('P3 R1 #6: Engine.admit enforces BATCH_EXTRACTION_SELECTION_LIMIT (50) for batch mode', async (t) => {
+  const { lib, req, engine } = await setup(t)
+  lib.approve(req.schemaId)
+  const tooMany = Array.from({ length: 51 }, () => randomUUID())
+  assert.throws(
+    () => engine.admit({ ...req, request: randomUUID(), mode: 'batch', sourceIds: tooMany }),
+    /invalid_batch_selection/,
+  )
+})
+
+test('P3 R1 #13: Engine tracks active document during post-complete shutdown and continues draining queued jobs if a finished job row disappears', async (t) => {
+  const { q, db, lib, a, b, req } = await setup(t)
+  lib.approve(req.schemaId)
+  const completedPublished = Promise.withResolvers<void>()
+  const releaseShutdown = Promise.withResolvers<void>()
+  const ran: string[] = []
+  const eng = new Engine(q, lib, async (job) => {
+    ran.push(job.id)
+    if (ran.length === 1) {
+      // Simulate real worker: publish final checkpoint (marks job complete in SQLite) BEFORE Python closes!
+      q.publish(job, 1, answer, true)
+      completedPublished.resolve()
+      return { finished: releaseShutdown.promise, control() {} }
+    }
+    q.publish(job, 1, answer, true)
+    return { finished: Promise.resolve(), control() {} }
+  })
+
+  const [j1, j2] = eng.admit({ ...req, request: randomUUID(), mode: 'batch', sourceIds: [a.id, b.id] })
+  await completedPublished.promise
+  assert.equal(q.get(j1.id).state, 'complete')
+  assert.equal(
+    eng.isDocumentActive(a.documentId),
+    true,
+    'Engine MUST report document active until worker finishes shutting down (#13)',
+  )
+  assert.equal(eng.isProjectActive(req.projectId), true)
+
+  // Even if the completed job row disappears during worker shutdown, Engine MUST NOT strand j2!
+  db.prepare('DELETE FROM job WHERE id=?').run(j1.id)
+  releaseShutdown.resolve()
+  await eng.idle()
+  assert.equal(eng.isDocumentActive(a.documentId), false)
+  assert.equal(q.get(j2.id).state, 'complete', 'remaining queued job j2 MUST run to completion instead of stranding (#13)')
+})
