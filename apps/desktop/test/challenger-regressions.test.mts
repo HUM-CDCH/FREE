@@ -21,12 +21,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import * as React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { tables as adviceTables } from '../src/advice.ts'
-import { migrate } from '../src/archive.ts'
+import { legacyAdviceV2, legacyLibraryV1, legacyQueueV4, migrate } from '../src/archive.ts'
 import { Connections } from '../src/connections.ts'
 import { Engine } from '../src/engine.ts'
 import { render } from '../src/export.ts'
-import { Library, tables as libraryTables } from '../src/library.ts'
+import { Library } from '../src/library.ts'
 import { models, type OcrModel } from '../src/models.ts'
 import { Preparation, type ComponentInventory, type Status } from '../src/preparation.ts'
 import { Queue, schema as queueTables } from '../src/queue.ts'
@@ -357,7 +356,7 @@ test('Preparation & Workspace: batch validation, read-only/junction removal, ver
   await vault1.call('deleteWeights', { kind: 'surya' })
   vault1.close()
 
-  // v2 -> v3 migration rollback & backup + corrupt preference fallback
+  // v2 -> v4 migration rollback & backup + corrupt preference fallback
   const v2Profile = join(dir, 'v2-profile')
   mkdirSync(v2Profile)
   mkdirSync(join(v2Profile, 'pdfs'))
@@ -366,7 +365,7 @@ test('Preparation & Workspace: batch validation, read-only/junction removal, ver
   const v2DbPath = join(v2Profile, 'archive.sqlite')
   {
     const db = new DatabaseSync(v2DbPath)
-    db.exec(queueTables + libraryTables + adviceTables)
+    db.exec(legacyQueueV4 + legacyLibraryV1 + legacyAdviceV2)
     db.exec('PRAGMA user_version=2')
     db.prepare('INSERT INTO project VALUES(?,?)').run(randomUUID(), 'Legacy V2')
     db.exec('PRAGMA query_only=ON')
@@ -538,6 +537,7 @@ test('UI helpers: already-installed wizard skips downloads, CUDA 100% state, Boa
         value: {
           data: {
             projects: [],
+            projectSources: [],
             projectId: undefined,
             jobs: [],
             active: true,
@@ -553,11 +553,14 @@ test('UI helpers: already-installed wizard skips downloads, CUDA 100% state, Boa
               queue: [{ kind: 'cuda', state: 'downloading', bytes: 100, total: 100 }],
             },
             cuda: { repo: 'free/cuda', revision: 'a'.repeat(40), size: 100, expanded: 200, installed: false },
+            codexRuntime: null,
             modelInventory: fallbackInventory({ repo: 'free/cuda', revision: 'a'.repeat(40), size: 100, expanded: 200, installed: false }),
             preferences: { setupWizard: { completed: false, skipped: false }, ocrModel: 'surya', ocrModelChosen: false, wizardNeeded: true },
             roles: { chat: undefined, schema: undefined, extract: undefined },
+            effectiveRoles: { chat: null, schema: null, extract: null },
             sources: [],
             schemas: [],
+            extractionSchemas: [],
           },
           busy: '',
           error: '',

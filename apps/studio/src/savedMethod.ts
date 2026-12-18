@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { activeMethod, type ExtractionMethodIntent } from 'extraction/extraction-method'
 import type { ExtractionStrategy } from '../shared/extraction.contract'
 import type { ModelConfig } from '../shared/modelConfig.contract'
+import { assertDefaultBatchApiAllowed, BatchApiContext } from './batchApi'
 import { apiErrorText, getModelConfig, onModelConfigSaved } from './providerConfig/providerConfig.data'
 
 /** The account's saved configuration used by a start view. */
@@ -21,6 +22,7 @@ export type SavedMethodState =
 /** The signed-in account's saved configuration for a start view, read on mount and on `refresh()`. Keys are never
  *  part of it. */
 export function useSavedMethod(): { state: SavedMethodState; refresh: () => Promise<SavedMethodSource | null> } {
+  const batchApi = useContext(BatchApiContext)
   const [state, setState] = useState<SavedMethodState>({ status: 'loading' })
   const current = useRef<AbortController | null>(null)
   const refresh = useCallback(async () => {
@@ -29,21 +31,29 @@ export function useSavedMethod(): { state: SavedMethodState; refresh: () => Prom
     current.current = controller
     setState({ status: 'loading' })
     try {
-      const { config } = await getModelConfig(controller.signal)
+      const ready = batchApi
+        ? await batchApi.readSavedMethod(controller.signal)
+        : (assertDefaultBatchApiAllowed(), { config: (await getModelConfig(controller.signal)).config })
       if (controller.signal.aborted) return null
-      const ready = { config }
       setState({ status: 'ready', ...ready })
       return ready
     } catch (cause) {
       if (!controller.signal.aborted) setState({ status: 'error', message: apiErrorText(cause) })
       return null
     }
-  }, [])
+  }, [batchApi])
   // An Apply in this page is the saved document: it replaces any read still in flight.
-  useEffect(() => onModelConfigSaved((config) => {
-    current.current?.abort()
-    setState({ status: 'ready', config })
-  }), [])
+  useEffect(() => {
+    const onSaved = (config: ModelConfig) => {
+      current.current?.abort()
+      setState({ status: 'ready', config })
+    }
+    if (batchApi) {
+      return batchApi.subscribeSavedMethod?.(onSaved)
+    }
+    assertDefaultBatchApiAllowed()
+    return onModelConfigSaved(onSaved)
+  }, [batchApi])
   useEffect(() => {
     let mounted = true
     // Deferred so the effect body itself schedules no state update; an unmount before then reads nothing.

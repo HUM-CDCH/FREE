@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { durableCellApprovalSchema, durableCorrectionSchema, durableValueSchema,
@@ -6,7 +6,19 @@ import { durableCellApprovalSchema, durableCorrectionSchema, durableValueSchema,
 import { isRecord, schemaNodesToZod, schemaPathNames } from 'extraction/schema'
 import { cellNode, tableCellReview, type CellEdit } from 'extraction/table-cell-review'
 import type { DurableExportValue } from 'extraction-result-export'
+import {
+  CELLS_SLOT,
+  computeCutDigestFromDb,
+  fieldMeaning,
+  legacyValueDigest,
+  modelDigest,
+  projectEvidenceLink,
+  stableJson,
+  stripDisplayEvidence,
+} from './durable-helpers.ts'
 import type { Queue } from './queue.ts'
+
+export { CELLS_SLOT }
 
 const command = z.strictObject({
   action: durableCorrectionSchema.shape.action,
@@ -14,21 +26,58 @@ const command = z.strictObject({
   choices: durableCorrectionSchema.shape.choices,
   value: z.unknown().optional(),
 })
-export type Decision = { action: 'APPROVED' | 'EDITED' | 'REJECTED' | 'PENDING'; value?: unknown; path?: ResultPath; choices?: unknown[] }
-type Saved = { version: number; revision: number; decision: Decision; digest: string }
+export type Decision = {
+  action: 'APPROVED' | 'EDITED' | 'REJECTED' | 'PENDING'
+  value?: unknown
+  path?: ResultPath
+  choices?: unknown[]
+  approvedCells?: ResultPath[]
+  editedCells?: CellEdit[]
+  evidence?: { anchorId: string; occurrenceIds: string[] }[]
+  included?: boolean
+  expectedRevision?: number
+  snapshotVersion?: number
+}
+type Saved = { version: number; revision: number; valueRevision: number; decision: Decision; digest: string }
 type Reviewed = DurableValue & DurableExportValue
-export type Page = { version: number; revision: number; finalized: boolean; remaining: number; values: Reviewed[] }
+export type PageProvenance = {
+  model: string
+  provider: string
+  baseUrl: string
+  strategy: 'ARTICLE' | 'CATALOG'
+  schemaRevisionId: string
+}
+export type Page = {
+  version: number
+  revision: number
+  finalized: boolean
+  remaining: number
+  values: Reviewed[]
+  decisionRevisions?: Record<string, number>
+  provenance?: PageProvenance
+}
 
-// Each edit adds one row, even on large tables. The path is relative to the stable value.
+// Each edit adds one row, even on large tables. Whole-value decisions use slot '[]', atomic snapshot-scoped cell
+// snapshots use slot '__cells__', and legacy v4 single-cell rows use the relative path JSON.
 export const tables = `
 CREATE TABLE IF NOT EXISTS correction(
-  project TEXT, revision INTEGER, job TEXT NOT NULL, version INTEGER NOT NULL, valueId TEXT NOT NULL,
+  project TEXT, revision INTEGER, id TEXT UNIQUE NOT NULL,
+  job TEXT NOT NULL, version INTEGER NOT NULL, valueId TEXT NOT NULL,
+  valueRevision INTEGER NOT NULL,
   slot TEXT NOT NULL, digest TEXT NOT NULL, decision TEXT NOT NULL CHECK(json_valid(decision)),
+  included INTEGER NOT NULL DEFAULT 0 CHECK(included IN (0,1)),
+  candidate TEXT CHECK(candidate IS NULL OR json_valid(candidate)),
+  createdAt TEXT NOT NULL,
   PRIMARY KEY(project,revision), FOREIGN KEY(job,version) REFERENCES checkpoint ON DELETE CASCADE
 ) STRICT;
 CREATE INDEX IF NOT EXISTS corrected_values ON correction(job,valueId,slot,revision);
+CREATE INDEX IF NOT EXISTS corrected_value_revisions ON correction(job,valueId,valueRevision);
 CREATE TABLE IF NOT EXISTS finalization(
-  job TEXT, version INTEGER, revision INTEGER, PRIMARY KEY(job,version,revision),
+  job TEXT, version INTEGER, revision INTEGER,
+  id TEXT UNIQUE NOT NULL,
+  decisionDigest TEXT NOT NULL,
+  createdAt TEXT NOT NULL,
+  PRIMARY KEY(job,version,revision),
   FOREIGN KEY(job,version) REFERENCES checkpoint ON DELETE CASCADE
 ) STRICT;
 CREATE TABLE IF NOT EXISTS review_limit(
@@ -41,32 +90,125 @@ CREATE TRIGGER IF NOT EXISTS seal_review AFTER INSERT ON checkpoint WHEN new.ver
 END;
 `
 
-// Queue delivers canonical object keys. Locations and the order of competing readings may change.
-function digest(value: DurableValue) {
-  const readings = value.disagreement?.map(entry => JSON.stringify([entry.path,
-    entry.alternatives.map(a => JSON.stringify(a.value)).sort()])).sort()
-  return createHash('sha256').update(JSON.stringify([value.recordId, value.fieldId,
-    value.node, value.processing, value.modelValue, readings])).digest('hex')
+export function buildCandidate(
+  id: string,
+  value: DurableValue,
+  decision: { value?: unknown; evidence?: readonly { anchorId: string; occurrenceIds: string[] }[] },
+  sourceRevisionId: string,
+  context?: Record<string, unknown>,
+  options?: { omitSourceContext?: boolean },
+) {
+  const evidence = decision.evidence ?? []
+  return {
+    id,
+    fieldId: value.fieldId,
+    meaning: fieldMeaning(value.node),
+    node: value.node,
+    modelDigest: modelDigest(value),
+    value: decision.value ?? null,
+    sourceContext: options?.omitSourceContext
+      ? null
+      : stableJson({
+          ...(context ?? {
+            modelEvidence: stripDisplayEvidence(value.evidence),
+            modelGrounding: value.grounding,
+          }),
+          sourceRevisionId,
+          recordId: value.recordId,
+          modelValue: value.modelValue,
+        }),
+    grounded: evidence.length > 0,
+  }
 }
 
-function project(value: DurableValue, changes?: Map<string, Saved>): Reviewed {
-  const links = value.evidence.map(({ anchorId, producer }) => ({ evidenceAnchorId: anchorId, resultPath: producer.path }))
-  const approvedCells: ResultPath[] = [], editedCells: CellEdit[] = []
+function project(value: DurableValue, _pageVersion: number, rows?: readonly (Saved & { slot: string })[]): Reviewed {
+  const links = value.evidence.map(({ anchorId, producer }) => projectEvidenceLink(producer, anchorId))
+  let approvedCells: ResultPath[] = []
+  let editedCells: CellEdit[] = []
   let correction: Reviewed['correction'] = null
   let historicalCorrection: Saved | null = null
-  if (changes) {
-    const identity = digest(value)
-    for (const [slot, saved] of changes) {
-      if (saved.decision.action === 'PENDING') continue
-      if (identity !== saved.digest) {
-        historicalCorrection = saved
-      } else if (slot === '[]') {
-        correction = saved
+  if (rows && rows.length > 0) {
+    const identity = legacyValueDigest(value)
+    const legacyApproved = new Map<string, ResultPath>()
+    const legacyEdited = new Map<string, CellEdit>()
+    let hasCellSnapshot = false
+    for (const saved of rows) {
+      if (saved.slot === CELLS_SLOT) {
+        if (identity !== saved.digest) {
+          historicalCorrection = saved
+          continue
+        }
+        const rebase = (p: readonly (string | number)[]): ResultPath =>
+          p.length > value.path.length && p[0] === 'records' && p[2] === value.path[2] && p[1] !== value.path[1]
+            ? [p[0], value.path[1]!, ...p.slice(2)]
+            : [...p]
+        hasCellSnapshot = true
+        legacyApproved.clear()
+        legacyEdited.clear()
+        approvedCells = (saved.decision.approvedCells ?? []).map(rebase)
+        editedCells = (saved.decision.editedCells ?? []).map(e => ({ ...e, path: rebase(e.path) }))
+        if (saved.decision.action !== 'PENDING') {
+          correction = saved
+        } else {
+          correction = null
+        }
+      } else if (saved.slot === '[]') {
+        if (saved.decision.action === 'PENDING') {
+          correction = null
+          historicalCorrection = null
+          hasCellSnapshot = false
+          approvedCells = []
+          editedCells = []
+          legacyApproved.clear()
+          legacyEdited.clear()
+        } else if (identity !== saved.digest) {
+          historicalCorrection = saved
+          correction = null
+        } else {
+          correction = saved
+          if (saved.decision.action !== 'APPROVED') {
+            hasCellSnapshot = false
+            approvedCells = []
+            editedCells = []
+            legacyApproved.clear()
+            legacyEdited.clear()
+          }
+        }
       } else {
-        const path = [...value.path, ...JSON.parse(slot)]
-        if (saved.decision.action === 'APPROVED') approvedCells.push(path)
-        else editedCells.push({ path, value: saved.decision.value as CellEdit['value'] })
+        if (saved.decision.action === 'PENDING') {
+          legacyApproved.delete(saved.slot)
+          legacyEdited.delete(saved.slot)
+          if (hasCellSnapshot) {
+            const target = [...value.path, ...JSON.parse(saved.slot)]
+            approvedCells = approvedCells.filter(p => !isDeepStrictEqual(p, target))
+            editedCells = editedCells.filter(e => !isDeepStrictEqual(e.path, target))
+          }
+        } else if (identity !== saved.digest) {
+          historicalCorrection = saved
+        } else {
+          const path = [...value.path, ...JSON.parse(saved.slot)]
+          if (saved.decision.action === 'APPROVED') {
+            legacyEdited.delete(saved.slot)
+            legacyApproved.set(saved.slot, path)
+            if (hasCellSnapshot) {
+              editedCells = editedCells.filter(e => !isDeepStrictEqual(e.path, path))
+              if (!approvedCells.some(p => isDeepStrictEqual(p, path))) approvedCells.push(path)
+            }
+          } else {
+            legacyApproved.delete(saved.slot)
+            const edit = { path, value: saved.decision.value as CellEdit['value'] }
+            legacyEdited.set(saved.slot, edit)
+            if (hasCellSnapshot) {
+              approvedCells = approvedCells.filter(p => !isDeepStrictEqual(p, path))
+              editedCells = [...editedCells.filter(e => !isDeepStrictEqual(e.path, path)), edit]
+            }
+          }
+        }
       }
+    }
+    if (!hasCellSnapshot) {
+      approvedCells = [...legacyApproved.values()]
+      editedCells = [...legacyEdited.values()]
     }
     const count = approvedCells.length + editedCells.length
     if (count) {
@@ -136,7 +278,23 @@ export class Reviews {
   }
 
   private revision(project: string) {
-    return Number(this.q.db.prepare('SELECT coalesce(max(revision),0) AS n FROM correction WHERE project=?').get(project)!.n)
+    return Number(
+      this.q.db
+        .prepare(
+          `SELECT max(
+            coalesce((SELECT max(revision) FROM correction WHERE project=?), 0),
+            coalesce((SELECT max(f.revision) FROM finalization f JOIN job j ON j.id=f.job WHERE j.project=?), 0),
+            coalesce((SELECT max(rl.revision) FROM review_limit rl JOIN job j ON j.id=rl.job WHERE j.project=?), 0)
+          ) AS n`,
+        )
+        .get(project, project, project)!.n,
+    )
+  }
+
+  private valueRevision(job: string, valueId: string) {
+    return Number(
+      this.q.db.prepare('SELECT coalesce(max(valueRevision),0) AS n FROM correction WHERE job=? AND valueId=?').get(job, valueId)!.n,
+    )
   }
 
   read(job: string, version?: number, revision?: number): Page {
@@ -146,29 +304,53 @@ export class Reviews {
     if (!Number.isSafeInteger(version) || version < 0 || version > head.version || !version && head.version)
       throw Error('Unknown result version')
     const limit = version < head.version && db.prepare('SELECT revision FROM review_limit WHERE job=? AND version=?').get(job, version)
-    const latest = limit ? Number(limit.revision) : this.revision(head.inputs.projectId)
+    const maxFinAtVersion = version < head.version
+      ? Number(db.prepare('SELECT coalesce(max(revision),0) AS n FROM finalization WHERE job=? AND version=?').get(job, version)!.n)
+      : 0
+    const latest = limit ? Math.max(Number(limit.revision), maxFinAtVersion) : this.revision(head.inputs.projectId)
     revision ??= latest
     if (!Number.isSafeInteger(revision) || revision < 0 || revision > latest) throw Error('Unknown decision version')
-    const changes = new Map<string, Map<string, Saved>>()
-    // SQLite returns the row owning the unique maximum revision within each value and cell.
-    const selected = db.prepare(`SELECT valueId,slot,version,max(revision) AS revision,digest,decision
-      FROM correction WHERE job=? AND version<=? AND revision<=? GROUP BY valueId,slot ORDER BY revision`)
+    const changes = new Map<string, (Saved & { slot: string })[]>()
+    const maxRevisions = new Map<string, number>()
+    const selected = db.prepare(`SELECT valueId,slot,version,revision,valueRevision,digest,decision
+      FROM correction WHERE job=? AND version<=? AND revision<=? ORDER BY revision ASC`)
     for (const row of selected.iterate(job, version, revision)) {
       const id = String(row.valueId)
-      let cells = changes.get(id)
-      if (!cells) changes.set(id, cells = new Map())
-      cells.set(String(row.slot), { version: Number(row.version), revision: Number(row.revision),
-        digest: String(row.digest), decision: JSON.parse(String(row.decision)) })
+      const rev = Number(row.revision)
+      if (rev > (maxRevisions.get(id) ?? 0)) maxRevisions.set(id, rev)
+      let list = changes.get(id)
+      if (!list) changes.set(id, list = [])
+      list.push({
+        slot: String(row.slot),
+        version: Number(row.version),
+        revision: rev,
+        valueRevision: Number(row.valueRevision),
+        digest: String(row.digest),
+        decision: JSON.parse(String(row.decision)),
+      })
     }
     const raw = this.q.latest(job, version)?.snapshot.values ?? []
-    const values = durableValueSchema.array().parse(raw).map(value => project(value, changes.get(value.id)))
+    const values = durableValueSchema.array().parse(raw).map(value => project(value, version, changes.get(value.id)))
     const remaining = values.filter(v => v.processing === 'saved' && !v.correction).length
     const finalized = !!db.prepare(`SELECT 1 FROM finalization
       WHERE job=? AND version=?
         AND revision >= coalesce((SELECT max(revision) FROM correction WHERE job=? AND version<=? AND revision<=?), 0)
         AND revision <= ?`)
       .get(job, version, job, version, revision, revision)
-    return { version, revision, values, remaining, finalized }
+    const decisionRevisions: Record<string, number> = Object.fromEntries(maxRevisions)
+    const selRow = version > 0
+      ? db.prepare('SELECT inputs FROM selection WHERE job=? AND id=?').get(job, this.q.selectionAt(job, version))
+      : undefined
+    const selInputs: Record<string, unknown> = selRow ? JSON.parse(String(selRow.inputs)) : head.inputs
+    const target = isRecord(selInputs.target) ? selInputs.target : undefined
+    const provenance: PageProvenance = {
+      model: typeof target?.model === 'string' ? target.model : typeof selInputs.model === 'string' ? selInputs.model : '',
+      provider: typeof target?.provider === 'string' ? target.provider : '',
+      baseUrl: typeof target?.baseUrl === 'string' ? target.baseUrl : '',
+      strategy: selInputs.strategy === 'ARTICLE' ? 'ARTICLE' : 'CATALOG',
+      schemaRevisionId: typeof selInputs.schemaRevisionId === 'string' ? selInputs.schemaRevisionId : '',
+    }
+    return { version, revision, values, remaining, finalized, decisionRevisions, provenance }
   }
 
   private current(job: string, version: number, revision: number) {
@@ -178,15 +360,46 @@ export class Reviews {
     return head
   }
 
-  decide(job: string, version: number, expectedRevision: number, valueId: string, decision: Decision): Page {
+  decide(
+    job: string,
+    version: number,
+    expectedRevision: number,
+    valueId: string,
+    decision: Decision,
+    options?: { omitSourceContext?: boolean; omitCandidate?: boolean },
+  ): Page {
     const value = this.read(job, version, expectedRevision).values.find(v => v.id === valueId)
     if (!value) throw Error('Unknown value')
     const valid = validate(value, decision)
-    const identity = digest(value)
+    const identity = legacyValueDigest(value)
+    const omitCandidate = options?.omitCandidate === true
+    const omitSourceContext = options?.omitSourceContext === true
     this.q.write(() => {
       const { inputs } = this.current(job, version, expectedRevision)
-      this.q.db.prepare('INSERT INTO correction VALUES(?,?,?,?,?,?,?,?)')
-        .run(inputs.projectId, expectedRevision + 1, job, version, valueId, valid.slot, identity, JSON.stringify(valid.decision))
+      const id = randomUUID()
+      const nextValRev = this.valueRevision(job, valueId) + 1
+      const included = !omitCandidate && !omitSourceContext && valid.slot === '[]' && valid.decision.action === 'EDITED' ? 1 : 0
+      const candidate = omitCandidate
+        ? null
+        : buildCandidate(id, value, valid.decision, inputs.sourceRevisionId, undefined, { omitSourceContext })
+      const now = new Date().toISOString()
+      this.q.db.prepare(`INSERT INTO correction(
+        project,revision,id,job,version,valueId,valueRevision,slot,digest,decision,included,candidate,createdAt
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        inputs.projectId,
+        expectedRevision + 1,
+        id,
+        job,
+        version,
+        valueId,
+        nextValRev,
+        valid.slot,
+        identity,
+        JSON.stringify(valid.decision),
+        included,
+        candidate ? JSON.stringify(candidate) : null,
+        now,
+      )
     })
     return this.read(job, version, expectedRevision + 1)
   }
@@ -194,10 +407,15 @@ export class Reviews {
   finalize(job: string, version: number, expectedRevision: number): Page {
     const page = this.read(job, version, expectedRevision)
     if (page.remaining) throw Error('Unreviewed values')
+    const valuesById = new Map(page.values.map(v => [v.id, v]))
     this.q.write(() => {
       const { state } = this.current(job, version, expectedRevision)
       if (state !== 'complete' && state !== 'stopped') throw Error('Extraction not drained')
-      this.q.db.prepare('INSERT OR IGNORE INTO finalization VALUES(?,?,?)').run(job, version, expectedRevision)
+      const decisionDigest = computeCutDigestFromDb(this.q.db, job, version, expectedRevision, valuesById)
+      const now = new Date().toISOString()
+      this.q.db.prepare(
+        'INSERT OR IGNORE INTO finalization(job,version,revision,id,decisionDigest,createdAt) VALUES(?,?,?,?,?,?)',
+      ).run(job, version, expectedRevision, randomUUID(), decisionDigest, now)
     })
     return { ...page, finalized: true }
   }

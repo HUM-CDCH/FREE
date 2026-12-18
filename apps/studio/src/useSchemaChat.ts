@@ -1,18 +1,61 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { SchemaNode } from 'extraction/schema'
-import { deleteModelOperation, requestSchemaChat, requestSchemaEdit } from './api'
-import type { ChatHistory, ChatWhere } from '../shared/schemaChat.contract'
+import { deleteModelOperation, requestSchemaChat, requestSchemaEdit, type SchemaModelContext, type SourceModelContext } from './api'
+import type { ChatHistory, ChatView, ChatWhere, SchemaChatReply } from '../shared/schemaChat.contract'
+import type { SchemaEditResponse } from '../shared/schemaEdit.contract'
 import { offerText, type ChatOffer } from './chatGuide'
 import type { SchemaEditorController } from './currentSchemaRevision'
 import { deriveSchemaProposal } from '../shared/schemaChanges'
-import { useSchemaInstructions, type SchemaInstructions } from './useSchemaInstructions'
+import { useSchemaInstructions, type SchemaInstruction, type SchemaInstructions } from './useSchemaInstructions'
+import type { CorrectionDocument, CorrectionTarget } from './useResultCorrections'
 import { useSchemaProposalReview, type SchemaProposalReview } from './useSchemaProposalReview'
 import { useModelOperationRecovery } from './useModelOperationRecovery'
 import { schemaAncestorIds } from './schemaEditorTree'
-import { boundedHistory, useProjectChatLog } from './projectChat'
+import { boundedHistory, useProjectChatLog, type ProjectChatTransport } from './projectChat'
 import { PROJECT_CHAT_TEXT_LIMIT, type ProjectChatEntry } from '../shared/projectChat.contract'
 
+export type SchemaChatTransport = {
+  chat: (
+    context: SourceModelContext,
+    message: string,
+    signal: AbortSignal,
+    operationId: string,
+    history: ChatHistory,
+    offer: string | null,
+    capturedTargets?: unknown,
+  ) => Promise<SchemaChatReply>
+  edit: (
+    context: SchemaModelContext,
+    instruction: string,
+    signal: AbortSignal,
+    operationId: string,
+    history: ChatHistory,
+    offer: string | null,
+    direct: boolean,
+    where: ChatWhere | null,
+    editToken?: string,
+    capturedTargets?: unknown,
+  ) => Promise<SchemaEditResponse>
+  /** Optional synchronous snapshot of active provider targets captured before pre-IPC autosave flushes. */
+  captureTargets?: () => unknown
+  cancelOperation: (operationId: string) => Promise<void>
+  projectChat?: ProjectChatTransport
+  disableRecovery?: boolean
+}
+
 const EMPTY_NODES: SchemaNode[] = []
+const useIsomorphicLayoutEffect = typeof document !== 'undefined' ? useLayoutEffect : useEffect
+function isRejectedSecretError(err: unknown): boolean {
+  if (typeof err === 'string') return err === 'secret_in_message'
+  if (typeof err === 'object' && err !== null && 'code' in err && (err as { code?: unknown }).code === 'secret_in_message') {
+    return true
+  }
+  if (err instanceof Error) {
+    return err.message === 'secret_in_message' || /remove the api key/i.test(err.message)
+  }
+  return false
+}
+
 /** The reply when the researcher turns down what was offered and asks for nothing else (no action). */
 export const NO_ACTION_REPLY = 'If you need help, please use the chat box below.'
 /** The reply to a request to extract before there is a template to extract with. */
@@ -30,7 +73,15 @@ export const TEMPLATE_CHANGE_NONE_REPLY = 'The template already covers this. To 
 export type HeardRequest = {
   action: 'generate' | 'confirm' | 'correct'
   offer: ChatOffer | null
-  said?: { message: string; history: ChatHistory }
+  generateToken?: string
+  extractToken?: string
+  said?: {
+    message: string
+    history: ChatHistory
+    target?: CorrectionTarget | null
+    view?: ChatView | null
+    correctionToken?: string
+  }
 }
 
 /** A conversation entry: a message, a guided step the researcher answered (its title and the choice made), or the
@@ -45,22 +96,59 @@ export type ChatMsg =
 /** Where a chat is kept: its Project Context, and the Source Document open now. */
 export type ChatScope = { projectContextId: string; sourceDocumentId: string; name: string }
 
-const clamp = (text: string) => text.slice(0, PROJECT_CHAT_TEXT_LIMIT)
+/** Truncates a string to at most `limit` UTF-16 code units without ever leaving a lone surrogate. */
+function sliceUtf16Safe(text: string, limit: number): string {
+  const safe = typeof text.toWellFormed === 'function' ? text.toWellFormed() : text
+  if (safe.length <= limit) return safe
+  let end = limit
+  if (end > 0) {
+    const code = safe.charCodeAt(end - 1)
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1
+  }
+  return safe.slice(0, end)
+}
+const clamp = (text: string) => sliceUtf16Safe(text, PROJECT_CHAT_TEXT_LIMIT)
 function chatEntry(message: ChatMsg): ProjectChatEntry {
   switch (message.role) {
-    case 'step': return { kind: 'step', title: message.title.slice(0, 500), choice: message.choice.slice(0, 500) }
-    case 'document': return { kind: 'document', sourceDocumentId: message.sourceDocumentId, name: message.name.slice(0, 500) }
+    case 'step': return { kind: 'step', title: sliceUtf16Safe(message.title, 500), choice: sliceUtf16Safe(message.choice, 500) }
+    case 'document': return { kind: 'document', sourceDocumentId: message.sourceDocumentId, name: sliceUtf16Safe(message.name, 500) }
     case 'instruction': throw new Error('An instruction is kept by its own entry.')
     default: return { kind: 'message', role: message.role, text: clamp(message.text) }
   }
 }
-/** What the model reads of the conversation: messages, and a note for each step answered and each document turned to,
- *  so a message can follow on from a choice made in a step. */
-const historyOf = (messages: readonly ChatMsg[]): ChatHistory => messages.flatMap((message): ChatHistory =>
-  message.role === 'instruction' ? []
-    : message.role === 'step' ? [{ role: 'note', text: `The researcher chose “${message.choice}” at the step “${message.title}”.` }]
-      : message.role === 'document' ? [{ role: 'note', text: `The researcher turned to the Source Document “${message.name}”.` }]
-        : [message])
+/**
+ * Builds chronological model chat history from the conversation transcript and kept instructions,
+ * preserving every document-turn note in place beside the pre- and post-template messages (ADR 0028).
+ */
+function buildChatHistory(messages: readonly ChatMsg[], instructionItems: readonly SchemaInstruction[]): ChatHistory {
+  const byId = new Map(instructionItems.map((item) => [item.id, item]))
+  const seen = new Set<string>()
+  const timeline: ChatHistory = messages.flatMap((message): ChatHistory => {
+    if (message.role === 'instruction') {
+      const item = byId.get(message.id)
+      if (!item) return []
+      seen.add(item.id)
+      return [
+        { role: 'user', text: item.text },
+        { role: 'assistant', text: item.answer ?? 'Recorded as an instruction for template generation.' },
+      ]
+    }
+    if (message.role === 'step') {
+      return [{ role: 'note', text: `The researcher chose “${message.choice}” at the step “${message.title}”.` }]
+    }
+    if (message.role === 'document') {
+      return [{ role: 'note', text: `The researcher turned to the Source Document “${message.name}”.` }]
+    }
+    return [message]
+  })
+  const unplaced: ChatHistory = instructionItems
+    .filter((item) => !seen.has(item.id))
+    .flatMap((item): ChatHistory => [
+      { role: 'user', text: item.text },
+      { role: 'assistant', text: item.answer ?? 'Recorded as an instruction for template generation.' },
+    ])
+  return unplaced.length > 0 ? [...unplaced, ...timeline] : timeline
+}
 
 export type SchemaChat = {
   readonly instructions: SchemaInstructions
@@ -82,11 +170,12 @@ export type SchemaChat = {
   /** Groups to expand so a proposal's changes show; `seq` changes with every request. */
   readonly revealed: { seq: number; ids: ReadonlySet<string> }
   /** Sends an edit request after the first schema: answered, a proposal to review, or a request for the page. `offer`
-   *  is the step the chat shows beside it, which a "yes" agrees to; `where` is where it was said (ADR 0040). */
-  send(text: string, offer?: ChatOffer | null, where?: ChatWhere | null): Promise<void>
+   *  is the step the chat shows beside it, which a "yes" agrees to; `where` is where it was said (ADR 0040);
+   *  `correctionTarget` pins the displayed Results snapshot when sent (ADRs 0035, 0040). */
+  send(text: string, offer?: ChatOffer | null, where?: ChatWhere | null, correctionTarget?: CorrectionTarget | null): Promise<void>
   /** Proposes a template change the chat decided a request to change results needs (ADR 0037): said as the
    *  assistant's, sent with the conversation before it, and proposed as it is. Its proposal offers a run with it. */
-  proposeTemplateChange(instruction: string, history: ChatHistory): Promise<void>
+  proposeTemplateChange(instruction: string, history: ChatHistory, editToken?: string): Promise<void>
   /** The pending proposal is a template change for a request to change results: applying it may run the extraction. */
   readonly proposalReruns: boolean
   /** Sends the instructions draft, or `message` from a step, before the first schema: a question is answered, a request
@@ -99,7 +188,7 @@ export type SchemaChat = {
   /** True when the proposal was applied. */
   apply(): boolean
   discard(): void
-  appendMessage(message: string): void
+  appendMessage(message: string, targetDocument?: CorrectionDocument | null): void
   appendStep(title: string, choice: string): void
   /** A message asked for the extraction to run: its request, until the researcher chooses what to extract. */
   readonly extractRequest: number | null
@@ -113,6 +202,10 @@ export type SchemaChat = {
   /** Clears the conversation where it is kept, then here: every message, instruction, step and document turn. Rejects,
    *  changing nothing shown, when the stored chat could not be cleared. */
   clearConversation(): Promise<void>
+  /** Drains all queued and in-flight persistent project-chat writes; rejects if a retryable write fails. */
+  flush?: () => Promise<void>
+  /** True while project-chat appends, deletes, or retryable errors remain pending. */
+  hasPending?: () => boolean
 }
 
 /**
@@ -120,43 +213,213 @@ export type SchemaChat = {
  * instructions conversation before the first schema, the edit chat after it, its proposal review, and the recovery of
  * requests a reload left running.
  */
-export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: {
+export function useSchemaChat({ schema, sourceRepresentationId, scope = null, transport, maxMessageLength = PROJECT_CHAT_TEXT_LIMIT }: {
   schema: SchemaEditorController
   sourceRepresentationId?: string
   /** Kept with this Project Context, read back when the chat opens again; without it the chat lasts as long as the page. */
   scope?: ChatScope | null
+  transport?: SchemaChatTransport
+  /** Maximum characters accepted for a user message before sending (defaults to PROJECT_CHAT_TEXT_LIMIT). */
+  maxMessageLength?: number
 }): SchemaChat {
-  const log = useProjectChatLog(scope?.projectContextId ?? null)
+  const transportRef = useRef(transport)
+  useEffect(() => {
+    transportRef.current = transport
+  })
+  const [messages, setMessages] = useState<ChatMsg[]>([])
+  const [askError, setAskError] = useState<string | null>(null)
+  const silentlyDroppedIdsRef = useRef(new Set<string>())
+  const entryMsgByIdRef = useRef(new Map<string, ChatMsg>())
+  const entryDocByMsgRef = useRef(new WeakMap<ChatMsg, { sourceDocumentId: string; name: string }>())
+  const repairedDocMarkersRef = useRef(new Set<ChatMsg>())
+  const removeInstructionRef = useRef<(id: string) => void>(() => {})
+  const syncShownDocumentRef = useRef<(docId: string | null) => void>(() => {})
+  const handleCommittedEntries = useCallback(
+    (entries: readonly { id: string; entry: ProjectChatEntry }[]) => {
+      for (const { id, entry } of entries) {
+        entryMsgByIdRef.current.delete(id)
+        if (entry.kind === 'document') {
+          for (const marker of repairedDocMarkersRef.current) {
+            if (marker.role === 'document' && marker.sourceDocumentId === entry.sourceDocumentId) {
+              repairedDocMarkersRef.current.delete(marker)
+            }
+          }
+        }
+      }
+    },
+    [],
+  )
+  const handleRejectedEntries = useCallback(
+    (entries: readonly { id: string; entry: ProjectChatEntry }[], error: unknown) => {
+      const rejectedInstructionIds = new Set<string>()
+      const rejectedObjects = new Set<ChatMsg>()
+      let removedDocumentTurn = false
+      for (const { id, entry } of entries) {
+        const exactMsg = entryMsgByIdRef.current.get(id)
+        entryMsgByIdRef.current.delete(id)
+        if (exactMsg) {
+          rejectedObjects.add(exactMsg)
+          if (exactMsg.role === 'document') removedDocumentTurn = true
+        }
+        if (entry.kind === 'document') removedDocumentTurn = true
+        if (entry.kind === 'instruction') {
+          rejectedInstructionIds.add(id)
+          silentlyDroppedIdsRef.current.add(id)
+          removeInstructionRef.current(id)
+        }
+      }
+      const errorMessage = error instanceof Error
+        ? error.message
+        : typeof error === 'string' && error
+          ? error
+          : 'Remove the API key from your message before sending.'
+      setAskError(errorMessage)
+      setMessages((current) => {
+        const filtered = current.filter((message) => {
+          if (rejectedObjects.has(message)) return false
+          if (message.role === 'instruction' && rejectedInstructionIds.has(message.id)) return false
+          return true
+        })
+        if (!removedDocumentTurn) {
+          return [...filtered, { role: 'assistant', text: `Error: ${errorMessage}` }]
+        }
+        // First prune any previously repaired (not yet committed) document marker whose entries were all rejected.
+        const pruned = filtered.filter((message, index) => {
+          if (message.role !== 'document' || !repairedDocMarkersRef.current.has(message)) return true
+          for (let next = index + 1; next < filtered.length; next += 1) {
+            const candidate = filtered[next]!
+            if (candidate.role === 'document') break
+            if (entryDocByMsgRef.current.get(candidate)?.sourceDocumentId === message.sourceDocumentId) {
+              return true
+            }
+          }
+          repairedDocMarkersRef.current.delete(message)
+          return false
+        })
+        // Restore a document marker before any surviving entry whose own document marker was removed
+        // because an earlier queued group for the same document was rejected (Round 13 #8).
+        const repaired: ChatMsg[] = []
+        let activeDoc: string | null = null
+        for (const message of pruned) {
+          if (message.role === 'document') {
+            if (message.sourceDocumentId === activeDoc && repairedDocMarkersRef.current.has(message)) {
+              repairedDocMarkersRef.current.delete(message)
+              continue
+            }
+            activeDoc = message.sourceDocumentId
+            repaired.push(message)
+            continue
+          }
+          const ownDoc = entryDocByMsgRef.current.get(message)
+          if (ownDoc && ownDoc.sourceDocumentId !== activeDoc) {
+            const restored: ChatMsg = { role: 'document', sourceDocumentId: ownDoc.sourceDocumentId, name: ownDoc.name }
+            repairedDocMarkersRef.current.add(restored)
+            repaired.push(restored)
+            activeDoc = ownDoc.sourceDocumentId
+          }
+          repaired.push(message)
+        }
+        syncShownDocumentRef.current(activeDoc)
+        return [...repaired, { role: 'assistant', text: `Error: ${errorMessage}` }]
+      })
+    },
+    [],
+  )
+  const log = useProjectChatLog(scope?.projectContextId ?? null, transport?.projectChat, {
+    onCommitted: handleCommittedEntries,
+    onRejected: handleRejectedEntries,
+  })
   const { keep: keepEntries, remove: removeEntry, clear: clearLog } = log
+  // Always pair entries with their originating document marker in one atomic queue call; `useProjectChatLog`
+  // deduplicates redundant markers at dispatch time ONLY after the preceding document marker commits (ADR 0028).
   const keep = useCallback(
-    (shown: readonly ChatMsg[]) => keepEntries(shown.map((message) => ({ id: crypto.randomUUID(), entry: chatEntry(message) }))),
+    (shown: readonly ChatMsg[], originDocument?: { sourceDocumentId: string; name: string } | null) => {
+      if (shown.length === 0) return
+      const shownSet = new Set(shown)
+      const toPersist = shown[0]?.role !== 'document' && originDocument
+        ? [{ role: 'document' as const, ...originDocument }, ...shown]
+        : shown
+      const items = toPersist.map((message) => {
+        const id = crypto.randomUUID()
+        if (shownSet.has(message)) entryMsgByIdRef.current.set(id, message)
+        return { id, entry: chatEntry(message) }
+      })
+      keepEntries(items)
+    },
     [keepEntries],
   )
   // An instruction (or answered question) is shown where it is said, in the conversation's order (a turn to this
-  // document first), and kept in that order; the conversation is set up below.
-  const said = useRef<(id: string) => void>(() => {})
+  // document first), and kept in that order in one atomic batch with its document marker; set up below.
+  const said = useRef<(id: string) => { targetDoc: { sourceDocumentId: string; name: string } | null; documentMsg: ChatMsg | null }>(
+    () => ({ targetDoc: null, documentMsg: null }),
+  )
   const instructions = useSchemaInstructions({
     onAdd: ({ id, text, answer }) => {
-      said.current(id)
-      keepEntries([{ id, entry: { kind: 'instruction', text: clamp(text), ...(answer === undefined ? {} : { answer: clamp(answer) }) } }])
+      setAskError(null)
+      const { targetDoc, documentMsg } = said.current(id)
+      const instructionEntry: { id: string; entry: ProjectChatEntry } = {
+        id,
+        entry: { kind: 'instruction', text: clamp(text), ...(answer === undefined ? {} : { answer: clamp(answer) }) },
+      }
+      if (targetDoc) {
+        const docId = crypto.randomUUID()
+        if (documentMsg) entryMsgByIdRef.current.set(docId, documentMsg)
+        keepEntries([
+          { id: docId, entry: { kind: 'document', sourceDocumentId: targetDoc.sourceDocumentId, name: sliceUtf16Safe(targetDoc.name, 500) } },
+          instructionEntry,
+        ])
+      } else {
+        keepEntries([instructionEntry])
+      }
     },
-    onRemove: removeEntry,
+    onRemove: (id) => {
+      if (silentlyDroppedIdsRef.current.delete(id)) return
+      removeEntry(id)
+    },
   })
-  const [messages, setMessages] = useState<ChatMsg[]>([])
+  useEffect(() => {
+    removeInstructionRef.current = instructions.remove
+  }, [instructions.remove])
   // The document what is said next is about: a turn to another one is shown, and kept, before it.
   const documentRef = useRef(scope && { sourceDocumentId: scope.sourceDocumentId, name: scope.name })
-  useEffect(() => { documentRef.current = scope && { sourceDocumentId: scope.sourceDocumentId, name: scope.name } })
+  const sourceRepresentationRef = useRef(sourceRepresentationId ?? null)
+  const pendingInstructionDocumentRef = useRef<typeof documentRef.current | undefined>(undefined)
+  useIsomorphicLayoutEffect(() => {
+    documentRef.current = scope && { sourceDocumentId: scope.sourceDocumentId, name: scope.name }
+    sourceRepresentationRef.current = sourceRepresentationId ?? null
+  })
   const shownDocument = useRef<string | null>(null)
-  const show = useCallback((said: readonly ChatMsg[]): ChatMsg[] => {
-    const document = documentRef.current
-    const turn: ChatMsg[] = document && shownDocument.current !== document.sourceDocumentId ? [{ role: 'document', ...document }] : []
-    if (document) shownDocument.current = document.sourceDocumentId
-    const shown = [...turn, ...said]
-    setMessages((current) => [...current, ...shown])
-    return shown
-  }, [])
   useEffect(() => {
-    said.current = (id) => keep(show([{ role: 'instruction', id }]).filter((message) => message.role !== 'instruction'))
+    syncShownDocumentRef.current = (docId) => {
+      shownDocument.current = docId
+    }
+  }, [])
+  const show = useCallback(
+    (said: readonly ChatMsg[], targetDocument: typeof documentRef.current = documentRef.current): ChatMsg[] => {
+      if (targetDocument) {
+        for (const msg of said) {
+          if (msg.role !== 'document') entryDocByMsgRef.current.set(msg, targetDocument)
+        }
+      }
+      const turn: ChatMsg[] = targetDocument && shownDocument.current !== targetDocument.sourceDocumentId
+        ? [{ role: 'document', ...targetDocument }]
+        : []
+      if (targetDocument) shownDocument.current = targetDocument.sourceDocumentId
+      const shown = [...turn, ...said]
+      setMessages((current) => [...current, ...shown])
+      return shown
+    },
+    [],
+  )
+  useEffect(() => {
+    said.current = (id) => {
+      const targetDoc = pendingInstructionDocumentRef.current !== undefined
+        ? pendingInstructionDocumentRef.current
+        : documentRef.current
+      const shownTurns = show([{ role: 'instruction', id }], targetDoc)
+      const documentMsg = shownTurns[0]?.role === 'document' ? shownTurns[0] : null
+      return { targetDoc, documentMsg }
+    }
   })
   // The stored conversation, once read, goes ahead of anything said meanwhile.
   const restoreInstructions = instructions.restore
@@ -187,15 +450,33 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
   const [extractRequest, setExtractRequest] = useState<number | null>(null)
   const extractRequests = useRef(0)
   const [heard, setHeard] = useState<HeardRequest | null>(null)
-  const hear = useCallback((action: HeardRequest['action'], offer: ChatOffer | null | undefined, said?: HeardRequest['said']) =>
-    setHeard({ action, offer: offer ?? null, ...(said ? { said } : {}) }), [])
+  const hear = useCallback((
+    action: HeardRequest['action'],
+    offer: ChatOffer | null | undefined,
+    said?: HeardRequest['said'],
+    generateToken?: string,
+    extractToken?: string,
+  ) =>
+    setHeard({
+      action,
+      offer: offer ?? null,
+      ...(said ? { said } : {}),
+      ...(generateToken ? { generateToken } : {}),
+      ...(extractToken ? { extractToken } : {}),
+    }), [])
   const clearHeard = useCallback(() => setHeard(null), [])
   const appendMessage = useCallback(
-    (message: string) => keep(show([{ role: 'assistant', text: message }])),
+    (message: string, targetDocument?: CorrectionDocument | null) => {
+      const resolvedDocument = targetDocument === undefined ? documentRef.current : targetDocument
+      keep(show([{ role: 'assistant', text: message }], resolvedDocument), resolvedDocument)
+    },
     [keep, show],
   )
   const appendStep = useCallback(
-    (title: string, choice: string) => keep(show([{ role: 'step', title, choice }])),
+    (title: string, choice: string) => {
+      const resolvedDocument = documentRef.current
+      keep(show([{ role: 'step', title, choice }], resolvedDocument), resolvedDocument)
+    },
     [keep, show],
   )
   const proposalReview = useSchemaProposalReview(schema, appendMessage)
@@ -207,7 +488,6 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
   /** The running edit's operation ID: Stop cancels it on the server (Task 6) and Discard names it (Task 7). */
   const editOperationRef = useRef<string | null>(null)
   const [asking, setAsking] = useState<string | null>(null)
-  const [askError, setAskError] = useState<string | null>(null)
   const askAbortRef = useRef<AbortController | null>(null)
   /** The running question's operation ID: Stop cancels it on the server, not only the wait for it. */
   const askOperationRef = useRef<string | null>(null)
@@ -219,8 +499,15 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
   }, [])
   // What a reloaded page found (spec, *What the schema panel does on load*): running operations to show and poll, a
   // finished generation to save onto its base, an unreviewed proposal to reopen.
+  const disableRecovery = Boolean(transport?.disableRecovery)
+  const recoverySchema = useMemo<SchemaEditorController>(
+    () => (disableRecovery
+      ? { ...schema, operationScope: () => null as unknown as ReturnType<SchemaEditorController['operationScope']> }
+      : schema),
+    [disableRecovery, schema],
+  )
   const recovery = useModelOperationRecovery({
-    schema,
+    schema: recoverySchema,
     proposalReview,
     busy: loading || pending !== null,
     appendMessage,
@@ -231,17 +518,38 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
     },
   })
 
+  const [rerunOrigin, setRerunOrigin] = useState<{
+    workflowId: string | null
+    direct: boolean
+    sourceDocumentId: string | null
+    sourceRepresentationId: string | null
+  } | null>(null)
+  const pendingSentRef = useRef<{ sent: ChatMsg; shown: ChatMsg[]; prevShownDocument: string | null } | null>(null)
+
   const reset = useCallback(
     (clearConversation = false) => {
       abortRef.current?.abort()
       abortRef.current = null
+      editOperationRef.current = null
+      const abandoned = pendingSentRef.current
+      pendingSentRef.current = null
+      if (!clearConversation && abandoned) {
+        const dropped = new Set<ChatMsg>(abandoned.shown)
+        if (abandoned.shown.some((message) => message.role === 'document')) {
+          shownDocument.current = abandoned.prevShownDocument
+        }
+        setMessages((current) => current.filter((message) => !dropped.has(message)))
+      }
       setLoading(false)
       resetProposal()
+      setRerunOrigin(null)
       setExtractRequest(null)
       setHeard(null)
       setInput('')
       if (clearConversation) {
         resetInstructions()
+        entryMsgByIdRef.current.clear()
+        repairedDocMarkersRef.current.clear()
         setMessages([])
         setDrawerOpen(null)
       }
@@ -258,6 +566,8 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
     // A stored chat still on its way is not brought back; what is said next names its document again.
     restored.current = true
     shownDocument.current = null
+    entryMsgByIdRef.current.clear()
+    repairedDocMarkersRef.current.clear()
   }, [clearLog, reset])
   // A wholesale replacement of the draft ends any request and proposal made on the one it replaced.
   const replacementVersion = useSyncExternalStore(schema.subscribe, () => schema.snapshot().replacementVersion)
@@ -270,22 +580,43 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
 
   // A template change the chat decided on for a request to change results (ADR 0037): its proposal's workflow, whose
   // step offers to run the extraction once it is applied.
-  const [rerunWorkflow, setRerunWorkflow] = useState<string | null>(null)
 
   /** `direct`: a template change the chat decided on, said as the assistant's and proposed as it is, with the
    *  conversation the request to change results was sent with. */
-  async function send(text: string, offer?: ChatOffer | null, direct?: { history: ChatHistory }, where?: ChatWhere | null) {
-    if (!text.trim() || loading || pending) return
-    setDrawerOpen(true)
+  async function send(
+    text: string,
+    offer?: ChatOffer | null,
+    direct?: { history: ChatHistory; editToken?: string },
+    where?: ChatWhere | null,
+    correctionTarget?: CorrectionTarget | null,
+  ) {
     const userMsg = text.trim()
+    if (!userMsg || loading || pending) return
+    if (!direct && userMsg.length > maxMessageLength) return
+    const capturedTargets = transportRef.current?.captureTargets?.()
+    setDrawerOpen(true)
+    const originalDocument = documentRef.current
+    const originalSourceRepresentationId = sourceRepresentationRef.current
+    const originalSourceDocumentId = originalDocument?.sourceDocumentId ?? null
+    const originalCorrectionTarget = correctionTarget
+    const originalView = where?.view ?? null
+    const documentChanged = () =>
+      (originalSourceRepresentationId !== null && sourceRepresentationRef.current !== originalSourceRepresentationId)
+      || (originalSourceDocumentId !== null && documentRef.current?.sourceDocumentId !== originalSourceDocumentId)
     const sent: ChatMsg = direct ? { role: 'assistant', text: `${TEMPLATE_CHANGE_INTRO}${userMsg}` } : { role: 'user', text: userMsg }
-    const shown = show([sent])
-    // The conversation before the message as the model reads it, a turn to this document last.
-    const history = direct ? direct.history : boundedHistory([...instructions.history, ...historyOf([...messages, ...shown.slice(0, -1)])])
-    // Kept once it is answered (or fails), ahead of its answer; a message taken back with Stop is never kept.
+    const prevShownDocument = shownDocument.current
+    const shown = show([sent], originalDocument)
+    const pendingEntry = { sent, shown, prevShownDocument }
+    pendingSentRef.current = pendingEntry
+    // The conversation before the message as the model reads it, in chronological order with document turns (ADR 0028).
+    const history = direct ? direct.history : boundedHistory(buildChatHistory([...messages, ...shown.slice(0, -1)], instructions.items))
+    // Kept once it is answered, ahead of its answer; a stopped or rejected message is never kept.
     let kept = false
-    const keepSent = () => { if (!kept) { kept = true; keep(shown) } }
-    const say = (message: string) => { keepSent(); appendMessage(message) }
+    const keepSent = () => {
+      if (pendingSentRef.current === pendingEntry) pendingSentRef.current = null
+      if (!kept) { kept = true; keep(shown, originalDocument) }
+    }
+    const say = (message: string) => { keepSent(); keep(show([{ role: 'assistant', text: message }], originalDocument), originalDocument) }
     if (!direct) setInput('')
     setLoading(true)
     const controller = new AbortController()
@@ -297,25 +628,72 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
     const versionBeforeFlush = schema.snapshot().draftVersion
     try {
       const modelContext = await schema.requestModelEdit()
+      // Pressing Stop while awaiting autosave MUST withdraw the message without persisting it (ADR 0028).
+      if (controller.signal.aborted || abortRef.current !== controller) {
+        throw new DOMException('Aborted', 'AbortError')
+      }
+      if (documentChanged()) {
+        say('Switched to another document while the request was running. Send the request again on that document.')
+        return
+      }
       if (schema.snapshot().draftVersion !== versionBeforeFlush) {
         say('Template changed while the request was running. Send the request again.')
         return
       }
       const original = schema.snapshot().draft?.schemaNodes ?? EMPTY_NODES
+      const originalRecordDescription = schema.snapshot().draft?.recordDescription
       const originalDraftVersion = schema.snapshot().draftVersion
       const originalSchemaRevisionId = modelContext.schemaRevisionId
       // The conversation goes with the message (the instructions before the first schema, then this chat), its latest
       // part where it is long.
-      const response = await requestSchemaEdit(
-        modelContext,
-        userMsg,
-        controller.signal,
-        operationId,
-        history,
-        offer ? offerText(offer.card) : null,
-        !!direct,
-        where ?? null,
-      )
+      const activeTransport = transportRef.current
+      const editToken = direct?.editToken
+      const response = activeTransport
+        ? await (capturedTargets !== undefined
+            ? activeTransport.edit(
+                modelContext,
+                userMsg,
+                controller.signal,
+                operationId,
+                history,
+                offer ? offerText(offer.card) : null,
+                !!direct,
+                where ?? null,
+                editToken,
+                capturedTargets,
+              )
+            : editToken !== undefined
+              ? activeTransport.edit(
+                  modelContext,
+                  userMsg,
+                  controller.signal,
+                  operationId,
+                  history,
+                  offer ? offerText(offer.card) : null,
+                  !!direct,
+                  where ?? null,
+                  editToken,
+                )
+              : activeTransport.edit(
+                  modelContext,
+                  userMsg,
+                  controller.signal,
+                  operationId,
+                  history,
+                  offer ? offerText(offer.card) : null,
+                  !!direct,
+                  where ?? null,
+                ))
+        : await requestSchemaEdit(
+            modelContext,
+            userMsg,
+            controller.signal,
+            operationId,
+            history,
+            offer ? offerText(offer.card) : null,
+            !!direct,
+            where ?? null,
+          )
       const currentAfterResponse = schema.snapshot()
       if (
         currentAfterResponse.draftVersion !== originalDraftVersion ||
@@ -330,36 +708,54 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
       } else if (response.status === 'declined') {
         say(NO_ACTION_REPLY)
       } else if (response.status === 'requested') {
-        if (response.action === 'extract') {
+        if (documentChanged()) {
+          say('Switched to another document while the request was running. Send the request again on that document.')
+        } else if (response.action === 'extract') {
           // Studio, not the model, offers what may run: the step below asks which documents.
           say('Choose what to extract below.')
           setExtractRequest(extractRequests.current += 1)
         } else if (response.action === 'correct') {
-          // The page proposes the changes to the result it shows; the message goes with the conversation before it.
+          // The page proposes the changes to the result it shows; pin the snapshot, view, and Desktop destination token from when it was said (ADRs 0035, 0040).
           keepSent()
-          hear('correct', offer, { message: userMsg, history })
+          hear('correct', offer, {
+            message: userMsg,
+            history,
+            ...(originalCorrectionTarget !== undefined ? { target: originalCorrectionTarget } : {}),
+            view: originalView,
+            ...(response.correctionToken ? { correctionToken: response.correctionToken } : {}),
+          })
         } else {
           // What the template made again should hold joins the instructions it is generated with.
           keepSent()
           if (response.focus) instructions.add(response.focus)
-          hear(response.action, offer)
+          hear(response.action, offer, undefined, response.generateToken, response.extractToken)
         }
       } else if (response.status === 'refused' || response.status === 'failed') {
         say(`${response.status === 'refused' ? 'Request refused' : 'Request failed'}: ${response.message}`)
       } else {
-        const proposal = deriveSchemaProposal(original, response)
-        if (proposal.changes.length === 0 && proposal.issues.length === 0) {
+        const proposal = deriveSchemaProposal(original, response, originalRecordDescription)
+        if (proposal.changes.length === 0 && proposal.issues.length === 0 && !proposal.recordDescription) {
           say(direct ? TEMPLATE_CHANGE_NONE_REPLY : 'That leaves the template as it is: every field already fits it. To extract values, say so, or choose the step below.')
         } else {
           keepSent()
+          const workflowId = activeTransport ? null : `edit:${operationId}`
           proposalReview.start(
             proposal,
             original,
             originalDraftVersion,
             originalSchemaRevisionId,
-            `edit:${operationId}`,
+            workflowId,
           )
-          setRerunWorkflow(direct ? `edit:${operationId}` : null)
+          setRerunOrigin(
+            direct
+              ? {
+                  workflowId,
+                  direct: workflowId === null,
+                  sourceDocumentId: originalSourceDocumentId,
+                  sourceRepresentationId: originalSourceRepresentationId,
+                }
+              : null,
+          )
           // A pending proposal keeps the drawer open with its Apply / Discard bar, even if it was collapsed meanwhile.
           setDrawerOpen(true)
           reveal(schemaAncestorIds(proposal.reviewNodes, new Set(proposal.changes.map(({ id }) => id))))
@@ -368,21 +764,45 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
     } catch (err) {
       if (abortRef.current !== controller) return
       if (
-        typeof err === 'object' &&
-        err !== null &&
-        'name' in err &&
-        err.name === 'AbortError'
+        controller.signal.aborted ||
+        (typeof err === 'object' &&
+          err !== null &&
+          'name' in err &&
+          err.name === 'AbortError')
       ) {
         // Stopped by the researcher: the message is taken back to edit and send again (a template change the chat
         // proposed is dropped). A turn to this document stays.
         setMessages((current) => current.filter((message) => message !== sent))
         keep(shown.filter((message) => message !== sent))
         if (!direct) setInput(userMsg)
+      } else if (isRejectedSecretError(err)) {
+        // Never persist a rejected secret into projectChat or retain it in transcript history.
+        const shownSet = new Set<ChatMsg>(shown)
+        if (shown.some((message) => message.role === 'document')) {
+          shownDocument.current = prevShownDocument
+        }
+        const errorMessage = err instanceof Error
+          ? err.message
+          : typeof err === 'string' && err
+            ? err
+            : 'Request failed'
+        setMessages((current) => [
+          ...current.filter((message) => !shownSet.has(message)),
+          { role: 'assistant', text: `Error: ${errorMessage}` },
+        ])
       } else {
-        // The sent message stays in the conversation above the error; the composer stays empty for the next one.
-        say(`Error: ${err instanceof Error ? err.message : 'Request failed'}`)
+        // ADR 0028: ordinary failed messages stay in the conversation above the error for retry.
+        const errorMessage = err instanceof Error
+          ? err.message
+          : typeof err === 'string' && err
+            ? err
+            : 'Request failed'
+        say(`Error: ${errorMessage}`)
       }
     } finally {
+      if (pendingSentRef.current === pendingEntry) {
+        pendingSentRef.current = null
+      }
       if (abortRef.current === controller) {
         abortRef.current = null
         editOperationRef.current = null
@@ -394,10 +814,14 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
   function cancel() {
     // A user's Stop: cancel the proposal on the server, then stop waiting. The unmount cleanup only aborts.
     const operationId = editOperationRef.current
-    if (operationId)
-      void deleteModelOperation(`edit:${operationId}`).catch(() =>
+    if (operationId) {
+      const stopRequest = transportRef.current
+        ? transportRef.current.cancelOperation(operationId)
+        : deleteModelOperation(`edit:${operationId}`)
+      void stopRequest.catch(() =>
         appendMessage('The request could not be stopped on the server; it may still be running and will show as an earlier request after a reload.'),
       )
+    }
     abortRef.current?.abort()
   }
 
@@ -407,7 +831,12 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
     const operationId = askOperationRef.current
     askOperationRef.current = null
     // Already answered, or gone: there is nothing left to stop.
-    if (operationId) void deleteModelOperation(`chat:${operationId}`).catch(() => {})
+    if (operationId) {
+      const stopRequest = transportRef.current
+        ? transportRef.current.cancelOperation(operationId)
+        : deleteModelOperation(`chat:${operationId}`)
+      void stopRequest.catch(() => {})
+    }
     askAbortRef.current?.abort()
     askAbortRef.current = null
     setAsking(null)
@@ -423,7 +852,7 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
     const fromDraft = message === undefined
     const text = (message ?? instructions.draft).trim()
     const projectContextId = schema.operationScope()?.projectContextId
-    if (!text || asking !== null) return
+    if (!text || asking !== null || text.length > maxMessageLength) return
     if (fromDraft) instructions.setDraft('')
     if (!projectContextId || !sourceRepresentationId) {
       instructions.add(text)
@@ -431,37 +860,102 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
     }
     const controller = new AbortController()
     askAbortRef.current = controller
+    const capturedTargets = transportRef.current?.captureTargets?.()
+    const originalDocument = documentRef.current
+    const originalSourceRepresentationId = sourceRepresentationRef.current
+    const originalSourceDocumentId = originalDocument?.sourceDocumentId ?? null
+    const askTurn: ChatMsg[] =
+      originalDocument && shownDocument.current !== originalDocument.sourceDocumentId
+        ? [{ role: 'document', ...originalDocument }]
+        : []
+    const askHistory = boundedHistory(buildChatHistory([...messages, ...askTurn], instructions.items))
     setAskError(null)
     setAsking(text)
     const operationId = crypto.randomUUID()
     askOperationRef.current = operationId
     try {
-      const reply = await requestSchemaChat(
-        { projectContextId, sourceRepresentationRevisionId: sourceRepresentationId },
-        text,
-        controller.signal,
-        operationId,
-        boundedHistory(instructions.history),
-        offer ? offerText(offer.card) : null,
-      )
+      const activeTransport = transportRef.current
+      const reply = activeTransport
+        ? await (capturedTargets !== undefined
+            ? activeTransport.chat(
+                { projectContextId, sourceRepresentationRevisionId: sourceRepresentationId },
+                text,
+                controller.signal,
+                operationId,
+                askHistory,
+                offer ? offerText(offer.card) : null,
+                capturedTargets,
+              )
+            : activeTransport.chat(
+                { projectContextId, sourceRepresentationRevisionId: sourceRepresentationId },
+                text,
+                controller.signal,
+                operationId,
+                askHistory,
+                offer ? offerText(offer.card) : null,
+              ))
+        : await requestSchemaChat(
+            { projectContextId, sourceRepresentationRevisionId: sourceRepresentationId },
+            text,
+            controller.signal,
+            operationId,
+            askHistory,
+            offer ? offerText(offer.card) : null,
+          )
       if (askAbortRef.current !== controller) return
+      const askDocumentChanged =
+        (originalSourceRepresentationId !== null && sourceRepresentationRef.current !== originalSourceRepresentationId)
+        || (originalSourceDocumentId !== null && documentRef.current?.sourceDocumentId !== originalSourceDocumentId)
       // Only a no: shown with the reply, never kept for generation.
-      if (reply.kind === 'none') keep(show([{ role: 'user', text }, { role: 'assistant', text: NO_ACTION_REPLY }]))
+      if (reply.kind === 'none') keep(show([{ role: 'user', text }, { role: 'assistant', text: NO_ACTION_REPLY }], originalDocument), originalDocument)
       // Before the first template there are no results to change: said, and nothing else.
       else if (reply.kind === 'requested' && reply.action === 'correct')
-        keep(show([{ role: 'user', text }, { role: 'assistant', text: NO_TEMPLATE_RESULTS_REPLY }]))
+        keep(show([{ role: 'user', text }, { role: 'assistant', text: NO_TEMPLATE_RESULTS_REPLY }], originalDocument), originalDocument)
       // A request is the page's: there is nothing to extract with yet, so that one leads to generating the template.
       else if (reply.kind === 'requested') {
-        keep(show(reply.action === 'extract' ? [{ role: 'user', text }, { role: 'assistant', text: NO_TEMPLATE_REPLY }] : [{ role: 'user', text }]))
-        if (reply.focus) instructions.add(reply.focus)
-        hear(reply.action === 'extract' ? 'generate' : reply.action, offer)
+        if (askDocumentChanged) {
+          keep(show([{ role: 'user', text }, { role: 'assistant', text: 'Switched to another document while the request was running. Send the request again on that document.' }], originalDocument), originalDocument)
+        } else {
+          keep(show(reply.action === 'extract' ? [{ role: 'user', text }, { role: 'assistant', text: NO_TEMPLATE_REPLY }] : [{ role: 'user', text }], originalDocument), originalDocument)
+          if (reply.focus) {
+            pendingInstructionDocumentRef.current = originalDocument
+            try { instructions.add(reply.focus) } finally { pendingInstructionDocumentRef.current = undefined }
+          }
+          hear(reply.action === 'extract' ? 'generate' : reply.action, offer, undefined, reply.generateToken, reply.extractToken)
+        }
       }
-      else instructions.add(text, reply.kind === 'answer' ? reply.answer : undefined)
+      else {
+        pendingInstructionDocumentRef.current = originalDocument
+        try {
+          instructions.add(text, reply.kind === 'answer' ? reply.answer : undefined)
+        } finally {
+          pendingInstructionDocumentRef.current = undefined
+        }
+      }
     } catch (err) {
       if (askAbortRef.current !== controller) return
-      // Nothing was recorded: the message goes back to the composer to send again.
-      instructions.setDraft(text)
-      setAskError(`Could not send the message: ${err instanceof Error ? err.message : 'Request failed'}`)
+      if (
+        controller.signal.aborted ||
+        (typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError')
+      ) {
+        // Stopped by the researcher: prepend back to draft without losing newer input, and persist nothing.
+        const typed = instructions.draft.trim()
+        instructions.setDraft(typed ? `${text}\n${typed}` : text)
+        return
+      }
+      const errorMessage = err instanceof Error
+        ? err.message
+        : typeof err === 'string' && err
+          ? err
+          : 'Request failed'
+      if (isRejectedSecretError(err)) {
+        // Never persist or restore a message rejected for containing a secret.
+        setAskError(`Could not send the message: ${errorMessage}`)
+      } else {
+        // ADR 0028: retain ordinary failed pre-template messages in transcript & projectChat without overwriting newer composer input.
+        keep(show([{ role: 'user', text }, { role: 'assistant', text: `Error: ${errorMessage}` }], originalDocument), originalDocument)
+        setAskError(null)
+      }
     } finally {
       if (askAbortRef.current === controller) {
         askAbortRef.current = null
@@ -470,6 +964,16 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
       }
     }
   }
+
+  const currentSourceDocumentId = scope?.sourceDocumentId ?? null
+  const currentSourceRepresentationId = sourceRepresentationId ?? null
+  const rerunMatchesDocument = rerunOrigin !== null
+    && (rerunOrigin.sourceDocumentId === null || rerunOrigin.sourceDocumentId === currentSourceDocumentId)
+    && (rerunOrigin.sourceRepresentationId === null || rerunOrigin.sourceRepresentationId === currentSourceRepresentationId)
+  const proposalReruns = pending !== null
+    && rerunMatchesDocument
+    && ((pending.workflowId !== null && pending.workflowId === rerunOrigin.workflowId)
+      || (pending.workflowId === null && rerunOrigin.direct))
 
   return {
     instructions,
@@ -482,23 +986,26 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null }: 
     proposalReview,
     recovery,
     unsaved: log.unsaved,
+    flush: log.flush,
+    hasPending: log.hasPending,
     clearConversation,
     drawerOpen,
     setDrawerOpen,
     revealed,
-    send: (text: string, offer?: ChatOffer | null, where?: ChatWhere | null) => send(text, offer, undefined, where),
-    proposeTemplateChange: (instruction, history) => send(instruction, null, { history }),
-    proposalReruns: pending !== null && pending.workflowId !== null && pending.workflowId === rerunWorkflow,
+    send: (text: string, offer?: ChatOffer | null, where?: ChatWhere | null, correctionTarget?: CorrectionTarget | null) =>
+      send(text, offer, undefined, where, correctionTarget),
+    proposeTemplateChange: (instruction, history, editToken) => send(instruction, null, { history, ...(editToken !== undefined ? { editToken } : {}) }),
+    proposalReruns,
     ask,
     stopAsking,
     cancel,
     // A refused or stale Apply keeps the drawer open: its explanation, and a refused proposal's review, stay in view.
     apply: () => {
       const applied = proposalReview.apply()
-      if (applied) setDrawerOpen(false)
+      if (applied) { setDrawerOpen(false); setRerunOrigin(null) }
       return applied
     },
-    discard: () => { proposalReview.discard(); setDrawerOpen(false) },
+    discard: () => { proposalReview.discard(); setDrawerOpen(false); setRerunOrigin(null) },
     appendMessage,
     appendStep,
     extractRequest,

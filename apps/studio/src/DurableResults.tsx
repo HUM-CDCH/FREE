@@ -1,14 +1,15 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type RefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { useMachine } from '@xstate/react'
 import type { DurablePage, DurableCellReceipt, DurableHistory, DurableHistorySummary } from 'extraction/durable-types'
 import { durableSchemaNodes, type ExportChoices, type ExportFormat } from 'extraction-result-export'
 import type { ExtractionAttempt } from '../shared/extraction.contract'
 import { decodeParsedDocument, type ParsedDocument } from 'extraction/parsed-document'
-import { durableRequest, durableRoot, readDurableHistory, readDurableHistorySummary, readValues, type PinnedExtractionSource, type DurableReviewProgress } from './durableExtractionApi'
+import type { PinnedExtractionSource, DurableReviewProgress } from './durableExtractionApi'
+import { useDurableApi, type DurableResultsFlushHandle } from './durableApi'
 import { ApiRequestError } from './api'
 import { transientReadError, useDurableReading, type DurableReader, type UnconfirmedCellChange } from './durableReader'
-import { durableReviewMachine, reviewRevision, type ReviewAcknowledgement } from './durableReviewMachine'
+import { durableReviewMachine, reviewRevision, type ReviewAcknowledgement, type ReviewMachineApi } from './durableReviewMachine'
 import Button from './ui/Button'
 import ModalDialog from './ui/ModalDialog'
 import { DurableInputs } from './DurableInputs'
@@ -35,7 +36,7 @@ import type { EvidenceLink } from 'extraction/durable-types'
 import type { SelectionChannel } from './selectionChannel'
 import { matchValueOccurrence, sourceEvidenceLinks, valueOccurrences } from './evidenceNavigation'
 import { scrollWithinPane } from './scrollWithinPane'
-import {savedCorrectionHref,type SavedReviewCut} from './durableReviewLinks'
+import {savedCorrectionHref,type SavedCorrectionLink,type SavedReviewCut} from './durableReviewLinks'
 import { keyAction } from './reviewKeys'
 import { tableCellReview } from 'extraction/table-cell-review'
 import { applyCellReceipt, initialResults, resultsReducer, resultsView, type Cut } from './resultsState'
@@ -49,8 +50,8 @@ const linkClass='cursor-pointer text-accent underline'
 /** Admitted work whose lifecycle can still change without a researcher's command. */
 const ACTIVE:ReadonlySet<string>=new Set(['QUEUED','RUNNING','PAUSING','STOPPING'])
 
-function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersion,document,recordLabel,newer=false,foreign=false,onFirstSource,onSaved,onSaveStart,onSaveEnd,onClose,focus,onNext,onPrevious,onGo,queue,valuesLeft,sameSnapshot,blocked,keyboardRoot,headerSlot,menuOpen,detailsOpen,exportOpen,onCloseOverlay,readOnly=false,part,pick:parts,onCellSaved,onCellReload,drafts,order,notice,onKeep,occurrence}:{
-  id:string;value:Value;snapshotVersion:number;document:ParsedDocument|null;recordLabel:string;onSaved:(acknowledgement:ReviewAcknowledgement)=>void;onSaveStart:()=>void;onSaveEnd:()=>void;onClose:()=>void;
+function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersion,document,recordLabel,newer=false,foreign=false,onFirstSource,onSaved,onSaveStart,onSaveEnd,onWholeSaveStart,onWholeSaveEnd,onWholeSaveDetach,onTrackSave,onSaveError,onClearSaveError,onClose,focus,onNext,onPrevious,onGo,queue,valuesLeft,sameSnapshot,blocked,keyboardRoot,headerSlot,menuOpen,detailsOpen,exportOpen,onCloseOverlay,readOnly=false,locked=false,isLockedNow,onOpenSavedCorrection,reviewApi,part,pick:parts,onCellSaved,onCellReload,drafts,order,notice,onKeep,occurrence}:{
+  id:string;value:Value;snapshotVersion:number;document:ParsedDocument|null;recordLabel:string;onSaved:(acknowledgement:ReviewAcknowledgement)=>void;onSaveStart:()=>void;onSaveEnd:()=>void;onWholeSaveStart:()=>void;onWholeSaveEnd:(error:string|null)=>void;onWholeSaveDetach:()=>void;onTrackSave:<T>(run:()=>Promise<T>)=>Promise<T>;onSaveError:(message:string)=>void;onClearSaveError:()=>void;onClose:()=>void;
   /** Shared list and one-by-one order. */
   order?:{priority:boolean;onToggle:()=>void};notice?:ReviewMove|null;onKeep?:(reason:string)=>void;
   /** The results shown now hold another version of this value; the open review stays on its own. */
@@ -61,6 +62,12 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   foreign?:boolean;
   focus:boolean;onNext:()=>void;onPrevious:()=>void;onGo:(key:string)=>void;
   queue:readonly QueueItem[];valuesLeft?:number;sameSnapshot:boolean;blocked:ReadonlySet<string>;readOnly?:boolean;
+  /** Temporarily blocks mutations (e.g. while Desktop is flushing or admitting work) without unmounting open drafts. */
+  locked?:boolean;isLockedNow?:()=>boolean;
+  /** Optional host handler for opening an earlier correction without browser URL navigation. */
+  onOpenSavedCorrection?:(correction:SavedCorrectionLink)=>void;
+  /** Results-level tracked API wrapper so in-flight whole-value saves survive row unmount. */
+  reviewApi:ReviewMachineApi;
 
   keyboardRoot:RefObject<HTMLDivElement|null>;headerSlot?:HTMLElement|null;
   menuOpen:boolean;detailsOpen:boolean;exportOpen:boolean;onCloseOverlay:(overlay:'menu'|'drawer'|'dialog')=>void;
@@ -76,7 +83,8 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   occurrence?:OccurrenceControl;
   /** Opens this value's history across the document's Extractions. */
 }) {
-  const [state,send]=useMachine(durableReviewMachine,{input:{extractionId:id,value,snapshotVersion}})
+  const api=useDurableApi()
+  const [state,send]=useMachine(durableReviewMachine,{input:{extractionId:id,value,snapshotVersion,api:reviewApi}})
   const [editing,setEditing]=useState(false)
   const [savingCell,setSavingCell]=useState(false)
   const [cellError,setCellError]=useState<string|null>(null)
@@ -84,7 +92,33 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   // The cell whose own editor was opened: it closes when another part is chosen.
   const [editingCell,setEditingCell]=useState<string|null>(()=>parts?.selected&&drafts.has(scope,parts.selected)?parts.selected:null)
   const headingRef=useRef<HTMLHeadingElement>(null)
-  useEffect(()=> {if(state.matches('saved')&&state.context.acknowledgement) onSaved(state.context.acknowledgement)},[state,onSaved])
+  const wholeSavingRef=useRef(false)
+  const prevMachineErrorRef=useRef<string|null>(null)
+  useEffect(()=> {
+    if(state.matches('saved')&&state.context.acknowledgement){
+      if(wholeSavingRef.current){wholeSavingRef.current=false;onWholeSaveEnd(null)}
+      onSaved(state.context.acknowledgement)
+    }
+  },[state,onSaved,onWholeSaveEnd])
+  const wholeSaveActive=state.matches('saving')||state.matches('undoing')||state.matches('saved')
+  useEffect(()=> {
+    if(wholeSavingRef.current&&!wholeSaveActive){
+      wholeSavingRef.current=false
+      onWholeSaveEnd(state.context.error??null)
+    }
+  },[wholeSaveActive,state.context.error,onWholeSaveEnd])
+  useEffect(()=> {
+    if(prevMachineErrorRef.current&&!state.context.error)onClearSaveError()
+    prevMachineErrorRef.current=state.context.error
+  },[state.context.error,onClearSaveError])
+  useEffect(()=>()=>{
+    if(wholeSavingRef.current){
+      wholeSavingRef.current=false
+      // Detach only the row-level bridge promise; any real saveCorrection promise stays tracked
+      // at the DurableResults level until it settles (and surfaces late failures there).
+      onWholeSaveDetach()
+    }
+  },[onWholeSaveDetach])
   // A newer revision read for this value (another view saved it): the review goes on from it. Sent again after each
   // transition, since a save in flight ignores it. Not while the whole value is being edited: that save replaces the
   // whole field, so it keeps the revision its text was typed against and the server refuses it (the compare panel).
@@ -100,65 +134,84 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   const queueItem=sameSnapshot?queue.find(item=>item.key===(part?.key??value.id)):undefined
   const row=order?.priority&&queueItem?.early&&!reviewReason(baseRow)?{...baseRow,early:true as const}:baseRow
   const busy=savingCell||state.matches('saving')||state.matches('reloading')||state.matches('undoing')
-  const openCells=sameSnapshot&&!busy&&!readOnly&&!editing&&Boolean(row.retained?.reviewable)
-  // The picked cell's editor is shown: the one condition for drawing it, for the keys and for Escape. A draft kept for
-  // a cell whose editor is not shown (approved by another view, or these results are view only) is no open editor.
-  const cellEditing=openCells&&editingCell!==null&&editingCell===parts?.selected&&Boolean(part&&editable(part))
+  const checkLocked=()=>readOnly||locked||Boolean(isLockedNow?.())
+  const openCells=sameSnapshot&&!busy&&!readOnly&&!locked&&!editing&&Boolean(row.retained?.reviewable)
+  // The picked cell's editor is shown: keep an already-open editor mounted while temporarily `locked` so drafts stay
+  // intact, while `saveCell` still refuses submissions until unlocked.
+  const cellEditing=sameSnapshot&&!busy&&!readOnly&&!editing&&Boolean(row.retained?.reviewable)&&editingCell!==null&&editingCell===parts?.selected&&Boolean(part&&editable(part))
   const cancelCell=()=>{setEditingCell(null);if(parts?.selected)drafts.drop(scope,parts.selected)}
   useEffect(()=>{if(focus&&!editing&&!cellEditing&&!menuOpen&&!detailsOpen&&!exportOpen)headingRef.current?.focus({preventScroll:true})},[focus,editing,cellEditing,menuOpen,detailsOpen,exportOpen,part?.key])
   // An edit is guidance for the model's later calls by default (`reviewDraft`): the researcher's fix reaches its context.
   const decide=(action:'APPROVED'|'EDITED'|'REJECTED'|'PENDING',edited?:unknown)=> {
-    if(busy||readOnly)return
+    if(busy||checkLocked())return
+    wholeSavingRef.current=true
     onSaveStart()
+    onWholeSaveStart()
     if(action==='EDITED')send({type:'edit',draft:{...state.context.draft,value:edited}})
     send({type:'save',action})
   }
   const onChoose=(choices:{path:string[];value:unknown}[])=> {
-    if(busy||readOnly)return
+    if(busy||checkLocked())return
+    wholeSavingRef.current=true
     onSaveStart()
+    onWholeSaveStart()
     send({type:'edit',draft:{...state.context.draft,choices}})
     send({type:'save',action:'APPROVED'})
   }
-  const undo=()=>{if(busy||readOnly)return;onSaveStart();send({type:'undo'})}
+  const undo=()=>{
+    if(busy||checkLocked())return
+    wholeSavingRef.current=true
+    onSaveStart()
+    onWholeSaveStart()
+    send({type:'undo'})
+  }
   const cells=tableCellReview(state.context.value)
   const canApproveWhole=!cells.wholeValue
   const canUndoWhole=!(cells.wholeValue&&decidedCells(state.context.value).size===cells.paths.length)
-  const valueUrl=durableRoot(id)+'/values/'+encodeURIComponent(value.id)
   // `approved` approves or undoes the cells; `value` is one cell's edit.
-  const reloadCells=async(attempt?:UnconfirmedCellChange)=> {
+  const reloadCells=async(attempt?:UnconfirmedCellChange):Promise<boolean>=> {
     setSavingCell(true)
     setCellError(null)
-    try {await onCellReload(attempt)}
-    catch { /* The Results reader owns the retry even if this editor closes. */ }
+    try {await onCellReload(attempt);onClearSaveError();return true}
+    catch { return false /* The Results reader owns the retry even if this editor closes. */ }
     finally{setSavingCell(false)}
   }
-  const saveCell=async(change:CellChange)=> {
-    if(!sameSnapshot||busy||readOnly||editing||cellError)return
+  const saveCell=(change:CellChange)=> {
+    if(!sameSnapshot||busy||checkLocked()||editing||cellError)return Promise.resolve()
     onSaveStart()
     setSavingCell(true)
     const key=change.parts[0]!.key
     const submitted=change.value===undefined?undefined:drafts.token(scope,key)
-    try {
-      const receipt=await durableRequest<DurableCellReceipt>(valueUrl+'/cells',{snapshotVersion,expectedRevision:reviewRevision(value),
-        ...(change.parts.length===1?{path:change.parts[0]!.path}:{paths:change.parts.map(part=>part.path)}),
-        ...(change.value===undefined?{approved:change.approved}:{value:change.value})})
-      const sameDraft=submitted===drafts.token(scope,key)
-      if(submitted!==undefined)drafts.drop(scope,key,submitted)
-      if(change.approved!==false&&sameDraft)setEditingCell(null)
-      const changedKey=change.parts.at(-1)?.key
-      onCellSaved(receipt,change.approved!==false&&sameDraft?changedKey:undefined,changedKey)
-    } catch(error) {
-      // A broken connection (including a truncated JSON response) can follow a committed write.
-      if(error instanceof TypeError||error instanceof SyntaxError||error instanceof ApiRequestError&&error.status>=500)
-        await reloadCells({valueId:value.id,expectedRevision:reviewRevision(value),keys:change.parts.map(part=>part.key),approved:change.approved,value:change.value})
-      else setCellError(error instanceof Error?error.message:'Unable to update this cell.')
-    } finally {setSavingCell(false)}
+    return onTrackSave(async()=> {
+      try {
+        const receipt=await api.saveCell(id,value.id,{snapshotVersion,expectedRevision:reviewRevision(value),
+          ...(change.parts.length===1?{path:change.parts[0]!.path}:{paths:change.parts.map(part=>part.path)}),
+          ...(change.value===undefined?{approved:change.approved}:{value:change.value})})
+        const sameDraft=submitted===drafts.token(scope,key)
+        if(submitted!==undefined)drafts.drop(scope,key,submitted)
+        if(change.approved!==false&&sameDraft)setEditingCell(null)
+        onClearSaveError()
+        const changedKey=change.parts.at(-1)?.key
+        onCellSaved(receipt,change.approved!==false&&sameDraft?changedKey:undefined,changedKey)
+      } catch(error) {
+        // A broken connection (including a truncated JSON response) can follow a committed write.
+        if(error instanceof TypeError||error instanceof SyntaxError||error instanceof ApiRequestError&&error.status>=500) {
+          const synced=await reloadCells({valueId:value.id,expectedRevision:reviewRevision(value),keys:change.parts.map(part=>part.key),approved:change.approved,value:change.value})
+          if(!synced)onSaveError('Saved cells could not be synchronized. Reload to check the saved result.')
+        }
+        else {
+          const message=error instanceof Error?error.message:'Unable to update this cell.'
+          setCellError(message)
+          onSaveError(message)
+        }
+      } finally {setSavingCell(false)}
+    })
   }
   // Choosing another part drops what was typed for the one left: the parent's `onPick` is the one place that does.
   const pick=parts?{...parts,onPick:(key:string|null)=>{setEditingCell(null);parts.onPick(key)},review:{document,open:openCells,wholeApproved:row.kind==='approved',advance:focus,onApproval:(cells:readonly ValuePart[],approved:boolean)=>void saveCell({parts:cells,approved}),
     edit:{active:cellEditing,draft:parts.selected&&drafts.has(scope,parts.selected)?drafts.get(scope,parts.selected):undefined,
-      typed:(text:string)=>{if(parts.selected)drafts.set(scope,parts.selected,text)},start:()=>setEditingCell(parts.selected),cancel:cancelCell,save:(cell:ValuePart,edited:unknown)=>void saveCell({parts:[cell],value:edited})}}}:undefined
-  const common={pick,onChoose,editing,canApproveWhole,canUndoWhole,node:value.node,locked:busy||readOnly,onDecide:decide,onEdit:()=>setEditing(true),
+      typed:(text:string)=>{if(parts.selected)drafts.set(scope,parts.selected,text)},start:()=>{if(!checkLocked())setEditingCell(parts.selected)},cancel:cancelCell,save:(cell:ValuePart,edited:unknown)=>void saveCell({parts:[cell],value:edited})}}}:undefined
+  const common={pick,onChoose,editing,canApproveWhole,canUndoWhole,node:value.node,locked:busy||readOnly||locked,onDecide:decide,onEdit:()=>{if(!checkLocked())setEditing(true)},
     onCancelEdit:()=>setEditing(false),onUndo:undo,onTypedEdit:(edited:unknown)=>decide('EDITED',edited)}
   useEffect(()=> {
     const root=keyboardRoot.current
@@ -169,7 +222,7 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
       const open=part?.reviewable&&(key==='a'||key==='e')
         ? openCells&&(key==='e'?editable(part):!part.approved)
         : row.kind==='to-check'
-      const action=keyAction(event,{readable:true,saving:busy,editing:(editing||cellEditing)&&!exportOpen,dialog:exportOpen,drawer:detailsOpen,menu:menuOpen,
+      const action=keyAction(event,{readable:true,saving:busy||checkLocked(),editing:(editing||cellEditing)&&!exportOpen,dialog:exportOpen,drawer:detailsOpen,menu:menuOpen,
         oneByOne:focus,approvable:part?.reviewable?!part.approved:canApproveWhole&&!row.disagreement&&!row.retained?.fillable,
         canUndo:part?.reviewable?Boolean(part.approved):canUndoWhole&&row.kind!=='to-check'&&row.kind!=='missing',
         current:open?'open':'decided'})
@@ -199,7 +252,7 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
   const linkEvidence=(className:string)=>editing&&!readOnly&&document?<details className={className}>
         <summary className="cursor-pointer truncate text-compact text-ink-muted">Link Evidence (optional)</summary>
         <label className="mt-1 block">Link correction Evidence from this source
-          <select disabled={busy} className={`${inputClass} mt-1`} value={state.context.draft.evidence[0]?JSON.stringify([state.context.draft.evidence[0].anchorId,state.context.draft.evidence[0].occurrenceIds[0]]):''} onChange={event=> {
+          <select disabled={busy||locked} className={`${inputClass} mt-1`} value={state.context.draft.evidence[0]?JSON.stringify([state.context.draft.evidence[0].anchorId,state.context.draft.evidence[0].occurrenceIds[0]]):''} onChange={event=> {
             const selected=event.target.value?JSON.parse(event.target.value) as [string,string]:null
             send({type:'edit',draft:{...state.context.draft,evidence:selected?[{anchorId:selected[0],occurrenceIds:[selected[1]]}]:[]}})
           }}><option value="">No correction Evidence linked</option>{document.evidence_index.anchors.flatMap(anchor=>anchor.producer_observations.map(occurrence=><option key={`${anchor.anchor_id}:${occurrence.occurrence_id}`} value={JSON.stringify([anchor.anchor_id,occurrence.occurrence_id])}>Page {occurrence.page_number} · {anchor.anchor_id} · {occurrence.occurrence_id}</option>))}</select>
@@ -210,13 +263,15 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
       {focus?<ReviewFocus {...common} article={article} current={row} part={part} queue={queue} valuesLeft={valuesLeft} sameSnapshot={sameSnapshot} blocked={blocked} order={order} notice={notice} onKeep={onKeep}
         recordLabel={recordLabel} occurrence={occurrence}
         headingRef={headingRef} onNext={onNext} onPrevious={onPrevious} onGo={onGo}/>
-        :<ReviewRow {...common} row={row} selected pinned={false} onSelect={onClose} closable={foreign} occurrence={occurrence} editAside={linkEvidence('min-w-0 flex-1 text-secondary open:flex-none open:basis-full')} canDecide={!busy&&!readOnly&&Boolean(row.retained?.reviewable||row.retained?.fillable)}
+        :<ReviewRow {...common} row={row} selected pinned={false} onSelect={onClose} closable={foreign} occurrence={occurrence} editAside={linkEvidence('min-w-0 flex-1 text-secondary open:flex-none open:basis-full')} canDecide={!busy&&!readOnly&&!locked&&Boolean(row.retained?.reviewable||row.retained?.fillable)}
           saved={readOnly}/>}
       {focus&&linkEvidence('mx-3 mb-2 text-secondary')}
     </div>
     {newer?<p role="status" className="mx-3 text-compact text-stale-ink">A newer version of this value was saved. Close this one and open the value again to review it.</p>
       :foreign&&<p role="status" className="mx-3 text-compact text-stale-ink">This review belongs to results {snapshotVersion}, not the results shown. Open results {snapshotVersion} again to save it, or close it.</p>}
-    {value.historicalCorrection&&<p className="mx-3 text-compact"><a className={linkClass} href={savedCorrectionHref(projectId,sourceDocumentId,value.historicalCorrection)}>Open the earlier correction</a></p>}
+    {value.historicalCorrection&&<p className="mx-3 text-compact">{onOpenSavedCorrection
+      ? <button type="button" className={linkClass} onClick={()=>onOpenSavedCorrection(value.historicalCorrection!)}>Open the earlier correction</button>
+      : <a className={linkClass} href={savedCorrectionHref(projectId,sourceDocumentId,value.historicalCorrection)}>Open the earlier correction</a>}</p>}
     {cellError&&<div className="mx-3 space-y-2"><p role="alert" className="text-secondary text-danger">{cellError}</p>
       <Button disabled={busy} onClick={()=>void reloadCells()}>Reload saved cells</Button></div>}
     {state.context.error&&<div className="mx-3 space-y-2"><p role="alert" className="text-secondary text-danger [overflow-wrap:anywhere]">{state.context.error}</p><Button disabled={busy} onClick={()=>send({type:'refresh'})}>Reload saved decision · keep my draft</Button></div>}
@@ -230,10 +285,10 @@ function ValueReview({id,projectId,sourceDocumentId,article,value,snapshotVersio
 }
 
 type EffectiveConfiguration = {
-  models: Record<string, {key:string;model:string;adapter:string;adapterVersion:number;nativeInfo?:Record<string,unknown>}>
-  options: Record<string,unknown>
-  planner: number
-  protocols: {calls:number;source:string}
+  models?: Record<string, {key?:string;model:string;provider?:string;baseUrl?:string;adapter?:string;adapterVersion?:number;nativeInfo?:Record<string,unknown>}>
+  options?: Record<string,unknown>
+  planner?: number
+  protocols?: {calls:number;source:string}
 }
 
 /** A version migration can update these executable pins; the saved plans keep their historical execution records. */
@@ -246,17 +301,21 @@ function StoredMethod({ordinal,method,effective}:{ordinal:number;method:unknown;
     {effective ? <>
       <p className="m-0 text-compact font-semibold">Effective model choices</p>
       <dl className="space-y-1 text-compact">
-        {Object.entries(effective.models).map(([role,model])=><div key={role}>
+        {Object.entries(effective.models??{}).map(([role,model])=><div key={role}>
           <dt className="font-semibold">{role==='fields'?'Field extraction':role==='reasoning'?'Reasoning':role}</dt>
-          <dd className="m-0 break-words">{model.model} · model key {model.key} · {model.adapter} adapter version {model.adapterVersion}</dd>
+          <dd className="m-0 break-words">{[
+            model.model,
+            model.key?`model key ${model.key}`:model.provider,
+            model.adapter?`${model.adapter} adapter version ${model.adapterVersion??''}`.trim():model.baseUrl,
+          ].filter(Boolean).join(' · ')}</dd>
           {model.nativeInfo&&<dd className="m-0"><details><summary className="cursor-pointer">Native model protocol and identity</summary>
             <pre className="overflow-x-auto whitespace-pre-wrap break-words">{JSON.stringify(model.nativeInfo,null,2)}</pre>
           </details></dd>}
         </div>)}
       </dl>
       <p className="m-0 text-compact font-semibold">Stored resolved settings</p>
-      <pre className="overflow-x-auto whitespace-pre-wrap break-words text-compact">{JSON.stringify(effective.options,null,2)}</pre>
-      <p className="m-0 text-compact text-ink-muted">Planner version {effective.planner} · call protocol version {effective.protocols.calls} · source scope {effective.protocols.source}</p>
+      <pre className="overflow-x-auto whitespace-pre-wrap break-words text-compact">{JSON.stringify(effective.options??{},null,2)}</pre>
+      {effective.protocols&&<p className="m-0 text-compact text-ink-muted">Planner version {effective.planner??1} · call protocol version {effective.protocols.calls} · source scope {effective.protocols.source}</p>}
       <details><summary className="cursor-pointer text-compact">Stored resolved configuration</summary>
         <pre className="overflow-x-auto whitespace-pre-wrap break-words text-compact">{JSON.stringify(effective,null,2)}</pre>
       </details>
@@ -269,12 +328,13 @@ const savedAt=(at:unknown)=>at?new Date(String(at)).toLocaleString(undefined,{da
 /** The full history for audit, read once it is opened: every call's exact request and output and every snapshot's
  *  values, which grow with the run (tens of megabytes for a long Catalog). */
 function HistoryAudit({id}:{id:string}) {
+  const api=useDurableApi()
   const [history,setHistory]=useState<DurableHistory|null>(null),[error,setError]=useState<string|null>(null)
   useEffect(()=> {
     const controller=new AbortController()
-    void readDurableHistory(id,controller.signal).then(setHistory,e=>{if(!controller.signal.aborted)setError(e.message)})
+    void api.readHistory(id,controller.signal).then(setHistory,e=>{if(!controller.signal.aborted)setError(e.message)})
     return()=>controller.abort()
-  },[id])
+  },[id,api])
   if(!history)return <p role={error?'alert':'status'} className="pt-2 text-compact text-ink-muted [overflow-wrap:anywhere]">{error??'Loading…'}</p>
   return <div className="space-y-3 pt-2">
     {history.selections.map(selection=> {
@@ -298,16 +358,21 @@ function HistoryAudit({id}:{id:string}) {
         <pre className="overflow-x-auto whitespace-pre-wrap break-words text-compact">{JSON.stringify({schema:selection.schemaTree,resolved:selection.resolved},null,2)}</pre>
       </details>
     </details>})}
-    {history.captures?.map(capture=><details key={capture.id}>
-      <summary className="cursor-pointer">Call · {capture.descriptor.stage} · input selection {history.selections.find(selection=>selection.id===capture.selectionId)?.ordinal??capture.selectionId.slice(0,8)} · decisions {capture.feedbackVersion}</summary>
+    {history.captures?.map(capture=>{
+      const stage=capture.descriptor?.stage??'extraction'
+      const selectionOrdinal=capture.selectionId
+        ? (history.selections.find(selection=>selection.id===capture.selectionId)?.ordinal??capture.selectionId.slice(0,8))
+        : null
+      return <details key={capture.id}>
+      <summary className="cursor-pointer">Call · {stage}{selectionOrdinal!==null?` · input selection ${selectionOrdinal}`:''}{capture.feedbackVersion!==undefined?` · decisions ${capture.feedbackVersion}`:''}</summary>
       <p className="text-compact text-ink-muted">This call keeps its captured guidance even when a correction is later excluded or superseded.</p>
       <p className="text-compact text-ink-muted [overflow-wrap:anywhere]">{capture.outputDigest?'Saved output':'No saved output'} · capture {capture.id}</p>
       <details><summary className="cursor-pointer">{capture.invoked?'Consumed guidance and omitted candidates':'Captured guidance and omitted candidates'}</summary>
         <p className="text-compact text-ink-muted">Omissions are evaluated for this call’s target and budget.</p>
-        <pre className="overflow-x-auto whitespace-pre-wrap break-words text-compact">{JSON.stringify({examples:capture.request?.examples??[],omissions:capture.request?.omissions??[],budget:capture.request?.budget??null,candidates:capture.candidates},null,2)}</pre>
+        <pre className="overflow-x-auto whitespace-pre-wrap break-words text-compact">{JSON.stringify({examples:capture.request?.examples??[],omissions:capture.request?.omissions??[],budget:capture.request?.budget??null,candidates:capture.candidates??[]},null,2)}</pre>
       </details>
-      <details><summary className="cursor-pointer">Exact producing request and output</summary><pre className="overflow-x-auto whitespace-pre-wrap break-words text-compact">{JSON.stringify({descriptor:capture.descriptor,inputDigest:capture.inputDigest,request:capture.request,outputDigest:capture.outputDigest,output:capture.output},null,2)}</pre></details>
-    </details>)}
+      <details><summary className="cursor-pointer">Exact producing request and output</summary><pre className="overflow-x-auto whitespace-pre-wrap break-words text-compact">{JSON.stringify({descriptor:capture.descriptor??null,inputDigest:capture.inputDigest??null,request:capture.request??null,outputDigest:capture.outputDigest??null,output:capture.output??null},null,2)}</pre></details>
+    </details>})}
     {history.snapshots.map(snapshot=><details key={snapshot.id}>
       <summary className="cursor-pointer">Saved result snapshot {snapshot.version} · values and lineage</summary>
       {snapshot.coverage?.diagnostics?.execution&&<details>
@@ -325,6 +390,7 @@ function HistoryAudit({id}:{id:string}) {
 /** `current` is the shown snapshot: an intermediate row is it only with the live decisions (`live`), a finalized review
  *  only when it is the shown pair (`review`). */
 function History({id,shown,current,live,review,onSnapshot,onCompare}:{id:string;shown:boolean;current:number;live:boolean;review:string|null;onSnapshot:(version:number,feedbackVersion?:number)=>void;onCompare?:(snapshotVersion:number,feedbackVersion?:number)=>void}) {
+  const api=useDurableApi()
   const [history,setHistory]=useState<DurableHistorySummary|null>(null),[error,setError]=useState<string|null>(null),[open,setOpen]=useState(true)
   const [audit,setAudit]=useState(false)
   // The saved versions are read once the tab is shown; a read it stops waiting for is abandoned, and tried again when
@@ -332,9 +398,9 @@ function History({id,shown,current,live,review,onSnapshot,onCompare}:{id:string;
   useEffect(()=> {
     if(!shown||!open||history)return
     const controller=new AbortController()
-    void readDurableHistorySummary(id,controller.signal).then(summary=>{setHistory(summary);setError(null)},e=>{if(!controller.signal.aborted)setError(e.message)})
+    void api.readHistorySummary(id,controller.signal).then(summary=>{setHistory(summary);setError(null)},e=>{if(!controller.signal.aborted)setError(e.message)})
     return()=>controller.abort()
-  },[id,shown,open,history])
+  },[id,shown,open,history,api])
   return <details open={open} className="rounded-md border border-line bg-surface p-3" onToggle={event=>setOpen(event.currentTarget.open)}>
     <summary className="cursor-pointer text-secondary font-semibold">This extraction</summary>
     {error&&<p role="alert" className="text-secondary text-danger [overflow-wrap:anywhere]">{error}</p>}
@@ -354,7 +420,7 @@ function History({id,shown,current,live,review,onSnapshot,onCompare}:{id:string;
           const producingSchema=history.schemaRevisions?.find(revision=>revision.schemaRevisionId===selection.schemaRevisionId)
           return <li key={selection.id} className="[overflow-wrap:anywhere]">
             {selection.ordinal===1?'First inputs':`Changed inputs (version ${selection.ordinal})`}
-            <span className="text-ink-muted">{savedAt(selection.createdAt)&&` · ${savedAt(selection.createdAt)}`} · {effective?`model ${(effective.models.fields??Object.values(effective.models)[0])?.model??'not recorded'}`:'model not recorded yet'}{previous&&previous.schemaRevisionId!==selection.schemaRevisionId?' · template changed':''}{producingSchema&&` · ${resultSchemaLabel(producingSchema)}`}</span>
+            <span className="text-ink-muted">{savedAt(selection.createdAt)&&` · ${savedAt(selection.createdAt)}`} · {effective?.models?`model ${(effective.models.fields??Object.values(effective.models)[0])?.model??'not recorded'}`:'model not recorded yet'}{previous&&previous.schemaRevisionId!==selection.schemaRevisionId?' · template changed':''}{producingSchema&&` · ${resultSchemaLabel(producingSchema)}`}</span>
           </li>})}</ul></section>}
       {/* The run's intermediate saves: for audit, one disclosure away; Results shows the latest. */}
       {history.snapshots.length>0&&<details><summary className="cursor-pointer text-compact text-ink-muted">Intermediate results ({history.snapshots.length})</summary>
@@ -383,7 +449,7 @@ const sameValue=(a:Value,b:Value)=>a.selectionId===b.selectionId&&JSON.stringify
 /** Durable live review in the results rail: the latest saved values while the run
  * goes on, each record as it is read, and the researcher's decisions on them. An edit is guidance for the model's
  * later calls. Pause, Resume and Stop are the workspace's run button's (App). */
-export function DurableResults({attempt,reader,connectionShown=false,initialCut=null,drafts,document:currentDocument,documentRevisionId,currentSchema,onSchema,controlled=true,sourceDocumentName,onEvidence,readOnly=false,selection,menuItems,onPinnedDocument,onReviewProgress,onReviewFinalized,railOpen=true,historySlot,headerSlot,historyShown=false,onShowResults,onShowHistory,onOpenLatest=null,onValueHistory,onCompare,projectContextId,extractionSchemaId,nextReview=null,proposed=null}:{attempt:ExtractionAttempt|null;
+export function DurableResults({attempt,reader,connectionShown=false,initialCut=null,drafts,document:currentDocument,documentRevisionId,currentSchema,onSchema,controlled=true,sourceDocumentName,onEvidence,readOnly=false,locked=false,onRegisterFlush,onOpenSavedCorrection,selection,menuItems,onPinnedDocument,onReviewProgress,onReviewFinalized,railOpen=true,historySlot,headerSlot,historyShown=false,onShowResults,onShowHistory,onOpenLatest=null,onValueHistory,onCompare,projectContextId,extractionSchemaId,nextReview=null,proposed=null,onDisplayedCut}:{attempt:ExtractionAttempt|null;
   /** The workspace's reader of `attempt`: its state and latest results; null until the workspace has made it. */
   reader:DurableReader|null;
   /** The rail's banner already reports this reader's connection. */
@@ -396,6 +462,12 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   onSchema?:()=>void;controlled?:boolean;
   /** Names the export file; falls back to the pinned source's own name, then the Extraction's id. */
   sourceDocumentName?:string;onEvidence:(id:string,occurrenceIds?:readonly string[],link?:EvidenceLink)=>void;readOnly?:boolean;
+  /** Temporarily blocks mutations (whole-value, cell, finalize, Change inputs) without unmounting open drafts. */
+  locked?:boolean;
+  /** Registers a flush/lock handle so hosts (e.g. Desktop quit/navigation guards) can await in-flight saves. */
+  onRegisterFlush?:(handle:DurableResultsFlushHandle|null)=>void;
+  /** Optional host handler for opening an earlier correction without browser URL navigation. */
+  onOpenSavedCorrection?:(correction:SavedCorrectionLink)=>void;
   /** The workspace's channel: requests to select a value come in; this view's marks and one-by-one's dimming go out. */
   selection:SelectionChannel;menuItems?:readonly MenuItem[];
   onPinnedDocument?:(id:string,source:PinnedExtractionSource|null)=>void;
@@ -418,8 +490,93 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   nextReview?:{name:string;open:()=>void}|null;
   /** The changes the chat proposes to an Extraction's values, by value id, until saved or discarded (ADR 0035);
    *  `key` is the proposal's own. */
-  proposed?:{key:number;extractionId:string;changes:ReadonlyMap<string,ProposedChange>}|null;
+  proposed?:{key:number;extractionId:string;snapshotVersion?:number;changes:ReadonlyMap<string,ProposedChange>}|null;
+  /** Reports the exact snapshot and read-only state currently displayed in Results (including local History cuts). */
+  onDisplayedCut?:(displayed:{extractionId:string;snapshotVersion:number;feedbackVersion:number;readOnly:boolean;historical?:boolean}|null)=>void;
 }) {
+  const api=useDurableApi()
+  const isTransientReadError=api.isTransientReadError??transientReadError
+  const [imperativeLocked,setImperativeLocked]=useState(false)
+  const propLockedRef=useRef(locked)
+  const imperativeLockedRef=useRef(false)
+  useLayoutEffect(()=>{propLockedRef.current=locked},[locked])
+  const isLockedNow=useCallback(()=>propLockedRef.current||imperativeLockedRef.current,[])
+  const effectiveLocked=locked||imperativeLocked
+  const flushStateRef=useRef<{
+    inFlight:Set<Promise<unknown>>
+    wholeSave:{promise:Promise<void>;resolve:()=>void}|null
+    lastError:string|null
+  }>({inFlight:new Set(),wholeSave:null,lastError:null})
+  const onWholeSaveStart=useCallback(()=>{
+    flushStateRef.current.lastError=null
+    if(!flushStateRef.current.wholeSave){
+      let resolve!:()=>void
+      const promise=new Promise<void>(r=>{resolve=r})
+      flushStateRef.current.wholeSave={promise,resolve}
+      flushStateRef.current.inFlight.add(promise)
+    }
+  },[])
+  const onWholeSaveEnd=useCallback((saveError:string|null)=>{
+    flushStateRef.current.lastError=saveError
+    const active=flushStateRef.current.wholeSave
+    if(active){
+      flushStateRef.current.wholeSave=null
+      flushStateRef.current.inFlight.delete(active.promise)
+      active.resolve()
+    }
+  },[])
+  const onWholeSaveDetach=useCallback(()=>{
+    const active=flushStateRef.current.wholeSave
+    if(active){
+      flushStateRef.current.wholeSave=null
+      flushStateRef.current.inFlight.delete(active.promise)
+      active.resolve()
+    }
+  },[])
+  const setFlushError=useCallback((message:string)=>{
+    flushStateRef.current.lastError=message
+  },[])
+  const clearFlushError=useCallback(()=>{
+    if(flushStateRef.current.inFlight.size===0){
+      flushStateRef.current.lastError=null
+    }
+  },[])
+  const trackSave=useCallback(<T,>(run:()=>Promise<T>):Promise<T>=>{
+    flushStateRef.current.lastError=null
+    const tracked=run().finally(()=>{
+      flushStateRef.current.inFlight.delete(tracked)
+    })
+    flushStateRef.current.inFlight.add(tracked)
+    return tracked
+  },[])
+  const mountedRef=useRef(true)
+  useEffect(()=>{
+    mountedRef.current=true
+    return()=>{mountedRef.current=false}
+  },[])
+  const openReviewValueIdRef=useRef<string|null>(null)
+  const readerRef=useRef(reader)
+  useLayoutEffect(()=>{readerRef.current=reader},[reader])
+  const flushReview=useCallback(async()=>{
+    while(flushStateRef.current.inFlight.size>0){
+      await Promise.allSettled([...flushStateRef.current.inFlight])
+    }
+    if(flushStateRef.current.lastError!==null){
+      throw new Error(flushStateRef.current.lastError)
+    }
+  },[])
+  const hasPendingReview=useCallback(
+    ()=>flushStateRef.current.inFlight.size>0||flushStateRef.current.lastError!==null,
+    [],
+  )
+  const setReviewLocked=useCallback((next:boolean)=>{
+    imperativeLockedRef.current=next
+    setImperativeLocked(next)
+  },[])
+  useEffect(()=>{
+    onRegisterFlush?.({flush:flushReview,hasPending:hasPendingReview,setLocked:setReviewLocked})
+    return()=>onRegisterFlush?.(null)
+  },[onRegisterFlush,flushReview,hasPendingReview,setReviewLocked])
   const id=attempt?.extractionId
   const article=attempt?.strategy==='ARTICLE'
   const keyboardRoot=useRef<HTMLDivElement>(null)
@@ -449,16 +606,26 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   useEffect(()=> {
     if(!id||!sourceRevisionId||sourceRevisionId===documentRevisionId)return
     const controller=new AbortController(),revision=sourceRevisionId
-    void durableRequest<PinnedExtractionSource>(`${durableRoot(id)}/source`,undefined,controller.signal).then(source=> {
+    void api.readSource(id,controller.signal).then(source=> {
       if(controller.signal.aborted)return
       const document=decodeParsedDocument(source.document)
       setPinnedDocument({revision,document});onPinnedDocument?.(id,{...source,document})
     }).catch(error=>{if(!controller.signal.aborted)setError(error.message)})
     return()=>{controller.abort();onPinnedDocument?.(id,null)}
-  },[id,sourceRevisionId,documentRevisionId,onPinnedDocument])
+  },[id,sourceRevisionId,documentRevisionId,onPinnedDocument,api])
   // While the inputs editor is open: the version of the editing acknowledgement that opened it, which fences its Save.
   const [editing,setEditing]=useState<number|null>(null)
   const [reprocess,setReprocess]=useState<Set<string>>(()=>new Set()),[notice,setNotice]=useState<string|null>(null)
+  const pendingSelectionId=state?.pendingSelection?.id??null
+  const requiresCleanRestart=Boolean(
+    state?.requiresCleanRestart
+    || (state?.pendingSelection as {requiresCleanRestart?:boolean}|null|undefined)?.requiresCleanRestart,
+  )
+  const [reprocessOwner,setReprocessOwner]=useState<string|null>(pendingSelectionId)
+  if(reprocessOwner!==pendingSelectionId||(requiresCleanRestart&&reprocess.size>0)){
+    if(reprocessOwner!==pendingSelectionId)setReprocessOwner(pendingSelectionId)
+    if(reprocess.size>0)setReprocess(new Set())
+  }
   const [filter,setFilter]=useState<ValueFilter>('all')
   const [focus,setFocus]=useState(false),[detailsOpen,setDetailsOpen]=useState(false),[menuOpen,setMenuOpen]=useState(false)
   const [toggledRecords,setToggledRecords]=useState<ReadonlyMap<string,boolean>>(()=>new Map())
@@ -470,16 +637,67 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   // explicitly opened cut (a finalized review, a saved-correction link, History's "Open") stays put.
   const [results,dispatch]=useReducer(resultsReducer,initialCut,initialResults)
   const {page,historical,pending,settled:observed,blocked,confirmed,review}=useMemo(()=>resultsView(results,latestPage),[results,latestPage])
+  useLayoutEffect(()=>{openReviewValueIdRef.current=review?.value.id??null},[review?.value.id])
+  const reviewApi=useMemo<ReviewMachineApi>(()=>({
+    readValue:api.readValue,
+    readHistory:api.readHistory,
+    saveCorrection:(extractionId,valueId,body)=>trackSave(async()=>{
+      try {
+        const receipt=await api.saveCorrection(extractionId,valueId,body)
+        flushStateRef.current.lastError=null
+        if(mountedRef.current&&openReviewValueIdRef.current!==valueId){
+          void readerRef.current?.refresh()
+        }
+        return receipt
+      } catch(cause) {
+        const message=cause instanceof Error?cause.message:'Unable to save. Your draft is still here.'
+        flushStateRef.current.lastError=message
+        if(mountedRef.current&&openReviewValueIdRef.current!==valueId){
+          setError(message)
+        }
+        throw cause
+      }
+    }),
+  }),[api,trackSave])
+  const displayedExtractionId=id??null
+  const displayedSnapshotVersion=page?.snapshotVersion??null
+  const displayedFeedbackVersion=page?.feedbackVersion??null
+  const displayedReadOnly=readOnly||historical
+  const onDisplayedCutRef=useRef(onDisplayedCut)
+  useLayoutEffect(()=>{onDisplayedCutRef.current=onDisplayedCut},[onDisplayedCut])
+  useEffect(()=>{
+    if(!onDisplayedCut)return
+    if(!displayedExtractionId||displayedSnapshotVersion===null||displayedFeedbackVersion===null){
+      onDisplayedCut(null)
+      return
+    }
+    onDisplayedCut({
+      extractionId:displayedExtractionId,
+      snapshotVersion:displayedSnapshotVersion,
+      feedbackVersion:displayedFeedbackVersion,
+      readOnly:displayedReadOnly,
+      historical,
+    })
+  },[onDisplayedCut,displayedExtractionId,displayedSnapshotVersion,displayedFeedbackVersion,displayedReadOnly,historical])
+  useEffect(()=>()=>{onDisplayedCutRef.current?.(null)},[])
   const producingIds=useMemo(()=>page?[...new Set(page.values.map(v=>v.schemaRevisionId))]:[],[page])
   const firstMismatchRevId=currentSchema&&page?(producingIds.find(revId=>revId!==currentSchema.schemaRevisionId)??(page.schemaRevisionId&&page.schemaRevisionId!==currentSchema.schemaRevisionId?page.schemaRevisionId:null)):null
   const matchingProducingRev=firstMismatchRevId&&page?.schemaRevisions?.find(r=>r.schemaRevisionId===firstMismatchRevId)
   const diffSchemaFamilyId=matchingProducingRev&&(!currentSchema?.extractionSchemaId||matchingProducingRev.extractionSchemaId===currentSchema.extractionSchemaId)?matchingProducingRev.extractionSchemaId:(currentSchema?.extractionSchemaId??extractionSchemaId??null)
+  const diffProjectId=projectContextId??state?.projectId??null
+  const loadSchemaRevision=useMemo(
+    ()=>diffProjectId&&diffSchemaFamilyId
+      ? (revisionId:string,signal?:AbortSignal)=>api.getSchemaRevision(diffProjectId,diffSchemaFamilyId,revisionId,signal)
+      : undefined,
+    [api,diffProjectId,diffSchemaFamilyId],
+  )
   const schemaRevisionDiff=useSchemaRevisionDiff({
-    projectContextId:projectContextId??state?.projectId??null,
+    projectContextId:diffProjectId,
     extractionSchemaId:diffSchemaFamilyId,
     fromRevisionId:firstMismatchRevId,
     toRevisionId:currentSchema?.schemaRevisionId??null,
     currentRevision:currentSchema,
+    loadRevision:loadSchemaRevision,
   })
   const syncMessage=!historical&&page?reading?.cellReads?.get(page.snapshotVersion)?.message:null
   const awaitingCellRead=!historical&&Boolean(page&&page.feedbackVersion<(reading?.cellFeedbackFloor??0))
@@ -664,7 +882,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     }else if(page&&id){
       pendingOccurrence.current=fromMark&&occurrenceTarget?{key,...occurrenceTarget}:null
       choosePart(partKey,0)
-      void durableRequest<DurablePage>(`${durableRoot(id)}/values/${encodeURIComponent(valueId)}?snapshotVersion=${page.snapshotVersion}&feedbackVersion=${page.feedbackVersion}${page.assessmentVersion===undefined?'':'&assessmentVersion='+page.assessmentVersion}`).then(result=> {
+      void api.readValue(id,valueId,{snapshotVersion:page.snapshotVersion,feedbackVersion:page.feedbackVersion,...(page.assessmentVersion===undefined?{}:{assessmentVersion:page.assessmentVersion})}).then(result=> {
         if(generation!==selectedGeneration.current)return
         const [savedValue]=result.values
         if(savedValue){
@@ -683,7 +901,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       pendingOccurrence.current=null
       choosePart(partKey,0)
     }
-  },[page,id,focus,blocked,choosePart,document])
+  },[page,id,focus,blocked,choosePart,document,api])
   // Choosing a value in the list, or opening a link to it, shows its Evidence on the source once: in one-by-one the
   // follow does when the value changes what it follows (also once a pending source arrives), else choose does. A
   // mark leaves the source's scroll position alone.
@@ -832,16 +1050,16 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     if(!id||!cut)return
     const controller=new AbortController(),generation=readGenerations.current.snapshot
     let retry:ReturnType<typeof setTimeout>|undefined
-    const read=()=>void readValues(id,{snapshotVersion:cut.snapshotVersion,feedbackVersion:cut.feedbackVersion},controller.signal).then(next=> {
+    const read=()=>void api.readValues(id,{snapshotVersion:cut.snapshotVersion,feedbackVersion:cut.feedbackVersion},controller.signal).then(next=> {
       if(generation===readGenerations.current.snapshot){dispatch({type:'cut-opened',cut,page:next});setError(null)}
     },error=> {
       if(controller.signal.aborted)return
       setError(error instanceof Error?error.message:'Unable to load the saved snapshot.')
-      if(transientReadError(error))retry=setTimeout(read,1500)
+      if(isTransientReadError(error))retry=setTimeout(read,1500)
     })
     read()
     return()=>{controller.abort();clearTimeout(retry)}
-  },[id])
+  },[id,api,isTransientReadError])
   // A pinned live snapshot follows remote decisions and recovers a missing local delta at its own snapshot.
   const liveCut=results.cut&&results.cut.feedbackVersion===undefined?results.cut.snapshotVersion:null
   const observedHead=Math.max(state?.feedbackVersion??0,reading?.cellFeedbackFloor??0)
@@ -851,17 +1069,17 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     if(!id||liveCut===null||awaited===null)return
     const controller=new AbortController()
     let retry:ReturnType<typeof setTimeout>|undefined
-    const read=()=>void readValues(id,{snapshotVersion:liveCut},controller.signal).then(next=>{if(!controller.signal.aborted)dispatch({type:'cut-read',page:next})},error=> {
+    const read=()=>void api.readValues(id,{snapshotVersion:liveCut},controller.signal).then(next=>{if(!controller.signal.aborted)dispatch({type:'cut-read',page:next})},error=> {
       if(controller.signal.aborted)return
-      if(transientReadError(error))retry=setTimeout(read,1500)
+      if(isTransientReadError(error))retry=setTimeout(read,1500)
       else setError(error instanceof Error?error.message:'Unable to load the saved snapshot.')
     })
     read()
     return()=>{controller.abort();clearTimeout(retry)}
-  },[id,liveCut,awaited])
+  },[id,liveCut,awaited,api,isTransientReadError])
   // The chat's proposed changes to these values (ADR 0035) show on their rows until saved or discarded. Once per
   // proposal the list shows every value, with each changed value's record open, and the first change is brought into view.
-  const proposedChanges=proposed&&proposed.extractionId===id?proposed.changes:null
+  const proposedChanges=proposed&&!readOnly&&!historical&&proposed.extractionId===id&&(proposed.snapshotVersion===undefined||!page||proposed.snapshotVersion===page.snapshotVersion)?proposed.changes:null
   const proposalKey=proposedChanges?proposed!.key:null
   const [revealedProposal,setRevealedProposal]=useState<number|null>(null)
   if(proposalKey!==null&&revealedProposal!==proposalKey&&model) {
@@ -885,8 +1103,9 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const active=ACTIVE.has(state.status)
   const idle=['PAUSED','FAILED','COMPLETED'].includes(state.status)
   const command=async(action:string)=> {
+    if(isLockedNow())return null
     setBusy(true);setError(null)
-    try {const receipt=await durableRequest<{controlVersion:number}>(`${durableRoot(id)}/control`,{id:crypto.randomUUID(),expectedVersion:state.controlVersion,action});await reader.refresh();return receipt}
+    try {const receipt=await api.control(id,{id:crypto.randomUUID(),expectedVersion:state.controlVersion,action});await reader.refresh();return receipt}
     catch(e){setError(e instanceof Error?e.message:'Unable to save control.');return null}
     finally{setBusy(false)}
   }
@@ -895,7 +1114,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     ++selectedGeneration.current
     const generation=++readGenerations.current.snapshot
     try {
-      const next=await readValues(id,query)
+      const next=await api.readValues(id,{snapshotVersion:query.snapshotVersion,...(query.feedbackVersion===undefined?{}:{feedbackVersion:query.feedbackVersion})})
       if(generation!==readGenerations.current.snapshot)return null
       // Another cut than the one shown: what was chosen or is being saved on that one does not follow it here.
       if(query.feedbackVersion!==undefined||next.snapshotVersion!==page.snapshotVersion){
@@ -930,7 +1149,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     void reader.refresh()
     if(next)selectValue(next)
   }
-  const closeReview=()=>{++selectedGeneration.current;pendingReveal.current=null;pendingOccurrence.current=null;setSelectionTarget(previous=>({...previous,occurrenceIndex:0}));setPassageKeys([]);setSavingReview(null);dispatch({type:'review-closed'});setFocus(false)}
+  const closeReview=()=>{clearFlushError();++selectedGeneration.current;pendingReveal.current=null;pendingOccurrence.current=null;setSelectionTarget(previous=>({...previous,occurrenceIndex:0}));setPassageKeys([]);setSavingReview(null);dispatch({type:'review-closed'});setFocus(false)}
   const showLatest=()=>{
     ++readGenerations.current.snapshot
     // A review opened on a decision cut goes with it (the reducer drops it).
@@ -944,18 +1163,26 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   /** Marks the shown results reviewed (a Finalized Review of their cut). They stay shown and editable, now reviewed; the
    *  marked cut itself is History's to open. `then`: once marked, e.g. the next document to review opened. */
   const finalize=(then?:()=>void)=> {
-    if(!settled)return
+    if(!settled||readOnly||isLockedNow())return
     setAskSave(false)
     // A cut opened while it is being marked (History's Open, Show the latest results) stays shown.
     const generation=readGenerations.current.snapshot
     const cut={snapshotVersion:page.snapshotVersion,feedbackVersion:page.feedbackVersion}
-    void durableRequest(`${durableRoot(id)}/finalize`,cut).then(async()=>{
-      if(pinned&&generation===readGenerations.current.snapshot)await selectPage(historical?cut:{snapshotVersion:cut.snapshotVersion})
-      else await reader.refresh({forcePage:true})
-      setError(null);setNotice('Marked as reviewed.')
-      onReviewFinalized?.()
-      then?.()
-    }).catch(error=>setError(error.message))
+    void trackSave(async()=>{
+      try {
+        await api.finalize(id,cut)
+        if(pinned&&generation===readGenerations.current.snapshot)await selectPage(historical?cut:{snapshotVersion:cut.snapshotVersion})
+        else await reader.refresh({forcePage:true})
+        clearFlushError()
+        setError(null);setNotice('Marked as reviewed.')
+        onReviewFinalized?.()
+        then?.()
+      } catch(error) {
+        const message=error instanceof Error?error.message:'Unable to mark as reviewed.'
+        setError(message)
+        setFlushError(message)
+      }
+    })
   }
   // The ordinary research table of the cut shown: built from the values already read, so a long run's saved history
   // is never downloaded for it (History stays one tab away for audit).
@@ -967,10 +1194,9 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     exportRequest.current=controller
     setExportState({status:'pending',format})
     try {
-      const module=await import('./durableExport')
       const sourceName=sourceDocumentName??document?.document.source.original_filename??`extraction-${id}`
-      await module.downloadDurableExport({state,page},format,choices,sourceName,controller.signal)
-      if(!controller.signal.aborted)setExportState({status:'started'})
+      const savedExport=await api.exportResult({state,page},format,choices,sourceName,controller.signal)
+      if(!controller.signal.aborted)setExportState(savedExport===false?null:{status:'started'})
     } catch(error) {
       if(!controller.signal.aborted)setExportState({status:'failed',message:error instanceof TypeError
         ? 'Could not export: the connection was interrupted. Check your connection and try again.'
@@ -980,7 +1206,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const counts={...model.counts,...page.reviewCounts}
   const quiet=quietRevision({page,state,current:currentSchema,controlled,readOnly})
   const reviewed=reviewState(page)
-  const canSave=!readOnly&&!active&&settled&&reviewed!=='reviewed'&&page.total>0&&page.reviewCounts.toCheck===0
+  const canSave=!readOnly&&!effectiveLocked&&!active&&settled&&reviewed!=='reviewed'&&page.total>0&&page.reviewCounts.toCheck===0
   // While History is open only the live head is polled; its cached page can predate that head.
   const headSnapshot=pinned?Math.max(latestPage.snapshotVersion,state.snapshotVersion):latestPage.snapshotVersion
   const headFeedback=pinned?Math.max(latestPage.feedbackVersion,observedHead):latestPage.feedbackVersion
@@ -1063,7 +1289,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
         if(refreshed.pageError||refreshed.error)throw new Error('Unable to reload saved cells.')
         if(refreshed.latestPage?.snapshotVersion===version)next=refreshed.latestPage
       }
-      next??=await readValues(id,{snapshotVersion:version})
+      next??=await api.readValues(id,{snapshotVersion:version})
       if(next.snapshotVersion!==version)throw new Error('The saved result changed while checking the cell.')
       dispatch({type:'cut-read',page:next})
       if(attempt&&selectedGeneration.current===cellReviewGeneration){
@@ -1089,10 +1315,10 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const savingOpenOwners=new Set([...model.document,...model.records.flatMap(record=>record.rows)]
     .filter(row=>row.kind==='to-check'&&(blocked.has(row.key)||confirmed.has(row.key))).map(row=>row.key)).size
   const valuesLeft=Math.max(0,counts.toCheck-savingOpenOwners)
-  const valueReview=review&&<ValueReview part={chosenPart} pick={pick} occurrence={occurrenceControl} onCellReload={reloadCells} onCellSaved={onCellSaved} drafts={drafts} onSaveStart={onSaveStart} onSaveEnd={onSaveEnd} key={reviewKey!} id={id} projectId={state.projectId} sourceDocumentId={attempt.sourceDocumentId} article={article} value={review.value} snapshotVersion={review.version} document={document}
+  const valueReview=review&&<ValueReview part={chosenPart} pick={pick} occurrence={occurrenceControl} onCellReload={reloadCells} onCellSaved={onCellSaved} drafts={drafts} onSaveStart={onSaveStart} onSaveEnd={onSaveEnd} onWholeSaveStart={onWholeSaveStart} onWholeSaveEnd={onWholeSaveEnd} onWholeSaveDetach={onWholeSaveDetach} onTrackSave={trackSave} onSaveError={setFlushError} onClearSaveError={clearFlushError} reviewApi={reviewApi} key={reviewKey!} id={id} projectId={state.projectId} sourceDocumentId={attempt.sourceDocumentId} article={article} value={review.value} snapshotVersion={review.version} document={document}
     recordLabel={recordOf(review.value.id)} onFirstSource={openFirstSource} newer={Boolean(shownVersion)&&page.snapshotVersion>=review.version&&!sameValue(review.value,shownVersion!)} foreign={review.foreign} onSaved={saved} onClose={closeReview} focus={focus} onNext={openNext} onPrevious={()=>selectValue(previousInQueue(queue,activeQueueKey??review.value.id))} onGo={selectValue} queue={queue} valuesLeft={valuesLeft} blocked={blocked} keyboardRoot={keyboardRoot} headerSlot={headerSlot}
     sameSnapshot={sameSnapshot} order={order} notice={focus&&sameSnapshot?learning.noticeOn(activeQueueKey):null} onKeep={learning.keep}
-    menuOpen={menuOpen} detailsOpen={detailsOpen} exportOpen={exportOpen} onCloseOverlay={overlay=>overlay==='dialog'?setExportOpen(false):overlay==='menu'?setMenuOpen(false):setDetailsOpen(false)} readOnly={readOnly||historical||review.foreign||Boolean(syncMessage)}/>
+    menuOpen={menuOpen} detailsOpen={detailsOpen} exportOpen={exportOpen} onCloseOverlay={overlay=>overlay==='dialog'?setExportOpen(false):overlay==='menu'?setMenuOpen(false):setDetailsOpen(false)} readOnly={readOnly||historical||review.foreign||Boolean(syncMessage)} locked={effectiveLocked} isLockedNow={isLockedNow} onOpenSavedCorrection={onOpenSavedCorrection}/>
   const linkedKeys=new Set(passageKeys.flatMap(key=>[key,markValueId(key)]))
   const anchoredKey=listAnchor&&review?.value.id===markValueId(listAnchor)?listAnchor:null
   // The values that lead the list while one is still to check first: those and the few of the rest that come early
@@ -1150,8 +1376,8 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       {label:'Export…',disabled:exportState?.status==='pending'?'Exporting…':!settled?'Saving your decision…':page.total===0?'Nothing saved to export yet':null,onSelect:()=>{setMenuOpen(false);setExportOpen(true)}},
       ...(onCompare&&id?[{label:'Compare with another run…',onSelect:()=>{setMenuOpen(false);onCompare({mode:'runs',targetExtractionId:id})}}]:[]),
       // Offered once per edit session: another acknowledgement would move the open draft's fence.
-      ...(!readOnly&&!terminal&&editing===null?[{label:'Change inputs',disabled:busy?'Saving…':null,
-        onSelect:()=>{setMenuOpen(false);void command('editing').then(receipt=>{if(receipt)setEditing(receipt.controlVersion)})}}]:[]),
+      ...(!readOnly&&!terminal&&editing===null?[{label:'Change inputs',disabled:busy?'Saving…':effectiveLocked?'Locked…':null,
+        onSelect:()=>{if(isLockedNow())return;setMenuOpen(false);void command('editing').then(receipt=>{if(receipt)setEditing(receipt.controlVersion)})}}]:[]),
       // What the header no longer says at rest: the open value's history, the Template revision the results used,
       // and the workspace's own entries.
       ...(review&&onValueHistory?[{label:'History of this value',onSelect:()=>{setMenuOpen(false);onValueHistory(id,review.value.id,review.value.node.name)}}]:[]),
@@ -1174,7 +1400,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       {exportState.status==='failed'
         ? <p role="alert" className="m-0 text-danger [overflow-wrap:anywhere]">{exportState.message}</p>
         : <p role="status" aria-label="Export progress" className="m-0">
-          {exportState.status==='pending'?`Preparing ${({xlsx:'Excel',csv:'CSV',json:'JSON'} as const)[exportState.format]} export of results ${page.snapshotVersion}…`:'Download started. Check your browser’s downloads.'}
+          {exportState.status==='pending'?`Preparing ${({xlsx:'Excel',csv:'CSV',json:'JSON'} as const)[exportState.format]} export of results ${page.snapshotVersion}…`:(api.capabilities?.exportCompleteMessage??'Download started. Check your browser’s downloads.')}
         </p>}
     </div>}
     {(detailsOpen||shownError||notice||state.pendingSelection||editing!==null||!latest||state.sourceRevisionId!==documentRevisionId)&&<div className="max-h-[60%] shrink-0 space-y-2 overflow-y-auto border-b border-line p-3">
@@ -1188,12 +1414,14 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
         {onShowHistory&&<button type="button" className={linkClass} onClick={onShowHistory}>History of this extraction</button>}
       </div>}
       {state.pendingSelection&&<div className="space-y-2 text-secondary"><p>Changes pending — apply or discard, then resume.</p><div className="flex gap-2">
-        <Button variant="positive" disabled={!idle||busy||state.pendingSelection.id===state.selection.id} onClick={()=> {setBusy(true);void durableRequest(`${durableRoot(id)}/adopt`,{expectedVersion:state.controlVersion,selectionId:state.pendingSelection.id,reprocessValueIds:[...reprocess]}).then(()=>{setReprocess(new Set());saved()}).catch(e=>setError(e.message)).finally(()=>setBusy(false))}}>Apply changes</Button>
-        <Button disabled={busy} onClick={()=>void command('discard')}>Discard changes</Button>
-      </div><details><summary className="cursor-pointer">Reprocess completed values (optional)</summary><p className="text-compact text-ink-muted">Selected values receive new model versions. Earlier versions and corrections remain saved.</p>
-        {page.values.filter(v=>v.processing==='saved').map(v=><label key={v.id} className="flex gap-2"><input type="checkbox" className="shrink-0" checked={reprocess.has(v.id)} onChange={e=>setReprocess(previous=>{const next=new Set(previous);if(e.target.checked)next.add(v.id);else next.delete(v.id);return next})}/><span className="min-w-0 [overflow-wrap:anywhere]">{v.node.name} · {v.recordId.slice(0,8)}</span></label>)}
-      </details></div>}
-      {editing!==null&&<DurableInputs attempt={attempt} state={state} acknowledged={editing} currentSchema={currentSchema?.schemaRevisionId??null} onSaved={saved} onEdited={reader.refresh} onCancel={()=>setEditing(null)}/>}
+        <Button variant="positive" disabled={!idle||busy||effectiveLocked||state.pendingSelection.id===state.selection.id} onClick={()=> {if(isLockedNow())return;setBusy(true);void api.adoptSelection(id,{expectedVersion:state.controlVersion,selectionId:state.pendingSelection.id,reprocessValueIds:requiresCleanRestart?[]:[...reprocess]}).then(()=>{setReprocess(new Set());saved()}).catch(e=>setError(e.message)).finally(()=>setBusy(false))}}>Apply changes</Button>
+        <Button disabled={busy||effectiveLocked} onClick={()=>void command('discard').then(receipt=>{if(receipt)setReprocess(new Set())})}>Discard changes</Button>
+      </div>{requiresCleanRestart
+        ?<p role="note" className="text-compact text-ink-muted">Applying these changes starts fresh on the replacement model; all records will be processed again.</p>
+        :<details><summary className="cursor-pointer">Reprocess completed values (optional)</summary><p className="text-compact text-ink-muted">Selected values receive new model versions. Earlier versions and corrections remain saved.</p>
+          {page.values.filter(v=>v.processing==='saved').map(v=><label key={v.id} className="flex gap-2"><input type="checkbox" className="shrink-0" checked={reprocess.has(v.id)} onChange={e=>setReprocess(previous=>{const next=new Set(previous);if(e.target.checked)next.add(v.id);else next.delete(v.id);return next})}/><span className="min-w-0 [overflow-wrap:anywhere]">{v.node.name} · {v.recordId.slice(0,8)}</span></label>)}
+        </details>}</div>}
+      {editing!==null&&<DurableInputs attempt={attempt} state={state} acknowledged={editing} currentSchema={currentSchema?.schemaRevisionId??null} locked={effectiveLocked} onSaved={saved} onEdited={reader.refresh} onCancel={()=>setEditing(null)}/>}
       {shownError&&<p role="alert" className="text-secondary text-danger [overflow-wrap:anywhere]">{shownError}</p>}
       {reconnect}
       {notice&&<p role="status" className="text-secondary">{notice}</p>}

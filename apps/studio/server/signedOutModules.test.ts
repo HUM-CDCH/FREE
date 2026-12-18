@@ -24,7 +24,7 @@ function resolveModule(from: string, specifier: string): string {
   const candidates = [base, base.replace(/\.js$/, '.ts'), `${base}.ts`, `${base}.tsx`]
   const found = candidates.find((candidate) => existsSync(candidate) && /\.(ts|tsx|css)$/.test(candidate))
   if (!found) throw new Error(`cannot resolve ${specifier} from ${from}`)
-  return `/${relative(ROOT, found)}`
+  return `/${relative(ROOT, found).replaceAll('\\', '/')}`
 }
 
 describe('the signed-out page', () => {

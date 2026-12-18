@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 
@@ -76,7 +76,7 @@ describe('the stream-call scan', () => {
 
   it('the directory walk includes nested files', () => {
     const files = sourceFiles(join(import.meta.dirname, '..', 'test'))
-    expect(files.some((path) => path.includes(`${join('test', 'support')}/`))).toBe(true)
+    expect(files.some((path) => path.includes(`${join('test', 'support')}${sep}`))).toBe(true)
   })
 })
 

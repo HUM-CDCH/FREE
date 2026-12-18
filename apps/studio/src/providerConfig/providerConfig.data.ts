@@ -1,4 +1,5 @@
 import { authenticatedFetch } from '../auth/authenticatedFetch.ts'
+import { assertDefaultProviderConfigApiAllowed } from '../providerConfigGuard'
 import {
   apiErrorBodySchema,
   getModelConfigResponseSchema,
@@ -33,16 +34,20 @@ export class ModelConfigApiError extends Error {
  * `invalid_request: The request is invalid.`
  */
 export function apiErrorText(error: unknown): string {
-  if (!(error instanceof ModelConfigApiError)) {
-    return 'unexpected_failure: An unexpected failure occurred.'
+  if (error instanceof ModelConfigApiError) {
+    const details = validationDetailsSchema.safeParse(error.details)
+    const lines = [`${error.code}: ${error.message}`]
+    if (details.success) {
+      lines.push(...details.data.issues.map(({ path, message }) => `${path}: ${message}`))
+      if (details.data.truncated) lines.push('Further issues were omitted.')
+    }
+    return lines.join('\n')
   }
-  const details = validationDetailsSchema.safeParse(error.details)
-  const lines = [`${error.code}: ${error.message}`]
-  if (details.success) {
-    lines.push(...details.data.issues.map(({ path, message }) => `${path}: ${message}`))
-    if (details.data.truncated) lines.push('Further issues were omitted.')
+  if (error instanceof Error && 'code' in error && typeof (error as { code?: unknown }).code === 'string') {
+    const code = (error as { code: string }).code
+    return error.message ? `${code}: ${error.message}` : code
   }
-  return lines.join('\n')
+  return 'unexpected_failure: An unexpected failure occurred.'
 }
 
 async function responseJson(response: Response): Promise<unknown> {
@@ -69,6 +74,7 @@ export async function checkedJson(response: Response): Promise<unknown> {
 }
 
 export async function getModelConfig(signal?: AbortSignal): Promise<GetModelConfigResponse> {
+  assertDefaultProviderConfigApiAllowed()
   const parsed = getModelConfigResponseSchema.safeParse(await checkedJson(await authenticatedFetch('/api/model_config', { signal })))
   if (!parsed.success) throw new ModelConfigApiError(500, 'invalid_response', 'Studio returned invalid model configuration state.')
   return parsed.data
@@ -78,6 +84,7 @@ const savedListeners = new Set<(config: ModelConfig) => void>()
 
 /** Hears every document an Apply saves in this page, so a start view never submits the configuration it replaced. */
 export function onModelConfigSaved(listener: (config: ModelConfig) => void): () => void {
+  assertDefaultProviderConfigApiAllowed()
   savedListeners.add(listener)
   return () => {
     savedListeners.delete(listener)
@@ -86,6 +93,7 @@ export function onModelConfigSaved(listener: (config: ModelConfig) => void): () 
 
 /** Saves the whole document. It carries no key: keys reach Studio only through `PUT /api/model-keys`. */
 export async function putModelConfig(config: ModelConfig, signal?: AbortSignal): Promise<ModelConfigState> {
+  assertDefaultProviderConfigApiAllowed()
   const parsed = modelConfigStateSchema.safeParse(
     await checkedJson(
       await authenticatedFetch('/api/model_config', {
@@ -106,6 +114,7 @@ export async function probeModelConnection(
   connection: ModelConnection,
   options: { credential?: string; signal?: AbortSignal } = {},
 ): Promise<ProbeResult> {
+  assertDefaultProviderConfigApiAllowed()
   const body = {
     connection,
     ...(options.credential === undefined ? {} : { credential: options.credential }),

@@ -1,14 +1,19 @@
 // @vitest-environment jsdom
+import { useState } from 'react'
 import { testSchemaPersistence } from './test/schemaPersistence'
 
 import '@testing-library/jest-dom/vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { WorkflowCard } from './RailLayout'
 import RailChat, { type RailChatProps } from './RailChat'
+import { SchemaInstructionsDrawer } from './SchemaInstructions'
+import { useSchemaInstructions } from './useSchemaInstructions'
+import { PROJECT_CHAT_TEXT_LIMIT } from '../shared/projectChat.contract'
 import SchemaConversation from './SchemaConversation'
 import { useSchemaChat, type HeardRequest } from './useSchemaChat'
 import { NO_RESULTS_REPLY, type ResultCorrections } from './useResultCorrections'
-import { createSchemaEditorController, type SchemaEditorController } from './currentSchemaRevision'
+import { createSchemaEditorController, durableSchemaPersistence, type SchemaEditorController } from './currentSchemaRevision'
 
 afterEach(cleanup)
 
@@ -840,5 +845,1448 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     // Card remains visible just like Open Results and does not log a step line to transcript
     expect(screen.getByRole('region', { name: 'Results ready' })).toBeVisible()
     expect(screen.queryByText(/Results ready · Compare/)).not.toBeInTheDocument()
+  })
+
+  it('clears restartFor when stop confirmation is canceled so a later ordinary Stop never starts an extraction', async () => {
+    const def = { recordDescription: 'Letters', schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' as const }] }
+    const acknowledged = {
+      schemaRevisionId: 'current-rev',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 2,
+      recordScope: 'records' as const,
+      origin: 'suggestion' as const,
+      createdAt: '2026-11-11T00:00:00.000Z',
+      stabilisedAt: null,
+      ...def,
+    }
+    const saved: import('./schemaSaveCoordinator').SchemaSaveState = {
+      status: 'saved',
+      acknowledged: acknowledged as never,
+      draft: def,
+      recordScope: 'records',
+    }
+    const schema = createSchemaEditorController(
+      {
+        ...testSchemaPersistence(),
+        saveState: () => saved,
+      },
+      { initialDraft: def },
+    )
+    const start = vi.fn()
+    const stopConfirmation = Promise.withResolvers<boolean>()
+    const command = vi.fn((action: 'pause' | 'resume' | 'retry' | 'stop') =>
+      action === 'stop' ? stopConfirmation.promise : undefined,
+    )
+    let latest: RailChatProps['latest'] = {
+      extractionId: 'ext-old',
+      schemaRevisionId: 'earlier-rev',
+      status: 'PAUSED',
+      progress: 'Paused',
+      toCheck: null,
+    }
+
+    function Harness() {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={chat}
+          sourceDocumentName="letters.pdf"
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          run={{ start, available: true, unavailableReason: null }}
+          control={{
+            busy: false,
+            continueBlocked: null,
+            continueDescription: 'Continue',
+            pauseDescription: 'Pause',
+            command,
+          }}
+          latest={latest}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<Harness />)
+    // Choose "Run again with the current template", then cancel the stop confirmation (resolves false).
+    fireEvent.click(within(screen.getByRole('region', { name: 'Extraction' })).getByRole('button', { name: /Run again with the current template/ }))
+    expect(command).toHaveBeenCalledExactlyOnceWith('stop')
+    await act(async () => {
+      stopConfirmation.resolve(false)
+      await stopConfirmation.promise
+    })
+
+    // Later ordinary Stop transitions extraction to STOPPED: MUST NOT auto-start a new extraction.
+    command.mockImplementationOnce(() => Promise.resolve(true))
+    fireEvent.click(within(screen.getByRole('region', { name: 'Extraction' })).getByRole('button', { name: /Stop/ }))
+    latest = { ...latest, status: 'STOPPED' }
+    view.rerender(<Harness />)
+    expect(start).not.toHaveBeenCalled()
+  })
+
+  it('disables Clear conversation while a result-correction is active or visible, and re-enables/discards after dismissing via a question (ADR 0029 & Round 5 LOW #19)', async () => {
+    const schema = schemaWithFields()
+    const stop = vi.fn()
+    const discard = vi.fn()
+    const dismissRerun = vi.fn()
+    let currentCorrections: ResultCorrections = {
+      pending: null,
+      busy: 'proposing',
+      propose: vi.fn(async () => {}),
+      save: vi.fn(async () => {}),
+      discard,
+      stop,
+      available: true,
+      rerun: { request: 1, reason: 'Missed record' },
+      dismissRerun,
+    }
+    const clearConversation = vi.fn(async () => {})
+    const mockSend = vi.fn(async () => {})
+
+    function ClearHarness() {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{
+            ...chat,
+            input: 'Why is record 2 missing?',
+            send: mockSend,
+            messages: [{ role: 'user', text: 'Fix record 1' }],
+            clearConversation,
+          }}
+          sourceDocumentName="letters.pdf"
+          corrections={currentCorrections}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<ClearHarness />)
+    // While proposing, Clear conversation is disabled (ADR 0029).
+    expect(screen.getByRole('button', { name: 'Clear conversation' })).toBeDisabled()
+
+    // While a result-correction proposal is active/visible (Change results card awaiting Save or Discard),
+    // Clear conversation MUST be disabled per ADR 0029:19.
+    currentCorrections = {
+      ...currentCorrections,
+      busy: null,
+      pending: {
+        request: 1,
+        proposal: {
+          extractionId: 'ext-1',
+          snapshotVersion: 1,
+          reply: null,
+          dropped: [],
+          corrections: [{
+            valueId: 'v-1',
+            label: 'Record 1 · sender',
+            action: 'EDITED',
+            current: 'Old',
+            value: 'New',
+            expectedRevision: 0,
+            reason: 'fix typo',
+          }],
+        },
+      },
+    }
+    view.rerender(<ClearHarness />)
+    expect(screen.getByRole('region', { name: 'Change results' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Clear conversation' })).toBeDisabled()
+
+    // Sending an ordinary question from inside Change results dismisses the card, discards the stranded
+    // proposal once settled without confirmation, and re-enables Clear conversation (no trap!).
+    const step = screen.getByRole('region', { name: 'Change results' })
+    await act(async () => {
+      fireEvent.click(within(step).getByRole('button', { name: 'Send' }))
+    })
+    expect(mockSend).toHaveBeenCalledOnce()
+    expect(discard).toHaveBeenCalledOnce()
+
+    const clearBtn = screen.getByRole('button', { name: 'Clear conversation' })
+    expect(clearBtn).not.toBeDisabled()
+    fireEvent.click(clearBtn)
+    const dialog = screen.getByRole('dialog', { name: 'Clear the conversation?' })
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Clear conversation' }))
+    })
+    expect(clearConversation).toHaveBeenCalledOnce()
+    expect(stop).toHaveBeenCalled()
+    expect(dismissRerun).toHaveBeenCalledOnce()
+  })
+
+  it('refuses to stop a halted extraction on Run again when run.restartUnavailableReason is set (MEDIUM #7)', () => {
+    const def = { recordDescription: 'Letters', schemaNodes: [{ id: 'sender', name: 'sender', type: 'string' as const }] }
+    const acknowledged = {
+      schemaRevisionId: 'current-rev',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 2,
+      recordScope: 'records' as const,
+      origin: 'suggestion' as const,
+      createdAt: '2026-11-11T00:00:00.000Z',
+      stabilisedAt: null,
+      ...def,
+    }
+    const saved: import('./schemaSaveCoordinator').SchemaSaveState = {
+      status: 'saved',
+      acknowledged: acknowledged as never,
+      draft: def,
+      recordScope: 'records',
+    }
+    const schema = createSchemaEditorController(
+      { ...testSchemaPersistence(), saveState: () => saved },
+      { initialDraft: def },
+    )
+    const command = vi.fn()
+    const start = vi.fn()
+    function BlockedRestartHarness() {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={chat}
+          sourceDocumentName="letters.pdf"
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          run={{
+            start,
+            available: false,
+            unavailableReason: 'Configure an extraction model first.',
+            restartUnavailableReason: 'Configure an extraction model first.',
+          }}
+          control={{
+            busy: false,
+            continueBlocked: null,
+            continueDescription: 'Continue',
+            pauseDescription: 'Pause',
+            command,
+          }}
+          latest={{ extractionId: 'ext-old', schemaRevisionId: 'earlier-rev', status: 'PAUSED', progress: 'Paused', toCheck: null }}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    render(<BlockedRestartHarness />)
+    const restartBtn = within(screen.getByRole('region', { name: 'Extraction' })).getByRole('button', { name: /Run again with the current template/ })
+    expect(restartBtn).toBeDisabled()
+    fireEvent.click(restartBtn)
+    expect(command).not.toHaveBeenCalled()
+    expect(start).not.toHaveBeenCalled()
+  })
+
+  it('does not invoke corrections.propose when the displayed Results snapshot advances during classification (MEDIUM #8)', () => {
+    const schema = schemaWithFields()
+    const propose = vi.fn(async () => {})
+    const clearHeard = vi.fn()
+    const appendMessage = vi.fn()
+    let currentTarget: { extractionId: string; snapshotVersion: number | null } | null = { extractionId: 'ext-1', snapshotVersion: 2 }
+    let heard: HeardRequest | null = null
+
+    function SnapshotHarness() {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{ ...chat, heard, clearHeard, appendMessage }}
+          sourceDocumentName="letters.pdf"
+          corrections={{
+            pending: null,
+            busy: null,
+            propose,
+            save: vi.fn(async () => {}),
+            discard: vi.fn(),
+            stop: vi.fn(),
+            available: currentTarget !== null,
+            target: currentTarget,
+          }}
+          latest={null}
+          resultsShown
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<SnapshotHarness />)
+    // Classification started while Results showed v1, but live Results has already advanced to v2.
+    heard = {
+      action: 'correct',
+      offer: null,
+      said: {
+        message: 'Change record 3 to 1854',
+        history: [],
+        target: { extractionId: 'ext-1', snapshotVersion: 1 },
+        view: 'results',
+      },
+    }
+    view.rerender(<SnapshotHarness />)
+    expect(propose).not.toHaveBeenCalled()
+    expect(appendMessage).toHaveBeenCalledWith(expect.stringMatching(/results changed/i))
+
+    // When target still matches v2, propose runs cleanly with the captured view.
+    propose.mockClear()
+    heard = {
+      action: 'correct',
+      offer: null,
+      said: {
+        message: 'Change record 3 to 1854',
+        history: [],
+        target: { extractionId: 'ext-1', snapshotVersion: 2 },
+        view: 'results',
+      },
+    }
+    view.rerender(<SnapshotHarness />)
+    expect(propose).toHaveBeenCalledExactlyOnceWith('Change record 3 to 1854', [], 'results')
+    currentTarget = null
+    expect(currentTarget).toBeNull()
+  })
+
+  it('offers only Apply changes (not Apply and extract again) when proposalReruns is false after switching documents (Round 5 HIGH #4)', () => {
+    const schema = schemaWithFields()
+    const apply = vi.fn(() => true)
+    const startRun = vi.fn()
+    const pendingProposal: import('./useSchemaProposalReview').PendingSchemaProposal = {
+      original: [{ id: 'sender', name: 'sender', type: 'string' }],
+      nodes: [{ id: 'sender', name: 'sender', type: 'string' }, { id: 'parish', name: 'parish', type: 'string' }],
+      reviewNodes: [{ id: 'sender', name: 'sender', type: 'string' }, { id: 'parish', name: 'parish', type: 'string' }],
+      changes: [{
+        id: 'parish',
+        kind: 'added',
+        before: null,
+        after: { id: 'parish', name: 'parish', type: 'string' },
+        outcome: 'applied',
+      }],
+      issues: [],
+      workflowId: null,
+      ownership: { validity: () => ({ ok: true }), apply: () => ({ ok: true }), release: () => {} },
+    }
+
+    function ProposalHarness({ reruns }: { reruns: boolean }) {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{
+            ...chat,
+            proposalReruns: reruns,
+            apply,
+            proposalReview: { ...chat.proposalReview, pending: pendingProposal, canApply: true },
+          }}
+          sourceDocumentName="other.pdf"
+          run={{ start: startRun, available: true, unavailableReason: null }}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<ProposalHarness reruns={false} />)
+    const card = screen.getByRole('region', { name: 'Proposed template change' })
+    expect(within(card).queryByRole('button', { name: /Apply and extract again/i })).not.toBeInTheDocument()
+    fireEvent.click(within(card).getByRole('button', { name: /Apply changes/i }))
+    expect(apply).toHaveBeenCalledOnce()
+    expect(startRun).not.toHaveBeenCalled()
+    view.unmount()
+  })
+
+  it('settles and discards a dismissed correction proposal sent via pre-template ask() after clearing the template (Round 6 MEDIUM #9)', async () => {
+    const schema = schemaWithFields()
+    await schema.reset()
+    expect(schema.snapshot().view).toBe('empty')
+
+    const discard = vi.fn()
+    const askDeferred = Promise.withResolvers<void>()
+    const mockAsk = vi.fn()
+    const pendingCorrection: ResultCorrections = {
+      pending: {
+        request: 1,
+        proposal: {
+          extractionId: 'ext-1',
+          snapshotVersion: 1,
+          reply: null,
+          dropped: [],
+          corrections: [{
+            valueId: 'v-1',
+            label: 'Record 1 · sender',
+            action: 'EDITED',
+            current: 'Old',
+            value: 'New',
+            expectedRevision: 0,
+            reason: 'fix typo',
+          }],
+        },
+      },
+      busy: null,
+      propose: vi.fn(async () => {}),
+      save: vi.fn(async () => {}),
+      discard,
+      stop: vi.fn(),
+      available: true,
+    }
+
+    function ClearedCorrectionHarness() {
+      const chat = useSchemaChat({ schema })
+      const [askingState, setAskingState] = useState<string | null>(null)
+      const [draftText, setDraftText] = useState('What is on page 2?')
+      return (
+        <RailChat
+          schema={schema}
+          chat={{
+            ...chat,
+            asking: askingState,
+            ask: async () => {
+              mockAsk()
+              setAskingState(draftText)
+              await askDeferred.promise
+              setAskingState(null)
+            },
+            instructions: {
+              ...chat.instructions,
+              draft: draftText,
+              setDraft: setDraftText,
+            },
+            messages: [{ role: 'user', text: 'Fix record 1' }],
+          }}
+          sourceDocumentName="letters.pdf"
+          onGenerate={vi.fn()}
+          corrections={pendingCorrection}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<ClearedCorrectionHarness />)
+    const step = screen.getByRole('region', { name: 'Change results' })
+    expect(screen.getByRole('button', { name: 'Clear conversation' })).toBeDisabled()
+
+    // Submit an unrelated question through the Change results card while in pre-template (cleared) mode.
+    await act(async () => {
+      fireEvent.click(within(step).getByRole('button', { name: 'Send message' }))
+    })
+    expect(mockAsk).toHaveBeenCalledOnce()
+
+    // While asking is in flight: proposal is not discarded prematurely and Clear stays disabled.
+    expect(discard).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Clear conversation' })).toBeDisabled()
+
+    // Once ask() finishes without confirming (asking returns to null, heard is null), proposal is discarded cleanly.
+    await act(async () => {
+      askDeferred.resolve()
+      await askDeferred.promise
+    })
+    expect(discard).toHaveBeenCalledOnce()
+    expect(screen.getByRole('button', { name: 'Clear conversation' })).not.toBeDisabled()
+    view.unmount()
+  })
+
+  it('renders RailChat and WorkflowCard without throwing when an IPC-created WIP draft has duplicate sibling names (Round 6 MEDIUM #11)', () => {
+    const dupNodes = [
+      { id: 'f1', name: 'date', type: 'string' as const },
+      { id: 'f2', name: 'date', type: 'string' as const },
+    ]
+    const dupRev = {
+      schemaRevisionId: 'rev-dup',
+      extractionSchemaId: 'schema-dup',
+      revisionNumber: 1,
+      origin: 'researcher-edit' as const,
+      createdAt: '2026-10-05T00:00:00.000Z',
+      recordDescription: 'Entries',
+      recordScope: 'records' as const,
+      schemaNodes: dupNodes,
+      stabilisedAt: null,
+    }
+    const dupSchema = createSchemaEditorController(
+      durableSchemaPersistence({
+        projectContextId: 'project-1',
+        initial: dupRev,
+        debounceMs: 0,
+        append: async () => dupRev,
+        initialize: async () => dupRev,
+        listRevisions: async () => [],
+        getRevision: async () => dupRev,
+      }),
+      {
+        initialDraft: { recordDescription: 'Entries', schemaNodes: dupNodes },
+        initialRevisionNumber: 1,
+        initialExtractableRevisionId: 'rev-dup',
+      },
+    )
+
+    function DuplicateDraftHarness() {
+      const chat = useSchemaChat({ schema: dupSchema })
+      return (
+        <>
+          <WorkflowCard
+            template={{ nodes: dupNodes, scope: 'records', approved: false }}
+            sourceDocumentName="letters.pdf"
+            onView={vi.fn()}
+            actions={null}
+          />
+          <RailChat
+            schema={dupSchema}
+            chat={chat}
+            sourceDocumentName="letters.pdf"
+            executableBlocker="Give each field a different name before running the template."
+            latest={null}
+            onShowView={vi.fn()}
+          />
+        </>
+      )
+    }
+
+    const view = render(<DuplicateDraftHarness />)
+    expect(screen.getByRole('button', { name: /Open template: 2 fields/i })).toBeInTheDocument()
+    view.unmount()
+  })
+
+  it('enforces PROJECT_CHAT_TEXT_LIMIT on SchemaInstructionsDrawer without native maxLength truncation so oversized pastes alert instead of silently truncating (Round 7 MEDIUM #10 + Round 8 LOW #13)', () => {
+    const added: string[] = []
+    function DrawerHarness() {
+      const instructions = useSchemaInstructions({ onAdd: (item) => added.push(item.text) })
+      return <SchemaInstructionsDrawer instructions={instructions} />
+    }
+    const view = render(<DrawerHarness />)
+    const input = screen.getByPlaceholderText(/Add a generation instruction/i) as HTMLInputElement
+    // LOW #13: native HTML maxLength MUST NOT be set, otherwise browsers silently truncate pasted text before React sees it.
+    expect(input.getAttribute('maxlength')).toBeNull()
+
+    // Entering/pasting > 20,000 characters shows an alert, disables submit, and refuses Enter without clearing or truncating.
+    const oversized = 'a'.repeat(PROJECT_CHAT_TEXT_LIMIT + 1000)
+    fireEvent.change(input, { target: { value: oversized } })
+    expect(screen.getByRole('alert')).toHaveTextContent(/20,000 characters/)
+    const submitBtn = screen.getByRole('button', { name: '↑' })
+    expect(submitBtn).toBeDisabled()
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(added).toEqual([])
+    expect(input.value).toBe(oversized)
+
+    // Shortening to exact limit allows clean submission with zero truncation.
+    const exactLimit = 'b'.repeat(PROJECT_CHAT_TEXT_LIMIT)
+    fireEvent.change(input, { target: { value: exactLimit } })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(submitBtn).not.toBeDisabled()
+    fireEvent.click(submitBtn)
+    expect(added).toEqual([exactLimit])
+    view.unmount()
+  })
+
+  it('enforces maxMessageLength on the main chat composer (both pre-schema and post-schema, including Desktop 12,000 limit) without clearing or truncating the draft (Round 8 LOW #14)', async () => {
+    const emptySchema = createSchemaEditorController(testSchemaPersistence(), { initialDraft: null })
+    const sentToChat: string[] = []
+    const chatTransport: import('./useSchemaChat').SchemaChatTransport = {
+      chat: vi.fn(async (_ctx, text) => {
+        sentToChat.push(text)
+        return { kind: 'instruction' as const }
+      }),
+      edit: vi.fn(async (_ctx, text) => {
+        sentToChat.push(text)
+        return { status: 'answered' as const, answer: 'OK' }
+      }),
+      cancelOperation: vi.fn(async () => {}),
+    }
+
+    function PreSchemaLimitHarness() {
+      const chat = useSchemaChat({
+        schema: emptySchema,
+        sourceRepresentationId: 'src-rev-1',
+        transport: chatTransport,
+        maxMessageLength: 12_000,
+      })
+      return (
+        <RailChat
+          schema={emptySchema}
+          chat={chat}
+          sourceDocumentName="letters.pdf"
+          onGenerate={vi.fn()}
+          latest={null}
+          onShowView={vi.fn()}
+          maxMessageLength={12_000}
+        />
+      )
+    }
+
+    const preView = render(<PreSchemaLimitHarness />)
+    const preInput = screen.getByRole('textbox') as HTMLTextAreaElement
+    expect(preInput.getAttribute('maxlength')).toBeNull()
+    const oversizedDesktop = 'x'.repeat(12_500)
+    fireEvent.change(preInput, { target: { value: oversizedDesktop } })
+    expect(screen.getByRole('alert')).toHaveTextContent(/12,000 characters/)
+    const preSendBtn = screen.getByRole('button', { name: 'Send message' })
+    expect(preSendBtn).toBeDisabled()
+    fireEvent.keyDown(preInput, { key: 'Enter' })
+    expect(sentToChat).toEqual([])
+    expect(preInput.value).toBe(oversizedDesktop)
+    preView.unmount()
+
+    // Post-schema default limit (PROJECT_CHAT_TEXT_LIMIT = 20,000) also blocks oversized input cleanly.
+    const readySchema = schemaWithFields()
+    function PostSchemaLimitHarness() {
+      const chat = useSchemaChat({
+        schema: readySchema,
+        sourceRepresentationId: 'src-rev-1',
+        transport: chatTransport,
+      })
+      return (
+        <RailChat
+          schema={readySchema}
+          chat={chat}
+          sourceDocumentName="letters.pdf"
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const postView = render(<PostSchemaLimitHarness />)
+    const postInput = screen.getByRole('textbox') as HTMLTextAreaElement
+    const oversizedWeb = 'y'.repeat(PROJECT_CHAT_TEXT_LIMIT + 1000)
+    fireEvent.change(postInput, { target: { value: oversizedWeb } })
+    expect(screen.getByRole('alert')).toHaveTextContent(/20,000 characters/)
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+    fireEvent.keyDown(postInput, { key: 'Enter' })
+    expect(sentToChat).toEqual([])
+    expect(postInput.value).toBe(oversizedWeb)
+    postView.unmount()
+  })
+
+  it('shows length alert and disables Send/Enter in SchemaConversation (Web BatchPreparation) when exceeding PROJECT_CHAT_TEXT_LIMIT (Round 9 LOW #8)', () => {
+    const readySchema = schemaWithFields()
+    const sent: string[] = []
+    const chatTransport: import('./useSchemaChat').SchemaChatTransport = {
+      chat: vi.fn(async (_ctx, text) => {
+        sent.push(text)
+        return { kind: 'instruction' as const }
+      }),
+      edit: vi.fn(async (_ctx, text) => {
+        sent.push(text)
+        return { status: 'answered' as const, answer: 'OK' }
+      }),
+      cancelOperation: vi.fn(async () => {}),
+    }
+
+    function BatchConversationHarness() {
+      const chat = useSchemaChat({
+        schema: readySchema,
+        sourceRepresentationId: 'src-rev-1',
+        transport: chatTransport,
+      })
+      return <SchemaConversation chat={chat} />
+    }
+
+    const view = render(<BatchConversationHarness />)
+    const input = screen.getByRole('textbox') as HTMLTextAreaElement
+    expect(input.getAttribute('maxlength')).toBeNull()
+    const oversized = 'z'.repeat(PROJECT_CHAT_TEXT_LIMIT + 1)
+    fireEvent.change(input, { target: { value: oversized } })
+    expect(screen.getByRole('alert')).toHaveTextContent(/20,000 characters/)
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(sent).toEqual([])
+    expect(input.value).toBe(oversized)
+    view.unmount()
+  })
+
+  it('disables chat composer and blocks template/correction actions when viewing read-only Results (Round 10 MEDIUM #8)', () => {
+    const readySchema = schemaWithFields()
+    const mockSend = vi.fn(async () => {})
+    const mockAsk = vi.fn(async () => {})
+    const onRegenerate = vi.fn()
+    const proposeCorrection = vi.fn(async () => {})
+    const clearHeard = vi.fn()
+    const appendMessage = vi.fn()
+    let heard: HeardRequest | null = null
+
+    function ReadOnlyReadyHarness() {
+      const chat = useSchemaChat({ schema: readySchema })
+      return (
+        <RailChat
+          schema={readySchema}
+          chat={{
+            ...chat,
+            input: 'Add field date',
+            send: mockSend,
+            ask: mockAsk,
+            heard,
+            clearHeard,
+            appendMessage,
+          }}
+          sourceDocumentName="letters.pdf"
+          readOnly
+          onRegenerate={onRegenerate}
+          corrections={{
+            pending: null,
+            busy: null,
+            propose: proposeCorrection,
+            save: vi.fn(async () => {}),
+            discard: vi.fn(),
+            stop: vi.fn(),
+            available: false,
+            target: null,
+          }}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const readyView = render(<ReadOnlyReadyHarness />)
+    const readyComposer = screen.getByRole('textbox') as HTMLTextAreaElement
+    expect(readyComposer).toBeDisabled()
+    expect(readyComposer.placeholder).toMatch(/Return to the latest results to edit in chat/i)
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+    fireEvent.keyDown(readyComposer, { key: 'Enter' })
+    expect(mockSend).not.toHaveBeenCalled()
+
+    // Even if a late `heard` request arrives while readOnly, it MUST NOT open Regenerate or propose corrections.
+    heard = { action: 'generate', offer: null }
+    readyView.rerender(<ReadOnlyReadyHarness />)
+    expect(onRegenerate).not.toHaveBeenCalled()
+    expect(clearHeard).toHaveBeenCalled()
+
+    heard = { action: 'correct', offer: null, said: { message: 'Fix record 1', history: [], view: 'results', target: null } }
+    readyView.rerender(<ReadOnlyReadyHarness />)
+    expect(proposeCorrection).not.toHaveBeenCalled()
+    readyView.unmount()
+
+    // Pre-schema mode ALSO disables composer and suppresses the Generate set-aside card when readOnly.
+    const emptySchema = createSchemaEditorController(testSchemaPersistence(), { initialDraft: null })
+    function ReadOnlyPreSchemaHarness() {
+      const chat = useSchemaChat({ schema: emptySchema })
+      return (
+        <RailChat
+          schema={emptySchema}
+          chat={{ ...chat, ask: mockAsk }}
+          sourceDocumentName="letters.pdf"
+          onGenerate={vi.fn()}
+          readOnly
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+    const preView = render(<ReadOnlyPreSchemaHarness />)
+    const preComposer = screen.getByRole('textbox') as HTMLTextAreaElement
+    expect(preComposer).toBeDisabled()
+    expect(preComposer.placeholder).toMatch(/Return to the latest results to edit in chat/i)
+    expect(screen.queryByRole('button', { name: /Generate template/i })).not.toBeInTheDocument()
+    preView.unmount()
+  })
+
+  it('blocks in-flight chat-confirmed pilot/project extractions when readOnly becomes true (Round 11 #4)', () => {
+    const schema = createSchemaEditorController(testSchemaPersistence(), {
+      initialDraft: { recordDescription: 'Letters', schemaNodes: [{ id: 'f1', name: 'sender', type: 'string' }] },
+      initialExtractableRevisionId: 'rev-1',
+    })
+    const startProject = vi.fn()
+    const clearHeard = vi.fn()
+    const appendMessage = vi.fn()
+    const pilotOffer = {
+      card: {
+        key: 'pilot:rev-1:doc-1',
+        title: 'Try on a few documents',
+        question: 'Run a pilot on selected documents?',
+        options: [{ label: 'Run trial', action: 'pilot' as const, tone: 'positive' as const, picks: true }],
+      },
+      picked: ['doc-2'],
+    }
+    let heard: ReturnType<typeof useSchemaChat>['heard'] = null
+
+    function PilotReadOnlyHarness({ readOnly }: { readOnly: boolean }) {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{ ...chat, heard, clearHeard, appendMessage }}
+          sourceDocumentName="a.pdf"
+          readOnly={readOnly}
+          latest={{
+            extractionId: 'ext-1',
+            schemaRevisionId: 'rev-1',
+            status: 'COMPLETED',
+            progress: null,
+            toCheck: 0,
+          }}
+          project={{
+            guide: {
+              summary: {
+                extractedSourceDocumentCount: 1,
+                reviewedSourceDocumentCount: 1,
+                staleSourceDocumentCount: 0,
+                extractionCount: 1,
+                pendingExtractionSourceDocumentCount: 1,
+                currentSchemaRevisionId: 'rev-1',
+                schemaStabilised: false,
+                currentSchemaRevisionReviewed: true,
+                runningBatch: null,
+                phase: 'pilot',
+                lastActivityAt: '',
+              },
+              documents: [{ id: 'doc-1', name: 'a.pdf' }, { id: 'doc-2', name: 'b.pdf' }],
+              currentDocumentId: 'doc-1',
+              batches: [],
+              latest: { extractions: [], reviewed: [], newest: [] },
+              roundId: null,
+              busy: false,
+              error: null,
+            },
+            start: startProject,
+            approve: vi.fn(),
+            stopBatch: vi.fn(),
+            open: vi.fn(),
+            openProject: vi.fn(),
+          }}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<PilotReadOnlyHarness readOnly={false} />)
+    // Switch to a read-only historical cut before the in-flight "yes" classification resolves.
+    heard = { action: 'confirm', offer: pilotOffer }
+    view.rerender(<PilotReadOnlyHarness readOnly={true} />)
+
+    expect(clearHeard).toHaveBeenCalledOnce()
+    expect(startProject).not.toHaveBeenCalled()
+    expect(appendMessage).toHaveBeenCalledWith(expect.stringMatching(/Return to the latest results/i))
+    view.unmount()
+  })
+
+  it('forwards correctionToken from heard.said into corrections.propose (Round 12 #1)', () => {
+    const TOKEN = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const schema = createSchemaEditorController(testSchemaPersistence(), {
+      initialDraft: { recordDescription: 'Letters', schemaNodes: [{ id: 'f1', name: 'sender', type: 'string' }] },
+      initialExtractableRevisionId: 'rev-1',
+    })
+    const propose = vi.fn(async () => {})
+    const clearHeard = vi.fn()
+    const heard: ReturnType<typeof useSchemaChat>['heard'] = {
+      action: 'correct',
+      offer: null,
+      said: {
+        message: 'Fix record 1',
+        history: [{ role: 'user', text: 'Earlier' }],
+        view: 'results',
+        target: { extractionId: 'ext-1', snapshotVersion: 1 },
+        correctionToken: TOKEN,
+      },
+    }
+
+    function TokenHarness() {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{ ...chat, heard, clearHeard }}
+          sourceDocumentName="a.pdf"
+          corrections={{
+            pending: null,
+            busy: null,
+            propose,
+            save: vi.fn(async () => {}),
+            discard: vi.fn(),
+            stop: vi.fn(),
+            available: true,
+            target: { extractionId: 'ext-1', snapshotVersion: 1 },
+          }}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<TokenHarness />)
+    expect(propose).toHaveBeenCalledWith('Fix record 1', [{ role: 'user', text: 'Earlier' }], 'results', TOKEN)
+    view.unmount()
+  })
+
+  it('forwards generateToken on chat-confirmed generation (and omits on manual Generate click) and displays recordDescription proposals (Round 15 #2 & #15)', () => {
+    const GEN_TOKEN = 'abababab-abab-4aba-8aba-abababababab'
+    const emptySchema = createSchemaEditorController(testSchemaPersistence(), {})
+    const onGenerate = vi.fn()
+    const clearHeard = vi.fn()
+    const generateOffer = {
+      card: {
+        key: 'generate:0',
+        title: 'Generate template',
+        options: [{ action: 'generate' as const, label: 'Generate template', tone: 'positive' as const }],
+      },
+      picked: [],
+    }
+
+    function ConfirmGenHarness({ heard }: { heard: ReturnType<typeof useSchemaChat>['heard'] }) {
+      const chat = useSchemaChat({ schema: emptySchema })
+      return (
+        <RailChat
+          schema={emptySchema}
+          chat={{ ...chat, heard, clearHeard }}
+          sourceDocumentName="a.pdf"
+          onGenerate={onGenerate}
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    // (a) Chat-confirmed "yes" forwards generateToken to onGenerate.
+    const view1 = render(
+      <ConfirmGenHarness heard={{ action: 'confirm', offer: generateOffer, generateToken: GEN_TOKEN }} />,
+    )
+    expect(onGenerate).toHaveBeenCalledExactlyOnceWith('', GEN_TOKEN)
+
+    // (b) Manual click on the Generate template button omits generateToken (1 argument only).
+    onGenerate.mockClear()
+    fireEvent.click(screen.getByRole('button', { name: /Generate template/i }))
+    expect(onGenerate).toHaveBeenCalledExactlyOnceWith('')
+    view1.unmount()
+
+    // (c) #15: Record-description-only proposal displays description summary and enables Apply changes.
+    const editedSchema = createSchemaEditorController(testSchemaPersistence(), {
+      initialDraft: { recordDescription: 'Old description.', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }] },
+      initialExtractableRevisionId: 'rev-1',
+    })
+    const pendingDescOnly = {
+      nodes: [{ id: 'f1', name: 'title', type: 'string' as const }],
+      reviewNodes: [{ id: 'f1', name: 'title', type: 'string' as const }],
+      changes: [],
+      issues: [],
+      recordDescription: { before: 'Old description.', after: 'One household record.' },
+      original: [{ id: 'f1', name: 'title', type: 'string' as const }],
+      workflowId: null,
+      ownership: editedSchema.markProposal(),
+    }
+    function DescProposalHarness() {
+      const chat = useSchemaChat({ schema: editedSchema })
+      return (
+        <RailChat
+          schema={editedSchema}
+          chat={{
+            ...chat,
+            proposalReview: {
+              ...chat.proposalReview,
+              pending: pendingDescOnly,
+              canApply: true,
+              acceptedRecordDescription: true,
+            },
+          }}
+          sourceDocumentName="a.pdf"
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+    const view2 = render(<DescProposalHarness />)
+    const card = screen.getByRole('region', { name: 'Proposed template change' })
+    expect(within(card).getByText(/record description updated/i)).toBeVisible()
+    expect(within(card).getByText('One household record.')).toBeVisible()
+    expect(within(card).getByRole('button', { name: /Apply changes/i })).toBeEnabled()
+    view2.unmount()
+  })
+
+  it('forwards extractToken on chat-confirmed pilot, run, rerun-offer, and restart while omitting it on manual clicks (Round 16 #2)', async () => {
+    const PILOT_TOKEN = '31313131-3131-4313-8313-313131313131'
+    const RUN_TOKEN = '42424242-4242-4424-8424-424242424242'
+    const RERUN_TOKEN = '53535353-5353-4535-8535-535353535353'
+    const RESTART_TOKEN = '64646464-6464-4646-8646-646464646464'
+
+    const def = { recordDescription: 'Letters', schemaNodes: [{ id: 'f1', name: 'sender', type: 'string' as const }] }
+    const acknowledged = {
+      schemaRevisionId: 'rev-1',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 1,
+      recordScope: 'records' as const,
+      origin: 'suggestion' as const,
+      createdAt: '2026-11-11T00:00:00.000Z',
+      stabilisedAt: null,
+      ...def,
+    }
+    const saved: import('./schemaSaveCoordinator').SchemaSaveState = {
+      status: 'saved',
+      acknowledged: acknowledged as never,
+      draft: def,
+      recordScope: 'records',
+    }
+    const schema = createSchemaEditorController(
+      { ...testSchemaPersistence(), saveState: () => saved },
+      { initialDraft: def, initialRevisionNumber: 1, initialExtractableRevisionId: 'rev-1' },
+    )
+
+    // (a) Chat-confirmed "yes" on pilot forwards extractToken to project.start('pilot', ids, token);
+    //     manual click on Try on 1 omits extractToken (2 args only).
+    const startProject = vi.fn()
+    const clearHeard = vi.fn()
+    const pilotOffer = {
+      card: {
+        key: 'pilot:rev-1',
+        title: 'Try template on a few documents',
+        options: [{ action: 'pilot' as const, label: 'Try on {n}', tone: 'positive' as const, picks: true }],
+      },
+      picked: ['doc-2'],
+    }
+    const pilotProject: NonNullable<RailChatProps['project']> = {
+      guide: {
+        summary: {
+          extractedSourceDocumentCount: 0,
+          reviewedSourceDocumentCount: 0,
+          staleSourceDocumentCount: 0,
+          extractionCount: 0,
+          pendingExtractionSourceDocumentCount: 2,
+          currentSchemaRevisionId: 'rev-1',
+          schemaStabilised: false,
+          currentSchemaRevisionReviewed: false,
+          runningBatch: null,
+          phase: 'pilot',
+          lastActivityAt: '',
+        },
+        documents: [{ id: 'doc-1', name: 'a.pdf' }, { id: 'doc-2', name: 'b.pdf' }],
+        currentDocumentId: 'doc-1',
+        batches: [],
+        latest: { extractions: [], reviewed: [], newest: [] },
+        roundId: null,
+        busy: false,
+        error: null,
+      },
+      start: startProject,
+      approve: vi.fn(),
+      stopBatch: vi.fn(),
+      open: vi.fn(),
+      openProject: vi.fn(),
+    }
+    function PilotHarness({ heard }: { heard: ReturnType<typeof useSchemaChat>['heard'] }) {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{ ...chat, heard, clearHeard }}
+          sourceDocumentName="a.pdf"
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          run={{ start: vi.fn(), available: true, unavailableReason: null }}
+          project={pilotProject}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+    const pilotView = render(
+      <PilotHarness heard={{ action: 'confirm', offer: pilotOffer, extractToken: PILOT_TOKEN }} />,
+    )
+    expect(startProject).toHaveBeenCalledExactlyOnceWith('pilot', ['doc-2'], PILOT_TOKEN)
+
+    startProject.mockClear()
+    pilotView.rerender(<PilotHarness heard={null} />)
+    fireEvent.click(screen.getByRole('button', { name: /Try on 2/i }))
+    expect(startProject).toHaveBeenCalledExactlyOnceWith('pilot', ['doc-1', 'doc-2'])
+    pilotView.unmount()
+
+    // (b) Chat-confirmed "yes" on single Run extraction forwards extractToken to run.start(token);
+    //     manual click omits extractToken (0 args).
+    const startRun = vi.fn()
+    const runOffer = {
+      card: {
+        key: 'run:first',
+        title: 'Run extraction',
+        options: [{ action: 'run' as const, label: 'Run extraction', tone: 'positive' as const }],
+      },
+      picked: [],
+    }
+    function RunHarness({ heard, rerun }: { heard: ReturnType<typeof useSchemaChat>['heard']; rerun?: { request: number; reason: string } | null }) {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{ ...chat, heard, clearHeard }}
+          sourceDocumentName="a.pdf"
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          run={{ start: startRun, available: true, unavailableReason: null }}
+          corrections={rerun ? {
+            pending: null,
+            busy: null,
+            propose: vi.fn(async () => {}),
+            save: vi.fn(async () => {}),
+            discard: vi.fn(),
+            stop: vi.fn(),
+            available: true,
+            rerun,
+            dismissRerun: vi.fn(),
+          } : null}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+    const runView = render(
+      <RunHarness heard={{ action: 'confirm', offer: runOffer, extractToken: RUN_TOKEN }} />,
+    )
+    expect(startRun).toHaveBeenCalledExactlyOnceWith(RUN_TOKEN)
+
+    startRun.mockClear()
+    runView.rerender(<RunHarness heard={null} />)
+    fireEvent.click(screen.getByRole('button', { name: /^Run extraction$/i }))
+    expect(startRun).toHaveBeenCalledExactlyOnceWith()
+
+    // (c) Chat-confirmed "yes" beside a rerun-offer card forwards extractToken to run.start(token).
+    startRun.mockClear()
+    const rerunOffer = {
+      card: {
+        key: 'rerun-offer:7',
+        title: 'Run extraction again',
+        options: [{ action: 'run' as const, label: 'Run extraction', tone: 'positive' as const }],
+      },
+      picked: [],
+    }
+    runView.rerender(
+      <RunHarness
+        rerun={{ request: 7, reason: 'Missed a record' }}
+        heard={{ action: 'confirm', offer: rerunOffer, extractToken: RERUN_TOKEN }}
+      />,
+    )
+    expect(startRun).toHaveBeenCalledExactlyOnceWith(RERUN_TOKEN)
+    runView.unmount()
+
+    // (d) Chat-confirmed "yes" on restart (stop paused earlier run, then start once STOPPED) forwards extractToken!
+    const restartStart = vi.fn()
+    const stopCommand = vi.fn(() => Promise.resolve(true))
+    const rev2Ack = { ...acknowledged, schemaRevisionId: 'rev-2', revisionNumber: 2 }
+    const rev2Saved: import('./schemaSaveCoordinator').SchemaSaveState = {
+      status: 'saved',
+      acknowledged: rev2Ack as never,
+      draft: def,
+      recordScope: 'records',
+    }
+    const rev2Schema = createSchemaEditorController(
+      { ...testSchemaPersistence(), saveState: () => rev2Saved },
+      { initialDraft: def, initialRevisionNumber: 2, initialExtractableRevisionId: 'rev-2' },
+    )
+    const restartOffer = {
+      card: {
+        key: 'extraction:ext-old',
+        title: 'Extraction',
+        options: [{ action: 'restart' as const, label: 'Run again with the current template', tone: 'positive' as const }],
+      },
+      picked: [],
+    }
+    let restartLatest: RailChatProps['latest'] = {
+      extractionId: 'ext-old',
+      schemaRevisionId: 'rev-1',
+      status: 'PAUSED',
+      progress: 'Paused',
+      toCheck: null,
+    }
+    function RestartHarness({ heard }: { heard: ReturnType<typeof useSchemaChat>['heard'] }) {
+      const chat = useSchemaChat({ schema: rev2Schema })
+      return (
+        <RailChat
+          schema={rev2Schema}
+          chat={{ ...chat, heard, clearHeard }}
+          sourceDocumentName="a.pdf"
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          run={{ start: restartStart, available: true, unavailableReason: null }}
+          control={{
+            busy: false,
+            continueBlocked: null,
+            continueDescription: 'Continue',
+            pauseDescription: 'Pause',
+            command: stopCommand,
+          }}
+          latest={restartLatest}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+    const restartView = render(
+      <RestartHarness heard={{ action: 'confirm', offer: restartOffer, extractToken: RESTART_TOKEN }} />,
+    )
+    expect(stopCommand).toHaveBeenCalledExactlyOnceWith('stop')
+    expect(restartStart).not.toHaveBeenCalled()
+    restartLatest = { ...restartLatest, status: 'STOPPED' }
+    restartView.rerender(<RestartHarness heard={null} />)
+    expect(restartStart).toHaveBeenCalledExactlyOnceWith(RESTART_TOKEN)
+    restartView.unmount()
+
+    // (e) Chat-confirmed "yes" on apply-run proposal forwards extractToken to run.start(token)!
+    const APPLY_RUN_TOKEN = '75757575-7575-4757-8757-757575757575'
+    const applyRunStart = vi.fn()
+    const applyFn = vi.fn(() => true)
+    const pendingProposal: import('./useSchemaProposalReview').PendingSchemaProposal = {
+      original: def.schemaNodes,
+      nodes: [...def.schemaNodes, { id: 'f2', name: 'parish', type: 'string' }],
+      reviewNodes: [...def.schemaNodes, { id: 'f2', name: 'parish', type: 'string' }],
+      changes: [{
+        id: 'f2',
+        kind: 'added',
+        before: null,
+        after: { id: 'f2', name: 'parish', type: 'string' },
+        outcome: 'applied',
+      }],
+      issues: [],
+      workflowId: null,
+      ownership: { validity: () => ({ ok: true }), apply: () => ({ ok: true }), release: () => {} },
+    }
+    const applyRunOffer = {
+      card: {
+        key: 'proposal',
+        title: 'Proposed template change',
+        options: [{ action: 'apply-run' as const, label: 'Apply and extract again', tone: 'positive' as const }],
+      },
+      picked: [],
+    }
+    function ApplyRunHarness({ heard }: { heard: ReturnType<typeof useSchemaChat>['heard'] }) {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={{
+            ...chat,
+            heard,
+            clearHeard,
+            proposalReruns: true,
+            apply: applyFn,
+            proposalReview: { ...chat.proposalReview, pending: pendingProposal, canApply: true },
+          }}
+          sourceDocumentName="a.pdf"
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          run={{ start: applyRunStart, available: true, unavailableReason: null }}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+    const applyRunView = render(
+      <ApplyRunHarness heard={{ action: 'confirm', offer: applyRunOffer, extractToken: APPLY_RUN_TOKEN }} />,
+    )
+    expect(applyFn).toHaveBeenCalledOnce()
+    expect(applyRunStart).toHaveBeenCalledExactlyOnceWith(APPLY_RUN_TOKEN)
+    applyRunView.unmount()
+  })
+
+  it('notifies control.onRestartTarget while awaiting STOPPED for cross-template restart and clears after start or cancel (Round 17 #3)', async () => {
+    const def = { recordDescription: 'Letters', schemaNodes: [{ id: 'f1', name: 'sender', type: 'string' as const }] }
+    const rev2Ack = {
+      schemaRevisionId: 'rev-2',
+      extractionSchemaId: 'schema-B',
+      revisionNumber: 1,
+      recordScope: 'records' as const,
+      origin: 'researcher-edit' as const,
+      createdAt: '2026-11-11T00:00:00.000Z',
+      stabilisedAt: null,
+      ...def,
+    }
+    const saved: import('./schemaSaveCoordinator').SchemaSaveState = {
+      status: 'saved',
+      acknowledged: rev2Ack as never,
+      draft: def,
+      recordScope: 'records',
+    }
+    const schema = createSchemaEditorController(
+      { ...testSchemaPersistence(), saveState: () => saved },
+      { initialDraft: def, initialRevisionNumber: 1, initialExtractableRevisionId: 'rev-2' },
+    )
+    const restartTargets: Array<string | null> = []
+    const startRun = vi.fn()
+    let stopGate = Promise.withResolvers<boolean>()
+    const command = vi.fn(() => stopGate.promise)
+    let latest: RailChatProps['latest'] = {
+      extractionId: 'ext-template-A',
+      schemaRevisionId: 'rev-A1',
+      status: 'PAUSED',
+      progress: 'Paused',
+      toCheck: null,
+    }
+    function CrossTemplateHarness() {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={chat}
+          sourceDocumentName="a.pdf"
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          run={{ start: startRun, available: true, unavailableReason: null }}
+          control={{
+            busy: false,
+            continueBlocked: null,
+            continueDescription: 'Continue',
+            pauseDescription: 'Pause',
+            command,
+            onRestartTarget: id => restartTargets.push(id),
+          }}
+          latest={latest}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<CrossTemplateHarness />)
+    restartTargets.length = 0
+
+    // 1. Clicking Run again with the current template notifies onRestartTarget('ext-template-A') synchronously.
+    fireEvent.click(screen.getByRole('button', { name: /Run again with the current template/i }))
+    expect(restartTargets[0]).toBe('ext-template-A')
+
+    // 2. Canceling Stop clears onRestartTarget back to null.
+    await act(async () => {
+      stopGate.resolve(false)
+      await stopGate.promise
+    })
+    expect(restartTargets.at(-1)).toBeNull()
+    expect(startRun).not.toHaveBeenCalled()
+
+    // 3. Confirming Stop keeps target pinned until STOPPED arrives -> fires run.start() -> clears pin!
+    stopGate = Promise.withResolvers<boolean>()
+    fireEvent.click(screen.getByRole('button', { name: /Run again with the current template/i }))
+    expect(restartTargets.at(-1)).toBe('ext-template-A')
+    await act(async () => {
+      stopGate.resolve(true)
+      await stopGate.promise
+    })
+    latest = { ...latest, status: 'STOPPED' }
+    view.rerender(<CrossTemplateHarness />)
+    expect(startRun).toHaveBeenCalledOnce()
+    expect(restartTargets.at(-1)).toBeNull()
+    view.unmount()
+  })
+
+  it('ignores Escape and hides/disables dismiss while an accepted correction batch is saving (Round 18 #12)', () => {
+    const schema = schemaWithFields()
+    const discard = vi.fn()
+    const pendingCorrection: ResultCorrections = {
+      pending: {
+        request: 1,
+        proposal: {
+          extractionId: 'ext-1',
+          snapshotVersion: 1,
+          reply: null,
+          dropped: [],
+          corrections: [{
+            valueId: 'v-1',
+            label: 'Record 1 · sender',
+            action: 'EDITED',
+            current: 'Old',
+            value: 'New',
+            expectedRevision: 0,
+            reason: 'fix typo',
+          }],
+        },
+      },
+      busy: 'saving',
+      propose: vi.fn(async () => {}),
+      save: vi.fn(async () => {}),
+      discard,
+      stop: vi.fn(),
+      available: true,
+    }
+    function SavingCorrectionHarness() {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={chat}
+          sourceDocumentName="letters.pdf"
+          corrections={pendingCorrection}
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<SavingCorrectionHarness />)
+    const card = screen.getByRole('region', { name: 'Change results' })
+    expect(within(card).getByRole('button', { name: /Save/i })).toBeDisabled()
+    expect(within(card).getByRole('button', { name: /Discard/i })).toBeDisabled()
+    // Dismiss close button must not be offered while saving, and pressing Escape must do nothing.
+    expect(within(card).queryByRole('button', { name: /Not yet|Dismiss/i })).not.toBeInTheDocument()
+    fireEvent.keyDown(card, { key: 'Escape' })
+    expect(discard).not.toHaveBeenCalled()
+    expect(screen.getByRole('region', { name: 'Change results' })).toBeVisible()
+    view.unmount()
+  })
+
+  it('hides instruction and question removal controls in historical read-only Chat (Round 19 #11)', () => {
+    const schema = schemaWithFields()
+    const remove = vi.fn()
+    function ReadOnlyTranscriptHarness({ readOnly }: { readOnly: boolean }) {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          readOnly={readOnly}
+          chat={{
+            ...chat,
+            messages: [
+              { role: 'instruction', id: 'inst-1' },
+              { role: 'instruction', id: 'q-1' },
+            ],
+            instructions: {
+              ...chat.instructions,
+              count: 1,
+              items: [
+                { id: 'inst-1', text: 'Focus on names and dates.' },
+                { id: 'q-1', text: 'What century are these letters from?', answer: 'Nineteenth century.' },
+              ],
+              remove,
+            },
+          }}
+          sourceDocumentName="letters.pdf"
+          latest={null}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<ReadOnlyTranscriptHarness readOnly />)
+    expect(screen.getByText('Focus on names and dates.')).toBeInTheDocument()
+    expect(screen.getByText('What century are these letters from?')).toBeInTheDocument()
+    expect(screen.getByText('Nineteenth century.')).toBeInTheDocument()
+    expect(screen.queryByTitle('Remove this instruction')).not.toBeInTheDocument()
+    expect(screen.queryByTitle('Remove this question')).not.toBeInTheDocument()
+
+    view.rerender(<ReadOnlyTranscriptHarness readOnly={false} />)
+    fireEvent.click(screen.getByTitle('Remove this instruction'))
+    fireEvent.click(screen.getByTitle('Remove this question'))
+    expect(remove).toHaveBeenNthCalledWith(1, 'inst-1')
+    expect(remove).toHaveBeenNthCalledWith(2, 'q-1')
+    view.unmount()
+  })
+
+  it('keeps the pre-template chat composer usable when onGenerate is unavailable while hiding Generate actions (Round 20 #8)', () => {
+    const emptySchema = createSchemaEditorController(testSchemaPersistence())
+    const ask = vi.fn(async () => {})
+    const appendMessage = vi.fn()
+    const clearHeard = vi.fn()
+    function ChatWithoutGenerator({ heard = null, readOnly = false }: { heard?: HeardRequest | null; readOnly?: boolean }) {
+      const chat = useSchemaChat({ schema: emptySchema })
+      return (
+        <RailChat
+          schema={emptySchema}
+          chat={{ ...chat, ask, appendMessage, heard, clearHeard }}
+          sourceDocumentName="letters.pdf"
+          latest={null}
+          onShowView={vi.fn()}
+          onGenerate={undefined}
+          readOnly={readOnly}
+        />
+      )
+    }
+
+    const view = render(<ChatWithoutGenerator />)
+    // No Generate template step or folded Generate button is rendered without onGenerate.
+    expect(screen.queryByRole('region', { name: 'Generate template' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Generate/i })).not.toBeInTheDocument()
+
+    // Composer stays enabled so an independently working Chat provider can answer document questions!
+    const input = screen.getByRole('textbox')
+    expect(input).toBeEnabled()
+    fireEvent.change(input, { target: { value: 'Who wrote these letters?' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(ask).toHaveBeenCalledOnce()
+
+    // If a message asks to generate a template while onGenerate is unavailable, Chat replies clearly.
+    view.rerender(<ChatWithoutGenerator heard={{ action: 'generate', offer: null }} />)
+    expect(appendMessage).toHaveBeenCalledWith(expect.stringMatching(/Template generation is not available/i))
+
+    // Read-only mode still disables the composer.
+    view.rerender(<ChatWithoutGenerator readOnly />)
+    expect(screen.getByRole('textbox')).toBeDisabled()
+    view.unmount()
   })
 })

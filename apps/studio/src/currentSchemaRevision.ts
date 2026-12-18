@@ -34,7 +34,17 @@ import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
 /** Durable capabilities supplied by the application's revision adapter. A new schema has no first revision yet. */
 export type SchemaEditorPersistence = {
   /** Omitted coverage inherits the saved revision's declaration; replacements declare their own. */
-  edit(definition: SchemaDefinition, sourceCoverage?: SourceCoverage | null): void
+  edit(definition: SchemaDefinition, sourceCoverage?: SourceCoverage | null, recordScope?: RecordScope | null): void
+  /** Reads any pending wholesale-replacement sourceCoverage queued on the persistence adapter. */
+  pendingSourceCoverage?(): { sourceCoverage: SourceCoverage | null } | null
+  /** Restores only the pending wholesale-replacement sourceCoverage declaration (without replacing the current draft). */
+  restorePendingSourceCoverage?(pendingCoverage: { sourceCoverage: SourceCoverage | null } | null): void
+  /** Restores an unsaved local draft and its exact prior pending sourceCoverage declaration (without injecting null). */
+  restoreEdit?(
+    definition: SchemaDefinition,
+    pendingCoverage: { sourceCoverage: SourceCoverage | null } | null,
+    recordScope?: RecordScope | null,
+  ): void
   setRecordScope(recordScope: RecordScope): void
   extractionSchemaId(): string | null
   projectContextId(): string
@@ -52,6 +62,8 @@ export type SchemaEditorPersistence = {
   ): 'adopted' | 'conflict' | 'noop'
   reset?(): void
   markDeletedError?(error: Error): void
+  editGeneration?(): number
+  acknowledgedGeneration?(): number
   waitForInFlight?(): Promise<void> | null
   fetchCurrent?(
     signal?: AbortSignal,
@@ -178,15 +190,20 @@ export function durableSchemaPersistence(options: {
     if (replacement === carried) replacement = null
     return saved
   }
+  const onCoordinatorChange = (state: SchemaSaveState) => {
+    if (state.status === 'saved') replacement = null
+    notify()
+  }
   let coordinator: SchemaSaveCoordinator | null = options.initial
-    ? createSchemaSaveCoordinator(options.initial, appendCurrent, options.debounceMs, notify)
+    ? createSchemaSaveCoordinator(options.initial, appendCurrent, options.debounceMs, onCoordinatorChange)
     : null
   function attach(revision: AcknowledgedSchemaRevision) {
     extractionSchemaId = revision.extractionSchemaId
+    replacement = null
     pendingConflict = null
     uncertainInitialization = false
     deletedError = null
-    coordinator = createSchemaSaveCoordinator(revision, appendCurrent, options.debounceMs, notify)
+    coordinator = createSchemaSaveCoordinator(revision, appendCurrent, options.debounceMs, onCoordinatorChange)
   }
   return {
     modelContext(revision) {
@@ -248,19 +265,62 @@ export function durableSchemaPersistence(options: {
         resolveInitDone()
       }
     },
-    edit(definition, sourceCoverage) {
+    edit(definition, sourceCoverage, recordScope) {
       if (!coordinator) return
       deletedError = null
-      if (sourceCoverage !== undefined) replacement = { sourceCoverage }
-      coordinator.edit(definition)
+      if (sourceCoverage !== undefined) {
+        replacement = { sourceCoverage }
+      } else if (
+        coordinator.state.status === 'saved' ||
+        (coordinator.state.status === 'error' && replacement?.sourceCoverage !== null) ||
+        (replacement !== null &&
+          coordinator.state.recordScope === coordinator.state.acknowledged.recordScope &&
+          sameSchemaDefinition(coordinator.state.draft, coordinator.state.acknowledged))
+      ) {
+        replacement = null
+      }
+      coordinator.edit(definition, recordScope)
+    },
+    pendingSourceCoverage() {
+      return replacement
+    },
+    restorePendingSourceCoverage(pendingCoverage) {
+      replacement = pendingCoverage
+    },
+    editGeneration() {
+      return coordinator?.editGeneration() ?? 0
+    },
+    acknowledgedGeneration() {
+      return coordinator?.acknowledgedGeneration() ?? 0
+    },
+    restoreEdit(definition, pendingCoverage, recordScope) {
+      if (!coordinator) return
+      deletedError = null
+      replacement = pendingCoverage
+      coordinator.edit(definition, recordScope)
     },
     setRecordScope(recordScope) {
       if (!coordinator) return
       deletedError = null
+      if (
+        coordinator.state.status === 'saved' ||
+        (replacement !== null &&
+          coordinator.state.recordScope === coordinator.state.acknowledged.recordScope &&
+          sameSchemaDefinition(coordinator.state.draft, coordinator.state.acknowledged))
+      ) {
+        replacement = null
+      }
       coordinator.setRecordScope(recordScope)
     },
     flush() {
-      return coordinator ? coordinator.flush() : Promise.resolve(null)
+      if (!coordinator) return Promise.resolve(null)
+      const staged = replacement
+      return coordinator.flush().then((revision) => {
+        if (coordinator?.state.status === 'saved' && replacement === staged) {
+          replacement = null
+        }
+        return revision
+      })
     },
     saveState() {
       if (deletedError) {
@@ -425,7 +485,11 @@ export type SchemaProposalValidity = { ok: true } | { ok: false; reason: 'stale'
 export type SchemaProposalHandle = {
   release(): void
   validity(): SchemaProposalValidity
-  apply(mutator: (nodes: SchemaNode[]) => SchemaNode[], message: string): SchemaMutationResult | Exclude<SchemaProposalValidity, { ok: true }>
+  apply(
+    mutator: (nodes: SchemaNode[]) => SchemaNode[],
+    message: string,
+    recordDescription?: string,
+  ): SchemaMutationResult | Exclude<SchemaProposalValidity, { ok: true }>
 }
 
 export type SchemaLocalInput = {
@@ -446,9 +510,11 @@ export type SchemaEditorSnapshot = {
   input: SchemaLocalInput | null
   useBlockedReason: string | null
   editingBlockedReason: string | null
-  view: 'empty' | 'generating' | 'failed' | 'editing'
+  view: 'empty' | 'loading' | 'generating' | 'failed' | 'editing'
   /** Generation can run while the acknowledged current draft stays mounted. */
   generating: boolean
+  /** True once model generation has finished and the generated revision is committing to persistence (Stop disabled). */
+  committingGeneration?: boolean
   generationError: string | null
   /** A Stop whose server-side cancel failed: the generation may still be running and shows after a reload. */
   cancellationError: string | null
@@ -533,6 +599,9 @@ export type SchemaEditorController = {
   createCurrentRevisionFromHistory(
     schemaRevisionId: string,
   ): Promise<AcknowledgedSchemaRevision>
+
+  /** Reads one Schema Revision through this controller's persistence adapter. */
+  readRevision?: (schemaRevisionId: string, signal?: AbortSignal) => Promise<SchemaRevision>
 
   requestModelEdit(): Promise<SchemaModelContext>
   reloadCurrent(): AcknowledgedSchemaRevision | null
@@ -631,6 +700,8 @@ export function createSchemaEditorController(
       head: { revision: ReconcilableServerRevision; name?: string | null } | null,
       previousSchemaId: string | null,
     ) => void
+    /** Optional revision reader exposed on the controller for diffing and run-template checks. */
+    readRevision?: (schemaRevisionId: string, signal?: AbortSignal) => Promise<SchemaRevision>
   } = {},
 ): SchemaEditorController {
   const historyLimit = options.historyLimit ?? 20
@@ -638,6 +709,7 @@ export function createSchemaEditorController(
     ? normalizeSchemaDefinition(options.initialDraft)
     : null
   let generating = false
+  let committingGeneration = false
   let generationError: string | null = null
   let cancellationError: string | null = null
   let generationAbort: AbortController | null = null
@@ -664,6 +736,12 @@ export function createSchemaEditorController(
   let preparing = false
   let proposal: symbol | null = null
   let previewRequest = 0
+  let pendingAdoption: {
+    signal?: AbortSignal
+    prevPendingCoverage: { sourceCoverage: SourceCoverage | null } | null
+    definition: SchemaDefinition
+    manualSupersede: boolean
+  } | null = null
   function currentScope() {
     const save = persistence.saveState()
     return save ? save.recordScope : pendingRecordScope
@@ -686,6 +764,7 @@ export function createSchemaEditorController(
   function blocked() {
     return disposed ? 'This editor is closed.' : input ? 'Save or Cancel the open edit first.'
       : preparing ? 'The template is being prepared; try again.'
+      : committingGeneration ? 'Saving the generated template.'
       : historicalPreview || previewingRevisionId ? 'Close the historical preview first.'
       : creatingFromRevisionId ? 'A historical revision is being applied.'
       : proposal ? 'Apply or discard the pending proposal first.' : null
@@ -712,6 +791,7 @@ export function createSchemaEditorController(
               ? 'failed'
               : 'empty',
       generating,
+      committingGeneration,
       generationError,
       cancellationError,
       draft,
@@ -731,7 +811,7 @@ export function createSchemaEditorController(
         sourceCoverage?.complete === false
           ? sourceCoverage
           : null,
-      recordScope: save ? save.recordScope : pendingRecordScope,
+      recordScope: draft !== null && save ? save.recordScope : pendingRecordScope,
     }
   }
   function publish() {
@@ -743,13 +823,21 @@ export function createSchemaEditorController(
   function applyDraft(definition: SchemaDefinition, message: string) {
     // The draft has drifted from the acknowledged revision, so the accepted
     // result pin drops until the save engine acknowledges again.
+    // If a wholesale regeneration/import commit is still un-adopted, drop its staged
+    // replacement coverage before saving a manual edit to the visible draft (Round 19 #8).
+    if (pendingAdoption !== null) {
+      pendingAdoption.manualSupersede = true
+      persistence.restorePendingSourceCoverage?.(pendingAdoption.prevPendingCoverage)
+    }
+    // Start persistence.edit BEFORE publishing so subscribers never observe
+    // an updated draft with a stale 'saved' status on the previous revision.
     historicalPreview = null
     draft = definition
     draftVersion += 1
+    persistence.edit(definition)
     publish()
     // An empty label is a caller that shows its own notice (the field-row delete and its Undo).
     if (message) options.onCommitMessage?.(message)
-    persistence.edit(definition)
   }
 
   function definitionProblems(definition: SchemaDefinition): Map<string, string> {
@@ -766,7 +854,11 @@ export function createSchemaEditorController(
     }))
   }
 
-  function mutate(mutator: (nodes: SchemaNode[]) => SchemaNode[], message: string): SchemaMutationResult {
+  function mutate(
+    mutator: (nodes: SchemaNode[]) => SchemaNode[],
+    message: string,
+    nextRecordDescription?: string,
+  ): SchemaMutationResult {
     if (!draft) return { ok: false, reason: 'no-draft' }
     const nextNodes = mutator(draft.schemaNodes)
     const fields = enumerateFieldPaths(nextNodes)
@@ -776,7 +868,7 @@ export function createSchemaEditorController(
       ? { ok: false, reason: 'duplicate-name', duplicateName: violation.duplicateName }
       : { ok: false, reason: 'validation', message: violation.message }
     applyDraft(
-      { recordDescription: draft.recordDescription, schemaNodes: nextNodes },
+      { recordDescription: nextRecordDescription ?? draft.recordDescription, schemaNodes: nextNodes },
       message,
     )
     return { ok: true }
@@ -808,9 +900,23 @@ export function createSchemaEditorController(
   const unsubscribeSave =
     persistence.onChange(() => {
       const save = persistence.saveState() ?? null
-      if (save?.status === 'saved' && draft !== null) {
+      if (
+        pendingAdoption !== null &&
+        pendingAdoption.manualSupersede &&
+        save?.status === 'dirty' &&
+        sameSchemaDefinition(save.acknowledged, pendingAdoption.definition)
+      ) {
+        // Generated/imported revision R3 committed while a concurrent manual edit to the pre-adoption
+        // draft was queued behind it: explicitly clear R3's sourceCoverage on R4 so R4 never inherits
+        // R3's generated coverage or suggestion attribution (Round 20 #6).
+        persistence.restorePendingSourceCoverage?.({ sourceCoverage: null })
+      }
+      if (save?.status === 'saved' && draft !== null && pendingAdoption === null) {
         // The server owns canonicalization. Once the coordinator reports saved,
         // its acknowledgement is the authoritative visible and extractable tree.
+        // While adoptGenerated owns an in-flight replacement, it checks cancellation
+        // before adopting the acknowledged candidate so Stop generating never flickers
+        // or installs a canceled replacement into the editor.
         if (!sameSchemaDefinition(draft, save.acknowledged)) {
           draft = normalizeSchemaDefinition(save.acknowledged)
           draftVersion += 1
@@ -837,25 +943,150 @@ export function createSchemaEditorController(
     definition: SchemaDefinition,
     coverage: SourceCoverage | null,
     signal?: AbortSignal,
+    explicitRecordScope?: RecordScope | null,
   ): Promise<boolean> {
+    if (signal?.aborted || disposed) return false
     const epoch = replacementVersion
+    const draftVersionAtStart = draftVersion
+    const fromClearedDraft = draft === null
     if ((persistence.extractionSchemaId() ?? null) !== null) {
       // Keep the acknowledged current draft mounted and extractable while the generated candidate joins the revision
       // chain. The save acknowledgement is the only event allowed to replace it.
-      persistence.edit(definition, coverage)
-      const revision = await flushPersistence()
-      if (disposed || epoch !== replacementVersion) throw new Error('The template changed while saving.')
+      // Honor an explicit recovered record scope (e.g. Clear -> scope change -> Generate -> reload) or a local
+      // pendingRecordScope chosen after Clear template; regenerating an existing template without Clear preserves its scope.
+      const prevSave = persistence.saveState()
+      const prevDraft = draft
+      const prevPendingCoverage = persistence.pendingSourceCoverage?.() ?? null
+      const requestedScope = explicitRecordScope ?? (fromClearedDraft ? pendingRecordScope : null)
+      const nextScope = requestedScope !== null && requestedScope !== prevSave?.recordScope
+        ? requestedScope
+        : undefined
+      const adoptionToken = { signal, prevPendingCoverage, definition, manualSupersede: false }
+      pendingAdoption = adoptionToken
+      persistence.edit(definition, coverage, nextScope)
+      const adoptionGen = persistence.editGeneration?.() ?? null
+      let revision: AcknowledgedSchemaRevision | null
+      try {
+        revision = await flushPersistence()
+      } catch (error) {
+        if (pendingAdoption === adoptionToken) pendingAdoption = null
+        const currentSave = persistence.saveState()
+        const acknowledgedGen = persistence.acknowledgedGeneration?.() ?? null
+        const committedThisAdoption =
+          adoptionGen !== null && acknowledgedGen !== null
+            ? acknowledgedGen >= adoptionGen
+            : (
+                prevSave !== null &&
+                currentSave !== null &&
+                (
+                  currentSave.acknowledged.schemaRevisionId !== prevSave.acknowledged.schemaRevisionId ||
+                  currentSave.acknowledged.revisionNumber !== prevSave.acknowledged.revisionNumber
+                ) &&
+                sameSchemaDefinition(currentSave.acknowledged, definition)
+              )
+        if (committedThisAdoption) {
+          // Generated/imported revision R2 already committed durably before a follow-up edit (such as
+          // a concurrent Record Scope change R3) failed: adopt R2 cleanly, leave the failed follow-up
+          // save in persistence for Retry, and return true so regeneration does NOT falsely report
+          // "The current saved template is unchanged." (Round 18 #11). If a concurrent manual field
+          // edit superseded the generated definition (Round 20 #6), clear R2's generated coverage.
+          const supersededDraft = adoptionToken.manualSupersede
+            && currentSave !== null
+            && !sameSchemaDefinition(currentSave.draft, definition)
+          if (!disposed && epoch === replacementVersion && currentSave !== null) {
+            pendingRecordScope = null
+            draft = normalizeSchemaDefinition(currentSave.draft)
+            draftVersion += 1
+            replacementVersion += 1
+            sourceCoverage = supersededDraft ? null : coverage
+          }
+          if (signal?.aborted || disposed) return false
+          return !supersededDraft
+        }
+        // This adoption did NOT commit (even if an earlier in-flight autosave R2 committed before our
+        // queued import/regeneration R3 failed — Round 18 #6). Always clear this failed replacement's
+        // staged sourceCoverage (Round 19 #8) so a concurrent manual edit can never inherit it on Retry,
+        // and roll back the hidden failed replacement where appropriate.
+        if (!(error instanceof SchemaRevisionConflictError) && !disposed) {
+          persistence.restorePendingSourceCoverage?.(prevPendingCoverage)
+        }
+        if (
+          !(error instanceof SchemaRevisionConflictError) &&
+          !disposed &&
+          epoch === replacementVersion &&
+          prevSave !== null
+        ) {
+          const latestAck = currentSave?.acknowledged ?? prevSave.acknowledged
+          const priorSaveLanded =
+            currentSave !== null &&
+            (
+              latestAck.schemaRevisionId !== prevSave.acknowledged.schemaRevisionId ||
+              latestAck.revisionNumber !== prevSave.acknowledged.revisionNumber
+            )
+          if (draftVersion === draftVersionAtStart) {
+            if (
+              prevSave.status === 'saved' ||
+              (priorSaveLanded &&
+                prevDraft !== null &&
+                sameSchemaDefinition(prevDraft, latestAck) &&
+                prevSave.recordScope === latestAck.recordScope)
+            ) {
+              persistence.reloadCurrent(latestAck)
+              if (priorSaveLanded && (draft === null || !sameSchemaDefinition(draft, latestAck))) {
+                draft = normalizeSchemaDefinition(latestAck)
+                draftVersion += 1
+              }
+            } else if (prevDraft !== null) {
+              if (persistence.restoreEdit) {
+                persistence.restoreEdit(prevDraft, prevPendingCoverage, prevSave.recordScope)
+              } else {
+                persistence.edit(prevDraft, undefined, prevSave.recordScope)
+              }
+            }
+          } else if (
+            prevDraft !== null &&
+            currentSave !== null &&
+            !sameSchemaDefinition(prevDraft, currentSave.draft) &&
+            sameSchemaDefinition(prevDraft, draft ?? prevDraft)
+          ) {
+            // Replacement itself failed (acknowledged stayed R1 or moved only to prior autosave R2)
+            // while the researcher changed Record Scope during the failed save: keep their Record Scope
+            // choice on prevDraft without leaving the hidden failed replacement fields inside persistence.
+            if (persistence.restoreEdit) {
+              persistence.restoreEdit(prevDraft, prevPendingCoverage, currentSave.recordScope)
+            } else {
+              persistence.edit(prevDraft, undefined, currentSave.recordScope)
+            }
+          }
+        }
+        if (signal?.aborted || disposed) return false
+        throw error
+      }
+      const manuallySuperseded = adoptionToken.manualSupersede && (!revision || !sameSchemaDefinition(revision, definition))
+      if (pendingAdoption === adoptionToken) pendingAdoption = null
+      if (signal?.aborted || disposed) return false
+      if (epoch !== replacementVersion) throw new Error('The template changed while saving.')
       if (!revision) throw new Error('A durable Extraction Template is required.')
+      pendingRecordScope = null
       if (draft === null || !sameSchemaDefinition(draft, revision)) {
         draft = normalizeSchemaDefinition(revision)
         draftVersion += 1
       }
       replacementVersion += 1
-      sourceCoverage = coverage
-      return true
+      const revisionAdvanced =
+        prevSave === null ||
+        revision.schemaRevisionId !== prevSave.acknowledged.schemaRevisionId ||
+        revision.revisionNumber !== prevSave.acknowledged.revisionNumber
+      if (revisionAdvanced) {
+        sourceCoverage = manuallySuperseded ? null : coverage
+      }
+      return !manuallySuperseded
     }
-    const revision = await persistence.initialize(definition, signal, coverage, pendingRecordScope ?? undefined)
+    if (signal?.aborted || disposed) return false
+    const initialScope = explicitRecordScope ?? pendingRecordScope ?? undefined
+    const revision = await persistence.initialize(definition, signal, coverage, initialScope)
     if (signal?.aborted || disposed || epoch !== replacementVersion) return false
+    pendingRecordScope = null
     replacementVersion += 1
     draft = normalizeSchemaDefinition(revision)
     draftVersion += 1
@@ -996,10 +1227,13 @@ export function createSchemaEditorController(
         switchedSchema ||
         nextSave?.acknowledged.schemaRevisionId !== previousRevisionId
       if (switchedSchema) {
+        pendingRecordScope = null
         draft = normalizeSchemaDefinition(incoming)
         draftVersion += 1
         historicalPreview = null
         previewingRevisionId = null
+      } else if (draft !== null && nextSave?.recordScope !== null) {
+        pendingRecordScope = null
       }
       if (revisionMoved) {
         replacementVersion += 1
@@ -1160,6 +1394,7 @@ export function createSchemaEditorController(
           return { ok: false, reason: 'stale', message: 'Template changed during review. The proposal was discarded.' }
         const reason = input ? 'Save or Cancel the open edit first.'
           : preparing ? 'The template is being prepared; try again.'
+          : committingGeneration ? 'Saving the generated template.'
           : historicalPreview || previewingRevisionId ? 'Close the historical preview first.'
           : creatingFromRevisionId ? 'A historical revision is being applied.' : null
         return reason ? { ok: false, reason: 'blocked', message: reason } : { ok: true }
@@ -1167,12 +1402,13 @@ export function createSchemaEditorController(
       return {
         validity,
         release() { if (proposal === token) { proposal = null; publish() } },
-        apply(mutator, message) {
+        apply(mutator, message, recordDescription) {
           const valid = validity()
           if (!valid.ok) return valid
-          proposal = null
-          const result = mutate(mutator, message)
-          if (!result.ok) proposal = token
+          // Keep proposal ownership held while mutate() runs persistence.edit(), so no subscriber
+          // can treat the controller as idle and switch templates before the edit is queued on this schema.
+          const result = mutate(mutator, message, recordDescription)
+          if (result.ok) proposal = null
           publish()
           return result
         },
@@ -1200,7 +1436,7 @@ export function createSchemaEditorController(
     },
 
     async generate(request, options = {}) {
-      if (disposed) return
+      if (disposed || committingGeneration) return
       writable()
       const base = draft ? structuredClone(draft) : null
       const baseScope = currentScope()
@@ -1210,9 +1446,13 @@ export function createSchemaEditorController(
       generationAbort = abort
       generationCancel = options.cancel ?? null
       const settle = () => {
-        if (generationAbort === abort) generationCancel = null
+        if (generationAbort === abort) {
+          committingGeneration = false
+          generationCancel = null
+        }
       }
       generating = true
+      committingGeneration = false
       generationError = null
       cancellationError = null
       historicalPreview = null
@@ -1228,10 +1468,25 @@ export function createSchemaEditorController(
         if (abort.signal.aborted || disposed) return
         if (input || proposal || baseScope !== currentScope() || epoch !== replacementVersion || (base === null ? draft !== null : !draft || !sameSchemaDefinition(base, draft))) throw new Error('The template changed during generation. Generate again from the current template.')
         const definition = generatedDefinition(generatedSchema, notes, base)
-        if (!(await adoptGenerated(definition, declared, abort.signal))) return
+        if (abort.signal.aborted || disposed) return
+        // Generation has finished and is entering durable commit: disable Stop so neither an orphaned
+        // first template nor a spurious re-appended revision invalidating an approved template can occur.
+        committingGeneration = true
+        generationCancel = null
+        publish()
+        const adopted = await adoptGenerated(definition, declared, abort.signal)
+        if (generationAbort === abort) committingGeneration = false
+        if (abort.signal.aborted || disposed || !adopted) {
+          if (generationAbort === abort && !disposed) {
+            generating = false
+            publish()
+          }
+          return
+        }
         generating = false
         publish()
       } catch (error) {
+        if (generationAbort === abort) committingGeneration = false
         if (abort.signal.aborted || disposed) return
         generating = false
         generationError =
@@ -1261,10 +1516,11 @@ export function createSchemaEditorController(
       } catch {
         return false
       }
-      // A first generation is saved with the Record Scope it was made for, which a reload forgot.
+      // Keep the Record Scope the recovered generation was made for, both on a first generation
+      // and after Clear + scope change + Generate + reload onto an existing base revision.
       if (baseSchemaRevisionId === null && pendingRecordScope === null && recordScope) pendingRecordScope = recordScope
       try {
-        const saved = await adoptGenerated(definition, coverage)
+        const saved = await adoptGenerated(definition, coverage, undefined, recordScope)
         publish()
         return saved
       } catch (error) {
@@ -1285,6 +1541,9 @@ export function createSchemaEditorController(
       }
     },
     cancelGeneration() {
+      // Once model generation has finished and the revision is committing to persistence, Stop is disabled
+      // so neither an orphaned first template nor a spurious re-appended revision can be created.
+      if (committingGeneration) return
       // A user's Stop: tell Studio, then stop waiting. dispose() only stops waiting — the workflow runs on and a
       // reloaded page finds it (spec, *A client abort only detaches*).
       const cancel = generationCancel
@@ -1335,16 +1594,19 @@ export function createSchemaEditorController(
     setRecordScope(recordScope) {
       writable()
       const save = persistence.saveState() ?? null
-      if (!save) {
-        // No revision yet: the first one declares the choice.
+      if (!save || draft === null) {
+        // No revision yet, or the draft was cleared: hold the choice locally until a generated template lands.
         if (recordScope === pendingRecordScope) return
         pendingRecordScope = recordScope
+        draftVersion += 1
         publish()
         return
       }
+      pendingRecordScope = null
       if (recordScope === save.recordScope) return
       // The acknowledged revision runs the other scope: it is no longer what a run would use until the save lands.
       historicalPreview = null
+      draftVersion += 1
       persistence.setRecordScope(recordScope)
       publish()
       options.onCommitMessage?.(`✎ Changed to ${RECORD_SCOPE_WORDS[recordScope].long.toLowerCase()}`)
@@ -1417,6 +1679,8 @@ export function createSchemaEditorController(
       }
     },
 
+    ...(options.readRevision ? { readRevision: options.readRevision } : {}),
+
     async requestModelEdit() {
       const revision = await this.prepareUse()
       return persistence.modelContext(revision)
@@ -1445,6 +1709,7 @@ export function createSchemaEditorController(
         generationAbort?.abort()
         generating = false
         generationError = null
+        pendingRecordScope = persistence.saveState()?.recordScope ?? pendingRecordScope
         draft = null
         sourceCoverage = null
         draftVersion += 1

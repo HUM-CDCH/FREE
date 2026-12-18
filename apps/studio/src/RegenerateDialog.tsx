@@ -17,10 +17,11 @@ function fieldDescriptionsInstruction(nodes: readonly SchemaNode[]): string {
 /** Asks before generating the template again from the document: the instructions it is generated with, editable, and
  *  the current template's field notes carried into its instruction. The Template view's menu and the rail's workflow
  *  line both open it, so the two regenerate alike. */
-export default function RegenerateDialog({ instructions, nodes, generating, onCancel, onRegenerate }: {
+export default function RegenerateDialog({ instructions, nodes, generating, error = null, onCancel, onRegenerate }: {
   instructions: SchemaInstructions
   nodes: readonly SchemaNode[]
   generating: boolean
+  error?: string | null
   onCancel: () => void
   onRegenerate: (instruction: string) => void
 }) {
@@ -28,6 +29,9 @@ export default function RegenerateDialog({ instructions, nodes, generating, onCa
     <ModalDialog className={dialogCls} ariaLabel="Regenerate from the document" onDismiss={onCancel}>
       <h3 className="mb-2 text-secondary font-semibold text-ink">Regenerate from the document</h3>
       <SchemaInstructionsDrawer instructions={instructions} />
+      {error && (
+        <p role="alert" className="mt-2 text-compact text-danger [overflow-wrap:anywhere]">{error}</p>
+      )}
       <div className="mt-3 flex justify-end gap-2">
         <Button onClick={onCancel}>Cancel</Button>
         <Button

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { confirmedOption, extractStep, nextStep, offerText, RERUN_LABEL, type GuideInput, type ProjectGuideInput } from './chatGuide'
+import { confirmedOption, correctionStep, extractStep, nextStep, offerText, RERUN_LABEL, type GuideInput, type ProjectGuideInput } from './chatGuide'
 import { exportableResults } from './projectContexts/projectExport'
 import type { BatchExtraction } from '../shared/batchExtraction.contract'
 import type { ProjectContextActivitySummary } from './projectContexts/transport'
@@ -185,8 +185,15 @@ describe('nextStep', () => {
 
   it('offers Stop while the template is generated again, the saved one staying in view', () => {
     expect(nextStep({ ...base, generating: true })).toMatchObject({ title: 'Template Suggestion', busy: true,
-      options: [{ action: 'stop-generation', label: 'Stop generating', tone: 'danger' }] })
-    expect(nextStep({ ...base, view: 'generating', generating: true })?.options).toEqual([expect.objectContaining({ action: 'stop-generation' })])
+      options: [{ action: 'stop-generation', label: 'Stop generating', tone: 'danger', disabled: false }] })
+    expect(nextStep({ ...base, view: 'generating', generating: true })?.options).toEqual([expect.objectContaining({ action: 'stop-generation', disabled: false })])
+    // Once commit starts (committingGeneration: true), Stop generating is disabled (Round 9 MEDIUM #3 & #4).
+    expect(nextStep({ ...base, generating: true, committingGeneration: true })?.options).toEqual([
+      expect.objectContaining({ action: 'stop-generation', disabled: true }),
+    ])
+    expect(nextStep({ ...base, view: 'generating', generating: true, committingGeneration: true })?.options).toEqual([
+      expect.objectContaining({ action: 'stop-generation', disabled: true }),
+    ])
   })
 
   it('says the template changed only once the last run\'s revision is compared and found to define another one', () => {
@@ -681,5 +688,137 @@ describe('template blocker handling in chatGuide', () => {
     const lagging = summary({ phase: 'approve', currentSchemaRevisionId: 'revision-1', currentSchemaRevisionReviewed: true })
     const approveStep = nextStep({ ...base, revision: { id: 'revision-3', number: 3, fieldCount: 6 }, project: project({ summary: lagging }) })
     expect(approveStep?.key).toBe('approve:revision-3')
+  })
+
+  it('keeps Studio Web workflow copy by default and adapts copy for Desktop capability flags (LOW #23)', () => {
+    // Default (Studio Web): preserves few-shot guidance and project-wide export copy verbatim.
+    const webCorrection = correctionStep(1, 2, false)
+    expect(webCorrection.options[0]!.description).toContain('guide later extractions in this project')
+    const webBatch = nextStep({
+      ...base,
+      project: project({ summary: summary({ phase: 'batch', schemaStabilised: true, currentSchemaRevisionReviewed: true, pendingExtractionSourceDocumentCount: 2 }) }),
+    })
+    expect(webBatch?.question).toBe('The template is approved. Extract the 2 documents left, review the results and export them on the project page.')
+
+    // Desktop P1 capabilities disabled: omits few-shot guidance and project-wide grid/export promises.
+    const desktopCorrection = correctionStep(1, 2, false, false)
+    expect(desktopCorrection.options[0]!.description).not.toContain('guide later extractions')
+    expect(desktopCorrection.options[0]!.description).toBe('Saved as your corrections of these values, as editing them in Results does.')
+
+    const desktopCaps = { correctionsGuideFutureRuns: false, projectWideExport: false }
+    const desktopBatch = nextStep({
+      ...base,
+      capabilities: desktopCaps,
+      project: project({ summary: summary({ phase: 'batch', schemaStabilised: true, currentSchemaRevisionReviewed: true, pendingExtractionSourceDocumentCount: 2 }) }),
+    })
+    expect(desktopBatch?.question).not.toContain('export them on the project page')
+    expect(desktopBatch?.question).toContain('Open the project page to extract the 2 documents left.')
+
+    const desktopReview = nextStep({
+      ...base,
+      capabilities: desktopCaps,
+      project: project({ summary: summary({ phase: 'review', schemaStabilised: true, currentSchemaRevisionReviewed: true, pendingExtractionSourceDocumentCount: 0, extractedSourceDocumentCount: 4, reviewedSourceDocumentCount: 2 }) }),
+    })
+    expect(desktopReview?.question).not.toContain('project page’s grid')
+    expect(desktopReview?.question).toContain('Open each extracted document to review and export its results')
+
+    const desktopDone = nextStep({
+      ...base,
+      latest: latest('COMPLETED'),
+      capabilities: desktopCaps,
+      project: project({ summary: summary({ phase: 'review', schemaStabilised: true, currentSchemaRevisionReviewed: true, pendingExtractionSourceDocumentCount: 0, extractedSourceDocumentCount: 4, reviewedSourceDocumentCount: 4 }) }),
+    })
+    expect(desktopDone?.question).toContain('Export each document from its Results view')
+
+    // LOW #21: extractStep project option hint reflects Desktop per-document review while Web stays unchanged.
+    const webExtract = extractStep({
+      ...base,
+      project: project({ summary: summary({ phase: 'batch', schemaStabilised: true, currentSchemaRevisionReviewed: true }) }),
+    }, 1)
+    expect(webExtract.options.find(o => o.action === 'open-project')?.hint).toBe('Extracted and reviewed on the project page')
+    const desktopExtract = extractStep({
+      ...base,
+      capabilities: desktopCaps,
+      project: project({ summary: summary({ phase: 'batch', schemaStabilised: true, currentSchemaRevisionReviewed: true }) }),
+    }, 1)
+    expect(desktopExtract.options.find(o => o.action === 'open-project')?.hint).toBe('Run on the project page; review each document in Results')
+  })
+
+  it('disables Run again with the current template when provider/template blocks running (MEDIUM #7)', () => {
+    const halted = { ...latest('PAUSED', 'revision-1'), sameTemplate: false }
+    // Provider unavailable: restartUnavailableReason disables restart and explains why.
+    const blocked = nextStep({
+      ...base,
+      latest: halted,
+      run: { available: false, unavailableReason: 'Configure an extraction model first.', restartUnavailableReason: 'Configure an extraction model first.' },
+    })
+    const restartOpt = blocked?.options.find(o => o.action === 'restart')
+    expect(restartOpt?.disabled).toBe(true)
+    expect(restartOpt?.description).toBe('Configure an extraction model first.')
+
+    // Provider ready (only the halted job itself is open -> restartUnavailableReason === null): restart stays enabled.
+    const ready = nextStep({
+      ...base,
+      latest: halted,
+      run: { available: false, unavailableReason: 'Pause, resume, or stop the open extraction first.', restartUnavailableReason: null },
+    })
+    expect(ready?.options.find(o => o.action === 'restart')?.disabled).toBe(false)
+
+    // Round 5 MEDIUM #8: When restartUnavailableReason is omitted (e.g. Web caller where run.available is false
+    // solely because the halted extraction can still continue), Run again stays enabled for PAUSED and FAILED runs.
+    for (const status of ['PAUSED', 'FAILED'] as const) {
+      const webStep = nextStep({
+        ...base,
+        latest: { ...latest(status, 'revision-1'), sameTemplate: false },
+        run: { available: false, unavailableReason: 'The latest Extraction can still continue: pause, resume or stop it in the chat.' },
+      })
+      expect(webStep?.options.find(o => o.action === 'restart')?.disabled).toBe(false)
+    }
+  })
+
+  it('disables guided pilot actions when a saved template has zero fields or an executable blocker (Round 6 LOW #12)', () => {
+    const zeroFieldRev = { id: 'revision-blank', number: 1, fieldCount: 0 }
+    // Project pilot card disables Try on N when fieldCount === 0.
+    const pilotCard = nextStep({
+      ...base,
+      revision: zeroFieldRev,
+      run: { available: false, unavailableReason: 'Add at least one field before running the template.' },
+      project: project({ summary: summary({ phase: 'pilot', currentSchemaRevisionId: 'revision-blank' }) }),
+    })
+    expect(pilotCard?.options.find(o => o.action === 'pilot')?.disabled).toBe(true)
+    expect(pilotCard?.notice).toMatch(/at least one field/i)
+
+    // Chat-triggered Extract step disables pilot when fieldCount === 0.
+    const extractCard = extractStep({
+      ...base,
+      revision: zeroFieldRev,
+      run: { available: false, unavailableReason: 'Add at least one field before running the template.' },
+      project: project({ summary: summary({ phase: 'pilot', currentSchemaRevisionId: 'revision-blank' }) }),
+    }, 1)
+    expect(extractCard.options.find(o => o.action === 'pilot')?.disabled).toBe(true)
+
+    // Approval "try on more documents" step also disables pilot when fieldCount === 0.
+    const moreCard = nextStep({
+      ...base,
+      revision: zeroFieldRev,
+      project: project({
+        summary: summary({ phase: 'approve', currentSchemaRevisionId: 'revision-blank', currentSchemaRevisionReviewed: true }),
+        moreDocuments: 'adding',
+      }),
+    })
+    expect(moreCard?.options.find(o => o.action === 'pilot')?.disabled).toBe(true)
+  })
+
+  it('disables Save, Discard, and Not yet while a result-correction batch is saving (Round 18 #12)', () => {
+    const idle = correctionStep(1, 2, false)
+    expect(idle.options.find(o => o.action === 'save-corrections')?.disabled).toBe(false)
+    expect(idle.options.find(o => o.action === 'discard-corrections')?.disabled).toBe(false)
+    expect(idle.options.find(o => o.action === 'dismiss')?.disabled).toBe(false)
+
+    const saving = correctionStep(1, 2, true)
+    expect(saving.busy).toBe(true)
+    expect(saving.options.find(o => o.action === 'save-corrections')?.disabled).toBe(true)
+    expect(saving.options.find(o => o.action === 'discard-corrections')?.disabled).toBe(true)
+    expect(saving.options.find(o => o.action === 'dismiss')?.disabled).toBe(true)
   })
 })

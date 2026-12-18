@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
+import { createRequire, registerHooks } from 'node:module'
 import * as React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
@@ -21,7 +21,7 @@ registerHooks({
   },
 })
 
-const { destination, explain, isCodexRuntimeUsable, isCodexTargetUnavailable, Session } = await import('../ui/session.ts')
+const { destination, effectiveRoleSource, effectiveRoleTarget, explain, isCodexRuntimeUsable, isCodexTargetUnavailable, roleFallbackSource, Session } = await import('../ui/session.ts')
 const {
   default: Connections,
   CodexAuthSection,
@@ -30,6 +30,7 @@ const {
   NewConnection,
   RoleAssignmentsSection,
   SavedConnectionsSection,
+  applyHttpDiscoveryResult,
   canSubmitConnection,
   cancelCodexLoginFlow,
   cancelCodexRuntimeFlow,
@@ -40,12 +41,16 @@ const {
   deriveInitialCodexAuth,
   fetchCodexAuthStatus,
   fetchCodexModels,
+  fetchHttpModels,
   installCodexRuntimeFlow,
   isCodexRuntimeBusy,
   logoutCodexFlow,
   pollCodexAuthStatus,
   removeCodexRuntimeFlow,
+  resetEndpointCredentialsAndModels,
   resolveCodexSelection,
+  resolveEndpointApiKey,
+  resolveHttpDropdownModel,
   saveAndAssignConnection,
   savedCodexRuntimeBadge,
   startCodexLoginFlow,
@@ -72,7 +77,9 @@ const {
   shouldSuggestSuryaFallback,
 } = await import('../ui/Models.tsx')
 const { shouldAutoOpenWizard, syncOcrPreference } = await import('../ui/App.tsx')
-const { default: Template } = await import('../ui/Template.tsx')
+const { explainFallback } = await import('../src/hardware.ts')
+const { default: Project } = await import('../ui/Project.tsx')
+const { computeRunAvailability } = await import('../ui/Inspector.tsx')
 
 function makeInventory(overrides: Partial<Record<'layout' | 'surya' | 'ocr' | 'cuda', Partial<ComponentInventory>>> = {}): ComponentInventory[] {
   const cuda = overrides.cuda
@@ -195,8 +202,32 @@ test('Connections: Codex dropdown renders select without input, handles states, 
     )
     assert.match(htmlManual, /<input[^>]*name="model"/)
     assert.doesNotMatch(htmlManual, /<select[^>]*name="model"/)
+    assert.match(htmlManual, /Fetch models/)
     assert.doesNotMatch(htmlManual, /Refresh models/)
     assert.doesNotMatch(htmlManual, /<button[^>]*type="submit"[^>]*disabled=""/)
+
+    // Discovered /models dropdown renders <select name="model"> and Enter manually toggle.
+    const htmlDiscovered = renderWithSession(
+      React.createElement(NewConnection, {
+        initialProvider: provider,
+        initialHttpModels: { phase: 'done', models: [{ id: 'gpt-4o' }, { id: 'gpt-4o-mini' }] },
+        initialModel: 'gpt-4o',
+      }),
+    )
+    assert.match(htmlDiscovered, /<select[^>]*name="model"/)
+    assert.match(htmlDiscovered, /<option[^>]*value="gpt-4o"/)
+    assert.match(htmlDiscovered, /<option[^>]*value="gpt-4o-mini"/)
+    assert.match(htmlDiscovered, /Enter manually/)
+
+    // Failed /models discovery falls back cleanly to manual input with error hint.
+    const htmlError = renderWithSession(
+      React.createElement(NewConnection, {
+        initialProvider: provider,
+        initialHttpModels: { phase: 'error', message: explain('provider_unavailable') },
+      }),
+    )
+    assert.match(htmlError, /<input[^>]*name="model"/)
+    assert.match(htmlError, /Enter the model ID manually\./)
   }
 })
 
@@ -243,8 +274,57 @@ test('Connections: controller helpers preserve selection on refresh, pick defaul
   assert.equal(target.id, 'conn-123')
   assert.deepEqual(calls.slice(1), [
     { method: 'addConnection', params: { provider: 'codex-cli', model: 'm1' } },
-    { method: 'assign', params: { extract: 'conn-123' } },
+    { method: 'assign', params: { extract: 'conn-123', chat: 'conn-123', schema: 'conn-123', onlyIfUnset: ['chat', 'schema'] } },
   ])
+
+  // When chat is already assigned, saveAndAssignConnection preserves chat and assigns extract + unset schema.
+  const partialCalls: Array<{ method: string; params: unknown }> = []
+  await saveAndAssignConnection(
+    async <T>(method: string, params: object = {}) => {
+      partialCalls.push({ method, params })
+      if (method === 'addConnection') {
+        return {
+          id: 'conn-456',
+          provider: 'openai',
+          model: 'gpt-4o',
+          baseUrl: 'https://api.openai.com/v1',
+          credential: 'session',
+          contextTokens: 128000,
+          maxTokens: 8192,
+        } as T
+      }
+      return null as T
+    },
+    { provider: 'openai', model: 'gpt-4o', apiKey: 'sk-test' },
+    { chat: target, schema: undefined, extract: undefined },
+  )
+  assert.deepEqual(partialCalls[1], {
+    method: 'assign',
+    params: { extract: 'conn-456', schema: 'conn-456', onlyIfUnset: ['schema'] },
+  })
+
+  // fetchHttpModels discovers models from listModels IPC and falls back cleanly on error.
+  const httpOk = await fetchHttpModels(
+    async <T>(method: string, params: object = {}) => {
+      assert.equal(method, 'listModels')
+      assert.deepEqual(params, { providerId: 'openai', apiKey: 'sk-test' })
+      return [{ id: 'gpt-4o' }, { id: 'gpt-4o-mini' }] as T
+    },
+    { providerId: 'openai', apiKey: 'sk-test' },
+    '',
+  )
+  assert.deepEqual(httpOk, {
+    state: { phase: 'done', models: [{ id: 'gpt-4o' }, { id: 'gpt-4o-mini' }] },
+    model: 'gpt-4o',
+  })
+
+  const httpFailed = await fetchHttpModels(
+    async () => { throw Error('provider_unavailable') },
+    { providerId: 'openai-compatible', baseUrl: 'http://127.0.0.1:8080/v1' },
+    'manual-model',
+  )
+  assert.equal(httpFailed.state.phase, 'error')
+  assert.equal(httpFailed.model, 'manual-model')
 
   const failed = await fetchCodexModels(async () => { throw Error('ipc_down') }, 'm1')
   assert.deepEqual(failed, { state: { phase: 'error' }, model: '' })
@@ -428,6 +508,15 @@ test('Connections: guided Codex auth states, copy/browser fallback, controllers,
   const authStatusFailed = await fetchCodexAuthStatus(async () => { throw Error('keyring_unavailable') })
   assert.deepEqual(authStatusFailed, { state: 'error', errorCode: 'keyring_unavailable' })
 
+  // codex_platform_blocked is preserved unmasked by fetchCodexAuthStatus and startCodexLoginFlow.
+  const authBlocked = await fetchCodexAuthStatus(async () => { throw Error('codex_platform_blocked') })
+  assert.deepEqual(authBlocked, { state: 'error', errorCode: 'codex_platform_blocked' })
+  const loginBlocked = await startCodexLoginFlow(async () => { throw Error('codex_platform_blocked') })
+  assert.deepEqual(loginBlocked, {
+    status: { state: 'error', errorCode: 'codex_platform_blocked' },
+    browserOpened: false,
+  })
+
   // Coexistence of codex-cli, openai, and openai-compatible in Connections.
   const mixedState = makeWorkspace({
     connections: [
@@ -484,6 +573,24 @@ test('Connections: guided Codex auth states, copy/browser fallback, controllers,
   assert.match(mixedHtml, /System keychain/)
   assert.match(mixedHtml, /Session key missing/)
   assert.match(mixedHtml, /Restore session/)
+  // RoleAssignmentsSection displays effective fallback hints (Follows Extraction / Follows Chat) for unset roles.
+  assert.match(mixedHtml, /Follows Extraction/)
+  assert.equal(effectiveRoleSource(mixedState, 'chat').kind, 'extract')
+  assert.equal(effectiveRoleSource(mixedState, 'schema').kind, 'extract')
+  assert.equal(effectiveRoleTarget(mixedState, 'schema')?.id, '11111111-1111-4111-8111-111111111111')
+
+  const chatAssignedState = makeWorkspace({
+    connections: mixedState.connections,
+    roles: {
+      chat: mixedState.connections[1],
+      schema: undefined,
+      extract: mixedState.connections[0],
+    },
+  })
+  const chatFallbackHtml = renderWithSession(React.createElement(RoleAssignmentsSection), chatAssignedState)
+  assert.match(chatFallbackHtml, /Follows Chat/)
+  assert.equal(effectiveRoleSource(chatAssignedState, 'schema').kind, 'chat')
+  assert.equal(effectiveRoleTarget(chatAssignedState, 'schema')?.id, '22222222-2222-4222-8222-222222222222')
 })
 
 test('SetupWizard: defaults, download queue planning, retry filtering, and Step 1 / Step 2 rendering', () => {
@@ -943,39 +1050,71 @@ test('App, Template, and session helpers handle wizard auto-open, OCR preference
     prefOcr: 'granite_docling_v2_2b',
   })
 
-  // Template passes active ocrModel on Read with OCR.
-  let reprocessArgs: unknown[] = []
-  const templateHtml = renderWithSession(
-    React.createElement(Template, {
-      source: {
-        id: 'src-1',
-        documentId: 'doc-1',
-        projectId: 'proj-1',
-        name: 'scan.pdf',
-        generation: 1,
-        sha256: 'a'.repeat(64),
-        digest: 'b'.repeat(64),
-        info: { incompletePages: [2], ocr: null },
+  // Project sources surface incomplete pages for local OCR reprocessing (aligned with Web).
+  const projectIncompleteWs = makeWorkspace({
+    projects: [{
+      id: 'proj-1',
+      name: 'Scans',
+      sourceDocumentCount: 1,
+      summary: {
+        phase: 'schema',
+        extractionCount: 0,
+        extractedSourceDocumentCount: 0,
+        reviewedSourceDocumentCount: 0,
+        staleSourceDocumentCount: 0,
+        pendingExtractionSourceDocumentCount: 1,
+        currentSchemaRevisionId: null,
+        schemaStabilised: false,
+        currentSchemaRevisionReviewed: false,
+        runningBatch: null,
       },
-      select: () => {},
-      create: () => {},
-      edit: () => {},
-      chat: () => {},
-      approve: () => null,
-      admit: () => {},
-      reprocess: (...args: unknown[]) => { reprocessArgs = args },
-      unavailable: () => false,
+    }],
+    projectId: 'proj-1',
+    sources: [{
+      id: 'src-1',
+      documentId: 'doc-1',
+      projectId: 'proj-1',
+      name: 'scan.pdf',
+      generation: 'g1',
+      sha256: 'a'.repeat(64),
+      digest: 'b'.repeat(64),
+      info: { incompletePages: [2], ocr: null },
+    }],
+    preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya', ocrModelChosen: true, wizardNeeded: false },
+  })
+  const projectIncompleteHtml = renderWithSession(
+    React.createElement(Project, {
+      data: projectIncompleteWs,
+      projectId: 'proj-1',
+      activeDocumentId: 'doc-1',
+      openDocument: () => {},
+      onOpenTemplate: () => {},
+      onRunBatch: async () => {},
+      onHome: () => {},
+      onImport: () => {},
+      onReprocess: () => {},
+      modelControls: null,
+      runs: null,
     }),
-    makeWorkspace({
-      preferences: { setupWizard: { completed: true, skipped: false }, ocrModel: 'surya', ocrModelChosen: true, wizardNeeded: false },
-    }),
+    projectIncompleteWs,
   )
-  assert.match(templateHtml, /Incomplete pages: 2/)
-  assert.match(templateHtml, /Surya 2/)
-  assert.match(templateHtml, /Read with OCR/)
-  assert.equal(reprocessArgs.length, 0)
+  assert.match(projectIncompleteHtml, /Incomplete pages: 2/)
+  assert.match(projectIncompleteHtml, /scan\.pdf/)
 
   assert.equal(explain(Error('ocr_missing')), 'Download the selected OCR model in PDF models or turn off local OCR.')
+  // All P1 error codes have dedicated human-readable explain() messages.
+  for (const code of [
+    'schema_not_ready_to_stabilise',
+    'revision_conflict',
+    'extraction_schema_has_extractions',
+    'merge_input_too_large',
+    'model_output_truncated',
+    'invalid_model_output',
+    'schema_import_failed',
+    'unknown_operation',
+  ] as const) {
+    assert.notEqual(explain(code), 'Check the inputs and try again.', `Missing explain() for ${code}`)
+  }
 })
 
 test('Hardware UI integration: wizard CUDA pre-selection, touched guard, disclosures, AMD/Apple Silicon notices, Models suggestion, and Template fallbacks', () => {
@@ -1151,37 +1290,12 @@ test('Hardware UI integration: wizard CUDA pre-selection, touched guard, disclos
   assert.match(modelsHtml, /Switch to Surya 2/)
   assert.match(modelsHtml, /Fits this GPU/)
 
-  // Template displays updated cpu_only wording and gpu_low_memory explanation.
-  const templateFallbacks = renderWithSession(
-    React.createElement(Template, {
-      source: {
-        id: 'src-2',
-        documentId: 'doc-2',
-        projectId: 'proj-1',
-        name: 'scan.pdf',
-        generation: 'g2',
-        sha256: 'a'.repeat(64),
-        digest: 'b'.repeat(64),
-        info: {
-          layout: { model: 'heron', device: 'cpu', fallback: 'cpu_only' },
-          ocr: { model: models.ocr.repo, device: 'cpu', fallback: 'gpu_low_memory' },
-          incompletePages: [],
-        },
-      },
-      select: () => {},
-      create: () => {},
-      edit: () => {},
-      chat: () => {},
-      approve: () => null,
-      admit: () => {},
-      reprocess: () => {},
-      unavailable: () => false,
-    }),
-    makeWorkspace(),
-  )
-  assert.match(templateFallbacks, /This step ran on the CPU\./)
-  assert.doesNotMatch(templateFallbacks, /No compatible GPU was available/)
-  assert.match(templateFallbacks, /Not enough free GPU memory was available\. This step ran on the CPU\./)
+  // Hardware fallback explanations keep updated cpu_only wording and gpu_low_memory explanation.
+  const cpuFallback = explainFallback('cpu_only')
+  const oomFallback = explainFallback('gpu_low_memory')
+  assert.match(cpuFallback, /This step ran on the CPU\./)
+  assert.doesNotMatch(cpuFallback, /No compatible GPU was available/)
+  assert.match(oomFallback, /Not enough free GPU memory was available\. This step ran on the CPU\./)
 })
 
 function makeCodexRuntime(overrides: Partial<CodexRuntimeSnapshot> = {}): CodexRuntimeSnapshot {
@@ -1584,28 +1698,1003 @@ test('Codex runtime flows, auth-generation submit guard, destination() availabil
   assert.equal(isCodexTargetUnavailable(wsReadyCodex, codexTarget), false)
   assert.deepEqual(destination(wsReadyCodex, 'extract'), codexTarget)
 
-  const tplMissingCodexHtml = renderWithSession(
-    React.createElement(Template, {
-      source: {
-        id: 'src-1',
-        documentId: 'doc-1',
-        projectId: 'proj-1',
-        name: 'paper.pdf',
-        generation: 1,
-        sha256: 'a'.repeat(64),
-        digest: 'b'.repeat(64),
-        info: { incompletePages: [], ocr: null },
-      },
-      select: () => {},
-      create: () => {},
-      edit: () => {},
-      chat: () => {},
-      approve: () => null,
-      admit: () => {},
-      reprocess: () => {},
-      unavailable: () => false,
-    }),
-    wsMissingCodex,
+  const runBlockedByCodex = computeRunAvailability({
+    schemaSnap: {
+      view: 'editing',
+      draft: { recordDescription: 'Entry', schemaNodes: [{ id: 'f1', name: 'title', type: 'string' }] },
+      draftVersion: 1,
+      replacementVersion: 0,
+      save: null,
+      history: { status: 'idle', revisions: [], error: null },
+      extractionSchemaId: null,
+      currentRevisionNumber: 1,
+      extractableSchemaRevisionId: 'rev-1',
+      creatingFromRevisionId: null,
+      previewingRevisionId: null,
+      historicalPreview: null,
+      sourceCoverage: null,
+      recordScope: 'records',
+      input: null,
+      editingBlockedReason: null,
+      useBlockedReason: null,
+      generating: false,
+      generationError: null,
+      cancellationError: null,
+    },
+    hasPendingProposal: false,
+    hasExtractTarget: false,
+    codexUnavailable: true,
+    openSourceJob: false,
+    savingForRun: false,
+    readOnly: false,
+    latestActive: false,
+  })
+  assert.equal(runBlockedByCodex.canRunFromChat, false)
+  assert.match(runBlockedByCodex.extractUnavailableReason ?? '', /Install or repair Codex CLI in Configure models\./)
+})
+
+test('Connections: changing Base URL clears entered API key and discovered models so endpoint A key is never sent to endpoint B', async () => {
+  // Simulate entering endpoint A + API key A + discovering models for A.
+  const password = { value: 'sk-endpoint-A-secret' }
+  const remember = { checked: true }
+  const keyTargetUrl = { current: 'https://endpoint-a.example/v1' }
+  const httpModelsGen = { current: 1 }
+  let httpModels: { phase: string; models?: { id: string }[]; message?: string } = {
+    phase: 'done',
+    models: [{ id: 'model-from-a' }],
+  }
+  let httpModel = 'model-from-a'
+  let manualModelMode = true
+
+  // Key matches endpoint A before URL change.
+  assert.equal(
+    resolveEndpointApiKey('openai-compatible', 'https://endpoint-a.example/v1', keyTargetUrl.current, password.value),
+    'sk-endpoint-A-secret',
   )
-  assert.match(tplMissingCodexHtml, /Install or repair Codex CLI in Configure models\./)
+  // Even before onChange clears password, resolveEndpointApiKey refuses to send A's key to endpoint B!
+  assert.equal(
+    resolveEndpointApiKey('openai-compatible', 'https://endpoint-b.example/v1', keyTargetUrl.current, password.value),
+    undefined,
+  )
+
+  // Changing Base URL from A to B invokes resetEndpointCredentialsAndModels: clears key, remember, models, and bumps generation.
+  resetEndpointCredentialsAndModels({
+    password,
+    remember,
+    keyTargetUrl,
+    httpModelsGen,
+    setHttpModels: next => { httpModels = next },
+    setHttpModel: next => { httpModel = next },
+    setManualModelMode: next => { manualModelMode = next },
+  })
+
+  assert.equal(password.value, '')
+  assert.equal(remember.checked, false)
+  assert.equal(keyTargetUrl.current, '')
+  assert.equal(httpModelsGen.current, 2)
+  assert.deepEqual(httpModels, { phase: 'idle' })
+  assert.equal(httpModel, '')
+  assert.equal(manualModelMode, false)
+
+  // Clicking Fetch models on endpoint B sends NO apiKey (never endpoint A's key).
+  const fetchCalls: Array<{ method: string; params: Record<string, unknown> }> = []
+  const bKey = resolveEndpointApiKey('openai-compatible', 'https://endpoint-b.example/v1', keyTargetUrl.current, password.value)
+  await fetchHttpModels(
+    async <T>(method: string, params: object = {}) => {
+      fetchCalls.push({ method, params: params as Record<string, unknown> })
+      return [{ id: 'model-from-b' }] as T
+    },
+    { providerId: 'openai-compatible', baseUrl: 'https://endpoint-b.example/v1', apiKey: bKey },
+    httpModel,
+  )
+  assert.equal(fetchCalls.length, 1)
+  assert.equal(fetchCalls[0]!.method, 'listModels')
+  assert.equal(fetchCalls[0]!.params.baseUrl, 'https://endpoint-b.example/v1')
+  assert.equal('apiKey' in fetchCalls[0]!.params, false)
+
+  // OpenAI provider (fixed endpoint) keeps its entered key normally.
+  assert.equal(
+    resolveEndpointApiKey('openai', undefined, '', 'sk-openai-key'),
+    'sk-openai-key',
+  )
+})
+
+test('Round 2 MEDIUM #9: Choose from list syncs httpModel to the displayed dropdown option so save never submits a stale manual ID', async () => {
+  assert.equal(resolveHttpDropdownModel([{ id: 'model-a' }, { id: 'model-b' }], 'manual-c'), 'model-a')
+  assert.equal(resolveHttpDropdownModel([{ id: 'model-a' }, { id: 'model-b' }], 'model-b'), 'model-b')
+  assert.equal(resolveHttpDropdownModel([], 'manual-c'), 'manual-c')
+
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const win = dom.window
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLSelectElement: globalThis.HTMLSelectElement,
+    FormData: globalThis.FormData,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+
+  const submittedSpecs: Array<Record<string, unknown>> = []
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string, args: { method?: string; params?: Record<string, unknown> } = {}) => {
+      if (cmd !== 'api') return null
+      if (args.method === 'keyring') return 'missing'
+      if (args.method === 'listModels') return [{ id: 'model-a' }, { id: 'model-b' }]
+      if (args.method === 'addConnection') {
+        submittedSpecs.push(args.params ?? {})
+        return {
+          id: '11111111-1111-4111-8111-111111111111',
+          provider: 'openai',
+          model: String(args.params?.model ?? ''),
+          baseUrl: 'https://api.openai.com/v1',
+          credential: 'session',
+          contextTokens: 128000,
+          maxTokens: 8192,
+        }
+      }
+      if (args.method === 'assign') return null
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLSelectElement: win.HTMLSelectElement,
+    FormData: win.FormData,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const setInputValue = (el: HTMLInputElement, value: string) => {
+    const descriptor = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')
+    descriptor?.set?.call(el, value)
+    el.dispatchEvent(new win.Event('input', { bubbles: true }))
+    el.dispatchEvent(new win.Event('change', { bubbles: true }))
+  }
+
+  try {
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: makeWorkspace(),
+              busy: '',
+              error: '',
+              notice: '',
+              work: async (_label, op) => {
+                await op()
+                return true
+              },
+              connect: () => {},
+            },
+          },
+          React.createElement(NewConnection, {
+            initialProvider: 'openai',
+            initialModel: '',
+          }),
+        ),
+      )
+    })
+
+    // 1. Enter API key and fetch models, then switch to manual input and type model C.
+    const findButton = (text: string) =>
+      [...container.querySelectorAll('button')].find(btn => btn.textContent?.trim() === text)
+    const keyInput = container.querySelector('input[name="key"]') as HTMLInputElement | null
+    assert.ok(keyInput)
+    await React.act(async () => { setInputValue(keyInput, 'sk-test-key') })
+
+    const fetchBtn = findButton('Fetch models')
+    assert.ok(fetchBtn)
+    await React.act(async () => {
+      fetchBtn.click()
+      await Promise.resolve()
+    })
+
+    const manualBtn = findButton('Enter manually')
+    assert.ok(manualBtn)
+    await React.act(async () => { manualBtn.click() })
+
+    const modelInput = container.querySelector('input[name="model"]') as HTMLInputElement | null
+    assert.ok(modelInput)
+    await React.act(async () => { setInputValue(modelInput, 'manual-c') })
+
+    // 2. Click "Choose from list" and immediately submit without changing the dropdown.
+    const listBtn = findButton('Choose from list')
+    assert.ok(listBtn)
+    await React.act(async () => { listBtn.click() })
+
+    const selectEl = container.querySelector('select[name="model"]') as HTMLSelectElement | null
+    assert.ok(selectEl)
+    assert.equal(selectEl.value, 'model-a')
+
+    const form = container.querySelector('form')!
+    await React.act(async () => {
+      form.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }))
+      await Promise.resolve()
+    })
+
+    // 3. Saved connection MUST use displayed dropdown option 'model-a', NEVER stale 'manual-c'.
+    assert.equal(submittedSpecs.length, 1)
+    assert.equal(submittedSpecs[0]!.model, 'model-a')
+  } finally {
+    await React.act(async () => {
+      root.unmount()
+    })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      HTMLInputElement: savedGlobals.HTMLInputElement,
+      HTMLSelectElement: savedGlobals.HTMLSelectElement,
+      FormData: savedGlobals.FormData,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+  }
+})
+
+test('Round 3 LOW #21: in-flight HTTP model discovery never overwrites a model ID the user typed while discovery ran', async () => {
+  // Pure helper checks (populated list, empty list, and failed discovery).
+  assert.deepEqual(
+    applyHttpDiscoveryResult({
+      state: { phase: 'done', models: [{ id: 'model-x' }, { id: 'model-y' }] },
+      discoveredModel: 'model-x',
+      currentModel: 'manual-b',
+      userEditedDuringFetch: true,
+    }),
+    { nextModel: null, manualMode: true },
+  )
+  assert.deepEqual(
+    applyHttpDiscoveryResult({
+      state: { phase: 'done', models: [] },
+      discoveredModel: 'model-a',
+      currentModel: 'manual-b',
+      userEditedDuringFetch: true,
+    }),
+    { nextModel: null, manualMode: true },
+  )
+  assert.deepEqual(
+    applyHttpDiscoveryResult({
+      state: { phase: 'error', message: 'Network error' },
+      discoveredModel: 'model-a',
+      currentModel: 'manual-b',
+      userEditedDuringFetch: false,
+    }),
+    { nextModel: null, manualMode: true },
+  )
+
+  // Real React 19 + JSDOM test of NewConnection during in-flight discovery.
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const win = dom.window
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLSelectElement: globalThis.HTMLSelectElement,
+    FormData: globalThis.FormData,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+
+  let resolveListModels!: (models: { id: string }[]) => void
+  const listModelsPromise = new Promise<{ id: string }[]>(resolve => { resolveListModels = resolve })
+  const submittedSpecs: Array<Record<string, unknown>> = []
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string, args: { method?: string; params?: Record<string, unknown> } = {}) => {
+      if (cmd !== 'api') return null
+      if (args.method === 'keyring') return 'missing'
+      if (args.method === 'listModels') return listModelsPromise
+      if (args.method === 'addConnection') {
+        submittedSpecs.push(args.params ?? {})
+        return { id: 'conn-new', provider: 'openai', model: args.params?.model ?? '' }
+      }
+      if (args.method === 'assign') return null
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLSelectElement: win.HTMLSelectElement,
+    FormData: win.FormData,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const setInputValue = (el: HTMLInputElement, value: string) => {
+    const descriptor = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')
+    descriptor?.set?.call(el, value)
+    el.dispatchEvent(new win.Event('input', { bubbles: true }))
+    el.dispatchEvent(new win.Event('change', { bubbles: true }))
+  }
+
+  try {
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: makeWorkspace(),
+              busy: '',
+              error: '',
+              notice: '',
+              work: async (_label, op) => {
+                await op()
+                return true
+              },
+              connect: () => {},
+            },
+          },
+          React.createElement(NewConnection, {
+            initialProvider: 'openai',
+            initialModel: 'model-a',
+          }),
+        ),
+      )
+    })
+
+    const findButton = (text: string) =>
+      [...container.querySelectorAll('button')].find(btn => btn.textContent?.trim() === text)
+    const keyInput = container.querySelector('input[name="key"]') as HTMLInputElement
+    await React.act(async () => { setInputValue(keyInput, 'sk-test-key') })
+
+    // 1. Click "Fetch models" while model-a is in the input.
+    const fetchBtn = findButton('Fetch models')!
+    await React.act(async () => { fetchBtn.click() })
+
+    // 2. While discovery is still in flight, user manually types 'manual-b'.
+    const modelInput = container.querySelector('input[name="model"]') as HTMLInputElement
+    await React.act(async () => { setInputValue(modelInput, 'manual-b') })
+    assert.equal(modelInput.value, 'manual-b')
+
+    // 3. Discovery resolves with ['model-x', 'model-y']: MUST NOT overwrite 'manual-b' or force dropdown over it!
+    await React.act(async () => {
+      resolveListModels([{ id: 'model-x' }, { id: 'model-y' }])
+      await listModelsPromise
+      await Promise.resolve()
+    })
+    const modelInputAfter = container.querySelector('input[name="model"]') as HTMLInputElement | null
+    assert.ok(modelInputAfter)
+    assert.equal(modelInputAfter.value, 'manual-b')
+
+    // 4. Submitting saves 'manual-b'.
+    const form = container.querySelector('form')!
+    await React.act(async () => {
+      form.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }))
+      await Promise.resolve()
+    })
+    assert.equal(submittedSpecs.length, 1)
+    assert.equal(submittedSpecs[0]!.model, 'manual-b')
+  } finally {
+    await React.act(async () => {
+      root.unmount()
+    })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      HTMLInputElement: savedGlobals.HTMLInputElement,
+      HTMLSelectElement: savedGlobals.HTMLSelectElement,
+      FormData: savedGlobals.FormData,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+  }
+})
+
+test('Round 4 LOW #19 & #20: changing API key invalidates in-flight HTTP discovery and role selectors label fallback accurately instead of None', async () => {
+  // LOW #20: With explicit Chat & Extraction assigned, clearing Chat inherits Extraction ("Follows Extraction"), NEVER "None".
+  const targetA = {
+    id: 'conn-chat',
+    provider: 'openai' as const,
+    model: 'gpt-4o-mini',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'session' as const,
+    contextTokens: 32000,
+    maxTokens: 4096,
+  }
+  const targetB = {
+    ...targetA,
+    id: 'conn-extract',
+    model: 'gpt-4o',
+  }
+  const wsAssigned = makeWorkspace({
+    connections: [targetA, targetB],
+    roles: { chat: targetA, extract: targetB, schema: targetA },
+  })
+  assert.equal(roleFallbackSource(wsAssigned, 'chat').kind, 'extract')
+  assert.equal(roleFallbackSource(wsAssigned, 'schema').kind, 'chat')
+  assert.equal(roleFallbackSource(wsAssigned, 'extract').kind, 'none')
+
+  const rolesMarkup = renderWithSession(React.createElement(RoleAssignmentsSection), wsAssigned)
+  // Chat select empty option MUST say "Follows Extraction", Template suggestions says "Follows Chat", Extraction says "None".
+  assert.match(rolesMarkup, /aria-label="Chat"[^>]*><option value="">Follows Extraction<\/option>/)
+  assert.match(rolesMarkup, /aria-label="Template suggestions"[^>]*><option value="">Follows Chat<\/option>/)
+  assert.match(rolesMarkup, /aria-label="Extraction"[^>]*><option value="">None<\/option>/)
+
+  // LOW #19: Start HTTP discovery with account A key, replace key with account B mid-flight -> A's models are discarded.
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const win = dom.window
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLSelectElement: globalThis.HTMLSelectElement,
+    FormData: globalThis.FormData,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+
+  let resolveListModels!: (models: { id: string }[]) => void
+  const listModelsPromise = new Promise<{ id: string }[]>(resolve => { resolveListModels = resolve })
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string, args: { method?: string } = {}) => {
+      if (cmd !== 'api') return null
+      if (args.method === 'keyring') return 'missing'
+      if (args.method === 'listModels') return listModelsPromise
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLSelectElement: win.HTMLSelectElement,
+    FormData: win.FormData,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const setInputValue = (el: HTMLInputElement, value: string) => {
+    const descriptor = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')
+    descriptor?.set?.call(el, value)
+    el.dispatchEvent(new win.Event('input', { bubbles: true }))
+    el.dispatchEvent(new win.Event('change', { bubbles: true }))
+  }
+
+  try {
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: makeWorkspace(),
+              busy: '',
+              error: '',
+              notice: '',
+              work: async () => true,
+              connect: () => {},
+            },
+          },
+          React.createElement(NewConnection, {
+            initialProvider: 'openai',
+            initialModel: '',
+          }),
+        ),
+      )
+    })
+
+    const keyInput = container.querySelector('input[name="key"]') as HTMLInputElement
+    await React.act(async () => { setInputValue(keyInput, 'sk-account-A') })
+
+    const fetchBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent?.trim() === 'Fetch models')!
+    await React.act(async () => { fetchBtn.click() })
+
+    // Replace API key with account B while account A's discovery is still in flight.
+    await React.act(async () => { setInputValue(keyInput, 'sk-account-B') })
+
+    // Account A's discovery resolves late: MUST be discarded (no dropdown, no model-from-A selected).
+    await React.act(async () => {
+      resolveListModels([{ id: 'account-a-only-model' }])
+      await listModelsPromise
+      await Promise.resolve()
+    })
+    assert.equal(container.querySelector('select[name="model"]'), null)
+    const modelInput = container.querySelector('input[name="model"]') as HTMLInputElement | null
+    assert.ok(modelInput)
+    assert.equal(modelInput.value, '')
+  } finally {
+    await React.act(async () => {
+      root.unmount()
+    })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      HTMLInputElement: savedGlobals.HTMLInputElement,
+      HTMLSelectElement: savedGlobals.HTMLSelectElement,
+      FormData: savedGlobals.FormData,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+  }
+})
+
+test('Connections: programmatic clear() on form invalidation cancels in-flight HTTP model discovery (Round 5 LOW #18)', async () => {
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const win = dom.window as unknown as Window & typeof globalThis & { __TAURI_INTERNALS__?: Record<string, unknown> }
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLSelectElement: globalThis.HTMLSelectElement,
+    FormData: globalThis.FormData,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+
+  let resolveListModels!: (models: { id: string }[]) => void
+  const listModelsPromise = new Promise<{ id: string }[]>(resolve => { resolveListModels = resolve })
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string, args: { method?: string } = {}) => {
+      if (cmd !== 'api') return null
+      if (args.method === 'keyring') return 'missing'
+      if (args.method === 'listModels') return listModelsPromise
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLSelectElement: win.HTMLSelectElement,
+    FormData: win.FormData,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const setInputValue = (el: HTMLInputElement, value: string) => {
+    const descriptor = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')
+    descriptor?.set?.call(el, value)
+    el.dispatchEvent(new win.Event('input', { bubbles: true }))
+    el.dispatchEvent(new win.Event('change', { bubbles: true }))
+  }
+
+  try {
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: makeWorkspace(),
+              busy: '',
+              error: '',
+              notice: '',
+              work: async () => true,
+              connect: () => {},
+            },
+          },
+          React.createElement(NewConnection, {
+            initialProvider: 'openai',
+            initialModel: '',
+          }),
+        ),
+      )
+    })
+
+    const keyInput = container.querySelector('input[name="key"]') as HTMLInputElement
+    const modelInput = container.querySelector('input[name="model"]') as HTMLInputElement
+    await React.act(async () => { setInputValue(keyInput, 'sk-cleared-on-invalid') })
+
+    // Start model discovery while required model field is empty.
+    const fetchBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent?.trim() === 'Fetch models')!
+    await React.act(async () => { fetchBtn.click() })
+
+    // Trigger form validation invalid event while discovery is still in flight -> calls clear().
+    await React.act(async () => {
+      modelInput.dispatchEvent(new win.Event('invalid', { bubbles: false }))
+    })
+    assert.equal(keyInput.value, '')
+
+    // In-flight discovery resolves late -> MUST be discarded and never populate models from the cleared key.
+    await React.act(async () => {
+      resolveListModels([{ id: 'secret-key-model' }])
+      await listModelsPromise
+      await Promise.resolve()
+    })
+    assert.equal(container.querySelector('select[name="model"]'), null)
+    const currentModelInput = container.querySelector('input[name="model"]') as HTMLInputElement | null
+    assert.ok(currentModelInput)
+    assert.equal(currentModelInput.value, '')
+  } finally {
+    await React.act(async () => {
+      root.unmount()
+    })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      HTMLInputElement: savedGlobals.HTMLInputElement,
+      HTMLSelectElement: savedGlobals.HTMLSelectElement,
+      FormData: savedGlobals.FormData,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+  }
+})
+
+test('Connections: pasted API key with surrounding whitespace is trimmed consistently for both Fetch models and Save (Round 7 LOW #11)', async () => {
+  assert.equal(resolveEndpointApiKey('openai', undefined, '', '  sk-pasted-key  '), 'sk-pasted-key')
+  assert.equal(resolveEndpointApiKey('openai-compatible', 'http://localhost:11434/v1', 'http://localhost:11434/v1', 'sk-local \n'), 'sk-local')
+
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const win = dom.window as unknown as Window & typeof globalThis & { __TAURI_INTERNALS__?: Record<string, unknown> }
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLSelectElement: globalThis.HTMLSelectElement,
+    FormData: globalThis.FormData,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+
+  const submittedKeys: Array<{ method: string; apiKey: unknown }> = []
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string, args: { method?: string; params?: Record<string, unknown> } = {}) => {
+      if (cmd !== 'api') return null
+      if (args.method === 'keyring') return 'missing'
+      if (args.method === 'listModels') {
+        submittedKeys.push({ method: 'listModels', apiKey: args.params?.apiKey })
+        return [{ id: 'gpt-4o' }]
+      }
+      if (args.method === 'addConnection') {
+        submittedKeys.push({ method: 'addConnection', apiKey: args.params?.apiKey })
+        return {
+          id: 'conn-saved',
+          provider: 'openai',
+          model: 'gpt-4o',
+          baseUrl: 'https://api.openai.com/v1',
+          credential: 'session',
+          contextTokens: 32000,
+          maxTokens: 4096,
+        }
+      }
+      if (args.method === 'assign') return true
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLSelectElement: win.HTMLSelectElement,
+    FormData: win.FormData,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const setInputValue = (el: HTMLInputElement, value: string) => {
+    const descriptor = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')
+    descriptor?.set?.call(el, value)
+    el.dispatchEvent(new win.Event('input', { bubbles: true }))
+    el.dispatchEvent(new win.Event('change', { bubbles: true }))
+  }
+
+  try {
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: makeWorkspace(),
+              busy: '',
+              error: '',
+              notice: '',
+              work: async (_label: string, op: () => Promise<string | void>) => { await op(); return true },
+              connect: () => {},
+            },
+          },
+          React.createElement(NewConnection, {
+            initialProvider: 'openai',
+            initialModel: 'gpt-4o',
+          }),
+        ),
+      )
+    })
+
+    const keyInput = container.querySelector('input[name="key"]') as HTMLInputElement
+    await React.act(async () => { setInputValue(keyInput, '  sk-trailing-space  ') })
+
+    const fetchBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent?.trim() === 'Fetch models')!
+    await React.act(async () => {
+      fetchBtn.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const form = container.querySelector('form')!
+    await React.act(async () => {
+      form.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    assert.deepEqual(submittedKeys, [
+      { method: 'listModels', apiKey: 'sk-trailing-space' },
+      { method: 'addConnection', apiKey: 'sk-trailing-space' },
+    ])
+  } finally {
+    await React.act(async () => { root.unmount() })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      HTMLInputElement: savedGlobals.HTMLInputElement,
+      HTMLSelectElement: savedGlobals.HTMLSelectElement,
+      FormData: savedGlobals.FormData,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+  }
+})
+
+test('Connections: typing initial Base URL preserves manually entered Model ID while changing Base URL after discovery still clears discovered model and API key (Round 20 #14)', async () => {
+  const studioRequire = createRequire(new URL('../../studio/package.json', import.meta.url))
+  const { JSDOM } = studioRequire('jsdom') as { JSDOM: new (html: string, opts?: { url?: string }) => { window: Window & Record<string, unknown> } }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://tauri.localhost/' })
+  const win = dom.window as unknown as Window & typeof globalThis & { __TAURI_INTERNALS__?: Record<string, unknown> }
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLSelectElement: globalThis.HTMLSelectElement,
+    FormData: globalThis.FormData,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+
+  const savedConnections: Array<Record<string, unknown>> = []
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string, args: { method?: string; params?: Record<string, unknown> } = {}) => {
+      if (cmd !== 'api') return null
+      if (args.method === 'keyring') return 'missing'
+      if (args.method === 'listModels') return [{ id: 'discovered-from-a' }]
+      if (args.method === 'addConnection') {
+        savedConnections.push(args.params ?? {})
+        return {
+          id: 'conn-local',
+          provider: 'openai-compatible',
+          model: String(args.params?.model ?? ''),
+          baseUrl: String(args.params?.baseUrl ?? ''),
+          credential: 'session',
+          contextTokens: 32000,
+          maxTokens: 4096,
+        }
+      }
+      if (args.method === 'assign') return true
+      return null
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLElement: win.HTMLElement,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLSelectElement: win.HTMLSelectElement,
+    FormData: win.FormData,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', { value: win.navigator, configurable: true, writable: true })
+
+  const { createRoot } = await import('react-dom/client')
+  const container = win.document.getElementById('root')!
+  const root = createRoot(container)
+  const setInputValue = (el: HTMLInputElement, value: string) => {
+    const descriptor = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')
+    descriptor?.set?.call(el, value)
+    el.dispatchEvent(new win.Event('input', { bubbles: true }))
+    el.dispatchEvent(new win.Event('change', { bubbles: true }))
+  }
+
+  try {
+    await React.act(async () => {
+      root.render(
+        React.createElement(
+          Session.Provider,
+          {
+            value: {
+              data: makeWorkspace(),
+              busy: '',
+              error: '',
+              notice: '',
+              work: async (_label: string, op: () => Promise<string | void>) => { await op(); return true },
+              connect: () => {},
+            },
+          },
+          React.createElement(NewConnection, {
+            initialProvider: 'openai-compatible',
+          }),
+        ),
+      )
+    })
+
+    // 1. Fill fields in display order: Model ID FIRST, then Base URL, then API key -> Model ID MUST survive!
+    const modelInput = () => container.querySelector('input[name="model"]') as HTMLInputElement
+    const urlInput = () => container.querySelector('input[name="url"]') as HTMLInputElement
+    const keyInput = () => container.querySelector('input[name="key"]') as HTMLInputElement
+
+    await React.act(async () => { setInputValue(modelInput(), 'my-local-llama') })
+    assert.equal(modelInput().value, 'my-local-llama')
+
+    await React.act(async () => { setInputValue(urlInput(), 'h') })
+    assert.equal(modelInput().value, 'my-local-llama', 'First Base URL keystroke MUST NOT wipe manually entered Model ID')
+    await React.act(async () => { setInputValue(urlInput(), 'http://localhost:11434/v1') })
+    assert.equal(modelInput().value, 'my-local-llama')
+
+    await React.act(async () => { setInputValue(keyInput(), 'sk-local-key') })
+
+    const form = container.querySelector('form')!
+    await React.act(async () => {
+      form.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.equal(savedConnections.length, 1)
+    assert.equal(savedConnections[0]!.model, 'my-local-llama')
+    assert.equal(savedConnections[0]!.baseUrl, 'http://localhost:11434/v1')
+    assert.equal(savedConnections[0]!.apiKey, 'sk-local-key')
+
+    // 2. Contrast: discover models on endpoint A, enter API key A, then change Base URL to B ->
+    //    BOTH API key A AND discovered model from A MUST be cleared!
+    await React.act(async () => { setInputValue(urlInput(), 'https://endpoint-a.example/v1') })
+    await React.act(async () => { setInputValue(keyInput(), 'sk-endpoint-a') })
+    const fetchBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent?.trim() === 'Fetch models')!
+    await React.act(async () => {
+      fetchBtn.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const modelSelect = container.querySelector('select[name="model"]') as HTMLSelectElement | null
+    assert.ok(modelSelect, 'Model dropdown should appear after discovery')
+    assert.equal(modelSelect!.value, 'discovered-from-a')
+
+    await React.act(async () => { setInputValue(urlInput(), 'https://endpoint-b.example/v1') })
+    assert.equal(keyInput().value, '', 'API key MUST clear when Base URL changes from A to B')
+    assert.equal(container.querySelector('select[name="model"]'), null, 'Discovered model list MUST clear on Base URL change')
+    assert.equal(modelInput().value, '', 'Discovered model from endpoint A MUST clear on Base URL change to B')
+  } finally {
+    await React.act(async () => { root.unmount() })
+    ;(dom.window as unknown as { close?: () => void }).close?.()
+    Object.assign(globalThis, {
+      window: savedGlobals.window,
+      document: savedGlobals.document,
+      HTMLElement: savedGlobals.HTMLElement,
+      HTMLInputElement: savedGlobals.HTMLInputElement,
+      HTMLSelectElement: savedGlobals.HTMLSelectElement,
+      FormData: savedGlobals.FormData,
+      Node: savedGlobals.Node,
+      Event: savedGlobals.Event,
+      CustomEvent: savedGlobals.CustomEvent,
+      IS_REACT_ACT_ENVIRONMENT: savedGlobals.IS_REACT_ACT_ENVIRONMENT,
+    })
+    if (savedGlobals.navigator) {
+      Object.defineProperty(globalThis, 'navigator', savedGlobals.navigator)
+    }
+  }
 })

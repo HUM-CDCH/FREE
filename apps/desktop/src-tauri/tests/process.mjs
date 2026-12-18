@@ -6,6 +6,7 @@ for await (const line of createInterface({input:process.stdin})) {
  const send=message=>process.stdout.write(JSON.stringify({id,...message})+'\n')
  switch(method) {
  case 'error':send({error:'model_not_found'});break
+ case 'error_code':send({error:params});break
  case 'leak':send({error:'echo key=NOT-A-REAL-SECRET url?'});break
  case 'slow':setTimeout(()=>send({result:params}),280);break
  case 'hang':break

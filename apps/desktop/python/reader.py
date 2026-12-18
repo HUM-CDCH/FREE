@@ -1,4 +1,5 @@
 """Rebuild one native reading from the source and its committed model replies."""
+from copy import deepcopy
 import json
 import sys
 from dataclasses import replace
@@ -8,13 +9,42 @@ from jsonschema import Draft202012Validator
 
 from kei_exp.kie.extract import llm, retained
 from kei_exp.kie.extract.calls import TRUNCATED_REPLY, Call
+from kei_exp.kie.extract.claude_code import ClaudeCodeCounter
 from kei_exp.kie.extract.codex import CodexCounter
-from kei_exp.kie.extract.durable import CapturePlanner, NeedsCall, canonical, digest
-from kei_exp.kie.extract.models import Router, supports_source_batch
+from kei_exp.kie.extract.durable import CapturePlanner, NeedsCall, canonical, digest, field_meaning
+from kei_exp.kie.extract.models import ROLE, Router, supports_source_batch
 from kei_exp.kie.extract.run import ExtractRequest, dispatch
 from kei_exp.kie.extract.tokens import TokenCounter
 from kei_exp.kie.passages import project
 from kei_exp.pagefile import load_result
+
+_V2_EXCLUDED_BINDING_KEYS = frozenset({
+    "selectionId",
+    "catalogConcurrency",
+    "startPage",
+    "requestDigest",
+    "schemaRevisionId",
+    "schema",
+    "historicalSnapshot",
+    "reprocessValueIds",
+    "adoptedSnapshot",
+    "adopted_snapshot",
+    "reprocess_value_ids",
+    "priorAnswers",
+    "prior_answers",
+    "guidance",
+    "cleanRestart",
+    "cleanRestartAfterVersion",
+})
+
+_V3_EXCLUDED_BINDING_KEYS = _V2_EXCLUDED_BINDING_KEYS | frozenset({
+    "target",
+    "reasoningTarget",
+    "model",
+    "reasoningModel",
+    "maxTokens",
+    "contextTokens",
+})
 
 
 class Offline(llm.OpenAIChat):
@@ -30,102 +60,888 @@ class Budget(TokenCounter):
         return 256 + len(canonical([system, user, schema]).encode())
 
 
+def _link_place_key(link: dict):
+    """Canonical per-attempt cache key `(segment, cell, canonical(spans))` for value-mark placement."""
+    if link.get("precision") == "input":
+        return None
+    if link.get("location"):
+        loc = link["location"]
+        spans = [loc.get("spans"), loc.get("alternatives")]
+    elif link.get("support", "literal") == "literal" and link.get("spans"):
+        spans = [link.get("spans"), link.get("alternatives")]
+    else:
+        return None
+    return (link.get("segment"), link.get("cell"), canonical(spans))
+
+
+def _normalize_guidance(raw) -> list[dict]:
+    """Normalize active project correction candidates into CapturePlanner._feedback's shape."""
+    if not raw:
+        return []
+    out: list[dict] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        if "included" in item and not item["included"]:
+            continue
+        if isinstance(item.get("candidate"), dict):
+            candidate = item["candidate"]
+            cid = item.get("id", f"g:{index}")
+        else:
+            candidate = item
+            cid = item.get("id", f"g:{index}")
+        if not isinstance(candidate.get("fieldId"), str) or not isinstance(candidate.get("node"), dict):
+            continue
+        if "meaning" not in candidate:
+            candidate = {**candidate, "meaning": field_meaning(candidate["node"])}
+        out.append({"id": cid, "candidate": candidate})
+    return out
+
+
+def _build_historical(adopted_snapshot, reprocess_value_ids) -> dict:
+    """Build the historical_coverage payload expected by CapturePlanner and retained.py."""
+    if not isinstance(adopted_snapshot, dict):
+        return {}
+    snap_id = str(adopted_snapshot.get("id") or f"snapshot:{adopted_snapshot.get('version', 0)}")
+    values = deepcopy(adopted_snapshot.get("values") or [])
+    coverage = deepcopy(adopted_snapshot.get("coverage") or {})
+    return {
+        "snapshot": {"id": snap_id, "values": values, "coverage": coverage},
+        "manifest": {
+            "coverage": {
+                "snapshotId": snap_id,
+                "reprocessValueIds": list(reprocess_value_ids or ()),
+            },
+        },
+    }
+
+
+def _normalize_binding_target(
+    target_obj: dict,
+    *,
+    fallback_model=None,
+    fallback_context=None,
+    fallback_max=None,
+) -> dict:
+    """Normalize one target descriptor for replay binding and equality checks (excluding cosmetic `name`)."""
+    normalized = {k: v for k, v in target_obj.items() if k != "name"}
+    if "model" not in normalized and fallback_model is not None:
+        normalized["model"] = fallback_model
+    if "contextTokens" not in normalized and fallback_context is not None:
+        normalized["contextTokens"] = fallback_context
+    if "maxTokens" not in normalized and fallback_max is not None:
+        normalized["maxTokens"] = fallback_max
+    return normalized
+
+
+def _resolve_target_spec(
+    raw_target,
+    *,
+    fallback_model=None,
+    fallback_context=None,
+    fallback_max=None,
+) -> dict:
+    """Validate and extract `{provider, model, contextTokens, maxTokens}` for one role target."""
+    if not isinstance(raw_target, dict):
+        raise ValueError("invalid_budget")
+    provider = raw_target.get("provider")
+    model = raw_target["model"] if "model" in raw_target else fallback_model
+    context = raw_target["contextTokens"] if "contextTokens" in raw_target else fallback_context
+    limit = raw_target["maxTokens"] if "maxTokens" in raw_target else fallback_max
+    if (
+        not isinstance(provider, str) or not provider
+        or not isinstance(model, str) or not model
+        or type(limit) is not int or type(context) is not int
+        or not 0 < limit < context
+    ):
+        raise ValueError("invalid_budget")
+    return {
+        "provider": provider,
+        "model": model,
+        "contextTokens": context,
+        "maxTokens": limit,
+    }
+
+
+def _resolve_role_targets(inputs: dict) -> tuple[dict, dict, bool]:
+    """Resolve and validate `(fields_spec, reasoning_spec, is_dual_target)` from `inputs`."""
+    raw_fields = inputs.get("target")
+    if not isinstance(raw_fields, dict):
+        raise ValueError("invalid_budget")
+    has_top_limit = "maxTokens" in inputs
+    has_top_context = "contextTokens" in inputs
+    top_limit = inputs.get("maxTokens") if has_top_limit else None
+    top_context = inputs.get("contextTokens") if has_top_context else None
+    if has_top_limit and (type(top_limit) is not int or top_limit <= 0):
+        raise ValueError("invalid_budget")
+    if has_top_context and (type(top_context) is not int or top_context <= 0):
+        raise ValueError("invalid_budget")
+    if has_top_limit and has_top_context and not 0 < top_limit < top_context:
+        raise ValueError("invalid_budget")
+    fields_spec = _resolve_target_spec(
+        raw_fields,
+        fallback_model=inputs.get("model"),
+        fallback_context=top_context,
+        fallback_max=top_limit,
+    )
+    raw_reasoning = inputs.get("reasoningTarget")
+    if raw_reasoning is None:
+        return fields_spec, fields_spec, False
+    reasoning_spec = _resolve_target_spec(raw_reasoning)
+    fields_identity = _normalize_binding_target(
+        raw_fields,
+        fallback_model=inputs.get("model"),
+        fallback_context=top_context,
+        fallback_max=top_limit,
+    )
+    reasoning_identity = _normalize_binding_target(raw_reasoning)
+    if reasoning_identity == fields_identity:
+        return fields_spec, fields_spec, False
+    return fields_spec, reasoning_spec, True
+
+
+def _make_budget(spec: dict):
+    provider, model, context = spec["provider"], spec["model"], spec["contextTokens"]
+    if provider == "codex-cli":
+        return CodexCounter(model, context)
+    if provider == "claude-code":
+        return ClaudeCodeCounter(model, context)
+    return Budget("desktop-json-bytes-v1", model, context)
+
+
+def _replay_binding(inputs: dict, source_digest: str, role: str | None = None) -> str:
+    """Compute the selection replay binding, preserving legacy v1 and v2 digests verbatim."""
+    version = inputs.get("replayKeyVersion")
+    if version is None:
+        return digest([inputs, source_digest])
+    if type(version) is not int or version not in (2, 3):
+        raise ValueError("unsupported_reader")
+    if version == 2:
+        reduced = {k: v for k, v in inputs.items() if k not in _V2_EXCLUDED_BINDING_KEYS}
+        if isinstance(reduced.get("options"), dict) and "start_page" in reduced["options"]:
+            reduced["options"] = {k: v for k, v in reduced["options"].items() if k != "start_page"}
+        return digest([reduced, source_digest])
+    if role is not None and role not in ("fields", "reasoning"):
+        raise ValueError("unsupported_reader")
+    reduced = {k: v for k, v in inputs.items() if k not in _V3_EXCLUDED_BINDING_KEYS}
+    if isinstance(reduced.get("options"), dict) and "start_page" in reduced["options"]:
+        reduced["options"] = {k: v for k, v in reduced["options"].items() if k != "start_page"}
+    raw_fields = inputs.get("target")
+    if not isinstance(raw_fields, dict):
+        raise ValueError("invalid_budget")
+    fields_norm = _normalize_binding_target(
+        raw_fields,
+        fallback_model=inputs.get("model"),
+        fallback_context=inputs.get("contextTokens"),
+        fallback_max=inputs.get("maxTokens"),
+    )
+    raw_reasoning = inputs.get("reasoningTarget")
+    if raw_reasoning is None:
+        reasoning_norm = fields_norm
+    elif isinstance(raw_reasoning, dict):
+        reasoning_norm = _normalize_binding_target(raw_reasoning)
+    else:
+        raise ValueError("invalid_budget")
+    if role == "fields":
+        return digest([reduced, source_digest, {"role": "fields", "target": fields_norm}])
+    if role == "reasoning":
+        return digest([reduced, source_digest, {"role": "reasoning", "target": reasoning_norm}])
+    return digest([reduced, source_digest, {"fields": fields_norm, "reasoning": reasoning_norm}])
+
+
+def _is_local_codex_target(target_variant: dict) -> bool:
+    """Whether `target_variant` identifies the local Codex CLI destination."""
+    if target_variant.get("provider") not in ("codex-cli", "codex"):
+        return False
+    base_url = target_variant.get("baseUrl")
+    return base_url is None or base_url == "" or base_url == "codex://local"
+
+
+def _legacy_codex_target_variants(target_variant: dict) -> list[dict]:
+    """Generate verified legacy `provider: 'codex'` target variants for the local Codex destination."""
+    if not _is_local_codex_target(target_variant):
+        return []
+    without_base_url = {k: v for k, v in target_variant.items() if k != "baseUrl"}
+    candidates = (
+        {**target_variant, "provider": "codex"},
+        {**without_base_url, "provider": "codex", "baseUrl": "codex://local"},
+        {**without_base_url, "provider": "codex"},
+        {**without_base_url, "provider": "codex", "baseUrl": ""},
+        {**without_base_url, "provider": "codex", "baseUrl": None},
+    )
+    variants: list[dict] = []
+    for candidate in candidates:
+        if candidate != target_variant and candidate not in variants:
+            variants.append(candidate)
+    return variants
+
+
+def _legacy_v2_replay_bindings(inputs: dict, source_digest: str, role: str) -> tuple[str, ...]:
+    """Compute verified legacy v2 binding digest(s) that a single-target v2 job for `role` would have produced."""
+    version = inputs.get("replayKeyVersion")
+    if type(version) is not int or version != 3:
+        return ()
+    if role not in ("fields", "reasoning"):
+        raise ValueError("unsupported_reader")
+    raw_fields = inputs.get("target")
+    if not isinstance(raw_fields, dict):
+        raise ValueError("invalid_budget")
+    fields_spec = _resolve_target_spec(
+        raw_fields,
+        fallback_model=inputs.get("model"),
+        fallback_context=inputs.get("contextTokens"),
+        fallback_max=inputs.get("maxTokens"),
+    )
+    fields_norm = _normalize_binding_target(
+        raw_fields,
+        fallback_model=fields_spec["model"],
+        fallback_context=fields_spec["contextTokens"],
+        fallback_max=fields_spec["maxTokens"],
+    )
+    raw_reasoning = inputs.get("reasoningTarget")
+    if role == "fields" or raw_reasoning is None:
+        raw_target = raw_fields
+        spec = fields_spec
+        norm_target = fields_norm
+    elif isinstance(raw_reasoning, dict):
+        raw_target = raw_reasoning
+        spec = _resolve_target_spec(raw_reasoning)
+        norm_target = _normalize_binding_target(raw_reasoning)
+    else:
+        raise ValueError("invalid_budget")
+
+    base_reduced = {k: v for k, v in inputs.items() if k not in _V3_EXCLUDED_BINDING_KEYS}
+    if isinstance(base_reduced.get("options"), dict) and "start_page" in base_reduced["options"]:
+        base_reduced["options"] = {k: v for k, v in base_reduced["options"].items() if k != "start_page"}
+    base_reduced["replayKeyVersion"] = 2
+
+    base_variants: list[dict] = [dict(raw_target)]
+    if norm_target not in base_variants:
+        base_variants.append(norm_target)
+    if role == "reasoning" and raw_reasoning is not None and norm_target == fields_norm:
+        raw_fields_copy = dict(raw_fields)
+        if raw_fields_copy not in base_variants:
+            base_variants.append(raw_fields_copy)
+
+    target_variants: list[dict] = list(base_variants)
+    for variant in base_variants:
+        for legacy_variant in _legacy_codex_target_variants(variant):
+            if legacy_variant not in target_variants:
+                target_variants.append(legacy_variant)
+
+    prefer_top_budget = "maxTokens" in inputs or "contextTokens" in inputs
+    bindings: list[str] = []
+    for target_variant in target_variants:
+        # Canonical v2 shape produced by `reader.py __main__` (which copies target's
+        # `maxTokens`/`contextTokens` to top-level `inputs`) and direct fixtures with top-level budget.
+        with_top = {
+            **base_reduced,
+            "target": target_variant,
+            "model": spec["model"],
+            "maxTokens": spec["maxTokens"],
+            "contextTokens": spec["contextTokens"],
+        }
+        d_with_top = digest([with_top, source_digest])
+        # Direct `step()` legacy v2 shape without top-level `maxTokens`/`contextTokens`, allowed only
+        # when `target_variant` itself binds `model`, `maxTokens`, and `contextTokens`.
+        d_without_top: str | None = None
+        if (
+            "model" in target_variant
+            and "maxTokens" in target_variant
+            and "contextTokens" in target_variant
+        ):
+            without_top = {
+                **base_reduced,
+                "target": target_variant,
+                "model": spec["model"],
+            }
+            d_without_top = digest([without_top, source_digest])
+        ordered = (d_with_top, d_without_top) if prefer_top_budget else (d_without_top, d_with_top)
+        for candidate in ordered:
+            if candidate is not None and candidate not in bindings:
+                bindings.append(candidate)
+    return tuple(bindings)
+
+
 class Publication:
     """The native retained producer writes into this round, never into the desktop archive."""
 
-    def __init__(self, inputs):
+    def __init__(self, inputs, *, effective_options=None, pdf=None, passages=None, place_cache=None,
+                 adopted_snapshot=None, reprocess_value_ids=()):
         self.attempt = inputs["selectionId"]
+        self._source_revision = inputs["sourceRevisionId"]
+        self.pdf = pdf
+        self.passages = passages
+        self.place_cache = place_cache if place_cache is not None else {}
+        self.historical = _build_historical(adopted_snapshot, reprocess_value_ids)
+        self.records_final = False
+        self.planned_units: list[dict] | None = None
         self.state = {
             "source": {"sourceRevisionId": inputs["sourceRevisionId"], "generation": inputs["generation"]},
             "selection": {"id": self.attempt, "schemaTree": inputs["schema"],
                           "schemaRevisionId": inputs["schemaRevisionId"]},
+            "effective": {"options": effective_options if effective_options is not None else (inputs.get("options") or {})},
             "generation": 1,
         }
-        self.values = {}
+        hist_snapshot = self.historical.get("snapshot")
+        self._adopted_values = (
+            {v["id"]: deepcopy(v) for v in hist_snapshot["values"]} if hist_snapshot else {}
+        )
+        self.values = deepcopy(self._adopted_values)
+        hist_cov = hist_snapshot.get("coverage", {}) if hist_snapshot else {}
         self.coverage = {
             "sourceGeneration": inputs["generation"], "recordScope": inputs["schema"]["recordScope"],
-            "completedScopes": {}, "completedDocumentFields": {}, "incompletePages": inputs["incompletePages"],
+            "completedScopes": deepcopy(hist_cov.get("completedScopes") or {}),
+            "completedDocumentFields": deepcopy(hist_cov.get("completedDocumentFields") or {}),
+            "incompletePages": inputs["incompletePages"],
         }
+        if hist_cov.get("historicalProposals"):
+            self.coverage["historicalProposals"] = deepcopy(hist_cov["historicalProposals"])
+        adopted_scopes = (
+            adopted_snapshot.get("recordScopes")
+            if isinstance(adopted_snapshot, dict) and isinstance(adopted_snapshot.get("recordScopes"), dict)
+            else {}
+        )
+        self._adopted_gap_scopes: dict[str, object] = {
+            str(k): deepcopy(v) for k, v in adopted_scopes.items() if v is not None
+        }
+        self._retained_by_rid: dict[str, tuple[int, object]] = {}
+        self._retained_record_scopes: dict[str, object] = {}
+        if hist_snapshot and inputs["schema"].get("recordScope") == "records":
+            hist_ords = retained.historical_catalog_ordinals(hist_snapshot)
+            hist_scopes = retained.historical_catalog_scopes(self._source_revision, hist_snapshot)
+            adopted_by_rid = {
+                retained.record_identity(self._source_revision, sc): sc
+                for sc in adopted_scopes.values()
+                if sc is not None
+            }
+            for rid, ordinal in hist_ords.items():
+                scope = hist_scopes.get(rid)
+                if scope is None:
+                    scope = adopted_by_rid.get(rid)
+                if scope is not None:
+                    copied = deepcopy(scope)
+                    self._retained_by_rid[rid] = (ordinal, copied)
+                    self._retained_record_scopes[str(ordinal)] = copied
+        self.display_record_scopes: dict[str, object] = deepcopy(self._retained_record_scopes)
+        if self.display_record_scopes:
+            self.state["recordScopes"] = deepcopy(self.display_record_scopes)
+
+    def reconcile_catalog_display_units(self, scopes: list) -> list[tuple[int, object, int | None]]:
+        """Reconcile current-attempt Catalog entry scopes against retained historical records
+        without overwriting any retained record's ordinal, scope, or recordId."""
+        hist_snapshot = self.historical.get("snapshot")
+        by_rid: dict[str, tuple[int, object, int | None]] = {
+            rid: (ordinal, deepcopy(scope), None)
+            for rid, (ordinal, scope) in self._retained_by_rid.items()
+        }
+        targets = (
+            retained.allocate_catalog_ordinals(self._source_revision, scopes, hist_snapshot)
+            if hist_snapshot
+            else list(range(len(scopes)))
+        )
+        for idx, (target, scope) in enumerate(zip(targets, scopes, strict=True)):
+            rid = retained.record_identity(self._source_revision, scope)
+            entry_ord = idx if idx != target else None
+            by_rid[rid] = (target, scope, entry_ord)
+        return sorted(by_rid.values(), key=lambda item: item[0])
+
+    def _planned_from_units(self, units: list[dict]) -> list[dict]:
+        planned = [
+            {
+                "ordinal": u["ordinal"],
+                "scope": u["scope"],
+                **({"entryOrdinal": u["entryOrdinal"]} if "entryOrdinal" in u else {}),
+            }
+            for u in units
+        ]
+        present = {str(u["ordinal"]) for u in planned}
+        for ord_str, retained_scope in self._retained_record_scopes.items():
+            if ord_str not in present and ord_str.isdigit():
+                planned.append({"ordinal": int(ord_str), "scope": deepcopy(retained_scope)})
+        planned.sort(key=lambda u: u["ordinal"])
+        return planned
+
+    def _place_unplaced(self, values: list[dict]) -> None:
+        if self.pdf is None or not self.passages or not values:
+            return
+        to_place: list[tuple[tuple, dict]] = []
+        for value in values:
+            for entry in value.get("evidence", ()):
+                producer = entry.get("producer")
+                if not isinstance(producer, dict):
+                    continue
+                if "value_boxes_pt" in producer or "alternative_boxes_pt" in producer:
+                    continue
+                key = _link_place_key(producer)
+                if key is None:
+                    continue
+                cloned = dict(producer)
+                entry["producer"] = cloned
+                if key in self.place_cache:
+                    boxes, alt_boxes = self.place_cache[key]
+                    if boxes is not None:
+                        cloned["value_boxes_pt"] = deepcopy(boxes)
+                    if alt_boxes is not None:
+                        cloned["alternative_boxes_pt"] = deepcopy(alt_boxes)
+                else:
+                    to_place.append((key, cloned))
+        if not to_place:
+            return
+        by_key: dict[tuple, list[dict]] = {}
+        representatives: list[tuple[tuple, dict]] = []
+        for key, producer in to_place:
+            if key not in by_key:
+                by_key[key] = [producer]
+                representatives.append((key, producer))
+            else:
+                by_key[key].append(producer)
+        from kei_exp.kie.extract.value_mark import place_links
+        place_links([rep for _, rep in representatives], self.passages, self.pdf)
+        for key, rep in representatives:
+            boxes = rep.get("value_boxes_pt")
+            alt_boxes = rep.get("alternative_boxes_pt")
+            self.place_cache[key] = (
+                deepcopy(boxes) if boxes is not None else None,
+                deepcopy(alt_boxes) if alt_boxes is not None else None,
+            )
+            for peer in by_key[key][1:]:
+                if boxes is not None:
+                    peer["value_boxes_pt"] = deepcopy(boxes)
+                if alt_boxes is not None:
+                    peer["alternative_boxes_pt"] = deepcopy(alt_boxes)
 
     def call(self, operation, *args):
         if operation == "historical_coverage":
-            return {}
+            return self.historical
         if operation == "read_latest_snapshot":
             return {"values": list(self.values.values()), "coverage": self.coverage}
         if operation == "stage_review_tokens":
             return None
         if operation == "publish_plan":
-            units = args[-1]["units"]
-            if units and self.coverage["recordScope"] == "records":
-                self.state["recordScopes"] = {str(u["ordinal"]): u["scope"] for u in units}
-            return units
+            stage = args[1] if len(args) >= 3 else ""
+            manifest = args[-1]
+            units = manifest.get("units", [])
+            if self.coverage["recordScope"] == "records":
+                if stage == "unified-records":
+                    self.records_final = True
+                    planned = self._planned_from_units(units)
+                    self.planned_units = planned
+                    self.display_record_scopes = {str(u["ordinal"]): u["scope"] for u in planned}
+                    self.state["recordScopes"] = dict(self.display_record_scopes)
+                elif isinstance(stage, str) and stage.startswith("unified-prefix:"):
+                    planned = self._planned_from_units(units)
+                    if not self.records_final:
+                        self.planned_units = planned
+                    self.display_record_scopes = {str(u["ordinal"]): u["scope"] for u in planned}
+                    if planned:
+                        self.state["recordScopes"] = dict(self.display_record_scopes)
+                elif units:
+                    planned = self._planned_from_units(units)
+                    self.display_record_scopes = {str(u["ordinal"]): u["scope"] for u in planned}
+                    self.state["recordScopes"] = dict(self.display_record_scopes)
+            return {"digest": digest(manifest), "units": units}
         if operation != "publish_snapshot":
             raise ValueError("unexpected_publication")
         _, _, values, coverage = args
+        self._place_unplaced(values)
         if "finalizedAttempt" in coverage:
-            self.values.clear()
+            self.values = deepcopy(self._adopted_values)
         for value in values:
             self.values[value["id"]] = value
         for key in ("completedScopes", "completedDocumentFields"):
-            self.coverage[key].update(coverage[key])
+            self.coverage[key].update(coverage.get(key, {}))
+        if coverage.get("historicalProposals"):
+            self.coverage.setdefault("historicalProposals", {}).update(coverage["historicalProposals"])
 
-    def snapshot(self, result):
+    def snapshot(self, result, *, planner_scopes=None):
         complete = result is not None and retained.processing_complete(result) and not self.coverage["incompletePages"]
         if result is not None:
+            if planner_scopes is not None and self.coverage["recordScope"] == "records":
+                self.state["recordScopes"] = {str(k): v for k, v in planner_scopes.items()}
             retained.publish_final(self, result)
             self.coverage["diagnostics"] = {k: result[k] for k in ("strategy", "issues", "proposed") if k in result}
         self.coverage.update(processingComplete=complete, incomplete=not complete)
         values = list(self.values.values())
-        scopes = self.state.get("recordScopes", {})
-        if self.coverage["recordScope"] == "document" and (values or result is not None):
-            scopes = {"0": "document"}
-        records = [{} for _ in scopes]
+        if self.coverage["recordScope"] == "document":
+            scopes = {"0": "document"} if (values or result is not None) else {}
+        else:
+            scopes = dict(self.display_record_scopes)
+            max_value_index = max(
+                (
+                    value["path"][1]
+                    for value in values
+                    if value.get("lineage") != ["native-empty-reconciled"]
+                    and not value["node"].get("valueSource")
+                    and isinstance(value.get("path"), list)
+                    and len(value["path"]) >= 2
+                    and isinstance(value["path"][1], int)
+                ),
+                default=-1,
+            )
+            for idx in range(max_value_index):
+                key = str(idx)
+                if key not in scopes and key in self._adopted_gap_scopes:
+                    scopes[key] = deepcopy(self._adopted_gap_scopes[key])
+        max_index = max(
+            [int(k) for k in scopes if str(k).isdigit()]
+            + [
+                value["path"][1]
+                for value in values
+                if value.get("lineage") != ["native-empty-reconciled"]
+                and not value["node"].get("valueSource")
+                and isinstance(value.get("path"), list)
+                and len(value["path"]) >= 2
+                and isinstance(value["path"][1], int)
+            ],
+            default=-1,
+        )
+        record_count = max(len(scopes), max_index + 1) if max_index >= 0 else len(scopes)
+        records = [{} for _ in range(record_count)]
         for value in values:
-            _, index, name = value["path"]
-            targets = records if value["node"].get("valueSource") else [records[index]]
+            if value.get("lineage") == ["native-empty-reconciled"]:
+                continue
+            path = value.get("path")
+            if not isinstance(path, list) or len(path) < 3:
+                continue
+            _, index, name = path[0], path[1], path[2]
+            if value["node"].get("valueSource"):
+                targets = records
+            elif isinstance(index, int) and 0 <= index < len(records):
+                targets = [records[index]]
+            else:
+                continue
             for record in targets:
                 record[name] = value["modelValue"]
         return {"values": values, "records": records, "recordScopes": scopes, "coverage": self.coverage}
 
 
 class Replay(CapturePlanner):
-    def __init__(self, inputs, source_digest, answered):
-        super().__init__(Publication(inputs))
-        self.binding = digest([inputs, source_digest])
+    def __init__(self, inputs, source_digest, answered, *, effective_options=None, pdf=None, passages=None,
+                 place_cache=None, adopted_snapshot=None, reprocess_value_ids=(), prior_answers=None,
+                 post_adoption_answers=None, guidance=(), unit_cache=None):
+        super().__init__(Publication(
+            inputs,
+            effective_options=effective_options,
+            pdf=pdf,
+            passages=passages,
+            place_cache=place_cache,
+            adopted_snapshot=adopted_snapshot,
+            reprocess_value_ids=reprocess_value_ids,
+        ))
+        fields_spec, reasoning_spec, is_dual_target = _resolve_role_targets(inputs)
+        self.fields_target = fields_spec
+        self.reasoning_target = reasoning_spec
+        self.dual_target = is_dual_target
+        self.binding = _replay_binding(inputs, source_digest)
+        self.bindings = {
+            "fields": _replay_binding(inputs, source_digest, role="fields"),
+            "reasoning": _replay_binding(inputs, source_digest, role="reasoning"),
+        }
+        if inputs.get("replayKeyVersion") == 3:
+            self._legacy_v2_alias_bindings = {
+                "fields": _legacy_v2_replay_bindings(inputs, source_digest, "fields"),
+                "reasoning": _legacy_v2_replay_bindings(inputs, source_digest, "reasoning"),
+            }
+            self.legacy_v2_bindings = {
+                "fields": self._legacy_v2_alias_bindings["fields"][0],
+                "reasoning": self._legacy_v2_alias_bindings["reasoning"][0],
+            }
+        else:
+            self._legacy_v2_alias_bindings = {"fields": (), "reasoning": ()}
+            self.legacy_v2_bindings = {}
         self.answered = answered
+        # Never reuse truncated (`finish: "length"`) replies from prior selections:
+        # unrecovered truncation eviction only clears the current selection's `answered` map.
+        self.prior_answers = (
+            {
+                k: v
+                for k, v in prior_answers.items()
+                if not (isinstance(v, dict) and v.get("finish") == "length")
+            }
+            if isinstance(prior_answers, dict)
+            else {}
+        )
+        self.post_adoption_answers = (
+            {
+                k: v
+                for k, v in post_adoption_answers.items()
+                if not (isinstance(v, dict) and v.get("finish") == "length")
+            }
+            if isinstance(post_adoption_answers, dict)
+            else {}
+        )
+        self.guidance = _normalize_guidance(guidance)
+        self.guidance_digest = digest(self.guidance)
+        self.unit_cache = unit_cache if unit_cache is not None else {}
         self.rejected = set()
         self.truncated = []
-        self.budget = (CodexCounter(inputs["model"], inputs["contextTokens"])
-                       if inputs["target"]["provider"] == "codex-cli" else
-                       Budget("desktop-json-bytes-v1", inputs["model"], inputs["contextTokens"]))
+        self.reading_records: set[int] = set()
+        self.pending_records: dict[str, int] = {}
+        self._init_reprocess_tracking(inputs, adopted_snapshot, reprocess_value_ids)
+        fields_budget = _make_budget(fields_spec)
+        reasoning_budget = _make_budget(reasoning_spec) if is_dual_target else fields_budget
+        self.budget = fields_budget
+        self.budgets = {"fields": fields_budget, "reasoning": reasoning_budget}
+
+    def _init_reprocess_tracking(self, inputs: dict, adopted_snapshot, reprocess_value_ids) -> None:
+        self._record_scope = inputs["schema"]["recordScope"]
+        self._source_revision = inputs["sourceRevisionId"]
+        self._reprocess_ids = {str(vid) for vid in (reprocess_value_ids or ()) if vid is not None}
+        self._reprocess_unknown = False
+        self._reprocess_document_fields = False
+        self._reprocess_article_root = False
+        self._reprocessed_article_field_ids: set[str] = set()
+        self._reprocessed_catalog_rids: set[str] = set()
+        self._reprocessed_scope_hashes: set[str] = set()
+        self._reprocessed_primaries: list[list[dict]] = []
+
+        if not self._reprocess_ids:
+            return
+        hist_snapshot = self.historical.get("snapshot")
+        if not isinstance(hist_snapshot, dict):
+            self._reprocess_unknown = True
+            return
+
+        doc_fields_rid = retained.record_identity(self._source_revision, "document-fields")
+        doc_root_rid = retained.record_identity(self._source_revision, "document")
+        values_by_id = {
+            v["id"]: v
+            for v in (hist_snapshot.get("values") or ())
+            if isinstance(v, dict) and isinstance(v.get("id"), str)
+        }
+        for vid in self._reprocess_ids:
+            val = values_by_id.get(vid)
+            if val is None:
+                self._reprocess_unknown = True
+                continue
+            rid = val.get("recordId")
+            if rid == doc_fields_rid:
+                self._reprocess_document_fields = True
+            elif rid == doc_root_rid:
+                self._reprocess_article_root = True
+                if isinstance(val.get("fieldId"), str):
+                    self._reprocessed_article_field_ids.add(val["fieldId"])
+            elif isinstance(rid, str):
+                self._reprocessed_catalog_rids.add(rid)
+            else:
+                self._reprocess_unknown = True
+
+        if not self._reprocessed_catalog_rids:
+            return
+
+        resolved_rids: set[str] = set()
+
+        def _record_scope(sc, primary=None) -> None:
+            if sc is None:
+                return
+            self._reprocessed_scope_hashes.add(digest(sc)[:16])
+            prim = primary if primary else retained._scope_primary_ranges(sc)
+            if prim:
+                self._reprocessed_scope_hashes.add(digest(prim)[:16])
+                self._reprocessed_primaries.append(prim)
+
+        completed_scopes = (hist_snapshot.get("coverage") or {}).get("completedScopes") or {}
+        if isinstance(completed_scopes, dict):
+            for completed in completed_scopes.values():
+                if not isinstance(completed, dict):
+                    continue
+                primary = completed.get("primary") or []
+                member_scopes = list(completed.get("scopes") or ())
+                if "scope" in completed and completed["scope"] not in member_scopes:
+                    member_scopes.append(completed["scope"])
+                matched = False
+                for sc in member_scopes:
+                    rid = retained.record_identity(self._source_revision, sc)
+                    if rid in self._reprocessed_catalog_rids:
+                        resolved_rids.add(rid)
+                        _record_scope(sc, primary)
+                        matched = True
+                if matched:
+                    if "scope" in completed:
+                        _record_scope(completed["scope"], primary)
+                    if primary:
+                        self._reprocessed_scope_hashes.add(digest(primary)[:16])
+                        self._reprocessed_primaries.append(primary)
+
+        if isinstance(adopted_snapshot, dict):
+            raw_record_scopes = adopted_snapshot.get("recordScopes") or {}
+            if isinstance(raw_record_scopes, dict):
+                for sc in raw_record_scopes.values():
+                    rid = retained.record_identity(self._source_revision, sc)
+                    if rid in self._reprocessed_catalog_rids:
+                        resolved_rids.add(rid)
+                        _record_scope(sc)
+
+        if not self._reprocessed_catalog_rids.issubset(resolved_rids):
+            self._reprocess_unknown = True
+
+    def _scope_is_reprocessed(self, scope) -> bool:
+        if scope is None:
+            return False
+        if retained.record_identity(self._source_revision, scope) in self._reprocessed_catalog_rids:
+            return True
+        if digest(scope)[:16] in self._reprocessed_scope_hashes:
+            return True
+        if self._reprocessed_primaries:
+            prim = retained._scope_primary_ranges(scope)
+            if prim and any(retained._ranges_overlap(prim, target) for target in self._reprocessed_primaries):
+                return True
+        return False
+
+    def _bypasses_prior_answers(self, *, stage: str, record, unit) -> bool:
+        """Whether a call targets an explicitly reprocessed scope/value and must bypass prior_answers."""
+        if not self._reprocess_ids:
+            return False
+        if stage == "discovery":
+            return False
+        if stage == "document":
+            return self._reprocess_document_fields or self._reprocess_unknown
+        if self._reprocess_unknown:
+            return True
+        if self._record_scope == "document":
+            if not self._reprocess_article_root:
+                return False
+            if isinstance(unit, str) and unit.startswith("premises:"):
+                return unit[len("premises:"):] in self._reprocessed_article_field_ids
+            return True
+        if not self._reprocessed_catalog_rids:
+            return False
+        if isinstance(unit, str):
+            if "#" in unit and unit.rsplit("#", 1)[1] in self._reprocessed_scope_hashes:
+                return True
+            if unit.startswith("heading:"):
+                if not self.scopes:
+                    return True
+                return any(
+                    (type(record) is not int or idx >= record) and self._scope_is_reprocessed(sc)
+                    for idx, sc in self.scopes.items()
+                )
+        if type(record) is int and record in self.scopes and self._scope_is_reprocessed(self.scopes[record]):
+            return True
+        return False
+
+    def plan_records(self, stage, scopes, *, partial=False, display_units=None):
+        if display_units is None and self._record_scope == "records" and self.historical.get("snapshot"):
+            display_units = self.lease.reconcile_catalog_display_units(scopes)
+        return super().plan_records(stage, scopes, partial=partial, display_units=display_units)
+
+    def _lookup_answer_map(
+        self,
+        answer_map: dict,
+        stage_role: str,
+        unit_key: str,
+        unit_id,
+        source_only: bool,
+        base_request: dict,
+    ):
+        """Look up a non-truncated reply in `answer_map` under primary v3/v2/v1 key first, then verified legacy v2 aliases."""
+        if not answer_map:
+            return None
+        reply = answer_map.get(unit_key)
+        if reply is not None and not (isinstance(reply, dict) and reply.get("finish") == "length"):
+            return reply
+        for alias_binding in self._legacy_v2_alias_bindings.get(stage_role, ()):
+            alias_key = digest([alias_binding, unit_id, source_only, base_request])
+            if alias_key == unit_key:
+                continue
+            alias_reply = answer_map.get(alias_key)
+            if alias_reply is not None and not (isinstance(alias_reply, dict) and alias_reply.get("finish") == "length"):
+                return alias_reply
+        return None
+
+    def _lookup_prior_answer(
+        self,
+        stage_role: str,
+        unit_key: str,
+        unit_id,
+        source_only: bool,
+        base_request: dict,
+        *,
+        bypass_pre_adoption: bool = False,
+    ):
+        """Look up a non-truncated reply from post-adoption answers first (never bypassed), then pre-adoption prior answers."""
+        post_reply = self._lookup_answer_map(
+            self.post_adoption_answers, stage_role, unit_key, unit_id, source_only, base_request,
+        )
+        if post_reply is not None:
+            return post_reply
+        if bypass_pre_adoption:
+            return None
+        return self._lookup_answer_map(
+            self.prior_answers, stage_role, unit_key, unit_id, source_only, base_request,
+        )
 
     def complete(self, chat, *, stage, record, system, user, schema, max_tokens=None, counter=None,
                  minimum_reply_tokens=None, unit=None, page=None, source_only=False):
-        counter = counter or self.budget
-        counted = counter.request_tokens(system, user, schema)
-        available = counter.context_tokens - counted
+        if stage not in ROLE:
+            raise ValueError(f"stage {stage!r} has no role")
+        stage_role = ROLE[stage]
+        emitted_role = stage_role if self.dual_target else "fields"
+        counter = counter or self.budgets[stage_role]
+        base_counted = counter.request_tokens(system, user, schema)
+        base_available = counter.context_tokens - base_counted
         limit = min(chat.max_tokens, max_tokens or chat.max_tokens)
-        if available < min(limit, minimum_reply_tokens or limit):
+        min_reply = min(limit, minimum_reply_tokens or limit)
+        if base_available < min_reply:
             raise ValueError("context_exceeded")
-        request = {"stage": stage, "system": system, "user": user, "schema": schema, "max_tokens": min(limit, available)}
-        key = digest([self.binding, record if unit is None else unit, source_only, request])
-        if key in self.answered:
-            reply = self.answered[key]
+        base_request = {
+            "stage": stage,
+            "system": system,
+            "user": user,
+            "schema": schema,
+            "max_tokens": min(limit, base_available),
+        }
+        # Two-level unit -> finalized-request caching (`durable.py:279`):
+        # unit_key identifies the unit BEFORE adding guidance, so later corrections never
+        # invalidate already-answered calls.
+        unit_id = record if unit is None else unit
+        unit_key = digest([self.bindings[stage_role], unit_id, source_only, base_request])
+        cached = self.unit_cache.get(unit_key)
+        has_reply = False
+        reply = None
+        if unit_key in self.answered:
+            reply = self.answered[unit_key]
+            has_reply = True
+        else:
+            prior_reply = self._lookup_prior_answer(
+                stage_role,
+                unit_key,
+                unit_id,
+                source_only,
+                base_request,
+                bypass_pre_adoption=self._bypasses_prior_answers(stage=stage, record=record, unit=unit),
+            )
+            if prior_reply is not None:
+                reply = prior_reply
+                has_reply = True
+        if has_reply:
+            counted = cached["counted"] if cached is not None else base_counted
+            max_out = cached["request"]["max_tokens"] if cached is not None else base_request["max_tokens"]
+            guided_replay = cached is not None or (
+                bool(self.guidance) and stage != "discovery" and not source_only
+            )
             try:
                 if not isinstance(reply, dict):
                     raise TypeError()
                 used, sent = reply["inputTokens"], reply["outputTokens"]
-                if (type(used) is not int or not 0 <= used <= counter.context_tokens - request["max_tokens"]
-                        or type(sent) is not int or not 0 <= sent <= request["max_tokens"]):
+                if type(used) is not int or type(sent) is not int or used < 0 or sent < 0:
                     raise ValueError()
+                if cached is not None or not guided_replay:
+                    if used > counter.context_tokens - max_out or sent > max_out:
+                        raise ValueError()
+                else:
+                    if sent > max_out or used + sent > counter.context_tokens:
+                        raise ValueError()
+                    max_out = min(max_out, counter.context_tokens - used)
                 finish = reply.get("finish")
                 if finish == "length":
                     if reply.get("text") != "":
                         raise ValueError()
-                    sig = (stage, record, used, sent, counted, counter.context_tokens, request["max_tokens"])
-                    self.truncated.append((key, sig))
+                    sig = (stage, record, used, sent, counted, counter.context_tokens, max_out)
+                    self.truncated.append((unit_key, sig))
                     return None, [Call(stage, record, used, sent, 0, "length", False, TRUNCATED_REPLY,
-                                       counted, counter.context_tokens, request["max_tokens"])]
+                                       counted, counter.context_tokens, max_out)]
                 if finish is not None:
                     raise ValueError()
                 parsed = llm.parse_json(reply["text"])
@@ -133,26 +949,168 @@ class Replay(CapturePlanner):
                     raise ValueError()
             except (KeyError, TypeError, ValueError, RecursionError):
                 # Leave this call pending so the native reader can still publish its peers.
-                self.rejected.add(key)
+                self.rejected.add(unit_key)
             else:
                 return parsed, [Call(stage, record, used, sent, 0, "stop", True, None, counted, counter.context_tokens,
-                                     request["max_tokens"])]
-        self.pending[key] = {"key": key, **request}
+                                     max_out)]
+
+        use_guidance = stage != "discovery" and not source_only
+        cache_guidance = self.guidance_digest if use_guidance else None
+        if cached is not None and cached.get("guidance") == cache_guidance and "promptDigest" in cached:
+            final_request = cached["request"]
+            final_counted = cached["counted"]
+            prompt_digest = cached["promptDigest"]
+            examples = cached.get("examples", [])
+            omissions = (
+                cached.get("omissions", [])
+                if use_guidance
+                else [{"id": revision["id"], "reason": "stage"} for revision in self.guidance]
+            )
+        elif use_guidance and self.guidance:
+            examples, omissions = self._feedback(self.guidance, system, user, schema, min_reply, counter)
+            if examples:
+                guided_system = system + self._guidance(examples)
+                final_counted = counter.request_tokens(guided_system, user, schema)
+                final_available = counter.context_tokens - final_counted
+                final_request = {
+                    "stage": stage,
+                    "system": guided_system,
+                    "user": user,
+                    "schema": schema,
+                    "max_tokens": min(limit, final_available),
+                }
+            else:
+                final_counted = base_counted
+                final_request = base_request
+            prompt_digest = digest({
+                "system": final_request["system"],
+                "user": final_request["user"],
+                "schema": final_request["schema"],
+                "max_tokens": final_request["max_tokens"],
+            })
+            self.unit_cache[unit_key] = {
+                "request": final_request,
+                "counted": final_counted,
+                "guidance": cache_guidance,
+                "promptDigest": prompt_digest,
+                "examples": examples,
+                "omissions": omissions,
+            }
+        else:
+            final_request = base_request
+            final_counted = base_counted
+            examples = []
+            omissions = (
+                [{"id": revision["id"], "reason": "stage"} for revision in self.guidance]
+                if not use_guidance and self.guidance
+                else []
+            )
+            prompt_digest = digest({
+                "system": final_request["system"],
+                "user": final_request["user"],
+                "schema": final_request["schema"],
+                "max_tokens": final_request["max_tokens"],
+            })
+            self.unit_cache[unit_key] = {
+                "request": final_request,
+                "counted": final_counted,
+                "guidance": cache_guidance,
+                "promptDigest": prompt_digest,
+                "examples": examples,
+                "omissions": omissions,
+            }
+
+        pending_entry = {
+            "key": unit_key,
+            "role": emitted_role,
+            "promptDigest": prompt_digest,
+            **final_request,
+            "guidanceExamples": examples,
+            "guidanceOmissions": omissions,
+            "budget": {
+                "counted": final_counted,
+                "context": counter.context_tokens,
+                "reserve": final_request["max_tokens"],
+            },
+        }
+        if self._record_scope == "records" and stage not in ("discovery", "document") and type(record) is int and record >= 0:
+            pending_entry["entryOrdinal"] = record
+        self.pending[unit_key] = pending_entry
+        if type(record) is int and record >= 0:
+            self.pending_records[unit_key] = record
+            self.reading_records.add(record)
+        if stage == "discovery" and self.discovery is not None:
+            self.discovery["windows"][unit_key] = getattr(self._lines, "value", None)
         raise NeedsCall()
 
 
-def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None, fresh=()) -> dict:
-    limit, context = inputs["maxTokens"], inputs["contextTokens"]
-    if type(limit) is not int or type(context) is not int or not 0 < limit < context:
-        raise ValueError("invalid_budget")
-    request = ExtractRequest(schema=inputs["schema"], options=inputs["options"])
+def _effective_concurrency(inputs: dict) -> int:
+    if inputs.get("strategy") != "CATALOG":
+        return 1
+    raw = inputs.get("catalogConcurrency")
+    if raw is None or isinstance(raw, bool):
+        return 1
+    try:
+        return min(4, max(1, int(raw)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _parse_round_message(raw, pending_keys: set[str], current_guidance):
+    """Parse one interactive round message: either `{answered, guidance?}` or a raw `{key: reply}` map."""
+    if not isinstance(raw, dict):
+        raise ValueError("unexpected_reply")
+    if "answered" in raw:
+        if not set(raw.keys()) <= {"answered", "guidance"}:
+            raise ValueError("unexpected_reply")
+        replies = raw["answered"]
+        if not isinstance(replies, dict):
+            raise ValueError("unexpected_reply")
+        if "guidance" in raw:
+            if raw["guidance"] is not None and not isinstance(raw["guidance"], list):
+                raise ValueError("unexpected_reply")
+            next_guidance = raw["guidance"]
+        else:
+            next_guidance = current_guidance
+    else:
+        replies = raw
+        next_guidance = current_guidance
+    if not replies or not replies.keys() <= pending_keys:
+        raise ValueError("unexpected_reply")
+    return replies, next_guidance
+
+
+def _resolve_optional(explicit, inputs: dict, *keys, default=None):
+    if explicit is not None:
+        return explicit
+    for key in keys:
+        if key in inputs and inputs[key] is not None:
+            return inputs[key]
+    return default
+
+
+def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None, fresh=(), *,
+         adopted_snapshot=None, reprocess_value_ids=None, prior_answers=None, post_adoption_answers=None,
+         guidance=None, place_cache=None, unit_cache=None) -> dict:
+    fields_spec, reasoning_spec, is_dual_target = _resolve_role_targets(inputs)
+    effective_options = dict(inputs["options"])
+    if "start_page" not in effective_options and inputs.get("startPage") is not None:
+        start_page = inputs["startPage"]
+        if type(start_page) is not int or start_page < 1:
+            raise ValueError("invalid_budget")
+        effective_options["start_page"] = start_page
+    request = ExtractRequest(schema=inputs["schema"], options=effective_options)
     if not request.schema_.record_scope or request.options.strategy.upper() != inputs["strategy"]:
         raise ValueError("record_scope_mismatch")
     article, catalog = request.options.article, request.options.unified
-    if ((article and (not supports_source_batch(article) or article.reading != "source_spans"
-                      or article.document_overflow != "batches"
-                      or article.batches_version not in (None, 2)))
-            or (catalog and catalog.entry_version not in (12, 13))):
+    if article is not None:
+        # Keep omitted pins absent for replay. Only v2 source spans can opt into row blocks.
+        if (not supports_source_batch(article) or article.reading != "source_spans"
+                or article.document_overflow != "batches" or article.batches_version not in (None, 2)
+                or ("row_blocks" in article.model_fields_set
+                    and (article.row_blocks != "auto" or article.batches_version != 2))):
+            raise ValueError("unsupported_reader")
+    if catalog and catalog.entry_version not in (12, 13):
         raise ValueError("unsupported_reader")
     loaded = load_result(directory / "result", source_sha256=inputs["sourceSha256"])
     manifest = loaded.manifest
@@ -161,22 +1119,62 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
             or missing != inputs["incompletePages"] or any(type(n) is not int for n in inputs["incompletePages"])
             or len(loaded.pages) != manifest.page_count or (manifest.status == "success") != (not missing)):
         raise ValueError("stale_source")
-    replay = Replay(inputs, manifest.digest, answered)
-    evidence = replace(project(directory, loaded), source_name=inputs["sourceName"])
-    chat = Offline(url="", model=inputs["model"], max_tokens=limit)
-    router = Router(chat, chat, runtime=replay)
-    try:
-        result = dispatch(None, evidence, request, router,
-                          counter=dict.fromkeys(router.models, replay.budget))
-    except NeedsCall:
-        if not replay.pending:
-            raise ValueError("missing_call") from None
-        result = None
+
+    raw_adopted = _resolve_optional(adopted_snapshot, inputs, "adopted_snapshot", "adoptedSnapshot", "historicalSnapshot")
+    if not isinstance(raw_adopted, dict):
+        raw_adopted = None
+    raw_reprocess = _resolve_optional(reprocess_value_ids, inputs, "reprocess_value_ids", "reprocessValueIds", default=())
+    raw_prior = _resolve_optional(prior_answers, inputs, "prior_answers", "priorAnswers", default={})
+    raw_guidance = _resolve_optional(guidance, inputs, "guidance", default=())
+    prior_map = raw_prior if isinstance(raw_prior, dict) else {}
+    post_adoption_map = post_adoption_answers if isinstance(post_adoption_answers, dict) else {}
+
+    raw_evidence = replace(project(directory, loaded), source_name=inputs["sourceName"])
+    replay = Replay(
+        inputs,
+        manifest.digest,
+        answered,
+        effective_options=effective_options,
+        pdf=pdf,
+        passages=raw_evidence.passages,
+        place_cache=place_cache,
+        adopted_snapshot=raw_adopted,
+        reprocess_value_ids=raw_reprocess,
+        prior_answers=prior_map,
+        post_adoption_answers=post_adoption_map,
+        guidance=raw_guidance,
+        unit_cache=unit_cache,
+    )
+    evidence = replay.filter_evidence(raw_evidence)
+    fields_chat = Offline(url="", model=fields_spec["model"], max_tokens=fields_spec["maxTokens"])
+    if is_dual_target:
+        reasoning_chat = Offline(url="", model=reasoning_spec["model"], max_tokens=reasoning_spec["maxTokens"])
+        router = Router(fields_chat, reasoning_chat, runtime=replay)
+    else:
+        router = Router(fields_chat, fields_chat, runtime=replay)
+    counters = dict(replay.budgets)
+    if not evidence.passages and replay.historical.get("snapshot"):
+        outstanding_doc, _ = retained.document_inputs(router, request.schema_)
+        if not outstanding_doc.document_nodes and not retained.has_outstanding_filename_nodes(
+            router, request.schema_, evidence.source_name,
+        ):
+            result = {"records": [], "completeness": {"processing": True}}
+        else:
+            try:
+                result = dispatch(None, evidence, request, router, counter=counters)
+            except NeedsCall:
+                if not replay.pending:
+                    raise ValueError("missing_call") from None
+                result = None
+    else:
+        try:
+            result = dispatch(None, evidence, request, router, counter=counters)
+        except NeedsCall:
+            if not replay.pending:
+                raise ValueError("missing_call") from None
+            result = None
     if replay.rejected and (not replay.rejected.issubset(fresh) or len(replay.rejected) == len(fresh)):
         raise ValueError("invalid_answer")
-    if result is not None and pdf is not None:
-        from kei_exp.kie.extract.value_mark import place_links
-        place_links(result.get("evidence", []), evidence.passages, pdf)
     unrecovered = []
     if result is not None and not retained.processing_complete(result) and replay.truncated:
         seen_counts: dict[tuple, int] = {}
@@ -190,31 +1188,90 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
                        call.get("context_tokens"), call.get("max_output_tokens"))
                 recovered_counts[sig] = recovered_counts.get(sig, 0) + 1
         for key, sig in replay.truncated:
-            if recovered_counts.get(sig, 0) < seen_counts[sig] and key not in unrecovered:
+            if recovered_counts.get(sig, 0) < seen_counts[sig] and key in answered and key not in unrecovered:
                 unrecovered.append(key)
-    return {"pending": list(replay.pending.values()), "done": result is not None,
-            "rejected": sorted(replay.rejected),
-            "truncated": unrecovered,
-            "snapshot": replay.lease.snapshot(result)}
+    discovery = (
+        {"found": replay.discovery["found"]}
+        if result is None and replay.discovery is not None
+        else None
+    )
+    pending_list = list(replay.pending.values())
+    conc = _effective_concurrency(inputs)
+    reading = (
+        sorted({
+            replay.pending_records[p["key"]]
+            for p in pending_list[:conc]
+            if p["key"] in replay.pending_records
+        })
+        if result is None
+        else []
+    )
+    return {
+        "pending": pending_list,
+        "done": result is not None,
+        "rejected": sorted(replay.rejected),
+        "truncated": unrecovered,
+        "discovery": discovery,
+        "reading": reading,
+        "recordsFinal": bool(replay.lease.records_final or result is not None),
+        **({"plannedUnits": replay.lease.planned_units} if replay.lease.planned_units is not None else {}),
+        "snapshot": replay.lease.snapshot(result, planner_scopes=replay.scopes),
+    }
+
 
 if __name__ == "__main__":
     # One short-lived pipe per attempt. The caller owns all provider I/O and commits.
     try:
         job = json.loads(sys.stdin.buffer.readline())
         inputs = job["inputs"]
-        settings = inputs["target"]
-        inputs.update(maxTokens=settings["maxTokens"], contextTokens=settings["contextTokens"])
+        settings = inputs.get("target")
+        if isinstance(settings, dict) and "maxTokens" in settings and "contextTokens" in settings:
+            inputs.update(maxTokens=settings["maxTokens"], contextTokens=settings["contextTokens"])
         answers = job["answers"]
+        adopted_snapshot = (
+            job["adopted_snapshot"] if job.get("adopted_snapshot") is not None else job.get("adoptedSnapshot")
+        )
+        reprocess_value_ids = (
+            job["reprocess_value_ids"]
+            if job.get("reprocess_value_ids") is not None
+            else job.get("reprocessValueIds")
+        )
+        prior_answers = (
+            job["prior_answers"] if job.get("prior_answers") is not None else job.get("priorAnswers")
+        )
+        post_adoption_answers = (
+            job["post_adoption_answers"]
+            if job.get("post_adoption_answers") is not None
+            else job.get("postAdoptionAnswers")
+        )
+        guidance = job.get("guidance")
+        place_cache: dict = {}
+        unit_cache: dict = {}
         replies = {}
         while True:
-            state = step(inputs, Path(job["directory"]), answers, Path(job["pdf"]), replies)
+            state = step(
+                inputs,
+                Path(job["directory"]),
+                answers,
+                Path(job["pdf"]) if job.get("pdf") else None,
+                replies,
+                adopted_snapshot=adopted_snapshot,
+                reprocess_value_ids=reprocess_value_ids,
+                prior_answers=prior_answers,
+                post_adoption_answers=post_adoption_answers,
+                guidance=guidance,
+                place_cache=place_cache,
+                unit_cache=unit_cache,
+            )
             print(json.dumps(state, allow_nan=False, separators=(",", ":")), flush=True)
             line = sys.stdin.buffer.readline()
             if not line or state["done"]:
                 break
-            replies = json.loads(line)
-            if not replies or not replies.keys() <= {p["key"] for p in state["pending"]}:
-                raise ValueError("unexpected_reply")
+            replies, guidance = _parse_round_message(
+                json.loads(line),
+                {p["key"] for p in state["pending"]},
+                guidance,
+            )
             answers.update(replies)
     except Exception as error:
         allowed = {"invalid_answer", "invalid_budget", "context_exceeded", "stale_source"}

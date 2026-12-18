@@ -64,6 +64,8 @@ export function createSchemaSaveCoordinator(
   let timer: ReturnType<typeof setTimeout> | undefined
   let inFlight = false
   let inFlightPromise: Promise<void> | null = null
+  let editGen = 0
+  let acknowledgedGen = 0
   let state: SchemaSaveState = {
     status: 'saved',
     acknowledged: initial,
@@ -110,6 +112,7 @@ export function createSchemaSaveCoordinator(
           }
           const submitted = state.draft
           const submittedScope = state.recordScope
+          const submittedGen = editGen
           const expected = state.acknowledged.revisionNumber
           // Only a scope change names one; every other save inherits its head's.
           const scopeChange =
@@ -121,6 +124,7 @@ export function createSchemaSaveCoordinator(
             const acknowledged = scopeChange
               ? await save(expected, submitted, scopeChange)
               : await save(expected, submitted)
+            acknowledgedGen = submittedGen
             if (sameSchemaDefinition(state.draft, submitted) && state.recordScope === submittedScope) {
               publish({
                 status: 'saved',
@@ -173,14 +177,16 @@ export function createSchemaSaveCoordinator(
     get state() {
       return state
     },
-    edit(definition: SchemaDefinition) {
+    edit(definition: SchemaDefinition, recordScope?: RecordScope | null) {
+      editGen += 1
       if (state.status === 'conflict')
-        publish({ ...state, draft: definition })
+        publish({ ...state, draft: definition, ...(recordScope !== undefined ? { recordScope } : {}) })
       else {
         publish({
           ...state,
           status: inFlight ? 'saving' : 'dirty',
           draft: definition,
+          ...(recordScope !== undefined ? { recordScope } : {}),
         })
         schedule()
       }
@@ -191,6 +197,7 @@ export function createSchemaSaveCoordinator(
      * in the same revision; while another save is in flight, that save's acknowledgement re-saves with this scope.
      */
     setRecordScope(recordScope: RecordScope) {
+      editGen += 1
       if (state.status === 'conflict') publish({ ...state, recordScope })
       else {
         publish({
@@ -222,6 +229,7 @@ export function createSchemaSaveCoordinator(
     },
     reloadCurrent(freshRevision?: AcknowledgedSchemaRevision): AcknowledgedSchemaRevision {
       clearScheduled()
+      acknowledgedGen = editGen
       const acknowledged =
         freshRevision ??
         (state.status === 'conflict' && state.currentRevision
@@ -309,6 +317,12 @@ export function createSchemaSaveCoordinator(
         acknowledged: nextAcknowledged,
       })
       return 'adopted'
+    },
+    editGeneration(): number {
+      return editGen
+    },
+    acknowledgedGeneration(): number {
+      return acknowledgedGen
     },
     waitForInFlight(): Promise<void> | null {
       return inFlightPromise

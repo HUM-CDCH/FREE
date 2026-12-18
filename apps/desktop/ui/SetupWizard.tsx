@@ -4,7 +4,6 @@ import type { Spec } from '../src/connections.ts'
 import { recommend, type HardwareAdvice } from '../src/hardware.ts'
 import { OCR_MODEL_LABELS, OCR_MODELS, models, type OcrModel } from '../src/models.ts'
 import type { ComponentInventory, ComponentKind, QueueItemStatus, Status } from '../src/preparation.ts'
-import type { WorkspaceState } from '../src/workspace.ts'
 import {
   CodexRuntimeCard,
   NewConnection,
@@ -15,7 +14,7 @@ import {
   type CodexCatalogState,
 } from './Connections.tsx'
 import { call } from './native.ts'
-import { formatBytes, useSession } from './session.ts'
+import { formatBytes, useSession, type DesktopWorkspaceState } from './session.ts'
 
 export { formatBytes }
 
@@ -271,7 +270,7 @@ export default function SetupWizard({
   }, [advice.cuda.preselect, inventory, touched])
   const [ocrChoice, setOcrChoice] = useState<OcrModel>(initialOcrModel ?? preferences.ocrModel)
   const [submittedItems, setSubmittedItems] = useState<DownloadItem[]>([])
-  const [pendingRefreshFrom, setPendingRefreshFrom] = useState<WorkspaceState>()
+  const [pendingRefreshFrom, setPendingRefreshFrom] = useState<DesktopWorkspaceState>()
 
   useEffect(() => {
     if (pendingRefreshFrom && data !== pendingRefreshFrom) {

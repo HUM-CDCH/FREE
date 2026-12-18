@@ -1,16 +1,18 @@
 import type { Feature, SheetData } from "write-excel-file/universal";
-import { protectFormula, validateSpreadsheetDimensions } from "./safety.js";
+import { protectFormula, protectHeaders, validateSpreadsheetDimensions } from "./safety.js";
 import type { CellValue, Table } from "./table.js";
 
 const protectCell = (value: CellValue): CellValue =>
   typeof value === "string" ? protectFormula(value) : value;
 
 const sheetData = (table: Table): SheetData => [
-  table.columns.map((column) => ({ value: protectFormula(column), fontWeight: "bold" })),
+  protectHeaders(table.columns).map((column) => ({ value: column, fontWeight: "bold" })),
   ...table.rows.map((row) =>
     table.columns.map((column) => protectCell(row[column] ?? null)),
   ),
 ];
+
+export const XLSX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" as const;
 
 /** A sheet after Results, such as durable Producing inputs, Calls, or Corrections history. */
 export interface CompanionSheet {
@@ -45,6 +47,16 @@ export async function createXlsxBlob(
       ], options)
     : writeXlsxFile(data, { sheet: primarySheet, stickyRowsCount: 1 }, options)
   ).toBlob();
+}
+
+/** Builds an XLSX workbook as raw bytes, usable from both browsers and Node without DOM APIs. */
+export async function createXlsxBytes(
+  table: Table,
+  companions: readonly CompanionSheet[] = [],
+  primarySheet = "Results",
+): Promise<Uint8Array> {
+  const blob = await createXlsxBlob(table, companions, primarySheet);
+  return new Uint8Array(await blob.arrayBuffer());
 }
 
 /** `write-excel-file` writes no filter, so this hook adds the element the sheet needs. */

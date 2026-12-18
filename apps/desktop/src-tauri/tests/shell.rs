@@ -24,6 +24,27 @@ fn ticket_excludes_internal_files_and_paths_and_is_consumed_once() {
     assert_eq!(tickets, json!([{"name":"Atlante à.PDF","ticket":1}]));
     assert_eq!(archive.consume(1).unwrap(), source.canonicalize().unwrap());
     assert!(archive.consume(1).is_err());
+
+    // Atomic batch ticket consumption rejects duplicate/invalid tickets without consuming valid ones.
+    let multi_a = dir.path().join("batch-a.pdf");
+    let multi_b = dir.path().join("batch-b.pdf");
+    fs::write(&multi_a, b"%PDF-1.6").unwrap();
+    fs::write(&multi_b, b"%PDF-1.6").unwrap();
+    let offered_multi = archive.offer(&[multi_a.clone(), multi_b.clone()]);
+    let ta = offered_multi[0]["ticket"].as_u64().unwrap();
+    let tb = offered_multi[1]["ticket"].as_u64().unwrap();
+    assert!(archive.consume_many(&[ta, ta]).is_err());
+    assert!(archive.consume_many(&[ta, 999_999]).is_err());
+    let consumed = archive.consume_many(&[ta, tb]).unwrap();
+    assert_eq!(
+        consumed,
+        vec![
+            multi_a.canonicalize().unwrap(),
+            multi_b.canonicalize().unwrap()
+        ]
+    );
+    assert!(archive.consume(ta).is_err());
+    assert!(archive.consume(tb).is_err());
     let latest = archive.offer(&vec![source; LIMIT]);
     let first = latest[0]["ticket"].as_u64().unwrap();
     let extra = dir.path().join("another.pdf");
@@ -152,21 +173,62 @@ fn operations() {
         "deleteWeights",
         "setPreferences",
         "markdown",
+        "parsedDocument",
         "review",
+        "durableRead",
+        "durablePage",
+        "durableCommand",
+        "durableSaveSelection",
+        "durableAdoptSelection",
+        "durableSaveCorrection",
+        "durableSaveCellApproval",
+        "durableFinalize",
+        "durableHistory",
+        "documentHistory",
+        "valueHistory",
+        "durableFeedback",
+        "durableSetFeedbackIncluded",
+        "comparePages",
+        "listProjectExtractions",
+        "openBatchExtraction",
+        "estimateBatchExtraction",
+        "compareBatchExtractions",
+        "listProjectPins",
+        "toggleProjectPin",
+        "deleteSourceDocument",
+        "listSourceIngestions",
+        "retrySourceIngestion",
+        "dismissSourceIngestion",
         "keyring",
         "addConnection",
         "reauthorize",
-        "conversation",
-        "ask",
         "assign",
         "forget",
         "probe",
+        "listModels",
         "createProject",
         "renameProject",
         "deleteProject",
         "reprocess",
-        "saveSchema",
-        "approveSchema",
+        "listExtractionSchemas",
+        "listSchemaRevisions",
+        "getSchemaRevision",
+        "initializeSchemaRevision",
+        "appendSchemaRevision",
+        "renameExtractionSchema",
+        "deleteExtractionSchema",
+        "stabiliseSchemaRevision",
+        "listProjectChat",
+        "appendProjectChat",
+        "updateProjectChatProposal",
+        "removeProjectChatEntry",
+        "clearProjectChat",
+        "generateSchema",
+        "schemaChat",
+        "editSchema",
+        "proposeCorrections",
+        "previewSchemaImport",
+        "cancelOperation",
         "admit",
         "control",
         "resume",
@@ -195,12 +257,64 @@ fn operations() {
     assert!(null_model.payload(path).get("ocrModel").is_none());
 
     let with_model: Import = serde_json::from_value(
-        json!({"projectId": "p1", "ocr": true, "ticket": 9, "ocrModel": "surya"}),
+        json!({"projectId": "p1", "ocr": true, "ticket": 9, "ocrModel": "surya", "layout": "spread"}),
     )
     .unwrap();
     assert_eq!(
         with_model.payload(path),
-        json!({"path": "sample.pdf", "projectId": "p1", "ocr": true, "ocrModel": "surya"})
+        json!({"path": "sample.pdf", "projectId": "p1", "ocr": true, "ocrModel": "surya", "layout": "spread"})
+    );
+
+    let queue_req: QueueSourceIngestions = serde_json::from_value(json!({
+        "projectId": "p1",
+        "ocr": true,
+        "ocrModel": "surya",
+        "files": [
+            {"ticket": 1, "layout": "spread"},
+            {"ticket": 2}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        queue_req.payload(&[PathBuf::from("a.pdf"), PathBuf::from("b.pdf")]),
+        json!({
+            "projectId": "p1",
+            "ocr": true,
+            "ocrModel": "surya",
+            "files": [
+                {"path": "a.pdf", "layout": "spread"},
+                {"path": "b.pdf"}
+            ]
+        })
+    );
+    assert!(
+        serde_json::from_value::<QueueSourceIngestions>(json!({
+            "projectId": "p1",
+            "ocr": false,
+            "files": [{"ticket": 1, "path": "/etc/passwd"}]
+        }))
+        .is_err()
+    );
+
+    let save_pdf: SaveSourcePdf = serde_json::from_value(json!({
+        "projectId": "p1",
+        "sourceDocumentId": "d1",
+        "filename": "report.pdf"
+    }))
+    .unwrap();
+    assert_eq!(save_pdf.project_id, "p1");
+    assert_eq!(save_pdf.source_document_id, "d1");
+    assert_eq!(
+        export_filename_hint(save_pdf.filename.as_deref(), "pdf"),
+        "report.pdf"
+    );
+    assert!(
+        serde_json::from_value::<SaveSourcePdf>(json!({
+            "projectId": "p1",
+            "sourceDocumentId": "d1",
+            "path": "/tmp/raw.pdf"
+        }))
+        .is_err()
     );
 
     assert!(
@@ -209,6 +323,42 @@ fn operations() {
         )
         .is_err()
     );
+
+    let save_req: SaveExport = serde_json::from_value(json!({
+        "format": "xlsx",
+        "filename": "../report:2026?.xlsx",
+        "data": "AQID"
+    }))
+    .unwrap();
+    assert_eq!(export_format(&save_req.format).unwrap(), "xlsx");
+    assert_eq!(export_bytes(&save_req.data).unwrap(), vec![1, 2, 3]);
+    assert_eq!(
+        export_filename_hint(save_req.filename.as_deref(), "xlsx"),
+        "report2026.xlsx"
+    );
+    assert_eq!(export_filename_hint(None, "csv"), "FREE.csv");
+    assert_eq!(export_filename_hint(Some("...///..."), "json"), "FREE.json");
+    assert_eq!(
+        export_filename_hint(Some("compare-diff"), "csv"),
+        "compare-diff.csv"
+    );
+    assert_eq!(
+        export_filename_hint(Some("Atlante àà"), "csv"),
+        "Atlante àà.csv"
+    );
+    assert_eq!(
+        export_filename_hint(Some("résumé.CSV"), "csv"),
+        "résumé.csv"
+    );
+    assert!(
+        serde_json::from_value::<SaveExport>(json!({
+            "format": "csv",
+            "data": "AQID",
+            "extra": true
+        }))
+        .is_err()
+    );
+    assert!(export_format("pdf").is_err());
 }
 #[test]
 fn private_operations() {
@@ -218,10 +368,16 @@ fn private_operations() {
         "drain",
         "cancelExit",
         "pdf",
+        "sourcePdfInfo",
+        "saveSourcePdf",
         "importPDF",
         "choosePDF",
+        "pickPdfs",
+        "queueSourceIngestions",
         "exit",
         "export",
+        "exportBatch",
+        "saveExport",
         "load",
         "set",
         "sql",
@@ -233,9 +389,47 @@ fn private_operations() {
         "shell",
         "openCodexLoginUrl",
         "hardware",
+        "conversation",
+        "ask",
+        "saveSchema",
+        "approveSchema",
+        "saveDefinition",
+        "approveDefinition",
+        "quit_flush_ack",
     ] {
         assert!(!forwarded(name), "{name}");
     }
+}
+
+#[test]
+fn tauri_main_window_capability_allows_event_listen_and_unlisten() {
+    let raw = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tauri.conf.json")).unwrap();
+    let cfg: Value = serde_json::from_str(&raw).unwrap();
+    let caps = cfg["app"]["security"]["capabilities"]
+        .as_array()
+        .expect("capabilities array");
+    let main_cap = caps
+        .iter()
+        .find(|cap| {
+            cap["windows"]
+                .as_array()
+                .is_some_and(|w| w.iter().any(|v| v == "main"))
+        })
+        .expect("main window capability");
+    let perms: Vec<&str> = main_cap["permissions"]
+        .as_array()
+        .expect("permissions array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        perms.contains(&"core:event:allow-listen"),
+        "missing core:event:allow-listen in {perms:?}"
+    );
+    assert!(
+        perms.contains(&"core:event:allow-unlisten"),
+        "missing core:event:allow-unlisten in {perms:?}"
+    );
 }
 #[test]
 fn exporter() {
@@ -1229,4 +1423,57 @@ fn hardware_edge_cases_multigpu_luid_wsl_dxg_base_failure_and_amd_apu() {
     assert_eq!(apu_base.adapters.len(), 1);
     assert_eq!(apu_base.adapters[0].adapter.vendor, hardware::Vendor::Amd);
     assert_eq!(apu_base.adapters[0].adapter.kind, hardware::AdapterKind::Integrated);
+}
+
+#[test]
+fn linux_persistent_keyring_guards_provider_config_load_and_apply() {
+    assert!(requires_persistent_linux_keyring("keyring", &json!({}), true));
+    assert!(!requires_persistent_linux_keyring("keyring", &json!({ "extra": 1 }), false));
+    assert!(requires_persistent_linux_keyring(
+        "addConnection",
+        &json!({ "remember": true }),
+        false
+    ));
+    assert!(!requires_persistent_linux_keyring(
+        "addConnection",
+        &json!({ "remember": false }),
+        false
+    ));
+    assert!(requires_persistent_linux_keyring(
+        "providerConfigApply",
+        &json!({
+            "keys": [
+                { "connectionId": "a", "key": "sk-1", "remember": false },
+                { "connectionId": "b", "key": "sk-2", "remember": true }
+            ]
+        }),
+        false
+    ));
+    assert!(!requires_persistent_linux_keyring(
+        "providerConfigApply",
+        &json!({
+            "keys": [
+                { "connectionId": "a", "key": "sk-1", "remember": false },
+                { "connectionId": "b", "key": "sk-2" }
+            ]
+        }),
+        false
+    ));
+    assert!(!requires_persistent_linux_keyring(
+        "providerConfigApply",
+        &json!({ "keys": [] }),
+        false
+    ));
+
+    let mut load_missing = json!({ "keychainAvailable": true, "configRevision": 2 });
+    apply_linux_keychain_availability(&mut load_missing, "missing");
+    assert_eq!(load_missing["keychainAvailable"], Value::Bool(false));
+
+    let mut load_locked = json!({ "keychainAvailable": true });
+    apply_linux_keychain_availability(&mut load_locked, "locked");
+    assert_eq!(load_locked["keychainAvailable"], Value::Bool(false));
+
+    let mut load_ok = json!({ "keychainAvailable": true });
+    apply_linux_keychain_availability(&mut load_ok, "available");
+    assert_eq!(load_ok["keychainAvailable"], Value::Bool(true));
 }

@@ -3,10 +3,9 @@ import { Button, Pill } from '../../studio/src/ui'
 import { recommend } from '../src/hardware.ts'
 import { OCR_MODEL_LABELS, OCR_MODELS, models, ocrModelKind, type OcrModel } from '../src/models.ts'
 import type { ComponentInventory, ComponentKind, Status } from '../src/preparation.ts'
-import type { WorkspaceState } from '../src/workspace.ts'
 import { fallbackInventory, formatBytes } from './SetupWizard.tsx'
 import { call } from './native.ts'
-import { useSession } from './session.ts'
+import { useSession, type DesktopSource } from './session.ts'
 
 const ORDER: readonly ComponentKind[] = ['layout', 'surya', 'ocr', 'cuda']
 
@@ -59,7 +58,7 @@ export function ocrEngineOptions(inventory: readonly ComponentInventory[]) {
 }
 
 export function shouldSuggestSuryaFallback(
-  sources: WorkspaceState['sources'],
+  sources: readonly Pick<DesktopSource, 'info'>[],
   activeOcrModel: OcrModel,
 ): boolean {
   if (activeOcrModel !== 'granite_docling_v2_2b') return false

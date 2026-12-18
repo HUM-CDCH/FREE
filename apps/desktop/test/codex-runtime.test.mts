@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -342,7 +342,7 @@ test('CodexRuntimeManager rejects disallowed redirects, bad SHA-256, disk full, 
   }
 })
 
-test('Workspace exposes 4 Codex runtime IPCs, enforces in-use blocking, and injects bound complete into probe/advice', async (t) => {
+test('Workspace exposes 4 Codex runtime IPCs, enforces in-use blocking, and injects bound complete into probe/assistant', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'free-codex-ws-'))
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }))
 
@@ -404,7 +404,7 @@ test('Workspace exposes 4 Codex runtime IPCs, enforces in-use blocking, and inje
   const initial = (await ws.call('state', {})) as { codexRuntime: CodexRuntimeSnapshot }
   assert.equal(initial.codexRuntime.state, 'not_installed')
 
-  // Probe on codex-cli fails closed with codex_not_installed (no PATH fallback!)
+  // Probe and schemaChat on codex-cli fail closed with codex_not_installed (no PATH fallback!)
   await assert.rejects(
     () =>
       probe(
@@ -412,6 +412,19 @@ test('Workspace exposes 4 Codex runtime IPCs, enforces in-use blocking, and inje
         undefined,
         boundComplete,
       ),
+    /codex_not_installed/,
+  )
+  const proj = (await ws.call('createProject', { name: 'Codex Chat' })) as { id: string }
+  const codexTarget = (await ws.call('addConnection', { provider: 'codex-cli', model: 'gpt-5' })) as { id: string }
+  await ws.call('assign', { extract: codexTarget.id })
+  await assert.rejects(
+    () =>
+      ws.call('schemaChat', {
+        projectId: proj.id,
+        message: 'What fields should I extract?',
+        history: [],
+        operationId: randomUUID(),
+      }),
     /codex_not_installed/,
   )
 

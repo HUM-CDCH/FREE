@@ -1,9 +1,10 @@
 import { useEffect, useState, type RefObject } from 'react'
 import type { ExportChoices, ExportFormat } from 'extraction-result-export'
 import type { SchemaNode } from 'extraction/schema'
+import { useBatchApi } from '../batchApi'
+import { useDurableApi } from '../durableApi'
 import ExtractionResultExportControl from '../ExtractionResultExportControl'
-import { getSchemaRevision, listExtractionSchemas } from '../schemaRevisions'
-import { exportProjectResults } from './projectExport'
+import { exportProjectResultsOutcome } from './projectExport'
 
 /**
  * The project's export (ADR 0041): every reviewed document's results on the Current Template Revision, in one file,
@@ -18,25 +19,39 @@ export default function ProjectExportDialog({ projectContextId, currentSchemaRev
   returnFocusRef?: RefObject<HTMLElement | null>
   onDismiss: () => void
 }) {
+  const batchApi = useBatchApi()
+  const durableApi = useDurableApi()
   const [schemaNodes, setSchemaNodes] = useState<readonly SchemaNode[]>([])
   const [state, setState] = useState<{ status: 'idle' } | { status: 'exporting' } | { status: 'done'; message: string } | { status: 'failed'; message: string }>({ status: 'idle' })
   useEffect(() => {
     const controller = new AbortController()
     void (async () => {
-      const schemas = await listExtractionSchemas(projectContextId, undefined, controller.signal)
+      const schemas = await batchApi.listExtractionSchemas(projectContextId, undefined, controller.signal)
       const owner = schemas.find((schema) => schema.currentRevision?.schemaRevisionId === currentSchemaRevisionId)
       if (!owner) return
-      const revision = await getSchemaRevision(projectContextId, owner.extractionSchemaId, currentSchemaRevisionId, controller.signal)
+      const revision = await durableApi.getSchemaRevision(projectContextId, owner.extractionSchemaId, currentSchemaRevisionId, controller.signal)
       if (!controller.signal.aborted) setSchemaNodes(revision.schemaNodes)
     })().catch(() => { /* the options fall back to one row per record */ })
     return () => controller.abort()
-  }, [projectContextId, currentSchemaRevisionId])
+  }, [batchApi, durableApi, projectContextId, currentSchemaRevisionId])
 
   const run = async (format: ExportFormat, choices: ExportChoices) => {
     setState({ status: 'exporting' })
     try {
-      const started = await exportProjectResults(projectContextId, { summary: { currentSchemaRevisionId }, documents }, name, format, choices)
-      setState(started ? { status: 'done', message: 'Download started. Check your browser’s downloads.' }
+      const outcome = await exportProjectResultsOutcome(
+        projectContextId,
+        { summary: { currentSchemaRevisionId }, documents },
+        name,
+        format,
+        choices,
+        { batchApi, durableApi },
+      )
+      if (outcome === 'cancelled') {
+        onDismiss()
+        return
+      }
+      setState(outcome === 'exported'
+        ? { status: 'done', message: durableApi.capabilities?.exportCompleteMessage ?? 'Download started. Check your browser’s downloads.' }
         : { status: 'done', message: 'No document has reviewed results on the current template yet.' })
     } catch (error) {
       setState({ status: 'failed', message: `Could not export: ${error instanceof Error ? error.message : 'the results could not be read.'} Try again.` })

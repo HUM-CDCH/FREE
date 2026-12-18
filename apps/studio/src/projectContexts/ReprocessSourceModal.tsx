@@ -1,7 +1,8 @@
 import { useRef, useState } from 'react'
 import { Button, ModalDialog } from '../ui'
 import type { SourceLayout } from '../sourceIngestionMachine'
-import { getDocumentReopenSnapshot, toProjectContextFailure } from './transport'
+import { useProjectApi } from '../projectApi'
+import { toProjectContextFailure } from './transport'
 import { useProjectContexts } from './useProjectContexts'
 
 export function ReprocessSourceModal({
@@ -13,6 +14,7 @@ export function ReprocessSourceModal({
   onClose: () => void
   onQueued?: () => void
 }) {
+  const projectApi = useProjectApi()
   const { reprocessSource } = useProjectContexts()
   const focus = useRef<HTMLSelectElement>(null)
   const [layout, setLayout] = useState<SourceLayout>('pages')
@@ -42,7 +44,7 @@ export function ReprocessSourceModal({
           setLoading(true)
           setFailure(null)
           try {
-            const snapshot = await getDocumentReopenSnapshot(
+            const snapshot = await projectApi.getDocumentReopenSnapshot(
               source.projectContextId,
               source.sourceDocumentId,
             )

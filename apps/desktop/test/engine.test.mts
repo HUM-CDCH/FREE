@@ -5,7 +5,8 @@ import { appendFileSync } from 'node:fs'
 import { definition, fixture } from './archive.mts'
 
 import { setTimeout as delay } from 'node:timers/promises'
-import { Engine, supportedOptions } from '../src/engine.ts'
+import { buildValidatedOptions, Engine, supportedOptions } from '../src/engine.ts'
+import { sameModelConfig, type ModelConfig } from '../src/connections.ts'
 const target = {
   id: randomUUID(),
   provider: 'codex-cli',
@@ -80,15 +81,45 @@ const wait = async (ready) => {
   }
   assert.fail('Timeout')
 }
-test('unapproved sample only, fixed source and schema', async (t) => {
-  const { q, lib, req, a, engine } = await setup(t)
-  assert.throws(() => engine.admit(req))
-  req.sourceIds = [a.id]
-  req.mode = 'single'
-  assert.throws(() => engine.admit(req))
-  req.mode = 'sample'
-  const [job] = engine.admit(req)
+test('unapproved single and pilot (up to 5 docs) allowed; batch gated on approval; executable schema enforced', async (t) => {
+  const { q, lib, req, a, b, engine } = await setup(t)
+  // Full batch is gated on approval.
+  assert.throws(() => engine.admit(req), /schema_unapproved/)
+
+  // Single-doc extraction is allowed before approval (only 1 doc, no batchId).
+  assert.throws(() => engine.admit({ ...req, mode: 'single', sourceIds: [a.id, b.id] }), /invalid_request/)
+  const [singleJob] = engine.admit({ ...req, request: randomUUID(), mode: 'single', sourceIds: [a.id] })
+  assert.equal(singleJob.inputs.mode, 'single')
+  assert.equal(singleJob.inputs.batchId, undefined)
+  await engine.idle()
+  assert.equal(q.get(singleJob.id).state, 'complete')
+
+  // Pilot (mode: 'sample') allows up to 5 documents before approval, with shared batchId when >1.
+  const extraIds = [a.id, b.id]
+  const { dirname, join } = await import('node:path')
+  const { writeFileSync } = await import('node:fs')
+  const scratchDir = dirname(dirname(dirname(a.pdf)))
+  for (let i = 0; i < 4; i++) {
+    const extraPath = join(scratchDir, `extra-${i}.pdf`)
+    writeFileSync(extraPath, `%PDF-1.6\nextra-${i}\n%%EOF`)
+    extraIds.push((await lib.importPDF(req.projectId, extraPath)).id)
+  }
+  assert.throws(
+    () => engine.admit({ ...req, request: randomUUID(), mode: 'sample', sourceIds: extraIds.slice(0, 6) }),
+    /invalid_request/,
+  )
+  const pilotJobs = engine.admit({ ...req, request: randomUUID(), mode: 'sample', sourceIds: extraIds.slice(0, 5) })
+  assert.equal(pilotJobs.length, 5)
+  assert.ok(pilotJobs[0].inputs.batchId)
+  for (const job of pilotJobs) assert.equal(job.inputs.batchId, pilotJobs[0].inputs.batchId)
+  await engine.idle()
+  for (const job of pilotJobs) assert.equal(q.get(job.id).state, 'complete')
+
+  // Single-doc sample gets a fresh batchId and preserves pinned inputs & Article v2 options.
+  const [job] = engine.admit({ ...req, request: randomUUID(), mode: 'sample', sourceIds: [a.id] })
   const inputs = job.inputs
+  assert.ok(inputs.batchId)
+  assert.notEqual(inputs.batchId, pilotJobs[0].inputs.batchId)
   assert.equal(inputs.sourceRevisionId, a.id)
   assert.equal(inputs.generation, a.generation)
   assert.equal(inputs.sourceName, a.name)
@@ -114,6 +145,50 @@ test('unapproved sample only, fixed source and schema', async (t) => {
   assert.ok(inputs.selectionId)
   await engine.idle()
   assert.equal(q.get(job.id).state, 'complete')
+
+  // Non-executable WIP drafts are rejected on all modes.
+  const nullScope = lib.saveSchema(req.projectId, { ...definition, recordScope: null }).id
+  const emptyFields = lib.saveSchema(req.projectId, { ...definition, schemaNodes: [] }).id
+  const emptyGroup = lib.saveSchema(req.projectId, {
+    ...definition,
+    schemaNodes: [{ id: 'g', name: 'group', type: 'object', children: [] }],
+  }).id
+  const duplicateNames = lib.saveSchema(req.projectId, {
+    ...definition,
+    schemaNodes: [
+      { id: 'f1', name: 'title', type: 'string' },
+      { id: 'f2', name: 'title', type: 'string' },
+    ],
+  }).id
+  const forbiddenKey = lib.saveSchema(req.projectId, {
+    ...definition,
+    schemaNodes: [{ id: 'f1', name: 'constructor', type: 'string' }],
+  }).id
+  for (const mode of ['single', 'sample', 'batch'] as const) {
+    if (mode === 'batch') {
+      for (const sid of [nullScope, emptyFields, emptyGroup, duplicateNames, forbiddenKey]) lib.approve(sid)
+    }
+    assert.throws(
+      () => engine.admit({ ...req, request: randomUUID(), mode, sourceIds: [a.id], schemaId: nullScope }),
+      /missing_scope/,
+    )
+    assert.throws(
+      () => engine.admit({ ...req, request: randomUUID(), mode, sourceIds: [a.id], schemaId: emptyFields }),
+      /invalid_schema/,
+    )
+    assert.throws(
+      () => engine.admit({ ...req, request: randomUUID(), mode, sourceIds: [a.id], schemaId: emptyGroup }),
+      /invalid_schema/,
+    )
+    assert.throws(
+      () => engine.admit({ ...req, request: randomUUID(), mode, sourceIds: [a.id], schemaId: duplicateNames }),
+      /duplicate/,
+    )
+    assert.throws(
+      () => engine.admit({ ...req, request: randomUUID(), mode, sourceIds: [a.id], schemaId: forbiddenKey }),
+      /invalid_schema/,
+    )
+  }
 })
 test('atomic batch, no cross-project sources, pin parameters and replay', async (t) => {
   const { q, lib, req, a, b, c, engine, db, starts } = await setup(t)
@@ -121,7 +196,7 @@ test('atomic batch, no cross-project sources, pin parameters and replay', async 
   const refs = [a.id, b.id]
   for (const sourceIds of [[], [a.id, c.id], [a.id, a.id], [a.id, randomUUID()]])
     assert.throws(() => engine.admit({ ...req, sourceIds }))
-  assert.throws(() => engine.admit({ ...req, mode: 'sample' }))
+  assert.throws(() => engine.admit({ ...req, mode: 'single' }))
   assert.equal(db.prepare('select count(*) n from job').get().n, 0)
   const jobs = engine.admit(req)
   assert.equal(jobs.length, 2)
@@ -149,6 +224,18 @@ test('atomic batch, no cross-project sources, pin parameters and replay', async 
     ids,
   )
   assert.equal(db.prepare('select count(*) n from job').get().n, 2)
+})
+test('1-document batches always get distinct fresh batchIds so independent batches never collide', async (t) => {
+  const { q, lib, req, a, b, engine } = await setup(t)
+  lib.approve(req.schemaId)
+  const [batch1] = engine.admit({ ...req, request: randomUUID(), mode: 'batch', sourceIds: [a.id] })
+  const [batch2] = engine.admit({ ...req, request: randomUUID(), mode: 'batch', sourceIds: [b.id] })
+  assert.ok(batch1.inputs.batchId)
+  assert.ok(batch2.inputs.batchId)
+  assert.notEqual(batch1.inputs.batchId, batch2.inputs.batchId)
+  await engine.idle()
+  assert.equal(q.get(batch1.id).state, 'complete')
+  assert.equal(q.get(batch2.id).state, 'complete')
 })
 test('queued while active and independent pause/stop, no terminal replay', async (t) => {
   const { q, lib, req, engine, controls, starts } = await setup(t)
@@ -292,6 +379,13 @@ test('supportedOptions accepts current v13/v2 and historical v12/article pins an
   const catalogV12 = { strategy: 'catalog', unified: { defaults: 12, entry_version: 12 } }
   const catalogV13 = { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } }
 
+  const draft = { article: articleLegacy.article }
+  assert.deepEqual(buildValidatedOptions('ARTICLE', undefined, draft, null, target), articleV2)
+  for (const previous of [articleLegacy, articleV2WithoutRowBlocks, articleV2]) {
+    // Editing a display setting must not change the reader or its replay binding.
+    assert.deepEqual(buildValidatedOptions('ARTICLE', previous, draft, 4, target), { ...previous, start_page: 4 })
+    assert.deepEqual(buildValidatedOptions('ARTICLE', previous, { article: articleV2.article }, null, target), previous)
+  }
   assert.equal(supportedOptions('ARTICLE', articleV2), true)
   assert.equal(supportedOptions('ARTICLE', articleV2WithoutRowBlocks), true)
   assert.equal(supportedOptions('ARTICLE', articleLegacy), true)
@@ -303,6 +397,7 @@ test('supportedOptions accepts current v13/v2 and historical v12/article pins an
   assert.equal(supportedOptions('ARTICLE', { strategy: 'article', article: { ...articleV2.article, row_blocks: 'manual' } }), false)
   assert.equal(supportedOptions('ARTICLE', { strategy: 'article', article: { ...articleLegacy.article, reading: 'source_batch' } }), false)
   assert.equal(supportedOptions('ARTICLE', { strategy: 'article', article: { ...articleV2.article, reading: 'source_batch' } }), false)
+  assert.equal(supportedOptions('ARTICLE', { ...articleV2, article: { ...articleV2.article, row_blocks: null } }), false)
   assert.equal(supportedOptions('ARTICLE', catalogV13), false)
 
   assert.equal(supportedOptions('CATALOG', catalogV13), true)
@@ -362,4 +457,358 @@ test('supportedOptions accepts current v13/v2 and historical v12/article pins an
   assert.equal(q.get(legacyJob.id).state, 'failed')
   assert.equal(db.prepare('select error from job where id=?').get(legacyJob.id).error, 'source_changed')
   assert.equal(starts.length, 3)
+})
+
+test('admit enforces Current Schema Revision with stale_schema while existing runs remain resumable', async (t) => {
+  const { q, lib, db, req, a, b, engine, starts } = await setup(t)
+  const rev1Id = req.schemaId
+  lib.approve(rev1Id)
+
+  // Admit a job pinned to R1 and pause it before saving R2.
+  const [pausedJob] = engine.admit({ ...req, request: randomUUID(), mode: 'single', sourceIds: [a.id] })
+  await engine.idle()
+  assert.equal(q.get(pausedJob.id).state, 'complete')
+  db.prepare("UPDATE job SET state='paused', intent='PAUSE' WHERE id=?").run(pausedJob.id)
+
+  // Save unapproved R2 on the same extraction schema -> R1 is no longer current.
+  const rev2 = lib.saveSchema(req.projectId, {
+    ...definition,
+    recordDescription: 'Updated document v2',
+  })
+  for (const mode of ['batch', 'single', 'sample'] as const) {
+    assert.throws(
+      () => engine.admit({ ...req, request: randomUUID(), mode, sourceIds: [b.id], schemaId: rev1Id }),
+      /stale_schema/,
+      `stale R1 must be rejected on ${mode} when unapproved R2 exists`,
+    )
+  }
+
+  // Approve R2 -> R1 is still stale; R2 is current and accepted.
+  lib.approve(rev2.id)
+  for (const mode of ['batch', 'single', 'sample'] as const) {
+    assert.throws(
+      () => engine.admit({ ...req, request: randomUUID(), mode, sourceIds: [b.id], schemaId: rev1Id }),
+      /stale_schema/,
+      `stale R1 must be rejected on ${mode} when approved R2 exists`,
+    )
+  }
+  const [r2Job] = engine.admit({ ...req, request: randomUUID(), mode: 'batch', sourceIds: [b.id], schemaId: rev2.id })
+  await engine.idle()
+  assert.equal(q.get(r2Job.id).state, 'complete')
+
+  // Resuming the previously admitted job pinned to R1 still succeeds.
+  engine.resume(pausedJob.id, false)
+  await engine.idle()
+  assert.equal(q.get(pausedJob.id).state, 'complete')
+  assert.equal(starts.length, 3)
+})
+
+test('Engine pins Codex auth epoch and shared account pin across multi-document pilot admission (#3)', async (t) => {
+  const { q, lib, req, a, b } = await setup(t)
+  const codexTarget = {
+    id: randomUUID(),
+    provider: 'codex-cli' as const,
+    model: 'gpt-5',
+    baseUrl: 'codex://local',
+    credential: 'none' as const,
+    contextTokens: 128_000,
+    maxTokens: 8192,
+  }
+  let codexEpoch = 0
+  const startedDocs: Array<{ sourceRevisionId: string; pinEpoch?: number; pinFp?: string }> = []
+  const engine = new Engine(
+    q,
+    lib,
+    async (job, _source, _signal, codexPin) => {
+      startedDocs.push({
+        sourceRevisionId: job.inputs.sourceRevisionId,
+        pinEpoch: codexPin?.codexAuthEpoch,
+        pinFp: codexPin?.codexAccountPin.fingerprint,
+      })
+      if (startedDocs.length === 1 && codexPin) {
+        // Doc 1 populates shared account fingerprint; meanwhile the researcher switches Codex accounts!
+        codexPin.codexAccountPin.fingerprint = 'a'.repeat(64)
+        codexEpoch = 1
+      }
+      return {
+        finished: Promise.resolve().then(() => {
+          const snap = {
+            snapshot: {
+              values: [],
+              records: [{ id: 'r1' }],
+              coverage: { processingComplete: true, sourceGeneration: job.inputs.generation },
+            },
+            answers: {},
+          }
+          q.publish(job, 1, snap, true)
+        }),
+        control() {},
+      }
+    },
+    () => codexEpoch,
+  )
+
+  const [doc1, doc2] = engine.admit({
+    ...req,
+    request: randomUUID(),
+    mode: 'sample',
+    sourceIds: [a.id, b.id],
+    target: codexTarget,
+  })
+  await engine.idle()
+
+  assert.equal(q.get(doc1.id).state, 'complete')
+  assert.equal(q.get(doc2.id).state, 'failed')
+  assert.equal(q.db.prepare('SELECT error FROM job WHERE id=?').get(doc2.id)?.error, 'connection_changed')
+  assert.equal(startedDocs.length, 1, 'doc 2 MUST NOT invoke run() after Codex auth epoch changed during doc 1')
+
+  // Explicit user resume of doc 2 binds a fresh Codex pin at epoch 1 and succeeds.
+  engine.resume(doc2.id, false)
+  await engine.idle()
+  assert.equal(q.get(doc2.id).state, 'complete')
+  assert.equal(startedDocs.length, 2)
+  assert.equal(startedDocs[1]!.pinEpoch, 1)
+  assert.equal(startedDocs[1]!.pinFp, undefined)
+})
+
+test('Engine shares HTTP admissionPin across multi-document batch so external credential rotation aborts Doc 2, and clears pins immediately on STOP/PAUSE (#3, #16)', async (t) => {
+  const { q, lib, a, b, req } = await setup(t)
+  const httpTarget = {
+    id: randomUUID(),
+    provider: 'openai' as const,
+    model: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'remembered' as const,
+    contextTokens: 128000,
+    maxTokens: 8192,
+  }
+  let liveKey = 'sk-batch-key-A'
+  const usedKeys: string[] = []
+  const engine = new Engine(
+    q,
+    lib,
+    async (job, _source, _signal, admissionPin) => {
+      const baseConfig: ModelConfig = {
+        providerId: httpTarget.provider,
+        id: httpTarget.model,
+        baseUrl: httpTarget.baseUrl,
+        contextTokens: httpTarget.contextTokens,
+        maxTokens: httpTarget.maxTokens,
+        apiKey: liveKey,
+      }
+      if (admissionPin) {
+        if (admissionPin.initialConfig) {
+          if (!sameModelConfig(baseConfig, admissionPin.initialConfig)) {
+            throw Error('connection_changed')
+          }
+        } else {
+          admissionPin.initialConfig = baseConfig
+        }
+      }
+      usedKeys.push(liveKey)
+      // Simulate external OS-keychain rotation from key A to key B while Doc 1 runs.
+      if (usedKeys.length === 1) liveKey = 'sk-batch-key-B'
+      return {
+        finished: Promise.resolve().then(() => {
+          q.publish(
+            job,
+            1,
+            {
+              snapshot: {
+                values: [],
+                records: [{ id: 'r1' }],
+                coverage: { processingComplete: true, sourceGeneration: job.inputs.generation },
+              },
+              answers: {},
+            },
+            true,
+          )
+        }),
+        control() {},
+      }
+    },
+  )
+
+  // #3: 2-doc batch with remembered HTTP credential aborts Doc 2 with connection_changed when key rotates A -> B during Doc 1.
+  const [doc1, doc2] = engine.admit({
+    ...req,
+    request: randomUUID(),
+    mode: 'sample',
+    sourceIds: [a.id, b.id],
+    target: httpTarget,
+  })
+  await engine.idle()
+  assert.equal(q.get(doc1.id).state, 'complete')
+  assert.equal(q.get(doc2.id).state, 'failed')
+  assert.equal(q.db.prepare('SELECT error FROM job WHERE id=?').get(doc2.id)?.error, 'connection_changed')
+  assert.deepEqual(usedKeys, ['sk-batch-key-A'], 'Doc 2 MUST NOT run under rotated key B')
+  assert.equal(engine.activeAdmissionPinCount, 0, 'completed/failed jobs clear admissionPins')
+
+  // Explicit user resume of Doc 2 binds fresh pin under key B and succeeds.
+  engine.resume(doc2.id, false)
+  await engine.idle()
+  assert.equal(q.get(doc2.id).state, 'complete')
+  assert.deepEqual(usedKeys, ['sk-batch-key-A', 'sk-batch-key-B'])
+  assert.equal(engine.activeAdmissionPinCount, 0)
+
+  // #16: Stopping or pausing queued batch members via control() immediately deletes their admissionPins.
+  const hold = Promise.withResolvers<void>()
+  const firstStarted = Promise.withResolvers<void>()
+  const stopEngine = new Engine(q, lib, async () => {
+    firstStarted.resolve()
+    return {
+      finished: hold.promise,
+      control(intent) {
+        if (intent === 'STOP' || intent === 'PAUSE') hold.resolve()
+      },
+    }
+  })
+  const [q1, q2] = stopEngine.admit({
+    ...req,
+    request: randomUUID(),
+    mode: 'sample',
+    sourceIds: [a.id, b.id],
+    target: httpTarget,
+  })
+  assert.equal(stopEngine.activeAdmissionPinCount, 2)
+  await firstStarted.promise
+  stopEngine.control(q2.id, 'STOP')
+  assert.equal(q.get(q2.id).state, 'stopped')
+  assert.equal(stopEngine.activeAdmissionPinCount, 1, 'stopping queued job q2 MUST immediately evict its admissionPin')
+  stopEngine.control(q1.id, 'STOP')
+  await stopEngine.idle()
+  assert.equal(q.get(q1.id).state, 'stopped')
+  assert.equal(stopEngine.activeAdmissionPinCount, 0, 'stopping active job q1 MUST evict its admissionPin once finished')
+})
+
+test('Engine evicts admissionPins on drain (including failed drain), pruneAdmissionPins after project delete, and evictConnectionPins (#10)', async (t) => {
+  const { q, lib, a, b, req } = await setup(t)
+  const httpTarget = {
+    id: randomUUID(),
+    provider: 'openai' as const,
+    model: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    credential: 'remembered' as const,
+    contextTokens: 128000,
+    maxTokens: 8192,
+  }
+  const initialConfig: ModelConfig = {
+    providerId: 'openai',
+    id: 'gpt-4o',
+    baseUrl: 'https://api.openai.com/v1',
+    contextTokens: 128000,
+    maxTokens: 8192,
+    apiKey: 'sk-evict-me-123',
+  }
+
+  // 1. Drain pauses queued jobs and evicts ALL admissionPins even when the active worker rejects with save_failed.
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const drainEngine = new Engine(q, lib, async () => {
+    started.resolve()
+    return {
+      finished: release.promise.then(() => { throw Error('save_failed') }),
+      control() { release.resolve() },
+    }
+  })
+  drainEngine.admit({ ...req, request: randomUUID(), mode: 'sample', sourceIds: [a.id, b.id], target: httpTarget }, initialConfig)
+  assert.equal(drainEngine.activeAdmissionPinCount, 2)
+  await started.promise
+  await assert.rejects(drainEngine.drain(), /save_failed/)
+  assert.equal(drainEngine.activeAdmissionPinCount, 0, 'unsuccessful drain MUST STILL evict paused/queued admissionPins')
+
+  // 2. evictConnectionPins removes pins for a forgotten connection immediately.
+  const hold2 = Promise.withResolvers<void>()
+  const started2 = Promise.withResolvers<void>()
+  const connEngine = new Engine(q, lib, async () => {
+    started2.resolve()
+    return { finished: hold2.promise, control() { hold2.resolve() } }
+  })
+  // Clear prior jobs before admitting fresh ones on a/b.
+  for (const row of q.db.prepare('SELECT id FROM job').all()) q.command(String(row.id), 'STOP')
+  const [c1, c2] = connEngine.admit({ ...req, request: randomUUID(), mode: 'sample', sourceIds: [a.id, b.id], target: httpTarget }, initialConfig)
+  await started2.promise
+  assert.equal(connEngine.activeAdmissionPinCount, 2)
+  connEngine.evictConnectionPins(httpTarget.id)
+  assert.equal(connEngine.activeAdmissionPinCount, 0, 'evictConnectionPins MUST clear pins for forgotten connection immediately')
+  connEngine.control(c2.id, 'STOP')
+  connEngine.control(c1.id, 'STOP')
+  await connEngine.idle()
+
+  // 3. pruneAdmissionPins immediately clears pins after direct SQLite project deletion.
+  const hold4 = Promise.withResolvers<void>()
+  const started4 = Promise.withResolvers<void>()
+  const delEngine2 = new Engine(q, lib, async () => {
+    started4.resolve()
+    return { finished: hold4.promise, control() { hold4.resolve() } }
+  })
+  delEngine2.admit({ ...req, request: randomUUID(), mode: 'sample', sourceIds: [a.id, b.id], target: httpTarget }, initialConfig)
+  await started4.promise
+  assert.equal(delEngine2.activeAdmissionPinCount, 2)
+  // Delete queued doc b directly via SQLite (mirroring cascade delete on project removal) and prune.
+  const delRes = q.db.prepare("DELETE FROM job WHERE project=? AND state='queued'").run(req.projectId)
+  assert.equal(delRes.changes, 1)
+  delEngine2.pruneAdmissionPins()
+  assert.equal(delEngine2.activeAdmissionPinCount, 1, 'pruneAdmissionPins MUST evict pins for SQLite-deleted queued jobs')
+  hold4.resolve()
+  await delEngine2.idle()
+  assert.equal(delEngine2.activeAdmissionPinCount, 0)
+})
+
+test('Engine preserves context_exceeded from preflight probe instead of reporting provider_unavailable (Round 20 #13)', async (t) => {
+  const { q, db, lib, a, req } = await setup(t)
+  const ctxEngine = new Engine(q, lib, async () => {
+    throw Error('context_exceeded')
+  })
+  const [job] = ctxEngine.admit({ ...req, request: randomUUID(), mode: 'single', sourceIds: [a.id] })
+  await ctxEngine.idle()
+  const finished = q.get(job.id)
+  assert.equal(finished.state, 'failed')
+  assert.equal((db.prepare('SELECT error FROM job WHERE id=?').get(job.id) as { error: string }).error, 'context_exceeded')
+})
+
+test('P3 R1 #6: Engine.admit enforces BATCH_EXTRACTION_SELECTION_LIMIT (50) for batch mode', async (t) => {
+  const { lib, req, engine } = await setup(t)
+  lib.approve(req.schemaId)
+  const tooMany = Array.from({ length: 51 }, () => randomUUID())
+  assert.throws(
+    () => engine.admit({ ...req, request: randomUUID(), mode: 'batch', sourceIds: tooMany }),
+    /invalid_batch_selection/,
+  )
+})
+
+test('P3 R1 #13: Engine tracks active document during post-complete shutdown and continues draining queued jobs if a finished job row disappears', async (t) => {
+  const { q, db, lib, a, b, req } = await setup(t)
+  lib.approve(req.schemaId)
+  const completedPublished = Promise.withResolvers<void>()
+  const releaseShutdown = Promise.withResolvers<void>()
+  const ran: string[] = []
+  const eng = new Engine(q, lib, async (job) => {
+    ran.push(job.id)
+    if (ran.length === 1) {
+      // Simulate real worker: publish final checkpoint (marks job complete in SQLite) BEFORE Python closes!
+      q.publish(job, 1, answer, true)
+      completedPublished.resolve()
+      return { finished: releaseShutdown.promise, control() {} }
+    }
+    q.publish(job, 1, answer, true)
+    return { finished: Promise.resolve(), control() {} }
+  })
+
+  const [j1, j2] = eng.admit({ ...req, request: randomUUID(), mode: 'batch', sourceIds: [a.id, b.id] })
+  await completedPublished.promise
+  assert.equal(q.get(j1.id).state, 'complete')
+  assert.equal(
+    eng.isDocumentActive(a.documentId),
+    true,
+    'Engine MUST report document active until worker finishes shutting down (#13)',
+  )
+  assert.equal(eng.isProjectActive(req.projectId), true)
+
+  // Even if the completed job row disappears during worker shutdown, Engine MUST NOT strand j2!
+  db.prepare('DELETE FROM job WHERE id=?').run(j1.id)
+  releaseShutdown.resolve()
+  await eng.idle()
+  assert.equal(eng.isDocumentActive(a.documentId), false)
+  assert.equal(q.get(j2.id).state, 'complete', 'remaining queued job j2 MUST run to completion instead of stranding (#13)')
 })

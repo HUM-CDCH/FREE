@@ -4,7 +4,7 @@ const UNWINDOWED_ARTICLE = articleSettingsSchema.parse({})
 import { act, renderHook } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { canonicalArticle, METHOD_MESSAGES, REFERENCE_ARTICLE } from 'extraction/extraction-method'
-import type { ModelConfig } from '../../shared/modelConfig.contract'
+import type { ModelConfig, ProviderDescriptor } from '../../shared/modelConfig.contract'
 import { orderedArticle, STARTING_POINTS, withStartingPoint } from './advancedSettings'
 import { useProviderConfigDraft } from './useProviderConfigDraft'
 
@@ -151,5 +151,181 @@ describe('the Advanced draft', () => {
     expect(result.current.draft?.extractionSettings.article).toEqual(prior)
     act(() => result.current.replaceArticle(undefined))
     expect(result.current.draft?.extractionSettings.article).toBeUndefined()
+  })
+})
+
+describe('failed browser credential removal retries (P4R5-12 & P4R5-13)', () => {
+  const OPENAI_ID = '22222222-2222-4222-8222-222222222222'
+  const COMPAT_ID = '33333333-3333-4333-8333-333333333333'
+  const PROVIDERS: ProviderDescriptor[] = [
+    { kind: 'openai', label: 'OpenAI', transport: 'http', defaultBaseUrl: 'https://api.openai.com/v1', authentication: 'managed', supportsNuextract: false },
+    { kind: 'openai-compatible', label: 'OpenAI-compatible', transport: 'http', defaultBaseUrl: null, authentication: 'optional', supportsNuextract: false },
+  ]
+
+  it('P4R5-12: failed managed-key removal preserves hasKey: true on retry draft and tracks removal separately', () => {
+    const config: ModelConfig = {
+      connections: [
+        { id: OPENAI_ID, name: 'OpenAI', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
+      ],
+      routes: { schemaSuggestion: null, interaction: null },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    }
+    const { result } = renderHook(() =>
+      useProviderConfigDraft({
+        accountId: 'acct',
+        providers: PROVIDERS,
+        scheduleProbe: vi.fn(),
+        cancelProbe: vi.fn(),
+        disposeProbe: vi.fn(),
+        keyStates: {
+          [OPENAI_ID]: { hasKey: true, credential: 'remembered', provider: 'openai', baseUrl: 'https://api.openai.com/v1' },
+        },
+      }),
+    )
+    act(() => result.current.initialize(config))
+    act(() => result.current.removeKey(OPENAI_ID))
+    expect(result.current.draft!.connections[0]!.hasKey).toBe(true)
+
+    // Commit after server accepted config (hasKey: true) while browser local removal failed.
+    act(() => {
+      result.current.commit(config, {
+        managedKeys: true,
+        retainKeySaves: new Set(),
+        retainKeyRemovals: new Set([OPENAI_ID]),
+      })
+    })
+    expect(result.current.draft!.connections[0]!.hasKey).toBe(true)
+    expect(result.current.pendingKeyRemovals.has(OPENAI_ID)).toBe(true)
+    expect(result.current.dirty).toBe(true)
+    expect(result.current.hasDraftChanges).toBe(false)
+    expect(result.current.credentialFor(result.current.draft!.connections[0]!)).toBeUndefined()
+    expect(result.current.buildApplyKeys(result.current.draft!)).toEqual({
+      keys: [],
+      removedKeys: [],
+      retryRemovedKeys: [OPENAI_ID],
+    })
+
+    // Discard never wipes pending local key cleanup.
+    act(() => result.current.discard())
+    expect(result.current.pendingKeyRemovals.has(OPENAI_ID)).toBe(true)
+    expect(result.current.dirty).toBe(true)
+
+    // Retry commit succeeds -> pending removal clears cleanly.
+    act(() => {
+      result.current.commit(config, { managedKeys: true })
+    })
+    expect(result.current.pendingKeyRemovals.size).toBe(0)
+    expect(result.current.dirty).toBe(false)
+  })
+
+  it('P4R5-13: failed implicit removals from deleting a connection or changing its Base URL keep dirty/Apply active for retry', () => {
+    const initial: ModelConfig = {
+      connections: [
+        { id: COMPAT_ID, name: 'Gateway A', provider: 'openai-compatible', baseUrl: 'https://a.example/v1', hasKey: true },
+      ],
+      routes: { schemaSuggestion: null, interaction: null },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    }
+    const { result } = renderHook(() =>
+      useProviderConfigDraft({
+        accountId: 'acct',
+        providers: PROVIDERS,
+        scheduleProbe: vi.fn(),
+        cancelProbe: vi.fn(),
+        disposeProbe: vi.fn(),
+        keyStates: {
+          [COMPAT_ID]: { hasKey: true, credential: 'remembered', provider: 'openai-compatible', baseUrl: 'https://a.example/v1' },
+        },
+      }),
+    )
+
+    // Case 1: Re-addressing a connection generates an implicit removedKeys entry (not in keyEdits).
+    act(() => result.current.initialize(initial))
+    act(() => result.current.updateConnection(COMPAT_ID, { baseUrl: 'https://b.example/v1' }))
+    expect(result.current.keyEdits).toEqual({})
+    expect(result.current.buildApplyKeys(result.current.draft!).removedKeys).toEqual([COMPAT_ID])
+    const readdressedCommitted = result.current.draft!
+    act(() => {
+      result.current.commit(readdressedCommitted, {
+        managedKeys: true,
+        retainKeyRemovals: new Set([COMPAT_ID]),
+      })
+    })
+    expect(result.current.dirty).toBe(true)
+    expect(result.current.pendingKeyRemovals.has(COMPAT_ID)).toBe(true)
+    expect(result.current.buildApplyKeys(result.current.draft!)).toEqual({
+      keys: [],
+      removedKeys: [],
+      retryRemovedKeys: [COMPAT_ID],
+    })
+
+    // Case 2: Deleting a connection removes it from draft.connections; failed local deletion still keeps Apply dirty.
+    act(() => result.current.initialize(initial))
+    act(() => result.current.removeConnection(COMPAT_ID))
+    expect(result.current.draft!.connections).toEqual([])
+    expect(result.current.buildApplyKeys(result.current.draft!).removedKeys).toEqual([COMPAT_ID])
+    const deletedCommitted = result.current.draft!
+    act(() => {
+      result.current.commit(deletedCommitted, {
+        managedKeys: true,
+        retainKeyRemovals: new Set([COMPAT_ID]),
+      })
+    })
+    expect(result.current.draft!.connections).toEqual([])
+    expect(result.current.dirty).toBe(true)
+    expect(result.current.pendingKeyRemovals.has(COMPAT_ID)).toBe(true)
+    expect(result.current.buildApplyKeys(result.current.draft!)).toEqual({
+      keys: [],
+      removedKeys: [],
+      retryRemovedKeys: [COMPAT_ID],
+    })
+  })
+
+  it('P4R6-4 & P4R6-9: initializes with persisted pendingKeyRemovals and derives implicit deletions from saved config even when keyStates is empty', () => {
+    const initial: ModelConfig = {
+      connections: [
+        { id: OPENAI_ID, name: 'OpenAI', provider: 'openai', baseUrl: 'https://api.openai.com/v1', hasKey: true },
+        { id: COMPAT_ID, name: 'Gateway A', provider: 'openai-compatible', baseUrl: 'https://a.example/v1', hasKey: true },
+      ],
+      routes: { schemaSuggestion: null, interaction: null },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    }
+    // Simulate blocked storage during editor init: keyStates is completely empty!
+    const { result } = renderHook(() =>
+      useProviderConfigDraft({
+        accountId: 'acct',
+        providers: PROVIDERS,
+        scheduleProbe: vi.fn(),
+        cancelProbe: vi.fn(),
+        disposeProbe: vi.fn(),
+        keyStates: {},
+      }),
+    )
+
+    // P4R6-4 & P4R7-5: Hydrating pendingKeyRemovals on reopen restores dirty + retryRemovedKeys (separate from removedKeys).
+    act(() => result.current.initialize(initial, undefined, [OPENAI_ID]))
+    expect(result.current.dirty).toBe(true)
+    expect(result.current.hasDraftChanges).toBe(false)
+    expect(result.current.pendingKeyRemovals.has(OPENAI_ID)).toBe(true)
+    expect(result.current.buildApplyKeys(result.current.draft!)).toEqual({
+      keys: [],
+      removedKeys: [],
+      retryRemovedKeys: [OPENAI_ID],
+    })
+
+    // P4R6-9: With empty keyStates, deleting OR re-addressing a connection with saved hasKey: true STILL emits removedKeys!
+    act(() => result.current.initialize(initial))
+    act(() => result.current.updateConnection(COMPAT_ID, { baseUrl: 'https://b.example/v1' }))
+    expect(result.current.buildApplyKeys(result.current.draft!).removedKeys).toEqual([COMPAT_ID])
+
+    act(() => result.current.initialize(initial))
+    act(() => result.current.removeConnection(COMPAT_ID))
+    expect(result.current.buildApplyKeys(result.current.draft!).removedKeys).toEqual([COMPAT_ID])
   })
 })

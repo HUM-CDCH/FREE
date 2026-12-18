@@ -2,12 +2,14 @@ import { stopBatchExtraction } from '../stopBatchExtraction'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ExportChoices, ExportFormat } from 'extraction-result-export'
 import type { BatchCompareRoute, NavigableRoute } from '../projectNavigation'
+import { SchemaRevisionRequestError } from '../schemaRevisions'
 import {
-  getSchemaRevision,
-  listSchemaRevisions,
-  SchemaRevisionRequestError,
-  subscribeProjectSchemaSync,
-} from '../schemaRevisions'
+  extractBatchErrorCode,
+  useBatchApi,
+  type BatchActionConfirmation,
+  type OpenBatchExtractionResponse,
+} from '../batchApi'
+import { useDurableApi } from '../durableApi'
 import type { SchemaRevision } from '../../shared/schemaRevision.contract'
 import { Button } from '../ui'
 import {
@@ -22,7 +24,6 @@ import type { ExtractionStrategy } from '../../shared/extraction.contract'
 import PlusIcon from '../PlusIcon'
 import { savedMethodFor, useSavedMethod } from '../savedMethod'
 import { SavedMethodSummary } from '../SavedMethodSummary'
-import { BatchRequestError, listProjectExtractions, openBatchExtraction } from './batchExtractions'
 import { useNow } from './ingestionEstimate'
 import type { ProjectContext } from './transport'
 import { BatchPreparation, type PreparationKind } from './BatchPreparation'
@@ -61,8 +62,9 @@ const METHOD_REFUSALS: ReadonlySet<string> = new Set([
   'record_scope_mismatch',
 ])
 
-function methodChanged(error: unknown): error is BatchRequestError {
-  return error instanceof BatchRequestError && error.code !== null && METHOD_REFUSALS.has(error.code)
+function methodChanged(error: unknown): boolean {
+  const code = extractBatchErrorCode(error)
+  return code !== null && METHOD_REFUSALS.has(code)
 }
 
 const STRATEGY_NAME: Readonly<Record<ExtractionStrategy, string>> = {
@@ -112,6 +114,9 @@ export default function BatchExtractionsPanel({
   summary = null,
   onNavigate,
   onProgressChange,
+  onConfirmBatchAction,
+  onResumeBatch,
+  canResumeBatch,
 }: {
   projectContextId: string
   sourceDocuments: readonly SourceDocument[]
@@ -133,7 +138,16 @@ export default function BatchExtractionsPanel({
   onGuidedRequestHandled?: () => void
   onNavigate: (route: NavigableRoute, replace?: boolean) => void
   onProgressChange?: () => void
+  /** Optional batch-level confirmation / consent gate (Desktop uses this for open, Run again, and batch Resume). */
+  onConfirmBatchAction?: (action: BatchActionConfirmation) => Promise<boolean>
+  /** Optional batch-level resume handler (Desktop paused/interrupted batch members). */
+  onResumeBatch?: (batch: BatchExtraction) => Promise<void>
+  /** Optional predicate deciding whether a batch offers batch-level Resume. */
+  canResumeBatch?: (batch: BatchExtraction) => boolean
 }) {
+  const batchApi = useBatchApi()
+  const durableApi = useDurableApi()
+  const confirmBatchAction = onConfirmBatchAction ?? batchApi.capabilities?.confirmBatchAction
   const sourceDocumentIds = sourceDocuments.map(
     (document) => document.sourceDocumentId,
   )
@@ -175,19 +189,30 @@ export default function BatchExtractionsPanel({
     setRunNotice(null)
     setPreparing({ kind, schemaRevisionId, selected, session: ++sessions.current })
   }
+  const onProgressChangeRef = useRef(onProgressChange)
+  useEffect(() => {
+    onProgressChangeRef.current = onProgressChange
+  }, [onProgressChange])
+  const lastProgressRef = useRef<string | null>(null)
   const progress = batches.value && JSON.stringify(batches.value.map(batch => [
     batch.batchExtractionId, batch.executionStatus,
     batch.members.map(member => [member.extractionId, member.executionStatus, member.completed, member.currentReview]),
   ]))
   useEffect(() => {
-    if (progress !== null) onProgressChange?.()
-  }, [progress, onProgressChange])
+    if (progress === null) return
+    const previous = lastProgressRef.current
+    if (previous === progress) return
+    lastProgressRef.current = progress
+    if (previous === null && progress === '[]') return
+    onProgressChangeRef.current?.()
+  }, [progress])
   const [openingBatch, setOpeningBatch] = useState(false)
   const opening = useRef(false)
   // The account's saved method: a start submits what it saw, and admission refuses it if an Apply changed it since.
   const saved = useSavedMethod()
   const [runFailure, setRunFailure] = useState<string | null>(null)
   const [stoppingBatch, setStoppingBatch] = useState(false)
+  const [resumingBatch, setResumingBatch] = useState(false)
   // A Run again refused because the saved settings changed after the summary was shown: nothing started.
   const [methodConflict, setMethodConflict] = useState<string | null>(null)
   // Set when `runFailure` came from a known API error code (e.g. `schema_not_stabilised`), so the failure area can
@@ -220,11 +245,37 @@ export default function BatchExtractionsPanel({
     setStoppingBatch(true)
     setRunFailure(null)
     try {
-      await stopBatchExtraction([batch])
+      await stopBatchExtraction([batch], durableApi)
     } catch (error) {
       setRunFailure(error instanceof Error ? error.message : 'The Batch Extraction could not be stopped.')
     } finally {
       setStoppingBatch(false)
+      setReload((value) => value + 1)
+    }
+  }
+
+  /** Resumes paused or interrupted members of the open Batch Extraction through one batch-level consent check. */
+  const resumeOpenBatch = async (batch: BatchExtraction) => {
+    if (!onResumeBatch || resumingBatch) return
+    setResumingBatch(true)
+    setRunFailure(null)
+    try {
+      if (confirmBatchAction) {
+        const confirmed = await confirmBatchAction({
+          kind: 'resume',
+          projectContextId,
+          schemaRevisionId: batch.schemaRevisionId,
+          strategy: batch.strategy,
+          sourceDocumentIds: batch.members.map((member) => member.sourceDocumentId),
+          batch,
+        })
+        if (!confirmed) return
+      }
+      await onResumeBatch(batch)
+    } catch (error) {
+      setRunFailure(error instanceof Error ? error.message : 'The Batch Extraction could not be resumed.')
+    } finally {
+      setResumingBatch(false)
       setReload((value) => value + 1)
     }
   }
@@ -251,7 +302,7 @@ export default function BatchExtractionsPanel({
     const requestGeneration = ++historyGeneration.current
     pendingRefresh.current = true
     // With each document's newest Extraction: a member whose document was run again since is not reviewed here.
-    void listProjectExtractions(projectContextId, controller.signal).then(
+    void batchApi.listProjectExtractions(projectContextId, controller.signal).then(
       (listed) => {
         if (
           !controller.signal.aborted &&
@@ -276,7 +327,7 @@ export default function BatchExtractionsPanel({
       pendingRefresh.current = false
     })
     return () => controller.abort()
-  }, [projectContextId, reload])
+  }, [batchApi, projectContextId, reload])
 
   const working = batches.value?.some(batchRunning) ?? false
   const hasLiveEstimate =
@@ -299,7 +350,8 @@ export default function BatchExtractionsPanel({
   }, [working])
 
   useEffect(() => {
-    return subscribeProjectSchemaSync(projectContextId, (event) => {
+    if (!durableApi.subscribeSchemaSync) return
+    return durableApi.subscribeSchemaSync(projectContextId, (event) => {
       if (event.kind === 'focus') {
         if (!pendingRefresh.current) setReload((value) => value + 1)
       } else {
@@ -307,7 +359,7 @@ export default function BatchExtractionsPanel({
       }
       setPinnedBatchSchemaReload((value) => value + 1)
     })
-  }, [projectContextId])
+  }, [durableApi, projectContextId])
 
   const batchList = batches.value ?? []
   const openBatch =
@@ -351,7 +403,7 @@ export default function BatchExtractionsPanel({
   useEffect(() => {
     if (!pinnedExtractionSchemaId || !pinnedSchemaRevisionId) return
     const controller = new AbortController()
-    getSchemaRevision(
+    durableApi.getSchemaRevision(
       projectContextId,
       pinnedExtractionSchemaId,
       pinnedSchemaRevisionId,
@@ -376,6 +428,7 @@ export default function BatchExtractionsPanel({
     )
     return () => controller.abort()
   }, [
+    durableApi,
     projectContextId,
     pinnedExtractionSchemaId,
     pinnedSchemaRevisionId,
@@ -385,7 +438,7 @@ export default function BatchExtractionsPanel({
   useEffect(() => {
     if (!pinnedExtractionSchemaId || !pinnedSchemaRevisionId) return
     const controller = new AbortController()
-    listSchemaRevisions(projectContextId, pinnedExtractionSchemaId, 1, controller.signal).then(
+    durableApi.listSchemaRevisions(projectContextId, pinnedExtractionSchemaId, 1, controller.signal).then(
       ([newest]) => {
         if (controller.signal.aborted) return
         setPinnedSchemaCurrent(
@@ -396,22 +449,37 @@ export default function BatchExtractionsPanel({
       },
       (error: unknown) => {
         if (controller.signal.aborted) return
-        if (error instanceof SchemaRevisionRequestError && error.status === 404) {
+        const code = extractBatchErrorCode(error)
+        if (
+          (error instanceof SchemaRevisionRequestError && error.status === 404) ||
+          code === 'not_found' ||
+          code === 'unknown_schema'
+        ) {
           setPinnedSchemaCurrent(null)
         }
       },
     )
     return () => controller.abort()
-  }, [projectContextId, pinnedExtractionSchemaId, pinnedSchemaRevisionId, pinnedBatchSchemaReload])
+  }, [durableApi, projectContextId, pinnedExtractionSchemaId, pinnedSchemaRevisionId, pinnedBatchSchemaReload])
 
   /** One table of every member's saved values at its own result and decision versions, each row named by its Source Document. */
   const exportOpenBatch = async (format: ExportFormat, choices: ExportChoices) => {
     if (!openBatch) return
-    const { downloadDurableBatch } = await import('../durableExport')
-    await downloadDurableBatch({ batchExtractionId: openBatch.batchExtractionId, name: openBatch.extractionSchemaName }, openBatch.members.map((member) => ({
-      sourceDocumentId: member.sourceDocumentId, sourceDocumentName: documentName(member.sourceDocumentId), extractionId: member.extractionId,
-      sourceRevisionId: member.sourceRepresentationRevisionId, status: member.executionStatus,
-    })), format, choices)
+    const exported = await batchApi.exportBatch(
+      { batchExtractionId: openBatch.batchExtractionId, name: openBatch.extractionSchemaName },
+      openBatch.members.map((member) => ({
+        sourceDocumentId: member.sourceDocumentId,
+        sourceDocumentName: documentName(member.sourceDocumentId),
+        extractionId: member.extractionId,
+        sourceRevisionId: member.sourceRepresentationRevisionId,
+        status: member.executionStatus,
+      })),
+      format,
+      choices,
+      undefined,
+      durableApi,
+    )
+    if (exported !== true) return
     setExportCoverage({ batchExtractionId: openBatch.batchExtractionId, message: 'Exported every member’s saved values at its own result and review versions: one row per record, named by its Source Document. Recall is unmeasured.' })
   }
   const recordBatch = useCallback((batch: BatchExtraction) => {
@@ -427,7 +495,7 @@ export default function BatchExtractionsPanel({
     }))
   }, [])
   /** A Run from preparation session `session`: recorded always, shown only while that session is still on screen. */
-  const acceptOpenedBatch = (session: number, opened: Awaited<ReturnType<typeof openBatchExtraction>>) => {
+  const acceptOpenedBatch = (session: number, opened: OpenBatchExtractionResponse) => {
     recordBatch(opened.batchExtraction)
     if (shown.current !== `prepare:${session}`) return
     setPreparing(null)
@@ -446,6 +514,7 @@ export default function BatchExtractionsPanel({
     if (opening.current || saved.state.status !== 'ready') return
     // A fresh run of the stored selection: its strategy, with today's saved method.
     const method = savedMethodFor(saved.state, batch.strategy)
+    const sourceIds = batch.members.map((member) => member.sourceDocumentId)
     const from = shown.current
     opening.current = true
     setOpeningBatch(true)
@@ -454,14 +523,23 @@ export default function BatchExtractionsPanel({
     setRunFailureCode(null)
     setRunNotice(null)
     try {
-      const opened = await openBatchExtraction({
+      if (confirmBatchAction) {
+        const confirmed = await confirmBatchAction({
+          kind: 'rerun',
+          projectContextId,
+          schemaRevisionId: batch.schemaRevisionId,
+          strategy: batch.strategy,
+          sourceDocumentIds: sourceIds,
+          batch,
+        })
+        if (!confirmed) return
+      }
+      const opened = await batchApi.openBatchExtraction({
         projectContextId,
         schemaRevisionId: batch.schemaRevisionId,
         // A rerun repeats the stored Batch Extraction, including its strategy.
         strategy: batch.strategy,
-        sourceDocumentIds: batch.members.map(
-          (member) => member.sourceDocumentId,
-        ),
+        sourceDocumentIds: sourceIds,
         force: true,
         method,
       })
@@ -469,14 +547,11 @@ export default function BatchExtractionsPanel({
       if (shown.current === from) openMembers(opened.batchExtraction)
     } catch (error) {
       if (shown.current !== from) return
-      if (methodChanged(error)) setMethodConflict(error.message)
+      const code = extractBatchErrorCode(error)
+      if (methodChanged(error)) setMethodConflict(failureText(error, 'Your saved extraction settings changed.'))
       else setRunFailure(failureText(error, 'The Batch Extraction could not be run again.'))
-      setRunFailureCode(error instanceof BatchRequestError ? error.code ?? null : null)
-      if (
-        error instanceof BatchRequestError &&
-        error.status === 422 &&
-        error.code === 'invalid_batch_selection'
-      ) {
+      setRunFailureCode(code)
+      if (code === 'invalid_batch_selection') {
         setPinnedBatchSchemaReload((value) => value + 1)
         if (!pendingRefresh.current) setReload((value) => value + 1)
       }
@@ -715,6 +790,7 @@ export default function BatchExtractionsPanel({
             saved={saved}
             onCancel={showHistory}
             onOpened={(opened) => acceptOpenedBatch(preparing.session, opened)}
+            onConfirmBatchAction={confirmBatchAction}
           />
         ) : screen === 'compare' && openBatchCompare ? (
           batchesUnread ? (
@@ -827,6 +903,12 @@ export default function BatchExtractionsPanel({
             onRunAgain={() => void runOpenBatchAgain(openBatch)}
             onStop={() => void stopOpenBatch(openBatch)}
             stopping={stoppingBatch}
+            onResume={
+              onResumeBatch && (!canResumeBatch || canResumeBatch(openBatch))
+                ? () => void resumeOpenBatch(openBatch)
+                : undefined
+            }
+            resuming={resumingBatch}
             onOpenGridReview={() =>
               onNavigate({ kind: 'project', projectContextId, tab: 'extractions', batchExtractionId: openBatch.batchExtractionId, view: 'grid' })
             }

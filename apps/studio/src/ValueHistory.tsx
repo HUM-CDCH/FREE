@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ValueHistory as History } from '../shared/documentHistory.contract'
-import { readValueHistory } from './durableExtractionApi'
+import { useDurableApi } from './durableApi'
 import { reviewedValueSummary, shownValue } from './reviewVocabulary'
 import Button from './ui/Button'
 
@@ -44,6 +44,7 @@ export default function ValueHistory({ projectContextId, sourceDocumentId, extra
   onCompare?: (extractionId: string) => void
   onBack: () => void
 }) {
+  const api = useDurableApi()
   const [history, setHistory] = useState<History | null>(null)
   const [error, setError] = useState<string | null>(null)
   // Focus follows the researcher: to the heading when the history opens, to a row whose Open became "Shown".
@@ -57,12 +58,12 @@ export default function ValueHistory({ projectContextId, sourceDocumentId, extra
   useEffect(() => {
     if (!visible) return
     const controller = new AbortController()
-    readValueHistory(projectContextId, sourceDocumentId, extractionId, valueId, controller.signal).then(
+    api.readValueHistory(projectContextId, sourceDocumentId, extractionId, valueId, controller.signal).then(
       (read) => { if (!controller.signal.aborted) { setHistory(read); setError(null) } },
       (cause) => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'The value history could not be read.') },
     )
     return () => controller.abort()
-  }, [visible, projectContextId, sourceDocumentId, extractionId, valueId, refreshKey])
+  }, [visible, projectContextId, sourceDocumentId, extractionId, valueId, refreshKey, api])
   return (
     <section aria-label={`History of ${name}`} className="rounded-md border border-line bg-surface p-3 text-secondary">
       <div className="flex items-baseline justify-between gap-2">

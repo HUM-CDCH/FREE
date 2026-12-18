@@ -10,35 +10,66 @@ import {
 import type { BatchSchemaSuggestion } from '../../shared/batchSchemaSuggestion.contract'
 import type { ExtractionStrategy } from '../../shared/extraction.contract'
 import type { SchemaRevision } from '../../shared/schemaRevision.contract'
+import {
+  defaultHttpBatchApi,
+  extractBatchErrorCode,
+  useBatchApi,
+  type BatchActionConfirmation,
+  type BatchApi,
+  type ExtractionSchemaListItem,
+  type OpenBatchExtractionResponse,
+} from '../batchApi'
+import { DESKTOP_HTTP_FORBIDDEN_ERROR, useDurableApi } from '../durableApi'
 import { requestModelKeyResend } from '../auth/authenticatedFetch'
 import { SavedMethodSummary } from '../SavedMethodSummary'
 import { savedMethodFor, type useSavedMethod } from '../savedMethod'
 import SchemaPanel from '../SchemaPanel'
 import SchemaConversation from '../SchemaConversation'
-import { useSchemaChat } from '../useSchemaChat'
-import { getSchemaRevision, listExtractionSchemas, subscribeProjectSchemaSync } from '../schemaRevisions'
-import { templateRunBlocker } from '../currentSchemaRevision'
+import { useSchemaChat, type SchemaChatTransport } from '../useSchemaChat'
+import {
+  durableSchemaPersistence,
+  templateRunBlocker,
+  type SchemaEditorPersistence,
+} from '../currentSchemaRevision'
 import { ProjectContextsContext } from './useProjectContexts'
 import { sourceCoverageNotice, UNCOMBINED_NOTICE } from '../sourceCoverageNotice'
 import { Button } from '../ui'
 import { useDurableCurrentSchemaRevision } from '../useCurrentSchemaRevision'
-import {
-  applyBatchSchemaSuggestion,
-  BatchRequestError,
-  createBatchSchemaSuggestion,
-  estimateBatchExtraction,
-  listBatchSchemaSuggestions,
-  openBatchExtraction,
-  retryBatchSchemaSuggestion,
-  stopBatchSchemaSuggestion,
-} from './batchExtractions'
 import { preStartEstimateLabel } from './ingestionEstimate'
 
 export type PreparationKind = 'pilot' | 'batch' | 'custom'
 type SourceDocument = { sourceDocumentId: string; name: string; pageCount: number | null }
 type SavedMethod = ReturnType<typeof useSavedMethod>
-type OpenedBatch = Awaited<ReturnType<typeof openBatchExtraction>>
-type ExtractionSchemas = Awaited<ReturnType<typeof listExtractionSchemas>>
+type OpenedBatch = OpenBatchExtractionResponse
+type ExtractionSchemas = ExtractionSchemaListItem[]
+
+const NOOP_SUBSCRIBE_SYNC = () => () => {}
+
+const FAIL_CLOSED_CHAT_TRANSPORT: SchemaChatTransport = {
+  chat: () => Promise.reject(new Error(DESKTOP_HTTP_FORBIDDEN_ERROR)),
+  edit: () => Promise.reject(new Error(DESKTOP_HTTP_FORBIDDEN_ERROR)),
+  cancelOperation: () => Promise.reject(new Error(DESKTOP_HTTP_FORBIDDEN_ERROR)),
+  disableRecovery: true,
+}
+
+function createFailClosedSchemaPersistence(
+  projectContextId: string,
+  initial: SchemaRevision,
+  durableApi: ReturnType<typeof useDurableApi>,
+): SchemaEditorPersistence {
+  return durableSchemaPersistence({
+    projectContextId,
+    initial,
+    append: () => Promise.reject(new Error(DESKTOP_HTTP_FORBIDDEN_ERROR)),
+    initialize: () => Promise.reject(new Error(DESKTOP_HTTP_FORBIDDEN_ERROR)),
+    reconcileInitialization: () => Promise.reject(new Error(DESKTOP_HTTP_FORBIDDEN_ERROR)),
+    fetchCurrent: () => Promise.reject(new Error(DESKTOP_HTTP_FORBIDDEN_ERROR)),
+    listRevisions: (extractionSchemaId, limit, signal) =>
+      durableApi.listSchemaRevisions(projectContextId, extractionSchemaId, limit, signal),
+    getRevision: (extractionSchemaId, schemaRevisionId, signal) =>
+      durableApi.getSchemaRevision(projectContextId, extractionSchemaId, schemaRevisionId, signal),
+  })
+}
 
 /** The template select's value while fields are being suggested for the selection. */
 const SUGGEST = '__suggest_common_fields__'
@@ -106,6 +137,7 @@ export function BatchPreparation({
   saved,
   onCancel,
   onOpened,
+  onConfirmBatchAction,
 }: {
   projectContextId: string
   sourceDocuments: readonly SourceDocument[]
@@ -117,7 +149,11 @@ export function BatchPreparation({
   saved: SavedMethod
   onCancel(): void
   onOpened(opened: OpenedBatch): void
+  onConfirmBatchAction?: (action: BatchActionConfirmation) => Promise<boolean>
 }) {
+  const batchApi = useBatchApi()
+  const durableApi = useDurableApi()
+  const suggestionsEnabled = batchApi.capabilities?.schemaSuggestions !== false
   const guided = kind !== 'custom'
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set(initialSelection))
   const [filter, setFilter] = useState('')
@@ -132,7 +168,7 @@ export function BatchPreparation({
   // '' until chosen, SUGGEST while suggesting, else the chosen Extraction Schema.
   const [templateId, setTemplateId] = useState('')
   const [revision, setRevision] = useState<SchemaRevision | null>(null)
-  const suggestions = useSuggestions(projectContextId)
+  const suggestions = useSuggestions(projectContextId, batchApi, suggestionsEnabled)
   const refreshSchemasInPlace = useCallback(() => {
     setSchemasReload((value) => value + 1)
   }, [])
@@ -148,7 +184,8 @@ export function BatchPreparation({
   }, [])
 
   useEffect(() => {
-    return subscribeProjectSchemaSync(projectContextId, (event) => {
+    if (!durableApi.subscribeSchemaSync) return
+    return durableApi.subscribeSchemaSync(projectContextId, (event) => {
       if (event.kind === 'focus' && schemasPendingRef.current) return
       if (event.kind === 'revision' && event.revision) {
         const eventSchemaId =
@@ -166,12 +203,12 @@ export function BatchPreparation({
       }
       refreshSchemasInPlace()
     })
-  }, [projectContextId, refreshSchemasInPlace])
+  }, [durableApi, projectContextId, refreshSchemasInPlace])
 
   useEffect(() => {
     const controller = new AbortController()
     schemasPendingRef.current = true
-    listExtractionSchemas(projectContextId, undefined, controller.signal).then(
+    batchApi.listExtractionSchemas(projectContextId, undefined, controller.signal).then(
       (value) => {
         if (controller.signal.aborted) return
         setSchemas({ value, failure: null })
@@ -200,7 +237,7 @@ export function BatchPreparation({
       schemasPendingRef.current = false
     })
     return () => controller.abort()
-  }, [projectContextId, initialSchemaRevisionId, schemasReload])
+  }, [batchApi, projectContextId, initialSchemaRevisionId, schemasReload])
 
   const chosenSchema = schemas.value?.find((schema) => schema.extractionSchemaId === templateId) ?? null
   const currentRevisionId = chosenSchema?.currentRevision?.schemaRevisionId ?? null
@@ -208,14 +245,14 @@ export function BatchPreparation({
   useEffect(() => {
     if (!currentRevisionId) return
     const controller = new AbortController()
-    getSchemaRevision(projectContextId, templateId, currentRevisionId, controller.signal).then(
+    durableApi.getSchemaRevision(projectContextId, templateId, currentRevisionId, controller.signal).then(
       (read) => {
         if (!controller.signal.aborted) setRevision(read)
       },
       () => {},
     )
     return () => controller.abort()
-  }, [projectContextId, templateId, currentRevisionId, revisionReload])
+  }, [durableApi, projectContextId, templateId, currentRevisionId, revisionReload])
   const openRevision = revision?.extractionSchemaId === templateId ? revision : null
 
   // The suggestion for this selection; once it is saved, its template opens. One the list does not hold yet is re-read.
@@ -260,7 +297,7 @@ export function BatchPreparation({
                 </option>]
               : [])}
             {/* Suggesting a schema here skips the workflow's schema steps: a custom run only. */}
-            {!guided && <option value={SUGGEST}>Suggest fields from selected sources</option>}
+            {!guided && suggestionsEnabled && <option value={SUGGEST}>Suggest fields from selected sources</option>}
           </>
         ) : (
           <option value="">{schemas.failure ? 'Templates unavailable' : 'Loading templates…'}</option>
@@ -372,7 +409,7 @@ export function BatchPreparation({
           selected={selected}
           saved={saved}
           templateSelect={templateSelect}
-          provenance={savedFrom && (
+          provenance={suggestionsEnabled && savedFrom && (
             <SuggestionStatus
               suggestion={savedFrom}
               suggestions={suggestions}
@@ -387,6 +424,7 @@ export function BatchPreparation({
           )}
           onRefreshSchemas={refreshSchemasInPlace}
           onOpened={onOpened}
+          onConfirmBatchAction={onConfirmBatchAction}
         />
       ) : (
         <>
@@ -394,7 +432,7 @@ export function BatchPreparation({
             {templateSelect}
             <StrategySelect strategy={null} disabled />
           </div>
-          {templateId === SUGGEST && (
+          {suggestionsEnabled && templateId === SUGGEST && (
             <section className="mb-5 space-y-3" aria-label="Suggested common fields">
               {selected.size > PILOT_BATCH_SELECTION_LIMIT && (
                 <div className="rounded-md border border-line bg-surface-muted px-3 py-2">
@@ -410,7 +448,7 @@ export function BatchPreparation({
                 suggestions={suggestions}
                 documentName={documentName}
                 onRequest={selected.size === 0 || overSelectionLimit ? undefined : async () => {
-                  suggestions.record(await createBatchSchemaSuggestion(projectContextId, [...selected]))
+                  suggestions.record(await batchApi.createSchemaSuggestion(projectContextId, [...selected]))
                 }}
               />
             </section>
@@ -433,16 +471,20 @@ export function BatchPreparation({
 
 /** The project's Batch Schema Suggestions, re-read while one is at work and on focus. A response to this page's own
  *  request replaces the listed one; a list read started before it is then dropped. */
-function useSuggestions(projectContextId: string) {
-  const [read, setRead] = useState<{ value: BatchSchemaSuggestion[] | null; failure: string | null }>({ value: null, failure: null })
+function useSuggestions(projectContextId: string, batchApi: BatchApi, enabled: boolean) {
+  const [read, setRead] = useState<{ value: BatchSchemaSuggestion[] | null; failure: string | null }>(() => ({
+    value: enabled ? null : [],
+    failure: null,
+  }))
   const [reload, setReload] = useState(0)
   const generation = useRef(0)
   const pending = useRef(false)
   useEffect(() => {
+    if (!enabled) return
     const controller = new AbortController()
     const requested = ++generation.current
     pending.current = true
-    void listBatchSchemaSuggestions(projectContextId, controller.signal).then(
+    void batchApi.listSchemaSuggestions(projectContextId, controller.signal).then(
       (value) => {
         if (!controller.signal.aborted && requested === generation.current) setRead({ value, failure: null })
       },
@@ -454,9 +496,10 @@ function useSuggestions(projectContextId: string) {
       pending.current = false
     })
     return () => controller.abort()
-  }, [projectContextId, reload])
-  const working = read.value?.some(active) ?? false
+  }, [batchApi, enabled, projectContextId, reload])
+  const working = enabled && (read.value?.some(active) ?? false)
   useEffect(() => {
+    if (!enabled) return
     const refresh = () => {
       if (!pending.current) setReload((value) => value + 1)
     }
@@ -466,19 +509,21 @@ function useSuggestions(projectContextId: string) {
       window.removeEventListener('focus', refresh)
       window.clearInterval(interval)
     }
-  }, [working])
+  }, [enabled, working])
   // A background attempt that found no key reports model_key_required inside a 200 read, which authenticatedFetch's
   // 409 hook never sees: resend this page's keys once per such attempt, so the researcher's retry can succeed.
   const keysResentFor = useRef(new Set<string>())
   useEffect(() => {
+    if (!enabled) return
     const keyless = (read.value ?? [])
       .filter((candidate) => candidate.failure?.code === 'model_key_required')
       .map((candidate) => `${candidate.batchSchemaSuggestionId}:${candidate.attempt}`)
       .filter((attempt) => !keysResentFor.current.has(attempt))
     if (keyless.length === 0) return
     for (const attempt of keyless) keysResentFor.current.add(attempt)
-    requestModelKeyResend()
-  }, [read.value])
+    const onKeyRequired = batchApi.capabilities?.onKeyRequired ?? requestModelKeyResend
+    onKeyRequired()
+  }, [batchApi, enabled, read.value])
   const record = useCallback((next: BatchSchemaSuggestion) => {
     generation.current += 1
     setRead((current) => ({
@@ -514,6 +559,7 @@ function SuggestionStatus({
   onRequest?: () => Promise<void>
   onSuggestAgain?: () => void
 }) {
+  const batchApi = useBatchApi()
   const mounted = useMounted()
   const [busy, setBusy] = useState<'requesting' | 'stopping' | 'retrying' | 'saving' | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
@@ -537,9 +583,9 @@ function SuggestionStatus({
   const save = useCallback(() => {
     if (!suggestion) return
     void act('saving', async () => {
-      record(await applyBatchSchemaSuggestion(projectContextId, suggestion.batchSchemaSuggestionId))
+      record(await batchApi.applySchemaSuggestion(projectContextId, suggestion.batchSchemaSuggestionId))
     }, 'The suggested fields could not be saved.')
-  }, [act, projectContextId, record, suggestion])
+  }, [act, batchApi, projectContextId, record, suggestion])
   useEffect(() => {
     if (!unsaved || savedAttempt.current === saveKey) return
     savedAttempt.current = saveKey
@@ -548,7 +594,7 @@ function SuggestionStatus({
 
   // `then` follows the recorded response, so what it shows already reads the new attempt.
   const retry = (then?: () => void) => suggestion && void act('retrying', async () => {
-    record(await retryBatchSchemaSuggestion(projectContextId, suggestion.batchSchemaSuggestionId, suggestion.attempt))
+    record(await batchApi.retrySchemaSuggestion(projectContextId, suggestion.batchSchemaSuggestionId, suggestion.attempt))
     then?.()
   }, 'The suggestion could not be regenerated.')
   const notices = suggestion?.phase === 'READY' || suggestion?.phase === 'HETEROGENEOUS'
@@ -580,7 +626,7 @@ function SuggestionStatus({
           {working && (
             <Button size="sm" variant="danger" disabled={busy === 'stopping'}
               onClick={() => void act('stopping', async () => {
-                record(await stopBatchSchemaSuggestion(projectContextId, suggestion.batchSchemaSuggestionId))
+                record(await batchApi.stopSchemaSuggestion(projectContextId, suggestion.batchSchemaSuggestionId))
               }, 'The suggestion could not be stopped.')}>
               {busy === 'stopping' ? 'Stopping…' : 'Stop'}
             </Button>
@@ -682,6 +728,7 @@ function PreparedTemplate({
   provenance,
   onRefreshSchemas,
   onOpened,
+  onConfirmBatchAction,
 }: {
   projectContextId: string
   revision: SchemaRevision
@@ -692,12 +739,41 @@ function PreparedTemplate({
   provenance: ReactNode
   onRefreshSchemas(): void
   onOpened(opened: OpenedBatch): void
+  onConfirmBatchAction?: (action: BatchActionConfirmation) => Promise<boolean>
 }) {
+  const batchApi = useBatchApi()
+  const durableApi = useDurableApi()
+  const isCustomBatchApi = batchApi !== defaultHttpBatchApi
+  const liveEstimateEnabled = batchApi.capabilities?.liveEstimate !== false
   const mounted = useMounted()
   const projectContexts = useContext(ProjectContextsContext)
   const refreshProjects = projectContexts?.refreshProjects
-  const schema = useDurableCurrentSchemaRevision({ projectContextId, extractionSchema: revision })
-  const chat = useSchemaChat({ schema })
+  const schema = useDurableCurrentSchemaRevision({
+    projectContextId,
+    extractionSchema: revision,
+    ...(batchApi.createSchemaPersistence
+      ? {
+          createPersistence: () => batchApi.createSchemaPersistence!(projectContextId, revision),
+          subscribeSchemaSync: durableApi.subscribeSchemaSync ?? NOOP_SUBSCRIBE_SYNC,
+          disableSessionRecovery: true,
+        }
+      : isCustomBatchApi
+        ? {
+            createPersistence: () =>
+              createFailClosedSchemaPersistence(projectContextId, revision, durableApi),
+            subscribeSchemaSync: durableApi.subscribeSchemaSync ?? NOOP_SUBSCRIBE_SYNC,
+            disableSessionRecovery: true,
+          }
+        : {}),
+  })
+  const chat = useSchemaChat({
+    schema,
+    ...(batchApi.schemaChatTransport
+      ? { transport: batchApi.schemaChatTransport }
+      : isCustomBatchApi
+        ? { transport: FAIL_CLOSED_CHAT_TRANSPORT }
+        : {}),
+  })
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const [opening, setOpening] = useState(false)
   const openingRef = useRef(false)
@@ -729,10 +805,10 @@ function PreparedTemplate({
     response: BatchExtractionEstimateResponse
   } | null>(null)
   useEffect(() => {
-    if (estimateKey === null || strategy === null) return
+    if (!liveEstimateEnabled || estimateKey === null || strategy === null) return
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
-      void estimateBatchExtraction(
+      void batchApi.estimateBatchExtraction(
         {
           projectContextId,
           schemaRevisionId: acknowledged.schemaRevisionId,
@@ -755,9 +831,11 @@ function PreparedTemplate({
     }
     // `selectedIds`, `acknowledged.schemaRevisionId`, and `strategy` are encoded in `estimateKey`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [estimateKey, projectContextId])
+  }, [batchApi, estimateKey, liveEstimateEnabled, projectContextId])
   const currentEstimate =
-    estimateKey !== null && estimateState?.key === estimateKey ? estimateState.response : null
+    liveEstimateEnabled && estimateKey !== null && estimateState?.key === estimateKey
+      ? estimateState.response
+      : null
   const estimateText = preStartEstimateLabel(currentEstimate)
   const runBlocker = templateRunBlocker(snap)
   const blocker = snap.useBlockedReason ?? (selected.size === 0
@@ -809,20 +887,29 @@ function PreparedTemplate({
       // The saved revision's own scope decides what runs; admission refuses any other.
       if (admitted.recordScope === null) throw new Error(`${CHOOSE_RECORD_SCOPE} before running.`)
       const runStrategy = strategyOf(admitted.recordScope)
-      const opened = await openBatchExtraction({
+      const sourceDocumentIds = [...selected]
+      const confirmBatchAction = onConfirmBatchAction ?? batchApi.capabilities?.confirmBatchAction
+      if (confirmBatchAction) {
+        const confirmed = await confirmBatchAction({
+          kind: 'open',
+          projectContextId,
+          schemaRevisionId: admitted.schemaRevisionId,
+          strategy: runStrategy,
+          sourceDocumentIds,
+        })
+        if (!confirmed) return
+      }
+      const opened = await batchApi.openBatchExtraction({
         projectContextId,
         schemaRevisionId: admitted.schemaRevisionId,
         strategy: runStrategy,
-        sourceDocumentIds: [...selected],
+        sourceDocumentIds,
         method: savedMethodFor(savedState, runStrategy),
       })
       onOpened(opened)
     } catch (error) {
-      if (
-        error instanceof BatchRequestError &&
-        error.status === 422 &&
-        error.code === 'invalid_batch_selection'
-      ) {
+      const code = extractBatchErrorCode(error)
+      if (code === 'invalid_batch_selection') {
         let outcome: Awaited<ReturnType<typeof schema.sync>>
         try {
           outcome = await schema.sync()
@@ -835,21 +922,21 @@ function PreparedTemplate({
         if (outcome === 'adopted') {
           setRefusal({
             message: 'The template updated to the latest revision. Review it and run again.',
-            code: error.code,
+            code,
           })
           return
         }
         if (outcome === 'conflict') {
           setRefusal({
             message: 'The template changed elsewhere. Reload the latest template before running.',
-            code: error.code,
+            code,
           })
           return
         }
         if (outcome === 'reset') {
           setRefusal({
             message: 'This template was deleted elsewhere. Choose another template before running.',
-            code: error.code,
+            code,
           })
           return
         }
@@ -857,7 +944,7 @@ function PreparedTemplate({
       if (mounted.current)
         setRefusal({
           message: failureText(error, 'The Batch Extraction could not be opened.'),
-          code: error instanceof BatchRequestError ? error.code ?? null : null,
+          code,
         })
     } finally {
       openingRef.current = false

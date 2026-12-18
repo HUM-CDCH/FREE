@@ -14,6 +14,7 @@ export default function ApproveSchemaDialog({
   pendingExtractionCount,
   onApproved,
   onDismiss,
+  onStabilise,
 }: {
   projectContextId: string
   schemaRevisionId: string
@@ -23,6 +24,7 @@ export default function ApproveSchemaDialog({
   pendingExtractionCount: number
   onApproved: () => void
   onDismiss: () => void
+  onStabilise?: () => Promise<void>
 }) {
   const titleId = useId()
   const cancelRef = useRef<HTMLButtonElement>(null)
@@ -33,7 +35,8 @@ export default function ApproveSchemaDialog({
     setApproving(true)
     setFailure(null)
     try {
-      await stabiliseSchemaRevision({ projectContextId, schemaRevisionId })
+      if (onStabilise) await onStabilise()
+      else await stabiliseSchemaRevision({ projectContextId, schemaRevisionId })
       onApproved()
     } catch (error) {
       setFailure(error instanceof Error ? error.message : 'The template could not be approved.')

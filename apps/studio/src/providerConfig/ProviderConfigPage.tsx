@@ -1,38 +1,123 @@
-import { type KeyboardEvent, type RefObject, useContext, useEffect, useId, useRef, useState } from 'react'
+import { type KeyboardEvent, type RefObject, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { ExtractionModelListing } from '../../shared/extraction.contract'
-import type { DeploymentModels, GetModelConfigResponse, IngestionModelListing, ProviderDescriptor } from '../../shared/modelConfig.contract'
-import { readExtractionModels, readIngestionModels } from '../api'
+import type {
+  DeploymentModels,
+  IngestionModelListing,
+  ModelConfig,
+  ProviderDescriptor,
+  ProviderKind,
+} from '../../shared/modelConfig.contract'
 import { ResearcherSessionContext } from '../auth/sessionContext'
-import { sendModelKeys } from '../modelKeys/modelKeyHandoff'
+import {
+  apiErrorText,
+  assertDefaultProviderConfigApiAllowed,
+  createDefaultHttpProviderConfigApi,
+  ProviderConfigApiContext,
+  type ProviderConfigApi,
+  type ProviderConfigApplyKey,
+  type ProviderConfigApplyResult,
+  type ProviderConfigKeyState,
+  type ProviderConfigLoadResult,
+} from '../providerConfigApi'
 import { Button } from '../ui'
 import { AdvancedTab } from './AdvancedTab'
 import { ConnectionsTab } from './ConnectionsTab'
 import { ModelsTab } from './ModelsTab'
-import { apiErrorText, getModelConfig, putModelConfig } from './providerConfig.data'
 import { probesDiffer, useProbeLifecycle } from './useProbeLifecycle'
 import { useProviderConfigDraft } from './useProviderConfigDraft'
 
 type PageProps = {
   onClose: () => void
   initialFocusRef?: RefObject<HTMLButtonElement | null>
+  /** Notifies host modals while Apply is in flight so Escape/backdrop dismissal is disabled until Apply settles. */
+  onBusyChange?: (busy: boolean) => void
+}
+
+function normalizeApplyResult(result: ProviderConfigApplyResult) {
+  if ('config' in result) {
+    return {
+      config: result.config,
+      configRevision: result.configRevision,
+      keyPersistenceFailure: result.keyPersistenceFailure,
+    }
+  }
+  return {
+    config: result,
+    configRevision: undefined,
+    keyPersistenceFailure: undefined,
+  }
 }
 
 type Tab = 'models' | 'connections' | 'advanced'
 const TABS: readonly Tab[] = ['models', 'connections', 'advanced']
 
-/** Keys are kept per Researcher Account, so the page needs the signed-in one. */
-function ProviderConfigPage(props: PageProps) {
-  const researcher = useContext(ResearcherSessionContext)
-  if (!researcher) throw new Error('Model Configuration needs a signed-in Researcher Account.')
-  return <ModelConfigurationEditor accountId={researcher.session.account.id} {...props} />
+function nextKeyStatesAfterApply(
+  current: Readonly<Record<string, ProviderConfigKeyState>>,
+  committed: ModelConfig,
+  appliedKeys: readonly ProviderConfigApplyKey[],
+  removedKeys: readonly string[],
+  keyPersistence: 'browser' | 'keychain',
+  normalizeBaseUrl?: (provider: ProviderDescriptor['kind'], baseUrl: string | null) => string | null,
+): Record<string, ProviderConfigKeyState> {
+  const next: Record<string, ProviderConfigKeyState> = {}
+  const removed = new Set(removedKeys)
+  const applied = new Map(appliedKeys.map((entry) => [entry.connectionId, entry]))
+  for (const connection of committed.connections) {
+    if (!connection.hasKey) continue
+    const newlySaved = applied.get(connection.id)
+    if (newlySaved) {
+      next[connection.id] = {
+        hasKey: true,
+        credential: keyPersistence === 'keychain' ? (newlySaved.remember === true ? 'remembered' : 'session') : 'remembered',
+        provider: connection.provider,
+        baseUrl: connection.baseUrl,
+      }
+      continue
+    }
+    if (removed.has(connection.id)) continue
+    const existing = current[connection.id]
+    if (!existing?.hasKey) continue
+    if (existing.provider !== undefined && existing.provider !== connection.provider) continue
+    if (existing.baseUrl !== undefined) {
+      const same = normalizeBaseUrl
+        ? normalizeBaseUrl(connection.provider, existing.baseUrl) === normalizeBaseUrl(connection.provider, connection.baseUrl)
+        : existing.baseUrl === connection.baseUrl
+      if (!same) continue
+    }
+    next[connection.id] = { ...existing, baseUrl: connection.baseUrl }
+  }
+  return next
 }
 
-function ModelConfigurationEditor({ accountId, onClose, initialFocusRef }: PageProps & { accountId: string }) {
+/**
+ * Model Configuration page. When mounted inside `<ProviderConfigApiProvider>` (e.g. Desktop),
+ * uses the injected transport without requiring Web `ResearcherSessionContext` or browser storage.
+ * On Web Studio, binds the default HTTP + browser-storage transport to the signed-in Researcher Account.
+ */
+function ProviderConfigPage(props: PageProps) {
+  const injectedApi = useContext(ProviderConfigApiContext)
+  const researcher = useContext(ResearcherSessionContext)
+  const accountId = researcher?.session.account.id ?? null
+  const api = useMemo(() => {
+    if (injectedApi) return injectedApi
+    assertDefaultProviderConfigApiAllowed()
+    if (!accountId) throw new Error('Model Configuration needs a signed-in Researcher Account.')
+    return createDefaultHttpProviderConfigApi(accountId)
+  }, [injectedApi, accountId])
+  return <ModelConfigurationEditor api={api} {...props} />
+}
+
+function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange }: PageProps & { api: ProviderConfigApi }) {
+  const accountId = api.scopeId()
+  const capabilities = api.capabilities
   const [providers, setProviders] = useState<ProviderDescriptor[]>([])
   const [deployment, setDeployment] = useState<DeploymentModels>({ connections: [], defaultRoute: null })
-  // The deployment's model listings; null until listed, and for good when they cannot be. Neither blocks an edit.
+  // The host's model listings; null until listed, and for good when they cannot be. Neither blocks an edit.
   const [extractionListing, setExtractionListing] = useState<ExtractionModelListing | null>(null)
   const [ingestionListing, setIngestionListing] = useState<IngestionModelListing | null>(null)
+  const [keyStates, setKeyStates] = useState<Record<string, ProviderConfigKeyState>>({})
+  const [keychainAvailable, setKeychainAvailable] = useState(true)
+  const [configRevision, setConfigRevision] = useState<number | undefined>(undefined)
   const [tab, setTab] = useState<Tab>('models')
   const [selected, setSelected] = useState<string | null>(null)
   // Connections whose saved key is being replaced: their key input shows instead of the saved-key line.
@@ -48,27 +133,63 @@ function ModelConfigurationEditor({ accountId, onClose, initialFocusRef }: PageP
   const panelId = useId()
   const tabRefs = useRef<Partial<Record<Tab, HTMLButtonElement | null>>>({})
 
-  const { probes, schedule, refreshAll, cancel, dispose } = useProbeLifecycle({ providers })
+  const { probes, schedule, refresh: refreshProbe, refreshAll, cancel, dispose } = useProbeLifecycle({
+    providers,
+    probe: api.probe,
+    baseUrlIssue: capabilities?.baseUrlIssue,
+    shouldAutoProbe: capabilities?.shouldAutoProbe,
+  })
   const editor = useProviderConfigDraft({
     accountId,
     providers,
     scheduleProbe: schedule,
     cancelProbe: cancel,
     disposeProbe: dispose,
+    keyStates,
+    keyPersistence: capabilities?.keyPersistence ?? 'browser',
+    keychainAvailable,
+    articleIssue: capabilities?.articleIssue,
+    baseUrlIssue: capabilities?.baseUrlIssue,
+    normalizeBaseUrl: capabilities?.normalizeBaseUrl,
+    serverManagesAddressKeyRemoval: capabilities?.serverManagesAddressKeyRemoval,
   })
-  const { draft, saved, keyEdits, keyIssues, dirty, credentialFor } = editor
+  const { draft, saved, keyEdits, keyIssues, baseUrlIssues, dirty, credentialFor } = editor
 
-  function receive(state: GetModelConfigResponse): void {
-    editor.initialize(state.config)
-    setProviders(state.providers)
+  function receive(state: ProviderConfigLoadResult): void {
+    const allowedKinds = capabilities?.providers
+    const filteredProviders = allowedKinds
+      ? allowedKinds
+          .map((kind) => state.providers.find((provider) => provider.kind === kind))
+          .filter((provider): provider is ProviderDescriptor => provider !== undefined)
+      : state.providers
+    const normalizedConfig: ModelConfig =
+      state.ocrModel && !state.config.ingestionModels.ocr
+        ? {
+            ...state.config,
+            ingestionModels: { ...state.config.ingestionModels, ocr: state.ocrModel },
+          }
+        : state.config
+    setKeyStates(state.keyStates)
+    setKeychainAvailable(state.keychainAvailable !== false)
+    setConfigRevision(state.configRevision)
+    editor.initialize(normalizedConfig, state.extractionRoutes, state.pendingKeyRemovals)
+    if (state.pendingKeyRemovals && state.pendingKeyRemovals.length > 0) {
+      setError('This browser still could not remove an API key from browser storage. Clear site storage or click Apply again to retry.')
+    }
+    setProviders(filteredProviders)
     setDeployment(state.deployment)
-    setProbeRequest({ ids: new Set([...state.deployment.connections, ...state.config.connections].map(({ id }) => id)) })
+    setExtractionListing(state.extractionListing)
+    setIngestionListing(state.ingestionListing)
+    setProbeRequest({ ids: new Set([...state.deployment.connections, ...normalizedConfig.connections].map(({ id }) => id)) })
   }
 
   useEffect(() => {
     const controller = new AbortController()
-    void getModelConfig(controller.signal)
-      .then(receive)
+    void api
+      .load(controller.signal)
+      .then((loaded) => {
+        if (!controller.signal.aborted) receive(loaded)
+      })
       .catch((cause: unknown) => {
         if (controller.signal.aborted) return
         setError(apiErrorText(cause))
@@ -76,25 +197,12 @@ function ModelConfigurationEditor({ accountId, onClose, initialFocusRef }: PageP
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false)
       })
-    // A listing that fails stays empty: the step keeps the deployment's defaults and any saved choice.
-    readExtractionModels(controller.signal).then(
-      (listing) => {
-        if (!controller.signal.aborted) setExtractionListing(listing)
-      },
-      () => {},
-    )
-    readIngestionModels(controller.signal).then(
-      (listing) => {
-        if (!controller.signal.aborted) setIngestionListing(listing)
-      },
-      () => {},
-    )
     return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps -- one-shot mount load; deliberately not re-run when draft helpers change identity
-  }, [])
+  }, [api])
 
   // Each eligible connection is probed once, now, with exactly the credential it may carry: none for a deployment or
-  // keyless connection, this browser's key for this address for one with `hasKey`, and not at all without that key.
+  // keyless connection, a typed key or stored-key reference for one with `hasKey`, and not at all without a key.
   useEffect(() => {
     if (!probeRequest || !draft) return
     refreshAll(
@@ -105,17 +213,115 @@ function ModelConfigurationEditor({ accountId, onClose, initialFocusRef }: PageP
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per request; it reads the state rendered with it
   }, [probeRequest])
 
+  const onBusyChangeRef = useRef(onBusyChange)
+  useEffect(() => {
+    onBusyChangeRef.current = onBusyChange
+  })
+  useEffect(() => {
+    onBusyChangeRef.current?.(applying)
+  }, [applying])
+  useEffect(() => () => {
+    onBusyChangeRef.current?.(false)
+  }, [])
+
+  const handleProviderRuntimeEvent = (provider: ProviderKind, action: 'refresh' | 'invalidate' = 'refresh'): void => {
+    if (!draft) return
+    for (const connection of [...deployment.connections, ...draft.connections]) {
+      if (connection.provider === provider) {
+        if (action === 'invalidate') cancel(connection.id)
+        else refreshProbe(connection, credentialFor(connection))
+      }
+    }
+  }
+  const handleProviderRuntimeEventRef = useRef(handleProviderRuntimeEvent)
+  useEffect(() => {
+    handleProviderRuntimeEventRef.current = handleProviderRuntimeEvent
+  })
+
+  useEffect(() => {
+    const subscribe = capabilities?.subscribeProviderRuntimeRefresh
+    if (!subscribe) return
+    return subscribe((provider, action) => {
+      handleProviderRuntimeEventRef.current(provider, action ?? 'refresh')
+    })
+  }, [capabilities?.subscribeProviderRuntimeRefresh])
+
   async function apply(): Promise<void> {
     if (!draft || applying) return
     setApplying(true)
     setError(null)
     try {
-      const state = await putModelConfig(draft)
-      const dropped = editor.commit(state.config)
-      setReplacing(new Set())
-      // Studio gets this browser's keys for the committed configuration, and forgets the ones it dropped.
-      void sendModelKeys(accountId, dropped)
+      const { keys, removedKeys, retryRemovedKeys } = editor.buildApplyKeys(draft)
+      const retryOnly =
+        !editor.hasDraftChanges && keys.length === 0 && removedKeys.length === 0 && retryRemovedKeys.length > 0
+      const useRouteMode = capabilities?.extractionRouteMode === 'connections'
+      const rawResult = await api.apply({
+        config: draft,
+        keys,
+        removedKeys,
+        ...(retryRemovedKeys.length > 0 ? { retryRemovedKeys } : {}),
+        ...(retryOnly ? { retryOnly: true } : {}),
+        ocrModel: draft.ingestionModels.ocr ?? null,
+        ...(useRouteMode ? { extractionRoutes: editor.extractionRoutes } : {}),
+        ...(configRevision !== undefined ? { expectedConfigRevision: configRevision } : {}),
+      })
+      const { config: committed, configRevision: nextRevision, keyPersistenceFailure } = normalizeApplyResult(rawResult)
+      if (nextRevision !== undefined) setConfigRevision(nextRevision)
+      const failedSaveSet = new Set(keyPersistenceFailure?.failedSaves ?? [])
+      const persistedKeys =
+        failedSaveSet.size > 0 ? keys.filter((entry) => !failedSaveSet.has(entry.connectionId)) : keys
+      setKeyStates((current) =>
+        api.readKeyStates
+          ? api.readKeyStates()
+          : nextKeyStatesAfterApply(
+              current,
+              committed,
+              persistedKeys,
+              removedKeys,
+              api.capabilities?.keyPersistence ?? 'browser',
+              capabilities?.normalizeBaseUrl,
+            ),
+      )
+      editor.commit(committed, {
+        managedKeys: true,
+        ...(useRouteMode ? { extractionRoutes: editor.extractionRoutes } : {}),
+        ...(keyPersistenceFailure
+          ? {
+              retainKeySaves: new Set(keyPersistenceFailure.failedSaves),
+              retainKeyRemovals: new Set(keyPersistenceFailure.failedRemoves),
+            }
+          : {}),
+      })
+      if (keyPersistenceFailure) {
+        setReplacing(new Set(keyPersistenceFailure.failedSaves))
+        setError(keyPersistenceFailure.message)
+      } else {
+        setReplacing(new Set())
+      }
+      if (capabilities?.shouldAutoProbe) {
+        const previousById = new Map((saved?.connections ?? []).map((connection) => [connection.id, connection]))
+        const keyedIds = new Set(keys.map(({ connectionId }) => connectionId))
+        const removedSet = new Set(removedKeys)
+        const refreshIds = committed.connections
+          .filter((connection) => {
+            const before = previousById.get(connection.id)
+            const currentProbe = probes[connection.id]
+            return (
+              !before ||
+              probesDiffer(before, connection) ||
+              keyedIds.has(connection.id) ||
+              removedSet.has(connection.id) ||
+              !currentProbe ||
+              currentProbe.phase === 'idle'
+            )
+          })
+          .map(({ id }) => id)
+        if (refreshIds.length > 0) {
+          setProbeRequest({ ids: new Set(refreshIds) })
+        }
+      }
     } catch (cause) {
+      if (api.readKeyStates) setKeyStates(api.readKeyStates())
       setError(apiErrorText(cause))
     } finally {
       setApplying(false)
@@ -134,7 +340,7 @@ function ModelConfigurationEditor({ accountId, onClose, initialFocusRef }: PageP
     })
     editor.discard()
     setReplacing(new Set())
-    setError(null)
+    if (editor.pendingKeyRemovals.size === 0) setError(null)
     if (changed.length > 0) setProbeRequest({ ids: new Set(changed.map(({ id }) => id)) })
   }
 
@@ -163,7 +369,10 @@ function ModelConfigurationEditor({ accountId, onClose, initialFocusRef }: PageP
 
   const routable = [...deployment.connections, ...draft.connections]
   const current = routable.find(({ id }) => id === selected) ?? routable[0] ?? null
-  const blocked = Object.keys(keyIssues).length > 0 || editor.settingsIssues.length > 0
+  const blocked =
+    Object.keys(keyIssues).length > 0 ||
+    Object.keys(baseUrlIssues).length > 0 ||
+    editor.settingsIssues.length > 0
 
   return (
     <fieldset disabled={applying} className="model-configuration mx-auto flex min-w-0 max-w-4xl flex-col rounded-2xl border border-line bg-surface shadow-page">
@@ -197,9 +406,12 @@ function ModelConfigurationEditor({ accountId, onClose, initialFocusRef }: PageP
           ref={initialFocusRef}
           autoFocus
           type="button"
-          onClick={onClose}
+          disabled={applying}
+          onClick={() => {
+            if (!applying) onClose()
+          }}
           aria-label="Close Model Configuration"
-          className="pb-3 text-lg text-ink-faint hover:text-ink"
+          className="pb-3 text-lg text-ink-faint hover:text-ink disabled:opacity-40"
         >
           ×
         </button>
@@ -223,6 +435,11 @@ function ModelConfigurationEditor({ accountId, onClose, initialFocusRef }: PageP
             assign={editor.assign}
             setExtractionModel={editor.setExtractionModel}
             setIngestionModel={editor.setIngestionModel}
+            extractionModelCopy={capabilities?.extractionModelCopy}
+            ingestionSourceCopy={capabilities?.ingestionSourceCopy}
+            extractionRouteMode={capabilities?.extractionRouteMode}
+            extractionRoutes={editor.extractionRoutes}
+            setExtractionRoute={editor.setExtractionRoute}
           />
         ) : tab === 'advanced' ? (
           <AdvancedTab
@@ -231,6 +448,10 @@ function ModelConfigurationEditor({ accountId, onClose, initialFocusRef }: PageP
             editor={editor}
             focusIssue={focusIssue}
             onIssueFocused={() => setFocusIssue(false)}
+            articleIssue={capabilities?.articleIssue}
+            extractionModelCopy={capabilities?.extractionModelCopy}
+            extractionListing={extractionListing}
+            extractionRoutes={capabilities?.extractionRouteMode === 'connections' ? editor.extractionRoutes : undefined}
           />
         ) : (
           <ConnectionsTab
@@ -251,6 +472,22 @@ function ModelConfigurationEditor({ accountId, onClose, initialFocusRef }: PageP
             }
             selected={current}
             onSelect={setSelected}
+            keyPersistence={capabilities?.keyPersistence ?? 'browser'}
+            keychainAvailable={keychainAvailable}
+            renderProviderRuntime={capabilities?.renderProviderRuntime}
+            allowCliConnections={capabilities?.allowCliConnections}
+            onCheckConnection={
+              capabilities?.shouldAutoProbe
+                ? (connection) => refreshProbe(connection, credentialFor(connection))
+                : undefined
+            }
+            onRefreshModels={(connection) => {
+              if (connection.provider === 'codex-cli' || connection.provider === 'claude-code') {
+                handleProviderRuntimeEvent(connection.provider, 'refresh')
+              } else {
+                refreshProbe(connection, credentialFor(connection))
+              }
+            }}
           />
         )}
       </div>
@@ -272,7 +509,7 @@ function ModelConfigurationEditor({ accountId, onClose, initialFocusRef }: PageP
           )}
         </div>
         <div className="flex gap-2">
-          <Button variant="secondary" size="md" disabled={!dirty} onClick={discard}>Discard</Button>
+          <Button variant="secondary" size="md" disabled={!editor.hasDraftChanges} onClick={discard}>Discard</Button>
           <Button variant="positive" size="md" disabled={applying || !dirty || blocked} onClick={() => void apply()}>
             {applying ? 'Applying…' : 'Apply'}
           </Button>

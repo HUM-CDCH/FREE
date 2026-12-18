@@ -8,16 +8,10 @@ import ProjectSources from './ProjectSources'
 import { PdfIcon } from './projectIcons'
 import type { ProjectSpreadsheetVersion } from '../../shared/projectSpreadsheet.contract'
 import { isLiveIngestion } from '../../shared/sourceDocumentIngestion.contract'
-import {
-  deleteExtractionSchema,
-  ExtractionSchemaHasExtractionsError,
-  getSchemaRevision,
-  listExtractionSchemas,
-  listSchemaRevisions,
-  createExtractionSchema,
-  renameExtractionSchema,
-  subscribeProjectSchemaSync,
-} from '../schemaRevisions'
+import { ExtractionSchemaHasExtractionsError } from '../schemaRevisions'
+import { extractBatchErrorCode, useBatchApi, type ExtractionSchemaListItem } from '../batchApi'
+import { useDurableApi } from '../durableApi'
+import { useProjectApi } from '../projectApi'
 import { SchemaImport, type SchemaImportTarget } from '../SchemaImport'
 import { defaultSchemaName } from '../schemaNames'
 import type { SchemaRevision, SchemaRevisionSummary } from '../../shared/schemaRevision.contract'
@@ -57,7 +51,7 @@ type SchemaListState =
   | {
       status: 'ready'
       requestKey: string
-      schemas: Awaited<ReturnType<typeof listExtractionSchemas>>
+      schemas: ExtractionSchemaListItem[]
     }
   | { status: 'error'; requestKey: string; message: string }
 
@@ -66,7 +60,7 @@ type SchemaListState =
 // revisions, so there's no need to fan out a request per schema on load.
 type SchemaHistoryState =
   | { status: 'loading' }
-  | { status: 'ready'; revisions: Awaited<ReturnType<typeof listSchemaRevisions>> }
+  | { status: 'ready'; revisions: SchemaRevisionSummary[] }
   | { status: 'error'; message: string }
 
 const FORMAT_EXAMPLE_COLUMNS = [
@@ -203,6 +197,7 @@ function SchemaFieldsPreviewDialog({
   onDismiss: () => void
   returnFocusRef: RefObject<HTMLElement | null>
 }) {
+  const durableApi = useDurableApi()
   const titleId = useId()
   const closeRef = useRef<HTMLButtonElement>(null)
   const [state, setState] = useState<SchemaFieldsPreviewState>({
@@ -211,7 +206,7 @@ function SchemaFieldsPreviewDialog({
 
   useEffect(() => {
     const controller = new AbortController()
-    getSchemaRevision(
+    durableApi.getSchemaRevision(
       projectContextId,
       extractionSchemaId,
       schemaRevisionId,
@@ -233,7 +228,7 @@ function SchemaFieldsPreviewDialog({
       },
     )
     return () => controller.abort()
-  }, [projectContextId, extractionSchemaId, schemaRevisionId])
+  }, [durableApi, projectContextId, extractionSchemaId, schemaRevisionId])
 
   return (
     <ModalDialog
@@ -387,6 +382,11 @@ export default function ProjectContextPage({
       ? settledSchemaList
       : null
   const deleteSourceReturnFocus = useRef<HTMLElement>(null)
+  const batchApi = useBatchApi()
+  const durableApi = useDurableApi()
+  const projectApi = useProjectApi()
+  const spreadsheetsSupported = projectApi.capabilities?.spreadsheets !== false
+  const evaluationRoundsSupported = projectApi.capabilities?.evaluationRounds !== false
   const { downloadSource, downloadFailure } =
     useSourceDocumentDownload(projectContextId)
   const branch = branches[projectContextId]
@@ -487,7 +487,7 @@ export default function ProjectContextPage({
       ...current,
       [extractionSchemaId]: { status: 'loading' },
     }))
-    listSchemaRevisions(projectContextId, extractionSchemaId).then(
+    durableApi.listSchemaRevisions(projectContextId, extractionSchemaId).then(
       (revisions) => {
         setSchemaHistory((current) => ({
           ...current,
@@ -510,8 +510,8 @@ export default function ProjectContextPage({
   }
 
   useEffect(() => {
-    if (tab !== 'schemas') return
-    return subscribeProjectSchemaSync(projectContextId, (event) => {
+    if (tab !== 'schemas' || !durableApi.subscribeSchemaSync) return
+    return durableApi.subscribeSchemaSync(projectContextId, (event) => {
       if (event.kind === 'focus' && schemaListPendingRef.current) return
       setSchemaSyncVersion((value) => value + 1)
       setHistorySyncVersion((value) => value + 1)
@@ -527,7 +527,7 @@ export default function ProjectContextPage({
         return next
       })
     })
-  }, [projectContextId, tab])
+  }, [durableApi, projectContextId, tab])
 
   useEffect(() => {
     if (tab !== 'schemas' || historySyncVersion === 0) return
@@ -535,7 +535,9 @@ export default function ProjectContextPage({
     if (expandedIds.length === 0) return
     const controller = new AbortController()
     for (const extractionSchemaId of expandedIds) {
-      void listSchemaRevisions(projectContextId, extractionSchemaId, undefined, controller.signal).then(
+      void durableApi
+        .listSchemaRevisions(projectContextId, extractionSchemaId, undefined, controller.signal)
+        .then(
         (revisions) => {
           if (controller.signal.aborted) return
           setSchemaHistory((current) => ({
@@ -557,7 +559,7 @@ export default function ProjectContextPage({
     if (tab !== 'schemas') return
     const controller = new AbortController()
     schemaListPendingRef.current = true
-    listExtractionSchemas(projectContextId, undefined, controller.signal).then(
+    batchApi.listExtractionSchemas(projectContextId, undefined, controller.signal).then(
       (schemas) => {
         if (controller.signal.aborted) return
         setSettledSchemaList({
@@ -578,7 +580,7 @@ export default function ProjectContextPage({
       schemaListPendingRef.current = false
     })
     return () => controller.abort()
-  }, [projectContextId, schemaRequestKey, schemaSyncVersion, tab])
+  }, [batchApi, projectContextId, schemaRequestKey, schemaSyncVersion, tab])
 
   // A template from the uploaded spreadsheet is saved as an ordinary Extraction Schema by the request that builds it,
   // then listed and edited like any other.
@@ -613,7 +615,14 @@ export default function ProjectContextPage({
     operationScope: () => ({ projectContextId, extractionSchemaId: null }),
     snapshot: () => ({ draftVersion: 0, extractionSchemaId: null }),
     async confirmDefinition(definition, workbookName) {
-      await createExtractionSchema(projectContextId, definition, defaultSchemaName(workbookName))
+      if (!projectApi.createExtractionSchema) {
+        throw new Error('Creating a template from a codebook is not available here.')
+      }
+      await projectApi.createExtractionSchema(
+        projectContextId,
+        definition,
+        defaultSchemaName(workbookName),
+      )
       setSchemaRetry((attempt) => attempt + 1)
       refreshProjects()
     },
@@ -626,7 +635,7 @@ export default function ProjectContextPage({
       spreadsheetTemplate.status !== 'idle')
 
   useEffect(() => {
-    if (tab !== 'schemas') return
+    if (tab !== 'schemas' || !spreadsheetsSupported) return
     const controller = new AbortController()
     void (async () => {
       setSpreadsheet({ status: 'loading' })
@@ -646,7 +655,7 @@ export default function ProjectContextPage({
       }
     })()
     return () => controller.abort()
-  }, [projectContextId, tab, schemaRequestKey])
+  }, [projectContextId, tab, schemaRequestKey, spreadsheetsSupported])
 
   // Going back to zero schemas (the last one was just deleted) -> there's
   // nothing left in Schema history, so jump straight back to creating one
@@ -712,7 +721,9 @@ export default function ProjectContextPage({
             />
           )}
 
-          <EvaluationRoundsPanel projectContextId={projectContextId} />
+          {evaluationRoundsSupported && (
+            <EvaluationRoundsPanel projectContextId={projectContextId} />
+          )}
         </>
       }
       sources={
@@ -896,7 +907,10 @@ export default function ProjectContextPage({
                           className="text-xs font-semibold text-ink"
                           onSubmit={async (name) => {
                             try {
-                              const renamed = await renameExtractionSchema(
+                              if (!projectApi.renameExtractionSchema) {
+                                return 'Renaming templates is not available here.'
+                              }
+                              const renamed = await projectApi.renameExtractionSchema(
                                 projectContextId,
                                 schema.extractionSchemaId,
                                 name,
@@ -1135,16 +1149,18 @@ export default function ProjectContextPage({
             </p>
             <SchemaImport
               schema={codebookTarget}
-              disabled={false}
+              disabled={!projectApi.createExtractionSchema}
               open={codebookOpen}
               onClose={() => setCodebookOpen(false)}
+              previewWorkbook={projectApi.previewWorkbook}
             />
           </section>
 
-          <section
-            className="mb-6 space-y-3 border-b border-line pb-6"
-            aria-label="From a spreadsheet"
-          >
+          {spreadsheetsSupported && (
+            <section
+              className="mb-6 space-y-3 border-b border-line pb-6"
+              aria-label="From a spreadsheet"
+            >
             <h2 className="text-xs font-bold text-ink-muted">
               <button
                 type="button"
@@ -1306,7 +1322,8 @@ export default function ProjectContextPage({
                 )}
               </div>
             )}
-          </section>
+            </section>
+          )}
         </>
       }
       runs={
@@ -1388,7 +1405,10 @@ export default function ProjectContextPage({
           confirmLabel={deletingSchema.blocked ? 'Delete anyway' : undefined}
           onConfirm={async () => {
             try {
-              await deleteExtractionSchema(
+              if (!projectApi.deleteExtractionSchema) {
+                return { message: 'Deleting templates is not available here.' }
+              }
+              await projectApi.deleteExtractionSchema(
                 projectContextId,
                 deletingSchema.extractionSchemaId,
                 { force: deletingSchema.blocked },
@@ -1412,11 +1432,17 @@ export default function ProjectContextPage({
               return null
             } catch (error) {
               if (
-                error instanceof ExtractionSchemaHasExtractionsError &&
+                (error instanceof ExtractionSchemaHasExtractionsError ||
+                  extractBatchErrorCode(error) === 'extraction_schema_has_extractions') &&
                 !deletingSchema.blocked
               ) {
                 setDeletingSchema({ ...deletingSchema, blocked: true })
-                return { message: error.message }
+                return {
+                  message:
+                    error instanceof Error
+                      ? error.message
+                      : 'This template has extractions run against it.',
+                }
               }
               return {
                 message:

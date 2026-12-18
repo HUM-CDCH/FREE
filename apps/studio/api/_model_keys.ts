@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { DBOS } from '@dbos-inc/dbos-sdk'
 import type { ModelConnection } from '../shared/modelConfig.contract.js'
-import { sameModelKeyAddress, type ModelKeyAddress } from '../shared/modelKeys.contract.js'
+import {
+  compareModelKeyRevisions,
+  sameModelKeyAddress,
+  type ModelKeyAddress,
+} from '../shared/modelKeys.contract.js'
 import { ApiError } from './_http.js'
 
 /** How long a provider attempt waits for a page to resend a missing key before it fails with `model_key_required`. */
@@ -25,15 +29,16 @@ export class ModelKeyRequiredError extends ApiError {
 
 /** One `PUT /api/model-keys` request's writes for its account. */
 export type ModelKeyHandoff = {
-  /** Stores the key unless the account signed out since the handoff began; says whether it did. */
-  put(connectionId: string, address: ModelKeyAddress, key: string): boolean
-  remove(connectionId: string): void
+  /** Stores the key unless the account signed out or a newer revision is already held; says whether it did. */
+  put(connectionId: string, address: ModelKeyAddress, key: string, revision?: string): boolean
+  /** Removes the key unless a newer revision is already held; says whether the removal applied (P4R7-8). */
+  remove(connectionId: string, revision?: string): boolean
 }
 
 /** Studio's in-memory copy of the keys pages hand it, per Researcher Account and Model Connection. Never persisted. */
 export type ModelKeyCache = {
-  put(accountId: string, connectionId: string, address: ModelKeyAddress, key: string): void
-  remove(accountId: string, connectionId: string): void
+  put(accountId: string, connectionId: string, address: ModelKeyAddress, key: string, revision?: string): void
+  remove(accountId: string, connectionId: string, revision?: string): void
   /** Sign-out: drops the account's keys and voids every handoff of the account begun before it. */
   forgetAccount(accountId: string): void
   /**
@@ -53,32 +58,76 @@ const slot = (accountId: string, connectionId: string) => `${accountId}\u0000${c
 
 export function createModelKeyCache(): ModelKeyCache {
   const held = new Map<string, Held>()
+  const latestRevisions = new Map<string, { rev: string; kind: 'put' | 'remove' }>()
   const waiters = new Map<string, Set<() => void>>()
   const signOuts = new Map<string, number>()
   const ofAccount = (accountId: string) => [...held.keys()].filter((at) => at.startsWith(`${accountId}\u0000`))
+  const applyPut = (
+    accountId: string,
+    connectionId: string,
+    address: ModelKeyAddress,
+    key: string,
+    revision?: string,
+  ): boolean => {
+    const at = slot(accountId, connectionId)
+    const current = latestRevisions.get(at)
+    if (revision !== undefined) {
+      if (current !== undefined) {
+        const cmp = compareModelKeyRevisions(revision, current.rev)
+        // Reject strictly older puts AND let removals dominate equal-revision conflicts (P4R8-6).
+        if (cmp < 0 || (cmp === 0 && current.kind === 'remove')) {
+          return false
+        }
+      }
+      latestRevisions.set(at, { rev: revision, kind: 'put' })
+    } else if (current !== undefined && current.kind === 'remove') {
+      // An unversioned stale put cannot resurrect a versioned removal.
+      return false
+    }
+    held.set(at, { provider: address.provider, baseUrl: address.baseUrl, key })
+    for (const wake of [...(waiters.get(at) ?? [])]) wake()
+    return true
+  }
+  const applyRemove = (accountId: string, connectionId: string, revision?: string): boolean => {
+    const at = slot(accountId, connectionId)
+    const current = latestRevisions.get(at)
+    if (revision === undefined) {
+      // P4R8-8: Unversioned deletion MUST NOT override a versioned server credential.
+      if (current !== undefined) return false
+      held.delete(at)
+      return true
+    }
+    if (current !== undefined && compareModelKeyRevisions(revision, current.rev) < 0) {
+      return false
+    }
+    // Equal-revision removal wins over put (P4R8-6) and records kind: 'remove'.
+    latestRevisions.set(at, { rev: revision, kind: 'remove' })
+    held.delete(at)
+    return true
+  }
   const cache: ModelKeyCache = {
-    put(accountId, connectionId, address, key) {
-      const at = slot(accountId, connectionId)
-      held.set(at, { provider: address.provider, baseUrl: address.baseUrl, key })
-      for (const wake of [...(waiters.get(at) ?? [])]) wake()
+    put(accountId, connectionId, address, key, revision) {
+      applyPut(accountId, connectionId, address, key, revision)
     },
-    remove(accountId, connectionId) {
-      held.delete(slot(accountId, connectionId))
+    remove(accountId, connectionId, revision) {
+      applyRemove(accountId, connectionId, revision)
     },
     forgetAccount(accountId) {
       for (const at of ofAccount(accountId)) held.delete(at)
+      for (const at of [...latestRevisions.keys()]) {
+        if (at.startsWith(`${accountId}\u0000`)) latestRevisions.delete(at)
+      }
       signOuts.set(accountId, (signOuts.get(accountId) ?? 0) + 1)
     },
     handoff(accountId) {
       const began = signOuts.get(accountId) ?? 0
       return {
-        put(connectionId, address, key) {
+        put(connectionId, address, key, revision) {
           if ((signOuts.get(accountId) ?? 0) !== began) return false
-          cache.put(accountId, connectionId, address, key)
-          return true
+          return applyPut(accountId, connectionId, address, key, revision)
         },
-        remove(connectionId) {
-          cache.remove(accountId, connectionId)
+        remove(connectionId, revision) {
+          return applyRemove(accountId, connectionId, revision)
         },
       }
     },
@@ -120,6 +169,7 @@ export function createModelKeyCache(): ModelKeyCache {
     },
     clear() {
       held.clear()
+      latestRevisions.clear()
     },
   }
   return cache

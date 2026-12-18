@@ -183,6 +183,17 @@ function rust(rows) {
   if (wanted.size || !rows.some(([kind]) => kind === 'Rust')) rows.push(['Rust', 'unresolved-packages', String(wanted.size)])
 }
 
+// Vite reports the private re-export in write-excel-file 4.1.1 as a second package.
+// Attribute only the known metadata-free entry point to its licensed parent. Any
+// changed or orphaned entry must still reach the ordinary GAP checks below.
+export function uiLicensePackages(packages) {
+  const parent = packages.find(p => p?.name === 'write-excel-file')
+  if (parent?.version !== '4.1.1' || parent.identifier !== 'MIT' || !parent.text?.trim()) return packages
+  return packages.filter(p => !(
+    p?.name === 'write-excel-file/universal' && p.version === '1.0.0' && Object.keys(p).length === 2
+  ))
+}
+
 export function notices(root) {
   const { node, python, npm, packages, codex, optionalComponents } = JSON.parse(entry(root, 'versions.json'))
   const nodeRefs = packaged(root, 'licenses/node')
@@ -239,10 +250,10 @@ export function notices(root) {
   }
   const ui = JSON.parse(entry(process.cwd(), 'dist/.vite/license.json') || '[]')
   const expected = new Set([
-    'react', 'react-dom', '@tauri-apps/api', 'pdfjs-dist',
+    'react', 'react-dom', '@tauri-apps/api', '@xstate/react', 'pdfjs-dist', 'xstate', 'write-excel-file',
     '@fontsource-variable/albert-sans', '@fontsource-variable/source-serif-4', '@fontsource/ibm-plex-mono',
   ])
-  for (const p of ui) {
+  for (const p of uiLicensePackages(ui)) {
     expected.delete(p?.name)
     rows.push([p?.name === 'pdfjs-dist' ? 'UI + PDF worker' : 'UI', p?.name, p?.version, p?.identifier, [], [p?.text]])
   }

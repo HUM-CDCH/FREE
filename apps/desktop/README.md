@@ -41,9 +41,9 @@ Open setup wizard**):
    confirmation), or click **Back** / **Skip for now**.
 
 Choose **Create your first project** to begin locally, or **Configure Codex**
-(or **Local archive → Configure models**) to manage connections. Import a PDF
-and create an Article or Unified Catalog template. Select a connection before
-testing a sample.
+(or **Local archive → Configure models**) to manage connections. Import a PDF,
+generate or build an Article or Unified Catalog template, and run single-document
+or pilot extractions directly before approving the template for full batch runs.
 
 For **Codex CLI**, the runtime binaries are **not** bundled in the installer.
 When you choose **Download Codex CLI** (in **Easy setup** Step 1 or **Configure
@@ -77,49 +77,149 @@ stores Codex session credentials in the OS system keychain
 (`cli_auth_credentials_store="keyring"`, with no plaintext `auth.json`
 fallback).
 
-**Configure models** also accepts **OpenAI** and **OpenAI compatible** Chat
-Completions endpoints with a manual model ID, alongside or instead of Codex.
-Use HTTPS for a remote key (loopback HTTP is permitted for local servers). The
-server must support structured JSON, token usage and the requested model ID;
-OpenAI-compatible endpoints have no model discovery or tokenizer endpoint
-requirement. Set the three role selectors (**Chat**, **Template suggestions**,
-**Extraction**) separately or select **Use for all**.
+**Configure models** supports all eight providers matching Studio Web:
+**Ollama** (default `http://127.0.0.1:11434`, optional Bearer token, never
+inheriting `OLLAMA_API_KEY` when keyless), **OpenAI** (fixed
+`https://api.openai.com/v1`), **Anthropic** (fixed
+`https://api.anthropic.com/v1`), **Google** (fixed
+`https://generativelanguage.googleapis.com/v1beta`), **Codex CLI** (managed
+private runtime), **Claude Code** (user-installed external `claude` CLI with
+isolated env, empty temp cwd, stdin-only dynamic prompts and schemas, no tools,
+and eager auth-epoch/account pinning across queued jobs and continuation
+tokens), **OpenAI compatible**, and **vLLM** (with `enable_thinking: false`
+and NuExtract template-generation protocol on Schema Suggestion). Use HTTPS for
+any remote key (loopback HTTP is permitted for local servers). Named
+connections are decoupled from model selection and persisted in SQLite v7
+(`connection` + `route`), allowing separate **Interaction** (Chat), **Schema
+Suggestion**, **Extraction Fields**, and **Extraction Reasoning** routes with
+realistic per-model token limits and saved **Advanced** extraction settings in
+`preference` (`extractionSettings`). Desktop's Article reader currently runs
+the `source_spans` batched regime (`grounding_overflow` configurable; non-`source_spans`
+Article controls are clearly gated in the UI and validated on Apply), while all
+Unified Catalog settings are supported. New Article selections pin automatic
+table row blocks. Resuming a selection or changing just its models keeps the
+original reader settings, including any omitted pins.
+
+For Claude Code, FREE searches `~/.local/bin` and absolute directories on
+`PATH`. Windows requires the native `claude.exe` for automatic discovery.
+An npm `claude.cmd` shim alone is insufficient. Set `FREE_CLAUDE_BIN` to an
+absolute executable path to specify the location.
 
 API keys are session-only in memory by default. **Remember in system keychain**
 uses the OS keychain (`@napi-rs/keyring`) bound to the profile, connection,
-provider, model, and endpoint, and is disabled when persistent storage is
-unavailable. Re-enter a session key for the same saved destination after
-restart. **Forget** revokes the connection and deletes any remembered key.
+provider, and canonical endpoint (`v2` generation-scoped staging so a failed
+Apply never mutates existing saved credentials, with lazy re-keying from legacy
+v6 `v1-model` entries), and is disabled when persistent storage is unavailable.
+Renaming a connection never drops keys, resets migrated route token limits, or
+invalidates active pins; changing a base URL drops any prior stored key and
+requires a fresh destination check. **Forget** revokes the connection and
+deletes any remembered key.
 The connection test sends “Title: Atlante” and a random challenge in the output
-schema. It verifies a real save and readback using an isolated in-memory SQLite
-database. This test precedes every extraction, including a resumed one.
-Check the model, endpoint, document names and schema before confirming.
-A remote model receives extracted text and source excerpts. Provider fees can
-apply. FREE will ask before repeating an unanswered extraction call after a crash.
+schema: HTTP providers send the challenge through their native structured-output
+mechanism first (falling back to prompt-only JSON with the challenge schema only
+after an explicit mechanism-unsupported refusal, never on schema/property
+validation errors), while Claude Code CLI runs its inherently stdin prompt-only
+JSON probe with the same random challenge. It verifies a real save and readback using
+an isolated in-memory SQLite database. This test precedes every extraction,
+including a resumed one (testing both `fields` and `reasoning` destinations when
+configured separately).
+Once a connection is configured and assigned, explicit researcher-triggered chat,
+template generation/edit, result-correction, and extraction actions send directly
+to the assigned provider (matching the web UX). A remote model receives extracted
+text and source excerpts and provider fees can apply. FREE asks for explicit
+confirmation before resuming an interrupted extraction with an unanswered call
+(`unknown > 0`) or a changed/missing target.
 
 ## Templates and review
 
-Use **Create template** for a manual definition or **Project chat** to
-request advice. Each message has a separate preview. The selected provider
-receives only the approved message and instructions. **Reuse message**
-copies the chosen exchange into the draft. The local history belongs to the
-project. Delete the project to remove the history from the active archive.
+Each project supports multiple named templates with versioned revisions
+(`extraction_schema` and `schema_revision`) and a persistent **Project chat**
+(`project_chat`) stored in the local SQLite archive. Delete the project to remove
+its templates and chat history from the active archive.
 
-**Open draft** loads a proposal into the editor. Edits to a saved template create
-a new revision. Run **Try template** on one PDF. Check the sample and choose
-**Approve template** to enable the full extraction or a batch. A completed
-Catalog sample can contain zero entries.
+Open any PDF to work in the same docked right rail as the web Studio:
 
-Select a value or a cell to inspect the supporting passage. Only a literal
-match on the selected path is shown as an exact citation. A highlighted
-area may cover more than the quoted text. In that case the review can
-show the exact match in a short, unambiguous excerpt of the saved text.
-It verifies the original page and keeps the reader's PDF coordinates.
-For conflicting readings choose a value for every disputed part before approving, or correct
-or reject the whole field. A table can be reviewed cell by cell. Undo cell
-decisions before deciding on the entire field. In a field containing both a
-table and other data, use a whole-field decision to finish the review.
-Open the results and decisions header to read or export an earlier version.
+- **Generate template** reads the parsed Markdown of the active PDF (with zero
+  or more optional instructions) to propose a nested schema with field notes,
+  supporting in-flight cancellation (**Stop generating**) and regeneration that
+  preserves field IDs and researcher-authored notes.
+- **Template (`SchemaPanel`)** supports inline auto-saved editing in **Fields**
+  and **Edit as code** views, inline **Record scope** selection, **Excel (.xlsx)
+  codebook import**, and **Template history** with historical revision preview
+  and revision diffs. You can also create, rename, inspect, compare, import, or
+  delete unreferenced templates from the project's **Templates** tab.
+- **Docked chat (`RailChat`)** stays accessible across Chat, Template, and
+  Results views for document Q&A, guided workflow steps, conversational template
+  edits with diff review, and chat-proposed result corrections applied directly
+  to the active review snapshot. Model turns (Q&A, template edits, and
+  correction proposal generation) are cancellable mid-flight; once you apply a
+  proposed correction batch, saving completes for the accepted values with
+  **Discard** disabled until the save finishes.
+- **Single-document and pilot extraction before approval**: run single-document
+  or pilot (up to 5 documents) extractions before template approval. Complete
+  and **Finalize review** on an extraction using that template revision to
+  enable **Approve template** (first approval); later revisions of an already
+  approved template can be re-approved immediately. Full batch runs require an
+  approved template revision. A completed Catalog extraction can contain zero
+  entries.
+- **Durable results, review, history & comparison**: Desktop shares the Studio
+  `DurableResults`, `DocumentMarkdown`, `DocumentHistory`, `ValueHistory`, and
+  `ExtractionCompareView` workspace components backed by the local SQLite v7
+  archive and `parsed_document.v2` projection (including incomplete-page
+  `completed_with_warnings` diagnostics).
+  - **Mid-run input changes (`Change inputs`)**: pause an extraction to edit its
+    template revision, `fields` / `reasoning` model targets, `startPage`, or
+    Catalog concurrency, then adopt the staged selection with optional selective
+    value reprocessing while preserving untouched values and reusing prior
+    committed answers per unchanged role (`replayKeyVersion: 3`, with verified
+    legacy `v2` alias lookup on upgrades).
+  - **Project correction guidance**: researcher edits marked as included supply
+    immutable field-scoped correction examples (`sourceContext` anchored to the
+    parsed document, stripped of display marks, and screened against active and
+    remembered secrets/auth URLs before dispatch) to subsequent calls without
+    invalidating already-answered units.
+  - **First-class Batch Extractions, Compare & Export**: open pilot (up to 5
+    documents on an unapproved template) or full batches (up to 50 documents on
+    an approved template) persisted in `batch_extraction` and
+    `batch_extraction_member` with digest-based replay, explicit re-runs
+    (`force`), all-or-nothing busy checks, side-by-side **Batch Compare** (both
+    `model` and `reviewed` projections), and multi-document CSV/XLSX/JSON
+    **Batch Export** sharing `packages/extraction-result-export`.
+  - **Project pins, per-document management & async multi-PDF ingestion**: pin
+    projects locally in `project_pin`, save copies of stored PDFs through the
+    native save dialog (`saveSourcePdf`), delete individual PDFs when idle
+    (cleaning up orphaned runs and unreferenced PDF blobs), and queue multiple
+    PDF imports asynchronously in `source_ingestion` (staging immutable PDF
+    bytes with SHA-256 inside `<profile>/ingestions/<id>.pdf` at enqueue time so
+    external host paths never enter SQLite) with per-file page layout
+    (`single` / `spread`, splitting 1-bit scanned two-page spreads).
+  - **Value & document history**: inspect all extractions of a document across
+    source revisions (**Document history**), compare extractions side by side,
+    and trace whole-value decisions across runs (**Value history**, per ADR 0049).
+  - **Unified Web-parity exports**: CSV, XLSX (with **Results**, **Extraction**,
+    **Evidence**, and **Disagreements** sheets, NFKC formula-injection
+    protection, and 32,000-character Excel cell truncation), and nested JSON
+    exports share `packages/extraction-result-export` with Studio Web.
+
+Select a value or a cell to inspect the supporting passage across both the
+parsed Markdown view and the PDF viewer (with intermediate value-mark boxes
+placed on committed snapshots). Only a literal match on the selected path is
+shown as an exact citation. A highlighted area may cover more than the quoted
+text. In that case the review can show the exact match in a short, unambiguous
+excerpt of the saved text. It verifies the original page and keeps the reader's
+PDF coordinates. For conflicting readings choose a value for every disputed part
+before approving, or correct or reject the whole field. A table can be reviewed
+cell by cell, or a whole-field decision in Results can replace cell decisions
+directly (matching web Studio). In a field containing both a table and other
+data, use a whole-field decision to finish the review. Open the results and decisions header to read or export an
+earlier version.
+
+> **Intentional Article v2 token-budget difference**: Desktop's offline
+> OpenAI / OpenAI-compatible byte budgeter (`Budget` in `python/reader.py`) sets
+> `upper_bound = True` (reserving one token per UTF-8 byte without calling a
+> remote tokenizer), matching Studio Web's Codex / Claude Code path rather than
+> vLLM's exact model tokenizer. On dense Article documents near the context
+> window limit this can split into slightly smaller conservative batches.
 
 ## PDF models and offline work
 
@@ -179,11 +279,10 @@ apps/desktop/python/.venv/Scripts/python.exe apps/desktop/test/measure_vram.py -
 
 Select **Local OCR** for scans and choose the **OCR model** if you want to override
 the active default for that import or reprocess. If **Local OCR** is off, FREE
-identifies unread pages. Choose **Read with OCR** to create a new source revision
-using the active OCR engine. Earlier jobs keep their own PDF and evidence.
-**PDF reading details** shows the recorded model, version, device and reason for
-CPU fallback. A compatible accelerator is used only if the installed runtime
-supports it.
+identifies unread pages on the project page. Choose **Reprocess** with **Local
+OCR** enabled to create a new source revision using the active OCR engine;
+earlier jobs keep their own PDF and evidence. A compatible accelerator is used
+only if the installed runtime supports it.
 
 Optional **CUDA** acceleration (**Download CUDA** in **PDF models**, or selectable
 in the **Setup wizard**) appears only on Windows and Linux x64 builds that include
@@ -196,43 +295,63 @@ the verified ZIP and the partial files left by a crash.
 FREE stores an independent PDF copy. Reading, reviewing and exporting existing
 results need no weights or network. For offline extraction, supply a local
 OpenAI-compatible model and select its loopback endpoint. No extraction model
-is bundled. Choose **Run all PDFs** after approving the template. Each
-document has independent pause, stop and resume controls. Pause waits for
-pending answers. Stop is permanent. Open **Local archive** and choose **Quit FREE** to suspend active work and
-close the application.
+is bundled. Open the project page and choose **Run extraction** after approving
+the template to run a batch over the remaining PDFs. Each document has
+independent pause, stop and resume controls. Pause waits for pending answers.
+Stop is permanent. Open **Local archive** and choose **Quit FREE** to suspend
+active work and close the application.
+
+> **Documented PDF & OCR differences vs. Web**: Desktop executes **Surya 2**
+> and **Granite Docling v2 2B** locally via `transformers` rather than Web's
+> server-hosted vLLM OCR model catalogue, keeps Docling **TableFormer** gated on
+> locally downloaded table-structure weights in the offline artifacts directory,
+> and applies spread splitting (`layout: "spread"`) to 1-bit scanned spreads
+> (matching Web's 1-bit-only spread-split contract).
 
 ## Backups and recovery
 
 Open **Local archive** and choose **Backup & updates** when work is idle. Save a backup to a protected folder
-outside the live archive. A backup includes the PDFs, source revisions, jobs
-and decisions, plus local conversations, in plain text. Saved jobs retain their model
-and destination for provenance. Credentials and reusable connections are excluded.
-SHA-256 checks detect damage. Only open backups from a trusted source.
+outside the live archive. A backup includes the PDFs, source revisions, jobs,
+batches, project pins, and decisions, plus local conversations, in plain text.
+Saved jobs retain their model and destination for provenance. Credentials and
+reusable connections/routes are excluded, and `source_ingestion` never stores
+external host filesystem paths (any legacy path or staged hash fields are also
+scrubbed before the backup snapshot is compacted). SHA-256 checks
+detect damage. Only open backups from a trusted source.
 
 Restoring makes a new copy. Exit and restart to open it. **Open previous archive** switches back after another restart. Changes to the two copies
 remain separate. Suspended work requires explicit resumption. After a restore,
 configure a connection and explicitly select it when resuming; switching to a
-different connection restarts extraction cleanly from the saved source. An incompatible
+different connection restarts extraction cleanly from the saved source. A
+restored job cannot reuse model replies saved before the backup, even when
+reopening a completed extraction through **Change inputs**. Saved results
+remain available for review. Stopped jobs remain stopped. An incompatible
 archive stays locked against writes. You can restore a verified backup from
 the recovery screen without discarding the original.
 
 ## Verify the build
 
+The notices tests read the pinned supplemental licenses and Vite's generated
+`dist/.vite/license.json`. The command `pnpm --filter free-desktop exec vite build`
+produces the frontend assets and license inventory needed by the notices and
+Rust tests.
+
 ```sh
 pnpm --filter free-desktop typecheck
-pnpm --filter free-desktop test
+pnpm --filter free-desktop run licenses
 pnpm --filter free-desktop build
+pnpm --filter free-desktop test
 pnpm --filter free-desktop test:shell
 pnpm --filter free-desktop checkpoints
 ```
 
 The optional native tests run in an interactive Windows session with the
 development build closed. The tests create separate directories under
-`apps/desktop/.scratch`. The model tests (`m1`, `advice`, `quit`) send only
+`apps/desktop/.scratch`. The model tests (`m1`, `chat`, `quit`) send only
 generated examples to Codex; they require a signed-in Codex session in the
 active `CODEX_HOME` and cached Docling weights (`notray` needs no Codex session
 or `FREE_TEST_MODEL`). In PowerShell, set `FREE_TEST_MODEL` to an accessible
-model ID before running them. For `advice` also set `FREE_TEST_CHAT_MODEL` and
+model ID before running them. For `chat` also set `FREE_TEST_CHAT_MODEL` and
 `FREE_TEST_SCHEMA_MODEL`. Choose three different Codex model IDs for this test.
 The `notray` test starts FREE on a private Windows desktop without Explorer,
 checks that closing minimizes it and reopens it with a second launch.
@@ -243,7 +362,7 @@ Set-Location apps/desktop
 cargo build --manifest-path src-tauri/Cargo.toml --locked --features custom-protocol
 python/.venv/Scripts/python.exe test/fixtures.py .scratch/fixtures
 node test/windows.mjs m1
-node test/windows.mjs advice
+node test/windows.mjs chat
 node test/windows.mjs quit
 node test/windows.mjs notray
 node --import tsx test/native-keyring.mts

@@ -629,8 +629,16 @@ describe('ProviderConfigPage', () => {
     expect(Object.keys(JSON.parse(text))).toEqual(['config'])
     expect(text).not.toMatch(/sk-test|credential/)
     const entry = { provider: 'openai', baseUrl: OPENAI_BASE, key: 'sk-test-typed' }
-    expect(JSON.parse(localStorage.getItem(STORAGE)!)).toEqual({ [OPENAI_ID]: entry })
-    expect(server.bodies('/api/model-keys', 'PUT')[0]).toEqual({ account: ACCOUNT, keys: { [OPENAI_ID]: entry } })
+    expect(JSON.parse(localStorage.getItem(`free.modelKey.v2:${ACCOUNT}:${OPENAI_ID}`)!)).toMatchObject({
+      kind: 'key',
+      ...entry,
+      rev: expect.stringMatching(/^\d+:\d+:/),
+    })
+    expect(server.bodies('/api/model-keys', 'PUT')[0]).toEqual({
+      account: ACCOUNT,
+      keys: { [OPENAI_ID]: entry },
+      revisions: { [OPENAI_ID]: expect.stringMatching(/^\d+:\d+:/) },
+    })
     const order = server.request.mock.calls.map(([url, init]) => `${init?.method ?? 'GET'} ${String(url)}`)
     expect(order.indexOf('PUT /api/model_config')).toBeLessThan(order.indexOf('PUT /api/model-keys'))
     expect(pane.getByText('Key saved in this browser')).toBeInTheDocument()
@@ -676,7 +684,11 @@ describe('ProviderConfigPage', () => {
     await waitFor(() => expect(server.bodies('/api/model-keys', 'PUT')).toHaveLength(1))
     expect(server.puts()[0].connections[0].hasKey).toBe(false)
     expect(localStorage.getItem(STORAGE)).toBeNull()
-    expect(server.bodies('/api/model-keys', 'PUT')[0]).toEqual({ account: ACCOUNT, keys: { [OLLAMA_ID]: null } })
+    expect(server.bodies('/api/model-keys', 'PUT')[0]).toEqual({
+      account: ACCOUNT,
+      keys: { [OLLAMA_ID]: null },
+      revisions: { [OLLAMA_ID]: expect.stringMatching(/^\d+:\d+:/) },
+    })
     expect(pane.queryByText('Key saved in this browser')).not.toBeInTheDocument()
     expect(pane.queryByRole('button', { name: 'Use without a key' })).not.toBeInTheDocument()
   })
@@ -695,7 +707,11 @@ describe('ProviderConfigPage', () => {
     await waitFor(() => expect(server.bodies('/api/model-keys', 'PUT')).toHaveLength(1))
     expect(server.puts()[0].connections.find(({ id }) => id === OPENAI_ID)?.hasKey).toBe(true)
     expect(localStorage.getItem(STORAGE)).toBeNull()
-    expect(server.bodies('/api/model-keys', 'PUT')[0]).toEqual({ account: ACCOUNT, keys: { [OPENAI_ID]: null } })
+    expect(server.bodies('/api/model-keys', 'PUT')[0]).toEqual({
+      account: ACCOUNT,
+      keys: { [OPENAI_ID]: null },
+      revisions: { [OPENAI_ID]: expect.stringMatching(/^\d+:\d+:/) },
+    })
   })
 
   it('a key longer than Studio accepts shows an error, is never probed and cannot be applied', async () => {

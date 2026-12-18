@@ -1,5 +1,7 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { type RefObject, useContext, useEffect, useId, useRef, useState } from 'react'
 import { ConnectionField, FIELD_CLASS } from '../../studio/src/providerConfig/ConnectionField'
+import ProviderConfigPage from '../../studio/src/providerConfig/ProviderConfigPage'
+import { ProviderConfigApiContext } from '../../studio/src/providerConfigApi'
 import { Button, Pill } from '../../studio/src/ui'
 import type {
   CodexCancelResult,
@@ -16,7 +18,16 @@ import type {
   CodexLoginStartResult,
 } from '../src/transport.ts'
 import { call } from './native.ts'
-import { explain, formatBytes, isCodexRuntimeUsable, providers, useSession } from './session.ts'
+import {
+  effectiveRoleSource,
+  explain,
+  formatBytes,
+  formatConnectionIdentity,
+  isCodexRuntimeUsable,
+  providers,
+  roleFallbackSource,
+  useSession,
+} from './session.ts'
 
 const roles = { chat: 'Chat', schema: 'Template suggestions', extract: 'Extraction' }
 const credentials = { none: 'No API key', session: 'Session only', remembered: 'System keychain', forgotten: 'Removal pending' }
@@ -30,10 +41,17 @@ export type CodexCatalogState =
   | { phase: 'done'; result: CodexCatalogResult }
   | { phase: 'error' }
 
+export type HttpModelsState =
+  | { phase: 'idle' }
+  | { phase: 'loading' }
+  | { phase: 'done'; models: { id: string }[] }
+  | { phase: 'error'; message: string }
+
 type Invoke = <T>(method: string, params?: object) => Promise<T>
 
 const AUTH_ERROR_CODES = new Set<CodexAuthErrorCode>([
   'codex_login_failed',
+  'codex_platform_blocked',
   'keyring_unavailable',
   'provider_unavailable',
   'credential_rejected',
@@ -363,12 +381,140 @@ export async function pollCodexAuthStatus(
   return { auth }
 }
 
+export function resetEndpointCredentialsAndModels(handles: {
+  password: { value: string } | null
+  remember: { checked: boolean } | null
+  keyTargetUrl: { current: string }
+  httpModelsGen: { current: number }
+  setHttpModels: (next: HttpModelsState) => void
+  setHttpModel: (next: string) => void
+  setManualModelMode: (next: boolean) => void
+  clearModel?: boolean
+}) {
+  if (handles.password) handles.password.value = ''
+  if (handles.remember) handles.remember.checked = false
+  handles.keyTargetUrl.current = ''
+  handles.httpModelsGen.current += 1
+  handles.setHttpModels({ phase: 'idle' })
+  if (handles.clearModel !== false) {
+    handles.setHttpModel('')
+  }
+  handles.setManualModelMode(false)
+}
+
+export function resolveEndpointApiKey(
+  provider: Spec['provider'],
+  baseUrl: string | undefined,
+  keyTargetUrl: string,
+  rawApiKey: string | undefined,
+): string | undefined {
+  const trimmed = rawApiKey?.trim()
+  if (!trimmed) return undefined
+  if (
+    (provider === 'openai-compatible' || provider === 'ollama' || provider === 'vllm') &&
+    (baseUrl?.trim() ?? '') !== keyTargetUrl.trim()
+  ) {
+    return undefined
+  }
+  return trimmed
+}
+
+export function resolveHttpDropdownModel(
+  discovered: readonly { id: string }[],
+  currentModel: string,
+): string {
+  if (discovered.length === 0) return currentModel
+  return discovered.some(m => m.id === currentModel) ? currentModel : discovered[0]!.id
+}
+
+/**
+ * Reconciles an HTTP model discovery completion against concurrent manual model edits:
+ * never overwrites a model ID the user typed while discovery was in-flight, and never
+ * restores a stale captured model ID when discovery returns empty or fails.
+ */
+export function applyHttpDiscoveryResult(options: {
+  state: HttpModelsState
+  discoveredModel: string
+  currentModel: string
+  userEditedDuringFetch: boolean
+}): {
+  nextModel: string | null
+  manualMode: boolean
+} {
+  const { state, discoveredModel, currentModel, userEditedDuringFetch } = options
+  const hasModels = state.phase === 'done' && state.models.length > 0
+  if (userEditedDuringFetch) {
+    const matchesDiscovered = hasModels && state.models.some(m => m.id === currentModel)
+    return { nextModel: null, manualMode: !matchesDiscovered }
+  }
+  if (!hasModels) {
+    return { nextModel: null, manualMode: true }
+  }
+  return {
+    nextModel: discoveredModel || state.models[0]!.id,
+    manualMode: false,
+  }
+}
+
+export async function fetchHttpModels(
+  invoke: Invoke,
+  params: { providerId: Exclude<Spec['provider'], 'codex-cli'>; baseUrl?: string; apiKey?: string },
+  currentModel: string,
+): Promise<{ state: HttpModelsState; model: string }> {
+  try {
+    const models = await invoke<{ id: string }[]>('listModels', {
+      providerId: params.providerId,
+      ...(params.baseUrl?.trim() ? { baseUrl: params.baseUrl.trim() } : {}),
+      ...(params.apiKey?.trim() ? { apiKey: params.apiKey.trim() } : {}),
+    })
+    if (!Array.isArray(models) || models.length === 0) {
+      return { state: { phase: 'done', models: [] }, model: currentModel }
+    }
+    const selected = currentModel && models.some(m => m.id === currentModel)
+      ? currentModel
+      : models[0]!.id
+    return { state: { phase: 'done', models }, model: selected }
+  } catch (reason) {
+    return {
+      state: { phase: 'error', message: explain(reason) },
+      model: currentModel,
+    }
+  }
+}
+
+export function hasSeparateReasoningRoute(
+  existingRoles?: Partial<Record<Role | 'fields' | 'reasoning', Target | undefined>>,
+): boolean {
+  if (!existingRoles) return false
+  const fieldsTarget = existingRoles.fields ?? existingRoles.extract
+  const reasoningTarget = existingRoles.reasoning
+  return Boolean(
+    reasoningTarget &&
+      (!fieldsTarget ||
+        reasoningTarget.id !== fieldsTarget.id ||
+        reasoningTarget.model !== fieldsTarget.model),
+  )
+}
+
 export async function saveAndAssignConnection(
   invoke: Invoke,
   spec: Spec,
+  existingRoles?: Partial<Record<Role | 'fields' | 'reasoning', Target | undefined>>,
 ): Promise<Target> {
   const target = await invoke<Target>('addConnection', spec)
-  await invoke('assign', { extract: target.id })
+  const preserveSeparateReasoning = hasSeparateReasoningRoute(existingRoles)
+  const onlyIfUnset: Array<'chat' | 'schema'> = []
+  const assignment: Partial<Record<Role, string>> & { onlyIfUnset?: Array<'chat' | 'schema' | 'extract'> } = {
+    ...(!preserveSeparateReasoning ? { extract: target.id } : {}),
+    ...(!existingRoles?.chat ? { chat: target.id } : {}),
+    ...(!existingRoles?.schema ? { schema: target.id } : {}),
+  }
+  if (assignment.chat) onlyIfUnset.push('chat')
+  if (assignment.schema) onlyIfUnset.push('schema')
+  if (onlyIfUnset.length > 0) assignment.onlyIfUnset = onlyIfUnset
+  if (Object.keys(assignment).length > 0) {
+    await invoke('assign', assignment)
+  }
   return target
 }
 
@@ -425,7 +571,17 @@ export function CodexRuntimeCard({
   onSignedOut,
   onRemoved,
 }: CodexRuntimeCardProps) {
-  const { busy, work, applyCodexRuntime } = useSession()
+  const session = useSession()
+  const busy = session?.busy ?? ''
+  const work = session?.work ?? (async (_label: string, op: () => Promise<void | string>) => {
+    try {
+      await op()
+      return true
+    } catch {
+      return false
+    }
+  })
+  const applyCodexRuntime = session?.applyCodexRuntime
   const [confirmOfferId, setConfirmOfferId] = useState<string | null>(
     initialConfirmInstall ? (runtime.offer?.id ?? null) : null,
   )
@@ -930,6 +1086,7 @@ export type NewConnectionProps = {
   initialProvider?: Spec['provider']
   controlledProvider?: Spec['provider']
   initialCatalog?: CodexCatalogState
+  initialHttpModels?: HttpModelsState
   initialModel?: string
   initialAuth?: CodexAuthStatus
   title?: string
@@ -942,6 +1099,7 @@ export function NewConnection({
   initialProvider = 'codex-cli',
   controlledProvider,
   initialCatalog = { phase: 'loading' },
+  initialHttpModels = { phase: 'idle' },
   initialModel = '',
   initialAuth,
   title = 'New connection',
@@ -958,6 +1116,9 @@ export function NewConnection({
   const [ring, setRing] = useState('checking'), [attempt, retry] = useState(0)
   const [codexState, setCodexState] = useState<CodexCatalogState>(initialCatalog)
   const [codexModel, setCodexModel] = useState(initialModel)
+  const [httpModels, setHttpModels] = useState<HttpModelsState>(initialHttpModels)
+  const [httpModel, setHttpModel] = useState(initialModel)
+  const [manualModelMode, setManualModelMode] = useState(false)
   const [codexAttempt, setCodexAttempt] = useState(0)
   const [codexAuth, setCodexAuth] = useState<CodexAuthStatus>(() => deriveInitialCodexAuth(initialCatalog, initialAuth))
   const [authBusy, setAuthBusy] = useState(false)
@@ -967,19 +1128,58 @@ export function NewConnection({
 
   const codexModelRef = useRef(codexModel)
   codexModelRef.current = codexModel
+  const httpModelRef = useRef(httpModel)
+  httpModelRef.current = httpModel
   const mountedRef = useRef(true)
   const loginInFlightRef = useRef(false)
   const pendingLoginRef = useRef(codexAuth.state === 'pending')
   pendingLoginRef.current = provider === 'codex-cli' && (codexAuth.state === 'pending' || loginInFlightRef.current)
   const authGenerationRef = useRef(0)
   const catalogGenerationRef = useRef(0)
+  const httpModelsGenRef = useRef(0)
+  const httpModelEditGenRef = useRef(0)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
+  const baseUrlInput = useRef<HTMLInputElement>(null)
   const password = useRef<HTMLInputElement>(null), remember = useRef<HTMLInputElement>(null)
+  const keyTargetUrlRef = useRef('')
+  const modelFromDiscoveryRef = useRef(false)
+  const prevProviderRef = useRef(provider)
   function clear() {
     if (password.current) password.current.value = ''
     if (remember.current) remember.current.checked = false
+    keyTargetUrlRef.current = ''
+    httpModelsGenRef.current += 1
+    setHttpModels(current => (current.phase === 'idle' ? current : { phase: 'idle' }))
   }
+  function handleBaseUrlChange() {
+    const clearModel = modelFromDiscoveryRef.current
+    modelFromDiscoveryRef.current = false
+    resetEndpointCredentialsAndModels({
+      password: password.current,
+      remember: remember.current,
+      keyTargetUrl: keyTargetUrlRef,
+      httpModelsGen: httpModelsGenRef,
+      setHttpModels,
+      setHttpModel,
+      setManualModelMode,
+      clearModel,
+    })
+  }
+  useEffect(() => {
+    if (prevProviderRef.current === provider) return
+    prevProviderRef.current = provider
+    modelFromDiscoveryRef.current = false
+    resetEndpointCredentialsAndModels({
+      password: password.current,
+      remember: remember.current,
+      keyTargetUrl: keyTargetUrlRef,
+      httpModelsGen: httpModelsGenRef,
+      setHttpModels,
+      setHttpModel,
+      setManualModelMode,
+    })
+  }, [provider])
 
   function invalidateCodexSession(nextAuth: CodexAuthStatus, catalogStatus: 'unauthenticated' | 'not_installed') {
     authGenerationRef.current += 1
@@ -1221,6 +1421,43 @@ export function NewConnection({
   const codexModels = codexRuntimeReady && codexState.phase === 'done' && codexState.result.status === 'ready' ? codexState.result.models : []
   const codexMessage = provider === 'codex-cli' && codexRuntimeReady ? codexCatalogMessage(codexState) : null
   const submitEnabled = canSubmitConnection(provider, codexState, codexModel, codexRuntimeReady, codexAuth.state, authBusy)
+  const httpDiscovered = httpModels.phase === 'done' ? httpModels.models : []
+  const useHttpDropdown = provider !== 'codex-cli' && !manualModelMode && httpDiscovered.length > 0
+  const selectedHttpDropdownModel = useHttpDropdown
+    ? resolveHttpDropdownModel(httpDiscovered, httpModel)
+    : httpModel
+
+  async function loadHttpModels() {
+    if (provider === 'codex-cli') return
+    const usesCustomBaseUrl = provider === 'openai-compatible' || provider === 'ollama' || provider === 'vllm'
+    const baseUrl = usesCustomBaseUrl ? baseUrlInput.current?.value.trim() : undefined
+    const apiKey =
+      provider === 'claude-code'
+        ? undefined
+        : resolveEndpointApiKey(provider, baseUrl, keyTargetUrlRef.current, password.current?.value)?.trim() || undefined
+    if (provider !== 'claude-code' && !apiKey && password.current?.value) clear()
+    const generation = ++httpModelsGenRef.current
+    const editGenAtStart = httpModelEditGenRef.current
+    setHttpModels({ phase: 'loading' })
+    const { state, model } = await fetchHttpModels(
+      call,
+      { providerId: provider, baseUrl, apiKey },
+      httpModelRef.current,
+    )
+    if (!mountedRef.current || httpModelsGenRef.current !== generation) return
+    setHttpModels(state)
+    const outcome = applyHttpDiscoveryResult({
+      state,
+      discoveredModel: model,
+      currentModel: httpModelRef.current,
+      userEditedDuringFetch: httpModelEditGenRef.current !== editGenAtStart,
+    })
+    setManualModelMode(outcome.manualMode)
+    if (outcome.nextModel !== null) {
+      modelFromDiscoveryRef.current = true
+      setHttpModel(outcome.nextModel)
+    }
+  }
   const codexSelectPlaceholder = !codexRuntimeReady
     ? (!codexRuntime?.supported
       ? 'Codex CLI unavailable on this platform'
@@ -1239,18 +1476,22 @@ export function NewConnection({
       event.preventDefault()
       if (!canSubmitConnection(provider, codexState, codexModel, codexRuntimeReady, codexAuth.state, authBusy)) return
       const form = event.currentTarget
-      const apiKey = password.current?.value || undefined
+      const fields = new FormData(form)
+      const baseUrl = fields.get('url') ? String(fields.get('url')) : undefined
+      const apiKey = resolveEndpointApiKey(provider, baseUrl, keyTargetUrlRef.current, password.current?.value)
       const persist = ring === 'available' && !!remember.current?.checked
       clear()
-      const fields = new FormData(form)
-      const model = provider === 'codex-cli' ? codexModel : String(fields.get('model') ?? '').trim()
-      const baseUrl = fields.get('url') ? String(fields.get('url')) : undefined
+      const model = provider === 'codex-cli'
+        ? codexModel
+        : (useHttpDropdown ? selectedHttpDropdownModel : (httpModel.trim() || String(fields.get('model') ?? '').trim()))
       void work('Saving connection…', async () => {
-        const saved = await saveAndAssignConnection(call, { provider, model, baseUrl, apiKey, remember: persist })
+        const saved = await saveAndAssignConnection(call, { provider, model, baseUrl, apiKey, remember: persist }, data.roles)
         // form.reset() also reverts the controlled provider to the first option.
+        modelFromDiscoveryRef.current = false
+        setHttpModel('')
         for (const input of form.querySelectorAll<HTMLInputElement>('input[name=model], input[name=url]')) input.value = ''
         onSaved?.(saved)
-        return 'Connection saved for new extractions.'
+        return 'Connection saved.'
       })
     }}>
       <div className="grid gap-2.5 sm:grid-cols-2">
@@ -1276,6 +1517,11 @@ export function NewConnection({
               }
             }
             clear()
+            modelFromDiscoveryRef.current = false
+            httpModelsGenRef.current += 1
+            setHttpModels({ phase: 'idle' })
+            setHttpModel('')
+            setManualModelMode(false)
             setRing('checking')
             if (controlledProvider === undefined) setUncontrolledProvider(next)
             onProviderChange?.(next)
@@ -1317,20 +1563,115 @@ export function NewConnection({
             </Button>
           </div>
         ) : (
-          <ConnectionField label="Model">
-            <input key={provider} className={FIELD_CLASS} name="model" placeholder="Model ID" required spellCheck={false} maxLength={256} onChange={clear} />
-          </ConnectionField>
+          <div className="flex items-end gap-2">
+            <div className="min-w-0 flex-1">
+              <ConnectionField label="Model">
+                {useHttpDropdown ? (
+                  <select
+                    className={FIELD_CLASS}
+                    name="model"
+                    aria-label="Model"
+                    value={selectedHttpDropdownModel}
+                    onChange={event => {
+                      httpModelEditGenRef.current += 1
+                      modelFromDiscoveryRef.current = true
+                      setHttpModel(event.target.value)
+                    }}
+                    required
+                  >
+                    {httpDiscovered.map(m => (
+                      <option key={m.id} value={m.id}>{m.id}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    key={provider}
+                    className={FIELD_CLASS}
+                    name="model"
+                    placeholder="Model ID"
+                    value={httpModel}
+                    onChange={event => {
+                      httpModelEditGenRef.current += 1
+                      modelFromDiscoveryRef.current = false
+                      setHttpModel(event.target.value)
+                    }}
+                    required
+                    spellCheck={false}
+                    maxLength={256}
+                  />
+                )}
+              </ConnectionField>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              disabled={httpModels.phase === 'loading'}
+              onClick={() => void loadHttpModels()}
+            >
+              {httpModels.phase === 'loading' ? 'Loading…' : 'Fetch models'}
+            </Button>
+            {httpDiscovered.length > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  if (manualModelMode) {
+                    modelFromDiscoveryRef.current = true
+                    setHttpModel(current => resolveHttpDropdownModel(httpDiscovered, current))
+                  }
+                  setManualModelMode(mode => !mode)
+                }}
+              >
+                {manualModelMode ? 'Choose from list' : 'Enter manually'}
+              </Button>
+            )}
+          </div>
         )}
       </div>
-      {provider !== 'codex-cli' && (
+      {provider !== 'codex-cli' && httpModels.phase === 'loading' && (
+        <p role="status" className="text-ink-muted">
+          {provider === 'claude-code' ? 'Checking available Claude Code models…' : 'Checking available models from /models…'}
+        </p>
+      )}
+      {provider !== 'codex-cli' && httpModels.phase === 'error' && (
+        <p role="alert" className="text-danger">{httpModels.message} Enter the model ID manually.</p>
+      )}
+      {provider !== 'codex-cli' && httpModels.phase === 'done' && httpDiscovered.length === 0 && (
+        <p role="status" className="text-ink-muted">
+          {provider === 'claude-code'
+            ? 'No models returned by Claude Code. Enter the model ID manually.'
+            : 'No models returned by /models. Enter the model ID manually.'}
+        </p>
+      )}
+      {provider !== 'codex-cli' && provider !== 'claude-code' && (
         <div key={provider} className="space-y-2.5">
-          {provider === 'openai-compatible' ?
+          {provider === 'openai-compatible' || provider === 'ollama' || provider === 'vllm' ? (
             <ConnectionField label="Base URL">
-              <input name="url" type="url" className={FIELD_CLASS} placeholder="https://…/v1" spellCheck={false} maxLength={2048} required onChange={clear} />
-            </ConnectionField> :
-            <p>OpenAI · <code>https://api.openai.com/v1/chat/completions</code></p>}
-          <ConnectionField label={provider === 'openai' ? 'API key' : 'API key (optional)'}>
-            <input {...keyProps} ref={password} name="key" required={provider === 'openai'} data-1p-ignore />
+              <input
+                ref={baseUrlInput}
+                name="url"
+                type="url"
+                className={FIELD_CLASS}
+                placeholder={provider === 'ollama' ? 'http://127.0.0.1:11434' : 'https://…/v1'}
+                spellCheck={false}
+                maxLength={2048}
+                required={provider !== 'ollama'}
+                onChange={handleBaseUrlChange}
+              />
+            </ConnectionField>
+          ) : provider === 'anthropic' ? (
+            <p>Anthropic · <code>https://api.anthropic.com/v1</code></p>
+          ) : provider === 'google' ? (
+            <p>Google · <code>https://generativelanguage.googleapis.com/v1beta</code></p>
+          ) : (
+            <p>OpenAI · <code>https://api.openai.com/v1/chat/completions</code></p>
+          )}
+          <ConnectionField label={provider === 'openai' || provider === 'anthropic' || provider === 'google' ? 'API key' : 'API key (optional)'}>
+            <input {...keyProps} ref={password} name="key" required={provider === 'openai' || provider === 'anthropic' || provider === 'google'} data-1p-ignore onChange={() => {
+              keyTargetUrlRef.current = baseUrlInput.current?.value.trim() ?? ''
+              httpModelsGenRef.current += 1
+              setHttpModels(current => (current.phase === 'idle' ? current : { phase: 'idle' }))
+            }} />
           </ConnectionField>
           <label className="flex items-center gap-2 font-semibold text-ink">
             <input ref={remember} name="remember" type="checkbox" className="accent-accent" disabled={ring !== 'available'} />
@@ -1373,61 +1714,160 @@ export function NewConnection({
     </>}
     <div className="flex flex-wrap items-center gap-2">
       <Button type="submit" form={formId} variant="positive" disabled={!submitEnabled || !!busy}>{submitLabel}</Button>
-      <p>Saving sets this model for new extractions.</p>
+      <p>
+        {hasSeparateReasoningRoute(data.roles)
+          ? 'Saving adds this connection without overwriting your separate Extraction and Reasoning routes. Manage extraction routes in Configure models.'
+          : 'Saving sets this model for extraction, and for chat and template suggestions if unset.'}
+      </p>
     </div>
   </div>
 }
 
 export function RoleAssignmentsSection() {
-  const { data: { connections, roles: assigned }, busy, work } = useSession()
+  const { data, busy, work, connect } = useSession()
+  const { connections, connectionRecords, roles: assigned } = data
   if (!connections.length) return null
-  const assign = (changes: Partial<Record<Role, string | null>>) =>
-    work('Updating models…', () => call('assign', changes))
+  const fieldsTarget = assigned.fields ?? assigned.extract
+  const reasoningTarget = assigned.reasoning
+  const hasSeparateReasoning = hasSeparateReasoningRoute(assigned)
+  const assign = (
+    changes: Partial<Record<Role, string | null>> & { replaceSeparateReasoning?: boolean },
+  ) => work('Updating models…', () => call('assign', changes))
   return (
     <section className="space-y-2 border-t border-line pt-3">
       <h3 className="text-content font-bold text-ink">Models for new work</h3>
       <div className="grid gap-2.5 sm:grid-cols-3">
-        {(Object.keys(roles) as Role[]).map(role => <ConnectionField key={role} label={roles[role]}>
-          <select className={FIELD_CLASS} aria-label={roles[role]} value={assigned[role]?.id ?? ''}
-            disabled={!!busy}
-            onChange={event => assign({ [role]: event.target.value || null })}>
-            <option value="">None</option>
-            {connections.map((t, i) => t.credential !== 'forgotten' &&
-              <option value={t.id} key={t.id}>{i + 1} · {t.model} · {t.baseUrl}</option>)}
-          </select>
-        </ConnectionField>)}
+        {(Object.keys(roles) as Role[]).map(role => {
+          const assignedTarget = role === 'extract' ? fieldsTarget : assigned[role]
+          const source = effectiveRoleSource(data, role)
+          const fallback = roleFallbackSource(data, role)
+          const emptyLabel = fallback.kind === 'chat'
+            ? 'Follows Chat'
+            : fallback.kind === 'extract'
+              ? 'Follows Extraction'
+              : 'None'
+          const matchedIndex = assignedTarget ? connections.findIndex(t => t.id === assignedTarget.id) : -1
+          const matchedConn = matchedIndex >= 0 ? connections[matchedIndex] : undefined
+          const isCustomRoleModel = Boolean(
+            assignedTarget &&
+              (!matchedConn ||
+                matchedConn.credential === 'forgotten' ||
+                matchedConn.model.trim().length === 0 ||
+                (assignedTarget.model.trim().length > 0 && assignedTarget.model !== matchedConn.model)),
+          )
+          const customValue = isCustomRoleModel && assignedTarget ? `__role__:${role}:${assignedTarget.id}` : ''
+          const selectValue = isCustomRoleModel ? customValue : (assignedTarget?.id ?? '')
+          const lockedBySeparateReasoning = role === 'extract' && hasSeparateReasoning
+          return (
+            <div key={role} className="min-w-0">
+              <ConnectionField label={roles[role]}>
+                <select className={FIELD_CLASS} aria-label={roles[role]} value={selectValue}
+                  disabled={!!busy || lockedBySeparateReasoning}
+                  onChange={event => {
+                    const next = event.target.value
+                    if (customValue && next === customValue) return
+                    void assign({ [role]: next || null })
+                  }}>
+                  <option value="">{emptyLabel}</option>
+                  {isCustomRoleModel && assignedTarget && (
+                    <option value={customValue}>
+                      {matchedIndex >= 0 ? `${matchedIndex + 1} · ` : ''}
+                      {formatConnectionIdentity(assignedTarget.id, connectionRecords)
+                        ? `${formatConnectionIdentity(assignedTarget.id, connectionRecords)} · `
+                        : ''}
+                      {assignedTarget.model} · {assignedTarget.baseUrl}
+                    </option>
+                  )}
+                  {connections.map((t, i) => {
+                    if (t.credential === 'forgotten' || t.model.trim().length === 0) return null
+                    const accountLabel = formatConnectionIdentity(t.id, connectionRecords)
+                    return (
+                      <option value={t.id} key={t.id}>
+                        {i + 1} · {accountLabel ? `${accountLabel} · ` : ''}{t.model} · {t.baseUrl}
+                      </option>
+                    )
+                  })}
+                </select>
+              </ConnectionField>
+              {!assignedTarget && source.kind !== 'none' && source.target && (
+                <p className="mt-1 truncate text-[11px] text-ink-muted" title={`${emptyLabel} (${source.target.model})`}>
+                  {emptyLabel} · {source.target.model}
+                </p>
+              )}
+            </div>
+          )
+        })}
       </div>
-      <p>Existing runs keep their original settings.</p>
+      {hasSeparateReasoning && reasoningTarget && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-surface-muted/60 px-3 py-2 text-[11.5px] text-ink-muted">
+          <span>
+            Separate Reasoning model active:{' '}
+            <strong className="text-ink">
+              {formatConnectionIdentity(reasoningTarget.id, connectionRecords)
+                ? `${formatConnectionIdentity(reasoningTarget.id, connectionRecords)} · `
+                : ''}
+              {reasoningTarget.model}
+            </strong>{' '}
+            ({reasoningTarget.baseUrl}). Edit Extraction and Reasoning routes in Configure models so Reasoning is not overwritten.
+          </span>
+          {typeof connect === 'function' && (
+            <Button type="button" size="sm" variant="secondary" disabled={!!busy} onClick={connect}>
+              Configure models
+            </Button>
+          )}
+        </div>
+      )}
+      <p>Unset roles fall back automatically: Template suggestions → Chat → Extraction. Existing runs keep their original settings.</p>
     </section>
   )
 }
 
 export function SavedConnectionsSection() {
-  const { data: { connections, sessionMissing, codexRuntime }, busy, work } = useSession()
+  const { data: { connections, connectionRecords, sessionMissing, codexRuntime }, busy, work } = useSession()
   const [removing, setRemoving] = useState('')
   if (!connections.length) return null
-  const assign = (changes: Partial<Record<Role, string | null>>) =>
-    work('Updating models…', () => call('assign', changes))
+  const assign = (
+    changes: Partial<Record<Role, string | null>> & { replaceSeparateReasoning?: boolean },
+  ) => work('Updating models…', () => call('assign', changes))
   return (
     <section className="space-y-2 border-t border-line pt-3">
       <h3 className="text-content font-bold text-ink">Saved connections</h3>
       <p>Testing sends “Title: Atlante” and a JSON schema with a random code. FREE saves and reads back the result in memory. PDFs stay on this device.</p>
       {connections.map((target, i) => {
         const { id, model, baseUrl, provider, credential } = target
+        const hasModel = model.trim().length > 0
         const missing = credential === 'session' && sessionMissing.includes(id)
         const codexBadge = provider === 'codex-cli' ? savedCodexRuntimeBadge(codexRuntime) : null
+        const accountLabel = formatConnectionIdentity(id, connectionRecords)
         const identity = JSON.stringify([id, provider, model, baseUrl])
         return <section key={identity} className="space-y-2 rounded-xl border border-line bg-surface p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h4 className="font-bold text-ink">{i + 1} · {providers[provider]} · {model}</h4>
+            <h4 className="font-bold text-ink">
+              {i + 1} · {providers[provider]} · {hasModel ? model : 'No model selected'}{accountLabel ? ` · ${accountLabel}` : ''}
+            </h4>
             <div className="flex flex-wrap items-center gap-1.5">
               {codexBadge && <Pill tone={codexBadge.tone}>{codexBadge.label}</Pill>}
+              {!hasModel && <Pill tone="stale">Model not selected</Pill>}
               <Pill tone={missing || credential === 'forgotten' ? 'stale' : 'neutral'}>
                 {missing ? 'Session key missing' : credentials[credential]}
               </Pill>
             </div>
           </div>
-          <p className="font-mono">{baseUrl}{provider === 'codex-cli' ? ' · ChatGPT account' : '/chat/completions'}</p>
+          <p className="font-mono">
+            {baseUrl}
+            {provider === 'codex-cli'
+              ? ' · ChatGPT account'
+              : provider === 'claude-code'
+                ? ' · Claude Code CLI'
+                : provider === 'ollama'
+                  ? ''
+                  : '/chat/completions'}
+          </p>
+          {!hasModel && (
+            <p className="text-ink-muted">
+              Choose a model for this connection in Configure models before assigning or testing it.
+            </p>
+          )}
           {codexBadge && (
             <p className="text-ink-muted">
               {!codexRuntime?.supported
@@ -1439,14 +1879,21 @@ export function SavedConnectionsSection() {
           )}
           {missing && removing !== identity && <form className="flex flex-wrap items-end gap-2" autoComplete="off" onSubmit={event => {
             event.preventDefault()
-            const apiKey = new FormData(event.currentTarget).get('sessionKey')
-            event.currentTarget.reset()
+            const form = event.currentTarget
+            const rawSessionKey = new FormData(form).get('sessionKey')
+            const apiKey = typeof rawSessionKey === 'string' ? rawSessionKey.trim() : ''
             void work('Restoring session…', async () => {
-              await call('reauthorize', { target, apiKey })
+              await call(
+                'reauthorize',
+                hasModel
+                  ? { target, apiKey }
+                  : { connectionId: id, apiKey, expectedProvider: provider, expectedBaseUrl: baseUrl },
+              )
+              form.reset()
               return 'The key is available for this session.'
             })
           }}>
-            <ConnectionField label={'Session key for ' + model}>
+            <ConnectionField label={'Session key for ' + (hasModel ? model : providers[provider])}>
               <input {...keyProps} name="sessionKey" data-1p-ignore required disabled={!!busy} />
             </ConnectionField>
             <Button type="submit" disabled={!!busy}>Restore session</Button>
@@ -1458,8 +1905,8 @@ export function SavedConnectionsSection() {
               <Button type="button" variant="danger" disabled={!!busy} onClick={() => work('Removing connection…', () => call('forget', { id }))}>Confirm removal</Button>
             </> : <>
               {credential !== 'forgotten' && <>
-                <Button type="button" disabled={!!busy} onClick={() => assign({ chat: id, schema: id, extract: id })}>Use for all</Button>
-                <Button type="button" disabled={missing || !!codexBadge || !!busy} onClick={() => work('Testing connection…', async () => {
+                <Button type="button" disabled={!hasModel || !!busy} onClick={() => assign({ chat: id, schema: id, extract: id, replaceSeparateReasoning: true })}>Use for all</Button>
+                <Button type="button" disabled={!hasModel || missing || !!codexBadge || !!busy} onClick={() => work('Testing connection…', async () => {
                   await call('probe', { id })
                   return 'Connection tested successfully with ' + model + '.'
                 })}>Test connection</Button>
@@ -1473,8 +1920,269 @@ export function SavedConnectionsSection() {
   )
 }
 
-export default function Connections({ initialProvider = 'codex-cli' }: { initialProvider?: Spec['provider'] } = {}) {
+/**
+ * Managed Codex CLI runtime & OAuth sign-in panel rendered inside Studio's `ConnectionsTab`
+ * `renderProviderRuntime('codex-cli')` slot.
+ */
+export function CodexProviderRuntimePanel({
+  initialRuntime = null,
+  invoke = call,
+  onRefreshModels,
+  onInvalidateModels,
+  onAuthStateObserved,
+}: {
+  initialRuntime?: CodexRuntimeSnapshot | null
+  invoke?: Invoke
+  onRefreshModels?: () => void
+  onInvalidateModels?: () => void
+  onAuthStateObserved?: (status: CodexAuthStatus) => void
+} = {}) {
+  const session = useSession()
+  const codexRuntime = session?.data?.codexRuntime ?? initialRuntime
+  const codexRuntimeReady = isCodexRuntimeUsable(codexRuntime)
+  const [codexAuth, setCodexAuth] = useState<CodexAuthStatus>(() =>
+    codexRuntimeReady ? { state: 'unauthenticated' } : { state: 'not_installed' },
+  )
+  const [authBusy, setAuthBusy] = useState(false)
+  const [browserLaunchFailed, setBrowserLaunchFailed] = useState(false)
+  const [copiedState, setCopiedState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const [copiedToggle, setCopiedToggle] = useState(false)
+  const mountedRef = useRef(true)
+  const authGenRef = useRef(0)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const onRefreshModelsRef = useRef(onRefreshModels)
+  onRefreshModelsRef.current = onRefreshModels
+  const onInvalidateModelsRef = useRef(onInvalidateModels)
+  onInvalidateModelsRef.current = onInvalidateModels
+  const onAuthStateObservedRef = useRef(onAuthStateObserved)
+  onAuthStateObservedRef.current = onAuthStateObserved
+  const prevRuntimeReadyRef = useRef(codexRuntimeReady)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      clearTimeout(copyTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    const wasReady = prevRuntimeReadyRef.current
+    prevRuntimeReadyRef.current = codexRuntimeReady
+    if (!codexRuntimeReady) {
+      authGenRef.current += 1
+      const next: CodexAuthStatus = { state: 'not_installed' }
+      setCodexAuth(next)
+      setAuthBusy(false)
+      onAuthStateObservedRef.current?.(next)
+      if (wasReady && !onAuthStateObservedRef.current) onRefreshModelsRef.current?.()
+      return
+    }
+    let active = true
+    const gen = ++authGenRef.current
+    void fetchCodexAuthStatus(invoke).then(status => {
+      if (active && mountedRef.current && authGenRef.current === gen) {
+        setCodexAuth(status)
+        onAuthStateObservedRef.current?.(status)
+        if (!wasReady && !onAuthStateObservedRef.current) onRefreshModelsRef.current?.()
+      }
+    })
+    return () => { active = false }
+  }, [codexRuntimeReady, invoke])
+
+  useEffect(() => {
+    if (!codexRuntimeReady || codexAuth.state !== 'pending') return
+    let active = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const gen = authGenRef.current
+    async function poll() {
+      const next = await fetchCodexAuthStatus(invoke)
+      if (!active || !mountedRef.current || authGenRef.current !== gen) return
+      setCodexAuth(next)
+      onAuthStateObservedRef.current?.(next)
+      if (next.state === 'authenticated') {
+        setBrowserLaunchFailed(false)
+        if (!onAuthStateObservedRef.current) onRefreshModelsRef.current?.()
+        return
+      }
+      if (next.state === 'pending') {
+        timer = setTimeout(() => { void poll() }, 1000)
+      }
+    }
+    timer = setTimeout(() => { void poll() }, 1000)
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [codexRuntimeReady, codexAuth.state, codexAuth.loginId, invoke])
+
+  async function beginLogin() {
+    const gen = ++authGenRef.current
+    const isStale = () => !mountedRef.current || authGenRef.current !== gen
+    setAuthBusy(true)
+    setBrowserLaunchFailed(false)
+    setCopiedState('idle')
+    try {
+      const { status, browserOpened } = await startCodexLoginFlow(invoke, isStale)
+      if (isStale()) return
+      setCodexAuth(status)
+      onAuthStateObservedRef.current?.(status)
+      if (status.state === 'pending') setBrowserLaunchFailed(!browserOpened)
+      if (status.state === 'authenticated' && !onAuthStateObservedRef.current) onRefreshModelsRef.current?.()
+    } finally {
+      if (authGenRef.current === gen && mountedRef.current) setAuthBusy(false)
+    }
+  }
+
+  async function openBrowser() {
+    if (!codexAuth.authUrl) return
+    const gen = authGenRef.current
+    setBrowserLaunchFailed(false)
+    try {
+      await invoke<null>('openCodexLoginUrl', { url: codexAuth.authUrl })
+    } catch {
+      if (mountedRef.current && authGenRef.current === gen) setBrowserLaunchFailed(true)
+    }
+  }
+
+  async function copyUrl() {
+    if (!codexAuth.authUrl) return
+    const ok = await copyText(codexAuth.authUrl)
+    if (!mountedRef.current) return
+    clearTimeout(copyTimerRef.current)
+    setCopiedState(ok ? 'copied' : 'failed')
+    setCopiedToggle(t => !t)
+    copyTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setCopiedState('idle')
+    }, 2000)
+  }
+
+  async function cancelLogin() {
+    const gen = ++authGenRef.current
+    setAuthBusy(false)
+    setBrowserLaunchFailed(false)
+    setCopiedState('idle')
+    setCodexAuth({ state: 'unauthenticated' })
+    const status = await cancelCodexLoginFlow(invoke)
+    if (mountedRef.current && authGenRef.current === gen) {
+      setCodexAuth(status)
+      onAuthStateObservedRef.current?.(status)
+    }
+  }
+
+  async function logout() {
+    const gen = ++authGenRef.current
+    // Immediately invalidate every Codex catalog BEFORE awaiting logout so switching tabs mid-logout never exposes stale models.
+    onInvalidateModelsRef.current?.()
+    setAuthBusy(true)
+    setBrowserLaunchFailed(false)
+    setCopiedState('idle')
+    try {
+      const { auth } = await logoutCodexFlow(invoke, '')
+      // Deliver auth completion & provider-wide refresh to the editor independently of this child's mount lifetime.
+      onAuthStateObservedRef.current?.(auth)
+      onRefreshModelsRef.current?.()
+      if (mountedRef.current && authGenRef.current === gen) {
+        setCodexAuth(auth)
+      }
+    } finally {
+      if (mountedRef.current && authGenRef.current === gen) setAuthBusy(false)
+    }
+  }
+
+  async function switchAccount() {
+    const gen = ++authGenRef.current
+    const isStale = () => !mountedRef.current || authGenRef.current !== gen
+    // Immediately invalidate every Codex catalog BEFORE awaiting account replacement.
+    onInvalidateModelsRef.current?.()
+    setAuthBusy(true)
+    setBrowserLaunchFailed(false)
+    setCopiedState('idle')
+    setCodexAuth({ state: 'unauthenticated' })
+    try {
+      const { auth } = await logoutCodexFlow(invoke, '')
+      onAuthStateObservedRef.current?.(auth)
+      if (auth.state === 'error' || isStale()) {
+        onRefreshModelsRef.current?.()
+        if (mountedRef.current && authGenRef.current === gen) setCodexAuth(auth)
+        return
+      }
+      const { status, browserOpened } = await startCodexLoginFlow(invoke, isStale)
+      onAuthStateObservedRef.current?.(status)
+      onRefreshModelsRef.current?.()
+      if (isStale()) return
+      setCodexAuth(status)
+      if (status.state === 'pending') setBrowserLaunchFailed(!browserOpened)
+    } finally {
+      if (mountedRef.current && authGenRef.current === gen) setAuthBusy(false)
+    }
+  }
+
+  return (
+    <div className="space-y-2.5" data-testid="desktop-codex-runtime">
+      {codexRuntime && (
+        <CodexRuntimeCard
+          runtime={codexRuntime}
+          authInUse={authBusy || codexAuth.state === 'pending'}
+          onSignedOut={() => {
+            authGenRef.current += 1
+            setAuthBusy(false)
+            const next: CodexAuthStatus = { state: 'unauthenticated' }
+            setCodexAuth(next)
+            onAuthStateObservedRef.current?.(next)
+            onRefreshModelsRef.current?.()
+          }}
+          onRemoved={() => {
+            authGenRef.current += 1
+            setAuthBusy(false)
+            const next: CodexAuthStatus = { state: 'not_installed' }
+            setCodexAuth(next)
+            onAuthStateObservedRef.current?.(next)
+            onRefreshModelsRef.current?.()
+          }}
+        />
+      )}
+      {codexRuntimeReady && (
+        <CodexAuthSection
+          auth={codexAuth}
+          busy={authBusy}
+          browserLaunchFailed={browserLaunchFailed}
+          copiedState={copiedState}
+          copiedToggle={copiedToggle}
+          onStartLogin={() => void beginLogin()}
+          onOpenBrowser={() => void openBrowser()}
+          onCopyUrl={() => void copyUrl()}
+          onCancelLogin={() => void cancelLogin()}
+          onLogout={() => void logout()}
+          onSwitchAccount={() => void switchAccount()}
+        />
+      )}
+    </div>
+  )
+}
+
+export default function Connections({
+  onClose,
+  initialFocusRef,
+  initialProvider = 'codex-cli',
+  onBusyChange,
+}: {
+  onClose?: () => void
+  initialFocusRef?: RefObject<HTMLButtonElement | null>
+  initialProvider?: Spec['provider']
+  onBusyChange?: (busy: boolean) => void
+} = {}) {
+  const providerConfigApi = useContext(ProviderConfigApiContext)
   const [provider, setProvider] = useState<Spec['provider']>(initialProvider)
+  if (providerConfigApi) {
+    return (
+      <ProviderConfigPage
+        onClose={onClose ?? (() => {})}
+        initialFocusRef={initialFocusRef}
+        onBusyChange={onBusyChange}
+      />
+    )
+  }
   return <div className="space-y-4 text-compact text-ink-muted [overflow-wrap:anywhere]">
     <NewConnection controlledProvider={provider} onProviderChange={setProvider} />
     <RoleAssignmentsSection />

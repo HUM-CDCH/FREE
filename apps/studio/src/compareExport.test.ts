@@ -181,7 +181,7 @@ describe('compareExport', () => {
       [...files['xl/workbook.xml']!.matchAll(/<sheet\b[^>]*name="([^"]+)"/g)].map((m) => m[1]),
     ).toEqual(['Comparison', 'Summary', 'Template Changes', 'Composite Details', 'Different Readings'])
     expect(files['xl/sharedStrings.xml']).toContain("'=SUM(A1)")
-    expect(files['xl/sharedStrings.xml']).toContain('[cut: the full value is in Studio]')
+    expect(files['xl/sharedStrings.xml']).toContain('[cut: the full value is in FREE]')
   })
 
   it('builds Batch Compare CSV and XLSX with Documents, Summary, and Template Changes sheets', async () => {

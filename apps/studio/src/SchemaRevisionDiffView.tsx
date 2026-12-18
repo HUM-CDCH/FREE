@@ -501,6 +501,7 @@ export type SchemaRevisionDiffViewProps = {
   initialToRevisionId?: string | null
   currentRevision?: InlineCurrentSchema | null
   preloadedRevisions?: ReadonlyMap<string, SchemaRevision> | null
+  loadRevision?: (schemaRevisionId: string, signal?: AbortSignal) => Promise<SchemaRevision>
   layout?: 'rail' | 'wide'
   onLayoutChange?: (layout: 'rail' | 'wide') => void
   onRevisionsChange?: (fromRevisionId: string, toRevisionId: string) => void
@@ -516,6 +517,7 @@ export default function SchemaRevisionDiffView({
   initialToRevisionId,
   currentRevision,
   preloadedRevisions,
+  loadRevision,
   layout = 'rail',
   onLayoutChange,
   onRevisionsChange,
@@ -553,6 +555,7 @@ export default function SchemaRevisionDiffView({
     toRevisionId: effectiveTo,
     currentRevision,
     preloadedRevisions,
+    loadRevision,
   })
 
   const swap = () => {

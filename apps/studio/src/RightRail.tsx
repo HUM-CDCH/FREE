@@ -77,7 +77,7 @@ type RightRailProps = {
   onReviewProgress?:(progress:DurableReviewProgress|null)=>void
   onReviewFinalized?:()=>void
   /** Run extraction from the chat's step, where the workspace offers it. */
-  run?: { start: () => void; available: boolean } | null
+  run?: { start: () => void; available: boolean; restartUnavailableReason?: string | null } | null
   /** The latest Extraction's commands, which the chat's step offers while it can go on. */
   control?: { command: (action: 'pause' | 'resume' | 'retry' | 'stop') => void; busy: boolean } | null
   /** The project's workflow, which the chat's steps lead. */
@@ -179,17 +179,49 @@ function RightRail({
   const schemaSnap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const schemaReady = schemaSnap.view === 'editing'
   const shown = inspection.attempt ?? extraction.attempt
-  // The chat corrects the result Results shows, at the snapshot it shows, unless it is shown read-only (ADR 0035).
-  const shownExtractionId = shown?.extractionId ?? null
-  const shownSnapshot = inspection.cut?.snapshotVersion ?? null
-  const correctionTarget = useMemo(() => shownExtractionId && !inspection.readOnly
-    ? { extractionId: shownExtractionId, snapshotVersion: shownSnapshot } : null, [shownExtractionId, shownSnapshot, inspection.readOnly])
   const shownReader = inspection.reader
+  const inspectedReading = useDurableReading(shownReader === latestReader ? null : shownReader)
+  const shownReading = shownReader === latestReader ? latestReading : inspectedReading
+  // The chat corrects the result Results actually displays (including local History cuts), never read-only cuts (ADR 0035).
+  const shownExtractionId = shown?.extractionId ?? null
+  const cutKey = `${shownExtractionId ?? ''}:${inspection.cut ? `${inspection.cut.snapshotVersion}:${inspection.cut.feedbackVersion}` : 'live'}`
+  const [displayedCut, setDisplayedCut] = useState<{
+    cutKey: string
+    extractionId: string
+    snapshotVersion: number
+    feedbackVersion: number
+    readOnly: boolean
+  } | null>(null)
+  const handleDisplayedCut = useCallback(
+    (next: { extractionId: string; snapshotVersion: number; feedbackVersion: number; readOnly: boolean } | null) => {
+      setDisplayedCut(next ? { ...next, cutKey } : null)
+    },
+    [cutKey],
+  )
+  const activeDisplayedCut = displayedCut?.cutKey === cutKey && displayedCut.extractionId === shownExtractionId
+    ? displayedCut
+    : null
+  // When a linked historical/finalized review cut was requested (inspection.cut !== null), never allow
+  // chat corrections while it is still loading or if loading failed (activeDisplayedCut === null).
+  const awaitingLinkedCut = inspection.cut !== null && activeDisplayedCut === null
+  // Distinguish (a) inspecting another Extraction (`inspection.readOnly`, where Web keeps latest
+  // `control` and host-allowed `run` reachable per chatGuide) from (b) a local historical decision
+  // cut opened inside Results on the latest Extraction (`localHistoricalCutReadOnly`).
+  const localHistoricalCutReadOnly = !inspection.readOnly && (Boolean(activeDisplayedCut?.readOnly) || awaitingLinkedCut)
+  const shownReadOnly = inspection.readOnly || localHistoricalCutReadOnly
+  const shownPage = shownReading?.latestPage?.extractionId === shownExtractionId
+    ? shownReading.latestPage
+    : null
+  const shownSnapshot = activeDisplayedCut?.snapshotVersion
+    ?? (inspection.cut === null ? shownPage?.snapshotVersion ?? null : null)
+  const correctionTarget = useMemo(() => shownExtractionId && !shownReadOnly
+    ? { extractionId: shownExtractionId, snapshotVersion: shownSnapshot } : null, [shownExtractionId, shownSnapshot, shownReadOnly])
   // A request the template cannot hold is proposed as a template change (ADR 0037), with the chat as it is by then.
   const proposeTemplateChange = useRef(chat.proposeTemplateChange)
   useEffect(() => { proposeTemplateChange.current = chat.proposeTemplateChange })
   const corrections = useResultCorrections({
     target: correctionTarget,
+    document: chatScope ? { sourceDocumentId: chatScope.sourceDocumentId, name: chatScope.name } : null,
     say: chat.appendMessage,
     onSaved: useCallback(() => { void shownReader?.refresh() }, [shownReader]),
     onTemplateChange: useCallback((instruction: string, history: ChatHistory) => { void proposeTemplateChange.current(instruction, history) }, []),
@@ -300,8 +332,12 @@ function RightRail({
   // The changes the chat proposes show on their values in Results, as a template change shows in the Template view;
   // a new proposal opens Results unless it is already shown.
   const pendingCorrections = corrections.pending
-  const proposed = useMemo(() => pendingCorrections && { key: pendingCorrections.request, extractionId: pendingCorrections.proposal.extractionId,
-    changes: new Map(pendingCorrections.proposal.corrections.map((correction) => [correction.valueId, correction] as const)) }, [pendingCorrections])
+  const proposed = useMemo(() => pendingCorrections && {
+    key: pendingCorrections.request,
+    extractionId: pendingCorrections.proposal.extractionId,
+    snapshotVersion: pendingCorrections.proposal.snapshotVersion,
+    changes: new Map(pendingCorrections.proposal.corrections.map((correction) => [correction.valueId, correction] as const)),
+  }, [pendingCorrections])
   const proposalRequest = pendingCorrections?.request ?? null
   const showProposal = useEffectEvent(() => { if (activeView !== 'results') handleViewChange('results') })
   useEffect(() => { if (proposalRequest !== null) showProposal() }, [proposalRequest])
@@ -314,13 +350,21 @@ function RightRail({
   const [cellDrafts] = useState(createCellDrafts)
   // Each workflow line's own action, reachable whatever step the chat is on: (re)generating the template, or (re)running
   // this document's extraction. What blocks one is said on it.
-  const readOnly = inspection.readOnly
+  const readOnly = shownReadOnly
   const [regenerating, setRegenerating] = useState<number | null>(null)
   // The next document waiting for review, as the chat's review step has it: Results offers it once a review is done.
   const [nextReview, setNextReview] = useState<NextReview | null>(null)
   const generateAction: WorkflowAction | null = !onGenerateInstructions || readOnly ? null
     : schemaSnap.generating
-      ? { label: 'Stop generating', icon: <StopGlyph />, name: 'Stop the template generation', tone: 'danger', disabled: false, reason: null, run: () => schema.cancelGeneration() }
+      ? {
+          label: 'Stop generating',
+          icon: <StopGlyph />,
+          name: 'Stop the template generation',
+          tone: 'danger',
+          disabled: Boolean(schemaSnap.committingGeneration),
+          reason: schemaSnap.committingGeneration ? 'Saving generated template…' : null,
+          run: () => schema.cancelGeneration(),
+        }
       : (() => {
           const reason = schemaSnap.useBlockedReason ?? (chat.asking !== null || chat.loading ? 'wait for the reply' : null)
           return schemaReady
@@ -451,7 +495,7 @@ function RightRail({
       <RailPanel view="schema" active={activeView}>
         <SchemaPanel
           schema={schema}
-          onGenerateInstructions={onGenerateInstructions}
+          onGenerateInstructions={shownReadOnly ? undefined : onGenerateInstructions}
           onClearDraft={onClearDraft}
           sourceDocumentName={sourceDocumentName}
           sourceRepresentationId={sourceRepresentationId}
@@ -460,7 +504,7 @@ function RightRail({
           recordScope={recordScope}
           proposalReview={chat.proposalReview}
           revealed={chat.revealed}
-          onRegenerate={() => setRegenerating(schemaSnap.replacementVersion)}
+          onRegenerate={shownReadOnly ? undefined : () => setRegenerating(schemaSnap.replacementVersion)}
           onCompareRevisions={(fromRevisionId, toRevisionId) =>
             openCompare({ mode: 'template', fromRevisionId, toRevisionId })
           }
@@ -499,13 +543,14 @@ function RightRail({
           onShowResults={() => handleViewChange('results')}
           onShowHistory={() => handleViewChange('history')}
           nextReview={nextReview}
-          proposed={proposed}
+          proposed={shownReadOnly ? null : proposed}
+          onDisplayedCut={handleDisplayedCut}
         /> : <div className="flex h-full min-h-0 flex-col items-center justify-center px-6 text-center">
           <p className="m-0 text-content font-semibold text-ink">No results yet</p>
           <p className="mt-1.5 mb-0 max-w-[34ch] text-compact leading-snug text-ink-muted">
             {schemaReady ? 'Run extraction to apply the template across the source document.' : 'Create a template in the chat first, then run extraction.'}
           </p>
-          {!inspection.readOnly && schemaReady && <p className="mt-1.5 mb-0 max-w-full text-compact font-semibold text-ink [overflow-wrap:anywhere]">{runUnavailableReason ?? 'The chat offers Run extraction as its next step.'}</p>}
+          {!shownReadOnly && schemaReady && <p className="mt-1.5 mb-0 max-w-full text-compact font-semibold text-ink [overflow-wrap:anywhere]">{runUnavailableReason ?? 'The chat offers Run extraction as its next step.'}</p>}
         </div>}
       </RailPanel>
       {historyAvailable && <RailPanel view="history" active={activeView}>
@@ -554,13 +599,13 @@ function RightRail({
         chat={chat}
         schema={schema}
         sourceDocumentName={sourceDocumentName}
-        onGenerate={onGenerateInstructions}
+        onGenerate={shownReadOnly ? undefined : onGenerateInstructions}
         // A message asking for the template again opens the dialog that asks first, as the workflow line's Regenerate does.
-        onRegenerate={onGenerateInstructions && schemaReady && !readOnly ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
+        onRegenerate={onGenerateInstructions && schemaReady && !readOnly && !shownReadOnly ? () => setRegenerating(schemaSnap.replacementVersion) : undefined}
         recordScope={recordScope}
-        run={run && { ...run, unavailableReason: runUnavailableReason }}
+        run={localHistoricalCutReadOnly ? null : run && { ...run, unavailableReason: runUnavailableReason }}
         corrections={corrections}
-        control={control && (() => {
+        control={localHistoricalCutReadOnly ? null : control && (() => {
           const { blocked, description } = continuation(latestReading?.state)
           return { ...control, continueBlocked: blocked, continueDescription: description, pauseDescription: PAUSE_DESCRIPTION }
         })()}
@@ -575,15 +620,15 @@ function RightRail({
         onCompareWithPrevious={(baselineExtractionId, targetExtractionId) =>
           openCompare({ mode: 'runs', baselineExtractionId, targetExtractionId })
         }
-        readOnly={inspection.readOnly}
-        project={project}
+        readOnly={shownReadOnly}
+        project={localHistoricalCutReadOnly ? null : project}
         resultsShown={open && activeView === 'results'}
         templateShown={open && activeView === 'schema'}
         onShowView={handleViewChange}
         mode={activeView === 'chat' ? 'full' : 'step'}
         onReviewFollowing={setNextReview}
       />
-      {regenerating === schemaSnap.replacementVersion && onGenerateInstructions && schemaReady && (
+      {regenerating === schemaSnap.replacementVersion && onGenerateInstructions && schemaReady && !shownReadOnly && (
         <RegenerateDialog instructions={chat.instructions} nodes={schemaSnap.draft!.schemaNodes} generating={schemaSnap.generating}
           onCancel={() => setRegenerating(null)} onRegenerate={onGenerateInstructions} />
       )}

@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
-import { canonicalExtractionSettings } from 'extraction/extraction-method'
+import {
+  canonicalExtractionSettings,
+  canonicalUnified,
+  UNIFIED_CATALOG_DEFAULTS,
+  UNIFIED_CATALOG_DEFAULTS_VERSION,
+} from 'extraction/extraction-method'
 import type { DurableRead } from 'extraction/durable-types'
 import type { ExtractionAttempt, ExtractionModelListing } from '../shared/extraction.contract'
 import type { ModelConfig } from '../shared/modelConfig.contract'
-import { readExtractionModels } from './api'
-import { durableRequest, durableRoot } from './durableExtractionApi'
+import { useDurableApi } from './durableApi'
 import { beginDurableInputEdit } from './durableInputEditing'
 import { AdvancedTab } from './providerConfig/AdvancedTab'
 import { resolvedExtractionMethod } from './providerConfig/advancedSettings'
@@ -14,13 +18,93 @@ import Button from './ui/Button'
 
 const noProbe=()=>{}
 
+const MAX_CATALOG_STAGE_RESERVE = Math.max(
+  ...Object.values(UNIFIED_CATALOG_DEFAULTS[UNIFIED_CATALOG_DEFAULTS_VERSION].reserves),
+)
+
+type SelectionTargetMeta = {
+  id?: string
+  name?: string
+  model?: string
+  provider?: string
+  baseUrl?: string
+  credential?: string
+  contextTokens?: number
+  maxTokens?: number
+}
+
+function keyOfSelectionTarget(target: SelectionTargetMeta | null | undefined): string {
+  if (!target?.id) return ''
+  const base = target.model ? `${target.id}::${target.model}` : target.id
+  if (
+    typeof target.provider === 'string' &&
+    typeof target.baseUrl === 'string' &&
+    typeof target.credential === 'string' &&
+    typeof target.contextTokens === 'number' &&
+    typeof target.maxTokens === 'number'
+  ) {
+    return `${base}::${target.provider}::${target.baseUrl}::${target.credential}::${target.contextTokens}::${target.maxTokens}`
+  }
+  return base
+}
+
+function labelOfHistoricalTarget(target: SelectionTargetMeta | null | undefined, fallbackKey: string): string {
+  if (!target) return fallbackKey
+  const shortId = target.id?.trim() ? `#${target.id.trim().slice(0, 8)}` : ''
+  const trimmedName = target.name?.trim() || ''
+  const account = trimmedName
+    ? (shortId ? `${trimmedName} (${shortId})` : trimmedName)
+    : shortId
+      ? `Connection (${shortId})`
+      : ''
+  const parts = [account, target.model, target.baseUrl].filter(Boolean)
+  return parts.length > 0 ? `${parts.join(' · ')} (current run)` : fallbackKey
+}
+
+function limitsFromTargetMeta(target: SelectionTargetMeta | null | undefined): { contextTokens: number; maxTokens: number } | null {
+  return typeof target?.contextTokens === 'number' && typeof target?.maxTokens === 'number'
+    ? { contextTokens: target.contextTokens, maxTokens: target.maxTokens }
+    : null
+}
+
+function combineTargetLimits(
+  first: { contextTokens: number; maxTokens: number } | null,
+  second: { contextTokens: number; maxTokens: number } | null,
+): { contextTokens: number; maxTokens: number } | null {
+  if (first && second) {
+    return {
+      contextTokens: Math.min(first.contextTokens, second.contextTokens),
+      maxTokens: Math.min(first.maxTokens, second.maxTokens),
+    }
+  }
+  return first ?? second
+}
+
+function parseOptionalPositiveInt(raw: string): { valid: boolean; value: number | null } {
+  const trimmed = raw.trim()
+  if (!trimmed) return { valid: true, value: null }
+  if (!/^\d+$/.test(trimmed)) return { valid: false, value: null }
+  const parsed = Number(trimmed)
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? { valid: true, value: parsed } : { valid: false, value: null }
+}
+
+function parseOptionalConcurrency(raw: string): { valid: boolean; value: number | undefined } {
+  const trimmed = raw.trim()
+  if (!trimmed) return { valid: true, value: undefined }
+  if (!/^\d+$/.test(trimmed)) return { valid: false, value: undefined }
+  const parsed = Number(trimmed)
+  return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 4 ? { valid: true, value: parsed } : { valid: false, value: undefined }
+}
+
 /** The shared settings editor owns only this pending selection. It never
  * changes account settings or historical producing inputs. */
-export function DurableInputs({attempt,state,acknowledged,currentSchema,onSaved,onEdited,onCancel}:{
-  attempt:ExtractionAttempt;state:DurableRead;acknowledged:number;currentSchema:string|null;onSaved:()=>void;onEdited:()=>Promise<void>;
+export function DurableInputs({attempt,state,acknowledged,currentSchema,locked=false,onSaved,onEdited,onCancel}:{
+  attempt:ExtractionAttempt;state:DurableRead;acknowledged:number;currentSchema:string|null;locked?:boolean;onSaved:()=>void;onEdited:()=>Promise<void>;
   /** Closes the editor without saving: nothing pending is written, and the Extraction stays as editing left it. */
   onCancel:()=>void;
 }) {
+  const api=useDurableApi()
+  const localSelectionControls=Boolean(api.capabilities?.localSelectionControls)
   const editor=useProviderConfigDraft({accountId:'',providers:[],scheduleProbe:noProbe,cancelProbe:noProbe,disposeProbe:noProbe})
   // One edit session per editing acknowledgement (`acknowledged` opened the editor): changes stay local, no later read
   // overwrites the draft, and Save is fenced by the acknowledgement's version. Acknowledging keeps the inputs the draft
@@ -29,7 +113,20 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,onSaved,
   const initialized=useRef<typeof baseline|null>(null)
   const selection=baseline.read.pendingSelection??baseline.read.selection
   const used=selection.method
+  const resolvedMeta=(selection.resolved??{}) as { startPage?: number | null; catalogConcurrency?: number | null }
+  const selectionTarget=(selection as { target?: SelectionTargetMeta | null }).target ?? null
+  const selectionReasoningTarget=(selection as { reasoningTarget?: SelectionTargetMeta | null }).reasoningTarget ?? null
+  const initialTargetId=keyOfSelectionTarget(selectionTarget)
+  const rawInitialReasoningId=keyOfSelectionTarget(selectionReasoningTarget)
+  const initialReasoningTargetId=
+    rawInitialReasoningId && rawInitialReasoningId !== initialTargetId
+      ? rawInitialReasoningId
+      : ''
   const [schemaId,setSchemaId]=useState<string>(selection.schemaRevisionId)
+  const [targetId,setTargetId]=useState<string>(initialTargetId)
+  const [reasoningTargetId,setReasoningTargetId]=useState<string>(initialReasoningTargetId)
+  const [startPageText,setStartPageText]=useState<string>(() => resolvedMeta.startPage != null ? String(resolvedMeta.startPage) : '')
+  const [concurrencyText,setConcurrencyText]=useState<string>(() => resolvedMeta.catalogConcurrency != null ? String(resolvedMeta.catalogConcurrency) : '')
   const [listing,setListing]=useState<ExtractionModelListing|null>(null)
   const [error,setError]=useState<string|null>(null),[busy,setBusy]=useState(false)
   useEffect(()=> {
@@ -43,56 +140,198 @@ export function DurableInputs({attempt,state,acknowledged,currentSchema,onSaved,
         : {catalog:used.settings})}
     editor.initialize(config)
     setSchemaId(selection.schemaRevisionId)
-  },[baseline,selection.schemaRevisionId,used.models,used.settings,attempt.strategy,editor])
+    setTargetId(initialTargetId)
+    setReasoningTargetId(initialReasoningTargetId)
+    setStartPageText(resolvedMeta.startPage != null ? String(resolvedMeta.startPage) : '')
+    setConcurrencyText(resolvedMeta.catalogConcurrency != null ? String(resolvedMeta.catalogConcurrency) : '')
+  },[baseline,selection.schemaRevisionId,initialTargetId,initialReasoningTargetId,used.models,used.settings,resolvedMeta.startPage,resolvedMeta.catalogConcurrency,attempt.strategy,editor])
   useEffect(()=> {
     const controller=new AbortController()
-    void readExtractionModels(controller.signal).then(next=>{if(!controller.signal.aborted)setListing(next)})
+    void api.readExtractionModels(controller.signal).then(next=>{if(!controller.signal.aborted)setListing(next)})
       .catch(()=>{}) // Deployment defaults and the captured model keys remain visible.
     return()=>controller.abort()
-  },[])
+  },[api])
+  const parsedStartPage = localSelectionControls && attempt.strategy === 'CATALOG'
+    ? parseOptionalPositiveInt(startPageText)
+    : { valid: true, value: null }
+  const parsedConcurrency = localSelectionControls && attempt.strategy === 'CATALOG'
+    ? parseOptionalConcurrency(concurrencyText)
+    : { valid: true, value: undefined }
+  const effectiveTargetForLimits = localSelectionControls
+    ? (targetId || listing?.defaults.fields || initialTargetId || null)
+    : null
+  const effectiveReasoningForLimits = localSelectionControls
+    ? (reasoningTargetId && reasoningTargetId !== effectiveTargetForLimits ? reasoningTargetId : null)
+    : null
+  const fieldsLimits = localSelectionControls
+    ? (effectiveTargetForLimits === initialTargetId && limitsFromTargetMeta(selectionTarget)
+        ? limitsFromTargetMeta(selectionTarget)
+        : (api.getTargetLimits?.(effectiveTargetForLimits) ?? limitsFromTargetMeta(selectionTarget)))
+    : null
+  const reasoningLimits = localSelectionControls && effectiveReasoningForLimits
+    ? (effectiveReasoningForLimits === initialReasoningTargetId && limitsFromTargetMeta(selectionReasoningTarget)
+        ? limitsFromTargetMeta(selectionReasoningTarget)
+        : (api.getTargetLimits?.(effectiveReasoningForLimits) ?? null))
+    : null
+  const activeTargetLimits = localSelectionControls
+    ? combineTargetLimits(fieldsLimits, reasoningLimits)
+    : null
+  const catalogBudgetIssues: string[] = []
+  if (localSelectionControls && attempt.strategy === 'CATALOG' && editor.draft && activeTargetLimits) {
+    const unified = canonicalUnified(editor.draft.extractionSettings.catalog?.unified)
+    const outputTokens = unified.output_tokens
+    const inputTokens = unified.input_tokens
+    if (outputTokens !== undefined && outputTokens > activeTargetLimits.maxTokens) {
+      catalogBudgetIssues.push(
+        `Reply budget (${outputTokens.toLocaleString('en-US')}) exceeds this connection’s maximum of ${activeTargetLimits.maxTokens.toLocaleString('en-US')} tokens.`,
+      )
+    }
+    const effectiveOutput = outputTokens ?? MAX_CATALOG_STAGE_RESERVE
+    if (effectiveOutput >= activeTargetLimits.contextTokens) {
+      catalogBudgetIssues.push(
+        `Reply budget (${effectiveOutput.toLocaleString('en-US')}) must be smaller than this connection’s context limit of ${activeTargetLimits.contextTokens.toLocaleString('en-US')} tokens.`,
+      )
+    }
+    if (inputTokens !== undefined && inputTokens + effectiveOutput > activeTargetLimits.contextTokens) {
+      catalogBudgetIssues.push(
+        `Input + reply budget (${(inputTokens + effectiveOutput).toLocaleString('en-US')}) exceeds this connection’s context limit of ${activeTargetLimits.contextTokens.toLocaleString('en-US')} tokens.`,
+      )
+    }
+  }
+  const localIssues: string[] = [
+    ...(!parsedStartPage.valid ? ['Start page must be a whole number (1 or higher).'] : []),
+    ...(!parsedConcurrency.valid ? ['Concurrent requests must be between 1 and 4.'] : []),
+    ...catalogBudgetIssues,
+  ]
+  const showModelPickers = !localSelectionControls || listing !== null
   // Every command moves the control version: a read past the baseline means these inputs were adopted, discarded or
   // replaced elsewhere, or that Save would conflict with another command.
   const stale=state.controlVersion>baseline.controlVersion
   const reload=async()=> {
+    if(locked)return
     setBusy(true);setError(null)
     try {
       // Gone pending inputs are acknowledged again, which holds the Extraction paused while the draft is edited.
       if(state.pendingSelection)setBaseline({controlVersion:state.controlVersion,read:state})
-      else {setBaseline(await beginDurableInputEdit(attempt.extractionId));await onEdited()}
+      else {setBaseline(await beginDurableInputEdit(attempt.extractionId,api));await onEdited()}
     } catch(error){setError(error instanceof Error?error.message:'Unable to reload the draft.')}
     finally{setBusy(false)}
   }
   const save=async()=> {
-    if(!editor.draft)return
+    if(!editor.draft||locked||localIssues.length>0)return
     setBusy(true);setError(null)
     try {
       const method=resolvedExtractionMethod(editor.draft.extractionModels,editor.draft.extractionSettings,attempt.strategy,used.settings)
-      await durableRequest(`${durableRoot(attempt.extractionId)}/selection`,{expectedVersion:baseline.controlVersion,schemaRevisionId:schemaId,method})
+      const effectiveTargetId=localSelectionControls && listing ? (targetId || listing.defaults.fields || '') : ''
+      const targetChanged = localSelectionControls && Boolean(effectiveTargetId) && effectiveTargetId !== initialTargetId
+      const reasoningChanged = localSelectionControls && reasoningTargetId !== initialReasoningTargetId
+      await api.saveSelection(attempt.extractionId,{
+        expectedVersion:baseline.controlVersion,
+        ...(localSelectionControls ? { expectedControlVersion: baseline.controlVersion } : {}),
+        schemaRevisionId:schemaId,
+        method,
+        ...(targetChanged ? { targetId: effectiveTargetId } : {}),
+        ...(reasoningChanged
+          ? { reasoningTargetId: reasoningTargetId ? reasoningTargetId : null }
+          : {}),
+        ...(localSelectionControls && attempt.strategy==='CATALOG'
+          ? {
+              startPage:parsedStartPage.value,
+              ...(parsedConcurrency.value!==undefined?{catalogConcurrency:parsedConcurrency.value}:{}),
+            }
+          : {}),
+      })
       onSaved()
     } catch(error){setError(error instanceof Error?error.message:'Unable to save pending inputs.')}
     finally{setBusy(false)}
   }
   return <section aria-label="Revised inputs" className="space-y-3 border-t border-line pt-3">
     <p className="text-secondary">Changes apply after in-flight work is saved. Earlier values keep their producing template and settings. Editing cancels an earlier pending Resume.</p>
-    <fieldset disabled={busy} className="m-0 min-w-0 space-y-3 border-0 p-0">
+    <fieldset disabled={busy||locked} className="m-0 min-w-0 space-y-3 border-0 p-0">
       <label className="block text-secondary">Template to use next<select className="mt-1 w-full rounded-md border border-line bg-surface px-2 py-1 text-secondary" value={schemaId} onChange={event=>setSchemaId(event.target.value)}>
         <option value={selection.schemaRevisionId}>Keep selected template</option>
         {currentSchema&&currentSchema!==selection.schemaRevisionId&&<option value={currentSchema}>Current saved template</option>}
       </select></label>
       {editor.draft&&editor.saved&&<>
-        {(['fields','reasoning'] as const).map(role=><label key={role} className="block text-secondary">{role==='fields'?'Field values model':'Reasoning model'}
+        {showModelPickers && (localSelectionControls && listing !== null ? (
+          <div className="space-y-2.5">
+            <label className="block text-secondary">Field values model
+              <ListingPicker ariaLabel="Field values model" group="Saved model connections" value={targetId}
+                defaultKey={listing.defaults.fields}
+                choices={[
+                  ...listing.models.map(model=>({key:model.key,name:model.repo,serving:model.serving})),
+                  ...(initialTargetId && !listing.models.some(model=>model.key===initialTargetId)
+                    ? [{key:initialTargetId,name:labelOfHistoricalTarget(selectionTarget,initialTargetId),serving:true}]
+                    : []),
+                ]}
+                unserved="Unavailable" onChange={(key:string)=>setTargetId(key)}/>
+            </label>
+            <label className="block text-secondary">Reasoning model
+              <ListingPicker ariaLabel="Reasoning model" group="Saved model connections" value={reasoningTargetId}
+                defaultKey={effectiveTargetForLimits ?? listing.defaults.fields}
+                resetLabel="Follow field values model"
+                choices={[
+                  ...listing.models.map(model=>({key:model.key,name:model.repo,serving:model.serving})),
+                  ...(initialReasoningTargetId && !listing.models.some(model=>model.key===initialReasoningTargetId)
+                    ? [{key:initialReasoningTargetId,name:labelOfHistoricalTarget(selectionReasoningTarget,initialReasoningTargetId),serving:true}]
+                    : []),
+                ]}
+                unserved="Unavailable" onChange={(key:string)=>setReasoningTargetId(key)}/>
+            </label>
+          </div>
+        ) : (['fields','reasoning'] as const).map(role=><label key={role} className="block text-secondary">{role==='fields'?'Field values model':'Reasoning model'}
           <ListingPicker ariaLabel={role==='fields'?'Field values model':'Reasoning model'} group="Models this deployment runs" value={editor.draft!.extractionModels[role]??''}
             defaultKey={listing?.defaults[role]} choices={listing?.models.filter(model=>model.roles.includes(role)).map(model=>({key:model.key,name:model.repo,serving:model.serving}))??null}
             unserved="Not serving" onChange={(key:string)=>editor.setExtractionModel(role,key)}/>
-        </label>)}
-        <AdvancedTab draft={editor.draft} saved={editor.saved} editor={editor} focusIssue={false} onIssueFocused={noProbe}
-          extractionStrategy={attempt.strategy==='ARTICLE'?'article':'catalog'} previousSettings={used.settings}/>
+        </label>))}
+        {localSelectionControls && attempt.strategy==='CATALOG' && (
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="block text-secondary">
+              Start page (optional)
+              <input
+                type="text"
+                inputMode="numeric"
+                aria-label="Start page"
+                placeholder="1"
+                value={startPageText}
+                onChange={event=>setStartPageText(event.target.value)}
+                className="mt-1 w-full rounded-md border border-line bg-surface px-2 py-1 text-secondary"
+              />
+            </label>
+            <label className="block text-secondary">
+              Concurrent requests (1–4)
+              <input
+                type="text"
+                inputMode="numeric"
+                aria-label="Concurrent requests"
+                placeholder="1"
+                value={concurrencyText}
+                onChange={event=>setConcurrencyText(event.target.value)}
+                className="mt-1 w-full rounded-md border border-line bg-surface px-2 py-1 text-secondary"
+              />
+            </label>
+          </div>
+        )}
+        {localSelectionControls && attempt.strategy==='CATALOG' && activeTargetLimits && (
+          <p className="m-0 text-compact text-ink-muted">
+            Connection limits: up to {activeTargetLimits.maxTokens.toLocaleString('en-US')} reply tokens, {activeTargetLimits.contextTokens.toLocaleString('en-US')} total context tokens.
+          </p>
+        )}
+        {localSelectionControls && attempt.strategy==='ARTICLE' ? (
+          <p className="m-0 text-compact text-ink-muted">
+            Local document extractions use full-source semantic reading. Change the template or extraction model above to revise this run.
+          </p>
+        ) : (
+          <AdvancedTab draft={editor.draft} saved={editor.saved} editor={editor} focusIssue={false} onIssueFocused={noProbe}
+            extractionStrategy={attempt.strategy==='ARTICLE'?'article':'catalog'} previousSettings={used.settings}/>
+        )}
       </>}
       {editor.settingsIssues.map(issue=><p key={issue.path} role="alert" className="text-secondary text-danger [overflow-wrap:anywhere]">{issue.message}</p>)}
+      {localIssues.map(message=><p key={message} role="alert" className="text-secondary text-danger [overflow-wrap:anywhere]">{message}</p>)}
       {stale&&<p role="status" className="text-secondary">The Extraction changed after this draft started.{' '}
         <Button onClick={()=>void reload()}>Reload draft</Button></p>}
       <div className="flex flex-wrap gap-2">
-        <Button variant="positive" disabled={stale||!editor.draft||editor.settingsIssues.length>0} onClick={()=>void save()}>Save pending inputs</Button>
+        <Button variant="positive" disabled={stale||!editor.draft||editor.settingsIssues.length>0||localIssues.length>0} onClick={()=>void save()}>Save pending inputs</Button>
         <Button onClick={onCancel}>Cancel</Button>
       </div>
     </fieldset>

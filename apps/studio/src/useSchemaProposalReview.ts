@@ -18,6 +18,7 @@ export type PendingSchemaProposal = DerivedProposal & {
 export type SchemaProposalReview = {
   readonly pending: PendingSchemaProposal | null
   readonly acceptedChangeIds: ReadonlySet<string>
+  readonly acceptedRecordDescription?: boolean
   readonly replay: ReturnType<typeof replaySchemaChanges> | null
   readonly canApply: boolean
   start(
@@ -28,6 +29,7 @@ export type SchemaProposalReview = {
     workflowId: string | null,
   ): void
   toggle(changeId: string): void
+  toggleRecordDescription?(): void
   /** True when the proposal was applied; false when it was refused (kept for review) or discarded as stale. */
   apply(): boolean
   discard(): void
@@ -46,6 +48,7 @@ export function useSchemaProposalReview(
   const [acceptedChangeIds, setAcceptedChangeIds] = useState<Set<string>>(
     new Set(),
   )
+  const [acceptedRecordDescription, setAcceptedRecordDescription] = useState(false)
   const replay = useMemo(
     () =>
       pending
@@ -57,6 +60,9 @@ export function useSchemaProposalReview(
         : null,
     [acceptedChangeIds, pending],
   )
+  const applyRecordDescription = Boolean(pending?.recordDescription && acceptedRecordDescription)
+  const hasAnyChanges = Boolean(replay?.hasChanges || applyRecordDescription)
+  const totalAppliedCount = (replay?.appliedCount ?? 0) + (applyRecordDescription ? 1 : 0)
 
   const reset = useCallback(() => {
     if (!pending || marker.current !== pending.ownership) return
@@ -64,6 +70,7 @@ export function useSchemaProposalReview(
     marker.current = null
     setPending(null)
     setAcceptedChangeIds(new Set())
+    setAcceptedRecordDescription(false)
   }, [pending])
 
   const start = useCallback(
@@ -77,6 +84,7 @@ export function useSchemaProposalReview(
       marker.current?.release()
       marker.current = schema.markProposal({ draftVersion: originalDraftVersion, schemaRevisionId: originalSchemaRevisionId })
       setAcceptedChangeIds(new Set(proposal.changes.map(({ id }) => id)))
+      setAcceptedRecordDescription(Boolean(proposal.recordDescription))
       setPending({
         ...proposal,
         original,
@@ -94,12 +102,22 @@ export function useSchemaProposalReview(
     })
   }, [pending])
 
+  const toggleRecordDescription = useCallback(() => {
+    setAcceptedRecordDescription((current) => !current)
+  }, [])
+
   const apply = useCallback(() => {
-    if (!pending || marker.current !== pending.ownership || !replay?.hasChanges) return false
-    const result = pending.ownership.apply(
-      () => replay.nodes,
-      '✦ Template updated via chat',
-    )
+    if (!pending || marker.current !== pending.ownership || !replay || !hasAnyChanges) return false
+    const result = applyRecordDescription
+      ? pending.ownership.apply(
+          () => replay.nodes,
+          '✦ Template updated via chat',
+          pending.recordDescription!.after,
+        )
+      : pending.ownership.apply(
+          () => replay.nodes,
+          '✦ Template updated via chat',
+        )
     if (!result.ok) {
       if (result.reason === 'stale') { appendMessage(result.message); reset() }
       else appendMessage(result.reason === 'duplicate-name'
@@ -108,11 +126,11 @@ export function useSchemaProposalReview(
       return false
     }
     appendMessage(
-      `✓ ${replay.appliedCount} template change${replay.appliedCount === 1 ? '' : 's'} applied.`,
+      `✓ ${totalAppliedCount} template change${totalAppliedCount === 1 ? '' : 's'} applied.`,
     )
     reset()
     return true
-  }, [appendMessage, pending, replay, reset])
+  }, [appendMessage, applyRecordDescription, hasAnyChanges, pending, replay, reset, totalAppliedCount])
 
   const discard = useCallback(() => {
     if (!pending || marker.current !== pending.ownership) return
@@ -129,10 +147,12 @@ export function useSchemaProposalReview(
   return {
     pending,
     acceptedChangeIds,
+    acceptedRecordDescription,
     replay,
-    canApply: (replay?.hasChanges ?? false) && (pending?.ownership.validity().ok ?? false),
+    canApply: hasAnyChanges && (pending?.ownership.validity().ok ?? false),
     start,
     toggle,
+    toggleRecordDescription,
     apply,
     discard,
     reset,

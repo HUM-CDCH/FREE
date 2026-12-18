@@ -4,7 +4,8 @@ import {
   type CellValue, type CompanionSheet, type ExportChoices, type ExportFormat, type Table,
 } from 'extraction-result-export'
 import type { DurablePage, DurableRead } from 'extraction/durable-types'
-import { readDurable, readValues } from './durableExtractionApi'
+import { readDurable, readDurableWith, readValues } from './durableExtractionApi'
+import { assertDefaultDurableApiAllowed, getDefaultDurableApi, type DurableApi } from './durableApi'
 import { reviewState } from './durableRailModel'
 
 /** One fixed cut of a durable Extraction: its state and the result page (a named result and decision version) the
@@ -22,7 +23,10 @@ const SOURCE_DOCUMENT='Source Document',SOURCE_DOCUMENT_ID='Source Document ID',
 /** Excel holds 32,767 characters in a cell; a longer composite value is cut with a note, never silently. */
 const CELL_LIMIT=32000
 const csvBlob=(table:Table)=>new Blob([serializeCsv(table)],{type:'text/csv;charset=utf-8'})
-const fitCell=(value:CellValue):CellValue=>typeof value==='string'&&value.length>CELL_LIMIT?`${value.slice(0,CELL_LIMIT)}… [cut: the full value is in Studio]`:value
+export type DurableExportTransport = Pick<DurableApi, 'readHead' | 'readValues'> & {
+  download?: (blob: Blob, filename: string) => void | Promise<void>
+}
+const fitCell=(value:CellValue):CellValue=>typeof value==='string'&&value.length>CELL_LIMIT?`${value.slice(0,CELL_LIMIT)}… [cut: the full value is in FREE]`:value
 const fitTable=(table:Table):Table=>({...table,rows:table.rows.map(row=>Object.fromEntries(Object.entries(row).map(([key,value])=>[key,fitCell(value)])))})
 const toneOf=(status:string)=>status.charAt(0)+status.slice(1).toLowerCase()
 const jsonBlob=(content:unknown)=>new Blob([JSON.stringify(content,null,2)],{type:'application/json'})
@@ -60,10 +64,11 @@ export function durableExportTables(fixed:Fixed,values:DurablePage['values'],cho
 }
 
 /** Every value of the fixed cut: the open page already holds them all; only a partial page is read again, by value pages. */
-export async function fixedDurableValues(fixed:Fixed,signal?:AbortSignal):Promise<DurablePage['values']> {
+export async function fixedDurableValues(fixed:Fixed,signal?:AbortSignal,api?:Pick<DurableApi,'readValues'>):Promise<DurablePage['values']> {
   if(fixed.page.values.length>=fixed.page.total)return fixed.page.values
   const {snapshotVersion,feedbackVersion,assessmentVersion}=fixed.page
-  const page=await readValues(fixed.state.extractionId,{snapshotVersion,feedbackVersion,
+  const reader = api ?? getDefaultDurableApi()
+  const page=await reader.readValues(fixed.state.extractionId,{snapshotVersion,feedbackVersion,
     ...(assessmentVersion===undefined?{}:{assessmentVersion})},signal)
   return page.values
 }
@@ -79,28 +84,38 @@ export async function durableExportBlob(fixed:Fixed,values:DurablePage['values']
 
 export const exportFilename=(sourceName:string,snapshotVersion:number,format:ExportFormat)=>createExportFilename(sourceName,format,`extraction-result-s${snapshotVersion}`)
 
-export async function downloadDurableExport(fixed:Fixed,format:ExportFormat,choices:ExportChoices,sourceName:string,signal?:AbortSignal):Promise<void> {
-  const values=await fixedDurableValues(fixed,signal)
+export async function downloadDurableExport(fixed:Fixed,format:ExportFormat,choices:ExportChoices,sourceName:string,signal?:AbortSignal,transport?:Partial<DurableExportTransport>):Promise<void> {
+  const values=await fixedDurableValues(fixed,signal,transport?.readValues?{readValues:transport.readValues}:undefined)
   const blob=await durableExportBlob(fixed,values,format,choices,sourceName)
   signal?.throwIfAborted()
-  downloadBlob(blob,exportFilename(sourceName,fixed.page.snapshotVersion,format))
+  const filename=exportFilename(sourceName,fixed.page.snapshotVersion,format)
+  if(transport?.download)await transport.download(blob,filename)
+  else downloadBlob(blob,filename)
 }
 
 /** Batch members keep independent result and decision versions; each row names its Source Document. */
-export async function downloadDurableBatch(batch:{batchExtractionId:string;name:string},members:readonly BatchExportMember[],format:ExportFormat,choices:ExportChoices=DEFAULT_EXPORT_CHOICES,signal?:AbortSignal):Promise<boolean> {
+export async function downloadDurableBatch(batch:{batchExtractionId:string;name:string},members:readonly BatchExportMember[],format:ExportFormat,choices:ExportChoices=DEFAULT_EXPORT_CHOICES,signal?:AbortSignal,transport?:Partial<DurableExportTransport>):Promise<boolean> {
   const snapshots:BatchExportSnapshot[]=[]
+  const useInjected=Boolean(transport?.readHead&&transport?.readValues)
   for(const member of members) {
-    const {state,page,pageError}=member.review
-      ? {...await readDurable(member.extractionId,signal,null,false),page:await readValues(member.extractionId,member.review,signal),pageError:undefined}
-      : await readDurable(member.extractionId,signal)
+    if(!useInjected)assertDefaultDurableApiAllowed()
+    const {state,page,pageError}=useInjected
+      ? (member.review
+        ? {...await readDurableWith(transport!.readHead!,transport!.readValues!,member.extractionId,signal,null,false),page:await transport!.readValues!(member.extractionId,member.review,signal),pageError:undefined}
+        : await readDurableWith(transport!.readHead!,transport!.readValues!,member.extractionId,signal))
+      : (member.review
+        ? {...await readDurable(member.extractionId,signal,null,false),page:await readValues(member.extractionId,member.review,signal),pageError:undefined}
+        : await readDurable(member.extractionId,signal))
     if(!page)throw pageError
     const fixed={state,page}
-    snapshots.push({fixed,values:await fixedDurableValues(fixed,signal),member})
+    snapshots.push({fixed,values:await fixedDurableValues(fixed,signal,transport?.readValues?{readValues:transport.readValues}:undefined),member})
   }
   if(!snapshots.length)return false
   const blob=await durableBatchExportBlob(batch,members,snapshots,format,choices)
   signal?.throwIfAborted()
-  downloadBlob(blob,createExportFilename(batch.name,format,'batch-extraction-results'))
+  const filename=createExportFilename(batch.name,format,'batch-extraction-results')
+  if(transport?.download)await transport.download(blob,filename)
+  else downloadBlob(blob,filename)
   return true
 }
 

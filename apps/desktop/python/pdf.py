@@ -6,7 +6,8 @@ import os
 import re
 import stat
 import sys
-from contextlib import contextmanager, suppress
+import tempfile
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
@@ -69,22 +70,35 @@ from docling.exceptions import AcceleratorDeviceNotAvailableError
 from docling.utils.accelerator_utils import decide_device
 from docling_core.transforms.deserializer.doclang import DocLangDocDeserializer
 from docling_core.transforms.serializer.plain_text import PlainTextDocSerializer, PlainTextParams
+from docling_core.types.doc import DocItemLabel, FormulaItem, TextItem
 from huggingface_hub.constants import HF_HUB_CACHE
+from kei_exp import cut as cut_module
 from kei_exp import weights
 from kei_exp.canonical import sha256_file
-from kei_exp.cut import artwork_crops, render_region
+from kei_exp.cut import CutError, artwork_crops, context_box, cut_pages, render_region, whole_pages
 from kei_exp.files import publish
-from kei_exp.kie.stages.ocr import inventory, unreadable_blocks
+from kei_exp.kie.ingest_model import IngestConfig
+from kei_exp.kie.primitives import IngestError
+from kei_exp.kie.stages import ingest as ingest_stage
+from kei_exp.kie.stages.ocr import ARTWORK_CONTEXT, inventory, unreadable_blocks
 from kei_exp.models import MODELS
-from kei_exp.pages import PdfPages, check_render_size
-from kei_exp.regions import DEFAULT_LAYOUT_MODEL, anchor
+from kei_exp.pages import BookPages, PdfPages, check_render_size
+from kei_exp.regions import DEFAULT_LAYOUT_MODEL, anchor, region_info
 from kei_exp.result import Source, fingerprint, write_result
 from kei_exp.transcription import html as html_export
 from kei_exp.transcription import hybrid
 from kei_exp.transcription.native import BLOCK_LAYERS, PageBoundPipeline, blocks_of, native_regions
 from kei_exp.transcription.native_pdf import visible_text_source
 from kei_exp.transcription.specs import VLM_SPECS
-from kei_exp.transcription.types import Execution, OcrRecord, OcrRegion, PageRecord, Transcription, html_to_text
+from kei_exp.transcription.types import (
+    ConversionError,
+    Execution,
+    OcrRecord,
+    OcrRegion,
+    PageRecord,
+    Transcription,
+    html_to_text,
+)
 from kei_exp.transcription.vlm import DocLangPage
 
 OCR = "granite_docling_v2_2b"
@@ -161,7 +175,19 @@ SKIP_CANON_LABELS = frozenset({"Figure", "Picture", "Diagram", "BlankPage"})
 BLANK_WHITE_THRESHOLD = 245
 BLANK_PIXEL_FRACTION = 0.99
 UNIFORM_COLOR_STD = 8.0
+SURYA_MAX_RETRIES = 3
 _JSON_ARRAY_RE = re.compile(r"\[.*\]", re.DOTALL)
+
+LAYOUT_SINGLE = "single"
+LAYOUT_SPREAD = "spread"
+LAYOUT_AUTO = "auto"
+_LAYOUT_ALIASES = {
+    "single": (LAYOUT_SINGLE, "pdf"),
+    "pages": (LAYOUT_SINGLE, "pdf"),
+    "spread": (LAYOUT_SPREAD, "ingest"),
+    "spreads": (LAYOUT_SPREAD, "ingest"),
+    "auto": (LAYOUT_AUTO, "pdf"),
+}
 
 
 def _failure(error):
@@ -308,6 +334,16 @@ def _no_artifacts_path():
         settings.artifacts_path = previous
 
 
+def _normalize_formulas(document):
+    # Without formula recognition Docling leaves native formula characters in orig and exports a placeholder.
+    # Preserve those characters as text; they are not decoded LaTeX (matching native.py:495-496).
+    document.texts = [
+        TextItem(**{**item.model_dump(), "label": DocItemLabel.TEXT, "text": item.orig})
+        if isinstance(item, FormulaItem) and not item.text else item
+        for item in document.texts
+    ]
+
+
 def _layout(device, pdf, source):
     layout, tables = _layout_weights()
     options = PdfPipelineOptions(do_ocr=False, force_backend_text=True, do_table_structure=tables,
@@ -328,6 +364,8 @@ def _layout(device, pdf, source):
             reason = " ".join(error.error_message for error in result.errors)
             raise RuntimeError("Docling layout failed: " + reason)
 
+        document = result.document
+        _normalize_formulas(document)
         scans, artwork, pages = set(), [], []
         with PdfPages(pdf) as images:
             for n in source.sizes:
@@ -338,15 +376,21 @@ def _layout(device, pdf, source):
                         if image.getextrema()[0] < 250:
                             scans.add(n)
                     blocks = []
+                    markdown = ""
+                    text = ""
                 else:
                     artwork.extend(regions)
-                    blocks = blocks_of(result.document, n, omit=tuple(r.bbox for r in regions))
+                    blocks = blocks_of(document, n, omit=tuple(r.bbox for r in regions))
                     if not blocks and not regions:
                         scans.add(n)
-                text = "\n".join(html_to_text(b["html"]) for b in blocks)
+                        markdown = ""
+                        text = ""
+                    else:
+                        markdown = document.export_to_markdown(page_no=n)
+                        text = document.export_to_text(page_no=n)
                 pages.append(PageRecord(page=n, region=None, image=None, seconds=None,
                     input_tokens=0, output_tokens=0, stop=None, capped=False, payload={"blocks": blocks},
-                    stats={}, markdown=text, text=text, incomplete=None, source_page=n))
+                    stats={}, markdown=markdown, text=text, incomplete=None, source_page=n))
     finally:
         del result
     native, repairs, _, kinds = unreadable_blocks(Transcription({}, pages), True, artwork)
@@ -354,6 +398,38 @@ def _layout(device, pdf, source):
     regions.extend((r, kind, kind == "figure") for r, kind in zip(repairs, kinds, strict=True))
     regions.extend((OcrRegion(n, (0.0, 0.0, *source.sizes[n])), "page", False) for n in sorted(scans))
     return native, regions, tables
+
+
+def _resolve_layout(layout=None):
+    if layout is None:
+        return LAYOUT_SINGLE, "pdf"
+    if not isinstance(layout, str):
+        raise ValueError("unsupported_layout")
+    resolved = _LAYOUT_ALIASES.get(layout.strip().lower())
+    if resolved is None:
+        raise ValueError("unsupported_layout")
+    return resolved
+
+
+def _parse_cli_layout(argv=None):
+    # Tolerate wrapper positional arguments (e.g., free_cuda.py run <folder>) while accepting --layout.
+    args = list(sys.argv[1:] if argv is None else argv)
+    layout = None
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--layout":
+            if index + 1 >= len(args):
+                raise ValueError("unsupported_layout")
+            layout = args[index + 1]
+            index += 2
+            continue
+        if arg.startswith("--layout="):
+            layout = arg.split("=", 1)[1]
+            index += 1
+            continue
+        index += 1
+    return layout
 
 
 def _resolve_ocr_model(ocr_model=None):
@@ -655,6 +731,108 @@ def _is_empty_figure_loop(blocks: list[dict], raw: str, image_size: tuple[int, i
     )
 
 
+def _is_raw_empty_figure_loop(raw: str, image_size: tuple[int, int]) -> bool:
+    if not raw.strip() or html_to_text(raw).strip() or not _has_repeat_loop(raw):
+        return False
+    try:
+        parsed = _parse_surya_full_page_html(raw, image_size)
+    except Exception:
+        return False
+    return _is_empty_figure_loop(parsed, raw, image_size)
+
+
+def _expand_plan_with_context(pages, plan, dpi, *, is_hybrid_artwork: bool):
+    unit_no, region, _ = plan
+    try:
+        if is_hybrid_artwork:
+            expanded, = artwork_crops(
+                pages, [(unit_no, region.bbox, region.order, "figure")], dpi, context_pt=ARTWORK_CONTEXT,
+            )
+            return expanded if expanded[1].bbox != region.bbox else None
+        page_obj = pages.page(unit_no)
+        expanded_bbox = context_box(page_obj, region.bbox, ARTWORK_CONTEXT)
+        if expanded_bbox == region.bbox:
+            return None
+        expanded_transform = page_obj.crop_transform(dpi, expanded_bbox)
+        expanded_size = page_obj.render_size(dpi, expanded_bbox)
+        check_render_size(*expanded_size, unit_no, dpi)
+        expanded_region = replace(region, bbox=expanded_bbox, transform=expanded_transform)
+        return (unit_no, expanded_region, expanded_size)
+    except (CutError, ConversionError, ValueError):
+        return None
+
+
+def _filter_expanded_blocks(blocks, active_plan, original_bbox, number, reasons):
+    if active_plan[1].bbox == original_bbox:
+        return blocks
+    transform = active_plan[1].transform
+    if transform is None:
+        return blocks
+    kept = []
+    x0, y0, x1, y1 = original_bbox
+    for block in blocks:
+        xs = [p[0] for p in block["polygon"]]
+        ys = [p[1] for p in block["polygon"]]
+        if not xs or not ys:
+            kept.append(block)
+            continue
+        a, b, c, d = transform.to_unit_points((min(xs), min(ys), max(xs), max(ys)))
+        if c <= x0 or a >= x1 or d <= y0 or b >= y1:
+            continue
+        if (not (a >= x0 and b >= y0 and c <= x1 and d <= y1)
+                and not block["skipped"] and html_to_text(block["html"]).strip()):
+            reasons.append(f"OCR text crosses the original artwork boundary on page {number}; ownership is ambiguous")
+        kept.append(block)
+    return kept
+
+
+def _granite_ocr_crop(pages, plan, dpi, number, processor, model, device, dtype, prompt, spec, plain, ordinal):
+    with render_region(pages.page(plan[0]), plan[1], dpi) as crop:
+        batch = processor(text=[prompt], images=[crop.convert("RGB")], return_tensors="pt").to(device, dtype)
+        try:
+            tokens = model.generate(**batch, do_sample=False, max_new_tokens=spec.max_new_tokens,
+                                    stop_strings=["</doclang>"], tokenizer=processor.tokenizer)
+            try:
+                ids = batch.input_ids if hasattr(batch, "input_ids") else batch["input_ids"]
+                count = int(ids.shape[1])
+                output_tokens = int(tokens.shape[1] - count)
+                raw = processor.batch_decode(tokens[:, count:], skip_special_tokens=False)[0]
+            finally:
+                del tokens
+        finally:
+            del batch
+    capped = output_tokens >= spec.max_new_tokens
+    stop = "length" if capped else "stop"
+    try:
+        if raw.count("<doclang") != 1 or raw.count("</doclang>") != 1 or "<page_break" in raw:
+            raise ValueError(f"Incomplete OCR on page {number}")
+        doc = DocLangDocDeserializer().deserialize_str(raw[raw.index("<doclang"):raw.index("</doclang>") + 10])
+        if set(doc.pages) != {1}:
+            raise ValueError(f"Unexpected OCR page count on page {number}")
+        output = DocLangPage(
+            blocks=blocks_of(doc, 1, ocr=True),
+            markdown=doc.export_to_markdown(traverse_pictures=True, allowed_meta_names=set(),
+                                             include_picture_classification=False),
+            text=PlainTextDocSerializer(doc=doc, params=plain).serialize().text,
+            page_size=doc.pages[1].size.as_tuple(),
+            image_size=plan[2],
+        )
+    except ValueError as error:
+        # Per-page resilience: record this page/crop as incomplete rather than aborting the entire PDF.
+        return PageRecord(
+            page=ordinal, region=region_info(plan), image=None, seconds=None, input_tokens=count,
+            output_tokens=output_tokens, stop=stop, capped=capped, stats={}, source_page=None,
+            payload={"prediction": None}, markdown="", text="",
+            incomplete=str(error) or f"Incomplete OCR on page {number}",
+        )
+    return PageRecord(
+        page=ordinal, region=region_info(plan), image=None, seconds=None, input_tokens=count,
+        output_tokens=output_tokens, stop=stop, capped=capped, stats={}, source_page=None,
+        payload={"prediction": None, **output.evidence(plan[2])}, markdown=output.markdown,
+        text=output.text, incomplete=None if output.text.strip() else f"No OCR text on page {number}",
+    )
+
+
 def _recognize(device, pdf, native, regions, path):
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
@@ -677,34 +855,10 @@ def _recognize(device, pdf, native, regions, path):
                 at = anchor([b["bbox"] for b in blocks], region.bbox,
                             {i for i, b in enumerate(blocks) if b["label"] in hybrid.FURNITURE})
                 plan, = artwork_crops(pages, [(number, region.bbox, at, kind)], DPI)
-                with render_region(pages.page(number), plan[1], DPI) as crop:
-                    batch = processor(text=[prompt], images=[crop.convert("RGB")], return_tensors="pt").to(device, dtype)
-                    try:
-                        tokens = model.generate(**batch, do_sample=False, max_new_tokens=spec.max_new_tokens,
-                                                stop_strings=["</doclang>"], tokenizer=processor.tokenizer)
-                        try:
-                            count = int(batch.input_ids.shape[1])
-                            output_tokens = int(tokens.shape[1] - count)
-                            raw = processor.batch_decode(tokens[:, count:], skip_special_tokens=False)[0]
-                        finally:
-                            del tokens
-                    finally:
-                        del batch
-                if raw.count("<doclang") != 1 or raw.count("</doclang>") != 1 or "<page_break" in raw:
-                    raise ValueError(f"Incomplete OCR on page {number}")
-                doc = DocLangDocDeserializer().deserialize_str(raw[raw.index("<doclang"):raw.index("</doclang>") + 10])
-                if set(doc.pages) != {1}:
-                    raise ValueError(f"Unexpected OCR page count on page {number}")
-                output = DocLangPage(blocks=blocks_of(doc, 1, ocr=True),
-                    markdown=doc.export_to_markdown(traverse_pictures=True, allowed_meta_names=set(),
-                                                     include_picture_classification=False),
-                    text=PlainTextDocSerializer(doc=doc, params=plain).serialize().text,
-                    page_size=doc.pages[1].size.as_tuple(), image_size=plan[2])
                 ordinal = len(records) + 1
-                record = PageRecord(page=ordinal, region=None, image=None, seconds=None, input_tokens=count,
-                    output_tokens=output_tokens, stop="stop", capped=False, stats={}, source_page=None,
-                    payload={"prediction": None, **output.evidence(plan[2])}, markdown=output.markdown,
-                    text=output.text, incomplete=None if output.text.strip() else f"No OCR text on page {number}")
+                record = _granite_ocr_crop(
+                    pages, plan, DPI, number, processor, model, device, dtype, prompt, spec, plain, ordinal,
+                )
                 if kind == "page":
                     scans[number] = plan, record
                 else:
@@ -724,16 +878,35 @@ def _recognize(device, pdf, native, regions, path):
     return native
 
 
-def _recognize_surya(device, pdf, native, regions, path, dpi=SURYA_DPI):
+def _recognize_plans(device, pdf, book, plans, path, dpi=DPI):
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
     dtype = accelerator_device.select_dtype(device, torch)
     processor = AutoProcessor.from_pretrained(path, local_files_only=True, trust_remote_code=False)
     model = AutoModelForImageTextToText.from_pretrained(
         path, local_files_only=True, trust_remote_code=False, dtype=dtype, use_safetensors=True).to(device).eval()
-    converter = html_export.converter()
+    spec = VLM_SPECS[OCR]
+    prompt = processor.apply_chat_template([{"role": "user", "content": [
+        {"type": "image"}, {"type": "text", "text": spec.prompt}]}], tokenize=False, add_generation_prompt=True)
+    plain = PlainTextParams(layers=BLOCK_LAYERS, traverse_pictures=True, allowed_meta_names=set(),
+                            include_picture_classification=False)
+    records = []
+    try:
+        page_ctx = nullcontext(book) if book is not None else PdfPages(pdf)
+        with page_ctx as pages, torch.inference_mode():
+            for ordinal, plan in enumerate(plans, 1):
+                unit_no = plan[0]
+                number = book.page(unit_no).ingest.spread if book is not None else unit_no
+                records.append(_granite_ocr_crop(
+                    pages, plan, dpi, number, processor, model, device, dtype, prompt, spec, plain, ordinal,
+                ))
+    finally:
+        del model, processor
+    return Transcription({}, records), plans
 
-    def _generate(image, prompt_text, max_new_tokens):
+
+def _surya_generate_fn(processor, model, device, dtype):
+    def _generate(image, prompt_text, max_new_tokens, *, temperature=None, top_p=None):
         scaled = _scale_to_fit(image)
         batch = None
         tokens = None
@@ -745,7 +918,15 @@ def _recognize_surya(device, pdf, native, regions, path, dpi=SURYA_DPI):
             batch = processor(text=[prompt], images=[scaled], return_tensors="pt").to(device, dtype)
             ids = batch.input_ids if hasattr(batch, "input_ids") else batch["input_ids"]
             count = int(ids.shape[1])
-            tokens = model.generate(**batch, do_sample=False, max_new_tokens=max_new_tokens)
+            gen_kwargs = {"max_new_tokens": max_new_tokens}
+            if temperature is not None and temperature > 0:
+                gen_kwargs["do_sample"] = True
+                gen_kwargs["temperature"] = temperature
+                if top_p is not None:
+                    gen_kwargs["top_p"] = top_p
+            else:
+                gen_kwargs["do_sample"] = False
+            tokens = model.generate(**batch, **gen_kwargs)
             out_tokens = int(tokens.shape[1] - count)
             raw = processor.batch_decode(tokens[:, count:], skip_special_tokens=True)[0]
             return raw, count, out_tokens, out_tokens >= max_new_tokens
@@ -754,117 +935,237 @@ def _recognize_surya(device, pdf, native, regions, path, dpi=SURYA_DPI):
             if scaled is not image:
                 scaled.close()
 
-    scans, records, plans, anchors, tables = {}, [], [], [], set()
-    with PdfPages(pdf) as pages, torch.inference_mode():
-        for region, kind, table in regions:
-            number = region.page
-            native_blocks = native.pages[number - 1].payload["blocks"]
-            at = anchor([b["bbox"] for b in native_blocks], region.bbox,
-                        {i for i, b in enumerate(native_blocks) if b["label"] in hybrid.FURNITURE})
-            plan, = artwork_crops(pages, [(number, region.bbox, at, kind)], dpi)
-            with render_region(pages.page(number), plan[1], dpi) as crop:
-                rgb = crop.convert("RGB")
-                try:
-                    w, h = plan[2]
-                    is_blank = _is_blank_region(rgb)
-                    raw, input_tokens, output_tokens, capped = _generate(
-                        rgb, HIGH_ACCURACY_BBOX_PROMPT, SURYA_MAX_NEW_TOKENS)
-                    repeated = _has_repeat_loop(raw)
-                    blocks = None
-                    if not repeated and not capped:
-                        if raw.strip():
-                            try:
-                                parsed = _parse_surya_full_page_html(raw, (w, h))
-                            except Exception:
-                                parsed = None
-                            if parsed and not _is_empty_figure_loop(parsed, raw, (w, h)):
-                                blocks = _drop_blank_text_blocks(rgb, parsed)
-                        elif is_blank:
-                            blocks = []
+    def _generate_with_retries(image, prompt_text, max_new_tokens, *, validator=None, stop_on_figure_loop=None):
+        after_error = False
+        failed_text = False
+        raw = ""
+        in_tok = out_tok = 0
+        capped = False
+        errored = False
+        for retries in range(SURYA_MAX_RETRIES + 1):
+            temp = min(0.2 * retries, 0.8) if retries > 0 else None
+            top_p = (0.1 if after_error else 0.95) if retries > 0 else None
+            try:
+                raw, in_tok, out_tok, capped = _generate(
+                    image, prompt_text, max_new_tokens, temperature=temp, top_p=top_p,
+                )
+                errored = False
+            except Exception as error:
+                if isinstance(error, (MemoryError, ConversionError)) or _failure(error):
+                    raise
+                errored = True
+                raw, in_tok, out_tok, capped = "", 0, 0, False
+                if retries < SURYA_MAX_RETRIES:
+                    after_error = True
+                    continue
+                break
+            repeated = _has_repeat_loop(raw)
+            if html_to_text(raw).strip() and (capped or repeated):
+                failed_text = True
+            if stop_on_figure_loop is not None and stop_on_figure_loop(raw):
+                return raw, in_tok, out_tok, capped, False, failed_text, True
+            if repeated and retries < SURYA_MAX_RETRIES:
+                after_error = False
+                continue
+            if validator is not None:
+                if not validator(raw):
+                    if retries < SURYA_MAX_RETRIES:
+                        after_error = True
+                        continue
+            break
+        return raw, in_tok, out_tok, capped, errored, failed_text, False
 
-                    reasons = []
-                    total_in, total_out, any_capped = input_tokens, output_tokens, capped
-                    if blocks is None:
-                        failed_text = bool(html_to_text(raw).strip()) and (capped or repeated)
-                        layout_raw, l_in, l_out, l_capped = _generate(rgb, LAYOUT_PROMPT, SURYA_LAYOUT_MAX_TOKENS)
-                        total_in, total_out, any_capped = l_in, l_out, l_capped
+    return _generate_with_retries
+
+
+def _surya_transcribe_crop(
+    pages, plan, dpi, number, ordinal, pdf_stem, converter, generate_with_retries, *,
+    allow_context_expand: bool, is_hybrid_artwork: bool,
+):
+    original_bbox = plan[1].bbox
+    active_plan = plan
+    can_expand = allow_context_expand and (
+        context_box(pages.page(plan[0]), original_bbox, ARTWORK_CONTEXT) != original_bbox
+    )
+    failed_text = False
+
+    def _run_on_plan(current_plan, *, watch_figure_loop: bool):
+        nonlocal failed_text
+        with render_region(pages.page(current_plan[0]), current_plan[1], dpi) as crop:
+            rgb = crop.convert("RGB")
+            try:
+                w, h = current_plan[2]
+                is_blank = _is_blank_region(rgb)
+                raw, input_tokens, output_tokens, capped, errored, attempt_failed_text, figure_loop = (
+                    generate_with_retries(
+                        rgb,
+                        HIGH_ACCURACY_BBOX_PROMPT,
+                        SURYA_MAX_NEW_TOKENS,
+                        stop_on_figure_loop=(
+                            (lambda r: _is_raw_empty_figure_loop(r, (w, h))) if watch_figure_loop else None
+                        ),
+                    )
+                )
+                failed_text = failed_text or attempt_failed_text
+                if figure_loop:
+                    return None, True
+                repeated = _has_repeat_loop(raw)
+                blocks = None
+                if not errored and not repeated and not capped:
+                    if raw.strip():
+                        try:
+                            parsed = _parse_surya_full_page_html(raw, (w, h))
+                        except Exception:
+                            parsed = None
+                        if parsed and not _is_empty_figure_loop(parsed, raw, (w, h)):
+                            blocks = _drop_blank_text_blocks(rgb, parsed)
+                    elif is_blank:
                         blocks = []
-                        layout_failed = False
+
+                reasons = []
+                total_in, total_out, any_capped = input_tokens, output_tokens, capped
+                if blocks is None:
+                    def _valid_layout(candidate_raw):
+                        try:
+                            items = _parse_surya_layout(candidate_raw)
+                        except Exception:
+                            return False
+                        return bool(items) or is_blank
+
+                    layout_raw, l_in, l_out, l_capped, l_err, _, _ = generate_with_retries(
+                        rgb, LAYOUT_PROMPT, SURYA_LAYOUT_MAX_TOKENS, validator=_valid_layout,
+                    )
+                    total_in, total_out, any_capped = l_in, l_out, l_capped
+                    blocks = []
+                    layout_failed = l_err
+                    layout_items = []
+                    if not layout_failed:
                         try:
                             layout_items = _parse_surya_layout(layout_raw)
                         except Exception:
                             layout_items = []
                             layout_failed = True
-                        if not layout_failed:
-                            for idx, item in enumerate(layout_items):
-                                x0 = item["bbox"][0] / 1000 * w
-                                y0 = item["bbox"][1] / 1000 * h
-                                x1 = item["bbox"][2] / 1000 * w
-                                y1 = item["bbox"][3] / 1000 * h
-                                bbox = [x0, y0, x1, y1]
-                                polygon = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-                                label = item["label"]
-                                raw_label = item["raw_label"]
-                                skipped = label in SKIP_CANON_LABELS
-                                if skipped:
-                                    blocks.append({
-                                        "bbox": bbox, "polygon": polygon, "label": label, "raw_label": raw_label,
-                                        "reading_order": idx, "html": "", "skipped": True, "error": False,
-                                        "confidence": 1.0,
-                                    })
-                                    continue
-                                block_crop = _crop_block(rgb, polygon)
-                                try:
-                                    budget = min(max(item["count"] + 100, 64), SURYA_BLOCK_CEILING)
-                                    b_raw, b_in, b_out, b_capped = _generate(block_crop, BLOCK_PROMPT, budget)
-                                finally:
-                                    block_crop.close()
-                                total_in += b_in
-                                total_out += b_out
-                                any_capped = any_capped or b_capped
-                                b_err = b_capped or _has_repeat_loop(b_raw)
+                    if not layout_failed:
+                        for idx, item in enumerate(layout_items):
+                            x0 = item["bbox"][0] / 1000 * w
+                            y0 = item["bbox"][1] / 1000 * h
+                            x1 = item["bbox"][2] / 1000 * w
+                            y1 = item["bbox"][3] / 1000 * h
+                            bbox = [x0, y0, x1, y1]
+                            polygon = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+                            label = item["label"]
+                            raw_label = item["raw_label"]
+                            skipped = label in SKIP_CANON_LABELS
+                            if skipped:
                                 blocks.append({
                                     "bbox": bbox, "polygon": polygon, "label": label, "raw_label": raw_label,
-                                    "reading_order": idx, "html": "" if b_err else _strip_fences(b_raw).strip(),
-                                    "skipped": False, "error": b_err, "confidence": 0.0 if b_err else 1.0,
+                                    "reading_order": idx, "html": "", "skipped": True, "error": False,
+                                    "confidence": 1.0,
                                 })
-                        if layout_failed or (not blocks and not is_blank):
-                            reasons.append(f"OCR layout fallback failed on page {number}")
-                        if any_capped:
-                            reasons.append(f"OCR output capped on page {number}")
-                        errors = sum(1 for b in blocks if b.get("error"))
-                        if errors:
-                            reasons.append(f"{errors} OCR block{'s' if errors > 1 else ''} failed on page {number}")
-                        if failed_text and not any(not b["skipped"] and html_to_text(b["html"]).strip() for b in blocks):
-                            reasons.append(f"Empty OCR after unreliable generation on page {number}")
-
-                    html = "\n".join(b["html"] for b in blocks if not b["skipped"])
-                    with _no_artifacts_path():
-                        markdown, unreadable = html_export.markdown(converter, html, f"{pdf.stem}-{number}")
-                    if unreadable:
-                        reasons.append(f"Docling HTML export failed on page {number}: {unreadable}")
-                    text = html_to_text(html)
-                    ordinal = len(records) + 1
+                                continue
+                            block_crop = _crop_block(rgb, polygon)
+                            try:
+                                budget = min(max(item["count"] + 100, 64), SURYA_BLOCK_CEILING)
+                                b_raw, b_in, b_out, b_capped, b_gen_err, b_failed_text, _ = generate_with_retries(
+                                    block_crop, BLOCK_PROMPT, budget,
+                                )
+                            finally:
+                                block_crop.close()
+                            total_in += b_in
+                            total_out += b_out
+                            any_capped = any_capped or b_capped
+                            b_html = _strip_fences(b_raw).strip()
+                            b_err = (
+                                b_gen_err
+                                or b_capped
+                                or _has_repeat_loop(b_raw)
+                                or (b_failed_text and not html_to_text(b_html).strip())
+                            )
+                            if b_failed_text:
+                                failed_text = True
+                            blocks.append({
+                                "bbox": bbox, "polygon": polygon, "label": label, "raw_label": raw_label,
+                                "reading_order": idx, "html": "" if b_err else b_html,
+                                "skipped": False, "error": b_err, "confidence": 0.0 if b_err else 1.0,
+                            })
+                    if layout_failed or (not blocks and not is_blank):
+                        reasons.append(f"OCR layout fallback failed on page {number}")
+                    if any_capped:
+                        reasons.append(f"OCR output capped on page {number}")
                     errors = sum(1 for b in blocks if b.get("error"))
-                    skipped_count = sum(1 for b in blocks if b.get("skipped"))
-                    record = PageRecord(
-                        page=ordinal, region=None, image=None, seconds=None,
-                        input_tokens=total_in, output_tokens=total_out, stop=None, capped=any_capped,
-                        payload={"blocks": blocks, "image_bbox": [0.0, 0.0, float(w), float(h)]},
-                        stats={"blocks": len(blocks), "errors": errors, "skipped": skipped_count,
-                               "input_tokens": total_in, "output_tokens": total_out, "capped": any_capped},
-                        markdown=markdown, text=text, incomplete="; ".join(reasons) or None, source_page=None,
-                    )
-                    if kind == "page":
-                        scans[number] = plan, record
-                    else:
-                        records.append(record)
-                        plans.append(plan)
-                        anchors.append(at)
-                        if table:
-                            tables.add(ordinal)
-                finally:
-                    rgb.close()
+                    if errors:
+                        reasons.append(f"{errors} OCR block{'s' if errors > 1 else ''} failed on page {number}")
+
+                # Check failed_text BEFORE boundary ownership filtering (matching surya.py:433-440).
+                if failed_text and not any(not b["skipped"] and html_to_text(b["html"]).strip() for b in blocks):
+                    reasons.append(f"Empty OCR after unreliable generation on page {number}")
+
+                blocks = _filter_expanded_blocks(blocks, current_plan, original_bbox, number, reasons)
+
+                html = "\n".join(b["html"] for b in blocks if not b["skipped"])
+                with _no_artifacts_path():
+                    markdown, unreadable = html_export.markdown(converter, html, f"{pdf_stem}-{number}")
+                if unreadable:
+                    reasons.append(f"Docling HTML export failed on page {number}: {unreadable}")
+                text = html_to_text(html)
+                errors = sum(1 for b in blocks if b.get("error"))
+                skipped_count = sum(1 for b in blocks if b.get("skipped"))
+                record = PageRecord(
+                    page=ordinal, region=region_info(current_plan), image=None, seconds=None,
+                    input_tokens=total_in, output_tokens=total_out, stop=None, capped=any_capped,
+                    payload={"blocks": blocks, "image_bbox": [0.0, 0.0, float(w), float(h)]},
+                    stats={"blocks": len(blocks), "errors": errors, "skipped": skipped_count,
+                           "input_tokens": total_in, "output_tokens": total_out, "capped": any_capped},
+                    markdown=markdown, text=text, incomplete="; ".join(reasons) or None, source_page=None,
+                )
+                return record, False
+            finally:
+                rgb.close()
+
+    record, needs_context = _run_on_plan(active_plan, watch_figure_loop=can_expand)
+    if needs_context:
+        expanded = _expand_plan_with_context(pages, active_plan, dpi, is_hybrid_artwork=is_hybrid_artwork)
+        if expanded is not None:
+            active_plan = expanded
+        record, _ = _run_on_plan(active_plan, watch_figure_loop=False)
+    return active_plan, record
+
+
+def _recognize_surya(device, pdf, native, regions, path, dpi=SURYA_DPI):
+    from transformers import AutoModelForImageTextToText, AutoProcessor
+
+    dtype = accelerator_device.select_dtype(device, torch)
+    processor = AutoProcessor.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    model = AutoModelForImageTextToText.from_pretrained(
+        path, local_files_only=True, trust_remote_code=False, dtype=dtype, use_safetensors=True).to(device).eval()
+    converter = html_export.converter()
+    generate_with_retries = _surya_generate_fn(processor, model, device, dtype)
+
+    scans, records, plans, anchors, tables = {}, [], [], [], set()
+    try:
+        with PdfPages(pdf) as pages, torch.inference_mode():
+            for region, kind, table in regions:
+                number = region.page
+                native_blocks = native.pages[number - 1].payload["blocks"]
+                at = anchor([b["bbox"] for b in native_blocks], region.bbox,
+                            {i for i, b in enumerate(native_blocks) if b["label"] in hybrid.FURNITURE})
+                plan, = artwork_crops(pages, [(number, region.bbox, at, kind)], dpi)
+                ordinal = len(records) + 1
+                is_screened_artwork = kind == "figure" and not table
+                final_plan, record = _surya_transcribe_crop(
+                    pages, plan, dpi, number, ordinal, pdf.stem, converter, generate_with_retries,
+                    allow_context_expand=is_screened_artwork, is_hybrid_artwork=is_screened_artwork,
+                )
+                if kind == "page":
+                    scans[number] = final_plan, record
+                else:
+                    records.append(record)
+                    plans.append(final_plan)
+                    anchors.append(at)
+                    if table:
+                        tables.add(ordinal)
+    finally:
+        del model, processor
     if plans:
         with _no_artifacts_path():
             native = hybrid.supplement(native, Transcription({}, records), plans, anchors, frozenset(tables))
@@ -874,8 +1175,201 @@ def _recognize_surya(device, pdf, native, regions, path, dpi=SURYA_DPI):
     return native
 
 
-def convert(pdf: Path, run: Path, ocr: bool = False, *, local=None, ocr_model: str | None = None) -> dict:
+def _recognize_surya_plans(device, pdf, book, plans, path, dpi=SURYA_DPI):
+    from transformers import AutoModelForImageTextToText, AutoProcessor
+
+    dtype = accelerator_device.select_dtype(device, torch)
+    processor = AutoProcessor.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    model = AutoModelForImageTextToText.from_pretrained(
+        path, local_files_only=True, trust_remote_code=False, dtype=dtype, use_safetensors=True).to(device).eval()
+    converter = html_export.converter()
+    generate_with_retries = _surya_generate_fn(processor, model, device, dtype)
+
+    records = []
+    final_plans = []
+    try:
+        page_ctx = nullcontext(book) if book is not None else PdfPages(pdf)
+        with page_ctx as pages, torch.inference_mode():
+            for ordinal, plan in enumerate(plans, 1):
+                unit_no = plan[0]
+                number = book.page(unit_no).ingest.spread if book is not None else unit_no
+                final_plan, record = _surya_transcribe_crop(
+                    pages, plan, dpi, number, ordinal, pdf.stem, converter, generate_with_retries,
+                    allow_context_expand=True, is_hybrid_artwork=False,
+                )
+                final_plans.append(final_plan)
+                records.append(record)
+    finally:
+        del model, processor
+    return Transcription({}, records), final_plans
+
+
+def _is_fully_scanned(pdf: Path, source: Source, *, allow_large_raster_artwork: bool) -> bool:
+    return all(
+        native_regions(pdf, (n, n), allow_large_raster_artwork=allow_large_raster_artwork) is None
+        for n in source.sizes
+    )
+
+
+def _plan_scanned_crops(pages, numbers, dpi, *, layout_model, keep_margins):
+    """Plan layout-aware crops (cut='auto') across scanned pages/book pages, with per-page fallback to full page."""
+    plans = []
+    cut_module._layout_converter.cache_clear()
+    try:
+        for number in numbers:
+            try:
+                page_plans = list(cut_pages(
+                    pages, [number], dpi, layout_model=layout_model, keep_margins=keep_margins,
+                ))
+            except (MemoryError, ConversionError):
+                raise
+            except Exception:
+                # CutError (thresholds, scanner border, invalid crop) or layout failure:
+                # fall back cleanly to the full page rather than aborting the PDF.
+                page_plans = list(whole_pages(pages, [number], dpi))
+            plans.extend(page_plans)
+    finally:
+        cut_module._layout_converter.cache_clear()
+        gc.collect()
+    return plans
+
+
+def _publish_result(
+    outcome, execution, inputs, source, *,
+    run, summary, tables, layout_version, ocr_revision, resolved_layout, ingest_digest,
+):
+    manifest = write_result(
+        outcome, execution, inputs, source,
+        ingest_digest=ingest_digest, directory=run / "result",
+    )
+    manifest.recipe.update(
+        desktop=2,
+        layout=resolved_layout,
+        table_structure=tables,
+        layout_revision=layout_version,
+        ocr_revision=ocr_revision,
+    )
+    manifest.recipe["versions"].update(transformers=version("transformers"), torch=version("torch"))
+    manifest.fingerprint = fingerprint(manifest.recipe)
+    manifest.effective.update(summary)
+    with publish(run / "result" / "result.json") as part:
+        part.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+    return {**summary, "incompletePages": [n for n, entry in manifest.pages.items() if not entry.complete]}
+
+
+def _convert_scanned(
+    pdf, run, source, execution, *,
+    folder, layout_version, path, ocr_revision,
+    resolved_ocr, ocr_dpi, resolved_layout, requested_page_source,
+):
+    summary = {"layout": _info(DEFAULT_LAYOUT_MODEL, layout_version, "cpu", "cpu_only"), "ocr": None}
+    if not path:
+        pages_out = []
+        with PdfPages(pdf) as images:
+            for n in source.sizes:
+                with images.page(n).render(72) as image:
+                    needs_ocr = image.getextrema()[0] < 250
+                pages_out.append(PageRecord(
+                    page=n, region=None, image=None, seconds=None, input_tokens=0, output_tokens=0,
+                    stop=None, capped=False, payload={"blocks": []}, stats={}, markdown="", text="",
+                    incomplete=f"Page {n} needs OCR" if needs_ocr else None, source_page=n,
+                ))
+        return _publish_result(
+            Transcription({}, pages_out), execution, inventory(list(source.sizes), None, None), source,
+            run=run, summary=summary, tables=False,
+            layout_version=layout_version, ocr_revision=None,
+            resolved_layout=resolved_layout, ingest_digest=None,
+        )
+
+    ocr_repo = SURYA_REPO if resolved_ocr == SURYA_OCR else REPO
+    ocr_files = SURYA_FILES if resolved_ocr == SURYA_OCR else OCR_FILES
+    revision = ocr_revision or _version(path, ocr_files)
+    keep_margins = MODELS[resolved_ocr].keep_margins
+    run.mkdir(parents=True, exist_ok=True)
+
+    ingest_ctx = tempfile.TemporaryDirectory(prefix="ingest-", dir=run) if requested_page_source == "ingest" else None
+    book = None
+    ingest_digest = None
+    effective_page_source = "pdf"
+    try:
+        if ingest_ctx is not None:
+            ingest_dir = Path(ingest_ctx.name)
+            try:
+                artifact = ingest_stage.run(pdf, IngestConfig(split="spread"), ingest_dir)
+            except IngestError as error:
+                raise ConversionError(f"Spread split ingest failed: {error}") from error
+            book = BookPages(ingest_dir, artifact.pages, artifact.envelope.digest)
+            ingest_digest = book.digest
+            effective_page_source = "ingest"
+
+        # CRITICAL offline scoping: keep settings.artifacts_path set across the ENTIRE cut phase
+        # so cut.py:82 (weights.local) returns None and never contacts the HuggingFace hub.
+        previous = settings.artifacts_path
+        try:
+            settings.artifacts_path = folder.parent
+            if book is not None:
+                numbers = book.numbers_in(None)
+                plans = _plan_scanned_crops(
+                    book, numbers, ocr_dpi, layout_model=DEFAULT_LAYOUT_MODEL, keep_margins=keep_margins,
+                )
+            else:
+                numbers = list(source.sizes)
+                with PdfPages(pdf) as pdf_pages:
+                    plans = _plan_scanned_crops(
+                        pdf_pages, numbers, ocr_dpi, layout_model=DEFAULT_LAYOUT_MODEL, keep_margins=keep_margins,
+                    )
+        finally:
+            settings.artifacts_path = previous
+
+        execution = replace(
+            execution,
+            transcriber=MODELS[resolved_ocr].kind,
+            model=resolved_ocr,
+            repo=ocr_repo,
+            cut="auto",
+            layout_model=DEFAULT_LAYOUT_MODEL,
+            crop_dpi=ocr_dpi,
+            page_source=effective_page_source,
+            ingest={"split": "spread"} if effective_page_source == "ingest" else None,
+        )
+
+        if plans:
+            def recognize_scanned(device):
+                plan_copy = list(plans)
+                if resolved_ocr == SURYA_OCR:
+                    return _recognize_surya_plans(device, pdf, book, plan_copy, path, ocr_dpi)
+                return _recognize_plans(device, pdf, book, plan_copy, path, ocr_dpi)
+
+            (outcome, final_plans), device, reason = _phase(
+                recognize_scanned, min_cuda_free_bytes=_OCR_MIN_FREE_VRAM[resolved_ocr],
+            )
+            summary["ocr"] = _info(ocr_repo, revision, device, reason)
+        else:
+            outcome, final_plans = Transcription({}, []), []
+
+        inputs = inventory(numbers, final_plans, book)
+        return _publish_result(
+            outcome, execution, inputs, source,
+            run=run, summary=summary, tables=False,
+            layout_version=layout_version, ocr_revision=revision,
+            resolved_layout=resolved_layout, ingest_digest=ingest_digest,
+        )
+    finally:
+        if ingest_ctx is not None:
+            ingest_ctx.cleanup()
+
+
+def convert(
+    pdf: Path,
+    run: Path,
+    ocr: bool = False,
+    *,
+    local=None,
+    ocr_model: str | None = None,
+    layout: str | None = None,
+) -> dict:
     resolved_ocr = _resolve_ocr_model(ocr_model)
+    resolved_layout, requested_page_source = _resolve_layout(layout)
     folder, layout_revision = _select(local, "layout")
     ocr_dpi = SURYA_DPI if ocr and resolved_ocr == SURYA_OCR else DPI
     with PdfPages(pdf) as pages:
@@ -889,6 +1383,14 @@ def convert(pdf: Path, run: Path, ocr: bool = False, *, local=None, ocr_model: s
         stream=False, pages=None, debug_dir=None, result_dir=run / "result", page_source="pdf", ingest_dir=None)
     source = Source.of(execution)
     layout_version = layout_revision or _version(folder, weights._LAYOUT_FILES)
+    if _is_fully_scanned(pdf, source, allow_large_raster_artwork=(requested_page_source == "pdf")):
+        return _convert_scanned(
+            pdf, run, source, execution,
+            folder=folder, layout_version=layout_version,
+            path=path, ocr_revision=ocr_revision,
+            resolved_ocr=resolved_ocr, ocr_dpi=ocr_dpi,
+            resolved_layout=resolved_layout, requested_page_source=requested_page_source,
+        )
     # PageBoundPipeline consults the global setting. Scope it to layout only, including a CPU retry.
     previous = settings.artifacts_path
     try:
@@ -920,27 +1422,26 @@ def convert(pdf: Path, run: Path, ocr: bool = False, *, local=None, ocr_model: s
         native = replace(native, pages=[replace(page, incomplete=f"Page {page.page} needs OCR")
                          if page.page in missing else page for page in native.pages])
 
-    manifest = write_result(native, execution, inventory(list(source.sizes), None, None), source,
-                            ingest_digest=None, directory=run / "result")
-    manifest.recipe.update(desktop=1, table_structure=tables, layout_revision=layout_version,
-                           ocr_revision=revision)
-    manifest.recipe["versions"].update(transformers=version("transformers"), torch=version("torch"))
-    manifest.fingerprint = fingerprint(manifest.recipe)
-    manifest.effective.update(summary)
-    with publish(run / "result" / "result.json") as part:
-        part.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
-    return {**summary, "incompletePages": [n for n, entry in manifest.pages.items() if not entry.complete]}
+    return _publish_result(
+        native, execution, inventory(list(source.sizes), None, None), source,
+        run=run, summary=summary, tables=tables,
+        layout_version=layout_version, ocr_revision=revision,
+        resolved_layout=resolved_layout, ingest_digest=None,
+    )
 
 
-def main():
+def main(argv=None):
     from kei_exp.pagefile import load_result
     try:
+        cli_layout = _parse_cli_layout(argv)
         request = json.loads(sys.stdin.readline())
         local = request.get("local")
         ocr_model = request.get("ocrModel")
+        layout = request.get("layout") if request.get("layout") is not None else cli_layout
+        _resolve_layout(layout)
         if "pdf" in request:
             pdf, run = Path(request["pdf"]), Path(request["run"])
-            info = convert(pdf, run, request["ocr"], local=local, ocr_model=ocr_model)
+            info = convert(pdf, run, request["ocr"], local=local, ocr_model=ocr_model, layout=layout)
             checked = load_result(run / "result", source_sha256=sha256_file(pdf))
             print(json.dumps({**info, "generation": checked.manifest.generation, "digest": checked.manifest.digest}))
         else:

@@ -14,12 +14,14 @@ import {
   unlinkSync,
 } from 'node:fs'
 import { dirname, join, relative, sep, toNamespacedPath as ns } from 'node:path'
-import { fixture, hash, definition } from './archive.mts'
+import { fixture, legacyFixture, hash, definition } from './archive.mts'
 import { Queue } from '../src/queue.ts'
 import { Library } from '../src/library.ts'
+import { DefinitionStore } from '../src/definition.ts'
+import { ProjectChatStore } from '../src/project-chat.ts'
 import { Reviews } from '../src/reviews.ts'
 import { Connections } from '../src/connections.ts'
-import { backup, restore, migrate } from '../src/archive.ts'
+import { CURRENT_VERSION, backup, restore, migrate } from '../src/archive.ts'
 
 for (const name of ['Q: 2026.pdf', 'Atlas\\Medical.pdf'])
   test('preserves a POSIX document name across backup and restore: ' + name, async (t) => {
@@ -56,14 +58,22 @@ async function original(t) {
 
 const version = (db) => db.prepare('PRAGMA user_version').get().user_version
 
-test('committed WAL, duplicate PDF across projects and generations, decisions, calls, keys and relocated restore', async (t) => {
+test('committed WAL, duplicate PDF across projects and generations, decisions, calls, keys, chat, templates and relocated restore', async (t) => {
   const { q, db, lib, root, parse, file, pdf } = fixture(t)
   const proj = lib.create('Book')
   const s = await lib.importPDF(proj.id, file)
   const s2 = await lib.reprocess(s.id, false)
   const s3 = await lib.importPDF(lib.create('Second').id, file)
-  const schema = lib.saveSchema(proj.id, definition)
-  lib.approve(schema.id)
+  const defs = new DefinitionStore(q)
+  const rev = defs.initializeSchemaRevision({
+    projectId: proj.id,
+    name: 'Primary',
+    origin: 'suggestion',
+    definition,
+  })
+  lib.approve(rev.id)
+  const chat = new ProjectChatStore(q)
+  const chatEntry = chat.append(proj.id, { kind: 'message', role: 'user', text: 'Keep across backup' })
   const reviews = new Reviews(q)
   const connections = new Connections(q, root)
   const target = await connections.add({ provider: 'openai', model: 'test', apiKey: 'synthetic-secret-111' })
@@ -71,7 +81,7 @@ test('committed WAL, duplicate PDF across projects and generations, decisions, c
   q.admit(randomUUID(), {
     projectId: proj.id,
     sourceRevisionId: s.id,
-    schemaRevisionId: schema.id,
+    schemaRevisionId: rev.id,
     selectionId: randomUUID(),
     generation: s.generation,
     strategy: 'ARTICLE',
@@ -90,7 +100,7 @@ test('committed WAL, duplicate PDF across projects and generations, decisions, c
           path: ['records', 0, 'title'],
           modelValue: 'Atlante',
           selectionId: job.inputs.selectionId,
-          schemaRevisionId: schema.id,
+          schemaRevisionId: rev.id,
           processing: 'saved',
           grounding: 'ungrounded',
           node: { id: 'one', type: 'string', name: 'title' },
@@ -111,7 +121,7 @@ test('committed WAL, duplicate PDF across projects and generations, decisions, c
   assert(existsSync(join(root, 'archive.sqlite-wal')))
   backup(q.db, root, dst)
   assert.equal(q.get(job.id).state, 'running')
-  assert.equal(version(db), 0)
+  assert.equal(version(db), CURRENT_VERSION)
   assert.equal(connections.current('extract').id, target.id)
   assert.equal(readdirSync(dst).length, 4)
   assert.deepEqual(readdirSync(join(dst, 'pdfs')), [hash(pdf) + '.pdf'])
@@ -125,11 +135,13 @@ test('committed WAL, duplicate PDF across projects and generations, decisions, c
   restore(moved, recovered)
   const db2 = new DatabaseSync(join(recovered, 'archive.sqlite'))
   try {
-    assert.equal(version(db2), 0)
+    assert.equal(version(db2), CURRENT_VERSION)
     migrate(db2)
-    assert.equal(version(db2), 3)
+    assert.equal(version(db2), CURRENT_VERSION)
     const q2 = new Queue(db2)
     const lib2 = new Library(q2, recovered, parse)
+    const defs2 = new DefinitionStore(q2)
+    const chat2 = new ProjectChatStore(q2)
     const reviews2 = new Reviews(q2)
     assert.deepEqual(new Connections(q2, recovered).list(), [])
     assert.equal(lib2.projects().length, 2)
@@ -138,8 +150,10 @@ test('committed WAL, duplicate PDF across projects and generations, decisions, c
     assert.deepEqual(q2.unknown(job.id), ['call'])
     assert.deepEqual(q2.latest(job.id), q.latest(job.id))
     assert.deepEqual(reviews2.read(job.id), reviews.read(job.id))
-    assert.deepEqual(lib2.schema(schema.id), lib.schema(schema.id))
-    for (const rev of [s, s2, s3]) assert.equal(lib2.source(rev.id).digest, rev.digest)
+    assert.deepEqual(lib2.schema(rev.id), lib.schema(rev.id))
+    assert.deepEqual(defs2.getSchemaRevision(rev.id), defs.getSchemaRevision(rev.id))
+    assert.deepEqual(chat2.list(proj.id), [chatEntry])
+    for (const revSource of [s, s2, s3]) assert.equal(lib2.source(revSource.id).digest, revSource.digest)
     assert.equal(q2.claim(), undefined)
     lib2.delete(proj.id)
     assert.equal(lib2.source(s3.id).digest, s3.digest)
@@ -175,23 +189,25 @@ for (const kind of ['page', 'pdf', 'manifest', 'metadata', 'database', 'hardlink
 }
 
 test('migrations are idempotent and reject incompatible data without writes', async (t) => {
-  const { db, lib, file, q } = fixture(t)
-  const s = await lib.importPDF(lib.create('project').id, file)
+  const legacy = legacyFixture(t, 0)
+  const { db, file, q } = legacy
+  const s = await legacy.importPDF(legacy.createProject('project').id, file)
   migrate(db)
   migrate(db)
-  assert.equal(version(db), 3)
+  assert.equal(version(db), CURRENT_VERSION)
+  const lib = new Library(q, legacy.root, legacy.parse)
   assert.equal(lib.source(s.id).digest, s.digest)
   db.exec('PRAGMA user_version=9')
   assert.throws(() => migrate(db), /unsupported_version/)
   assert.equal(version(db), 9)
-  db.exec('PRAGMA user_version=0')
+  db.exec('PRAGMA user_version=' + CURRENT_VERSION)
   q.write(() => db.exec("UPDATE source_revision SET id='../x'"))
   assert.throws(() => migrate(db), /invalid_archive/)
-  assert.equal(version(db), 0)
+  assert.equal(version(db), CURRENT_VERSION)
   const fresh = new DatabaseSync(':memory:')
   try {
     migrate(fresh)
-    assert.equal(version(fresh), 3)
+    assert.equal(version(fresh), CURRENT_VERSION)
     fresh.exec('PRAGMA user_version=0; CREATE TABLE foreign_db(v); INSERT INTO foreign_db VALUES(1);')
     assert.throws(() => migrate(fresh), /invalid_archive/)
     assert.equal(version(fresh), 0)
@@ -200,8 +216,12 @@ test('migrations are idempotent and reject incompatible data without writes', as
     fresh.close()
   }
 })
+
 test('a failed migration and an empty database alongside existing files cannot trigger cleanup', async (t) => {
-  const { db, s, p, root, lib } = await original(t)
+  const legacy = legacyFixture(t, 0)
+  const { db, root, file } = legacy
+  const p = legacy.createProject('AAA')
+  const s = await legacy.importPDF(p.id, file)
   const blank = new DatabaseSync(join(root, 'empty.sqlite'))
   try {
     assert.throws(() => migrate(blank), /invalid_archive|migration_failed/)
@@ -213,10 +233,10 @@ test('a failed migration and an empty database alongside existing files cannot t
   assert.throws(() => migrate(db), /migration_failed|invalid_archive/)
   assert.equal(db.prepare('PRAGMA user_version').get().user_version, 0)
   assert.equal(db.isTransaction, false)
-  assert.equal(lib.source(s.id).projectId, p.id)
   db.exec('PRAGMA query_only=OFF')
   migrate(db)
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3)
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, CURRENT_VERSION)
+  const lib = new Library(legacy.q, root, legacy.parse)
   assert.equal(lib.source(s.id).projectId, p.id)
 })
 
@@ -272,9 +292,12 @@ test('Tauri canonicalized paths and ordinary paths refer to the same archive', a
     handle.close()
   }
 })
+
 for (const change of ['foreign id', 'added trigger', 'active tx', 'corrupt asset', 'missing asset'])
   test('dangerous legacy migration rejects ' + change, async (t) => {
-    const { db, s } = await original(t)
+    const legacy = legacyFixture(t, 0)
+    const { db, file } = legacy
+    const s = await legacy.importPDF(legacy.createProject('AAA').id, file)
     if (change === 'foreign id') db.exec('PRAGMA application_id=2468')
     if (change === 'added trigger')
       db.exec('CREATE TRIGGER unexpected AFTER INSERT ON project BEGIN DELETE FROM project; END')
@@ -284,18 +307,21 @@ for (const change of ['foreign id', 'added trigger', 'active tx', 'corrupt asset
     assert.throws(() => migrate(db))
     assert.equal(version(db), 0)
   })
+
 test('unrelated active DB cannot fabricate a backup', async (t) => {
   const a = await original(t),
     b = await original(t)
   assert.throws(() => backup(a.q.db, b.root, a.copy))
   assert.equal(existsSync(a.copy), false)
 })
+
 test('missing reference before copy cannot publish incomplete archive', async (t) => {
   const { q, s, root, copy } = await original(t)
   unlinkSync(join(s.runDir, 'result', 'result.json'))
   assert.throws(() => backup(q.db, root, copy))
   assert.equal(existsSync(copy), false)
 })
+
 test('connection selectors cannot be restored as credentials with original profile', async (t) => {
   const { q, root, copy, out } = await original(t)
   const c = new Connections(q, root)
@@ -313,6 +339,7 @@ test('connection selectors cannot be restored as credentials with original profi
     db.close()
   }
 })
+
 for (const n of [0, 1])
   for (const dir of ['pdfs', 'staging', 'runs'])
     test('unclaimed files ' + n + ' ' + dir + ' prevent initialization', (t) => {
@@ -330,6 +357,7 @@ for (const n of [0, 1])
         db.close()
       }
     })
+
 for (const kind of [
   'malformed part',
   'hole',
@@ -341,9 +369,12 @@ for (const kind of [
   'old body',
 ])
   test('broken history ' + kind, async (t) => {
-    const { db, s, q, root, copy } = await original(t)
+    const legacy = legacyFixture(t, 0)
+    const { db, q, root, file } = legacy
+    const copy = join(dirname(root), 'copy')
+    const s = await legacy.importPDF(legacy.createProject('AAA').id, file)
     new Connections(q, root)
-    new Reviews(q)
+    legacy.reviews()
     q.admit(randomUUID(), {
       projectId: s.projectId,
       sourceRevisionId: s.id,
@@ -381,7 +412,8 @@ for (const kind of [
     assert.throws(() => backup(q.db, root, copy))
     assert(!existsSync(copy))
   })
-test('actual version and SQL are preserved on v3 after backup, restore and re-open', async (t) => {
+
+test('actual version and SQL are preserved on v4 after backup, restore and re-open', async (t) => {
   const { db, s, q, root, copy, out } = await original(t)
   migrate(db)
   q.write(() =>
@@ -391,7 +423,7 @@ test('actual version and SQL are preserved on v3 after backup, restore and re-op
   restore(copy, out)
   const reopened = new DatabaseSync(join(out, 'archive.sqlite'))
   try {
-    assert.equal(version(reopened), 3)
+    assert.equal(version(reopened), CURRENT_VERSION)
     migrate(reopened)
     assert.equal(reopened.prepare('SELECT generation FROM source_revision').get().generation, s.generation)
     assert.equal(

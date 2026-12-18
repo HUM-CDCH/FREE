@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { DurablePage, DurableCellReceipt } from 'extraction/durable-types'
 import type { ExtractionAttempt } from '../shared/extraction.contract'
 import { ApiRequestError } from './api'
+import { assertDefaultDurableApiAllowed, defaultHttpDurableApi, type DurableApi } from './durableApi'
 import { readDurable, type DurableState } from './durableExtractionApi'
 import { EXTRACTION_UNAVAILABLE, MONITOR_DISCONNECTED } from './useExtraction'
 
@@ -36,11 +37,52 @@ export const transientReadError = (error: unknown) => error instanceof TypeError
   error instanceof ApiRequestError && (error.status >= 500 || error.status === 408 || error.status === 429)
 
 const finalizationVersion = (s: DurableState) => s.latestFinalization?.feedbackVersion ?? -1
+const pageFinalizationId = (page: DurablePage) => page.finalization?.id ?? page.review?.id ?? null
 const older = (a: DurableState, b: DurableState) => a.controlVersion < b.controlVersion || a.controlVersion === b.controlVersion &&
   (a.snapshotVersion < b.snapshotVersion || a.snapshotVersion === b.snapshotVersion &&
     (a.feedbackVersion < b.feedbackVersion || a.feedbackVersion === b.feedbackVersion &&
       ((a.assessmentVersion ?? 0) < (b.assessmentVersion ?? 0)
         || (a.assessmentVersion ?? 0) === (b.assessmentVersion ?? 0) && finalizationVersion(a) < finalizationVersion(b))))
+
+export type DurableReaderApi = Pick<DurableApi, 'readHead' | 'readValues' | 'isTransientReadError'>
+
+async function readWithInjectedApi(
+  api: DurableReaderApi,
+  id: string,
+  signal: AbortSignal,
+  previous: DurablePage | null,
+  pages: boolean,
+  onState: (state: DurableState) => DurablePage | null | void,
+  forcePage: boolean,
+): Promise<{ state: DurableState; page: DurablePage | null; pageError?: unknown }> {
+  const state = await api.readHead(id, signal)
+  const current = onState(state)
+  if (current !== undefined) previous = current
+  if (previous?.snapshotVersion === state.snapshotVersion && previous.feedbackVersion > state.feedbackVersion) {
+    return { state, page: previous }
+  }
+  const sameFinalization = !previous || state.latestFinalization === undefined || pageFinalizationId(previous) === (state.latestFinalization?.id ?? null)
+  if (!pages || (!forcePage && previous && previous.snapshotVersion === state.snapshotVersion && previous.feedbackVersion === state.feedbackVersion
+    && (previous.assessmentVersion ?? 0) === (state.assessmentVersion ?? 0) && sameFinalization)) {
+    return { state, page: previous }
+  }
+  try {
+    return {
+      state,
+      page: await api.readValues(
+        id,
+        {
+          snapshotVersion: state.snapshotVersion,
+          ...(state.assessmentVersion === undefined ? {} : { assessmentVersion: state.assessmentVersion }),
+        },
+        signal,
+      ),
+    }
+  } catch (pageError) {
+    if (signal.aborted) throw pageError
+    return { state, page: previous, pageError }
+  }
+}
 
 /**
  * The workspace's one reader of an Extraction's durable state; `seed` gives its status until the first read. It reads
@@ -49,7 +91,9 @@ const older = (a: DurableState, b: DurableState) => a.controlVersion < b.control
  * hidden (one read when it shows again). One read is in flight at a time; a trigger during it asks for exactly one
  * more. Nothing is requested until something subscribes or wants pages.
  */
-export function createDurableReader(seed: ExtractionAttempt) {
+export function createDurableReader(seed: ExtractionAttempt, api?: DurableReaderApi) {
+  const customApi = api && api !== defaultHttpDurableApi ? api : undefined
+  const isTransient = customApi?.isTransientReadError ?? transientReadError
   const id = seed.extractionId
   let reading: DurableReading = { state: null, latestPage: null, pageError: null, connection: 'connected', error: null }
   const listeners = new Set<() => void>()
@@ -116,7 +160,9 @@ export function createDurableReader(seed: ExtractionAttempt) {
     inFlight = controller; waiting = []; forced = false; forcePage = false; reads += 1
     let delay: number | null = null, resumes = false
     try {
-      const next = await readDurable(id, controller.signal, reading.latestPage, consumers > 0, state => { acceptState(state); return reading.latestPage }, reloadPage)
+      const next = customApi
+        ? await readWithInjectedApi(customApi, id, controller.signal, reading.latestPage, consumers > 0, state => { acceptState(state); return reading.latestPage }, reloadPage)
+        : (assertDefaultDurableApiAllowed(), await readDurable(id, controller.signal, reading.latestPage, consumers > 0, state => { acceptState(state); return reading.latestPage }, reloadPage))
       if (disposed) return
       failures = 0
       accept(next)
@@ -131,7 +177,7 @@ export function createDurableReader(seed: ExtractionAttempt) {
       // before the abort landed, `again` restarts it now (trigger() waits while hidden).
       if (suspended) { resumes = true; forced ||= answered.length > 0; forcePage ||= reloadPage; waiting = [...answered, ...waiting] }
       else {
-        const transient = transientReadError(error)
+        const transient = isTransient(error)
         publish({
           connection: transient ? 'reconnecting' : 'failed',
           error: error instanceof ApiRequestError && (error.status === 403 || error.status === 404) ? EXTRACTION_UNAVAILABLE

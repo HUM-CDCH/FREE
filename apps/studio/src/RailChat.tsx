@@ -2,8 +2,8 @@ import { useEffect, useEffectEvent, useId, useRef, useState, useSyncExternalStor
 import { createPortal } from 'react-dom'
 import { ClearGlyph, OpenGlyph, PauseGlyph, PlayGlyph, RerunExtractionGlyph, StopGlyph } from './ui/icons'
 import type { RecordScope } from 'extraction/schema'
-import { nodesToTemplate } from 'extraction/schema'
-import { countTemplateFields } from '../shared/template'
+import { countSchemaNodes } from '../shared/template'
+import { PROJECT_CHAT_TEXT_LIMIT } from '../shared/projectChat.contract'
 import type { ChatWhere } from '../shared/schemaChat.contract'
 import ChatDrawer, { MessageComposer } from './ChatDrawer'
 import { DeleteDialog } from './ui'
@@ -21,6 +21,7 @@ import { NO_ACTION_REPLY, type SchemaChat } from './useSchemaChat'
 
 /** The reply to a "yes" beside a step with nothing to go ahead with, or one that has moved on since. */
 export const NOTHING_TO_CONFIRM_REPLY = 'There is nothing here to go ahead with: choose from the step below, or say what to do.'
+const NO_GENERATE_REPLY = 'Template generation is not available right now. Configure a Template suggestions model first.'
 const NO_REGENERATE_REPLY = 'The template cannot be generated again here.'
 const PRE_SCHEMA_EMPTY = "Ask about the document, or say what to extract. I'll suggest a template when you're ready."
 
@@ -30,16 +31,16 @@ export type RailChatProps = {
   schema: SchemaEditorController
   sourceDocumentName: string
   /** Extraction Schema generation; omitted where generation is unavailable. */
-  onGenerate?: (instruction: string) => void
+  onGenerate?: (instruction: string, generateToken?: string) => void
   /** Asks to generate the template again once there is one (the Regenerate dialog), where the workspace can. */
   onRegenerate?: () => void
   recordScope?: { value: RecordScope | null; onChange: (scope: RecordScope) => void; disabled?: boolean }
   /** Run extraction, where the workspace offers it. */
-  run?: { start: () => void; available: boolean; unavailableReason: string | null } | null
+  run?: { start: (extractToken?: string) => void; available: boolean; unavailableReason: string | null; restartUnavailableReason?: string | null } | null
   /** The project's workflow, where the workspace knows its project: the guide's view of it, and what its steps do. */
   project?: {
     guide: ProjectGuideInput
-    start: (kind: 'pilot' | 'batch', sourceDocumentIds: readonly string[]) => void
+    start: (kind: 'pilot' | 'batch', sourceDocumentIds: readonly string[], extractToken?: string) => void
     approve: () => void
     /** Stops the project's running Batch Extraction: every member still at work. */
     stopBatch: () => void
@@ -53,11 +54,20 @@ export type RailChatProps = {
   } | null
   /** The chat's corrections of the result Results shows (ADR 0035), where the workspace has one to correct. */
   corrections?: ResultCorrections | null
-  /** Pause, Resume, Retry and Stop for the latest Extraction, where the workspace offers them. */
-  control?: (Exclude<GuideInput['control'], null> & { command: (action: 'pause' | 'resume' | 'retry' | 'stop') => void }) | null
+  /** Pause, Resume, Retry and Stop for the latest Extraction, where the workspace offers them.
+   *  May return `false` (or a Promise resolving to `false`) when a confirmation dialog was canceled. */
+  control?: (Exclude<GuideInput['control'], null> & {
+    command: (action: 'pause' | 'resume' | 'retry' | 'stop') => boolean | void | Promise<boolean | void>
+    /** Notifies the host while a halted Extraction is being stopped for a restart so cross-template restarts stay observable until STOPPED. */
+    onRestartTarget?: (extractionId: string | null) => void
+  }) | null
   latest: GuideInput['latest']
   /** A read-only inspection: the chat offers no step. */
   readOnly?: boolean
+  /** Optional host capability flags controlling workflow copy (default to Studio Web capabilities). */
+  capabilities?: GuideInput['capabilities']
+  /** Optional host-specific reason the current template draft is not yet executable (e.g. empty groups, duplicate names). */
+  executableBlocker?: string | null
   /** Results is the rail's open view. */
   resultsShown?: boolean
   /** The Template view is the rail's open view. */
@@ -70,6 +80,8 @@ export type RailChatProps = {
   mode?: 'full' | 'step'
   /** While this document's review waits, the next document waiting after it, and opening it; null when none. */
   onReviewFollowing?: (following: NextReview | null) => void
+  /** Maximum characters accepted by the main chat composer (defaults to PROJECT_CHAT_TEXT_LIMIT = 20,000; Desktop passes 12,000). */
+  maxMessageLength?: number
 }
 
 /** The composer's hint while a result is shown, whose values a message can change too. */
@@ -83,13 +95,16 @@ export type NextReview = { name: string; open: () => void }
  * schema, edit requests and proposals after) and the next step with its numbered options. Under another rail view the
  * next step and the composer stay in view, so the way on is always the chat's.
  */
-export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, run = null, corrections = null, control = null, project = null, latest, readOnly = false, resultsShown = false, templateShown = false, onShowView, onCompareWithPrevious, mode = 'full', onReviewFollowing }: RailChatProps) {
+export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName, onGenerate, onRegenerate, recordScope, run = null, corrections = null, control = null, project = null, latest, readOnly = false, capabilities, executableBlocker = null, resultsShown = false, templateShown = false, onShowView, onCompareWithPrevious, mode = 'full', onReviewFollowing, maxMessageLength = PROJECT_CHAT_TEXT_LIMIT }: RailChatProps) {
   const snap = useSyncExternalStore(schema.subscribe, schema.snapshot)
   const { instructions, proposalReview, recovery } = chat
   const pending = proposalReview.pending
-  const preSchema = (snap.view === 'empty' || snap.view === 'failed') && !!onGenerate
+  // Decouple pre-schema chat availability from onGenerate so an independently working Chat provider
+  // remains usable before any template exists even when Template suggestions is unavailable (Round 20 #8).
+  const preSchema = (snap.view === 'empty' || snap.view === 'failed') && snap.editingBlockedReason === null
   const ready = snap.view === 'editing'
   const editable =
+    !readOnly &&
     ready &&
     snap.historicalPreview === null &&
     snap.previewingRevisionId === null &&
@@ -129,15 +144,17 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
 
   const rawBlocker = templateRunBlocker(snap)
   const blocker =
-    rawBlocker &&
+    (rawBlocker &&
     rawBlocker.kind !== 'no-template' &&
     !(rawBlocker.kind === 'no-record-scope' && recordScope?.value !== null)
       ? rawBlocker
-      : null
+      : null)
+    ?? (ready && executableBlocker ? { kind: 'busy' as const, message: executableBlocker } : null)
 
   const guide: GuideInput = {
     view: snap.view,
     generating: snap.generating,
+    committingGeneration: Boolean(snap.committingGeneration),
     generationError: snap.generationError,
     readOnly: readOnly || snap.historicalPreview !== null,
     canGenerate: !!onGenerate,
@@ -149,6 +166,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       removed: pending.changes.filter((change) => change.kind === 'removed').length,
       modified: pending.changes.filter((change) => change.kind === 'modified').length,
       unresolved: pending.changes.flatMap((change) => change.outcome === 'unresolved' && change.reason ? [change.reason] : []),
+      ...(pending.recordDescription ? { recordDescription: pending.recordDescription } : {}),
       canApply: proposalReview.canApply,
       reruns: chat.proposalReruns,
     },
@@ -156,9 +174,13 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     revision: {
       id: snap.extractableSchemaRevisionId,
       number: snap.currentRevisionNumber ?? null,
-      fieldCount: ready ? countTemplateFields(nodesToTemplate(snap.draft!.schemaNodes)) : 0,
+      fieldCount: ready ? countSchemaNodes(snap.draft!.schemaNodes) : 0,
     },
-    run: run && { unavailableReason: run.unavailableReason, available: run.available },
+    run: run && {
+      unavailableReason: run.unavailableReason,
+      available: run.available,
+      restartUnavailableReason: run.restartUnavailableReason,
+    },
     control: control && { busy: control.busy, continueBlocked: control.continueBlocked,
       continueDescription: control.continueDescription, pauseDescription: control.pauseDescription },
     latest: latest && { ...latest, sameTemplate },
@@ -169,6 +191,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     dismissed,
     project: project ? { ...project.guide, moreDocuments: more.value, canUpload: !!project.addDocuments } : null,
     blocker,
+    capabilities,
   }
   // Results offers to mark the review and go on to the next document: which one, as the review step has it.
   const following = project ? reviewFollowing(guide) : null
@@ -183,7 +206,12 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   const where: ChatWhere = { view: resultsShown ? 'results' : templateShown ? 'template' : 'chat', results: !!corrections?.available }
   // Changes a message proposed to the results wait for the researcher first, as the latest message's answer (ADR 0035).
   const proposed = corrections?.pending ?? null
-  const correcting = proposed && correctionStep(proposed.request, proposed.proposal.corrections.length, corrections?.busy === 'saving')
+  const correcting = proposed && correctionStep(
+    proposed.request,
+    proposed.proposal.corrections.length,
+    corrections?.busy === 'saving',
+    capabilities?.correctionsGuideFutureRuns ?? true,
+  )
   // What the values could not meet but the template holds is offered as a new run, after the changes (ADR 0042).
   const offeredRun = corrections?.rerun && !readOnly ? rerunOfferStep(guide, corrections.rerun.request, corrections.rerun.reason) : null
   // A message that asked to extract is answered by its own step until the researcher chooses; else the next step.
@@ -196,24 +224,66 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   const [ticked, setTicked] = useState<{ key: string; ids: ReadonlySet<string> } | null>(null)
   const picked = step?.picker ? (ticked?.key === step.key ? ticked.ids : new Set(step.picker.initial)) : null
 
+  // Track when a message is sent from a dismissed Change results card so an ordinary non-confirming reply
+  // settles and discards the stranded proposal instead of leaving Clear disabled or stale overlays behind.
+  const [dismissedCorrectionSend, setDismissedCorrectionSend] = useState<string | null>(null)
+  const settleDismissedCorrection = useEffectEvent((key: string) => {
+    setDismissedCorrectionSend(null)
+    if (correcting?.key === key && dismissed.has(key)) {
+      corrections?.discard()
+    }
+  })
+  useEffect(() => {
+    if (!dismissedCorrectionSend) return
+    if (chat.loading || chat.asking !== null || chat.heard !== null || corrections?.busy === 'saving') return
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- settles a dismissed correction proposal once the follow-up reply finishes without confirming it
+    settleDismissedCorrection(dismissedCorrectionSend)
+  }, [dismissedCorrectionSend, chat.loading, chat.asking, chat.heard, corrections?.busy])
+
   // Run again with the current template: the halted Extraction is stopped first, and once it has stopped (and a run may
   // start) the current template runs. Anything else becoming of it drops the request.
-  const [restartFor, setRestartFor] = useState<string | null>(null)
-  if (restartFor !== null && (latest?.extractionId !== restartFor || !['PAUSED', 'FAILED', 'STOPPING', 'STOPPED'].includes(latest.status)))
+  const restartBlockedReason = run?.restartUnavailableReason ?? blocker?.message ?? null
+  const restartBlocked = restartBlockedReason !== null
+  const [restartFor, setRestartFor] = useState<{ id: string; extractToken?: string } | null>(null)
+  if (
+    restartFor !== null
+    && (
+      latest?.extractionId !== restartFor.id
+      || !['PAUSED', 'FAILED', 'STOPPING', 'STOPPED'].includes(latest.status)
+      || restartBlocked
+    )
+  ) {
     setRestartFor(null)
+  }
+  const notifyRestartTarget = useEffectEvent((extractionId: string | null) => {
+    control?.onRestartTarget?.(extractionId)
+  })
+  const restartTargetId = restartFor?.id ?? null
+  useEffect(() => {
+    notifyRestartTarget(restartTargetId)
+  }, [restartTargetId])
+  useEffect(() => () => { notifyRestartTarget(null) }, [])
   const restarted = useRef<string | null>(null)
-  const restartReady = restartFor !== null && latest?.extractionId === restartFor && latest.status === 'STOPPED' && !!run?.available
+  const restartReady = restartFor !== null && latest?.extractionId === restartFor.id && latest.status === 'STOPPED' && !!run?.available
   useEffect(() => {
     // Once per request: the new run replaces the stopped one as the latest, which ends the request.
-    if (!restartReady || !run || restarted.current === restartFor) return
-    restarted.current = restartFor
-    run.start()
+    if (!restartReady || !run || !restartFor || restarted.current === restartFor.id) return
+    restarted.current = restartFor.id
+    if (restartFor.extractToken !== undefined) run.start(restartFor.extractToken)
+    else run.start()
+    notifyRestartTarget(null)
   }, [restartReady, restartFor, run])
 
   // The step a message is sent beside, with its ticks, which a "yes" goes ahead with (ADR 0034).
   const offer = (card: StepCard | null): ChatOffer | null => card && { card, picked: picked ? [...picked] : [] }
 
-  function choose(card: StepCard, option: StepOption, text = '', ticks: ReadonlySet<string> | null = picked) {
+  function choose(
+    card: StepCard,
+    option: StepOption,
+    text = '',
+    ticks: ReadonlySet<string> | null = picked,
+    tokens?: { generateToken?: string; extractToken?: string },
+  ) {
     const ids = option.picks && card.picker && ticks ? card.picker.documents.map(({ id }) => id).filter((id) => ticks.has(id)) : []
     if (option.disabled || (option.picks && !pickable(card, ids.length))) return
     // A choice made under another view leaves the view as it is; the next step shows there, folded above the composer.
@@ -221,8 +291,9 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     const said = option.action === 'dismiss' ? text.trim() : ''
     if (said) {
       if (!canSay) return
+      if (card.key.startsWith('correct:')) setDismissedCorrectionSend(card.key)
       sentHere()
-      void (preSchema ? chat.ask(said, offer(card)) : chat.send(said, offer(card), where))
+      void (preSchema ? chat.ask(said, offer(card)) : chat.send(said, offer(card), where, corrections?.target))
     } else {
       // Only a choice that does something is noted in the conversation.
       if (!UNNOTED.has(option.action)) chat.appendStep(card.title, option.picks ? pickedLabel(option, ids.length) : option.label)
@@ -239,44 +310,91 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       if (option.action === 'dismiss') return
     }
     // Proposed changes set aside unsaid are discarded; with something said instead they wait, so a "yes" can save them.
-    if (card.key.startsWith('correct:') && option.action === 'dismiss' && !said) corrections?.discard()
+    // Never discard while an accepted correction batch is actively saving (non-cancellable).
+    if (card.key.startsWith('correct:') && option.action === 'dismiss' && !said && corrections?.busy !== 'saving') corrections?.discard()
     // The offered run answers one request: running, or setting it aside unsaid, ends it.
     if (card.key.startsWith('rerun-offer:') && !said) corrections?.dismissRerun?.()
     const act: Record<StepAction, () => void> = {
-      generate: () => onGenerate?.(instructions.text),
+      generate: () => {
+        if (tokens?.generateToken !== undefined) onGenerate?.(instructions.text, tokens.generateToken)
+        else onGenerate?.(instructions.text)
+      },
       'stop-generation': () => schema.cancelGeneration(),
       apply: () => { chat.apply() },
       // The run saves the applied template first, as Run does (ADR 0037); a refused Apply runs nothing.
-      'apply-run': () => { if (chat.apply()) run?.start() },
+      'apply-run': () => {
+        if (chat.apply()) {
+          if (tokens?.extractToken !== undefined) run?.start(tokens.extractToken)
+          else run?.start()
+        }
+      },
       'review-schema': () => onShowView('schema'),
       continue: () => {},
       restart: () => {
-        setRestartFor(latest?.extractionId ?? null)
-        control?.command('stop')
+        if (!run || restartBlocked) return
+        const targetId = latest?.extractionId ?? null
+        setRestartFor(
+          targetId
+            ? { id: targetId, ...(tokens?.extractToken !== undefined ? { extractToken: tokens.extractToken } : {}) }
+            : null,
+        )
+        control?.onRestartTarget?.(targetId)
+        const outcome = control?.command('stop')
+        if (outcome === false) {
+          setRestartFor((current) => (current?.id === targetId ? null : current))
+          control?.onRestartTarget?.(null)
+        } else if (outcome && typeof (outcome as PromiseLike<boolean | void>).then === 'function') {
+          void Promise.resolve(outcome).then(
+            (confirmed) => {
+              if (confirmed === false) {
+                setRestartFor((current) => (current?.id === targetId ? null : current))
+                control?.onRestartTarget?.(null)
+              }
+            },
+            () => {
+              setRestartFor((current) => (current?.id === targetId ? null : current))
+              control?.onRestartTarget?.(null)
+            },
+          )
+        }
       },
       discard: chat.discard,
       'scope:records': () => recordScope?.onChange('records'),
       'scope:document': () => recordScope?.onChange('document'),
-      run: () => run?.start(),
+      run: () => {
+        if (tokens?.extractToken !== undefined) run?.start(tokens.extractToken)
+        else run?.start()
+      },
       review: () => onShowView('results'),
       compare: () => {
         if (latest?.previousExtractionId) onCompareWithPrevious?.(latest.previousExtractionId, latest.extractionId)
       },
-      pause: () => control?.command('pause'),
-      resume: () => control?.command('resume'),
-      retry: () => control?.command('retry'),
-      stop: () => control?.command('stop'),
+      pause: () => { void control?.command('pause') },
+      resume: () => { void control?.command('resume') },
+      retry: () => { void control?.command('retry') },
+      stop: () => {
+        setRestartFor(null)
+        control?.onRestartTarget?.(null)
+        void control?.command('stop')
+      },
       'stop-batch': () => project?.stopBatch(),
       pilot: () => {
         // The trial on more documents starts: after its review the chat asks for the approval again.
         if (card.key.startsWith('more-trial:')) setMore('ask')
-        project?.start('pilot', ids)
+        if (tokens?.extractToken !== undefined) project?.start('pilot', ids, tokens.extractToken)
+        else project?.start('pilot', ids)
       },
       'more-documents': () => setMore('adding'),
       upload: () => fileInput?.click(),
       'skip-more': () => setMore('ask'),
-      'save-corrections': () => void corrections?.save(),
-      'discard-corrections': () => corrections?.discard(),
+      'save-corrections': () => {
+        setDismissedCorrectionSend(null)
+        void corrections?.save()
+      },
+      'discard-corrections': () => {
+        setDismissedCorrectionSend(null)
+        corrections?.discard()
+      },
       approve: () => project?.approve(),
       'open-document': () => option.target && project?.open(option.target),
       'open-project': () => project?.openProject(),
@@ -343,12 +461,37 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     else setDismissed((current) => new Set(current).add(step.key))
   }
   // The step goes with the message, as it was before sending set it aside.
-  const ask = () => { if (!instructions.draft.trim()) return; const offered = offer(step); sentHere(); setAside(); void chat.ask(undefined, offered) }
-  const send = () => { if (!chat.input.trim()) return; const offered = offer(step); sentHere(); setAside(); void chat.send(chat.input, offered, where) }
+  const composerValue = preSchema ? instructions.draft : chat.input
+  const composerTooLong = composerValue.trim().length > maxMessageLength
+  const composerError = composerTooLong ? (
+    <p role="alert" className="text-compact leading-snug text-danger [overflow-wrap:anywhere]">
+      Messages can be at most {maxMessageLength.toLocaleString('en-US')} characters. Shorten your message or split it into smaller messages.
+    </p>
+  ) : undefined
+  const ask = () => {
+    if (readOnly) return
+    const trimmed = instructions.draft.trim()
+    if (!trimmed || trimmed.length > maxMessageLength) return
+    const offered = offer(step)
+    if (sayInCard && step?.key.startsWith('correct:')) setDismissedCorrectionSend(step.key)
+    sentHere()
+    setAside()
+    void chat.ask(undefined, offered)
+  }
+  const send = () => {
+    if (readOnly) return
+    const trimmed = chat.input.trim()
+    if (!trimmed || trimmed.length > maxMessageLength) return
+    const offered = offer(step)
+    if (sayInCard && step?.key.startsWith('correct:')) setDismissedCorrectionSend(step.key)
+    sentHere()
+    setAside()
+    void chat.send(chat.input, offered, where, corrections?.target)
+  }
 
   const blocked = !!pending || chat.loading || !!corrections?.busy
   // What is typed in place of a step goes where the composer's message would.
-  const canSay = preSchema ? chat.asking === null : editable && !blocked
+  const canSay = !readOnly && (preSchema ? chat.asking === null : editable && !blocked)
 
   // A message that asked to make the template, or agreed to the step it was sent beside, is carried out as the workspace
   // stands now (ADR 0034): before the first template, Generate template comes back here; after it, the Regenerate
@@ -359,30 +502,67 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   // Read with the workspace as it stands when the request arrives, not as it stood when the message was sent.
   const carryOut = useEffectEvent((request: NonNullable<typeof heard>) => {
     clearHeard()
+    if (readOnly) {
+      appendMessage(
+        request.action === 'generate'
+          ? 'Return to the latest results to change or regenerate the template.'
+          : 'Return to the latest results to change values, edit the template, or run extractions.',
+      )
+      return
+    }
     if (request.action === 'generate') {
-      if (preSchema) showGenerate()
-      else if (onRegenerate) onRegenerate()
+      if (preSchema) {
+        if (onGenerate) showGenerate()
+        else appendMessage(NO_GENERATE_REPLY)
+      } else if (onRegenerate) onRegenerate()
       else appendMessage(NO_REGENERATE_REPLY)
       return
     }
-    // A change to particular results is proposed for the result Results shows, where there is one (ADR 0035); the
-    // proposal itself says when there is none.
+    // A change to particular results is proposed for the result Results shows, where there is one (ADR 0035);
+    // verify the displayed snapshot did not advance while classification ran (ADRs 0035, 0040).
     if (request.action === 'correct') {
-      if (corrections && request.said) void corrections.propose(request.said.message, request.said.history, where.view)
-      else appendMessage(NO_RESULTS_REPLY)
+      if (corrections && request.said) {
+        const captured = request.said.target
+        const live = corrections.target
+        const snapshotChanged = captured !== undefined && (
+          (captured === null) !== (live === null || live === undefined)
+          || (captured !== null && live != null && (
+            captured.extractionId !== live.extractionId
+            || captured.snapshotVersion !== live.snapshotVersion
+          ))
+        )
+        if (snapshotChanged) {
+          appendMessage('The results changed while the request was running. Send the correction again against the updated results.')
+        } else if (request.said.correctionToken !== undefined) {
+          void corrections.propose(
+            request.said.message,
+            request.said.history,
+            request.said.view ?? where.view,
+            request.said.correctionToken,
+          )
+        } else {
+          void corrections.propose(request.said.message, request.said.history, request.said.view ?? where.view)
+        }
+      } else appendMessage(NO_RESULTS_REPLY)
       return
     }
     // A "yes" beside proposed changes saves them, while they are still the ones it was said beside; beside the offered
     // run, it runs.
+    const tokens = request.generateToken || request.extractToken
+      ? {
+          ...(request.generateToken ? { generateToken: request.generateToken } : {}),
+          ...(request.extractToken ? { extractToken: request.extractToken } : {}),
+        }
+      : undefined
     const beside = [correcting, offeredRun].find((card) => card && request.offer?.card.key === card.key)
     if (beside) {
       const lead = beside.options.find(({ tone, disabled }) => tone === 'positive' && !disabled)
-      if (lead) choose(beside, lead)
+      if (lead) choose(beside, lead, '', picked, tokens)
       else appendMessage(NOTHING_TO_CONFIRM_REPLY)
       return
     }
     const confirmed = request.offer && confirmedOption(guide, request.offer.card)
-    if (confirmed) choose(confirmed.card, confirmed.option, '', new Set(request.offer!.picked))
+    if (confirmed) choose(confirmed.card, confirmed.option, '', new Set(request.offer!.picked), tokens)
     else appendMessage(NOTHING_TO_CONFIRM_REPLY)
   })
   useEffect(() => {
@@ -391,7 +571,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   }, [heard])
   const card = (composer: ReactNode) => step && <StepCardView key={step.key} card={step} scopeDisabled={!!recordScope?.disabled} scopeBlockedReason={snap.editingBlockedReason} sayDisabled={!canSay}
     onChoose={(option) => choose(step, option)} picked={picked} onPick={(ids) => setTicked({ key: step.key, ids })}
-    composer={composer} onSay={() => composerRef.current?.focus()} onFold={mode === 'step' ? () => setUnfolded(null) : undefined} />
+    composer={composer} composerError={composer ? composerError : undefined} onSay={() => composerRef.current?.focus()} onFold={mode === 'step' ? () => setUnfolded(null) : undefined} />
   // Folded, the step keeps its options beside its title, but for those that need documents ticked or something said.
   const foldedStep = folded && step && (
     <SetAsideStepView label={step.title} title={step.title} busy={step.busy}
@@ -404,17 +584,18 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   )
   // The Generate template step set aside: folded to its title line, generating stays one click away and the title
   // brings the whole step back.
-  const generate = !step && preSchema && (
+  const generate = !readOnly && !step && preSchema && !!onGenerate && (
     <SetAsideStepView title="Generate template" summary={instructions.count > 0 ? plural(instructions.count, 'instruction') : 'no instructions'}
       expandLabel="Show the Generate template step"
       onExpand={showGenerate}
       actions={[{ label: 'Generate', name: `Generate template${instructions.countLabel}`, disabled: chat.asking !== null,
         run: () => onGenerate?.(instructions.text) }]} />
   )
-  // The whole conversation cleared, once confirmed: not while a reply or a proposal is on its way.
+  // The whole conversation cleared, once confirmed: not while a reply, edit, or proposal is on its way (ADR 0029).
   const [confirmingClear, setConfirmingClear] = useState(false)
   const clearRef = useRef<HTMLButtonElement>(null)
-  const clearBusy = chat.asking !== null || chat.loading || !!pending
+  const activeCorrectionProposal = Boolean(corrections?.pending && correcting && !dismissed.has(correcting.key))
+  const clearBusy = chat.asking !== null || chat.loading || !!pending || activeCorrectionProposal || corrections?.busy === 'proposing' || corrections?.busy === 'saving'
   const clear = !readOnly && (chat.messages.length > 0 || instructions.items.length > 0) && (
     <button ref={clearRef} type="button" disabled={clearBusy} onClick={() => setConfirmingClear(true)}
       title={clearBusy ? 'Clear the conversation once the reply or proposal is settled' : 'Clear the conversation'}
@@ -424,22 +605,27 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   )
   // In a card the composer is its way past the step, and says so; else what the conversation takes now.
   const blockedComposerHint =
-    snap.historicalPreview !== null || snap.previewingRevisionId !== null
-      ? 'Close the historical preview in Template to continue editing in chat.'
-      : snap.save?.status === 'conflict'
-        ? 'Reload the latest template to continue editing in chat.'
-        : snap.input !== null
-          ? 'Save or cancel the open template edit to continue.'
-          : 'The chat continues once the template is ready.'
-  const composerHint = sayInCard && (preSchema || editable) ? sayOption!.label
-    : preSchema ? 'Add a generation instruction (e.g. "Focus on names, dates, and locations"), or ask about the document…'
-      // With a result shown, a message may change its values as well as the template (ADR 0035).
-      : editable ? corrections?.available ? RESULTS_HINT : 'Describe a change to the template…' : blockedComposerHint
+    readOnly
+      ? 'Return to the latest results to edit in chat.'
+      : snap.historicalPreview !== null || snap.previewingRevisionId !== null
+        ? 'Close the historical preview in Template to continue editing in chat.'
+        : snap.save?.status === 'conflict'
+          ? 'Reload the latest template to continue editing in chat.'
+          : snap.input !== null
+            ? 'Save or cancel the open template edit to continue.'
+            : 'The chat continues once the template is ready.'
+  const composerHint = readOnly
+    ? blockedComposerHint
+    : sayInCard && (preSchema || editable) ? sayOption!.label
+      : preSchema ? 'Add a generation instruction (e.g. "Focus on names, dates, and locations"), or ask about the document…'
+        // With a result shown, a message may change its values as well as the template (ADR 0035).
+        : editable ? corrections?.available ? RESULTS_HINT : 'Describe a change to the template…' : blockedComposerHint
   const maxLines = sayInCard ? 4 : mode === 'step' ? 5 : 6
   const composer = (
     <MessageComposer ref={composerRef} maxLines={maxLines} density={sayInCard ? 'compact' : 'default'}
       className={sayInCard ? 'scroll-my-2' : ''} aria-label={composerHint} placeholder={composerHint}
-      value={preSchema ? instructions.draft : chat.input} disabled={!preSchema && (!editable || blocked)}
+      value={composerValue} disabled={readOnly || (!preSchema && (!editable || blocked))}
+      sendDisabled={composerTooLong}
       onChange={preSchema ? instructions.setDraft : chat.setInput}
       onSend={preSchema ? ask : send} sendLabel={preSchema ? 'Send message' : 'Send'}
       onStop={preSchema ? (chat.asking !== null ? chat.stopAsking : undefined) : (chat.loading ? chat.cancel : undefined)}
@@ -469,8 +655,8 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       {actionsSlot && open && clear && createPortal(clear, actionsSlot)}
       <ChatDrawer open={open} fill={open} onCollapse={() => onShowView('chat')} onExpand={() => onShowView('chat')}
         title="Conversation" label={sentLine || shownCard || generate ? <>{sentLine}{shownCard || generate}</> : undefined} dot={dot} actions={actionsSlot ? undefined : clear || undefined} bodyRef={bodyRef}
-        bar={shownCard || generate || undefined} composer={sayInCard ? null : composer}>
-        <ChatTranscript chat={chat} empty={preSchema ? PRE_SCHEMA_EMPTY : CONVERSATION_EMPTY} after={pendingAsk} />
+        bar={shownCard || generate || undefined} composer={sayInCard ? null : composer} composerError={sayInCard ? undefined : composerError}>
+        <ChatTranscript chat={chat} empty={preSchema ? PRE_SCHEMA_EMPTY : CONVERSATION_EMPTY} after={pendingAsk} readOnly={readOnly} />
       </ChatDrawer>
       {project?.addDocuments && (
         <input ref={setFileInput} className="sr-only" type="file" tabIndex={-1} aria-hidden="true" accept=".pdf,application/pdf" multiple
@@ -487,7 +673,13 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
           onCancel={() => setConfirmingClear(false)}
           onConfirm={async () => {
             try {
+              // Stop any in-flight result-correction request before awaiting clear so a late reply
+              // cannot race with the clear and repopulate the transcript or trigger a template change.
+              corrections?.stop()
               await chat.clearConversation()
+              corrections?.stop()
+              corrections?.discard()
+              corrections?.dismissRerun?.()
               // Steps set aside before are asked afresh.
               setDismissed(new Set())
               return null
@@ -541,10 +733,10 @@ function storedMore(key: string | null): MoreDocuments {
  *  documents lists the project's to tick. The way past it (`dismiss`) is the chat's composer, drawn as the card's last
  *  numbered option: its number focuses it (`onSay`), and sending from it says something else instead and sets the step
  *  aside; Esc, or the header's ×, sets it aside unsaid. */
-function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, sayDisabled = false, onChoose, picked = null, onPick, composer, onSay, onFold }: {
+function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, sayDisabled = false, onChoose, picked = null, onPick, composer, composerError, onSay, onFold }: {
   card: StepCard; scopeDisabled?: boolean; scopeBlockedReason?: string | null; sayDisabled?: boolean; onChoose: (option: StepOption) => void
   picked?: ReadonlySet<string> | null; onPick?: (ids: ReadonlySet<string>) => void
-  composer: ReactNode; onSay: () => void
+  composer: ReactNode; composerError?: ReactNode; onSay: () => void
   /** Under another view: folds the step back to its title line. */
   onFold?: () => void
 }) {
@@ -556,18 +748,19 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
       : option.picks ? { ...option, label: pickedLabel(option, count), disabled: option.disabled || !pickable(card, count) } : option)
   const review = card.key.startsWith('review:') && !onFold
   const dismiss = options.find(({ action }) => action === 'dismiss')
+  const dismissable = dismiss && !dismiss.disabled ? dismiss : undefined
   // A few plain choices stand side by side, as the review's do; a step that also says something, or offers more, lists them.
   const inline = review || (!onFold && !dismiss && options.length <= 3 && options.every((option) => !option.hint))
   return (
     <ChatStep title={card.title} detail={card.detail} question={card.question} notice={card.notice} busy={card.busy} error={card.error}
-      review={review} onFold={onFold} onDismiss={dismiss && (() => onChoose(dismiss))}
+      review={review} onFold={onFold} onDismiss={dismissable && (() => onChoose(dismissable))}
       onKeyDown={(event) => {
         // Typing goes to the field; only Esc still closes the step from there.
         if ((event.target as HTMLElement).matches('textarea, input') && event.key !== 'Escape') return
         const index = Number(event.key) - 1
         const escape = event.key === 'Escape'
-        const option = Number.isInteger(index) && index >= 0 ? options[index] : escape ? dismiss : undefined
-        if (!option) return
+        const option = Number.isInteger(index) && index >= 0 ? options[index] : escape ? dismissable : undefined
+        if (!option || option.disabled) return
         event.preventDefault()
         if (option.action === 'dismiss' && !escape) onSay()
         else onChoose(option)
@@ -597,10 +790,13 @@ function StepCardView({ card, scopeDisabled = false, scopeBlockedReason = null, 
         <div className={inline ? 'flex flex-wrap gap-2' : 'flex flex-col gap-1.5'}>
           {options.map((option, index) => option.action === 'dismiss' ? (
             // The way past the step is the chat's composer itself, numbered as the card's last option.
-            <div key={option.action}
-              className={`chat-composer flex items-end gap-2 rounded-[3px] border border-line bg-surface px-2 py-1.5 focus-within:border-accent ${sayDisabled ? 'opacity-60' : ''}`}>
-              <span aria-hidden="true" className="w-3 shrink-0 self-start pt-1 font-mono text-compact font-semibold leading-5 text-ink opacity-70">{index + 1}</span>
-              {composer}
+            <div key={option.action} className="flex flex-col gap-1">
+              <div
+                className={`chat-composer flex items-end gap-2 rounded-[3px] border border-line bg-surface px-2 py-1.5 focus-within:border-accent ${sayDisabled ? 'opacity-60' : ''}`}>
+                <span aria-hidden="true" className="w-3 shrink-0 self-start pt-1 font-mono text-compact font-semibold leading-5 text-ink opacity-70">{index + 1}</span>
+                {composer}
+              </div>
+              {composerError}
             </div>
           ) : (
             <StepChoice key={option.action} {...option} inline={inline} index={index} accent={review && option.action === 'review'}

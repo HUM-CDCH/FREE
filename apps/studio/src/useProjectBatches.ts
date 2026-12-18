@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { BatchExtraction } from '../shared/batchExtraction.contract'
+import { useBatchApi } from './batchApi'
 import type { ProjectGuideInput } from './chatGuide'
-import { listProjectExtractions, projectLatest } from './projectContexts/batchExtractions'
+import { projectLatest } from './projectContexts/batchExtractions'
 import type { ProjectContextActivitySummary } from './projectContexts/transport'
 
 /** How often a running Batch Extraction, and the project's summary that follows it, are read again. */
@@ -20,17 +21,18 @@ export function useProjectBatches(
   summary: ProjectContextActivitySummary | null,
   refreshSummary?: () => void,
 ): { batches: readonly BatchExtraction[] | null; latest: ProjectGuideInput['latest'] } {
+  const batchApi = useBatchApi()
   const [state, setState] = useState<{ projectContextId: string; batches: BatchExtraction[]; latest: ProjectGuideInput['latest'] } | null>(null)
   const [tick, setTick] = useState(0)
 
   useEffect(() => {
     if (!projectContextId) return
     const controller = new AbortController()
-    listProjectExtractions(projectContextId, controller.signal)
+    batchApi.listProjectExtractions(projectContextId, controller.signal)
       .then((read) => { if (!controller.signal.aborted) setState({ projectContextId, batches: read.batchExtractions, latest: projectLatest(read) }) })
       .catch(() => {})
     return () => controller.abort()
-  }, [projectContextId, summary, tick])
+  }, [batchApi, projectContextId, summary, tick])
 
   const read = projectContextId && state?.projectContextId === projectContextId ? state : null
   const batches = read?.batches ?? null

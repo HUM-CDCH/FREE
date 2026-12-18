@@ -2,7 +2,7 @@
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { ResultCorrectionProposal } from '../shared/resultCorrection.contract'
-import { NO_RESULTS_REPLY, useResultCorrections, type CorrectionTarget } from './useResultCorrections'
+import { NO_RESULTS_REPLY, useResultCorrections, type CorrectionTarget, type ResultCorrectionsTransport } from './useResultCorrections'
 
 const { requestResultCorrections, deleteModelOperation, durableRequest } = vi.hoisted(() => ({
   requestResultCorrections: vi.fn(), deleteModelOperation: vi.fn(async () => {}), durableRequest: vi.fn(async () => ({})),
@@ -146,4 +146,260 @@ it('stops a proposal being asked for, on the server too', async () => {
   expect(deleteModelOperation).toHaveBeenCalledWith(`correct:${requestResultCorrections.mock.calls[0]![3]}`)
   expect(hook.result.current.busy).toBeNull()
   expect(say).not.toHaveBeenCalled()
+})
+
+it('aborts and discards an in-flight proposal when switching to another document, snapshot, or read-only target', async () => {
+  // 1. Switch PDF A -> PDF B while A's request is in flight: abort signal fires and late resolution is discarded.
+  let signalA!: AbortSignal
+  const deferredA = Promise.withResolvers<ResultCorrectionProposal>()
+  requestResultCorrections.mockImplementationOnce((_target, _message, signal: AbortSignal) => {
+    signalA = signal
+    return deferredA.promise
+  })
+  const say = vi.fn()
+  const onSaved = vi.fn()
+  const onTemplateChange = vi.fn()
+  const hook = renderHook(
+    (props: { target: CorrectionTarget | null }) =>
+      useResultCorrections({ target: props.target, say, onSaved, onTemplateChange }),
+    { initialProps: { target: { extractionId: 'extraction-A', snapshotVersion: 1 } as CorrectionTarget | null } },
+  )
+
+  let proposingA!: Promise<void>
+  act(() => { proposingA = hook.result.current.propose('Fix record 1 on A', []) })
+  expect(hook.result.current.busy).toBe('proposing')
+  expect(signalA.aborted).toBe(false)
+
+  // Switch to PDF B before A's response resolves.
+  hook.rerender({ target: { extractionId: 'extraction-B', snapshotVersion: 1 } })
+  expect(signalA.aborted).toBe(true)
+  expect(hook.result.current.busy).toBeNull()
+
+  // Even if the transport ignores abort and resolves A's response late, it MUST NOT attach to B.
+  await act(async () => {
+    deferredA.resolve({
+      ...PROPOSAL,
+      extractionId: 'extraction-A',
+      snapshotVersion: 1,
+      rerun: 'Missed record on A',
+      templateChange: 'Add field on A',
+    })
+    await proposingA
+  })
+  expect(hook.result.current.pending).toBeNull()
+  expect(hook.result.current.rerun).toBeNull()
+  expect(say).not.toHaveBeenCalled()
+  expect(onTemplateChange).not.toHaveBeenCalled()
+  await act(() => hook.result.current.save())
+  expect(durableRequest).not.toHaveBeenCalled()
+
+  // 2. Switch snapshotVersion on the same extraction (e.g. snapshot 2 -> snapshot 1) or to null (read-only): also aborts & discards.
+  let signalSnap!: AbortSignal
+  const deferredSnap = Promise.withResolvers<ResultCorrectionProposal>()
+  requestResultCorrections.mockImplementationOnce((_target, _message, signal: AbortSignal) => {
+    signalSnap = signal
+    return deferredSnap.promise
+  })
+  hook.rerender({ target: { extractionId: 'extraction-B', snapshotVersion: 2 } })
+  let proposingSnap!: Promise<void>
+  act(() => { proposingSnap = hook.result.current.propose('Fix B v2', []) })
+  expect(signalSnap.aborted).toBe(false)
+
+  hook.rerender({ target: null })
+  expect(signalSnap.aborted).toBe(true)
+  await act(async () => {
+    deferredSnap.resolve({ ...PROPOSAL, extractionId: 'extraction-B', snapshotVersion: 2 })
+    await proposingSnap
+  })
+  expect(hook.result.current.pending).toBeNull()
+  expect(say).not.toHaveBeenCalled()
+})
+
+it('attributes correction save() completion message to the origin document when switching documents mid-save (MEDIUM #9)', async () => {
+  const saveDeferred = Promise.withResolvers<void>()
+  const say = vi.fn()
+  const onSaved = vi.fn()
+  const docA = { sourceDocumentId: 'doc-A', name: 'a.pdf' }
+  const docB = { sourceDocumentId: 'doc-B', name: 'b.pdf' }
+  const transport: import('./useResultCorrections').ResultCorrectionsTransport = {
+    propose: vi.fn(async () => ({ ...PROPOSAL, extractionId: 'ext-A', snapshotVersion: 1 })),
+    saveValue: vi.fn(() => saveDeferred.promise),
+    cancel: vi.fn(async () => {}),
+  }
+
+  const hook = renderHook(
+    (props: { target: CorrectionTarget | null; document: { sourceDocumentId: string; name: string } }) =>
+      useResultCorrections({ target: props.target, document: props.document, say, onSaved, transport }),
+    { initialProps: { target: { extractionId: 'ext-A', snapshotVersion: 1 } as CorrectionTarget | null, document: docA } },
+  )
+
+  await act(() => hook.result.current.propose('Fix record 1 on A', []))
+  expect(hook.result.current.pending).not.toBeNull()
+
+  // Start saving on doc A, then switch active document to doc B while saveValue is still in-flight.
+  let saving!: Promise<void>
+  act(() => { saving = hook.result.current.save() })
+  hook.rerender({ target: { extractionId: 'ext-B', snapshotVersion: 1 }, document: docB })
+  await act(async () => {
+    saveDeferred.resolve()
+    await saving
+  })
+
+  expect(say).toHaveBeenCalledWith('Saved 2 changes to the results.', docA)
+})
+
+it('flush() awaits an in-flight correction save batch and rejects if any value fails to save (Round 8 HIGH #2)', async () => {
+  const firstSave = Promise.withResolvers<void>()
+  const secondSave = Promise.withResolvers<void>()
+  let callIndex = 0
+  const committed: string[] = []
+  const say = vi.fn()
+  const onSaved = vi.fn()
+  const transport: import('./useResultCorrections').ResultCorrectionsTransport = {
+    propose: vi.fn(async () => ({ ...PROPOSAL, extractionId: 'ext-A', snapshotVersion: 1 })),
+    saveValue: vi.fn(async (_proposal, correction) => {
+      callIndex += 1
+      if (callIndex === 1) await firstSave.promise
+      else await secondSave.promise
+      committed.push(correction.valueId)
+    }),
+    cancel: vi.fn(async () => {}),
+  }
+
+  const hook = renderHook(() =>
+    useResultCorrections({
+      target: { extractionId: 'ext-A', snapshotVersion: 1 },
+      say,
+      onSaved,
+      transport,
+    }),
+  )
+
+  await act(() => hook.result.current.propose('Fix both fields', []))
+  let saving!: Promise<void>
+  act(() => { saving = hook.result.current.save() })
+  expect(hook.result.current.hasPending?.()).toBe(true)
+
+  // Calling flush() mid-batch MUST wait until ALL corrections finish committing before resolving.
+  let flushed = false
+  const flushPromise = hook.result.current.flush!().then(() => { flushed = true })
+  await act(async () => {
+    firstSave.resolve()
+    await Promise.resolve()
+  })
+  expect(flushed).toBe(false)
+  expect(committed).toEqual(['v/year'])
+
+  await act(async () => {
+    secondSave.resolve()
+    await flushPromise
+    await saving
+  })
+  expect(flushed).toBe(true)
+  expect(committed).toEqual(['v/year', 'v-name'])
+  expect(hook.result.current.hasPending?.()).toBe(false)
+
+  // Partial failure mid-batch: flush() waits for the loop and REJECTS so Quit/Navigation aborts.
+  const partialSecond = Promise.withResolvers<void>()
+  let secondAttempt = 0
+  ;(transport.saveValue as ReturnType<typeof vi.fn>).mockImplementation(async (_proposal, correction) => {
+    secondAttempt += 1
+    if (secondAttempt === 1) return
+    await partialSecond.promise
+    throw new Error(`Rejected ${correction.valueId}`)
+  })
+  await act(() => hook.result.current.propose('Fix again', []))
+  let partialSave!: Promise<void>
+  act(() => { partialSave = hook.result.current.save() })
+  const failingFlush = hook.result.current.flush!()
+  await act(async () => {
+    partialSecond.resolve()
+    await expect(failingFlush).rejects.toThrow(/Saved 1 of 2 result corrections.*Rejected v-name/)
+    await partialSave
+  })
+  expect(hook.result.current.hasPending?.()).toBe(false)
+})
+
+it('forwards proposal.editToken to onTemplateChange when present (Round 13 #1)', async () => {
+  const EDIT_TOKEN = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+  const onTemplateChange = vi.fn()
+  const transport: ResultCorrectionsTransport = {
+    propose: vi.fn(async () => ({
+      extractionId: 'ext-1',
+      snapshotVersion: 1,
+      corrections: [],
+      reply: 'This needs a new field.',
+      dropped: [],
+      templateChange: 'Add field notes',
+      rerun: null,
+      editToken: EDIT_TOKEN,
+    })),
+    saveValue: vi.fn(async () => {}),
+    cancel: vi.fn(async () => {}),
+  }
+
+  const hook = renderHook(() =>
+    useResultCorrections({
+      target: { extractionId: 'ext-1', snapshotVersion: 1 },
+      say: vi.fn(),
+      onSaved: vi.fn(),
+      onTemplateChange,
+      transport,
+    }),
+  )
+  await act(() => hook.result.current.propose('Add notes field', [{ role: 'user', text: 'Earlier' }], 'results'))
+  expect(onTemplateChange).toHaveBeenCalledExactlyOnceWith(
+    'Add field notes',
+    [{ role: 'user', text: 'Earlier' }, { role: 'user', text: 'Add notes field' }],
+    EDIT_TOKEN,
+  )
+})
+
+it('treats discard() as a no-op while an accepted correction batch is actively saving (Round 18 #12)', async () => {
+  const saveGate = Promise.withResolvers<void>()
+  const transport: ResultCorrectionsTransport = {
+    propose: vi.fn(async () => ({
+      extractionId: 'ext-1',
+      snapshotVersion: 1,
+      reply: null,
+      dropped: [],
+      corrections: [{
+        valueId: 'v-1',
+        label: 'Record 1 · sender',
+        action: 'EDITED' as const,
+        current: 'Old',
+        value: 'New',
+        expectedRevision: 0,
+        reason: 'fix typo',
+      }],
+    })),
+    saveValue: vi.fn(async () => saveGate.promise),
+    cancel: vi.fn(async () => {}),
+  }
+  const hook = renderHook(() =>
+    useResultCorrections({
+      target: { extractionId: 'ext-1', snapshotVersion: 1 },
+      say: vi.fn(),
+      onSaved: vi.fn(),
+      transport,
+    }),
+  )
+  await act(() => hook.result.current.propose('Fix record 1', []))
+  expect(hook.result.current.pending).not.toBeNull()
+
+  let saving!: Promise<void>
+  act(() => { saving = hook.result.current.save() })
+  expect(hook.result.current.busy).toBe('saving')
+
+  // Calling discard() mid-save MUST NOT remove pending or hide the saving progress!
+  act(() => { hook.result.current.discard() })
+  expect(hook.result.current.pending).not.toBeNull()
+  expect(hook.result.current.busy).toBe('saving')
+
+  await act(async () => {
+    saveGate.resolve()
+    await saving
+  })
+  expect(hook.result.current.pending).toBeNull()
+  expect(hook.result.current.busy).toBeNull()
 })

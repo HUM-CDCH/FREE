@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { gzipSync } from 'node:zlib'
 import { buildEnv } from '../bundle.mjs'
-import { NODE_LICENSE_PINS, notices } from '../notices.mjs'
+import { NODE_LICENSE_PINS, notices, uiLicensePackages } from '../notices.mjs'
 import { SUPPORTED_DESKTOP_NODE_MAJORS, assertNoBundledCodex, hasLicenseGap, manifest, portable, readOptionalCodexCatalog, stageCrt } from '../build.mjs'
 import {
   extractCodexArchive,
@@ -406,6 +406,20 @@ test('stageCodexPackage stages archive with per-file SHA-256 and rejects missing
   assert.equal(readFileSync(join(root, 'codex/codex-path/rg.exe'), 'utf8'), 'rg-bytes')
 })
 
+test('only the known XLSX entry point with its licensed parent shares a UI notice', () => {
+  const parent = { name: 'write-excel-file', version: '4.1.1', identifier: 'MIT', text: 'MIT license' }
+  const entry = { name: 'write-excel-file/universal', version: '1.0.0' }
+  assert.deepEqual(uiLicensePackages([entry, parent]), [parent])
+  for (const inventory of [
+    [entry],
+    [entry, { ...parent, text: '' }],
+    [entry, { ...parent, version: '5.0.0' }],
+    [{ ...entry, identifier: 'other' }, parent],
+    [{ ...entry, version: '2.0.0' }, parent],
+    [{ ...entry, name: 'other/universal' }, parent],
+  ]) assert.deepEqual(uiLicensePackages(inventory), inventory)
+})
+
 test('notices includes Optional Codex and Ripgrep rows and detects missing license files', (t) => {
   const { base } = tree(t)
   const root = join(base, 'staged')
@@ -446,6 +460,7 @@ test('notices includes Optional Codex and Ripgrep rows and detects missing licen
 
   const okReport = notices(root)
   assert.equal(hasLicenseGap(okReport), false)
+  assert.match(okReport, /UI \| write-excel-file \| [^|]+ \| MIT \| \[Text /)
   assert.match(okReport, /Optional \| codex-app-server \| 0\.178\.0 \| Apache-2\.0 \| licenses\/codex\/LICENSE, licenses\/codex\/NOTICE/)
   assert.match(okReport, /Optional \| ripgrep \| 16\.0\.0 \| MIT OR Unlicense \| licenses\/ripgrep\/COPYING, licenses\/ripgrep\/LICENSE-MIT, licenses\/ripgrep\/UNLICENSE/)
 

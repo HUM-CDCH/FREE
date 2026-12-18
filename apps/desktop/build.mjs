@@ -440,7 +440,7 @@ if (import.meta.main) {
     writeFileSync(join(root,'versions.json'), JSON.stringify(versions,null,2))
     if (bundle) {
       const vite = await import('vite')
-      await vite.build({ build: { license: { fileName: '.vite/license.json' } } })
+      await vite.build()
       const report = notices(root)
       writeFileSync(join(root, 'licenses/THIRD-PARTY.txt'), report)
       if (hasLicenseGap(report)) {

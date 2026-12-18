@@ -13,6 +13,10 @@ import {
   type Route,
   type RouteKey,
 } from '../../shared/modelConfig.contract'
+import type {
+  ProviderConfigExtractionModelCopy,
+  ProviderConfigExtractionRoutes,
+} from '../providerConfigApi'
 import { ListingPicker, RoutePicker } from './ChoicePickers'
 import type { ProbeView } from './useProbeLifecycle'
 
@@ -49,6 +53,11 @@ type Props = {
   assign: (task: RouteKey, target: Route | null) => void
   setExtractionModel: (role: ExtractionModelRole, key: string) => void
   setIngestionModel: (role: IngestionModelRole, key: string) => void
+  extractionModelCopy?: ProviderConfigExtractionModelCopy
+  ingestionSourceCopy?: string
+  extractionRouteMode?: 'listing' | 'connections'
+  extractionRoutes?: ProviderConfigExtractionRoutes
+  setExtractionRoute?: (role: ExtractionModelRole, route: Route | null) => void
 }
 
 /** Which model does what, as the three steps of a researcher's work. A step at its defaults is one sentence. */
@@ -62,6 +71,11 @@ export function ModelsTab({
   assign,
   setExtractionModel,
   setIngestionModel,
+  extractionModelCopy,
+  ingestionSourceCopy,
+  extractionRouteMode = 'listing',
+  extractionRoutes,
+  setExtractionRoute,
 }: Props) {
   const routable = [...deployment.connections, ...draft.connections]
   const { interaction, schemaSuggestion } = draft.routes
@@ -71,6 +85,15 @@ export function ModelsTab({
   const ingestionLabel = (role: IngestionModelRole, key: string) =>
     ingestionListing?.models[role].find((model) => model.key === key)?.label ?? key
   const extractionRepo = (key: string) => extractionListing?.models.find((model) => model.key === key)?.repo ?? key
+  const routeMode = extractionRouteMode === 'connections' && Boolean(setExtractionRoute)
+  const fieldsRoute = extractionRoutes?.fields ?? null
+  const reasoningRoute = extractionRoutes?.reasoning ?? null
+  const effectiveReasoningRoute = reasoningRoute ?? fieldsRoute
+  const routeLabel = (route: Route | null) => {
+    if (!route) return 'No model configured'
+    const conn = routable.find(({ id }) => id === route.connectionId)
+    return conn ? `${conn.name.trim() || conn.provider} · ${route.modelId}` : route.modelId
+  }
 
   // Where Schema Suggestion runs, set or followed; NuExtract's protocol follows from it and is never a choice.
   const suggestion = selectedRoute(draft.routes, 'schemaSuggestion', deployment.defaultRoute)
@@ -83,7 +106,7 @@ export function ModelsTab({
         <Step
           n={1}
           title="Reading documents"
-          source={`${FROM_DEPLOYMENT} Applies to new uploads and reprocessing.`}
+          source={ingestionSourceCopy ?? `${FROM_DEPLOYMENT} Applies to new uploads and reprocessing.`}
           open={editing === 1}
           onOpen={() => setEditing(1)}
           onClose={() => setEditing(null)}
@@ -128,7 +151,36 @@ export function ModelsTab({
             assign('schemaSuggestion', null)
           }}
           summary={
-            interaction || schemaSuggestion ? (
+            routeMode ? (
+              interaction || schemaSuggestion ? (
+                <>
+                  Assistant:{' '}
+                  <Model>
+                    {interaction
+                      ? routeLabel(interaction)
+                      : fieldsRoute
+                        ? `Follows Field values (${routeLabel(fieldsRoute)})`
+                        : (deployment.defaultRoute?.modelId ?? 'No model configured')}
+                  </Model>.
+                  {' '}Template Suggestion:{' '}
+                  <Model>
+                    {schemaSuggestion
+                      ? routeLabel(schemaSuggestion)
+                      : interaction
+                        ? `Follows Assistant (${routeLabel(interaction)})`
+                        : fieldsRoute
+                          ? `Follows Field values (${routeLabel(fieldsRoute)})`
+                          : (deployment.defaultRoute?.modelId ?? 'No model configured')}
+                  </Model>.
+                </>
+              ) : fieldsRoute ? (
+                <>
+                  Chat, template editing and Template Suggestion follow Field values (<Model>{routeLabel(fieldsRoute)}</Model>).
+                </>
+              ) : (
+                'No model is configured yet.'
+              )
+            ) : interaction || schemaSuggestion ? (
               <>
                 Assistant: <Model>{interaction?.modelId ?? deployment.defaultRoute?.modelId ?? 'No model configured'}</Model>.
                 {' '}Template Suggestion: <Model>{suggestion?.modelId ?? 'No model configured'}</Model>.
@@ -144,47 +196,97 @@ export function ModelsTab({
           }
           note={nuextract ? 'Template Suggestion uses the NuExtract protocol for this model.' : undefined}
         >
-          <AssistantChoice draft={draft} deployment={deployment} routable={routable} probes={probes} assign={assign} />
+          <AssistantChoice
+            draft={draft}
+            deployment={deployment}
+            routable={routable}
+            probes={probes}
+            assign={assign}
+            fallbackRoute={routeMode ? fieldsRoute : null}
+            formatRoute={routeLabel}
+          />
         </Step>
 
         <Step
           n={3}
           title="Extracting data"
-          source={FROM_DEPLOYMENT}
+          source={extractionModelCopy?.source ?? (routeMode ? FROM_CONNECTIONS : FROM_DEPLOYMENT)}
           open={editing === 3}
           onOpen={() => setEditing(3)}
           onClose={() => setEditing(null)}
-          onReset={() => EXTRACTION_ROLES.forEach(({ role }) => setExtractionModel(role, ''))}
+          onReset={() => {
+            if (routeMode) {
+              setExtractionRoute?.('fields', null)
+              setExtractionRoute?.('reasoning', null)
+            } else {
+              EXTRACTION_ROLES.forEach(({ role }) => setExtractionModel(role, ''))
+            }
+          }}
+          note={extractionModelCopy?.hint}
           summary={
-            extractionListing ? (
+            routeMode ? (
+              fieldsRoute ? (
+                <>
+                  <Model>{routeLabel(fieldsRoute)}</Model> reads field values,{' '}
+                  <Model>{routeLabel(effectiveReasoningRoute)}</Model> reasons over the source.
+                </>
+              ) : (
+                extractionModelCopy?.empty ?? 'No extraction model is configured yet.'
+              )
+            ) : extractionListing ? (
               <>
                 <Model>{extractionRepo(draft.extractionModels.fields ?? extractionListing.defaults.fields)}</Model> reads field values,{' '}
                 <Model>{extractionRepo(draft.extractionModels.reasoning ?? extractionListing.defaults.reasoning)}</Model> reasons over the source.
               </>
             ) : (
-              "The deployment's default models read field values and reason over the source."
+              extractionModelCopy?.empty ?? "The deployment's default models read field values and reason over the source."
             )
           }
         >
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {EXTRACTION_ROLES.map(({ role, label, hint }) => (
-              <Labeled key={role} label={label} hint={hint}>
-                <ListingPicker
-                  ariaLabel={label}
-                  group="Extraction models this deployment runs"
-                  value={draft.extractionModels[role] ?? ''}
-                  defaultKey={extractionListing?.defaults[role]}
-                  choices={
-                    extractionListing?.models
-                      .filter((model) => model.roles.includes(role))
-                      .map(({ key, repo, serving }) => ({ key, name: repo, serving })) ?? null
-                  }
-                  unserved="Not serving"
-                  onChange={(key) => setExtractionModel(role, key)}
+          {routeMode ? (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Labeled label="Field values" hint="Reads each field's value off the source">
+                <RoutePicker
+                  ariaLabel="Field values"
+                  route={fieldsRoute}
+                  unset="No model configured"
+                  routable={routable}
+                  probes={probes}
+                  onChange={(route) => setExtractionRoute?.('fields', route)}
                 />
               </Labeled>
-            ))}
-          </div>
+              <Labeled label="Reasoning" hint="Finds record starts, grounds values, picks between candidates">
+                <RoutePicker
+                  ariaLabel="Reasoning"
+                  route={reasoningRoute}
+                  unset={fieldsRoute ? `Follow field values · ${fieldsRoute.modelId}` : 'Follow field values model'}
+                  routable={routable}
+                  probes={probes}
+                  onChange={(route) => setExtractionRoute?.('reasoning', route)}
+                />
+              </Labeled>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {EXTRACTION_ROLES.map(({ role, label, hint }) => (
+                <Labeled key={role} label={label} hint={hint}>
+                  <ListingPicker
+                    ariaLabel={label}
+                    group={extractionModelCopy?.group ?? 'Extraction models this deployment runs'}
+                    value={draft.extractionModels[role] ?? ''}
+                    defaultKey={extractionListing?.defaults[role]}
+                    choices={
+                      extractionListing?.models
+                        .filter((model) => model.roles.includes(role))
+                        .map(({ key, repo, serving }) => ({ key, name: repo, serving })) ?? null
+                    }
+                    unserved="Not serving"
+                    onChange={(key) => setExtractionModel(role, key)}
+                  />
+                </Labeled>
+              ))}
+            </div>
+          )}
           {draft.extractionModels.fields === 'gliformer' && (
             <p className="mt-2 text-sm text-ink-muted">
               GLiFormer reads the entries found in a document of many records as raw strings and nested record lists.
@@ -275,7 +377,13 @@ function AssistantChoice({
   routable,
   probes,
   assign,
-}: Pick<Props, 'draft' | 'deployment' | 'probes' | 'assign'> & { routable: readonly ModelConnection[] }) {
+  fallbackRoute,
+  formatRoute,
+}: Pick<Props, 'draft' | 'deployment' | 'probes' | 'assign'> & {
+  routable: readonly ModelConnection[]
+  fallbackRoute?: Route | null
+  formatRoute: (route: Route | null) => string
+}) {
   const { interaction, schemaSuggestion } = draft.routes
   const [different, setDifferent] = useState(false)
   const suggestion = useRef<HTMLDivElement>(null)
@@ -292,7 +400,11 @@ function AssistantChoice({
     flushSync(() => setDifferent(true))
     suggestion.current?.querySelector<HTMLButtonElement>('button[aria-haspopup="listbox"]')?.focus()
   }
-  const deploymentDefault = deployment.defaultRoute ? `Deployment default · ${deployment.defaultRoute.modelId}` : 'No model configured'
+  const deploymentDefault = deployment.defaultRoute
+    ? `Deployment default · ${deployment.defaultRoute.modelId}`
+    : fallbackRoute
+      ? `Follow field values · ${formatRoute(fallbackRoute)}`
+      : 'No model configured'
   return (
     <div className="model-assistant-choices grid gap-3 sm:grid-cols-2">
       <Labeled label="Assistant model" hint="Template Suggestion and template edits, unless they use a different model">

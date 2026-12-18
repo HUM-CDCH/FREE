@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto'
-import { stableJson } from 'db'
+import { stableJson } from './stable-json.js'
 import { schemaNodesToZod, schemaPathNames, isRecord, type SchemaNode } from './schema.js'
 import { anchorText, type ParsedDocument } from './parsed-document.js'
 import type { DurableValue } from './durable-contract.js'
+
+export { stableJson }
 
 /** Immutable examples contain source material, not just application IDs. Links
  * remain distinct from model Evidence and never become target-source Evidence.

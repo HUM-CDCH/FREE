@@ -10,7 +10,7 @@ import { decodeParsedDocument } from 'extraction/parsed-document'
 import rawDocument from './assets/parsed_document.v2.json'
 import RightRail from './RightRail'
 import { DurableResults } from './DurableResults'
-import { requestSchemaEdit } from './api'
+import { requestResultCorrections, requestSchemaEdit } from './api'
 import { createSelectionChannel, type SelectionChannel } from './selectionChannel'
 import type { ExtractionController } from './useExtraction'
 import type { ExtractionInspection, RailView } from './RightRail'
@@ -20,13 +20,14 @@ import type { DurableReader } from './durableReader'
 import type { CurrentResultSchema } from './resultSchema'
 import {
   createSchemaEditorController,
+  durableSchemaPersistence,
   type SchemaEditorController,
 } from './currentSchemaRevision'
 /** The chat's composer: its own hint, or the way past the step whose card carries it. */
 const chatInput = () => screen.getByRole('textbox', { name: /^(Describe a change to the results or the template…|Describe a change to the template…|Something else\? Say what to do instead…|Or describe a change to the template…)$/ })
 
 vi.mock('./DurableResults', () => ({ DurableResults: vi.fn(() => <p>Durable results</p>) }))
-vi.mock('./api', async (importOriginal) => ({ ...await importOriginal<typeof import('./api')>(), requestSchemaEdit: vi.fn() }))
+vi.mock('./api', async (importOriginal) => ({ ...await importOriginal<typeof import('./api')>(), requestSchemaEdit: vi.fn(), requestResultCorrections: vi.fn() }))
 // A proposal the chat's corrections hold, set by a test; the hook is otherwise its own.
 const proposal = vi.hoisted(() => ({ pending: null as unknown }))
 vi.mock('./useResultCorrections', async (importOriginal) => {
@@ -42,6 +43,7 @@ afterEach(() => {
   vi.unstubAllEnvs()
   vi.mocked(DurableResults).mockClear()
   vi.mocked(requestSchemaEdit).mockReset()
+  vi.mocked(requestResultCorrections).mockReset()
   proposal.pending = null
 })
 
@@ -98,6 +100,8 @@ function renderRail({
   selection = createSelectionChannel(),
   documentHistory,
   run = null,
+  runUnavailableReason = null,
+  control = null,
   project = null,
   onGenerateInstructions,
 }: {
@@ -112,7 +116,9 @@ function renderRail({
   onSelectEvidence?: (anchor: ParsedEvidenceAnchor) => void
   selection?: SelectionChannel
   documentHistory?: (visible: boolean) => ReactNode
-  run?: { start: () => void; available: boolean } | null
+  run?: { start: () => void; available: boolean; restartUnavailableReason?: string | null } | null
+  runUnavailableReason?: string | null
+  control?: ComponentProps<typeof RightRail>['control']
   project?: ComponentProps<typeof RightRail>['project']
   onGenerateInstructions?: (instruction: string) => void
 } = {}) {
@@ -134,7 +140,9 @@ function renderRail({
       selection={selection}
       documentHistory={documentHistory}
       recordScope={{ value: 'document', onChange: vi.fn() }}
+      runUnavailableReason={runUnavailableReason}
       run={run}
+      control={control}
       project={project}
       onGenerateInstructions={onGenerateInstructions}
     />
@@ -804,5 +812,442 @@ describe('Issue #491 RightRail auto-close preview and inline template blocker ba
     expect(back).toBeVisible()
     fireEvent.click(back)
     expect(onViewChange).toHaveBeenCalledWith('history')
+  })
+
+  it('keeps Run again with the current template enabled on Web when only the paused extraction blocks a normal run (Round 5 MEDIUM #8)', () => {
+    const command = vi.fn()
+    const start = vi.fn()
+    const earlierAttempt: ExtractionAttempt = { ...attempt, schemaRevisionId: 'earlier-revision' }
+    const rev2 = {
+      schemaRevisionId: 'revision-2',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 2,
+      origin: 'researcher-edit' as const,
+      createdAt: '2026-10-05T00:00:00.000Z',
+      recordDescription: 'One record.',
+      recordScope: 'document' as const,
+      schemaNodes: [{ id: 'title', name: 'title', type: 'string' as const }],
+      stabilisedAt: null,
+    }
+    const schema = createSchemaEditorController(
+      durableSchemaPersistence({
+        projectContextId: 'project-1',
+        initial: rev2,
+        debounceMs: 0,
+        append: async () => rev2,
+        initialize: async () => rev2,
+        listRevisions: async () => [],
+        getRevision: async () => rev2,
+      }),
+      {
+        initialDraft: { recordDescription: rev2.recordDescription, schemaNodes: rev2.schemaNodes },
+        initialRevisionNumber: 2,
+        initialExtractableRevisionId: rev2.schemaRevisionId,
+      },
+    )
+    renderRail({
+      view: 'chat',
+      schema,
+      extraction: { ...defaultController, attempt: earlierAttempt, canRun: false },
+      inspection: { ...defaultInspection, attempt: earlierAttempt },
+      run: { start, available: false, restartUnavailableReason: null },
+      runUnavailableReason: 'The latest Extraction can still continue: pause, resume or stop it in the chat.',
+      control: { command, busy: false },
+    })
+    const restartBtn = within(screen.getByRole('region', { name: 'Extraction' }))
+      .getByRole('button', { name: /Run again with the current template/ })
+    expect(restartBtn).not.toBeDisabled()
+    fireEvent.click(restartBtn)
+    expect(command).toHaveBeenCalledWith('stop')
+  })
+
+  it('pins Web correction target to the displayed live snapshotVersion and rejects corrections if live snapshot advances during classification (Round 5 MEDIUM #9)', async () => {
+    const listeners = new Set<() => void>()
+    let snapshotVersion = 1
+    let currentReading = {
+      state: {
+        extractionId: 'extraction-1',
+        status: 'RUNNING' as const,
+        snapshotVersion: 1,
+        feedbackVersion: 0,
+        assessmentVersion: 0,
+        totalRecords: 1,
+        completedUnits: 1,
+        totalUnits: 2,
+        pendingInputs: 0,
+        latestFinalization: null,
+      },
+      latestPage: {
+        extractionId: 'extraction-1',
+        snapshotVersion: 1,
+        feedbackVersion: 0,
+        assessmentVersion: 0,
+        values: [],
+        total: 1,
+        page: 1,
+        pageSize: 50,
+        finalization: null,
+        review: null,
+      },
+      pageError: null,
+      connection: 'connected' as const,
+      error: null,
+    }
+    const reader = {
+      snapshot: () => currentReading,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+      refresh: vi.fn(async () => currentReading),
+    } as unknown as DurableReader
+
+    const editDeferred = Promise.withResolvers<Awaited<ReturnType<typeof requestSchemaEdit>>>()
+    vi.mocked(requestSchemaEdit).mockReturnValueOnce(editDeferred.promise)
+
+    const schema = testSchema()
+    vi.spyOn(schema, 'requestModelEdit').mockResolvedValue({
+      projectContextId: 'project',
+      extractionSchemaId: 'schema',
+      schemaRevisionId: schema.snapshot().extractableSchemaRevisionId as string,
+    })
+
+    renderRail({
+      view: 'chat',
+      schema,
+      extraction: { ...defaultController, attempt },
+      inspection: { ...defaultInspection, attempt, reader },
+      latestReader: reader,
+    })
+
+    // Send a correction request while live snapshot 1 is displayed.
+    const box = chatInput()
+    fireEvent.change(box, { target: { value: 'Fix record 1 title to 1854' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledOnce())
+
+    // Live extraction advances from snapshot 1 -> snapshot 2 while classification is in flight.
+    act(() => {
+      snapshotVersion = 2
+      currentReading = {
+        ...currentReading,
+        state: { ...currentReading.state, snapshotVersion },
+        latestPage: { ...currentReading.latestPage, snapshotVersion },
+      }
+      for (const listener of listeners) listener()
+    })
+
+    // Classification resolves with action: 'correct' -> MUST refuse to propose against snapshot 2.
+    await act(async () => {
+      editDeferred.resolve({ status: 'requested', action: 'correct' })
+    })
+    await waitFor(() => expect(screen.getByText(/results changed while the request was running/i)).toBeVisible())
+    expect(requestResultCorrections).not.toHaveBeenCalled()
+  })
+
+  it('tracks DurableResults local History cuts via onDisplayedCut so Web corrections target snapshot N and disable on read-only decision cuts (Round 6 HIGH #2)', async () => {
+    const readingSnapshot = {
+      state: {
+        extractionId: 'extraction-1',
+        status: 'COMPLETED' as const,
+        snapshotVersion: 2,
+        feedbackVersion: 1,
+        assessmentVersion: 0,
+        totalRecords: 1,
+        completedUnits: 1,
+        totalUnits: 1,
+        pendingInputs: 0,
+        latestFinalization: null,
+      },
+      latestPage: {
+        extractionId: 'extraction-1',
+        snapshotVersion: 2,
+        feedbackVersion: 1,
+        assessmentVersion: 0,
+        values: [],
+        total: 1,
+        page: 1,
+        pageSize: 50,
+        finalization: null,
+        review: null,
+      },
+      pageError: null,
+      connection: 'connected' as const,
+      error: null,
+    }
+    const reader = {
+      snapshot: () => readingSnapshot,
+      subscribe: () => () => {},
+      refresh: vi.fn(async () => readingSnapshot),
+    } as unknown as DurableReader
+
+    vi.mocked(requestSchemaEdit).mockResolvedValue({ status: 'requested', action: 'correct' })
+    vi.mocked(requestResultCorrections).mockResolvedValue({
+      extractionId: 'extraction-1',
+      snapshotVersion: 1,
+      reply: 'Updated snapshot 1.',
+      dropped: [],
+      corrections: [],
+    })
+
+    const schema = testSchema()
+    vi.spyOn(schema, 'requestModelEdit').mockResolvedValue({
+      projectContextId: 'project',
+      extractionSchemaId: 'schema',
+      schemaRevisionId: schema.snapshot().extractableSchemaRevisionId as string,
+    })
+
+    renderRail({
+      view: 'results',
+      schema,
+      extraction: { ...defaultController, attempt },
+      inspection: { ...defaultInspection, attempt, reader },
+      latestReader: reader,
+    })
+
+    // DurableResults opens earlier snapshot 1 locally via History while live reader remains at snapshot 2.
+    const onDisplayedCut = results().onDisplayedCut
+    expect(typeof onDisplayedCut).toBe('function')
+    act(() => {
+      onDisplayedCut?.({ extractionId: 'extraction-1', snapshotVersion: 1, feedbackVersion: 0, readOnly: false })
+    })
+
+    // Request a correction -> MUST target snapshotVersion 1 (NOT live snapshot 2).
+    const box = chatInput()
+    fireEvent.change(box, { target: { value: 'Fix record 1 title' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await waitFor(() => expect(requestResultCorrections).toHaveBeenCalledOnce())
+    expect(vi.mocked(requestResultCorrections).mock.calls[0]![0]).toEqual({
+      extractionId: 'extraction-1',
+      snapshotVersion: 1,
+    })
+
+    // Opening a finalized decision cut sets readOnly: true -> hides any proposed overlay and disables corrections.
+    const change = { valueId: 'value-1', label: 'Record 1 › title', action: 'EDITED' as const, current: 'A', value: 'B', expectedRevision: 0, reason: null }
+    proposal.pending = { request: 2, proposal: { extractionId: 'extraction-1', snapshotVersion: 2, corrections: [change], reply: null, dropped: [] } }
+    act(() => {
+      onDisplayedCut?.({ extractionId: 'extraction-1', snapshotVersion: 1, feedbackVersion: 1, readOnly: true })
+    })
+    expect(results().proposed).toBeNull()
+  })
+
+  it('disables chat corrections while a linked review cut is still loading or failed to load (Round 7 MEDIUM #4)', async () => {
+    const readingSnapshot = {
+      state: {
+        extractionId: 'extraction-1',
+        status: 'COMPLETED' as const,
+        snapshotVersion: 2,
+        feedbackVersion: 1,
+        assessmentVersion: 0,
+        totalRecords: 1,
+        completedUnits: 1,
+        totalUnits: 1,
+        pendingInputs: 0,
+        latestFinalization: null,
+      },
+      latestPage: {
+        extractionId: 'extraction-1',
+        snapshotVersion: 2,
+        feedbackVersion: 1,
+        assessmentVersion: 0,
+        values: [],
+        total: 1,
+        page: 1,
+        pageSize: 50,
+        finalization: null,
+        review: null,
+      },
+      pageError: null,
+      connection: 'connected' as const,
+      error: null,
+    }
+    const reader = {
+      snapshot: () => readingSnapshot,
+      subscribe: () => () => {},
+      refresh: vi.fn(async () => readingSnapshot),
+    } as unknown as DurableReader
+
+    vi.mocked(requestSchemaEdit).mockResolvedValue({ status: 'requested', action: 'correct' })
+    const schema = testSchema()
+    vi.spyOn(schema, 'requestModelEdit').mockResolvedValue({
+      projectContextId: 'project',
+      extractionSchemaId: 'schema',
+      schemaRevisionId: schema.snapshot().extractableSchemaRevisionId as string,
+    })
+
+    // Linked finalized review cut on the latest extraction: inspection.readOnly is false,
+    // inspection.cut is non-null, and DurableResults has NOT reported onDisplayedCut yet (loading/failed).
+    renderRail({
+      view: 'results',
+      schema,
+      extraction: { ...defaultController, attempt },
+      inspection: {
+        ...defaultInspection,
+        attempt,
+        cut: { snapshotVersion: 1, feedbackVersion: 1 },
+        readOnly: false,
+        reader,
+      },
+      latestReader: reader,
+    })
+
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement
+    expect(box).toBeDisabled()
+    fireEvent.keyDown(box, { key: 'Enter' })
+    expect(requestSchemaEdit).not.toHaveBeenCalled()
+    expect(requestResultCorrections).not.toHaveBeenCalled()
+  })
+
+  it('blocks in-flight chat-confirmed pilot extraction when DurableResults opens a read-only decision cut (Round 12 #11)', async () => {
+    const readingSnapshot = {
+      state: {
+        extractionId: 'extraction-1',
+        status: 'COMPLETED' as const,
+        snapshotVersion: 2,
+        totalSpans: 1,
+        completedSpans: 1,
+        failedSpans: 0,
+        finalizedReview: null,
+      },
+      latestPage: {
+        extractionId: 'extraction-1',
+        snapshotVersion: 2,
+        feedbackVersion: 1,
+        reviewCount: 0,
+        values: [],
+      },
+      loading: false,
+      error: null,
+      terminal: true,
+    }
+    const reader = {
+      subscribe: () => () => {},
+      snapshot: () => readingSnapshot,
+      refresh: vi.fn(async () => {}),
+    } as unknown as ExtractionInspection['reader']
+
+    const schema = testSchema()
+    vi.spyOn(schema, 'requestModelEdit').mockResolvedValue({
+      projectContextId: 'project',
+      extractionSchemaId: 'schema',
+      schemaRevisionId: schema.snapshot().extractableSchemaRevisionId as string,
+    })
+    const editGate = Promise.withResolvers<{ status: 'requested'; action: 'confirm'; focus: null }>()
+    vi.mocked(requestSchemaEdit).mockImplementationOnce(() => editGate.promise)
+    const startProject = vi.fn()
+    const completed = { ...attempt, executionStatus: 'COMPLETED' as const }
+
+    renderRail({
+      view: 'results',
+      schema,
+      extraction: { ...defaultController, attempt: completed },
+      inspection: {
+        ...defaultInspection,
+        attempt: completed,
+        cut: null,
+        readOnly: false,
+        reader,
+      },
+      latestReader: reader,
+      project: {
+        guide: {
+          summary: {
+            extractedSourceDocumentCount: 1,
+            reviewedSourceDocumentCount: 1,
+            staleSourceDocumentCount: 0,
+            extractionCount: 1,
+            pendingExtractionSourceDocumentCount: 1,
+            currentSchemaRevisionId: 'revision-1',
+            schemaStabilised: false,
+            currentSchemaRevisionReviewed: true,
+            runningBatch: null,
+            phase: 'pilot',
+            lastActivityAt: '',
+          },
+          documents: [{ id: 'document-1', name: 'a.pdf' }, { id: 'document-2', name: 'b.pdf' }],
+          currentDocumentId: 'document-1',
+          batches: [],
+          latest: { extractions: [], reviewed: [], newest: [] },
+          roundId: null,
+          busy: false,
+          error: null,
+        },
+        start: startProject,
+        approve: vi.fn(),
+        stopBatch: vi.fn(),
+        open: vi.fn(),
+        openProject: vi.fn(),
+      },
+    })
+
+    // Say "yes" beside the live pilot offer before switching to a historical decision cut.
+    const box = chatInput()
+    fireEvent.change(box, { target: { value: 'yes' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await waitFor(() => expect(requestSchemaEdit).toHaveBeenCalledOnce())
+
+    // Open a read-only historical decision cut in DurableResults while classification is pending.
+    act(() => {
+      results().onDisplayedCut?.({ extractionId: 'extraction-1', snapshotVersion: 1, feedbackVersion: 1, readOnly: true })
+    })
+
+    // Classification resolves as 'confirm' -> MUST NOT start pilot extraction while read-only cut is shown!
+    await act(async () => {
+      editGate.resolve({ status: 'requested', action: 'confirm', focus: null })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(startProject).not.toHaveBeenCalled()
+    expect(screen.getByRole('textbox')).toBeDisabled()
+  })
+
+  it('hides WorkflowCard rerun and regenerate actions in Chat when a historical decision cut is open in Results (Round 13 #7)', () => {
+    const readingSnapshot = {
+      state: {
+        extractionId: 'extraction-1',
+        status: 'COMPLETED' as const,
+        snapshotVersion: 2,
+        totalSpans: 1,
+        completedSpans: 1,
+        failedSpans: 0,
+        finalizedReview: null,
+      },
+      latestPage: {
+        extractionId: 'extraction-1',
+        snapshotVersion: 2,
+        feedbackVersion: 1,
+        reviewCount: 0,
+        values: [],
+      },
+      loading: false,
+      error: null,
+      terminal: true,
+    }
+    const reader = {
+      subscribe: () => () => {},
+      snapshot: () => readingSnapshot,
+      refresh: vi.fn(async () => {}),
+    } as unknown as ExtractionInspection['reader']
+
+    const completed = { ...attempt, executionStatus: 'COMPLETED' as const }
+    const view = renderRail({
+      view: 'results',
+      onGenerateInstructions: vi.fn(),
+      run: { start: vi.fn(), available: true },
+      extraction: { ...defaultController, attempt: completed },
+      inspection: { ...defaultInspection, attempt: completed, cut: null, readOnly: false, reader },
+      latestReader: reader,
+    })
+
+    // Open a finalized historical decision cut in Results, then switch back to Chat.
+    act(() => {
+      results().onDisplayedCut?.({ extractionId: 'extraction-1', snapshotVersion: 1, feedbackVersion: 1, readOnly: true })
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Back to chat' }))
+
+    // WorkflowCard MUST NOT expose rerun or regenerate while the read-only decision cut is active.
+    expect(screen.queryByRole('button', { name: 'Extract this document again' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Generate the template again from the document' })).not.toBeInTheDocument()
+    view.unmount()
   })
 })

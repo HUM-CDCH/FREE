@@ -5,18 +5,29 @@ import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { AcceleratorSlot } from './accelerator-slot.ts'
 import { CodexRuntimeManager } from './codex-runtime.ts'
-import { Connections, pinnedTarget, type ModelConfig } from './connections.ts'
+import {
+  Connections,
+  containsAuthUrl,
+  credentialFingerprint,
+  normalizeLegacyTarget,
+  sameCompatBaseUrl,
+  sameModelConfig,
+  type ModelConfig,
+  type Target,
+} from './connections.ts'
+import { DurableStore } from './durable.ts'
 import { Engine } from './engine.ts'
 import { validator } from './evidence.ts'
 import { render } from './export.ts'
-import { Library } from './library.ts'
+import { serveRpc } from './rpc-frame.ts'
+import { Library, type SourceLayout } from './library.ts'
 import type { OcrModel } from './models.ts'
 import { Preparation } from './preparation.ts'
 import { Queue } from './queue.ts'
 import { Reviews } from './reviews.ts'
-import { complete, createCodexAuthController, listCodexModels, resolveCodexExecutable } from './transport.ts'
+import { complete, createCodexAuthController, listCodexModels, resolveCodexExecutable, type BeforeRetry } from './transport.ts'
 import { probe } from './probe.ts'
-import { start } from './worker.ts'
+import { screenGuidance, start } from './worker.ts'
 import { access } from './vault.ts'
 import { Workspace } from './workspace.ts'
 
@@ -94,7 +105,11 @@ const preparation = new Preparation(profile + '-models', undefined, process.env.
     child.stdin!.on('error', cancel)
   }), verifyCudaRuntime, acceleratorSlot)
 
-function runPdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; run?: string }, shape: z.ZodType<T>, retry = false): Promise<T> {
+function runPdf<T>(
+  request: { ocr: boolean; ocrModel?: OcrModel; layout?: SourceLayout; pdf?: string; run?: string },
+  shape: z.ZodType<T>,
+  retry = false,
+): Promise<T> {
   const gpu = request.pdf && !retry ? preparation.runtime : null
   const args = gpu ? [...cudaScript, 'run', gpu.folder] : ['-u', resolve(scripts, 'pdf.py')]
   const env = gpu ? { ...isolated.env, FREE_CUDA: gpu.spec }
@@ -137,7 +152,10 @@ function runPdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; r
   })
 }
 
-function pdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; run?: string }, shape: z.ZodType<T>): Promise<T> {
+function pdf<T>(
+  request: { ocr: boolean; ocrModel?: OcrModel; layout?: SourceLayout; pdf?: string; run?: string },
+  shape: z.ZodType<T>,
+): Promise<T> {
   const accelerated = !!request.pdf && (!!preparation.runtime || (process.platform === 'darwin' && process.arch === 'arm64'))
   if (!accelerated) return runPdf(request, shape)
   return acceleratorSlot.run(() => runPdf(request, shape), shutdown.signal).catch(error => {
@@ -149,17 +167,21 @@ function pdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; run?
 function open(db: DatabaseSync, profile: string) {
   const q = new Queue(db)
   q.recover()
-  const library = new Library(q, profile, (pdfPath, run, ocr, ocrModel) => pdf({ pdf: pdfPath, run, ocr, ocrModel }, manifest))
+  const library = new Library(q, profile, (pdfPath, run, ocr, ocrModel, layout) =>
+    pdf({ pdf: pdfPath, run, ocr, ocrModel, ...(layout ? { layout } : {}) }, manifest),
+  )
   library.reconcile()
   const connections = new Connections(q, profile)
+  void connections.recoverPendingKeychainCleanup().catch(() => {})
 
   const hasActiveCodexJob = () => {
     const rows = q.db.prepare(`
-      SELECT json_extract(s.inputs, '$.target.provider') AS provider
+      SELECT json_extract(s.inputs, '$.target.provider') AS provider,
+             json_extract(s.inputs, '$.reasoningTarget.provider') AS reasoningProvider
       FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection
       WHERE j.state IN ('running', 'queued')
     `).all()
-    return rows.some(row => row.provider === 'codex-cli')
+    return rows.some(row => row.provider === 'codex-cli' || row.reasoningProvider === 'codex-cli')
   }
   let codexAuthRef: ReturnType<typeof createCodexAuthController> | undefined
   const runtimeRoot = process.env.FREE_CODEX_RUNTIME_ROOT?.trim() || undefined
@@ -182,30 +204,228 @@ function open(db: DatabaseSync, profile: string) {
     return { ok: true as const, lease: { executable: legacy, release: () => {} } }
   }
 
-  const boundComplete: typeof complete = (config, request, signal) =>
-    complete(config, request, signal ? AbortSignal.any([signal, shutdown.signal]) : shutdown.signal, resolveCodexLease)
+  const boundComplete: typeof complete = (config, request, signal, _executable, beforeRetry) =>
+    complete(config, request, signal ? AbortSignal.any([signal, shutdown.signal]) : shutdown.signal, resolveCodexLease, beforeRetry)
 
-  const check = (config: ModelConfig, signal = shutdown.signal) =>
-    probe(config, AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(120_000)]), boundComplete)
+  const check = (config: ModelConfig, signal = shutdown.signal, beforeRetry?: BeforeRetry) =>
+    probe(config, AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(120_000)]), boundComplete, beforeRetry)
 
-  const engine = new Engine(q, library, async (job, document, signal) => {
-    const target = pinnedTarget.parse(job.inputs.target)
-    if (target.model !== job.inputs.model) throw Error('connection_changed')
-    const config = await connections.load(target)
+  const durableStore = new DurableStore(q)
+  const containsSensitiveGuidanceIn = async (texts: readonly string[]) => {
+    const nonEmpty = texts.filter(Boolean)
+    if (!nonEmpty.length) return false
+    if (
+      nonEmpty.some(
+        text =>
+          containsAuthUrl(text) ||
+          Boolean(codexAuthRef?.containsAuthUrl?.(text)) ||
+          connections.containsActiveSecret(text),
+      )
+    ) {
+      return true
+    }
+    return connections.containsAnySecretIn(nonEmpty)
+  }
+
+  const engine = new Engine(q, library, async (job, document, signal, admissionPin) => {
+    if (admissionPin?.invalidated) throw Error('connection_changed')
+    const fieldsTarget = normalizeLegacyTarget(job.inputs.target)
+    if (!fieldsTarget) throw Error('connection_changed')
+    if (fieldsTarget.model !== job.inputs.model) throw Error('connection_changed')
+    const rawReasoningTarget =
+      job.inputs.reasoningTarget !== undefined ? normalizeLegacyTarget(job.inputs.reasoningTarget) : undefined
+    if (job.inputs.reasoningTarget !== undefined && !rawReasoningTarget) throw Error('connection_changed')
+    const reasoningTarget =
+      rawReasoningTarget &&
+      (rawReasoningTarget.id !== fieldsTarget.id ||
+        rawReasoningTarget.model !== fieldsTarget.model ||
+        rawReasoningTarget.provider !== fieldsTarget.provider ||
+        !sameCompatBaseUrl(fieldsTarget.provider, rawReasoningTarget.baseUrl, fieldsTarget.baseUrl) ||
+        rawReasoningTarget.contextTokens !== fieldsTarget.contextTokens ||
+        rawReasoningTarget.maxTokens !== fieldsTarget.maxTokens)
+        ? rawReasoningTarget
+        : undefined
+
+    const loadAndPinConfig = async (
+      target: Target,
+      pinKey: 'initialConfig' | 'reasoningConfig',
+      fpKey: 'initialFingerprint' | 'reasoningFingerprint',
+    ): Promise<{ config: ModelConfig; credGen: number }> => {
+      const preCredGen = connections.credentialGeneration(target.id)
+      const baseConfig = await connections.load(target, { allowHistoricalTarget: true })
+      if (connections.credentialGeneration(target.id) !== preCredGen) {
+        throw Error('connection_changed')
+      }
+      const baseFp = credentialFingerprint(baseConfig)
+      if (admissionPin) {
+        if (admissionPin.invalidated) throw Error('connection_changed')
+        if (baseConfig.providerId === 'codex-cli' && baseConfig.codexAuthEpoch !== admissionPin.codexAuthEpoch) {
+          throw Error('connection_changed')
+        }
+        if (baseConfig.providerId === 'claude-code' && baseConfig.claudeAuthEpoch !== admissionPin.claudeAuthEpoch) {
+          throw Error('connection_changed')
+        }
+        const pinnedFp = admissionPin[fpKey]
+        if (pinnedFp) {
+          if (baseFp !== pinnedFp) {
+            throw Error('connection_changed')
+          }
+        } else {
+          admissionPin[fpKey] = baseFp
+        }
+        const pinnedCfg = admissionPin[pinKey]
+        if (pinnedCfg) {
+          if (!sameModelConfig(baseConfig, pinnedCfg)) {
+            throw Error('connection_changed')
+          }
+        } else {
+          admissionPin[pinKey] = baseConfig
+        }
+      }
+      const codexAccountPin =
+        baseConfig.providerId === 'codex-cli' ? (admissionPin?.codexAccountPin ?? {}) : undefined
+      const claudeAccountPin =
+        baseConfig.providerId === 'claude-code' ? (admissionPin?.claudeAccountPin ?? {}) : undefined
+      return {
+        credGen: preCredGen,
+        config: {
+          ...baseConfig,
+          ...(codexAccountPin ? { codexAccountPin } : {}),
+          ...(claudeAccountPin ? { claudeAccountPin } : {}),
+        },
+      }
+    }
+
+    // P4R5-1 + P4R7-2: Shared synchronous verification callback attached to BOTH HTTP transports
+    // (`verifyBeforeDispatchSync`, invoked with ZERO awaits right before every `fetch`) AND Claude
+    // CLI spawns (`claudeAccountPin.verifySync`) so revoking/rotating the connection during an async
+    // keychain read or `claude auth status` aborts immediately before outbound dispatch.
+    const withDispatchGuards = (activeTarget: Target, loaded: ModelConfig, pinnedCredGen: number): ModelConfig => {
+      const verifyDispatchSync = () => {
+        if (admissionPin?.invalidated) throw Error('connection_changed')
+        if (connections.credentialGeneration(activeTarget.id) !== pinnedCredGen) {
+          throw Error('connection_changed')
+        }
+        const snap = connections.snapshotConfig(activeTarget, { allowHistoricalTarget: true })
+        if (!snap || !sameModelConfig(snap, loaded)) throw Error('connection_changed')
+        if (
+          loaded.codexAuthEpoch !== undefined &&
+          connections.getCodexAuthEpoch() !== loaded.codexAuthEpoch
+        ) {
+          throw Error('connection_changed')
+        }
+        if (
+          loaded.claudeAuthEpoch !== undefined &&
+          connections.getClaudeAuthEpoch() !== loaded.claudeAuthEpoch
+        ) {
+          throw Error('connection_changed')
+        }
+      }
+      const basePin = loaded.claudeAccountPin
+      return {
+        ...loaded,
+        verifyBeforeDispatchSync: verifyDispatchSync,
+        ...(basePin
+          ? {
+              claudeAccountPin: {
+                get fingerprint() {
+                  return basePin.fingerprint
+                },
+                set fingerprint(v: string | undefined) {
+                  basePin.fingerprint = v
+                },
+                verifySync: verifyDispatchSync,
+              },
+            }
+          : {}),
+      }
+    }
+
+    // P4R5-1: Load, validate admissionPin, and probe each role strictly JUST BEFORE its own probe
+    // (never capturing Reasoning's config before Fields's probe completes!) so forgetting/replacing
+    // Reasoning while Fields's probe is pending aborts before dispatching Reasoning's probe.
     signal.throwIfAborted()
-    await check(config, signal)
+    const { config: fieldsConfig, credGen: fieldsCredGen } = await loadAndPinConfig(
+      fieldsTarget,
+      'initialConfig',
+      'initialFingerprint',
+    )
+    const guardedFieldsConfig = withDispatchGuards(fieldsTarget, fieldsConfig, fieldsCredGen)
+    await check(guardedFieldsConfig, signal, async () => {
+      if (admissionPin?.invalidated) throw Error('connection_changed')
+      if (connections.credentialGeneration(fieldsTarget.id) !== fieldsCredGen) throw Error('connection_changed')
+      const fresh = await connections.load(fieldsTarget, { allowHistoricalTarget: true })
+      if (admissionPin?.invalidated) throw Error('connection_changed')
+      if (connections.credentialGeneration(fieldsTarget.id) !== fieldsCredGen) throw Error('connection_changed')
+      if (!sameModelConfig(fresh, fieldsConfig)) throw Error('connection_changed')
+    })
+
+    let reasoningConfig: ModelConfig | undefined
+    let reasoningCredGen: number | undefined
+    if (reasoningTarget) {
+      signal.throwIfAborted()
+      const loadedReasoning = await loadAndPinConfig(reasoningTarget, 'reasoningConfig', 'reasoningFingerprint')
+      reasoningConfig = loadedReasoning.config
+      reasoningCredGen = loadedReasoning.credGen
+      const guardedReasoningConfig = withDispatchGuards(reasoningTarget, reasoningConfig, reasoningCredGen)
+      await check(guardedReasoningConfig, signal, async () => {
+        if (admissionPin?.invalidated) throw Error('connection_changed')
+        if (connections.credentialGeneration(reasoningTarget.id) !== reasoningCredGen) throw Error('connection_changed')
+        const fresh = await connections.load(reasoningTarget, { allowHistoricalTarget: true })
+        if (admissionPin?.invalidated) throw Error('connection_changed')
+        if (connections.credentialGeneration(reasoningTarget.id) !== reasoningCredGen) throw Error('connection_changed')
+        if (!sameModelConfig(fresh, reasoningConfig!)) throw Error('connection_changed')
+      })
+    }
+    signal.throwIfAborted()
+    const loadGuidance = () =>
+      screenGuidance(durableStore.activeGuidance(job.inputs.projectId), containsSensitiveGuidanceIn)
     signal.throwIfAborted()
     const child = spawn(python, ['-u', resolve(scripts, 'reader.py')], isolated)
-    return start(q, job, document, async () => {
-      // Recheck the pinned credential & Codex runtime BEFORE worker records a possible remote call.
-      const current = await connections.load(target)
+    return start(q, job, document, async (callRole) => {
+      if (admissionPin?.invalidated) throw Error('connection_changed')
+      const activeTarget = callRole === 'reasoning' && reasoningTarget ? reasoningTarget : fieldsTarget
+      const activeConfig = callRole === 'reasoning' && reasoningConfig ? reasoningConfig : fieldsConfig
+      const activeCredGen = callRole === 'reasoning' && reasoningCredGen !== undefined ? reasoningCredGen : fieldsCredGen
+      if (connections.credentialGeneration(activeTarget.id) !== activeCredGen) throw Error('connection_changed')
+      // Recheck the pinned credential & CLI runtime BEFORE worker records a possible remote call.
+      const loaded = await connections.load(activeTarget, { allowHistoricalTarget: true })
+      if (admissionPin?.invalidated) throw Error('connection_changed')
+      if (connections.credentialGeneration(activeTarget.id) !== activeCredGen) throw Error('connection_changed')
+      if (!sameModelConfig(loaded, activeConfig)) throw Error('connection_changed')
+      const current = withDispatchGuards(
+        activeTarget,
+        {
+          ...loaded,
+          ...(activeConfig.codexAccountPin ? { codexAccountPin: activeConfig.codexAccountPin } : {}),
+          ...(activeConfig.claudeAccountPin ? { claudeAccountPin: activeConfig.claudeAccountPin } : {}),
+        },
+        activeCredGen,
+      )
       if (current.providerId === 'codex-cli' && runtimeRoot) {
         await codexRuntime.ensureReady(signal)
       }
-      return (request, abort) => boundComplete(current, request, abort)
-    }, child, validator(document))
-  })
-  const codexAuth = createCodexAuthController(() => resolveCodexLease(shutdown.signal), shutdown.signal)
+      return (request, abort) => boundComplete(current, request, abort, undefined, async () => {
+        if (admissionPin?.invalidated) throw Error('connection_changed')
+        if (connections.credentialGeneration(activeTarget.id) !== activeCredGen) throw Error('connection_changed')
+        const fresh = await connections.load(activeTarget, { allowHistoricalTarget: true })
+        if (admissionPin?.invalidated) throw Error('connection_changed')
+        if (connections.credentialGeneration(activeTarget.id) !== activeCredGen) throw Error('connection_changed')
+        if (!sameModelConfig(fresh, current)) {
+          throw Error('connection_changed')
+        }
+      })
+    }, child, validator(document, q), {
+      loadGuidance,
+      onProgress: progress => engine.setLiveProgress(job.id, progress),
+    })
+  }, () => connections.getCodexAuthEpoch(), (t) => connections.snapshotConfig(t), () => connections.getClaudeAuthEpoch())
+  connections.onExternalCredentialChange(connectionId => engine.invalidateConnectionPins(connectionId))
+  const codexAuth = createCodexAuthController(
+    () => resolveCodexLease(shutdown.signal),
+    shutdown.signal,
+    { onAuthChange: () => connections.bumpCodexAuthEpoch() },
+  )
   codexAuthRef = codexAuth
   const app = new Workspace(
     q,
@@ -213,7 +433,7 @@ function open(db: DatabaseSync, profile: string) {
     connections,
     engine,
     new Reviews(q),
-    check,
+    (config, beforeRetry) => check(config, shutdown.signal, beforeRetry),
     render,
     (ocr, ocrModel) => pdf({ ocr, ocrModel }, ready),
     shutdown.signal,
@@ -226,77 +446,12 @@ function open(db: DatabaseSync, profile: string) {
   return app.call.bind(app)
 }
 
-const errors = new Set([
-  'invalid_archive', 'migration_failed', 'unsupported_version', 'backup_failed', 'restore_failed',
-  'archive_busy', 'restart_required', 'recovery_required',
-  'cancelled', 'invalid_request', 'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing',
-  'credential_rejected', 'keyring_unavailable', 'provider_unavailable', 'codex_login_failed', 'model_not_found', 'incompatible_schema',
-  'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target', 'codex_runtime_busy',
-  'codex_offer_changed', 'codex_download_failed', 'codex_download_timeout', 'codex_source_rejected',
-  'codex_integrity_failed', 'codex_archive_invalid', 'codex_disk_full', 'codex_unsafe_path',
-  'codex_platform_blocked', 'codex_remove_failed',
-  'download_busy', 'layout_missing', 'ocr_missing', 'conversion_failed', 'invalid_schema', 'duplicate', 'sample_required', 'schema_unapproved', 'source_missing',
-  'unknown_call', 'request_conflict', 'draining', 'save_failed', 'xlsx_cell_too_long',
-  'project_busy', 'unknown_project', 'invalid_pdf', 'invalid_pdf_size', 'unknown_schema', 'invalid_source',
-  'review_changed', 'unknown_extraction', 'unreviewed_values', 'extraction_not_drained', 'terminal_extraction',
-])
-
-async function reply(call: ReturnType<typeof open>, id: number, method: unknown, params: unknown) {
-  let line: string
-  try {
-    if (typeof method !== 'string') throw Error('invalid_request')
-    const result = await call(method, params)
-    line = JSON.stringify({ id, result: result ?? null })
-    if (Buffer.byteLength(line) >= 150 * 1024 * 1024) line = JSON.stringify({ id, error: 'result_too_large' })
-  } catch (reason) {
-    const code = reason instanceof Error ? reason.message.toLowerCase().replaceAll(' ', '_') : ''
-    const error = reason instanceof z.ZodError ? 'invalid_request' : errors.has(code) ? code : 'operation_failed'
-    line = JSON.stringify({ id, error })
-  }
-  await new Promise<void>(resolve => process.stdout.write(line + '\n', () => resolve()))
-}
-
-async function serve(call: ReturnType<typeof open>) {
-  const pending = new Map<number, Promise<void>>()
-  const decoder = new TextDecoder('utf-8', { fatal: true })
-  let pieces: Buffer[] = [], size = 0
-  process.stdout.on('error', () => process.stdin.destroy())
-  try {
-    for await (const chunk of process.stdin) {
-      let start = 0
-      while (start < chunk.length) {
-        const end = chunk.indexOf(10, start)
-        const piece = chunk.subarray(start, end === -1 ? undefined : end)
-        if ((size += piece.length) > 16 * 1024 * 1024) throw Error()
-        pieces.push(piece)
-        if (end === -1) break
-        const frame = JSON.parse(decoder.decode(Buffer.concat(pieces, size)))
-        const { id, method, params } = frame
-        if (!Number.isSafeInteger(id) || id < 1 || pending.has(id)) throw Error()
-        const valid = Object.keys(frame).every(k => k === 'id' || k === 'method' || k === 'params')
-        pending.set(id, reply(call, id, valid ? method : null, params).finally(() => pending.delete(id)))
-        if (pending.size >= 64) await Promise.race(pending.values())
-        pieces = []
-        size = 0
-        start = end + 1
-      }
-    }
-    if (size) throw Error()
-  } finally {
-    // The Rust host normally drains before EOF. A broken pipe must not keep Python or a provider alive.
-    const cutoff = setTimeout(() => shutdown.abort(), 2000)
-    try {
-      const [drained] = await Promise.allSettled([call('drain', {}), ...pending.values()])
-      if (drained.status === 'rejected') throw Error()
-    } finally { clearTimeout(cutoff) }
-  }
-}
-
 async function main() {
   if (![profile, python, scripts, source].every(path => path && isAbsolute(path))) throw Error()
   mkdirSync(profile, { recursive: true, mode: 0o700 })
   const vault = access(profile, open)
-  try { await serve(vault.call) }
+  await vault.ready
+  try { await serveRpc(process.stdin, process.stdout, vault.call, { onAbortDrain: () => shutdown.abort() }) }
   finally { vault.close() }
 }
 

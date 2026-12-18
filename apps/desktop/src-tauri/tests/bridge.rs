@@ -33,6 +33,12 @@ fn roundtrip() {
             b.call("error", Value::Null).await.unwrap_err(),
             "model_not_found"
         );
+        for code in ["schema_too_large", "request_too_large"] {
+            assert_eq!(
+                b.call("error_code", json!(code)).await.unwrap_err(),
+                code
+            );
+        }
         assert_eq!(b.call("echo", json!(43)).await.unwrap(), json!(43));
     })
 }

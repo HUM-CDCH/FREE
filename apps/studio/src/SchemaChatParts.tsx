@@ -100,14 +100,20 @@ export function Messages({ empty, loading, children }: { empty?: string; loading
 
 /** The conversation in the order it was said: messages, answered steps, document turns, and the instructions and
  *  questions kept for generation where they were said. `after` follows it, e.g. a reply still coming. */
-export function ChatTranscript({ chat, empty, before, after }: { chat: SchemaChat; empty: string; before?: ReactNode; after?: ReactNode }) {
+export function ChatTranscript({ chat, empty, before, after, readOnly = false }: {
+  chat: SchemaChat
+  empty: string
+  before?: ReactNode
+  after?: ReactNode
+  readOnly?: boolean
+}) {
   const showEmpty = chat.messages.length === 0 && chat.recovery.running.length === 0 && !chat.loading && !before && !after
   return (
     <Messages empty={showEmpty ? empty : undefined} loading={chat.loading}>
       <RunningRequests recovery={chat.recovery} />
       {before}
       {transcriptItems(chat.messages).map((message, index) => message.role === 'instruction' ? (
-        <InstructionItem key={message.id} instructions={chat.instructions} id={message.id} messageClass={chatMessageClass} />
+        <InstructionItem key={message.id} instructions={chat.instructions} id={message.id} messageClass={chatMessageClass} readOnly={readOnly} />
       ) : message.role === 'document' ? (
         // A turn to another Source Document: what follows was said about it.
         <p key={index} className="flex min-w-0 items-center gap-2 self-stretch text-overline font-semibold uppercase tracking-[0.08em] text-ink-faint">

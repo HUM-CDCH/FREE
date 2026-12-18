@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { mkId } from 'extraction/schema'
+import { PROJECT_CHAT_TEXT_LIMIT } from '../shared/projectChat.contract'
 import type { ChatHistory } from '../shared/schemaChat.contract'
 
 /** A chat message before the first schema; one with an `answer` asked a question and is not an instruction. */
@@ -46,7 +47,7 @@ export function useSchemaInstructions({ onAdd, onRemove }: {
 
   const send = useCallback(() => {
     const text = draft.trim()
-    if (!text) return
+    if (!text || text.length > PROJECT_CHAT_TEXT_LIMIT) return
     setDraft('')
     add(text)
   }, [add, draft])

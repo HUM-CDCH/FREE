@@ -1,15 +1,21 @@
-import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
+import { type ReactNode, useContext, useEffect, useId, useRef, useState } from 'react'
 import {
   canonicalUnified, extractionMethod, keiMethodOptions, REFERENCE_ARTICLE, UNIFIED_CATALOG_DEFAULTS,
-  type ActiveSettings, type ArticleSettings,
+  type ActiveSettings, type ArticleSettings, type ExtractionSettings,
 } from 'extraction/extraction-method'
+import type { ExtractionModelListing } from '../../shared/extraction.contract'
 import { settingsHeadline, UNIFIED_LABELS, unifiedLines } from '../methodSummary'
 import type { ModelConfig } from '../../shared/modelConfig.contract'
+import {
+  ProviderConfigApiContext,
+  type ProviderConfigExtractionModelCopy,
+  type ProviderConfigExtractionRoutes,
+} from '../providerConfigApi'
 import { ExplainButton, GuideProvider, HowThisWorksButton } from './AdvancedGuide'
 import { SECTION_TOPIC, type GuideTopicId } from './advancedGuide.data'
 import {
   ARTICLE_CHOICES, ARTICLE_SECTIONS, CONTROL_HINTS, CONTROL_LABELS,
-  changedSections, effectiveSummary, resolvedExtractionMethod, unavailableReason,
+  changedSections, effectiveSummary, orderedArticle, resolvedExtractionMethod, unavailableReason,
   type AdvancedStrategy, type ArticleKey, type NumberPath,
 } from './advancedSettings'
 import type { ProviderConfigDraft } from './useProviderConfigDraft'
@@ -31,6 +37,14 @@ type Props = {
   extractionStrategy?: AdvancedStrategy
   /** When editing an existing Extraction's pending inputs, preserves its admitted pins in Technical details. */
   previousSettings?: ActiveSettings
+  /** Optional host capability predicate for Article settings (falls back to `ProviderConfigApi.capabilities.articleIssue`). */
+  articleIssue?: (settings: ExtractionSettings) => string | null
+  /** Optional extraction model display formatting (falls back to `ProviderConfigApi.capabilities.extractionModelCopy`). */
+  extractionModelCopy?: ProviderConfigExtractionModelCopy
+  /** Optional extraction model listing for resolving friendly model labels in Effective settings. */
+  extractionListing?: ExtractionModelListing | null
+  /** Optional connection-based extraction routes (Desktop) for unambiguous Effective settings labels. */
+  extractionRoutes?: ProviderConfigExtractionRoutes
 }
 
 /** The starting point last used, and the Article draft (with its number text) that Undo restores. `shown` is the
@@ -62,7 +76,22 @@ function requestEntries(value: unknown, path = ''): [string, unknown][] {
 
 /** Saved method settings for future Extractions, per strategy, in the page's one draft. Choosing which strategy's
  *  settings to edit never changes any Extraction's strategy. */
-export function AdvancedTab({ draft, saved, editor, focusIssue, onIssueFocused, extractionStrategy, previousSettings }: Props) {
+export function AdvancedTab({
+  draft,
+  saved,
+  editor,
+  focusIssue,
+  onIssueFocused,
+  extractionStrategy,
+  previousSettings,
+  articleIssue: articleIssueProp,
+  extractionModelCopy: extractionModelCopyProp,
+  extractionListing = null,
+  extractionRoutes,
+}: Props) {
+  const providerConfigApi = useContext(ProviderConfigApiContext)
+  const articleIssue = articleIssueProp ?? providerConfigApi?.capabilities?.articleIssue
+  const extractionModelCopy = extractionModelCopyProp ?? providerConfigApi?.capabilities?.extractionModelCopy
   const [strategy, setStrategy] = useState<AdvancedStrategy>(extractionStrategy ?? 'article')
   const root = useRef<HTMLElement>(null)
   const guideTrigger = useRef<HTMLButtonElement>(null)
@@ -111,7 +140,11 @@ export function AdvancedTab({ draft, saved, editor, focusIssue, onIssueFocused, 
   }
 
   return (
-    <GuideProvider article={draft.extractionSettings.article} onUseSettings={extractionStrategy==='catalog'?undefined:draftStartingPoint}>
+    <GuideProvider
+      article={draft.extractionSettings.article}
+      articleIssue={articleIssue}
+      onUseSettings={extractionStrategy === 'catalog' ? undefined : draftStartingPoint}
+    >
       <section ref={root} aria-labelledby={headingId} className="configuration-view advanced-settings flex min-w-0 flex-col gap-2 p-3 sm:p-4">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h3 id={headingId} className="text-[13px] font-bold text-ink">Advanced extraction</h3>
@@ -150,22 +183,43 @@ export function AdvancedTab({ draft, saved, editor, focusIssue, onIssueFocused, 
           </div>
         </div>
         {strategy === 'article'
-          ? <ArticleSettingsView draft={draft} saved={saved} editor={editor} focusIssue={focusIssue} previousSettings={previousSettings} />
+          ? (
+            <ArticleSettingsView
+              draft={draft}
+              saved={saved}
+              editor={editor}
+              focusIssue={focusIssue}
+              previousSettings={previousSettings}
+              articleIssue={articleIssue}
+              extractionModelCopy={extractionModelCopy}
+              extractionListing={extractionListing}
+              extractionRoutes={extractionRoutes}
+            />
+          )
           : <UnifiedCatalogView draft={draft} saved={saved} editor={editor} focusIssue={focusIssue} previousSettings={previousSettings} />}
       </section>
     </GuideProvider>
   )
 }
 
-function ArticleSettingsView({ draft, saved, editor, focusIssue, previousSettings }:
-  Pick<Props, 'draft' | 'saved' | 'editor' | 'focusIssue' | 'previousSettings'>) {
+function ArticleSettingsView({
+  draft,
+  saved,
+  editor,
+  focusIssue,
+  previousSettings,
+  articleIssue,
+  extractionModelCopy,
+  extractionListing,
+  extractionRoutes,
+}: Pick<Props, 'draft' | 'saved' | 'editor' | 'focusIssue' | 'previousSettings' | 'articleIssue' | 'extractionModelCopy' | 'extractionListing' | 'extractionRoutes'>) {
   const explicit = draft.extractionSettings.article
   const custom = explicit !== undefined
   const article = explicit ?? REFERENCE_ARTICLE
   const changed = changedSections(article, saved.extractionSettings.article)
   const issueAt = (key: ArticleKey) => editor.settingsIssues.find((issue) => issue.path === `article.${key}`)?.message ?? null
   const choice = (key: ArticleChoiceKey) => (
-    <ChoiceGroup key={key} settingKey={key} article={article} custom={custom} error={issueAt(key)}
+    <ChoiceGroup key={key} settingKey={key} article={article} custom={custom} error={issueAt(key)} articleIssue={articleIssue}
       onChange={(value) => editor.setArticle(key, value)} />
   )
   const controls: Partial<Record<ArticleKey, ReactNode>> = {
@@ -202,6 +256,24 @@ function ArticleSettingsView({ draft, saved, editor, focusIssue, previousSetting
       return keiMethodOptions(extractionMethod('ARTICLE', preview.models, preview.settings))
     })()
   const entries = options ? requestEntries(options) : []
+  const defaultModelLabel = extractionModelCopy?.defaultLabel ?? 'deployment default'
+  const formatExtractionModel = (key: string | undefined, role: 'fields' | 'reasoning') =>
+    extractionModelCopy?.labelForKey
+      ? extractionModelCopy.labelForKey(key, extractionListing ?? null, {
+          connections: draft.connections,
+          extractionRoutes,
+          role,
+        })
+      : (key ?? defaultModelLabel)
+  const fieldsModelLabel = formatExtractionModel(draft.extractionModels.fields, 'fields')
+  const hasFields = Boolean(draft.extractionModels.fields) || Boolean(extractionRoutes?.fields)
+  const hasReasoning = Boolean(draft.extractionModels.reasoning) || Boolean(extractionRoutes?.reasoning)
+  const reasoningModelLabel =
+    hasReasoning
+      ? formatExtractionModel(draft.extractionModels.reasoning, 'reasoning')
+      : extractionModelCopy?.reasoningFollowsFields && hasFields
+        ? `follows field values (${fieldsModelLabel})`
+        : formatExtractionModel(undefined, 'reasoning')
   return <>
     <SettingsViews label="One-record setting" titles={[...pages.map((page) => page.title), 'Effective settings', 'Technical details']}
       selected={pages.find((page) => page.key === issueKey)?.title}>
@@ -210,7 +282,7 @@ function ArticleSettingsView({ draft, saved, editor, focusIssue, previousSetting
         <h4 className="text-[12px] font-semibold text-ink">Effective settings</h4>
         <p className="text-[12px] text-ink">{effectiveSummary(explicit)}</p>
         {!custom && <p className="text-[11.5px] text-ink-muted">Service defaults; resolved for the Extraction using each served model’s context size.</p>}
-        <p className="text-[11.5px] text-ink-muted [overflow-wrap:anywhere]">Field and reasoning models follow the Models tab: field values {draft.extractionModels.fields ?? 'deployment default'}, reasoning {draft.extractionModels.reasoning ?? 'deployment default'}.</p>
+        <p className="text-[11.5px] text-ink-muted [overflow-wrap:anywhere]">Field and reasoning models follow the Models tab: field values {fieldsModelLabel}, reasoning {reasoningModelLabel}.</p>
       </section>
       <section className="text-[11px] text-ink-muted">
         {!options ? <p>Fix the issues above to preview the request.</p> :
@@ -229,8 +301,9 @@ function FieldError({ id, message }: { id: string; message: string | null }) {
 
 type ArticleChoiceKey = keyof typeof ARTICLE_CHOICES
 
-function ChoiceGroup<K extends ArticleChoiceKey>({ settingKey, article, custom, error, onChange }: {
+function ChoiceGroup<K extends ArticleChoiceKey>({ settingKey, article, custom, error, articleIssue, onChange }: {
   settingKey: K; article: ArticleSettings; custom: boolean; error: string | null
+  articleIssue?: (settings: ExtractionSettings) => string | null
   onChange: (value: ArticleSettings[K] | undefined) => void
 }) {
   const id = useId()
@@ -243,7 +316,12 @@ function ChoiceGroup<K extends ArticleChoiceKey>({ settingKey, article, custom, 
       <div className="flex flex-wrap gap-x-4 gap-y-1">
         {options.map((option, index) => {
           const selected = (article[settingKey] ?? undefined) === option.value
-          const reason = custom ? unavailableReason(article, settingKey, option.value) : null
+          const reason = custom
+            ? (unavailableReason(article, settingKey, option.value)
+               ?? (selected || !articleIssue
+                 ? null
+                 : articleIssue({ article: orderedArticle({ ...article, [settingKey]: option.value }) })))
+            : null
           return (
             // The reason sits beside the label, not in it: it describes the choice without renaming it.
             <span key={option.label} className="flex flex-wrap items-baseline gap-x-1.5">

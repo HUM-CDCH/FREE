@@ -5,8 +5,9 @@ import { durableValueSchema, sourceRange, type DurableValue, type SourceRange } 
 import { isRecord, parseSavedSchemaDefinition, schemaNodesToZod, strategyOf, schemaPathNames } from 'extraction/schema'
 import { segmentPage } from 'extraction/parsed-document'
 import { cellNode } from 'extraction/table-cell-review'
-import { fingerprint, type Job, type Packet } from './queue.ts'
+import { fingerprint, type Job, type Packet, type Queue } from './queue.ts'
 import type { Library, Source } from './library.ts'
+import { isRetiredNativePlaceholder } from './durable-helpers.ts'
 import { scalar, printed, evidence, type DisplayValue } from './citations.ts'
 
 type Link = DurableValue['evidence'][number]['producer']
@@ -138,9 +139,10 @@ export function reviewExcerpts(values: DisplayValue[], source: () => ReturnType<
   }
 }
 
-export function validator(source: Source) {
+export function validator(source: Source, q?: Queue) {
   const index = sourceIndex(source)
-  return ({ inputs }: Job, { snapshot: { coverage, recordScopes, records, values } }: Packet) => {
+  return (job: Job, { snapshot: { coverage, recordScopes, records, values } }: Packet) => {
+    const { inputs } = job
     const { recordScope, schemaNodes } = parseSavedSchemaDefinition(inputs.schema)
     requireValid(recordScope && inputs.strategy === strategyOf(recordScope) && coverage.recordScope === recordScope &&
       source.id === inputs.sourceRevisionId && source.projectId === inputs.projectId && source.name === inputs.sourceName &&
@@ -148,25 +150,77 @@ export function validator(source: Source) {
       coverage.sourceGeneration === source.generation && same(source.info.incompletePages ?? [], inputs.incompletePages) &&
       same(coverage.incompletePages, inputs.incompletePages) && (!coverage.processingComplete || same(inputs.incompletePages, [])))
     requireValid(isRecord(recordScopes) && Object.keys(recordScopes).length === records.length)
-    const fields = new Map(schemaNodes.map(node => [node.id, { node, shape: schemaNodesToZod([node]) }]))
+    const buildFields = (nodes: typeof schemaNodes) =>
+      new Map(nodes.map(node => [node.id, { node, shape: schemaNodesToZod([node]) }]))
+    const currentFields = buildFields(schemaNodes)
+    const currentRecordFieldIds = schemaNodes.filter(n => !n.valueSource).map(n => n.id)
+    const currentDocumentFieldIds = schemaNodes.filter(n => Boolean(n.valueSource)).map(n => n.id)
+    // Accept retained values produced by any earlier selection belonging to the SAME job (#1),
+    // validating each value against its own producing selection's schema revision and node definition,
+    // and checking completion field coverage for each retained record against its own producing selection.
+    const selectionsById = new Map<
+      string,
+      {
+        schemaRevisionId: string
+        ordinal: number
+        fields: ReturnType<typeof buildFields>
+        recordFieldIds: string[]
+        documentFieldIds: string[]
+      }
+    >()
+    let maxOrdinal = 0
+    if (q) {
+      for (const row of q.selections(job.id)) {
+        maxOrdinal = Math.max(maxOrdinal, row.ordinal)
+        try {
+          const parsed = parseSavedSchemaDefinition(row.inputs.schema)
+          selectionsById.set(row.id, {
+            schemaRevisionId: row.inputs.schemaRevisionId,
+            ordinal: row.ordinal,
+            fields: buildFields(parsed.schemaNodes),
+            recordFieldIds: parsed.schemaNodes.filter(n => !n.valueSource).map(n => n.id),
+            documentFieldIds: parsed.schemaNodes.filter(n => Boolean(n.valueSource)).map(n => n.id),
+          })
+        } catch {
+          /* ignore malformed historical selection; current selection is registered below */
+        }
+      }
+    }
+    const currentOrdinal = selectionsById.get(inputs.selectionId)?.ordinal ?? (maxOrdinal + 1)
+    selectionsById.set(inputs.selectionId, {
+      schemaRevisionId: inputs.schemaRevisionId,
+      ordinal: currentOrdinal,
+      fields: currentFields,
+      recordFieldIds: currentRecordFieldIds,
+      documentFieldIds: currentDocumentFieldIds,
+    })
     const projection = records.map(() => ({} as Record<string, unknown>))
+    const rowFieldIds = records.map(() => new Set<string>())
+    const rowRecordSelections = records.map(() => new Set<string>())
     const scopes = records.map((_, row) => {
       const scope = recordScopes[row]
       if (recordScope === 'document') requireValid(row === 0 && scope === 'document')
+      else if (isRecord(scope) && Array.isArray(scope.ranges)) index.ranges(scope.ranges)
       else index.ranges(scope)
-      return { ranges: Array.isArray(scope) ? scope : undefined, id: fingerprint(['record', source.id, scope]) }
+      const scopeRanges = Array.isArray(scope)
+        ? scope
+        : isRecord(scope) && Array.isArray(scope.ranges)
+          ? (scope.ranges as Span[])
+          : undefined
+      return { ranges: scopeRanges, id: fingerprint(['record', source.id, scope]) }
     })
     const document = { id: fingerprint(['record', source.id, 'document-fields']), ranges: undefined }
     const seen = new Set<string>()
     for (const raw of values) {
       const value = durableValueSchema.parse(raw)
       const { id, recordId, fieldId, node, path, modelValue, processing, disagreement } = value
-      const field = fields.get(fieldId)
+      const producing = selectionsById.get(value.selectionId)
+      requireValid(producing && value.schemaRevisionId === producing.schemaRevisionId)
+      const field = producing.fields.get(fieldId)
       requireValid(field && same(field.node, node) && modelValue !== undefined && same(raw, value))
       field.shape.parse({ [node.name]: modelValue })
       const [root, row, name] = path
       requireValid(root === 'records' && typeof row === 'number' && name === node.name && path.length === 3 &&
-        value.selectionId === inputs.selectionId && value.schemaRevisionId === inputs.schemaRevisionId &&
         (!node.valueSource || row === 0) && (node.valueSource !== 'source-filename' || modelValue === source.name))
       const owner = node.valueSource ? document : scopes[row]
       requireValid(owner && recordId === owner.id && id === fingerprint([recordId, fieldId]) && !seen.has(id))
@@ -188,10 +242,28 @@ export function validator(source: Source) {
         requireValid(leaf !== undefined)
         index.verify(producer, leaf, owner.ranges)
       }
-      for (const record of node.valueSource ? projection : [projection[row]]) record[node.name] = modelValue
+      if (!isRetiredNativePlaceholder(value)) {
+        for (const record of node.valueSource ? projection : [projection[row]]) record[node.name] = modelValue
+        for (const set of node.valueSource ? rowFieldIds : [rowFieldIds[row]]) set.add(fieldId)
+        if (!node.valueSource) rowRecordSelections[row]!.add(value.selectionId)
+      }
     }
     requireValid(same(records, projection))
-    if (coverage.processingComplete) requireValid((recordScope !== 'document' || records.length === 1) &&
-      projection.every(record => Object.keys(record).length === fields.size))
+    if (coverage.processingComplete) {
+      requireValid(recordScope !== 'document' || records.length === 1)
+      requireValid(
+        rowFieldIds.every((ids, row) => {
+          if (!currentDocumentFieldIds.every(fid => ids.has(fid))) return false
+          const sels = rowRecordSelections[row]!
+          if (sels.size === 0) return currentRecordFieldIds.length === 0
+          let ownerSel: { ordinal: number; recordFieldIds: string[] } | undefined
+          for (const selId of sels) {
+            const candidate = selectionsById.get(selId)
+            if (candidate && (!ownerSel || candidate.ordinal >= ownerSel.ordinal)) ownerSel = candidate
+          }
+          return ownerSel !== undefined && ownerSel.recordFieldIds.every(fid => ids.has(fid))
+        }),
+      )
+    }
   }
 }

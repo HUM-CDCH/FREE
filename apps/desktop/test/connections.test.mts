@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { Queue } from '../src/queue.ts'
-import { Connections } from '../src/connections.ts'
+import { Connections, containsAuthUrl, deleteKeyringAccount, effectiveRolesOf, httpBaseUrl } from '../src/connections.ts'
 const key = 'opaque-' + randomUUID()
 const spec = { provider: 'openai', model: 'gpt-test', apiKey: key }
 const local = { provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:19000/v1/', model: 'manual/org-model:9b' }
@@ -143,17 +143,29 @@ test('profile, id, provider, URL, model, parameters and credential cannot be swa
   assert.equal((await c.load(b)).apiKey, undefined)
   assert.equal((await c.load(a)).apiKey, key)
 })
-test('locked keychain surfaces a safe error, session only remains possible', async (t) => {
+test('locked keychain surfaces a safe error, fails closed while remembered keys exist, and permits session-only without remembered keys', async (t) => {
   const { c, open, lock, unlock, entries } = store(t)
+  // Without active remembered connections, a locked keychain still rejects remember:true while allowing session-only.
+  lock()
+  await assert.rejects(
+    () => c.add({ ...spec, remember: true }),
+    (e: Error) => {
+      clean(String(e))
+      return e.message === 'keyring_unavailable'
+    },
+  )
+  const b = await c.add(spec)
+  assert.equal((await c.load(b)).apiKey, key)
+  unlock()
+  // Once a remembered connection exists and the keychain locks, adding ANY new connection MUST fail closed
+  // with keyring_unavailable (P4R4-5: never persist unscreened metadata when remembered secrets cannot be read).
   const a = await c.add({ ...spec, remember: true })
   lock()
-  for (const op of [() => c.add({ ...spec, remember: true }), () => open().load(a), () => c.forget(a.id)])
-    await assert.rejects(op, (e) => {
+  for (const op of [() => c.add({ ...spec, remember: true }), () => c.add(spec), () => open().load(a), () => c.forget(a.id)])
+    await assert.rejects(op, (e: Error) => {
       clean(String(e))
       return e.message === 'keyring_unavailable'
     })
-  const b = await c.add(spec)
-  assert.equal((await c.load(b)).apiKey, key)
   unlock()
   await c.forget(a.id)
   assert.equal(entries.size, 0)
@@ -261,5 +273,218 @@ test('only strip an endpoint suffix from the URL path, preserving its host', asy
     const second = open()
     await second.reauthorize(target, key)
     assert.equal((await second.load(target)).baseUrl, canonical)
+  }
+})
+
+test('effective role fallback follows schema -> chat -> extract while explicit roles stay intact', async (t) => {
+  const { c } = store(t)
+  const ext = await c.add(local)
+  const chat = await c.add(codex)
+  const schema = await c.add(spec)
+
+  assert.equal(c.effective('extract'), undefined)
+  assert.equal(c.effective('chat'), undefined)
+  assert.equal(c.effective('schema'), undefined)
+  assert.deepEqual(c.effectiveRoles(), { chat: null, schema: null, extract: null })
+
+  // Only extract assigned: chat and schema inherit extract
+  c.assign({ extract: ext.id })
+  assert.equal(c.current('chat'), undefined)
+  assert.equal(c.current('schema'), undefined)
+  assert.deepEqual(c.effective('extract'), ext)
+  assert.deepEqual(c.effective('chat'), ext)
+  assert.deepEqual(c.effective('schema'), ext)
+  assert.deepEqual(c.effectiveRoles(), { chat: ext.id, schema: ext.id, extract: ext.id })
+
+  // Assign chat explicitly: schema inherits chat, extract stays ext
+  c.assign({ chat: chat.id })
+  assert.equal(c.current('schema'), undefined)
+  assert.deepEqual(c.effective('chat'), chat)
+  assert.deepEqual(c.effective('schema'), chat)
+  assert.deepEqual(c.effective('extract'), ext)
+  assert.deepEqual(c.effectiveRoles(), { chat: chat.id, schema: chat.id, extract: ext.id })
+
+  // Assign schema explicitly: all three distinct
+  c.assign({ schema: schema.id })
+  assert.deepEqual(c.effective('schema'), schema)
+  assert.deepEqual(c.effective('chat'), chat)
+  assert.deepEqual(c.effective('extract'), ext)
+  assert.deepEqual(c.effectiveRoles(), { chat: chat.id, schema: schema.id, extract: ext.id })
+
+  // Clear extract: chat and schema keep their explicit values, extract is undefined
+  c.assign({ extract: null, schema: null })
+  assert.equal(c.effective('extract'), undefined)
+  assert.deepEqual(c.effective('chat'), chat)
+  assert.deepEqual(c.effective('schema'), chat)
+  assert.deepEqual(c.effectiveRoles(), { chat: chat.id, schema: chat.id, extract: null })
+  assert.deepEqual(effectiveRolesOf({ chat, schema: undefined, extract: undefined }), {
+    chat: chat.id,
+    schema: chat.id,
+    extract: null,
+  })
+  assert.throws(() => c.effective('bogus' as any), /invalid_connection/)
+})
+
+test('containsAnySecret fails closed with keyring_unavailable when keychain is locked for an active remembered key, and screens Codex auth URLs', async (t) => {
+  const { c, open, lock, unlock } = store(t)
+  await c.add(local)
+  const remembered = await c.add({ ...spec, remember: true })
+
+  // Codex OAuth and device login URLs are always flagged synchronously, even when keychain is locked.
+  for (const url of [
+    'https://auth.openai.com/oauth/authorize?response_type=code&state=abc123',
+    'https://auth.openai.com/codex/device?user_code=ABCD-EFGH',
+    'Paste HTTPS://AUTH.OPENAI.COM/oauth/authorize?state=upper in chat',
+  ]) {
+    assert.equal(c.containsActiveSecret(url), true)
+    assert.equal(await c.containsAnySecret(url), true)
+  }
+
+  // Fresh restart with locked keychain and an active remembered connection MUST fail closed.
+  lock()
+  const restarted = open()
+  await assert.rejects(
+    () => restarted.containsAnySecret('ordinary text'),
+    (e: Error) => {
+      clean(String(e))
+      return e.message === 'keyring_unavailable'
+    },
+  )
+  await assert.rejects(
+    () => restarted.containsAnySecret(`pasted ${key}`),
+    (e: Error) => {
+      clean(String(e))
+      return e.message === 'keyring_unavailable'
+    },
+  )
+
+  // Unlock, forget the remembered connection, re-lock: local-only connections do NOT fail when keychain is locked.
+  unlock()
+  await restarted.forget(remembered.id)
+  lock()
+  const localOnly = open()
+  assert.equal(await localOnly.containsAnySecret('ordinary text'), false)
+})
+
+test('containsAnySecret detects externally rotated remembered credentials immediately after prior caching and clears deleted ones', async (t) => {
+  const { c, entries, lock, unlock } = store(t)
+  const target = await c.add({ ...spec, remember: true })
+  // Load once so the original secret is cached in memory.
+  assert.equal((await c.load(target)).apiKey, key)
+  assert.equal(c.containsActiveSecret(`old ${key}`), true)
+
+  // Externally rotate the credential in the OS keychain without reloading via Connections.load().
+  const rotatedKey = 'sk-rotated-keychain-secret-999'
+  for (const k of entries.keys()) entries.set(k, rotatedKey)
+
+  // Screening MUST read fresh from keychain and immediately catch the rotated secret.
+  assert.equal(await c.containsAnySecret(`pasted ${rotatedKey}`), true)
+  // Cache is refreshed with the new secret.
+  assert.equal(c.containsActiveSecret(`cached ${rotatedKey}`), true)
+
+  // Locking keychain after caching MUST still fail closed for non-matching text so rotation while locked cannot bypass screening.
+  lock()
+  await assert.rejects(
+    () => c.containsAnySecret('ordinary text'),
+    (e: Error) => e.message === 'keyring_unavailable',
+  )
+  unlock()
+
+  // Externally deleting the keychain entry clears stale cached secret cleanly.
+  entries.clear()
+  assert.equal(await c.containsAnySecret('ordinary text'), false)
+  assert.equal(c.containsActiveSecret(`cached ${rotatedKey}`), false)
+})
+
+test('containsAuthUrl and Connections secret screening detect literal Unicode-escaped auth URLs without flagging Windows paths (#4)', async (t) => {
+  const { c } = store(t)
+  await c.add(local)
+
+  for (const escaped of [
+    'Source https:\\u002f\\u002falice:secret@example.org',
+    'https\\u003a\\u002f\\u002fauth.openai.com\\u002foauth\\u002fauthorize?state=1',
+    'https://alice:\\u0073ecret@example.org/v1',
+    'https:\\u002F\\u002Fauth.openai.com\\u002Fcodex\\u002Fdevice?user_code=ABCD',
+    'h\\u0074tps://alice:secret@example.org',
+  ]) {
+    assert.equal(containsAuthUrl(escaped), true, `expected containsAuthUrl to catch: ${escaped}`)
+    assert.equal(c.containsActiveSecret(escaped), true)
+    assert.equal(await c.containsAnySecret(escaped), true)
+  }
+
+  for (const benign of [
+    'C:\\Users\\alice\\Documents\\register.pdf',
+    '\\\\fileserver\\archive\\1850\\census.pdf',
+    'See https:\\u002f\\u002fexample.org\\u002fdocs (no credentials)',
+    'Contact alice@example.org about C:\\Users\\bob\\notes.txt',
+    '{"website":"https://example.org","email":"editor@example.org"}',
+    '<https://example.org>, editor@example.org',
+    '(https://example.org) editor@example.org',
+    '[https://example.org],editor@example.org',
+  ]) {
+    assert.equal(containsAuthUrl(benign), false, `expected containsAuthUrl to allow benign text: ${benign}`)
+    assert.equal(c.containsActiveSecret(benign), false)
+    assert.equal(await c.containsAnySecret(benign), false)
+  }
+
+  // #2: Valid RFC 3986 userinfo characters (apostrophes, parentheses) and IPv6 hosts are caught!
+  for (const rfc3986Cred of [
+    'https://alice:secret@[::1]:8080/v1',
+    'https://user:pass@[::1]:8080/v1',
+    'https://alice:p[ass]@example.org/v1',
+    'https://reader:p(ass)@example.org/file',
+    "https://O'Neil:example@example.org/doc",
+    'https://auth.openai.com/oauth/authorize?label=(test)&state=PRIVATE',
+    "https://auth.openai.com/oauth/authorize?user=O'Neil&state=PRIVATE",
+    'https://auth.openai.com/oauth/authorize?scope[]=openid&state=EXAMPLE',
+    'https://auth.openai.com./oauth/authorize?state=EXAMPLE',
+    'https://auth.openai.com/oauth/authorize?claims={%22a%22:1}&state=EXAMPLE',
+  ]) {
+    assert.equal(containsAuthUrl(rfc3986Cred), true, `expected containsAuthUrl to catch: ${rfc3986Cred}`)
+    assert.equal(c.containsActiveSecret(rfc3986Cred), true)
+    assert.equal(await c.containsAnySecret(rfc3986Cred), true)
+  }
+
+  // #4: deleteKeyringAccount deletes existing credentials and fails closed with keyring_unavailable when locked.
+  const kr = new Map<string, string>([['acct-1', 'sk-secret']])
+  let krLocked = true
+  const factory = async (_svc: string, account: string) => ({
+    async getPassword() { if (krLocked) throw Error('locked'); return kr.get(account) ?? null },
+    async setPassword(v: string) { if (krLocked) throw Error('locked'); kr.set(account, v) },
+    async deleteCredential() { if (krLocked) throw Error('locked'); return kr.delete(account) },
+  })
+  await assert.rejects(
+    deleteKeyringAccount('acct-1', factory),
+    (err: Error) => err.message === 'keyring_unavailable',
+  )
+  assert.equal(kr.has('acct-1'), true)
+  krLocked = false
+  await deleteKeyringAccount('acct-1', factory)
+  assert.equal(kr.has('acct-1'), false)
+
+  // #5, #7: OpenAI-compatible baseUrl MUST reject queryless Codex device, OAuth, and explicit-port auth.openai.com URLs.
+  for (const authEndpoint of [
+    'https://auth.openai.com/codex/device',
+    'https://auth.openai.com/codex/device/',
+    'https://auth.openai.com/codex/device/chat/completions',
+    'https://auth.openai.com/oauth',
+    'https://auth.openai.com/oauth/authorize',
+    'https://auth.openai.com/v1',
+    'https://auth.openai.com./v1',
+    'https://auth.openai.com:8443/v1',
+    'https://auth.openai.com.:8443/v1',
+    'https://auth.openai.com:8443/codex/device',
+    'https://auth.openai.com./codex/device',
+  ]) {
+    await assert.rejects(
+      c.add({ provider: 'openai-compatible', model: 'manual/test', baseUrl: authEndpoint }),
+      (err: Error) => err.message === 'invalid_connection',
+      `Connections.add MUST reject auth endpoint: ${authEndpoint}`,
+    )
+    assert.throws(
+      () => httpBaseUrl({ providerId: 'openai-compatible', baseUrl: authEndpoint }),
+      (err: Error) => err.message === 'invalid_connection',
+      `httpBaseUrl MUST reject auth endpoint: ${authEndpoint}`,
+    )
   }
 })

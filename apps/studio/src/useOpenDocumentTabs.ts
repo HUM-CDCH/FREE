@@ -50,6 +50,11 @@ export function useOpenDocumentTabs() {
     recents: state.recents.filter(previous => previous !== id),
   })), [update])
 
+  const nextAfterClose = useCallback(
+    (project: string, id: string) => latest.current[project]?.recents.find(previous => previous !== id) ?? null,
+    [],
+  )
+
   // Only a complete directory can retire a tab. A loading web branch cannot.
   const reconcile = useCallback((project: string, sources: readonly DocumentTab[]) => {
     update(project, state => {
@@ -63,7 +68,12 @@ export function useOpenDocumentTabs() {
     })
   }, [update])
 
-  return { tabsFor, activeSourceDocumentIdFor, open, activate, close, reconcile }
+  const hasTab = useCallback(
+    (project: string, id: string) => (latest.current[project]?.tabs ?? empty.tabs).some(tab => tab.sourceDocumentId === id),
+    [],
+  )
+
+  return { tabsFor, activeSourceDocumentIdFor, hasTab, open, activate, close, nextAfterClose, reconcile }
 }
 
 export function useDocumentNavigation(
@@ -71,10 +81,18 @@ export function useDocumentNavigation(
   navigate: (next: NavigableRoute) => void,
   openedName: string | undefined,
   sources?: readonly DocumentTab[],
+  beforeNavigate?: (next: NavigableRoute) => Promise<boolean> | boolean,
+  onSupersedeNavigation?: () => void,
 ) {
-  const { open, activate, close, reconcile, tabsFor, activeSourceDocumentIdFor } = useOpenDocumentTabs()
+  const { open, activate, close, nextAfterClose, reconcile, tabsFor, activeSourceDocumentIdFor, hasTab } = useOpenDocumentTabs()
   const project = route.kind === 'document' || route.kind === 'project' ? route.projectContextId : null
   const document = route.kind === 'document' ? route.sourceDocumentId : null
+  const navSeqRef = useRef(0)
+  const pendingActivationRef = useRef<{ project: string; sourceDocumentId: string; seq: number } | null>(null)
+  const cancelPendingNavigation = useCallback(() => {
+    navSeqRef.current += 1
+    pendingActivationRef.current = null
+  }, [])
 
   useLayoutEffect(() => {
     if (project && sources) reconcile(project, sources)
@@ -85,14 +103,59 @@ export function useDocumentNavigation(
     if (project && document && openedName !== undefined) open(project, document, openedName)
   }, [project, document, openedName, open])
 
+  function runGuarded(
+    next: NavigableRoute,
+    commit: () => void,
+    pendingActivation?: { project: string; sourceDocumentId: string },
+  ) {
+    onSupersedeNavigation?.()
+    if (!beforeNavigate) {
+      commit()
+      return
+    }
+    const seq = ++navSeqRef.current
+    pendingActivationRef.current = pendingActivation ? { ...pendingActivation, seq } : null
+    const decision = beforeNavigate(next)
+    if (typeof decision === 'boolean') {
+      if (pendingActivationRef.current?.seq === seq) pendingActivationRef.current = null
+      if (decision) commit()
+      return
+    }
+    void decision.then(allowed => {
+      if (pendingActivationRef.current?.seq === seq) pendingActivationRef.current = null
+      if (allowed && navSeqRef.current === seq) commit()
+    }, () => {
+      if (pendingActivationRef.current?.seq === seq) pendingActivationRef.current = null
+    })
+  }
+
   function show(projectContextId: string, sourceDocumentId: string) {
     if (projectContextId !== project || sourceDocumentId !== document)
       navigate({ kind: 'document', projectContextId, sourceDocumentId })
   }
 
   function openSourceDocument(projectContextId: string, sourceDocumentId: string, name: string) {
-    open(projectContextId, sourceDocumentId, name)
-    show(projectContextId, sourceDocumentId)
+    if (projectContextId === project && sourceDocumentId === document) {
+      // Re-selecting the active document supersedes any pending background tab or shell navigation.
+      navSeqRef.current += 1
+      pendingActivationRef.current = null
+      onSupersedeNavigation?.()
+      open(projectContextId, sourceDocumentId, name)
+      return
+    }
+    const next: NavigableRoute = { kind: 'document', projectContextId, sourceDocumentId }
+    const wasAlreadyOpen = hasTab(projectContextId, sourceDocumentId)
+    runGuarded(
+      next,
+      () => {
+        // If the document was already open in the background tab strip and was closed or retired
+        // while `beforeNavigate` was pending, never reopen it.
+        if (wasAlreadyOpen && !hasTab(projectContextId, sourceDocumentId)) return
+        open(projectContextId, sourceDocumentId, name)
+        navigate(next)
+      },
+      { project: projectContextId, sourceDocumentId },
+    )
   }
 
   const tabs = project ? tabsFor(project) : []
@@ -100,21 +163,61 @@ export function useDocumentNavigation(
     tabs,
     activeSourceDocumentId: activeSourceDocumentIdFor(project),
     onActivate(id: string) {
-      activate(project, id)
-      show(project, id)
+      if (id === document) {
+        // Re-selecting the active tab supersedes any pending background tab or shell navigation.
+        navSeqRef.current += 1
+        pendingActivationRef.current = null
+        onSupersedeNavigation?.()
+        activate(project, id)
+        return
+      }
+      const next: NavigableRoute = { kind: 'document', projectContextId: project, sourceDocumentId: id }
+      runGuarded(
+        next,
+        () => {
+          // Never reopen a tab that was closed or retired while `beforeNavigate` was pending.
+          if (!hasTab(project, id)) return
+          activate(project, id)
+          navigate(next)
+        },
+        { project, sourceDocumentId: id },
+      )
     },
     onClose(id: string) {
-      const next = close(project, id)
-      if (id !== document) return
-      if (next) show(project, next)
-      else navigate({ kind: 'project', projectContextId: project, tab: 'sources' })
+      if (id !== document) {
+        close(project, id)
+        if (
+          pendingActivationRef.current?.project === project
+          && pendingActivationRef.current.sourceDocumentId === id
+        ) {
+          navSeqRef.current += 1
+          pendingActivationRef.current = null
+        }
+        return
+      }
+      const previewNext = nextAfterClose(project, id)
+      const nextRoute: NavigableRoute = previewNext
+        ? { kind: 'document', projectContextId: project, sourceDocumentId: previewNext }
+        : { kind: 'project', projectContextId: project, tab: 'sources' }
+      runGuarded(nextRoute, () => {
+        const next = close(project, id)
+        if (next) show(project, next)
+        else navigate({ kind: 'project', projectContextId: project, tab: 'sources' })
+      })
     },
     onNavigateProject() {
-      navigate({
+      const next: NavigableRoute = {
         kind: 'project', projectContextId: project,
         tab: route.kind === 'document' && route.fromSchemaBuilder ? 'schemas' : 'sources',
+      }
+      if (route.kind !== 'document') {
+        navigate(next)
+        return
+      }
+      runGuarded(next, () => {
+        navigate(next)
       })
     },
   } : null
-  return { openSourceDocument, tabBar }
+  return { openSourceDocument, tabBar, cancelPendingNavigation }
 }

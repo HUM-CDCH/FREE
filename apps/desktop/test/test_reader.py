@@ -13,6 +13,8 @@ from kei_exp.pagefile import (
     PageEntry,
     PageResult,
     PageSegment,
+    PageTable,
+    TableCell,
     Result,
     Unit,
     page_path,
@@ -31,7 +33,8 @@ def _load_reader():
 
 
 def _make_fixture(run_dir: Path, texts: list[str], *, context_tokens: int = 32768,
-                  article_context: str = "full", article_context_tokens: int = 12288) -> dict:
+                  article_context: str = "full", article_context_tokens: int = 12288,
+                  table: PageTable | None = None) -> dict:
     gen = "20261216T120000.000000Z-deadbeef"
     source_sha = hashlib.sha256(b"reader-test-pdf").hexdigest()
     res_dir = run_dir / "result"
@@ -41,7 +44,8 @@ def _make_fixture(run_dir: Path, texts: list[str], *, context_tokens: int = 3276
             text=text,
             html=None,
             markdown=None,
-            label="text",
+            label="Table" if table else "text",
+            table=table,
             confidence=None,
             status="ok",
             unit=0,
@@ -124,6 +128,45 @@ def _make_fixture(run_dir: Path, texts: list[str], *, context_tokens: int = 3276
             },
         },
     }
+
+
+def test_article_row_blocks_replay_preserves_cell_evidence(tmp_path: Path):
+    reader = _load_reader()
+    text = "Code\tQty\nA1\t4\nB2\t7"
+    cells = []
+    offset = 0
+    for row, line in enumerate(text.splitlines()):
+        for col, value in enumerate(line.split("\t")):
+            cells.append(TableCell(
+                cell_id=f"r{row}_c{col}", row=row, column=col, rowspan=1, colspan=1,
+                role="data" if row else "column_header", text=value, start=offset, end=offset + len(value),
+                bbox_pt=(72 + col * 100, 64 + row * 5, 170 + col * 100, 69 + row * 5),
+            ))
+            offset += len(value) + 1
+    inputs = _make_fixture(tmp_path, [text], table=PageTable(rows=3, columns=2, cells=cells, producer="docling"))
+    inputs["replayKeyVersion"] = 3
+    inputs["schema"]["schemaNodes"] = [{
+        "id": "items", "name": "items", "type": "array", "children": [
+            {"id": "code", "name": "code", "type": "string"},
+            {"id": "qty", "name": "qty", "type": "integer"},
+        ],
+    }]
+    inputs["options"]["article"]["row_blocks"] = "auto"
+    items = [{"code": "A1", "qty": 4}, {"code": "B2", "qty": 7}]
+    answers = {}
+    for body in ({"items": "@rows"}, {"rows": [{"__row_idx__": i, **item} for i, item in enumerate(items)]}):
+        request, = reader.step(inputs, tmp_path, answers)["pending"]
+        assert request["stage"] == "record"
+        assert body.keys() == request["schema"]["properties"].keys()
+        answers[request["key"]] = {"text": json.dumps(body), "inputTokens": 40, "outputTokens": 40}
+
+    result = reader.step(inputs, tmp_path, answers)
+    assert result["done"] and result["snapshot"]["coverage"]["processingComplete"]
+    value, = result["snapshot"]["values"]
+    assert value["modelValue"] == items
+    assert {e["producer"]["cell"] for e in value["evidence"]} == {"r1_c0", "r1_c1", "r2_c0", "r2_c1"}
+    replay = reader.step(inputs, tmp_path, {}, prior_answers=answers)
+    assert not replay["pending"] and replay["snapshot"] == result["snapshot"]
 
 
 def _reply_ok(req: dict) -> dict:

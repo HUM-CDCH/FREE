@@ -17,3 +17,16 @@ export function countTemplateFields(value: unknown): number {
   }
   return 1
 }
+
+/** Recursively counts leaf fields in a schema node tree without throwing on WIP duplicate sibling names. */
+export function countSchemaNodes(nodes: readonly { readonly children?: readonly { readonly children?: readonly unknown[] }[] }[]): number {
+  let count = 0
+  for (const node of nodes) {
+    if (node.children !== undefined) {
+      count += countSchemaNodes(node.children as readonly { readonly children?: readonly { readonly children?: readonly unknown[] }[] }[])
+    } else {
+      count += 1
+    }
+  }
+  return count
+}

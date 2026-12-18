@@ -103,4 +103,22 @@ describe('retained value review',()=> {
     expect(actor.getSnapshot().context).toMatchObject({value:newest,draft:{value:'mine'},comparing:true})
     actor.stop()
   })
+
+  it('requests compact value-scoped history without snapshots when Undo uses an injected DurableApi',async()=>{
+    const prior={revision:1,feedbackVersion:1,decision:{action:'EDITED',value:'Earlier',included:true,evidence:[]}}
+    const value={id:'val-42',modelValue:'Original',correction:{revision:2,decision:{action:'REJECTED',included:false,evidence:[]}},historicalCorrection:null} as DurablePage['values'][number]
+    const readHistory=vi.fn(async()=>({selections:[],snapshots:[],corrections:[{...prior,valueId:'val-42'}]}) as never)
+    const readValue=vi.fn(async()=>({values:[{...value,correction:prior}]}) as never)
+    const saveCorrection=vi.fn(async()=>({id:'corr-3',revision:3,feedbackVersion:4,included:true}) as never)
+    const actor=createActor(durableReviewMachine,{
+      input:{extractionId:'ext-99',value,snapshotVersion:7,api:{readHistory,readValue,saveCorrection}},
+    }).start()
+    actor.send({type:'undo'})
+    await waitFor(actor,s=>s.matches('saved'))
+    expect(readHistory).toHaveBeenCalledWith('ext-99',undefined,{valueId:'val-42',includeSnapshots:false})
+    expect(saveCorrection).toHaveBeenCalledWith('ext-99','val-42',expect.objectContaining({
+      expectedRevision:2,snapshotVersion:7,action:'EDITED',value:'Earlier',
+    }))
+    actor.stop()
+  })
 })

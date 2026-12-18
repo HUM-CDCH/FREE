@@ -17,7 +17,10 @@ import { Queue } from '../src/queue.ts'
 import { Library } from '../src/library.ts'
 import { Reviews } from '../src/reviews.ts'
 import { Connections } from '../src/connections.ts'
-import { fixture } from './archive.mts'
+import { definition, legacyFixture } from './archive.mts'
+import { CURRENT_VERSION } from '../src/archive.ts'
+import { DefinitionStore } from '../src/definition.ts'
+import { ProjectChatStore } from '../src/project-chat.ts'
 import { access } from '../src/vault.ts'
 import { report } from '../src/report.ts'
 const database = (root) => join(root, 'archive.sqlite')
@@ -112,7 +115,7 @@ test('local report excludes content, rejects caller input and works during recov
   const db = x.db()
   const before = db.prepare('SELECT total_changes() AS n').get().n
   const report = await x.call('report')
-  assert.match(report, /Archive ready\nSchema 3\nJobs\nqueued 0/)
+  assert.match(report, new RegExp(`Archive ready\\nSchema ${CURRENT_VERSION}\\nJobs\\nqueued 0`))
   for (const field of [process.versions.sqlite, process.versions.node, process.platform, process.arch])
     assert(report.includes(field))
   assert(!report.includes('private-project') && !report.includes(x.root()))
@@ -147,7 +150,7 @@ test('new profile, no automatic backup, no paths in status', async (t) => {
   x.boot()
   assert.deepEqual(await x.status(), { recovery: false, restart: false, previous: false })
   assert.deepEqual(x.automatic(), [])
-  assert.equal(x.db().prepare('PRAGMA user_version').get().user_version, 3)
+  assert.equal(x.db().prepare('PRAGMA user_version').get().user_version, CURRENT_VERSION)
   await x.call('add', 'one')
   x.boot()
   assert.deepEqual(await x.call('state'), ['one'])
@@ -218,27 +221,42 @@ test('do not interleave writes or lose a pending operation', async (t) => {
   await copy
   await x.call('add', 'saved')
 })
-test('valid v0 before migration creates one recoverable copy', async (t) => {
-  const x = testApp(t),
-    old = fixture(t)
-  const s = await old.lib.importPDF(old.lib.create('Legacy').id, old.file)
-  old.db.close()
-  renameSync(x.dir, x.dir + '-empty')
-  renameSync(old.root, x.dir)
-  x.boot()
-  assert.deepEqual(await x.call('state'), ['Legacy'])
-  assert.equal(x.lib().source(s.id).digest, s.digest)
-  assert.equal(x.automatic().length, 1)
-  const source = join(x.parent, x.automatic()[0])
-  const previous = new DatabaseSync(database(source), { readOnly: true })
-  assert.equal(previous.prepare('PRAGMA user_version').get().user_version, 0)
-  previous.close()
-  x.boot()
-  assert.equal(x.automatic().length, 1)
-  await x.call('restore', { source })
-  x.boot()
-  assert.equal(x.lib().source(s.id).digest, s.digest)
-})
+for (const legacyVersion of [0, 3, 5] as const)
+  test(`valid v${legacyVersion} before migration creates one recoverable copy`, async (t) => {
+    const x = testApp(t),
+      old = legacyFixture(t, legacyVersion)
+    const proj = old.createProject('Legacy')
+    const s = await old.importPDF(proj.id, old.file)
+    const rev = old.saveLegacySchema(proj.id, definition, 1)
+    if (legacyVersion === 3) {
+      old.insertLegacyAdvice(proj.id, { question: 'Old Q', answer: 'Old A' })
+      old.setLegacyPreference('ocrModel', 'surya')
+    }
+    old.db.close()
+    renameSync(x.dir, x.dir + '-empty')
+    renameSync(old.root, x.dir)
+    x.boot()
+    assert.deepEqual(await x.call('state'), ['Legacy'])
+    assert.equal(x.lib().source(s.id).digest, s.digest)
+    assert.equal(x.db().prepare('PRAGMA user_version').get().user_version, CURRENT_VERSION)
+    assert.equal(new DefinitionStore(new Queue(x.db())).getSchemaRevision(rev.id).approved, true)
+    if (legacyVersion === 3) {
+      const chat = new ProjectChatStore(new Queue(x.db())).list(proj.id)
+      assert.equal(chat.length, 2)
+      assert.deepEqual(chat[0].entry, { kind: 'message', role: 'user', text: 'Old Q' })
+      assert.deepEqual(chat[1].entry, { kind: 'message', role: 'assistant', text: 'Old A' })
+    }
+    assert.equal(x.automatic().length, 1)
+    const source = join(x.parent, x.automatic()[0])
+    const previous = new DatabaseSync(database(source), { readOnly: true })
+    assert.equal(previous.prepare('PRAGMA user_version').get().user_version, legacyVersion)
+    previous.close()
+    x.boot()
+    assert.equal(x.automatic().length, 1)
+    await x.call('restore', { source })
+    x.boot()
+    assert.equal(x.lib().source(s.id).digest, s.digest)
+  })
 for (const kind of ['future', 'corrupt', 'orphan', 'foreign', 'missing-selected', 'unreadable-selector'])
   test('fail closed and support manual restore ' + kind, async (t) => {
     const x = testApp(t)

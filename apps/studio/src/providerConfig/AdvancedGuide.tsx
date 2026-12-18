@@ -1,5 +1,5 @@
 import { createContext, type ReactNode, type RefObject, useContext, useId, useRef, useState } from 'react'
-import { ARTICLE_KEYS, REFERENCE_ARTICLE, type ArticleSettings } from 'extraction/extraction-method'
+import { ARTICLE_KEYS, REFERENCE_ARTICLE, type ArticleSettings, type ExtractionSettings } from 'extraction/extraction-method'
 import { ModalDialog } from '../ui'
 import {
   EVIDENCE_SOURCES, FLOW_NOTE, FLOW_TEXT, GUIDE_TOPICS, type FigureBlock, type GuideTopic, type GuideTopicId,
@@ -19,9 +19,10 @@ function useOpenGuide() {
 
 /** The one Explain dialog for the Advanced tab. It holds no configuration: examples are local, and only "Use these
  *  settings" hands an Article draft to `onUseSettings` (the page's draft owner). */
-export function GuideProvider({ article, onUseSettings, children }: {
+export function GuideProvider({ article, onUseSettings, articleIssue, children }: {
   article: ArticleSettings | undefined
   onUseSettings?: (article: ArticleSettings, name: string) => void
+  articleIssue?: (settings: ExtractionSettings) => string | null
   children: ReactNode
 }) {
   const [opened, setOpened] = useState<Opened | null>(null)
@@ -29,7 +30,7 @@ export function GuideProvider({ article, onUseSettings, children }: {
     <GuideContext value={setOpened}>
       {children}
       {opened && (
-        <GuideDialog opened={opened} article={article} onTopic={(topic) => setOpened({ ...opened, topic })}
+        <GuideDialog opened={opened} article={article} articleIssue={articleIssue} onTopic={(topic) => setOpened({ ...opened, topic })}
           onClose={() => setOpened(null)}
           onUse={onUseSettings?(point) => { onUseSettings(withStartingPoint(article, point), point.name); setOpened(null) }:undefined} />
       )}
@@ -54,8 +55,10 @@ export function HowThisWorksButton({ triggerRef }: { triggerRef?: RefObject<HTML
   return <button ref={trigger} type="button" onClick={() => open({ topic: 'overview', trigger })} className={actionButton}>How this works</button>
 }
 
-function GuideDialog({ opened, article, onTopic, onClose, onUse }: {
-  opened: Opened; article: ArticleSettings | undefined; onTopic: (topic: GuideTopicId | 'overview') => void
+function GuideDialog({ opened, article, articleIssue, onTopic, onClose, onUse }: {
+  opened: Opened; article: ArticleSettings | undefined
+  articleIssue?: (settings: ExtractionSettings) => string | null
+  onTopic: (topic: GuideTopicId | 'overview') => void
   onClose: () => void; onUse?: (point: StartingPoint) => void
 }) {
   const titleId = useId()
@@ -75,7 +78,7 @@ function GuideDialog({ opened, article, onTopic, onClose, onUse }: {
           <option key={item.id} value={item.id}>{item.title}</option>
         ))}
       </select>
-      {topic ? <TopicBody key={topic.id} topic={topic} /> : <Overview article={article} onUse={onUse} />}
+      {topic ? <TopicBody key={topic.id} topic={topic} /> : <Overview article={article} articleIssue={articleIssue} onUse={onUse} />}
     </ModalDialog>
   )
 }
@@ -186,7 +189,11 @@ function changedChoices(article: ArticleSettings | undefined): number {
     (article[key] ?? undefined) !== (REFERENCE_ARTICLE[key] ?? undefined)).length
 }
 
-function Overview({ article, onUse }: { article: ArticleSettings | undefined; onUse?: (point: StartingPoint) => void }) {
+function Overview({ article, articleIssue, onUse }: {
+  article: ArticleSettings | undefined
+  articleIssue?: (settings: ExtractionSettings) => string | null
+  onUse?: (point: StartingPoint) => void
+}) {
   const captionId = useId()
   const changed = changedChoices(article)
   return (
@@ -208,18 +215,27 @@ function Overview({ article, onUse }: { article: ArticleSettings | undefined; on
         </p>
       )}
       </div>
-      {STARTING_POINTS.map((point) => <StartingPointCard key={point.name} point={point} article={article} onUse={onUse} />)}
+      {STARTING_POINTS.map((point) => (
+        <StartingPointCard key={point.name} point={point} article={article} articleIssue={articleIssue} onUse={onUse} />
+      ))}
       </SettingsViews>
       <p className="text-ink-muted">Normal customization reaches every supported setting without these examples.</p>
     </div>
   )
 }
 
-function StartingPointCard({ point, article, onUse }: { point: StartingPoint; article: ArticleSettings | undefined; onUse?: (point: StartingPoint) => void }) {
+function StartingPointCard({ point, article, articleIssue, onUse }: {
+  point: StartingPoint
+  article: ArticleSettings | undefined
+  articleIssue?: (settings: ExtractionSettings) => string | null
+  onUse?: (point: StartingPoint) => void
+}) {
   const titleId = useId()
   const changesId = useId()
   const [shown, setShown] = useState(false)
-  const delta = settingsDelta(article, withStartingPoint(article, point))
+  const target = withStartingPoint(article, point)
+  const delta = settingsDelta(article, target)
+  const unsupported = articleIssue ? articleIssue({ article: target }) : null
   return (
     <section aria-labelledby={titleId} className="flex flex-col items-start gap-1.5 rounded-xl border border-line p-2">
       <h4 id={titleId} className="text-[12.5px] font-semibold">{point.name}</h4>
@@ -231,7 +247,8 @@ function StartingPointCard({ point, article, onUse }: { point: StartingPoint; ar
           ? <p>Your draft for one record per document already uses these settings.</p>
           : <SettingsViews label="Starting point change" titles={delta.map((change) => change.label)}>{delta.map((change) => <p key={change.label}>{change.label}: {change.from} → {change.to}</p>)}</SettingsViews>}
       </div>
-      <button type="button" disabled={!onUse || !shown || delta.length === 0} onClick={() => onUse?.(point)}
+      {unsupported && <p className="text-[11px] text-ink-faint">{unsupported}</p>}
+      <button type="button" disabled={!onUse || !shown || delta.length === 0 || unsupported !== null} onClick={() => onUse?.(point)}
         className="rounded-md border border-line px-2.5 py-1 text-[11.5px] font-semibold text-ink hover:bg-surface-muted disabled:text-ink-faint disabled:hover:bg-transparent disabled:hover:text-ink-faint">Use these settings</button>
     </section>
   )

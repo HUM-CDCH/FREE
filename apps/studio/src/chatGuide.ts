@@ -114,6 +114,8 @@ export type GuideInput = {
   view: SchemaEditorSnapshot['view']
   /** A generation runs: the first (`view` is generating) or a regeneration while the saved template stays shown. */
   generating?: boolean
+  /** The model finished generating and the revision is committing to persistence (Stop is disabled). */
+  committingGeneration?: boolean
   generationError: string | null
   /** A historical preview or a read-only inspection: the chat offers no schema step; runs follow `run` and `control`. */
   readOnly: boolean
@@ -124,13 +126,15 @@ export type GuideInput = {
   instructionCount: number
   sourceDocumentName: string
   proposal: { added: number; removed: number; modified: number; unresolved: readonly string[]; canApply: boolean
+    /** Proposed change to the template's record description (`_description`). */
+    recordDescription?: { before: string; after: string } | null
     /** A template change for a request to change results (ADR 0037): applying it may also run the extraction. */
     reruns?: boolean } | null
   /** The saved Article/Catalog choice; undefined where the host has none to make. */
   recordScope: RecordScope | null | undefined
   revision: { id: string | null; number: number | null; fieldCount: number }
   /** Run extraction, where the host offers it: why it cannot start now, and whether it can. */
-  run: { unavailableReason: string | null; available: boolean } | null
+  run: { unavailableReason: string | null; available: boolean; restartUnavailableReason?: string | null } | null
   /** Pause, Resume, Retry and Stop for the latest Extraction, where the host offers them: whether a command is under
    *  way, and why continuing waits (pending inputs) with what it continues with. */
   control: { busy: boolean; continueBlocked: string | null; continueDescription: string; pauseDescription: string } | null
@@ -160,6 +164,13 @@ export type GuideInput = {
   project?: ProjectGuideInput | null
   /** Optional template-level blocker (`templateRunBlocker(snap)`): disables runs/pilots and offers inline recovery. */
   blocker?: TemplateRunBlocker | null
+  /** Optional host capability flags (all default to `true` for Studio Web parity). */
+  capabilities?: {
+    /** Whether saved value corrections are fed into subsequent extractions as few-shot examples. */
+    correctionsGuideFutureRuns?: boolean
+    /** Whether the project page offers a project-wide review grid and export. */
+    projectWideExport?: boolean
+  }
 }
 
 const ACTIVE: ReadonlySet<ExtractionExecutionStatus> = new Set(['QUEUED', 'RUNNING', 'PAUSING', 'STOPPING'])
@@ -213,8 +224,17 @@ function controlStep(input: GuideInput): StepCard | null {
   const halted = latest.status === 'PAUSED' || latest.status === 'FAILED'
   const earlierTemplate = halted && !!input.run && input.revision.id !== null
     && latest.schemaRevisionId !== input.revision.id && latest.sameTemplate !== true
-  const restart: StepOption = { action: 'restart', label: 'Run again with the current template', tone: 'positive', disabled: control.busy,
-    description: `Stops this extraction (its saved values and decisions stay), then runs ${input.revision.number !== null ? `template revision ${input.revision.number}` : 'the current template'}` }
+  // Only block restart on an explicit restartUnavailableReason or template blocker; generic run.available === false
+  // is often caused by the halted extraction itself, which restart stops first.
+  const restartBlockedReason = input.run?.restartUnavailableReason ?? input.blocker?.message ?? null
+  const restart: StepOption = {
+    action: 'restart',
+    label: 'Run again with the current template',
+    tone: 'positive',
+    disabled: control.busy || restartBlockedReason !== null,
+    description: restartBlockedReason
+      ?? `Stops this extraction (its saved values and decisions stay), then runs ${input.revision.number !== null ? `template revision ${input.revision.number}` : 'the current template'}`,
+  }
   const lead = (option: StepOption): StepOption[] => earlierTemplate ? [restart, { ...option, tone: 'secondary' }] : [option]
   const options: StepOption[] = latest.status === 'PAUSED' ? [...lead(continuing('resume', 'Resume extraction')), stop]
     : latest.status === 'FAILED' ? [...lead(continuing('retry', 'Retry extraction')), stop]
@@ -317,19 +337,35 @@ export function extractStep(input: GuideInput, request: number): StepCard {
     options.push({ action: 'run', label: 'Only this document', hint: input.sourceDocumentName, tone: 'secondary',
       disabled: !run.available || blocker !== null, description: runDescription(input, input.latest !== null) })
   const schemaReady = input.view === 'editing' && input.recordScope !== null && input.revision.id !== null
+  const hasFields = input.revision.fieldCount > 0
+  const schemaExecutable = schemaReady && hasFields
+  const emptyFieldsNotice = schemaReady && !hasFields ? 'Add at least one field before extracting.' : null
   let picker: StepCard['picker']
   if (project && schemaReady) {
     const { summary, documents, currentDocumentId } = project
+    const projectWideExport = input.capabilities?.projectWideExport ?? true
     // Approved, the project's documents are extracted on the project page (ADR 0041); before, a pilot from this
     // document on.
     if (summary.schemaStabilised)
-      options.push({ action: 'open-project', label: 'Documents in this project', hint: 'Extracted and reviewed on the project page', tone: 'positive' })
+      options.push({
+        action: 'open-project',
+        label: 'Documents in this project',
+        hint: projectWideExport
+          ? 'Extracted and reviewed on the project page'
+          : 'Run on the project page; review each document in Results',
+        tone: 'positive',
+      })
     else {
-      picker = { documents, initial: [currentDocumentId, ...documents.map(({ id }) => id).filter((id) => id !== currentDocumentId)].slice(0, 3),
-        limit: PILOT_BATCH_SELECTION_LIMIT }
+      picker = {
+        documents,
+        initial: [currentDocumentId, ...documents.map(({ id }) => id).filter((id) => id !== currentDocumentId)]
+          .filter((id) => documents.some((document) => document.id === id))
+          .slice(0, 3),
+        limit: PILOT_BATCH_SELECTION_LIMIT,
+      }
       options.push({ action: 'pilot', label: 'Documents in this project · {n}', tone: 'positive', picks: true,
         hint: `Until the template is approved, try it on at most ${plural(PILOT_BATCH_SELECTION_LIMIT, 'document')}`,
-        disabled: !schemaReady || project.busy || summary.runningBatch !== null || blocker !== null })
+        disabled: !schemaExecutable || project.busy || summary.runningBatch !== null || blocker !== null || documents.length === 0 })
     }
   }
   const blocked = options.every(({ disabled }) => disabled)
@@ -338,8 +374,8 @@ export function extractStep(input: GuideInput, request: number): StepCard {
     key: `extract:${request}`,
     title: 'Extract',
     question: 'Which documents should be extracted?',
-    notice: !blocked && blocker === null ? undefined : project?.summary.runningBatch ? 'A batch extraction is running: wait for it to finish.'
-      : blocker?.message ?? run?.unavailableReason ?? 'Nothing can be extracted until the template is ready.',
+    notice: !blocked && blocker === null && emptyFieldsNotice === null ? undefined : project?.summary.runningBatch ? 'A batch extraction is running: wait for it to finish.'
+      : blocker?.message ?? emptyFieldsNotice ?? run?.unavailableReason ?? 'Nothing can be extracted until the template is ready.',
     error: project?.error ?? undefined,
     picker,
     options: [...options, ...recovery, notYet],
@@ -371,7 +407,7 @@ export function rerunOfferStep(input: GuideInput, request: number, reason: strin
  * value's change shows on the value itself in Results, as a template change shows in the Template view, so the step
  * only counts them.
  */
-export function correctionStep(request: number, count: number, saving: boolean): StepCard {
+export function correctionStep(request: number, count: number, saving: boolean, correctionsGuideFutureRuns = true): StepCard {
   return {
     key: `correct:${request}`,
     title: 'Change results',
@@ -379,9 +415,11 @@ export function correctionStep(request: number, count: number, saving: boolean):
     busy: saving,
     options: [
       { action: 'save-corrections', label: 'Save', tone: 'positive', disabled: saving,
-        description: 'Saved as your corrections of these values, as editing them in Results does; like those, the saved values guide later extractions in this project.' },
+        description: correctionsGuideFutureRuns
+          ? 'Saved as your corrections of these values, as editing them in Results does; like those, the saved values guide later extractions in this project.'
+          : 'Saved as your corrections of these values, as editing them in Results does.' },
       { action: 'discard-corrections', label: 'Discard', tone: 'secondary', disabled: saving },
-      notYet,
+      { ...notYet, disabled: saving },
     ],
   }
 }
@@ -407,12 +445,17 @@ function projectStep(input: GuideInput): StepCard | null {
   }
   const blocker = input.blocker ?? null
   const schemaReady = input.view === 'editing' && input.recordScope !== null && input.revision.id !== null
+  const hasFields = input.revision.fieldCount > 0
+  const schemaExecutable = schemaReady && hasFields
   // A schema saved here moves the phase on before the project's summary is read again.
   const next = workflow.next?.step === 'schema' && schemaReady ? { step: 'pilot' as const, label: 'Try template on a few documents', action: 'pilot' as const } : workflow.next
+  const projectWideExport = input.capabilities?.projectWideExport ?? true
   // Every document extracted and reviewed: what is left is the dataset.
   if (!next) {
     const page = projectPageStep(project, `done:${summary.currentSchemaRevisionId}`,
-      'Every document is extracted and reviewed. Export the results, or add more documents, on the project page.')
+      projectWideExport
+        ? 'Every document is extracted and reviewed. Export the results, or add more documents, on the project page.'
+        : 'Every document is extracted and reviewed. Export each document from its Results view, or add more documents on the project page.')
     // The dataset is the project page's; this document's own run (its results, a run again) stays the chat's, beside it.
     const own = runStep(input)
     return !own ? page : { ...page, notice: own.notice,
@@ -428,13 +471,14 @@ function projectStep(input: GuideInput): StepCard | null {
     if (!schemaReady && blocker === null) return null
     const initial = [currentDocumentId, ...documents.map(({ id }) => id).filter((id) => id !== currentDocumentId)]
       .filter((id) => documents.some((document) => document.id === id)).slice(0, 3)
-    const pilotDisabled = !schemaReady || project.busy || summary.runningBatch !== null || blocker !== null
+    const pilotDisabled = !schemaExecutable || project.busy || summary.runningBatch !== null || blocker !== null || documents.length === 0
+    const pilotNotice = blocker?.message ?? (!hasFields ? 'Add at least one field before trying the template.' : undefined)
     return {
       key: `pilot:${input.revision.id ?? 'blocked'}`,
       title: next.label === REVISED_PILOT ? next.label : 'Try template on a few documents',
       question: `Check the results on a few before extracting all ${plural(documents.length, 'document')}?`,
       detail: [['Template', `${input.revision.number !== null ? `revision ${input.revision.number} · ` : ''}${plural(input.revision.fieldCount, 'field')}`]],
-      notice: blocker?.message,
+      notice: pilotNotice,
       error: project.error ?? undefined,
       picker: { documents, initial, limit: PILOT_BATCH_SELECTION_LIMIT },
       options: [
@@ -465,16 +509,26 @@ function projectStep(input: GuideInput): StepCard | null {
           : 'Every trial document is reviewed. '}Is this template good for batch extraction?`,
       notice: blocker?.message,
       options: [{ ...approve, label: 'Yes', tone: 'positive',
-        description: 'Approves it for the whole project; the batch is extracted and reviewed on the project page' },
+        description: projectWideExport
+          ? 'Approves it for the whole project; the batch is extracted and reviewed on the project page'
+          : 'Approves it for the whole project; run batch extraction on the remaining documents from the project page' },
       { action: 'more-documents', label: 'No, try it on more documents', tone: 'secondary' }, ...blockerOption(input, blocker), notYet],
     }
   }
   // After the approval the project page carries the work (ADR 0041): extracting the rest, reviewing it in the grid, and
   // exporting. The chat points there.
-  if (next.step === 'batch') return projectPageStep(project, `batch:${revisionId}`, `The template is approved. Extract ${
-    summary.pendingExtractionSourceDocumentCount > 0 ? `the ${plural(summary.pendingExtractionSourceDocumentCount, 'document')} left` : 'the documents'
-  }, review the results and export them on the project page.`)
-  if (next.step === 'review') return projectPageStep(project, `review:${revisionId}`, 'Review the batch results in the project page’s grid, then export them there.')
+  if (next.step === 'batch') return projectPageStep(project, `batch:${revisionId}`,
+    projectWideExport
+      ? `The template is approved. Extract ${
+          summary.pendingExtractionSourceDocumentCount > 0 ? `the ${plural(summary.pendingExtractionSourceDocumentCount, 'document')} left` : 'the documents'
+        }, review the results and export them on the project page.`
+      : `The template is approved. Open the project page to extract ${
+          summary.pendingExtractionSourceDocumentCount > 0 ? `the ${plural(summary.pendingExtractionSourceDocumentCount, 'document')} left` : 'the documents'
+        }.`)
+  if (next.step === 'review') return projectPageStep(project, `review:${revisionId}`,
+    projectWideExport
+      ? 'Review the batch results in the project page’s grid, then export them there.'
+      : 'Open each extracted document to review and export its results, or return to the project page.')
   return null
 }
 
@@ -506,18 +560,19 @@ function untried(project: ProjectGuideInput, revisionId: string | null): string[
 function moreDocumentsStep(input: GuideInput, project: ProjectGuideInput, revisionId: string | null): StepCard | null {
   if (project.moreDocuments !== 'adding' || project.batches === null) return null
   const blocker = input.blocker ?? null
-  const schemaReady = input.view === 'editing' && input.recordScope !== null && input.revision.id !== null
+  const schemaExecutable = input.view === 'editing' && input.recordScope !== null && input.revision.id !== null && input.revision.fieldCount > 0
   const left = untried(project, revisionId)
   const skip: StepOption = { action: 'skip-more', label: 'Back to the approval', tone: 'secondary' }
   const upload: StepOption[] = project.canUpload ? [{ action: 'upload', label: 'Upload documents', tone: left.length > 0 ? 'secondary' : 'positive',
     disabled: project.uploading, description: 'Add PDFs to this project' }] : []
   if (left.length > 0) {
-    const pilotDisabled = !schemaReady || project.busy || project.summary.runningBatch !== null || blocker !== null
+    const pilotDisabled = !schemaExecutable || project.busy || project.summary.runningBatch !== null || blocker !== null
+    const pilotNotice = blocker?.message ?? (input.revision.fieldCount === 0 ? 'Add at least one field before trying the template.' : undefined)
     return {
       key: `more-trial:${revisionId}`,
       title: 'Try template on more documents',
       question: 'Which documents should the template be tried on?',
-      notice: blocker?.message ?? (project.uploading ? 'Reading the new documents…' : undefined),
+      notice: pilotNotice ?? (project.uploading ? 'Reading the new documents…' : undefined),
       error: project.error ?? undefined,
       picker: { documents: project.documents.filter(({ id }) => left.includes(id)), initial: left.slice(0, PILOT_BATCH_SELECTION_LIMIT),
         limit: PILOT_BATCH_SELECTION_LIMIT },
@@ -615,12 +670,18 @@ function reviewStep(input: GuideInput, project: ProjectGuideInput, counts: (run:
 /** Generating, generating again, a proposal, or the Record Scope: the schema's own next step, if it has one. */
 function schemaStep(input: GuideInput): StepCard | null {
   if (input.view === 'generating')
-    return { key: 'generating', title: 'Template Suggestion', notice: 'Producing template from the document…', busy: true,
-      options: [{ action: 'stop-generation', label: 'Stop generating', tone: 'danger' }] }
+    return { key: 'generating', title: 'Template Suggestion',
+      notice: input.committingGeneration ? 'Saving the generated template…' : 'Producing template from the document…',
+      busy: true,
+      options: [{ action: 'stop-generation', label: 'Stop generating', tone: 'danger', disabled: Boolean(input.committingGeneration) }] }
   // A regeneration keeps the saved template in view while it runs: the chat offers its Stop all the same.
   if (input.view === 'editing' && input.generating)
-    return { key: 'generating', title: 'Template Suggestion', notice: 'Producing a new template from the document; the current one stays until it is ready…',
-      busy: true, options: [{ action: 'stop-generation', label: 'Stop generating', tone: 'danger' }] }
+    return { key: 'generating', title: 'Template Suggestion',
+      notice: input.committingGeneration
+        ? 'Saving the generated template…'
+        : 'Producing a new template from the document; the current one stays until it is ready…',
+      busy: true,
+      options: [{ action: 'stop-generation', label: 'Stop generating', tone: 'danger', disabled: Boolean(input.committingGeneration) }] }
   if (input.view === 'empty' || input.view === 'failed') {
     if (!input.canGenerate) return null
     // Article or Catalog first: it says what one record of the template is, so the suggestion is made for it.
@@ -646,15 +707,23 @@ function schemaStep(input: GuideInput): StepCard | null {
     }
   }
   if (input.proposal) {
-    const { added, removed, modified, unresolved, canApply, reruns } = input.proposal
-    const counts = [added && `+${added} added`, removed && `−${removed} removed`, modified && `~${modified} changed`].filter(Boolean).join(' · ')
+    const { added, removed, modified, unresolved, canApply, reruns, recordDescription } = input.proposal
+    const counts = [
+      recordDescription && 'record description updated',
+      added && `+${added} added`,
+      removed && `−${removed} removed`,
+      modified && `~${modified} changed`,
+    ].filter(Boolean).join(' · ')
     // A change for a request to change results is applied and run in one choice; the run still waits for it (ADR 0037).
     const run = reruns && input.run ? input.run : null
     return {
       key: 'proposal',
       title: 'Proposed template change',
       question: run ? 'Apply these changes and extract again?' : 'Apply these changes to the template?',
-      detail: [['Changes', counts || 'none']],
+      detail: [
+        ['Changes', counts || 'none'],
+        ...(recordDescription ? [['Record description', recordDescription.after] as const] : []),
+      ],
       notice: unresolved.length > 0 ? unresolved.join(' ') : undefined,
       options: [
         // While no run can start, applying alone leads.

@@ -125,6 +125,26 @@ impl Archive {
         Ok(path)
     }
 
+    fn consume_many(&self, ticket_ids: &[u64]) -> Result<Vec<PathBuf>, String> {
+        let mut guard = self.tickets.lock().unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut resolved = Vec::with_capacity(ticket_ids.len());
+        for &ticket in ticket_ids {
+            if !seen.insert(ticket) {
+                return Err("invalid_ticket".into());
+            }
+            let (born, path) = guard.files.get(&ticket).ok_or("invalid_ticket")?;
+            if born.elapsed() >= TTL || self.external_pdf(path).as_ref() != Some(path) {
+                return Err("invalid_ticket".into());
+            }
+            resolved.push(path.clone());
+        }
+        for &ticket in ticket_ids {
+            guard.files.remove(&ticket);
+        }
+        Ok(resolved)
+    }
+
     fn read_pdf(&self, path: &Path) -> io::Result<Vec<u8>> {
         const MAX: u64 = 100 * 1024 * 1024;
         if !fs::symlink_metadata(path)?.is_file()
@@ -193,31 +213,136 @@ fn forwarded(method: &str) -> bool {
             | "deleteWeights"
             | "setPreferences"
             | "markdown"
+            | "parsedDocument"
             | "review"
+            | "durableRead"
+            | "durablePage"
+            | "durableCommand"
+            | "durableSaveSelection"
+            | "durableAdoptSelection"
+            | "durableSaveCorrection"
+            | "durableSaveCellApproval"
+            | "durableFinalize"
+            | "durableHistory"
+            | "documentHistory"
+            | "valueHistory"
+            | "durableFeedback"
+            | "durableSetFeedbackIncluded"
+            | "comparePages"
+            | "listProjectExtractions"
+            | "openBatchExtraction"
+            | "estimateBatchExtraction"
+            | "compareBatchExtractions"
+            | "listProjectPins"
+            | "toggleProjectPin"
+            | "deleteSourceDocument"
+            | "listSourceIngestions"
+            | "retrySourceIngestion"
+            | "dismissSourceIngestion"
             | "keyring"
             | "addConnection"
             | "reauthorize"
-            | "conversation"
-            | "ask"
             | "assign"
             | "forget"
             | "probe"
+            | "listModels"
+            | "providerConfigLoad"
+            | "providerConfigProbe"
+            | "providerConfigApply"
+            | "claudeAuthStatus"
             | "createProject"
             | "renameProject"
             | "deleteProject"
             | "reprocess"
-            | "saveSchema"
-            | "approveSchema"
+            | "listExtractionSchemas"
+            | "listSchemaRevisions"
+            | "getSchemaRevision"
+            | "initializeSchemaRevision"
+            | "appendSchemaRevision"
+            | "renameExtractionSchema"
+            | "deleteExtractionSchema"
+            | "stabiliseSchemaRevision"
+            | "listProjectChat"
+            | "appendProjectChat"
+            | "updateProjectChatProposal"
+            | "removeProjectChatEntry"
+            | "clearProjectChat"
+            | "generateSchema"
+            | "schemaChat"
+            | "editSchema"
+            | "proposeCorrections"
+            | "previewSchemaImport"
+            | "cancelOperation"
             | "admit"
             | "control"
             | "resume"
+            | "resumeBatch"
             | "decide"
             | "finalize"
     )
 }
 
+const MAX_EXPORT_BYTES: usize = 100 * 1024 * 1024;
+
 fn export_bytes(data: &str) -> Result<Vec<u8>, String> {
-    STANDARD.decode(data).map_err(|_| "invalid_export".into())
+    let bytes = STANDARD.decode(data).map_err(|_| "invalid_export")?;
+    if bytes.len() > MAX_EXPORT_BYTES {
+        return Err("invalid_export".into());
+    }
+    Ok(bytes)
+}
+
+fn export_format(raw: &str) -> Result<&'static str, String> {
+    match raw {
+        "csv" => Ok("csv"),
+        "xlsx" => Ok("xlsx"),
+        "json" => Ok("json"),
+        _ => Err(INVALID.into()),
+    }
+}
+
+fn export_filename_hint(raw: Option<&str>, ext: &str) -> String {
+    let fallback = format!("FREE.{ext}");
+    let Some(name) = raw else {
+        return fallback;
+    };
+    let stem_or_name: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let trimmed = stem_or_name.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        return fallback;
+    }
+    let suffix = format!(".{ext}");
+    let without_ext = if trimmed.len() > suffix.len()
+        && trimmed.is_char_boundary(trimmed.len() - suffix.len())
+        && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+    {
+        &trimmed[..trimmed.len() - suffix.len()]
+    } else {
+        trimmed
+    };
+    let clean_stem: String = without_ext
+        .trim()
+        .trim_end_matches('.')
+        .chars()
+        .take(120)
+        .collect();
+    if clean_stem.is_empty() {
+        fallback
+    } else {
+        format!("{clean_stem}.{ext}")
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SaveExport {
+    format: String,
+    #[serde(default)]
+    filename: Option<String>,
+    data: String,
 }
 
 #[derive(Deserialize)]
@@ -228,6 +353,8 @@ struct Import {
     ticket: u64,
     #[serde(default)]
     ocr_model: Option<String>,
+    #[serde(default)]
+    layout: Option<String>,
 }
 
 impl Import {
@@ -240,13 +367,74 @@ impl Import {
         if let Some(model) = &self.ocr_model {
             payload["ocrModel"] = json!(model);
         }
+        if let Some(layout) = &self.layout {
+            payload["layout"] = json!(layout);
+        }
         payload
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct QueueIngestionFile {
+    ticket: u64,
+    #[serde(default)]
+    layout: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct QueueSourceIngestions {
+    project_id: String,
+    ocr: bool,
+    #[serde(default)]
+    ocr_model: Option<String>,
+    files: Vec<QueueIngestionFile>,
+}
+
+impl QueueSourceIngestions {
+    fn payload(&self, paths: &[PathBuf]) -> Value {
+        let items: Vec<Value> = self
+            .files
+            .iter()
+            .zip(paths.iter())
+            .map(|(file, path)| {
+                let mut item = json!({ "path": path });
+                if let Some(layout) = &file.layout {
+                    item["layout"] = json!(layout);
+                }
+                item
+            })
+            .collect();
+        let mut payload = json!({
+            "projectId": self.project_id,
+            "ocr": self.ocr,
+            "files": items,
+        });
+        if let Some(model) = &self.ocr_model {
+            payload["ocrModel"] = json!(model);
+        }
+        payload
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SaveSourcePdf {
+    project_id: String,
+    source_document_id: String,
+    #[serde(default)]
+    filename: Option<String>,
 }
 
 #[tauri::command]
 fn on_drop(archive: State<'_, Archive>, channel: Channel<Value>) {
     archive.tickets.lock().unwrap().drop_channel = Some(channel);
+}
+
+#[tauri::command]
+fn quit_flush_ack(app: AppHandle, id: String, ok: Option<bool>) {
+    window::ack_quit_flush(&app, &id, ok.unwrap_or(true));
 }
 
 #[tauri::command]
@@ -262,6 +450,33 @@ async fn pdf(
     Ok(Response::new(bytes))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn provider_config_apply_wants_remember(params: &Value) -> bool {
+    params
+        .get("keys")
+        .and_then(Value::as_array)
+        .is_some_and(|keys| {
+            keys.iter()
+                .any(|entry| entry.get("remember").and_then(Value::as_bool) == Some(true))
+        })
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn requires_persistent_linux_keyring(method: &str, params: &Value, empty: bool) -> bool {
+    (method == "keyring" && empty)
+        || (method == "addConnection" && params["remember"] == true)
+        || (method == "providerConfigApply" && provider_config_apply_wants_remember(params))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn apply_linux_keychain_availability(result: &mut Value, status: &str) {
+    if status != "available" {
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("keychainAvailable".into(), Value::Bool(false));
+        }
+    }
+}
+
 #[tauri::command]
 async fn api(
     app: AppHandle,
@@ -274,7 +489,7 @@ async fn api(
     let fields = params.as_object().ok_or(INVALID)?;
     let empty = fields.is_empty();
     #[cfg(target_os = "linux")]
-    if (method == "keyring" && empty) || (method == "addConnection" && params["remember"] == true) {
+    if requires_persistent_linux_keyring(&method, &params, empty) {
         let status = linux::availability().await;
         if status != "available" {
             return if method == "keyring" {
@@ -315,7 +530,7 @@ async fn api(
         }
         "archive" if empty => bridge.call("archive", params).await,
         "backup" | "restore" | "rollback" if empty => panel::manage(&app, &bridge, &method).await,
-        "choosePDF" if empty => {
+        "choosePDF" | "pickPdfs" if empty => {
             let paths = app
                 .dialog()
                 .file()
@@ -332,34 +547,102 @@ async fn api(
             let path = archive.consume(import.ticket)?;
             bridge.call("importPDF", import.payload(&path)).await
         }
-        "export" => {
-            let format = match params["format"].as_str() {
-                Some("csv") => "csv",
-                Some("xlsx") => "xlsx",
-                Some("json") => "json",
-                _ => return Err(INVALID.into()),
+        "queueSourceIngestions" => {
+            let req: QueueSourceIngestions = serde_json::from_value(params).map_err(|_| INVALID)?;
+            if req.files.is_empty() || req.files.len() > 50 {
+                return Err(INVALID.into());
+            }
+            let tickets: Vec<u64> = req.files.iter().map(|f| f.ticket).collect();
+            let paths = archive.consume_many(&tickets)?;
+            bridge
+                .call("queueSourceIngestions", req.payload(&paths))
+                .await
+        }
+        "saveSourcePdf" => {
+            let req: SaveSourcePdf = serde_json::from_value(params).map_err(|_| INVALID)?;
+            let info = bridge
+                .call(
+                    "sourcePdfInfo",
+                    json!({
+                        "projectId": req.project_id,
+                        "sourceDocumentId": req.source_document_id,
+                    }),
+                )
+                .await?;
+            let source_path = info["path"].as_str().ok_or("invalid_source")?;
+            let bytes = archive
+                .read_pdf(Path::new(source_path))
+                .map_err(|_| "invalid_source")?;
+            let hint = export_filename_hint(
+                req.filename.as_deref().or_else(|| info["name"].as_str()),
+                "pdf",
+            );
+            let Some(file) = app
+                .dialog()
+                .file()
+                .add_filter("PDF", &["pdf"])
+                .set_file_name(hint)
+                .blocking_save_file()
+            else {
+                return Ok(json!(false));
             };
+            let dest = file.into_path().map_err(|_| "save_failed")?;
+            archive
+                .save(&dest, "pdf", &bytes)
+                .map_err(|_| "save_failed")?;
+            Ok(json!(true))
+        }
+        "export" | "exportBatch" => {
+            let format = export_format(params["format"].as_str().ok_or(INVALID)?)?;
+            let filename =
+                export_filename_hint(params.get("filename").and_then(Value::as_str), format);
             let Some(file) = app
                 .dialog()
                 .file()
                 .add_filter(format.to_uppercase(), &[format])
-                .set_file_name(format!("FREE.{format}"))
+                .set_file_name(filename)
                 .blocking_save_file()
             else {
                 return Ok(json!(false));
             };
             let path = file.into_path().map_err(|_| "save_failed")?;
-            let data = bridge.call("export", params).await?;
+            let data = bridge.call(&method, params).await?;
             let bytes = export_bytes(data.as_str().ok_or("invalid_export")?)?;
             archive
                 .save(&path, format, &bytes)
                 .map_err(|_| "save_failed")?;
             Ok(json!(true))
         }
+        "saveExport" => {
+            let req: SaveExport = serde_json::from_value(params).map_err(|_| INVALID)?;
+            let format = export_format(&req.format)?;
+            let bytes = export_bytes(&req.data)?;
+            let filename = export_filename_hint(req.filename.as_deref(), format);
+            let Some(file) = app
+                .dialog()
+                .file()
+                .add_filter(format.to_uppercase(), &[format])
+                .set_file_name(filename)
+                .blocking_save_file()
+            else {
+                return Ok(json!(false));
+            };
+            let path = file.into_path().map_err(|_| "save_failed")?;
+            archive
+                .save(&path, format, &bytes)
+                .map_err(|_| "save_failed")?;
+            Ok(json!(true))
+        }
         name if forwarded(name) => {
-            let result = bridge.call(name, params).await?;
+            #[allow(unused_mut)]
+            let mut result = bridge.call(name, params).await?;
             if name == "state" {
                 window::status(&app, result["active"].as_bool().ok_or("invalid_status")?);
+            }
+            #[cfg(target_os = "linux")]
+            if name == "providerConfigLoad" && empty {
+                let status = linux::availability().await;
+                apply_linux_keychain_availability(&mut result, status);
             }
             Ok(result)
         }
@@ -661,7 +944,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![api, pdf, on_drop])
+        .invoke_handler(tauri::generate_handler![api, pdf, on_drop, quit_flush_ack])
         .setup(move |app| {
             let app_data = app.path().app_data_dir()?;
             let app_local_data = app.path().app_local_data_dir().ok();

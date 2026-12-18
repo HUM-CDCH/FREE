@@ -361,6 +361,9 @@ describe('AuthApplication model key handoff', () => {
           key: 'sk-test-load',
         },
       },
+      revisions: {
+        [connection.id]: expect.stringMatching(/^\d+:\d+:/),
+      },
     })
   })
 

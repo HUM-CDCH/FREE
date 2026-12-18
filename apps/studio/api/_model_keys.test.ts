@@ -227,4 +227,37 @@ describe('model key cache', () => {
     expect(await required).toBe(reason)
     expect(vi.getTimerCount()).toBe(0)
   })
+
+  it('P4R7-8: revision-fenced put and remove reject strictly older revisions while accepting newer or unversioned ones', () => {
+    const cache = createModelKeyCache()
+    const h = cache.handoff(ACCOUNT)
+    const REV_1 = '001766060000001:000000000000:a'
+    const REV_2 = '001766060000002:000000000000:b'
+    const REV_3 = '001766060000003:000000000000:c'
+
+    expect(h.put(ID, address, 'sk-replacement', REV_3)).toBe(true)
+    expect(cache.read(ACCOUNT, connection)).toBe('sk-replacement')
+
+    // Older removal (REV_2 < REV_3) is rejected and preserves the replacement key.
+    expect(h.remove(ID, REV_2)).toBe(false)
+    expect(cache.read(ACCOUNT, connection)).toBe('sk-replacement')
+
+    // Older put (REV_1 < REV_3) is rejected.
+    expect(h.put(ID, address, 'sk-stale', REV_1)).toBe(false)
+    expect(cache.read(ACCOUNT, connection)).toBe('sk-replacement')
+
+    // Equal revision removal (REV_3 === REV_3) wins over put (P4R8-6).
+    expect(h.remove(ID, REV_3)).toBe(true)
+    expect(cache.read(ACCOUNT, connection)).toBeNull()
+
+    // P4R8-6: Delayed equal-revision put (REV_3) AFTER removal at REV_3 is REJECTED (removal dominates)!
+    expect(h.put(ID, address, 'sk-resurrect-equal', REV_3)).toBe(false)
+    expect(cache.read(ACCOUNT, connection)).toBeNull()
+
+    // P4R8-8: A newer versioned key cannot be erased by an unversioned removal (`revision === undefined`).
+    const REV_4 = '001766060000004:000000000000:d'
+    expect(h.put(ID, address, 'sk-versioned-v4', REV_4)).toBe(true)
+    expect(h.remove(ID, undefined)).toBe(false)
+    expect(cache.read(ACCOUNT, connection)).toBe('sk-versioned-v4')
+  })
 })

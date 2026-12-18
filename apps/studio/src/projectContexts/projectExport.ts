@@ -1,7 +1,9 @@
 import type { ExportChoices, ExportFormat } from 'extraction-result-export'
 import type { BatchExtraction, LatestExtraction } from '../../shared/batchExtraction.contract'
+import { getDefaultBatchApi, type BatchApi } from '../batchApi'
+import type { DurableApi } from '../durableApi'
 import type { ProjectContextActivitySummary } from './transport'
-import { listProjectExtractions, projectLatest } from './batchExtractions'
+import { projectLatest } from './batchExtractions'
 
 type ExportableResult = Pick<LatestExtraction, 'extractionId' | 'sourceRepresentationRevisionId' | 'batchExtractionId' | 'review'>
 
@@ -34,25 +36,55 @@ export function exportableResults(project: ExportableProject): Map<string, Expor
   return results
 }
 
+export type ExportProjectResultsDeps = {
+  batchApi?: Pick<BatchApi, 'listProjectExtractions' | 'exportBatch'>
+  durableApi?: Pick<DurableApi, 'readHead' | 'readValues'>
+}
+
+export type ProjectExportOutcome = 'exported' | 'empty' | 'cancelled'
+
 /** Downloads every reviewed document's results as one table (ADR 0041, the project page's export): each its newest
  *  reviewed result on the Current Template Revision at its reviewed cut, named by its document and Batch Extraction.
- *  The project is read again first, so a result reviewed since the page's last read is the one exported. False when no
- *  document has a reviewed result. */
-export async function exportProjectResults(
+ *  The project is read again first, so a result reviewed since the page's last read is the one exported. Distinguishes
+ *  an empty review set (`'empty'`) from a cancelled native save dialog (`'cancelled'`). */
+export async function exportProjectResultsOutcome(
   projectContextId: string,
   project: { summary: Pick<ProjectContextActivitySummary, 'currentSchemaRevisionId'>; documents: readonly { id: string; name: string }[] },
   name: string,
   format: ExportFormat,
   choices: ExportChoices,
-): Promise<boolean> {
-  const read = await listProjectExtractions(projectContextId)
+  deps?: ExportProjectResultsDeps,
+): Promise<ProjectExportOutcome> {
+  const batchApi = deps?.batchApi ?? getDefaultBatchApi()
+  const read = await batchApi.listProjectExtractions(projectContextId)
   const results = exportableResults({ summary: project.summary, batches: read.batchExtractions, latest: projectLatest(read) })
   const members = project.documents.filter(({ id }) => results.has(id)).map(({ id, name: documentName }) => {
     const result = results.get(id)!
     return { extractionId: result.extractionId, sourceDocumentId: id, batchExtractionId: result.batchExtractionId ?? undefined,
       sourceDocumentName: documentName, sourceRevisionId: result.sourceRepresentationRevisionId, review: result.review ?? undefined }
   })
-  if (members.length === 0) return false
-  const { downloadDurableBatch } = await import('../durableExport')
-  return downloadDurableBatch({ batchExtractionId: '', name }, members, format, choices)
+  if (members.length === 0) return 'empty'
+  const outcome = await batchApi.exportBatch(
+    { batchExtractionId: '', name },
+    members,
+    format,
+    choices,
+    undefined,
+    deps?.durableApi,
+  )
+  if (outcome === 'cancelled') return 'cancelled'
+  return outcome ? 'exported' : 'empty'
+}
+
+/** Downloads every reviewed document's results as one table (ADR 0041, the project page's export).
+ *  Returns true when exported, false when no document has reviewed results or the save dialog was cancelled. */
+export async function exportProjectResults(
+  projectContextId: string,
+  project: { summary: Pick<ProjectContextActivitySummary, 'currentSchemaRevisionId'>; documents: readonly { id: string; name: string }[] },
+  name: string,
+  format: ExportFormat,
+  choices: ExportChoices,
+  deps?: ExportProjectResultsDeps,
+): Promise<boolean> {
+  return (await exportProjectResultsOutcome(projectContextId, project, name, format, choices, deps)) === 'exported'
 }

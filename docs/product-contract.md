@@ -19,15 +19,15 @@ acceleration on macOS arm64; Surya 2 and Granite Docling v2 2B run locally via
 `transformers` using pinned weights downloaded only on explicit confirmation).
 The Windows installer keeps Tauri 2's online WebView2 bootstrapper when WebView2
 is absent. Tauri locks its private archive and starts one TypeScript writer over
-inherited pipes. There is no HTTP listener for project data. The local writer
-uses SQLite with WAL and full synchronization. A committed turn binds the
-attempt, input selection, result version, values, evidence and coverage.
-Following an unclean exit the researcher must request resumption. A request
-with an unknown outcome requires confirmation before retry. A stopped extraction
-cannot be resumed.
+inherited pipes. There is no HTTP listener for project data. The local writer uses SQLite with WAL and full synchronization, persisting projects, source revisions, multi-template revisions (`extraction_schema` and `schema_revision`), project chat (`project_chat`), extractions, and review decisions locally. A committed turn binds the attempt, input selection, result version, values, evidence and coverage. Following an unclean exit the researcher must request resumption. A request with an unknown outcome requires confirmation before retry. A stopped extraction cannot be resumed.
 
 The desktop uses the same Article and Unified Catalog readers, schema and
-durable value contracts as the web service. Source files are copied locally.
+durable value contracts as the web service. New Desktop Article extractions use
+`source_spans` with `document_overflow: "batches"`, `batches_version: 2` and
+`row_blocks: "auto"`. Resume and edits that keep the reader preserve the original
+pins, including selections that omit `row_blocks` or both `row_blocks` and
+`batches_version`. Desktop counts tokens locally using an upper bound.
+Source files are copied locally.
 Layout and optional OCR run locally; local PDF model weights, optional CUDA,
 and the optional Codex runtime (`codex-app-server`) require explicit user
 confirmation and SHA-256 verification before installation or use. Local GPU and
@@ -54,10 +54,15 @@ a private local directory (`<app_local_data_dir>/codex/<version>-<sha12>/`)
 outside `archive/`, and publish atomically. Release builds verify installed
 Codex integrity against the compiled catalog (rejecting missing, altered, or
 extra files and symlinked paths), fail closed on any mismatch, and never fall
-back to a global `codex` binary on `PATH`. Installing Codex, signing in, saving
-a connection, and sending content to a remote provider are separate consents;
-explicit consent precedes every remote send, and only the selected provider may
-receive the approved inputs.
+back to a global `codex` binary on `PATH`. Explicit confirmation is
+required for binary and weight downloads (local PDF/OCR weights, optional CUDA,
+optional Codex CLI), Codex sign-in, saving and assigning a provider connection,
+and resuming an interrupted extraction with an unknown provider outcome
+(`unknown > 0`) or a changed/missing target. Once a provider connection is
+configured and assigned, explicit researcher-triggered chat, template
+generation/edit, result-correction, and extraction actions send directly to the
+assigned provider (matching the web UX), and only the assigned provider may
+receive those inputs.
 
 For Codex (`codex-cli`), researchers sign in from the app via a restricted OS
 browser launch (`openCodexLoginUrl`), strictly limited to official
@@ -75,10 +80,21 @@ credentials use the OS system keychain via Codex's native keychain store
 fallback; if the OS keychain is locked or unavailable, sign-in surfaces
 `keyring_unavailable`.
 
-API key connections (`openai` and `openai-compatible`) remain memory/session-only
-by default, with optional persistent OS keychain storage (`@napi-rs/keyring`)
-bound to the local profile, connection, provider, model, and endpoint. No
-credentials, session secrets, or auth URLs ever enter project data, backups,
+API keys for HTTP provider connections (`ollama`, `openai`, `anthropic`,
+`google`, `openai-compatible`, and `vllm`, including NuExtract on `vllm` for
+Schema Suggestion) remain memory/session-only by default, with optional
+persistent OS keychain storage (`@napi-rs/keyring`) bound to the local profile,
+connection, provider, and canonical endpoint (`v2` connection-scoped binding
+with an optional generation suffix for staged replacements and lazy re-keying
+from legacy `v1-model` entries on load). Official hosted
+providers (`openai`, `anthropic`, `google`) enforce their fixed official HTTPS
+hosts; custom gateways use `openai-compatible` or `vllm`. Claude Code
+(`claude-code`) uses the user's locally installed `claude` CLI and external
+authentication (`claude auth status`) with independent auth-epoch/account
+pinning, isolated empty working directories, strict environment allowlisting
+(never inheriting Anthropic API keys or base URLs), stdin-only prompts, no
+tools or session persistence, and hard failure on any tool or permission event.
+No credentials, session secrets, or auth URLs ever enter project data, backups,
 archives, history, SQLite, diagnostics, or exports. The desktop does not use
 OIDC, PostgreSQL or DBOS. It does not import, expose or synchronize web
 projects.
@@ -172,7 +188,12 @@ FREE's normative product and safety contract is:
    spellings in `location.alternatives`) and preserves its raw text and offsets.
    Unsupported dates remain ungrounded. Selections with `document_overflow: "batches"` split oversized
    document-metadata and record schemas separately at top-level field boundaries; new admissions pin
-   `document_overflow: "batches"` and, on `source_spans`, `batches_version: 2` and `row_blocks: "auto"` (cleared alongside `reading` on routes that do not support `source_batch`, while historical admissions without `row_blocks` retain their original pins and replay unchanged). All record groups read the same source and contribute to one root, keeping their evidence,
+   `document_overflow: "batches"` and, on `source_spans`, `batches_version: 2` and `row_blocks: "auto"`.
+   A route without `source_batch` support clears `reading` and `row_blocks` together, keeping the
+   batch version. For an otherwise eligible Article with derived record fields, the service keeps
+   both pins so it can abstain when the route cannot verify those fields. Historical selections
+   without `row_blocks` retain their original pins and replay unchanged.
+   All record groups read the same source and contribute to one root, keeping their evidence,
    reconciliation and verification rules. When an eligible non-derived `source_spans` Article has at least
    three nonblank pages, no bulk `@rows` list, an exact token counter (not an upper-bound framing budget), both role
    contexts at least 8,192 tokens (`2 * REPLY_TOKENS`), prompt/schema overhead at most half of the window's usable

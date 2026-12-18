@@ -1,10 +1,103 @@
 import { createContext, useContext } from 'react'
+import type { ExtractionSettings } from 'extraction/extraction-method'
+import type { ProviderKind } from '../../studio/shared/modelConfig.contract'
+import type { SourceCoverage } from '../../studio/shared/schemaSuggestionSource.contract'
 import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
-import type { Target } from '../src/connections.ts'
+import type { Role, Target } from '../src/connections.ts'
 import type { HardwareReport } from '../src/hardware.ts'
+import { sameCompatBaseUrl } from '../src/provider-url.ts'
 import type { JobSummary, WorkspaceState } from '../src/workspace.ts'
 
-export const providers = { 'codex-cli': 'Codex CLI', openai: 'OpenAI', 'openai-compatible': 'OpenAI compatible' }
+export const providers: Record<ProviderKind, string> = {
+  ollama: 'Ollama',
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  google: 'Google',
+  'codex-cli': 'Codex CLI',
+  'claude-code': 'Claude Code',
+  'openai-compatible': 'OpenAI compatible',
+  vllm: 'vLLM',
+}
+
+export type DesktopProject = Omit<WorkspaceState['projects'][number], 'createdAt' | 'pinned' | 'pinnedAt'> & {
+  createdAt?: string
+  pinned?: boolean
+  pinnedAt?: string | null
+}
+
+export type DesktopProjectSource = Omit<WorkspaceState['projectSources'][number], 'createdAt' | 'pageCount'> & {
+  documentId?: string
+  createdAt?: string
+  pageCount?: number | null
+}
+
+export type DesktopSource = Omit<WorkspaceState['sources'][number], 'createdAt' | 'pageCount'> & {
+  createdAt?: string
+  pageCount?: number | null
+}
+
+export type DesktopJobSummary = JobSummary & {
+  controlVersion?: number
+  reviewed?: boolean
+  extractionSchemaId?: string | null
+  schemaRevisionNumber?: number | null
+  schemaRecordScope?: 'document' | 'records' | null
+  schemaRecordDescription?: string | null
+  schemaName?: string | null
+}
+
+export type DesktopExtractionSchemaSummary = {
+  id: string
+  projectContextId: string
+  name: string
+  createdAt: string
+  latestRevisionId: string | null
+  latestRevisionNumber: number | null
+  latestOrigin: 'suggestion' | 'researcher-edit' | 'model-edit' | null
+  latestSummary: string | null
+  latestCreatedAt: string | null
+  latestRevisionCreatedAt?: string | null
+  latestRevisionOrdinal?: number | null
+  latestStabilisedAt: string | null
+  latestFieldCount: number
+  hasStabilisedRevision: boolean
+  extractionCount: number
+}
+
+export type DesktopSchemaRecord = Omit<WorkspaceState['schemas'][number], 'definition'> & {
+  definition?: unknown
+  extractionSchemaId?: string
+  revisionNumber?: number
+  origin?: 'suggestion' | 'researcher-edit' | 'model-edit'
+  summary?: string
+  createdAt?: string
+  stabilisedAt?: string | null
+  sourceCoverage?: SourceCoverage | null
+}
+
+/**
+ * Additive view of WorkspaceState carrying Wave 2 P1 fields (`projectSources[].documentId`,
+ * `extractionSchemas`, `effectiveRoles`, and v4 `schemas` metadata) while remaining 100%
+ * compatible with the base `WorkspaceState` type.
+ */
+export type DesktopWorkspaceState = Omit<
+  WorkspaceState,
+  'projects' | 'projectSources' | 'sources' | 'schemas' | 'jobs' | 'roles' | 'connectionRecords' | 'routes' | 'keyStates' | 'extractionSettings' | 'credentialGenerations'
+> & {
+  projects: DesktopProject[]
+  projectSources: DesktopProjectSource[]
+  sources: DesktopSource[]
+  schemas: DesktopSchemaRecord[]
+  jobs: DesktopJobSummary[]
+  roles: Partial<Record<Role | 'fields' | 'reasoning', Target | undefined>>
+  connectionRecords?: WorkspaceState['connectionRecords']
+  routes?: WorkspaceState['routes']
+  keyStates?: WorkspaceState['keyStates']
+  extractionSettings?: ExtractionSettings
+  extractionSchemas?: DesktopExtractionSchemaSummary[]
+  effectiveRoles?: Partial<Record<Role, string | null>>
+  credentialGenerations?: Record<string, number>
+}
 
 const errors: Record<string, string> = {
   download_busy: 'A download is in progress. Check PDF models.',
@@ -45,28 +138,70 @@ const errors: Record<string, string> = {
   provider_unavailable: 'The provider did not respond. Check the connection and try again.',
   incompatible_schema: 'The model could not return the required response format.',
   invalid_request: 'Check the entries and try again.',
+  secret_in_message: 'Remove the API key from your message before sending.',
   duplicate: 'Give each field a different name.',
   save_failed: 'Could not save your changes. Check the available disk space.',
   unknown_call: 'The last request may have been billed. Check before resuming.',
   review_changed: 'There are more recent decisions. Open the latest results.',
   invalid_schema: 'Check the field types, descriptions and names in the template.',
+  schema_too_large: 'This template exceeds the 4 MB size limit. Shorten long field descriptions or reduce the number of fields.',
+  request_too_large: 'This request exceeds the 16 MB size limit. Shorten the text and try again.',
+  missing_scope: 'Choose whether this template extracts one record per document or many records per document.',
   sample_required: 'Complete a trial with this template revision before approving it.',
   schema_unapproved: 'Review the trial results and approve this template first.',
+  schema_not_ready_to_stabilise: 'Complete and finalize a review on this template revision before approving it.',
+  revision_conflict: 'The template changed elsewhere. Reload the latest template and try again.',
+  stale_schema: 'This template has a newer revision. Reload the latest template before starting a run.',
+  extraction_schema_has_extractions: 'This template has extractions and cannot be deleted while those extractions exist.',
+  merge_input_too_large: 'The document is too large to combine into one template suggestion. Try a shorter document or fewer documents.',
+  model_output_truncated: 'The model response was cut off before finishing. Try a model with a larger output limit or simpler instructions.',
+  invalid_model_output: 'The model returned an unexpected response format. Try again or choose another model.',
+  schema_import_failed: 'Could not read this Excel workbook. Check that it is a valid .xlsx file without macros or encryption.',
+  unknown_operation: 'This operation is no longer running.',
   invalid_edit: 'This value does not match the field type.',
+  control_conflict: 'Another action changed this extraction. Reload and try again.',
+  config_conflict: 'Model configuration changed elsewhere. Close and reopen Configure models to review the latest settings before applying.',
+  selection_pending: 'Apply or discard staged input changes before resuming.',
+  selection_stale: 'The extraction inputs changed while confirming. Reload and try again.',
+  selection_invalid: 'Check the revised inputs and try again.',
+  parsed_document_unavailable: 'Structured source text is not available for this PDF yet.',
   unreviewed_values: 'Check the remaining values before finalizing.',
   extraction_not_drained: 'Wait for the extraction to finish saving.',
   terminal_extraction: 'This extraction has ended.',
   xlsx_cell_too_long: 'A value exceeds the XLSX cell limit. Export as CSV or JSON.',
-  export_failed: 'Choose a writable folder and the correct file extension.',
   service_unavailable: 'The local service is unavailable. Reopen FREE.',
   context_exceeded: 'The request exceeds the context size for this model.',
   reader_failed: 'Reading stopped. Check the PDF and resume from the last checkpoint.',
+  invalid_batch_selection: 'One or more selected documents or template revisions are no longer valid. Review the selection and try again.',
+  document_busy: 'This PDF has an active extraction or import in progress. Wait for it to finish or stop it first.',
+  unknown_batch: 'That batch extraction is no longer available.',
+  unknown_ingestion: 'That document import entry is no longer available.',
+  claude_not_installed: 'Claude Code CLI is not installed. Install Claude Code and run "claude auth login", or choose another provider.',
 }
-export const explain = (reason: unknown) => errors[reason instanceof Error ? reason.message : String(reason)] ?? 'Check the inputs and try again.'
+
+export function errorCodeOf(error: unknown): string {
+  return typeof error === 'string' ? error : error instanceof Error ? error.message : String(error)
+}
+
+export const explain = (reason: unknown) =>
+  errors[errorCodeOf(reason)] ?? 'Check the inputs and try again.'
+
+/** Explains known Desktop error codes while preserving already human-readable validation messages. */
+export function explainDesktopError(reason: unknown): string {
+  const code = errorCodeOf(reason)
+  if (Object.hasOwn(errors, code)) return errors[code]!
+  if (reason instanceof Error && reason.message && !/^[a-z0-9_]+$/.test(reason.message)) {
+    return reason.message
+  }
+  return 'Check the inputs and try again.'
+}
+
 export type Work = (label: string, operation: () => Promise<void | string>) => Promise<boolean>
+
 export const Session = createContext<{
-  data: WorkspaceState
+  data: DesktopWorkspaceState
   work: Work
+  refresh?: () => void
   busy: string
   error: string
   notice: string
@@ -76,6 +211,7 @@ export const Session = createContext<{
   hardwareLoading?: boolean
   refreshHardware?: () => Promise<void>
 }>(null!)
+
 export const useSession = () => useContext(Session)
 
 const states = {
@@ -112,18 +248,155 @@ export function isCodexRuntimeUsable(runtime: CodexRuntimeSnapshot | null | unde
   return runtime.state === 'verifying' && runtime.operation?.phase === 'verify' && !!runtime.installedVersion
 }
 
-export function isCodexTargetUnavailable(data: WorkspaceState, target: Target | undefined): boolean {
+export function isCodexTargetUnavailable(data: DesktopWorkspaceState, target: Target | undefined): boolean {
   return !!target && target.provider === 'codex-cli' && !isCodexRuntimeUsable(data.codexRuntime)
 }
 
-export function destination(data: WorkspaceState, role: keyof WorkspaceState['roles']) {
-  const target = data.roles[role]
+/**
+ * Resolves the effective target for a role following P1/P4 fallback rules:
+ * `schema → chat → fields/extract`, `chat → fields/extract`, `extract → fields/extract`.
+ * Prefers explicit role-specific `Target` objects in `data.roles` first so multiple models
+ * sharing the same connection ID never collide with `data.connections`'s single representative model;
+ * falls back to `effectiveRoles` lookup against `data.connections` only for legacy snapshots lacking
+ * route-specific target objects.
+ */
+export function effectiveRoleTarget(data: DesktopWorkspaceState, role: Role): Target | undefined {
+  const extractTarget = data.roles.fields ?? data.roles.extract
+  if (role === 'extract') {
+    if (extractTarget) return extractTarget
+  } else if (role === 'chat') {
+    const explicit = data.roles.chat ?? extractTarget
+    if (explicit) return explicit
+  } else if (role === 'schema') {
+    const explicit = data.roles.schema ?? data.roles.chat ?? extractTarget
+    if (explicit) return explicit
+  }
+  const effectiveId = data.effectiveRoles?.[role]
+  if (effectiveId) {
+    const matched = data.connections.find(t => t.id === effectiveId)
+    if (matched) return matched
+  }
+  return undefined
+}
+
+/** Describes the fallback target a role inherits when its own explicit assignment is cleared. */
+export function roleFallbackSource(
+  data: DesktopWorkspaceState,
+  role: Role,
+): { kind: 'chat' | 'extract' | 'none'; target?: Target } {
+  const extractTarget = data.roles.fields ?? data.roles.extract
+  if (role === 'schema') {
+    if (data.roles.chat) return { kind: 'chat', target: data.roles.chat }
+    if (extractTarget) return { kind: 'extract', target: extractTarget }
+    return { kind: 'none' }
+  }
+  if (role === 'chat') {
+    if (extractTarget) return { kind: 'extract', target: extractTarget }
+    return { kind: 'none' }
+  }
+  return { kind: 'none' }
+}
+
+/** Describes whether a role is explicitly assigned or inheriting from Chat / Extraction. */
+export function effectiveRoleSource(
+  data: DesktopWorkspaceState,
+  role: Role,
+): { kind: 'explicit' | 'chat' | 'extract' | 'none'; target?: Target } {
+  const explicit = data.roles[role]
+  if (explicit) return { kind: 'explicit', target: explicit }
+  const fallback = roleFallbackSource(data, role)
+  if (fallback.kind !== 'none') return fallback
+  if (role === 'schema' || role === 'chat') {
+    const effective = effectiveRoleTarget(data, role)
+    return effective ? { kind: 'extract', target: effective } : { kind: 'none' }
+  }
+  return { kind: 'none' }
+}
+
+/**
+ * Resolves the saved active assignment for a role matching backend `Connections.effective(role)`
+ * (excluding forgotten connections, without filtering on local Codex runtime availability or
+ * `sessionMissing`, so an unavailable Extraction provider never breaks unrelated HTTP chat/schema calls).
+ */
+export function assignedTarget(data: DesktopWorkspaceState, role: Role): Target | null {
+  const target = effectiveRoleTarget(data, role)
+  if (target && target.credential !== 'forgotten') return target
+  return null
+}
+
+/**
+ * Resolves the saved active assignment for `reasoning` matching backend `effectiveRouteTarget('reasoning')`
+ * (explicit `reasoning`, falling back to `fields` / `extract`, excluding forgotten connections).
+ */
+export function assignedReasoningTarget(data: DesktopWorkspaceState): Target | null {
+  const target = data.roles.reasoning ?? data.roles.fields ?? effectiveRoleTarget(data, 'extract')
+  if (target && target.credential !== 'forgotten') return target
+  return null
+}
+
+export function destination(data: DesktopWorkspaceState, role: Role) {
+  const target = role === 'extract'
+    ? (data.roles.fields ?? effectiveRoleTarget(data, 'extract'))
+    : effectiveRoleTarget(data, role)
   if (
     target &&
     target.credential !== 'forgotten' &&
     !data.sessionMissing.includes(target.id) &&
     !isCodexTargetUnavailable(data, target)
   ) return target
+}
+
+/**
+ * Resolves the active `reasoning` extraction destination (falling back to the `fields` / `extract`
+ * destination when `reasoning` is not assigned separately).
+ */
+export function reasoningDestination(data: DesktopWorkspaceState): Target | undefined {
+  const target = data.roles.reasoning ?? data.roles.fields ?? effectiveRoleTarget(data, 'extract')
+  if (
+    target &&
+    target.credential !== 'forgotten' &&
+    !data.sessionMissing.includes(target.id) &&
+    !isCodexTargetUnavailable(data, target)
+  ) return target
+}
+
+/**
+ * Resolves the extraction `fields` target and optional distinct `reasoning` target for dual-role
+ * admission, batch opening, and consent disclosure.
+ */
+export function extractDestinations(data: DesktopWorkspaceState): {
+  fields: Target | undefined
+  reasoning: Target | undefined
+} {
+  const fields = destination(data, 'extract')
+  const rawReasoning = reasoningDestination(data)
+  const reasoning = rawReasoning && (!fields || !sameTarget(fields, rawReasoning)) ? rawReasoning : undefined
+  return { fields, reasoning }
+}
+
+/**
+ * Reports whether an explicitly assigned distinct `reasoning` route is blocked by a missing
+ * session key or unavailable Codex runtime, so admission surfaces a clear reason instead of
+ * silently omitting `reasoningTarget`.
+ */
+export function blockedReasoningDestinationReason(
+  data: DesktopWorkspaceState,
+): 'codex' | 'session' | null {
+  const fields = data.roles.fields ?? data.roles.extract
+  const reasoning = data.roles.reasoning
+  if (!reasoning || reasoning.credential === 'forgotten') return null
+  if (fields && sameTarget(fields, reasoning)) return null
+  if (isCodexTargetUnavailable(data, reasoning)) return 'codex'
+  if (data.sessionMissing.includes(reasoning.id)) return 'session'
+  return null
+}
+
+/** Stable `document.id` for a project source entry (falls back gracefully before Wave 2 adds `documentId`). */
+export function projectSourceDocumentId(
+  source: DesktopProjectSource,
+  revisionToDocumentId?: ReadonlyMap<string, string>,
+): string {
+  return source.documentId ?? revisionToDocumentId?.get(source.id) ?? source.id
 }
 
 export function formatBytes(bytes: number): string {
@@ -134,6 +407,87 @@ export function formatBytes(bytes: number): string {
 
 export function sameTarget(current: Target | undefined, target: Target) {
   return !!current && current.id === target.id && current.provider === target.provider && current.model === target.model &&
-    current.baseUrl === target.baseUrl && current.credential === target.credential &&
+    sameCompatBaseUrl(target.provider, current.baseUrl, target.baseUrl) && current.credential === target.credential &&
     current.contextTokens === target.contextTokens && current.maxTokens === target.maxTokens
+}
+
+/**
+ * Selects strictly the active batch/pilot jobs matching `directory.ts`'s `runningBatch`
+ * (`intent === 'RUN'` and `state === 'running' | 'queued'`, NEVER `PAUSING` jobs whose
+ * intent is already `'PAUSE'`), scoped strictly to the leading active batch's `batchId`
+ * (or the single leading job for legacy rows lacking `batchId`).
+ */
+export function stoppableActiveBatchJobs(jobs: readonly DesktopJobSummary[]): DesktopJobSummary[] {
+  const active = jobs.filter(
+    j =>
+      (j.inputs.mode === 'batch' || j.inputs.mode === 'sample' || Boolean(j.inputs.batchId))
+      && jobControls(j).canStop
+      && j.intent === 'RUN'
+      && (j.state === 'running' || j.state === 'queued'),
+  )
+  if (active.length === 0) return []
+  const lead = active[0]!
+  if (lead.inputs.batchId) {
+    return active.filter(j => j.inputs.batchId === lead.inputs.batchId)
+  }
+  return [lead]
+}
+
+/**
+ * Stops every unfinished job in the active batch/pilot. If one member transitioned to a terminal
+ * state (`terminal_extraction`) between the last poll and Stop, ignores that error and continues
+ * stopping all remaining jobs; surfaces any genuine non-terminal error after attempting every job.
+ */
+export async function stopActiveBatchJobs(
+  jobs: readonly DesktopJobSummary[],
+  stopJob: (id: string) => Promise<unknown>,
+): Promise<void> {
+  const runningBatchJobs = stoppableActiveBatchJobs(jobs)
+  let firstError: unknown = null
+  let hasError = false
+  for (const batchJob of runningBatchJobs) {
+    try {
+      await stopJob(batchJob.id)
+    } catch (reason) {
+      if (errorCodeOf(reason) === 'terminal_extraction') continue
+      if (!hasError) {
+        hasError = true
+        firstError = reason
+      }
+    }
+  }
+  if (hasError) throw firstError
+}
+
+export type NamedConnectionRecord = { id: string; name?: string | null }
+
+/** Short stable 8-character identifier prefix for a connection ID (P4R8-11). */
+export function shortConnectionId(id: string | null | undefined): string {
+  const trimmed = id?.trim() ?? ''
+  if (!trimmed) return ''
+  return `#${trimmed.slice(0, 8)}`
+}
+
+/**
+ * Formats a connection's display identity from live `connectionRecords` (or optional `fallbackName`),
+ * appending a short stable connection ID (`#a1b2c3d4`) whenever multiple connections share a name
+ * or the connection is historical / missing from live `connectionRecords` (P4R8-11).
+ */
+export function formatConnectionIdentity(
+  connectionId: string | null | undefined,
+  connectionRecords?: readonly NamedConnectionRecord[] | null,
+  fallbackName?: string | null,
+): string {
+  const id = connectionId?.trim() ?? ''
+  const shortId = shortConnectionId(id)
+  const records = connectionRecords ?? []
+  const live = id ? records.find(record => record.id === id) : undefined
+  const liveName = live?.name?.trim() || ''
+  const name = liveName || fallbackName?.trim() || ''
+  if (!name) return shortId ? `Connection (${shortId})` : ''
+  const normalized = name.toLowerCase()
+  const duplicateName =
+    records.filter(record => (record.name?.trim().toLowerCase() ?? '') === normalized).length > 1
+  const historicalOrUnknown = Boolean(id && records.length > 0 && !live)
+  return (duplicateName || historicalOrUnknown) && shortId ? `${name} (${shortId})` : name
 }

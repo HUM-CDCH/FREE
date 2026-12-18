@@ -55,7 +55,15 @@ export class BatchRequestError extends Error {
   }
 }
 
+let batchHttpForbidden = false
+
+/** Prevents uninjected HTTP batch calls in Desktop builds (fail-closed guard). */
+export function setBatchHttpForbidden(forbidden: boolean): void {
+  batchHttpForbidden = forbidden
+}
+
 async function read(url: string, init?: RequestInit): Promise<unknown> {
+  if (batchHttpForbidden) throw new Error('desktop_http_forbidden')
   const response = await authenticatedFetch(url, init)
   const value: unknown = await response.json().catch(() => null)
   if (!response.ok) {

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
+import type { DurableStatus } from 'extraction/durable-contract'
 
 export type Inputs = {
   projectId: string
@@ -20,8 +21,62 @@ export type Job = {
   epoch: number
   version: number
   intent: 'RUN' | 'PAUSE' | 'STOP'
+  error: string | null
+  createdAt: string
+  controlVersion: number
+  pendingSelection: string | null
+  pendingResume: boolean
+  generation: number
 }
-type Value = { id: string; selectionId: string; [key: string]: unknown }
+export type SelectionRow = {
+  job: string
+  id: string
+  ordinal: number
+  createdAt: string
+  historicalSnapshot: number | null
+  reprocessValueIds: string[]
+  inputs: Inputs
+}
+export type CheckpointMeta = {
+  version: number
+  selection: string
+  attempt: string
+  seq: number
+  digest: string
+  createdAt: string
+}
+export type DurableCommandAction = 'pause' | 'resume' | 'stop' | 'retry' | 'editing' | 'discard'
+export type ResumeRollback = {
+  readonly previousSelectionId: string
+  readonly replacementSelectionId?: string
+  readonly clearedUnknownCallIds: readonly string[]
+  readonly restoredCleanFloor?: number
+}
+
+export type DurableCommandInput = {
+  id: string
+  expectedVersion: number
+  action: DurableCommandAction
+}
+export type DurableCommandResult = {
+  controlVersion: number
+  status: DurableStatus
+  pendingResume: boolean
+}
+type Value = { id: string; selectionId: string; lineage?: unknown; [key: string]: unknown }
+export type StoredAnswer = {
+  text: string
+  inputTokens: number
+  outputTokens: number
+  finish?: 'length'
+  promptDigest?: string
+  stage?: string
+  request?: {
+    examples: unknown[]
+    omissions: unknown[]
+    budget: unknown
+  }
+}
 export type Packet = {
   snapshot: {
     values: Value[]
@@ -29,9 +84,22 @@ export type Packet = {
     coverage: { processingComplete: boolean; openWriteErrors?: unknown[]; pendingListRanges?: unknown[]; [key: string]: unknown }
     [key: string]: unknown
   }
-  answers: Record<string, { text: string; inputTokens: number; outputTokens: number; finish?: 'length' }>
+  answers: Record<string, StoredAnswer>
 }
 type Hook = (point: 'admit' | 'snapshot' | 'commit') => void
+
+export function durableStatusOf(job: Pick<Job, 'state' | 'intent'>): DurableStatus {
+  if (job.intent === 'STOP') return job.state === 'stopped' ? 'STOPPED' : 'STOPPING'
+  if (job.state === 'complete') return 'COMPLETED'
+  if (job.state === 'failed') return 'FAILED'
+  if (job.state === 'stopped') return 'STOPPED'
+  if (job.intent === 'PAUSE') {
+    return job.state === 'paused' || job.state === 'interrupted' ? 'PAUSED' : 'PAUSING'
+  }
+  if (job.state === 'queued') return 'QUEUED'
+  if (job.state === 'running') return 'RUNNING'
+  return 'PAUSED'
+}
 
 export const schema = `
 CREATE TABLE IF NOT EXISTS job(
@@ -40,16 +108,26 @@ CREATE TABLE IF NOT EXISTS job(
   state TEXT NOT NULL CHECK(state IN ('queued','running','interrupted','paused','stopped','complete','failed')),
   intent TEXT NOT NULL CHECK(intent IN ('RUN','PAUSE','STOP')),
   attempt TEXT, epoch INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 0, error TEXT,
-  FOREIGN KEY(id,selection) REFERENCES selection(job,id) DEFERRABLE INITIALLY DEFERRED
+  createdAt TEXT NOT NULL,
+  controlVersion INTEGER NOT NULL DEFAULT 0,
+  pendingSelection TEXT,
+  pendingResume INTEGER NOT NULL DEFAULT 0 CHECK(pendingResume IN (0,1)),
+  generation INTEGER NOT NULL DEFAULT 1,
+  FOREIGN KEY(id,selection) REFERENCES selection(job,id) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY(id,pendingSelection) REFERENCES selection(job,id) DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS unfinished ON job(source) WHERE state NOT IN ('complete','stopped');
 CREATE TABLE IF NOT EXISTS selection(
-  job TEXT REFERENCES job(id) ON DELETE CASCADE, id TEXT, inputs TEXT NOT NULL CHECK(json_valid(inputs)),
-  PRIMARY KEY(job,id)
+  job TEXT REFERENCES job(id) ON DELETE CASCADE, id TEXT, ordinal INTEGER NOT NULL DEFAULT 1,
+  createdAt TEXT NOT NULL, historicalSnapshot INTEGER,
+  reprocessValueIds TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(reprocessValueIds)),
+  inputs TEXT NOT NULL CHECK(json_valid(inputs)),
+  PRIMARY KEY(job,id), UNIQUE(job,ordinal)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS checkpoint(
   job TEXT, version INTEGER, selection TEXT NOT NULL, attempt TEXT NOT NULL, seq INTEGER NOT NULL,
   digest TEXT NOT NULL, header TEXT NOT NULL, format INTEGER NOT NULL DEFAULT 1,
+  createdAt TEXT NOT NULL,
   PRIMARY KEY(job,version), UNIQUE(job,attempt,seq),
   FOREIGN KEY(job,selection) REFERENCES selection(job,id) ON DELETE CASCADE
 ) STRICT;
@@ -62,6 +140,12 @@ CREATE TABLE IF NOT EXISTS call(
   job TEXT REFERENCES job(id) ON DELETE CASCADE, id TEXT, attempt TEXT NOT NULL, answered INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(job,id)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS command(
+  id TEXT PRIMARY KEY, job TEXT NOT NULL REFERENCES job(id) ON DELETE CASCADE,
+  payload TEXT NOT NULL CHECK(json_valid(payload)),
+  response TEXT NOT NULL CHECK(json_valid(response))
+) STRICT;
+CREATE INDEX IF NOT EXISTS job_commands ON command(job);
 `
 
 function sorted(value: object) {
@@ -77,7 +161,8 @@ const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 
 export const fingerprint = (value: unknown) => hash(json(value))
 
-type Part = { body: string; value: unknown }
+export type Part = { body: string; value: unknown }
+export { json as canonicalJson, partition, place }
 
 // The digest covers the canonical JSON of the entire packet, including on replay.
 // Assemble its outer containers from their encoded children without encoding each value twice.
@@ -227,20 +312,77 @@ export class Queue {
         return this.get(String(admitted.id))
       }
       const id = randomUUID()
-      this.db.prepare(`INSERT INTO job(id,request,fingerprint,source,project,selection,priority,state,intent)
-        VALUES(?,?,?,?,?,?,?,'queued','RUN')`)
-        .run(id, request, fingerprint, inputs.sourceRevisionId, inputs.projectId, inputs.selectionId, priority)
-      this.db.prepare('INSERT INTO selection VALUES(?,?,?)').run(id, inputs.selectionId, body)
+      const now = new Date().toISOString()
+      this.db.prepare(`INSERT INTO job(id,request,fingerprint,source,project,selection,priority,state,intent,createdAt)
+        VALUES(?,?,?,?,?,?,?,'queued','RUN',?)`)
+        .run(id, request, fingerprint, inputs.sourceRevisionId, inputs.projectId, inputs.selectionId, priority, now)
+      this.db.prepare(`INSERT INTO selection(job,id,ordinal,createdAt,historicalSnapshot,reprocessValueIds,inputs)
+        VALUES(?,?,1,?,NULL,'[]',?)`).run(id, inputs.selectionId, now, body)
       this.hook?.('admit')
       return this.get(id)
     })
   }
 
   get(id: string): Job {
-    const row = this.db.prepare(`SELECT j.id,j.state,j.intent,j.attempt,j.epoch,j.version,s.inputs
+    const row = this.db.prepare(`SELECT j.id,j.state,j.intent,j.attempt,j.epoch,j.version,j.error,
+      j.createdAt,j.controlVersion,j.pendingSelection,j.pendingResume,j.generation,s.inputs
       FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection WHERE j.id=?`).get(id)
     if (!row) throw Error('Unknown extraction')
-    return { ...row, inputs: JSON.parse(String(row.inputs)) } as Job
+    return {
+      id: String(row.id),
+      state: String(row.state) as Job['state'],
+      intent: String(row.intent) as Job['intent'],
+      attempt: row.attempt == null ? null : String(row.attempt),
+      epoch: Number(row.epoch),
+      version: Number(row.version),
+      error: row.error == null ? null : String(row.error),
+      createdAt: String(row.createdAt),
+      controlVersion: Number(row.controlVersion),
+      pendingSelection: row.pendingSelection == null ? null : String(row.pendingSelection),
+      pendingResume: row.pendingResume === 1,
+      generation: Number(row.generation),
+      inputs: JSON.parse(String(row.inputs)),
+    }
+  }
+
+  selections(id: string): SelectionRow[] {
+    return this.db.prepare(`SELECT job,id,ordinal,createdAt,historicalSnapshot,reprocessValueIds,inputs
+      FROM selection WHERE job=? ORDER BY ordinal ASC`).all(id).map(row => ({
+      job: String(row.job),
+      id: String(row.id),
+      ordinal: Number(row.ordinal),
+      createdAt: String(row.createdAt),
+      historicalSnapshot: row.historicalSnapshot == null ? null : Number(row.historicalSnapshot),
+      reprocessValueIds: JSON.parse(String(row.reprocessValueIds)) as string[],
+      inputs: JSON.parse(String(row.inputs)) as Inputs,
+    }))
+  }
+
+  selection(id: string, selectionId: string): SelectionRow | undefined {
+    const row = this.db.prepare(`SELECT job,id,ordinal,createdAt,historicalSnapshot,reprocessValueIds,inputs
+      FROM selection WHERE job=? AND id=?`).get(id, selectionId)
+    if (!row) return undefined
+    return {
+      job: String(row.job),
+      id: String(row.id),
+      ordinal: Number(row.ordinal),
+      createdAt: String(row.createdAt),
+      historicalSnapshot: row.historicalSnapshot == null ? null : Number(row.historicalSnapshot),
+      reprocessValueIds: JSON.parse(String(row.reprocessValueIds)) as string[],
+      inputs: JSON.parse(String(row.inputs)) as Inputs,
+    }
+  }
+
+  checkpoints(id: string): CheckpointMeta[] {
+    return this.db.prepare(`SELECT version,selection,attempt,seq,digest,createdAt
+      FROM checkpoint WHERE job=? ORDER BY version ASC`).all(id).map(row => ({
+      version: Number(row.version),
+      selection: String(row.selection),
+      attempt: String(row.attempt),
+      seq: Number(row.seq),
+      digest: String(row.digest),
+      createdAt: String(row.createdAt),
+    }))
   }
 
   claim(): Job | undefined {
@@ -312,8 +454,9 @@ export class Queue {
       if (final && (intent !== 'RUN' || this.db.prepare('SELECT 1 FROM call WHERE job=? AND attempt=? AND answered=0')
         .get(job.id, job.attempt))) throw Error('Cannot complete while draining')
       const next = version + 1
-      this.db.prepare(`INSERT INTO checkpoint(job,version,selection,attempt,seq,digest,header) VALUES(?,?,?,?,?,?,?)`)
-        .run(job.id, next, job.inputs.selectionId, job.attempt, seq, digest, header)
+      const now = new Date().toISOString()
+      this.db.prepare(`INSERT INTO checkpoint(job,version,selection,attempt,seq,digest,header,createdAt) VALUES(?,?,?,?,?,?,?,?)`)
+        .run(job.id, next, job.inputs.selectionId, job.attempt, seq, digest, header, now)
       const close = this.db.prepare('UPDATE part SET until=? WHERE job=? AND path=? AND until IS NULL')
       const open = this.db.prepare('INSERT INTO part(job,path,first,body) VALUES(?,?,?,?)')
       for (const [key, { body }] of live) if (parts.get(key)?.body !== body) close.run(next, job.id, key)
@@ -332,47 +475,482 @@ export class Queue {
 
   command(id: string, intent: 'PAUSE' | 'STOP') {
     this.write(() => {
-      const change = this.db.prepare(`UPDATE job SET intent=?,state=CASE WHEN state='running' THEN state
-        WHEN ?='STOP' THEN 'stopped' ELSE 'paused' END
-        WHERE id=? AND state NOT IN ('complete','stopped') AND intent<>'STOP'`).run(intent, intent, id)
+      const change = this.db.prepare(`UPDATE job SET intent=?,
+        pendingResume=0,
+        pendingSelection=CASE WHEN ?='STOP' THEN NULL ELSE pendingSelection END,
+        controlVersion=controlVersion+1,
+        state=CASE WHEN state='running' THEN state
+          WHEN ?='STOP' THEN 'stopped' ELSE 'paused' END
+        WHERE id=? AND state NOT IN ('complete','stopped') AND intent<>'STOP'`).run(intent, intent, intent, id)
       if (!change.changes) throw Error('Terminal extraction')
+    })
+  }
+
+  durableCommand(
+    id: string,
+    cmd: DurableCommandInput,
+    options?: { clearUnknown?: boolean; hasUnknown?: () => boolean },
+  ): {
+    response: DurableCommandResult
+    replayed: boolean
+    signalWorker?: 'PAUSE' | 'STOP'
+    schedule: boolean
+    resumeRollback?: ResumeRollback
+  } {
+    return this.write(() => {
+      const payload = json(cmd)
+      const prior = this.db.prepare('SELECT job,payload,response FROM command WHERE id=?').get(cmd.id)
+      if (prior) {
+        if (String(prior.job) !== id || String(prior.payload) !== payload) {
+          throw Error('control_conflict')
+        }
+        return {
+          response: JSON.parse(String(prior.response)) as DurableCommandResult,
+          replayed: true,
+          schedule: false,
+        }
+      }
+      const head = this.get(id)
+      if (head.controlVersion !== cmd.expectedVersion) throw Error('control_conflict')
+      if (head.intent === 'STOP') throw Error('terminal_extraction')
+      if (head.state === 'complete' && (cmd.action === 'pause' || cmd.action === 'stop')) {
+        throw Error('control_conflict')
+      }
+      const idle = ['paused', 'interrupted', 'failed', 'complete'].includes(head.state)
+      let signalWorker: 'PAUSE' | 'STOP' | undefined
+      let schedule = false
+      let resumeRollback: ResumeRollback | undefined
+      if (cmd.action === 'resume' || cmd.action === 'retry') {
+        if (head.pendingSelection) throw Error('control_conflict')
+        if (head.state === 'complete') throw Error('control_conflict')
+        if (idle) {
+          if (options?.hasUnknown?.() && options.clearUnknown !== true) throw Error('unknown_call')
+          const clearedUnknownCallIds = options?.clearUnknown === true ? this.unknown(id) : []
+          if (options?.clearUnknown === true) {
+            this.db.prepare('UPDATE call SET answered=1 WHERE job=? AND answered=0').run(id)
+          }
+          this.db.prepare("UPDATE job SET state='queued',intent='RUN',error=NULL,pendingResume=0 WHERE id=?").run(id)
+          schedule = true
+          resumeRollback = {
+            previousSelectionId: head.inputs.selectionId,
+            clearedUnknownCallIds,
+          }
+        } else if (head.intent === 'PAUSE') {
+          this.db.prepare('UPDATE job SET pendingResume=1 WHERE id=?').run(id)
+        } else {
+          throw Error('control_conflict')
+        }
+      } else if (cmd.action === 'pause' || cmd.action === 'editing') {
+        const editing = cmd.action === 'editing'
+        this.db.prepare(`UPDATE job SET intent='PAUSE',pendingResume=0,
+          pendingSelection=CASE WHEN ? THEN coalesce(pendingSelection,selection) ELSE pendingSelection END,
+          state=CASE WHEN state='queued' THEN 'paused' ELSE state END
+          WHERE id=?`).run(editing ? 1 : 0, id)
+        if (head.state === 'running') signalWorker = 'PAUSE'
+      } else if (cmd.action === 'stop') {
+        this.db.prepare(`UPDATE job SET intent='STOP',pendingResume=0,pendingSelection=NULL,
+          state=CASE WHEN state='running' THEN state ELSE 'stopped' END
+          WHERE id=?`).run(id)
+        if (head.state === 'running') signalWorker = 'STOP'
+      } else {
+        // discard
+        this.db.prepare('UPDATE job SET pendingSelection=NULL,pendingResume=0 WHERE id=?').run(id)
+      }
+      this.db.prepare('UPDATE job SET controlVersion=controlVersion+1 WHERE id=?').run(id)
+      const next = this.get(id)
+      const response: DurableCommandResult = {
+        controlVersion: next.controlVersion,
+        status: durableStatusOf(next),
+        pendingResume: next.pendingResume,
+      }
+      this.db.prepare('INSERT INTO command(id,job,payload,response) VALUES(?,?,?,?)')
+        .run(cmd.id, id, payload, json(response))
+      return { response, replayed: false, signalWorker, schedule, ...(resumeRollback ? { resumeRollback } : {}) }
+    })
+  }
+
+  stageSelection(
+    id: string,
+    expectedVersion: number,
+    inputs: Inputs,
+  ): { selectionId: string; controlVersion: number; signalWorker?: 'PAUSE' } {
+    return this.write(() => {
+      const head = this.get(id)
+      if (head.controlVersion !== expectedVersion) throw Error('control_conflict')
+      if (head.intent === 'STOP') throw Error('terminal_extraction')
+      if (
+        inputs.sourceRevisionId !== head.inputs.sourceRevisionId ||
+        inputs.projectId !== head.inputs.projectId ||
+        inputs.strategy !== head.inputs.strategy ||
+        inputs.generation !== head.inputs.generation
+      ) {
+        throw Error('selection_invalid')
+      }
+      const nextOrd = Number(
+        this.db.prepare('SELECT coalesce(max(ordinal),0)+1 AS n FROM selection WHERE job=?').get(id)!.n,
+      )
+      const now = new Date().toISOString()
+      this.db.prepare(`INSERT INTO selection(job,id,ordinal,createdAt,historicalSnapshot,reprocessValueIds,inputs)
+        VALUES(?,?,?,?,NULL,'[]',?)`).run(id, inputs.selectionId, nextOrd, now, json(inputs))
+      this.db.prepare(`UPDATE job SET pendingSelection=?,intent='PAUSE',pendingResume=0,
+        state=CASE WHEN state='queued' THEN 'paused' ELSE state END,
+        controlVersion=controlVersion+1 WHERE id=?`).run(inputs.selectionId, id)
+      return {
+        selectionId: inputs.selectionId,
+        controlVersion: expectedVersion + 1,
+        ...(head.state === 'running' ? { signalWorker: 'PAUSE' as const } : {}),
+      }
+    })
+  }
+
+  /**
+   * P4R6-3: Returns the pre-restore checkpoint version floor recorded by backup/restore for a
+   * suspended restored job (`0` for ordinary non-restored jobs).
+   */
+  restoredCleanFloor(jobId: string): number {
+    try {
+      const hasPref = !!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get()
+      if (!hasPref) return 0
+      const row = this.db.prepare("SELECT value FROM preference WHERE key='restoredCleanFloor'").get() as
+        | { value?: string }
+        | undefined
+      if (!row || typeof row.value !== 'string') return 0
+      const parsed = JSON.parse(row.value) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 0
+      const val = (parsed as Record<string, unknown>)[jobId]
+      return typeof val === 'number' && Number.isSafeInteger(val) && val > 0 ? val : 0
+    } catch {
+      return 0
+    }
+  }
+
+  private restoreRestoredCleanFloorInTx(jobId: string, floor: number): void {
+    if (!Number.isSafeInteger(floor) || floor <= 0) return
+    try {
+      const hasPref = !!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get()
+      if (!hasPref) return
+      const existing: Record<string, number> = {}
+      const row = this.db.prepare("SELECT value FROM preference WHERE key='restoredCleanFloor'").get() as
+        | { value?: string }
+        | undefined
+      if (row && typeof row.value === 'string') {
+        try {
+          const parsed = JSON.parse(row.value) as unknown
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+              if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0) existing[k] = v
+            }
+          }
+        } catch { /* replace malformed map */ }
+      }
+      if ((existing[jobId] ?? 0) < floor) {
+        existing[jobId] = floor
+        this.db
+          .prepare("INSERT INTO preference(key, value) VALUES('restoredCleanFloor', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+          .run(JSON.stringify(existing))
+      }
+    } catch { /* ignore preference errors */ }
+  }
+
+  private clearRestoredCleanFloorInTx(jobId: string): void {
+    try {
+      const hasPref = !!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get()
+      if (!hasPref) return
+      const row = this.db.prepare("SELECT value FROM preference WHERE key='restoredCleanFloor'").get() as
+        | { value?: string }
+        | undefined
+      if (!row || typeof row.value !== 'string') return
+      const parsed = JSON.parse(row.value) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      const map = parsed as Record<string, unknown>
+      if (!(jobId in map)) return
+      delete map[jobId]
+      if (Object.keys(map).length === 0) {
+        this.db.prepare("DELETE FROM preference WHERE key='restoredCleanFloor'").run()
+      } else {
+        this.db
+          .prepare("UPDATE preference SET value=? WHERE key='restoredCleanFloor'")
+          .run(JSON.stringify(map))
+      }
+    } catch { /* ignore malformed preference */ }
+  }
+
+  adoptSelection(
+    id: string,
+    expectedVersion: number,
+    selectionId: string,
+    reprocessValueIds: readonly string[],
+  ): { selectionId: string; controlVersion: number } {
+    return this.write(() => {
+      const head = this.get(id)
+      if (head.controlVersion !== expectedVersion) throw Error('control_conflict')
+      if (
+        !['paused', 'interrupted', 'failed', 'complete'].includes(head.state) ||
+        head.intent === 'STOP' ||
+        head.pendingSelection !== selectionId ||
+        selectionId === head.inputs.selectionId
+      ) {
+        throw Error('control_conflict')
+      }
+      // P4R5-3: Enforce the cleanRestartAfterVersion boundary during adoption so Change inputs
+      // before the replacement provider produces a checkpoint can NEVER adopt or selectively
+      // reprocess snapshots produced by the previous provider.
+      const stagedRow = this.selection(id, selectionId)
+      const headFloor =
+        typeof head.inputs.cleanRestartAfterVersion === 'number' &&
+        Number.isSafeInteger(head.inputs.cleanRestartAfterVersion) &&
+        head.inputs.cleanRestartAfterVersion > 0
+          ? head.inputs.cleanRestartAfterVersion
+          : 0
+      const stagedFloor =
+        stagedRow &&
+        typeof stagedRow.inputs.cleanRestartAfterVersion === 'number' &&
+        Number.isSafeInteger(stagedRow.inputs.cleanRestartAfterVersion) &&
+        stagedRow.inputs.cleanRestartAfterVersion > 0
+          ? stagedRow.inputs.cleanRestartAfterVersion
+          : 0
+      const restoredFloor = this.restoredCleanFloor(id)
+      const cleanFloor = Math.max(headFloor, stagedFloor, restoredFloor)
+      const hasPostRestartSnapshot = head.version > cleanFloor
+      if (!hasPostRestartSnapshot && reprocessValueIds.length > 0) {
+        throw Error('selection_invalid')
+      }
+      const snapshot = hasPostRestartSnapshot ? this.latest(id, head.version)?.snapshot : undefined
+      const values = (snapshot?.values ?? []).filter(
+        value => !(Array.isArray(value.lineage) && value.lineage.includes('native-empty-reconciled')),
+      )
+      if (reprocessValueIds.some(v => !values.some(saved => saved.id === v))) {
+        throw Error('selection_invalid')
+      }
+      if (head.state === 'complete') {
+        const conflict = this.db.prepare(
+          "SELECT 1 FROM job WHERE source=? AND id<>? AND state NOT IN ('complete','stopped') LIMIT 1",
+        ).get(head.inputs.sourceRevisionId, id)
+        if (conflict) throw Error('control_conflict')
+      }
+      if (stagedRow && cleanFloor > stagedFloor) {
+        const nextInputs = { ...stagedRow.inputs, cleanRestartAfterVersion: cleanFloor } as typeof stagedRow.inputs
+        delete nextInputs.cleanRestart
+        this.db
+          .prepare('UPDATE selection SET inputs=? WHERE job=? AND id=?')
+          .run(json(nextInputs), id, selectionId)
+      }
+      if (restoredFloor > 0) {
+        this.clearRestoredCleanFloorInTx(id)
+      }
+      this.db.prepare('UPDATE selection SET historicalSnapshot=?,reprocessValueIds=? WHERE job=? AND id=?')
+        .run(hasPostRestartSnapshot ? head.version : null, JSON.stringify([...reprocessValueIds]), id, selectionId)
+      this.db.prepare(`UPDATE job SET selection=?,pendingSelection=NULL,generation=generation+1,
+        pendingResume=0,state='paused',intent='PAUSE',error=NULL,controlVersion=controlVersion+1
+        WHERE id=?`).run(selectionId, id)
+      return { selectionId, controlVersion: expectedVersion + 1 }
     })
   }
 
   finish(job: Job, error?: string) {
     this.write(() => {
-      const { intent } = this.active(job)
+      const { intent, pendingResume, pendingSelection } = this.active(job)
+      const hasUnknown = !!this.db.prepare('SELECT 1 FROM call WHERE job=? AND answered=0 LIMIT 1').get(job.id)
+      if (intent === 'PAUSE' && pendingResume && !pendingSelection && !hasUnknown && !error) {
+        this.db.prepare("UPDATE job SET state='queued',intent='RUN',attempt=NULL,error=NULL,pendingResume=0 WHERE id=?")
+          .run(job.id)
+        return
+      }
       const state = intent === 'STOP' ? 'stopped' : intent === 'PAUSE' ? 'paused' : 'failed'
-      this.db.prepare('UPDATE job SET state=?,attempt=NULL,error=? WHERE id=?')
+      this.db.prepare('UPDATE job SET state=?,attempt=NULL,error=?,pendingResume=0 WHERE id=?')
+        .run(state, error ?? (state === 'failed' ? 'unexpected_exit' : null), job.id)
+    })
+  }
+
+  /**
+   * P4R8-7: Atomically restores cleared unknown-outcome warnings, previous selection (removing an
+   * unused replacement / clean-restart selection), and `restoredCleanFloor` when worker preflight
+   * rejects a resumed job BEFORE launching any extraction worker or dispatching billable work.
+   */
+  finishWithPreflightRollback(job: Job, error: string | undefined, rollback: ResumeRollback) {
+    this.write(() => {
+      const { intent, pendingResume, pendingSelection } = this.active(job)
+      const currentVersion = Number(this.db.prepare('SELECT version FROM job WHERE id=?').get(job.id)?.version ?? -1)
+      if (currentVersion === job.version) {
+        if (rollback.clearedUnknownCallIds.length > 0) {
+          const restoreCall = this.db.prepare('UPDATE call SET answered=0 WHERE job=? AND id=?')
+          for (const callId of rollback.clearedUnknownCallIds) {
+            restoreCall.run(job.id, callId)
+          }
+        }
+        if (
+          rollback.replacementSelectionId &&
+          rollback.replacementSelectionId !== rollback.previousSelectionId &&
+          pendingSelection !== rollback.replacementSelectionId
+        ) {
+          const usedByCp = this.db
+            .prepare('SELECT 1 FROM checkpoint WHERE job=? AND selection=? LIMIT 1')
+            .get(job.id, rollback.replacementSelectionId)
+          if (!usedByCp) {
+            this.db
+              .prepare('UPDATE job SET selection=? WHERE id=? AND selection=?')
+              .run(rollback.previousSelectionId, job.id, rollback.replacementSelectionId)
+            this.db
+              .prepare('DELETE FROM selection WHERE job=? AND id=?')
+              .run(job.id, rollback.replacementSelectionId)
+          }
+        }
+        if (rollback.restoredCleanFloor && rollback.restoredCleanFloor > 0) {
+          this.restoreRestoredCleanFloorInTx(job.id, rollback.restoredCleanFloor)
+        }
+      }
+      const hasUnknown = !!this.db.prepare('SELECT 1 FROM call WHERE job=? AND answered=0 LIMIT 1').get(job.id)
+      if (intent === 'PAUSE' && pendingResume && !pendingSelection && !hasUnknown && !error) {
+        this.db.prepare("UPDATE job SET state='queued',intent='RUN',attempt=NULL,error=NULL,pendingResume=0 WHERE id=?")
+          .run(job.id)
+        return
+      }
+      const state = intent === 'STOP' ? 'stopped' : intent === 'PAUSE' ? 'paused' : 'failed'
+      this.db.prepare('UPDATE job SET state=?,attempt=NULL,error=?,pendingResume=0 WHERE id=?')
         .run(state, error ?? (state === 'failed' ? 'unexpected_exit' : null), job.id)
     })
   }
 
   recover() {
     this.write(() => this.db.exec(`
-      UPDATE job SET state='paused',intent='PAUSE' WHERE state='queued';
-      UPDATE job SET attempt=NULL WHERE state='complete' AND attempt IS NOT NULL;
-      UPDATE job SET attempt=NULL,state=CASE intent
+      UPDATE job SET state='paused',intent='PAUSE',pendingResume=0 WHERE state='queued';
+      UPDATE job SET attempt=NULL,pendingResume=0 WHERE state='complete' AND attempt IS NOT NULL;
+      UPDATE job SET attempt=NULL,pendingResume=0,state=CASE intent
         WHEN 'STOP' THEN 'stopped' WHEN 'PAUSE' THEN 'paused' ELSE 'interrupted' END WHERE state='running';
     `))
   }
 
-  resume(id: string, changed?: Inputs, clearUnknown = false) {
-    this.write(() => {
-      const { state, inputs } = this.get(id)
+  resume(
+    id: string,
+    changed?: Inputs,
+    clearUnknown = false,
+    opts?: {
+      expectedSelectionId?: string
+      expectedControlVersion?: number
+      cleanRestart?: boolean
+    },
+  ): ResumeRollback {
+    return this.write(() => {
+      const { state, version, inputs, pendingSelection, controlVersion } = this.get(id)
+      if (opts?.expectedControlVersion !== undefined && controlVersion !== opts.expectedControlVersion) {
+        throw Error('control_conflict')
+      }
+      if (opts?.expectedSelectionId !== undefined && inputs.selectionId !== opts.expectedSelectionId) {
+        throw Error('control_conflict')
+      }
       if (!['interrupted', 'paused', 'failed'].includes(state))
         throw Error('Cannot resume extraction')
+      if (pendingSelection)
+        throw Error('selection_pending')
+      const clearedUnknownCallIds = clearUnknown === true ? this.unknown(id) : []
+      let clearedRestoredFloor: number | undefined
+      let replacementSelectionId: string | undefined
       if (changed) {
         if (changed.sourceRevisionId !== inputs.sourceRevisionId || changed.projectId !== inputs.projectId ||
             changed.strategy !== inputs.strategy || changed.generation !== inputs.generation)
           throw Error('Incompatible selection')
-        this.db.prepare('INSERT INTO selection VALUES(?,?,?)').run(id, changed.selectionId, json(changed))
+        const nextOrd = Number(
+          this.db.prepare('SELECT coalesce(max(ordinal),0)+1 AS n FROM selection WHERE job=?').get(id)!.n,
+        )
+        const headFloor =
+          typeof inputs.cleanRestartAfterVersion === 'number' &&
+          Number.isSafeInteger(inputs.cleanRestartAfterVersion) &&
+          inputs.cleanRestartAfterVersion > 0
+            ? inputs.cleanRestartAfterVersion
+            : 0
+        const restoredFloor = this.restoredCleanFloor(id)
+        const changedFloor =
+          typeof changed.cleanRestartAfterVersion === 'number' &&
+          Number.isSafeInteger(changed.cleanRestartAfterVersion) &&
+          changed.cleanRestartAfterVersion > 0
+            ? changed.cleanRestartAfterVersion
+            : 0
+        const effectiveFloor = Math.max(headFloor, changedFloor, restoredFloor)
+        const persistedChanged =
+          effectiveFloor > changedFloor
+            ? ({ ...changed, cleanRestartAfterVersion: effectiveFloor } as typeof changed)
+            : changed
+        // P4R2-10 + P4R4-13 + P4R6-3 + P4R7-3: Preserve pending adoption metadata (historicalSnapshot
+        // & reprocessValueIds) across single-role target changes, EXCEPT when the researcher chose a
+        // clean replacement restart (`cleanRestart: true`) or a clean-restart floor covers the latest
+        // checkpoint (including restored jobs from both current and pre-preference older backups).
+        const isCleanBoundary = opts?.cleanRestart === true || (effectiveFloor > 0 && version <= effectiveFloor)
+        const prevSel = isCleanBoundary ? null : this.selection(id, inputs.selectionId)
+        const carryHistorical = prevSel && prevSel.historicalSnapshot !== null ? prevSel.historicalSnapshot : null
+        const carryReprocess = prevSel && prevSel.reprocessValueIds.length > 0 ? prevSel.reprocessValueIds : []
+        const now = new Date().toISOString()
+        this.db.prepare(`INSERT INTO selection(job,id,ordinal,createdAt,historicalSnapshot,reprocessValueIds,inputs)
+          VALUES(?,?,?,?,?,?,?)`).run(
+          id,
+          persistedChanged.selectionId,
+          nextOrd,
+          now,
+          carryHistorical,
+          JSON.stringify(carryReprocess),
+          json(persistedChanged),
+        )
+        replacementSelectionId = persistedChanged.selectionId
+        if (restoredFloor > 0) {
+          clearedRestoredFloor = restoredFloor
+          this.clearRestoredCleanFloorInTx(id)
+        }
       }
       if (clearUnknown === true)
         this.db.prepare('UPDATE call SET answered=1 WHERE job=? AND answered=0').run(id)
-      this.db.prepare("UPDATE job SET state='queued',intent='RUN',error=NULL,selection=? WHERE id=?")
+      this.db.prepare(`UPDATE job SET state='queued',intent='RUN',error=NULL,pendingResume=0,
+        selection=?,controlVersion=controlVersion+1 WHERE id=?`)
         .run(changed?.selectionId ?? inputs.selectionId, id)
+      return {
+        previousSelectionId: inputs.selectionId,
+        ...(replacementSelectionId ? { replacementSelectionId } : {}),
+        clearedUnknownCallIds,
+        ...(clearedRestoredFloor ? { restoredCleanFloor: clearedRestoredFloor } : {}),
+      }
     })
+  }
+
+  /**
+   * Merge committed non-truncated answers across prior selections up to `upToVersion` (newest answer per key wins).
+   * When `afterVersion` is specified, includes ONLY checkpoints committed strictly after `afterVersion`
+   * (used by P4R3-12 to separate post-adoption answers from pre-adoption excluded answers).
+   */
+  allPriorAnswers(
+    id: string,
+    upToVersion: number,
+    excludeSelection?: string,
+    afterVersion?: number,
+  ): Packet['answers'] {
+    if (upToVersion <= 0) return {}
+    if (afterVersion !== undefined && upToVersion <= afterVersion) return {}
+    const minVer = afterVersion ?? 0
+    const rows = excludeSelection
+      ? this.db
+          .prepare(
+            `SELECT max(version) AS ver FROM checkpoint
+             WHERE job=? AND version>? AND version<=? AND selection<>?
+             GROUP BY selection
+             ORDER BY ver ASC`,
+          )
+          .all(id, minVer, upToVersion, excludeSelection)
+      : this.db
+          .prepare(
+            `SELECT max(version) AS ver FROM checkpoint
+             WHERE job=? AND version>? AND version<=?
+             GROUP BY selection
+             ORDER BY ver ASC`,
+          )
+          .all(id, minVer, upToVersion)
+    const merged: Packet['answers'] = Object.create(null)
+    for (const row of rows) {
+      const packet = this.latest(id, Number(row.ver))
+      if (!packet) continue
+      for (const [key, answer] of Object.entries(packet.answers)) {
+        // Never reuse unrecovered truncated (`finish: 'length'`) replies across selections (#5).
+        if (answer?.finish === 'length') continue
+        merged[key] = answer
+      }
+    }
+    return merged
   }
 
   calling(job: Job, callId: string) {
