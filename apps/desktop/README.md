@@ -129,7 +129,10 @@ Open any PDF to work in the same docked right rail as the web Studio:
 - **Docked chat (`RailChat`)** stays accessible across Chat, Template, and
   Results views for document Q&A, guided workflow steps, conversational template
   edits with diff review, and chat-proposed result corrections applied directly
-  to the active review snapshot (all cancellable mid-flight).
+  to the active review snapshot. Model turns (Q&A, template edits, and
+  correction proposal generation) are cancellable mid-flight; once you apply a
+  proposed correction batch, saving completes for the accepted values with
+  **Discard** disabled until the save finishes.
 - **Single-document and pilot extraction before approval**: run single-document
   or pilot (up to 5 documents) extractions before template approval. Complete
   and **Finalize review** on an extraction using that template revision to

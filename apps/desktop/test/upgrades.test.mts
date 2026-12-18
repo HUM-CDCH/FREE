@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { Queue, verifyCheckpoints } from '../src/queue.ts'
-import { Connections, ddl as connectionsDdl } from '../src/connections.ts'
+import { Connections, connectionKeyringAccount, ddl as connectionsDdl } from '../src/connections.ts'
 import { DefinitionStore } from '../src/definition.ts'
 import { directory } from '../src/directory.ts'
 import { Engine } from '../src/engine.ts'
@@ -1605,4 +1605,202 @@ test('Round 16 scrubbing preserves website+email project_chat rows (#4), isolate
   } finally {
     restoredDb.close()
   }
+})
+
+test('Round 17 scrubbing catches RFC 3986 parens/apostrophes (#2), explicit-port auth.openai.com with remembered keychain cleanup (#5, #6), and scoped snapshot.records when optional sibling is omitted (#7)', async (t) => {
+  let live: ReturnType<typeof access> | undefined
+  t.after(() => live?.close())
+  const legacy = legacyFixture(t, 3)
+  const { db, q, file, root, parse } = legacy
+  const parent = dirname(root)
+
+  const parenCred = 'https://reader:p(ass)@example.org/file'
+  const apostropheCred = "https://O'Neil:example@example.org/doc"
+  const colUrl = 'https://alice:secret@example.org'
+  const baseTag = createHash('sha256').update('free-redacted-field-name:' + colUrl).digest('hex').slice(0, 8)
+  const unsuffixedName = `Redacted field ${baseTag}`
+  const suffixedName = `${unsuffixedName} 2`
+  const portAuthUrl = 'https://auth.openai.com:8443/v1'
+
+  db.exec(reviewsDdl)
+  db.exec(connectionsDdl)
+  const p = legacy.createProject(`Refs ${parenCred} and ${apostropheCred}`)
+  const s1 = await legacy.importPDF(p.id, file)
+
+  // #7: Nested object `second` has BOTH `colUrl` and `unsuffixedName` in schema,
+  //     but `unsuffixedName` is OMITTED from the actual extraction result (`modelValue` AND `snapshot.records[0]`)!
+  const wrapperField = {
+    id: 'obj-wrapper',
+    name: 'wrapper',
+    type: 'object' as const,
+    children: [
+      {
+        id: 'obj-second',
+        name: 'second',
+        type: 'object' as const,
+        children: [
+          { id: 'col-tainted', name: colUrl, type: 'string' as const },
+          { id: 'col-optional-legit', name: unsuffixedName, type: 'string' as const },
+        ],
+      },
+    ],
+  }
+  const nestedDef = {
+    recordScope: 'document' as const,
+    recordDescription: 'Record with omitted optional sibling',
+    schemaNodes: [wrapperField],
+  }
+  const savedRev = legacy.saveLegacySchema(p.id, nestedDef, 1)
+
+  // #5 & #6: Remembered legacy connection on explicit-port `https://auth.openai.com:8443/v1`!
+  const legacyRememberedTarget = {
+    id: randomUUID(),
+    provider: 'openai-compatible' as const,
+    model: 'legacy-port-model',
+    baseUrl: portAuthUrl,
+    contextTokens: 32_768,
+    maxTokens: 4_096,
+    credential: 'remembered' as const,
+  }
+  const expectedKeyringAcct = connectionKeyringAccount(root, legacyRememberedTarget)
+  const mockKeyring = new Map<string, string>([[expectedKeyringAcct, 'sk-orphaned-remembered-secret']])
+  db.prepare('INSERT INTO connection VALUES(?,?,?,?)').run(root, legacyRememberedTarget.id, JSON.stringify(legacyRememberedTarget), 'active')
+  db.prepare('INSERT INTO assignment VALUES(?,?,?)').run(root, 'extract', legacyRememberedTarget.id)
+
+  const run = reading('article')
+  const selectionId = randomUUID()
+  const inputs = {
+    ...run.inputs,
+    projectId: p.id,
+    sourceRevisionId: s1.id,
+    documentId: s1.documentId,
+    sourceName: s1.name,
+    sourceSha256: s1.sha256,
+    sourceDigest: s1.digest,
+    generation: s1.generation,
+    incompletePages: [],
+    schemaRevisionId: savedRev.id,
+    schema: nestedDef,
+    selectionId,
+    target: legacyRememberedTarget,
+    model: legacyRememberedTarget.model,
+    strategy: 'ARTICLE',
+    mode: 'single',
+  }
+  const job = q.admit(randomUUID(), inputs)
+  const claimed = q.claim()!
+  const baseVal = run.snapshot.values[0]
+  const omittedSiblingModelValue = { second: { [colUrl]: 'Only Tainted Present' } }
+  const wrapperVal = {
+    ...baseVal,
+    id: 'val-omitted-sibling',
+    path: ['records', 0, 'wrapper'],
+    selectionId,
+    schemaRevisionId: savedRev.id,
+    fieldId: wrapperField.id,
+    node: wrapperField,
+    modelValue: omittedSiblingModelValue,
+    evidence: [],
+  }
+  q.publish(
+    claimed,
+    1,
+    {
+      snapshot: {
+        ...run.snapshot,
+        records: [{ wrapper: omittedSiblingModelValue }],
+        coverage: { ...run.snapshot.coverage, sourceGeneration: s1.generation, processingComplete: true },
+        values: [wrapperVal],
+      },
+      answers: {},
+    },
+    true,
+  )
+  db.close()
+
+  // Open via vault.access (triggers v3→v4 migration + returns scrubbedKeyringAccounts to open callback!).
+  let migratedQ!: Queue
+  let migratedReviews!: Reviews
+  let cleanupPromise: Promise<void> = Promise.resolve()
+  let receivedScrubbedAccounts: string[] = []
+  const app = access(root, (openedDb, profile, scrubbedAccounts) => {
+    receivedScrubbedAccounts = scrubbedAccounts
+    migratedQ = new Queue(openedDb)
+    migratedReviews = new Reviews(migratedQ)
+    const lib = new Library(migratedQ, profile, parse)
+    const conns = new Connections(migratedQ, profile, async (_svc, account) => ({
+      async getPassword() { return mockKeyring.get(account) ?? null },
+      async setPassword(v: string) { mockKeyring.set(account, v) },
+      async deleteCredential() { return mockKeyring.delete(account) },
+    }))
+    cleanupPromise = conns.deleteKeyringAccounts(scrubbedAccounts)
+    const eng = new Engine(migratedQ, lib, async () => { throw Error('unused') })
+    const ws = new Workspace(migratedQ, lib, conns, eng, migratedReviews, async () => {}, render, async () => ({ ready: true }))
+    return (method, params) => (method === 'prepareExit' ? Promise.resolve(false) : ws.call(method, params))
+  })
+  live = app
+  await cleanupPromise
+  assert.equal((await app.call('archive', {})).recovery, false)
+
+  // #6: Remembered keychain entry for https://auth.openai.com:8443/v1 MUST be deleted on migration!
+  assert.deepEqual(receivedScrubbedAccounts, [expectedKeyringAcct])
+  assert.equal(mockKeyring.has(expectedKeyringAcct), false, 'remembered OS keychain entry MUST NOT be orphaned after scrubbing (#6)')
+
+  // #5: Workspace.state() loads cleanly (no invalid_connection!), with redacted inert baseUrl!
+  const state = await app.call('state', { projectId: p.id }) as any
+  assert.equal(state.connections.length, 0, 'scrubbed auth.openai.com:8443 connection marked forgotten and hidden from list')
+  assert.equal(state.jobs[0].inputs.target.baseUrl, 'https://redacted.invalid')
+
+  // #2: Project name scrubbed of paren & apostrophe credential URLs.
+  assert.equal(state.projects[0].name.includes('p(ass)'), false)
+  assert.equal(state.projects[0].name.includes("O'Neil"), false)
+
+  // #7: BOTH value.modelValue AND snapshot.records[0].wrapper MUST use the exact same suffixed key even though optional sibling was omitted!
+  const page = migratedReviews.read(job.id, 1)
+  const latestPacket = migratedQ.latest(job.id, 1)!
+  assert.deepEqual(page.values[0]!.modelValue, { second: { [suffixedName]: 'Only Tainted Present' } })
+  assert.deepEqual(
+    latestPacket.snapshot.records[0],
+    { wrapper: { second: { [suffixedName]: 'Only Tainted Present' } } },
+    'snapshot.records[0] MUST match modelValue using scoped suffixed key (#7)',
+  )
+
+  app.close()
+  live = undefined
+  const activeBytes = readFileSync(join(root, 'archive.sqlite'))
+  for (const leak of ['p(ass)', "O'Neil", 'alice:secret', 'auth.openai.com']) {
+    assert.equal(activeBytes.includes(leak), false, `active archive must not retain ${leak}`)
+  }
+
+  // Also test already-v4 archive repair (#5, #6): directly inject a legacy v4 auth.openai.com:8443 connection & reopen via vault.access!
+  const v4LegacyTarget = { ...legacyRememberedTarget, id: randomUUID() }
+  const v4Acct = connectionKeyringAccount(root, v4LegacyTarget)
+  mockKeyring.set(v4Acct, 'sk-v4-orphaned-secret')
+  const rawDb = new DatabaseSync(join(root, 'archive.sqlite'))
+  rawDb.prepare('INSERT INTO connection VALUES(?,?,?,?)').run(root, v4LegacyTarget.id, JSON.stringify(v4LegacyTarget), 'active')
+  rawDb.close()
+
+  let v4Cleanup: Promise<void> = Promise.resolve()
+  let v4Scrubbed: string[] = []
+  const app2 = access(root, (openedDb, profile, scrubbedAccounts) => {
+    v4Scrubbed = scrubbedAccounts
+    const q2 = new Queue(openedDb)
+    const lib2 = new Library(q2, profile, parse)
+    const conns2 = new Connections(q2, profile, async (_svc, account) => ({
+      async getPassword() { return mockKeyring.get(account) ?? null },
+      async setPassword(v: string) { mockKeyring.set(account, v) },
+      async deleteCredential() { return mockKeyring.delete(account) },
+    }))
+    v4Cleanup = conns2.deleteKeyringAccounts(scrubbedAccounts)
+    const ws2 = new Workspace(q2, lib2, conns2, new Engine(q2, lib2, async () => { throw Error('unused') }), new Reviews(q2), async () => {}, render, async () => ({ ready: true }))
+    return (method, params) => (method === 'prepareExit' ? Promise.resolve(false) : ws2.call(method, params))
+  })
+  live = app2
+  await v4Cleanup
+  assert.deepEqual(v4Scrubbed, [v4Acct])
+  assert.equal(mockKeyring.has(v4Acct), false, 'already-v4 archive repair MUST also clean up remembered keychain entry (#5, #6)')
+  const state2 = await app2.call('state', { projectId: p.id }) as any
+  assert.equal(state2.connections.length, 0)
+  app2.close()
+  live = undefined
 })

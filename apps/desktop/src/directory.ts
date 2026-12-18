@@ -100,8 +100,7 @@ export function directory(db: DatabaseSync) {
     current: string
     seen: boolean
     extracted: boolean
-    newestCompleteSource: string | null
-    newestCompleteSchemaId: string | null
+    newestByTemplate: Map<string, { source: string; schemaId: string; complete: boolean }>
   }>()
   const projectSources = db.prepare(`
     SELECT d.projectId,d.name,d.id AS documentId,s.id
@@ -114,7 +113,7 @@ export function directory(db: DatabaseSync) {
     entry.docIds.push(documentId)
     documents.set(documentId, {
       current: id, seen: false, extracted: false,
-      newestCompleteSource: null, newestCompleteSchemaId: null,
+      newestByTemplate: new Map(),
     })
     return { projectId, documentId, id, name: displayName(String(row.name)) }
   })
@@ -126,13 +125,16 @@ export function directory(db: DatabaseSync) {
         >= coalesce((SELECT max(revision) FROM correction WHERE job=j.id AND version<=j.version),0) END AS reviewed`
     : '0 AS reviewed'
 
-  // The newest request determines what is pending. The newest completed request can be older.
+  // The newest request per template determines what is pending for that template.
   const jobs = db.prepare(`
     SELECT j.id,j.project,j.source,j.state,j.intent,j.version,r.documentId,
       s.inputs->>'mode' AS mode,s.inputs->>'schemaRevisionId' AS schemaId,s.inputs->>'batchId' AS batchId,
+      sr.extractionSchemaId AS extractionSchemaId,
       ${reviewedExpr}
     FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection
-    LEFT JOIN source_revision r ON r.id=j.source ORDER BY j.rowid DESC`)
+    LEFT JOIN source_revision r ON r.id=j.source
+    LEFT JOIN schema_revision sr ON sr.id=s.inputs->>'schemaRevisionId'
+    ORDER BY j.rowid DESC`)
   for (const job of jobs.iterate()) {
     const entry = index.get(String(job.project))
     if (!entry) continue
@@ -169,10 +171,14 @@ export function directory(db: DatabaseSync) {
     if (!doc.seen) {
       doc.seen = true
       if (job.source !== doc.current) summary.staleSourceDocumentCount++
-      if (complete && job.schemaId !== null) {
-        doc.newestCompleteSource = String(job.source)
-        doc.newestCompleteSchemaId = String(job.schemaId)
-      }
+    }
+    const templateId = job.extractionSchemaId != null ? String(job.extractionSchemaId) : null
+    if (templateId && job.schemaId !== null && !doc.newestByTemplate.has(templateId)) {
+      doc.newestByTemplate.set(templateId, {
+        source: String(job.source),
+        schemaId: String(job.schemaId),
+        complete,
+      })
     }
     if (!complete) continue
     if (!doc.extracted) {
@@ -182,13 +188,16 @@ export function directory(db: DatabaseSync) {
     }
   }
 
-  const pendingFor = (docIds: readonly string[], schemaId: string | null) => {
+  const pendingFor = (docIds: readonly string[], extractionSchemaId: string | null, schemaId: string | null) => {
     let pending = 0
     for (const documentId of docIds) {
       const doc = documents.get(documentId)!
+      const latestForTemplate = extractionSchemaId ? doc.newestByTemplate.get(extractionSchemaId) : undefined
       const doneForSchema = schemaId !== null
-        && doc.newestCompleteSource === doc.current
-        && doc.newestCompleteSchemaId === schemaId
+        && latestForTemplate !== undefined
+        && latestForTemplate.complete
+        && latestForTemplate.source === doc.current
+        && latestForTemplate.schemaId === schemaId
       if (!doneForSchema) pending++
     }
     return pending
@@ -202,7 +211,7 @@ export function directory(db: DatabaseSync) {
 
     const schemaSummaries: SchemaStatusSummary[] = heads.map(head => {
       const reviewed = reviewedSchemaIds.has(head.schemaId) || (!head.approved && head.hasStabilisedSibling)
-      const pending = pendingFor(docIds, head.schemaId)
+      const pending = pendingFor(docIds, head.extractionSchemaId, head.schemaId)
       return {
         extractionSchemaId: head.extractionSchemaId,
         latestRevisionId: head.schemaId,

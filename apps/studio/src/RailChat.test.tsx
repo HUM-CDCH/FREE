@@ -2059,4 +2059,90 @@ describe('Issue #491 RailChat disabled composer hints and recovery actions', () 
     expect(applyRunStart).toHaveBeenCalledExactlyOnceWith(APPLY_RUN_TOKEN)
     applyRunView.unmount()
   })
+
+  it('notifies control.onRestartTarget while awaiting STOPPED for cross-template restart and clears after start or cancel (Round 17 #3)', async () => {
+    const def = { recordDescription: 'Letters', schemaNodes: [{ id: 'f1', name: 'sender', type: 'string' as const }] }
+    const rev2Ack = {
+      schemaRevisionId: 'rev-2',
+      extractionSchemaId: 'schema-B',
+      revisionNumber: 1,
+      recordScope: 'records' as const,
+      origin: 'researcher-edit' as const,
+      createdAt: '2026-11-11T00:00:00.000Z',
+      stabilisedAt: null,
+      ...def,
+    }
+    const saved: import('./schemaSaveCoordinator').SchemaSaveState = {
+      status: 'saved',
+      acknowledged: rev2Ack as never,
+      draft: def,
+      recordScope: 'records',
+    }
+    const schema = createSchemaEditorController(
+      { ...testSchemaPersistence(), saveState: () => saved },
+      { initialDraft: def, initialRevisionNumber: 1, initialExtractableRevisionId: 'rev-2' },
+    )
+    const restartTargets: Array<string | null> = []
+    const startRun = vi.fn()
+    let stopGate = Promise.withResolvers<boolean>()
+    const command = vi.fn(() => stopGate.promise)
+    let latest: RailChatProps['latest'] = {
+      extractionId: 'ext-template-A',
+      schemaRevisionId: 'rev-A1',
+      status: 'PAUSED',
+      progress: 'Paused',
+      toCheck: null,
+    }
+    function CrossTemplateHarness() {
+      const chat = useSchemaChat({ schema })
+      return (
+        <RailChat
+          schema={schema}
+          chat={chat}
+          sourceDocumentName="a.pdf"
+          recordScope={{ value: 'records', onChange: vi.fn() }}
+          run={{ start: startRun, available: true, unavailableReason: null }}
+          control={{
+            busy: false,
+            continueBlocked: null,
+            continueDescription: 'Continue',
+            pauseDescription: 'Pause',
+            command,
+            onRestartTarget: id => restartTargets.push(id),
+          }}
+          latest={latest}
+          onShowView={vi.fn()}
+        />
+      )
+    }
+
+    const view = render(<CrossTemplateHarness />)
+    restartTargets.length = 0
+
+    // 1. Clicking Run again with the current template notifies onRestartTarget('ext-template-A') synchronously.
+    fireEvent.click(screen.getByRole('button', { name: /Run again with the current template/i }))
+    expect(restartTargets[0]).toBe('ext-template-A')
+
+    // 2. Canceling Stop clears onRestartTarget back to null.
+    await act(async () => {
+      stopGate.resolve(false)
+      await stopGate.promise
+    })
+    expect(restartTargets.at(-1)).toBeNull()
+    expect(startRun).not.toHaveBeenCalled()
+
+    // 3. Confirming Stop keeps target pinned until STOPPED arrives -> fires run.start() -> clears pin!
+    stopGate = Promise.withResolvers<boolean>()
+    fireEvent.click(screen.getByRole('button', { name: /Run again with the current template/i }))
+    expect(restartTargets.at(-1)).toBe('ext-template-A')
+    await act(async () => {
+      stopGate.resolve(true)
+      await stopGate.promise
+    })
+    latest = { ...latest, status: 'STOPPED' }
+    view.rerender(<CrossTemplateHarness />)
+    expect(startRun).toHaveBeenCalledOnce()
+    expect(restartTargets.at(-1)).toBeNull()
+    view.unmount()
+  })
 })

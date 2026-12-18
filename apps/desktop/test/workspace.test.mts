@@ -4323,3 +4323,226 @@ test('Workspace fails closed on locked keychain during admit/resume (#1), pins c
   assert.equal(q.get(blockerJob!).state, 'complete')
   assert.equal(engine.activeAdmissionPinCount, 0)
 })
+
+test('Workspace verifies expectedExtractTarget and explicit null expected targets on assistant IPCs (#1) and preserves admissionPins when forget SQLite revocation fails (#4)', async (t) => {
+  const { q, lib, file, root } = fixture(t)
+  const file2 = join(root, '..', 'r17-second-doc.pdf')
+  writeFileSync(file2, '%PDF-1.4\n% second r17 doc\n')
+  t.after(() => rmSync(file2, { force: true }))
+
+  const keyring = new Map<string, string>()
+  const connections = new Connections(q, root, async (_service, account) => ({
+    async getPassword() { return keyring.get(account) ?? null },
+    async setPassword(v: string) { keyring.set(account, v) },
+    async deleteCredential() { return keyring.delete(account) },
+  }))
+
+  let assistantCalls = 0
+  let holdGate: Promise<void> | undefined
+  let onEntered: (() => void) | undefined
+  const engine = new Engine(
+    q,
+    lib,
+    async (job) => {
+      if (onEntered) {
+        const notify = onEntered
+        onEntered = undefined
+        notify()
+      }
+      const gate = holdGate
+      holdGate = undefined
+      return {
+        finished: Promise.resolve().then(async () => {
+          if (gate) await gate
+          q.publish(
+            job,
+            1,
+            {
+              snapshot: {
+                values: [],
+                records: [{ id: 'r1' }],
+                coverage: { processingComplete: true, sourceGeneration: job.inputs.generation },
+              },
+              answers: {},
+            },
+            true,
+          )
+        }),
+        control() {},
+      }
+    },
+    () => connections.getCodexAuthEpoch(),
+    (target) => connections.snapshotConfig(target),
+  )
+
+  const app = new Workspace(
+    q,
+    lib,
+    connections,
+    engine,
+    new Reviews(q),
+    async () => {},
+    render,
+    async () => ({ ready: true }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (_cfg, req) => {
+      assistantCalls++
+      if (req.stage === 'chat') return { text: '{"intent":"confirm","focus":null}', inputTokens: 10, outputTokens: 10 }
+      return { text: JSON.stringify({ items: [], reply: 'Ok.' }), inputTokens: 10, outputTokens: 10 }
+    },
+  )
+  const call = (m: string, p: Record<string, unknown> = {}) => app.call(m, p)
+
+  const { id: projectId } = await call('createProject', { name: 'R17 Pin Check' }) as { id: string }
+  const { id: source1 } = await call('importPDF', { projectId, path: file, ocr: false }) as { id: string }
+  const { id: source2 } = await call('importPDF', { projectId, path: file2, ocr: false }) as { id: string }
+  const targetA = await call('addConnection', { provider: 'openai', model: 'model-a', apiKey: 'sk-r17-a-111' }) as any
+  const targetB = await call('addConnection', { provider: 'openai', model: 'model-b', apiKey: 'sk-r17-b-222' }) as any
+  const rev = await call('initializeSchemaRevision', { projectId, name: 'R17 Template', definition }) as { id: string }
+
+  // Complete one extraction so proposeCorrections can be exercised too.
+  await call('assign', { chat: targetA.id, schema: targetA.id, extract: targetA.id })
+  const [doneJobId] = await call('admit', {
+    request: randomUUID(),
+    projectId,
+    sourceIds: [source1],
+    schemaId: rev.id,
+    mode: 'single',
+    target: targetA,
+  }) as string[]
+  await engine.idle()
+
+  // #1a: Chat & Schema stay targetA, but Extraction switched targetA -> targetB during client autosave!
+  // Passing expectedExtractTarget: targetA MUST reject across all 4 assistant IPCs with 0 dispatches!
+  await call('assign', { extract: targetB.id })
+  assistantCalls = 0
+  await assert.rejects(
+    call('schemaChat', {
+      projectId,
+      message: 'yes',
+      expectedTarget: targetA,
+      expectedSchemaTarget: targetA,
+      expectedExtractTarget: targetA,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  await assert.rejects(
+    call('editSchema', {
+      projectId,
+      instruction: 'yes',
+      currentSchema: definition,
+      expectedTarget: targetA,
+      expectedSchemaTarget: targetA,
+      expectedExtractTarget: targetA,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  await assert.rejects(
+    call('generateSchema', {
+      projectId,
+      sourceRevisionIds: [source1],
+      expectedTarget: targetA,
+      expectedExtractTarget: targetA,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  await assert.rejects(
+    call('proposeCorrections', {
+      projectId,
+      extractionId: doneJobId!,
+      instruction: 'Fix title',
+      expectedTarget: targetA,
+      expectedSchemaTarget: targetA,
+      expectedExtractTarget: targetA,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+
+  // #1b: Explicit `null` captured target when live role is now assigned (targetA/targetB) MUST reject with connection_changed!
+  await assert.rejects(
+    call('schemaChat', {
+      projectId,
+      message: 'yes',
+      expectedTarget: null,
+      expectedSchemaTarget: targetA,
+      expectedExtractTarget: targetB,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  await assert.rejects(
+    call('editSchema', {
+      projectId,
+      instruction: 'Add year',
+      currentSchema: definition,
+      direct: true,
+      expectedSchemaTarget: null,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  await assert.rejects(
+    call('schemaChat', {
+      projectId,
+      message: 'yes',
+      expectedTarget: targetA,
+      expectedSchemaTarget: targetA,
+      expectedExtractTarget: null,
+      operationId: randomUUID(),
+    }),
+    /connection_changed/,
+  )
+  assert.equal(assistantCalls, 0, 'all mismatched expectedExtractTarget / explicit-null checks MUST reject before dispatch')
+
+  // Matching all 3 expected targets succeeds!
+  const okChat = await call('schemaChat', {
+    projectId,
+    message: 'yes',
+    expectedTarget: targetA,
+    expectedSchemaTarget: targetA,
+    expectedExtractTarget: targetB,
+    operationId: randomUUID(),
+  }) as any
+  assert.equal(okChat.kind, 'requested')
+
+  // #4: If connections.forget(id) fails BEFORE SQLite revocation commits, queued jobs MUST retain their admissionPins!
+  await call('assign', { extract: targetB.id })
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  onEntered = () => entered.resolve()
+  holdGate = release.promise
+  const [j1, j2] = await call('admit', {
+    request: randomUUID(),
+    projectId,
+    sourceIds: [source1, source2],
+    schemaId: rev.id,
+    mode: 'sample',
+    target: targetB,
+  }) as string[]
+  await entered.promise
+  assert.equal(engine.activeAdmissionPinCount, 2)
+
+  // Simulate SQLite revocation failure inside connections.forget (connection remains 'active' in DB).
+  const forgetMock = t.mock.method(connections, 'forget', async () => {
+    throw Error('invalid_connection')
+  })
+  await assert.rejects(call('forget', { id: targetB.id }), /invalid_connection/)
+  assert.equal(engine.activeAdmissionPinCount, 2, 'failed forget revocation MUST NOT evict queued jobs admissionPins (#4)')
+  forgetMock.mock.restore()
+
+  // Once forget genuinely succeeds, pins ARE evicted immediately!
+  await call('forget', { id: targetB.id })
+  assert.equal(engine.activeAdmissionPinCount, 0, 'successful forget MUST evict connection pins')
+  await call('control', { id: j2!, intent: 'STOP' })
+  release.resolve()
+  await engine.idle()
+  assert.equal(q.get(j1!).state, 'complete')
+})

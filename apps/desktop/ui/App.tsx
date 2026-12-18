@@ -121,7 +121,7 @@ export function buildResumeConsentSend(
 
 type BoardDialog =
   | Extract<Send, { kind: 'resume' }>
-  | { kind: 'stop'; id: string; resolve?: (confirmed: boolean) => void }
+  | { kind: 'stop'; id: string; resolve?: (confirmed: boolean) => void; reject?: (reason: unknown) => void }
   | { kind: 'reprocess'; id: string }
   | { kind: 'models' }
 
@@ -595,11 +595,39 @@ function Consent({ send, close }: { send: Extract<Send, { kind: 'resume' }>; clo
  * yet arrived in `state.jobs` (preventing fallback `shown = job ?? latestJob` from exposing the old run).
  */
 /**
+ * Executes confirmation inside the Stop extraction dialog: resolves `true` on success, rejects
+ * with the IPC error on failure (never silently pretending the user canceled!), and always
+ * refreshes workspace state and closes the dialog.
+ */
+export async function confirmStopExtraction(options: {
+  id: string
+  stopJob: (id: string) => Promise<unknown>
+  resolve?: (confirmed: boolean) => void
+  reject?: (reason: unknown) => void
+  refresh?: () => void
+  close: () => void
+}): Promise<void> {
+  const { id, stopJob, resolve, reject, refresh, close } = options
+  try {
+    await stopJob(id)
+    resolve?.(true)
+  } catch (reason) {
+    if (reject) reject(reason)
+    else resolve?.(false)
+  } finally {
+    refresh?.()
+    close()
+  }
+}
+
+/**
  * Resolves the active document's latest extraction scoped to the currently selected template
  * so multi-template projects keep trial-review and pilot guidance aligned with the selected template.
  * Keeps any open (non-terminal) extraction on this document surfaced so Pause/Resume/Stop controls
- * stay reachable while blocking new runs; otherwise returns the newest extraction for `selectedSchemaId`
- * (falling back to global latest only when `selectedSchemaId === null`).
+ * stay reachable while blocking new runs; keeps a cross-template `pinnedJobId` surfaced once it
+ * becomes `STOPPED` so `RailChat` can observe `STOPPED` and start the replacement run; otherwise
+ * returns the newest extraction for `selectedSchemaId` (falling back to global latest only when
+ * `selectedSchemaId === null`).
  */
 export function resolveLatestDocumentJob(options: {
   jobs: readonly DesktopJobSummary[]
@@ -607,13 +635,18 @@ export function resolveLatestDocumentJob(options: {
   selectedSchemaId: string | null
   schemas: readonly DesktopSchemaRecord[]
   extractionSchemas?: readonly DesktopExtractionSchemaSummary[]
+  pinnedJobId?: string | null
 }): DesktopJobSummary | undefined {
-  const { jobs, documentId, selectedSchemaId, schemas, extractionSchemas = [] } = options
+  const { jobs, documentId, selectedSchemaId, schemas, extractionSchemas = [], pinnedJobId = null } = options
   const docJobs = jobs.filter(j => j.documentId === documentId)
   if (docJobs.length === 0) return undefined
   if (selectedSchemaId === null) return docJobs[0]
   const openAny = docJobs.find(j => !jobControls(j).terminal)
   if (openAny) return openAny
+  if (pinnedJobId) {
+    const pinned = docJobs.find(j => j.id === pinnedJobId)
+    if (pinned && jobControls(pinned).status === 'STOPPED') return pinned
+  }
   const selectedRevisionIds = new Set([
     ...schemas
       .filter(s => (s.extractionSchemaId ?? s.id) === selectedSchemaId)
@@ -824,6 +857,11 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     if (synced.ocrModel !== ocrModel) setOcrModel(synced.ocrModel)
   }, [data.preferences.ocrModel, ocrModel])
   const [dialog, open] = useState<BoardDialog>()
+  const [stoppingDialogId, setStoppingDialogId] = useState<string | null>(null)
+  const [pinnedRestartJob, setPinnedRestartJob] = useState<{ documentId: string; jobId: string } | null>(null)
+  useEffect(() => {
+    setPinnedRestartJob(null)
+  }, [documentId, selectedSchemaId])
   const stopDialogResolveRef = useRef<((confirmed: boolean) => void) | null>(null)
   stopDialogResolveRef.current = dialog?.kind === 'stop' ? (dialog.resolve ?? null) : null
   useEffect(() => () => { stopDialogResolveRef.current?.(false) }, [])
@@ -843,6 +881,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
         selectedSchemaId,
         schemas,
         extractionSchemas: data.extractionSchemas,
+        pinnedJobId: pinnedRestartJob?.documentId === source.documentId ? pinnedRestartJob.jobId : null,
       })
     : undefined
   const job = jobId ? jobs.find(j => j.id === jobId) : latest
@@ -936,6 +975,7 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
   ): Promise<string | undefined> {
     const target = expectedTargetOverride ?? destination(data, 'extract')
     if (!target) throw Error('connection_missing')
+    setPinnedRestartJob(null)
     const previousShownJobId = job?.id ?? latest?.id
     markAdmittingSources(sourceRevisionIds, 1)
     try {
@@ -988,16 +1028,21 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
       return true
     }
     if (action === 'stop') {
-      return new Promise<boolean>(resolve => {
+      return new Promise<boolean>((resolve, reject) => {
         let settled = false
         const settle = (confirmed: boolean) => {
           if (settled) return
           settled = true
           resolve(confirmed)
         }
+        const fail = (reason: unknown) => {
+          if (settled) return
+          settled = true
+          reject(reason)
+        }
         open(current => {
           if (current?.kind === 'stop') current.resolve?.(false)
-          return { kind: 'stop', id: targetJob.id, resolve: settle }
+          return { kind: 'stop', id: targetJob.id, resolve: settle, reject: fail }
         })
       })
     }
@@ -1115,6 +1160,9 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
           mark={reveal}
           onAdmit={admitExtraction}
           onControl={controlExtraction}
+          onPinRestartJob={pinnedId =>
+            setPinnedRestartJob(pinnedId ? { documentId: source.documentId, jobId: pinnedId } : null)
+          }
           onOpenDocument={(docId, nextJobId) => {
             setPanel(nextJobId ? 'results' : 'chat')
             select(docId, nextJobId)
@@ -1148,21 +1196,23 @@ function Board({ projectId, documentId, activeDocumentId, jobId, select, commitS
     {dialog?.kind === 'resume' && <Consent key={dialog.id} send={dialog} close={close} />}
     {dialog?.kind === 'stop' && (
       <Dialog title="Stop extraction?" close={close} confirm={{
-        label: 'Confirm stop',
+        label: stoppingDialogId === dialog.id ? 'Stopping…' : 'Confirm stop',
         danger: true,
+        disabled: stoppingDialogId === dialog.id,
         run: () => {
           const stopDialog = dialog
-          void call('control', { id: stopDialog.id, intent: 'STOP' }).then(
-            () => {
-              stopDialog.resolve?.(true)
-              refresh?.()
+          setStoppingDialogId(stopDialog.id)
+          void confirmStopExtraction({
+            id: stopDialog.id,
+            stopJob: id => call('control', { id, intent: 'STOP' }),
+            resolve: stopDialog.resolve,
+            reject: stopDialog.reject,
+            refresh,
+            close: () => {
+              setStoppingDialogId(current => (current === stopDialog.id ? null : current))
               open(undefined)
             },
-            () => {
-              stopDialog.resolve?.(false)
-              open(undefined)
-            },
-          )
+          })
         },
       }}>
         <p>Stopping is permanent. You cannot resume this extraction. Saved results and corrections will be kept.</p>

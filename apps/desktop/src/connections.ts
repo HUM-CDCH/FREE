@@ -5,8 +5,8 @@ import type { Queue } from './queue.ts'
 
 const role = z.enum(['chat', 'schema', 'extract'])
 const key = z.string().regex(/^[!-~]{1,4096}$/)
-export const CODEX_AUTH_URL_RE = /https?:(?:\\?\/){2}auth\.openai\.com\\?\/(?:oauth\b|codex\\?\/device\b)/i
-export const CREDENTIAL_URL_RE = /https?:(?:\\?\/){2}[^\s/@?#\\"'`<>{}[\]()]+(?::[^\s/@?#\\"'`<>{}[\]()]*)?@/i
+export const CODEX_AUTH_URL_RE = /https?:(?:\\?\/){2}auth\.openai\.com(?::\d+)?\\?\/(?:oauth\b|codex\\?\/device\b)/i
+export const CREDENTIAL_URL_RE = /https?:(?:\\?\/){2}[^\s/@?#\\"`<>{}[\]]+(?::[^\s/@?#\\"`<>{}[\]]*)?@/i
 const PRINTABLE_ASCII_UNICODE_ESCAPE_RE = /\\u00([2-6][0-9a-f]|7[0-9a-e])/gi
 export function decodeAsciiEscapesForAuthCheck(text: string): string {
   if (!text.includes('\\')) return text
@@ -150,6 +150,14 @@ function decode(row: Record<string, unknown>) {
   })
 }
 
+export function connectionKeyringAccount(
+  profile: string,
+  target: { id: string; provider: string; baseUrl: string; model: string },
+): string {
+  const binding = createHash('sha256').update(JSON.stringify([profile, target.provider, target.baseUrl, target.model])).digest('hex')
+  return 'model-connection/' + target.id + '/' + binding
+}
+
 export class Connections {
   private readonly q: Queue
   private readonly profile: string
@@ -187,8 +195,20 @@ export class Connections {
   }
 
   private account(t: Target) {
-    const binding = createHash('sha256').update(JSON.stringify([this.profile, t.provider, t.baseUrl, t.model])).digest('hex')
-    return 'model-connection/' + t.id + '/' + binding
+    return connectionKeyringAccount(this.profile, t)
+  }
+
+  /** Best-effort removal of OS keychain entries whose DB rows were scrubbed during archive migration. */
+  async deleteKeyringAccounts(accounts: readonly string[]): Promise<void> {
+    if (!accounts.length) return
+    return this.serial(async () => {
+      for (const account of new Set(accounts)) {
+        try {
+          const entry = await this.entry('FREE Desktop', account)
+          await entry.deleteCredential()
+        } catch { /* keychain may be locked/absent or entry already deleted */ }
+      }
+    })
   }
 
   private async keyring<T>(t: Target, fn: (entry: Entry) => Promise<T>) {

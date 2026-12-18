@@ -29,6 +29,8 @@ import {
   errorCodeOf,
   explainDesktopError,
   hasOpenJob,
+  stopActiveBatchJobs,
+  stoppableActiveBatchJobs,
   useSession,
   type DesktopExtractionSchemaSummary,
   type DesktopWorkspaceState,
@@ -82,6 +84,7 @@ type Props = {
   onOpenTemplate: (extractionSchemaId: string, origin?: ProjectNavLocation) => void
   /** Admits a post-approval batch extraction over the pending project PDFs. */
   onRunBatch: (schemaRevisionId: string, sourceRevisionIds: readonly string[]) => Promise<void>
+  onStopJob?: (jobId: string) => Promise<unknown>
   onHome: () => void
   onImport: () => void
   onReprocess: (sourceRevisionId: string) => void
@@ -162,19 +165,18 @@ export function projectSummaryForTemplate(
   let extractedSourceDocumentCount = 0
   let reviewedSourceDocumentCount = 0
   for (const source of data.sources) {
-    const newest = data.jobs.find(job => job.documentId === source.documentId)
+    // Inspect only the document's newest extraction for this template (matching chatGuide's review queue
+    // and ADR 0041 remaining-PDF batch calculation): a newer extraction under an unrelated template B
+    // must never invalidate PDF 1's completed extraction under template A.
+    const latestTemplateJob = templateJobs.find(job => job.documentId === source.documentId)
     const upToDate = Boolean(
       currentSchemaRevisionId
-      && newest?.state === 'complete'
-      && newest.inputs.sourceRevisionId === source.id
-      && newest.inputs.schemaRevisionId === currentSchemaRevisionId,
+      && latestTemplateJob?.state === 'complete'
+      && latestTemplateJob.inputs.sourceRevisionId === source.id
+      && latestTemplateJob.inputs.schemaRevisionId === currentSchemaRevisionId,
     )
     if (!upToDate) pendingCount += 1
 
-    // Inspect only the document's newest extraction for this template (matching chatGuide's review queue):
-    // a completed extraction superseded by a newer stopped/open rerun is no longer reviewable as a trial
-    // result and must not suppress the pilot picker.
-    const latestTemplateJob = templateJobs.find(job => job.documentId === source.documentId)
     const templateDone = latestTemplateJob && (
       (latestTemplateJob.state === 'complete' && latestTemplateJob.version > 0)
       || (latestTemplateJob.state === 'stopped' && latestTemplateJob.version > 0 && Boolean(latestTemplateJob.reviewed))
@@ -253,20 +255,45 @@ export function pendingExtractSource(
 
 /**
  * Returns every project PDF that still needs batch extraction on the approved `schemaRevisionId`
- * (excluding PDFs that already have a non-terminal extraction open).
+ * (excluding PDFs that already have a non-terminal extraction open), inspecting each PDF's newest
+ * extraction belonging to the selected template rather than unrelated templates.
  */
 export function pendingBatchSources(
-  data: Pick<DesktopWorkspaceState, 'sources' | 'jobs'>,
+  data: Pick<DesktopWorkspaceState, 'sources' | 'jobs'> & {
+    schemas?: DesktopWorkspaceState['schemas']
+    extractionSchemas?: DesktopWorkspaceState['extractionSchemas']
+  },
   schemaRevisionId: string | null,
+  extractionSchemaId?: string | null,
 ) {
   if (!schemaRevisionId) return []
+  const resolvedSchemaId =
+    extractionSchemaId
+    ?? data.schemas?.find(s => s.id === schemaRevisionId)?.extractionSchemaId
+    ?? data.extractionSchemas?.find(s => s.latestRevisionId === schemaRevisionId)?.id
+    ?? null
+  const templateRevisionIds = new Set<string>([schemaRevisionId])
+  if (resolvedSchemaId) {
+    for (const rev of data.schemas ?? []) {
+      if ((rev.extractionSchemaId ?? rev.id) === resolvedSchemaId) {
+        templateRevisionIds.add(rev.id)
+      }
+    }
+  }
+  const templateJobs = resolvedSchemaId
+    ? data.jobs.filter(job =>
+        job.extractionSchemaId != null
+          ? job.extractionSchemaId === resolvedSchemaId
+          : templateRevisionIds.has(job.inputs.schemaRevisionId),
+      )
+    : data.jobs.filter(job => job.inputs.schemaRevisionId === schemaRevisionId)
   return data.sources.filter(source => {
     if (hasOpenJob(data.jobs, source.id)) return false
-    const newest = data.jobs.find(job => job.documentId === source.documentId)
+    const latestTemplateJob = templateJobs.find(job => job.documentId === source.documentId)
     return (
-      newest?.state !== 'complete'
-      || newest.inputs.sourceRevisionId !== source.id
-      || newest.inputs.schemaRevisionId !== schemaRevisionId
+      latestTemplateJob?.state !== 'complete'
+      || latestTemplateJob.inputs.sourceRevisionId !== source.id
+      || latestTemplateJob.inputs.schemaRevisionId !== schemaRevisionId
     )
   })
 }
@@ -368,7 +395,7 @@ function fallbackSchemaSummaries(
 }
 
 export default function Project({
-  data, projectId, activeDocumentId, selectedSchemaId, onSelectSchema, onSchemaDeleted, openDocument, getNavLocation, onOpenTemplate, onRunBatch, onHome, onImport, onReprocess, modelControls, runs,
+  data, projectId, activeDocumentId, selectedSchemaId, onSelectSchema, onSchemaDeleted, openDocument, getNavLocation, onOpenTemplate, onRunBatch, onStopJob, onHome, onImport, onReprocess, modelControls, runs,
 }: Props) {
   const { work, refresh, connect } = useSession()
   const mountedRef = useRef(true)
@@ -395,6 +422,7 @@ export default function Project({
   const runsTrigger = useRef<HTMLButtonElement>(null)
   const schemaActionReturnFocus = useRef<HTMLElement>(null)
   const [batchBusy, setBatchBusy] = useState(false)
+  const [stoppingBatch, setStoppingBatch] = useState(false)
   const [batchError, setBatchError] = useState<string | null>(null)
 
   const [fetchedSchemas, setFetchedSchemas] = useState<{
@@ -452,7 +480,8 @@ export default function Project({
   const activeSchema = resolveSelectedProjectTemplate(schemas, effectiveSelectedSchemaId)
   const effectiveSummary = projectSummaryForTemplate(project.summary, data, activeSchema)
   const approvedRevisionId = effectiveSummary.schemaStabilised ? effectiveSummary.currentSchemaRevisionId : null
-  const batchSources = pendingBatchSources(data, approvedRevisionId)
+  const batchSources = pendingBatchSources(data, approvedRevisionId, activeSchema?.id ?? null)
+  const activeBatchJobs = stoppableActiveBatchJobs(data.jobs)
 
   async function startBatch() {
     if (batchBusy || !approvedRevisionId || !batchSources.length) return
@@ -465,6 +494,20 @@ export default function Project({
       setBatchError(explainDesktopError(reason))
     } finally {
       setBatchBusy(false)
+    }
+  }
+
+  async function stopProjectBatch() {
+    if (stoppingBatch || activeBatchJobs.length === 0) return
+    setStoppingBatch(true)
+    setBatchError(null)
+    try {
+      await stopActiveBatchJobs(data.jobs, onStopJob ?? (id => call('control', { id, intent: 'STOP' })))
+    } catch (reason) {
+      setBatchError(explainDesktopError(reason))
+    } finally {
+      refresh?.()
+      setStoppingBatch(false)
     }
   }
 
@@ -917,6 +960,21 @@ export default function Project({
             ),
           }}
         >
+          {activeBatchJobs.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-line bg-canvas px-3 py-2 text-compact text-ink-muted">
+              <span>
+                Batch extraction active ({activeBatchJobs.length} {activeBatchJobs.length === 1 ? 'document' : 'documents'} running or queued)
+              </span>
+              <Button
+                variant="outline-danger"
+                size="sm"
+                disabled={stoppingBatch}
+                onClick={() => void stopProjectBatch()}
+              >
+                {stoppingBatch ? 'Stopping…' : 'Stop batch extraction'}
+              </Button>
+            </div>
+          )}
           {schemas.length > 1 && (
             <div className="flex flex-wrap items-center gap-2 text-compact text-ink-muted">
               <label className="flex min-w-0 items-center gap-2">

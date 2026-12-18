@@ -932,17 +932,35 @@ export function createSchemaEditorController(
         revision = await flushPersistence()
       } catch (error) {
         if (pendingAdoption === adoptionToken) pendingAdoption = null
-        // On a non-conflict save failure (or cancellation) where no newer local edit superseded the visible draft,
-        // discard the hidden failed replacement from the save coordinator so a later blur/navigation/quit
-        // flush never silently retries and commits a canceled import or failed regeneration, while restoring
-        // the prior pending source-coverage declaration instead of clearing it with an explicit null.
-        if (
+        const currentSave = persistence.saveState()
+        const alreadyCommittedBeyondPrev =
+          prevSave !== null &&
+          currentSave !== null &&
+          (
+            currentSave.acknowledged.schemaRevisionId !== prevSave.acknowledged.schemaRevisionId ||
+            currentSave.acknowledged.revisionNumber !== prevSave.acknowledged.revisionNumber
+          )
+        if (alreadyCommittedBeyondPrev) {
+          // Generated revision R2 already committed durably before a follow-up edit (such as a
+          // concurrent Record Scope change) failed: never roll back to R1; adopt the durable/current
+          // draft so the editor truthfully reflects R2 and preserves the failed follow-up change.
+          if (!disposed && epoch === replacementVersion && currentSave !== null) {
+            draft = normalizeSchemaDefinition(currentSave.draft)
+            draftVersion += 1
+            replacementVersion += 1
+            sourceCoverage = coverage
+          }
+        } else if (
           !(error instanceof SchemaRevisionConflictError) &&
           !disposed &&
           epoch === replacementVersion &&
           draftVersion === draftVersionAtStart &&
           prevSave !== null
         ) {
+          // On a non-conflict save failure (or cancellation) where no newer local edit superseded the visible draft,
+          // discard the hidden failed replacement from the save coordinator so a later blur/navigation/quit
+          // flush never silently retries and commits a canceled import or failed regeneration, while restoring
+          // the prior pending source-coverage declaration instead of clearing it with an explicit null.
           if (prevSave.status === 'saved') {
             persistence.reloadCurrent(prevSave.acknowledged)
           } else if (prevDraft !== null) {
@@ -951,6 +969,24 @@ export function createSchemaEditorController(
             } else {
               persistence.edit(prevDraft, undefined, prevSave.recordScope)
             }
+          }
+        } else if (
+          !(error instanceof SchemaRevisionConflictError) &&
+          !disposed &&
+          epoch === replacementVersion &&
+          prevSave !== null &&
+          prevDraft !== null &&
+          currentSave !== null &&
+          !sameSchemaDefinition(prevDraft, currentSave.draft) &&
+          sameSchemaDefinition(prevDraft, draft ?? prevDraft)
+        ) {
+          // R2 itself failed to commit (acknowledged is still R1) while the researcher changed
+          // Record Scope during R2's save: keep the researcher's Record Scope choice on prevDraft
+          // without leaving the hidden failed R2 fields inside persistence.
+          if (persistence.restoreEdit) {
+            persistence.restoreEdit(prevDraft, prevPendingCoverage, currentSave.recordScope)
+          } else {
+            persistence.edit(prevDraft, undefined, currentSave.recordScope)
           }
         }
         if (signal?.aborted || disposed) return false
@@ -1490,6 +1526,7 @@ export function createSchemaEditorController(
         // No revision yet, or the draft was cleared: hold the choice locally until a generated template lands.
         if (recordScope === pendingRecordScope) return
         pendingRecordScope = recordScope
+        draftVersion += 1
         publish()
         return
       }
@@ -1497,6 +1534,7 @@ export function createSchemaEditorController(
       if (recordScope === save.recordScope) return
       // The acknowledged revision runs the other scope: it is no longer what a run would use until the save lands.
       historicalPreview = null
+      draftVersion += 1
       persistence.setRecordScope(recordScope)
       publish()
       options.onCommitMessage?.(`✎ Changed to ${RECORD_SCOPE_WORDS[recordScope].long.toLowerCase()}`)

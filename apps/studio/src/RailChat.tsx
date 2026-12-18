@@ -55,7 +55,11 @@ export type RailChatProps = {
   corrections?: ResultCorrections | null
   /** Pause, Resume, Retry and Stop for the latest Extraction, where the workspace offers them.
    *  May return `false` (or a Promise resolving to `false`) when a confirmation dialog was canceled. */
-  control?: (Exclude<GuideInput['control'], null> & { command: (action: 'pause' | 'resume' | 'retry' | 'stop') => boolean | void | Promise<boolean | void> }) | null
+  control?: (Exclude<GuideInput['control'], null> & {
+    command: (action: 'pause' | 'resume' | 'retry' | 'stop') => boolean | void | Promise<boolean | void>
+    /** Notifies the host while a halted Extraction is being stopped for a restart so cross-template restarts stay observable until STOPPED. */
+    onRestartTarget?: (extractionId: string | null) => void
+  }) | null
   latest: GuideInput['latest']
   /** A read-only inspection: the chat offers no step. */
   readOnly?: boolean
@@ -248,6 +252,14 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
   ) {
     setRestartFor(null)
   }
+  const notifyRestartTarget = useEffectEvent((extractionId: string | null) => {
+    control?.onRestartTarget?.(extractionId)
+  })
+  const restartTargetId = restartFor?.id ?? null
+  useEffect(() => {
+    notifyRestartTarget(restartTargetId)
+  }, [restartTargetId])
+  useEffect(() => () => { notifyRestartTarget(null) }, [])
   const restarted = useRef<string | null>(null)
   const restartReady = restartFor !== null && latest?.extractionId === restartFor.id && latest.status === 'STOPPED' && !!run?.available
   useEffect(() => {
@@ -256,6 +268,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
     restarted.current = restartFor.id
     if (restartFor.extractToken !== undefined) run.start(restartFor.extractToken)
     else run.start()
+    notifyRestartTarget(null)
   }, [restartReady, restartFor, run])
 
   // The step a message is sent beside, with its ticks, which a "yes" goes ahead with (ADR 0034).
@@ -321,16 +334,22 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
             ? { id: targetId, ...(tokens?.extractToken !== undefined ? { extractToken: tokens.extractToken } : {}) }
             : null,
         )
+        control?.onRestartTarget?.(targetId)
         const outcome = control?.command('stop')
         if (outcome === false) {
           setRestartFor((current) => (current?.id === targetId ? null : current))
+          control?.onRestartTarget?.(null)
         } else if (outcome && typeof (outcome as PromiseLike<boolean | void>).then === 'function') {
           void Promise.resolve(outcome).then(
             (confirmed) => {
-              if (confirmed === false) setRestartFor((current) => (current?.id === targetId ? null : current))
+              if (confirmed === false) {
+                setRestartFor((current) => (current?.id === targetId ? null : current))
+                control?.onRestartTarget?.(null)
+              }
             },
             () => {
               setRestartFor((current) => (current?.id === targetId ? null : current))
+              control?.onRestartTarget?.(null)
             },
           )
         }
@@ -351,6 +370,7 @@ export default function RailChat({ actionsSlot, chat, schema, sourceDocumentName
       retry: () => { void control?.command('retry') },
       stop: () => {
         setRestartFor(null)
+        control?.onRestartTarget?.(null)
         void control?.command('stop')
       },
       'stop-batch': () => project?.stopBatch(),

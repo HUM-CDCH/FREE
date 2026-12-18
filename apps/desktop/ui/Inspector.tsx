@@ -48,18 +48,19 @@ import {
 import Review, { type DisplayedSnapshot, type Mark, type ReviewFlushHandle } from './Review.tsx'
 import {
   destination,
-  errorCodeOf,
   explainDesktopError,
   hasOpenJob,
   isCodexTargetUnavailable,
   jobControls,
   jobStatus,
+  stopActiveBatchJobs,
   useSession,
   type DesktopExtractionSchemaSummary,
   type DesktopJobSummary,
   type DesktopSchemaRecord,
   type DesktopWorkspaceState,
 } from './session.ts'
+export { stopActiveBatchJobs, stoppableActiveBatchJobs } from './session.ts'
 
 export type InspectorView = 'chat' | 'schema' | 'results' | 'history'
 
@@ -152,54 +153,6 @@ export function resolveCorrectionTarget(
 }
 
 /**
- * Selects strictly the active batch/pilot jobs matching `directory.ts`'s `runningBatch`
- * (`intent === 'RUN'` and `state === 'running' | 'queued'`, NEVER `PAUSING` jobs whose
- * intent is already `'PAUSE'`), scoped strictly to the leading active batch's `batchId`
- * (or the single leading job for legacy rows lacking `batchId`).
- */
-export function stoppableActiveBatchJobs(jobs: readonly DesktopJobSummary[]): DesktopJobSummary[] {
-  const active = jobs.filter(
-    j =>
-      (j.inputs.mode === 'batch' || j.inputs.mode === 'sample' || Boolean(j.inputs.batchId))
-      && jobControls(j).canStop
-      && j.intent === 'RUN'
-      && (j.state === 'running' || j.state === 'queued'),
-  )
-  if (active.length === 0) return []
-  const lead = active[0]!
-  if (lead.inputs.batchId) {
-    return active.filter(j => j.inputs.batchId === lead.inputs.batchId)
-  }
-  return [lead]
-}
-
-/**
- * Stops every unfinished job in the active batch/pilot. If one member transitioned to a terminal
- * state (`terminal_extraction`) between the last poll and Stop, ignores that error and continues
- * stopping all remaining jobs; surfaces any genuine non-terminal error after attempting every job.
- */
-export async function stopActiveBatchJobs(
-  jobs: readonly DesktopJobSummary[],
-  stopJob: (id: string) => Promise<unknown>,
-): Promise<void> {
-  const runningBatchJobs = stoppableActiveBatchJobs(jobs)
-  let firstError: unknown = null
-  let hasError = false
-  for (const batchJob of runningBatchJobs) {
-    try {
-      await stopJob(batchJob.id)
-    } catch (reason) {
-      if (errorCodeOf(reason) === 'terminal_extraction') continue
-      if (!hasError) {
-        hasError = true
-        firstError = reason
-      }
-    }
-  }
-  if (hasError) throw firstError
-}
-
-/**
  * Generates or regenerates a Desktop template. Before regenerating an active draft
  * (`view === 'editing'`), flushes any pending debounced autosave (`schema.prepareUse()`) so
  * recently edited researcher-authored field notes are saved before the backend reads `baseRevisionId`.
@@ -212,13 +165,15 @@ export async function runDesktopSchemaGeneration(options: {
   sourceRevisionId: string
   instruction: string
   generateToken?: string
-  expectedTarget?: Target
-  getExpectedTarget?: () => Target | undefined
+  expectedTarget?: Target | null
+  getExpectedTarget?: () => Target | null | undefined
   operationId?: string
   invoke?: DesktopInvoke
 }): Promise<{ hadSchema: boolean; createdSchemaId: string | null }> {
   const { schema, projectId, sourceRevisionId, instruction, generateToken, invoke = call } = options
-  const capturedExpectedTarget = options.expectedTarget ?? options.getExpectedTarget?.()
+  const capturedExpectedTarget = options.expectedTarget !== undefined
+    ? options.expectedTarget
+    : (options.getExpectedTarget ? (options.getExpectedTarget() ?? null) : undefined)
   const snap = schema.snapshot()
   const hadSchema = snap.extractionSchemaId !== null
   const hasActiveDraft = snap.view === 'editing' && snap.draft !== null
@@ -245,7 +200,7 @@ export async function runDesktopSchemaGeneration(options: {
           baseRevisionId,
           recordScope: baseRecordScope ?? schema.snapshot().recordScope,
           ...(generateToken ? { generateToken } : {}),
-          ...(capturedExpectedTarget ? { expectedTarget: capturedExpectedTarget } : {}),
+          ...(capturedExpectedTarget !== undefined ? { expectedTarget: capturedExpectedTarget } : {}),
           operationId,
           signal,
         },
@@ -770,6 +725,7 @@ export type InspectorProps = {
     expectedTarget?: Target,
   ) => Promise<string | undefined>
   onControl: (job: JobSummary, action: 'pause' | 'resume' | 'retry' | 'stop') => Promise<boolean | void>
+  onPinRestartJob?: (jobId: string | null) => void
   onOpenDocument: (documentId: string, jobId?: string) => void
   onOpenProject: () => void
   getNavLocation?: () => InspectorNavLocation
@@ -795,6 +751,7 @@ export default function Inspector({
   mark,
   onAdmit,
   onControl,
+  onPinRestartJob,
   onOpenDocument,
   onOpenProject,
   getNavLocation,
@@ -906,6 +863,7 @@ export default function Inspector({
       hasExtraction: () => !!latestJobRef.current,
       getChatTarget: () => destination(dataRef.current, 'chat'),
       getSchemaTarget: () => destination(dataRef.current, 'schema'),
+      getExtractTarget: () => destination(dataRef.current, 'extract'),
     }),
     [projectId, schema],
   )
@@ -1106,6 +1064,7 @@ export default function Inspector({
   }
 
   async function runSingleExtraction(extractToken?: string) {
+    onPinRestartJob?.(null)
     if (readOnly || latestActive || savingForRunRef.current || schema.hydration().status !== 'idle') return
     const initiatingExtractTarget = destination(dataRef.current, 'extract')
     if (!initiatingExtractTarget) {
@@ -1669,6 +1628,7 @@ export default function Inspector({
             continueDescription: 'Continue this extraction from its last checkpoint.',
             pauseDescription: 'Pause after the current request finishes.',
             command: action => handleControl(latestJob, action),
+            onRestartTarget: onPinRestartJob,
           } : null}
           latest={latestJob ? {
             extractionId: latestJob.id,

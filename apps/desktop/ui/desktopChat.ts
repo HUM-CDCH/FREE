@@ -139,26 +139,40 @@ export function desktopSchemaChatTransport(options: {
   hasExtraction: () => boolean
   getChatTarget?: () => Target | undefined
   getSchemaTarget?: () => Target | undefined
+  getExtractTarget?: () => Target | undefined
   projectChat?: ProjectChatTransport
   invoke?: DesktopInvoke
 }): SchemaChatTransport {
   const invoke = options.invoke ?? call
-  const hasTargetGetters = Boolean(options.getChatTarget || options.getSchemaTarget)
+  const hasTargetGetters = Boolean(
+    options.getChatTarget || options.getSchemaTarget || options.getExtractTarget,
+  )
   return {
     disableRecovery: true,
     projectChat: options.projectChat ?? desktopProjectChatTransport(invoke),
     ...(hasTargetGetters
       ? {
           captureTargets: () => ({
-            chat: options.getChatTarget?.(),
-            schema: options.getSchemaTarget?.(),
+            ...(options.getChatTarget ? { chat: options.getChatTarget() ?? null } : {}),
+            ...(options.getSchemaTarget ? { schema: options.getSchemaTarget() ?? null } : {}),
+            ...(options.getExtractTarget ? { extract: options.getExtractTarget() ?? null } : {}),
           }),
         }
       : {}),
     async chat(context, message, signal, operationId, history, offer, capturedTargets) {
       const currentSchema = options.getCurrentSchema()
-      const captured = capturedTargets as { chat?: Target; schema?: Target } | undefined
-      const expectedTarget = captured !== undefined ? captured.chat : options.getChatTarget?.()
+      const captured = capturedTargets as
+        | { chat?: Target | null; schema?: Target | null; extract?: Target | null }
+        | undefined
+      const expectedTarget = captured !== undefined
+        ? captured.chat
+        : (options.getChatTarget ? (options.getChatTarget() ?? null) : undefined)
+      const expectedSchemaTarget = captured !== undefined
+        ? captured.schema
+        : (options.getSchemaTarget ? (options.getSchemaTarget() ?? null) : undefined)
+      const expectedExtractTarget = captured !== undefined
+        ? captured.extract
+        : (options.getExtractTarget ? (options.getExtractTarget() ?? null) : undefined)
       const raw = await runCancellableOperation(invoke, operationId, signal, () =>
         invoke<unknown>('schemaChat', {
           projectId: context.projectContextId || options.projectId,
@@ -168,7 +182,9 @@ export function desktopSchemaChatTransport(options: {
           ...(currentSchema ? { currentSchema } : {}),
           hasExtraction: options.hasExtraction(),
           ...(offer ? { offer } : {}),
-          ...(expectedTarget ? { expectedTarget } : {}),
+          ...(expectedTarget !== undefined ? { expectedTarget } : {}),
+          ...(expectedSchemaTarget !== undefined ? { expectedSchemaTarget } : {}),
+          ...(expectedExtractTarget !== undefined ? { expectedExtractTarget } : {}),
           operationId,
         }),
       )
@@ -177,11 +193,22 @@ export function desktopSchemaChatTransport(options: {
     async edit(context, instruction, signal, operationId, history, offer, direct, where, editToken, capturedTargets) {
       const currentSchema = options.getCurrentSchema()
       if (!currentSchema) throw new Error('No template is open to edit.')
-      const captured = capturedTargets as { chat?: Target; schema?: Target } | undefined
+      const captured = capturedTargets as
+        | { chat?: Target | null; schema?: Target | null; extract?: Target | null }
+        | undefined
       const expectedTarget = !direct
-        ? (captured !== undefined ? captured.chat : options.getChatTarget?.())
+        ? (captured !== undefined
+            ? captured.chat
+            : (options.getChatTarget ? (options.getChatTarget() ?? null) : undefined))
         : undefined
-      const expectedSchemaTarget = captured !== undefined ? captured.schema : options.getSchemaTarget?.()
+      const expectedSchemaTarget = captured !== undefined
+        ? captured.schema
+        : (options.getSchemaTarget ? (options.getSchemaTarget() ?? null) : undefined)
+      const expectedExtractTarget = !direct
+        ? (captured !== undefined
+            ? captured.extract
+            : (options.getExtractTarget ? (options.getExtractTarget() ?? null) : undefined))
+        : undefined
       const raw = await runCancellableOperation(invoke, operationId, signal, () =>
         invoke<unknown>('editSchema', {
           projectId: context.projectContextId || options.projectId,
@@ -195,8 +222,9 @@ export function desktopSchemaChatTransport(options: {
           direct: Boolean(direct),
           ...(where ? { where } : {}),
           ...(editToken ? { editToken } : {}),
-          ...(expectedTarget ? { expectedTarget } : {}),
-          ...(expectedSchemaTarget ? { expectedSchemaTarget } : {}),
+          ...(expectedTarget !== undefined ? { expectedTarget } : {}),
+          ...(expectedSchemaTarget !== undefined ? { expectedSchemaTarget } : {}),
+          ...(expectedExtractTarget !== undefined ? { expectedExtractTarget } : {}),
           operationId,
         }),
       )
@@ -263,8 +291,8 @@ export function desktopResultCorrectionsTransport(options: {
   const invoke = options.invoke ?? call
   return {
     async propose(target, message, signal, operationId, history, view, correctionToken) {
-      const expectedTarget = options.getChatTarget?.()
-      const expectedSchemaTarget = options.getSchemaTarget?.()
+      const expectedTarget = options.getChatTarget ? (options.getChatTarget() ?? null) : undefined
+      const expectedSchemaTarget = options.getSchemaTarget ? (options.getSchemaTarget() ?? null) : undefined
       const raw = await runCancellableOperation(invoke, operationId, signal, () =>
         invoke<unknown>('proposeCorrections', {
           projectId: options.projectId,
@@ -274,8 +302,8 @@ export function desktopResultCorrectionsTransport(options: {
           history,
           ...(view ? { view } : {}),
           ...(correctionToken ? { correctionToken } : {}),
-          ...(expectedTarget ? { expectedTarget } : {}),
-          ...(expectedSchemaTarget ? { expectedSchemaTarget } : {}),
+          ...(expectedTarget !== undefined ? { expectedTarget } : {}),
+          ...(expectedSchemaTarget !== undefined ? { expectedSchemaTarget } : {}),
           operationId,
         }),
       )
@@ -388,7 +416,7 @@ export async function desktopGenerateSchema(
     baseRevisionId?: string
     recordScope?: RecordScope | null
     generateToken?: string
-    expectedTarget?: Target
+    expectedTarget?: Target | null
     operationId: string
     signal?: AbortSignal
   },
@@ -410,7 +438,7 @@ export async function desktopGenerateSchema(
       ...(params.baseRevisionId ? { baseRevisionId: params.baseRevisionId } : {}),
       ...(params.recordScope ? { recordScope: params.recordScope } : {}),
       ...(params.generateToken ? { generateToken: params.generateToken } : {}),
-      ...(params.expectedTarget ? { expectedTarget: params.expectedTarget } : {}),
+      ...(params.expectedTarget !== undefined ? { expectedTarget: params.expectedTarget } : {}),
       operationId: params.operationId,
     }),
   )

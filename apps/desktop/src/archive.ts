@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { durableValueSchema } from 'extraction/durable-contract'
 import { schemaPathNames, type SavedSchemaDefinition, type SchemaNode } from 'extraction/schema'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords.ts'
-import { containsAuthUrl, ddl as connections, decodeAsciiEscapesForAuthCheck } from './connections.ts'
+import { connectionKeyringAccount, containsAuthUrl, ddl as connections, decodeAsciiEscapesForAuthCheck } from './connections.ts'
 import { parseDraft } from './definition.ts'
 import {
   extractionSchemaDdl, flush, isDocumentName, schemaRevisionDdl, tables as library, verify,
@@ -28,8 +28,16 @@ const LEGACY_PROVIDER_LABELS: Record<string, string> = {
   'openai-compatible': 'OpenAI compatible',
 }
 const STEP_LABEL_LIMIT = 500
-const CODEX_AUTH_URL_RE_G = /https?:(?:\\?\/){2}auth\.openai\.com\\?\/(?:oauth\b|codex\\?\/device\b)[^\s"'`<>)}]*/gi
-const CREDENTIAL_URL_RE_G = /https?:(?:\\?\/){2}[^\s/@?#\\"'`<>{}[\]()]+(?::[^\s/@?#\\"'`<>{}[\]()]*)?@[^\s"'`<>)}]*/gi
+const CODEX_AUTH_URL_RE_G = /https?:(?:\\?\/){2}auth\.openai\.com(?::\d+)?\\?\/(?:oauth\b|codex\\?\/device\b)[^\s"'`<>)}]*/gi
+const CREDENTIAL_URL_RE_G = /https?:(?:\\?\/){2}[^\s/@?#\\"`<>{}[\]]+(?::[^\s/@?#\\"`<>{}[\]]*)?@[^\s"'`<>)}]*/gi
+
+function isDisallowedAuthBaseUrl(base: string): boolean {
+  if (!base) return false
+  if (containsAuthUrl(base)) return true
+  const parsed = URL.parse(base)
+  if (parsed && parsed.hostname.toLowerCase() === 'auth.openai.com') return true
+  return /^https?:\/\/auth\.openai\.com(?::\d+)?(?:[/?#]|$)/i.test(base)
+}
 
 function mightContainAuthUrlRaw(raw: string): boolean {
   return containsAuthUrl(raw) || raw.includes('\\/') || /\\u00([2-6][0-9a-f]|7[0-9a-e])/i.test(raw)
@@ -543,6 +551,18 @@ function scrubSinglePart(
         : undefined,
     }
   }
+  if (path.length >= 2 && path[0] === 'snapshot' && path[1] === 'records') {
+    const cleaned = scrubScopedValueAuthUrls(parsed, jobRenames, undefined, []).value
+    return { value: JSON.parse(canonicalJson(cleaned)) }
+  }
+  if (path.length >= 2 && path[0] === 'snapshot' && path[1] === 'links' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const link = parsed as Record<string, unknown>
+    if (Array.isArray(link.resultPath)) {
+      scrubPathSegmentsScoped(link.resultPath, resultPathStartIndex(link.resultPath), jobRenames, undefined, [])
+    }
+    const cleaned = scrubUnknownStringsAuthUrls(link).value
+    return { value: JSON.parse(canonicalJson(cleaned)) }
+  }
   const cleaned = scrubUnknownStringsAuthUrls(parsed).value
   return { value: JSON.parse(canonicalJson(cleaned)) }
 }
@@ -646,21 +666,44 @@ function scrubCheckpointsAndParts(
       const valueDigestHistory = new Map<string, Array<{ version: number; oldDigest: string; newDigest: string }>>()
       const jRenames = jobRenamesByJob.get(jobId)
       const jNodeIds = jobNodeIdsByJob.get(jobId)
+      const jobScopeRenames = emptyScopedRenames()
+      if (jRenames) {
+        for (const [parentKey, map] of jRenames.byParent) {
+          for (const [oldName, newName] of map) recordParentRename(jobScopeRenames, parentKey, oldName, newName)
+        }
+        for (const [nodeId, newName] of jRenames.byNodeId) jobScopeRenames.byNodeId.set(nodeId, newName)
+      }
       let prevParts: Map<string, Part> | undefined
 
       for (const version of versionNumbers) {
         for (const [key, entry] of active) {
           if (entry.until === version) active.delete(key)
         }
-        for (const part of selectTempAdded.iterate(version)) {
+        const addedParts = selectTempAdded.all(version) as Array<{ path: unknown; body: unknown; until: unknown }>
+        // Process snapshot.values before snapshot.records/links so any node-derived scoped renames are
+        // available for records/links even if selection.inputs.schema was absent or differed.
+        addedParts.sort((a, b) => {
+          const ap = String(a.path)
+          const bp = String(b.path)
+          const av = ap.startsWith('["snapshot","values",') ? 0 : 1
+          const bv = bp.startsWith('["snapshot","values",') ? 0 : 1
+          return av - bv
+        })
+        for (const part of addedParts) {
           const key = String(part.path)
           const path = JSON.parse(key) as string[]
           const rawBody = String(part.body)
           const parsed = JSON.parse(rawBody)
           let value: unknown = parsed
           if (mightContainAuthUrlRaw(rawBody) && unknownContainsAuthUrl(parsed)) {
-            const scrubbed = scrubSinglePart(path, parsed, jRenames, jNodeIds)
+            const scrubbed = scrubSinglePart(path, parsed, jobScopeRenames, jNodeIds)
             value = scrubbed.value
+            if (scrubbed.fieldRenames) {
+              for (const [parentKey, map] of scrubbed.fieldRenames.byParent) {
+                for (const [oldName, newName] of map) recordParentRename(jobScopeRenames, parentKey, oldName, newName)
+              }
+              for (const [nodeId, newName] of scrubbed.fieldRenames.byNodeId) jobScopeRenames.byNodeId.set(nodeId, newName)
+            }
             if (scrubbed.valueId) {
               const jobValKey = `${jobId}\0${scrubbed.valueId}`
               mergeScopedRenames(renamesByJobValue, jobValKey, scrubbed.fieldRenames)
@@ -770,7 +813,7 @@ function scrubCheckpointsAndParts(
   return true
 }
 
-function scrubArchiveAuthUrls(db: DatabaseSync): boolean {
+function scrubArchiveAuthUrls(db: DatabaseSync, scrubbedRememberedAccounts?: string[]): boolean {
   let modified = false
   const taintedJobs = new Set<string>()
   const tableNames = new Set(
@@ -864,7 +907,7 @@ function scrubArchiveAuthUrls(db: DatabaseSync): boolean {
     }
   }
   if (tableNames.has('connection')) {
-    const rows = db.prepare('SELECT profile,id,target FROM connection').all()
+    const rows = db.prepare('SELECT profile,id,target,state FROM connection').all()
     const updateConn = db.prepare("UPDATE connection SET target=?, state='forgotten' WHERE profile=? AND id=?")
     const deleteAssign = tableNames.has('assignment')
       ? db.prepare('DELETE FROM assignment WHERE profile=? AND id=?')
@@ -875,8 +918,28 @@ function scrubArchiveAuthUrls(db: DatabaseSync): boolean {
       try {
         const parsedTarget = JSON.parse(rawTarget) as Record<string, unknown>
         const base = typeof parsedTarget.baseUrl === 'string' ? parsedTarget.baseUrl : ''
-        const badBase = Boolean(base && (containsAuthUrl(base) || /^https?:\/\/auth\.openai\.com(?:\/|$)/i.test(base)))
+        const badBase = isDisallowedAuthBaseUrl(base)
         if (!badBase && !unknownContainsAuthUrl(parsedTarget)) continue
+        // Capture the original OS keychain account identifier in memory BEFORE rewriting baseUrl so startup
+        // can remove any remembered credential without persisting the auth URL in SQLite (#6).
+        if (
+          scrubbedRememberedAccounts &&
+          String(row.state) !== 'forgotten' &&
+          parsedTarget.credential === 'remembered' &&
+          typeof parsedTarget.id === 'string' &&
+          typeof parsedTarget.provider === 'string' &&
+          typeof parsedTarget.baseUrl === 'string' &&
+          typeof parsedTarget.model === 'string'
+        ) {
+          scrubbedRememberedAccounts.push(
+            connectionKeyringAccount(String(row.profile), {
+              id: parsedTarget.id,
+              provider: parsedTarget.provider,
+              baseUrl: parsedTarget.baseUrl,
+              model: parsedTarget.model,
+            }),
+          )
+        }
         if (badBase) parsedTarget.baseUrl = 'https://redacted.invalid'
         const scrubbed = scrubUnknownStringsAuthUrls(parsedTarget).value
         deleteAssign?.run(row.profile, row.id)
@@ -943,7 +1006,7 @@ function scrubArchiveAuthUrls(db: DatabaseSync): boolean {
           ? (parsed.target as Record<string, unknown>)
           : null
         const targetBase = targetObj && typeof targetObj.baseUrl === 'string' ? targetObj.baseUrl : ''
-        const hasAuthBaseUrl = Boolean(targetBase && (containsAuthUrl(targetBase) || /^https?:\/\/auth\.openai\.com(?:\/|$)/i.test(targetBase)))
+        const hasAuthBaseUrl = isDisallowedAuthBaseUrl(targetBase)
         if (!hasAuthBaseUrl && !unknownContainsAuthUrl(parsed)) continue
         const jobId = String(row.job)
         const selRenames = emptyScopedRenames()
@@ -1307,7 +1370,7 @@ function assets(rows: ReturnType<typeof check>['rows'], source: string, destinat
   }
 }
 
-export function migrate(db: DatabaseSync) {
+export function migrate(db: DatabaseSync): { scrubbedKeyringAccounts: string[] } {
   try {
     if (db.isTransaction) invalid()
     const { version, initialized, rows } = check(db, 'open')
@@ -1326,7 +1389,29 @@ export function migrate(db: DatabaseSync) {
       }
       if (version !== CURRENT_VERSION) assets(rows, root)
     }
-    if (version === CURRENT_VERSION) return
+    const scrubbedKeyringAccounts: string[] = []
+    if (version === CURRENT_VERSION) {
+      // Repair any legacy v4 archive that persisted a disallowed auth.openai.com connection or selection baseUrl (#5, #6).
+      const hasLegacyAuthConn =
+        Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='connection'").get()) &&
+        Boolean(db.prepare("SELECT 1 FROM connection WHERE lower(target) LIKE '%auth.openai.com%' LIMIT 1").get())
+      const hasLegacyAuthSel =
+        Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='selection'").get()) &&
+        Boolean(db.prepare("SELECT 1 FROM selection WHERE lower(inputs) LIKE '%auth.openai.com%' LIMIT 1").get())
+      if (!hasLegacyAuthConn && !hasLegacyAuthSel) return { scrubbedKeyringAccounts }
+      db.exec('PRAGMA secure_delete=ON')
+      let modified = false
+      try {
+        db.exec('BEGIN IMMEDIATE')
+        if (!db.isTransaction) invalid()
+        modified = scrubArchiveAuthUrls(db, scrubbedKeyringAccounts)
+        if (modified) verifyCheckpoints(db)
+        db.exec('COMMIT')
+        if (db.isTransaction) invalid()
+      } finally { if (db.isTransaction) db.exec('ROLLBACK') }
+      if (modified) db.exec('VACUUM')
+      return { scrubbedKeyringAccounts }
+    }
     // Queue does not own the writer yet. Publish the entire schema and version together.
     db.exec('PRAGMA secure_delete=ON')
     let needsVacuum = false
@@ -1492,8 +1577,8 @@ export function migrate(db: DatabaseSync) {
         }
 
         // Scrub legacy auth URLs deterministically across every remaining table
-        // (project, extraction_schema, selection, part/checkpoint, correction, project_chat).
-        if (scrubArchiveAuthUrls(db)) {
+        // (project, extraction_schema, connection, selection, part/checkpoint, correction, project_chat).
+        if (scrubArchiveAuthUrls(db, scrubbedKeyringAccounts)) {
           needsVacuum = true
           verifyCheckpoints(db)
         }
@@ -1507,6 +1592,7 @@ export function migrate(db: DatabaseSync) {
         // Compact migrated database so no scrubbed legacy auth-URL bytes remain in unallocated SQLite pages.
         db.exec('VACUUM')
       }
+      return { scrubbedKeyringAccounts }
     } finally { if (db.isTransaction) db.exec('ROLLBACK') }
   } catch (error) { throw error instanceof ArchiveError ? error : Error('migration_failed') }
 }

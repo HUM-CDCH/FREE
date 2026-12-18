@@ -304,4 +304,16 @@ test('ProjectChatStore rejects active secrets and Codex login URLs with secret_i
   assert.equal(legit.entry.kind, 'instruction')
   assert.equal(legit.entry.text, 'https://example.org')
   assert.equal(legit.entry.answer, 'editor@example.org')
+
+  // #2: Valid RFC 3986 userinfo containing parentheses or apostrophes MUST still be rejected.
+  for (const credUrl of [
+    'https://reader:p(ass)@example.org/file',
+    "https://O'Neil:example@example.org/doc",
+  ]) {
+    assert.throws(
+      () => standaloneChat.append(p.id, { kind: 'message', role: 'user', text: `See ${credUrl}` }),
+      (err: Error) => err.message === 'secret_in_message',
+      `expected secret_in_message for: ${credUrl}`,
+    )
+  }
 })

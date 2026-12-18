@@ -281,3 +281,51 @@ export function sameTarget(current: Target | undefined, target: Target) {
     current.baseUrl === target.baseUrl && current.credential === target.credential &&
     current.contextTokens === target.contextTokens && current.maxTokens === target.maxTokens
 }
+
+/**
+ * Selects strictly the active batch/pilot jobs matching `directory.ts`'s `runningBatch`
+ * (`intent === 'RUN'` and `state === 'running' | 'queued'`, NEVER `PAUSING` jobs whose
+ * intent is already `'PAUSE'`), scoped strictly to the leading active batch's `batchId`
+ * (or the single leading job for legacy rows lacking `batchId`).
+ */
+export function stoppableActiveBatchJobs(jobs: readonly DesktopJobSummary[]): DesktopJobSummary[] {
+  const active = jobs.filter(
+    j =>
+      (j.inputs.mode === 'batch' || j.inputs.mode === 'sample' || Boolean(j.inputs.batchId))
+      && jobControls(j).canStop
+      && j.intent === 'RUN'
+      && (j.state === 'running' || j.state === 'queued'),
+  )
+  if (active.length === 0) return []
+  const lead = active[0]!
+  if (lead.inputs.batchId) {
+    return active.filter(j => j.inputs.batchId === lead.inputs.batchId)
+  }
+  return [lead]
+}
+
+/**
+ * Stops every unfinished job in the active batch/pilot. If one member transitioned to a terminal
+ * state (`terminal_extraction`) between the last poll and Stop, ignores that error and continues
+ * stopping all remaining jobs; surfaces any genuine non-terminal error after attempting every job.
+ */
+export async function stopActiveBatchJobs(
+  jobs: readonly DesktopJobSummary[],
+  stopJob: (id: string) => Promise<unknown>,
+): Promise<void> {
+  const runningBatchJobs = stoppableActiveBatchJobs(jobs)
+  let firstError: unknown = null
+  let hasError = false
+  for (const batchJob of runningBatchJobs) {
+    try {
+      await stopJob(batchJob.id)
+    } catch (reason) {
+      if (errorCodeOf(reason) === 'terminal_extraction') continue
+      if (!hasError) {
+        hasError = true
+        firstError = reason
+      }
+    }
+  }
+  if (hasError) throw firstError
+}

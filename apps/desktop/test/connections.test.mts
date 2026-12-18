@@ -406,7 +406,6 @@ test('containsAuthUrl and Connections secret screening detect literal Unicode-es
     'See https:\\u002f\\u002fexample.org\\u002fdocs (no credentials)',
     'Contact alice@example.org about C:\\Users\\bob\\notes.txt',
     '{"website":"https://example.org","email":"editor@example.org"}',
-    "{'website':'https://example.org','email':'editor@example.org'}",
     '<https://example.org>, editor@example.org',
     '(https://example.org) editor@example.org',
   ]) {
@@ -415,10 +414,18 @@ test('containsAuthUrl and Connections secret screening detect literal Unicode-es
     assert.equal(await c.containsAnySecret(benign), false)
   }
 
-  // IPv6 host credentialed URL is still caught.
-  assert.equal(containsAuthUrl('https://alice:secret@[::1]:8080/v1'), true)
+  // #2: Valid RFC 3986 userinfo characters (apostrophes, parentheses) and IPv6 hosts are caught!
+  for (const rfc3986Cred of [
+    'https://alice:secret@[::1]:8080/v1',
+    'https://reader:p(ass)@example.org/file',
+    "https://O'Neil:example@example.org/doc",
+  ]) {
+    assert.equal(containsAuthUrl(rfc3986Cred), true, `expected containsAuthUrl to catch: ${rfc3986Cred}`)
+    assert.equal(c.containsActiveSecret(rfc3986Cred), true)
+    assert.equal(await c.containsAnySecret(rfc3986Cred), true)
+  }
 
-  // #7: OpenAI-compatible baseUrl MUST reject queryless Codex device and OAuth auth URLs.
+  // #5, #7: OpenAI-compatible baseUrl MUST reject queryless Codex device, OAuth, and explicit-port auth.openai.com URLs.
   for (const authEndpoint of [
     'https://auth.openai.com/codex/device',
     'https://auth.openai.com/codex/device/',
@@ -426,6 +433,8 @@ test('containsAuthUrl and Connections secret screening detect literal Unicode-es
     'https://auth.openai.com/oauth',
     'https://auth.openai.com/oauth/authorize',
     'https://auth.openai.com/v1',
+    'https://auth.openai.com:8443/v1',
+    'https://auth.openai.com:8443/codex/device',
   ]) {
     await assert.rejects(
       c.add({ provider: 'openai-compatible', model: 'manual/test', baseUrl: authEndpoint }),

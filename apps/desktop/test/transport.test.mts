@@ -2322,9 +2322,27 @@ test('classifyHttp4xxError rejects Round 16 strict sub-parameter refusals (#9) w
         message: 'The model does not support response_format with strict mode.',
       },
     }),
+    // Round 17 #11 counterexamples:
+    JSON.stringify({
+      error: {
+        message: 'The model does not support response_format when strict=true.',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'response_format is not supported with strict=true',
+      },
+    }),
+    JSON.stringify({
+      error: {
+        message: 'Unsupported response_format parameter: strict',
+        param: 'response_format',
+        code: 'unsupported_parameter',
+      },
+    }),
   ]
   for (const payload of r16Counterexamples) {
-    assert.equal(classifyHttp4xxError(payload), null, `expected null for R16 #9 refusal: ${payload}`)
+    assert.equal(classifyHttp4xxError(payload), null, `expected null for R16/R17 refusal: ${payload}`)
   }
 
   // Genuine top-level mechanism refusals using the same prepositions MUST still classify as 'structured_output'.
@@ -2332,6 +2350,8 @@ test('classifyHttp4xxError rejects Round 16 strict sub-parameter refusals (#9) w
     'response_format: json_schema is not supported',
     'json_schema is not supported inside response_format',
     'The model does not support response_format with this model.',
+    'Unsupported response_format parameter: json_schema',
+    'response_format is not supported with this model.',
   ]) {
     assert.equal(
       classifyHttp4xxError(JSON.stringify({ error: { message, param: 'response_format', code: 'unsupported_parameter' } })),

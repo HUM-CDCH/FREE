@@ -147,12 +147,15 @@ function pdf<T>(request: { ocr: boolean; ocrModel?: OcrModel; pdf?: string; run?
   })
 }
 
-function open(db: DatabaseSync, profile: string) {
+function open(db: DatabaseSync, profile: string, scrubbedKeyringAccounts: string[] = []) {
   const q = new Queue(db)
   q.recover()
   const library = new Library(q, profile, (pdfPath, run, ocr, ocrModel) => pdf({ pdf: pdfPath, run, ocr, ocrModel }, manifest))
   library.reconcile()
   const connections = new Connections(q, profile)
+  if (scrubbedKeyringAccounts.length) {
+    void connections.deleteKeyringAccounts(scrubbedKeyringAccounts)
+  }
 
   const hasActiveCodexJob = () => {
     const rows = q.db.prepare(`

@@ -22,7 +22,7 @@ function regular(file: string) {
   return stat
 }
 
-export function access(root: string, open: (db: DatabaseSync, profile: string) => Call) {
+export function access(root: string, open: (db: DatabaseSync, profile: string, scrubbedKeyringAccounts: string[]) => Call) {
   const marker = join(root, 'selector.json')
   const directory = (token: string) => token === 'original' ? root : join(root, token)
   let current: z.infer<typeof selector> = { active: 'original' }
@@ -65,6 +65,7 @@ export function access(root: string, open: (db: DatabaseSync, profile: string) =
     const handle = new DatabaseSync(path, { readOnly, defensive: true })
     try {
       handle.exec('PRAGMA trusted_schema=OFF')
+      let scrubbedKeyringAccounts: string[] = []
       if (readOnly) validate(handle, profile)
       else {
         const version = handle.prepare('PRAGMA user_version').get()?.user_version
@@ -73,9 +74,9 @@ export function access(root: string, open: (db: DatabaseSync, profile: string) =
         // A newly restored copy already has a verified backup at its source.
         if (mode === 'active' && populated && (version === 0 || version === 1 || version === 2 || version === 3))
           backup(handle, profile, join(dirname(root), 'FREE-' + randomUUID()))
-        migrate(handle)
+        scrubbedKeyringAccounts = migrate(handle).scrubbedKeyringAccounts
       }
-      return handle
+      return { db: handle, scrubbedKeyringAccounts }
     } catch (reason) { handle.close(); throw reason }
   }
 
@@ -86,8 +87,9 @@ export function access(root: string, open: (db: DatabaseSync, profile: string) =
       if (JSON.stringify(parsed) !== original) throw Error('invalid_archive')
       current = parsed
     }
-    db = connect(current.active)
-    workspace = open(db, directory(current.active))
+    const opened = connect(current.active)
+    db = opened.db
+    workspace = open(db, directory(current.active), opened.scrubbedKeyringAccounts)
   } catch (reason) {
     db?.close()
     error = code(reason, 'invalid_archive')
@@ -137,12 +139,12 @@ export function access(root: string, open: (db: DatabaseSync, profile: string) =
         const {source} = z.strictObject({source: z.string()}).parse(params)
         const active = 'archive-' + randomUUID()
         restore(outside(source), directory(active))
-        connect(active, 'restore').close()
+        connect(active, 'restore').db.close()
         publish({ active, former: workspace ? current.active : current.former })
       } else {
         empty.parse(params)
         if (!current.former) throw Error('invalid_archive')
-        connect(current.former, 'verify').close()
+        connect(current.former, 'verify').db.close()
         publish({ active: current.former, former: current.active })
       }
       return null

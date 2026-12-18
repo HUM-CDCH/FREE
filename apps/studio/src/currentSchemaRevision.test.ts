@@ -2205,4 +2205,130 @@ describe('Issue #491 sync, pre-init conflict, and templateRunBlocker', () => {
     ])
     controller.dispose()
   })
+
+  it('increments draftVersion on setRecordScope and never rolls back durable R2 when a concurrent scope change fails (Round 17 #9)', async () => {
+    const rev1: SchemaRevision = {
+      ...revision(1, 'title'),
+      recordDescription: 'One letter.',
+      recordScope: 'document',
+    }
+    const r2Gate = Promise.withResolvers<void>()
+    let appendCalls = 0
+    let failScopeAppend = true
+    const committed: Array<{ expected: number; fields: string[]; recordScope?: RecordScope }> = []
+    const persistence = durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: rev1,
+      debounceMs: 0,
+      initialize: async () => rev1,
+      append: async (_schemaId, expected, def, _coverage, recordScope) => {
+        appendCalls += 1
+        if (appendCalls === 1) {
+          // R2 durable commit waits so researcher can toggle Record Scope mid-commit.
+          await r2Gate.promise
+          committed.push({ expected, fields: def.schemaNodes.map(n => n.name), recordScope })
+          return {
+            ...revision(2, def.schemaNodes[0]?.name ?? 'saved'),
+            ...def,
+            recordScope: recordScope ?? 'document',
+          }
+        }
+        if (failScopeAppend) {
+          failScopeAppend = false
+          throw new Error('network_blip')
+        }
+        committed.push({ expected, fields: def.schemaNodes.map(n => n.name), recordScope })
+        return {
+          ...revision(expected + 1, def.schemaNodes[0]?.name ?? 'saved'),
+          ...def,
+          recordScope: recordScope ?? 'document',
+        }
+      },
+      listRevisions: async () => [],
+      getRevision: async () => rev1,
+    })
+    const controller = createSchemaEditorController(persistence, {
+      initialDraft: { recordDescription: rev1.recordDescription, schemaNodes: rev1.schemaNodes },
+      initialRevisionNumber: 1,
+      initialExtractableRevisionId: rev1.schemaRevisionId,
+    })
+
+    // 1. Start regeneration -> model finishes immediately and enters durable R2 commit.
+    const regen = controller.generate(async () => ({ _description: 'Letters v2.', sender: 'string' }))
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(controller.snapshot().committingGeneration).toBe(true)
+
+    // 2. While R2 is committing, researcher changes Record Scope -> draftVersion MUST increment.
+    const versionBeforeScope = controller.snapshot().draftVersion
+    controller.setRecordScope('records')
+    expect(controller.snapshot().draftVersion).toBe(versionBeforeScope + 1)
+
+    // 3. R2 commits durably, then the chained R3 scope-change append fails with 'network_blip'.
+    r2Gate.resolve()
+    await regen
+
+    // Controller MUST NOT roll back to R1! It must reflect durable R2 fields, keep 'records' scope,
+    // and show save status 'error' (never falsely showing R1 as 'saved').
+    const afterFailure = controller.snapshot()
+    expect(afterFailure.save?.status).toBe('error')
+    expect(afterFailure.save?.acknowledged.schemaRevisionId).toBe('rev-2')
+    expect(afterFailure.save?.acknowledged.revisionNumber).toBe(2)
+    expect(afterFailure.draft?.schemaNodes.map(n => n.name)).toEqual(['sender'])
+    expect(afterFailure.recordScope).toBe('records')
+    expect(afterFailure.extractableSchemaRevisionId).toBeNull()
+
+    // 4. Retrying the failed scope save commits R3 on top of R2 with 'records' scope cleanly.
+    await controller.flush()
+    expect(committed).toEqual([
+      { expected: 1, fields: ['sender'], recordScope: undefined },
+      { expected: 2, fields: ['sender'], recordScope: 'records' },
+    ])
+    expect(controller.snapshot().save?.status).toBe('saved')
+    expect(controller.snapshot().save?.acknowledged.revisionNumber).toBe(3)
+    expect(controller.snapshot().recordScope).toBe('records')
+    controller.dispose()
+
+    // 5. Contrast: if R2 itself fails (acknowledged stays R1) while researcher changes Record Scope,
+    //    keep the researcher's Record Scope choice on R1 without leaking failed R2 fields into persistence!
+    const r2FailGate = Promise.withResolvers<void>()
+    let failFirst = true
+    const r1Appends: Array<{ fields: string[]; recordScope?: RecordScope }> = []
+    const ctrl2 = createSchemaEditorController(durableSchemaPersistence({
+      projectContextId: 'project-1',
+      initial: rev1,
+      debounceMs: 60_000,
+      initialize: async () => rev1,
+      append: async (_schemaId, expected, def, _coverage, recordScope) => {
+        if (failFirst) {
+          failFirst = false
+          await r2FailGate.promise
+          throw new Error('r2_failed')
+        }
+        r1Appends.push({ fields: def.schemaNodes.map(n => n.name), recordScope })
+        return {
+          ...revision(expected + 1, def.schemaNodes[0]?.name ?? 'saved'),
+          ...def,
+          recordScope: recordScope ?? 'document',
+        }
+      },
+      listRevisions: async () => [],
+      getRevision: async () => rev1,
+    }), {
+      initialDraft: { recordDescription: rev1.recordDescription, schemaNodes: rev1.schemaNodes },
+      initialRevisionNumber: 1,
+      initialExtractableRevisionId: rev1.schemaRevisionId,
+    })
+    const failedRegen = ctrl2.generate(async () => ({ _description: 'Failed R2', hidden_r2_field: 'string' }))
+    await Promise.resolve()
+    await Promise.resolve()
+    ctrl2.setRecordScope('records')
+    r2FailGate.resolve()
+    await failedRegen
+    expect(ctrl2.snapshot().draft?.schemaNodes.map(n => n.name)).toEqual(['title'])
+    expect(ctrl2.snapshot().recordScope).toBe('records')
+    await ctrl2.flush()
+    expect(r1Appends).toEqual([{ fields: ['title'], recordScope: 'records' }])
+    ctrl2.dispose()
+  })
 })

@@ -103,6 +103,7 @@ const generateSchemaParams = z.strictObject({
   recordScope: recordScopeSchema.nullish(),
   generateToken: uuid.optional(),
   expectedTarget: expectedTargetSchema.nullish(),
+  expectedExtractTarget: expectedTargetSchema.nullish(),
   operationId: uuid,
 })
 const schemaChatParams = z.strictObject({
@@ -116,6 +117,7 @@ const schemaChatParams = z.strictObject({
   where: chatWhereSchema.nullish(),
   expectedTarget: expectedTargetSchema.nullish(),
   expectedSchemaTarget: expectedTargetSchema.nullish(),
+  expectedExtractTarget: expectedTargetSchema.nullish(),
   operationId: uuid,
 })
 const editSchemaParams = z.strictObject({
@@ -130,6 +132,7 @@ const editSchemaParams = z.strictObject({
   editToken: uuid.optional(),
   expectedTarget: expectedTargetSchema.nullish(),
   expectedSchemaTarget: expectedTargetSchema.nullish(),
+  expectedExtractTarget: expectedTargetSchema.nullish(),
   operationId: uuid,
 })
 const proposeCorrectionsParams = z.strictObject({
@@ -142,6 +145,7 @@ const proposeCorrectionsParams = z.strictObject({
   correctionToken: uuid.optional(),
   expectedTarget: expectedTargetSchema.nullish(),
   expectedSchemaTarget: expectedTargetSchema.nullish(),
+  expectedExtractTarget: expectedTargetSchema.nullish(),
   operationId: uuid,
 })
 const previewSchemaImportParams = z.strictObject({
@@ -910,7 +914,11 @@ export class Workspace {
         this.assertProject(p.projectId)
         for (const sourceId of p.sourceRevisionIds) this.assertProjectSource(p.projectId, sourceId)
         const liveSchemaTarget = connections.effective('schema')
+        const liveExtractTarget = connections.effective('extract')
         if (p.expectedTarget !== undefined && !isDeepStrictEqual(liveSchemaTarget ?? null, p.expectedTarget)) {
+          throw Error('connection_changed')
+        }
+        if (p.expectedExtractTarget !== undefined && !isDeepStrictEqual(liveExtractTarget ?? null, p.expectedExtractTarget)) {
           throw Error('connection_changed')
         }
         let expectedSchemaTarget: Target | undefined
@@ -973,6 +981,9 @@ export class Workspace {
         if (p.expectedSchemaTarget !== undefined && !isDeepStrictEqual(liveSchemaTarget ?? null, p.expectedSchemaTarget)) {
           throw Error('connection_changed')
         }
+        if (p.expectedExtractTarget !== undefined && !isDeepStrictEqual(liveExtractTarget ?? null, p.expectedExtractTarget)) {
+          throw Error('connection_changed')
+        }
         const expectedTargets = { chat: liveChatTarget, schema: liveSchemaTarget, extract: liveExtractTarget }
         const expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
         const currentSchema = p.currentSchema == null ? null : parseDraft(p.currentSchema)
@@ -1010,6 +1021,9 @@ export class Workspace {
           }
         }
         if (p.expectedSchemaTarget !== undefined && !isDeepStrictEqual(liveSchemaTarget ?? null, p.expectedSchemaTarget)) {
+          throw Error('connection_changed')
+        }
+        if (p.expectedExtractTarget !== undefined && !isDeepStrictEqual(liveExtractTarget ?? null, p.expectedExtractTarget)) {
           throw Error('connection_changed')
         }
         let expectedSchemaTarget: Target | undefined
@@ -1066,10 +1080,14 @@ export class Workspace {
         this.assertProject(p.projectId)
         const liveChatTarget = connections.effective('chat')
         const liveSchemaTarget = connections.effective('schema')
+        const liveExtractTarget = connections.effective('extract')
         if (p.expectedTarget !== undefined && !isDeepStrictEqual(liveChatTarget ?? null, p.expectedTarget)) {
           throw Error('connection_changed')
         }
         if (p.expectedSchemaTarget !== undefined && !isDeepStrictEqual(liveSchemaTarget ?? null, p.expectedSchemaTarget)) {
+          throw Error('connection_changed')
+        }
+        if (p.expectedExtractTarget !== undefined && !isDeepStrictEqual(liveExtractTarget ?? null, p.expectedExtractTarget)) {
           throw Error('connection_changed')
         }
         let expectedChatTarget: Target | undefined
@@ -1263,9 +1281,22 @@ export class Workspace {
         return connections.assign(params)
       case 'forget': {
         const { id } = byId.parse(params)
-        this.clearPins()
-        engine.evictConnectionPins(id)
-        return connections.forget(id)
+        return (async () => {
+          try {
+            await connections.forget(id)
+            this.clearPins()
+            engine.evictConnectionPins(id)
+          } catch (error) {
+            // Only evict pins if the SQLite revocation actually committed (e.g. state='revoked'
+            // before an OS keychain error); never drop pins when revocation itself failed (#4).
+            const live = connections.list().find(t => t.id === id)
+            if (!live || live.credential === 'forgotten') {
+              this.clearPins()
+              engine.evictConnectionPins(id)
+            }
+            throw error
+          }
+        })()
       }
       case 'probe': {
         const { id } = byId.parse(params)

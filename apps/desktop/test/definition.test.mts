@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { rmSync, writeFileSync } from 'node:fs'
 import { fixture, definition } from './archive.mts'
 import { DefinitionStore, MAX_SCHEMA_DEFINITION_BYTES, parseDraft, validateExecutableDefinition } from '../src/definition.ts'
 import { directory } from '../src/directory.ts'
@@ -738,4 +739,82 @@ test('schema definition size cap rejects definitions over 4 MiB with schema_too_
     (err: Error) => err.message === 'schema_too_large',
   )
   assert.equal(store.listSchemaRevisions(initial.extractionSchemaId).length, 1)
+})
+
+test('directory scopes pendingExtractionSourceDocumentCount per template so another template run does not mark a completed PDF pending again (#8)', async (t) => {
+  const { q, lib, db, file } = fixture(t)
+  const store = new DefinitionStore(q)
+  const reviews = new Reviews(q)
+  const project = lib.create('Multi-Template Pending')
+  const s1 = await lib.importPDF(project.id, file)
+  const file2 = file + '.second.pdf'
+  writeFileSync(file2, '%PDF-1.4\n% second doc for multi-template pending\n')
+  t.after(() => rmSync(file2, { force: true }))
+  const s2 = await lib.importPDF(project.id, file2)
+
+  const revA = store.initializeSchemaRevision({
+    projectId: project.id,
+    name: 'Template A',
+    definition: {
+      recordScope: 'document',
+      recordDescription: 'Record A',
+      schemaNodes: [{ id: 'a-1', name: 'title', type: 'string' }],
+    },
+  })
+  const revB = store.initializeSchemaRevision({
+    projectId: project.id,
+    name: 'Template B',
+    definition: {
+      recordScope: 'document',
+      recordDescription: 'Record B',
+      schemaNodes: [{ id: 'b-1', name: 'author', type: 'string' }],
+    },
+  })
+
+  const runComplete = (source: typeof s1, rev: typeof revA) => {
+    const selId = randomUUID()
+    const job = q.admit(randomUUID(), {
+      projectId: project.id,
+      sourceRevisionId: source.id,
+      documentId: source.documentId,
+      schemaRevisionId: rev.id,
+      selectionId: selId,
+      generation: source.generation,
+      strategy: 'ARTICLE',
+      model: 'test',
+      mode: 'single',
+    })
+    const claimed = q.claim()!
+    q.publish(claimed, 1, {
+      snapshot: {
+        values: [],
+        records: [{ title: 'Ok' }],
+        coverage: { processingComplete: true, sourceGeneration: source.generation },
+      },
+      answers: {},
+    }, true)
+    return job
+  }
+
+  // Complete & finalize Template A on PDF 1, then approve Template A.
+  const jobA1 = runComplete(s1, revA)
+  reviews.finalize(jobA1.id, 1, 0)
+  store.stabiliseSchemaRevision(revA.id)
+
+  // Now run Template B on PDF 1 (globally newer job on PDF 1!).
+  runComplete(s1, revB)
+
+  const dir1 = directory(db)
+  const proj1 = dir1.projects[0]!
+  const sumA1 = proj1.schemaSummaries!.find(s => s.extractionSchemaId === revA.extractionSchemaId)!
+  const sumB1 = proj1.schemaSummaries!.find(s => s.extractionSchemaId === revB.extractionSchemaId)!
+  assert.equal(sumA1.pendingExtractionSourceDocumentCount, 1, 'PDF 1 completed under Template A MUST NOT become pending again after Template B runs (#8)')
+  assert.equal(sumB1.pendingExtractionSourceDocumentCount, 1)
+
+  // Complete Template A on PDF 2 -> Template A now has 0 pending docs (phase: 'review')!
+  runComplete(s2, revA)
+  const dir2 = directory(db)
+  const sumA2 = dir2.projects[0]!.schemaSummaries!.find(s => s.extractionSchemaId === revA.extractionSchemaId)!
+  assert.equal(sumA2.pendingExtractionSourceDocumentCount, 0)
+  assert.equal(sumA2.phase, 'review')
 })
