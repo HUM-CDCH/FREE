@@ -273,91 +273,116 @@ test('production: the Qwen4 overlay replaces the instruction model, its image an
   assert.equal(evaluation.services.eval_watcher.environment.KEI_EXTRACT_MODEL, command[0])
 })
 
-test('production: the Spark ordinary overlay keeps NuExtract co-resident with Qwen4 concurrency 4 and backpressure', () => {
-  const overlays = ['-f', 'compose.gpu.yaml', '-f', 'compose.qwen4.yaml', '-f', 'compose.spark-ordinary.yaml']
-  const config = renderProductionCompose(completeProductionEnvironment('/tmp/free-test-client.pem'), overlays)
-  const image = 'vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286'
-  assertOwnedParsingTopology(config, true, { chunks: '4', instructImage: image, remoteCode: true, toolParser: 'qwen4' })
-  const server = config.services.extraction_model
-  const command = server.command
-  const flag = (name) => command[command.indexOf(name) + 1]
-  assert.equal(command[0], 'Qwen/Qwen4-35B-A3B-FP8')
-  assert.equal(flag('--revision'), '4d35041fcd017a5608bd83bb65388757919d029c')
-  assert.equal(flag('--max-model-len'), '32768')
-  assert.equal(flag('--max-num-seqs'), '4')
-  assert.equal(flag('--gpu-memory-utilization'), '0.62')
-  assert.equal(flag('--attention-config.indexer_kv_dtype'), 'fp8')
-  assert.equal(flag('--kv-cache-dtype'), 'fp8')
-  assert.equal(flag('--tool-call-parser'), 'qwen4')
-  assert.equal(flag('--reasoning-parser'), 'qwen4')
-  assert.deepEqual(JSON.parse(flag('--default-chat-template-kwargs')), { enable_thinking: false })
-  assert.deepEqual(JSON.parse(flag('--speculative-config')), {
-    method: 'mtp',
-    num_speculative_tokens: 3,
-    index_share_for_mtp_iteration: true,
+for (const [profile, memory] of [['ordinary', '0.62'], ['benchmark', '0.66']]) {
+  test(`production: Spark ${profile} serves eight Qwen4 sequences without NuExtract`, () => {
+    const cert = '/tmp/free-test-client.pem'
+    const overlays = ['-f', 'compose.gpu.yaml', '-f', 'compose.qwen4.yaml', '-f', `compose.spark-${profile}.yaml`]
+    const config = renderProductionCompose(completeProductionEnvironment(cert), overlays)
+    const services = config.services
+    const image = 'vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286'
+    const server = services.extraction_model
+    const command = server.command
+    const flag = (name) => command[command.indexOf(name) + 1]
+    assert.equal(server.image, image)
+    assert.equal(server.environment.VLLM_USE_RUST_FRONTEND, '1')
+    assert.equal(command[0], 'Qwen/Qwen4-35B-A3B-FP8')
+    assert.equal(flag('--revision'), '4d35041fcd017a5608bd83bb65388757919d029c')
+    assert.equal(flag('--max-model-len'), '32768')
+    assert.equal(flag('--max-num-seqs'), '8')
+    assert.equal(flag('--gpu-memory-utilization'), memory)
+    assert.equal(flag('--attention-config.indexer_kv_dtype'), 'fp8')
+    assert.equal(flag('--kv-cache-dtype'), 'fp8')
+    assert.equal(flag('--tool-call-parser'), 'qwen4')
+    assert.equal(flag('--reasoning-parser'), 'qwen4')
+    assert.equal(command.includes('--trust-remote-code'), true)
+    assert.equal(command.includes('--enable-prefix-caching'), true)
+    assert.equal(command.includes('--disable-flashinfer-autotune'), true)
+    assert.equal(command.includes('--enable-auto-tool-choice'), true)
+    assert.deepEqual(JSON.parse(flag('--default-chat-template-kwargs')), { enable_thinking: false })
+    assert.deepEqual(JSON.parse(flag('--speculative-config')), {
+      method: 'mtp',
+      num_speculative_tokens: 3,
+      index_share_for_mtp_iteration: true,
+    })
+    assert.equal(services.nuextract_model.scale ?? services.nuextract_model.deploy?.replicas, 0)
+    for (const service of Object.values(services)) {
+      assert.equal(service.depends_on?.nuextract_model, undefined)
+    }
+    for (const name of ['parsing_service', 'parsing_worker']) {
+      assert.equal(services[name].environment.KEI_NUEXTRACT_MODEL, '')
+    }
+    assert.equal(server.depends_on.ocr_model.condition, 'service_healthy')
+    assert.equal(services.studio.depends_on.db.condition, 'service_healthy')
+    assert.equal(services.studio.depends_on.parsing_service.condition, 'service_healthy')
+    assert.equal(services.studio.depends_on.extraction_model.condition, 'service_healthy')
+    assert.equal(services.parsing_worker.environment.KEI_NUEXTRACT_URL, '')
+    assert.equal(services.parsing_worker.environment.KEI_PRIORITY_URLS, '')
+    assert.equal(services.parsing_worker.environment.KEI_CATALOG_CHUNKS, '8')
+    assert.equal(services.parsing_worker.environment.KEI_MAX_INFLIGHT_TOKENS, '131072')
+    assert.equal(services.parsing_worker.environment.KEI_MAX_ENDPOINT_INFLIGHT, '8')
+    assert.equal(services.parsing_worker.environment.KEI_OCR_PREFETCH, '1')
+    assert.equal(services.parsing_service.environment.KEI_NUEXTRACT_URL, '')
+    assert.equal(services.parsing_service.environment.KEI_OCR_PREFETCH, '1')
+    assert.equal(services.studio.environment.FREE_DEPLOYMENT_NUEXTRACT_URL, '')
+    assert.equal(services.studio.environment.FREE_DEPLOYMENT_INSTRUCT_MODEL, 'Qwen/Qwen4-35B-A3B-FP8')
+    assert.equal(services.gliformer_model, undefined)
+    // No DB/admin/secret credential leaks into parsing API or model servers.
+    assert.deepEqual(Object.keys(services.parsing_service.environment).filter((name) => /DATABASE|POSTGRES/.test(name)), [])
+    for (const name of ['parsing_service', 'extraction_model', 'ocr_model', 'nuextract_model']) {
+      assert.equal(services[name].environment?.FREE_ADMIN_DATABASE_URL, undefined, name)
+      assert.equal(services[name].environment?.FREE_KEI_POSTGRES_PASSWORD, undefined, name)
+      assert.equal(services[name].environment?.FREE_KEI_QUEUE_DATABASE_URL, undefined, name)
+      assert.ok(Object.values(services[name].environment ?? {}).every((value) => !String(value).includes('a'.repeat(64))), name)
+    }
   })
-  assert.equal(command.includes('--disable-flashinfer-autotune'), true)
-  assert.equal(config.services.parsing_worker.environment.KEI_MAX_INFLIGHT_TOKENS, '131072')
-  assert.equal(config.services.parsing_worker.environment.KEI_MAX_ENDPOINT_INFLIGHT, '4')
-  assert.equal(config.services.parsing_worker.environment.KEI_OCR_PREFETCH, '1')
-  assert.equal(config.services.parsing_service.environment.KEI_OCR_PREFETCH, '1')
-  assert.equal(config.services.gliformer_model, undefined)
-})
+}
 
-test('production: the Spark benchmark overlay configures Article-only Qwen4 without NuExtract dependencies or secret leaks', () => {
-  const cert = '/tmp/free-test-client.pem'
-  const overlays = ['-f', 'compose.gpu.yaml', '-f', 'compose.qwen4.yaml', '-f', 'compose.spark-benchmark.yaml']
-  const config = renderProductionCompose(completeProductionEnvironment(cert), overlays)
-  const services = config.services
-  const image = 'vllm/vllm-openai:qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286'
-  const server = services.extraction_model
-  const command = server.command
-  const flag = (name) => command[command.indexOf(name) + 1]
-  assert.equal(server.image, image)
-  assert.equal(server.environment.VLLM_USE_RUST_FRONTEND, '1')
-  assert.equal(command[0], 'Qwen/Qwen4-35B-A3B-FP8')
-  assert.equal(flag('--revision'), '4d35041fcd017a5608bd83bb65388757919d029c')
-  assert.equal(flag('--max-model-len'), '32768')
-  assert.equal(flag('--max-num-seqs'), '8')
-  assert.equal(flag('--gpu-memory-utilization'), '0.66')
-  assert.equal(flag('--attention-config.indexer_kv_dtype'), 'fp8')
-  assert.equal(flag('--kv-cache-dtype'), 'fp8')
-  assert.equal(flag('--tool-call-parser'), 'qwen4')
-  assert.equal(flag('--reasoning-parser'), 'qwen4')
-  assert.equal(command.includes('--trust-remote-code'), true)
-  assert.equal(command.includes('--enable-prefix-caching'), true)
-  assert.equal(command.includes('--disable-flashinfer-autotune'), true)
-  assert.equal(command.includes('--enable-auto-tool-choice'), true)
-  assert.deepEqual(JSON.parse(flag('--default-chat-template-kwargs')), { enable_thinking: false })
-  assert.deepEqual(JSON.parse(flag('--speculative-config')), {
-    method: 'mtp',
-    num_speculative_tokens: 3,
-    index_share_for_mtp_iteration: true,
-  })
-  assert.equal(server.depends_on.nuextract_model, undefined)
-  assert.equal(server.depends_on.ocr_model.condition, 'service_healthy')
-  assert.equal(services.studio.depends_on.nuextract_model, undefined)
-  assert.equal(services.studio.depends_on.db.condition, 'service_healthy')
-  assert.equal(services.studio.depends_on.parsing_service.condition, 'service_healthy')
-  assert.equal(services.studio.depends_on.extraction_model.condition, 'service_healthy')
-  assert.equal(services.parsing_worker.environment.KEI_NUEXTRACT_URL, '')
-  assert.equal(services.parsing_worker.environment.KEI_PRIORITY_URLS, '')
-  assert.equal(services.parsing_worker.environment.KEI_CATALOG_CHUNKS, '8')
-  assert.equal(services.parsing_worker.environment.KEI_MAX_INFLIGHT_TOKENS, '131072')
-  assert.equal(services.parsing_worker.environment.KEI_MAX_ENDPOINT_INFLIGHT, '8')
-  assert.equal(services.parsing_worker.environment.KEI_OCR_PREFETCH, '1')
-  assert.equal(services.parsing_service.environment.KEI_NUEXTRACT_URL, '')
-  assert.equal(services.parsing_service.environment.KEI_OCR_PREFETCH, '1')
-  assert.equal(services.studio.environment.FREE_DEPLOYMENT_NUEXTRACT_URL, '')
-  assert.equal(services.studio.environment.FREE_DEPLOYMENT_INSTRUCT_MODEL, 'Qwen/Qwen4-35B-A3B-FP8')
-  assert.equal(services.gliformer_model, undefined)
-  // No DB/admin/secret credential leaks into parsing API or model servers.
-  assert.deepEqual(Object.keys(services.parsing_service.environment).filter((name) => /DATABASE|POSTGRES/.test(name)), [])
-  for (const name of ['parsing_service', 'extraction_model', 'ocr_model', 'nuextract_model']) {
-    assert.equal(services[name].environment?.FREE_ADMIN_DATABASE_URL, undefined, name)
-    assert.equal(services[name].environment?.FREE_KEI_POSTGRES_PASSWORD, undefined, name)
-    assert.equal(services[name].environment?.FREE_KEI_QUEUE_DATABASE_URL, undefined, name)
-    assert.ok(Object.values(services[name].environment ?? {}).every((value) => !String(value).includes('a'.repeat(64))), name)
+test('Spark switch checks the active profile and propagates command and restore failures', {
+  skip: process.platform === 'win32',
+}, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'spark-switch-'))
+  try {
+    // Keep every Compose action inside the fixture, including the EXIT trap.
+    writeFileSync(join(dir, 'docker'), `#!/usr/bin/env bash
+set -eu
+if [[ $1 == inspect ]]; then
+  case $3 in
+    *config-hash*) echo "$4" ;;
+    *) echo healthy ;;
+  esac
+  exit 0
+fi
+shift
+while [[ $1 == -f ]]; do profile=$2; shift 2; done
+case "$1" in
+  config) if [[ $2 == --hash ]]; then echo "$3 $3"; fi ;;
+  ps) if [[ $3 == --status ]]; then echo "$NU"; else echo "$3"; fi ;;
+  exec) echo "$ACTIVE" ;;
+  up)
+    [[ "$*" == "up -d --no-deps --no-build --wait --wait-timeout 600 extraction_model" ]]
+    echo "$profile" >> "$TRACE"
+    if [[ $profile == *ordinary* && $FAIL_RESTORE == 1 ]]; then exit 1; fi ;;
+  *) exit 20 ;;
+esac
+`, { mode: 0o755 })
+    const trace = join(dir, 'trace')
+    function run(command, options = {}) {
+      writeFileSync(trace, '')
+      const result = spawnSync('bash', ['scripts/spark-benchmark.sh', '--', 'bash', '-c', command], {
+        cwd: ROOT, encoding: 'utf8', timeout: 15_000,
+        env: { PATH: `${dir}:${process.env.PATH}`, TRACE: trace, ACTIVE: '0', NU: '', FAIL_RESTORE: '0', ...options },
+      })
+      return [result.status, readFileSync(trace, 'utf8').trim()]
+    }
+    const cycle = 'compose.spark-benchmark.yaml\ncompose.spark-ordinary.yaml'
+    assert.deepEqual(run('exit 0'), [0, cycle])
+    assert.deepEqual(run('exit 7'), [7, cycle])
+    assert.deepEqual(run('kill -TERM "$PPID"'), [143, cycle])
+    assert.deepEqual(run('exit 0', { FAIL_RESTORE: '1' }), [1, cycle])
+    assert.deepEqual(run('exit 0', { ACTIVE: '1' }), [1, ''])
+    assert.deepEqual(run('exit 0', { NU: 'running' }), [1, ''])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 

@@ -638,6 +638,3 @@ def test_visible_text_source_updates_all_nested_xobject_aliases_to_cleaned_clone
             inner_data = outer_obj['/Resources']['/XObject'][inner_alias].get_object().get_data()
             assert b'Invisible 3Tr draft' not in inner_data
             assert b'Visible figure' in inner_data
-
-
-

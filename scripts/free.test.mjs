@@ -732,9 +732,9 @@ describe('production image revisions', () => {
       eval_watcher: { build: { context: `${root}/apps/parsing_service`, dockerfile: 'Dockerfile.eval-watcher' } },
       parsing_service: { build: { context: `${root}/apps/parsing_service` } },
     } }), root), [
-      { service: 'studio', paths: ['.', 'apps/studio/Dockerfile'] },
-      { service: 'eval_watcher', paths: ['apps/parsing_service', 'apps/parsing_service/Dockerfile.eval-watcher'] },
-      { service: 'parsing_service', paths: ['apps/parsing_service'] },
+      { service: 'studio', paths: ['.', join('apps', 'studio', 'Dockerfile')] },
+      { service: 'eval_watcher', paths: [join('apps', 'parsing_service'), join('apps', 'parsing_service', 'Dockerfile.eval-watcher')] },
+      { service: 'parsing_service', paths: [join('apps', 'parsing_service')] },
     ])
   })
 

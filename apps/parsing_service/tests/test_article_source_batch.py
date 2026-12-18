@@ -1435,4 +1435,3 @@ def test_p3_row_blocks_parallel_parity_splits_multitable_gate_and_contiguous_pre
     )
     assert [item["code"] for item in res_single["records"][0]["items"]] == ["S-00", "S-01"]
     assert any(i["code"] == "deadline_partial" for i in res_single["issues"])
-

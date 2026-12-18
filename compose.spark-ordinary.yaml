@@ -1,8 +1,9 @@
-# Opt-in after compose.gpu.yaml and compose.qwen4.yaml: Ordinary Co-Resident Production
-# (NuExtract + Qwen4 + Surya OCR-2) on DGX Spark. Keeps nuextract_model co-resident and
-# extraction_model at --gpu-memory-utilization 0.62 while enabling concurrency 4,
-# worker backpressure, and OCR prefetch.
+# Opt in after compose.gpu.yaml and compose.qwen4.yaml. Keep NuExtract disabled
+# even on an unqualified Compose up. Use the ordinary 0.62 memory budget.
 services:
+  nuextract_model:
+    scale: 0
+
   extraction_model:
     command: !override
       - Qwen/Qwen4-35B-A3B-FP8
@@ -20,7 +21,7 @@ services:
       - --max-model-len
       - "32768"
       - --max-num-seqs
-      - "${QWEN4_ORDINARY_MAX_NUM_SEQS:-4}"
+      - "${QWEN4_ORDINARY_MAX_NUM_SEQS:-8}"
       - --disable-flashinfer-autotune
       - --attention-config.indexer_kv_dtype
       - fp8
@@ -37,14 +38,34 @@ services:
       - '{"enable_thinking":false}'
       - --speculative-config
       - '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
+    depends_on:
+      nuextract_model: !reset {}
+      ocr_model:
+        condition: service_healthy
 
   parsing_service:
     environment:
       KEI_OCR_PREFETCH: "${KEI_OCR_PREFETCH:-1}"
+      KEI_NUEXTRACT_URL: ""
+      KEI_NUEXTRACT_MODEL: ""
 
   parsing_worker:
     environment:
-      KEI_CATALOG_CHUNKS: "${KEI_CATALOG_CHUNKS:-4}"
+      KEI_CATALOG_CHUNKS: "${KEI_CATALOG_CHUNKS:-8}"
       KEI_MAX_INFLIGHT_TOKENS: "${KEI_MAX_INFLIGHT_TOKENS:-131072}"
-      KEI_MAX_ENDPOINT_INFLIGHT: "${KEI_MAX_ENDPOINT_INFLIGHT:-4}"
+      KEI_MAX_ENDPOINT_INFLIGHT: "${KEI_MAX_ENDPOINT_INFLIGHT:-8}"
       KEI_OCR_PREFETCH: "${KEI_OCR_PREFETCH:-1}"
+      KEI_NUEXTRACT_URL: ""
+      KEI_NUEXTRACT_MODEL: ""
+      KEI_PRIORITY_URLS: ""
+
+  studio:
+    environment:
+      FREE_DEPLOYMENT_NUEXTRACT_URL: ""
+    depends_on:
+      nuextract_model: !reset {}
+
+  eval_watcher:
+    environment:
+      KEI_NUEXTRACT_URL: ""
+      KEI_NUEXTRACT_MODEL: ""

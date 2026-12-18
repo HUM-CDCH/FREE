@@ -1,8 +1,9 @@
-# Opt-in after compose.gpu.yaml and compose.qwen4.yaml: Benchmark / Article-Only Campaign
-# profile on DGX Spark while nuextract_model is stopped via scripts/spark-benchmark.sh.
-# Removes nuextract_model from depends_on and clears NuExtract URLs so neither compose up
-# nor studio/parsing_worker recreates can restart nuextract_model and trigger OOM at 0.66.
+# Opt in after compose.gpu.yaml and compose.qwen4.yaml. Keep NuExtract disabled
+# even on an unqualified Compose up. This higher memory limit is for isolated runs.
 services:
+  nuextract_model:
+    scale: 0
+
   extraction_model:
     command: !override
       - Qwen/Qwen4-35B-A3B-FP8
@@ -46,6 +47,7 @@ services:
     environment:
       KEI_OCR_PREFETCH: "${KEI_OCR_PREFETCH:-1}"
       KEI_NUEXTRACT_URL: ""
+      KEI_NUEXTRACT_MODEL: ""
 
   parsing_worker:
     environment:
@@ -54,6 +56,7 @@ services:
       KEI_MAX_ENDPOINT_INFLIGHT: "${KEI_MAX_ENDPOINT_INFLIGHT:-8}"
       KEI_OCR_PREFETCH: "${KEI_OCR_PREFETCH:-1}"
       KEI_NUEXTRACT_URL: ""
+      KEI_NUEXTRACT_MODEL: ""
       KEI_PRIORITY_URLS: ""
 
   studio:
@@ -61,3 +64,8 @@ services:
       FREE_DEPLOYMENT_NUEXTRACT_URL: ""
     depends_on:
       nuextract_model: !reset {}
+
+  eval_watcher:
+    environment:
+      KEI_NUEXTRACT_URL: ""
+      KEI_NUEXTRACT_MODEL: ""

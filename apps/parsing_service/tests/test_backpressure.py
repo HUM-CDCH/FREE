@@ -449,4 +449,3 @@ def test_infer_pilot_real_run_case_accepts_precomputed_work_dir_and_rejects_stal
     # Holdout helper detects "holdout" in case_id as well as resolved path parts
     assert infer_pilot._is_holdout_case("my_holdout_doc", doc_dir) is True
     assert infer_pilot._is_holdout_case("dev_doc", doc_dir) is False
-

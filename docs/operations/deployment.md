@@ -347,59 +347,39 @@ and memory variables of `compose.gpu.yaml` do not apply under it. To roll back,
 start with `compose.nvfp4.yaml` in its place and recreate `extraction_model`,
 `parsing_service`, `parsing_worker` and `studio`.
 
-#### DGX Spark runtime profiles (Ordinary vs Benchmark)
+#### DGX Spark runtime profiles
 
-Two opt-in overlays sit after `compose.gpu.yaml` and `compose.qwen4.yaml` for
-DGX Spark deployments (leaving `gliformer_model` disabled):
+After `compose.gpu.yaml` and `compose.qwen4.yaml`, select one optional
+overlay. Both serve Qwen4 for fields and reasoning alongside Surya OCR-2.
+GLiFormer stays off. Both scale NuExtract to zero, remove its dependencies
+and clear its routes. Check saved model choices and drain active work before
+retiring NuExtract. A historical attempt pinned to it needs the original
+provider restored or a supported input change before retry.
 
-1. **Ordinary Co-Resident Profile (`compose.spark-ordinary.yaml`)** — keeps
-   `nuextract_model`, `extraction_model` (`Qwen/Qwen4-35B-A3B-FP8`), and
-   `ocr_model` (`surya-ocr-2`) running together. It keeps `extraction_model` at
-   `--gpu-memory-utilization 0.62` (`~128,674` KV tokens, leaving `~20.9 GB` host
-   RAM free so `nuextract_model` can restart without swap/OOM) while raising
-   `--max-num-seqs` to `${QWEN4_ORDINARY_MAX_NUM_SEQS:-4}` and preserving
-   `KEI_NUEXTRACT_URL` and `KEI_PRIORITY_URLS`. `parsing_worker` runs with
-   `KEI_CATALOG_CHUNKS=${KEI_CATALOG_CHUNKS:-4}`,
-   `KEI_MAX_INFLIGHT_TOKENS=${KEI_MAX_INFLIGHT_TOKENS:-131072}`,
-   `KEI_MAX_ENDPOINT_INFLIGHT=${KEI_MAX_ENDPOINT_INFLIGHT:-4}`, and
-   `KEI_OCR_PREFETCH=${KEI_OCR_PREFETCH:-1}` (and `KEI_OCR_PREFETCH` on
-   `parsing_service`).
-2. **Benchmark Article-Only Profile (`compose.spark-benchmark.yaml`)** — for
-   Article-only benchmark campaigns while `nuextract_model` is temporarily
-   stopped. It drops `nuextract_model` from `depends_on` on `extraction_model`
-   and `studio` (so `up -d` or service recreates cannot restart
-   `nuextract_model` and trigger OOM), raises `extraction_model` to
-   `--max-num-seqs 8` and `--gpu-memory-utilization 0.66` (`322,884` KV tokens),
-   clears `KEI_NUEXTRACT_URL`, `KEI_PRIORITY_URLS`, and
-   `FREE_DEPLOYMENT_NUEXTRACT_URL` (`""`), and sets
-   `KEI_CATALOG_CHUNKS=${KEI_CATALOG_CHUNKS:-8}`,
-   `KEI_MAX_INFLIGHT_TOKENS=${KEI_MAX_INFLIGHT_TOKENS:-131072}`,
-   `KEI_MAX_ENDPOINT_INFLIGHT=${KEI_MAX_ENDPOINT_INFLIGHT:-8}`, and
-   `KEI_OCR_PREFETCH=${KEI_OCR_PREFETCH:-1}`.
+| Overlay | GPU memory utilization | Default maximum sequences |
+| --- | --- | --- |
+| `compose.spark-ordinary.yaml` | 0.62 | 8 (`QWEN4_ORDINARY_MAX_NUM_SEQS`) |
+| `compose.spark-benchmark.yaml` | 0.66 | 8 |
 
-- `KEI_MAX_INFLIGHT_TOKENS` bounds estimated active KV-cache tokens per endpoint
-  on the worker boundary (`131072` on both profiles); `KEI_MAX_ENDPOINT_INFLIGHT`
-  caps concurrent HTTP requests per endpoint (`4` ordinary, `8` benchmark);
-  `KEI_OCR_PREFETCH=1` overlaps rendering of the next OCR crop batch with Surya
-  transcription of the current batch within `BATCH_BYTES`.
-- **Ordered Co-Resident Restore (`scripts/spark-benchmark.sh`)**: Always run
-  benchmark campaigns through `scripts/spark-benchmark.sh <command...>`. It
-  verifies zero active DBOS workflows (`dbos.workflow_status` and
-  `kei_dbos.workflow_status` in `ENQUEUED`/`DELAYED`/`PENDING`) before stopping
-  `nuextract_model`, always passes `--no-deps` when starting or recreating
-  `extraction_model`, and installs an `EXIT INT TERM` trap that restores the
-  ordinary co-resident stack in order:
-  1. `docker compose ... stop extraction_model`
-  2. `docker compose ... start nuextract_model` and poll `/health` until healthy (`200`)
-  3. `docker compose ... up -d --no-deps extraction_model` under
-     `compose.spark-ordinary.yaml` (`0.62`), then restore `parsing_service`,
-     `parsing_worker`, and `studio` (`--no-deps`) and wait for all health checks.
-- **Rollback**: To revert Spark tuning while keeping Qwen4, drop the
-  `compose.spark-ordinary.yaml` / `compose.spark-benchmark.yaml` overlay and
-  recreate `extraction_model`, `parsing_service`, `parsing_worker`, and `studio`.
-  To roll back off Qwen4 altogether, deploy `compose.gpu.yaml` +
-  `compose.nvfp4.yaml` without `compose.qwen4.yaml` or the Spark overlays and
-  recreate those same services.
+The worker defaults to `KEI_CATALOG_CHUNKS=8`, `KEI_MAX_ENDPOINT_INFLIGHT=8`
+and `KEI_MAX_INFLIGHT_TOKENS=131072` per endpoint. The token budget uses
+estimates. Long requests may reduce effective concurrency. DBOS still admits
+two extraction attempts. Both parsing processes set `KEI_OCR_PREFETCH=1`.
+
+For measurements of the deployed ordinary profile, keep the same overlay
+and memory limit. Use `scripts/spark-benchmark.sh -- <command> [args...]`
+only for a deliberate change to the higher memory limit on a dedicated,
+idle stack. Block admissions and use the deployment lock for the entire
+switch. Supply the actual base Compose files in their deployment order.
+The wrapper checks the running configuration and DBOS queues, recreates
+only Qwen4, then restores its ordinary configuration and checks the services.
+A failed restore exits with an error. Inspect service health before reopening
+admission. The wrapper never starts NuExtract.
+
+To return to a co-resident deployment, drain work and stop Qwen4 first.
+Remove the Spark overlay, start NuExtract and wait for its health check,
+then start Qwen4 and recreate the application services. Confirm the served
+models and active settings before resuming work.
 
 ### Granite Docling v2 OCR
 

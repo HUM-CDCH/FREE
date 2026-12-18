@@ -718,4 +718,3 @@ def test_local_scheduler_admitted_grounding_workers_complete_despite_sibling_sho
     assert not round2_seen
     assert len(res["evidence"]) == 4
     assert any(i["code"] == "deadline_partial" for i in res["issues"])
-

@@ -887,4 +887,3 @@ def test_p3_ground_boolean_claims_concurrency_and_unit_barrier():
     )
     assert peak == 2
     assert len(links2) == 2
-

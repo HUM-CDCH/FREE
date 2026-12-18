@@ -1174,8 +1174,3 @@ def test_ocr_prefetch_respects_batch_bytes_pdfium_lock_artwork_recovery_and_clos
         ocr.transcribe(execution, "fake_prefetch", inputs, list(plans), costs, _FakePageSource(), lambda _: None, None,
                        prefetch=True)
     assert open_images == set()
-
-
-
-
-

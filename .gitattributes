@@ -10,3 +10,7 @@ packages/db/migrations/app/*/start-contract.json linguist-generated=true
 packages/db/migrations/app/*/end-contract.json linguist-generated=true
 packages/db/migrations/app/*/start-contract.d.ts linguist-generated=true
 packages/db/migrations/app/*/end-contract.d.ts linguist-generated=true
+
+# Linux deployment scripts must also work in archives created on Windows.
+docker/studio-entrypoint.sh text eol=lf
+scripts/spark-benchmark.sh text eol=lf
