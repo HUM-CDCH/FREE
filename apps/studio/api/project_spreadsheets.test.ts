@@ -81,6 +81,18 @@ describe('POST /api/project-spreadsheets', () => {
     expect(appendProjectSpreadsheetVersion).not.toHaveBeenCalled()
   })
 
+  it('names the cell or limit that made the workbook unreadable', async () => {
+    const appendProjectSpreadsheetVersion = vi.fn()
+    const handler = handlerFor({ appendProjectSpreadsheetVersion })
+    const file = await spreadsheetFile([['species', 'total'], ['Salmon', { formula: 'SUM(C2:C9)' }]])
+    const response = await handler.POST(uploadRequest(file))
+    expect(response.status).toBe(400)
+    expect(JSON.stringify(await response.json())).toContain(
+      'The spreadsheet could not be read: Cell B2: formula has no cached result.',
+    )
+    expect(appendProjectSpreadsheetVersion).not.toHaveBeenCalled()
+  })
+
   it('404s when the Project Context is not found', async () => {
     const appendProjectSpreadsheetVersion = vi.fn(async () => null)
     const handler = handlerFor({ appendProjectSpreadsheetVersion })

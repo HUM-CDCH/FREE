@@ -12,6 +12,7 @@ import {
   parseFormRequest,
   persistenceUnavailable,
 } from './_http.js'
+import { SchemaImportError } from './_schema_import.js'
 import { parseSpreadsheetRows } from './_spreadsheet_schema.js'
 
 const ROUTE = '/api/project-spreadsheets'
@@ -64,7 +65,11 @@ export function createResearcherApiHandlers(
 
     const parsed = await parseSpreadsheetRows(await file.arrayBuffer()).catch(
       (cause) => {
-        throw new ApiError(400, 'invalid_request', 'The spreadsheet could not be read.', { cause })
+        // The reader's own messages name a limit or cell and carry no workbook content.
+        const message = cause instanceof SchemaImportError
+          ? `The spreadsheet could not be read: ${cause.message}`
+          : 'The spreadsheet could not be read.'
+        throw new ApiError(400, 'invalid_request', message, { cause })
       },
     )
     const appended = await store

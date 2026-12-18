@@ -97,6 +97,37 @@ describe('parseSpreadsheetRows', () => {
     })
   })
 
+  it('keeps an error code as its displayed text, as the web importer always has', async () => {
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet('Sheet1')
+    sheet.addRow(['filename', 'lookup', 'total'])
+    sheet.addRow(['doc1.pdf', { error: '#N/A' }, { formula: 'SUM(1,2)', result: 3 }])
+    const parsed = await parseSpreadsheetRows(await workbook.xlsx.writeBuffer() as ArrayBuffer)
+    expect(parsed.rows).toEqual([{ filename: 'doc1.pdf', lookup: '#N/A', total: '3' }])
+  })
+
+  it('refuses a data-row formula without a cached result instead of storing a blank', async () => {
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet('Sheet1')
+    sheet.addRow(['filename', 'total'])
+    sheet.addRow(['doc1.pdf', { formula: 'SUM(D2:D9)' }])
+    await expect(parseSpreadsheetRows(await workbook.xlsx.writeBuffer() as ArrayBuffer))
+      .rejects.toThrow('Cell B2: formula has no cached result.')
+  })
+
+  it('drops rows whose only cells are empty or styled, however wide the header', async () => {
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet('Sheet1')
+    sheet.addRow(Array.from({ length: 2000 }, (_, i) => `c${i}`))
+    for (let row = 2; row <= 50; row++) sheet.getCell(row, 1 + (row % 2000)).numFmt = '0.00'
+    sheet.getCell(51, 1999).value = 'kept'
+    const parsed = await parseSpreadsheetRows(await workbook.xlsx.writeBuffer() as ArrayBuffer)
+    expect(parsed.columns).toHaveLength(2000)
+    expect(parsed.rows).toHaveLength(1)
+    expect(parsed.rows[0]!.c1998).toBe('kept')
+    expect(Object.values(parsed.rows[0]!).filter(Boolean)).toEqual(['kept'])
+  })
+
   it('returns nothing for a worksheet with no rows', async () => {
     const workbook = new ExcelJS.Workbook()
     workbook.addWorksheet('Sheet1')

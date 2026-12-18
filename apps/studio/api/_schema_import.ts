@@ -455,6 +455,8 @@ function readWorksheetHeaders(
         inInlineStr = false
       } else if (name === 'c') {
         if (inCell && (cellRow === headerRow || project?.includeRows)) {
+          // Storing a blank where the workbook would show a computed value would corrupt
+          // answer rows, so an uncached formula is refused with its cell named.
           if (hasFormula && (!hasValue || (cellType !== 'str' && valueText === ''))) {
             refuse(`Cell ${cellRef}: formula has no cached result.`)
           }
@@ -498,6 +500,12 @@ function readWorksheetHeaders(
               }
               break
             }
+            case 'e': {
+              // A project spreadsheet keeps an error value as its code, such as #N/A.
+              if (!project) refuse(`Cell ${cellRef}: unsupported cell representation.`)
+              text = valueText
+              break
+            }
             default: {
               refuse(`Cell ${cellRef}: unsupported cell representation.`)
             }
@@ -513,6 +521,11 @@ function readWorksheetHeaders(
             // Shared-string references can expand a small XML file into a much larger table.
             project.decoded += byteLength(text)
             if (project.decoded > IMPORT_LIMITS.expanded) refuse('Workbook exceeds 25 MiB of decoded values.')
+            // Empty or styled-only cells add nothing to a row, so they are not retained.
+            if (text === '') {
+              inCell = false
+              return
+            }
             const cells = project.data.get(cellRow) ?? new Map<number, string>()
             if (cells.has(cellCol)) refuse('Duplicate worksheet cell.')
             cells.set(cellCol, text)
@@ -628,15 +641,20 @@ export function projectSheet(input: Uint8Array, bounds: SheetBounds, includeRows
   const rows: Record<string, string>[] = []
   let size = 2
   if (headers.length) {
+    const headed = new Set(headers.map(({ column }) => column))
     for (const [, cells] of [...project.data].sort(([a], [b]) => a - b)) {
-      const row = Object.create(null) as Record<string, string>
+      // Check the row's own cells first: a wide header must not cost work for a row
+      // with nothing under it. Every row built below counts toward the size limit.
       let nonempty = false
-      for (const { column, name } of headers) {
-        const value = cells.get(column) ?? ''
-        if (value.trim()) nonempty = true
-        row[name.trim()] = value
+      for (const [column, value] of cells) {
+        if (headed.has(column) && value.trim()) {
+          nonempty = true
+          break
+        }
       }
       if (!nonempty) continue
+      const row = Object.create(null) as Record<string, string>
+      for (const { column, name } of headers) row[name.trim()] = cells.get(column) ?? ''
       // Account for header names repeated in every stored row before collecting all rows.
       size += byteLength(JSON.stringify(row)) + Number(rows.length > 0)
       if (size > IMPORT_LIMITS.expanded) refuse('Workbook exceeds 25 MiB of decoded rows.')

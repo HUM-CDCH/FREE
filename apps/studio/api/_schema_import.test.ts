@@ -45,6 +45,10 @@ describe('bounded workbook preview', () => {
     await expect(previewWorkbook(await workbook([['a'], ['x'.repeat(IMPORT_LIMITS.cell + 1)]]), 'Codebook', 1)).rejects.toThrow('64 KiB')
     expect((await previewWorkbook(await workbook([['a'], ['x'.repeat(IMPORT_LIMITS.cell)]]), 'Codebook', 1)).columns).toHaveLength(1)
   })
+  it('still refuses a codebook header that is an error value or an uncached formula', async () => {
+    await expect(previewWorkbook(await workbook([['a', { error: '#N/A' }]]), 'Codebook', 1)).rejects.toThrow('B1: unsupported cell representation')
+    await expect(previewWorkbook(await workbook([['a', { formula: 'A1' }]]), 'Codebook', 1)).rejects.toThrow('B1: formula has no cached result')
+  })
   it.each(['short text', 'x'.repeat(IMPORT_LIMITS.cell + 1)])('refuses CDATA instead of silently losing a cell (%#)', async (value) => {
     const files = unzipSync(await workbook([['a'], [value]]))
     const xml = new TextDecoder().decode(files['xl/sharedStrings.xml'])
