@@ -14,6 +14,8 @@ export type ModalDialogProps = {
   initialFocusRef?: RefObject<HTMLElement | null>
   returnFocusRef?: RefObject<HTMLElement | null>
   dismissDisabled?: boolean
+  /** Alias for `!dismissDisabled` (defaults to `true`). Set `false` to block Escape and backdrop dismissal. */
+  dismissible?: boolean
   onDismiss: () => void
 }
 
@@ -31,8 +33,10 @@ export default function ModalDialog({
   initialFocusRef,
   returnFocusRef,
   dismissDisabled = false,
+  dismissible = true,
   onDismiss,
 }: ModalDialogProps) {
+  const lockDismiss = dismissDisabled || dismissible === false
   const dialogRef = useRef<HTMLDialogElement>(null)
   const capturedOpener = useRef<HTMLElement | null>(null)
 
@@ -69,10 +73,10 @@ export default function ModalDialog({
         event.preventDefault()
         // React passes `cancel` up its tree: Escape in a dialog opened from another would dismiss both.
         event.stopPropagation()
-        if (!dismissDisabled) onDismiss()
+        if (!lockDismiss) onDismiss()
       }}
       onClick={(event) => {
-        if (event.target !== event.currentTarget || dismissDisabled) return
+        if (event.target !== event.currentTarget || lockDismiss) return
         // The dialog itself is the target of a click on its backdrop and of one on its own padding or border: only a
         // click outside its box, whose right and bottom edges lie outside as for any hit test, is on the backdrop.
         // Browsers may report a click in whole pixels (Chromium truncates y 292.5 on a border whose top is 292.25 to

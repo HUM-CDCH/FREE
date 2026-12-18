@@ -16,6 +16,7 @@ import {
   ModelConfigApiError,
   type ProviderConfigApi,
   type ProviderConfigApplyKey,
+  type ProviderConfigApplyResult,
   type ProviderConfigExtractionRoutes,
   type ProviderConfigKeyState,
   type ProviderConfigLoadResult,
@@ -23,18 +24,20 @@ import {
 import { Button, Pill } from '../../studio/src/ui'
 import type { CodexRuntimeSnapshot } from '../src/codex-runtime.ts'
 import type { OcrModel } from '../src/models.ts'
+import {
+  canonicalizeProviderBaseUrl,
+  isLoopbackHttpUrl,
+  PROVIDER_FIXED_BASE_URLS,
+  PROVIDER_OLLAMA_DEFAULT_BASE_URL,
+  stripProviderApiSuffix,
+} from '../src/provider-url.ts'
 import type { CodexAuthStatus } from '../src/transport.ts'
 import type { DesktopInvoke } from './desktopSchema.ts'
 import { makeAbortError } from './desktopChat.ts'
 import { call } from './native.ts'
 import { errorCodeOf, explainDesktopError, providers as PROVIDER_LABELS } from './session.ts'
 
-const DESKTOP_FIXED_BASE_URLS: Partial<Record<ProviderKind, string>> = {
-  openai: 'https://api.openai.com/v1',
-  anthropic: 'https://api.anthropic.com/v1',
-  google: 'https://generativelanguage.googleapis.com/v1beta',
-}
-const DESKTOP_OLLAMA_DEFAULT_BASE_URL = 'http://127.0.0.1:11434'
+export { isLoopbackHttpUrl }
 
 export type ClaudeCodeStatusState = 'authenticated' | 'unauthenticated' | 'not_installed' | 'error'
 
@@ -50,6 +53,7 @@ export type DesktopProviderConfigLoadIpc = {
   codexRuntime?: CodexRuntimeSnapshot | null
   claudeCodeStatus?: { state: ClaudeCodeStatusState } | null
   extractionRoutes?: ProviderConfigExtractionRoutes
+  configRevision?: number
 }
 
 export type ProviderDestinationChange = {
@@ -73,6 +77,7 @@ export type DesktopProviderConfigApiOptions = {
     codexRuntime?: CodexRuntimeSnapshot | null,
     context?: {
       onRefreshModels?: () => void
+      onInvalidateModels?: () => void
       onAuthStateObserved?: (status: CodexAuthStatus) => void
     },
   ) => React.ReactNode
@@ -93,119 +98,63 @@ function toProviderConfigError(reason: unknown): Error {
   return new ModelConfigApiError(400, code || 'provider_config_error', explainDesktopError(reason))
 }
 
-function canonicalizePercentEncoding(pathname: string): string {
-  return pathname.replace(/%([0-9A-Fa-f]{2})/g, (_match, hex: string) => {
-    const byte = Number.parseInt(hex, 16)
-    const ch = String.fromCharCode(byte)
-    if (/^[A-Za-z0-9._~-]$/.test(ch)) return ch
-    return `%${hex.toUpperCase()}`
-  })
-}
-
-function normalizeHttpBase(url: string, provider?: ProviderKind): string {
-  const trimmed = url.trim()
-  if (!trimmed) return ''
-  try {
-    const parsed = new URL(trimmed)
-    const canonicalPath = canonicalizePercentEncoding(parsed.pathname)
-    const strippedPath =
-      provider === 'ollama'
-        ? canonicalPath.replace(/\/+$/, '').replace(/(?:\/+api\/(?:chat|tags))+$/i, '')
-        : provider === 'openai-compatible' || provider === 'vllm'
-          ? canonicalPath.replace(/\/+$/, '').replace(/(?:\/+chat\/completions)+$/i, '')
-          : canonicalPath.replace(/\/+$/, '')
-    return `${parsed.origin}${strippedPath}`
-  } catch {
-    return trimmed.replace(/\/+$/, '')
-  }
-}
-
-function hasDisallowedPercentEncoding(raw: string): boolean {
-  if (!raw.includes('%')) return false
-  if (/%(?![0-9A-Fa-f]{2})/.test(raw)) return true
-  const matches = raw.match(/%[0-9A-Fa-f]{2}/g) ?? []
-  for (const m of matches) {
-    const byte = Number.parseInt(m.slice(1), 16)
-    if (
-      byte <= 0x20 ||
-      byte === 0x23 ||
-      byte === 0x2f ||
-      byte === 0x3f ||
-      byte === 0x40 ||
-      byte === 0x5c ||
-      byte === 0x7f
-    ) {
-      return true
-    }
-  }
-  try {
-    const decoded = decodeURIComponent(raw)
-    if (/[\s\p{Cc}\\?#@]/u.test(decoded)) return true
-  } catch {
-    return true
-  }
-  return false
-}
-
 /**
- * Canonicalizes a Desktop connection Base URL matching `apps/desktop/src/connections.ts`
- * so canonically equivalent edits (trailing slash, default port, case in scheme/host,
- * `/chat/completions`, or Ollama `/api/chat`/`/api/tags`) never drop or delete stored credentials.
+ * Canonicalizes a Desktop connection Base URL using the shared `apps/desktop/src/provider-url.ts`
+ * canonicalizer so destination confirmation, SQLite persistence, credential binding, and actual
+ * HTTP dispatch agree on every byte (including escaped reserved path bytes like `%3B`).
  */
 export function normalizeDesktopBaseUrl(provider: ProviderKind, baseUrl: string | null): string | null {
   if (provider === 'codex-cli' || provider === 'claude-code') return null
   const trimmed = (baseUrl ?? '').trim()
-  const fixed = DESKTOP_FIXED_BASE_URLS[provider]
-  if (fixed) {
-    if (!trimmed) return fixed
-    return normalizeHttpBase(trimmed, provider) === fixed ? fixed : normalizeHttpBase(trimmed, provider)
+  const canon = canonicalizeProviderBaseUrl(provider, trimmed)
+  if (canon.ok) return canon.baseUrl
+  const fixed = PROVIDER_FIXED_BASE_URLS[provider]
+  if (fixed && trimmed) {
+    try {
+      const parsed = new URL(trimmed)
+      const normalized = `${parsed.origin}${stripProviderApiSuffix(provider, parsed.pathname)}`
+      if (normalized === fixed) return fixed
+      return normalized
+    } catch {
+      return trimmed.replace(/\/+$/, '')
+    }
   }
-  if (provider === 'ollama' && !trimmed) {
-    return DESKTOP_OLLAMA_DEFAULT_BASE_URL
-  }
-  return trimmed ? normalizeHttpBase(trimmed, provider) : ''
-}
-
-/** True when `url` points strictly to local loopback (`localhost`, `127.0.0.0/8`, `[::1]`). */
-export function isLoopbackHttpUrl(url: string | null | undefined): boolean {
-  if (!url) return false
-  try {
-    const parsed = new URL(url)
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
-    const host = parsed.hostname.toLowerCase()
-    return host === 'localhost' || host === '[::1]' || host === '::1' || /^127(?:\.\d+){3}$/.test(host)
-  } catch {
-    return false
-  }
+  return trimmed ? trimmed.replace(/\/+$/, '') : ''
 }
 
 /**
- * Desktop Base URL validation matching `apps/desktop/src/connections.ts`:
+ * Desktop Base URL validation backed by the shared `apps/desktop/src/provider-url.ts` canonicalizer:
  * - `openai`, `anthropic`, and `google` enforce their fixed official HTTPS endpoints;
  * - `codex-cli` and `claude-code` are local CLI providers (`baseUrl: null`);
  * - `ollama`, `openai-compatible`, and `vllm` accept valid HTTP(S) URLs without userinfo/query/fragment/auth paths.
  */
 export function desktopBaseUrlIssue(provider: ProviderKind, baseUrl: string): string | null {
   if (provider === 'codex-cli' || provider === 'claude-code') return null
-  const fixed = DESKTOP_FIXED_BASE_URLS[provider]
+  const fixed = PROVIDER_FIXED_BASE_URLS[provider]
   if (fixed) {
     const trimmed = baseUrl.trim()
-    if (!trimmed || trimmed === fixed || trimmed === `${fixed}/`) return null
+    if (!trimmed || canonicalizeProviderBaseUrl(provider, trimmed).ok) return null
     return `${PROVIDER_LABELS[provider]} uses the official API endpoint (${fixed}). Use OpenAI-compatible for custom gateways.`
   }
-  const effective = provider === 'ollama' && !baseUrl.trim() ? DESKTOP_OLLAMA_DEFAULT_BASE_URL : baseUrl
+  const effective = provider === 'ollama' && !baseUrl.trim() ? PROVIDER_OLLAMA_DEFAULT_BASE_URL : baseUrl
   if (!effective.trim()) return 'Enter a Base URL.'
   const baseErr = apiBaseIssue(effective)
   if (baseErr) return baseErr
-  if (/[\s\p{Cc}\\?#@]/u.test(effective) || hasDisallowedPercentEncoding(effective)) {
-    return 'Base URL must not contain spaces, control characters, query strings, fragments, or embedded credentials.'
-  }
-  try {
-    const parsed = new URL(effective)
-    if (parsed.port === '0') return 'Base URL port must be valid.'
-    const host = parsed.hostname.toLowerCase().replace(/\.+$/, '')
-    if (host === 'auth.openai.com') return 'Auth URLs cannot be used as model endpoints.'
-  } catch {
+  const canon = canonicalizeProviderBaseUrl(provider, effective)
+  if (!canon.ok) {
+    if (canon.reason === 'disallowed_auth_host') {
+      return 'Auth URLs cannot be used as model endpoints.'
+    }
+    if (canon.reason === 'invalid_dot_segment') {
+      return 'Base URL path must not contain dot segments.'
+    }
+    if (
+      canon.reason === 'disallowed_url_character' ||
+      canon.reason === 'disallowed_percent_encoding' ||
+      canon.reason === 'disallowed_path_character'
+    ) {
+      return 'Base URL must not contain spaces, control characters, query strings, fragments, or embedded credentials.'
+    }
     return 'API base must be an absolute HTTP or HTTPS URL.'
   }
   return null
@@ -430,8 +379,9 @@ export function createDesktopProviderConfigApi(
   options?: DesktopProviderConfigApiOptions,
 ): DesktopProviderConfigApi {
   const savedListeners = new Set<(config: ModelConfig) => void>()
-  const runtimeRefreshListeners = new Set<(provider: ProviderKind) => void>()
+  const runtimeRefreshListeners = new Set<(provider: ProviderKind, action?: 'refresh' | 'invalidate') => void>()
   let cachedConfig: ModelConfig | null = null
+  let cachedConfigRevision: number | undefined
   let cachedExtractionRoutes: ProviderConfigExtractionRoutes | null = null
   let cachedClaudeStatus: ClaudeCodeStatusState = 'not_installed'
   let cachedCodexRuntime: CodexRuntimeSnapshot | null = null
@@ -440,9 +390,9 @@ export function createDesktopProviderConfigApi(
   let codexPollGeneration = 0
   const savedBaseUrls = new Map<string, { provider: ProviderKind; baseUrl: string | null }>()
 
-  const notifyProviderRuntimeRefresh = (provider: ProviderKind) => {
+  const notifyProviderRuntimeRefresh = (provider: ProviderKind, action: 'refresh' | 'invalidate' = 'refresh') => {
     for (const listener of runtimeRefreshListeners) {
-      listener(provider)
+      listener(provider, action)
     }
   }
 
@@ -555,8 +505,11 @@ export function createDesktopProviderConfigApi(
           return (
             options?.renderCodexRuntime?.(connection, cachedCodexRuntime, {
               onRefreshModels: () => {
-                if (runtimeRefreshListeners.size > 0) notifyProviderRuntimeRefresh('codex-cli')
+                if (runtimeRefreshListeners.size > 0) notifyProviderRuntimeRefresh('codex-cli', 'refresh')
                 else context?.onRefreshModels?.()
+              },
+              onInvalidateModels: () => {
+                notifyProviderRuntimeRefresh('codex-cli', 'invalidate')
               },
               onAuthStateObserved: observeCodexAuthStatus,
             }) ?? null
@@ -568,7 +521,7 @@ export function createDesktopProviderConfigApi(
             initialState: cachedClaudeStatus,
             invoke,
             onRefreshModels: () => {
-              if (runtimeRefreshListeners.size > 0) notifyProviderRuntimeRefresh('claude-code')
+              if (runtimeRefreshListeners.size > 0) notifyProviderRuntimeRefresh('claude-code', 'refresh')
               else context?.onRefreshModels?.()
             },
           })
@@ -584,6 +537,7 @@ export function createDesktopProviderConfigApi(
         checkAborted(signal)
         cachedClaudeStatus = res.claudeCodeStatus?.state ?? 'not_installed'
         cachedCodexRuntime = res.codexRuntime ?? null
+        cachedConfigRevision = typeof res.configRevision === 'number' ? res.configRevision : undefined
         syncSnapshot(res.config, res.extractionRoutes ?? null)
         return {
           config: res.config,
@@ -595,6 +549,7 @@ export function createDesktopProviderConfigApi(
           ...(res.keychainAvailable !== undefined ? { keychainAvailable: res.keychainAvailable } : {}),
           ocrModel: res.ocrModel ?? null,
           extractionRoutes: res.extractionRoutes,
+          ...(cachedConfigRevision !== undefined ? { configRevision: cachedConfigRevision } : {}),
         }
       } catch (reason) {
         if (signal?.aborted) throw makeAbortError()
@@ -630,7 +585,7 @@ export function createDesktopProviderConfigApi(
       }
     },
 
-    async apply(input, signal): Promise<ModelConfig> {
+    async apply(input, signal): Promise<ProviderConfigApplyResult> {
       checkAborted(signal)
       const diff = computeProviderDestinationDiff(cachedConfig, input.config, input.keys)
       if (diff.length > 0 && options?.confirmDestinationChanges) {
@@ -640,19 +595,30 @@ export function createDesktopProviderConfigApi(
           throw new ModelConfigApiError(400, 'cancelled', 'Cancelled before applying remote destination changes.')
         }
       }
+      const expectedConfigRevision =
+        input.expectedConfigRevision !== undefined ? input.expectedConfigRevision : cachedConfigRevision
       try {
-        const committed = await invoke<ModelConfig>('providerConfigApply', {
+        const raw = await invoke<ModelConfig | { config: ModelConfig; configRevision?: number }>('providerConfigApply', {
           config: input.config,
           keys: input.keys,
           removedKeys: input.removedKeys,
           ...(input.ocrModel ? { ocrModel: input.ocrModel } : {}),
           ...(input.extractionRoutes ? { extractionRoutes: input.extractionRoutes } : {}),
+          ...(expectedConfigRevision !== undefined ? { expectedConfigRevision } : {}),
         })
         checkAborted(signal)
+        const committed = 'config' in raw ? raw.config : raw
+        const nextRevision =
+          'configRevision' in raw && typeof raw.configRevision === 'number'
+            ? raw.configRevision
+            : expectedConfigRevision !== undefined
+              ? expectedConfigRevision + 1
+              : undefined
+        cachedConfigRevision = nextRevision
         syncSnapshot(committed, input.extractionRoutes ?? null)
         notifySaved(committed)
         options?.onMutate?.()
-        return committed
+        return nextRevision !== undefined ? { config: committed, configRevision: nextRevision } : committed
       } catch (reason) {
         if (signal?.aborted) throw makeAbortError()
         throw toProviderConfigError(reason)

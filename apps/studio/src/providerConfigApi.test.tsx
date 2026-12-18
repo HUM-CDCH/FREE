@@ -733,4 +733,125 @@ describe('ProviderConfigApi fail-closed seam', () => {
       localStorage.clear()
     }
   })
+
+  it('P4R4-3, P4R4-8 & P4R4-9: locks modal during Apply with configRevision, advances baseline on partial key save failure so Discard keeps committed routes, and propagates failed browser key removal', async () => {
+    setDefaultProviderConfigApiForbidden(false)
+    localStorage.clear()
+    const ACCOUNT = '10000000-0000-4000-8000-000000000101'
+    saveModelKey(ACCOUNT, { id: OPENAI_ID, provider: 'openai', baseUrl: OPENAI_BASE }, 'sk-old-openai')
+    saveModelKey(ACCOUNT, { id: COMPAT_ID, provider: 'openai-compatible', baseUrl: COMPAT_BASE }, 'sk-old-compat')
+
+    const handoffBodies: Array<Record<string, unknown>> = []
+    let putDeferred: PromiseWithResolvers<Response> | null = null
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url.endsWith('/api/model_config') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            config: {
+              connections: [OPENAI_CONN, COMPAT_CONN],
+              routes: { interaction: { connectionId: OPENAI_ID, modelId: 'gpt-5-mini' }, schemaSuggestion: null },
+              extractionModels: {},
+              ingestionModels: {},
+              extractionSettings: {},
+            },
+            providers: PROVIDERS,
+            deployment: { connections: [], defaultRoute: null },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/api/model_config') && method === 'PUT') {
+        if (putDeferred) {
+          const pending = putDeferred
+          putDeferred = null
+          return pending.promise
+        }
+        return new Response(String(init?.body ?? '{}'), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/api/model-keys') && method === 'PUT') {
+        handoffBodies.push(JSON.parse(String(init?.body ?? '{}')))
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/api/model_probe')) {
+        return new Response(
+          JSON.stringify({
+            checkedAt: '2026-12-18T12:00:00Z',
+            status: 'connected',
+            message: 'Connected.',
+            catalog: [{ id: 'gpt-5-mini', label: 'gpt-5-mini' }, { id: 'compat-chat', label: 'compat-chat' }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    const busyEvents: boolean[] = []
+    const httpApi = createDefaultHttpProviderConfigApi(ACCOUNT)
+    render(
+      <ProviderConfigApiProvider api={httpApi}>
+        <ProviderConfigPage onClose={() => {}} onBusyChange={(b) => busyEvents.push(b)} />
+      </ProviderConfigApiProvider>,
+    )
+
+    await screen.findByText('Reading documents')
+    // Rename Lab OpenAI -> Lab OpenAI B (server-persisted config edit) AND replace Custom Gateway key while localStorage.setItem fails!
+    fireEvent.click(screen.getByRole('tab', { name: /Connections/ }))
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Lab OpenAI B' } })
+    fireEvent.click(screen.getByRole('button', { name: /Custom Gateway/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Replace' }))
+    fireEvent.change(screen.getByLabelText(/API key/), { target: { value: 'sk-new-compat' } })
+
+    // Hold PUT open briefly to verify onBusyChange(true) & disabled Close button (P4R4-3)
+    const pendingPut = Promise.withResolvers<Response>()
+    putDeferred = pendingPut
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError')
+    })
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+      await waitFor(() => expect(busyEvents.at(-1)).toBe(true))
+      expect(screen.getByRole('button', { name: 'Close Model Configuration' })).toBeDisabled()
+
+      // Resolve server PUT with the renamed Lab OpenAI B!
+      const putCall = fetchSpy.mock.calls.find(
+        ([u, init]) => String(u).endsWith('/api/model_config') && init?.method === 'PUT',
+      )!
+      pendingPut.resolve(
+        new Response(String(putCall[1]!.body), { status: 200, headers: { 'content-type': 'application/json' } }),
+      )
+
+      // P4R4-9: Alert surfaces browser storage failure; unsaved key stays in input; Discard restores committed baseline ("Lab OpenAI B", NOT obsolete "Lab OpenAI")!
+      expect(await screen.findByRole('alert')).toHaveTextContent(/could not store your API key/i)
+      await waitFor(() => expect(busyEvents.at(-1)).toBe(false))
+      expect(screen.getByLabelText(/API key/)).toHaveValue('sk-new-compat')
+
+      fireEvent.click(screen.getByRole('button', { name: 'Discard' }))
+      fireEvent.click(screen.getByRole('button', { name: /Lab OpenAI B/ }))
+      expect(screen.getByLabelText('Name')).toHaveValue('Lab OpenAI B')
+      expect(screen.getByText('Everything saved')).toBeInTheDocument()
+    } finally {
+      setItemSpy.mockRestore()
+    }
+
+    // P4R4-8: Remove Lab OpenAI B's key while localStorage.setItem silently drops writes (sibling key stays in storage).
+    saveModelKey(ACCOUNT, { id: COMPAT_ID, provider: 'openai-compatible', baseUrl: COMPAT_BASE }, 'sk-compat-kept')
+    handoffBodies.length = 0
+    const noopSet = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Remove' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(/could not remove an API key/i)
+      // Pending removal stays dirty for retry, and handoff sends null for OPENAI_ID (never resending stale sk-old-openai!).
+      expect(screen.getByText('Unsaved changes')).toBeInTheDocument()
+      await waitFor(() => expect(handoffBodies.length).toBeGreaterThanOrEqual(1))
+      expect((handoffBodies.at(-1)!.keys as Record<string, unknown>)[OPENAI_ID]).toBeNull()
+    } finally {
+      noopSet.mockRestore()
+      localStorage.clear()
+    }
+  })
 })

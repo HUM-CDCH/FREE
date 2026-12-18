@@ -652,6 +652,7 @@ export function buildResumeConsentParams(
   confirmedUnknown: boolean
   target?: Target
   reasoningTarget?: Target
+  cleanRestart?: true
   confirmedOriginalTarget?: true
   expectedSelectionId?: string
   expectedControlVersion?: number
@@ -669,6 +670,7 @@ export function buildResumeConsentParams(
       confirmedUnknown: !!unknown,
       target: resumeTarget,
       ...(distinctReasoning ? { reasoningTarget: distinctReasoning } : {}),
+      cleanRestart: true,
       ...binding,
     }
   }
@@ -892,6 +894,7 @@ export type BatchResumeItem = {
   documentId?: string
   target?: Target
   reasoningTarget?: Target | null
+  cleanRestart?: true
   expectedSelectionId?: string
   expectedControlVersion?: number
   confirmedOriginalTarget?: true
@@ -1125,6 +1128,7 @@ export async function executeBatchResume(options: {
               : clearReasoningOnSwitch
                 ? { reasoningTarget: null }
                 : {}),
+            cleanRestart: true,
           }
         : { confirmedOriginalTarget: true }),
       ...(selectionId ? { expectedSelectionId: selectionId } : {}),
@@ -2660,6 +2664,7 @@ export default function App() {
     navGen: navGenRef.current,
   }), [])
   const [dialog, open] = useState<'connections' | 'archive'>()
+  const [connectionsApplying, setConnectionsApplying] = useState(false)
   const [providerApplyConsent, setProviderApplyConsent] = useState<{
     changes: readonly ProviderDestinationChange[]
     resolve: (confirmed: boolean) => void
@@ -2873,6 +2878,7 @@ export default function App() {
         <CodexProviderRuntimePanel
           initialRuntime={initialRuntime}
           onRefreshModels={context?.onRefreshModels}
+          onInvalidateModels={context?.onInvalidateModels}
           onAuthStateObserved={context?.onAuthStateObserved}
         />
       ),
@@ -3127,10 +3133,19 @@ export default function App() {
               {dialog === 'connections' && (
                 <ModalDialog
                   ariaLabel="Model Configuration"
-                  onDismiss={() => open(undefined)}
+                  dismissDisabled={connectionsApplying}
+                  dismissible={!connectionsApplying}
+                  onDismiss={() => {
+                    if (!connectionsApplying) open(undefined)
+                  }}
                   className="m-auto max-h-[92dvh] w-[min(96vw,58rem)] overflow-y-auto rounded-2xl bg-transparent p-0 text-ink shadow-lift backdrop:bg-ink/55 backdrop:backdrop-blur-[2px]"
                 >
-                  <Connections onClose={() => open(undefined)} />
+                  <Connections
+                    onClose={() => {
+                      if (!connectionsApplying) open(undefined)
+                    }}
+                    onBusyChange={setConnectionsApplying}
+                  />
                 </ModalDialog>
               )}
               {providerApplyConsent && (

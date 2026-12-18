@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { modelKeysRequestSchema } from '../../shared/modelKeys.contract'
-import { saveModelKey } from './modelKeyStore'
+import { removeModelKey, saveModelKey } from './modelKeyStore'
 
 const request = vi.hoisted(() => vi.fn<(input: string, init?: RequestInit) => Promise<Response>>())
 vi.mock('../auth/authenticatedFetch', () => ({
@@ -98,6 +98,23 @@ describe('sendModelKeys', () => {
 
     expect(request).toHaveBeenCalledTimes(3)
     for (const call of [0, 1, 2]) expect(sentBody(call).keys).toEqual({ [REMOVED_ID]: null })
+  })
+
+  it('P4R4-8: failed browser removal never lets stale localStorage overwrite the null removal instruction', async () => {
+    saveModelKey(ACCOUNT, connection, 'sk-key-A')
+    saveModelKey(ACCOUNT, { ...connection, id: SECOND_ID, provider: 'vllm', baseUrl: 'http://vllm:8000/v1' }, 'sk-key-B')
+    const noopSet = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    try {
+      expect(removeModelKey(ACCOUNT, ID)).toBe(false)
+      await sendModelKeys(ACCOUNT, [ID])
+      expect(request).toHaveBeenCalledOnce()
+      expect(sentBody(0).keys).toEqual({
+        [ID]: null,
+        [SECOND_ID]: { provider: 'vllm', baseUrl: 'http://vllm:8000/v1', key: 'sk-key-B' },
+      })
+    } finally {
+      noopSet.mockRestore()
+    }
   })
 })
 

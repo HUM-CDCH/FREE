@@ -158,6 +158,7 @@ const errors: Record<string, string> = {
   unknown_operation: 'This operation is no longer running.',
   invalid_edit: 'This value does not match the field type.',
   control_conflict: 'Another action changed this extraction. Reload and try again.',
+  config_conflict: 'Model configuration changed elsewhere. Close and reopen Configure models to review the latest settings before applying.',
   selection_pending: 'Apply or discard staged input changes before resuming.',
   selection_stale: 'The extraction inputs changed while confirming. Reload and try again.',
   selection_invalid: 'Check the revised inputs and try again.',

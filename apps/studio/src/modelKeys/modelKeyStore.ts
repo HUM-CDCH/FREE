@@ -89,6 +89,12 @@ function write(accountId: string, keys: StoredModelKeys): boolean {
     }
     store.setItem(storageKey, JSON.stringify(keys))
     const persisted = readRaw(accountId)
+    const expectedIds = Object.keys(keys)
+    const actualIds = Object.keys(persisted)
+    if (actualIds.length !== expectedIds.length) return false
+    for (const id of actualIds) {
+      if (!Object.hasOwn(keys, id)) return false
+    }
     for (const [id, entry] of Object.entries(keys)) {
       const actual = persisted[id]
       if (

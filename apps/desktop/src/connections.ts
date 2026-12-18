@@ -8,6 +8,14 @@ import {
   type Route,
 } from '../../studio/shared/modelConfig.contract.ts'
 import type { Queue } from './queue.ts'
+import {
+  PROVIDER_CLI_BASE_URLS,
+  PROVIDER_FIXED_BASE_URLS,
+  PROVIDER_OLLAMA_DEFAULT_BASE_URL,
+  canonicalizeProviderBaseUrl,
+  canonicalizeStoredBaseUrlForCompat,
+  isLoopbackHttpUrl,
+} from './provider-url.ts'
 
 export { PROVIDER_KINDS, providerKindSchema, type ProviderDescriptor, type ProviderKind, type Route }
 
@@ -82,18 +90,15 @@ export const PROVIDER_LABELS: Record<ProviderKind, string> = Object.fromEntries(
   DESKTOP_PROVIDERS.map(p => [p.kind, p.label]),
 ) as Record<ProviderKind, string>
 
-export const FIXED_BASE_URLS: Partial<Record<ProviderKind, string>> = {
-  openai: 'https://api.openai.com/v1',
-  anthropic: 'https://api.anthropic.com/v1',
-  google: 'https://generativelanguage.googleapis.com/v1beta',
-}
+export const FIXED_BASE_URLS: Partial<Record<ProviderKind, string>> = PROVIDER_FIXED_BASE_URLS as Partial<
+  Record<ProviderKind, string>
+>
 
-export const CLI_BASE_URLS: Partial<Record<ProviderKind, string>> = {
-  'codex-cli': 'codex://local',
-  'claude-code': 'claude://local',
-}
+export const CLI_BASE_URLS: Partial<Record<ProviderKind, string>> = PROVIDER_CLI_BASE_URLS as Partial<
+  Record<ProviderKind, string>
+>
 
-export const OLLAMA_DEFAULT_BASE_URL = 'http://127.0.0.1:11434'
+export const OLLAMA_DEFAULT_BASE_URL = PROVIDER_OLLAMA_DEFAULT_BASE_URL
 export const CONNECTION_NAME_MAX_LENGTH = 200
 
 export const ROUTE_ROLES = ['interaction', 'schemaSuggestion', 'fields', 'reasoning'] as const
@@ -307,6 +312,8 @@ export type ApplyProviderConfigInput = {
   routes: Partial<Record<RouteRole, Route | null>>
   keys: readonly ApplyProviderKeyInput[]
   removedKeys: readonly string[]
+  /** Optional optimistic-concurrency revision checked inside the serialized Apply transaction (P4R4-3). */
+  expectedConfigRevision?: number
   /** Optional pre-staging validation invoked with the finalized planned routes before touching keychain/SQLite (P4R3-14). */
   validatePlannedRoutes?: (routes: Readonly<Partial<Record<RouteRole, RouteRecord>>>) => void
   /** Optional callback executed INSIDE the single atomic SQLite activation transaction (P4R2-9). */
@@ -319,6 +326,7 @@ export type ApplyProviderConfigResult = {
   changedConnectionIds: string[]
   removedConnectionIds: string[]
   changedRouteRoles: RouteRole[]
+  configRevision: number
 }
 
 type Entry = {
@@ -357,9 +365,24 @@ CREATE TABLE IF NOT EXISTS route(
   FOREIGN KEY(profile,connectionId) REFERENCES connection(profile,id)
 ) STRICT;`
 
+const PASSTHROUGH_STORAGE_ERRORS = new Set([
+  'invalid_connection',
+  'connection_changed',
+  'connection_missing',
+  'credential_missing',
+  'keyring_unavailable',
+  'secret_in_message',
+  'selection_invalid',
+  'config_conflict',
+  'invalid_request',
+])
+
 function storage<T>(fn: () => T) {
   try { return fn() }
-  catch { throw Error('invalid_connection') }
+  catch (error) {
+    if (error instanceof Error && PASSTHROUGH_STORAGE_ERRORS.has(error.message)) throw error
+    throw Error('invalid_connection')
+  }
 }
 
 export function defaultConnectionName(provider: ProviderKind, model?: string | null): string {
@@ -377,67 +400,6 @@ export function isCliProvider(provider: ProviderKind): boolean {
   return provider === 'codex-cli' || provider === 'claude-code'
 }
 
-function hasDisallowedPercentEncoding(raw: string): boolean {
-  if (!raw.includes('%')) return false
-  if (/%(?![0-9A-Fa-f]{2})/.test(raw)) return true
-  const matches = raw.match(/%[0-9A-Fa-f]{2}/g) ?? []
-  for (const m of matches) {
-    const byte = Number.parseInt(m.slice(1), 16)
-    if (
-      byte <= 0x20 ||
-      byte === 0x23 ||
-      byte === 0x2f ||
-      byte === 0x3f ||
-      byte === 0x40 ||
-      byte === 0x5c ||
-      byte === 0x7f
-    ) {
-      return true
-    }
-  }
-  try {
-    const decoded = decodeURIComponent(raw)
-    if (/[\s\p{Cc}\\?#@]/u.test(decoded)) return true
-  } catch {
-    return true
-  }
-  return false
-}
-
-const SAFE_PATH_SEGMENT_CHAR_RE = /^[A-Za-z0-9\-._~!$&'()*+,;=:]$/
-
-function normalizeUrlPathSegment(segment: string): string {
-  const decoded = decodeURIComponent(segment)
-  let out = ''
-  for (const ch of decoded) {
-    if (SAFE_PATH_SEGMENT_CHAR_RE.test(ch)) {
-      out += ch
-    } else {
-      const bytes = Buffer.from(ch, 'utf8')
-      for (const byte of bytes) {
-        out += '%' + byte.toString(16).toUpperCase().padStart(2, '0')
-      }
-    }
-  }
-  return out
-}
-
-function normalizeUrlPath(pathname: string): string {
-  return pathname.split('/').map(normalizeUrlPathSegment).join('/')
-}
-
-function isPercentOnlyCanonicalVariant(raw: string, canonical: string): boolean {
-  const rawUrl = URL.parse(raw)
-  const canonUrl = URL.parse(canonical)
-  if (!rawUrl || !canonUrl) return false
-  if (rawUrl.origin !== canonUrl.origin || rawUrl.search !== '' || rawUrl.hash !== '') return false
-  try {
-    return normalizeUrlPath(rawUrl.pathname) === canonUrl.pathname
-  } catch {
-    return false
-  }
-}
-
 function httpDestination(
   provider: Exclude<ProviderKind, 'codex-cli' | 'claude-code'>,
   baseUrl: string | undefined,
@@ -447,45 +409,26 @@ function httpDestination(
   const fixed = FIXED_BASE_URLS[provider]
   if (fixed) {
     if (!withKey) throw Error('credential_missing')
-    if (
-      (apiKey && fixed.includes(apiKey)) ||
-      (baseUrl !== undefined && baseUrl !== '' && baseUrl !== fixed && baseUrl !== fixed + '/')
-    ) {
+    const canonRes = canonicalizeProviderBaseUrl(provider, baseUrl)
+    if (!canonRes.ok || (apiKey && (fixed.includes(apiKey) || canonRes.baseUrl.includes(apiKey)))) {
       throw Error('invalid_connection')
     }
-    return fixed
+    return canonRes.baseUrl
   }
   const effectiveBase = provider === 'ollama' && (!baseUrl || !baseUrl.trim()) ? OLLAMA_DEFAULT_BASE_URL : baseUrl
-  if (
-    !effectiveBase ||
-    !/^https?:\/\/[^/]/i.test(effectiveBase) ||
-    /[\s\p{Cc}\\?#@]/u.test(effectiveBase) ||
-    hasDisallowedPercentEncoding(effectiveBase)
-  ) {
+  const canonRes = canonicalizeProviderBaseUrl(provider, effectiveBase)
+  if (!canonRes.ok) throw Error('invalid_connection')
+  const canonical = canonRes.baseUrl
+  if (withKey && !isLoopbackHttpUrl(canonical) && canonical.startsWith('http:')) {
     throw Error('invalid_connection')
   }
-  const url = URL.parse(effectiveBase)
-  if (!url || url.port === '0' || url.username || url.password) throw Error('invalid_connection')
-  const loopback = /^(localhost|127(?:\.\d+){3}|\[::1\])$/.test(url.hostname)
-  if (
-    (withKey && !loopback && url.protocol === 'http:') ||
-    (apiKey && (effectiveBase.includes(apiKey) || url.href.includes(apiKey)))
-  ) {
+  // P4R4-5: Screen the submitted apiKey against BOTH the raw input AND the final canonicalized URL
+  // (e.g. gate%2Dway -> gate-way) so canonicalization can never materialize a plaintext credential in SQLite.
+  if (apiKey && ((effectiveBase && effectiveBase.includes(apiKey)) || canonical.includes(apiKey))) {
     throw Error('invalid_connection')
   }
-  // P4R3-10: Normalize path percent-encoding (uppercase UTF-8 hex, unreserved escapes like %2D -> '-')
-  // BEFORE suffix stripping so canonicalization is strictly idempotent: canon(canon(u)) === canon(u).
-  const normalizedPath = normalizeUrlPath(url.pathname)
-  const strippedPath =
-    provider === 'ollama'
-      ? normalizedPath.replace(/\/+$/, '').replace(/(?:\/+api\/(?:chat|tags))+$/i, '')
-      : normalizedPath.replace(/\/+$/, '').replace(/(?:\/+chat\/completions)+$/i, '')
-  const canonical = url.origin + strippedPath
-  const normalizedHost = url.hostname.toLowerCase().replace(/\.+$/, '')
   if (
-    normalizedHost === 'auth.openai.com' ||
-    containsAuthUrl(effectiveBase) ||
-    containsAuthUrl(url.href) ||
+    (effectiveBase && containsAuthUrl(effectiveBase)) ||
     containsAuthUrl(canonical)
   ) {
     throw Error('invalid_connection')
@@ -643,10 +586,12 @@ function decodeConnectionRow(row: Record<string, unknown>): ConnectionRecord {
     if (state === 'active') {
       const canonical = connectionDestination({ provider, baseUrl }, credential !== 'none')
       if (canonical !== baseUrl) {
-        // P4R3-10: Accommodate previously persisted rows whose baseUrl differs ONLY in RFC 3986
-        // percent-encoding normalization (e.g. %c3%a9 vs %C3%A9 or %2D vs '-'), while still
+        // P4R3-10 + P4R4-10: Accommodate previously persisted rows whose baseUrl differs ONLY in
+        // RFC 3986 percent-encoding normalization + provider-specific suffix stripping (e.g.
+        // %c3%a9 vs %C3%A9, %2D vs '-', or /gateway/%63hat/completions -> /gateway), while still
         // rejecting any tampered host, scheme, path, or disallowed escape.
-        if (!isPercentOnlyCanonicalVariant(baseUrl, canonical)) {
+        const compat = canonicalizeStoredBaseUrlForCompat(provider, baseUrl)
+        if (compat !== canonical) {
           throw Error('connection_changed')
         }
         resolvedBaseUrl = canonical
@@ -670,15 +615,19 @@ function decodeRouteRow(row: Record<string, unknown>): RouteRecord {
   })
 }
 
+export type KeychainPersistenceCheck = () => Promise<'available' | 'locked' | 'missing'>
+
 export class Connections {
   private readonly q: Queue
   private readonly profile: string
   private readonly entry: Factory
+  private readonly checkKeychainPersistence?: KeychainPersistenceCheck
   readonly #session = new Map<string, { account: string; apiKey: string }>()
   readonly #loadedSecrets = new Map<string, string>()
   private tail = Promise.resolve()
   private codexAuthEpoch = 0
   private claudeAuthEpoch = 0
+  private fallbackConfigRevision = 0
 
   getCodexAuthEpoch(): number {
     return this.codexAuthEpoch
@@ -698,11 +647,40 @@ export class Connections {
     return this.claudeAuthEpoch
   }
 
-  constructor(q: Queue, profile: string, entry: Factory = nativeEntry) {
+  getConfigRevision(): number {
+    if (!this.hasPreferenceTable()) return this.fallbackConfigRevision
+    try {
+      const row = this.q.db.prepare("SELECT value FROM preference WHERE key='configRevision'").get()
+      if (!row) return 0
+      const parsed = Number(row.value)
+      return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0
+    } catch {
+      return this.fallbackConfigRevision
+    }
+  }
+
+  private bumpConfigRevisionInTx(): number {
+    const next = this.getConfigRevision() + 1
+    if (this.hasPreferenceTable()) {
+      this.q.db
+        .prepare("INSERT INTO preference(key, value) VALUES('configRevision', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .run(String(next))
+    }
+    this.fallbackConfigRevision = next
+    return next
+  }
+
+  constructor(
+    q: Queue,
+    profile: string,
+    entry: Factory = nativeEntry,
+    checkKeychainPersistence?: KeychainPersistenceCheck,
+  ) {
     if (typeof profile !== 'string' || !profile.trim()) throw Error('invalid_connection')
     this.q = q
     this.profile = createHash('sha256').update(profile).digest('hex')
     this.entry = entry
+    this.checkKeychainPersistence = checkKeychainPersistence
     this.write(() => q.db.exec(ddl))
   }
 
@@ -1004,6 +982,10 @@ export class Connections {
   }
 
   async availability(): Promise<'available' | 'locked' | 'missing'> {
+    if (this.checkKeychainPersistence) {
+      const persistentStatus = await this.checkKeychainPersistence()
+      if (persistentStatus !== 'available') return persistentStatus
+    }
     try {
       // Read only a reserved, empty account. Never fetch a user's credential to populate the UI.
       const probe = await this.entry('FREE Desktop', 'availability/' + this.profile)
@@ -1077,7 +1059,17 @@ export class Connections {
     const credential: ConnectionRecord['credential'] = remember ? 'remembered' : apiKey ? 'session' : 'none'
     const t = targetFor(randomUUID(), parsed.data, credential)
     const name = normalizeConnectionName(parsed.data.name ?? defaultConnectionName(provider, model))
-    if (containsAuthUrl(name) || (apiKey && name.includes(apiKey))) throw Error('invalid_connection')
+    // P4R4-5: Compare the newly submitted key against EVERY final canonicalized value BEFORE insertion.
+    if (
+      containsAuthUrl(name) ||
+      (apiKey &&
+        (name.includes(apiKey) ||
+          t.baseUrl.includes(apiKey) ||
+          (parsed.data.baseUrl ?? '').includes(apiKey) ||
+          model.includes(apiKey)))
+    ) {
+      throw Error('invalid_connection')
+    }
     const textsToScreen = [name, parsed.data.baseUrl ?? '', t.baseUrl, model].filter(Boolean)
     const keyBinding: KeyBinding = remember ? 'v2' : 'none'
     const conn: ConnectionRecord = {
@@ -1091,25 +1083,26 @@ export class Connections {
       state: remember ? 'pending' : 'active',
     }
     return this.serial(async () => {
-      // P4R3-7: Screen freshly against ALL active session keys AND fresh OS keychain remembered keys
-      // INSIDE the serialized critical section immediately before insertion, preventing both external
-      // rotation bypasses and concurrent addConnection races.
-      if (
-        await this.containsAnySecretInLocked(textsToScreen, {
-          allowCachedFallbackOnLockedKeyring: !remember,
-        })
-      ) {
+      if (remember && this.checkKeychainPersistence) {
+        const persistentStatus = await this.checkKeychainPersistence()
+        if (persistentStatus !== 'available') throw Error('keyring_unavailable')
+      }
+      // P4R3-7 + P4R4-5: Screen freshly against ALL active session keys AND fresh OS keychain remembered keys
+      // INSIDE the serialized critical section immediately before insertion. Always fail closed when remembered
+      // credentials exist and cannot be freshly read (never fall back to stale cached secrets).
+      if (await this.containsAnySecretInLocked(textsToScreen)) {
         throw Error('secret_in_message')
       }
       // Record the account before its password. A crash between stores leaves
       // a disabled reference that can still be removed, never an orphaned key.
-      this.write(() =>
+      this.write(() => {
         this.q.db
           .prepare(
             'INSERT INTO connection(profile,id,name,provider,baseUrl,credential,keyBinding,legacyModel,state) VALUES(?,?,?,?,?,?,?,?,?)',
           )
-          .run(this.profile, conn.id, conn.name, conn.provider, conn.baseUrl, conn.credential, conn.keyBinding, conn.legacyModel, conn.state),
-      )
+          .run(this.profile, conn.id, conn.name, conn.provider, conn.baseUrl, conn.credential, conn.keyBinding, conn.legacyModel, conn.state)
+        if (!remember) this.bumpConfigRevisionInTx()
+      })
       if (apiKey && remember) {
         const acct = this.accountV2(conn)
         const useJournal = this.hasPreferenceTable()
@@ -1124,8 +1117,11 @@ export class Connections {
             const res = this.q.db
               .prepare("UPDATE connection SET state='active' WHERE profile=? AND id=? AND state='pending'")
               .run(this.profile, conn.id)
-            if (res.changes && useJournal) {
-              this.writePendingKeychainStagesInTx(this.readPendingKeychainStages().filter(a => a !== acct))
+            if (res.changes) {
+              if (useJournal) {
+                this.writePendingKeychainStagesInTx(this.readPendingKeychainStages().filter(a => a !== acct))
+              }
+              this.bumpConfigRevisionInTx()
             }
             return res
           })
@@ -1175,11 +1171,8 @@ export class Connections {
     return false
   }
 
-  /** Non-reentrant helper for use INSIDE `this.serial(...)` (P4R3-7). */
-  private async containsAnySecretInLocked(
-    texts: readonly string[],
-    options?: { allowCachedFallbackOnLockedKeyring?: boolean },
-  ): Promise<boolean> {
+  /** Non-reentrant helper for use INSIDE `this.serial(...)` (P4R3-7, P4R4-5). Always fails closed on locked keyring. */
+  private async containsAnySecretInLocked(texts: readonly string[]): Promise<boolean> {
     const nonEmpty = texts.filter(Boolean)
     if (!nonEmpty.length) return false
     if (nonEmpty.some(t => this.containsActiveSecret(t))) return true
@@ -1193,22 +1186,7 @@ export class Connections {
       } catch {
         continue
       }
-      let apiKey: string | null
-      try {
-        apiKey = await this.readKeychainSecret(current)
-      } catch (err) {
-        if (
-          options?.allowCachedFallbackOnLockedKeyring &&
-          err instanceof Error &&
-          err.message === 'keyring_unavailable' &&
-          this.#loadedSecrets.has(current.id)
-        ) {
-          const cached = this.#loadedSecrets.get(current.id)
-          if (cached && nonEmpty.some(t => t.includes(cached))) return true
-          continue
-        }
-        throw err
-      }
+      const apiKey = await this.readKeychainSecret(current)
       try {
         const check = this.storedConnection(current.id)
         if (check.state !== 'active' || check.credential !== 'remembered') continue
@@ -1308,8 +1286,8 @@ export class Connections {
         await this.keyringByAccount(acctV2, e => e.setPassword(apiKey))
         const changed = this.write(() => {
           const res = this.q.db
-            .prepare("UPDATE connection SET keyBinding='v2' WHERE profile=? AND id=? AND state='active' AND keyBinding='v1-model'")
-            .run(this.profile, conn.id)
+            .prepare("UPDATE connection SET baseUrl=?, keyBinding='v2' WHERE profile=? AND id=? AND state='active' AND keyBinding='v1-model'")
+            .run(conn.baseUrl, this.profile, conn.id)
           if (useJournal) {
             this.writePendingKeychainStagesInTx(this.readPendingKeychainStages().filter(a => a !== acctV2))
             if (res.changes) {
@@ -1369,10 +1347,79 @@ export class Connections {
     if (!apiKey) {
       const rawBase = this.storedRawBaseUrl(conn.id)
       if (rawBase && rawBase !== conn.baseUrl) {
-        apiKey = await this.keyringByAccount(
-          this.accountV2({ ...conn, baseUrl: rawBase }, gens[conn.id]),
-          e => e.getPassword(),
-        )
+        const rawAcct = this.accountV2({ ...conn, baseUrl: rawBase }, gens[conn.id])
+        apiKey = await this.keyringByAccount(rawAcct, e => e.getPassword())
+        if (apiKey && key.safeParse(apiKey).success) {
+          // P4R4-6: Journaled lazy re-key from legacy raw-URL v2 binding to canonical URL binding,
+          // atomically committing canonical baseUrl + new generation and scheduling raw-account deletion.
+          const useJournal = this.hasPreferenceTable()
+          const nextGen = useJournal ? randomUUID() : undefined
+          const canonAcct = this.accountV2(conn, nextGen)
+          if (useJournal) {
+            try {
+              this.write(() => {
+                this.writePendingKeychainStagesInTx([...this.readPendingKeychainStages(), canonAcct])
+              })
+            } catch {
+              return apiKey
+            }
+          }
+          let committed = false
+          try {
+            await this.keyringByAccount(canonAcct, e => e.setPassword(apiKey!))
+            const changed = this.write(() => {
+              const res = this.q.db
+                .prepare(
+                  "UPDATE connection SET baseUrl=? WHERE profile=? AND id=? AND state='active' AND credential='remembered' AND keyBinding='v2' AND baseUrl=?",
+                )
+                .run(conn.baseUrl, this.profile, conn.id, rawBase)
+              if (useJournal) {
+                this.writePendingKeychainStagesInTx(this.readPendingKeychainStages().filter(a => a !== canonAcct))
+                if (res.changes) {
+                  const nextGens = { ...this.readKeychainGens(), [conn.id]: nextGen! }
+                  this.writeKeychainGensInTx(nextGens)
+                  this.writePendingKeychainDeletesInTx([...this.readPendingKeychainDeletes(), rawAcct])
+                }
+              }
+              return res.changes
+            })
+            if (changed) {
+              committed = true
+            } else {
+              throw Error('connection_changed')
+            }
+          } catch {
+            if (!committed) {
+              let rolledBack = false
+              try {
+                await this.keyringByAccount(canonAcct, e => e.deleteCredential())
+                rolledBack = true
+              } catch { /* retain durable cleanup record below */ }
+              if (useJournal) {
+                try {
+                  this.write(() => {
+                    this.writePendingKeychainStagesInTx(this.readPendingKeychainStages().filter(a => a !== canonAcct))
+                    if (!rolledBack) {
+                      this.writePendingKeychainDeletesInTx([...this.readPendingKeychainDeletes(), canonAcct])
+                    }
+                  })
+                } catch { /* best-effort record */ }
+              }
+            }
+            return apiKey
+          }
+          try {
+            await this.keyringByAccount(rawAcct, e => e.deleteCredential())
+            if (useJournal) {
+              this.write(() => {
+                this.writePendingKeychainDeletesInTx(
+                  this.readPendingKeychainDeletes().filter(a => a !== rawAcct),
+                )
+              })
+            }
+          } catch { /* remains in keychainPendingDelete */ }
+          return apiKey
+        }
       }
     }
     if (!apiKey || !key.safeParse(apiKey).success) throw Error('credential_missing')
@@ -1397,15 +1444,26 @@ export class Connections {
   }
 
   /**
-   * Connection-scoped session restoration (P4R2-20): works even for decoupled connections that have
-   * not yet been assigned a representative model (`model === ''`).
+   * Connection-scoped session restoration (P4R2-20, P4R4-4): works even for decoupled connections that have
+   * not yet been assigned a representative model (`model === ''`), while verifying the caller's expected
+   * provider and canonical endpoint INSIDE the serialized critical section so an in-flight Apply moving
+   * the connection to a different host can never bind the restored key to the wrong endpoint.
    */
-  async reauthorizeConnection(connectionId: string, apiKey: string): Promise<void> {
+  async reauthorizeConnection(
+    connectionId: string,
+    apiKey: string,
+    expected: { provider: ProviderKind; baseUrl: string | null },
+  ): Promise<void> {
     if (!z.uuid().safeParse(connectionId).success) throw Error('connection_missing')
     if (!key.safeParse(apiKey).success || containsAuthUrl(apiKey)) throw Error('invalid_connection')
+    const expectedCanon = canonicalizeProviderBaseUrl(expected.provider, expected.baseUrl)
+    if (!expectedCanon.ok) throw Error('connection_changed')
     return this.serial(async () => {
       const conn = this.storedConnection(connectionId)
       if (conn.state !== 'active' || conn.credential !== 'session' || this.#session.has(conn.id)) {
+        throw Error('connection_changed')
+      }
+      if (conn.provider !== expected.provider || conn.baseUrl !== expectedCanon.baseUrl) {
         throw Error('connection_changed')
       }
       if (conn.name.includes(apiKey) || conn.baseUrl.includes(apiKey)) throw Error('invalid_connection')
@@ -1428,6 +1486,7 @@ export class Connections {
         this.q.db
           .prepare('UPDATE connection SET state=? WHERE profile=? AND id=?')
           .run(remembered ? 'revoked' : 'forgotten', this.profile, id)
+        this.bumpConfigRevisionInTx()
       })
       this.#session.delete(conn.id)
       this.#loadedSecrets.delete(conn.id)
@@ -1448,10 +1507,19 @@ export class Connections {
     })
   }
 
-  assign(ids: Partial<Record<Role, string | null>>) {
+  assign(
+    ids: Partial<Record<Role, string | null>>,
+    options?: {
+      /** When false (default), updating `extract` preserves an active separate `reasoning` route (P4R4-12). */
+      replaceSeparateReasoning?: boolean
+      /** Optional pre-commit validation invoked with the final live routes inside the SQLite transaction (P4R4-11). */
+      validatePlannedRoutes?: (routes: Readonly<Partial<Record<RouteRole, RouteRecord>>>) => void
+    },
+  ) {
     const parsed = z.partialRecord(role, z.uuid().nullable()).safeParse(ids)
     if (!parsed.success) throw Error('invalid_connection')
     this.write(() => {
+      const liveBefore = this.listRoutes()
       const setRole = (routeRole: RouteRole, connId: string | null) => {
         if (connId === null) {
           this.q.db.prepare('DELETE FROM route WHERE profile=? AND role=?').run(this.profile, routeRole)
@@ -1478,9 +1546,41 @@ export class Connections {
       if ('schema' in parsed.data) setRole('schemaSuggestion', parsed.data.schema ?? null)
       if ('extract' in parsed.data) {
         const extractId = parsed.data.extract ?? null
+        // P4R4-12: Check LIVE routes inside the writer transaction; preserve an active separate
+        // reasoning route unless the caller explicitly authorizes replacing both extraction roles.
+        const hasSeparateReasoning = Boolean(
+          liveBefore.reasoning &&
+            (!liveBefore.fields ||
+              liveBefore.reasoning.connectionId !== liveBefore.fields.connectionId ||
+              liveBefore.reasoning.modelId !== liveBefore.fields.modelId),
+        )
         setRole('fields', extractId)
-        setRole('reasoning', extractId)
+        if (!hasSeparateReasoning || options?.replaceSeparateReasoning === true) {
+          setRole('reasoning', extractId)
+        }
       }
+      if (options?.validatePlannedRoutes) {
+        const finalRoutes = this.listRoutes()
+        const plannedByRole: Partial<Record<RouteRole, RouteRecord>> = {}
+        for (const rName of ROUTE_ROLES) {
+          if (finalRoutes[rName]) plannedByRole[rName] = finalRoutes[rName]!
+        }
+        options.validatePlannedRoutes(plannedByRole)
+      }
+      this.bumpConfigRevisionInTx()
+    })
+  }
+
+  /** Serialized wrapper around `assign()` so Setup mutations queue strictly behind in-flight Apply operations (P4R4-12). */
+  async assignSerialized(
+    ids: Partial<Record<Role, string | null>>,
+    options?: {
+      replaceSeparateReasoning?: boolean
+      validatePlannedRoutes?: (routes: Readonly<Partial<Record<RouteRole, RouteRecord>>>) => void
+    },
+  ): Promise<void> {
+    return this.serial(async () => {
+      this.assign(ids, options)
     })
   }
 
@@ -1616,6 +1716,18 @@ export class Connections {
    */
   async applyProviderConfig(input: ApplyProviderConfigInput): Promise<ApplyProviderConfigResult> {
     return this.serial(async () => {
+      // P4R4-3: Optimistic concurrency check INSIDE the serialized critical section before staging
+      // credentials or interpreting absent connections as intentional removals.
+      if (
+        input.expectedConfigRevision !== undefined &&
+        this.getConfigRevision() !== input.expectedConfigRevision
+      ) {
+        throw Error('config_conflict')
+      }
+      if (input.keys.some(k => k.remember === true) && this.checkKeychainPersistence) {
+        const persistentStatus = await this.checkKeychainPersistence()
+        if (persistentStatus !== 'available') throw Error('keyring_unavailable')
+      }
       const allStoredRows = storage(() =>
         this.q.db
           .prepare('SELECT id, state FROM connection WHERE profile=?')
@@ -1656,6 +1768,8 @@ export class Connections {
         name: string
         provider: ProviderKind
         baseUrl: string
+        /** P4R4-6: Raw SQLite baseUrl preserved when keeping an existing remembered credential bound to a legacy escaped URL. */
+        persistedBaseUrl: string
         credential: 'none' | 'session' | 'remembered'
         keyBinding: KeyBinding
         legacyModel: string | null
@@ -1738,11 +1852,19 @@ export class Connections {
           }
         }
 
+        const preservedRawBase =
+          credential === 'remembered' && !newKey && existing && !baseUrlChanged
+            ? this.storedRawBaseUrl(existing.id)
+            : null
+        const persistedBaseUrl =
+          preservedRawBase && preservedRawBase !== canonicalBase ? preservedRawBase : canonicalBase
+
         planned.push({
           id: item.id,
           name,
           provider: item.provider,
           baseUrl: canonicalBase,
+          persistedBaseUrl,
           credential,
           keyBinding,
           legacyModel: baseUrlChanged ? null : (existing?.legacyModel ?? null),
@@ -1903,6 +2025,7 @@ export class Connections {
 
       const attemptedStagedAccounts: string[] = []
       const preallocatedSet = new Set(preallocatedStagedAccounts)
+      let nextConfigRevision = this.getConfigRevision()
       try {
         for (const p of planned) {
           if (p.newKey?.remember && p.stagedAccount) {
@@ -1915,6 +2038,12 @@ export class Connections {
 
         // Phase 3: Commit connections + routes + generation bindings + pending cleanup + preferences in ONE atomic tx!
         this.write(() => {
+          if (
+            input.expectedConfigRevision !== undefined &&
+            this.getConfigRevision() !== input.expectedConfigRevision
+          ) {
+            throw Error('config_conflict')
+          }
           // Clear routes first so removed connections never hit FK constraint.
           this.q.db.prepare('DELETE FROM route WHERE profile=?').run(this.profile)
 
@@ -1941,7 +2070,7 @@ export class Connections {
               p.id,
               p.name,
               p.provider,
-              p.baseUrl,
+              p.persistedBaseUrl,
               p.credential,
               p.keyBinding,
               p.legacyModel,
@@ -1965,6 +2094,7 @@ export class Connections {
 
           // Commit caller preferences (e.g. extractionSettings + ocrModel) inside the SAME atomic transaction (P4R2-9).
           input.onCommitInTx?.()
+          nextConfigRevision = this.bumpConfigRevisionInTx()
         })
       } catch (err) {
         // P4R2-8 + P4R3-8: Roll back EVERY attempted staged keychain entry (including one whose setPassword
@@ -2024,25 +2154,24 @@ export class Connections {
       // Post-commit cleanup of obsolete, pending-delete, and abandoned staged keychain entries is strictly
       // recoverable best-effort maintenance (P4R2-9): NEVER fail Apply after SQLite activation committed!
       try {
-        const activeAccountSet = new Set(
-          planned
-            .filter(p => p.credential === 'remembered')
-            .map(p =>
-              this.activeAccountForConnection(
-                {
-                  id: p.id,
-                  name: p.name,
-                  provider: p.provider,
-                  baseUrl: p.baseUrl,
-                  credential: p.credential,
-                  keyBinding: p.keyBinding,
-                  legacyModel: p.legacyModel,
-                  state: 'active',
-                },
-                nextGens,
-              ),
-            ),
-        )
+        const activeAccountSet = new Set<string>()
+        for (const p of planned) {
+          if (p.credential !== 'remembered') continue
+          const baseRec: ConnectionRecord = {
+            id: p.id,
+            name: p.name,
+            provider: p.provider,
+            baseUrl: p.baseUrl,
+            credential: p.credential,
+            keyBinding: p.keyBinding,
+            legacyModel: p.legacyModel,
+            state: 'active',
+          }
+          activeAccountSet.add(this.activeAccountForConnection(baseRec, nextGens))
+          if (p.persistedBaseUrl !== p.baseUrl) {
+            activeAccountSet.add(this.activeAccountForConnection({ ...baseRec, baseUrl: p.persistedBaseUrl }, nextGens))
+          }
+        }
         const abandonedStages = this.readPendingKeychainStages().filter(a => !activeAccountSet.has(a))
         const toDelete = [...new Set([...this.readPendingKeychainDeletes(), ...obsoleteAccounts, ...abandonedStages])].filter(
           a => !activeAccountSet.has(a),
@@ -2082,6 +2211,7 @@ export class Connections {
         changedConnectionIds,
         removedConnectionIds,
         changedRouteRoles,
+        configRevision: nextConfigRevision,
       }
     })
   }

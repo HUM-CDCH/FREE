@@ -9,7 +9,7 @@ export const IPC_ERROR_CODES = new Set([
   'invalid_archive', 'migration_failed', 'unsupported_version', 'backup_failed', 'restore_failed',
   'archive_busy', 'restart_required', 'recovery_required',
   'cancelled', 'invalid_request', 'request_too_large', 'schema_too_large', 'secret_in_message',
-  'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing',
+  'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing', 'config_conflict',
   'credential_rejected', 'keyring_unavailable', 'provider_unavailable', 'context_exceeded',
   'codex_login_failed', 'model_not_found', 'incompatible_schema', 'claude_not_installed',
   'codex_not_installed', 'codex_update_required', 'codex_corrupted', 'codex_unsupported_target', 'codex_runtime_busy',

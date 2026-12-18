@@ -128,9 +128,11 @@ export type ProviderConfigCapabilities = {
   /**
    * Optional editor-scope subscription invoked whenever a shared provider runtime (e.g. Codex CLI
    * or Claude Code CLI) changes authentication or installation state across tabs so every connection
-   * of that provider invalidates and re-probes its catalog.
+   * of that provider invalidates (`'invalidate'`) or re-probes (`'refresh'`, default) its catalog.
    */
-  subscribeProviderRuntimeRefresh?: (listener: (provider: ProviderKind) => void) => () => void
+  subscribeProviderRuntimeRefresh?: (
+    listener: (provider: ProviderKind, action?: 'refresh' | 'invalidate') => void,
+  ) => () => void
 }
 
 export type ProviderConfigExtractionRoutes = {
@@ -149,6 +151,8 @@ export type ProviderConfigLoadResult = {
   keychainAvailable?: boolean
   ocrModel?: string | null
   extractionRoutes?: ProviderConfigExtractionRoutes
+  /** Monotonic host configuration revision used to fence Apply against stale editors. */
+  configRevision?: number
 }
 
 export type ProviderConfigProbeInput = {
@@ -171,7 +175,23 @@ export type ProviderConfigApplyInput = {
   removedKeys: string[]
   ocrModel?: string | null
   extractionRoutes?: ProviderConfigExtractionRoutes
+  /** Expected host configuration revision loaded by this editor (rejects stale Apply with `config_conflict`). */
+  expectedConfigRevision?: number
 }
+
+export type ProviderConfigKeyPersistenceFailure = {
+  message: string
+  failedSaves: string[]
+  failedRemoves: string[]
+}
+
+export type ProviderConfigApplyResult =
+  | ModelConfig
+  | {
+      config: ModelConfig
+      configRevision?: number
+      keyPersistenceFailure?: ProviderConfigKeyPersistenceFailure
+    }
 
 /**
  * Single transport contract backing Studio's Model Configuration orchestrators:
@@ -189,7 +209,7 @@ export type ProviderConfigApi = {
   capabilities?: ProviderConfigCapabilities
   load: (signal?: AbortSignal) => Promise<ProviderConfigLoadResult>
   probe: (input: ProviderConfigProbeInput, signal?: AbortSignal) => Promise<ProbeResult>
-  apply: (input: ProviderConfigApplyInput, signal?: AbortSignal) => Promise<ModelConfig>
+  apply: (input: ProviderConfigApplyInput, signal?: AbortSignal) => Promise<ProviderConfigApplyResult>
   /** Optional read-back of actual persisted key states (e.g. Web browser storage verification). */
   readKeyStates?: () => Record<string, ProviderConfigKeyState>
   subscribeSaved?: (listener: (config: ModelConfig) => void) => () => void
@@ -261,34 +281,39 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
       assertDefaultProviderConfigApiAllowed()
       const state = await putModelConfig(config, signal)
       const dropped = new Set<string>()
-      const failedKeyIds: string[] = []
+      const failedSaves: string[] = []
+      const failedRemoves: string[] = []
       for (const { connectionId, key } of keys) {
         const connection = state.config.connections.find((item) => item.id === connectionId)
         if (connection?.hasKey) {
           if (!saveModelKey(accountId, connection, key)) {
-            failedKeyIds.push(connectionId)
+            failedSaves.push(connectionId)
+            dropped.add(connectionId)
           }
         }
       }
       for (const id of removedKeys) {
-        removeModelKey(accountId, id)
+        if (!removeModelKey(accountId, id)) {
+          failedRemoves.push(id)
+        }
         dropped.add(id)
       }
       for (const id of retainModelKeys(accountId, state.config.connections)) {
         dropped.add(id)
       }
-      if (failedKeyIds.length > 0) {
-        for (const id of failedKeyIds) {
-          dropped.add(id)
-        }
-        void sendModelKeys(accountId, [...dropped])
-        throw new ModelConfigApiError(
-          500,
-          'browser_key_storage_failed',
-          'Configuration was saved, but this browser could not store your API key (storage may be blocked or full). Free or enable browser storage, then click Apply again.',
-        )
-      }
       void sendModelKeys(accountId, [...dropped])
+      if (failedSaves.length > 0 || failedRemoves.length > 0) {
+        const message =
+          failedSaves.length > 0 && failedRemoves.length > 0
+            ? 'Configuration was saved, but this browser could not save or remove some API keys (storage may be blocked or full). Free or enable browser storage, then click Apply again.'
+            : failedSaves.length > 0
+              ? 'Configuration was saved, but this browser could not store your API key (storage may be blocked or full). Free or enable browser storage, then click Apply again.'
+              : 'Configuration was saved, but this browser could not remove an API key from browser storage. Clear site storage or click Apply again to retry.'
+        return {
+          config: state.config,
+          keyPersistenceFailure: { message, failedSaves, failedRemoves },
+        }
+      }
       return state.config
     },
     subscribeSaved(listener) {

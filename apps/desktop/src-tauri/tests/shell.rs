@@ -1424,3 +1424,56 @@ fn hardware_edge_cases_multigpu_luid_wsl_dxg_base_failure_and_amd_apu() {
     assert_eq!(apu_base.adapters[0].adapter.vendor, hardware::Vendor::Amd);
     assert_eq!(apu_base.adapters[0].adapter.kind, hardware::AdapterKind::Integrated);
 }
+
+#[test]
+fn linux_persistent_keyring_guards_provider_config_load_and_apply() {
+    assert!(requires_persistent_linux_keyring("keyring", &json!({}), true));
+    assert!(!requires_persistent_linux_keyring("keyring", &json!({ "extra": 1 }), false));
+    assert!(requires_persistent_linux_keyring(
+        "addConnection",
+        &json!({ "remember": true }),
+        false
+    ));
+    assert!(!requires_persistent_linux_keyring(
+        "addConnection",
+        &json!({ "remember": false }),
+        false
+    ));
+    assert!(requires_persistent_linux_keyring(
+        "providerConfigApply",
+        &json!({
+            "keys": [
+                { "connectionId": "a", "key": "sk-1", "remember": false },
+                { "connectionId": "b", "key": "sk-2", "remember": true }
+            ]
+        }),
+        false
+    ));
+    assert!(!requires_persistent_linux_keyring(
+        "providerConfigApply",
+        &json!({
+            "keys": [
+                { "connectionId": "a", "key": "sk-1", "remember": false },
+                { "connectionId": "b", "key": "sk-2" }
+            ]
+        }),
+        false
+    ));
+    assert!(!requires_persistent_linux_keyring(
+        "providerConfigApply",
+        &json!({ "keys": [] }),
+        false
+    ));
+
+    let mut load_missing = json!({ "keychainAvailable": true, "configRevision": 2 });
+    apply_linux_keychain_availability(&mut load_missing, "missing");
+    assert_eq!(load_missing["keychainAvailable"], Value::Bool(false));
+
+    let mut load_locked = json!({ "keychainAvailable": true });
+    apply_linux_keychain_availability(&mut load_locked, "locked");
+    assert_eq!(load_locked["keychainAvailable"], Value::Bool(false));
+
+    let mut load_ok = json!({ "keychainAvailable": true });
+    apply_linux_keychain_availability(&mut load_ok, "available");
+    assert_eq!(load_ok["keychainAvailable"], Value::Bool(true));
+}

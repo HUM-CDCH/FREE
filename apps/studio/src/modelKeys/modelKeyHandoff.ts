@@ -36,10 +36,14 @@ export function sendModelKeys(accountId: string, removed: readonly string[] = []
 async function put(accountId: string): Promise<void> {
   const removals = [...(pendingRemovals.get(accountId) ?? [])]
   pendingRemovals.delete(accountId)
+  const removedSet = new Set(removals)
   const keys: Record<string, ReturnType<typeof storedModelKeys>[string] | null> = Object.fromEntries(
     removals.map((id) => [id, null]),
   )
-  for (const [id, entry] of Object.entries(storedModelKeys(accountId))) keys[id] = entry
+  for (const [id, entry] of Object.entries(storedModelKeys(accountId))) {
+    if (removedSet.has(id)) continue
+    keys[id] = entry
+  }
   if (Object.keys(keys).length === 0) return
   try {
     const response = await authenticatedFetch('/api/model-keys', {

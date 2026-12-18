@@ -219,9 +219,13 @@ export function buildValidatedOptions(
     } else if (strategy === 'CATALOG') {
       if (!isRecord(methodSettings.unified)) throw Error('selection_invalid')
       const rawUnified = methodSettings.unified
+      const prevUnified =
+        isRecord(existingOptions) && isRecord(existingOptions.unified) ? existingOptions.unified : null
+      const prevEntryVersion =
+        prevUnified && typeof prevUnified.entry_version === 'number' ? prevUnified.entry_version : undefined
       const parsed = unifiedCatalogSettingsSchema.safeParse({
         ...rawUnified,
-        entry_version: rawUnified.entry_version ?? 13,
+        entry_version: rawUnified.entry_version ?? prevEntryVersion ?? 13,
       })
       if (!parsed.success) throw Error('selection_invalid')
       base = { strategy: 'catalog', unified: canonicalUnified(parsed.data) }
@@ -233,13 +237,39 @@ export function buildValidatedOptions(
       }
       const art = parsed.data
       const reading = art.reading ?? sourceBatchReading(art)
+      const nextOverflow = art.document_overflow ?? 'batches'
+      // P4R4-14: Preserve absent or historical `batches_version` pins when editing an existing
+      // Article selection whose reader regime is unchanged; apply current defaults ONLY on new
+      // admissions or explicit regime changes.
+      const prevArticle =
+        isRecord(existingOptions) && isRecord(existingOptions.article) ? existingOptions.article : null
+      const prevReading = prevArticle
+        ? typeof prevArticle.reading === 'string'
+          ? prevArticle.reading
+          : sourceBatchReading(prevArticle as Parameters<typeof sourceBatchReading>[0])
+        : null
+      const prevOverflow = prevArticle
+        ? typeof prevArticle.document_overflow === 'string'
+          ? prevArticle.document_overflow
+          : 'batches'
+        : null
+      const sameHistoricalRegime =
+        prevArticle !== null && prevReading === reading && prevOverflow === nextOverflow
+      const batchesVersion =
+        art.batches_version !== undefined
+          ? art.batches_version
+          : sameHistoricalRegime
+            ? (prevArticle.batches_version as 1 | 2 | undefined)
+            : reading === 'source_spans'
+              ? 2
+              : undefined
       base = {
         strategy: 'article',
         article: canonicalArticle({
           ...art,
           reading,
-          document_overflow: art.document_overflow ?? 'batches',
-          batches_version: art.batches_version ?? (reading === 'source_spans' ? 2 : undefined),
+          document_overflow: nextOverflow,
+          batches_version: batchesVersion,
         }),
       }
     }
@@ -629,6 +659,7 @@ export class Engine {
       sharedCodexAccountPin?: CodexAccountPin
       claudeAuthEpoch?: number
       codexAuthEpoch?: number
+      cleanRestart?: boolean
     },
   ) {
     if (this.closing) throw Error('draining')
@@ -652,11 +683,13 @@ export class Engine {
         ? nextReasoningRaw
         : undefined
     const hasReplacement = Boolean(replacement.data || reasoningReplacement.data)
+    const cleanRestart = opts?.cleanRestart === true
     const resumeOpts =
-      opts?.expectedSelectionId !== undefined || opts?.expectedControlVersion !== undefined
+      opts?.expectedSelectionId !== undefined || opts?.expectedControlVersion !== undefined || cleanRestart
         ? {
-            expectedSelectionId: opts.expectedSelectionId,
-            expectedControlVersion: opts.expectedControlVersion,
+            ...(opts?.expectedSelectionId !== undefined ? { expectedSelectionId: opts.expectedSelectionId } : {}),
+            ...(opts?.expectedControlVersion !== undefined ? { expectedControlVersion: opts.expectedControlVersion } : {}),
+            ...(cleanRestart ? { cleanRestart: true } : {}),
           }
         : undefined
     if (hasReplacement && nextFields) {
@@ -679,6 +712,12 @@ export class Engine {
       } as typeof existing.inputs
       if (distinctReasoning) nextInputs.reasoningTarget = distinctReasoning
       else delete nextInputs.reasoningTarget
+      if (cleanRestart) {
+        nextInputs.cleanRestart = true
+        nextInputs.cleanRestartAfterVersion = existing.version
+      } else {
+        delete nextInputs.cleanRestart
+      }
       this.q.resume(id, nextInputs, confirmedUnknown === true, resumeOpts)
     } else {
       this.q.resume(id, undefined, confirmedUnknown === true, resumeOpts)
@@ -847,6 +886,7 @@ export class Engine {
     if (distinctReasoning) nextInputs.reasoningTarget = distinctReasoning
     else delete nextInputs.reasoningTarget
     if (nextStartPage === null) delete nextInputs.startPage
+    delete nextInputs.cleanRestart
     const res = this.q.stageSelection(id, input.expectedVersion, nextInputs)
     if (res.signalWorker && this.active?.id === id) {
       this.active.control(res.signalWorker)

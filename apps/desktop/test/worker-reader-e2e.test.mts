@@ -1314,3 +1314,179 @@ test('P4R3-12 E2E: selective reprocessing preserves freshly committed post-adopt
   const finalTitle = finalSnap.snapshot.values.find((v: any) => v.fieldId === 'f-title')
   assert.equal(finalTitle?.modelValue, 'Atlante v2 Fresh')
 })
+
+test('P4R4-13 E2E: cleanRestart clears historical adoption metadata and prior checkpoint reuse so a replacement provider re-extracts all records from scratch', async (t) => {
+  if (!existsSync(pythonExe)) {
+    t.skip(`Python venv not found at ${pythonExe}`)
+    return
+  }
+  const runDir = mkdtempSync(join(tmpdir(), 'free-p4r4-13-e2e-'))
+  t.after(() => rmSync(runDir, { recursive: true, force: true }))
+  const { gen, sourceSha256, digest } = buildMultiPageRunDir(
+    runDir,
+    {
+      1: ['Catalog Edition 1924', 'Entry 1: Alpha artifact'],
+      2: ['Entry 2: Beta artifact'],
+    },
+    'catalog.pdf',
+  )
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  migrate(db)
+  const q = new Queue(db)
+  new Reviews(q)
+
+  const serverA = await startOpenAiMockServer(t, ({ schema, user }) =>
+    answerCatalogBySchema(
+      schema,
+      user,
+      { 'Entry 1:': 'Alpha (Provider A)', 'Entry 2:': 'Beta (Provider A)' },
+      'Edition A',
+    ),
+  )
+  const serverB = await startOpenAiMockServer(t, ({ schema, user }) =>
+    answerCatalogBySchema(
+      schema,
+      user,
+      { 'Entry 1:': 'Alpha (Provider B)', 'Entry 2:': 'Beta (Provider B)' },
+      'Edition B',
+    ),
+  )
+
+  const projectId = randomUUID()
+  const sourceRevisionId = randomUUID()
+  const schemaRevisionId = randomUUID()
+  const source = {
+    id: sourceRevisionId,
+    documentId: randomUUID(),
+    projectId,
+    sha256: sourceSha256,
+    name: 'catalog.pdf',
+    generation: gen,
+    digest,
+    info: { incompletePages: [] },
+    runDir,
+    pdf: '',
+  }
+  const targetA: Target = {
+    id: randomUUID(),
+    provider: 'openai-compatible',
+    baseUrl: serverA.baseUrl,
+    model: 'provider-a-model',
+    credential: 'none',
+    contextTokens: 128_000,
+    maxTokens: 8192,
+  }
+  const targetB: Target = {
+    id: randomUUID(),
+    provider: 'openai-compatible',
+    baseUrl: serverB.baseUrl,
+    model: 'provider-b-model',
+    credential: 'none',
+    contextTokens: 128_000,
+    maxTokens: 8192,
+  }
+  const cfgOf = (tgt: Target): ModelConfig => ({
+    providerId: 'openai-compatible',
+    id: tgt.model,
+    baseUrl: tgt.baseUrl,
+    contextTokens: tgt.contextTokens,
+    maxTokens: tgt.maxTokens,
+  })
+
+  const runOnce = async (claimed: ReturnType<Queue['claim']>, cfg: ModelConfig) => {
+    assert.ok(claimed)
+    const handle = start(
+      q,
+      claimed,
+      source,
+      async () => async (req, signal) => complete(cfg, req, signal),
+      spawnRealReader(),
+      validator(source, q),
+    )
+    await handle.finished
+  }
+
+  const catalogSchema = {
+    recordScope: 'records' as const,
+    recordDescription: 'Items',
+    schemaNodes: [
+      { id: 'f-title', name: 'title', type: 'string' as const },
+      { id: 'f-edition', name: 'edition', type: 'string' as const, valueSource: 'document' as const },
+    ],
+  }
+  const job = q.admit('p4r4-13-catalog', {
+    projectId,
+    sourceRevisionId,
+    schemaRevisionId,
+    selectionId: randomUUID(),
+    strategy: 'CATALOG',
+    mode: 'single',
+    generation: gen,
+    sourceSha256,
+    sourceDigest: digest,
+    sourceName: 'catalog.pdf',
+    incompletePages: [],
+    model: targetA.model,
+    target: targetA,
+    catalogConcurrency: 1,
+    replayKeyVersion: 3,
+    schema: catalogSchema,
+    options: { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } },
+  })
+
+  // Run 1 (Provider A): completes with Alpha (Provider A) and Beta (Provider A).
+  await runOnce(q.claim(), cfgOf(targetA))
+  assert.equal(q.get(job.id).state, 'complete', `Run 1 failed: ${q.get(job.id).error}`)
+  const v1 = q.latest(job.id)!
+  const titlesV1 = v1.snapshot.values.filter((v: any) => v.fieldId === 'f-title')
+  assert.equal(titlesV1.length, 2)
+  const betaVal = titlesV1.find((v: any) => String(v.modelValue).includes('Beta'))!
+  assert.ok(betaVal)
+
+  // Adopt selective reprocessing of ONLY Beta against historicalSnapshot = v1, leaving job paused (as after restore).
+  const selSelective = randomUUID()
+  const staged = q.stageSelection(job.id, q.get(job.id).controlVersion, {
+    ...q.get(job.id).inputs,
+    selectionId: selSelective,
+  })
+  q.adoptSelection(job.id, staged.controlVersion, selSelective, [betaVal.id])
+  const adoptedRow = q.selection(job.id, selSelective)!
+  assert.equal(adoptedRow.historicalSnapshot, q.get(job.id).version)
+  assert.deepEqual(adoptedRow.reprocessValueIds, [betaVal.id])
+
+  // Switch to completely different Provider B with cleanRestart: true ("Switch to the current connection and restart extraction")!
+  const selClean = randomUUID()
+  q.resume(
+    job.id,
+    {
+      ...q.get(job.id).inputs,
+      selectionId: selClean,
+      target: targetB,
+      model: targetB.model,
+      replayKeyVersion: 3,
+      cleanRestart: true,
+      cleanRestartAfterVersion: q.get(job.id).version,
+    },
+    true,
+    { cleanRestart: true },
+  )
+  const cleanRow = q.selection(job.id, selClean)!
+  assert.equal(cleanRow.historicalSnapshot, null, 'P4R4-13: cleanRestart MUST clear historicalSnapshot')
+  assert.deepEqual(cleanRow.reprocessValueIds, [], 'P4R4-13: cleanRestart MUST clear reprocessValueIds')
+
+  // Run 2 (Provider B): MUST NOT retain Alpha from Provider A — BOTH records come from Provider B!
+  await runOnce(q.claim(), cfgOf(targetB))
+  assert.equal(q.get(job.id).state, 'complete', `Run 2 failed: ${q.get(job.id).error}`)
+  assert.ok(serverB.hits.length >= 2, 'Provider B must run discovery and entry calls from scratch')
+  const finalSnap = q.latest(job.id)!
+  const finalTitles = finalSnap.snapshot.values
+    .filter((v: any) => v.fieldId === 'f-title')
+    .map((v: any) => String(v.modelValue))
+    .sort()
+  assert.deepEqual(
+    finalTitles,
+    ['Alpha (Provider B)', 'Beta (Provider B)'],
+    `P4R4-13: cleanRestart MUST NOT retain Provider A results (got ${JSON.stringify(finalTitles)})`,
+  )
+})

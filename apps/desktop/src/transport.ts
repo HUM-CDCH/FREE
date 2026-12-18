@@ -174,21 +174,42 @@ const MECHANISM_SUBJECT =
   `(?:(?:the|a|an)\\s+)?(?:(?:parameter|param|field|property|option|argument|type|format|mode|feature|value)\\s+)?${MECHANISM_WITH_SUFFIX}\\b`
 const SCHEMA_VALIDATION_COMPLAINT_RE = new RegExp(
   [
-    '\\b(?:missing\\s+required|required\\s+(?:property|field|parameter|key)|missing\\s+(?:property|field|key))\\b',
-    '\\b(?:expected\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|schema|list|map|dict)|must\\s+be\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|valid))\\b',
+    '\\b(?:missing\\s+required|required\\s+(?:property|field|parameter|key|attribute|value)|missing\\s+(?:property|field|key|name|schema|type|value|properties|items|description|parameters|input_schema|json_schema))\\b',
+    '\\b[A-Za-z_][A-Za-z0-9_$.]*\\s+(?:is|are)\\s+(?:required|missing|empty|malformed|duplicated?)\\b',
+    '\\b(?:schema|name|type|property|field|input_schema)\\s+(?:is|are)\\s+(?:invalid|too\\s+(?:long|short|deep|large))\\b',
+    '\\bduplicate\\s+(?:names?|keys?|properties|fields|tools?|items?|values?)\\b',
+    '\\b(?:top[-\\s]?level|nested|deeply\\s+nested|recursive|cyclic|circular)\\s+(?:arrays?|objects?|schemas?|properties|fields|names?|keys?|tools?|types?|unions?|refs?)\\b',
+    '\\b(?:expected\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|schema|list|map|dict)|must\\s+be\\s+(?:an?\\s+)?(?:array|object|string|boolean|number|integer|valid)|(?:must|should)\\s+(?:have|contain|include|specify|provide|define))\\b',
     '\\b(?:failed\\s+to\\s+parse|cannot\\s+parse|malformed|syntax\\s+error)\\b',
     '\\b(?:json[\\s_]schema|responseJsonSchema|responseSchema|response_schema|response_json_schema|response_format|tools|tool_choice)\\s+(?:type\\s*[:=]|type\\s+(?!is\\b|are\\b|not\\b|unsupported\\b|json_schema\\b|json_object\\b|for\\b|on\\b|with\\b|in\\b|by\\b)[A-Za-z_]|format\\s*[:=]|format\\s+(?!is\\b|are\\b|not\\b|unsupported\\b|for\\b|on\\b|with\\b|in\\b|by\\b)[A-Za-z_]|syntax|definition|validation|schema\\s+error)\\b',
   ].join('|'),
   'i',
 )
+const SCHEMA_SHAPE_RESTRICTION_RE = new RegExp(
+  [
+    '\\b(?:for|with|without|when|where|containing|having|using|on|in|under)\\b[^.;!?\\n]{0,80}\\b(?:' +
+      'top[-\\s]?level|nested|nesting|recursive|recursion|cyclic|circular|duplicate[sd]?|empty|' +
+      'arrays?|(?<!json\\s+)objects?\\b|' +
+      'tuples?|unions?|enums?|const|nullable|additionalProperties|patternProperties|prefixItems|oneOf|anyOf|allOf|\\$ref|\\$defs|definitions|' +
+      'minLength|maxLength|minimum|maximum|minItems|maxItems|uniqueItems|patterns?|regex(?:es)?|properties|items|' +
+      'primitive(?:s|\\s+types?)?|root\\s+(?:type|array|scalar|string|number|boolean)|scalar\\s+(?:root|types?)|' +
+      'strict(?:\\s*=|\\s+mode)' +
+    ')\\b',
+  ].join('|'),
+  'i',
+)
+const DEPLOYMENT_SCOPE_NOUN_ALT =
+  '(?:models?(?:\\/[A-Za-z0-9._:-]+)?|endpoints?|servers?|providers?|backends?|apis?|routes?|deployments?|engines?|versions?|tiers?|plans?|accounts?|regions?|clients?|runtimes?|gateways?|proxies|hosts?|services?|instances?|chat(?:\\s+completions?)?|completions?|generateContent|response_format|json_schema|json_object|structured[_\\s]outputs?|formats?|modes?|ollama|vllm|openai|anthropic|gemini|claude|llama|mistral|qwen|deepseek|gemma|phi|gpt|o\\d)'
+const REFUSAL_SCOPE_TAIL =
+  `\\s+(?:for|by|on|with|in|inside|under|at|to)\\s+(?:(?:this|the|your|selected|current|that|all|any|our|local)\\s+)?${DEPLOYMENT_SCOPE_NOUN_ALT}\\b`
 const REFUSAL_TAIL =
-  '(?=$|[.,;!?)]|\\s+(?:for|by|on|with|in|when|under|at|to)\\b|\\s*:\\s*(?:json_schema|json_object|structured[_\\s]outputs?|(?:allowed|supported|valid)\\s+values?|only\\s+(?:supports?|text|json_object)|expected\\s+(?:text|json_object)|must\\s+be\\s+(?:text|json_object)|not\\s+supported|unsupported)\\b)'
+  `(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL}|\\s*:\\s*(?:json_schema|json_object|structured[_\\s]outputs?|(?:allowed|supported|valid)\\s+values?|only\\s+(?:supports?|text|json_object)|expected\\s+(?:text|json_object)|must\\s+be\\s+(?:text|json_object)|not\\s+supported|unsupported)\\b|\\s*\\(\\s*(?:allowed|supported|valid)?\\s*(?:values?|formats?|modes?|types?)\\s*:)`
 const EXPLICIT_MECHANISM_REFUSAL_RE = new RegExp(
   [
-    // Explicit refusal verb with the structured-output mechanism itself as the object, terminated by a clause boundary (P4R3-17).
+    // Explicit refusal verb with the structured-output mechanism itself as the object, terminated by a clause boundary or deployment scope (P4R3-17, P4R4-16).
     `(?:does\\s+not\\s+support|doesnt\\s+support|cannot\\s+use|cant\\s+use|unsupported|not\\s+supported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown\\s+(?:field|parameter|param|property|argument|type|format|value|option|key)|unexpected\\s+(?:field|parameter|param|keyword\\s+argument|argument)|invalid\\s+(?:field|parameter|param|property|argument|type|format|value|option)|extra_forbidden|disallows?|rejects?)\\s*[:=\\-]?\\s*${MECHANISM_OBJECT}${REFUSAL_TAIL}`,
     // Structured-output mechanism itself as the subject of a passive/copula-optional refusal ("response_format [is] not supported").
-    `${MECHANISM_SUBJECT}\\s+(?:(?:is|are)\\s+(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown|disallowed|forbidden)|(?:not\\s+supported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|disallowed|forbidden)\\b|unsupported(?:$|[,.;!)]|\\s+(?:by|for|on|with|in)\\b))`,
+    `${MECHANISM_SUBJECT}\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+allowed|not\\s+permitted|not\\s+available|not\\s+implemented|not\\s+enabled|unrecognized|unknown|disallowed|forbidden)(?:$|[.;!?)]|${REFUSAL_SCOPE_TAIL})`,
   ].join('|'),
   'i',
 )
@@ -215,7 +236,8 @@ function isExplicitStructuredOutputRefusal(messageText: string, paramOrLoc = '',
   if (
     SCHEMA_CONTENT_COMPLAINT_RE.test(normalizedMsg) ||
     SCHEMA_CONTENT_COMPLAINT_RE.test(normalizedCode) ||
-    SCHEMA_VALIDATION_COMPLAINT_RE.test(normalizedMsg)
+    SCHEMA_VALIDATION_COMPLAINT_RE.test(normalizedMsg) ||
+    SCHEMA_SHAPE_RESTRICTION_RE.test(normalizedMsg)
   ) {
     return false
   }
@@ -369,80 +391,141 @@ function stripOuterJsonFraming(text: string): string {
 const SCHEMA_TYPE_OR_FIELD_ERROR_RE =
   /\b(?:invalid\s+value\s+at|unsupported\s+type|invalid\s+type|invalid\s+format\s+(?:at|in|for|on)|unsupported\s+format\s+(?:at|in|for|on)|properties|items|prefixItems|\$defs|definitions|additionalProperties|patternProperties|oneOf|anyOf|allOf|format\s+validation)\b/i
 
-const PROVIDER_REFUSAL_TAIL = '(?=$|[.,;!?)]|\\s+(?:for|by|on|with|in|when|under|at|to)\\b)'
+const PROVIDER_REFUSAL_TAIL = `(?=$|[.;!?)]|${REFUSAL_SCOPE_TAIL})`
 const ANTHROPIC_VERB_REFUSAL_RE = new RegExp(
-  `\\b(?:does\\s+not\\s+support|doesn't\\s+support|unsupported|unrecognized|unknown(?:\\s+(?:field|parameter))?)\\s+(?:the\\s+)?(?:tool_choice|tools|tool\\s+use|function\\s+calling)\\b${PROVIDER_REFUSAL_TAIL}`,
+  `\\b(?:does\\s+not\\s+support|doesn't\\s+support|doesnt\\s+support|unsupported|unrecognized|unknown(?:\\s+(?:field|parameter))?)\\s+(?:the\\s+)?(?:tool_choice|tools|tool\\s+use|function\\s+calling)\\b${PROVIDER_REFUSAL_TAIL}`,
+  'i',
+)
+const ANTHROPIC_SUBJECT_REFUSAL_RE = new RegExp(
+  `\\b(?:tool_choice|tools|tool\\s+use|function\\s+calling)\\s+(?:(?:parameter|field|feature|mode)\\s+)?(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+available|not\\s+enabled|disallowed|unrecognized|unknown\\s+(?:field|parameter))${PROVIDER_REFUSAL_TAIL}`,
   'i',
 )
 const GOOGLE_VERB_REFUSAL_RE = new RegExp(
-  `\\b(?:unknown\\s+name|cannot\\s+find\\s+field|does\\s+not\\s+support|doesn't\\s+support|unsupported|unrecognized)\\s+(?:the\\s+)?(?:responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\\s+mode|controlled\\s+generation)\\b${PROVIDER_REFUSAL_TAIL}`,
+  `\\b(?:unknown\\s+name|cannot\\s+find\\s+field|does\\s+not\\s+support|doesn't\\s+support|doesnt\\s+support|unsupported|unrecognized)\\s+(?:the\\s+)?(?:responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\\s+mode|controlled\\s+generation)\\b${PROVIDER_REFUSAL_TAIL}`,
+  'i',
+)
+const GOOGLE_SUBJECT_REFUSAL_RE = new RegExp(
+  `\\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\\s+mode|controlled\\s+generation)\\s+(?:(?:parameter|field|feature|mode)\\s+)?(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+enabled|not\\s+available|unrecognized)${PROVIDER_REFUSAL_TAIL}`,
   'i',
 )
 const OLLAMA_VERB_REFUSAL_RE = new RegExp(
-  `\\b(?:does\\s+not\\s+support|doesn't\\s+support|unsupported|unrecognized|unknown\\s+(?:field|parameter))\\s+(?:the\\s+)?(?:format\\s+(?:parameter|field|option|schema)|structured\\s+outputs?|json\\s+schema)\\b${PROVIDER_REFUSAL_TAIL}`,
+  `\\b(?:does\\s+not\\s+support|doesn't\\s+support|doesnt\\s+support|unsupported|unrecognized|unknown\\s+(?:field|parameter))\\s+(?:the\\s+)?(?:format\\s+(?:parameter|field|option|schema)|structured\\s+outputs?|json\\s+schema)\\b${PROVIDER_REFUSAL_TAIL}`,
+  'i',
+)
+const OLLAMA_SUBJECT_REFUSAL_RE = new RegExp(
+  `\\b(?:format\\s+(?:parameter|field|option|schema)|structured\\s+outputs?|json\\s+schema)\\s+(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|not\\s+available|not\\s+enabled|unrecognized|unknown)${PROVIDER_REFUSAL_TAIL}`,
   'i',
 )
 
-export function isExplicitAnthropicToolUnsupported(errBody: string): boolean {
-  if (!errBody) return false
-  const normalized = errBody.replace(/['"`]/g, '')
-  if (
-    /\binput_schema\b|\btools\s*(?:\[\d+\]|\.\d+)/i.test(normalized) ||
+/**
+ * Extracts provider error message strings from JSON error envelopes (e.g.
+ * `{"error":"Unsupported JSON schema"}`, `{"error":{"message":"..."}}`, FastAPI `detail`)
+ * before refusal classification so enclosing JSON punctuation (`}`) never breaks
+ * complete-clause matching (P4R4-17) and echoed request payloads are excluded.
+ */
+function extractProviderErrorMessages(errBody: string): string[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(errBody)
+  } catch {
+    parsed = undefined
+  }
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const obj = parsed as Record<string, unknown>
+    const out: string[] = []
+    if (Array.isArray(obj.detail)) {
+      for (const item of obj.detail) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const msg = (item as Record<string, unknown>).msg
+          if (typeof msg === 'string' && msg.trim()) out.push(stripEchoedRequestPayload(msg).trim())
+        }
+      }
+    }
+    if (typeof obj.error === 'string' && obj.error.trim()) {
+      out.push(stripEchoedRequestPayload(obj.error).trim())
+    } else if (obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error)) {
+      const err = obj.error as Record<string, unknown>
+      if (typeof err.message === 'string' && err.message.trim()) {
+        out.push(stripEchoedRequestPayload(err.message).trim())
+      }
+    }
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      out.push(stripEchoedRequestPayload(obj.message).trim())
+    }
+    if (typeof obj.detail === 'string' && obj.detail.trim()) {
+      out.push(stripEchoedRequestPayload(obj.detail).trim())
+    }
+    return out
+  }
+  const plain = stripEchoedRequestPayload(sliceUtf16Safe(errBody, 8192)).trim()
+  return plain ? [plain] : []
+}
+
+function hasSchemaRejectionBlocker(normalized: string): boolean {
+  return (
     NESTED_SCHEMA_PATH_RE.test(normalized) ||
+    NAMED_NON_MECHANISM_PARAM_RE.test(normalized) ||
     SCHEMA_CONTENT_COMPLAINT_RE.test(normalized) ||
     SCHEMA_VALIDATION_COMPLAINT_RE.test(normalized) ||
+    SCHEMA_SHAPE_RESTRICTION_RE.test(normalized) ||
     SCHEMA_TYPE_OR_FIELD_ERROR_RE.test(normalized)
+  )
+}
+
+export function isExplicitAnthropicToolUnsupported(errBody: string): boolean {
+  if (!errBody) return false
+  const messages = extractProviderErrorMessages(errBody)
+  if (messages.length === 0) return false
+  const normalizedMessages = messages.map((m) => m.replace(/['"`]/g, '').trim())
+  if (
+    normalizedMessages.some(
+      (n) => /\binput_schema\b|\btools\s*(?:\[\d+\]|\.\d+)/i.test(n) || hasSchemaRejectionBlocker(n),
+    )
   ) {
     return false
   }
   if (classifyHttp4xxError(errBody) === 'structured_output') return true
-  return (
-    /\b(?:tool_choice|tools|tool\s+use|function\s+calling)\s+(?:(?:parameter|field|feature|mode)\s+)?(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|not\s+available|not\s+enabled|disallowed|unrecognized|unknown\s+(?:field|parameter))\b/i.test(
-      normalized,
-    ) || ANTHROPIC_VERB_REFUSAL_RE.test(normalized)
+  return normalizedMessages.some(
+    (n) => ANTHROPIC_SUBJECT_REFUSAL_RE.test(n) || ANTHROPIC_VERB_REFUSAL_RE.test(n),
   )
 }
 
 export function isExplicitGoogleStructuredUnsupported(errBody: string): boolean {
   if (!errBody) return false
-  const normalized = errBody.replace(/['"`]/g, '')
+  const messages = extractProviderErrorMessages(errBody)
+  if (messages.length === 0) return false
+  const normalizedMessages = messages.map((m) => m.replace(/['"`]/g, '').trim())
   if (
-    /\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema)\s*(?:\.|\[)/i.test(normalized) ||
-    NESTED_SCHEMA_PATH_RE.test(normalized) ||
-    SCHEMA_CONTENT_COMPLAINT_RE.test(normalized) ||
-    SCHEMA_VALIDATION_COMPLAINT_RE.test(normalized) ||
-    SCHEMA_TYPE_OR_FIELD_ERROR_RE.test(normalized)
+    normalizedMessages.some(
+      (n) =>
+        /\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema)\s*(?:\.|\[)/i.test(n) ||
+        hasSchemaRejectionBlocker(n),
+    )
   ) {
     return false
   }
   if (classifyHttp4xxError(errBody) === 'structured_output') return true
-  return (
-    /\b(?:responseJsonSchema|responseSchema|response_schema|response_json_schema|responseMimeType|response_mime_type|JSON\s+mode|controlled\s+generation)\s+(?:(?:parameter|field|feature|mode)\s+)?(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|not\s+enabled|not\s+available|unrecognized)\b/i.test(
-      normalized,
-    ) || GOOGLE_VERB_REFUSAL_RE.test(normalized)
+  return normalizedMessages.some(
+    (n) => GOOGLE_SUBJECT_REFUSAL_RE.test(n) || GOOGLE_VERB_REFUSAL_RE.test(n),
   )
 }
 
 export function isExplicitOllamaStructuredUnsupported(errBody: string): boolean {
   if (!errBody) return false
-  const normalized = errBody.replace(/['"`]/g, '').trim()
-  if (
-    NESTED_SCHEMA_PATH_RE.test(normalized) ||
-    SCHEMA_CONTENT_COMPLAINT_RE.test(normalized) ||
-    SCHEMA_VALIDATION_COMPLAINT_RE.test(normalized) ||
-    SCHEMA_TYPE_OR_FIELD_ERROR_RE.test(normalized)
-  ) {
+  const messages = extractProviderErrorMessages(errBody)
+  if (messages.length === 0) return false
+  const normalizedMessages = messages.map((m) => m.replace(/['"`]/g, '').trim())
+  if (normalizedMessages.some((n) => hasSchemaRejectionBlocker(n))) {
     return false
   }
   if (classifyHttp4xxError(errBody) === 'structured_output') return true
-  return (
-    /\b(?:format\s+(?:parameter|field|option|schema)|structured\s+outputs?|json\s+schema)\s+(?:(?:is|are)\s+)?(?:not\s+supported|unsupported|not\s+available|not\s+enabled|unrecognized|unknown)\b/i.test(
-      normalized,
-    ) ||
-    OLLAMA_VERB_REFUSAL_RE.test(normalized) ||
-    /^(?:\{\s*error\s*:\s*)?(?:invalid|unsupported)\s+format(?:\s+parameter|\s+option|\s+field)?(?:\s*[:.]?\s*(?:must\s+be\s+json|expected\s+json))?\s*\}?$/i.test(
-      normalized,
-    )
+  return normalizedMessages.some(
+    (n) =>
+      OLLAMA_SUBJECT_REFUSAL_RE.test(n) ||
+      OLLAMA_VERB_REFUSAL_RE.test(n) ||
+      /^(?:invalid|unsupported)\s+format(?:\s+parameter|\s+option|\s+field)?(?:\s*[:.]?\s*(?:must\s+be\s+json|expected\s+json))?$/i.test(
+        n,
+      ),
   )
 }
 
@@ -2740,11 +2823,13 @@ function claudeAccountFingerprint(parsed: Record<string, unknown>): string | nul
 export async function checkClaudeAuthStatus(
   signal?: AbortSignal,
   executable?: ClaudeExecutableInput,
+  existingCwd?: string,
 ): Promise<ClaudeAuthStatus> {
   if (signal?.aborted) reject('cancelled', true)
   const resolved = resolveClaudeExecutable(executable)
   if (!resolved) return { state: 'not_installed' }
-  const cwd = await mkdtemp(join(tmpdir(), 'free-claude-'))
+  const ownsCwd = !existingCwd
+  const cwd = existingCwd ?? (await mkdtemp(join(tmpdir(), 'free-claude-')))
   try {
     const res = await runBoundedProcess(
       resolved.bin,
@@ -2781,7 +2866,12 @@ export async function checkClaudeAuthStatus(
     }
     return res.exitCode === 0 ? { state: 'unauthenticated' } : { state: 'error' }
   } finally {
-    await rm(cwd, { force: true, recursive: true, maxRetries: 3 }).catch(() => {})
+    // P4R4-1: Only remove the temp dir when checkClaudeAuthStatus created it itself.
+    // When called from claudeCode(), the caller owns the isolated temp dir and cleans it
+    // strictly AFTER completion dispatch so zero awaits occur between auth exit and spawn().
+    if (ownsCwd) {
+      await rm(cwd, { force: true, recursive: true, maxRetries: 3 }).catch(() => {})
+    }
   }
 }
 
@@ -2802,12 +2892,12 @@ async function claudeCode(
   const resolved = resolveClaudeExecutable(executable)
   if (!resolved) reject('claude_not_installed', true)
 
-  // P4R3-1: Complete ALL async config/keychain verification BEFORE the final live Claude account
-  // check so no async await (such as serialized keychain access) can open a switch window between
-  // verifying the Claude account and spawning `claude`.
+  // P4R3-1 + P4R4-1: Complete ALL async config/keychain verification BEFORE the final live Claude
+  // account check, reuse our isolated completion temp dir so ZERO awaits (not even temp-dir rm)
+  // occur between auth status exit and spawning `claude`.
   await runVerifyRetry(beforeDispatch, signal)
 
-  const auth = await checkClaudeAuthStatus(signal, executable)
+  const auth = await checkClaudeAuthStatus(signal, executable, cwd)
   if (auth.state === 'not_installed') reject('claude_not_installed', true)
   if (auth.state === 'unauthenticated') reject('credential_rejected', true)
   if (auth.state !== 'authenticated' || !auth.accountFingerprint) reject('provider_unavailable', true)

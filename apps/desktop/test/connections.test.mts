@@ -143,17 +143,29 @@ test('profile, id, provider, URL, model, parameters and credential cannot be swa
   assert.equal((await c.load(b)).apiKey, undefined)
   assert.equal((await c.load(a)).apiKey, key)
 })
-test('locked keychain surfaces a safe error, session only remains possible', async (t) => {
+test('locked keychain surfaces a safe error, fails closed while remembered keys exist, and permits session-only without remembered keys', async (t) => {
   const { c, open, lock, unlock, entries } = store(t)
+  // Without active remembered connections, a locked keychain still rejects remember:true while allowing session-only.
+  lock()
+  await assert.rejects(
+    () => c.add({ ...spec, remember: true }),
+    (e: Error) => {
+      clean(String(e))
+      return e.message === 'keyring_unavailable'
+    },
+  )
+  const b = await c.add(spec)
+  assert.equal((await c.load(b)).apiKey, key)
+  unlock()
+  // Once a remembered connection exists and the keychain locks, adding ANY new connection MUST fail closed
+  // with keyring_unavailable (P4R4-5: never persist unscreened metadata when remembered secrets cannot be read).
   const a = await c.add({ ...spec, remember: true })
   lock()
-  for (const op of [() => c.add({ ...spec, remember: true }), () => open().load(a), () => c.forget(a.id)])
-    await assert.rejects(op, (e) => {
+  for (const op of [() => c.add({ ...spec, remember: true }), () => c.add(spec), () => open().load(a), () => c.forget(a.id)])
+    await assert.rejects(op, (e: Error) => {
       clean(String(e))
       return e.message === 'keyring_unavailable'
     })
-  const b = await c.add(spec)
-  assert.equal((await c.load(b)).apiKey, key)
   unlock()
   await c.forget(a.id)
   assert.equal(entries.size, 0)

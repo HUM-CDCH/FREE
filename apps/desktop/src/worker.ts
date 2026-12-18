@@ -219,7 +219,14 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
     let reprocessValueIds: string[] | undefined
     let priorAnswers: Packet['answers'] | undefined
     let postAdoptionAnswers: Packet['answers'] | undefined
-    if (selectionRow && selectionRow.historicalSnapshot !== null && selectionRow.historicalSnapshot > 0) {
+    const isCleanRestart = inputs.cleanRestart === true
+    const cleanFloor =
+      typeof inputs.cleanRestartAfterVersion === 'number' &&
+      Number.isSafeInteger(inputs.cleanRestartAfterVersion) &&
+      inputs.cleanRestartAfterVersion > 0
+        ? inputs.cleanRestartAfterVersion
+        : undefined
+    if (!isCleanRestart && selectionRow && selectionRow.historicalSnapshot !== null && selectionRow.historicalSnapshot > 0) {
       const histPacket = q.latest(id, selectionRow.historicalSnapshot)
       if (histPacket) {
         adoptedSnapshot = {
@@ -232,7 +239,7 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
         // - `priorAnswers`: committed up to `historicalSnapshot` (subject to selective reprocess exclusions)
         // - `post_adoption_answers`: committed strictly AFTER `historicalSnapshot` (already freshly regenerated
         //   post-adoption, so switching an unrelated role preserves them without re-charging!).
-        priorAnswers = q.allPriorAnswers(id, selectionRow.historicalSnapshot, inputs.selectionId)
+        priorAnswers = q.allPriorAnswers(id, selectionRow.historicalSnapshot, inputs.selectionId, cleanFloor)
         if (job.version > selectionRow.historicalSnapshot) {
           postAdoptionAnswers = q.allPriorAnswers(
             id,
@@ -242,10 +249,17 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
           )
         }
       }
-    } else if (selectionRow && selectionRow.ordinal > 1 && job.version > 0 && inputs.replayKeyVersion === 3) {
+    } else if (
+      !isCleanRestart &&
+      selectionRow &&
+      selectionRow.ordinal > 1 &&
+      job.version > 0 &&
+      inputs.replayKeyVersion === 3
+    ) {
       // Preserve committed answers from prior selections on replayKeyVersion 3 role switches
-      // (e.g. Engine.resume() switching only target or only reasoningTarget without adopting a snapshot).
-      priorAnswers = q.allPriorAnswers(id, job.version, inputs.selectionId)
+      // (e.g. Engine.resume() switching only target or only reasoningTarget without adopting a snapshot),
+      // while never resurrecting checkpoints from before a clean replacement restart (P4R4-13).
+      priorAnswers = q.allPriorAnswers(id, job.version, inputs.selectionId, cleanFloor)
     }
     const initialGuidance = options?.loadGuidance ? await options.loadGuidance() : options?.guidance
     let message: unknown = {

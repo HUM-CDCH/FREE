@@ -416,10 +416,39 @@ export function useProviderConfigDraft({
    *  key persistence has already been applied by the API and `modelKeyStore` is never touched directly. */
   function commit(
     config: ModelConfig,
-    options?: { managedKeys?: boolean; extractionRoutes?: ProviderConfigExtractionRoutes },
+    options?: {
+      managedKeys?: boolean
+      extractionRoutes?: ProviderConfigExtractionRoutes
+      /** Connection IDs whose browser key save/removal failed after server commit; retain only those pending edits. */
+      retainKeyEdits?: ReadonlySet<string>
+    },
   ): string[] {
     if (options?.managedKeys) {
+      const preservedKeyEdits: Record<string, KeyEdit> = {}
+      const preservedRemember: Record<string, boolean> = {}
+      if (options.retainKeyEdits && options.retainKeyEdits.size > 0) {
+        for (const id of options.retainKeyEdits) {
+          if (Object.hasOwn(keyEdits, id)) preservedKeyEdits[id] = keyEdits[id]!
+          if (Object.hasOwn(keyRemember, id)) preservedRemember[id] = keyRemember[id]!
+        }
+      }
       initialize(config, options.extractionRoutes)
+      if (Object.keys(preservedKeyEdits).length > 0) {
+        setKeyEdits(preservedKeyEdits)
+        setKeyRememberMap(preservedRemember)
+        setDraft((current) =>
+          current
+            ? {
+                ...current,
+                connections: current.connections.map((conn) => {
+                  if (!Object.hasOwn(preservedKeyEdits, conn.id)) return conn
+                  const edit = preservedKeyEdits[conn.id]
+                  return { ...conn, hasKey: edit !== null }
+                }),
+              }
+            : current,
+        )
+      }
       return []
     }
     const dropped = new Set<string>()

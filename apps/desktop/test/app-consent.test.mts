@@ -560,6 +560,7 @@ test('Round 8 HIGH #3, MEDIUM #10 & #11: direct resume falls back to Consent on 
     id: 'job-1',
     confirmedUnknown: true,
     target: targetB,
+    cleanRestart: true,
   })
 
   // HIGH #3: Direct resume with stale renderer cache (cached current === A, server already reassigned to B -> rejects 'connection_changed')

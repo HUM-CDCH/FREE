@@ -15,6 +15,7 @@ import {
   ProviderConfigApiContext,
   type ProviderConfigApi,
   type ProviderConfigApplyKey,
+  type ProviderConfigApplyResult,
   type ProviderConfigKeyState,
   type ProviderConfigLoadResult,
 } from '../providerConfigApi'
@@ -28,6 +29,23 @@ import { useProviderConfigDraft } from './useProviderConfigDraft'
 type PageProps = {
   onClose: () => void
   initialFocusRef?: RefObject<HTMLButtonElement | null>
+  /** Notifies host modals while Apply is in flight so Escape/backdrop dismissal is disabled until Apply settles. */
+  onBusyChange?: (busy: boolean) => void
+}
+
+function normalizeApplyResult(result: ProviderConfigApplyResult) {
+  if ('config' in result) {
+    return {
+      config: result.config,
+      configRevision: result.configRevision,
+      keyPersistenceFailure: result.keyPersistenceFailure,
+    }
+  }
+  return {
+    config: result,
+    configRevision: undefined,
+    keyPersistenceFailure: undefined,
+  }
 }
 
 type Tab = 'models' | 'connections' | 'advanced'
@@ -89,7 +107,7 @@ function ProviderConfigPage(props: PageProps) {
   return <ModelConfigurationEditor api={api} {...props} />
 }
 
-function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps & { api: ProviderConfigApi }) {
+function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange }: PageProps & { api: ProviderConfigApi }) {
   const accountId = api.scopeId()
   const capabilities = api.capabilities
   const [providers, setProviders] = useState<ProviderDescriptor[]>([])
@@ -99,6 +117,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
   const [ingestionListing, setIngestionListing] = useState<IngestionModelListing | null>(null)
   const [keyStates, setKeyStates] = useState<Record<string, ProviderConfigKeyState>>({})
   const [keychainAvailable, setKeychainAvailable] = useState(true)
+  const [configRevision, setConfigRevision] = useState<number | undefined>(undefined)
   const [tab, setTab] = useState<Tab>('models')
   const [selected, setSelected] = useState<string | null>(null)
   // Connections whose saved key is being replaced: their key input shows instead of the saved-key line.
@@ -152,6 +171,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
         : state.config
     setKeyStates(state.keyStates)
     setKeychainAvailable(state.keychainAvailable !== false)
+    setConfigRevision(state.configRevision)
     editor.initialize(normalizedConfig, state.extractionRoutes)
     setProviders(filteredProviders)
     setDeployment(state.deployment)
@@ -190,24 +210,36 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per request; it reads the state rendered with it
   }, [probeRequest])
 
-  const refreshProviderModels = (provider: ProviderKind): void => {
+  const onBusyChangeRef = useRef(onBusyChange)
+  useEffect(() => {
+    onBusyChangeRef.current = onBusyChange
+  })
+  useEffect(() => {
+    onBusyChangeRef.current?.(applying)
+  }, [applying])
+  useEffect(() => () => {
+    onBusyChangeRef.current?.(false)
+  }, [])
+
+  const handleProviderRuntimeEvent = (provider: ProviderKind, action: 'refresh' | 'invalidate' = 'refresh'): void => {
     if (!draft) return
     for (const connection of [...deployment.connections, ...draft.connections]) {
       if (connection.provider === provider) {
-        refreshProbe(connection, credentialFor(connection))
+        if (action === 'invalidate') cancel(connection.id)
+        else refreshProbe(connection, credentialFor(connection))
       }
     }
   }
-  const refreshProviderModelsRef = useRef(refreshProviderModels)
+  const handleProviderRuntimeEventRef = useRef(handleProviderRuntimeEvent)
   useEffect(() => {
-    refreshProviderModelsRef.current = refreshProviderModels
+    handleProviderRuntimeEventRef.current = handleProviderRuntimeEvent
   })
 
   useEffect(() => {
     const subscribe = capabilities?.subscribeProviderRuntimeRefresh
     if (!subscribe) return
-    return subscribe((provider) => {
-      refreshProviderModelsRef.current(provider)
+    return subscribe((provider, action) => {
+      handleProviderRuntimeEventRef.current(provider, action ?? 'refresh')
     })
   }, [capabilities?.subscribeProviderRuntimeRefresh])
 
@@ -218,13 +250,16 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
     try {
       const { keys, removedKeys } = editor.buildApplyKeys(draft)
       const useRouteMode = capabilities?.extractionRouteMode === 'connections'
-      const committed = await api.apply({
+      const rawResult = await api.apply({
         config: draft,
         keys,
         removedKeys,
         ocrModel: draft.ingestionModels.ocr ?? null,
         ...(useRouteMode ? { extractionRoutes: editor.extractionRoutes } : {}),
+        ...(configRevision !== undefined ? { expectedConfigRevision: configRevision } : {}),
       })
+      const { config: committed, configRevision: nextRevision, keyPersistenceFailure } = normalizeApplyResult(rawResult)
+      if (nextRevision !== undefined) setConfigRevision(nextRevision)
       setKeyStates((current) =>
         api.readKeyStates
           ? api.readKeyStates()
@@ -237,11 +272,20 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
               capabilities?.normalizeBaseUrl,
             ),
       )
+      const failedIds = keyPersistenceFailure
+        ? new Set([...keyPersistenceFailure.failedSaves, ...keyPersistenceFailure.failedRemoves])
+        : undefined
       editor.commit(committed, {
         managedKeys: true,
         ...(useRouteMode ? { extractionRoutes: editor.extractionRoutes } : {}),
+        ...(failedIds && failedIds.size > 0 ? { retainKeyEdits: failedIds } : {}),
       })
-      setReplacing(new Set())
+      if (keyPersistenceFailure) {
+        setReplacing(new Set(keyPersistenceFailure.failedSaves))
+        setError(keyPersistenceFailure.message)
+      } else {
+        setReplacing(new Set())
+      }
       if (capabilities?.shouldAutoProbe) {
         const previousById = new Map((saved?.connections ?? []).map((connection) => [connection.id, connection]))
         const keyedIds = new Set(keys.map(({ connectionId }) => connectionId))
@@ -350,9 +394,12 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
           ref={initialFocusRef}
           autoFocus
           type="button"
-          onClick={onClose}
+          disabled={applying}
+          onClick={() => {
+            if (!applying) onClose()
+          }}
           aria-label="Close Model Configuration"
-          className="pb-3 text-lg text-ink-faint hover:text-ink"
+          className="pb-3 text-lg text-ink-faint hover:text-ink disabled:opacity-40"
         >
           ×
         </button>
@@ -424,7 +471,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef }: PageProps &
             }
             onRefreshModels={(connection) => {
               if (connection.provider === 'codex-cli' || connection.provider === 'claude-code') {
-                refreshProviderModels(connection.provider)
+                handleProviderRuntimeEvent(connection.provider, 'refresh')
               } else {
                 refreshProbe(connection, credentialFor(connection))
               }

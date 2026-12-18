@@ -54,6 +54,8 @@ import {
   type Connections,
   type ModelConfig,
   type ProviderKind,
+  type RouteRecord,
+  type RouteRole,
   type Spec,
   type Target,
 } from './connections.ts'
@@ -258,6 +260,7 @@ const providerConfigApplyParams = z.strictObject({
       reasoning: routeSchema.nullable().optional(),
     })
     .optional(),
+  expectedConfigRevision: z.number().int().min(0).optional(),
 })
 const appendProjectChatItemParams = z.strictObject({
   id: uuid.optional(),
@@ -411,6 +414,7 @@ const resumeBatchItemParams = z.strictObject({
   expectedSelectionId: z.string().min(1).max(128).optional(),
   expectedControlVersion: revision.optional(),
   confirmedOriginalTarget: z.boolean().optional(),
+  cleanRestart: z.boolean().optional(),
   confirmedUnknown: z.boolean().optional(),
   confirmUnknownCalls: z.boolean().optional(),
 }).refine(item => item.id !== undefined || item.documentId !== undefined)
@@ -1217,6 +1221,34 @@ export class Workspace {
       }
     } catch { /* ignore malformed */ }
     return {}
+  }
+
+  /**
+   * P4R3-14 + P4R4-11: Validates saved/submitted Catalog budgets against the EXACT final planned
+   * `fields`/`reasoning` route limits. Shared across BOTH `providerConfigApply` AND Setup's `assign`.
+   */
+  private validateExtractionSettingsForRoutes(
+    settings: ExtractionSettings,
+    plannedRoutes: Readonly<Partial<Record<RouteRole, RouteRecord>>>,
+  ): void {
+    if (!settings.catalog?.unified) return
+    const fLim = plannedRoutes.fields
+      ? { contextTokens: plannedRoutes.fields.contextTokens, maxTokens: plannedRoutes.fields.maxTokens }
+      : undefined
+    const rLim = plannedRoutes.reasoning
+      ? { contextTokens: plannedRoutes.reasoning.contextTokens, maxTokens: plannedRoutes.reasoning.maxTokens }
+      : undefined
+    const bounds =
+      fLim && rLim
+        ? {
+            contextTokens: Math.min(fLim.contextTokens, rLim.contextTokens),
+            maxTokens: Math.min(fLim.maxTokens, rLim.maxTokens),
+          }
+        : (fLim ?? rLim)
+    const catActive = activeSettings(settings, 'CATALOG')
+    if (!supportedOptions('CATALOG', { strategy: 'catalog', ...catActive }, bounds)) {
+      throw Error('selection_invalid')
+    }
   }
 
   private buildIngestionListing(inventory: ComponentInventory[]): IngestionModelListing {
@@ -2098,6 +2130,7 @@ export class Workspace {
       case 'providerConfigLoad': {
         empty.parse(params)
         const inventory = this.preparation?.inventory() ?? []
+        const configRevision = connections.getConfigRevision()
         const built = this.buildStudioModelConfig(inventory)
         return (async () => {
           const keychainAvailable = (await connections.availability()) === 'available'
@@ -2115,6 +2148,7 @@ export class Workspace {
           }
           return {
             config: built.config,
+            configRevision,
             providers: DESKTOP_PROVIDERS,
             deployment: { connections: [], defaultRoute: null },
             extractionListing: built.extractionListing,
@@ -2252,28 +2286,11 @@ export class Workspace {
             },
             keys: p.keys,
             removedKeys: p.removedKeys,
-            validatePlannedRoutes: plannedRoutes => {
-              // P4R3-14: Validate Catalog budgets against the EXACT final planned route limits
-              // BEFORE staging any keychain credentials or committing SQLite!
-              if (!p.config.extractionSettings.catalog?.unified) return
-              const fLim = plannedRoutes.fields
-                ? { contextTokens: plannedRoutes.fields.contextTokens, maxTokens: plannedRoutes.fields.maxTokens }
-                : undefined
-              const rLim = plannedRoutes.reasoning
-                ? { contextTokens: plannedRoutes.reasoning.contextTokens, maxTokens: plannedRoutes.reasoning.maxTokens }
-                : undefined
-              const bounds =
-                fLim && rLim
-                  ? {
-                      contextTokens: Math.min(fLim.contextTokens, rLim.contextTokens),
-                      maxTokens: Math.min(fLim.maxTokens, rLim.maxTokens),
-                    }
-                  : (fLim ?? rLim)
-              const catActive = activeSettings(p.config.extractionSettings, 'CATALOG')
-              if (!supportedOptions('CATALOG', { strategy: 'catalog', ...catActive }, bounds)) {
-                throw Error('selection_invalid')
-              }
-            },
+            ...(p.expectedConfigRevision !== undefined
+              ? { expectedConfigRevision: p.expectedConfigRevision }
+              : {}),
+            validatePlannedRoutes: plannedRoutes =>
+              this.validateExtractionSettingsForRoutes(p.config.extractionSettings, plannedRoutes),
             onCommitInTx: () => {
               const upsert = this.q.db.prepare(
                 'INSERT INTO preference(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
@@ -2423,18 +2440,46 @@ export class Workspace {
         const p = z
           .union([
             z.strictObject({ target: pinnedTarget, apiKey: z.string() }),
-            z.strictObject({ connectionId: uuid, apiKey: z.string() }),
+            z.strictObject({
+              connectionId: uuid,
+              apiKey: z.string(),
+              expectedProvider: providerKindSchema,
+              expectedBaseUrl: z.string().nullable(),
+            }),
           ])
           .parse(params)
         this.clearPins()
         if ('connectionId' in p) {
-          return connections.reauthorizeConnection(p.connectionId, p.apiKey)
+          return connections.reauthorizeConnection(p.connectionId, p.apiKey, {
+            provider: p.expectedProvider,
+            baseUrl: p.expectedBaseUrl,
+          })
         }
         return connections.reauthorize(p.target, p.apiKey)
       }
-      case 'assign':
-        this.clearPins()
-        return connections.assign(params)
+      case 'assign': {
+        const p = z
+          .strictObject({
+            chat: uuid.nullable().optional(),
+            schema: uuid.nullable().optional(),
+            extract: uuid.nullable().optional(),
+            replaceSeparateReasoning: z.boolean().optional(),
+          })
+          .parse(params)
+        const rolePatch: Partial<Record<'chat' | 'schema' | 'extract', string | null>> = {}
+        if ('chat' in p) rolePatch.chat = p.chat ?? null
+        if ('schema' in p) rolePatch.schema = p.schema ?? null
+        if ('extract' in p) rolePatch.extract = p.extract ?? null
+        return connections
+          .assignSerialized(rolePatch, {
+            replaceSeparateReasoning: p.replaceSeparateReasoning === true,
+            validatePlannedRoutes: plannedRoutes =>
+              this.validateExtractionSettingsForRoutes(this.readExtractionSettings(), plannedRoutes),
+          })
+          .then(() => {
+            this.clearPins()
+          })
+      }
       case 'forget': {
         const { id } = byId.parse(params)
         return (async () => {
@@ -2460,10 +2505,39 @@ export class Workspace {
         if (!target) throw Error('connection_missing')
         return connections
           .load(target)
-          .then(cfg => this.probe(cfg, async () => {
-            const fresh = await connections.load(target)
-            if (!sameModelConfig(fresh, cfg)) throw Error('connection_changed')
-          }))
+          .then(cfg => {
+            // P4R4-2: Attach synchronous assignment, live config, and auth-epoch verification to
+            // Claude Code probes so removal/rotation during `claude auth status` aborts before spawn.
+            const probeConfig: ModelConfig =
+              cfg.providerId === 'claude-code'
+                ? {
+                    ...cfg,
+                    claudeAccountPin: {
+                      ...(cfg.claudeAccountPin ?? {}),
+                      verifySync: () => {
+                        const live = connections.list().find(t => t.id === target.id)
+                        if (!live || !isDeepStrictEqual(live, target)) {
+                          throw Error('connection_changed')
+                        }
+                        if (
+                          cfg.claudeAuthEpoch !== undefined &&
+                          connections.getClaudeAuthEpoch() !== cfg.claudeAuthEpoch
+                        ) {
+                          throw Error('connection_changed')
+                        }
+                        const snap = connections.snapshotConfig(target)
+                        if (!snap || !sameModelConfig(snap, cfg)) {
+                          throw Error('connection_changed')
+                        }
+                      },
+                    },
+                  }
+                : cfg
+            return this.probe(probeConfig, async () => {
+              const fresh = await connections.load(target)
+              if (!sameModelConfig(fresh, cfg)) throw Error('connection_changed')
+            })
+          })
           .then(() => null)
       }
       case 'createProject': {
@@ -2671,10 +2745,12 @@ export class Workspace {
           target: pinnedTarget.optional(),
           reasoningTarget: pinnedTarget.optional(),
           confirmedOriginalTarget: z.boolean().optional(),
+          cleanRestart: z.boolean().optional(),
           expectedSelectionId: z.string().min(1).max(128).optional(),
           expectedControlVersion: revision.optional(),
         }).parse(params)
         if ((p.target || p.reasoningTarget) && p.confirmedOriginalTarget) throw Error('invalid_request')
+        if (p.cleanRestart && !p.target && !p.reasoningTarget) throw Error('invalid_request')
         // P4R2-1: confirmedOriginalTarget MUST pin both selectionId and controlVersion so a
         // concurrent stageSelection/adoptSelection cannot silently redirect resume onto a new target.
         if (
@@ -2748,6 +2824,7 @@ export class Workspace {
         const resumeOpts = {
           expectedSelectionId: p.expectedSelectionId ?? effective.selectionId,
           expectedControlVersion: p.expectedControlVersion ?? effective.controlVersion,
+          ...(p.cleanRestart ? { cleanRestart: true } : {}),
         }
         const needsClaude =
           effective.fields.provider === 'claude-code' || effective.reasoning?.provider === 'claude-code'
@@ -2838,6 +2915,7 @@ export class Workspace {
         } => {
           const explicitReasoning = item.reasoningTarget ?? undefined
           if ((item.target || explicitReasoning) && item.confirmedOriginalTarget) throw Error('invalid_request')
+          if (item.cleanRestart && !item.target && !explicitReasoning) throw Error('invalid_request')
           if (
             item.confirmedOriginalTarget === true &&
             (item.expectedSelectionId === undefined || item.expectedControlVersion === undefined)
@@ -3109,6 +3187,7 @@ export class Workspace {
                 {
                   expectedSelectionId: item.expectedSelectionId ?? effective.selectionId,
                   expectedControlVersion: item.expectedControlVersion ?? effective.controlVersion,
+                  ...(item.cleanRestart ? { cleanRestart: true } : {}),
                   ...(needsClaude
                     ? { sharedClaudeAccountPin, claudeAuthEpoch: batchClaudeEpoch }
                     : {}),

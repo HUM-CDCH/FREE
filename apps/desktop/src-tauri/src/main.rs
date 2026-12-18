@@ -450,6 +450,33 @@ async fn pdf(
     Ok(Response::new(bytes))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn provider_config_apply_wants_remember(params: &Value) -> bool {
+    params
+        .get("keys")
+        .and_then(Value::as_array)
+        .is_some_and(|keys| {
+            keys.iter()
+                .any(|entry| entry.get("remember").and_then(Value::as_bool) == Some(true))
+        })
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn requires_persistent_linux_keyring(method: &str, params: &Value, empty: bool) -> bool {
+    (method == "keyring" && empty)
+        || (method == "addConnection" && params["remember"] == true)
+        || (method == "providerConfigApply" && provider_config_apply_wants_remember(params))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn apply_linux_keychain_availability(result: &mut Value, status: &str) {
+    if status != "available" {
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("keychainAvailable".into(), Value::Bool(false));
+        }
+    }
+}
+
 #[tauri::command]
 async fn api(
     app: AppHandle,
@@ -462,7 +489,7 @@ async fn api(
     let fields = params.as_object().ok_or(INVALID)?;
     let empty = fields.is_empty();
     #[cfg(target_os = "linux")]
-    if (method == "keyring" && empty) || (method == "addConnection" && params["remember"] == true) {
+    if requires_persistent_linux_keyring(&method, &params, empty) {
         let status = linux::availability().await;
         if status != "available" {
             return if method == "keyring" {
@@ -607,9 +634,15 @@ async fn api(
             Ok(json!(true))
         }
         name if forwarded(name) => {
-            let result = bridge.call(name, params).await?;
+            #[allow(unused_mut)]
+            let mut result = bridge.call(name, params).await?;
             if name == "state" {
                 window::status(&app, result["active"].as_bool().ok_or("invalid_status")?);
+            }
+            #[cfg(target_os = "linux")]
+            if name == "providerConfigLoad" && empty {
+                let status = linux::availability().await;
+                apply_linux_keychain_availability(&mut result, status);
             }
             Ok(result)
         }

@@ -159,4 +159,23 @@ describe('model key store', () => {
     expect(saveModelKey(ACCOUNT, connection, 'sk-recovered')).toBe(true)
     expect(modelKeyFor(ACCOUNT, connection)).toBe('sk-recovered')
   })
+
+  it('P4R4-8: removeModelKey verifies deleted entries are absent even when sibling keys remain, and suppresses undeleted credentials', () => {
+    const SECOND_ID = '22222222-2222-4222-8222-222222222222'
+    const secondConn = { ...connection, id: SECOND_ID, baseUrl: BASE_B }
+    expect(saveModelKey(ACCOUNT, connection, 'sk-key-A')).toBe(true)
+    expect(saveModelKey(ACCOUNT, secondConn, 'sk-key-B')).toBe(true)
+
+    // Silent drop on setItem leaves BOTH A and B in localStorage while removing A.
+    const noopSet = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {})
+    try {
+      expect(removeModelKey(ACCOUNT, ID)).toBe(false)
+      // A must be suppressed so reads & handoffs never return stale A, while B stays intact.
+      expect(modelKeyFor(ACCOUNT, connection)).toBeNull()
+      expect(modelKeyFor(ACCOUNT, secondConn)).toBe('sk-key-B')
+      expect(Object.keys(storedModelKeys(ACCOUNT))).toEqual([SECOND_ID])
+    } finally {
+      noopSet.mockRestore()
+    }
+  })
 })

@@ -744,9 +744,16 @@ export class SchemaAssistant {
     expectedTarget: Target | undefined,
     expectedCodexAuthEpoch?: number,
     expectedClaudeAuthEpoch?: number,
+    expectedConfig?: ModelConfig,
   ): void {
     const live = this.assertExpectedTarget(role, expectedTarget)
     this.assertProviderEpochs(live.provider, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
+    if (expectedConfig && this.deps.snapshotConnection) {
+      const snap = this.deps.snapshotConnection(live)
+      if (!snap || !sameModelConfig(snap, expectedConfig)) {
+        throw Error('connection_changed')
+      }
+    }
   }
 
   private async pinClaudeAccount(
@@ -816,8 +823,31 @@ export class SchemaAssistant {
   ): Promise<string> {
     checkAborted(signal)
     verifyAssigned?.()
+    // P4R4-2: Attach synchronous assignment, live config, and auth-epoch verification directly
+    // onto every Claude dispatch pin so transport.ts re-runs it with zero awaits right after
+    // `claude auth status` exits and immediately before spawning `claude -p`.
+    const basePin = config.claudeAccountPin
+    const dispatchConfig: ModelConfig =
+      config.providerId === 'claude-code'
+        ? {
+            ...config,
+            claudeAccountPin: {
+              get fingerprint() {
+                return basePin?.fingerprint
+              },
+              set fingerprint(v: string | undefined) {
+                if (basePin) basePin.fingerprint = v
+              },
+              verifySync: () => {
+                checkAborted(signal)
+                verifyAssigned?.()
+                basePin?.verifySync?.()
+              },
+            },
+          }
+        : config
     const reply = await this.send(
-      config,
+      dispatchConfig,
       {
         stage,
         system,
@@ -1039,7 +1069,7 @@ export class SchemaAssistant {
       )
       this.assertProviderEpochs(initialConfig.providerId, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
       const verifySchemaAssigned = () =>
-        this.assertTargetAssigned('schema', expectedSchemaTarget, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
+        this.assertTargetAssigned('schema', expectedSchemaTarget, expectedCodexAuthEpoch, expectedClaudeAuthEpoch, initialConfig)
       const resolveSchemaConfig = async (): Promise<ModelConfig> => {
         const { config } = await this.loadVerifiedConfig(
           'schema',
@@ -1203,7 +1233,7 @@ export class SchemaAssistant {
       this.assertProviderEpochs(config.providerId, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
       const pinnedChatConfig = this.withAccountPins(config, codexAccountPin, claudeAccountPin)
       const verifyChatAssigned = () =>
-        this.assertTargetAssigned('chat', expectedChatTarget, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
+        this.assertTargetAssigned('chat', expectedChatTarget, expectedCodexAuthEpoch, expectedClaudeAuthEpoch, config)
 
       const { intent, focus } = await this.classify(
         pinnedChatConfig,
@@ -1442,7 +1472,7 @@ export class SchemaAssistant {
         }
         assertNoInlineKeyLeak(editUserStrings, chatConfig.apiKey)
         const verifyChatAssigned = () =>
-          this.assertTargetAssigned('chat', expectedChatTarget, expectedCodexAuthEpoch, expectedClaudeAuthEpoch)
+          this.assertTargetAssigned('chat', expectedChatTarget, expectedCodexAuthEpoch, expectedClaudeAuthEpoch, chatConfig)
 
         const question: SchemaChatQuestion = {
           message: instruction,
@@ -1622,7 +1652,7 @@ export class SchemaAssistant {
             expectedCodexAuthEpoch,
             expectedClaudeAuthEpoch,
           ),
-          () => this.assertTargetAssigned('schema', expectedSchemaTarget, expectedCodexAuthEpoch, expectedClaudeAuthEpoch),
+          () => this.assertTargetAssigned('schema', expectedSchemaTarget, expectedCodexAuthEpoch, expectedClaudeAuthEpoch, schemaConfig),
         )
       } catch (error) {
         if (!signal?.aborted && error instanceof Error && error.message === 'incompatible_schema') {
@@ -1742,7 +1772,7 @@ export class SchemaAssistant {
           expectedCodexAuthEpoch,
           expectedClaudeAuthEpoch,
         ),
-        () => this.assertTargetAssigned('chat', expectedChatTarget, expectedCodexAuthEpoch, expectedClaudeAuthEpoch),
+        () => this.assertTargetAssigned('chat', expectedChatTarget, expectedCodexAuthEpoch, expectedClaudeAuthEpoch, initialConfig),
       )
       const proposal = await correctionProposalOf(raw, loaded, table, instruction)
       const effectiveAccountFp = codexAccountPin?.fingerprint ?? input.expectedCodexAccountFingerprint

@@ -654,6 +654,7 @@ export class Queue {
     opts?: {
       expectedSelectionId?: string
       expectedControlVersion?: number
+      cleanRestart?: boolean
     },
   ) {
     this.write(() => {
@@ -675,9 +676,10 @@ export class Queue {
         const nextOrd = Number(
           this.db.prepare('SELECT coalesce(max(ordinal),0)+1 AS n FROM selection WHERE job=?').get(id)!.n,
         )
-        // P4R2-10: Preserve pending adoption metadata (historicalSnapshot & reprocessValueIds) across
-        // replacement selections so explicit selective reprocessing is NEVER silently bypassed by v3 replay!
-        const prevSel = this.selection(id, inputs.selectionId)
+        // P4R2-10 + P4R4-13: Preserve pending adoption metadata (historicalSnapshot & reprocessValueIds)
+        // across single-role target changes, EXCEPT when the researcher chose a clean replacement restart
+        // (`cleanRestart: true`), which clears historical adoption metadata and prior checkpoint reuse.
+        const prevSel = opts?.cleanRestart === true ? null : this.selection(id, inputs.selectionId)
         const carryHistorical = prevSel && prevSel.historicalSnapshot !== null ? prevSel.historicalSnapshot : null
         const carryReprocess = prevSel && prevSel.reprocessValueIds.length > 0 ? prevSel.reprocessValueIds : []
         const now = new Date().toISOString()

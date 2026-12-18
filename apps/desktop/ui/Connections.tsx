@@ -1847,7 +1847,12 @@ export function SavedConnectionsSection() {
             const rawSessionKey = new FormData(form).get('sessionKey')
             const apiKey = typeof rawSessionKey === 'string' ? rawSessionKey.trim() : ''
             void work('Restoring session…', async () => {
-              await call('reauthorize', hasModel ? { target, apiKey } : { connectionId: id, apiKey })
+              await call(
+                'reauthorize',
+                hasModel
+                  ? { target, apiKey }
+                  : { connectionId: id, apiKey, expectedProvider: provider, expectedBaseUrl: baseUrl },
+              )
               form.reset()
               return 'The key is available for this session.'
             })
@@ -1887,11 +1892,13 @@ export function CodexProviderRuntimePanel({
   initialRuntime = null,
   invoke = call,
   onRefreshModels,
+  onInvalidateModels,
   onAuthStateObserved,
 }: {
   initialRuntime?: CodexRuntimeSnapshot | null
   invoke?: Invoke
   onRefreshModels?: () => void
+  onInvalidateModels?: () => void
   onAuthStateObserved?: (status: CodexAuthStatus) => void
 } = {}) {
   const session = useSession()
@@ -1909,6 +1916,8 @@ export function CodexProviderRuntimePanel({
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const onRefreshModelsRef = useRef(onRefreshModels)
   onRefreshModelsRef.current = onRefreshModels
+  const onInvalidateModelsRef = useRef(onInvalidateModels)
+  onInvalidateModelsRef.current = onInvalidateModels
   const onAuthStateObservedRef = useRef(onAuthStateObserved)
   onAuthStateObservedRef.current = onAuthStateObserved
   const prevRuntimeReadyRef = useRef(codexRuntimeReady)
@@ -2027,15 +2036,18 @@ export function CodexProviderRuntimePanel({
 
   async function logout() {
     const gen = ++authGenRef.current
+    // Immediately invalidate every Codex catalog BEFORE awaiting logout so switching tabs mid-logout never exposes stale models.
+    onInvalidateModelsRef.current?.()
     setAuthBusy(true)
     setBrowserLaunchFailed(false)
     setCopiedState('idle')
     try {
       const { auth } = await logoutCodexFlow(invoke, '')
+      // Deliver auth completion & provider-wide refresh to the editor independently of this child's mount lifetime.
+      onAuthStateObservedRef.current?.(auth)
+      onRefreshModelsRef.current?.()
       if (mountedRef.current && authGenRef.current === gen) {
         setCodexAuth(auth)
-        onAuthStateObservedRef.current?.(auth)
-        onRefreshModelsRef.current?.()
       }
     } finally {
       if (mountedRef.current && authGenRef.current === gen) setAuthBusy(false)
@@ -2045,25 +2057,26 @@ export function CodexProviderRuntimePanel({
   async function switchAccount() {
     const gen = ++authGenRef.current
     const isStale = () => !mountedRef.current || authGenRef.current !== gen
+    // Immediately invalidate every Codex catalog BEFORE awaiting account replacement.
+    onInvalidateModelsRef.current?.()
     setAuthBusy(true)
     setBrowserLaunchFailed(false)
     setCopiedState('idle')
     setCodexAuth({ state: 'unauthenticated' })
     try {
       const { auth } = await logoutCodexFlow(invoke, '')
-      if (isStale()) return
       onAuthStateObservedRef.current?.(auth)
-      if (auth.state === 'error') {
-        setCodexAuth(auth)
+      if (auth.state === 'error' || isStale()) {
         onRefreshModelsRef.current?.()
+        if (mountedRef.current && authGenRef.current === gen) setCodexAuth(auth)
         return
       }
       const { status, browserOpened } = await startCodexLoginFlow(invoke, isStale)
+      onAuthStateObservedRef.current?.(status)
+      onRefreshModelsRef.current?.()
       if (isStale()) return
       setCodexAuth(status)
-      onAuthStateObservedRef.current?.(status)
       if (status.state === 'pending') setBrowserLaunchFailed(!browserOpened)
-      onRefreshModelsRef.current?.()
     } finally {
       if (mountedRef.current && authGenRef.current === gen) setAuthBusy(false)
     }
@@ -2116,15 +2129,23 @@ export default function Connections({
   onClose,
   initialFocusRef,
   initialProvider = 'codex-cli',
+  onBusyChange,
 }: {
   onClose?: () => void
   initialFocusRef?: RefObject<HTMLButtonElement | null>
   initialProvider?: Spec['provider']
+  onBusyChange?: (busy: boolean) => void
 } = {}) {
   const providerConfigApi = useContext(ProviderConfigApiContext)
   const [provider, setProvider] = useState<Spec['provider']>(initialProvider)
   if (providerConfigApi) {
-    return <ProviderConfigPage onClose={onClose ?? (() => {})} initialFocusRef={initialFocusRef} />
+    return (
+      <ProviderConfigPage
+        onClose={onClose ?? (() => {})}
+        initialFocusRef={initialFocusRef}
+        onBusyChange={onBusyChange}
+      />
+    )
   }
   return <div className="space-y-4 text-compact text-ink-muted [overflow-wrap:anywhere]">
     <NewConnection controlledProvider={provider} onProviderChange={setProvider} />

@@ -12,6 +12,7 @@ import {
   setDefaultProviderConfigApiForbidden,
 } from '../../studio/src/providerConfigGuard'
 import { ProviderConfigApiProvider } from '../../studio/src/ProviderConfigApiProvider'
+import ModalDialog from '../../studio/src/ui/ModalDialog'
 import { getModelConfig, probeModelConnection, putModelConfig } from '../../studio/src/providerConfig/providerConfig.data'
 import { modelKeyFor } from '../../studio/src/modelKeys/modelKeyStore'
 import type { Target } from '../src/connections.ts'
@@ -1691,7 +1692,12 @@ test('P4R2-20 & P4R2-21: model-less Restore session uses connectionId and retain
     await flushTicks(4)
     assert.equal(ipcCalls.length, 1)
     assert.equal(ipcCalls[0]!.method, 'reauthorize')
-    assert.deepEqual(ipcCalls[0]!.params, { connectionId: modellessSessionConn.id, apiKey: 'sk-session-retry-123' })
+    assert.deepEqual(ipcCalls[0]!.params, {
+      connectionId: modellessSessionConn.id,
+      apiKey: 'sk-session-retry-123',
+      expectedProvider: 'openai',
+      expectedBaseUrl: 'https://api.openai.com/v1',
+    })
     assert.equal(sessionInput.value, 'sk-session-retry-123', 'Failed reauthorize must NOT wipe the typed session key')
 
     // Now succeed -> form resets cleanly!
@@ -1922,6 +1928,243 @@ test('P4R3-16: editor-scope Codex monitor refreshes ALL Codex connections across
     await flushTicks(6)
     assert.ok(probedIds.includes(CODEX_A), 'Sign out must re-probe Codex Work')
     assert.ok(probedIds.includes(CODEX_B), 'Sign out must re-probe Codex Lab so stale models are never retained')
+  } finally {
+    await act(async () => { root.unmount() })
+    setDefaultProviderConfigApiForbidden(false)
+    dom.cleanup()
+  }
+})
+
+test('P4R4-3, P4R4-7, P4R4-13 & P4R4-15: shared URL canonicalizer preserves %3B, configRevision + modal lock protect Apply, cleanRestart flag set on target switch, and mid-logout tab switch invalidates & refreshes ALL Codex catalogs', async () => {
+  // 1. P4R4-7: Renderer and shared provider-url canonicalizer agree byte-for-byte on escaped reserved chars (%3B).
+  const tenantUrl = 'https://example.test/tenant%3Bblue/v1'
+  assert.equal(normalizeDesktopBaseUrl('openai-compatible', tenantUrl), tenantUrl)
+  assert.equal(normalizeDesktopBaseUrl('openai-compatible', 'https://example.test/tenant%3bblue/v1/chat/completions'), tenantUrl)
+  assert.equal(desktopBaseUrlIssue('openai-compatible', tenantUrl), null)
+  const diff = computeProviderDestinationDiff(
+    null,
+    {
+      connections: [{ id: CONN_OPENAI, name: 'Tenant GW', provider: 'openai-compatible', baseUrl: tenantUrl, hasKey: false }],
+      routes: { interaction: null, schemaSuggestion: null },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    },
+    [],
+  )
+  assert.equal(diff.length, 1)
+  assert.equal(diff[0]!.baseUrl, tenantUrl)
+
+  // 2. P4R4-13: Switching connections sets cleanRestart: true on both single-doc resume and resumeBatch, while keeping original target omits it.
+  const switchedSingle = buildResumeConsentParams(JOB_1, 0, TARGET_FIELDS, TARGET_ALT)
+  assert.equal(switchedSingle.cleanRestart, true)
+  const originalSingle = buildResumeConsentParams(JOB_1, 0, undefined)
+  assert.equal(originalSingle.cleanRestart, undefined)
+
+  const pausedJob: DesktopJobSummary = {
+    id: JOB_1,
+    state: 'paused',
+    intent: 'PAUSE',
+    unknown: 0,
+    controlVersion: 3,
+    inputs: {
+      sourceRevisionId: SRC_REV_1,
+      sourceName: 'Study.pdf',
+      schemaRevisionId: REV_1,
+      target: TARGET_ALT,
+    },
+    counts: { total: 4, settled: 2, failed: 0 },
+  }
+  const wsSwitch = makeWorkspace({
+    jobs: [pausedJob],
+    roles: { extract: TARGET_FIELDS, fields: TARGET_FIELDS },
+  })
+  const batchSwitchPayloads: Array<{ items: Array<Record<string, unknown>> }> = []
+  await executeBatchResume({
+    workspace: wsSwitch,
+    decision: {
+      batchId: BATCH_1,
+      confirmedUnknown: false,
+      switchToCurrentTarget: true,
+      consentedJobs: [
+        {
+          jobId: JOB_1,
+          documentId: DOC_1,
+          controlVersion: 3,
+          unknownCount: 0,
+          target: TARGET_ALT,
+          sourceName: 'Study.pdf',
+        },
+      ],
+    },
+    callResumeBatch: async params => {
+      batchSwitchPayloads.push(params as unknown as { items: Array<Record<string, unknown>> })
+      return { results: [{ id: JOB_1, documentId: DOC_1, ok: true }] }
+    },
+  })
+  assert.equal(batchSwitchPayloads[0]!.items[0]!.cleanRestart, true)
+
+  // 3. P4R4-3 (configRevision + modal Escape lock) & P4R4-15 (mid-logout tab switch invalidation + refresh).
+  const dom = await setupJsdom()
+  dom.trapFetchAndStorage()
+  setDefaultProviderConfigApiForbidden(true)
+  const CODEX_A = '55555555-5555-4555-8555-555555555511'
+  const CODEX_B = '55555555-5555-4555-8555-555555555512'
+  let codexAuthState: 'authenticated' | 'unauthenticated' = 'authenticated'
+  let logoutGate: { resolve: () => void } | null = null
+  let applyGate: { resolve: () => void } | null = null
+  const applyPayloads: Array<Record<string, unknown>> = []
+  const probedIds: string[] = []
+  const codexRuntimeReady = {
+    supported: true,
+    state: 'ready' as const,
+    installedVersion: '0.1.0',
+    latestVersion: '0.1.0',
+    partialBytes: 0,
+    offer: null,
+    operation: null,
+  }
+  const base = makeBaseLoadPayload()
+  const loadPayload = {
+    ...base,
+    configRevision: 7,
+    config: {
+      ...base.config,
+      connections: [
+        { id: CODEX_A, name: 'Codex Work', provider: 'codex-cli' as const, baseUrl: null, hasKey: false },
+        { id: CODEX_B, name: 'Codex Lab', provider: 'codex-cli' as const, baseUrl: null, hasKey: false },
+      ],
+      routes: { interaction: null, schemaSuggestion: null },
+      extractionModels: {},
+    },
+    keyStates: {},
+    codexRuntime: codexRuntimeReady,
+  }
+  const invoke = async <T,>(method: string, params: object = {}): Promise<T> => {
+    if (method === 'providerConfigLoad') return loadPayload as unknown as T
+    if (method === 'providerConfigProbe') {
+      const conn = (params as { connection: ModelConnection }).connection
+      probedIds.push(conn.id)
+      return (
+        codexAuthState === 'authenticated'
+          ? { checkedAt: '2026-12-18T12:00:00Z', status: 'connected', message: 'Connected', catalog: [{ id: 'gpt-5.3-codex', label: 'gpt-5.3-codex' }] }
+          : { checkedAt: '2026-12-18T12:00:00Z', status: 'authentication_failed', message: 'Not signed in.', catalog: [] }
+      ) as unknown as T
+    }
+    if (method === 'providerConfigApply') {
+      applyPayloads.push(params as Record<string, unknown>)
+      await new Promise<void>(resolve => { applyGate = { resolve } })
+      return { config: (params as { config: ModelConfig }).config, configRevision: 8 } as unknown as T
+    }
+    if (method === 'codexAuthStatus') return { state: codexAuthState } as unknown as T
+    if (method === 'codexLogout') {
+      await new Promise<void>(resolve => { logoutGate = { resolve } })
+      codexAuthState = 'unauthenticated'
+      return { state: 'unauthenticated' } as unknown as T
+    }
+    throw new Error(`Unexpected IPC: ${method}`)
+  }
+
+  const providerConfigApi = createDesktopProviderConfigApi(invoke, {
+    renderCodexRuntime: (_conn, initialRuntime, context) =>
+      React.createElement(CodexProviderRuntimePanel, {
+        initialRuntime,
+        invoke,
+        onRefreshModels: context?.onRefreshModels,
+        onInvalidateModels: context?.onInvalidateModels,
+        onAuthStateObserved: context?.onAuthStateObserved,
+      }),
+  })
+  const ws = makeWorkspace({ codexRuntime: codexRuntimeReady as never })
+  let dismissedCount = 0
+
+  function ModalHost() {
+    const [applying, setApplying] = React.useState(false)
+    return React.createElement(
+      Session.Provider,
+      {
+        value: {
+          data: ws,
+          work: async () => true,
+          busy: '',
+          error: '',
+          notice: '',
+          connect: () => {},
+        },
+      },
+      React.createElement(
+        ProviderConfigApiProvider,
+        { api: providerConfigApi },
+        React.createElement(
+          ModalDialog,
+          {
+            ariaLabel: 'Model Configuration',
+            dismissible: !applying,
+            onDismiss: () => { dismissedCount += 1 },
+            className: 'test-modal',
+          },
+          React.createElement(Connections, {
+            onClose: () => { dismissedCount += 1 },
+            onBusyChange: setApplying,
+          }),
+        ),
+      ),
+    )
+  }
+
+  const root = dom.createRoot(dom.container)
+  try {
+    await act(async () => {
+      root.render(React.createElement(ModalHost))
+    })
+    await flushTicks(8)
+
+    // P4R4-3: Rename Codex Work and click Apply while Apply is held pending -> Escape must NOT dismiss modal, and expectedConfigRevision: 7 is sent!
+    const connectionsTab = [...dom.container.querySelectorAll('button[role="tab"]')].find(b => b.textContent?.includes('Connections')) as HTMLButtonElement
+    const modelsTab = [...dom.container.querySelectorAll('button[role="tab"]')].find(b => b.textContent?.trim() === 'Models') as HTMLButtonElement
+    await act(async () => { connectionsTab.click() })
+    await flushTicks(6)
+    const nameInput = [...dom.container.querySelectorAll('input')].find(i => i.closest('label')?.textContent?.includes('Name')) as HTMLInputElement
+    await act(async () => { setInputValue(nameInput, 'Codex Work Renamed') })
+    await flushTicks(3)
+    const applyBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Apply') as HTMLButtonElement
+    await act(async () => { applyBtn.click() })
+    await flushTicks(4)
+    assert.equal(applyPayloads.length, 1)
+    assert.equal(applyPayloads[0]!.expectedConfigRevision, 7)
+
+    // Attempt Escape dismissal via native cancel event while Apply is in flight -> blocked!
+    const dialogEl = dom.container.querySelector('dialog')!
+    await act(async () => {
+      dialogEl.dispatchEvent(new dom.win.Event('cancel', { bubbles: true, cancelable: true }))
+    })
+    assert.equal(dismissedCount, 0, 'Escape must not dismiss Model Configuration modal while Apply is in flight')
+
+    // Finish Apply -> modal unlocks cleanly.
+    await act(async () => { applyGate!.resolve() })
+    await flushTicks(6)
+
+    // P4R4-15: Click Sign out while codexLogout is pending, IMMEDIATELY switch to Models tab (unmounting CodexProviderRuntimePanel!).
+    probedIds.length = 0
+    const signOutBtn = [...dom.container.querySelectorAll('button')].find(b => b.textContent?.includes('Sign out')) as HTMLButtonElement
+    assert.ok(signOutBtn)
+    await act(async () => { signOutBtn.click() })
+    await act(async () => { modelsTab.click() })
+    await flushTicks(4)
+
+    // Before logout even resolves, Models tab must NOT expose stale gpt-5.3-codex models (catalog invalidated immediately!).
+    const changeBtns = [...dom.container.querySelectorAll('button')].filter(b => b.textContent?.trim() === 'Change')
+    if (changeBtns[0]) {
+      await act(async () => { changeBtns[0]!.click() })
+      await flushTicks(3)
+    }
+    assert.doesNotMatch(dom.container.textContent ?? '', /gpt-5\.3-codex/, 'Stale Codex models must be invalidated immediately when logout begins')
+
+    // Now resolve logout while STILL on Models tab -> editor-scope listener must still refresh BOTH Codex connections!
+    await act(async () => { logoutGate!.resolve() })
+    await flushTicks(8)
+    assert.ok(probedIds.includes(CODEX_A), 'Completed logout after tab switch must still re-probe Codex Work')
+    assert.ok(probedIds.includes(CODEX_B), 'Completed logout after tab switch must still re-probe Codex Lab')
   } finally {
     await act(async () => { root.unmount() })
     setDefaultProviderConfigApiForbidden(false)
