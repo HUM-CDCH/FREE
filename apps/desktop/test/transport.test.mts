@@ -14,6 +14,9 @@ import {
   complete,
   createCodexAuthController,
   isAllowedCodexLoginUrl,
+  isExplicitAnthropicToolUnsupported,
+  isExplicitGoogleStructuredUnsupported,
+  isExplicitOllamaStructuredUnsupported,
   listCodexModels,
   listHttpModels,
   resetTransportCapabilityCaches,
@@ -1556,6 +1559,114 @@ test('complete invokes beforeRetry before any 400/422 fallback retry and aborts 
   )
   assert.equal(bodies.length, 1, 'probe MUST NOT retry with obsolete rotated credential')
   resetTransportCapabilityCaches()
+})
+
+test('mode lists must describe the output mechanism, never a schema property', () => {
+  for (const message of [
+    'Property check in response_format only allows text.',
+    'Field "check" in response_format: allowed values are text or json_object.',
+    'Property check only supports text.',
+    'response_format check only allows text.',
+    'Only text is supported for property check in response_format.',
+    'For property check, input should be text.',
+    'Property check in response_format is not supported.',
+    'Unsupported response_format. Property check only allows text.',
+  ]) {
+    assert.equal(classifyHttp4xxError(message), null, message)
+    const error = { param: 'response_format', code: 'unsupported_parameter', message }
+    assert.equal(classifyHttp4xxError(JSON.stringify({ error })), null, message)
+  }
+  for (const message of [
+    'response_format only allows text.',
+    'response_format: only text is supported.',
+    'Unsupported response_format: allowed values are text and json_object.',
+    'The response_format field only supports text or json_object.',
+    'response_format.type: Input should be text or json_object.',
+    'Only text and json_object are supported for response_format.',
+  ]) {
+    assert.equal(classifyHttp4xxError(message), 'structured_output', message)
+  }
+  const msg = 'Property check in response_format only allows text.'
+  const detail = [
+    { type: 'extra_forbidden', loc: ['body', 'response_format'], msg: 'Extra inputs are not permitted' },
+    { type: 'value_error', loc: ['body', 'response_format', 'properties', 'check'], msg },
+  ]
+  assert.equal(classifyHttp4xxError(JSON.stringify({ detail: [detail[0]] })), 'structured_output')
+  assert.equal(classifyHttp4xxError(JSON.stringify({ detail })), null)
+  const contradictory = { ...detail[0], msg: 'Property check only allows text.' }
+  assert.equal(classifyHttp4xxError(JSON.stringify({ detail: [contradictory] })), null)
+})
+
+test('an explicit provider refusal cannot override a separate property error', () => {
+  for (const [classify, refusal] of [
+    [isExplicitAnthropicToolUnsupported, 'Unsupported tool_choice'],
+    [isExplicitGoogleStructuredUnsupported, 'Unsupported responseJsonSchema'],
+    [isExplicitOllamaStructuredUnsupported, 'Unsupported JSON schema'],
+  ] as const) {
+    const error = { message: refusal }
+    assert.equal(classify(JSON.stringify({ error })), true, refusal)
+    assert.equal(classify(JSON.stringify({ error, detail: 'Property check only allows text.' })), false, refusal)
+  }
+})
+
+test('mode lists on properties never expose the challenge or change the next probe', async (t) => {
+  resetTransportCapabilityCaches()
+  t.after(resetTransportCapabilityCaches)
+  const calls: { challenge?: string; prompt: string }[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, init: RequestInit) => {
+    const { response_format, messages } = JSON.parse(String(init.body))
+    const challenge = response_format?.json_schema.schema.properties.check.enum[0]
+    calls.push({ challenge, prompt: JSON.stringify(messages) })
+    return Response.json({ error: { message: 'Property check in response_format only allows text.' } }, { status: 400 })
+  })
+  for (let i = 0; i < 2; i++) await assert.rejects(probe(config), /incompatible_schema/)
+  assert.equal(calls.length, 2)
+  for (const { challenge, prompt } of calls) {
+    assert.ok(challenge)
+    assert.equal(prompt.includes(challenge), false)
+  }
+})
+
+test('Ollama schema words in a configured model ID do not hide real validation errors', () => {
+  const id = 'custom:default'
+  for (const message of [
+    'format parameter is not supported for custom:default.more.',
+    'format parameter is not supported for custom:default with strict=true.',
+    'format parameter is not supported for custom:default. Property check only allows text.',
+    'Unsupported JSON schema for custom:default, properties are invalid.',
+    'format parameter is not supported for schema-extractor:latest.',
+    'format parameter is not supported for default.',
+  ]) {
+    assert.equal(isExplicitOllamaStructuredUnsupported(message, id), false, message)
+  }
+  assert.equal(isExplicitOllamaStructuredUnsupported('Unsupported JSON schema for default.', 'default'), false)
+})
+
+test('Ollama schema words inside a tagged model ID allow one prompt-only retry and a cached probe', async (t) => {
+  resetTransportCapabilityCaches()
+  t.after(resetTransportCapabilityCaches)
+  const calls: [string, boolean][] = []
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, init: RequestInit) => {
+    const { model, format, messages } = JSON.parse(String(init.body))
+    calls.push([model, format !== undefined])
+    if (format !== undefined) {
+      return Response.json({ error: 'format parameter is not supported for "' + model + '".' }, { status: 422 })
+    }
+    const check = /"enum":\["([0-9a-f]+)"\]/.exec(messages[0].content)?.[1]
+    return Response.json({
+      model, done: true, done_reason: 'stop', prompt_eval_count: 18, eval_count: 9,
+      message: { role: 'assistant', content: JSON.stringify({ title: 'Atlante', check }) },
+    })
+  })
+  for (const id of ['custom:default', 'schema-extractor:latest', 'org/properties-v2.1:latest']) {
+    assert.equal(isExplicitOllamaStructuredUnsupported('Unsupported JSON schema for model ' + id, id), true, id)
+    assert.equal(classifyHttp4xxError('Unsupported response_format for ' + id, id), 'structured_output', id)
+    assert.equal(isExplicitOllamaStructuredUnsupported('format parameter unsupported for ' + id + '.', id), true, id)
+    const cfg = { ...config, providerId: 'ollama' as const, id, apiKey: undefined }
+    await probe(cfg)
+    await probe(cfg)
+    assert.deepEqual(calls.splice(0), [[id, true], [id, false], [id, false]])
+  }
 })
 
 test('classifyHttp4xxError distinguishes schema-keyword refusals (quotes, backticks, $ref, required) from genuine top-level format refusals', async (t) => {
