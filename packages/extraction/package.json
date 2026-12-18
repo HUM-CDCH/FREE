@@ -8,6 +8,7 @@
     "./allowed-values": "./src/allowed-values.ts",
     "./batch": "./src/batch.ts",
     "./extraction-method": "./src/extraction-method.ts",
+    "./conversion-estimate": "./src/conversion-estimate.ts",
     "./kei-handoff": "./src/kei-handoff.ts",
     "./kei-stand-in-client": "./src/testing/kei-stand-in-client.ts",
     "./parsed-document": "./src/parsed-document.ts",

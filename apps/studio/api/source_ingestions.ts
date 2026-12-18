@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { DBOSClient } from '@dbos-inc/dbos-sdk'
-import { CONVERSION_OVERHEAD_MS, expectedConversionMs, keiConvertWorkflowId, SMALL_DOCUMENT_PAGES } from 'extraction/kei-handoff'
+import { CONVERSION_OVERHEAD_MS, estimateConversionLane, expectedConversionMs } from 'extraction/conversion-estimate'
+import { keiConvertWorkflowId } from 'extraction/kei-handoff'
 import type { ResearcherProjectStore } from '../../../packages/db/src/project-store.js'
 import { studioDbos } from '../server/dbos.js'
 import { canonicalUuidSchema } from '../shared/projectContext.contract.js'
@@ -102,12 +103,8 @@ export function liveEstimates(
   const onLane = new Map<string, number>()
   const laneFree = new Map<string, number | null>()
   for (const [lane, jobs] of queue?.lanes ?? []) {
-    let free = nowMs
-    for (const job of jobs) {
-      const completion = (job.startedAt ?? free) + cost(job.pages ?? queue!.typicalPages.get(lane) ?? SMALL_DOCUMENT_PAGES)
-      onLane.set(job.conversionId, completion)
-      free = Math.max(completion, nowMs)
-    }
+    const { completions, free } = estimateConversionLane(jobs, nowMs, queue!.msPerPage, queue!.typicalPages.get(lane))
+    for (const [id, completion] of completions) onLane.set(id, completion)
     laneFree.set(lane, free)
   }
   const estimates = new Map<string, LiveEstimate>()

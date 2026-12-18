@@ -1,17 +1,13 @@
 import type { DBOSClient, WorkflowStatus } from '@dbos-inc/dbos-sdk'
 import { KEI_QUEUE, keiConvertOkSchema, keiConvertWorkflowId } from 'extraction/kei-handoff'
+import { calibrateConversion as calibrate, CONVERSION_SAMPLE_SIZE, typicalConversionPages } from 'extraction/conversion-estimate'
+
+export { calibrate }
 
 const LANES = [KEI_QUEUE.convertSmall, KEI_QUEUE.convertLarge]
 const CONVERT_PREFIX = keiConvertWorkflowId('')
-/** How many of kei's latest conversions calibrate the cost per page, and how few still say nothing. */
-const SAMPLE_SIZE = 50
-const MIN_SAMPLES = 3
 /** A calibration holds this long: conversions take minutes, and the listing is read every few seconds. */
 export const CALIBRATION_TTL_MS = 5 * 60 * 1000
-/** Bounds on a calibrated cost per page, so a run of reused results cannot promise an instant conversion. */
-const MIN_MS_PER_PAGE = 500
-const MAX_MS_PER_PAGE = 120_000
-
 /** One conversion on a lane, as kei's DBOS lists it. `pages` is its Studio parent's admitted count, when known. */
 export type LaneJob = { conversionId: string; createdAt: number; startedAt: number | null; pages: number | null }
 
@@ -27,12 +23,6 @@ export type ConversionQueue = Readonly<{
 
 type Sample = { lane: string; pages: number; ms: number }
 
-const median = (values: readonly number[]) => {
-  const sorted = [...values].sort((a, b) => a - b)
-  const middle = Math.floor(sorted.length / 2)
-  return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2
-}
-
 /** One completed conversion's pages and run time (dequeue to completion, so without its wait), or null. */
 export function sampleOf(status: WorkflowStatus): Sample | null {
   const ended = status.completedAt ?? status.updatedAt
@@ -40,13 +30,6 @@ export function sampleOf(status: WorkflowStatus): Sample | null {
   if (!output.success || status.dequeuedAt === undefined || ended === undefined || !status.queueName) return null
   const ms = ended - status.dequeuedAt
   return ms > 0 ? { lane: status.queueName, pages: output.data.page_count, ms } : null
-}
-
-/** The cost per page beyond kei's fixed overhead: the median, which a few reused or native results do not drag. */
-export function calibrate(samples: readonly Sample[], overheadMs: number): number | null {
-  if (samples.length < MIN_SAMPLES) return null
-  const perPage = median(samples.map((sample) => Math.max(0, sample.ms - overheadMs) / sample.pages))
-  return Math.min(MAX_MS_PER_PAGE, Math.max(MIN_MS_PER_PAGE, Math.round(perPage)))
 }
 
 type Calibration = Pick<ConversionQueue, 'msPerPage' | 'typicalPages'>
@@ -68,13 +51,13 @@ export function createConversionQueueReader(options: {
     if (cached && now() - cached.at < CALIBRATION_TTL_MS) return cached.calibration
     const completed = await options.kei().listWorkflows({
       workflowName: 'convert', status: 'SUCCESS', queueName: LANES,
-      sortDesc: true, limit: SAMPLE_SIZE, loadInput: false, loadOutput: true,
+      sortDesc: true, limit: CONVERSION_SAMPLE_SIZE, loadInput: false, loadOutput: true,
     })
     const samples = completed.flatMap((status) => sampleOf(status) ?? [])
     const typicalPages = new Map<string, number>()
     for (const lane of LANES) {
-      const pages = samples.filter((sample) => sample.lane === lane).map((sample) => sample.pages)
-      if (pages.length) typicalPages.set(lane, Math.round(median(pages)))
+      const pages = typicalConversionPages(samples.filter((sample) => sample.lane === lane))
+      if (pages !== undefined) typicalPages.set(lane, pages)
     }
     cached = { at: now(), calibration: { msPerPage: calibrate(samples, options.overheadMs), typicalPages } }
     return cached.calibration

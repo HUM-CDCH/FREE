@@ -2,6 +2,9 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { DBOSClient, StepConfig, WorkflowStatus } from '@dbos-inc/dbos-sdk'
 import { context, propagation } from '@opentelemetry/api'
 import { z } from 'zod'
+import { CONVERSION_MS_PER_PAGE, CONVERSION_OVERHEAD_MS, expectedConversionMs, SMALL_DOCUMENT_PAGES } from './conversion-estimate.js'
+
+export { CONVERSION_MS_PER_PAGE, CONVERSION_OVERHEAD_MS, expectedConversionMs, SMALL_DOCUMENT_PAGES }
 
 /** kei's lanes, priorities and identities (apps/parsing_service/src/kei_exp/workflows/config.py and contracts.py;
  *  pinned by tests/fixtures/contracts/). kei registers the queues; Studio only names one. */
@@ -15,8 +18,6 @@ export const KEI_EXTRACT_WORKFLOW = 'extractDurableV1'
 export const KEI_PRIORITY = { interactive: 1, batch: 10 } as const
 /** A conversion lane runs one job at a time, so every conversion goes at one constant priority (kei refuses 0). */
 const CONVERSION_PRIORITY = KEI_PRIORITY.interactive
-/** At most this many pages convert on kei-convert-small, beside a book on kei-convert-large (decision 14). */
-export const SMALL_DOCUMENT_PAGES = 30
 /** kei's page limit (KEI_MAX_PAGES): the budget of a PDF whose pages pdf.js could not count. */
 const UNCOUNTED_PAGE_BUDGET = 2000
 const CONVERT_PREFIX = 'kei-convert:'
@@ -39,15 +40,6 @@ export type ConversionLane = typeof KEI_QUEUE.convertLarge | typeof KEI_QUEUE.co
  *  pdf.js cannot open (null) goes to the large lane; kei's PDFium still decides whether it is readable. */
 export function conversionLane(pages: number | null): ConversionLane {
   return pages !== null && pages <= SMALL_DOCUMENT_PAGES ? KEI_QUEUE.convertSmall : KEI_QUEUE.convertLarge
-}
-
-/** M0R 4's measured cost of one conversion once it runs: 20 s + 6.3 s × pages, provisional until the ~2000-page Spark
- *  run. A native PDF or a reused result finishes sooner; Studio shows it as an estimate, never a deadline. */
-export const CONVERSION_OVERHEAD_MS = 20_000
-export const CONVERSION_MS_PER_PAGE = 6_300
-/** Estimates and deadline admission can supply a per-page calibration from kei's own history. */
-export function expectedConversionMs(pages: number, msPerPage: number = CONVERSION_MS_PER_PAGE): number {
-  return CONVERSION_OVERHEAD_MS + msPerPage * pages
 }
 
 /** The reference Spark deployment serves four OCR requests at once. A standalone deployment assumes one. */

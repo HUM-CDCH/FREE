@@ -34,6 +34,7 @@ const runtimeImportsOf = (name: string) =>
 
 test('shared browser/desktop subpaths pull no db, pg, dbos or forbidden runtime dependencies', () => {
   const roots = [
+    'conversion-estimate.ts',
     'kei-evidence.ts',
     'durable-feedback.ts',
     'stable-json.ts',
