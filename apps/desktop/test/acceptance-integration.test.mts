@@ -18,6 +18,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { setImmediate as tick } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
+import { CURRENT_VERSION } from '../src/archive.ts'
 import { Connections } from '../src/connections.ts'
 import { download, type Asset } from '../src/download.ts'
 import { Engine } from '../src/engine.ts'
@@ -203,7 +204,7 @@ test('R1: Codex discovery populates catalog via Workspace, saves chosen model, a
   assert.deepEqual(missing, { status: 'not_installed', models: [] })
 })
 
-test('R2: HTTP Range download/resume, wizard batch queue, cancel/resume, verify, delete, and SQLite v4 persistence', async (t) => {
+test('R2: HTTP Range download/resume, wizard batch queue, cancel/resume, verify, delete, and SQLite archive persistence', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'free-acc-r2-'))
   let boot: ReturnType<typeof openWorkspace> | undefined
   let server: ReturnType<typeof createServer> | undefined
@@ -345,7 +346,7 @@ test('R2: HTTP Range download/resume, wizard batch queue, cancel/resume, verify,
   const prep1 = new Preparation(modelsDir, transfer)
   boot = openWorkspace(profileDir, { preparation: prep1 })
 
-  assert.equal(boot.db.prepare('PRAGMA user_version').get()?.user_version, 7)
+  assert.equal(boot.db.prepare('PRAGMA user_version').get()?.user_version, CURRENT_VERSION)
 
   let st = await boot.call<WorkspaceState>('state')
   assert.equal(st.preferences.wizardNeeded, true)
@@ -448,10 +449,10 @@ test('R2: HTTP Range download/resume, wizard batch queue, cancel/resume, verify,
 
   boot.vault.close()
 
-  // Reopen the SQLite archive and confirm user_version=6 and persisted preferences
+  // Reopen the SQLite archive and confirm the current version and persisted preferences
   const prep2 = new Preparation(modelsDir)
   boot = openWorkspace(profileDir, { preparation: prep2 })
-  assert.equal(boot.db.prepare('PRAGMA user_version').get()?.user_version, 7)
+  assert.equal(boot.db.prepare('PRAGMA user_version').get()?.user_version, CURRENT_VERSION)
   const reopened = await boot.call<WorkspaceState>('state')
   assert.deepEqual(reopened.preferences, {
     setupWizard: { completed: true, skipped: false },

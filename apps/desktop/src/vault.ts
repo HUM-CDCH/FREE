@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFile
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
-import { backup, location, migrate, pendingScrubbedKeyringAccounts, restore, validate } from './archive.ts'
+import { backup, CURRENT_VERSION, location, migrate, pendingScrubbedKeyringAccounts, restore, validate } from './archive.ts'
 import { deleteKeyringAccount } from './connections.ts'
 import { flush } from './library.ts'
 import { report } from './report.ts'
@@ -100,7 +100,7 @@ export function access(
         const version = handle.prepare('PRAGMA user_version').get()?.user_version
         const populated = handle.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()
         // A newly restored copy already has a verified backup at its source.
-        if (mode === 'active' && populated && (version === 0 || version === 1 || version === 2 || version === 3 || version === 4 || version === 5 || version === 6))
+        if (mode === 'active' && populated && typeof version === 'number' && version >= 0 && version < CURRENT_VERSION)
           createBackup(handle, profile, join(dirname(root), 'FREE-' + randomUUID()))
         migrate(handle, deletedKeyringAccounts ? { deletedKeyringAccounts } : undefined)
       }

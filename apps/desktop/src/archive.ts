@@ -9,6 +9,7 @@ import { durableValueSchema, type DurableValue, type ResultPath } from 'extracti
 import { schemaPathNames, type SavedSchemaDefinition, type SchemaNode } from 'extraction/schema'
 import { tableCellReview, type CellEdit } from 'extraction/table-cell-review'
 import { RECORD_SCOPE_WORDS } from '../../studio/shared/recordScopeWords.ts'
+import { isGoldFilenameColumn } from '../../studio/shared/spreadsheetTemplate.ts'
 import { batchTables } from './batch.ts'
 import {
   connectionKeyringAccount,
@@ -31,12 +32,14 @@ import {
 import { PROJECT_CHAT_TEXT_LIMIT, tables as projectChat } from './project-chat.ts'
 import { canonicalJson, partition, place, schema as queue, verifyCheckpoints, type Packet, type Part } from './queue.ts'
 import { tables as reviews } from './reviews.ts'
+import { PROJECT_SPREADSHEET_DDL, validateSpreadsheetVersion } from './project-spreadsheet.ts'
+import { parseStoredSuggestion, SUGGESTION_DDL } from './suggestion-schema.ts'
 import { sliceUtf16Safe } from './rpc-frame.ts'
 
 class ArchiveError extends Error {}
 function invalid(): never { throw new ArchiveError('invalid_archive') }
 
-export const CURRENT_VERSION = 7
+export const CURRENT_VERSION = 8
 const LEGACY_PROVIDER_LABELS: Record<string, string> = {
   'codex-cli': 'Codex CLI',
   openai: 'OpenAI',
@@ -1634,7 +1637,7 @@ function scrubArchiveAuthUrls(
  * are scrubbed for backup or restore.
  *
  * Stamps `cleanRestartAfterVersion` directly onto active/pending `selection.inputs` (which exists in
- * every supported archive version v0..v7, including pre-`preference` older backups!) AND mirrors the
+ * every supported archive version v0..v8, including pre-`preference` older backups!) AND mirrors the
  * floor into `preference['restoredCleanFloor']` whenever the `preference` table exists.
  */
 function markRestoredJobsClean(db: DatabaseSync): boolean {
@@ -1886,10 +1889,13 @@ CREATE TABLE IF NOT EXISTS preference(
   value TEXT NOT NULL CHECK(json_valid(value))
 ) STRICT;`
 
+const schemaV7 = queue + library + projectChat + preferencesDdl + batchTables + connections
+const additionsV8 = PROJECT_SPREADSHEET_DDL + SUGGESTION_DDL
+
 // Compare the declared version against its complete schema, including indexes and triggers.
 function catalog(db: DatabaseSync, opening = false) {
   const version = db.prepare('PRAGMA user_version').get()?.user_version
-  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== 7)
+  if (typeof version !== 'number' || !Number.isInteger(version) || version < 0 || version > CURRENT_VERSION)
     throw new ArchiveError('unsupported_version')
   if (db.prepare('PRAGMA application_id').get()?.application_id !== 0) invalid()
   const schema = (db: DatabaseSync) => db.prepare(
@@ -1900,8 +1906,10 @@ function catalog(db: DatabaseSync, opening = false) {
   const expected = new DatabaseSync(':memory:')
   try {
     if (!opening || initialized || version !== 0) {
-      if (version === CURRENT_VERSION) {
-        expected.exec(queue + library + projectChat + preferencesDdl + batchTables + connections)
+      if (version === 8) {
+        expected.exec(schemaV7 + additionsV8)
+      } else if (version === 7) {
+        expected.exec(schemaV7)
       } else if (version === 6) {
         expected.exec(queue + library + projectChat + preferencesDdl + batchTables)
       } else if (version === 5) {
@@ -1913,7 +1921,7 @@ function catalog(db: DatabaseSync, opening = false) {
         if (version === 2 || version === 3) expected.exec(legacyAdviceV2)
         if (version === 3) expected.exec(preferencesDdl)
       }
-      if (version !== CURRENT_VERSION && hasConnections) expected.exec(legacyConnectionsV6)
+      if (version < 7 && hasConnections) expected.exec(legacyConnectionsV6)
       if (actual.some(row => row.name === 'correction')) {
         expected.exec(version >= 5 ? reviews : legacyReviewsV4)
       }
@@ -1936,9 +1944,67 @@ function verifyHistory(db: DatabaseSync, initialized: boolean, verifyDigests = t
   }
 }
 
+function verifySpreadsheetMapping(names: Set<string>, mapping: Record<string, string>, nodes: SchemaNode[]) {
+  const fields = new Set<string>()
+  function visit(children: SchemaNode[]) {
+    for (const node of children) {
+      if (node.children?.length) visit(node.children)
+      else fields.add(node.id)
+    }
+  }
+  visit(nodes)
+  if (names.size !== fields.size || names.size !== Object.keys(mapping).length) invalid()
+  for (const name of names) {
+    if (!Object.hasOwn(mapping, name) || !fields.delete(mapping[name])) invalid()
+  }
+}
+
+// The v8 tables have no legacy format to repair. Refuse to rewrite immutable
+// versions or pins, even when opening a backup with a matching file checksum.
+function verifySuggestionData(db: DatabaseSync) {
+  try {
+    if (db.prepare('PRAGMA foreign_key_check(project_spreadsheet_version)').get() ||
+        db.prepare('PRAGMA foreign_key_check(batch_schema_suggestion)').get()) invalid()
+    const headers = new Map<string, Set<string>>()
+    for (const row of db.prepare('SELECT * FROM project_spreadsheet_version').iterate()) {
+      const names = validateSpreadsheetVersion(row)
+      if (unknownContainsAuthUrl(row)) invalid()
+      for (const name of names) if (isGoldFilenameColumn(name)) names.delete(name)
+      headers.set(String(row.id), names)
+    }
+    const foreignPin = db.prepare(`
+      SELECT 1 FROM document WHERE id=? AND projectId<>?
+      UNION ALL SELECT 1 FROM source_revision WHERE id=? AND documentId<>?`)
+    const suggestions = db.prepare(`
+      SELECT s.*, sr.extractionSchemaId AS savedSchemaId, sr.projectId AS savedProject, sr.revisionNumber AS savedNumber,
+             v.projectId AS spreadsheetProject
+      FROM batch_schema_suggestion s
+      LEFT JOIN schema_revision sr ON sr.id=s.savedRevisionId
+      LEFT JOIN project_spreadsheet_version v ON v.id=s.spreadsheetId`)
+    for (const row of suggestions.iterate()) {
+      if ((row.spreadsheetId !== null && row.spreadsheetProject !== row.projectId) ||
+          (row.savedRevisionId !== null && (row.savedProject !== row.projectId || row.savedNumber !== 1)) ||
+          unknownContainsAuthUrl(row)) invalid()
+      const suggestion = parseStoredSuggestion(row)
+      if (suggestion.projectSpreadsheetVersionId) {
+        const names = headers.get(suggestion.projectSpreadsheetVersionId)
+        if (!names || !suggestion.columnFieldMapping || !suggestion.proposal) invalid()
+        verifySpreadsheetMapping(names, suggestion.columnFieldMapping, suggestion.proposal.schemaNodes)
+      }
+      // Removing a source preserves its past suggestions. A surviving source
+      // or revision must still belong to the original project and document.
+      for (const pin of suggestion.sources) {
+        if (foreignPin.get(pin.sourceDocumentId, row.projectId, pin.sourceRepresentationRevisionId, pin.sourceDocumentId))
+          invalid()
+      }
+    }
+  } catch { invalid() }
+}
+
 function check(db: DatabaseSync, mode: 'open' | 'copy' | 'deep' = 'deep') {
   const opening = mode === 'open'
   const { version, initialized, hasConnections } = catalog(db, opening)
+  if (version === 8) verifySuggestionData(db)
   if (initialized && db.prepare(`SELECT 1 FROM document d WHERE instr(name,char(0))
       OR NOT EXISTS (SELECT 1 FROM source_revision WHERE documentId=d.id)`).get()) invalid()
   // Validate the keep set before Library.reconcile can discard anything, including at a normal startup.
@@ -2684,7 +2750,7 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
       db.exec('BEGIN IMMEDIATE')
       if (!db.isTransaction) invalid()
       if (!initialized) {
-        db.exec(queue + library + projectChat + preferencesDdl + batchTables + connections)
+        db.exec(schemaV7)
       } else {
         const now = new Date().toISOString()
         if (version < 4) {
@@ -2865,6 +2931,7 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
           verifyCheckpoints(db)
         }
       }
+      if (version < 8) db.exec(additionsV8)
       db.exec('PRAGMA user_version=' + CURRENT_VERSION)
       // Check the actual result even if SQLite ignored a statement without reporting an error.
       if (catalog(db).version !== CURRENT_VERSION || db.prepare('PRAGMA foreign_key_check').get()) invalid()
@@ -2931,7 +2998,7 @@ function install(source: string, destination: string, live?: DatabaseSync) {
     } finally { db.close() }
     if (!live) {
       // P4R6-3 + P4R7-3: Also mark all non-stopped jobs (suspended AND completed, across all
-      // archive versions v0..v7 including pre-preference backups) on restore of pre-existing backups.
+      // archive versions v0..v8 including pre-preference backups) on restore of pre-existing backups.
       const rw = new DatabaseSync(snapshot, { defensive: true })
       try {
         rw.exec('PRAGMA trusted_schema=OFF')

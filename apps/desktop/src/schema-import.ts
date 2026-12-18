@@ -468,6 +468,7 @@ function readWorksheetHeaders(
   sharedStrings: readonly string[],
   styles: readonly CellStyleInfo[],
   date1904: boolean,
+  onDataCell?: (row: number, column: number, text: string) => void,
 ): ImportColumn[] {
   const headerCells = new Map<number, string>()
   let maxHeaderColumn = 0
@@ -553,7 +554,7 @@ function readWorksheetHeaders(
       if (cellTextBytes > IMPORT_LIMITS.cell) {
         refuse(`Cell ${cellRef}: exceeds 64 KiB decoded cell limit.`)
       }
-      if (cellRow !== headerRow) return
+      if (cellRow !== headerRow && !onDataCell) return
       if (inValue) valueText += chunk
       else if (inInlineText) inlineText += chunk
     },
@@ -568,7 +569,7 @@ function readWorksheetHeaders(
       } else if (name === 'is') {
         inInlineStr = false
       } else if (name === 'c') {
-        if (inCell && cellRow === headerRow) {
+        if (inCell && (cellRow === headerRow || onDataCell)) {
           if (hasFormula && (!hasValue || (cellType !== 'str' && valueText === ''))) {
             refuse(`Cell ${cellRef}: formula has no cached result.`)
           }
@@ -622,8 +623,13 @@ function readWorksheetHeaders(
           if (byteLength(text) > IMPORT_LIMITS.cell) {
             refuse(`Row ${cellRow}, column ${cellCol}: exceeds 64 KiB decoded cell limit.`)
           }
-          headerCells.set(cellCol, text)
-          if (cellCol > maxHeaderColumn) maxHeaderColumn = cellCol
+          if (cellRow === headerRow) {
+            if (onDataCell && headerCells.has(cellCol)) refuse('Duplicate header cell.')
+            headerCells.set(cellCol, text)
+            if (cellCol > maxHeaderColumn) maxHeaderColumn = cellCol
+          } else {
+            onDataCell?.(cellRow, cellCol, text)
+          }
         }
         inCell = false
       }
@@ -644,11 +650,12 @@ function readWorksheetHeaders(
   return columns
 }
 
-export async function previewWorkbook(
+function readWorkbook(
   input: Uint8Array,
   worksheet: string | null,
   headerRow: number,
-): Promise<WorkbookPreview> {
+  onDataCell?: (row: number, column: number, text: string) => void,
+): WorkbookPreview {
   const files = preflightWorkbook(input)
   const sheets: { name: string; relation: string }[] = []
   const relations = new Map<string, string>()
@@ -698,9 +705,9 @@ export async function previewWorkbook(
     refuse('Ambiguous or missing worksheet names.')
   }
   const worksheets = sheets.map((sheet) => sheet.name)
-  if (worksheet === null) return { worksheets, columns: [] }
+  if (worksheet === null && !onDataCell) return { worksheets, columns: [] }
 
-  const selected = sheets.find((sheet) => sheet.name === worksheet)
+  const selected = onDataCell ? sheets[0] : sheets.find((sheet) => sheet.name === worksheet)
   const sheetPath = selected && relations.get(selected.relation)
   if (!sheetPath || !/^xl\/worksheets\/[^/]+\.xml$/.test(sheetPath)) {
     refuse('Choose an explicitly listed worksheet.')
@@ -711,18 +718,21 @@ export async function previewWorkbook(
 
   const sharedStrings = readSharedStrings(files)
   const styles = readStyles(files)
-  const columns = readWorksheetHeaders(files, sheetPath, headerRow, sharedStrings, styles, date1904)
+  const columns = readWorksheetHeaders(files, sheetPath, headerRow, sharedStrings, styles, date1904, onDataCell)
   return { worksheets, columns }
+}
+
+export async function previewWorkbook(
+  input: Uint8Array,
+  worksheet: string | null,
+  headerRow: number,
+): Promise<WorkbookPreview> {
+  return readWorkbook(input, worksheet, headerRow)
 }
 
 const MAX_BASE64_CHARS = Math.ceil(IMPORT_LIMITS.compressed / 3) * 4 + 4
 
-export async function previewWorkbookBase64(input: {
-  filename?: string
-  base64: string
-  worksheet: string | null
-  headerRow: number
-}): Promise<WorkbookPreview> {
+function workbookBytes(input: { filename?: string; base64: string }): Uint8Array {
   if (input.filename !== undefined) {
     if (typeof input.filename !== 'string' || !/\.xlsx$/i.test(input.filename.trim())) {
       refuse('Only ordinary .xlsx workbooks are supported.')
@@ -738,6 +748,22 @@ export async function previewWorkbookBase64(input: {
   if (!/^[A-Za-z0-9+/]*={0,2}$/.test(compact) || compact.length % 4 !== 0) {
     refuse('Invalid .xlsx workbook ZIP data.')
   }
-  const bytes = Uint8Array.from(Buffer.from(compact, 'base64'))
-  return previewWorkbook(bytes, input.worksheet, input.headerRow)
+  return Uint8Array.from(Buffer.from(compact, 'base64'))
+}
+
+export async function previewWorkbookBase64(input: {
+  filename?: string
+  base64: string
+  worksheet: string | null
+  headerRow: number
+}): Promise<WorkbookPreview> {
+  return previewWorkbook(workbookBytes(input), input.worksheet, input.headerRow)
+}
+
+/** The project spreadsheet always uses row one of sheet one. Codebooks never collect answer rows. */
+export function readProjectWorksheet(
+  input: { filename: string; base64: string },
+  onDataCell: (row: number, column: number, text: string) => void,
+): ImportColumn[] {
+  return readWorkbook(workbookBytes(input), null, 1, onDataCell).columns
 }
