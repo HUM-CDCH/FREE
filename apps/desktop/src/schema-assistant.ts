@@ -1,9 +1,12 @@
+import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { BATCH_EXTRACTION_SELECTION_LIMIT } from 'extraction/batch'
 import { z } from 'zod'
 import {
   duplicateFieldKeys,
   enumerateFieldPaths,
   mkId,
+  parseBatchSuggestionDefinition,
   parseSchemaDefinition,
   recordScopeSchema,
   templateToSchemaDefinition,
@@ -175,6 +178,8 @@ export type ExpectedAssistantTargets = {
 }
 
 export type GenerateSchemaInput = {
+  /** Internal batch workflow only. Never accepted by the interactive RPC. */
+  batch?: { merging: () => void }
   projectId: string
   sourceRevisionIds: readonly string[]
   instructions?: string | readonly string[] | null
@@ -301,6 +306,9 @@ const EDIT_SYSTEM_INSTRUCTIONS =
 
 const DEFINITIONS_GUIDANCE =
   ' Give every kept field one definition, taken or combined from the supplied ones, in its group\'s "_description" or in "fieldDescriptions".'
+
+const SOURCE_SUGGESTION_INSTRUCTION =
+  'Suggest reusable extraction fields for this Source Document. FREE records Evidence and its locations itself, so suggest only fields that describe the content of the researcher\'s records.'
 
 const BATCH_MERGE_INSTRUCTION =
   'Return one compact Extraction Schema containing only fields present in every supplied Source Document suggestion. ' +
@@ -1050,7 +1058,7 @@ export class SchemaAssistant {
         throw Error('invalid_request')
       }
       const uniqueSources = [...new Set(input.sourceRevisionIds.map(assertUuid))]
-      if (uniqueSources.length > MAX_SUGGESTION_SOURCES) throw Error('invalid_request')
+      if (uniqueSources.length > (input.batch ? BATCH_EXTRACTION_SELECTION_LIMIT : MAX_SUGGESTION_SOURCES)) throw Error('invalid_request')
 
       const instruction = normalizeOptionalInstruction(input.instructions)
       let requestedScope: RecordScope | null | undefined = undefined
@@ -1122,55 +1130,68 @@ export class SchemaAssistant {
         return this.withAccountPins(config, codexAccountPin, claudeAccountPin)
       }
 
-      const loadedDocs: Array<{ markdown: string; windows: string[] }> = []
-      const allSourceTexts: string[] = []
-      for (const sourceId of uniqueSources) {
+      const load = async (id: string) => {
         checkAborted(signal)
-        const doc = await this.deps.documentMarkdown(sourceId)
-        if (!doc || typeof doc.markdown !== 'string' || doc.markdown.trim().length === 0) {
-          throw Error('invalid_source')
-        }
-        const windows = schemaSourceWindows(doc.markdown)
-        loadedDocs.push({ markdown: doc.markdown, windows })
-        allSourceTexts.push(doc.markdown, ...windows)
+        const doc = await this.deps.documentMarkdown(id)
+        if (!doc || typeof doc.markdown !== 'string' || !doc.markdown.trim()) throw Error('invalid_source')
+        return { markdown: doc.markdown, windows: schemaSourceWindows(doc.markdown) }
       }
-      // Screen every full un-windowed document and every window before sending any window to the provider
-      // so credentials straddling a 48,000-character boundary cannot escape per-window screening.
-      await checkStringsNoKeyLeak(allSourceTexts, undefined, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
-      assertNoInlineKeyLeak(allSourceTexts, initialConfig.apiKey)
+      // Screen the entire selection, including secrets spanning window boundaries,
+      // before dispatch. Keep only a digest per document for large batch selections.
+      const loaded: Array<Awaited<ReturnType<typeof load>> | { id: string; hash: string }> = []
+      const digest = (text: string) => createHash('sha256').update(text, 'utf16le').digest('hex')
+      for (const id of uniqueSources) {
+        const doc = await load(id)
+        const texts = [doc.markdown, ...doc.windows]
+        await checkStringsNoKeyLeak(texts, initialConfig.apiKey, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
+        loaded.push(input.batch ? { id, hash: digest(doc.markdown) } : doc)
+      }
 
-      const perDocument: SuggestedSchema[] = []
-      for (const { markdown, windows } of loadedDocs) {
-        checkAborted(signal)
-        const resolveDocConfig = async () => {
-          const config = await resolveSchemaConfig()
-          assertNoInlineKeyLeak(markdown, config.apiKey)
-          return config
+      const convert = (suggested: SuggestedSchema) => {
+        try {
+          return templateToSchemaDefinition(suggested.template, suggested.fieldDescriptions)
+        } catch {
+          throw Error('invalid_model_output')
         }
-        const windowSuggestions: SuggestedSchema[] = []
-        for (const windowText of windows) {
-          windowSuggestions.push(
-            await this.suggestWindow(resolveDocConfig, windowText, instruction, effectiveRecordScope, signal, verifySchemaAssigned),
-          )
-        }
-        const docSchema = await reduceSchemas(
-          windowSuggestions.map((schema, idx) => ({ label: `WINDOW ${idx + 1}`, schema })),
-          (text) => this.suggestWindow(resolveDocConfig, text, windowUnionInstruction(effectiveRecordScope), effectiveRecordScope, signal, verifySchemaAssigned),
+      }
+      const batchDefinition = async (suggested: SuggestedSchema) => {
+        let schema: SchemaDefinition
+        try { schema = parseBatchSuggestionDefinition(convert(suggested)) }
+        catch { throw Error('invalid_model_output') }
+        const strings: string[] = []
+        collectSchemaUserStrings(schema, strings)
+        await checkStringsNoKeyLeak(strings, initialConfig.apiKey, this.deps.containsActiveSecret, this.deps.containsAnySecretIn)
+        return schema
+      }
+      // Studio reduces validated definitions for batches. Interactive generation
+      // uses the compact template representation until the final suggestion.
+      const combine = async <T>(normalize: (raw: SuggestedSchema) => Promise<T>, empty?: (s: T) => boolean) => {
+        const suggest = async (text: string, guidance: string) => normalize(
+          await this.suggestWindow(resolveSchemaConfig, text, guidance, effectiveRecordScope, signal, verifySchemaAssigned),
         )
-        perDocument.push(docSchema)
+        const perDocument: T[] = []
+        for (const entry of loaded) {
+          checkAborted(signal)
+          const doc = 'id' in entry ? await load(entry.id) : entry
+          if ('hash' in entry && digest(doc.markdown) !== entry.hash) throw Error('invalid_source')
+          const windowSuggestions: T[] = []
+          for (const text of doc.windows) {
+            windowSuggestions.push(await suggest(text, input.batch ? SOURCE_SUGGESTION_INSTRUCTION : instruction))
+          }
+          perDocument.push(await reduceSchemas(
+            windowSuggestions.map((schema, idx) => ({ label: `WINDOW ${idx + 1}`, schema })),
+            text => suggest(text, windowUnionInstruction(effectiveRecordScope)),
+          ))
+        }
+        if (perDocument.length > 1) input.batch?.merging()
+        return reduceSchemas(
+          perDocument.map((schema, idx) => ({ label: `DOCUMENT ${idx + 1}`, schema })),
+          async (text, _step, group) => (empty && group.find(empty)) ?? suggest(text, BATCH_MERGE_INSTRUCTION),
+        )
       }
-
-      const combined = await reduceSchemas(
-        perDocument.map((schema, idx) => ({ label: `DOCUMENT ${idx + 1}`, schema })),
-        (text) => this.suggestWindow(resolveSchemaConfig, text, BATCH_MERGE_INSTRUCTION, effectiveRecordScope, signal, verifySchemaAssigned),
-      )
-
-      let definition: SchemaDefinition
-      try {
-        definition = templateToSchemaDefinition(combined.template, combined.fieldDescriptions)
-      } catch {
-        throw Error('invalid_model_output')
-      }
+      const definition = input.batch
+        ? await combine(batchDefinition, schema => schema.schemaNodes.length === 0)
+        : convert(await combine(async raw => raw))
 
       const finalDefinition = baseDefinition
         ? preserveFromBase(definition, baseDefinition)

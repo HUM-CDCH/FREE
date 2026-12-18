@@ -32,6 +32,7 @@ import { extractionSchemaNameLimit } from '../../studio/shared/schemaRevision.co
 import { MAX_NAMED_INGESTIONS } from '../../studio/shared/sourceDocumentIngestion.contract.ts'
 import { supportsDesktopArticlePins } from './article-pins.ts'
 import { BatchStore } from './batch.ts'
+import { SuggestionStore } from './suggestions.ts'
 import { DefinitionStore, assertSchemaDefinitionSize, parseDraft, sourceCoverageSchema } from './definition.ts'
 import { COMPARE_PAGES_LIMIT, DurableStore } from './durable.ts'
 import { correctionSourceContext } from './durable-helpers.ts'
@@ -77,6 +78,10 @@ import {
 import type { Job, Queue } from './queue.ts'
 import type { Decision, Page, Reviews } from './reviews.ts'
 import { SchemaAssistant, type CorrectableValue, type CorrectionPin, type EditPin, type ExtractPin, type GeneratePin, type LoadedCorrectableValue } from './schema-assistant.ts'
+import {
+  appendSpreadsheet, checkedSpreadsheet, currentSpreadsheet, prepareSpreadsheet, spreadsheetProposal,
+  spreadsheetSuggestionParams, uploadSpreadsheetParams,
+} from './project-spreadsheet.ts'
 import { SchemaImportError, previewWorkbookBase64 } from './schema-import.ts'
 import {
   CLAUDE_STATIC_MODELS,
@@ -171,6 +176,18 @@ const expectedTargetSchema = pinnedTarget.extend({
   credential: z.enum(['none', 'session', 'remembered', 'forgotten']),
 })
 const expectedCredentialGenerationsSchema = z.record(uuid, z.int().nonnegative())
+const suggestionRef = z.strictObject({ projectId: uuid, batchSchemaSuggestionId: uuid })
+const suggestionRevisions = z.array(uuid).min(1).max(BATCH_EXTRACTION_SELECTION_LIMIT)
+const suggestionConsent = {
+  expectedTarget: expectedTargetSchema,
+  expectedCredentialGenerations: expectedCredentialGenerationsSchema,
+}
+const createSuggestionParams = z.strictObject({
+  projectId: uuid, sourceRevisionIds: suggestionRevisions, ...suggestionConsent,
+})
+const retrySuggestionParams = suggestionRef.extend({
+  expectedAttempt: z.int().positive(), expectedSourceRevisionIds: suggestionRevisions, ...suggestionConsent,
+})
 const generateSchemaParams = z.strictObject({
   projectId: uuid,
   sourceRevisionIds: z.array(uuid).min(1).max(5),
@@ -518,6 +535,8 @@ export class Workspace {
   private readonly chat: ProjectChatStore
   private readonly durable: DurableStore
   private readonly batches: BatchStore
+  private readonly suggestions: SuggestionStore
+  private readonly suggestionOperations = new Map<string, string>()
   private readonly ingestions: IngestionQueue
   private readonly assistant: SchemaAssistant
   private readonly activeOps = new Map<string, AbortController>()
@@ -604,6 +623,7 @@ export class Workspace {
     this.definitions = new DefinitionStore(q)
     this.chat = new ProjectChatStore(q, (text) => this.containsSensitiveSync(text))
     this.durable = new DurableStore(q)
+    this.suggestions = new SuggestionStore(q, this.definitions)
     this.batches = new BatchStore(q, library, this.definitions, this.durable, engine)
     this.ingestions = new IngestionQueue(q, library, texts => this.containsSensitiveInAsync(texts))
     this.ingestions.recover()
@@ -1005,10 +1025,12 @@ export class Workspace {
     for (const controller of this.activeOps.values()) controller.abort()
   }
 
-  private async runOperation<T>(operationId: string, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  private async runOperation<T>(
+    operationId: string, fn: (signal: AbortSignal) => Promise<T>, timeoutMs = this.operationTimeoutMs,
+  ): Promise<T> {
     if (this.activeOps.has(operationId)) throw Error('invalid_request')
     const controller = new AbortController()
-    const timeout = AbortSignal.timeout(this.operationTimeoutMs)
+    const timeout = AbortSignal.timeout(timeoutMs)
     const signals = [controller.signal, timeout, ...(this.shutdown ? [this.shutdown] : [])]
     const signal = AbortSignal.any(signals)
     this.activeOps.set(operationId, controller)
@@ -1024,6 +1046,80 @@ export class Workspace {
     } finally {
       this.activeOps.delete(operationId)
     }
+  }
+
+  private startSuggestion(p: z.output<typeof createSuggestionParams> | z.output<typeof retrySuggestionParams>) {
+    const { projectId, expectedTarget: target, expectedCredentialGenerations: generations } = p
+    const { connections } = this
+    this.assertProject(projectId)
+    if (!isDeepStrictEqual(target, connections.effective('schema')) || !Object.hasOwn(generations, target.id)) {
+      throw Error('connection_changed')
+    }
+    const expectedCredentialGenerations = this.captureCredentialGenerations([target], generations)
+    const expectedCodexAuthEpoch = connections.getCodexAuthEpoch()
+    const expectedClaudeAuthEpoch = connections.getClaudeAuthEpoch()
+    const expectedSchemaConfig = target.credential === 'session' ? connections.snapshotConfig(target) : undefined
+    const { suggestion, start } = 'expectedAttempt' in p
+      ? this.suggestions.retry(projectId, p.batchSchemaSuggestionId, p.expectedAttempt, p.expectedSourceRevisionIds)
+      : this.suggestions.create(projectId, p.sourceRevisionIds)
+    if (!start) return suggestion
+    const id = suggestion.batchSchemaSuggestionId
+    const operationId = randomUUID()
+    this.suggestionOperations.set(id, operationId)
+    // A batch processes documents sequentially. Budget an interactive operation
+    // per source plus the common-field reduction, keeping each transport timeout.
+    const count = suggestion.sources.length
+    const timeoutMs = Math.min(2_147_483_647, this.operationTimeoutMs * (count === 1 ? 1 : count + 1))
+    const task = this.runOperation(operationId, async signal => {
+      const expectedClaudeAccountFingerprint = target.provider === 'claude-code'
+        ? await this.resolveClaudeAccountFingerprint(signal) : undefined
+      const verify = () => {
+        if (signal.aborted) throw Error('cancelled')
+        this.assertCredentialGenerations(expectedCredentialGenerations)
+        if (!isDeepStrictEqual(target, connections.effective('schema')) ||
+          (target.provider === 'codex-cli' && connections.getCodexAuthEpoch() !== expectedCodexAuthEpoch) ||
+          (target.provider === 'claude-code' && connections.getClaudeAuthEpoch() !== expectedClaudeAuthEpoch)) {
+          throw Error('connection_changed')
+        }
+      }
+      verify()
+      const { definition } = await this.assistant.generateSchema({
+        projectId, operationId,
+        sourceRevisionIds: suggestion.sources.map(s => s.sourceRepresentationRevisionId),
+        batch: { merging: () => {
+          verify()
+          this.suggestions.merging(suggestion)
+        } },
+        expectedTargets: { schema: target }, expectedCredentialGenerations,
+        expectedCodexAuthEpoch, expectedClaudeAuthEpoch,
+        ...(expectedSchemaConfig ? { expectedSchemaConfig } : {}),
+        ...(expectedClaudeAccountFingerprint ? { expectedClaudeAccountFingerprint } : {}),
+      }, signal)
+      if (await this.containsSecretInSchemaPayload({ definition })) throw Error('secret_in_message')
+      verify()
+      this.suggestions.complete(suggestion, {
+        recordDescription: definition.recordDescription, schemaNodes: definition.schemaNodes,
+      })
+    }, timeoutMs).catch(error => {
+      this.suggestions.fail(suggestion, this.closing ? 'interrupted' : error)
+    }).finally(() => {
+      if (this.suggestionOperations.get(id) === operationId) this.suggestionOperations.delete(id)
+      this.pending.delete(task)
+      this.cancellable.delete(task)
+    })
+    // A background attempt still participates in drain and prevents a concurrent restore.
+    this.pending.add(task)
+    this.cancellable.add(task)
+    void task.catch(() => { /* An unwritable RUNNING row is recovered on the next open. */ })
+    return suggestion
+  }
+
+  private async applySuggestion(projectId: string, id: string) {
+    const s = this.suggestions.get(projectId, id)
+    if (s.sourceKind !== 'DOCUMENTS') throw Error('invalid_selection')
+    const name = this.suggestions.templateName(s)
+    if (await this.containsSecretInSchemaPayload({ name, definition: s.proposal })) throw Error('secret_in_message')
+    return this.suggestions.apply(projectId, id, { name, attempt: s.attempt })
   }
 
   private containsSensitiveSync(text: string): boolean {
@@ -1762,6 +1858,28 @@ export class Workspace {
       }
       case 'clearProjectChat':
         return this.chat.clear(z.strictObject({ projectId: uuid }).parse(params).projectId)
+      case 'listSchemaSuggestions': {
+        const { projectId } = z.strictObject({ projectId: uuid }).parse(params)
+        this.assertProject(projectId)
+        return this.suggestions.list(projectId)
+      }
+      case 'createSchemaSuggestion':
+        return this.startSuggestion(createSuggestionParams.parse(params))
+      case 'retrySchemaSuggestion':
+        return this.startSuggestion(retrySuggestionParams.parse(params))
+      case 'applySchemaSuggestion': {
+        const { projectId, batchSchemaSuggestionId } = suggestionRef.parse(params)
+        return this.applySuggestion(projectId, batchSchemaSuggestionId)
+      }
+      case 'stopSchemaSuggestion': {
+        const { projectId, batchSchemaSuggestionId: id } = suggestionRef.parse(params)
+        const s = this.suggestions.get(projectId, id)
+        if (s.executionStatus !== 'RUNNING') return s
+        this.suggestions.fail(s, 'cancelled')
+        const operationId = this.suggestionOperations.get(id)
+        if (operationId) this.activeOps.get(operationId)?.abort()
+        return this.suggestions.get(projectId, id)
+      }
       case 'generateSchema': {
         const p = generateSchemaParams.parse(params)
         this.assertProject(p.projectId)
@@ -2193,6 +2311,39 @@ export class Workspace {
             signal,
           )
         })
+      }
+      case 'getCurrentProjectSpreadsheet': {
+        const { projectId } = z.strictObject({ projectId: uuid }).parse(params)
+        return currentSpreadsheet(this.q, projectId)
+      }
+      case 'uploadProjectSpreadsheet': {
+        const p = uploadSpreadsheetParams.parse(params)
+        checkedSpreadsheet(this.q, p)
+        const sheet = prepareSpreadsheet(p)
+        return (async () => {
+          if (await this.containsSensitiveInAsync(sheet.screen)) throw Error('secret_in_message')
+          // Recheck the version inside the write after a possible keychain wait.
+          return appendSpreadsheet(this.q, p, sheet)
+        })()
+      }
+      case 'createSpreadsheetBatchSchemaSuggestion': {
+        const p = spreadsheetSuggestionParams.parse(params)
+        const current = checkedSpreadsheet(this.q, p)!
+        const built = spreadsheetProposal(current, p.separator)
+        const name = this.suggestions.templateName({
+          projectContextId: p.projectId, projectSpreadsheetVersionId: p.versionId, sources: [],
+        })
+        return (async () => {
+          const screen = [current.originalFilename, name, ...Object.keys(built.columnFieldMapping)]
+          if (p.separator) screen.push(p.separator)
+          this.collectSchemaDefinitionStrings(built.proposal, screen)
+          if (await this.containsSensitiveInAsync(screen)) throw Error('secret_in_message')
+          return this.q.write(() => {
+            checkedSpreadsheet(this.q, p)
+            const suggestion = this.suggestions.fromSpreadsheet({ ...p, ...built })
+            return this.suggestions.apply(p.projectId, suggestion.batchSchemaSuggestionId, { name, attempt: suggestion.attempt })
+          })
+        })()
       }
       case 'previewSchemaImport': {
         const p = previewSchemaImportParams.parse(params)
@@ -2737,14 +2888,16 @@ export class Workspace {
       }
       case 'deleteProject': {
         const projectId = byId.parse(params).id
-        if (engine.isProjectActive(projectId)) throw Error('project_busy')
+        if (engine.isProjectActive(projectId) || this.suggestions.busy(projectId)) throw Error('project_busy')
         const deleted = library.delete(projectId)
         engine.pruneAdmissionPins()
         return deleted
       }
       case 'deleteSourceDocument': {
         const p = sourceDocumentRefParams.parse(params)
-        if (engine.isDocumentActive(p.sourceDocumentId)) throw Error('document_busy')
+        if (engine.isDocumentActive(p.sourceDocumentId) || this.suggestions.busy(p.projectId, p.sourceDocumentId)) {
+          throw Error('document_busy')
+        }
         library.deleteSourceDocument(p.projectId, p.sourceDocumentId)
         engine.pruneAdmissionPins()
         return null
