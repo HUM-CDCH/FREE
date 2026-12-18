@@ -96,6 +96,7 @@ test('openBatchExtraction enforces trial/selection/consent/busy limits, replays 
   let workerRunning = false
   let blockWorker = true
   let nextTitle = 'Atlante'
+  let duringSecond: unknown
 
   const ctx = await setupWorkspace(t, {
     runJob: async (job, q) => {
@@ -106,6 +107,9 @@ test('openBatchExtraction enforces trial/selection/consent/busy limits, replays 
         })
       }
       const isSecond = job.inputs.sourceName === 'Doc2.pdf'
+      if (isSecond && !duringSecond) {
+        duringSecond = await ctx.call('listProjectExtractions', { projectId: job.inputs.projectId })
+      }
       const vals = isSecond
         ? [makeValue('v-absent', job.inputs.selectionId, job.inputs.schemaRevisionId, null, 'absent')]
         : [makeValue('v-title', job.inputs.selectionId, job.inputs.schemaRevisionId, nextTitle, 'saved')]
@@ -114,6 +118,7 @@ test('openBatchExtraction enforces trial/selection/consent/busy limits, replays 
         1,
         {
           answers: {},
+          workerMs: isSecond ? 24000 : 12000,
           snapshot: {
             records: [{ title: isSecond ? null : nextTitle }],
             values: vals,
@@ -299,6 +304,24 @@ test('openBatchExtraction enforces trial/selection/consent/busy limits, replays 
   blockWorker = false
   releaseWorker?.()
   await ctx.engine.idle()
+
+  const progress = projectExtractionsResponseSchema.parse(duringSecond).batchExtractions[0]!.estimate!
+  assert.equal(progress.basis, 'progress')
+  assert.ok(progress.remainingMs! > 0 && progress.remainingMs! <= 12000)
+  const estimate = (strategy: 'ARTICLE' | 'CATALOG') => ctx.call('estimateBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: rev.schemaRevisionId,
+    sourceDocumentIds: [s3.documentId],
+    strategy,
+  })
+  const calibrated = batchExtractionEstimateResponseSchema.parse(await estimate('ARTICLE'))
+  assert.equal(calibrated.available, true)
+  assert.equal(calibrated.calibrationSource, 'project')
+  assert.equal(calibrated.estimatedMs, 18000)
+  assert.equal(calibrated.sampleCount, 2)
+  assert.deepEqual(calibrated.perDocumentMs, { [s3.documentId]: 18000 })
+  assert.equal(calibrated.estimatedQueueWaitMs, null)
+  assert.equal(batchExtractionEstimateResponseSchema.parse(await estimate('CATALOG')).available, false)
 
   // Finalize member 1 so review counts & currentReview are populated.
   const member1Id = opened.batchExtraction.members[0]!.extractionId

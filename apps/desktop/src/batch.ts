@@ -126,6 +126,9 @@ type MemberQueryRow = {
   state: string
   intent: string
   version: number
+  pageCount: number
+  workerMs: number | null
+  epoch: number
 }
 
 type PartCounts = {
@@ -138,6 +141,12 @@ type FinalizedCut = {
   feedbackVersion: number
   createdAt: string
   schemaRevisionId: string
+}
+
+function median(values: number[]) {
+  const sorted = values.sort((a, b) => a - b)
+  const middle = Math.floor(sorted.length / 2)
+  return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2
 }
 
 function batchExecutionStatus(members: readonly BatchExtractionMember[]): BatchExtraction['executionStatus'] {
@@ -281,9 +290,12 @@ export class BatchStore {
     const memberRows = this.q.db
       .prepare(
         `SELECT m.batchId, m.ordinal, m.extractionId, m.sourceDocumentId, m.sourceRevisionId,
-          j.state, j.intent, j.version
+          j.state, j.intent, j.version, j.epoch, d.pageCount,
+          json_extract(c.header, '$.workerMs') AS workerMs
         FROM batch_extraction_member m
         JOIN job j ON j.id=m.extractionId
+        JOIN document d ON d.id=m.sourceDocumentId
+        LEFT JOIN checkpoint c ON c.job=j.id AND c.version=j.version
         WHERE m.batchId IN (${placeholders})
         ORDER BY m.batchId, m.ordinal ASC`,
       )
@@ -333,7 +345,23 @@ export class BatchStore {
           currentReview,
         }
       })
+      // Desktop runs one job at a time. Only extrapolate while this batch owns
+      // the worker and its completed members yielded uninterrupted timing samples.
+      const current = rawMembers.find(m => m.state === 'running' && m.intent === 'RUN' && m.epoch === 1)
+      const elapsed = current && this.q.runningMs(current.extractionId)
+      const samples = rawMembers.filter(m => m.state === 'complete' && m.workerMs && m.workerMs > 0 && m.pageCount > 0)
+      const pending = rawMembers.filter(m => m.intent === 'RUN' && (m.state === 'queued' || m.state === 'running'))
+      let estimate: BatchExtraction['estimate']
+      if (current && elapsed !== undefined && samples.length && pending.every(m => m.pageCount > 0 && m.epoch <= 1)) {
+        const rate = median(samples.map(m => m.workerMs! / m.pageCount))
+        const remainingMs = Math.round(pending.reduce((sum, m) =>
+          sum + Math.max(0, rate * m.pageCount - (m === current ? elapsed : 0)), 0))
+        estimate = {
+          remainingMs, estimatedTotalMs: null, basis: 'progress', computedAt: new Date().toISOString(), queueAheadCount: 0,
+        }
+      }
       return {
+        ...(estimate && { estimate }),
         batchExtractionId: row.id,
         projectContextId: row.projectId,
         schemaRevisionId: row.schemaRevisionId,
@@ -858,6 +886,8 @@ export class BatchStore {
     projectId: string
     schemaRevisionId: string
     sourceDocumentIds: readonly string[]
+    strategy?: 'ARTICLE' | 'CATALOG'
+    target?: Target
   }): BatchExtractionEstimateResponse {
     this.assertProject(input.projectId)
     if (
@@ -881,6 +911,37 @@ export class BatchStore {
       throw Error('invalid_batch_selection')
     }
     const totalPages = docs.reduce((sum, d) => sum + Math.max(0, Number(d.pageCount ?? 0)), 0)
+    // A project estimate never borrows timings from another template revision,
+    // strategy or Fields destination. Older checkpoints simply lack a sample.
+    if (input.strategy && input.target && docs.every(d => Number(d.pageCount) > 0)) {
+      const samples = this.q.db.prepare(`
+        SELECT json_extract(c.header,'$.workerMs') AS ms, d.pageCount AS pages
+        FROM job j
+        JOIN checkpoint c ON c.job=j.id AND c.version=j.version
+        JOIN selection s ON s.job=j.id AND s.id=j.selection
+        JOIN source_revision r ON r.id=j.source
+        JOIN document d ON d.id=r.documentId
+        WHERE j.project=? AND j.state='complete' AND j.epoch=1 AND d.pageCount>0
+          AND json_extract(s.inputs,'$.schemaRevisionId')=?
+          AND json_extract(s.inputs,'$.strategy')=?
+          AND json_extract(s.inputs,'$.target.id')=?
+          AND json_extract(s.inputs,'$.target.provider')=?
+          AND json_extract(s.inputs,'$.target.model')=?
+          AND json_extract(s.inputs,'$.target.baseUrl')=?
+          AND json_extract(c.header,'$.workerMs')>0
+        ORDER BY c.rowid DESC LIMIT 50`)
+        .all(input.projectId, input.schemaRevisionId, input.strategy, input.target.id,
+          input.target.provider, input.target.model, input.target.baseUrl)
+      if (samples.length) {
+        const rate = median(samples.map(row => Number(row.ms) / Number(row.pages)))
+        const perDocumentMs = Object.fromEntries(docs.map(d => [String(d.id), Math.round(Number(d.pageCount) * rate)]))
+        return batchExtractionEstimateResponseSchema.parse({
+          available: true, estimatedMs: Object.values(perDocumentMs).reduce((sum, ms) => sum + ms, 0),
+          estimatedQueueWaitMs: null, perDocumentMs, calibrationSource: 'project',
+          sampleCount: samples.length, documentCount: docs.length, totalPages,
+        })
+      }
+    }
     return batchExtractionEstimateResponseSchema.parse({
       available: false,
       estimatedMs: null,

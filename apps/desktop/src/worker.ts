@@ -398,7 +398,8 @@ export function start(q: Queue, job: Job, source: Source, authorize: (role?: 'fi
             for (const key of truncated) delete answers[key]
           }
         }
-        const packet = { snapshot, answers }
+        const elapsed = complete && job.epoch === 1 && job.version === 0 ? q.runningMs(id) : undefined
+        const packet: Packet = { snapshot, answers, ...(elapsed !== undefined && { workerMs: Math.max(1, Math.round(elapsed)) }) }
         validate(cursor, packet)
         const ack = save(() => q.publish(cursor, ++sequence, packet, complete, [...answered.values()]))
         cursor = { ...cursor, version: ack.version }

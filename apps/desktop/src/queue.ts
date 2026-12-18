@@ -79,6 +79,8 @@ export type StoredAnswer = {
   }
 }
 export type Packet = {
+  // Elapsed worker time for an uninterrupted first attempt, never queue or pause time.
+  workerMs?: number
   snapshot: {
     values: Value[]
     records: unknown[]
@@ -281,6 +283,7 @@ function checkRetained(value: Value, old: Value | undefined, previous: Packet['s
 
 export class Queue {
   readonly db: DatabaseSync
+  private activeClaim?: { id: string; at: number }
   private readonly hook?: Hook
   #previous?: { id: string; version: number; stamp: unknown; parts: Map<string, Part> }
 
@@ -386,11 +389,16 @@ export class Queue {
     }))
   }
 
+  runningMs(id: string): number | undefined {
+    if (this.activeClaim?.id === id) return performance.now() - this.activeClaim.at
+  }
+
   claim(): Job | undefined {
     return this.write(() => {
       const next = this.db.prepare(`UPDATE job SET epoch=epoch+1,attempt=?,state='running'
         WHERE id=(SELECT id FROM job WHERE state='queued' AND intent='RUN' ORDER BY priority,rowid LIMIT 1)
         AND state='queued' AND intent='RUN' RETURNING id`).get(randomUUID())
+      if (next) this.activeClaim = { id: String(next.id), at: performance.now() }
       return next && this.get(String(next.id))
     })
   }

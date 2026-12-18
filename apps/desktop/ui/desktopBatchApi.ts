@@ -498,7 +498,7 @@ export function createDesktopBatchApi(
 
     capabilities: {
       schemaSuggestions: false,
-      liveEstimate: false,
+      liveEstimate: true,
       batchCompareProjection: true,
       ...(options?.confirmBatchAction
         ? {

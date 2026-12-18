@@ -1641,7 +1641,7 @@ export class Workspace {
       }
       case 'estimateBatchExtraction': {
         const p = estimateBatchExtractionParams.parse(params)
-        return this.batches.estimateBatchExtraction(p)
+        return this.batches.estimateBatchExtraction({ ...p, target: this.connections.effective('extract') })
       }
       case 'compareBatchExtractions': {
         const p = compareBatchExtractionsParams.parse(params)
