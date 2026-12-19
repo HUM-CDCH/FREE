@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from kei_exp.kie.extract.contexts import Context, scalar_key
 from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.schema import Schema, describe
-from kei_exp.kie.extract.stages import contains, leaves
+from kei_exp.kie.extract.stages import _text, leaves, normal, normalized_occurrences
 
 # 2: the relevance query holds the claim's enclosing object's other values.
 VERSION = 2
@@ -85,8 +85,21 @@ def _terms(text: str) -> list[str]:
     return re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text).casefold())
 
 
+def _unit_corpus(contexts: Sequence[Context]):
+    """Prepare the shared BM25 statistics and whole-token search text for one routing pass."""
+    texts, counts = [], []
+    for context in contexts:
+        text = "\n".join(p.text for p in context.passages)
+        counts.append(Counter(_terms(text)))
+        texts.append(normal(text))
+    lengths = [sum(count.values()) for count in counts]
+    average = sum(lengths) / max(1, len(lengths)) or 1
+    frequency = Counter(term for count in counts for term in count)
+    return texts, counts, lengths, average, frequency
+
+
 def rank_units(contexts: Sequence[Context], value_contexts: Sequence[Context], origin: dict,
-               value, description: str) -> dict:
+               value, description: str, *, corpus=None) -> dict:
     """Prefer owning origin units, then exact value matches and BM25 field/value relevance.
 
     No top-k exclusion: all remaining units stay in the deterministic order. There
@@ -96,16 +109,13 @@ def rank_units(contexts: Sequence[Context], value_contexts: Sequence[Context], o
     source_ids = {p.id for item in origin["sources"] for p in value_contexts[item["unit"]].primary}
     preferred = {index for index, context in enumerate(contexts)
                  if source_ids & {p.id for p in context.primary}}
-    texts = ["\n".join(p.text for p in context.passages) for context in contexts]
-    counts = [Counter(_terms(text)) for text in texts]
-    lengths = [sum(count.values()) for count in counts]
-    average = sum(lengths) / max(1, len(lengths)) or 1
-    frequency = Counter(term for count in counts for term in count)
+    texts, counts, lengths, average, frequency = corpus if corpus is not None else _unit_corpus(contexts)
     query = set(_terms(description + " " + str(value)))
     scores = [sum(math.log(1 + (len(counts) - frequency[term] + 0.5) / (frequency[term] + 0.5))
                   * (count[term] * 2.2) / (count[term] + 1.2 * (0.25 + 0.75 * lengths[index] / average))
                   for term in sorted(query & count.keys())) for index, count in enumerate(counts)]
-    matches = [contains(text, value) for text in texts]
+    needle = normal(_text(value))
+    matches = [normalized_occurrences(text, needle) > 0 for text in texts]
     order = sorted(range(len(contexts)), key=lambda index:
                    (index not in preferred, not matches[index], -scores[index], index))
     return {"order": order, "origin_units": sorted(preferred),
@@ -140,6 +150,7 @@ def verify_routed(contexts: Sequence[Context], fields: dict, schema: Schema, cha
     """
     by_path = {tuple(item["path"]): item for item in origins}
     routes = {}
+    corpus = None
     for path, value in leaves(fields):
         full_path = ("records", record, *path)
         if full_path not in skip_paths:
@@ -151,12 +162,16 @@ def verify_routed(contexts: Sequence[Context], fields: dict, schema: Schema, cha
             others = " ".join(str(other) for key, other in parent.items() if key != path[-1]
                               and isinstance(other, (str, int, float)) and not isinstance(other, bool)
                               ) if isinstance(parent, dict) else ""
+            # Fully supported or excluded records never need the source index.
+            if corpus is None:
+                corpus = _unit_corpus(contexts)
             ranked = rank_units(contexts, value_contexts, by_path[path], value,
-                                f"{describe(schema.record_nodes, path)} {others}")
+                                f"{describe(schema.record_nodes, path)} {others}", corpus=corpus)
             # A completed NONE from the same first window and attribution has already checked this unit.
             attempted = [0] if full_path in checked_first else []
             routes[full_path] = {"path": list(full_path), **ranked, "attempted": attempted, "refused": [],
                                  "remaining": [unit for unit in ranked["order"] if unit not in attempted], "supported": False}
+    del corpus  # Release the source text and term counts before model calls.
     all_paths = {("records", record, *path) for path, _ in leaves(fields)}
     links, calls, issues = [], [], []
     units = list(contexts)

@@ -3,6 +3,7 @@ from dataclasses import replace
 
 import pytest
 
+from kei_exp.kie.extract import routing
 from kei_exp.kie.extract.contexts import Context
 from kei_exp.kie.extract.grounding import spans
 from kei_exp.kie.extract.routing import rank_units, value_origins, verify_routed
@@ -33,6 +34,38 @@ def test_origin_and_lexical_order_retain_every_unit_including_normalized_late_su
     ranked = rank_units(contexts, [contexts[0]], origins[1], fields["year"], "year")
     assert ranked["order"] == [0, 1, 2]
     assert ranked["origin_units"] == [0] and ranked["value_match_units"] == [1]
+
+
+def test_routing_prepares_each_unit_once_only_for_eligible_claims(monkeypatch):
+    source = passages(["Strassex 11827", "Straße １８２７", "STRASSE 1827"])
+    contexts = [Context((p,)) for p in source]
+    fields = {"site": "STRASSE", "year": 1827.0}
+    origins = value_origins([fields], fields)
+    texts = []
+    terms = routing._terms
+
+    def counted(text):
+        texts.append(text)
+        return terms(text)
+
+    def verify(units, skip=frozenset()):
+        return verify_routed(units, fields, SCHEMA, None, origins=origins, value_contexts=[units[0]],
+                             record=0, skip_paths=skip, verifier=lambda *a, **kw: ([], [], []))[3]
+
+    monkeypatch.setattr(routing, "_terms", counted)
+    assert verify(contexts, frozenset(("records", 0, name) for name in fields)) == []
+    assert not texts
+    site, year = verify(contexts)
+    assert all(texts.count(p.text) == 1 for p in source)
+    for route in (site, year):
+        # Origin wins even without a match. Both equal scores retain source order.
+        assert route["origin_units"] == [0] and route["value_match_units"] == [1, 2]
+        assert route["lexical_scores"] == [0, 0.94000726, 0.94000726]
+        assert route["order"] == route["attempted"] == [0, 1, 2]
+
+    # The same segment IDs can carry a different masked source on the next pass.
+    contexts[1] = Context((replace(source[1], text="      "),))
+    assert [route["value_match_units"] for route in verify(contexts)] == [[2], [2]]
 
 
 def test_routing_batches_shared_candidates_and_finds_support_in_exhaustive_fallback():

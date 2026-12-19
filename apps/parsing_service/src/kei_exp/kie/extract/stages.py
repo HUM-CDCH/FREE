@@ -213,6 +213,11 @@ def contains(haystack: str, value: Any) -> bool:
 def occurrences(haystack: str, value: Any) -> int:
     """How many times `value` occurs in `haystack` as a bounded token, as `contains` finds it."""
     needle, hay = normal(_text(value)), normal(haystack)
+    return normalized_occurrences(hay, needle)
+
+
+def normalized_occurrences(hay: str, needle: str) -> int:
+    """Count bounded tokens when both arguments have already passed through normal()."""
     if not needle:
         return 0
     found = 0
