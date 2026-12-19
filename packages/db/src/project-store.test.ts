@@ -2041,6 +2041,16 @@ describe('ResearcherProjectStore Schema Revisions', () => {
       await store.getSchemaRevision(OTHER_PROJECT, SCHEMA, REVISION_1),
       null,
     )
+    const rev2Id = '51000000-0000-4000-8004-000000000002'
+    const bulk = await store.getSchemaRevisionsByIds(PROJECT, [REVISION_1, rev2Id])
+    assert.deepEqual(
+      bulk.map((r) => r.schemaRevisionId).sort(),
+      [REVISION_1, rev2Id].sort(),
+    )
+    assert.deepEqual(
+      await store.getSchemaRevisionsByIds(OTHER_PROJECT, [REVISION_1]),
+      [],
+    )
   })
 })
 

@@ -12,6 +12,9 @@ import {
 } from 'extraction'
 import { createDurableRepository, type DurablePage } from 'extraction/durable'
 import { batchCompareProjections, comparisonExtractionIds } from '../shared/batchCompareProjections.js'
+import { collectBatchReferencedRevisions } from '../shared/batchComparison.js'
+import type { SchemaDefinitionLike } from '../shared/extractionResultDiff.js'
+import type { SchemaRevision } from '../shared/schemaRevision.contract.js'
 import {
   batchExtractionEstimateRequestSchema,
   batchExtractionEstimateResponseSchema,
@@ -61,6 +64,9 @@ export type BatchExtractionsDependencies = Readonly<{
   ) => Promise<BatchEstimateTargets | null>
   selectionExists?: (projectContextId: string, selectionId: string) => Promise<boolean>
   readComparePages?: (extractionIds: readonly string[]) => Promise<ReadonlyMap<string, DurablePage>>
+  readSelectionSchemaTrees?: (
+    selectionIds: readonly string[],
+  ) => Promise<ReadonlyMap<string, SchemaDefinitionLike>>
 }>
 
 function batchDto(
@@ -138,6 +144,12 @@ export function createResearcherApiHandlers(
     dependencies.readComparePages ??
     ((extractionIds: readonly string[]) =>
       createDurableRepository(store.researcherAccountId).comparePages(extractionIds))
+  const readSelectionSchemaTrees =
+    dependencies.readSelectionSchemaTrees ??
+    (dependencies.readComparePages
+      ? undefined
+      : (selectionIds: readonly string[]) =>
+          createDurableRepository(store.researcherAccountId).selectionSchemaTrees(selectionIds))
 
   const open = async (request: Request) => {
     const parsed = batchExtractionRequestSchema.safeParse(
@@ -434,51 +446,83 @@ export function createResearcherApiHandlers(
     const target = batchDto(targetSnapshot)
     const extractionIds = comparisonExtractionIds(baseline, target)
 
-    const [pagesMap, baselineSchemaRecord, targetSchemaRecord, projectWithDocs] = await Promise.all([
+    const [pagesMap, projectWithDocs] = await Promise.all([
       readComparePages(extractionIds).catch((cause) => {
         throw persistenceUnavailable(cause)
       }),
-      store
-        .getSchemaRevision(
-          projectContextId,
-          baselineSnapshot.extractionSchemaId,
-          baselineSnapshot.schemaRevisionId,
-        )
-        .catch((cause) => {
-          throw persistenceUnavailable(cause)
-        }),
-      baselineSnapshot.schemaRevisionId === targetSnapshot.schemaRevisionId
-        ? Promise.resolve(null)
-        : store
-            .getSchemaRevision(
-              projectContextId,
-              targetSnapshot.extractionSchemaId,
-              targetSnapshot.schemaRevisionId,
-            )
-            .catch((cause) => {
-              throw persistenceUnavailable(cause)
-            }),
       store.getProjectContextWithDocuments(projectContextId).catch((cause) => {
         throw persistenceUnavailable(cause)
       }),
     ])
 
-    const resolvedTargetSchemaRecord =
-      baselineSnapshot.schemaRevisionId === targetSnapshot.schemaRevisionId
-        ? baselineSchemaRecord
-        : targetSchemaRecord
-    const baselineSchema = baselineSchemaRecord
-      ? schemaRevisionSchema.parse(revisionDto(baselineSchemaRecord))
-      : null
-    const targetSchema = resolvedTargetSchemaRecord
-      ? schemaRevisionSchema.parse(revisionDto(resolvedTargetSchemaRecord))
-      : null
+    const { revisionIds, selectionIdsByRevisionId } = collectBatchReferencedRevisions({
+      baseline,
+      target,
+      pagesMap,
+    })
+
+    const revisionsById = new Map<string, SchemaRevision>()
+    if (typeof store.getSchemaRevisionsByIds === 'function') {
+      const records = await store
+        .getSchemaRevisionsByIds(projectContextId, revisionIds)
+        .catch((cause) => {
+          throw persistenceUnavailable(cause)
+        })
+      for (const record of records) {
+        const parsed = schemaRevisionSchema.parse(revisionDto(record))
+        revisionsById.set(parsed.schemaRevisionId, parsed)
+      }
+    } else {
+      // Fallback for test doubles that only implement single-revision lookup.
+      const pinPairs: Array<[string, string]> = [
+        [baselineSnapshot.extractionSchemaId, baselineSnapshot.schemaRevisionId],
+      ]
+      if (targetSnapshot.schemaRevisionId !== baselineSnapshot.schemaRevisionId) {
+        pinPairs.push([targetSnapshot.extractionSchemaId, targetSnapshot.schemaRevisionId])
+      }
+      const loaded = await Promise.all(
+        pinPairs.map(([schemaId, revId]) =>
+          store.getSchemaRevision(projectContextId, schemaId, revId).catch((cause) => {
+            throw persistenceUnavailable(cause)
+          }),
+        ),
+      )
+      for (const record of loaded) {
+        if (record) {
+          const parsed = schemaRevisionSchema.parse(revisionDto(record))
+          revisionsById.set(parsed.schemaRevisionId, parsed)
+        }
+      }
+    }
+
+    const unresolvedSelectionIds: string[] = []
+    for (const [revId, selIds] of selectionIdsByRevisionId) {
+      if (!revisionsById.has(revId)) {
+        for (const selId of selIds) unresolvedSelectionIds.push(selId)
+      }
+    }
+    const fallbackSchemaTreesBySelectionId =
+      unresolvedSelectionIds.length > 0 && readSelectionSchemaTrees
+        ? await readSelectionSchemaTrees(unresolvedSelectionIds).catch(() => new Map<string, SchemaDefinitionLike>())
+        : null
+
+    const baselineSchema = revisionsById.get(baselineSnapshot.schemaRevisionId) ?? null
+    const targetSchema = revisionsById.get(targetSnapshot.schemaRevisionId) ?? null
 
     const docNames = new Map(
       (projectWithDocs?.sourceDocuments ?? []).map((doc) => [doc.sourceDocumentId, doc.name]),
     )
     return json(
-      batchCompareProjections({ baseline, target, pagesMap, baselineSchema, targetSchema, docNames }),
+      batchCompareProjections({
+        baseline,
+        target,
+        pagesMap,
+        baselineSchema,
+        targetSchema,
+        revisionsById,
+        fallbackSchemaTreesBySelectionId,
+        docNames,
+      }),
       { headers: noStore },
     )
   }

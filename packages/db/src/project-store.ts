@@ -1115,6 +1115,11 @@ export type ResearcherProjectStore = {
     extractionSchemaId: string,
     schemaRevisionId: string,
   ): Promise<SchemaRevisionRecord | null>
+  /** Bulk read of schema revisions referenced by a project (across any extractionSchemaId in that project). */
+  getSchemaRevisionsByIds(
+    projectContextId: string,
+    schemaRevisionIds: readonly string[],
+  ): Promise<SchemaRevisionRecord[]>
   /** Appends a new version to the project's one shared spreadsheet slot — never replaces a prior version
    *  (mirrors `appendSchemaRevision`). Null when the account does not own the Project Context. */
   appendProjectSpreadsheetVersion(
@@ -2862,6 +2867,32 @@ export function createResearcherProjectStore(
         ...revisionFields,
       ).first({ id: schemaRevisionId, extractionSchemaId })
       return row ? schemaRevision(row as StoredSchemaRevision) : null
+    },
+    async getSchemaRevisionsByIds(projectContextId, schemaRevisionIds) {
+      const uniqueIds = [...new Set(schemaRevisionIds.filter(Boolean))]
+      if (uniqueIds.length === 0) return []
+      if (
+        !(await ownsProjectContext(
+          database.orm,
+          researcherAccountId,
+          projectContextId,
+        ))
+      )
+        return []
+      const projectSchemas = await database.orm.public.ExtractionSchema.where({
+        projectContextId,
+      })
+        .select('id')
+        .all()
+      if (projectSchemas.length === 0) return []
+      const schemaIds = projectSchemas.map((s) => s.id)
+      const rows = await database.orm.public.SchemaRevision.where((row) =>
+        row.id.in(uniqueIds),
+      )
+        .where((row) => row.extractionSchemaId.in(schemaIds))
+        .select(...revisionFields)
+        .all()
+      return rows.map((row) => schemaRevision(row as StoredSchemaRevision))
     },
     async deleteExtractionSchema(projectContextId, extractionSchemaId, force) {
       return database.transaction(async (transaction) => {

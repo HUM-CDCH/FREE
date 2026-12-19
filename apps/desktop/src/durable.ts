@@ -517,9 +517,15 @@ export class DurableStore {
       this.q.restoredCleanFloor(id),
     )
     const requiresCleanRestart = head.version > 0 && cleanFloor >= head.version
+    const srcDocRow = this.q.db
+      .prepare('SELECT documentId FROM source_revision WHERE id=?')
+      .get(head.inputs.sourceRevisionId) as { documentId?: string } | undefined
+    const sourceDocumentId =
+      typeof srcDocRow?.documentId === 'string' && srcDocRow.documentId ? srcDocRow.documentId : undefined
     return {
       protocol: 1 as const,
       projectId: head.inputs.projectId,
+      ...(sourceDocumentId ? { sourceDocumentId } : {}),
       extractionId: id,
       strategy: head.inputs.strategy as 'ARTICLE' | 'CATALOG',
       status,
@@ -633,8 +639,10 @@ export class DurableStore {
 
     const selected = input.valueId ? projected.filter(v => v.id === input.valueId) : projected
     let schemaRevisionId = head.inputs.schemaRevisionId
+    let selectionId = head.inputs.selectionId
     if (snapshotVersion > 0) {
       const selId = this.q.selectionAt(id, snapshotVersion)
+      selectionId = selId
       const sel = this.q.selection(id, selId)
       if (sel) schemaRevisionId = sel.inputs.schemaRevisionId
     }
@@ -649,6 +657,7 @@ export class DurableStore {
       reviewCounts,
       status: durableStatusOf(head),
       coverage,
+      selectionId,
       schemaRevisionId,
       schemaRevisions: this.resultSchemaRevisions(id, head.inputs.projectId),
       total: selected.length,

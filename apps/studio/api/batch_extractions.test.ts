@@ -2818,6 +2818,7 @@ describe('/api/batch-extractions/compare projection', () => {
     name: string,
     modelValue: unknown,
     editedValue?: unknown,
+    schemaRevisionId = '',
   ) {
     return {
       id: `v-${fieldId}`,
@@ -2825,7 +2826,7 @@ describe('/api/batch-extractions/compare projection', () => {
       fieldId,
       path: ['document', name],
       selectionId: '51000000-0000-4000-8005-000000000001',
-      schemaRevisionId: REV_2,
+      schemaRevisionId,
       node:
         name === 'references'
           ? { id: fieldId, name, type: 'array', itemType: 'string' }
@@ -2865,6 +2866,10 @@ describe('/api/batch-extractions/compare projection', () => {
   }
 
   function makeComparePage(extractionId: string, schemaRevisionId: string, values: unknown[], feedbackVersion = 0) {
+    const stamped = values.map((raw) => {
+      const v = raw as { schemaRevisionId?: string }
+      return v.schemaRevisionId ? v : { ...v, schemaRevisionId }
+    })
     return {
       extractionId,
       snapshotVersion: 1,
@@ -2872,13 +2877,13 @@ describe('/api/batch-extractions/compare projection', () => {
       feedbackVersion,
       finalization: null,
       review: null,
-      reviewCounts: { required: values.length, approved: 0, edited: 0, rejected: 0, toCheck: values.length },
+      reviewCounts: { required: stamped.length, approved: 0, edited: 0, rejected: 0, toCheck: stamped.length },
       status: 'COMPLETED' as const,
       coverage: null,
       schemaRevisionId,
       schemaRevisions: [],
-      total: values.length,
-      values,
+      total: stamped.length,
+      values: stamped,
       next: null,
     }
   }
@@ -3075,5 +3080,97 @@ describe('/api/batch-extractions/compare projection', () => {
       ),
     )
     expect(missing.status).toBe(404)
+  })
+
+  it('bulk-loads cross-schema producing revisions when mixed-revision members diverge from batch admission pins', async () => {
+    const OTHER_SCHEMA = '51000000-0000-4000-8002-000000000099'
+    const REV_CROSS = '51000000-0000-4000-8003-000000000099'
+    const FIELD_YEAR = '51000000-0000-4000-8010-000000000003'
+    const batch1 = makeBatchSnapshot(BATCH_1, REV_1, 1, 1, [1])
+    const batch2 = makeBatchSnapshot(BATCH_2, REV_1, 1, 2, [1])
+
+    const pages = new Map<string, DurablePage>([
+      [
+        extUuid(1, 1),
+        makeComparePage(extUuid(1, 1), REV_1, [
+          makeDurableValue(FIELD_AUTHOR, 'author', 'Catalogo', undefined, REV_1),
+          makeDurableValue(FIELD_YEAR, 'year', '1901', undefined, REV_1),
+        ]) as unknown as DurablePage,
+      ],
+      [
+        extUuid(2, 1),
+        makeComparePage(extUuid(2, 1), REV_CROSS, [
+          makeDurableValue(FIELD_AUTHOR, 'author', 'Catalogo', undefined, REV_1),
+          makeDurableValue(FIELD_YEAR, 'year', '1901', undefined, REV_CROSS),
+        ]) as unknown as DurablePage,
+      ],
+    ])
+
+    const rev1Record = {
+      ...makeSchemaRecord(REV_1, 1, false),
+      recordScope: 'document' as const,
+      schemaTree: {
+        recordDescription: 'Pamphlet',
+        schemaNodes: [
+          { id: FIELD_AUTHOR, name: 'author', type: 'string', description: 'Author v1' },
+          { id: FIELD_YEAR, name: 'year', type: 'string', description: 'Year v1' },
+        ],
+      },
+    }
+    const revCrossRecord = {
+      ...rev1Record,
+      schemaRevisionId: REV_CROSS,
+      extractionSchemaId: OTHER_SCHEMA,
+      revisionNumber: 2,
+      schemaTree: {
+        recordDescription: 'Pamphlet',
+        schemaNodes: [
+          { id: FIELD_AUTHOR, name: 'author', type: 'string', description: 'Author v1' },
+          { id: FIELD_YEAR, name: 'year', type: 'string', description: 'Year v2 (cross-schema)' },
+        ],
+      },
+    }
+
+    const getSchemaRevisionsByIds = vi.fn(async (_proj: string, ids: readonly string[]) =>
+      [rev1Record, revCrossRecord].filter((r) => ids.includes(r.schemaRevisionId)),
+    )
+    const store = {
+      researcherAccountId: ACCOUNT,
+      getSchemaRevisionsByIds,
+      getSchemaRevision: vi.fn(),
+      getProjectContextWithDocuments: vi.fn(async () => ({
+        projectContext: { projectContextId: PROJECT, name: 'Test Project', createdAt: new Date() },
+        sourceDocuments: [{ sourceDocumentId: docUuid(1), name: 'Doc 1.pdf', createdAt: new Date() }],
+      })),
+    } as unknown as ResearcherProjectStore
+
+    const module = extractionModule({
+      readBatch: vi.fn(async ({ batchExtractionId }: { batchExtractionId: string }) =>
+        batchExtractionId === BATCH_1 ? batch1 : batch2,
+      ),
+    })
+    runtime.createResearcherExtractions.mockReturnValue(module)
+
+    const handlers = createResearcherApiHandlers(store, {
+      readComparePages: vi.fn(async () => pages),
+    })
+    const response = await handlers.GET(
+      new Request(
+        `http://test/api/batch-extractions/compare?projectContextId=${PROJECT}&baselineBatchId=${BATCH_1}&targetBatchId=${BATCH_2}`,
+      ),
+    )
+    expect(response.status).toBe(200)
+    expect(getSchemaRevisionsByIds).toHaveBeenCalledTimes(1)
+    expect(getSchemaRevisionsByIds.mock.calls[0]![1]).toEqual(expect.arrayContaining([REV_1, REV_CROSS]))
+
+    const { model } = batchCompareProjectionsResponseSchema.parse(await response.json())
+    expect(model.producingRevisions).toEqual({ baseline: [REV_1], target: [REV_1, REV_CROSS] })
+    const docRow = model.rows[0]!
+    expect(docRow.changedCount).toBe(0)
+    expect(docRow.definitionOnlyDiffCount).toBe(1)
+    expect(docRow.cells[FIELD_AUTHOR]?.fieldRelation).toBe('same-definition')
+    expect(docRow.cells[FIELD_YEAR]?.fieldRelation).toBe('different-definition')
+    expect(docRow.cells[FIELD_YEAR]?.targetRevisionIds).toEqual([REV_CROSS])
+    expect(model.revisions?.[REV_CROSS]?.extractionSchemaId).toBe(OTHER_SCHEMA)
   })
 })

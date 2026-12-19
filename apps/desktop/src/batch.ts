@@ -15,6 +15,8 @@ import {
 } from 'extraction-result-export'
 import type { BatchCompareProjectionsResponse } from '../../studio/shared/batchCompare.contract.ts'
 import { batchCompareProjections, comparisonExtractionIds } from '../../studio/shared/batchCompareProjections.ts'
+import { collectBatchReferencedRevisions } from '../../studio/shared/batchComparison.ts'
+import type { SchemaDefinitionLike } from '../../studio/shared/extractionResultDiff.ts'
 import {
   batchExtractionEstimateResponseSchema,
   batchExtractionOpenResponseSchema,
@@ -1027,26 +1029,68 @@ export class BatchStore {
       }
     }
 
-    let baselineSchema: SchemaRevision | null = null
-    try {
-      baselineSchema = toSchemaRevisionDto(this.definitions.getSchemaRevision(baseline.schemaRevisionId))
-    } catch {
-      baselineSchema = null
+    const { revisionIds, selectionIdsByRevisionId } = collectBatchReferencedRevisions({
+      baseline,
+      target,
+      pagesMap,
+    })
+
+    const revisionsById = new Map<string, SchemaRevision>()
+    for (const rev of this.definitions.getSchemaRevisionsByIds(input.projectId, revisionIds)) {
+      const dto = toSchemaRevisionDto(rev)
+      if (dto) revisionsById.set(dto.schemaRevisionId, dto)
     }
-    let targetSchema: SchemaRevision | null = baselineSchema
-    if (target.schemaRevisionId !== baseline.schemaRevisionId) {
-      try {
-        targetSchema = toSchemaRevisionDto(this.definitions.getSchemaRevision(target.schemaRevisionId))
-      } catch {
-        targetSchema = null
+
+    const fallbackSchemaTreesBySelectionId = new Map<string, SchemaDefinitionLike>()
+    const missingSelectionIds: string[] = []
+    for (const [revId, selIds] of selectionIdsByRevisionId) {
+      if (!revisionsById.has(revId)) {
+        for (const selId of selIds) missingSelectionIds.push(selId)
       }
     }
+    if (missingSelectionIds.length > 0) {
+      const uniqueSels = [...new Set(missingSelectionIds)]
+      const placeholders = uniqueSels.map(() => '?').join(',')
+      const rows = this.q.db
+        .prepare(
+          `SELECT s.id, s.inputs FROM selection s
+           JOIN job j ON j.id = s.job
+           WHERE j.project = ? AND s.id IN (${placeholders})`,
+        )
+        .all(input.projectId, ...uniqueSels)
+      for (const row of rows) {
+        try {
+          const parsedInputs = JSON.parse(String(row.inputs)) as Inputs
+          if (parsedInputs.schema !== undefined) {
+            fallbackSchemaTreesBySelectionId.set(
+              String(row.id),
+              parseSavedSchemaDefinition(parsedInputs.schema),
+            )
+          }
+        } catch {
+          // Skip unparseable fallback schema definition.
+        }
+      }
+    }
+
+    const baselineSchema = revisionsById.get(baseline.schemaRevisionId) ?? null
+    const targetSchema = revisionsById.get(target.schemaRevisionId) ?? null
 
     const docNames = new Map<string, string>()
     for (const row of this.q.db.prepare('SELECT id, name FROM document WHERE projectId=?').all(input.projectId)) {
       docNames.set(String(row.id), displayName(String(row.name)))
     }
-    return batchCompareProjections({ baseline, target, pagesMap, baselineSchema, targetSchema, docNames })
+    return batchCompareProjections({
+      baseline,
+      target,
+      pagesMap,
+      baselineSchema,
+      targetSchema,
+      revisionsById,
+      fallbackSchemaTreesBySelectionId:
+        fallbackSchemaTreesBySelectionId.size > 0 ? fallbackSchemaTreesBySelectionId : null,
+      docNames,
+    })
   }
 
   async exportBatch(input: {

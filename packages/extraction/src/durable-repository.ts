@@ -50,6 +50,16 @@ function executionDefinition(raw:unknown) {
   }
   return parseExtractionSchema(raw)
 }
+function savedSelectionDefinition(raw: unknown): ReturnType<typeof executionDefinition> & { recordScope: RecordScope | null } {
+  const def = executionDefinition(raw)
+  const rawScope =
+    raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>).recordScope
+      : undefined
+  const recordScope: RecordScope | null =
+    rawScope === 'document' || rawScope === 'records' ? rawScope : null
+  return { ...def, recordScope }
+}
 export const DURABLE_RECONCILE = 'reconcileDurableExtractions'
 export { DOCUMENT_HISTORY_LIMIT }
 
@@ -475,7 +485,9 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
       const latestFinalization = latestFinalizationRow
         ? { id: latestFinalizationRow.id, feedbackVersion: latestFinalizationRow.feedbackVersion }
         : null
-      return { protocol:1 as const, projectId:head.projectId, extractionId:id, strategy:head.strategy, status, controlVersion:head.controlVersion,
+      const sourceDocumentId =
+        ((await client.query<{ sourceDocumentId: string }>('SELECT "sourceDocumentId" FROM public.extraction WHERE id=$1', [id])).rows[0]?.sourceDocumentId) ?? undefined
+      return { protocol:1 as const, projectId:head.projectId, ...(sourceDocumentId ? { sourceDocumentId } : {}), extractionId:id, strategy:head.strategy, status, controlVersion:head.controlVersion,
         pendingResume:head.pendingResume, selection,pendingSelection, schemaRevisions:await resultSchemaRevisions(client,head),source:head.sourcePin,
         sourceRevisionId:head.sourceRevisionId,snapshotVersion:head.snapshotVersion,...await currentAssessment(client,id,head.snapshotVersion),feedbackVersion,latestFinalization,counts,failure,records,recordsFinal:plan!==undefined||(!listed&&records!==null&&completed),reading,
         attempt:attempt?{id:attempt.id,workflowId:attempt.workflowId}:null }
@@ -598,8 +610,9 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         const selected=input.valueId?projected.filter(value=>value.id===input.valueId):projected
         const schemaRevisionId: string = snapshot?.schemaRevisionId ?? (await client.query(
           'SELECT "schemaRevisionId" FROM extraction_runtime.selection WHERE id=$1 AND "extractionId"=$2', [head.selectionId,id])).rows[0].schemaRevisionId
+        const selectionId: string = (snapshot?.selectionId as string | undefined) ?? head.selectionId
         return { extractionId:id,snapshotVersion,assessmentVersion,feedbackVersion,finalization,review,reviewCounts,status:durableStatus(head),coverage:snapshot?.coverage??null,
-          schemaRevisionId,schemaRevisions:await resultSchemaRevisions(client,head),
+          selectionId,schemaRevisionId,schemaRevisions:await resultSchemaRevisions(client,head),
           total:selected.length,values:await assessPage(client,snapshot?.id,assessmentVersion,selected.slice(offset,offset+limit)),
           next:offset+limit < selected.length ? {snapshotVersion,assessmentVersion,feedbackVersion,offset:offset+limit,limit} : null }
       })
@@ -804,11 +817,11 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
 
         const headsWithSnapshot = heads.filter((h) => h.snapshotVersion > 0)
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const snapshotsByExtraction = new Map<string, { values: unknown; coverage: any; schemaRevisionId: string }>()
+        const snapshotsByExtraction = new Map<string, { values: unknown; coverage: any; selectionId: string; schemaRevisionId: string }>()
         if (headsWithSnapshot.length > 0) {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const snapshotRows = (await client.query<{ extractionId: string; version: number; values: unknown; coverage: any; schemaRevisionId: string }>(
-            `SELECT s."extractionId", s.version, s.values, s.coverage, i."schemaRevisionId"
+          const snapshotRows = (await client.query<{ extractionId: string; version: number; values: unknown; coverage: any; selectionId: string; schemaRevisionId: string }>(
+            `SELECT s."extractionId", s.version, s.values, s.coverage, s."selectionId", i."schemaRevisionId"
              FROM extraction_runtime.snapshot s
              JOIN extraction_runtime.selection i ON i.id = s."selectionId" AND i."extractionId" = s."extractionId"
              JOIN unnest($1::uuid[], $2::int[]) AS target("extractionId", version)
@@ -872,6 +885,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
           const correctionsByValue = correctionsByExtraction.get(head.id)
           const { projected, reviewCounts } = projectSavedPage(allValues, correctionsByValue)
           const schemaRevisionId = snapshot?.schemaRevisionId ?? selectionRevisions.get(head.id)!
+          const selectionId = snapshot?.selectionId ?? head.selectionId
           const feedbackVersion = feedbackByExtraction.get(head.id) ?? 0
           return [
             head.id,
@@ -885,6 +899,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
               reviewCounts,
               status: durableStatus(head),
               coverage: snapshot?.coverage ?? null,
+              selectionId,
               schemaRevisionId,
               schemaRevisions: [] as ResultSchemaRevision[],
               total: projected.length,
@@ -894,6 +909,32 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
           ] as const
         })
         return new Map(entries)
+      })
+    },
+    /** Bulk read of immutable `selection.schemaTree` definitions (including `recordScope`) for fallback resolution when a SchemaRevision row is no longer present. */
+    async selectionSchemaTrees(selectionIds: readonly string[]) {
+      const uniqueIds = [...new Set(selectionIds.filter(Boolean))]
+      if (uniqueIds.length === 0) return new Map<string, ReturnType<typeof savedSelectionDefinition>>()
+      return runtimeTransaction(source, async (client) => {
+        const rows = (await client.query<{ id: string; schemaTree: unknown }>(
+          `SELECT sel.id, sel."schemaTree"
+           FROM extraction_runtime.selection sel
+           JOIN extraction_runtime.head h ON h.id = sel."extractionId"
+           JOIN public.extraction e ON e.id = h.id
+           JOIN public."sourceDocument" d ON d.id = e."sourceDocumentId"
+           JOIN public."projectContext" p ON p.id = d."projectContextId"
+           WHERE sel.id = ANY($1::uuid[]) AND p."researcherAccountId" = $2 AND NOT h.deleted`,
+          [uniqueIds, owner],
+        )).rows
+        const out = new Map<string, ReturnType<typeof savedSelectionDefinition>>()
+        for (const row of rows) {
+          try {
+            out.set(row.id, savedSelectionDefinition(row.schemaTree))
+          } catch {
+            // Skip malformed legacy schemaTree without failing the bulk comparison.
+          }
+        }
+        return out
       })
     },
   }

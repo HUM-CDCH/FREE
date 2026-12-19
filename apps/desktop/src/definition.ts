@@ -305,6 +305,17 @@ export class DefinitionStore {
     return rowToRevision(row)
   }
 
+  getSchemaRevisionsByIds(projectId: string, schemaRevisionIds: readonly string[]): DesktopSchemaRevision[] {
+    const pid = parseUuid(projectId)
+    const unique = [...new Set(schemaRevisionIds.filter((id) => canonicalUuid.safeParse(id).success))]
+    if (unique.length === 0) return []
+    const placeholders = unique.map(() => '?').join(',')
+    const rows = this.q.db
+      .prepare(`SELECT * FROM schema_revision WHERE projectId=? AND id IN (${placeholders})`)
+      .all(pid, ...unique)
+    return rows.map((row) => rowToRevision(row))
+  }
+
   initializeSchemaRevision(input: InitializeSchemaRevisionInput): DesktopSchemaRevision {
     if (!isRecord(input) || Object.hasOwn(input, '__proto__')) throw Error('invalid_request')
     const projectId = parseUuid(input.projectId)

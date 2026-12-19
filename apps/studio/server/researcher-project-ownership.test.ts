@@ -317,6 +317,7 @@ function twoAccountStoreFixture(): TwoAccountStores {
       findReprocessedSourceDocument: vi.fn(async () => null),
       reprocessSourceDocument: vi.fn(async () => null),
       researcherAccountId: accountId,
+      getSchemaRevisionsByIds: vi.fn(async () => []),
       appendEvaluationRound: vi.fn(async () => null),
       completeEvaluationRound: vi.fn(async () => null),
       listEvaluationRounds: vi.fn(async () => null),
