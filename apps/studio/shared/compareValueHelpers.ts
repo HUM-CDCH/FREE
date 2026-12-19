@@ -48,3 +48,54 @@ export function valueEvidenceLink(value: Pick<DurableExportValue, 'path' | 'edit
   const evidence = decision.evidence?.[0]
   return evidence ? { resultPath: value.path, evidenceAnchorId: evidence.anchorId, occurrenceIds: evidence.occurrenceIds } : null
 }
+
+/** The model extraction's own Evidence, independent of any researcher correction or cell edits. */
+export function modelEvidenceLink(value: { readonly processing?: string; readonly links: readonly EvidenceLink[] }): ReviewEvidenceLink | null {
+  if (value.processing !== undefined && value.processing !== 'saved') return null
+  return value.links[0] ?? null
+}
+
+/** Evidence link consistent with the active comparison basis (`model` vs `reviewed`). */
+export function evidenceLinkForBasis(
+  value: Pick<DurableExportValue, 'path' | 'editedCells' | 'correction'> & { readonly processing?: string; readonly links: readonly EvidenceLink[] },
+  basis: 'model' | 'reviewed',
+): ReviewEvidenceLink | null {
+  if (basis === 'model') return modelEvidenceLink(value)
+  const decision = value.correction?.decision
+  if (decision?.action === 'REJECTED') return null
+  if (value.processing === 'absent') {
+    if (decision?.action !== 'EDITED') return null
+    const evidence = decision.evidence?.[0]
+    return evidence ? { resultPath: value.path, evidenceAnchorId: evidence.anchorId, occurrenceIds: evidence.occurrenceIds } : null
+  }
+  if (value.processing !== undefined && value.processing !== 'saved') return null
+  return valueEvidenceLink(value)
+}
+
+/** Deep typed equality for extracted/reviewed values so display formatting never hides structural or type differences. */
+export function areTypedValuesEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') {
+    return false
+  }
+  const leftIsArray = Array.isArray(left)
+  const rightIsArray = Array.isArray(right)
+  if (leftIsArray || rightIsArray) {
+    if (!leftIsArray || !rightIsArray) return false
+    if (left.length !== right.length) return false
+    for (let i = 0; i < left.length; i += 1) {
+      if (!areTypedValuesEqual(left[i], right[i])) return false
+    }
+    return true
+  }
+  const leftRecord = left as Record<string, unknown>
+  const rightRecord = right as Record<string, unknown>
+  const leftKeys = Object.keys(leftRecord).filter((k) => leftRecord[k] !== undefined)
+  const rightKeys = Object.keys(rightRecord).filter((k) => rightRecord[k] !== undefined)
+  if (leftKeys.length !== rightKeys.length) return false
+  for (const key of leftKeys) {
+    if (!Object.prototype.hasOwnProperty.call(rightRecord, key)) return false
+    if (!areTypedValuesEqual(leftRecord[key], rightRecord[key])) return false
+  }
+  return true
+}

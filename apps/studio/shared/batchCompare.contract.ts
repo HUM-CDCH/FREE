@@ -12,6 +12,7 @@ export const valueDiffStatusSchema = z.enum([
   'removed',
   'newly-found',
   'lost',
+  'unreadable',
 ])
 
 export const textDiffSegmentSchema = z

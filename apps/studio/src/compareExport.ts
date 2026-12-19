@@ -52,6 +52,8 @@ function formatStatus(status: ValueDiffStatus): string {
       return 'Found'
     case 'lost':
       return 'Not found'
+    case 'unreadable':
+      return 'Not read'
   }
 }
 
@@ -65,6 +67,8 @@ function formatCause(cause: TemplateCause): string {
       return 'Added to template'
     case 'template-removed':
       return 'Removed from template'
+    case 'unknown':
+      return 'Unknown'
   }
 }
 

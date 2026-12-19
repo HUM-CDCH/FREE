@@ -113,4 +113,133 @@ describe('diffSchemaRevisions', () => {
     expect(diff.changes[0]?.id).toBe('f-0')
     expect(diff.changes[0]?.kind).toBe('added')
   })
+
+  it('detects valueSource and descriptionSource changes as non-equivalent definitions', () => {
+    const before = {
+      recordDescription: 'Records.',
+      recordScope: 'records' as const,
+      schemaNodes: [
+        { id: 'f-file', name: 'source_file', type: 'string' as const, valueSource: 'document' as const },
+        { id: 'f-note', name: 'note', type: 'string' as const, description: 'Hint', descriptionSource: 'suggested' as const },
+      ],
+    }
+    const after = {
+      recordDescription: 'Records.',
+      recordScope: 'records' as const,
+      schemaNodes: [
+        { id: 'f-file', name: 'source_file', type: 'string' as const, valueSource: 'source-filename' as const },
+        { id: 'f-note', name: 'note', type: 'string' as const, description: 'Hint' },
+      ],
+    }
+
+    const diff = diffSchemaRevisions(before, after)
+    expect(diff.sameDefinition).toBe(false)
+    expect(diff.sameSemanticDefinition).toBe(false)
+    expect(diff.changesById.get('f-file')?.details).toContain('valueSource')
+    expect(diff.changesById.get('f-note')?.details).toContain('descriptionSource')
+    expect(diff.summary).not.toBe('No structural changes')
+  })
+
+  it('keeps pure sibling reorder (`moved`) semantically equivalent while exposing structural delta', () => {
+    const before = {
+      recordDescription: 'Docs.',
+      recordScope: 'document' as const,
+      schemaNodes: [
+        { id: 'f-a', name: 'alpha', type: 'string' as const },
+        { id: 'f-b', name: 'beta', type: 'string' as const },
+      ],
+    }
+    const after = {
+      recordDescription: 'Docs.',
+      recordScope: 'document' as const,
+      schemaNodes: [
+        { id: 'f-b', name: 'beta', type: 'string' as const },
+        { id: 'f-a', name: 'alpha', type: 'string' as const },
+      ],
+    }
+
+    const diff = diffSchemaRevisions(before, after)
+    expect(diff.sameDefinition).toBe(false)
+    expect(diff.sameSemanticDefinition).toBe(true)
+    expect(diff.changesById.get('f-a')?.details).toEqual(['moved'])
+  })
+
+  it('propagates descendant changes to composite ancestor subtreeChangesById', () => {
+    const before = {
+      recordDescription: 'Docs.',
+      recordScope: 'document' as const,
+      schemaNodes: [
+        {
+          id: 'f-entries',
+          name: 'entries',
+          type: 'array' as const,
+          children: [{ id: 'c-yr', name: 'year', type: 'integer' as const }],
+        },
+      ],
+    }
+    const after = {
+      recordDescription: 'Docs.',
+      recordScope: 'document' as const,
+      schemaNodes: [
+        {
+          id: 'f-entries',
+          name: 'entries',
+          type: 'array' as const,
+          children: [{ id: 'c-yr', name: 'yr', type: 'integer' as const }],
+        },
+      ],
+    }
+
+    const diff = diffSchemaRevisions(before, after)
+    expect(diff.changesById.get('f-entries')).toBeUndefined()
+    expect(diff.subtreeChangesById.get('f-entries')?.map((c) => c.id)).toEqual(['c-yr'])
+  })
+
+  it('treats moving a field to a different parent as semantic reparenting rather than sibling reorder (R1-8)', () => {
+    const before = {
+      recordDescription: 'Docs.',
+      recordScope: 'document' as const,
+      schemaNodes: [
+        {
+          id: 'g-pub',
+          name: 'publication',
+          type: 'object' as const,
+          children: [{ id: 'c-yr', name: 'year', type: 'integer' as const }],
+        },
+        {
+          id: 'g-sale',
+          name: 'sale',
+          type: 'object' as const,
+          children: [{ id: 'c-price', name: 'price', type: 'string' as const }],
+        },
+      ],
+    }
+    const after = {
+      recordDescription: 'Docs.',
+      recordScope: 'document' as const,
+      schemaNodes: [
+        {
+          id: 'g-pub',
+          name: 'publication',
+          type: 'object' as const,
+          children: [],
+        },
+        {
+          id: 'g-sale',
+          name: 'sale',
+          type: 'object' as const,
+          children: [
+            { id: 'c-price', name: 'price', type: 'string' as const },
+            { id: 'c-yr', name: 'year', type: 'integer' as const },
+          ],
+        },
+      ],
+    }
+
+    const diff = diffSchemaRevisions(before, after)
+    expect(diff.sameSemanticDefinition).toBe(false)
+    expect(diff.changesById.get('c-yr')?.details).toEqual(['reparented'])
+    expect(diff.subtreeChangesById.get('g-pub')?.some((c) => c.id === 'c-yr')).toBe(true)
+    expect(diff.subtreeChangesById.get('g-sale')?.some((c) => c.id === 'c-yr')).toBe(true)
+  })
 })

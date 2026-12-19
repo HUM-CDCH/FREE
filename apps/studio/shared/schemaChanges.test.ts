@@ -581,4 +581,35 @@ describe('preserveNodeIdsFromBase and path-aligned revision diffs', () => {
     expect(diff.reviewNodes.map((n) => n.name)).toEqual(['title', 'publication', 'legacy_code', 'shelfmark'])
     expect(summarizeSchemaRevision(rev1, rev2)).toBe('1 added, 1 removed, 1 retyped')
   })
+
+  it('keeps summarizeSchemaRevision consistent with diffSchemaRevisions for allowedValues and prepended siblings (R12-3)', () => {
+    const baseAllowed = {
+      recordDescription: 'Records.',
+      schemaNodes: [{ id: 'f-status', name: 'status', type: 'string' as const, allowedValues: ['draft'] }],
+    }
+    const nextAllowed = {
+      recordDescription: 'Records.',
+      schemaNodes: [{ id: 'f-status', name: 'status', type: 'string' as const, allowedValues: ['draft', 'final'] }],
+    }
+    expect(summarizeSchemaRevision(baseAllowed, nextAllowed)).toBe('1 allowed values updated')
+    expect(diffSchemaRevisions(baseAllowed, nextAllowed).summary).toBe('1 allowed values updated')
+
+    const twoSibs = {
+      recordDescription: 'Records.',
+      schemaNodes: [
+        { id: 'f-a', name: 'alpha', type: 'string' as const },
+        { id: 'f-b', name: 'beta', type: 'string' as const },
+      ],
+    }
+    const prepended = {
+      recordDescription: 'Records.',
+      schemaNodes: [
+        { id: 'f-0', name: 'prefix', type: 'string' as const },
+        { id: 'f-a', name: 'alpha', type: 'string' as const },
+        { id: 'f-b', name: 'beta', type: 'string' as const },
+      ],
+    }
+    expect(summarizeSchemaRevision(twoSibs, prepended)).toBe('1 added')
+    expect(diffSchemaRevisions(twoSibs, prepended).summary).toBe('1 added')
+  })
 })
