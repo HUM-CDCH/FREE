@@ -2,11 +2,29 @@ import { authenticatedFetch } from '../auth/authenticatedFetch'
 import * as modelKeyStore from './modelKeyStore'
 import type { ModelKeyRemovalCheck, ModelKeyRemovalToken } from './modelKeyStore'
 
+export type ModelKeyHandoffReport = {
+  ok: boolean
+  accepted: string[]
+  rejected: Record<string, string>
+  unaccepted: string[]
+}
+
+export type SendModelKeysOptions = {
+  /** Connection IDs just written/removed by this browser that may safely rebase above a newer server revision on clock skew (M4). */
+  rebaseIds?: readonly string[]
+}
+
 // Maps accountId -> (connectionId -> captured removal token when queued).
 const pendingRemovals = new Map<string, Map<string, ModelKeyRemovalToken>>()
+const pendingRebaseIds = new Map<string, Set<string>>()
+const lastReports = new Map<string, ModelKeyHandoffReport>()
 let activeAccount: string | null = null
 let running: Promise<void> | null = null
 let queued: Promise<void> | null = null
+
+export function lastModelKeyHandoffReport(accountId: string): ModelKeyHandoffReport | null {
+  return lastReports.get(accountId) ?? null
+}
 
 function captureRemovalToken(accountId: string, connectionId: string): ModelKeyRemovalToken {
   if (Object.hasOwn(modelKeyStore, 'modelKeyRemovalToken') && typeof modelKeyStore.modelKeyRemovalToken === 'function') {
@@ -112,13 +130,25 @@ function queueRemovals(
  * A call made while one runs sends once more after it (concurrent callers share that follow-up), so the newest state
  * always arrives.
  */
-export function sendModelKeys(accountId: string, removed: readonly string[] = []): Promise<void> {
+export function sendModelKeys(
+  accountId: string,
+  removed: readonly string[] = [],
+  options?: SendModelKeysOptions,
+): Promise<void> {
   if (removed.length > 0) {
     queueRemovals(
       accountId,
       removed.map((id) => [id, captureRemovalToken(accountId, id)] as const),
       true,
     )
+  }
+  if (options?.rebaseIds && options.rebaseIds.length > 0) {
+    let set = pendingRebaseIds.get(accountId)
+    if (!set) {
+      set = new Set()
+      pendingRebaseIds.set(accountId, set)
+    }
+    for (const id of options.rebaseIds) set.add(id)
   }
   if (!running) {
     running = put(accountId).finally(() => {
@@ -133,7 +163,56 @@ export function sendModelKeys(accountId: string, removed: readonly string[] = []
   return queued
 }
 
+/** Sends keys and returns the parsed server acceptance/rejection report for the completed handoff (M4). */
+export async function sendModelKeysDetailed(
+  accountId: string,
+  removed: readonly string[] = [],
+  options?: SendModelKeysOptions,
+): Promise<ModelKeyHandoffReport> {
+  await sendModelKeys(accountId, removed, options)
+  return lastReports.get(accountId) ?? { ok: true, accepted: [], rejected: {}, unaccepted: [] }
+}
+
+function parseHandoffResponse(body: unknown): {
+  hasAccepted: boolean
+  accepted: string[]
+  rejected: Record<string, string>
+} {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { hasAccepted: false, accepted: [], rejected: {} }
+  }
+  const obj = body as Record<string, unknown>
+  const hasAccepted = Array.isArray(obj.accepted)
+  const accepted = Array.isArray(obj.accepted)
+    ? obj.accepted.filter((id): id is string => typeof id === 'string')
+    : []
+  const rejected: Record<string, string> = {}
+  if (obj.rejected && typeof obj.rejected === 'object' && !Array.isArray(obj.rejected)) {
+    for (const [id, rev] of Object.entries(obj.rejected as Record<string, unknown>)) {
+      if (typeof rev === 'string' && rev.length > 0) rejected[id] = rev
+    }
+  }
+  return { hasAccepted, accepted, rejected }
+}
+
+function rebaseRevisionAbove(
+  accountId: string,
+  connectionId: string,
+  expectedLocalRev: string | undefined,
+  serverRev: string,
+): string | null {
+  if (
+    Object.hasOwn(modelKeyStore, 'rebaseModelKeyRevisionAbove') &&
+    typeof modelKeyStore.rebaseModelKeyRevisionAbove === 'function'
+  ) {
+    return modelKeyStore.rebaseModelKeyRevisionAbove(accountId, connectionId, expectedLocalRev, serverRev)
+  }
+  return null
+}
+
 async function put(accountId: string): Promise<void> {
+  const rebaseSet = pendingRebaseIds.get(accountId) ?? new Set<string>()
+  pendingRebaseIds.delete(accountId)
   // P4R6-4 & P4R8-6: Reconcile any earlier failed local removals now that storage may have recovered,
   // and propagate every newly reconciled tombstone revision to Studio via `PUT /api/model-keys`.
   const reconciledTombstoneIds = reconcileAndCollectTombstones(accountId)
@@ -180,8 +259,12 @@ async function put(accountId: string): Promise<void> {
     keys[id] = entry
     if (storedRevs[id]) revisions[id] = storedRevs[id]!
   }
-  if (Object.keys(keys).length === 0) return
-  try {
+  if (Object.keys(keys).length === 0) {
+    lastReports.set(accountId, { ok: true, accepted: [], rejected: {}, unaccepted: [] })
+    return
+  }
+
+  const dispatchOnce = async (allowRebase: boolean): Promise<void> => {
     const response = await authenticatedFetch('/api/model-keys', {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
@@ -197,13 +280,61 @@ async function put(accountId: string): Promise<void> {
         activeRemovals.map(([id, token]) => [id, { ...token, attempts: token.attempts + 1 }] as const),
         false,
       )
+      lastReports.set(accountId, { ok: false, accepted: [], rejected: {}, unaccepted: Object.keys(keys) })
+      return
     }
+    const rawBody = await response.json().catch(() => null)
+    const { hasAccepted, accepted, rejected } = parseHandoffResponse(rawBody)
+    if (allowRebase && rebaseSet.size > 0 && Object.keys(rejected).length > 0) {
+      let didRebase = false
+      for (const [id, serverRev] of Object.entries(rejected)) {
+        if (!rebaseSet.has(id)) continue
+        const rebased = rebaseRevisionAbove(accountId, id, revisions[id], serverRev)
+        if (rebased) {
+          revisions[id] = rebased
+          didRebase = true
+        }
+      }
+      if (didRebase) {
+        await dispatchOnce(false)
+        return
+      }
+    }
+    const acceptedSet = new Set(accepted)
+    const rejectedRemovalIds = new Set(Object.keys(rejected).filter((id) => removedSet.has(id)))
+    if (rejectedRemovalIds.size > 0) {
+      queueRemovals(
+        accountId,
+        activeRemovals
+          .filter(([id]) => rejectedRemovalIds.has(id))
+          .map(([id, token]) => [id, { ...token, attempts: token.attempts + 1 }] as const),
+        false,
+      )
+    }
+    const unaccepted = new Set<string>(Object.keys(rejected))
+    if (hasAccepted) {
+      for (const [id, entry] of Object.entries(keys)) {
+        if (entry !== null && !acceptedSet.has(id)) unaccepted.add(id)
+      }
+    }
+    const unacceptedList = [...unaccepted]
+    lastReports.set(accountId, {
+      ok: hasAccepted && unacceptedList.length === 0 && Object.keys(rejected).length === 0,
+      accepted,
+      rejected,
+      unaccepted: unacceptedList,
+    })
+  }
+
+  try {
+    await dispatchOnce(true)
   } catch {
     queueRemovals(
       accountId,
       activeRemovals.map(([id, token]) => [id, { ...token, attempts: token.attempts + 1 }] as const),
       false,
     )
+    lastReports.set(accountId, { ok: false, accepted: [], rejected: {}, unaccepted: Object.keys(keys) })
   }
 }
 

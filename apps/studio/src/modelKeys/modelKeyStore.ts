@@ -17,6 +17,7 @@ import { assertDefaultProviderConfigApiAllowed } from '../providerConfigGuard'
  */
 const ENTRY_PREFIX = 'free.modelKey.v2:'
 const LEGACY_PREFIX = 'free.modelKeys.v1:'
+const CLEAR_PENDING_PREFIX = 'free.modelKeys.clearPending.v1:'
 const LEGACY_REV = '000000000000000:000000000000:legacy'
 
 type StoredModelKeyEntry = z.infer<typeof modelKeyEntrySchema>
@@ -53,7 +54,7 @@ type PendingLocalRemoval = {
 
 type PendingAccountClear = {
   failedAt: number
-  observedById: Map<string, { raw: string; rev: string | null }>
+  observedById: Map<string, { raw: string | null; rev: string | null }>
 }
 
 type AccountPendingState = {
@@ -97,6 +98,139 @@ function storage(): Storage | null {
     return window.localStorage
   } catch {
     return null
+  }
+}
+
+function sessionStore(): Storage | null {
+  try {
+    return window.sessionStorage
+  } catch {
+    return null
+  }
+}
+
+type PersistedClearMarker = {
+  failedAt: number
+  observedRevs: Record<string, string | null>
+}
+
+function persistClearPendingMarker(accountId: string, clearAll: PendingAccountClear): void {
+  const observedRevs: Record<string, string | null> = {}
+  for (const [id, entry] of clearAll.observedById.entries()) {
+    observedRevs[id] = entry.rev
+  }
+  const serialized = JSON.stringify({ failedAt: clearAll.failedAt, observedRevs })
+  const key = CLEAR_PENDING_PREFIX + accountId
+  try {
+    sessionStore()?.setItem(key, serialized)
+  } catch {
+    // Best-effort fallback storage for navigation survival.
+  }
+  try {
+    storage()?.setItem(key, serialized)
+  } catch {
+    // Best-effort local storage persistence.
+  }
+}
+
+function removePersistedClearPendingMarker(accountId: string): void {
+  const key = CLEAR_PENDING_PREFIX + accountId
+  try {
+    sessionStore()?.removeItem(key)
+  } catch {
+    // Ignore optional storage failure.
+  }
+  try {
+    storage()?.removeItem(key)
+  } catch {
+    // Ignore optional storage failure.
+  }
+}
+
+function readPersistedClearPendingMarker(accountId: string): PersistedClearMarker | null {
+  const key = CLEAR_PENDING_PREFIX + accountId
+  for (const store of [sessionStore(), storage()]) {
+    if (!store) continue
+    let raw: string | null
+    try {
+      raw = store.getItem(key)
+    } catch {
+      continue
+    }
+    if (!raw) continue
+    try {
+      const parsed = JSON.parse(raw) as Partial<PersistedClearMarker>
+      if (
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        typeof parsed.failedAt !== 'number' ||
+        !Number.isSafeInteger(parsed.failedAt) ||
+        parsed.failedAt < 0
+      ) {
+        continue
+      }
+      const observedRevs: Record<string, string | null> = {}
+      if (parsed.observedRevs && typeof parsed.observedRevs === 'object' && !Array.isArray(parsed.observedRevs)) {
+        for (const [id, rev] of Object.entries(parsed.observedRevs)) {
+          if (!uuidSchema.safeParse(id).success) continue
+          if (rev === null) {
+            observedRevs[id] = null
+          } else if (typeof rev === 'string' && modelKeyRevisionSchema.safeParse(rev).success) {
+            observedRevs[id] = rev
+          }
+        }
+      }
+      return { failedAt: parsed.failedAt, observedRevs }
+    } catch {
+      continue
+    }
+  }
+  return null
+}
+
+function hydratePersistedClearAll(accountId: string): void {
+  const existing = pendingState.get(accountId)
+  if (existing?.clearAll) return
+  const marker = readPersistedClearPendingMarker(accountId)
+  if (!marker) return
+  const state = getOrCreatePendingState(accountId)
+  const observedById = new Map<string, { raw: string | null; rev: string | null }>()
+  for (const [id, rev] of Object.entries(marker.observedRevs)) {
+    observedById.set(id, { raw: null, rev })
+  }
+  state.clearAll = { failedAt: marker.failedAt, observedById }
+}
+
+const inProcessSlotLocks = new Map<string, Promise<unknown>>()
+
+/**
+ * Serializes cross-tab read-modify-write operations for `(accountId, connectionId)` via Web Locks
+ * when available, falling back to an in-process per-slot promise queue (H4).
+ */
+export async function withModelKeyLock<T>(
+  accountId: string,
+  connectionId: string,
+  fn: () => Promise<T> | T,
+): Promise<T> {
+  const lockName = `free.modelKey.lock:${accountId}:${connectionId}`
+  if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+    return navigator.locks.request(lockName, () => Promise.resolve(fn()))
+  }
+  const previous = inProcessSlotLocks.get(lockName) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const queued = previous.then(() => gate)
+  inProcessSlotLocks.set(lockName, queued)
+  await previous
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (inProcessSlotLocks.get(lockName) === queued) {
+      inProcessSlotLocks.delete(lockName)
+    }
   }
 }
 
@@ -325,12 +459,13 @@ function recordPendingLocalRemoval(
   // `handoffCount`, not by the revision, and an Apply retry reuses this revision (`samePending`).
   const nextRemovalRev =
     explicitRemovalRev ?? (samePending ? existing.removalRev : null) ?? makeNextRev(nextObservedRev)
+  const nextFailedAt = samePending ? existing.failedAt : parseRevParts(nextRemovalRev).ts
   state.removals.set(connectionId, {
     observedRaw: nextObservedRaw,
     observedRev: nextObservedRev,
     removalRev: nextRemovalRev,
     handoffCount: samePending ? existing.handoffCount : 0,
-    failedAt: samePending ? existing.failedAt : Date.now(),
+    failedAt: nextFailedAt,
   })
   state.verifiedSinceClear.delete(connectionId)
 }
@@ -424,6 +559,18 @@ function writeSingleV2Outcome(
   const store = storage()
   if (!store) return { status: 'error' }
   const key = modelKeyStorageSlot(accountId, connectionId)
+  // H4: Pre-write CAS check prevents overwriting a concurrent tab that committed between our
+  // initial read and setItem (even when the concurrent writer committed a strictly newer revision).
+  const before = readSingleV2Result(accountId, connectionId)
+  if (!before.ok) return { status: 'error' }
+  if (before.record !== null) {
+    if (
+      (expectedPrevRev !== undefined && before.record.rev !== expectedPrevRev) ||
+      compareModelKeyRevisions(before.record.rev, record.rev) >= 0
+    ) {
+      return { status: 'superseded', observed: before.record }
+    }
+  }
   try {
     store.setItem(key, JSON.stringify(record))
     const verified = readSingleV2Result(accountId, connectionId)
@@ -517,7 +664,8 @@ function removeKeyFromLegacyBlob(accountId: string, connectionId: string): boole
   if (!legacyRes.ok) return false
   if (!legacyRes.exists) return true
   if (!Object.hasOwn(legacyRes.keys, connectionId)) {
-    return cleanupLegacyBlobIfShadowed(accountId)
+    cleanupLegacyBlobIfShadowed(accountId)
+    return true
   }
   const remaining: StoredModelKeys = {}
   let allRemainingShadowed = true
@@ -582,7 +730,11 @@ function isPendingRemovalSuperseded(record: StoredV2KeyRecord, pending: PendingL
     if (record.rev !== pending.observedRev) return true
   } else if (pending.observedRaw !== null) {
     if (serialized !== pending.observedRaw) return true
-  } else if (parseRevParts(record.rev).ts > pending.failedAt) {
+  } else if (
+    pending.removalRev !== null
+      ? compareModelKeyRevisions(record.rev, pending.removalRev) > 0
+      : parseRevParts(record.rev).ts > pending.failedAt
+  ) {
     return true
   }
   if (pending.observedRaw !== null && serialized !== pending.observedRaw) {
@@ -600,7 +752,10 @@ function isClearSupersededForId(
   const serialized = JSON.stringify(entryOf(record))
   if (observed) {
     if (observed.rev !== null && record.rev !== observed.rev) return true
-    if (serialized !== observed.raw) return true
+    if (observed.raw !== null && serialized !== observed.raw) return true
+    if (observed.rev === null && observed.raw === null && parseRevParts(record.rev).ts > clearAll.failedAt) {
+      return true
+    }
     return false
   }
   return parseRevParts(record.rev).ts > clearAll.failedAt
@@ -610,11 +765,16 @@ function filterVisibleRecords(
   accountId: string,
   records: Map<string, StoredV2Record>,
 ): { keys: StoredModelKeys; revisions: Record<string, string> } {
+  hydratePersistedClearAll(accountId)
   const state = pendingState.get(accountId)
   if (state) {
     for (const [id, pending] of [...state.removals.entries()]) {
       const rec = records.get(id)
-      if (!rec || rec.kind === 'tombstone' || isPendingRemovalSuperseded(rec, pending)) {
+      const legacyRes = readLegacyBlobResult(accountId)
+      const stillInLegacy = !legacyRes.ok || Object.hasOwn(legacyRes.keys, id)
+      if ((!rec || rec.kind === 'tombstone') && !stillInLegacy) {
+        state.removals.delete(id)
+      } else if (rec && rec.kind === 'key' && isPendingRemovalSuperseded(rec, pending)) {
         state.removals.delete(id)
       }
     }
@@ -633,6 +793,7 @@ function filterVisibleRecords(
       if (!hasUnsavedRaw) {
         state.clearAll = null
         state.verifiedSinceClear.clear()
+        removePersistedClearPendingMarker(accountId)
       }
     }
     prunePendingState(accountId)
@@ -655,13 +816,20 @@ function filterVisibleRecords(
 
 /** Returns true when `connectionId` still has an unverified local removal/replacement suppressed in memory. */
 export function isModelKeySuppressed(accountId: string, connectionId: string): boolean {
+  hydratePersistedClearAll(accountId)
   const state = pendingState.get(accountId)
   if (!state) return false
   const singleRes = readEffectiveSingleResult(accountId, connectionId)
   if (singleRes.ok) {
     const rec = singleRes.record
     const pending = state.removals.get(connectionId)
-    if (pending && (!rec || rec.kind === 'tombstone' || isPendingRemovalSuperseded(rec, pending))) {
+    const legacyRes = readLegacyBlobResult(accountId)
+    const stillInLegacy = !legacyRes.ok || Object.hasOwn(legacyRes.keys, connectionId)
+    if (
+      pending &&
+      (((!rec || rec.kind === 'tombstone') && !stillInLegacy) ||
+        (rec && rec.kind === 'key' && isPendingRemovalSuperseded(rec, pending)))
+    ) {
       state.removals.delete(connectionId)
     }
     if (state.clearAll && rec && rec.kind === 'key' && !state.verifiedSinceClear.has(connectionId)) {
@@ -680,6 +848,7 @@ export function isModelKeySuppressed(accountId: string, connectionId: string): b
 /** Returns all connection IDs whose local deletion failed and remains unverified in browser storage (P4R6-4). */
 export function getPendingKeyRemovals(accountId: string): string[] {
   assertDefaultProviderConfigApiAllowed()
+  hydratePersistedClearAll(accountId)
   const state = pendingState.get(accountId)
   if (!state) return []
   const accountRes = readAccountRecordsResult(accountId)
@@ -709,6 +878,7 @@ export function reconcilePendingKeyRemovals(accountId: string): {
   superseded: string[]
 } {
   assertDefaultProviderConfigApiAllowed()
+  hydratePersistedClearAll(accountId)
   const state = pendingState.get(accountId)
   if (!state) return { reconciled: [], remaining: [], superseded: [] }
   const reconciled: string[] = []
@@ -733,38 +903,52 @@ export function reconcilePendingKeyRemovals(accountId: string): {
       const nextRev = makeNextRev(rec.rev)
       const outcome = writeSingleV2Outcome(accountId, id, { kind: 'tombstone', rev: nextRev }, rec.rev)
       if (outcome.status === 'ok') {
-        recordLastTombstoneRev(accountId, id, nextRev)
-        markTombstoneUnpropagated(accountId, id)
-        clearLastSeen(accountId, id)
-        bumpLocalEditGeneration(accountId, id, false)
-        reconciled.push(id)
+        const legacyClean = removeKeyFromLegacyBlob(accountId, id)
+        if (legacyClean) {
+          recordLastTombstoneRev(accountId, id, nextRev)
+          markTombstoneUnpropagated(accountId, id)
+          clearLastSeen(accountId, id)
+          bumpLocalEditGeneration(accountId, id, false)
+          reconciled.push(id)
+        } else {
+          allCleared = false
+          remaining.push(id)
+        }
       } else if (outcome.status === 'superseded') {
         if (outcome.observed.kind === 'key') {
           state.verifiedSinceClear.add(id)
           if (!superseded.includes(id)) superseded.push(id)
-        } else {
+        } else if (removeKeyFromLegacyBlob(accountId, id)) {
           recordLastTombstoneRev(accountId, id, outcome.observed.rev)
           markTombstoneUnpropagated(accountId, id)
           clearLastSeen(accountId, id)
           bumpLocalEditGeneration(accountId, id, false)
           reconciled.push(id)
+        } else {
+          allCleared = false
+          remaining.push(id)
         }
       } else if (outcome.status === 'quota' && removeSlotIfRevisionMatches(accountId, id, rec.rev) === 'ok') {
         writeSingleV2(accountId, id, { kind: 'tombstone', rev: nextRev })
-        recordLastTombstoneRev(accountId, id, nextRev)
-        markTombstoneUnpropagated(accountId, id)
-        clearLastSeen(accountId, id)
-        bumpLocalEditGeneration(accountId, id, false)
-        reconciled.push(id)
+        if (removeKeyFromLegacyBlob(accountId, id)) {
+          recordLastTombstoneRev(accountId, id, nextRev)
+          markTombstoneUnpropagated(accountId, id)
+          clearLastSeen(accountId, id)
+          bumpLocalEditGeneration(accountId, id, false)
+          reconciled.push(id)
+        } else {
+          allCleared = false
+          remaining.push(id)
+        }
       } else {
         allCleared = false
         remaining.push(id)
       }
     }
-    if (allCleared) {
-      cleanupLegacyBlobIfShadowed(accountId)
+    if (allCleared && cleanupLegacyBlobIfShadowed(accountId)) {
       state.clearAll = null
       state.verifiedSinceClear.clear()
+      removePersistedClearPendingMarker(accountId)
     }
   }
 
@@ -776,6 +960,11 @@ export function reconcilePendingKeyRemovals(accountId: string): {
     }
     const rec = res.record
     if (rec === null || rec.kind === 'tombstone') {
+      // H5: Verify any residual entry in the legacy v1 blob is removed before clearing pending state.
+      if (!removeKeyFromLegacyBlob(accountId, id)) {
+        if (!remaining.includes(id)) remaining.push(id)
+        continue
+      }
       state.removals.delete(id)
       if (rec?.kind === 'tombstone') {
         recordLastTombstoneRev(accountId, id, rec.rev)
@@ -792,9 +981,15 @@ export function reconcilePendingKeyRemovals(accountId: string): {
       continue
     }
     const tombstoneRev = makeNextRev(maxRev(rec.rev, pending.removalRev))
-    const outcome = writeSingleV2Outcome(accountId, id, { kind: 'tombstone', rev: tombstoneRev }, rec.rev)
+    const outcome = writeSingleV2Outcome(
+      accountId,
+      id,
+      { kind: 'tombstone', rev: tombstoneRev },
+      res.fromLegacy ? null : rec.rev,
+    )
     if (outcome.status === 'ok') {
-      const legacyClean = !res.fromLegacy || removeKeyFromLegacyBlob(accountId, id)
+      // H5: Always clean the legacy v1 entry regardless of whether the effective record came from v2.
+      const legacyClean = removeKeyFromLegacyBlob(accountId, id)
       if (legacyClean) {
         state.removals.delete(id)
         recordLastTombstoneRev(accountId, id, tombstoneRev)
@@ -805,28 +1000,33 @@ export function reconcilePendingKeyRemovals(accountId: string): {
         continue
       }
     } else if (outcome.status === 'superseded') {
-      state.removals.delete(id)
       if (outcome.observed.kind === 'key') {
+        state.removals.delete(id)
         recordLastSeen(accountId, id, JSON.stringify(entryOf(outcome.observed)), outcome.observed.rev)
         if (!superseded.includes(id)) superseded.push(id)
-      } else {
+      } else if (removeKeyFromLegacyBlob(accountId, id)) {
+        state.removals.delete(id)
         recordLastTombstoneRev(accountId, id, outcome.observed.rev)
         markTombstoneUnpropagated(accountId, id)
         clearLastSeen(accountId, id)
         if (!reconciled.includes(id)) reconciled.push(id)
+      } else {
+        if (!remaining.includes(id)) remaining.push(id)
       }
       continue
     } else if (outcome.status === 'quota' && !res.fromLegacy) {
       const removed = removeSlotIfRevisionMatches(accountId, id, rec.rev)
       if (removed === 'ok') {
         writeSingleV2(accountId, id, { kind: 'tombstone', rev: tombstoneRev })
-        state.removals.delete(id)
-        recordLastTombstoneRev(accountId, id, tombstoneRev)
-        markTombstoneUnpropagated(accountId, id)
-        clearLastSeen(accountId, id)
-        bumpLocalEditGeneration(accountId, id, false)
-        if (!reconciled.includes(id)) reconciled.push(id)
-        continue
+        if (removeKeyFromLegacyBlob(accountId, id)) {
+          state.removals.delete(id)
+          recordLastTombstoneRev(accountId, id, tombstoneRev)
+          markTombstoneUnpropagated(accountId, id)
+          clearLastSeen(accountId, id)
+          bumpLocalEditGeneration(accountId, id, false)
+          if (!reconciled.includes(id)) reconciled.push(id)
+          continue
+        }
       }
       if (removed === 'superseded') {
         state.removals.delete(id)
@@ -963,14 +1163,14 @@ export function saveModelKeyDetailed(accountId: string, connection: Addressed, k
     prevRes.fromLegacy ? null : (prevRecord?.rev ?? null),
   )
   if (outcome.status === 'ok') {
-    // P4R8-5: Never eagerly migrate unrelated legacy connections; only drop v1 if every entry already has a v2 slot.
-    cleanupLegacyBlobIfShadowed(accountId)
+    // H5: Remove `connection.id` from any legacy v1 blob on replacement while preserving unrelated v1 entries.
+    const legacyClean = removeKeyFromLegacyBlob(accountId, connection.id)
     clearPendingRemovalForId(accountId, connection.id, true)
     clearLastTombstoneRev(accountId, connection.id)
     clearUnpropagatedTombstone(accountId, connection.id)
     recordLastSeen(accountId, connection.id, JSON.stringify(entry.data), nextRev)
     bumpLocalEditGeneration(accountId, connection.id, true)
-    return 'saved'
+    return legacyClean ? 'saved' : 'failed'
   }
   if (outcome.status === 'superseded') {
     // P4R8-4: Another tab concurrently committed a different valid v2 revision to this slot.
@@ -1023,6 +1223,49 @@ export function saveModelKey(accountId: string, connection: Addressed, key: stri
   return saveModelKeyDetailed(accountId, connection, key) === 'saved'
 }
 
+/** Cross-tab locked save (H4): serializes read-generate-write-verify via Web Locks when available. */
+export function saveModelKeyDetailedLocked(
+  accountId: string,
+  connection: Addressed,
+  key: string,
+): Promise<SaveModelKeyResult> {
+  return withModelKeyLock(accountId, connection.id, () => saveModelKeyDetailed(accountId, connection, key))
+}
+
+/**
+ * Advances `connectionId`'s local v2 revision strictly above `authoritativeServerRev` when a behind-clock
+ * browser's explicit local Apply update was rejected by Studio as stale (M4). Guarded by CAS against
+ * `expectedLocalRev` so another tab's concurrent write is never overwritten.
+ */
+export function rebaseModelKeyRevisionAbove(
+  accountId: string,
+  connectionId: string,
+  expectedLocalRev: string | undefined,
+  authoritativeServerRev: string,
+): string | null {
+  assertDefaultProviderConfigApiAllowed()
+  const current = readSingleV2Result(accountId, connectionId)
+  if (!current.ok || !current.record) return null
+  if (expectedLocalRev !== undefined && current.record.rev !== expectedLocalRev) return null
+  if (compareModelKeyRevisions(current.record.rev, authoritativeServerRev) > 0) {
+    return current.record.rev
+  }
+  const rebasedRev = makeNextRev(authoritativeServerRev)
+  const outcome = writeSingleV2Outcome(
+    accountId,
+    connectionId,
+    { ...current.record, rev: rebasedRev },
+    current.record.rev,
+  )
+  if (outcome.status !== 'ok') return null
+  if (current.record.kind === 'key') {
+    recordLastSeen(accountId, connectionId, JSON.stringify(entryOf(current.record)), rebasedRev)
+  } else {
+    recordLastTombstoneRev(accountId, connectionId, rebasedRev)
+  }
+  return rebasedRev
+}
+
 /**
  * Removes ONLY `connectionId`'s credential by atomically writing a secret-free tombstone with a
  * strictly newer cross-tab revision into `connectionId`'s own slot (P4R7-6, P4R8-4, P4R8-5 & P4R8-6).
@@ -1037,6 +1280,12 @@ export function removeModelKey(accountId: string, connectionId: string): boolean
   }
   const prevRecord = prevRes.record
   if (prevRecord === null || prevRecord.kind === 'tombstone') {
+    // H5: Always clean any residual legacy v1 entry even when the effective record was absent or a v2 tombstone.
+    if (!removeKeyFromLegacyBlob(accountId, connectionId)) {
+      recordPendingLocalRemoval(accountId, connectionId, null, prevRecord?.rev ?? null)
+      bumpLocalEditGeneration(accountId, connectionId, false)
+      return false
+    }
     clearPendingRemovalForId(accountId, connectionId, false)
     if (prevRecord?.kind === 'tombstone') {
       recordLastTombstoneRev(accountId, connectionId, prevRecord.rev)
@@ -1053,7 +1302,8 @@ export function removeModelKey(accountId: string, connectionId: string): boolean
     prevRes.fromLegacy ? null : prevRecord.rev,
   )
   if (outcome.status === 'ok') {
-    const legacyClean = !prevRes.fromLegacy || removeKeyFromLegacyBlob(accountId, connectionId)
+    // H5: Always clean any legacy v1 entry regardless of whether the effective record came from v1 or v2.
+    const legacyClean = removeKeyFromLegacyBlob(accountId, connectionId)
     if (legacyClean) {
       clearPendingRemovalForId(accountId, connectionId, false)
       recordLastTombstoneRev(accountId, connectionId, tombstoneRev)
@@ -1063,12 +1313,18 @@ export function removeModelKey(accountId: string, connectionId: string): boolean
       return true
     }
   } else if (outcome.status === 'superseded') {
-    clearPendingRemovalForId(accountId, connectionId, false)
     if (outcome.observed.kind === 'tombstone') {
+      if (!removeKeyFromLegacyBlob(accountId, connectionId)) {
+        recordPendingLocalRemoval(accountId, connectionId, null, outcome.observed.rev, makeNextRev(outcome.observed.rev))
+        bumpLocalEditGeneration(accountId, connectionId, false)
+        return false
+      }
+      clearPendingRemovalForId(accountId, connectionId, false)
       recordLastTombstoneRev(accountId, connectionId, outcome.observed.rev)
       clearUnpropagatedTombstone(accountId, connectionId)
       clearLastSeen(accountId, connectionId)
     } else {
+      clearPendingRemovalForId(accountId, connectionId, false)
       clearLastTombstoneRev(accountId, connectionId)
       clearUnpropagatedTombstone(accountId, connectionId)
       recordLastSeen(accountId, connectionId, JSON.stringify(entryOf(outcome.observed)), outcome.observed.rev)
@@ -1080,12 +1336,14 @@ export function removeModelKey(accountId: string, connectionId: string): boolean
     if (removed === 'ok') {
       // Under QuotaExceededError, removing the slot first deletes the secret and frees space for the tombstone.
       writeSingleV2(accountId, connectionId, { kind: 'tombstone', rev: tombstoneRev })
-      clearPendingRemovalForId(accountId, connectionId, false)
-      recordLastTombstoneRev(accountId, connectionId, tombstoneRev)
-      clearUnpropagatedTombstone(accountId, connectionId)
-      clearLastSeen(accountId, connectionId)
-      bumpLocalEditGeneration(accountId, connectionId, false)
-      return true
+      if (removeKeyFromLegacyBlob(accountId, connectionId)) {
+        clearPendingRemovalForId(accountId, connectionId, false)
+        recordLastTombstoneRev(accountId, connectionId, tombstoneRev)
+        clearUnpropagatedTombstone(accountId, connectionId)
+        clearLastSeen(accountId, connectionId)
+        bumpLocalEditGeneration(accountId, connectionId, false)
+        return true
+      }
     }
     if (removed === 'superseded') {
       clearPendingRemovalForId(accountId, connectionId, false)
@@ -1101,6 +1359,11 @@ export function removeModelKey(accountId: string, connectionId: string): boolean
   )
   bumpLocalEditGeneration(accountId, connectionId, false)
   return false
+}
+
+/** Cross-tab locked removal (H4): serializes read-generate-tombstone-verify via Web Locks when available. */
+export function removeModelKeyLocked(accountId: string, connectionId: string): Promise<boolean> {
+  return withModelKeyLock(accountId, connectionId, () => removeModelKey(accountId, connectionId))
 }
 
 /** Drops the keys of connections that are gone, re-addressed or keyless, and returns their IDs. */
@@ -1132,7 +1395,7 @@ export function clearModelKeys(accountId: string): boolean {
   const accountRes = readAccountRecordsResult(accountId)
   if (!store || !accountRes.ok) {
     const state = getOrCreatePendingState(accountId)
-    const observedById = new Map<string, { raw: string; rev: string | null }>()
+    const observedById = new Map<string, { raw: string | null; rev: string | null }>()
     const cached = lastSeenSnapshots.get(accountId)
     if (cached) {
       for (const [id, snap] of cached.entries()) {
@@ -1141,6 +1404,7 @@ export function clearModelKeys(accountId: string): boolean {
     }
     state.clearAll = { failedAt: Date.now(), observedById }
     state.verifiedSinceClear.clear()
+    persistClearPendingMarker(accountId, state.clearAll)
     return false
   }
 
@@ -1164,6 +1428,7 @@ export function clearModelKeys(accountId: string): boolean {
 
   if (allRemoved) {
     pendingState.delete(accountId)
+    removePersistedClearPendingMarker(accountId)
     clearLastSeen(accountId)
     clearLastTombstoneRev(accountId)
     clearUnpropagatedTombstone(accountId)
@@ -1176,7 +1441,7 @@ export function clearModelKeys(accountId: string): boolean {
   }
 
   const state = getOrCreatePendingState(accountId)
-  const observedById = new Map<string, { raw: string; rev: string | null }>()
+  const observedById = new Map<string, { raw: string | null; rev: string | null }>()
   for (const [id, rec] of accountRes.records.entries()) {
     if (rec.kind === 'key') {
       observedById.set(id, { raw: JSON.stringify(entryOf(rec)), rev: rec.rev })
@@ -1185,5 +1450,6 @@ export function clearModelKeys(accountId: string): boolean {
   }
   state.clearAll = { failedAt: Date.now(), observedById }
   state.verifiedSinceClear.clear()
+  persistClearPendingMarker(accountId, state.clearAll)
   return false
 }

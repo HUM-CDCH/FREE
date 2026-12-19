@@ -84,9 +84,21 @@ describe('model key cache', () => {
     const after = cache.handoff(ACCOUNT)
     expect(after.put(ID, address, KEY)).toBe(true)
     expect(cache.read(ACCOUNT, connection)).toBe(KEY)
-    // Removal is always safe: it only ever takes a key away.
-    before.remove(ID)
-    expect(cache.read(ACCOUNT, connection)).toBeNull()
+    // M3: Sign-out voids EVERY operation of a prior handoff, including unversioned removals.
+    expect(before.remove(ID)).toBe(false)
+    expect(cache.read(ACCOUNT, connection)).toBe(KEY)
+  })
+
+  it('M3: unversioned put cannot override a versioned replacement and exposes latestRevision for conflicts', () => {
+    const cache = createModelKeyCache()
+    const rev1 = '000176606000000:000000000000:taba'
+    const h = cache.handoff(ACCOUNT)
+    expect(h.put(ID, address, 'sk-versioned', rev1)).toBe(true)
+    expect(h.latestRevision(ID)).toBe(rev1)
+    // Legacy unversioned put from an older tab must NOT overwrite the versioned credential!
+    expect(h.put(ID, address, 'sk-legacy-stale')).toBe(false)
+    expect(cache.read(ACCOUNT, connection)).toBe('sk-versioned')
+    expect(h.latestRevision(ID)).toBe(rev1)
   })
 
   it('retain drops keys of removed, re-addressed or keyless connections and keeps the rest', () => {
@@ -259,5 +271,27 @@ describe('model key cache', () => {
     expect(h.put(ID, address, 'sk-versioned-v4', REV_4)).toBe(true)
     expect(h.remove(ID, undefined)).toBe(false)
     expect(cache.read(ACCOUNT, connection)).toBe('sk-versioned-v4')
+  })
+
+  it('retain prunes tombstones of deleted or keyless connections, and signed-out handoffs refuse versioned removals', () => {
+    const cache = createModelKeyCache()
+    const before = cache.handoff(ACCOUNT)
+    const REV_HIGH = '009999999999999:000000000000:z'
+    const REV_LOW = '001766060000001:000000000000:a'
+
+    expect(before.remove(ID, REV_HIGH)).toBe(true)
+    expect(before.put(ID, address, 'sk-blocked', REV_LOW)).toBe(false)
+
+    // Deleting the connection via retain() clears its revision tombstone.
+    cache.retain(ACCOUNT, [])
+    expect(before.put(ID, address, 'sk-after-retain', REV_LOW)).toBe(true)
+    expect(cache.read(ACCOUNT, connection)).toBe('sk-after-retain')
+
+    // After sign-out, a pre-sign-out handoff cannot write a versioned removal tombstone.
+    cache.forgetAccount(ACCOUNT)
+    expect(before.remove(ID, REV_HIGH)).toBe(false)
+    const after = cache.handoff(ACCOUNT)
+    expect(after.put(ID, address, 'sk-fresh-session', REV_LOW)).toBe(true)
+    expect(cache.read(ACCOUNT, connection)).toBe('sk-fresh-session')
   })
 })

@@ -107,31 +107,19 @@ export function foldCutCorrections<T extends FoldableCorrectionRow>(
           legacyEdited.clear()
         }
       } else if (row.slot === CELLS_SLOT) {
-        const sameSnapshot = row.snapshotVersion === snapshotVersion
-        const carriesForward =
-          row.snapshotVersion < snapshotVersion &&
-          value !== undefined &&
-          row.digest === legacyValueDigest(value)
-        if (sameSnapshot || carriesForward) {
-          const rebase = (p: readonly (string | number)[]): ResultPath =>
-            value &&
-            p.length > value.path.length &&
-            p[0] === 'records' &&
-            p[2] === value.path[2] &&
-            p[1] !== value.path[1]
-              ? [p[0], value.path[1]!, ...p.slice(2)]
-              : [...p]
+        // Cell approvals and cell edits belong strictly to their named snapshot (ADR 0049).
+        if (row.snapshotVersion === snapshotVersion) {
           projected = row
-          approvedCells = row.decision.approvedCells ? row.decision.approvedCells.map(rebase) : []
+          approvedCells = row.decision.approvedCells ? row.decision.approvedCells.map(p => [...p]) : []
           editedCells = row.decision.editedCells
-            ? row.decision.editedCells.map(e => ({ ...e, path: rebase(e.path) }))
+            ? row.decision.editedCells.map(e => ({ ...e, path: [...e.path] }))
             : []
           hasLegacyCells = false
           legacyApproved.clear()
           legacyEdited.clear()
         }
       } else {
-        if (!value || row.digest !== legacyValueDigest(value)) continue
+        if (row.snapshotVersion !== snapshotVersion || !value || row.digest !== legacyValueDigest(value)) continue
         hasLegacyCells = true
         const path = [...value.path, ...(JSON.parse(row.slot) as ResultPath)]
         if (row.decision.action === 'PENDING') {

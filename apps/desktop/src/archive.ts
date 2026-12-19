@@ -1245,6 +1245,7 @@ function scrubArchiveAuthUrls(
       const forgetConn = db.prepare(
         "UPDATE connection SET name=?, baseUrl=?, legacyModel=?, state='forgotten' WHERE profile=? AND id=?",
       )
+      const gensByProfile = readKeychainGensForScrub(db)
       const deleteRoute = tableNames.has('route')
         ? db.prepare('DELETE FROM route WHERE profile=? AND connectionId=?')
         : null
@@ -1265,13 +1266,19 @@ function scrubArchiveAuthUrls(
           continue
         }
         if (String(row.state) !== 'forgotten' && String(row.credential) === 'remembered') {
-          const accounts = connectionKeyringAccountsForV7Row(String(row.profile), {
-            id: String(row.id),
-            provider: String(row.provider),
-            baseUrl: base,
-            keyBinding: String(row.keyBinding),
-            legacyModel,
-          })
+          const profile = String(row.profile)
+          const id = String(row.id)
+          const accounts = connectionKeyringAccountsForV7Row(
+            profile,
+            {
+              id,
+              provider: String(row.provider),
+              baseUrl: base,
+              keyBinding: String(row.keyBinding),
+              legacyModel,
+            },
+            gensByProfile[profile]?.[id],
+          )
           for (const account of accounts) {
             if (verifiedDeletedKeyringAccounts && !verifiedDeletedKeyringAccounts.has(account)) {
               throw new ArchiveError('keyring_unavailable')
@@ -1727,6 +1734,24 @@ function markRestoredJobsClean(db: DatabaseSync): boolean {
   return changed
 }
 
+function scrubBackupKeychainPreferences(db: DatabaseSync): boolean {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get()) return false
+  // Keychain generation and pending-account journals are keyed by the local archive filesystem path
+  // and reference OS keychain entries bound to this machine — never copy or restore them across backups.
+  // Clear any pending local compaction marker as well because backups are created via VACUUM INTO.
+  const result = db.prepare(
+    "DELETE FROM preference WHERE key IN ('keychainGen','keychainPendingDelete','keychainPendingStage','archiveVacuumPending')",
+  ).run()
+  if (
+    db.prepare(
+      "SELECT 1 FROM preference WHERE key IN ('keychainGen','keychainPendingDelete','keychainPendingStage','archiveVacuumPending') LIMIT 1",
+    ).get()
+  ) {
+    invalid()
+  }
+  return result.changes > 0
+}
+
 function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
   db.exec('PRAGMA secure_delete=ON')
   let modified = false
@@ -1740,6 +1765,9 @@ function scrubBackupSnapshot(db: DatabaseSync, hasConnections: boolean): void {
     if (db.prepare('SELECT 1 FROM connection').get()) invalid()
     if (hasRoute && db.prepare('SELECT 1 FROM route').get()) invalid()
     if (hasAssign && db.prepare('SELECT 1 FROM assignment').get()) invalid()
+    modified = true
+  }
+  if (scrubBackupKeychainPreferences(db)) {
     modified = true
   }
   if (markRestoredJobsClean(db)) {
@@ -2095,6 +2123,40 @@ function assets(rows: ReturnType<typeof check>['rows'], source: string, destinat
 export type MigrateOptions = {
   deletedKeyringAccounts?: ReadonlySet<string>
   deleteKeyringAccount?: (account: string) => void
+  vacuum?: (db: DatabaseSync) => void
+}
+
+const VACUUM_PENDING_KEY = 'archiveVacuumPending'
+
+function hasArchiveVacuumPending(db: DatabaseSync): boolean {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get()) return false
+  const row = db.prepare('SELECT value FROM preference WHERE key=?').get(VACUUM_PENDING_KEY) as
+    | { value?: unknown }
+    | undefined
+  return row?.value === '1'
+}
+
+function setArchiveVacuumPendingInTx(db: DatabaseSync): void {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get()) return
+  db.prepare(
+    "INSERT INTO preference(key, value) VALUES(?, '1') ON CONFLICT(key) DO UPDATE SET value='1'",
+  ).run(VACUUM_PENDING_KEY)
+}
+
+function runArchiveCompaction(db: DatabaseSync, options?: MigrateOptions): void {
+  try {
+    if (options?.vacuum) options.vacuum(db)
+    else db.exec('VACUUM')
+  } catch {
+    throw new ArchiveError('compaction_failed')
+  }
+  try {
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preference'").get()) {
+      db.prepare('DELETE FROM preference WHERE key=?').run(VACUUM_PENDING_KEY)
+    }
+  } catch {
+    throw new ArchiveError('compaction_failed')
+  }
 }
 
 function preflightMigrate(db: DatabaseSync) {
@@ -2709,7 +2771,12 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
     const { version, initialized } = preflightMigrate(db)
     const scrubbedKeyringAccounts: string[] = []
     const needsCurrentScrub = version === CURRENT_VERSION ? currentArchiveNeedsAuthScrub(db) : true
-    if (version === CURRENT_VERSION && !needsCurrentScrub) {
+    const vacuumPending = version === CURRENT_VERSION ? hasArchiveVacuumPending(db) : false
+    if (version === CURRENT_VERSION && !needsCurrentScrub && !vacuumPending) {
+      return { scrubbedKeyringAccounts }
+    }
+    if (version === CURRENT_VERSION && !needsCurrentScrub && vacuumPending) {
+      runArchiveCompaction(db, options)
       return { scrubbedKeyringAccounts }
     }
     if (version === CURRENT_VERSION) {
@@ -2740,11 +2807,14 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
         if (!db.isTransaction) invalid()
         verifyHistory(db, initialized, true)
         modified = scrubArchiveAuthUrls(db, scrubbedKeyringAccounts, verifiedDeleted)
-        if (modified) verifyCheckpoints(db)
+        if (modified) {
+          verifyCheckpoints(db)
+          setArchiveVacuumPendingInTx(db)
+        }
         db.exec('COMMIT')
         if (db.isTransaction) invalid()
       } finally { if (db.isTransaction) db.exec('ROLLBACK') }
-      if (modified) db.exec('VACUUM')
+      if (modified || vacuumPending) runArchiveCompaction(db, options)
       return { scrubbedKeyringAccounts }
     }
     // Queue does not own the writer yet. Publish the entire schema and version together.
@@ -2940,6 +3010,7 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
       if (version < 8) db.exec(additionsV8)
       if (version < 9) db.exec(REPROCESS_DDL)
       if (version < 10) db.exec(SCHEMA_OPERATIONS_DDL)
+      if (needsVacuum) setArchiveVacuumPendingInTx(db)
       db.exec('PRAGMA user_version=' + CURRENT_VERSION)
       // Check the actual result even if SQLite ignored a statement without reporting an error.
       if (catalog(db).version !== CURRENT_VERSION || db.prepare('PRAGMA foreign_key_check').get()) invalid()
@@ -2947,7 +3018,8 @@ export function migrate(db: DatabaseSync, options?: MigrateOptions): { scrubbedK
       if (db.isTransaction) invalid()
       if (needsVacuum) {
         // Compact migrated database so no scrubbed legacy auth-URL bytes remain in unallocated SQLite pages.
-        db.exec('VACUUM')
+        // If compaction fails after commit, `archiveVacuumPending` remains persisted and is retried on next open.
+        runArchiveCompaction(db, options)
       }
       return { scrubbedKeyringAccounts }
     } finally {
@@ -3010,7 +3082,10 @@ function install(source: string, destination: string, live?: DatabaseSync) {
       const rw = new DatabaseSync(snapshot, { defensive: true })
       try {
         rw.exec('PRAGMA trusted_schema=OFF')
+        rw.exec('PRAGMA secure_delete=ON')
+        const scrubbedPrefs = scrubBackupKeychainPreferences(rw)
         markRestoredJobsClean(rw)
+        if (scrubbedPrefs) rw.exec('VACUUM')
       } finally {
         rw.close()
       }

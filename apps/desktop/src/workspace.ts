@@ -3059,7 +3059,7 @@ export class Workspace {
           .parse(params)
         const ocrModel = p.ocrModel ?? this.readPreferences(this.preparation?.inventory() ?? []).ocrModel
         const layout = p.layout != null ? normalizeSourceLayout(p.layout) : undefined
-        return library.importPDF(p.projectId, p.path, p.ocr, ocrModel, layout).then(visible)
+        return this.ingestions.importFile(p.projectId, p.path, p.ocr, ocrModel, layout).then(visible)
       }
       case 'queueSourceReprocess':
       case 'reprocess': {

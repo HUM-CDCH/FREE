@@ -58,6 +58,7 @@ _attempts: OrderedDict[str, OrderedDict[bytes, int]] = OrderedDict()
 _kept = 0  # counts kept over all attempts
 _attempts_lock = threading.Lock()
 _attempt: ContextVar[str | None] = ContextVar("counting_attempt", default=None)
+_reuse_compiled: ContextVar[bool] = ContextVar("counting_reuse_compiled", default=True)
 # Work a planning round compiled from kept counts and saved replies (`unified.extract`: a finished entry, read and
 # published) is scoped to its attempt and served tokenizers. `forget` drops both caches, but their LRUs are independent:
 # count eviction does not evict work, and work eviction leaves counts. Work keeps the last CACHED_ATTEMPTS attempts
@@ -68,13 +69,25 @@ _compiled: OrderedDict[str, dict[bytes, Any]] = OrderedDict()
 
 
 @contextmanager
-def counting(attempt: str) -> Iterator[None]:
+def counting(attempt: str, *, reuse_compiled: bool = True) -> Iterator[None]:
     """Counts made inside are kept for the rest of `attempt`'s planning rounds in this process."""
     token = _attempt.set(attempt)
+    reuse_token = _reuse_compiled.set(reuse_compiled)
     try:
         yield
     finally:
+        _reuse_compiled.reset(reuse_token)
         _attempt.reset(token)
+
+
+@contextmanager
+def without_compiled_reuse() -> Iterator[None]:
+    """Keep token counts cached while disabling compiled-entry reuse (e.g. Desktop per-round Publications)."""
+    token = _reuse_compiled.set(False)
+    try:
+        yield
+    finally:
+        _reuse_compiled.reset(token)
 
 
 def forget(attempt: str) -> None:
@@ -89,6 +102,8 @@ def compiled(key: Any, counters: Iterable[TokenCounter]) -> tuple[tuple | None, 
     """The work kept under `key` for the attempt being planned (None if none is), and where to keep new work (None
     while the counts `counters` make are not kept: outside an attempt, or a counter without a `_serving` identity:
     a server without a probe fingerprint; Codex's and Claude Code's computed reservations have one from their policy and model)."""
+    if not _reuse_compiled.get():
+        return None, None
     attempt, servings = _attempt.get(), [getattr(counter, "_serving", None) for counter in counters]
     if attempt is None or not servings or None in servings:
         return None, None

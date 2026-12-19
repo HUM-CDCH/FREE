@@ -31,8 +31,10 @@ export class ModelKeyRequiredError extends ApiError {
 export type ModelKeyHandoff = {
   /** Stores the key unless the account signed out or a newer revision is already held; says whether it did. */
   put(connectionId: string, address: ModelKeyAddress, key: string, revision?: string): boolean
-  /** Removes the key unless a newer revision is already held; says whether the removal applied (P4R7-8). */
-  remove(connectionId: string, revision?: string): boolean
+  /** Removes the key unless the account signed out or a newer revision is already held; says whether it applied. */
+  remove(connectionId: string, revision?: string, recordTombstone?: boolean): boolean
+  /** Authoritative revision currently held by Studio for `connectionId`, or `null` if unversioned/absent/signed-out. */
+  latestRevision(connectionId: string): string | null
 }
 
 /** Studio's in-memory copy of the keys pages hand it, per Researcher Account and Model Connection. Never persisted. */
@@ -80,15 +82,20 @@ export function createModelKeyCache(): ModelKeyCache {
         }
       }
       latestRevisions.set(at, { rev: revision, kind: 'put' })
-    } else if (current !== undefined && current.kind === 'remove') {
-      // An unversioned stale put cannot resurrect a versioned removal.
+    } else if (current !== undefined) {
+      // M3: An unversioned legacy put cannot override ANY versioned state (put or removal).
       return false
     }
     held.set(at, { provider: address.provider, baseUrl: address.baseUrl, key })
     for (const wake of [...(waiters.get(at) ?? [])]) wake()
     return true
   }
-  const applyRemove = (accountId: string, connectionId: string, revision?: string): boolean => {
+  const applyRemove = (
+    accountId: string,
+    connectionId: string,
+    revision?: string,
+    recordTombstone = true,
+  ): boolean => {
     const at = slot(accountId, connectionId)
     const current = latestRevisions.get(at)
     if (revision === undefined) {
@@ -100,8 +107,12 @@ export function createModelKeyCache(): ModelKeyCache {
     if (current !== undefined && compareModelKeyRevisions(revision, current.rev) < 0) {
       return false
     }
-    // Equal-revision removal wins over put (P4R8-6) and records kind: 'remove'.
-    latestRevisions.set(at, { rev: revision, kind: 'remove' })
+    // Equal-revision removal wins over put (P4R8-6) and records kind: 'remove' when tracked.
+    if (recordTombstone) {
+      latestRevisions.set(at, { rev: revision, kind: 'remove' })
+    } else {
+      latestRevisions.delete(at)
+    }
     held.delete(at)
     return true
   }
@@ -126,8 +137,14 @@ export function createModelKeyCache(): ModelKeyCache {
           if ((signOuts.get(accountId) ?? 0) !== began) return false
           return applyPut(accountId, connectionId, address, key, revision)
         },
-        remove(connectionId, revision) {
-          return applyRemove(accountId, connectionId, revision)
+        remove(connectionId, revision, recordTombstone = true) {
+          // M3: Sign-out voids every operation on an earlier handoff, including unversioned removals.
+          if ((signOuts.get(accountId) ?? 0) !== began) return false
+          return applyRemove(accountId, connectionId, revision, recordTombstone)
+        },
+        latestRevision(connectionId) {
+          if ((signOuts.get(accountId) ?? 0) !== began) return null
+          return latestRevisions.get(slot(accountId, connectionId))?.rev ?? null
         },
       }
     },
@@ -136,6 +153,10 @@ export function createModelKeyCache(): ModelKeyCache {
       for (const at of ofAccount(accountId)) {
         const connection = current.get(at.slice(accountId.length + 1))
         if (!connection || !sameModelKeyAddress(held.get(at)!, connection)) held.delete(at)
+      }
+      for (const at of [...latestRevisions.keys()]) {
+        if (!at.startsWith(`${accountId}\u0000`)) continue
+        if (!current.has(at.slice(accountId.length + 1))) latestRevisions.delete(at)
       }
     },
     read(accountId, connection) {

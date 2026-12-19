@@ -30,6 +30,7 @@ export function archiveMessage(error: unknown) {
     case 'archive_busy': return 'Pause extractions and wait for other work to finish before changing archives or creating a backup.'
     case 'unsupported_version': return 'This version of FREE cannot open the archive. Use a compatible version.'
     case 'migration_failed': return 'Archive upgrade interrupted. Check disk space and permissions, then reopen FREE.'
+    case 'compaction_failed': return 'Archive upgrade finished, but compaction was interrupted. Free disk space and reopen FREE to complete compaction.'
     case 'keyring_unavailable': return 'The operating system keychain is locked or unavailable. Unlock your keychain, quit FREE, and reopen it to open your original archive without restoring a backup.'
     case 'backup_failed': return 'Backup failed. Check disk space and choose a local folder you can write to.'
     case 'invalid_archive': return 'Invalid archive. Choose a complete backup in a local folder without links.'
@@ -89,7 +90,7 @@ export function createArchiveControl(
       setNotice('')
       setError('')
       try {
-        if ((method === 'restore' || method === 'rollback') && beforeInstallUpdate) {
+        if ((method === 'backup' || method === 'restore' || method === 'rollback') && beforeInstallUpdate) {
           try {
             await beforeInstallUpdate()
           } catch (reason) {

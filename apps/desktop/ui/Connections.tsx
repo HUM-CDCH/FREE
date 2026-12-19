@@ -1855,14 +1855,17 @@ export function SavedConnectionsSection() {
             </div>
           </div>
           <p className="font-mono">
-            {baseUrl}
             {provider === 'codex-cli'
-              ? ' · ChatGPT account'
+              ? `${baseUrl} · ChatGPT account`
               : provider === 'claude-code'
-                ? ' · Claude Code CLI'
+                ? `${baseUrl} · Claude Code CLI`
                 : provider === 'ollama'
-                  ? ''
-                  : '/chat/completions'}
+                  ? baseUrl
+                  : provider === 'anthropic'
+                    ? `${baseUrl.replace(/\/+$/, '')}/messages`
+                    : provider === 'google'
+                      ? `${baseUrl.replace(/\/+$/, '')}${hasModel ? `/models/${model}:generateContent` : '/models'}`
+                      : `${baseUrl.replace(/\/+$/, '')}/chat/completions`}
           </p>
           {!hasModel && (
             <p className="text-ink-muted">

@@ -1520,4 +1520,87 @@ describe('Web ProviderConfigApi model listings', () => {
     await expect(api.readIngestionListing!()).resolves.toBeNull()
     await expect(api.readExtractionListing!()).resolves.toEqual(EXTRACTION_LISTING)
   })
+
+  it('M6: swapping ProviderConfigApi while mounted remounts the editor, dropping dirty draft state and ignoring late Apply responses', async () => {
+    const applyGate = Promise.withResolvers<ModelConfig>()
+    const cfgA: ModelConfig = {
+      connections: [
+        { id: OPENAI_ID, name: 'Workspace A Connection', provider: 'openai', baseUrl: OPENAI_BASE, hasKey: true },
+      ],
+      routes: { interaction: null, schemaSuggestion: null },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    }
+    const cfgB: ModelConfig = {
+      connections: [
+        { id: COMPAT_ID, name: 'Workspace B Connection', provider: 'openai-compatible', baseUrl: COMPAT_BASE, hasKey: false },
+      ],
+      routes: { interaction: null, schemaSuggestion: null },
+      extractionModels: {},
+      ingestionModels: {},
+      extractionSettings: {},
+    }
+    const makeApi = (scope: string, cfg: ModelConfig, applyFn: ProviderConfigApi['apply']): ProviderConfigApi => ({
+      scopeId: () => scope,
+      load: vi.fn(async () => ({
+        config: cfg,
+        providers: PROVIDERS,
+        deployment: { connections: [], defaultRoute: null },
+        keyStates: {},
+        extractionListing: null,
+        ingestionListing: null,
+      })),
+      probe: vi.fn(async () => ({ checkedAt: '2026-12-18T00:00:00Z', status: 'connected' as const, message: 'OK', catalog: [] })),
+      apply: applyFn,
+      subscribeSaved: () => () => {},
+    })
+
+    const applyA = vi.fn(() => applyGate.promise)
+    const applyB = vi.fn(async ({ config }) => config)
+    const apiA = makeApi('scope-a', cfgA, applyA)
+    const apiB = makeApi('scope-b', cfgB, applyB)
+
+    const { rerender } = render(
+      <ProviderConfigApiProvider api={apiA}>
+        <ProviderConfigPage onClose={() => {}} />
+      </ProviderConfigApiProvider>,
+    )
+    await waitFor(() => expect(screen.getByRole('tab', { name: /^Connections/ })).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('tab', { name: /^Connections/ }))
+    const nameInput = await waitFor(() => {
+      const input = screen.getByLabelText(/Name/i) as HTMLInputElement
+      expect(input.value).toBe('Workspace A Connection')
+      return input
+    })
+    // Dirty draft on API A and start an in-flight Apply.
+    fireEvent.change(nameInput, { target: { value: 'Dirty Draft From A' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    expect(applyA).toHaveBeenCalledOnce()
+
+    // Swap to API B while API A's Apply is still in flight -> editor remounts cleanly with B's state!
+    rerender(
+      <ProviderConfigApiProvider api={apiB}>
+        <ProviderConfigPage onClose={() => {}} />
+      </ProviderConfigApiProvider>,
+    )
+    await waitFor(() => expect(screen.getByRole('tab', { name: /^Connections/ })).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('tab', { name: /^Connections/ }))
+    await waitFor(() => {
+      const input = screen.getByLabelText(/Name/i) as HTMLInputElement
+      expect(input.value).toBe('Workspace B Connection')
+    })
+    expect(screen.queryByDisplayValue('Dirty Draft From A')).toBeNull()
+    expect(screen.queryByDisplayValue('Workspace A Connection')).toBeNull()
+
+    // Late resolution of API A's Apply must NOT overwrite API B's editor state!
+    applyGate.resolve({
+      ...cfgA,
+      connections: [{ ...cfgA.connections[0]!, name: 'Dirty Draft From A' }],
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect((screen.getByLabelText(/Name/i) as HTMLInputElement).value).toBe('Workspace B Connection')
+    expect(screen.queryByDisplayValue('Dirty Draft From A')).toBeNull()
+    expect(applyB).not.toHaveBeenCalled()
+  })
 })

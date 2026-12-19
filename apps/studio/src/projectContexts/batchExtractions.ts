@@ -201,6 +201,7 @@ export function createSpreadsheetBatchSchemaSuggestion(
   projectContextId: string,
   separator?: string,
   signal?: AbortSignal,
+  projectSpreadsheetVersionId?: string,
 ): Promise<BatchSchemaSuggestion> {
   return trackSchemaWrite(
     projectContextId,
@@ -212,6 +213,7 @@ export function createSpreadsheetBatchSchemaSuggestion(
           body: JSON.stringify(
             batchSchemaSuggestionCreateFromSpreadsheetRequestSchema.parse({
               projectContextId,
+              ...(projectSpreadsheetVersionId !== undefined ? { projectSpreadsheetVersionId } : {}),
               separator,
             }),
           ),

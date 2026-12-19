@@ -42,6 +42,9 @@ flowchart LR
 | `grounding.py` | Ground Article values in their passages. The `semantic`, `quoted`, `spans` and `off` techniques share one call shape; `technique` maps `article.grounding` (omitted: `semantic`) to one, and `assembly.py` calls it without knowing which. |
 | `acceptance.py` | Type Catalog values to their fields. |
 | `value_mark.py` | Place a linked value's printing on the run's own `input.pdf` (ADR 0031): pdfium's characters under the anchor's box, matched only where the value and its surroundings print once, one box per printed line; on a block the OCR model read, only where the rendered page image confirms its text layer. The one read of the PDF in extraction. |
+| `scan_mark.py` | Locate printed words on scanned blocks using Tesseract TSV word boxes for placement only, never canonical text. |
+| `desktop_tesseract.py` / `desktop_tesseract.json` | Desktop-only verified opt-in Tesseract 5 (`tesserocr` wheel + pinned `tessdata_fast` digests) and trusted system Tesseract 5 lookup for `scan_mark.py`. |
+| `streamed_fields.py` | Project partial JSON chunks from streamed Article and Catalog field calls into read-only completed-field previews (re-exported by `workflows/streamed_fields.py` for DBOS workers). |
 | `locate.py` | Locate a quoted value in a block's own text as raw code-point spans, matching on a normalised view that maps back to raw offsets. |
 | `windows.py` | Partition Catalog source Units into counted windows with optional overlap. |
 | `catalog_result.py` | Place values and expose common canonical spans and cell Evidence. |

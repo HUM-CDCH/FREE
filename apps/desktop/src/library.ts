@@ -321,6 +321,8 @@ export class Library {
       throw Error('Project busy')
     }
     this.q.write(() => {
+      // Only an actively running job fences project deletion; queued jobs belonging to the deleted project
+      // are removed with the project and their admission pins are pruned immediately by Workspace.
       if (db.prepare("SELECT 1 FROM job WHERE project=? AND state='running'").get(id)) throw Error('Project busy')
       if (
         db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_ingestion'").get() &&
@@ -516,6 +518,12 @@ export class Library {
   sourceByDocument(projectId: string, documentId: string, check = true): Source {
     const row = this.q.db.prepare(
       sourceQuery + ' WHERE d.projectId=? AND d.id=? ORDER BY s.ordinal DESC LIMIT 1'
+    ).get(projectId, documentId)
+    return this.sourceRow(row, check)
+  }
+  firstSourceByDocument(projectId: string, documentId: string, check = true): Source {
+    const row = this.q.db.prepare(
+      sourceQuery + ' WHERE d.projectId=? AND d.id=? ORDER BY s.ordinal ASC LIMIT 1'
     ).get(projectId, documentId)
     return this.sourceRow(row, check)
   }

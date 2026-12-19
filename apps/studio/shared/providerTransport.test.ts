@@ -74,6 +74,13 @@ it('recognizes OpenAI’s explicit output-format refusals for Chat Completions a
   expect(rejectsOutputModeDiagnostic('Invalid parameter: \'response_format\' of type \'json_schema\' is not supported with model team/other:8b.', 'response_format', model)).toBe(false)
   expect(rejectsOutputModeDiagnostic('Invalid parameter: \'temperature\' is not supported with this model.', 'temperature', model)).toBe(false)
   expect(rejectsOutputModeDiagnostic('Invalid schema for response_format \'record\': In context=(), \'additionalProperties\' is required.', 'response_format', model)).toBe(false)
+  expect(rejectsOutputModeDiagnostic('Unknown parameter: \'text.format\'.', 'text.format', model)).toBe(true)
+  expect(rejectsOutputModeDiagnostic('\'text.format\' is not supported.', 'text.format', model)).toBe(true)
+  // M9: Generic explicit model refusals ("for this model" / "with this model") still trigger fallback.
+  expect(rejectsOutputModeDiagnostic('response_format is not supported for this model', 'response_format', model)).toBe(true)
+  expect(rejectsOutputModeDiagnostic('response_format is not supported with this model.', 'response_format', model)).toBe(true)
+  expect(rejectsOutputModeDiagnostic('structured outputs are unsupported for this model', null, model)).toBe(true)
+  expect(rejectsOutputModeDiagnostic('response_format is not supported for this model. Invalid schema.', 'response_format', model)).toBe(false)
 })
 
 it('stops a streaming consumer before handing it any chunk beyond the limit', async () => {

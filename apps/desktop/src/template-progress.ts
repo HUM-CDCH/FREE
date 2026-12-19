@@ -6,6 +6,7 @@ export type TemplateJob = {
   schemaId: string
   mode?: string | null
   state: string
+  completed?: boolean
   version: number
   reviewed: boolean
 }
@@ -24,7 +25,7 @@ export function phaseOf(
 }
 
 export function isCurrentExtraction(job: TemplateJob | undefined, source: string, schemaId: string | null) {
-  return job?.state === 'complete' && job.source === source && job.schemaId === schemaId
+  return Boolean(job && (job.completed ?? job.state === 'complete') && job.source === source && job.schemaId === schemaId)
 }
 
 /** The most recent job for this document and template is authoritative. A stale
@@ -42,7 +43,7 @@ export function templateMetrics(
     if (!isCurrentExtraction(job, doc.current, schemaId)) pending++
     if (!job) continue
     if (job.source !== doc.current) stale++
-    if (job.version <= 0 || !(job.state === 'complete' || (job.state === 'stopped' && job.reviewed))) continue
+    if (job.version <= 0 || !((job.completed ?? job.state === 'complete') || job.reviewed)) continue
     if (job.mode === 'single' && !job.reviewed && job.schemaId !== schemaId) continue
     extracted++
     if (job.reviewed) reviewed++

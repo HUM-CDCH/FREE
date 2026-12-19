@@ -461,4 +461,163 @@ describe('model key store', () => {
     expect(tabB.modelKeyFor(ACCOUNT, connX)).toBeNull()
     expect(modelKeyFor(ACCOUNT, connY)).toBe('sk-new-Y')
   })
+
+  it('unreadable-storage removal reconciliation uses revision order so a same-ms replacement by another tab survives', () => {
+    const fixedNow = 1_766_060_000_000
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow)
+    const slot = modelKeyStorageSlot(ACCOUNT, ID)
+
+    // Tab A fails to remove while storage is completely unreadable (observedRev & observedRaw both null).
+    const getThrow = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('storage offline')
+    })
+    const setThrow = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('storage offline')
+    })
+    const remThrow = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+      throw new Error('storage offline')
+    })
+    try {
+      expect(removeModelKey(ACCOUNT, ID)).toBe(false)
+    } finally {
+      getThrow.mockRestore()
+      setThrow.mockRestore()
+      remThrow.mockRestore()
+    }
+
+    // In the exact same millisecond, Tab B writes a strictly newer revision (counter 1 > 0) directly to storage.
+    const sameMsNewerRev = `${String(fixedNow).padStart(15, '0')}:000000000001:tabb`
+    localStorage.setItem(
+      slot,
+      JSON.stringify({ kind: 'key', provider: 'openai-compatible', baseUrl: BASE_A, key: 'sk-same-ms-winner', rev: sameMsNewerRev }),
+    )
+
+    // When storage recovers in Tab A, reconciliation must recognize Tab B's higher revision as superseded and keep it.
+    const result = reconcilePendingKeyRemovals(ACCOUNT)
+    expect(result.superseded).toEqual([ID])
+    expect(result.reconciled).toEqual([])
+    expect(modelKeyFor(ACCOUNT, connection)).toBe('sk-same-ms-winner')
+  })
+
+  it('H4: concurrent cross-tab write committed between Tab A read and setItem is NEVER overwritten (write or removal)', async () => {
+    const slot = modelKeyStorageSlot(ACCOUNT, ID)
+    expect(saveModelKey(ACCOUNT, connection, 'sk-rev-1')).toBe(true)
+
+    vi.resetModules()
+    const tabB = await import('./modelKeyStore')
+
+    // Interleave Tab B committing rev 3 between Tab A's initial read (rev 1) and Tab A's writeSingleV2Outcome pre-check.
+    const origGetItem = Storage.prototype.getItem
+    let tabBCommitted = false
+    const spy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, k: string) {
+      const value = origGetItem.call(this, k)
+      if (!tabBCommitted && k === slot) {
+        tabBCommitted = true
+        expect(tabB.saveModelKey(ACCOUNT, connection, 'sk-rev-3-winner')).toBe(true)
+      }
+      return value
+    })
+    try {
+      expect(saveModelKeyDetailed(ACCOUNT, connection, 'sk-rev-2-stale')).toBe('superseded')
+    } finally {
+      spy.mockRestore()
+    }
+    expect(modelKeyFor(ACCOUNT, connection)).toBe('sk-rev-3-winner')
+    expect(tabB.modelKeyFor(ACCOUNT, connection)).toBe('sk-rev-3-winner')
+
+    // Same interleaving on a stale removal: Tab B saves rev 4 between Tab A's read and removeModelKey's write.
+    let tabBReplacedAgain = false
+    const removeSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, k: string) {
+      const value = origGetItem.call(this, k)
+      if (!tabBReplacedAgain && k === slot) {
+        tabBReplacedAgain = true
+        expect(tabB.saveModelKey(ACCOUNT, connection, 'sk-rev-4-winner')).toBe(true)
+      }
+      return value
+    })
+    try {
+      expect(removeModelKey(ACCOUNT, ID)).toBe(true)
+    } finally {
+      removeSpy.mockRestore()
+    }
+    expect(modelKeyFor(ACCOUNT, connection)).toBe('sk-rev-4-winner')
+  })
+
+  it('H4: withModelKeyLock serializes same-millisecond writers so both observe strictly increasing revisions', async () => {
+    const fixedNow = 1_766_070_000_000
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow)
+    const { saveModelKeyDetailedLocked } = await import('./modelKeyStore')
+    const [r1, r2] = await Promise.all([
+      saveModelKeyDetailedLocked(ACCOUNT, connection, 'sk-first'),
+      saveModelKeyDetailedLocked(ACCOUNT, connection, 'sk-second'),
+    ])
+    expect(r1).toBe('saved')
+    expect(r2).toBe('saved')
+    expect(modelKeyFor(ACCOUNT, connection)).toBe('sk-second')
+    const stored = JSON.parse(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, ID))!)
+    expect(stored.rev).toMatch(new RegExp(`^0*${fixedNow}:0*1:`))
+  })
+
+  it('H5: replacing and removing X from a legacy v1 blob with X+Y removes X from v1 while preserving Y', () => {
+    const ID_X = ID
+    const ID_Y = '22222222-2222-4222-8222-222222222222'
+    const connX = connection
+    const connY = { ...connection, id: ID_Y, baseUrl: BASE_B }
+    const legacyKey = `free.modelKeys.v1:${ACCOUNT}`
+    localStorage.setItem(
+      legacyKey,
+      JSON.stringify({
+        [ID_X]: { provider: 'openai-compatible', baseUrl: BASE_A, key: 'sk-old-X' },
+        [ID_Y]: { provider: 'openai-compatible', baseUrl: BASE_B, key: 'sk-old-Y' },
+      }),
+    )
+
+    // Replace X -> creates v2 slot for X AND removes X from v1 blob while leaving Y intact!
+    expect(saveModelKey(ACCOUNT, connX, 'sk-new-X')).toBe(true)
+    const afterReplace = JSON.parse(localStorage.getItem(legacyKey)!)
+    expect(afterReplace).toEqual({
+      [ID_Y]: { provider: 'openai-compatible', baseUrl: BASE_B, key: 'sk-old-Y' },
+    })
+    expect(localStorage.getItem(legacyKey)).not.toContain('sk-old-X')
+
+    // Even if X's legacy entry somehow still existed alongside a v2 record (e.g. from older client),
+    // removing X MUST scrub X from the legacy v1 blob too while keeping Y intact!
+    localStorage.setItem(
+      legacyKey,
+      JSON.stringify({
+        [ID_X]: { provider: 'openai-compatible', baseUrl: BASE_A, key: 'sk-old-X-residual' },
+        [ID_Y]: { provider: 'openai-compatible', baseUrl: BASE_B, key: 'sk-old-Y' },
+      }),
+    )
+    expect(removeModelKey(ACCOUNT, ID_X)).toBe(true)
+    const afterRemove = JSON.parse(localStorage.getItem(legacyKey)!)
+    expect(afterRemove).toEqual({
+      [ID_Y]: { provider: 'openai-compatible', baseUrl: BASE_B, key: 'sk-old-Y' },
+    })
+    expect(localStorage.getItem(legacyKey)).not.toContain('sk-old-X-residual')
+    expect(modelKeyFor(ACCOUNT, connX)).toBeNull()
+    expect(modelKeyFor(ACCOUNT, connY)).toBe('sk-old-Y')
+  })
+
+  it('M5: failed clearModelKeys persists a clear-pending marker that suppresses surviving keys after module reload', async () => {
+    expect(saveModelKey(ACCOUNT, connection, 'sk-pre-signout')).toBe(true)
+    const remThrow = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+      throw new Error('storage locked')
+    })
+    try {
+      expect(clearModelKeys(ACCOUNT)).toBe(false)
+    } finally {
+      remThrow.mockRestore()
+    }
+    // Simulate full-page sign-out navigation destroying in-memory module state!
+    vi.resetModules()
+    const reloaded = await import('./modelKeyStore')
+    // Surviving key in localStorage MUST be suppressed (not automatically resubmitted on next login).
+    expect(reloaded.storedModelKeys(ACCOUNT)).toEqual({})
+    // Once reconciled after storage recovers, the surviving key is tombstoned and the marker is cleared.
+    const rec = reloaded.reconcilePendingKeyRemovals(ACCOUNT)
+    expect(rec.reconciled).toEqual([ID])
+    expect(reloaded.storedModelKeys(ACCOUNT)).toEqual({})
+    expect(JSON.parse(localStorage.getItem(modelKeyStorageSlot(ACCOUNT, ID))!)).toMatchObject({ kind: 'tombstone' })
+  })
 })

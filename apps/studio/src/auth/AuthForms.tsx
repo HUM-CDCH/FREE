@@ -2,7 +2,10 @@ import { useContext } from 'react'
 import type { ReactNode } from 'react'
 import { ResearcherSessionContext } from './sessionContext.ts'
 import {
+  clearModelKeyClearFailed,
   clearSessionSignedOut,
+  hasModelKeyClearFailed,
+  markModelKeyClearFailed,
   markSessionSignedOut,
 } from './sessionRecovery.ts'
 import Button from '../ui/Button.tsx'
@@ -43,10 +46,15 @@ function AuthCard({ title, description, children }: AuthCardProps) {
 
 export function SignOutButton() {
   const researcherSession = useContext(ResearcherSessionContext)
-  // Studio evicts its copy of the keys at logout; this browser's copy goes here.
+  // Studio evicts its copy of the keys at logout; this browser attempts to clear its copy and
+  // records any local cleanup failure without blocking server sign-out (M5).
   const signOut = () => {
     markSessionSignedOut()
-    if (researcherSession) clearModelKeys(researcherSession.session.account.id)
+    if (researcherSession && !clearModelKeys(researcherSession.session.account.id)) {
+      markModelKeyClearFailed()
+    } else {
+      clearModelKeyClearFailed()
+    }
   }
   return (
     <form
@@ -91,15 +99,24 @@ export function SessionFailure({ onRetry }: { onRetry: () => void }) {
 }
 
 export function SignedOutLanding() {
+  const localClearFailed = hasModelKeyClearFailed()
   return (
     <AuthCard
       title="You have signed out"
       description="Your FREE Studio session and local recovery data have been cleared."
     >
+      {localClearFailed && (
+        <p role="alert" className="mb-4 text-sm text-danger">
+          Your session was signed out, but this browser could not clear saved API keys from local storage. They will not be resent automatically; clear site storage for this origin to remove them.
+        </p>
+      )}
       <form
         action={browserStudioPath('/auth/login')}
         method="get"
-        onSubmit={clearSessionSignedOut}
+        onSubmit={() => {
+          clearSessionSignedOut()
+          clearModelKeyClearFailed()
+        }}
       >
         <Button type="submit" variant="positive" size="md" className="w-full">
           Sign in with Microsoft

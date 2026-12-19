@@ -369,8 +369,8 @@ test('recognizes fractional-second custom date/time header formats matching Web 
             cells: [
               { c: 1, v: { num: 46295, style: 1 } }, // yyyy-mm-dd hh:mm:ss.000 -> 2026-09-30T00:00:00.000Z
               { c: 2, v: { num: 46295, style: 2 } }, // [$-409]yyyy-mm-dd hh:mm:ss.000;@ -> 2026-09-30T00:00:00.000Z
-              { c: 3, v: { num: 46295.5, style: 3 } }, // hh:mm:ss.0 -> 2026-09-30T12:00:00.000Z
-              { c: 4, v: { num: 46295, style: 4 } }, // [ss].000 -> 2026-09-30T00:00:00.000Z
+              { c: 3, v: { num: 0.5, style: 3 } }, // hh:mm:ss.0 (pure time-of-day) -> stays raw '0.5', NOT 1899-12-31
+              { c: 4, v: { num: 46295, style: 4 } }, // [ss].000 (elapsed duration) -> stays raw '46295'
               { c: 5, v: { num: 12, style: 5 } }, // 0000 -> 0012
               { c: 6, v: { num: 46295, style: 6 } }, // #,##0.00 -> 46295
               { c: 7, v: { num: 46295, style: 7 } }, // 0.00s -> 46295
@@ -387,8 +387,8 @@ test('recognizes fractional-second custom date/time header formats matching Web 
     [
       '2026-09-30T00:00:00.000Z',
       '2026-09-30T00:00:00.000Z',
-      '2026-09-30T12:00:00.000Z',
-      '2026-09-30T00:00:00.000Z',
+      '0.5',
+      '46295',
       '0012',
       '46295',
       '46295',
@@ -396,7 +396,7 @@ test('recognizes fractional-second custom date/time header formats matching Web 
   )
 })
 
-test('converts Excel 1900 date serials accurately before and after the Lotus 1-2-3 leap-year offset (serials 1..59 vs >=61)', async () => {
+test('converts Excel 1900 date serials accurately before and after the Lotus 1-2-3 leap-year offset and keeps fictitious serial 60 distinct (L2)', async () => {
   const stylesXml = `<?xml version="1.0" encoding="UTF-8"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <numFmts count="1">
@@ -419,8 +419,9 @@ test('converts Excel 1900 date serials accurately before and after the Lotus 1-2
             cells: [
               { c: 1, v: { num: 1, style: 1 } }, // Jan 1, 1900
               { c: 2, v: { num: 59, style: 1 } }, // Feb 28, 1900
-              { c: 3, v: { num: 61, style: 1 } }, // Mar 1, 1900
-              { c: 4, v: { num: 46295, style: 1 } }, // Sep 30, 2026
+              { c: 3, v: { num: 60, style: 1 } }, // Fictitious 1900-02-29 -> stays distinct raw '60'
+              { c: 4, v: { num: 61, style: 1 } }, // Mar 1, 1900
+              { c: 5, v: { num: 46295, style: 1 } }, // Sep 30, 2026
             ],
           },
         ],
@@ -434,6 +435,7 @@ test('converts Excel 1900 date serials accurately before and after the Lotus 1-2
     [
       '1900-01-01T00:00:00.000Z',
       '1900-02-28T00:00:00.000Z',
+      '60',
       '1900-03-01T00:00:00.000Z',
       '2026-09-30T00:00:00.000Z',
     ],

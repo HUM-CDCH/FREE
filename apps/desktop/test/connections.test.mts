@@ -488,3 +488,64 @@ test('containsAuthUrl and Connections secret screening detect literal Unicode-es
     )
   }
 })
+
+test('L3: recoverPendingKeychainCleanup transitions revoked connections to forgotten once keyring deletion succeeds', async () => {
+  const db = new DatabaseSync(':memory:')
+  const q = new Queue(db)
+  db.exec(`CREATE TABLE IF NOT EXISTS preference(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;`)
+  const store = new Map<string, string>()
+  let locked = false
+  const entry = async (_service: string, account: string) => ({
+    async getPassword() {
+      if (locked) throw Error('locked')
+      return store.get(account) ?? null
+    },
+    async setPassword(secret: string) {
+      if (locked) throw Error('locked')
+      store.set(account, secret)
+    },
+    async deleteCredential() {
+      if (locked) throw Error('locked')
+      return store.delete(account)
+    },
+  })
+  const c = new Connections(q, 'profile-l3', entry)
+  const added = await c.add({
+    provider: 'openai',
+    model: 'gpt-4.1-mini',
+    apiKey: 'sk-l3-startup-cleanup-test',
+    remember: true,
+  })
+  assert.equal(store.size, 1)
+
+  // Lock the keychain and remove the connection via applyProviderConfig: state becomes 'revoked' (removal pending).
+  locked = true
+  await c.applyProviderConfig({
+    expectedConfigRevision: c.getConfigRevision(),
+    connections: [],
+    routes: { interaction: null, schemaSuggestion: null, fields: null, reasoning: null },
+    keys: [],
+    removedKeys: [],
+  })
+  const revokedRow = db.prepare('SELECT state FROM connection WHERE id=?').get(added.id) as { state: string }
+  assert.equal(revokedRow.state, 'revoked')
+  assert.equal(c.list().length, 1, 'revoked connection stays visible as removal pending while locked')
+
+  // Startup cleanup while still locked leaves it revoked.
+  await c.recoverPendingKeychainCleanup()
+  assert.equal(
+    (db.prepare('SELECT state FROM connection WHERE id=?').get(added.id) as { state: string }).state,
+    'revoked',
+  )
+
+  // Unlock keychain and run startup cleanup: credential is deleted AND connection transitions to 'forgotten'!
+  locked = false
+  await c.recoverPendingKeychainCleanup()
+  assert.equal(store.size, 0, 'pending keychain credential must be deleted')
+  assert.equal(
+    (db.prepare('SELECT state FROM connection WHERE id=?').get(added.id) as { state: string }).state,
+    'forgotten',
+    'successful startup keychain cleanup must finalize revoked connection to forgotten (L3)',
+  )
+  assert.equal(c.list().length, 0)
+})

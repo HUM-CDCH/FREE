@@ -27,7 +27,7 @@ export function committedVersion(version: number, latest: number, minimum: 0 | 1
 export function reviewPageWindow(input: ReviewPageInput, options?: { unbounded?: boolean }) {
   const offset = input.offset ?? 0
   const limit = options?.unbounded
-    ? Math.max(1, input.limit ?? Number.MAX_SAFE_INTEGER)
+    ? (input.limit ?? Number.MAX_SAFE_INTEGER)
     : Math.min(input.limit ?? 100, 500)
   if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1) return null
   return { offset, limit }

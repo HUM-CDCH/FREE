@@ -3265,3 +3265,50 @@ test('v6→v7 migration creates pre-upgrade v6 backup, matches fresh v7 DDL verb
   fallbackApp.close()
   live = undefined
 })
+
+test('M11: post-commit VACUUM failure throws compaction_failed, persists archiveVacuumPending, and retries compaction on next open', (t) => {
+  const v6 = legacyFixture(t, 6)
+  v6.db.exec(legacyConnectionsV6 + reviewsDdl)
+  const p = v6.createProject('https://user:pass@secret.example/proj')
+  assert.ok(p.id)
+
+  let vacuumCalls = 0
+  assert.throws(
+    () =>
+      migrate(v6.db, {
+        vacuum: () => {
+          vacuumCalls += 1
+          throw new Error('SQLITE_FULL: disk full during VACUUM')
+        },
+      }),
+    (err: Error) => err.message === 'compaction_failed',
+  )
+  assert.equal(vacuumCalls, 1)
+  assert.equal(ver(v6.db), CURRENT_VERSION, 'schema upgrade transaction committed before compaction')
+  const markerBefore = v6.db.prepare("SELECT value FROM preference WHERE key='archiveVacuumPending'").get() as
+    | { value?: string }
+    | undefined
+  assert.equal(markerBefore?.value, '1', 'archiveVacuumPending marker must survive post-commit VACUUM failure')
+
+  // Next open at CURRENT_VERSION MUST NOT skip compaction on the current-version fast path!
+  let secondVacuumCalls = 0
+  migrate(v6.db, {
+    vacuum: (db) => {
+      secondVacuumCalls += 1
+      db.exec('VACUUM')
+    },
+  })
+  assert.equal(secondVacuumCalls, 1, 'next migrate() at CURRENT_VERSION must run pending compaction')
+  const markerAfter = v6.db.prepare("SELECT value FROM preference WHERE key='archiveVacuumPending'").get()
+  assert.equal(markerAfter, undefined, 'archiveVacuumPending marker must be cleared after successful VACUUM')
+
+  // Subsequent open with no pending compaction is a true no-op.
+  let thirdVacuumCalls = 0
+  migrate(v6.db, {
+    vacuum: () => {
+      thirdVacuumCalls += 1
+    },
+  })
+  assert.equal(thirdVacuumCalls, 0)
+  v6.db.close()
+})

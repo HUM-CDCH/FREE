@@ -125,16 +125,22 @@ export function directory(db: DatabaseSync) {
 
   const hasReviews = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='finalization'").get()
   const reviewedExpr = hasReviews
-    ? `CASE WHEN j.state IN ('complete','stopped') AND j.version>0 THEN
-        (SELECT max(revision) FROM finalization WHERE job=j.id AND version=j.version)
-        >= coalesce((SELECT max(revision) FROM correction WHERE job=j.id AND version<=j.version),0) END AS reviewed`
-    : '0 AS reviewed'
+    ? `EXISTS (SELECT 1 FROM finalization WHERE job=j.id) AS reviewed,
+      CASE WHEN j.state='complete' AND j.version>0 THEN
+        coalesce((SELECT max(revision) FROM finalization WHERE job=j.id AND version=j.version)
+          >= coalesce((SELECT max(revision) FROM correction WHERE job=j.id AND version<=j.version),0), 0)
+        ELSE 0 END AS currentReviewed`
+    : '0 AS reviewed, 0 AS currentReviewed'
+  const completedExpr = `(j.state='complete' OR EXISTS (
+    SELECT 1 FROM checkpoint c WHERE c.job=j.id AND json_extract(c.header, '$.snapshot.coverage.processingComplete')=1
+  )) AS completed`
 
   // The newest request per template determines what is pending for that template.
   const jobs = db.prepare(`
     SELECT j.id,j.project,j.source,j.state,j.intent,j.version,r.documentId,
       s.inputs->>'mode' AS mode,s.inputs->>'schemaRevisionId' AS schemaId,s.inputs->>'batchId' AS batchId,
       sr.extractionSchemaId AS extractionSchemaId,
+      ${completedExpr},
       ${reviewedExpr}
     FROM job j JOIN selection s ON s.job=j.id AND s.id=j.selection
     LEFT JOIN source_revision r ON r.id=j.source
@@ -147,6 +153,7 @@ export function directory(db: DatabaseSync) {
     const { summary } = project
     summary.extractionCount++
     const complete = job.state === 'complete'
+    const completedOnce = Boolean(job.completed)
     if (job.mode === 'batch' || job.mode === 'sample' || job.batchId != null) {
       const hasExplicitBatchId = typeof job.batchId === 'string' && job.batchId.length > 0
       const id = hasExplicitBatchId ? String(job.batchId) : String(job.id)
@@ -167,7 +174,7 @@ export function directory(db: DatabaseSync) {
       batches.set(id, batch)
     }
 
-    if (complete && job.schemaId !== null && Number(job.version) > 0 && job.reviewed) {
+    if (complete && job.schemaId !== null && Number(job.version) > 0 && job.currentReviewed) {
       reviewedSchemaIds.add(String(job.schemaId))
     }
 
@@ -180,6 +187,7 @@ export function directory(db: DatabaseSync) {
         schemaId: String(job.schemaId),
         mode: job.mode == null ? null : String(job.mode),
         state: String(job.state),
+        completed: completedOnce,
         version: Number(job.version),
         reviewed: Boolean(job.reviewed),
       })

@@ -21,6 +21,7 @@ type RecoveryEnvelope = {
 
 const STORAGE_KEY = 'free.auth.recovery.v1'
 const SIGNED_OUT_KEY = 'free.auth.signed-out'
+const MODEL_KEY_CLEAR_FAILED_KEY = 'free.auth.model-key-clear-failed'
 const MAX_AGE_MILLISECONDS = 30 * 60 * 1000
 const MAX_ENTRY_COUNT = 10
 const MAX_SERIALIZED_BYTES = 1024 * 1024
@@ -232,6 +233,31 @@ export function clearSessionSignedOut(): void {
 export function isSessionSignedOut(): boolean {
   try {
     return storage()?.getItem(SIGNED_OUT_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+/** Remember that browser key cleanup failed during sign-out so the signed-out landing can warn the researcher (M5). */
+export function markModelKeyClearFailed(): void {
+  try {
+    storage()?.setItem(MODEL_KEY_CLEAR_FAILED_KEY, '1')
+  } catch {
+    // Storage is optional; server-side sign-out must never be blocked.
+  }
+}
+
+export function clearModelKeyClearFailed(): void {
+  try {
+    storage()?.removeItem(MODEL_KEY_CLEAR_FAILED_KEY)
+  } catch {
+    // Storage is optional.
+  }
+}
+
+export function hasModelKeyClearFailed(): boolean {
+  try {
+    return storage()?.getItem(MODEL_KEY_CLEAR_FAILED_KEY) === '1'
   } catch {
     return false
   }

@@ -449,6 +449,21 @@ def test_tableformer_gated_on_local_weights(tmp_path, monkeypatch):
     monkeypatch.setattr(pdf.settings, "artifacts_path", folders_with_tables["layout"].parent)
     _, has_tables_present = pdf._layout_weights()
     assert has_tables_present is True
+    # M1: Managed layout invocations with allow_adjacent_tables=False must ignore unverified adjacent TableFormer files.
+    captured_opts = []
+
+    class FakeConverter:
+        def __init__(self, format_options):
+            captured_opts.append(format_options[pdf.InputFormat.PDF].pipeline_options)
+
+        def convert(self, *_args, **_kw):
+            raise RuntimeError("stop-after-capture")
+
+    monkeypatch.setattr(pdf, "DocumentConverter", FakeConverter)
+    monkeypatch.setattr(pdf, "visible_text_source", lambda p: p)
+    with pytest.raises(RuntimeError, match="stop-after-capture"):
+        pdf._layout("cpu", tmp_path / "dummy.pdf", None, table_root=None, allow_adjacent_tables=False)
+    assert captured_opts[0].do_table_structure is False
     assert _network_events == []
 
 

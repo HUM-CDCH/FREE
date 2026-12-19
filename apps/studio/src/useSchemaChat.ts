@@ -840,6 +840,11 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     instructions.setDraft(typed ? `${asking}\n${typed}` : asking)
   }
 
+  const instructionDraftRef = useRef(instructions.draft)
+  useEffect(() => {
+    instructionDraftRef.current = instructions.draft
+  })
+
   // A message before the first schema asks the model what it is: a question is answered from the document, a message
   // that only declines is answered with NO_ACTION_REPLY, a request to change results is told there are none yet, any
   // other request (to generate or extract, or a "yes" to the step beside it) is the page's to carry out, and anything
@@ -849,7 +854,10 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
     const text = (message ?? instructions.draft).trim()
     const projectContextId = schema.operationScope()?.projectContextId
     if (!text || asking !== null || text.length > maxMessageLength) return
-    if (fromDraft) instructions.setDraft('')
+    if (fromDraft) {
+      instructionDraftRef.current = ''
+      instructions.setDraft('')
+    }
     if (!projectContextId || !sourceRepresentationId) {
       instructions.add(text)
       return
@@ -935,8 +943,10 @@ export function useSchemaChat({ schema, sourceRepresentationId, scope = null, tr
         (typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError')
       ) {
         // Stopped by the researcher: prepend back to draft without losing newer input, and persist nothing.
-        const typed = instructions.draft.trim()
-        instructions.setDraft(typed ? `${text}\n${typed}` : text)
+        const typed = instructionDraftRef.current.trim()
+        const restored = typed ? `${text}\n${typed}` : text
+        instructionDraftRef.current = restored
+        instructions.setDraft(restored)
         return
       }
       const errorMessage = err instanceof Error

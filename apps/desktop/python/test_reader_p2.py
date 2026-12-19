@@ -1303,3 +1303,87 @@ def test_pending_call_descriptors_emit_prompt_digest_reflecting_guidance(tmp_pat
     assert entry_g1["guidanceExamples"][0]["value"] == "Guidance One"
     assert entry_g1["guidanceOmissions"] == []
     assert entry_plain["guidanceExamples"] == []
+
+
+def test_guided_reply_replays_after_guidance_is_removed(tmp_path):
+    """A committed guided reply whose inputTokens exceeded context - base_max_tokens still replays when guidance is later removed."""
+    reader = _load_reader()
+    inputs = _make_catalog_fixture(tmp_path, {1: ["Entry 1: Alpha artifact"]}, replay_key_version=3)
+    # Complete discovery first so we reach the guided entry call.
+    answers: dict[str, dict] = {}
+    fresh: set[str] = set()
+    for _ in range(4):
+        st = reader.step(inputs, tmp_path, answers, None, fresh, guidance=[])
+        if all(p["stage"] != "discovery" for p in st["pending"]):
+            break
+        fresh = set()
+        for req in st["pending"]:
+            answers[req["key"]] = _reply_catalog(req, {"Entry 1:": "Alpha artifact"})
+            fresh.add(req["key"])
+    entry_req = reader.step(inputs, tmp_path, answers, None, (), guidance=[])["pending"][0]
+    # Simulate a previously committed guided reply whose inputTokens exceeded context - base_max_tokens
+    # because guidance examples expanded the prompt and shrank max_tokens, and guidance was later removed.
+    guided_input_tokens = inputs["contextTokens"] - entry_req["max_tokens"] + 50
+    base_reply = _reply_catalog(entry_req, {"Entry 1:": "Alpha artifact"})
+    answers[entry_req["key"]] = {
+        **base_reply,
+        "inputTokens": guided_input_tokens,
+        "outputTokens": 20,
+        "request": {
+            "examples": [{"id": "corr-1", "fieldId": "title"}],
+            "omissions": [],
+            "budget": None,
+        },
+    }
+    resumed = reader.step(inputs, tmp_path, answers, None, (), guidance=[], unit_cache={})
+    assert resumed["done"] is True
+    assert resumed["snapshot"]["values"][0]["modelValue"] == "Alpha artifact"
+
+
+def test_catalog_intermediate_checkpoint_retains_earlier_entries_under_counting(tmp_path):
+    """H1: Across multiple Desktop rounds inside tokens.counting(), completed entry A must stay in round 2's checkpoint when B completes and C is still pending."""
+    from kei_exp.kie.extract import tokens
+
+    reader = _load_reader()
+    inputs = _make_catalog_fixture(
+        tmp_path,
+        {1: ["Entry 1: Alpha artifact", "Entry 2: Beta artifact", "Entry 3: Gamma artifact"]},
+        replay_key_version=3,
+    )
+    # Use a served counter with a stable _serving fingerprint (like Codex/vLLM) so tokens.compiled() is active.
+    inputs["target"]["provider"] = "codex-cli"
+    answers: dict[str, dict] = {}
+    fresh: set[str] = set()
+    with tokens.counting("desktop", reuse_compiled=False):
+        for _ in range(4):
+            st = reader.step(inputs, tmp_path, answers, None, fresh, guidance=[])
+            if all(p["stage"] != "discovery" for p in st["pending"]):
+                break
+            fresh = set()
+            for req in st["pending"]:
+                answers[req["key"]] = _reply_catalog(
+                    req,
+                    {
+                        "Entry 1:": "Alpha artifact",
+                        "Entry 2:": "Beta artifact",
+                        "Entry 3:": "Gamma artifact",
+                    },
+                )
+                fresh.add(req["key"])
+        # Round 1: answer only Entry 1 -> intermediate checkpoint must contain Alpha.
+        pending = st["pending"]
+        assert len(pending) >= 1
+        req1 = pending[0]
+        answers[req1["key"]] = _reply_catalog(req1, {"Entry 1:": "Alpha artifact"})
+        st1 = reader.step(inputs, tmp_path, answers, None, {req1["key"]}, guidance=[])
+        assert st1["done"] is False
+        vals1 = [v["modelValue"] for v in st1["snapshot"]["values"]]
+        assert "Alpha artifact" in vals1
+
+        # Round 2: answer Entry 2 while Entry 3 remains pending -> checkpoint MUST retain BOTH Alpha and Beta!
+        req2 = st1["pending"][0]
+        answers[req2["key"]] = _reply_catalog(req2, {"Entry 2:": "Beta artifact"})
+        st2 = reader.step(inputs, tmp_path, answers, None, {req2["key"]}, guidance=[])
+        assert st2["done"] is False
+        vals2 = [v["modelValue"] for v in st2["snapshot"]["values"]]
+        assert "Alpha artifact" in vals2 and "Beta artifact" in vals2

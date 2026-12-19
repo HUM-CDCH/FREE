@@ -42,7 +42,7 @@ to open any named view. The focused repository and component views are:
 | `production_deployment` | Production Compose processes behind host or bundled nginx |
 | `canonical_processing` | Staged PDF to canonical artifacts and a Source Representation |
 | `durable_execution` | Admission, handoff, call checkpoints and retained results |
-| `review_and_export` | Corrections, named finalization and browser-side CSV/XLSX export |
+| `review_and_export` | Corrections, named finalization and CSV/XLSX/JSON export |
 
 The established runtime views remain:
 
@@ -100,8 +100,9 @@ tooling, credentials, model caches and scratch files are outside the map.
 | `apps/studio/api` | `studio.handlers`, `studio.ingestion`, `studio.suggestions`, `studio.provider_registry`, `studio.garbage` | [Handlers and workflow implementations](../../apps/studio/api/) |
 | `packages/db` | `studio.project_store`, `project_db`, `package_store` | [Prisma Next schema](../../packages/db/src/prisma/contract.prisma), [migrations and coordination SQL](../../packages/db/migrations/), [artifact store](../../packages/db/src/artifact-store.ts) |
 | `packages/extraction` | `studio.extraction_module` | [Public exports](../../packages/extraction/package.json), [saved-value contracts](../../packages/extraction/src/durable-contract.ts), [ADR 0017](../adr/0017-durable-extraction-control-and-call-checkpoints.md) |
-| `packages/extraction-result-export` | `studio.export` | [CSV/XLSX package](../../packages/extraction-result-export/src/), [typed projection](../../packages/extraction-result-export/src/durable.ts) |
+| `packages/extraction-result-export` | `studio.export` | [CSV/XLSX/JSON package](../../packages/extraction-result-export/src/), [typed projection](../../packages/extraction-result-export/src/durable.ts) |
 | `packages/studio-configuration` | `studio.configuration` | [Shared settings validation](../../packages/studio-configuration/src/index.mjs) |
+| `apps/desktop` | Local Tauri/SQLite desktop app (outside the web Compose diagram; shares Studio UI/contracts and `kei_exp` readers) | [Desktop README](../../apps/desktop/README.md), [Product contract](../product-contract.md#free-desktop) |
 | `apps/parsing_service/src/kei_exp/api.py` | `parsing_service.http_api` | [Read API](../../apps/parsing_service/src/kei_exp/api.py), [HTTP contract](../../apps/parsing_service/README.md#http-and-evidence-contract) |
 | `apps/parsing_service/src/kei_exp/workflows` | `parsing_service.parser.coordination` | [Worker contract](../../apps/parsing_service/README.md#runtime), [workflow fixtures](../../apps/parsing_service/tests/fixtures/contracts/) |
 | `apps/parsing_service/src/kei_exp/kie/stages`, page/rendering/geometry helpers | `parsing_service.parser.ingest` | [Ingestion stages](../../apps/parsing_service/src/kei_exp/kie/stages/), [page and spread cuts](../../apps/parsing_service/docs/ingest-cuts.md) |

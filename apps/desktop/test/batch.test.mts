@@ -13,6 +13,7 @@ import {
 import { sourceIngestionListingSchema } from '../../studio/shared/sourceDocumentIngestion.contract.ts'
 import type { ExportBatchMemberPin } from '../src/batch.ts'
 import { Connections } from '../src/connections.ts'
+import { directory } from '../src/directory.ts'
 import { Engine } from '../src/engine.ts'
 import { render } from '../src/export.ts'
 import { Library, type SourceLayout } from '../src/library.ts'
@@ -1185,4 +1186,233 @@ test('P3 R1 #10 & #15: listProjectExtractions retains per-template reviewedExtra
   assert.equal(docXReviews.length, 2, 'finalizing DocX under template B MUST NOT hide DocX review under template A (#10)')
   assert.ok(docXReviews.some(r => r.schemaRevisionId === revA.schemaRevisionId && r.extractionId === jobXA))
   assert.ok(docXReviews.some(r => r.schemaRevisionId === revB.schemaRevisionId && r.extractionId === jobXB))
+})
+
+test('H3 & M10: immutable Finalized Reviews survive edits, newer snapshots, and out-of-order finalization; completed-once survives reopening', async t => {
+  let seq = 0
+  const ctx = await setupWorkspace(t, {
+    runJob(job, q) {
+      seq += 1
+      q.publish(
+        job,
+        1,
+        {
+          answers: {},
+          snapshot: {
+            records: [{ title: `Run ${seq}` }],
+            values: [makeValue('v-title', job.inputs.selectionId, job.inputs.schemaRevisionId, `Run ${seq}`)],
+            coverage: { processingComplete: true },
+          },
+        },
+        true,
+      )
+    },
+  })
+  const proj = await ctx.call<{ id: string }>('createProject', { name: 'H3 and M10' })
+  const src = await ctx.lib.importPDF(proj.id, ctx.file)
+  const rev = await ctx.call<{ schemaRevisionId: string }>('initializeSchemaRevision', {
+    projectId: proj.id,
+    name: 'Template H3',
+    definition,
+  })
+
+  // Open batch 1 (older job) and complete it.
+  const b1 = await ctx.call<any>('openBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: rev.schemaRevisionId,
+    strategy: 'ARTICLE',
+    sourceDocumentIds: [src.documentId],
+    target: ctx.target,
+  })
+  await ctx.engine.idle()
+  const job1 = b1.batchExtraction.members[0].extractionId as string
+
+  // Finalize job1 at (v1, r1), then edit v-title (r2) WITHOUT re-finalizing.
+  await ctx.call('durableSaveCorrection', {
+    id: job1,
+    valueId: 'v-title',
+    snapshotVersion: 1,
+    expectedRevision: 0,
+    action: 'APPROVED',
+    included: false,
+    evidence: [],
+  })
+  await ctx.call('durableFinalize', { id: job1, snapshotVersion: 1, feedbackVersion: 1 })
+  await ctx.call('durableSaveCorrection', {
+    id: job1,
+    valueId: 'v-title',
+    snapshotVersion: 1,
+    expectedRevision: 1,
+    action: 'EDITED',
+    value: 'Edited after finalization',
+    included: false,
+    evidence: [],
+  })
+
+  // H3 scenario 1: Post-finalization edit MUST NOT drop job1 from reviewedExtractions or directory reviewed count!
+  const listAfterEdit = projectExtractionsResponseSchema.parse(
+    await ctx.call('listProjectExtractions', { projectId: proj.id }),
+  )
+  assert.equal(listAfterEdit.reviewedExtractions.length, 1)
+  assert.equal(listAfterEdit.reviewedExtractions[0]!.extractionId, job1)
+  assert.deepEqual(listAfterEdit.reviewedExtractions[0]!.review, { snapshotVersion: 1, feedbackVersion: 1 })
+  assert.equal(
+    directory(ctx.q.db).projects.find(p => p.id === proj.id)?.summary.reviewedSourceDocumentCount,
+    1,
+    'directory summary must keep document reviewed after post-finalization edit',
+  )
+
+  // M10 + H3 scenario 2: Reopen job1 via Change inputs (adoptSelection -> state='paused'), then publish v2.
+  const head1 = ctx.q.get(job1)
+  const staged = ctx.q.stageSelection(job1, head1.controlVersion, {
+    ...head1.inputs,
+    selectionId: randomUUID(),
+  })
+  ctx.q.adoptSelection(job1, staged.controlVersion, staged.selectionId, ['v-title'])
+
+  // While job1 is PAUSED after Change inputs, M10 requires completed === true while executionStatus === 'PAUSED'!
+  const listWhilePaused = projectExtractionsResponseSchema.parse(
+    await ctx.call('listProjectExtractions', { projectId: proj.id }),
+  )
+  const memberPaused = listWhilePaused.batchExtractions[0]!.members[0]!
+  assert.equal(memberPaused.executionStatus, 'PAUSED')
+  assert.equal(memberPaused.completed, true, 'completed-once member must retain completed=true while reopened (M10)')
+  assert.equal(listWhilePaused.reviewedExtractions[0]!.extractionId, job1)
+  assert.deepEqual(listWhilePaused.reviewedExtractions[0]!.review, { snapshotVersion: 1, feedbackVersion: 1 })
+
+  // Resume and publish snapshot 2 on job1 -> snapshot 1's Finalized Review (v1, r1) MUST remain intact!
+  ctx.q.resume(job1)
+  const attempt2 = ctx.q.claim()!
+  ctx.q.publish(
+    attempt2,
+    1,
+    {
+      answers: {},
+      snapshot: {
+        records: [{ title: 'Snapshot 2' }],
+        values: [makeValue('v-title', attempt2.inputs.selectionId, rev.schemaRevisionId, 'Snapshot 2')],
+        coverage: { processingComplete: true },
+      },
+    },
+    true,
+  )
+  const listAfterSnap2 = projectExtractionsResponseSchema.parse(
+    await ctx.call('listProjectExtractions', { projectId: proj.id }),
+  )
+  assert.equal(listAfterSnap2.reviewedExtractions.length, 1)
+  assert.equal(listAfterSnap2.reviewedExtractions[0]!.extractionId, job1)
+  assert.deepEqual(listAfterSnap2.reviewedExtractions[0]!.review, { snapshotVersion: 1, feedbackVersion: 1 })
+  // Current-review indicator on the batch member stays separate (null because snapshot 2 is unfinalized).
+  assert.equal(listAfterSnap2.batchExtractions[0]!.members[0]!.currentReview, null)
+
+  // H3 scenario 3: Create a NEWER job2 on the same document and schema revision, finalize job2 FIRST,
+  // then finalize older job1's snapshot 2 LATER -> reviewedExtractions MUST choose job1 (most recently finalized)!
+  const b2 = await ctx.call<any>('openBatchExtraction', {
+    projectId: proj.id,
+    schemaRevisionId: rev.schemaRevisionId,
+    strategy: 'ARTICLE',
+    sourceDocumentIds: [src.documentId],
+    force: true,
+    target: ctx.target,
+  })
+  await ctx.engine.idle()
+  const job2 = b2.batchExtraction.members[0].extractionId as string
+  await ctx.call('durableSaveCorrection', {
+    id: job2,
+    valueId: 'v-title',
+    snapshotVersion: 1,
+    expectedRevision: 0,
+    action: 'APPROVED',
+    included: false,
+    evidence: [],
+  })
+  const fbBeforeFin2 = (await ctx.call<any>('durablePage', { id: job2, snapshotVersion: 1 })).feedbackVersion
+  await ctx.call('durableFinalize', { id: job2, snapshotVersion: 1, feedbackVersion: fbBeforeFin2 })
+  // Ensure distinct finalization timestamp / rowid ordering: finalize older job1 snapshot 2 AFTER job2.
+  const fbBeforeFin1v2 = (await ctx.call<any>('durablePage', { id: job1, snapshotVersion: 2 })).feedbackVersion
+  await ctx.call('durableSaveCorrection', {
+    id: job1,
+    valueId: 'v-title',
+    snapshotVersion: 2,
+    expectedRevision: 2,
+    action: 'APPROVED',
+    included: false,
+    evidence: [],
+  })
+  const fin1v2 = await ctx.call<any>('durableFinalize', {
+    id: job1,
+    snapshotVersion: 2,
+    feedbackVersion: fbBeforeFin1v2 + 1,
+  })
+  const listOutOfOrder = projectExtractionsResponseSchema.parse(
+    await ctx.call('listProjectExtractions', { projectId: proj.id }),
+  )
+  assert.equal(listOutOfOrder.reviewedExtractions.length, 1)
+  assert.equal(
+    listOutOfOrder.reviewedExtractions[0]!.extractionId,
+    job1,
+    'most recently finalized review (older job1) must beat earlier-finalized newer job2 (H3)',
+  )
+  assert.deepEqual(listOutOfOrder.reviewedExtractions[0]!.review, {
+    snapshotVersion: 2,
+    feedbackVersion: fin1v2.feedbackVersion,
+  })
+})
+
+test('M2 & L5: importPDF routes through IngestionQueue sensitive-filename checks and replay keeps pinned revision 1 after reprocess', async t => {
+  const ctx = await setupWorkspace(t)
+  const proj = await ctx.call<{ id: string }>('createProject', { name: 'M2 and L5' })
+
+  // M2: importPDF must enforce the same sensitive-filename admission check as queueSourceIngestion.
+  const secretKey = 'sk-m2-sensitive-filename-test-key-987654321'
+  await ctx.call('addConnection', {
+    provider: 'openai',
+    model: 'gpt-4.1-mini',
+    apiKey: secretKey,
+    remember: false,
+  })
+  const taintedPdf = join(dirname(ctx.file), `invoice-${secretKey}.pdf`)
+  writeFileSync(taintedPdf, '%PDF-1.6\ntainted\n%%EOF')
+  await assert.rejects(
+    () => ctx.call('importPDF', { projectId: proj.id, path: taintedPdf, ocr: false }),
+    /secret_in_message/,
+  )
+
+  // L5: Queue an original import, wait for it to succeed (revision 1), then reprocess to revision 2.
+  // Retrying the original succeeded import workflow MUST replay revision 1's sourceRepresentationId!
+  const cleanPdf = join(dirname(ctx.file), 'clean-replay.pdf')
+  writeFileSync(cleanPdf, '%PDF-1.6\nclean\n%%EOF')
+  const queued = await ctx.call<{ ingestions: Array<{ workflowId: string }>; workflowIds: string[] }>(
+    'queueSourceIngestions',
+    { projectId: proj.id, files: [{ path: cleanPdf }], ocr: false },
+  )
+  // Wait for ingestion pump via listing poll.
+  let sourceDocId = ''
+  for (let i = 0; i < 40; i++) {
+    const listing = sourceIngestionListingSchema.parse(
+      await ctx.call('listSourceIngestions', { projectId: proj.id, workflowIds: queued.workflowIds }),
+    )
+    if (listing.ingestions[0]?.status === 'succeeded') {
+      sourceDocId = listing.ingestions[0].sourceDocumentId!
+      break
+    }
+    await new Promise(r => setTimeout(r, 15))
+  }
+  assert.ok(sourceDocId)
+  const rev1 = ctx.lib.firstSourceByDocument(proj.id, sourceDocId, false)
+  const rev2 = await ctx.call<{ id: string; revisionNumber: number }>('reprocess', { id: rev1.id, ocr: true })
+  assert.equal(rev2.revisionNumber, 2)
+  assert.notEqual(rev2.id, rev1.id)
+
+  const replayed = await ctx.call<any>('retrySourceIngestion', {
+    projectId: proj.id,
+    workflowId: queued.workflowIds[0]!,
+  })
+  assert.equal(replayed.kind, 'replayed')
+  assert.equal(replayed.document.revisionNumber, 1)
+  assert.equal(
+    replayed.document.sourceRepresentationId,
+    rev1.id,
+    'replay of original import must return pinned revision 1 representation, not revision 2 (L5)',
+  )
 })

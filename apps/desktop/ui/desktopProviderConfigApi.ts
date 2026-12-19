@@ -57,8 +57,9 @@ export type ProviderDestinationChange = {
 export type DesktopProviderConfigApiOptions = {
   onMutate?: () => void
   /**
-   * Called before `providerConfigApply` transmits or activates any new or re-addressed
-   * remote (non-loopback) HTTP destination. Returning `false` cancels Apply cleanly.
+   * Optional hook invoked before `providerConfigApply` transmits or activates any new or re-addressed
+   * remote (non-loopback) HTTP destination. Returning `false` cancels Apply cleanly; when omitted,
+   * Apply saves assignments directly.
    */
   confirmDestinationChanges?: (changes: readonly ProviderDestinationChange[]) => Promise<boolean>
   /** Optional renderer for the Codex CLI runtime & sign-in panel inside ConnectionsTab. */
@@ -355,9 +356,10 @@ export function ClaudeCodeRuntimePanel({
 }
 
 /**
- * Implements Studio's `ProviderConfigApi` over Desktop's v7 SQLite sidecar IPCs:
+ * Implements Studio's `ProviderConfigApi` over Desktop's SQLite sidecar IPCs:
  * `providerConfigLoad`, `providerConfigProbe`, `providerConfigApply`, and `claudeAuthStatus`.
- * Zero HTTP calls, zero `localStorage`, and explicit consent before activating new/changed remote hosts.
+ * Zero HTTP calls and zero `localStorage`; Apply saves assignments directly unless an optional
+ * `confirmDestinationChanges` hook is supplied.
  */
 export function createDesktopProviderConfigApi(
   invoke: DesktopInvoke = call,

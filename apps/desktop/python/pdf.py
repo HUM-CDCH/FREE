@@ -8,6 +8,7 @@ import stat
 import sys
 import tempfile
 from contextlib import contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from dataclasses import replace
 from functools import partial
 from importlib.metadata import version
@@ -352,12 +353,19 @@ def _table_pipeline(table_root):
     return ManagedTablePipeline
 
 
-def _layout(device, pdf, source, *, table_root=None):
+_ALLOW_ADJACENT_TABLES: ContextVar[bool] = ContextVar("free_pdf_allow_adjacent_tables", default=True)
+
+
+def _layout(device, pdf, source, *, table_root=None, allow_adjacent_tables=None):
+    if allow_adjacent_tables is None:
+        allow_adjacent_tables = _ALLOW_ADJACENT_TABLES.get()
     layout, tables = _layout_weights()
     pipeline = PageBoundPipeline
     if table_root is not None:
         tables = True
         pipeline = _table_pipeline(table_root)
+    elif not allow_adjacent_tables:
+        tables = False
     options = PdfPipelineOptions(do_ocr=False, force_backend_text=True, do_table_structure=tables,
         accelerator_options=AcceleratorOptions(device=device),
         layout_options=layout, artifacts_path=_layout_dir(layout).parent)
@@ -479,13 +487,14 @@ def _weights(ocr_model=None):
     return paths[0]
 
 
-def _verified(folder, files):
+def _verified(folder, files, *, closed_parent=True):
     # Docling can also load TableFormer from a sibling folder. Managed snapshots are closed sets.
     try:
-        for path in (folder.parent.parent, folder.parent, folder):
+        checked_dirs = (folder.parent.parent, folder.parent, folder) if closed_parent else (folder,)
+        for path in checked_dirs:
             if not path.is_dir(follow_symlinks=False) or path.is_junction():
                 return False
-        if set(folder.parent.iterdir()) != {folder}:
+        if closed_parent and set(folder.parent.iterdir()) != {folder}:
             return False
         # Nested model repositories must obey the same closed-set rule as flat ones.
         # Enumerate only the expected directories, checking links before descending.
@@ -535,9 +544,9 @@ def _select(local, kind, ocr_model=None):
     else:
         local_key = kind
         expected_repo = None
+    package = local["models"].get(local_key) if local else None
     if local:
         root = Path(local["root"])
-        package = local["models"].get(local_key)
         if package:
             revision = package["revision"]
             name = (expected_repo.replace("/", "--") if kind == "ocr"
@@ -549,6 +558,9 @@ def _select(local, kind, ocr_model=None):
     folder = _weights(resolved_ocr) if kind == "ocr" else _layout_dir(_layout_weights()[0])
     # A legacy setting pointing back into a failed managed snapshot must not bypass verification.
     if local and folder.resolve().is_relative_to(root.resolve()):
+        raise FileNotFoundError(kind + "_missing")
+    # External/legacy caches must still satisfy the pinned file manifest whenever one is supplied.
+    if package and not _verified(folder, package["files"], closed_parent=False):
         raise FileNotFoundError(kind + "_missing")
     return folder, None
 
@@ -1431,14 +1443,17 @@ def convert(
             resolved_layout=resolved_layout, requested_page_source=requested_page_source,
         )
     # Only the native branch needs table weights. Scanned pages never load TableFormer.
+    # In managed Desktop profiles, never fall back to unverified adjacent TableFormer files.
     table_root = _managed_table_root(local)
     read_layout = partial(_layout, table_root=table_root) if table_root else _layout
     # PageBoundPipeline consults the global setting. Scope it to layout only, including a CPU retry.
     previous = settings.artifacts_path
+    adjacent_token = _ALLOW_ADJACENT_TABLES.set(local is None)
     try:
         settings.artifacts_path = folder.parent
         (native, regions, tables), device, reason = _phase(read_layout, pdf, source)
     finally:
+        _ALLOW_ADJACENT_TABLES.reset(adjacent_token)
         settings.artifacts_path = previous
     summary = {"layout": _info(DEFAULT_LAYOUT_MODEL, layout_version, device, reason), "ocr": None}
     if device != "cpu":

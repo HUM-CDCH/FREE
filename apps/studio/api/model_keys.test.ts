@@ -235,7 +235,7 @@ describe('PUT /api/model-keys', () => {
     tabARelease.resolve()
     const tabARes = await tabAPending
     expect(tabARes.status).toBe(200)
-    await expect(tabARes.json()).resolves.toEqual({ accepted: [] })
+    await expect(tabARes.json()).resolves.toEqual({ accepted: [], rejected: { [OWN]: REV_3_REPLACE } })
     expect(keys.read(ACCOUNT, connection(OWN))).toBe('sk-tab-b-replacement')
 
     // 4. A genuinely newer removal (REV_4_REMOVE > REV_3_REPLACE) is accepted cleanly.
@@ -253,7 +253,7 @@ describe('PUT /api/model-keys', () => {
       keys: { [OWN]: entry('sk-stale-resurrect') },
       revisions: { [OWN]: REV_1 },
     }))
-    await expect(stalePut.json()).resolves.toEqual({ accepted: [] })
+    await expect(stalePut.json()).resolves.toEqual({ accepted: [], rejected: { [OWN]: REV_4_REMOVE } })
     expect(keys.read(ACCOUNT, connection(OWN))).toBeNull()
 
     // 6. P4R8-6: An equal-revision put (REV_4_REMOVE) arriving after removal at REV_4_REMOVE is also REJECTED!
@@ -262,7 +262,7 @@ describe('PUT /api/model-keys', () => {
       keys: { [OWN]: entry('sk-equal-resurrect') },
       revisions: { [OWN]: REV_4_REMOVE },
     }))
-    await expect(equalPut.json()).resolves.toEqual({ accepted: [] })
+    await expect(equalPut.json()).resolves.toEqual({ accepted: [], rejected: { [OWN]: REV_4_REMOVE } })
     expect(keys.read(ACCOUNT, connection(OWN))).toBeNull()
 
     // 7. P4R8-8: Unversioned deletion (`revisions` omitted) MUST NOT erase a versioned server credential!
@@ -277,7 +277,52 @@ describe('PUT /api/model-keys', () => {
       account: ACCOUNT,
       keys: { [OWN]: null },
     }))
-    await expect(unversionedDelete.json()).resolves.toEqual({ accepted: [] })
+    await expect(unversionedDelete.json()).resolves.toEqual({ accepted: [], rejected: { [OWN]: REV_5_PUT } })
     expect(keys.read(ACCOUNT, connection(OWN))).toBe('sk-versioned-live')
+  })
+
+  it('ignores null removals for unowned connection IDs and never lets a pre-sign-out versioned removal poison re-sign-in', async () => {
+    const { configurations, keys } = fixture()
+    const put = createPutModelKeys(ACCOUNT, { configurations, keys })
+
+    // 1. Unowned UUID null removal is ignored (not accepted, no tombstone recorded).
+    const unownedRes = await put(putRequest({
+      account: ACCOUNT,
+      keys: { [UNKNOWN]: null },
+      revisions: { [UNKNOWN]: '009999999999999:000000000000:forged' },
+    }))
+    await expect(unownedRes.json()).resolves.toEqual({ accepted: [] })
+
+    // 2. Pre-sign-out versioned removal awaiting config read must not write a tombstone after forgetAccount.
+    const reading = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const gated = {
+      ...configurations,
+      read: async (accountId: string) => {
+        reading.resolve()
+        await release.promise
+        return configurations.read(accountId)
+      },
+    }
+    const slowPut = createPutModelKeys(ACCOUNT, { configurations: gated, keys })
+    const pendingRemoval = slowPut(putRequest({
+      account: ACCOUNT,
+      keys: { [OWN]: null },
+      revisions: { [OWN]: '009999999999999:000000000000:pre-logout' },
+    }))
+    await reading.promise
+    keys.forgetAccount(ACCOUNT)
+    release.resolve()
+    const removalRes = await pendingRemoval
+    await expect(removalRes.json()).resolves.toEqual({ accepted: [] })
+
+    // A key pushed after re-sign-in (even with an earlier clock) must succeed.
+    const postLoginPut = await put(putRequest({
+      account: ACCOUNT,
+      keys: { [OWN]: entry('sk-after-relogin') },
+      revisions: { [OWN]: '001766060000001:000000000000:post-login' },
+    }))
+    await expect(postLoginPut.json()).resolves.toEqual({ accepted: [OWN] })
+    expect(keys.read(ACCOUNT, connection(OWN))).toBe('sk-after-relogin')
   })
 })

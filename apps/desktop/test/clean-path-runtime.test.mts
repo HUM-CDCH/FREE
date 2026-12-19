@@ -40,7 +40,14 @@ import { Workspace } from '../src/workspace.ts'
 
 const desktopRoot = fileURLToPath(new URL('..', import.meta.url))
 const runtimeDir = join(desktopRoot, 'runtime')
-const hasStagedRuntime = existsSync(join(runtimeDir, '.free-runtime'))
+const devRuntimePth = join(
+  runtimeDir,
+  'python',
+  process.platform === 'win32' ? 'Lib' : join('lib', 'python3.13'),
+  'site-packages',
+  'desktop-dev.pth',
+)
+const hasStagedRuntime = existsSync(join(runtimeDir, '.free-runtime')) && !existsSync(devRuntimePth)
 const transportFixture = join(desktopRoot, 'test', 'transport-fixture.mjs')
 const cleanPath =
   process.platform === 'win32'

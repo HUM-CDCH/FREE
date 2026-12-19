@@ -294,6 +294,27 @@ test("buildDurableBatchExportPayload preserves valid completed empty Catalog sna
   );
   const files = unzipXml(xlsx.bytes);
   assert.match(files["xl/sharedStrings.xml"]!, /empty-catalog\.pdf/);
+
+  // JSON also retains incomplete batch members absent from snapshots, matching the Members sheet.
+  const incompleteMembers: DurableBatchExportMember[] = [
+    ...members,
+    { extractionId: "ext-3", sourceDocumentId: "doc-3", sourceDocumentName: "pending.pdf", sourceRevisionId: "src-3", status: "FAILED" },
+  ];
+  const jsonWithIncomplete = await buildDurableBatchExportPayload(
+    { batchExtractionId: "batch-cat", name: "Catalog Batch" },
+    incompleteMembers,
+    snapshots,
+    "json",
+    DEFAULT_EXPORT_CHOICES,
+    "2026-12-18T00:00:00.000Z",
+  );
+  const parsedWithIncomplete = JSON.parse(new TextDecoder().decode(jsonWithIncomplete.bytes));
+  assert.equal(parsedWithIncomplete.documents.length, 3);
+  assert.equal(parsedWithIncomplete.documents[2].sourceDocument, "pending.pdf");
+  assert.equal(parsedWithIncomplete.documents[2].sourceDocumentId, "doc-3");
+  assert.equal(parsedWithIncomplete.documents[2].extractionId, "ext-3");
+  assert.equal(parsedWithIncomplete.documents[2].resultsVersion, 0);
+  assert.deepEqual(parsedWithIncomplete.documents[2].records, []);
 });
 
 test("buildSpreadsheetPayload supports custom primary sheet name and truncates oversized XLSX cells", async () => {

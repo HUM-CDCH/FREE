@@ -189,6 +189,7 @@ const errors: Record<string, string> = {
   unknown_batch: 'That batch extraction is no longer available.',
   unknown_ingestion: 'That document import entry is no longer available.',
   claude_not_installed: 'Claude Code CLI is not installed. Install Claude Code and run "claude auth login", or choose another provider.',
+  compaction_failed: 'Archive compaction was interrupted after upgrade. Free disk space and reopen FREE to finish compacting.',
 }
 
 export function errorCodeOf(error: unknown): string {

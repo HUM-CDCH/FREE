@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import stat
@@ -59,6 +60,17 @@ def _installations():
             yield Path("/usr/bin/tesseract"), Path("/usr/share") / data
 
 
+_MANAGED_ARCH = {
+    "win32": frozenset({"amd64", "x86_64"}),
+    "darwin": frozenset({"arm64", "aarch64"}),
+    "linux": frozenset({"x86_64", "amd64"}),
+}
+
+
+def _is_reparse_point(info: os.stat_result) -> bool:
+    return os.name == "nt" and bool(info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def _trusted_file(path: Path) -> bool:
     if not path.is_absolute():
         return False
@@ -70,7 +82,7 @@ def _trusted_file(path: Path) -> bool:
         elif not stat.S_ISDIR(info.st_mode):
             return False
         if os.name == "nt":
-            if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            if _is_reparse_point(info):
                 return False
         elif info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             return False
@@ -130,14 +142,17 @@ class ManagedInstallation(NamedTuple):
 
 
 # The download is verified and unpacked once per reader process, into a private directory that lives until the
-# process exits: `<temp>/free-tesseract-*/reader`, made by `mkdtemp` (this user only, also on Windows). Beside it an
-# owner file stays open, and locked on POSIX, while the process lives, so `_sweep` removes only the copies of
-# readers killed before their exit cleanup. Before each use every downloaded file and every entry of the copy must
-# have the identity it had when verified and written (`_identity`), else the download is verified from scratch and
-# unpacked into a new copy. Only the copy's bytes run, written from the bytes in memory that matched the pins, so a
-# download altered after verification is never executed, even one whose identity did not change.
+# process exits: `<temp>/free-tesseract-copies/free-tesseract-*/reader`, made by `mkdtemp` (this user only, also on
+# Windows). Beside it an owner file carrying `_OWNER_MAGIC` stays open, and locked on POSIX, while the process lives,
+# so `_sweep` removes only copies with a matching owner file whose reader is no longer alive (never unmarked or
+# unrelated temporary directories). Before each use every downloaded file and every entry of the copy must have the
+# identity it had when verified and written (`_identity`), else the download is verified from scratch and unpacked
+# into a new copy. Only the copy's bytes run, written from the bytes in memory that matched the pins, so a download
+# altered after verification is never executed, even one whose identity did not change.
+_PARENT = "free-tesseract-copies"
 _PREFIX = "free-tesseract-"
 _OWNER = "owner"
+_OWNER_MAGIC = b"FREE Desktop Tesseract copy v1\n"
 _ABANDONED = 60  # seconds: an unheld copy older than this was left by a killed reader, not one still being made
 
 
@@ -158,6 +173,8 @@ def _identity(path: str | Path) -> tuple:
     """What changes when a file is replaced, rewritten, extended or linked again. Directories by inode only: their
     entries are compared one by one (`_tree`)."""
     info = os.lstat(path)
+    if _is_reparse_point(info):
+        raise ValueError("unexpected reparse point in the private copy")
     if stat.S_ISDIR(info.st_mode):
         return info.st_mode, info.st_dev, info.st_ino
     return (info.st_mode, info.st_dev, info.st_ino, info.st_nlink, info.st_size, info.st_mtime_ns,
@@ -180,11 +197,34 @@ def _tree(root: Path) -> dict[str, tuple]:
     return found
 
 
+def _copies_root(*, create: bool) -> Path | None:
+    root = Path(tempfile.gettempdir()) / _PARENT
+    if create:
+        root.mkdir(mode=0o700, exist_ok=True)
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return None
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or _is_reparse_point(info)
+        or (os.name != "nt" and (info.st_uid != os.getuid() or bool(info.st_mode & (stat.S_IWGRP | stat.S_IWOTH))))
+    ):
+        raise ValueError("invalid private copy parent directory")
+    return root
+
+
 def _hold(path: Path) -> IO[bytes]:
     stream = open(path, "xb")
-    if os.name != "nt":  # on Windows the open handle alone refuses the file's deletion to every other process
-        import fcntl
-        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        if os.name != "nt":  # on Windows the open handle alone refuses the file's deletion to every other process
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        stream.write(_OWNER_MAGIC)
+        stream.flush()
+    except BaseException:
+        stream.close()
+        raise
     return stream
 
 
@@ -200,35 +240,67 @@ def _remove_copies() -> None:
         _discard(directory)
 
 
+def _owner_matches(path: str) -> bool:
+    info = os.lstat(path)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or _is_reparse_point(info)
+        or info.st_nlink != 1
+        or info.st_size != len(_OWNER_MAGIC)
+        or (os.name != "nt" and info.st_uid != os.getuid())
+    ):
+        return False
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as stream:
+        return stream.read(len(_OWNER_MAGIC) + 1) == _OWNER_MAGIC
+
+
 def _sweep() -> None:
     """Remove the copies of reader processes killed before their exit cleanup: no process holds their owner file.
-    A young copy may still be being made and is left alone."""
-    with os.scandir(tempfile.gettempdir()) as entries:
+    Requires a recognizable ownership marker inside the app-owned copy parent; unmarked or unrelated directories are
+    never deleted."""
+    root = _copies_root(create=False)
+    if root is None:
+        return
+    with os.scandir(root) as entries:
         for entry in entries:
             if not entry.name.startswith(_PREFIX):
                 continue
             owner = os.path.join(entry.path, _OWNER)
             try:
                 info = entry.stat(follow_symlinks=False)
-                if not stat.S_ISDIR(info.st_mode) or time.time() - info.st_mtime < _ABANDONED \
+                if not stat.S_ISDIR(info.st_mode) or _is_reparse_point(info) or time.time() - info.st_mtime < _ABANDONED \
                         or (os.name != "nt" and info.st_uid != os.getuid()):
                     continue
                 if os.name == "nt":
+                    if not _owner_matches(owner):
+                        continue
                     os.remove(owner)  # refused while its process holds it open
                 else:
                     import fcntl
-                    with open(owner, "rb") as stream:
+                    owner_info = os.lstat(owner)
+                    if (
+                        not stat.S_ISREG(owner_info.st_mode)
+                        or owner_info.st_nlink != 1
+                        or owner_info.st_size != len(_OWNER_MAGIC)
+                        or owner_info.st_uid != os.getuid()
+                    ):
+                        continue
+                    fd = os.open(owner, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    with os.fdopen(fd, "rb") as stream:
                         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)  # refused while its process holds it
+                        if stream.read(len(_OWNER_MAGIC) + 1) != _OWNER_MAGIC:
+                            continue
                         os.remove(owner)
-            except FileNotFoundError:
-                pass  # its process died before it made the owner file
             except OSError:
                 continue
             shutil.rmtree(entry.path, ignore_errors=True)
 
 
 def _unpack(wheel: bytes, weights: dict[str, bytes]) -> tuple[Path, dict[str, tuple]]:
-    directory = Path(tempfile.mkdtemp(prefix=_PREFIX))
+    parent = _copies_root(create=True)
+    assert parent is not None
+    directory = Path(tempfile.mkdtemp(prefix=_PREFIX, dir=parent))
     _HELD[directory] = _hold(directory / _OWNER)
     try:
         folder = directory / "reader"
@@ -257,11 +329,16 @@ def _checked_bytes(path: Path, size: int, digest: str) -> bytes:
 def _managed(folder: Path) -> ManagedInstallation | None:
     global _COPY, _SWEPT
     wheel = _MANIFEST["wheels"].get(sys.platform)
-    if not wheel or sys.version_info[:2] != (3, 13) or not folder.is_absolute():
+    if (
+        not wheel
+        or platform.machine().lower() not in _MANAGED_ARCH.get(sys.platform, ())
+        or sys.version_info[:2] != (3, 13)
+        or not folder.is_absolute()
+    ):
         return None
     for part in (*reversed(folder.parents), folder):
         info = part.lstat()
-        if not stat.S_ISDIR(info.st_mode) or (os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        if not stat.S_ISDIR(info.st_mode) or _is_reparse_point(info):
             return None
     names = {language + ".traineddata" for language in TRAINED_DATA}
     if set(os.listdir(folder)) != names | {wheel["name"]}:

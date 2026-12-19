@@ -209,6 +209,70 @@ export class BatchStore {
     return out
   }
 
+  private completedJobIds(jobIds: readonly string[]): Set<string> {
+    const out = new Set<string>()
+    if (jobIds.length === 0) return out
+    const unique = [...new Set(jobIds)]
+    const placeholders = unique.map(() => '?').join(',')
+    const rows = this.q.db
+      .prepare(
+        `SELECT j.id AS jobId
+        FROM job j
+        WHERE j.id IN (${placeholders})
+          AND (
+            j.state = 'complete'
+            OR EXISTS (
+              SELECT 1 FROM checkpoint c
+              WHERE c.job = j.id
+                AND json_extract(c.header, '$.snapshot.coverage.processingComplete') = 1
+            )
+          )`,
+      )
+      .all(...unique)
+    for (const row of rows) out.add(String(row.jobId))
+    return out
+  }
+
+  /** Immutable Finalized Reviews across any snapshot cut, independent of later edits or newer snapshots,
+   * ordered by finalization recency (most recently finalized first). */
+  private finalizedReviewsForJobs(
+    jobIds: readonly string[],
+  ): Array<FinalizedCut & { jobId: string }> {
+    if (jobIds.length === 0) return []
+    const hasFin = !!this.q.db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='finalization'")
+      .get()
+    if (!hasFin) return []
+    const unique = [...new Set(jobIds)]
+    const placeholders = unique.map(() => '?').join(',')
+    const rows = this.q.db
+      .prepare(
+        `SELECT f.job AS jobId,
+          f.version AS snapshotVersion,
+          f.revision AS feedbackVersion,
+          f.createdAt AS createdAt,
+          json_extract(s.inputs, '$.schemaRevisionId') AS schemaRevisionId
+        FROM finalization f
+        JOIN checkpoint c ON c.job=f.job AND c.version=f.version
+        JOIN selection s ON s.job=f.job AND s.id=c.selection
+        WHERE f.job IN (${placeholders})
+        ORDER BY f.createdAt DESC, f.rowid DESC`,
+      )
+      .all(...unique)
+    const out: Array<FinalizedCut & { jobId: string }> = []
+    for (const row of rows) {
+      if (typeof row.schemaRevisionId !== 'string' || !row.schemaRevisionId) continue
+      out.push({
+        jobId: String(row.jobId),
+        snapshotVersion: Number(row.snapshotVersion),
+        feedbackVersion: Number(row.feedbackVersion),
+        createdAt: String(row.createdAt),
+        schemaRevisionId: row.schemaRevisionId,
+      })
+    }
+    return out
+  }
+
   private currentReviewsForJobs(jobIds: readonly string[]): Map<string, FinalizedCut> {
     const out = new Map<string, FinalizedCut>()
     if (jobIds.length === 0) return out
@@ -274,6 +338,7 @@ export class BatchStore {
 
     const jobIds = memberRows.map(m => String(m.extractionId))
     const partCounts = this.partCountsForJobs(jobIds)
+    const completedJobs = this.completedJobIds(jobIds)
     const currentReviews = this.currentReviewsForJobs(jobIds)
 
     const membersByBatch = new Map<string, MemberQueryRow[]>()
@@ -311,7 +376,7 @@ export class BatchStore {
           sourceDocumentId: String(m.sourceDocumentId),
           sourceRepresentationRevisionId: String(m.sourceRevisionId),
           executionStatus: durableStatusOf({ state, intent }),
-          completed: state === 'complete',
+          completed: completedJobs.has(extractionId),
           reviewable: version > 0 && counts.savedCount > 0,
           missingCount: counts.missingCount,
           currentReview,
@@ -411,8 +476,14 @@ export class BatchStore {
     }>
 
     const allJobIds = jobRows.map(r => String(r.extractionId))
-    const currentReviews = this.currentReviewsForJobs(allJobIds)
+    const completedJobs = this.completedJobIds(allJobIds)
+    const finalizedReviews = this.finalizedReviewsForJobs(allJobIds)
+    const latestFinByJob = new Map<string, FinalizedCut>()
+    for (const fin of finalizedReviews) {
+      if (!latestFinByJob.has(fin.jobId)) latestFinByJob.set(fin.jobId, fin)
+    }
 
+    const jobById = new Map(jobRows.map(r => [String(r.extractionId), r]))
     const seenNewest = new Set<string>()
     const seenLatest = new Set<string>()
     const seenReviewed = new Set<string>()
@@ -428,30 +499,42 @@ export class BatchStore {
         newestExtractionIds.push(extractionId)
       }
       if (typeof row.schemaRevisionId !== 'string' || !row.schemaRevisionId) continue
-      const rev = currentReviews.get(extractionId)
-      const completed = row.state === 'complete'
-      const entry: LatestExtraction = {
+      const fin = latestFinByJob.get(extractionId)
+      const completed = completedJobs.has(extractionId)
+      if ((completed || fin !== undefined) && !seenLatest.has(sourceDocumentId)) {
+        seenLatest.add(sourceDocumentId)
+        latestExtractions.push({
+          sourceDocumentId,
+          extractionId,
+          schemaRevisionId: row.schemaRevisionId,
+          sourceRepresentationRevisionId: String(row.sourceRevisionId),
+          batchExtractionId: typeof row.batchExtractionId === 'string' ? row.batchExtractionId : null,
+          createdAt: String(row.createdAt),
+          completed,
+          review: fin ? { snapshotVersion: fin.snapshotVersion, feedbackVersion: fin.feedbackVersion } : null,
+        })
+      }
+    }
+
+    // Select the most recently finalized immutable cut per (document, producing schema revision),
+    // independent of job creation order, later edits, or newer snapshots.
+    for (const fin of finalizedReviews) {
+      const row = jobById.get(fin.jobId)
+      if (!row) continue
+      const sourceDocumentId = String(row.sourceDocumentId)
+      const reviewedKey = `${sourceDocumentId}\0${fin.schemaRevisionId}`
+      if (seenReviewed.has(reviewedKey)) continue
+      seenReviewed.add(reviewedKey)
+      reviewedExtractions.push({
         sourceDocumentId,
-        extractionId,
-        schemaRevisionId: row.schemaRevisionId,
+        extractionId: fin.jobId,
+        schemaRevisionId: fin.schemaRevisionId,
         sourceRepresentationRevisionId: String(row.sourceRevisionId),
         batchExtractionId: typeof row.batchExtractionId === 'string' ? row.batchExtractionId : null,
         createdAt: String(row.createdAt),
-        completed,
-        review: rev ? { snapshotVersion: rev.snapshotVersion, feedbackVersion: rev.feedbackVersion } : null,
-      }
-      if ((completed || rev !== undefined) && !seenLatest.has(sourceDocumentId)) {
-        seenLatest.add(sourceDocumentId)
-        latestExtractions.push(entry)
-      }
-      const reviewedKey = rev ? `${sourceDocumentId}\0${rev.schemaRevisionId}` : null
-      if (rev !== undefined && reviewedKey && !seenReviewed.has(reviewedKey)) {
-        seenReviewed.add(reviewedKey)
-        reviewedExtractions.push({
-          ...entry,
-          schemaRevisionId: rev.schemaRevisionId,
-        })
-      }
+        completed: completedJobs.has(fin.jobId),
+        review: { snapshotVersion: fin.snapshotVersion, feedbackVersion: fin.feedbackVersion },
+      })
     }
 
     return projectExtractionsResponseSchema.parse({

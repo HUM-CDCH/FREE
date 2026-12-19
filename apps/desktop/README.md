@@ -16,29 +16,35 @@ uv sync --frozen --no-dev --managed-python --project apps/desktop/python
 pnpm desktop
 ```
 
-Desktop shares React views for templates, results, review, comparisons and
-model configuration with Studio. The local shell, setup and permission dialogs
-are specific to Desktop. The local build includes fonts
-and assets for offline use. The Studio development packages are build inputs only.
+Desktop shares React views and shared contracts/helpers for templates, results,
+review, comparisons, spreadsheets and model configuration with Studio. The local
+shell, setup and permission dialogs are specific to Desktop. The local build
+includes fonts and assets for offline use and bundles the imported Studio
+modules together with their runtime dependencies (installed via `--filter
+studio...` above).
 
 On a fresh archive, the two-step **Easy setup** wizard opens automatically (and
 can be reopened anytime via **Local archive → Setup wizard** or **PDF models →
 Open setup wizard**):
 
-1. **Step 1 of 2 · Account & AI model**: choose **Codex CLI** (an optional
-   download installed on demand with explicit confirmation, followed by guided
-   in-app **Sign in with Codex**—no terminal required), or choose **OpenAI**
-   (API key) or **OpenAI compatible** (Base URL + optional API key) without
-   downloading Codex CLI. You can add and keep multiple saved connections,
-   assign them to **Chat**, **Template suggestions**, and **Extraction** (or
-   click **Use for all**), and click **Continue**—or click **Skip for now** to
-   proceed to Step 2 and configure AI models later.
+1. **Step 1 of 2 · Account & AI model**: connect any of the eight supported
+   providers—**Codex CLI** (an optional download installed on demand with
+   explicit confirmation, followed by guided in-app **Sign in with Codex**—no
+   terminal required), **Claude Code**, hosted API-key providers (**OpenAI**,
+   **Anthropic**, **Google**), or local/custom servers (**Ollama**, **vLLM**,
+   **OpenAI compatible**)—without downloading Codex CLI unless you choose it.
+   You can add and keep multiple saved connections, assign them to **Chat**,
+   **Template suggestions**, and **Extraction** (or click **Use for all**), and
+   click **Continue**—or click **Skip for now** to proceed to Step 2 and
+   configure AI models later.
 2. **Step 2 of 2 · PDF parsing models**: review the local **This computer**
    hardware summary, inspect source/revision/size details, and select and
-   download **Layout · Heron-101** (required for local PDF reading), **OCR ·
-   Surya 2** (default local OCR engine), **OCR · Granite Docling v2 2B**
-   (alternative local OCR engine), optional **TableFormer**, **Multilingual
-   E5**, **mDeBERTa**, **Tesseract 5** for word highlights and optional **CUDA** (when a signed runtime
+   download **Layout Detection — Heron-101** (required for local PDF reading),
+   **OCR — Surya 2** (default local OCR engine), **OCR — Granite Docling v2 2B**
+   (alternative local OCR engine), optional **Native tables — TableFormer**,
+   **Unusual values — Multilingual E5**, **Catalog evidence — mDeBERTa**,
+   **Word highlights on scans — Tesseract 5**, and optional **NVIDIA GPU
+   Acceleration (CUDA)** (when a signed runtime
    offer is present; pre-selected only on compatible NVIDIA GPUs with at least
    5.5 GiB dedicated VRAM and still requiring explicit **Download selected**
    confirmation), or click **Back** / **Skip for now**.
@@ -115,7 +121,8 @@ Apply never mutates existing saved credentials, with lazy re-keying from legacy
 v6 `v1-model` entries), and is disabled when persistent storage is unavailable.
 Renaming a connection never drops keys, resets migrated route token limits, or
 invalidates active pins; changing a base URL drops any prior stored key and
-requires a fresh destination check. **Forget** revokes the connection and
+requires a fresh destination check. **Delete connection** (in **Configure
+models**, or **Forget** in **Easy setup** Step 1) revokes the connection and
 deletes any remembered key.
 The connection test sends “Title: Atlante” and a random challenge in the output
 schema: HTTP providers send the challenge through their native structured-output
@@ -311,9 +318,9 @@ wizard**) to select and download local PDF parsing models in one batch, or open
 - **Native tables — TableFormer** from [Docling](https://huggingface.co/docling-project/docling-models/tree/fc0f2d45e2218ea24bce5045f58a389aed16dc23/model_artifacts/tableformer)
   (358 MB) adds table structure to native text. Its files live in a separate
   verified revision. Reprocess an existing PDF to use it.
-- **Unusual values — Multilingual E5** (1.14 GB) checks populations of
+- **Unusual values — Multilingual E5** (1.13 GB) checks populations of
   comparable readings within a field.
-- **Catalog evidence — mDeBERTa** (about 560 MB) checks linked passages.
+- **Catalog evidence — mDeBERTa** (578 MB) checks linked passages.
   Both review models are optional and run locally on CPU.
 - **OCR · Surya 2**: [Surya 2](https://huggingface.co/datalab-to/surya-ocr-2)
   (1.37 GB), the default local OCR engine for scanned pages and missing text
@@ -332,7 +339,9 @@ deleted with **Remove**, and **Active OCR engine** sets the default OCR model
 bundled list before using these files (including full SHA-256 tree verification
 for installed CUDA runtimes even when no GPU is attached). Weights live beside
 the archive, outside backups. A compatible existing Docling or Hugging Face
-cache also works. The reader itself runs offline.
+cache also works when its files satisfy the bundled SHA-256 manifest, while
+TableFormer is enabled only when its independent verified snapshot is
+installed. The reader itself runs offline.
 
 ### Local hardware detection, VRAM guidance & AMD support
 
@@ -402,27 +411,35 @@ outside the live archive. A backup includes the PDFs, source revisions, jobs,
 batches, project pins, decisions, saved suggestions, project spreadsheet versions
 (including answer rows), pending template edits and completed generations
 awaiting a save, and local conversations in plain text.
-Saved jobs retain their model and destination for provenance. Credentials and
-reusable connections/routes are excluded, and `source_ingestion` never stores
-external host filesystem paths (any legacy path or staged hash fields are also
-scrubbed before the backup snapshot is compacted). SHA-256 checks
+Saved jobs retain their model and destination for provenance. Credentials,
+reusable connections/routes, and local keychain preference journals
+(`keychainGen`, `keychainPendingDelete`, `keychainPendingStage`,
+`archiveVacuumPending`) are excluded, and `source_ingestion` never stores
+external host filesystem paths: backup creation scrubs legacy paths, staged
+hashes, and keychain journals before compacting the backup snapshot, while
+restore refuses backups containing populated legacy `sourcePath` or staged
+`sha256` fields and scrubs any keychain preference journals. SHA-256 checks
 detect damage. Only open backups from a trusted source.
 
 Before FREE upgrades an archive saved by an earlier version, it saves a
 verified backup in a new `FREE-<id>` folder beside `archive/` (on Windows,
 `%APPDATA%\org.free.desktop\FREE-<id>`). The upgrade starts only after this
-backup passes its checks. If the upgrade fails, the archive keeps its earlier
-version and FREE opens the recovery screen. While the archive files stay
+backup passes its checks. If the upgrade transaction fails, the archive keeps
+its earlier version and FREE opens the recovery screen. If post-commit
+compaction (`VACUUM`) fails after a scrubbed upgrade commits (for example when
+disk space is exhausted), FREE reports `compaction_failed`, keeps a persisted
+compaction-pending marker (`archiveVacuumPending`), and finishes compaction on
+the next launch once space is available. While the archive files stay
 unchanged, a later attempt checks that backup again and reuses it instead of
 saving another copy. A changed archive or a damaged backup gets a new folder.
 FREE never deletes these folders. Remove one yourself once you no longer need
 it.
 
 Restoring makes a new copy. Exit and restart to open it. **Open previous archive** switches back after another restart. Changes to the two copies
-remain separate. Suspended work requires explicit resumption. After a restore,
-configure a connection and explicitly select it when resuming; switching to a
-different connection restarts extraction cleanly from the saved source. A
-restored job cannot reuse model replies saved before the backup, even when
+remain separate. Suspended work requires explicit resumption. After a restore, configure models
+in **Configure models** and choose **Restart with current models** on the
+document (which starts extraction cleanly from the saved source with the active
+assignments). A restored job cannot reuse model replies saved before the backup, even when
 reopening a completed extraction through **Change inputs**. Saved results
 remain available for review. Stopped jobs remain stopped. An incompatible
 archive stays locked against writes. You can restore a verified backup from
@@ -476,7 +493,11 @@ Run `python/.venv/Scripts/python.exe test/test_cuda.py`,
 `python/.venv/Scripts/python.exe test/test_accelerator_device.py` from `apps/desktop`
 (or `python/.venv/bin/python` on Unix). Set `FREE_TEST_WEIGHTS=1` to include
 the actual synthetic PDFs with pre-cached external models. Network attempts
-fail the test.
+fail the test. The `pytest`-based Desktop Python suites
+(`apps/desktop/python/test_pdf_p3.py`, `test_reader_p2.py`, `test_reader_p4.py`
+and `apps/desktop/test/test_reader.py`, `test_review_signals.py`,
+`test_scan_reader.py`) run with `pytest` against a Python 3.13 environment that
+includes `kei_exp` (for example the Parsing Service's `uv` environment).
 
 ## Packaging
 
@@ -511,8 +532,9 @@ pnpm --filter free-desktop bundle
 `pnpm --filter free-desktop run licenses` downloads and SHA-256-verifies
 supplemental third-party notices missing from upstream archives (Node
 `v24.22.1` / `v26.13.0`, Codex `rust-v0.178.0` `LICENSE`/`NOTICE`, Ripgrep
-`16.0.0` `LICENSE-MIT`/`UNLICENSE`/`COPYING`, plus pinned Rust and Python
-notices) into `apps/desktop/.scratch/`. It does **not** download Codex binaries.
+`16.0.0` `LICENSE-MIT`/`UNLICENSE`/`COPYING`, `saxes 6.0.0`, plus pinned Rust
+and Python notices) into `apps/desktop/.scratch/`. It does **not** download
+Codex binaries.
 
 `pnpm --filter free-desktop bundle` runs `node build.mjs --bundle` and
 `node bundle.mjs` (Tauri release build with `src-tauri/tauri.release.conf.json`):
@@ -569,8 +591,8 @@ PyPI and GitHub):
 4. Launch **FREE** and verify **Easy setup** Step 1 (**Account & AI model**):
    - Confirm **Codex CLI** starts in the **Not installed** state with zero
      automatic network traffic.
-   - Verify you can switch to **OpenAI** / **OpenAI compatible** (or click
-     **Skip for now**) without downloading Codex CLI.
+   - Verify you can switch to another provider (such as **OpenAI** or **OpenAI
+     compatible**, or click **Skip for now**) without downloading Codex CLI.
    - Test optional Codex installation: click **Download Codex CLI**, review the
      confirmation summary (version, GitHub Releases source, download/installed
      sizes, licenses), confirm, verify SHA-256 completion, and confirm no

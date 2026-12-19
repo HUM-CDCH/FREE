@@ -521,6 +521,23 @@ fn packaged_service() {
     ] {
         assert!(!envs.contains_key(key), "unexpected inherited env {key}");
     }
+    // M12: FREE_CLAUDE_BIN is explicitly forwarded to the writer when set in host environment.
+    let prior_claude = env::var_os("FREE_CLAUDE_BIN");
+    let custom_claude = root.join("custom-claude");
+    unsafe { env::set_var("FREE_CLAUDE_BIN", &custom_claude); }
+    let claude_cmd = service_command(&profile, Some(&codex_home), Some(&codex_runtime), &root);
+    match prior_claude {
+        Some(v) => unsafe { env::set_var("FREE_CLAUDE_BIN", v); },
+        None => unsafe { env::remove_var("FREE_CLAUDE_BIN"); },
+    }
+    let claude_envs: BTreeMap<_, _> = claude_cmd
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_owned())))
+        .collect();
+    assert_eq!(
+        claude_envs.get("FREE_CLAUDE_BIN").map(|v| v.as_os_str()),
+        Some(custom_claude.as_os_str())
+    );
 
     for method in [
         "codexRuntimeInstall",

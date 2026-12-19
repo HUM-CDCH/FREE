@@ -434,3 +434,57 @@ test('actual version and SQL are preserved on v4 after backup, restore and re-op
     reopened.close()
   }
 })
+
+test('backup and restore scrub keychain preference journals and never leak host archive paths', async (t) => {
+  const { db, q, root, copy, out } = await original(t)
+  migrate(db)
+  const fakeHostPath = 'C:\\Users\\researcher-secret-name\\AppData\\Roaming\\org.free.desktop\\archive'
+  q.write(() => {
+    const upsert = db.prepare('INSERT OR REPLACE INTO preference(key, value) VALUES(?, ?)')
+    upsert.run('ocrModel', JSON.stringify('surya'))
+    upsert.run('keychainGen', JSON.stringify({ [fakeHostPath]: { 'conn-1': 'gen-uuid-1' } }))
+    upsert.run('keychainPendingDelete', JSON.stringify({ [fakeHostPath]: ['v2:acct-1'] }))
+    upsert.run('keychainPendingStage', JSON.stringify({ [fakeHostPath]: ['v2:acct-2'] }))
+  })
+  backup(q.db, root, copy)
+  const backupRaw = readFileSync(join(copy, 'archive.sqlite')).toString('latin1')
+  assert.equal(backupRaw.includes('researcher-secret-name'), false)
+  assert.equal(backupRaw.includes('keychainPendingDelete'), false)
+  const checkBackup = new DatabaseSync(join(copy, 'archive.sqlite'), { readOnly: true })
+  try {
+    const leaked = checkBackup
+      .prepare("SELECT key FROM preference WHERE key IN ('keychainGen','keychainPendingDelete','keychainPendingStage')")
+      .all()
+    assert.deepEqual(leaked, [])
+    assert.equal(
+      JSON.parse(String(checkBackup.prepare("SELECT value FROM preference WHERE key='ocrModel'").get()?.value)),
+      'surya',
+    )
+  } finally {
+    checkBackup.close()
+  }
+
+  // Simulate an older backup that still carried keychain preference journals and verify restore scrubs them too.
+  const legacyBackup = new DatabaseSync(join(copy, 'archive.sqlite'))
+  try {
+    legacyBackup.prepare('INSERT INTO preference(key, value) VALUES(?, ?)').run(
+      'keychainGen',
+      JSON.stringify({ [fakeHostPath]: { 'conn-old': 'gen-old' } }),
+    )
+  } finally {
+    legacyBackup.close()
+  }
+  writeFileSync(join(copy, 'archive.sha256'), hash(readFileSync(join(copy, 'archive.sqlite'))))
+  restore(copy, out)
+  const restoredRaw = readFileSync(join(out, 'archive.sqlite')).toString('latin1')
+  assert.equal(restoredRaw.includes('researcher-secret-name'), false)
+  const checkRestored = new DatabaseSync(join(out, 'archive.sqlite'), { readOnly: true })
+  try {
+    const leaked = checkRestored
+      .prepare("SELECT key FROM preference WHERE key IN ('keychainGen','keychainPendingDelete','keychainPendingStage')")
+      .all()
+    assert.deepEqual(leaked, [])
+  } finally {
+    checkRestored.close()
+  }
+})

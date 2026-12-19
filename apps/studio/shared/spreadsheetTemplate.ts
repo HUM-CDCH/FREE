@@ -46,12 +46,18 @@ export function buildSpreadsheetTemplate(
   const fieldColumns = columns.filter(
     (column) => !isGoldFilenameColumn(column.columnName),
   )
-  const paths = fieldColumns.map((column) => ({
-    column,
-    path: separator ? column.columnName.split(separator).filter((segment) => segment.length > 0) : [column.columnName],
-  }))
+  const paths = fieldColumns.map((column) => {
+    const trimmed = column.columnName.trim()
+    const parts = separator
+      ? trimmed.split(separator).map((segment) => segment.trim()).filter((segment) => segment.length > 0)
+      : []
+    return {
+      column,
+      path: parts.length > 0 ? parts : [trimmed],
+    }
+  })
 
-  const conflicts = findLeafGroupConflicts(paths.map((entry) => entry.path))
+  const conflicts = findPathConflicts(paths)
   if (conflicts.length > 0) return { ok: false, conflicts }
 
   const template: Record<string, unknown> = Object.create(null)
@@ -63,16 +69,24 @@ export function buildSpreadsheetTemplate(
   return { ok: true, template, columnPaths }
 }
 
-/** A path that is both a leaf (some other path is exactly it) and a group
- *  (some other path is a strict, longer extension of it) can't be
- *  represented as a single schema node — report every such conflicting pair. */
-function findLeafGroupConflicts(paths: readonly string[][]): string[][] {
+/** Reports both duplicate normalized paths (e.g. `a.b` vs `a..b` or `Amount` vs ` Amount `)
+ *  and leaf-vs-group prefix conflicts so source columns always map one-to-one to schema paths (M7). */
+function findPathConflicts(
+  entries: readonly { column: SpreadsheetColumn; path: string[] }[],
+): string[][] {
   const conflicts: string[][] = []
-  for (const leaf of paths) {
-    for (const group of paths) {
-      if (leaf === group) continue
-      if (group.length > leaf.length && leaf.every((segment, index) => segment === group[index]))
-        conflicts.push([leaf.join('.'), group.join('.')])
+  for (let i = 0; i < entries.length; i++) {
+    const a = entries[i]!
+    for (let j = 0; j < entries.length; j++) {
+      if (i === j) continue
+      const b = entries[j]!
+      if (i < j && a.path.length === b.path.length && a.path.every((segment, index) => segment === b.path[index])) {
+        conflicts.push([a.column.columnName, b.column.columnName])
+        continue
+      }
+      if (b.path.length > a.path.length && a.path.every((segment, index) => segment === b.path[index])) {
+        conflicts.push([a.path.join('.'), b.path.join('.')])
+      }
     }
   }
   return conflicts

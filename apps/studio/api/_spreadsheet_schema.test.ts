@@ -47,6 +47,50 @@ describe('parseSpreadsheetColumns', () => {
   })
 })
 
+describe('M7 & L2: spreadsheet header collisions and time/serial-60 preservation', () => {
+  it('M7: parseSpreadsheetRows rejects duplicate trimmed headers before projecting rows', async () => {
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet('Sheet1')
+    sheet.addRow(['Amount', ' Amount '])
+    sheet.addRow(['100', ''])
+    const buffer = (await workbook.xlsx.writeBuffer()) as ArrayBuffer
+    await expect(parseSpreadsheetRows(buffer)).rejects.toThrow(/Duplicate column header "Amount"/)
+  })
+
+  it('M7: buildSpreadsheetTemplate rejects equal normalized paths such as a.b vs a..b', () => {
+    const result = buildSpreadsheetTemplate(
+      [{ columnName: 'a.b' }, { columnName: 'a..b' }],
+      '.',
+    )
+    expect(result).toEqual({
+      ok: false,
+      conflicts: [['a.b', 'a..b']],
+    })
+  })
+
+  it('L2: preserves pure time-of-day, elapsed durations, and fictitious Excel serial 60 without turning them into wrong calendar dates', async () => {
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet('Times')
+    sheet.addRow(['time_cell', 'elapsed_cell', 'serial_59', 'serial_60', 'serial_61'])
+    sheet.addRow([0.5, 0.75, 59, 60, 61])
+    sheet.getCell('A2').numFmt = 'hh:mm'
+    sheet.getCell('B2').numFmt = '[h]:mm'
+    sheet.getCell('C2').numFmt = 'yyyy-mm-dd'
+    sheet.getCell('D2').numFmt = 'yyyy-mm-dd'
+    sheet.getCell('E2').numFmt = 'yyyy-mm-dd'
+    const parsed = await parseSpreadsheetRows((await workbook.xlsx.writeBuffer()) as ArrayBuffer)
+    expect(parsed.rows).toEqual([
+      {
+        time_cell: '0.5',
+        elapsed_cell: '0.75',
+        serial_59: '1900-02-28T00:00:00.000Z',
+        serial_60: '60',
+        serial_61: '1900-03-01T00:00:00.000Z',
+      },
+    ])
+  })
+})
+
 describe('parseSpreadsheetRows', () => {
   it('projects only named columns, retains padded identifiers and never evaluates formulas', async () => {
     const workbook = new ExcelJS.Workbook()
@@ -126,6 +170,17 @@ describe('parseSpreadsheetRows', () => {
     expect(parsed.rows).toHaveLength(1)
     expect(parsed.rows[0]!.c1998).toBe('kept')
     expect(Object.values(parsed.rows[0]!).filter(Boolean)).toEqual(['kept'])
+  })
+
+  it('falls back to raw text for out-of-range Excel date serials and keeps Standard-formatted numbers numeric', async () => {
+    const workbook = new ExcelJS.Workbook()
+    const sheet = workbook.addWorksheet('Sheet1')
+    sheet.addRow(['filename', 'huge_date', 'plain_num'])
+    sheet.addRow(['doc1.pdf', 1e9, 42])
+    sheet.getCell('B2').numFmt = 'yyyy-mm-dd'
+    sheet.getCell('C2').numFmt = 'Standard'
+    const parsed = await parseSpreadsheetRows(await workbook.xlsx.writeBuffer() as ArrayBuffer)
+    expect(parsed.rows).toEqual([{ filename: 'doc1.pdf', huge_date: '1000000000', plain_num: '42' }])
   })
 
   it('returns nothing for a worksheet with no rows', async () => {
@@ -223,6 +278,15 @@ describe('buildSpreadsheetTemplate', () => {
       ok: true,
       template: { species: 'string' },
       columnPaths: new Map([['species', ['species']]]),
+    })
+  })
+
+  it('keeps a separator-only column header as a literal flat field instead of producing an undefined key', () => {
+    const result = buildSpreadsheetTemplate([{ columnName: '.' }], '.')
+    expect(result).toEqual({
+      ok: true,
+      template: { '.': 'string' },
+      columnPaths: new Map([['.', ['.']]]),
     })
   })
 })

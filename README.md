@@ -13,6 +13,10 @@ It has two parts, run together with Docker Compose:
   extraction on vLLM model servers. Its code calls it *kei* (package `kei_exp`,
   `KEI_*` settings).
 
+An optional local desktop application (**FREE Desktop**, under
+[apps/desktop](apps/desktop/README.md)) runs on a single researcher's computer
+with Tauri 2 and SQLite without Docker, PostgreSQL or DBOS.
+
 ## Requirements
 
 | | Version | Notes |

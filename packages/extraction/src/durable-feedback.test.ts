@@ -231,5 +231,6 @@ test('public review windows stay bounded even when the client requests an intern
   assert.deepEqual(reviewPageWindow({}, { unbounded: true }), { offset: 0, limit: Number.MAX_SAFE_INTEGER })
   for (const invalid of [{ offset: -1 }, { offset: 0.1 }, { limit: 0 }, { limit: 1.5 }, { limit: NaN }]) {
     assert.equal(reviewPageWindow(invalid), null)
+    assert.equal(reviewPageWindow(invalid, { unbounded: true }), null)
   }
 })

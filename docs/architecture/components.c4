@@ -59,7 +59,7 @@ model {
       link https://github.com/HUM-CDCH/FREE/blob/dev/apps/studio/api/_model_execution.ts 'Model execution and output validation'
     }
     export = component 'Extraction Result export' {
-      description 'Browser-side CSV and XLSX from a fixed result snapshot and Decision Version, with typed values, Evidence and disagreement sheets.'
+      description 'CSV, XLSX and JSON export from a fixed result snapshot and Decision Version, with typed values, Evidence and disagreement sheets (browser in Studio; local Node writer and webview via native save path in Desktop).'
       technology 'packages/extraction-result-export'
       link https://github.com/HUM-CDCH/FREE/tree/dev/packages/extraction-result-export 'Export package'
       link https://github.com/HUM-CDCH/FREE/blob/dev/apps/studio/src/durableExport.ts 'Fixed-cut export adapter'
@@ -192,7 +192,7 @@ views {
   }
   view shared_packages {
     title 'Components / Shared packages and contracts'
-    description 'In-process code dependencies. Export executes in the browser; the database package executes in Studio.'
+    description 'In-process code dependencies. Export executes in the browser for Studio, and in both the local Node writer (single-document/batch) and the webview via the native save path (project-wide/comparison) for Desktop; the database package executes in Studio.'
     include studio.ui, studio.handlers, studio.contracts, studio.configuration, studio.export,
       studio.extraction_module, studio.project_store, project_db, package_store
     autoLayout LeftRight

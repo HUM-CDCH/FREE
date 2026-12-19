@@ -442,7 +442,7 @@ export default function SetupWizard({
           {step === 'account' ? (
             <div className="space-y-4">
               <p>
-                Choose Codex CLI (optional download, sign in with ChatGPT/OpenAI), use an OpenAI API key, or connect an OpenAI-compatible endpoint.
+                Connect any supported provider — Codex CLI (optional download, sign in with ChatGPT/OpenAI), Claude Code, hosted API keys (OpenAI, Anthropic, Google), or a local/custom server (Ollama, vLLM, or OpenAI compatible).
                 You can add and keep multiple connections, or skip for now and configure models later in Configure models.
               </p>
 

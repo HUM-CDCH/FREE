@@ -158,7 +158,10 @@ function studio(initial: ModelConfig, options: StudioOptions = {}) {
     }
     if (url === '/api/model_config') return Promise.resolve(jsonResponse({ config: stored, providers, deployment: options.deployment ?? NO_DEPLOYMENT }))
     if (url === '/api/model_probe') return Promise.resolve((options.probe ?? connected)(requestBody(init) as ProbeBody))
-    if (url === '/api/model-keys') return Promise.resolve(jsonResponse({ accepted: [] }))
+    if (url === '/api/model-keys') {
+      const payload = requestBody(init)
+      return Promise.resolve(jsonResponse({ accepted: Object.keys((payload.keys as Record<string, unknown>) ?? {}) }))
+    }
     if (url === '/api/extraction-models') return Promise.resolve((options.extraction ?? (() => jsonResponse(extractionListing)))())
     if (url === '/api/ingestion-models') return Promise.resolve((options.ingestion ?? (() => jsonResponse(ingestionListing)))())
     throw new Error(`Unexpected request: ${method} ${url}`)

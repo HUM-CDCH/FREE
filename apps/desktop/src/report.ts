@@ -10,7 +10,7 @@ export function report(db: DatabaseSync | undefined, status: { restart: boolean;
   const recovery = system + 'recovery'
   if (!db) {
     const code = status.error
-    return code && ['unsupported_version', 'migration_failed', 'invalid_archive', 'keyring_unavailable'].includes(code)
+    return code && ['unsupported_version', 'migration_failed', 'compaction_failed', 'invalid_archive', 'keyring_unavailable'].includes(code)
       ? recovery + '\nError ' + code : recovery
   }
 

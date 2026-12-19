@@ -31,7 +31,7 @@ views {
     studio.ui.review -> studio.browser_http 'Read any remaining value pages for the fixed cut'
     studio.browser_http -> studio.handlers 'Request the same snapshot and Decision Version'
     studio.ui.review <- studio.handlers 'Return all values of that cut'
-    studio.ui.review -> studio.export 'Build typed CSV or XLSX, with Evidence and disagreement sheets'
+    studio.ui.review -> studio.export 'Build typed CSV, XLSX or JSON, with Evidence and disagreement sheets'
     studio.export -> browser 'Download in the browser'
   }
 

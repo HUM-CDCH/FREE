@@ -153,7 +153,7 @@ export function createResearcherApiHandlers(
     )
     if (!parsed.success)
       throw new ApiError(422, 'invalid_request', 'The request is invalid.')
-    const { projectContextId, separator } = parsed.data
+    const { projectContextId, projectSpreadsheetVersionId, separator } = parsed.data
 
     const current = await store
       .getCurrentProjectSpreadsheet(projectContextId)
@@ -166,6 +166,16 @@ export function createResearcherApiHandlers(
         'not_found',
         'This Project Context has no uploaded spreadsheet yet. Upload one first via /api/project-spreadsheets.',
       )
+    if (
+      projectSpreadsheetVersionId !== undefined &&
+      current.projectSpreadsheetVersionId !== projectSpreadsheetVersionId
+    ) {
+      throw new ApiError(
+        409,
+        'spreadsheet_changed',
+        'A newer spreadsheet was uploaded. Refresh the spreadsheet preview and try again.',
+      )
+    }
 
     const built = buildSpreadsheetTemplate(
       current.columns as SpreadsheetColumn[],
@@ -175,8 +185,8 @@ export function createResearcherApiHandlers(
       throw new ApiError(
         422,
         'invalid_request',
-        `Some columns can't be both a field and a group: ${built.conflicts
-          .map(([leaf, group]) => `"${leaf}" vs "${group}"`)
+        `Some columns conflict or overlap: ${built.conflicts
+          .map(([a, b]) => `"${a}" vs "${b}"`)
           .join('; ')}.`,
       )
 

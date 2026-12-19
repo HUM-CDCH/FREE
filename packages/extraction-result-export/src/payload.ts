@@ -266,7 +266,38 @@ export async function buildDurableBatchExportBlob(
   exportedAt = new Date().toISOString(),
 ): Promise<Blob> {
   if (format === "json") {
-    const documents = snapshots.map(({ fixed, values, member }) => ({
+    const byId = new Map(snapshots.map((snapshot) => [snapshot.member.extractionId, snapshot]));
+    const ordered: DurableBatchExportSnapshot[] = [];
+    for (const member of members) {
+      const saved = byId.get(member.extractionId);
+      if (saved) {
+        ordered.push(saved);
+        byId.delete(member.extractionId);
+      } else {
+        ordered.push({
+          member,
+          values: [],
+          fixed: {
+            state: {
+              extractionId: member.extractionId,
+              strategy: "ARTICLE",
+              sourceRevisionId: member.sourceRevisionId,
+              selection: null,
+            },
+            page: {
+              status: member.status ?? "",
+              snapshotVersion: 0,
+              feedbackVersion: 0,
+              finalization: null,
+              review: null,
+              reviewCounts: { approved: 0, edited: 0, rejected: 0, toCheck: 0 },
+            },
+          },
+        });
+      }
+    }
+    for (const extra of byId.values()) ordered.push(extra);
+    const documents = ordered.map(({ fixed, values, member }) => ({
       ...durableJsonDocument(fixed, values, member.sourceDocumentName),
       sourceDocumentId: member.sourceDocumentId,
       ...((member.batchExtractionId ?? batch.batchExtractionId)

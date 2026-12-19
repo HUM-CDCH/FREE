@@ -813,6 +813,7 @@ fn service_command(
         "HF_HUB_CACHE",
         "HUGGINGFACE_HUB_CACHE",
         "TORCH_HOME",
+        "FREE_CLAUDE_BIN",
     ] {
         if let Some(value) = env::var_os(key) {
             command.env(key, value);

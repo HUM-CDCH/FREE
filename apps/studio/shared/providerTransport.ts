@@ -99,10 +99,10 @@ export function rejectsOutputModeDiagnostic(
   if (param && !/^(?:response_format|text\.format|output_config|output_format|json_schema)$/i.test(param)) return false
   const message = diagnosticForModel(diagnostic, modelId)
   if (message === null) return false
-  return /^(?:the )?(?:response_format|output_config|output_format|json_schema|structured outputs?) (?:is |are )?(?:not supported|unsupported)$/i.test(message) ||
-    /^(?:unsupported|unknown|unrecognized) (?:parameter|field|argument):? (?:response_format|output_config|output_format)$/i.test(message) ||
+  return /^(?:the )?(?:response_format|text\.format|output_config|output_format|json_schema|structured outputs?) (?:is |are )?(?:not supported|unsupported)(?: (?:for|with) this model)?$/i.test(message) ||
+    /^(?:unsupported|unknown|unrecognized) (?:parameter|field|argument):? (?:response_format|text\.format|output_config|output_format)(?: (?:for|with) this model)?$/i.test(message) ||
     // OpenAI's wording, e.g. "Invalid parameter: 'response_format' of type 'json_schema' is not supported with this model."
-    /^(?:invalid|unsupported) parameter: (?:response_format|text\.format)(?: of type json_(?:schema|object))? is not supported(?: with this model)?$/i.test(message)
+    /^(?:invalid|unsupported) parameter: (?:response_format|text\.format)(?: of type json_(?:schema|object))? is not supported(?: (?:for|with) this model)?$/i.test(message)
 }
 
 /** Bound bytes before decoding. A stream consumer handles complete chunks without retaining a second copy. */

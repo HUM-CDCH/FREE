@@ -573,9 +573,10 @@ export async function createStudioApp(
   })
 
   app.post('/auth/logout', async (context) => {
-    // Sign-out clears Studio's copy of this account's keys; the page clears the browser's own copy. The signed
-    // cookie alone names the account, so eviction, the cookies and this process's refusal of the session hold
-    // with the database down; only the saved refusal, which outlives a restart, needs it.
+    // Sign-out evicts Studio's in-memory copy of this account's keys; the page attempts to clear its browser
+    // copy and persists a suppression marker if local storage cannot be cleared. The signed cookie alone names
+    // the account, so eviction, the cookies and this process's refusal of the session hold with the database
+    // down; only the saved refusal, which outlives a restart, needs it.
     const cookies = [
       transactions.clear(),
       sessions.clear(),

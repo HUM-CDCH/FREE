@@ -25,6 +25,8 @@ export const batchSchemaSuggestionCreateRequestSchema = z
 export const batchSchemaSuggestionCreateFromSpreadsheetRequestSchema = z
   .object({
     projectContextId: canonicalUuidSchema,
+    /** Pins the spreadsheet version previewed by the researcher so a concurrent upload triggers a conflict (M8). */
+    projectSpreadsheetVersionId: canonicalUuidSchema.optional(),
     /** Splits a column header into a nested path, e.g. "." groups
      *  `measurement.temperature` under a `measurement` object. Omit to
      *  keep every column flat. */

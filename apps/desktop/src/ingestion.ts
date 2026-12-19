@@ -10,7 +10,7 @@ import {
 } from '../../studio/shared/sourceDocumentIngestion.contract.ts'
 import { batchTables } from './batch.ts'
 import { countStagedPages, IngestionEstimates } from './ingestion-estimate.ts'
-import { displayName, isDocumentName, normalizeSourceLayout, type Library, type SourceLayout } from './library.ts'
+import { displayName, isDocumentName, normalizeSourceLayout, type Library, type Source, type SourceLayout } from './library.ts'
 import type { OcrModel } from './models.ts'
 import type { Queue } from './queue.ts'
 import {
@@ -130,6 +130,48 @@ export class IngestionQueue {
     const row = this.q.db.prepare('SELECT * FROM source_ingestion WHERE id=?').get(id) as unknown as IngestionRow
     if (row.status === 'queued') this.schedule()
     return this.projectRow(row)!
+  }
+
+  /** Compatibility completion-based import wrapper routed through the common ingestion queue (M2). */
+  async importFile(
+    projectId: string,
+    path: string,
+    ocr: boolean,
+    ocrModel?: OcrModel,
+    layout?: SourceLayout,
+  ): Promise<Source> {
+    const { ingestions } = await this.queue(projectId, [{ path, layout }], ocr, ocrModel)
+    const entry = ingestions[0]!
+    if (entry.status === 'queued' || entry.status === 'parsing') {
+      const waiter = this.waiting.get(entry.workflowId) ?? Promise.withResolvers<void>()
+      this.waiting.set(entry.workflowId, waiter)
+      const current = this.q.db
+        .prepare('SELECT status FROM source_ingestion WHERE projectId=? AND id=?')
+        .get(projectId, entry.workflowId) as { status?: string } | undefined
+      if (current && (current.status === 'queued' || current.status === 'parsing')) {
+        await waiter.promise
+      } else {
+        this.waiting.delete(entry.workflowId)
+      }
+    }
+    const row = this.q.db
+      .prepare(
+        `SELECT status, sourceDocumentId, errorCode
+        FROM source_ingestion
+        WHERE projectId=? AND id=?`,
+      )
+      .get(projectId, entry.workflowId) as
+      | { status: string; sourceDocumentId: string | null; errorCode: string | null }
+      | undefined
+    if (!row) throw Error('unknown_ingestion')
+    if (row.status === 'succeeded') {
+      if (!row.sourceDocumentId) throw Error('invalid_source')
+      return this.library.firstSourceByDocument(projectId, row.sourceDocumentId, false)
+    }
+    if (row.status === 'failed') {
+      throw Error(row.errorCode || 'conversion_failed')
+    }
+    throw Error('draining')
   }
 
   /** Studio's completion-based API can await the same request without blocking the writer or the next PDF. */
@@ -377,7 +419,8 @@ export class IngestionQueue {
       // A repeated Retry for a completed reread observes its existing workflow, never a fake upload revision 1.
       if (this.q.db.prepare('SELECT 1 FROM source_reprocessing WHERE workflowId=?').get(id))
         return { kind: 'admitted', workflowId: id }
-      const source = this.library.sourceByDocument(projectId, row.sourceDocumentId, false)
+      // L5: Return the original import's pinned revision 1 representation even if later reprocessed.
+      const source = this.library.firstSourceByDocument(projectId, row.sourceDocumentId, false)
       return {
         kind: 'replayed',
         document: {

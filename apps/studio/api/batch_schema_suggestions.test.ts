@@ -345,3 +345,76 @@ describe('POST /api/batch-schema-suggestions/:id/stop', () => {
     expect(missing.client.cancelWorkflow).not.toHaveBeenCalled()
   })
 })
+
+describe('POST /api/batch-schema-suggestions/from-spreadsheet (M8)', () => {
+  const version1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1'
+  const version2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2'
+
+  it('M8: rejects with 409 spreadsheet_changed when the previewed projectSpreadsheetVersionId was superseded', async () => {
+    const getCurrentProjectSpreadsheet = vi.fn(async () => ({
+      projectSpreadsheetVersionId: version2,
+      projectContextId,
+      revisionNumber: 2,
+      originalFilename: 'v2.xlsx',
+      columns: [{ columnName: 'species' }],
+      createdAt: new Date('2026-06-01T00:00:00.000Z'),
+    }))
+    const createSpreadsheetSchemaSuggestion = vi.fn()
+    const { POST } = createResearcherApiHandlers(
+      {
+        researcherAccountId,
+        getCurrentProjectSpreadsheet,
+        createSpreadsheetSchemaSuggestion,
+      } as unknown as ResearcherProjectStore,
+    )
+    const response = await POST(
+      new Request('http://test/api/batch-schema-suggestions/from-spreadsheet', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          projectContextId,
+          projectSpreadsheetVersionId: version1,
+        }),
+      }),
+    )
+    expect(response.status).toBe(409)
+    expect(await response.json()).toMatchObject({ error: { code: 'spreadsheet_changed' } })
+    expect(createSpreadsheetSchemaSuggestion).not.toHaveBeenCalled()
+  })
+
+  it('M8: accepts when projectSpreadsheetVersionId matches the current stored version', async () => {
+    const getCurrentProjectSpreadsheet = vi.fn(async () => ({
+      projectSpreadsheetVersionId: version1,
+      projectContextId,
+      revisionNumber: 1,
+      originalFilename: 'v1.xlsx',
+      columns: [{ columnName: 'species' }],
+      createdAt: new Date('2026-06-01T00:00:00.000Z'),
+    }))
+    const createSpreadsheetSchemaSuggestion = vi.fn(async () => ({ suggestion }))
+    const { POST } = createResearcherApiHandlers(
+      {
+        researcherAccountId,
+        getCurrentProjectSpreadsheet,
+        createSpreadsheetSchemaSuggestion,
+      } as unknown as ResearcherProjectStore,
+    )
+    const response = await POST(
+      new Request('http://test/api/batch-schema-suggestions/from-spreadsheet', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          projectContextId,
+          projectSpreadsheetVersionId: version1,
+        }),
+      }),
+    )
+    expect(response.status).toBe(201)
+    expect(createSpreadsheetSchemaSuggestion).toHaveBeenCalledWith(
+      projectContextId,
+      expect.anything(),
+      expect.anything(),
+      version1,
+    )
+  })
+})

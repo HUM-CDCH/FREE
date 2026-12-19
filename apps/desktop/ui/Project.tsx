@@ -490,6 +490,10 @@ export default function Project({
     refresh?.()
   }, [refresh])
 
+  const visibleIngestions = ingestions.filter(row => row.status !== 'succeeded')
+  const importing = visibleIngestions.some(isLiveIngestion)
+  const nowMs = useNow(importing)
+
   const project = data.projects.find(p => p.id === projectId)
   if (!project) return null
   const current = data.sources.find(s => s.documentId === activeDocumentId || s.id === activeDocumentId) ?? data.sources[0]
@@ -787,9 +791,6 @@ export default function Project({
     && effectiveSummary.reviewedSourceDocumentCount > 0,
   )
 
-  const visibleIngestions = ingestions.filter(row => row.status !== 'succeeded')
-  const importing = visibleIngestions.some(isLiveIngestion)
-  const nowMs = useNow(importing)
   const importSummary = parsingSummary(visibleIngestions, nowMs)
   const pendingIngestionRows = visibleIngestions.length > 0 ? (
     <ProjectIngestions
@@ -812,7 +813,7 @@ export default function Project({
   const openBatchId = activeResource.tab === 'extractions' ? activeResource.batchExtractionId : null
   const resolvedRuns = runs !== undefined ? runs : (
     <>
-      {openBatchId && data.jobs.some(job => job.inputs.batchId === openBatchId && job.unknown > 0 && jobControls(job).canResume) && (
+      {openBatchId && data.jobs.some(job => (job.inputs.batchId === openBatchId || job.id === openBatchId) && job.unknown > 0 && jobControls(job).canResume) && (
         <p className="m-0 text-compact text-danger" role="status">
           Some earlier requests may have been billed. Resuming this batch may incur additional charges.
         </p>

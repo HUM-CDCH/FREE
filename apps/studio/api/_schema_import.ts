@@ -240,20 +240,25 @@ function readSharedStrings(files: Map<string, Uint8Array>): string[] {
   return strings
 }
 
-const BUILTIN_DATE_NUM_FMTS = new Set([14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47])
+const BUILTIN_DATE_NUM_FMTS = new Set([14, 15, 16, 17, 22])
 
 function isDateFormatCode(formatCode: string): boolean {
-  // Strip quoted literal runs, escaped chars, spacing/fill markers, unwrap elapsed time tokens,
-  // drop remaining locale/color brackets, inspect the positive section, and allow fractional seconds (.0+).
-  const cleaned = formatCode
+  // Strip quoted literal runs, escaped chars, and spacing/fill markers, then inspect the positive section.
+  const stripped = formatCode
     .replace(/"[^"]*"/g, '')
     .replace(/\\./g, '')
     .replace(/[_*]./g, '')
-    .replace(/\[(h+|m+|s+)\]/gi, '$1')
-    .replace(/\[[^\]]*\]/g, '')
     .split(';')[0]!
+  // L2: Elapsed-time formats like [h]:mm or [ss].000 are durations, never calendar dates.
+  if (/\[(?:h+|m+|s+)\]/i.test(stripped)) return false
+  const cleaned = stripped
+    .replace(/\[[^\]]*\]/g, '')
     .replace(/(s+)\.0+/gi, '$1')
-  return /[ymdhs]/i.test(cleaned) && !/[#0?]/.test(cleaned)
+  if (/^\s*(?:general|standard)\s*$/i.test(cleaned)) return false
+  if (/[#0?]/.test(cleaned)) return false
+  // L2: Require a calendar date component (year, day, or month name) so pure time-of-day
+  // formats like hh:mm or mm:ss are not converted into 1899-12-31 calendar dates.
+  return /(?:y|d|mmm)/i.test(cleaned)
 }
 
 type CellStyleInfo = {
@@ -293,12 +298,17 @@ function readStyles(files: Map<string, Uint8Array>): CellStyleInfo[] {
   }))
 }
 
-function excelSerialToIso(serial: number, date1904: boolean): string {
-  // Excel's 1900 date system inherits Lotus 1-2-3's fictitious 1900-02-29 (serial 60):
-  // serials 1..59 (Jan 1–Feb 28, 1900) are offset by 25568 days from 1970-01-01, while >= 60 use 25569.
+function excelSerialToIso(serial: number, date1904: boolean): string | null {
+  // Excel's 1900 date system inherits Lotus 1-2-3's fictitious 1900-02-29 (serial 60) and zero-day (< 1):
+  // never conflate serial 60 with serial 59 (Feb 28, 1900) or turn sub-day time serials (< 1) into 1899-12-31 (L2).
+  if (!date1904 && (serial < 1 || (serial >= 60 && serial < 61))) {
+    return null
+  }
+  // Serials 1..59 (Jan 1–Feb 28, 1900) are offset by 25568 days from 1970-01-01, while >= 61 use 25569.
   const epochDays = date1904 ? 24107 : serial < 60 ? 25568 : 25569
   const utcMs = Math.round((serial - epochDays) * 86_400_000)
-  return new Date(utcMs).toISOString()
+  const date = new Date(utcMs)
+  return Number.isNaN(date.getTime()) ? null : date.toISOString()
 }
 
 function formatNumericHeader(raw: string, style: CellStyleInfo | undefined, date1904: boolean): string {
@@ -306,7 +316,7 @@ function formatNumericHeader(raw: string, style: CellStyleInfo | undefined, date
   if (!Number.isFinite(num)) return raw
   if (style) {
     if (BUILTIN_DATE_NUM_FMTS.has(style.numFmtId) || (style.formatCode && isDateFormatCode(style.formatCode))) {
-      return excelSerialToIso(num, date1904)
+      return excelSerialToIso(num, date1904) ?? raw
     }
     if (style.formatCode && /^0{2,}$/.test(style.formatCode) && Number.isSafeInteger(num)) {
       const sign = num < 0 ? '-' : ''
@@ -638,6 +648,14 @@ export function projectSheet(input: Uint8Array, bounds: SheetBounds, includeRows
   const project: ProjectSheet = { bounds, includeRows, data: new Map(), decoded: 0 }
   const headers = readWorkbook(input, null, 1, project).columns.filter(({ name }) => name.trim())
   const columns = headers.map(({ name }) => ({ columnName: name.trim() }))
+  // M7: Reject duplicate trimmed column headers before projecting rows so later columns never overwrite earlier ones.
+  const seenHeaders = new Set<string>()
+  for (const { columnName } of columns) {
+    if (seenHeaders.has(columnName)) {
+      refuse(`Duplicate column header "${columnName}".`)
+    }
+    seenHeaders.add(columnName)
+  }
   const rows: Record<string, string>[] = []
   let size = 2
   if (headers.length) {

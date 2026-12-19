@@ -13,15 +13,15 @@ import type {
 } from '../shared/modelConfig.contract'
 import { sameModelKeyAddress } from '../shared/modelKeys.contract'
 import { readExtractionModels, readIngestionModels } from './api'
-import { sendModelKeys } from './modelKeys/modelKeyHandoff'
+import { sendModelKeys, sendModelKeysDetailed } from './modelKeys/modelKeyHandoff'
 import {
   getPendingKeyRemovals,
   isModelKeySuppressed,
   modelKeyFor,
   reconcilePendingKeyRemovals,
-  removeModelKey,
+  removeModelKeyLocked,
   retainModelKeys,
-  saveModelKeyDetailed,
+  saveModelKeyDetailedLocked,
   storedModelKeys,
 } from './modelKeys/modelKeyStore'
 import {
@@ -430,7 +430,7 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
       for (const { connectionId, key } of keys) {
         const connection = state.config.connections.find((item) => item.id === connectionId)
         if (connection?.hasKey) {
-          const outcome = saveModelKeyDetailed(accountId, connection, key)
+          const outcome = await saveModelKeyDetailedLocked(accountId, connection, key)
           if (outcome === 'saved') {
             savedOk.add(connectionId)
           } else {
@@ -442,7 +442,7 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
       }
       for (const id of explicitAndDerivedRemovals) {
         if (savedOk.has(id)) continue
-        if (!removeModelKey(accountId, id)) {
+        if (!(await removeModelKeyLocked(accountId, id))) {
           failedRemoves.push(id)
         }
         dropped.add(id)
@@ -472,7 +472,19 @@ export function createDefaultHttpProviderConfigApi(accountId: string): ProviderC
         }
       }
       lastKnownConfig = state.config
-      void sendModelKeys(accountId, [...dropped])
+      const handoff = await sendModelKeysDetailed(accountId, [...dropped], {
+        rebaseIds: [...savedOk, ...explicitAndDerivedRemovals],
+      })
+      for (const id of savedOk) {
+        if (handoff.unaccepted.includes(id) || Object.hasOwn(handoff.rejected, id)) {
+          if (!failedSaves.includes(id)) failedSaves.push(id)
+        }
+      }
+      for (const id of dropped) {
+        if (Object.hasOwn(handoff.rejected, id) && !failedRemoves.includes(id)) {
+          failedRemoves.push(id)
+        }
+      }
       if (failedSaves.length > 0 || failedRemoves.length > 0) {
         const message =
           failedSaves.length > 0 && failedRemoves.length > 0

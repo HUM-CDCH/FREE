@@ -826,14 +826,30 @@ export class Connections {
           activeAccounts.add(this.activeAccountForConnection({ ...c, baseUrl: rawBase }, gens))
         }
       }
+      const revokedConns = storage(() =>
+        this.q.db
+          .prepare("SELECT id,name,provider,baseUrl,credential,keyBinding,legacyModel,state FROM connection WHERE profile=? AND state='revoked' ORDER BY rowid")
+          .all(this.profile),
+      ).map(decodeConnectionRow)
+      const revokedAccountsById = new Map<string, string[]>()
+      const revokedAccounts: string[] = []
+      for (const conn of revokedConns) {
+        const accts = this.allCandidateKeychainAccounts(conn, gens).filter(a => !activeAccounts.has(a))
+        revokedAccountsById.set(conn.id, accts)
+        revokedAccounts.push(...accts)
+      }
       const pendingDeletes = this.readPendingKeychainDeletes()
       const pendingStages = this.readPendingKeychainStages()
-      const candidates = [...new Set([...pendingDeletes, ...pendingStages])].filter(a => !activeAccounts.has(a))
-      if (candidates.length === 0 && pendingStages.length === 0) return
+      const candidates = [...new Set([...pendingDeletes, ...pendingStages, ...revokedAccounts])].filter(
+        a => !activeAccounts.has(a),
+      )
+      if (candidates.length === 0 && pendingStages.length === 0 && revokedConns.length === 0) return
       const stillPending: string[] = []
+      const deletedSet = new Set<string>()
       for (const acct of candidates) {
         try {
           await this.keyringByAccount(acct, e => e.deleteCredential())
+          deletedSet.add(acct)
         } catch {
           stillPending.push(acct)
         }
@@ -842,6 +858,13 @@ export class Connections {
         this.write(() => {
           this.writePendingKeychainStagesInTx([])
           this.writePendingKeychainDeletesInTx(stillPending)
+          for (const [revokedId, accts] of revokedAccountsById) {
+            if (accts.every(a => deletedSet.has(a))) {
+              this.q.db
+                .prepare("UPDATE connection SET state='forgotten' WHERE profile=? AND id=? AND state='revoked'")
+                .run(this.profile, revokedId)
+            }
+          }
         })
       } catch { /* best-effort maintenance */ }
     })
@@ -2229,8 +2252,22 @@ export class Connections {
             activeAccountSet.add(this.activeAccountForConnection({ ...baseRec, baseUrl: p.persistedBaseUrl }, nextGens))
           }
         }
+        const priorRevoked = storage(() =>
+          this.q.db
+            .prepare("SELECT id,name,provider,baseUrl,credential,keyBinding,legacyModel,state FROM connection WHERE profile=? AND state='revoked' ORDER BY rowid")
+            .all(this.profile),
+        ).map(decodeConnectionRow)
+        for (const rev of priorRevoked) {
+          if (!removedAccountsById.has(rev.id)) {
+            removedAccountsById.set(
+              rev.id,
+              this.allCandidateKeychainAccounts(rev, nextGens).filter(a => !activeAccountSet.has(a)),
+            )
+          }
+        }
+        const revokedExtra = [...removedAccountsById.values()].flat()
         const abandonedStages = this.readPendingKeychainStages().filter(a => !activeAccountSet.has(a))
-        const toDelete = [...new Set([...this.readPendingKeychainDeletes(), ...obsoleteAccounts, ...abandonedStages])].filter(
+        const toDelete = [...new Set([...this.readPendingKeychainDeletes(), ...obsoleteAccounts, ...abandonedStages, ...revokedExtra])].filter(
           a => !activeAccountSet.has(a),
         )
         const stillPending: string[] = []

@@ -109,7 +109,7 @@ test('delete fenced by running extraction, queue graph removed once drained', as
     model: 'model',
   })
   const active = q.claim()
-  assert.throws(() => lib.delete(p.id))
+  assert.throws(() => lib.delete(p.id), /Project busy/)
   q.command(job.id, 'STOP')
   q.finish(active)
   lib.delete(p.id)

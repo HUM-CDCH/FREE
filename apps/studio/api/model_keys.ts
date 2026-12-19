@@ -35,20 +35,33 @@ export function createPutModelKeys(
         (await readAccountModelConfig(researcherAccountId, dependencies.configurations)).connections.map((connection) => [connection.id, connection]),
       )
       const accepted: string[] = []
+      const rejected: Record<string, string> = {}
       const revisions = parsed.data.revisions
       for (const [id, entry] of Object.entries(parsed.data.keys)) {
         const revision = revisions?.[id]
+        const connection = own.get(id)
         if (entry === null) {
-          if (handoff.remove(id, revision)) accepted.push(id)
+          if (!connection) continue
+          if (handoff.remove(id, revision, connection.hasKey)) {
+            accepted.push(id)
+          } else {
+            const authoritative = handoff.latestRevision(id)
+            if (authoritative) rejected[id] = authoritative
+          }
           continue
         }
-        const connection = own.get(id)
         if (!connection?.hasKey || !sameModelKeyAddress(entry, connection)) continue
         if (handoff.put(id, { provider: entry.provider, baseUrl: entry.baseUrl }, entry.key, revision)) {
           accepted.push(id)
+        } else {
+          const authoritative = handoff.latestRevision(id)
+          if (authoritative) rejected[id] = authoritative
         }
       }
-      return json({ accepted }, { headers: noStore })
+      return json(
+        Object.keys(rejected).length > 0 ? { accepted, rejected } : { accepted },
+        { headers: noStore },
+      )
     } catch (error) {
       return apiErrorResponse(error)
     }

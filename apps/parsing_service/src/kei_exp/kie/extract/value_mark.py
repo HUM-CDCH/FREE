@@ -435,10 +435,13 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
             alt_groups: list[dict] = []
             total_boxes = 0
             any_scan = False
+            any_timeout = False
             first_reason: str | None = None
             for occ in occurrences:
                 if any(part.reason is not None for part in occ):
                     part_reason = next(part.reason for part in occ if part.reason is not None)
+                    if part_reason == "scan: out of time":
+                        any_timeout = True
                     first_reason = first_reason or part_reason
                     continue
                 n_boxes = sum(len(part.placed_boxes or ()) for part in occ)
@@ -470,6 +473,8 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
                     link["alternative_boxes_pt"] = alt_groups
                 if any_scan:
                     counts["scan"] += 1
+                if any_timeout:
+                    counts["scan: out of time"] += 1
                 counts["placed"] += 1
             else:
                 counts[first_reason or "not printed"] += 1

@@ -113,8 +113,9 @@ def _served_counters(inputs, history, send=_count_via_writer):
         for answers in history:
             for answer in (answers or {}).values():
                 budget = (answer.get("request") or {}).get("budget") or {}
-                if isinstance(budget, dict) and identity in budget.get("tokenizers", {}):
-                    previous.add(budget["tokenizers"][identity])
+                tokenizers = budget.get("tokenizers") or {} if isinstance(budget, dict) else {}
+                if isinstance(tokenizers, dict) and identity in tokenizers:
+                    previous.add(tokenizers[identity])
         if any(history) and not previous:
             continue
         probe = send({"role": role, "probe": True, "system": tokens.PROBE_SYSTEM,
@@ -681,15 +682,24 @@ class Publication:
         # allowance. Only the original source PDF can supply printed positions.
         if self.scan_deadline is None:
             self.scan_deadline = time.monotonic() + ROUND_SECONDS
-        place_links([rep for _, rep in representatives], self.passages, self.pdf,
-                    desktop_deadline=self.scan_deadline)
+        counts = place_links([rep for _, rep in representatives], self.passages, self.pdf,
+                             desktop_deadline=self.scan_deadline)
+        timed_out = counts.get("scan: out of time", 0) > 0
         for key, rep in representatives:
             boxes = rep.get("value_boxes_pt")
             alt_boxes = rep.get("alternative_boxes_pt")
-            self.place_cache[key] = (
-                deepcopy(boxes) if boxes is not None else None,
-                deepcopy(alt_boxes) if alt_boxes is not None else None,
-            )
+            expected_alts = len((rep.get("location") or {}).get("alternatives") or ())
+            alt_occurrences = {
+                group.get("occurrence")
+                for group in (alt_boxes or ())
+                if isinstance(group, dict) and group.get("occurrence") is not None
+            }
+            fully_placed = boxes is not None and (expected_alts == 0 or len(alt_occurrences) >= expected_alts)
+            if not timed_out or fully_placed:
+                self.place_cache[key] = (
+                    deepcopy(boxes) if boxes is not None else None,
+                    deepcopy(alt_boxes) if alt_boxes is not None else None,
+                )
             for peer in by_key[key][1:]:
                 if boxes is not None:
                     peer["value_boxes_pt"] = deepcopy(boxes)
@@ -1105,8 +1115,13 @@ class Replay(CapturePlanner):
         if has_reply:
             counted = cached["counted"] if cached is not None else base_counted
             max_out = cached["request"]["max_tokens"] if cached is not None else base_request["max_tokens"]
+            recorded_guidance = (
+                isinstance(reply, dict)
+                and isinstance(reply.get("request"), dict)
+                and bool(reply["request"].get("examples"))
+            )
             guided_replay = cached is not None or (
-                bool(self.guidance) and stage != "discovery" and not source_only
+                stage != "discovery" and not source_only and (bool(self.guidance) or recorded_guidance)
             )
             try:
                 if not isinstance(reply, dict):
@@ -1419,12 +1434,20 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
     # With a durable runtime, chunks collects independent Article windows through
     # NeedsCall. Only the worker sends requests. Keep Catalog planning unchanged.
     chunks = conc if article is not None else 1
-    if not evidence.passages and replay.historical.get("snapshot"):
-        outstanding_doc, _ = retained.document_inputs(router, request.schema_)
-        if not outstanding_doc.document_nodes and not retained.has_outstanding_filename_nodes(
-            router, request.schema_, evidence.source_name,
-        ):
-            result = {"records": [], "completeness": {"processing": True}}
+    with tokens.without_compiled_reuse():
+        if not evidence.passages and replay.historical.get("snapshot"):
+            outstanding_doc, _ = retained.document_inputs(router, request.schema_)
+            if not outstanding_doc.document_nodes and not retained.has_outstanding_filename_nodes(
+                router, request.schema_, evidence.source_name,
+            ):
+                result = {"records": [], "completeness": {"processing": True}}
+            else:
+                try:
+                    result = dispatch(None, evidence, request, router, counter=counters, chunks=chunks)
+                except NeedsCall:
+                    if not replay.pending:
+                        raise ValueError("missing_call") from None
+                    result = None
         else:
             try:
                 result = dispatch(None, evidence, request, router, counter=counters, chunks=chunks)
@@ -1432,13 +1455,6 @@ def step(inputs: dict, directory: Path, answered: dict, pdf: Path | None = None,
                 if not replay.pending:
                     raise ValueError("missing_call") from None
                 result = None
-    else:
-        try:
-            result = dispatch(None, evidence, request, router, counter=counters, chunks=chunks)
-        except NeedsCall:
-            if not replay.pending:
-                raise ValueError("missing_call") from None
-            result = None
     if replay.rejected and (not replay.rejected.issubset(fresh) or len(replay.rejected) == len(fresh)):
         raise ValueError("invalid_answer")
     unrecovered = []
@@ -1540,8 +1556,9 @@ if __name__ == "__main__":
         while True:
             previews = {} if job.get("fieldPreviewVersion") == 1 else None
             try:
-                # The reader process lives for exactly one attempt.
-                with tokens.counting("desktop"):
+                # The reader process lives for exactly one attempt. Keep token counts across rounds
+                # while disabling compiled-entry reuse so every fresh Publication emits all saved entries.
+                with tokens.counting("desktop", reuse_compiled=False):
                     state = step(
                         inputs,
                         Path(job["directory"]),

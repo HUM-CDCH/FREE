@@ -6,7 +6,7 @@ export const MAX_REPLY_FRAME_BYTES = 150 * 1024 * 1024
 export const OVERSIZED_PREFIX_BYTES = 4096
 
 export const IPC_ERROR_CODES = new Set([
-  'invalid_archive', 'migration_failed', 'unsupported_version', 'backup_failed', 'restore_failed',
+  'invalid_archive', 'migration_failed', 'compaction_failed', 'unsupported_version', 'backup_failed', 'restore_failed',
   'archive_busy', 'restart_required', 'recovery_required',
   'cancelled', 'invalid_request', 'request_too_large', 'schema_too_large', 'secret_in_message',
   'invalid_connection', 'connection_changed', 'connection_missing', 'credential_missing', 'config_conflict',

@@ -105,7 +105,7 @@ export function buildCandidate(
   })
 }
 
-function project(value: DurableValue, _pageVersion: number, rows?: readonly (Saved & { slot: string })[]): Reviewed {
+function project(value: DurableValue, pageVersion: number, rows?: readonly (Saved & { slot: string })[]): Reviewed {
   const links = value.evidence.map(({ anchorId, producer }) => projectEvidenceLink(producer, anchorId))
   let approvedCells: ResultPath[] = []
   let editedCells: CellEdit[] = []
@@ -118,19 +118,16 @@ function project(value: DurableValue, _pageVersion: number, rows?: readonly (Sav
     let hasCellSnapshot = false
     for (const saved of rows) {
       if (saved.slot === CELLS_SLOT) {
+        if (saved.version !== pageVersion) continue
         if (identity !== saved.digest) {
           historicalCorrection = saved
           continue
         }
-        const rebase = (p: readonly (string | number)[]): ResultPath =>
-          p.length > value.path.length && p[0] === 'records' && p[2] === value.path[2] && p[1] !== value.path[1]
-            ? [p[0], value.path[1]!, ...p.slice(2)]
-            : [...p]
         hasCellSnapshot = true
         legacyApproved.clear()
         legacyEdited.clear()
-        approvedCells = (saved.decision.approvedCells ?? []).map(rebase)
-        editedCells = (saved.decision.editedCells ?? []).map(e => ({ ...e, path: rebase(e.path) }))
+        approvedCells = (saved.decision.approvedCells ?? []).map(p => [...p])
+        editedCells = (saved.decision.editedCells ?? []).map(e => ({ ...e, path: [...e.path] }))
         if (saved.decision.action !== 'PENDING') {
           correction = saved
         } else {

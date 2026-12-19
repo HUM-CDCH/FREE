@@ -2249,6 +2249,46 @@ test('Round 5 HIGH #2, #3, MEDIUM #5, #6, #10, #11, #12: executable restart guar
   assert.equal(allowedOk, true)
   assert.deepEqual(updateCalls, ['flush', 'installUpdate'])
 
+  // Backup also flushes pending edits before snapshotting SQLite and aborts if flush fails.
+  const backupCalls: string[] = []
+  let backupError = ''
+  const blockedBackup = createArchiveControl(
+    async <T,>(method: string) => {
+      backupCalls.push(method)
+      return 'FREE-backup-1' as T
+    },
+    () => {},
+    async () => { throw new Error('Save or cancel your unfinished template edit first.') },
+  )
+  const blockedBackupOk = await blockedBackup.archive('backup', {
+    active: false,
+    setBusy: () => {},
+    setNotice: () => {},
+    setError: value => { backupError = value },
+    refresh: () => {},
+  })
+  assert.equal(blockedBackupOk, false)
+  assert.deepEqual(backupCalls, [])
+  assert.match(backupError, /unfinished template edit/i)
+
+  const okBackup = createArchiveControl(
+    async <T,>(method: string) => {
+      backupCalls.push(method)
+      return 'FREE-backup-2' as T
+    },
+    () => {},
+    async () => { backupCalls.push('flush') },
+  )
+  const allowedBackupOk = await okBackup.archive('backup', {
+    active: false,
+    setBusy: () => {},
+    setNotice: () => {},
+    setError: () => {},
+    refresh: () => {},
+  })
+  assert.equal(allowedBackupOk, true)
+  assert.deepEqual(backupCalls, ['flush', 'backup'])
+
   // HIGH #3 (part 1): selectHistoricalJob routes same-document template switches through guardNavigation BEFORE mutating selection.
   const historySources: DesktopWorkspaceState['sources'] = [
     { id: SRC_REV_1, documentId: DOC_ID, name: 'doc.pdf', pages: 1, ocr: false, createdAt: '2026-12-01T00:00:00.000Z' },

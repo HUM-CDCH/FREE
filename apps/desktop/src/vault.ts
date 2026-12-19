@@ -17,7 +17,7 @@ const empty = z.strictObject({})
 const name = z.string().regex(/^(?:original|archive-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/)
 const selector = z.strictObject({ active: name, former: name.optional() }).refine(v => v.active !== v.former)
 const safe = new Set([
-  'unsupported_version', 'invalid_archive', 'migration_failed',
+  'unsupported_version', 'invalid_archive', 'migration_failed', 'compaction_failed',
   'backup_failed', 'restore_failed', 'archive_busy', 'keyring_unavailable',
 ])
 function code(error: unknown, fallback: string) {
@@ -289,6 +289,7 @@ export function access(
           error === 'keyring_unavailable' ||
           error === 'backup_failed' ||
           error === 'migration_failed' ||
+          error === 'compaction_failed' ||
           error === 'unsupported_version'
         publish({ active, former: keepActiveAsFormer ? current.active : current.former })
       } else {

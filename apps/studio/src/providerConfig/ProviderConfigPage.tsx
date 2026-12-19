@@ -90,6 +90,18 @@ function nextKeyStatesAfterApply(
   return next
 }
 
+const apiInstanceIds = new WeakMap<ProviderConfigApi, number>()
+let nextApiInstanceId = 1
+
+function apiInstanceKey(api: ProviderConfigApi): number {
+  let id = apiInstanceIds.get(api)
+  if (id === undefined) {
+    id = nextApiInstanceId++
+    apiInstanceIds.set(api, id)
+  }
+  return id
+}
+
 /**
  * Model Configuration page. When mounted inside `<ProviderConfigApiProvider>` (e.g. Desktop),
  * uses the injected transport without requiring Web `ResearcherSessionContext` or browser storage.
@@ -105,7 +117,9 @@ function ProviderConfigPage(props: PageProps) {
     if (!accountId) throw new Error('Model Configuration needs a signed-in Researcher Account.')
     return createDefaultHttpProviderConfigApi(accountId)
   }, [injectedApi, accountId])
-  return <ModelConfigurationEditor api={api} {...props} />
+  // M6: Remount editor whenever the active ProviderConfigApi instance changes so no draft, keys,
+  // revision, or in-flight Apply state can ever survive across an API scope transition.
+  return <ModelConfigurationEditor key={apiInstanceKey(api)} api={api} {...props} />
 }
 
 function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange }: PageProps & { api: ProviderConfigApi }) {
@@ -115,8 +129,17 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
   const [deployment, setDeployment] = useState<DeploymentModels>({ connections: [], defaultRoute: null })
   // The host's model listings; null until listed, and for good when they cannot be. Neither blocks the editor's
   // render or an edit: a host that reads them apart from `load` fills them in when they arrive.
-  const [extractionListing, setExtractionListing] = useState<ExtractionModelListing | null>(null)
-  const [ingestionListing, setIngestionListing] = useState<IngestionModelListing | null>(null)
+  // Scoped to the `api` instance that loaded them so swapping `api` while mounted never shows stale listings.
+  const [extractionListingState, setExtractionListingState] = useState<{
+    api: ProviderConfigApi
+    listing: ExtractionModelListing | null
+  }>({ api, listing: null })
+  const [ingestionListingState, setIngestionListingState] = useState<{
+    api: ProviderConfigApi
+    listing: IngestionModelListing | null
+  }>({ api, listing: null })
+  const extractionListing = extractionListingState.api === api ? extractionListingState.listing : null
+  const ingestionListing = ingestionListingState.api === api ? ingestionListingState.listing : null
   const [keyStates, setKeyStates] = useState<Record<string, ProviderConfigKeyState>>({})
   const [keychainAvailable, setKeychainAvailable] = useState(true)
   const [configRevision, setConfigRevision] = useState<number | undefined>(undefined)
@@ -134,6 +157,13 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
   const tabIds = { models: useId(), connections: useId(), advanced: useId() }
   const panelId = useId()
   const tabRefs = useRef<Partial<Record<Tab, HTMLButtonElement | null>>>({})
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const { probes, schedule, refresh: refreshProbe, refreshAll, cancel, dispose } = useProbeLifecycle({
     providers,
@@ -181,8 +211,8 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
     setProviders(filteredProviders)
     setDeployment(state.deployment)
     // A host that lists its models apart from `load` returns null here; a listing that already arrived stays.
-    if (state.extractionListing) setExtractionListing(state.extractionListing)
-    if (state.ingestionListing) setIngestionListing(state.ingestionListing)
+    if (state.extractionListing) setExtractionListingState({ api, listing: state.extractionListing })
+    if (state.ingestionListing) setIngestionListingState({ api, listing: state.ingestionListing })
     setProbeRequest({ ids: new Set([...state.deployment.connections, ...normalizedConfig.connections].map(({ id }) => id)) })
   }
 
@@ -205,13 +235,13 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
     // defaults and any saved choice.
     void api.readExtractionListing?.(signal).then(
       (listing) => {
-        if (!signal.aborted && listing) setExtractionListing(listing)
+        if (!signal.aborted && listing) setExtractionListingState({ api, listing })
       },
       () => {},
     )
     void api.readIngestionListing?.(signal).then(
       (listing) => {
-        if (!signal.aborted && listing) setIngestionListing(listing)
+        if (!signal.aborted && listing) setIngestionListingState({ api, listing })
       },
       () => {},
     )
@@ -283,6 +313,7 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
         ...(useRouteMode ? { extractionRoutes: editor.extractionRoutes } : {}),
         ...(configRevision !== undefined ? { expectedConfigRevision: configRevision } : {}),
       })
+      if (!mountedRef.current) return
       const { config: committed, configRevision: nextRevision, keyPersistenceFailure } = normalizeApplyResult(rawResult)
       if (nextRevision !== undefined) setConfigRevision(nextRevision)
       const failedSaveSet = new Set(keyPersistenceFailure?.failedSaves ?? [])
@@ -339,10 +370,11 @@ function ModelConfigurationEditor({ api, onClose, initialFocusRef, onBusyChange 
         }
       }
     } catch (cause) {
+      if (!mountedRef.current) return
       if (api.readKeyStates) setKeyStates(api.readKeyStates())
       setError(apiErrorText(cause))
     } finally {
-      setApplying(false)
+      if (mountedRef.current) setApplying(false)
     }
   }
 

@@ -2553,14 +2553,19 @@ export default function App() {
         decision,
         callResumeBatch: params => call<{ results: BatchResumeResultItem[] }>('resumeBatch', params),
       })
+      const messages: string[] = []
       if (skippedChanged.length > 0) {
-        setError(
+        messages.push(
           `Skipped ${skippedChanged.join(', ')}. Check the saved model connections or restart from the document.`,
         )
-      } else if (failed.length > 0) {
-        setError(
+      }
+      if (failed.length > 0) {
+        messages.push(
           `Could not resume ${failed.map(f => f.sourceName).join(', ')}: ${explain(failed[0]!.code)}`,
         )
+      }
+      if (messages.length > 0) {
+        setError(messages.join(' '))
       }
     } catch (reason) {
       setError(explainDesktopError(reason))

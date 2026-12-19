@@ -113,7 +113,8 @@ def test_the_download_is_verified_and_unpacked_once_for_every_reading_of_the_pro
     assert scan_mark.available(desktop=True)
     assert len(download.verified) == pins and len(download.unpacked) == 1
     private, = download.unpacked
-    assert private.parent.parent == Path(tempfile.gettempdir())
+    assert private.parent.parent == desktop_tesseract._copies_root(create=False)
+    assert private.parent.parent.parent == Path(tempfile.gettempdir())
     assert private.parent.name.startswith(desktop_tesseract._PREFIX)
     assert download.started == [(private, b"# verified", b"dan" * 3)] * 4
     assert sorted(path.name for path in private.iterdir()) == sorted(
@@ -167,19 +168,25 @@ def test_a_private_copy_changed_after_unpacking_never_runs(download, change):
 @managed_python
 def test_copies_left_by_killed_readers_are_swept_but_not_live_or_young_ones(download, tmp_path):
     temp = Path(tempfile.gettempdir())
+    parent = temp / desktop_tesseract._PARENT
+    parent.mkdir(exist_ok=True)
     old = time.time() - 2 * desktop_tesseract._ABANDONED
 
-    def copy(name, *, owner=True, age=old):
-        directory = temp / (desktop_tesseract._PREFIX + name)
+    def copy(name, *, owner=desktop_tesseract._OWNER_MAGIC, age=old, root=parent):
+        directory = root / (desktop_tesseract._PREFIX + name)
         (directory / "reader").mkdir(parents=True)
         (directory / "reader/eng.traineddata").write_bytes(b"left")
-        if owner:
-            (directory / desktop_tesseract._OWNER).write_bytes(b"")
+        if owner is not None:
+            (directory / desktop_tesseract._OWNER).write_bytes(owner)
         os.utime(directory, (age, age))
         return directory
 
-    killed, unfinished, young = copy("killed"), copy("unfinished", owner=False), copy("young", age=time.time())
-    live = temp / (desktop_tesseract._PREFIX + "live")
+    killed = copy("killed")
+    unfinished = copy("unfinished", owner=None)
+    forged = copy("forged", owner=b"not-free-owner")
+    young = copy("young", age=time.time())
+    unrelated_temp = copy("debug", owner=None, root=temp)
+    live = parent / (desktop_tesseract._PREFIX + "live")
     live.mkdir()
     held = desktop_tesseract._hold(live / desktop_tesseract._OWNER)
     os.utime(live, (old, old))
@@ -188,7 +195,9 @@ def test_copies_left_by_killed_readers_are_swept_but_not_live_or_young_ones(down
     try:
         assert scan_mark.read(crops(1)[0], desktop=True)
         mine, = download.unpacked
-        assert not killed.exists() and not unfinished.exists()
+        assert not killed.exists()
+        # Unmarked, forged, young, live, and unrelated temporary folders must never be deleted.
+        assert unfinished.exists() and forged.exists() and unrelated_temp.exists()
         assert young.exists() and live.exists() and (temp / "other-x").exists() and mine.exists()
     finally:
         held.close()
@@ -336,3 +345,12 @@ def test_desktop_system_reader_places_words_like_studio_on_a_real_scan(desktop, 
     box, = year["value_boxes_pt"]
     assert_at(box, 72, 142, 5, 9)
     assert "value_boxes_pt" not in partial
+
+
+def test_managed_tesseract_rejects_unsupported_cpu_architecture(desktop, tmp_path, monkeypatch):
+    import platform
+
+    folder = tmp_path / "tesseract"
+    folder.mkdir()
+    monkeypatch.setattr(platform, "machine", lambda: "riscv64")
+    assert desktop_tesseract._managed(folder) is None

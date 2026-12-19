@@ -577,3 +577,118 @@ test('hasLicenseGap inspects only the inventory index block', () => {
   }
   assert.equal(hasLicenseGap('invalid report without separator'), true)
 })
+
+test('Server packages without a bundled license file use pinned supplemental notices and still GAP when unpinned', (t) => {
+  const { base } = tree(t)
+  const root = join(base, 'staged')
+  function file(path: string, text: string) {
+    mkdirSync(dirname(join(root, path)), { recursive: true })
+    writeFileSync(join(root, path), text)
+  }
+  file('versions.json', JSON.stringify({
+    node: process.version,
+    python: '3.13',
+    packages: {},
+    npm: {
+      saxes: { version: '6.0.0', license: 'ISC' },
+      'unpinned-pkg': { version: '1.0.0', license: 'MIT' },
+    },
+  }))
+  file('licenses/node/LICENSE', 'Node')
+  file('python/lib/python3.13/LICENSE.txt', 'PSF')
+  // L7: Deterministic fixture covering missing, tampered, and exact SHA-256 matched saxes@6.0.0 license text
+  // without depending on whether `.scratch/third-party/saxes-6.0.0.txt` was pre-populated on checkout.
+  const work = mkdtempSync(join(tmpdir(), 'free-notices-cwd-'))
+  t.after(() => rmSync(work, { recursive: true, force: true }))
+  const saxesFile = join(work, '.scratch', 'third-party', 'saxes-6.0.0.txt')
+  const pinnedSaxesLicense = [
+    'The ISC License',
+    '',
+    'Copyright (c) Contributors',
+    '',
+    'Permission to use, copy, modify, and/or distribute this software for any',
+    'purpose with or without fee is hereby granted, provided that the above',
+    'copyright notice and this permission notice appear in all copies.',
+    '',
+    'THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES',
+    'WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF',
+    'MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR',
+    'ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES',
+    'WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN',
+    'ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR',
+    'IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.',
+    '',
+    '====',
+    '',
+    'The following license is the one that governed sax, from which saxes',
+    'was forked. Isaac Schlueter is not *directly* involved with saxes so',
+    "don't go bugging him for saxes issues.",
+    '',
+    'The ISC License',
+    '',
+    'Copyright (c) Isaac Z. Schlueter and Contributors',
+    '',
+    'Permission to use, copy, modify, and/or distribute this software for any',
+    'purpose with or without fee is hereby granted, provided that the above',
+    'copyright notice and this permission notice appear in all copies.',
+    '',
+    'THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES',
+    'WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF',
+    'MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR',
+    'ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES',
+    'WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN',
+    'ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR',
+    'IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.',
+    '',
+    '====',
+    '',
+    '`String.fromCodePoint` by Mathias Bynens is no longer used, but it can',
+    'still be found in old commits. It was once used according to terms of',
+    'MIT License, as follows:',
+    '',
+    '    Copyright Mathias Bynens <https://mathiasbynens.be/>',
+    '',
+    '    Permission is hereby granted, free of charge, to any person obtaining',
+    '    a copy of this software and associated documentation files (the',
+    '    "Software"), to deal in the Software without restriction, including',
+    '    without limitation the rights to use, copy, modify, merge, publish,',
+    '    distribute, sublicense, and/or sell copies of the Software, and to',
+    '    permit persons to whom the Software is furnished to do so, subject to',
+    '    the following conditions:',
+    '',
+    '    The above copyright notice and this permission notice shall be',
+    '    included in all copies or substantial portions of the Software.',
+    '',
+    '    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,',
+    '    EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF',
+    '    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND',
+    '    NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE',
+    '    LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION',
+    '    OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION',
+    '    WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.',
+    '',
+  ].join('\n')
+  const prevCwd = process.cwd()
+  process.chdir(work)
+  try {
+    // 1. Missing supplemental file -> GAP
+    const missingReport = notices(root)
+    assert.match(missingReport, /Server \| saxes \| 6\.0\.0 \| ISC \| GAP license text/)
+    assert.match(missingReport, /Server \| unpinned-pkg \| 1\.0\.0 \| MIT \| GAP license text/)
+
+    // 2. Tampered supplemental file -> GAP (digest mismatch)
+    mkdirSync(dirname(saxesFile), { recursive: true })
+    writeFileSync(saxesFile, 'tampered license text\n')
+    const tamperedReport = notices(root)
+    assert.match(tamperedReport, /Server \| saxes \| 6\.0\.0 \| ISC \| GAP license text/)
+
+    // 3. Exact pinned bytes -> resolved as [Text N] without GAP
+    writeFileSync(saxesFile, pinnedSaxesLicense)
+    const matchedReport = notices(root)
+    assert.match(matchedReport, /Server \| saxes \| 6\.0\.0 \| ISC \| \[Text \d+\]/)
+    assert.doesNotMatch(matchedReport, /Server \| saxes \| 6\.0\.0 \| ISC \| GAP/)
+    assert.match(matchedReport, /Server \| unpinned-pkg \| 1\.0\.0 \| MIT \| GAP license text/)
+  } finally {
+    process.chdir(prevCwd)
+  }
+})

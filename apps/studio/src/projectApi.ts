@@ -226,9 +226,9 @@ export const defaultHttpProjectApi: ProjectApi = {
       assertDefaultProjectApiAllowed()
       return uploadProjectSpreadsheet(projectId, file, signal)
     },
-    async suggest(projectId, _versionId, separator, signal) {
+    async suggest(projectId, versionId, separator, signal) {
       assertDefaultProjectApiAllowed()
-      await createSpreadsheetBatchSchemaSuggestion(projectId, separator, signal)
+      await createSpreadsheetBatchSchemaSuggestion(projectId, separator, signal, versionId)
     },
   },
   listProjectContexts(signal) {

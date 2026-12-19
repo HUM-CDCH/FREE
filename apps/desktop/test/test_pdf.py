@@ -83,7 +83,7 @@ class Managed(unittest.TestCase):
                 with self.assertRaisesRegex(FileNotFoundError, select_kind + "_missing"):
                     pdf._select(self.local, select_kind, ocr_model)
 
-    def test_partial_never_loaded_or_hashed_and_external_cache_still_works(self):
+    def test_partial_never_loaded_or_hashed_and_external_cache_requires_pin_verification(self):
         for kind, ocr_model in (("layout", None), ("ocr", None), ("surya", "surya")):
             select_kind = "layout" if kind == "layout" else "ocr"
             folder = self.paths[kind]
@@ -92,11 +92,17 @@ class Managed(unittest.TestCase):
             with patch.object(pdf, "sha256_file", side_effect=AssertionError("unexpected hash")):
                 with self.assertRaisesRegex(FileNotFoundError, select_kind + "_missing"):
                     pdf._select(self.local, select_kind, ocr_model)
-                legacy = pdf.settings.artifacts_path / folder.name
-                legacy.mkdir(parents=True)
-                for item in self.local["models"][kind]["files"]:
-                    (legacy / item["name"]).write_bytes(b"external")
-                self.assertEqual(pdf._select(self.local, select_kind, ocr_model), (legacy, None))
+            legacy = pdf.settings.artifacts_path / folder.name
+            legacy.mkdir(parents=True)
+            for item in self.local["models"][kind]["files"]:
+                (legacy / item["name"]).write_bytes(b"external")
+            # Tampered/unverified external cache must be rejected against the pinned manifest.
+            with self.assertRaisesRegex(FileNotFoundError, select_kind + "_missing"):
+                pdf._select(self.local, select_kind, ocr_model)
+            # External cache whose files match the pinned manifest passes verification.
+            for item in self.local["models"][kind]["files"]:
+                (legacy / item["name"]).write_bytes(b"synthetic")
+            self.assertEqual(pdf._select(self.local, select_kind, ocr_model), (legacy, None))
 
     def test_surya_hf_cache_and_unsupported_ocr_model(self):
         with self.assertRaisesRegex(ValueError, "unsupported_ocr_model"):

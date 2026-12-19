@@ -479,6 +479,33 @@ describe('removal handoffs against the revisions Studio holds', () => {
     expect(sentBody(0)).toEqual({ account: ACCOUNT, keys: { [ID]: null } })
     expect(studio.read(ACCOUNT, connection)).toBe('sk-other-browser')
   })
+
+  it('M4: sendModelKeysDetailed reports rejected updates and rebases behind-clock updates above authoritative server revision', async () => {
+    const { sendModelKeysDetailed, lastModelKeyHandoffReport } = await import('./modelKeyHandoff')
+    const futureServerRev = '009999999999999:000000000000:device1'
+    expect(saveModelKey(ACCOUNT, connection, 'sk-device-2-behind-clock')).toBe(true)
+
+    // 1. Passive resend without rebase surfaces the unaccepted / rejected conflict instead of reporting ok.
+    request.mockResolvedValueOnce(Response.json({ accepted: [], rejected: { [ID]: futureServerRev } }))
+    const passive = await sendModelKeysDetailed(ACCOUNT)
+    expect(passive.ok).toBe(false)
+    expect(passive.unaccepted).toContain(ID)
+    expect(passive.rejected).toEqual({ [ID]: futureServerRev })
+    expect(lastModelKeyHandoffReport(ACCOUNT)?.ok).toBe(false)
+
+    // 2. Explicit Apply handoff with rebaseIds automatically rebases above serverRev and retries once!
+    request
+      .mockResolvedValueOnce(Response.json({ accepted: [], rejected: { [ID]: futureServerRev } }))
+      .mockResolvedValueOnce(Response.json({ accepted: [ID] }))
+    const rebased = await sendModelKeysDetailed(ACCOUNT, [], { rebaseIds: [ID] })
+    expect(rebased.ok).toBe(true)
+    expect(rebased.accepted).toEqual([ID])
+    expect(rebased.rejected).toEqual({})
+    expect(request).toHaveBeenCalledTimes(3)
+    const retriedRev = sentBody(2).revisions?.[ID]
+    expect(retriedRev).toBeDefined()
+    expect(retriedRev! > futureServerRev).toBe(true)
+  })
 })
 
 describe('ensureModelKeysSent', () => {

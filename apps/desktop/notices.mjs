@@ -9,7 +9,7 @@ const nameOK = /^(?:@[\w.-]+\/)?[\w-][\w.-]*$/
 const versionOK = /^[\w][\w.+-]*$/
 
 // Some release archives declare a license but omit the upstream text.
-// Use the exact source tag (Python) or .cargo_vcs_info commit (Rust).
+// Use the exact source tag (Python/npm) or .cargo_vcs_info commit (Rust).
 const supplemental = new Map([
   ['alloc-stdlib-0.3.0', ['dropbox/rust-alloc-no-stdlib/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/LICENSE',
     'c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae']],
@@ -21,6 +21,8 @@ const supplemental = new Map([
     '4ac1e1da07f6b343d54191c5e1716840534e08591b3f9eaec90d6800cdc47543']],
   ['libappindicator-sys-0.10.0', ['tauri-apps/libappindicator-rs/d9cfa26a20f9f1f91869d0253acd7d5adeda9999/LICENSE-MIT',
     'eb227437252b2a7a9c1fc342c93ade1f3d7ce38cc6dd754f613db07d53ceff0b']],
+  ['saxes-6.0.0', ['lddubeau/saxes/v6.0.0/LICENSE',
+    '0fac2374380621b22e6b50451057721a9c52935b02d16d106a9f04897f061d0e']],
   ['tokenizers-0.23.3', ['huggingface/tokenizers/v0.23.3/LICENSE',
     'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4']],
   ['webview2-com-0.39.1', ['wravery/webview2-rs/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE',
@@ -295,7 +297,7 @@ export function notices(root) {
       continue
     }
     const sources = [...refs]
-    if (!sources.length && !bodies.length && (kind === 'Rust' || kind === 'Wheel'))
+    if (!sources.length && !bodies.length && (kind === 'Rust' || kind === 'Wheel' || kind === 'Server'))
       bodies.push(supplement(name, version))
     for (const body of bodies) {
       if (typeof body !== 'string' || !body.trim()) continue

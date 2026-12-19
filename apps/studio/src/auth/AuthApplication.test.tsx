@@ -423,5 +423,30 @@ describe('AuthApplication model key handoff', () => {
       },
     })
   })
+
+  it('M5: failed browser key cleanup during sign-out does not block logout and warns on signed-out landing', async () => {
+    saveModelKey(account.id, connection, 'sk-stuck-in-storage')
+    studio()
+    await renderSignedIn()
+
+    const origRemove = Storage.prototype.removeItem
+    const remSpy = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(function (this: Storage, k: string) {
+      if (this === window.localStorage) throw new Error('storage blocked')
+      return origRemove.call(this, k)
+    })
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Researcher Account' }))
+      const form = screen.getByRole('button', { name: 'Sign out' }).closest('form')!
+      const notPrevented = fireEvent.submit(form)
+      expect(notPrevented).toBe(true)
+    } finally {
+      remSpy.mockRestore()
+    }
+    expect(storedModelKeys(account.id)).toEqual({})
+    const { SignedOutLanding } = await import('./AuthForms.tsx')
+    cleanup()
+    render(<SignedOutLanding />)
+    expect(screen.getByRole('alert')).toHaveTextContent(/could not clear saved API keys/i)
+  })
 })
 

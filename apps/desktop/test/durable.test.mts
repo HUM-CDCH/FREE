@@ -2130,11 +2130,20 @@ test('P2 Round 2 fixes #4 (v5 carry-forward), #9 (tainted sourceContext compatib
   q.command(runJob.id, 'PAUSE')
   q.finish(attempt2)
 
-  // #4 (v5 runtime): Snapshot 2 has unchanged table -> MUST carry forward cell 0's edit from snapshot 1,
-  // AND approving cell 1 on snapshot 2 MUST preserve BOTH cell 0's edit and cell 1's approval!
+  // H2 (ADR 0049): Cell edits and approvals belong strictly to their named snapshot.
+  // Snapshot 2 MUST NOT carry forward snapshot 1's cell 0 edit, MUST NOT allow finalization without
+  // renewing cell 0, and MUST export snapshot 2's raw cell 0 value rather than snapshot 1's edit.
+  const page1Still = (await ws.call('durablePage', { id: runJob.id, snapshotVersion: 1 })) as any
+  const items1Still = page1Still.values.find((v: any) => v.id === 'v-items')
+  assert.deepEqual(items1Still.editedCells, [{ path: ['records', 0, 'items', 0, 'code'], value: 'X1-edited' }])
+
   const page2Before = (await ws.call('durablePage', { id: runJob.id, snapshotVersion: 2 })) as any
   const items2Before = page2Before.values.find((v: any) => v.id === 'v-items')
-  assert.deepEqual(items2Before.editedCells, [{ path: ['records', 0, 'items', 0, 'code'], value: 'X1-edited' }])
+  assert.deepEqual(items2Before.editedCells ?? [], [])
+  assert.deepEqual(items2Before.approvedCells ?? [], [])
+  assert.equal(items2Before.correction, null)
+  assert.equal(page2Before.reviewCounts.toCheck, 1)
+
   await ws.call('durableSaveCellApproval', {
     id: runJob.id,
     valueId: 'v-items',
@@ -2145,9 +2154,23 @@ test('P2 Round 2 fixes #4 (v5 carry-forward), #9 (tainted sourceContext compatib
   })
   const page2After = (await ws.call('durablePage', { id: runJob.id, snapshotVersion: 2 })) as any
   const items2After = page2After.values.find((v: any) => v.id === 'v-items')
-  assert.deepEqual(items2After.editedCells, [{ path: ['records', 0, 'items', 0, 'code'], value: 'X1-edited' }])
+  assert.deepEqual(items2After.editedCells ?? [], [])
   assert.deepEqual(items2After.approvedCells, [['records', 0, 'items', 1, 'code']])
-  assert.equal(items2After.correction?.decision.action, 'APPROVED')
+  assert.equal(items2After.correction?.decision.action, 'PENDING')
+  assert.equal(page2After.reviewCounts.toCheck, 1)
+  await assert.rejects(
+    () => ws.call('durableFinalize', { id: runJob.id, snapshotVersion: 2, feedbackVersion: page2After.feedbackVersion }),
+    /unreviewed_values/,
+  )
+  const snap2ExportB64 = (await ws.call('export', {
+    id: runJob.id,
+    snapshotVersion: 2,
+    feedbackVersion: page2After.feedbackVersion,
+    format: 'json',
+    filename: 'snap2.json',
+  })) as string
+  const snap2Export = JSON.parse(Buffer.from(snap2ExportB64, 'base64').toString('utf8'))
+  assert.deepEqual(snap2Export.records[0].items, [{ code: 'X1' }, { code: 'Y1' }])
 
   // #18 (Article supported vs unsupported): grounding_overflow: null is supported; rendering: 'structured' is rejected!
   const headForArt = (await ws.call('durableRead', { id: runJob.id })) as any
