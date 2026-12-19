@@ -4,7 +4,7 @@ import { useBatchApi } from '../batchApi'
 import { defaultBatchComparePair } from '../batchComparison'
 import { useDurableApi } from '../durableApi'
 import { BatchCompareCoordinator } from './BatchCompareCoordinator'
-import BatchCompareView from './BatchCompareView'
+import BatchCompareView, { type BatchCompareDocumentContext } from './BatchCompareView'
 import { loadBatchComparison, type BatchComparePair } from './loadBatchComparison'
 
 export type BatchCompareScreenProps = {
@@ -15,7 +15,12 @@ export type BatchCompareScreenProps = {
   documentName: (id: string) => string
   onBack: () => void
   onCompareChange?: (baselineId: string, targetId: string) => void
-  onCompareDocument: (documentId: string, baselineId: string, targetId: string) => void
+  onCompareDocument: (
+    documentId: string,
+    baselineId: string,
+    targetId: string,
+    context?: BatchCompareDocumentContext,
+  ) => void
   load?: typeof loadBatchComparison
 }
 

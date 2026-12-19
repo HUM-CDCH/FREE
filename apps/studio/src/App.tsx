@@ -160,11 +160,14 @@ function toCompareOpenRequest(compare: DocumentCompareRoute): CompareOpenRequest
         targetExtractionId: compare.targetExtractionId,
         baselineCut: compare.baselineCut,
         targetCut: compare.targetCut,
+        basis: compare.basis,
       }
     : {
         mode: 'template',
         fromRevisionId: compare.fromRevisionId,
         toRevisionId: compare.toRevisionId,
+        ...(compare.fromSchemaId ? { fromSchemaId: compare.fromSchemaId } : {}),
+        ...(compare.toSchemaId ? { toSchemaId: compare.toSchemaId } : {}),
       }
 }
 
@@ -342,6 +345,9 @@ export function DocumentWorkspace({
       setRailOpen(true)
       setRailView('compare')
     } else if (railView === 'compare') {
+      // R24-7: Clear the controlled compare request when external navigation (e.g. Browser Back)
+      // leaves the Compare route so reopening the same comparison starts fresh and writes its URL.
+      setCompareRequest(null)
       setRailView(persistedExtraction ? 'results' : 'chat')
     }
   } else if (initialCompare !== seenInitialCompare) {
@@ -621,6 +627,8 @@ export function DocumentWorkspace({
    *  latest; another one is pinned by its route once it opens. */
   const openFromHistory = (extractionId: string, cut?: SavedReviewCut) => {
     if (extractionId === persistedExtraction?.extractionId) setSelectedInspectionId(extractionId)
+    setCompareRequest(null)
+    setSeenRoutedCompareKey(null)
     onOpenExtraction(extractionId, cut)
   }
   const pinnedAttempt = persistedExtraction && selectedInspectionId === persistedExtraction.extractionId &&
@@ -824,19 +832,27 @@ export function DocumentWorkspace({
   )
 
   const handleReviewField = useCallback(
-    (extractionId: string, valueId: string, cut?: SavedReviewCut) => {
+    (extractionId: string, valueId: string, cut?: SavedReviewCut, minCut?: SavedReviewCut) => {
       compareSourceRequestRef.current?.controller.abort()
       pendingCompareHighlightRef.current = null
       setComparePinnedSource(null)
       setCompareFocusAnchorId(null)
-      selection.select(valueId, true, extractionId)
+      // R32-4 + R33-4: Bind the one-shot field selection to the exact requested cut (`null` for
+      // live run, with an optional minimum snapshot/feedback version floor) so an async reopen or
+      // stale cached live page cannot consume it prematurely on an older snapshot.
+      selection.select(valueId, true, extractionId, undefined, {
+        cut: cut ?? null,
+        ...(minCut ? { minCut } : {}),
+      })
       setRailView('results')
       const sameExtraction =
         extractionId === inspectedAttempt?.extractionId &&
         (cut?.snapshotVersion ?? null) === (inspectionCut?.snapshotVersion ?? null) &&
         (cut?.feedbackVersion ?? null) === (inspectionCut?.feedbackVersion ?? null)
+      setCompareRequest(null)
       if (!sameExtraction) {
         if (extractionId === persistedExtraction?.extractionId) setSelectedInspectionId(extractionId)
+        setSeenRoutedCompareKey(null)
         onOpenExtraction(extractionId, cut)
       } else {
         handleCompareRouteChange(null, false)
@@ -1120,7 +1136,7 @@ export function DocumentWorkspace({
         setValueScope({ sourceDocumentId, extractionId, valueId, name })
         setRailView('history')
       } : undefined}
-      documentHistory={sourceDocumentId ? (visible, shownCut) => (
+      documentHistory={sourceDocumentId ? (visible, shownCut, openExtractionFromHistory) => (
         <ReviewHistory
           projectContextId={projectContextId}
           sourceDocumentId={sourceDocumentId}
@@ -1129,7 +1145,7 @@ export function DocumentWorkspace({
           value={valueScope?.sourceDocumentId === sourceDocumentId ? valueScope : null}
           shown={inspectedAttempt ? { extractionId: inspectedAttempt.extractionId, cut: shownCut } : null}
           currentSchemaRevision={currentSchemaRevision}
-          onOpen={openFromHistory}
+          onOpen={openExtractionFromHistory}
           onCompare={request => {
             setCompareRequest(request)
             setRailView('compare')

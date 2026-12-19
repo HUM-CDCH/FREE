@@ -29,9 +29,10 @@ export type InlineCurrentSchema = {
 function asInlineRevision(
   current: InlineCurrentSchema | null | undefined,
   extractionSchemaId: string,
+  allowCrossFamily = false,
 ): SchemaRevision | null {
   if (!current?.definition) return null
-  if (current.extractionSchemaId && current.extractionSchemaId !== extractionSchemaId) return null
+  if (!allowCrossFamily && current.extractionSchemaId && current.extractionSchemaId !== extractionSchemaId) return null
   return {
     schemaRevisionId: current.schemaRevisionId,
     extractionSchemaId: current.extractionSchemaId ?? extractionSchemaId,
@@ -79,7 +80,7 @@ export function useSchemaRevisionDiff(options: {
     const preloaded = preloadedRevisions?.get(revisionId)
     if (preloaded) return preloaded
     if (currentRevision?.schemaRevisionId === revisionId && extractionSchemaId) {
-      const inline = asInlineRevision(currentRevision, extractionSchemaId)
+      const inline = asInlineRevision(currentRevision, extractionSchemaId, Boolean(loadRevision))
       if (inline) return inline
     }
     if (projectContextId && extractionSchemaId) {

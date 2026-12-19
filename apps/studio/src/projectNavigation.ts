@@ -52,11 +52,14 @@ export type DocumentCompareRoute =
       targetExtractionId?: string
       baselineCut?: SavedReviewCut
       targetCut?: SavedReviewCut
+      basis?: 'model' | 'reviewed'
     }
   | {
       mode: 'template'
       fromRevisionId: string
       toRevisionId: string
+      fromSchemaId?: string
+      toSchemaId?: string
     }
 
 export type Route =
@@ -158,12 +161,15 @@ function parseCompareRoute(
     const target = params.get('target')
     const baselineCut = parseCompareCut(params, 'baseline')
     const targetCut = parseCompareCut(params, 'target')
+    const basisRaw = params.get('basis')
+    const validBasis = basisRaw === null || basisRaw === 'model' || basisRaw === 'reviewed'
     if (
       !baseline ||
       !canonicalUuidSchema.safeParse(baseline).success ||
       (target !== null && !canonicalUuidSchema.safeParse(target).success) ||
       !baselineCut.valid ||
-      !targetCut.valid
+      !targetCut.valid ||
+      !validBasis
     ) {
       return { compare: undefined, valid: false }
     }
@@ -174,6 +180,7 @@ function parseCompareRoute(
         ...(target ? { targetExtractionId: target } : {}),
         ...(baselineCut.cut ? { baselineCut: baselineCut.cut } : {}),
         ...(targetCut.cut ? { targetCut: targetCut.cut } : {}),
+        ...(basisRaw === 'model' || basisRaw === 'reviewed' ? { basis: basisRaw } : {}),
       },
       valid: true,
     }
@@ -181,16 +188,26 @@ function parseCompareRoute(
   if (mode === 'template') {
     const from = params.get('from')
     const to = params.get('to')
+    const fromSchema = params.get('fromSchema')
+    const toSchema = params.get('toSchema')
     if (
       !from ||
       !to ||
       !canonicalUuidSchema.safeParse(from).success ||
-      !canonicalUuidSchema.safeParse(to).success
+      !canonicalUuidSchema.safeParse(to).success ||
+      (fromSchema !== null && !canonicalUuidSchema.safeParse(fromSchema).success) ||
+      (toSchema !== null && !canonicalUuidSchema.safeParse(toSchema).success)
     ) {
       return { compare: undefined, valid: false }
     }
     return {
-      compare: { mode: 'template', fromRevisionId: from, toRevisionId: to },
+      compare: {
+        mode: 'template',
+        fromRevisionId: from,
+        toRevisionId: to,
+        ...(fromSchema ? { fromSchemaId: fromSchema } : {}),
+        ...(toSchema ? { toSchemaId: toSchema } : {}),
+      },
       valid: true,
     }
   }
@@ -203,6 +220,8 @@ function serializeCompareParams(compare: DocumentCompareRoute): Record<string, s
       compare: 'template',
       from: compare.fromRevisionId,
       to: compare.toRevisionId,
+      ...(compare.fromSchemaId ? { fromSchema: compare.fromSchemaId } : {}),
+      ...(compare.toSchemaId ? { toSchema: compare.toSchemaId } : {}),
     }
   }
   return {
@@ -221,6 +240,7 @@ function serializeCompareParams(compare: DocumentCompareRoute): Record<string, s
           targetFeedback: String(compare.targetCut.feedbackVersion),
         }
       : {}),
+    ...(compare.basis === 'reviewed' ? { basis: 'reviewed' } : {}),
   }
 }
 

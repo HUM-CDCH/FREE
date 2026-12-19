@@ -17,8 +17,8 @@ type CompareExportDialogProps = {
 }
 
 const EXCEL_NOTE =
-  'Comparison table plus Summary and Template Changes sheets. Cells over 32,000 characters are marked as cut.'
-const CSV_NOTE = 'Flat comparison table only. Opens in any spreadsheet app.'
+  'Comparison table plus Summary, Template Changes, and companion detail sheets (Documents for batches; Composite Details and Different Readings for documents). Cells over 32,000 characters are marked as cut.'
+const CSV_NOTE = 'Flat comparison table with template relation and producing revision columns. Opens in any spreadsheet app.'
 
 export default function CompareExportDialog({
   open,

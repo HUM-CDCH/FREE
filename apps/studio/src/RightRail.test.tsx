@@ -2,7 +2,7 @@
 import { REFERENCE_ARTICLE } from 'extraction/extraction-method'
 import { testSchemaPersistence } from './test/schemaPersistence'
 
-import type { ComponentProps, ReactNode } from 'react'
+import { useEffect, type ComponentProps } from 'react'
 import '@testing-library/jest-dom/vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -10,6 +10,8 @@ import { decodeParsedDocument } from 'extraction/parsed-document'
 import rawDocument from './assets/parsed_document.v2.json'
 import RightRail from './RightRail'
 import { DurableResults } from './DurableResults'
+import * as durableApi from './durableExtractionApi'
+import * as schemaRevisionsApi from './schemaRevisions'
 import { requestResultCorrections, requestSchemaEdit } from './api'
 import { createSelectionChannel, type SelectionChannel } from './selectionChannel'
 import type { ExtractionController } from './useExtraction'
@@ -99,6 +101,7 @@ function renderRail({
   onSelectEvidence = vi.fn(),
   selection = createSelectionChannel(),
   documentHistory,
+  onOpenExtraction,
   run = null,
   runUnavailableReason = null,
   control = null,
@@ -115,7 +118,8 @@ function renderRail({
   schema?: SchemaEditorController
   onSelectEvidence?: (anchor: ParsedEvidenceAnchor) => void
   selection?: SelectionChannel
-  documentHistory?: (visible: boolean) => ReactNode
+  documentHistory?: ComponentProps<typeof RightRail>['documentHistory']
+  onOpenExtraction?: ComponentProps<typeof RightRail>['onOpenExtraction']
   run?: { start: () => void; available: boolean; restartUnavailableReason?: string | null } | null
   runUnavailableReason?: string | null
   control?: ComponentProps<typeof RightRail>['control']
@@ -139,6 +143,7 @@ function renderRail({
       onSelectEvidence={onSelectEvidence}
       selection={selection}
       documentHistory={documentHistory}
+      onOpenExtraction={onOpenExtraction}
       recordScope={{ value: 'document', onChange: vi.fn() }}
       runUnavailableReason={runUnavailableReason}
       run={run}
@@ -210,11 +215,11 @@ describe('RightRail Results', () => {
     expect(panel.lastElementChild).toBe(vi.mocked(DurableResults).mock.lastCall![0].historySlot)
     cleanup()
     renderRail({ view: 'results', extraction: { ...defaultController, attempt }, documentHistory })
-    expect(documentHistory).toHaveBeenLastCalledWith(false, null)
+    expect(documentHistory).toHaveBeenLastCalledWith(false, null, expect.any(Function))
     act(() => results().onDisplayedCut?.({
       extractionId: attempt.extractionId, snapshotVersion: 5, feedbackVersion: 0, readOnly: true, historical: true,
     }))
-    expect(documentHistory).toHaveBeenLastCalledWith(false, { snapshotVersion: 5, feedbackVersion: 0 })
+    expect(documentHistory).toHaveBeenLastCalledWith(false, { snapshotVersion: 5, feedbackVersion: 0 }, expect.any(Function))
   })
 
   it('keeps the document History when no Extraction is shown, e.g. all read an earlier source text', () => {
@@ -1253,5 +1258,387 @@ describe('Issue #491 RightRail auto-close preview and inline template blocker ba
     expect(screen.queryByRole('button', { name: 'Extract this document again' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Generate the template again from the document' })).not.toBeInTheDocument()
     view.unmount()
+  })
+
+  it('remounts DurableResults onto the live cut when Compare requests Review current value for the already-displayed extraction (R23-4)', async () => {
+    let mounts = 0
+    vi.mocked(DurableResults).mockImplementation(() => {
+      useEffect(() => {
+        mounts += 1
+      }, [])
+      return <p>Durable results</p>
+    })
+    const completed = { ...attempt, executionStatus: 'COMPLETED' as const }
+    const rev1 = {
+      schemaRevisionId: 'revision-1',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 1,
+      origin: 'researcher-edit' as const,
+      createdAt: '2026-10-05T00:00:00.000Z',
+      stabilisedAt: null,
+      recordDescription: 'One record.',
+      recordScope: 'document' as const,
+      schemaNodes: [{ id: 'title', name: 'title', type: 'string' as const }],
+    }
+    const pageFor = (extractionId: string, snapshotVersion: number, feedbackVersion: number, val: string) => ({
+      extractionId,
+      snapshotVersion,
+      feedbackVersion,
+      finalization: null,
+      review: null,
+      status: 'COMPLETED',
+      reviewCounts: { required: 1, toCheck: 1, approved: 0, edited: 0, rejected: 0 },
+      values: [
+        {
+          id: `v-${extractionId}`,
+          recordId: 'rec-0',
+          fieldId: 'title',
+          path: ['document', 'title'],
+          selectionId: 'sel-1',
+          schemaRevisionId: 'revision-1',
+          node: rev1.schemaNodes[0],
+          modelValue: val,
+          evidence: [],
+          links: [],
+          grounding: 'grounded',
+          processing: 'saved',
+          lineage: [],
+          correction: null,
+          historicalCorrection: null,
+          correctionCompatibility: 'compatible',
+        },
+      ],
+      total: 1,
+      next: null,
+      coverage: null,
+      schemaRevisionId: 'revision-1',
+      schemaRevisions: [],
+    })
+    const docHistSpy = vi.spyOn(durableApi, 'readDocumentHistory').mockResolvedValue({
+      truncated: false,
+      extractions: [
+        {
+          extractionId: 'extraction-1',
+          createdAt: '2026-10-05T00:00:00.000Z',
+          status: 'COMPLETED',
+          strategy: 'ARTICLE',
+          sourceRevisionNumber: 1,
+          currentSource: true,
+          batchExtractionId: null,
+          schemaRevisions: [{ schemaRevisionId: 'revision-1', revisionNumber: 1 }],
+          pendingSchemaRevision: null,
+          finalizations: [{ snapshotVersion: 1, feedbackVersion: 1, finalizedAt: '2026-10-05T00:01:00.000Z' }],
+        },
+        {
+          extractionId: 'extraction-0',
+          createdAt: '2026-10-04T00:00:00.000Z',
+          status: 'COMPLETED',
+          strategy: 'ARTICLE',
+          sourceRevisionNumber: 1,
+          currentSource: true,
+          batchExtractionId: null,
+          schemaRevisions: [{ schemaRevisionId: 'revision-1', revisionNumber: 1 }],
+          pendingSchemaRevision: null,
+          finalizations: [],
+        },
+      ],
+    } as never)
+    const revHistSpy = vi.spyOn(durableApi, 'readDurableHistorySummary').mockResolvedValue({
+      selections: [],
+      finalizations: [{ snapshotVersion: 1, feedbackVersion: 1, finalizedAt: '2026-10-05T00:01:00.000Z', label: 'Review 1' }],
+      snapshots: [
+        { id: 's1', version: 1, valueCount: 1 },
+        { id: 's2', version: 2, valueCount: 1 },
+      ],
+    } as never)
+    const readValuesSpy = vi.spyOn(durableApi, 'readValues').mockImplementation(async (id, query) =>
+      id === 'extraction-0'
+        ? (pageFor('extraction-0', 1, 0, 'Earlier') as never)
+        : (pageFor('extraction-1', Number(query?.snapshotVersion ?? 2), Number(query?.feedbackVersion ?? 2), 'Later') as never),
+    )
+    const listRevsSpy = vi.spyOn(schemaRevisionsApi, 'listSchemaRevisions').mockResolvedValue([
+      { schemaRevisionId: 'revision-1', revisionNumber: 1, origin: 'researcher-edit', createdAt: '2026-10-05T00:00:00.000Z', stabilisedAt: null, fieldCount: 1 },
+    ] as never)
+    const getRevSpy = vi.spyOn(schemaRevisionsApi, 'getSchemaRevision').mockResolvedValue(rev1 as never)
+    try {
+      const onOpenExtraction = vi.fn()
+      let currentView: RailView = 'results'
+      const onViewChange = vi.fn((next: RailView) => {
+        currentView = next
+      })
+      const renderCurrent = () => (
+        <RightRail
+          open
+          onToggle={vi.fn()}
+          view={currentView}
+          onViewChange={onViewChange}
+          schema={testSchema()}
+          onClearDraft={vi.fn()}
+          extraction={{ ...defaultController, attempt: completed }}
+          inspection={{ ...defaultInspection, attempt: completed, cut: null, readOnly: false }}
+          currentSchemaRevision={{ schemaRevisionId: 'revision-1', revisionNumber: 1, recordScope: 'document' }}
+          sourceDocumentName="test.pdf"
+          sourceRepresentationId="source-representation"
+          onSelectEvidence={vi.fn()}
+          selection={createSelectionChannel()}
+          projectContextId="proj-1"
+          sourceDocumentId="document-1"
+          extractionSchemaId="schema-1"
+          onOpenExtraction={onOpenExtraction}
+        />
+      )
+      const rendered = render(renderCurrent())
+      expect(mounts).toBe(1)
+
+      // 1. History opens a finalized historical cut locally inside DurableResults (inspection.cut stays null).
+      act(() => {
+        results().onDisplayedCut?.({ extractionId: 'extraction-1', snapshotVersion: 1, feedbackVersion: 1, readOnly: true })
+      })
+
+      // 2. Open Compare targeting that local historical cut of extraction-1 vs extraction-0.
+      act(() => {
+        results().onCompare!({
+          mode: 'runs',
+          baselineExtractionId: 'extraction-0',
+          targetExtractionId: 'extraction-1',
+          targetCut: { snapshotVersion: 1, feedbackVersion: 1 },
+        })
+      })
+      rendered.rerender(renderCurrent())
+
+      // 3. Click "Review current value" in Compare -> calls onOpenTarget('extraction-1') without a cut.
+      const reviewCurrentBtn = await screen.findByRole('button', { name: 'Review current value' })
+      fireEvent.click(reviewCurrentBtn)
+      rendered.rerender(renderCurrent())
+
+      expect(onOpenExtraction).toHaveBeenCalledWith('extraction-1', undefined)
+      // DurableResults MUST remount with a fresh key so it resets to the live cut instead of staying on 1:1.
+      expect(mounts).toBe(2)
+
+      // R26-1: Also remount when Results holds an editable intermediate snapshot (`readOnly: false, historical: false`)
+      // opened from History while snapshot 2 is latest, and Compare requests Review current value.
+      act(() => {
+        results().onDisplayedCut?.({
+          extractionId: 'extraction-1',
+          snapshotVersion: 1,
+          feedbackVersion: 1,
+          readOnly: false,
+          historical: false,
+          pinnedCut: true,
+        })
+      })
+      act(() => {
+        results().onCompare!({
+          mode: 'runs',
+          baselineExtractionId: 'extraction-0',
+          targetExtractionId: 'extraction-1',
+          targetCut: { snapshotVersion: 1, feedbackVersion: 1 },
+        })
+      })
+      rendered.rerender(renderCurrent())
+      const reviewCurrentEditableBtn = await screen.findByRole('button', { name: 'Review current value' })
+      fireEvent.click(reviewCurrentEditableBtn)
+      rendered.rerender(renderCurrent())
+      expect(mounts).toBe(3)
+
+      // R24-7: Leaving Compare via external navigation (e.g. Browser Back switching view back to 'results')
+      // must dismiss the mounted Compare session so reopening the same comparison re-emits its URL route.
+      const onCompareRouteChange = vi.fn()
+      let navView: RailView = 'results'
+      const renderNav = () => (
+        <RightRail
+          open
+          onToggle={vi.fn()}
+          view={navView}
+          onViewChange={(next) => {
+            navView = next
+          }}
+          schema={testSchema()}
+          onClearDraft={vi.fn()}
+          extraction={{ ...defaultController, attempt: completed }}
+          inspection={{ ...defaultInspection, attempt: completed, cut: null, readOnly: false }}
+          currentSchemaRevision={{ schemaRevisionId: 'revision-1', revisionNumber: 1, recordScope: 'document' }}
+          sourceDocumentName="test.pdf"
+          sourceRepresentationId="source-representation"
+          onSelectEvidence={vi.fn()}
+          selection={createSelectionChannel()}
+          projectContextId="proj-1"
+          sourceDocumentId="document-1"
+          extractionSchemaId="schema-1"
+          onCompareRouteChange={onCompareRouteChange}
+        />
+      )
+      rendered.unmount()
+      const navRendered = render(renderNav())
+      const sameReq = { mode: 'runs' as const, baselineExtractionId: 'extraction-0', targetExtractionId: 'extraction-1' }
+      act(() => {
+        results().onCompare!(sameReq)
+      })
+      navRendered.rerender(renderNav())
+      await waitFor(() =>
+        expect(onCompareRouteChange).toHaveBeenCalledWith(
+          expect.objectContaining({ mode: 'runs', baselineExtractionId: 'extraction-0', targetExtractionId: 'extraction-1' }),
+        ),
+      )
+      onCompareRouteChange.mockClear()
+
+      // Simulate Browser Back: parent changes view back to 'results' without calling closeCompare().
+      navView = 'results'
+      navRendered.rerender(renderNav())
+      expect(document.getElementById('rail-panel-compare')).not.toBeInTheDocument()
+
+      // Reopen the exact same comparison from Results -> MUST emit the Compare route again!
+      act(() => {
+        results().onCompare!(sameReq)
+      })
+      navRendered.rerender(renderNav())
+      await waitFor(() =>
+        expect(onCompareRouteChange).toHaveBeenCalledWith(
+          expect.objectContaining({ mode: 'runs', baselineExtractionId: 'extraction-0', targetExtractionId: 'extraction-1' }),
+        ),
+      )
+      navRendered.unmount()
+
+      // R29-8: Clicking "Review current value" from a pinned Compare route must emit ONE atomic
+      // navigation (not `onCompareRouteChange(null)` followed by `onOpenExtraction`) so a single
+      // Browser Back returns directly to Compare without an intermediate pinned Results entry.
+      type NavEntry = { extractionId: string; reviewCut?: { snapshotVersion: number; feedbackVersion: number }; compare?: unknown }
+      const historyStack: NavEntry[] = [
+        {
+          extractionId: 'extraction-1',
+          reviewCut: { snapshotVersion: 1, feedbackVersion: 0 },
+          compare: { mode: 'runs', baselineExtractionId: 'extraction-0', targetExtractionId: 'extraction-1' },
+        },
+      ]
+      let atomicView: RailView = 'compare'
+      const renderAtomic = () => (
+        <RightRail
+          open
+          onToggle={vi.fn()}
+          view={atomicView}
+          onViewChange={(next) => {
+            atomicView = next
+          }}
+          schema={testSchema()}
+          onClearDraft={vi.fn()}
+          extraction={{ ...defaultController, attempt: completed }}
+          inspection={{ ...defaultInspection, attempt: completed, cut: { snapshotVersion: 1, feedbackVersion: 0 }, readOnly: false }}
+          currentSchemaRevision={{ schemaRevisionId: 'revision-1', revisionNumber: 1, recordScope: 'document' }}
+          sourceDocumentName="test.pdf"
+          sourceRepresentationId="source-representation"
+          onSelectEvidence={vi.fn()}
+          selection={createSelectionChannel()}
+          projectContextId="proj-1"
+          sourceDocumentId="document-1"
+          extractionSchemaId="schema-1"
+          compareRequest={{
+            mode: 'runs',
+            baselineExtractionId: 'extraction-0',
+            baselineCut: { snapshotVersion: 1, feedbackVersion: 0 },
+            targetExtractionId: 'extraction-1',
+            targetCut: { snapshotVersion: 1, feedbackVersion: 0 },
+          }}
+          onCompareRouteChange={(next) => {
+            const top = historyStack[historyStack.length - 1]!
+            historyStack.push({
+              extractionId: top.extractionId,
+              ...(top.reviewCut ? { reviewCut: top.reviewCut } : {}),
+              ...(next ? { compare: next } : {}),
+            })
+          }}
+          onOpenExtraction={(extractionId, cut) => {
+            historyStack.push({
+              extractionId,
+              ...(cut ? { reviewCut: cut } : {}),
+            })
+          }}
+        />
+      )
+      const atomicRendered = render(renderAtomic())
+      const reviewCurrentAtomic = await screen.findByRole('button', { name: 'Review current value' })
+      const stackBefore = historyStack.length
+      fireEvent.click(reviewCurrentAtomic)
+      expect(historyStack.length).toBe(stackBefore + 1)
+      expect(historyStack[historyStack.length - 1]).toEqual({ extractionId: 'extraction-1' })
+      // One Browser Back restores the exact Compare entry (no intermediate pinned Results entry).
+      historyStack.pop()
+      expect(historyStack[historyStack.length - 1]!.compare).toBeTruthy()
+      atomicRendered.unmount()
+
+      // R31-5: Opening the live run from Studio History while Results is displaying an editable
+      // intermediate snapshot of the same extraction must remount DurableResults onto the live cut
+      // and switch back to Results.
+      let historyResultsMounts = 0
+      vi.mocked(DurableResults).mockImplementation(() => {
+        useEffect(() => {
+          historyResultsMounts += 1
+        }, [])
+        return <p>Durable results</p>
+      })
+      const liveReaderSnap = {
+        latestPage: {
+          extractionId: completed.extractionId,
+          snapshotVersion: 5,
+          feedbackVersion: 0,
+          total: 1,
+          values: [],
+          reviewCounts: { toCheck: 0, reviewed: 1 },
+        },
+        state: null,
+        error: null,
+      }
+      const liveReader = {
+        extractionId: completed.extractionId,
+        subscribe: () => () => {},
+        snapshot: () => liveReaderSnap,
+        refresh: vi.fn(async () => {}),
+      } as unknown as DurableReader
+      const onHistoryOpenExtraction = vi.fn()
+      const onHistoryViewChange = vi.fn()
+      let capturedShownCut: { snapshotVersion: number; feedbackVersion: number } | null = null
+      let triggerHistoryLiveOpen: ((extractionId: string, cut?: { snapshotVersion: number; feedbackVersion: number }) => void) | null = null
+      renderRail({
+        view: 'history',
+        extraction: { ...defaultController, attempt: completed },
+        inspection: { ...defaultInspection, attempt: completed, cut: null, readOnly: false, reader: liveReader },
+        latestReader: liveReader,
+        onOpenExtraction: onHistoryOpenExtraction,
+        onViewChange: onHistoryViewChange,
+        documentHistory: (_visible, shownCut, openExtractionFromHistory) => {
+          capturedShownCut = shownCut
+          triggerHistoryLiveOpen = openExtractionFromHistory
+          return (
+            <button type="button" onClick={() => openExtractionFromHistory(completed.extractionId)}>
+              Open live from history
+            </button>
+          )
+        },
+      })
+      const mountsBeforeHistoryLiveOpen = historyResultsMounts
+      act(() => {
+        results().onDisplayedCut?.({
+          extractionId: completed.extractionId,
+          snapshotVersion: 2,
+          feedbackVersion: 0,
+          readOnly: false,
+          historical: false,
+          pinnedCut: true,
+        })
+      })
+      expect(capturedShownCut).toEqual({ snapshotVersion: 2, feedbackVersion: 0 })
+      expect(triggerHistoryLiveOpen).toBeTypeOf('function')
+      fireEvent.click(screen.getByRole('button', { name: 'Open live from history' }))
+      expect(historyResultsMounts).toBe(mountsBeforeHistoryLiveOpen + 1)
+      expect(onHistoryOpenExtraction).toHaveBeenCalledExactlyOnceWith(completed.extractionId, undefined)
+      expect(onHistoryViewChange).toHaveBeenCalledWith('results')
+      expect(capturedShownCut).toBeNull()
+    } finally {
+      docHistSpy.mockRestore()
+      revHistSpy.mockRestore()
+      readValuesSpy.mockRestore()
+      listRevsSpy.mockRestore()
+      getRevSpy.mockRestore()
+      vi.mocked(DurableResults).mockImplementation(() => <p>Durable results</p>)
+    }
   })
 })

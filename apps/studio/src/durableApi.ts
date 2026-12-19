@@ -15,7 +15,7 @@ import * as durableHttp from './durableExtractionApi'
 import type { DurableState, PinnedExtractionSource } from './durableExtractionApi'
 import * as schemaRevisionsHttp from './schemaRevisions'
 import type { SchemaSyncEvent } from './schemaRevisions'
-import type { CompareExportFormat, DocumentCompareExportGroup } from './compareExport'
+import type { CompareExportCut, CompareExportFormat, DocumentCompareExportGroup } from './compareExport'
 import type { ExtractionResultDiff } from './extractionResultDiff'
 import type { Fixed } from './durableExport'
 
@@ -96,6 +96,9 @@ export type DocumentCompareExportOptions = {
   laterLabel: string
   scopeLabel: string
   format: CompareExportFormat
+  baselineCut?: CompareExportCut | null
+  targetCut?: CompareExportCut | null
+  revisionsById?: ReadonlyMap<string, SchemaRevision> | null
 }
 
 export type DurableApiCapabilities = {

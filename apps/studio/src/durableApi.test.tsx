@@ -1054,6 +1054,7 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
         feedbackVersion: 2,
         readOnly: true,
         historical: true,
+        pinnedCut: true,
       })
     })
 
@@ -1067,6 +1068,7 @@ describe('Injected DurableApi end-to-end with zero HTTP fetches', () => {
         feedbackVersion: liveVersion,
         readOnly: false,
         historical: false,
+        pinnedCut: false,
       })
     })
     expect(screen.queryByRole('button', { name: 'Show the latest results' })).toBeNull()

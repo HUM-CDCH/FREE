@@ -15,7 +15,14 @@ import { durableRailModel, reviewState, statusLine, type ReviewEvidenceLink } fr
 import type { RailChatProps } from './RailChat'
 import { continuation, PAUSE_DESCRIPTION } from './extractionControl'
 import { useSchemaChat, type ChatScope } from './useSchemaChat'
-import { useDisplayedReview, useRailCompare, useRailCorrections, useRailViewChange, useSelectEvidence } from './useRailReview'
+import {
+  shouldResetDisplayedResults,
+  useDisplayedReview,
+  useRailCompare,
+  useRailCorrections,
+  useRailViewChange,
+  useSelectEvidence,
+} from './useRailReview'
 import type { CurrentResultSchema } from './resultSchema'
 import { useDurableReading, type DurableReader } from './durableReader'
 import type { SavedReviewCut } from './durableReviewLinks'
@@ -64,7 +71,11 @@ type RightRailProps = {
   /** Entries the workspace adds to the Results header's ⋯ menu: "Open latest reviewed". */
   resultsMenuItems?: readonly MenuItem[]
   /** The document's Extractions, above the shown one's own History; read only while `visible`. */
-  documentHistory?: (visible: boolean, shownCut: SavedReviewCut | null) => ReactNode
+  documentHistory?: (
+    visible: boolean,
+    shownCut: SavedReviewCut | null,
+    onOpenExtraction: (extractionId: string, cut?: SavedReviewCut) => void,
+  ) => ReactNode
   /** Set while Results shows an Extraction that is not the document's latest: opens the latest. */
   onOpenLatest?: (() => void) | null
   onValueHistory?: (extractionId: string, valueId: string, name: string) => void
@@ -95,7 +106,7 @@ type RightRailProps = {
     link?: ReviewEvidenceLink,
     context?: CompareEvidenceContext,
   ) => void
-  onReviewField?: (extractionId: string, valueId: string, cut?: SavedReviewCut) => void
+  onReviewField?: (extractionId: string, valueId: string, cut?: SavedReviewCut, minCut?: SavedReviewCut) => void
   previousExtractionId?: string | null
 }
 
@@ -164,12 +175,32 @@ function RightRail({
   const shownReading = shownReader === latestReader ? latestReading : inspectedReading
   // The chat corrects the result Results actually displays (including local History cuts), never read-only cuts (ADR 0035).
   const shownExtractionId = shown?.extractionId ?? null
+  // R23-4: Explicit reset nonce so requesting a live (or different) cut of the already-displayed
+  // extraction from Compare remounts DurableResults and clears any local History cut override.
+  const [resultsResetNonce, setResultsResetNonce] = useState(0)
   const { activeDisplayedCut, handleDisplayedCut, localHistoricalCutReadOnly, shownReadOnly, routeCutKey, shownCut } = useDisplayedReview({
-    extractionId: shownExtractionId, initialCut: inspection.cut, readOnly: inspection.readOnly,
+    extractionId: shownExtractionId, initialCut: inspection.cut, readOnly: inspection.readOnly, nonce: resultsResetNonce,
   })
   const shownPage = shownReading?.latestPage?.extractionId === shownExtractionId
     ? shownReading.latestPage
     : null
+  // R23-4 + R26-1 + R27-1: Reset Results via the shared predicate whenever Compare requests a
+  // different cut OR live results while Results holds any local cut/snapshot override.
+  const resetResultsIfCutDiffers = useCallback((extractionId: string, cut?: SavedReviewCut) => {
+    if (
+      shouldResetDisplayedResults({
+        targetExtractionId: extractionId,
+        shownExtractionId,
+        requestedCut: cut,
+        shownCut,
+        localHistoricalCutReadOnly,
+        activeDisplayedCut,
+        latestSnapshotVersion: shownPage?.snapshotVersion ?? null,
+      })
+    ) {
+      setResultsResetNonce((n) => n + 1)
+    }
+  }, [activeDisplayedCut, localHistoricalCutReadOnly, shownCut, shownExtractionId, shownPage?.snapshotVersion])
   const shownSnapshot = activeDisplayedCut?.snapshotVersion
     ?? (inspection.cut === null ? shownPage?.snapshotVersion ?? null : null)
   const correctionTarget = useMemo(() => shownExtractionId && !shownReadOnly
@@ -178,6 +209,14 @@ function RightRail({
   const historyAvailable = Boolean(shown || documentHistory)
   const activeView: RailView = (!showDeveloperUi && view === 'evidence') || (!historyAvailable && view === 'history') ? 'chat' : view
   const handleViewChange = useRailViewChange(schema, onViewChange)
+  // R31-5: Route Studio History opens through the same reset predicate and Results transition used
+  // by Compare so reopening the live run from an editable intermediate snapshot always remounts
+  // DurableResults onto live state instead of leaving the older snapshot active.
+  const openExtractionFromHistory = useCallback((extractionId: string, cut?: SavedReviewCut) => {
+    resetResultsIfCutDiffers(extractionId, cut)
+    onOpenExtraction?.(extractionId, cut)
+    handleViewChange('results')
+  }, [handleViewChange, onOpenExtraction, resetResultsIfCutDiffers])
   const { compareMounted, setCompareMounted, compareReturnView, compareRequest, openCompare, closeCompare } = useRailCompare({
     sourceDocumentId: sourceDocumentId ?? null, extractionId: shown?.extractionId, view: activeView,
     onView: next => handleViewChange(next), onRequest: onCompareRequest, onDismiss: () => onCompareRouteChange?.(null),
@@ -247,7 +286,7 @@ function RightRail({
       resultsMenuItems={resultsMenuItems}
       results={shown ? ({ headerSlot, historySlot, nextReview }) => (
         <DurableResults
-          key={`${shown.extractionId}:${routeCutKey}`}
+          key={`${shown.extractionId}:${routeCutKey}:${resultsResetNonce}`}
           attempt={shown}
           reader={inspection.reader}
           connectionShown={inspection.reader === latestReader}
@@ -282,7 +321,7 @@ function RightRail({
           onDisplayedCut={handleDisplayedCut}
         />
       ) : undefined}
-      history={documentHistory?.(open && activeView === 'history', shownCut)}
+      history={documentHistory?.(open && activeView === 'history', shownCut, openExtractionFromHistory)}
       compare={compareMounted ? compareHeaderSlot => (
         <ExtractionCompareView
           projectContextId={projectContextId ?? chatScope?.projectContextId ?? project?.id ?? ''}
@@ -305,14 +344,25 @@ function RightRail({
           onSelectEvidence={onCompareEvidence ?? selectNativeEvidence}
           onOpenTarget={(extractionId, cut) => {
             setCompareMounted(false)
-            onCompareRouteChange?.(null)
-            onOpenExtraction?.(extractionId, cut)
+            resetResultsIfCutDiffers(extractionId, cut)
+            // R29-8: Perform one atomic navigation when the host provides `onOpenExtraction` (which
+            // builds the destination Results route without `compare`); only fall back to clearing
+            // `compare` separately when no extraction navigation callback is supplied.
+            if (onOpenExtraction) {
+              onOpenExtraction(extractionId, cut)
+            } else {
+              onCompareRouteChange?.(null)
+            }
             handleViewChange('results')
           }}
-          onReviewField={(extractionId, valueId, cut) => {
+          onReviewField={(extractionId, valueId, cut, minCut) => {
             setCompareMounted(false)
-            onCompareRouteChange?.(null)
-            onReviewField?.(extractionId, valueId, cut)
+            resetResultsIfCutDiffers(extractionId, cut)
+            if (onReviewField) {
+              onReviewField(extractionId, valueId, cut, minCut)
+            } else {
+              onCompareRouteChange?.(null)
+            }
             handleViewChange('results')
           }}
           onClose={() => closeCompare()}

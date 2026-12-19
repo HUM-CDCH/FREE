@@ -12,20 +12,26 @@ export type DisplayedCutInfo = SavedReviewCut & {
   extractionId: string
   readOnly: boolean
   historical?: boolean
+  /** True when Results holds an explicit local cut override (including an editable intermediate snapshot). */
+  pinnedCut?: boolean
 }
 
 /**
- * Resolves the historical review cut currently displayed by Results for History & Compare.
- * Once Results reports its live cut (`historical === false`, e.g. after "Show the latest results"),
- * returns `null` rather than keeping an earlier `initialCut`.
+ * Resolves the review cut currently displayed by Results for History & Compare.
+ * Preserves any explicit pinned cut (including editable intermediate snapshots where
+ * `pinnedCut === true` and `historical === false`) as well as historical read-only cuts.
+ * Once Results reports its live unpinned cut (`pinnedCut !== true` and `historical === false`,
+ * e.g. after "Show the latest results"), returns `null` rather than keeping an earlier `initialCut`.
  */
 export function resolveShownCut(
   activeDisplayedCut: DisplayedCutInfo | null,
   activeInitialCut: SavedReviewCut | null,
 ): SavedReviewCut | null {
   if (activeDisplayedCut) {
-    const isHistorical = activeDisplayedCut.historical ?? activeDisplayedCut.readOnly
-    return isHistorical
+    const isPinnedOrHistorical =
+      Boolean(activeDisplayedCut.pinnedCut) ||
+      (activeDisplayedCut.historical ?? activeDisplayedCut.readOnly)
+    return isPinnedOrHistorical
       ? {
           snapshotVersion: activeDisplayedCut.snapshotVersion,
           feedbackVersion: activeDisplayedCut.feedbackVersion,
@@ -33,6 +39,53 @@ export function resolveShownCut(
       : null
   }
   return activeInitialCut
+}
+
+/**
+ * R23-4 + R26-1 + R27-1: Shared predicate for whether navigating from Compare (or History) to
+ * `targetExtractionId` at `requestedCut` (`undefined` = live latest results) must remount Results
+ * so any local cut override — including editable intermediate snapshots where `historical === false`
+ * and `readOnly === false` — is cleared.
+ */
+export function shouldResetDisplayedResults(options: {
+  targetExtractionId: string
+  shownExtractionId: string | null
+  requestedCut?: SavedReviewCut
+  shownCut: SavedReviewCut | null
+  localHistoricalCutReadOnly: boolean
+  activeDisplayedCut: DisplayedCutInfo | null
+  latestSnapshotVersion?: number | null
+}): boolean {
+  const {
+    targetExtractionId,
+    shownExtractionId,
+    requestedCut,
+    shownCut,
+    localHistoricalCutReadOnly,
+    activeDisplayedCut,
+    latestSnapshotVersion = null,
+  } = options
+  if (targetExtractionId !== shownExtractionId) return false
+  const requestedCutKey = requestedCut ? `${requestedCut.snapshotVersion}:${requestedCut.feedbackVersion}` : 'live'
+  const currentShownCutKey = shownCut ? `${shownCut.snapshotVersion}:${shownCut.feedbackVersion}` : 'live'
+  const hasLocalSnapshotOverride =
+    Boolean(activeDisplayedCut?.pinnedCut) ||
+    Boolean(activeDisplayedCut?.historical) ||
+    (activeDisplayedCut !== null &&
+      (latestSnapshotVersion === null || activeDisplayedCut.snapshotVersion !== latestSnapshotVersion))
+  // R30-7: An explicit pinned cut (`requestedCut !== undefined`) requires read-only historical mode.
+  // If Results currently holds an editable local intermediate snapshot (`historical === false`) whose
+  // numeric snapshot/feedback versions happen to match `requestedCut`, remount Results so it enters
+  // read-only historical mode instead of staying editable.
+  const isDisplayedHistorical =
+    activeDisplayedCut !== null
+      ? (activeDisplayedCut.historical ?? activeDisplayedCut.readOnly)
+      : localHistoricalCutReadOnly
+  return (
+    requestedCutKey !== currentShownCutKey ||
+    (requestedCut !== undefined && !isDisplayedHistorical) ||
+    (!requestedCut && (localHistoricalCutReadOnly || hasLocalSnapshotOverride))
+  )
 }
 
 /** Corrections always target the cut that Results is displaying. An unresolved link
@@ -54,7 +107,7 @@ export function useDisplayedReview({
   const handleDisplayedCut = useCallback((next: DisplayedCutInfo | null) => {
     if (current.current.cutKey !== cutKey || (next && next.extractionId !== extractionId)) return
     setDisplayedCut(next ? { ...next, cutKey } : null)
-    if (routeCutKey !== 'live' && next?.historical === false && next.extractionId === extractionId) {
+    if (routeCutKey !== 'live' && next?.historical === false && !next.pinnedCut && next.extractionId === extractionId) {
       current.current.onLive?.(next)
     }
   }, [cutKey, routeCutKey, extractionId])
@@ -97,6 +150,11 @@ export function useRailCompare({
     } else if (view === 'compare' && previous.view !== 'compare') {
       setCompareReturnView(previous.view)
       setCompareMounted(true)
+    } else if (previous.view === 'compare' && view !== 'compare') {
+      // R24-7: Dismiss the mounted Compare session when navigating away from Compare to another
+      // rail view (e.g. Browser Back), while keeping Compare mounted across ordinary rail collapse
+      // (where `view` remains `'compare'`).
+      setCompareMounted(false)
     }
   }
   const openCompare = useCallback((request: CompareOpenRequest) => {

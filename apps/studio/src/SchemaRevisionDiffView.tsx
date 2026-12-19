@@ -180,6 +180,7 @@ export function EarlierLaterPicker({
   onLater,
   onSwap,
   swapLabel,
+  swapDisabled = false,
 }: {
   earlierLabel?: string
   laterLabel?: string
@@ -191,9 +192,11 @@ export function EarlierLaterPicker({
   onSwap: () => void
   /** The swap's full name ("Swap earlier and later runs"); it shows as "Swap". */
   swapLabel: string
+  swapDisabled?: boolean
 }) {
   const earlierId = useId()
   const laterId = useId()
+  const hasEmptyOption = options.some((option) => option.value === '')
   return (
     <div className="grid max-w-2xl grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 text-compact">
       <label htmlFor={earlierId} className="col-start-1 row-start-1 text-ink-faint">
@@ -205,6 +208,11 @@ export function EarlierLaterPicker({
         value={earlier}
         onChange={(event) => onEarlier(event.target.value)}
       >
+        {earlier === '' && !hasEmptyOption && (
+          <option value="" disabled>
+            Select an earlier run…
+          </option>
+        )}
         {options.map((option) => (
           <option key={option.value} value={option.value}>
             {option.label}
@@ -220,6 +228,11 @@ export function EarlierLaterPicker({
         value={later}
         onChange={(event) => onLater(event.target.value)}
       >
+        {later === '' && !hasEmptyOption && (
+          <option value="" disabled>
+            Select a later run…
+          </option>
+        )}
         {options.map((option) => (
           <option key={option.value} value={option.value}>
             {option.label}
@@ -229,8 +242,9 @@ export function EarlierLaterPicker({
       <button
         type="button"
         aria-label={swapLabel}
+        disabled={swapDisabled}
         onClick={onSwap}
-        className="col-start-3 row-span-2 row-start-1 min-h-6 cursor-pointer self-center rounded-control px-2 py-1 text-compact font-medium text-ink-muted outline-none transition-colors hover:bg-surface-muted hover:text-ink"
+        className="col-start-3 row-span-2 row-start-1 min-h-6 cursor-pointer self-center rounded-control px-2 py-1 text-compact font-medium text-ink-muted outline-none transition-colors hover:bg-surface-muted hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-ink-muted"
       >
         Swap
       </button>
@@ -283,6 +297,14 @@ function fieldChangeNotes(change: SchemaRevisionFieldChange): string[] {
   if (details.includes('note')) {
     notes.push(!before?.description ? 'note added' : !after?.description ? 'note removed' : 'note edited')
   }
+  if (details.includes('descriptionSource')) {
+    notes.push(`description source ${before?.descriptionSource ?? 'none'} → ${after?.descriptionSource ?? 'none'}`)
+  }
+  if (details.includes('valueSource')) {
+    const fmtSource = (v: SchemaNode['valueSource']) =>
+      v === 'source-filename' ? 'source filename' : v === 'document' ? 'document' : 'record'
+    notes.push(`value source ${fmtSource(before?.valueSource)} → ${fmtSource(after?.valueSource)}`)
+  }
   if (details.includes('allowedValues')) notes.push('allowed values edited')
   if (details.includes('recordIdentity')) notes.push(after?.recordIdentity ? 'Record ID added' : 'Record ID removed')
   if (details.includes('evidencePolicy')) {
@@ -291,6 +313,7 @@ function fieldChangeNotes(change: SchemaRevisionFieldChange): string[] {
   if (details.includes('calculation')) {
     notes.push(`calculation ${before?.calculation ?? 'none'} → ${after?.calculation ?? 'none'}`)
   }
+  if (details.includes('reparented')) notes.push('moved to another group')
   if (details.includes('moved')) notes.push('moved')
   return notes
 }
@@ -537,10 +560,26 @@ export default function SchemaRevisionDiffView({
 
   const [fromId, setFromId] = useState<string>(defaultFrom)
   const [toId, setToId] = useState<string>(defaultTo)
+  const [seenInitialPair, setSeenInitialPair] = useState<string>(
+    `${initialFromRevisionId ?? ''}|${initialToRevisionId ?? ''}`,
+  )
+  const incomingInitialPair = `${initialFromRevisionId ?? ''}|${initialToRevisionId ?? ''}`
+  if (incomingInitialPair !== '|' && incomingInitialPair !== seenInitialPair) {
+    setSeenInitialPair(incomingInitialPair)
+    setFromId(defaultFrom)
+    setToId(defaultTo)
+  }
   const [filter, setFilter] = useState<RevisionDiffFilter>('changed')
 
-  const effectiveFrom = sorted.some((r) => r.schemaRevisionId === fromId) ? fromId : defaultFrom
-  const effectiveTo = sorted.some((r) => r.schemaRevisionId === toId) ? toId : defaultTo
+  const canResolveExternal = Boolean(loadRevision || preloadedRevisions)
+  const effectiveFrom =
+    sorted.some((r) => r.schemaRevisionId === fromId) || (fromId && canResolveExternal)
+      ? fromId
+      : defaultFrom
+  const effectiveTo =
+    sorted.some((r) => r.schemaRevisionId === toId) || (toId && canResolveExternal)
+      ? toId
+      : defaultTo
 
   useEffect(() => {
     if (effectiveFrom && effectiveTo) {
@@ -548,7 +587,7 @@ export default function SchemaRevisionDiffView({
     }
   }, [effectiveFrom, effectiveTo, onRevisionsChange])
 
-  const { loading, error, diff } = useSchemaRevisionDiff({
+  const { loading, error, diff, fromRevision, toRevision } = useSchemaRevisionDiff({
     projectContextId,
     extractionSchemaId,
     fromRevisionId: effectiveFrom,
@@ -569,6 +608,36 @@ export default function SchemaRevisionDiffView({
       rev.schemaRevisionId === currentRevision?.schemaRevisionId ? ' · Current' : ''
     } · ${new Date(rev.createdAt).toLocaleDateString()}`,
   }))
+  for (const extraId of [effectiveFrom, effectiveTo]) {
+    if (extraId && !revisionOptions.some((opt) => opt.value === extraId)) {
+      // R22-6: Fall back to the loaded `fromRevision` / `toRevision` returned by `useSchemaRevisionDiff`
+      // when `preloadedRevisions` lacks an older or cross-template revision opened via a direct URL.
+      const pre =
+        preloadedRevisions?.get(extraId) ??
+        (fromRevision?.schemaRevisionId === extraId ? fromRevision : undefined) ??
+        (toRevision?.schemaRevisionId === extraId ? toRevision : undefined)
+      // R21-4: Only append `(other template)` when the loaded revision's `extractionSchemaId`
+      // is confirmed to differ from the current template; older revisions of the same template
+      // outside the newest-30 summary window keep a neutral label.
+      const isOtherTemplate = Boolean(
+        pre?.extractionSchemaId &&
+          extractionSchemaId &&
+          pre.extractionSchemaId !== extractionSchemaId,
+      )
+      revisionOptions.push({
+        value: extraId,
+        label: pre
+          ? `Revision ${pre.revisionNumber}${
+              isOtherTemplate
+                ? ' (other template)'
+                : pre.createdAt
+                  ? ` · ${new Date(pre.createdAt).toLocaleDateString()}`
+                  : ''
+            }`
+          : `Revision ${extraId.slice(0, 8)}`,
+      })
+    }
+  }
 
   const content = (
     <div className="flex h-full min-h-0 flex-col bg-surface">
@@ -607,7 +676,7 @@ export default function SchemaRevisionDiffView({
 
       <div className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <div className={layout === 'wide' ? 'mx-auto max-w-3xl px-8 py-7' : 'px-5 py-5'}>
-          {sorted.length > 0 && (
+          {revisionOptions.length > 0 && (
             <EarlierLaterPicker
               earlier={effectiveFrom}
               later={effectiveTo}

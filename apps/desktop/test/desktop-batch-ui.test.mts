@@ -2180,3 +2180,68 @@ test('P4R3-6: batch confirmation pins exact confirmed target/reasoningTarget and
   }
   assert.equal(openCalls.length, 0, 'Backend openBatchExtraction must never receive drifted destination B')
 })
+
+test('R27-1 + R28-6: Desktop Inspector preserves shownCut and resets Results for editable intermediate snapshots', async () => {
+  const { resolveShownCut, shouldResetDisplayedResults } = await import('../ui/Inspector.tsx')
+  // Editable intermediate snapshot 1 opened from History (`historical: false, readOnly: false, pinnedCut: true`)
+  // while snapshot 2 is latest -> History's "Compare with shown" MUST target snapshot 1 (`shownCut`) AND
+  // requesting live (`requestedCut: undefined`) MUST reset Results!
+  const editableIntermediate = {
+    extractionId: 'job-1',
+    snapshotVersion: 1,
+    feedbackVersion: 0,
+    readOnly: false,
+    historical: false,
+    pinnedCut: true,
+  }
+  const shownCut = resolveShownCut(editableIntermediate, null)
+  assert.deepEqual(shownCut, { snapshotVersion: 1, feedbackVersion: 0 })
+  assert.equal(
+    shouldResetDisplayedResults({
+      targetExtractionId: 'job-1',
+      shownExtractionId: 'job-1',
+      requestedCut: undefined,
+      shownCut,
+      localHistoricalCutReadOnly: false,
+      activeDisplayedCut: editableIntermediate,
+      latestSnapshotVersion: 2,
+    }),
+    true,
+  )
+  // R30-7: Opening an explicit pinned historical cut (`s1/f0`) over an editable intermediate snapshot
+  // with identical numeric versions (`s1/f0, historical: false`) MUST also reset into read-only mode.
+  assert.equal(
+    shouldResetDisplayedResults({
+      targetExtractionId: 'job-1',
+      shownExtractionId: 'job-1',
+      requestedCut: { snapshotVersion: 1, feedbackVersion: 0 },
+      shownCut,
+      localHistoricalCutReadOnly: false,
+      activeDisplayedCut: editableIntermediate,
+      latestSnapshotVersion: 2,
+    }),
+    true,
+  )
+  // Already on live snapshot 2 (`pinnedCut: false`) -> shownCut is null and no unnecessary remount.
+  const liveCut = {
+    extractionId: 'job-1',
+    snapshotVersion: 2,
+    feedbackVersion: 0,
+    readOnly: false,
+    historical: false,
+    pinnedCut: false,
+  }
+  assert.equal(resolveShownCut(liveCut, null), null)
+  assert.equal(
+    shouldResetDisplayedResults({
+      targetExtractionId: 'job-1',
+      shownExtractionId: 'job-1',
+      requestedCut: undefined,
+      shownCut: null,
+      localHistoricalCutReadOnly: false,
+      activeDisplayedCut: liveCut,
+      latestSnapshotVersion: 2,
+    }),
+    false,
+  )
+})

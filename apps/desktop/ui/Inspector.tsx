@@ -34,7 +34,14 @@ import ApproveSchemaDialog from '../../studio/src/projectContexts/ApproveSchemaD
 import type { SelectionChannel } from '../../studio/src/selectionChannel'
 import { Button } from '../../studio/src/ui'
 import type { ResultCorrections } from '../../studio/src/useResultCorrections'
-import { useDisplayedReview, useRailCompare, useRailCorrections, useRailViewChange, useSelectEvidence } from '../../studio/src/useRailReview'
+import {
+  shouldResetDisplayedResults,
+  useDisplayedReview,
+  useRailCompare,
+  useRailCorrections,
+  useRailViewChange,
+  useSelectEvidence,
+} from '../../studio/src/useRailReview'
 import { useSchemaChat, type SchemaChat } from '../../studio/src/useSchemaChat'
 import { useProjectExtractions } from '../../studio/src/useProjectBatches'
 import type { Target } from '../src/connections.ts'
@@ -695,7 +702,7 @@ export function resolveOpenRevision(
   }
 }
 
-export { resolveShownCut } from '../../studio/src/useRailReview'
+export { resolveShownCut, shouldResetDisplayedResults } from '../../studio/src/useRailReview'
 
 export const PENDING_SELECTION_RESUME_HINT = 'Apply or discard staged input changes before resuming.'
 
@@ -1028,7 +1035,23 @@ export default function Inspector({
     // Change the view and selection only after the current editor has allowed navigation.
     const committed = () => {
       setValueHistoryTarget(null)
-      if (extractionId === shownJobId && (cut || activeDisplayedCut?.historical)) setCutNonce(n => n + 1)
+      // R27-1: Share Studio's reset predicate so returning to live results clears editable
+      // intermediate snapshot overrides (`pinnedCut: true, historical: false`) in Desktop too.
+      if (
+        extractionId === shownJobId &&
+        (Boolean(cut) ||
+          shouldResetDisplayedResults({
+            targetExtractionId: extractionId,
+            shownExtractionId: shownJobId,
+            requestedCut: cut,
+            shownCut,
+            localHistoricalCutReadOnly,
+            activeDisplayedCut,
+            latestSnapshotVersion: shownPage?.snapshotVersion ?? null,
+          }))
+      ) {
+        setCutNonce(n => n + 1)
+      }
       onSelected?.()
     }
     if (onSelectHistoricalJob) onSelectHistoricalJob(extractionId, cut, committed)
@@ -1036,13 +1059,26 @@ export default function Inspector({
       committed()
       handleViewChange('results', extractionId)
     }
-  }, [onSelectHistoricalJob, shownJobId, handleViewChange, activeDisplayedCut?.historical])
+  }, [
+    onSelectHistoricalJob,
+    shownJobId,
+    handleViewChange,
+    shownCut,
+    localHistoricalCutReadOnly,
+    activeDisplayedCut,
+    shownPage?.snapshotVersion,
+  ])
 
   const latestReviewed = source.latestReviewed
   const reviewMenu = latestReviewedMenuItems(latestReviewed, source.id, handleOpenExtraction)
 
-  const handleReviewField = useCallback((extractionId: string, valueId: string, cut?: SavedReviewCut) => {
-    handleOpenExtraction(extractionId, cut, () => selection.select(valueId, true, extractionId))
+  const handleReviewField = useCallback((extractionId: string, valueId: string, cut?: SavedReviewCut, minCut?: SavedReviewCut) => {
+    handleOpenExtraction(extractionId, cut, () =>
+      selection.select(valueId, true, extractionId, undefined, {
+        cut: cut ?? null,
+        ...(minCut ? { minCut } : {}),
+      }),
+    )
   }, [handleOpenExtraction, selection])
 
   const handleOpenSavedCorrection = useCallback((correction: SavedCorrectionLink) => {
@@ -1673,9 +1709,9 @@ export default function Inspector({
               setCompareMounted(false)
               handleOpenExtraction(extractionId, cut)
             }}
-            onReviewField={(extractionId, valueId, cut) => {
+            onReviewField={(extractionId, valueId, cut, minCut) => {
               setCompareMounted(false)
-              handleReviewField(extractionId, valueId, cut)
+              handleReviewField(extractionId, valueId, cut, minCut)
             }}
             onClose={() => closeCompare()}
           />

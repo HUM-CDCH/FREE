@@ -1,5 +1,6 @@
 import type { DurablePage, DurableRead, ResultSchemaRevision } from 'extraction/durable-types'
 import type { RecordScope, SchemaDefinition } from 'extraction/schema'
+import { isProducingValue } from '../shared/extractionResultDiff'
 import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
 
 export type CurrentResultSchema = {
@@ -17,7 +18,13 @@ export type ShownSchema={page:DurablePage;state:DurableRead;current:CurrentResul
 
 /** The revisions that made a cut's values, beside the current schema and the run's inputs. */
 export function resultSchemaFacts({page,state,current,controlled,readOnly,sameDefinition=null}:ShownSchema) {
-  const ids=[...new Set(page.values.map(value=>value.schemaRevisionId))]
+  const ids = [
+    ...new Set(
+      page.values
+        .filter((value) => (value.processing === undefined ? true : isProducingValue(value)))
+        .map((value) => value.schemaRevisionId),
+    ),
+  ]
   if(ids.length===0&&page.schemaRevisionId)ids.push(page.schemaRevisionId)
   const revisions=page.schemaRevisions??[]
   const producing=ids.map(id=>revisions.find(revision=>revision.schemaRevisionId===id))

@@ -835,17 +835,21 @@ export default function BatchExtractionsPanel({
                   true,
                 )
               }
-              onCompareDocument={(sourceDocumentId, baselineExtractionId, targetExtractionId) =>
+              onCompareDocument={(sourceDocumentId, baselineExtractionId, targetExtractionId, context) =>
                 onNavigate({
                   kind: 'document',
                   projectContextId,
                   sourceDocumentId,
                   extractionId: targetExtractionId,
+                  ...(context?.targetCut ? { reviewCut: context.targetCut } : {}),
                   fromBatchCompare: openBatchCompare,
                   compare: {
                     mode: 'runs',
                     baselineExtractionId,
                     targetExtractionId,
+                    ...(context?.baselineCut ? { baselineCut: context.baselineCut } : {}),
+                    ...(context?.targetCut ? { targetCut: context.targetCut } : {}),
+                    ...(context?.basis ? { basis: context.basis } : {}),
                   },
                 })
               }

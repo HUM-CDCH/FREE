@@ -524,11 +524,11 @@ export function createDesktopBatchApi(
 
     async exportBatchCompare(exportOptions) {
       try {
-        const { batchCompareExportBlob } = await import('../../studio/src/compareExport')
+        const { batchCompareExportBlob, batchCompareExportStem } = await import('../../studio/src/compareExport')
         const blob = await batchCompareExportBlob(exportOptions)
         if (exportOptions.canDownload && !exportOptions.canDownload()) return
         const bytes = new Uint8Array(await blob.arrayBuffer())
-        const stem = `${exportOptions.target.extractionSchemaName}-rev${exportOptions.baseline.schemaRevisionNumber}-vs-rev${exportOptions.target.schemaRevisionNumber}`
+        const stem = batchCompareExportStem(exportOptions.baseline, exportOptions.target, exportOptions.result)
         const filename = createExportFilename(stem, exportOptions.format, 'batch-compare').slice(0, 255)
         await invoke<boolean>('saveExport', {
           format: exportOptions.format,

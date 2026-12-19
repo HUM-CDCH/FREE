@@ -153,7 +153,34 @@ describe('Project Context routes', () => {
       kind: 'document',
       projectContextId,
       sourceDocumentId,
+      extractionId,
+      fromBatchCompare: { baselineBatchId: batchExtractionId, targetBatchId: extractionId },
+      compare: {
+        mode: 'runs',
+        baselineExtractionId: batchExtractionId,
+        targetExtractionId: extractionId,
+        baselineCut: { snapshotVersion: 2, feedbackVersion: 0 },
+        targetCut: { snapshotVersion: 3, feedbackVersion: 4 },
+        basis: 'reviewed',
+      },
+    },
+    {
+      kind: 'document',
+      projectContextId,
+      sourceDocumentId,
       compare: { mode: 'template', fromRevisionId: batchExtractionId, toRevisionId: extractionId },
+    },
+    {
+      kind: 'document',
+      projectContextId,
+      sourceDocumentId,
+      compare: {
+        mode: 'template',
+        fromRevisionId: batchExtractionId,
+        toRevisionId: extractionId,
+        fromSchemaId: projectContextId,
+        toSchemaId: sourceDocumentId,
+      },
     },
   ])('builds the canonical href for $kind routes', (route) => {
     expect(parseRoute(href(route))).toEqual(route)

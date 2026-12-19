@@ -8,7 +8,7 @@ import { reviewDocumentRoute } from './durableReviewLinks'
 import { createSelectionChannel } from './selectionChannel'
 import { findMarkdownEvidence } from './useDocumentEvidence'
 import { useProjectExtractions } from './useProjectBatches'
-import { useDisplayedReview } from './useRailReview'
+import { shouldResetDisplayedResults, useDisplayedReview } from './useRailReview'
 
 afterEach(() => {
   cleanup()
@@ -44,6 +44,109 @@ it('rejects late callbacks from a previous visit to the same decision cut, then 
   expect(onLive).toHaveBeenCalledExactlyOnceWith(live)
   expect(result.current.shownCut).toBeNull()
   expect(result.current.shownReadOnly).toBe(false)
+})
+
+it('resets Results when opening an explicit pinned historical cut over an editable intermediate snapshot with identical versions (R30-7)', () => {
+  const editableIntermediate = {
+    extractionId: 'a',
+    snapshotVersion: 2,
+    feedbackVersion: 4,
+    readOnly: false,
+    historical: false,
+    pinnedCut: true,
+  }
+  // Same numeric snapshotVersion (2) and feedbackVersion (4), unchanged route cut key,
+  // but current Results is editable (`historical: false`) while requestedCut is an explicit historical cut -> MUST reset!
+  expect(
+    shouldResetDisplayedResults({
+      targetExtractionId: 'a',
+      shownExtractionId: 'a',
+      requestedCut: { snapshotVersion: 2, feedbackVersion: 4 },
+      shownCut: { snapshotVersion: 2, feedbackVersion: 4 },
+      localHistoricalCutReadOnly: false,
+      activeDisplayedCut: editableIntermediate,
+      latestSnapshotVersion: 2,
+    }),
+  ).toBe(true)
+  // Already displaying the read-only historical cut (`historical: true, readOnly: true`) -> no reset needed.
+  expect(
+    shouldResetDisplayedResults({
+      targetExtractionId: 'a',
+      shownExtractionId: 'a',
+      requestedCut: { snapshotVersion: 2, feedbackVersion: 4 },
+      shownCut: { snapshotVersion: 2, feedbackVersion: 4 },
+      localHistoricalCutReadOnly: true,
+      activeDisplayedCut: { ...editableIntermediate, readOnly: true, historical: true },
+      latestSnapshotVersion: 2,
+    }),
+  ).toBe(false)
+})
+
+it('preserves shownCut for editable intermediate pinned snapshots without forcing readOnly (R28-6)', () => {
+  const onLive = vi.fn()
+  const { result } = renderHook(() => useDisplayedReview({
+    extractionId: 'a', initialCut: null, readOnly: false, nonce: 0, onLive,
+  }))
+  // User opened snapshot 1 from History without pinning a historical feedback version:
+  // Results is editable (`readOnly: false, historical: false`) while holding `pinnedCut: true`.
+  act(() => result.current.handleDisplayedCut({
+    extractionId: 'a',
+    snapshotVersion: 1,
+    feedbackVersion: 3,
+    readOnly: false,
+    historical: false,
+    pinnedCut: true,
+  }))
+  expect(result.current.shownCut).toEqual({ snapshotVersion: 1, feedbackVersion: 3 })
+  expect(result.current.shownReadOnly).toBe(false)
+  expect(onLive).not.toHaveBeenCalled()
+  // Returning to live unpinned results drops `shownCut` back to null.
+  act(() => result.current.handleDisplayedCut({
+    extractionId: 'a',
+    snapshotVersion: 2,
+    feedbackVersion: 3,
+    readOnly: false,
+    historical: false,
+    pinnedCut: false,
+  }))
+  expect(result.current.shownCut).toBeNull()
+  expect(result.current.shownReadOnly).toBe(false)
+})
+
+it('resets Results when opening an explicit pinned historical cut over an editable intermediate snapshot with identical versions (R30-7)', () => {
+  const editableIntermediate = {
+    extractionId: 'a',
+    snapshotVersion: 2,
+    feedbackVersion: 4,
+    readOnly: false,
+    historical: false,
+    pinnedCut: true,
+  }
+  // Same numeric snapshotVersion (2) and feedbackVersion (4), unchanged route cut key,
+  // but current Results is editable (`historical: false`) while requestedCut is an explicit historical cut -> MUST reset!
+  expect(
+    shouldResetDisplayedResults({
+      targetExtractionId: 'a',
+      shownExtractionId: 'a',
+      requestedCut: { snapshotVersion: 2, feedbackVersion: 4 },
+      shownCut: { snapshotVersion: 2, feedbackVersion: 4 },
+      localHistoricalCutReadOnly: false,
+      activeDisplayedCut: editableIntermediate,
+      latestSnapshotVersion: 2,
+    }),
+  ).toBe(true)
+  // Already displaying the read-only historical cut (`historical: true, readOnly: true`) -> no reset needed.
+  expect(
+    shouldResetDisplayedResults({
+      targetExtractionId: 'a',
+      shownExtractionId: 'a',
+      requestedCut: { snapshotVersion: 2, feedbackVersion: 4 },
+      shownCut: { snapshotVersion: 2, feedbackVersion: 4 },
+      localHistoricalCutReadOnly: true,
+      activeDisplayedCut: { ...editableIntermediate, readOnly: true, historical: true },
+      latestSnapshotVersion: 2,
+    }),
+  ).toBe(false)
 })
 
 it('follows a Markdown span under a different anchor and ignores unrelated marks', () => {

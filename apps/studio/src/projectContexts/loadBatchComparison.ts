@@ -202,11 +202,23 @@ function hydrate(projection: BatchCompareProjectionResponse, pair: BatchCompareP
       baselineFeedbackVersion: row.baselineFeedbackVersion,
       targetSnapshotVersion: row.targetSnapshotVersion,
       targetFeedbackVersion: row.targetFeedbackVersion,
-      baselineProducingRevisionIds: row.baselineProducingRevisionIds ?? [],
-      targetProducingRevisionIds: row.targetProducingRevisionIds ?? [],
-      unresolvedRevisionIds: row.unresolvedRevisionIds ?? [],
-      definitionOnlyDiffCount: row.definitionOnlyDiffCount ?? 0,
-      unknownRelationCount: row.unknownRelationCount ?? 0,
+      // R21-3: Preserve omitted per-document provenance and relation totals on legacy pre-PR2 projections
+      // so exports derive legacy unavailable counts accurately instead of defaulting them to 0.
+      ...(row.baselineProducingRevisionIds !== undefined
+        ? { baselineProducingRevisionIds: row.baselineProducingRevisionIds }
+        : {}),
+      ...(row.targetProducingRevisionIds !== undefined
+        ? { targetProducingRevisionIds: row.targetProducingRevisionIds }
+        : {}),
+      ...(row.unresolvedRevisionIds !== undefined
+        ? { unresolvedRevisionIds: row.unresolvedRevisionIds }
+        : {}),
+      ...(row.definitionOnlyDiffCount !== undefined
+        ? { definitionOnlyDiffCount: row.definitionOnlyDiffCount }
+        : {}),
+      ...(row.unknownRelationCount !== undefined
+        ? { unknownRelationCount: row.unknownRelationCount }
+        : {}),
       diff: null,
       cells: new Map(Object.entries(row.cells)),
       changedCount: row.changedCount,
@@ -223,10 +235,13 @@ function hydrate(projection: BatchCompareProjectionResponse, pair: BatchCompareP
     schemaDiff,
     revisionsById,
     ...(fallbackDefinitionsByRevisionId.size > 0 ? { fallbackDefinitionsByRevisionId } : {}),
-    // R5-5: Preserve `undefined` for legacy pre-PR2 servers lacking pair provenance so exports still render schemaDiff.
+    // R5-5 + R20-6: Preserve `undefined` for legacy pre-PR2 servers omitting provenance so UI/exports
+    // distinguish unavailable metadata from explicitly empty revision lists.
     ...(hasAuthoritativeProvenance ? { revisionPairDiffs: [...pairDiffsByKey.values()] } : {}),
     ...(projection.producingRevisions ? { producingRevisions: projection.producingRevisions } : {}),
-    unresolvedRevisionIds: projection.unresolvedRevisionIds ?? [],
+    ...(projection.unresolvedRevisionIds !== undefined
+      ? { unresolvedRevisionIds: projection.unresolvedRevisionIds }
+      : {}),
     columns,
     rows,
     stats: projection.stats,

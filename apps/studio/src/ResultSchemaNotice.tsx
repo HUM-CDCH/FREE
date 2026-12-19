@@ -37,14 +37,21 @@ function deltaChipLabel(change: SchemaRevisionFieldChange): string {
 /** A saved cut's values name their producers; the head's inputs may already have changed. */
 export function ResultSchemaNotice({
   onSchema,
+  diffRevisionId = null,
   schemaDiff = null,
   onCompareTemplate,
   onCompareRuns,
   ...shown
 }: ShownSchema & {
   onSchema?: () => void
+  /** Explicit differing producing revision ID when mixed results contain an equivalent first producer (R7-7). */
+  diffRevisionId?: string | null
   schemaDiff?: SchemaRevisionDiff | null
-  onCompareTemplate?: (fromRevisionId: string, toRevisionId: string) => void
+  onCompareTemplate?: (
+    fromRevisionId: string,
+    toRevisionId: string,
+    schemaFamilies?: { fromSchemaId?: string; toSchemaId?: string },
+  ) => void
   onCompareRuns?: () => void
 }) {
   const { state, current, controlled, readOnly } = shown
@@ -53,13 +60,21 @@ export function ResultSchemaNotice({
   const label = (revision: ResultSchemaRevision) =>
     `${current?.extractionSchemaId && current.extractionSchemaId !== revision.extractionSchemaId ? `${revision.name} · ` : ''}${resultSchemaLabel(revision)}`
 
-  const firstDiffId = current ? ids.find((id) => id !== current.schemaRevisionId) ?? null : null
+  const firstDiffId =
+    (diffRevisionId && ids.includes(diffRevisionId) ? diffRevisionId : null) ??
+    (current ? ids.find((id) => id !== current.schemaRevisionId) ?? null : null)
+  const firstDiffRevision = firstDiffId
+    ? producing.find((revision) => revision?.schemaRevisionId === firstDiffId) ?? null
+    : null
+  // R8-2: Allow template comparison across schema families whenever both family IDs are known
+  // (or when the caller omits current.extractionSchemaId), forwarding both families to Document Compare.
   const canCompareTemplate = Boolean(
     mismatch &&
     onCompareTemplate &&
     current &&
     firstDiffId &&
-    producing.some((revision) => revision && revision.schemaRevisionId === firstDiffId && (!current.extractionSchemaId || revision.extractionSchemaId === current.extractionSchemaId)),
+    firstDiffRevision &&
+    (!current.extractionSchemaId || Boolean(firstDiffRevision.extractionSchemaId)),
   )
 
   const shownChanges = schemaDiff && !schemaDiff.sameDefinition ? schemaDiff.changes.slice(0, MAX_INLINE_DELTA_CHIPS) : []
@@ -90,7 +105,7 @@ export function ResultSchemaNotice({
       {mismatch && schemaDiff && !schemaDiff.sameDefinition && (
         <div className="space-y-1 pt-1">
           <p className="m-0">
-            Since revision {producing[0]?.revisionNumber ?? 'earlier'}: {schemaDiff.summary}.
+            Since revision {firstDiffRevision?.revisionNumber ?? producing[0]?.revisionNumber ?? 'earlier'}: {schemaDiff.summary}.
           </p>
           {shownChanges.length > 0 && (
             <ul role="list" aria-label="Changed template fields" className="m-0 flex list-none flex-wrap gap-x-3 gap-y-0.5 p-0 font-mono text-overline">
@@ -132,11 +147,16 @@ export function ResultSchemaNotice({
       )}
       {(mismatch || equivalentRevision) && (canCompareTemplate || onCompareRuns || (mismatch && onSchema)) && (
         <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 pt-1">
-          {canCompareTemplate && firstDiffId && current && onCompareTemplate && (
+          {canCompareTemplate && firstDiffId && firstDiffRevision && current && onCompareTemplate && (
             <button
               type="button"
               className={NOTICE_PRIMARY_ACTION}
-              onClick={() => onCompareTemplate(firstDiffId, current.schemaRevisionId)}
+              onClick={() =>
+                onCompareTemplate(firstDiffId, current.schemaRevisionId, {
+                  ...(firstDiffRevision.extractionSchemaId ? { fromSchemaId: firstDiffRevision.extractionSchemaId } : {}),
+                  ...(current.extractionSchemaId ? { toSchemaId: current.extractionSchemaId } : {}),
+                })
+              }
             >
               Compare template changes
             </button>

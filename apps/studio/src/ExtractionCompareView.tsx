@@ -1,13 +1,17 @@
-import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { DurablePage } from 'extraction/durable-types'
+import { fallbackSchemaDefinitionDtoSchema } from '../shared/batchCompare.contract'
+import { formatSchemaFieldPath } from '../shared/schemaChanges'
 import type { SchemaRevision, SchemaRevisionSummary } from '../shared/schemaRevision.contract'
 import type { DocumentCompareRoute } from './projectNavigation'
+import { ApiRequestError } from './api'
 import { cacheImmutableCut, getCachedImmutableCut } from './comparePageCache'
 import { useDurableApi } from './durableApi'
 import type { ReviewEvidenceLink } from './durableRailModel'
 import type { SavedReviewCut } from './durableReviewLinks'
 import {
+  collectReferencedRevisionIds,
   diffExtractionResults,
   filterComparedRows,
   type CompareFilter,
@@ -17,6 +21,8 @@ import {
   type ComparedRecordGroup,
   type ComparedSide,
   type ComparisonBasis,
+  type ExtractionResultDiff,
+  type SchemaDefinitionLike,
 } from './extractionResultDiff'
 import SchemaRevisionDiffView, {
   DiffInsertedText,
@@ -41,6 +47,7 @@ export type CompareTargetOption = {
   label: string
   strategy?: 'ARTICLE' | 'CATALOG'
   schemaRevisionId?: string | null
+  sourceRevisionId?: string
   sourceRevisionNumber?: number
   currentSource?: boolean
   createdAt?: string
@@ -54,8 +61,11 @@ export type CompareOpenRequest = {
   targetExtractionId?: string
   baselineCut?: SavedReviewCut
   targetCut?: SavedReviewCut
+  basis?: ComparisonBasis
   fromRevisionId?: string
   toRevisionId?: string
+  fromSchemaId?: string
+  toSchemaId?: string
   focusFieldId?: string
   layout?: 'rail' | 'wide'
 }
@@ -87,7 +97,7 @@ export type ExtractionCompareViewProps = {
     context?: CompareEvidenceContext,
   ) => void
   onOpenTarget?: (extractionId: string, cut?: SavedReviewCut) => void
-  onReviewField?: (extractionId: string, valueId: string, cut?: SavedReviewCut) => void
+  onReviewField?: (extractionId: string, valueId: string, cut?: SavedReviewCut, minCut?: SavedReviewCut) => void
   onClose?: () => void
   /** Preloaded fixtures for unit tests. */
   preloadedTargets?: readonly CompareTargetOption[]
@@ -131,16 +141,22 @@ function informativeDecision(side: ComparedSide): string | null {
 }
 
 function statusBadge(row: ComparedFieldRow): { label: string; className: string } | null {
+  if (row.status === 'unreadable') return { label: 'Not read', className: 'bg-surface-muted text-ink-faint' }
   if (row.status === 'added') return { label: 'New field', className: 'bg-green-soft text-green' }
   if (row.status === 'newly-found') return { label: 'Found', className: 'bg-green-soft text-green' }
   if (row.status === 'removed') return { label: 'Removed from template', className: 'bg-danger-soft text-danger' }
   if (row.status === 'lost') return { label: 'Not found', className: 'bg-danger-soft text-danger' }
+  if (row.cause === 'unknown') {
+    return { label: 'Template relation unavailable', className: 'bg-surface-muted text-ink-faint' }
+  }
   if (row.cause === 'template-edited') {
     const change = row.schemaChange
     const label =
-      change?.before && change?.after && change.before.name !== change.after.name
-        ? `Renamed from ${change.before.name}`
-        : 'Template edited'
+      row.fieldRelation === 'same-definition'
+        ? 'Template changed'
+        : change?.before && change?.after && change.before.name !== change.after.name
+          ? `Renamed from ${change.before.name}`
+          : 'Template edited'
     return { label, className: 'bg-stale-soft text-stale-ink' }
   }
   return null
@@ -162,21 +178,60 @@ function railAccentClass(row: ComparedFieldRow, highlighted: boolean): string {
   }
 }
 
+/**
+ * R9-1: Block unpublished extraction cuts (`snapshotVersion === 0`) from Document Compare so in-progress
+ * runs without a published snapshot never produce false `lost` value diffs, while preserving the completed
+ * empty Catalog exception.
+ */
+function isUnpublishedComparePage(
+  page: DurablePage,
+  sideStrategy: 'ARTICLE' | 'CATALOG' | null | undefined,
+  sideSchema: SchemaRevision | null | undefined,
+): boolean {
+  if (page.snapshotVersion > 0) return false
+  const isCatalog = sideStrategy === 'CATALOG' || sideSchema?.recordScope === 'records'
+  if (isCatalog && page.status === 'COMPLETED') return false
+  return true
+}
+
 function templateDeltaDetail(row: ComparedFieldRow): string | null {
-  const change = row.schemaChange
-  if (!change || change.kind !== 'modified' || !change.before || !change.after) return null
   const notes: string[] = []
-  if (change.before.name !== change.after.name) {
-    notes.push(`Renamed ${change.before.name} → ${change.after.name}`)
+  const change = row.schemaChange
+  if (change && change.kind === 'modified' && change.before && change.after) {
+    if (change.before.name !== change.after.name) {
+      notes.push(`Renamed ${change.before.name} → ${change.after.name}`)
+    }
+    if (change.before.type !== change.after.type || change.before.itemType !== change.after.itemType) {
+      notes.push(`Type ${change.before.type} → ${change.after.type}`)
+    }
+    if ((change.before.description ?? '') !== (change.after.description ?? '')) {
+      notes.push('Instructions edited')
+    }
+    if (change.details.includes('recordIdentity')) {
+      notes.push(change.after.recordIdentity ? 'Marked as record identifier' : 'No longer record identifier')
+    }
   }
-  if (change.before.type !== change.after.type || change.before.itemType !== change.after.itemType) {
-    notes.push(`Type ${change.before.type} → ${change.after.type}`)
-  }
-  if ((change.before.description ?? '') !== (change.after.description ?? '')) {
-    notes.push('Instructions edited')
-  }
-  if (change.details.includes('recordIdentity')) {
-    notes.push(change.after.recordIdentity ? 'Marked as record identifier' : 'No longer record identifier')
+  // R9-4 + R10-6: Display descendant field changes with their qualified paths without attributing
+  // them to the parent, and require `details.includes('renamed')` for nested rename wording so
+  // a parent rename + nested note edit is never mislabeled as a child rename.
+  for (const child of row.fieldChanges) {
+    if (child.parentId === null || child === change) continue
+    const beforePath = child.beforePath?.length
+      ? formatSchemaFieldPath(child.beforePath)
+      : (child.before?.name ?? '')
+    const afterPath = child.afterPath?.length
+      ? formatSchemaFieldPath(child.afterPath)
+      : (child.after?.name ?? '')
+    if (child.kind === 'modified' && child.details.includes('renamed') && beforePath && afterPath) {
+      notes.push(`Nested rename ${beforePath} → ${afterPath}`)
+    } else if (child.kind === 'added' && afterPath) {
+      notes.push(`Nested field added: ${afterPath}`)
+    } else if (child.kind === 'removed' && beforePath) {
+      notes.push(`Nested field removed: ${beforePath}`)
+    } else if (afterPath || beforePath) {
+      const detailSuffix = child.details.length > 0 ? ` (${child.details.join(', ')})` : ''
+      notes.push(`Nested field changed: ${afterPath || beforePath}${detailSuffix}`)
+    }
   }
   return notes.length > 0 ? notes.join(' · ') : null
 }
@@ -237,6 +292,61 @@ function targetKeyFor(extractionId: string, cut?: SavedReviewCut | null): string
   return cut ? `${extractionId}@s${cut.snapshotVersion}:f${cut.feedbackVersion}` : extractionId
 }
 
+function parseSnapshotOnlyKey(key?: string | null): { extractionId: string; snapshotVersion: number } | null {
+  if (!key) return null
+  const match = /^(.+)@s(\d+):latest$/.exec(key)
+  if (!match) return null
+  const snapshotVersion = Number(match[2])
+  if (!Number.isInteger(snapshotVersion) || snapshotVersion < 0) return null
+  return { extractionId: match[1]!, snapshotVersion }
+}
+
+type PinnedRunRef = {
+  extId: string
+  cut?: SavedReviewCut
+  snapshotOnlyVersion?: number
+  rawKey?: string
+}
+
+function pinnedRefFromRequest(extId?: string, cut?: SavedReviewCut, rawKey?: string): PinnedRunRef | undefined {
+  const snapOnly = parseSnapshotOnlyKey(rawKey)
+  const resolvedExtId = extId ?? snapOnly?.extractionId
+  if (!resolvedExtId) return undefined
+  return {
+    extId: resolvedExtId,
+    ...(cut ? { cut } : {}),
+    ...(!cut && snapOnly ? { snapshotOnlyVersion: snapOnly.snapshotVersion } : {}),
+    ...(rawKey ? { rawKey } : {}),
+  }
+}
+
+function pinnedRefFromOption(opt?: CompareTargetOption): PinnedRunRef | undefined {
+  if (!opt) return undefined
+  if (opt.snapshotVersion !== undefined && opt.feedbackVersion !== undefined) {
+    return {
+      extId: opt.extractionId,
+      cut: { snapshotVersion: opt.snapshotVersion, feedbackVersion: opt.feedbackVersion },
+      rawKey: opt.key,
+    }
+  }
+  if (opt.snapshotVersion !== undefined) {
+    return {
+      extId: opt.extractionId,
+      snapshotOnlyVersion: opt.snapshotVersion,
+      rawKey: opt.key,
+    }
+  }
+  return { extId: opt.extractionId, rawKey: opt.key }
+}
+
+function keyForPinnedRef(ref?: PinnedRunRef): string | null {
+  if (!ref) return null
+  if (ref.cut) return targetKeyFor(ref.extId, ref.cut)
+  if (ref.snapshotOnlyVersion !== undefined) return `${ref.extId}@s${ref.snapshotOnlyVersion}:latest`
+  if (ref.rawKey) return ref.rawKey
+  return ref.extId
+}
+
 const SOURCE_BUTTON =
   'inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-transparent bg-ev-ghost px-2 text-compact font-medium text-ink outline-none transition-colors hover:border-ev/35'
 
@@ -287,8 +397,9 @@ export default function ExtractionCompareView({
   }, [layout])
 
   const [mode, setMode] = useState<'runs' | 'template'>(request?.mode ?? 'runs')
-  const [basis, setBasis] = useState<ComparisonBasis>('model')
+  const [basis, setBasis] = useState<ComparisonBasis>(request?.basis ?? 'model')
   const [filter, setFilter] = useState<CompareFilter>('changed')
+  const [refreshNonce, setRefreshNonce] = useState(0)
   const [templateExpanded, setTemplateExpanded] = useState(false)
   const [expandedRows, setExpandedRows] = useState<ReadonlySet<string>>(() => new Set())
   const [templatePair, setTemplatePair] = useState<{ fromRevisionId: string; toRevisionId: string } | null>(null)
@@ -296,10 +407,32 @@ export default function ExtractionCompareView({
   const exportTriggerRef = useRef<HTMLButtonElement>(null)
   const lastEmittedCompareRef = useRef<string | null>(null)
 
-  const [seenRequest, setSeenRequest] = useState(request)
-  if (request !== seenRequest) {
-    setSeenRequest(request)
+  const requestSig = request
+    ? JSON.stringify([
+        request.mode,
+        request.baselineKey ?? null,
+        request.targetKey ?? null,
+        request.baselineExtractionId ?? null,
+        request.targetExtractionId ?? null,
+        request.baselineCut ?? null,
+        request.targetCut ?? null,
+        request.basis ?? null,
+        request.fromRevisionId ?? null,
+        request.toRevisionId ?? null,
+        request.fromSchemaId ?? null,
+        request.toSchemaId ?? null,
+        request.focusFieldId ?? null,
+        request.layout ?? null,
+      ])
+    : null
+  const [seenRequestSig, setSeenRequestSig] = useState<string | null>(requestSig)
+  if (requestSig !== seenRequestSig) {
+    setSeenRequestSig(requestSig)
     if (request?.mode) setMode(request.mode)
+    // R13-2: Reset basis to 'model' when an incoming run-comparison request omits `basis` (e.g. Browser Back
+    // returning to an Extracted URL), while `requestSig` prevents parent re-renders from clobbering local toggles.
+    if (request?.mode === 'runs') setBasis(request.basis ?? 'model')
+    else if (request?.basis) setBasis(request.basis)
     if (request?.layout && !controlledLayout) setInternalLayout(request.layout)
   }
 
@@ -308,9 +441,20 @@ export default function ExtractionCompareView({
   const [loadedCatalog, setLoadedCatalog] = useState<{
     key: string
     targets: CompareTargetOption[]
+    failedExtractionIds: ReadonlySet<string>
+    knownExtractionIds: ReadonlySet<string>
+    truncated: boolean
     revisions: SchemaRevisionSummary[]
     error: string | null
   } | null>(null)
+  const [verifiedOutOfWindow, setVerifiedOutOfWindow] = useState<
+    ReadonlyMap<
+      string,
+      | { status: 'valid'; strategy?: 'ARTICLE' | 'CATALOG'; sourceRevisionId?: string }
+      | { status: 'failed' | 'foreign' }
+      | { status: 'error'; message: string }
+    >
+  >(() => new Map())
 
   useEffect(() => {
     if (!historyKey || !api.subscribeSchemaSync) return
@@ -338,8 +482,14 @@ export default function ExtractionCompareView({
       async ([docHistory, revSummaries]) => {
         if (controller.signal.aborted) return
         const options: CompareTargetOption[] = []
+        const failedExtractionIds = new Set<string>()
+        const knownExtractionIds = new Set<string>()
         for (const ext of docHistory.extractions) {
-          if (ext.status === 'FAILED') continue
+          knownExtractionIds.add(ext.extractionId)
+          if (ext.status === 'FAILED') {
+            failedExtractionIds.add(ext.extractionId)
+            continue
+          }
           const dateLabel = new Date(ext.createdAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
           const revLabel = ext.schemaRevisions.map((r) => `rev ${r.revisionNumber}`).join(', ')
           options.push({
@@ -374,7 +524,8 @@ export default function ExtractionCompareView({
           const summary = await api.readHistorySummary(shownExtractionId, controller.signal).catch(() => null)
           if (!controller.signal.aborted && summary && summary.snapshots.length > 1) {
             for (const snap of [...summary.snapshots].reverse()) {
-              const key = targetKeyFor(shownExtractionId, { snapshotVersion: snap.version, feedbackVersion: 0 })
+              // Use a distinct `:latest` key for snapshot-only options so explicit `feedbackVersion: 0` cuts (`@sN:f0`) never collide.
+              const key = `${shownExtractionId}@s${snap.version}:latest`
               if (!options.some((o) => o.key === key)) {
                 options.push({
                   key,
@@ -392,7 +543,15 @@ export default function ExtractionCompareView({
           }
         }
         if (!controller.signal.aborted) {
-          setLoadedCatalog({ key: historyKey, targets: options, revisions: revSummaries, error: null })
+          setLoadedCatalog({
+            key: historyKey,
+            targets: options,
+            failedExtractionIds,
+            knownExtractionIds,
+            truncated: Boolean(docHistory.truncated),
+            revisions: revSummaries,
+            error: null,
+          })
         }
       },
       (cause) => {
@@ -400,6 +559,9 @@ export default function ExtractionCompareView({
           setLoadedCatalog({
             key: historyKey,
             targets: [],
+            failedExtractionIds: new Set(),
+            knownExtractionIds: new Set(),
+            truncated: false,
             revisions: [],
             error: cause instanceof Error ? cause.message : 'Could not load document runs.',
           })
@@ -409,11 +571,204 @@ export default function ExtractionCompareView({
     return () => controller.abort()
   }, [historyKey, projectContextId, sourceDocumentId, extractionSchemaId, shownExtractionId, catalogSyncNonce, api])
 
+  // Retain pinned run cuts (including unresolved snapshot-only `@sN:latest` options) across
+  // Results -> Template -> Results round trips (R2-6, R3-4, R3-6).
+  const [pinnedRunRefs, setPinnedRunRefs] = useState<{
+    baseline?: PinnedRunRef
+    target?: PinnedRunRef
+  }>(() => ({
+    baseline: pinnedRefFromRequest(request?.baselineExtractionId, request?.baselineCut, request?.baselineKey),
+    target: pinnedRefFromRequest(request?.targetExtractionId, request?.targetCut, request?.targetKey),
+  }))
+  const incomingPinnedSig =
+    request?.mode === 'runs' &&
+    (request.baselineExtractionId || request.baselineKey || request.targetExtractionId || request.targetKey)
+      ? JSON.stringify([
+          request.baselineExtractionId ?? null,
+          request.baselineCut ?? null,
+          request.baselineKey ?? null,
+          request.targetExtractionId ?? null,
+          request.targetCut ?? null,
+          request.targetKey ?? null,
+        ])
+      : null
+  const [seenPinnedSig, setSeenPinnedSig] = useState<string | null>(incomingPinnedSig)
+  const incomingTemplateSig =
+    request?.mode === 'template' && (request.fromRevisionId || request.toRevisionId)
+      ? JSON.stringify([request.fromRevisionId ?? null, request.toRevisionId ?? null])
+      : null
+  const [seenTemplateSig, setSeenTemplateSig] = useState<string | null>(incomingTemplateSig)
+  const [seenHistoryKey, setSeenHistoryKey] = useState<string | null>(historyKey)
+  const [inWindowSourceRevIds, setInWindowSourceRevIds] = useState<ReadonlyMap<string, string | null>>(() => new Map())
+  const [baselineKeyState, setBaselineKeyState] = useState<string>(
+    () =>
+      (request?.mode === 'runs' ? request.baselineKey : undefined) ??
+      keyForPinnedRef(pinnedRunRefs.baseline) ??
+      '',
+  )
+  const [targetKeyState, setTargetKeyState] = useState<string>(
+    () =>
+      (request?.mode === 'runs' ? request.targetKey : undefined) ??
+      keyForPinnedRef(pinnedRunRefs.target) ??
+      '',
+  )
+
+  // R13-1 + R14-2 + R15-1: Synchronize pinned refs and selector state ONLY when the external run request
+  // or document historyKey changes, keeping locally selected, swapped, and initially resolved inferred
+  // references authoritative between requests.
+  if (historyKey !== seenHistoryKey || (incomingPinnedSig && incomingPinnedSig !== seenPinnedSig)) {
+    const nextBaselineRef = pinnedRefFromRequest(request?.baselineExtractionId, request?.baselineCut, request?.baselineKey)
+    const nextTargetRef = pinnedRefFromRequest(request?.targetExtractionId, request?.targetCut, request?.targetKey)
+    setSeenHistoryKey(historyKey)
+    setSeenPinnedSig(incomingPinnedSig)
+    setSeenTemplateSig(incomingTemplateSig)
+    setPinnedRunRefs({ baseline: nextBaselineRef, target: nextTargetRef })
+    setTemplatePair(null)
+    setBaselineKeyState((request?.mode === 'runs' ? request.baselineKey : undefined) ?? keyForPinnedRef(nextBaselineRef) ?? '')
+    setTargetKeyState((request?.mode === 'runs' ? request.targetKey : undefined) ?? keyForPinnedRef(nextTargetRef) ?? '')
+  } else if (incomingTemplateSig && incomingTemplateSig !== seenTemplateSig) {
+    // R20-1: Reset locally retained Template pair when an external Template request changes.
+    setSeenTemplateSig(incomingTemplateSig)
+    setTemplatePair(null)
+  }
+
+  const effBaselineRef = pinnedRunRefs.baseline
+  const effTargetRef = pinnedRunRefs.target
+
+  const baselineRequestedExtId = effBaselineRef?.extId
+  const targetRequestedExtId = effTargetRef?.extId
+
+  // R5-9: Verify document membership for explicitly requested extraction IDs outside a truncated history window.
+  const outOfWindowPendingIds = useMemo(() => {
+    if (!historyKey || loadedCatalog?.key !== historyKey || !loadedCatalog.truncated) return [] as string[]
+    const ids: string[] = []
+    for (const id of [baselineRequestedExtId, targetRequestedExtId]) {
+      if (
+        id &&
+        !loadedCatalog.knownExtractionIds.has(id) &&
+        !verifiedOutOfWindow.has(`${historyKey}::${id}`) &&
+        !ids.includes(id)
+      ) {
+        ids.push(id)
+      }
+    }
+    return ids
+  }, [historyKey, loadedCatalog, baselineRequestedExtId, targetRequestedExtId, verifiedOutOfWindow])
+
+  useEffect(() => {
+    if (!historyKey || !sourceDocumentId || outOfWindowPendingIds.length === 0) return
+    const controller = new AbortController()
+    void Promise.all(
+      outOfWindowPendingIds.map(async (extId) => {
+        try {
+          const head = await api.readHead(extId, controller.signal)
+          if (!head || head.projectId !== projectContextId || head.sourceDocumentId !== sourceDocumentId) {
+            return [extId, { status: 'foreign' as const }] as const
+          }
+          if (head.status === 'FAILED') return [extId, { status: 'failed' as const }] as const
+          // R6-6 + R13-5: Retain both the verified head's declared strategy and `sourceRevisionId`
+          // so older out-of-window runs preserve their exact source generation for evidence passage checks.
+          const headStrategy = head.strategy === 'ARTICLE' || head.strategy === 'CATALOG' ? head.strategy : undefined
+          const headSourceRevisionId =
+            typeof head.sourceRevisionId === 'string' && head.sourceRevisionId.length > 0
+              ? head.sourceRevisionId
+              : undefined
+          return [
+            extId,
+            {
+              status: 'valid' as const,
+              ...(headStrategy ? { strategy: headStrategy } : {}),
+              ...(headSourceRevisionId ? { sourceRevisionId: headSourceRevisionId } : {}),
+            },
+          ] as const
+        } catch (cause) {
+          if (controller.signal.aborted) return null
+          // R7-8: Distinguish HTTP 404 (confirmed unavailable/foreign) from temporary transport errors (e.g. 503)
+          // so temporary failures never get permanently misclassified as foreign-document runs.
+          if (cause instanceof ApiRequestError && cause.status === 404) {
+            return [extId, { status: 'foreign' as const }] as const
+          }
+          return [
+            extId,
+            {
+              status: 'error' as const,
+              message: cause instanceof Error ? cause.message : 'Could not verify the requested extraction run.',
+            },
+          ] as const
+        }
+      }),
+    ).then((results) => {
+      if (controller.signal.aborted) return
+      setVerifiedOutOfWindow((prev) => {
+        const next = new Map(prev)
+        for (const entry of results) {
+          if (!entry) continue
+          const [extId, outcome] = entry
+          next.set(`${historyKey}::${extId}`, outcome)
+        }
+        return next
+      })
+    })
+    return () => controller.abort()
+  }, [historyKey, projectContextId, sourceDocumentId, outOfWindowPendingIds, api])
+
   const targets = useMemo<readonly CompareTargetOption[]>(() => {
-    if (preloadedTargets) return preloadedTargets
-    if (historyKey && loadedCatalog?.key === historyKey) return loadedCatalog.targets
-    return []
-  }, [preloadedTargets, historyKey, loadedCatalog])
+    const baseTargets: CompareTargetOption[] = preloadedTargets
+      ? [...preloadedTargets]
+      : historyKey && loadedCatalog?.key === historyKey
+        ? [...loadedCatalog.targets]
+        : []
+    const catalog = historyKey && loadedCatalog?.key === historyKey ? loadedCatalog : null
+    const failedIds = catalog?.failedExtractionIds ?? null
+    const canSynthesizeRequested = (extId: string): boolean => {
+      if (!historyKey || !catalog) return !historyKey
+      if (failedIds?.has(extId)) return false
+      if (catalog.knownExtractionIds.has(extId)) return true
+      // R5-9: Reject extraction IDs absent from a complete document history; for truncated histories, require verified membership.
+      if (!catalog.truncated) return false
+      return verifiedOutOfWindow.get(`${historyKey}::${extId}`)?.status === 'valid'
+    }
+    // Preserve explicitly requested cuts and snapshot-only `@sN:latest` selections for runs verified to belong
+    // to this document, while excluding failed and foreign runs.
+    const ensureRequested = (ref?: PinnedRunRef) => {
+      if (!ref) return
+      const { extId, cut, snapshotOnlyVersion } = ref
+      if (!canSynthesizeRequested(extId)) return
+      const key = keyForPinnedRef(ref)
+      if (!key || baseTargets.some((t) => t.key === key)) return
+      const parent = baseTargets.find((t) => t.extractionId === extId && t.snapshotVersion === undefined)
+      const verifiedEntry = historyKey ? verifiedOutOfWindow.get(`${historyKey}::${extId}`) : undefined
+      const verifiedStrategy = verifiedEntry?.status === 'valid' ? verifiedEntry.strategy : undefined
+      const verifiedSourceRevisionId = verifiedEntry?.status === 'valid' ? verifiedEntry.sourceRevisionId : undefined
+      const label = cut
+        ? `${parent?.label ?? `Run ${extId.slice(0, 8)}`} · cut s${cut.snapshotVersion}:f${cut.feedbackVersion}`
+        : snapshotOnlyVersion !== undefined
+          ? `${parent ? 'Current run' : `Run ${extId.slice(0, 8)}`} · snapshot ${snapshotOnlyVersion}`
+          : `Run ${extId.slice(0, 8)}`
+      baseTargets.push({
+        key,
+        extractionId: extId,
+        ...(cut
+          ? { snapshotVersion: cut.snapshotVersion, feedbackVersion: cut.feedbackVersion }
+          : snapshotOnlyVersion !== undefined
+            ? { snapshotVersion: snapshotOnlyVersion }
+            : {}),
+        label,
+        strategy: parent?.strategy ?? verifiedStrategy,
+        schemaRevisionId: parent?.schemaRevisionId ?? null,
+        sourceRevisionId: parent?.sourceRevisionId ?? verifiedSourceRevisionId,
+        sourceRevisionNumber: parent?.sourceRevisionNumber,
+        // Out-of-window synthetic runs have unknown currentSource: default currentSource=false so evidence opens the pinned source.
+        currentSource: parent ? parent.currentSource : false,
+        createdAt: parent?.createdAt,
+      })
+    }
+    if (!historyKey || loadedCatalog?.key === historyKey) {
+      ensureRequested(pinnedRunRefs.baseline)
+      ensureRequested(pinnedRunRefs.target)
+    }
+    return baseTargets
+  }, [preloadedTargets, historyKey, loadedCatalog, pinnedRunRefs, verifiedOutOfWindow])
 
   const revisionSummaries = useMemo<readonly SchemaRevisionSummary[]>(() => {
     if (preloadedRevisionSummaries) return preloadedRevisionSummaries
@@ -422,13 +777,8 @@ export default function ExtractionCompareView({
   }, [preloadedRevisionSummaries, historyKey, loadedCatalog])
 
   const fallbackShownKey = shownExtractionId ? targetKeyFor(shownExtractionId, shownCut) : null
-  const requestedBaselineExt = request?.baselineExtractionId
-  const requestedBaselineKey =
-    request?.baselineKey ??
-    (requestedBaselineExt ? targetKeyFor(requestedBaselineExt, request?.baselineCut) : null)
-  const requestedTargetKey =
-    request?.targetKey ??
-    (request?.targetExtractionId ? targetKeyFor(request.targetExtractionId, request.targetCut) : null)
+  const requestedBaselineKey = keyForPinnedRef(effBaselineRef)
+  const requestedTargetKey = keyForPinnedRef(effTargetRef)
   const defaultTargetKey =
     targets.find((t) => t.key === requestedTargetKey)?.key ??
     targets.find((t) => t.key === fallbackShownKey && t.key !== requestedBaselineKey)?.key ??
@@ -436,34 +786,76 @@ export default function ExtractionCompareView({
     targets[0]?.key ??
     ''
 
-  const defaultBaselineKey =
-    targets.find((t) => t.key === requestedBaselineKey)?.key ??
-    targets.find((t) => t.key !== defaultTargetKey)?.key ??
-    ''
-
-  const [baselineKeyState, setBaselineKeyState] = useState<string>(defaultBaselineKey)
-  const [targetKeyState, setTargetKeyState] = useState<string>(defaultTargetKey)
-
-  const [seenRequestKeys, setSeenRequestKeys] = useState<string>(`${defaultBaselineKey}|${defaultTargetKey}`)
-  const incomingKeys = `${request?.baselineKey ?? request?.baselineExtractionId ?? ''}|${request?.targetKey ?? request?.targetExtractionId ?? ''}`
-  if (request && incomingKeys !== '|' && incomingKeys !== seenRequestKeys) {
-    setSeenRequestKeys(incomingKeys)
-    setBaselineKeyState(defaultBaselineKey)
-    setTargetKeyState(defaultTargetKey)
+  // R2-7, R3-5, R4-2, R5-9: Derive failed/foreign side checks from effective pinned references (not just `request`),
+  // so switching Results -> Template -> Results never bypasses blocking and foreign-document IDs never leak across documents.
+  const activeCatalog = historyKey && loadedCatalog?.key === historyKey ? loadedCatalog : null
+  const catalogFailedIds = activeCatalog?.failedExtractionIds ?? null
+  const sideBlockReason = (extId?: string): 'failed' | 'foreign' | 'error' | 'verifying' | null => {
+    if (!extId || !activeCatalog || activeCatalog.error) return null
+    if (catalogFailedIds?.has(extId)) return 'failed'
+    if (activeCatalog.knownExtractionIds.has(extId)) return null
+    if (!activeCatalog.truncated) return 'foreign'
+    const verified = verifiedOutOfWindow.get(`${historyKey}::${extId}`)
+    if (verified?.status === 'valid') return null
+    if (verified?.status === 'failed') return 'failed'
+    if (verified?.status === 'foreign') return 'foreign'
+    if (verified?.status === 'error') return 'error'
+    return 'verifying'
   }
+  const baselineBlockReason = sideBlockReason(baselineRequestedExtId)
+  const targetBlockReason = sideBlockReason(targetRequestedExtId)
+  const verifyingRequestedMembership = baselineBlockReason === 'verifying' || targetBlockReason === 'verifying'
+  // R14-2: Evaluate blocking strictly against the effective pinned extraction IDs so a selected run that
+  // later fails on Refresh is always blocked rather than silently substituted with another extraction.
+  const baselineStillBlocked =
+    baselineBlockReason === 'failed' || baselineBlockReason === 'foreign' || baselineBlockReason === 'error'
+  const targetStillBlocked =
+    targetBlockReason === 'failed' || targetBlockReason === 'foreign' || targetBlockReason === 'error'
+  const requestedFailedBlocked = baselineStillBlocked || targetStillBlocked || verifyingRequestedMembership
+  const blockedVerifyError =
+    (baselineStillBlocked && baselineBlockReason === 'error'
+      ? (verifiedOutOfWindow.get(`${historyKey}::${baselineRequestedExtId}`) as { status: 'error'; message: string } | undefined)?.message
+      : null) ??
+    (targetStillBlocked && targetBlockReason === 'error'
+      ? (verifiedOutOfWindow.get(`${historyKey}::${targetRequestedExtId}`) as { status: 'error'; message: string } | undefined)?.message
+      : null) ??
+    null
+  const blockedForeignRun =
+    (baselineStillBlocked && baselineBlockReason === 'foreign') ||
+    (targetStillBlocked && targetBlockReason === 'foreign')
+  const blockedFailedRun =
+    (baselineStillBlocked && baselineBlockReason === 'failed') ||
+    (targetStillBlocked && targetBlockReason === 'failed')
 
-  const targetOption = targets.find((t) => t.key === targetKeyState) ?? targets.find((t) => t.key === defaultTargetKey) ?? null
-  const baselineOption = targets.length > 1
-    ? targets.find((t) => t.key === baselineKeyState) ??
-      targets.find((t) => t.key === requestedBaselineKey) ??
-      targets.find((t) => t.key !== targetOption?.key) ??
-      null
-    : null
-
-  const pageFetchKey =
-    mode === 'runs' && baselineOption && targetOption && !preloadedPages
-      ? `${baselineOption.key}::${targetOption.key}`
+  const resolvedTargetOption =
+    targets.find((t) => t.key === targetKeyState) ?? targets.find((t) => t.key === defaultTargetKey) ?? null
+  const resolvedBaselineOption =
+    targets.length > 1
+      ? targets.find((t) => t.key === baselineKeyState) ??
+        targets.find((t) => t.key === requestedBaselineKey) ??
+        targets.find((t) => t.key !== resolvedTargetOption?.key) ??
+        null
       : null
+  const targetOption = requestedFailedBlocked ? null : resolvedTargetOption
+  const baselineOption = requestedFailedBlocked ? null : resolvedBaselineOption
+
+  // R15-1: Pin both resolved selections as soon as the initial pair resolves so an inferred side
+  // (e.g. Earlier inferred on Desktop when only Later was requested) stays pinned across Refresh
+  // and is blocked rather than silently substituted if it later fails.
+  if (
+    !requestedFailedBlocked &&
+    baselineOption &&
+    targetOption &&
+    (preloadedTargets || (historyKey && loadedCatalog?.key === historyKey)) &&
+    (!pinnedRunRefs.baseline || !pinnedRunRefs.target)
+  ) {
+    setPinnedRunRefs({
+      baseline: pinnedRunRefs.baseline ?? pinnedRefFromOption(baselineOption),
+      target: pinnedRunRefs.target ?? pinnedRefFromOption(targetOption),
+    })
+    if (!baselineKeyState) setBaselineKeyState(baselineOption.key)
+    if (!targetKeyState) setTargetKeyState(targetOption.key)
+  }
 
   const [fetchedPages, setFetchedPages] = useState<{
     key: string
@@ -471,34 +863,194 @@ export default function ExtractionCompareView({
     targetPage: DurablePage | null
     baselineSchema: SchemaRevision | null
     targetSchema: SchemaRevision | null
+    revisionsById: ReadonlyMap<string, SchemaRevision>
+    fallbackSchemaTreesBySelectionId?: ReadonlyMap<string, SchemaDefinitionLike>
+    baselineContextSelectionId?: string | null
+    targetContextSelectionId?: string | null
     error: string | null
   } | null>(null)
 
+  // R5-2: Key fetched pages strictly to the currently selected pair + refreshNonce so switching from A/B to C/B
+  // never leaks A's revision/family metadata into Template mode.
+  const selectedFetchKey =
+    !requestedFailedBlocked && baselineOption && targetOption && !preloadedPages
+      ? `${baselineOption.key}::${targetOption.key}::${refreshNonce}`
+      : null
+  const matchingFetched = selectedFetchKey && fetchedPages?.key === selectedFetchKey ? fetchedPages : null
+
+  // R4-4 & R5-2: Track known revision families only from current-schema summaries, explicit request params,
+  // preloaded fixtures, and the matching page read for the currently selected run pair.
+  const knownRevisionFamilyById = useMemo(() => {
+    const map = new Map<string, string>()
+    if (extractionSchemaId) {
+      for (const summary of revisionSummaries) {
+        if (summary.schemaRevisionId) map.set(summary.schemaRevisionId, extractionSchemaId)
+      }
+    }
+    if (request?.fromRevisionId && request.fromSchemaId) {
+      map.set(request.fromRevisionId, request.fromSchemaId)
+    }
+    if (request?.toRevisionId && request.toSchemaId) {
+      map.set(request.toRevisionId, request.toSchemaId)
+    }
+    if (preloadedRevisions) {
+      for (const [id, rev] of preloadedRevisions) {
+        if (rev.extractionSchemaId) map.set(id, rev.extractionSchemaId)
+      }
+    }
+    if (matchingFetched?.revisionsById) {
+      for (const [id, rev] of matchingFetched.revisionsById) {
+        if (rev.extractionSchemaId) map.set(id, rev.extractionSchemaId)
+      }
+    }
+    for (const meta of [
+      ...(baselineOption ? (preloadedPages?.get(baselineOption.key)?.schemaRevisions ?? []) : []),
+      ...(targetOption ? (preloadedPages?.get(targetOption.key)?.schemaRevisions ?? []) : []),
+      ...(matchingFetched?.baselinePage?.schemaRevisions ?? []),
+      ...(matchingFetched?.targetPage?.schemaRevisions ?? []),
+    ]) {
+      if (meta.schemaRevisionId && meta.extractionSchemaId) {
+        map.set(meta.schemaRevisionId, meta.extractionSchemaId)
+      }
+    }
+    return map
+  }, [extractionSchemaId, revisionSummaries, request, preloadedRevisions, matchingFetched, preloadedPages, baselineOption, targetOption])
+
+  const initialTemplateFromRevisionId =
+    request?.fromRevisionId ??
+    (baselineOption ? preloadedPages?.get(baselineOption.key)?.schemaRevisionId : undefined) ??
+    matchingFetched?.baselineSchema?.schemaRevisionId ??
+    matchingFetched?.baselinePage?.schemaRevisionId ??
+    baselineOption?.schemaRevisionId ??
+    null
+  const initialTemplateToRevisionId =
+    request?.toRevisionId ??
+    currentSchema?.schemaRevisionId ??
+    (targetOption ? preloadedPages?.get(targetOption.key)?.schemaRevisionId : undefined) ??
+    matchingFetched?.targetSchema?.schemaRevisionId ??
+    matchingFetched?.targetPage?.schemaRevisionId ??
+    targetOption?.schemaRevisionId ??
+    null
+  const templateFromRevisionId = templatePair?.fromRevisionId ?? initialTemplateFromRevisionId
+  const templateToRevisionId = templatePair?.toRevisionId ?? initialTemplateToRevisionId
+
+  const pendingTemplateRevIds = [
+    templateFromRevisionId,
+    templateToRevisionId,
+    initialTemplateFromRevisionId,
+    initialTemplateToRevisionId,
+  ].filter((id): id is string => Boolean(id))
+
+  // R19-3: Determine run-derived Template intent independently of `selectedFetchKey` so membership-verification
+  // or history-read failures (which null out selected options) still block premature default Template rendering
+  // and route emission while offering the appropriate retry action.
+  const wantsRunDerivedTemplate = Boolean(
+    mode === 'template' &&
+      !preloadedPages &&
+      (!request?.fromRevisionId || (!request?.toRevisionId && !currentSchema?.schemaRevisionId)) &&
+      Boolean(pinnedRunRefs.baseline || pinnedRunRefs.target || historyKey),
+  )
+  // When deriving Template revisions from selected runs (no explicit from/to in request), await the selected
+  // pair's page read (`!matchingFetched`) so resumed snapshots and newly selected cross-schema runs resolve their
+  // exact snapshot revision and family before emitting URLs or fetching revisions (R4-4, R5-2).
+  const derivesTemplateFromRuns = Boolean(wantsRunDerivedTemplate && selectedFetchKey)
+  const needsPendingRunMetadata = Boolean(
+    mode === 'template' &&
+      selectedFetchKey &&
+      ((derivesTemplateFromRuns && !matchingFetched) ||
+        pendingTemplateRevIds.some((id) => !knownRevisionFamilyById.has(id))),
+  )
+
+  const pageFetchKey = mode === 'runs' || needsPendingRunMetadata ? selectedFetchKey : null
+
+  const templateVerifyError =
+    wantsRunDerivedTemplate && blockedVerifyError
+      ? `Could not verify the requested extraction run: ${blockedVerifyError}`
+      : null
+  // R20-4: Include terminal membership failures (foreign/404 or failed run) in the run-derived Template
+  // guard so Template never mounts or emits unrelated default revisions when a pinned run is unavailable.
+  const templateTerminalRunError =
+    wantsRunDerivedTemplate && blockedForeignRun
+      ? 'A requested extraction run does not belong to this document and cannot be compared. Return to Results and select another run.'
+      : wantsRunDerivedTemplate && blockedFailedRun
+        ? 'A requested extraction run failed and cannot be compared. Return to Results and select another run.'
+        : null
+  const templateHistoryError =
+    wantsRunDerivedTemplate && historyKey && loadedCatalog?.key === historyKey && loadedCatalog.error
+      ? loadedCatalog.error
+      : null
+  // R18-2: Require successful matching page reads before deriving Template revisions from runs so a
+  // failed readValues call never falls back to baselineOption.schemaRevisionId (schemaRevisions[0]).
+  const templatePageReadError =
+    derivesTemplateFromRuns &&
+    matchingFetched &&
+    (matchingFetched.error || !matchingFetched.baselinePage || !matchingFetched.targetPage)
+      ? (matchingFetched.error ?? 'Could not load Extraction results to identify template revisions.')
+      : null
+  const templateRunReadError =
+    templateVerifyError ?? templateTerminalRunError ?? templateHistoryError ?? templatePageReadError
+
+  // R17-3: Also wait for pending out-of-window membership verification when deriving Template revisions
+  // from pinned runs so SchemaRevisionDiffView never mounts or emits a default pair before readHead settles.
+  const awaitingTemplateFamilies = Boolean(
+    (needsPendingRunMetadata && !matchingFetched) ||
+      (mode === 'template' &&
+        verifyingRequestedMembership &&
+        (!request?.fromRevisionId || !request?.toRevisionId)) ||
+      (mode === 'template' &&
+        historyKey &&
+        loadedCatalog?.key !== historyKey &&
+        (!request?.fromRevisionId ||
+          !request?.toRevisionId ||
+          !knownRevisionFamilyById.has(request.fromRevisionId) ||
+          !knownRevisionFamilyById.has(request.toRevisionId))),
+  )
+
+  const handledRefreshNonceRef = useRef(0)
+  const baselineFetchExtId = baselineOption?.extractionId ?? null
+  const baselineFetchSnap = baselineOption?.snapshotVersion
+  const baselineFetchFb = baselineOption?.feedbackVersion
+  const targetFetchExtId = targetOption?.extractionId ?? null
+  const targetFetchSnap = targetOption?.snapshotVersion
+  const targetFetchFb = targetOption?.feedbackVersion
+
   useEffect(() => {
-    if (!pageFetchKey || !baselineOption || !targetOption) return
+    if (!pageFetchKey || !baselineFetchExtId || !targetFetchExtId) return
     const controller = new AbortController()
-    const loadPage = async (opt: CompareTargetOption): Promise<DurablePage> => {
-      if (opt.snapshotVersion !== undefined && opt.feedbackVersion !== undefined) {
-        const cached = getCachedImmutableCut(opt.extractionId, opt.snapshotVersion, opt.feedbackVersion)
-        if (cached) return cached
+    // R2-17 & R3-11: Keep cache bypass active until fresh reads succeed cleanly; never commit the handled
+    // refresh nonce on rejection so a subsequent catalog refresh cannot restore stale cached pages.
+    const bypassCutCache = refreshNonce !== handledRefreshNonceRef.current
+    const loadPage = async (
+      extractionId: string,
+      snapshotVersion: number | undefined,
+      feedbackVersion: number | undefined,
+    ): Promise<DurablePage> => {
+      if (!bypassCutCache && snapshotVersion !== undefined && feedbackVersion !== undefined) {
+        const cached = getCachedImmutableCut(extractionId, snapshotVersion, feedbackVersion)
+        if (cached) {
+          if (cached.status === 'FAILED') throw new Error('Failed extraction runs cannot be compared.')
+          return cached
+        }
       }
       const page = await api.readValues(
-        opt.extractionId,
-        opt.snapshotVersion !== undefined
+        extractionId,
+        snapshotVersion !== undefined
           ? {
-              snapshotVersion: opt.snapshotVersion,
-              ...(opt.feedbackVersion !== undefined ? { feedbackVersion: opt.feedbackVersion } : {}),
+              snapshotVersion,
+              ...(feedbackVersion !== undefined ? { feedbackVersion } : {}),
             }
           : {},
         controller.signal,
       )
-      cacheImmutableCut(page)
+      if (page.status === 'FAILED') throw new Error('Failed extraction runs cannot be compared.')
+      if (page.snapshotVersion > 0) cacheImmutableCut(page)
       return page
     }
     const loadRev = async (schemaId: string | null | undefined, revId: string | null | undefined): Promise<SchemaRevision | null> => {
-      if (!schemaId || !revId) return null
+      if (!revId) return null
       const pre = preloadedRevisions?.get(revId)
       if (pre) return pre
+      if (!schemaId) return null
       const cached = getCachedSchemaRevision(projectContextId, schemaId, revId)
       if (cached) return cached
       const rev = await api.getSchemaRevision(projectContextId, schemaId, revId, controller.signal).catch(() => null)
@@ -506,21 +1058,97 @@ export default function ExtractionCompareView({
       return rev
     }
 
-    void Promise.all([loadPage(baselineOption), loadPage(targetOption)]).then(
+    void Promise.all([
+      loadPage(baselineFetchExtId, baselineFetchSnap, baselineFetchFb),
+      loadPage(targetFetchExtId, targetFetchSnap, targetFetchFb),
+    ]).then(
       async ([bPage, tPage]) => {
         if (controller.signal.aborted) return
-        const bRevId = bPage.schemaRevisionId
-        const tRevId = tPage.schemaRevisionId
-        const bSchemaId = bPage.schemaRevisions?.find((r) => r.schemaRevisionId === bRevId)?.extractionSchemaId ?? extractionSchemaId
-        const tSchemaId = tPage.schemaRevisions?.find((r) => r.schemaRevisionId === tRevId)?.extractionSchemaId ?? extractionSchemaId
-        const [bRev, tRev] = await Promise.all([loadRev(bSchemaId, bRevId), loadRev(tSchemaId, tRevId)])
+        const { allToFetch } = collectReferencedRevisionIds({
+          baselinePage: bPage,
+          targetPage: tPage,
+        })
+        const familyByRevId = new Map<string, string>()
+        for (const meta of [...(bPage.schemaRevisions ?? []), ...(tPage.schemaRevisions ?? [])]) {
+          if (meta.schemaRevisionId && meta.extractionSchemaId) {
+            familyByRevId.set(meta.schemaRevisionId, meta.extractionSchemaId)
+          }
+        }
+        const loadedRevs = await Promise.all(
+          allToFetch.map(async (revId) => {
+            const family = familyByRevId.get(revId) ?? extractionSchemaId
+            const rev = await loadRev(family, revId)
+            return rev ? ([rev.schemaRevisionId, rev] as const) : null
+          }),
+        )
+        const revisionsMap = new Map<string, SchemaRevision>()
+        for (const entry of loadedRevs) {
+          if (entry) revisionsMap.set(entry[0], entry[1])
+        }
+        // R26-6: When any producing or context Schema Revision is unavailable from the revision store,
+        // recover and validate matching immutable `selection.schemaTree` definitions from the relevant
+        // Extractions' History summaries (matching Batch Compare and locked decision 2).
+        const unresolvedRevIds = new Set(allToFetch.filter((revId) => !revisionsMap.has(revId)))
+        const fallbackTrees = new Map<string, SchemaDefinitionLike>()
+        let baselineContextSelectionId: string | null = bPage.selectionId ?? null
+        let targetContextSelectionId: string | null = tPage.selectionId ?? null
+        if (unresolvedRevIds.size > 0) {
+          const extIds = [...new Set([bPage.extractionId, tPage.extractionId])]
+          const summaries = await Promise.all(
+            extIds.map(async (extId) => [extId, await api.readHistorySummary(extId, controller.signal).catch(() => null)] as const),
+          )
+          const summaryByExt = new Map(summaries)
+          const recoverForPage = (page: DurablePage, isBaseline: boolean) => {
+            const summary = summaryByExt.get(page.extractionId)
+            if (!summary?.selections?.length) return
+            const matchingContextSelections: string[] = []
+            for (const rawSel of summary.selections) {
+              const sel = rawSel as { id?: unknown; schemaRevisionId?: unknown; schemaTree?: unknown }
+              if (typeof sel.id !== 'string' || !sel.id || typeof sel.schemaRevisionId !== 'string' || !sel.schemaRevisionId) continue
+              if (!unresolvedRevIds.has(sel.schemaRevisionId)) continue
+              const rawTree = sel.schemaTree
+              if (!rawTree || typeof rawTree !== 'object' || Array.isArray(rawTree)) continue
+              const treeObj = rawTree as Record<string, unknown>
+              const parsedTree = fallbackSchemaDefinitionDtoSchema.safeParse({
+                recordDescription: treeObj.recordDescription,
+                ...(treeObj.recordScope !== undefined ? { recordScope: treeObj.recordScope } : {}),
+                schemaNodes: treeObj.schemaNodes,
+              })
+              if (!parsedTree.success) continue
+              const matchesAnyValue = page.values.some(
+                (v) => v.selectionId === sel.id && v.schemaRevisionId === sel.schemaRevisionId,
+              )
+              const matchesPageContext =
+                page.schemaRevisionId === sel.schemaRevisionId &&
+                (!page.selectionId || page.selectionId === sel.id)
+              if (matchesAnyValue || matchesPageContext) {
+                fallbackTrees.set(sel.id, parsedTree.data)
+              }
+              if (matchesPageContext) matchingContextSelections.push(sel.id)
+            }
+            if (!page.selectionId && matchingContextSelections.length > 0) {
+              const recoveredContextSelId = matchingContextSelections[matchingContextSelections.length - 1]!
+              if (isBaseline) baselineContextSelectionId = recoveredContextSelId
+              else targetContextSelectionId = recoveredContextSelId
+            }
+          }
+          recoverForPage(bPage, true)
+          recoverForPage(tPage, false)
+        }
+        const bRev = revisionsMap.get(bPage.schemaRevisionId) ?? null
+        const tRev = revisionsMap.get(tPage.schemaRevisionId) ?? null
         if (!controller.signal.aborted) {
+          handledRefreshNonceRef.current = refreshNonce
           setFetchedPages({
             key: pageFetchKey,
             baselinePage: bPage,
             targetPage: tPage,
             baselineSchema: bRev,
             targetSchema: tRev,
+            revisionsById: revisionsMap,
+            fallbackSchemaTreesBySelectionId: fallbackTrees.size > 0 ? fallbackTrees : undefined,
+            baselineContextSelectionId,
+            targetContextSelectionId,
             error: null,
           })
         }
@@ -533,6 +1161,7 @@ export default function ExtractionCompareView({
             targetPage: null,
             baselineSchema: null,
             targetSchema: null,
+            revisionsById: new Map(),
             error: cause instanceof Error ? cause.message : 'Could not load Extraction results to compare.',
           })
         }
@@ -540,46 +1169,210 @@ export default function ExtractionCompareView({
     )
 
     return () => controller.abort()
-  }, [pageFetchKey, baselineOption, targetOption, projectContextId, extractionSchemaId, preloadedRevisions, api])
+  }, [
+    pageFetchKey,
+    refreshNonce,
+    baselineFetchExtId,
+    baselineFetchSnap,
+    baselineFetchFb,
+    targetFetchExtId,
+    targetFetchSnap,
+    targetFetchFb,
+    projectContextId,
+    extractionSchemaId,
+    preloadedRevisions,
+    api,
+  ])
 
   const activeFetched = pageFetchKey && fetchedPages?.key === pageFetchKey ? fetchedPages : null
   const baselinePage = (baselineOption && preloadedPages?.get(baselineOption.key)) ?? activeFetched?.baselinePage ?? null
   const targetPage = (targetOption && preloadedPages?.get(targetOption.key)) ?? activeFetched?.targetPage ?? null
+  // Retain fetched revisions and family metadata only when their key matches the currently selected pair + refreshNonce (R5-2).
+  const retainedFetched = matchingFetched
+  const mergedRevisionsById = useMemo(() => {
+    const map = new Map<string, SchemaRevision>()
+    if (preloadedRevisions) {
+      for (const [id, rev] of preloadedRevisions) map.set(id, rev)
+    }
+    if (retainedFetched?.revisionsById) {
+      for (const [id, rev] of retainedFetched.revisionsById) map.set(id, rev)
+    }
+    return map
+  }, [preloadedRevisions, retainedFetched])
+  const revisionFamilyById = knownRevisionFamilyById
   const baselineSchema =
-    (baselinePage && preloadedRevisions?.get(baselinePage.schemaRevisionId)) ?? activeFetched?.baselineSchema ?? null
+    (baselinePage && mergedRevisionsById.get(baselinePage.schemaRevisionId)) ??
+    retainedFetched?.baselineSchema ??
+    null
   const targetSchema =
-    (targetPage && preloadedRevisions?.get(targetPage.schemaRevisionId)) ?? activeFetched?.targetSchema ?? null
+    (targetPage && mergedRevisionsById.get(targetPage.schemaRevisionId)) ??
+    retainedFetched?.targetSchema ??
+    null
 
-  const loadingRuns = Boolean(historyKey && loadedCatalog?.key !== historyKey) || Boolean(pageFetchKey && !activeFetched)
-  const runsError = (historyKey && loadedCatalog?.key === historyKey ? loadedCatalog.error : null) ?? activeFetched?.error ?? null
+  const unpublishedSideError =
+    baselinePage && isUnpublishedComparePage(baselinePage, baselineOption?.strategy, baselineSchema)
+      ? 'Saved results are not available yet for the earlier run. Wait for its first snapshot or choose another run.'
+      : targetPage && isUnpublishedComparePage(targetPage, targetOption?.strategy, targetSchema)
+        ? 'Saved results are not available yet for the later run. Wait for its first snapshot or choose another run.'
+        : null
+
+  // R14-6 + R15-2: When comparing an out-of-window run (carrying `sourceRevisionId`) against an in-window run
+  // (whose history item only carries `sourceRevisionNumber`), fetch the in-window run's head to resolve
+  // its `sourceRevisionId` so mixed-window comparisons verify identical source generations directly and
+  // keep the comparison loading until that verification settles.
+  const baseSrcRevId =
+    baselineOption?.sourceRevisionId ??
+    (baselineOption && historyKey
+      ? (inWindowSourceRevIds.get(`${historyKey}::${baselineOption.extractionId}`) ?? undefined)
+      : undefined)
+  const targetSrcRevId =
+    targetOption?.sourceRevisionId ??
+    (targetOption && historyKey
+      ? (inWindowSourceRevIds.get(`${historyKey}::${targetOption.extractionId}`) ?? undefined)
+      : undefined)
+  const missingCrossWindowSourceExtId =
+    !preloadedPages &&
+    historyKey &&
+    baselineOption &&
+    targetOption &&
+    baselineOption.extractionId !== targetOption.extractionId
+      ? baseSrcRevId && !targetSrcRevId && !inWindowSourceRevIds.has(`${historyKey}::${targetOption.extractionId}`)
+        ? targetOption.extractionId
+        : targetSrcRevId && !baseSrcRevId && !inWindowSourceRevIds.has(`${historyKey}::${baselineOption.extractionId}`)
+          ? baselineOption.extractionId
+          : null
+      : null
+  useEffect(() => {
+    if (!historyKey || !missingCrossWindowSourceExtId) return
+    const controller = new AbortController()
+    void api
+      .readHead(missingCrossWindowSourceExtId, controller.signal)
+      .then((head) => {
+        if (controller.signal.aborted) return
+        const resolved =
+          typeof head?.sourceRevisionId === 'string' && head.sourceRevisionId.length > 0
+            ? head.sourceRevisionId
+            : null
+        setInWindowSourceRevIds((prev) => {
+          const next = new Map(prev)
+          next.set(`${historyKey}::${missingCrossWindowSourceExtId}`, resolved)
+          return next
+        })
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return
+        setInWindowSourceRevIds((prev) => {
+          const next = new Map(prev)
+          next.set(`${historyKey}::${missingCrossWindowSourceExtId}`, null)
+          return next
+        })
+      })
+    return () => controller.abort()
+  }, [historyKey, missingCrossWindowSourceExtId, api])
+
+  const loadingRuns =
+    Boolean(historyKey && loadedCatalog?.key !== historyKey) ||
+    verifyingRequestedMembership ||
+    Boolean(pageFetchKey && !activeFetched) ||
+    Boolean(missingCrossWindowSourceExtId)
+  const runsError =
+    (blockedVerifyError
+      ? `Could not verify the requested extraction run: ${blockedVerifyError}`
+      : null) ??
+    (blockedForeignRun
+      ? 'A requested extraction run does not belong to this document and cannot be compared. Select another run to compare.'
+      : null) ??
+    (blockedFailedRun
+      ? 'A requested extraction run failed and cannot be compared. Select another run to compare.'
+      : null) ??
+    (historyKey && loadedCatalog?.key === historyKey ? loadedCatalog.error : null) ??
+    activeFetched?.error ??
+    unpublishedSideError ??
+    null
 
   const strategy: 'ARTICLE' | 'CATALOG' =
     targetOption?.strategy ??
     baselineOption?.strategy ??
     (targetSchema?.recordScope === 'records' || baselineSchema?.recordScope === 'records' ? 'CATALOG' : 'ARTICLE')
 
-  const sameSourceGeneration =
-    baselineOption?.sourceRevisionNumber !== undefined &&
-    targetOption?.sourceRevisionNumber !== undefined
-      ? baselineOption.sourceRevisionNumber === targetOption.sourceRevisionNumber
-      : baselineOption?.currentSource !== undefined &&
-          targetOption?.currentSource !== undefined &&
-          baselineOption.currentSource !== targetOption.currentSource
-        ? false
-        : true
+  // R13-5 + R14-6: Compare verified `sourceRevisionId` directly first, then `sourceRevisionNumber`, and return `null`
+  // (unknown) when source generation metadata is genuinely unavailable rather than falsely claiming different sources.
+  const sameSourceGeneration: boolean | null =
+    baselineOption && targetOption && baselineOption.extractionId === targetOption.extractionId
+      ? true
+      : baseSrcRevId && targetSrcRevId
+        ? baseSrcRevId === targetSrcRevId
+        : baselineOption?.sourceRevisionNumber !== undefined &&
+            targetOption?.sourceRevisionNumber !== undefined
+          ? baselineOption.sourceRevisionNumber === targetOption.sourceRevisionNumber
+          : baselineOption?.sourceRevisionNumber !== undefined ||
+              targetOption?.sourceRevisionNumber !== undefined ||
+              baseSrcRevId !== undefined ||
+              targetSrcRevId !== undefined
+            ? null
+            : baselineOption?.currentSource === false || targetOption?.currentSource === false
+              ? null
+              : true
+
+  const fallbackSchemaTreesBySelectionId =
+    matchingFetched?.fallbackSchemaTreesBySelectionId ?? null
+  const baselineContextSelectionId =
+    matchingFetched?.baselineContextSelectionId ?? baselinePage?.selectionId ?? null
+  const targetContextSelectionId =
+    matchingFetched?.targetContextSelectionId ?? targetPage?.selectionId ?? null
 
   const diff = useMemo(() => {
-    if (!baselinePage || !targetPage) return null
+    if (!baselinePage || !targetPage || unpublishedSideError || missingCrossWindowSourceExtId) return null
     return diffExtractionResults({
       baselinePage,
       targetPage,
+      revisionsById: mergedRevisionsById,
+      fallbackSchemaTreesBySelectionId,
       baselineSchema,
       targetSchema,
+      baselineContextRevisionId: baselinePage.schemaRevisionId,
+      targetContextRevisionId: targetPage.schemaRevisionId,
+      baselineContextSelectionId,
+      targetContextSelectionId,
       strategy,
+      baselineStrategy: baselineOption?.strategy ?? null,
+      targetStrategy: targetOption?.strategy ?? null,
       basis,
       sameSourceGeneration,
     })
-  }, [baselinePage, targetPage, baselineSchema, targetSchema, strategy, basis, sameSourceGeneration])
+  }, [
+    baselinePage,
+    targetPage,
+    unpublishedSideError,
+    missingCrossWindowSourceExtId,
+    mergedRevisionsById,
+    fallbackSchemaTreesBySelectionId,
+    baselineSchema,
+    targetSchema,
+    baselineContextSelectionId,
+    targetContextSelectionId,
+    strategy,
+    baselineOption?.strategy,
+    targetOption?.strategy,
+    basis,
+    sameSourceGeneration,
+  ])
+
+  // R15-3: Explicit Refresh invalidates failed (`null`) mixed-window source lookups so transient errors
+  // recover on retry while retaining successfully resolved immutable `sourceRevisionId` entries.
+  const handleRefreshComparison = () => {
+    setInWindowSourceRevIds((prev) => {
+      let changed = false
+      const next = new Map<string, string | null>()
+      for (const [k, v] of prev) {
+        if (v !== null) next.set(k, v)
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+    setCatalogSyncNonce((n) => n + 1)
+    setRefreshNonce((n) => n + 1)
+  }
 
   const handleEvidence = (link: ReviewEvidenceLink, side: 'baseline' | 'target') => {
     if (!onSelectEvidence) return
@@ -602,23 +1395,36 @@ export default function ExtractionCompareView({
     if (!onCompareChange) return
     let nextCompare: DocumentCompareRoute | null = null
     if (mode === 'template') {
-      const fromRevisionId =
-        templatePair?.fromRevisionId ??
-        request?.fromRevisionId ??
-        baselineSchema?.schemaRevisionId ??
-        baselineOption?.schemaRevisionId ??
-        null
-      const toRevisionId =
-        templatePair?.toRevisionId ??
-        request?.toRevisionId ??
-        currentSchema?.schemaRevisionId ??
-        targetSchema?.schemaRevisionId ??
-        targetOption?.schemaRevisionId ??
-        null
+      if (awaitingTemplateFamilies || templateRunReadError) return
+      // R6-3: Always use the already resolved `templateFromRevisionId` / `templateToRevisionId` (which prefer
+      // `matchingFetched.*Page.schemaRevisionId` even when `getSchemaRevision` failed) instead of falling back
+      // to `baselineOption.schemaRevisionId` (the ascending first history revision).
+      const fromRevisionId = templateFromRevisionId
+      const toRevisionId = templateToRevisionId
       if (fromRevisionId && toRevisionId) {
-        nextCompare = { mode: 'template', fromRevisionId, toRevisionId }
+        const fromFamily = revisionFamilyById.get(fromRevisionId) ?? extractionSchemaId ?? undefined
+        const toFamily = revisionFamilyById.get(toRevisionId) ?? extractionSchemaId ?? undefined
+        // R3-9 & R6-9: Always serialize both known schema family IDs for every Template link (including same-family
+        // comparisons) so creating a newer template later never breaks saved comparison links.
+        nextCompare = {
+          mode: 'template',
+          fromRevisionId,
+          toRevisionId,
+          ...(fromFamily ? { fromSchemaId: fromFamily } : {}),
+          ...(toFamily ? { toSchemaId: toFamily } : {}),
+        }
       }
-    } else if (baselineOption && targetOption) {
+    } else if (!requestedFailedBlocked && baselineOption && targetOption && (!historyKey || loadedCatalog?.key === historyKey)) {
+      const baselineAwaitingFeedback =
+        baselineOption.snapshotVersion !== undefined &&
+        baselineOption.feedbackVersion === undefined &&
+        !baselinePage
+      const targetAwaitingFeedback =
+        targetOption.snapshotVersion !== undefined &&
+        targetOption.feedbackVersion === undefined &&
+        !targetPage
+      // R2-5: Never emit a bare live-run URL while a snapshot-only `:latest` option is still loading its feedbackVersion.
+      if (baselineAwaitingFeedback || targetAwaitingFeedback) return
       const baselineCut = cutForOption(baselineOption, baselinePage)
       const targetCut = cutForOption(targetOption, targetPage)
       nextCompare = {
@@ -627,6 +1433,7 @@ export default function ExtractionCompareView({
         targetExtractionId: targetOption.extractionId,
         ...(baselineCut ? { baselineCut } : {}),
         ...(targetCut ? { targetCut } : {}),
+        ...(basis === 'reviewed' ? { basis } : {}),
       }
     }
     if (!nextCompare) return
@@ -636,23 +1443,32 @@ export default function ExtractionCompareView({
     onCompareChange(nextCompare)
   }, [
     mode,
+    awaitingTemplateFamilies,
+    templateRunReadError,
+    basis,
+    requestedFailedBlocked,
+    historyKey,
+    loadedCatalog?.key,
     onCompareChange,
-    templatePair,
-    request?.fromRevisionId,
-    request?.toRevisionId,
-    baselineSchema?.schemaRevisionId,
-    targetSchema?.schemaRevisionId,
+    templateFromRevisionId,
+    templateToRevisionId,
+    revisionFamilyById,
+    extractionSchemaId,
     baselineOption,
     targetOption,
     baselinePage,
     targetPage,
-    currentSchema?.schemaRevisionId,
   ])
 
   const swapRuns = () => {
-    if (!baselineOption || !targetOption) return
+    if (requestedFailedBlocked || !baselineOption || !targetOption) return
+    setTemplatePair(null)
     setBaselineKeyState(targetOption.key)
     setTargetKeyState(baselineOption.key)
+    setPinnedRunRefs({
+      baseline: pinnedRefFromOption(targetOption),
+      target: pinnedRefFromOption(baselineOption),
+    })
   }
 
   const toggleRow = (key: string) => {
@@ -668,14 +1484,27 @@ export default function ExtractionCompareView({
 
   const summarySentence = useMemo(() => {
     if (!diff) return ''
-    const changedTotal = diff.stats.total - diff.stats.unchanged
+    if (diff.incompatibleStrategies) {
+      return `Values cannot be compared across incompatible strategies (${diff.incompatibleStrategies.baseline} vs ${diff.incompatibleStrategies.target}).`
+    }
+    const changedTotal = diff.stats.total - diff.stats.unchanged - diff.stats.unreadable
+    const incompleteCoverage = diff.stats.unreadable > 0
     const parts: string[] = [
       changedTotal === 0
-        ? 'No differences'
+        ? incompleteCoverage
+          ? diff.stats.definitionOnlyDiff > 0
+            ? 'No confirmed value differences (comparison incomplete). Producing template definitions differ.'
+            : 'No confirmed value differences (comparison incomplete).'
+          : diff.stats.definitionOnlyDiff > 0
+            ? 'No value differences. Producing template definitions differ.'
+            : 'No value differences.'
         : `${changedTotal} of ${diff.stats.total} field${diff.stats.total === 1 ? '' : 's'} changed`,
     ]
     if (diff.stats.newlyFound > 0) parts.push(`${diff.stats.newlyFound} newly found`)
     if (diff.stats.lost > 0) parts.push(`${diff.stats.lost} lost`)
+    if (incompleteCoverage) {
+      parts.push(`${diff.stats.unreadable} not read`)
+    }
     if (strategy === 'CATALOG') {
       parts.push(
         `${diff.stats.recordsMatched} matched record${diff.stats.recordsMatched === 1 ? '' : 's'}${
@@ -686,9 +1515,98 @@ export default function ExtractionCompareView({
     return parts.join(' · ')
   }, [diff, strategy])
 
+  // R24-8: Disambiguate revision labels whenever producing/compared revisions span multiple template
+  // families or share the same revision number across distinct revision IDs.
+  const formatDisambiguatedRevision = useCallback(
+    (
+      revId: string,
+      prefix: 'rev' | 'revision',
+      contextIds: readonly string[],
+    ): string => {
+      const uniqueIds = [...new Set(contextIds.filter(Boolean))]
+      const families = new Set<string>()
+      const revNumCounts = new Map<number, number>()
+      for (const id of uniqueIds) {
+        const rev = mergedRevisionsById.get(id)
+        if (!rev) continue
+        if (rev.extractionSchemaId) families.add(rev.extractionSchemaId)
+        revNumCounts.set(rev.revisionNumber, (revNumCounts.get(rev.revisionNumber) ?? 0) + 1)
+      }
+      const needsDisambiguation =
+        families.size > 1 || [...revNumCounts.values()].some((count) => count > 1)
+      const shortIds = new Map<string, string>()
+      if (needsDisambiguation) {
+        const prefixCounts = new Map<string, number>()
+        for (const id of uniqueIds) {
+          const p = id.slice(0, 8)
+          prefixCounts.set(p, (prefixCounts.get(p) ?? 0) + 1)
+        }
+        for (const id of uniqueIds) {
+          const p = id.slice(0, 8)
+          shortIds.set(
+            id,
+            (prefixCounts.get(p) ?? 0) <= 1 ? p : id.length <= 24 ? id : `${id.slice(0, 8)}…${id.slice(-4)}`,
+          )
+        }
+      }
+      const rev = mergedRevisionsById.get(revId)
+      if (!rev) return shortIds.get(revId) ?? revId.slice(0, 8)
+      return needsDisambiguation
+        ? `${prefix} ${rev.revisionNumber} (${shortIds.get(revId) ?? revId.slice(0, 8)})`
+        : `${prefix} ${rev.revisionNumber}`
+    },
+    [mergedRevisionsById],
+  )
+
+  // R24-8 + R25-7: Build ONE unified revision-label context across all producing, unresolved,
+  // snapshot context, and compared pair revisions so banners and template-change headings always
+  // disambiguate colliding revision numbers identically (even when a colliding revision only
+  // appears in an unchanged pair).
+  const allRevisionContextIds = useMemo(() => {
+    if (!diff) return [] as string[]
+    return [
+      ...new Set(
+        [
+          ...diff.producingRevisions.baseline,
+          ...diff.producingRevisions.target,
+          ...diff.unresolvedRevisionIds,
+          ...diff.revisionPairDiffs.flatMap((entry) => [entry.baselineRevisionId, entry.targetRevisionId]),
+          baselinePage?.schemaRevisionId ?? '',
+          targetPage?.schemaRevisionId ?? '',
+        ].filter(Boolean),
+      ),
+    ]
+  }, [diff, baselinePage?.schemaRevisionId, targetPage?.schemaRevisionId])
+
+  const provenanceBanner = useMemo(() => {
+    if (!diff) return null
+    const fmt = (ids: readonly string[]) =>
+      ids
+        .map((id) => formatDisambiguatedRevision(id, 'revision', allRevisionContextIds))
+        .join(', ')
+    const parts: string[] = []
+    if (diff.producingRevisions.baseline.length > 1) {
+      parts.push(`Earlier results contain multiple producing template revisions (${fmt(diff.producingRevisions.baseline)}).`)
+    }
+    if (diff.producingRevisions.target.length > 1) {
+      parts.push(`Later results contain multiple producing template revisions (${fmt(diff.producingRevisions.target)}).`)
+    }
+    if (diff.unresolvedRevisionIds.length > 0) {
+      // R27-8: Only call unresolved revisions "producing" when every unresolved ID actually produced
+      // values; empty-cut context revisions use neutral "template revision(s)" wording.
+      const producingSet = new Set([...diff.producingRevisions.baseline, ...diff.producingRevisions.target])
+      const allUnresolvedAreProducing = diff.unresolvedRevisionIds.every((id) => producingSet.has(id))
+      const revNoun = allUnresolvedAreProducing ? 'producing revision' : 'template revision'
+      parts.push(
+        `Template metadata could not be verified for ${diff.unresolvedRevisionIds.length} ${revNoun}${diff.unresolvedRevisionIds.length === 1 ? '' : 's'}.`,
+      )
+    }
+    return parts.length > 0 ? parts.join(' ') : null
+  }, [diff, allRevisionContextIds, formatDisambiguatedRevision])
+
   const filterOptions: Array<{ value: CompareFilter; label: string; count: number }> = diff
     ? [
-        { value: 'changed', label: 'Changed', count: diff.stats.total - diff.stats.unchanged },
+        { value: 'changed', label: 'Changed values', count: diff.stats.total - diff.stats.unchanged - diff.stats.unreadable },
         { value: 'all', label: 'All', count: diff.stats.total },
       ]
     : []
@@ -714,7 +1632,18 @@ export default function ExtractionCompareView({
   const visibleGroups = allGroups
     .map(({ group, rows }) => ({ group, rows: filterComparedRows(rows, filter) }))
     .filter((entry) => entry.rows.length > 0)
-  const templateChanges = diff?.schemaDiff && !diff.schemaDiff.sameDefinition ? diff.schemaDiff : null
+  // R7-6 + R24-8 + R25-7: Derive expandable document template details from authoritative `diff.revisionPairDiffs`
+  // using the same unified revision-label context as the provenance banner.
+  const templateChangeEntries = useMemo(() => {
+    if (!diff) return [] as Array<{ key: string; label: string; diff: ExtractionResultDiff['revisionPairDiffs'][number]['diff'] }>
+    const changedPairs = diff.revisionPairDiffs.filter((entry) => !entry.diff.sameDefinition)
+    return changedPairs.map((entry) => ({
+      key: `${entry.baselineRevisionId}::${entry.targetRevisionId}`,
+      label: `${formatDisambiguatedRevision(entry.baselineRevisionId, 'rev', allRevisionContextIds)} → ${formatDisambiguatedRevision(entry.targetRevisionId, 'rev', allRevisionContextIds)}`,
+      diff: entry.diff,
+    }))
+  }, [diff, allRevisionContextIds, formatDisambiguatedRevision])
+  const hasTemplateChanges = templateChangeEntries.length > 0
 
   const renderGroupHeading = (group: ComparedRecordGroup) =>
     (strategy === 'CATALOG' || group.alignment !== 'matched') && (
@@ -844,17 +1773,31 @@ export default function ExtractionCompareView({
     const unchangedItems = compareUnchangedItemCount(row)
     const reviewTarget =
       onReviewField && targetOption && row.target.valueId
-        ? {
-            extractionId: targetOption.extractionId,
-            valueId: row.target.valueId,
-            cut: cutForOption(targetOption, targetPage),
-          }
-        : onReviewField && baselineOption && row.baseline.valueId
-          ? {
-              extractionId: baselineOption.extractionId,
-              valueId: row.baseline.valueId,
-              cut: cutForOption(baselineOption, baselinePage),
+        ? (() => {
+            const cut = cutForOption(targetOption, targetPage)
+            return {
+              extractionId: targetOption.extractionId,
+              valueId: row.target.valueId,
+              cut,
+              minCut:
+                !cut && targetPage
+                  ? { snapshotVersion: targetPage.snapshotVersion, feedbackVersion: targetPage.feedbackVersion }
+                  : undefined,
             }
+          })()
+        : onReviewField && baselineOption && row.baseline.valueId
+          ? (() => {
+              const cut = cutForOption(baselineOption, baselinePage)
+              return {
+                extractionId: baselineOption.extractionId,
+                valueId: row.baseline.valueId,
+                cut,
+                minCut:
+                  !cut && baselinePage
+                    ? { snapshotVersion: baselinePage.snapshotVersion, feedbackVersion: baselinePage.feedbackVersion }
+                    : undefined,
+              }
+            })()
           : null
 
     const highlighted = expanded || focusFieldId === row.fieldId
@@ -886,49 +1829,70 @@ export default function ExtractionCompareView({
               {unchangedItems && <span>· {unchangedItems}</span>}
             </span>
 
-            {earlierShown && (
-              <span className="mt-1 flex items-baseline gap-1.5 rounded bg-danger-soft/35 px-1.5 py-0.5 text-secondary text-ink-muted [overflow-wrap:anywhere]">
-                <span aria-hidden="true" className="shrink-0 select-none font-mono text-compact text-danger">
-                  −
+            {/* R27-5: Dedicated neutral presentation for unreadable rows so valid earlier readings are
+                never hidden and unreadable later values are never styled as green insertions. */}
+            {row.status === 'unreadable' ? (
+              <span className="mt-1 block space-y-0.5 text-secondary text-ink-muted [overflow-wrap:anywhere]">
+                <span className="block">
+                  <span className="text-compact text-ink-faint">Earlier: </span>
+                  <span className={row.baseline.present ? 'text-ink' : 'text-ink-faint'}>
+                    {row.baseline.activeText}
+                  </span>
                 </span>
-                <span className="min-w-0 flex-1">
-                  <span className="sr-only">Earlier: </span>
-                  {compositeReading(row, 'baseline') ?? (
-                    <DiffRemovedText
-                      segments={row.status === 'changed' ? row.inlineSegments : null}
-                      fallback={row.baseline.activeText}
-                      strike={row.baseline.present}
-                    />
-                  )}
+                <span className="block">
+                  <span className="text-compact text-ink-faint">Later: </span>
+                  <span className={row.target.present ? 'text-ink' : 'text-ink-faint'}>
+                    {row.target.activeText}
+                  </span>
                 </span>
               </span>
-            )}
+            ) : (
+              <>
+                {earlierShown && (
+                  <span className="mt-1 flex items-baseline gap-1.5 rounded bg-danger-soft/35 px-1.5 py-0.5 text-secondary text-ink-muted [overflow-wrap:anywhere]">
+                    <span aria-hidden="true" className="shrink-0 select-none font-mono text-compact text-danger">
+                      −
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="sr-only">Earlier: </span>
+                      {compositeReading(row, 'baseline') ?? (
+                        <DiffRemovedText
+                          segments={row.status === 'changed' ? row.inlineSegments : null}
+                          fallback={row.baseline.activeText}
+                          strike={row.baseline.present}
+                        />
+                      )}
+                    </span>
+                  </span>
+                )}
 
-            {laterShown &&
-              (row.status === 'unchanged' ? (
-                <span className={`mt-0.5 block text-content [overflow-wrap:anywhere] ${laterReadingTone(row)}`}>
-                  {row.target.activeText}
-                </span>
-              ) : (
-                <span
-                  className={`flex items-baseline gap-1.5 rounded bg-green-soft/45 px-1.5 py-0.5 text-content [overflow-wrap:anywhere] ${
-                    earlierShown ? 'mt-0.5' : 'mt-1'
-                  } ${laterReadingTone(row)}`}
-                >
-                  <span aria-hidden="true" className="shrink-0 select-none font-mono text-compact text-green">
-                    +
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    {earlierShown && <span className="sr-only">Later: </span>}
-                    {row.status === 'changed' ? (
-                      compositeReading(row, 'target') ??
-                      <DiffInsertedText segments={row.inlineSegments} fallback={row.target.activeText} />
-                    ) : (
-                      row.target.activeText
-                    )}
-                  </span>
-                </span>
-              ))}
+                {laterShown &&
+                  (row.status === 'unchanged' ? (
+                    <span className={`mt-0.5 block text-content [overflow-wrap:anywhere] ${laterReadingTone(row)}`}>
+                      {row.target.activeText}
+                    </span>
+                  ) : (
+                    <span
+                      className={`flex items-baseline gap-1.5 rounded bg-green-soft/45 px-1.5 py-0.5 text-content [overflow-wrap:anywhere] ${
+                        earlierShown ? 'mt-0.5' : 'mt-1'
+                      } ${laterReadingTone(row)}`}
+                    >
+                      <span aria-hidden="true" className="shrink-0 select-none font-mono text-compact text-green">
+                        +
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        {earlierShown && <span className="sr-only">Later: </span>}
+                        {row.status === 'changed' ? (
+                          compositeReading(row, 'target') ??
+                          <DiffInsertedText segments={row.inlineSegments} fallback={row.target.activeText} />
+                        ) : (
+                          row.target.activeText
+                        )}
+                      </span>
+                    </span>
+                  ))}
+              </>
+            )}
           </button>
 
           {primarySource && onSelectEvidence && (
@@ -970,14 +1934,22 @@ export default function ExtractionCompareView({
               </p>
               {baselineLink && targetLink && (
                 <p className="m-0 text-ink-faint">
-                  {row.sameEvidenceAnchor ? 'Both runs cite the same passage.' : 'Runs cite different passages.'}
+                  {row.sameEvidenceAnchor === null
+                    ? 'Source passage match could not be verified.'
+                    : row.sameEvidenceAnchor
+                      ? 'Both runs cite the same passage.'
+                      : 'Runs cite different passages.'}
                 </p>
               )}
               {reviewTarget && onReviewField && (
                 <p className="m-0 pt-0.5">
                   <QuietAction
                     tone="accent"
-                    onClick={() => onReviewField(reviewTarget.extractionId, reviewTarget.valueId, reviewTarget.cut)}
+                    onClick={() =>
+                      reviewTarget.minCut
+                        ? onReviewField(reviewTarget.extractionId, reviewTarget.valueId, reviewTarget.cut, reviewTarget.minCut)
+                        : onReviewField(reviewTarget.extractionId, reviewTarget.valueId, reviewTarget.cut)
+                    }
                   >
                     Review in Results
                   </QuietAction>
@@ -1207,41 +2179,110 @@ export default function ExtractionCompareView({
 
       {mode === 'template' ? (
         <div className="min-h-0 flex-1">
-          <SchemaRevisionDiffView
-            embedded
-            layout={layout}
-            projectContextId={projectContextId}
-            extractionSchemaId={extractionSchemaId}
-            revisions={revisionSummaries}
-            initialFromRevisionId={request?.fromRevisionId ?? baselineSchema?.schemaRevisionId ?? baselineOption?.schemaRevisionId}
-            initialToRevisionId={request?.toRevisionId ?? currentSchema?.schemaRevisionId ?? targetSchema?.schemaRevisionId ?? targetOption?.schemaRevisionId}
-            currentRevision={currentSchema}
-            preloadedRevisions={preloadedRevisions}
-            loadRevision={
-              extractionSchemaId
-                ? (revId, signal) => api.getSchemaRevision(projectContextId, extractionSchemaId, revId, signal)
-                : undefined
-            }
-            onRevisionsChange={(fromRevisionId, toRevisionId) =>
-              setTemplatePair((current) =>
-                current && current.fromRevisionId === fromRevisionId && current.toRevisionId === toRevisionId
-                  ? current
-                  : { fromRevisionId, toRevisionId },
-              )
-            }
-          />
+          {awaitingTemplateFamilies ? (
+            <div className="px-5 py-8">
+              <Spinner label="Loading template revisions…" />
+            </div>
+          ) : templateRunReadError ? (
+            <div className="flex flex-wrap items-center gap-2 px-5 py-8">
+              <p role="alert" className="m-0 text-compact text-danger [overflow-wrap:anywhere]">
+                {templateRunReadError}
+              </p>
+              {!preloadedPages && !templateTerminalRunError && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  aria-label="Retry loading template revisions"
+                  onClick={
+                    templateVerifyError
+                      ? () => {
+                          setVerifiedOutOfWindow((prev) => {
+                            const next = new Map(prev)
+                            for (const [k, v] of next) {
+                              if (v.status === 'error') next.delete(k)
+                            }
+                            return next
+                          })
+                        }
+                      : handleRefreshComparison
+                  }
+                >
+                  Retry
+                </Button>
+              )}
+              {templateTerminalRunError && (
+                <Button size="sm" variant="secondary" onClick={() => setMode('runs')}>
+                  Back to Results
+                </Button>
+              )}
+            </div>
+          ) : (
+            <SchemaRevisionDiffView
+              embedded
+              layout={layout}
+              projectContextId={projectContextId}
+              extractionSchemaId={extractionSchemaId}
+              revisions={revisionSummaries}
+              initialFromRevisionId={templateFromRevisionId ?? undefined}
+              initialToRevisionId={templateToRevisionId ?? undefined}
+              currentRevision={currentSchema}
+              preloadedRevisions={mergedRevisionsById}
+              loadRevision={(revId, signal) => {
+                const family = revisionFamilyById.get(revId) ?? extractionSchemaId
+                if (!family) return Promise.reject(new Error('Schema family unavailable.'))
+                return api.getSchemaRevision(projectContextId, family, revId, signal)
+              }}
+              onRevisionsChange={(fromRevisionId, toRevisionId) =>
+                setTemplatePair((current) =>
+                  current && current.fromRevisionId === fromRevisionId && current.toRevisionId === toRevisionId
+                    ? current
+                    : { fromRevisionId, toRevisionId },
+                )
+              }
+            />
+          )}
         </div>
       ) : (
         <div className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto overscroll-contain">
           <div className={layout === 'wide' ? 'mx-auto max-w-5xl px-8 py-7' : 'px-5 py-5'}>
             {targets.length > 1 && (
               <EarlierLaterPicker
-                earlier={baselineOption?.key ?? ''}
-                later={targetOption?.key ?? ''}
+                earlier={baselineStillBlocked ? '' : (resolvedBaselineOption?.key ?? '')}
+                later={targetStillBlocked ? '' : (resolvedTargetOption?.key ?? '')}
                 options={targets.map((opt) => ({ value: opt.key, label: opt.label }))}
-                onEarlier={setBaselineKeyState}
-                onLater={setTargetKeyState}
-                onSwap={swapRuns}
+                onEarlier={(key) => {
+                  const chosen = targets.find((opt) => opt.key === key)
+                  if (chosen) {
+                    setTemplatePair(null)
+                    // R14-1: Pin the currently resolved opposite side if it was initially inferred so changing
+                    // one picker never silently alters the other picker on hosts without a URL route callback.
+                    const keepTarget = !targetStillBlocked ? resolvedTargetOption : null
+                    setPinnedRunRefs((prev) => ({
+                      baseline: pinnedRefFromOption(chosen),
+                      target: prev.target ?? (keepTarget ? pinnedRefFromOption(keepTarget) : undefined),
+                    }))
+                    if (!targetKeyState && keepTarget) setTargetKeyState(keepTarget.key)
+                  }
+                  setBaselineKeyState(key)
+                }}
+                onLater={(key) => {
+                  const chosen = targets.find((opt) => opt.key === key)
+                  if (chosen) {
+                    setTemplatePair(null)
+                    const keepBaseline = !baselineStillBlocked ? resolvedBaselineOption : null
+                    setPinnedRunRefs((prev) => ({
+                      baseline: prev.baseline ?? (keepBaseline ? pinnedRefFromOption(keepBaseline) : undefined),
+                      target: pinnedRefFromOption(chosen),
+                    }))
+                    if (!baselineKeyState && keepBaseline) setBaselineKeyState(keepBaseline.key)
+                  }
+                  setTargetKeyState(key)
+                }}
+                onSwap={() => {
+                  if (requestedFailedBlocked) return
+                  swapRuns()
+                }}
+                swapDisabled={requestedFailedBlocked || !baselineOption || !targetOption}
                 swapLabel="Swap earlier and later runs"
               />
             )}
@@ -1249,7 +2290,7 @@ export default function ExtractionCompareView({
             {diff && (
               <p className="mt-5 mb-0 text-secondary leading-relaxed text-ink-muted [overflow-wrap:anywhere]">
                 {summarySentence}
-                {templateChanges && (
+                {hasTemplateChanges && (
                   <>
                     {' · '}
                     <QuietAction
@@ -1274,14 +2315,41 @@ export default function ExtractionCompareView({
                     >
                       Open in Results
                     </QuietAction>
+                    {cutForOption(targetOption, targetPage) !== undefined && (
+                      <>
+                        {' · '}
+                        <QuietAction
+                          onClick={() => onOpenTarget(targetOption.extractionId)}
+                        >
+                          Review current value
+                        </QuietAction>
+                      </>
+                    )}
                   </>
                 )}
               </p>
             )}
 
-            {templateExpanded && templateChanges && (
-              <div className="mt-4 border-l border-line pl-4">
-                <SchemaRevisionDiffBody diff={templateChanges} filter="changed" compact />
+            {provenanceBanner && (
+              <div
+                role="status"
+                aria-label="Producing template revisions"
+                className="mt-3 rounded-control border border-stale/40 bg-stale-soft/35 px-3 py-2 text-compact text-stale-ink [overflow-wrap:anywhere]"
+              >
+                {provenanceBanner}
+              </div>
+            )}
+
+            {templateExpanded && hasTemplateChanges && (
+              <div className="mt-4 space-y-3 border-l border-line pl-4">
+                {templateChangeEntries.map((entry) => (
+                  <div key={entry.key}>
+                    {entry.label && (
+                      <p className="mb-1 text-overline font-semibold text-ink-faint">{entry.label}</p>
+                    )}
+                    <SchemaRevisionDiffBody diff={entry.diff} filter="changed" compact />
+                  </div>
+                ))}
               </div>
             )}
 
@@ -1303,11 +2371,27 @@ export default function ExtractionCompareView({
                     onChange={setFilter}
                     options={filterOptions}
                   />
+                  {!preloadedPages && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      aria-label="Refresh comparison"
+                      onClick={handleRefreshComparison}
+                    >
+                      Refresh
+                    </Button>
+                  )}
                   <Button
                     ref={exportTriggerRef}
                     size="sm"
                     variant="secondary"
                     aria-label="Export comparison"
+                    disabled={Boolean(diff.incompatibleStrategies)}
+                    title={
+                      diff.incompatibleStrategies
+                        ? 'Incompatible Article and Catalog runs cannot be exported as a value comparison.'
+                        : undefined
+                    }
                     onClick={() => setExportOpen(true)}
                   >
                     <DownloadGlyph />
@@ -1324,9 +2408,40 @@ export default function ExtractionCompareView({
                 </div>
               )}
               {runsError && (
-                <p role="alert" className="m-0 text-compact text-danger [overflow-wrap:anywhere]">
-                  {runsError}
-                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p role="alert" className="m-0 text-compact text-danger [overflow-wrap:anywhere]">
+                    {runsError}
+                  </p>
+                  {blockedVerifyError && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        setVerifiedOutOfWindow((prev) => {
+                          const next = new Map(prev)
+                          for (const [k, v] of next) {
+                            if (v.status === 'error') next.delete(k)
+                          }
+                          return next
+                        })
+                      }}
+                    >
+                      Retry
+                    </Button>
+                  )}
+                  {/* R16-4: Expose explicit Refresh on transient readValues, readDocumentHistory, and unpublished-snapshot errors
+                      so recovery remains directly available without losing pinned selections or cache-bypass behavior. */}
+                  {!preloadedPages && !blockedVerifyError && !blockedForeignRun && !blockedFailedRun && !diff && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      aria-label="Refresh comparison"
+                      onClick={handleRefreshComparison}
+                    >
+                      Refresh
+                    </Button>
+                  )}
+                </div>
               )}
               {!loadingRuns && !runsError && targets.length < 2 && !diff && (
                 <QuietNote title="Need two runs or snapshots to compare">
@@ -1339,8 +2454,16 @@ export default function ExtractionCompareView({
                     layout === 'wide' ? renderWideTableGroup(group, rows) : renderRailGroup(group, rows),
                   )}
                   {visibleGroups.length === 0 && (
-                    <QuietNote title="No matching fields">
-                      Switch to All to see unchanged fields across both runs.
+                    <QuietNote
+                      title={
+                        diff.stats.unreadable > 0
+                          ? 'No confirmed value changes (comparison incomplete)'
+                          : 'No matching fields'
+                      }
+                    >
+                      {diff.stats.unreadable > 0
+                        ? `${diff.stats.unreadable} field${diff.stats.unreadable === 1 ? '' : 's'} could not be read in both runs. Switch to All to inspect all fields.`
+                        : 'Switch to All to see unchanged fields across both runs.'}
                     </QuietNote>
                   )}
                 </>
@@ -1364,6 +2487,20 @@ export default function ExtractionCompareView({
           onDismiss={() => setExportOpen(false)}
           onExport={async (format: CompareExportFormat, scope: CompareExportScope) => {
             const rowsToExport = scope === 'filtered' ? visibleGroups : allGroups.filter((entry) => entry.rows.length > 0)
+            const earlierCut = baselineOption && baselinePage
+              ? {
+                  extractionId: baselineOption.extractionId,
+                  snapshotVersion: baselinePage.snapshotVersion,
+                  feedbackVersion: baselinePage.feedbackVersion,
+                }
+              : null
+            const laterCut = targetOption && targetPage
+              ? {
+                  extractionId: targetOption.extractionId,
+                  snapshotVersion: targetPage.snapshotVersion,
+                  feedbackVersion: targetPage.feedbackVersion,
+                }
+              : null
             await api.exportCompare({
               diff,
               rows: rowsToExport,
@@ -1372,6 +2509,9 @@ export default function ExtractionCompareView({
               laterLabel: targetOption?.label ?? 'Later run',
               scopeLabel: scope === 'filtered' ? `Filtered (${filter})` : 'All fields',
               format,
+              baselineCut: earlierCut,
+              targetCut: laterCut,
+              revisionsById: mergedRevisionsById,
             })
           }}
         />

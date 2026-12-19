@@ -8,6 +8,10 @@ export type SelectionRequest = {
   navigate: boolean
   seq: number
   extractionId: string
+  /** Optional cut target: `null` requires the unpinned live run; `{ snapshotVersion, feedbackVersion }` requires that pinned historical cut. */
+  cut?: { snapshotVersion: number; feedbackVersion: number } | null
+  /** Optional minimum snapshot/feedback version floor when `cut === null` (live run) so a cached stale live page cannot consume the selection early. */
+  minCut?: { snapshotVersion: number; feedbackVersion: number } | null
   linkedKeys?: readonly string[]
   occurrenceId?: string
   anchorId?: string
@@ -45,7 +49,13 @@ export function createSelectionChannel() {
       navigate: boolean,
       extractionId: string,
       linkedKeys?: readonly string[],
-      occurrence?: { occurrenceId?: string; anchorId?: string; textSpans?: string },
+      occurrence?: {
+        occurrenceId?: string
+        anchorId?: string
+        textSpans?: string
+        cut?: { snapshotVersion: number; feedbackVersion: number } | null
+        minCut?: { snapshotVersion: number; feedbackVersion: number } | null
+      },
     ) {
       seq += 1
       set({

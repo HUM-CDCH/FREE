@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest'
 import { StrictMode, useState } from 'react'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DurablePage } from 'extraction/durable-types'
 import type { SchemaNode } from 'extraction/schema'
@@ -30,7 +30,14 @@ afterEach(() => {
 
 type SavedValue = DurablePage['values'][number]
 
-function makeValue(fieldId: string, name: string, modelValue: unknown, processing: 'saved' | 'absent' = 'saved'): SavedValue {
+function makeValue(
+  fieldId: string,
+  name: string,
+  modelValue: unknown,
+  processingOrOverrides: 'saved' | 'absent' | Partial<SavedValue> = 'saved',
+): SavedValue {
+  const overrides = typeof processingOrOverrides === 'string' ? { processing: processingOrOverrides } : processingOrOverrides
+  const processing = overrides.processing ?? 'saved'
   return {
     id: `v-${fieldId}`,
     recordId: 'rec-0',
@@ -48,10 +55,14 @@ function makeValue(fieldId: string, name: string, modelValue: unknown, processin
     correction: null,
     historicalCorrection: null,
     correctionCompatibility: 'compatible',
+    ...overrides,
   } as unknown as SavedValue
 }
 
 function makePage(extractionId: string, schemaRevisionId: string, values: SavedValue[]): DurablePage {
+  const alignedValues = values.map((value) =>
+    value.schemaRevisionId === 'rev' ? { ...value, schemaRevisionId } : value,
+  )
   return {
     extractionId,
     snapshotVersion: 1,
@@ -59,9 +70,9 @@ function makePage(extractionId: string, schemaRevisionId: string, values: SavedV
     finalization: null,
     review: null,
     status: 'COMPLETED',
-    reviewCounts: { required: values.length, toCheck: values.length, approved: 0, edited: 0, rejected: 0 },
-    values,
-    total: values.length,
+    reviewCounts: { required: alignedValues.length, toCheck: alignedValues.length, approved: 0, edited: 0, rejected: 0 },
+    values: alignedValues,
+    total: alignedValues.length,
     next: null,
     coverage: null,
     schemaRevisionId,
@@ -136,6 +147,7 @@ function BatchCompareView({
       baselinePages: preloadedPages ?? new Map(), targetPages: preloadedPages ?? new Map(),
       baselineSchema: preloadedRevisions?.get(baseline.schemaRevisionId) ?? null,
       targetSchema: preloadedRevisions?.get(target.schemaRevisionId) ?? null,
+      revisionsById: preloadedRevisions ?? null,
     })
     return { model: comparison('model'), reviewed: comparison('reviewed') }
   } : undefined
@@ -296,7 +308,11 @@ describe('BatchCompareView', () => {
     fireEvent.click(screen.getByRole('button', { name: /All \(2\)/ }))
     expect(screen.getByText('Letter 1839.pdf')).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'Compare ↗' }))
-    expect(onCompareDocument).toHaveBeenCalledWith('doc-1', 'b-1-doc-1', 'b-2-doc-1')
+    expect(onCompareDocument).toHaveBeenCalledWith('doc-1', 'b-1-doc-1', 'b-2-doc-1', {
+      baselineCut: { snapshotVersion: 1, feedbackVersion: 0 },
+      targetCut: { snapshotVersion: 1, feedbackVersion: 0 },
+      basis: 'model',
+    })
   })
 
   it('settles the fallback once, exposes row failures and checks heads before reusing immutable cuts', async () => {
@@ -874,5 +890,854 @@ describe('Batch Compare single barrier', () => {
     expect(coordinator.isCurrent(ready)).toBe(false)
     unsubscribe()
     coordinator.close()
+  })
+
+  it('surfaces mixed producing revisions on same-admission batches and forwards reviewed basis and cuts on Compare ↗', async () => {
+    const rev1: SchemaRevision = {
+      ...schema3,
+      schemaRevisionId: 'rev-1',
+      revisionNumber: 1,
+      schemaNodes: [
+        { id: 'f-title', name: 'title', type: 'string' },
+        { id: 'f-year', name: 'year', type: 'string', description: 'Raw year' },
+      ],
+    }
+    const rev2: SchemaRevision = {
+      ...rev1,
+      schemaRevisionId: 'rev-2',
+      revisionNumber: 2,
+      schemaNodes: [
+        { id: 'f-title', name: 'title', type: 'string' },
+        { id: 'f-year', name: 'year', type: 'string', description: 'Normalized 4-digit year' },
+      ],
+    }
+    const b1 = makeBatch('b-1', 'rev-1', 1, '2026-12-01T10:00:00Z', ['doc-1'])
+    const b2 = makeBatch('b-2', 'rev-1', 1, '2026-12-05T10:00:00Z', ['doc-1'])
+
+    const pages = new Map<string, DurablePage>([
+      [
+        'b-1-doc-1',
+        {
+          ...makePage('b-1-doc-1', 'rev-1', [
+            makeValue('f-title', 'title', 'Catalogo', { schemaRevisionId: 'rev-1' }),
+            makeValue('f-year', 'year', '1901', { schemaRevisionId: 'rev-1' }),
+          ]),
+          snapshotVersion: 2,
+          feedbackVersion: 1,
+        },
+      ],
+      [
+        'b-2-doc-1',
+        {
+          ...makePage('b-2-doc-1', 'rev-2', [
+            makeValue('f-title', 'title', 'Catalogo', { schemaRevisionId: 'rev-1' }),
+            makeValue('f-year', 'year', '1901', { schemaRevisionId: 'rev-2' }),
+          ]),
+          snapshotVersion: 3,
+          feedbackVersion: 4,
+        },
+      ],
+    ])
+    const onCompareDocument = vi.fn()
+
+    render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[b1, b2]}
+        initialBaselineId="b-1"
+        initialTargetId="b-2"
+        documentName={() => 'Catalogo 1901.pdf'}
+        onBack={() => {}}
+        onCompareDocument={onCompareDocument}
+        preloadedPages={pages}
+        preloadedRevisions={new Map([['rev-1', rev1], ['rev-2', rev2]])}
+      />,
+    )
+
+    expect(await screen.findByText(/No value differences\. Producing template definitions differ\./)).toBeVisible()
+    expect(screen.getByText(/Later batch admitted at rev 1; results produced by rev 1, rev 2\./)).toBeVisible()
+    // R6-7: Even though both admission pins match (rev 1 vs rev 1), producing revisions differ (rev 1 -> rev 2),
+    // so Template changes action is offered and empty Changed filter qualifies as "No value differences".
+    expect(screen.getByRole('button', { name: 'See template changes' })).toBeVisible()
+    expect(screen.getByText('No value differences in compared documents')).toBeVisible()
+
+    fireEvent.click(screen.getByRole('button', { name: 'With your edits' }))
+    fireEvent.click(screen.getByRole('button', { name: /All \(1\)/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Compare ↗' }))
+    expect(onCompareDocument).toHaveBeenCalledWith('doc-1', 'b-1-doc-1', 'b-2-doc-1', {
+      baselineCut: { snapshotVersion: 2, feedbackVersion: 1 },
+      targetCut: { snapshotVersion: 3, feedbackVersion: 4 },
+      basis: 'reviewed',
+    })
+  })
+
+  it('derives batch template changes and column badges from producing revisions instead of admission pins (R6-7)', async () => {
+    // Earlier batch admitted under rev-1 adopts rev-2; later batch admitted under rev-2 also produces under rev-2.
+    const rev1: SchemaRevision = {
+      ...schema3,
+      schemaRevisionId: 'rev-1',
+      revisionNumber: 1,
+      schemaNodes: [{ id: 'f-yr', name: 'year', type: 'string' }],
+    }
+    const rev2: SchemaRevision = {
+      ...rev1,
+      schemaRevisionId: 'rev-2',
+      revisionNumber: 2,
+      schemaNodes: [{ id: 'f-yr', name: 'pub_year', type: 'string' }],
+    }
+    const b1 = makeBatch('b-1', 'rev-1', 1, '2026-12-01T10:00:00Z', ['doc-1'])
+    const b2 = makeBatch('b-2', 'rev-2', 2, '2026-12-05T10:00:00Z', ['doc-1'])
+    const pages = new Map<string, DurablePage>([
+      ['b-1-doc-1', makePage('b-1-doc-1', 'rev-2', [makeValue('f-yr', 'pub_year', '1900', { schemaRevisionId: 'rev-2', node: rev2.schemaNodes[0]! })])],
+      ['b-2-doc-1', makePage('b-2-doc-1', 'rev-2', [makeValue('f-yr', 'pub_year', '1901', { schemaRevisionId: 'rev-2', node: rev2.schemaNodes[0]! })])],
+    ])
+    render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[b1, b2]}
+        initialBaselineId="b-1"
+        initialTargetId="b-2"
+        documentName={() => 'Doc.pdf'}
+        onBack={() => {}}
+        onCompareDocument={() => {}}
+        preloadedPages={pages}
+        preloadedRevisions={new Map([['rev-1', rev1], ['rev-2', rev2]])}
+      />,
+    )
+    expect(await screen.findByText('1901')).toBeVisible()
+    // Producing definitions are identical (both rev-2), so admission rename must NOT show "See template changes" or "· edited"!
+    expect(screen.queryByRole('button', { name: 'See template changes' })).not.toBeInTheDocument()
+    expect(screen.queryByText(/· edited/)).not.toBeInTheDocument()
+  })
+
+  it('scopes column badges to each column’s own producing pairs (R7-3), ignores pure reorder in empty state (R7-4), and shows producing field labels on unreadable cells (R7-5)', async () => {
+    // R7-3: R2 renames title -> heading AND edits year instructions; resumed extraction retains title@R1 and produces year@R2.
+    const rev1: SchemaRevision = {
+      ...schema3,
+      schemaRevisionId: 'r7-1',
+      revisionNumber: 1,
+      schemaNodes: [
+        { id: 'f-title', name: 'title', type: 'string' },
+        { id: 'f-year', name: 'year', type: 'string', description: 'Raw' },
+      ],
+    }
+    const rev2: SchemaRevision = {
+      ...rev1,
+      schemaRevisionId: 'r7-2',
+      revisionNumber: 2,
+      schemaNodes: [
+        { id: 'f-title', name: 'heading', type: 'string' },
+        { id: 'f-year', name: 'year', type: 'string', description: 'Normalized 4-digit' },
+      ],
+    }
+    const b1 = makeBatch('r7-b1', 'r7-1', 1, '2026-12-01T10:00:00Z', ['doc-1'])
+    const b2 = makeBatch('r7-b2', 'r7-2', 2, '2026-12-05T10:00:00Z', ['doc-1'])
+    const pages = new Map<string, DurablePage>([
+      [
+        'r7-b1-doc-1',
+        makePage('r7-b1-doc-1', 'r7-1', [
+          makeValue('f-title', 'title', 'Catalogo', { schemaRevisionId: 'r7-1', node: rev1.schemaNodes[0]! }),
+          makeValue('f-year', 'year', '1901', { schemaRevisionId: 'r7-1', node: rev1.schemaNodes[1]! }),
+        ]),
+      ],
+      [
+        'r7-b2-doc-1',
+        makePage('r7-b2-doc-1', 'r7-2', [
+          makeValue('f-title', 'title', 'Catalogo', { schemaRevisionId: 'r7-1', node: rev1.schemaNodes[0]! }),
+          makeValue('f-year', 'year', '1902', { schemaRevisionId: 'r7-2', node: rev2.schemaNodes[1]! }),
+        ]),
+      ],
+    ])
+    const { unmount } = render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[b1, b2]}
+        initialBaselineId="r7-b1"
+        initialTargetId="r7-b2"
+        documentName={() => 'Doc.pdf'}
+        onBack={() => {}}
+        onCompareDocument={() => {}}
+        preloadedPages={pages}
+        preloadedRevisions={new Map([['r7-1', rev1], ['r7-2', rev2]])}
+      />,
+    )
+    expect(await screen.findByText('1902')).toBeVisible()
+    // Title column (R1 -> R1) must NOT inherit an `· edited` badge from Year's R1 -> R2 pair!
+    const titleHeader = screen.getByRole('columnheader', { name: /title/i })
+    const yearHeader = screen.getByRole('columnheader', { name: /year/i })
+    expect(titleHeader).not.toHaveTextContent(/edited/i)
+    expect(yearHeader).toHaveTextContent(/edited/i)
+    unmount()
+
+    // R7-4: Pure sibling reorder with identical values must NOT say "Producing template definitions differ" in empty Changed state!
+    const reord1: SchemaRevision = {
+      ...rev1,
+      schemaRevisionId: 'r7-ord-1',
+      schemaNodes: [
+        { id: 'f-a', name: 'alpha', type: 'string' },
+        { id: 'f-b', name: 'beta', type: 'string' },
+      ],
+    }
+    const reord2: SchemaRevision = {
+      ...rev2,
+      schemaRevisionId: 'r7-ord-2',
+      schemaNodes: [
+        { id: 'f-b', name: 'beta', type: 'string' },
+        { id: 'f-a', name: 'alpha', type: 'string' },
+      ],
+    }
+    const rb1 = makeBatch('r7-rb1', 'r7-ord-1', 1, '2026-12-01T10:00:00Z', ['doc-1'])
+    const rb2 = makeBatch('r7-rb2', 'r7-ord-2', 2, '2026-12-05T10:00:00Z', ['doc-1'])
+    const { unmount: unmountReord } = render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[rb1, rb2]}
+        initialBaselineId="r7-rb1"
+        initialTargetId="r7-rb2"
+        documentName={() => 'Doc.pdf'}
+        onBack={() => {}}
+        onCompareDocument={() => {}}
+        preloadedPages={
+          new Map([
+            [
+              'r7-rb1-doc-1',
+              makePage('r7-rb1-doc-1', 'r7-ord-1', [
+                makeValue('f-a', 'alpha', 'A', { schemaRevisionId: 'r7-ord-1', node: reord1.schemaNodes[0]! }),
+                makeValue('f-b', 'beta', 'B', { schemaRevisionId: 'r7-ord-1', node: reord1.schemaNodes[1]! }),
+              ]),
+            ],
+            [
+              'r7-rb2-doc-1',
+              makePage('r7-rb2-doc-1', 'r7-ord-2', [
+                makeValue('f-b', 'beta', 'B', { schemaRevisionId: 'r7-ord-2', node: reord2.schemaNodes[0]! }),
+                makeValue('f-a', 'alpha', 'A', { schemaRevisionId: 'r7-ord-2', node: reord2.schemaNodes[1]! }),
+              ]),
+            ],
+          ])
+        }
+        preloadedRevisions={new Map([['r7-ord-1', reord1], ['r7-ord-2', reord2]])}
+      />,
+    )
+    expect(await screen.findByText('No value differences in compared documents')).toBeVisible()
+    expect(screen.queryByText(/Producing template definitions differ/)).not.toBeInTheDocument()
+    unmountReord()
+
+    // R7-5: Unreadable batch cell still displays its producing field label (`Field: title`) when column is `heading`
+    const unprocPages = new Map<string, DurablePage>([
+      [
+        'r7-b1-doc-1',
+        makePage('r7-b1-doc-1', 'r7-1', [
+          makeValue('f-title', 'title', 'Catalogo', { schemaRevisionId: 'r7-1', node: rev1.schemaNodes[0]! }),
+        ]),
+      ],
+      [
+        'r7-b2-doc-1',
+        makePage('r7-b2-doc-1', 'r7-2', [
+          {
+            ...makeValue('f-title', 'heading', null, { schemaRevisionId: 'r7-2', node: rev2.schemaNodes[0]! }),
+            processing: 'unprocessed',
+          },
+        ]),
+      ],
+    ])
+    render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[b1, b2]}
+        initialBaselineId="r7-b1"
+        initialTargetId="r7-b2"
+        documentName={() => 'Doc.pdf'}
+        onBack={() => {}}
+        onCompareDocument={() => {}}
+        preloadedPages={unprocPages}
+        preloadedRevisions={new Map([['r7-1', rev1], ['r7-2', rev2]])}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /All \(1\)/ }))
+    expect(await screen.findByText('Not read')).toBeVisible()
+    expect(screen.getByText('Field: title')).toBeVisible()
+  })
+
+  it('discloses incomplete unreadable coverage in Batch summary and default empty state (R9-5)', async () => {
+    const catRev: SchemaRevision = {
+      schemaRevisionId: 'r9-5-bcat',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 1,
+      origin: 'researcher-edit',
+      createdAt: '2026-12-01T10:00:00Z',
+      stabilisedAt: null,
+      recordDescription: 'Records.',
+      recordScope: 'records',
+      schemaNodes: [{ id: 'f-yr', name: 'year', type: 'string' }],
+    }
+    const cb1: BatchExtraction = { ...makeBatch('r95-b1', 'r9-5-bcat', 1, '2026-12-01T10:00:00Z', ['doc-1']), strategy: 'CATALOG' }
+    const cb2: BatchExtraction = { ...makeBatch('r95-b2', 'r9-5-bcat', 1, '2026-12-05T10:00:00Z', ['doc-1']), strategy: 'CATALOG' }
+    render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[cb1, cb2]}
+        initialBaselineId="r95-b1"
+        initialTargetId="r95-b2"
+        documentName={() => 'Catalog.pdf'}
+        onBack={() => {}}
+        onCompareDocument={() => {}}
+        preloadedPages={
+          new Map<string, DurablePage>([
+            [
+              'r95-b1-doc-1',
+              makePage('r95-b1-doc-1', 'r9-5-bcat', [
+                makeValue('f-yr', 'year', '1900', { id: 'b1', recordId: 'r1', path: ['records', 0, 'year'], schemaRevisionId: 'r9-5-bcat', node: catRev.schemaNodes[0]! }),
+                makeValue('f-yr', 'year', '1901', { id: 'b2', recordId: 'r2', path: ['records', 1, 'year'], schemaRevisionId: 'r9-5-bcat', node: catRev.schemaNodes[0]! }),
+              ]),
+            ],
+            [
+              'r95-b2-doc-1',
+              makePage('r95-b2-doc-1', 'r9-5-bcat', [
+                makeValue('f-yr', 'year', '1900', { id: 't1', recordId: 'r1', path: ['records', 0, 'year'], schemaRevisionId: 'r9-5-bcat', node: catRev.schemaNodes[0]! }),
+                {
+                  ...makeValue('f-yr', 'year', null, { id: 't2', recordId: 'r2', path: ['records', 1, 'year'], schemaRevisionId: 'r9-5-bcat', node: catRev.schemaNodes[0]! }),
+                  processing: 'unprocessed',
+                },
+              ]),
+            ],
+          ])
+        }
+        preloadedRevisions={new Map([['r9-5-bcat', catRev]])}
+      />,
+    )
+    expect(await screen.findByText('No confirmed value differences (comparison incomplete)')).toBeVisible()
+    expect(screen.getByText(/1 unreadable cell \(1 doc\)/)).toBeVisible()
+    expect(screen.getByText(/1 unreadable cell across 1 document/)).toBeVisible()
+    // R11-4: Switching to All shows exact partial unread count (`1 of 2 records not read`) instead of generic `Not read`
+    fireEvent.click(screen.getByRole('button', { name: /All \(1\)/ }))
+    expect(await screen.findByText('1 of 2 records not read')).toBeVisible()
+  })
+
+  it('discloses unread records inside a changed Catalog cell in both grid and summary (R10-4)', async () => {
+    const catRev: SchemaRevision = {
+      schemaRevisionId: 'r10-4-bcat',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 1,
+      origin: 'researcher-edit',
+      createdAt: '2026-12-01T10:00:00Z',
+      stabilisedAt: null,
+      recordDescription: 'Records.',
+      recordScope: 'records',
+      schemaNodes: [{ id: 'f-yr', name: 'year', type: 'string' }],
+    }
+    const cb1: BatchExtraction = { ...makeBatch('r104-b1', 'r10-4-bcat', 1, '2026-12-01T10:00:00Z', ['doc-1']), strategy: 'CATALOG' }
+    const cb2: BatchExtraction = { ...makeBatch('r104-b2', 'r10-4-bcat', 1, '2026-12-05T10:00:00Z', ['doc-1']), strategy: 'CATALOG' }
+    render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[cb1, cb2]}
+        initialBaselineId="r104-b1"
+        initialTargetId="r104-b2"
+        documentName={() => 'Catalog.pdf'}
+        onBack={() => {}}
+        onCompareDocument={() => {}}
+        preloadedPages={
+          new Map<string, DurablePage>([
+            [
+              'r104-b1-doc-1',
+              makePage('r104-b1-doc-1', 'r10-4-bcat', [
+                makeValue('f-yr', 'year', '1900', { id: 'b1', recordId: 'r1', path: ['records', 0, 'year'], schemaRevisionId: 'r10-4-bcat', node: catRev.schemaNodes[0]! }),
+                makeValue('f-yr', 'year', '1901', { id: 'b2', recordId: 'r2', path: ['records', 1, 'year'], schemaRevisionId: 'r10-4-bcat', node: catRev.schemaNodes[0]! }),
+              ]),
+            ],
+            [
+              'r104-b2-doc-1',
+              makePage('r104-b2-doc-1', 'r10-4-bcat', [
+                makeValue('f-yr', 'year', '1905', { id: 't1', recordId: 'r1', path: ['records', 0, 'year'], schemaRevisionId: 'r10-4-bcat', node: catRev.schemaNodes[0]! }),
+                {
+                  ...makeValue('f-yr', 'year', null, { id: 't2', recordId: 'r2', path: ['records', 1, 'year'], schemaRevisionId: 'r10-4-bcat', node: catRev.schemaNodes[0]! }),
+                  processing: 'unprocessed',
+                },
+              ]),
+            ],
+          ])
+        }
+        preloadedRevisions={new Map([['r10-4-bcat', catRev]])}
+      />,
+    )
+    expect(await screen.findByText(/1 of 2 records changed · 1 not read/)).toBeVisible()
+    expect(screen.getByText(/1 unreadable cell \(1 doc\)/)).toBeVisible()
+  })
+
+  it('discloses unavailable provenance for legacy projections (R20-6) and labels singleton revision pairs (R20-7)', async () => {
+    const r206R1: SchemaRevision = {
+      schemaRevisionId: 'r206-r1',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 1,
+      origin: 'researcher-edit',
+      createdAt: '2026-12-01T10:00:00Z',
+      stabilisedAt: null,
+      recordDescription: 'Old description.',
+      recordScope: 'records',
+      schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }],
+    }
+    const r206R2: SchemaRevision = {
+      ...r206R1,
+      schemaRevisionId: 'r206-r2',
+      revisionNumber: 2,
+      recordDescription: 'Updated description.',
+    }
+    const b1: BatchExtraction = { ...makeBatch('r206-b1', 'r206-r1', 1, '2026-12-01T10:00:00Z', ['doc-1']), strategy: 'CATALOG' }
+    const b2: BatchExtraction = { ...makeBatch('r206-b2', 'r206-r1', 1, '2026-12-05T10:00:00Z', ['doc-1']), strategy: 'CATALOG' }
+
+    // R20-7: Both batches admitted at r1, later empty Catalog adopted r2 (recordDescription change) ->
+    // expanding template changes must display the singleton `rev 1 → rev 2` label.
+    const view1 = render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[b1, b2]}
+        initialBaselineId="r206-b1"
+        initialTargetId="r206-b2"
+        documentName={() => 'Catalog.pdf'}
+        onBack={() => {}}
+        onCompareDocument={() => {}}
+        preloadedPages={
+          new Map<string, DurablePage>([
+            [
+              'r206-b1-doc-1',
+              makePage('r206-b1-doc-1', 'r206-r1', [
+                makeValue('f-title', 'title', 'Catalogo', { id: 'v1', recordId: 'r1', path: ['records', 0, 'title'], schemaRevisionId: 'r206-r1', node: r206R1.schemaNodes[0]! }),
+              ]),
+            ],
+            ['r206-b2-doc-1', makePage('r206-b2-doc-1', 'r206-r2', [])],
+          ])
+        }
+        preloadedRevisions={new Map([['r206-r1', r206R1], ['r206-r2', r206R2]])}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: 'See template changes' }))
+    expect(await screen.findByText('rev 1 → rev 2')).toBeVisible()
+    view1.unmount()
+
+    // R20-6: Legacy pre-PR2 server projection omitting producingRevisions / unresolvedRevisionIds
+    // must render a persistent unavailable-metadata provenance notice.
+    vi.spyOn(batchExtractionsApi, 'compareBatchExtractions').mockResolvedValue({
+      model: {
+        baselineBatchExtractionId: b1.batchExtractionId,
+        targetBatchExtractionId: b2.batchExtractionId,
+        basis: 'model',
+        baselineSchema: r206R1,
+        targetSchema: r206R1,
+        columns: [{ fieldId: 'f-title', name: 'title', displayName: 'Title', document: false }],
+        rows: [
+          {
+            sourceDocumentId: 'doc-1',
+            name: 'Catalog.pdf',
+            alignment: 'shared',
+            baselineSnapshotVersion: 1,
+            baselineFeedbackVersion: 0,
+            targetSnapshotVersion: 1,
+            targetFeedbackVersion: 0,
+            cells: {
+              'f-title': {
+                fieldId: 'f-title',
+                status: 'unchanged',
+                baselineSummary: 'Catalogo',
+                targetSummary: 'Catalogo',
+                changedRecords: 0,
+                totalRecords: 1,
+                compositeEntries: null,
+              },
+            },
+            changedCount: 0,
+            missingBaseline: 0,
+            missingTarget: 0,
+            recordsBaseline: 1,
+            recordsTarget: 1,
+          },
+        ],
+        stats: {
+          sharedDocs: 1,
+          unavailableDocs: 0,
+          onlyBaselineDocs: 0,
+          onlyTargetDocs: 0,
+          changedDocs: 0,
+          changedValues: 0,
+          missingBaseline: 0,
+          missingTarget: 0,
+          recordsBaseline: 1,
+          recordsTarget: 1,
+        },
+      },
+      reviewed: {
+        baselineBatchExtractionId: b1.batchExtractionId,
+        targetBatchExtractionId: b2.batchExtractionId,
+        basis: 'reviewed',
+        baselineSchema: r206R1,
+        targetSchema: r206R1,
+        columns: [{ fieldId: 'f-title', name: 'title', displayName: 'Title', document: false }],
+        rows: [
+          {
+            sourceDocumentId: 'doc-1',
+            name: 'Catalog.pdf',
+            alignment: 'shared',
+            baselineSnapshotVersion: 1,
+            baselineFeedbackVersion: 0,
+            targetSnapshotVersion: 1,
+            targetFeedbackVersion: 0,
+            cells: {
+              'f-title': {
+                fieldId: 'f-title',
+                status: 'unchanged',
+                baselineSummary: 'Catalogo',
+                targetSummary: 'Catalogo',
+                changedRecords: 0,
+                totalRecords: 1,
+                compositeEntries: null,
+              },
+            },
+            changedCount: 0,
+            missingBaseline: 0,
+            missingTarget: 0,
+            recordsBaseline: 1,
+            recordsTarget: 1,
+          },
+        ],
+        stats: {
+          sharedDocs: 1,
+          unavailableDocs: 0,
+          onlyBaselineDocs: 0,
+          onlyTargetDocs: 0,
+          changedDocs: 0,
+          changedValues: 0,
+          missingBaseline: 0,
+          missingTarget: 0,
+          recordsBaseline: 1,
+          recordsTarget: 1,
+        },
+      },
+    } as never)
+    render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[b1, b2]}
+        initialBaselineId="r206-b1"
+        initialTargetId="r206-b2"
+        documentName={() => 'Catalog.pdf'}
+        onBack={() => {}}
+        onCompareDocument={() => {}}
+      />,
+    )
+    expect(
+      await screen.findByText(/Producing template revision metadata is unavailable/i),
+    ).toBeVisible()
+  })
+
+  it('retains template change badges for renamed Article scalars with document/source-filename valueSource (R23-3)', async () => {
+    const r233R1: SchemaRevision = {
+      schemaRevisionId: 'r233-ui-r1',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 1,
+      origin: 'researcher-edit',
+      createdAt: '2026-12-01T10:00:00Z',
+      stabilisedAt: null,
+      recordDescription: 'Pamphlet.',
+      recordScope: 'document',
+      schemaNodes: [{ id: 'f-src', name: 'source_label', type: 'string', valueSource: 'source-filename' }],
+    }
+    const r233R2: SchemaRevision = {
+      ...r233R1,
+      schemaRevisionId: 'r233-ui-r2',
+      revisionNumber: 2,
+      schemaNodes: [{ id: 'f-src', name: 'source_title', type: 'string', valueSource: 'source-filename' }],
+    }
+    const b1 = makeBatch('r233-ui-b1', 'r233-ui-r1', 1, '2026-12-01T10:00:00Z', ['doc-1'])
+    const b2 = makeBatch('r233-ui-b2', 'r233-ui-r2', 2, '2026-12-02T10:00:00Z', ['doc-1'])
+    render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[b1, b2]}
+        initialBaselineId="r233-ui-b1"
+        initialTargetId="r233-ui-b2"
+        documentName={() => 'Doc.pdf'}
+        onBack={() => {}}
+        onCompareDocument={() => {}}
+        preloadedPages={
+          new Map<string, DurablePage>([
+            [
+              'r233-ui-b1-doc-1',
+              makePage('r233-ui-b1-doc-1', 'r233-ui-r1', [
+                makeValue('f-src', 'source_label', 'Doc.pdf', { schemaRevisionId: 'r233-ui-r1', node: r233R1.schemaNodes[0]! }),
+              ]),
+            ],
+            [
+              'r233-ui-b2-doc-1',
+              makePage('r233-ui-b2-doc-1', 'r233-ui-r2', [
+                makeValue('f-src', 'source_title', 'Doc.pdf', { schemaRevisionId: 'r233-ui-r2', node: r233R2.schemaNodes[0]! }),
+              ]),
+            ],
+          ])
+        }
+        preloadedRevisions={new Map([['r233-ui-r1', r233R1], ['r233-ui-r2', r233R2]])}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /All \(1\)/ }))
+    const header = await screen.findByRole('columnheader', { name: /source title/i })
+    expect(within(header).getByText(/edited/i)).toBeVisible()
+  })
+
+  it('disambiguates cross-template revision labels in batch provenance banner and template changes (R24-8)', async () => {
+    const revA1: SchemaRevision = {
+      schemaRevisionId: 'rev-a-1111',
+      extractionSchemaId: 'schema-a',
+      revisionNumber: 1,
+      origin: 'researcher-edit',
+      createdAt: '2026-12-01T10:00:00Z',
+      stabilisedAt: null,
+      recordDescription: 'Pamphlet.',
+      recordScope: 'document',
+      schemaNodes: [{ id: 'f-title', name: 'title', type: 'string' }],
+    }
+    const revB1: SchemaRevision = {
+      ...revA1,
+      schemaRevisionId: 'rev-b-2222',
+      extractionSchemaId: 'schema-b',
+      revisionNumber: 1,
+      schemaNodes: [{ id: 'f-title', name: 'heading', type: 'string' }],
+    }
+    const b1: BatchExtraction = {
+      ...makeBatch('r248-b1', 'rev-a-1111', 1, '2026-12-01T10:00:00Z', ['doc-1']),
+      extractionSchemaId: 'schema-a',
+    }
+    const b2: BatchExtraction = {
+      ...makeBatch('r248-b2', 'rev-a-1111', 1, '2026-12-02T10:00:00Z', ['doc-1']),
+      extractionSchemaId: 'schema-a',
+    }
+    render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[b1, b2]}
+        initialBaselineId="r248-b1"
+        initialTargetId="r248-b2"
+        documentName={() => 'Doc.pdf'}
+        onBack={() => {}}
+        onCompareDocument={() => {}}
+        preloadedPages={
+          new Map<string, DurablePage>([
+            [
+              'r248-b1-doc-1',
+              makePage('r248-b1-doc-1', 'rev-a-1111', [
+                makeValue('f-title', 'title', 'Same', { schemaRevisionId: 'rev-a-1111', node: revA1.schemaNodes[0]! }),
+              ]),
+            ],
+            [
+              'r248-b2-doc-1',
+              makePage('r248-b2-doc-1', 'rev-b-2222', [
+                makeValue('f-title', 'heading', 'Same', { schemaRevisionId: 'rev-b-2222', node: revB1.schemaNodes[0]! }),
+              ]),
+            ],
+          ])
+        }
+        preloadedRevisions={new Map([['rev-a-1111', revA1], ['rev-b-2222', revB1]])}
+      />,
+    )
+    const banner = await screen.findByText(/Later batch admitted at rev 1 \(rev-a-11\); results produced by rev 1 \(rev-b-22\)\./)
+    expect(banner).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /Template changes/i }))
+    expect(await screen.findByText('rev 1 (rev-a-11) → rev 1 (rev-b-22)')).toBeVisible()
+    cleanup()
+
+    // R25-7: Even when colliding rev 1 (template A) is unchanged on both sides and only template B
+    // rev 1 -> rev 2 changed, Batch template-change heading disambiguates using the unified context.
+    const revB2: SchemaRevision = {
+      ...revB1,
+      schemaRevisionId: 'rev-b-3333',
+      revisionNumber: 2,
+      schemaNodes: [
+        { id: 'f-title', name: 'title', type: 'string' },
+        { id: 'f-year', name: 'publication_year', type: 'string' },
+      ],
+    }
+    const revB1WithYear: SchemaRevision = {
+      ...revB1,
+      schemaNodes: [
+        { id: 'f-title', name: 'title', type: 'string' },
+        { id: 'f-year', name: 'year', type: 'string' },
+      ],
+    }
+    const b257A: BatchExtraction = { ...b1, batchExtractionId: 'r257-b1', members: b1.members.map((m) => ({ ...m, extractionId: 'r257-b1-doc-1' })) }
+    const b257B: BatchExtraction = { ...b2, batchExtractionId: 'r257-b2', members: b2.members.map((m) => ({ ...m, extractionId: 'r257-b2-doc-1' })) }
+    render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[b257A, b257B]}
+        initialBaselineId="r257-b1"
+        initialTargetId="r257-b2"
+        documentName={() => 'Doc.pdf'}
+        onBack={() => {}}
+        onCompareDocument={() => {}}
+        preloadedPages={
+          new Map<string, DurablePage>([
+            [
+              'r257-b1-doc-1',
+              makePage('r257-b1-doc-1', 'rev-b-2222', [
+                makeValue('f-title', 'title', 'Same', { schemaRevisionId: 'rev-a-1111', node: revA1.schemaNodes[0]! }),
+                makeValue('f-year', 'year', '1901', { schemaRevisionId: 'rev-b-2222', node: revB1WithYear.schemaNodes[1]! }),
+              ]),
+            ],
+            [
+              'r257-b2-doc-1',
+              makePage('r257-b2-doc-1', 'rev-b-3333', [
+                makeValue('f-title', 'title', 'Same', { schemaRevisionId: 'rev-a-1111', node: revA1.schemaNodes[0]! }),
+                makeValue('f-year', 'publication_year', '1901', { schemaRevisionId: 'rev-b-3333', node: revB2.schemaNodes[1]! }),
+              ]),
+            ],
+          ])
+        }
+        preloadedRevisions={new Map([['rev-a-1111', revA1], ['rev-b-2222', revB1WithYear], ['rev-b-3333', revB2]])}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /Template changes/i }))
+    expect(await screen.findByText('rev 1 (rev-b-22) → rev 2 (rev-b-33)')).toBeVisible()
+    cleanup()
+
+    // R25-6: Selecting an ARTICLE batch and a CATALOG batch disables Export in BatchCompareView.
+    const artBatch: BatchExtraction = { ...b1, batchExtractionId: 'r256-art', strategy: 'ARTICLE', members: b1.members.map((m) => ({ ...m, extractionId: 'r256-art-doc-1' })) }
+    const catBatch: BatchExtraction = { ...b2, batchExtractionId: 'r256-cat', strategy: 'CATALOG', members: b2.members.map((m) => ({ ...m, extractionId: 'r256-cat-doc-1' })) }
+    render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[artBatch, catBatch]}
+        initialBaselineId="r256-art"
+        initialTargetId="r256-cat"
+        documentName={() => 'Doc.pdf'}
+        onBack={() => {}}
+        onCompareDocument={() => {}}
+        preloadedPages={
+          new Map<string, DurablePage>([
+            ['r256-art-doc-1', makePage('r256-art-doc-1', 'rev-a-1111', [makeValue('f-title', 'title', 'A', { schemaRevisionId: 'rev-a-1111', node: revA1.schemaNodes[0]! })])],
+            ['r256-cat-doc-1', makePage('r256-cat-doc-1', 'rev-a-1111', [makeValue('f-title', 'title', 'A', { recordId: 'r1', path: ['records', 0, 'title'], schemaRevisionId: 'rev-a-1111', node: revA1.schemaNodes[0]! })])],
+          ])
+        }
+        preloadedRevisions={new Map([['rev-a-1111', revA1]])}
+      />,
+    )
+    await screen.findByText(/Cannot compare Article and Catalog batches/i)
+    expect(screen.getByRole('button', { name: 'Export comparison' })).toBeDisabled()
+    cleanup()
+
+    // R26-5 + R26-7:
+    // 1) A bridged missing-value pair on doc-1 must NOT suppress a genuine template addition badge
+    //    on doc-2 regardless of document order (column header retains `new` badge).
+    // 2) An unchanged cell using locked immutable-revision fallback (`same-definition`,
+    //    `hasUnknownRelation: false`, `unresolvedMetadata: true`) must NOT say "Template relation unavailable".
+    const r265R1: SchemaRevision = {
+      schemaRevisionId: 'r265-r1',
+      extractionSchemaId: 'schema-1',
+      revisionNumber: 1,
+      origin: 'researcher-edit',
+      createdAt: '2026-12-01T10:00:00Z',
+      stabilisedAt: null,
+      recordDescription: 'Records.',
+      recordScope: 'records',
+      schemaNodes: [{ id: 'A', name: 'headline', type: 'string' }],
+    }
+    const r265R2: SchemaRevision = {
+      ...r265R1,
+      schemaRevisionId: 'r265-r2',
+      revisionNumber: 2,
+      schemaNodes: [{ id: 'A', name: 'title', type: 'string' }],
+    }
+    const r265R3: SchemaRevision = {
+      ...r265R1,
+      schemaRevisionId: 'r265-r3',
+      revisionNumber: 3,
+      schemaNodes: [{ id: 'C', name: 'title', type: 'string' }],
+    }
+    const r265B1: BatchExtraction = { ...makeBatch('r265-b1', 'r265-r1', 1, '2026-12-01T10:00:00Z', ['doc-a', 'doc-b']), strategy: 'CATALOG' }
+    const r265B2: BatchExtraction = { ...makeBatch('r265-b2', 'r265-r3', 3, '2026-12-02T10:00:00Z', ['doc-a', 'doc-b']), strategy: 'CATALOG' }
+    render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[r265B1, r265B2]}
+        initialBaselineId="r265-b1"
+        initialTargetId="r265-b2"
+        documentName={(id) => (id === 'doc-a' ? 'A.pdf' : 'B.pdf')}
+        onBack={() => {}}
+        onCompareDocument={() => {}}
+        preloadedPages={
+          new Map<string, DurablePage>([
+            // doc-a: empty baseline at r1, target has r2 + r3 (bridged missing-value for r1->r3!)
+            ['r265-b1-doc-a', makePage('r265-b1-doc-a', 'r265-r1', [])],
+            [
+              'r265-b2-doc-a',
+              makePage('r265-b2-doc-a', 'r265-r3', [
+                makeValue('A', 'title', 'Bridge', { id: 'a1', recordId: 'r1', path: ['records', 0, 'title'], schemaRevisionId: 'r265-r2', node: r265R2.schemaNodes[0]! }),
+                makeValue('C', 'title', 'BridgedVal', { id: 'a2', recordId: 'r2', path: ['records', 1, 'title'], schemaRevisionId: 'r265-r3', node: r265R3.schemaNodes[0]! }),
+              ]),
+            ],
+            // doc-b: empty baseline at r1, target ONLY has r3 (no r2 bridge -> genuine addition!)
+            ['r265-b1-doc-b', makePage('r265-b1-doc-b', 'r265-r1', [])],
+            [
+              'r265-b2-doc-b',
+              makePage('r265-b2-doc-b', 'r265-r3', [
+                makeValue('C', 'title', 'AddedVal', { id: 'b1', recordId: 'r1', path: ['records', 0, 'title'], schemaRevisionId: 'r265-r3', node: r265R3.schemaNodes[0]! }),
+              ]),
+            ],
+          ])
+        }
+        preloadedRevisions={new Map([['r265-r1', r265R1], ['r265-r2', r265R2], ['r265-r3', r265R3]])}
+      />,
+    )
+    const titleHeader = await screen.findByRole('columnheader', { name: /title/i })
+    expect(within(titleHeader).getByText(/new|edited/i)).toBeVisible()
+    cleanup()
+
+    // R26-7: Unchanged cell with locked fallback same-definition + unresolvedMetadata: true -> "Metadata unverified", NOT "Template relation unavailable".
+    const r267Node = { id: 'f-au', name: 'author', type: 'string' as const }
+    const r267B1 = makeBatch('r267-b1', 'r267-missing', 1, '2026-12-01T10:00:00Z', ['doc-1'])
+    const r267B2 = makeBatch('r267-b2', 'r267-missing', 1, '2026-12-02T10:00:00Z', ['doc-1'])
+    render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[r267B1, r267B2]}
+        initialBaselineId="r267-b1"
+        initialTargetId="r267-b2"
+        documentName={() => 'Doc.pdf'}
+        onBack={() => {}}
+        onCompareDocument={() => {}}
+        preloadedPages={
+          new Map<string, DurablePage>([
+            ['r267-b1-doc-1', makePage('r267-b1-doc-1', 'r267-missing', [makeValue('f-au', 'author', 'Ada', { schemaRevisionId: 'r267-missing', node: r267Node })])],
+            ['r267-b2-doc-1', makePage('r267-b2-doc-1', 'r267-missing', [makeValue('f-au', 'author', 'Ada', { schemaRevisionId: 'r267-missing', node: r267Node })])],
+          ])
+        }
+        preloadedRevisions={new Map()}
+      />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /All \(1\)/ }))
+    expect(await screen.findByText('Metadata unverified')).toBeVisible()
+    expect(screen.queryByText('Template relation unavailable')).not.toBeInTheDocument()
+    cleanup()
+
+    // R27-8: Completed empty Catalog batch cuts with unresolved context revision must NOT claim "producing template revision".
+    const r278B1: BatchExtraction = { ...makeBatch('r278-b1', 'r278-missing', 1, '2026-12-01T10:00:00Z', ['doc-1']), strategy: 'CATALOG' }
+    const r278B2: BatchExtraction = { ...makeBatch('r278-b2', 'r278-missing', 1, '2026-12-02T10:00:00Z', ['doc-1']), strategy: 'CATALOG' }
+    render(
+      <BatchCompareView
+        projectContextId="proj-1"
+        batches={[r278B1, r278B2]}
+        initialBaselineId="r278-b1"
+        initialTargetId="r278-b2"
+        documentName={() => 'Catalog.pdf'}
+        onBack={() => {}}
+        onCompareDocument={() => {}}
+        preloadedPages={
+          new Map<string, DurablePage>([
+            ['r278-b1-doc-1', makePage('r278-b1-doc-1', 'r278-missing', [])],
+            ['r278-b2-doc-1', makePage('r278-b2-doc-1', 'r278-missing', [])],
+          ])
+        }
+        preloadedRevisions={new Map()}
+      />,
+    )
+    const batchNotice = await screen.findByRole('status', { name: 'Batch producing revisions' })
+    expect(batchNotice.textContent).toContain('1 template revision could not be verified.')
+    expect(batchNotice.textContent).not.toContain('producing template revision')
   })
 })

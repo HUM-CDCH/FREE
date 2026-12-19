@@ -284,12 +284,15 @@ export default function AppFrame({
           targetExtractionId: route.compare.targetExtractionId,
           baselineCut: route.compare.baselineCut,
           targetCut: route.compare.targetCut,
+          basis: route.compare.basis,
         }
       }
       return {
         mode: 'template' as const,
         fromRevisionId: route.compare.fromRevisionId,
         toRevisionId: route.compare.toRevisionId,
+        ...(route.compare.fromSchemaId ? { fromSchemaId: route.compare.fromSchemaId } : {}),
+        ...(route.compare.toSchemaId ? { toSchemaId: route.compare.toSchemaId } : {}),
       }
     },
     [route],

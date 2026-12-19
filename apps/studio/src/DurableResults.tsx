@@ -21,6 +21,8 @@ import ReviewFocus from './ReviewFocus'
 import ReviewList from './ReviewList'
 import ResultsHeader from './ResultsHeader'
 import ResultsMenu, { type MenuItem } from './ResultsMenu'
+import { isProducingValue } from '../shared/extractionResultDiff'
+import { diffSchemaRevisions, type SchemaRevisionDiff } from '../shared/schemaChanges'
 import { ResultSchemaNotice } from './ResultSchemaNotice'
 import { quietRevision, resultSchemaLabel, type CurrentResultSchema } from './resultSchema'
 import { useSchemaRevisionDiff } from './useSchemaRevisionDiff'
@@ -492,7 +494,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
    *  `key` is the proposal's own. */
   proposed?:{key:number;extractionId:string;snapshotVersion?:number;changes:ReadonlyMap<string,ProposedChange>}|null;
   /** Reports the exact snapshot and read-only state currently displayed in Results (including local History cuts). */
-  onDisplayedCut?:(displayed:{extractionId:string;snapshotVersion:number;feedbackVersion:number;readOnly:boolean;historical?:boolean}|null)=>void;
+  onDisplayedCut?:(displayed:{extractionId:string;snapshotVersion:number;feedbackVersion:number;readOnly:boolean;historical?:boolean;pinnedCut?:boolean}|null)=>void;
 }) {
   const api=useDurableApi()
   const isTransientReadError=api.isTransientReadError??transientReadError
@@ -663,6 +665,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   const displayedSnapshotVersion=page?.snapshotVersion??null
   const displayedFeedbackVersion=page?.feedbackVersion??null
   const displayedReadOnly=readOnly||historical
+  const displayedPinnedCut=results.cut!==null
   const onDisplayedCutRef=useRef(onDisplayedCut)
   useLayoutEffect(()=>{onDisplayedCutRef.current=onDisplayedCut},[onDisplayedCut])
   useEffect(()=>{
@@ -677,19 +680,35 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       feedbackVersion:displayedFeedbackVersion,
       readOnly:displayedReadOnly,
       historical,
+      pinnedCut:displayedPinnedCut,
     })
-  },[onDisplayedCut,displayedExtractionId,displayedSnapshotVersion,displayedFeedbackVersion,displayedReadOnly,historical])
+  },[onDisplayedCut,displayedExtractionId,displayedSnapshotVersion,displayedFeedbackVersion,displayedReadOnly,historical,displayedPinnedCut])
   useEffect(()=>()=>{onDisplayedCutRef.current?.(null)},[])
-  const producingIds=useMemo(()=>page?[...new Set(page.values.map(v=>v.schemaRevisionId))]:[],[page])
-  const firstMismatchRevId=currentSchema&&page?(producingIds.find(revId=>revId!==currentSchema.schemaRevisionId)??(page.schemaRevisionId&&page.schemaRevisionId!==currentSchema.schemaRevisionId?page.schemaRevisionId:null)):null
-  const matchingProducingRev=firstMismatchRevId&&page?.schemaRevisions?.find(r=>r.schemaRevisionId===firstMismatchRevId)
-  const diffSchemaFamilyId=matchingProducingRev&&(!currentSchema?.extractionSchemaId||matchingProducingRev.extractionSchemaId===currentSchema.extractionSchemaId)?matchingProducingRev.extractionSchemaId:(currentSchema?.extractionSchemaId??extractionSchemaId??null)
+  const producingIds=useMemo(()=>page?[...new Set(page.values.filter(v=>isProducingValue(v)).map(v=>v.schemaRevisionId))]:[],[page])
+  const mismatchRevIds=useMemo(()=>{
+    if(!currentSchema||!page)return [] as string[]
+    const list=producingIds.filter(revId=>revId!==currentSchema.schemaRevisionId)
+    if(list.length===0&&producingIds.length===0&&page.schemaRevisionId&&page.schemaRevisionId!==currentSchema.schemaRevisionId){
+      return [page.schemaRevisionId]
+    }
+    return list
+  },[currentSchema,page,producingIds])
+  const firstMismatchRevId=mismatchRevIds[0]??null
   const diffProjectId=projectContextId??state?.projectId??null
+  const familyIdForRevision=useCallback((revId:string)=>{
+    const meta=page?.schemaRevisions?.find(r=>r.schemaRevisionId===revId)??state?.schemaRevisions?.find(r=>r.schemaRevisionId===revId)
+    return meta?.extractionSchemaId??currentSchema?.extractionSchemaId??extractionSchemaId??null
+  },[page?.schemaRevisions,state?.schemaRevisions,currentSchema?.extractionSchemaId,extractionSchemaId])
+  const diffSchemaFamilyId=firstMismatchRevId?familyIdForRevision(firstMismatchRevId):(currentSchema?.extractionSchemaId??extractionSchemaId??null)
   const loadSchemaRevision=useMemo(
-    ()=>diffProjectId&&diffSchemaFamilyId
-      ? (revisionId:string,signal?:AbortSignal)=>api.getSchemaRevision(diffProjectId,diffSchemaFamilyId,revisionId,signal)
+    ()=>diffProjectId
+      ? (revisionId:string,signal?:AbortSignal)=>{
+          const family=familyIdForRevision(revisionId)
+          if(!family)return Promise.reject(new Error('Schema family unavailable.'))
+          return api.getSchemaRevision(diffProjectId,family,revisionId,signal)
+        }
       : undefined,
-    [api,diffProjectId,diffSchemaFamilyId],
+    [api,diffProjectId,familyIdForRevision],
   )
   const schemaRevisionDiff=useSchemaRevisionDiff({
     projectContextId:diffProjectId,
@@ -699,6 +718,72 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     currentRevision:currentSchema,
     loadRevision:loadSchemaRevision,
   })
+  const extraMismatchKey=mismatchRevIds.length>1&&currentSchema?`${diffProjectId ?? ''}|${currentSchema.schemaRevisionId}|${mismatchRevIds.slice(1).join(',')}`:null
+  const [extraMismatchState,setExtraMismatchState]=useState<{
+    key:string
+    allSame:boolean|null
+    differingRevId:string|null
+    differingDiff:SchemaRevisionDiff|null
+  }|null>(null)
+  useEffect(()=>{
+    if(!extraMismatchKey||!diffProjectId||!currentSchema||!loadSchemaRevision)return
+    const controller=new AbortController()
+    const targetRevDef=currentSchema.definition
+      ? { recordDescription: currentSchema.definition.recordDescription, recordScope: currentSchema.recordScope??null, schemaNodes: currentSchema.definition.schemaNodes }
+      : null
+    const extraIds=mismatchRevIds.slice(1)
+    void Promise.all([
+      targetRevDef?Promise.resolve(targetRevDef):loadSchemaRevision(currentSchema.schemaRevisionId,controller.signal).catch(()=>null),
+      ...extraIds.map(revId=>loadSchemaRevision(revId,controller.signal).catch(()=>null)),
+    ]).then(([toDef,...fromDefs])=>{
+      if(controller.signal.aborted)return
+      if(!toDef){
+        setExtraMismatchState({key:extraMismatchKey,allSame:null,differingRevId:null,differingDiff:null})
+        return
+      }
+      // R7-7 + R8-1: Evaluate all successfully resolved producers so a transient error on R3
+      // never discards a confirmed semantic difference on R2. Return allSame=null only when
+      // no difference is confirmed and at least one producer remains unresolved.
+      let differingRevId:string|null=null
+      let differingDiff:SchemaRevisionDiff|null=null
+      let anyUnresolved=false
+      for(let i=0;i<extraIds.length;i+=1){
+        const fromDef=fromDefs[i]
+        if(!fromDef){
+          anyUnresolved=true
+          continue
+        }
+        const computed=diffSchemaRevisions(fromDef,toDef)
+        if(!computed.sameSemanticDefinition){
+          if(!differingRevId){
+            differingRevId=extraIds[i]!
+            differingDiff=computed
+          }
+        }
+      }
+      const allSame=differingRevId?false:anyUnresolved?null:true
+      setExtraMismatchState({key:extraMismatchKey,allSame,differingRevId,differingDiff})
+    })
+    return ()=>controller.abort()
+  },[extraMismatchKey,diffProjectId,currentSchema,loadSchemaRevision,mismatchRevIds])
+  const activeExtraMismatch=extraMismatchState?.key===extraMismatchKey?extraMismatchState:null
+  const allProducersSameDefinition:boolean|null=useMemo(()=>{
+    const firstSame=schemaRevisionDiff.diff?.sameSemanticDefinition??null
+    if(mismatchRevIds.length<=1)return firstSame
+    if(firstSame===false)return false
+    const extraSame=activeExtraMismatch?activeExtraMismatch.allSame:null
+    if(extraSame===false)return false
+    if(firstSame===true&&extraSame===true)return true
+    return null
+  },[schemaRevisionDiff.diff?.sameSemanticDefinition,mismatchRevIds.length,activeExtraMismatch])
+  const noticeDiffRevId=
+    schemaRevisionDiff.diff?.sameSemanticDefinition===false
+      ? firstMismatchRevId
+      : activeExtraMismatch?.differingRevId??firstMismatchRevId
+  const noticeSchemaDiff=
+    schemaRevisionDiff.diff?.sameSemanticDefinition===false
+      ? schemaRevisionDiff.diff
+      : activeExtraMismatch?.differingDiff??schemaRevisionDiff.diff
   const syncMessage=!historical&&page?reading?.cellReads?.get(page.snapshotVersion)?.message:null
   const awaitingCellRead=!historical&&Boolean(page&&page.feedbackVersion<(reading?.cellFeedbackFloor??0))
   const pinned=results.cut!==null
@@ -863,6 +948,10 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     // Wait for our saved revision before opening another machine for this value; one the page does not hold is read.
     const valueId=markValueId(key)
     if(blocked.has(valueId))return
+    // R36-2: A manual selection in Results supersedes any still-pending deferred channel selection
+    // for this extraction so a late snapshot refresh never replaces the researcher's active editor or draft.
+    const pendingRequest=selection.snapshot().request
+    if(pendingRequest&&pendingRequest.extractionId===id)selection.consume(pendingRequest.seq)
     selectionFromMark.current=fromMark&&focus?valueId:null
     const partKey=key===valueId||key.endsWith('#correction')?null:key
     setListAnchor(key)
@@ -901,7 +990,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       pendingOccurrence.current=null
       choosePart(partKey,0)
     }
-  },[page,id,focus,blocked,choosePart,document,api])
+  },[page,id,focus,blocked,choosePart,document,api,selection])
   // Choosing a value in the list, or opening a link to it, shows its Evidence on the source once: in one-by-one the
   // follow does when the value changes what it follows (also once a pending source arrives), else choose does. A
   // mark leaves the source's scroll position alone.
@@ -921,8 +1010,29 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   },[page,selectValue,focus,document,followKeyFor,followKey,review,article,previews,onEvidence])
   // A value link's or a mark's request is taken once: for this Extraction, once its values are read and the rail is
   // open, so a link that arrives while collapsed waits. The live snapshot says whether it is still pending.
+  const refreshedSelectionSeq=useRef<number|null>(null)
   useEffect(()=> {
     if(!request||request.extractionId!==id||!page||!railOpen||selection.snapshot().request?.seq!==request.seq)return
+    // R32-4 + R33-4: When a selection targets a specific pinned cut (or explicitly the live
+    // unpinned run), wait until Results is displaying that exact cut and is caught up to the
+    // reader's head (and any compared minimum snapshot/feedback floor) before consuming it.
+    if(request.cut!==undefined){
+      if(request.cut===null){
+        const behindMinCut=Boolean(request.minCut&&(
+          page.snapshotVersion<request.minCut.snapshotVersion
+          ||(page.snapshotVersion===request.minCut.snapshotVersion&&page.feedbackVersion<request.minCut.feedbackVersion)
+        ))
+        if(pinned||pageBehindState||behindMinCut){
+          if(!pinned&&behindMinCut&&refreshedSelectionSeq.current!==request.seq){
+            refreshedSelectionSeq.current=request.seq
+            void reader?.refresh({forcePage:true})
+          }
+          return
+        }
+      }else if(!historical||page.snapshotVersion!==request.cut.snapshotVersion||page.feedbackVersion!==request.cut.feedbackVersion){
+        return
+      }
+    }
     selection.consume(request.seq)
     // Streamed rows have no saved value to open, even if a click arrives after the preview has disappeared.
     if(request.key.startsWith('reading:'))return
@@ -941,7 +1051,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
       setFocus(false)
       selectValue(request.key,true,request)
     }
-  },[request,id,page,railOpen,selection,choose,selectValue])
+  },[request,id,page,railOpen,pinned,historical,pageBehindState,reader,selection,choose,selectValue])
   // Once the record and review are open, reveal the linked part or value in Results.
   // An explicit Evidence click moves the pane once.
   useEffect(()=>{
@@ -1369,13 +1479,18 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     {(!observed||syncMessage||awaitingCellRead||pinnedBehindHead||pageBehindState&&shownError)&&<div className="p-3 text-secondary"><p role="status">{syncMessage??'Decision saved. Synchronizing the displayed result…'}</p>
       <Button onClick={()=>void reloadCells().catch(()=>{})}>Reload saved result</Button></div>}
     <ResultSchemaNotice page={page} state={state} current={currentSchema} controlled={controlled} readOnly={readOnly} onSchema={onSchema}
-      schemaDiff={schemaRevisionDiff.diff}
-      sameDefinition={schemaRevisionDiff.diff?.sameDefinition??null}
-      onCompareTemplate={onCompare?(fromRevisionId,toRevisionId)=>onCompare({mode:'template',fromRevisionId,toRevisionId}):undefined}
-      onCompareRuns={onCompare&&id?()=>onCompare({mode:'runs',targetExtractionId:id}):undefined}/>
+      diffRevisionId={noticeDiffRevId}
+      schemaDiff={noticeSchemaDiff}
+      sameDefinition={allProducersSameDefinition}
+      onCompareTemplate={onCompare?(fromRevisionId,toRevisionId,schemaFamilies)=>{
+        const fromSchemaId=schemaFamilies?.fromSchemaId??familyIdForRevision(fromRevisionId)??undefined
+        const toSchemaId=schemaFamilies?.toSchemaId??currentSchema?.extractionSchemaId??extractionSchemaId??undefined
+        onCompare({mode:'template',fromRevisionId,toRevisionId,...(fromSchemaId?{fromSchemaId}:{}),...(toSchemaId?{toSchemaId}:{})})
+      }:undefined}
+      onCompareRuns={onCompare&&id?()=>onCompare({mode:'runs',targetExtractionId:id,...(results.cut!==null?{targetCut:{snapshotVersion:page.snapshotVersion,feedbackVersion:page.feedbackVersion}}:{})}):undefined}/>
     {menuOpen&&<ResultsMenu items={[
       {label:'Export…',disabled:exportState?.status==='pending'?'Exporting…':!settled?'Saving your decision…':page.total===0?'Nothing saved to export yet':null,onSelect:()=>{setMenuOpen(false);setExportOpen(true)}},
-      ...(onCompare&&id?[{label:'Compare with another run…',onSelect:()=>{setMenuOpen(false);onCompare({mode:'runs',targetExtractionId:id})}}]:[]),
+      ...(onCompare&&id?[{label:'Compare with another run…',onSelect:()=>{setMenuOpen(false);onCompare({mode:'runs',targetExtractionId:id,...(results.cut!==null?{targetCut:{snapshotVersion:page.snapshotVersion,feedbackVersion:page.feedbackVersion}}:{})})}}]:[]),
       // Offered once per edit session: another acknowledgement would move the open draft's fence.
       ...(!readOnly&&!terminal&&editing===null?[{label:'Change inputs',disabled:busy?'Saving…':effectiveLocked?'Locked…':null,
         onSelect:()=>{if(isLockedNow())return;setMenuOpen(false);void command('editing').then(receipt=>{if(receipt)setEditing(receipt.controlVersion)})}}]:[]),
@@ -1433,7 +1548,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     <div ref={resultsContainer} className="min-h-0 flex-1 space-y-3 overflow-y-auto bg-canvas p-2">
       {historySlot&&createPortal(<div className="space-y-3 p-3">
         <History key={`${id}:${state.snapshotVersion}:${state.selection.id}:${page.finalization?.id??''}`} id={id} shown={historyShown} current={page.snapshotVersion} live={page.feedbackVersion===headFeedback} review={page.finalization?.id??null}
-          onCompare={onCompare?(version,feedback)=>onCompare({mode:'runs',baselineExtractionId:id,baselineCut:{snapshotVersion:version,feedbackVersion:feedback??0},targetExtractionId:id,targetCut:{snapshotVersion:page.snapshotVersion,feedbackVersion:page.feedbackVersion}}):undefined}
+          onCompare={onCompare?(version,feedback)=>onCompare({mode:'runs',baselineExtractionId:id,...(feedback===undefined?{baselineKey:`${id}@s${version}:latest`}:{baselineCut:{snapshotVersion:version,feedbackVersion:feedback}}),targetExtractionId:id,targetCut:{snapshotVersion:page.snapshotVersion,feedbackVersion:page.feedbackVersion}}):undefined}
           onSnapshot={(version,feedback)=>{void selectPage({snapshotVersion:version,...(feedback===undefined?{}:{feedbackVersion:feedback})});onShowResults?.()}}/>
       </div>,historySlot)}
       {page.coverage?.historicalProposals&&Object.keys(page.coverage.historicalProposals).length>0&&<details className="rounded-md border border-line p-3"><summary className="cursor-pointer text-secondary font-semibold">Remaining-source proposals need review</summary><pre className="whitespace-pre-wrap break-words text-compact">{JSON.stringify(page.coverage.historicalProposals,null,2)}</pre></details>}

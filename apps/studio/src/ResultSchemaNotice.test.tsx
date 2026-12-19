@@ -95,5 +95,116 @@ it('shows concise field delta chips and opens template comparison',()=>{
   expect(screen.getByText('shelfmark')).toBeVisible()
   expect(screen.getByText('legacy_note')).toBeVisible()
   fireEvent.click(screen.getByRole('button',{name:'Compare template changes'}))
-  expect(onCompareTemplate).toHaveBeenCalledWith('old','current')
+  expect(onCompareTemplate).toHaveBeenCalledWith('old','current',{fromSchemaId:'family',toSchemaId:'family'})
+})
+
+it('attributes template delta chips to the differing revision even when current appears first in producing values',()=>{
+  const page={
+    snapshotVersion:1,
+    schemaRevisionId:'current',
+    schemaRevisions:[current,old],
+    values:[
+      {schemaRevisionId:'current',processing:'saved'},
+      {schemaRevisionId:'old',processing:'saved'},
+    ],
+  } as DurablePage
+  const state={status:'COMPLETED',strategy:'CATALOG',selection:{id:'sel',schemaRevisionId:'current'},schemaRevisions:[current,old],pendingSelection:null} as DurableRead
+  const schemaDiff=diffSchemaRevisions(
+    {recordDescription:'Records.',recordScope:'records',schemaNodes:[{id:'f-1',name:'pub_year',type:'integer'}]},
+    {recordDescription:'Records.',recordScope:'records',schemaNodes:[{id:'f-1',name:'pub_year',type:'integer',description:'Four-digit year'}]},
+  )
+  const onCompareTemplate=vi.fn()
+  render(<ResultSchemaNotice page={page} state={state} current={current} controlled readOnly={false} schemaDiff={schemaDiff} onCompareTemplate={onCompareTemplate}/>)
+  expect(screen.getByText(/Since revision 9:/)).toBeVisible()
+  expect(screen.queryByText(/Since revision 14:/)).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button',{name:'Compare template changes'}))
+  expect(onCompareTemplate).toHaveBeenCalledWith('old','current',{fromSchemaId:'family',toSchemaId:'family'})
+})
+
+it('does not treat unprocessed values from a newer selection as mixed producing revisions',()=>{
+  const page={
+    snapshotVersion:1,
+    schemaRevisionId:'current',
+    schemaRevisions:[old,current],
+    values:[
+      {schemaRevisionId:'old',processing:'saved'},
+      {schemaRevisionId:'current',processing:'unprocessed'},
+    ],
+  } as DurablePage
+  const state={status:'PAUSED',strategy:'CATALOG',selection:{id:'sel',schemaRevisionId:'current'},schemaRevisions:[old,current],pendingSelection:null} as DurableRead
+  render(<ResultSchemaNotice page={page} state={state} current={current} controlled readOnly={false}/>)
+  expect(screen.getByText('These results use template revision 9 (many records).')).toBeVisible()
+  expect(screen.queryByText(/multiple template revisions/)).not.toBeInTheDocument()
+})
+
+it('opens the confirmed differing producer revision rather than an equivalent first producer (R7-7)',()=>{
+  const revR1={schemaRevisionId:'rev-r1',extractionSchemaId:'schema-a',name:'Main',revisionNumber:1,recordScope:'records' as const}
+  const revR2={schemaRevisionId:'rev-r2',extractionSchemaId:'schema-a',name:'Main',revisionNumber:2,recordScope:'records' as const}
+  const revR3={schemaRevisionId:'rev-r3',extractionSchemaId:'schema-a',name:'Main',revisionNumber:3,recordScope:'records' as const}
+  const page={
+    snapshotVersion:1,
+    schemaRevisionId:'rev-r2',
+    schemaRevisions:[revR1,revR2,revR3],
+    values:[
+      {schemaRevisionId:'rev-r1',processing:'saved'},
+      {schemaRevisionId:'rev-r2',processing:'saved'},
+    ],
+  } as DurablePage
+  const state={status:'COMPLETED',strategy:'CATALOG',selection:{id:'sel',schemaRevisionId:'rev-r2'},schemaRevisions:[revR1,revR2,revR3],pendingSelection:null} as DurableRead
+  const diffR2ToR3=diffSchemaRevisions(
+    {recordDescription:'Records.',recordScope:'records',schemaNodes:[{id:'f-1',name:'year',type:'string'}]},
+    {recordDescription:'Records.',recordScope:'records',schemaNodes:[{id:'f-1',name:'pub_year',type:'string'}]},
+  )
+  const onCompareTemplate=vi.fn()
+  render(
+    <ResultSchemaNotice
+      page={page}
+      state={state}
+      current={revR3}
+      controlled
+      readOnly={false}
+      sameDefinition={false}
+      diffRevisionId="rev-r2"
+      schemaDiff={diffR2ToR3}
+      onCompareTemplate={onCompareTemplate}
+    />,
+  )
+  expect(screen.getByText(/Since revision 2:/)).toBeVisible()
+  fireEvent.click(screen.getByRole('button',{name:'Compare template changes'}))
+  expect(onCompareTemplate).toHaveBeenCalledWith('rev-r2','rev-r3',{fromSchemaId:'schema-a',toSchemaId:'schema-a'})
+})
+
+it('keeps Compare template changes available for cross-schema producer differences and forwards both families (R8-2)',()=>{
+  const foreignRev:ResultSchemaRevision={schemaRevisionId:'rev-foreign',extractionSchemaId:'schema-foreign',name:'Foreign',revisionNumber:2,recordScope:'records'}
+  const currentRev:ResultSchemaRevision={schemaRevisionId:'rev-current',extractionSchemaId:'schema-current',name:'Main',revisionNumber:4,recordScope:'records'}
+  const page={
+    snapshotVersion:1,
+    schemaRevisionId:'rev-foreign',
+    schemaRevisions:[foreignRev,currentRev],
+    values:[{schemaRevisionId:'rev-foreign',processing:'saved'}],
+  } as DurablePage
+  const state={status:'COMPLETED',strategy:'CATALOG',selection:{id:'sel',schemaRevisionId:'rev-foreign'},schemaRevisions:[foreignRev,currentRev],pendingSelection:null} as DurableRead
+  const schemaDiff=diffSchemaRevisions(
+    {recordDescription:'Records.',recordScope:'records',schemaNodes:[{id:'f-1',name:'year',type:'string'}]},
+    {recordDescription:'Records.',recordScope:'records',schemaNodes:[{id:'f-1',name:'pub_year',type:'string'}]},
+  )
+  const onCompareTemplate=vi.fn()
+  render(
+    <ResultSchemaNotice
+      page={page}
+      state={state}
+      current={currentRev}
+      controlled
+      readOnly={false}
+      sameDefinition={false}
+      schemaDiff={schemaDiff}
+      onCompareTemplate={onCompareTemplate}
+    />,
+  )
+  expect(screen.getByText(/Foreign · template revision 2/)).toBeVisible()
+  fireEvent.click(screen.getByRole('button',{name:'Compare template changes'}))
+  expect(onCompareTemplate).toHaveBeenCalledWith('rev-foreign','rev-current',{
+    fromSchemaId:'schema-foreign',
+    toSchemaId:'schema-current',
+  })
 })

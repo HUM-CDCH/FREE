@@ -9,6 +9,7 @@ import { decodeParsedDocument } from 'extraction/parsed-document'
 import rawDocument from './assets/parsed_document.v2.json'
 import type { ExtractionAttempt } from '../shared/extraction.contract'
 import { DurableResults } from './DurableResults'
+import { DurableApiContext, getDefaultDurableApi } from './durableApi'
 import { ownsMark } from './durableRailModel'
 import { durableRequest, readDurable, readDurableHistory, readDurableHistorySummary, readValues } from './durableExtractionApi'
 import { reviewDraft } from './durableReviewMachine'
@@ -3484,4 +3485,354 @@ it('selects part and occurrence atomically when clicking an occurrence of a diff
   await waitFor(()=>expect(selection.snapshot().marks?.selected).toBe(partBKey))
   expect(within(screen.getByRole('group',{name:'Occurrences in the document'})).getByText('2 of 2')).toBeVisible()
   expect(selection.snapshot().marks?.currentOccurrence).toBe(1)
+})
+
+it('preserves a confirmed producer difference when another extra revision fails with HTTP 503 (R8-1)',async()=>{
+  const revR1={schemaRevisionId:'r8-1-r1',extractionSchemaId:'schema-main',name:'Main',revisionNumber:1,recordScope:'records' as const}
+  const revR2={schemaRevisionId:'r8-1-r2',extractionSchemaId:'schema-main',name:'Main',revisionNumber:2,recordScope:'records' as const}
+  const revR3={schemaRevisionId:'r8-1-r3',extractionSchemaId:'schema-main',name:'Main',revisionNumber:3,recordScope:'records' as const}
+  const current={
+    schemaRevisionId:'r8-1-r4',
+    extractionSchemaId:'schema-main',
+    revisionNumber:4,
+    recordScope:'records' as const,
+    definition:{recordDescription:'Records.',schemaNodes:[{id:'f-1',name:'pub_year',type:'string' as const}]},
+  }
+  const makeVal=(id:string,revId:string,name:string,val:string)=>({
+    id,recordId:'rec-1',fieldId:'f-1',path:['records',0,name],selectionId:`sel-${revId}`,schemaRevisionId:revId,
+    node:{id:'f-1',name,type:'string'},modelValue:val,evidence:[],links:[],grounding:'ungrounded',processing:'saved',
+    lineage:[],correction:null,historicalCorrection:null,
+  })
+  const page={
+    extractionId:'ext-r8-1',snapshotVersion:1,feedbackVersion:0,
+    reviewCounts:{required:3,toCheck:3,approved:0,edited:0,rejected:0},
+    values:[
+      makeVal('v1','r8-1-r1','pub_year','1901'),
+      makeVal('v2','r8-1-r2','year','1902'),
+      makeVal('v3','r8-1-r3','pub_year','1903'),
+    ],
+    total:3,next:null,coverage:{},schemaRevisions:[revR1,revR2,revR3],schemaRevisionId:'r8-1-r3',
+  } as unknown as DurablePage
+  const state={
+    extractionId:'ext-r8-1',projectId:'proj-r8-1',status:'COMPLETED',controlVersion:1,snapshotVersion:1,feedbackVersion:0,
+    selection:{id:'sel-r3',ordinal:3,schemaRevisionId:'r8-1-r3'},schemaRevisions:[revR1,revR2,revR3],
+    pendingSelection:null,counts:{saved:3,inFlight:0},
+  }
+  vi.mocked(readDurable).mockResolvedValue({state,page} as never)
+  const getSchemaRevision=vi.fn(async (_proj:string,_schema:string,revId:string)=>{
+    if(revId==='r8-1-r1'){
+      return {schemaRevisionId:'r8-1-r1',extractionSchemaId:'schema-main',revisionNumber:1,name:'Main',recordDescription:'Records.',recordScope:'records' as const,schemaNodes:[{id:'f-1',name:'pub_year',type:'string' as const}]}
+    }
+    if(revId==='r8-1-r2'){
+      return {schemaRevisionId:'r8-1-r2',extractionSchemaId:'schema-main',revisionNumber:2,name:'Main',recordDescription:'Records.',recordScope:'records' as const,schemaNodes:[{id:'f-1',name:'year',type:'string' as const}]}
+    }
+    throw new ApiRequestError('Service Unavailable',503,'unavailable')
+  })
+  const onCompare=vi.fn()
+  const api={...getDefaultDurableApi(),getSchemaRevision:getSchemaRevision as never}
+  render(
+    <DurableApiContext.Provider value={api}>
+      <Results
+        attempt={{extractionId:'ext-r8-1',strategy:'CATALOG'} as ExtractionAttempt}
+        document={null}
+        currentSchema={current}
+        projectContextId="proj-r8-1"
+        extractionSchemaId="schema-main"
+        onCompare={onCompare}
+        onEvidence={()=>{}}
+      />
+    </DurableApiContext.Provider>,
+  )
+  // Despite R3 failing with 503, R2's confirmed difference is preserved and rendered.
+  expect(await screen.findByText(/Since revision 2:/)).toBeVisible()
+  expect(screen.getByText('year → pub_year')).toBeVisible()
+  fireEvent.click(screen.getByRole('button',{name:'Compare template changes'}))
+  expect(onCompare).toHaveBeenCalledWith({
+    mode:'template',
+    fromRevisionId:'r8-1-r2',
+    toRevisionId:'r8-1-r4',
+    fromSchemaId:'schema-main',
+    toSchemaId:'schema-main',
+  })
+})
+
+it('opens cross-schema template comparison from Results notice with both family IDs (R8-2)',async()=>{
+  const foreignRev={schemaRevisionId:'r8-2-foreign',extractionSchemaId:'schema-foreign',name:'Foreign',revisionNumber:2,recordScope:'records' as const}
+  const current={
+    schemaRevisionId:'r8-2-current',
+    extractionSchemaId:'schema-current',
+    revisionNumber:5,
+    recordScope:'records' as const,
+    definition:{recordDescription:'Records.',schemaNodes:[{id:'f-1',name:'pub_year',type:'string' as const}]},
+  }
+  const value={
+    id:'v-foreign',recordId:'rec-1',fieldId:'f-1',path:['records',0,'year'],selectionId:'sel-foreign',schemaRevisionId:'r8-2-foreign',
+    node:{id:'f-1',name:'year',type:'string'},modelValue:'1902',evidence:[],links:[],grounding:'ungrounded',processing:'saved',
+    lineage:[],correction:null,historicalCorrection:null,
+  }
+  const page={
+    extractionId:'ext-r8-2',snapshotVersion:1,feedbackVersion:0,
+    reviewCounts:{required:1,toCheck:1,approved:0,edited:0,rejected:0},
+    values:[value],total:1,next:null,coverage:{},schemaRevisions:[foreignRev],schemaRevisionId:'r8-2-foreign',
+  } as unknown as DurablePage
+  const state={
+    extractionId:'ext-r8-2',projectId:'proj-r8-2',status:'COMPLETED',controlVersion:1,snapshotVersion:1,feedbackVersion:0,
+    selection:{id:'sel-foreign',ordinal:1,schemaRevisionId:'r8-2-foreign'},schemaRevisions:[foreignRev],
+    pendingSelection:null,counts:{saved:1,inFlight:0},
+  }
+  vi.mocked(readDurable).mockResolvedValue({state,page} as never)
+  const getSchemaRevision=vi.fn(async (_proj:string,schemaId:string,revId:string)=>{
+    if(revId==='r8-2-foreign'&&schemaId==='schema-foreign'){
+      return {
+        schemaRevisionId:revId,
+        extractionSchemaId:schemaId,
+        revisionNumber:2,
+        name:'Foreign',
+        recordDescription:'Records.',
+        recordScope:'records' as const,
+        schemaNodes:[{id:'f-1',name:'year',type:'string' as const}],
+      }
+    }
+    throw new Error(`Unexpected schema revision fetch: ${schemaId}/${revId}`)
+  })
+  const onCompare=vi.fn()
+  const api={...getDefaultDurableApi(),getSchemaRevision:getSchemaRevision as never}
+  render(
+    <DurableApiContext.Provider value={api}>
+      <Results
+        attempt={{extractionId:'ext-r8-2',strategy:'CATALOG'} as ExtractionAttempt}
+        document={null}
+        currentSchema={current}
+        projectContextId="proj-r8-2"
+        extractionSchemaId="schema-current"
+        onCompare={onCompare}
+        onEvidence={()=>{}}
+      />
+    </DurableApiContext.Provider>,
+  )
+  expect(await screen.findByText('year → pub_year')).toBeVisible()
+  fireEvent.click(screen.getByRole('button',{name:'Compare template changes'}))
+  expect(onCompare).toHaveBeenCalledWith({
+    mode:'template',
+    fromRevisionId:'r8-2-foreign',
+    toRevisionId:'r8-2-current',
+    fromSchemaId:'schema-foreign',
+    toSchemaId:'schema-current',
+  })
+})
+
+it('waits until the requested pinned historical cut mounts before consuming a cut-bound selection (R32-4)',async()=>{
+  const selection=createSelectionChannel()
+  const makeCutPage=(snapshotVersion:number,text:string)=>({
+    extractionId:'ext-r32-4',
+    snapshotVersion,
+    feedbackVersion:0,
+    reviewCounts:{required:1,toCheck:1,approved:0,edited:0,rejected:0},
+    values:[{
+      id:'v-r32-4',
+      recordId:'rec-1',
+      fieldId:'f-title',
+      path:['document','title'],
+      selectionId:'sel-1',
+      schemaRevisionId:'rev-1',
+      node:{id:'f-title',name:'title',type:'string'},
+      modelValue:text,
+      evidence:[],
+      links:[],
+      grounding:'ungrounded',
+      processing:'saved',
+      lineage:[],
+      correction:null,
+      historicalCorrection:null,
+    }],
+    total:1,
+    next:null,
+    coverage:{},
+    schemaRevisions:[],
+    schemaRevisionId:'rev-1',
+  }) as unknown as DurablePage
+  const livePage=makeCutPage(5,'Live Title')
+  const historicalPage=makeCutPage(2,'Historical Title')
+  const state={
+    extractionId:'ext-r32-4',
+    projectId:'proj-r32-4',
+    status:'COMPLETED',
+    controlVersion:1,
+    snapshotVersion:5,
+    feedbackVersion:0,
+    selection:{id:'sel-1',ordinal:1,schemaRevisionId:'rev-1'},
+    schemaRevisions:[],
+    pendingSelection:null,
+    counts:{saved:1,inFlight:0},
+  }
+  vi.mocked(readDurable).mockResolvedValue({state,page:livePage} as never)
+  vi.mocked(readValues).mockResolvedValue(historicalPage)
+
+  // Post a cut-bound selection targeting pinned snapshot 2 while Results is still mounted on live snapshot 5.
+  selection.select('v-r32-4',true,'ext-r32-4',undefined,{cut:{snapshotVersion:2,feedbackVersion:0}})
+  const liveView=render(
+    <Results
+      attempt={{extractionId:'ext-r32-4',strategy:'ARTICLE'} as ExtractionAttempt}
+      document={null}
+      currentSchema={null}
+      selection={selection}
+      onEvidence={()=>{}}
+    />,
+  )
+  expect(await screen.findByText('Live Title')).toBeVisible()
+  // Live mount MUST NOT consume the pinned-cut selection request.
+  expect(selection.snapshot().request?.key).toBe('v-r32-4')
+  liveView.unmount()
+
+  // Once the reopen settles and Results mounts with `initialCut={s2, f0}`, the selection is consumed on that cut.
+  render(
+    <Results
+      attempt={{extractionId:'ext-r32-4',strategy:'ARTICLE'} as ExtractionAttempt}
+      initialCut={{snapshotVersion:2,feedbackVersion:0}}
+      document={null}
+      currentSchema={null}
+      selection={selection}
+      onEvidence={()=>{}}
+    />,
+  )
+  expect(await screen.findByText('Historical Title')).toBeVisible()
+  await waitFor(()=>expect(selection.snapshot().request).toBeNull())
+})
+
+it('defers consuming a live selection while the cached live page is behind state head or minCut (R33-4)',async()=>{
+  const selection=createSelectionChannel()
+  const titleVal={
+    id:'v-title',recordId:'rec-1',fieldId:'f-title',path:['document','title'],selectionId:'sel-1',schemaRevisionId:'rev-1',
+    node:{id:'f-title',name:'title',type:'string'},modelValue:'Catalogo',evidence:[],links:[],grounding:'ungrounded',
+    processing:'saved',lineage:[],correction:null,historicalCorrection:null,
+  }
+  const yearVal={
+    id:'v-year',recordId:'rec-1',fieldId:'f-year',path:['document','year'],selectionId:'sel-1',schemaRevisionId:'rev-1',
+    node:{id:'f-year',name:'year',type:'string'},modelValue:'1901',evidence:[],links:[],grounding:'ungrounded',
+    processing:'saved',lineage:[],correction:null,historicalCorrection:null,
+  }
+  const pageSnap2={
+    extractionId:'ext-r33-4',snapshotVersion:2,feedbackVersion:0,
+    reviewCounts:{required:1,toCheck:1,approved:0,edited:0,rejected:0},
+    values:[titleVal],total:1,next:null,coverage:{},schemaRevisions:[],schemaRevisionId:'rev-1',
+  } as unknown as DurablePage
+  const pageSnap3={
+    extractionId:'ext-r33-4',snapshotVersion:3,feedbackVersion:0,
+    reviewCounts:{required:2,toCheck:2,approved:0,edited:0,rejected:0},
+    values:[titleVal,yearVal],total:2,next:null,coverage:{},schemaRevisions:[],schemaRevisionId:'rev-1',
+  } as unknown as DurablePage
+  const stateSnap3={
+    extractionId:'ext-r33-4',projectId:'proj-r33-4',status:'COMPLETED',controlVersion:1,snapshotVersion:3,feedbackVersion:0,
+    selection:{id:'sel-1',ordinal:1,schemaRevisionId:'rev-1'},schemaRevisions:[],pendingSelection:null,counts:{saved:2,inFlight:0},
+  }
+  let currentReading={state:stateSnap3,latestPage:pageSnap2,connection:'connected' as const,error:null,pageError:null}
+  const listeners=new Set<()=>void>()
+  const refreshGate=Promise.withResolvers<void>()
+  const reader={
+    extractionId:'ext-r33-4',
+    subscribe:(listener:()=>void)=>{listeners.add(listener);return()=>{listeners.delete(listener)}},
+    snapshot:()=>currentReading,
+    wantPages:()=>()=>{},
+    dispose:()=>{},
+    refresh:vi.fn(async()=>{
+      await refreshGate.promise
+      currentReading={...currentReading,latestPage:pageSnap3}
+      for(const l of listeners)l()
+    }),
+  } as unknown as DurableReader
+  const readValue=vi.fn(async()=>({values:[],snapshotVersion:2,feedbackVersion:0}))
+  const api={...getDefaultDurableApi(),readValue:readValue as never}
+
+  // Request live selection of `v-year` (introduced in snapshot 3) while reader still holds stale snapshot 2.
+  selection.select('v-year',true,'ext-r33-4',undefined,{cut:null,minCut:{snapshotVersion:3,feedbackVersion:0}})
+  render(
+    <DurableApiContext.Provider value={api}>
+      <Results
+        attempt={{extractionId:'ext-r33-4',strategy:'ARTICLE'} as ExtractionAttempt}
+        reader={reader}
+        document={null}
+        currentSchema={null}
+        selection={selection}
+        onEvidence={()=>{}}
+      />
+    </DurableApiContext.Provider>,
+  )
+  // While snapshot 2 is still displayed and refresh is pending, selection MUST remain pending (no stale readValue).
+  expect(await screen.findByText('Catalogo')).toBeVisible()
+  expect(selection.snapshot().request?.key).toBe('v-year')
+  expect(readValue).not.toHaveBeenCalled()
+  // Once snapshot 3 arrives, selection is consumed cleanly on snapshot 3 and opens `v-year`.
+  await act(async()=>{refreshGate.resolve()})
+  await waitFor(()=>expect(selection.snapshot().request).toBeNull())
+  expect(readValue).not.toHaveBeenCalled()
+  expect(screen.queryByText(/That value is not saved in this snapshot/)).toBeNull()
+  expect(await screen.findByText('1901')).toBeVisible()
+  expect(selection.snapshot().marks?.selected).toBe('v-year')
+})
+
+it('cancels a deferred Compare selection when the researcher manually opens another value and edits a draft (R36-2)',async()=>{
+  const selection=createSelectionChannel()
+  const titleVal={
+    id:'v-title',recordId:'rec-1',fieldId:'f-title',path:['document','title'],selectionId:'sel-1',schemaRevisionId:'rev-1',
+    node:{id:'f-title',name:'title',type:'string'},modelValue:'Catalogo',evidence:[],links:[],grounding:'ungrounded',
+    processing:'saved',lineage:[],correction:null,historicalCorrection:null,
+  }
+  const yearVal={
+    id:'v-year',recordId:'rec-1',fieldId:'f-year',path:['document','year'],selectionId:'sel-1',schemaRevisionId:'rev-1',
+    node:{id:'f-year',name:'year',type:'string'},modelValue:'1901',evidence:[],links:[],grounding:'ungrounded',
+    processing:'saved',lineage:[],correction:null,historicalCorrection:null,
+  }
+  const pageSnap2={
+    extractionId:'ext-r36-2',snapshotVersion:2,feedbackVersion:0,
+    reviewCounts:{required:1,toCheck:1,approved:0,edited:0,rejected:0},
+    values:[titleVal],total:1,next:null,coverage:{},schemaRevisions:[],schemaRevisionId:'rev-1',
+  } as unknown as DurablePage
+  const pageSnap3={
+    extractionId:'ext-r36-2',snapshotVersion:3,feedbackVersion:0,
+    reviewCounts:{required:2,toCheck:2,approved:0,edited:0,rejected:0},
+    values:[titleVal,yearVal],total:2,next:null,coverage:{},schemaRevisions:[],schemaRevisionId:'rev-1',
+  } as unknown as DurablePage
+  const stateSnap3={
+    extractionId:'ext-r36-2',projectId:'proj-r36-2',status:'COMPLETED',controlVersion:1,snapshotVersion:3,feedbackVersion:0,
+    selection:{id:'sel-1',ordinal:1,schemaRevisionId:'rev-1'},schemaRevisions:[],pendingSelection:null,counts:{saved:2,inFlight:0},
+  }
+  let currentReading={state:stateSnap3,latestPage:pageSnap2,connection:'connected' as const,error:null,pageError:null}
+  const listeners=new Set<()=>void>()
+  const refreshGate=Promise.withResolvers<void>()
+  const reader={
+    extractionId:'ext-r36-2',
+    subscribe:(listener:()=>void)=>{listeners.add(listener);return()=>{listeners.delete(listener)}},
+    snapshot:()=>currentReading,
+    wantPages:()=>()=>{},
+    dispose:()=>{},
+    refresh:vi.fn(async()=>{
+      await refreshGate.promise
+      currentReading={...currentReading,latestPage:pageSnap3}
+      for(const l of listeners)l()
+    }),
+  } as unknown as DurableReader
+
+  // 1. Compare posts a live selection for `v-year` requiring snapshot 3 while snapshot 2 is shown.
+  selection.select('v-year',true,'ext-r36-2',undefined,{cut:null,minCut:{snapshotVersion:3,feedbackVersion:0}})
+  render(
+    <Results
+      attempt={{extractionId:'ext-r36-2',strategy:'ARTICLE'} as ExtractionAttempt}
+      reader={reader}
+      document={null}
+      currentSchema={null}
+      selection={selection}
+      onEvidence={()=>{}}
+    />,
+  )
+  // 2. While snapshot 3 refresh is still pending, researcher manually opens `v-title` and starts editing a draft.
+  fireEvent.click(await screen.findByRole('button',{name:/To check title/}))
+  expect(selection.snapshot().request).toBeNull()
+  fireEvent.click(screen.getByRole('button',{name:'Edit'}))
+  const input=screen.getByRole('textbox')
+  fireEvent.change(input,{target:{value:'My draft'}})
+  // 3. Snapshot 3 arrives: `v-title` and its unsaved draft MUST stay open (never overwritten by stale `v-year`).
+  await act(async()=>{refreshGate.resolve()})
+  await screen.findByText('1901')
+  expect(selection.snapshot().marks?.selected).toBe('v-title')
+  expect(screen.getByRole('textbox')).toHaveValue('My draft')
 })
