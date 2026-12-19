@@ -9,23 +9,36 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 
-from PIL import Image
+from PIL import Image, ImageOps
 
-from kei_exp.cut import CutError, artwork_crops, context_box, cut_pages, render_region, whole_pages
+from kei_exp.cut import (
+    TEXT_MARGIN,
+    CutError,
+    artwork_crops,
+    context_box,
+    crop_is_inkless,
+    cut_pages,
+    find_regions,
+    horizontal_split_y,
+    plan_region,
+    render_region,
+    whole_pages,
+)
+from kei_exp.geometry import CropTransform
 from kei_exp.kie.ingest_model import IngestConfig
 from kei_exp.models import MODELS
 from kei_exp.pagefile import LoadedResult
 from kei_exp.pages import MAX_RENDER_PIXELS, BookPages, PageSource, PdfPages, check_render_size
 from kei_exp.progress import Emit, Event, print_event
-from kei_exp.regions import CropPlan, anchor
+from kei_exp.regions import DEFAULT_LAYOUT_MODEL, Crop, CropPlan, Region, anchor, region_info
 from kei_exp.report import Debug
 from kei_exp.result import Input, Inventory, Source, assemble_pages, fingerprint, page_markdown, recipe, write_result
-from kei_exp.transcription import hybrid
+from kei_exp.transcription import html as html_export, hybrid
 from kei_exp.transcription.native import (
     NativeText,
     classify_pages,
@@ -34,7 +47,7 @@ from kei_exp.transcription.native import (
     undecodable,
     undecodable_glyphs,
 )
-from kei_exp.transcription.surya import SuryaOcr
+from kei_exp.transcription.surya import ADVICE, SuryaOcr
 from kei_exp.transcription.types import (
     ArtworkNeedsContext,
     ConversionError,
@@ -46,6 +59,7 @@ from kei_exp.transcription.types import (
     RunParams,
     Transcriber,
     Transcription,
+    html_to_text,
 )
 from kei_exp.transcription.vlm import DoclingVlm, whole_page_renders
 
@@ -159,6 +173,542 @@ SURYA_PAGE_BYTES = 8  # the RGB page (4); Surya's resized copy of it while its r
 VLM_PAGE_BYTES = 12   # each page render of Docling's: its RGBA bytes (4) and their PIL copy (4); the image the VLM
                       # reads converted to RGB, and the debug report's RGBA copy of it (4)
 ARTWORK_CONTEXT = 24  # pt of real page a recovery reads around artwork that looped on an empty figure
+MIN_BAND_SPLIT_HEIGHT_PT = 80.0
+MIN_BAND_SLICE_PT = 40.0
+MAX_BAND_SPLIT_DEPTH = 3
+WHOLE_PAGE_AREA_SKIP_RATIO = 0.9
+_EMPTY_RETRY_REASONS = (
+    "empty recognition remains unresolved after an unreliable text-bearing generation",
+    "came back empty after Surya rejected its full-page output",
+)
+
+
+def _sub_emit(ordinal: int, base_sink: Emit) -> Emit:
+    """Route internal retry/split events back to `ordinal` while preserving cancel/log signals."""
+    def _emit(event: Event) -> None:
+        if event["type"] == "phase":
+            return
+        if event["type"] in PAGE_EVENTS:
+            event = {**event, "page": ordinal}
+        base_sink(event)
+    return _emit
+
+
+def _remap_emit(ordinals: Sequence[int], base_sink: Emit) -> Emit:
+    """Route 1-based sub-batch events back to their true run ordinals."""
+    def _emit(event: Event) -> None:
+        if event["type"] in PAGE_EVENTS:
+            event = {**event, "page": ordinals[event["page"] - 1]}
+        base_sink(event)
+    return _emit
+
+
+def _empty_figure_record(ordinal: int, crop: Crop) -> PageRecord:
+    _, _, image = crop
+    w, h = image.size
+    return PageRecord(
+        page=ordinal,
+        region=region_info(crop),
+        image=image,
+        seconds=None,
+        input_tokens=0,
+        output_tokens=0,
+        stop=None,
+        capped=False,
+        payload={"blocks": [], "image_bbox": [0.0, 0.0, float(w), float(h)]},
+        stats={"blocks": 0, "errors": 0, "skipped": 0, "input_tokens": 0, "output_tokens": 0, "capped": False},
+        markdown="",
+        text="",
+        incomplete=None,
+        source_page=None,
+    )
+
+
+def _is_empty_retry_candidate(record: PageRecord) -> bool:
+    return record.incomplete is not None and any(reason in record.incomplete for reason in _EMPTY_RETRY_REASONS)
+
+
+def _sum_tokens(values: Iterable[int | None]) -> int | None:
+    vals = list(values)
+    return sum(vals) if all(v is not None for v in vals) else None
+
+
+def _offset_block(block: dict, dx: float, dy: float) -> dict:
+    bbox = block["bbox"]
+    updated = {**block, "bbox": [float(bbox[0]) + dx, float(bbox[1]) + dy, float(bbox[2]) + dx, float(bbox[3]) + dy]}
+    polygon = block.get("polygon")
+    if polygon:
+        updated["polygon"] = [[float(px) + dx, float(py) + dy] for px, py in polygon]
+    return updated
+
+
+def _remap_block_to_parent(block: dict, sub_transform: CropTransform, parent_transform: CropTransform) -> dict:
+    l, t, r, b = (float(v) for v in block["bbox"])
+    ul, ut, ur, ub = sub_transform.to_unit_points((l, t, r, b))
+    updated = {
+        **block,
+        "bbox": [
+            (ul - parent_transform.origin_x) / parent_transform.pt_per_px_x,
+            (ut - parent_transform.origin_y) / parent_transform.pt_per_px_y,
+            (ur - parent_transform.origin_x) / parent_transform.pt_per_px_x,
+            (ub - parent_transform.origin_y) / parent_transform.pt_per_px_y,
+        ],
+    }
+    polygon = block.get("polygon")
+    if polygon:
+        remapped_poly = []
+        for sx, sy in polygon:
+            ux, uy, _, _ = sub_transform.to_unit_points((float(sx), float(sy), float(sx), float(sy)))
+            remapped_poly.append([
+                (ux - parent_transform.origin_x) / parent_transform.pt_per_px_x,
+                (uy - parent_transform.origin_y) / parent_transform.pt_per_px_y,
+            ])
+        updated["polygon"] = remapped_poly
+    return updated
+
+
+def _crop_height_pt(region: Region, image: Image.Image) -> float:
+    if region.transform is not None:
+        return image.height * region.transform.pt_per_px_y
+    return float(region.bbox[3] - region.bbox[1])
+
+
+def _pad_crop_white(page_no: int, region: Region, image: Image.Image, dpi: int) -> tuple[CropPlan, Image.Image, int, int]:
+    transform = region.transform
+    assert transform is not None
+    pad_x = round(TEXT_MARGIN / transform.pt_per_px_x)
+    pad_y = round(TEXT_MARGIN / transform.pt_per_px_y)
+    new_width, new_height = image.width + 2 * pad_x, image.height + 2 * pad_y
+    check_render_size(new_width, new_height, page_no, dpi)
+    padded = ImageOps.expand(image, border=(pad_x, pad_y, pad_x, pad_y), fill="white")
+    new_transform = transform._replace(
+        origin_x=transform.origin_x - pad_x * transform.pt_per_px_x,
+        origin_y=transform.origin_y - pad_y * transform.pt_per_px_y,
+    )
+    new_region = replace(region, transform=new_transform)
+    return (page_no, new_region, padded.size), padded, pad_x, pad_y
+
+
+def _band_split_and_transcribe(
+    transcriber: Transcriber,
+    execution: Execution,
+    page_no: int,
+    parent_region: Region,
+    parent_image: Image.Image,
+    parent_record: PageRecord,
+    ordinal: int,
+    sink: Emit,
+) -> PageRecord:
+    assert execution.crop_dpi is not None and parent_region.transform is not None
+    dpi = execution.crop_dpi
+    pt_per_px_y = parent_region.transform.pt_per_px_y
+
+    def _split_node(
+        reg: Region,
+        img: Image.Image,
+        depth: int,
+        top_px: int,
+    ) -> tuple[list[dict], list[int | None], list[int | None], str | None]:
+        assert reg.transform is not None
+        split_y = horizontal_split_y(
+            img, reg.transform.pt_per_px_y,
+            min_height_pt=MIN_BAND_SPLIT_HEIGHT_PT, min_slice_pt=MIN_BAND_SLICE_PT,
+        )
+        if split_y is None:
+            return [], [], [], "crop height below minimum band split size"
+        w, h = img.size
+        check_render_size(w, split_y, page_no, dpi)
+        check_render_size(w, h - split_y, page_no, dpi)
+        s0_img = img.crop((0, 0, w, split_y))
+        s1_img = img.crop((0, split_y, w, h))
+        extra_images: list[Image.Image] = []
+        try:
+            split_pt = min(reg.bbox[3], reg.bbox[1] + split_y * reg.transform.pt_per_px_y)
+            s0_reg = replace(reg, bbox=(reg.bbox[0], reg.bbox[1], reg.bbox[2], split_pt), transform=reg.transform)
+            s1_reg = replace(
+                reg,
+                bbox=(reg.bbox[0], split_pt, reg.bbox[2], reg.bbox[3]),
+                transform=reg.transform._replace(origin_y=reg.transform.origin_y + split_y * reg.transform.pt_per_px_y),
+            )
+            sub_call = replace(execution, ocr_regions=(), batch=None)
+            sub_outcome = transcriber.transcribe(
+                sub_call,
+                [(page_no, s0_reg, s0_img), (page_no, s1_reg, s1_img)],
+                _sub_emit(ordinal, sink),
+            )
+            for rec in sub_outcome.pages:
+                if rec.image is not None and rec.image is not s0_img and rec.image is not s1_img:
+                    extra_images.append(rec.image)
+            if len(sub_outcome.pages) != 2:
+                return [], [], [], "band split returned unexpected record count"
+
+            all_blocks: list[dict] = []
+            in_toks: list[int | None] = []
+            out_toks: list[int | None] = []
+            slices = ((s0_reg, s0_img, sub_outcome.pages[0], top_px),
+                      (s1_reg, s1_img, sub_outcome.pages[1], top_px + split_y))
+            for s_reg, s_img, s_rec, s_top_px in slices:
+                if s_rec.capped:
+                    if depth + 1 < MAX_BAND_SPLIT_DEPTH and _crop_height_pt(s_reg, s_img) >= MIN_BAND_SPLIT_HEIGHT_PT:
+                        sub_blocks, sub_in, sub_out, err = _split_node(s_reg, s_img, depth + 1, s_top_px)
+                        if err is not None:
+                            return [], [], [], err
+                        all_blocks.extend(sub_blocks)
+                        in_toks.extend(sub_in)
+                        out_toks.extend(sub_out)
+                        continue
+                    if _crop_height_pt(s_reg, s_img) >= MIN_BAND_SPLIT_HEIGHT_PT or s_reg.kind == "text":
+                        return [], [], [], s_rec.incomplete or "band slice remained capped at max split depth"
+                if (
+                    _is_empty_retry_candidate(s_rec)
+                    or (s_rec.capped and _crop_height_pt(s_reg, s_img) < MIN_BAND_SPLIT_HEIGHT_PT)
+                ) and s_reg.kind != "text":
+                    (_, padded_reg, _), padded_img, pad_x, pad_y = _pad_crop_white(page_no, s_reg, s_img, dpi)
+                    try:
+                        pad_outcome = transcriber.transcribe(
+                            replace(execution, ocr_regions=(), batch=None),
+                            [(page_no, padded_reg, padded_img)],
+                            _sub_emit(ordinal, sink),
+                        )
+                        for rec in pad_outcome.pages:
+                            if rec.image is not None and rec.image is not padded_img:
+                                extra_images.append(rec.image)
+                    finally:
+                        padded_img.close()
+                    if len(pad_outcome.pages) != 1:
+                        return [], [], [], "padded band retry returned unexpected record count"
+                    pad_rec = pad_outcome.pages[0]
+                    if pad_rec.incomplete is not None:
+                        return [], [], [], pad_rec.incomplete
+                    for blk in pad_rec.payload.get("blocks", []):
+                        all_blocks.append(_offset_block(blk, -pad_x, s_top_px - pad_y))
+                    in_toks.append(pad_rec.input_tokens)
+                    out_toks.append(pad_rec.output_tokens)
+                    continue
+                if s_rec.incomplete is not None:
+                    return [], [], [], s_rec.incomplete
+                for blk in s_rec.payload.get("blocks", []):
+                    all_blocks.append(_offset_block(blk, 0.0, float(s_top_px)))
+                in_toks.append(s_rec.input_tokens)
+                out_toks.append(s_rec.output_tokens)
+            return all_blocks, in_toks, out_toks, None
+        finally:
+            s0_img.close()
+            s1_img.close()
+            for extra in extra_images:
+                extra.close()
+
+    blocks, in_toks, out_toks, err = _split_node(parent_region, parent_image, 0, 0)
+    if err is not None:
+        if "capped" in err and parent_record.incomplete:
+            return parent_record
+        if parent_record.incomplete and err not in parent_record.incomplete:
+            return replace(parent_record, incomplete=f"{parent_record.incomplete}; {err}")
+        return parent_record if parent_record.incomplete else replace(parent_record, incomplete=err)
+
+    html = "\n".join(b["html"] for b in blocks if not b.get("skipped"))
+    markdown, unreadable = html_export.markdown(html_export.converter(), html, f"{execution.pdf.stem}-{ordinal}")
+    if unreadable:
+        reason = f"page {ordinal}: Docling could not read Surya's HTML: {unreadable}"
+        base = parent_record.incomplete or ""
+        return replace(parent_record, incomplete=f"{base}; {reason}".strip("; "))
+    input_tokens = _sum_tokens(in_toks)
+    output_tokens = _sum_tokens(out_toks)
+    return PageRecord(
+        page=ordinal,
+        region=region_info((page_no, parent_region, parent_image.size)),
+        image=parent_image,
+        seconds=None,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        stop=None,
+        capped=False,
+        payload={"blocks": blocks, "image_bbox": [0.0, 0.0, float(parent_image.width), float(parent_image.height)]},
+        stats={
+            "blocks": len(blocks),
+            "errors": sum(1 for b in blocks if b.get("error")),
+            "skipped": sum(1 for b in blocks if b.get("skipped")),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "capped": False,
+        },
+        markdown=markdown,
+        text=html_to_text(html),
+        incomplete=None,
+        source_page=None,
+    )
+
+
+def _apply_crop_resilience(
+    transcriber: Transcriber,
+    execution: Execution,
+    outcome: Transcription,
+    crops: list[Crop],
+    plans: list[CropPlan],
+    inputs: Inventory | None,
+    costs: list[int] | None,
+    pages: PageSource,
+    images: list[Image.Image],
+    first: int,
+    emit: Emit,
+    sink: Emit,
+    book: BookPages | None,
+    recover: Callable[[int], CropPlan] | None,
+    render_lock: threading.Lock,
+    context_retried: set[int],
+) -> Transcription:
+    assert execution.crop_dpi is not None
+    updated_pages: list[PageRecord] = []
+    changed = False
+    for idx, record in enumerate(outcome.pages):
+        ordinal = first + idx
+        page_no, region, image = crops[idx]
+        if record.capped and _crop_height_pt(region, image) >= MIN_BAND_SPLIT_HEIGHT_PT:
+            updated_pages.append(
+                _band_split_and_transcribe(transcriber, execution, page_no, region, image, record, ordinal, sink)
+            )
+            changed = True
+            continue
+        small_capped = record.capped and _crop_height_pt(region, image) < MIN_BAND_SPLIT_HEIGHT_PT
+        if (
+            (small_capped or (not record.capped and _is_empty_retry_candidate(record)))
+            and ordinal not in context_retried
+            and region.kind in ("figure", "band", "column")
+        ):
+            is_hybrid_artwork = (
+                region.kind == "figure"
+                and ordinal <= len(execution.ocr_regions)
+                and recover is not None
+                and region.bbox == execution.ocr_regions[ordinal - 1].bbox
+            )
+            if is_hybrid_artwork:
+                assert recover is not None
+                with render_lock:
+                    new_plan = recover(ordinal)
+                    new_num, new_region, new_size = new_plan
+                    if costs is not None:
+                        assert crop_costs([new_plan])[0] <= costs[ordinal - 1], "recovery over its budget"
+                    new_image = render_region(pages.page(new_num), new_region, execution.crop_dpi)
+                    assert new_image.size == new_size
+                image.close()
+                plans[ordinal - 1] = new_plan
+                if inputs is not None and ordinal - 1 < len(inputs.inputs):
+                    inputs.inputs[ordinal - 1] = replace(inputs.inputs[ordinal - 1], crop=new_plan)
+                crops[idx] = (new_num, new_region, new_image)
+                images.append(new_image)
+                announce(emit, new_plan, ordinal, book)
+                context_retried.add(ordinal)
+                try:
+                    sub_outcome = transcriber.transcribe(
+                        replace(execution, ocr_regions=(execution.ocr_regions[ordinal - 1],), batch=None),
+                        [crops[idx]],
+                        _sub_emit(ordinal, sink),
+                    )
+                except ArtworkNeedsContext:
+                    updated_pages.append(replace(record, image=new_image))
+                    changed = True
+                    continue
+            else:
+                new_plan, padded_img, _, _ = _pad_crop_white(page_no, region, image, execution.crop_dpi)
+                image.close()
+                plans[ordinal - 1] = new_plan
+                if inputs is not None and ordinal - 1 < len(inputs.inputs):
+                    inputs.inputs[ordinal - 1] = replace(inputs.inputs[ordinal - 1], crop=new_plan)
+                crops[idx] = (page_no, new_plan[1], padded_img)
+                images.append(padded_img)
+                announce(emit, new_plan, ordinal, book)
+                context_retried.add(ordinal)
+                sub_outcome = transcriber.transcribe(
+                    replace(execution, ocr_regions=(), batch=None),
+                    [crops[idx]],
+                    _sub_emit(ordinal, sink),
+                )
+            retried = replace(sub_outcome.pages[0], page=ordinal)
+            if retried.image is not None and retried.image is not crops[idx][2]:
+                images.append(retried.image)
+            if (
+                not small_capped
+                and retried.capped
+                and _crop_height_pt(crops[idx][1], crops[idx][2]) >= MIN_BAND_SPLIT_HEIGHT_PT
+            ):
+                retried = _band_split_and_transcribe(
+                    transcriber, execution, crops[idx][0], crops[idx][1], crops[idx][2], retried, ordinal, sink
+                )
+            updated_pages.append(retried)
+            changed = True
+            continue
+        updated_pages.append(record)
+    if not changed:
+        return outcome
+    has_incomplete = bool(outcome.unattributed or any(r.incomplete is not None for r in updated_pages))
+    advice = (outcome.advice or ADVICE) if has_incomplete else None
+    return replace(outcome, pages=updated_pages, advice=advice)
+
+
+def _retry_empty_whole_pages(
+    execution: Execution,
+    recognized: Transcription,
+    plans: list[CropPlan],
+    pages: PageSource,
+    sink: Emit,
+    emit: Emit,
+) -> Transcription:
+    assert execution.crop_dpi is not None and execution.model is not None
+    transcriber = TRANSCRIBERS[SuryaOcr.kind]
+    render_lock = threading.Lock()
+    updated_pages: list[PageRecord] = []
+    changed = False
+    for record in recognized.pages:
+        plan = plans[record.page - 1]
+        page_no, parent_region, parent_size = plan
+        if not (
+            parent_region.kind == "page"
+            and parent_region.ink > 0
+            and not hybrid._has_text(record)
+            and (record.incomplete is None or _is_empty_retry_candidate(record))
+        ):
+            updated_pages.append(record)
+            continue
+        parent_area = max(0.0, parent_region.bbox[2] - parent_region.bbox[0]) * max(
+            0.0, parent_region.bbox[3] - parent_region.bbox[1]
+        )
+        page = pages.page(page_no)
+        try:
+            sub_regions = find_regions(
+                page,
+                page_no,
+                layout_model=DEFAULT_LAYOUT_MODEL,
+                keep_margins=MODELS[execution.model].keep_margins,
+            )
+            if not sub_regions:
+                updated_pages.append(record)
+                continue
+            if len(sub_regions) == 1 and sub_regions[0].kind == "page" and parent_area > 0:
+                sx0, sy0, sx1, sy1 = sub_regions[0].bbox
+                sub_area = max(0.0, sx1 - sx0) * max(0.0, sy1 - sy0)
+                if sub_area >= WHOLE_PAGE_AREA_SKIP_RATIO * parent_area:
+                    updated_pages.append(record)
+                    continue
+            sub_plans = [plan_region(page, page_no, sub_region, execution.crop_dpi) for sub_region in sub_regions]
+        except (CutError, OSError) as error:
+            sink({"type": "log", "text": f"Whole-page OCR cut retry skipped on page {page_no}: {error}"})
+            updated_pages.append(record)
+            continue
+
+        assert parent_region.transform is not None
+        sub_images: list[Image.Image] = []
+        sub_crops: list[Crop] = []
+        try:
+            for sub_page_no, sub_region, sub_size in sub_plans:
+                img = render_region(page, sub_region, execution.crop_dpi)
+                assert img.size == sub_size
+                sub_images.append(img)
+                sub_crops.append((sub_page_no, sub_region, img))
+            sub_call = replace(execution, ocr_regions=(), batch=None)
+            sub_emit = _sub_emit(record.page, sink)
+            skipped_idx = {
+                i for i, (_, reg, img) in enumerate(sub_crops)
+                if reg.kind == "figure" and reg.ink == 0.0 and crop_is_inkless(img)
+            }
+            if skipped_idx:
+                active_idx = [i for i in range(len(sub_crops)) if i not in skipped_idx]
+                if not active_idx:
+                    max_tok = MODELS[execution.model].max_new_tokens
+                    header = {"prompt": None, "scale": None, "max_size": None,
+                              "max_output_tokens": max_tok, "generation_params": None, "errors": []}
+                    sub_outcome = Transcription(
+                        header,
+                        [_empty_figure_record(i + 1, sub_crops[i]) for i in range(len(sub_crops))],
+                        None, None,
+                    )
+                else:
+                    raw_outcome = transcriber.transcribe(
+                        sub_call, [sub_crops[i] for i in active_idx], sub_emit,
+                    )
+                    active_iter = iter(raw_outcome.pages)
+                    merged_sub = [
+                        _empty_figure_record(i + 1, sub_crops[i]) if i in skipped_idx
+                        else replace(next(active_iter), page=i + 1)
+                        for i in range(len(sub_crops))
+                    ]
+                    sub_outcome = replace(raw_outcome, pages=merged_sub)
+            else:
+                sub_outcome = transcriber.transcribe(sub_call, sub_crops, sub_emit)
+            for sub_rec in sub_outcome.pages:
+                if sub_rec.image is not None and not any(sub_rec.image is img for img in sub_images):
+                    sub_images.append(sub_rec.image)
+            if len(sub_outcome.pages) == len(sub_crops):
+                sub_outcome = _apply_crop_resilience(
+                    transcriber,
+                    sub_call,
+                    sub_outcome,
+                    sub_crops,
+                    sub_plans,
+                    None,
+                    None,
+                    pages,
+                    sub_images,
+                    1,
+                    lambda _ev: None,
+                    sub_emit,
+                    None,
+                    None,
+                    render_lock,
+                    set(),
+                )
+        finally:
+            for img in sub_images:
+                img.close()
+
+        all_blocks: list[dict] = []
+        reasons: list[str] = []
+        for sub_plan, sub_rec in zip(sub_plans, sub_outcome.pages):
+            _, sub_region, _ = sub_plan
+            assert sub_region.transform is not None
+            if sub_rec.incomplete:
+                reasons.append(sub_rec.incomplete)
+            for blk in sub_rec.payload.get("blocks", []):
+                all_blocks.append(_remap_block_to_parent(blk, sub_region.transform, parent_region.transform))
+        html = "\n".join(b["html"] for b in all_blocks if not b.get("skipped"))
+        markdown, unreadable = html_export.markdown(html_export.converter(), html, f"{execution.pdf.stem}-{record.page}")
+        if unreadable:
+            reasons.append(f"page {page_no}: Docling could not read Surya's HTML: {unreadable}")
+        in_tok = _sum_tokens(r.input_tokens for r in sub_outcome.pages)
+        out_tok = _sum_tokens(r.output_tokens for r in sub_outcome.pages)
+        capped = any(r.capped for r in sub_outcome.pages)
+        merged = PageRecord(
+            page=record.page,
+            region=record.region,
+            image=None,
+            seconds=None,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            stop=None,
+            capped=capped,
+            payload={
+                "blocks": all_blocks,
+                "image_bbox": record.payload.get("image_bbox", [0.0, 0.0, float(parent_size[0]), float(parent_size[1])]),
+            },
+            stats={
+                "blocks": len(all_blocks),
+                "errors": sum(1 for b in all_blocks if b.get("error")),
+                "skipped": sum(1 for b in all_blocks if b.get("skipped")),
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "capped": capped,
+            },
+            markdown=markdown,
+            text=html_to_text(html),
+            incomplete="; ".join(reasons) or None,
+            source_page=None,
+        )
+        updated_pages.append(merged)
+        changed = True
+    if not changed:
+        return recognized
+    has_incomplete = bool(recognized.unattributed or any(r.incomplete is not None for r in updated_pages))
+    advice = (recognized.advice or ADVICE) if has_incomplete else None
+    return replace(recognized, pages=updated_pages, advice=advice)
 
 
 def page_events(emit: Emit, inputs: Inventory) -> Emit:
@@ -282,6 +832,7 @@ def transcribe(execution: Execution, kind: str, inputs: Inventory, plans: list[C
                 emit({"type": "cancel_point"})  # a cancelled run renders no further batch
                 call = replace(execution, batch=(first, batch.stop))
                 images: list[Image.Image] = []  # every raster this batch makes, its records' included: closed below
+                context_retried: set[int] = set()
                 try:
                     crops = None
                     if plans is not None:
@@ -299,7 +850,41 @@ def transcribe(execution: Execution, kind: str, inputs: Inventory, plans: list[C
                             prefetched = prefetch_pool.submit(_render_batch, batch_list[idx + 1])
                     for attempt in range(2):
                         try:
-                            outcome = transcriber.transcribe(call, crops, sink)
+                            if kind == SuryaOcr.kind and crops is not None and execution.cut == "auto":
+                                skipped_idx = {
+                                    i for i, (_, reg, img) in enumerate(crops)
+                                    if reg.kind == "figure" and reg.ink == 0.0 and crop_is_inkless(img)
+                                }
+                            else:
+                                skipped_idx = set()
+                            if skipped_idx:
+                                active_idx = [i for i in range(len(crops)) if i not in skipped_idx]
+                                if not active_idx:
+                                    max_tok = MODELS[execution.model].max_new_tokens if execution.model else None
+                                    header = {"prompt": None, "scale": None, "max_size": None,
+                                              "max_output_tokens": max_tok, "generation_params": None, "errors": []}
+                                    outcome = Transcription(
+                                        header,
+                                        [_empty_figure_record(first + i, crops[i]) for i in range(len(crops))],
+                                        None, None,
+                                    )
+                                    break
+                                active_crops = [crops[i] for i in active_idx]
+                                active_ordinals = [first + i for i in active_idx]
+                                sub_outcome = transcriber.transcribe(
+                                    replace(call, ocr_regions=(), batch=None),
+                                    active_crops,
+                                    _remap_emit(active_ordinals, sink),
+                                )
+                                active_iter = iter(sub_outcome.pages)
+                                merged_pages = [
+                                    _empty_figure_record(first + i, crops[i]) if i in skipped_idx
+                                    else replace(next(active_iter), page=first + i)
+                                    for i in range(len(crops))
+                                ]
+                                outcome = replace(sub_outcome, pages=merged_pages)
+                            else:
+                                outcome = transcriber.transcribe(call, crops, sink)
                             break
                         except ArtworkNeedsContext as error:
                             if recover is None or crops is None or pages is None:
@@ -307,10 +892,13 @@ def transcribe(execution: Execution, kind: str, inputs: Inventory, plans: list[C
                             if attempt:
                                 raise IncompleteConversionError(
                                     "Bounded artwork recovery exhausted; output not written") from error
+                            context_retried.update(error.ordinals)
                             emit({"type": "log", "text": f"Retrying artwork inputs {error.ordinals} with page context."})
                             for ordinal in error.ordinals:
                                 with render_lock:
                                     plans[ordinal - 1] = number, region, _ = recover(ordinal)  # planned, not rendered
+                                    if ordinal - 1 < len(inputs.inputs):
+                                        inputs.inputs[ordinal - 1] = replace(inputs.inputs[ordinal - 1], crop=plans[ordinal - 1])
                                     assert crop_costs([plans[ordinal - 1]])[0] <= costs[ordinal - 1], "recovery over its budget"
                                     crops[ordinal - first][2].close()
                                     images.append(render_region(pages.page(number), region, execution.crop_dpi))
@@ -318,6 +906,11 @@ def transcribe(execution: Execution, kind: str, inputs: Inventory, plans: list[C
                                 announce(emit, plans[ordinal - 1], ordinal, None)
                     else:
                         raise AssertionError("The bounded artwork recovery must return or raise")
+                    if kind == SuryaOcr.kind and crops is not None and plans is not None and pages is not None:
+                        outcome = _apply_crop_resilience(
+                            transcriber, execution, outcome, crops, plans, inputs, costs, pages, images,
+                            first, emit, sink, inputs.book, recover, render_lock, context_retried,
+                        )
                     images += [record.image for record in outcome.pages if record.image is not None]
                     if debug is not None and crops is not None and execution.transcriber == hybrid.KIND:
                         debug.save(crops=((first + index, image) for index, (_, _, image) in enumerate(crops)))
@@ -594,6 +1187,10 @@ def _supplement(execution: Execution, inputs: Inventory, emit: Emit, debug: Debu
             ocr_inputs = inventory(sorted({plan[0] for plan in plans}), plans, None)
             recognized = transcribe(execution, MODELS[execution.model].kind, ocr_inputs, plans, costs, pages, emit,
                                     debug, recover)
+            if MODELS[execution.model].kind == SuryaOcr.kind:
+                recognized = _retry_empty_whole_pages(
+                    execution, recognized, plans, pages, page_events(emit, ocr_inputs), emit,
+                )
     except CutError as error:
         raise ConversionError(f"Artwork crop failed: {error}") from error
     return hybrid.supplement(native, recognized, plans, anchors, tables), execution

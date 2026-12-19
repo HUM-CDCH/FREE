@@ -307,7 +307,11 @@ FREE's normative product and safety contract is:
    occurrences, before permitting single-block recovery when no endpoint boundary pair exists), batch-body and archival
    selection prompts (including `PremiseWindows` when archival leaves are present, retaining canonical table-cell
    selections) discourage printed field-name prefixes, and resolution explicitly recognizes repeated or reprinted
-   entries for the same item.
+   entries for the same item. On automatic full-context `batches_version: 2` record overflow with an array-containing
+   schema, an exact token counter, and prompt/schema overhead at most half of the window's 6,144-token input capacity
+   (excluding NuExtract routes), window partitioning likewise uses the 12,288-token cap while generation retains the
+   full served context reserve, and settled waves of multi-context array runs deterministically pre-split subsequent
+   waves after two consecutive top-level length truncations.
    With `document_overflow: "batches"`, an oversized source or single field is read over whole passage windows
    (indivisible oversized passages are refused before capture). With the new default, a record field explicitly marked
    `evidencePolicy: derived` can request a calculation or synthesis. Its typed value is retained

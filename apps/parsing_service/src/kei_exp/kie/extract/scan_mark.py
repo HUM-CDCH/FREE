@@ -282,13 +282,18 @@ def read(crop: np.ndarray, *, desktop: bool = False, seconds: float = SECONDS) -
             if done.returncode:
                 raise OSError(done.stderr.decode("utf-8", "replace")[-200:])
             output = done.stdout
+        crop_height, crop_width = crop.shape[:2]
         words = []
         for row in output.decode("utf-8").splitlines()[1:]:
             cells = row.split("\t")
             if cells[0] == "5" and cells[11].strip():  # a word; its box is left, top, width, height
                 left, top, width, height = (int(cell) for cell in cells[6:10])
-                words.append(Word(cells[11], (left - PAD_PX, top - PAD_PX, left + width - PAD_PX,
-                                              top + height - PAD_PX), tuple(int(cell) for cell in cells[1:5])))
+                wx0, wy0, wx1, wy1 = left - PAD_PX, top - PAD_PX, left + width - PAD_PX, top + height - PAD_PX
+                if wx1 <= 0 or wy1 <= 0 or wx0 >= crop_width or wy0 >= crop_height:
+                    continue
+                cx0, cy0, cx1, cy1 = max(0, wx0), max(0, wy0), min(crop_width, wx1), min(crop_height, wy1)
+                if cx0 < cx1 and cy0 < cy1:
+                    words.append(Word(cells[11], (cx0, cy0, cx1, cy1), tuple(int(cell) for cell in cells[1:5])))
         return words
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as error:
         # OCR text and host paths must not enter Desktop diagnostics.

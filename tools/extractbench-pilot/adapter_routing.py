@@ -24,6 +24,9 @@ from adapter_constraints import (  # noqa: E402
     _merge_all_of,
     _summarize_branch,
     normalized,
+    remap_citation_parts,
+    sanitize_for_public_schema,  # noqa: F401
+    sanitize_for_public_schema_with_map,
 )
 
 _META_PREFIX_RE = re.compile(r"^__free_meta(?:_(\d+))?__(.+)$")
@@ -617,6 +620,7 @@ def _project_citations(
     meta_public_map: dict[str, str],
     citations: dict[tuple[str, int], tuple[int, dict[tuple[float, float, float, float] | None, None]]],
     from_metadata_read: bool = False,
+    array_index_maps: dict[tuple[str | int, ...], dict[int, int]] | None = None,
 ) -> None:
     for link in evidence_links:
         if (
@@ -641,9 +645,12 @@ def _project_citations(
                 if parts and parts[0] in meta_public_map:
                     continue
                 parts = [collection, index, *parts]
+        remapped_parts = remap_citation_parts(parts, array_index_maps) if array_index_maps else parts
+        if remapped_parts is None:
+            continue
         value: Any = data
         field = ""
-        for part in parts:
+        for part in remapped_parts:
             if isinstance(part, str) and isinstance(value, dict) and part in value:
                 field += ("." if field else "") + part
             elif type(part) is int and isinstance(value, list) and 0 <= part < len(value):
@@ -717,128 +724,6 @@ def _project_citations(
                 add(span, 2, [span.get("bbox_pt")], fallback_page=link_page)
 
 
-def _raw_allows_null(raw_spec: dict[str, Any], root_schema: dict[str, Any], seen: set[str] | None = None) -> bool:
-    if not isinstance(raw_spec, dict):
-        return False
-    if "$ref" in raw_spec:
-        ref = raw_spec["$ref"]
-        if isinstance(ref, str) and ref.startswith("#/"):
-            seen_refs = set(seen or ())
-            if ref in seen_refs:
-                return False
-            seen_refs.add(ref)
-            target: Any = root_schema
-            for name in ref[2:].split("/"):
-                target = target[name.replace("~1", "/").replace("~0", "~")]
-            if _raw_allows_null(target, root_schema, seen_refs):
-                return True
-    t = raw_spec.get("type")
-    if t == "null" or (isinstance(t, list) and "null" in t):
-        return True
-    for key in ("anyOf", "oneOf", "allOf"):
-        for branch in raw_spec.get(key) or ():
-            if _raw_allows_null(branch, root_schema, seen):
-                return True
-    return False
-
-
-def _select_union_object_branch(val: dict[str, Any], raw_node: dict[str, Any], root_schema: dict[str, Any], resolve) -> dict[str, Any] | None:
-    node = dict(raw_node)
-    while "$ref" in node:
-        ref = node.pop("$ref")
-        if not isinstance(ref, str) or not ref.startswith("#/"):
-            break
-        target: Any = root_schema
-        for name in ref[2:].split("/"):
-            target = target[name.replace("~1", "/").replace("~0", "~")]
-        node = dict(target) | node
-    obj_branches: list[dict[str, Any]] = []
-    for key in ("oneOf", "anyOf"):
-        if isinstance(node.get(key), list):
-            for raw_b in node[key]:
-                if isinstance(raw_b, dict) and raw_b.get("type") != "null":
-                    rb = resolve(raw_b)
-                    if rb.get("type") == "object" or "properties" in rb:
-                        obj_branches.append(rb)
-    if len(obj_branches) < 2:
-        return None
-    best_branch: dict[str, Any] | None = None
-    best_score = (-10**9, -10**9)
-    for b in obj_branches:
-        b_props = b.get("properties") or {}
-        b_req = set(b.get("required") or ())
-        disqualified = False
-        score = 0
-        for p_k, p_raw in b_props.items():
-            p_spec = resolve(p_raw)
-            v_k = val.get(p_k)
-            if "const" in p_spec and v_k is not None:
-                if v_k == p_spec["const"]:
-                    score += 10
-                else:
-                    disqualified = True
-                    break
-            elif isinstance(p_spec.get("enum"), list) and v_k is not None:
-                if v_k in p_spec["enum"]:
-                    score += 5
-                else:
-                    disqualified = True
-                    break
-        if disqualified:
-            continue
-        non_null_hits = sum(1 for k in b_props if val.get(k) is not None)
-        missing_req = sum(1 for k in b_req if val.get(k) is None)
-        cand_score = (score + non_null_hits * 2 - missing_req * 3, -len(b_req))
-        if cand_score > best_score:
-            best_score = cand_score
-            best_branch = b
-    return best_branch
-
-
-def _sanitize_for_public_schema(data: Any, public_schema: dict[str, Any]) -> Any:
-    try:
-        import adapter_constraints
-        helper = getattr(adapter_constraints, "sanitize_for_public_schema", None)
-        if callable(helper):
-            return helper(data, public_schema)
-    except Exception:
-        pass
-    resolve = _make_resolver(public_schema)
-
-    def _clean(val: Any, raw_node: dict[str, Any]) -> Any:
-        union_obj = _select_union_object_branch(val, raw_node, public_schema, resolve) if isinstance(val, dict) else None
-        spec = union_obj if union_obj is not None else resolve(raw_node)
-        kind = spec.get("type")
-        if isinstance(val, dict) and kind == "object":
-            props = spec.get("properties") or {}
-            req = set(spec.get("required") or ())
-            out: dict[str, Any] = {}
-            for k, item_v in val.items():
-                raw_prop = props.get(k)
-                if raw_prop is None:
-                    if union_obj is None:
-                        out[k] = item_v
-                    continue
-                prop_spec = resolve(raw_prop)
-                nullable = _raw_allows_null(raw_prop, public_schema)
-                if item_v is None:
-                    if k in req:
-                        if prop_spec.get("type") == "array" and not nullable:
-                            out[k] = []
-                        else:
-                            out[k] = None
-                    elif nullable:
-                        out[k] = None
-                    continue
-                out[k] = _clean(item_v, raw_prop)
-            return out
-        if isinstance(val, list) and kind == "array" and isinstance(spec.get("items"), dict):
-            return [_clean(elem, spec["items"]) for elem in val]
-        return val
-
-    return _clean(data, public_schema)
-
-
 def project(
     collection: str | None,
     result: dict[str, Any],
@@ -890,6 +775,10 @@ def project(
     else:
         data = {**shared, **(records[0] if records else {})}
 
+    array_index_maps: dict[tuple[str | int, ...], dict[int, int]] = {}
+    if public_schema is not None:
+        data, array_index_maps = sanitize_for_public_schema_with_map(data, public_schema)
+
     citations: dict[tuple[str, int], tuple[int, dict[tuple[float, float, float, float] | None, None]]] = {}
     _project_citations(
         result.get("evidence", []),
@@ -900,6 +789,7 @@ def project(
         meta_public_map=meta_public_map,
         citations=citations,
         from_metadata_read=False,
+        array_index_maps=array_index_maps,
     )
     if metadata_result is not None:
         _project_citations(
@@ -911,10 +801,8 @@ def project(
             meta_public_map={},
             citations=citations,
             from_metadata_read=True,
+            array_index_maps=array_index_maps,
         )
-
-    if public_schema is not None:
-        data = _sanitize_for_public_schema(data, public_schema)
 
     return {
         "extracted_data": data,

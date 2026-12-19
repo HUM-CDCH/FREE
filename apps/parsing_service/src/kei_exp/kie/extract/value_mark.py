@@ -236,7 +236,8 @@ class _Part:
 def _wanted(link: dict, passages: Mapping[str, Passage]) -> list[list[_Part]]:
     """Every occurrence (`spans` and `alternatives`) of a link a value mark is placed for (ADR 0031, "Which links"):
     a version 1 link's `location`, a version 2 link's `spans` (and `alternatives` if present), a version 3 link's
-    `spans`/`alternatives` when its support is literal; never an `input`-precision link or a whole table."""
+    `spans`/`alternatives` when its support is literal; never an `input`-precision link, a celled whole table, or a
+    native uncelled table."""
     if link.get("precision") == "input":
         return []
     if link.get("location"):
@@ -282,7 +283,7 @@ def _wanted(link: dict, passages: Mapping[str, Passage]) -> list[list[_Part]]:
                         break
                     cell = matching[0]
                     is_primary_anchor = seg_id == link_segment and cell.cell_id == link_cell
-                elif passage.label == "Table":
+                elif passage.label == "Table" and not passage.ocr:
                     valid = False
                     break
                 else:
@@ -292,7 +293,8 @@ def _wanted(link: dict, passages: Mapping[str, Passage]) -> list[list[_Part]]:
                     cell = None
                     is_primary_anchor = False
             else:
-                if passage.label == "Table" or passage.table is not None or not 0 <= start <= end <= len(passage.text):
+                if passage.table is not None or (passage.label == "Table" and not passage.ocr) \
+                        or not 0 <= start <= end <= len(passage.text):
                     valid = False
                     break
                 cell = None

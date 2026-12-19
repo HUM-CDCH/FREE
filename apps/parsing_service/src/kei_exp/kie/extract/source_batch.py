@@ -748,6 +748,51 @@ def read_items(rows, shape, field, tools, joins, cuts, numbered, *, raw=False):
     return items, links, sources
 
 
+def select_regular_array_tables(evidence, nodes, scheduler=None):
+    """Select schema-compatible regular multi-column table groups matching `read_source_batch`."""
+    array_tables = {}
+    table_shapes = table_list_shapes(nodes)
+    summary_table_pids = set()
+    if not table_shapes:
+        return array_tables, table_shapes, summary_table_pids
+    all_arr_children = [c for n in table_shapes.values() for c in (n.children or ())]
+    has_scalar_root = any(n.type != "array" for n in nodes)
+    groups = (
+        scheduler.memo(
+            ("regular_table_groups", id(evidence), tuple(c.id for c in all_arr_children)),
+            lambda: discovery.extract_regular_table_groups(evidence, schema_nodes=all_arr_children),
+        )
+        if scheduler is not None
+        else discovery.extract_regular_table_groups(evidence, schema_nodes=all_arr_children)
+    )
+    for grp in groups:
+        if len(table_shapes) == 1:
+            target_arr = next(iter(table_shapes))
+        else:
+            scored = [
+                (discovery._schema_match_score(grp.table_passages, arr_node.children or ()), arr_name)
+                for arr_name, arr_node in table_shapes.items()
+            ]
+            scored.sort(key=lambda item: item[0], reverse=True)
+            best_score, target_arr = scored[0]
+            if best_score[0] <= 0 or (len(scored) > 1 and scored[1][0] == best_score):
+                continue
+        if has_scalar_root:
+            trimmed_grp, s_pids = _trim_trailing_summary_rows(grp)
+            if trimmed_grp is not None:
+                array_tables.setdefault(target_arr, []).append(trimmed_grp)
+                summary_table_pids.update(s_pids)
+        else:
+            array_tables.setdefault(target_arr, []).append(grp)
+    for arr_name, grps in list(array_tables.items()):
+        arr_children = table_shapes[arr_name].children or ()
+        if discovery.has_interrupted_regular_tables(evidence, grps, schema_nodes=arr_children):
+            del array_tables[arr_name]
+    if not array_tables:
+        table_shapes = {}
+    return array_tables, table_shapes, summary_table_pids
+
+
 def read_source_batch(evidence, schema, chat, counters, *, archive=(), premise_audit=None,
                       value_only_prompt=False, allow_long_literal=False, row_blocks=False,
                       spatial_forms=False, expand_reply=False, should_stop=None):
@@ -788,43 +833,9 @@ def read_source_batch(evidence, schema, chat, counters, *, archive=(), premise_a
     table_shapes = {}
     summary_table_pids = set()
     if row_blocks and not generated and not rows:
-        table_shapes = table_list_shapes(nodes)
-        if table_shapes:
-            all_arr_children = [c for n in table_shapes.values() for c in (n.children or ())]
-            has_scalar_root = any(n.type != "array" for n in nodes)
-            groups = (
-                scheduler.memo(
-                    ("regular_table_groups", id(evidence), tuple(c.id for c in all_arr_children)),
-                    lambda: discovery.extract_regular_table_groups(evidence, schema_nodes=all_arr_children),
-                )
-                if scheduler is not None
-                else discovery.extract_regular_table_groups(evidence, schema_nodes=all_arr_children)
-            )
-            for grp in groups:
-                if len(table_shapes) == 1:
-                    target_arr = next(iter(table_shapes))
-                else:
-                    scored = [
-                        (discovery._schema_match_score(grp.table_passages, arr_node.children or ()), arr_name)
-                        for arr_name, arr_node in table_shapes.items()
-                    ]
-                    scored.sort(key=lambda item: item[0], reverse=True)
-                    best_score, target_arr = scored[0]
-                    if best_score[0] <= 0 or (len(scored) > 1 and scored[1][0] == best_score):
-                        continue
-                if has_scalar_root:
-                    trimmed_grp, s_pids = _trim_trailing_summary_rows(grp)
-                    if trimmed_grp is not None:
-                        array_tables.setdefault(target_arr, []).append(trimmed_grp)
-                        summary_table_pids.update(s_pids)
-                else:
-                    array_tables.setdefault(target_arr, []).append(grp)
-            for arr_name, grps in list(array_tables.items()):
-                arr_children = table_shapes[arr_name].children or ()
-                if discovery.has_interrupted_regular_tables(evidence, grps, schema_nodes=arr_children):
-                    del array_tables[arr_name]
-            if not array_tables:
-                table_shapes = {}
+        array_tables, table_shapes, summary_table_pids = select_regular_array_tables(
+            evidence, nodes, scheduler=scheduler,
+        )
     if array_tables:
         table_ids = {p.id for grps in array_tables.values() for a in grps for p in a.table_passages} - summary_table_pids
         row_ids = {i for i, p in enumerate(evidence.passages, 1) if p.id in table_ids}

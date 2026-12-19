@@ -1,6 +1,6 @@
 # 0031: A value mark is placed from the source PDF
 
-Date: 2026-11-10 (amended 2026-12-07 for Issue #488). Status: proposed; amends [0029](0029-article-evidence-locates-its-value.md) (Studio draws a
+Date: 2026-11-10 (amended 2026-12-07 for Issue #488, 2026-12-19). Status: proposed; amends [0029](0029-article-evidence-locates-its-value.md) (Studio draws a
 value mark; decides its open items "narrowing a mark to its value ... and the gate it must pass" and "narrowing
 inside a table cell") and the Parsing Service's rule that Extraction reads canonical results only (it also reads the
 run's own `input.pdf`, to place a box and for nothing else).
@@ -75,8 +75,9 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
   A continued Article location or cross-segment alternative uses each target segment's own anchor boxes for its spans.
   A cell link is placed inside its cell's box from the cell's own text (and any alternative in another cell from that
   cell's box into `alternative_boxes_pt`). Not placed: a `supporting` passage (it does not print the value), an
-  `input`-precision link (it has no box to draw in), a whole table, and anything on a rotated page. A table the OCR model read is
-  always a whole table: only the PDF's own text yields cells (`transcription/native.py`).
+  `input`-precision link (it has no box to draw in), a celled whole table (`table is not None`) or native uncelled
+  table, and anything on a rotated page. Only the PDF's own text yields cells (`transcription/native.py`), so a coarse
+  OCR `Table` block (`table is None`) has no cells and may participate in placement as a single-box OCR block.
 - **Repeated printings and surroundings (amended 2026-12-07).** The characters whose middle lies in the anchor's box,
   within 1 pt (every box of a block printed in several places), are compared with the segment's text after both are folded: no
   white space, hyphens or NULs, since two readers break lines differently; ligatures unfolded; one quotation mark.
@@ -96,10 +97,14 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
   each side edge. And each of the value's own boxes must lie on ink. A block counts as read from the PDF's own text
   only under the `native` or `hybrid` transcriber and with no crop; every other block is checked. A scan without a
   text layer, or a page with too few tokens to judge, is left to the page image.
-- **Scanned pages from the page image, where no text layer places the value** (amended 2026-11-10, 2026-12-07). A block the OCR
-  model read, of one box and not a table cell, that the rule above did not place is read once more, only for where
+- **Scanned pages from the page image, where no text layer places the value** (amended 2026-11-10, 2026-12-07,
+  2026-12-19). A block the OCR model read, of one box and not a table cell (including a coarse OCR `Table` block with
+  `table is None`), that the rule above did not place is read once more, only for where
   its words print: its crop of the rendered page (the block's box and 2 pt around it, bordered in its own paper
-  tone) goes to Tesseract, which returns words with their boxes. Canonical text stays the only text; the second
+  tone) goes to Tesseract, which returns words with their boxes. Words lying wholly outside the unpadded crop are
+  discarded as border artifacts, and words overlapping the crop that overshoot only into the paper-tone padding are
+  clamped to the crop bounds; `Scan.place` still grows every chosen word box by one pixel and refuses any mark that
+  reaches past the crop's edge (`"at the crop's edge"`). Canonical text stays the only text; the second
   reading changes no value, span or anchor. Both readings are folded as above and aligned whole, and an occurrence is
   placed only if all of this holds:
   - the folded occurrence with 8 folded characters on each side is widened (doubling context until unique in the second
@@ -177,7 +182,7 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
 - From the page image, coverage is partial by design. Not placed: a value beside punctuation its span leaves out,
   a part of a word, a word broken at a line end whose hyphen canonical text dropped, a value whose letters print
   again in its block (a short number inside a longer one), a value the two readers spell differently at or beside
-  it, a block of several boxes, a table, a rotated page, and a block whose reading is out of order (2 of the 14
+  it, a block of several boxes, a celled or native table, a rotated page, and a block whose reading is out of order (2 of the 14
   measured crops). On those crops that left 26 of 56 whole-word values placed on pages with no text layer. What
   remains possible is what any reading of text allows: a reader that misses the value where it prints and reads
   the same letters, in the same surroundings, elsewhere. Not measured: values as researchers cite them (the saved

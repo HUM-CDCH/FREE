@@ -25,14 +25,14 @@ from kei_exp.kie.extract.contexts import (GROUPING_VERSION, Context, assemble_do
 from kei_exp.kie.extract.durable import Boundary, NeedsCall
 from kei_exp.kie.extract.derived import derived_fields, without_derived
 from kei_exp.kie.extract.grounding import record_scalars
-from kei_exp.kie.extract.llm import Chat
+from kei_exp.kie.extract.llm import Chat, NuExtractChat
 from kei_exp.kie.extract.method import REFERENCE, ArticleOptions, LimitedCounter, stop_requested
 from kei_exp.kie.extract.models import Router, supports_source_batch
 from kei_exp.kie.extract.rendering import RENDERING_VERSION, SPATIAL_RENDERING_VERSION, spatial_source, structured_source
 from kei_exp.kie.extract.resolution import resolve
 from kei_exp.kie.extract.routing import OVERFLOW_VERSION, value_origins
 from kei_exp.kie.extract.spans import VERSION as SPAN_GROUNDING_VERSION
-from kei_exp.kie.extract.schema import Schema, conform
+from kei_exp.kie.extract.schema import Node, Schema, conform
 from kei_exp.kie.extract.stages import (DOCUMENT_REPLY_TOKENS, REPLY_TOKENS, Issue, document_request, extract_record,
                                         record_request, leaves, validated_reading)
 from kei_exp.kie.extract.tokens import BudgetUnavailable, TokenCounter, counters_for
@@ -45,6 +45,19 @@ DOCUMENT_LABEL = "the whole document"
 MULTIPAGE_RECALL_MAX_PAGES = 2
 BOUNDED_RECALL_WINDOW_TOKENS = 12288
 MULTIPAGE_RECALL_TOKENS = BOUNDED_RECALL_WINDOW_TOKENS // 2
+AUTO_BOUNDED_ARRAY_WINDOW_TOKENS = 12_288
+ADAPTIVE_WAVE_SIZE = 8
+ADAPTIVE_SHRINK_STREAK = 2
+
+
+def _has_array_node(nodes: Sequence[Node]) -> bool:
+    """Return True when any node or nested child node in `nodes` has type `array`."""
+    for node in nodes:
+        if node.type == "array":
+            return True
+        if node.children and _has_array_node(node.children):
+            return True
+    return False
 
 
 class RootUnanswered(ValueError):
@@ -366,7 +379,8 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     batch_links, batch_calls, batch_issues = [], [], []
     # Preserve `source_spans` v2 (`read_source_batch`, `archive`, `derived`) even under `form_layout="spatial"`.
     batch = bool(schema.record_nodes) and supports_source_batch(method, chat.fields, chat.reasoning)
-    from kei_exp.kie.extract.source_batch import ArchiveWindows, archive_fields, list_shapes, repeated_rows, table_list_shapes
+    from kei_exp.kie.extract.source_batch import (ArchiveWindows, archive_fields, list_shapes, repeated_rows,
+                                              select_regular_array_tables)
     from kei_exp.kie.extract.source_tools import SourceTools
     generated = derived_fields(schema.record_nodes) if supports_source_batch(method) else {}
     archive = archive_fields(schema.record_nodes) if batch and method.reading == "source_spans" else {}
@@ -391,22 +405,8 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     def _has_compatible_row_block_tables() -> bool:
         if method.row_blocks != "auto":
             return False
-        t_shapes = table_list_shapes(schema.record_nodes)
-        if not t_shapes:
-            return False
-        from kei_exp.kie.extract import discovery
-        table_schema_nodes = (
-            next(iter(t_shapes.values())).children
-            if len(t_shapes) == 1
-            else [c for n in t_shapes.values() for c in (n.children or ())]
-        )
-        if scheduler is not None:
-            groups = scheduler.memo(
-                ("regular_table_groups", id(evidence), tuple(c.id for c in (table_schema_nodes or ()))),
-                lambda: discovery.extract_regular_table_groups(evidence, schema_nodes=table_schema_nodes),
-            )
-            return bool(groups)
-        return discovery.extract_regular_tables(evidence, schema_nodes=table_schema_nodes) is not None
+        array_tables, _, _ = select_regular_array_tables(evidence, schema.record_nodes, scheduler=scheduler)
+        return bool(array_tables)
 
     def _has_repeated_rows() -> bool:
         if scheduler is not None:
@@ -556,7 +556,30 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                 doc_only_partitioned = True
             elif not all_source_masked:
                 batches = _record_batches(evidence, schema, windows, counter["fields"], method)
-                contexts = source_contexts(evidence.passages, schema, method, counter["fields"], windows, batches)
+                partition_limit = method.context_tokens
+                fields_client = getattr(chat, "fields", chat)
+                if (auto_bounded and v2_batches and _has_array_node(schema.record_nodes)
+                        and not isinstance(fields_client, NuExtractChat)
+                        and not getattr(counter["fields"], "upper_bound", False)):
+                    candidate_limit = min(method.context_tokens, AUTO_BOUNDED_ARRAY_WINDOW_TOKENS)
+                    empty_tokens = max(
+                        (counter["fields"].request_tokens(*_record_projection((), group_schema, group_view, method))
+                         for group_schema, group_view in batches),
+                        default=0,
+                    )
+                    if candidate_limit >= 2 * REPLY_TOKENS and 2 * empty_tokens <= candidate_limit // 2:
+                        partition_limit = candidate_limit
+                if fallback is not None and partition_limit < method.context_tokens:
+                    fallback = Issue(
+                        "context_fallback",
+                        f"{fallback.detail} (window partition cap {partition_limit} tokens)",
+                    )
+                partition_counter = (
+                    LimitedCounter(counter["fields"], partition_limit)
+                    if partition_limit < counter["fields"].context_tokens
+                    else counter["fields"]
+                )
+                contexts = source_contexts(evidence.passages, schema, method, partition_counter, windows, batches)
                 batches = _record_batches(evidence, schema, windows, counter["fields"], method, contexts)
     from kei_exp.kie.extract.retained import plan_records
     plan_records(chat, "article-contexts", [context.dumped() for context in contexts])
@@ -958,6 +981,13 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
     calls_by_key = {}
     total = len(groups)
     deadline_stopped = False
+    fields_client = getattr(chat, "fields", chat)
+    adaptive_shrink = (
+        method.batches_version == 2
+        and _has_array_node(schema.record_nodes)
+        and len(groups) > 1
+        and not isinstance(fields_client, NuExtractChat)
+    )
 
     def literal_fields(answer, nodes):
         fields, issues = _typed_reading(answer, nodes)
@@ -986,6 +1016,25 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
                 place[0], total, len(done), failed_count, g, f, so_far,
                 disagreements, _answered(att), att, segs,
             )
+
+    def _read_halves(key, children):
+        nonlocal total, deadline_stopped
+        total += 1
+        answered = []
+        halves_waiting = False
+        for side in context_order(children, start_page):
+            if not halves_waiting and answered and stop_requested(should_stop):
+                deadline_stopped = True
+                break
+            try:
+                answered.append(read((*key, side), children[side]))
+            except NeedsCall:
+                if not parallel_contexts:
+                    raise
+                halves_waiting = True
+        if halves_waiting:
+            raise NeedsCall()
+        return len(answered) == len(children) and all(answered)
 
     def read(key, group):
         nonlocal total, deadline_stopped
@@ -1022,22 +1071,7 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
                               method.grouping == "structural" or structural_boundaries,
                               carry_heading=method.grouping == "structural")
             if children:
-                total += 1
-                answered = []
-                halves_waiting = False
-                for side in context_order(children, start_page):
-                    if not halves_waiting and answered and stop_requested(should_stop):
-                        deadline_stopped = True
-                        break
-                    try:
-                        answered.append(read((*key, side), children[side]))
-                    except NeedsCall:
-                        if not parallel_contexts:
-                            raise
-                        halves_waiting = True
-                if halves_waiting:
-                    raise NeedsCall()
-                complete = len(answered) == len(children) and all(answered)
+                complete = _read_halves(key, children)
                 if complete:
                     calls_by_key[key] = [replace(call, recovered=True) if call in failures else call for call in attempts]
                 return complete
@@ -1047,23 +1081,101 @@ def document_root(passages: Sequence[Passage], schema: Schema, chat: Chat, *, co
     def _run_indices(indices: Sequence[int]) -> None:
         nonlocal deadline_stopped
         subset = [groups[i] for i in indices]
-        waiting = False
-        try:
-            for pos in context_order(subset, start_page):
-                idx = indices[pos]
-                if not waiting and stop_requested(should_stop):
-                    deadline_stopped = True
-                    break
-                try:
-                    read((idx,), groups[idx])
-                except NeedsCall:
-                    waiting = True
-                    if not parallel_contexts:
+        ordered = [indices[pos] for pos in context_order(subset, start_page)]
+        if not adaptive_shrink:
+            waiting = False
+            try:
+                for idx in ordered:
+                    if not waiting and stop_requested(should_stop):
+                        deadline_stopped = True
                         break
+                    try:
+                        read((idx,), groups[idx])
+                    except NeedsCall:
+                        waiting = True
+                        if not parallel_contexts:
+                            break
+            finally:
+                _flush_on_context()
+            if waiting:
+                raise NeedsCall()
+            return
+
+        group_tokens = {
+            idx: counters["fields"].request_tokens(
+                *_record_projection(groups[idx].passages, schema, windows, method)
+            )
+            for idx in ordered
+        }
+        wave_size = ADAPTIVE_WAVE_SIZE if parallel_contexts else 1
+        consecutive_top_truncations = 0
+        truncation_min_counted: int | None = None
+        pre_split_indices: set[int] = set()
+        try:
+            for wave_start in range(0, len(ordered), wave_size):
+                wave = ordered[wave_start:wave_start + wave_size]
+                waiting = False
+                for idx in wave:
+                    if not waiting and stop_requested(should_stop):
+                        deadline_stopped = True
+                        break
+                    try:
+                        if idx in pre_split_indices:
+                            children = halves(
+                                groups[idx],
+                                method.overlap_passages,
+                                method.grouping == "structural" or structural_boundaries,
+                                carry_heading=method.grouping == "structural",
+                            )
+                            if children:
+                                _read_halves((idx,), children)
+                            else:
+                                read((idx,), groups[idx])
+                        else:
+                            read((idx,), groups[idx])
+                    except NeedsCall:
+                        waiting = True
+                        if not parallel_contexts:
+                            break
+                if waiting:
+                    raise NeedsCall()
+                if deadline_stopped:
+                    break
+                for idx in wave:
+                    attempts = calls_by_key.get((idx,))
+                    if attempts is None:
+                        continue
+                    is_top_trunc = (
+                        bool(attempts)
+                        and attempts[-1].stage == "record"
+                        and attempts[-1].finish == "length"
+                        and attempts[-1].error == TRUNCATED_REPLY
+                        and not _answered(attempts)
+                    )
+                    if is_top_trunc:
+                        consecutive_top_truncations += 1
+                        truncation_min_counted = (
+                            group_tokens[idx]
+                            if truncation_min_counted is None or consecutive_top_truncations == 1
+                            else min(truncation_min_counted, group_tokens[idx])
+                        )
+                    elif attempts and _answered(attempts) and (idx,) in readings:
+                        consecutive_top_truncations = 0
+                        truncation_min_counted = None
+                if consecutive_top_truncations >= ADAPTIVE_SHRINK_STREAK and truncation_min_counted is not None:
+                    threshold = int(0.7 * truncation_min_counted)
+                    for next_idx in ordered[wave_start + wave_size:]:
+                        if group_tokens[next_idx] >= threshold:
+                            children = halves(
+                                groups[next_idx],
+                                method.overlap_passages,
+                                method.grouping == "structural" or structural_boundaries,
+                                carry_heading=method.grouping == "structural",
+                            )
+                            if children:
+                                pre_split_indices.add(next_idx)
         finally:
             _flush_on_context()
-        if waiting:
-            raise NeedsCall()
 
     def _field_settled(node, value) -> bool:
         if node.type == "array":

@@ -359,54 +359,140 @@ def _public_meta_name(node: dict[str, Any]) -> str:
     return name
 
 
-def _resolve_public_node(node: dict[str, Any], root: dict[str, Any]) -> dict[str, Any]:
+def _resolve_public_node_with_seen(
+    node: dict[str, Any],
+    root: dict[str, Any],
+    seen: frozenset[str] = frozenset(),
+) -> tuple[dict[str, Any], frozenset[str]]:
     cur = dict(node)
+    active_seen = seen
     while "$ref" in cur:
         target: Any = root
         ref = cur.pop("$ref")
-        if not isinstance(ref, str) or not ref.startswith("#/"):
+        if not isinstance(ref, str) or not ref.startswith("#/") or ref in active_seen:
             break
         for part in ref[2:].split("/"):
             target = target[part.replace("~1", "/").replace("~0", "~")]
         if isinstance(target, dict):
-            cur = _resolve_public_node(target, root) | cur
+            resolved_target, active_seen = _resolve_public_node_with_seen(target, root, active_seen | {ref})
+            cur = resolved_target | cur
         else:
             break
-    return cur
+    return cur, active_seen
 
 
-def _public_allows_null(node: dict[str, Any], root: dict[str, Any]) -> bool:
-    resolved = _resolve_public_node(node, root)
+def _resolve_public_node(
+    node: dict[str, Any],
+    root: dict[str, Any],
+    _seen: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    return _resolve_public_node_with_seen(node, root, _seen)[0]
+
+
+def _branch_specifies_type_or_union(
+    branch: dict[str, Any],
+    root: dict[str, Any],
+    _seen: frozenset[str] = frozenset(),
+) -> bool:
+    rb, active_seen = _resolve_public_node_with_seen(branch, root, _seen)
+    if "type" in rb or "properties" in rb or "items" in rb:
+        return True
+    for key in ("anyOf", "oneOf"):
+        if isinstance(rb.get(key), list):
+            return True
+    all_of = rb.get("allOf")
+    if isinstance(all_of, list):
+        return any(
+            isinstance(sub, dict) and _branch_specifies_type_or_union(sub, root, active_seen)
+            for sub in all_of
+        )
+    return False
+
+
+def _public_allows_null(
+    node: dict[str, Any],
+    root: dict[str, Any],
+    _seen: frozenset[str] = frozenset(),
+) -> bool:
+    resolved, active_seen = _resolve_public_node_with_seen(node, root, _seen)
     t = resolved.get("type")
     if t == "null" or (isinstance(t, list) and "null" in t):
         return True
     for key in ("anyOf", "oneOf"):
         branches = resolved.get(key)
         if isinstance(branches, list) and any(
-            isinstance(b, dict) and _public_allows_null(b, root) for b in branches
+            isinstance(b, dict) and _public_allows_null(b, root, active_seen) for b in branches
         ):
+            return True
+    all_of = resolved.get("allOf")
+    if isinstance(all_of, list) and all_of:
+        if t is not None:
+            return False
+        constrained = [
+            b for b in all_of
+            if isinstance(b, dict) and _branch_specifies_type_or_union(b, root, active_seen)
+        ]
+        if constrained and all(_public_allows_null(b, root, active_seen) for b in constrained):
             return True
     return False
 
 
-def _public_non_null_branches(node: dict[str, Any], root: dict[str, Any]) -> list[dict[str, Any]]:
-    resolved = _resolve_public_node(node, root)
+def _public_non_null_branches(
+    node: dict[str, Any],
+    root: dict[str, Any],
+    _seen: frozenset[str] = frozenset(),
+) -> list[dict[str, Any]]:
+    resolved, active_seen = _resolve_public_node_with_seen(node, root, _seen)
+    if resolved.get("type") == "null":
+        return []
     for key in ("anyOf", "oneOf"):
         branches = resolved.get(key)
         if isinstance(branches, list):
-            out = []
+            out: list[dict[str, Any]] = []
             for b in branches:
                 if isinstance(b, dict):
-                    rb = _resolve_public_node(b, root)
-                    if rb.get("type") != "null":
-                        out.append(rb)
-            if out:
-                return out
+                    out.extend(_public_non_null_branches(b, root, active_seen))
+            return out if out else [resolved]
+    all_of = resolved.get("allOf")
+    if isinstance(all_of, list) and all_of:
+        dict_branches = [b for b in all_of if isinstance(b, dict)]
+        expanded_per_branch: list[list[dict[str, Any]]] = []
+        for b in dict_branches:
+            sub_branches = _public_non_null_branches(b, root, active_seen)
+            if sub_branches:
+                expanded_per_branch.append(sub_branches)
+        if dict_branches and not expanded_per_branch:
+            return []
+        if len(expanded_per_branch) == 1 and not any(
+            k in resolved for k in ("type", "properties", "items", "required", "additionalProperties")
+        ):
+            return expanded_per_branch[0]
+        if any(len(sb) > 1 for sb in expanded_per_branch):
+            outer_base = {k: v for k, v in resolved.items() if k != "allOf"}
+            combos: list[list[dict[str, Any]]] = [[]]
+            for sb in expanded_per_branch:
+                next_combos: list[list[dict[str, Any]]] = []
+                for prefix in combos:
+                    for item in sb:
+                        next_combos.append([*prefix, item])
+                        if len(next_combos) >= 32:
+                            break
+                    if len(next_combos) >= 32:
+                        break
+                combos = next_combos
+            return [
+                {**outer_base, "allOf": combo} if (outer_base or len(combo) > 1) else combo[0]
+                for combo in combos
+            ]
     return [resolved]
 
 
-def _public_primary_type(node: dict[str, Any], root: dict[str, Any]) -> str | None:
-    branches = _public_non_null_branches(node, root)
+def _public_primary_type(
+    node: dict[str, Any],
+    root: dict[str, Any],
+    _seen: frozenset[str] = frozenset(),
+) -> str | None:
+    branches = _public_non_null_branches(node, root, _seen)
     for b in branches:
         t = b.get("type")
         if isinstance(t, str) and t != "null":
@@ -419,6 +505,31 @@ def _public_primary_type(node: dict[str, Any], root: dict[str, Any]) -> str | No
             return "object"
         if "items" in b:
             return "array"
+        all_of = b.get("allOf")
+        if isinstance(all_of, list):
+            for sub in all_of:
+                if isinstance(sub, dict):
+                    sub_type = _public_primary_type(sub, root, _seen)
+                    if sub_type is not None:
+                        return sub_type
+    return None
+
+
+def _find_items_schema(
+    node: dict[str, Any],
+    root: dict[str, Any],
+    _seen: frozenset[str] = frozenset(),
+) -> dict[str, Any] | None:
+    for b in _public_non_null_branches(node, root, _seen):
+        if isinstance(b.get("items"), dict):
+            return b["items"]
+        all_of = b.get("allOf")
+        if isinstance(all_of, list):
+            for sub in all_of:
+                if isinstance(sub, dict):
+                    found = _find_items_schema(sub, root, _seen)
+                    if isinstance(found, dict):
+                        return found
     return None
 
 
@@ -427,9 +538,14 @@ def _merged_object_spec(node: dict[str, Any], root: dict[str, Any]) -> tuple[dic
     required: set[str] = set()
     resolved = _resolve_public_node(node, root)
     candidates = [*_public_non_null_branches(resolved, root)]
-    for sub in list(candidates):
+    idx = 0
+    while idx < len(candidates) and idx < 256:
+        sub = candidates[idx]
+        idx += 1
         if isinstance(sub.get("allOf"), list):
-            candidates.extend(_resolve_public_node(b, root) for b in sub["allOf"] if isinstance(b, dict))
+            for b in sub["allOf"]:
+                if isinstance(b, dict):
+                    candidates.extend(_public_non_null_branches(b, root))
     for cand in candidates:
         if isinstance(cand.get("properties"), dict):
             for k, v in cand["properties"].items():
@@ -437,6 +553,23 @@ def _merged_object_spec(node: dict[str, Any], root: dict[str, Any]) -> tuple[dic
         if isinstance(cand.get("required"), list):
             required.update(str(r) for r in cand["required"])
     return props, required
+
+
+def _branch_strict_additional(
+    branch: dict[str, Any],
+    root: dict[str, Any],
+    _seen: frozenset[str] = frozenset(),
+) -> bool:
+    rb, active_seen = _resolve_public_node_with_seen(branch, root, _seen)
+    if rb.get("additionalProperties") is False:
+        return True
+    all_of = rb.get("allOf")
+    if isinstance(all_of, list):
+        return any(
+            isinstance(sub, dict) and _branch_strict_additional(sub, root, active_seen)
+            for sub in all_of
+        )
+    return False
 
 
 def _select_union_object_branch(
@@ -450,8 +583,7 @@ def _select_union_object_branch(
         if b.get("type") == "object" or "properties" in b or isinstance(b.get("allOf"), list):
             b_props, b_req = _merged_object_spec(b, root)
             if b_props:
-                addl = b.get("additionalProperties", True)
-                obj_specs.append((b_props, b_req, bool(addl is False)))
+                obj_specs.append((b_props, b_req, _branch_strict_additional(b, root)))
     if len(obj_specs) <= 1:
         return None
     all_branch_keys: set[str] = set()
@@ -505,7 +637,18 @@ def _select_union_object_branch(
     return chosen_props, chosen_req, chosen_strict, other_keys
 
 
-def _sanitize_value(value: Any, node: dict[str, Any], root: dict[str, Any]) -> Any:
+_INVALID_OBJECT = object()
+
+
+def _sanitize_value(
+    value: Any,
+    node: dict[str, Any],
+    root: dict[str, Any],
+    *,
+    pre_path: tuple[str | int, ...] = (),
+    allow_drop: bool = False,
+    array_index_maps: dict[tuple[str | int, ...], dict[int, int]] | None = None,
+) -> Any:
     if isinstance(value, dict):
         resolved = _resolve_public_node(node, root)
         branches = _public_non_null_branches(resolved, root)
@@ -529,33 +672,126 @@ def _sanitize_value(value: Any, node: dict[str, Any], root: dict[str, Any]) -> A
                     continue
                 out[k] = v
                 continue
-            cleaned = _sanitize_value(v, prop_schema, root)
-            if cleaned is None:
+            child_allow_drop = allow_drop or (k not in required) or _public_allows_null(prop_schema, root)
+            cleaned = _sanitize_value(
+                v,
+                prop_schema,
+                root,
+                pre_path=(*pre_path, k),
+                allow_drop=child_allow_drop,
+                array_index_maps=array_index_maps,
+            )
+            if cleaned is None or cleaned is _INVALID_OBJECT:
                 if k in required:
                     if _public_primary_type(prop_schema, root) == "array" and not _public_allows_null(prop_schema, root):
                         out[k] = []
+                    elif _public_allows_null(prop_schema, root):
+                        out[k] = None
+                    elif allow_drop:
+                        return _INVALID_OBJECT
                     else:
                         out[k] = None
                 elif _public_allows_null(prop_schema, root):
                     out[k] = None
-                # Optional non-nullable key with value None is omitted for strict JSON Schema validation.
+                # Optional non-nullable key with value None (or collapsed object) is omitted.
             else:
                 out[k] = cleaned
+        for k in required:
+            if k in out or k in value or k in other_branch_keys:
+                continue
+            prop_schema = props.get(k)
+            if not isinstance(prop_schema, dict):
+                if allow_drop:
+                    return _INVALID_OBJECT
+                continue
+            if _public_primary_type(prop_schema, root) == "array" and not _public_allows_null(prop_schema, root):
+                out[k] = []
+            elif _public_allows_null(prop_schema, root):
+                out[k] = None
+            elif allow_drop:
+                return _INVALID_OBJECT
+            else:
+                out[k] = None
         return out
     if isinstance(value, list):
-        branches = _public_non_null_branches(node, root)
-        items_schema = next((b.get("items") for b in branches if isinstance(b.get("items"), dict)), None)
+        items_schema = _find_items_schema(node, root)
         if isinstance(items_schema, dict):
-            return [_sanitize_value(item, items_schema, root) for item in value]
+            item_allows_null = _public_allows_null(items_schema, root)
+            kept: list[Any] = []
+            index_map: dict[int, int] = {}
+            for old_idx, item in enumerate(value):
+                cleaned = _sanitize_value(
+                    item,
+                    items_schema,
+                    root,
+                    pre_path=(*pre_path, old_idx),
+                    allow_drop=True,
+                    array_index_maps=array_index_maps,
+                )
+                if cleaned is _INVALID_OBJECT:
+                    continue
+                if cleaned is None and not item_allows_null:
+                    continue
+                index_map[old_idx] = len(kept)
+                kept.append(cleaned)
+            if array_index_maps is not None and len(kept) != len(value):
+                array_index_maps[pre_path] = index_map
+            return kept
         return value
     return value
 
 
+def sanitize_for_public_schema_with_map(
+    data: Any,
+    public_schema: dict[str, Any],
+) -> tuple[Any, dict[tuple[str | int, ...], dict[int, int]]]:
+    """Align projected `extracted_data` with strict public JSON Schemas and return `{pre_path: {old_idx: new_idx}}`."""
+    if not isinstance(public_schema, dict):
+        return data, {}
+    array_index_maps: dict[tuple[str | int, ...], dict[int, int]] = {}
+    result = _sanitize_value(
+        data,
+        public_schema,
+        public_schema,
+        pre_path=(),
+        allow_drop=False,
+        array_index_maps=array_index_maps,
+    )
+    if result is _INVALID_OBJECT:
+        result = data
+    return result, array_index_maps
+
+
 def sanitize_for_public_schema(data: Any, public_schema: dict[str, Any]) -> Any:
     """Align projected `extracted_data` with strict public JSON Schemas (omit optional non-nullable None, [] for req array)."""
-    if not isinstance(public_schema, dict):
-        return data
-    return _sanitize_value(data, public_schema, public_schema)
+    cleaned, _ = sanitize_for_public_schema_with_map(data, public_schema)
+    return cleaned
+
+
+def remap_citation_parts(
+    parts: list[str | int],
+    array_index_maps: dict[tuple[str | int, ...], dict[int, int]],
+) -> list[str | int] | None:
+    """Remap pre-sanitization path segments to post-sanitization indices; return `None` if any element was pruned."""
+    if not array_index_maps:
+        return parts
+    cur_pre_path: list[str | int] = []
+    remapped_parts: list[str | int] = []
+    for part in parts:
+        if type(part) is int:
+            pre_key = tuple(cur_pre_path)
+            if pre_key in array_index_maps:
+                new_idx = array_index_maps[pre_key].get(part)
+                if new_idx is None:
+                    return None
+                remapped_parts.append(new_idx)
+            else:
+                remapped_parts.append(part)
+            cur_pre_path.append(part)
+        else:
+            remapped_parts.append(part)
+            cur_pre_path.append(part)
+    return remapped_parts
 
 
 def project(
@@ -587,8 +823,9 @@ def project(
         }
     else:
         data = {**shared, **(records[0] if records else {})}
+    array_index_maps: dict[tuple[str | int, ...], dict[int, int]] = {}
     if public_schema is not None:
-        data = sanitize_for_public_schema(data, public_schema)
+        data, array_index_maps = sanitize_for_public_schema_with_map(data, public_schema)
     citations: dict[tuple[str, int], tuple[int, dict[tuple[float, float, float, float] | None, None]]] = {}
 
     for link in result.get("evidence", []):
@@ -610,9 +847,12 @@ def project(
                 parts = [meta_public_map[parts[0]], *parts[1:]]
             else:
                 parts = [collection, index, *parts]
+        remapped_parts = remap_citation_parts(parts, array_index_maps)
+        if remapped_parts is None:
+            continue
         value: Any = data
         field = ""
-        for part in parts:
+        for part in remapped_parts:
             if isinstance(part, str) and isinstance(value, dict) and part in value:
                 field += ("." if field else "") + part
             elif type(part) is int and isinstance(value, list) and 0 <= part < len(value):

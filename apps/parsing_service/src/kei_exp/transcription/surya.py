@@ -124,13 +124,14 @@ class _InferenceManager:
     """
 
     def __init__(self, emit: Emit | None = None, *, artwork_count: int = 0, offset: int = 0,
-                 check: Callable[[], None] = lambda: None) -> None:
+                 check: Callable[[], None] = lambda: None, ordinal_map: list[int] | None = None) -> None:
         from surya.inference import SuryaInferenceManager
         self.backend = SuryaInferenceManager().backend
         self.emit = emit
         self.artwork_count = artwork_count  # run ordinals 1..artwork_count are artwork crops
         self.offset = offset                # the run ordinal of this call's first image, less one
         self.check = check
+        self.ordinal_map = ordinal_map
 
     def generate(self, batch):
         from surya.inference.backends.openai_client import _generate_one, _should_retry
@@ -143,8 +144,9 @@ class _InferenceManager:
         handle = self.backend.start()
         parallel = self.backend._client_parallel()
         # ponytail: only full-page requests stream; a rebuilt page's blocks arrive with the result
-        pages = [self.offset + item.metadata["page_idx"] + 1 if item.prompt_type == PROMPT_TYPE_HIGH_ACCURACY_BBOX
-                 else None for item in batch]
+        pages = [(self.ordinal_map[item.metadata["page_idx"]] if self.ordinal_map is not None
+                  else self.offset + item.metadata["page_idx"] + 1)
+                 if item.prompt_type == PROMPT_TYPE_HIGH_ACCURACY_BBOX else None for item in batch]
         stopping = Event()  # set when generation ends early: a retry still waiting out its backoff sends nothing
 
         def attempt(index: int, retries: int, after_error: bool):
@@ -210,8 +212,11 @@ class _InferenceManager:
                 raise
         # Every peer has joined before the coordinator closes or replaces crop images. Partial figure markup never
         # reaches RecognitionPredictor, whose layout fallback can turn this particular loop into spurious text.
-        ordinals = tuple(self.offset + output.metadata["page_idx"] + 1 for output in outputs
-                         if output.metadata["artwork_context"])
+        ordinals = tuple(
+            (self.ordinal_map[output.metadata["page_idx"]] if self.ordinal_map is not None
+             else self.offset + output.metadata["page_idx"] + 1)
+            for output in outputs if output.metadata["artwork_context"]
+        )
         if ordinals:
             raise ArtworkNeedsContext(ordinals)
         return outputs
@@ -237,11 +242,13 @@ class KeptOutputs:
     of tokens, kept apart from the usage above: a rebuilt page's layout and block outputs replace its usage, not this.
     """
 
-    def __init__(self, manager, images: list, emit: Emit | None = None, offset: int = 0) -> None:
+    def __init__(self, manager, images: list, emit: Emit | None = None, offset: int = 0,
+                 ordinal_map: list[int] | None = None) -> None:
         self.manager = manager
         self.images = images
         self.emit = emit  # told which pages are rebuilt, before their layout requests run
         self.offset = offset  # the run ordinal of images[0], less one
+        self.ordinal_map = ordinal_map
         self.full_page: dict[int, Kept] = {}
         self.fallback: dict[int, Kept] = {}
         self.subset: list[int | None] = []  # page index of each page in the current fallback batch
@@ -262,7 +269,10 @@ class KeptOutputs:
                 self.subset.append(index)
                 taken.add(index)
             if self.emit is not None:  # said before the layout requests run, not after
-                rebuilt = [self.offset + index + 1 for index in self.subset if index is not None]
+                rebuilt = [
+                    (self.ordinal_map[index] if self.ordinal_map is not None else self.offset + index + 1)
+                    for index in self.subset if index is not None
+                ]
                 self.emit({"type": "log", "text": f"Surya rejected the full-page output of page(s) {rebuilt}: "
                            "rebuilding from layout and blocks"})
         outputs = self.manager.generate(batch)
@@ -386,6 +396,29 @@ ADVICE = ("content is missing or could not be confirmed: raise the surya record'
           "it against the source (see the debug report)")
 
 
+def _is_inkless_figure(image: Image.Image, *, threshold: int = 240) -> bool:
+    gray = image if image.mode == "L" else image.convert("L")
+    try:
+        lo, _ = gray.getextrema()
+        return int(lo) >= threshold
+    finally:
+        if gray is not image:
+            gray.close()
+
+
+def _empty_figure_record(number: int, crop: Crop) -> PageRecord:
+    _, _, image = crop
+    w, h = image.size
+    return PageRecord(
+        page=number, region=region_info(crop), image=image,
+        seconds=None, input_tokens=0, output_tokens=0, stop=None, capped=False,
+        payload={"blocks": [], "image_bbox": [0.0, 0.0, float(w), float(h)]},
+        stats={"blocks": 0, "errors": 0, "skipped": 0, "input_tokens": 0,
+               "output_tokens": 0, "capped": False},
+        markdown="", text="", incomplete=None, source_page=None,
+    )
+
+
 class SuryaOcr:
     """Transcriber over the surya-ocr client: full-page OCR per image, Markdown through Docling's HTML backend."""
     kind = "surya"
@@ -401,19 +434,45 @@ class SuryaOcr:
 
         offset = execution.batch[0] - 1 if execution.batch else 0
         first = execution.pages[0] if execution.pages else 1
+        skipped_indices: set[int] = set()
+        active_indices: list[int] = []
         if crops:
-            images = [image for _, _, image in crops]
+            for index, crop_item in enumerate(crops):
+                number = offset + index + 1
+                _, region, image = crop_item
+                is_hybrid_table = execution.transcriber == "hybrid" and number > len(execution.ocr_regions)
+                if (
+                    region.kind == "figure"
+                    and region.ink == 0.0
+                    and not is_hybrid_table
+                    and _is_inkless_figure(image)
+                ):
+                    skipped_indices.add(index)
+                else:
+                    active_indices.append(index)
+            if not active_indices:
+                header = {"prompt": None, "scale": None, "max_size": None,
+                          "max_output_tokens": record.max_new_tokens, "generation_params": None, "errors": []}
+                return Transcription(header, [_empty_figure_record(offset + i + 1, c) for i, c in enumerate(crops)],
+                                     None, None)
+            images = [crops[i][2] for i in active_indices]
         else:  # this call's pages only, loaded here and handed back on the records
             span = (first + offset, first + execution.batch[1] - 1) if execution.batch else execution.pages
             images = whole_pages(execution.pdf, span, round(72 * record.scale))
         try:  # the pages loaded here are handed over on the records, or closed here: crops are the caller's
             emit({"type": "phase", "name": "ocr", "total": len(images)})  # a cancel is observed here, too
             live = emit if execution.stream else None  # the stream knob: page events and tokens as they are generated
+            ordinal_map = [offset + i + 1 for i in active_indices] if skipped_indices else None
             try:
                 # The step's cancel sink reads the workflow's status on a cancel_point from this, its own, thread.
-                manager = KeptOutputs(_InferenceManager(live, artwork_count=len(execution.ocr_regions), offset=offset,
-                                                        check=lambda: emit({"type": "cancel_point"})),
-                                      images, live, offset)
+                if ordinal_map is not None:
+                    inner = _InferenceManager(live, artwork_count=len(execution.ocr_regions), offset=offset,
+                                              check=lambda: emit({"type": "cancel_point"}), ordinal_map=ordinal_map)
+                    manager = KeptOutputs(inner, images, live, offset, ordinal_map=ordinal_map)
+                else:
+                    inner = _InferenceManager(live, artwork_count=len(execution.ocr_regions), offset=offset,
+                                              check=lambda: emit({"type": "cancel_point"}))
+                    manager = KeptOutputs(inner, images, live, offset)
                 results = RecognitionPredictor(cast(SuryaInferenceManager, manager))(images)  # the manager's interface
             except ArtworkNeedsContext:
                 raise
@@ -426,16 +485,30 @@ class SuryaOcr:
             converter = html_export.converter()
             kept = [manager.kept(index) for index in range(len(images))]
             pages = []
-            for index, (image, page, output) in enumerate(zip(images, results, kept)):
+            if crops:
+                active_pos_by_index = {orig_idx: pos for pos, orig_idx in enumerate(active_indices)}
+                total_items = len(crops)
+            else:
+                active_pos_by_index = {index: index for index in range(len(images))}
+                total_items = len(images)
+            for index in range(total_items):
                 number = offset + index + 1  # the run's ordinal of this input
                 crop = crops[index] if crops else None
+                if index in skipped_indices:
+                    assert crop is not None
+                    pages.append(_empty_figure_record(number, crop))
+                    continue
+                active_index = active_pos_by_index[index]
+                image = images[active_index]
+                page = results[active_index]
+                output = kept[active_index]
                 blocks = page.blocks
                 reasons = []
                 # Before ownership filtering: a recovered input may rightly publish nothing once its neighbour's text
                 # is dropped, but a recognition with no text at all after a looping or capped text attempt is
                 # unresolved.
                 # shortcut: target text lost while a neighbour's text survives passes; no attribution can catch it.
-                if index in manager.failed_text and not any(
+                if active_index in manager.failed_text and not any(
                         not block.skipped and html_to_text(block.html).strip() for block in blocks):
                     reasons.append(f"{where(crop, execution.pages, number)}: empty recognition remains unresolved "
                                    "after an unreliable text-bearing generation")
@@ -459,7 +532,7 @@ class SuryaOcr:
                 markdown, unreadable = html_export.markdown(converter, html, f"{execution.pdf.stem}-{number}")
                 if output and output.capped:
                     reasons.append(f"{where(crop, execution.pages, number)} stopped at its {output.capped}")
-                if index in manager.fallback and not blocks:
+                if active_index in manager.fallback and not blocks:
                     # A rebuilt page with no block at all lost its content: its layout request failed or answered
                     # nonsense.
                     reasons.append(f"{where(crop, execution.pages, number)} came back empty after Surya rejected its "

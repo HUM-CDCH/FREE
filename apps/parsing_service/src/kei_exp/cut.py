@@ -9,7 +9,7 @@ from dataclasses import replace
 from functools import lru_cache
 from io import BytesIO
 from itertools import pairwise
-from math import inf
+from math import ceil, inf
 from typing import NamedTuple
 
 import numpy as np
@@ -348,6 +348,9 @@ def _plan(page: RenderablePage, number: int, region: Region, dpi: int) -> CropPl
     return number, region, size
 
 
+plan_region = _plan
+
+
 def cut_pages(pages: PageSource, numbers: list[int], dpi: int, *,
               layout_model: str = DEFAULT_LAYOUT_MODEL, keep_margins: bool = False) -> Iterator[CropPlan]:
     """Cut the selected document pages in the supplied order, one planned crop at a time as its page is cut, so the
@@ -410,3 +413,76 @@ def context_box(page: RenderablePage, bbox: PointBox, context_pt: float) -> Poin
 def _margin(transform: CropTransform) -> int:
     """The white margin of a native text block's crop, in its pixels."""
     return round(TEXT_MARGIN / transform.pt_per_px_x)
+
+
+def crop_is_inkless(image: Image.Image, *, threshold: int = 240) -> bool:
+    """Whether a rendered crop has no dark pixels below `threshold`."""
+    gray = image if image.mode == "L" else image.convert("L")
+    try:
+        lo, _ = gray.getextrema()
+        return int(lo) >= threshold
+    finally:
+        if gray is not image:
+            gray.close()
+
+
+def horizontal_split_y(
+    image: Image.Image,
+    pt_per_px_y: float,
+    *,
+    min_height_pt: float = 80.0,
+    min_slice_pt: float = 40.0,
+) -> int | None:
+    """Choose a horizontal split pixel row inside `[0.35, 0.65]` of crop height.
+
+    Prefers the widest blank horizontal run (`row_ink <= INK_FREE`), falling back for bordered grids
+    (where vertical column rules cross every row) to the widest local minimum in a 3-px smoothed
+    row-ink profile. Returns `None` when the crop is shorter than `min_height_pt` or cannot keep both
+    slices at least `min_slice_pt`.
+    """
+    h, w = image.height, image.width
+    if pt_per_px_y <= 0 or h * pt_per_px_y < min_height_pt:
+        return None
+    min_slice_px = ceil(min_slice_pt / pt_per_px_y)
+    if h < 2 * min_slice_px:
+        return None
+    lo = max(min_slice_px, round(0.35 * h))
+    hi = min(h - min_slice_px, round(0.65 * h))
+    if lo > hi:
+        return None
+
+    gray = image if image.mode == "L" else image.convert("L")
+    try:
+        arr = np.asarray(gray)
+    finally:
+        if gray is not image:
+            gray.close()
+
+    margin_x = min(max(1, w // 20), 16) if w > 20 else 0
+    inner = arr[:, margin_x : w - margin_x] if w - 2 * margin_x >= 4 else arr
+    row_ink = (inner < 128).mean(axis=1)
+
+    band = row_ink[lo : hi + 1]
+    blank = band <= INK_FREE
+    if blank.any():
+        edges = np.flatnonzero(np.diff(np.r_[0, blank.astype(np.int8), 0]))
+        starts, ends = edges[::2], edges[1::2]
+        lengths = ends - starts
+        max_len = int(lengths.max())
+        centers = (starts + ends) / 2.0
+        scores = np.abs(centers - band.size / 2.0) + (lengths < max_len) * band.size
+        best = int(np.argmin(scores))
+        return lo + int((starts[best] + ends[best]) // 2)
+
+    padded = np.pad(row_ink, 1, mode="edge")
+    smoothed = np.convolve(padded, np.ones(3) / 3.0, mode="valid")[lo : hi + 1]
+    min_val = float(smoothed.min())
+    trough = smoothed <= min_val + 0.002
+    edges = np.flatnonzero(np.diff(np.r_[0, trough.astype(np.int8), 0]))
+    starts, ends = edges[::2], edges[1::2]
+    lengths = ends - starts
+    max_len = int(lengths.max())
+    centers = (starts + ends) / 2.0
+    scores = np.abs(centers - band.size / 2.0) + (lengths < max_len) * band.size
+    best = int(np.argmin(scores))
+    return lo + int((starts[best] + ends[best]) // 2)
