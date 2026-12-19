@@ -1,5 +1,5 @@
 import { RECORD_SCOPE_WORDS } from '../shared/recordScopeWords'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { DocumentHistory as History } from '../shared/documentHistory.contract'
 import { useDurableApi } from './durableApi'
 import type { SavedReviewCut } from './durableReviewLinks'
@@ -25,15 +25,56 @@ export default function DocumentHistory({ projectContextId, sourceDocumentId, vi
   const api = useDurableApi()
   const [history, setHistory] = useState<History | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [syncGeneration, setSyncGeneration] = useState(0)
+  const [wasVisible, setWasVisible] = useState(visible)
+  const requestTokenRef = useRef(0)
+  const activeRequestRef = useRef<{ controller: AbortController; token: number } | null>(null)
+  if (visible !== wasVisible) {
+    setWasVisible(visible)
+    if (visible) {
+      setHistory(null)
+      setError(null)
+    }
+  }
+  useEffect(() => {
+    if (!visible || !projectContextId || !api.subscribeSchemaSync) return
+    return api.subscribeSchemaSync(projectContextId, (event) => {
+      if (event.kind === 'deleted' || event.kind === 'focus') {
+        // R29-9: Abort any in-flight history read and advance the request token synchronously
+        // before React commits passive effect cleanup so a stale response cannot restore deleted rows.
+        requestTokenRef.current += 1
+        activeRequestRef.current?.controller.abort()
+        activeRequestRef.current = null
+        setHistory(null)
+        setError(null)
+        setSyncGeneration((n) => n + 1)
+      }
+    })
+  }, [visible, projectContextId, api])
   useEffect(() => {
     if (!visible) return
     const controller = new AbortController()
+    const token = ++requestTokenRef.current
+    activeRequestRef.current = { controller, token }
     api.readDocumentHistory(projectContextId, sourceDocumentId, controller.signal).then(
-      (read) => { if (!controller.signal.aborted) { setHistory(read); setError(null) } },
-      (cause) => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'The document history could not be read.') },
+      (read) => {
+        if (!controller.signal.aborted && requestTokenRef.current === token) {
+          setHistory(read)
+          setError(null)
+        }
+      },
+      (cause) => {
+        if (!controller.signal.aborted && requestTokenRef.current === token) {
+          setHistory(null)
+          setError(cause instanceof Error ? cause.message : 'The document history could not be read.')
+        }
+      },
     )
-    return () => controller.abort()
-  }, [visible, projectContextId, sourceDocumentId, refreshKey, api])
+    return () => {
+      controller.abort()
+      if (activeRequestRef.current?.token === token) activeRequestRef.current = null
+    }
+  }, [visible, projectContextId, sourceDocumentId, refreshKey, syncGeneration, api])
   const latestId = history?.extractions.find((extraction) => extraction.currentSource)?.extractionId
   const currentUnused = history && currentSchemaRevision && history.extractions.length > 0 && !history.extractions.some((extraction) =>
     [...extraction.schemaRevisions, ...(extraction.pendingSchemaRevision ? [extraction.pendingSchemaRevision] : [])]

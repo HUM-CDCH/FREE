@@ -326,6 +326,54 @@ describe('DELETE /api/extraction-schemas/:id', () => {
     expect(deleteExtractionSchema).toHaveBeenCalledWith(PROJECT, SCHEMA, true)
   })
 
+  it('returns distinct 409 code when surviving cross-schema Extractions reference this template (R2-18)', async () => {
+    const DELETE = handlerWith(
+      vi.fn(async () => ({ status: 'referenced_by_other_extractions' as const, adoptedCount: 1 })),
+    )
+    const response = await DELETE(request(SCHEMA, PROJECT, false))
+    expect(response.status).toBe(409)
+    expect(await response.json()).toEqual({
+      error: {
+        code: 'extraction_schema_referenced_by_other_extractions',
+        message:
+          'This template cannot be deleted because 1 Extraction under another template adopted revisions of it that must remain available for their results and history.',
+      },
+    })
+
+    // R17-4: Pending-only references direct researchers to Discard changes instead of deleting the Extraction
+    const DELETE_PENDING = handlerWith(
+      vi.fn(async () => ({ status: 'referenced_by_pending_extractions' as const, pendingCount: 1 })),
+    )
+    const pendingResponse = await DELETE_PENDING(request(SCHEMA, PROJECT, false))
+    expect(pendingResponse.status).toBe(409)
+    expect(await pendingResponse.json()).toEqual({
+      error: {
+        code: 'extraction_schema_pending_in_extractions',
+        message:
+          '1 Extraction has unapplied pending changes pointing to this template. Open that Extraction and use Discard changes, then delete this template.',
+      },
+    })
+
+    // R18-3 + R20-8: Mixed adopted + pending-only references explain why adopted revisions must stay available
+    // and retain the Discard changes instruction for pending-only references (without prescribing unavailable deletion).
+    const DELETE_MIXED = handlerWith(
+      vi.fn(async () => ({
+        status: 'referenced_by_adopted_and_pending_extractions' as const,
+        adoptedCount: 1,
+        pendingCount: 2,
+      })),
+    )
+    const mixedResponse = await DELETE_MIXED(request(SCHEMA, PROJECT, false))
+    expect(mixedResponse.status).toBe(409)
+    expect(await mixedResponse.json()).toEqual({
+      error: {
+        code: 'extraction_schema_referenced_by_adopted_and_pending_extractions',
+        message:
+          'This template cannot be deleted because 1 Extraction under another template adopted revisions of it that must remain available for their results and history. 2 other Extractions have unapplied pending changes pointing to it, which can be cleared with Discard changes.',
+      },
+    })
+  })
+
   it('refuses invalid ids, missing schemas, and schemas with Extractions', async () => {
     const client = operations()
     const missing = handlerWith(vi.fn(async () => null), client, false)

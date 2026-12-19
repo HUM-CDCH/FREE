@@ -515,7 +515,8 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
             "pendingSelectionId"=CASE WHEN $2 THEN coalesce("pendingSelectionId","selectionId") ELSE "pendingSelectionId" END,
             acknowledgement=CASE WHEN acknowledgement IN ('FAILED','COMPLETED') THEN acknowledgement ELSE acknowledgement END WHERE id=$1`, [id,command.action === 'editing'])
         } else if (command.action === 'stop') {
-          await client.query(`UPDATE extraction_runtime.head SET intent='STOP', "pendingResume"=false,
+          // R14-7: Clear any unapplied pendingSelectionId on Stop since a stopped Extraction can never adopt it.
+          await client.query(`UPDATE extraction_runtime.head SET intent='STOP', "pendingSelectionId"=NULL, "pendingResume"=false,
             acknowledgement=CASE WHEN $2 THEN 'STOPPED' ELSE acknowledgement END WHERE id=$1`, [id,idle])
         } else {
           await client.query('UPDATE extraction_runtime.head SET "pendingSelectionId"=NULL,"pendingResume"=false WHERE id=$1', [id])
@@ -529,13 +530,21 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
     },
     saveSelection(id: string, raw: unknown) {
       const input = durableSelectionSchema.parse(raw)
-      return owned(id, async (client,head) => {
-        version(head,input.expectedVersion)
-        if (head.intent === 'STOP') throw new DurableConflict('Stopped Extractions cannot change their inputs.')
+      // R2-10: Lock the target ExtractionSchema `FOR SHARE OF s` BEFORE locking `extraction_runtime.head`
+      // `FOR UPDATE OF h` so the lock order (`extractionSchema` -> `head`) matches forced schema deletion
+      // (`deleteExtractionSchema` -> cascade trigger `fence_deleted_extraction`), preventing deadlocks.
+      return runtimeTransaction(source, async (client) => {
+        const initial = await ownedHead(client, owner, id, false)
         const row = (await client.query(`SELECT r.* FROM public."schemaRevision" r
           JOIN public."extractionSchema" s ON s.id=r."extractionSchemaId"
-          WHERE r.id=$1 AND s."projectContextId"=$2`, [input.schemaRevisionId,head.projectId])).rows[0]
-        if (!row || row.recordScope !== (head.strategy === 'ARTICLE' ? 'document' : 'records')) throw new DurableInvalid('Choose a Schema Revision with the same strategy in this Project.')
+          WHERE r.id=$1 AND s."projectContextId"=$2
+          FOR SHARE OF s`, [input.schemaRevisionId, initial.projectId])).rows[0]
+        const head = await ownedHead(client, owner, id, true)
+        version(head, input.expectedVersion)
+        if (head.intent === 'STOP') throw new DurableConflict('Stopped Extractions cannot change their inputs.')
+        if (!row || row.recordScope !== (head.strategy === 'ARTICLE' ? 'document' : 'records')) {
+          throw new DurableInvalid('Choose a Schema Revision with the same strategy in this Project.')
+        }
         const tree = {...parseExtractionSchema(row.schemaTree),recordScope:row.recordScope}
         const prior = (await client.query('SELECT method,resolved FROM extraction_runtime.selection WHERE id=$1', [head.selectionId])).rows[0]
         const method = canonicalIntent(input.method,head.strategy)
@@ -553,7 +562,7 @@ export function createDurableRepository(owner: string, source: Pool = sharedPool
         await client.query(`UPDATE extraction_runtime.head SET "pendingSelectionId"=$2,intent='PAUSE',
           "pendingResume"=false,"controlVersion"="controlVersion"+1 WHERE id=$1`, [id,selectionId])
         return { selectionId,controlVersion:head.controlVersion+1 }
-      },true)
+      })
     },
     adoptSelection(id: string, raw: unknown) {
       const input = durableAdoptSchema.parse(raw)

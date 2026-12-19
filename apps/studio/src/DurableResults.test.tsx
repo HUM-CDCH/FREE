@@ -3836,3 +3836,148 @@ it('cancels a deferred Compare selection when the researcher manually opens anot
   expect(selection.snapshot().marks?.selected).toBe('v-title')
   expect(screen.getByRole('textbox')).toHaveValue('My draft')
 })
+
+it('preserves the template changed marker across surviving selection ordinals when an abandoned draft ordinal was deleted (R24-10)',async()=>{
+  const page={snapshotVersion:1,feedbackVersion:0,reviewCounts:{required:0,toCheck:0,approved:0,edited:0,rejected:0},values:[],total:0,next:null,coverage:{}} as unknown as DurablePage
+  vi.mocked(readDurable).mockResolvedValue({state:{projectId:'project',status:'PAUSED',controlVersion:1,snapshotVersion:1,
+    selection:{id:'third',ordinal:3},pendingSelection:null,counts:{saved:0,inFlight:0}},page} as never)
+  const history={
+    selections:[
+      {id:'first',ordinal:1,schemaRevisionId:'schema-a-rev-1',schemaTree:{},method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},
+      // Ordinal 2 (abandoned draft referencing deleted template B) was removed; surviving ordinals are 1 and 3.
+      {id:'third',ordinal:3,schemaRevisionId:'schema-c-rev-1',schemaTree:{},method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},
+    ],
+    effective:[],
+    snapshots:[],finalizations:[],captures:[],
+  }
+  vi.mocked(readDurableHistorySummary).mockResolvedValue(history as never)
+  vi.mocked(readDurableHistory).mockResolvedValue(history as never)
+  vi.mocked(durableRequest).mockResolvedValue([])
+  render(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}} historySlot={historySlot()} historyShown/>)
+  openDetails(await screen.findByText('This extraction'))
+  expect(await screen.findByText(/Changed inputs \(version 3\)/)).toBeVisible()
+  expect(screen.getByText(/model not recorded yet · template changed/)).toBeVisible()
+})
+
+it('reloads History and drops deleted abandoned draft selections and stale template-changed markers when reopened (R25-8)',async()=>{
+  const page={snapshotVersion:1,feedbackVersion:0,reviewCounts:{required:0,toCheck:0,approved:0,edited:0,rejected:0},values:[],total:0,next:null,coverage:{}} as unknown as DurablePage
+  vi.mocked(readDurable).mockResolvedValue({state:{projectId:'project',status:'PAUSED',controlVersion:1,snapshotVersion:1,
+    selection:{id:'third',ordinal:3},pendingSelection:null,counts:{saved:0,inFlight:0}},page} as never)
+  const beforeDelete={
+    selections:[
+      {id:'first',ordinal:1,schemaRevisionId:'schema-a-rev-1',schemaTree:{},method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},
+      {id:'second',ordinal:2,schemaRevisionId:'schema-b-rev-1',schemaTree:{},method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},
+      {id:'third',ordinal:3,schemaRevisionId:'schema-a-rev-1',schemaTree:{},method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},
+    ],
+    effective:[],
+    snapshots:[],finalizations:[],captures:[],
+  }
+  const afterDelete={
+    selections:[
+      {id:'first',ordinal:1,schemaRevisionId:'schema-a-rev-1',schemaTree:{},method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},
+      {id:'third',ordinal:3,schemaRevisionId:'schema-a-rev-1',schemaTree:{},method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},
+    ],
+    effective:[],
+    snapshots:[],finalizations:[],captures:[],
+  }
+  vi.mocked(readDurableHistorySummary)
+    .mockResolvedValueOnce(beforeDelete as never)
+    .mockResolvedValueOnce(afterDelete as never)
+  vi.mocked(readDurableHistory)
+    .mockResolvedValueOnce(beforeDelete as never)
+    .mockResolvedValueOnce(afterDelete as never)
+  vi.mocked(durableRequest).mockResolvedValue([])
+  const slot=historySlot()
+  const {rerender}=render(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}} historySlot={slot} historyShown/>)
+  openDetails(await screen.findByText('This extraction'))
+  expect(await screen.findByText(/Changed inputs \(version 2\)/)).toBeVisible()
+  expect(screen.getByText(/Changed inputs \(version 3\)/).parentElement).toHaveTextContent(/template changed/)
+
+  // Leave History, delete abandoned template B in another tab, then reopen History on the same mounted component.
+  rerender(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}} historySlot={slot} historyShown={false}/>)
+  rerender(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}} historySlot={slot} historyShown/>)
+
+  await waitFor(()=>expect(screen.queryByText(/Changed inputs \(version 2\)/)).not.toBeInTheDocument())
+  expect(screen.getByText(/Changed inputs \(version 3\)/).parentElement).not.toHaveTextContent(/template changed/)
+  expect(readDurableHistorySummary).toHaveBeenCalledTimes(2)
+})
+
+it('does not reload collapsed audit details on reopen (R26-8) and clears stale selections when refresh fails (R26-9)',async()=>{
+  const page={snapshotVersion:1,feedbackVersion:0,reviewCounts:{required:0,toCheck:0,approved:0,edited:0,rejected:0},values:[],total:0,next:null,coverage:{}} as unknown as DurablePage
+  vi.mocked(readDurable).mockResolvedValue({state:{projectId:'project',status:'PAUSED',controlVersion:1,snapshotVersion:1,
+    selection:{id:'third',ordinal:3},pendingSelection:null,counts:{saved:0,inFlight:0}},page} as never)
+  const initialSummary={
+    selections:[
+      {id:'first',ordinal:1,schemaRevisionId:'schema-a-rev-1',schemaTree:{},method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},
+      {id:'second',ordinal:2,schemaRevisionId:'schema-b-rev-1',schemaTree:{},method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},
+      {id:'third',ordinal:3,schemaRevisionId:'schema-a-rev-1',schemaTree:{},method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},
+    ],
+    effective:[],
+    snapshots:[],finalizations:[],captures:[],
+  }
+  vi.mocked(readDurableHistorySummary)
+    .mockResolvedValueOnce(initialSummary as never)
+    .mockResolvedValueOnce(initialSummary as never)
+    .mockRejectedValueOnce(new Error('503 temporary history outage'))
+  vi.mocked(readDurableHistory).mockResolvedValue(initialSummary as never)
+  vi.mocked(durableRequest).mockResolvedValue([])
+  const slot=historySlot()
+  const {rerender}=render(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}} historySlot={slot} historyShown/>)
+  openDetails(await screen.findByText('This extraction'))
+  // R26-8: Open Technical details once, then collapse it before leaving History.
+  const auditDetails=openDetails(await screen.findByText('Technical details (for audit)'))
+  await waitFor(()=>expect(readDurableHistory).toHaveBeenCalledTimes(1))
+  auditDetails.open=false
+  fireEvent(auditDetails,new Event('toggle'))
+
+  rerender(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}} historySlot={slot} historyShown={false}/>)
+  rerender(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}} historySlot={slot} historyShown/>)
+  await waitFor(()=>expect(readDurableHistorySummary).toHaveBeenCalledTimes(2))
+  // Collapsed audit disclosure MUST NOT download full history again on reopen!
+  expect(readDurableHistory).toHaveBeenCalledTimes(1)
+
+  // R26-9: Leave History and reopen when readHistorySummary fails -> stale deleted version 2 MUST NOT stay visible beside the error.
+  rerender(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}} historySlot={slot} historyShown={false}/>)
+  rerender(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}} historySlot={slot} historyShown/>)
+  expect(await screen.findByRole('alert')).toHaveTextContent(/503 temporary history outage/i)
+  expect(screen.queryByText(/Changed inputs \(version 2\)/)).not.toBeInTheDocument()
+  expect(screen.queryByText(/template changed/i)).not.toBeInTheDocument()
+})
+
+it('refreshes visible History on window focus after an abandoned schema is deleted in another tab (R27-6)',async()=>{
+  const page={snapshotVersion:1,feedbackVersion:0,reviewCounts:{required:0,toCheck:0,approved:0,edited:0,rejected:0},values:[],total:0,next:null,coverage:{}} as unknown as DurablePage
+  vi.mocked(readDurable).mockResolvedValue({state:{projectId:'project',status:'PAUSED',controlVersion:1,snapshotVersion:1,
+    selection:{id:'third',ordinal:3},pendingSelection:null,counts:{saved:0,inFlight:0}},page} as never)
+  const beforeDelete={
+    selections:[
+      {id:'first',ordinal:1,schemaRevisionId:'schema-a-rev-1',schemaTree:{},method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},
+      {id:'second',ordinal:2,schemaRevisionId:'schema-b-rev-1',schemaTree:{},method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},
+      {id:'third',ordinal:3,schemaRevisionId:'schema-a-rev-1',schemaTree:{},method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},
+    ],
+    effective:[],
+    snapshots:[],finalizations:[],captures:[],
+  }
+  const afterDelete={
+    selections:[
+      {id:'first',ordinal:1,schemaRevisionId:'schema-a-rev-1',schemaTree:{},method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},
+      {id:'third',ordinal:3,schemaRevisionId:'schema-a-rev-1',schemaTree:{},method:{models:null,settings:{article:REFERENCE_ARTICLE}},resolved:{}},
+    ],
+    effective:[],
+    snapshots:[],finalizations:[],captures:[],
+  }
+  vi.mocked(readDurableHistorySummary)
+    .mockResolvedValueOnce(beforeDelete as never)
+    .mockResolvedValueOnce(afterDelete as never)
+  vi.mocked(durableRequest).mockResolvedValue([])
+  const slot=historySlot()
+  render(<Results attempt={{extractionId:'extraction',strategy:'ARTICLE'} as ExtractionAttempt} document={null} currentSchema={null} onEvidence={()=>{}} historySlot={slot} historyShown projectContextId="project"/>)
+  openDetails(await screen.findByText('This extraction'))
+  expect(await screen.findByText(/Changed inputs \(version 2\)/)).toBeVisible()
+  expect(screen.getByText(/Changed inputs \(version 3\)/).parentElement).toHaveTextContent(/template changed/)
+
+  // Return to this browser tab (window focus) without switching rail panels -> History refreshes cleanly!
+  fireEvent(window,new Event('focus'))
+  await waitFor(()=>expect(screen.queryByText(/Changed inputs \(version 2\)/)).not.toBeInTheDocument())
+  expect(screen.getByText(/Changed inputs \(version 3\)/).parentElement).not.toHaveTextContent(/template changed/)
+  expect(readDurableHistorySummary).toHaveBeenCalledTimes(2)
+})

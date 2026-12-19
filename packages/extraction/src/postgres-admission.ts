@@ -230,6 +230,21 @@ export async function admitInteractiveExtraction(
       if (newest && status !== 'COMPLETED' && status !== 'STOPPED')
         throw new ExtractionError('extraction_in_progress',
           'This document\'s latest Extraction is unfinished. No new Extraction was started.', { extractionId: newest.id })
+      // R2-9: Lock the parent ExtractionSchema FOR SHARE before inserting Extraction so a concurrent
+      // non-force schema deletion (`lockExtractionSchemaRow`) serializes with this admission and sees it.
+      const lockedSchema = await client.query(
+        `SELECT s.id FROM public."schemaRevision" r
+         JOIN public."extractionSchema" s ON s.id = r."extractionSchemaId"
+         WHERE r.id = $1 AND s."projectContextId" = $2
+         FOR SHARE OF s`,
+        [pins.schemaRevisionId, pins.projectContextId],
+      )
+      if (lockedSchema.rows.length === 0) {
+        throw new ExtractionError(
+          'invalid_extraction_pins',
+          'Use a Schema Revision and Source Document in this Project Context.',
+        )
+      }
       await transaction.orm.public.Extraction.create({
         id: input.extractionId,
         sourceDocumentId: pins.sourceDocumentId,
@@ -400,6 +415,13 @@ export async function admitBatchExtraction(
 
       refuseIncompatibleGliformer(method, schema.schemaTree)
       refuseUnsupportedCalculations(method, schema.schemaTree)
+      // R2-9: Lock the parent ExtractionSchema FOR SHARE before inserting BatchExtraction/Extractions
+      // so a concurrent non-force schema deletion (`lockExtractionSchemaRow`) serializes with this admission.
+      const lockedBatchSchema = await client.query(
+        `SELECT id FROM public."extractionSchema" WHERE id = $1 AND "projectContextId" = $2 FOR SHARE`,
+        [schema.extractionSchemaId, input.projectContextId],
+      )
+      if (lockedBatchSchema.rows.length === 0) return 'invalid' as const
       await orm.public.BatchExtraction.create({
         id: batchExtractionId,
         projectContextId: input.projectContextId,

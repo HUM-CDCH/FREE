@@ -334,7 +334,10 @@ function HistoryAudit({id}:{id:string}) {
   const [history,setHistory]=useState<DurableHistory|null>(null),[error,setError]=useState<string|null>(null)
   useEffect(()=> {
     const controller=new AbortController()
-    void api.readHistory(id,controller.signal).then(setHistory,e=>{if(!controller.signal.aborted)setError(e.message)})
+    void api.readHistory(id,controller.signal).then(
+      summary=>{if(!controller.signal.aborted){setHistory(summary);setError(null)}},
+      e=>{if(!controller.signal.aborted)setError(e.message)},
+    )
     return()=>controller.abort()
   },[id,api])
   if(!history)return <p role={error?'alert':'status'} className="pt-2 text-compact text-ink-muted [overflow-wrap:anywhere]">{error??'Loading…'}</p>
@@ -391,19 +394,59 @@ function HistoryAudit({id}:{id:string}) {
  *  producing inputs and calls stay one disclosure away for audit. */
 /** `current` is the shown snapshot: an intermediate row is it only with the live decisions (`live`), a finalized review
  *  only when it is the shown pair (`review`). */
-function History({id,shown,current,live,review,onSnapshot,onCompare}:{id:string;shown:boolean;current:number;live:boolean;review:string|null;onSnapshot:(version:number,feedbackVersion?:number)=>void;onCompare?:(snapshotVersion:number,feedbackVersion?:number)=>void}) {
+function History({id,projectId,shown,current,live,review,onSnapshot,onCompare}:{id:string;projectId:string|null;shown:boolean;current:number;live:boolean;review:string|null;onSnapshot:(version:number,feedbackVersion?:number)=>void;onCompare?:(snapshotVersion:number,feedbackVersion?:number)=>void}) {
   const api=useDurableApi()
   const [history,setHistory]=useState<DurableHistorySummary|null>(null),[error,setError]=useState<string|null>(null),[open,setOpen]=useState(true)
   const [audit,setAudit]=useState(false)
-  // The saved versions are read once the tab is shown; a read it stops waiting for is abandoned, and tried again when
-  // it is shown again.
+  // R25-8 + R26-9 + R27-6: Track visibility transitions AND cross-tab schema-sync (`deleted` / `focus`)
+  // notifications while History is visible and expanded so returning from another tab where an abandoned
+  // template was deleted immediately refreshes the summary and any open audit view.
+  const [syncGeneration,setSyncGeneration]=useState(0)
+  const [auditGeneration,setAuditGeneration]=useState(0)
+  const [wasShown,setWasShown]=useState(shown)
+  const requestTokenRef=useRef(0)
+  const activeRequestRef=useRef<{controller:AbortController;token:number}|null>(null)
+  if(shown!==wasShown){
+    setWasShown(shown)
+    if(shown){
+      setHistory(null)
+      setError(null)
+      setAuditGeneration(n=>n+1)
+    }
+  }
   useEffect(()=> {
-    if(!shown||!open||history)return
+    if(!shown||!open||!projectId||!api.subscribeSchemaSync)return
+    return api.subscribeSchemaSync(projectId,event=>{
+      if(event.kind==='deleted'||event.kind==='focus'){
+        // R29-9: Abort any in-flight summary read and advance the request token synchronously
+        // before React commits passive effect cleanup so a stale response cannot restore deleted drafts.
+        requestTokenRef.current+=1
+        activeRequestRef.current?.controller.abort()
+        activeRequestRef.current=null
+        setHistory(null)
+        setError(null)
+        setSyncGeneration(n=>n+1)
+        setAuditGeneration(n=>n+1)
+      }
+    })
+  },[shown,open,projectId,api])
+  // The saved versions are read whenever the tab is shown and open (or refreshed by schema sync);
+  // an in-flight read is aborted on hide and refreshed on reopen so deleted abandoned drafts never remain stale.
+  useEffect(()=> {
+    if(!shown||!open)return
     const controller=new AbortController()
-    void api.readHistorySummary(id,controller.signal).then(summary=>{setHistory(summary);setError(null)},e=>{if(!controller.signal.aborted)setError(e.message)})
-    return()=>controller.abort()
-  },[id,shown,open,history,api])
-  return <details open={open} className="rounded-md border border-line bg-surface p-3" onToggle={event=>setOpen(event.currentTarget.open)}>
+    const token=++requestTokenRef.current
+    activeRequestRef.current={controller,token}
+    void api.readHistorySummary(id,controller.signal).then(
+      summary=>{if(!controller.signal.aborted&&requestTokenRef.current===token){setHistory(summary);setError(null)}},
+      e=>{if(!controller.signal.aborted&&requestTokenRef.current===token){setHistory(null);setError(e.message)}},
+    )
+    return()=>{
+      controller.abort()
+      if(activeRequestRef.current?.token===token)activeRequestRef.current=null
+    }
+  },[id,shown,open,syncGeneration,api])
+  return <details open={open} className="rounded-md border border-line bg-surface p-3" onToggle={event=>{const next=event.currentTarget.open;if(next&&!open){requestTokenRef.current+=1;activeRequestRef.current?.controller.abort();activeRequestRef.current=null;setHistory(null);setError(null);setAuditGeneration(n=>n+1)}setOpen(next)}}>
     <summary className="cursor-pointer text-secondary font-semibold">This extraction</summary>
     {error&&<p role="alert" className="text-secondary text-danger [overflow-wrap:anywhere]">{error}</p>}
     {history&&<div className="space-y-3 pt-2 text-secondary">
@@ -416,14 +459,20 @@ function History({id,shown,current,live,review,onSnapshot,onCompare}:{id:string;
           </div>
         </li>)}</ul></section>}
       {history.selections.length>0&&<section aria-label="Inputs"><h3 className="m-0 text-compact font-semibold">Template and model used</h3>
-        <ul className="m-0 list-none space-y-1 p-0">{[...history.selections].reverse().map(selection=> {
-          const effective=history.effective?.find(entry=>entry.id===selection.id)?.configuration as EffectiveConfiguration|undefined
-          const previous=history.selections.find(each=>each.ordinal===selection.ordinal-1)
-          const producingSchema=history.schemaRevisions?.find(revision=>revision.schemaRevisionId===selection.schemaRevisionId)
-          return <li key={selection.id} className="[overflow-wrap:anywhere]">
-            {selection.ordinal===1?'First inputs':`Changed inputs (version ${selection.ordinal})`}
-            <span className="text-ink-muted">{savedAt(selection.createdAt)&&` · ${savedAt(selection.createdAt)}`} · {effective?.models?`model ${(effective.models.fields??Object.values(effective.models)[0])?.model??'not recorded'}`:'model not recorded yet'}{previous&&previous.schemaRevisionId!==selection.schemaRevisionId?' · template changed':''}{producingSchema&&` · ${resultSchemaLabel(producingSchema)}`}</span>
-          </li>})}</ul></section>}
+        <ul className="m-0 list-none space-y-1 p-0">{(()=>{
+          const ordered=[...history.selections].sort((a,b)=>a.ordinal-b.ordinal)
+          return [...ordered].reverse().map((selection,revIndex)=> {
+            const effective=history.effective?.find(entry=>entry.id===selection.id)?.configuration as EffectiveConfiguration|undefined
+            // R24-10: Compare against the preceding surviving selection in ordinal order rather than
+            // `ordinal - 1` so deleting an abandoned draft selection never drops the template-changed marker.
+            const previous=ordered[ordered.length-2-revIndex]
+            const producingSchema=history.schemaRevisions?.find(revision=>revision.schemaRevisionId===selection.schemaRevisionId)
+            return <li key={selection.id} className="[overflow-wrap:anywhere]">
+              {selection.ordinal===1?'First inputs':`Changed inputs (version ${selection.ordinal})`}
+              <span className="text-ink-muted">{savedAt(selection.createdAt)&&` · ${savedAt(selection.createdAt)}`} · {effective?.models?`model ${(effective.models.fields??Object.values(effective.models)[0])?.model??'not recorded'}`:'model not recorded yet'}{previous&&previous.schemaRevisionId!==selection.schemaRevisionId?' · template changed':''}{producingSchema&&` · ${resultSchemaLabel(producingSchema)}`}</span>
+            </li>
+          })
+        })()}</ul></section>}
       {/* The run's intermediate saves: for audit, one disclosure away; Results shows the latest. */}
       {history.snapshots.length>0&&<details><summary className="cursor-pointer text-compact text-ink-muted">Intermediate results ({history.snapshots.length})</summary>
         <p className="m-0 mt-1 text-compact text-ink-muted">Saved while the run went on. Opening one shows it in Results.</p>
@@ -435,8 +484,9 @@ function History({id,shown,current,live,review,onSnapshot,onCompare}:{id:string;
           </div>
         </li>)}</ul>
       </details>}
-      <details onToggle={event=>{if(event.currentTarget.open)setAudit(true)}}><summary className="cursor-pointer text-compact text-ink-muted">Technical details (for audit)</summary>
-        {audit&&<HistoryAudit id={id}/>}
+      {/* R26-8: Track both open and close states and mount HistoryAudit strictly while History is visible and expanded. */}
+      <details open={audit} onToggle={event=>setAudit(event.currentTarget.open)}><summary className="cursor-pointer text-compact text-ink-muted">Technical details (for audit)</summary>
+        {shown&&open&&audit&&<HistoryAudit key={auditGeneration} id={id}/>}
       </details>
     </div>}
   </details>
@@ -1547,7 +1597,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     </div>}
     <div ref={resultsContainer} className="min-h-0 flex-1 space-y-3 overflow-y-auto bg-canvas p-2">
       {historySlot&&createPortal(<div className="space-y-3 p-3">
-        <History key={`${id}:${state.snapshotVersion}:${state.selection.id}:${page.finalization?.id??''}`} id={id} shown={historyShown} current={page.snapshotVersion} live={page.feedbackVersion===headFeedback} review={page.finalization?.id??null}
+        <History key={`${id}:${state.snapshotVersion}:${state.selection.id}:${page.finalization?.id??''}`} id={id} projectId={projectContextId??state.projectId??null} shown={historyShown} current={page.snapshotVersion} live={page.feedbackVersion===headFeedback} review={page.finalization?.id??null}
           onCompare={onCompare?(version,feedback)=>onCompare({mode:'runs',baselineExtractionId:id,...(feedback===undefined?{baselineKey:`${id}@s${version}:latest`}:{baselineCut:{snapshotVersion:version,feedbackVersion:feedback}}),targetExtractionId:id,targetCut:{snapshotVersion:page.snapshotVersion,feedbackVersion:page.feedbackVersion}}):undefined}
           onSnapshot={(version,feedback)=>{void selectPage({snapshotVersion:version,...(feedback===undefined?{}:{feedbackVersion:feedback})});onShowResults?.()}}/>
       </div>,historySlot)}

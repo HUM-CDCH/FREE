@@ -415,6 +415,26 @@ function TemplateRow({
               onDeleted(schema.id)
               return null
             } catch (error) {
+              const batchErrCode = extractBatchErrorCode(error)
+              if (
+                batchErrCode === 'extraction_schema_referenced_by_other_extractions' ||
+                batchErrCode === 'extraction_schema_pending_in_extractions' ||
+                batchErrCode === 'extraction_schema_referenced_by_adopted_and_pending_extractions'
+              ) {
+                if (deletingSchema.blocked) {
+                  setDeletingSchema({ ...deletingSchema, blocked: false })
+                }
+                return {
+                  message:
+                    error instanceof Error
+                      ? error.message
+                      : batchErrCode === 'extraction_schema_pending_in_extractions'
+                        ? 'An existing Extraction has unapplied pending changes pointing to this template. Open that Extraction and use Discard changes, then delete this template.'
+                        : batchErrCode === 'extraction_schema_referenced_by_adopted_and_pending_extractions'
+                          ? 'This template cannot be deleted because Extractions under another template adopted revisions of it that must remain available for their results and history. Other Extractions also have unapplied pending changes pointing to it, which can be cleared with Discard changes.'
+                          : 'This template cannot be deleted because Extractions under another template adopted revisions of it that must remain available for their results and history.',
+                }
+              }
               if (
                 allowForceDelete &&
                 (error instanceof ExtractionSchemaHasExtractionsError ||

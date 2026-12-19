@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DocumentHistory as History } from '../shared/documentHistory.contract'
 import DocumentHistory from './DocumentHistory'
@@ -102,5 +102,106 @@ describe('document History', () => {
     const compareThird = within(rows[2]!).getByRole('button', { name: /^Compare Extraction of / })
     fireEvent.click(compareThird)
     expect(onCompare).toHaveBeenCalledExactlyOnceWith({ extractionId: ids[2] })
+  })
+
+  it('clears stale entries and reloads DocumentHistory on window focus after a cross-tab cascade schema delete (R28-8)', async () => {
+    const initial: History = {
+      truncated: false,
+      extractions: [
+        extraction(ids[0]!, { schemaRevisions: [revision(1)] }),
+        extraction(ids[1]!, { schemaRevisions: [revision(2)] }),
+      ],
+    }
+    const refreshed = Promise.withResolvers<History>()
+    vi.mocked(readDocumentHistory)
+      .mockResolvedValueOnce(initial)
+      .mockReturnValueOnce(refreshed.promise)
+    render(
+      <DocumentHistory
+        {...props}
+        shown={{ extractionId: ids[0]!, cut: null }}
+        onOpen={vi.fn()}
+        onCompare={vi.fn()}
+      />,
+    )
+    expect(
+      within(await screen.findByRole('list', { name: 'Extractions of this document' })).getAllByRole('listitem'),
+    ).toHaveLength(2)
+
+    // Returning from another tab where template B was force-deleted (cascading ids[1]) must clear
+    // stale Open/Compare actions immediately while the replacement read is pending.
+    act(() => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    expect(screen.queryByRole('list', { name: 'Extractions of this document' })).not.toBeInTheDocument()
+    expect(screen.getByText('Loading…')).toBeVisible()
+    expect(readDocumentHistory).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      refreshed.resolve({
+        truncated: false,
+        extractions: [extraction(ids[0]!, { schemaRevisions: [revision(1)] })],
+      })
+      await refreshed.promise
+    })
+    const updatedRows = within(await screen.findByRole('list', { name: 'Extractions of this document' })).getAllByRole('listitem')
+    expect(updatedRows).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: /^Compare Extraction of / })).not.toBeInTheDocument()
+  })
+
+  it('rejects a stale in-flight history response resolving before React commits focus invalidation (R29-9)', async () => {
+    const initialDeferred = Promise.withResolvers<History>()
+    const replacementDeferred = Promise.withResolvers<History>()
+    const signals: AbortSignal[] = []
+    vi.mocked(readDocumentHistory)
+      .mockImplementationOnce((_p, _d, signal) => {
+        if (signal) signals.push(signal)
+        return initialDeferred.promise
+      })
+      .mockImplementationOnce((_p, _d, signal) => {
+        if (signal) signals.push(signal)
+        return replacementDeferred.promise
+      })
+    render(
+      <DocumentHistory
+        {...props}
+        shown={{ extractionId: ids[0]!, cut: null }}
+        onOpen={vi.fn()}
+        onCompare={vi.fn()}
+      />,
+    )
+    expect(readDocumentHistory).toHaveBeenCalledTimes(1)
+    expect(signals[0]?.aborted).toBe(false)
+
+    // Fire focus invalidation AND resolve the stale first request inside the same synchronous turn
+    // (before React commits passive effect cleanup) while the replacement request stays pending.
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'))
+      expect(signals[0]?.aborted).toBe(true)
+      initialDeferred.resolve({
+        truncated: false,
+        extractions: [
+          extraction(ids[0]!, { schemaRevisions: [revision(1)] }),
+          extraction(ids[1]!, { schemaRevisions: [revision(2)] }),
+        ],
+      })
+      await initialDeferred.promise
+    })
+
+    expect(readDocumentHistory).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('list', { name: 'Extractions of this document' })).not.toBeInTheDocument()
+    expect(screen.getByText('Loading…')).toBeVisible()
+
+    // Resolving the replacement request renders only the surviving extraction.
+    await act(async () => {
+      replacementDeferred.resolve({
+        truncated: false,
+        extractions: [extraction(ids[0]!, { schemaRevisions: [revision(1)] })],
+      })
+      await replacementDeferred.promise
+    })
+    expect(
+      within(await screen.findByRole('list', { name: 'Extractions of this document' })).getAllByRole('listitem'),
+    ).toHaveLength(1)
   })
 })

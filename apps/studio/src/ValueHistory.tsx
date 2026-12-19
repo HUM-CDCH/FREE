@@ -47,6 +47,32 @@ export default function ValueHistory({ projectContextId, sourceDocumentId, extra
   const api = useDurableApi()
   const [history, setHistory] = useState<History | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [syncGeneration, setSyncGeneration] = useState(0)
+  const [wasVisible, setWasVisible] = useState(visible)
+  const requestTokenRef = useRef(0)
+  const activeRequestRef = useRef<{ controller: AbortController; token: number } | null>(null)
+  if (visible !== wasVisible) {
+    setWasVisible(visible)
+    if (visible) {
+      setHistory(null)
+      setError(null)
+    }
+  }
+  useEffect(() => {
+    if (!visible || !projectContextId || !api.subscribeSchemaSync) return
+    return api.subscribeSchemaSync(projectContextId, (event) => {
+      if (event.kind === 'deleted' || event.kind === 'focus') {
+        // R29-9: Abort any in-flight value-history read and advance the request token synchronously
+        // so a stale response resolving before effect cleanup cannot restore deleted rows.
+        requestTokenRef.current += 1
+        activeRequestRef.current?.controller.abort()
+        activeRequestRef.current = null
+        setHistory(null)
+        setError(null)
+        setSyncGeneration((n) => n + 1)
+      }
+    })
+  }, [visible, projectContextId, api])
   // Focus follows the researcher: to the heading when the history opens, to a row whose Open became "Shown".
   const headingRef = useRef<HTMLHeadingElement>(null), rows = useRef(new Map<string, HTMLLIElement>()), opened = useRef<string | null>(null)
   useEffect(() => { headingRef.current?.focus() }, [])
@@ -58,12 +84,27 @@ export default function ValueHistory({ projectContextId, sourceDocumentId, extra
   useEffect(() => {
     if (!visible) return
     const controller = new AbortController()
+    const token = ++requestTokenRef.current
+    activeRequestRef.current = { controller, token }
     api.readValueHistory(projectContextId, sourceDocumentId, extractionId, valueId, controller.signal).then(
-      (read) => { if (!controller.signal.aborted) { setHistory(read); setError(null) } },
-      (cause) => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'The value history could not be read.') },
+      (read) => {
+        if (!controller.signal.aborted && requestTokenRef.current === token) {
+          setHistory(read)
+          setError(null)
+        }
+      },
+      (cause) => {
+        if (!controller.signal.aborted && requestTokenRef.current === token) {
+          setHistory(null)
+          setError(cause instanceof Error ? cause.message : 'The value history could not be read.')
+        }
+      },
     )
-    return () => controller.abort()
-  }, [visible, projectContextId, sourceDocumentId, extractionId, valueId, refreshKey, api])
+    return () => {
+      controller.abort()
+      if (activeRequestRef.current?.token === token) activeRequestRef.current = null
+    }
+  }, [visible, projectContextId, sourceDocumentId, extractionId, valueId, refreshKey, syncGeneration, api])
   return (
     <section aria-label={`History of ${name}`} className="rounded-md border border-line bg-surface p-3 text-secondary">
       <div className="flex items-baseline justify-between gap-2">

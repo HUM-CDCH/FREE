@@ -194,6 +194,56 @@ export function createDeleteExtractionSchema(
           'extraction_schema_has_extractions',
           'Delete every Extraction run against this Extraction Schema before deleting it.',
         )
+      if (result.status === 'referenced_by_pending_extractions') {
+        const count = result.pendingCount
+        const subject =
+          count === 1
+            ? '1 Extraction has'
+            : count && count > 1
+              ? `${count} Extractions have`
+              : 'An existing Extraction has'
+        const targetPronoun = count && count > 1 ? 'those Extractions' : 'that Extraction'
+        throw new ApiError(
+          409,
+          'extraction_schema_pending_in_extractions',
+          `${subject} unapplied pending changes pointing to this template. Open ${targetPronoun} and use Discard changes, then delete this template.`,
+        )
+      }
+      if (result.status === 'referenced_by_adopted_and_pending_extractions') {
+        const adopted = result.adoptedCount
+        const pending = result.pendingCount
+        const adoptedLabel =
+          adopted === 1
+            ? '1 Extraction under another template'
+            : adopted && adopted > 1
+              ? `${adopted} Extractions under another template`
+              : 'Extractions under another template'
+        const pendingLabel =
+          pending === 1
+            ? '1 other Extraction has'
+            : pending && pending > 1
+              ? `${pending} other Extractions have`
+              : 'Other Extractions also have'
+        throw new ApiError(
+          409,
+          'extraction_schema_referenced_by_adopted_and_pending_extractions',
+          `This template cannot be deleted because ${adoptedLabel} adopted revisions of it that must remain available for their results and history. ${pendingLabel} unapplied pending changes pointing to it, which can be cleared with Discard changes.`,
+        )
+      }
+      if (result.status === 'referenced_by_other_extractions') {
+        const adopted = result.adoptedCount
+        const adoptedLabel =
+          adopted === 1
+            ? '1 Extraction under another template'
+            : adopted && adopted > 1
+              ? `${adopted} Extractions under another template`
+              : 'Extractions under another template'
+        throw new ApiError(
+          409,
+          'extraction_schema_referenced_by_other_extractions',
+          `This template cannot be deleted because ${adoptedLabel} adopted revisions of it that must remain available for their results and history.`,
+        )
+      }
       return new Response(null, { status: 204, headers: noStore })
     } catch (error) {
       return noStoreError(error)

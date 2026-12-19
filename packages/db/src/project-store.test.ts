@@ -316,7 +316,8 @@ function fakeDatabase(
         return matching
       },
       async delete() {
-        const doomed = await query.all()
+        // Mirror Prisma Next 0.16 `.delete()` single-row semantics so bulk deletes must use `.deleteCount()`.
+        const doomed = (await query.all()).slice(0, 1)
         if (table === 'ProjectContext') {
           const projectIds = new Set(doomed.map((row) => row.id))
           const documentIds = new Set(
@@ -344,11 +345,20 @@ function fakeDatabase(
         for (const row of doomed) rows.splice(rows.indexOf(row), 1)
         return doomed[0] ?? null
       },
+      async deleteCount() {
+        const doomed = await query.all()
+        for (const row of doomed) rows.splice(rows.indexOf(row), 1)
+        return doomed.length
+      },
     }
     return query
   }
   const orm = {
     public: new Proxy(
+      {},
+      { get: (_target, table: string) => collection(table) },
+    ),
+    extraction_runtime: new Proxy(
       {},
       { get: (_target, table: string) => collection(table) },
     ),
@@ -458,7 +468,7 @@ function fakeDatabase(
   })
   return {
     tables,
-    orm: {...orm,extraction_runtime:new Proxy({},{get:(_target,table:string)=>collection(table)})},
+    orm,
     transaction: async <T>(
       run: (tx: {
         orm: typeof orm
@@ -2114,5 +2124,197 @@ describe('source reprocessing', () => {
       ),
       null,
     )
+  })
+})
+
+describe('deleteExtractionSchema referential integrity', () => {
+  it('refuses non-force deletion when a schema revision is referenced by extraction_runtime.Selection or BatchExtraction', async () => {
+    const database = fakeDatabase()
+    const { tables } = database
+    const store = createResearcherProjectStore(RESEARCHER_A, database as never)
+
+    const schemaId = '51000000-0000-4000-8003-000000000101'
+    const revId = '51000000-0000-4000-8004-000000000101'
+    const extId = '51000000-0000-4000-8005-000000000101'
+    tables.ExtractionSchema.push({
+      id: schemaId,
+      projectContextId: PROJECT,
+      name: 'Adopted Template',
+      createdAt: new Date('2026-12-01T10:00:00Z'),
+    })
+    tables.SchemaRevision.push({
+      id: revId,
+      extractionSchemaId: schemaId,
+      revisionNumber: 1,
+      origin: 'RESEARCHER_EDIT',
+      schemaTree: { recordDescription: 'Record', schemaNodes: [] },
+      recordScope: 'document',
+      stabilisedAt: null,
+      createdAt: new Date('2026-12-01T10:00:00Z'),
+    })
+    // No public.Extraction row points to revId (admitted under another template revOther), only an adopted runtime Selection does.
+    const revOther = '51000000-0000-4000-8004-000000000999'
+    tables.Extraction ??= []
+    tables.Extraction.push({
+      id: extId,
+      sourceDocumentId: '51000000-0000-4000-8001-000000000101',
+      schemaRevisionId: revOther,
+      sourceRepresentationRevisionId: '51000000-0000-4000-8002-000000000101',
+      strategy: 'ARTICLE',
+      requestedModels: null,
+      requestedSettings: {},
+      startPage: null,
+      batchExtractionId: null,
+      createdAt: new Date('2026-12-01T10:00:00Z'),
+    })
+    const selId = '51000000-0000-4000-8006-000000000101'
+    tables.Selection = [
+      {
+        id: selId,
+        extractionId: extId,
+        schemaRevisionId: revId,
+      },
+    ]
+    tables.Head = [{ id: extId, deleted: false, selectionId: selId, pendingSelectionId: null }]
+
+    assert.deepEqual(
+      await store.deleteExtractionSchema(PROJECT, schemaId, false),
+      { status: 'referenced_by_other_extractions', adoptedCount: 1 },
+    )
+    // R1-6 + R2-18: Even force=true refuses with distinct status when a surviving cross-schema Extraction pins a revision!
+    assert.deepEqual(
+      await store.deleteExtractionSchema(PROJECT, schemaId, true),
+      { status: 'referenced_by_other_extractions', adoptedCount: 1 },
+    )
+    assert.equal(tables.ExtractionSchema.some((s) => s.id === schemaId), true)
+
+    // A same-schema Extraction (cascaded by deleting schemaId) returns has_extractions under force=false (overridable by force).
+    tables.Extraction[tables.Extraction.length - 1]!.schemaRevisionId = revId
+    assert.deepEqual(
+      await store.deleteExtractionSchema(PROJECT, schemaId, false),
+      { status: 'has_extractions' },
+    )
+    // Restore cross-schema extraction and verify soft-deleted head unlocks deletion once batch pin is cleared.
+    tables.Extraction[tables.Extraction.length - 1]!.schemaRevisionId = revOther
+    tables.Head = [{ id: extId, deleted: true, selectionId: selId, pendingSelectionId: null }]
+    // A BatchExtraction admission pin still protects the schema.
+    tables.BatchExtraction ??= []
+    tables.BatchExtraction.push({
+      id: '51000000-0000-4000-8007-000000000101',
+      projectContextId: PROJECT,
+      schemaRevisionId: revId,
+      strategy: 'ARTICLE',
+      requestedModels: null,
+      requestedSettings: {},
+      createdAt: new Date('2026-12-02T10:00:00Z'),
+    })
+    assert.deepEqual(
+      await store.deleteExtractionSchema(PROJECT, schemaId, false),
+      { status: 'has_extractions' },
+    )
+
+    // Removing the batch pin leaves no active references: non-force delete succeeds.
+    tables.BatchExtraction.pop()
+    assert.deepEqual(
+      await store.deleteExtractionSchema(PROJECT, schemaId, false),
+      { status: 'deleted' },
+    )
+    assert.equal(tables.ExtractionSchema.some((s) => s.id === schemaId), false)
+  })
+
+  it('allows deleting a template referenced only by discarded input drafts while protecting pending and historically adopted selections (R13-6)', async () => {
+    const database = fakeDatabase()
+    const { tables } = database
+    const store = createResearcherProjectStore(RESEARCHER_A, database as never)
+
+    const schemaBId = '51000000-0000-4000-8003-000000000202'
+    const revBId = '51000000-0000-4000-8004-000000000202'
+    const revAId = '51000000-0000-4000-8004-000000000201'
+    const extId = '51000000-0000-4000-8005-000000000201'
+    const selAId = '51000000-0000-4000-8006-000000000201'
+    const selDraftBId = '51000000-0000-4000-8006-000000000202'
+    tables.ExtractionSchema.push({
+      id: schemaBId,
+      projectContextId: PROJECT,
+      name: 'Template B',
+      createdAt: new Date('2026-12-01T10:00:00Z'),
+    })
+    tables.SchemaRevision.push({
+      id: revBId,
+      extractionSchemaId: schemaBId,
+      revisionNumber: 1,
+      origin: 'RESEARCHER_EDIT',
+      schemaTree: { recordDescription: 'Record', schemaNodes: [] },
+      recordScope: 'document',
+      stabilisedAt: null,
+      createdAt: new Date('2026-12-01T10:00:00Z'),
+    })
+    tables.Extraction ??= []
+    tables.Extraction.push({
+      id: extId,
+      sourceDocumentId: '51000000-0000-4000-8001-000000000201',
+      schemaRevisionId: revAId,
+      sourceRepresentationRevisionId: '51000000-0000-4000-8002-000000000201',
+      strategy: 'ARTICLE',
+      requestedModels: null,
+      requestedSettings: {},
+      startPage: null,
+      batchExtractionId: null,
+      createdAt: new Date('2026-12-01T10:00:00Z'),
+    })
+    tables.Selection = [
+      { id: selAId, extractionId: extId, schemaRevisionId: revAId },
+      { id: selDraftBId, extractionId: extId, schemaRevisionId: revBId },
+    ]
+    tables.Plan = []
+    tables.Attempt = []
+    tables.Capture = []
+    tables.Snapshot = []
+    tables.Correction = []
+
+    // R17-4: While pending on a non-stopped head (never adopted/executed), Template B returns
+    // `referenced_by_pending_extractions` so Studio directs researchers to Discard changes instead of deleting the Extraction.
+    tables.Head = [{ id: extId, deleted: false, selectionId: selAId, pendingSelectionId: selDraftBId, intent: 'PAUSE', acknowledgement: 'PAUSED' }]
+    assert.deepEqual(
+      await store.deleteExtractionSchema(PROJECT, schemaBId, true),
+      { status: 'referenced_by_pending_extractions', pendingCount: 1 },
+    )
+
+    // If historically adopted (recorded in Plan), Template B returns `referenced_by_other_extractions` even on a stopped extraction.
+    tables.Head = [{ id: extId, deleted: false, selectionId: selAId, pendingSelectionId: selDraftBId, intent: 'STOP', acknowledgement: 'STOPPED' }]
+    tables.Plan.push({ id: '51000000-0000-4000-8008-000000000201', extractionId: extId, manifest: { selectionId: selDraftBId } })
+    assert.deepEqual(
+      await store.deleteExtractionSchema(PROJECT, schemaBId, true),
+      { status: 'referenced_by_other_extractions', adoptedCount: 1 },
+    )
+
+    // R18-3: When one Extraction adopted Template B and a second Extraction only has pending changes pointing to B,
+    // return `referenced_by_adopted_and_pending_extractions` with counts so Studio gives separate guidance.
+    const ext2Id = '51000000-0000-4000-8008-000000000199'
+    const sel2PendingBId = '51000000-0000-4000-8008-000000000198'
+    tables.Extraction.push({ id: ext2Id, schemaRevisionId: revAId })
+    tables.Head.push({ id: ext2Id, deleted: false, selectionId: selAId, pendingSelectionId: sel2PendingBId, intent: 'PAUSE', acknowledgement: 'PAUSED' })
+    tables.Selection.push({ id: sel2PendingBId, extractionId: ext2Id, schemaRevisionId: revBId })
+    assert.deepEqual(
+      await store.deleteExtractionSchema(PROJECT, schemaBId, true),
+      { status: 'referenced_by_adopted_and_pending_extractions', adoptedCount: 1, pendingCount: 1 },
+    )
+    tables.Extraction.pop()
+    tables.Head.pop()
+    tables.Selection.pop()
+
+    // R14-7 + R20-3: A stopped extraction holding an unused pendingSelectionId PLUS a second discarded
+    // draft selection row pointing to Template B must clear pendingSelectionId and remove BOTH abandoned draft rows.
+    const selDraftB2Id = '51000000-0000-4000-8008-000000000197'
+    tables.Selection.push({ id: selDraftB2Id, extractionId: extId, schemaRevisionId: revBId })
+    tables.Plan.pop()
+    assert.deepEqual(
+      await store.deleteExtractionSchema(PROJECT, schemaBId, false),
+      { status: 'deleted' },
+    )
+    assert.equal(tables.ExtractionSchema.some((s) => s.id === schemaBId), false)
+    assert.equal(tables.Selection.some((s) => s.id === selDraftBId), false)
+    assert.equal(tables.Selection.some((s) => s.id === selDraftB2Id), false)
+    assert.equal(tables.Head[0]!.pendingSelectionId, null)
   })
 })

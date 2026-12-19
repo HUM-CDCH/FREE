@@ -53,6 +53,23 @@ export async function lockOwnedProjectContextRow(
 }
 
 /**
+ * Serializes Extraction Schema deletion against concurrent Selection creation and Extraction admissions
+ * referencing its revisions. Uses an atomic `SELECT … FOR UPDATE` so a refused deletion never writes
+ * stale mutable fields (like `name`) back over a concurrent rename.
+ */
+export async function lockExtractionSchemaRow(
+  client: Pick<PoolClient, 'query'>,
+  projectContextId: string,
+  extractionSchemaId: string,
+): Promise<boolean> {
+  const { rows } = await client.query<{ id: string }>(
+    'SELECT "id" FROM "public"."extractionSchema" WHERE "id" = $1 AND "projectContextId" = $2 FOR UPDATE',
+    [extractionSchemaId, projectContextId],
+  )
+  return rows.length > 0
+}
+
+/**
  * Orders an admission against its Researcher Account's configuration applies for the rest of the admission's
  * transaction, and returns the committed document (null before the account's first apply). `client` is the pooled
  * client withPoolClientTransaction hands its work, so the lock belongs to that transaction.

@@ -20,7 +20,7 @@ import {
   withPoolClientTransaction,
   type TransactionalEnqueue,
 } from './pool-client-transaction.js'
-import { lockOwnedProjectContextRow, lockSourceDocumentRow } from './row-lock.js'
+import { lockExtractionSchemaRow, lockOwnedProjectContextRow, lockSourceDocumentRow } from './row-lock.js'
 import { packageIsReferenced } from './garbage-references.js'
 
 export type SchemaRevisionOrigin =
@@ -1188,13 +1188,27 @@ export type ResearcherProjectStore = {
     evaluationRoundId: string,
   ): Promise<EvaluationRoundRecord | null>
   /** Refuses (`'has_extractions'`) rather than cascading through an Extraction Schema's Schema Revisions when any of
-   *  them has an Extraction — the cascade would silently delete Extraction rows with the schema. `force` skips that
-   *  check, for a researcher who has explicitly confirmed they want the Extractions gone too. */
+   *  them has an Extraction or Batch Extraction — the cascade would silently delete Extraction rows with the schema.
+   *  `force` allows cascading through Extractions admitted under this schema, for a researcher who has explicitly
+   *  confirmed they want those Extractions gone too. When surviving Extractions admitted under another schema still
+   *  reference revisions of this schema via `extraction_runtime.selection`, deletion always refuses with
+   *  `'referenced_by_pending_extractions'` (if only unapplied pending input changes reference it),
+   *  `'referenced_by_adopted_and_pending_extractions'` (if both adopted and pending-only Extractions reference it),
+   *  or `'referenced_by_other_extractions'` (even with `force`) so those live Extractions are never orphaned. */
   deleteExtractionSchema(
     projectContextId: string,
     extractionSchemaId: string,
     force?: boolean,
-  ): Promise<{ status: 'deleted' | 'has_extractions' } | null>
+  ): Promise<{
+    status:
+      | 'deleted'
+      | 'has_extractions'
+      | 'referenced_by_other_extractions'
+      | 'referenced_by_pending_extractions'
+      | 'referenced_by_adopted_and_pending_extractions'
+    adoptedCount?: number
+    pendingCount?: number
+  } | null>
   /** Idempotent per `(schemaRevisionId, fieldPath)`: re-flagging an already-open field updates it in place rather
    *  than duplicating it. Null when the Schema Revision is not in an owned Project Context. */
   flagSchemaField(
@@ -2895,36 +2909,197 @@ export function createResearcherProjectStore(
       return rows.map((row) => schemaRevision(row as StoredSchemaRevision))
     },
     async deleteExtractionSchema(projectContextId, extractionSchemaId, force) {
-      return database.transaction(async (transaction) => {
-        const { orm } = transaction
+      const runInTx = async (
+        orm: DatabaseTransaction['orm'],
+        client: Parameters<typeof lockExtractionSchemaRow>[0] | null,
+      ) => {
         if (!(await ownsProjectContext(orm, researcherAccountId, projectContextId)))
           return null
-        const schema = await orm.public.ExtractionSchema.select('id').first({
-          id: extractionSchemaId,
-          projectContextId,
-        })
-        if (!schema) return null
-        if (!force) {
-          const revisions = await orm.public.SchemaRevision.where({
-            extractionSchemaId,
+        // R2-8: Acquire atomic `SELECT ... FOR UPDATE` on real PostgreSQL so a refused deletion never writes stale
+        // mutable columns over a concurrent rename, while serializing against `FOR SHARE` in saveSelection/admissions.
+        if (client) {
+          if (!(await lockExtractionSchemaRow(client, projectContextId, extractionSchemaId)))
+            return null
+        } else {
+          const schema = await orm.public.ExtractionSchema.select('id').first({
+            id: extractionSchemaId,
+            projectContextId,
           })
-            .select('id')
+          if (!schema) return null
+        }
+        const revisions = await orm.public.SchemaRevision.where({
+          extractionSchemaId,
+        })
+          .select('id')
+          .all()
+        const abandonedDraftSelectionIds: string[] = []
+        const stoppedHeadsClearingPendingIds: string[] = []
+        if (revisions.length > 0) {
+          const revisionIds = revisions.map((revision) => revision.id)
+          const revisionIdSet = new Set(revisionIds)
+          const selections = await orm.extraction_runtime.Selection.where((row) =>
+            row.schemaRevisionId.in(revisionIds),
+          )
+            .select('id', 'extractionId')
             .all()
-          if (revisions.length > 0) {
+          let activeSelectionExtractionIds: string[] = []
+          const adoptedExtractionIdSet = new Set<string>()
+          if (selections.length > 0) {
+            const extractionIds = [...new Set(selections.map((s) => s.extractionId))]
+            const heads = await orm.extraction_runtime.Head.where((row) =>
+              row.id.in(extractionIds),
+            )
+              .select('id', 'deleted', 'selectionId', 'pendingSelectionId', 'intent', 'acknowledgement')
+              .all()
+            const headById = new Map(heads.map((h) => [h.id, h]))
+            const liveSelections = selections.filter((s) => {
+              const head = headById.get(s.extractionId)
+              return Boolean(head && !head.deleted)
+            })
+            const adoptedSelectionIds = new Set<string>()
+            const pendingSelectionIds = new Set<string>()
+            const candidateIds: string[] = []
+            const candidateExtractionIds = new Set<string>()
+            for (const s of liveSelections) {
+              const head = headById.get(s.extractionId)!
+              // R14-7: A stopped Extraction (`intent === 'STOP'` or `acknowledgement === 'STOPPED'`) can never
+              // adopt a leftover `pendingSelectionId`; only treat actionable (non-stopped) pending selections as live.
+              const headStopped = head.intent === 'STOP' || head.acknowledgement === 'STOPPED'
+              const actionablePending = !headStopped && head.pendingSelectionId === s.id
+              if (head.selectionId === s.id) {
+                adoptedSelectionIds.add(s.id)
+              } else {
+                if (actionablePending) pendingSelectionIds.add(s.id)
+                candidateIds.push(s.id)
+                candidateExtractionIds.add(s.extractionId)
+              }
+            }
+            // R13-6 + R17-4: Distinguish abandoned (discarded) draft selections, pending-only input drafts,
+            // and active or historically adopted/executed selections (plan, attempt, capture, snapshot, correction).
+            if (candidateIds.length > 0) {
+              const candidateIdSet = new Set(candidateIds)
+              const extIdList = [...candidateExtractionIds]
+              const [plans, attempts, captures, snapshots, corrections] = await Promise.all([
+                orm.extraction_runtime.Plan.where((row) => row.extractionId.in(extIdList))
+                  .select('manifest')
+                  .all(),
+                orm.extraction_runtime.Attempt.where((row) => row.selectionId.in(candidateIds))
+                  .select('selectionId')
+                  .all(),
+                orm.extraction_runtime.Capture.where((row) => row.selectionId.in(candidateIds))
+                  .select('selectionId')
+                  .all(),
+                orm.extraction_runtime.Snapshot.where((row) => row.selectionId.in(candidateIds))
+                  .select('selectionId')
+                  .all(),
+                orm.extraction_runtime.Correction.where((row) => row.selectionId.in(candidateIds))
+                  .select('selectionId')
+                  .all(),
+              ])
+              for (const plan of plans) {
+                const manifest = plan.manifest as { selectionId?: unknown } | null
+                if (typeof manifest?.selectionId === 'string' && candidateIdSet.has(manifest.selectionId)) {
+                  adoptedSelectionIds.add(manifest.selectionId)
+                }
+              }
+              for (const row of [...attempts, ...captures, ...snapshots, ...corrections]) {
+                if (row.selectionId && candidateIdSet.has(row.selectionId)) {
+                  adoptedSelectionIds.add(row.selectionId)
+                }
+              }
+            }
+            const usedExtractionIdSet = new Set<string>()
+            for (const s of liveSelections) {
+              const isAdopted = adoptedSelectionIds.has(s.id)
+              const isPending = pendingSelectionIds.has(s.id)
+              if (isAdopted || isPending) {
+                usedExtractionIdSet.add(s.extractionId)
+                if (isAdopted) adoptedExtractionIdSet.add(s.extractionId)
+              } else {
+                abandonedDraftSelectionIds.push(s.id)
+                const head = headById.get(s.extractionId)
+                if (head && head.pendingSelectionId === s.id && !stoppedHeadsClearingPendingIds.includes(head.id)) {
+                  stoppedHeadsClearingPendingIds.push(head.id)
+                }
+              }
+            }
+            activeSelectionExtractionIds = [...usedExtractionIdSet]
+          }
+
+          // R1-6 + R2-18 + R17-4: Check surviving cross-schema Selection references for BOTH normal and forced
+          // deletion, distinguishing pending-only input drafts (resolvable via Discard changes) from adopted/executed
+          // references so Studio never prompts unnecessary permanent Extraction deletion.
+          if (activeSelectionExtractionIds.length > 0) {
+            const referencedExtractions = await orm.public.Extraction.where((row) =>
+              row.id.in(activeSelectionExtractionIds),
+            )
+              .select('id', 'schemaRevisionId')
+              .all()
+            const cascadedIds = new Set(
+              referencedExtractions
+                .filter((e) => revisionIdSet.has(e.schemaRevisionId))
+                .map((e) => e.id),
+            )
+            const survivingExtIds = activeSelectionExtractionIds.filter((extId) => !cascadedIds.has(extId))
+            if (survivingExtIds.length > 0) {
+              const adoptedCount = survivingExtIds.filter((extId) => adoptedExtractionIdSet.has(extId)).length
+              const pendingCount = survivingExtIds.length - adoptedCount
+              if (adoptedCount > 0 && pendingCount > 0) {
+                return {
+                  status: 'referenced_by_adopted_and_pending_extractions' as const,
+                  adoptedCount,
+                  pendingCount,
+                }
+              }
+              if (adoptedCount > 0) {
+                return { status: 'referenced_by_other_extractions' as const, adoptedCount }
+              }
+              return { status: 'referenced_by_pending_extractions' as const, pendingCount }
+            }
+          }
+
+          if (!force) {
+            if (activeSelectionExtractionIds.length > 0) {
+              return { status: 'has_extractions' as const }
+            }
             const extraction = await orm.public.Extraction.where((row) =>
-              row.schemaRevisionId.in(revisions.map((revision) => revision.id)),
+              row.schemaRevisionId.in(revisionIds),
             )
               .select('id')
               .first()
             if (extraction) return { status: 'has_extractions' as const }
+            const batchExtraction = await orm.public.BatchExtraction.where((row) =>
+              row.schemaRevisionId.in(revisionIds),
+            )
+              .select('id')
+              .first()
+            if (batchExtraction) return { status: 'has_extractions' as const }
           }
+        }
+        if (stoppedHeadsClearingPendingIds.length > 0) {
+          await orm.extraction_runtime.Head.where((row) =>
+            row.id.in(stoppedHeadsClearingPendingIds),
+          ).updateAll({ pendingSelectionId: null })
+        }
+        if (abandonedDraftSelectionIds.length > 0) {
+          // R20-3: Use `.deleteCount()` (not `.delete()`, which only deletes a single row in Prisma Next)
+          // so every abandoned draft selection row referencing the deleted schema is removed.
+          await orm.extraction_runtime.Selection.where((row) =>
+            row.id.in(abandonedDraftSelectionIds),
+          ).deleteCount()
         }
         await orm.public.ExtractionSchema.where({
           id: extractionSchemaId,
           projectContextId,
         }).delete()
         return { status: 'deleted' as const }
-      })
+      }
+      if (database === db) {
+        return withPoolClientTransaction((transaction, client) =>
+          runInTx(transaction.orm, client),
+        )
+      }
+      return database.transaction((transaction) => runInTx(transaction.orm, null))
     },
     async flagSchemaField(projectContextId, schemaRevisionId, fieldPath, note) {
       return database.transaction(async (transaction) => {
