@@ -125,6 +125,8 @@ run would lose its result.
 | `KEI_MAX_ENDPOINT_INFLIGHT` | Worker / local scheduler: max concurrent requests per endpoint URL (`0` = default `CATALOG_CHUNKS` / `chunks`, 1 to 64) |
 | `KEI_MAX_UPLOAD_BYTES`, `KEI_MAX_PAGES` | Limits `convert` enforces on a staged source; default 200 MiB and 2000 pages |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `FREE_TRACE_CAPTURE` | Worker only: Compose always exports model-call traces to Phoenix; content capture is optional ([development](../../docs/operations/local-development.md#model-call-traces-phoenix), [production](../../docs/operations/deployment.md#model-call-traces-phoenix)). Standalone processes trace only when an endpoint is set |
+| `KEI_NO_DOTENV` | Standalone / benchmark processes: set to `1` (`true`/`yes`) to skip automatic `.env` discovery in `kei_exp.files.load_dotenv()` without enabling Desktop mode. Desktop skips discovery too. Explicit paths and inherited variables remain available. |
+| `FREE_SCAN_MARKS` | Optional scan word-mark toggle (`scan_mark.py`, [ADR 0031](../../docs/adr/0031-a-value-mark-is-placed-from-the-source-pdf.md)): in the worker environment, leave unset or use `1`/`on`/`true`/`yes` for Tesseract crop marks when the four languages are available. All other values, including `0`/`off`/`false`/`no` and empty strings, disable them. Desktop requires exactly `1` and a trusted or verified installation with verified language files. |
 
 Root Compose runs the model servers. A configured model server is required for
 scanned OCR and Extraction; native parsing uses Docling locally.

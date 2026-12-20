@@ -127,6 +127,10 @@ placed from the page image, inside its Evidence Anchor's box. The anchor's own m
   seconds are left and read for at most what is left, and a reading cut short by the round's end is not remembered.
   The reason counted is then the page image's, under `scan:`, in place of the text layer's.
   Without Tesseract and its four language models installed nothing is read and nothing else changes.
+  In the service, leave `FREE_SCAN_MARKS` unset or use `1`, `on`, `true` or `yes` to keep this default.
+  The service trims whitespace and ignores case. Any other value, including an empty string, disables crop
+  readings. On Desktop (`FREE_DESKTOP=1`), only `FREE_SCAN_MARKS=1` opts in and the trusted system or
+  verified downloaded reader must have the pinned language files.
 - **Checked again and drawn by Studio.** `EvidenceLink.valueBoxes` and `EvidenceLink.alternativeBoxes` carry the
   boxes along with each group's occurrence index, canonical spans, and optional cell ID. Studio draws them for every
   placed occurrence directly from those groups, the active occurrence stronger, inside each anchor's mark, and

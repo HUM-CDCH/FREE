@@ -20,7 +20,6 @@ import threading
 import time
 from bisect import bisect_left
 from collections import OrderedDict
-from collections.abc import Sequence
 from functools import cache
 from itertools import accumulate, pairwise
 from typing import NamedTuple
@@ -216,17 +215,38 @@ class Scan:
         return boxes
 
 
+_DISABLE_SCAN_MARKS = frozenset({"0", "false", "no", "off"})
+_ENABLE_SCAN_MARKS = frozenset({"1", "true", "yes", "on"})
+
+
+def _service_disabled() -> bool:
+    """Whether non-desktop scan marks are turned off via FREE_SCAN_MARKS (fail-closed on unrecognized values)."""
+    raw = os.environ.get("FREE_SCAN_MARKS")
+    if raw is None:
+        return False
+    normalized = raw.strip().lower()
+    if normalized in _ENABLE_SCAN_MARKS:
+        return False
+    if normalized in _DISABLE_SCAN_MARKS:
+        return True
+    logger.warning("Unrecognized FREE_SCAN_MARKS setting, disabling scan marks")
+    return True
+
+
 def available(*, desktop: bool = False) -> bool:
-    """Recheck Desktop consent and models before reusing any previous crop reading."""
+    """Recheck Desktop consent and models, or service toggle and Tesseract availability, before reading a crop."""
     if desktop or os.environ.get("FREE_DESKTOP") == "1":
         return desktop_tesseract.installed(LANGUAGES) is not None
+    if _service_disabled():
+        return False
     return _service_available()
 
 
 @cache
 def _service_available() -> bool:
     try:
-        listed = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True, timeout=SECONDS)
+        listed = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True, timeout=SECONDS,
+                                check=False)
     except (OSError, subprocess.TimeoutExpired):
         return False
     missing = set(LANGUAGES.split("+")) - set(listed.stdout.split())
@@ -239,13 +259,16 @@ def read(crop: np.ndarray, *, desktop: bool = False, seconds: float = SECONDS) -
     """The words Tesseract reads on the grey image `crop`, in its order, or None when it fails or takes more than
     SECONDS (on Desktop, `seconds`). The crop gets a border in its own paper tone (the lower median of its outermost
     ring)."""
+    is_desktop = desktop or os.environ.get("FREE_DESKTOP") == "1"
+    if not is_desktop and _service_disabled():
+        return None
     try:
         ring = np.concatenate([crop[0], crop[-1], crop[1:-1, 0], crop[1:-1, -1]])
         tone = int(np.sort(ring)[(len(ring) - 1) // 2])
         png = io.BytesIO()
         Image.fromarray(np.pad(crop, PAD_PX, constant_values=tone)).save(png, format="PNG")
         args = ["stdin", "stdout", "--oem", "1", "--psm", "6", "-l", LANGUAGES, "--dpi", str(72 * SCALE)]
-        if desktop or os.environ.get("FREE_DESKTOP") == "1":
+        if is_desktop:
             installed = desktop_tesseract.installed(LANGUAGES)
             if installed is None:
                 return None
@@ -255,7 +278,7 @@ def read(crop: np.ndarray, *, desktop: bool = False, seconds: float = SECONDS) -
         else:
             done = subprocess.run(
                 ["nice", "-n", "10", "tesseract", *args, "tsv"], input=png.getvalue(), capture_output=True,
-                timeout=SECONDS, env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+                timeout=SECONDS, check=False, env={**os.environ, "OMP_THREAD_LIMIT": "1"})
             if done.returncode:
                 raise OSError(done.stderr.decode("utf-8", "replace")[-200:])
             output = done.stdout
@@ -269,7 +292,7 @@ def read(crop: np.ndarray, *, desktop: bool = False, seconds: float = SECONDS) -
         return words
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as error:
         # OCR text and host paths must not enter Desktop diagnostics.
-        if desktop or os.environ.get("FREE_DESKTOP") == "1":
+        if is_desktop:
             logger.warning("Tesseract did not read a block: %s", type(error).__name__)
         else:
             logger.warning("Tesseract did not read a block: %r", error)
