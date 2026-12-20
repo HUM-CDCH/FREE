@@ -894,6 +894,8 @@ process.stdout.write(JSON.stringify({
     undefined,
     complete,
     listHttpModels,
+    undefined, // operationTimeoutMs
+    undefined, // projectParsedDocument
     fakeClaude,
   )
 
