@@ -1,0 +1,185 @@
+# Standalone ExtractBench stack. Use a dedicated host or check headroom before starting it.
+# CPU and GPU share memory on Spark. The fixed KV cache and vLLM startup check do
+# not cap total usage. See tools/extractbench-pilot/README.md for the two phases.
+# Use the same immutable revision for weights, processor, tokenizer and prep.
+# vLLM 0.35.0 supports this model natively. Avoid the incompatible remote config.
+name: free-paddleocr-vl
+
+x-gpu: &gpu
+  resources:
+    reservations:
+      devices:
+        - driver: nvidia
+          count: all
+          capabilities: [gpu]
+
+x-benchmark-safety: &benchmark-safety
+  restart: "no"
+  oom_score_adj: 800
+  labels:
+    free.benchmark.killable: "true"
+
+services:
+  vllm-paddleocr-vl:
+    <<: *benchmark-safety
+    # Pinned to the same vLLM OpenAI image digest validated in compose.granite-docling.yaml
+    # (v0.35.0 includes native PaddleOCRVLForConditionalGeneration support).
+    image: "${PADDLEOCR_VL_VLLM_IMAGE:-vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56}"
+    init: true
+    entrypoint: ["vllm", "serve"]
+    mem_limit: "${PADDLEOCR_VL_MEM_LIMIT:-12g}"
+    memswap_limit: "${PADDLEOCR_VL_MEM_LIMIT:-12g}"
+    shm_size: 2gb
+    deploy: *gpu
+    environment:
+      HF_HOME: /models/huggingface
+      HF_TOKEN: "${HF_TOKEN:-}"
+    volumes:
+      - vllm-models:/models
+    command:
+      - "${PADDLEOCR_VL_MODEL:-PaddlePaddle/PaddleOCR-VL-1.8}"
+      - --revision
+      - "${PADDLEOCR_VL_REVISION:?set PADDLEOCR_VL_REVISION to a pinned 40-char HF commit SHA}"
+      - --code-revision
+      - "${PADDLEOCR_VL_REVISION:?set PADDLEOCR_VL_REVISION to a pinned 40-char HF commit SHA}"
+      - --tokenizer-revision
+      - "${PADDLEOCR_VL_REVISION:?set PADDLEOCR_VL_REVISION to a pinned 40-char HF commit SHA}"
+      - --served-model-name
+      - "${PADDLEOCR_VL_SERVED_NAME:-${PADDLEOCR_VL_MODEL:-PaddlePaddle/PaddleOCR-VL-1.8}}"
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --max-model-len
+      - "${PADDLEOCR_VL_MAX_MODEL_LEN:-16384}"
+      - --max-num-batched-tokens
+      - "${PADDLEOCR_VL_MAX_NUM_BATCHED_TOKENS:-16384}"
+      - --max-num-seqs
+      - "${PADDLEOCR_VL_MAX_NUM_SEQS:-8}"
+      - --gpu-memory-utilization
+      - "${PADDLEOCR_VL_GPU_MEMORY_UTILIZATION:-0.12}"
+      - --kv-cache-memory-bytes
+      - "${PADDLEOCR_VL_KV_CACHE_BYTES:-4G}"
+      - --no-enable-prefix-caching
+      - --mm-processor-cache-gb
+      - "0"
+      # Allow trusted loopback clients (`127.0.0.1:18084`) to pass task-specific
+      # `mm_processor_kwargs` (`min_pixels`/`max_pixels`/`size`) for OCR vs Spotting.
+      - --trust-request-mm-kwargs
+      # GB10 with multiple resident models: eager mode avoids CUDA-graph stalls.
+      - --enforce-eager
+    ports:
+      - "127.0.0.1:${PADDLEOCR_VL_PORT:-18084}:8000"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 160
+      start_period: 2m
+    networks:
+      - paddleocr-vl
+
+  paddle-doclayout:
+    <<: *benchmark-safety
+    build:
+      context: tools/extractbench-pilot
+      dockerfile: docker/Dockerfile.paddle-doclayout
+      args:
+        BASE_IMAGE: "${PADDLE_DOCLAYOUT_BASE_IMAGE:-python:3.11-slim}"
+        PADDLEPADDLE_PACKAGE: "${PADDLEPADDLE_PACKAGE:-paddlepaddle==3.4.0}"
+        PADDLEOCR_PACKAGE: "${PADDLEOCR_PACKAGE:-paddleocr[doc-parser]==3.8.0}"
+        PADDLE_EXTRA_INDEX_URL: "${PADDLE_EXTRA_INDEX_URL:-https://www.paddlepaddle.org.cn/packages/stable/cpu/}"
+        PADDLE_WHEEL_URL: "${PADDLE_DOCLAYOUT_WHEEL_URL:-}"
+    init: true
+    mem_limit: "${PADDLE_DOCLAYOUT_MEM_LIMIT:-8g}"
+    memswap_limit: "${PADDLE_DOCLAYOUT_MEM_LIMIT:-8g}"
+    environment:
+      PADDLE_DOCLAYOUT_MODEL: "${PADDLE_DOCLAYOUT_MODEL:-PP-DocLayoutV4}"
+      PADDLE_DOCLAYOUT_DEVICE: "${PADDLE_DOCLAYOUT_DEVICE:-cpu}"
+      PADDLE_DOCLAYOUT_ENGINE: "${PADDLE_DOCLAYOUT_ENGINE:-}"
+      PADDLE_PDX_CACHE_HOME: /models/paddlex
+      HF_HOME: /models/huggingface
+      PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: "${PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK:-False}"
+      # Keep single-threaded by default: PaddlePaddle 3.4.0 ARM64 CPU OpenBLAS builds
+      # SIGSEGV when PaddleX defaults cpu_threads=8 or OpenBLAS/OMP spawn multiple threads.
+      PADDLE_DOCLAYOUT_CPU_THREADS: "${PADDLE_DOCLAYOUT_CPU_THREADS:-${PADDLE_DOCLAYOUT_THREADS:-1}}"
+      OMP_NUM_THREADS: "${PADDLE_DOCLAYOUT_THREADS:-1}"
+      CPU_NUM_THREADS: "${PADDLE_DOCLAYOUT_THREADS:-1}"
+      OPENBLAS_NUM_THREADS: "${PADDLE_DOCLAYOUT_THREADS:-1}"
+    volumes:
+      - paddlex-cache:/models/paddlex
+    ports:
+      - "127.0.0.1:${PADDLE_DOCLAYOUT_PORT:-18085}:8011"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8011/health', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 80
+      start_period: 1m
+    networks:
+      - paddleocr-vl
+
+  # Optional batch CLI container for PP-StructureV3 on GPU (inherits Dockerfile.pp-structurev3's
+  # default GPU BASE_IMAGE and matches prep_pp_structurev3.py default `--device gpu:0`; no ports
+  # exposed, zero collision with vllm-paddleocr-vl:18084 or paddle-doclayout:18085).
+  # Invoke on demand via:
+  #   docker compose -f compose.spark-paddleocr-vl.yaml --profile pp-structurev3 run --rm \
+  #     -v /path/to/pdfs:/data:ro -v /path/to/out:/out pp-structurev3 --input-dir /data --out-root /out --dpi 250
+  pp-structurev3:
+    <<: *benchmark-safety
+    profiles: ["pp-structurev3"]
+    build:
+      context: tools/extractbench-pilot
+      dockerfile: docker/Dockerfile.pp-structurev3
+      args:
+        PADDLE_MODE: "${PP_STRUCTUREV3_PADDLE_MODE:-gpu}"
+        PADDLE_WHEEL_URL: "${PP_STRUCTUREV3_WHEEL_URL:-}"
+    init: true
+    mem_limit: "${PP_STRUCTUREV3_MEM_LIMIT:-12g}"
+    memswap_limit: "${PP_STRUCTUREV3_MEM_LIMIT:-12g}"
+    deploy: *gpu
+    environment:
+      PADDLE_PDX_CACHE_HOME: /models/paddlex
+      PP_STRUCTUREV3_REVISION: "${PP_STRUCTUREV3_REVISION:-}"
+      HF_HOME: /models/huggingface
+    volumes:
+      - paddlex-cache:/models/paddlex
+    networks:
+      - paddleocr-vl
+
+  # Portable CPU-only batch CLI profile for PP-StructureV3 (no GPU reservation; pass `--device cpu`).
+  # On Spark GB10 (sm_121), official PaddlePaddle aarch64 GPU wheels target sm_100 only, so use this
+  # CPU profile with single-threaded OpenBLAS defaults.
+  # Invoke on demand via:
+  #   docker compose -f compose.spark-paddleocr-vl.yaml --profile pp-structurev3-cpu run --rm \
+  #     -v /path/to/pdfs:/data:ro -v /path/to/out:/out pp-structurev3-cpu --input-dir /data --out-root /out --dpi 250 --device cpu --cpu-threads 1
+  pp-structurev3-cpu:
+    <<: *benchmark-safety
+    profiles: ["pp-structurev3-cpu"]
+    build:
+      context: tools/extractbench-pilot
+      dockerfile: docker/Dockerfile.pp-structurev3
+      args:
+        BASE_IMAGE: "${PP_STRUCTUREV3_CPU_BASE_IMAGE:-python:3.12-slim}"
+        PADDLE_MODE: "cpu"
+    init: true
+    mem_limit: "${PP_STRUCTUREV3_CPU_MEM_LIMIT:-12g}"
+    memswap_limit: "${PP_STRUCTUREV3_CPU_MEM_LIMIT:-12g}"
+    environment:
+      PADDLE_PDX_CACHE_HOME: /models/paddlex
+      PP_STRUCTUREV3_REVISION: "${PP_STRUCTUREV3_REVISION:-}"
+      HF_HOME: /models/huggingface
+      OMP_NUM_THREADS: "${PP_STRUCTUREV3_THREADS:-1}"
+      CPU_NUM_THREADS: "${PP_STRUCTUREV3_THREADS:-1}"
+      OPENBLAS_NUM_THREADS: "${PP_STRUCTUREV3_THREADS:-1}"
+    volumes:
+      - paddlex-cache:/models/paddlex
+    networks:
+      - paddleocr-vl
+
+volumes:
+  vllm-models:
+  paddlex-cache:
+
+networks:
+  paddleocr-vl:

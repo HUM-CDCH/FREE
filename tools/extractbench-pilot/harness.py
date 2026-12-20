@@ -28,7 +28,6 @@ from pathlib import Path
 from typing import Any
 
 import jsonschema
-
 from extract_bench.evaluation.evaluators.extract import ExtractEvaluator
 from extract_bench.evaluation.metrics.extract.array_record_match_metric import (
     _assign_rows,
@@ -70,15 +69,22 @@ REQUIRED_FREEZE_CONFIG_KEYS = (
     "concurrency",
     "seed",
 )
-OPTIONAL_FREEZE_CONFIG_KEYS = ("max_prep_workers",)
+OPTIONAL_FREEZE_CONFIG_KEYS = ("max_prep_workers", "scan_marks", "scan_marks_available", "ocr_dpi", "ocr_mode")
 ALLOWED_FREEZE_CONFIG_KEYS = frozenset((*REQUIRED_FREEZE_CONFIG_KEYS, *OPTIONAL_FREEZE_CONFIG_KEYS))
 ALLOWED_FREEZE_PREP_MODES = frozenset(("cold", "cold_overlapped", "warm_shared_prep", "docling_surya"))
+VALID_SCAN_MARKS = frozenset(("off", "on"))
 CRITICAL_PILOT_FILES = (
     "adapter_base.py",
     "adapter_constraints.py",
     "adapter_routing.py",
     "infer_base.py",
     "infer_pilot.py",
+)
+CRITICAL_V4_PILOT_FILES = (
+    "paddle_result.py",
+    "prep_pp_structurev3.py",
+    "prep_paddleocr_vl.py",
+    "paddle_doclayout_server.py",
 )
 CRITICAL_REPO_FILES = (
     "apps/parsing_service/src/kei_exp/convert.py",
@@ -154,6 +160,9 @@ CRITICAL_V3_REPO_FILES = (
     "apps/parsing_service/src/kei_exp/transcription/types.py",
     "packages/extraction/src/extraction-method.ts",
 )
+CRITICAL_V4_REPO_FILES = (
+    "apps/parsing_service/src/kei_exp/files.py",
+)
 CRITICAL_EVAL_FILES = (
     "artifacts/extractbench-pilot/harness.py",
     "artifacts/extractbench-pilot/historical_rescore.py",
@@ -195,12 +204,8 @@ def _schema_hashes_match(
     if expected_canon_sha and r_sha == expected_canon_sha:
         if r_canon is not None and r_canon != expected_canon_sha:
             return False
-        if r_file is not None and expected_file_sha is not None and r_file != expected_file_sha:
-            return False
-        return True
-    if r_canon is None and r_file is None and expected_file_sha is not None and r_sha == expected_file_sha:
-        return True
-    return False
+        return r_file is None or expected_file_sha is None or r_file == expected_file_sha
+    return r_canon is None and r_file is None and expected_file_sha is not None and r_sha == expected_file_sha
 
 
 def build_freeze_manifest(
@@ -219,19 +224,21 @@ def build_freeze_manifest(
     predecessor_freeze_manifest: str | None = None,
     predecessor_freeze_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Build strict manifest_version=2/3 FREEZE_MANIFEST keeping runtime vs eval hashes separated (#4, #9)."""
+    """Build a v2–v4 freeze manifest with separate hashes for inference and evaluation."""
     m_ver = int(manifest_version)
     if m_ver < 2:
         raise ValueError(f"build_freeze_manifest requires manifest_version >= 2, got {manifest_version!r}")
     git_commit = subprocess.check_output(["git", "-C", str(repo_root), "rev-parse", "HEAD"], text=True).strip()
     git_diff_sha256 = hashlib.sha256(subprocess.check_output(["git", "-C", str(repo_root), "diff"])).hexdigest()
     files_sha: dict[str, str] = {}
-    for rel in CRITICAL_PILOT_FILES:
+    pilot_rel_list = (*CRITICAL_PILOT_FILES, *(CRITICAL_V4_PILOT_FILES if m_ver >= 4 else ()))
+    for rel in pilot_rel_list:
         files_sha[rel] = sha256_file(pilot_root / rel)
     repo_rel_list = (
         *CRITICAL_REPO_FILES,
         *CRITICAL_V2_REPO_FILES,
         *(CRITICAL_V3_REPO_FILES if m_ver >= 3 else ()),
+        *(CRITICAL_V4_REPO_FILES if m_ver >= 4 else ()),
         *extra_files,
     )
     for rel in dict.fromkeys(repo_rel_list):
@@ -284,7 +291,7 @@ def verify_freeze_manifest(
     require_critical_files: bool = True,
     verify_disk_hashes: bool = True,
 ) -> dict[str, Any]:
-    """Unified strict FREEZE_MANIFEST.json validator supporting v1 (preserved holdout) & v2 (#4)."""
+    """Verify a v1–v4 freeze manifest, including the v4 Paddle and scan mark settings."""
     freeze_path = freeze_manifest_path or (pilot_root / "FREEZE_MANIFEST.json")
     if not freeze_path.is_file():
         raise PermissionError(f"Frozen evaluation blocked: missing {freeze_path}")
@@ -302,7 +309,7 @@ def verify_freeze_manifest(
         if not isinstance(arm_cfg, dict):
             raise PermissionError(f"Frozen evaluation blocked: {arm_name!r} must be a dict")
         missing_cfg = [k for k in REQUIRED_FREEZE_CONFIG_KEYS if k not in arm_cfg]
-        extra_cfg = [k for k in arm_cfg.keys() if k not in ALLOWED_FREEZE_CONFIG_KEYS]
+        extra_cfg = [k for k in arm_cfg if k not in ALLOWED_FREEZE_CONFIG_KEYS]
         if missing_cfg or extra_cfg:
             raise PermissionError(
                 f"Frozen evaluation blocked: {arm_name!r} config keys mismatch "
@@ -329,6 +336,25 @@ def verify_freeze_manifest(
                 raise PermissionError(
                     f"Frozen evaluation blocked: {arm_name}.prep_mode={prep_m!r} requires max_prep_workers == 1, got {mpw!r}"
                 )
+        if "ocr_dpi" in arm_cfg or "ocr_mode" in arm_cfg:
+            if manifest_version < 4 or arm_name != "candidate" or prep_m != "warm_shared_prep":
+                raise PermissionError("Paddle OCR pins require a v4 precomputed candidate")
+            if "ocr_dpi" in arm_cfg and (type(arm_cfg["ocr_dpi"]) is not int or arm_cfg["ocr_dpi"] <= 0):
+                raise PermissionError("Invalid frozen ocr_dpi")
+            if "ocr_mode" in arm_cfg and arm_cfg["ocr_mode"] not in ("layout", "layout-spotting", "spotting"):
+                raise PermissionError("Invalid frozen ocr_mode")
+        if manifest_version >= 4 and "scan_marks" not in arm_cfg:
+            raise PermissionError(
+                f"Frozen v4 evaluation blocked: {arm_name!r} missing required 'scan_marks'"
+            )
+        if "scan_marks" in arm_cfg and arm_cfg["scan_marks"] not in VALID_SCAN_MARKS:
+            raise PermissionError(
+                f"Frozen evaluation blocked: invalid {arm_name}.scan_marks={arm_cfg['scan_marks']!r}"
+            )
+        if "scan_marks_available" in arm_cfg and type(arm_cfg["scan_marks_available"]) is not bool:
+            raise PermissionError(
+                f"Frozen evaluation blocked: invalid {arm_name}.scan_marks_available={arm_cfg['scan_marks_available']!r}"
+            )
 
     files_map = data["files_sha256"]
     if not isinstance(files_map, dict) or not files_map:
@@ -352,6 +378,13 @@ def verify_freeze_manifest(
                 for v3_rel in CRITICAL_V3_REPO_FILES:
                     if v3_rel not in files_map:
                         raise PermissionError(f"Frozen v3 evaluation blocked: files_sha256 missing {v3_rel}")
+            if manifest_version >= 4:
+                for v4_pilot in CRITICAL_V4_PILOT_FILES:
+                    if v4_pilot not in files_map and f"artifacts/extractbench-pilot/{v4_pilot}" not in files_map:
+                        raise PermissionError(f"Frozen v4 evaluation blocked: files_sha256 missing {v4_pilot}")
+                for v4_rel in CRITICAL_V4_REPO_FILES:
+                    if v4_rel not in files_map:
+                        raise PermissionError(f"Frozen v4 evaluation blocked: files_sha256 missing {v4_rel}")
             for eval_rel in (*CRITICAL_EVAL_FILES, "harness.py", "historical_rescore.py"):
                 if eval_rel in files_map:
                     raise PermissionError(
@@ -435,12 +468,16 @@ def verify_freeze_manifest(
                 )
 
     if expected_binding is not None:
-        bound_sources = {**data, **data["candidate"]}
-        for key in (*REQUIRED_FREEZE_CONFIG_KEYS, "git_commit", "git_diff_sha256"):
-            if key in expected_binding and bound_sources[key] != expected_binding[key]:
+        bound_sources = {"scan_marks": "off", "ocr_dpi": 250, "ocr_mode": "layout", **data, **data["candidate"]}
+        for key in (*REQUIRED_FREEZE_CONFIG_KEYS, "git_commit", "git_diff_sha256", "scan_marks", "ocr_dpi", "ocr_mode"):
+            frozen = bound_sources[key]
+            if key in expected_binding and frozen != expected_binding[key]:
                 raise PermissionError(
-                    f"Frozen evaluation blocked: {key}={expected_binding[key]!r} != frozen {bound_sources[key]!r}"
+                    f"Frozen evaluation blocked: {key}={expected_binding[key]!r} != frozen {frozen!r}"
                 )
+        if ("scan_marks_available" in bound_sources
+                and expected_binding.get("scan_marks_available") is not bound_sources["scan_marks_available"]):
+            raise PermissionError("Frozen scan_marks_available differs from execution")
         if "max_prep_workers" in bound_sources or "max_prep_workers" in expected_binding:
             frozen_mpw = bound_sources.get("max_prep_workers", 1)
             exp_mpw = expected_binding.get("max_prep_workers", 1)
@@ -458,7 +495,7 @@ def percentile(values: list[float], p: float) -> float | None:
     if len(s) == 1:
         return s[0]
     idx = (len(s) - 1) * p
-    lo = int(math.floor(idx))
+    lo = math.floor(idx)
     hi = min(len(s) - 1, lo + 1)
     frac = idx - lo
     return s[lo] * (1.0 - frac) + s[hi] * frac
@@ -822,6 +859,34 @@ def _observed_token_stats(run_info: dict[str, Any]) -> tuple[int | None, int | N
     return obs_req, obs_comp
 
 
+def _scan_settings(row: dict[str, Any]) -> tuple[str, bool]:
+    """Older arms did not record availability and always had scan marks off."""
+    mode = row.get("scan_marks", "off")
+    available = row.get("scan_marks_available")
+    if available is None and mode == "off":
+        available = False
+    if mode not in VALID_SCAN_MARKS or type(available) is not bool or (mode == "off" and available):
+        raise ValueError(f"Invalid scan_marks={mode!r} or scan_marks_available={available!r}")
+    return mode, available
+
+
+def _matches_prep_and_marks(run: dict[str, Any], config: dict[str, Any], version: int) -> bool:
+    if version >= 4 and ("scan_marks" not in run or type(run.get("scan_marks_available")) is not bool):
+        return False
+    mode, available = _scan_settings(run)
+    if mode != config.get("scan_marks", "off") or config.get("scan_marks_available", available) is not available:
+        return False
+    pre = run.get("pre") or {}
+    if pre.get("transcriber") in ("paddleocr_vl", "pp_structurev3"):
+        if version < 4 or pre.get("dpi") != config.get("ocr_dpi", 250):
+            return False
+        if not pre.get("ocr_revision") or pre["ocr_revision"] != config["ocr_revision"]:
+            return False
+        if pre["transcriber"] == "paddleocr_vl" and pre.get("mode") != config.get("ocr_mode", "layout"):
+            return False
+    return True
+
+
 def evaluate_split(
     *,
     pilot_root: Path,
@@ -927,13 +992,15 @@ def evaluate_split(
                     "limit_seconds": run_manifest.get("limit_seconds"),
                     "concurrency": run_manifest.get("concurrency", 1),
                     "seed": run_manifest.get("seed"),
+                    "scan_marks": run_manifest.get("scan_marks", "off"),
+                    "scan_marks_available": run_manifest.get("scan_marks_available"),
                     "freeze_sha256": None,
                     "freeze_verified": False,
                 }
             else:
                 try:
                     run_info = json.loads(run_json_path.read_text(encoding="utf-8"))
-                except Exception as exc:
+                except (OSError, ValueError) as exc:
                     run_info = {
                         "status": "error",
                         "error": f"malformed run.json: {exc}",
@@ -952,6 +1019,10 @@ def evaluate_split(
                         f"(expected canon={expected_canon_sha} or legacy file={meta['schema_sha256']})"
                     )
                 if freeze_data is not None:
+                    arm = "control" if "strategy_requested" in run_info else "candidate"
+                    version = int(freeze_data.get("manifest_version") or 1)
+                    if not _matches_prep_and_marks(run_info, freeze_data[arm], version):
+                        raise PermissionError(f"Frozen {arm} prep or scan marks mismatch for {doc_id}")
                     if run_info.get("freeze_verified") is not True or run_info.get("freeze_sha256") != freeze_data["freeze_sha256"]:
                         raise PermissionError(
                             f"Frozen run verification failed on {doc_id}: "
@@ -1006,6 +1077,8 @@ def evaluate_split(
                 "reserve_seconds": run_info.get("reserve_seconds", run_manifest.get("reserve_seconds", 0.0)),
                 "concurrency": run_info.get("concurrency", run_manifest.get("concurrency", 1)),
                 "seed": run_info.get("seed", run_manifest.get("seed")),
+                "scan_marks": run_info.get("scan_marks", run_manifest.get("scan_marks", "off")),
+                "scan_marks_available": run_info.get("scan_marks_available", run_manifest.get("scan_marks_available")),
                 "freeze_sha256": run_info.get("freeze_sha256", run_manifest.get("freeze_sha256")),
                 "freeze_verified": bool(run_info.get("freeze_verified", False)),
                 "cache_mode": run_info.get("cache_mode", run_manifest.get("cache_mode", "unknown")),
@@ -1059,7 +1132,7 @@ def evaluate_split(
                     if is_row_array_doc:
                         row_cov_raw = compute_f4_row_coverage(case.expected_output or {}, pred.get("extracted_data", {}), case.data_schema)
                     eval_ok = True
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - include scorer failures in the denominator
                     row_rec["status"] = "error"
                     row_rec["error"] = f"malformed prediction.json: {type(exc).__name__}: {str(exc)[:180]}"
                     row_rec["on_time_30m"] = False
@@ -1236,6 +1309,8 @@ def evaluate_split(
         "reserve_seconds": sorted({float(r["reserve_seconds"]) for r in per_doc if r.get("reserve_seconds") is not None}),
         "concurrency": sorted({int(r["concurrency"]) for r in per_doc if r.get("concurrency") is not None}),
         "seed": sorted({int(r["seed"]) for r in per_doc if r.get("seed") is not None}),
+        "scan_marks": sorted({_scan_settings(r)[0] for r in per_doc}),
+        "scan_marks_available": sorted({_scan_settings(r)[1] for r in per_doc}),
         "freeze_sha256": sorted({str(r["freeze_sha256"]) for r in per_doc if r.get("freeze_sha256") is not None}),
         "frozen": freeze_data is not None,
     }
@@ -1279,8 +1354,14 @@ def compare_arms(
     allow_concurrency_change: bool = False,
     allow_unfrozen_candidate: bool = False,
     allow_cache_mode_change: bool = False,
+    allow_scan_marks_change: bool = False,
 ) -> dict[str, Any]:
     """Paired Delta Value F1 @ 30m/@3h comparison with hash/config parity check, bootstrap CI & LOFO stability."""
+    if allow_scan_marks_change and (
+        (candidate_res.get("run_config") or {}).get("frozen")
+        or candidate_res.get("split") == "holdout" or control_res.get("split") == "holdout"
+    ):
+        raise PermissionError("Scan mark changes require an unfrozen dev candidate")
     ctrl_by_id = {c["doc_id"]: c for c in control_res["cases"]}
     cand_by_id = {c["doc_id"]: c for c in candidate_res["cases"]}
     doc_ids = sorted(ctrl_by_id.keys())
@@ -1345,6 +1426,13 @@ def compare_arms(
             assert isinstance(c_cm, str) and c_cm.strip() and isinstance(r_cm, str) and r_cm.strip(), (
                 f"Paired comparison missing cache_mode for {d}"
             )
+        c_sm, c_sma = _scan_settings(c_row)
+        r_sm, r_sma = _scan_settings(r_row)
+        if not allow_scan_marks_change:
+            if c_sm != r_sm:
+                raise ValueError(f"Paired comparison scan_marks mismatch for {d}: {c_sm!r} != {r_sm!r}")
+            if c_sma != r_sma:
+                raise ValueError(f"Paired comparison scan_marks_available mismatch for {d}: {c_sma!r} != {r_sma!r}")
         c_mt = c_row.get("max_tokens_default", c_row.get("max_tokens"))
         r_mt = r_row.get("max_tokens_default", r_row.get("max_tokens"))
         assert c_mt is not None and r_mt is not None and c_mt == r_mt, (
@@ -1442,6 +1530,7 @@ def compare_arms(
         "missing_run_docs": missing_run_docs,
         "concurrency_parity_mode": "allowed_change" if allow_concurrency_change else "strict",
         "cache_mode_parity_mode": "allowed_change" if allow_cache_mode_change else "strict",
+        "scan_marks_parity_mode": "allowed_change" if allow_scan_marks_change else "strict",
         "freeze_parity_mode": "allowed_unfrozen_candidate" if allow_unfrozen_candidate else "strict",
         "concurrency_values": {"control": ctrl_concurrencies, "candidate": cand_concurrencies},
         "cache_mode_values": {"control": ctrl_cache_modes, "candidate": cand_cache_modes},
@@ -1651,7 +1740,7 @@ def verify_test6(
             else:
                 try:
                     run_info = json.loads(run_json_path.read_text(encoding="utf-8"))
-                except Exception as exc:
+                except (OSError, ValueError) as exc:
                     run_info = {"status": "error", "error": f"malformed run.json: {exc}"}
 
             freeze_ok = (
@@ -1730,7 +1819,7 @@ def verify_test6(
             if native_path.is_file():
                 try:
                     native_data = json.loads(native_path.read_text(encoding="utf-8"))
-                except Exception:
+                except (OSError, ValueError):
                     native_data = {}
             exec_block = native_data.get("execution") or run_info.get("artifact_execution") or {}
             method_pins = exec_block.get("method") or {}
@@ -1800,6 +1889,7 @@ def verify_test6(
                 and max_prep_workers_ok
                 and run_info.get("concurrency") == cand_cfg["concurrency"]
                 and run_info.get("seed") == cand_cfg["seed"]
+                and _matches_prep_and_marks(run_info, cand_cfg, int(freeze_data.get("manifest_version") or 1))
                 and eff_strategy in cand_cfg["allowed_strategies"]
                 and (cand_cfg["strategy"] == "auto" or eff_strategy == cand_cfg["strategy"])
                 and art_match
@@ -1884,7 +1974,7 @@ def verify_test6(
                     )
                     bundle = evaluator.compute_metrics(item, case)
                     eval_ok = True
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - include scorer failures in the denominator
                     run_info["status"] = "error"
                     run_info["error"] = f"invalid prediction.json: {type(exc).__name__}: {str(exc)[:180]}"
 
@@ -2018,8 +2108,16 @@ def main() -> int:
         action="store_true",
         help="Allow comparing paired arms with different cache_mode values (e.g. cold vs cold_overlapped; forbidden on holdout/--frozen)",
     )
+    parser.add_argument(
+        "--allow-scan-marks-change",
+        action="store_true",
+        help="Allow comparing paired arms with different scan_marks settings (e.g. off vs on ablation; forbidden on holdout/--frozen)",
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+
+    if args.allow_scan_marks_change and (args.split == "holdout" or args.frozen):
+        raise PermissionError("--allow-scan-marks-change is forbidden on holdout or --frozen runs")
 
     if args.mode == "test6":
         if not args.frozen:
@@ -2045,7 +2143,6 @@ def main() -> int:
         raise PermissionError("--allow-unfrozen-candidate is forbidden on holdout or --frozen runs")
     if args.allow_cache_mode_change and (args.split == "holdout" or args.frozen):
         raise PermissionError("--allow-cache-mode-change is forbidden on holdout or --frozen runs")
-
     if args.frozen:
         verify_freeze_manifest(
             args.pilot_root, repo_root=args.repo_root, freeze_manifest_path=args.freeze_manifest,
@@ -2071,6 +2168,7 @@ def main() -> int:
             allow_concurrency_change=args.allow_concurrency_change,
             allow_unfrozen_candidate=args.allow_unfrozen_candidate,
             allow_cache_mode_change=args.allow_cache_mode_change,
+            allow_scan_marks_change=args.allow_scan_marks_change,
         )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(res, indent=2), encoding="utf-8")

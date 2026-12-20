@@ -1,14 +1,201 @@
 # ExtractBench pilot tools
 
-These are the versioned sources used by Parsing Service tests. For a new
-pilot, use a clean, isolated checkout. Stage the seven Python files from
-this directory in a fresh `artifacts/extractbench-pilot/` before hashing
-them. The freeze checks expect the evaluation files at that path. Never
-overwrite the inputs or manifest of an existing run.
+These adapters prepare experimental OCR inputs for the pilot runner. They do
+not register an ingestion model in FREE. Run the commands below from the
+repository root after installing the locked Parsing Service environment.
+The example uses a **development split**. Keep the corpus, labels, output,
+manifests, deployment details and credentials out of version control. Give
+the inference process only blind PDFs, schemas and preparation artifacts.
+Keep labels in a separate environment until predictions are sealed.
 
-Generate a new freeze manifest from the exact code, model settings and
-input hashes. Keep documents, labels, output, manifests, host details and
-credentials outside version control. Run inference with only the allowed
-inputs. Give labels only to the separate, offline scorer after sealing the
-predictions. The harness uses `run-llama/ExtractBench` at
-`09a83a2f010123c9f4b34d89520a625f2c1b8308`.
+## Prepare a development batch
+
+Each case in `$CORPUS` has its own directory containing `input.pdf` and
+`schema.json`. Use a fresh output directory for each arm. The following
+example assumes an isolated Linux host with Docker Compose and a compatible
+GPU for vLLM. The PP-StructureV3 CPU profile needs no GPU.
+
+```bash
+export CORPUS=/path/to/blind/corpus/dev
+export OUT=/path/to/fresh/output
+export PILOT=tools/extractbench-pilot
+export PADDLEOCR_VL_MODEL=PaddlePaddle/PaddleOCR-VL-1.8
+export PADDLEOCR_VL_REVISION=7ce6ff8e4aac449e61f6086641912161b09216ae
+export PADDLE_DOCLAYOUT_MODEL=PP-DocLayoutV4
+mkdir -p "$OUT"
+docker compose -f compose.spark-paddleocr-vl.yaml --profile '*' config --quiet
+```
+
+Keep these exports for all Compose commands, including CPU-only runs and
+`down`. Compose interpolates all services. Use one immutable 40-character
+Hugging Face commit for weights, code, tokenizer and prep. The VL client
+checks the served ID, model root and runtime version. The operator supplies
+the revision since the served name alone cannot attest the loaded commit.
+For 1.5, change all three exports together to `PaddlePaddle/PaddleOCR-VL-1.5`,
+its own commit and `PP-DocLayoutV3`. The served name follows the model unless
+`PADDLEOCR_VL_SERVED_NAME` is set.
+
+On a unified-memory machine check host memory, swap and memory pressure
+before each phase. Run one benchmark stack at a time. GPU allocations can
+consume host memory outside container limits. The stack sets equal memory
+and memory-plus-swap limits, disables automatic restarts and labels its own
+containers for cleanup. Keep unrelated services untouched. Stop the benchmark
+if headroom is insufficient.
+
+### PP-StructureV3
+
+On DGX Spark GB10 use CPU mode. The tested ARM64 cu132 wheel targeted
+`sm_100` and failed on `sm_121`. The optional `pp-structurev3` GPU profile
+requires compatible hardware and wheels. It accepts a custom
+`PP_STRUCTUREV3_WHEEL_URL`. Keep Paddle dependencies in these containers.
+The CPU profile uses a single thread and resizes text detection inputs to
+a maximum side of 960 pixels to limit memory use. Mount readable inputs
+and an output directory writable by container UID 10001.
+
+```bash
+mkdir "$OUT/pp"
+docker compose -f compose.spark-paddleocr-vl.yaml --profile pp-structurev3-cpu run --build --rm \
+  -v "$CORPUS:/data:ro" -v "$OUT/pp:/out" pp-structurev3-cpu \
+  --input-dir /data --out-root /out --device cpu --cpu-threads 1 --dpi 250 \
+  --lang en --layout-model PP-DocLayout_plus-L --summary-json /out/prep_summary.json
+```
+
+The recipe uses a digest of discovered model files unless an explicit
+`--ocr-revision` or `PP_STRUCTUREV3_REVISION` is supplied. Inspect the active
+model inventory before freezing. Rotation and unwarping are unsupported
+because the adapter cannot map transformed boxes back to the original page.
+Inconsistent cell grids lose cell boxes while retaining table text.
+
+### PaddleOCR-VL
+
+The layout service runs on CPU. The vLLM and layout ports are published on
+loopback at 18084 and 18085. Use trusted local clients only. The vLLM server
+accepts per-request image processor parameters. The defaults use 8,192
+completion tokens and a repetition penalty of 1.05.
+
+```bash
+docker compose -f compose.spark-paddleocr-vl.yaml up -d --build --wait
+for mode in layout layout-spotting; do
+  uv run --project apps/parsing_service --no-sync python "$PILOT/prep_paddleocr_vl.py" \
+    --corpus-dir "$CORPUS" --out-root "$OUT/$mode" --dpi 250 --mode "$mode" --concurrency 4
+done
+docker compose -f compose.spark-paddleocr-vl.yaml down
+```
+
+`layout` reads detected regions. `layout-spotting` (also `--spotting`)
+requests line positions and attempts to locate uniquely matching table
+cells. Truncated secondary readings cannot supply boxes. Use
+`--spotting-granularity segment` to group lines. Only `--mode spotting`
+reads whole pages without layout detection and uses `--spotting-min-dim`.
+Stop the dedicated stack before running extraction, including after a prep failure.
+
+Both adapters write `input.pdf`, `time.json`, `result/result.json` and
+`result/pages/<n>.json` in each parse directory. `--skip-existing` requires
+a complete matching v5 result, the requested recipe, the staged PDF and
+consistent timing and page hashes. A mismatch fails unless `--overwrite`
+explicitly permits replacement. Use a fresh directory to preserve earlier runs.
+
+## Extract with precomputed OCR
+
+Select `ARM=layout`, `layout-spotting` or `pp`. This example uses the 4A
+extraction settings on development data. To compare against a historical
+run, also verify identical input, schema and tokenizer hashes, served model
+revision, generation options and effective extraction settings. Use a fresh
+destination for each run.
+
+```bash
+export ARM=layout MARKS=off
+export RUN="$OUT/run-$ARM-$MARKS"
+python3 - <<'PY'
+import json, os
+from pathlib import Path
+
+corpus, run = Path(os.environ["CORPUS"]), Path(os.environ["RUN"])
+cases = [
+    dict(case=doc.name, doc_dir=str(doc), dest_dir=str(run / doc.name))
+    for doc in sorted(corpus.iterdir()) if doc.is_dir()
+]
+assert cases and all((Path(c["doc_dir"]) / f).is_file()
+                     for c in cases for f in ("input.pdf", "schema.json"))
+with run.with_suffix(".json").open("x", encoding="utf-8") as file:
+    json.dump(cases, file, indent=2)
+PY
+
+ocr_model="$PADDLEOCR_VL_MODEL"
+revision="$PADDLEOCR_VL_REVISION"
+if [ "$ARM" = pp ]; then
+  ocr_model=PaddlePaddle/PP-StructureV3
+  revision=$(python3 - "$OUT/pp/prep_summary.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as file:
+    rows = json.load(file)["results"]
+assert rows and all(row["status"] == "success" for row in rows)
+revision, = {row["ocr_revision"] for row in rows}
+print(revision)
+PY
+  )
+fi
+uv run --project apps/parsing_service --no-sync python "$PILOT/infer_pilot.py" \
+  --batch-manifest "$RUN.json" --prep-dir "$OUT/$ARM" \
+  --server http://127.0.0.1:18080 --model Qwen/Qwen4-35B-A3B-FP8 \
+  --ocr-model "$ocr_model" --ocr-revision "$revision" --scan-marks "$MARKS" \
+  --adapter constraints --strategy article --form-layout spatial \
+  --field-localization sections --row-blocks auto --chunks 8 \
+  --seed 7412 --limit 10800 --reserve 120
+```
+
+For one case, use `--case`, `--doc-dir`, `--dest-dir` and the case's parse
+directory as `--prep-dir`. Precomputed OCR is recorded as `warm_shared_prep`.
+The runner validates the transcriber, model and requested revision before
+extraction. It accepts native, Surya, hybrid and VLM parses and imported
+RapidOCR results. Paddle recipes require v5 metadata, PDF coordinates,
+runtime versions, matching DPI (250 unless `--ocr-dpi` is supplied) and
+weight provenance. PP requires local weight hashes. VL requires a commit
+SHA or local VLM weight hashes, plus a mode consistent with the layout cut.
+The VL preparation CLI always requires the SHA.
+
+Both runners set `KEI_NO_DOTENV=1` to skip automatic dotenv discovery.
+Run in a clean environment with `FREE_DESKTOP` unset. Both default to
+`--scan-marks off` for the historical baseline. Use `--scan-marks on` with
+Tesseract and `eng+dan+deu+fra` installed for a separate experiment. Check
+`scan_marks_available` in each `run.json`. An unavailable reader emits a
+warning and cannot refine boxes. See the [service settings](../../apps/parsing_service/README.md#runtime)
+for the service default and Desktop consent. Mixed batch summaries report
+`mixed` for differing settings.
+
+## Frozen runs and offline scoring
+
+Use a clean checkout. Stage all eleven pilot Python scripts from this
+directory into a **fresh** `artifacts/extractbench-pilot/` before hashing.
+Keep earlier manifests and run inputs immutable. Use
+`harness.build_freeze_manifest(..., manifest_version=4)` explicitly with the
+calibration, input hashes, runtime revisions, retry policy, control provenance,
+`predecessor_freeze_manifest` and `predecessor_freeze_sha256`. Each arm
+needs `max_prep_workers` and `scan_marks`. Pin `scan_marks_available` to
+require a specific availability. Paddle candidates use `warm_shared_prep`,
+one prep worker, explicit `ocr_model` and `ocr_revision`, and optionally
+`ocr_dpi` (default 250) and VL `ocr_mode` (default `layout`).
+
+Version 4 hashes the four Paddle modules and `kei_exp/files.py` in addition
+to earlier runtime files. Evaluation hashes cover `harness.py` and
+`historical_rescore.py` separately. Use the staged runner with `--frozen`
+and its matching manifest for holdout. Earlier freezes will fail live
+verification when source hashes differ. Only the offline `test6` scorer
+supports `--allow-historical-freeze` for preserved runs.
+
+In the isolated scorer environment install `run-llama/ExtractBench` at
+`09a83a2f010123c9f4b34d89520a625f2c1b8308`. Supply `CORPUS_MANIFEST.json`
+and `score/dev/<case>.pdf` and `score/dev/<case>.test.json` under the pilot
+root. Set `RUN` to the sealed arm and `CONTROL` to its evaluated control.
+
+```bash
+python tools/extractbench-pilot/harness.py --mode pilot --split dev \
+  --pilot-root /path/to/scoring/pilot --run-dir "$RUN" \
+  --control-json "$CONTROL" --out "$RUN-eval.json"
+```
+
+Compare per-case Value, Page and Grounded F1 alongside prep and inference
+time. For an explicit unfrozen development ablation only, use
+`--allow-scan-marks-change` to compare marks on and off. A change of cache
+mode or comparison of an unfrozen candidate against a frozen baseline
+requires its own explicit exception. Keep these exceptions off for holdout.

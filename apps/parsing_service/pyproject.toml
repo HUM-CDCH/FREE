@@ -81,7 +81,7 @@ line-length = 120
 # The sources beside the tests, first on the path: a worktree's tests read its own `src`, not the editable install of
 # another checkout that a shared venv may hold.
 pythonpath = ["src"]
-testpaths = ["tests"]
+testpaths = ["tests", "../../tools/extractbench-pilot/tests"]
 markers = [
     "slow: spawns real processes or containers",
     "postgres: requires a disposable PostgreSQL database",

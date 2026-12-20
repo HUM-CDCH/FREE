@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,20 +15,20 @@ import threading
 import time
 import traceback
 from collections.abc import Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import requests
 
-os.environ.setdefault("FREE_DESKTOP", "1")
-from kei_exp.kie.extract import retained, run, tokens
+os.environ["KEI_NO_DOTENV"] = "1"
+from kei_exp.kie.extract import retained, run, scan_mark, tokens
 from kei_exp.kie.extract.article import RootUnanswered
 from kei_exp.kie.extract.llm import EXTRACT_TIMEOUT, OpenAIChat, _reply
 from kei_exp.kie.passages import project as project_evidence
 from kei_exp.kie.stages import ocr
-from kei_exp.pagefile import load_result
+from kei_exp.pagefile import ResultError, load_result
 from kei_exp.transcription.types import RunParams
 
 PILOT_DIR = Path(__file__).resolve().parent
@@ -69,7 +70,7 @@ REQUIRED_FREEZE_CONFIG_KEYS = (
     "concurrency",
     "seed",
 )
-OPTIONAL_FREEZE_CONFIG_KEYS = ("max_prep_workers",)
+OPTIONAL_FREEZE_CONFIG_KEYS = ("max_prep_workers", "scan_marks", "scan_marks_available", "ocr_dpi", "ocr_mode")
 ALLOWED_FREEZE_CONFIG_KEYS = frozenset((*REQUIRED_FREEZE_CONFIG_KEYS, *OPTIONAL_FREEZE_CONFIG_KEYS))
 ALLOWED_FREEZE_PREP_MODES = frozenset(("cold", "cold_overlapped", "warm_shared_prep", "docling_surya"))
 CRITICAL_PILOT_FILES = (
@@ -78,6 +79,12 @@ CRITICAL_PILOT_FILES = (
     "adapter_routing.py",
     "infer_base.py",
     "infer_pilot.py",
+)
+CRITICAL_V4_PILOT_FILES = (
+    "paddle_result.py",
+    "prep_pp_structurev3.py",
+    "prep_paddleocr_vl.py",
+    "paddle_doclayout_server.py",
 )
 CRITICAL_REPO_FILES = (
     "apps/parsing_service/src/kei_exp/convert.py",
@@ -123,10 +130,32 @@ CRITICAL_V3_REPO_FILES = (
     "apps/parsing_service/src/kei_exp/transcription/types.py",
     "packages/extraction/src/extraction-method.ts",
 )
+CRITICAL_V4_REPO_FILES = (
+    "apps/parsing_service/src/kei_exp/files.py",
+)
 CRITICAL_EVAL_FILES = (
     "artifacts/extractbench-pilot/harness.py",
     "artifacts/extractbench-pilot/historical_rescore.py",
 )
+
+
+VALID_SCAN_MARKS = frozenset(("off", "on"))
+
+
+@contextmanager
+def _scan_marks_scope(mode: str):
+    """Explicitly bind FREE_SCAN_MARKS for the duration of a run and restore the caller's env afterward."""
+    if mode not in VALID_SCAN_MARKS:
+        raise ValueError(f"Invalid scan_marks={mode!r}; expected 'off' or 'on'")
+    prev = os.environ.get("FREE_SCAN_MARKS")
+    os.environ["FREE_SCAN_MARKS"] = "1" if mode == "on" else "0"
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("FREE_SCAN_MARKS", None)
+        else:
+            os.environ["FREE_SCAN_MARKS"] = prev
 
 
 def sha256_file(path: Path) -> str:
@@ -233,10 +262,8 @@ class _ThreadLocalHTTP:
             sessions = list(self._sessions)
             self._sessions.clear()
         for sess in sessions:
-            try:
+            with suppress(OSError):
                 sess.close()
-            except Exception:
-                pass
 
 
 class Local(OpenAIChat):
@@ -285,10 +312,8 @@ class Local(OpenAIChat):
             sessions = list(self._sessions)
             self._sessions.clear()
         for sess in sessions:
-            try:
+            with suppress(OSError):
                 sess.close()
-            except Exception:
-                pass
 
     def snapshot_tally(self) -> list[list[Any]]:
         with self._lock:
@@ -304,8 +329,7 @@ class Local(OpenAIChat):
         cur_s, cur_e = intervals[0]
         for s, e in intervals[1:]:
             if s <= cur_e:
-                if e > cur_e:
-                    cur_e = e
+                cur_e = max(cur_e, e)
             else:
                 total += cur_e - cur_s
                 cur_s, cur_e = s, e
@@ -421,7 +445,7 @@ def verify_freeze_manifest(
         if not isinstance(arm_cfg, dict):
             raise PermissionError(f"Frozen execution blocked: {arm_name!r} must be a dict in {freeze_path}")
         missing_cfg = [k for k in REQUIRED_FREEZE_CONFIG_KEYS if k not in arm_cfg]
-        extra_cfg = [k for k in arm_cfg.keys() if k not in ALLOWED_FREEZE_CONFIG_KEYS]
+        extra_cfg = [k for k in arm_cfg if k not in ALLOWED_FREEZE_CONFIG_KEYS]
         if missing_cfg or extra_cfg:
             raise PermissionError(
                 f"Frozen execution blocked: {arm_name!r} config keys mismatch "
@@ -448,6 +472,25 @@ def verify_freeze_manifest(
                 raise PermissionError(
                     f"Frozen execution blocked: {arm_name}.prep_mode={prep_m!r} requires max_prep_workers == 1, got {mpw!r}"
                 )
+        if "ocr_dpi" in arm_cfg or "ocr_mode" in arm_cfg:
+            if manifest_version < 4 or arm_name != "candidate" or prep_m != "warm_shared_prep":
+                raise PermissionError("Paddle OCR pins require a v4 precomputed candidate")
+            if "ocr_dpi" in arm_cfg and (type(arm_cfg["ocr_dpi"]) is not int or arm_cfg["ocr_dpi"] <= 0):
+                raise PermissionError("Invalid frozen ocr_dpi")
+            if "ocr_mode" in arm_cfg and arm_cfg["ocr_mode"] not in ("layout", "layout-spotting", "spotting"):
+                raise PermissionError("Invalid frozen ocr_mode")
+        if manifest_version >= 4 and "scan_marks" not in arm_cfg:
+            raise PermissionError(
+                f"Frozen v4 execution blocked: {arm_name!r} missing required 'scan_marks'"
+            )
+        if "scan_marks" in arm_cfg and arm_cfg["scan_marks"] not in VALID_SCAN_MARKS:
+            raise PermissionError(
+                f"Frozen execution blocked: invalid {arm_name}.scan_marks={arm_cfg['scan_marks']!r}"
+            )
+        if "scan_marks_available" in arm_cfg and type(arm_cfg["scan_marks_available"]) is not bool:
+            raise PermissionError(
+                f"Frozen execution blocked: invalid {arm_name}.scan_marks_available={arm_cfg['scan_marks_available']!r}"
+            )
         r_mode = arm_cfg["routing_mode"]
         if r_mode not in ("auto", "article", "catalog"):
             raise PermissionError(f"Frozen execution blocked: invalid {arm_name}.routing_mode={r_mode!r}")
@@ -494,6 +537,13 @@ def verify_freeze_manifest(
         for crit_repo in (*CRITICAL_REPO_FILES, *CRITICAL_V2_REPO_FILES, *CRITICAL_V3_REPO_FILES):
             if crit_repo not in files_sha:
                 raise PermissionError(f"Frozen v3 execution blocked: files_sha256 missing critical file {crit_repo!r}")
+    if manifest_version >= 4:
+        for crit_pilot in CRITICAL_V4_PILOT_FILES:
+            if crit_pilot not in files_sha and f"artifacts/extractbench-pilot/{crit_pilot}" not in files_sha:
+                raise PermissionError(f"Frozen v4 execution blocked: files_sha256 missing critical file {crit_pilot!r}")
+        for crit_repo in CRITICAL_V4_REPO_FILES:
+            if crit_repo not in files_sha:
+                raise PermissionError(f"Frozen v4 execution blocked: files_sha256 missing critical file {crit_repo!r}")
     resolved_repo = repo_root or (PILOT_DIR.parents[1] if len(PILOT_DIR.parents) >= 2 and pilot_root.resolve() == PILOT_DIR.resolve() else None)
     git_repo = resolved_repo if (resolved_repo is not None and (resolved_repo / ".git").exists()) else None
     if not allow_historical_freeze:
@@ -559,13 +609,25 @@ def verify_freeze_manifest(
                 f"Frozen execution blocked: max_prep_workers={expected_binding['max_prep_workers']!r} disagrees with "
                 "frozen manifest default 1"
             )
+        exp_sm = expected_binding.get("scan_marks", "off")
+        frozen_sm = bound_sources.get("scan_marks", "off")
+        if frozen_sm != exp_sm:
+            raise PermissionError(
+                f"Frozen execution blocked: scan_marks={exp_sm!r} disagrees with frozen manifest {frozen_sm!r}"
+            )
+        if "scan_marks_available" in bound_sources:
+            exp_sma = expected_binding.get("scan_marks_available")
+            if bound_sources["scan_marks_available"] != exp_sma:
+                raise PermissionError(
+                    f"Frozen execution blocked: scan_marks_available={exp_sma!r} disagrees with "
+                    f"frozen manifest {bound_sources['scan_marks_available']!r}"
+                )
         for git_key in ("git_commit", "git_diff_sha256"):
-            if git_key in expected_binding and expected_binding[git_key] is not None:
-                if bound_sources[git_key] != expected_binding[git_key]:
-                    raise PermissionError(
-                        f"Frozen execution blocked: {git_key}={expected_binding[git_key]!r} disagrees with "
-                        f"frozen manifest {bound_sources[git_key]!r}"
-                    )
+            if expected_binding.get(git_key) is not None and bound_sources[git_key] != expected_binding[git_key]:
+                raise PermissionError(
+                    f"Frozen execution blocked: {git_key}={expected_binding[git_key]!r} disagrees with "
+                    f"frozen manifest {bound_sources[git_key]!r}"
+                )
         if expected_binding.get("freeze_sha256") and bound_sources["freeze_sha256"] != expected_binding["freeze_sha256"]:
             raise PermissionError(
                 f"Frozen execution blocked: freeze_sha256={expected_binding['freeze_sha256']!r} disagrees with "
@@ -622,20 +684,14 @@ def verify_holdout_guard(
     allow_historical_freeze: bool = False,
 ) -> dict[str, Any] | None:
     """Block holdout or `--frozen` runs unless `FREEZE_MANIFEST.json` exists, validates, and matches."""
-    resolved = doc_dir.resolve()
-    root_resolved = pilot_root.resolve()
-    try:
-        rel_parts = resolved.relative_to(root_resolved).parts
-    except ValueError:
-        rel_parts = resolved.parts
-    is_holdout = "holdout" in rel_parts or "holdout" in case_id.lower() or "_hold_" in case_id.lower()
-    if is_holdout or frozen:
+    if _is_holdout_case(case_id, doc_dir, frozen=frozen):
+        if allow_historical_freeze:
+            raise PermissionError("Historical freezes are for offline evaluation only, never live inference")
         return verify_freeze_manifest(
             pilot_root,
             repo_root=repo_root,
             freeze_manifest_path=freeze_manifest_path,
             expected_binding=expected_binding,
-            allow_historical_freeze=allow_historical_freeze,
         )
     return None
 
@@ -673,13 +729,11 @@ def _partial_prep_details(
     """Inspect written partial `result` and optional `ocr_debug/report.json` after failed `ocr.run`."""
     repair_info: Any = None
     if debug_dir is not None and (debug_dir / "report.json").is_file():
-        try:
+        with suppress(OSError, ValueError, AttributeError):
             rep = json.loads((debug_dir / "report.json").read_text(encoding="utf-8"))
             if isinstance(rep, dict):
                 header = rep.get("header") if isinstance(rep.get("header"), dict) else rep
                 repair_info = header.get("pages_tree_repair")
-        except Exception:
-            pass
     try:
         partial_loaded = load_result(result_dir, require_complete=False)
         return (
@@ -688,18 +742,16 @@ def _partial_prep_details(
             partial_loaded.manifest.tokens,
             repair_info,
         )
-    except Exception:
+    except (ResultError, OSError):
         tokens_map = None
         page_count = None
         manifest_path = result_dir / "result.json"
         if manifest_path.is_file():
-            try:
+            with suppress(OSError, ValueError, AttributeError):
                 m_data = json.loads(manifest_path.read_text(encoding="utf-8"))
                 if isinstance(m_data, dict):
                     tokens_map = m_data.get("tokens")
                     page_count = m_data.get("page_count")
-            except Exception:
-                pass
         pages_dir = result_dir / "pages"
         if not pages_dir.is_dir():
             return [], page_count, tokens_map, repair_info
@@ -707,23 +759,144 @@ def _partial_prep_details(
         total = 0
         for p_file in sorted(pages_dir.glob("*.json")):
             total += 1
-            try:
+            with suppress(OSError, ValueError, AttributeError):
                 data = json.loads(p_file.read_text(encoding="utf-8"))
                 if not data.get("complete", False):
                     incomplete.append(int(p_file.stem))
-            except Exception:
-                pass
         return sorted(incomplete), (page_count or total or None), tokens_map, repair_info
 
 
-def _validate_recipe_ocr(recipe: dict[str, Any], *, ocr_model: str, ocr_revision: str) -> None:
-    """Validate parse recipe transcriber/model/ocr_revision; allow model=None cleanly on pure-native PDFs."""
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_GIT_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_PLACEHOLDER_VERSION_VALUES = frozenset((
+    "openai-compatible",
+    "unknown",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "latest",
+))
+_PLACEHOLDER_REVISIONS = frozenset((
+    "main",
+    "master",
+    "latest",
+    "head",
+    "unknown",
+    "default",
+    "none",
+    "null",
+    "n/a",
+))
+_PLACEHOLDER_REV_SUFFIXES = ("@main", "@master", "@latest", "@head", "@unknown", "-unknown")
+_PADDLE_DEFAULT_DPI = 250
+_PADDLE_WEIGHT_SUFFIXES = (".pdiparams", ".onnx", ".safetensors", ".bin", ".pt", ".pth")
+_PADDLE_VL_MODES = frozenset(("layout", "layout-spotting", "spotting"))
+_RAPIDOCR_PKG_KEYS = frozenset(("rapidocr", "rapidocr_onnxruntime", "rapidocr-onnxruntime"))
+_RAPIDOCR_RUNTIME_KEYS = frozenset((
+    "onnxruntime",
+    "onnxruntime-gpu",
+    "onnxruntime_gpu",
+    "onnxruntime-directml",
+    "openvino",
+    "paddlepaddle",
+    "paddlepaddle-gpu",
+    "paddlepaddle_gpu",
+    "torch",
+))
+_PADDLE_OCR_PKG_KEYS = frozenset(("paddleocr", "paddlex"))
+_PADDLE_RUNTIME_KEYS = frozenset((
+    "paddlepaddle",
+    "paddlepaddle-gpu",
+    "paddlepaddle_gpu",
+    "paddlepaddle-cpu",
+    "paddlepaddle_cpu",
+    "paddle",
+))
+_PADDLE_VL_RUNTIME_KEYS = frozenset(("vllm", "vllm_image", "vllm_server", "paddleocr", "transformers"))
+
+
+def _require_nonempty_str(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Parse recipe requires non-empty string {label}, got {value!r}")
+    return value.strip()
+
+
+def _is_placeholder_revision(rev: str) -> bool:
+    low = rev.strip().lower()
+    if not low or low in _PLACEHOLDER_REVISIONS:
+        return True
+    return low.endswith(_PLACEHOLDER_REV_SUFFIXES)
+
+
+def _validate_versions_map(
+    versions: Any,
+    *,
+    transcriber: str,
+    required_any_groups: Sequence[tuple[str, frozenset[str]]],
+) -> None:
+    if not isinstance(versions, dict) or not versions:
+        raise ValueError(f"{transcriber} recipe requires non-empty 'versions' dict, got {versions!r}")
+    for pkg, ver in versions.items():
+        if not isinstance(pkg, str) or not pkg.strip():
+            raise ValueError(f"{transcriber} recipe has invalid version key {pkg!r}")
+        if not isinstance(ver, str) or not ver.strip():
+            raise ValueError(f"{transcriber} recipe version for {pkg!r} must be a non-empty string, got {ver!r}")
+        if ver.strip().lower() in _PLACEHOLDER_VERSION_VALUES:
+            raise ValueError(
+                f"{transcriber} recipe version for {pkg!r} is a placeholder ({ver!r}); real runtime version required"
+            )
+    lowered_keys = {k.strip().lower() for k in versions}
+    for group_name, candidates in required_any_groups:
+        if not (lowered_keys & candidates):
+            raise ValueError(
+                f"{transcriber} recipe 'versions' missing required {group_name} key "
+                f"(expected one of {sorted(candidates)}, got {sorted(versions.keys())})"
+            )
+
+
+def _validate_sha256_map(hashes: Any, *, field_name: str, transcriber: str) -> int:
+    if not isinstance(hashes, dict):
+        raise TypeError(f"{transcriber} recipe '{field_name}' must be a dict, got {type(hashes).__name__}")
+    for key, digest in hashes.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"{transcriber} recipe '{field_name}' has invalid key {key!r}")
+        if not isinstance(digest, str) or not _SHA256_HEX_RE.fullmatch(digest):
+            raise ValueError(
+                f"{transcriber} recipe '{field_name}[{key!r}]' must be a 64-hex SHA-256 digest, got {digest!r}"
+            )
+    return len(hashes)
+
+
+def _validate_recipe_ocr(
+    recipe: dict[str, Any],
+    *,
+    ocr_model: str,
+    ocr_revision: str,
+    expected_dpi: int | None = None,
+) -> None:
+    """Strictly fail-closed validation of parse recipe transcriber, DPI, model identity, versions, and provenance."""
+    if not isinstance(recipe, dict):
+        raise TypeError(f"Parse recipe must be a dict, got {type(recipe).__name__}")
     transcriber = recipe.get("transcriber")
+    if not isinstance(transcriber, str) or not transcriber.strip():
+        raise ValueError(f"Parse recipe missing required 'transcriber': {transcriber!r}")
+
+    model_id = ocr_model.rstrip("/").rsplit("/", 1)[-1]
+    if model_id == "PP-StructureV3" and transcriber != "pp_structurev3":
+        raise ValueError("PP-StructureV3 requires a pp_structurev3 parse")
+    if model_id.startswith("PaddleOCR-VL") and transcriber != "paddleocr_vl":
+        raise ValueError("PaddleOCR-VL requires a paddleocr_vl parse")
+
     if transcriber == "native":
         if recipe.get("model") is not None:
             raise ValueError(f"native recipe expected model=None, got {recipe.get('model')!r}")
         return
-    if transcriber in ("surya", "hybrid"):
+
+    if transcriber in ("surya", "hybrid", "vlm"):
+        if transcriber == "vlm":
+            _require_nonempty_str(recipe.get("model"), "vlm.model")
+            _require_nonempty_str(recipe.get("repo"), "vlm.repo")
         if ocr_model and recipe.get("repo") != ocr_model and recipe.get("model") != ocr_model:
             raise ValueError(
                 f"ocr_model mismatch: parse recipe has repo={recipe.get('repo')!r} "
@@ -733,6 +906,180 @@ def _validate_recipe_ocr(recipe: dict[str, Any], *, ocr_model: str, ocr_revision
             raise ValueError(
                 f"ocr_revision mismatch: parse recipe has {recipe.get('ocr_revision')!r}, expected {ocr_revision!r}"
             )
+        return
+
+    if transcriber not in ("rapidocr", "pp_structurev3", "paddleocr_vl"):
+        raise ValueError(f"Unsupported parse recipe transcriber: {transcriber!r}")
+
+    # Common strict validation for RapidOCR and PaddleOCR 3.x arms.
+    dpi = recipe.get("dpi")
+    if type(dpi) is not int or dpi <= 0:
+        raise ValueError(f"{transcriber} recipe requires positive integer 'dpi', got {dpi!r}")
+    if "crop_dpi" in recipe and recipe["crop_dpi"] is not None:
+        crop_dpi = recipe["crop_dpi"]
+        if type(crop_dpi) is not int or crop_dpi != dpi:
+            raise ValueError(
+                f"{transcriber} recipe 'crop_dpi' ({crop_dpi!r}) must equal integer 'dpi' ({dpi!r})"
+            )
+    pinned_dpi = expected_dpi if expected_dpi is not None else (
+        _PADDLE_DEFAULT_DPI if transcriber in ("pp_structurev3", "paddleocr_vl") else None
+    )
+    if pinned_dpi is not None and dpi != pinned_dpi:
+        raise ValueError(f"{transcriber} recipe dpi={dpi!r} does not match expected dpi={pinned_dpi!r}")
+
+    if recipe.get("page_source") != "pdf":
+        raise ValueError(
+            f"{transcriber} recipe requires page_source='pdf', got {recipe.get('page_source')!r}"
+        )
+
+    model_name = _require_nonempty_str(recipe.get("model"), f"{transcriber}.model")
+    repo_val = recipe.get("repo")
+    if transcriber in ("pp_structurev3", "paddleocr_vl"):
+        repo_name = _require_nonempty_str(repo_val, f"{transcriber}.repo")
+        if recipe.get("result_version") != 5:
+            raise ValueError(
+                f"{transcriber} recipe requires result_version=5, got {recipe.get('result_version')!r}"
+            )
+        for field in ("config", "models"):
+            if not isinstance(recipe.get(field), dict) or not recipe[field]:
+                raise ValueError(f"{transcriber} recipe requires non-empty {field!r} dict")
+        if recipe["config"].get("dpi", dpi) != dpi:
+            raise ValueError(f"{transcriber} recipe config.dpi disagrees with dpi")
+        text_rules = recipe.get("text_rules")
+        if type(text_rules) is not int or text_rules < 1:
+            raise ValueError(f"{transcriber} recipe requires positive integer 'text_rules', got {text_rules!r}")
+    else:
+        repo_name = _require_nonempty_str(repo_val, f"{transcriber}.repo") if repo_val is not None else None
+
+    if ocr_model:
+        candidates = {model_name}
+        if repo_name:
+            candidates.add(repo_name)
+        if ocr_model not in candidates:
+            raise ValueError(
+                f"ocr_model mismatch for {transcriber}: parse recipe has repo={repo_val!r} "
+                f"model={model_name!r}, expected {ocr_model!r}"
+            )
+
+    if transcriber == "rapidocr":
+        _validate_versions_map(
+            recipe.get("versions"),
+            transcriber=transcriber,
+            required_any_groups=(
+                ("RapidOCR package", _RAPIDOCR_PKG_KEYS),
+                ("inference runtime", _RAPIDOCR_RUNTIME_KEYS),
+            ),
+        )
+    elif transcriber == "pp_structurev3":
+        if model_name != "PP-StructureV3" or repo_name != "PaddlePaddle/PP-StructureV3":
+            raise ValueError("Invalid PP-StructureV3 model or repo")
+        if recipe.get("cut") != "none":
+            raise ValueError("pp_structurev3 recipe requires cut='none'")
+        _require_nonempty_str(recipe.get("layout_model"), "pp_structurev3.layout_model")
+        _validate_versions_map(
+            recipe.get("versions"),
+            transcriber=transcriber,
+            required_any_groups=(
+                ("PaddleOCR/PaddleX package", _PADDLE_OCR_PKG_KEYS),
+                ("PaddlePaddle runtime", _PADDLE_RUNTIME_KEYS),
+            ),
+        )
+    elif transcriber == "paddleocr_vl":
+        if model_name != repo_name.rstrip("/").rsplit("/", 1)[-1]:
+            raise ValueError("PaddleOCR-VL model disagrees with repo")
+        vl_mode = recipe["config"].get("mode")
+        if vl_mode not in _PADDLE_VL_MODES:
+            raise ValueError(
+                f"paddleocr_vl recipe config.mode must be one of {sorted(_PADDLE_VL_MODES)}, got {vl_mode!r}"
+            )
+        cut_val = recipe.get("cut")
+        if vl_mode == "spotting":
+            if cut_val != "none":
+                raise ValueError(f"paddleocr_vl spotting mode requires cut='none', got {cut_val!r}")
+        else:
+            if cut_val != "pp_doclayout":
+                raise ValueError(f"paddleocr_vl {vl_mode!r} mode requires cut='pp_doclayout', got {cut_val!r}")
+            _require_nonempty_str(recipe.get("layout_model"), "paddleocr_vl.layout_model")
+        _validate_versions_map(
+            recipe.get("versions"),
+            transcriber=transcriber,
+            required_any_groups=(("VLM serving/runtime", _PADDLE_VL_RUNTIME_KEYS),),
+        )
+
+    model_hashes_map: dict[str, str] = {}
+    hash_count = 0
+    if "model_hashes" in recipe:
+        hash_count += _validate_sha256_map(recipe["model_hashes"], field_name="model_hashes", transcriber=transcriber)
+        model_hashes_map = recipe["model_hashes"]
+    elif transcriber in ("pp_structurev3", "paddleocr_vl"):
+        raise ValueError(f"{transcriber} recipe requires 'model_hashes' dict")
+    if transcriber == "rapidocr" and "weights_sha256" in recipe and recipe["weights_sha256"] is not None:
+        hash_count += _validate_sha256_map(
+            recipe["weights_sha256"], field_name="weights_sha256", transcriber=transcriber
+        )
+
+    recipe_rev_raw = recipe.get("ocr_revision")
+    recipe_rev = ""
+    if recipe_rev_raw is not None:
+        recipe_rev = _require_nonempty_str(recipe_rev_raw, f"{transcriber}.ocr_revision")
+        if _is_placeholder_revision(recipe_rev):
+            raise ValueError(
+                f"{transcriber} recipe 'ocr_revision' is a mutable/placeholder reference ({recipe_rev!r}); "
+                "pin an immutable revision or commit SHA"
+            )
+    if ocr_revision and recipe_rev != ocr_revision:
+        raise ValueError(
+            f"ocr_revision mismatch for {transcriber}: parse recipe has {recipe_rev_raw!r}, expected {ocr_revision!r}"
+        )
+
+    if transcriber == "pp_structurev3":
+        if not any(k.lower().endswith(_PADDLE_WEIGHT_SUFFIXES) for k in model_hashes_map):
+            raise ValueError(
+                "pp_structurev3 recipe requires non-empty 'model_hashes' (SHA-256 weight digests); "
+                "pseudo-repo ID without model hashes is rejected"
+            )
+    elif transcriber == "paddleocr_vl":
+        vlm = recipe["models"].get("vlm")
+        if not isinstance(vlm, dict) or vlm.get("model_id") != repo_name:
+            raise ValueError("paddleocr_vl recipe models.vlm.model_id disagrees with repo")
+        roots = (vlm.get("root", repo_name), recipe["versions"].get("vllm_model_root", repo_name))
+        if any(not isinstance(root, str) or root.rstrip("/") != repo_name.rstrip("/") for root in roots):
+            raise ValueError("paddleocr_vl served model root disagrees with repo")
+        if vlm.get("revision", recipe.get("ocr_revision")) != recipe.get("ocr_revision"):
+            raise ValueError("paddleocr_vl model revision disagrees with ocr_revision")
+        has_vlm_hashes = any(
+            k.startswith("vlm/") and k.lower().endswith(_PADDLE_WEIGHT_SUFFIXES) for k in model_hashes_map
+        )
+        has_pinned_sha = bool(recipe_rev and _GIT_SHA40_RE.fullmatch(recipe_rev))
+        if not has_pinned_sha and not has_vlm_hashes:
+            raise ValueError(
+                "paddleocr_vl recipe requires a pinned 40-hex HF commit SHA 'ocr_revision' or "
+                "local 'vlm/*' weight hashes in 'model_hashes' (layout-only digests or mutable refs are rejected)"
+            )
+    elif hash_count == 0 and not recipe_rev:
+        raise ValueError(
+            f"{transcriber} recipe requires provenance: non-empty 'model_hashes' (SHA-256) or non-empty 'ocr_revision'"
+        )
+
+
+def _check_frozen_prep(recipe: dict[str, Any], manifest: dict[str, Any]) -> None:
+    """Bind the settings observed in a precomputed result before any extraction call."""
+    candidate = manifest["candidate"]
+    is_vl = recipe["transcriber"] == "paddleocr_vl"
+    if "ocr_mode" in candidate and not is_vl:
+        raise PermissionError("Frozen ocr_mode requires PaddleOCR-VL")
+    if not is_vl and recipe["transcriber"] != "pp_structurev3":
+        if "ocr_dpi" in candidate:
+            raise PermissionError("Frozen ocr_dpi requires a Paddle result")
+        return
+    if int(manifest.get("manifest_version") or 1) < 4:
+        raise PermissionError("Frozen Paddle inference requires manifest_version >= 4")
+    if not candidate["ocr_model"] or not candidate["ocr_revision"]:
+        raise PermissionError("Frozen Paddle inference requires ocr_model and ocr_revision")
+    if candidate.get("ocr_dpi", _PADDLE_DEFAULT_DPI) != recipe["dpi"]:
+        raise PermissionError("Frozen ocr_dpi disagrees with Paddle parse recipe")
+    if is_vl and candidate.get("ocr_mode", "layout") != recipe["config"]["mode"]:
+        raise PermissionError("Frozen ocr_mode disagrees with PaddleOCR-VL parse recipe")
 
 
 def _run_fresh_prep(
@@ -956,6 +1303,8 @@ def _build_startup_binding(
     max_prep_workers: int,
     chunks: int,
     seed: int,
+    scan_marks: str = "off",
+    scan_marks_available: bool | None = None,
     freeze_binding: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     if strategy_mode == "auto" and adapter_name == "constraints":
@@ -978,6 +1327,8 @@ def _build_startup_binding(
         else {}
     )
 
+    if freeze_binding and freeze_binding.keys() - {"git_commit", "git_diff_sha256", "freeze_sha256"}:
+        raise ValueError("freeze_binding may only supply provenance, never executed settings")
     base_binding: dict[str, Any] = {
         "model": model,
         "ocr_model": ocr_model,
@@ -991,6 +1342,8 @@ def _build_startup_binding(
         "max_prep_workers": int(max_prep_workers),
         "concurrency": chunks,
         "seed": seed,
+        "scan_marks": scan_marks,
+        **({"scan_marks_available": scan_marks_available} if scan_marks_available is not None else {}),
         **(freeze_binding or {}),
     }
     startup_binding: dict[str, Any] = {
@@ -1036,7 +1389,19 @@ def run_case(
     prep_finished_at: float | None = None,
     prep_started_iso: str | None = None,
     max_prep_workers: int = 1,
+    scan_marks: str = "off",
+    expected_ocr_dpi: int | None = None,
 ) -> dict[str, Any]:
+    if scan_marks not in VALID_SCAN_MARKS:
+        raise ValueError(f"Invalid scan_marks={scan_marks!r}; expected 'off' or 'on'")
+    with _scan_marks_scope(scan_marks):
+        scan_marks_available = bool(scan_mark.available())
+    if scan_marks == "on" and not scan_marks_available:
+        print(
+            "WARNING: --scan-marks on requested, but scan_mark.available() is False; scan_mark will not run.",
+            file=sys.stderr,
+            flush=True,
+        )
     # #26: Refuse to reuse or overwrite an existing non-empty per-doc output directory.
     # When `precomputed_prep` is supplied by `run_batch_cases`, `dest_dir / "work"` was created by prep.
     if dest_dir.exists():
@@ -1056,7 +1421,7 @@ def run_case(
         if (use_fresh_prep and cache_mode_override == "cold_overlapped")
         else ("cold" if use_fresh_prep else "warm_shared_prep")
     )
-    reported_cache_mode = cache_mode_override or prep_mode
+    reported_cache_mode = (cache_mode_override or prep_mode) if use_fresh_prep else prep_mode
 
     reply_cap, requested_article_dumped, requested_unified_dumped, base_binding, startup_binding = _build_startup_binding(
         model=model,
@@ -1072,10 +1437,13 @@ def run_case(
         max_prep_workers=max_prep_workers,
         chunks=chunks,
         seed=seed,
+        scan_marks=scan_marks,
+        scan_marks_available=scan_marks_available,
         freeze_binding=freeze_binding,
     )
     freeze_verified = False
     freeze_sha256: str | None = None
+    verified_manifest = None
     if is_holdout_or_frozen:
         # Validate FREEZE_MANIFEST.json strictly BEFORE OCR/preparation or reading document bytes!
         verified_manifest = verify_holdout_guard(
@@ -1129,6 +1497,8 @@ def run_case(
         "reserve_seconds": float(reserve_seconds) if reserve_seconds is not None else None,
         "concurrency": chunks,
         "seed": seed,
+        "scan_marks": scan_marks,
+        "scan_marks_available": scan_marks_available,
         "cache_mode": reported_cache_mode,
         "max_prep_workers": int(max_prep_workers),
         "resumed": False,
@@ -1190,7 +1560,7 @@ def run_case(
             info["pre"] = pre
             if "pages_tree_repair" in pre:
                 info["pages_tree_repair"] = pre["pages_tree_repair"]
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - preserve partial results from any prep failure
             traceback.print_exc()
             now = time.monotonic()
             prep_wait_seconds = max(0.0, now - prep_finished_at) if prep_finished_at is not None else 0.0
@@ -1254,18 +1624,34 @@ def run_case(
             recipe = loaded.manifest.recipe
             if recipe.get("source_sha256") != info["pdf_sha256"]:
                 raise ValueError("source_sha256 mismatch between input.pdf and parse result")
+            staged_pdf = parse_dir / "input.pdf"
+            if staged_pdf.is_file() and sha256_file(staged_pdf) != info["pdf_sha256"]:
+                raise ValueError("source_sha256 mismatch between doc_dir/input.pdf and parse_dir/input.pdf")
             manifest_page_count = getattr(loaded.manifest, "page_count", None)
             if manifest_page_count is not None and len(loaded.pages) != manifest_page_count:
                 raise ValueError(
                     f"incomplete page subset in parse_dir: {len(loaded.pages)} loaded != {manifest_page_count} page_count"
                 )
-            _validate_recipe_ocr(recipe, ocr_model=ocr_model, ocr_revision=ocr_revision)
+            _validate_recipe_ocr(
+                recipe,
+                ocr_model=ocr_model,
+                ocr_revision=ocr_revision,
+                expected_dpi=expected_ocr_dpi,
+            )
+            if recipe["transcriber"] in ("pp_structurev3", "paddleocr_vl"):
+                from paddle_result import validate_timing_metadata
+
+                if not staged_pdf.is_file() or not (parse_dir / "time.json").is_file():
+                    raise ValueError("Paddle parse requires staged input.pdf and time.json")
+                validate_timing_metadata(loaded.manifest, pre)
+                pre["ocr_revision"] = recipe.get("ocr_revision")
+                pre["mode"] = recipe["config"].get("mode")
             if "tokens" not in pre:
                 pre["tokens"] = getattr(loaded.manifest, "tokens", None) or {}
             info["pre"] = pre
             if "pages_tree_repair" in pre:
                 info["pages_tree_repair"] = pre["pages_tree_repair"]
-        except Exception as error:
+        except (OSError, ValueError, TypeError, ResultError) as error:
             traceback.print_exc()
             now = time.monotonic()
             inc, p_cnt, tok_map, _ = _partial_prep_details(parse_dir / "result")
@@ -1287,6 +1673,8 @@ def run_case(
             info["finished_at"] = datetime.now(UTC).isoformat()
             _write_run_json(dest_dir, info)
             return info
+        if verified_manifest is not None:
+            _check_frozen_prep(recipe, verified_manifest)
         now = time.monotonic()
         prep_wait_seconds = 0.0
         charged_prep_seconds = float(pre["seconds"]) + (now - doc_start)
@@ -1355,7 +1743,6 @@ def run_case(
 
         opts_dict: dict[str, Any] = {"strategy": strategy}
         effective_article = None
-        effective_unified = None
         if strategy == "article":
             effective_article = dict(article_options or {})
             if row_blocks is not None:
@@ -1429,9 +1816,10 @@ def run_case(
         )
         info["calls"] = getattr(chat, "tally", [])
 
-        with tokens.counting(case_id):
+        dispatch_run_dir = active_parse_dir if (active_parse_dir / "input.pdf").is_file() else doc_dir
+        with _scan_marks_scope(scan_marks), tokens.counting(case_id):
             result = run.dispatch(
-                active_parse_dir,
+                dispatch_run_dir,
                 ev,
                 request,
                 chat,
@@ -1443,6 +1831,7 @@ def run_case(
         t_recompose = time.perf_counter()
         sizes = {n: page.size_pt for n, page in loaded.pages.items()}
         import inspect
+
         import adapter_constraints
         proj_params = inspect.signature(adapter.project).parameters
         if "public_schema" in proj_params:
@@ -1549,7 +1938,7 @@ def run_case(
             recompose_seconds=round(recompose_seconds, 4),
             error=None,
         )
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - report failed inference in the batch
         traceback.print_exc()
         err_msg = str(error)
         err_lower = err_msg.casefold()
@@ -1693,9 +2082,16 @@ def run_batch_cases(
             "repo_root",
             "allow_historical_freeze",
             "freeze_binding",
+            "scan_marks",
+            "expected_ocr_dpi",
         ):
             if k in entry and entry[k] is not None:
                 per_case[k] = entry[k]
+        if shared_kwargs.get("frozen") and not per_case["frozen"]:
+            raise ValueError("A batch case cannot disable --frozen")
+        for key in ("freeze_manifest_path", "pilot_root", "repo_root"):
+            if per_case.get(key) is not None:
+                per_case[key] = Path(per_case[key])
         if dest_dir.exists() and any(dest_dir.iterdir()):
             raise FileExistsError(f"Output directory {dest_dir} is non-empty; refuse to overwrite/reuse stale outputs")
         normalized.append({
@@ -1724,6 +2120,11 @@ def run_batch_cases(
                 else ("cold" if item_use_fresh else "warm_shared_prep")
             )
             item_mpw = workers if item["parse_dir"] is None else 1
+            item_sm = str(kw.get("scan_marks", "off"))
+            if item_sm not in VALID_SCAN_MARKS:
+                raise ValueError(f"Invalid scan_marks={item_sm!r}; expected 'off' or 'on'")
+            with _scan_marks_scope(item_sm):
+                item_sma = bool(scan_mark.available())
             _, _, _, _, startup_binding = _build_startup_binding(
                 model=str(kw.get("model", DEFAULT_MODEL)),
                 ocr_model=str(kw.get("ocr_model", DEFAULT_OCR_MODEL)),
@@ -1738,6 +2139,8 @@ def run_batch_cases(
                 max_prep_workers=item_mpw,
                 chunks=int(kw.get("chunks", 1)),
                 seed=int(kw.get("seed", 0)),
+                scan_marks=item_sm,
+                scan_marks_available=item_sma,
                 freeze_binding=kw.get("freeze_binding"),
             )
             verify_holdout_guard(
@@ -1770,7 +2173,7 @@ def run_batch_cases(
                 ocr_revision=str(kw.get("ocr_revision", "")),
                 doc_deadline=prep_submitted_at + limit_s,
             )
-        except BaseException as exc:
+        except Exception as exc:  # noqa: BLE001 - return failed prep to the case handler
             pre_res = exc
         prep_finished_at = time.monotonic()
         return pre_res, prep_submitted_at, prep_finished_at, prep_started_iso
@@ -1783,46 +2186,71 @@ def run_batch_cases(
     inflight_window = workers if workers > 1 else 0
     prep_futures: dict[int, concurrent.futures.Future] = {}
 
-    with _warm_docling_scope(enabled=warm_docling):
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as prep_pool:
-            def _maybe_submit(idx: int) -> None:
-                if idx < len(normalized) and idx not in prep_futures and _can_prefetch(normalized[idx]):
-                    prep_submitted_at = time.monotonic()
-                    prep_started_iso = datetime.now(UTC).isoformat()
-                    prep_futures[idx] = prep_pool.submit(
-                        _prep_one, normalized[idx], prep_submitted_at, prep_started_iso
-                    )
-
-            for init_idx in range(min(len(normalized), inflight_window)):
-                _maybe_submit(init_idx)
-
-            for idx, item in enumerate(normalized):
-                if idx in prep_futures:
-                    pre_res, prep_submitted_at, prep_finished_at, prep_started_iso = prep_futures.pop(idx).result()
-                else:
-                    pre_res, prep_submitted_at, prep_finished_at, prep_started_iso = None, None, None, None
-                for look_ahead in range(idx + 1, min(len(normalized), idx + 1 + inflight_window)):
-                    _maybe_submit(look_ahead)
-                info = run_case(
-                    case_id=item["case_id"],
-                    doc_dir=item["doc_dir"],
-                    dest_dir=item["dest_dir"],
-                    parse_dir=item["parse_dir"],
-                    run_prep=(item["parse_dir"] is None),
-                    precomputed_prep=pre_res,
-                    cache_mode_override=resolved_cache_mode,
-                    prep_submitted_at=prep_submitted_at,
-                    prep_finished_at=prep_finished_at,
-                    prep_started_iso=prep_started_iso,
-                    max_prep_workers=workers if item["parse_dir"] is None else 1,
-                    **item["kwargs"],
+    with (
+        _warm_docling_scope(enabled=warm_docling),
+        concurrent.futures.ThreadPoolExecutor(max_workers=workers) as prep_pool,
+    ):
+        def _maybe_submit(idx: int) -> None:
+            if idx < len(normalized) and idx not in prep_futures and _can_prefetch(normalized[idx]):
+                prep_submitted_at = time.monotonic()
+                prep_started_iso = datetime.now(UTC).isoformat()
+                prep_futures[idx] = prep_pool.submit(
+                    _prep_one, normalized[idx], prep_submitted_at, prep_started_iso
                 )
-                results.append(info)
-
+        for init_idx in range(min(len(normalized), inflight_window)):
+            _maybe_submit(init_idx)
+        for idx, item in enumerate(normalized):
+            if idx in prep_futures:
+                pre_res, prep_submitted_at, prep_finished_at, prep_started_iso = prep_futures.pop(idx).result()
+            else:
+                pre_res, prep_submitted_at, prep_finished_at, prep_started_iso = None, None, None, None
+            for look_ahead in range(idx + 1, min(len(normalized), idx + 1 + inflight_window)):
+                _maybe_submit(look_ahead)
+            info = run_case(
+                case_id=item["case_id"],
+                doc_dir=item["doc_dir"],
+                dest_dir=item["dest_dir"],
+                parse_dir=item["parse_dir"],
+                run_prep=(item["parse_dir"] is None),
+                precomputed_prep=pre_res,
+                cache_mode_override=resolved_cache_mode if item["parse_dir"] is None else None,
+                prep_submitted_at=prep_submitted_at,
+                prep_finished_at=prep_finished_at,
+                prep_started_iso=prep_started_iso,
+                max_prep_workers=workers if item["parse_dir"] is None else 1,
+                **item["kwargs"],
+            )
+            results.append(info)
     wall_seconds = round(time.monotonic() - batch_start, 4)
+    effective_cache_modes = sorted({str(r["cache_mode"]) for r in results if r.get("cache_mode") is not None})
+    summary_cache_mode = (
+        resolved_cache_mode
+        if not effective_cache_modes
+        else (effective_cache_modes[0] if len(effective_cache_modes) == 1 else "mixed")
+    )
+    effective_scan_marks = sorted({str(r["scan_marks"]) for r in results if r.get("scan_marks") is not None})
+    summary_scan_marks = (
+        str(shared_kwargs.get("scan_marks", "off"))
+        if not effective_scan_marks
+        else (effective_scan_marks[0] if len(effective_scan_marks) == 1 else "mixed")
+    )
+    avail_values = sorted({
+        bool(r["scan_marks_available"]) for r in results if r.get("scan_marks_available") is not None
+    })
+    if not avail_values:
+        with _scan_marks_scope(str(shared_kwargs.get("scan_marks", "off"))):
+            summary_scan_marks_available: bool | str = bool(scan_mark.available())
+    elif len(avail_values) == 1:
+        summary_scan_marks_available = avail_values[0]
+    else:
+        summary_scan_marks_available = "mixed"
     return {
-        "cache_mode": resolved_cache_mode,
+        "cache_mode": summary_cache_mode,
+        "cache_modes": effective_cache_modes,
         "max_prep_workers": workers,
+        "scan_marks": summary_scan_marks,
+        "scan_marks_values": effective_scan_marks,
+        "scan_marks_available": summary_scan_marks_available,
         "wall_seconds": wall_seconds,
         "docs_per_hour": round((len(results) / wall_seconds) * 3600.0, 4) if wall_seconds > 0 else 0.0,
         "results": results,
@@ -1839,12 +2267,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--warm-docling", action="store_true")
     parser.add_argument("--cache-mode", choices=["cold", "cold_overlapped", "warm_docling"], default=None)
     parser.add_argument("--parse-dir", type=Path, default=None)
+    parser.add_argument(
+        "--prep-dir",
+        type=Path,
+        default=None,
+        help="Precomputed parse directory (single doc) or root containing <case>/ parse directories (batch)",
+    )
     parser.add_argument("--run-prep", action="store_true")
     parser.add_argument("--server", default=DEFAULT_SERVER)
     parser.add_argument("--ocr-url", default=DEFAULT_OCR_URL)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--ocr-model", default=DEFAULT_OCR_MODEL)
     parser.add_argument("--ocr-revision", default="")
+    parser.add_argument(
+        "--ocr-dpi",
+        type=int,
+        default=None,
+        help="Expected parse recipe DPI (defaults to 250 for PaddleOCR 3.x arms)",
+    )
     parser.add_argument("--limit", type=float, default=DEFAULT_LIMIT_SECONDS)
     parser.add_argument("--reserve", type=float, default=None)
     parser.add_argument("--adapter", choices=["base", "constraints", "routing"], default="routing")
@@ -1855,12 +2295,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--row-blocks", choices=["auto"], default=None)
     parser.add_argument("--chunks", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--scan-marks",
+        choices=["off", "on"],
+        default="off",
+        help="Explicitly disable or enable scan_mark OCR word localization (default: off for 4A baseline parity)",
+    )
     parser.add_argument("--frozen", action="store_true")
     parser.add_argument("--freeze-manifest", type=Path, default=None)
-    parser.add_argument("--allow-historical-freeze", action="store_true")
+    parser.add_argument("--allow-historical-freeze", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--git-commit", default=None)
     parser.add_argument("--git-diff-sha256", default=None)
     args = parser.parse_args(argv)
+    if args.allow_historical_freeze:
+        parser.error("--allow-historical-freeze is for offline evaluation only")
+    if sum((args.parse_dir is not None, args.prep_dir is not None, args.run_prep)) > 1:
+        parser.error("Specify at most one of --parse-dir, --prep-dir or --run-prep")
+    if args.batch_manifest is not None and args.parse_dir is not None:
+        parser.error("--parse-dir is for one document. Use --prep-dir with --batch-manifest")
 
     article_opts: dict[str, Any] = {
         "grounding_overflow": "windows",
@@ -1883,6 +2335,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.batch_manifest is not None:
         manifest_cases = json.loads(args.batch_manifest.read_text(encoding="utf-8"))
+        if args.run_prep and any(entry.get("parse_dir") is not None for entry in manifest_cases):
+            parser.error("--run-prep conflicts with precomputed parse_dir in batch manifest")
+        if args.prep_dir is not None:
+            for entry in manifest_cases:
+                if entry.get("parse_dir") is None:
+                    cid = str(entry.get("case_id") or entry["case"])
+                    entry["parse_dir"] = str(args.prep_dir / cid)
         try:
             summary = run_batch_cases(
                 manifest_cases,
@@ -1894,6 +2353,7 @@ def main(argv: list[str] | None = None) -> int:
                 model=args.model,
                 ocr_model=args.ocr_model,
                 ocr_revision=args.ocr_revision,
+                expected_ocr_dpi=args.ocr_dpi,
                 limit_seconds=args.limit,
                 reserve_seconds=args.reserve,
                 article_options=article_opts,
@@ -1902,6 +2362,7 @@ def main(argv: list[str] | None = None) -> int:
                 strategy_override=args.strategy,
                 chunks=args.chunks,
                 seed=args.seed,
+                scan_marks=args.scan_marks,
                 frozen=args.frozen,
                 freeze_manifest_path=args.freeze_manifest,
                 allow_historical_freeze=args.allow_historical_freeze,
@@ -1917,17 +2378,22 @@ def main(argv: list[str] | None = None) -> int:
     if not args.case or args.doc_dir is None or args.dest_dir is None:
         parser.error("--case, --doc-dir, and --dest-dir are required unless --batch-manifest is given")
 
+    resolved_parse_dir = args.parse_dir
+    if resolved_parse_dir is None and args.prep_dir is not None:
+        resolved_parse_dir = args.prep_dir if (args.prep_dir / "result").is_dir() else (args.prep_dir / args.case)
+
     info = run_case(
         case_id=args.case,
         doc_dir=args.doc_dir,
         dest_dir=args.dest_dir,
-        parse_dir=args.parse_dir,
+        parse_dir=resolved_parse_dir,
         run_prep=args.run_prep,
         server=args.server,
         ocr_url=args.ocr_url,
         model=args.model,
         ocr_model=args.ocr_model,
         ocr_revision=args.ocr_revision,
+        expected_ocr_dpi=args.ocr_dpi,
         limit_seconds=args.limit,
         reserve_seconds=args.reserve,
         article_options=article_opts,
@@ -1936,6 +2402,7 @@ def main(argv: list[str] | None = None) -> int:
         strategy_override=args.strategy,
         chunks=args.chunks,
         seed=args.seed,
+        scan_marks=args.scan_marks,
         frozen=args.frozen,
         freeze_manifest_path=args.freeze_manifest,
         allow_historical_freeze=args.allow_historical_freeze,

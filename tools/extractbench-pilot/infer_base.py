@@ -16,26 +16,28 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 import traceback
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import requests
 
-os.environ.setdefault("FREE_DESKTOP", "1")
+os.environ["KEI_NO_DOTENV"] = "1"
 
 import kei_exp
-from kei_exp.kie.extract import retained, run, tokens
+from adapter_base import prepare
+from adapter_base import project as project_output
+from kei_exp.kie.extract import retained, run, scan_mark, tokens
 from kei_exp.kie.extract.llm import OpenAIChat, _reply
 from kei_exp.kie.passages import project as project_evidence
 from kei_exp.kie.runner import convert
 from kei_exp.kie.stages import ocr
-from kei_exp.pagefile import load_result
+from kei_exp.pagefile import ResultError, load_result
 from kei_exp.transcription.types import RunParams
-
-from adapter_base import prepare, project as project_output
 
 REQUIRED_FREEZE_TOP_KEYS = (
     "freeze_sha256",
@@ -64,7 +66,7 @@ REQUIRED_FREEZE_CONFIG_KEYS = (
     "concurrency",
     "seed",
 )
-OPTIONAL_FREEZE_CONFIG_KEYS = ("max_prep_workers",)
+OPTIONAL_FREEZE_CONFIG_KEYS = ("max_prep_workers", "scan_marks", "scan_marks_available", "ocr_dpi", "ocr_mode")
 ALLOWED_FREEZE_CONFIG_KEYS = frozenset((*REQUIRED_FREEZE_CONFIG_KEYS, *OPTIONAL_FREEZE_CONFIG_KEYS))
 ALLOWED_FREEZE_PREP_MODES = frozenset(("cold", "cold_overlapped", "warm_shared_prep", "docling_surya"))
 
@@ -72,6 +74,7 @@ ALLOWED_FREEZE_PREP_MODES = frozenset(("cold", "cold_overlapped", "warm_shared_p
 CONTROL_PROVENANCE_MODULES = (
     "convert.py",
     "canonical.py",
+    "files.py",
     "pagefile.py",
     "pages.py",
     "result.py",
@@ -100,6 +103,25 @@ CONTROL_PROVENANCE_MODULES = (
     "kie/extract/unified.py",
     "kie/extract/value_mark.py",
 )
+
+
+VALID_SCAN_MARKS = frozenset(("off", "on"))
+
+
+@contextmanager
+def _scan_marks_scope(mode: str):
+    """Explicitly bind FREE_SCAN_MARKS for the duration of a run and restore the caller's env afterward."""
+    if mode not in VALID_SCAN_MARKS:
+        raise ValueError(f"Invalid scan_marks={mode!r}; expected 'off' or 'on'")
+    prev = os.environ.get("FREE_SCAN_MARKS")
+    os.environ["FREE_SCAN_MARKS"] = "1" if mode == "on" else "0"
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("FREE_SCAN_MARKS", None)
+        else:
+            os.environ["FREE_SCAN_MARKS"] = prev
 
 
 def sha256_file(path: Path) -> str:
@@ -152,7 +174,7 @@ def verify_freeze_manifest(
         if not isinstance(arm_cfg, dict):
             raise PermissionError(f"Holdout access blocked: {arm_name!r} must be a dict")
         missing_cfg = [k for k in REQUIRED_FREEZE_CONFIG_KEYS if k not in arm_cfg]
-        extra_cfg = [k for k in arm_cfg.keys() if k not in ALLOWED_FREEZE_CONFIG_KEYS]
+        extra_cfg = [k for k in arm_cfg if k not in ALLOWED_FREEZE_CONFIG_KEYS]
         if missing_cfg or extra_cfg:
             raise PermissionError(
                 f"Holdout access blocked: {arm_name!r} config keys mismatch "
@@ -177,6 +199,23 @@ def verify_freeze_manifest(
                 raise PermissionError(
                     f"Holdout access blocked: {arm_name}.prep_mode={prep_m!r} requires max_prep_workers == 1, got {mpw!r}"
                 )
+        if "ocr_dpi" in arm_cfg or "ocr_mode" in arm_cfg:
+            if manifest_version < 4 or arm_name != "candidate" or prep_m != "warm_shared_prep":
+                raise PermissionError("Paddle OCR pins require a v4 precomputed candidate")
+            if "ocr_dpi" in arm_cfg and (type(arm_cfg["ocr_dpi"]) is not int or arm_cfg["ocr_dpi"] <= 0):
+                raise PermissionError("Invalid frozen ocr_dpi")
+            if "ocr_mode" in arm_cfg and arm_cfg["ocr_mode"] not in ("layout", "layout-spotting", "spotting"):
+                raise PermissionError("Invalid frozen ocr_mode")
+        if manifest_version >= 4 and "scan_marks" not in arm_cfg:
+            raise PermissionError(f"Holdout access blocked: {arm_name!r} missing required 'scan_marks'")
+        if "scan_marks" in arm_cfg and arm_cfg["scan_marks"] not in VALID_SCAN_MARKS:
+            raise PermissionError(
+                f"Holdout access blocked: invalid {arm_name}.scan_marks={arm_cfg['scan_marks']!r}"
+            )
+        if "scan_marks_available" in arm_cfg and type(arm_cfg["scan_marks_available"]) is not bool:
+            raise PermissionError(
+                f"Holdout access blocked: invalid {arm_name}.scan_marks_available={arm_cfg['scan_marks_available']!r}"
+            )
 
     files_map = data["files_sha256"]
     if not isinstance(files_map, dict) or not files_map:
@@ -227,12 +266,11 @@ def verify_freeze_manifest(
 
     ctrl_prov_frozen = data.get("control_provenance") if isinstance(data.get("control_provenance"), dict) else {}
     exp_base_commit = ctrl_prov_frozen.get("base_git_commit")
-    if exp_base_commit and ctrl_prov_runtime["control_git_commit"] is not None:
-        if ctrl_prov_runtime["control_git_commit"] != exp_base_commit:
-            raise PermissionError(
-                f"Control provenance mismatch: control_git_commit={ctrl_prov_runtime['control_git_commit']!r} "
-                f"!= frozen {exp_base_commit!r}"
-            )
+    if exp_base_commit and ctrl_prov_runtime["control_git_commit"] not in (None, exp_base_commit):
+        raise PermissionError(
+            f"Control provenance mismatch: control_git_commit={ctrl_prov_runtime['control_git_commit']!r} "
+            f"!= frozen {exp_base_commit!r}"
+        )
     exp_ctrl_files = ctrl_prov_frozen.get("control_files_sha256")
     if isinstance(exp_ctrl_files, dict):
         loaded_hashes = ctrl_prov_runtime["control_runtime_files_sha256"]
@@ -257,6 +295,19 @@ def verify_freeze_manifest(
                 raise PermissionError(
                     f"Holdout access blocked: control.{key}={ctrl_cfg[key]!r} != executed {expected_control_binding[key]!r}"
                 )
+        exp_sm = expected_control_binding.get("scan_marks", "off")
+        frozen_sm = ctrl_cfg.get("scan_marks", "off")
+        if frozen_sm != exp_sm:
+            raise PermissionError(
+                f"Holdout access blocked: control.scan_marks={frozen_sm!r} != executed {exp_sm!r}"
+            )
+        if "scan_marks_available" in ctrl_cfg:
+            exp_sma = expected_control_binding.get("scan_marks_available")
+            if ctrl_cfg["scan_marks_available"] != exp_sma:
+                raise PermissionError(
+                    f"Holdout access blocked: control.scan_marks_available={ctrl_cfg['scan_marks_available']!r} "
+                    f"!= executed {exp_sma!r}"
+                )
     return data
 
 
@@ -270,13 +321,7 @@ def enforce_holdout_guard(
     frozen: bool = False,
     expected_control_binding: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    resolved = target_path.resolve()
-    root_resolved = pilot_root.resolve()
-    try:
-        rel_parts = resolved.relative_to(root_resolved).parts
-    except ValueError:
-        rel_parts = resolved.parts
-    if frozen or "holdout" in rel_parts:
+    if frozen or any(part.lower() == "holdout" for part in (*target_path.parts, *target_path.resolve().parts)):
         return verify_freeze_manifest(
             pilot_root,
             repo_root=repo_root,
@@ -358,7 +403,7 @@ class TokenizeTimingProxy:
 def _extract_partial_pre_state(result_dir: Path, prep_seconds: float) -> dict[str, Any]:
     """Preserve incompletePages, page count, and OCR tokens from partial result.json when prep fails (#23)."""
     fallback = {"seconds": prep_seconds, "incompletePages": [], "pages": None, "tokens": {}}
-    try:
+    with suppress(ResultError, OSError):
         loaded = load_result(result_dir)
         return {
             "seconds": prep_seconds,
@@ -368,11 +413,9 @@ def _extract_partial_pre_state(result_dir: Path, prep_seconds: float) -> dict[st
             "status": loaded.manifest.status,
             "tokens": loaded.manifest.tokens,
         }
-    except Exception:
-        pass
     rj = result_dir / "result.json"
     if rj.is_file():
-        try:
+        with suppress(OSError, ValueError, AttributeError):
             raw = json.loads(rj.read_text(encoding="utf-8"))
             pages_obj = raw.get("pages") or {}
             inc = sorted(
@@ -386,8 +429,6 @@ def _extract_partial_pre_state(result_dir: Path, prep_seconds: float) -> dict[st
                 "status": raw.get("status"),
                 "tokens": raw.get("tokens") or {},
             }
-        except Exception:
-            pass
     return fallback
 
 
@@ -412,7 +453,18 @@ def run_one(
     freeze_sha256: str | None = None,
     concurrency: int = 1,
     seed: int = 20261216,
+    scan_marks: str = "off",
 ) -> dict[str, Any]:
+    if scan_marks not in VALID_SCAN_MARKS:
+        raise ValueError(f"Invalid scan_marks={scan_marks!r}; expected 'off' or 'on'")
+    with _scan_marks_scope(scan_marks):
+        scan_marks_available = bool(scan_mark.available())
+    if scan_marks == "on" and not scan_marks_available:
+        print(
+            "WARNING: --scan-marks on requested, but scan_mark.available() is False; scan_mark will not run.",
+            file=sys.stderr,
+            flush=True,
+        )
     freeze_data = enforce_holdout_guard(
         doc_dir,
         pilot_root,
@@ -420,7 +472,11 @@ def run_one(
         control_repo_root=control_repo_root,
         freeze_manifest_path=freeze_manifest_path,
         frozen=frozen,
-        expected_control_binding=expected_control_binding,
+        expected_control_binding={
+            **(expected_control_binding or {}),
+            "scan_marks": scan_marks,
+            "scan_marks_available": scan_marks_available,
+        },
     )
     ctrl_provenance = _collect_control_provenance(control_repo_root)
     freeze_verified = freeze_data is not None
@@ -472,6 +528,8 @@ def run_one(
         "cache_mode": cache_mode,
         "concurrency": concurrency,
         "seed": seed,
+        "scan_marks": scan_marks,
+        "scan_marks_available": scan_marks_available,
         "resumed": False,
         "freeze_sha256": freeze_sha256,
         "freeze_verified": freeze_verified,
@@ -505,7 +563,7 @@ def run_one(
             "status": loaded.manifest.status,
             "tokens": loaded.manifest.tokens,
         }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - preserve partial results from any prep failure
         prep_seconds = round(time.monotonic() - prep_t0, 4)
         traceback.print_exc()
         info["pre"] = _extract_partial_pre_state(result_dir, prep_seconds)
@@ -570,7 +628,7 @@ def run_one(
         info["calls"] = chat.tally
 
         ev = project_evidence(work_dir, loaded)
-        with tokens.counting(case_key):
+        with _scan_marks_scope(scan_marks), tokens.counting(case_key):
             result = run.dispatch(
                 work_dir,
                 ev,
@@ -615,7 +673,7 @@ def run_one(
         )
         (out_dir / "native.json").write_text(native_json, encoding="utf-8")
         (out_dir / "prediction.json").write_text(pred_json, encoding="utf-8")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - report failed inference in the batch
         traceback.print_exc()
         info["status"] = "timeout" if time.monotonic() >= deadline else "error"
         info["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
@@ -656,6 +714,7 @@ def verify_catalog_pins(
     llm_url: str,
     ocr_url: str,
     model: str,
+    scan_marks: str = "off",
 ) -> dict[str, Any]:
     """Verify Unified Catalog defaults=12 and entry_version=13 in actual request & artifact options."""
     results: dict[str, Any] = {}
@@ -699,7 +758,8 @@ def verify_catalog_pins(
             try:
                 chat = Local(http=http, end_monotonic=time.monotonic() + 600.0, model=model, url=llm_url, max_tokens=8192)
                 counter = tokens.counter_for(chat, http=http)
-                result = run.dispatch(work_dir, ev, req, chat, counter={"fields": counter, "reasoning": counter})
+                with _scan_marks_scope(scan_marks):
+                    result = run.dispatch(work_dir, ev, req, chat, counter={"fields": counter, "reasoning": counter})
             finally:
                 http.close()
             exec_block = result.get("execution") or {}
@@ -728,6 +788,9 @@ def _build_executed_control_binding(args: argparse.Namespace) -> dict[str, Any]:
         }
     )
     dumped = probe_req.options.dumped()
+    scan_marks_mode = getattr(args, "scan_marks", "off")
+    with _scan_marks_scope(scan_marks_mode):
+        scan_marks_avail = bool(scan_mark.available())
     return {
         "model": args.model,
         "ocr_model": "surya",
@@ -744,6 +807,8 @@ def _build_executed_control_binding(args: argparse.Namespace) -> dict[str, Any]:
         "prep_mode": "docling_surya",
         "concurrency": int(args.concurrency),
         "seed": int(args.seed),
+        "scan_marks": scan_marks_mode,
+        "scan_marks_available": scan_marks_avail,
     }
 
 
@@ -769,10 +834,16 @@ def _verify_resumed_run(doc_dir: Path, prev: dict[str, Any], args: argparse.Name
         ("cache_mode", prev.get("cache_mode"), args.cache_mode),
         ("concurrency", prev.get("concurrency", 1), int(args.concurrency)),
         ("seed", prev.get("seed", 20261216), int(args.seed)),
+        ("scan_marks", prev.get("scan_marks", "off"), args.scan_marks),
     ]
     if freeze_sha is not None:
         checks.append(("freeze_sha256", prev.get("freeze_sha256"), freeze_sha))
         checks.append(("freeze_verified", prev.get("freeze_verified"), True))
+    with _scan_marks_scope(args.scan_marks):
+        available = bool(scan_mark.available())
+    # Historical runs predate both fields and always ran with scan marks off.
+    if prev.get("scan_marks_available", False if "scan_marks" not in prev else None) is not available:
+        raise ValueError(f"Cannot --resume-explicit {doc_dir.name}: scan_marks_available changed or missing")
     for k, got, exp in checks:
         if got != exp:
             raise ValueError(
@@ -797,6 +868,12 @@ def main() -> int:
     parser.add_argument("--cache-mode", choices=["cold", "warm"], default="cold")
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--seed", type=int, default=20261216)
+    parser.add_argument(
+        "--scan-marks",
+        choices=["off", "on"],
+        default="off",
+        help="Explicitly disable or enable scan_mark OCR word localization (default: off for 4A baseline parity)",
+    )
     parser.add_argument("--repo-root", type=Path, default=None)
     parser.add_argument("--control-repo-root", type=Path, default=None)
     parser.add_argument("--freeze-manifest", type=Path, default=None)
@@ -831,6 +908,7 @@ def main() -> int:
             llm_url=args.llm_url,
             ocr_url=args.ocr_url,
             model=args.model,
+            scan_marks=args.scan_marks,
         )
         args.out_dir.mkdir(parents=True, exist_ok=True)
         (args.out_dir / "catalog_pins_check.json").write_text(json.dumps(pins, indent=2), encoding="utf-8")
@@ -887,12 +965,15 @@ def main() -> int:
             freeze_sha256=freeze_sha,
             concurrency=args.concurrency,
             seed=args.seed,
+            scan_marks=args.scan_marks,
         )
         summary[d.name] = res
         print(f"=== Done {d.name}: status={res['status']} total={res['total_seconds']}s ===", flush=True)
 
     run_wall_seconds = round(time.monotonic() - run_t0, 4)
     ctrl_prov = _collect_control_provenance(args.control_repo_root)
+    with _scan_marks_scope(args.scan_marks):
+        manifest_scan_marks_available = bool(scan_mark.available())
     run_manifest = {
         "split": args.split,
         "model": args.model,
@@ -903,6 +984,8 @@ def main() -> int:
         "reserve_seconds": args.reserve_seconds,
         "concurrency": args.concurrency,
         "seed": args.seed,
+        "scan_marks": args.scan_marks,
+        "scan_marks_available": manifest_scan_marks_available,
         "freeze_sha256": freeze_sha,
         "freeze_verified": freeze_data is not None,
         "control_repo_root": ctrl_prov["control_repo_root"],

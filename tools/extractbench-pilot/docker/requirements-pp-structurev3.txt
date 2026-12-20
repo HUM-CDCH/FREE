@@ -1,0 +1,13 @@
+# Isolated PP-StructureV3 runtime dependencies (zero apps/parsing_service or vLLM packages).
+# PaddlePaddle itself is installed separately by Dockerfile.pp-structurev3 according to PADDLE_MODE
+# (gpu index/wheel / preinstalled base image / cpu fallback) so pip never overwrites a GPU build.
+paddleocr[doc-parser]==3.8.0
+paddlex==3.8.0
+pypdfium2>=5.0.0,<6.0.0
+pillow>=10.4.0,<13.0.0
+# Pin tokenizers<1 because tokenizers 1.0.0 removed Tokenizer.from_buffer required by
+# paddlex==3.8.0's PP-FormulaNet_plus-L formula processor.
+tokenizers==0.23.3
+# Field(exclude_if=...) used in paddle_result.py requires Pydantic >= 2.12.
+pydantic>=2.12.0,<3.0.0
+numpy>=1.26.0,<3.0.0

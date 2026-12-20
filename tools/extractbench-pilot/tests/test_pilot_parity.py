@@ -1,0 +1,175 @@
+"""Synthetic checks of inference and evaluation parity without a scorer installation."""
+import importlib.util
+import json
+import sys
+from argparse import Namespace
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import infer_base
+import infer_pilot
+import pytest
+
+
+@pytest.fixture
+def harness(monkeypatch):
+    # No evaluator or label is needed to compare already scored arms.
+    for module in (
+        "evaluation.evaluators.extract",
+        "evaluation.metrics.extract.array_record_match_metric",
+        "evaluation.runner",
+        "evaluation.score_case",
+        "schemas.evaluation",
+        "schemas.extract_output",
+        "schemas.pipeline_io",
+        "schemas.product",
+    ):
+        monkeypatch.setitem(sys.modules, f"extract_bench.{module}", MagicMock())
+    path = Path(__file__).resolve().parents[1] / "harness.py"
+    spec = importlib.util.spec_from_file_location("pilot_parity_harness", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_pairing_checks_scan_availability_and_records_dev_exception(harness, monkeypatch):
+    monkeypatch.setattr(harness, "paired_bootstrap_ci", lambda _deltas: {})
+    row = {
+        "doc_id": "d", "family": "F1", "status": "complete", "pdf_sha256": "p", "schema_sha256": "s",
+        "model": "m", "limit_seconds": 1800, "seed": 1, "cache_mode": "cold", "concurrency": 1,
+        "max_tokens": 8192, "metrics_30m": {"value_f1": 1, "page_f1": 1, "grounded_f1": 1},
+    }
+    legacy = {"cases": [row]}
+    off = {"cases": [dict(row, scan_marks="off", scan_marks_available=False)]}
+    on = {"cases": [dict(row, scan_marks="on", scan_marks_available=True)]}
+    assert harness.compare_arms(legacy, off)["scan_marks_parity_mode"] == "strict"
+    with pytest.raises(ValueError, match="scan_marks mismatch"):
+        harness.compare_arms(off, on)
+    for available in (False, None, "false"):
+        other = {"cases": [dict(row, scan_marks="on", scan_marks_available=available)]}
+        with pytest.raises(ValueError, match="scan_marks_available"):
+            harness.compare_arms(other, on)
+    report = harness.compare_arms(off, on, allow_scan_marks_change=True)
+    assert report["scan_marks_parity_mode"] == "allowed_change"
+    with pytest.raises(PermissionError, match="unfrozen"):
+        harness.compare_arms(off, dict(on, split="holdout"), allow_scan_marks_change=True)
+
+
+def test_frozen_candidate_matches_real_prep_and_marks(harness):
+    config = {"scan_marks": "off", "ocr_model": "PaddleOCR-VL", "ocr_revision": "a" * 40}
+    pre = {"transcriber": "paddleocr_vl", "mode": "spotting", "dpi": 300, "ocr_revision": "a" * 40}
+    run = {"pre": pre, "scan_marks": "off", "scan_marks_available": False}
+    manifest = {"candidate": config, "manifest_version": 4}
+    recipe = {"transcriber": "paddleocr_vl", "dpi": 300, "config": {"mode": "spotting"}}
+    with pytest.raises(PermissionError, match="ocr_dpi"):
+        infer_pilot._check_frozen_prep(recipe, manifest)
+    config["ocr_dpi"] = 300
+    with pytest.raises(PermissionError, match="ocr_mode"):
+        infer_pilot._check_frozen_prep(recipe, manifest)
+    assert not harness._matches_prep_and_marks(run, config, 4)
+    config["ocr_mode"] = "spotting"
+    infer_pilot._check_frozen_prep(recipe, manifest)
+    assert harness._matches_prep_and_marks(run, config, 4)
+    assert not harness._matches_prep_and_marks(dict(run, scan_marks="on"), config, 4)
+    assert not harness._matches_prep_and_marks(dict(run, scan_marks_available=None), config, 4)
+
+
+def test_batch_cannot_mask_measured_settings_or_bypass_freeze(tmp_path):
+    case = {"case": "c", "doc_dir": tmp_path / "input", "dest_dir": tmp_path / "out"}
+    with pytest.raises(ValueError, match="freeze_binding"):
+        infer_pilot.run_batch_cases([dict(case, freeze_binding={"scan_marks": "on"})], frozen=True)
+    with pytest.raises(ValueError, match="disable --frozen"):
+        infer_pilot.run_batch_cases([dict(case, frozen=False)], frozen=True)
+    with pytest.raises(PermissionError, match="offline"):
+        infer_pilot.run_batch_cases([dict(case, allow_historical_freeze=True)], frozen=True)
+    with pytest.raises(PermissionError, match="missing"):
+        infer_pilot.verify_holdout_guard("d", tmp_path / "Holdout" / "d", pilot_root=tmp_path)
+    assert not (tmp_path / "out").exists()
+
+
+def test_precomputed_case_cannot_claim_cold_prep(tmp_path):
+    (tmp_path / "input.pdf").write_bytes(b"synthetic")
+    (tmp_path / "schema.json").write_text("{}", encoding="utf-8")
+    case = {"case": "d", "doc_dir": tmp_path, "dest_dir": tmp_path / "out", "parse_dir": tmp_path / "prep"}
+    summary = infer_pilot.run_batch_cases(
+        [case], cache_mode="cold", limit_seconds=0, strategy_override="article", adapter_name="constraints"
+    )
+    assert summary["cache_mode"] == "warm_shared_prep"
+    assert summary["results"][0]["cache_mode"] == "warm_shared_prep"
+
+
+@pytest.mark.parametrize("options", [
+    ["--prep-dir", "root", "--run-prep"],
+    ["--batch-manifest", "cases.json", "--prep-dir", "root", "--parse-dir", "single"],
+    ["--batch-manifest", "cases.json", "--parse-dir", "single"],
+    ["--allow-historical-freeze", "--frozen"],
+])
+def test_conflicting_preparation_flags_fail_before_opening_manifest(options):
+    with pytest.raises(SystemExit) as exc:
+        infer_pilot.main(options)
+    assert exc.value.code == 2
+
+
+def test_resume_respects_historical_default_and_current_availability(tmp_path, monkeypatch):
+    (tmp_path / "input.pdf").write_bytes(b"synthetic")
+    (tmp_path / "schema.json").write_text(json.dumps({}), encoding="utf-8")
+    previous = {
+        "pdf_sha256": infer_base.sha256_file(tmp_path / "input.pdf"),
+        "schema_sha256": infer_base.sha256_file(tmp_path / "schema.json"),
+        "strategy_requested": "article", "model": "m", "limit_seconds": 1800, "cache_mode": "cold",
+    }
+    args = Namespace(
+        model="m", limit_seconds=1800, cache_mode="cold", max_tokens=8192, reserve_seconds=0,
+        concurrency=1, seed=20261216, scan_marks="off",
+    )
+    monkeypatch.setattr(infer_base.scan_mark, "available", lambda: False)
+    infer_base._verify_resumed_run(tmp_path, previous, args, None)
+    args.scan_marks = "on"
+    previous.update(scan_marks="on", scan_marks_available=True)
+    with pytest.raises(ValueError, match="scan_marks_available"):
+        infer_base._verify_resumed_run(tmp_path, previous, args, None)
+    monkeypatch.setattr(infer_base.scan_mark, "available", lambda: True)
+    infer_base._verify_resumed_run(tmp_path, previous, args, None)
+
+
+def test_native_prep_cannot_satisfy_requested_paddle_arm():
+    with pytest.raises(ValueError, match="PaddleOCR-VL"):
+        infer_pilot._validate_recipe_ocr(
+            {"transcriber": "native", "model": None},
+            ocr_model="PaddlePaddle/PaddleOCR-VL-1.8",
+            ocr_revision="a" * 40,
+        )
+
+def test_v4_freeze_binds_pilot_code_and_keeps_scorer_separate(harness, tmp_path, monkeypatch):
+    pilot = tmp_path / "artifacts" / "extractbench-pilot"
+    pilot.mkdir(parents=True)
+    (pilot / "CALIBRATION.json").write_text("{}", encoding="utf-8")
+    for rel in (*harness.CRITICAL_PILOT_FILES, *harness.CRITICAL_V4_PILOT_FILES):
+        (pilot / rel).write_text("# runtime", encoding="utf-8")
+    for group in (
+        harness.CRITICAL_REPO_FILES, harness.CRITICAL_V2_REPO_FILES,
+        harness.CRITICAL_V3_REPO_FILES, harness.CRITICAL_V4_REPO_FILES, harness.CRITICAL_EVAL_FILES,
+    ):
+        for rel in group:
+            path = tmp_path / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("# source", encoding="utf-8")
+    monkeypatch.setattr(harness.subprocess, "check_output", lambda *args, **kw: "a" * 40 if kw.get("text") else b"")
+    config = dict.fromkeys(harness.REQUIRED_FREEZE_CONFIG_KEYS, "fixture")
+    config.update(strategy="article", routing_mode="article", allowed_strategies=["article"],
+                  prep_mode="warm_shared_prep", max_prep_workers=1, scan_marks="off", scan_marks_available=False)
+    freeze = harness.build_freeze_manifest(
+        pilot_root=pilot, repo_root=tmp_path, holdout_score_manifest_sha256="b" * 64,
+        control=config, candidate=config, retry_policy={"retries": 0}, manifest_version=4,
+        runtime_revisions=dict.fromkeys(harness.REQUIRED_V2_RUNTIME_REVISION_KEYS, "fixture"),
+        control_provenance={"base_git_commit": "a" * 40, "control_files_sha256": {"fixture": "b" * 64}},
+        predecessor_freeze_manifest="prior.json", predecessor_freeze_sha256="c" * 64,
+    )
+    (pilot / "FREEZE_MANIFEST.json").write_text(json.dumps(freeze), encoding="utf-8")
+    harness.verify_freeze_manifest(pilot, repo_root=tmp_path, expected_binding=config)
+    (pilot / "harness.py").unlink()
+    infer_pilot.verify_freeze_manifest(pilot, repo_root=tmp_path)
+    (pilot / "paddle_result.py").write_text("# changed", encoding="utf-8")
+    with pytest.raises(PermissionError, match="paddle_result"):
+        infer_pilot.verify_freeze_manifest(pilot, repo_root=tmp_path)

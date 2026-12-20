@@ -1,0 +1,130 @@
+# syntax=docker/dockerfile:1
+# Isolated PaddlePaddle 3.x + PaddleOCR 3.8.0 (PP-StructureV3) image for ExtractBench PDF prep.
+# Strictly decoupled from apps/parsing_service and vLLM containers.
+#
+# Build context: tools/extractbench-pilot
+#
+# 1) NVIDIA DGX Spark (aarch64 GB10 sm_121) — portable CPU mode (recommended on GB10):
+#    Note: Official stable/cu132 aarch64 wheels (3.4.0.post20260612+99af93f9466) are compiled for
+#    sm_100 only and abort on GB10 sm_121 ("Mismatched GPU Architecture: compiled for 100, current
+#    GPU is 121"). Use CPU mode on GB10 (pass `--device cpu --cpu-threads 1` at runtime) unless
+#    providing a custom sm_121-compiled wheel via PADDLE_WHEEL_URL or PADDLE_MODE=preinstalled:
+#    docker build -f tools/extractbench-pilot/docker/Dockerfile.pp-structurev3 \
+#      --build-arg BASE_IMAGE=python:3.12-slim \
+#      --build-arg PADDLE_MODE=cpu \
+#      -t free-pp-structurev3:cpu tools/extractbench-pilot
+#
+# 2) GPU hosts with compatible CUDA wheels (check the target architecture first):
+#    docker build -f tools/extractbench-pilot/docker/Dockerfile.pp-structurev3 \
+#      --build-arg BASE_IMAGE=nvidia/cuda:13.0.0-runtime-ubuntu24.04 \
+#      --build-arg PADDLE_MODE=gpu \
+#      --build-arg PADDLE_VERSION=3.4.0 \
+#      --build-arg PADDLE_INDEX_URL=https://www.paddlepaddle.org.cn/packages/stable/cu132/ \
+#      -t free-pp-structurev3:gpu tools/extractbench-pilot
+#    (For CUDA 12.9 on aarch64 or x86_64: PADDLE_VERSION=3.3.1 and
+#     PADDLE_INDEX_URL=https://www.paddlepaddle.org.cn/packages/stable/cu129/.)
+#
+# 3) x86_64 CUDA 13.0 host (cu130 ships x86_64 wheels for 3.2.1..3.4.0):
+#    docker build -f tools/extractbench-pilot/docker/Dockerfile.pp-structurev3 \
+#      --build-arg BASE_IMAGE=nvidia/cuda:13.0.0-runtime-ubuntu24.04 \
+#      --build-arg PADDLE_MODE=gpu \
+#      --build-arg PADDLE_VERSION=3.4.0 \
+#      --build-arg PADDLE_INDEX_URL=https://www.paddlepaddle.org.cn/packages/stable/cu130/ \
+#      -t free-pp-structurev3:gpu tools/extractbench-pilot
+#
+# 4) Prebuilt PaddlePaddle 3.x CUDA base image (e.g. custom sm_121 build for GB10):
+#    docker build -f tools/extractbench-pilot/docker/Dockerfile.pp-structurev3 \
+#      --build-arg BASE_IMAGE=<your-paddle-3x-cuda-image> \
+#      --build-arg PADDLE_MODE=preinstalled \
+#      -t free-pp-structurev3:gpu tools/extractbench-pilot
+
+ARG BASE_IMAGE=nvidia/cuda:13.0.0-runtime-ubuntu24.04
+FROM ${BASE_IMAGE}
+
+ARG PADDLE_MODE=gpu
+ARG PADDLE_VERSION=3.4.0
+ARG PADDLE_INDEX_URL=https://www.paddlepaddle.org.cn/packages/stable/cu132/
+ARG PADDLE_CPU_INDEX_URL=https://www.paddlepaddle.org.cn/packages/stable/cpu/
+ARG PADDLE_WHEEL_URL=""
+ARG PADDLE_UID=10001
+ARG PADDLE_GID=10001
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PADDLE_PDX_CACHE_HOME=/cache/paddlex \
+    OMP_NUM_THREADS=1 \
+    CPU_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        libgl1 \
+        libglib2.0-0 \
+        libgomp1 \
+        libsm6 \
+        libxext6 \
+        libxrender1 \
+    && if ! python3 -c "import venv, ensurepip" >/dev/null 2>&1; then \
+        apt-get install -y --no-install-recommends python3 python3-pip python3-venv; \
+    fi \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create an isolated virtualenv so Ubuntu 24.04 PEP 668 / system packages never collide.
+# In PADDLE_MODE=preinstalled, inherit system site-packages so the base image's Paddle remains visible.
+RUN if [ "${PADDLE_MODE}" = "preinstalled" ]; then \
+        python3 -m venv --system-site-packages /opt/venv; \
+    else \
+        python3 -m venv /opt/venv; \
+    fi
+ENV PATH="/opt/venv/bin:${PATH}"
+
+RUN python3 -m pip install --upgrade pip wheel
+
+# Install PaddlePaddle 3.x according to target architecture / hardware mode.
+# Use --extra-index-url (never -i) so PyPI remains available for transitive deps such as httpx.
+RUN set -eux; \
+    case "${PADDLE_MODE}" in \
+        preinstalled) \
+            python3 -c "import paddle; print('Preinstalled PaddlePaddle:', paddle.__version__)" ;; \
+        cpu) \
+            python3 -m pip install --extra-index-url "${PADDLE_CPU_INDEX_URL}" "paddlepaddle==${PADDLE_VERSION}" ;; \
+        gpu) \
+            if [ -n "${PADDLE_WHEEL_URL}" ]; then \
+                python3 -m pip install "${PADDLE_WHEEL_URL}"; \
+            else \
+                python3 -m pip install --extra-index-url "${PADDLE_INDEX_URL}" "paddlepaddle-gpu==${PADDLE_VERSION}"; \
+            fi ;; \
+        *) \
+            echo "ERROR: Unsupported PADDLE_MODE=${PADDLE_MODE} (expected gpu, cpu, or preinstalled)" >&2; \
+            exit 1 ;; \
+    esac
+
+WORKDIR /app
+COPY docker/requirements-pp-structurev3.txt /app/requirements-pp-structurev3.txt
+RUN python3 -m pip install -r /app/requirements-pp-structurev3.txt
+
+# Verify paddleocr installation did not silently replace a GPU PaddlePaddle install with CPU-only.
+RUN python3 -c "import paddle, paddleocr, pypdfium2, pydantic; print('paddle:', paddle.__version__, 'cuda_compiled:', paddle.is_compiled_with_cuda())" \
+    && if [ "${PADDLE_MODE}" = "gpu" ]; then \
+        python3 -c "import paddle, sys; sys.exit(0 if paddle.is_compiled_with_cuda() else 1)"; \
+    fi
+
+COPY paddle_result.py /app/paddle_result.py
+COPY prep_pp_structurev3.py /app/prep_pp_structurev3.py
+
+RUN groupadd --gid "${PADDLE_GID}" paddle \
+    && useradd --uid "${PADDLE_UID}" --gid "${PADDLE_GID}" --create-home --shell /bin/sh paddle \
+    && mkdir -p /cache/paddlex /models/paddlex /models/huggingface /data /out \
+    && chown -R paddle:paddle /app /cache/paddlex /models /data /out \
+    && chmod 0755 /app /cache/paddlex /models /models/paddlex /models/huggingface /data /out
+
+# Confirm adapter scripts import cleanly with zero runtime errors.
+RUN python3 -c "import paddle_result, prep_pp_structurev3; print('RESULT_VERSION=', paddle_result.RESULT_VERSION)"
+
+USER paddle
+ENTRYPOINT ["python3", "/app/prep_pp_structurev3.py"]
+CMD ["--help"]

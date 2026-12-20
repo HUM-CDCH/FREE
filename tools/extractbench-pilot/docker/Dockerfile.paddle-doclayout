@@ -1,0 +1,58 @@
+# Isolated PP-DocLayout microservice image (PaddleOCR 3.8.0 / PP-DocLayoutV4 by default).
+# Runs strictly outside PyTorch/vLLM and FREE's parsing_service container so PaddlePaddle
+# dependencies never collide with vLLM or Docling.
+#
+# CPU layout avoids a second CUDA runtime. Its RAM still counts against unified memory.
+# Operators can override BASE_IMAGE, PADDLEPADDLE_PACKAGE, or PADDLE_WHEEL_URL for GPU wheels.
+ARG BASE_IMAGE=python:3.11-slim
+FROM ${BASE_IMAGE}
+
+ARG PADDLEPADDLE_PACKAGE="paddlepaddle==3.4.0"
+ARG PADDLEOCR_PACKAGE="paddleocr[doc-parser]==3.8.0"
+ARG PADDLE_EXTRA_INDEX_URL="https://www.paddlepaddle.org.cn/packages/stable/cpu/"
+ARG PADDLE_WHEEL_URL=""
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libgl1 \
+        libglib2.0-0 \
+        libgomp1 \
+        libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir --upgrade pip && \
+    if [ -n "${PADDLE_WHEEL_URL}" ]; then \
+        pip install --no-cache-dir pillow numpy paddlex==3.8.0 tokenizers==0.23.3 "${PADDLE_WHEEL_URL}" "${PADDLEOCR_PACKAGE}"; \
+    elif [ -n "${PADDLE_EXTRA_INDEX_URL}" ]; then \
+        pip install --no-cache-dir --extra-index-url "${PADDLE_EXTRA_INDEX_URL}" \
+            pillow numpy paddlex==3.8.0 tokenizers==0.23.3 "${PADDLEPADDLE_PACKAGE}" "${PADDLEOCR_PACKAGE}"; \
+    else \
+        pip install --no-cache-dir \
+            pillow numpy paddlex==3.8.0 tokenizers==0.23.3 "${PADDLEPADDLE_PACKAGE}" "${PADDLEOCR_PACKAGE}"; \
+    fi
+
+RUN groupadd --gid 10001 paddle && \
+    useradd --uid 10001 --gid 10001 --home-dir /models --create-home --shell /usr/sbin/nologin paddle && \
+    mkdir -p /models/paddlex /models/huggingface && \
+    chown -R paddle:paddle /app /models
+
+COPY --chown=paddle:paddle paddle_doclayout_server.py /app/paddle_doclayout_server.py
+
+ENV PADDLE_PDX_CACHE_HOME=/models/paddlex \
+    HF_HOME=/models/huggingface \
+    HOME=/models \
+    PADDLE_DOCLAYOUT_MODEL=PP-DocLayoutV4 \
+    PADDLE_DOCLAYOUT_DEVICE=cpu \
+    PADDLE_DOCLAYOUT_CPU_THREADS=1 \
+    OMP_NUM_THREADS=1 \
+    CPU_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    PADDLE_DOCLAYOUT_HOST=0.0.0.0 \
+    PADDLE_DOCLAYOUT_PORT_INTERNAL=8011 \
+    PYTHONUNBUFFERED=1
+
+USER paddle
+EXPOSE 8011
+
+CMD ["python", "/app/paddle_doclayout_server.py"]
