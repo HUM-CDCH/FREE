@@ -3,12 +3,13 @@
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from kei_exp import files as kei_files
-from kei_exp.kie.extract import desktop_tesseract, scan_mark
+from kei_exp.kie.extract import desktop_tesseract, scan_mark, value_mark
 
 
 @pytest.mark.parametrize("flag_val", ["1", "true", "TRUE", "yes", "Yes"])
@@ -88,3 +89,29 @@ def test_scan_mark_desktop_opt_in_preserved_and_isolated_from_service(monkeypatc
     monkeypatch.setenv("FREE_SCAN_MARKS", "1")
     assert scan_mark.available() is False
     assert scan_mark.read(np.full((40, 80), 255, dtype=np.uint8)) is None
+
+
+def test_service_scan_budget_starts_before_collecting_links(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FREE_DESKTOP", raising=False)
+    monkeypatch.delenv("FREE_SCAN_MARKS", raising=False)
+    monkeypatch.setattr(scan_mark, "_service_available", lambda: True)
+    events = []
+
+    def start():
+        events.append("budget")
+        return 0.0
+
+    def links():
+        events.append("links")
+        yield from ()
+
+    monkeypatch.setattr(value_mark, "time", SimpleNamespace(monotonic=start))
+    pdf = tmp_path / "input.pdf"
+    value_mark.place_links(links(), [], pdf)
+    assert events == ["budget", "links"]
+
+    events.clear()
+    monkeypatch.setenv("FREE_SCAN_MARKS", "off")
+    value_mark.place_links(links(), [], pdf)
+    value_mark.place_links(links(), [], pdf, desktop_deadline=60.0)
+    assert events == ["links", "links"]

@@ -178,7 +178,7 @@ def on_ink(image: np.ndarray, box: Box, *, token: bool) -> bool | None:
     columns hold ink, and UPRIGHT of the ink within half its height above and below lies inside it (a box half a line
     off fails). A whole `token` also needs a word gap at each side edge, which a box on another line's words lacks; a
     value need not, since it is not always a whole token."""
-    x0, y0, x1, y1 = (int(round(value * SCALE)) for value in box)
+    x0, y0, x1, y1 = (round(value * SCALE) for value in box)
     height = y1 - y0
     if height < MIN_PX or x1 <= x0 or (token and x1 - x0 < 2 * height) or y0 < 0 or x0 < 0 \
             or y1 > image.shape[0] or x1 > image.shape[1]:
@@ -204,7 +204,7 @@ def registration(characters: Sequence[tuple[str, Box]], image: np.ndarray, passa
         under = _under(characters, passage.boxes_pt or (passage.bbox_pt,))
         seg, hay = folded(passage.text), folded(char for char, _ in under)
         boxes = [box for _, box in under]
-        for token in re.finditer(r"\S{%d,}" % TOKEN_CHARS, passage.text):
+        for token in re.finditer(rf"\S{{{TOKEN_CHARS},}}", passage.text):
             found = _match(*seg, *hay, boxes, token.start(), token.end())
             if not isinstance(found, str) and len(found) == 1:
                 placed += found
@@ -355,6 +355,11 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
     placed from the page image), and every refusal by its reason: the page image's, as `scan: ...`, where it was
     read."""
     from kei_exp.kie.extract import scan_mark  # it builds on this module
+    # The service budget covers the whole placement call, including gathering links.
+    # Desktop shares a deadline across its round and only probes the reader for eligible crops.
+    deadline = None
+    if pdf is not None and desktop_deadline is None and scan_mark.available():
+        deadline = time.monotonic() + SCAN_SECONDS
     passages = list(passages)
     by_id = {passage.id: passage for passage in passages}
     todo_links: list[tuple[dict, list[list[_Part]]]] = []
@@ -365,14 +370,10 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
             for occ in occurrences:
                 for part in occ:
                     pages.setdefault(part.page, []).append(part)
-    deadline = None
-    if pdf is not None and any(part.ocr and not part.is_cell and len(part.anchors) == 1
-                               for group in pages.values() for part in group):
-        if desktop_deadline is not None:
-            if scan_mark.available(desktop=True):
-                deadline = desktop_deadline
-        elif scan_mark.available():
-            deadline = time.monotonic() + SCAN_SECONDS
+    if pdf is not None and desktop_deadline is not None and any(
+        part.ocr and not part.is_cell and len(part.anchors) == 1 for group in pages.values() for part in group
+    ) and scan_mark.available(desktop=True):
+        deadline = desktop_deadline
     counts = Counter(spans=len(todo_links), placed=0)
     document, length = None, 0
     try:
@@ -381,7 +382,7 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
                 with pdfium_lock:
                     document = pdfium.PdfDocument(str(pdf))
                     length = len(document)
-            except Exception:  # a missing or unreadable PDF: no boxes, never a failed extraction
+            except Exception:  # noqa: BLE001 - PDF errors must leave the extracted values intact
                 document = None
         for number in sorted(pages):
             todo = pages[number]
@@ -390,7 +391,7 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
                     raise ValueError(number)
                 with pdfium_lock:
                     read = page_characters(document, number, render=any(part.ocr for part in todo))
-            except Exception:
+            except Exception:  # noqa: BLE001 - isolate rendering errors to this page
                 for part in todo:
                     part.reason = "pdf unreadable"
                 continue
@@ -419,7 +420,7 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
                         and not part.is_cell:
                     try:
                         boxes = scan.place(part.text, part.spans, part.anchors[0])
-                    except Exception:  # as an unreadable PDF: no boxes, never a failed extraction
+                    except Exception:  # noqa: BLE001 - a failed crop keeps the original block mark
                         boxes = "error"
                     if not isinstance(boxes, str) and not _inside(boxes, part.anchors):
                         boxes = "outside anchor"
