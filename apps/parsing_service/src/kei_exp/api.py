@@ -87,6 +87,8 @@ def list_extraction_models() -> dict:
         elif record.adapter == "claude-code":
             reachable = claude_reachable
             repo = record.repo if reachable else None
+        elif record.adapter == "openai-compatible":
+            reachable, repo = loaded_model(record.url, expected=record.repo)
         else:
             reachable, repo = loaded_model(record.url)
         models.append({"key": key, "repo": record.repo, "roles": [role for role in ROLES if role in record.roles],

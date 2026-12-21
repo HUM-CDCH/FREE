@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from kei_exp.kie.extract.assembly import (ARTICLE_VERSION, GroundingResult, artifact, document_values, field_batches, ground_records,
-                                          grounding_accounting, link_json)
+                                          grounding_accounting, link_json, merge_projection)
 from kei_exp.kie.extract.calls import TRUNCATED_REPLY, Call
 from kei_exp.kie.extract.contexts import (GROUPING_VERSION, Context, assemble_document, halves, localize_node_contexts,
                                           partition, sharing, value_disagreements)
@@ -129,10 +129,10 @@ def _read_in(found, groups):
         for alternative in entry["alternatives"]]} for entry in found]
 
 
-def _combine_fields(readings):
+def _combine_fields(readings, schema=None):
     """Retain a single root and one ordered source partition even if only one field group needed halves."""
     from kei_exp.kie.extract.token_lineage import Reading
-    if len(readings) == 1:
+    if len(readings) == 1 and schema is None:
         return readings[0][1]
     parts = [part for _, part in readings]
     # Keep finest units while never dropping a coarser unit unless its entire primary passage set
@@ -163,7 +163,7 @@ def _combine_fields(readings):
     fields, sources, origins = {}, {}, []
     for part in parts:
         row = part.slices[0][1]
-        fields.update(row)
+        merge_projection(fields, row)
         if isinstance(row, Reading):
             sources.update(row.sources)
         positions = [
@@ -179,6 +179,9 @@ def _combine_fields(readings):
             ]
             origins.append({**origin, "sources": locations})
     lineage = any(isinstance(part.slices[0][1], Reading) for part in parts)
+    if schema is not None:
+        # A failed or null projection can leave a populated ancestor missing some children.
+        fields = conform(fields, [node for node in schema.record_nodes if node.name in fields])
     root = Reading(fields, sources) if lineage else fields
     return Records(parts[0].identities, [(parts[0].slices[0][0], root)],
                    [c for part in parts for c in part.calls], [i for part in parts for i in part.issues],
@@ -204,7 +207,8 @@ def _record_projection(passages, schema, windows, method):
 
 def _record_batches(evidence, schema, windows, counter, method, contexts=None):
     """Preserve the accepted projection. Shrink the schema when shrinking the source cannot make a request fit."""
-    if not method.document_overflow or len(schema.record_nodes) < 2:
+    split_objects = method.object_batches == "split"
+    if not method.document_overflow or (len(schema.record_nodes) < 2 and not split_objects):
         return [(schema, windows)]
     from kei_exp.kie.extract.premise_windows import PremiseWindows
     from kei_exp.kie.extract.source_batch import ArchiveWindows, archive_fields
@@ -226,6 +230,12 @@ def _record_batches(evidence, schema, windows, counter, method, contexts=None):
 
     def fits(passages, group, bounded=True):
         count = counter.request_tokens(*_record_projection(passages, group, view(group), method))
+        if split_objects:
+            # When both dimensions overflow, give each half of the usable input. For an actual
+            # batch, extract_record can spend everything left after the minimum reply reserve.
+            capacity = counter.context_tokens - REPLY_TOKENS
+            sizing = contexts is None and (not passages or group is empty)
+            return count <= (capacity // 2 if sizing else capacity)
         return count + (max(REPLY_TOKENS, count) if bounded else REPLY_TOKENS) <= counter.context_tokens
 
     full = method.context == "full"
@@ -241,7 +251,7 @@ def _record_batches(evidence, schema, windows, counter, method, contexts=None):
     def all_fit(group):
         return all(fits(passages, group, not full) for passages in targets)
 
-    return [(g, view(g)) for g, _ in field_batches(schema, schema.record_nodes, all_fit)]
+    return [(g, view(g)) for g, _ in field_batches(schema, schema.record_nodes, all_fit, split_objects=split_objects)]
 
 
 def _recall_partition(evidence: Evidence, schema: Schema, method: ArticleOptions, counter: dict, windows,
@@ -653,6 +663,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         # The claim AND its attribution context must still be what the model verified.
         return early.links if first is not None and early_scalars(root) == first[0] else []
 
+    projections = schema if method.object_batches and len(batches) > 1 else None
     readings = []
     deadline_stopped = any(issue.code == "deadline_partial" for issue in issues)
     if all_source_masked:
@@ -690,10 +701,10 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                 raise NeedsCall()
             if not readings:
                 raise RootUnanswered("article_root_unanswered: cooperative deadline reached before any record call completed")
-            extracted = _combine_fields(readings)
+            extracted = _combine_fields(readings, projections)
         except (NeedsCall, Boundary):
             if durable and any(call.ok for _, part in readings for call in part.calls):
-                done = _combine_fields(readings)
+                done = _combine_fields(readings, projections)
                 retain(done.slices[0][1], done.disagreements, done.item_segments)
             if latest is not None:
                 early = GroundingResult()
@@ -1274,9 +1285,11 @@ def source_contexts(passages: Sequence[Passage], schema: Schema, method: Article
                     structural_boundaries: bool = False) -> list[Context]:
     def fits_batch(group, batch, view):
         counted = counter.request_tokens(*_record_projection(group, batch, view, method))
-        return counted + max(REPLY_TOKENS, counted) <= counter.context_tokens
+        reserve = REPLY_TOKENS if split else max(REPLY_TOKENS, counted)
+        return counted + reserve <= counter.context_tokens
 
     readers = batches or [(schema, windows)]
+    split = method.object_batches == "split" and len(readers) > 1
     if len(readers) > 1:
         # An indivisible oversized field cannot force every sibling to read one passage at a time.
         readers = [(s, w) for s, w in readers if fits_batch((), s, w)]

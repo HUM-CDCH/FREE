@@ -1,0 +1,13 @@
+# Deployment-owned Chat Completions endpoint. Keep its credentials at the gateway.
+x-compatible-environment: &compatible-environment
+  KEI_EXTRACT_PROVIDER: openai-compatible
+  KEI_EXTRACT_URL: "${KEI_EXTRACT_URL:?Set KEI_EXTRACT_URL to the full Chat Completions URL}"
+  KEI_EXTRACT_MODEL: "${KEI_EXTRACT_MODEL:?Set KEI_EXTRACT_MODEL to a served model ID}"
+  KEI_EXTRACT_CONTEXT_TOKENS: "${KEI_EXTRACT_CONTEXT_TOKENS:?Set KEI_EXTRACT_CONTEXT_TOKENS to the model context limit}"
+
+services:
+  parsing_service:
+    environment: *compatible-environment
+
+  parsing_worker:
+    environment: *compatible-environment

@@ -6,7 +6,7 @@ from kei_exp.kie.extract.method import REFERENCE
 
 
 def test_catalog_defaults_to_unified_and_records_it():
-    assert Options().dumped()["unified"] == {"defaults": 12, "entry_version": 13}
+    assert Options().dumped()["unified"] == {"defaults": 12, "entry_version": 13, "document_links": "lexical"}
     old = Options(unified={"defaults": 12})
     assert old.dumped()["unified"] == {"defaults": 12}
     assert "entry_version" not in old.model_dump()["unified"]  # existing durable configuration bytes
@@ -17,6 +17,7 @@ def test_catalog_defaults_to_unified_and_records_it():
 
 def test_dumped_article_options_are_exactly_the_recorded_ones():
     assert REFERENCE.row_blocks == "auto"
+    assert REFERENCE.object_batches == "split"
     assert Options(strategy="article").dumped() == {
         "strategy": "article", "models": None,
         "article": REFERENCE.model_dump()}
@@ -35,6 +36,7 @@ def test_dumped_article_options_are_exactly_the_recorded_ones():
     for old_article in (historical_v2, historical_v1):
         dumped = Options(strategy="article", article=old_article).dumped()["article"]
         assert "row_blocks" not in dumped
+        assert "object_batches" not in dumped
 
 
 @pytest.mark.parametrize("retired", [{"discovery_chars": 1000}, {"record_chars": 1000},

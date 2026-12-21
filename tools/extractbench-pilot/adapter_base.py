@@ -134,6 +134,25 @@ def normalized(box, size):
         return (x / width, y / height, w / width, h / height)
 
 
+def citation_target(path, record_count, collection, meta_public_map, document_values, data):
+    """Resolve the producer's path before adding collection indices. Document links own no record."""
+    if len(path) == 2 and path[0] == "document_values" and isinstance(path[1], str):
+        public = meta_public_map.get(path[1])
+        if not public or not document_values or path[1] not in document_values or not isinstance(data, dict):
+            return None
+        # A separate header reading may have replaced this field in the projection.
+        original, projected = document_values[path[1]], data.get(public)
+        if original != projected or isinstance(original, bool) != isinstance(projected, bool):
+            return None
+        return None, [public]
+    if len(path) < 3 or path[0] != "records" or type(path[1]) is not int:
+        return None
+    index = path[1]
+    if not (0 <= index < record_count) or (not collection and index):
+        return None
+    return index, list(path[2:])
+
+
 def project(collection: str | None, result: dict, sizes: dict[int, tuple[float, float]]) -> dict:
     records = result["records"]
     schema_nodes = (result.get("schema") or {}).get("schemaNodes") or []
@@ -161,19 +180,17 @@ def project(collection: str | None, result: dict, sizes: dict[int, tuple[float, 
 
     for link in result.get("evidence", []):
         path = link.get("path", [])
-        if len(path) < 3 or path[0] != "records" or type(path[1]) is not int:
-            continue
         if (
             link.get("kind") == "proposal"
             or link.get("reason") == "value_not_in_quote"
             or link.get("support") == "proposal"
         ):
             continue
-        index = path[1]
-        if not (0 <= index < len(records)) or (not collection and index):
+        target = citation_target(path, len(records), collection, meta_public_map, raw_doc_values, data)
+        if target is None:
             continue
-        parts = list(path[2:])
-        if collection:
+        index, parts = target
+        if collection and index is not None:
             if parts and parts[0] in internal_meta_names:
                 parts = [meta_public_map[parts[0]], *parts[1:]]
             elif parts and (parts[0] in records[index] or parts[0] not in shared):

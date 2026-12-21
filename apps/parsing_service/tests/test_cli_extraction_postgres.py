@@ -1,4 +1,4 @@
-"""The forward migrations keep each CLI provider's policy and exact saved source behind the restricted role."""
+"""The forward migrations enforce each conservative budget policy and exact source behind the restricted role."""
 from uuid import uuid4
 
 import psycopg
@@ -14,13 +14,23 @@ pytestmark = pytest.mark.postgres
 
 
 @pytest.mark.parametrize("adapter,url,other", [("codex-cli", "codex://local", "claude:utf8-budget-v1"),
-                                               ("claude-code", "claude://local", "codex:utf8-budget-v1")])
-def test_cli_provider_capture_policy_and_immutable_input(database, coordination_database, adapter, url, other):
+                                               ("claude-code", "claude://local", "codex:utf8-budget-v1"),
+                                               ("openai-compatible", "https://gateway.test/v1/chat/completions",
+                                                "codex:utf8-budget-v1")])
+def test_provider_capture_policy_and_immutable_input(database, coordination_database, adapter, url, other):
     extraction, project, selection, attempt, revision, source_revision = [str(uuid4()) for _ in range(6)]
     provider = {"key": "instruct", "adapterVersion": 1, "adapter": adapter, "model": "test-model",
                 "url": url, "timeout": 10, "maxTokens": 8192}
+    compatible = adapter == "openai-compatible"
+    if compatible:
+        provider["contextTokens"] = 32768
     with psycopg.connect(database, autocommit=True) as owner:
         assert owner.execute('SELECT extraction_runtime.valid_provider(%s)', [Jsonb(provider)]).fetchone()[0]
+        if compatible:
+            for overrides in ({"contextTokens": "32768"}, {"contextTokens": 1024}, {"adapter": "instruct"},
+                              {"url": url + "?query=test"}, {"headers": {}}):
+                assert not owner.execute('SELECT extraction_runtime.valid_provider(%s)',
+                                         [Jsonb({**provider, **overrides})]).fetchone()[0]
         for unauthorized in ('http://unauthorized.test', 'codex://local' if url != 'codex://local' else 'claude://local'):
             assert not owner.execute('SELECT extraction_runtime.valid_provider(%s)',
                 [Jsonb({**provider, 'url': unauthorized})]).fetchone()[0]
@@ -60,10 +70,21 @@ def test_cli_provider_capture_policy_and_immutable_input(database, coordination_
             request = saved['request']
             assert request['provider'] == provider
             assert request['tokenizer']['input_counting'] == 'upper_bound'
-            assert request['body']['httpRequest']['user'] == 'Name: Local.'
-            assert request['body']['httpRequest']['schema'] == schema
             # Replaying a saved request stays idempotent; editing its source is refused by the database fence.
             assert lease.call('finalize_input', capture, request)['digest'] == saved['digest']
+            if compatible:
+                body = request["body"]["httpRequest"]
+                assert body["messages"][1]["content"] == "Name: Local."
+                assert request["tokenizer"]["source"] == "openai-compatible:utf8-budget-v1"
+                for key, overrides in (("tokenizer", {"source": other}), ("tokenizer", {"input_counting": "exact"}),
+                                       ("budget", {"context": 32769}), ("budget", {"counted": 1024}),
+                                       ("body", {"user": "Different source"}),
+                                       ("body", {"httpRequest": {**body, "chat_template_kwargs": {}}})):
+                    with pytest.raises(psycopg.errors.InvalidParameterValue):
+                        lease.call("finalize_input", capture, {**request, key: {**request[key], **overrides}})
+                return
+            assert request['body']['httpRequest']['user'] == 'Name: Local.'
+            assert request['body']['httpRequest']['schema'] == schema
             # Neither CLI accepts the other's budget policy.
             mixed = {**request, 'tokenizer': {**request['tokenizer'], 'source': other},
                      'body': {**request['body'], 'httpRequest': {**request['body']['httpRequest'], 'policy': other}}}

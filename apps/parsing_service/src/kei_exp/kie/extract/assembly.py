@@ -29,7 +29,7 @@ from kei_exp.kie.extract.method import ArticleOptions, stop_requested
 from kei_exp.kie.extract.routing import OVERFLOW_VERSION, verify_routed
 from kei_exp.kie.extract.spans import VERSION as SPAN_GROUNDING_VERSION
 from kei_exp.kie.extract.rendering import RENDERING_VERSION, SPATIAL_RENDERING_VERSION, spatial_source, structured_source
-from kei_exp.kie.extract.schema import Schema, describe, evidence_policy
+from kei_exp.kie.extract.schema import Schema, conform, describe, evidence_policy
 from kei_exp.kie.extract.stages import (
     DOCUMENT_REPLY_TOKENS,
     EXPANDED_REPLY_CAP,
@@ -122,16 +122,36 @@ def fingerprint(result: dict, request, model: dict) -> str:
     })).hexdigest()
 
 
-def field_batches(schema, nodes, fits):
-    """Split only between top-level fields. The caller handles an indivisible oversized field."""
+def field_batches(schema, nodes, fits, *, split_objects=False):
+    """Keep ancestors on each projection. Arrays have no cross-call item identity and stay whole."""
     if fits(schema):
         yield schema, True
-    elif len(nodes) > 1:
-        middle = len(nodes) // 2
-        for fields in (nodes[:middle], nodes[middle:]):
-            yield from field_batches(schema.model_copy(update={"nodes": fields}), fields, fits)
-    else:
+        return
+    fields = nodes
+    parents = []
+    while split_objects and len(fields) == 1 and fields[0].type == "object" and fields[0].children:
+        parents.append(fields[0])
+        fields = fields[0].children
+    if len(fields) < 2:
         yield schema, False
+        return
+    middle = len(fields) // 2
+    for subset in (fields[:middle], fields[middle:]):
+        for parent in reversed(parents):
+            subset = [parent.model_copy(update={"children": subset})]
+        yield from field_batches(schema.model_copy(update={"nodes": subset}), subset, fits,
+                                 split_objects=split_objects)
+
+
+def merge_projection(target, projection):
+    """Join disjoint schema projections. A null ancestor from one part cannot erase its siblings."""
+    for name, value in projection.items():
+        if isinstance(value, dict):
+            if target.get(name) is None:
+                target[name] = {}
+            merge_projection(target[name], value)
+        elif value is not None or name not in target:
+            target[name] = value
 
 
 def _document_batches(evidence, contexts, schema, counter, method):
@@ -181,7 +201,8 @@ def _document_batches(evidence, contexts, schema, counter, method):
         def all_fit(group):
             return all(fits(context.passages, group) for context in readable)
 
-        for group, ready in field_batches(schema, schema.document_nodes, all_fit):
+        for group, ready in field_batches(schema, schema.document_nodes, all_fit,
+                                          split_objects=method.object_batches == "split"):
             if ready:
                 yield group, readable, []
                 continue
@@ -226,33 +247,60 @@ def document_values(evidence: Evidence, contexts: Sequence[Context], schema: Sch
     spatial_forms = bool(method and method.form_layout == "spatial")
     expand_reply = bool(method and method.reply_budget == "context")
     deadline_stopped = False
+    # A document field is a single durable value. Publish its accumulated projections together
+    # and mark it complete only after every part has answered.
+    remaining = {}
+    if method and method.object_batches == "split" and any(n.type == "object" for n in schema.document_nodes):
+        batches = list(batches)
+        for group, _, _ in batches:
+            for node in group.document_nodes:
+                remaining[node.name] = remaining.get(node.name, 0) + 1
+    split = {node.name: node for node in schema.document_nodes if remaining.get(node.name, 0) > 1}
+    incomplete = set()
     for group, windows, refused in batches:
+        names = [node.name for node in group.document_nodes]
+        fragment = split.get(names[0]) if len(names) == 1 else None
+        if fragment:
+            remaining[fragment.name] -= 1
         if (count > 0 or carried) and stop_requested(should_stop):
             deadline_stopped = True
-            values.update(dict.fromkeys(node.name for node in group.document_nodes))
+            merge_projection(values, dict.fromkeys(names))
             continue
         count += 1
         window_count += len(windows)
         calls.extend(refused)
         issues.extend(Issue("call_failed", call.error) for call in refused)
         if not windows:
-            values.update(dict.fromkeys(node.name for node in group.document_nodes))
+            incomplete.update(names)
+            merge_projection(values, dict.fromkeys(names))
             continue
+
+        def save_fragment(part, *, complete, conflicts, prior_conflicts=conflicts):
+            combined = {}
+            merge_projection(combined, {fragment.name: values.get(fragment.name)})
+            merge_projection(combined, part)
+            done = complete and not remaining[fragment.name] and fragment.name not in incomplete
+            saved_document(chat, conform(combined, [fragment]), complete=done,
+                           conflicts=[c for c in prior_conflicts if c["path"][0] == fragment.name] + conflicts)
+
         try:
             from kei_exp.kie.extract.scheduler import active_scheduler
             fields, disputes, attempts, problems = _read_document_fields(evidence, windows, group, chat, counter,
                 structured=structured if method is None else method.rendering == "structured",
                 partial=bool(unread or refused), spatial_forms=spatial_forms, expand_reply=expand_reply,
                 parallel=chunks > 1 or active_scheduler(chat) is not None,
-                should_stop=should_stop)
+                should_stop=should_stop, save_fragment=save_fragment if fragment else None)
         except NeedsCall:
             waiting = True
+            incomplete.update(names)
             continue
-        if (completed_fields is not None and not unread and not refused and not withheld_nonblank
-                and attempts and all(call.ok or call.recovered for call in attempts)
-                and not any(p.code == "deadline_partial" for p in problems)):
-            completed_fields.update(node.id for node in group.document_nodes)
-        values.update(fields)
+        if (unread or refused or withheld_nonblank or not attempts or not all(call.ok or call.recovered for call in attempts)
+                or any(p.code == "deadline_partial" for p in problems)):
+            incomplete.update(names)
+        if completed_fields is not None:
+            completed_fields.update(node.id for node in group.document_nodes
+                                    if (not fragment or not remaining[node.name]) and node.name not in incomplete)
+        merge_projection(values, fields)
         if isinstance(fields, Reading):
             sources.update(fields.sources)
         conflicts.extend(disputes)
@@ -265,13 +313,15 @@ def document_values(evidence: Evidence, contexts: Sequence[Context], schema: Sch
     if count > 1 or window_count != len(contexts):
         issues.append(Issue("document_fields_partitioned",
                             f"Read document fields in {count} schema batches over {window_count} source windows."))
+    if split:
+        values.update(conform(values, list(split.values())))
     return Reading(values, sources) if sources else values, conflicts, calls, issues
 
 
 def _read_document_fields(evidence, contexts, schema, chat, counter, *, structured, partial,
                           spatial_forms: bool = False, expand_reply: bool = False,
                           parallel: bool = False,
-                          should_stop: Callable[[], bool] | None = None):
+                          should_stop: Callable[[], bool] | None = None, save_fragment=None):
     """The document-level fields read in each context and reconciled across them, the conflicts, calls and issues.
 
     Several contexts' answers are assembled by `contexts.assemble_document`, as Article's root is: every list
@@ -336,7 +386,9 @@ def _read_document_fields(evidence, contexts, schema, chat, counter, *, structur
                 and not boundary_hit
                 and all(call.ok or call.recovered for call in calls)
             )
-            if conflicts:
+            if save_fragment:
+                save_fragment(document, complete=complete, conflicts=conflicts)
+            elif conflicts:
                 saved_document(chat, document, complete=complete, conflicts=conflicts)
             else:
                 saved_document(chat, document, complete=complete)

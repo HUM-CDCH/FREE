@@ -2416,7 +2416,7 @@ describe('reopened Source Document workspace', () => {
       // run records explicitly.
       method: {
         models: null,
-        settings: strategy === 'ARTICLE' ? { article: REFERENCE_ARTICLE } : { unified: { defaults: 12, entry_version: 13 } },
+        settings: strategy === 'ARTICLE' ? { article: REFERENCE_ARTICLE } : { unified: { defaults: 12, entry_version: 13, document_links: 'lexical' } },
       },
     })
 

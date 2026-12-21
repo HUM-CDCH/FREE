@@ -24,7 +24,9 @@ inherited pipes. There is no HTTP listener for project data. The local writer us
 The desktop uses the same Article and Unified Catalog readers, schema and
 durable value contracts as the web service. New Desktop Article extractions use
 `source_spans` with `document_overflow: "batches"`, `batches_version: 2` and
-`row_blocks: "auto"`. Resume and edits that keep the reader preserve the original
+`row_blocks: "auto"` and `object_batches: "split"`.
+New Desktop Catalog extractions also pin `document_links: "lexical"`.
+Resume and edits that keep the reader preserve the original
 pins, including selections that omit `row_blocks` or both `row_blocks` and
 `batches_version`. Article selections with replay keys v3 and HTTP destinations
 for both roles can issue two independent calls at a time. Earlier keys and CLI
@@ -262,8 +264,13 @@ FREE's normative product and safety contract is:
    valid ISO or full-month spelling in the verified passage or cell (primary in `location.spans` and any repeated
    spellings in `location.alternatives`) and preserves its raw text and offsets.
    Unsupported dates remain ungrounded. Selections with `document_overflow: "batches"` split oversized
-   document-metadata and record schemas separately at top-level field boundaries; new admissions pin
-   `document_overflow: "batches"` and, on `source_spans`, `batches_version: 2` and `row_blocks: "auto"`.
+   document-metadata and record schemas separately at top-level field boundaries. New admissions pin
+   `document_overflow: "batches"` and `object_batches: "split"`. The latter recursively divides an
+   oversized object between children and rejoins them at the original paths. An array stays intact.
+   The `source_spans` reader also pins `batches_version: 2` and `row_blocks: "auto"`.
+   When both the schema and source require partitioning, object splitting targets half the input
+   budget for field descriptions. Each group reads all source windows with at least 4,096 tokens
+   reserved for the reply. Ordinary strings retain semantic verification. Existing selections keep their pins.
    A route without `source_batch` support clears `reading` and `row_blocks` together, keeping the
    batch version. For an otherwise eligible Article with derived record fields, the service keeps
    both pins so it can abstain when the route cannot verify those fields. Historical selections
@@ -322,7 +329,11 @@ FREE's normative product and safety contract is:
    then FREE computes the exact result. Unavailable premises leave the value
    absent. Previously admitted Article methods retain their original reader, prompts, and pointer semantics. Null Article
    settings and retired Article keys are refused. Unified Catalog accepts only
-   defaults 12, with no verification switch (Pro mode is retired). New Catalog admissions pin entry version 13,
+   defaults 12, with no verification switch (Pro mode is retired). New Catalog admissions pin
+   `document_links: "lexical"`. A settled, quoted top-level document scalar printed in the located
+   quote can carry Evidence once at document scope after all document windows succeed. Other document
+   fields remain unverified. Historical selections without the pin retain their original behavior.
+   New Catalog admissions pin entry version 13,
    keeping version 12's quoted reader and cross-page aligned table-row continuation while excluding repeated
    top/bottom-margin `SectionHeader` running banners after their first observed page (classified on the original
    unmasked canonical passages before historical filtering, when corroborated by parser-labelled page furniture or
@@ -499,6 +510,11 @@ after inference, its versioned conservative byte-budget policy is explicitly rec
 preflight tokenization. Returned input and output usage must fit the saved reservations before values are accepted;
 the output reserve is verified after inference, not a provider-enforced generation cap. vLLM keeps exact preflight
 counts and the existing mismatch refusal.
+
+An operator can select `openai-compatible` for both roles with a deployment-owned Chat Completions
+endpoint and an explicit context size. Its versioned UTF-8 budget includes both messages, the response
+schema and a framing allowance. Reported usage must fit both reservations. The endpoint and context
+are pinned to the selection. Authentication belongs at the gateway. No researcher keys enter the worker.
 
 A deployment may instead select Claude Code ([ADR 0025](adr/0025-deployment-owned-claude-code-extraction.md)) on the
 same terms, with its operator token and its own versioned budget policy. Each call runs in an isolated, empty home

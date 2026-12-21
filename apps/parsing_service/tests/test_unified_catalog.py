@@ -153,9 +153,9 @@ def extract(source: Evidence, model=None, *, schema=SCHEMA, counter=None, run_di
 
 
 def assert_links_resolve(result: dict) -> None:
-    """Every evidence link names a populated value of the records, at exactly its path."""
+    """Every link names a populated record or document value at exactly its path."""
     for link in result["evidence"]:
-        value = {"records": result["records"]}
+        value = {key: result[key] for key in ("records", "document_values") if key in result}
         for step in link["path"]:
             value = value[step] if isinstance(value, dict) or (isinstance(step, int) and step < len(value)) else None
             assert value is not None, link["path"]
@@ -1668,6 +1668,81 @@ def test_complementary_halves_at_a_cut_are_never_joined():
 
 
 # --- document fields -----------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("pins", [
+    {"document_links": "lexical"}, {"entry_version": 12, "document_links": "lexical"},
+    {"entry_version": 13, "document_links": None}, {"entry_version": 13, "document_links": "guess"},
+])
+def test_document_links_require_a_known_policy_and_canonical_metadata_reader(pins):
+    with pytest.raises(ValidationError):
+        request(**pins)
+
+
+def test_lexical_document_evidence_is_pinned_once_across_records_without_an_extra_call():
+    source = evidence("Title: Excavation report.", "1. Hill.", "2. Valley.")
+    previous, old_chat = extract(source, entry_version=13)
+    result, chat = extract(source, entry_version=13, document_links="lexical")
+    assert previous["unverified"] == ["title"] and previous["document"]["status"] == "unverified"
+    assert "document_links" not in previous["execution"]["method"]
+    assert "document_values" not in previous
+    assert result["execution"]["effective"]["document_links"] == "lexical"
+    assert result["execution"]["method"]["document_links"] == "lexical"
+    assert result["fingerprint"] != previous["fingerprint"]
+    assert len(chat.calls) == len(old_chat.calls)
+    assert [row["title"] for row in result["records"]] == ["Excavation report"] * 2
+    assert result["document"]["status"] == "grounded" and not result["unverified"]
+    link, = [link for link in result["evidence"] if link["path"][0] == "document_values"]
+    assert link["path"] == ["document_values", "title"] and "context" not in link
+    assert link["spans"] == [{"segment": "p1_s0", "start": 7, "end": 24}]
+    assert link["raw"] == result["document_values"]["title"] == "Excavation report"
+    assert link["linked_by"] == "lexical" and link["verbatim"]
+
+
+def test_document_links_respect_policies_and_never_promote_nonliteral_or_composite_values():
+    source = evidence("Vorwort Echo. Qty: 1,25.")
+    nodes = [{"id": name, "name": name, "valueSource": "document", **shape} for name, shape in [
+        ("amount", {"type": "number"}), ("title", {"type": "string"}),
+        ("note", {"type": "string", "evidencePolicy": "unverified"}),
+        ("answer", {"type": "string", "evidencePolicy": "derived"}),
+        ("flag", {"type": "boolean"}), ("tags", {"type": "array", "itemType": "string"}),
+    ]]
+    echo = candidate("Echo", "Echo")
+    model = Model(source, document=lambda _: {
+        "amount": candidate(1.25, "Qty: 1,25"), "title": candidate("Absent", "Echo"),
+        "note": echo, "answer": echo, "flag": candidate(True, "Echo"), "tags": [echo],
+    })
+    result, _ = extract(source, model, schema={**SCHEMA, "schemaNodes": nodes},
+                        entry_version=13, document_links="lexical")
+    link, = result["evidence"]
+    assert link["raw"] == "1,25" and link["path"] == ["document_values", "amount"]
+    assert result["document"]["status"] == "partial"
+    assert result["unverified"] == ["title", "note", "answer", "flag", "tags"]
+    assert result["document_values"]["title"] == "Absent"
+
+
+def test_document_links_follow_the_assembled_value_across_windows():
+    def read(last):
+        source = evidence("Title: Echo.", "word " * 700, f"Title: {last}.")
+        result, _ = extract(source, input_tokens=520, output_tokens=64, overlap=0,
+                            entry_version=13, document_links="lexical")
+        assert result["processing"]["document"]["windows"] > 1
+        return result
+
+    agreed = read("Echo")
+    link, = agreed["evidence"]
+    assert link["segment"] == "p1_s0"
+    assert link["alternatives"] == [[{"segment": "p3_s0", "start": 7, "end": 11}]]
+    conflict = read("Other")
+    assert conflict["document_values"]["title"] is None and conflict["document"]["conflicts"]
+    assert not conflict["evidence"] and conflict["unverified"] == ["title"]
+
+
+def test_document_links_never_settle_a_partial_read():
+    source = evidence("Title: Echo.", withheld=(passage("p2_s0", "Unread", status="failed"),))
+    result, _ = extract(source, entry_version=13, document_links="lexical")
+    assert result["document_values"]["title"] == "Echo"
+    assert not result["evidence"] and result["document"]["status"] == "unverified"
+
 
 def test_late_document_fields_are_read_from_their_own_windows_and_stay_unverified():
     source = evidence("Vorwort. " + " ".join(["Einleitung"] * 700), "1. Adorf. Material: Holz.",
@@ -4077,6 +4152,14 @@ def test_r5_01_r5_02_r5_12_cross_mask_table_continuation_nearby_and_banner_class
     )
     assert res_fm["document_values"]["doc_title"] == "Canonical Report"
     assert res_fm["document"]["candidates"] and res_fm["document"]["candidates"][0]["raw"] == "Canonical Report"
+    linked, _ = extract(
+        filtered_fm,
+        lambda s, u, sp: {"doc_title": candidate("Canonical Report", "Canonical Report")},
+        schema=doc_cat_schema, entry_version=13, document_links="lexical",
+    )
+    link, = linked["evidence"]
+    assert not linked["records"] and link["path"] == ["document_values", "doc_title"]
+    assert link["raw"] == "Canonical Report" and link["segment"] == "p2_s0"
 
     # (b) Partially masked "Riverton " from "Riverton 1. dark": document prompt sees unmasked "Riverton 1. dark",
     #     while record extraction sees only filtered "1. dark".

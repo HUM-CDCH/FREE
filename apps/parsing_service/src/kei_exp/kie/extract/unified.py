@@ -26,8 +26,9 @@ A field's evidence policy can also leave its reading as a proposal.
 Merging keeps structure and doubt. Equal observations are one; accepted scalars that disagree go to one counted
 arbitration over the supplied candidates, or stay unresolved. A list item is one item across windows only when two
 windows saw it with the same occurrence, values and support; an unmatched item at a window cut is kept as a partial
-proposal, never joined with another. Document-level fields are read from their own windows over all admitted text and
-stay unverified. Source accounting, processing and evidence are reported apart; recall is not measured.
+proposal, never joined with another. Document-level fields are read from their own windows over all admitted text.
+The lexical document pin links printed scalar metadata after assembly. Earlier selections keep it unverified.
+Source accounting, processing and evidence are reported apart. Recall is not measured.
 """
 from __future__ import annotations
 
@@ -206,6 +207,7 @@ class UnifiedOptions(BaseModel):
     headings: bool | None = None
     entry_version: Literal[10, 11, 12, 13] | None = Field(default=None, exclude_if=lambda value: value is None)
     row_blocks: Literal["auto"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    document_links: Literal["lexical"] | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("entry_version")
     @classmethod
@@ -215,9 +217,14 @@ class UnifiedOptions(BaseModel):
         return version
 
     @model_validator(mode="after")
-    def _reject_explicit_null_row_blocks(self) -> Self:
+    def _validate_pins(self) -> Self:
         if "row_blocks" in self.model_fields_set and self.row_blocks is None:
             raise ValueError("omit row_blocks instead of passing null")
+        if "document_links" in self.model_fields_set:
+            if self.document_links is None:
+                raise ValueError("omit document_links instead of passing null")
+            if self.entry_version != 13:
+                raise ValueError("document_links requires Catalog entry version 13")
         return self
 
     def dumped(self) -> dict:
@@ -321,6 +328,7 @@ def _execution(evidence: Evidence, schema: Schema, options: UnifiedOptions, chat
             | {"candidates": options.setting("candidates")}
             | ({"entry_version": options.entry_version} if options.entry_version else {})
             | ({"row_blocks": options.row_blocks} if options.row_blocks is not None else {})
+            | ({"document_links": options.document_links} if options.document_links else {})
             | {"stages": stages} | ({"headings": False} if native else {})
             | ({"entry_reply": "reserve"} if native or options.output_tokens else {}),
             "models": chat.models,
@@ -360,6 +368,13 @@ def work_order(entries: list[dict], pages: dict[str, int], start_page: int | Non
 
 # --- extraction ----------------------------------------------------------------------------------------------------
 
+def mark_passages(passages: Sequence[Passage], options: UnifiedOptions) -> Sequence[Passage]:
+    """Keep the original OCR call sequence for Catalog entry v9, including its durable replay."""
+    if options.entry_version is not None:
+        return passages
+    return [p for p in passages if not (p.label == "Table" and p.ocr and p.table is None)]
+
+
 def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, counter=None, chunks: int = 1,
             should_stop: Callable[[], bool] | None = None) -> dict:
     """The version 3 artifact for `request` (the validated `run.ExtractRequest`) over `evidence`; the execution,
@@ -394,6 +409,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     from kei_exp.kie.extract.retained import ahead, discovering, plan_execution, plan_records, saved_record
     from kei_exp.kie.extract.value_mark import place_links
     pdf = None if run_dir is None else run_dir / "input.pdf"
+    placement = mark_passages(evidence.passages, options)
     # Durable runs keep it in their plans (`plan_execution`), one stage per distinct record: a resumed round whose
     # record changed (a deploy, a served context) adds a row instead of conflicting with the first.
     plan_execution(chat, f"unified-execution:{execution_sha256[:16]}", execution)
@@ -574,7 +590,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                     # researcher sees them on the source while the other entries are still read.
                     target_record = entry_target_ordinals[number]
                     links = _links(work, number, passages, entry["ranges"])
-                    place_links(links, evidence.passages, pdf)  # as `run.dispatch` places the artifact's
+                    place_links(links, placement, pdf)  # as `run.dispatch` places the artifact's
                     if target_record != number:
                         links = remap_record_links(links, number, target_record)
                     saved_record(chat, work.record, entry["ranges"], record=target_record, primary=entry["ranges"],
@@ -811,7 +827,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
             result["emptyNativeScopes"] = empty_native_scopes
     if document is not None:
         from kei_exp.kie.extract.retained import document_complete, document_conflicts as extract_doc_conflicts, saved_document
-        saved_document(chat, document.values, complete=document_complete(result),
+        saved_document(chat, document.values, complete=document_complete(result), links=result["evidence"],
                        conflicts=extract_doc_conflicts(result))
     return result
 
@@ -2839,7 +2855,7 @@ class _Run:
         return contest
 
     def document(self, evidence: Evidence) -> _Work:
-        """Document-level fields from their own windows over every admitted nonblank range; never verified. The
+        """Document-level fields from their own windows over every admitted nonblank range. The
         windows' answers are assembled by `contexts.assemble_document`: every list occurrence kept, an equal item two
         windows both returned joined once when the source both were shown prints it (`overlap_items_joined`), equal
         items from other windows named (`possible_repeated_items`), a disagreeing scalar null with its conflict."""
@@ -2892,8 +2908,16 @@ class _Run:
                        for code, group in (("possible_repeated_items", repeats), ("overlap_items_joined", joined))
                        for each in group]
         out.values = {**carried,**conform(out.values, nodes)}
+        link_scalars = (self.effective.get("document_links") == "lexical" and not out.failed
+                        and not discovery.units_of(evidence.withheld))
         for found in out.found:
-            if found.kind == "candidate":
+            if found.kind != "candidate":
+                continue
+            # Only a settled scalar can inherit its exact location. Item indices still belong to their windows.
+            if (link_scalars and len(found.path) == 1 and found.support == "literal" and found.spans
+                    and evidence_policy(nodes, found.path) == "quoted" and _holds(out.values, found)):
+                found.kind = "accepted"
+            else:
                 found.kind, found.reason = "proposed", "document_unverified"
         return out
 
@@ -3042,19 +3066,36 @@ def _merged(found: list[_Found], view: BlockText, edges: dict[int, list[Unit]], 
 
 # --- the artifact --------------------------------------------------------------------------------------------------
 
-def _link(found: _Found, number: int, passages: dict, ranges: Sequence[dict] = ()) -> dict:
+def _link(found: _Found, number: int | None, passages: dict, ranges: Sequence[dict] = ()) -> dict:
     """An accepted value's Evidence, `linked_by` who accepted it: `verification`, the independent reading of an
     inherited value; `lexical`, code alone, which located the model's quote and the value in it. `_links` builds a
     kept proposal's quote with it too, as `lexical` and supporting: code located that quote only. Its context is its
     record's identity, from source ownership, not another extracted field: a list item's own located occurrence, else
     `ranges`, its entry's own."""
-    shared = evidence_link(("records", number, *found.path), found.spans, found.alternatives, passages)
+    path = ("records", number, *found.path) if number is not None else ("document_values", *found.path)
+    shared = evidence_link(path, found.spans, found.alternatives, passages)
     if found.selected:
         shared["raw"] = found.value
     item = [{"segment": s, "start": a, "end": b} for s, a, b in found.anchor] if found.anchor else None
     return {**shared, "verbatim": found.support == "literal", "support": found.support,
             "linked_by": "verification" if found.verified else "lexical",
             "item": item, **({"context": [dict(each) for each in item or ranges]} if ranges else {})}
+
+
+def _document_links(work: _Work, evidence: Evidence) -> list[dict]:
+    """Keep a single anchor per document field, with distinct printings across windows in reading order."""
+    linked: dict[tuple, _Found] = {}
+    for leaf in work.found:
+        if leaf.kind != "accepted":
+            continue
+        if leaf.path not in linked:
+            linked[leaf.path] = replace(leaf, alternatives=[])
+        first = linked[leaf.path]
+        for spans in (leaf.spans, *leaf.alternatives):
+            if spans != first.spans and spans not in first.alternatives:
+                first.alternatives.append(spans)
+    passages = {p.id: p for p in evidence.passages}
+    return [_link(leaf, None, passages) for leaf in linked.values()]
 
 
 def _links(work: _Work, number: int, passages: dict, ranges: Sequence[dict]) -> list[dict]:
@@ -3110,7 +3151,7 @@ def _token_rows(work, record, *, document_fields=False):
     for leaf in work.found:
         if kept(leaf) and not document_fields:
             accepted.setdefault(leaf.path, []).append(leaf)
-        elif leaf.kind == "proposed" and (document_fields or leaf.item is None):
+        elif (leaf.kind == "proposed" or (document_fields and _accepted(leaf))) and (document_fields or leaf.item is None):
             proposed.setdefault(leaf.path, []).append(leaf)
     for path, value in scalar_leaves(work.values if document_fields else work.record):
         if work.windows > 1 and (not document_fields or any(type(step) is int for step in path)):
@@ -3219,6 +3260,10 @@ def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: fl
         "evidence": not ungrounded and not any(each.kind == "proposed" for entry in entries for each in entry.found)
         and not any(contest["outcome"] == "unresolved" for entry in entries for contest in entry.contest),
         "recall": "unmeasured"}
+    doc_links = _document_links(document, doc_evidence or evidence) if document else []
+    linked_names = {link["path"][1] for link in doc_links}
+    unverified = [node.name for node in schema.document_nodes if node.name not in linked_names]
+    doc_status = "unverified" if not doc_links else "partial" if unverified else "grounded"
     result = {
         "extraction_version": EXTRACTION_VERSION, "run_id": evidence.run_id, "generation": evidence.generation,
         "digest": evidence.digest, "strategy": "catalog", "model": chat.model, "models": chat.models,
@@ -3229,18 +3274,18 @@ def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: fl
         "discovery": found, "discovery_sha256": digest(found),
         "records": records,
         "evidence": [link for number, entry in enumerate(entries)
-                     for link in _links(entry, number, passages, metas[number]["ranges"])],
+                     for link in _links(entry, number, passages, metas[number]["ranges"])] + doc_links,
         "proposed": [_review(each, number, texts) for number, entry in enumerate(entries) for each in entry.found
                      if each.kind == "proposed"],
         "rejected": [_review(each, number, texts) for number, entry in enumerate(entries) for each in entry.found
                      if each.kind == "rejected"],
         "competitors": [contest for entry in entries for contest in entry.contest],
         "items": [count for entry in entries for count in entry.items],
-        "document": {"status": "unverified", "applicable": document is not None,
+        "document": {"status": doc_status, "applicable": document is not None,
                      "candidates": [_review(each, None, doc_texts) for each in (document.found if document else [])],
                      "conflicts": document.conflicts if document else []},
         "context_omitted": [row for work in (*entries, *([document] if document else [])) for row in work.omitted],
-        "ungrounded": ungrounded, "unverified": [node.name for node in schema.document_nodes],
+        "ungrounded": ungrounded, "unverified": unverified,
         "processing": processing, "completeness": completeness,
         "complete": completeness["boundaries"] and completeness["processing"] and completeness["evidence"],
         "issues": [*artifact_discovery_issues, *(_issue_json(issue) for work in (*entries, *([document] if document else []))
@@ -3251,7 +3296,7 @@ def _artifact(evidence: Evidence, request, chat: Router, started: str, clock: fl
         "tokens": {"input": _total(call.input_tokens for call in calls),
                    "output": _total(call.output_tokens for call in calls)},
     }
-    if not records and (document is not None or schema.filename_nodes):
+    if doc_links or (not records and (document is not None or schema.filename_nodes)):
         filenames = {node.name: evidence.source_name for node in schema.filename_nodes}
         result["document_values"] = {**(document.values if document is not None else {}), **filenames}
     if not native and any(leaf.token_sources for work in [*entries, *([document] if document else [])]

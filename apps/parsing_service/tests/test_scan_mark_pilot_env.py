@@ -178,7 +178,10 @@ def test_value_mark_place_links_allows_coarse_ocr_table_while_refusing_native_an
         bbox_pt=(x0_pt, y0_pt, x1_pt, y1_pt), extent="block", ocr=True, table=None,
     )
     link_ocr = located(coarse_ocr_table, "1250")
-    counts_ocr = place_links([link_ocr], [coarse_ocr_table], pdf)
+    from kei_exp.kie.extract.unified import UnifiedOptions, mark_passages
+    assert not mark_passages([coarse_ocr_table], UnifiedOptions(defaults=12))
+    current = mark_passages([coarse_ocr_table], UnifiedOptions(defaults=12, entry_version=13))
+    counts_ocr = place_links([link_ocr], current, pdf)
     assert counts_ocr == {"spans": 1, "placed": 1, "scan": 1}
     assert len(link_ocr.get("value_boxes_pt") or []) == 1
 

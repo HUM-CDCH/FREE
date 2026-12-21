@@ -5,12 +5,13 @@ grounded entry's candidates). `reasoning` decides over labelled text (where reco
 value, which competing candidate is right). A template extractor such as NuExtract fills fields well but cannot
 express the reasoning calls' replies (enums over thousands of passage labels), so it takes the fields role only.
 
-Generative models use vLLM; GLiFormer has a native encoder service. A deployment may instead use its own Codex or
+Generative models use vLLM or a compatible HTTP server. GLiFormer has a native encoder. A deployment can use its own Codex or
 Claude Code login for both roles. The deployment sets the registry.
 """
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -33,9 +34,10 @@ class ExtractModel:
     key: str
     repo: str                          # the served model id
     url: str                           # chat completions URL, or the native service base URL
-    adapter: Literal["instruct", "nuextract", "gliformer", "codex-cli", "claude-code"]
+    adapter: Literal["instruct", "nuextract", "gliformer", "codex-cli", "claude-code", "openai-compatible"]
     roles: frozenset[Role]
-    timeout: float = llm.EXTRACT_TIMEOUT    # deployment timeout for vLLM clients
+    timeout: float = llm.EXTRACT_TIMEOUT
+    context_tokens: int | None = None  # configured only for the compatible HTTP adapter
 
     def chat(self) -> Chat | GLiFormerFields:
         if self.adapter == "gliformer":
@@ -47,6 +49,9 @@ class ExtractModel:
         if self.adapter == "claude-code":
             from kei_exp.kie.extract.claude_code import ClaudeCodeChat
             return ClaudeCodeChat(model=self.repo, url=self.url)
+        if self.adapter == "openai-compatible":
+            return llm.CompatibleChat(url=self.url, model=self.repo, timeout=self.timeout,
+                                      context_tokens=self.context_tokens)
         kind = OpenAIChat if self.adapter == "instruct" else NuExtractChat
         return kind(url=self.url, model=self.repo, timeout=self.timeout)
 
@@ -54,8 +59,8 @@ class ExtractModel:
 def registry(environ: Mapping[str, str]) -> dict[str, ExtractModel]:
     """The instruction model always; optional fields backends only where the deployment names their server."""
     provider = environ.get("KEI_EXTRACT_PROVIDER", "vllm")
-    if provider not in ("vllm", "codex-cli", "claude-code"):
-        raise ValueError("KEI_EXTRACT_PROVIDER must be vllm, codex-cli or claude-code")
+    if provider not in ("vllm", "openai-compatible", "codex-cli", "claude-code"):
+        raise ValueError("KEI_EXTRACT_PROVIDER must be vllm, openai-compatible, codex-cli or claude-code")
     if provider == "codex-cli":
         model = environ.get("KEI_EXTRACT_MODEL")
         if not model:
@@ -68,6 +73,18 @@ def registry(environ: Mapping[str, str]) -> dict[str, ExtractModel]:
             raise ValueError("Claude Code extraction requires KEI_EXTRACT_MODEL to name a full model ID")
         return {"instruct": ExtractModel("instruct", model, URL, "claude-code", frozenset(ROLES))}
     timeout = float(environ.get("KEI_EXTRACT_TIMEOUT", llm.EXTRACT_TIMEOUT))
+    if provider == "openai-compatible":
+        url = environ.get("KEI_EXTRACT_URL", "")
+        model = environ.get("KEI_EXTRACT_MODEL", "").strip()
+        context = environ.get("KEI_EXTRACT_CONTEXT_TOKENS", "")
+        if not re.fullmatch(r"https?://[^@?#\s]+/chat/completions", url):
+            raise ValueError("openai-compatible requires a credential-free KEI_EXTRACT_URL ending in /chat/completions")
+        if not model or len(model) > 300:
+            raise ValueError("openai-compatible requires KEI_EXTRACT_MODEL")
+        if not re.fullmatch(r"[1-9][0-9]{0,8}", context) or int(context) <= llm.COMPATIBLE_FRAMING:
+            raise ValueError("openai-compatible requires KEI_EXTRACT_CONTEXT_TOKENS above the framing allowance")
+        return {"instruct": ExtractModel("instruct", model, url, "openai-compatible", frozenset(ROLES),
+                                          timeout, int(context))}
     models = {"instruct": ExtractModel("instruct", environ.get("KEI_EXTRACT_MODEL", llm.EXTRACT_MODEL),
                                        environ.get("KEI_EXTRACT_URL", llm.EXTRACT_URL), "instruct",
                                        frozenset(ROLES), timeout)}

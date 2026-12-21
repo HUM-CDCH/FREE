@@ -89,11 +89,13 @@ export function resolvedExtractionMethod(
   if ('unified' in method.settings && 'unified' in previous) {
     if (previous.unified.entry_version) method.settings.unified.entry_version = previous.unified.entry_version
     else delete method.settings.unified.entry_version
+    if (!previous.unified.document_links) delete method.settings.unified.document_links
   }
   if ('article' in method.settings && 'article' in previous) {
     const prior = previous.article
     const next = method.settings.article
     if (!prior.document_overflow) delete next.document_overflow
+    if (!prior.document_overflow || !prior.object_batches) delete next.object_batches
     const sameRegime = prior.context === next.context && Boolean(sourceBatchReading(prior)) === Boolean(sourceBatchReading(next))
     if (sameRegime) {
       if (prior.reading) next.reading = prior.reading

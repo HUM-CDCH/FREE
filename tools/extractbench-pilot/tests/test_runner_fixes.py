@@ -8,7 +8,11 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
+import adapter_base
+import adapter_constraints
+import adapter_routing
 import infer_base
 import infer_pilot
 import prep_pp_structurev3 as pps
@@ -21,6 +25,21 @@ PILOT_DIR = Path(__file__).resolve().parents[1]
 HEX64_A = "a" * 64
 HEX64_B = "b" * 64
 SHA40_A = "5" * 40
+
+
+def test_compatible_pilot_uses_local_count_and_refuses_unpinned_frozen_runs(tmp_path):
+    chat = infer_pilot.Local(compatible_context_tokens=32768, seed=7)
+    payload = chat.request_body(system="S", user="É", schema=None)
+    assert "chat_template_kwargs" not in payload and payload["seed"] == 7
+    counter = infer_pilot.TimedTokenCounter(infer_pilot.tokens.CompatibleCounter(chat))
+    assert counter.upper_bound and counter.context_tokens == 32768
+    assert counter.request_tokens("S", "É") > 1024
+    with pytest.raises(PermissionError, match="original tokenizer"):
+        infer_pilot.run_case(case_id="holdout", doc_dir=tmp_path, dest_dir=tmp_path / "out",
+                             compatible_context_tokens=32768)
+    with pytest.raises(PermissionError, match="original tokenizer"):
+        infer_pilot.run_batch_cases([{"case_id": "holdout", "doc_dir": tmp_path, "dest_dir": tmp_path / "out"}],
+                                     compatible_context_tokens=32768)
 
 
 def _make_blind_doc(doc_dir: Path) -> Path:
@@ -319,6 +338,39 @@ def test_freeze_bindings_and_control_provenance_include_scan_marks_and_files() -
     )
     assert base_binding["scan_marks"] == "on"
     assert startup_binding["scan_marks"] == "on"
+    assert startup_binding["unified_options"] == {
+        **infer_pilot.run.Options(strategy="catalog").dumped()["unified"], "row_blocks": "auto",
+    }
+
+
+@pytest.mark.parametrize("adapter", [adapter_base, adapter_constraints, adapter_routing])
+@pytest.mark.parametrize("with_rows", [False, True])
+def test_document_citations_project_once_with_or_without_rows(adapter, with_rows):
+    name = "__free_meta__title"
+    title_id = str(uuid5(NAMESPACE_URL, json.dumps(("title",))))
+    result = {
+        "records": [{"title": "Row", name: "Header"}] if with_rows else [],
+        "schema": {"schemaNodes": [
+            {"id": title_id, "name": name, "valueSource": "document"},
+            {"id": "row", "name": "title"},
+        ]},
+        "document_values": {name: "Header"},
+        "evidence": [
+            {"path": ["document_values", name], "page": 2, "bbox_pt": [10, 20, 90, 50]},
+            {"path": ["document_values", "title"], "page": 3},
+            {"path": ["records", 0, "title"], "page": 1},
+        ],
+    }
+    sizes = {2: (100, 100)}
+    projected = adapter.project("rows", result, sizes)
+    assert projected["extracted_data"] == {"title": "Header", "rows": [{"title": "Row"}] if with_rows else []}
+    assert projected["field_citations"] == [
+        {"field_path": "title", "page": 2, "bbox": [0.1, 0.2, 0.8, 0.3]},
+        *([{"field_path": "rows[0].title", "page": 1, "bbox": None}] if with_rows else []),
+    ]
+    if adapter is adapter_routing:
+        replaced = adapter.project("rows", result, sizes, metadata_result={"records": [{"title": "Other"}]})
+        assert all(link["field_path"] != "title" for link in replaced["field_citations"])
 
 
 def test_infer_pilot_cli_prep_dir_single_and_batch_with_mixed_scan_marks(

@@ -66,7 +66,7 @@ class Options(BaseModel):
         if self.article is not None and self.strategy != "article":
             raise ValueError("options.article applies to the article strategy only")
         if self.strategy == "catalog" and self.unified is None:
-            self.unified = UnifiedOptions(defaults=DEFAULTS_VERSION, entry_version=DEFAULT_ENTRY_VERSION)
+            self.unified = UnifiedOptions(defaults=DEFAULTS_VERSION, entry_version=DEFAULT_ENTRY_VERSION, document_links="lexical")
         if self.strategy == "article" and self.article is None:
             if "article" in self.model_fields_set:
                 raise ValueError("options.article cannot be null")
@@ -216,8 +216,12 @@ def dispatch(run_dir: Path | None, evidence: Evidence, request: ExtractRequest, 
         return result
     # pdfium's lock is Docling's: imported when linking, never by a module the worker loads before its slot
     from kei_exp.kie.extract.value_mark import place_links
-    counts = place_links(result.get("evidence", []), evidence.passages,
-                         None if run_dir is None else run_dir / "input.pdf")
+    links = result.get("evidence", [])
+    canonical = evidence.canonical_passages if any(link.get("path", [])[:1] == ["document_values"] for link in links) else ()
+    placement = canonical or evidence.passages
+    if request.options.unified is not None:
+        placement = unified.mark_passages(placement, request.options.unified)
+    counts = place_links(links, placement, None if run_dir is None else run_dir / "input.pdf")
     refused = {reason: count for reason, count in sorted(counts.items()) if reason not in ("spans", "placed", "scan")}
     logger.info("value marks: %d links with spans, %d placed (%d from the page image), refused %s", counts["spans"],
                 counts["placed"], counts["scan"], refused)

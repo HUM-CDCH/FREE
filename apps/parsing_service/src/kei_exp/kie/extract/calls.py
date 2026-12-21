@@ -239,6 +239,8 @@ def _complete(chat: Chat, stage: str, record: int | None, system: str, user: str
         if upper_bound:
             if type(reply.input_tokens) is not int or not 0 < reply.input_tokens <= counted:
                 error = f"input usage {reply.input_tokens} exceeds the reserved upper bound {counted}"
+            elif type(reply.output_tokens) is not int or not 0 <= reply.output_tokens <= max_tokens:
+                error = f"output usage {reply.output_tokens} outside the reserved reply budget {max_tokens}"
         elif reply.input_tokens != counted:
             error = f"counted {counted} input tokens but the server reported {reply.input_tokens}"
     return parsed if error is None else None, [*refused, Call(stage, record, reply.input_tokens, reply.output_tokens, reply.seconds,

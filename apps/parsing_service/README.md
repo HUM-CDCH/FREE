@@ -443,16 +443,20 @@ the support judgment is `unavailable` if there are Evidence links and
   points (validating multi-block range integrity and rejecting any ambiguous endpoint anchor independently, including
   overlapping occurrences, before permitting single-block recovery when no endpoint boundary pair exists), batch-body
   and archival selection prompts (`BODY_PROMPT_V2` and `ARCHIVE_V2`, including `PremiseWindows` when archival leaves
-  are present, preserving canonical table-cell selections; ordinary bounded non-archival string reads and premise
-  windows without archival leaves keep their earlier instructions) discourage printed field-name prefixes, streamed
+  are present, preserving canonical table-cell selections) discourage printed field-name prefixes, streamed
   preview recognizes `BODY_PROMPT_V2`, and resolution explicitly recognizes repeated or reprinted entries for the same
   item. Selections without `batches_version` or pinned to `1` keep the earlier single-call behavior, prompts,
   unmasked document-window planning (except on wholly masked canonical sources, which preflight canonical metadata),
   batch eligibility, and pointer semantics (and non-`source_spans` readers under `batches_version: 2` keep their own
   record readers while inheriting v2's independent metadata preflight). Under `document_overflow: "batches"`, Article
-  partitions oversized metadata and record requests separately between top-level fields. Record groups read the same
-  source, reconcile their own readings and contribute to a single root. Their values still require evidence. A failed
-  group leaves an incomplete result and preserves successful groups. An oversized source or single field uses whole
+  partitions oversized metadata and record requests separately between top-level fields. New selections also pin
+  `object_batches: "split"` to divide oversized objects recursively between children, preserving their paths.
+  An array and its item schema stay together. When both schema and source require partitioning,
+  field groups target half of the input budget after reserving 4,096 reply tokens. This leaves space
+  for source passages in every request. Field groups reuse the ordinary record prompt and
+  semantic verification for literal fields.
+  Record groups read the same source, reconcile their own readings and contribute to a single root.
+  Their values still require evidence. A failed group leaves an incomplete result and preserves successful groups. An oversized source or single field uses whole
   passage windows (refusing indivisible oversized passages before capture). Arrays keep their item schema and source
   order.
   Quoted record dates returned as ISO days retain the exact supported spelling and offsets when the selected
@@ -462,7 +466,10 @@ the support judgment is `unavailable` if there are Evidence links and
   in the same windows that read the ordinary fields. Proposal and verification receive only those source blocks.
   A numeric derived field with a declared calculation stores its computed value only when two readers agree on
   the printed operands. See [Calculations and summaries](docs/extraction-experiments.md#calculations-and-summaries-in-article).
-  Article version 23 grounds in one call the remaining claims that fit its input and reply budgets. A claim answers with its
+  Article version 23 grounds in one call the remaining claims that fit its input and reply budgets.
+  Standard semantic verification checks numbers and nonblank strings. Durable review retains boolean values
+  without evidence as ungrounded. The experimental `form_layout: "spatial"` also checks boolean claims.
+  A claim answers with its
   primary evidence; the context attributing a list item or nested object is asked once for that item's claims and
   retained on each of them, and a claim of the record itself carries none. The model's evidence stays primary: a word
   a hyphen splits at a page or column end is cited with its other half as context, whichever half was chosen, and a
@@ -474,7 +481,7 @@ the support judgment is `unavailable` if there are Evidence links and
   Oversized batches split without truncating source evidence. Unanswered claims and malformed context replies remain
   incomplete; NONE is a completed rejection.
   Every Catalog uses unified (result version 3). An omitted Catalog settings object uses defaults version 12.
-  `options.unified = {defaults, input_tokens?, output_tokens?, overlap?, candidates?, headings?, entry_version?, row_blocks?}` runs the unified
+  `options.unified = {defaults, input_tokens?, output_tokens?, overlap?, candidates?, headings?, entry_version?, row_blocks?, document_links?}` runs the unified
   Catalog: result version 3, no recipe and no character limits (a request naming either is refused). Only defaults
   version 12 is accepted. Experimental `row_blocks?: "auto"` gating on `options.unified` (`UnifiedOptions`) accepts
   only `"auto"` when present (omit by default; explicit `null` is rejected by validation), gating non-durable,
@@ -528,7 +535,12 @@ the support judgment is `unavailable` if there are Evidence links and
   every span. A list item with a known table row may select its aligned continuation on the next page, e.g.
   `@17/r2_c1..18/r0_c1`, subject to the same row checks. A selection that escapes its window, crosses an
   uncertain boundary or cannot be located leaves the field empty with an `invalid_source_selection` issue.
-  Document metadata retains its unverified status. Each typed field keeps its own reading and source quote:
+  New version 13 selections pin `document_links: "lexical"`. A top-level quoted document scalar with a
+  literal match to its final value can have a link at `["document_values", name]`, even with no records.
+  The durable result stores it once on the document field. Failed windows, unread source, conflicting values
+  and nonliteral readings cannot establish such links. Without the pin document metadata stays unverified.
+  For historical entry version 9, value marks still skip uncelled OCR tables to preserve replay order.
+  Each typed field keeps its own reading and source quote:
   for example the number `1.25` can link to the original `1,25` in `evidence.raw`. A transformation the
   source check cannot establish remains a proposal. For example, an ISO date read from a date written in words
   keeps the model's normalized value, the original quote and its spans, with support marked non-verbatim.
@@ -593,14 +605,13 @@ the support judgment is `unavailable` if there are Evidence links and
 
 Limitations:
 
-- Counted requests need each role's server to count them before the call:
-  vLLM's `/tokenize` and its reported context size, or, for GLiFormer fields,
-  the service's own `/tokenize` and the input ceiling its `/info` reports;
-  otherwise the request is refused before any call. Oversized input is
-  reported, never clipped.
+- vLLM requires `/tokenize` and its reported context size. GLiFormer fields require
+  their own `/tokenize` and the input ceiling from `/info`. The two CLI providers and
+  the explicit OpenAI-compatible provider use conservative local budgets instead.
+  Oversized input is reported, never clipped.
 - `complete` applies to record values and is not a recall score: array-item
-  recall and semantic correctness still need evaluation. Document-level fields
-  are listed as `unverified`.
+  recall and semantic correctness still need evaluation. Document fields without a
+  validated link are listed as `unverified`.
 - Field instructions include allowed labels explicitly: constrained decoding
   alone does not show those choices to the instruction model.
 - The model judges heading applicability. A stale heading the model accepts can still be wrong.
@@ -644,6 +655,21 @@ grounding and result publication; its
 module's responsibility.
 The designs under `docs/design/` are the contracts that code cites as
 `spec N.N` or `design §N`.
+
+## OpenAI-compatible extraction
+
+For a deployment-owned Chat Completions server without `/tokenize`, set
+`KEI_EXTRACT_PROVIDER=openai-compatible`, `KEI_EXTRACT_URL` (the full URL ending in
+`/chat/completions`, without credentials, query or fragment), `KEI_EXTRACT_MODEL` and
+`KEI_EXTRACT_CONTEXT_TOKENS` (the actual context size). The launcher uses
+`compose.openai-compatible.yaml` with `FREE_GPU=off`. Both roles use the same endpoint.
+Keep authentication at the gateway. The server must list the model at the sibling
+`/models` endpoint for Studio and return prompt and completion usage, including on streams.
+
+Policy `openai-compatible:utf8-budget-v1` reserves the UTF-8 bytes of the input payload
+including the response schema, plus 1,024 tokens for framing. Set a context large enough
+for this reservation and the reply. The worker refuses missing or excessive usage.
+The deployment and CLI default remains vLLM with exact tokenization.
 
 ## Codex extraction
 

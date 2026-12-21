@@ -16,7 +16,7 @@ from kei_exp import runs
 from kei_exp.kie.extract import calls
 from kei_exp.kie.extract import tokens
 from kei_exp.kie.extract.durable import Boundary, CapturePlanner, NeedsCall
-from kei_exp.kie.extract.llm import NuExtractChat, OpenAIChat, composed_order
+from kei_exp.kie.extract.llm import CompatibleChat, NuExtractChat, OpenAIChat, composed_order
 from kei_exp.kie.extract.gliformer import GLiFormerFields
 from kei_exp.kie.extract.captured_provider import CapturedChat, FormatRefused
 from kei_exp.kie.extract.method import ArticleOptions
@@ -133,6 +133,9 @@ def chat_for(provider):
         from kei_exp.kie.extract.claude_code import ClaudeCodeChat
         return ClaudeCodeChat(model=provider["model"], url=provider["url"], timeout=provider["timeout"],
                               max_tokens=provider["maxTokens"])
+    if provider["adapter"] == "openai-compatible":
+        return CompatibleChat(url=provider["url"], model=provider["model"], timeout=provider["timeout"],
+                              max_tokens=provider["maxTokens"], context_tokens=provider["contextTokens"])
     kind = {"instruct": OpenAIChat, "nuextract": NuExtractChat}.get(provider["adapter"])
     if kind is None:
         raise ValueError("unsupported durable fields adapter")
@@ -173,6 +176,8 @@ def effective(lease):
             raise ValueError("model endpoint credentials cannot enter capture history")
         models[role] = {"key": key, "model": model.repo, "adapter": model.adapter, "adapterVersion": 1,
                         "url": model.url, "timeout": client.timeout, "maxTokens": getattr(client,"max_tokens",0)}
+        if model.adapter == "openai-compatible":
+            models[role]["contextTokens"] = client.context_tokens
         if model.adapter=="gliformer":
             info=client.info()
             models[role]["nativeInfo"]={name:info[name] for name in ("protocol","model","identity","max_input_tokens")}
@@ -203,7 +208,7 @@ class PinnedCounter:
 def drop_stale_counts(extraction: str, attempt: str, attempts: list[calls.Call], *, upper_bound: bool = False) -> bool:
     """A call the server counted otherwise than its planning did: the attempt's kept /tokenize counts may be stale (a
     redeploy or another replica the probe did not show), so later planning rounds count again. True when dropped.
-    An upper bound (Codex, Claude Code) is computed, never served, so it cannot be stale and differs from usage by design."""
+    A computed upper bound cannot be stale and differs from usage by design."""
     if not upper_bound and any(call.counted_input_tokens is not None and call.input_tokens is not None
            and call.input_tokens != call.counted_input_tokens for call in attempts):
         tokens.forget(f"{extraction}/{attempt}")
@@ -237,7 +242,8 @@ def invoke_capture(extraction: str, attempt: str, capture: str, priority: int = 
             # Discovery streams progress; NuExtract entries stream for the transport guard. The saved request
             # stays unchanged apart from stream and usage options, and the call's priority for a server that
             # schedules by it (config.PRIORITY_URLS).
-            if request["provider"].get("url") in config.PRIORITY_URLS:
+            if (request["provider"].get("adapter") != "openai-compatible"
+                    and request["provider"].get("url") in config.PRIORITY_URLS):
                 http_request={**http_request,"priority":priority}
             shown=Shown() if body["stage"]=="discovery" else None
             if body["stage"] in ("record", "document", "entry") and lease.state["selection"]["resolved"].get("fieldPreviewVersion") == 1:

@@ -17,6 +17,8 @@ import re
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
+from adapter_base import citation_target
+
 try:
     from kei_exp.kie.extract.schema import FIELD_TYPE_TOKENS
 except Exception:  # pragma: no cover - standalone import fallback
@@ -836,13 +838,11 @@ def project(
         ):
             continue
         path = link.get("path", [])
-        if len(path) < 3 or path[0] != "records" or type(path[1]) is not int:
+        target = citation_target(path, len(records), collection, meta_public_map, raw_doc_values, data)
+        if target is None:
             continue
-        index = path[1]
-        if not (0 <= index < len(records)) or (not collection and index):
-            continue
-        parts = list(path[2:])
-        if collection:
+        index, parts = target
+        if collection and index is not None:
             if parts and parts[0] in meta_public_map:
                 parts = [meta_public_map[parts[0]], *parts[1:]]
             else:

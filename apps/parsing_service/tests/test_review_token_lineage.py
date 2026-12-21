@@ -615,7 +615,8 @@ def test_catalog_document_list_scores_follow_raw_occurrences_after_compaction(mo
     ]
 
 
-def test_catalog_without_records_stages_saved_document_token(monkeypatch):
+@pytest.mark.parametrize("pins", [{}, {"entry_version": 13, "document_links": "lexical"}])
+def test_catalog_without_records_stages_saved_document_token(monkeypatch, pins):
     source = evidence("Vorwort Echo")
     tree = {"recordDescription": "A numbered entry", "schemaNodes": [
         {"id": "site", "name": "site", "type": "string"},
@@ -623,7 +624,7 @@ def test_catalog_without_records_stages_saved_document_token(monkeypatch):
         {"id": "file", "name": "filename", "type": "string", "valueSource": "source-filename"}]}
     model = Model(source, document=lambda _: {"title": {"value": "Echo", "quote": "Echo"}})
 
-    result, lease, _ = captured_extraction(monkeypatch, source, catalog_request(tree), model)
+    result, lease, _ = captured_extraction(monkeypatch, source, catalog_request(tree, **pins), model)
     assert result["records"] == []
     signal, = result["reviewTokenSignals"]
     assert signal["modelValue"] == "Echo" and signal["score"] > 0
@@ -636,6 +637,17 @@ def test_catalog_without_records_stages_saved_document_token(monkeypatch):
     assert lease.token_rows[snapshot] == [{**signal, "valueId": saved["title"]["id"]}]
     assert signal["path"] == saved["title"]["path"] == ["records", 0, "title"]
     assert "document_values" not in final["coverage"]["diagnostics"]
+    versions = [v for cut in lease.publications.values() for v in cut["values"] if v["fieldId"] == "title"]
+    assert len(versions) == 2  # Live publication and final snapshot.
+    for title in versions:
+        if pins:
+            assert title["grounding"] == "grounded"
+            anchor, = title["evidence"]
+            assert anchor["anchorId"] == "a_p1_s0"
+            assert anchor["producer"] == {**result["evidence"][0], "path": title["path"]}
+        else:
+            assert title["grounding"] == "ungrounded" and not title["evidence"]
+    assert not saved["file"]["evidence"]
 
 
 @pytest.mark.parametrize("first,second", [(1, 1.0), (10**23, 1e23)])

@@ -951,6 +951,12 @@ def _published_token_rows(signals, published_values):
     return rows
 
 
+def _document_links(links):
+    """Document metadata has its own scope with ordinal zero, even when discovery found no records."""
+    return [{**link, "path": ["records", 0, *link["path"][1:]]}
+            for link in links if link.get("path", [])[:1] == ["document_values"]]
+
+
 def publish_final(lease, result):
     """Publish all final readings, run diagnostics and attempt proof on one cut."""
     records = result["records"]
@@ -989,6 +995,7 @@ def publish_final(lease, result):
     source_revision = lease.state["source"]["sourceRevisionId"]
     document_fields = records[0] if records else result.get("document_values")
     if document_fields is not None:
+        doc_links = _document_links(result.get("evidence", ())) if document_ids else []
         if cut and document_ids:
             latest_snapshot = lease.call("read_latest_snapshot") or {}
             doc_rid = record_identity(source_revision, "document-fields")
@@ -1026,7 +1033,7 @@ def publish_final(lease, result):
             complete_ids = filename_ids | done_doc_ids
             if provisional_doc_ids:
                 provisional_document_values = compile_scope(
-                    document_fields, "document-fields", field_ids=provisional_doc_ids, complete=False,
+                    document_fields, "document-fields", field_ids=provisional_doc_ids, complete=False, links=doc_links,
                     republished_ids=republished_doc_ids, restored_ids=restored_doc_ids,
                     conflicted_ids=conflicted_doc_ids, document_conflicts=doc_conflicts,
                 )
@@ -1034,7 +1041,7 @@ def publish_final(lease, result):
             complete_ids = filename_ids
         if complete_ids:
             completed_document_values = compile_scope(
-                document_fields, "document-fields", field_ids=complete_ids,
+                document_fields, "document-fields", field_ids=complete_ids, links=doc_links,
                 republished_ids=republished_doc_ids, restored_ids=restored_doc_ids,
                 conflicted_ids=conflicted_doc_ids, document_conflicts=doc_conflicts,
             )
@@ -1250,7 +1257,7 @@ def publish_final(lease, result):
     lease.call("publish_snapshot", identity, selection["id"], values, coverage)
 
 
-def saved_document(router, fields: dict, *, complete=False, conflicts=()):
+def saved_document(router, fields: dict, *, complete=False, conflicts=(), links=()):
     runtime = getattr(router, "runtime", None)
     if runtime is None or not fields:
         return
@@ -1258,6 +1265,7 @@ def saved_document(router, fields: dict, *, complete=False, conflicts=()):
            if node.get("valueSource") is not None and node["name"] in fields}
     if ids:
         publish_values(runtime.lease, fields, "document-fields", complete=complete, field_ids=ids,
+                       links=_document_links(links),
                        document_conflicts=conflicts)
 
 

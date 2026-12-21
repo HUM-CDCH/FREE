@@ -30,13 +30,13 @@ def tree(count=8, length=1250):
     }
 
 
-def read(schema, answer, *, source=None, settings=None, client=Instruction, verify=None):
+def read(schema, answer, *, source=None, settings=None, client=Instruction, verify=None, context_tokens=8192):
     options = {"strategy": "article"}
     if settings is not None:
         options["article"] = settings
     request = run.ExtractRequest(schema=schema, options=options)
     counter = WordCounter()
-    counter.context_tokens = 8192
+    counter.context_tokens = context_tokens
     fields = client(answer)
     reason = client(verify or support)
     result = run.dispatch(
@@ -147,6 +147,79 @@ def test_no_successful_call_still_fails():
         read(tree(), lambda *_: [], client=CountingChat)
 
 
+def nested_schema(count=8, length=1250, *, metadata=False):
+    schema = tree(count, length)
+    schema["schemaNodes"] = [{
+        "id": "outer", "name": "form", "type": "object",
+        **({"valueSource": "document"} if metadata else {}),
+        "children": [{"id": "inner", "name": "part", "type": "object", "children": schema["schemaNodes"]}],
+    }]
+    return schema
+
+
+def nested_answer(_, user, output):
+    fields = output["properties"]["form"]["properties"]["part"]["properties"]
+    return {"form": {"part": dict.fromkeys(fields, "@1|Atlante" if "@1 [page" in user else "Atlante")}}
+
+
+def test_large_object_batches_preserve_each_nested_path_and_inline_evidence():
+    schema = nested_schema(1368, 8)
+    for leaf in schema["schemaNodes"][0]["children"][0]["children"]:
+        leaf["type"] = "verbatim-string"
+    result, calls, checks = read(schema, nested_answer)
+    assert len(calls) > 1 and not checks
+    expected = [f"code{i}" for i in range(1368)]
+    assert result["records"] == [{"form": {"part": dict.fromkeys(expected, "Atlante")}}]
+    assert [link["path"] for link in result["evidence"]] == [["records", 0, "form", "part", name] for name in expected]
+    assert result["grounding"]["supported"] == 1368
+    with pytest.raises(RootUnanswered):
+        read(schema, nested_answer, settings={"reading": "source_spans", "document_overflow": "batches", "batches_version": 2})
+
+
+@pytest.mark.parametrize("metadata", [True, False])
+@pytest.mark.parametrize("failed", [True, False])
+def test_nested_projections_keep_populated_siblings_on_null_or_failure(metadata, failed):
+    def answer(system, user, output):
+        response = nested_answer(system, user, output)
+        if "code0" in response["form"]["part"]:
+            return [] if failed else {"form": None}
+        return response
+
+    result, calls, checks = read(nested_schema(metadata=metadata), answer)
+    assert len(calls) > 1
+    assert bool(checks) == (not metadata)
+    part = result["records"][0]["form"]["part"]
+    assert len(part) == 8 and part["code0"] is None and part["code7"] == "Atlante"
+    assert result["completion"]["processing"] is not failed
+
+
+@pytest.mark.parametrize("count", [4, 8])
+def test_wide_schema_leaves_room_for_source_in_every_batch(count):
+    # A nearly full schema used to leave room for only a few words per window.
+    schema = tree(count, 960)
+    source = evidence(passages(["Atlante " + "word " * 89 for _ in range(40)]))
+    result, calls, _ = read(schema, ordinary, source=source)
+    assert processing_complete(result)
+    assert len(result["contexts"]) <= 3
+    assert len(calls) <= 3 * count
+    for name in result["records"][0]:
+        assert sum(c["user"].count("Atlante") for c in calls if name in c["schema"]["properties"]) == 40
+
+
+def test_large_context_uses_room_above_half_without_losing_source_or_grounding():
+    source = evidence(passages([f"Atlante {i} " + "word " * 898 for i in range(40)]))
+    result, calls, checks = read(tree(8, 3500), ordinary, source=source, context_tokens=32768)
+    assert processing_complete(result)
+    assert len(result["contexts"]) == 3 and len(calls) == 6
+    # All eight descriptions plus a window exceed the verification budget. Check each claim once.
+    assert len(result["evidence"]) == 8 and len(checks) == 2
+    assert sum(len(c["schema"]["properties"]) for c in checks) == 8
+    for name in result["records"][0]:
+        assert sum(c["user"].count("Atlante") for c in calls if name in c["schema"]["properties"]) == 40
+    record_calls = [c for c in result["calls"] if c["stage"] == "record"]
+    assert all(16384 < c["input_tokens"] <= 32768 - 4096 for c in record_calls)
+
+
 def test_saved_settings_without_field_overflow_remain_pinned():
     with pytest.raises(RootUnanswered):
         read(tree(), ordinary, settings={"grounding": "off"})
@@ -160,6 +233,22 @@ def test_small_schema_keeps_the_same_prompt_and_cost():
     assert len(fields) == 1 and fields == original and checks == original_checks
     for name in ["records", "calls", "evidence", "issues", "contexts", "tokens", "grounding", "completion"]:
         assert current[name] == prior[name]
+
+
+def test_literal_field_groups_keep_the_original_prompts_and_review_tracer():
+    from unittest.mock import patch
+
+    from kei_exp.kie.extract import article
+
+    schema = tree()
+    with patch.object(article, "_typed_reading", wraps=article._typed_reading) as traced:
+        current, calls, checks = read(schema, ordinary)
+    assert traced.call_count == len(calls) > 1
+    prior, original, original_checks = read(schema, ordinary, settings={
+        "reading": "source_spans", "document_overflow": "batches", "batches_version": 2,
+    })
+    assert calls == original and checks == original_checks
+    assert current["evidence"] == prior["evidence"]
 
 
 def test_two_source_windows_do_not_create_more_records_or_duplicate_lists():
@@ -302,6 +391,34 @@ def test_pause_after_a_group_reuses_its_answer_on_retry(oversized):
     snapshot = final_snapshot(lease)
     assert len({v["recordId"] for v in snapshot["values"]}) == 1
     assert sum(v["grounding"] == "grounded" for v in snapshot["values"]) == (1 if oversized else 2)
+
+
+@pytest.mark.parametrize("metadata", [True, False])
+def test_nested_projections_resume_without_finishing_or_repeating_the_first_fragment(metadata):
+    schema = nested_schema(2, 3400, metadata=metadata)
+    request = run.ExtractRequest(schema=schema, options={"strategy": "article"})
+    lease = MemoryLease(schema)
+    chat = CountingChat(lambda s, u, o: support(s, u, o) if "### Claims" in u else nested_answer(s, u, o))
+
+    def extract(router, counter):
+        counter.context_tokens = 8192
+        return run.dispatch(None, evidence(passages(["Atlante"])), request, router,
+                            counter=dict.fromkeys(("fields", "reasoning"), counter))
+
+    drive(lease, chat, extract, chunks=1, until=bool)
+    lease.intent = "PAUSE"
+    with pytest.raises(Boundary):
+        finish(lease, chat, extract)
+    partial = list(lease.publications.values())[-1]
+    assert not partial["coverage"]["completedDocumentFields"]
+    assert not partial["coverage"]["completedScopes"]
+    assert partial["values"][0]["modelValue"] == {"part": {"code0": "Atlante", "code1": None}}
+    lease.intent = "RUN"
+    lease.attempt = str(uuid4())
+    result = finish(lease, chat, extract)
+    assert result["records"] == [{"form": {"part": {"code0": "Atlante", "code1": "Atlante"}}}]
+    assert processing_complete(result)
+    assert sum("### Claims" not in call["user"] for call in chat.calls) == 2
 
 
 def test_legacy_selection_without_document_overflow_keeps_original_bounded_reserve():

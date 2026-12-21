@@ -17,6 +17,7 @@ _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
+from adapter_base import citation_target  # noqa: E402
 from adapter_constraints import (  # noqa: E402
     FIELD_TYPE_TOKENS,
     _format_constraint_notes,
@@ -621,6 +622,7 @@ def _project_citations(
     citations: dict[tuple[str, int], tuple[int, dict[tuple[float, float, float, float] | None, None]]],
     from_metadata_read: bool = False,
     array_index_maps: dict[tuple[str | int, ...], dict[int, int]] | None = None,
+    document_values: dict[str, Any] | None = None,
 ) -> None:
     for link in evidence_links:
         if (
@@ -630,21 +632,17 @@ def _project_citations(
         ):
             continue
         path = link.get("path", [])
-        if len(path) < 3 or path[0] != "records" or type(path[1]) is not int:
+        target = citation_target(path, record_count, collection, meta_public_map, document_values, data)
+        if target is None:
             continue
-        index = path[1]
+        index, parts = target
         if from_metadata_read:
             if index != 0:
                 continue
-            parts = list(path[2:])
-        else:
-            if not (0 <= index < record_count) or (not collection and index):
+        elif collection and index is not None:
+            if parts and parts[0] in meta_public_map:
                 continue
-            parts = list(path[2:])
-            if collection:
-                if parts and parts[0] in meta_public_map:
-                    continue
-                parts = [collection, index, *parts]
+            parts = [collection, index, *parts]
         remapped_parts = remap_citation_parts(parts, array_index_maps) if array_index_maps else parts
         if remapped_parts is None:
             continue
@@ -790,6 +788,7 @@ def project(
         citations=citations,
         from_metadata_read=False,
         array_index_maps=array_index_maps,
+        document_values=raw_doc_values,
     )
     if metadata_result is not None:
         _project_citations(

@@ -975,6 +975,19 @@ it('selects the Codex overlay explicitly and never starts the large GPU extracti
 })
 
 
+it('selects the deployment Chat Completions overlay only by explicit opt-in', () => {
+  const environment = { KEI_EXTRACT_PROVIDER: 'openai-compatible', FREE_GPU: 'off' }
+  const profile = deriveDevProfile(parseDevOptions([]), {})
+  assert.deepEqual(developmentComposeFiles(profile, environment), [
+    'compose.yaml', 'compose.override.yaml', 'compose.openai-compatible.yaml',
+  ])
+  assert.deepEqual(productionComposeFiles(environment), [
+    'compose.yaml', 'compose.prod.yaml', 'compose.openai-compatible.yaml',
+  ])
+  assert.deepEqual(parsingGpuComposeArguments(environment, () => assert.fail('GPU probe is disabled')), [])
+  assert.throws(() => parsingGpuComposeArguments({ KEI_EXTRACT_PROVIDER: 'openai-compatible' }), /requires FREE_GPU=off/)
+})
+
 it('selects the Claude Code overlay explicitly and never starts the large GPU extraction models with it', () => {
   const environment = { KEI_EXTRACT_PROVIDER: 'claude-code', FREE_GPU: 'off' }
   const profile = deriveDevProfile(parseDevOptions([]), {})

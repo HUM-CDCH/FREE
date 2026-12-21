@@ -598,6 +598,7 @@ test('Review (Studio DurableResults host): flush guard, secret rejection, admiss
       feedbackVersion: 0,
       readOnly: false,
       historical: false,
+      pinnedCut: false,
     })
     assert.ok(flushHandle?.setLocked)
 

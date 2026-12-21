@@ -1692,6 +1692,7 @@ test('P2 Round 1 fixes #13, #14, #17: advanced extraction method options, model 
       candidates: 16,
       headings: false,
       entry_version: 13,
+      document_links: 'lexical',
     },
   })
   assert.equal(supportedOptions('CATALOG', q.get(catRun.jobId).inputs.options), true)

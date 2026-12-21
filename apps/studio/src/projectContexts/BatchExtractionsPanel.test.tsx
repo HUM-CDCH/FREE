@@ -1562,7 +1562,7 @@ describe('BatchExtractionsPanel', () => {
       expect.objectContaining({
         strategy: 'CATALOG',
         schemaRevisionId: appendedRevisionId,
-        method: { models: { fields: 'instruct' }, settings: { unified: { defaults: 12, input_tokens: 30_000, entry_version: 13 } } },
+        method: { models: { fields: 'instruct' }, settings: { unified: { defaults: 12, input_tokens: 30_000, entry_version: 13, document_links: 'lexical' } } },
       }),
     )
   })

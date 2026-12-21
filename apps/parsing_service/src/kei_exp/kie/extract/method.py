@@ -50,6 +50,7 @@ class ArticleOptions(BaseModel):
     allow_partial_localization: bool | None = None
     reply_budget: Literal["context"] | None = None
     row_blocks: Literal["auto"] | None = None
+    object_batches: Literal["split"] | None = None
 
     @field_validator("batches_version", mode="before")
     @classmethod
@@ -64,7 +65,7 @@ class ArticleOptions(BaseModel):
         result = handler(self)
         for key in ("evidence_policy", "rendering", "grouping", "grounding_overflow", "reading",
                     "document_overflow", "batches_version", "form_layout", "field_localization",
-                    "allow_partial_localization", "reply_budget", "row_blocks"):
+                    "allow_partial_localization", "reply_budget", "row_blocks", "object_batches"):
             if result.get(key) is None:
                 result.pop(key, None)
         return result
@@ -87,7 +88,7 @@ class ArticleOptions(BaseModel):
 # Article uses the same explicit defaults in Studio and the Parsing Service.
 REFERENCE = ArticleOptions(grounding_overflow="windows", reading="source_spans",
                            document_overflow="batches", batches_version=2,
-                           row_blocks="auto")
+                           row_blocks="auto", object_batches="split")
 
 
 class LimitedCounter:

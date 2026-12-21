@@ -710,7 +710,13 @@ export class BatchStore {
          JOIN selection s ON s.job = c.job AND s.id = c.selection
          WHERE c.job = ? AND c.version > ?`,
       )
-      const matchesRequestedInputs = (selInputs: Inputs, expectedSrcRev: string): boolean => {
+      // The document-link pin has no effect on a schema without document metadata. Reopening
+      // an older batch in this case must not dispatch another paid extraction.
+      const previousOptions = structuredClone(validatedOptions)
+      if (isRecord(previousOptions.unified) && !schema.schemaNodes.some(node => node.valueSource === 'document')) {
+        delete previousOptions.unified.document_links
+      }
+      const matchesRequestedInputs = (selInputs: Inputs, expectedSrcRev: string, expectedOptions: unknown): boolean => {
         if (selInputs.sourceRevisionId !== expectedSrcRev) return false
         if (selInputs.schemaRevisionId !== input.schemaRevisionId) return false
         if (selInputs.strategy !== input.strategy) return false
@@ -720,7 +726,7 @@ export class BatchStore {
         const storedConcurrency =
           selInputs.strategy === 'CATALOG' ? (Number(selInputs.catalogConcurrency) || 1) : 1
         if (storedConcurrency !== effectiveConcurrency) return false
-        if (!isDeepStrictEqual(selInputs.options ?? {}, validatedOptions)) return false
+        if (!isDeepStrictEqual(selInputs.options ?? {}, expectedOptions)) return false
         const storedFields = normalizeLegacyTarget(selInputs.target)
         const storedReasoningRaw = normalizeLegacyTarget(selInputs.reasoningTarget)
         const storedReasoning =
@@ -761,16 +767,21 @@ export class BatchStore {
           return null
         }
         const origTargets: Array<{ rawTarget: unknown; rawReasoning: unknown }> = []
+        let expectedOptions = validatedOptions
         const membersMatch = replayed.members.every(m => {
           try {
             const expectedSrcRev = expectedSourceRevByDoc.get(m.sourceDocumentId)
             if (!expectedSrcRev) return false
             const j = this.q.get(m.extractionId)
-            if (!matchesRequestedInputs(j.inputs, expectedSrcRev)) return false
+            if (!origTargets.length && !isDeepStrictEqual(j.inputs.options, validatedOptions) &&
+                isDeepStrictEqual(j.inputs.options, previousOptions)) {
+              expectedOptions = previousOptions
+            }
+            if (!matchesRequestedInputs(j.inputs, expectedSrcRev, expectedOptions)) return false
             const origRow = originalSelStmt.get(m.extractionId) as { inputs?: string } | undefined
             if (!origRow || typeof origRow.inputs !== 'string') return false
             const origInputs = JSON.parse(origRow.inputs) as Inputs
-            if (!matchesRequestedInputs(origInputs, expectedSrcRev)) return false
+            if (!matchesRequestedInputs(origInputs, expectedSrcRev, expectedOptions)) return false
             // 3. P4R8-2: Verify ALL checkpoint-producing selections since the job's effective clean
             //    restart boundary AND all selectionIds referenced by retained values in the latest
             //    snapshot so intermediate provider switches (e.g. A -> pause -> B complete -> back
@@ -791,7 +802,7 @@ export class BatchStore {
             for (const cpSel of cpSelRows) {
               if (typeof cpSel.inputs !== 'string') return false
               const cpInputs = JSON.parse(cpSel.inputs) as Inputs
-              if (!matchesRequestedInputs(cpInputs, expectedSrcRev)) return false
+              if (!matchesRequestedInputs(cpInputs, expectedSrcRev, expectedOptions)) return false
             }
             if (j.version > 0) {
               const latestPacket = this.q.latest(m.extractionId, j.version)
@@ -802,7 +813,7 @@ export class BatchStore {
                 if (!valSelId || checkedValueSels.has(valSelId)) continue
                 checkedValueSels.add(valSelId)
                 const valSel = this.q.selection(m.extractionId, valSelId)
-                if (!valSel || !matchesRequestedInputs(valSel.inputs, expectedSrcRev)) return false
+                if (!valSel || !matchesRequestedInputs(valSel.inputs, expectedSrcRev, expectedOptions)) return false
               }
             }
             origTargets.push({ rawTarget: origInputs.target, rawReasoning: origInputs.reasoningTarget })
@@ -813,8 +824,13 @@ export class BatchStore {
         })
         if (!membersMatch) return null
         const digestCompatible = (() => {
-          if (storedDigest === selectionDigest) return true
-          if (legacyV6Digest !== null && storedDigest === legacyV6Digest) return true
+          if (expectedOptions === validatedOptions) {
+            if (storedDigest === selectionDigest || storedDigest === legacyV6Digest) return true
+          } else if (!distinctReasoning && storedDigest === computeBatchSelectionDigest({
+            projectId: input.projectId, schemaRevisionId: input.schemaRevisionId, strategy: input.strategy,
+            sourceRevisionIds: sortedSourceRevs, options: expectedOptions, targetId: input.target.id,
+            startPage, catalogConcurrency: effectiveConcurrency,
+          })) return true
           if (origTargets.length === 0) return false
           const first = origTargets[0]!
           if (
@@ -835,7 +851,7 @@ export class BatchStore {
               schemaRevisionId: input.schemaRevisionId,
               strategy: input.strategy,
               sourceRevisionIds: sortedSourceRevs,
-              options: validatedOptions,
+              options: expectedOptions,
               targetId: rawFields.id,
               target: rawFields,
               ...(rawDistinctReasoning ? { reasoningTarget: rawDistinctReasoning } : {}),
@@ -849,7 +865,7 @@ export class BatchStore {
                 schemaRevisionId: input.schemaRevisionId,
                 strategy: input.strategy,
                 sourceRevisionIds: sortedSourceRevs,
-                options: validatedOptions,
+                options: expectedOptions,
                 targetId: rawFields.id,
                 reasoningTargetId: rawDistinctReasoning.id,
                 reasoningModel: rawDistinctReasoning.model,

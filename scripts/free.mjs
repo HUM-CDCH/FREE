@@ -362,7 +362,9 @@ export function parsingGpuComposeArguments(environment = process.env, execute = 
   const mode = environment.FREE_GPU || 'auto'
   if (!['auto', 'off', 'required', 'shared'].includes(mode))
     throw new Error('FREE_GPU must be auto, off, required, or shared.')
-  const provider = { 'codex-cli': 'Codex', 'claude-code': 'Claude Code' }[environment.KEI_EXTRACT_PROVIDER]
+  const provider = {
+    'codex-cli': 'Codex', 'claude-code': 'Claude Code', 'openai-compatible': 'OpenAI-compatible',
+  }[environment.KEI_EXTRACT_PROVIDER]
   if (provider && mode !== 'off')
     throw new Error(`${provider} extraction requires FREE_GPU=off. Configure an external OCR server through a Compose overlay for scans.`)
   if (mode === 'off') return []
@@ -388,9 +390,13 @@ export function parsingGpuComposeArguments(environment = process.env, execute = 
   return []
 }
 
-// A deployment-owned CLI login replaces the extraction model servers.
+// A deployment-owned CLI login or HTTP endpoint replaces the extraction model servers.
 function extractionComposeFiles(environment) {
-  return { 'codex-cli': ['compose.codex.yaml'], 'claude-code': ['compose.claude.yaml'] }[environment.KEI_EXTRACT_PROVIDER] ?? []
+  return {
+    'codex-cli': ['compose.codex.yaml'],
+    'claude-code': ['compose.claude.yaml'],
+    'openai-compatible': ['compose.openai-compatible.yaml'],
+  }[environment.KEI_EXTRACT_PROVIDER] ?? []
 }
 
 export function developmentComposeFiles(profile, environment = process.env) {

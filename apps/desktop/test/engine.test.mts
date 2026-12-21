@@ -140,6 +140,7 @@ test('unapproved single and pilot (up to 5 docs) allowed; batch gated on approva
       document_overflow: 'batches',
       batches_version: 2,
       row_blocks: 'auto',
+      object_batches: 'split',
     },
   })
   assert.ok(inputs.selectionId)
@@ -380,8 +381,9 @@ test('supportedOptions accepts current v13/v2 and historical v12/article pins an
   const catalogV13 = { strategy: 'catalog', unified: { defaults: 12, entry_version: 13 } }
 
   const draft = { article: articleLegacy.article }
-  assert.deepEqual(buildValidatedOptions('ARTICLE', undefined, draft, null, target), articleV2)
-  for (const previous of [articleLegacy, articleV2WithoutRowBlocks, articleV2]) {
+  const current = { ...articleV2, article: { ...articleV2.article, object_batches: 'split' } }
+  assert.deepEqual(buildValidatedOptions('ARTICLE', undefined, draft, null, target), current)
+  for (const previous of [articleLegacy, articleV2WithoutRowBlocks, articleV2, current]) {
     // Editing a display setting must not change the reader or its replay binding.
     assert.deepEqual(buildValidatedOptions('ARTICLE', previous, draft, 4, target), { ...previous, start_page: 4 })
     assert.deepEqual(buildValidatedOptions('ARTICLE', previous, { article: articleV2.article }, null, target), previous)
@@ -401,6 +403,8 @@ test('supportedOptions accepts current v13/v2 and historical v12/article pins an
   assert.equal(supportedOptions('ARTICLE', catalogV13), false)
 
   assert.equal(supportedOptions('CATALOG', catalogV13), true)
+  assert.deepEqual(buildValidatedOptions('CATALOG', catalogV13, { unified: { defaults: 12 } }, null, target), catalogV13)
+  assert.equal(supportedOptions('CATALOG', { strategy: 'catalog', unified: { ...catalogV12.unified, document_links: 'lexical' } }), false)
   assert.equal(supportedOptions('CATALOG', catalogV12), true)
   assert.equal(supportedOptions('CATALOG', { strategy: 'catalog', unified: { defaults: 12, entry_version: 11 } }), false)
   assert.equal(supportedOptions('CATALOG', { strategy: 'catalog', unified: { defaults: 12, entry_version: 14 } }), false)

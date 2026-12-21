@@ -134,6 +134,24 @@ class OpenAIChat:
         return _reply(response, started, attempts)
 
 
+COMPATIBLE_FRAMING = 1024
+
+
+@dataclass(kw_only=True)
+class CompatibleChat(OpenAIChat):
+    """Deployment-owned Chat Completions endpoint with a configured context and no vLLM extensions."""
+    context_tokens: int
+
+    def __post_init__(self):
+        if type(self.context_tokens) is not int or self.context_tokens <= COMPATIBLE_FRAMING:
+            raise ValueError("invalid compatible context size")
+
+    def request_body(self, **args) -> dict:
+        body = super().request_body(**args)
+        body.pop("chat_template_kwargs")
+        return body
+
+
 def bounded(chat: Chat, max_whitespace: int) -> Chat | None:
     """`chat` sending its schema as a grammar admitting at most `max_whitespace` whitespace characters between JSON
     tokens, or None when it is not exactly an `OpenAIChat` (a subclass may override `complete` and ignore the limit)."""
@@ -151,7 +169,7 @@ def bounded_grammar(schema: dict, max_whitespace: int) -> str:
 @dataclass
 class NuExtractChat:
     """NuExtract3: the reply schema becomes its template and the call's instructions its `instructions`, both in the
-    chat template's kwargs; the user message is the source text alone. The June 2026 provider probe found vLLM
+    chat template's kwargs; the stage's user message passes through unchanged. The June 2026 provider probe found vLLM
     follows message text over conflicting kwargs, so the controls travel in that one channel only. The template
     shapes the reply, so no `response_format` is sent."""
     url: str = NUEXTRACT_URL

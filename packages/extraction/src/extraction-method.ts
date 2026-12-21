@@ -51,6 +51,7 @@ export const articleSettingsSchema = z.object({
   document_overflow: optionalFactor('batches'),
   batches_version: z.union([z.literal(1), z.literal(2)]).optional(),
   row_blocks: optionalFactor('auto'),
+  object_batches: optionalFactor('split'),
 }).strict()
 export type ArticleSettings = z.output<typeof articleSettingsSchema>
 
@@ -61,11 +62,12 @@ export const ARTICLE_KEYS = [
 ] as const satisfies readonly (keyof ArticleSettings)[]
 
 /** Execution pins preserve the source reader, table row-blocks mode, and document-field budget policy across resumed selections. */
-export const ARTICLE_PIN_KEYS = [...ARTICLE_KEYS, 'reading', 'document_overflow', 'batches_version', 'row_blocks'] as const
+export const ARTICLE_PIN_KEYS = [...ARTICLE_KEYS, 'reading', 'document_overflow', 'batches_version', 'row_blocks',
+  'object_batches'] as const
 /** Article's shared default: batched source selections on instruction models, with oversized checks read in windows. */
 export const REFERENCE_ARTICLE: ArticleSettings = Object.freeze(articleSettingsSchema.parse({
   grounding_overflow: 'windows', reading: 'source_spans', document_overflow: 'batches', batches_version: 2,
-  row_blocks: 'auto',
+  row_blocks: 'auto', object_batches: 'split',
 }))
 
 export const UNIFIED_CATALOG_DEFAULTS_VERSION = 12 as const
@@ -97,13 +99,16 @@ export type UnifiedCatalogPreference = z.output<typeof unifiedCatalogPreferenceS
 export const unifiedCatalogSettingsSchema = unifiedCatalogPreferenceSchema.extend({
   defaults: z.literal(UNIFIED_CATALOG_DEFAULTS_VERSION),
   entry_version: z.union([z.literal(10), z.literal(11), z.literal(12), z.literal(13)]).optional(),
-}).strict()
+  document_links: z.literal('lexical').optional(),
+}).strict().refine(value => !value.document_links || value.entry_version === 13, {
+  path: ['document_links'], message: 'Document links require Catalog entry version 13.',
+})
 export type UnifiedCatalogSettings = z.output<typeof unifiedCatalogSettingsSchema>
 /** Unified option order: saved, compared and sent unified settings keep it, so equal drafts serialize alike. */
 export const UNIFIED_PREFERENCE_KEYS = [
   'input_tokens', 'output_tokens', 'overlap', 'candidates', 'headings',
 ] as const satisfies readonly (keyof UnifiedCatalogPreference)[]
-const UNIFIED_KEYS = ['defaults', ...UNIFIED_PREFERENCE_KEYS, 'entry_version'] as const
+const UNIFIED_KEYS = ['defaults', ...UNIFIED_PREFERENCE_KEYS, 'entry_version', 'document_links'] as const
 
 /** One group of Catalog controls for single and batch work. */
 export const catalogSettingsSchema = z.object({ unified: unifiedCatalogPreferenceSchema.optional() }).strict()
@@ -205,7 +210,9 @@ export function sourceBatchReading(article: Readonly<Partial<Record<keyof Articl
 
 export function activeSettings(settings: ExtractionSettings, strategy: ExtractionStrategy): ActiveSettings {
   const canonical = canonicalExtractionSettings(settings)
-  if (strategy === 'CATALOG') return { unified: { ...canonicalUnified(canonical.catalog?.unified), entry_version: 13 } }
+  if (strategy === 'CATALOG') return {
+    unified: { ...canonicalUnified(canonical.catalog?.unified), entry_version: 13, document_links: 'lexical' },
+  }
   const article = canonical.article ?? REFERENCE_ARTICLE
   const reading = sourceBatchReading(article)
   return {
@@ -215,6 +222,7 @@ export function activeSettings(settings: ExtractionSettings, strategy: Extractio
       document_overflow: 'batches',
       batches_version: reading === 'source_spans' ? 2 : undefined,
       row_blocks: reading === 'source_spans' ? 'auto' : undefined,
+      object_batches: 'split',
     }),
   }
 }

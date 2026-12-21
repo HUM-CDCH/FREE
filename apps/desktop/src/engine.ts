@@ -230,9 +230,12 @@ export function buildValidatedOptions(
         isRecord(existingOptions) && isRecord(existingOptions.unified) ? existingOptions.unified : null
       const prevEntryVersion =
         prevUnified && typeof prevUnified.entry_version === 'number' ? prevUnified.entry_version : undefined
+      const entryVersion = rawUnified.entry_version ?? prevEntryVersion ?? 13
       const parsed = unifiedCatalogSettingsSchema.safeParse({
         ...rawUnified,
-        entry_version: rawUnified.entry_version ?? prevEntryVersion ?? 13,
+        entry_version: entryVersion,
+        document_links: prevUnified && entryVersion === prevEntryVersion
+          ? prevUnified.document_links : entryVersion === 13 ? 'lexical' : undefined,
       })
       if (!parsed.success) throw Error('selection_invalid')
       const nextCanonical = canonicalUnified(parsed.data)
@@ -268,6 +271,7 @@ export function buildValidatedOptions(
         document_overflow: nextOverflow,
         batches_version: pins.batches_version,
         row_blocks: pins.row_blocks,
+        object_batches: pins.object_batches,
       })
       const prevCanonical = prior && canonicalArticle(prior)
       if (prevArticle && prevCanonical && isDeepStrictEqual(nextCanonical, prevCanonical)) {

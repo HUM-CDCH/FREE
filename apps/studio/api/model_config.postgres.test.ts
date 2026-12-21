@@ -23,6 +23,7 @@ describe('advanced settings in PostgreSQL', () => {
     const expected = structuredClone(saved)
     delete expected.extractionSettings.article.document_overflow // Pinned at admission.
     delete expected.extractionSettings.article.batches_version // Pinned at admission.
+    delete expected.extractionSettings.article.object_batches
     delete expected.extractionSettings.article.row_blocks // Pinned at admission.
     await applyAccountModelConfig({ config: saved }, { researcherAccountId: account.id, store, keys })
     const loaded = await readAccountModelConfig(account.id, store)

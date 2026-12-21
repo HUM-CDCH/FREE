@@ -217,6 +217,15 @@ FREE_ENTRA_CLIENT_CERT_THUMBPRINT=<sha256-certificate-thumbprint>
   default `CONNECT`; restrict those yourself if the server hosts more than
   `free`.
 
+### External Chat Completions for extraction
+
+To use a deployment-owned compatible server without `/tokenize`, set `FREE_GPU=off`,
+`KEI_EXTRACT_PROVIDER=openai-compatible`, `KEI_EXTRACT_MODEL`, `KEI_EXTRACT_CONTEXT_TOKENS`
+and `KEI_EXTRACT_URL` in the deployment environment. Use the complete Chat Completions
+URL without credentials. Authentication stays at the gateway. The launcher applies
+`compose.openai-compatible.yaml` to both parsing processes. Scans require a separate OCR
+server. See [budget and usage requirements](../../apps/parsing_service/README.md#openai-compatible-extraction).
+
 ### GPU and DGX Spark
 
 The GPU overlay runs each model in its own vLLM server, separately from the

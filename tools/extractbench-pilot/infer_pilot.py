@@ -25,7 +25,7 @@ import requests
 os.environ["KEI_NO_DOTENV"] = "1"
 from kei_exp.kie.extract import retained, run, scan_mark, tokens
 from kei_exp.kie.extract.article import RootUnanswered
-from kei_exp.kie.extract.llm import EXTRACT_TIMEOUT, OpenAIChat, _reply
+from kei_exp.kie.extract.llm import COMPATIBLE_FRAMING, EXTRACT_TIMEOUT, OpenAIChat, _reply
 from kei_exp.kie.passages import project as project_evidence
 from kei_exp.kie.stages import ocr
 from kei_exp.pagefile import ResultError, load_result
@@ -177,7 +177,7 @@ def _tokenize_cache_key(system: str, user: str, schema: dict | None) -> bytes:
 
 
 class TimedTokenCounter:
-    """Thin proxy around `tokens.TokenCounter` recording cumulative unique `request_tokens()` wall time."""
+    """Time request sizing, deduplicating the first 10,000 keys. Counts include local cache work, not just HTTP."""
 
     def __init__(self, inner: Any):
         self._inner = inner
@@ -278,12 +278,14 @@ class Local(OpenAIChat):
         timeout: float = EXTRACT_TIMEOUT,
         end_monotonic: float = float("inf"),
         seed: int | None = None,
+        compatible_context_tokens: int | None = None,
         session: requests.Session | None = None,
         headers: dict[str, str] | None = None,
     ):
         super().__init__(url=url, model=model, timeout=timeout, headers=headers or {}, max_tokens=max_tokens)
         self.end = end_monotonic
         self.seed = seed
+        self.context_tokens = compatible_context_tokens
         self._injected_session = session
         self._thread_local = threading.local()
         self._sessions: list[requests.Session] = []
@@ -338,6 +340,8 @@ class Local(OpenAIChat):
 
     def request_body(self, **args) -> dict:
         payload = super().request_body(**args)
+        if self.context_tokens is not None:
+            payload.pop("chat_template_kwargs")
         if self.seed is not None:
             payload["seed"] = self.seed
         return payload
@@ -1320,7 +1324,9 @@ def _build_startup_binding(
         if strategy_mode in ("auto", "article")
         else {}
     )
-    req_uni_payload = {"defaults": 12, "entry_version": 13, **({"row_blocks": row_blocks} if row_blocks is not None else {})}
+    req_uni_payload = run.Options(strategy="catalog").dumped()["unified"]
+    if row_blocks is not None:
+        req_uni_payload["row_blocks"] = row_blocks
     requested_unified_dumped = (
         run.Options.model_validate({"strategy": "catalog", "unified": req_uni_payload}).dumped()["unified"]
         if strategy_mode in ("auto", "catalog")
@@ -1355,6 +1361,15 @@ def _build_startup_binding(
     return reply_cap, requested_article_dumped, requested_unified_dumped, base_binding, startup_binding
 
 
+def _check_compatible(context, frozen):
+    if context is None:
+        return
+    if frozen:
+        raise PermissionError("Frozen execution blocked: the manifest requires the original tokenizer")
+    if type(context) is not int or context <= COMPATIBLE_FRAMING:
+        raise ValueError(f"--compatible-context-tokens must exceed {COMPATIBLE_FRAMING}")
+
+
 def run_case(
     *,
     case_id: str,
@@ -1383,6 +1398,7 @@ def run_case(
     allow_historical_freeze: bool = False,
     chat_factory=None,
     counter_factory=None,
+    compatible_context_tokens: int | None = None,
     precomputed_prep: tuple[dict[str, Any], Any, str] | BaseException | None = None,
     cache_mode_override: str | None = None,
     prep_submitted_at: float | None = None,
@@ -1413,6 +1429,7 @@ def run_case(
     strategy_mode = strategy_override or "auto"
     reply_budget = (article_options or {}).get("reply_budget")
     is_holdout_or_frozen = _is_holdout_case(case_id, doc_dir, frozen=frozen)
+    _check_compatible(compatible_context_tokens, is_holdout_or_frozen)
     if is_holdout_or_frozen and cache_mode_override == "warm_docling":
         raise PermissionError("Frozen execution blocked: warm_docling is forbidden in frozen mode")
     use_fresh_prep = run_prep or parse_dir is None or precomputed_prep is not None
@@ -1791,11 +1808,13 @@ def run_case(
                 timeout=EXTRACT_TIMEOUT,
                 end_monotonic=end_monotonic,
                 seed=seed,
+                compatible_context_tokens=compatible_context_tokens,
             )
         )
         raw_counter = (
             counter_factory(chat)
             if counter_factory is not None
+            else tokens.CompatibleCounter(chat) if compatible_context_tokens is not None
             else tokens.counter_for(chat, http=http_pool)
         )
         timed_counter = TimedTokenCounter(raw_counter)
@@ -1804,7 +1823,8 @@ def run_case(
         info["generation_options"] = {
             "temperature": 0,
             "seed": seed,
-            "enable_thinking": False,
+            **({"enable_thinking": False} if compatible_context_tokens is None else
+               {"provider": "openai-compatible", "context_tokens": compatible_context_tokens}),
             "max_tokens_default": getattr(chat, "max_tokens", reply_cap),
             "reply_budget_stages": "context_lifted_caps" if reply_budget == "context" else "baseline",
             "timeout_env": os.environ.get("KEI_EXTRACT_TIMEOUT"),
@@ -2109,6 +2129,7 @@ def run_batch_cases(
     )
     if (warm_docling or resolved_cache_mode == "warm_docling") and any_frozen_or_holdout:
         raise PermissionError("Frozen execution blocked: warm_docling is forbidden in frozen mode")
+    _check_compatible(shared_kwargs.get("compatible_context_tokens"), any_frozen_or_holdout)
     for item in normalized:
         kw = item["kwargs"]
         is_frozen = bool(kw.get("frozen", False))
@@ -2275,6 +2296,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--run-prep", action="store_true")
     parser.add_argument("--server", default=DEFAULT_SERVER)
+    parser.add_argument("--compatible-context-tokens", type=int,
+                        help="Use a compatible Chat Completions server without /tokenize for unfrozen runs.")
     parser.add_argument("--ocr-url", default=DEFAULT_OCR_URL)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--ocr-model", default=DEFAULT_OCR_MODEL)
@@ -2319,6 +2342,7 @@ def main(argv: list[str] | None = None) -> int:
         "reading": "source_spans",
         "document_overflow": "batches",
         "batches_version": 2,
+        "object_batches": "split",
     }
     if args.form_layout:
         article_opts["form_layout"] = args.form_layout
@@ -2349,6 +2373,7 @@ def main(argv: list[str] | None = None) -> int:
                 warm_docling=args.warm_docling,
                 cache_mode=args.cache_mode,
                 server=args.server,
+                compatible_context_tokens=args.compatible_context_tokens,
                 ocr_url=args.ocr_url,
                 model=args.model,
                 ocr_model=args.ocr_model,
@@ -2389,6 +2414,7 @@ def main(argv: list[str] | None = None) -> int:
         parse_dir=resolved_parse_dir,
         run_prep=args.run_prep,
         server=args.server,
+        compatible_context_tokens=args.compatible_context_tokens,
         ocr_url=args.ocr_url,
         model=args.model,
         ocr_model=args.ocr_model,

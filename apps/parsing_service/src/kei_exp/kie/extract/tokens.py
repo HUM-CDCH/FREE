@@ -2,7 +2,7 @@
 
 For vLLM, `/tokenize` renders the adapter's `tokenize_body` with the served model's chat template and tokenizer.
 It returns the input count and served context (`max_model_len`). Exact counts are checked against the reported
-prompt usage after inference. Codex CLI and Claude Code supply their own upper-bound policies, and GLiFormer
+prompt usage after inference. Compatible HTTP, Codex CLI and Claude Code have upper-bound policies. GLiFormer
 supplies a native counter for field reads.
 """
 from __future__ import annotations
@@ -234,10 +234,33 @@ class TokenCounter:
         return response.json()
 
 
+class CompatibleCounter(TokenCounter):
+    """Reserve UTF-8 bytes for the complete input, including a second copy of the schema in response_format."""
+    upper_bound = True
+
+    def __init__(self, chat):
+        from kei_exp.kie.extract.llm import COMPATIBLE_FRAMING
+        policy = "openai-compatible:utf8-budget-v1"
+        self.framing = COMPATIBLE_FRAMING
+        super().__init__(policy, chat.model, chat.context_tokens, _chat=chat,
+                         _serving=_digest([policy, self.framing, chat.url, chat.model, chat.context_tokens]))
+
+    def request_tokens(self, system: str, user: str, schema: dict | None = None) -> int:
+        body = self._chat.request_body(system=system, user=user, schema=schema)
+        body.pop("max_tokens")  # generation has its own reserve
+        return self.framing + len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+
+    def identity(self) -> dict:
+        return {**super().identity(), "input_counting": "upper_bound"}
+
+
 def counter_for(chat: Countable, *, http: Http = requests) -> TokenCounter:
     """The counter of the endpoint `chat` sends to, with the context that endpoint serves now."""
     from kei_exp.kie.extract.claude_code import ClaudeCodeChat
     from kei_exp.kie.extract.codex import CodexChat
+    from kei_exp.kie.extract.llm import CompatibleChat
+    if isinstance(chat, CompatibleChat):
+        return CompatibleCounter(chat)
     if isinstance(chat, (CodexChat, ClaudeCodeChat)):
         return chat.counter()
     base = chat.url.split("/v1/", 1)[0].rstrip("/")

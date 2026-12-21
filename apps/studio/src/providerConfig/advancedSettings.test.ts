@@ -19,7 +19,8 @@ describe('current Article controls', () => {
   })
 
   it('omits unset factors and keeps a stable key order', () => {
-    const { document_overflow, batches_version, row_blocks, ...preferences } = REFERENCE_ARTICLE
+    const { document_overflow, batches_version, row_blocks, object_batches, ...preferences } = REFERENCE_ARTICLE
+    expect(object_batches).toBe('split')
     expect(document_overflow).toBe('batches')
     expect(batches_version).toBe(2)
     expect(row_blocks).toBe('auto')

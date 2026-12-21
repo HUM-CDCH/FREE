@@ -8,6 +8,12 @@ manifests, deployment details and credentials out of version control. Give
 the inference process only blind PDFs, schemas and preparation artifacts.
 Keep labels in a separate environment until predictions are sealed.
 
+For development runs of `infer_pilot.py` against a compatible server without
+`/tokenize`, pass `--compatible-context-tokens` with its context size alongside
+`--server` and `--model`. The server must accept seeded, schema-constrained
+Chat Completions at `/v1/chat/completions` and return token usage. The run
+records a conservative UTF-8 budget. Frozen and holdout runs retain exact tokenization.
+
 ## Prepare a development batch
 
 Each case in `$CORPUS` has its own directory containing `input.pdf` and
