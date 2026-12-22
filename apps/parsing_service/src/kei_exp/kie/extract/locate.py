@@ -13,7 +13,7 @@ import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
-from functools import lru_cache
+from functools import cached_property, lru_cache
 
 from ftfy import fix_text
 
@@ -46,6 +46,38 @@ class BlockText:
             chars.append(text[span.start:span.end])
             origins += [(segment, offset) for offset in range(span.start, span.end)]
         return cls("".join(chars), tuple(origins))
+
+    @cached_property
+    def _normal(self) -> _Normal:
+        return normalise(self.text)
+
+    @cached_property
+    def _spaced(self) -> str:
+        # A view space groups digits only where it stands for one grouping character (`1\t234` is two numbers).
+        view = self._normal
+        return "".join("\t" if char == " " and (end - start != 1 or self.text[start] not in GROUPING) else char
+                       for char, (start, end) in zip(view.text, view.ranges))
+
+    @cached_property
+    def _runs(self) -> dict[str, list[tuple[int, int, int]]]:
+        """Per segment, consecutive raw offsets [start, end) and the shift from raw to block position.
+
+        A segment can recur, even at the same offsets. Keep every run, including in directly built cell pairs.
+        """
+        runs: dict[str, list[tuple[int, int, int]]] = {}
+        index = 0
+        while index < len(self.origins):
+            origin = self.origins[index]
+            if origin is None:
+                index += 1
+                continue
+            segment, start = origin
+            shift = index - start
+            index += 1
+            while index < len(self.origins) and self.origins[index] == (segment, index - shift):
+                index += 1
+            runs.setdefault(segment, []).append((start, index - shift, shift))
+        return runs
 
 
 @dataclass(frozen=True)
@@ -244,10 +276,8 @@ def locate(block: BlockText, quote: str, *, within: tuple[int, int] | None = Non
     needle = normalise(quote).text
     if not needle:
         return []
-    view = normalise(block.text)
-    # A view space is a grouping space only where it stands for one source character that is (`1\t234` is two numbers).
-    spaced = "".join("\t" if char == " " and (end - start != 1 or block.text[start] not in GROUPING) else char
-                     for char, (start, end) in zip(view.text, view.ranges)) if numeric else None
+    view = block._normal
+    spaced = block._spaced if numeric else None
     found = []
     for start in _occurrences(view.text, needle, numeric, spaced):
         end = start + len(needle)
@@ -272,7 +302,7 @@ def nearly(block: BlockText, quote: str, bound: int, *, within: tuple[int, int] 
     as `locate` compares (word boundaries included), at its fewest edits; fits starting within `bound` of each other
     are one place. Seeded by exact pieces of the quote: of `bound + 1` disjoint pieces, at least one is unedited. Text
     so repetitive that the pieces seed more than `NEAR_PLACES` places gives none: one place could not be told apart."""
-    needle, view = normalise(quote).text, normalise(block.text)
+    needle, view = normalise(quote).text, block._normal
     size = len(needle) // (bound + 1)
     if size < 4:
         return []
@@ -348,10 +378,16 @@ def printed(text: str) -> str:
 
 def raw_range(block: BlockText, spans: list[Span]) -> tuple[int, int]:
     """The block-text range a located span list covers, separators included."""
-    positions = [index for index, origin in enumerate(block.origins)
-                 if origin is not None and any(origin[0] == span.segment_id and span.start <= origin[1] < span.end
-                                               for span in spans)]
-    return positions[0], positions[-1] + 1
+    first, last = len(block.origins), 0
+    for span in spans:
+        for start, end, shift in block._runs.get(span.segment_id, ()):
+            if end <= span.start or start >= span.end:
+                continue
+            first = min(first, max(start, span.start) + shift)
+            last = max(last, min(end, span.end) + shift)
+    if not last:
+        raise IndexError("list index out of range")
+    return first, last
 
 
 def forms(value: object) -> list[str]:

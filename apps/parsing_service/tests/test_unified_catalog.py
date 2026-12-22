@@ -1021,6 +1021,45 @@ def test_heading_context_that_does_not_fit_is_left_out_and_reported():
     assert not any("Beschreibung" in call["user"] for call in chat.calls if call["system"].startswith("You extract structured"))
 
 
+@pytest.mark.parametrize("child", [False, True])
+def test_entry_releases_lookup_views_before_inherited_value_verification(monkeypatch, child):
+    import gc
+    import weakref
+
+    source = evidence("1. Material: Bronze.\n7. Knife." if child else "Kreis Bronze\n7. Knife.")
+    schema = {"recordDescription": "One find.", "schemaNodes": [{"id": "m", "name": "material", "type": "string"}]}
+    make_view = unified._view
+    views = []
+
+    def observe(*args, **kwargs):
+        view = make_view(*args, **kwargs)
+        views.append(weakref.ref(view))
+        return view
+
+    monkeypatch.setattr(unified, "_view", observe)
+    held = []
+
+    def model(system, user, reply_schema):
+        if system.startswith("You find where records begin"):
+            places = [["L1", "record", "1."]] if child else [["L1", "other", None], ["L2", "record", "7."]]
+            return {"places": places, "begins_inside_record": False, "ends_inside_record": False}
+        if system.startswith("You list the records printed inside"):
+            return {"children": [["L2", "L2", "7."]] if child else []}
+        if system.startswith("You extract structured data from one record"):
+            return {"material": candidate("Bronze", "Bronze")}
+        if system.startswith("Read the source independently"):
+            gc.collect()
+            assert views
+            held.append([view.text for ref in views if (view := ref()) is not None])
+            return {key: "Bronze" for key in reply_schema["properties"]}
+        raise AssertionError(system)
+
+    result, _ = extract(source, model, schema=schema, entry_version=13)
+    assert held == [[]]
+    assert result["records"][-1]["material"] == "Bronze"
+    assert any(link["path"] == ["records", len(result["records"]) - 1, "material"] for link in result["evidence"])
+
+
 def table_passage(rows: list[list[str]], separator: str = " | ") -> Passage:
     """A table whose rows are lines and whose cells are separated by " | ", every cell with its own box."""
     lines, cells, offset = [], [], 0

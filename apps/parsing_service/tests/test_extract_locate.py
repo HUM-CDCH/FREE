@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from kei_exp.kie.blocks import Span
-from kei_exp.kie.extract.locate import GAP, BlockText, _bounded, forms, locate, nearly, normalise, printed
+from kei_exp.kie.extract.locate import GAP, BlockText, _bounded, forms, locate, nearly, normalise, printed, raw_range
 
 TEXT = "9. Großenhain. Fdpl. Mühle. Mbl. 2457 (4335). FA: G. Groß-\nsteingrab mit ﬂacher Schale."
 SECOND = "Mus. Halle 12. Mbl. 2457 steht auch hier."
@@ -236,3 +236,50 @@ def test_fragment_gap_blocks_exact_nearly_and_hyphen_join_matches_while_keeping_
     assert nearly(view, "with Groß- steingrab and", 3) == []
     (exact,) = locate(view, "Mbl. 2457")
     assert exact == [Span(segment_id="p4_s0", start=frag1.index("Mbl. 2457"), end=frag1.index("Mbl. 2457") + 9)]
+
+
+def test_exact_numeric_and_near_matches_normalise_the_block_only_once(monkeypatch):
+    from kei_exp.kie.extract import locate as lookup
+
+    block = one(f"Log 123. {NOTE} End.")
+    inputs = []
+
+    def counted(text):
+        inputs.append(text)
+        return normalise(text)
+
+    monkeypatch.setattr(lookup, "normalise", counted)
+    assert locate(block, "Log")
+    assert locate(block, "123", numeric=True)
+    assert nearly(block, NOTE.replace("small ", ""), 6)
+    assert inputs.count(block.text) == 1
+
+
+def test_raw_range_covers_all_intersections_in_block_order_even_when_raw_offsets_repeat_or_jump():
+    view = BlockText("abc" + GAP + "defabc", (
+        ("a", 8), ("a", 9), ("a", 10), None, ("b", 15), ("a", 4), ("a", 5), ("a", 8), ("a", 9), ("a", 10),
+    ))
+    repeated = Span(segment_id="a", start=9, end=10)
+    assert raw_range(view, [repeated]) == (1, 9)
+    assert raw_range(view, [Span(segment_id="a", start=5, end=8), Span(segment_id="b", start=10, end=20)]) == (4, 7)
+    assert raw_range(view, [Span(segment_id="a", start=6, end=9)]) == (0, 8)
+    assert raw_range(view, [repeated, repeated]) == (1, 9)
+
+
+def test_raw_range_raises_when_no_origin_matches():
+    view = BlockText("a\nb", (("a", 0), None, ("a", 2)))
+    absent = Span(segment_id="a", start=1, end=2)
+    for spans in ([], [absent], [Span(segment_id="b", start=0, end=3)]):
+        with pytest.raises(IndexError):
+            raw_range(view, spans)
+    with pytest.raises(IndexError):
+        raw_range(BlockText.of([]), [absent])
+
+
+def test_numeric_and_text_lookups_share_the_block_but_keep_their_own_spacing_and_limits():
+    view = one("Mühle 1 234 and 1\t234")
+    assert len(locate(view, "234")) == 2
+    (number,) = locate(view, "234", numeric=True)
+    assert raw_range(view, number) == (18, 21)
+    assert locate(view, "234", numeric=True, within=(0, 11)) == []
+    assert len(locate(view, "234", within=(0, 11))) == 1

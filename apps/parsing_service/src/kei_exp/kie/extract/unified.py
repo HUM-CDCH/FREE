@@ -2500,9 +2500,10 @@ class _Run:
                     if is_v13 and parent
                     else frozenset()
                 )
-                context = _view(list(window.heading), self.texts, breaks=cb) if heading_context and window.heading else None
                 found += _Checker(view, shown, index, self.nodes, self.tables, enclosing=True,
-                                  context=context, heading_context=heading_context, fragments=fragments,
+                                  context=_view(list(window.heading), self.texts, breaks=cb)
+                                  if heading_context and window.heading else None,
+                                  heading_context=heading_context, fragments=fragments,
                                   table_row_grounding=entry_version >= 10,
                                   select=partial(catalog_selections.select, tools=self.source_tools, window=window)
                                   if self.select_fields else None, select_fields=self.select_fields,
@@ -2518,6 +2519,9 @@ class _Run:
         out.found, out.items = _merged(found, view, _edges(replies), out.issues, number)
         replies = self._record_evidence(units, heading, parent, replies, out, view,
                                         context_breaks=context_breaks, strict_context=is_v13)
+        # A pending verification keeps this frame via NeedsCall until the other entries have been planned.
+        # Release the block and its lookup indexes before that suspension.
+        del view
         self._verify(number, replies, out, owned=units, parent=parent, settled=verify,
                      breaks=breaks, admitted=heading, context_breaks=context_breaks, strict_breaks=is_v13)
         in_source = lambda unit: (self.order[unit.segment], unit.start, unit.end)
@@ -2527,8 +2531,7 @@ class _Run:
             if is_v13 and self.break_index is not None
             else frozenset()
         )
-        view = _view(settle_units, self.texts, breaks=settle_breaks)
-        out.contest = self._settle(number, out, view)
+        out.contest = self._settle(number, out, _view(settle_units, self.texts, breaks=settle_breaks))
         # Keep an extracted value whose quote remains missing or unlocated, without Evidence.
         for each in out.found:
             if each.kind == "rejected" and each.reason in UNCITED:
