@@ -9,7 +9,7 @@ PDF only leaves links without boxes.
 
 A span counts code points of canonical text, which is not the PDF's (line joins, hyphens, ligatures, quotation
 marks), so the value is found again among the characters under the anchor's box: never by searching for the value
-alone, only where it and its surroundings print exactly once. From the PDF's own characters a placement is
+alone, only where the value and its surroundings anchor the match. From the PDF's own characters a placement is
 deterministic; one from the page image (`scan_mark`) also depends on a reading that may fail or run out of time, so a
 later placement of the same link may differ, and a snapshot, whose identity digests its links, is then another one.
 """
@@ -70,9 +70,9 @@ def folded(chars: Iterable[str]) -> tuple[str, list[int]]:
 
 def value_boxes(text: str, start: int, end: int, characters: Sequence[tuple[str, Box]]) -> list[Box] | str:
     """One box per printed line for `text[start:end]` among `characters` (those under the anchor's box, in pdfium's
-    order), or the reason there is none. The value with CONTEXT folded characters on each side must occur exactly once;
-    while it occurs more often the surroundings double, until unique or the whole text. Where the text ends first,
-    nothing else may print before, or after, under the box."""
+    order), or the reason there is none. Starting with CONTEXT folded characters on each side, the surroundings
+    double until the match is unique or covers the whole text. In the latter case try each non-overlapping
+    match. Where the text ends before the current context, nothing else may print on that side under the box."""
     return _match(*folded(text), *folded(char for char, _ in characters), [box for _, box in characters], start, end)
 
 
@@ -127,6 +127,14 @@ def _under(characters: Sequence[tuple[str, Box]], anchors: Sequence[Box]) -> lis
     return [(char, box) for char, box in characters if any(
         x0 - UNDER_PT <= (box[0] + box[2]) / 2 <= x1 + UNDER_PT
         and y0 - UNDER_PT <= (box[1] + box[3]) / 2 <= y1 + UNDER_PT for x0, y0, x1, y1 in anchors)]
+
+
+def _under_box(characters: Sequence[tuple[str, Box]], anchor: Box, xs: np.ndarray, ys: np.ndarray) \
+        -> list[tuple[str, Box]]:
+    """The same inclusive test as _under for one box, using centres in PDFium order."""
+    x0, y0, x1, y1 = anchor
+    inside = (x0 - UNDER_PT <= xs) & (xs <= x1 + UNDER_PT) & (y0 - UNDER_PT <= ys) & (ys <= y1 + UNDER_PT)
+    return [characters[i] for i in np.flatnonzero(inside)]
 
 
 def page_characters(document: pdfium.PdfDocument, number: int,
@@ -328,9 +336,12 @@ def place(wanted: tuple[str, list[tuple[int, int]], list[Box]], characters: Sequ
     boxes; otherwise the reason."""
     text, spans, anchors = wanted[:3]
     under = _under(characters, anchors)
+    return _placed((value_boxes(text, start, end, under) for start, end in spans), anchors)
+
+
+def _placed(matches: Iterable[list[Box] | str], anchors: Sequence[Box]) -> list[list[float]] | str:
     boxes: list[Box] = []
-    for start, end in spans:
-        found = value_boxes(text, start, end, under)
+    for found in matches:
         if isinstance(found, str):
             return found
         boxes += found
@@ -344,14 +355,46 @@ def _inside(boxes: Sequence[Sequence[float]], anchors: Sequence[Box]) -> bool:
                    for x0, y0, x1, y1 in anchors) for a, b, c, d in boxes)
 
 
+def _place_group(parts: list[_Part], under: Sequence[tuple[str, Box]]) -> None:
+    """Fold the canonical and printed text once for all spans sharing this anchor."""
+    seg, hay = folded(parts[0].text), folded(char for char, _ in under)
+    boxes = [box for _, box in under]
+    for part in parts:
+        matches = (_match(*seg, *hay, boxes, start, end) for start, end in part.spans)
+        placed = _placed(matches, part.anchors)
+        if isinstance(placed, str):
+            part.reason = placed
+        else:
+            part.placed_boxes = placed
+
+
+def _place_native_page(parts: list[_Part], characters: Sequence[tuple[str, Box]]) -> None:
+    """Group searches on one page. Publication still walks links and occurrences in their original order."""
+    grouped: dict[tuple[str, tuple[Box, ...]], list[_Part]] = {}
+    for part in parts:
+        grouped.setdefault((part.text, tuple(map(tuple, part.anchors))), []).append(part)
+    centres = None
+    for (_, anchors), group in grouped.items():
+        if len(grouped) == 1 or len(anchors) != 1:
+            under = _under(characters, anchors)
+        else:
+            if centres is None:
+                centres = (
+                    np.fromiter(((b[0] + b[2]) / 2 for _, b in characters), dtype=np.float64, count=len(characters)),
+                    np.fromiter(((b[1] + b[3]) / 2 for _, b in characters), dtype=np.float64, count=len(characters)),
+                )
+            under = _under_box(characters, anchors[0], *centres)
+        _place_group(group, under)
+
+
 def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | None, *,
                 desktop_deadline: float | None = None) -> Counter:
     """Places a value mark on every link of `links` it can, in place, from `pdf` (the run's `input.pdf`; None for a
     caller with no run directory). The PDF is opened once and read a page at a time, under the process-wide pdfium
-    lock only while pdfium runs, for the pages the links cite; a page is rendered only where an OCR-read block is placed
-    on, and its image is dropped before the next page is read. A value on a block the OCR model read is placed only on
-    a registered page and only where each of its boxes is on the image's ink: its position is the text layer's, which
-    may be shifted against the image. Where that places none, the block's own crop of the page image is read for its
+    lock only while pdfium runs, for the pages the links cite. A page is rendered only where an OCR-read block is
+    placed on it. A value on such a block is placed from the text layer only on a registered page and only where
+    each of its boxes is on the image's ink, since the text layer may be shifted against the image.
+    Where that places none, the block's own crop of the page image is read for its
     words (`scan_mark`), for at most SCAN_SECONDS a call; without the reader installed the link keeps what it had.
     Returns the counts the extraction logs: `spans` (links a mark is placed for), `placed`, `scan` (those of them
     placed from the page image), and every refusal by its reason: the page image's, as `scan: ...`, where it was
@@ -372,6 +415,8 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
             for occ in occurrences:
                 for part in occ:
                     pages.setdefault(part.page, []).append(part)
+    # Native work can spend time needed by a later scan, even in a later call in the same Desktop round.
+    ocr_pages = {number for number, parts in pages.items() if any(part.ocr for part in parts)}
     if pdf is not None and desktop_deadline is not None and any(
         part.ocr and not part.is_cell and len(part.anchors) == 1 for group in pages.values() for part in group
     ) and scan_mark.available(desktop=True):
@@ -392,7 +437,7 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
                 if document is None or not 1 <= number <= length:
                     raise ValueError(number)
                 with pdfium_lock:
-                    read = page_characters(document, number, render=any(part.ocr for part in todo))
+                    read = page_characters(document, number, render=number in ocr_pages)
             except Exception:  # noqa: BLE001 - isolate rendering errors to this page
                 for part in todo:
                     part.reason = "pdf unreadable"
@@ -402,6 +447,10 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
                     part.reason = "rotated page"
                 continue
             characters, image = read
+            # Building the arrays costs more than a couple of individual searches on sparse pages.
+            if not ocr_pages and desktop_deadline is None and len(todo) > 2:
+                _place_native_page(todo, characters)
+                continue
             registered: str | None | bool = False  # False until the page is judged
             scan = None if deadline is None or image is None else scan_mark.Page(
                 image, deadline, desktop=desktop_deadline is not None)
