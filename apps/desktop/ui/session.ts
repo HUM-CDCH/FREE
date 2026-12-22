@@ -104,7 +104,7 @@ const errors: Record<string, string> = {
   source_changed: 'The local copy changed. Check the original PDF.',
   interrupted: 'Reading was interrupted. Open the project to retry.',
   source_missing: 'The saved source is missing. Check the local archive.',
-  source_incomplete: 'Some pages are incomplete. Check the listed pages and try reading with OCR.',
+  source_incomplete: incompleteSourceHelp([]).summary,
   cancelled: 'Cancelled.',
   connection_missing: 'Choose a connection before sending.',
   invalid_connection: 'Check the base URL, model ID and API key.',
@@ -199,6 +199,18 @@ export function errorCodeOf(error: unknown): string {
 export function explain(reason: unknown): string {
   const code = errorCodeOf(reason)
   return Object.hasOwn(errors, code) ? errors[code]! : 'Check the inputs and try again.'
+}
+
+export function incompleteSourceHelp(pages: readonly number[]) {
+  const affected = pages.length === 1 ? `page ${pages[0]}` : `pages ${pages.join(', ')}`
+  const scope = !pages.length ? 'the entire PDF' : pages.length > 10 ? `${pages.length} pages` : affected
+  const steps = 'In the project, choose Reprocess from the PDF menu, enable Local OCR, then start a new extraction.'
+  return {
+    code: 'source_incomplete',
+    summary: `FREE could not fully read ${scope}. ${steps}`,
+    detail: (pages.length > 10 ? `Check ${affected}. ` : '')
+      + 'Retry and Resume use the same incomplete PDF revision. Your saved values and review decisions are kept.',
+  }
 }
 
 /** IPC rejects with code strings. Preserve human-readable validation errors from local UI code. */

@@ -954,6 +954,23 @@ def _recognize_plans(device, pdf, book, plans, path, dpi=DPI):
     return Transcription({}, records), plans
 
 
+def _stop_repeated_prose(processor, prompt_length):
+    """Surya can describe a picture in a loop instead of emitting the requested HTML."""
+    saw_markup = False
+
+    def stop(input_ids, scores, **kwargs):
+        nonlocal saw_markup
+        # One crop per generation. Never interrupt structured output (e.g. repeated table cells).
+        if saw_markup or (input_ids.shape[1] - prompt_length) % 128:
+            return False
+        raw = processor.batch_decode(input_ids[:, prompt_length:], skip_special_tokens=True)[0]
+        saw_markup = "<" in raw
+        # The normal repeat check rejects this reply and runs the existing recovery path.
+        return not saw_markup and _has_repeat_loop(raw)
+
+    return stop
+
+
 def _surya_generate_fn(processor, model, device, dtype):
     def _generate(image, prompt_text, max_new_tokens, *, temperature=None, top_p=None):
         scaled = _scale_to_fit(image)
@@ -968,6 +985,8 @@ def _surya_generate_fn(processor, model, device, dtype):
             ids = batch.input_ids if hasattr(batch, "input_ids") else batch["input_ids"]
             count = int(ids.shape[1])
             gen_kwargs = {"max_new_tokens": max_new_tokens}
+            if prompt_text == HIGH_ACCURACY_BBOX_PROMPT:
+                gen_kwargs["stopping_criteria"] = [_stop_repeated_prose(processor, count)]
             if temperature is not None and temperature > 0:
                 gen_kwargs["do_sample"] = True
                 gen_kwargs["temperature"] = temperature

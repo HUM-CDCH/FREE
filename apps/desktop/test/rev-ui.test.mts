@@ -33,7 +33,7 @@ registerHooks({
 const { default: DocumentHistory } = await import('../../studio/src/DocumentHistory')
 const { default: ValueHistory } = await import('../../studio/src/ValueHistory')
 const { default: ExtractionCompareView } = await import('../../studio/src/ExtractionCompareView')
-const { explain, hasOpenJob, Session } = await import('../ui/session.ts')
+const { explain, hasOpenJob, incompleteSourceHelp, Session } = await import('../ui/session.ts')
 const {
   dispatchCompareEvidence,
   navigateWithFlush,
@@ -498,6 +498,46 @@ test('desktopDurableApi enforces fail-closed HTTP guard and maps every DurableAp
     setDefaultDurableApiForbidden(false)
     globalThis.fetch = originalFetch
   }
+})
+
+test('Review explains an incomplete source using the pages pinned to the failed extraction', async () => {
+  const env = setupJsdom()
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(env.container)
+  const job = makeJob({ state: 'failed', error: 'source_incomplete' })
+  job.inputs.incompletePages = [1, 3, 4, 6, 7, 8]
+  const state = makeDurableState({ status: 'FAILED', failure: { code: 'source_incomplete' } })
+  const page = makeDurablePage(undefined, { status: 'FAILED' })
+  const api = createDesktopDurableApi(async <T,>(method: string): Promise<T> => {
+    if (method === 'durableRead') return state as T
+    if (method === 'durablePage') return page as T
+    return null as T
+  })
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(DurableApiProvider, { api },
+        React.createElement(Review, { job, selection: createSelectionChannel() })))
+    })
+    assert.match(env.container.textContent, /pages 1, 3, 4, 6, 7, 8.*Reprocess.*Local OCR.*new extraction/)
+    assert.doesNotMatch(env.container.textContent, /Retry continues/)
+    const details = env.container.querySelector<HTMLButtonElement>('[aria-label="Run details"]')
+    assert.ok(details)
+    await React.act(async () => { details.click() })
+    assert.match(env.container.textContent, /Retry and Resume use the same incomplete PDF revision/)
+    assert.match(env.container.textContent, /source_incomplete/)
+  } finally {
+    await React.act(async () => { root.unmount() })
+    env.cleanup()
+  }
+})
+
+test('Incomplete PDF guidance stays short for long page lists and includes every page in details', () => {
+  const pages = Array.from({ length: 20 }, (_, i) => 2 * i + 1)
+  const { summary, detail } = incompleteSourceHelp(pages)
+  assert.match(summary, /20 pages/)
+  assert.ok(detail.includes(pages.join(', ')))
+  assert.match(incompleteSourceHelp([7]).summary, /page 7\./)
+  assert.match(explain('source_incomplete'), /Reprocess.*Local OCR/)
 })
 
 test('Review (Studio DurableResults host): flush guard, secret rejection, admission lock preserving drafts, onDisplayedCut, and onOpenSavedCorrection', async () => {

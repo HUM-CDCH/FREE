@@ -272,6 +272,51 @@ class SuryaHelpers(unittest.TestCase):
         loop_with_tail = ("<div>loop</div>" * 12) + ("x" * 50)
         self.assertTrue(pdf._has_repeat_loop(loop_with_tail))
 
+    def test_stop_repeated_prose_ignores_prompt_and_structured_output(self):
+        decoded = []
+
+        def decode(tokens, **kwargs):
+            decoded.append(tokens.shape[1])
+            return [response]
+
+        processor = SimpleNamespace(batch_decode=decode)
+        stop = pdf._stop_repeated_prose(processor, 17)
+        response = "A description of a picture."
+        self.assertFalse(stop(torch.zeros(1, 17 + 127), None))
+        self.assertFalse(stop(torch.zeros(1, 17 + 128), None))
+        response = "The same description. " * 20
+        self.assertTrue(stop(torch.zeros(1, 17 + 256), None))
+        self.assertEqual(decoded, [128, 256])
+
+        stop = pdf._stop_repeated_prose(processor, 17)
+        response = "<div><table>" + "<td>1</td>" * 30
+        self.assertFalse(stop(torch.zeros(1, 17 + 128), None))
+        self.assertFalse(stop(torch.zeros(1, 17 + 256), None))
+        self.assertEqual(decoded, [128, 256, 128])
+
+    def test_repeated_prose_is_retried_and_never_accepted_as_ocr(self):
+        loop = "A repeated description. " * 20
+        valid = '<div data-label="Text" data-bbox="0 0 1000 1000">Recovered</div>'
+        processor, model, calls = _make_surya_mocks(
+            lambda idx, *_: (loop, 128) if idx == 0 else (valid, 20))
+        stops = []
+
+        class CheckedModel(model):
+            def generate(self, **kwargs):
+                tokens = super().generate(**kwargs)
+                stop, = kwargs["stopping_criteria"]
+                stops.append(stop(tokens, None))
+                return tokens
+
+        generate = pdf._surya_generate_fn(processor(), CheckedModel(None), "cpu", torch.float32)
+        with Image.new("RGB", (280, 280)) as image:
+            raw, _, _, capped, errored, failed_text, _ = generate(image, pdf.HIGH_ACCURACY_BBOX_PROMPT, 2048)
+        self.assertEqual(stops, [True, False])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(raw, valid)
+        self.assertFalse(capped or errored)
+        self.assertTrue(failed_text)
+
     def test_parse_surya_full_page_html(self):
         raw = (
             "```html\n"

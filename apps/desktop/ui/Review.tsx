@@ -6,7 +6,7 @@ import { useDurableApi, type DurableResultsFlushHandle } from '../../studio/src/
 import { createDurableReader, useKeyedController, type DurableReader } from '../../studio/src/durableReader'
 import { DurableResults } from '../../studio/src/DurableResults'
 import type { CurrentResultSchema } from '../../studio/src/resultSchema'
-import { jobStatus, type DesktopJobSummary } from './session.ts'
+import { incompleteSourceHelp, jobStatus, type DesktopJobSummary } from './session.ts'
 
 export type ReviewFlushHandle = DurableResultsFlushHandle
 
@@ -127,6 +127,7 @@ export default function Review({
           {...results}
           key={cutKey}
           attempt={attempt}
+          failureHelp={job.error === 'source_incomplete' ? incompleteSourceHelp(job.inputs.incompletePages) : undefined}
           reader={effectiveReader}
           initialCut={initialCut}
           drafts={effectiveDrafts}
