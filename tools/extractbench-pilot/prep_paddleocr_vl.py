@@ -53,10 +53,10 @@ DEFAULT_SPOTTING_MAX_PIXELS: Final[int] = 2048 * 28 * 28  # 1,605,632
 DEFAULT_CONCURRENCY: Final[int] = 4
 DEFAULT_TIMEOUT: Final[float] = 180.0
 # Without an explicit threshold the detector left out whole tables that it scores between 0.3 and 0.5.
-DEFAULT_LAYOUT_THRESHOLD: Final[float] = 0.3
-DEFAULT_TABLE_BANDS: Final[int] = 3
+DEFAULT_LAYOUT_THRESHOLD: Final[float] = pr.VL_LAYOUT_THRESHOLD
+DEFAULT_TABLE_BANDS: Final[int] = pr.VL_TABLE_BANDS
 DEFAULT_RETRIES: Final[int] = 3
-TEXT_RULES_VERSION: Final[int] = 4  # Empty bands cannot replace a partial table containing text.
+TEXT_RULES_VERSION: Final[int] = pr.VL_TEXT_RULES  # Empty bands cannot replace a partial table containing text.
 
 # Matches `apps/parsing_service/src/kei_exp/pages.py:24` decompression-bomb / OOM cap.
 MAX_RENDER_PIXELS: Final[int] = 178_956_970

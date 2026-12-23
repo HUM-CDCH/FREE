@@ -248,6 +248,16 @@ def test_skip_requires_exact_recipe(batch: list[str], tmp_path: Path) -> None:
         assert json.loads((out / "prep_summary.json").read_text())["failed_cases"] == 1
 
 
+def test_skip_rejects_previous_band_recovery_rules(batch: list[str], tmp_path: Path, monkeypatch) -> None:
+    with monkeypatch.context() as patch:
+        patch.setattr(vl, "TEXT_RULES_VERSION", 3)
+        assert vl.main(batch) == 0
+    result = tmp_path / "out/good/result/result.json"
+    previous = result.read_bytes()
+    assert vl.main(batch) == 1
+    assert result.read_bytes() == previous
+
+
 def test_manifests_isolate_missing_input_and_protect_destinations(batch: list[str], tmp_path: Path) -> None:
     manifest = tmp_path / "cases.json"
     argv = batch + ["--manifest", str(manifest)]

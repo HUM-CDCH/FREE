@@ -31,6 +31,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 RESULT_VERSION: Final[int] = 5
 MANIFEST: Final[str] = "result.json"
 DEFAULT_DPI: Final[int] = 250
+# The preparer and the two sides of a frozen evaluation must agree on these defaults.
+VL_TEXT_RULES: Final[int] = 4
+VL_LAYOUT_THRESHOLD: Final[float] = 0.3
+VL_TABLE_BANDS: Final[int] = 3
 _HASH_CHUNK: Final[int] = 1 << 20
 
 PointBox = tuple[float, float, float, float]  # (left, top, right, bottom) in top-left PDF points
@@ -139,6 +143,36 @@ def result_digest(hashes: Mapping[int, str]) -> str:
     return hashlib.sha256(
         canonical_json({"pages": {str(n): hashes[n] for n in sorted(hashes)}})
     ).hexdigest()
+
+
+def vl_settings(recipe: Mapping[str, Any]) -> dict[str, Any]:
+    """Read the actual settings without filling in missing values from an older recipe."""
+    config = recipe["config"]
+    settings = {"text_rules": recipe.get("text_rules")}
+    if config["mode"] != "spotting":
+        settings.update(layout_threshold=config.get("layout_threshold"), table_bands=config.get("table_bands"))
+    return settings
+
+
+def frozen_vl_settings(candidate: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve the candidate's optional overrides against the defaults in the frozen code."""
+    settings: dict[str, Any] = {"text_rules": VL_TEXT_RULES}
+    if candidate.get("ocr_mode", "layout") != "spotting":
+        settings.update(layout_threshold=VL_LAYOUT_THRESHOLD, table_bands=VL_TABLE_BANDS)
+    pins = candidate.get("ocr_vl", {})
+    if not isinstance(pins, dict) or pins.keys() - settings.keys():
+        raise PermissionError("Invalid frozen ocr_vl settings for this mode")
+    settings.update(pins)
+    rules = settings["text_rules"]
+    threshold = settings.get("layout_threshold", VL_LAYOUT_THRESHOLD)
+    bands = settings.get("table_bands", VL_TABLE_BANDS)
+    if type(rules) is not int or rules < 1:
+        raise PermissionError("Invalid frozen ocr_vl.text_rules")
+    if type(threshold) not in (int, float) or not 0 <= threshold <= 1:
+        raise PermissionError("Invalid frozen ocr_vl.layout_threshold")
+    if type(bands) is not int or bands < 0:
+        raise PermissionError("Invalid frozen ocr_vl.table_bands")
+    return settings
 
 
 def recipe_fingerprint(recipe: Mapping[str, Any]) -> str:

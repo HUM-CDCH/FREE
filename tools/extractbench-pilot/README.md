@@ -202,6 +202,13 @@ needs `max_prep_workers` and `scan_marks`. Pin `scan_marks_available` to
 require a specific availability. Paddle candidates use `warm_shared_prep`,
 one prep worker, explicit `ocr_model` and `ocr_revision`, and optionally
 `ocr_dpi` (default 250) and VL `ocr_mode` (default `layout`).
+Frozen VL runs check the precomputed recipe before inference and record
+the settings in `run.json` under `pre.ocr_vl` for the scorer. They expect
+`text_rules` 4 and, in layout modes, `layout_threshold` 0.3 and `table_bands` 3.
+To freeze a different setting, include the override in the candidate's
+`ocr_vl` object, for example `{"table_bands": 0}`. Regenerate older inputs
+that lack these settings. For development runs, compare recipes across
+the batch before attributing a score change to the extraction code.
 
 Version 4 hashes the four Paddle modules and `kei_exp/files.py` in addition
 to earlier runtime files. Evaluation hashes cover `harness.py` and
