@@ -107,7 +107,7 @@ def _blank_and_ink_pdf(tmp_path: Path) -> Path:
 
 
 def test_inkless_figure_skips_surya_while_hybrid_tables_and_ink_crops_do_not(tmp_path, monkeypatch):
-    assert TEXT_RULES == {"native": 9, "hybrid": 6, "surya": 2}
+    assert TEXT_RULES == {"native": 9, "hybrid": 6, "surya": 3}
 
     # 1) cut="auto" with an inkless figure (ink==0.0, white pixels >= 240) and an ink-bearing figure
     pdf = _blank_and_ink_pdf(tmp_path)

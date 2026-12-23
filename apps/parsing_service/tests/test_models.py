@@ -5,6 +5,7 @@ import json
 import re
 from base64 import b64decode
 from collections.abc import Iterator
+from contextlib import suppress
 from io import BytesIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Lock, Thread, current_thread
@@ -57,6 +58,10 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        with suppress(ConnectionError):  # a client may close a looping stream before its end
+            self.reply()
+
+    def reply(self):
         fake = cast(_Server, self.server).fake
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         fake.requests.append(payload)
@@ -105,7 +110,8 @@ class _Handler(BaseHTTPRequestHandler):
             if usage == "cut":
                 return  # the connection closes with no finish reason, usage or [DONE]
             self.wfile.write(sse({"choices": [{"delta": {}, "finish_reason": finish_reason}]}))
-            self.wfile.write(sse({"choices": [], "usage": usage}))
+            if usage is not None:
+                self.wfile.write(sse({"choices": [], "usage": usage}))
             self.wfile.write(b"data: [DONE]\n\n")
         else:
             self.send_header("Content-Type", "application/json")
@@ -391,19 +397,17 @@ def test_an_output_override_leaves_the_presets_pristine(fake):
 # --- The Surya adapter over a patched RecognitionPredictor ----------------------------------------------------------
 
 
-def block(html: str, skipped: bool = False) -> SimpleNamespace:
-    return SimpleNamespace(html=html, skipped=skipped, error=False)
+def block(html: str, skipped: bool = False) -> dict:
+    return {"html": html, "skipped": skipped, "error": False}
 
 
-def bare(text: str) -> SimpleNamespace:
-    return SimpleNamespace(blocks=[block(text)], model_dump=lambda mode: {"blocks": 1})
+def page(*blocks) -> SimpleNamespace:
+    return SimpleNamespace(model_dump=lambda mode: {"blocks": list(blocks)})
 
 
-PAGE = SimpleNamespace(blocks=[block("<h2>Kreis Heide</h2>"), block("<p>Grüße: 76. Adorf.</p>"),
-                               block("<p>Figure</p>", skipped=True)], model_dump=lambda mode: {"blocks": 3})
+PAGE = page(block("<h2>Kreis Heide</h2>"), block("<p>Grüße: 76. Adorf.</p>"), block("<p>Figure</p>", skipped=True))
 # The first crop continues a section: a page number and a paragraph before any heading, as on most pages.
-LEAD = SimpleNamespace(blocks=[block("160"), block("<p>Cdorf/Stadt, G, 529. Ddorf, vS.</p>")],
-                       model_dump=lambda mode: {"blocks": 2})
+LEAD = page(block("160"), block("<p>Cdorf/Stadt, G, 529. Ddorf, vS.</p>"))
 
 
 @pytest.fixture
@@ -495,13 +499,14 @@ def test_the_records_allowance_and_decoding_settings_are_pinned_at_every_run(pre
 def test_each_crop_is_converted_on_its_own(predictor, surya_argv, scan_pdf, tmp_path):
     # Each crop is converted on its own: two tagless blocks meeting at a crop boundary stay two paragraphs,
     # where one conversion of the joined HTML would have run them into one line ("160 161").
-    predictor.return_value.side_effect = lambda images: [bare("160"), bare("161")] + [PAGE] * (len(images) - 2)
+    first = [page(block("160")), page(block("161"))]
+    predictor.return_value.side_effect = lambda images: first + [PAGE] * (len(images) - 2)
     assert exit_code(*surya_argv) is None
     markdown = (tmp_path / "surya" / f"{scan_pdf.stem}.md").read_text(encoding="utf-8")
     assert markdown.startswith("160\n\n161\n\n## Kreis Heide"), markdown[:80]
 
 
-# --- Surya's real client against the fake server, whole and streamed ------------------------------------------------
+# --- Surya's real client against the fake server, with and without live progress -----------------------------------
 
 
 def usage(input_tokens, output_tokens):
@@ -515,15 +520,15 @@ REPLIES = {
     "usage-missing": [("missing prompt answer", {"completion_tokens": 5, "total_tokens": 5})],
     "usage-lost": [("<p>again</p>" * 200, usage(888, 9000)), ("unreported final answer", None)],
 }
-# Streamed only: a reply cut off before its finish reason is retried, and the first piece reaches the sink
+# With a sink: a reply cut off before its finish reason is retried, and the first piece reaches the sink
 # before the reply is complete (the server holds the rest until the sink has it, five seconds at most).
-STREAMED_ONLY = {"stream-cut": [("half an answer", "cut"), ("whole answer", usage(5, 2))],
-                 "stream-early": [("early answer", usage(4, 2))]}
+WITH_SINK = {"stream-cut": [("half an answer", "cut"), ("whole answer", usage(5, 2))],
+             "stream-early": [("early answer", usage(4, 2))]}
 
 
 class SuryaClient:
     """Surya's request/retry helpers over the real OpenAI client against the fake server, one 16 px page per prompt:
-    whole with no sink, or streamed into `sink`, which sets the fake's token_seen on stream-early's first piece.
+    the loop check streams even without a sink. A live sink sets the fake's token_seen on stream-early's first piece.
     Exercises the real OpenAI client and Surya request/retry helpers, not a fabricated BatchOutputItem."""
 
     def __init__(self, fake: FakeVllm) -> None:
@@ -538,13 +543,13 @@ class SuryaClient:
             self.fake.token_seen.set()
 
     def generate(self, live) -> tuple[KeptOutputs, list]:
-        """The manager and the outputs of one pass over the prompts, the streamed-only ones included with a sink."""
+        """The manager and outputs of one pass, including the progress probes with a sink."""
         from openai import OpenAI
         from surya.inference.schema import BatchInputItem
 
-        prompts = list(REPLIES) + (list(STREAMED_ONLY) if live else [])
+        prompts = list(REPLIES) + (list(WITH_SINK) if live else [])
         self.fake.surya_replies.update({prompt: list(attempts)
-                                        for prompt, attempts in {**REPLIES, **STREAMED_ONLY}.items()})
+                                        for prompt, attempts in {**REPLIES, **WITH_SINK}.items()})
         with OpenAI(base_url=self.fake.url.removesuffix("/chat/completions"), api_key="test") as client, \
                 patch("kei_exp.transcription.surya.RETRY_BACKOFF", 0):
             backend = SimpleNamespace(_client=client, _client_parallel=lambda: 4,
@@ -570,8 +575,7 @@ def surya_client(fake, monkeypatch) -> SuryaClient:
 
 def test_the_kept_usage_logprobs_and_confidence_do_not_depend_on_the_stream_knob(surya_client):
     # Concurrent pages have different counts; a looping first attempt must not leak into the kept totals.
-    # The same replies go through the whole-completion path and, with a sink, the streamed one: the kept
-    # numbers, the logprobs and the confidence must not depend on the knob.
+    # Reporting the stream to the sink must preserve the usage, logprobs and confidence.
     outputs = {}
     for live in [None, surya_client.sink]:
         manager, outputs[live is not None] = surya_client.generate(live)
@@ -582,10 +586,10 @@ def test_the_kept_usage_logprobs_and_confidence_do_not_depend_on_the_stream_knob
         # their usage; the broken stream before stream-cut's answer is a transport failure, not suspect text.
         assert manager.failed_text == {0, 3}, live
     assert (manager.kept(4).input_tokens, manager.kept(4).tokens) == (5, 2)
-    whole, streamed = outputs[False], outputs[True][:4]
-    assert [o.raw for o in streamed] == [o.raw for o in whole]
-    assert [o.mean_token_prob for o in streamed] == [o.mean_token_prob for o in whole] and whole[1].mean_token_prob
-    assert [o.logprobs for o in streamed] == [o.logprobs for o in whole]
+    quiet, live = outputs[False], outputs[True][:4]
+    assert [o.raw for o in live] == [o.raw for o in quiet]
+    assert [o.mean_token_prob for o in live] == [o.mean_token_prob for o in quiet] and quiet[1].mean_token_prob
+    assert [o.logprobs for o in live] == [o.logprobs for o in quiet]
 
 
 def test_the_sink_sees_every_attempt_and_the_first_piece_before_the_reply_is_complete(surya_client, fake):
@@ -673,6 +677,102 @@ def test_the_scheduler_keeps_its_parallelism_full_and_returns_the_batch_in_order
     assert [output.raw for output in outputs] == [f"page {n}" for n in range(8)] and finished != sorted(finished)
     assert peak[0] == 3 and len(finished) == 8
     assert 1 < len(checks) and set(checks) == {current_thread()}
+
+
+# --- A generation that only repeats itself is closed early ----------------------------------------------------------
+
+
+BLANK_ROW = "<tr>\n" + "<td></td>\n" * 10 + "</tr>\n"
+LONG_LOOP = '<div data-bbox="0 0 1000 1000" data-label="Table"><table>' + BLANK_ROW * 150  # about 17,000 characters
+
+
+@pytest.mark.parametrize("text,loops", [
+    (LONG_LOOP, True),
+    ("Summary\n" + " " * 6000, True),
+    ("<p>x</p>" + ("a" * 249 + "b") * 25, True),       # the longest period Surya's own test looks for
+    ("<p>x</p>" + ("a" * 250 + "b") * 25, False),
+    ("<table>" + BLANK_ROW * 22, False),                # 22 blank rows, the longest run seen in a correct page
+    ("<table>" + BLANK_ROW * 150 + "<tr><td>Total</td></tr>", False),
+    ("".join(f"<tr><td>Address {n}</td></tr>" for n in range(900)), False),
+])
+def test_only_a_long_exact_repetition_at_the_end_is_a_loop_and_surya_calls_it_one_too(text, loops):
+    from surya.inference.util import detect_repeat_token
+    from surya.recognition import _detect_repeat_loop
+
+    from kei_exp.transcription.surya import _ends_in_loop
+
+    assert _ends_in_loop(text) is loops
+    if loops:  # else Surya would accept the cut text instead of retrying it, then rebuilding the page
+        assert detect_repeat_token(text) and _detect_repeat_loop(text)
+
+
+@pytest.mark.parametrize("logprobs", [True, False])
+def test_a_loop_is_closed_with_the_rest_unread_and_a_finished_reply_is_left_alone(logprobs):
+    from kei_exp.transcription.surya import _collect_completion
+
+    read = []
+
+    def stream(finish_with_last=False):
+        read.clear()
+        for n in range(150):
+            read.append(n)
+            last = finish_with_last and n == 149
+            yield SimpleNamespace(usage=usage(5, 900) if last else None, choices=[SimpleNamespace(
+                delta=SimpleNamespace(content=BLANK_ROW), finish_reason="stop" if last else None,
+                logprobs=SimpleNamespace(content=["one", "two"]) if logprobs else None)])
+
+    stopped = _collect_completion(stream(), None, stop_loops=True)
+    assert stopped.stopped_loop and stopped.choices[0].finish_reason == "length"
+    assert 5000 <= len(stopped.choices[0].message.content) < 5600 and len(read) < 50
+    assert stopped.usage.completion_tokens == len(read) * (2 if logprobs else 1)
+    assert stopped.usage.prompt_tokens is None
+
+    whole = _collect_completion(stream(finish_with_last=True), None)  # a caller that did not ask is not cut
+    assert not whole.stopped_loop and len(read) == 150 and whole.choices[0].finish_reason == "stop"
+
+    done = SimpleNamespace(usage=None, choices=[SimpleNamespace(
+        delta=SimpleNamespace(content=LONG_LOOP), finish_reason="stop", logprobs=None)])
+    assert not _collect_completion([done], None, stop_loops=True).stopped_loop  # complete already: nothing to save
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("prompt_type,name", [("high_accuracy_bbox", "full page"), ("block", "block")])
+def test_a_stopped_loop_is_retried_and_is_truncated_when_every_attempt_loops(fake, monkeypatch, live, prompt_type,
+                                                                             name):
+    from openai import OpenAI
+    from surya.inference.schema import BatchInputItem
+
+    loop = (LONG_LOOP, usage(50, 16384), "length")
+    monkeypatch.setattr(fake, "surya_replies", {"recovers": [loop, (html("Read"), usage(50, 9))], "loops": [loop] * 4})
+    before, events = len(fake.requests), []
+    with OpenAI(base_url=fake.url.removesuffix("/chat/completions"), api_key="test", max_retries=0) as client, \
+            Image.new("RGB", (16, 16)) as first, Image.new("RGB", (16, 16)) as second:
+        backend = SimpleNamespace(_client=client, _client_parallel=lambda: 2,
+                                  start=lambda: SimpleNamespace(model_name=MODELS["surya"].repo))
+        with patch("surya.inference.SuryaInferenceManager", return_value=SimpleNamespace(backend=backend)):
+            manager = KeptOutputs(_InferenceManager(events.append if live else None), [first, second])
+        manager.subset = [0, 1]  # the rebuilt pages a block request indexes into
+        recovers, loops = manager.generate([
+            BatchInputItem(image=image, prompt_type=prompt_type, prompt=prompt, max_tokens=16384,
+                           metadata={"page_idx": n})
+            for n, (image, prompt) in enumerate([(first, "recovers"), (second, "loops")])])
+    requests = fake.requests[before:]
+    assert len(requests) == 6
+    attempts = [r for r in requests if r["messages"][0]["content"][1]["text"] == "loops"]
+    assert len(attempts) == 4 and all(r["stream"] for r in attempts[:3])
+    assert recovers.raw == html("Read") and manager.kept(0).capped is None and manager.kept(0).tokens == 9
+    assert not loops.error and loops.raw == LONG_LOOP  # the last attempt has its full budget
+    assert manager.kept(1).capped == f"{name} request's repetition loop"
+    assert manager.kept(1).tokens == loops.token_count == 16384 and manager.kept(1).input_tokens == 50
+    full_page = prompt_type == "high_accuracy_bbox"
+    ends = {e["page"]: e["stop_reason"] for e in events if e["type"] == "page_end"}
+    assert ends == ({1: "end_of_sequence", 2: "length"} if live and full_page else {})
+    if live and full_page:
+        starts = [i for i, event in enumerate(events) if event["type"] == "page_start" and event["page"] == 2]
+        lengths = [sum(len(e["text"]) for e in events[a:b] if e["type"] == "token" and e["page"] == 2)
+                   for a, b in zip(starts, starts[1:] + [len(events)])]
+        assert len(lengths) == 4 and all(5000 <= n < len(LONG_LOOP) for n in lengths[:3])
+        assert lengths[-1] == len(LONG_LOOP)
 
 
 # --- The token guard: Surya's real RecognitionPredictor over a fake inference manager with canned outputs ----------
@@ -974,6 +1074,50 @@ def transcribe_over_fake(fake, monkeypatch, execution, crops, replies):
 
 
 @pytest.mark.parametrize("stream", [False, True])
+def test_repeated_blank_rows_do_not_hide_a_later_total(fake, monkeypatch, digital_pdf, tmp_path, stream):
+    from kei_exp.geometry import CropTransform
+    from kei_exp.regions import Region
+    from tests.helpers.synthetic import execution
+
+    text = ('<div data-bbox="0 0 1000 1000" data-label="Table"><table>' + BLANK_ROW * 80
+            + '<tr><td colspan="10">Total 1234 for all the transactions in the previous fiscal year</td></tr>'
+            + '</table></div>')
+    colour = (70, 120, 60)
+    crop = (1, Region("column", (0, 0, 100, 100), 0, 1, CropTransform(0, 0, 1, 1, None)),
+            inked(colour, (100, 100)))
+    made = execution(digital_pdf, tmp_path, url=fake.url, stream=stream)
+    before = len(fake.requests)
+    outcome = transcribe_over_fake(fake, monkeypatch, made, [crop], {colour: [(text, usage(10, 3700), "stop")] * 4})
+    assert len(fake.requests[before:]) == 4  # no layout fallback
+    page, = outcome.pages
+    assert "Total 1234" in page.text and page.incomplete is None and not page.capped
+    assert page.output_tokens == 3700
+
+
+@pytest.mark.parametrize("stage", ["full page", "layout", "block"])
+def test_a_length_finish_without_usage_marks_the_kept_output_incomplete(
+        fake, monkeypatch, digital_pdf, tmp_path, stage):
+    from kei_exp.geometry import CropTransform
+    from kei_exp.regions import Region
+    from tests.helpers.synthetic import execution
+
+    colour = (70, 120, 60)
+    crop = (1, Region("column", (0, 0, 100, 100), 0, 1, CropTransform(0, 0, 1, 1, None)),
+            inked(colour, (100, 100)))
+    replies = [(html("Partial"), None, "length")]
+    if stage != "full page":
+        replies = [(LOOP, usage(10, 1000), "stop")] * 4 + [
+            (LAYOUT, None, "length") if stage == "layout" else (LAYOUT, usage(10, 100), "stop"),
+            ("<p>Partial</p>", None, "length") if stage == "block" else ("<p>Partial</p>", usage(10, 5), "stop"),
+        ]
+    made = execution(digital_pdf, tmp_path, url=fake.url, stream=False)
+    outcome = transcribe_over_fake(fake, monkeypatch, made, [crop], {colour: replies})
+    page, = outcome.pages
+    assert page.text == "Partial" and page.capped and page.incomplete
+    assert f"{stage} request" in page.incomplete and "length" in page.incomplete
+
+
+@pytest.mark.parametrize("stream", [False, True])
 def test_an_empty_recognition_after_suspect_text_is_incomplete_and_its_siblings_are_not(
         fake, monkeypatch, digital_pdf, tmp_path, stream):
     from kei_exp.result import Input, Inventory, Source, write_result
@@ -1011,8 +1155,11 @@ def test_an_empty_recognition_after_suspect_text_is_incomplete_and_its_siblings_
     records = {record.page: record for record in outcome.pages}
     assert records[1].text == "Healthy title" and records[1].incomplete is None
     for ordinal in (2, 3, 4, 8):
-        assert records[ordinal].text == "" and records[ordinal].incomplete == (
-            f"page {ordinal} (source page {crops[ordinal - 1][0]}, region {ordinal}): {unresolved}"), ordinal
+        prefix = f"page {ordinal} (source page {crops[ordinal - 1][0]}, region {ordinal})"
+        reason = f"{prefix}: {unresolved}"
+        if ordinal == 4:
+            reason += f"; {prefix} stopped at its full page request's reported length limit"
+        assert records[ordinal].text == "" and records[ordinal].incomplete == reason, ordinal
         assert "Repeated" not in records[ordinal].text and "Caption" not in records[ordinal].text  # never promoted
     assert records[5].text == "" and records[5].incomplete is None
     assert records[6].text == "Recovered paragraph" and records[6].incomplete is None
