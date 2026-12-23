@@ -4,7 +4,7 @@
 // same proxy fragment.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { globSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -879,7 +879,11 @@ test('app shell: the production policy is strict about script, workers and frami
   assert.ok(staticClient.includes('APP_SHELL_CONTENT_SECURITY_POLICY'), 'the app shell response sends the policy')
 })
 
-test('development: Studio watches shared configuration and rebuild-owned database inputs', () => {
+// The frozen lockfile covers all pnpm workspace members, including those Studio never imports.
+const workspaceManifests = globSync(['apps/*/package.json', 'packages/*/package.json'], { cwd: ROOT })
+  .map((path) => path.replaceAll('\\', '/'))
+
+test('development: Studio watches workspace manifests and rebuild-owned database inputs', () => {
   const result = spawnSync(
     'docker',
     [
@@ -958,27 +962,25 @@ test('development: Studio watches shared configuration and rebuild-owned databas
       rebuildPaths.some((path) => path.endsWith(rebuildOwnedInput)),
       `${rebuildOwnedInput} must rebuild the Studio image`,
     )
-  assert.ok(
-    rebuildPaths.some((path) => path.endsWith('/packages/studio-configuration/package.json')),
-    'the shared configuration manifest must rebuild the Studio image',
-  )
+  for (const manifest of workspaceManifests)
+    assert.ok(
+      rebuildPaths.some((path) => path.endsWith('/' + manifest)),
+      `${manifest} must rebuild the Studio image`,
+    )
 })
 
-test('image: the shared configuration manifest precedes Studio dependency installation', () => {
+test('image: all workspace manifests precede Studio dependency installation', () => {
   const dockerfile = readFileSync(
     resolve(ROOT, 'apps/studio/Dockerfile'),
     'utf8',
   )
-  const manifest = dockerfile.indexOf(
-    'COPY packages/studio-configuration/package.json packages/studio-configuration/',
-  )
   const install = dockerfile.indexOf('pnpm install --frozen-lockfile')
   const source = dockerfile.indexOf('COPY . .')
-  assert.ok(manifest >= 0, 'the image must copy the shared package manifest')
-  assert.ok(
-    manifest < install,
-    'the shared package manifest must invalidate the dependency layer',
-  )
+  for (const manifest of workspaceManifests) {
+    const directory = manifest.slice(0, -'package.json'.length)
+    const copy = dockerfile.indexOf(`COPY ${manifest} ${directory}`)
+    assert.ok(copy >= 0 && copy < install, `${manifest} must precede the frozen install`)
+  }
   assert.ok(
     install < source,
     'workspace source must remain outside the manifest-first dependency layer',

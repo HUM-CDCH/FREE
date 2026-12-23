@@ -191,6 +191,10 @@ services:
         - action: rebuild
           path: ./apps/studio/package.json
         - action: rebuild
+          path: ./apps/parsing_service/package.json
+        - action: rebuild
+          path: ./apps/desktop/package.json
+        - action: rebuild
           path: ./apps/studio/Dockerfile
         - action: rebuild
           path: ./docker/studio-entrypoint.sh

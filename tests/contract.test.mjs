@@ -178,16 +178,26 @@ test('extraction: a durable Extraction is admitted and completes', { timeout: 30
   })
   assert.equal(configured.status, 200, JSON.stringify(configured.body))
 
-  const extraction = await session.api('/extractions', {
+  state.extractionId = crypto.randomUUID()
+  const start = (article) => session.api('/extractions', {
     method: 'POST',
     body: JSON.stringify({
-      id: (state.extractionId = crypto.randomUUID()),
+      id: state.extractionId,
       sourceRepresentationRevisionId: state.sourceRepresentationRevisionId,
       schemaRevisionId: state.schemaRevisionId,
       strategy: 'ARTICLE',
-      // With no saved choice, admission pins the shared Article defaults.
-      method: { models: null, settings: { article: { grounding_overflow: 'windows' } } },
+      method: { models: null, settings: { article } },
     }),
+  })
+  // An old summary must be rejected without reserving the Extraction ID.
+  const stale = await start({ grounding_overflow: 'windows' })
+  assert.equal(stale.status, 409, JSON.stringify(stale.body))
+  assert.equal(stale.body.error.code, 'method_changed')
+
+  // With no saved choice, admission pins the shared Article defaults.
+  const extraction = await start({
+    grounding_overflow: 'windows', reading: 'source_spans', document_overflow: 'batches',
+    batches_version: 2, row_blocks: 'auto', object_batches: 'split',
   })
   assert.equal(extraction.status, 201, JSON.stringify(extraction.body))
   assert.equal(extraction.body.extractionId, state.extractionId)
@@ -205,6 +215,7 @@ test('extraction: a durable Extraction is admitted and completes', { timeout: 30
   assert.equal(values.status, 200, JSON.stringify(values.body))
   assert.ok(values.body.snapshotVersion > 0)
   assert.ok(values.body.values.length > 0)
+  assert.ok(values.body.values.some(value => value.node.name === 'author' && value.modelValue === 'Margaret Cavendish'))
   assert.ok(values.body.values.some(value => value.node.name === 'year' && value.modelValue === 1666))
   state.completedExtraction = saved
   state.savedValues = values.body
@@ -346,7 +357,10 @@ test('durability: research state survives a normal restart', { timeout: 900_000 
   const retained = await fresh.api(`/extractions/${state.extractionId}`)
   assert.equal(retained.status, 200, JSON.stringify(retained.body))
   assert.deepEqual(retained.body.extraction, state.completedExtraction)
-  const values = await fresh.api(`/extractions/${state.extractionId}/durable/values?snapshotVersion=${state.savedValues.snapshotVersion}&feedbackVersion=${state.savedValues.feedbackVersion}`)
+  // Assessment can finish after extraction. Read the same three versions even when the saved assessment was zero.
+  const { snapshotVersion, assessmentVersion, feedbackVersion } = state.savedValues
+  const versions = new URLSearchParams({ snapshotVersion, assessmentVersion, feedbackVersion })
+  const values = await fresh.api(`/extractions/${state.extractionId}/durable/values?${versions}`)
   assert.equal(values.status, 200, JSON.stringify(values.body))
   assert.deepEqual(values.body, state.savedValues)
 })
