@@ -357,9 +357,9 @@ the support judgment is `unavailable` if there are Evidence links and
   `finish_reason="length"` is truncated, even if the server omits token usage.
   A crop still truncated after that is split into two bands and read again,
   up to three levels deep, when it is at least 80 pt high. These are the
-  service's Surya text rules (revision 3). Desktop records its own `desktop`
-  recipe version alongside the shared text rules and runs a separate local
-  generator.
+  service's Surya text rules (revision 3). Desktop runs a separate local
+  generator and versions its Surya text rules independently in the conversion
+  recipe.
   Any Surya input whose full-page generation produced looping or
   token-capped text and whose final
   recognition holds no text at all, read before artwork ownership filtering, is

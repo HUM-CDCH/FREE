@@ -777,9 +777,11 @@ keys, with their risks. What touches execution:
   steps can repeat on recovery. Exactly-once provider execution is not claimed.
 - **Coarse conversion steps.** A crash repeats a running `convert_run` step,
   so a large scan can lose hours of GPU time.
-- **Cutting before OCR.** `SuryaOcr.transcribe` receives every crop at once,
-  so a 2000-page scan spends about 90 min cutting on the CPU and holds all its
-  crops in memory before OCR starts.
+- **Cutting before OCR.** Planning the crops can delay the first OCR request
+  on a long scan. The worker renders and submits batches of up to 32 inputs
+  with a 512 MiB estimated working budget shared with optional prefetch.
+  An input above its batch budget runs alone and remains subject to the
+  page render limit.
 - **Research content in DBOS history** for 24 h (interactive) or 30 days
   (background), longer while cancellations are unquiesced; a durable
   Extraction's kei history (its planner result and progress events) stays
