@@ -11,6 +11,17 @@ describe('schemaPrompt', () => {
     expect(prompt).toContain('field names alone are not a record definition')
   })
 
+  it.each(['', 'Use accession code and material.'])('describes the output envelope without a sample template (%j)', (instruction) => {
+    const prompt = schemaPrompt(instruction)
+    if (instruction) expect(prompt).toContain(instruction)
+    expect(prompt).toContain('Generate a compact JSON extraction schema for this source document.')
+    expect(prompt).toContain('Its first member must be "_description"')
+    expect(prompt).toContain('a "fieldDescriptions" array BESIDE "template"')
+    expect(prompt).toContain('the exact field names from the root to the field, without array indexes')
+    expect(prompt).toContain("Use the researcher's requested fields and record scope when supplied.")
+    expect(prompt).not.toMatch(/"template"\s*:\s*\{/)
+  })
+
   it('says what one root record is under the Record Scope chosen before the suggestion, and nothing without one', () => {
     expect(schemaPrompt('', 'document')).toContain('The researcher said each source document holds ONE record (Studio says "one record per document"): the whole document is that record.')
     expect(schemaPrompt('', 'records')).toContain('The researcher said each source document holds MANY records (Studio says "many records per document")')

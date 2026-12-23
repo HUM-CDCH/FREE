@@ -19,6 +19,7 @@ export function schemaPrompt(instruction: string, recordScope?: RecordScope | nu
       ? ''
       : `Additional instruction from the researcher:\n${instruction.trim()}\n\n`
 
+  // Describe the envelope without a sample record. NuExtract can copy its fields instead of the requested ones.
   return `${instructionText}${recordScopeGuidance(recordScope)}Generate a compact JSON extraction schema for this source document. Return an object named "template". 
   
   Its first member must be "_description": one concise, explicit sentence defining what constitutes ONE root record in the source document. This record description must distinguish record boundaries (for example, one entry beginning at a numbered heading or one top-level numbered article section); field names alone are not a record definition. Field values should be simple type labels such as "verbatim-string", "string", "date", "number", "integer", "boolean", nested objects, or arrays.
@@ -31,9 +32,7 @@ When a field can only take one of a small closed set of values, give that field 
 
 Define every field for the researcher who will review the schema: one short sentence saying what the field holds and how to recognise it in this source. A group (a nested object or a repeating object) carries its definition as its own first member "_description" inside the template. A scalar field's type label cannot hold a definition, so return scalar definitions in a "fieldDescriptions" array BESIDE "template": one {"path":[...],"description":"..."} entry per scalar field (single values, closed sets of allowed values and lists of scalar values), where "path" lists the exact field names from the root to the field, without array indexes. Do not put definitions inside "template" or turn scalar fields into objects to hold them.
 
-Required JSON envelope:
-{"template":{"_description":"A sentence defining one complete source record.","items":[{"_description":"A sentence defining one item.","name":"string"}]},"fieldDescriptions":[{"path":["items","name"],"description":"A sentence defining the field."}]}
-Write a source-specific record definition in "_description" and add the actual requested extraction fields as its siblings inside "template". The example shows only the required shape; it does not replace the requested fields. "_description" contains a sentence, never a type label.`
+Write a source-specific record definition in "_description" and add the actual requested extraction fields as its siblings inside "template". "_description" contains a sentence, never a type label.`
 }
 
 /** The schema chat before the message a request answers, oldest first; empty when there is none. */
