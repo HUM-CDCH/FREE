@@ -43,6 +43,9 @@
 coverage
 artifacts
 packages/db/src/generated
+# Studio's frozen workspace install needs only the Desktop manifest.
+apps/desktop/*
+!apps/desktop/package.json
 apps/studio/test-results
 apps/studio/.certs
 apps/studio/.playwright-stack-*/
