@@ -30,8 +30,8 @@ export default defineConfig({
   // CI never runs a suite narrowed by a committed test.only.
   forbidOnly: Boolean(process.env.CI),
   testDir: './e2e',
-  // Restart and durable specs use their own stack configurations.
-  testIgnore: ['real-service.spec.ts', 'real-service-gc.spec.ts',
+  // Service, restart and durable specs use their own stack configurations.
+  testIgnore: ['real-service.spec.ts', 'real-service-gc.spec.ts', 'real-service-reuse.spec.ts',
     'interactive-restart.spec.ts', 'source-ingestion-restart.spec.ts', 'durable-extraction.spec.ts', 'durable-service.spec.ts',
     'guided-workflow-service.spec.ts'],
   fullyParallel: true,
