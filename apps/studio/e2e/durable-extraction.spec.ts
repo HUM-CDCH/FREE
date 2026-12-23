@@ -1461,6 +1461,9 @@ test('an open value\'s History lists its latest reading in each Extraction, open
     await expect(readings.nth(1)).toContainText(/Earlier title.*Extracted: Earlier titel.*Edited/)
     await readings.nth(1).getByRole('button',{name:/^Open Extraction of /}).click()
     await expect(page).toHaveURL(new RegExp(`extractionId=${earlier.id}`))
+    // Opening a reading switches to Results. History still follows this value when reopened.
+    await expect(page.getByRole('button',{name:/^Edited title Earlier title/})).toBeVisible()
+    await openRailView(page,'History')
     await expect(readings.nth(1)).toHaveAttribute('aria-current','true')
     await page.getByRole('button',{name:'Whole document',exact:true}).click()
     await expect(page.getByRole('list',{name:'Extractions of this document'}).getByRole('listitem')).toHaveCount(2)
