@@ -136,10 +136,7 @@ async function selectConnection(dialog: Locator, name: string): Promise<Locator>
   return details(dialog)
 }
 
-/**
- * Lets each key handoff reach Studio and records what the page sent and what Studio accepted, on the way back. (The
- * page never reads this response's body, so a response listener could not read it either.)
- */
+/** Records the request and Studio's reply before forwarding that reply unchanged to the page. */
 async function recordKeyHandoffs(page: Page): Promise<RecordedHandoff[]> {
   const handoffs: RecordedHandoff[] = []
   await page.route('**/api/model-keys', async (route) => {
