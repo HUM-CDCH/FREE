@@ -126,6 +126,43 @@ describe('correctionProposalOf: the model reports facts, Studio routes them (ADR
     expect(missed).toMatchObject({ corrections: [], templateChange: null, rerun: 'Not in the results: record 12 is missing.' })
   })
 
+  it('distinguishes a whole omitted record from a missing field even when neither has a value or field alias', async () => {
+    const omitted = { scope: 'record', about: 'Falta la entrada de Isabel' }
+    const missed = await route([omitted], omitted.about)
+    expect(missed).toMatchObject({ corrections: [], templateChange: null, rerun: 'Not in the results: Falta la entrada de Isabel.' })
+    const extraField = { about: 'Falta el municipio', template: 'Añadir el municipio.' }
+    const both = await route([omitted, extraField], 'Falta la entrada de Isabel y el municipio de cada persona')
+    expect(both).toMatchObject({ corrections: [], templateChange: extraField.template, rerun: null })
+  })
+
+  it('drops contradictory missing-record reports without editing a listed value or offering a run', async () => {
+    const omitted = { scope: 'record', about: 'missing entry' }
+    const invalid = await route([
+      { ...omitted, value: 'v1' },
+      { ...omitted, value: 'v91' },
+      { ...omitted, remove: true },
+      { ...omitted, desired: 1920, from: 'message' },
+    ])
+    expect(invalid).toMatchObject({ corrections: [], templateChange: null, rerun: null })
+    expect(invalid.dropped).toHaveLength(4)
+    expect(invalid.dropped[1]).toContain('not a listed value')
+  })
+
+  it('keeps an independent listed edit beside a missed entry or a clarification question', async () => {
+    const omitted = { scope: 'record', about: 'the last entry was skipped' }
+    const edit = { value: 'v1', field: 'year', desired: 1872, from: 'message' }
+    const mixed = await route([edit, omitted], 'The third year is 1872 and the last entry was skipped')
+    expect(mixed).toMatchObject({ corrections: [{ valueId: 'val-year-3', value: 1872 }], templateChange: null, rerun: 'Not in the results: the last entry was skipped.' })
+    const unclear = await correctionProposalOf(reply([edit], { reply: 'Which name?' }), RESULT_READ, table, 'The third year is 1872 and correct the name too')
+    expect(unclear).toMatchObject({ corrections: [{ valueId: 'val-year-3', value: 1872 }], reply: 'Which name?' })
+  })
+
+  it('preserves a bound on a number as a template change when the field only holds exact integers', async () => {
+    const qualified = await route([{ value: 'v1', desired: 'before 1872', from: 'message' }], 'The third year is before 1872')
+    expect(qualified.corrections).toEqual([])
+    expect(qualified.templateChange).toContain('before 1872')
+  })
+
   it('changes the template for a field it lacks, a field read wrongly in general, or a value its field cannot hold', async () => {
     const lacking = await route([{ about: 'add the parish', template: 'Add a field "parish" (text).' }])
     expect(lacking).toMatchObject({ corrections: [], templateChange: 'Add a field "parish" (text).', rerun: null })
