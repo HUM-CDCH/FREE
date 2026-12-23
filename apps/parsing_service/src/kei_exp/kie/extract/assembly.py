@@ -482,14 +482,16 @@ def ground_records(slices: Sequence[tuple[Sequence[Passage], dict]], schema: Sch
         result.calls += calls
         result.issues += issues
         result.routes += routes
-        if any(issue.code == "deadline_partial" for issue in issues):
-            break
         if include_booleans and method.grounding != "off":
             bool_claims = [
                 (("records", number, *path), value)
                 for path, value in leaves(fields, include_booleans=True)
                 if isinstance(value, bool) and ("records", number, *path) not in (skipped_paths | resume)
             ]
+            if bool_claims and any(issue.code == "deadline_partial" for issue in issues):
+                result.issues.extend(Issue("deadline_partial", "Verification not admitted", number, path)
+                                     for path, _ in bool_claims)
+                break
             if bool_claims:
                 b_links, b_calls, b_issues = _ground_boolean_claims(
                     source, bool_claims, fields, schema, chat, record=number, counter=counter,
@@ -736,6 +738,8 @@ def _ground_boolean_claims(
             if waiting:
                 raise NeedsCall()
             if any(issue.code == "deadline_partial" for issue in issues):
+                issues.extend(Issue("deadline_partial", "Verification incomplete", record, path)
+                              for path, remaining in remaining_units.items() if remaining and path not in supported)
                 break
             _enqueue_for_next_units()
     if waiting:

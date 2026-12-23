@@ -793,6 +793,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     if len(value_contexts) > 1 or len(batches) > 1 or not all_contexts_read:
         retain(root, extracted.disagreements, extracted.item_segments, grounded, primary, partial=not all_contexts_read)
     grounding_skipped = False
+    interrupted: set[tuple] | None = None
     if stop_requested(should_stop):
         deadline_stopped = True
         grounding_skipped = True
@@ -819,7 +820,8 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
             if len(grounded) > len(batch_links):
                 retain(root, extracted.disagreements, extracted.item_segments, grounded)
             raise
-        if any(issue.code == "deadline_partial" for issue in support.issues):
+        interrupted = {issue.path for issue in support.issues if issue.code == "deadline_partial"}
+        if interrupted:
             # Keep completed calls, proofs, skips and failures. Publish a single deadline issue for the run.
             support.issues = [issue for issue in support.issues if issue.code != "deadline_partial"]
             deadline_stopped = True
@@ -855,7 +857,7 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
     all_paths.update(link.path for link in batch_links)  # independently supported derived booleans are claims too
     disagreeing = {("records", 0, *entry["names"]) for entry in extracted.disagreements}
     unattempted_claims = (
-        (all_paths - {link.path for link in links})
+        (all_paths if interrupted is None else interrupted)
         if (grounding_skipped and method.grounding != "off")
         else frozenset()
     )

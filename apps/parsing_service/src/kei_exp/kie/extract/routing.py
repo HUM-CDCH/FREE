@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from kei_exp.kie.extract.contexts import Context, scalar_key
 from kei_exp.kie.extract.durable import NeedsCall, digest
 from kei_exp.kie.extract.schema import Schema, describe
-from kei_exp.kie.extract.stages import _text, leaves, normal, normalized_occurrences
+from kei_exp.kie.extract.stages import Issue, _text, leaves, normal, normalized_occurrences
 
 # 2: the relevance query holds the claim's enclosing object's other values.
 VERSION = 2
@@ -307,9 +307,15 @@ def verify_routed(contexts: Sequence[Context], fields: dict, schema: Schema, cha
             issues += problems
         if waiting:  # the next round's units follow this round's outcomes: an unanswered one would reroute them
             raise NeedsCall()
-        if any(issue.code == "deadline_partial" for issue in issues):
-            break  # finish independent units, but never plan a fallback round on incomplete replies
+        interrupted = {issue.path for issue in issues if issue.code == "deadline_partial"}
+        if interrupted:
+            # A completed NONE is conclusive only if there are no fallback contexts or split windows left.
+            for path, route in routes.items():
+                if path not in interrupted and not route["supported"] and (route["remaining"] or queued[path]):
+                    issues.append(Issue("deadline_partial", "Verification incomplete", record, path))
+            break
     for route in routes.values():
         route["coverage"] = ("stopped_after_support" if route["supported"] else
-                             "partial" if route["refused"] or route["remaining"] else "attempted_all")
+                             "partial" if route["refused"] or route["remaining"] or queued[tuple(route["path"])]
+                             else "attempted_all")
     return links, calls, issues, list(routes.values())
