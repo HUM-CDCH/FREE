@@ -117,6 +117,9 @@ OCR_FILES = (
 )
 
 SURYA_OCR = "surya"
+# Desktop Surya v3 stops repeated prose in full-page generation. Version the
+# local transformers path independently of the Parsing Service's vLLM client.
+DESKTOP_SURYA_TEXT_RULES = 3
 SURYA_REPO = MODELS[SURYA_OCR].repo
 SURYA_DPI = round(72 * MODELS[SURYA_OCR].scale)
 SURYA_MAX_NEW_TOKENS = MODELS[SURYA_OCR].max_new_tokens or 16384
@@ -1319,6 +1322,11 @@ def _publish_result(
     )
     if table_revision is not None:
         manifest.recipe["table_revision"] = table_revision
+    if execution.model == SURYA_OCR:
+        if execution.transcriber == "hybrid":
+            manifest.recipe["text_rules"][SURYA_OCR] = DESKTOP_SURYA_TEXT_RULES
+        else:
+            manifest.recipe["text_rules"] = DESKTOP_SURYA_TEXT_RULES
     manifest.recipe["versions"].update(transformers=version("transformers"), torch=version("torch"))
     manifest.fingerprint = fingerprint(manifest.recipe)
     manifest.effective.update(summary)

@@ -406,6 +406,11 @@ Desktop executes **Surya 2** and **Granite Docling v2 2B** locally via
 `transformers`. Scans use OCR. Spread splitting (`layout: "spread"`) applies
 to 1-bit scanned spreads.
 
+For Surya 2, a Desktop conversion records the local OCR rules in `text_rules`
+on scans and `text_rules.surya` on hybrid PDFs. Version 3 checks for repeated
+prose every 128 generated tokens until markup appears in a full-page response.
+The Parsing Service versions its remote Surya generation separately.
+
 ## Backups and recovery
 
 Open **Local archive** and choose **Backup & updates** when work is idle. Save a backup to a protected folder

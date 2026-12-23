@@ -54,7 +54,7 @@ from kei_exp.cut import CutError  # noqa: E402
 from kei_exp.pagefile import load_result  # noqa: E402
 from kei_exp.pages import BookPages  # noqa: E402
 from kei_exp.regions import DEFAULT_LAYOUT_MODEL, Region  # noqa: E402
-from kei_exp.transcription.types import ConversionError, OcrRegion, PageRecord, Transcription  # noqa: E402
+from kei_exp.transcription.types import TEXT_RULES, ConversionError, OcrRegion, PageRecord, Transcription  # noqa: E402
 from helpers.pdfs import binary_pdf, text_pdf  # noqa: E402
 
 
@@ -475,6 +475,7 @@ def test_tableformer_gated_on_local_weights(tmp_path, monkeypatch):
 
 def test_scanned_route_cut_auto_scopes_artifacts_path_and_never_hits_hub(env, monkeypatch):
     tmp_path, local, folders = env
+    monkeypatch.setitem(TEXT_RULES, "surya", 99)  # service-only change to vLLM generation
     scan_pdf = _make_scan_pdf(tmp_path / "scan2.pdf", page_count=2)
     run = tmp_path / "run_scan_cut"
 
@@ -532,6 +533,8 @@ def test_scanned_route_cut_auto_scopes_artifacts_path_and_never_hits_hub(env, mo
     loaded = load_result(run / "result", source_sha256=sha256_file(scan_pdf))
     assert loaded.manifest.recipe["cut"] == "auto"
     assert loaded.manifest.recipe["transcriber"] == "surya"
+    assert loaded.manifest.recipe["text_rules"] == 3
+    assert loaded.manifest.fingerprint == pdf.fingerprint(loaded.manifest.recipe)
     assert loaded.manifest.recipe["page_source"] == "pdf"
     assert len(loaded.pages[1].units[0].crops) == 2
     assert len(loaded.pages[2].units[0].crops) == 1
@@ -579,6 +582,7 @@ def test_scanned_route_cut_error_falls_back_to_full_page(env, monkeypatch):
 
 def test_hybrid_route_keeps_cut_none_and_skips_cut_pages(env, monkeypatch):
     tmp_path, local, _ = env
+    monkeypatch.setitem(TEXT_RULES, "surya", 99)
     hybrid_pdf = _make_hybrid_pdf(tmp_path / "hybrid.pdf", tmp_path)
     run = tmp_path / "run_hybrid"
 
@@ -606,6 +610,10 @@ def test_hybrid_route_keeps_cut_none_and_skips_cut_pages(env, monkeypatch):
     loaded = load_result(run / "result", source_sha256=sha256_file(hybrid_pdf))
     assert loaded.manifest.recipe["cut"] == "none"
     assert loaded.manifest.recipe["transcriber"] == "hybrid"
+    assert loaded.manifest.recipe["text_rules"] == {
+        "native": TEXT_RULES["native"], "hybrid": TEXT_RULES["hybrid"], "surya": 3,
+    }
+    assert loaded.manifest.fingerprint == pdf.fingerprint(loaded.manifest.recipe)
 
 
 # ---------------------------------------------------------------------------
