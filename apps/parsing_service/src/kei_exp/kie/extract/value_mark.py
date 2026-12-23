@@ -73,7 +73,7 @@ def value_boxes(text: str, start: int, end: int, characters: Sequence[tuple[str,
     order), or the reason there is none. Starting with CONTEXT folded characters on each side, the surroundings
     double until the match is unique or covers the whole text. In the latter case try each non-overlapping
     match. Where the text ends before the current context, nothing else may print on that side under the box."""
-    return _match(*folded(text), *folded(char for char, _ in characters), [box for _, box in characters], start, end)
+    return _match(*_printing(text, characters), start, end)
 
 
 def _match(seg: str, seg_owner: list[int], hay: str, hay_owner: list[int], boxes: Sequence[Box], start: int,
@@ -330,13 +330,19 @@ def _wanted(link: dict, passages: Mapping[str, Passage]) -> list[list[_Part]]:
     return occurrences
 
 
-def place(wanted: tuple[str, list[tuple[int, int]], list[Box]], characters: Sequence[tuple[str, Box]]) \
-        -> list[list[float]] | str:
+def place(wanted: tuple[str, list[tuple[int, int]], list[Box]], characters: Sequence[tuple[str, Box]],
+          printing: tuple | None = None) -> list[list[float]] | str:
     """The value mark's boxes, rounded, when every span is placed and every box lies inside one of the anchor's
-    boxes; otherwise the reason."""
+    boxes; otherwise the reason. `printing` is the anchor's `_printing`, when the caller has it."""
     text, spans, anchors = wanted[:3]
-    under = _under(characters, anchors)
-    return _placed((value_boxes(text, start, end, under) for start, end in spans), anchors)
+    if printing is None:
+        printing = _printing(text, _under(characters, anchors))
+    return _placed((_match(*printing, start, end) for start, end in spans), anchors)
+
+
+def _printing(text: str, under: Sequence[tuple[str, Box]]) -> tuple[str, list[int], str, list[int], list[Box]]:
+    """The canonical text and the characters under its anchor, folded once for every span `_match` places there."""
+    return *folded(text), *folded(char for char, _ in under), [box for _, box in under]
 
 
 def _placed(matches: Iterable[list[Box] | str], anchors: Sequence[Box]) -> list[list[float]] | str:
@@ -357,10 +363,9 @@ def _inside(boxes: Sequence[Sequence[float]], anchors: Sequence[Box]) -> bool:
 
 def _place_group(parts: list[_Part], under: Sequence[tuple[str, Box]]) -> None:
     """Fold the canonical and printed text once for all spans sharing this anchor."""
-    seg, hay = folded(parts[0].text), folded(char for char, _ in under)
-    boxes = [box for _, box in under]
+    printing = _printing(parts[0].text, under)
     for part in parts:
-        matches = (_match(*seg, *hay, boxes, start, end) for start, end in part.spans)
+        matches = (_match(*printing, start, end) for start, end in part.spans)
         placed = _placed(matches, part.anchors)
         if isinstance(placed, str):
             part.reason = placed
@@ -454,8 +459,12 @@ def place_links(links: Iterable[dict], passages: Iterable[Passage], pdf: Path | 
             registered: str | None | bool = False  # False until the page is judged
             scan = None if deadline is None or image is None else scan_mark.Page(
                 image, deadline, desktop=desktop_deadline is not None)
+            printings: dict[tuple, tuple] = {}  # a dense scanned block holds many values: read what it prints once
             for part in todo:
-                reason = boxes = place((part.text, part.spans, part.anchors), characters)
+                anchor = part.text, tuple(map(tuple, part.anchors))
+                if anchor not in printings:
+                    printings[anchor] = _printing(part.text, _under(characters, part.anchors))
+                reason = boxes = place((part.text, part.spans, part.anchors), characters, printings[anchor])
                 used_scan = False
                 if not isinstance(boxes, str):
                     reason = None
