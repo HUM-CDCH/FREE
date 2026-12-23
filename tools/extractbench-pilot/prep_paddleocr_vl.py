@@ -56,7 +56,7 @@ DEFAULT_TIMEOUT: Final[float] = 180.0
 DEFAULT_LAYOUT_THRESHOLD: Final[float] = 0.3
 DEFAULT_TABLE_BANDS: Final[int] = 3
 DEFAULT_RETRIES: Final[int] = 3
-TEXT_RULES_VERSION: Final[int] = 3  # Zero-area region spotting quads keep their text.
+TEXT_RULES_VERSION: Final[int] = 4  # Empty bands cannot replace a partial table containing text.
 
 # Matches `apps/parsing_service/src/kei_exp/pages.py:24` decompression-bomb / OOM cap.
 MAX_RENDER_PIXELS: Final[int] = 178_956_970
@@ -1337,30 +1337,40 @@ def process_page_image(
                 )
         return _RegionReading(item, primary, spot_reply)
 
-    def _is_whole_table(reading: _RegionReading) -> bool:
-        reply = reading.primary
-        return (
-            reply is not None
-            and reply.finish_reason == "stop"
-            and parse_table_output(reply.content, size_pt=(width_pt, height_pt))[2] is not None
-        )
-
     def _run_item(item: _RegionWorkItem) -> list[_RegionReading]:
         whole = _read(item)
         # Decoding is deterministic, so a table that runs into the token limit does so again on a
         # retry. Shorter crops of the same rows change the input and can end normally.
         if item.task != "table" or whole.primary is None or whole.primary.finish_reason != "length":
             return [whole]
+        parts = _split_into_bands(item, config.table_bands)
+        if not parts:
+            return [whole]
         bands: list[_RegionReading] = []
-        for band in _split_into_bands(item, config.table_bands):
-            bands.append(_read(band))
-            if not _is_whole_table(bands[-1]):
-                break
+        has_text = False
+        for number, part in enumerate(parts, 1):
+            band = _read(part)
+            bands.append(band)
+            reply = band.primary
+            if reply is None:
+                reason = band.error
+            elif reply.finish_reason != "stop":
+                reason = f"finish_reason={reply.finish_reason}"
+            else:
+                _, text, table, warnings = parse_table_output(reply.content, size_pt=size_pt)
+                if table is not None:
+                    has_text |= bool(text.strip())
+                    continue
+                reason = warnings[0] if warnings else "invalid table"
+            failure = f"band {number}/{len(parts)} failed: {reason}"
+            break
         else:
-            if bands:
+            # A blank band is legitimate, but a set of empty grids must not erase known text.
+            if has_text or not parse_table_output(whole.primary.content, size_pt=size_pt)[1].strip():
                 return [replace(bands[0], discarded=(whole.primary,)), *bands[1:]]
+            failure = f"all {len(parts)} bands were empty"
         spent = tuple(r for band in bands for r in (band.primary, band.spotting) if r is not None)
-        return [replace(whole, discarded=spent)]
+        return [replace(whole, error=failure, discarded=spent)]
 
     results_by_order: dict[int, list[_RegionReading]] = {}
     max_workers = max(1, min(config.concurrency, len(work_items)))
@@ -1430,7 +1440,7 @@ def process_page_image(
         if capped:
             crop_incompletes.append(
                 f"page {page_number} crop {item.ordinal} ({item.task}) truncated (finish_reason=length)"
-                + (", also when read in bands" if reading.discarded else "")
+                + (f", {reading.error}" if reading.error else "")
             )
         elif primary.finish_reason != "stop":
             crop_incompletes.append(

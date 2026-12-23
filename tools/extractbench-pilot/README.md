@@ -88,7 +88,9 @@ done
 docker compose -f compose.spark-paddleocr-vl.yaml down
 ```
 
-`layout` reads detected regions except images, which need `--ocr-figures`.
+`layout` and `layout-spotting` skip individual image regions unless given
+`--ocr-figures`. If no usable region remains, both modes read the entire
+page, including a page containing only images.
 `layout-spotting` (also `--spotting`) requests line positions and attempts to
 locate uniquely matching table cells. Truncated secondary readings cannot
 supply boxes. A region line whose returned box has no height or width keeps
@@ -96,12 +98,14 @@ its text and spans the region on that axis. Use
 `--spotting-granularity segment` to group lines. Only `--mode spotting`
 reads whole pages without layout detection and uses `--spotting-min-dim`.
 
-Regions scoring at least 0.3 are read. Earlier runs passed no threshold. On
-the pages compared, that gave the same regions as `--layout-threshold 0.5`. A table that reaches the
-output token limit is read again in three horizontal bands, each stored as
-its own crop and table. If a band also fails, the page stays incomplete.
-`--table-bands 0` disables the reread. The token and time totals include
-discarded replies.
+The layout threshold defaults to 0.3. Earlier runs passed no threshold. On
+the pages compared, that gave the same regions as `--layout-threshold 0.5`.
+A table that reaches the output token limit is read again in three horizontal
+bands by default, each stored as its own crop and table. The reread requires
+at least two bands and at least four pixels of crop height per band.
+`--table-bands 0` disables it. If a band fails, or if the bands together
+lose all the text of the first reading, prep keeps that reading and marks
+the page incomplete. The token and time totals include discarded replies.
 
 Stop the dedicated stack before running extraction, including after a prep failure.
 

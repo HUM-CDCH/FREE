@@ -127,15 +127,47 @@ def test_truncated_table_is_read_in_bands_that_keep_order_boxes_and_cost() -> No
     assert any("crops 6-8 (table) were read in bands" in w for w in page.warnings)
 
 
-@pytest.mark.parametrize("bad", [
-    _reply("<fcel>B<fcel>C<nl><fcel>D<nl>"), _reply("<fcel>B", "length"), _reply(""), RuntimeError("down"),
+@pytest.mark.parametrize(("bad", "cause"), [
+    (_reply("<fcel>B<fcel>C<nl><fcel>D<nl>"), "malformed OTSL"),
+    (_reply("<fcel>B", "length"), "finish_reason=length"),
+    (_reply("", "error"), "finish_reason=error"),
+    (_reply(""), "table recognition output contained neither HTML table nor OTSL"),
+    (RuntimeError("down"), "RuntimeError: down"),
 ])
-def test_failed_band_keeps_the_table_incomplete(bad) -> None:
+def test_failed_band_keeps_the_table_incomplete(bad, cause: str) -> None:
     replies = iter([_reply("<fcel>A", "length"), _reply("<fcel>A<nl>"), bad])
     page, following = _read_page([TABLE_BETWEEN_TEXTS[1]], lambda *a, **k: _next(replies))
     assert not page.complete and following == 6
     assert len(page.crops) == 1 and "truncated" in page.crops[0].incomplete
+    assert f"band 2/3 failed: {cause}" in page.crops[0].incomplete
+    assert page.crops[0].incomplete in page.warnings
     assert page.crops[0].output_tokens == (200 if isinstance(bad, Exception) else 300)
+
+
+def test_first_band_failure_is_reported_even_without_a_reply() -> None:
+    replies = iter([_reply("<fcel>A", "length"), RuntimeError("down")])
+    page, _ = _read_page([TABLE_BETWEEN_TEXTS[1]], lambda *a, **k: _next(replies))
+    assert not page.complete and "band 1/3 failed: RuntimeError: down" in page.crops[0].incomplete
+    assert page.crops[0].output_tokens == 100
+
+
+def test_empty_bands_cannot_erase_a_partial_reading_or_its_cost() -> None:
+    replies = iter([_reply("<fcel>useful<nl>", "length")] + [_reply("<ecel><nl>"), _reply("")] * 3)
+    page, following = _read_page(
+        [TABLE_BETWEEN_TEXTS[1]], lambda *a, **k: _next(replies), mode="layout-spotting", table_spotting=True,
+    )
+    assert not page.complete and following == 6
+    assert [s.text for s in page.segments] == ["useful"]
+    crop, = page.crops
+    assert crop.capped and crop.stop == "length" and "all 3 bands were empty" in crop.incomplete
+    assert (crop.input_tokens, crop.output_tokens, crop.seconds) == (70, 700, 7.0)
+
+
+def test_one_empty_band_does_not_invalidate_the_other_bands() -> None:
+    replies = iter([_reply("<fcel>A", "length"), _reply("<fcel>A<nl>"), _reply("<ecel><nl>"), _reply("<fcel>B<nl>")])
+    page, following = _read_page([TABLE_BETWEEN_TEXTS[1]], lambda *a, **k: _next(replies))
+    assert page.complete and following == 8
+    assert [s.text for s in page.segments] == ["A", "", "B"]
 
 
 def _next(replies):
@@ -145,7 +177,7 @@ def _next(replies):
     return reply
 
 
-@pytest.mark.parametrize(("label", "bands"), [("table", 0), ("table", 1), ("text", 3)])
+@pytest.mark.parametrize(("label", "bands"), [("table", 0), ("table", 1), ("table", 31), ("text", 3)])
 def test_bands_can_be_disabled_and_only_apply_to_tables(label: str, bands: int) -> None:
     replies = iter([_reply("<fcel>A", "length")])
     page, _ = _read_page(
@@ -204,6 +236,7 @@ def test_skip_requires_exact_recipe(batch: list[str], tmp_path: Path) -> None:
     assert vl.main(batch) == 0
     recipe = json.loads((out / "good/result/result.json").read_text())["recipe"]
     assert recipe["config"]["skip_special_tokens_structured"] is False
+    assert recipe["text_rules"] == 4
     assert recipe["config"]["layout_threshold"] == 0.3 and recipe["config"]["table_bands"] == 3
     assert recipe["config"]["layout_merge_bboxes_mode"] == layout.DEFAULT_LAYOUT_MERGE_BBOXES_MODE
     assert recipe["config"]["layout_unclip_ratio"] == layout.DEFAULT_LAYOUT_UNCLIP_RATIO
