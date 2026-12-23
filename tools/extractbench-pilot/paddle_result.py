@@ -151,23 +151,34 @@ def vl_settings(recipe: Mapping[str, Any]) -> dict[str, Any]:
     settings = {"text_rules": recipe.get("text_rules")}
     if config["mode"] != "spotting":
         settings.update(layout_threshold=config.get("layout_threshold"), table_bands=config.get("table_bands"))
+        if type(settings["text_rules"]) is int and settings["text_rules"] >= 5:
+            settings.update(ocr_figures=config.get("ocr_figures"), crop_padding_px=config.get("crop_padding_px"))
     return settings
 
 
 def frozen_vl_settings(candidate: Mapping[str, Any]) -> dict[str, Any]:
     """Resolve the candidate's optional overrides against the defaults in the frozen code."""
-    settings: dict[str, Any] = {"text_rules": VL_TEXT_RULES}
-    if candidate.get("ocr_mode", "layout") != "spotting":
-        settings.update(layout_threshold=VL_LAYOUT_THRESHOLD, table_bands=VL_TABLE_BANDS)
     pins = candidate.get("ocr_vl", {})
-    if not isinstance(pins, dict) or pins.keys() - settings.keys():
-        raise PermissionError("Invalid frozen ocr_vl settings for this mode")
-    settings.update(pins)
-    rules = settings["text_rules"]
-    threshold = settings.get("layout_threshold", VL_LAYOUT_THRESHOLD)
-    bands = settings.get("table_bands", VL_TABLE_BANDS)
+    if not isinstance(pins, dict):
+        raise PermissionError("Invalid frozen ocr_vl settings")
+    rules = pins.get("text_rules", VL_TEXT_RULES)
     if type(rules) is not int or rules < 1:
         raise PermissionError("Invalid frozen ocr_vl.text_rules")
+    settings: dict[str, Any] = {"text_rules": rules}
+    if candidate.get("ocr_mode", "layout") != "spotting":
+        settings.update(layout_threshold=VL_LAYOUT_THRESHOLD, table_bands=VL_TABLE_BANDS)
+        if rules >= 5:
+            settings.update(ocr_figures=False, crop_padding_px=0)
+    if pins.keys() - settings.keys():
+        raise PermissionError("Invalid frozen ocr_vl settings for this mode")
+    settings.update(pins)
+    threshold = settings.get("layout_threshold", VL_LAYOUT_THRESHOLD)
+    bands = settings.get("table_bands", VL_TABLE_BANDS)
+    padding = settings.get("crop_padding_px", 0)
+    if type(padding) is not int or padding < 0:
+        raise PermissionError("Invalid frozen ocr_vl.crop_padding_px")
+    if type(settings.get("ocr_figures", False)) is not bool:
+        raise PermissionError("Invalid frozen ocr_vl.ocr_figures")
     if type(threshold) not in (int, float) or not 0 <= threshold <= 1:
         raise PermissionError("Invalid frozen ocr_vl.layout_threshold")
     if type(bands) is not int or bands < 0:
@@ -179,10 +190,13 @@ def matches_vl_settings(candidate: Mapping[str, Any], actual: Any) -> bool:
     """Python equality alone accepts both false and 0.0 for an integer pin of zero."""
     if not isinstance(actual, Mapping) or actual != frozen_vl_settings(candidate):
         return False
-    return all(
-        type(value) is int or (key == "layout_threshold" and type(value) is float)
-        for key, value in actual.items()
-    )
+    for key, value in actual.items():
+        if key == "ocr_figures":
+            if type(value) is not bool:
+                return False
+        elif type(value) is not int and not (key == "layout_threshold" and type(value) is float):
+            return False
+    return True
 
 
 def recipe_fingerprint(recipe: Mapping[str, Any]) -> str:

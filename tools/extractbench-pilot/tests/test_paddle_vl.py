@@ -129,6 +129,17 @@ def test_skipped_weak_image_recovers_only_disjoint_readings_in_place() -> None:
     assert page.crops[1].origin_pt == (0, 5)
 
 
+def test_recovery_checks_membership_before_padding_and_overlap_after_padding() -> None:
+    text = {"label": "text", "bbox": [0, 0, 180, 10]}
+    image = {"label": "image", "bbox": [20, 40, 90, 120], "score": 0.4}
+    outside = {"label": "text", "bbox": [91, 52, 105, 63]}
+    overlaps = {"label": "text", "bbox": [30, 21, 60, 65]}
+    inside = {"label": "table", "bbox": [21, 85, 60, 100]}
+    retry = Mock(return_value={"boxes": [outside, overlaps, inside]})
+    config = vl.PrepConfig(crop_padding_px=10)
+    assert vl._recover_figure_regions([text, image], (180, 180), config, retry, []) == [text, inside]
+
+
 def test_failed_second_layout_keeps_current_text_but_cannot_claim_completion() -> None:
     detector = Mock(spec=vl.DocLayoutClient)
     detector.detect.side_effect = [

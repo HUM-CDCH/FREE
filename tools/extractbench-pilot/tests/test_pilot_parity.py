@@ -83,7 +83,10 @@ def test_frozen_candidate_matches_real_prep_and_marks(harness):
     assert not harness._matches_prep_and_marks(dict(run, scan_marks_available=None), config, 4)
 
 
-@pytest.mark.parametrize("change", [{"text_rules": 3}, {"text_rules": 4}, {"layout_threshold": 0.5}, {"table_bands": 0}])
+@pytest.mark.parametrize("change", [
+    {"text_rules": 3}, {"text_rules": 4}, {"layout_threshold": 0.5}, {"table_bands": 0},
+    {"ocr_figures": True}, {"crop_padding_px": 10},
+])
 def test_v4_frozen_layout_checks_actual_recipe_before_inference_and_scoring(harness, change):
     config = {"ocr_model": vl.DEFAULT_MODEL_ID, "ocr_revision": "a" * 40}
     manifest = {"candidate": config, "manifest_version": 4}
@@ -92,7 +95,7 @@ def test_v4_frozen_layout_checks_actual_recipe_before_inference_and_scoring(harn
     recipe = {
         "transcriber": "paddleocr_vl", "dpi": 250, "text_rules": vl.TEXT_RULES_VERSION,
         "config": {"mode": "layout", "layout_threshold": vl.DEFAULT_LAYOUT_THRESHOLD,
-                   "table_bands": vl.DEFAULT_TABLE_BANDS},
+                   "table_bands": vl.DEFAULT_TABLE_BANDS, "ocr_figures": False, "crop_padding_px": 0},
     }
 
     pre["ocr_vl"] = paddle_result.vl_settings(recipe)
@@ -144,10 +147,23 @@ def test_frozen_recipe_rejects_settings_with_wrong_json_types(harness, key, inva
 
 @pytest.mark.parametrize("override", [
     {"text_rules": 0}, {"table_bands": False}, {"layout_threshold": 1.1}, {"unknown": 1},
+    {"ocr_figures": 0}, {"crop_padding_px": False}, {"crop_padding_px": -1},
+    {"text_rules": 4, "ocr_figures": True},
 ])
 def test_invalid_vl_pins_are_rejected(override):
     with pytest.raises(PermissionError, match="ocr_vl"):
         paddle_result.frozen_vl_settings({"ocr_vl": override})
+
+
+@pytest.mark.parametrize(("key", "invalid"), [
+    ("ocr_figures", 0), ("ocr_figures", None), ("crop_padding_px", False), ("crop_padding_px", 0.0),
+])
+def test_recovery_settings_must_be_measured_with_their_exact_types(key, invalid):
+    actual = paddle_result.frozen_vl_settings({})
+    assert paddle_result.matches_vl_settings({}, actual)
+    assert not paddle_result.matches_vl_settings({}, {**actual, key: invalid})
+    del actual[key]
+    assert not paddle_result.matches_vl_settings({}, actual)
 
 
 def test_batch_cannot_mask_measured_settings_or_bypass_freeze(tmp_path):
@@ -241,7 +257,10 @@ def test_v4_freeze_binds_pilot_code_and_keeps_scorer_separate(harness, tmp_path,
         control_provenance={"base_git_commit": "a" * 40, "control_files_sha256": {"fixture": "b" * 64}},
         predecessor_freeze_manifest="prior.json", predecessor_freeze_sha256="c" * 64,
     )
-    assert freeze["candidate"]["ocr_vl"] == {"table_bands": 0, "layout_threshold": 0.3, "text_rules": 5}
+    assert freeze["candidate"]["ocr_vl"] == {
+        "table_bands": 0, "layout_threshold": 0.3, "text_rules": 5,
+        "ocr_figures": False, "crop_padding_px": 0,
+    }
     (pilot / "FREEZE_MANIFEST.json").write_text(json.dumps(freeze), encoding="utf-8")
     harness.verify_freeze_manifest(pilot, repo_root=tmp_path, expected_binding=config)
     infer_base.verify_freeze_manifest(pilot, repo_root=tmp_path, expected_control_binding=config)

@@ -994,32 +994,36 @@ def _recover_figure_regions(
             if not isinstance(box, Mapping):
                 continue
             coord = box.get("coordinate") or box.get("bbox") or box.get("polygon_points")
-            rect = _crop_rect(coord, image_size, config.crop_padding_px)
+            # Membership uses the detector's region. Only the overlap check includes the extra OCR padding.
+            bounds = _crop_rect(coord, image_size, 0)
+            if bounds is None:
+                continue
+            rect = _crop_rect(coord, image_size, config.crop_padding_px) if config.crop_padding_px else bounds
             if rect is not None:
-                yield index, box, rect, select_task_for_label(str(box.get("label") or "text"))
+                yield index, box, bounds, rect, select_task_for_label(str(box.get("label") or "text"))
 
     figures = []
     occupied = []
-    for index, box, rect, task in regions(boxes):
+    for index, box, bounds, rect, task in regions(boxes):
         score = box.get("score")
         if task is not None:
             occupied.append(rect)
         elif isinstance(score, (int, float)) and score < threshold:
-            figures.append((index, rect))
+            figures.append((index, bounds))
     if not figures or not occupied:  # Keep the whole-page fallback when nothing was readable.
         return boxes
 
     retry = detect(threshold)
     warnings.extend(str(w) for w in retry.get("warnings") or [] if w)
     additions: dict[int, list[Any]] = {}
-    for _, box, rect, task in regions(retry.get("boxes") or []):
+    for _, box, bounds, rect, task in regions(retry.get("boxes") or []):
         if task is None:
             continue
         x0, y0, x1, y1 = rect
         if any(x0 < right and left < x1 and y0 < bottom and top < y1
                for left, top, right, bottom in occupied):
             continue
-        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        cx, cy = (bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2
         for index, (left, top, right, bottom) in figures:
             if left <= cx < right and top <= cy < bottom:
                 additions.setdefault(index, []).append(box)
