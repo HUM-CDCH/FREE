@@ -23,6 +23,7 @@ import base64
 import concurrent.futures
 import html as html_mod
 import io
+import itertools
 import json
 import math
 import os
@@ -30,7 +31,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -51,8 +52,11 @@ DEFAULT_MAX_PIXELS: Final[int] = 1280 * 28 * 28        # 1,003,520
 DEFAULT_SPOTTING_MAX_PIXELS: Final[int] = 2048 * 28 * 28  # 1,605,632
 DEFAULT_CONCURRENCY: Final[int] = 4
 DEFAULT_TIMEOUT: Final[float] = 180.0
+# Without an explicit threshold the detector left out whole tables that it scores between 0.3 and 0.5.
+DEFAULT_LAYOUT_THRESHOLD: Final[float] = pr.VL_LAYOUT_THRESHOLD
+DEFAULT_TABLE_BANDS: Final[int] = pr.VL_TABLE_BANDS
 DEFAULT_RETRIES: Final[int] = 3
-TEXT_RULES_VERSION: Final[int] = 2
+TEXT_RULES_VERSION: Final[int] = pr.VL_TEXT_RULES  # Empty bands cannot replace a partial table containing text.
 
 # Matches `apps/parsing_service/src/kei_exp/pages.py:24` decompression-bomb / OOM cap.
 MAX_RENDER_PIXELS: Final[int] = 178_956_970
@@ -218,7 +222,10 @@ def _quad_from_loc_block(
     loc_block: str,
     width: float,
     height: float,
+    *,
+    widen_flat: bool = False,
 ) -> tuple[tuple[float, float, float, float], tuple[tuple[float, float], ...]] | None:
+    """Scale one quad to pixels. `widen_flat` gives an axis without extent the full image range."""
     stripped = _LOC_SEP_RE.sub(" ", loc_block)
     nums = [int(m.group(1)) for m in _LOC_TOKEN_RE.finditer(stripped)]
     if len(nums) != 8 or any(n < 0 or n > 1000 for n in nums):
@@ -233,13 +240,21 @@ def _quad_from_loc_block(
     x0, x1 = min(xs), max(xs)
     y0, y1 = min(ys), max(ys)
     if not (x0 < x1 and y0 < y1):
-        return None
+        if not widen_flat:
+            return None
+        if x0 >= x1:
+            x0, x1 = 0.0, width
+        if y0 >= y1:
+            y0, y1 = 0.0, height
+        pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
     return (x0, y0, x1, y1), tuple(pts)
 
 
 def parse_spotting_output(
     raw: str,
     image_size: tuple[int, int],
+    *,
+    widen_flat: bool = False,
 ) -> tuple[list[SpottedLine], list[str], str | None]:
     """Parse PaddleOCR-VL `"Spotting:"` output into pixel lines.
 
@@ -251,6 +266,10 @@ def parse_spotting_output(
     Returns `(lines, warnings, fatal_error)`. Fails closed (`fatal_error` non-None) if any
     residual `<|...|>` or `<LOC_...>` markup remains unconsumed in parsed text or leftovers,
     so raw control tokens can never silently leak into canonical text.
+
+    The model can return a quad without height for a line that fills a low crop. With
+    `widen_flat` that line keeps its text and spans the image on the flat axis. Leave it off
+    where a box must locate one line, as for table cells.
     """
     width, height = float(image_size[0]), float(image_size[1])
     if width <= 0 or height <= 0:
@@ -280,7 +299,7 @@ def parse_spotting_output(
                 return [], warnings, f"unexpected content inside <|LOC_BEGIN|>...<|LOC_END|>: {leftover_loc[:80]!r}"
             if _RESIDUAL_SPECIAL_RE.search(text_chunk):
                 return [], warnings, f"residual special token inside spotted text: {text_chunk[:120]!r}"
-            quad = _quad_from_loc_block(loc_block, width, height)
+            quad = _quad_from_loc_block(loc_block, width, height, widen_flat=widen_flat)
             if quad is None:
                 warnings.append("skipped malformed or degenerate wrapped spotting quad")
                 continue
@@ -305,7 +324,7 @@ def parse_spotting_output(
         cursor = match.end()
         if _RESIDUAL_SPECIAL_RE.search(text_chunk):
             return [], warnings, f"residual special token in bare spotting text: {text_chunk[:120]!r}"
-        quad = _quad_from_loc_block(match.group(1), width, height)
+        quad = _quad_from_loc_block(match.group(1), width, height, widen_flat=widen_flat)
         if quad is None:
             warnings.append("skipped malformed or degenerate bare spotting quad")
             continue
@@ -888,11 +907,12 @@ class PrepConfig:
     concurrency: int = DEFAULT_CONCURRENCY
     crop_padding_px: int = 0
     layout_nms: bool = True
-    layout_threshold: float | None = None
+    layout_threshold: float = DEFAULT_LAYOUT_THRESHOLD
     layout_unclip_ratio: float | None = None
     layout_merge_bboxes_mode: str | None = None
     ocr_figures: bool = False
     spotting_min_dim: int = 0
+    table_bands: int = DEFAULT_TABLE_BANDS
 
 
 @dataclass
@@ -909,6 +929,17 @@ class _RegionWorkItem:
     origin_pt: tuple[float, float]
     pt_per_px: tuple[float, float]
     crop_bbox_pt: pr.PointBox
+
+
+@dataclass(frozen=True)
+class _RegionReading:
+    """The replies that produce one crop. `discarded` replies only count towards its cost."""
+
+    item: _RegionWorkItem
+    primary: VlmReply | None
+    spotting: VlmReply | None = None
+    error: str | None = None
+    discarded: tuple[VlmReply, ...] = ()
 
 
 def _crop_region(
@@ -938,6 +969,40 @@ def _crop_region(
     return (x0, y0, x1, y1), crop_img, origin_pt, crop_bbox_pt
 
 
+def _split_into_bands(item: _RegionWorkItem, bands: int) -> list[_RegionWorkItem]:
+    """Cut a region into horizontal bands, each time on the row with least ink near an even split."""
+    image = item.crop_image
+    height = image.height
+    if bands < 2 or height < bands * 4:
+        return []
+    reach = height // (bands * 4)
+    ink = image.convert("L").point(lambda v: 255 if v < 160 else 0).resize((1, height), Image.Resampling.BOX).tobytes()
+    cuts = [0]
+    for i in range(1, bands):
+        middle = height * i // bands
+        window = ink[middle - reach:middle + reach]
+        cuts.append(middle - reach + window.index(min(window)))
+    cuts.append(height)
+
+    x0, top, x1, _ = item.crop_rect_px
+    sx, sy = item.pt_per_px
+    left_pt, _, right_pt, bottom_pt = item.crop_bbox_pt
+    out: list[_RegionWorkItem] = []
+    for y0, y1 in itertools.pairwise(cuts):
+        band = image.crop((0, y0, image.width, y1))
+        out.append(
+            replace(
+                item,
+                crop_rect_px=(x0, top + y0, x1, top + y1),
+                region_bbox_px=(0.0, 0.0, float(band.width), float(band.height)),
+                crop_image=band,
+                origin_pt=(x0 * sx, (top + y0) * sy),
+                crop_bbox_pt=(left_pt, (top + y0) * sy, right_pt, min((top + y1) * sy, bottom_pt)),
+            )
+        )
+    return out
+
+
 def _segments_from_spotting(
     *,
     raw_content: str,
@@ -950,8 +1015,11 @@ def _segments_from_spotting(
     size_pt: tuple[float, float],
     fallback_bbox_pt: pr.PointBox,
     granularity: Literal["line", "segment"],
+    widen_flat: bool = False,
 ) -> tuple[list[pr.PageSegment], list[str], str | None]:
-    lines, warnings, fatal_error = parse_spotting_output(raw_content, image_size)
+    lines, warnings, fatal_error = parse_spotting_output(raw_content, image_size, widen_flat=widen_flat)
+    if widen_flat and lines != parse_spotting_output(raw_content, image_size)[0]:
+        warnings.append(f"crop {crop_ordinal} spotting returned a flat line box; widened to the region")
     if fatal_error is not None:
         return [], warnings, fatal_error
 
@@ -1250,11 +1318,11 @@ def process_page_image(
         )
         ordinal_cursor += 1
 
-    def _run_item(item: _RegionWorkItem) -> tuple[VlmReply | None, VlmReply | None, str | None]:
+    def _read(item: _RegionWorkItem) -> _RegionReading:
         try:
             primary = vllm.recognize(item.crop_image, task=item.task, max_tokens=config.max_output_tokens)
         except (OSError, RuntimeError, TypeError, ValueError, LookupError) as exc:
-            return None, None, f"page {page_number} crop {item.ordinal} ({item.task}) failed: {type(exc).__name__}: {exc}"
+            return _RegionReading(item, None, error=f"{type(exc).__name__}: {exc}")
         spot_reply: VlmReply | None = None
         if item.task == "table" and config.table_spotting and primary.finish_reason == "stop":
             try:
@@ -1267,9 +1335,44 @@ def process_page_image(
                     output_tokens=None,
                     seconds=0.0,
                 )
-        return primary, spot_reply, None
+        return _RegionReading(item, primary, spot_reply)
 
-    results_by_order: dict[int, tuple[VlmReply | None, VlmReply | None, str | None]] = {}
+    def _run_item(item: _RegionWorkItem) -> list[_RegionReading]:
+        whole = _read(item)
+        # Decoding is deterministic, so a table that runs into the token limit does so again on a
+        # retry. Shorter crops of the same rows change the input and can end normally.
+        if item.task != "table" or whole.primary is None or whole.primary.finish_reason != "length":
+            return [whole]
+        parts = _split_into_bands(item, config.table_bands)
+        if not parts:
+            return [whole]
+        bands: list[_RegionReading] = []
+        has_text = False
+        for number, part in enumerate(parts, 1):
+            band = _read(part)
+            bands.append(band)
+            reply = band.primary
+            if reply is None:
+                reason = band.error
+            elif reply.finish_reason != "stop":
+                reason = f"finish_reason={reply.finish_reason}"
+            else:
+                _, text, table, warnings = parse_table_output(reply.content, size_pt=size_pt)
+                if table is not None:
+                    has_text |= bool(text.strip())
+                    continue
+                reason = warnings[0] if warnings else "invalid table"
+            failure = f"band {number}/{len(parts)} failed: {reason}"
+            break
+        else:
+            # A blank band is legitimate, but a set of empty grids must not erase known text.
+            if has_text or not parse_table_output(whole.primary.content, size_pt=size_pt)[1].strip():
+                return [replace(bands[0], discarded=(whole.primary,)), *bands[1:]]
+            failure = f"all {len(parts)} bands were empty"
+        spent = tuple(r for band in bands for r in (band.primary, band.spotting) if r is not None)
+        return [replace(whole, error=failure, discarded=spent)]
+
+    results_by_order: dict[int, list[_RegionReading]] = {}
     max_workers = max(1, min(config.concurrency, len(work_items)))
     if max_workers == 1:
         for item in work_items:
@@ -1280,18 +1383,35 @@ def process_page_image(
             for fut in concurrent.futures.as_completed(futures):
                 results_by_order[futures[fut]] = fut.result()
 
+    # A table read in bands takes several crops, so number the crops once all replies are in.
+    readings: list[_RegionReading] = []
+    for region in work_items:
+        region_readings = results_by_order[region.order]
+        first = next_crop_ordinal + len(readings)
+        if len(region_readings) > 1:
+            page_warnings.append(
+                f"page {page_number} crops {first}-{first + len(region_readings) - 1} (table) were read in bands "
+                "after the whole table was truncated"
+            )
+        for reading in region_readings:
+            number = len(readings)
+            readings.append(
+                replace(reading, item=replace(reading.item, ordinal=next_crop_ordinal + number, order=number))
+            )
+    ordinal_cursor = next_crop_ordinal + len(readings)
+
     crops: list[pr.CropResult] = []
     segments: list[pr.PageSegment] = []
     page_complete = True
 
-    for item in work_items:
-        primary, spot_reply, err = results_by_order[item.order]
+    for reading in readings:
+        item, primary, spot_reply = reading.item, reading.primary, reading.spotting
         crop_kind = "page" if item.crop_rect_px == (0, 0, img_w, img_h) else "text"
         if item.canonical_label == "Figure":
             crop_kind = "figure"
 
-        if err is not None or primary is None:
-            reason = err or f"page {page_number} crop {item.ordinal} returned empty result"
+        if primary is None:
+            reason = f"page {page_number} crop {item.ordinal} ({item.task}) failed: {reading.error}"
             page_complete = False
             page_warnings.append(reason)
             crops.append(
@@ -1320,6 +1440,7 @@ def process_page_image(
         if capped:
             crop_incompletes.append(
                 f"page {page_number} crop {item.ordinal} ({item.task}) truncated (finish_reason=length)"
+                + (f", {reading.error}" if reading.error else "")
             )
         elif primary.finish_reason != "stop":
             crop_incompletes.append(
@@ -1329,12 +1450,14 @@ def process_page_image(
         total_in = primary.input_tokens
         total_out = primary.output_tokens
         total_sec = primary.seconds
-        if spot_reply is not None:
-            if spot_reply.input_tokens is not None:
-                total_in = (total_in or 0) + spot_reply.input_tokens
-            if spot_reply.output_tokens is not None:
-                total_out = (total_out or 0) + spot_reply.output_tokens
-            total_sec = round(total_sec + spot_reply.seconds, 4)
+        for reply in (spot_reply, *reading.discarded):
+            if reply is None:
+                continue
+            if reply.input_tokens is not None:
+                total_in = (total_in or 0) + reply.input_tokens
+            if reply.output_tokens is not None:
+                total_out = (total_out or 0) + reply.output_tokens
+            total_sec = round(total_sec + reply.seconds, 4)
 
         item_segments: list[pr.PageSegment] = []
         if item.task == "spotting":
@@ -1349,6 +1472,7 @@ def process_page_image(
                 size_pt=(width_pt, height_pt),
                 fallback_bbox_pt=item.crop_bbox_pt,
                 granularity=config.spotting_granularity,
+                widen_flat=True,
             )
             page_warnings.extend(spot_warnings)
             if spot_fatal is not None:
@@ -1584,6 +1708,7 @@ def prepare_pdf(
             ),
             "ocr_figures": bool(config.ocr_figures),
             "spotting_min_dim": config.spotting_min_dim,
+            "table_bands": config.table_bands,
             "skip_special_tokens_structured": False,
         },
         models={
@@ -1895,7 +2020,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ocr-figures", action="store_true", help="Send figure/image regions to OCR instead of skipping.")
     parser.add_argument("--crop-padding-px", type=int, default=0)
     parser.add_argument("--no-layout-nms", action="store_true")
-    parser.add_argument("--layout-threshold", type=float, default=None)
+    parser.add_argument(
+        "--layout-threshold",
+        type=float,
+        default=DEFAULT_LAYOUT_THRESHOLD,
+        help="Minimum detection score of a layout region.",
+    )
+    parser.add_argument(
+        "--table-bands",
+        type=int,
+        default=DEFAULT_TABLE_BANDS,
+        help="Bands for rereading a table that reached the output token limit (0 disables the reread).",
+    )
     parser.add_argument("--layout-unclip-ratio", type=float, default=None)
     parser.add_argument("--layout-merge-bboxes-mode", default=None)
 
@@ -1946,6 +2082,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         layout_merge_bboxes_mode=args.layout_merge_bboxes_mode,
         ocr_figures=bool(args.ocr_figures),
         spotting_min_dim=max(0, int(args.spotting_min_dim)),
+        table_bands=max(0, args.table_bands),
     )
 
     served_model = args.served_model.strip() or args.model

@@ -66,7 +66,7 @@ REQUIRED_FREEZE_CONFIG_KEYS = (
     "concurrency",
     "seed",
 )
-OPTIONAL_FREEZE_CONFIG_KEYS = ("max_prep_workers", "scan_marks", "scan_marks_available", "ocr_dpi", "ocr_mode")
+OPTIONAL_FREEZE_CONFIG_KEYS = ("max_prep_workers", "scan_marks", "scan_marks_available", "ocr_dpi", "ocr_mode", "ocr_vl")
 ALLOWED_FREEZE_CONFIG_KEYS = frozenset((*REQUIRED_FREEZE_CONFIG_KEYS, *OPTIONAL_FREEZE_CONFIG_KEYS))
 ALLOWED_FREEZE_PREP_MODES = frozenset(("cold", "cold_overlapped", "warm_shared_prep", "docling_surya"))
 
@@ -199,13 +199,16 @@ def verify_freeze_manifest(
                 raise PermissionError(
                     f"Holdout access blocked: {arm_name}.prep_mode={prep_m!r} requires max_prep_workers == 1, got {mpw!r}"
                 )
-        if "ocr_dpi" in arm_cfg or "ocr_mode" in arm_cfg:
+        if "ocr_dpi" in arm_cfg or "ocr_mode" in arm_cfg or "ocr_vl" in arm_cfg:
             if manifest_version < 4 or arm_name != "candidate" or prep_m != "warm_shared_prep":
                 raise PermissionError("Paddle OCR pins require a v4 precomputed candidate")
             if "ocr_dpi" in arm_cfg and (type(arm_cfg["ocr_dpi"]) is not int or arm_cfg["ocr_dpi"] <= 0):
                 raise PermissionError("Invalid frozen ocr_dpi")
             if "ocr_mode" in arm_cfg and arm_cfg["ocr_mode"] not in ("layout", "layout-spotting", "spotting"):
                 raise PermissionError("Invalid frozen ocr_mode")
+            # The isolated control only ships infer_base and adapter_base. The candidate checks its values.
+            if "ocr_vl" in arm_cfg and not isinstance(arm_cfg["ocr_vl"], dict):
+                raise PermissionError("Invalid frozen ocr_vl")
         if manifest_version >= 4 and "scan_marks" not in arm_cfg:
             raise PermissionError(f"Holdout access blocked: {arm_name!r} missing required 'scan_marks'")
         if "scan_marks" in arm_cfg and arm_cfg["scan_marks"] not in VALID_SCAN_MARKS:

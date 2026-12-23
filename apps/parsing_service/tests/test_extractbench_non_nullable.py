@@ -140,6 +140,98 @@ def test_array_items_missing_required_non_nullable_scalar_or_object_are_pruned_a
     jsonschema.validate(instance=cleaned, schema=schema)
 
 
+def test_rows_without_any_value_are_dropped_and_citations_follow_the_remaining_rows():
+    nullable = {"type": ["string", "null"]}
+    row = {
+        "type": "object",
+        "required": ["name", "amount", "tags"],
+        "additionalProperties": False,
+        "properties": {
+            "name": nullable,
+            "amount": {"type": ["number", "null"]},
+            "tags": {"type": "array", "items": nullable},
+        },
+    }
+    schema = {"type": "object", "required": ["rows"], "properties": {"rows": {"type": "array", "items": row}}}
+    empty = {"name": None, "amount": None, "tags": None}
+    raw = {"rows": [empty, {**empty, "name": " ", "tags": []}, {**empty, "amount": 0}, empty, {**empty, "name": "B"}]}
+
+    cleaned, idx_maps = adapter_constraints.sanitize_for_public_schema_with_map(raw, schema)
+
+    assert cleaned["rows"] == [{"name": None, "amount": 0, "tags": []}, {"name": "B", "amount": None, "tags": []}]
+    assert idx_maps == {("rows",): {2: 0, 4: 1}}
+    assert adapter_constraints.remap_citation_parts(["rows", 4, "name"], idx_maps) == ["rows", 1, "name"]
+    assert len(adapter_constraints.sanitize_for_public_schema(raw, schema)["rows"]) == len(raw["rows"])
+    jsonschema.validate(instance=cleaned, schema=schema)
+
+
+@pytest.mark.parametrize("adapter", [adapter_constraints, adapter_routing])
+@pytest.mark.parametrize("minimum", [2, 3, 4])
+def test_empty_row_removal_respects_min_items_and_only_remaps_removed_rows(adapter, minimum):
+    row = {"type": "object", "required": ["name"], "properties": {"name": {"type": ["string", "null"]}}}
+    schema = {
+        "$defs": {"list": {"type": "array", "items": row, "minItems": minimum}},
+        "type": "object",
+        "properties": {"rows": {"$ref": "#/$defs/list"}},
+    }
+    data = {"rows": [{"name": None}, {"name": None}, {"name": "A"}, {"name": "B"}]}
+    result = {
+        "records": [data],
+        "evidence": [
+            {"path": ["records", 0, "rows", i, "name"], "page": i, "value": name}
+            for i, name in enumerate(("A", "B"), 2)
+        ],
+    }
+
+    projected = adapter.project(None, result, {}, public_schema=schema)
+
+    assert projected["extracted_data"] == {"rows": data["rows"][4 - minimum:]}
+    assert [(c["field_path"], c["page"]) for c in projected["field_citations"]] == [
+        (f"rows[{minimum - 2}].name", 2), (f"rows[{minimum - 1}].name", 3),
+    ]
+    jsonschema.validate(instance=projected["extracted_data"], schema=schema)
+    assert len(result["records"][0]["rows"]) == 4
+
+
+def test_empty_row_required_by_a_separate_schema_constraint_keeps_its_position_and_map():
+    row = {"type": "object", "properties": {"name": {"type": ["string", "null"]}}}
+    schema = {
+        "type": "object",
+        "properties": {"rows": {"type": "array", "items": row}},
+        "allOf": [{"properties": {"rows": {"contains": {"const": {"name": None}}}}}],
+    }
+    data = {"rows": [{"name": None}, {"name": "A"}]}
+
+    cleaned, maps = adapter_constraints.sanitize_for_public_schema_with_map(data, schema)
+
+    assert cleaned == data and maps == {}
+    jsonschema.validate(instance=cleaned, schema=schema)
+
+
+def test_filter_after_sanitizing_children_keeps_false_zero_and_only_live_citation_paths():
+    child = {
+        "type": "object",
+        "required": ["qty", "active"],
+        "properties": {"qty": {"type": "integer"}, "active": {"type": "boolean"}},
+    }
+    row = {"type": "object", "properties": {"items": {"type": "array", "items": child}}}
+    schema = {"type": "object", "properties": {"rows": {"type": "array", "items": row}}}
+    broken = {"qty": 1, "active": None}
+    valid = {"qty": 0, "active": False}
+    data = {"rows": [{"items": [broken]}, {"items": [broken, valid]}]}
+
+    cleaned, maps = adapter_constraints.sanitize_for_public_schema_with_map(data, schema)
+
+    assert cleaned == {"rows": [{"items": [valid]}]}
+    assert maps == {("rows",): {1: 0}, ("rows", 1, "items"): {1: 0}}
+    assert adapter_constraints.remap_citation_parts(["rows", 1, "items", 1, "active"], maps) == [
+        "rows", 0, "items", 0, "active",
+    ]
+    assert adapter_constraints.remap_citation_parts(["rows", 0, "items", 0, "qty"], maps) is None
+    assert adapter_constraints.sanitize_for_public_schema(data, schema) == {"rows": [{"items": []}, {"items": [valid]}]}
+    jsonschema.validate(instance=cleaned, schema=schema)
+
+
 def test_allof_nullability_and_required_non_nullable_array_handling():
     schema = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",

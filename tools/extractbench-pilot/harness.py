@@ -69,7 +69,7 @@ REQUIRED_FREEZE_CONFIG_KEYS = (
     "concurrency",
     "seed",
 )
-OPTIONAL_FREEZE_CONFIG_KEYS = ("max_prep_workers", "scan_marks", "scan_marks_available", "ocr_dpi", "ocr_mode")
+OPTIONAL_FREEZE_CONFIG_KEYS = ("max_prep_workers", "scan_marks", "scan_marks_available", "ocr_dpi", "ocr_mode", "ocr_vl")
 ALLOWED_FREEZE_CONFIG_KEYS = frozenset((*REQUIRED_FREEZE_CONFIG_KEYS, *OPTIONAL_FREEZE_CONFIG_KEYS))
 ALLOWED_FREEZE_PREP_MODES = frozenset(("cold", "cold_overlapped", "warm_shared_prep", "docling_surya"))
 VALID_SCAN_MARKS = frozenset(("off", "on"))
@@ -255,6 +255,12 @@ def build_freeze_manifest(
     cal_path = pilot_root / "CALIBRATION.json"
     if not cal_path.is_file():
         raise FileNotFoundError(f"Missing required CALIBRATION.json: {cal_path}")
+    model_id = str(candidate.get("ocr_model", "")).rstrip("/").rsplit("/", 1)[-1]
+    if m_ver >= 4 and ("ocr_vl" in candidate or "ocr_mode" in candidate or model_id.startswith("PaddleOCR-VL")):
+        from paddle_result import frozen_vl_settings
+
+        # Preserve resolved defaults so an offline rescore need not assume today's settings.
+        candidate = dict(candidate, ocr_vl=frozen_vl_settings(candidate))
     payload: dict[str, Any] = {
         "manifest_version": m_ver,
         "frozen_at": datetime.now(UTC).isoformat(),
@@ -336,13 +342,15 @@ def verify_freeze_manifest(
                 raise PermissionError(
                     f"Frozen evaluation blocked: {arm_name}.prep_mode={prep_m!r} requires max_prep_workers == 1, got {mpw!r}"
                 )
-        if "ocr_dpi" in arm_cfg or "ocr_mode" in arm_cfg:
+        if "ocr_dpi" in arm_cfg or "ocr_mode" in arm_cfg or "ocr_vl" in arm_cfg:
             if manifest_version < 4 or arm_name != "candidate" or prep_m != "warm_shared_prep":
                 raise PermissionError("Paddle OCR pins require a v4 precomputed candidate")
             if "ocr_dpi" in arm_cfg and (type(arm_cfg["ocr_dpi"]) is not int or arm_cfg["ocr_dpi"] <= 0):
                 raise PermissionError("Invalid frozen ocr_dpi")
             if "ocr_mode" in arm_cfg and arm_cfg["ocr_mode"] not in ("layout", "layout-spotting", "spotting"):
                 raise PermissionError("Invalid frozen ocr_mode")
+            if "ocr_vl" in arm_cfg and not isinstance(arm_cfg["ocr_vl"], dict):
+                raise PermissionError("Invalid frozen ocr_vl")
         if manifest_version >= 4 and "scan_marks" not in arm_cfg:
             raise PermissionError(
                 f"Frozen v4 evaluation blocked: {arm_name!r} missing required 'scan_marks'"
@@ -467,8 +475,19 @@ def verify_freeze_manifest(
                     f"Frozen evaluation blocked: git_diff_sha256 mismatch vs {repo_root}"
                 )
 
+    if "ocr_vl" in data["candidate"]:
+        from paddle_result import frozen_vl_settings
+
+        frozen_vl_settings(data["candidate"])
+
     if expected_binding is not None:
         bound_sources = {"scan_marks": "off", "ocr_dpi": 250, "ocr_mode": "layout", **data, **data["candidate"]}
+        if "ocr_vl" in expected_binding:
+            from paddle_result import frozen_vl_settings
+
+            expected = dict(bound_sources, ocr_vl=expected_binding["ocr_vl"])
+            if frozen_vl_settings(expected) != frozen_vl_settings(bound_sources):
+                raise PermissionError("Frozen ocr_vl differs from execution")
         for key in (*REQUIRED_FREEZE_CONFIG_KEYS, "git_commit", "git_diff_sha256", "scan_marks", "ocr_dpi", "ocr_mode"):
             frozen = bound_sources[key]
             if key in expected_binding and frozen != expected_binding[key]:
@@ -870,20 +889,31 @@ def _scan_settings(row: dict[str, Any]) -> tuple[str, bool]:
     return mode, available
 
 
-def _matches_prep_and_marks(run: dict[str, Any], config: dict[str, Any], version: int) -> bool:
+def _matches_prep_and_marks(
+    run: dict[str, Any], config: dict[str, Any], version: int, *, historical: bool = False,
+) -> bool:
     if version >= 4 and ("scan_marks" not in run or type(run.get("scan_marks_available")) is not bool):
         return False
     mode, available = _scan_settings(run)
     if mode != config.get("scan_marks", "off") or config.get("scan_marks_available", available) is not available:
         return False
     pre = run.get("pre") or {}
+    if "ocr_vl" in config and run.get("status") in ("complete", "partial") and pre.get("transcriber") != "paddleocr_vl":
+        return False
     if pre.get("transcriber") in ("paddleocr_vl", "pp_structurev3"):
         if version < 4 or pre.get("dpi") != config.get("ocr_dpi", 250):
             return False
         if not pre.get("ocr_revision") or pre["ocr_revision"] != config["ocr_revision"]:
             return False
-        if pre["transcriber"] == "paddleocr_vl" and pre.get("mode") != config.get("ocr_mode", "layout"):
-            return False
+        if pre["transcriber"] == "paddleocr_vl":
+            if pre.get("mode") != config.get("ocr_mode", "layout"):
+                return False
+            # Preserved test6 runs made before these settings were recorded lack both keys.
+            if historical and "ocr_vl" not in config and "ocr_vl" not in pre:
+                return True
+            from paddle_result import frozen_vl_settings
+
+            return pre.get("ocr_vl") == frozen_vl_settings(config)
     return True
 
 
@@ -1889,7 +1919,10 @@ def verify_test6(
                 and max_prep_workers_ok
                 and run_info.get("concurrency") == cand_cfg["concurrency"]
                 and run_info.get("seed") == cand_cfg["seed"]
-                and _matches_prep_and_marks(run_info, cand_cfg, int(freeze_data.get("manifest_version") or 1))
+                and _matches_prep_and_marks(
+                    run_info, cand_cfg, int(freeze_data.get("manifest_version") or 1),
+                    historical=allow_historical_freeze and freeze_manifest is not None,
+                )
                 and eff_strategy in cand_cfg["allowed_strategies"]
                 and (cand_cfg["strategy"] == "auto" or eff_strategy == cand_cfg["strategy"])
                 and art_match

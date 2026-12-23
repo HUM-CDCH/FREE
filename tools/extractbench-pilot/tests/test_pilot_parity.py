@@ -8,6 +8,8 @@ from unittest.mock import MagicMock
 
 import infer_base
 import infer_pilot
+import paddle_result
+import prep_paddleocr_vl as vl
 import pytest
 
 
@@ -58,10 +60,16 @@ def test_pairing_checks_scan_availability_and_records_dev_exception(harness, mon
 
 def test_frozen_candidate_matches_real_prep_and_marks(harness):
     config = {"scan_marks": "off", "ocr_model": "PaddleOCR-VL", "ocr_revision": "a" * 40}
-    pre = {"transcriber": "paddleocr_vl", "mode": "spotting", "dpi": 300, "ocr_revision": "a" * 40}
+    pre = {
+        "transcriber": "paddleocr_vl", "mode": "spotting", "dpi": 300, "ocr_revision": "a" * 40,
+        "ocr_vl": {"text_rules": vl.TEXT_RULES_VERSION},
+    }
     run = {"pre": pre, "scan_marks": "off", "scan_marks_available": False}
     manifest = {"candidate": config, "manifest_version": 4}
-    recipe = {"transcriber": "paddleocr_vl", "dpi": 300, "config": {"mode": "spotting"}}
+    recipe = {
+        "transcriber": "paddleocr_vl", "dpi": 300, "config": {"mode": "spotting"},
+        "text_rules": vl.TEXT_RULES_VERSION,
+    }
     with pytest.raises(PermissionError, match="ocr_dpi"):
         infer_pilot._check_frozen_prep(recipe, manifest)
     config["ocr_dpi"] = 300
@@ -73,6 +81,51 @@ def test_frozen_candidate_matches_real_prep_and_marks(harness):
     assert harness._matches_prep_and_marks(run, config, 4)
     assert not harness._matches_prep_and_marks(dict(run, scan_marks="on"), config, 4)
     assert not harness._matches_prep_and_marks(dict(run, scan_marks_available=None), config, 4)
+
+
+@pytest.mark.parametrize("change", [{"text_rules": 3}, {"layout_threshold": 0.5}, {"table_bands": 0}])
+def test_v4_frozen_layout_checks_actual_recipe_before_inference_and_scoring(harness, change):
+    config = {"ocr_model": vl.DEFAULT_MODEL_ID, "ocr_revision": "a" * 40}
+    manifest = {"candidate": config, "manifest_version": 4}
+    pre = {"transcriber": "paddleocr_vl", "mode": "layout", "dpi": 250, "ocr_revision": "a" * 40}
+    run = {"pre": pre, "scan_marks": "off", "scan_marks_available": False}
+    recipe = {
+        "transcriber": "paddleocr_vl", "dpi": 250, "text_rules": vl.TEXT_RULES_VERSION,
+        "config": {"mode": "layout", "layout_threshold": vl.DEFAULT_LAYOUT_THRESHOLD,
+                   "table_bands": vl.DEFAULT_TABLE_BANDS},
+    }
+
+    pre["ocr_vl"] = paddle_result.vl_settings(recipe)
+    infer_pilot._check_frozen_prep(recipe, manifest)
+    assert harness._matches_prep_and_marks(run, config, 4)
+
+    if "text_rules" in change:
+        recipe.update(change)
+    else:
+        recipe["config"].update(change)
+    pre["ocr_vl"] = paddle_result.vl_settings(recipe)
+    with pytest.raises(PermissionError, match="ocr_vl"):
+        infer_pilot._check_frozen_prep(recipe, manifest)
+    assert not harness._matches_prep_and_marks(run, config, 4)
+
+    config["ocr_vl"] = change
+    infer_pilot._check_frozen_prep(recipe, manifest)
+    assert harness._matches_prep_and_marks(run, config, 4)
+    assert not harness._matches_prep_and_marks(dict(run, pre={}, status="complete"), config, 4)
+    assert harness._matches_prep_and_marks(dict(run, pre={}, status="parse_error"), config, 4)
+    del pre["ocr_vl"]
+    assert not harness._matches_prep_and_marks(run, config, 4, historical=True)
+    del config["ocr_vl"]
+    assert not harness._matches_prep_and_marks(run, config, 4)
+    assert harness._matches_prep_and_marks(run, config, 4, historical=True)
+
+
+@pytest.mark.parametrize("override", [
+    {"text_rules": 0}, {"table_bands": False}, {"layout_threshold": 1.1}, {"unknown": 1},
+])
+def test_invalid_vl_pins_are_rejected(override):
+    with pytest.raises(PermissionError, match="ocr_vl"):
+        paddle_result.frozen_vl_settings({"ocr_vl": override})
 
 
 def test_batch_cannot_mask_measured_settings_or_bypass_freeze(tmp_path):
@@ -161,13 +214,18 @@ def test_v4_freeze_binds_pilot_code_and_keeps_scorer_separate(harness, tmp_path,
                   prep_mode="warm_shared_prep", max_prep_workers=1, scan_marks="off", scan_marks_available=False)
     freeze = harness.build_freeze_manifest(
         pilot_root=pilot, repo_root=tmp_path, holdout_score_manifest_sha256="b" * 64,
-        control=config, candidate=config, retry_policy={"retries": 0}, manifest_version=4,
+        control=config, candidate=dict(config, ocr_vl={"table_bands": 0}), retry_policy={"retries": 0}, manifest_version=4,
         runtime_revisions=dict.fromkeys(harness.REQUIRED_V2_RUNTIME_REVISION_KEYS, "fixture"),
         control_provenance={"base_git_commit": "a" * 40, "control_files_sha256": {"fixture": "b" * 64}},
         predecessor_freeze_manifest="prior.json", predecessor_freeze_sha256="c" * 64,
     )
+    assert freeze["candidate"]["ocr_vl"] == {"table_bands": 0, "layout_threshold": 0.3, "text_rules": 4}
     (pilot / "FREEZE_MANIFEST.json").write_text(json.dumps(freeze), encoding="utf-8")
     harness.verify_freeze_manifest(pilot, repo_root=tmp_path, expected_binding=config)
+    infer_base.verify_freeze_manifest(pilot, repo_root=tmp_path, expected_control_binding=config)
+    for verify in (harness.verify_freeze_manifest, infer_pilot.verify_freeze_manifest):
+        with pytest.raises(PermissionError, match="ocr_vl"):
+            verify(pilot, repo_root=tmp_path, expected_binding=dict(config, ocr_vl={"table_bands": 3}))
     (pilot / "harness.py").unlink()
     infer_pilot.verify_freeze_manifest(pilot, repo_root=tmp_path)
     (pilot / "paddle_result.py").write_text("# changed", encoding="utf-8")

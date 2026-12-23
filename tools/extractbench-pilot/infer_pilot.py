@@ -70,7 +70,7 @@ REQUIRED_FREEZE_CONFIG_KEYS = (
     "concurrency",
     "seed",
 )
-OPTIONAL_FREEZE_CONFIG_KEYS = ("max_prep_workers", "scan_marks", "scan_marks_available", "ocr_dpi", "ocr_mode")
+OPTIONAL_FREEZE_CONFIG_KEYS = ("max_prep_workers", "scan_marks", "scan_marks_available", "ocr_dpi", "ocr_mode", "ocr_vl")
 ALLOWED_FREEZE_CONFIG_KEYS = frozenset((*REQUIRED_FREEZE_CONFIG_KEYS, *OPTIONAL_FREEZE_CONFIG_KEYS))
 ALLOWED_FREEZE_PREP_MODES = frozenset(("cold", "cold_overlapped", "warm_shared_prep", "docling_surya"))
 CRITICAL_PILOT_FILES = (
@@ -476,13 +476,15 @@ def verify_freeze_manifest(
                 raise PermissionError(
                     f"Frozen execution blocked: {arm_name}.prep_mode={prep_m!r} requires max_prep_workers == 1, got {mpw!r}"
                 )
-        if "ocr_dpi" in arm_cfg or "ocr_mode" in arm_cfg:
+        if "ocr_dpi" in arm_cfg or "ocr_mode" in arm_cfg or "ocr_vl" in arm_cfg:
             if manifest_version < 4 or arm_name != "candidate" or prep_m != "warm_shared_prep":
                 raise PermissionError("Paddle OCR pins require a v4 precomputed candidate")
             if "ocr_dpi" in arm_cfg and (type(arm_cfg["ocr_dpi"]) is not int or arm_cfg["ocr_dpi"] <= 0):
                 raise PermissionError("Invalid frozen ocr_dpi")
             if "ocr_mode" in arm_cfg and arm_cfg["ocr_mode"] not in ("layout", "layout-spotting", "spotting"):
                 raise PermissionError("Invalid frozen ocr_mode")
+            if "ocr_vl" in arm_cfg and not isinstance(arm_cfg["ocr_vl"], dict):
+                raise PermissionError("Invalid frozen ocr_vl")
         if manifest_version >= 4 and "scan_marks" not in arm_cfg:
             raise PermissionError(
                 f"Frozen v4 execution blocked: {arm_name!r} missing required 'scan_marks'"
@@ -578,8 +580,19 @@ def verify_freeze_manifest(
             if sha256_file(target) != expected_sha:
                 raise PermissionError(f"Frozen execution blocked: SHA-256 mismatch on {target}")
 
+    if "ocr_vl" in data["candidate"]:
+        from paddle_result import frozen_vl_settings
+
+        frozen_vl_settings(data["candidate"])
+
     bound_sources = {**data, **data["candidate"]}
     if expected_binding is not None:
+        if "ocr_vl" in expected_binding:
+            from paddle_result import frozen_vl_settings
+
+            expected = dict(bound_sources, ocr_vl=expected_binding["ocr_vl"])
+            if frozen_vl_settings(expected) != frozen_vl_settings(bound_sources):
+                raise PermissionError("Frozen ocr_vl differs from execution")
         always_bound = (
             "model",
             "ocr_model",
@@ -1070,6 +1083,8 @@ def _check_frozen_prep(recipe: dict[str, Any], manifest: dict[str, Any]) -> None
     """Bind the settings observed in a precomputed result before any extraction call."""
     candidate = manifest["candidate"]
     is_vl = recipe["transcriber"] == "paddleocr_vl"
+    if "ocr_vl" in candidate and not is_vl:
+        raise PermissionError("Frozen ocr_vl requires PaddleOCR-VL")
     if "ocr_mode" in candidate and not is_vl:
         raise PermissionError("Frozen ocr_mode requires PaddleOCR-VL")
     if not is_vl and recipe["transcriber"] != "pp_structurev3":
@@ -1084,6 +1099,11 @@ def _check_frozen_prep(recipe: dict[str, Any], manifest: dict[str, Any]) -> None
         raise PermissionError("Frozen ocr_dpi disagrees with Paddle parse recipe")
     if is_vl and candidate.get("ocr_mode", "layout") != recipe["config"]["mode"]:
         raise PermissionError("Frozen ocr_mode disagrees with PaddleOCR-VL parse recipe")
+    if is_vl:
+        from paddle_result import frozen_vl_settings, vl_settings
+
+        if vl_settings(recipe) != frozen_vl_settings(candidate):
+            raise PermissionError("Frozen ocr_vl settings disagree with PaddleOCR-VL parse recipe")
 
 
 def _run_fresh_prep(
@@ -1656,13 +1676,15 @@ def run_case(
                 expected_dpi=expected_ocr_dpi,
             )
             if recipe["transcriber"] in ("pp_structurev3", "paddleocr_vl"):
-                from paddle_result import validate_timing_metadata
+                from paddle_result import validate_timing_metadata, vl_settings
 
                 if not staged_pdf.is_file() or not (parse_dir / "time.json").is_file():
                     raise ValueError("Paddle parse requires staged input.pdf and time.json")
                 validate_timing_metadata(loaded.manifest, pre)
                 pre["ocr_revision"] = recipe.get("ocr_revision")
                 pre["mode"] = recipe["config"].get("mode")
+                if recipe["transcriber"] == "paddleocr_vl":
+                    pre["ocr_vl"] = vl_settings(recipe)
             if "tokens" not in pre:
                 pre["tokens"] = getattr(loaded.manifest, "tokens", None) or {}
             info["pre"] = pre
