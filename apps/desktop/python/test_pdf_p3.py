@@ -46,7 +46,7 @@ from docling_core.types.doc import (  # noqa: E402
     ProvenanceItem,
     Size,
 )
-from transformers import AutoModelForImageTextToText, AutoProcessor  # noqa: E402
+from transformers import AutoModelForImageTextToText, AutoProcessor, TokenizersBackend  # noqa: E402
 
 from kei_exp import weights  # noqa: E402
 from kei_exp.canonical import sha256_file  # noqa: E402
@@ -265,6 +265,7 @@ def _make_docling_page_doc(text: str, *, page_no: int = 1) -> DoclingDocument:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
+    monkeypatch.setattr(TokenizersBackend, "from_pretrained", lambda *a, **kw: object())
     local, folders = _make_local_weights(tmp_path)
     monkeypatch.setattr(pdf.settings, "artifacts_path", tmp_path / "legacy")
     monkeypatch.setattr(pdf, "HF_HUB_CACHE", tmp_path / "hub")
@@ -274,6 +275,28 @@ def env(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 # Feature 1: Native Markdown + FormulaItem parity & TableFormer gating
 # ---------------------------------------------------------------------------
+
+
+def test_surya_uses_the_verified_character_tokenizer_instead_of_the_architecture_default(tmp_path, monkeypatch):
+    from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers
+
+    # An offline character vocabulary where byte-level space and newline have distinct IDs.
+    vocab = {"<unk>": 0, "A": 1, " ": 2, "\n": 3, "\u0120": 4, "\u010a": 5}
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Split(Regex("."), behavior="isolated")
+    tokenizer.decoder = decoders.Fuse()
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({
+        "tokenizer_class": "TokenizersBackend", "unk_token": "<unk>"}))
+
+    def load_processor(path, *, local_files_only, trust_remote_code):
+        assert path == tmp_path and local_files_only and not trust_remote_code
+        return SimpleNamespace(tokenizer=object())
+
+    monkeypatch.setattr(AutoProcessor, "from_pretrained", load_processor)
+    processor = pdf._surya_processor(tmp_path)
+    assert processor.tokenizer.encode("A A\n") == [1, 2, 1, 3]
+    assert processor.tokenizer.decode([1, 2, 1, 3]) == "A A\n"
 
 
 def test_native_markdown_and_formula_item_parity(env, monkeypatch):

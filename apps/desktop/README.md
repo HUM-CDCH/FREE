@@ -409,7 +409,10 @@ to 1-bit scanned spreads.
 For Surya 2, a Desktop conversion records the local OCR rules in `text_rules`
 on scans and `text_rules.surya` on hybrid PDFs. Version 3 checks for repeated
 prose every 128 generated tokens until markup appears in a full-page response.
-The Parsing Service versions its remote Surya generation separately.
+The local processor uses the character tokenizer from the verified Surya
+snapshot for both prompts and replies. The Qwen architecture's default
+byte-level tokenizer encodes whitespace differently. The Parsing Service
+versions its remote Surya generation separately.
 
 ## Backups and recovery
 
