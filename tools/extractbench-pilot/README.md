@@ -100,14 +100,29 @@ reads whole pages without layout detection and uses `--spotting-min-dim`.
 
 The layout threshold defaults to 0.3. Earlier runs passed no threshold. On
 the pages compared, that gave the same regions as `--layout-threshold 0.5`.
-At thresholds below 0.5, a low-confidence image region can hide text
-or a table. If the page has readable crops and a skipped image scoring
-below 0.5, prep runs layout once more at 0.5. It reads additional regions
-whose centers lie in those skipped images before padding and whose padded
-crops do not overlap existing readings. They occupy the image's position in reading order.
-This extra pass adds layout time and can add OCR requests. If the extra
-layout request fails, prep keeps the initial readings and marks the page
-incomplete. With `--ocr-figures`, images are read directly instead.
+At thresholds below 0.5, prep runs layout once more at 0.5 if the page
+has readable crops and a skipped image, text or table region scoring
+below 0.5. With `--ocr-figures`, images are read directly and prep skips
+this second pass.
+
+- A skipped image can hide readable regions. Prep reads additional regions
+  whose centers lie in those skipped images before padding and whose padded
+  crops do not overlap existing readings. They occupy the image's position
+  in reading order.
+- A merged text or table region can clip the outer lines of smaller
+  regions. When a low-scoring text or table region triggers recovery,
+  each stricter text or table box must overlap a single best matching
+  original region by more than half its own area to extend that crop.
+  The original region must be low-scoring text or a low-scoring table.
+  A stricter table may also extend a higher-scoring table.
+  Matching uses unpadded regions. Expansion stops at neighbouring padded
+  crops, preserves reading order and task, and cannot more than double
+  the original crop area. Existing overlaps can grow, but separate crops
+  stay separate. This does not add a recognition request.
+
+The second pass adds layout time. Recovering hidden regions can add OCR
+requests. If the extra layout request fails, prep keeps the initial
+readings and marks the page incomplete.
 
 A table that reaches the output token limit is read again in three horizontal
 bands by default, each stored as its own crop and table. The reread requires
@@ -213,7 +228,7 @@ one prep worker, explicit `ocr_model` and `ocr_revision`, and optionally
 `ocr_dpi` (default 250) and VL `ocr_mode` (default `layout`).
 Frozen VL runs check the precomputed recipe before inference and record
 the settings in `run.json` under `pre.ocr_vl` for the scorer. They expect
-`text_rules` 5 and, in layout modes, `layout_threshold` 0.3, `table_bands` 3,
+`text_rules` 6 and, in layout modes, `layout_threshold` 0.3, `table_bands` 3,
 `ocr_figures` false and `crop_padding_px` 0. The last two settings affect
 image recovery and are checked only from text rules version 5 onward.
 To freeze a different setting, include the override in the candidate's

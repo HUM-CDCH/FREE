@@ -32,7 +32,7 @@ RESULT_VERSION: Final[int] = 5
 MANIFEST: Final[str] = "result.json"
 DEFAULT_DPI: Final[int] = 250
 # The preparer and the two sides of a frozen evaluation must agree on these defaults.
-VL_TEXT_RULES: Final[int] = 5
+VL_TEXT_RULES: Final[int] = 6
 VL_LAYOUT_THRESHOLD: Final[float] = 0.3
 VL_TABLE_BANDS: Final[int] = 3
 _HASH_CHUNK: Final[int] = 1 << 20
