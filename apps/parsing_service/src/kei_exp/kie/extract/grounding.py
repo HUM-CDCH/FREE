@@ -28,10 +28,11 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
+from functools import lru_cache
 from typing import Any
 
 from kei_exp.kie.blocks import Span
-from kei_exp.kie.extract.calls import Call, complete
+from kei_exp.kie.extract.calls import Call, GroundingDeadline, complete
 from kei_exp.kie.extract.contexts import FURNITURE, HEADINGS
 from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.llm import Chat
@@ -224,6 +225,8 @@ def verify(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat
     calendars = {claim: _date_printings(value) for claim, (path, value) in claims.items()
                  if tuple(step for step in path[2:] if isinstance(step, str)) in date_fields
                  and isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value)} if date_fields else {}
+    # Share search indexes within this verification only. A finished job must release its source text.
+    passage_block = lru_cache(maxsize=16)(_passage_block)
     eligible = {claim: [label for label, candidate in labelled.items()
                         if candidate.cell is None or contains(candidate.text, value)
                         or (claim in calendars and _location(candidate, value, calendar=calendars[claim]))]
@@ -346,6 +349,11 @@ def verify(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat
         try:
             answer, attempts = complete(chat, stage="grounding", record=record, system=instruction, user=user,
                                        schema=reply_schema, counter=counter, max_tokens=call_max_tokens)
+        except GroundingDeadline:
+            # A larger batch later in reading order may already have completed. Read it and keep its proofs.
+            issues.extend(Issue("deadline_partial", "Verification not admitted", record, claims[claim][0])
+                          for claim in batch)
+            continue
         except NeedsCall:  # the batches after it do not depend on its reply: captured now, they run beside it
             waiting = True
             continue
@@ -408,7 +416,7 @@ def verify(passages: Sequence[Passage], fields: dict, schema: Schema, chat: Chat
                     joined = [candidate.passage] if candidate.cell is not None else _word_break(passages, candidate.passage)
                     context += tuple(whole for whole in ({"segment": each.id, "start": 0, "end": len(each.text)}
                                                          for each in joined) if whole not in context)
-                location = _location(candidate, value, calendar=calendars.get(claim))
+                location = _location(candidate, value, calendar=calendars.get(claim), block_of=passage_block)
                 if claim in calendars and location is None:
                     if claim in fallback:
                         retry.append(claim)
@@ -529,7 +537,13 @@ def _date_printings(value: str) -> re.Pattern:
                       rf"{english}{space}{number},?{space}{year}", re.IGNORECASE)
 
 
-def _location(candidate: _Candidate | SourceSpan, value: Any, *, calendar: re.Pattern | None = None) -> dict | None:
+def _passage_block(segment: str, text: str) -> BlockText:
+    """One whole passage's searchable text: the values of a dense passage are located in it one after another."""
+    return BlockText.of([(segment, text, Span(segment_id=segment, start=0, end=len(text)))])
+
+
+def _location(candidate: _Candidate | SourceSpan, value: Any, *, calendar: re.Pattern | None = None,
+              block_of: Callable[[str, str], BlockText] = _passage_block) -> dict | None:
     """Where `value` is printed in the candidate chosen, when it prints cleanly one or more times: the first printing's
     span and raw text, plus `alternatives` when printed `N >= 2` times, else None. A number counts every printing of its
     value (`18`, `18.0`, `18,0`, `18.00`), and every printing must have no other reading (`1,000`); a string is found as
@@ -568,7 +582,7 @@ def _location(candidate: _Candidate | SourceSpan, value: Any, *, calendar: re.Pa
             return None
         hits = [(start, end) for start, end, _ in found]
     elif isinstance(value, str) and text:
-        block = BlockText.of([(passage.id, text, Span(segment_id=passage.id, start=0, end=len(text)))])
+        block = block_of(passage.id, text)
         places = {(found[0].start, found[-1].end): found
                   for form in forms(value)
                   for found in locate(block, form, within=(low, high), numeric=bool(_NUMBER.fullmatch(value)))}

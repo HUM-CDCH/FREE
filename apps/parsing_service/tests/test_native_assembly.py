@@ -16,12 +16,15 @@ from kei_exp.transcription.native_tables import align_native_table
 @pytest.fixture
 def assembly(monkeypatch):
     # Use the production pipeline's assembly selection without loading unrelated layout/table weights.
+
     def initialize(self, _options):
+        self.table_model = SimpleNamespace()
         self.assemble_model = PageAssembleModel(options=PageAssembleOptions())
         self.reading_order_model = SimpleNamespace(ro_model=SimpleNamespace(predict_merges=lambda **_: {}))
     monkeypatch.setattr(StandardPdfPipeline, '__init__', initialize)
     monkeypatch.setattr('kei_exp.weights.local', lambda _options: None)
-    return PageBoundPipeline(PdfPipelineOptions()).assemble_model
+    pipeline = PageBoundPipeline(PdfPipelineOptions(do_table_structure=False))
+    return pipeline.assemble_model
 
 
 @pytest.mark.parametrize(('lines', 'expected'), [

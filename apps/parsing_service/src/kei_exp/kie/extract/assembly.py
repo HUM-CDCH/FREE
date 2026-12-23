@@ -22,7 +22,7 @@ from functools import partial
 
 from kei_exp.canonical import canonical_json
 from kei_exp.kie.extract import grounding
-from kei_exp.kie.extract.calls import Call, complete
+from kei_exp.kie.extract.calls import Call, GroundingDeadline, complete
 from kei_exp.kie.extract.contexts import GROUPING_VERSION, Context, assemble_document, partition, sharing
 from kei_exp.kie.extract.models import Router
 from kei_exp.kie.extract.method import ArticleOptions, stop_requested
@@ -482,6 +482,8 @@ def ground_records(slices: Sequence[tuple[Sequence[Passage], dict]], schema: Sch
         result.calls += calls
         result.issues += issues
         result.routes += routes
+        if any(issue.code == "deadline_partial" for issue in issues):
+            break
         if include_booleans and method.grounding != "off":
             bool_claims = [
                 (("records", number, *path), value)
@@ -698,6 +700,9 @@ def _ground_boolean_claims(
                     chat, stage="grounding", record=record, system=instruction, user=user,
                     schema=reply_schema, counter=counter, max_tokens=budget,
                 )
+            except GroundingDeadline:
+                issues.extend(Issue("deadline_partial", "Verification not admitted", record, path) for path in batch)
+                continue
             except NeedsCall:
                 waiting = True
                 continue
@@ -730,6 +735,8 @@ def _ground_boolean_claims(
         if not work_units:
             if waiting:
                 raise NeedsCall()
+            if any(issue.code == "deadline_partial" for issue in issues):
+                break
             _enqueue_for_next_units()
     if waiting:
         raise NeedsCall()

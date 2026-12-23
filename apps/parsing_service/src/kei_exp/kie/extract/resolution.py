@@ -33,7 +33,7 @@ from typing import Any
 
 from kei_exp.kie.extract.calls import Call, complete
 from kei_exp.kie.extract.contexts import Context, scalar_key
-from kei_exp.kie.extract.durable import canonical
+from kei_exp.kie.extract.durable import NeedsCall, canonical
 from kei_exp.kie.extract.schema import Node, Schema, notes
 from kei_exp.kie.extract.stages import Issue
 from kei_exp.kie.extract.tokens import TokenCounter
@@ -136,6 +136,30 @@ def _printed(needle: str, text: str, *, cut: bool = False) -> list[int]:
             if not cut or not match[1] or match[1].isalpha()]
 
 
+_OPENS, _OPENS_NUMBER, _CLOSES = re.compile(START), re.compile(NUMBER_START + START), re.compile(END)
+
+
+def _lowered(text: str) -> str | None:
+    """`text` in lower case, for `_found`; None where that would move a character or miss one an ASCII letter matches
+    when case is ignored (dotless i, long s)."""
+    low = text.lower()
+    return low if len(low) == len(text) and "\u0131" not in low and "\u017f" not in low else None
+
+
+def _found(needle: str, text: str, low: str | None) -> list[int]:
+    """`_printed(needle, text)`, searching `low` (`_lowered(text)`) without a pattern of its own when both allow it."""
+    if low is None or not needle.isascii():
+        return _printed(needle, text)
+    opens, needle, found = _OPENS_NUMBER if needle[0].isdigit() else _OPENS, needle.lower(), []
+    at = low.find(needle)
+    while at >= 0:
+        whole = opens.match(text, at) and _CLOSES.match(text, at + len(needle))
+        if whole:
+            found.append(at)
+        at = low.find(needle, at + (len(needle) if whole else 1))
+    return found
+
+
 def _compact(value: Any) -> Any:
     """A value without its empty fields: null, blank text, empty lists and objects."""
     if isinstance(value, dict | list):
@@ -145,18 +169,45 @@ def _compact(value: Any) -> Any:
     return value
 
 
-def _shown(value: Any, context: Context, *, whole: bool = False) -> str:
+class _Snippets:
+    """`_shown` of each reading, kept by its value and the passages it was read from. Sizing a list part shows the same
+    items again, and each local planning round replays the whole resolution over the same source."""
+
+    def __init__(self, groups: Sequence[Context], shown: dict[tuple, dict[tuple, str]]):
+        self.groups = groups
+        self.kept = [shown.setdefault((tuple((p.id, p.page) for p in group.primary),
+                                       tuple((p.id, p.page, p.text) for p in group.passages)), {}) for group in groups]
+        self.sources: dict[int, tuple[str, str | None]] = {}
+
+    def __call__(self, value: Any, unit: int, *, whole: bool = False) -> str:
+        # Unlike semantic deduplication, the prompt and ties between equally rare leaves follow field order.
+        kept, key = self.kept[unit], (json.dumps(value, ensure_ascii=False, separators=(",", ":")), whole)
+        if key not in kept:
+            if unit not in self.sources:
+                self.sources[unit] = _source(self.groups[unit])
+            kept[key] = _shown(value, self.groups[unit], whole=whole, source=self.sources[unit])
+        return kept[key]
+
+
+def _source(context: Context) -> tuple[str, str | None]:
+    """A context's text with single spaces, as printed and in lower case (`_lowered`)."""
+    text = " ".join(text_of(context.passages).split())
+    return text, _lowered(text)
+
+
+def _shown(value: Any, context: Context, *, whole: bool = False, source: tuple[str, str | None] | None = None) -> str:
     """A reading as the model sees it: the value (`whole`, an item, without its empty fields and never cut, since a cut
     item hides the values that tell it from another), its pages and the source around where it is printed as a whole
     word or number. An item is shown where its value printed the fewest times is: its sample's name is printed
     everywhere, its measured value where it was read. A value printed several times is shown at its first `PRINTED`
-    places with its count, never as one occurrence: a reply names no position, so which one it read is unknown."""
+    places with its count, never as one occurrence: a reply names no position, so which one it read is unknown.
+    `source` is the context's `_source`, when the caller has it."""
     pages = sorted({passage.page for passage in context.primary or context.passages})
     where = f"page {pages[0]}" if len(pages) == 1 else f"pages {pages[0]}-{pages[-1]}" if pages else "no page"
-    text = " ".join(text_of(context.passages).split())
+    text, low = source or _source(context)
     found = []
     for spellings in _leaves(value):
-        places = sorted((at, at + len(word)) for word in spellings for at in _printed(word, text))
+        places = sorted((at, at + len(word)) for word in spellings for at in _found(word, text, low))
         if places and (not found or len(places) < len(found)):
             found = places
     shown = " | ".join(f"…{text[max(0, start - SNIPPET):end + SNIPPET]}…" for start, end in found[:PRINTED])
@@ -226,7 +277,7 @@ def _form_of(item: Any, earlier: Any) -> bool:
 
 
 def _list_part(key: str, name: str, path: tuple[str, ...], items: Sequence[tuple[int, Any]], start: int, size: int,
-               groups: Sequence[Context], item_sources: dict[tuple, list[dict]]) -> dict:
+               shown: _Snippets, item_sources: dict[tuple, list[dict]]) -> dict:
     """The section of `size` list items from `start`: each item shown and labelled, an equal one named."""
     part = items[start:start + size]
     labels = [f"I{number}" for number in range(1, len(part) + 1)]
@@ -242,7 +293,7 @@ def _list_part(key: str, name: str, path: tuple[str, ...], items: Sequence[tuple
             forms[label] = earlier.pop()
         same = equal[label] = first.setdefault(canonical(item), label)
         sources = item_sources[(*path, index)]
-        lines.append(f"  {label} = {_shown(item, groups[sources[0]['unit']], whole=True)}"
+        lines.append(f"  {label} = {shown(item, sources[0]['unit'], whole=True)}"
                      + (f" (same value as {same})" if same != label else "")
                      + (f" (a form of {forms[label]})" if label in forms else ""))
     # Every item is answered, its attribution before its label; only an item equal to another, or a form of an earlier
@@ -261,7 +312,7 @@ def _list_part(key: str, name: str, path: tuple[str, ...], items: Sequence[tuple
                        "required": labels}}
 
 
-def _sections(readings: Sequence[dict], groups: Sequence[Context], nodes: Sequence[Node], root: dict,
+def _sections(readings: Sequence[dict], shown: _Snippets, nodes: Sequence[Node], root: dict,
               item_sources: dict[tuple, list[dict]], fits: Callable[[dict], bool]) -> list[dict]:
     """One section per scalar place to settle and per list part: a scalar read by one part only or read differently,
     never one read alike by several parts; every list with items, in parts of at most `LIST_CHUNK` items that each
@@ -276,16 +327,16 @@ def _sections(readings: Sequence[dict], groups: Sequence[Context], nodes: Sequen
             while start < len(items):
                 key = f"L{sum(section['kind'] == 'list' for section in sections) + 1}"
                 size = min(LIST_CHUNK, len(items) - start)
-                section = _list_part(key, name, path, items, start, size, groups, item_sources)
+                section = _list_part(key, name, path, items, start, size, shown, item_sources)
                 if size > 1 and not fits(section):
                     # Whole items made the part too long: the most items that fit, found by halving.
                     fitting, over = 0, size
                     while over - fitting > 1:
                         middle = (fitting + over) // 2
-                        trial = _list_part(key, name, path, items, start, middle, groups, item_sources)
+                        trial = _list_part(key, name, path, items, start, middle, shown, item_sources)
                         fitting, over = (middle, over) if fits(trial) else (fitting, middle)
                     if fitting:
-                        section = _list_part(key, name, path, items, start, fitting, groups, item_sources)
+                        section = _list_part(key, name, path, items, start, fitting, shown, item_sources)
                 sections.append(section)
                 start += len(section["options"])
             continue
@@ -299,7 +350,7 @@ def _sections(readings: Sequence[dict], groups: Sequence[Context], nodes: Sequen
             continue
         labels = [f"C{number}" for number in range(1, len(found) + 1)]
         key = f"S{sum(section['kind'] == 'scalar' for section in sections) + 1}"
-        lines = [f"{key} · {name}"] + [f"  {label} = {_shown(alternative['value'], groups[alternative['readings'][0]])}"
+        lines = [f"{key} · {name}"] + [f"  {label} = {shown(alternative['value'], alternative['readings'][0])}"
                                        for label, alternative in zip(labels, found)]
         sections.append({"key": key, "kind": "scalar", "path": path,
                          "options": {label: alternative["value"] for label, alternative in zip(labels, found)},
@@ -328,6 +379,8 @@ def resolve(readings: Sequence[dict], groups: Sequence[Context], root: dict, con
     (`readings`, one per value context in `groups`, in source order) are resolved: sections are packed into as few
     reasoning calls as `counter`'s context fits, each call's labels settle its places, and a place left unsettled
     (UNSURE, a failed call, an answer outside its labels, a list part unsettled) keeps assembly's result.
+    The requests are fixed before the first call and none depends on another's reply, so a planning round captures every
+    unanswered one (`NeedsCall`) and they run beside each other; nothing is applied until all have replied.
     Kept list occurrences remap `item_sources` and overlap joins to their new positions, without matching by value."""
     nodes = schema.record_nodes
     template = RESOLUTION_V2 if repeated_entries_prompt else RESOLUTION
@@ -339,7 +392,10 @@ def resolve(readings: Sequence[dict], groups: Sequence[Context], root: dict, con
         user, reply_schema, reserve = _request(opening, [section])
         return counter.request_tokens(system, user, reply_schema) + reserve <= counter.context_tokens
 
-    sections = _sections(readings, groups, nodes, root, item_sources, fits)
+    from kei_exp.kie.extract.scheduler import active_scheduler
+    scheduler = active_scheduler(chat)
+    shown = _Snippets(groups, {} if scheduler is None else scheduler.memo("resolution_snippets", dict))
+    sections = _sections(readings, shown, nodes, root, item_sources, fits)
     if not sections:
         return root, contested, repeats, joined, [], []
     # Each original list index's part, so a repeat whose copies stayed in different parts stays named.
@@ -356,6 +412,7 @@ def resolve(readings: Sequence[dict], groups: Sequence[Context], root: dict, con
     root, calls, issues = deepcopy(root), [], []
     settled: set[tuple[str, ...]] = set()
     kept: dict[tuple[str, ...], list | None] = {}  # a list place's kept items by part start; None once a part fails
+    waiting = False
     for batch in batches:
         user, reply_schema, reserve = _request(opening, batch)
         counted = counter.request_tokens(system, user, reply_schema)
@@ -370,6 +427,9 @@ def resolve(readings: Sequence[dict], groups: Sequence[Context], root: dict, con
             try:
                 answer, attempts = complete(chat, stage="arbitration", record=0, system=system, user=user,
                                             schema=reply_schema, counter=counter, max_tokens=reserve)
+            except NeedsCall:
+                waiting = True
+                continue
             except Exception as error:
                 if getattr(chat, "runtime", None) is not None:
                     raise  # the durable worker commits provider failures (`invoke_capture`); persistence must halt
@@ -424,6 +484,8 @@ def resolve(readings: Sequence[dict], groups: Sequence[Context], root: dict, con
                 issues.append(Issue("resolved_value", json.dumps(
                     {"path": list(path), "chosen": value, "alternatives": list(section["options"].values())},
                     ensure_ascii=False), 0, ("records", 0, *path)))
+    if waiting:
+        raise NeedsCall()
     for path, parts in kept.items():
         if parts is None:
             continue
