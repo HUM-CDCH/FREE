@@ -642,6 +642,19 @@ def _select_union_object_branch(
 _INVALID_OBJECT = object()
 
 
+def _is_empty_row(value: Any) -> bool:
+    """Whether an array item is an object in which no field, at any depth, holds a value."""
+
+    def empty(part: Any) -> bool:
+        if isinstance(part, dict):
+            return all(empty(v) for v in part.values())
+        if isinstance(part, list):
+            return all(empty(v) for v in part)
+        return part is None or (isinstance(part, str) and not part.strip())
+
+    return isinstance(value, dict) and empty(value)
+
+
 def _sanitize_value(
     value: Any,
     node: dict[str, Any],
@@ -650,6 +663,7 @@ def _sanitize_value(
     pre_path: tuple[str | int, ...] = (),
     allow_drop: bool = False,
     array_index_maps: dict[tuple[str | int, ...], dict[int, int]] | None = None,
+    drop_empty_rows: bool = False,
 ) -> Any:
     if isinstance(value, dict):
         resolved = _resolve_public_node(node, root)
@@ -682,6 +696,7 @@ def _sanitize_value(
                 pre_path=(*pre_path, k),
                 allow_drop=child_allow_drop,
                 array_index_maps=array_index_maps,
+                drop_empty_rows=drop_empty_rows,
             )
             if cleaned is None or cleaned is _INVALID_OBJECT:
                 if k in required:
@@ -722,6 +737,9 @@ def _sanitize_value(
             kept: list[Any] = []
             index_map: dict[int, int] = {}
             for old_idx, item in enumerate(value):
+                # Extraction can answer a table's header or blank rows with an all-null object.
+                if drop_empty_rows and _is_empty_row(item):
+                    continue
                 cleaned = _sanitize_value(
                     item,
                     items_schema,
@@ -729,6 +747,7 @@ def _sanitize_value(
                     pre_path=(*pre_path, old_idx),
                     allow_drop=True,
                     array_index_maps=array_index_maps,
+                    drop_empty_rows=drop_empty_rows,
                 )
                 if cleaned is _INVALID_OBJECT:
                     continue
@@ -746,8 +765,13 @@ def _sanitize_value(
 def sanitize_for_public_schema_with_map(
     data: Any,
     public_schema: dict[str, Any],
+    *,
+    drop_empty_rows: bool = True,
 ) -> tuple[Any, dict[tuple[str | int, ...], dict[int, int]]]:
-    """Align projected `extracted_data` with strict public JSON Schemas and return `{pre_path: {old_idx: new_idx}}`."""
+    """Align projected `extracted_data` with strict public JSON Schemas and return `{pre_path: {old_idx: new_idx}}`.
+
+    `drop_empty_rows` drops array items without any value. Citations must then follow the index maps.
+    """
     if not isinstance(public_schema, dict):
         return data, {}
     array_index_maps: dict[tuple[str | int, ...], dict[int, int]] = {}
@@ -758,6 +782,7 @@ def sanitize_for_public_schema_with_map(
         pre_path=(),
         allow_drop=False,
         array_index_maps=array_index_maps,
+        drop_empty_rows=drop_empty_rows,
     )
     if result is _INVALID_OBJECT:
         result = data
@@ -765,8 +790,11 @@ def sanitize_for_public_schema_with_map(
 
 
 def sanitize_for_public_schema(data: Any, public_schema: dict[str, Any]) -> Any:
-    """Align projected `extracted_data` with strict public JSON Schemas (omit optional non-nullable None, [] for req array)."""
-    cleaned, _ = sanitize_for_public_schema_with_map(data, public_schema)
+    """Align projected `extracted_data` with strict public JSON Schemas (omit optional non-nullable None, [] for req array).
+
+    Keeps rows without any value, since the caller gets no index map to move citations with.
+    """
+    cleaned, _ = sanitize_for_public_schema_with_map(data, public_schema, drop_empty_rows=False)
     return cleaned
 
 

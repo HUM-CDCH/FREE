@@ -170,6 +170,10 @@ weight provenance. PP requires local weight hashes. VL requires a commit
 SHA or local VLM weight hashes, plus a mode consistent with the layout cut.
 The VL preparation CLI always requires the SHA.
 
+With the `constraints` and `routing` adapters, predictions omit array items
+in which no field holds a value. `native.json` keeps them. This applies to
+every OCR arm, so score arms with the same version.
+
 Both runners set `KEI_NO_DOTENV=1` to skip automatic dotenv discovery.
 Run in a clean environment with `FREE_DESKTOP` unset. Both default to
 `--scan-marks off` for the historical baseline. Use `--scan-marks on` with

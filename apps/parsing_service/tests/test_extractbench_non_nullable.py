@@ -140,6 +140,31 @@ def test_array_items_missing_required_non_nullable_scalar_or_object_are_pruned_a
     jsonschema.validate(instance=cleaned, schema=schema)
 
 
+def test_rows_without_any_value_are_dropped_and_citations_follow_the_remaining_rows():
+    nullable = {"type": ["string", "null"]}
+    row = {
+        "type": "object",
+        "required": ["name", "amount", "tags"],
+        "additionalProperties": False,
+        "properties": {
+            "name": nullable,
+            "amount": {"type": ["number", "null"]},
+            "tags": {"type": "array", "items": nullable},
+        },
+    }
+    schema = {"type": "object", "required": ["rows"], "properties": {"rows": {"type": "array", "items": row}}}
+    empty = {"name": None, "amount": None, "tags": None}
+    raw = {"rows": [empty, {**empty, "name": " ", "tags": []}, {**empty, "amount": 0}, empty, {**empty, "name": "B"}]}
+
+    cleaned, idx_maps = adapter_constraints.sanitize_for_public_schema_with_map(raw, schema)
+
+    assert cleaned["rows"] == [{"name": None, "amount": 0, "tags": []}, {"name": "B", "amount": None, "tags": []}]
+    assert idx_maps == {("rows",): {2: 0, 4: 1}}
+    assert adapter_constraints.remap_citation_parts(["rows", 4, "name"], idx_maps) == ["rows", 1, "name"]
+    assert len(adapter_constraints.sanitize_for_public_schema(raw, schema)["rows"]) == len(raw["rows"])
+    jsonschema.validate(instance=cleaned, schema=schema)
+
+
 def test_allof_nullability_and_required_non_nullable_array_handling():
     schema = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
