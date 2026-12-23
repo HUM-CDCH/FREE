@@ -81,11 +81,11 @@ import {
   explainDesktopError,
   extractDestinations,
   hasOpenJob,
-  incompleteSourceHelp,
   isCodexTargetUnavailable,
   jobControls,
-  jobTargetsMatchLive,
   jobStatus,
+  jobTargetsMatchLive,
+  sourceFailureHelp,
   stopActiveBatchJobs,
   useSession,
   type DesktopExtractionSchemaSummary,
@@ -1478,8 +1478,7 @@ export default function Inspector({
   })
   const routes = extractDestinations(data)
   const restart = shown && routes.fields && !jobTargetsMatchLive(shown.inputs, routes.fields, routes.reasoning)
-  const latestSourceHelp = latestJob?.state === 'failed' && latestJob.error === 'source_incomplete'
-    ? incompleteSourceHelp(latestJob.inputs.incompletePages) : null
+  const latestSourceHelp = sourceFailureHelp(latestJob, source.id, source.info?.incompletePages)
   const resultsControls = shown && shownControls && (
     shownControls.canPause || shownControls.canResume || shownControls.canStop || resultsApproval.canShow
   ) ? (
@@ -1649,6 +1648,7 @@ export default function Inspector({
             cutNonce={cutNonce}
             parsedDocument={parsedDocument}
             documentRevisionId={source.id}
+            currentIncompletePages={source.info?.incompletePages}
             currentSchema={currentResultSchema}
             onSchema={() => handleViewChange('schema')}
             controlled={shown.id === latestJob?.id}

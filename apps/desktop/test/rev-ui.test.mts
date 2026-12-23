@@ -33,7 +33,7 @@ registerHooks({
 const { default: DocumentHistory } = await import('../../studio/src/DocumentHistory')
 const { default: ValueHistory } = await import('../../studio/src/ValueHistory')
 const { default: ExtractionCompareView } = await import('../../studio/src/ExtractionCompareView')
-const { explain, hasOpenJob, incompleteSourceHelp, Session } = await import('../ui/session.ts')
+const { explain, hasOpenJob, incompleteSourceHelp, Session, sourceFailureHelp } = await import('../ui/session.ts')
 const {
   dispatchCompareEvidence,
   navigateWithFlush,
@@ -60,6 +60,7 @@ const { default: Review, jobToExtractionAttempt } = await import('../ui/Review.t
 const PROJECT_ID = '11111111-1111-4111-8111-111111111111'
 const DOC_ID = '22222222-2222-4222-8222-222222222222'
 const SRC_REV_1 = '33333333-3333-4333-8333-333333333333'
+const SRC_REV_2 = '33333333-3333-4333-8333-333333333334'
 const SCHEMA_ID = '44444444-4444-4444-8444-444444444444'
 const SCHEMA_REV_1 = '55555555-5555-4555-8555-555555555551'
 const SCHEMA_REV_2 = '55555555-5555-4555-8555-555555555552'
@@ -511,12 +512,16 @@ test('Review explains an incomplete source using the pages pinned to the failed 
   const api = createDesktopDurableApi(async <T,>(method: string): Promise<T> => {
     if (method === 'durableRead') return state as T
     if (method === 'durablePage') return page as T
+    if (method === 'parsedDocument') return { document: makeParsedDocument(), markdown: 'Old Title' } as T
     return null as T
   })
+  const selection = createSelectionChannel()
+  const review = (documentRevisionId: string, currentIncompletePages: number[]) =>
+    React.createElement(DurableApiProvider, { api },
+      React.createElement(Review, { job, selection, documentRevisionId, currentIncompletePages }))
   try {
     await React.act(async () => {
-      root.render(React.createElement(DurableApiProvider, { api },
-        React.createElement(Review, { job, selection: createSelectionChannel() })))
+      root.render(review(SRC_REV_1, job.inputs.incompletePages))
     })
     assert.match(env.container.textContent, /pages 1, 3, 4, 6, 7, 8.*Reprocess.*Local OCR.*new extraction/)
     assert.doesNotMatch(env.container.textContent, /Retry continues/)
@@ -525,10 +530,27 @@ test('Review explains an incomplete source using the pages pinned to the failed 
     await React.act(async () => { details.click() })
     assert.match(env.container.textContent, /Retry and Resume use the same incomplete PDF revision/)
     assert.match(env.container.textContent, /source_incomplete/)
+
+    // Reprocess published a complete revision while this failed extraction stayed open.
+    await React.act(async () => { root.render(review(SRC_REV_2, [])) })
+    assert.match(env.container.textContent, /earlier PDF revision.*pages 1, 3, 4, 6, 7, 8.*new extraction.*current PDF revision/)
+    assert.match(env.container.textContent, /Retry and Resume use the same incomplete PDF revision/)
+    assert.doesNotMatch(env.container.textContent, /Reprocess|Local OCR/)
   } finally {
     await React.act(async () => { root.unmount() })
     env.cleanup()
   }
+})
+
+test('A newer revision can still need OCR without changing the pages reported for the failed extraction', () => {
+  const job = makeJob({ state: 'failed', error: 'source_incomplete' })
+  job.inputs.incompletePages = [7]
+  const help = sourceFailureHelp(job, SRC_REV_2, [12])
+  assert.ok(help)
+  assert.match(help.summary, /earlier PDF revision.*page 7.*current PDF revision also.*Reprocess.*Local OCR/)
+  assert.doesNotMatch(help.summary, /page 12/)
+  assert.match(sourceFailureHelp(job, SRC_REV_2)!.summary, /Check the current PDF revision/)
+  assert.equal(sourceFailureHelp({ ...job, error: 'reader_failed' }, SRC_REV_2, []), undefined)
 })
 
 test('Incomplete PDF guidance stays short for long page lists and includes every page in details', () => {
