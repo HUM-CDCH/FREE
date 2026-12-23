@@ -158,17 +158,20 @@ The extracted values of this document's results follow, one JSON object per line
 VALUES:
 ${table.text || '(none)'}${table.omitted ? `\n(${table.omitted} more values are not listed; they cannot be changed here.)` : ''}
 
+First identify each target from the message and chat history. Keep every clear request. For any unclear part, omit only that item and ask in "reply" which record, field or value the researcher means. If no target is clear, return an empty "items" array. Never choose a target by looking for discrepancies between the source and VALUES.
+
 Report the facts of each thing the message asks about the results, one item each; do not decide what to do about it. Each item has:
 - "about": what it asks, in a few words, in the language of the message.
-- "value": the "id" of the listed value it is about; null when no listed value is (a record or entry the results do not have, or a field the template lacks).
-- "field": the name of the template field it concerns, as FIELDS names it; null when no field in FIELDS is for it.
-- "scope": "value" when particular values are wrong; "field" when the field is read wrongly in general (the same mistake in all or most of its values) or the message says how the field is to be read from now on.
+- "scope": "record" for a whole record or entry missing from the results, "value" for a particular value (including one marked missing), "field" for how a field is read in general or a change to the template's fields.
+- For "record", the researcher identifies another occurrence of the kind already extracted, by number, name or otherwise. Report a single item with "value", "field", "desired", "from", "quote" and "template" all null and "remove" false. A record number identifies an occurrence of the existing fields.
+- "value": the "id" of the listed value it is about, or null if none.
+- "field": the name in FIELDS, or null for a whole missing record or a field the template lacks.
 - "remove": true when the message says the value should not be there at all; otherwise false.
-- "desired": the value it should hold, as the field's type would hold it if it can (a list for a list field, an object with the field's parts for an object field), else as the message or the source says it; null when you do not know it.
+- "desired": preserve the full value given by the researcher, including uncertainty, ranges and qualifiers. Use the field's type (a list for a list field, an object with its parts for an object field) only when it preserves the entire meaning, otherwise give the original wording as a string. Consult the source for a named value only if the message gives no replacement. Use null when unknown.
 - "from": "message" when the message gives that value, "source" when you read it from the source document, null when "desired" is null.
 - "quote": when "from" is "source", the text of the source the value is read from, copied exactly; otherwise null.
-- "template": when FIELDS has no field for it, or "scope" is "field", one instruction for the template, in the language of the message, naming the fields to add, change or remove and saying for each how it is to be read from the document; otherwise null.
-Never report a value the message does not name or clearly mean. Return only {"items":[{"about":"…","value":"<id>","field":"<name>","scope":"value","remove":false,"desired":<value>,"from":"message","quote":null,"template":null}],"reply":"<one or two sentences to the researcher, in the language of their message>"}. When it is unclear what the message is about, return no items and ask in "reply".`
+- "template": for a field the template lacks or "scope" of "field", one instruction in the language of the message naming the fields to add, change or remove and how to read each from the document. Otherwise null.
+Return only {"items":[<one object per identified request>],"reply":"<one or two sentences to the researcher, in the language of their message>"}.`
 }
 
 /** The instruction for a template change when a value the researcher wants cannot be held by its field and the model
@@ -208,12 +211,23 @@ export function routeFacts(
   const templates: string[] = []
   const reruns: string[] = []
   const toTemplate = (fact: CorrectionFact, fallback: string) => { const instruction = fact.template ?? fallback; if (!templates.includes(instruction)) templates.push(instruction) }
+  const toRerun = (asked: string, label?: string | null) => {
+    const reason = label ? `${label}: its right value was not found in the source shown to the chat.` : `Not in the results: ${asked}.`
+    if (!reruns.includes(reason)) reruns.push(reason)
+  }
   for (const fact of facts) {
     const alias = typeof fact.value === 'string' ? fact.value.trim() : null
     const value = alias ? table.aliases.get(alias) : undefined
     if (alias && !value) { dropped.push(`A change to ${JSON.stringify(alias)}, which is not a listed value.`); continue }
     const node = value?.node ?? (fact.field ? table.fields.get(fact.field) : undefined)
     const asked = fact.about ?? message?.trim() ?? 'the request'
+    // A whole missing occurrence has no value alias and no single field to name (ADR 0042, 0043).
+    if (fact.scope === 'record') {
+      if (fact.value != null || fact.remove === true || fact.desired != null || fact.field || fact.template) {
+        dropped.push('A missing record cannot also specify a value, a removal or a field change.')
+      } else toRerun(asked)
+      continue
+    }
     if (!node) { toTemplate(fact, misfitTemplateChange(message ?? asked)); continue }
     if (fact.scope === 'field') { toTemplate(fact, `Change how the field "${node.name}" is read: ${asked}. Say in its description how it is to be read.`); continue }
     const label = value ? valueLabel(value) : null
@@ -239,8 +253,7 @@ export function routeFacts(
       continue
     }
     // The template holds it, yet no listed value can take it.
-    const reason = value ? `${label}: its right value was not found in the source shown to the chat.` : `Not in the results: ${asked}.`
-    if (!reruns.includes(reason)) reruns.push(reason)
+    toRerun(asked, label)
   }
   const templateChange = templates.length ? sliceUtf16Safe(templates.join('\n'), 2000) : null
   return { corrections, dropped, templateChange, rerun: templateChange === null && reruns.length ? sliceUtf16Safe(reruns.join(' '), 500) : null }
