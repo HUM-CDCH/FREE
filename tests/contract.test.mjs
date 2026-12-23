@@ -357,7 +357,10 @@ test('durability: research state survives a normal restart', { timeout: 900_000 
   const retained = await fresh.api(`/extractions/${state.extractionId}`)
   assert.equal(retained.status, 200, JSON.stringify(retained.body))
   assert.deepEqual(retained.body.extraction, state.completedExtraction)
-  const values = await fresh.api(`/extractions/${state.extractionId}/durable/values?snapshotVersion=${state.savedValues.snapshotVersion}&feedbackVersion=${state.savedValues.feedbackVersion}`)
+  // Assessment can finish after extraction. Read the same three versions even when the saved assessment was zero.
+  const { snapshotVersion, assessmentVersion, feedbackVersion } = state.savedValues
+  const versions = new URLSearchParams({ snapshotVersion, assessmentVersion, feedbackVersion })
+  const values = await fresh.api(`/extractions/${state.extractionId}/durable/values?${versions}`)
   assert.equal(values.status, 200, JSON.stringify(values.body))
   assert.deepEqual(values.body, state.savedValues)
 })
