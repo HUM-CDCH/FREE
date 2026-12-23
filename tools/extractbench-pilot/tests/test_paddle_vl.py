@@ -139,6 +139,12 @@ def test_recovery_checks_membership_before_padding_and_overlap_after_padding() -
     config = vl.PrepConfig(crop_padding_px=10)
     assert vl._recover_figure_regions([text, image], (180, 180), config, retry, []) == [text, inside]
 
+    # A subpixel box can still yield a real crop after padding. It must reserve that space.
+    thin = {"label": "text", "bbox": [40, 50, 40.4, 80]}
+    retry = Mock(return_value={"boxes": [{"label": "text", "bbox": [34, 48, 57, 79]}]})
+    assert vl._recover_figure_regions([text, thin, image], (180, 180), config, retry, []) == [text, thin, image]
+    retry.assert_called_once_with(0.5)
+
 
 def test_failed_second_layout_keeps_current_text_but_cannot_claim_completion() -> None:
     detector = Mock(spec=vl.DocLayoutClient)

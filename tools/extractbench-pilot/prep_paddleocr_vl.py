@@ -995,11 +995,9 @@ def _recover_figure_regions(
                 continue
             coord = box.get("coordinate") or box.get("bbox") or box.get("polygon_points")
             # Membership uses the detector's region. Only the overlap check includes the extra OCR padding.
-            bounds = _crop_rect(coord, image_size, 0)
-            if bounds is None:
-                continue
-            rect = _crop_rect(coord, image_size, config.crop_padding_px) if config.crop_padding_px else bounds
-            if rect is not None:
+            bounds = pr.normalize_pixel_box(coord)
+            rect = _crop_rect(coord, image_size, config.crop_padding_px)
+            if bounds is not None and rect is not None:
                 yield index, box, bounds, rect, select_task_for_label(str(box.get("label") or "text"))
 
     figures = []
