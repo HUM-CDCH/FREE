@@ -8,6 +8,7 @@ import {
   type ModelConnection,
 } from '../shared/modelConfig.contract.js'
 import type { ExtractionModelListing } from '../shared/extraction.contract.js'
+import { compareModelKeyRevisions, modelKeysRequestSchema } from '../shared/modelKeys.contract.js'
 import { E2E_ORIGIN, loginResearcher } from './auth.js'
 import { REQUIRED_VIEWPORTS, activateWithKeyboard, emulateBrowserZoom200, expectOperableInViewport } from './accessibility.js'
 
@@ -46,7 +47,8 @@ const ingestionListing: IngestionModelListing = {
 }
 
 type ProbeBody = { connection: ModelConnection; credential?: string }
-type KeyHandoff = { account: string; keys: Record<string, { provider: string; baseUrl: string; key: string } | null> }
+type KeyHandoff = ReturnType<typeof modelKeysRequestSchema.parse>
+type RecordedHandoff = { sent: KeyHandoff; received: { accepted: string[] } }
 
 const pathOf = (url: string) => new URL(url).pathname
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -138,12 +140,12 @@ async function selectConnection(dialog: Locator, name: string): Promise<Locator>
  * Lets each key handoff reach Studio and records what the page sent and what Studio accepted, on the way back. (The
  * page never reads this response's body, so a response listener could not read it either.)
  */
-async function recordKeyHandoffs(page: Page): Promise<{ sent: KeyHandoff; accepted: string[] }[]> {
-  const handoffs: { sent: KeyHandoff; accepted: string[] }[] = []
+async function recordKeyHandoffs(page: Page): Promise<RecordedHandoff[]> {
+  const handoffs: RecordedHandoff[] = []
   await page.route('**/api/model-keys', async (route) => {
     const response = await route.fetch()
-    const { accepted } = (await response.json()) as { accepted: string[] }
-    handoffs.push({ sent: route.request().postDataJSON() as KeyHandoff, accepted })
+    const received = (await response.json()) as RecordedHandoff['received']
+    handoffs.push({ sent: route.request().postDataJSON() as KeyHandoff, received })
     await route.fulfill({ response })
   })
   return handoffs
@@ -151,6 +153,30 @@ async function recordKeyHandoffs(page: Page): Promise<{ sent: KeyHandoff; accept
 
 const storedKeys = (page: Page, accountId: string) =>
   page.evaluate((key) => localStorage.getItem(key), `free.modelKeys.v1:${accountId}`)
+
+/** A fresh save or removal sends exactly the revision persisted in each browser slot. */
+async function expectKeyHandoff(
+  page: Page,
+  handoff: RecordedHandoff,
+  account: string,
+  keys: KeyHandoff['keys'],
+  previous?: Record<string, string>,
+  accepted = Object.keys(keys),
+) {
+  const { revisions } = modelKeysRequestSchema.required().parse(handoff.sent)
+  expect(handoff.sent).toEqual({ account, keys, revisions })
+  const ids = Object.keys(keys).toSorted()
+  expect(Object.keys(revisions).toSorted()).toEqual(ids)
+  expect({ ...handoff.received, accepted: handoff.received.accepted.toSorted() }).toEqual({ accepted: accepted.toSorted() })
+  for (const id of ids) {
+    const rev = revisions[id]
+    if (previous) expect(compareModelKeyRevisions(rev, previous[id])).toBeGreaterThan(0)
+    const slot = await page.evaluate((name) => localStorage.getItem(name), `free.modelKey.v2:${account}:${id}`)
+    expect(JSON.parse(slot ?? 'null')).toEqual(keys[id] === null ? { kind: 'tombstone', rev } : { kind: 'key', ...keys[id], rev })
+  }
+  expect(await storedKeys(page, account)).toBeNull()
+  return revisions
+}
 
 /** Picks `model` for a route picker from one connection's group: listed by its probe, or typed as an exact ID. */
 async function chooseRoute(dialog: Locator, picker: string, group: string, model: string, typed = false): Promise<void> {
@@ -348,12 +374,8 @@ test.describe('against Studio and PostgreSQL', () => {
     const [gateway] = (await apply(page, dialog)).connections
     expect(gateway).toMatchObject({ provider: 'openai-compatible', baseUrl: 'https://gateway-a.example/v1', hasKey: true })
     await expect.poll(() => handoffs.length).toBe(1)
-    expect(handoffs[0]).toEqual({
-      sent: {
-        account: accountId,
-        keys: { [gateway.id]: { provider: 'openai-compatible', baseUrl: 'https://gateway-a.example/v1', key: 'sk-test-e2e-gateway-a' } },
-      },
-      accepted: [gateway.id],
+    const saved = await expectKeyHandoff(page, handoffs[0], accountId, {
+      [gateway.id]: { provider: 'openai-compatible', baseUrl: 'https://gateway-a.example/v1', key: 'sk-test-e2e-gateway-a' },
     })
     await expect(details(dialog).getByText('Key saved in this browser')).toBeVisible()
 
@@ -362,8 +384,7 @@ test.describe('against Studio and PostgreSQL', () => {
     await details(dialog).getByRole('textbox', { name: 'Base URL' }).fill('https://gateway-b.example/v1')
     await apply(page, dialog)
     await expect.poll(() => handoffs.length).toBe(2)
-    expect(handoffs[1]).toEqual({ sent: { account: accountId, keys: { [gateway.id]: null } }, accepted: [gateway.id] })
-    expect(await storedKeys(page, accountId)).toBeNull()
+    await expectKeyHandoff(page, handoffs[1], accountId, { [gateway.id]: null }, saved)
     // Past the edit's 500 ms probe debounce.
     await page.waitForTimeout(1_000)
     expect(probes.filter(({ connection }) => connection.baseUrl === 'https://gateway-b.example/v1')).toEqual([])
@@ -380,16 +401,18 @@ test.describe('against Studio and PostgreSQL', () => {
     await addConnection(dialog, 'OpenAI', { key: 'sk-test-e2e-removed-connection' })
     const [gateway, openai] = (await apply(page, dialog)).connections
     await expect.poll(() => handoffs.length).toBe(1)
-    expect(handoffs[0].accepted.toSorted()).toEqual([gateway.id, openai.id].toSorted())
+    const saved = await expectKeyHandoff(page, handoffs[0], accountId, {
+      [gateway.id]: { provider: 'openai-compatible', baseUrl: 'https://gateway.example/v1', key: 'sk-test-e2e-removed-key' },
+      [openai.id]: { provider: 'openai', baseUrl: OPENAI_BASE, key: 'sk-test-e2e-removed-connection' },
+    })
 
     await (await selectConnection(dialog, 'OpenAI-compatible')).getByRole('button', { name: 'Remove' }).click()
     await (await selectConnection(dialog, 'OpenAI')).getByRole('button', { name: 'Delete connection' }).click()
     const committed = await apply(page, dialog)
     expect(committed.connections).toEqual([{ ...gateway, hasKey: false }])
     await expect.poll(() => handoffs.length).toBe(2)
-    expect(handoffs[1].sent).toEqual({ account: accountId, keys: { [gateway.id]: null, [openai.id]: null } })
-    expect(handoffs[1].accepted.toSorted()).toEqual([gateway.id, openai.id].toSorted())
-    expect(await storedKeys(page, accountId)).toBeNull()
+    // Saving the configuration already evicted the deleted connection. Studio accepts only the remaining connection's removal.
+    await expectKeyHandoff(page, handoffs[1], accountId, { [gateway.id]: null, [openai.id]: null }, saved, [gateway.id])
   })
 
   test("a stale tab's key handoff under another signed-in account is rejected", async ({ page }) => {
@@ -500,7 +523,7 @@ test.describe('with a mocked configuration', () => {
     const newBase = 'https://gateway.example/v1'
     const { servers } = await mockConfiguration(page, config({ connections: [ollama, openai] }))
     const accountId = await signIn(page)
-    const stored = { provider: 'openai', baseUrl: OPENAI_BASE, key: 'sk-test-e2e-stored-old-base' }
+    const stored = { provider: 'openai', baseUrl: OPENAI_BASE, key: 'sk-test-e2e-stored-old-base' } as const
     await seedKeys(page, accountId, { [openai.id]: stored })
 
     const dialog = await openModelConfiguration(page)
