@@ -174,9 +174,12 @@ weight provenance. PP requires local weight hashes. VL requires a commit
 SHA or local VLM weight hashes, plus a mode consistent with the layout cut.
 The VL preparation CLI always requires the SHA.
 
-With the `constraints` and `routing` adapters, predictions omit array items
-in which no field holds a value. `native.json` keeps them. This applies to
-every OCR arm, so score arms with the same version.
+The `constraints` and `routing` adapters remove empty object rows after
+cleaning their children, up to the array's `minItems` limit. Zero and false
+count as values. If the filtered prediction fails public schema validation,
+the adapters keep the empty rows. Citations follow the remaining rows.
+The `base` adapter skips this filter. `native.json` keeps the original
+readings. Score all OCR arms with the same adapter version.
 
 Both runners set `KEI_NO_DOTENV=1` to skip automatic dotenv discovery.
 Run in a clean environment with `FREE_DESKTOP` unset. Both default to
