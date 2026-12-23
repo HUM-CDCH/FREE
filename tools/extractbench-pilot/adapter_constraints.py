@@ -380,6 +380,9 @@ def _resolve_public_node_with_seen(
             target = target[part.replace("~1", "/").replace("~0", "~")]
         if isinstance(target, dict):
             resolved_target, active_seen = _resolve_public_node_with_seen(target, root, active_seen | {ref})
+            # A sibling constraint and its reference both apply to the same array.
+            if "minItems" in resolved_target and "minItems" in cur:
+                cur["minItems"] = max(resolved_target["minItems"], cur["minItems"])
             cur = resolved_target | cur
         else:
             break
@@ -543,7 +546,13 @@ def _array_min_items(
 ) -> int | None:
     """Find the array's lower bound through references, intersections and nullable unions."""
     spec, seen = _resolve_public_node_with_seen(node, root, seen)
-    if spec.get("type") == "null":
+    # Only alternatives that accept an array can lower a union's minimum.
+    types = spec.get("type")
+    if types is not None and types != "array" and not (isinstance(types, list) and "array" in types):
+        return None
+    if "const" in spec and not isinstance(spec["const"], list):
+        return None
+    if "enum" in spec and not any(isinstance(option, list) for option in spec["enum"]):
         return None
     minimum = spec.get("minItems") or 0
     for key in ("allOf", "anyOf", "oneOf"):
