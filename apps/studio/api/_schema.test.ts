@@ -11,7 +11,7 @@ describe('schemaPrompt', () => {
     expect(prompt).toContain('field names alone are not a record definition')
   })
 
-  it.each(['', 'Use accession code and material.'])('describes the output envelope without supplying fields to copy (%j)', (instruction) => {
+  it.each(['', 'Use accession code and material.'])('describes the output envelope without a sample template (%j)', (instruction) => {
     const prompt = schemaPrompt(instruction)
     if (instruction) expect(prompt).toContain(instruction)
     expect(prompt).toContain('Generate a compact JSON extraction schema for this source document.')
