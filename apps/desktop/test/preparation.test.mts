@@ -474,6 +474,9 @@ test('Preparation.verify detects missing/corrupt snapshots and CUDA verification
     // Fail-closed when no verifyCuda callback is wired.
     const noVerifier = new Preparation(dir, async () => {}, descriptor, async () => {})
     assert.deepEqual(await noVerifier.verify('cuda'), { kind: 'cuda', valid: false })
+  } else {
+    assert.equal(p.cuda, null)
+    assert.throws(() => p.verify('cuda'), /invalid_request/)
   }
 })
 

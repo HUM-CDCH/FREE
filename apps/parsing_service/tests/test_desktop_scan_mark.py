@@ -172,7 +172,7 @@ def test_a_private_copy_changed_after_unpacking_never_runs(download, change):
 def test_copies_left_by_killed_readers_are_swept_but_not_live_or_young_ones(download, tmp_path):
     temp = Path(tempfile.gettempdir())
     parent = temp / desktop_tesseract._PARENT
-    parent.mkdir(exist_ok=True)
+    parent.mkdir(mode=0o700, exist_ok=True)
     old = time.time() - 2 * desktop_tesseract._ABANDONED
 
     def copy(name, *, owner=desktop_tesseract._OWNER_MAGIC, age=old, root=parent):
