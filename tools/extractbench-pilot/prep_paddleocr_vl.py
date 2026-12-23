@@ -56,7 +56,7 @@ DEFAULT_TIMEOUT: Final[float] = 180.0
 DEFAULT_LAYOUT_THRESHOLD: Final[float] = pr.VL_LAYOUT_THRESHOLD
 DEFAULT_TABLE_BANDS: Final[int] = pr.VL_TABLE_BANDS
 DEFAULT_RETRIES: Final[int] = 3
-TEXT_RULES_VERSION: Final[int] = pr.VL_TEXT_RULES  # Empty bands cannot replace a partial table containing text.
+TEXT_RULES_VERSION: Final[int] = pr.VL_TEXT_RULES  # Recover readable regions hidden by skipped images.
 
 # Matches `apps/parsing_service/src/kei_exp/pages.py:24` decompression-bomb / OOM cap.
 MAX_RENDER_PIXELS: Final[int] = 178_956_970
@@ -942,15 +942,8 @@ class _RegionReading:
     discarded: tuple[VlmReply, ...] = ()
 
 
-def _crop_region(
-    page_image: Image.Image,
-    coord: Sequence[float],
-    *,
-    padding_px: int,
-    size_pt: tuple[float, float],
-    page_pt_per_px: tuple[float, float],
-) -> tuple[tuple[int, int, int, int], Image.Image, tuple[float, float], pr.PointBox] | None:
-    img_w, img_h = page_image.size
+def _crop_rect(coord: Any, image_size: tuple[int, int], padding_px: int) -> tuple[int, int, int, int] | None:
+    img_w, img_h = image_size
     norm = pr.normalize_pixel_box(coord)
     if norm is None:
         return None
@@ -960,13 +953,80 @@ def _crop_region(
     y1 = min(img_h, round(norm[3]) + padding_px)
     if x1 <= x0 or y1 <= y0:
         return None
-    crop_img = page_image.crop((x0, y0, x1, y1))
+    return x0, y0, x1, y1
+
+
+def _crop_region(
+    page_image: Image.Image,
+    coord: Sequence[float],
+    *,
+    padding_px: int,
+    size_pt: tuple[float, float],
+    page_pt_per_px: tuple[float, float],
+) -> tuple[tuple[int, int, int, int], Image.Image, tuple[float, float], pr.PointBox] | None:
+    rect = _crop_rect(coord, page_image.size, padding_px)
+    if rect is None:
+        return None
+    x0, y0, x1, y1 = rect
+    crop_img = page_image.crop(rect)
     sx, sy = page_pt_per_px
     origin_pt = (x0 * sx, y0 * sy)
     crop_bbox_pt = pr.clamp_point_box((x0 * sx, y0 * sy, x1 * sx, y1 * sy), size_pt)
     if crop_bbox_pt is None:
         return None
     return (x0, y0, x1, y1), crop_img, origin_pt, crop_bbox_pt
+
+
+def _recover_figure_regions(
+    boxes: list[Any],
+    image_size: tuple[int, int],
+    config: PrepConfig,
+    detect: Callable[[float], dict[str, Any]],
+    warnings: list[str],
+) -> list[Any]:
+    """A low-scoring image can suppress higher-scoring text and tables during layout merging."""
+    threshold = 0.5
+    if config.ocr_figures or config.layout_threshold >= threshold:
+        return boxes
+
+    def regions(raw_boxes):
+        for index, box in enumerate(raw_boxes):
+            if not isinstance(box, Mapping):
+                continue
+            coord = box.get("coordinate") or box.get("bbox") or box.get("polygon_points")
+            rect = _crop_rect(coord, image_size, config.crop_padding_px)
+            if rect is not None:
+                yield index, box, rect, select_task_for_label(str(box.get("label") or "text"))
+
+    figures = []
+    occupied = []
+    for index, box, rect, task in regions(boxes):
+        score = box.get("score")
+        if task is not None:
+            occupied.append(rect)
+        elif isinstance(score, (int, float)) and score < threshold:
+            figures.append((index, rect))
+    if not figures or not occupied:  # Keep the whole-page fallback when nothing was readable.
+        return boxes
+
+    retry = detect(threshold)
+    warnings.extend(str(w) for w in retry.get("warnings") or [] if w)
+    additions: dict[int, list[Any]] = {}
+    for _, box, rect, task in regions(retry.get("boxes") or []):
+        if task is None:
+            continue
+        x0, y0, x1, y1 = rect
+        if any(x0 < right and left < x1 and y0 < bottom and top < y1
+               for left, top, right, bottom in occupied):
+            continue
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        for index, (left, top, right, bottom) in figures:
+            if left <= cx < right and top <= cy < bottom:
+                additions.setdefault(index, []).append(box)
+                occupied.append(rect)
+                break
+    # Retain reading order within each skipped image, independent of the order of the other regions.
+    return [region for index, box in enumerate(boxes) for region in additions.get(index, [box])]
 
 
 def _split_into_bands(item: _RegionWorkItem, bands: int) -> list[_RegionWorkItem]:
@@ -1252,6 +1312,16 @@ def process_page_image(
     page_warnings: list[str] = [str(w) for w in (layout_res.get("warnings") or []) if w]
     raw_boxes = list(layout_res.get("boxes") or [])
     spotting_enabled = config.mode == "layout-spotting"
+    page_complete = True
+    try:
+        raw_boxes = _recover_figure_regions(
+            raw_boxes, rgb_page.size, config,
+            lambda threshold: doclayout.detect(rgb_page, **(detect_kwargs | {"threshold": threshold})),
+            page_warnings,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, LookupError) as exc:
+        page_complete = False
+        page_warnings.append(f"page {page_number} layout recovery failed: {type(exc).__name__}: {exc}")
 
     work_items: list[_RegionWorkItem] = []
     ordinal_cursor = next_crop_ordinal
@@ -1402,8 +1472,6 @@ def process_page_image(
 
     crops: list[pr.CropResult] = []
     segments: list[pr.PageSegment] = []
-    page_complete = True
-
     for reading in readings:
         item, primary, spot_reply = reading.item, reading.primary, reading.spotting
         crop_kind = "page" if item.crop_rect_px == (0, 0, img_w, img_h) else "text"

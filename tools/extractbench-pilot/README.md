@@ -100,6 +100,15 @@ reads whole pages without layout detection and uses `--spotting-min-dim`.
 
 The layout threshold defaults to 0.3. Earlier runs passed no threshold. On
 the pages compared, that gave the same regions as `--layout-threshold 0.5`.
+At thresholds below 0.5, a low-confidence image region can hide text
+or a table. If the page has readable crops and a skipped image scoring
+below 0.5, prep runs layout once more at 0.5. It reads additional regions
+whose centers lie in those skipped images and whose crops do not overlap
+existing readings. They occupy the image's position in reading order.
+This extra pass adds layout time and can add OCR requests. If the extra
+layout request fails, prep keeps the initial readings and marks the page
+incomplete. With `--ocr-figures`, images are read directly instead.
+
 A table that reaches the output token limit is read again in three horizontal
 bands by default, each stored as its own crop and table. The reread requires
 at least two bands and at least four pixels of crop height per band.
@@ -204,7 +213,7 @@ one prep worker, explicit `ocr_model` and `ocr_revision`, and optionally
 `ocr_dpi` (default 250) and VL `ocr_mode` (default `layout`).
 Frozen VL runs check the precomputed recipe before inference and record
 the settings in `run.json` under `pre.ocr_vl` for the scorer. They expect
-`text_rules` 4 and, in layout modes, `layout_threshold` 0.3 and `table_bands` 3.
+`text_rules` 5 and, in layout modes, `layout_threshold` 0.3 and `table_bands` 3.
 To freeze a different setting, include the override in the candidate's
 `ocr_vl` object, for example `{"table_bands": 0}`. Regenerate older inputs
 that lack these settings. For development runs, compare recipes across

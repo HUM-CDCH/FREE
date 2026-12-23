@@ -83,7 +83,7 @@ def test_frozen_candidate_matches_real_prep_and_marks(harness):
     assert not harness._matches_prep_and_marks(dict(run, scan_marks_available=None), config, 4)
 
 
-@pytest.mark.parametrize("change", [{"text_rules": 3}, {"layout_threshold": 0.5}, {"table_bands": 0}])
+@pytest.mark.parametrize("change", [{"text_rules": 3}, {"text_rules": 4}, {"layout_threshold": 0.5}, {"table_bands": 0}])
 def test_v4_frozen_layout_checks_actual_recipe_before_inference_and_scoring(harness, change):
     config = {"ocr_model": vl.DEFAULT_MODEL_ID, "ocr_revision": "a" * 40}
     manifest = {"candidate": config, "manifest_version": 4}
@@ -241,7 +241,7 @@ def test_v4_freeze_binds_pilot_code_and_keeps_scorer_separate(harness, tmp_path,
         control_provenance={"base_git_commit": "a" * 40, "control_files_sha256": {"fixture": "b" * 64}},
         predecessor_freeze_manifest="prior.json", predecessor_freeze_sha256="c" * 64,
     )
-    assert freeze["candidate"]["ocr_vl"] == {"table_bands": 0, "layout_threshold": 0.3, "text_rules": 4}
+    assert freeze["candidate"]["ocr_vl"] == {"table_bands": 0, "layout_threshold": 0.3, "text_rules": 5}
     (pilot / "FREEZE_MANIFEST.json").write_text(json.dumps(freeze), encoding="utf-8")
     harness.verify_freeze_manifest(pilot, repo_root=tmp_path, expected_binding=config)
     infer_base.verify_freeze_manifest(pilot, repo_root=tmp_path, expected_control_binding=config)
