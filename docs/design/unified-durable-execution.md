@@ -703,7 +703,9 @@ queue.
       existing per-role limit bounds the calls it runs. A dependent fallback
       round waits for all replies needed to form its unchanged requests.
       Available links are saved as one union when the round yields or finishes;
-      a control boundary leaves the preceding saved cut intact.
+      a control boundary leaves the preceding saved cut intact. The requests that
+      resolve a document read in parts are captured together too, before
+      grounding; none is applied until all have replied.
     - **Finished-entry reuse while retained.** An entry whose record a
       round saved is kept in the planning process (`tokens.compiled`): later
       rounds at the same key list it without repeating its capture lookups,
