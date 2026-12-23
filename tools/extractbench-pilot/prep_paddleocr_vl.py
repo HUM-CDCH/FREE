@@ -56,7 +56,7 @@ DEFAULT_TIMEOUT: Final[float] = 180.0
 DEFAULT_LAYOUT_THRESHOLD: Final[float] = pr.VL_LAYOUT_THRESHOLD
 DEFAULT_TABLE_BANDS: Final[int] = pr.VL_TABLE_BANDS
 DEFAULT_RETRIES: Final[int] = 3
-TEXT_RULES_VERSION: Final[int] = pr.VL_TEXT_RULES  # Recover readable regions hidden by skipped images.
+TEXT_RULES_VERSION: Final[int] = pr.VL_TEXT_RULES
 
 # Matches `apps/parsing_service/src/kei_exp/pages.py:24` decompression-bomb / OOM cap.
 MAX_RENDER_PIXELS: Final[int] = 178_956_970
@@ -977,16 +977,117 @@ def _crop_region(
     return (x0, y0, x1, y1), crop_img, origin_pt, crop_bbox_pt
 
 
-def _recover_figure_regions(
+_Bounds = tuple[float, float, float, float]
+_STRICT_LAYOUT_THRESHOLD = 0.5
+
+
+@dataclass(frozen=True)
+class _LayoutRegion:
+    index: int
+    box: Mapping[str, Any]
+    bounds: _Bounds
+    crop: pr.PixelBox
+    task: str | None
+
+    @property
+    def weak(self) -> bool:
+        score = self.box.get("score")
+        return isinstance(score, (int, float)) and score < _STRICT_LAYOUT_THRESHOLD
+
+
+def _area(box: _Bounds) -> float:
+    return (box[2] - box[0]) * (box[3] - box[1])
+
+
+def _intersection(a: _Bounds, b: _Bounds) -> float:
+    return max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
+
+
+def _clip_expansion(
+    expanded: _Bounds,
+    index: int,
+    occupied: list[pr.PixelBox],
+    image_size: tuple[int, int],
+    padding: int,
+) -> tuple[_Bounds, pr.PixelBox] | None:
+    """Stop at neighbouring padded crops. Existing overlaps must not become containment."""
+    current = occupied[index]
+    proposed = _crop_rect(expanded, image_size, padding)
+    if proposed is None:
+        return None
+    left, top, right, bottom = expanded
+    for j, other in enumerate(occupied):
+        if j == index or not _intersection(proposed, other):
+            continue
+        if current[2] <= other[0]:
+            right = min(right, other[0] - padding)
+        if current[0] >= other[2]:
+            left = max(left, other[2] + padding)
+        if current[3] <= other[1]:
+            bottom = min(bottom, other[1] - padding)
+        if current[1] >= other[3]:
+            top = max(top, other[3] + padding)
+    clipped = left, top, right, bottom
+    crop = _crop_rect(clipped, image_size, padding)
+    if crop is None or crop == current:
+        return None
+    for j, other in enumerate(occupied):
+        if j == index:
+            continue
+        overlap = _intersection(crop, other)
+        if overlap == _area(other) and _intersection(current, other) < overlap:
+            return None
+    return clipped, crop
+
+
+def _restore_margins(
+    readings: list[_LayoutRegion],
+    retry: list[_LayoutRegion],
+    occupied: list[pr.PixelBox],
+    image_size: tuple[int, int],
+    padding: int,
+) -> dict[int, Mapping[str, Any]]:
+    """A merged region can clip the outer lines of one or more stricter detections."""
+    original = {r.bounds for r in readings}
+    bounds = [r.bounds for r in readings]
+    for part in retry:
+        if part.task not in ("ocr", "table") or part.bounds in original:
+            continue
+        # Match against the original detector geometry, never padding or a previous expansion.
+        overlaps = [_intersection(r.bounds, part.bounds) for r in readings]
+        best = max(overlaps)
+        if best <= _area(part.bounds) / 2 or overlaps.count(best) != 1:
+            continue
+        index = overlaps.index(best)
+        owner = readings[index]
+        # Even a retained high-scoring table can lose a smaller table at its edge.
+        if owner.task not in ("ocr", "table") or not (owner.weak or owner.task == part.task == "table"):
+            continue
+
+        left, top, right, bottom = bounds[index]
+        x0, y0, x1, y1 = part.bounds
+        expanded = min(left, x0), min(top, y0), max(right, x1), max(bottom, y1)
+        if expanded == bounds[index]:
+            continue
+        fixed = _clip_expansion(expanded, index, occupied, image_size, padding)
+        if fixed is not None and _area(fixed[1]) <= 2 * _area(owner.crop):
+            bounds[index], occupied[index] = fixed
+
+    return {
+        r.index: {**r.box, "coordinate": list(expanded)}
+        for r, expanded in zip(readings, bounds) if expanded != r.bounds
+    }
+
+
+def _recover_layout_regions(
     boxes: list[Any],
     image_size: tuple[int, int],
     config: PrepConfig,
     detect: Callable[[float], dict[str, Any]],
     warnings: list[str],
 ) -> list[Any]:
-    """A low-scoring image can suppress higher-scoring text and tables during layout merging."""
-    threshold = 0.5
-    if config.ocr_figures or config.layout_threshold >= threshold:
+    """Recover suppressed regions and clipped margins with at most one stricter layout pass."""
+    if config.ocr_figures or config.layout_threshold >= _STRICT_LAYOUT_THRESHOLD:
         return boxes
 
     def regions(raw_boxes):
@@ -994,40 +1095,40 @@ def _recover_figure_regions(
             if not isinstance(box, Mapping):
                 continue
             coord = box.get("coordinate") or box.get("bbox") or box.get("polygon_points")
-            # Membership uses the detector's region. Only the overlap check includes the extra OCR padding.
             bounds = pr.normalize_pixel_box(coord)
             rect = _crop_rect(coord, image_size, config.crop_padding_px)
             if bounds is not None and rect is not None:
-                yield index, box, bounds, rect, select_task_for_label(str(box.get("label") or "text"))
+                task = select_task_for_label(str(box.get("label") or "text"))
+                yield _LayoutRegion(index, box, bounds, rect, task)
 
-    figures = []
-    occupied = []
-    for index, box, bounds, rect, task in regions(boxes):
-        score = box.get("score")
-        if task is not None:
-            occupied.append(rect)
-        elif isinstance(score, (int, float)) and score < threshold:
-            figures.append((index, bounds))
-    if not figures or not occupied:  # Keep the whole-page fallback when nothing was readable.
+    initial = list(regions(boxes))
+    readings = [r for r in initial if r.task is not None]
+    figures = [r for r in initial if r.task is None and r.weak]
+    check_margins = any(r.weak and r.task in ("ocr", "table") for r in readings)
+    if not readings or not (figures or check_margins):
         return boxes
 
-    retry = detect(threshold)
+    retry = detect(_STRICT_LAYOUT_THRESHOLD)
     warnings.extend(str(w) for w in retry.get("warnings") or [] if w)
+    candidates = [r for r in regions(retry.get("boxes") or []) if r.task is not None]
+    occupied = [r.crop for r in readings]
     additions: dict[int, list[Any]] = {}
-    for _, box, bounds, rect, task in regions(retry.get("boxes") or []):
-        if task is None:
+    for part in candidates:
+        if not figures:
+            break
+        if any(_intersection(part.crop, rect) for rect in occupied):
             continue
-        x0, y0, x1, y1 = rect
-        if any(x0 < right and left < x1 and y0 < bottom and top < y1
-               for left, top, right, bottom in occupied):
-            continue
-        cx, cy = (bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2
-        for index, (left, top, right, bottom) in figures:
+        x0, y0, x1, y1 = part.bounds
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        for figure in figures:
+            left, top, right, bottom = figure.bounds
             if left <= cx < right and top <= cy < bottom:
-                additions.setdefault(index, []).append(box)
-                occupied.append(rect)
+                additions.setdefault(figure.index, []).append(part.box)
+                occupied.append(part.crop)
                 break
-    # Retain reading order within each skipped image, independent of the order of the other regions.
+    if check_margins:
+        expanded = _restore_margins(readings, candidates, occupied, image_size, config.crop_padding_px)
+        additions.update({index: [box] for index, box in expanded.items()})
     return [region for index, box in enumerate(boxes) for region in additions.get(index, [box])]
 
 
@@ -1316,7 +1417,7 @@ def process_page_image(
     spotting_enabled = config.mode == "layout-spotting"
     page_complete = True
     try:
-        raw_boxes = _recover_figure_regions(
+        raw_boxes = _recover_layout_regions(
             raw_boxes, rgb_page.size, config,
             lambda threshold: doclayout.detect(rgb_page, **(detect_kwargs | {"threshold": threshold})),
             page_warnings,

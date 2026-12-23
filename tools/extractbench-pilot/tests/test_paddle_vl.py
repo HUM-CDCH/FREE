@@ -137,13 +137,93 @@ def test_recovery_checks_membership_before_padding_and_overlap_after_padding() -
     inside = {"label": "table", "bbox": [21, 85, 60, 100]}
     retry = Mock(return_value={"boxes": [outside, overlaps, inside]})
     config = vl.PrepConfig(crop_padding_px=10)
-    assert vl._recover_figure_regions([text, image], (180, 180), config, retry, []) == [text, inside]
+    assert vl._recover_layout_regions([text, image], (180, 180), config, retry, []) == [text, inside]
 
     # A subpixel box can still yield a real crop after padding. It must reserve that space.
     thin = {"label": "text", "bbox": [40, 50, 40.4, 80]}
     retry = Mock(return_value={"boxes": [{"label": "text", "bbox": [34, 48, 57, 79]}]})
-    assert vl._recover_figure_regions([text, thin, image], (180, 180), config, retry, []) == [text, thin, image]
+    assert vl._recover_layout_regions([text, thin, image], (180, 180), config, retry, []) == [text, thin, image]
     retry.assert_called_once_with(0.5)
+
+
+@pytest.mark.parametrize(("mode", "expected"), [("layout", "ocr"), ("layout-spotting", "spotting")])
+def test_merged_column_keeps_outer_lines_in_one_reading(mode: str, expected: str) -> None:
+    merged = {"label": "text", "bbox": [20, 20, 90, 100], "score": 0.4}
+    detector = Mock(spec=vl.DocLayoutClient)
+    detector.detect.side_effect = [
+        {"boxes": [merged]},
+        {"boxes": [
+            {"label": "text", "coordinate": [18, 14, 89, 46]},
+            {"label": "text", "coordinate": [21, 65, 92, 110]},
+        ]},
+    ]
+    client = Mock(spec=vl.VllmClient)
+    quad = "".join(f"<|LOC_{i}|>" for i in [0, 0, 200, 0, 200, 200, 0, 200])
+    client.recognize.return_value = _reply("column" if mode == "layout" else "column" + quad)
+    page, following = vl.process_page_image(
+        page_number=1, page_image=Image.new("RGB", (120, 120)), size_pt=(60, 60),
+        vllm=client, doclayout=detector, config=vl.PrepConfig(mode=mode), next_crop_ordinal=5,
+    )
+    assert [c.kwargs["threshold"] for c in detector.detect.call_args_list] == [0.3, 0.5]
+    client.recognize.assert_called_once()
+    assert client.recognize.call_args.kwargs["task"] == expected
+    assert client.recognize.call_args.args[0].size == (74, 96)
+    assert page.complete and following == 6 and len(page.crops) == 1
+    assert page.crops[0].source_px == (18, 14, 92, 110)
+    assert page.crops[0].bbox_pt == (9, 7, 46, 55)
+    assert "coordinate" not in merged and merged["bbox"] == [20, 20, 90, 100]
+
+
+def test_margin_recovery_respects_padding_reading_order_and_recovered_figures() -> None:
+    header = {"label": "header", "bbox": [10, 0, 100, 15]}
+    table = {"label": "table", "bbox": [20, 30, 95, 90], "score": 0.35}
+    figure = {"label": "image", "bbox": [0, 96, 120, 120], "score": 0.4}
+    caption = {"label": "text", "bbox": [10, 105, 100, 110]}
+    retry = Mock(return_value={"boxes": [
+        {"label": "text", "bbox": [12, 19, 50, 50]},
+        {"label": "table", "bbox": [25, 52, 101, 102]},
+        caption,
+    ]})
+    config = vl.PrepConfig(crop_padding_px=3)
+    result = vl._recover_layout_regions([header, table, figure], (120, 120), config, retry, [])
+    retry.assert_called_once_with(0.5)
+    assert result == [header, {**table, "coordinate": [12, 21, 101, 99]}, caption]
+    assert vl._crop_rect(result[1]["coordinate"], (120, 120), 3) == (9, 18, 104, 102)
+
+
+def test_secondary_table_extends_a_retained_table_without_a_duplicate_reading() -> None:
+    title = {"label": "header", "bbox": [0, 0, 50, 12], "score": 0.3}
+    table = {"label": "table", "bbox": [10, 20, 90, 85], "score": 0.8}
+    retry = Mock(return_value={"boxes": [table, {"label": "table", "bbox": [50, 63, 85, 100]}]})
+    assert vl._recover_layout_regions([title, table], (120, 120), vl.PrepConfig(), retry, []) == [
+        title, {**table, "coordinate": [10, 20, 90, 100]},
+    ]
+
+
+def test_margin_match_requires_a_unique_original_majority_and_preserves_neighbours() -> None:
+    text = {"label": "text", "bbox": [20, 20, 80, 80], "score": 0.4}
+    other = {"label": "text", "bbox": [50, 20, 100, 80], "score": 0.4}
+    seal = {"label": "seal", "bbox": [18, 45, 28, 50]}
+    retry = Mock(return_value={"boxes": [
+        {"label": "text", "bbox": [12, 38, 40, 58]},  # would engulf the seal
+        {"label": "text", "bbox": [55, 10, 75, 35]},  # ambiguous
+        {"label": "text", "bbox": [25, 60, 40, 100]},  # only half inside
+        {"label": "formula", "bbox": [25, 55, 40, 85]},
+    ]})
+    boxes = [text, other, seal]
+    assert vl._recover_layout_regions(boxes, (120, 120), vl.PrepConfig(), retry, []) == boxes
+
+
+def test_margin_recovery_never_matches_against_an_already_expanded_crop() -> None:
+    text = {"label": "text", "bbox": [20, 20, 80, 80], "score": 0.4}
+    retry = Mock(return_value={"boxes": [
+        {"label": "text", "bbox": [20, 10, 80, 40]},
+        {"label": "text", "bbox": [20, 5, 80, 21]},
+        {"label": "text", "bbox": [0, 20, 110, 80]},  # would more than double the original area
+    ]})
+    assert vl._recover_layout_regions([text], (120, 120), vl.PrepConfig(), retry, []) == [
+        {**text, "coordinate": [20, 10, 80, 80]},
+    ]
 
 
 def test_failed_second_layout_keeps_current_text_but_cannot_claim_completion() -> None:
@@ -179,7 +259,7 @@ def test_figure_recovery_does_not_replace_whole_page_fallback_or_explicit_readin
     detector = Mock()
     boxes = [text, image]
     config = vl.PrepConfig(layout_threshold=0.5)
-    assert vl._recover_figure_regions(boxes, (120, 120), config, detector, []) == boxes
+    assert vl._recover_layout_regions(boxes, (120, 120), config, detector, []) == boxes
     detector.assert_not_called()
 
 
@@ -327,7 +407,7 @@ def test_skip_requires_exact_recipe(batch: list[str], tmp_path: Path) -> None:
     assert vl.main(batch) == 0
     recipe = json.loads((out / "good/result/result.json").read_text())["recipe"]
     assert recipe["config"]["skip_special_tokens_structured"] is False
-    assert recipe["text_rules"] == 5
+    assert recipe["text_rules"] == 6
     assert recipe["config"]["layout_threshold"] == 0.3 and recipe["config"]["table_bands"] == 3
     assert recipe["config"]["layout_merge_bboxes_mode"] == layout.DEFAULT_LAYOUT_MERGE_BBOXES_MODE
     assert recipe["config"]["layout_unclip_ratio"] == layout.DEFAULT_LAYOUT_UNCLIP_RATIO
@@ -339,7 +419,7 @@ def test_skip_requires_exact_recipe(batch: list[str], tmp_path: Path) -> None:
         assert json.loads((out / "prep_summary.json").read_text())["failed_cases"] == 1
 
 
-@pytest.mark.parametrize("old_version", [3, 4])
+@pytest.mark.parametrize("old_version", [3, 4, 5])
 def test_skip_rejects_previous_recovery_rules(batch: list[str], tmp_path: Path, monkeypatch, old_version: int) -> None:
     with monkeypatch.context() as patch:
         patch.setattr(vl, "TEXT_RULES_VERSION", old_version)

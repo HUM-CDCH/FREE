@@ -84,7 +84,7 @@ def test_frozen_candidate_matches_real_prep_and_marks(harness):
 
 
 @pytest.mark.parametrize("change", [
-    {"text_rules": 3}, {"text_rules": 4}, {"layout_threshold": 0.5}, {"table_bands": 0},
+    {"text_rules": 3}, {"text_rules": 4}, {"text_rules": 5}, {"layout_threshold": 0.5}, {"table_bands": 0},
     {"ocr_figures": True}, {"crop_padding_px": 10},
 ])
 def test_v4_frozen_layout_checks_actual_recipe_before_inference_and_scoring(harness, change):
@@ -258,7 +258,7 @@ def test_v4_freeze_binds_pilot_code_and_keeps_scorer_separate(harness, tmp_path,
         predecessor_freeze_manifest="prior.json", predecessor_freeze_sha256="c" * 64,
     )
     assert freeze["candidate"]["ocr_vl"] == {
-        "table_bands": 0, "layout_threshold": 0.3, "text_rules": 5,
+        "table_bands": 0, "layout_threshold": 0.3, "text_rules": 6,
         "ocr_figures": False, "crop_padding_px": 0,
     }
     (pilot / "FREEZE_MANIFEST.json").write_text(json.dumps(freeze), encoding="utf-8")
