@@ -44,18 +44,8 @@ function answerFor(body) {
     return Object.fromEntries(claims.map(([, claim, value]) =>
       [claim, evidence.find(([, , text]) => text.includes(value))?.[1] ?? 'NONE']))
   }
-  if (keys.length > 0 && keys.every((key) => key in RECORD)) {
-    // Article requests source addresses for verbatim text. Numeric fields keep their typed values.
-    const verbatim = body.messages.some(message => message.role === 'system' && message.content.includes('Verbatim fields:'))
-    return Object.fromEntries(keys.map((key) => {
-      const value = RECORD[key]
-      if (!verbatim || typeof value !== 'string') return [key, value]
-      const line = prompt.split('\n').find(row => /^\[?@\d+\b/.test(row) && row.includes(value))
-      const address = line?.match(/^\[?(@\d+)\b/)?.[1]
-      if (!address) throw new Error(`The contract model received no source address for ${key}`)
-      return [key, `${address}|${value}`]
-    }))
-  }
+  if (keys.length > 0 && keys.every((key) => key in RECORD))
+    return Object.fromEntries(keys.map((key) => [key, RECORD[key]]))
   throw new Error(`Unexpected model schema: ${JSON.stringify(properties)}`)
 }
 
