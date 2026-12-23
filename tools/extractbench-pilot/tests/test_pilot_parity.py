@@ -120,6 +120,28 @@ def test_v4_frozen_layout_checks_actual_recipe_before_inference_and_scoring(harn
     assert harness._matches_prep_and_marks(run, config, 4, historical=True)
 
 
+@pytest.mark.parametrize(("key", "invalid"), [
+    ("table_bands", False), ("table_bands", 0.0), ("layout_threshold", False), ("text_rules", True),
+])
+def test_frozen_recipe_rejects_settings_with_wrong_json_types(harness, key, invalid):
+    settings = {"text_rules": 1, "table_bands": 0, "layout_threshold": 0.0}
+    config = {"ocr_model": vl.DEFAULT_MODEL_ID, "ocr_revision": "a" * 40, "ocr_vl": settings}
+    recipe = {
+        "transcriber": "paddleocr_vl", "dpi": 250, "text_rules": 1,
+        "config": {"mode": "layout", "layout_threshold": 0.0, "table_bands": 0},
+    }
+    target = recipe if key == "text_rules" else recipe["config"]
+    target[key] = invalid
+    with pytest.raises(PermissionError, match="ocr_vl"):
+        infer_pilot._check_frozen_prep(recipe, {"candidate": config, "manifest_version": 4})
+    pre = {
+        "transcriber": "paddleocr_vl", "mode": "layout", "dpi": 250, "ocr_revision": "a" * 40,
+        "ocr_vl": paddle_result.vl_settings(recipe),
+    }
+    run = {"pre": pre, "scan_marks": "off", "scan_marks_available": False}
+    assert not harness._matches_prep_and_marks(run, config, 4)
+
+
 @pytest.mark.parametrize("override", [
     {"text_rules": 0}, {"table_bands": False}, {"layout_threshold": 1.1}, {"unknown": 1},
 ])

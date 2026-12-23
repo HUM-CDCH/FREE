@@ -911,9 +911,9 @@ def _matches_prep_and_marks(
             # Preserved test6 runs made before these settings were recorded lack both keys.
             if historical and "ocr_vl" not in config and "ocr_vl" not in pre:
                 return True
-            from paddle_result import frozen_vl_settings
+            from paddle_result import matches_vl_settings
 
-            return pre.get("ocr_vl") == frozen_vl_settings(config)
+            return matches_vl_settings(config, pre.get("ocr_vl"))
     return True
 
 
