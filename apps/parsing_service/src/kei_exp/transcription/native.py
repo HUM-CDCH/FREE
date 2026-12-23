@@ -37,6 +37,7 @@ from kei_exp.geometry import PointBox
 from kei_exp.progress import Emit
 from kei_exp.regions import Crop
 from kei_exp.transcription.types import TRANSCRIBER_KNOBS, ConversionError, Execution, OcrRegion, PageRecord, Transcription
+from kei_exp.transcription.table_decoder import TableDecoder
 from kei_exp.transcription.tables import table_of_html
 from kei_exp.transcription.native_tables import align_native_table
 from kei_exp.transcription.native_pdf import (
@@ -345,6 +346,9 @@ class PageBoundPipeline(StandardPdfPipeline):
         # Local weights: without the folder Docling asks the hub for each model's revision on every conversion.
         super().__init__(pipeline_options.model_copy(update={"artifacts_path": weights.local(pipeline_options)}))
         self.assemble_model = NativePageAssembly(options=PageAssembleOptions())
+        # Desktop can also supply a separately verified table model after construction.
+        if pipeline_options.do_table_structure:
+            TableDecoder.install(self.table_model)
         predictor = self.reading_order_model.ro_model
         predict = predictor.predict_merges
 

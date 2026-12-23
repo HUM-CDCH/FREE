@@ -64,6 +64,10 @@ MAX_WHITESPACE = 16
 CAPTURE = set(os.environ.get("FREE_TRACE_CAPTURE", "").split(","))
 
 
+class GroundingDeadline(TimeoutError):
+    """The cooperative budget expired before a verification call was admitted."""
+
+
 def _cut_off(text: str) -> str:
     """Name whitespace-dominated truncation between JSON tokens, including before a later token.
     Whitespace inside copied strings is source content, never evidence of a decoding loop."""

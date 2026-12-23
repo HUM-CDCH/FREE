@@ -1,4 +1,4 @@
-"""Native placement preserves PDF order and leaves the work ahead of a possible scan unchanged."""
+"""Placement preserves PDF order and reads what a block prints once, ahead of a possible scan too."""
 from math import inf, nan, nextafter
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -94,8 +94,9 @@ def test_sparse_pages_skip_the_index_even_with_many_links_in_the_call(tmp_path, 
 @pytest.mark.parametrize("desktop, split, ready", [
     (False, False, False), (False, False, True), (True, False, True), (True, True, True),
 ])
-def test_native_columns_before_a_scan_keep_the_linear_search_per_span(tmp_path, monkeypatch, desktop, split, ready):
-    # A later scan shares the budget even when both preceding columns are native.
+def test_columns_before_a_scan_place_every_span_in_order_and_read_each_block_once(tmp_path, monkeypatch, desktop,
+                                                                                  split, ready):
+    # A later scan shares the budget even when both preceding columns are native: the less they use, the more it has.
     lines = [(72, 100, "West coast"), (320, 100, "East coast")]
     pdf = write_pdf(tmp_path / "input.pdf", [lines, []])
     west, east = [block(line[2], [line], pid=f"p1_s{i}") for i, line in enumerate(lines)]
@@ -104,11 +105,12 @@ def test_native_columns_before_a_scan_keep_the_linear_search_per_span(tmp_path, 
     links[0]["location"]["spans"] += located(west, "coast")["location"]["spans"]
     available = Mock(return_value=ready)
     clock = Mock(return_value=10.0)
-    search = Mock(wraps=value_mark.value_boxes)
+    search, printing = Mock(wraps=value_mark._match), Mock(wraps=value_mark._printing)
     monkeypatch.setattr(scan_mark, "available", available)
     monkeypatch.setattr(scan_mark.Page, "place", lambda *args: "out of time")
     monkeypatch.setattr(value_mark, "time", SimpleNamespace(monotonic=clock))
-    monkeypatch.setattr(value_mark, "value_boxes", search)
+    monkeypatch.setattr(value_mark, "_match", search)
+    monkeypatch.setattr(value_mark, "_printing", printing)
     deadline = 15.0 if desktop else None
     if split:
         # The first Desktop call has no OCR parts of its own, but the next call shares its deadline.
@@ -118,7 +120,8 @@ def test_native_columns_before_a_scan_keep_the_linear_search_per_span(tmp_path, 
     counts = value_mark.place_links(to_place, [west, east, scan], pdf, desktop_deadline=deadline)
     refusal = "scan: out of time" if ready else "not printed"
     assert counts == {"spans": len(to_place), "placed": len(to_place) - 1, refusal: 1}
-    assert [call.args[:3] for call in search.call_args_list] == [
-        ("West coast", 0, 4), ("West coast", 5, 10), ("East coast", 0, 4), ("East coast", 5, 10), ("South", 0, 5)]
+    assert [(call.args[0], *call.args[-2:]) for call in search.call_args_list] == [
+        ("Westcoast", 0, 4), ("Westcoast", 5, 10), ("Eastcoast", 0, 4), ("Eastcoast", 5, 10), ("South", 0, 5)]
+    assert [call.args[0] for call in printing.call_args_list] == ["West coast", "East coast", "South"]
     assert clock.call_count == int(ready and not desktop)
     available.assert_called_once_with(**({"desktop": True} if desktop else {}))

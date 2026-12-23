@@ -88,11 +88,25 @@ done
 docker compose -f compose.spark-paddleocr-vl.yaml down
 ```
 
-`layout` reads detected regions. `layout-spotting` (also `--spotting`)
-requests line positions and attempts to locate uniquely matching table
-cells. Truncated secondary readings cannot supply boxes. Use
+`layout` and `layout-spotting` skip individual image regions unless given
+`--ocr-figures`. If no usable region remains, both modes read the entire
+page, including a page containing only images.
+`layout-spotting` (also `--spotting`) requests line positions and attempts to
+locate uniquely matching table cells. Truncated secondary readings cannot
+supply boxes. A region line whose returned box has no height or width keeps
+its text and spans the region on that axis. Use
 `--spotting-granularity segment` to group lines. Only `--mode spotting`
 reads whole pages without layout detection and uses `--spotting-min-dim`.
+
+The layout threshold defaults to 0.3. Earlier runs passed no threshold. On
+the pages compared, that gave the same regions as `--layout-threshold 0.5`.
+A table that reaches the output token limit is read again in three horizontal
+bands by default, each stored as its own crop and table. The reread requires
+at least two bands and at least four pixels of crop height per band.
+`--table-bands 0` disables it. If a band fails, or if the bands together
+lose all the text of the first reading, prep keeps that reading and marks
+the page incomplete. The token and time totals include discarded replies.
+
 Stop the dedicated stack before running extraction, including after a prep failure.
 
 Both adapters write `input.pdf`, `time.json`, `result/result.json` and
@@ -160,6 +174,13 @@ weight provenance. PP requires local weight hashes. VL requires a commit
 SHA or local VLM weight hashes, plus a mode consistent with the layout cut.
 The VL preparation CLI always requires the SHA.
 
+The `constraints` and `routing` adapters remove empty object rows after
+cleaning their children, up to the array's `minItems` limit. Zero and false
+count as values. If the filtered prediction fails public schema validation,
+the adapters keep the empty rows. Citations follow the remaining rows.
+The `base` adapter skips this filter. `native.json` keeps the original
+readings. Score all OCR arms with the same adapter version.
+
 Both runners set `KEI_NO_DOTENV=1` to skip automatic dotenv discovery.
 Run in a clean environment with `FREE_DESKTOP` unset. Both default to
 `--scan-marks off` for the historical baseline. Use `--scan-marks on` with
@@ -181,6 +202,13 @@ needs `max_prep_workers` and `scan_marks`. Pin `scan_marks_available` to
 require a specific availability. Paddle candidates use `warm_shared_prep`,
 one prep worker, explicit `ocr_model` and `ocr_revision`, and optionally
 `ocr_dpi` (default 250) and VL `ocr_mode` (default `layout`).
+Frozen VL runs check the precomputed recipe before inference and record
+the settings in `run.json` under `pre.ocr_vl` for the scorer. They expect
+`text_rules` 4 and, in layout modes, `layout_threshold` 0.3 and `table_bands` 3.
+To freeze a different setting, include the override in the candidate's
+`ocr_vl` object, for example `{"table_bands": 0}`. Regenerate older inputs
+that lack these settings. For development runs, compare recipes across
+the batch before attributing a score change to the extraction code.
 
 Version 4 hashes the four Paddle modules and `kei_exp/files.py` in addition
 to earlier runtime files. Evaluation hashes cover `harness.py` and

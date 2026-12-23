@@ -5,8 +5,11 @@ import pytest
 
 from kei_exp.kie.extract import routing
 from kei_exp.kie.extract.contexts import Context
+from kei_exp.kie.extract.durable import NeedsCall
 from kei_exp.kie.extract.grounding import spans
+from kei_exp.kie.extract.models import Router
 from kei_exp.kie.extract.routing import rank_units, value_origins, verify_routed
+from kei_exp.kie.extract.scheduler import LocalCallScheduler
 from tests.helpers.extraction import CountingChat, WordCounter
 from tests.test_extract_stages import SCHEMA, passages
 from tests.test_extraction_rendering import table_passage
@@ -88,6 +91,44 @@ def test_routing_batches_shared_candidates_and_finds_support_in_exhaustive_fallb
     assert routes[0]["attempted"] == [0] and set(routes[0]["remaining"]) == {1, 2}
     assert routes[1]["attempted"] == [0, 1, 2] and routes[1]["remaining"] == []
     assert all(route["supported"] and route["coverage"] == "stopped_after_support" for route in routes)
+
+
+def test_a_local_run_checks_a_settled_unit_once_and_publishes_its_links_and_proofs_every_round():
+    _, contexts, fields, origins = fixture()
+
+    def reason(system, user, schema):
+        return {claim: {"label": "E1" if "E1: p1_s2 " in user or f"{claim} (site)" in user else "NONE",
+                        "attribution": True} for claim in schema["properties"]}
+
+    def routed(chat, checked):
+        published, proofs = [], []
+
+        def verifier(passages, *args, **kwargs):
+            checked.append(passages[0].id)
+            return spans(passages, *args, **kwargs)
+        links, calls, issues, routes = verify_routed(contexts, fields, SCHEMA, chat, origins=origins,
+            value_contexts=[contexts[0]], record=0, counter=WordCounter(), verifier=verifier, record_context="Hill",
+            on_batch=published.extend, proofs=proofs)
+        return links, [(call.stage, call.ok) for call in calls], issues, routes, published, proofs
+
+    expected = routed(CountingChat(reason), [])
+    chat, checked, rounds = CountingChat(reason), [], []
+    scheduler = LocalCallScheduler(chunks=8)
+    router = Router(fields=chat, reasoning=chat, scheduler=scheduler)
+
+    def planned():
+        checked.append("round")
+        try:
+            return routed(router, checked)
+        except NeedsCall:
+            rounds.append("waiting")
+            raise
+
+    assert scheduler.run(planned) == expected
+    assert [link.path[-1] for link in expected[4]] == ["site", "year"] and len(expected[5]) == 2
+    assert len(chat.calls) == 3 and rounds == ["waiting"] * 3
+    # Each round reads the unit that has just replied and captures the next one; earlier units are not built again.
+    assert checked == ["round", "p1_s0", "round", "p1_s0", "p1_s1", "round", "p1_s1", "p1_s2", "round", "p1_s2"]
 
 
 @pytest.mark.parametrize("outcome", ["NONE", "missing", "invalid", "negative", "truncated"])

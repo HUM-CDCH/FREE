@@ -47,7 +47,7 @@ from kei_exp.transcription.native import (
     undecodable,
     undecodable_glyphs,
 )
-from kei_exp.transcription.surya import ADVICE, SuryaOcr
+from kei_exp.transcription.surya import ADVICE, SuryaOcr, artwork_blocks
 from kei_exp.transcription.types import (
     ArtworkNeedsContext,
     ConversionError,
@@ -301,7 +301,6 @@ def _band_split_and_transcribe(
 ) -> PageRecord:
     assert execution.crop_dpi is not None and parent_region.transform is not None
     dpi = execution.crop_dpi
-    pt_per_px_y = parent_region.transform.pt_per_px_y
 
     def _split_node(
         reg: Region,
@@ -406,6 +405,9 @@ def _band_split_and_transcribe(
             return replace(parent_record, incomplete=f"{parent_record.incomplete}; {err}")
         return parent_record if parent_record.incomplete else replace(parent_record, incomplete=err)
 
+    # The band requests have no artwork ordinal. Test ownership once every nested band and padded retry
+    # has been mapped back into the expanded crop, before exporting any of its text.
+    blocks, ownership_error = artwork_blocks(execution, ordinal, (page_no, parent_region, parent_image), blocks)
     html = "\n".join(b["html"] for b in blocks if not b.get("skipped"))
     markdown, unreadable = html_export.markdown(html_export.converter(), html, f"{execution.pdf.stem}-{ordinal}")
     if unreadable:
@@ -434,7 +436,7 @@ def _band_split_and_transcribe(
         },
         markdown=markdown,
         text=html_to_text(html),
-        incomplete=None,
+        incomplete=ownership_error,
         source_page=None,
     )
 

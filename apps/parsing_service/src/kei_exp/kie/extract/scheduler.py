@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any
 
-from kei_exp.kie.extract.calls import Call, execute_local
+from kei_exp.kie.extract.calls import Call, GroundingDeadline, execute_local
 from kei_exp.kie.extract.durable import (
     NeedsCall,
     call_identity_key,
@@ -22,10 +22,6 @@ from kei_exp.kie.extract.llm import Chat
 from kei_exp.kie.extract.method import stop_requested
 from kei_exp.kie.extract.models import ROLE
 from kei_exp.kie.extract.tokens import TokenCounter
-
-
-def _is_deadline_stop(exc: BaseException) -> bool:
-    return type(exc).__name__ == "_DeadlineStop"
 
 
 _ACTIVE_SCHEDULER: contextvars.ContextVar["LocalCallScheduler | None"] = contextvars.ContextVar(
@@ -164,7 +160,10 @@ class LocalCallScheduler:
     Mirrors `CapturePlanner` + `extract_workflow` (`durable_extract.py:389-446`):
     - Same call identity keys (`digest([base, ordinal])`), priorities, budget checks, and `ahead()` ordering.
     - Never sets `Router.runtime`, keeping `durable = False` and avoiding any `retained.*` DB side effects.
-    - Replays completed cached results even after `should_stop()` becomes True, gating only uncached admission.
+    - Replays completed cached results even after `should_stop()` becomes True, gating only uncached admission: a
+      verification call never made does not hide the replies that came back after it.
+    - Plans again only when a role that freed a slot has no captured call left to start: a round replays the whole
+      extraction, and the calls it captured already wait on nothing.
     """
 
     def __init__(
@@ -194,6 +193,8 @@ class LocalCallScheduler:
         self.priorities: dict[str, int] = {}
         self.roles: dict[str, str] = {}
         self._prep_memo: dict[Any, Any] = {}
+        self._settled: dict[Any, tuple[Any, dict[str, tuple[int, int]], list[str]]] = {}
+        self._traced: list[str] = []  # the calls this pass replayed, in order
         self._admission_disabled: bool = False
         self._replayed_in_pass: int = 0
         self._replayed_keys: set[str] = set()
@@ -219,6 +220,30 @@ class LocalCallScheduler:
         value = factory()
         with self._lock:
             return self._prep_memo.setdefault(key, value)
+
+    def settled(self, key: Any, stage: Callable[[], Any]) -> Any:
+        """`stage()`, kept for the later rounds once every call it makes has replied: they take its result and count
+        its calls as replayed, exactly as running it again would, so ordinals and cooperative stops do not move. `key`
+        names everything the result depends on. A stage that raises, or was refused a call, keeps nothing."""
+        with self._lock:
+            saved = self._settled.get(key)
+            if saved is not None and all(self._ordinals.get(base, 0) == first for base, (first, _) in saved[1].items()):
+                value, ordinals, replayed = saved
+                self._ordinals.update({base: last for base, (_, last) in ordinals.items()})
+                self._seen_in_pass.update(replayed)
+                self._replayed_keys.update(replayed)
+                self._replayed_in_pass += len(replayed)
+                self._traced += replayed
+                return value
+            before, start = dict(self._ordinals), len(self._traced)
+        value = stage()
+        with self._lock:
+            ordinals = {base: (before.get(base, 0), last) for base, last in self._ordinals.items()
+                        if last != before.get(base, 0)}
+            replayed = self._traced[start:]
+            if len(replayed) == sum(last - first for first, last in ordinals.values()):
+                self._settled[key] = value, ordinals, replayed
+        return value
 
     @contextmanager
     def ahead(self):
@@ -320,19 +345,18 @@ class LocalCallScheduler:
             if cached is not None:
                 self._replayed_in_pass += 1
                 self._replayed_keys.add(key)
+                self._traced.append(key)
                 return cached
             disabled = self._admission_disabled
             deadline_exc = self._deadline_exc
 
         if disabled:
             if stage == "grounding":
+                if hasattr(chat, "_should_stop"):
+                    # Unlike a pending durable call, this batch can never receive a reply.
+                    raise GroundingDeadline("deadline_partial")
                 if deadline_exc is not None:
                     raise type(deadline_exc)("deadline_partial")
-                if hasattr(chat, "_should_stop"):
-                    if stop_requested(chat._should_stop):
-                        chat.complete(system="", user="", schema=None)
-                    from kei_exp.kie.extract.article import _DeadlineStop
-                    raise _DeadlineStop("deadline_partial")
             if hasattr(chat, "_should_stop") and stop_requested(chat._should_stop):
                 chat.complete(system="", user="", schema=None)
             return None, [
@@ -410,24 +434,27 @@ class LocalCallScheduler:
         provider_error: BaseException | None = None
         deadline_triggered = False
 
-        def drain_one(*, wait: bool = True) -> None:
+        def drain_one(*, wait: bool = True) -> set[str]:
+            """Settle the calls that ended; the roles they ran under."""
             nonlocal stop_admitting, provider_error, deadline_triggered
+            freed: set[str] = set()
             if not running:
-                return
+                return freed
             if wait:
                 concurrent.futures.wait(
                     [fut for _, fut in running.values()],
                     return_when=concurrent.futures.FIRST_COMPLETED,
                 )
-            for key, (_, fut) in list(running.items()):
+            for key, (role, fut) in list(running.items()):
                 if not fut.done():
                     continue
+                freed.add(role)
                 ended.add(key)
                 del running[key]
                 try:
                     res = fut.result()
                 except BaseException as exc:
-                    if _is_deadline_stop(exc):
+                    if isinstance(exc, GroundingDeadline):
                         deadline_triggered = True
                         stop_admitting = True
                         with self._lock:
@@ -440,6 +467,7 @@ class LocalCallScheduler:
                 else:
                     with self._lock:
                         self._results[key] = res
+            return freed
 
         def drain_all() -> None:
             while running:
@@ -468,6 +496,7 @@ class LocalCallScheduler:
                             self._replayed_in_pass = 0
                             self._replayed_keys.clear()
                             self._seen_in_pass.clear()
+                            self._traced.clear()
                         try:
                             result = fn()
                         except NeedsCall:
@@ -504,26 +533,34 @@ class LocalCallScheduler:
                                 key=lambda kv: self._queue_meta.get(kv[0], (1, kv[1][1], 0, 0, 0)),
                             )
 
-                        for key, (role, _priority, call_fn) in pending_items:
-                            if key in running:
-                                continue
-                            if key in ended:
-                                raise RuntimeError("capture_replanned")
-                            if sum(1 for r, _ in running.values() if r == role) < self.chunks:
-                                ctx = contextvars.copy_context()
-                                running[key] = (role, pool.submit(ctx.run, call_fn))
+                        if any(key in ended for key, _ in pending_items):
+                            raise RuntimeError("capture_replanned")
+                        queued = [item for item in pending_items if item[0] not in running]
+                        while True:
+                            left = []
+                            for key, (role, priority, call_fn) in queued:
+                                if sum(1 for r, _ in running.values() if r == role) < self.chunks:
+                                    ctx = contextvars.copy_context()
+                                    running[key] = (role, pool.submit(ctx.run, call_fn))
+                                else:
+                                    left.append((key, (role, priority, call_fn)))
+                            queued = left
 
-                        if not running:
-                            raise RuntimeError("nothing_planned")
+                            if not running:
+                                raise RuntimeError("nothing_planned")
 
-                        drain_one(wait=True)
-                        if provider_error is not None:
-                            break
-                        if deadline_triggered or (
-                            self.user_should_stop is not None and self.user_should_stop()
-                        ):
-                            deadline_triggered = True
-                            stop_admitting = True
+                            freed = drain_one(wait=True)
+                            if provider_error is not None:
+                                break
+                            if deadline_triggered or (
+                                self.user_should_stop is not None and self.user_should_stop()
+                            ):
+                                deadline_triggered = True
+                                stop_admitting = True
+                                break
+                            if freed - {role for _, (role, _, _) in queued}:
+                                break
+                        if provider_error is not None or stop_admitting:
                             break
                 except BaseException:
                     drain_all()
@@ -533,7 +570,7 @@ class LocalCallScheduler:
                 if provider_error is not None:
                     raise provider_error
 
-            # Final replay-only pass after cooperative stop / _DeadlineStop (admission disabled)
+            # Final replay-only pass after cooperative stop / GroundingDeadline (admission disabled)
             with self._lock:
                 self._admission_disabled = True
                 self._ordinals.clear()
@@ -544,6 +581,7 @@ class LocalCallScheduler:
                 self._replayed_in_pass = 0
                 self._replayed_keys.clear()
                 self._seen_in_pass.clear()
+                self._traced.clear()
                 self._expected_replay_keys = self._last_seen_in_pass & set(self._results.keys())
             return fn()
         finally:
@@ -558,6 +596,10 @@ class LocalCallScheduler:
                 self._replayed_in_pass = 0
                 self._replayed_keys.clear()
                 self._seen_in_pass.clear()
+                self._traced.clear()
                 self._last_seen_in_pass.clear()
                 self._expected_replay_keys = None
                 self._prep_memo.clear()
+                self._settled.clear()
+                self._results.clear()
+                self._deadline_exc = None

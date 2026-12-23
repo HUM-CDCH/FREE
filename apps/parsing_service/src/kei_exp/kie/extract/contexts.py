@@ -200,6 +200,15 @@ def scalar_key(value):
     return value if type(value) is int else canonical(value)
 
 
+def _equal_key(value):
+    """A hashable key equal exactly where `==` holds between two JSON values (1, 1.0 and True included)."""
+    if isinstance(value, dict):
+        return "object", frozenset((key, _equal_key(item)) for key, item in value.items())
+    if isinstance(value, list):
+        return "array", tuple(_equal_key(item) for item in value)
+    return value
+
+
 def assemble_document(values: Sequence[dict],
                       shared: Callable[[int, int, object], bool] = lambda first, second, item: False, *,
                       item_sources: dict[tuple, list[dict]] | None = None
@@ -233,26 +242,23 @@ def assemble_document(values: Sequence[dict],
             return {k: combine([(context, v.get(k)) for context, v in present], [*path, k]) for k in keys}
         if all(isinstance(v, list) for _, v in present):
             kept: list[tuple[int, object, list[int]]] = []  # origin, item, every reading that returned it
+            equal: dict[object, list[int]] = {}  # the kept positions of each distinct item, in order
             for context, v in present:
                 for position, item in enumerate(v):
-                    match = next((index for index, (_, other, readers) in enumerate(kept) if other == item
-                                  and context not in readers and any(shared(reader, context, item) for reader in readers)),
-                                 None)
+                    places = equal.setdefault(_equal_key(item), [])
+                    match = next((index for index in places if context not in (readers := kept[index][2])
+                                  and any(shared(reader, context, item) for reader in readers)), None)
                     if match is None:
                         match = len(kept)
                         kept.append((context, item, [context]))
+                        places.append(match)
                     else:
                         kept[match][2].append(context)
                     if item_sources is not None:
                         item_sources.setdefault((*path, match), []).append({"unit": context, "path": [*path, position]})
             joined.extend({"path": path, "contexts": readers, "index": index}
                           for index, (_, _, readers) in enumerate(kept) if len(readers) > 1)
-            seen: list = []
-            for _, item, _ in kept:
-                if item in seen:
-                    continue
-                seen.append(item)
-                indices = [index for index, (_, other, _) in enumerate(kept) if other == item]
+            for indices in equal.values():
                 sources = sorted({kept[index][0] for index in indices})
                 if len(sources) > 1:
                     repeats.append({"path": path, "contexts": sources, "indices": indices})

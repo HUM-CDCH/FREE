@@ -46,7 +46,7 @@ from docling_core.types.doc import (  # noqa: E402
     ProvenanceItem,
     Size,
 )
-from transformers import AutoModelForImageTextToText, AutoProcessor  # noqa: E402
+from transformers import AutoModelForImageTextToText, AutoProcessor, TokenizersBackend  # noqa: E402
 
 from kei_exp import weights  # noqa: E402
 from kei_exp.canonical import sha256_file  # noqa: E402
@@ -54,7 +54,7 @@ from kei_exp.cut import CutError  # noqa: E402
 from kei_exp.pagefile import load_result  # noqa: E402
 from kei_exp.pages import BookPages  # noqa: E402
 from kei_exp.regions import DEFAULT_LAYOUT_MODEL, Region  # noqa: E402
-from kei_exp.transcription.types import ConversionError, OcrRegion, PageRecord, Transcription  # noqa: E402
+from kei_exp.transcription.types import TEXT_RULES, ConversionError, OcrRegion, PageRecord, Transcription  # noqa: E402
 from helpers.pdfs import binary_pdf, text_pdf  # noqa: E402
 
 
@@ -265,6 +265,7 @@ def _make_docling_page_doc(text: str, *, page_no: int = 1) -> DoclingDocument:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
+    monkeypatch.setattr(TokenizersBackend, "from_pretrained", lambda *a, **kw: object())
     local, folders = _make_local_weights(tmp_path)
     monkeypatch.setattr(pdf.settings, "artifacts_path", tmp_path / "legacy")
     monkeypatch.setattr(pdf, "HF_HUB_CACHE", tmp_path / "hub")
@@ -274,6 +275,28 @@ def env(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 # Feature 1: Native Markdown + FormulaItem parity & TableFormer gating
 # ---------------------------------------------------------------------------
+
+
+def test_surya_uses_the_verified_character_tokenizer_instead_of_the_architecture_default(tmp_path, monkeypatch):
+    from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers
+
+    # An offline character vocabulary where byte-level space and newline have distinct IDs.
+    vocab = {"<unk>": 0, "A": 1, " ": 2, "\n": 3, "\u0120": 4, "\u010a": 5}
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Split(Regex("."), behavior="isolated")
+    tokenizer.decoder = decoders.Fuse()
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({
+        "tokenizer_class": "TokenizersBackend", "unk_token": "<unk>"}))
+
+    def load_processor(path, *, local_files_only, trust_remote_code):
+        assert path == tmp_path and local_files_only and not trust_remote_code
+        return SimpleNamespace(tokenizer=object())
+
+    monkeypatch.setattr(AutoProcessor, "from_pretrained", load_processor)
+    processor = pdf._surya_processor(tmp_path)
+    assert processor.tokenizer.encode("A A\n") == [1, 2, 1, 3]
+    assert processor.tokenizer.decode([1, 2, 1, 3]) == "A A\n"
 
 
 def test_native_markdown_and_formula_item_parity(env, monkeypatch):
@@ -475,6 +498,7 @@ def test_tableformer_gated_on_local_weights(tmp_path, monkeypatch):
 
 def test_scanned_route_cut_auto_scopes_artifacts_path_and_never_hits_hub(env, monkeypatch):
     tmp_path, local, folders = env
+    monkeypatch.setitem(TEXT_RULES, "surya", 99)  # service-only change to vLLM generation
     scan_pdf = _make_scan_pdf(tmp_path / "scan2.pdf", page_count=2)
     run = tmp_path / "run_scan_cut"
 
@@ -532,6 +556,8 @@ def test_scanned_route_cut_auto_scopes_artifacts_path_and_never_hits_hub(env, mo
     loaded = load_result(run / "result", source_sha256=sha256_file(scan_pdf))
     assert loaded.manifest.recipe["cut"] == "auto"
     assert loaded.manifest.recipe["transcriber"] == "surya"
+    assert loaded.manifest.recipe["text_rules"] == 3
+    assert loaded.manifest.fingerprint == pdf.fingerprint(loaded.manifest.recipe)
     assert loaded.manifest.recipe["page_source"] == "pdf"
     assert len(loaded.pages[1].units[0].crops) == 2
     assert len(loaded.pages[2].units[0].crops) == 1
@@ -579,6 +605,7 @@ def test_scanned_route_cut_error_falls_back_to_full_page(env, monkeypatch):
 
 def test_hybrid_route_keeps_cut_none_and_skips_cut_pages(env, monkeypatch):
     tmp_path, local, _ = env
+    monkeypatch.setitem(TEXT_RULES, "surya", 99)
     hybrid_pdf = _make_hybrid_pdf(tmp_path / "hybrid.pdf", tmp_path)
     run = tmp_path / "run_hybrid"
 
@@ -606,6 +633,10 @@ def test_hybrid_route_keeps_cut_none_and_skips_cut_pages(env, monkeypatch):
     loaded = load_result(run / "result", source_sha256=sha256_file(hybrid_pdf))
     assert loaded.manifest.recipe["cut"] == "none"
     assert loaded.manifest.recipe["transcriber"] == "hybrid"
+    assert loaded.manifest.recipe["text_rules"] == {
+        "native": TEXT_RULES["native"], "hybrid": TEXT_RULES["hybrid"], "surya": 3,
+    }
+    assert loaded.manifest.fingerprint == pdf.fingerprint(loaded.manifest.recipe)
 
 
 # ---------------------------------------------------------------------------

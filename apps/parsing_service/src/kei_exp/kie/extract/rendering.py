@@ -84,15 +84,17 @@ def _bands_overlap(a: Passage, b: Passage) -> bool:
 
 def _render_short_bands(run: Sequence[Passage]) -> list[str]:
     bands: list[list[Passage]] = []
+    extents: list[list[float]] = []  # each band's top and bottom: a passage outside them overlaps none of its members
     for passage in run:
-        placed = False
-        for band in reversed(bands):
-            if any(_bands_overlap(existing, passage) for existing in band):
+        _, top, _, bottom = passage.bbox_pt
+        for band, extent in zip(reversed(bands), reversed(extents)):
+            if top < extent[1] and bottom > extent[0] and any(_bands_overlap(existing, passage) for existing in band):
                 band.append(passage)
-                placed = True
+                extent[:] = min(extent[0], top), max(extent[1], bottom)
                 break
-        if not placed:
+        else:
             bands.append([passage])
+            extents.append([top, bottom])
     bands.sort(key=lambda band: (min(p.bbox_pt[1] for p in band), min(p.bbox_pt[0] for p in band)))
     out: list[str] = []
     for band in bands:

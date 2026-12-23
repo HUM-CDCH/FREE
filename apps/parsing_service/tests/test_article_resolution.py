@@ -1,18 +1,20 @@
 """Resolution filters assembled occurrences without rewriting their original readings."""
 import json
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import jsonschema
 import pytest
 
 from kei_exp.kie.extract.contexts import Context, assemble_document, sharing, value_disagreements
-from kei_exp.kie.extract.resolution import (LIST_CHUNK, OF_CHARS, OTHER, REPEAT, UNSURE, _attributed, _form_of, _shown,
-                                            resolve)
+from kei_exp.kie.extract.durable import CapturePlanner, NeedsCall
+from kei_exp.kie.extract.resolution import (LIST_CHUNK, OF_CHARS, OTHER, REPEAT, UNSURE, _attributed, _form_of, _found,
+                                            _lowered, _printed, _shown, resolve)
 from kei_exp.kie.extract.routing import value_origins
-from kei_exp.kie.extract.schema import Schema
-from kei_exp.kie.extract import article, resolution, run
+from kei_exp.kie.extract.schema import Schema, typed_reading
+from kei_exp.kie.extract import article, calls, resolution, run
 from kei_exp.kie.extract.models import Router
+from kei_exp.kie.extract.scheduler import LocalCallScheduler
 from kei_exp.kie.passages import Passage
 from tests.test_article_occurrence_origins import occurrence_input, occurrence_reply
 from tests.test_durable_extraction import MemoryLease, final_snapshot, finish, linked_while_running
@@ -996,3 +998,99 @@ def test_resolution_constrains_its_reply_without_showing_the_schema():
     _, schema, _ = resolution._request("Opening", [{"key": "S1", "kind": "scalar", "options": [], "text": "S1: x",
                                                     "schema": {"type": "string", "enum": ["A", "NONE", "UNSURE"]}}])
     assert schema["x-free-hidden"] and schema["required"] == ["S1"]
+
+
+def test_list_parts_are_captured_together_and_nothing_is_applied_before_all_reply():
+    items = [{"name": f"urn {number}", "parts": ["clay"]} for number in range(LIST_CHUNK)]
+    text = " ".join(f"urn {number} clay" for number in range(len(items)))
+    script = labelling(L2={"I1": "OTHER"})
+    direct, _ = assembled([{"finds": items}], valid(script), counter=Budget(), texts=[f"{text} {CITED}"])
+
+    chat, rounds = valid(script), []
+    scheduler = LocalCallScheduler(chunks=8)
+    router = Router(fields=chat, reasoning=chat, scheduler=scheduler)
+
+    def planned():
+        rounds.append(len(chat.calls))
+        try:
+            return assembled([{"finds": items}], router, counter=Budget(), texts=[f"{text} {CITED}"])[0]
+        except NeedsCall:
+            rounds[-1] = "waiting"
+            raise
+
+    result = scheduler.run(planned)
+    # One plan captures every part; the others follow only the replies still out once no captured part waits.
+    assert len(chat.calls) > 16 and rounds[-1] == len(chat.calls)
+    assert set(rounds[:-1]) == {"waiting"} and len(rounds) <= 1 + scheduler.chunks
+    assert result[0] == direct[0] and len(result[0]["finds"]) == len(items) - 1
+    assert [(call.stage, call.ok) for call in result[4]] == [(call.stage, call.ok) for call in direct[4]]
+    assert result[1:4] == direct[1:4] and result[5] == direct[5]
+
+
+def test_list_snippets_preserve_schema_order_and_replay_the_same_request(monkeypatch):
+    schema = Schema(schemaNodes=[
+        {"id": name, "name": name, "type": "array", "children": [
+            {"id": name + key, "name": key, "type": "string"} for key in order]}
+        for name, order in (("first", "ab"), ("second", "ba"))], recordDescription="Find sites")
+    raw = {name: [{"a": "Alpha", "b": "Omega"}] for name in ("first", "second")}
+    fields, invalid = typed_reading(raw, schema.record_nodes)
+    assert not invalid
+    chat = valid(labelling())
+    lease = MemoryLease(schema.model_dump(by_alias=True, exclude_none=True))
+    counter = WordCounter()
+
+    def plan():
+        planner = CapturePlanner(lease, {"fields": counter, "reasoning": counter})
+        return assembled([fields, {"first": [], "second": []}], Router(chat, chat, planner), counter=counter,
+                         texts=["Alpha " + "q " * 300 + "Omega", "Closing"], schema=schema)
+
+    # Construct the checkpoint with the pre-cache behavior of showing each reading independently.
+    with monkeypatch.context() as patch:
+        patch.setattr(resolution._Snippets, "__call__",
+                      lambda self, value, unit, **kw: _shown(value, self.groups[unit], **kw))
+        with pytest.raises(NeedsCall):
+            plan()
+    unit, = lease.units.values()
+    body = {key: value for key, value in unit["input"]["request"]["body"].items()
+            if key not in ("max_whitespace", "httpRequest")}
+    assert "…Alpha " in body["user"] and " Omega…" in body["user"]
+    parsed, attempts = calls.complete(chat, **body, counter=counter)
+    unit["checkpoint"] = {"output": {"parsed": parsed, "calls": [asdict(call) for call in attempts]}}
+    plan()
+    assert len(lease.units) == len(chat.calls) == 1
+
+
+def test_the_durable_planner_captures_every_list_part_at_once_and_waits_for_all_of_them():
+    items = [{"name": f"urn {number}", "parts": ["clay"]} for number in range(LIST_CHUNK)]
+    texts = [" ".join(f"urn {number} clay" for number in range(len(items))) + f" {CITED}"]
+    script = labelling(L2={"I1": "OTHER"})
+    direct, _ = assembled([{"finds": items}], valid(script), counter=Budget(), texts=texts)
+    chat, lease, captured = valid(script), MemoryLease(SCHEMA.model_dump(by_alias=True, exclude_none=True)), []
+
+    def plan():
+        planner = CapturePlanner(lease, {"fields": Budget(), "reasoning": Budget()})
+        try:
+            return assembled([{"finds": items}], Router(chat, chat, planner), counter=Budget(), texts=texts)[0]
+        except NeedsCall:
+            captured.append(list(planner.pending))
+
+    assert plan() is None and len(captured[0]) == len(direct[4]) > 2
+    units = {unit["id"]: unit for unit in lease.units.values()}
+    for left, identity in reversed(list(enumerate(captured[0]))):  # the replies end in another order than planned
+        body = {name: value for name, value in units[identity]["input"]["request"]["body"].items()
+                if name not in ("max_whitespace", "httpRequest")}
+        parsed, attempts = calls.complete(chat, **body, counter=Budget())
+        units[identity]["checkpoint"] = {"output": {"parsed": parsed, "calls": [asdict(call) for call in attempts]}}
+        result = plan()
+        assert (result is None) == bool(left)
+        if left:
+            assert captured[-1] == captured[0][:left]  # the same requests, none new and none replanned
+    assert result[:4] == direct[:4] and result[5] == direct[5]
+
+
+@pytest.mark.parametrize("needle, text", [
+    ("Smith", "SMITH, Smith-Jones smithson xSmith Smith"), ("18", "18 18.5 -18 1e18 (18) 118 18,"), ("5", "pH7.5 .5 5"),
+    ("aa", "aa aaa aa,aa"), ("is", "\u0130s is \u0131s I\u017f"), ("k", "\u212a k K"), ("stra\u00dfe", "Stra\u00dfe"), ("a.b", "axb a.b A.B"),
+])
+def test_the_plain_search_finds_what_the_pattern_finds(needle, text):
+    assert _found(needle, text, _lowered(text)) == _printed(needle, text)

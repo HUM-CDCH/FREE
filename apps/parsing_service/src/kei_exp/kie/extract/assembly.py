@@ -22,7 +22,7 @@ from functools import partial
 
 from kei_exp.canonical import canonical_json
 from kei_exp.kie.extract import grounding
-from kei_exp.kie.extract.calls import Call, complete
+from kei_exp.kie.extract.calls import Call, GroundingDeadline, complete
 from kei_exp.kie.extract.contexts import GROUPING_VERSION, Context, assemble_document, partition, sharing
 from kei_exp.kie.extract.models import Router
 from kei_exp.kie.extract.method import ArticleOptions, stop_requested
@@ -488,6 +488,10 @@ def ground_records(slices: Sequence[tuple[Sequence[Passage], dict]], schema: Sch
                 for path, value in leaves(fields, include_booleans=True)
                 if isinstance(value, bool) and ("records", number, *path) not in (skipped_paths | resume)
             ]
+            if bool_claims and any(issue.code == "deadline_partial" for issue in issues):
+                result.issues.extend(Issue("deadline_partial", "Verification not admitted", number, path)
+                                     for path, _ in bool_claims)
+                break
             if bool_claims:
                 b_links, b_calls, b_issues = _ground_boolean_claims(
                     source, bool_claims, fields, schema, chat, record=number, counter=counter,
@@ -698,6 +702,9 @@ def _ground_boolean_claims(
                     chat, stage="grounding", record=record, system=instruction, user=user,
                     schema=reply_schema, counter=counter, max_tokens=budget,
                 )
+            except GroundingDeadline:
+                issues.extend(Issue("deadline_partial", "Verification not admitted", record, path) for path in batch)
+                continue
             except NeedsCall:
                 waiting = True
                 continue
@@ -730,6 +737,10 @@ def _ground_boolean_claims(
         if not work_units:
             if waiting:
                 raise NeedsCall()
+            if any(issue.code == "deadline_partial" for issue in issues):
+                issues.extend(Issue("deadline_partial", "Verification incomplete", record, path)
+                              for path, remaining in remaining_units.items() if remaining and path not in supported)
+                break
             _enqueue_for_next_units()
     if waiting:
         raise NeedsCall()

@@ -6,7 +6,7 @@ import { useDurableApi, type DurableResultsFlushHandle } from '../../studio/src/
 import { createDurableReader, useKeyedController, type DurableReader } from '../../studio/src/durableReader'
 import { DurableResults } from '../../studio/src/DurableResults'
 import type { CurrentResultSchema } from '../../studio/src/resultSchema'
-import { jobStatus, type DesktopJobSummary } from './session.ts'
+import { jobStatus, sourceFailureHelp, type DesktopJobSummary } from './session.ts'
 
 export type ReviewFlushHandle = DurableResultsFlushHandle
 
@@ -48,6 +48,7 @@ type Props = Pick<ResultsProps,
   | 'onOpenSavedCorrection' | 'onDisplayedCut' | 'onRegisterFlush'
 > & {
   job: DesktopJobSummary
+  currentIncompletePages?: readonly number[]
   projectId?: string
   /** Shared keyed reader lifted by Inspector; created internally when omitted (e.g. standalone tests). */
   reader?: DurableReader | null
@@ -80,6 +81,7 @@ export default function Review({
   cutNonce,
   parsedDocument = null,
   documentRevisionId,
+  currentIncompletePages,
   currentSchema = null,
   visible = true,
   refreshKey = 0,
@@ -127,6 +129,7 @@ export default function Review({
           {...results}
           key={cutKey}
           attempt={attempt}
+          failureHelp={sourceFailureHelp(job, documentRevisionId, currentIncompletePages)}
           reader={effectiveReader}
           initialCut={initialCut}
           drafts={effectiveDrafts}

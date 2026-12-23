@@ -620,34 +620,15 @@ test('Workspace.drain during verifyWeights cancels cleanly without save_failed',
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }))
 
   const modelsRoot = join(dir, 'models')
-  mkdirSync(modelsRoot)
-  const spec = JSON.stringify({
-    format: 'free-cuda-1',
-    target: process.platform === 'win32' ? 'win-amd64-cpython-313' : 'linux-x86_64-cpython-313',
-    tree: '1'.repeat(64),
-    lock: '2'.repeat(64),
-    sha256: '3'.repeat(64),
-    size: 100,
-    expanded: 200,
-    revision: 'a'.repeat(40),
-    repo: 'free/cuda-runtime',
-    name: 'cuda.zip',
-  })
-  const cudaSite = join(modelsRoot, 'a'.repeat(40), 'free--cuda-runtime', '1'.repeat(64))
-  mkdirSync(cudaSite, { recursive: true })
-
-  const enteredVerify = Promise.withResolvers<void>()
-  const prep = new Preparation(
-    modelsRoot,
-    undefined,
-    spec,
-    async () => {},
-    (_folder, _spec, signal) =>
-      new Promise<boolean>((_resolve, reject) => {
-        enteredVerify.resolve()
-        signal.addEventListener('abort', () => reject(Error('aborted')), { once: true })
-      }),
-  )
+  // Layout verification is available on every host. Supply the complete file list and
+  // size the first file so verification reaches its asynchronous open before drain.
+  const { repo, revision, files } = models.layout
+  const folder = join(modelsRoot, revision, repo.replace('/', '--'))
+  mkdirSync(folder, { recursive: true })
+  for (const file of files) writeFileSync(join(folder, file.name), '')
+  truncateSync(join(folder, files[0].name), files[0].size)
+  const prep = new Preparation(modelsRoot)
+  const verify = t.mock.method(prep, 'verify')
 
   const prof = join(dir, 'prof')
   mkdirSync(prof)
@@ -666,9 +647,14 @@ test('Workspace.drain during verifyWeights cancels cleanly without save_failed',
     return ws.call.bind(ws)
   })
 
-  const verifyPromise = v.call('verifyWeights', { kind: 'cuda' })
-  await enteredVerify.promise
-  assert.equal(await v.call('drain', {}), null)
-  assert.deepEqual(await verifyPromise, { kind: 'cuda', valid: false })
-  v.close()
+  try {
+    const verifyPromise = v.call('verifyWeights', { kind: 'layout' })
+    assert.equal(await v.call('drain', {}), null)
+    assert.deepEqual(await verifyPromise, { kind: 'layout', valid: false })
+    // A corrupt snapshot alone would also return valid: false. Require actual cancellation.
+    assert.equal(verify.mock.callCount(), 1)
+    await assert.rejects(verify.mock.calls[0].result!, { message: 'cancelled' })
+  } finally {
+    v.close()
+  }
 })

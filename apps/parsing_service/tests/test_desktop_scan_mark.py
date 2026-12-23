@@ -4,6 +4,7 @@ import hashlib
 from io import BytesIO
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,8 @@ def download(desktop, monkeypatch, tmp_path):
     folder.mkdir()
     monkeypatch.setenv("FREE_TESSERACT_DIR", str(folder))
     monkeypatch.setattr(desktop_tesseract, "_installations", lambda: [])
+    # This synthetic wheel targets a supported Desktop CPU even when pytest runs on Linux ARM.
+    monkeypatch.setattr(platform, "machine", lambda: "arm64" if sys.platform == "darwin" else "x86_64")
     archive = BytesIO()
     with zipfile.ZipFile(archive, "w") as data:
         data.writestr("tesserocr/__init__.py", b"# verified")
@@ -169,7 +172,7 @@ def test_a_private_copy_changed_after_unpacking_never_runs(download, change):
 def test_copies_left_by_killed_readers_are_swept_but_not_live_or_young_ones(download, tmp_path):
     temp = Path(tempfile.gettempdir())
     parent = temp / desktop_tesseract._PARENT
-    parent.mkdir(exist_ok=True)
+    parent.mkdir(mode=0o700, exist_ok=True)
     old = time.time() - 2 * desktop_tesseract._ABANDONED
 
     def copy(name, *, owner=desktop_tesseract._OWNER_MAGIC, age=old, root=parent):
@@ -347,10 +350,13 @@ def test_desktop_system_reader_places_words_like_studio_on_a_real_scan(desktop, 
     assert "value_boxes_pt" not in partial
 
 
-def test_managed_tesseract_rejects_unsupported_cpu_architecture(desktop, tmp_path, monkeypatch):
-    import platform
-
-    folder = tmp_path / "tesseract"
-    folder.mkdir()
-    monkeypatch.setattr(platform, "machine", lambda: "riscv64")
-    assert desktop_tesseract._managed(folder) is None
+@managed_python
+@pytest.mark.parametrize("machine", ["riscv64", "x86_64" if sys.platform == "darwin" else "aarch64"])
+def test_managed_tesseract_rejects_unsupported_cpu_architecture(download, monkeypatch, machine):
+    with monkeypatch.context() as unsupported:
+        unsupported.setattr(platform, "machine", lambda: machine)
+        assert not scan_mark.available(desktop=True)
+        assert scan_mark.read(crops(1)[0], desktop=True) is None
+        assert not download.verified and not download.unpacked and not download.started
+    # The same files pass on the wheel's target CPU.
+    assert scan_mark.available(desktop=True)

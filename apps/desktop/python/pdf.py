@@ -117,6 +117,9 @@ OCR_FILES = (
 )
 
 SURYA_OCR = "surya"
+# Desktop Surya v3 stops repeated prose in full-page generation. Version the
+# local transformers path independently of the Parsing Service's vLLM client.
+DESKTOP_SURYA_TEXT_RULES = 3
 SURYA_REPO = MODELS[SURYA_OCR].repo
 SURYA_DPI = round(72 * MODELS[SURYA_OCR].scale)
 SURYA_MAX_NEW_TOKENS = MODELS[SURYA_OCR].max_new_tokens or 16384
@@ -954,6 +957,23 @@ def _recognize_plans(device, pdf, book, plans, path, dpi=DPI):
     return Transcription({}, records), plans
 
 
+def _stop_repeated_prose(processor, prompt_length):
+    """Surya can describe a picture in a loop instead of emitting the requested HTML."""
+    saw_markup = False
+
+    def stop(input_ids, scores, **kwargs):
+        nonlocal saw_markup
+        # One crop per generation. Never interrupt structured output (e.g. repeated table cells).
+        if saw_markup or (input_ids.shape[1] - prompt_length) % 128:
+            return False
+        raw = processor.batch_decode(input_ids[:, prompt_length:], skip_special_tokens=True)[0]
+        saw_markup = "<" in raw
+        # The normal repeat check rejects this reply and runs the existing recovery path.
+        return not saw_markup and _has_repeat_loop(raw)
+
+    return stop
+
+
 def _surya_generate_fn(processor, model, device, dtype):
     def _generate(image, prompt_text, max_new_tokens, *, temperature=None, top_p=None):
         scaled = _scale_to_fit(image)
@@ -968,6 +988,8 @@ def _surya_generate_fn(processor, model, device, dtype):
             ids = batch.input_ids if hasattr(batch, "input_ids") else batch["input_ids"]
             count = int(ids.shape[1])
             gen_kwargs = {"max_new_tokens": max_new_tokens}
+            if prompt_text == HIGH_ACCURACY_BBOX_PROMPT:
+                gen_kwargs["stopping_criteria"] = [_stop_repeated_prose(processor, count)]
             if temperature is not None and temperature > 0:
                 gen_kwargs["do_sample"] = True
                 gen_kwargs["temperature"] = temperature
@@ -1180,11 +1202,21 @@ def _surya_transcribe_crop(
     return active_plan, record
 
 
+def _surya_processor(path):
+    from transformers import AutoProcessor, TokenizersBackend
+
+    processor = AutoProcessor.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    # Surya uses the Qwen architecture with its own character tokenizer. Transformers 5.23 selects
+    # Qwen's byte-level tokenizer by architecture, changing even spaces and newlines in the prompt.
+    processor.tokenizer = TokenizersBackend.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    return processor
+
+
 def _recognize_surya(device, pdf, native, regions, path, dpi=SURYA_DPI):
-    from transformers import AutoModelForImageTextToText, AutoProcessor
+    from transformers import AutoModelForImageTextToText
 
     dtype = accelerator_device.select_dtype(device, torch)
-    processor = AutoProcessor.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    processor = _surya_processor(path)
     model = AutoModelForImageTextToText.from_pretrained(
         path, local_files_only=True, trust_remote_code=False, dtype=dtype, use_safetensors=True).to(device).eval()
     converter = html_export.converter()
@@ -1225,10 +1257,10 @@ def _recognize_surya(device, pdf, native, regions, path, dpi=SURYA_DPI):
 
 
 def _recognize_surya_plans(device, pdf, book, plans, path, dpi=SURYA_DPI):
-    from transformers import AutoModelForImageTextToText, AutoProcessor
+    from transformers import AutoModelForImageTextToText
 
     dtype = accelerator_device.select_dtype(device, torch)
-    processor = AutoProcessor.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    processor = _surya_processor(path)
     model = AutoModelForImageTextToText.from_pretrained(
         path, local_files_only=True, trust_remote_code=False, dtype=dtype, use_safetensors=True).to(device).eval()
     converter = html_export.converter()
@@ -1300,6 +1332,11 @@ def _publish_result(
     )
     if table_revision is not None:
         manifest.recipe["table_revision"] = table_revision
+    if execution.model == SURYA_OCR:
+        if execution.transcriber == "hybrid":
+            manifest.recipe["text_rules"][SURYA_OCR] = DESKTOP_SURYA_TEXT_RULES
+        else:
+            manifest.recipe["text_rules"] = DESKTOP_SURYA_TEXT_RULES
     manifest.recipe["versions"].update(transformers=version("transformers"), torch=version("torch"))
     manifest.fingerprint = fingerprint(manifest.recipe)
     manifest.effective.update(summary)

@@ -501,7 +501,7 @@ const sameValue=(a:Value,b:Value)=>a.selectionId===b.selectionId&&JSON.stringify
 /** Durable live review in the results rail: the latest saved values while the run
  * goes on, each record as it is read, and the researcher's decisions on them. An edit is guidance for the model's
  * later calls. Pause, Resume and Stop are the workspace's run button's (App). */
-export function DurableResults({attempt,reader,connectionShown=false,initialCut=null,drafts,document:currentDocument,documentRevisionId,currentSchema,onSchema,controlled=true,sourceDocumentName,onEvidence,readOnly=false,locked=false,onRegisterFlush,onOpenSavedCorrection,selection,menuItems,onPinnedDocument,onReviewProgress,onReviewFinalized,railOpen=true,historySlot,headerSlot,historyShown=false,onShowResults,onShowHistory,onOpenLatest=null,onValueHistory,onCompare,projectContextId,extractionSchemaId,nextReview=null,proposed=null,onDisplayedCut}:{attempt:ExtractionAttempt|null;
+export function DurableResults({attempt,reader,connectionShown=false,initialCut=null,drafts,document:currentDocument,documentRevisionId,currentSchema,onSchema,controlled=true,sourceDocumentName,onEvidence,readOnly=false,locked=false,onRegisterFlush,onOpenSavedCorrection,selection,menuItems,failureHelp,onPinnedDocument,onReviewProgress,onReviewFinalized,railOpen=true,historySlot,headerSlot,historyShown=false,onShowResults,onShowHistory,onOpenLatest=null,onValueHistory,onCompare,projectContextId,extractionSchemaId,nextReview=null,proposed=null,onDisplayedCut}:{attempt:ExtractionAttempt|null;
   /** The workspace's reader of `attempt`: its state and latest results; null until the workspace has made it. */
   reader:DurableReader|null;
   /** The rail's banner already reports this reader's connection. */
@@ -522,6 +522,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
   onOpenSavedCorrection?:(correction:SavedCorrectionLink)=>void;
   /** The workspace's channel: requests to select a value come in; this view's marks and one-by-one's dimming go out. */
   selection:SelectionChannel;menuItems?:readonly MenuItem[];
+  failureHelp?:{code:string;summary:string;detail:string}
   onPinnedDocument?:(id:string,source:PinnedExtractionSource|null)=>void;
   onReviewProgress?:(progress:DurableReviewProgress|null)=>void;
   onReviewFinalized?:()=>void;
@@ -1376,6 +1377,8 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
     &&(headAssessment??0)===(page.assessmentVersion??0)
   // An earlier cut names itself in the status line: the run's word and details stay the latest state's.
   const status=statusLine(state,model,article,reviewed==='reviewed')
+  const help=state.status==='FAILED'&&failureHelp?.code===state.failure?.code?failureHelp:undefined
+  if(help)status.failure=help.summary
   // The header says only that a completed run is completed: its list shows the records. The chat keeps the whole line.
   if(status.mark==='completed'&&(article||model.records.some(record=>record.state==='finished')))status.rest=''
   if(page.snapshotVersion<headSnapshot)status.rest=[status.rest,`· Results ${page.snapshotVersion} of ${headSnapshot}`].filter(Boolean).join(' ')
@@ -1575,7 +1578,7 @@ export function DurableResults({attempt,reader,connectionShown=false,initialCut=
           {attempt.createdAt&&<><dt>Started</dt><dd>{savedAt(attempt.createdAt)}</dd></>}
           {quiet&&<><dt>Template</dt><dd>{resultSchemaLabel(quiet)}</dd></>}
           <dt>Inputs</dt><dd>version {state.selection.ordinal}{state.selection.ordinal>1?'; earlier values keep the inputs they were read with':''}</dd>
-          {state.failure&&<><dt>Failure</dt><dd>{state.failure.code}</dd></>}
+          {state.failure&&<><dt>Failure</dt><dd>{help&&<p className="m-0">{help.detail}</p>}{state.failure.code}</dd></>}
         </dl>
         {onShowHistory&&<button type="button" className={linkClass} onClick={onShowHistory}>History of this extraction</button>}
       </div>}

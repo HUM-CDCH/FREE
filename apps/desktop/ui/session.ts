@@ -104,7 +104,7 @@ const errors: Record<string, string> = {
   source_changed: 'The local copy changed. Check the original PDF.',
   interrupted: 'Reading was interrupted. Open the project to retry.',
   source_missing: 'The saved source is missing. Check the local archive.',
-  source_incomplete: 'Some pages are incomplete. Check the listed pages and try reading with OCR.',
+  source_incomplete: incompleteSourceHelp([]).summary,
   cancelled: 'Cancelled.',
   connection_missing: 'Choose a connection before sending.',
   invalid_connection: 'Check the base URL, model ID and API key.',
@@ -199,6 +199,33 @@ export function errorCodeOf(error: unknown): string {
 export function explain(reason: unknown): string {
   const code = errorCodeOf(reason)
   return Object.hasOwn(errors, code) ? errors[code]! : 'Check the inputs and try again.'
+}
+
+export function sourceFailureHelp(
+  job: DesktopJobSummary | undefined,
+  currentRevisionId?: string,
+  currentIncompletePages?: readonly number[],
+) {
+  if (job?.state !== 'failed' || job.error !== 'source_incomplete') return undefined
+  const historical = currentRevisionId && currentRevisionId !== job.inputs.sourceRevisionId
+  return incompleteSourceHelp(job.inputs.incompletePages, historical ? { incompletePages: currentIncompletePages } : undefined)
+}
+
+export function incompleteSourceHelp(pages: readonly number[], newer?: { incompletePages?: readonly number[] }) {
+  const affected = pages.length === 1 ? `page ${pages[0]}` : `pages ${pages.join(', ')}`
+  const scope = !pages.length ? 'this PDF' : pages.length > 10 ? `${pages.length} pages` : affected
+  let steps = 'In the project, choose Reprocess from the PDF menu, enable Local OCR, then start a new extraction.'
+  if (newer) {
+    if (!newer.incompletePages) steps = 'Check the current PDF revision in the project before starting a new extraction.'
+    else if (!newer.incompletePages.length) steps = 'Start a new extraction using the current PDF revision.'
+    else steps = `The current PDF revision also has unread pages. ${steps}`
+  }
+  return {
+    code: 'source_incomplete',
+    summary: `${newer ? 'This extraction used an earlier PDF revision. ' : ''}FREE could not fully read ${scope}. ${steps}`,
+    detail: (pages.length > 10 ? `Check ${affected}. ` : '')
+      + 'Retry and Resume use the same incomplete PDF revision. Your saved values and review decisions are kept.',
+  }
 }
 
 /** IPC rejects with code strings. Preserve human-readable validation errors from local UI code. */

@@ -265,6 +265,12 @@ test('models.surya manifest and OCR model helpers are valid', () => {
   assert.equal(models.surya.repo, 'datalab-to/surya-ocr-2')
   assert.match(models.surya.revision, /^[a-f0-9]{40}$/)
   assert.equal(models.surya.files.length, 9)
+  // Checked against the raw JSON at this revision. A single mistyped hex digit still passes the format check.
+  assert.equal(models.surya.revision, 'a4f629809eec889a2c4fa23e197e85b6027e4d96')
+  assert.equal(models.surya.files.find(file => file.name === 'generation_config.json')?.sha256,
+    'fcd6cd2c517d0216bac9fad71663bd5cfadc6234afbd7f52cc481299814e8f79')
+  assert.equal(models.surya.files.find(file => file.name === 'preprocessor_config.json')?.sha256,
+    '957eb01d1ea45341a92d543daec95857a7cbeff5803834bc0603b27ba7b41b3f')
   for (const file of models.surya.files) {
     assert.ok(Number.isSafeInteger(file.size) && file.size > 0)
     assert.match(file.sha256, /^[a-f0-9]{64}$/)
@@ -468,6 +474,9 @@ test('Preparation.verify detects missing/corrupt snapshots and CUDA verification
     // Fail-closed when no verifyCuda callback is wired.
     const noVerifier = new Preparation(dir, async () => {}, descriptor, async () => {})
     assert.deepEqual(await noVerifier.verify('cuda'), { kind: 'cuda', valid: false })
+  } else {
+    assert.equal(p.cuda, null)
+    assert.throws(() => p.verify('cuda'), /invalid_request/)
   }
 })
 

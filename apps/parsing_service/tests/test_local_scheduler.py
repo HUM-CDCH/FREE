@@ -209,6 +209,90 @@ def test_local_call_scheduler_bounds_concurrency_per_role_propagates_context_and
     assert out["F0"] == {"ok": "F0"} and out["R2"] == {"ok": "R2"}
 
 
+def test_captured_calls_fill_freed_slots_before_the_extraction_is_planned_again():
+    rounds, lock, active, peak = [], threading.Lock(), [0], [0]
+
+    class Chat:
+        model = "fake/model"
+
+        def complete(self, *, system: str, user: str, schema: dict | None, max_tokens: int | None = None) -> Reply:
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            time.sleep(0.01)
+            with lock:
+                active[0] -= 1
+            return Reply(text=json.dumps({"ok": user}), input_tokens=10, output_tokens=5, finish="stop", seconds=0.01)
+
+    scheduler = LocalCallScheduler(chunks=2)
+    router = Router(fields=Chat(), reasoning=Chat(), scheduler=scheduler)
+
+    def workflow():
+        rounds.append(1)
+        results = []
+        for idx in range(12):
+            try:
+                results.append(calls.complete(router, stage="record", record=0, system="S", user=f"F{idx}",
+                                              schema={"type": "object"}, max_tokens=128)[0])
+            except NeedsCall:
+                pass
+        if len(results) < 12:
+            raise NeedsCall()
+        return results
+
+    assert scheduler.run(workflow) == [{"ok": f"F{idx}"} for idx in range(12)]
+    # The first plan, one once the queue is empty, one for the call then still running: never one per reply.
+    assert peak == [2] and len(rounds) <= 3
+
+
+def test_a_settled_stage_is_reused_with_its_calls_counted_and_a_refused_one_is_run_again():
+    chat = CountingChat(lambda _system, user, _schema: {"ok": user})
+    scheduler = LocalCallScheduler(chunks=1)
+    router = Router(fields=chat, reasoning=chat, scheduler=scheduler)
+    ran, replayed = [], []
+
+    def ask(user):
+        return calls.complete(router, stage="record", record=0, system="S", user=user, schema={"type": "object"},
+                              max_tokens=128)[0]
+
+    def workflow():
+        def twice():
+            ran.append(len(chat.calls))
+            return [ask("same"), ask("same")]  # one request asked twice: two calls, told apart by their ordinal
+        first = scheduler.settled("twice", twice)
+        third = ask("same")
+        replayed.append((scheduler._replayed_in_pass, sorted(scheduler._ordinals.values())))
+        return first, third, ask("last")
+
+    assert scheduler.run(workflow) == ([{"ok": "same"}] * 2, {"ok": "same"}, {"ok": "last"})
+    assert len(chat.calls) == 4  # the third equal request is its own call, never one of the settled two
+    assert ran == [0, 1, 2]  # run until both calls had replied, then taken back in each later round
+    assert replayed == [(3, [3]), (3, [3])]
+
+    scheduler._admission_disabled = True  # a cooperative stop: the stage's call is refused, not made
+    assert scheduler.settled("refused", lambda: ask("never sent")) is None
+    assert not scheduler._settled and not scheduler.has_cached_results
+
+
+def test_a_scheduler_never_reuses_another_runs_grounding_or_proofs():
+    doc = _evidence(_passage("p1_s0", "Site: Hill", page=1, index=0))
+    req = run.ExtractRequest.model_validate({
+        "schema": {"recordDescription": "Find record", "recordScope": "document",
+                   "schemaNodes": [{"id": "site", "name": "site", "type": "string"}]},
+        "options": {"strategy": "article", "article": {"grounding": "quoted"}},
+    })
+    counter = WordCounter()
+    scheduler = LocalCallScheduler(chunks=2)
+    for model, label in (("A", "E1"), ("B", "NONE")):
+        chat = CountingChat(lambda system, *_: {"C1": {"label": label, "quote": "Hill", "attribution": True}}
+                            if "Ground every claim" in system else {"site": "Hill"})
+        chat.model = model
+        result = run.dispatch(None, doc, req, Router(chat, chat, scheduler=scheduler),
+                              counter={"fields": counter, "reasoning": counter}, chunks=2)
+        assert len(chat.calls) == len(result["calls"]) == 2
+        assert bool(result["evidence"]) == bool(result["quoted_support"]) == (model == "A")
+
+
 def test_require_object_forwarded_only_to_scheduler_not_capture_planner():
     # Scheduler rejects non-object JSON when require_object=True
     scheduler = LocalCallScheduler(chunks=2)
@@ -639,6 +723,49 @@ def test_infer_pilot_thread_safety_dedup_and_telemetry(tmp_path, monkeypatch):
     assert info["schema_canonical_sha256"] == info["schema_sha256"]
     assert "llm_call_seconds_sum" in info
     assert info["concurrency"] == 2
+
+
+@pytest.mark.parametrize("last_supported", [True, False])
+def test_a_verification_call_never_made_does_not_drop_the_replies_after_it(last_supported):
+    """The largest requests run first, so at the deadline the first claims in reading order can be the ones not asked."""
+    names = [f"field{i}" for i in range(9)]  # quoted grounding asks four claims a call: 0-3, 4-7 and 8
+    values = {name: f"short{i}" if i < 4 else " ".join(f"long{i}w{n}" for n in range(40)) for i, name in enumerate(names)}
+    doc = _evidence(_passage("p1_s0", "\n".join(f"{name}: {value}" for name, value in values.items()), page=1, index=0))
+    req = run.ExtractRequest.model_validate({
+        "schema": {"recordDescription": "Find record", "recordScope": "document",
+                   "schemaNodes": [{"id": name, "name": name, "type": "string"} for name in names]},
+        "options": {"strategy": "article", "article": {"grounding": "quoted"}},
+    })
+    asked, stopped = [], threading.Event()
+
+    def reply(system, _user, spec):
+        if "Ground every claim" not in system:
+            return values
+        claims = list(spec["properties"])
+        asked.append(claims)
+        stopped.set()
+        if not last_supported and claims == ["C9"]:
+            return {"C9": {"label": "NONE", "attribution": False, "quote": ""}}
+        return {claim: {"label": "E1", "quote": values[names[int(claim[1:]) - 1]], "attribution": True} for claim in claims}
+
+    counter = WordCounter()
+    result = run.dispatch(None, doc, req, CountingChat(reply), counter={"fields": counter, "reasoning": counter}, chunks=2,
+                          should_stop=stopped.is_set)
+
+    assert sorted(asked) == [["C5", "C6", "C7", "C8"], ["C9"]]
+    assert result["records"] == [values]
+    expected = names[4:] if last_supported else names[4:8]
+    assert sorted(link["path"][2] for link in result["evidence"]) == expected
+    assert sorted(proof["path"][2] for proof in result["quoted_support"]) == expected
+    assert [call["stage"] for call in result["calls"]] == ["record", "grounding", "grounding"]
+    for side in ("input", "output"):
+        assert result["tokens"][side] == sum(call[f"{side}_tokens"] for call in result["calls"])
+    assert result["grounding"]["supported"] == len(expected)
+    assert result["grounding"]["unsupported"] == int(not last_supported)
+    assert result["grounding"]["not_completed"] == 4
+    assert result["grounding"]["reasons"] == {"deadline_partial": 4}
+    assert [issue["code"] for issue in result["issues"]] == ["deadline_partial"]
+    assert result["completion"]["processing"] is False
 
 
 def test_local_scheduler_admitted_grounding_workers_complete_despite_sibling_should_stop():

@@ -29,16 +29,29 @@ from kei_exp.transcription.types import (
     html_to_text,
 )
 
+# While a retry remains, close a generation whose last LOOP_SPAN characters repeat one period. The period is the
+# longest one Surya's own loop test looks for, so its client retries such an output. A legitimate table can have
+# many identical blank rows before its total. Leave the last attempt its full budget to reach that total.
+LOOP_SPAN, LOOP_PERIOD, LOOP_CHECK_EVERY = 5000, 250, 400
+MAX_RETRIES = 3
+
+
+def _ends_in_loop(text: str) -> bool:
+    tail = text[-LOOP_SPAN:]
+    return len(tail) == LOOP_SPAN and any(tail[n:] == tail[:-n] for n in range(1, LOOP_PERIOD + 1))
+
 
 class _CompletionClient:
     """Surya's chat client for one request at a time: the completion streamed to `on_token` piece by piece when a
     sink is given, and the last attempt's prompt usage and finish reason kept here, before Surya reduces the
-    response to its text and token count."""
+    response to its text and token count. `stop_loops` closes a generation that only repeats itself."""
 
-    def __init__(self, client, on_token: Callable[[str], None] | None = None, *, watch_artwork: bool = False) -> None:
+    def __init__(self, client, on_token: Callable[[str], None] | None = None, *, watch_artwork: bool = False,
+                 stop_loops: bool = False) -> None:
         self.client = client
         self.on_token = on_token
         self.watch_artwork = watch_artwork
+        self.stop_loops = stop_loops
         self.figure_loop = False
         self.input_tokens: int | None = None
         self.finish_reason: str | None = None
@@ -47,12 +60,13 @@ class _CompletionClient:
     def create(self, **kwargs):
         self.input_tokens = self.finish_reason = None
         self.figure_loop = False
-        if self.on_token is None and not self.watch_artwork:
+        if self.on_token is None and not self.watch_artwork and not self.stop_loops:
             response = self.client.chat.completions.create(**kwargs)
         else:
             with self.client.chat.completions.create(**kwargs, stream=True,
                                                      stream_options={"include_usage": True}) as stream:
-                response = _collect_completion(stream, self.on_token, watch_artwork=self.watch_artwork)
+                response = _collect_completion(stream, self.on_token, watch_artwork=self.watch_artwork,
+                                               stop_loops=self.stop_loops)
                 self.figure_loop = response.figure_loop
         self.finish_reason = response.choices[0].finish_reason
         count = getattr(response.usage, "prompt_tokens", None)
@@ -60,15 +74,20 @@ class _CompletionClient:
         return response
 
 
-def _collect_completion(stream, on_token: Callable[[str], None] | None, *, watch_artwork: bool = False):
+def _collect_completion(stream, on_token: Callable[[str], None] | None, *, watch_artwork: bool = False,
+                        stop_loops: bool = False):
     """A streamed chat completion, collected into what Surya's `_generate_one` reads from a whole one: the joined
     text as `choices[0].message.content`, that choice's logprobs and finish reason, and the usage the server
     sends last (`None` when it does not, as for a whole completion). A stream that ends without a finish reason
-    the server could name is broken and raises; Surya's client makes that an error result and retries."""
+    the server could name is broken and raises; Surya's client makes that an error result and retries.
+
+    A loop closed early reports the finish reason of the token cap it was heading for. The server's usage never
+    arrives, so its output tokens are counted from the logprobs (one each) or, without them, from the pieces, and its
+    prompt tokens stay unknown."""
     pieces: list[str] = []
     logprobs: list = []
     usage = finish_reason = None
-    figure_loop, checked, length = False, 0, 0
+    figure_loop, stopped_loop, checked, loop_checked, length = False, False, 0, 0, 0
     for chunk in stream:
         usage = chunk.usage or usage
         for choice in chunk.choices:  # the usage chunk has none
@@ -81,27 +100,33 @@ def _collect_completion(stream, on_token: Callable[[str], None] | None, *, watch
             if choice.logprobs and choice.logprobs.content:
                 logprobs.extend(choice.logprobs.content)
             finish_reason = choice.finish_reason or finish_reason
+        if stop_loops and finish_reason is None and length >= LOOP_SPAN and length - loop_checked >= LOOP_CHECK_EVERY:
+            loop_checked = length
+            stopped_loop = _ends_in_loop("".join(pieces))
         if watch_artwork and length >= 512 and length - checked >= 128:
             from surya.inference.parsers import parse_full_page_html
             from surya.inference.util import detect_repeat_token
 
             raw = "".join(pieces).strip()
-            if not raw.endswith("</div>"):
-                continue  # wait for the whole block; an unfinished following text/table must not be discarded
-            checked = length
-            blocks = parse_full_page_html(raw)
-            # Only the observed empty, identical full-frame figure loop. Repeated prose, table rows and
-            # different picture boxes keep Surya's existing retries and layout recovery.
-            if len(blocks) > 1 and not html_to_text(raw).strip() and all(
-                block.label in {"Figure", "Image", "Picture", "Diagram"}
-                and block.bbox == (0, 0, 1000, 1000)
-                and (block.label, block.html) == (blocks[0].label, blocks[0].html) for block in blocks
-            ) and detect_repeat_token(raw):
-                figure_loop = True
-                break  # the caller's context manager closes the stream before any recovery starts
+            if raw.endswith("</div>"):  # else wait: an unfinished following text/table must not be discarded
+                checked = length
+                blocks = parse_full_page_html(raw)
+                # Only the observed empty, identical full-frame figure loop. Repeated prose, table rows and
+                # different picture boxes keep Surya's existing retries and layout recovery.
+                figure_loop = len(blocks) > 1 and not html_to_text(raw).strip() and all(
+                    block.label in {"Figure", "Image", "Picture", "Diagram"}
+                    and block.bbox == (0, 0, 1000, 1000)
+                    and (block.label, block.html) == (blocks[0].label, blocks[0].html) for block in blocks
+                ) and detect_repeat_token(raw)
+        if figure_loop or stopped_loop:
+            break  # the caller's context manager closes the stream before any retry or recovery starts
+    stopped_loop = stopped_loop and not figure_loop
+    if stopped_loop:
+        finish_reason = "length"
+        usage = SimpleNamespace(prompt_tokens=None, completion_tokens=len(logprobs) or len(pieces))
     if not figure_loop and finish_reason not in STOP_REASONS:
         raise RuntimeError(f"Surya stream ended without a finish reason: {finish_reason!r}")
-    return SimpleNamespace(usage=usage, figure_loop=figure_loop, choices=[SimpleNamespace(
+    return SimpleNamespace(usage=usage, figure_loop=figure_loop, stopped_loop=stopped_loop, choices=[SimpleNamespace(
         message=SimpleNamespace(content="".join(pieces)),
         logprobs=SimpleNamespace(content=logprobs) if logprobs else None, finish_reason=finish_reason)])
 
@@ -143,7 +168,7 @@ class _InferenceManager:
             return []
         handle = self.backend.start()
         parallel = self.backend._client_parallel()
-        # ponytail: only full-page requests stream; a rebuilt page's blocks arrive with the result
+        # The loop check streams all prompt types. Only full-page requests publish live page events.
         pages = [(self.ordinal_map[item.metadata["page_idx"]] if self.ordinal_map is not None
                   else self.offset + item.metadata["page_idx"] + 1)
                  if item.prompt_type == PROMPT_TYPE_HIGH_ACCURACY_BBOX else None for item in batch]
@@ -157,7 +182,8 @@ class _InferenceManager:
                 return None
             on_token = (lambda text: emit({"type": "token", "page": page, "text": text})) if emit else None
             client = _CompletionClient(self.backend._client, on_token,
-                                       watch_artwork=page is not None and page <= self.artwork_count)
+                                       watch_artwork=page is not None and page <= self.artwork_count,
+                                       stop_loops=retries < MAX_RETRIES)
             if emit:
                 emit({"type": "page_start", "page": page})  # a retry starts the page's text over
             started = monotonic()
@@ -192,7 +218,7 @@ class _InferenceManager:
                                 client.finish_reason == "length" or detect_repeat_token(raw)
                                 or (len(raw) > 50 and detect_repeat_token(raw, cut_from_end=50))):
                             failed_text.add(index)
-                        if not client.figure_loop and _should_retry(result, retries, 3):
+                        if not client.figure_loop and _should_retry(result, retries, MAX_RETRIES):
                             waiting.appendleft((index, retries + 1, result.error))  # takes the slot it leaves
                             continue
                         if self.emit and pages[index] is not None:
@@ -205,7 +231,8 @@ class _InferenceManager:
                             error=result.error or client.figure_loop,
                             mean_token_prob=result.mean_token_prob, logprobs=result.logprobs,
                             metadata={**batch[index].metadata, "input_tokens": client.input_tokens,
-                                      "artwork_context": client.figure_loop, "failed_text": index in failed_text},
+                                      "artwork_context": client.figure_loop, "failed_text": index in failed_text,
+                                      "finish_reason": client.finish_reason},
                         )
             except BaseException:
                 stopping.set()  # leaving the pool then waits for the requests already sent
@@ -226,7 +253,7 @@ class Kept(NamedTuple):
     """The output Surya kept for one page."""
     tokens: int
     input_tokens: int | None
-    capped: str | None  # the request of that output that used up its max_tokens, so content is missing
+    capped: str | None  # the request of that output that used up its max_tokens or looped, so content is missing
 
 
 class KeptOutputs:
@@ -279,7 +306,10 @@ class KeptOutputs:
         for position, (item, output) in enumerate(zip(batch, outputs)):
             input_tokens = output.metadata.get("input_tokens")
             capped = None
-            if item.max_tokens is not None and output.token_count >= item.max_tokens:
+            name = "full page" if item.prompt_type == PROMPT_TYPE_HIGH_ACCURACY_BBOX else item.prompt_type
+            if _ends_in_loop(output.raw):  # even the final attempt with its full budget kept repeating
+                capped = f"{name} request's repetition loop"
+            elif item.max_tokens is not None and output.token_count >= item.max_tokens:
                 if item.prompt_type == PROMPT_TYPE_HIGH_ACCURACY_BBOX:
                     capped = f"full page request's {item.max_tokens}-token cap"
                 elif item.prompt_type == PROMPT_TYPE_LAYOUT:
@@ -288,6 +318,9 @@ class KeptOutputs:
                     capped = f"{item.prompt_type} request's {item.max_tokens}-token ceiling"
                 else:
                     capped = f"{item.prompt_type} request's {item.max_tokens}-token estimate"
+            elif output.metadata.get("finish_reason") == "length":
+                # The finish reason and usage arrive separately. The stream can end before usage arrives.
+                capped = f"{name} request's reported length limit"
             if item.prompt_type == PROMPT_TYPE_LAYOUT:
                 page = self.subset[position]
             elif item.prompt_type == PROMPT_TYPE_BLOCK:
@@ -319,9 +352,8 @@ def settings_for(url: str, max_new_tokens: int, params: dict) -> dict:
     """What `configure` assigns to Surya's process-global settings for one record and server. Two conversions in one
     worker share these, so every Surya record must produce the same values (tests/test_lanes.py)."""
     return {"SURYA_INFERENCE_BACKEND": "vllm", "SURYA_INFERENCE_URL": url.removesuffix("/chat/completions"),
-            # Surya retries an output that loops but otherwise ignores finish_reason, so a page that runs out of
-            # output tokens comes back short, error-free and full-confidence. Budget for the worst page; KeptOutputs
-            # catches the rest.
+            # Surya's predictor can return a truncated page as a success. KeptOutputs checks each kept request's
+            # finish reason and token count.
             "SURYA_MAX_TOKENS_FULL_PAGE": max_new_tokens, **params}
 
 
@@ -387,6 +419,27 @@ def where(crop: Crop | None, pages: tuple[int, int] | None, number: int) -> str:
         page, region, _ = crop
         return f"page {number} (source page {page}, region {region.order})"
     return f"page {number} (source page {pages[0] + number - 1})" if pages else f"page {number}"
+
+
+def artwork_blocks(execution: Execution, number: int, crop: Crop, blocks: list[dict]) -> tuple[list[dict], str | None]:
+    """Keep blocks owned by the original artwork, in the coordinates of the expanded parent crop."""
+    _, region, _ = crop
+    if number > len(execution.ocr_regions):
+        return blocks, None
+    target = execution.ocr_regions[number - 1].bbox
+    if region.bbox == target:
+        return blocks, None
+    assert region.transform is not None
+    kept, reason = [], None
+    for block in blocks:
+        overlap = crop_overlap(block["polygon"], region.transform, target)
+        if overlap == "outside":
+            continue
+        if overlap == "crossing" and not block["skipped"] and html_to_text(block["html"]).strip():
+            reason = (f"{where(crop, execution.pages, number)}: OCR text crosses the original artwork boundary; "
+                      "ownership is ambiguous")
+        kept.append(block)  # retain ambiguous text for diagnostics while refusing acceptance
+    return kept, reason
 
 
 ADVICE = ("content is missing or could not be confirmed: raise the surya record's max_new_tokens and context for a "
@@ -500,35 +553,24 @@ class SuryaOcr:
                     continue
                 active_index = active_pos_by_index[index]
                 image = images[active_index]
-                page = results[active_index]
+                payload = results[active_index].model_dump(mode="json")
                 output = kept[active_index]
-                blocks = page.blocks
+                blocks = payload["blocks"]
                 reasons = []
                 # Before ownership filtering: a recovered input may rightly publish nothing once its neighbour's text
                 # is dropped, but a recognition with no text at all after a looping or capped text attempt is
                 # unresolved.
                 # shortcut: target text lost while a neighbour's text survives passes; no attribution can catch it.
                 if active_index in manager.failed_text and not any(
-                        not block.skipped and html_to_text(block.html).strip() for block in blocks):
+                        not block["skipped"] and html_to_text(block["html"]).strip() for block in blocks):
                     reasons.append(f"{where(crop, execution.pages, number)}: empty recognition remains unresolved "
                                    "after an unreliable text-bearing generation")
-                if crop is not None and number <= len(execution.ocr_regions):
-                    target = execution.ocr_regions[number - 1].bbox
-                    _, region, _ = crop
-                    if region.bbox != target:  # the recovered input includes neighbouring native text
-                        assert region.transform is not None
-                        kept_blocks = []
-                        for block in blocks:
-                            overlap = crop_overlap(block.polygon, region.transform, target)
-                            if overlap == "outside":
-                                continue
-                            if overlap == "crossing" and not block.skipped and html_to_text(block.html).strip():
-                                reasons.append(f"{where(crop, execution.pages, number)}: OCR text crosses the original "
-                                               "artwork boundary; ownership is ambiguous")
-                            kept_blocks.append(block)  # retain ambiguous text in diagnostics, refuse acceptance below
-                        blocks = kept_blocks
-                        page = page.model_copy(update={"blocks": blocks})
-                html = "\n".join(block.html for block in blocks if not block.skipped)
+                if crop is not None:
+                    blocks, reason = artwork_blocks(execution, number, crop, blocks)
+                    payload["blocks"] = blocks
+                    if reason:
+                        reasons.append(reason)
+                html = "\n".join(block["html"] for block in blocks if not block["skipped"])
                 markdown, unreadable = html_export.markdown(converter, html, f"{execution.pdf.stem}-{number}")
                 if output and output.capped:
                     reasons.append(f"{where(crop, execution.pages, number)} stopped at its {output.capped}")
@@ -540,7 +582,7 @@ class SuryaOcr:
                 if unreadable:
                     reasons.append(f"{where(crop, execution.pages, number)}: Docling could not read Surya's HTML: "
                                    f"{unreadable}")
-                errors = sum(block.error for block in blocks)
+                errors = sum(block["error"] for block in blocks)
                 if errors:
                     reasons.append(f"{where(crop, execution.pages, number)}: {errors} block{'s' if errors > 1 else ''} "
                                    "came back in error")
@@ -550,9 +592,9 @@ class SuryaOcr:
                 pages.append(PageRecord(
                     page=number, region=region_info(crop), image=image,
                     seconds=None, input_tokens=input_tokens, output_tokens=tokens, stop=None, capped=capped,
-                    payload=page.model_dump(mode="json"),
+                    payload=payload,
                     stats={"blocks": len(blocks), "errors": errors,
-                           "skipped": sum(block.skipped for block in blocks), "input_tokens": input_tokens,
+                           "skipped": sum(block["skipped"] for block in blocks), "input_tokens": input_tokens,
                            "output_tokens": tokens, "capped": capped},
                     markdown=markdown, text=html_to_text(html), incomplete="; ".join(reasons) or None,
                     source_page=None if crops else first + number - 1,

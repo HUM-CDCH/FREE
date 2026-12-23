@@ -312,6 +312,17 @@ scan via `PARSING_FIXTURE_DIR`, its optional CPU layout tests need model
 weights. Run the other checks according to their infrastructure and
 mutation boundaries.
 
+On a fresh checkout, the Desktop tests in `pnpm test:unit` need Cargo's
+offline dependency inventory, the pinned supplemental licenses and Vite's
+generated license list. With stable Rust and the workspace dependencies
+installed, prepare them from the repository root.
+
+```sh
+cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+pnpm --filter free-desktop run licenses
+pnpm --filter free-desktop exec vite build
+```
+
 | Command | Requirements and effects |
 | --- | --- |
 | `pnpm test:safety` | Requires pnpm, Git, and a working Docker engine. It checks destructive-target rejection, deployment/Compose configuration, secrets policy, and nginx rendering without a running FREE stack. It uses temporary files and a throwaway nginx container but does not mutate a database. |

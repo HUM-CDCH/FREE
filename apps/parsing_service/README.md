@@ -345,10 +345,23 @@ the support judgment is `unavailable` if there are Evidence links and
   repeats identical empty,
   full-frame figures is interrupted and gets one recovery batch: only looping
   crops gain 24 pt of real page context. Other crop pixels stay unchanged.
-  Context outside the original artwork is excluded; a text block crossing that
-  boundary or another figure loop refuses publication. Scans and native-text
-  replacement crops keep their existing retry policy. Any Surya input whose
-  full-page generation produced looping or token-capped text and whose final
+  The worker excludes context outside the original artwork, including after
+  it recombines padded or split crops. A text block crossing that boundary
+  or another figure loop prevents publication.
+  The Parsing Service checks streamed Surya output even when live progress is
+  off. While a retry remains, it stops a request early if the last 5,000
+  characters repeat a unit of up to 250 characters. The last of up to three
+  retries keeps its full budget so it can reach text after repeated rows.
+  A full page that still loops is rebuilt from layout and blocks. A kept
+  request that still ends in this loop, reaches its token cap or reports
+  `finish_reason="length"` is truncated, even if the server omits token usage.
+  A crop still truncated after that is split into two bands and read again,
+  up to three levels deep, when it is at least 80 pt high. These are the
+  service's Surya text rules (revision 3). Desktop runs a separate local
+  generator and versions its Surya text rules independently in the conversion
+  recipe.
+  Any Surya input whose full-page generation produced looping or
+  token-capped text and whose final
   recognition holds no text at all, read before artwork ownership filtering, is
   incomplete: lost text and a textless input are indistinguishable there. Text
   lost while other text survives is not detected.

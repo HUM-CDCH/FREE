@@ -83,8 +83,9 @@ import {
   hasOpenJob,
   isCodexTargetUnavailable,
   jobControls,
-  jobTargetsMatchLive,
   jobStatus,
+  jobTargetsMatchLive,
+  sourceFailureHelp,
   stopActiveBatchJobs,
   useSession,
   type DesktopExtractionSchemaSummary,
@@ -1477,6 +1478,7 @@ export default function Inspector({
   })
   const routes = extractDestinations(data)
   const restart = shown && routes.fields && !jobTargetsMatchLive(shown.inputs, routes.fields, routes.reasoning)
+  const latestSourceHelp = sourceFailureHelp(latestJob, source.id, source.info?.incompletePages)
   const resultsControls = shown && shownControls && (
     shownControls.canPause || shownControls.canResume || shownControls.canStop || resultsApproval.canShow
   ) ? (
@@ -1572,7 +1574,7 @@ export default function Inspector({
           control: latestJob && !readOnly ? {
             busy: controlling,
             continueBlocked: latestHasPendingSelection ? PENDING_SELECTION_RESUME_HINT : null,
-            continueDescription: 'Continue this extraction from its last checkpoint.',
+            continueDescription: latestSourceHelp?.detail ?? 'Continue this extraction from its last checkpoint.',
             pauseDescription: 'Pause after the current request finishes.',
             command: action => handleControl(latestJob, action),
             onRestartTarget: onPinRestartJob,
@@ -1582,7 +1584,7 @@ export default function Inspector({
             previousExtractionId,
             schemaRevisionId: latestJob.inputs.schemaRevisionId,
             status: toExecutionStatus(latestJob),
-            progress: latestProgress,
+            progress: latestSourceHelp?.summary ?? latestProgress,
             toCheck: activePageSummary && shown?.id === latestJob.id ? activePageSummary.remaining : null,
           } : null,
           project: schemaHydrationIdle && !readOnly ? projectGuide : null,
@@ -1646,6 +1648,7 @@ export default function Inspector({
             cutNonce={cutNonce}
             parsedDocument={parsedDocument}
             documentRevisionId={source.id}
+            currentIncompletePages={source.info?.incompletePages}
             currentSchema={currentResultSchema}
             onSchema={() => handleViewChange('schema')}
             controlled={shown.id === latestJob?.id}

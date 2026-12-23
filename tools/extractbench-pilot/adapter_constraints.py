@@ -17,6 +17,9 @@ import re
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
+from jsonschema.validators import validator_for
+from referencing import Registry
+
 from adapter_base import citation_target
 
 try:
@@ -377,6 +380,9 @@ def _resolve_public_node_with_seen(
             target = target[part.replace("~1", "/").replace("~0", "~")]
         if isinstance(target, dict):
             resolved_target, active_seen = _resolve_public_node_with_seen(target, root, active_seen | {ref})
+            # A sibling constraint and its reference both apply to the same array.
+            if "minItems" in resolved_target and "minItems" in cur:
+                cur["minItems"] = max(resolved_target["minItems"], cur["minItems"])
             cur = resolved_target | cur
         else:
             break
@@ -535,6 +541,30 @@ def _find_items_schema(
     return None
 
 
+def _array_min_items(
+    node: dict[str, Any], root: dict[str, Any], seen: frozenset[str] = frozenset(),
+) -> int | None:
+    """Find the array's lower bound through references, intersections and nullable unions."""
+    spec, seen = _resolve_public_node_with_seen(node, root, seen)
+    # Only alternatives that accept an array can lower a union's minimum.
+    types = spec.get("type")
+    if types is not None and types != "array" and not (isinstance(types, list) and "array" in types):
+        return None
+    if "const" in spec and not isinstance(spec["const"], list):
+        return None
+    if "enum" in spec and not any(isinstance(option, list) for option in spec["enum"]):
+        return None
+    minimum = spec.get("minItems") or 0
+    for key in ("allOf", "anyOf", "oneOf"):
+        limits = [
+            limit for part in spec.get(key, [])
+            if isinstance(part, dict) and (limit := _array_min_items(part, root, seen)) is not None
+        ]
+        if limits:
+            minimum = max(minimum, max(limits) if key == "allOf" else min(limits))
+    return minimum
+
+
 def _merged_object_spec(node: dict[str, Any], root: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
     props: dict[str, Any] = {}
     required: set[str] = set()
@@ -640,6 +670,20 @@ def _select_union_object_branch(
 
 
 _INVALID_OBJECT = object()
+_IndexMaps = dict[tuple[str | int, ...], dict[int, int]]
+
+
+def _is_empty_row(value: Any) -> bool:
+    """Whether an array item is an object in which no field, at any depth, holds a value."""
+
+    def empty(part: Any) -> bool:
+        if isinstance(part, dict):
+            return all(empty(v) for v in part.values())
+        if isinstance(part, list):
+            return all(empty(v) for v in part)
+        return part is None or (isinstance(part, str) and not part.strip())
+
+    return isinstance(value, dict) and empty(value)
 
 
 def _sanitize_value(
@@ -649,7 +693,8 @@ def _sanitize_value(
     *,
     pre_path: tuple[str | int, ...] = (),
     allow_drop: bool = False,
-    array_index_maps: dict[tuple[str | int, ...], dict[int, int]] | None = None,
+    array_index_maps: _IndexMaps,
+    drop_empty_rows: bool = False,
 ) -> Any:
     if isinstance(value, dict):
         resolved = _resolve_public_node(node, root)
@@ -682,6 +727,7 @@ def _sanitize_value(
                 pre_path=(*pre_path, k),
                 allow_drop=child_allow_drop,
                 array_index_maps=array_index_maps,
+                drop_empty_rows=drop_empty_rows,
             )
             if cleaned is None or cleaned is _INVALID_OBJECT:
                 if k in required:
@@ -719,24 +765,36 @@ def _sanitize_value(
         items_schema = _find_items_schema(node, root)
         if isinstance(items_schema, dict):
             item_allows_null = _public_allows_null(items_schema, root)
-            kept: list[Any] = []
-            index_map: dict[int, int] = {}
+            candidates: list[tuple[int, Any, _IndexMaps]] = []
             for old_idx, item in enumerate(value):
+                child_maps: _IndexMaps = {}
                 cleaned = _sanitize_value(
                     item,
                     items_schema,
                     root,
                     pre_path=(*pre_path, old_idx),
                     allow_drop=True,
-                    array_index_maps=array_index_maps,
+                    array_index_maps=child_maps,
+                    drop_empty_rows=drop_empty_rows,
                 )
                 if cleaned is _INVALID_OBJECT:
                     continue
                 if cleaned is None and not item_allows_null:
                     continue
+                candidates.append((old_idx, cleaned, child_maps))
+
+            # Invalid children can leave their parent empty. Only remaining rows count towards minItems.
+            removable = len(candidates) - (_array_min_items(node, root) or 0) if drop_empty_rows else 0
+            kept: list[Any] = []
+            index_map: dict[int, int] = {}
+            for old_idx, cleaned, child_maps in candidates:
+                if removable > 0 and _is_empty_row(cleaned):
+                    removable -= 1
+                    continue
+                array_index_maps.update(child_maps)
                 index_map[old_idx] = len(kept)
                 kept.append(cleaned)
-            if array_index_maps is not None and len(kept) != len(value):
+            if len(kept) != len(value):
                 array_index_maps[pre_path] = index_map
             return kept
         return value
@@ -746,11 +804,16 @@ def _sanitize_value(
 def sanitize_for_public_schema_with_map(
     data: Any,
     public_schema: dict[str, Any],
-) -> tuple[Any, dict[tuple[str | int, ...], dict[int, int]]]:
-    """Align projected `extracted_data` with strict public JSON Schemas and return `{pre_path: {old_idx: new_idx}}`."""
+    *,
+    drop_empty_rows: bool = True,
+) -> tuple[Any, _IndexMaps]:
+    """Align projected `extracted_data` with strict public JSON Schemas and return `{pre_path: {old_idx: new_idx}}`.
+
+    Remove empty rows only where the schema permits it. Citations must then follow the index maps.
+    """
     if not isinstance(public_schema, dict):
         return data, {}
-    array_index_maps: dict[tuple[str | int, ...], dict[int, int]] = {}
+    array_index_maps: _IndexMaps = {}
     result = _sanitize_value(
         data,
         public_schema,
@@ -758,21 +821,31 @@ def sanitize_for_public_schema_with_map(
         pre_path=(),
         allow_drop=False,
         array_index_maps=array_index_maps,
+        drop_empty_rows=drop_empty_rows,
     )
     if result is _INVALID_OBJECT:
         result = data
+    if drop_empty_rows and array_index_maps:
+        # A constraint on a parent (e.g. allOf with contains) can require an otherwise empty row.
+        # Check the whole projection using only local references. Rebuild the maps on fallback.
+        validator = validator_for(public_schema)(public_schema, registry=Registry())
+        if not validator.is_valid(result):
+            return sanitize_for_public_schema_with_map(data, public_schema, drop_empty_rows=False)
     return result, array_index_maps
 
 
 def sanitize_for_public_schema(data: Any, public_schema: dict[str, Any]) -> Any:
-    """Align projected `extracted_data` with strict public JSON Schemas (omit optional non-nullable None, [] for req array)."""
-    cleaned, _ = sanitize_for_public_schema_with_map(data, public_schema)
+    """Align projected `extracted_data` with strict public JSON Schemas (omit optional non-nullable None, [] for req array).
+
+    Keeps rows without any value, since the caller gets no index map to move citations with.
+    """
+    cleaned, _ = sanitize_for_public_schema_with_map(data, public_schema, drop_empty_rows=False)
     return cleaned
 
 
 def remap_citation_parts(
     parts: list[str | int],
-    array_index_maps: dict[tuple[str | int, ...], dict[int, int]],
+    array_index_maps: _IndexMaps,
 ) -> list[str | int] | None:
     """Remap pre-sanitization path segments to post-sanitization indices; return `None` if any element was pruned."""
     if not array_index_maps:
@@ -825,7 +898,7 @@ def project(
         }
     else:
         data = {**shared, **(records[0] if records else {})}
-    array_index_maps: dict[tuple[str | int, ...], dict[int, int]] = {}
+    array_index_maps: _IndexMaps = {}
     if public_schema is not None:
         data, array_index_maps = sanitize_for_public_schema_with_map(data, public_schema)
     citations: dict[tuple[str, int], tuple[int, dict[tuple[float, float, float, float] | None, None]]] = {}

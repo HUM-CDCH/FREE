@@ -380,8 +380,10 @@ You can keep working with the previous revision while Desktop reads the PDF.
 The project shows progress in the import queue and refreshes on completion.
 If reading fails or is interrupted, the previous revision remains available.
 Choose **Retry** while that revision is still current, or dismiss the error.
-Earlier extractions keep their own PDF revision and evidence. A compatible
-accelerator is used only if the installed runtime supports it.
+Once the new revision has no unread pages, start a new extraction to use it.
+**Retry** and **Resume** on an earlier extraction use its original PDF revision
+and preserve its evidence and review decisions. A compatible accelerator is
+used only if the installed runtime supports it.
 
 Optional **CUDA** acceleration (**Download CUDA** in **PDF models**, or selectable
 in the **Setup wizard**) appears only on Windows and Linux x64 builds that include
@@ -403,6 +405,14 @@ active work and close the application.
 Desktop executes **Surya 2** and **Granite Docling v2 2B** locally via
 `transformers`. Scans use OCR. Spread splitting (`layout: "spread"`) applies
 to 1-bit scanned spreads.
+
+For Surya 2, a Desktop conversion records the local OCR rules in `text_rules`
+on scans and `text_rules.surya` on hybrid PDFs. Version 3 checks for repeated
+prose every 128 generated tokens until markup appears in a full-page response.
+The local processor uses the character tokenizer from the verified Surya
+snapshot for both prompts and replies. The Qwen architecture's default
+byte-level tokenizer encodes whitespace differently. The Parsing Service
+versions its remote Surya generation separately.
 
 ## Backups and recovery
 
