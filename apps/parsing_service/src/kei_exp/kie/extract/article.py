@@ -820,8 +820,12 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
             if len(grounded) > len(batch_links):
                 retain(root, extracted.disagreements, extracted.item_segments, grounded)
             raise
-        interrupted = {issue.path for issue in support.issues if issue.code == "deadline_partial"}
-        if interrupted:
+        except GroundingDeadline:
+            # A verifier can stop between batches, outside a call. Keep what its callback already published.
+            support = GroundingResult(links=list(grounded[len(accepted):]))
+        else:
+            interrupted = {issue.path for issue in support.issues if issue.code == "deadline_partial"}
+        if interrupted is None or interrupted:
             # Keep completed calls, proofs, skips and failures. Publish a single deadline issue for the run.
             support.issues = [issue for issue in support.issues if issue.code != "deadline_partial"]
             deadline_stopped = True
