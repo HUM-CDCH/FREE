@@ -92,6 +92,97 @@ def _read_page(boxes: list[dict], recognize, **config) -> tuple[vl.pr.PageDraft,
     return page, following
 
 
+def test_skipped_weak_image_recovers_only_disjoint_readings_in_place() -> None:
+    def region(label, box, score=0.8):
+        return {"label": label, "coordinate": box, "score": score}
+
+    head = region("text", [0, 0, 120, 10])
+    foot = region("text", [0, 110, 120, 120])
+    image = region("image", [0, 8, 80, 110], 0.4)
+    table = region("table", [0, 10, 70, 60])
+    caption = region("text", [0, 60, 70, 80])
+    detector = Mock(spec=vl.DocLayoutClient)
+    detector.detect.side_effect = [
+        {"boxes": [head, image, image, foot]},
+        {"boxes": [
+            head, region("text", [0, 5, 65, 50]),  # overlaps an existing reading
+            table, table, caption, region("image", [0, 80, 60, 90]),
+            region("text", [85, 10, 100, 30]), foot,  # outside the skipped image
+        ], "warnings": ["detector note"]},
+    ]
+    client = Mock(spec=vl.VllmClient)
+    client.recognize.side_effect = [_reply("top"), _reply("<fcel>T<nl>"), _reply("caption"), _reply("bottom")]
+    page, following = vl.process_page_image(
+        page_number=1, page_image=Image.new("RGB", (120, 120)), size_pt=(60, 60),
+        vllm=client, doclayout=detector, config=vl.PrepConfig(concurrency=1, layout_unclip_ratio=1.1),
+        next_crop_ordinal=5,
+    )
+    first, retry = detector.detect.call_args_list
+    assert first.kwargs["threshold"] == 0.3
+    assert retry.kwargs == {**first.kwargs, "threshold": 0.5}
+    assert [call.kwargs["task"] for call in client.recognize.call_args_list] == ["ocr", "table", "ocr", "ocr"]
+    assert page.complete and following == 9
+    assert "detector note" in page.warnings
+    assert [s.text for s in page.segments] == ["top", "T", "caption", "bottom"]
+    assert [c.crop for c in page.crops] == [5, 6, 7, 8]
+    assert page.crops[1].source_px == (0, 10, 70, 60)
+    assert page.crops[1].origin_pt == (0, 5)
+
+
+def test_recovery_checks_membership_before_padding_and_overlap_after_padding() -> None:
+    text = {"label": "text", "bbox": [0, 0, 180, 10]}
+    image = {"label": "image", "bbox": [20, 40, 90, 120], "score": 0.4}
+    outside = {"label": "text", "bbox": [91, 52, 105, 63]}
+    overlaps = {"label": "text", "bbox": [30, 21, 60, 65]}
+    inside = {"label": "table", "bbox": [21, 85, 60, 100]}
+    retry = Mock(return_value={"boxes": [outside, overlaps, inside]})
+    config = vl.PrepConfig(crop_padding_px=10)
+    assert vl._recover_figure_regions([text, image], (180, 180), config, retry, []) == [text, inside]
+
+    # A subpixel box can still yield a real crop after padding. It must reserve that space.
+    thin = {"label": "text", "bbox": [40, 50, 40.4, 80]}
+    retry = Mock(return_value={"boxes": [{"label": "text", "bbox": [34, 48, 57, 79]}]})
+    assert vl._recover_figure_regions([text, thin, image], (180, 180), config, retry, []) == [text, thin, image]
+    retry.assert_called_once_with(0.5)
+
+
+def test_failed_second_layout_keeps_current_text_but_cannot_claim_completion() -> None:
+    detector = Mock(spec=vl.DocLayoutClient)
+    detector.detect.side_effect = [
+        {"boxes": [
+            {"label": "text", "bbox": [0, 0, 10, 5]},
+            {"label": "figure", "bbox": [0, 6, 10, 10], "score": 0.35},
+        ]},
+        RuntimeError("layout unavailable"),
+    ]
+    client = Mock(spec=vl.VllmClient)
+    client.recognize.return_value = _reply("kept")
+    page, following = vl.process_page_image(
+        page_number=1, page_image=Image.new("RGB", (10, 10)), size_pt=(5, 5),
+        vllm=client, doclayout=detector, config=vl.PrepConfig(), next_crop_ordinal=3,
+    )
+    assert not page.complete and following == 4
+    assert [s.text for s in page.segments] == ["kept"]
+    assert any("layout recovery failed" in w for w in page.warnings)
+
+
+def test_figure_recovery_does_not_replace_whole_page_fallback_or_explicit_readings() -> None:
+    image = {"label": "image", "bbox": [1, 1, 110, 100], "score": 0.35}
+    page, _ = _read_page([image], lambda *args, **kwargs: _reply("entire page"))
+    assert page.crops[0].source_px == (0, 0, 120, 120)
+    text = {"label": "text", "bbox": [0, 100, 120, 120]}
+    page, _ = _read_page([image, text], lambda *args, **kwargs: _reply("part"), ocr_figures=True)
+    assert len(page.crops) == 2
+    for score in (0.5, None):
+        page, _ = _read_page([{**image, "score": score}, text], lambda *args, **kwargs: _reply("text"))
+        assert len(page.crops) == 1
+    detector = Mock()
+    boxes = [text, image]
+    config = vl.PrepConfig(layout_threshold=0.5)
+    assert vl._recover_figure_regions(boxes, (120, 120), config, detector, []) == boxes
+    detector.assert_not_called()
+
+
 TABLE_BETWEEN_TEXTS = [
     {"label": "text", "coordinate": [0, 0, 120, 10]},
     {"label": "table", "coordinate": [0, 0, 120, 120], "score": 0.9},
@@ -236,7 +327,7 @@ def test_skip_requires_exact_recipe(batch: list[str], tmp_path: Path) -> None:
     assert vl.main(batch) == 0
     recipe = json.loads((out / "good/result/result.json").read_text())["recipe"]
     assert recipe["config"]["skip_special_tokens_structured"] is False
-    assert recipe["text_rules"] == 4
+    assert recipe["text_rules"] == 5
     assert recipe["config"]["layout_threshold"] == 0.3 and recipe["config"]["table_bands"] == 3
     assert recipe["config"]["layout_merge_bboxes_mode"] == layout.DEFAULT_LAYOUT_MERGE_BBOXES_MODE
     assert recipe["config"]["layout_unclip_ratio"] == layout.DEFAULT_LAYOUT_UNCLIP_RATIO
@@ -248,9 +339,10 @@ def test_skip_requires_exact_recipe(batch: list[str], tmp_path: Path) -> None:
         assert json.loads((out / "prep_summary.json").read_text())["failed_cases"] == 1
 
 
-def test_skip_rejects_previous_band_recovery_rules(batch: list[str], tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("old_version", [3, 4])
+def test_skip_rejects_previous_recovery_rules(batch: list[str], tmp_path: Path, monkeypatch, old_version: int) -> None:
     with monkeypatch.context() as patch:
-        patch.setattr(vl, "TEXT_RULES_VERSION", 3)
+        patch.setattr(vl, "TEXT_RULES_VERSION", old_version)
         assert vl.main(batch) == 0
     result = tmp_path / "out/good/result/result.json"
     previous = result.read_bytes()
