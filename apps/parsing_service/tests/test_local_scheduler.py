@@ -725,7 +725,8 @@ def test_infer_pilot_thread_safety_dedup_and_telemetry(tmp_path, monkeypatch):
     assert info["concurrency"] == 2
 
 
-def test_a_verification_call_never_made_does_not_drop_the_replies_after_it():
+@pytest.mark.parametrize("last_supported", [True, False])
+def test_a_verification_call_never_made_does_not_drop_the_replies_after_it(last_supported):
     """The largest requests run first, so at the deadline the first claims in reading order can be the ones not asked."""
     names = [f"field{i}" for i in range(9)]  # quoted grounding asks four claims a call: 0-3, 4-7 and 8
     values = {name: f"short{i}" if i < 4 else " ".join(f"long{i}w{n}" for n in range(40)) for i, name in enumerate(names)}
@@ -743,6 +744,8 @@ def test_a_verification_call_never_made_does_not_drop_the_replies_after_it():
         claims = list(spec["properties"])
         asked.append(claims)
         stopped.set()
+        if not last_supported and claims == ["C9"]:
+            return {"C9": {"label": "NONE", "attribution": False, "quote": ""}}
         return {claim: {"label": "E1", "quote": values[names[int(claim[1:]) - 1]], "attribution": True} for claim in claims}
 
     counter = WordCounter()
@@ -751,12 +754,16 @@ def test_a_verification_call_never_made_does_not_drop_the_replies_after_it():
 
     assert sorted(asked) == [["C5", "C6", "C7", "C8"], ["C9"]]
     assert result["records"] == [values]
-    assert sorted(link["path"][2] for link in result["evidence"]) == names[4:]
-    assert sorted(proof["path"][2] for proof in result["quoted_support"]) == names[4:]
+    expected = names[4:] if last_supported else names[4:8]
+    assert sorted(link["path"][2] for link in result["evidence"]) == expected
+    assert sorted(proof["path"][2] for proof in result["quoted_support"]) == expected
     assert [call["stage"] for call in result["calls"]] == ["record", "grounding", "grounding"]
     for side in ("input", "output"):
         assert result["tokens"][side] == sum(call[f"{side}_tokens"] for call in result["calls"])
-    assert result["grounding"]["supported"] == 5 and result["grounding"]["reasons"] == {"deadline_partial": 4}
+    assert result["grounding"]["supported"] == len(expected)
+    assert result["grounding"]["unsupported"] == int(not last_supported)
+    assert result["grounding"]["not_completed"] == 4
+    assert result["grounding"]["reasons"] == {"deadline_partial": 4}
     assert [issue["code"] for issue in result["issues"]] == ["deadline_partial"]
     assert result["completion"]["processing"] is False
 
