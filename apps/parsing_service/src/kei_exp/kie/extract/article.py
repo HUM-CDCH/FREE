@@ -19,7 +19,7 @@ from pathlib import Path
 
 from kei_exp.kie.extract.assembly import (ARTICLE_VERSION, GroundingResult, artifact, document_values, field_batches, ground_records,
                                           grounding_accounting, link_json, merge_projection)
-from kei_exp.kie.extract.calls import TRUNCATED_REPLY, Call
+from kei_exp.kie.extract.calls import TRUNCATED_REPLY, Call, GroundingDeadline
 from kei_exp.kie.extract.contexts import (GROUPING_VERSION, Context, assemble_document, halves, localize_node_contexts,
                                           partition, sharing, value_disagreements)
 from kei_exp.kie.extract.durable import Boundary, NeedsCall
@@ -66,10 +66,6 @@ class RootUnanswered(ValueError):
     one context answered, with a `call_failed` issue for each failed context."""
 
 
-class _DeadlineStop(TimeoutError):
-    """Raised internally when cooperative budget expires between grounding calls."""
-
-
 class _DeadlineChat:
     """Wrap a Chat client to stop admitting new LLM calls once `should_stop` fires."""
 
@@ -79,7 +75,7 @@ class _DeadlineChat:
 
     def complete(self, *args, **kwargs):
         if stop_requested(self._should_stop):
-            raise _DeadlineStop("deadline_partial")
+            raise GroundingDeadline("deadline_partial")
         return self._inner.complete(*args, **kwargs)
 
     def __getattr__(self, name: str):
@@ -589,7 +585,13 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                     if partition_limit < counter["fields"].context_tokens
                     else counter["fields"]
                 )
-                contexts = source_contexts(evidence.passages, schema, method, partition_counter, windows, batches)
+                def bounded_contexts():
+                    return source_contexts(evidence.passages, schema, method, partition_counter, windows, batches)
+
+                # Each local planning round replays this function over the same evidence: partition it once.
+                contexts = bounded_contexts() if scheduler is None else list(scheduler.memo(
+                    ("article_contexts", id(evidence), partition_limit, schema.model_dump_json(),
+                     *((group.model_dump_json(), type(view).__name__) for group, view in batches)), bounded_contexts))
                 batches = _record_batches(evidence, schema, windows, counter["fields"], method, contexts)
     from kei_exp.kie.extract.retained import plan_records
     plan_records(chat, "article-contexts", [context.dumped() for context in contexts])
@@ -813,16 +815,17 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                 counter=counter["reasoning"], method=method, identities=extracted.identities, contexts=value_contexts,
                 value_contexts=extracted.value_contexts, origins=extracted.origins, withheld=evidence.withheld,
                 resume=reused, checked_first=checked_first, on_batch=grounded.extend)
-        except _DeadlineStop:
-            deadline_stopped = True
-            grounding_skipped = True
-            if not any(issue.code == "deadline_partial" for issue in issues):
-                issues.append(Issue("deadline_partial", "Stopped during grounding due to cooperative budget deadline.", 0))
-            support = GroundingResult(links=list(grounded[len(accepted):]))
         except NeedsCall:
             if len(grounded) > len(batch_links):
                 retain(root, extracted.disagreements, extracted.item_segments, grounded)
             raise
+        if any(issue.code == "deadline_partial" for issue in support.issues):
+            # Keep completed calls, proofs, skips and failures. Publish a single deadline issue for the run.
+            support.issues = [issue for issue in support.issues if issue.code != "deadline_partial"]
+            deadline_stopped = True
+            grounding_skipped = True
+            if not any(issue.code == "deadline_partial" for issue in issues):
+                issues.append(Issue("deadline_partial", "Stopped during grounding due to cooperative budget deadline.", 0))
     if len(grounded) > len(batch_links):
         retain(root, extracted.disagreements, extracted.item_segments, grounded, primary,
                partial=not all_contexts_read or grounding_skipped)

@@ -218,7 +218,7 @@ def occurrences(haystack: str, value: Any) -> int:
 
 def normalized_occurrences(hay: str, needle: str) -> int:
     """Count bounded tokens when both arguments have already passed through normal()."""
-    if not needle:
+    if not needle or needle not in hay:
         return 0
     found = 0
     for match in re.finditer(re.escape(needle), hay):
