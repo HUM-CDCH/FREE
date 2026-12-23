@@ -1202,11 +1202,21 @@ def _surya_transcribe_crop(
     return active_plan, record
 
 
+def _surya_processor(path):
+    from transformers import AutoProcessor, TokenizersBackend
+
+    processor = AutoProcessor.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    # Surya uses the Qwen architecture with its own character tokenizer. Transformers 5.23 selects
+    # Qwen's byte-level tokenizer by architecture, changing even spaces and newlines in the prompt.
+    processor.tokenizer = TokenizersBackend.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    return processor
+
+
 def _recognize_surya(device, pdf, native, regions, path, dpi=SURYA_DPI):
-    from transformers import AutoModelForImageTextToText, AutoProcessor
+    from transformers import AutoModelForImageTextToText
 
     dtype = accelerator_device.select_dtype(device, torch)
-    processor = AutoProcessor.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    processor = _surya_processor(path)
     model = AutoModelForImageTextToText.from_pretrained(
         path, local_files_only=True, trust_remote_code=False, dtype=dtype, use_safetensors=True).to(device).eval()
     converter = html_export.converter()
@@ -1247,10 +1257,10 @@ def _recognize_surya(device, pdf, native, regions, path, dpi=SURYA_DPI):
 
 
 def _recognize_surya_plans(device, pdf, book, plans, path, dpi=SURYA_DPI):
-    from transformers import AutoModelForImageTextToText, AutoProcessor
+    from transformers import AutoModelForImageTextToText
 
     dtype = accelerator_device.select_dtype(device, torch)
-    processor = AutoProcessor.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    processor = _surya_processor(path)
     model = AutoModelForImageTextToText.from_pretrained(
         path, local_files_only=True, trust_remote_code=False, dtype=dtype, use_safetensors=True).to(device).eval()
     converter = html_export.converter()

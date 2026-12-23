@@ -358,6 +358,7 @@ class SuryaHelpers(unittest.TestCase):
 
 class SuryaConvert(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("transformers.TokenizersBackend.from_pretrained", return_value=object()))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
