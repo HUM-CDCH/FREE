@@ -39,12 +39,14 @@ DEFAULT_URL = os.environ.get("KEI_VLLM_URL", "http://localhost:8000/v1/chat/comp
 # surya 1: OCR HTML exported as UTF-8; a guessed encoding could read superscripts (cm⁻¹) as Shift JIS.
 # surya 2: an input whose full-page generation produced looping or token-capped text and whose final recognition
 # holds no text (before artwork ownership filtering) is incomplete, not an empty success. Hybrid recipes record it.
+# surya 3: a request that only repeats itself is closed early and counts as truncated, as at its token cap. Hybrid
+# recipes record it.
 # native 5: a learned table grid must agree with native word alignment before it becomes canonical text.
 # native 6: retain native cells absorbed by pictures; exclude text wholly outside a PDF object's clip.
 # native 7: preserve text-clipping documents and visible glyphs even when their Unicode is space-like.
 # native 8: exclude a rejected table's rich fallback paragraphs before OCR, preserving its caption.
 # native 9: per-page clipped-form filtering, missing-page failure placeholders, and in-memory /Pages cycle repair.
-TEXT_RULES: dict[str, int] = {"native": 9, "hybrid": 6, "surya": 2}
+TEXT_RULES: dict[str, int] = {"native": 9, "hybrid": 6, "surya": 3}
 # The RunParams fields each transcriber kind honours beyond pdf, model, url, cut, layout_model, crop_dpi, pages and
 # debug_dir: every adapter's `knobs`, and what the API lists per model without constructing an adapter.
 TRANSCRIBER_KNOBS: dict[str, frozenset[str]] = {
@@ -167,7 +169,7 @@ class PageRecord:
     input_tokens: int | None
     output_tokens: int | None
     stop: str | None               # VLM stop reason; None for Surya
-    capped: bool                   # the kept output used up its token cap
+    capped: bool                   # the kept output used up its token cap or was stopped in a loop
     payload: dict                  # VLM prediction, plus blocks and image_bbox for located DocLang or Surya
     stats: dict                    # extra page_stats event fields, exactly as rendered today; empty means no event
     markdown: str                  # this input's Markdown, whatever the outcome

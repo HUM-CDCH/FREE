@@ -346,8 +346,13 @@ the support judgment is `unavailable` if there are Evidence links and
   full-frame figures is interrupted and gets one recovery batch: only looping
   crops gain 24 pt of real page context. Other crop pixels stay unchanged.
   Context outside the original artwork is excluded; a text block crossing that
-  boundary or another figure loop refuses publication. Scans and native-text
-  replacement crops keep their existing retry policy. Any Surya input whose
+  boundary or another figure loop refuses publication. Any other Surya request
+  whose last 5,000 characters only repeat a unit of up to 250 characters is
+  stopped there and treated like one that reached its token cap. A looping
+  output is retried up to three times; a full page that still loops is rebuilt
+  from layout and blocks. A crop still truncated after that is split into two
+  bands and read again, up to three levels deep, when it is at least 80 pt
+  high. Any Surya input whose
   full-page generation produced looping or token-capped text and whose final
   recognition holds no text at all, read before artwork ownership filtering, is
   incomplete: lost text and a textless input are indistinguishable there. Text

@@ -5,6 +5,7 @@ import json
 import re
 from base64 import b64decode
 from collections.abc import Iterator
+from contextlib import suppress
 from io import BytesIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Lock, Thread, current_thread
@@ -57,6 +58,10 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        with suppress(ConnectionError):  # a client may close a looping stream before its end
+            self.reply()
+
+    def reply(self):
         fake = cast(_Server, self.server).fake
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         fake.requests.append(payload)
@@ -673,6 +678,94 @@ def test_the_scheduler_keeps_its_parallelism_full_and_returns_the_batch_in_order
     assert [output.raw for output in outputs] == [f"page {n}" for n in range(8)] and finished != sorted(finished)
     assert peak[0] == 3 and len(finished) == 8
     assert 1 < len(checks) and set(checks) == {current_thread()}
+
+
+# --- A generation that only repeats itself is closed early ----------------------------------------------------------
+
+
+BLANK_ROW = "<tr>\n" + "<td></td>\n" * 10 + "</tr>\n"
+LONG_LOOP = '<div data-bbox="0 0 1000 1000" data-label="Table"><table>' + BLANK_ROW * 150  # about 17,000 characters
+
+
+@pytest.mark.parametrize("text,loops", [
+    (LONG_LOOP, True),
+    ("Summary\n" + " " * 6000, True),
+    ("<p>x</p>" + ("a" * 249 + "b") * 25, True),       # the longest period Surya's own test looks for
+    ("<p>x</p>" + ("a" * 250 + "b") * 25, False),
+    ("<table>" + BLANK_ROW * 22, False),                # 22 blank rows, the longest run seen in a correct page
+    ("<table>" + BLANK_ROW * 150 + "<tr><td>Total</td></tr>", False),
+    ("".join(f"<tr><td>Address {n}</td></tr>" for n in range(900)), False),
+])
+def test_only_a_long_exact_repetition_at_the_end_is_a_loop_and_surya_calls_it_one_too(text, loops):
+    from surya.inference.util import detect_repeat_token
+    from surya.recognition import _detect_repeat_loop
+
+    from kei_exp.transcription.surya import _ends_in_loop
+
+    assert _ends_in_loop(text) is loops
+    if loops:  # else Surya would accept the cut text instead of retrying it, then rebuilding the page
+        assert detect_repeat_token(text) and _detect_repeat_loop(text)
+
+
+@pytest.mark.parametrize("logprobs", [True, False])
+def test_a_loop_is_closed_with_the_rest_unread_and_a_finished_reply_is_left_alone(logprobs):
+    from kei_exp.transcription.surya import _collect_completion
+
+    read = []
+
+    def stream(finish_with_last=False):
+        read.clear()
+        for n in range(150):
+            read.append(n)
+            last = finish_with_last and n == 149
+            yield SimpleNamespace(usage=usage(5, 900) if last else None, choices=[SimpleNamespace(
+                delta=SimpleNamespace(content=BLANK_ROW), finish_reason="stop" if last else None,
+                logprobs=SimpleNamespace(content=["one", "two"]) if logprobs else None)])
+
+    stopped = _collect_completion(stream(), None, stop_loops=True)
+    assert stopped.stopped_loop and stopped.choices[0].finish_reason == "length"
+    assert 5000 <= len(stopped.choices[0].message.content) < 5600 and len(read) < 50
+    assert stopped.usage.completion_tokens == len(read) * (2 if logprobs else 1)
+    assert stopped.usage.prompt_tokens is None
+
+    whole = _collect_completion(stream(finish_with_last=True), None)  # a caller that did not ask is not cut
+    assert not whole.stopped_loop and len(read) == 150 and whole.choices[0].finish_reason == "stop"
+
+    done = SimpleNamespace(usage=None, choices=[SimpleNamespace(
+        delta=SimpleNamespace(content=LONG_LOOP), finish_reason="stop", logprobs=None)])
+    assert not _collect_completion([done], None, stop_loops=True).stopped_loop  # complete already: nothing to save
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("prompt_type,name", [("high_accuracy_bbox", "full page"), ("block", "block")])
+def test_a_stopped_loop_is_retried_and_is_truncated_when_every_attempt_loops(fake, monkeypatch, live, prompt_type,
+                                                                             name):
+    from openai import OpenAI
+    from surya.inference.schema import BatchInputItem
+
+    loop = (LONG_LOOP, usage(50, 16384), "length")
+    monkeypatch.setattr(fake, "surya_replies", {"recovers": [loop, (html("Read"), usage(50, 9))], "loops": [loop] * 4})
+    before, events = len(fake.requests), []
+    with OpenAI(base_url=fake.url.removesuffix("/chat/completions"), api_key="test", max_retries=0) as client, \
+            Image.new("RGB", (16, 16)) as first, Image.new("RGB", (16, 16)) as second:
+        backend = SimpleNamespace(_client=client, _client_parallel=lambda: 2,
+                                  start=lambda: SimpleNamespace(model_name=MODELS["surya"].repo))
+        with patch("surya.inference.SuryaInferenceManager", return_value=SimpleNamespace(backend=backend)):
+            manager = KeptOutputs(_InferenceManager(events.append if live else None), [first, second])
+        manager.subset = [0, 1]  # the rebuilt pages a block request indexes into
+        recovers, loops = manager.generate([
+            BatchInputItem(image=image, prompt_type=prompt_type, prompt=prompt, max_tokens=16384,
+                           metadata={"page_idx": n})
+            for n, (image, prompt) in enumerate([(first, "recovers"), (second, "loops")])])
+    requests = fake.requests[before:]
+    assert len(requests) == 6 and all(request["stream"] for request in requests)
+    assert recovers.raw == html("Read") and manager.kept(0).capped is None and manager.kept(0).tokens == 9
+    assert not loops.error and 5000 <= len(loops.raw) < len(LONG_LOOP)
+    assert manager.kept(1).capped == f"{name} request's repetition loop"
+    assert manager.kept(1).tokens == loops.token_count < 16384 and manager.kept(1).input_tokens is None
+    full_page = prompt_type == "high_accuracy_bbox"
+    ends = {e["page"]: e["stop_reason"] for e in events if e["type"] == "page_end"}
+    assert ends == ({1: "end_of_sequence", 2: "length"} if live and full_page else {})
 
 
 # --- The token guard: Surya's real RecognitionPredictor over a fake inference manager with canned outputs ----------

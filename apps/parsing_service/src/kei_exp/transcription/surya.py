@@ -29,46 +29,65 @@ from kei_exp.transcription.types import (
     html_to_text,
 )
 
+# A generation whose last LOOP_SPAN characters repeat one period is closed instead of running to its token cap. The
+# period is the longest one Surya's own loop test looks for, so whatever is closed here is a loop to that test too: it
+# is retried, and a full page that still loops is rebuilt. The span is about twice the longest run of identical blank
+# table rows seen in a correct page (2,552 characters).
+LOOP_SPAN, LOOP_PERIOD, LOOP_CHECK_EVERY = 5000, 250, 400
+
+
+def _ends_in_loop(text: str) -> bool:
+    tail = text[-LOOP_SPAN:]
+    return len(tail) == LOOP_SPAN and any(tail[n:] == tail[:-n] for n in range(1, LOOP_PERIOD + 1))
+
 
 class _CompletionClient:
     """Surya's chat client for one request at a time: the completion streamed to `on_token` piece by piece when a
     sink is given, and the last attempt's prompt usage and finish reason kept here, before Surya reduces the
-    response to its text and token count."""
+    response to its text and token count. `stop_loops` closes a generation that only repeats itself."""
 
-    def __init__(self, client, on_token: Callable[[str], None] | None = None, *, watch_artwork: bool = False) -> None:
+    def __init__(self, client, on_token: Callable[[str], None] | None = None, *, watch_artwork: bool = False,
+                 stop_loops: bool = False) -> None:
         self.client = client
         self.on_token = on_token
         self.watch_artwork = watch_artwork
-        self.figure_loop = False
+        self.stop_loops = stop_loops
+        self.figure_loop = self.stopped_loop = False
         self.input_tokens: int | None = None
         self.finish_reason: str | None = None
         self.chat = self.completions = self
 
     def create(self, **kwargs):
         self.input_tokens = self.finish_reason = None
-        self.figure_loop = False
-        if self.on_token is None and not self.watch_artwork:
+        self.figure_loop = self.stopped_loop = False
+        if self.on_token is None and not self.watch_artwork and not self.stop_loops:
             response = self.client.chat.completions.create(**kwargs)
         else:
             with self.client.chat.completions.create(**kwargs, stream=True,
                                                      stream_options={"include_usage": True}) as stream:
-                response = _collect_completion(stream, self.on_token, watch_artwork=self.watch_artwork)
-                self.figure_loop = response.figure_loop
+                response = _collect_completion(stream, self.on_token, watch_artwork=self.watch_artwork,
+                                               stop_loops=self.stop_loops)
+                self.figure_loop, self.stopped_loop = response.figure_loop, response.stopped_loop
         self.finish_reason = response.choices[0].finish_reason
         count = getattr(response.usage, "prompt_tokens", None)
         self.input_tokens = count if type(count) is int and count >= 0 else None
         return response
 
 
-def _collect_completion(stream, on_token: Callable[[str], None] | None, *, watch_artwork: bool = False):
+def _collect_completion(stream, on_token: Callable[[str], None] | None, *, watch_artwork: bool = False,
+                        stop_loops: bool = False):
     """A streamed chat completion, collected into what Surya's `_generate_one` reads from a whole one: the joined
     text as `choices[0].message.content`, that choice's logprobs and finish reason, and the usage the server
     sends last (`None` when it does not, as for a whole completion). A stream that ends without a finish reason
-    the server could name is broken and raises; Surya's client makes that an error result and retries."""
+    the server could name is broken and raises; Surya's client makes that an error result and retries.
+
+    A loop closed early reports the finish reason of the token cap it was heading for. The server's usage never
+    arrives, so its output tokens are counted from the logprobs (one each) or, without them, from the pieces, and its
+    prompt tokens stay unknown."""
     pieces: list[str] = []
     logprobs: list = []
     usage = finish_reason = None
-    figure_loop, checked, length = False, 0, 0
+    figure_loop, stopped_loop, checked, loop_checked, length = False, False, 0, 0, 0
     for chunk in stream:
         usage = chunk.usage or usage
         for choice in chunk.choices:  # the usage chunk has none
@@ -81,27 +100,33 @@ def _collect_completion(stream, on_token: Callable[[str], None] | None, *, watch
             if choice.logprobs and choice.logprobs.content:
                 logprobs.extend(choice.logprobs.content)
             finish_reason = choice.finish_reason or finish_reason
+        if stop_loops and finish_reason is None and length >= LOOP_SPAN and length - loop_checked >= LOOP_CHECK_EVERY:
+            loop_checked = length
+            stopped_loop = _ends_in_loop("".join(pieces))
         if watch_artwork and length >= 512 and length - checked >= 128:
             from surya.inference.parsers import parse_full_page_html
             from surya.inference.util import detect_repeat_token
 
             raw = "".join(pieces).strip()
-            if not raw.endswith("</div>"):
-                continue  # wait for the whole block; an unfinished following text/table must not be discarded
-            checked = length
-            blocks = parse_full_page_html(raw)
-            # Only the observed empty, identical full-frame figure loop. Repeated prose, table rows and
-            # different picture boxes keep Surya's existing retries and layout recovery.
-            if len(blocks) > 1 and not html_to_text(raw).strip() and all(
-                block.label in {"Figure", "Image", "Picture", "Diagram"}
-                and block.bbox == (0, 0, 1000, 1000)
-                and (block.label, block.html) == (blocks[0].label, blocks[0].html) for block in blocks
-            ) and detect_repeat_token(raw):
-                figure_loop = True
-                break  # the caller's context manager closes the stream before any recovery starts
+            if raw.endswith("</div>"):  # else wait: an unfinished following text/table must not be discarded
+                checked = length
+                blocks = parse_full_page_html(raw)
+                # Only the observed empty, identical full-frame figure loop. Repeated prose, table rows and
+                # different picture boxes keep Surya's existing retries and layout recovery.
+                figure_loop = len(blocks) > 1 and not html_to_text(raw).strip() and all(
+                    block.label in {"Figure", "Image", "Picture", "Diagram"}
+                    and block.bbox == (0, 0, 1000, 1000)
+                    and (block.label, block.html) == (blocks[0].label, blocks[0].html) for block in blocks
+                ) and detect_repeat_token(raw)
+        if figure_loop or stopped_loop:
+            break  # the caller's context manager closes the stream before any retry or recovery starts
+    stopped_loop = stopped_loop and not figure_loop
+    if stopped_loop:
+        finish_reason = "length"
+        usage = SimpleNamespace(prompt_tokens=None, completion_tokens=len(logprobs) or len(pieces))
     if not figure_loop and finish_reason not in STOP_REASONS:
         raise RuntimeError(f"Surya stream ended without a finish reason: {finish_reason!r}")
-    return SimpleNamespace(usage=usage, figure_loop=figure_loop, choices=[SimpleNamespace(
+    return SimpleNamespace(usage=usage, figure_loop=figure_loop, stopped_loop=stopped_loop, choices=[SimpleNamespace(
         message=SimpleNamespace(content="".join(pieces)),
         logprobs=SimpleNamespace(content=logprobs) if logprobs else None, finish_reason=finish_reason)])
 
@@ -157,7 +182,8 @@ class _InferenceManager:
                 return None
             on_token = (lambda text: emit({"type": "token", "page": page, "text": text})) if emit else None
             client = _CompletionClient(self.backend._client, on_token,
-                                       watch_artwork=page is not None and page <= self.artwork_count)
+                                       watch_artwork=page is not None and page <= self.artwork_count,
+                                       stop_loops=True)
             if emit:
                 emit({"type": "page_start", "page": page})  # a retry starts the page's text over
             started = monotonic()
@@ -205,7 +231,8 @@ class _InferenceManager:
                             error=result.error or client.figure_loop,
                             mean_token_prob=result.mean_token_prob, logprobs=result.logprobs,
                             metadata={**batch[index].metadata, "input_tokens": client.input_tokens,
-                                      "artwork_context": client.figure_loop, "failed_text": index in failed_text},
+                                      "artwork_context": client.figure_loop, "failed_text": index in failed_text,
+                                      "stopped_loop": client.stopped_loop},
                         )
             except BaseException:
                 stopping.set()  # leaving the pool then waits for the requests already sent
@@ -226,7 +253,7 @@ class Kept(NamedTuple):
     """The output Surya kept for one page."""
     tokens: int
     input_tokens: int | None
-    capped: str | None  # the request of that output that used up its max_tokens, so content is missing
+    capped: str | None  # the request of that output that used up its max_tokens or looped, so content is missing
 
 
 class KeptOutputs:
@@ -279,7 +306,10 @@ class KeptOutputs:
         for position, (item, output) in enumerate(zip(batch, outputs)):
             input_tokens = output.metadata.get("input_tokens")
             capped = None
-            if item.max_tokens is not None and output.token_count >= item.max_tokens:
+            if output.metadata.get("stopped_loop"):
+                name = "full page" if item.prompt_type == PROMPT_TYPE_HIGH_ACCURACY_BBOX else item.prompt_type
+                capped = f"{name} request's repetition loop"
+            elif item.max_tokens is not None and output.token_count >= item.max_tokens:
                 if item.prompt_type == PROMPT_TYPE_HIGH_ACCURACY_BBOX:
                     capped = f"full page request's {item.max_tokens}-token cap"
                 elif item.prompt_type == PROMPT_TYPE_LAYOUT:
