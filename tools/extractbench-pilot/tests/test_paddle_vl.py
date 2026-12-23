@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import itertools
 import json
 from pathlib import Path
 from unittest.mock import Mock
@@ -69,6 +70,109 @@ def test_failed_primary_or_malformed_otsl_prevents_completion() -> None:
     assert not page.complete and "malformed OTSL" in page.crops[0].incomplete
 
 
+def _reply(content: str, reason: str = "stop") -> vl.VlmReply:
+    return vl.VlmReply(content, reason, 10, 100, 1.0)
+
+
+def _read_page(boxes: list[dict], recognize, **config) -> tuple[vl.pr.PageDraft, int]:
+    """Read a white 120x120 page with text rows at y=36..43 and y=76..83, inside the even thirds of the page."""
+    image = Image.new("RGB", (120, 120), "white")
+    for top in (36, 76):
+        image.paste("black", (10, top, 110, top + 8))
+    detector = Mock(spec=vl.DocLayoutClient)
+    detector.detect.return_value = {"boxes": boxes}
+    client = Mock(spec=vl.VllmClient)
+    client.recognize.side_effect = recognize
+    page, following = vl.process_page_image(
+        page_number=1, page_image=image, size_pt=(60, 60), vllm=client, doclayout=detector,
+        config=vl.PrepConfig(**config), next_crop_ordinal=5,
+    )
+    detector.detect.assert_called_once()
+    assert detector.detect.call_args.kwargs["threshold"] == vl.DEFAULT_LAYOUT_THRESHOLD == 0.3
+    return page, following
+
+
+TABLE_BETWEEN_TEXTS = [
+    {"label": "text", "coordinate": [0, 0, 120, 10]},
+    {"label": "table", "coordinate": [0, 0, 120, 120], "score": 0.9},
+    {"label": "text", "coordinate": [0, 110, 120, 120]},
+]
+
+
+def test_truncated_table_is_read_in_bands_that_keep_order_boxes_and_cost() -> None:
+    bands: list[Image.Image] = []
+
+    def recognize(image, *, task, max_tokens=None):
+        if task == "ocr":
+            return _reply("text")
+        if image.height == 120:
+            return _reply("<fcel>A" + "<lcel>" * 50, "length")
+        bands.append(image)
+        return _reply(f"<fcel>band {len(bands)}<nl>")
+
+    page, following = _read_page(TABLE_BETWEEN_TEXTS, recognize)
+
+    assert page.complete and following == 10
+    assert [c.crop for c in page.crops] == [5, 6, 7, 8, 9] and [c.order for c in page.crops] == [0, 1, 2, 3, 4]
+    assert [s.text for s in page.segments] == ["text", "band 1", "band 2", "band 3", "text"]
+    tables = page.crops[1:4]
+    assert tables[0].source_px[1] == 0 and tables[2].source_px[3] == 120
+    for above, below in itertools.pairwise(tables):
+        cut = above.source_px[3]
+        assert cut == below.source_px[1]
+        assert not any(top <= cut < top + 8 for top in (36, 76)), "a band cuts through a text row"
+        assert above.bbox_pt[3] == below.bbox_pt[1] == below.origin_pt[1] == cut / 2
+    # The truncated reply is part of the page's cost.
+    assert [c.output_tokens for c in tables] == [200, 100, 100]
+    assert any("crops 6-8 (table) were read in bands" in w for w in page.warnings)
+
+
+@pytest.mark.parametrize("bad", [
+    _reply("<fcel>B<fcel>C<nl><fcel>D<nl>"), _reply("<fcel>B", "length"), _reply(""), RuntimeError("down"),
+])
+def test_failed_band_keeps_the_table_incomplete(bad) -> None:
+    replies = iter([_reply("<fcel>A", "length"), _reply("<fcel>A<nl>"), bad])
+    page, following = _read_page([TABLE_BETWEEN_TEXTS[1]], lambda *a, **k: _next(replies))
+    assert not page.complete and following == 6
+    assert len(page.crops) == 1 and "truncated" in page.crops[0].incomplete
+    assert page.crops[0].output_tokens == (200 if isinstance(bad, Exception) else 300)
+
+
+def _next(replies):
+    reply = next(replies)
+    if isinstance(reply, Exception):
+        raise reply
+    return reply
+
+
+@pytest.mark.parametrize(("label", "bands"), [("table", 0), ("table", 1), ("text", 3)])
+def test_bands_can_be_disabled_and_only_apply_to_tables(label: str, bands: int) -> None:
+    replies = iter([_reply("<fcel>A", "length")])
+    page, _ = _read_page(
+        [{"label": label, "coordinate": [0, 0, 120, 120]}], lambda *a, **k: _next(replies), table_bands=bands,
+    )
+    assert not page.complete and len(page.crops) == 1
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_flat_line_box_keeps_text_and_spans_the_region(wrapped: bool) -> None:
+    def line(text: str, x0: int, y0: int, x1: int, y1: int) -> str:
+        quad = "".join(f"<|LOC_{n}|>" for n in (x0, y0, x1, y0, x1, y1, x0, y1))
+        return f"<|TEXT_START|>{text}<|TEXT_END|><|LOC_BEGIN|>{quad}<|LOC_END|>" if wrapped else text + quad
+
+    raw = line("low line", 100, 1000, 900, 1000) + line("normal", 0, 0, 500, 500)
+    box = {"label": "text", "coordinate": [20, 40, 120, 60]}
+    page, _ = _read_page([box], lambda *a, **k: _reply(raw), mode="layout-spotting")
+    assert page.complete and [s.text for s in page.segments] == ["low line", "normal"]
+    assert page.segments[0].bbox_pt == (15, 20, 55, 30)
+    assert page.segments[1].bbox_pt == (10, 20, 35, 25)
+    assert any("widened to the region" in w for w in page.warnings)
+
+    # A box that must identify one table cell is never widened.
+    lines, warnings, _ = vl.parse_spotting_output(raw, (100, 20))
+    assert [spotted.text for spotted in lines] == ["normal"] and warnings
+
+
 @pytest.fixture
 def batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
     case = tmp_path / "cases" / "good"
@@ -100,11 +204,13 @@ def test_skip_requires_exact_recipe(batch: list[str], tmp_path: Path) -> None:
     assert vl.main(batch) == 0
     recipe = json.loads((out / "good/result/result.json").read_text())["recipe"]
     assert recipe["config"]["skip_special_tokens_structured"] is False
+    assert recipe["config"]["layout_threshold"] == 0.3 and recipe["config"]["table_bands"] == 3
     assert recipe["config"]["layout_merge_bboxes_mode"] == layout.DEFAULT_LAYOUT_MERGE_BBOXES_MODE
     assert recipe["config"]["layout_unclip_ratio"] == layout.DEFAULT_LAYOUT_UNCLIP_RATIO
     assert vl.main(batch) == 0
     assert json.loads((out / "prep_summary.json").read_text())["cases"][0]["status"] == "skipped_existing"
-    for override in (["--spotting"], ["--layout-model", "other"], ["--ocr-revision", "b" * 40], ["--dpi", "300"]):
+    for override in (["--spotting"], ["--layout-model", "other"], ["--ocr-revision", "b" * 40], ["--dpi", "300"],
+                     ["--layout-threshold", "0.5"], ["--table-bands", "0"]):
         assert vl.main(batch + override) == 1
         assert json.loads((out / "prep_summary.json").read_text())["failed_cases"] == 1
 

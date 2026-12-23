@@ -88,11 +88,21 @@ done
 docker compose -f compose.spark-paddleocr-vl.yaml down
 ```
 
-`layout` reads detected regions. `layout-spotting` (also `--spotting`)
-requests line positions and attempts to locate uniquely matching table
-cells. Truncated secondary readings cannot supply boxes. Use
+`layout` reads detected regions except images, which need `--ocr-figures`.
+`layout-spotting` (also `--spotting`) requests line positions and attempts to
+locate uniquely matching table cells. Truncated secondary readings cannot
+supply boxes. A region line whose returned box has no height or width keeps
+its text and spans the region on that axis. Use
 `--spotting-granularity segment` to group lines. Only `--mode spotting`
 reads whole pages without layout detection and uses `--spotting-min-dim`.
+
+Regions scoring at least 0.3 are read. Earlier runs passed no threshold. On
+the pages compared, that gave the same regions as `--layout-threshold 0.5`. A table that reaches the
+output token limit is read again in three horizontal bands, each stored as
+its own crop and table. If a band also fails, the page stays incomplete.
+`--table-bands 0` disables the reread. The token and time totals include
+discarded replies.
+
 Stop the dedicated stack before running extraction, including after a prep failure.
 
 Both adapters write `input.pdf`, `time.json`, `result/result.json` and
