@@ -193,6 +193,28 @@ def test_empty_row_removal_respects_min_items_and_only_remaps_removed_rows(adapt
     assert len(result["records"][0]["rows"]) == 4
 
 
+@pytest.mark.parametrize("wrapper", [
+    {"anyOf": [{"$ref": "#/$defs/list"}, {"type": "null"}]},
+    {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/list"}]},
+    {"allOf": [{"$ref": "#/$defs/list"}]},
+    {"allOf": [{"$ref": "#/$defs/list"}, {"minItems": 1}]},
+])
+def test_wrapped_array_preserves_minimum_and_still_removes_surplus_empty_rows(wrapper):
+    row = {"type": "object", "properties": {"name": {"type": ["string", "null"]}}}
+    schema = {
+        "$defs": {"list": {"type": "array", "items": row, "minItems": 2}},
+        "type": "object",
+        "properties": {"rows": wrapper},
+    }
+    data = {"rows": [{"name": None}, {"name": None}, {"name": "A"}]}
+
+    cleaned, maps = adapter_constraints.sanitize_for_public_schema_with_map(data, schema)
+
+    assert cleaned == {"rows": [{"name": None}, {"name": "A"}]}
+    assert maps == {("rows",): {1: 0, 2: 1}}
+    jsonschema.validate(instance=cleaned, schema=schema)
+
+
 def test_empty_row_required_by_a_separate_schema_constraint_keeps_its_position_and_map():
     row = {"type": "object", "properties": {"name": {"type": ["string", "null"]}}}
     schema = {

@@ -1100,9 +1100,9 @@ def _check_frozen_prep(recipe: dict[str, Any], manifest: dict[str, Any]) -> None
     if is_vl and candidate.get("ocr_mode", "layout") != recipe["config"]["mode"]:
         raise PermissionError("Frozen ocr_mode disagrees with PaddleOCR-VL parse recipe")
     if is_vl:
-        from paddle_result import frozen_vl_settings, vl_settings
+        from paddle_result import matches_vl_settings, vl_settings
 
-        if vl_settings(recipe) != frozen_vl_settings(candidate):
+        if not matches_vl_settings(candidate, vl_settings(recipe)):
             raise PermissionError("Frozen ocr_vl settings disagree with PaddleOCR-VL parse recipe")
 
 

@@ -175,6 +175,16 @@ def frozen_vl_settings(candidate: Mapping[str, Any]) -> dict[str, Any]:
     return settings
 
 
+def matches_vl_settings(candidate: Mapping[str, Any], actual: Any) -> bool:
+    """Python equality alone accepts both false and 0.0 for an integer pin of zero."""
+    if not isinstance(actual, Mapping) or actual != frozen_vl_settings(candidate):
+        return False
+    return all(
+        type(value) is int or (key == "layout_threshold" and type(value) is float)
+        for key, value in actual.items()
+    )
+
+
 def recipe_fingerprint(recipe: Mapping[str, Any]) -> str:
     """Recipe fingerprint matching `kei_exp.result.fingerprint`."""
     return hashlib.sha256(canonical_json(dict(recipe))).hexdigest()

@@ -538,6 +538,24 @@ def _find_items_schema(
     return None
 
 
+def _array_min_items(
+    node: dict[str, Any], root: dict[str, Any], seen: frozenset[str] = frozenset(),
+) -> int | None:
+    """Find the array's lower bound through references, intersections and nullable unions."""
+    spec, seen = _resolve_public_node_with_seen(node, root, seen)
+    if spec.get("type") == "null":
+        return None
+    minimum = spec.get("minItems") or 0
+    for key in ("allOf", "anyOf", "oneOf"):
+        limits = [
+            limit for part in spec.get(key, [])
+            if isinstance(part, dict) and (limit := _array_min_items(part, root, seen)) is not None
+        ]
+        if limits:
+            minimum = max(minimum, max(limits) if key == "allOf" else min(limits))
+    return minimum
+
+
 def _merged_object_spec(node: dict[str, Any], root: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
     props: dict[str, Any] = {}
     required: set[str] = set()
@@ -757,8 +775,7 @@ def _sanitize_value(
                 candidates.append((old_idx, cleaned, child_maps))
 
             # Invalid children can leave their parent empty. Only remaining rows count towards minItems.
-            minimum = _resolve_public_node(node, root).get("minItems") or 0
-            removable = len(candidates) - minimum if drop_empty_rows else 0
+            removable = len(candidates) - (_array_min_items(node, root) or 0) if drop_empty_rows else 0
             kept: list[Any] = []
             index_map: dict[int, int] = {}
             for old_idx, cleaned, child_maps in candidates:
