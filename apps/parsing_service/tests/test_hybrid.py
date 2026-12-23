@@ -873,6 +873,55 @@ def test_artwork_context_recovery_is_selective_bounded_and_publishes_only_after_
     assert len(calls) == 2 and native.call_count == 1
 
 
+@pytest.mark.parametrize("crossing", [False, True])
+def test_split_artwork_keeps_ownership_after_nested_and_padded_retries(
+        illustrated_pdf, tmp_path, monkeypatch, crossing):
+    execution = ocr.resolve(RunParams(pdf=illustrated_pdf, model="surya", crop_dpi=72, pages=(1, 1),
+                                      result_dir=tmp_path / "result"))
+    monkeypatch.setattr(ocr.TRANSCRIBERS["native"], "transcribe", lambda *args: Transcription({}, [
+        record(1, [block("Native above", (72, 60, 350, 80))], source_page=1)]))
+
+    def located(text, left, top, right, bottom):
+        return {**block(text, (left, top, right, bottom)),
+                "polygon": [[left, top], [right, top], [right, bottom], [left, bottom]]}
+
+    calls = []
+    capped = replace(record(1, [], incomplete="block request's repetition loop"), capped=True)
+
+    def recognize(request, crops, emit):
+        calls.append(len(crops))
+        if len(calls) == 1:
+            raise types.ArtworkNeedsContext((1,))
+        if len(calls) == 2:
+            assert crops[0][1].bbox == (48, 268, 396, 466)  # original box plus 24 pt on every side
+            return Transcription({}, [capped])
+        assert request.ocr_regions == ()
+        if len(calls) == 3:  # split the top half once more
+            return Transcription({}, [capped, record(2, [located("Lower", 40, 10, 70, 20)])])
+        if len(calls) == 4:  # the top quarter is now too short to split
+            return Transcription({}, [capped, record(2, [])])
+        assert crops[0][2].width == 348 + 48  # white padding around the top quarter
+        top = [located("Neighbour", 34, 54, 44, 64), located("Upper", 64, 54, 94, 64)]
+        if crossing:
+            top.append(located("Ambiguous", 34, 54, 70, 64))
+        return Transcription({}, [record(1, top)])
+
+    monkeypatch.setattr(ocr.TRANSCRIBERS["surya"], "transcribe", recognize)
+    if crossing:
+        with pytest.raises(types.IncompleteConversionError, match="ownership is ambiguous"):
+            ocr.run(execution, lambda _: None)
+    else:
+        markdown = ocr.run(execution, lambda _: None)
+        assert "Neighbour" not in markdown and "Upper" in markdown and "Lower" in markdown
+    assert calls == [1, 1, 2, 2, 1]
+    manifest = read_manifest(execution.result_dir)
+    assert manifest.status == ("incomplete" if crossing else "success")
+    page = read_page(execution.result_dir, 1, manifest)
+    assert "Neighbour" not in [s.text for s in page.segments]
+    upper = next(s for s in page.segments if s.text == "Upper")
+    assert upper.bbox_pt == pytest.approx((88, 298, 118, 308))
+
+
 @pytest.mark.parametrize("box,expected", [((0, 0, 100, 100), (0, 0, 124, 124)),
                                         ((500, 750, 595, 842), (476, 726, 595, 842))])
 def test_artwork_recovery_context_clips_to_the_page_and_records_actual_pixels(illustrated_pdf, box, expected):

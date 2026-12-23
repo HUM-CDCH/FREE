@@ -112,9 +112,10 @@ Surya OCR 2 gets the same crops. Its client scales every request image to fit
 an area of 3072 x 2048 px (`scale_to_fit`, by area, not by edge): the whole
 spread at 192 dpi (3176 x 2245) shrinks 0.94x, while a 250 dpi column crop
 passes unscaled. One column needs about a quarter of the spread's 13k output
-tokens, well inside the full-page output cap. Surya ignores `finish_reason`, so
-the adapter counts each request's output against its cap and marks a capped
-input incomplete. Surya's own block mode would also avoid the downscale, but its
+tokens, well inside the full-page output cap. The adapter checks both the
+output count and `finish_reason` for truncation, including streams that stop
+at the length limit without reporting usage. [Surya recovery](../README.md#http-and-evidence-contract)
+can reread a truncated crop in bands. Surya's own block mode would also avoid the downscale, but its
 reading order across a gutter is unverified and it serves Surya alone; the
 shared cut serves every model.
 

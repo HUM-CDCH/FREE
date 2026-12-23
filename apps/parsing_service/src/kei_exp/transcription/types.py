@@ -39,8 +39,8 @@ DEFAULT_URL = os.environ.get("KEI_VLLM_URL", "http://localhost:8000/v1/chat/comp
 # surya 1: OCR HTML exported as UTF-8; a guessed encoding could read superscripts (cm⁻¹) as Shift JIS.
 # surya 2: an input whose full-page generation produced looping or token-capped text and whose final recognition
 # holds no text (before artwork ownership filtering) is incomplete, not an empty success. Hybrid recipes record it.
-# surya 3: a request that only repeats itself is closed early and counts as truncated, as at its token cap. Hybrid
-# recipes record it.
+# surya 3: the service closes loops early while retries remain. A final loop or a length stop even without usage
+# counts as truncated. Split artwork keeps its original boundary. Hybrid recipes record it.
 # native 5: a learned table grid must agree with native word alignment before it becomes canonical text.
 # native 6: retain native cells absorbed by pictures; exclude text wholly outside a PDF object's clip.
 # native 7: preserve text-clipping documents and visible glyphs even when their Unicode is space-like.
@@ -169,7 +169,7 @@ class PageRecord:
     input_tokens: int | None
     output_tokens: int | None
     stop: str | None               # VLM stop reason; None for Surya
-    capped: bool                   # the kept output used up its token cap or was stopped in a loop
+    capped: bool                   # the kept output reached a length limit or ended in a loop
     payload: dict                  # VLM prediction, plus blocks and image_bbox for located DocLang or Surya
     stats: dict                    # extra page_stats event fields, exactly as rendered today; empty means no event
     markdown: str                  # this input's Markdown, whatever the outcome
