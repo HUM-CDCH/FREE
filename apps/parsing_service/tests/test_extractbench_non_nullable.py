@@ -194,6 +194,10 @@ def test_empty_row_removal_respects_min_items_and_only_remaps_removed_rows(adapt
 
 
 @pytest.mark.parametrize("wrapper", [
+    {"$ref": "#/$defs/list", "minItems": 1},
+    {"anyOf": [{"$ref": "#/$defs/list"}, {"const": None}]},
+    {"oneOf": [{"$ref": "#/$defs/list"}, {"enum": [None]}]},
+    {"anyOf": [{"$ref": "#/$defs/list"}, {"type": ["string", "null"]}]},
     {"anyOf": [{"$ref": "#/$defs/list"}, {"type": "null"}]},
     {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/list"}]},
     {"allOf": [{"$ref": "#/$defs/list"}]},
