@@ -116,7 +116,13 @@ def _read(kind, quote, line):
     if not re.fullmatch(r"[+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", quote):
         return None
     # Reject fragments of signed, grouped, fractional, percentage and accounting amounts.
-    if not re.search(r"(?<![\w.,(+−-])" + re.escape(quote) + r"(?![\w.,)%−-])", line):
+    pattern = r"(?<![\w.,(+−-])" + re.escape(quote) + r"(?![\w.,)%−-])"
+    for match in re.finditer(pattern, line):
+        before, after = line[:match.start()], line[match.end():]
+        if re.search(r"[(+−-]\s*[$€£¥₹]?\s*$", before) or re.match(r"\s*[)%−-]", after):
+            continue
+        break
+    else:
         return None
     digits = quote.replace(",", "")
     if "." not in digits:

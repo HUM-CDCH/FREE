@@ -59,6 +59,8 @@ def test_rebuild_missing_required_object_only_with_printed_children():
     ("Total 14,421", "421"), ("Total 14,421", "14"), ("Total 23.50", "23"), ("Total -30", "30"),
     ("Total (30)", "30"), ("Total 7%", "7"), ("Total 30", "20"), ("Total 2,00", "2,00"),
     ("Total 12", ""), ("Total 123", "12"), ("Total 5−", "5"),
+    ("Total -$30", "30"), ("Total - 30", "30"), ("Total − € 30", "30"),
+    ("Total ( $30 )", "30"), ("Total 30 %", "30"), ("Total 30 -", "30"),
 ])
 def test_numeric_fragments_are_not_evidence(line, quote):
     assert repair._read("number", quote, line) is None
