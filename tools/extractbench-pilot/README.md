@@ -216,7 +216,7 @@ for the service default and Desktop consent. Mixed batch summaries report
 
 ## Frozen runs and offline scoring
 
-Use a clean checkout. Stage all eleven pilot Python scripts from this
+Use a clean checkout. Stage the eleven frozen pilot Python scripts from this
 directory into a **fresh** `artifacts/extractbench-pilot/` before hashing.
 Keep earlier manifests and run inputs immutable. Use
 `harness.build_freeze_manifest(..., manifest_version=4)` explicitly with the
@@ -259,3 +259,45 @@ time. For an explicit unfrozen development ablation only, use
 `--allow-scan-marks-change` to compare marks on and off. A change of cache
 mode or comparison of an unfrozen candidate against a frozen baseline
 requires its own explicit exception. Keep these exceptions off for holdout.
+
+## Recover required fields in a separate development arm
+
+For an unfrozen comparison, `recover_required.py` can reread missing required
+fields after projection. This optional pass has its own inference cost. Keep
+the original predictions, completion status and timing. It is outside the
+frozen runner and the service.
+
+Build a blind JSON bundle per PDF with these keys.
+
+- `schema` holds the original public JSON Schema.
+- `prediction` holds the adapter output with `extracted_data` and `field_citations`.
+- `pages` is a list of page strings in PDF order. Preserve empty pages and
+  line breaks. Use, for example, UTF-8 output of `pdftotext -layout` split
+  on form feeds without the final separator, or the verified OCR segment
+  texts joined with newlines per page for an image-only document.
+
+Verify PDF and schema hashes, preparation identity, page count and prediction
+hash against the same case before building each bundle. Run with only blind
+inputs and a trusted vLLM server. Use the benchmark dependency group.
+
+```sh
+python tools/extractbench-pilot/recover_required.py \
+  --input "$BUNDLE" --output "$FRESH_RESULT" --server "$SERVER" --model "$MODEL"
+```
+
+The request includes numbered lines from the document edges and around
+matching field labels. Each required field gets a turn in the selection.
+The pass supports direct object properties with string, integer and number
+leaves. It can rebuild a missing required object from printed children.
+It skips valid predictions and leaves populated values and arrays intact.
+It checks each quote against the specified line after folding whitespace.
+Numeric fields support plain decimal notation with optional comma thousands
+separators. A new citation records the page without guessing a box. A quote
+match alone cannot establish that the model selected the right column.
+
+The output keeps the input hash, private request and response trace,
+`accepted` flag and resulting `prediction`. Unsupported or incomplete
+repairs retain the original prediction. A transport or token count failure
+aborts the run. Seal the predictions before scoring. Include unchanged
+cases in both arms and report schema validity separately from completion
+and accuracy.
