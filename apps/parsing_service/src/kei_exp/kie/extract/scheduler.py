@@ -176,7 +176,12 @@ class LocalCallScheduler:
         max_inflight_tokens: int | None = None,
         max_endpoint_inflight: int | None = None,
         backpressure: EndpointBackpressure | None = None,
+        on_result: Callable[[str, Any, list[Call]], None] | None = None,
+        array_window_tokens: int | None = None,
     ) -> None:
+        # Optional local experiments. The durable planner never uses this scheduler.
+        self.on_result = on_result
+        self.array_window_tokens = array_window_tokens
         self.chunks = max(1, int(chunks))
         self.start_page = start_page
         self.counters = counters or {}
@@ -453,6 +458,9 @@ class LocalCallScheduler:
                 del running[key]
                 try:
                     res = fut.result()
+                    # Notify once on settlement, before replay. A failed write must fail the run.
+                    if self.on_result is not None:
+                        self.on_result(key, *res)
                 except BaseException as exc:
                     if isinstance(exc, GroundingDeadline):
                         deadline_triggered = True
