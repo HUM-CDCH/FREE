@@ -214,6 +214,57 @@ warning and cannot refine boxes. See the [service settings](../../apps/parsing_s
 for the service default and Desktop consent. Mixed batch summaries report
 `mixed` for differing settings.
 
+## Retrospective Article recovery
+
+For a separate public retry on previously prepared documents, use
+`recovery.recover` from this directory. Keep the two recovery modules out
+of the frozen bundle. They require a trusted local vLLM server with a
+32,768-token context, exact `/tokenize`, and structured JSON output
+supporting `prefixItems` and `disable_any_whitespace`. Package the full
+service source including `kie/extract/desktop_tesseract.json`. The runner
+imports the value-mark dependencies before inference. The usual pilot,
+Desktop and durable workers keep their existing settings.
+
+```python
+from recovery import recover
+
+outcome = recover(
+    prepared_directory,
+    fresh_case_directory,
+    load=validate_and_project,
+    model=model,
+    url=chat_completions_url,
+    limit=limit_seconds,
+    prep=measured_preparation_seconds,
+)
+```
+
+The caller supplies a zero-argument function that checks input, schema,
+preparation and timing hashes and returns the document Article request,
+projected evidence and loaded result. Validation runs inside the clock.
+Charge the measured preparation against the original per-document limit.
+The last 23 seconds are reserved for draining completed calls and writing
+the result. Start each measured attempt in a new private directory.
+
+- Each successful JSON object is atomically saved under `replies/` by
+  local call identity, including the duplicate ordinal. These files can
+  contain source data. Keep them private. They are intermediate model
+  answers without final schema validation or citation checks. The local
+  scheduler replays answers in memory within the attempt. A fresh attempt
+  never reads another attempt's replies.
+- For automatic Article windows the planning target is 8,192 tokens when
+  a top-level array has at least eight child fields and 12,288 otherwise.
+  Allow room for prompt overhead and evidence. The target only affects
+  partitioning. The served context still determines generation capacity.
+- Flat object rows with at least three columns use column order on the
+  wire. Groups of evidence labels and arbitration pairs use fixed-width
+  arrays. The tokenizer sees the same instructions as generation. The
+  client restores named fields before assembly and verification.
+- `run.json` reports the attempt. Score only an in-budget `native.json`
+  with status `complete` or `partial`. Incomplete preparations stay partial.
+  Keep a separate count of public schema failures and retain missing cases
+  in the denominator.
+
 ## Frozen runs and offline scoring
 
 Use a clean checkout. Stage the eleven frozen pilot Python scripts from this

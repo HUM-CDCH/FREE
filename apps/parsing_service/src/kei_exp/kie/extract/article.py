@@ -50,6 +50,16 @@ ADAPTIVE_WAVE_SIZE = 8
 ADAPTIVE_SHRINK_STREAK = 2
 
 
+def _array_window(scheduler, default: int, overhead: int, served: int) -> int:
+    """Optional local partition target. Leave half the usable input for evidence, never cap generation."""
+    target = getattr(scheduler, "array_window_tokens", None)
+    if target is None:
+        return min(default, served)
+    if type(target) is not int or not 2 * REPLY_TOKENS <= target <= default:
+        raise ValueError("invalid local array window")
+    return min(served, max(target, 4 * overhead))
+
+
 def _has_array_node(nodes: Sequence[Node]) -> bool:
     """Return True when any node or nested child node in `nodes` has type `array`."""
     for node in nodes:
@@ -447,6 +457,8 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
         served = counter["fields"].context_tokens
         context_cap = min(served, counter["reasoning"].context_tokens)
         partition_limit = min(context_cap, BOUNDED_RECALL_WINDOW_TOKENS)
+        if _has_array_node(schema.record_nodes):
+            partition_limit = _array_window(scheduler, BOUNDED_RECALL_WINDOW_TOKENS, empty_tokens, context_cap)
         input_capacity = min(partition_limit // 2, partition_limit - REPLY_TOKENS)
         if (counted_full + REPLY_TOKENS <= served
                 and partition_limit >= 2 * REPLY_TOKENS
@@ -567,12 +579,13 @@ def extract(run_dir: Path | None, evidence: Evidence, request, chat: Router, *, 
                 if (auto_bounded and v2_batches and _has_array_node(schema.record_nodes)
                         and not isinstance(fields_client, NuExtractChat)
                         and not getattr(counter["fields"], "upper_bound", False)):
-                    candidate_limit = min(method.context_tokens, AUTO_BOUNDED_ARRAY_WINDOW_TOKENS)
                     empty_tokens = max(
                         (counter["fields"].request_tokens(*_record_projection((), group_schema, group_view, method))
                          for group_schema, group_view in batches),
                         default=0,
                     )
+                    candidate_limit = _array_window(
+                        scheduler, AUTO_BOUNDED_ARRAY_WINDOW_TOKENS, empty_tokens, method.context_tokens)
                     if candidate_limit >= 2 * REPLY_TOKENS and 2 * empty_tokens <= candidate_limit // 2:
                         partition_limit = candidate_limit
                 if fallback is not None and partition_limit < method.context_tokens:
