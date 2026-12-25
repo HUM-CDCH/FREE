@@ -220,7 +220,9 @@ For a separate public retry on previously prepared documents, use
 `recovery.recover` from this directory. Keep the two recovery modules out
 of the frozen bundle. They require a trusted local vLLM server with a
 32,768-token context, exact `/tokenize`, and structured JSON output
-supporting `prefixItems` and `disable_any_whitespace`. The usual pilot,
+supporting `prefixItems` and `disable_any_whitespace`. Package the full
+service source including `kie/extract/desktop_tesseract.json`. The runner
+imports the value-mark dependencies before inference. The usual pilot,
 Desktop and durable workers keep their existing settings.
 
 ```python
